@@ -146,6 +146,12 @@ fn integer_args(name: &str) -> Option<&'static [(usize, Range)]> {
             (6, Range::Any),
         ],
         "regexp_replace" => &[(3, Range::Position), (4, Range::OccurrenceOrAll)],
+        "regexp_substr" | "regexp_substr_all" => &[
+            (2, Range::Position),
+            (3, Range::Occurrence),
+            (5, Range::Any),
+        ],
+        "editdistance" => &[(2, Range::Int64)],
         "position" => &[(2, Range::Any)],
         "lpad" | "rpad" => &[(1, Range::Int32)],
         "round" | "trunc" => &[(1, Range::Scale)],

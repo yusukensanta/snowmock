@@ -293,6 +293,7 @@ fn values(sql: &str) -> SfResult<Values> {
     };
     crate::ignored::check(&query)?;
     crate::types::check_casts(&query)?;
+    crate::check_functions(&query)?;
     select::reject_sign_stacks(&query)?;
     match select::compile_query(&query, sql) {
         Ok(Compiled::ConstSelect(items)) => Ok(Values::Constants(

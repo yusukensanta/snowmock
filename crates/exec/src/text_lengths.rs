@@ -240,12 +240,20 @@ fn length_of(expr: &Expr, schema: &DFSchema) -> Result<Option<u32>> {
         "upper" | "initcap" => first()?.saturating_mul(3),
         "lower" | "substr" | "left" | "right" | "btrim" | "ltrim" | "rtrim" | "reverse"
         | "split_part" => first()?,
+        // The longer of the text and the pattern.
+        "regexp_substr" => {
+            let pattern = args
+                .get(1)
+                .map_or(Ok(UNBOUNDED), |a| text_length(a, schema))?;
+            first()?.max(pattern)
+        }
         "concat" | "snowmock_concat" => args.iter().try_fold(0_u32, |sum, a| {
             text_length(a, schema).map(|n| sum.saturating_add(n))
         })?,
         "concat_ws" => concat_ws_length(&args, |a| text_length(a, schema))?,
         "chr" => 1,
         "soundex" => 7,
+        "uuid_string" => 36,
         // Snowflake counts the string for each of its two parts.
         "insert" => {
             let new = args

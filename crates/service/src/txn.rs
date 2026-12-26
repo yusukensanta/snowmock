@@ -557,6 +557,20 @@ impl MetadataStore for Recording<'_> {
         }
         Ok(())
     }
+    fn set_grants_on(&self, key: &ObjectKey, grants: Vec<snowmock_catalog::Grant>) -> SfResult<()> {
+        let _writes = Writes::hold()?;
+        let on = Securable::Object(key.clone());
+        if let Some(own) = self.temporary.tables.of_grant(self.inner, &on)? {
+            return own.set_grants_on(key, grants);
+        }
+        if self.temporary.has(self.inner, &on)? {
+            self.temporary
+                .change_grants(self.inner, key, |own, _| *own = grants)?;
+            return Ok(());
+        }
+        self.inner.set_grants_on(key, grants)
+    }
+
     fn grant(&self, grants: Vec<snowmock_catalog::Grant>) -> SfResult<()> {
         let _writes = Writes::hold()?;
         let mut kept = Vec::with_capacity(grants.len());

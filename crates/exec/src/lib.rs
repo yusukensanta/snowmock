@@ -28,6 +28,7 @@ mod byte_funcs;
 mod cast;
 mod chains;
 mod coerce;
+mod collecting;
 mod concat;
 mod convert_timezone;
 mod correlated;
@@ -40,6 +41,7 @@ mod decode;
 mod detect;
 mod domains;
 mod encodings;
+mod events;
 mod exact_statistics;
 mod format_funcs;
 mod formats;
@@ -90,14 +92,17 @@ mod sum;
 mod table;
 mod text_funcs;
 mod text_lengths;
+mod text_match;
 mod text_search;
 mod time_scale;
 mod timestamp_scale;
 mod timestamp_tz;
+mod to_boolean;
 mod ungrouped;
 mod unions;
 mod unique_keys;
 pub mod unload;
+mod uuid_string;
 mod value_windows;
 pub mod variant;
 mod week;
@@ -815,6 +820,7 @@ fn optimizer_rules(time_zone: &str) -> Vec<Arc<dyn OptimizerRule + Send + Sync>>
 fn first_planners(time: &StatementTime, date_part: &ScalarUDF) -> Vec<Arc<dyn ExprPlanner>> {
     vec![
         Arc::new(format_funcs::Planner::new(time)),
+        Arc::new(to_boolean::Planner),
         Arc::new(date_trunc::Planner::new(&time.time_zone, time.week_start)),
         Arc::new(week::Planner),
         Arc::new(date_part::Planner),
@@ -910,6 +916,9 @@ fn context(
         .chain([interval::function()])
         .chain(encodings::functions())
         .chain(text_funcs::functions())
+        .chain(text_match::functions())
+        .chain(to_boolean::functions())
+        .chain([uuid_string::function()])
         .chain(ltz::functions(&time.time_zone))
         .chain(week::functions(time))
     {
@@ -990,6 +999,12 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     SessionContext::register_udaf(ctx, average::function());
     SessionContext::register_udaf(ctx, sum::function(sum::Use::Total));
     SessionContext::register_udaf(ctx, median::function());
+    for function in events::functions() {
+        SessionContext::register_udwf(ctx, function);
+    }
+    for function in collecting::functions() {
+        SessionContext::register_udaf(ctx, function);
+    }
     Ok(())
 }
 
@@ -1127,6 +1142,7 @@ async fn plan(
     state.execution_props_mut().query_execution_start_time = start;
     let plan = scalar_subqueries::check(plan)
         .and_then(concat::joined)
+        .and_then(collecting::prepare)
         .and_then(|p| variant::rewrite(p, &time.time_zone))
         .and_then(shift::rewrite)
         .and_then(format_funcs::from_numbers)

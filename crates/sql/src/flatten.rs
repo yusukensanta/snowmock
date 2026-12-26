@@ -217,7 +217,7 @@ pub(crate) fn joins(tables: &mut TableWithJoins) {
 }
 
 /// Writes each `?` of a query with one of the functions as the `:n` it stands for, so
-/// that [`factor`] can copy it.
+/// that [`factor`] can copy it, or [`crate::aggregates::rewrite`].
 pub(crate) fn number_binds(query: &mut Query, sql: &str) {
     struct Number(Positions);
     impl VisitorMut for Number {
@@ -234,7 +234,7 @@ pub(crate) fn number_binds(query: &mut Query, sql: &str) {
             ControlFlow::Continue(())
         }
     }
-    if sql.contains('?') && Which::any_in(sql) {
+    if sql.contains('?') && (Which::any_in(sql) || crate::aggregates::copies_in(sql)) {
         let _ = VisitMut::visit(query, &mut Number(Positions::new()));
     }
 }

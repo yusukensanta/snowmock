@@ -20,6 +20,30 @@ use crate::select::literal;
 use crate::types::sf_type;
 use crate::{Compiled, DropKind, NewConstraint, NewKey, SqlQuery, TableChange, not_supported};
 
+/// `COPY GRANTS` where there is no object to take grants from (recorded
+/// 2026-12-26). Snowflake's message for a routine says more (`advice`).
+pub(crate) fn no_grants_source(advice: &str) -> SfError {
+    SfError::new(
+        "002008",
+        "55000",
+        format!(
+            "SQL compilation error:\nInvalid operation COPY GRANTS without specifying source object.{advice}"
+        ),
+    )
+}
+
+/// A `CREATE TABLE`, wrapped when it has `COPY GRANTS`: it needs `OR REPLACE`
+/// or `LIKE`, which name what the grants come from.
+fn copying_grants(ct: &CreateTable, compiled: Compiled) -> SfResult<Compiled> {
+    if !ct.copy_grants {
+        return Ok(compiled);
+    }
+    if !ct.or_replace && ct.like.is_none() {
+        return Err(no_grants_source(""));
+    }
+    Ok(Compiled::CopyGrants(Box::new(compiled)))
+}
+
 /// What a `CREATE` does with an object that exists.
 ///
 /// # Errors
@@ -191,9 +215,6 @@ fn reject_table_clauses(ct: &CreateTable, form: &str) -> SfResult<()> {
         "ENABLE_SCHEMA_EVOLUTION"
     } else if ct.volatile {
         "VOLATILE"
-    } else if ct.copy_grants {
-        // The grants on a replaced table are dropped with it.
-        "COPY GRANTS"
     } else if has_other_options(ct) {
         "table options other than COMMENT"
     } else {
@@ -649,10 +670,6 @@ fn create_table(
             source: obj_name(&like.name, 3)?,
         });
     }
-    // The grants on a replaced table are dropped with it (docs/internals/grants.md).
-    if ct.copy_grants {
-        return Err(SfError::not_supported("CREATE TABLE ... COPY GRANTS"));
-    }
     let (columns, constraints) = columns_and_keys(ct, keys)?;
     Ok(Compiled::CreateTable {
         name: obj_name(&ct.name, 3)?,
@@ -803,7 +820,8 @@ pub(crate) fn compile(
                 mode,
             })
         }),
-        Statement::CreateTable(ct) => create_table(ct, sql, ctas_names, keys),
+        Statement::CreateTable(ct) => create_table(ct, sql, ctas_names, keys)
+            .and_then(|compiled| copying_grants(ct, compiled)),
         Statement::Drop {
             object_type,
             if_exists,
