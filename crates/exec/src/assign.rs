@@ -415,7 +415,9 @@ impl Target {
                 conversion_error(column, from, |one| storing.convert(one, field, to).is_ok());
             self.failed(column, error)
         })?;
-        if let SfType::Varchar { length } = column.ty {
+        if let SfType::Varchar { length } = column.ty
+            && !field.metadata().contains_key(sized::STORED_PATH)
+        {
             let length = usize::try_from(length).unwrap_or(usize::MAX);
             if let Some(long) = cast
                 .as_string::<i32>()
