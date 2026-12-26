@@ -139,7 +139,14 @@ struct Qualifiers<'a, 'v> {
 
 /// The alias of a view that its last part doesn't tell from other relations.
 fn whole_name(name: &[String]) -> String {
-    name.join(".")
+    let part = |part: &String| {
+        if part.contains(['.', '"']) {
+            quoted(&part.replace('"', "\"\"")).to_string()
+        } else {
+            part.clone()
+        }
+    };
+    name.iter().map(part).collect::<Vec<_>>().join(".")
 }
 
 /// What a qualifier calls `factor`; `None` for one without a name.
@@ -149,20 +156,17 @@ fn named<'a>(
     factor: &TableFactor,
 ) -> Option<Named> {
     match factor {
-        TableFactor::Table { name, alias, .. } => Some(match alias {
-            Some(alias) => Named {
-                name: vec![alias.name.value.clone()],
-                view: false,
-            },
-            None => {
-                let full = ObjName(parts(name));
-                Named {
-                    view: !sql.is_cte(name) && view(&full).is_some(),
-                    name: full.0,
-                }
-            }
-        }),
-        TableFactor::Derived { alias, .. }
+        TableFactor::Table {
+            name, alias: None, ..
+        } => {
+            let full = ObjName(parts(name));
+            Some(Named {
+                view: !sql.is_cte(name) && view(&full).is_some(),
+                name: full.0,
+            })
+        }
+        TableFactor::Table { alias, .. }
+        | TableFactor::Derived { alias, .. }
         | TableFactor::TableFunction { alias, .. }
         | TableFactor::Function { alias, .. }
         | TableFactor::NestedJoin { alias, .. } => alias.as_ref().map(|alias| Named {
@@ -333,7 +337,11 @@ impl VisitorMut for Qualifiers<'_, '_> {
     // ORDER BY. A CTE sees it too, but what it finds there is no name that is
     // valid in the CTE, nor is the alias.
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
-        let scope = match query.body.as_ref() {
+        let mut body = query.body.as_ref();
+        while let SetExpr::Query(inner) = body {
+            body = &inner.body;
+        }
+        let scope = match body {
             SetExpr::Select(select) => self.scope(select),
             _ => Vec::new(),
         };

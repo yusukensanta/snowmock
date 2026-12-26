@@ -75,6 +75,7 @@ How far each Snowflake command and function is supported is tracked in `registry
   - `TIMESTAMP_TZ` columns holding data;
   - most `ALTER TABLE` actions;
   - clauses after a table that the engine doesn't apply: Time Travel (`AT`, `BEFORE`), `CHANGES`, `SAMPLE` and `TABLESAMPLE`; and `CONNECT BY`. Until v0.14.13 they were ignored and the query read the whole current table (#354).
+- `COUNT(x.*)` is `SNOWMOCK-0001`. Snowflake counts the rows without a NULL in any column (recorded 2026-12-26); versions up to v0.14.13 counted all rows when `x` was a subquery.
 - `FOR UPDATE` fails with `000002` (`0A000`), as recorded on Snowflake. For the Time Travel clauses Snowflake has errors of its own, recorded for a table without history (`000707`, `000709`) and without change tracking (`091930`); snowmock answers `SNOWMOCK-0001` in every case.
 - A query reads a view as the view's query in its place, also in joins, subqueries, CTEs and other views, with the view's tables resolved in the view's own schema. Compared with a real account on 2026-12-26 ([views-and-ctas](internals/views-and-ctas.md)), what differs is:
   - `CREATE VIEW` doesn't check the query: a view over a missing table is created and fails when it is read (`002037`), where Snowflake rejects the `CREATE`. A view's columns follow its tables, where Snowflake fixes them at creation and then answers `002057`.

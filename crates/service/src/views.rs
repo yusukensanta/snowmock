@@ -1322,6 +1322,10 @@ mod tests {
                 &["2|20"],
             ),
             (
+                "(select raw.orders.id from raw.orders) order by raw.orders.id",
+                &["1", "2"],
+            ),
+            (
                 "select raw.items.id from raw.items union all select mart.items.id from mart.items \
                  order by 1",
                 &["5", "6"],
@@ -1336,6 +1340,11 @@ mod tests {
         ] {
             assert_eq!(fails(&svc, &token, sql).code, "000904", "{sql}");
         }
+        // Snowflake counts the rows without a NULL; the engine counts all.
+        assert_eq!(
+            fails(&svc, &token, "select count(orders.*) from raw.orders").code,
+            "SNOWMOCK-0001"
+        );
         // A short name that both have isn't guessed.
         assert_eq!(
             fails(

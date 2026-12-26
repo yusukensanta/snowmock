@@ -235,7 +235,7 @@ fn after_comments(mut sql: &str) -> &str {
         let rest = if sql.starts_with("--") || sql.starts_with("//") {
             sql.split_once('\n')
         } else if sql.starts_with("/*") {
-            sql.split_once("*/")
+            sql[2..].split_once("*/")
         } else {
             return sql;
         };

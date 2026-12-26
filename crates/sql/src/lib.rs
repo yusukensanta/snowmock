@@ -1862,6 +1862,7 @@ mod tests {
         // After comments, as tools send them.
         for sql in [
             "/* dbt */ create table t (x, y) as select 1, 2",
+            "/*/ dbt */ create table t (x, y) as select 1, 2",
             "-- one\n // two\n /* three */ create table t (x, y) as select 1, 2",
         ] {
             assert_eq!(ctas(sql).0, ["X", "Y"], "{sql}");
