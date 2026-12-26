@@ -80,7 +80,7 @@ pub(crate) fn zone(name: &str) -> Result<Tz> {
         .or_else(|e| internal_err!("time zone {name}: {e}"))
 }
 
-fn ltz_type() -> DataType {
+pub(crate) fn ltz_type() -> DataType {
     DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()))
 }
 
@@ -967,7 +967,11 @@ fn cells_to_text(
 ) -> Result<Transformed<LogicalPlan>> {
     let mut changed = false;
     for row in &mut values.values {
-        for (cell, to) in row.iter_mut().zip(columns) {
+        for (mut cell, to) in row.iter_mut().zip(columns) {
+            // A cell that a rewrite before this one changed keeps its name.
+            while let Expr::Alias(alias) = cell {
+                cell = alias.expr.as_mut();
+            }
             let Expr::Cast(cast) = cell else { continue };
             if is_text(cast.field.data_type()) && zoned(&cast.expr.get_type(schema)?) {
                 let value = std::mem::take(cast.expr.as_mut())

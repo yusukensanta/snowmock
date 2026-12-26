@@ -46,8 +46,8 @@ use gate::{Lane, Turn};
 
 pub use snowmock_exec::ScanStats;
 pub use snowmock_storage::stage::StagedFile;
-use stage_exec::unload;
 pub use stage_exec::{Download, Stored, Transfer, Upload};
+use stage_exec::{Staging, unload};
 
 /// The most values that a short statement binds as arrays.
 const SHORT_BINDS: usize = 500;
@@ -793,6 +793,7 @@ impl Service {
                     large: &self.large,
                     turn: Cell::new(turn),
                     held: RefCell::default(),
+                    staging: Some(Staging::new(&session.user, &self.stages, mode)),
                 };
                 let evaluated = exec.set_values(query, names.len(), mode).map_err(with_id)?;
                 drop(exec);
@@ -827,6 +828,7 @@ impl Service {
                     large: &self.large,
                     turn: Cell::new(turn),
                     held: RefCell::default(),
+                    staging: Some(Staging::new(&session.user, &self.stages, mode)),
                 };
                 let around = (session.user.as_str(), &self.stages, &session.txn);
                 let (out, asked) = if matches!(other, Compiled::Unload(_)) {

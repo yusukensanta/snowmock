@@ -37,6 +37,8 @@ const PARTITION: &str = "\"$partition\"";
 /// `sql` as a query for the engine. Unlike [`crate::compile`], also one
 /// without a table: its rows are written, so it needs no short way.
 fn engine_query(sql: &str) -> SfResult<SqlQuery> {
+    let marked = super::source::mark(sql)?;
+    let sql = marked.as_ref();
     let mut statements = limits::parse(sql)?;
     let (Some(Statement::Query(query)), None) = (statements.pop(), statements.pop()) else {
         return Err(syntax(
@@ -126,9 +128,8 @@ pub(super) fn parse(s: &mut Scanner<'_>) -> SfResult<Compiled> {
     } else {
         s.skip();
         if matches!(s.peek_char(), Some('@' | '\'')) {
-            return Err(SfError::not_supported(
-                "COPY INTO <location> from staged files",
-            ));
+            // Recorded 2026-12-25: only a query reads staged files.
+            return Err(syntax("a location after FROM; use a query"));
         }
         let start = s.pos;
         s.name(3)?;
@@ -257,7 +258,7 @@ mod tests {
                 "COPY INTO @s FROM (SELECT 1 a, 2 b) PARTITION BY (a, b)",
                 "SNOWMOCK-0001",
             ),
-            ("COPY INTO @s FROM @t", "SNOWMOCK-0001"),
+            ("COPY INTO @s FROM @t", "001003"),
             ("COPY INTO 's3://b/x' FROM t", "SNOWMOCK-0001"),
         ] {
             assert_eq!(compile(sql).unwrap_err().code, code, "{sql}");

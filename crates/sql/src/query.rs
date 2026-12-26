@@ -22,6 +22,7 @@ use crate::print::sql_text;
 use crate::source::{Source, computed_name};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use snowmock_core::Ident as SfIdent;
 use snowmock_core::SfType;
@@ -124,6 +125,8 @@ struct Normalize<'a> {
     source: Option<Source<'a>>,
     /// `VALUES` lists given a made-up alias so far; keeps the aliases apart.
     values_seen: usize,
+    /// Whether the query reads staged files, so that `$1` is a column.
+    staged: bool,
 }
 
 impl VisitorMut for Normalize<'_> {
@@ -185,6 +188,9 @@ impl VisitorMut for Normalize<'_> {
         path_access(expr);
         semi_structured_constant(expr);
         sized_cast(expr);
+        if self.staged {
+            crate::staged::field(expr);
+        }
         match expr {
             Expr::Identifier(id) => canon_ident(id),
             Expr::CompoundIdentifier(ids) => ids.iter_mut().for_each(canon_ident),
@@ -214,6 +220,13 @@ impl VisitorMut for Normalize<'_> {
                 ..
             } => engine_cast(kind, inner, data_type),
             _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        if let SetExpr::Values(values) = query.body.as_mut() {
+            wrap_cells(values);
         }
         ControlFlow::Continue(())
     }
@@ -309,6 +322,77 @@ fn name_values_columns(factor: &mut TableFactor, seen: &mut usize) {
         columns,
         at: None,
     });
+}
+
+/// Whether the value of a cell can have no length or scale of its own.
+fn is_plain(cell: &Expr) -> bool {
+    match cell {
+        Expr::Value(value) => !matches!(value.value, sqlparser::ast::Value::Placeholder(_)),
+        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } => is_plain(inner),
+        Expr::BinaryOp { left, op, right } => {
+            *op != sqlparser::ast::BinaryOperator::StringConcat && is_plain(left) && is_plain(right)
+        }
+        Expr::Cast {
+            expr, data_type, ..
+        } => {
+            use sqlparser::ast::DataType;
+            let bare = matches!(
+                data_type,
+                DataType::Int(_)
+                    | DataType::Integer(_)
+                    | DataType::BigInt(_)
+                    | DataType::Decimal(_)
+                    | DataType::Numeric(_)
+                    | DataType::Float(_)
+                    | DataType::Double(_)
+                    | DataType::Boolean
+                    | DataType::Date
+            );
+            bare && is_plain(expr)
+        }
+        _ => false,
+    }
+}
+
+/// How many lists have a number, see [`wrap_cells`].
+static LISTS: AtomicU64 = AtomicU64::new(1);
+
+/// The function around the cells of a `VALUES` list, see [`wrap_cells`].
+pub const LIST_CELL: &str = "snowmock_list_cell";
+
+/// The engine plans a `VALUES` list only if the cells of a column agree in the
+/// length or scale that snowmock records for them, and a literal has none
+/// (#300). So in a list with several rows, the cells of each column in which
+/// one can have some go into a function, with a number that stands for the column.
+/// The engine crate gives them all one type with it.
+fn wrap_cells(values: &mut sqlparser::ast::Values) {
+    use sqlparser::ast::Value;
+    let [first, _, ..] = values.rows.as_slice() else {
+        return;
+    };
+    let is_default = |cell: &Expr| matches!(cell, Expr::Identifier(_));
+    let typed: Vec<bool> = (0..first.len())
+        .map(|at| {
+            let mut cells = values.rows.iter().filter_map(|row| row.get(at));
+            cells.any(|cell| !is_default(cell) && !is_plain(cell))
+        })
+        .collect();
+    if !typed.contains(&true) {
+        return;
+    }
+    // Two lists of a statement, one of a view perhaps, need different numbers.
+    let number = LISTS.fetch_add(1, Ordering::Relaxed) << 12;
+    for row in &mut values.rows {
+        for (at, cell) in row.iter_mut().enumerate() {
+            if !typed.get(at).copied().unwrap_or(false) || is_default(cell) {
+                continue;
+            }
+            let value = std::mem::replace(cell, Expr::value(Value::Null));
+            let column = number + u64::try_from(at).unwrap_or(0);
+            let column = Expr::value(Value::Number(column.to_string(), false));
+            *cell = call(LIST_CELL, vec![value, column]);
+        }
+    }
 }
 
 /// A number literal as Snowflake types it: the smallest `NUMBER(p,s)` that
@@ -1218,7 +1302,7 @@ fn result_name(item: &SelectItem) -> Option<String> {
 
 /// The engine names of the columns a query gives, when its SELECT list
 /// names them all (no wildcard); a set operation has those of its left side.
-fn known_columns(body: &SetExpr) -> Option<Vec<String>> {
+pub(crate) fn known_columns(body: &SetExpr) -> Option<Vec<String>> {
     match body {
         SetExpr::Select(select) => select
             .projection
@@ -1761,6 +1845,7 @@ fn cast_expr(text: Option<String>, ty: &str) -> snowmock_core::SfResult<Expr> {
         &mut Normalize {
             source: Source::new(&sql),
             values_seen: 0,
+            staged: false,
         },
     );
     Ok(expr)
@@ -1906,7 +1991,7 @@ impl Visitor for WrittenOut {
 /// A query over tables, normalised for the engine.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SqlQuery {
-    query: Box<Query>,
+    pub(crate) query: Box<Query>,
     /// Names defined by `WITH` anywhere in the query: not tables.
     ctes: BTreeSet<String>,
     /// Tables' names in the statement and what the query calls them instead.
@@ -1919,11 +2004,13 @@ impl SqlQuery {
     #[must_use]
     pub fn new(mut query: Query, sql: &str) -> Self {
         flatten::number_binds(&mut query, sql);
+        let staged = crate::staged::reads(&query);
         let _ = VisitMut::visit(
             &mut query,
             &mut Normalize {
                 source: Source::new(sql),
                 values_seen: 0,
+                staged,
             },
         );
         let mut ctes = CteNames(BTreeSet::new());
@@ -2330,6 +2417,20 @@ pub(crate) fn constant_text(expr: &Expr) -> Option<&str> {
     }
 }
 
+/// An expression over staged files, normalised like [`engine_expr`]'s.
+pub(crate) fn engine_tree(text: &str) -> snowmock_core::SfResult<Expr> {
+    let mut expr = limits::parse_expr(text)?;
+    let _ = VisitMut::visit(
+        &mut expr,
+        &mut Normalize {
+            source: None,
+            values_seen: 0,
+            staged: true,
+        },
+    );
+    Ok(expr)
+}
+
 /// [`engine_expr`] for an expression that is parsed already.
 pub(crate) fn engine_expr_of(mut expr: Expr) -> EngineExpr {
     let _ = VisitMut::visit(
@@ -2337,6 +2438,7 @@ pub(crate) fn engine_expr_of(mut expr: Expr) -> EngineExpr {
         &mut Normalize {
             source: None,
             values_seen: 0,
+            staged: false,
         },
     );
     EngineExpr(expr)
@@ -3058,11 +3160,15 @@ mod tests {
     #[test]
     fn values_lists_are_recognised() {
         assert!(query("values (1, 'a'), (2, null)").is_values());
+        let text = query("values (1, 'a'), (2 + x, null)")
+            .values_as_text()
+            .unwrap();
+        // The number of the first column, which isn't all literals.
+        let (_, rest) = text.split_once("snowmock_list_cell(1, ").unwrap();
+        let (column, _) = rest.split_once(')').unwrap();
         assert_eq!(
-            query("values (1, 'a'), (2 + x, null)")
-                .values_as_text()
-                .unwrap(),
-            r#"VALUES (CAST(1 AS VARCHAR), CAST('a' AS VARCHAR)), (CAST(2 + "X" AS VARCHAR), CAST(NULL AS VARCHAR))"#
+            text.replace(column, "#"),
+            r#"VALUES (CAST(snowmock_list_cell(1, #) AS VARCHAR), CAST('a' AS VARCHAR)), (CAST(snowmock_list_cell(2 + "X", #) AS VARCHAR), CAST(NULL AS VARCHAR))"#
         );
         assert!(!query("select 1").is_values());
     }

@@ -137,7 +137,6 @@ Expression type does not match column data type, expecting BINARY(8388608) but g
 > INSERT INTO ~n VALUES (x'41'), (NULL::VARCHAR)
 ERR 2013 22000 SQL compilation error:
 Invalid data type [VARCHAR(134217728)] in VALUES clause
-snowmock: ERR SNOWMOCK-0001
 
 > INSERT INTO ~n VALUES (x'42'), ('43')
 ERR 2013 22000 SQL compilation error:
@@ -145,14 +144,12 @@ Invalid data type [VARCHAR(2)] in VALUES clause
 
 > INSERT INTO ~n VALUES (NULL::VARCHAR), ('44')
 [{"#rows inserted":2}]
-snowmock: ERR SNOWMOCK-0001
 
 > INSERT INTO ~n VALUES (IFF(CURRENT_TIMESTAMP()::DATE > '2020-01-01', x'3431', x'42'))
 [{"#rows inserted":1}]
 
 > SELECT x::VARCHAR v FROM ~n ORDER BY v
 [{"V":"3431"},{"V":"44"},{"V":null}]
-snowmock: [{"V":"3431"}]
 
 > INSERT INTO ~w VALUES (x'41')
 ERR 2023 22000 SQL compilation error:
