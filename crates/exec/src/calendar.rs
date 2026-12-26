@@ -328,7 +328,7 @@ impl Planner {
         let part = match args.get(1) {
             None => Part::Month,
             Some(Expr::Literal(v, _)) if v.is_null() => return Ok(None),
-            Some(part) => last_day_part(part)?,
+            Some(part) => last_day_part(part, schema)?,
         };
         let part = lit(part.canonical());
         Ok(Some(self.call(which, vec![value.clone(), part])))
@@ -438,10 +438,18 @@ impl Planner {
 }
 
 /// The part of `LAST_DAY`, a string or a word.
-fn last_day_part(part: &Expr) -> Result<Part> {
+fn last_day_part(part: &Expr, schema: &DFSchema) -> Result<Part> {
     let name = match part {
         Expr::Literal(value, _) => value.try_as_str().flatten(),
-        Expr::Column(column) | Expr::OuterReferenceColumn(_, column) => Some(column.name.as_str()),
+        // A word reaches the engine as a column of that name. One that names a
+        // table, or is a column and no part, is a value.
+        Expr::Column(column) | Expr::OuterReferenceColumn(_, column)
+            if column.relation.is_none()
+                && (Part::parse(&column.name).is_some()
+                    || !schema.has_column_with_unqualified_name(&column.name)) =>
+        {
+            Some(column.name.as_str())
+        }
         _ => None,
     };
     let Some(name) = name else {
@@ -472,7 +480,8 @@ impl ExprPlanner for Planner {
         };
         let planned = self.plan(which, name, &expr.args, schema)?;
         Ok(PlannerResult::Planned(
-            planned.unwrap_or_else(|| lit(ScalarValue::Utf8(None))),
+            // An untyped NULL, which takes the type of what it stands beside.
+            planned.unwrap_or_else(|| lit(ScalarValue::Null)),
         ))
     }
 }

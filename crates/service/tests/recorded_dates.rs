@@ -508,3 +508,27 @@ fn calendar_over_columns() {
     let out = svc.execute(&token, "select dayname(null)").ok().unwrap();
     assert_eq!(out.columns[0].ty.to_string(), "VARCHAR(3)");
 }
+
+/// The NULL of a call over an untyped NULL goes beside a value of any type, and
+/// a column is no part of `LAST_DAY`.
+#[test]
+fn calendar_null_and_columns() {
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create table t (d date, week varchar)",
+        "insert into t values ('2024-02-10', 'year')",
+    ] {
+        column(&svc, &token, sql);
+    }
+    for call in [
+        "add_months(null, 1)",
+        "last_day(null)",
+        "next_day(null, 'mo')",
+    ] {
+        let sql = format!("select coalesce({call}, '2024-01-01'::date)::varchar");
+        assert_eq!(column(&svc, &token, &sql), ["2024-01-01"], "{call}");
+    }
+    let error = svc.execute(&token, "select last_day(d, t.week) from t");
+    assert_eq!(error.err().unwrap().error.code, "SNOWMOCK-0001");
+}
