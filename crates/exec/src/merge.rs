@@ -27,7 +27,7 @@ use crate::session_formats::Storing;
 use crate::table::ScanCounter;
 use crate::{
     Engine, Plan, Planning, ScanStats, StatementTime, TableInput, Target, assign, context,
-    engine_error, file_schema,
+    engine_error, file_schema, ungrouped,
 };
 
 /// What one `WHEN` clause does with the rows it takes. A pair is a column of
@@ -144,7 +144,8 @@ impl Engine {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&read, &tables, &counter, &time)?;
             sequence::register(&ctx, sequences);
-            let plan = Plan::new(&ctx, &sql, &time, &[]).await?;
+            let plan = Plan::new(&ctx, &sql, &time, &[]).await;
+            let plan = plan.map_err(ungrouped::in_written_query)?;
             Ok((plan, target, merge, time, counter))
         };
         self.run(

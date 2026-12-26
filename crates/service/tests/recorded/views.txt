@@ -1,0 +1,213 @@
+> CREATE OR REPLACE TABLE v_base (id INT NOT NULL, v VARCHAR(10), n NUMBER(10,2))
+ok
+
+> INSERT INTO v_base VALUES (1, 'a', 1.5), (2, 'b', 2.5), (3, NULL, NULL)
+[{"#rows inserted":3}]
+
+> CREATE OR REPLACE VIEW v1 AS SELECT id, v, n * 2 AS doubled FROM v_base WHERE id < 3
+ok
+
+> SELECT * FROM v1 ORDER BY id
+[{"DOUBLED":3,"ID":1,"V":"a"},{"DOUBLED":5,"ID":2,"V":"b"}]
+
+> CREATE OR REPLACE VIEW v2 (a, b) AS SELECT id, v FROM v_base
+ok
+
+> SELECT id FROM v2
+ERR 904 42000 SQL compilation error: error line 1 at position 7
+invalid identifier 'ID'
+
+> SELECT a FROM v2 ORDER BY a
+[{"A":1},{"A":2},{"A":3}]
+
+> CREATE OR REPLACE VIEW v2 (a) AS SELECT id, v FROM v_base
+ERR 2026 42601 SQL compilation error:
+Invalid column definition list
+snowmock: ok
+
+> CREATE OR REPLACE VIEW v2 (a COMMENT 'first', b COMMENT 'second') COMMENT='vc' AS SELECT id, v FROM v_base
+ok
+
+> SELECT a, b FROM v2 WHERE a = 1
+[{"A":1,"B":"a"}]
+
+> CREATE OR REPLACE TABLE v3_base (id INT, v VARCHAR)
+ok
+
+> INSERT INTO v3_base VALUES (1, 'a')
+[{"#rows inserted":1}]
+
+> CREATE OR REPLACE VIEW v3 AS SELECT * FROM v3_base
+ok
+
+> ALTER TABLE v3_base ADD COLUMN extra INT
+[{"status":"Statement executed successfully."}]
+
+> SELECT * FROM v3
+ERR 2057 42601 SQL compilation error:
+View definition for '~V3' declared 2 column(s), but view query produces 3 column(s).
+snowmock: [{"EXTRA":null,"ID":1,"V":"a"}]
+
+> ALTER TABLE v3_base DROP COLUMN extra
+[{"status":"Statement executed successfully."}]
+
+> SELECT * FROM v3
+[{"ID":1,"V":"a"}]
+
+> CREATE OR REPLACE VIEW v4 AS SELECT id, v FROM v3_base
+ok
+
+> ALTER TABLE v3_base DROP COLUMN v
+[{"status":"Statement executed successfully."}]
+
+> SELECT id FROM v4
+ERR 904 42000 SQL compilation error: error line 1 at position 40
+invalid identifier 'V'
+
+> CREATE OR REPLACE TABLE x0 (id INT)
+ok
+
+> CREATE OR REPLACE VIEW x1 AS SELECT id FROM x0
+ok
+
+> CREATE OR REPLACE VIEW x2 AS SELECT id FROM x1
+ok
+
+> CREATE OR REPLACE VIEW x3 AS SELECT id FROM x2
+ok
+
+> DROP TABLE x0
+[{"status":"X0 successfully dropped."}]
+
+> SELECT * FROM x1
+ERR 2037 42601 SQL compilation error:
+Failure during expansion of view 'X1': SQL compilation error:
+Object '~X0' does not exist or not authorized. Your primary role SNOWMOCK_CLAUDE_ROLE must have at least one privilege granted on TABLE ~X0.
+
+> SELECT * FROM x3
+ERR 2037 42601 SQL compilation error:
+Failure during expansion of view 'X3': SQL compilation error:
+Failure during expansion of view 'X2': SQL compilation error:
+Failure during expansion of view 'X1': SQL compilation error:
+Object '~X0' does not exist or not authorized. Your primary role SNOWMOCK_CLAUDE_ROLE must have at least one privilege granted on TABLE ~X0.
+
+> CREATE OR REPLACE TABLE x4 AS SELECT * FROM x2
+ERR 2037 42601 SQL compilation error:
+Failure during expansion of view 'X2': SQL compilation error:
+Failure during expansion of view 'X1': SQL compilation error:
+Object '~X0' does not exist or not authorized. Your primary role SNOWMOCK_CLAUDE_ROLE must have at least one privilege granted on TABLE ~X0.
+
+> CREATE OR REPLACE TABLE x0 (other INT)
+ok
+
+> CREATE OR REPLACE VIEW x1 AS SELECT other AS id FROM x0
+ok
+
+> SELECT * FROM x3
+[]
+
+> CREATE OR REPLACE TABLE e1 (id INT, v VARCHAR)
+ok
+
+> INSERT INTO e1 VALUES (1,'x')
+[{"#rows inserted":1}]
+
+> CREATE OR REPLACE VIEW e1v AS SELECT id, v::INT AS n FROM e1
+ok
+
+> SELECT * FROM e1v
+ERR 100038 22018 Numeric value 'x' is not recognized
+
+> CREATE OR REPLACE TABLE e2 AS SELECT * FROM e1v
+ERR 100038 22018 DML operation to table ~E2 failed on column N with error: Numeric value 'x' is not recognized
+snowmock: ERR 100038 22018 Numeric value 'x' is not recognized
+
+> CREATE OR REPLACE VIEW v8 AS SELECT id, v FROM v_base
+ok
+
+> INSERT INTO v8 VALUES (2, 'b')
+ERR 1759 42601 SQL compilation error:
+INSERT statement's target must be a table
+
+> INSERT OVERWRITE INTO v8 VALUES (2, 'b')
+ERR 1759 42601 SQL compilation error:
+INSERT statement's target must be a table
+
+> UPDATE v8 SET v = 'x'
+ERR 1759 42601 SQL compilation error:
+UPDATE statement's target must be a table
+
+> DELETE FROM v8
+ERR 1759 42601 SQL compilation error:
+DELETE statement's target must be a table
+
+> MERGE INTO v8 USING (SELECT 1 AS id) s ON v8.id = s.id WHEN MATCHED THEN DELETE
+ERR 1759 42601 SQL compilation error:
+MERGE statement's target must be a table
+
+> TRUNCATE TABLE v8
+ERR 2203 02000 SQL compilation error: Object found is of type 'VIEW', not specified type 'TABLE'.
+
+> CREATE OR REPLACE VIEW IF NOT EXISTS v15 AS SELECT 1 a
+ERR 1004 0A000 SQL compilation error:
+options IF NOT EXISTS and OR REPLACE are incompatible.
+
+> CREATE OR REPLACE VIEW v15 AS SELECT 1/0 a
+ok
+
+> SELECT * FROM v15
+ERR 100051 22012 Division by zero
+
+> CREATE OR REPLACE VIEW v14 AS SELECT table_name FROM information_schema.tables WHERE table_name = 'V_BASE'
+ok
+
+> SELECT * FROM v14
+[{"TABLE_NAME":"V_BASE"}]
+
+> CREATE OR REPLACE VIEW v16 AS SELECT 1 a, 2 b
+ok
+
+> SELECT x.a FROM v16 x
+[{"A":1}]
+
+> SELECT v16.a FROM v16 x
+ERR 904 42000 SQL compilation error: error line 1 at position 7
+invalid identifier 'V16.A'
+
+> SELECT zz FROM v16
+ERR 904 42000 SQL compilation error: error line 1 at position 7
+invalid identifier 'ZZ'
+
+> SELECT p FROM v16 AS q (p, r)
+[{"P":1}]
+
+> CREATE OR REPLACE SEQUENCE vsq
+ok
+
+> CREATE OR REPLACE VIEW v12 AS SELECT vsq.nextval AS a
+ok
+
+> SELECT * FROM v12
+[{"A":1}]
+snowmock: ERR 904 42000 SQL compilation error:
+invalid identifier 'VSQ.NEXTVAL'
+
+> CREATE OR REPLACE STAGE vst
+ok
+
+> CREATE OR REPLACE VIEW v13 AS SELECT $1 AS a FROM @vst
+ok
+
+> SELECT * FROM v13
+[]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT * FROM v1 SAMPLE (100) ORDER BY 1
+[{"DOUBLED":3,"ID":1,"V":"a"},{"DOUBLED":5,"ID":2,"V":"b"}]
+snowmock: ERR SNOWMOCK-0001
+
+> CREATE OR REPLACE VIEW ov AS SELECT id FROM v_base ORDER BY id DESC LIMIT 1
+ok
+
+> SELECT * FROM ov
+[{"ID":3}]

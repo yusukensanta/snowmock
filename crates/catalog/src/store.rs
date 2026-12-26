@@ -41,6 +41,21 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
 
     /// Creates a table. Errors with 002003 if the schema does not exist.
     fn create_table(&self, table: Table, mode: CreateMode) -> SfResult<Created>;
+    /// Creates a table that has `parts` from the start, unless it exists and
+    /// stays. A reader can see it empty between the two steps.
+    fn create_filled_table(
+        &self,
+        table: Table,
+        mode: CreateMode,
+        parts: Vec<PartitionMeta>,
+    ) -> SfResult<Created> {
+        let key = [&table.database, &table.schema, &table.name].map(Clone::clone);
+        let created = self.create_table(table, mode)?;
+        if created != Created::AlreadyExisted {
+            self.add_partitions((&key[0], &key[1], &key[2]), parts)?;
+        }
+        Ok(created)
+    }
     /// Drops a table. Returns whether it existed.
     fn drop_table(&self, database: &str, schema: &str, name: &str) -> SfResult<bool>;
     /// Looks up a table.

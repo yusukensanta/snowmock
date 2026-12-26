@@ -3,14 +3,14 @@
 //!
 //! A file is a script. `> ` starts a statement (its other lines are indented
 //! by two spaces), and what follows is Snowflake's answer: the rows as JSON,
-//! `ok` for a `CREATE`, or `ERR <code> <SQLSTATE> <message>`. `~` stands for
+//! `ok` for a `CREATE`, a line for each column of a `DESCRIBE`, or `ERR <code> <SQLSTATE> <message>`. `~` stands for
 //! the schema the script ran in, and `#` for `number of ` in a column's name.
 //! Where snowmock answers something else, `snowmock: ` and its answer follow:
 //! these are the known differences, described in `docs/internals/merge.md`,
-//! `micro-partitions.md`, `joins.md`, `casts.md` and `arithmetic.md`.
+//! `micro-partitions.md`, `joins.md`, `casts.md`, `arithmetic.md` and
+//! `views-and-ctas.md`.
 //!
-//! Recorded on 2026-12-25 (`union_by_name` on 2026-12-26) against Snowflake 10.44,
-//! each file in one session.
+//! Recorded on 2026-12-25 and 2026-12-26 against Snowflake 10.44, each file in one session.
 //! `SNOWMOCK_RECORDED=print` prints every difference instead of failing.
 
 #![allow(clippy::unwrap_used)]
@@ -121,9 +121,45 @@ fn date(days: i64) -> String {
     format!("{year:04}-{month:02}-{:02}", doy - (153 * mp + 2) / 5 + 1)
 }
 
+/// What `DESCRIBE TABLE` says of each column, on a line of its own.
+fn described(out: &QueryOutcome) -> String {
+    let cell = |row: &[Value], column: &str| -> String {
+        let at = out.columns.iter().position(|c| c.name == column).unwrap();
+        match &row[at] {
+            Value::Null => String::new(),
+            Value::Text(text) => text.clone(),
+            other => json(other),
+        }
+    };
+    let line = |row: &Vec<Value>| {
+        let mut line = format!("{} {}", cell(row, "name"), cell(row, "type"));
+        line += if cell(row, "null?") == "Y" {
+            " null"
+        } else {
+            " not null"
+        };
+        for (column, shown) in [("default", " default "), ("comment", " comment ")] {
+            let value = cell(row, column);
+            if !value.is_empty() {
+                write!(line, "{shown}{value}").unwrap();
+            }
+        }
+        for key in ["primary key", "unique key"] {
+            if cell(row, key) == "Y" {
+                write!(line, " {}", key.replace("unique key", "unique")).unwrap();
+            }
+        }
+        line.replace(SCHEMA, "~")
+    };
+    out.rows.iter().map(line).collect::<Vec<_>>().join("\n")
+}
+
 fn answer(sql: &str, out: &QueryOutcome) -> String {
     if sql.to_ascii_uppercase().starts_with("CREATE") {
         return "ok".into();
+    }
+    if sql.to_ascii_uppercase().starts_with("DESCRIBE") {
+        return described(out);
     }
     let rows: Vec<String> = out
         .rows
@@ -163,8 +199,13 @@ fn comparable(answer: &str) -> String {
     {
         return text.into();
     }
-    // Where the parser stops, and what it says.
-    if answer.starts_with("ERR 1003 ") && answer.contains("sql parser error") {
+    if let Some(rest) = answer.strip_prefix("ERR 1104 42601 ")
+        && let Some((_, column)) = rest.split_once('\n')
+    {
+        return format!("ERR 1104 42601 {column}");
+    }
+    // Where a parser stops, and what it says: sqlparser, or one of our own.
+    if answer.starts_with("ERR 1003 ") && answer.contains("\nsyntax error: ") {
         return "ERR 1003".into();
     }
     // What the engine says about a query it can't run.
@@ -239,6 +280,8 @@ recorded! {
     binary_functions
     binary_mixes
     binary_variant
+    comments
+    create_table_as_and_like
     defaults_and_conditions
     delete
     delete_using
@@ -259,10 +302,12 @@ recorded! {
     sums
     scalar_subqueries
     star_arguments
+    ungrouped_columns
     union_by_name
     unique_keys
     update
     update_casts
     update_from
+    views
     windows_subqueries_and_joins
 }

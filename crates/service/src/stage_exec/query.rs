@@ -8,9 +8,10 @@
 
 use std::collections::BTreeMap;
 
+use snowmock_core::stack::on_stack;
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_exec::load;
-use snowmock_exec::{ColumnSpec, HeldColumn, TableInput};
+use snowmock_exec::{ColumnSpec, HeldColumn, TableInput, Texts};
 use snowmock_sql::stage::{OptionValue, is_staged};
 use snowmock_sql::{ObjName, STAGED_METADATA, SqlQuery, StagedRead};
 use snowmock_storage::stage::StageStore;
@@ -23,6 +24,7 @@ use super::{
 };
 use crate::Mode;
 use crate::catalog_exec::CatalogExec;
+use crate::views::Expanded;
 
 /// What a statement needs to read staged files.
 #[derive(Clone, Copy)]
@@ -42,6 +44,26 @@ impl<'a> Staging<'a> {
 
 /// The database and schema of the tables that hold staged records.
 const HELD: [&str; 2] = ["SNOWMOCK", "STAGED"];
+
+/// What the texts are that an `INSERT` stores which reads `tables`, if one of
+/// them has the fields of a staged CSV file. The table of a `COPY` is none: the
+/// `COPY` knows what its files are.
+pub(crate) fn texts_of(tables: &[TableInput]) -> Option<Texts> {
+    let (mut csv, mut other) = (false, false);
+    for table in tables {
+        if table.name[..2] != HELD || table.name == super::RECORDS {
+            other = true;
+            continue;
+        }
+        // Without a field that is read, a file gives no text.
+        for field in table.columns.iter().filter(|c| c.name.starts_with('$')) {
+            let text = matches!(field.ty, SfType::Varchar { .. });
+            csv |= text;
+            other |= !text;
+        }
+    }
+    csv.then_some(if other { Texts::Mixed } else { Texts::Csv })
+}
 
 /// The name that Snowflake's errors have for the table of staged records
 /// (recorded 2026-12-25).
@@ -75,13 +97,15 @@ fn metadata_type(name: &str) -> SfType {
 impl CatalogExec<'_> {
     /// If `query` reads staged files: the query over the tables that hold
     /// them, which are added to `inputs`, the tables that it reads, and to
-    /// `names`, what the query calls them.
+    /// `names`, what the query calls them. `depth` is the stack that the
+    /// query's trees need.
     pub(crate) fn with_staged(
         &self,
         query: &SqlQuery,
+        depth: usize,
         names: &mut Vec<(ObjName, [String; 3])>,
         inputs: &mut Vec<TableInput>,
-    ) -> SfResult<Option<SqlQuery>> {
+    ) -> SfResult<Option<Expanded>> {
         if !query.reads_staged() {
             return Ok(None);
         }
@@ -97,7 +121,10 @@ impl CatalogExec<'_> {
             let own = columns.filter(|name| *name != snowmock_sql::ROW_NUMBER);
             Some(own.cloned().collect())
         };
-        let (query, reads) = query.with_staged(&resolve, &columns)?;
+        let (query, reads) = on_stack(depth, || {
+            let (query, reads) = query.with_staged(&resolve, &columns)?;
+            Ok::<_, SfError>((Expanded::new(query, depth), reads))
+        })??;
         for read in reads {
             let held = self.staged_records(&read)?;
             names.push((read.name, held.name.clone()));

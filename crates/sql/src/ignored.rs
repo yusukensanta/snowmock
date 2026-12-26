@@ -14,7 +14,10 @@
 use std::ops::ControlFlow;
 
 use snowmock_core::{SfError, SfResult};
-use sqlparser::ast::{Join, LockType, Query, Select, TableFactor, TableVersion, Visit, Visitor};
+use sqlparser::ast::{
+    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Join, LockType, Query, Select,
+    TableFactor, TableVersion, Visit, Visitor,
+};
 
 /// Fails if `tree`, a statement or a query, holds a clause at any depth that the engine
 /// would drop.
@@ -89,6 +92,24 @@ impl Visitor for Ignored {
         ControlFlow::Continue(())
     }
 
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<SfError> {
+        // Snowflake counts the rows without a NULL (recorded 2026-12-26), the
+        // engine those of a subquery with one too.
+        if let Expr::Function(function) = expr
+            && let FunctionArguments::List(list) = &function.args
+            && function.name.to_string().eq_ignore_ascii_case("count")
+            && list.args.iter().any(|arg| {
+                matches!(
+                    arg,
+                    FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(_))
+                )
+            })
+        {
+            return refuse("COUNT(<name>.*)");
+        }
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<SfError> {
         let Select {
             select_token: _,
@@ -114,9 +135,9 @@ impl Visitor for Ignored {
             distribute_by: _,
             sort_by: _,
             having: _,
-            named_window: _,
+            named_window,
             qualify: _,
-            // Where `WINDOW` stands, and whether `FROM` comes first, change no result.
+            // Whether `FROM` comes first changes no result.
             window_before_qualify: _,
             value_table_mode,
             flavor: _,
@@ -135,6 +156,17 @@ impl Visitor for Ignored {
         }
         if !connect_by.is_empty() {
             return refuse("CONNECT BY");
+        }
+        if let Some(window) = named_window.first() {
+            // Snowflake's grammar has no `WINDOW` (recorded 2026-12-26).
+            return ControlFlow::Break(SfError::new(
+                "001003",
+                "42000",
+                format!(
+                    "SQL compilation error:\nsyntax error unexpected '{}'.",
+                    window.0
+                ),
+            ));
         }
         if value_table_mode.is_some() {
             return refuse("SELECT AS STRUCT and SELECT AS VALUE");
@@ -269,6 +301,11 @@ mod tests {
     fn clauses_that_the_engine_would_drop_are_refused() {
         for (sql, clause) in [
             ("select count(*) from t at(offset => -3600)", "Time Travel"),
+            ("select count(t.*) from t", "COUNT(<name>.*)"),
+            (
+                "select Count(distinct x.*) from (select * from t) x",
+                "COUNT(<name>.*)",
+            ),
             (
                 "select count(*) from t at(timestamp => '2001-01-01'::timestamp)",
                 "Time Travel",

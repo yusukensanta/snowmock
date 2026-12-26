@@ -623,8 +623,8 @@ fn date_part(function: &Function) -> Option<&Expr> {
         return None;
     };
     let at = match name.to_ascii_lowercase().as_str() {
-        "date_part" | "datepart" | "date_trunc" | "dateadd" | "timeadd" | "timestampadd"
-        | "datediff" | "timediff" | "timestampdiff" => 0,
+        "date_part" | "date_trunc" | "dateadd" | "timeadd" | "timestampadd" | "datediff"
+        | "timediff" | "timestampdiff" => 0,
         "last_day" => 1,
         _ => return None,
     };
