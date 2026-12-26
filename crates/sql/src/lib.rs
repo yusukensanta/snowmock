@@ -61,6 +61,7 @@ mod query;
 mod results;
 mod sample;
 mod schema_options;
+pub mod script;
 mod select;
 mod sequence;
 mod session;

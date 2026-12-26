@@ -35,13 +35,7 @@ pub(crate) fn text(
                 let is_null = matches!(value, Value::Null);
                 match variables::text(&value) {
                     Some(text) if !is_null && !text.is_empty() => text,
-                    _ => {
-                        return Err(SfError::new(
-                            "092238",
-                            "P0000",
-                            "Executing NULL or empty statement is not permitted.",
-                        ));
-                    }
+                    _ => return Err(empty()),
                 }
             }
         };
@@ -52,6 +46,15 @@ pub(crate) fn text(
         "42601",
         "SQL compilation error: error line 1 at position 0\nstatement is too large",
     ))
+}
+
+/// Snowflake's error for a text that is NULL or empty.
+pub(crate) fn empty() -> SfError {
+    SfError::new(
+        "092238",
+        "P0000",
+        "Executing NULL or empty statement is not permitted.",
+    )
 }
 
 /// Refuses what a driver does itself when it reads the statement: it doesn't see

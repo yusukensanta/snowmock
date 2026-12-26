@@ -19,6 +19,11 @@ fn execute_immediate() {
     );
 }
 
+#[test]
+fn blocks() {
+    replay("blocks", include_str!("recorded_scripting/blocks.txt"));
+}
+
 /// Binds of a driver, which the recordings don't have.
 #[test]
 fn a_bind_can_be_the_text_and_belongs_to_the_text() {
