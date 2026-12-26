@@ -34,10 +34,10 @@ use sqlparser::ast::{
     Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
     JoinConstraint, JoinOperator, LambdaFunction, LimitClause, ObjectName, ObjectNamePart,
     OneOrManyWithParens, Query, RenameSelectItem, Select, SelectItem,
-    SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, TableAlias, TableAliasColumnDef,
-    TableFactor, TableWithJoins, TimezoneInfo, Top, TopQuantity, Values, Visit, VisitMut, Visitor,
-    VisitorMut, WildcardAdditionalOptions, WindowFrameBound, WindowSpec, WindowType,
-    visit_relations,
+    SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, TableAlias,
+    TableAliasColumnDef, TableFactor, TableWithJoins, TimezoneInfo, Top, TopQuantity, Values,
+    Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions, WindowFrameBound, WindowSpec,
+    WindowType, visit_relations,
 };
 
 use crate::names::ObjName;

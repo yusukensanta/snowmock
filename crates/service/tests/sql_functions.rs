@@ -376,7 +376,6 @@ fn a_body_calls_context_functions() {
         ),
         ("select * from elsewhere.v", &["HOME|ELSEWHERE"]),
     ]);
-    ]);
 }
 
 /// Table functions, where the recordings have nothing.
