@@ -1001,7 +1001,7 @@
 - { id: 'fn.parse_document_snowflake_cortex', kind: function, name: 'PARSE_DOCUMENT (SNOWFLAKE.CORTEX)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/parse_document-snowflake-cortex', level: L0, crate: null }
 - { id: 'fn.parse_ip', kind: function, name: 'PARSE_IP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/parse_ip', level: L0, crate: null }
 - { id: 'fn.parse_json', kind: function, name: 'PARSE_JSON', docs: 'https://docs.snowflake.com/en/sql-reference/functions/parse_json', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
-- { id: 'fn.parse_url', kind: function, name: 'PARSE_URL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/parse_url', level: L0, crate: null }
+- { id: 'fn.parse_url', kind: function, name: 'PARSE_URL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/parse_url', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.parse_xml', kind: function, name: 'PARSE_XML', docs: 'https://docs.snowflake.com/en/sql-reference/functions/parse_xml', level: L0, crate: null }
 - { id: 'fn.percent_rank', kind: function, name: 'PERCENT_RANK', docs: 'https://docs.snowflake.com/en/sql-reference/functions/percent_rank', level: L0, measured: same, crate: null }
 - { id: 'fn.percentile_cont', kind: function, name: 'PERCENTILE_CONT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/percentile_cont', level: L2, crate: snowmock-exec, internals_note: docs/internals/arithmetic.md }

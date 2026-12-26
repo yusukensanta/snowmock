@@ -55,7 +55,7 @@ use super::functions::{
 };
 use super::implicit::{self, As, comparison, read_variant, sides, with_binary};
 use super::object_agg::OBJECT_AGG;
-use super::{array_union, arrays, as_number, counting, extreme, gives_lists, path};
+use super::{array_union, arrays, as_number, counting, extreme, gives_lists, path, url};
 use crate::ltz::{input_schema, map_named};
 use crate::timestamp_tz::is_timestamp_tz;
 use crate::{collecting, events, literal, mixed_bytes, sized};
@@ -74,6 +74,7 @@ fn ours(name: &str) -> bool {
         || construct::is_ours(name)
         || arrays::is_ours(name)
         || as_number::is_ours(name)
+        || name == url::NAME
         || gives_lists(name)
         || crate::regexp::gives_array(name)
         || matches!(name, compare::KEY | compare::COUNT_KEY)

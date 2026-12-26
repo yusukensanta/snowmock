@@ -37,6 +37,7 @@ mod printed;
 mod rewrite;
 mod split_to_table;
 pub(crate) mod typed;
+mod url;
 
 pub(crate) use arrays::invalid_types;
 pub(crate) use functions::SCALAR;
@@ -89,7 +90,7 @@ pub(crate) fn register(ctx: &SessionContext) {
         .chain(as_number::functions())
         .chain(split_to_table::functions())
         .chain(compare::functions())
-        .chain([flatten::function()])
+        .chain([flatten::function(), url::function()])
         .chain(implicit::markers())
         .chain([implicit::ordered_function()]);
     for f in [

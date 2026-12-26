@@ -1546,7 +1546,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`PARSE_DOCUMENT (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/parse_document-snowflake-cortex) | Not supported |
 | [`PARSE_IP`](https://docs.snowflake.com/en/sql-reference/functions/parse_ip) | Not supported |
 | [`PARSE_JSON`](https://docs.snowflake.com/en/sql-reference/functions/parse_json) | Emulated |
-| [`PARSE_URL`](https://docs.snowflake.com/en/sql-reference/functions/parse_url) | Not supported |
+| [`PARSE_URL`](https://docs.snowflake.com/en/sql-reference/functions/parse_url) | Emulated |
 | [`PARSE_XML`](https://docs.snowflake.com/en/sql-reference/functions/parse_xml) | Not supported |
 | [`PERCENTILE_CONT`](https://docs.snowflake.com/en/sql-reference/functions/percentile_cont) | Emulated |
 | [`PERCENTILE_DISC`](https://docs.snowflake.com/en/sql-reference/functions/percentile_disc) | Emulated |
