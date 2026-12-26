@@ -72,7 +72,7 @@ pub fn view_definition(definition: &str) -> SfResult<ViewDefinition> {
     };
     // A clause that the engine would drop is refused in a view's query too (#354).
     crate::ignored::check(&query)?;
-    crate::flatten::check(&query)?;
+    crate::check_functions(&query)?;
     select::reject_sign_stacks(&query)?;
     Ok(ViewDefinition {
         columns,

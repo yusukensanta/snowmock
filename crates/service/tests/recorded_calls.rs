@@ -246,3 +246,36 @@ fn text_matching() {
         include_str!("recorded_calls/text_matching.txt"),
     );
 }
+
+/// `TO_BOOLEAN`, `TRY_TO_BOOLEAN` and `UUID_STRING` (#569).
+#[test]
+fn booleans_and_uuids() {
+    replay(
+        "booleans_and_uuids",
+        include_str!("recorded_calls/booleans_and_uuids.txt"),
+    );
+}
+
+/// Recorded: each row and each call has its own random UUID.
+#[test]
+fn a_random_uuid_is_new_each_time() {
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create table d.public.u (i int, a varchar(36) default uuid_string(), b varchar(36) default uuid_string())",
+        "insert into d.public.u (i) values (1), (2), (3)",
+    ] {
+        assert!(svc.execute(&token, sql).is_ok(), "{sql}");
+    }
+    for sql in [
+        "select count(distinct x) from (select a x from d.public.u union all select b from d.public.u)",
+        "select count(distinct x) from (select uuid_string() x from d.public.u union all select uuid_string() from d.public.u)",
+    ] {
+        let out = svc.execute(&token, sql).unwrap();
+        assert!(
+            matches!(&out.rows[0][0], Value::Number { unscaled: 6, .. }),
+            "{sql}: {:?}",
+            out.rows
+        );
+    }
+}
