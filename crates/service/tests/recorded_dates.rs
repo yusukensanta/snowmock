@@ -37,8 +37,6 @@ fn compared(recorded: &str) -> String {
     }
     // Snowflake breaks the line after these words, snowmock not everywhere.
     text = text.replace("compilation error:\\n", "compilation error: ");
-    // Snowflake breaks the line after these words, snowmock not everywhere.
-    text = text.replace("compilation error:\\n", "compilation error: ");
     if let Some(at) = text.find("error line ") {
         let end = text[at..].find("\\n").unwrap_or(text.len() - at);
         text.replace_range(at..at + end, "error line");

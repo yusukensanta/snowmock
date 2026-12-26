@@ -557,6 +557,34 @@ fn size(text: &str) -> Option<(u8, u8)> {
     Some((precision.parse().ok()?, scale.parse().ok()?))
 }
 
+/// Whether `text`, what a cast to `NUMBER(precision, scale)` reads of `value`,
+/// has too many digits for it.
+fn cast_overflow(text: &str, precision: u8, scale: u8, value: &Json) -> Option<SfError> {
+    // Snowflake takes no space but those of ASCII around a number.
+    if !text.is_ascii() {
+        return Some(failed_cast(value, "FIXED"));
+    }
+    let text = text.trim();
+    // Cutting a long fraction would cut an exponent off with it.
+    let counted = match Value::numeric_literal(text) {
+        Some(Value::Number { unscaled, scale: s }) if text.contains(['e', 'E']) => {
+            Some(Number::Fixed { unscaled, scale: s }.text())
+        }
+        _ => Some(text.to_string()),
+    };
+    counted
+        .and_then(|text| too_many_digits(&text, precision, scale))
+        .or_else(|| {
+            // Too long to be counted in digits, so far past the limit.
+            let size = text.parse::<f64>().ok()?.abs();
+            let limit = 10f64.powi(i32::from(precision) - i32::from(scale));
+            (size.is_finite() && size >= limit * 1.000_001).then(|| match value {
+                Json::Number(number) => out_of_range(*number),
+                _ => failed_cast(value, "FIXED"),
+            })
+        })
+}
+
 /// The error of a cast of `value` to a `NUMBER` that is too narrow for it,
 /// where `rounded` says so of its digits: a string is named as a string, and a
 /// double isn't rounded (recorded 2026-12-26, #530).
@@ -865,7 +893,7 @@ impl ScalarUDFImpl for Function {
                     let text = scalar(v, target, zone, format)?;
                     match text
                         .as_deref()
-                        .and_then(|t| too_many_digits(t, precision, scale))
+                        .and_then(|t| cast_overflow(t, precision, scale, &value))
                     {
                         Some(e) => Err(too_narrow(&value, e)),
                         None => Ok(text),
