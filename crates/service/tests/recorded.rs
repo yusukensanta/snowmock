@@ -284,6 +284,7 @@ recorded! {
     binary_variant
     comments
     computed_once
+    connect_by
     create_table_as_and_like
     ctes
     ctas_typed

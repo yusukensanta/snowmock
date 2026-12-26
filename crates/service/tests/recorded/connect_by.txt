@@ -1,0 +1,113 @@
+> CREATE TABLE ~h (id INT, parent INT, name VARCHAR(10))
+ok
+
+> INSERT INTO ~h VALUES (1,NULL,'root'),(2,1,'a'),(3,1,'b'),(4,2,'c')
+[{"#rows inserted":4}]
+
+> select id, parent, level from ~h start with parent is null connect by parent = prior id order by id
+[{"ID":1,"LEVEL":1,"PARENT":null},{"ID":2,"LEVEL":2,"PARENT":1},{"ID":3,"LEVEL":2,"PARENT":1},{"ID":4,"LEVEL":3,"PARENT":2}]
+
+> select * from ~h start with id = 1 connect by prior id = parent order by id
+[{"ID":1,"NAME":"root","PARENT":null},{"ID":2,"NAME":"a","PARENT":1},{"ID":3,"NAME":"b","PARENT":1},{"ID":4,"NAME":"c","PARENT":2}]
+
+> select *, level from ~h start with id = 1 connect by prior id = parent order by id
+[{"ID":1,"LEVEL":1,"NAME":"root","PARENT":null},{"ID":2,"LEVEL":2,"NAME":"a","PARENT":1},{"ID":3,"LEVEL":2,"NAME":"b","PARENT":1},{"ID":4,"LEVEL":3,"NAME":"c","PARENT":2}]
+
+> select id, level from ~h start with id in (1, 2) connect by parent = prior id order by id, level
+[{"ID":1,"LEVEL":1},{"ID":2,"LEVEL":1},{"ID":2,"LEVEL":2},{"ID":3,"LEVEL":2},{"ID":4,"LEVEL":2},{"ID":4,"LEVEL":3}]
+
+> select id, level from ~h connect by parent = prior id order by id, level
+[{"ID":1,"LEVEL":1},{"ID":2,"LEVEL":1},{"ID":2,"LEVEL":2},{"ID":3,"LEVEL":1},{"ID":3,"LEVEL":2},{"ID":4,"LEVEL":1},{"ID":4,"LEVEL":2},{"ID":4,"LEVEL":3}]
+
+> select id, level from ~h where id > 2 start with id = 1 connect by parent = prior id order by id
+[{"ID":3,"LEVEL":2},{"ID":4,"LEVEL":3}]
+
+> select id, level as l from ~h start with id = 4 connect by id = prior parent order by l
+[{"ID":4,"L":1},{"ID":2,"L":2},{"ID":1,"L":3}]
+
+> select id, level + 1 as n, level as "Level", case when level = 1 then 'r' else 'c' end as k from ~h start with id = 1 connect by parent = prior id order by n, id
+[{"ID":1,"K":"r","Level":1,"N":2},{"ID":2,"K":"c","Level":2,"N":3},{"ID":3,"K":"c","Level":2,"N":3},{"ID":4,"K":"c","Level":3,"N":4}]
+
+> select id, level from ~h start with name = 'nobody' connect by parent = prior id
+[]
+
+> select h.id, level from ~h as h start with h.id = 2 connect by prior h.id = h.parent order by 1
+[{"ID":2,"LEVEL":1},{"ID":4,"LEVEL":2}]
+
+> with t as (select * from ~h) select x.id, level from t as x start with x.id = 1 connect by x.parent = prior x.id order by 1
+[{"ID":1,"LEVEL":1},{"ID":2,"LEVEL":2},{"ID":3,"LEVEL":2},{"ID":4,"LEVEL":3}]
+
+> select count(*) as c from ~h start with id = 1 connect by parent = prior id
+[{"C":4}]
+
+> select distinct level from ~h start with id = 1 connect by parent = prior id order by 1
+[{"LEVEL":1},{"LEVEL":2},{"LEVEL":3}]
+
+> select id from ~h start with id = 1 connect by parent = prior id order by level
+ERR 904 42000 SQL compilation error: error line 1 at position 103
+invalid identifier 'LEVEL'
+
+> select id from ~h where level = 2 start with id = 1 connect by parent = prior id
+ERR 904 42000 SQL compilation error: error line 1 at position 53
+invalid identifier 'LEVEL'
+
+> select id, level from ~h start with id = 1 connect by parent = prior id order by name desc
+ERR 904 42000 SQL compilation error: error line 1 at position 110
+invalid identifier 'NAME'
+
+> CREATE TABLE ~lv (id INT, parent INT, level INT)
+ok
+
+> INSERT INTO ~lv VALUES (1,NULL,99),(2,1,99)
+[{"#rows inserted":2}]
+
+> select id, level from ~lv start with parent is null connect by parent = prior id order by id
+[{"ID":1,"LEVEL":1},{"ID":2,"LEVEL":2}]
+
+> CREATE TABLE ~cyc (id INT, parent INT)
+ok
+
+> INSERT INTO ~cyc VALUES (1,2),(2,1),(3,3)
+[{"#rows inserted":3}]
+
+> select id from ~cyc start with id = 1 connect by parent = prior id
+ERR SNOWMOCK-0001
+
+> select id from ~cyc start with id = 3 connect by parent = prior id
+ERR SNOWMOCK-0001
+
+> select id from ~h connect by parent = id
+ERR SNOWMOCK-0001
+
+> select id from ~h start with id = 1 connect by parent = prior id and name <> 'a'
+ERR SNOWMOCK-0001
+
+> select id, connect_by_root name from ~h start with id = 1 connect by parent = prior id
+ERR SNOWMOCK-0001
+
+> CREATE TABLE ~ht AS SELECT *, level AS l FROM ~h START WITH id = 1 CONNECT BY parent = PRIOR id
+ok
+
+> DESCRIBE TABLE ~ht
+ID NUMBER(38,0) null
+PARENT NUMBER(38,0) null
+NAME VARCHAR(10) null
+L NUMBER(38,0) null
+
+> CREATE VIEW ~hv AS SELECT id, level AS l FROM ~h START WITH id = 1 CONNECT BY parent = PRIOR id
+ok
+
+> select * from ~hv order by id
+[{"ID":1,"L":1},{"ID":2,"L":2},{"ID":3,"L":2},{"ID":4,"L":3}]
+
+> select id, l from (select id, level as l from ~h start with id = 1 connect by parent = prior id) q where l > 2
+[{"ID":4,"L":3}]
+
+> select id from ~cyc start with id = 1 connect by parent = prior id
+ERR SNOWMOCK-0001
+
+> select id from ~h start with id = 1 connect by parent = prior id order by h.id
+ERR SNOWMOCK-0001
+
+> select id, sys_connect_by_path(name, '/') from ~h start with id = 1 connect by parent = prior id
+ERR SNOWMOCK-0001

@@ -35,6 +35,7 @@ mod coerce;
 mod collecting;
 mod comparisons;
 mod concat;
+mod connect_path;
 mod convert_timezone;
 mod correlated;
 mod date_add;
@@ -988,7 +989,7 @@ fn context(
         .chain(number_funcs::functions())
         .chain(seeded::functions())
         .chain(sized::functions())
-        .chain(widen::functions())
+        .chain([widen::functions(), connect_path::functions()].concat())
         .chain([
             time_scale::function(),
             timestamp_scale::function(),

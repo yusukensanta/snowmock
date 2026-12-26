@@ -69,12 +69,12 @@ pub fn view_definition(definition: &str) -> SfResult<ViewDefinition> {
         return Err(SfError::not_supported("a view that reads staged files"));
     }
     let mut statements = limits::parse(&text)?;
-    let (Some(Statement::Query(query)), true) = (statements.pop(), statements.is_empty()) else {
-        return Err(SfError::new(
-            "001003",
-            "42000",
-            "SQL compilation error:\nsyntax error: a view needs one query",
-        ));
+    let (Some(mut statement), true) = (statements.pop(), statements.is_empty()) else {
+        return Err(one_query());
+    };
+    crate::connect_by::rewrite(&mut statement)?;
+    let Statement::Query(query) = statement else {
+        return Err(one_query());
     };
     // A clause that the engine would drop is refused in a view's query too (#354).
     crate::ignored::check(&query)?;
@@ -86,6 +86,14 @@ pub fn view_definition(definition: &str) -> SfResult<ViewDefinition> {
         has_unnamed: has_unnamed(&query),
         query: SqlQuery::new(*query, &text),
     })
+}
+
+fn one_query() -> SfError {
+    SfError::new(
+        "001003",
+        "42000",
+        "SQL compilation error:\nsyntax error: a view needs one query",
+    )
 }
 
 fn has_binds(query: &Query) -> bool {
