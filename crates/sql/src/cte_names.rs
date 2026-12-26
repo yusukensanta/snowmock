@@ -14,8 +14,8 @@ use std::ops::ControlFlow;
 
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
-    Ident, ObjectName, ObjectNamePart, Query, SetExpr, SetOperator, Statement, TableAlias,
-    TableFactor, Visit, VisitMut, VisitorMut, With,
+    Ident, ObjectName, ObjectNamePart, Query, SetExpr, SetOperator, SetQuantifier, Statement,
+    TableAlias, TableFactor, Visit, VisitMut, VisitorMut, With,
 };
 
 use crate::query::{canon_ident, is_by_name};
@@ -31,12 +31,23 @@ pub(crate) fn check(statement: &Statement) -> SfResult<()> {
     for mut query in queries {
         let mut walk = Walk::default();
         let _ = VisitMut::visit(&mut query, &mut walk);
-        if let Some(name) = walk.invalid {
-            return Err(SfError::new(
-                "001100",
-                "42601",
-                format!("SQL compilation error:\n'{name}' is an invalid Recursive CTE"),
-            ));
+        match walk.invalid {
+            Some(Invalid::Recursion(name)) => {
+                return Err(SfError::new(
+                    "001100",
+                    "42601",
+                    format!("SQL compilation error:\n'{name}' is an invalid Recursive CTE"),
+                ));
+            }
+            Some(Invalid::Distinct) => {
+                return Err(SfError::not_supported("UNION in a recursive CTE"));
+            }
+            Some(Invalid::SameName(name)) => {
+                return Err(SfError::not_supported(format!(
+                    "a table named like the recursive CTE {name} in its recursive part"
+                )));
+            }
+            None => {}
         }
     }
     Ok(())
@@ -102,6 +113,9 @@ impl sqlparser::ast::Visitor for HasWith {
     }
 }
 
+/// Starts what [`settle`] adds to a name; a number follows.
+pub(crate) const MARK: &str = "\u{1f}w";
+
 /// One pass over a query. The first finds the names that are read as tables and
 /// the recursive `WITH` queries; the second renames.
 #[derive(Default)]
@@ -123,8 +137,10 @@ struct Walk {
     rename: bool,
     /// The new names given so far.
     renamed: usize,
-    /// The first `WITH` query that reads itself without being a recursion.
-    invalid: Option<String>,
+    /// Why the first `WITH` query that can't be run can't.
+    invalid: Option<Invalid>,
+    /// Whether `RECURSIVE` is written for the `WITH` around here.
+    declared: bool,
 }
 
 fn canonical(ident: &Ident) -> String {
@@ -153,17 +169,26 @@ fn anchor(body: &SetExpr) -> Option<&SetExpr> {
 
 impl Walk {
     fn with_query(&mut self, cte: &mut sqlparser::ast::Cte) -> bool {
+        // The queries inside have their own.
+        let declared = self.declared;
         let name = canonical(&cte.alias.name);
         let shadowed = self.visible.iter().any(|(seen, _)| *seen == name);
+        // Where this one is noted, before those inside it.
+        let slot = self.left;
+        self.left += 1;
         // The second pass knows from the first whether the query reads itself.
-        let recursion = self.rename && self.recursive.get(self.left) == Some(&true);
+        let recursion = self.rename && self.recursive.get(slot) == Some(&true);
         let new = (self.rename && (shadowed || self.tables.contains(&name))).then(|| {
             self.renamed += 1;
-            format!("\u{1f}w{}", self.renamed)
+            // Messages show the name as written ([`crate::without_hidden`]).
+            format!("{name}{MARK}{}", self.renamed)
         });
         let outer = self.visible.len();
         if recursion && !shadowed {
             self.visible.push((name.clone(), new.clone()));
+        }
+        if !self.rename {
+            self.recursive.push(false);
         }
         let before = self.unbound.len();
         let _ = VisitMut::visit(&mut *cte.query, self);
@@ -174,8 +199,12 @@ impl Walk {
             let in_anchor =
                 anchor(&cte.query.body).is_some_and(|first| refers_to_body(first, &name));
             if !recursion || in_anchor {
-                self.invalid.get_or_insert_with(|| name.clone());
+                self.invalid
+                    .get_or_insert_with(|| Invalid::Recursion(name.clone()));
             } else {
+                if !declared && !all_rows(&cte.query.body) {
+                    self.invalid.get_or_insert(Invalid::Distinct);
+                }
                 // They are the query's own rows, not a table's.
                 let mut at = 0;
                 self.unbound.retain(|read| {
@@ -184,10 +213,13 @@ impl Walk {
                 });
             }
         }
-        if !self.rename {
-            self.recursive.push(recursion);
+        if recursion && !shadowed && reads_table(&cte.query.body, &name) {
+            self.invalid
+                .get_or_insert_with(|| Invalid::SameName(name.clone()));
         }
-        self.left += 1;
+        if let Some(noted) = self.recursive.get_mut(slot) {
+            *noted = recursion;
+        }
         if !shadowed {
             self.visible.push((name, new.clone()));
         }
@@ -195,6 +227,62 @@ impl Walk {
             cte.alias.name = Ident::with_quote('"', new);
         }
         recursion
+    }
+}
+
+/// Why a statement can't run.
+enum Invalid {
+    /// The `WITH` query of this name reads itself and is no recursion.
+    Recursion(String),
+    /// A recursion with `UNION` and without `RECURSIVE`.
+    Distinct,
+    /// The recursive part of the `WITH` query of this name reads, without an
+    /// alias, a table of that name: `db.s.r` beside `r`. The engine takes its
+    /// columns for those of the query and returns other rows. Snowflake refuses
+    /// it too, as a second reference of the query to itself (recorded
+    /// 2026-12-26).
+    SameName(String),
+}
+
+/// Whether the set operation `body` keeps all rows.
+fn all_rows(body: &SetExpr) -> bool {
+    match body {
+        SetExpr::Query(query) => all_rows(&query.body),
+        SetExpr::SetOperation { set_quantifier, .. } => *set_quantifier == SetQuantifier::All,
+        _ => false,
+    }
+}
+
+/// Whether a part of `body` after the first reads, without an alias, a table
+/// whose name ends in `name`.
+fn reads_table(body: &SetExpr, name: &str) -> bool {
+    match body {
+        SetExpr::Query(query) => reads_table(&query.body, name),
+        SetExpr::SetOperation { right, .. } => {
+            Visit::visit(&**right, &mut SameName(name)).is_break()
+        }
+        _ => false,
+    }
+}
+
+struct SameName<'a>(&'a str);
+
+impl sqlparser::ast::Visitor for SameName<'_> {
+    type Break = ();
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        if let TableFactor::Table {
+            name,
+            alias: None,
+            args: None,
+            ..
+        } = factor
+            && let [_, .., ObjectNamePart::Identifier(last)] = name.0.as_slice()
+            && canonical(last) == self.0
+        {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
     }
 }
 
@@ -213,10 +301,12 @@ impl VisitorMut for Walk {
         let mut with = query.with.take();
         let outer = self.visible.len();
         if let Some(with) = &mut with {
+            let mut recursive = false;
             for cte in &mut with.cte_tables {
-                let recursion = self.with_query(cte);
-                with.recursive |= self.rename && recursion;
+                self.declared = with.recursive;
+                recursive |= self.with_query(cte);
             }
+            with.recursive |= self.rename && recursive;
         }
         self.held.push((with, outer));
         ControlFlow::Continue(())

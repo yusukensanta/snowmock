@@ -17,7 +17,7 @@ What a name means (recorded 2026-12-26, #360 and #391):
 - A `WITH` query can be read by those after it in its `WITH` and by the query of that `WITH`. Anywhere else its name is a table's: in `WITH b AS (SELECT * FROM a), a AS (…)`, `b` reads the table `a`.
 - Of the `WITH` queries of one name that can be read, the **first** counts: the one furthest out, not the nearest. In `WITH w AS (SELECT 1 k) SELECT * FROM (WITH w AS (SELECT 2 k) SELECT k FROM w) p` the answer is 1. The same holds in a subquery, in a branch of a `UNION` and for two queries of one name in one `WITH`. The query that loses is still compiled, so an unknown column in it fails.
 - A view's `WITH` queries are its own.
-- A `WITH` query that reads its own name is a recursion. It fails with `001100` when it isn't a `UNION ALL` whose first part reads something else, or when it reads itself from a subquery.
+- A `WITH` query that reads its own name is a recursion. It fails with `001100` when it isn't a set operation whose first part reads something else, or when it reads itself from a subquery; `UNION` without `ALL` isn't allowed in it.
 
 ## How snowmock does it
 
@@ -27,6 +27,7 @@ The engine and the other passes take the nearest `WITH` query and have one names
 
 ## Differences
 
+- Without the word `RECURSIVE`, a recursion with `UNION` instead of `UNION ALL` is refused (`SNOWMOCK-0001`); Snowflake refuses it with or without the word, and here it runs with it.
 - A recursion that reads itself from a subquery in its recursive part, `UNION ALL SELECT id + 1 FROM (SELECT * FROM a) q`, runs here; Snowflake fails with `001100` (recorded 2026-12-26).
 - A recursive CTE with a quoted name that isn't upper-case runs here; Snowflake fails with `001100`.
 - A recursive part that reads a table of the CTE's name by its full name, such as `db.s.r` beside `r`, fails on Snowflake as a second self-reference (recorded 2026-12-26). snowmock refuses it without an alias (`SNOWMOCK-0001`), where the engine would return other rows, and runs it with one.
