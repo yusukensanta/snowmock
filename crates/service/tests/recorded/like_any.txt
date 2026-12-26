@@ -1,0 +1,44 @@
+> SELECT 'abc' LIKE ANY ('a%','z') a, 'abc' LIKE ANY ('x','z') b, 'abc' LIKE ANY ('a%', NULL) c, 'abc' LIKE ANY ('x', NULL) d, NULL LIKE ANY ('a') e, 'abc' LIKE ALL ('a%','%c') f, 'abc' LIKE ALL ('a%','z') g, 'abc' LIKE ALL ('a%', NULL) h, 'abc' LIKE ALL ('z', NULL) i, NOT 'abc' LIKE ANY ('a%','z') j, NOT 'abc' LIKE ALL ('a%','z') k, 'x' LIKE ANY (('x'),('y')) m, 'x' LIKE ANY ('x') n
+[{"A":true,"B":false,"C":true,"D":false,"E":null,"F":true,"G":false,"H":true,"I":false,"J":false,"K":true,"M":true,"N":true}]
+
+> SELECT 'ABC' ILIKE ANY ('a%') a, 'a_c' LIKE ANY ('a!_c','z') ESCAPE '!' b, 'abc' LIKE ANY ('a!_c') ESCAPE '!' c, 'a%' LIKE ALL ('a!%', '%!%') ESCAPE '!' d, 'a\\b' LIKE ANY ('a\\b') e, 'ABC' ILIKE ANY ('a!%', 'a%') ESCAPE '!' f
+[{"A":true,"B":true,"C":false,"D":true,"E":true,"F":true}]
+
+> CREATE OR REPLACE TABLE ~l (s VARCHAR, p VARCHAR, q VARCHAR)
+ok
+
+> INSERT INTO ~l VALUES ('abc','a%','z'), ('xyz','%z','x%'), ('q', NULL, 'q'), (NULL,'a','b'), ('Abc','a%','%C')
+[{"#rows inserted":5}]
+
+> SELECT s, s LIKE ANY (p, q) a, s LIKE ALL (p, q) b, NOT s LIKE ALL (p, q) c, s ILIKE ANY (p, q) d FROM ~l ORDER BY s
+[{"A":false,"B":false,"C":true,"D":true,"S":"Abc"},{"A":true,"B":false,"C":true,"D":true,"S":"abc"},{"A":true,"B":null,"C":null,"D":true,"S":"q"},{"A":true,"B":true,"C":false,"D":true,"S":"xyz"},{"A":null,"B":null,"C":null,"D":null,"S":null}]
+
+> SELECT s LIKE ANY ('x', p) a, s LIKE ALL ('%', p) b, s LIKE ANY (p) c, s LIKE ALL (p) d, s LIKE ANY ('x', NULL) e, s LIKE ALL ('%', NULL) f, s LIKE ALL (p, NULL) g, s LIKE ANY (p, NULL) h FROM ~l WHERE s = 'q'
+[{"A":null,"B":null,"C":null,"D":null,"E":false,"F":true,"G":null,"H":null}]
+
+> SELECT 'abc' LIKE ANY ('x', NULL::VARCHAR) a, 'abc' LIKE ALL ('a%', NULL::VARCHAR) b, 'abc' LIKE ALL (NULL, 'z') c, 'abc' LIKE ANY (NULL, 'z') d, 'abc' LIKE ANY ('x', NULLIF('a','a')) e
+[{"A":null,"B":null,"C":false,"D":false,"E":null}]
+
+> SELECT 'abc' NOT LIKE ANY ('a%','z')
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 22 unexpected 'ANY'.
+snowmock: ERR 1003 42000 SQL compilation error:
+syntax error unexpected 'ANY'.
+
+> SELECT 'abc' NOT LIKE ALL ('a%','z')
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 22 unexpected 'ALL'.
+snowmock: ERR 1003 42000 SQL compilation error:
+syntax error unexpected 'ALL'.
+
+> SELECT 'abc' ILIKE ALL ('a%')
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 19 unexpected 'ALL'.
+snowmock: ERR 1003 42000 SQL compilation error:
+syntax error unexpected 'ALL'.
+
+> SELECT 'abc' NOT ILIKE ANY ('a%','z')
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 23 unexpected 'ANY'.
+snowmock: ERR 1003 42000 SQL compilation error:
+syntax error unexpected 'ANY'.
