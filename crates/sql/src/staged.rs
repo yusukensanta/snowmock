@@ -512,6 +512,45 @@ fn first<'a>(expr: &'a Expr, name: &str) -> Option<&'a Expr> {
     }
 }
 
+/// The `$n` of the one location among `sources` that a `*` shows: those that the
+/// path of a `FLATTEN` reads, as [`flattened_fields`] takes them. `None` where
+/// that can't be told: with several locations, a source that stands for one,
+/// another `LATERAL` source than a `FLATTEN` of a column, and an unqualified
+/// `$n` before the location.
+fn shown_fields(sources: &[&TableFactor]) -> Option<Vec<String>> {
+    let mut locations = sources.iter().enumerate().filter(|(_, s)| is_location(s));
+    let (Some((at, TableFactor::Table { alias, .. })), None) = (locations.next(), locations.next())
+    else {
+        return None;
+    };
+    // Two `FLATTEN`s have columns of one name, which a `$n` can't be told by.
+    let laterals = sources
+        .iter()
+        .filter(|s| matches!(s, TableFactor::Derived { lateral: true, .. }));
+    if laterals.count() > 1 || sources.iter().any(|s| stands_for(s).is_some()) {
+        return None;
+    }
+    let location = alias
+        .as_ref()
+        .map_or_else(|| DEFAULT_ALIAS.to_string(), |a| a.name.value.clone());
+    let mut names: Vec<String> = Vec::new();
+    for (index, source) in sources.iter().enumerate() {
+        if !matches!(source, TableFactor::Derived { lateral: true, .. }) {
+            continue;
+        }
+        let (qualifier, name) = flattened(source)?;
+        let this = match qualifier {
+            Some(qualifier) => qualifier == location,
+            None if number(name).is_some() && index < at => return None,
+            None => true,
+        };
+        if this && number(name).is_some() && !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+        }
+    }
+    Some(names)
+}
+
 /// The column that the input of a `FLATTEN` is, or that it is a path into:
 /// its qualifier and its name. `None` for any other source and any other input.
 fn flattened(factor: &TableFactor) -> Option<(Option<&str>, &str)> {
@@ -715,13 +754,20 @@ impl Resolver<'_> {
         if merged.natural || merged.using {
             return None;
         }
-        // It can show a field of a location (see `wildcards`).
+        // Beside a `LATERAL` source it can show a field of a location (see
+        // `wildcards`): which is told only where there is one location.
         let lateral = |s: &&TableFactor| matches!(s, TableFactor::Derived { lateral: true, .. });
-        if sources.iter().any(|s| is_location(s)) && sources.iter().any(lateral) {
-            return None;
-        }
+        let fields = if sources.iter().any(|s| is_location(s)) && sources.iter().any(lateral) {
+            Some(shown_fields(&sources)?)
+        } else {
+            None
+        };
+        let names_of = |source: &TableFactor| match &fields {
+            Some(fields) if is_location(source) => Some(fields.clone()),
+            _ => self.names_of(source),
+        };
         let Some(table) = table else {
-            let names = sources.into_iter().map(|source| self.names_of(source));
+            let names = sources.into_iter().map(names_of);
             return Some(names.collect::<Option<Vec<_>>>()?.concat());
         };
         let mut named = sources.into_iter().filter(|source| {
@@ -736,7 +782,7 @@ impl Resolver<'_> {
             }
         });
         match (named.next(), named.next()) {
-            (Some(source), None) => self.names_of(source),
+            (Some(source), None) => names_of(source),
             _ => None,
         }
     }
@@ -992,6 +1038,17 @@ impl Resolver<'_> {
     /// Leaves staged files out of what the `*` in `OBJECT_CONSTRUCT(*)` stands
     /// for: it shows nothing of a location (recorded 2026-12-26).
     fn star(&self, function: &mut Function) -> SfResult<()> {
+        let with_options = star::of_all(function).is_some() && star::of_object(function).is_none();
+        if with_options
+            && self
+                .frames
+                .last()
+                .is_some_and(|frame| frame.visible().iter().any(|s| s.staged().is_some()))
+        {
+            return Err(SfError::not_supported(
+                "OBJECT_CONSTRUCT(* …) with options over a staged location",
+            ));
+        }
         let table = match star::of_object(function) {
             None => return Ok(()),
             Some(star::Star::All) => None,

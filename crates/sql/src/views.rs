@@ -20,11 +20,12 @@ use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName, ObjectNamePart,
     Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableAlias,
-    TableAliasColumnDef, TableFactor, TableWithJoins, VisitMut, VisitorMut, visit_relations_mut,
+    TableAliasColumnDef, TableFactor, TableWithJoins, Value, VisitMut, VisitorMut,
+    visit_expressions, visit_relations_mut,
 };
 
 use crate::names::ObjName;
-use crate::query::{SqlQuery, parts};
+use crate::query::{SqlQuery, column_ref, parts};
 use crate::stage::source::mark;
 use crate::{generic, limits, select};
 
@@ -37,6 +38,11 @@ pub struct ViewDefinition {
     pub columns: Vec<String>,
     /// The query, with names as written in the definition.
     pub query: SqlQuery,
+    /// Whether the query has a bind placeholder, which a view can't have.
+    pub has_binds: bool,
+    /// Whether an item of the outermost `SELECT` list is an expression without
+    /// a name.
+    pub has_unnamed: bool,
 }
 
 /// The comments of the column list in a view's stored definition, one for each
@@ -76,7 +82,35 @@ pub fn view_definition(definition: &str) -> SfResult<ViewDefinition> {
     select::reject_sign_stacks(&query)?;
     Ok(ViewDefinition {
         columns,
+        has_binds: has_binds(&query),
+        has_unnamed: has_unnamed(&query),
         query: SqlQuery::new(*query, &text),
+    })
+}
+
+fn has_binds(query: &Query) -> bool {
+    visit_expressions(query, |e| match e {
+        Expr::Value(v)
+            if matches!(&v.value, Value::Placeholder(p)
+            if p == "?" || p.starts_with(':')) =>
+        {
+            ControlFlow::Break(())
+        }
+        _ => ControlFlow::Continue(()),
+    })
+    .is_break()
+}
+
+/// Recorded on Snowflake on 2026-12-26: only the `SELECT` that the view starts
+/// with counts, not one of a set operation, of a `WITH` or of a subquery.
+fn has_unnamed(query: &Query) -> bool {
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return false;
+    };
+    select.projection.iter().any(|item| {
+        matches!(item, SelectItem::UnnamedExpr(expr)
+            if column_ref(expr).is_none()
+                && !matches!(expr, Expr::Value(v) if matches!(v.value, Value::Placeholder(_))))
     })
 }
 

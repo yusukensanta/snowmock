@@ -225,7 +225,7 @@ fn compare(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
             for partition in &mut params.partition_by {
                 changed |= key(partition, schema);
             }
-            if params.distinct && w.fun.name() == "count" {
+            if counts_instants(w.fun.name(), params.distinct) {
                 for arg in &mut params.args {
                     changed |= key(arg, schema);
                 }
@@ -235,7 +235,7 @@ fn compare(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         Expr::AggregateFunction(a) => {
             let params = &mut a.params;
             let mut changed = sort_keys(&mut params.order_by, schema);
-            if params.distinct && a.func.name() == "count" {
+            if counts_instants(a.func.name(), params.distinct) {
                 for arg in &mut params.args {
                     changed |= key(arg, schema);
                 }
@@ -255,6 +255,12 @@ fn compare(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         _ => false,
     };
     Ok(Transformed::new_transformed(expr, changed))
+}
+
+/// Whether the aggregate `name` counts the instants among its arguments, not the
+/// values with their offsets.
+fn counts_instants(name: &str, distinct: bool) -> bool {
+    (distinct && name == "count") || name == "approx_count_distinct"
 }
 
 /// `key`, one of an aggregate's keys or its `ROLLUP`, `CUBE` or `GROUPING
@@ -407,6 +413,8 @@ impl ExprPlanner for Planner {
             ast::BinaryOperator::LtEq => Operator::LtEq,
             ast::BinaryOperator::Gt => Operator::Gt,
             ast::BinaryOperator::GtEq => Operator::GtEq,
+            // `EQUAL_NULL`, which `snowmock-sql` writes so.
+            ast::BinaryOperator::Spaceship => Operator::IsNotDistinctFrom,
             _ => return Ok(PlannerResult::Original(expr)),
         };
         if !instants(&mut [&mut expr.left, &mut expr.right], schema) {

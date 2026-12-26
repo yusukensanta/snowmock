@@ -168,6 +168,10 @@ impl VisitorMut for Hide<'_> {
             self.write_out(&mut query.body);
         }
         let planned = self.planned.pop().unwrap_or_default();
+        // The outermost query's: its columns name the statement's.
+        if self.planned.is_empty() {
+            self.name_set_operation(&mut query.body);
+        }
         self.budget.plans(planned);
         if let Err(error) = self.budget.check() {
             return ControlFlow::Break(error);
@@ -254,6 +258,27 @@ impl Hide<'_> {
             }
             SetExpr::Query(query) => {
                 self.targets.insert(std::ptr::from_ref(&**query));
+            }
+            _ => {}
+        }
+    }
+
+    /// The engine calls the second `id` of a wildcard in a set operation `id_1`
+    /// (#391). The names are those of its leftmost SELECT, so that one is
+    /// written out. A wildcard with options stays, as the engine checks them.
+    fn name_set_operation(&mut self, body: &mut SetExpr) {
+        if let SetExpr::SetOperation { left, .. } = body {
+            self.name_leftmost(left);
+        }
+    }
+
+    fn name_leftmost(&mut self, body: &mut SetExpr) {
+        match body {
+            SetExpr::SetOperation { left, .. } => self.name_leftmost(left),
+            // In parentheses.
+            SetExpr::Query(query) if query.with.is_none() => self.name_leftmost(&mut query.body),
+            SetExpr::Select(select) if !select.projection.iter().any(has_options) => {
+                self.write_out(body);
             }
             _ => {}
         }
@@ -522,6 +547,14 @@ fn is_wildcard(item: &SelectItem) -> bool {
     )
 }
 
+fn has_options(item: &SelectItem) -> bool {
+    matches!(
+        item,
+        SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options)
+            if *options != WildcardAdditionalOptions::default()
+    )
+}
+
 /// Whether `item` is a wildcard with a REPLACE, which isn't written out.
 fn replaces(item: &SelectItem) -> bool {
     matches!(
@@ -614,6 +647,14 @@ pub fn without_hidden(text: &str) -> String {
                 end += 1;
             }
             out.replace_range(start..end, "");
+        }
+    }
+    // A `WITH` query keeps its name before what marks it.
+    for mark in [crate::cte_names::MARK, "\\u{1f}w"] {
+        while let Some(at) = out.find(mark) {
+            let rest = &out[at + mark.len()..];
+            let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            out.replace_range(at..at + mark.len() + digits, "");
         }
     }
     out
@@ -991,8 +1032,9 @@ mod tests {
                 "with w as (select id from a) select * from \
                  (with w as (select y from b), v as (select * from w, a) select * from v, w) q, w",
                 "WITH W AS (SELECT ID AS ID FROM A) SELECT * FROM \
-                 (WITH W AS (SELECT Y AS Y FROM B), V AS (SELECT * FROM W, A) \
-                 SELECT V.Y AS Y, V.ID AS ID, V.X AS X, W.Y AS Y~2 FROM V, W) Q, W",
+                 (WITH W~w1 AS (SELECT Y AS Y FROM B), \
+                 V AS (SELECT W.ID AS ID, A.ID AS ID~2, A.X AS X FROM W, A) \
+                 SELECT V.ID AS ID, V.ID~2 AS ID~2, V.X AS X, W.ID AS ID~3 FROM V, W) Q, W",
             ),
             // Nor without knowing the columns: no alias, as the engine would
             // give the repeats other names.
@@ -1024,6 +1066,11 @@ mod tests {
             ("f(\u{1f}q1.X, \u{1f}q2.Y)", "f(X, Y)"),
             ("Bare { table: \"\\u{1f}q1\" }", "Bare { table: \"\" }"),
             ("Q.ID\u{1f}2", "Q.ID\u{1f}2"),
+            (
+                "Recursive CTE 'a\u{1f}w1' column 1",
+                "Recursive CTE 'a' column 1",
+            ),
+            ("value: \"A\\u{1f}w12\"", "value: \"A\""),
         ] {
             assert_eq!(without_hidden(text), want);
         }

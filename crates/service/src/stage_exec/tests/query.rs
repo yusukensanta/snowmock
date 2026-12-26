@@ -557,38 +557,41 @@ fn a_merge_reads_a_location_as_a_delete_does() {
     assert_eq!(run("u", clause), error("000904"));
 }
 
-/// Recorded on 2026-12-26, but refused here: the columns aren't listed.
+/// A `*` over a location beside a `FLATTEN` of its `$1` shows `$1` and then the
+/// six columns of the `FLATTEN` (recorded 2026-12-26), so that each `$n` below
+/// is one of them and none is a field of the location around the subquery.
 #[test]
-fn a_star_over_a_location_and_a_flatten_is_not_listed() {
-    let f = recorded();
-    f.put("PUT file:///w.csv @c/w", "w.csv", "1,one,10\n2,two,20\n");
-    f.run("create table o (oid number)");
-    f.run("create table one (n number)");
+fn a_star_over_a_location_and_a_flatten_is_listed() {
+    let f = beside_a_location();
     f.put(
         "PUT file:///j.json @c/j",
         "j.json",
         "{\"id\":1,\"a\":[1,2]}\n{\"id\":2,\"a\":[3]}\n",
     );
     f.run("create file format jf type = json");
-    let refused = "SNOWMOCK-0001";
     let flat = "@c/j (file_format => jf) z cross join lateral flatten(input => z.$1:a) f";
-    let flattened = [
-        // A `*` shows `$1` too: `$7` is THIS, not the location's.
-        format!("(select * from ({flat})) y where $7 is null"),
-        format!("(select * from ({flat})) y where $2 = 1"),
-        format!("(select * from (one cross join ({flat}))) y where $8 is null"),
-        format!("(select * from (({flat}) cross join one)) y where $7 is null"),
-        format!("(select * from {flat}) y where $7 is null"),
-    ];
-    for from in &flattened {
-        let on = format!("t.oid = x.$1 and x.$2 is not null and exists (select 1 from {from})");
-        for sql in [
-            format!("delete from o t using @c/w x where {on}"),
-            format!("merge into o t using @c/w x on {on} when matched then delete"),
-        ] {
-            assert_eq!(f.error(&sql).code, refused, "{sql}");
-        }
+    let star = format!("(select * from ({flat})) y");
+    let one_first = format!("(select * from (one cross join ({flat}))) y");
+    let one_last = format!("(select * from (({flat}) cross join one)) y");
+    for (from, condition, left) in [
+        // `$7` is THIS, an array: a field of a location would be NULL.
+        (&star, "$7 is null", "1 2"),
+        (&star, "$7 is not null", ""),
+        (&star, "$8 is null", ""),
+        (&star, "$1:id = 2", ""),
+        (&star, "$1:id = 9", "1 2"),
+        // Behind the column of `one`, THIS is `$8`.
+        (&one_first, "$8 is null", "1 2"),
+        // `$1` is the column of that name, not the one of `one` in the first place.
+        (&one_first, "$1:id = 1", ""),
+        (&one_last, "$8 = 1", ""),
+        (&one_last, "$7 is null", "1 2"),
+    ] {
+        check_left(&f, &[(&format!("{from} where {condition}"), left)]);
     }
+    // Still not told: another location beside it.
+    let two = format!("(select * from ({flat}), @c/w k) y where $2 = 1");
+    check_left(&f, &[(&two, "SNOWMOCK-0001")]);
 }
 
 /// Tables, and a location for statements that read it outside a subquery.
@@ -956,6 +959,9 @@ fn an_object_of_all_columns_has_none_of_a_location() {
     );
     assert_eq!(rows(&f, "select * from u where id > 1"), "2|{} 5|{}");
     let e = f.error("select object_construct(*) from t, t u, @c");
+    assert_eq!(e.code, "SNOWMOCK-0001");
+    // With options the location's own columns would show.
+    let e = f.error("select object_construct(* exclude id) from @c/a.csv s, t");
     assert_eq!(e.code, "SNOWMOCK-0001");
     let e = f.error("copy into t from (select $1, to_json(object_construct(*)) from @c/a.csv)");
     assert_eq!(e.code, "SNOWMOCK-0001");

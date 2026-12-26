@@ -139,8 +139,8 @@ Done when a query profile shows pruned partitions.
 - ✅ Format strings in `TO_CHAR`, `TO_DATE` and `TO_TIMESTAMP` (#355)
 - 🟡 `VARIANT`, `OBJECT` and `ARRAY` columns, `PARSE_JSON`, casts, path access, the constructors, `ARRAY_AGG` and `FLATTEN` ([semi-structured](internals/semi-structured.md), [ADR 0012](adr/0012-semi-structured-values-as-json-text.md)); compared, ordered and grouped as recorded on Snowflake (#425), with about 50 array and object functions; dates, times, timestamps and binary keep their type in a value (#426)
 - ⬜ `TABLE(…)` functions, `PIVOT`, `TOP`, `LIKE ANY`
-- 🟡 User-defined functions and procedures are stored, and can't be called
-- ⬜ `EXECUTE IMMEDIATE`
+- 🟡 Scalar functions written in SQL can be called ([SQL functions](internals/sql-functions.md)). Table functions, procedures and functions in other languages are stored, and can't be called
+- ⬜ Snowflake Scripting: `EXECUTE IMMEDIATE`, blocks and `CALL` ([ADR 0015](adr/0015-snowflake-scripting.md), proposed)
 - ⬜ Conformance runner and cases
 
 Done when 60% of the core conformance cases pass.

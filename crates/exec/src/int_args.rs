@@ -65,14 +65,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::cast::numeric_not_recognized;
-use arrow::array::{Array, ArrayRef, AsArray, Int64Array};
+use arrow::array::{Array, ArrayRef, AsArray, Float64Array, Int64Array};
 use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Float64Type};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
+    Cast, ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
     ScalarUDFImpl, Signature, Volatility, lit,
 };
 use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
@@ -92,7 +92,7 @@ enum Range {
     /// `ROUND` and `TRUNC`'s scale: as [`Range::Int32`], and `100050` at -38
     /// or below.
     Scale,
-    /// `SPLIT_PART`'s index: as [`Range::Int32`], and its result type is
+    /// `SPLIT_PART`'s index: as [`Range::Int32`], 0 is 1, and its result type is
     /// nullable.
     Part,
     /// A regular expression's start position: 64 bits, and `100050` below 1.
@@ -330,6 +330,11 @@ impl ExprPlanner for Planner {
                 "round" | "trunc" => check_scale(raw_scale.as_ref())?,
                 _ => {}
             }
+            if matches!(name.as_str(), "round" | "trunc")
+                && let Some(planned) = real_places(&name, &expr.args, schema)?
+            {
+                return Ok(PlannerResult::Planned(planned));
+            }
             // A `FLOAT` scale isn't an integer: the engine keeps it.
             let float_scale = matches!(name.as_str(), "round" | "trunc")
                 && raw_scale
@@ -381,6 +386,97 @@ impl ExprPlanner for Planner {
             Some(step) => ReadOnce::call(substr, step, args),
             None => substr.call(args),
         }))
+    }
+}
+
+/// `ROUND(x, k)` or `TRUNC(x, k)` whose place is a real exponent, not a number
+/// of places: `k` is a `FLOAT`, or `x` is one and `k` has a fraction
+/// ([`RealPlaces`]). `None` for other calls, and for a value that is no number
+/// or string, which the engine's function refuses.
+fn real_places(name: &str, args: &[Expr], schema: &DFSchema) -> Result<Option<Expr>> {
+    let [x, places] = args else {
+        return Ok(None);
+    };
+    let (input, ty) = (x.get_type(schema)?, places.get_type(schema)?);
+    let fraction = matches!(ty, DataType::Decimal128(_, s) if s > 0);
+    if !(ty.is_floating() || input.is_floating() && fraction)
+        || !(input.is_numeric() || input.is_string())
+    {
+        return Ok(None);
+    }
+    let float = |e: &Expr| Expr::Cast(Cast::new(Box::new(e.clone()), DataType::Float64));
+    let function = Arc::new(ScalarUDF::from(RealPlaces::new(name == "trunc")));
+    Ok(Some(Expr::ScalarFunction(ScalarFunction::new_udf(
+        function,
+        vec![float(x), float(places)],
+    ))))
+}
+
+/// `f(x * 10^k) / 10^k` as a `FLOAT`, `f` rounding half away from zero or
+/// cutting: `NaN` where the power leaves the range of a double (recorded
+/// 2026-12-19 and 2026-12-26, #251). One function, so that `k` is computed
+/// once.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct RealPlaces {
+    cut: bool,
+    signature: Signature,
+}
+
+impl RealPlaces {
+    fn new(cut: bool) -> Self {
+        Self {
+            cut,
+            signature: Signature::exact(
+                vec![DataType::Float64, DataType::Float64],
+                Volatility::Immutable,
+            ),
+        }
+    }
+}
+
+impl ScalarUDFImpl for RealPlaces {
+    fn name(&self) -> &'static str {
+        if self.cut {
+            "snowmock_trunc_places"
+        } else {
+            "snowmock_round_places"
+        }
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Float64)
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let nullable = args.arg_fields.iter().any(|f| f.is_nullable());
+        Ok(Arc::new(Field::new(
+            self.name(),
+            DataType::Float64,
+            nullable,
+        )))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+        let [x, places] = arrays.as_slice() else {
+            return internal_err!("{} takes two arguments", self.name());
+        };
+        let cut = self.cut;
+        let result: Float64Array = arrow::compute::binary(
+            x.as_primitive::<Float64Type>(),
+            places.as_primitive::<Float64Type>(),
+            |x, places| {
+                let power = 10_f64.powf(places);
+                let scaled = x * power;
+                let whole = if cut { scaled.trunc() } else { scaled.round() };
+                whole / power
+            },
+        )?;
+        Ok(ColumnarValue::Array(Arc::new(result)))
     }
 }
 
@@ -561,7 +657,12 @@ impl IntegerArg {
                             format!("Invalid parameter value: {n}. Reason: Scale too large"),
                         )));
                     }
-                    Ok(n.into())
+                    // `SPLIT_PART` takes part 0 for the first one.
+                    Ok(if self.range == Range::Part && n == 0 {
+                        1
+                    } else {
+                        n.into()
+                    })
                 } else {
                     Err(sf(SfError::new(
                         "100039",

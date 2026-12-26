@@ -720,8 +720,9 @@ pub fn location(text: &str) -> SfResult<StageLocation> {
 /// # Errors
 /// `001003` when the text is not a name, `002003` for more than three parts.
 pub fn object_name(text: &str) -> SfResult<ObjName> {
+    let written = crate::double_dot::written_out(text);
     let mut s = Scanner {
-        text,
+        text: written.as_deref().unwrap_or(text),
         pos: 0,
         stored: true,
         binds: 0,

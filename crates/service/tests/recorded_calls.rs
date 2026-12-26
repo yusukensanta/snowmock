@@ -161,9 +161,54 @@ fn replay(name: &str, script: &str) {
     assert!(wrong.is_empty(), "{name}:\n{wrong}");
 }
 
+/// `REPLACE` without a replacement, `INITCAP`, `SPLIT_PART`'s part 0 and
+/// `FACTORIAL` (#384).
+#[test]
+fn strings() {
+    replay("strings", include_str!("recorded_calls/strings.txt"));
+}
+
 #[test]
 fn encodings() {
     replay("encodings", include_str!("recorded_calls/encodings.txt"));
+}
+
+/// `TO_NUMBER`, `TO_DOUBLE`, their `TRY_` forms and the casts of texts.
+#[test]
+fn conversions() {
+    replay(
+        "conversions",
+        include_str!("recorded_calls/conversions.txt"),
+    );
+}
+
+/// `EQUAL_NULL`, `BOOLAND`, `BOOLOR`, `BOOLXOR` and `BOOLNOT`.
+#[test]
+fn booleans() {
+    replay("booleans", include_str!("recorded_calls/booleans.txt"));
+}
+
+/// `EQUAL_NULL` compares a `TIMESTAMP_TZ` by its instant, as `=` does.
+#[test]
+fn equal_null_of_a_timestamp_with_a_zone() {
+    let (svc, token) = session();
+    let zoned = "to_timestamp_tz('2024-01-01 00:00 +00:00')";
+    for other in [
+        "'2024-01-01 00:00 +00:00'",
+        "to_timestamp_tz('2024-01-01 01:00 +01:00')",
+        "'2024-01-01'::timestamp_ntz",
+    ] {
+        let sql =
+            format!("select equal_null({zoned}, {other})::varchar, ({zoned} = {other})::varchar");
+        let out = svc.execute(&token, &sql).map_err(|e| e.error).unwrap();
+        assert_eq!(out.rows[0][0], out.rows[0][1], "{other}");
+    }
+}
+
+/// `UNICODE`, `RTRIMMED_LENGTH`, `JAROWINKLER_SIMILARITY` and `HAVERSINE`.
+#[test]
+fn measures() {
+    replay("measures", include_str!("recorded_calls/measures.txt"));
 }
 
 /// `DIV0`, `DIV0NULL`, `ZEROIFNULL`, `NULLIFZERO`, `SQUARE` and `MOD`.
@@ -319,4 +364,13 @@ fn bit_and_bucket_arguments_are_read_exactly() {
             "{row:?}"
         );
     }
+}
+
+/// `HAVERSINE` reads a number in a `VARIANT`, as other functions of numbers do.
+#[test]
+fn a_distance_of_variants() {
+    let (svc, token) = session();
+    let sql = "select round(haversine(parse_json('0'), parse_json('0'), 0, 1), 3)::varchar";
+    let out = svc.execute(&token, sql).map_err(|e| e.error).unwrap();
+    assert_eq!(out.rows, [[Value::Text("111.195".into())]]);
 }

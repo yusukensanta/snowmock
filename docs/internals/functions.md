@@ -5,16 +5,25 @@ Functions that share a name with one of the engine's but not its rules. The stat
 ## How Snowflake does it
 
 - **`POSITION(needle, text[, start])`**, also `CHARINDEX` and `POSITION(needle IN text)`, counts characters from 1 and gives 0 for no match. A start of 0 or less is 1. An empty needle is at 1, or nowhere if the start is past the last character.
+- **`REPLACE(text, from[, to])`** without `to` removes `from`.
+- **`INITCAP(text[, delimiters])`** writes the first character of each word in upper case and the rest in lower case. A word starts after a space, a tab, a line feed, a carriage return or one of ``! ? @ " ^ # $ & ~ _ , . : ; + - * % / | \ [ ] ( ) { } < >``, so `o'neil` is one word, and so are `a=b` and `1abc`. With delimiters only those count, none if they are empty. They have to be a constant (`001015`). Recorded 2026-12-26 ([strings.txt](../../crates/service/tests/recorded_calls/strings.txt)).
+- **`SPLIT_PART`** takes part 0 for the first one.
+- **`FACTORIAL`** is a `NUMBER(37,0)`, up to 33.
 - **Text arguments** can be numbers, booleans, dates, times or timestamps, which are read as `::VARCHAR` writes them: `REGEXP_REPLACE(1.5::FLOAT, '1', '2')` is `2.5`. A `VARIANT` is read as text, or as a number where a number belongs (recorded 2026-12-26).
 - **`REGEXP_LIKE`**, `RLIKE` and the operators `RLIKE` and `REGEXP` are true only if the pattern matches the whole text, also with the parameter `m`.
 - **`REGEXP_REPLACE(text, pattern[, replacement[, position[, occurrence[, parameters]]]])`** replaces every match, or the one that a positive `occurrence` names. Without a replacement it removes them. In the replacement `\1` is a group, `\0` the match and `\\` a backslash (each written with two backslashes per backslash in a string constant); `$1` is plain text. A pattern that can match nothing also matches between characters and right after another match (`a*` matches twice in `aaa`, recorded 2026-12-26), but the empty pattern replaces nothing, and `REGEXP_COUNT` and `REGEXP_INSTR` give 0 for it.
-- **`REGEXP_INSTR(text, pattern[, position[, occurrence[, option[, parameters[, group]]]]])`** gives the place of a match, or with option 1 the place after it. Another option fails with `100050`. With the parameter `e` both are about the group.
+- **`REGEXP_INSTR(text, pattern[, position[, occurrence[, option[, parameters[, group]]]]])`** gives the place of a match, or with option 1 the place after it. Another option fails with `100050`. With the parameter `e` both are about the group. The result is a `NUMBER(18,0)` (recorded 2026-12-26).
 - **`REGEXP_SUBSTR(text, pattern[, position[, occurrence[, parameters[, group]]]])`** gives a match, or NULL. `REGEXP_SUBSTR_ALL`, also `REGEXP_EXTRACT_ALL`, gives an array of the matches from the occurrence on, empty if there is none. Both give NULL for the empty pattern. The type of `REGEXP_SUBSTR` is as long as the longer of the text and the pattern (recorded 2026-12-26, #569).
 - **Groups** count in `REGEXP_SUBSTR`, `REGEXP_SUBSTR_ALL` and `REGEXP_INSTR` when one is given, also without the parameter `e`; with `e` and none given it is the first one, if the pattern has one. Group 0 is the whole match. A group that the pattern lacks gives NULL, or 0 in `REGEXP_INSTR`. One that isn't part of the match is an empty string, and `REGEXP_INSTR` gives the position that the search started at, not a place in the match. A negative group fails with `100050`.
 - **`STARTSWITH`, `ENDSWITH` and `CONTAINS`** take two texts or two binary values, which they compare byte by byte, so `CONTAINS(x'ABCD', x'BC')` is false. One of each fails with `001044`.
 - **`EDITDISTANCE(a, b[, max])`** is the Levenshtein distance in characters, `max` at most; a negative `max` is 0.
 - **`TO_BOOLEAN` and `TRY_TO_BOOLEAN`** are the casts to `BOOLEAN` for a text, a boolean and, without `TRY_`, a number (zero is false) or a `VARIANT`. A `FLOAT`, a date, a time, a timestamp or binary fails with `001007`, a number in `TRY_TO_BOOLEAN` with `001065`, also a `VARIANT` or a `NULL` written there.
 - **The words** that `TO_BOOLEAN`, a cast and a `BOOLEAN` column take are `true`, `t`, `yes`, `y`, `on`, `1`, `false`, `f`, `no`, `n`, `off` and `0`, in any case and with white space around them.
+- **`EQUAL_NULL(a, b)`** is `a IS NOT DISTINCT FROM b`: the values are compared as `=` compares them, two `NULL`s are equal, and the result is never `NULL` (recorded 2026-12-26, #651; `recorded_calls/booleans.txt`).
+- **`BOOLAND`, `BOOLOR`, `BOOLXOR` and `BOOLNOT`** take numbers, strings and `VARIANT`s, not booleans (`001044`). Each argument is read as a `NUMBER(18,0)`, so `0.3` and `0.4` are false and `0.6` is true; 0 is false. `BOOLAND` and `BOOLOR` are `NULL` only where the other value doesn't decide, `BOOLXOR` and `BOOLNOT` for any `NULL`.
+- **`UNICODE(s)`** is the code point of the first character, 0 for an empty text, and **`RTRIMMED_LENGTH(s)`** the length without the spaces at the end (only spaces, not tabs or line feeds). Both are `NUMBER(18,0)` and read a number, boolean, date or `VARIANT` as its text, not a binary value (`001044`, which names `RTRIM` for the second).
+- **`JAROWINKLER_SIMILARITY(a, b)`** is the Jaro-Winkler similarity in percent, cut to a whole number: letters count in any case, a common beginning of up to 4 characters adds to it where the Jaro similarity is over 0.7, and an empty text is 0.
+- **`HAVERSINE(lat1, lon1, lat2, lon2)`** is the distance in kilometres on a sphere of radius 6371, a `FLOAT` (recorded 2026-12-26, #651; `recorded_calls/measures.txt`).
 - **`UUID_STRING()`** is a random UUID of version 4, another one for each call and row. `UUID_STRING(uuid, name)` is the version 5 UUID of the two; a NULL name is an empty one, and a `uuid` that isn't one with hyphens, or is NULL, fails with `100156`.
 - **`BITAND`, `BITOR`, `BITXOR`, `BITNOT`, `BITSHIFTLEFT` and `BITSHIFTRIGHT`**, also as `BIT_AND` and so on, read a number, a string or a `VARIANT` as a whole number, rounded half away from zero, and work on 128 bits in two's complement: `BITSHIFTLEFT(1, 127)` is negative and a shift by 128 or more gives 0, or -1 for a negative number shifted right. A negative shift fails with `100050`. On binary values they keep the length; two of different lengths fail with `100544` without `'LEFT'` or `'RIGHT'`, the side the shorter one is padded on. A result has the digits of the longest argument, one more for `BITOR` and 2 at least for the others (recorded 2026-12-26, #569).
 - **`WIDTH_BUCKET(x, min, max, n)`** is the part of the range that holds `x`, from 1, with 0 before it and `n + 1` from its end on, and counts downwards if `min` is larger. `n` is rounded; unless it is positive and `min` differs from `max` the call fails with `100150`.
@@ -25,7 +34,7 @@ Functions that share a name with one of the engine's but not its rules. The stat
 - **`RANDOM`** is a signed 64-bit integer, as a `NUMBER(19,0)`. With a seed, two calls beside each other give the same number, each row has its own, and the numbers are the same every time. A call counts only the rows that reach it: inside `IFF(id = 3, RANDOM(7), 0)` row 3 gets the number that `RANDOM(7)` beside it gave row 1. A seed that isn't a constant fails with `001015`.
 - **`FIRST_VALUE`, `LAST_VALUE` and `NTH_VALUE`** read the whole partition when the query writes no frame, where `SUM` and `MAX` read up to the current row. The position of `NTH_VALUE` is a whole constant (`001015`), also as a string, not 0 or NULL (`001046`) and not negative (`100050`). NULLs sort last in ascending order and first in descending order.
 - **An `OVER`** (`002064`) with an `ORDER BY` (`002061`) is needed by these three and by `RANK`, `DENSE_RANK`, `ROW_NUMBER`, `LAG`, `LEAD`, `NTILE`, `PERCENT_RANK` and `CUME_DIST`.
-- **`IGNORE NULLS` inside the parentheses** (`LAST_VALUE(UPPER(s) IGNORE NULLS)`) is the window function's, whatever the argument is (recorded 2026-12-26, #581). `snowmock-sql` writes it after the parentheses (`outer_null_treatment`): the parser takes a clause that follows a call for that call's, and until v0.14.13 the clause was then dropped, so NULLs came back.
+- **`IGNORE NULLS` inside the parentheses** (`LAST_VALUE(UPPER(s) IGNORE NULLS)`) is the window function's, whatever the argument is (recorded 2026-12-26, #581). `snowmock-sql` writes it after the parentheses (`outer_null_treatment`): the parser takes a clause that follows a call for that call's, and until v0.14.13 the clause was then dropped, so NULLs came back. Inside the parentheses of `LAG`, `LEAD` and `NTH_VALUE` the clause is a syntax error (`001003`) on Snowflake and here (recorded 2026-12-26).
 - **`WINDOW w AS (…)`** and `OVER w` are a syntax error (`001003`, recorded 2026-12-26).
 - **`DIV0(a, b)`** is `a / b` with the types of `/`, and 0 where `b` is 0. `DIV0NULL(a, b)` is `DIV0(a, ZEROIFNULL(b))`, also in its messages. **`MOD(a, b)`** is `a % b`. **`ZEROIFNULL`** of a `NUMBER(p,s)` is a `NUMBER(max(p, s+2), s)` and reads a string as a `FLOAT`. **`NULLIFZERO`** keeps the type of its argument, a string too, which has to be a number. **`SQUARE`** is a `FLOAT`. Except for `NULLIFZERO` they refuse a boolean (`001044`). Recorded 2026-12-26 ([zero.txt](../../crates/service/tests/recorded_calls/zero.txt)).
 - **An unknown function** fails with `002139`. That includes many names that other databases have: `STRPOS`, `BTRIM`, `INSTR`, `NOW`, `LOG10`, `STRING_AGG`, `BOOL_AND`, `MEAN`, `LIST_SUM` and some 160 others. In the default of a column it fails at `CREATE TABLE` and `ALTER TABLE … ADD COLUMN`. With an `OVER` it fails with `002060`, and with a schema (`PUBLIC.FOO(1)`) with `002141`. A column that doesn't exist fails first, so `DATEPART(year, d)` fails with `000904` for `YEAR`. `BIT_AND`, `BIT_OR` and `BIT_XOR` take two numbers and are no aggregates (`000938`, with an `OVER` `002060`). A quoted name works in any case: `"Ceil"(1.5)`. `ROW` is refused as an item of a select list (`002090`) and works elsewhere.
@@ -47,6 +56,8 @@ References: [POSITION](https://docs.snowflake.com/en/sql-reference/functions/pos
 - `text_search.rs`: `POSITION` and `ASCII`. `POSITION(a IN b)` is planned as the same function (`null_args.rs`).
 - `text_match.rs`: `STARTSWITH`, `ENDSWITH`, `CONTAINS` (in place of the engine's) and `EDITDISTANCE`.
 - `to_boolean.rs` plans `TO_BOOLEAN` and `TRY_TO_BOOLEAN` as casts and reads the words of a text, which `as_text.rs` and `session_formats.rs` use for casts and columns, and `uuid_string.rs` has `UUID_STRING`.
+- `measures.rs` has `UNICODE`, `RTRIMMED_LENGTH`, `JAROWINKLER_SIMILARITY` and `HAVERSINE`.
+- `bool_funcs.rs` plans the `BOOL…` functions as casts to `DECIMAL(18,0)` and comparisons with 0. `snowmock-sql` writes `EQUAL_NULL(a, b)` as `a <=> b`, the engine's `IS NOT DISTINCT FROM` that it asks its planners about.
 - `bitwise.rs` has the `BIT…` functions, one for each name, and `width_bucket.rs` `WIDTH_BUCKET`.
 - `regexp.rs`: the regular expression functions, on the `regex` crate. `regexp_syntax.rs` writes a pattern in the crate's syntax and finds most errors. Each thread keeps the last compiled patterns, also when they come from a column: those used last, 256 small ones or fewer large ones, 16 MB in all (64 MB while a batch is read). A result of `REGEXP_REPLACE` or `REPLACE` (`concat.rs`) longer than 134,217,728 characters fails with `100078` before it is built. That is Snowflake's limit too (recorded for both: 134,217,728 pass, two more fail). The engine evaluates constants again in each of its passes, so a call of constants that is too long becomes one that fails at once.
 - `domains.rs`: the functions that fail for some numbers.
@@ -61,9 +72,19 @@ References: [POSITION](https://docs.snowflake.com/en/sql-reference/functions/pos
 
 **Pruning.** `REGEXP_LIKE(col, 'abc.*')` skips partitions as `col LIKE 'abc%'` would ([pruning](pruning.md)). This works for a pattern that starts with plain characters and has no `|` and no parameters.
 
+## FILTER, TRANSFORM and REDUCE
+
+- The elements of an array reach the lambda as `VARIANT` values, so `x + 1` is a `FLOAT`. A parameter with a type (`x int -> …`) is cast where it is read (`snowmock-sql`).
+- A SQL NULL element is NULL in the lambda, and a NULL that `TRANSFORM` gets is `undefined` in its array. A `VARIANT` that is no array counts as an array of itself; a JSON null as no array.
+- A second parameter is the element's place, from 0.
+- `REDUCE` keeps its value in the type that the lambda gives: the body is planned until the two agree (`higher_order.rs`).
+
 ## Differences
 
-- `LAG` and `LEAD` take `IGNORE NULLS` inside the parentheses too, a syntax error on Snowflake.
+- `REDUCE` is `SNOWMOCK-0001` for a lambda that gives more decimal places each round (`a * 1.5`), and for a start that would be written or rounded otherwise as the lambda's type (a `FLOAT` start with a string lambda). An aggregate in a lambda is `SNOWMOCK-0001` (Snowflake: `001156`). `001044` for these functions has no place.
+- A Jaro similarity of exactly 0.7 gets nothing for its beginning; what Snowflake does there isn't recorded. The three functions of texts refuse a `TIMESTAMP_LTZ` and a `TIMESTAMP_TZ`.
+- `EQUAL_NULL` of a boolean and a number or a string is `SNOWMOCK-0001`, as `=` of them is; Snowflake compares them.
+- A date, time or timestamp compared with a number or boolean fails with `001038` in `EQUAL_NULL` as on Snowflake, but `=`, `IS NOT DISTINCT FROM` and `DECODE` answer `FALSE` for some of these, where Snowflake fails.
 - `s::INT > 1 AND SQUARE(n) > 1` runs if `n` excludes the rows with a bad `s`. Snowflake converts first and fails with `100038` (recorded 2026-12-26).
 - `ZEROIFNULL(COUNT(x))` is a `NUMBER(38,0)`, on Snowflake a `NUMBER(18,0)`, as everywhere a count is used ([arithmetic](arithmetic.md)). `NULLIFZERO(NULL)` has the type `VARCHAR`, as `NULL` itself.
 - The numbers of `RANDOM` with a seed aren't Snowflake's. `SUM(RANDOM(1))` failed there with an internal error (`000603`) and works here.
@@ -74,7 +95,7 @@ References: [POSITION](https://docs.snowflake.com/en/sql-reference/functions/pos
 - A `VARIANT` in a `BIT…` function counts as a string from a column for the precision, so `BITAND(PARSE_JSON('5'), 1)` is `NUMBER(13,0)` here and `NUMBER(2,0)` for a JSON `null` on Snowflake.
 - A CTE with `UUID_STRING()` that is read twice has other values in each reading; on Snowflake both have the same (recorded).
 - Without a seed, a CTE with `RANDOM()` that is read twice has other numbers in each reading. On Snowflake both have the same.
-- `FACTORIAL` of 21 to 33 fails with `SNOWMOCK-0001` (#384).
+- `INITCAP` of a number, boolean, date or timestamp, and `REPLACE` of a number, fail with `SNOWMOCK-0001`; Snowflake reads them as text.
 - `ACOSH` and `CBRT` can differ in the last digit.
 - The reason in `100048` is the `regex` crate's for errors that aren't recorded.
 - Not recorded, so snowmock's choice: which error comes first if a call has several, and that a single backslash in an open bracket (`[a\`) is the trailing one.
@@ -87,7 +108,6 @@ References: [POSITION](https://docs.snowflake.com/en/sql-reference/functions/pos
 - `SELECT FLATTEN(…)` fails with `SNOWMOCK-0001`, on Snowflake with `002139`; `SELECT UNNEST(…)` has `002139` on both.
 - In a `WHERE` after a conversion, a condition with `EXP`, `CBRT`, `ROUND`, `LIKE`, `POSITION`, `ASCII`, `LENGTH`, `UPPER` or a regular expression with a constant pattern goes before it, so `s::INT > 1 AND LENGTH(s) < 2` runs here. Snowflake converts first and fails with `100038` ([casts](casts.md)).
 - Recorded on Snowflake, but not followed: `UPPER('a') OVER ()` fails with `002060` and runs here; `DEFAULT PUBLIC.FOO(1)` fails with `002141` at `CREATE TABLE`, here at the first `INSERT`; `NTH_VALUE(x, '1.5')` reads 2; and `LAST_VALUE` with the frame `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` fails with `002303`.
-- `REGEXP_INSTR` is a `NUMBER(38,0)`, on Snowflake `NUMBER(18,0)`.
 - With a NULL text, a position or occurrence below 1 that is a constant still fails with `100050` in `REGEXP_SUBSTR_ALL`; Snowflake gives NULL (recorded 2026-12-26).
 - Collations aren't supported, so `STARTSWITH`, `ENDSWITH` and `CONTAINS` compare as written. Snowflake follows the collation of the values.
 - `REGEXP_REPLACE('baaac', 'a*', 'x', 1, 3)` is `baaaxc`. Snowflake gave `baaaxb` (recorded 2026-12-26), where the last character isn't one of the text at that place.

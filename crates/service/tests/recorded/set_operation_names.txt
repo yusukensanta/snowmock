@@ -1,0 +1,21 @@
+> CREATE TABLE ~t (id INT, v INT, s VARCHAR(5))
+ok
+
+> INSERT INTO ~t VALUES (1,1,'a'),(2,2,'b')
+[{"#rows inserted":2}]
+
+> select * from ~t p, ~t q where p.id = 1 and q.id = 2 union all select * from ~t p, ~t q where p.id = 1 and q.id = 2
+[{"ID":1,"ID":2,"S":"a","S":"b","V":1,"V":2},{"ID":1,"ID":2,"S":"a","S":"b","V":1,"V":2}]
+
+> select * from ~t p, ~t q where p.id = 1 and q.id = 2 union select * from ~t p, ~t q where p.id = 1 and q.id = 2 order by 1
+[{"ID":1,"ID":2,"S":"a","S":"b","V":1,"V":2}]
+
+> select * from (select * from ~t p, ~t q where p.id = 1 and q.id = 2) union all (select * from ~t p, ~t q where p.id = 1 and q.id = 2)
+[{"ID":1,"ID":2,"S":"a","S":"b","V":1,"V":2},{"ID":1,"ID":2,"S":"a","S":"b","V":1,"V":2}]
+
+> (select * from ~t p, ~t q where p.id = 1 and q.id = 2) union all (select * from ~t p, ~t q where p.id = 1 and q.id = 2)
+[{"ID":1,"ID":2,"S":"a","S":"b","V":1,"V":2},{"ID":1,"ID":2,"S":"a","S":"b","V":1,"V":2}]
+
+> select * exclude nope from ~t p, ~t q union all select * exclude nope from ~t p, ~t q
+ERR 1431 42601 SQL compilation error:
+column 'NOPE' does not exist
