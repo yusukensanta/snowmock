@@ -29,7 +29,7 @@ use datafusion::logical_expr::{
     ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
     Volatility,
 };
-use snowmock_core::SfError;
+use snowmock_core::{SfError, SfResult};
 
 use super::functions::{convertible, values};
 use super::json::{Json, Number};
@@ -189,6 +189,22 @@ pub(super) fn count_key_call(value: Expr) -> Expr {
     Arc::new(function(true)).call(vec![value])
 }
 
+/// The key of each value of a column.
+pub(super) fn keys(column: &ArrayRef) -> SfResult<ArrayRef> {
+    keys_of(column, false)
+}
+
+fn keys_of(column: &ArrayRef, count: bool) -> SfResult<ArrayRef> {
+    let mut out = BinaryBuilder::new();
+    for value in &values(column)? {
+        let value = value
+            .as_ref()
+            .filter(|v| !count || !matches!(v, Json::Null));
+        out.append_option(value.map(key));
+    }
+    Ok(Arc::new(out.finish()))
+}
+
 impl ScalarUDFImpl for Function {
     fn name(&self) -> &'static str {
         if self.count { COUNT_KEY } else { KEY }
@@ -223,16 +239,8 @@ impl ScalarUDFImpl for Function {
         // A constant's key is made once, and stays a constant.
         let constant = matches!(value, ColumnarValue::Scalar(_));
         let rows = if constant { 1 } else { args.number_rows };
-        let values =
-            values(&value.to_array(rows)?).map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let mut out = BinaryBuilder::new();
-        for value in &values {
-            let value = value
-                .as_ref()
-                .filter(|v| !self.count || !matches!(v, Json::Null));
-            out.append_option(value.map(key));
-        }
-        let out: ArrayRef = Arc::new(out.finish());
+        let out = keys_of(&value.to_array(rows)?, self.count)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
         Ok(if constant {
             ColumnarValue::Scalar(datafusion::common::ScalarValue::try_from_array(&out, 0)?)
         } else {

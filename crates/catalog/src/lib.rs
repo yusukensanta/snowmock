@@ -28,7 +28,7 @@ pub use load::LoadedFile;
 pub use memory::MemoryStore;
 pub use model::{
     Changed, ColumnDef, CreateMode, Created, Database, Identity, Schema, Table, TableKind,
-    already_exists, does_not_exist,
+    TableSettings, already_exists, does_not_exist,
 };
 pub use object::{CatalogObject, ObjectKey};
 pub use object_types::{ObjectType, Scope, Verb};
@@ -106,6 +106,12 @@ mod conformance {
                 ddl_on: Timestamp::from_micros(4),
                 ddl_by: Some("ALICE".into()),
             }),
+            settings: TableSettings {
+                cluster_by: Some("LINEAR(ID)".into()),
+                cluster_columns: vec!["ID".into()],
+                recluster_suspended: true,
+                retention_days: Some(0),
+            },
         }
     }
 
@@ -812,7 +818,10 @@ mod conformance {
             .unwrap();
         let mut renamed = table("GDB", "S", "T");
         renamed.name = "T2".into();
+        renamed.settings.retention_days = Some(7);
         store.update_table(("GDB", "S", "T"), renamed).unwrap();
+        let stored = store.table("GDB", "S", "T2").unwrap().unwrap();
+        assert_eq!(stored.settings.retention_days, Some(7));
         assert_eq!(
             held(store, "GR"),
             ["SELECT on TABLE GDB.S.T2", "USAGE on ACCOUNT"]
@@ -832,6 +841,19 @@ mod conformance {
                 "GR",
             )])
             .unwrap();
+        // `COPY GRANTS` puts grants in the place of those on one object.
+        let key = crate::grant::table_key("GDB", "S", "T2");
+        let on = Securable::Object(key.clone());
+        store
+            .grant(vec![granted("SELECT", on.clone(), "GR")])
+            .unwrap();
+        store
+            .set_grants_on(&key, vec![granted("INSERT", on, "GR")])
+            .unwrap();
+        assert_eq!(
+            held(store, "GR"),
+            ["USAGE on ACCOUNT", "INSERT on TABLE GDB.S.T2"]
+        );
         store.drop_table("GDB", "S", "T2").unwrap();
         assert_eq!(held(store, "GR"), ["USAGE on ACCOUNT"]);
     }

@@ -234,7 +234,7 @@ def test_create_table_like_copies_columns_defaults_and_nullability(cur):
 def test_forms_that_are_not_supported_say_so(cur):
     for sql in [
         "create table cloned clone orders",
-        "create table typed (a int) cluster by (a) as select id from orders",
+        "create table typed (a int) change_tracking = true as select id from orders",
         "create table shaped3 (a int) like orders",
     ]:
         with pytest.raises(DatabaseError) as err:
@@ -290,9 +290,10 @@ def test_create_table_as_select_with_parentheses_in_the_query(cur):
         assert cur.execute(f"select * from {table}").fetchall() == expected, table
     cur.execute("create table p_named (n) comment = 'how many' as select count(*) from customers")
     assert cur.execute("select n from p_named").fetchall() == [(2,)]
-    with pytest.raises(DatabaseError) as err:
-        cur.execute("create table p_clustered cluster by (a) as select 1 a")
-    assert "not supported by snowmock" in err.value.msg
+    cur.execute("create table p_clustered cluster by (a) as select 1 a")
+    cur.execute("show tables like 'p_clustered'")
+    columns = [d.name for d in cur.description]
+    assert cur.fetchone()[columns.index("cluster_by")] == "LINEAR(a)"
 
 
 def test_create_table_as_select_keeps_its_string_literals_as_written(notes):

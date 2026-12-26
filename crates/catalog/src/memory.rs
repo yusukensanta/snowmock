@@ -634,6 +634,11 @@ impl MetadataStore for MemoryStore {
             .unwrap_or_default())
     }
 
+    fn set_grants_on(&self, key: &ObjectKey, grants: Vec<Grant>) -> SfResult<()> {
+        grant::set_on(&mut *self.lock_grants()?, key, grants);
+        Ok(())
+    }
+
     fn grant(&self, grants: Vec<Grant>) -> SfResult<()> {
         grant::add_all(&mut *self.lock_grants()?, grants);
         Ok(())

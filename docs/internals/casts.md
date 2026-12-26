@@ -283,7 +283,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - An offset of a day or more, such as `+99`, is kept as on Snowflake, but the Python connector can't show it.
   - The call in the messages of `001007` is as the engine prints it.
 - `COPY INTO` writes a `FLOAT`, a time or a timestamp of a Parquet file into a `VARCHAR` column with every digit (`load.rs`). What Snowflake stores there is not recorded.
-- `TO_NUMBER`, `TO_BOOLEAN` and `TO_DOUBLE` are not implemented.
+- `TO_NUMBER` and `TO_DOUBLE` are not implemented. `TO_BOOLEAN` and `TRY_TO_BOOLEAN` are ([functions](functions.md)).
 
 ## Try it
 
