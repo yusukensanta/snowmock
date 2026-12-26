@@ -553,7 +553,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`EXECUTE DBT PROJECT`](https://docs.snowflake.com/en/sql-reference/sql/execute-dbt-project) | Not supported |
 | [`EXECUTE DCM`](https://docs.snowflake.com/en/sql-reference/sql/execute-dcm) | Not supported |
 | [`EXECUTE DCM PROJECT`](https://docs.snowflake.com/en/sql-reference/sql/execute-dcm-project) | Not supported |
-| [`EXECUTE IMMEDIATE`](https://docs.snowflake.com/en/sql-reference/sql/execute-immediate) | Not supported |
+| [`EXECUTE IMMEDIATE`](https://docs.snowflake.com/en/sql-reference/sql/execute-immediate) | Emulated |
 | [`EXECUTE IMMEDIATE FROM`](https://docs.snowflake.com/en/sql-reference/sql/execute-immediate-from) | Not supported |
 | [`EXECUTE INFERENCE JOB SERVICE`](https://docs.snowflake.com/en/sql-reference/sql/execute-inference-job-service) | Not supported |
 | [`EXECUTE JOB SERVICE`](https://docs.snowflake.com/en/sql-reference/sql/execute-job-service) | Not supported |
