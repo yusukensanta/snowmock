@@ -21,7 +21,7 @@
 
 use std::sync::Arc;
 
-use arrow::array::RecordBatch;
+use arrow::array::{RecordBatch, RecordBatchOptions};
 use arrow::datatypes::{DataType, Schema, SchemaRef};
 use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
 use parquet::basic::{ConvertedType, LogicalType, TimeUnit};
@@ -362,7 +362,9 @@ pub fn read_parquet(bytes: Vec<u8>, logical_types: bool) -> Option<Vec<RecordBat
             let columns = columns
                 .map(|(column, field)| arrow::compute::cast(column, field.data_type()))
                 .collect::<Result<Vec<_>, _>>()?;
-            RecordBatch::try_new(schema.clone(), columns)
+            // Also for a file without columns, which has rows all the same.
+            let rows = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+            RecordBatch::try_new_with_options(schema.clone(), columns, &rows)
         })
         .collect::<Result<Vec<_>, _>>()
         .ok()

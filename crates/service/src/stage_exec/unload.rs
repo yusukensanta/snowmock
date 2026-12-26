@@ -1192,7 +1192,12 @@ mod tests {
                       from @s/t (file_format => 'pq')";
         assert_eq!(
             f.texts(values),
-            [["TIMESTAMP_NTZ", "2026-01-02 03:04:05.123", "TIME", "03:04:05"]]
+            [[
+                "TIMESTAMP_NTZ",
+                "2026-01-02 03:04:05.123",
+                "TIME",
+                "03:04:05"
+            ]]
         );
         let load = |ty: &str, options: &str| {
             f.run(&format!("create or replace table back (h {ty})"));
