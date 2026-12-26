@@ -532,7 +532,7 @@ def test_using_and_natural_joins_merge_the_key(cur):
         ("select count(*) from orders at(offset => -3600)", 13, "Time Travel"),
         ("select count(*) from orders before(statement => '01b1c1c1-0000-0000-0000-000000000000')", 13, "Time Travel"),
         ("select count(*) from orders changes(information => default) at(offset => -1)", 13, "CHANGES"),
-        ("select id from orders start with id = 1 connect by id = prior id + 1", 13, "CONNECT BY"),
+        ("select id from orders start with id = 1 connect by nocycle id = prior id", 13, "CONNECT BY"),
     ],
 )
 def test_refuses_clauses_that_it_does_not_apply(cur, sql, errno, message):

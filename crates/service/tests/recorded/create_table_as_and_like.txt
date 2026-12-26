@@ -141,9 +141,6 @@ ok
 CNT NUMBER(18,0) null
 SUM_A NUMBER(38,0) null
 MAX_S VARCHAR(16777216) null
-snowmock: CNT NUMBER(38,0) null
-SUM_A NUMBER(38,0) null
-MAX_S VARCHAR(16777216) null
 
 > CREATE OR REPLACE TABLE c12_u AS SELECT 1 AS n, 'a' AS s UNION ALL SELECT 2.5, 'bcd'
 ok
@@ -376,7 +373,6 @@ Object 'T2' already exists.
 
 > SELECT count(*) FROM t1
 [{"COUNT(*)":3}]
-snowmock: [{"COUNT(*)":4}]
 
 > BEGIN
 [{"status":"Statement executed successfully."}]
@@ -410,10 +406,6 @@ ID NUMBER(38,0) not null
 V VARCHAR(10) null default 'dflt' comment a column comment
 N NUMBER(10,2) null
 FLAG BOOLEAN null default TRUE
-snowmock: ID NUMBER(38,0) not null
-V VARCHAR(10) null default 'dflt' comment a column comment
-N NUMBER(10,2) null
-FLAG BOOLEAN null default true
 
 > CREATE OR REPLACE TABLE l2_src (id INT AUTOINCREMENT START 100 INCREMENT 10, code VARCHAR(5) UNIQUE, CONSTRAINT pkname PRIMARY KEY (id))
 ok

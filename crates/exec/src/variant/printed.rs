@@ -44,8 +44,9 @@ impl Json {
                 Self::String(to_base64(&bytes))
             }
             Self::Typed(value) => match formats.output_typed(&value) {
-                // The scale of the type that it came from isn't kept.
-                Some(format) => Self::String(format_funcs::write_typed(&value, format, 9)?),
+                Some(format) => {
+                    Self::String(format_funcs::write_typed(&value, format, value.scale())?)
+                }
                 None => Self::Typed(value),
             },
             Self::Array(items) => Self::Array(

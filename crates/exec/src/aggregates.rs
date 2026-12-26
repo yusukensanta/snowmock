@@ -13,10 +13,8 @@
 //!   `NUMBER(38,0)` gives `NUMBER(38,6)`. Only those two shapes were
 //!   recorded; the rest is the rule that fits them.
 //!
-//! An average has this type from planning on ([`crate::average`]).
-//! [`retype`] rewrites each such aggregate after planning. `SUM` takes its
-//! argument cast two digits wider, so the engine's own rule gives the
-//! Snowflake precision. `AVG` becomes a sum (cast to 38 digits at the
+//! Both have these types from planning on ([`crate::sum`], [`crate::average`]).
+//! [`retype`] rewrites each `AVG` aggregate after planning: it becomes a sum (cast to 38 digits at the
 //! argument's scale) and a count, and a projection above the aggregate
 //! divides them exactly, rounding half away from zero to the result scale
 //! ([`crate::arith::divide`]), gives NULL for no rows, and restores the
@@ -62,12 +60,6 @@ pub(crate) fn coerced(function: &AggregateUDF, types: &[DataType]) -> Result<Vec
     Ok(fields.iter().map(|f| f.data_type().clone()).collect())
 }
 
-/// How a call is retyped.
-enum Kind {
-    Sum,
-    Avg,
-}
-
 /// The precision and scale of a fixed-point operand, and the digits the
 /// engine needs to hold it (an integer is `NUMBER(38,0)` to Snowflake, but
 /// no more than 20 digits in the engine).
@@ -91,16 +83,12 @@ pub(crate) fn avg_type(p: u8, s: i8) -> (u8, i8) {
     (max(digits, u8::try_from(scale).unwrap_or(0)), scale)
 }
 
-fn aggregate(expr: &Expr) -> Option<(&AggregateFunction, Kind)> {
+/// The call of `expr`, if it is an `AVG`.
+fn average(expr: &Expr) -> Option<&AggregateFunction> {
     let Expr::AggregateFunction(f) = expr else {
         return None;
     };
-    let kind = match f.func.name() {
-        "sum" => Kind::Sum,
-        "avg" => Kind::Avg,
-        _ => return None,
-    };
-    (f.params.args.len() == 1).then_some((f, kind))
+    (f.func.name() == "avg" && f.params.args.len() == 1).then_some(f)
 }
 
 /// Where a column of the rewritten aggregate comes from.
@@ -118,69 +106,50 @@ fn rewritten(agg: Aggregate) -> Result<LogicalPlan> {
     let mut calls: Vec<Expr> = Vec::with_capacity(agg.aggr_expr.len());
     let mut outs = Vec::with_capacity(agg.aggr_expr.len());
     for expr in &agg.aggr_expr {
-        let found = aggregate(expr).and_then(|(f, kind)| {
+        let found = average(expr).and_then(|f| {
             let t = f.params.args[0].get_type(&input_schema).ok()?;
-            operand(&t).map(|o| (f, kind, o))
+            operand(&t).map(|o| (f, o))
         });
-        let Some((f, kind, (p, s, held))) = found else {
+        let Some((f, (p, s, _))) = found else {
             outs.push(Out::Call(calls.len()));
             calls.push(expr.clone());
             continue;
         };
         let arg = f.params.args[0].clone();
-        match kind {
-            // An integer sums to 38 digits already.
-            Kind::Sum if held != p => {
-                outs.push(Out::Call(calls.len()));
-                calls.push(expr.clone());
-            }
-            Kind::Sum => {
-                let mut new = f.clone();
-                new.params.args = vec![cast(
-                    arg,
-                    DataType::Decimal128(min(MAX_PRECISION, p + 2), s),
-                )];
-                outs.push(Out::Call(calls.len()));
-                calls.push(Expr::AggregateFunction(new));
-                changed = true;
-            }
-            Kind::Avg => {
-                // `AVG(DISTINCT x)` has the type of a window over a whole
-                // partition, and is cut as that is (recorded on #484).
-                let distinct = f.params.distinct;
-                let result = if distinct {
-                    window_type(p, s)?
-                } else {
-                    avg_type(p, s)
-                };
-                // The engine's own average keeps only 4 more places than its
-                // argument, so take the sum (kept at the argument's scale,
-                // 38 digits) and the count and divide them exactly.
-                let mut sum = f.clone();
-                sum.params.args = vec![cast(arg.clone(), DataType::Decimal128(MAX_PRECISION, s))];
-                sum.func = Arc::new(sum::function(if result.1 == s {
-                    Use::AverageAsWide
-                } else {
-                    Use::Average
-                }));
-                let count = AggregateFunction::new_udf(
-                    count_udaf(),
-                    vec![arg],
-                    f.params.distinct,
-                    f.params.filter.clone(),
-                    vec![],
-                    None,
-                );
-                // Named apart: the engine names a cast argument like its
-                // inner column, so a plain `SUM(x)` would clash.
-                let n = calls.len();
-                calls.push(Expr::AggregateFunction(sum).alias(format!("$avg_sum{n}")));
-                calls.push(Expr::AggregateFunction(count).alias(format!("$avg_count{n}")));
-                let (sum, count) = (n, n + 1);
-                outs.push(Out::Average(sum, count, result, distinct));
-                changed = true;
-            }
-        }
+        // `AVG(DISTINCT x)` has the type of a window over a whole
+        // partition, and is cut as that is (recorded on #484).
+        let distinct = f.params.distinct;
+        let result = if distinct {
+            window_type(p, s)?
+        } else {
+            avg_type(p, s)
+        };
+        // The engine's own average keeps only 4 more places than its
+        // argument, so take the sum (kept at the argument's scale,
+        // 38 digits) and the count and divide them exactly.
+        let mut sum = f.clone();
+        sum.params.args = vec![cast(arg.clone(), DataType::Decimal128(MAX_PRECISION, s))];
+        sum.func = Arc::new(sum::function(if result.1 == s {
+            Use::AverageAsWide
+        } else {
+            Use::Average
+        }));
+        let count = AggregateFunction::new_udf(
+            count_udaf(),
+            vec![arg],
+            f.params.distinct,
+            f.params.filter.clone(),
+            vec![],
+            None,
+        );
+        // Named apart: the engine names a cast argument like its
+        // inner column, so a plain `SUM(x)` would clash.
+        let n = calls.len();
+        calls.push(Expr::AggregateFunction(sum).alias(format!("$avg_sum{n}")));
+        calls.push(Expr::AggregateFunction(count).alias(format!("$avg_count{n}")));
+        let (sum, count) = (n, n + 1);
+        outs.push(Out::Average(sum, count, result, distinct));
+        changed = true;
     }
     if !changed {
         return Ok(LogicalPlan::Aggregate(agg));

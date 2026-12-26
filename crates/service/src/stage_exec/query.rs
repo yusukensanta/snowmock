@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use snowmock_core::stack::on_stack;
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_exec::load;
-use snowmock_exec::{ColumnSpec, HeldColumn, TableInput, Texts};
+use snowmock_exec::{ColumnSpec, HeldColumn, SessionFormats, TableInput, Texts};
 use snowmock_sql::stage::{OptionValue, is_staged};
 use snowmock_sql::{ObjName, STAGED_METADATA, SqlQuery, StagedRead};
 use snowmock_storage::stage::StageStore;
@@ -20,7 +20,7 @@ use super::on_error::Failure;
 use super::parquet::value_rows;
 use super::{
     FileFormat, Loading, Origin, Plan, Source, csv_rows, file_format, json_rows, number,
-    one_column, select, text,
+    one_column, read_listed, select, text,
 };
 use crate::Mode;
 use crate::catalog_exec::CatalogExec;
@@ -194,6 +194,8 @@ impl CatalogExec<'_> {
             settings: snowmock_catalog::TableSettings::default(),
             constraints: Vec::new(),
         };
+        // No target columns, so no format counts here.
+        let formats = SessionFormats::default();
         let zone = crate::time_zone(self.session_parameters);
         let mut into = Loading {
             table: &table,
@@ -206,18 +208,21 @@ impl CatalogExec<'_> {
             loads: Vec::new(),
             unseen: None,
             zone: &zone,
+            truncate: false,
         };
         let mut digests: BTreeMap<std::rc::Rc<str>, String> = BTreeMap::new();
-        let files = Self::staged_files(read, &stage, &staging)?;
-        for file in files {
-            let bytes = staging.stages.read(&file.file.key)?;
+        let listed = Self::staged_files(read, &stage, &staging)?;
+        let files = read_listed(staging.stages, listed)?;
+        for (file, bytes) in files {
             let path = stage.path(&file.file);
             let origin = (path, file.file.last_modified);
             match &format {
                 FileFormat::Csv(csv) => {
                     let failed = &mut |f: Failure| Err(f.into_error(true));
                     load::text(path, bytes, csv.compression)
-                        .and_then(|text| csv_rows(origin, &text, csv, &plan, &mut into, failed))
+                        .and_then(|text| {
+                            csv_rows(origin, &text, csv, (&plan, &formats), &mut into, failed)
+                        })
                         .map(drop)
                 }
                 FileFormat::Json(json) => {

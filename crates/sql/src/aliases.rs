@@ -19,10 +19,11 @@ use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 use std::rc::Rc;
 
+use crate::walk::{Visit, VisitMut};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     Expr, Function, JoinConstraint, JoinOperator, OrderBy, Query, Select, SelectItem, SetExpr,
-    TableAlias, TableFactor, TableWithJoins, Visit, VisitMut, Visitor, VisitorMut,
+    TableAlias, TableFactor, TableWithJoins, Visitor, VisitorMut,
 };
 
 use crate::ambiguous::{Check, Columns, Found, Source, date_part, fail, output, together, written};

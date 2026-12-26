@@ -11,10 +11,11 @@
 
 use std::ops::ControlFlow;
 
+use crate::walk::{Visit, VisitMut};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     Expr, Ident, Query, Select, SelectItem, SetExpr, Statement, TableAlias, TableFactor,
-    TableWithJoins, Value, Visit, VisitMut, Visitor, VisitorMut,
+    TableWithJoins, Value, Visitor, VisitorMut,
 };
 
 use crate::limits;

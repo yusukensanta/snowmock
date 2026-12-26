@@ -211,12 +211,12 @@ fn a_distinct_variance_over_groups() {
         (
             "select var_pop(distinct x), count(*) from values (1, 1), (1, 4), (2, 7) as v (k, x) \
              group by k order by k",
-            "2.250000 NUMBER(38,6), 2 NUMBER(38,0); 0.000000 NUMBER(38,6), 1 NUMBER(38,0)",
+            "2.250000 NUMBER(38,6), 2 NUMBER(18,0); 0.000000 NUMBER(38,6), 1 NUMBER(18,0)",
         ),
         (
             "select var_pop(distinct x), count(distinct y) from values (1, 1), (1, 2), (3, 3) \
              as v (x, y)",
-            "1.000000 NUMBER(38,6), 3 NUMBER(38,0)",
+            "1.000000 NUMBER(38,6), 3 NUMBER(18,0)",
         ),
         (
             "select var_pop(x) from values (0), (30000000000000000) as v (x)",

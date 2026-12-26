@@ -40,7 +40,7 @@ use arrow::array::{ArrayRef, AsArray, GenericStringArray, OffsetSizeTrait};
 use arrow::compute::kernels::concat_elements::concat_elements_utf8_many;
 use arrow::datatypes::DataType;
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::common::{DFSchema, ScalarValue, internal_err};
+use datafusion::common::{DFSchema, ScalarValue, internal_err, plan_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr, RawScalarExpr};
@@ -132,7 +132,7 @@ impl ExprPlanner for Planner {
         if expr.func.name() == REPLACE && expr.args.len() == 2 {
             expr.args.push(lit(""));
         }
-        let udf = ScalarUDF::from(Checked { inner: expr.func });
+        let udf = ScalarUDF::from(Checked::new(expr.func));
         Ok(PlannerResult::Planned(Expr::ScalarFunction(
             ScalarFunction::new_udf(Arc::new(udf), expr.args),
         )))
@@ -200,9 +200,7 @@ fn like_pattern(
         return Ok(PlannerResult::Planned(pattern));
     }
     let replace = null_args::wrap(datafusion::functions::string::replace());
-    let replace = ScalarUDF::from(Checked {
-        inner: Arc::new(replace),
-    });
+    let replace = ScalarUDF::from(Checked::new(Arc::new(replace)));
     let args = vec![pattern, lit(r"\"), lit(r"\\")];
     Ok(PlannerResult::Planned(replace.call(args)))
 }
@@ -334,6 +332,18 @@ fn check_replaced(args: &[ColumnarValue], rows: usize) -> Result<()> {
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Checked {
     inner: Arc<ScalarUDF>,
+    signature: Signature,
+}
+
+impl Checked {
+    fn new(inner: Arc<ScalarUDF>) -> Self {
+        let signature = if inner.name() == REPLACE {
+            Signature::user_defined(Volatility::Immutable)
+        } else {
+            inner.signature().clone()
+        };
+        Self { inner, signature }
+    }
 }
 
 impl ScalarUDFImpl for Checked {
@@ -342,11 +352,22 @@ impl ScalarUDFImpl for Checked {
     }
 
     fn signature(&self) -> &Signature {
-        self.inner.signature()
+        &self.signature
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
-        self.inner.coerce_types(arg_types)
+        if self.inner.name() != REPLACE {
+            return self.inner.coerce_types(arg_types);
+        }
+        // `REPLACE` takes numbers, booleans, dates and times as `::VARCHAR`
+        // writes them.
+        let texts = arg_types
+            .iter()
+            .all(|ty| crate::args::text_type(ty).is_some());
+        if arg_types.len() != 3 || !texts {
+            return plan_err!("REPLACE of {arg_types:?}");
+        }
+        Ok(vec![DataType::Utf8; 3])
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {

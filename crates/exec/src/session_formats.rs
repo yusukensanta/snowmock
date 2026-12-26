@@ -24,7 +24,7 @@ use arrow::array::timezone::Tz;
 use arrow::datatypes::{DataType, Field};
 use datafusion::error::Result;
 
-use snowmock_core::{SfError, SfResult};
+use snowmock_core::{SfError, SfResult, SfType};
 
 use crate::format_funcs::{self, Target};
 use crate::sized::Encoding;
@@ -64,6 +64,20 @@ pub struct SessionFormats {
 }
 
 impl SessionFormats {
+    /// Whether text for a column of type `ty` is read without a format of the
+    /// session's, as `AUTO` has it.
+    #[must_use]
+    pub fn reads_auto(&self, ty: SfType) -> bool {
+        match ty {
+            SfType::Date => self.date_input.is_none(),
+            SfType::Time { .. } => self.time_input.is_none(),
+            SfType::TimestampNtz { .. }
+            | SfType::TimestampLtz { .. }
+            | SfType::TimestampTz { .. } => self.timestamp_input.is_none(),
+            _ => true,
+        }
+    }
+
     /// The formats among the parameters whose effective values `value` gives.
     pub fn new(value: impl Fn(&str) -> String) -> Self {
         let input = |name: &str| Some(value(name)).filter(|v| !v.eq_ignore_ascii_case("auto"));
@@ -165,8 +179,8 @@ impl SessionFormats {
     pub(crate) fn output_typed(&self, value: &Typed) -> Option<&str> {
         match value {
             Typed::Date(_) => &self.date_output,
-            Typed::Time(_) => &self.time_output,
-            Typed::Ntz(_) => &self.ntz_output,
+            Typed::Time(..) => &self.time_output,
+            Typed::Ntz(..) => &self.ntz_output,
             Typed::Ltz(..) => &self.ltz_output,
             Typed::Tz(..) => &self.tz_output,
             Typed::Binary(_) => return None,

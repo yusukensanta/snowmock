@@ -200,6 +200,8 @@ struct Overload {
     table: Option<Vec<(String, String)>>,
     /// Whether the statement is the one that creates it.
     is_new: bool,
+    /// Whether it gives NULL when an argument is.
+    is_strict: bool,
 }
 
 impl Overload {
@@ -232,6 +234,10 @@ impl Overload {
                 })
                 .collect(),
             is_new,
+            is_strict: object
+                .properties
+                .get(routine::NULL_CALL)
+                .is_some_and(|v| v == "FALSE"),
         }
     }
 
@@ -259,13 +265,60 @@ impl Overload {
             )));
         }
         let text = self.body.as_deref().unwrap_or_default();
-        if snowmock_sql::is_script(text) {
-            return Err(SfError::not_supported(format!(
-                "a call of the function '{}', whose body is a script",
-                self.key.name
-            )));
-        }
         Ok(text)
+    }
+
+    /// Whether the body is a block.
+    fn is_block(&self) -> bool {
+        // `begin + 1` is an expression if a parameter has that name (recorded).
+        let is_name = |p: &Parameter| ["BEGIN", "DECLARE"].contains(&p.name.as_str());
+        self.language == "SQL"
+            && self.body.as_deref().is_some_and(snowmock_sql::is_script)
+            && !self.parameters.iter().any(is_name)
+    }
+
+    /// The body of one that is a block, in SQL: a call that the engine hands back to
+    /// `scripting::function`. An argument is cast to the type of its parameter, but keeps
+    /// the length of a text (recorded 2026-12-26).
+    ///
+    /// # Errors
+    /// `SNOWMOCK-0001` for a parameter of a type that snowmock doesn't have.
+    fn call_of_block(&self, exec: &CatalogExec<'_>) -> SfResult<String> {
+        let types = self.parameters.iter().map(|p| match p.ty.clone()? {
+            SfType::Varchar { .. } => Ok(SfType::TEXT),
+            ty => Ok(ty),
+        });
+        let types = types.collect::<SfResult<Vec<SfType>>>()?;
+        let returned = snowmock_sql::type_of(&self.returns).map_err(|_| {
+            SfError::not_supported(format!(
+                "a call of the function '{}', which returns the type {}",
+                self.key.name, self.returns
+            ))
+        })?;
+        let parameters: Vec<_> = self.names().into_iter().zip(&types).collect();
+        let text = crate::scripting::function_text(
+            exec,
+            self.home(),
+            self.body.as_deref().unwrap_or_default(),
+            (&parameters, returned),
+            self.is_strict,
+        );
+        // Wrong names fail the statement, also one without rows (recorded).
+        crate::scripting::check_function(&text)?;
+        let casts: Vec<_> = parameters
+            .iter()
+            .map(|(name, ty)| {
+                let is_loose = matches!(ty, SfType::Variant | SfType::Object | SfType::Array);
+                (name.clone(), (!is_loose).then(|| ty.to_string()))
+            })
+            .collect();
+        let returns = column_type(&self.returns);
+        Ok(snowmock_sql::function_of_block(
+            &text,
+            &returns,
+            &casts,
+            snowmock_sql::script::gives_new_values(self.body.as_deref().unwrap_or_default()),
+        ))
     }
 
     /// The names of the parameters as the body has them.
@@ -498,6 +551,143 @@ fn pick(
             call.written()
         ))),
     }
+}
+
+/// A procedure that a `CALL` means.
+pub(crate) struct Procedure {
+    pub name: String,
+    /// The database and schema that it is in.
+    pub home: [String; 2],
+    pub parameters: Vec<ProcedureParameter>,
+    pub returns: SfType,
+    /// The columns of one that returns a table, each with its type.
+    pub table: Option<Vec<(String, SfType)>>,
+    pub body: String,
+    /// Whether it runs with the rights of its owner, and in its own schema.
+    pub is_owners: bool,
+    /// Whether it isn't called with a NULL.
+    pub is_strict: bool,
+}
+
+/// A parameter of a [`Procedure`], with what a call gives it.
+pub(crate) struct ProcedureParameter {
+    pub name: String,
+    pub ty: SfType,
+    /// Which argument of the call.
+    pub argument: Option<usize>,
+    /// The expression for its value if there is none.
+    pub default: Option<String>,
+}
+
+/// The procedures with this full name.
+pub(crate) fn procedures(store: &dyn MetadataStore, full: &Full) -> SfResult<Vec<CatalogObject>> {
+    let [database, schema, name] = full;
+    let mut all = store.objects("PROCEDURE", Some(database), Some(schema))?;
+    all.retain(|o| o.key.name == *name);
+    Ok(all)
+}
+
+/// The procedure `written`, in full `full`, that takes arguments of these names and
+/// types. A type is `None` for a NULL without one.
+///
+/// # Errors
+/// `002139` when there is none; those of [`fitting`] and [`pick`]; `000943` for
+/// arguments with and without names; `SNOWMOCK-0001` for one that isn't in SQL.
+pub(crate) fn procedure(
+    store: &dyn MetadataStore,
+    (written, full): (&ObjName, &Full),
+    names: &[Option<String>],
+    types: &[Option<SfType>],
+) -> SfResult<Procedure> {
+    let objects = procedures(store, full)?;
+    if objects.is_empty() {
+        return Err(SfError::new(
+            "002139",
+            "02000",
+            format!("SQL compilation error:\nUnknown function {written}."),
+        ));
+    }
+    let overloads: Vec<Overload> = objects.iter().map(|o| Overload::of(o, false)).collect();
+    let call = FunctionCall::of_procedure(written, names)?;
+    if names.iter().any(Option::is_some) && names.iter().any(Option::is_none) {
+        let name = written.last();
+        let detail =
+            format!("illegal mixing of named and positional arguments for function {name}");
+        return Err(at_call(&call, "000943", "42601", &detail));
+    }
+    let fits = fitting(&call, &overloads)?;
+    let picked = pick(&call, types, &fits, &overloads)?;
+    let (object, overload) = (&objects[picked.at], &overloads[picked.at]);
+    let slots = fits.into_iter().find(|(at, _)| *at == picked.at);
+    let (_, slots) = slots.ok_or_else(|| SfError::internal("a call without its overload"))?;
+    if overload.language != "SQL" {
+        return Err(SfError::not_supported(format!(
+            "a call of the procedure '{}', which isn't written in SQL ({})",
+            overload.key.name, overload.language
+        )));
+    }
+    let parameters = overload.parameters.iter().zip(slots);
+    let table = overload.table.as_ref().map(|columns| {
+        let columns = columns.iter();
+        columns
+            .map(|(name, ty)| Ok((name.clone(), snowmock_sql::type_of(ty)?)))
+            .collect::<SfResult<_>>()
+    });
+    let unsupported = |what: &str| {
+        Err(SfError::not_supported(format!(
+            "a call of the procedure '{}', {what}",
+            overload.key.name
+        )))
+    };
+    if object
+        .properties
+        .get(routine::EXECUTE_AS)
+        .is_some_and(|v| v == "RESTRICTED CALLER")
+    {
+        return unsupported("which runs with restricted rights of its caller");
+    }
+    let returns = match snowmock_sql::type_of(&overload.returns) {
+        _ if overload.table.is_some() => SfType::TEXT,
+        Ok(ty) => ty,
+        Err(_) => return unsupported(&format!("which returns the type {}", overload.returns)),
+    };
+    let is = |key: &str, value: &str| object.properties.get(key).is_some_and(|v| v == value);
+    Ok(Procedure {
+        name: overload.key.name.clone(),
+        home: [full[0].clone(), full[1].clone()],
+        parameters: parameters
+            .map(|(parameter, argument)| {
+                Ok(ProcedureParameter {
+                    name: parameter.name.clone(),
+                    ty: parameter.ty.clone()?,
+                    argument,
+                    default: parameter.default.clone(),
+                })
+            })
+            .collect::<SfResult<_>>()?,
+        returns,
+        table: table.transpose()?,
+        body: overload.body.clone().unwrap_or_default(),
+        is_owners: !is(routine::EXECUTE_AS, "CALLER"),
+        is_strict: is(routine::NULL_CALL, "FALSE"),
+    })
+}
+
+/// `001044` for a procedure that a `FROM` calls and that returns a value.
+pub(crate) fn no_table(name: &str, types: &[Option<SfType>]) -> SfError {
+    let types = types
+        .iter()
+        .map(|ty| ty.map_or_else(|| "NULL".to_string(), |ty| ty.to_string()));
+    let detail = format!(
+        "SQL compilation error:\nInvalid argument types for function '{name}': ({})",
+        types.collect::<Vec<_>>().join(", ")
+    );
+    SfError::new("001044", "42P13", detail)
+}
+
+/// Whether two types are of one family, as a procedure's returned columns have to be.
+pub(crate) fn are_alike(a: SfType, b: SfType) -> bool {
+    family(a) == family(b)
 }
 
 /// Reads `text`, the body of `overload` or a default of one of its parameters. Its
@@ -939,7 +1129,19 @@ impl CatalogExec<'_> {
         if overload.is_new && call.depth() > 0 {
             return Err(cycle(&overload.key.name));
         }
-        let text = overload.body()?;
+        let mut text = overload.body()?;
+        let call_of_block;
+        if overload.is_block() {
+            if call.depth() > 0 {
+                return Err(SfError::new(
+                    "000002",
+                    "0A000",
+                    "Unsupported feature 'Snowflake Scripting UDF'.",
+                ));
+            }
+            call_of_block = overload.call_of_block(self)?;
+            text = &call_of_block;
+        }
         if is_large(text) {
             self.take_turn();
         }
@@ -1070,6 +1272,9 @@ impl CatalogExec<'_> {
         let Ok(text) = overload.body() else {
             return Ok(());
         };
+        if overload.is_block() {
+            return check_block(overload, text);
+        }
         // `$1` is a column of a `VALUES` list on Snowflake, and none here.
         let mut pairs = text.as_bytes().windows(2);
         if pairs.any(|two| two[0] == b'$' && two[1].is_ascii_digit()) {
@@ -1174,6 +1379,39 @@ impl CatalogExec<'_> {
         let time = self.statement_time();
         let columns = self.engine.describe_as(&sql, tables, time, planning)?;
         Ok(columns.into_iter().map(|c| c.ty).collect())
+    }
+}
+
+/// Fails for a function whose body is a block that Snowflake doesn't take.
+///
+/// # Errors
+/// `602001` for a type that such a function can't return, `090203` for wrong syntax, and
+/// `602000` or `602003` for what the block of a function can't have.
+fn check_block(overload: &Overload, text: &str) -> SfResult<()> {
+    let ty = match snowmock_sql::type_of(&overload.returns) {
+        _ if overload.table.is_some() => Some("TABLE return type"),
+        Ok(SfType::Variant) => Some("VARIANT"),
+        Ok(SfType::Array) => Some("ARRAY"),
+        Ok(SfType::Object) => Some("OBJECT"),
+        Err(_) if overload.returns == "GEOGRAPHY" => Some("GEOGRAPHY"),
+        _ => None,
+    };
+    if let Some(ty) = ty {
+        let detail = format!("Unsupported return type for Snowscript UDF: {ty}");
+        return Err(SfError::new("602001", "0A000", detail));
+    }
+    let read = on_stack(stack::STATEMENT, || {
+        snowmock_sql::script::function_block(text, false)
+    })?;
+    match read {
+        Err(error) if error.code == "001003" => Err(SfError::new(
+            "090203",
+            "42601",
+            format!("Compilation of SQL UDF failed: {}", error.message),
+        )),
+        // The call fails for what only snowmock lacks.
+        Err(error) if !error.code.starts_with("SNOWMOCK") => Err(error),
+        _ => Ok(()),
     }
 }
 
@@ -1309,6 +1547,13 @@ impl CatalogExec<'_> {
                     _ => given.next().flatten(),
                 });
             }
+            if overload.is_block() {
+                return Err(SfError::new(
+                    "002263",
+                    "22000",
+                    format!("SQL compilation error:\nInvalid column default expression [{text}]"),
+                ));
+            }
             let value = call.in_default(overload.body()?, &overload.names(), &slots, &casts)?;
             values.push((call.clone(), value));
         }
@@ -1346,8 +1591,8 @@ impl CatalogExec<'_> {
             "002003" if error.message.contains("'SNOWFLAKE.") => Ok(()),
             // Snowflake has a table of this name everywhere.
             "002003" if error.message.contains(".DUAL'") => Ok(()),
-            "000008" | "000904" | "000947" | "002003" | "002139" | "002141" | "002150"
-            | "002142" | "002143" | "002210" | "090206" | "090209" => Err(error),
+            "000002" | "000008" | "000904" | "000947" | "002003" | "002139" | "002141"
+            | "002150" | "002142" | "002143" | "002210" | "090206" | "090209" => Err(error),
             _ => Ok(()),
         }
     }

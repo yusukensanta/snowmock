@@ -237,6 +237,35 @@ impl StageStore {
         })
     }
 
+    /// The bytes of the file `key`, or `None` when it has been removed: a
+    /// reader that has listed a file can find it gone.
+    ///
+    /// # Errors
+    /// For an invalid key, or when the object store fails.
+    pub fn read_if_there(&self, key: &str) -> SfResult<Option<Vec<u8>>> {
+        let data = path(DATA, key)?;
+        futures::executor::block_on(async {
+            let found = match self.store.get(&data).await {
+                Ok(found) => found,
+                Err(object_store::Error::NotFound { .. }) => return Ok(None),
+                Err(e) => return Err(stage_error("get", e)),
+            };
+            let bytes = found.bytes().await.map_err(|e| stage_error("read", e))?;
+            Ok(Some(bytes.to_vec()))
+        })
+    }
+
+    /// Takes the bytes of `key` away and leaves it listed: what a reader sees
+    /// of a file that is removed between its listing and its reading. For tests.
+    ///
+    /// # Errors
+    /// For an invalid key, or when the object store fails.
+    #[doc(hidden)]
+    pub fn remove_bytes(&self, key: &str) -> SfResult<()> {
+        let data = path(DATA, key)?;
+        futures::executor::block_on(self.store.delete(&data)).map_err(|e| stage_error("remove", e))
+    }
+
     /// Every file whose key is below `root` (a key prefix that ends at a
     /// segment), ordered by key.
     ///

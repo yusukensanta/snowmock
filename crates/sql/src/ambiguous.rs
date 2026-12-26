@@ -11,12 +11,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::rc::Rc;
 
+use crate::walk::Visit;
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     Cte, ExcludeSelectItem, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
     GroupByExpr, Ident, JoinConstraint, JoinOperator, OrderBy, Query, RenameSelectItem, Select,
     SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableAlias, TableFactor, TableWithJoins,
-    Visit, Visitor, WildcardAdditionalOptions,
+    Visitor, WildcardAdditionalOptions,
 };
 use sqlparser::tokenizer::Span;
 

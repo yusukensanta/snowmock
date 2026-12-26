@@ -63,7 +63,7 @@ References: [Tabular SQL UDFs](https://docs.snowflake.com/en/developer-guide/udf
 - **No privileges.** Nothing is checked in snowmock ([grants](grants.md)), so a call needs no `USAGE`. What Snowflake answers without it isn't recorded.
 - **Several arguments and several overloads.** Where one overload takes one argument better and another overload another argument, Snowflake adds up costs that aren't known. Such a call is `SNOWMOCK-0001`; a cast of the arguments helps.
 - **An argument with a new value each time that the body reads twice** (`f(UUID_STRING())` with `a || a`) is `SNOWMOCK-0001`: the engine would compute two values.
-- **Scripts.** Snowflake takes a block of Snowflake Scripting as the body (`BEGIN RETURN a + 1; END`), and then casts arguments and result. Such a function can be created, and its call is `SNOWMOCK-0001` (#660).
+- **A body that is a block of Snowflake Scripting** (`BEGIN RETURN a + 1; END`) has [rules of its own](scripting.md).
 - **A query in a body** can't have one of Snowflake's table functions other than `FLATTEN` and `SPLIT_TO_TABLE`, `SAMPLE`, `DUAL`, `DIRECTORY(@stage)`, a wildcard with options or as an argument, or a view of `INFORMATION_SCHEMA` (`SNOWMOCK-0001` when it is called). Sequences, staged files and lambdas aren't supported in any body, nor is a constant argument as the place of an item in an `ORDER BY`.
 - **A `SELECT DISTINCT` in a subquery of a body** is `SNOWMOCK-0001` when an argument is a column: the engine would give rows twice.
 - **A correlated query** that Snowflake refuses (`002031`) can work here, and one that the engine can't plan fails with `SNOWMOCK-0001`.

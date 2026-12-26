@@ -24,6 +24,37 @@ fn blocks() {
     replay("blocks", include_str!("recorded_scripting/blocks.txt"));
 }
 
+#[test]
+fn exceptions() {
+    replay(
+        "exceptions",
+        include_str!("recorded_scripting/exceptions.txt"),
+    );
+}
+
+#[test]
+fn loops() {
+    replay("loops", include_str!("recorded_scripting/loops.txt"));
+}
+
+#[test]
+fn cursors() {
+    replay("cursors", include_str!("recorded_scripting/cursors.txt"));
+}
+
+#[test]
+fn calls() {
+    replay("calls", include_str!("recorded_scripting/calls.txt"));
+}
+
+#[test]
+fn functions() {
+    replay(
+        "functions",
+        include_str!("recorded_scripting/functions.txt"),
+    );
+}
+
 /// Binds of a driver, which the recordings don't have.
 #[test]
 fn a_bind_can_be_the_text_and_belongs_to_the_text() {

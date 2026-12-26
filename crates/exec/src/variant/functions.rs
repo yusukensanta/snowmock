@@ -37,8 +37,9 @@ use crate::timestamp_tz::{self, is_timestamp_tz};
 
 use super::arrays::invalid_types;
 use super::json::{self, Duplicates, Json, Number};
-use super::typed::Typed;
+use super::typed::{Scale, Typed};
 use super::{Kind, failed_cast, text_at};
+use crate::format_funcs::scale_of;
 
 pub(super) const PARSE_JSON: &str = "parse_json";
 pub(super) const TO_VARIANT: &str = "to_variant";
@@ -263,6 +264,12 @@ pub(super) fn duplicates(mode: Option<&ScalarValue>) -> Result<Duplicates> {
 /// A value of an engine type as the semi-structured value `TO_VARIANT` makes
 /// of it, row by row.
 pub(crate) fn values(array: &ArrayRef) -> SfResult<Vec<Option<Json>>> {
+    values_of_scale(array, 9)
+}
+
+/// [`values`] of times or timestamps whose type has `scale`
+/// ([`crate::format_funcs::scale_of`] the field they came in).
+pub(crate) fn values_of_scale(array: &ArrayRef, scale: u8) -> SfResult<Vec<Option<Json>>> {
     let n = array.len();
     let each = |f: &dyn Fn(usize) -> SfResult<Json>| -> SfResult<Vec<Option<Json>>> {
         (0..n)
@@ -319,14 +326,15 @@ pub(crate) fn values(array: &ArrayRef) -> SfResult<Vec<Option<Json>>> {
         DataType::Time64(TimeUnit::Nanosecond) => each(&|i| {
             Ok(Json::Typed(Typed::Time(
                 array.as_primitive::<Time64NanosecondType>().value(i),
+                Scale(scale),
             )))
         }),
         DataType::Timestamp(TimeUnit::Nanosecond, zone) => each(&|i| {
             let at = array.as_primitive::<TimestampNanosecondType>().value(i);
             Ok(Json::Typed(match zone {
                 // [`LTZ`] says what the offset is.
-                Some(_) => Typed::Ltz(at, 0),
-                None => Typed::Ntz(at),
+                Some(_) => Typed::Ltz(at, 0, Scale(scale)),
+                None => Typed::Ntz(at, Scale(scale)),
             }))
         }),
         DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
@@ -339,7 +347,10 @@ pub(crate) fn values(array: &ArrayRef) -> SfResult<Vec<Option<Json>>> {
             let column = array.as_struct();
             let instants = column.column(0).as_primitive::<TimestampNanosecondType>();
             let offsets = column.column(1).as_primitive::<Int16Type>();
-            each(&|i| Ok(Json::Typed(Typed::Tz(instants.value(i), offsets.value(i)))))
+            each(&|i| {
+                let value = Typed::Tz(instants.value(i), offsets.value(i), Scale(scale));
+                Ok(Json::Typed(value))
+            })
         }
         t if is_text(t) => {
             let text = cast(array, &DataType::Utf8)
@@ -397,6 +408,11 @@ pub(super) fn json_type(t: &DataType) -> bool {
 
 /// `from` as a column of `kind`: `TO_VARIANT`, `TO_OBJECT` or `TO_ARRAY`.
 pub(crate) fn convert(kind: Kind, from: &ArrayRef) -> SfResult<ArrayRef> {
+    convert_of_scale(kind, from, 9)
+}
+
+/// [`convert`] of times or timestamps whose type has `scale`.
+fn convert_of_scale(kind: Kind, from: &ArrayRef, scale: u8) -> SfResult<ArrayRef> {
     let source = Kind::of(from.data_type());
     if source == Some(kind) {
         return Ok(Arc::clone(from));
@@ -415,7 +431,7 @@ pub(crate) fn convert(kind: Kind, from: &ArrayRef) -> SfResult<ArrayRef> {
         return Err(unconvertible(from.data_type()));
     }
     let mut out = StringBuilder::new();
-    for value in values(from)? {
+    for value in values_of_scale(from, scale)? {
         let value = match (kind, value) {
             (_, None) | (Kind::Object | Kind::Array, Some(Json::Null)) => None,
             (Kind::Variant, Some(v)) => Some(v),
@@ -438,6 +454,24 @@ pub(crate) fn convert(kind: Kind, from: &ArrayRef) -> SfResult<ArrayRef> {
 /// reads.
 fn plain(v: f64) -> String {
     format!("{v}")
+}
+
+/// A double with all its digits: `2.675` is a little less than that.
+fn exact(v: f64) -> String {
+    if !v.is_finite() {
+        return plain(v);
+    }
+    // No double has more than 1074 digits after the point.
+    let text = format!("{v:.1100}");
+    // Rounding looks at the first digit that is dropped only, and no scale
+    // keeps more than 37.
+    let end = text
+        .find('.')
+        .map_or(text.len(), |at| text.len().min(at + 39));
+    text[..end]
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_string()
 }
 
 /// `100046`: a number that no `NUMBER` holds.
@@ -498,6 +532,15 @@ fn nanos(number: Number) -> Option<i64> {
 /// `100046`: whether `text`, rounded to `NUMBER(precision, scale)`, has too
 /// many digits.
 fn too_many_digits(text: &str, precision: u8, scale: u8) -> Option<SfError> {
+    // A double has more digits than a number literal can; rounding needs only
+    // the first one dropped.
+    let text = match text.split_once('.') {
+        Some((whole, fraction)) if whole.len() + fraction.len() > 38 => {
+            let keep = fraction.len().min(usize::from(scale) + 1);
+            &text[..whole.len() + 1 + keep]
+        }
+        _ => text,
+    };
     let Value::Number { unscaled, scale: s } = Value::numeric_literal(text)? else {
         return None;
     };
@@ -599,12 +642,14 @@ fn scalar(
         (_, Json::Null) => return Ok(None),
         (_, Json::String(s)) if converts(&s, target) => s,
         ("FIXED", Json::Number(n)) if !fits(n) => return Err(out_of_range(n)),
-        ("FIXED" | "REAL", Json::Number(Number::Double(v))) => plain(v),
+        // Every binary digit, as the value is rounded from them (#762).
+        ("FIXED", Json::Number(Number::Double(v))) => exact(v),
+        ("REAL", Json::Number(Number::Double(v))) => plain(v),
         ("FIXED" | "REAL", Json::Number(n)) => n.text(),
         ("FIXED" | "REAL", Json::Bool(b)) => u8::from(b).to_string(),
         ("BOOLEAN", Json::Bool(b)) => b.to_string(),
         ("TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" | "TIMESTAMP_TZ", Json::Number(n)) => nanos(n)
-            .and_then(|at| Typed::Ltz(at, 0).cast(target, zone))
+            .and_then(|at| Typed::Ltz(at, 0, Scale::FULL).cast(target, zone))
             .ok_or_else(|| {
                 SfError::not_supported(format!("a timestamp of {} seconds", n.text()))
             })?,
@@ -764,7 +809,10 @@ impl ScalarUDFImpl for Function {
                 };
                 parse_column(&array, Kind::Variant, mode).map_err(sf)?
             }
-            Which::To(kind) => convert(kind, &array).map_err(sf)?,
+            Which::To(kind) => {
+                let scale = args.arg_fields.first().map_or(9, |f| scale_of(f));
+                convert_of_scale(kind, &array, scale).map_err(sf)?
+            }
             Which::Cell => {
                 return datafusion::common::internal_err!("{CELL} is left in a plan");
             }
@@ -778,7 +826,10 @@ impl ScalarUDFImpl for Function {
             Which::Ltz if no_ltz(&array) => array,
             Which::Ltz => {
                 let zone = crate::ltz::zone(constant_text(option.as_ref()).unwrap_or("UTC"))?;
-                let rows = values(&array).map_err(sf)?.into_iter().map(|v| {
+                // A timestamp becomes a VARIANT here, with the scale of its type.
+                let scale = args.arg_fields.first().map_or(9, |f| scale_of(f));
+                let rows = values_of_scale(&array, scale).map_err(sf)?;
+                let rows = rows.into_iter().map(|v| {
                     v.map(|mut v| {
                         v.show_in(zone);
                         v.stored()

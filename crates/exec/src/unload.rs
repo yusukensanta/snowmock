@@ -26,7 +26,7 @@ use crate::as_text;
 use crate::load::decimal_text;
 use crate::session_formats::SessionFormats;
 use crate::variant::json::{self, Json};
-use crate::variant::typed::Typed;
+use crate::variant::typed::{Scale, Typed};
 use crate::{format_funcs, ltz};
 
 /// How a CSV file is written.
@@ -138,26 +138,30 @@ fn formatted(
     formats: &SessionFormats,
 ) -> SfResult<Option<String>> {
     let nanos = |n: i128| i64::try_from(n).map_err(|_| SfError::internal("a time out of range"));
-    let typed = match value {
-        Value::Date(days) => Typed::Date(*days),
-        Value::Time(at) => Typed::Time(*at),
-        Value::TimestampNtz(at) => Typed::Ntz(nanos(*at)?),
-        Value::TimestampLtz(at) => {
-            let seconds = ltz::offset_at(*at, time_zone)? / 1_000_000_000;
-            Typed::Ltz(nanos(*at)?, i32::try_from(seconds).unwrap_or(0))
-        }
-        Value::TimestampTz {
-            nanos: at,
-            offset_minutes,
-        } => Typed::Tz(nanos(*at)?, *offset_minutes),
-        _ => return Ok(None),
-    };
     let scale = match ty {
         SfType::Time { scale }
         | SfType::TimestampNtz { scale }
         | SfType::TimestampLtz { scale }
         | SfType::TimestampTz { scale } => scale,
         _ => 0,
+    };
+    let typed = match value {
+        Value::Date(days) => Typed::Date(*days),
+        Value::Time(at) => Typed::Time(*at, Scale(scale)),
+        Value::TimestampNtz(at) => Typed::Ntz(nanos(*at)?, Scale(scale)),
+        Value::TimestampLtz(at) => {
+            let seconds = ltz::offset_at(*at, time_zone)? / 1_000_000_000;
+            Typed::Ltz(
+                nanos(*at)?,
+                i32::try_from(seconds).unwrap_or(0),
+                Scale(scale),
+            )
+        }
+        Value::TimestampTz {
+            nanos: at,
+            offset_minutes,
+        } => Typed::Tz(nanos(*at)?, *offset_minutes, Scale(scale)),
+        _ => return Ok(None),
     };
     formats
         .output_typed(&typed)
@@ -268,22 +272,32 @@ impl CsvFormat {
     }
 
     fn field(&self, value: Option<String>, ty: SfType, out: &mut String) -> SfResult<()> {
-        // NULL is never in quotes (recorded).
         let Some(value) = value else {
-            return match &self.null {
-                // An empty string is refused here too, `NULL_IF = ()` isn't
-                // (recorded).
-                Some(null) if null.is_empty() && self.enclosed_by.is_none() => self.empty_string(),
-                null => {
-                    self.unenclosed(null.as_deref().unwrap_or_default(), out);
-                    Ok(())
-                }
-            };
+            return self.null_field(ty, out);
         };
         match self.enclosed_by {
             Some(quote) if !never_enclosed(ty) => self.enclosed(quote, &value, out),
             _ if value.is_empty() => self.empty_string()?,
             _ => self.unenclosed(&value, out),
+        }
+        Ok(())
+    }
+
+    /// NULL, as its `NULL_IF` string (recorded 2026-12-26).
+    fn null_field(&self, ty: SfType, out: &mut String) -> SfResult<()> {
+        // An untyped NULL is a string of no length.
+        let untyped = matches!(ty, SfType::Varchar { length: 0 });
+        match (self.enclosed_by, self.null.as_deref()) {
+            // An empty one is told from a value in the enclosing character,
+            // for every type.
+            (Some(quote), Some("")) => self.enclosed(quote, "", out),
+            // Otherwise it is enclosed where the column's values are.
+            (Some(quote), Some(null)) if !never_enclosed(ty) && !untyped => {
+                self.enclosed(quote, null, out);
+            }
+            // An empty string is refused here too, `NULL_IF = ()` isn't.
+            (None, Some("")) => self.empty_string()?,
+            (_, null) => self.unenclosed(null.unwrap_or_default(), out),
         }
         Ok(())
     }
@@ -697,7 +711,7 @@ mod tests {
         f.enclosed_by = Some('"');
         assert_eq!(
             line(&f, &["a\\b", "x,y", "q\"q", "x\ny", "", "NULL"]),
-            "\"a\\b\",\"x,y\",\"q\"\"q\",\"x\ny\",\"\",\\\\N\n"
+            "\"a\\b\",\"x,y\",\"q\"\"q\",\"x\ny\",\"\",\"\\N\"\n"
         );
         f.escape = Some('\\');
         assert_eq!(line(&f, &["a\\b", "q\"q"]), "\"a\\\\b\",\"q\\\"q\"\n");
@@ -710,6 +724,49 @@ mod tests {
         f.empty_field_as_null = false;
         f.null = None;
         assert_eq!(line(&f, &["", "NULL", "x"]), ",,x\n");
+    }
+
+    #[test]
+    fn null_is_enclosed_where_the_values_are() {
+        // Recorded on Snowflake 2026-12-26.
+        let number = SfType::Number {
+            precision: 38,
+            scale: 0,
+        };
+        let untyped = SfType::Varchar { length: 0 };
+        let columns = [
+            ("S", SfType::TEXT),
+            ("D", SfType::Date),
+            ("N", number),
+            ("F", SfType::Float),
+            ("B", SfType::Boolean),
+            ("X", untyped),
+        ];
+        let written = |null: Option<&str>, escape: Option<char>| {
+            let format = CsvFormat {
+                enclosed_by: Some('\''),
+                null: null.map(str::to_string),
+                escape,
+                ..csv()
+            };
+            let file_type = FileType::Csv {
+                format,
+                gzip: false,
+            };
+            let row = vec![Value::Null; columns.len()];
+            let files = files(&columns, &[row], &file_type, false, 1000).unwrap();
+            String::from_utf8(files[0].bytes.clone()).unwrap()
+        };
+        assert_eq!(
+            written(Some("n'x"), None),
+            "'n''x','n''x',n'x,n'x,n'x,n'x\n"
+        );
+        assert_eq!(
+            written(Some("\\N"), Some('\\')),
+            "'\\\\N','\\\\N',\\\\N,\\\\N,\\\\N,\\\\N\n"
+        );
+        assert_eq!(written(Some(""), None), "'','','','','',''\n");
+        assert_eq!(written(None, None), ",,,,,\n");
     }
 
     #[test]

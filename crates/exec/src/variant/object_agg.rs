@@ -16,8 +16,9 @@ use snowmock_core::SfError;
 
 use super::Kind;
 use super::arrays::duplicate_key;
-use super::functions::{json_type, values};
+use super::functions::{json_type, values, values_of_scale};
 use super::json::{self, Json};
+use crate::format_funcs::scale_of;
 use crate::sf_type_of;
 
 pub(super) const OBJECT_AGG: &str = "object_agg";
@@ -72,7 +73,8 @@ impl AggregateUDFImpl for ObjectAgg {
         if args.is_distinct {
             return Err(sf(SfError::not_supported("OBJECT_AGG(DISTINCT …)")));
         }
-        Ok(Box::new(Pairs(Vec::new())))
+        let scale = args.expr_fields.get(1).map_or(9, |f| scale_of(f));
+        Ok(Box::new(Pairs(Vec::new(), scale)))
     }
 
     /// The value over no rows, which an outer row without a match has beside a
@@ -81,7 +83,7 @@ impl AggregateUDFImpl for ObjectAgg {
         if self.alone {
             return ScalarValue::try_from(data_type);
         }
-        Pairs(Vec::new()).evaluate()
+        Pairs(Vec::new(), 9).evaluate()
     }
 
     fn state_fields(&self, _args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
@@ -91,7 +93,7 @@ impl AggregateUDFImpl for ObjectAgg {
 
 /// A group's pairs so far, in the order of their keys.
 #[derive(Debug)]
-struct Pairs(Vec<(String, Json)>);
+struct Pairs(Vec<(String, Json)>, u8);
 
 impl Pairs {
     fn add(&mut self, name: String, value: Json) -> Result<()> {
@@ -114,7 +116,8 @@ impl Accumulator for Pairs {
         let [names, items] = columns else {
             return datafusion::common::internal_err!("{OBJECT_AGG} takes two columns");
         };
-        let (names, items) = (values(names).map_err(sf)?, values(items).map_err(sf)?);
+        let names = values(names).map_err(sf)?;
+        let items = values_of_scale(items, self.1).map_err(sf)?;
         for (name, item) in names.into_iter().zip(items) {
             if let (Some(name), Some(item)) = (name.and_then(Json::varchar), item) {
                 self.add(name, item)?;

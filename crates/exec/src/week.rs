@@ -27,8 +27,10 @@ use std::sync::Arc;
 
 use arrow::array::timezone::Tz;
 use arrow::array::{Array, ArrayRef, AsArray, Decimal128Array};
+use arrow::compute::{CastOptions, cast_with_options};
 use arrow::datatypes::{
-    DataType, Date32Type, Field, FieldRef, Time64NanosecondType, TimeUnit, TimestampNanosecondType,
+    DataType, Date32Type, Field, FieldRef, Int16Type, Time64NanosecondType, TimeUnit,
+    TimestampNanosecondType,
 };
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
@@ -41,6 +43,7 @@ use snowmock_core::SfError;
 
 use crate::StatementTime;
 use crate::date_trunc::{Part, civil_from_days, cut_day, days_from_civil, local};
+use crate::timestamp_tz::is_timestamp_tz;
 
 const DAY: i128 = 86_400_000_000_000;
 const SECOND: i128 = 1_000_000_000;
@@ -101,8 +104,8 @@ impl Measure {
                         ))
             }
             DataType::Time64(TimeUnit::Nanosecond) => clock,
-            DataType::Timestamp(TimeUnit::Nanosecond, _) => true,
-            _ => false,
+            DataType::Timestamp(..) => true,
+            ty => is_timestamp_tz(ty),
         }
     }
 }
@@ -212,6 +215,22 @@ impl Calendar {
             self.read(measure, wall, instant)
                 .ok_or_else(|| DataFusionError::Internal(format!("{measure:?} of {wall}")))
         };
+        // The engine has timestamps in other units, which may not fit.
+        if let DataType::Timestamp(unit, zone) = array.data_type()
+            && *unit != TimeUnit::Nanosecond
+        {
+            let nanos = DataType::Timestamp(TimeUnit::Nanosecond, zone.clone());
+            let strict = CastOptions {
+                safe: false,
+                ..CastOptions::default()
+            };
+            let cast = cast_with_options(array, &nanos, &strict).map_err(|_| {
+                sf(SfError::not_supported(
+                    "a timestamp this far from the epoch",
+                ))
+            })?;
+            return self.read_array(measure, cast.as_ref(), time_zone);
+        }
         let out: Decimal128Array = match array.data_type() {
             DataType::Date32 => array.as_primitive::<Date32Type>().try_unary(|v| {
                 let at = i128::from(v) * DAY;
@@ -237,6 +256,22 @@ impl Calendar {
                         })?;
                         read(wall, i128::from(v))
                     })?
+            }
+            ty if is_timestamp_tz(ty) => {
+                let parts = array.as_struct();
+                let instants = parts.column(0).as_primitive::<TimestampNanosecondType>();
+                let offsets = parts.column(1).as_primitive::<Int16Type>();
+                (0..array.len())
+                    .map(|i| {
+                        (array.is_valid(i) && instants.is_valid(i))
+                            .then(|| {
+                                let instant = i128::from(instants.value(i));
+                                let offset = i128::from(offsets.value(i)) * 60 * SECOND;
+                                read(instant + offset, instant)
+                            })
+                            .transpose()
+                    })
+                    .collect::<Result<_>>()?
             }
             other => return internal_err!("{measure:?} of a {other}"),
         };
@@ -284,8 +319,8 @@ pub(crate) fn arity_error(function: &str, expected: usize, got: usize) -> DataFu
     ))
 }
 
-/// An argument of a type `function` doesn't take. A `TIMESTAMP_TZ`, which
-/// Snowflake does take, is a feature snowmock lacks.
+/// An argument of a type `function` doesn't take. A timestamp, which
+/// Snowflake's date and time functions take, is a feature snowmock lacks.
 pub(crate) fn type_error(function: &str, value: &Expr, schema: &DFSchema) -> DataFusionError {
     match crate::iff::type_name(value, schema) {
         Err(e) => e,
@@ -771,13 +806,11 @@ mod tests {
     }
 
     #[test]
-    fn timestamp_tz_is_not_supported_yet() {
-        let tz = "snowmock_timestamp_tz(CAST('2024-05-17 13:00:00' AS TIMESTAMP), 9, false)";
-        for expr in [format!("week({tz})"), format!("date_trunc('day', {tz})")] {
-            let got = error(&format!("SELECT {expr}"));
-            assert_eq!(got.0, "SNOWMOCK-0001", "{expr}: {got:?}");
-            assert!(got.2.contains("over TIMESTAMP_TZ"), "{expr}: {got:?}");
-        }
+    fn a_timestamp_tz_is_cut_by_its_own_offset() {
+        // The call is made again as text in tests/recorded_dates/date_part.txt.
+        let tz = "snowmock_timestamp_tz('1969-12-31 23:59:59.5 +09:00', 9, false)";
+        let sql = format!("SELECT dayofweekiso({tz}), week(date_trunc('week', {tz}))");
+        assert_eq!(row(&sql, time(0, 0)).0, ["3", "1"]);
     }
 
     #[test]

@@ -5,12 +5,13 @@
 
 use std::ops::ControlFlow;
 
+use crate::walk::{Visit, visit_expressions};
 use snowmock_core::types::{
     DEFAULT_TIME_SCALE, LONGEST_BINARY, LONGEST_VARCHAR, MAX_BINARY_LENGTH, MAX_NUMBER_PRECISION,
     MAX_VARCHAR_LENGTH,
 };
 use snowmock_core::{SfError, SfResult, SfType};
-use sqlparser::ast::{Expr, Visit, visit_expressions};
+use sqlparser::ast::Expr;
 
 fn invalid(text: &str) -> SfError {
     SfError::new(

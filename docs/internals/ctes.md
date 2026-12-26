@@ -27,8 +27,24 @@ The engine and the other passes take the nearest `WITH` query and have one names
 
 A `WITH` query is computed once: every place that reads it has the same values of `RANDOM()`, `UUID_STRING()`, `SEQ4()` and `seq.NEXTVAL`, also through other `WITH` queries (recorded 2026-12-26, #634). The engine plans the query in each place. `SEQn` counts the rows of its place and so gives the same there; for the others `computed_once.rs` refuses a statement that would compute such a query more than once. It runs when the statement is rendered, with sequences and SQL functions written out.
 
+## CONNECT BY
+
+A hierarchical query ([CONNECT BY](https://docs.snowflake.com/en/sql-reference/constructs/connect-by)), recorded on 2026-12-26 (#661) and replayed by `crates/service/tests/recorded/connect_by.txt`:
+
+- Rows with a `START WITH` condition are the roots; without the clause every row is one. A child is found by `PRIOR` equalities.
+- `LEVEL` is 1 for a root. It can be read in the SELECT list only: `WHERE` and `ORDER BY` fail with `000904`, and it wins over a column of the table with that name.
+- `WHERE` is applied to the finished hierarchy.
+- `ORDER BY` reads the columns of the result only.
+- `CONNECT BY LEVEL <= n`, without `PRIOR`, is an error.
+- `CONNECT_BY_ROOT c` is the root's value of the column, named `C`. `SYS_CONNECT_BY_PATH(value, 'sep')` puts the separator before each value from the root on; a `NULL` value makes the path `NULL` for that row and those below.
+- A condition can read the child's columns beside the parent's (`PRIOR`), and needn't be an equality.
+- A cycle does not end by itself (a two-row one still ran after a minute and was cancelled).
+
+`connect_by.rs` in `snowmock-sql` writes the query as a recursive `WITH` query. The rows of the `FROM` are read through a `WITH` query, as the recursion reads them twice. Each row carries the values that `PRIOR` reads of it and of its ancestors; `snowmock_connect_path` (`snowmock-exec`, `connect_path.rs`) fails when one comes again, so a cycle ends with an error.
+
 ## Differences
 
+- `CONNECT BY` is supported over one table, `WITH` query or subquery in `FROM`; a join goes into a subquery. A condition can use comparisons, arithmetic, `AND`, `OR`, `NOT`, `IN` with a list, `BETWEEN`, `LIKE` and `IS NULL` over columns, constants and `PRIOR` columns, and needs a `PRIOR`. Joins that aren't in a subquery, a subquery with `LIMIT`, `TOP`, `FETCH` or `SAMPLE`, rows with a value that differs each time (`RANDOM`, `SEQn`, a sequence; also from a view), a branch whose `PRIOR` values take more than 512 KiB, functions in a condition, `PRIOR` of an expression, `NOCYCLE` (which Snowflake doesn't have either), `GROUP BY`, a wildcard in a function other than `COUNT(*)`, a hierarchy function in `WHERE` and an `ORDER BY` of an expression or a qualified name are `SNOWMOCK-0001`; so is a cycle. Some conditions with `OR` fail in the engine. `CONNECT_BY_ROOT` takes a column and stands alone as an item of the SELECT list: inside an expression it fails.
 - A `WITH` query with `RANDOM()` or `RAND()` without a seed, `UUID_STRING()` without arguments, `ZIPF` or a sequence that is read more than once, also by a recursive step or by a `WITH` query that nothing reads, is not supported (`SNOWMOCK-0001`). Versions up to v0.14.13 gave other values in each place without an error. A view with such a value that a statement reads twice is not covered; what Snowflake does there isn't recorded.
 - Without the word `RECURSIVE`, a recursion with `UNION` instead of `UNION ALL` is refused (`SNOWMOCK-0001`); Snowflake refuses it with or without the word, and here it runs with it.
 - A recursion that reads itself from a subquery in its recursive part, `UNION ALL SELECT id + 1 FROM (SELECT * FROM a) q`, runs here; Snowflake fails with `001100` (recorded 2026-12-26).

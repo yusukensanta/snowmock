@@ -186,8 +186,7 @@ fn pivot_has_the_recorded_types() {
             &s,
             "select * from (select month, amount from s) pivot (count(amount) for month in ('JAN'))"
         ),
-        // As `COUNT` here, where Snowflake has `NUMBER(18,0)`.
-        [(number(38, 0), false)]
+        [(number(18, 0), false)]
     );
     assert_eq!(
         types(
@@ -197,8 +196,7 @@ fn pivot_has_the_recorded_types() {
                  default on null (1.234+1))"
             )
         ),
-        // `NUMBER(23,3)` on Snowflake: `COALESCE` over a `SUM` is narrower here.
-        [(number(38, 0), true), (number(21, 3), false)]
+        [(number(38, 0), true), (number(23, 3), false)]
     );
 }
 
@@ -733,4 +731,102 @@ fn functions_beside_any() {
         "ID|D",
         &["2 10", "4 40"],
     );
+}
+
+const FLAGS: [&str; 2] = [
+    "create table f (emp int, month varchar(5), amount number(10,2), flag boolean)",
+    "insert into f values (1,'JAN',10,true),(1,'JAN',1,false),(1,'FEB',20,null),\
+     (2,'JAN',5,true),(2,null,7,false),(3,'MAR',null,null)",
+];
+
+#[test]
+fn pivot_takes_listagg_and_count_if() {
+    let s = session(&FLAGS);
+    // Nothing to join gives an empty string, not NULL.
+    check(
+        &s,
+        "select * from (select emp, month, amount from f where emp > 1) \
+         pivot (listagg(amount) for month in ('JAN','FEB','APR')) order by 1",
+        "EMP|'JAN'|'FEB'|'APR'",
+        &["2 5.00  ", "3   "],
+    );
+    let listed = "(select month, amount from f) pivot (listagg(amount) for month in ('FEB'))";
+    check(&s, &format!("select * from {listed}"), "'FEB'", &["20.00"]);
+    assert_eq!(
+        types(&s, &format!("select * from {listed}")),
+        [(
+            SfType::Varchar {
+                length: 134_217_728
+            },
+            false
+        )]
+    );
+    for none in ["", " default on null ('x')"] {
+        let sql = format!(
+            "select * from (select month, amount from f where false) \
+             pivot (listagg(amount) for month in ('JAN'){none})"
+        );
+        check(&s, &sql, "'JAN'", &[""]);
+    }
+    check(
+        &s,
+        "select * from (select emp, month, flag from f) \
+         pivot (count_if(flag) for month in ('JAN','FEB','APR')) order by 1",
+        "EMP|'JAN'|'FEB'|'APR'",
+        &["1 1 0 0", "2 1 0 0", "3 0 0 0"],
+    );
+    check(
+        &s,
+        "select * from (select month, flag from f where false) \
+         pivot (count_if(flag) for month in ('JAN'))",
+        "'JAN'",
+        &["-"],
+    );
+    check(
+        &s,
+        "select * from (select month, flag from f) \
+         pivot (count_if(flag) as c for month in ('APR') default on null (9))",
+        "'APR_C'",
+        &["0"],
+    );
+}
+
+#[test]
+fn pivot_refuses_the_aggregates_that_snowflake_refuses() {
+    let s = session(&FLAGS);
+    let pivot = |aggregate: &str| {
+        format!(
+            "select * from (select month, amount from f) pivot ({aggregate} for month in ('JAN'))"
+        )
+    };
+    let any = pivot("any_value(amount)");
+    errors(
+        &s,
+        &[(
+            &any,
+            "001086",
+            "42601",
+            "'ANY_VALUE' is not a recognized aggregate function",
+        )],
+    );
+    // Syntax errors on Snowflake, not supported here.
+    for aggregate in [
+        "listagg(amount, ',')",
+        "listagg(distinct amount)",
+        "listagg(amount) within group (order by amount)",
+        "count_if(amount > 1)",
+        "sum(iff(flag, 100, 5))",
+        "sum(iff(flag, amount, 0))",
+    ] {
+        let sql = pivot(aggregate);
+        errors(
+            &s,
+            &[(
+                &sql,
+                "SNOWMOCK-0001",
+                "0A000",
+                "is not supported by snowmock yet",
+            )],
+        );
+    }
 }

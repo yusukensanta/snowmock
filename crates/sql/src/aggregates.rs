@@ -4,12 +4,13 @@
 
 use std::ops::ControlFlow;
 
+use crate::walk::{Visit, visit_expressions, visit_expressions_mut};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     BinaryOperator, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
     FunctionArgumentClause, FunctionArguments, Ident, ObjectName, ObjectNamePart, OrderByExpr,
-    OrderBySort, Query, Select, SelectItem, SetExpr, TableFactor, Value, Visit, Visitor,
-    WindowFrameBound, WindowSpec, WindowType, visit_expressions, visit_expressions_mut,
+    OrderBySort, Query, Select, SelectItem, SetExpr, TableFactor, Value, Visitor, WindowFrameBound,
+    WindowSpec, WindowType,
 };
 use sqlparser::tokenizer::Location;
 
@@ -57,12 +58,13 @@ const fn without_distinct(name: &'static str, over: Over) -> Rules {
     }
 }
 
-const ALL: [Rules; 20] = [
+const ALL: [Rules; 21] = [
     rules("LISTAGG", 1, 2, Over::Whole),
     rules("MAX_BY", 2, 3, Over::Whole),
     rules("MIN_BY", 2, 3, Over::Whole),
     rules("ARRAY_UNION_AGG", 1, 1, Over::Whole),
     rules("PERCENTILE_DISC", 1, usize::MAX, Over::Whole),
+    rules("PERCENTILE_CONT", 1, usize::MAX, Over::Whole),
     without_distinct("MODE", Over::Whole),
     without_distinct("BOOLAND_AGG", Over::Whole),
     without_distinct("BOOLOR_AGG", Over::Whole),
@@ -132,7 +134,7 @@ impl Visitor for Check {
         let SetExpr::Values(values) = query.body.as_ref() else {
             return ControlFlow::Continue(());
         };
-        sqlparser::ast::visit_expressions(&values.rows, |expr| {
+        crate::walk::visit_expressions(&values.rows, |expr| {
             let counter = match expr {
                 Expr::Function(f) => name_of(f).map(|name| name.value.to_ascii_uppercase()),
                 _ => None,
@@ -475,6 +477,26 @@ pub(crate) fn rewrite(expr: &mut Expr) {
             list.args.extend(ordered(distinct, keys));
             f.name = ObjectName::from(vec![Ident::new("snowmock_listagg")]);
         }
+        // The engine has no `WITHIN GROUP` in a window: it is the aggregate of
+        // the key and the percentile there.
+        "percentile_cont" if f.over.is_some() && f.within_group.len() == 1 => {
+            let [FunctionArg::Unnamed(FunctionArgExpr::Expr(percentile))] =
+                list.args.as_mut_slice()
+            else {
+                return;
+            };
+            let key = &f.within_group[0];
+            if key.options.sort == Some(OrderBySort::Desc) {
+                // Down to a share is up to the rest of it.
+                let Some(rest) = rest_of(percentile) else {
+                    return;
+                };
+                *percentile = rest;
+            }
+            let value = FunctionArg::Unnamed(FunctionArgExpr::Expr(key.expr.clone()));
+            list.args.insert(0, value);
+            f.within_group.clear();
+        }
         "percentile_disc" => {
             let keys = std::mem::take(&mut f.within_group);
             if let Some(key) = keys.first() {
@@ -497,6 +519,41 @@ fn text(text: &str) -> FunctionArg {
     FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::value(
         Value::SingleQuotedString(text.into()),
     )))
+}
+
+/// One less the number `share`, written out: itself if it is no share from 0 to
+/// 1, which the function refuses; `None` if it isn't a number.
+fn rest_of(share: &Expr) -> Option<Expr> {
+    if let Expr::Nested(inner) = share {
+        return rest_of(inner);
+    }
+    // A constant is cast to its own type, which `1 - share` has too.
+    if let Expr::Cast { expr, .. } = share {
+        let mut cast = share.clone();
+        if let Expr::Cast { expr: inner, .. } = &mut cast {
+            **inner = rest_of(expr)?;
+        }
+        return Some(cast);
+    }
+    let Expr::Value(value) = share else {
+        return None;
+    };
+    let Value::Number(text, long) = &value.value else {
+        return None;
+    };
+    let (whole, part) = text.split_once('.').unwrap_or((text, ""));
+    let places = u32::try_from(part.len()).ok()?;
+    let unit = 10_u128.checked_pow(places)?;
+    let digits: u128 = format!("{whole}{part}").parse().ok()?;
+    let Some(rest) = unit.checked_sub(digits) else {
+        return Some(share.clone());
+    };
+    let mut text = (rest / unit).to_string();
+    if places > 0 {
+        let width = part.len();
+        text = format!("{text}.{:0width$}", rest % unit);
+    }
+    Some(Expr::value(Value::Number(text.parse().ok()?, *long)))
 }
 
 /// The arguments that say how rows are ordered, and those they are ordered by.

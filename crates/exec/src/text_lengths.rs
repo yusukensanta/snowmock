@@ -7,7 +7,7 @@
 //! | Function | Length |
 //! |---|---|
 //! | `UPPER`, `INITCAP` | 3 times `n` |
-//! | `LOWER`, `SUBSTR`, `LEFT`, `RIGHT`, `TRIM`, `LTRIM`, `RTRIM`, `REVERSE`, `SPLIT_PART` | `n` |
+//! | `LOWER`, `SUBSTR`, `LEFT`, `RIGHT`, `TRIM`, `LTRIM`, `RTRIM`, `REVERSE`, `SPLIT_PART`, `STRTOK` | `n` |
 //! | `\|\|`, `CONCAT` | the sum of the arguments' |
 //! | `CONCAT_WS` | the values' sum, plus the separator's between each two |
 //! | `CHR` | 1 |
@@ -26,10 +26,11 @@
 //! No result is longer than 134217728 characters or 67108864 bytes. The
 //! engine's functions have no length,
 //! so [`with_lengths`] wraps each such call that a projection returns or a
-//! query groups by, at any depth, in the function that records it
-//! ([`crate::widths::tag`]). A call keeps the name it had in the plan, as
-//! [`crate::literal`] does for literals, and one inside an aggregate's
-//! arguments, a filter or a sort stays as it is.
+//! query groups by, at any depth, `ROLLUP`, `CUBE` and `GROUPING SETS` keys
+//! included unless the query has a `GROUPING` call, or that `MIN`, `MAX` or `ANY_VALUE` takes, in the function that
+//! records it ([`crate::widths::tag`]). A call keeps the name it had in the
+//! plan, as [`crate::literal`] does for literals, and one inside another
+//! aggregate's arguments, a filter or a sort stays as it is.
 
 use std::sync::Arc;
 
@@ -76,12 +77,43 @@ pub(crate) fn with_lengths(plan: LogicalPlan) -> Result<LogicalPlan> {
             }
             LogicalPlan::Aggregate(a) => {
                 let schema = Arc::clone(a.input.schema());
+                // `GROUPING(x)` finds its key by the expression, so the keys
+                // of such a query's sets stay as written.
+                let grouping = a.aggr_expr.iter().any(|e| {
+                    e.exists(|e| {
+                        Ok(matches!(e, Expr::AggregateFunction(f) if f.func.name() == "grouping"))
+                    })
+                    .unwrap_or(true)
+                });
                 let groups = a
                     .group_expr
                     .into_iter()
-                    .map(|e| sized(&tag, e, &schema))
+                    .map(|e| match e {
+                        // The set stays bare; its keys are tagged.
+                        Expr::GroupingSet(_) if !grouping => e
+                            .map_children(|key| {
+                                Ok(Transformed::yes(sized_if_safe(&tag, key, &schema)))
+                            })
+                            .map(|t| t.data),
+                        Expr::GroupingSet(_) => Ok(e),
+                        e => Ok(sized(&tag, e, &schema)),
+                    })
+                    .collect::<Result<_>>()?;
+                let calls = a
+                    .aggr_expr
+                    .into_iter()
+                    .map(|e| match &e {
+                        // Their result is as long as their argument. Other
+                        // aggregates are matched by their shape later.
+                        Expr::AggregateFunction(f)
+                            if matches!(f.func.name(), "min" | "max" | "any_value") =>
+                        {
+                            sized_if_safe(&tag, e, &schema)
+                        }
+                        _ => e,
+                    })
                     .collect();
-                LogicalPlan::Aggregate(Aggregate::try_new(a.input, groups, a.aggr_expr)?)
+                LogicalPlan::Aggregate(Aggregate::try_new(a.input, groups, calls)?)
             }
             // A parent's schema is built from its inputs', so it is rebuilt
             // to carry the lengths up.
@@ -98,6 +130,17 @@ pub(crate) fn with_lengths(plan: LogicalPlan) -> Result<LogicalPlan> {
     rewritten.map(|t| t.data)
 }
 
+/// [`sized`], but for an expression with `LOWER`, which can be longer than its
+/// argument (`'İ'` gives two characters): a `CREATE TABLE … AS` would refuse
+/// such a value where Snowflake takes it (recorded 2026-12-26).
+fn sized_if_safe(tag: &Arc<ScalarUDF>, expr: Expr, schema: &DFSchema) -> Expr {
+    let lower = |e: &Expr| Ok(matches!(e, Expr::ScalarFunction(f) if f.name() == "lower"));
+    if expr.exists(lower).unwrap_or(true) {
+        return expr;
+    }
+    sized(tag, expr, schema)
+}
+
 /// `expr` with each string function in it tagged, under the name it had.
 fn sized(tag: &Arc<ScalarUDF>, expr: Expr, schema: &DFSchema) -> Expr {
     let rewrite = |e: Expr| {
@@ -106,8 +149,6 @@ fn sized(tag: &Arc<ScalarUDF>, expr: Expr, schema: &DFSchema) -> Expr {
             .map_or((e, false), |t| (t.data, t.transformed))
     };
     match expr {
-        // ROLLUP, CUBE and GROUPING SETS must stay a bare grouping set.
-        Expr::GroupingSet(_) => expr,
         Expr::Alias(Alias {
             expr,
             relation,
@@ -254,7 +295,7 @@ fn length_of(expr: &Expr, schema: &DFSchema) -> Result<Option<u32>> {
     let length = match name {
         "upper" | "initcap" => first()?.saturating_mul(3),
         "lower" | "substr" | "left" | "right" | "btrim" | "ltrim" | "rtrim" | "reverse"
-        | "split_part" => first()?,
+        | "split_part" | "strtok" => first()?,
         // The longer of the text and the pattern.
         "regexp_substr" => {
             let pattern = args
@@ -388,6 +429,18 @@ mod tests {
                 .unwrap();
             assert_eq!(cols[0].ty.to_string(), *want, "{expr}");
         }
+    }
+
+    // Recorded on Snowflake 2026-12-26 (#230, #260).
+    #[test]
+    fn strtok_and_aggregates_have_lengths() {
+        check(&[
+            (r#"strtok("U", ',', 1)"#, "VARCHAR(5)"),
+            (r#"max(upper("U"))"#, "VARCHAR(15)"),
+            (r#"min(initcap("U"))"#, "VARCHAR(15)"),
+            (r#"max(substr("U", 1, 2))"#, "VARCHAR(5)"),
+            (r#"max("U" || "S")"#, "VARCHAR(25)"),
+        ]);
     }
 
     // All recorded on Snowflake 2026-12-23 (#260).

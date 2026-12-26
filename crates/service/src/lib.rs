@@ -18,6 +18,9 @@ mod context;
 mod context_query_tests;
 #[cfg(test)]
 mod context_tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod cte_scope_tests;
 mod data_exec;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -149,8 +152,10 @@ struct Session {
     variables: variables::Variables,
     /// The ids of its statements, for `LAST_QUERY_ID`.
     queries: Vec<uuid::Uuid>,
-    /// How many blocks run inside each other.
+    /// How many blocks and procedures run inside each other.
     blocks: usize,
+    /// Whether one of them is a procedure with the rights of its owner.
+    owners_rights: bool,
     /// The session's transaction, open or not.
     txn: txn::Transaction,
     /// Whether it was closed. A statement that waited for the session then
@@ -299,6 +304,8 @@ pub enum StatementKind {
     AlterTableAddColumn,
     /// `ALTER TABLE` whose every change is `DROP COLUMN`.
     AlterTableDropColumn,
+    /// `ALTER TABLE ... RENAME COLUMN`.
+    AlterTableRenameColumn,
     /// Any other `ALTER`.
     AlterOther,
     /// `DROP` of any object type.
@@ -388,6 +395,11 @@ impl StatementKind {
                         .all(|c| matches!(c, TableChange::DropColumns { .. })) =>
             {
                 Self::AlterTableDropColumn
+            }
+            Compiled::AlterTable { changes, .. }
+                if matches!(changes.as_slice(), [TableChange::RenameColumn { .. }]) =>
+            {
+                Self::AlterTableRenameColumn
             }
             Compiled::AlterTable { .. }
             | Compiled::AlterObject { .. }
@@ -671,7 +683,9 @@ impl Service {
         Self {
             clock,
             stages: storage.stages(),
-            engine: snowmock_exec::Engine::new(storage).with_sequences(Arc::new(sequences)),
+            engine: snowmock_exec::Engine::new(storage)
+                .with_sequences(Arc::new(sequences))
+                .with_blocks(Arc::new(scripting::BlockFunctions)),
             temporary,
             catalog,
             sessions: RwLock::new(HashMap::new()),
@@ -751,6 +765,7 @@ impl Service {
             variables: variables::Variables::new(),
             queries: Vec::new(),
             blocks: 0,
+            owners_rights: false,
             txn: txn::Transaction::default(),
             closed: false,
             temporary: temporary::Temporary::new(&self.temporary),
@@ -929,6 +944,13 @@ impl Service {
         if snowmock_sql::script::is_block(sql) {
             return self.block(session, sql, mode);
         }
+        if snowmock_sql::first_word(sql).as_deref() == Some("CALL") {
+            return self.call(session, sql, binds, mode);
+        }
+        let called = self
+            .with_called_tables(session, sql, mode)
+            .map_err(|error| self.failed_early(session, error, mode))?;
+        let sql = called.as_deref().unwrap_or(sql);
         // `IDENTIFIER(?)` is a name before the statement is anything else.
         let named = stage_exec::named(sql, binds, &session.variables)
             .map_err(|error| self.failed_early(session, error, mode))?;
@@ -1512,6 +1534,10 @@ mod tests {
             StatementKind::AlterTableDropColumn
         );
         assert_eq!(kind("alter table t rename to u"), StatementKind::AlterOther);
+        assert_eq!(
+            kind("alter table t rename column a to b"),
+            StatementKind::AlterTableRenameColumn
+        );
         assert_eq!(kind("create role r"), StatementKind::CreateRole);
         assert_eq!(
             kind("create or replace secure view v as select 1 as a"),
@@ -5334,6 +5360,49 @@ mod tests {
         );
     }
 
+    /// `TIMESTAMP` is always `TIMESTAMP_NTZ` here, so another mapping is
+    /// refused rather than accepted without an effect (#814).
+    #[test]
+    fn another_timestamp_type_mapping_is_refused() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        let code = |change: &str| {
+            let sql = format!("alter session {change}");
+            svc.execute(&token, &sql)
+                .map_or_else(|e| e.error.code.clone(), |_| "ok".into())
+        };
+        for (change, expected) in [
+            ("set timestamp_type_mapping = 'TIMESTAMP_NTZ'", "ok"),
+            ("set timestamp_type_mapping = timestamp_ntz", "ok"),
+            ("unset timestamp_type_mapping", "ok"),
+            (
+                "set timestamp_type_mapping = 'TIMESTAMP_LTZ'",
+                "SNOWMOCK-0001",
+            ),
+            (
+                "set timestamp_type_mapping = 'timestamp_tz'",
+                "SNOWMOCK-0001",
+            ),
+            ("set timestamp_type_mapping = 'DATE'", "001008"),
+        ] {
+            assert_eq!(code(change), expected, "{change}");
+        }
+        let at_login = |value: &str| {
+            let credentials = Credentials {
+                account: Some("acme".into()),
+                user: Some("tester".into()),
+            };
+            let requested = RequestedContext {
+                parameters: vec![("TIMESTAMP_TYPE_MAPPING".into(), value.into())],
+                ..RequestedContext::default()
+            };
+            svc.login(&credentials, &requested)
+                .map_or_else(|e| e.code.clone(), |_| "ok".into())
+        };
+        assert_eq!(at_login("TIMESTAMP_NTZ"), "ok");
+        assert_eq!(at_login("TIMESTAMP_LTZ"), "SNOWMOCK-0001");
+    }
+
     #[test]
     fn a_failed_alter_session_changes_nothing() {
         let svc = service();
@@ -6153,10 +6222,11 @@ mod tests {
             ("select upper(x) from (select u || s x from t)", varchar(75)),
             ("select upper(u) from t union all select 'abc'", varchar(15)),
             ("select upper(u) from t where upper(u) = 'V'", varchar(15)),
-            ("select max(upper(u)) from t", varchar(16_777_216)),
+            ("select max(upper(u)) from t", varchar(15)),
+            ("select max(lower(u)) from t", varchar(16_777_216)),
             (
                 "select upper(u) from t group by rollup(upper(u))",
-                varchar(16_777_216),
+                varchar(15),
             ),
         ] {
             let out = run(&svc, &token, sql);

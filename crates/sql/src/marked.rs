@@ -6,9 +6,10 @@
 
 use std::ops::ControlFlow;
 
+use crate::walk::VisitMut;
 use sqlparser::ast::{
     BinaryOperator, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, UnaryOperator,
-    Value, VisitMut, VisitorMut,
+    Value, VisitorMut,
 };
 
 use crate::{limits, print};

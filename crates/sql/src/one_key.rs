@@ -12,12 +12,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::rc::Rc;
 
+use crate::walk::{Visit, VisitMut, visit_expressions};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident,
     ObjectName, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor,
-    TableWithJoins, Value, Visit, VisitMut, Visitor, VisitorMut, visit_expressions,
+    TableWithJoins, Value, Visitor, VisitorMut,
 };
+use sqlparser::tokenizer::Location;
 
 use crate::merge::{TARGET, is_added};
 use crate::names::ObjName;
@@ -1039,6 +1041,125 @@ pub(crate) fn uncover_full_names(
         renamed: 0,
     };
     let _ = VisitMut::visit(query, &mut full);
+}
+
+/// Fails where a data change has a longer name that ends in the alias of the
+/// table it changes, or of a `MERGE` source, and isn't that table's: the engine
+/// would read the alias's table (#756). Only a table that the statement names
+/// without an alias has its full name there, as on Snowflake (recorded
+/// 2026-12-26).
+///
+/// # Errors
+/// `000904` for such a name.
+pub(crate) fn check_changed_names(
+    query: &Query,
+    sql: &SqlQuery,
+    resolve: &dyn Fn(&ObjName) -> ObjName,
+) -> SfResult<()> {
+    let naming = Naming { sql, resolve };
+    let mut changed = Changed {
+        naming,
+        aliases: BTreeSet::new(),
+    };
+    let _ = Visit::visit(query, &mut changed);
+    if changed.aliases.is_empty() {
+        return Ok(());
+    }
+    let full = sql.short_names().iter();
+    let mut names = ChangedNames {
+        naming,
+        scopes: Scopes::default(),
+        full: full
+            .map(|(written, alias)| (alias.clone(), resolve(written).0))
+            .collect(),
+        aliases: changed.aliases,
+    };
+    // `ChangedNames` only looks.
+    let mut query = query.clone();
+    match VisitMut::visit(&mut query, &mut names) {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(ids) => {
+            let start = ids.first().map_or(Location::new(1, 1), |id| id.span.start);
+            let name: Vec<&str> = ids.iter().map(|id| id.value.as_str()).collect();
+            Err(SfError::new(
+                "000904",
+                "42000",
+                format!(
+                    "SQL compilation error: error line {} at position {}\ninvalid identifier '{}'",
+                    start.line,
+                    start.column.saturating_sub(1),
+                    name.join(".")
+                ),
+            ))
+        }
+    }
+}
+
+/// The aliases that stand for a table that a statement changes or merges.
+struct Changed<'a> {
+    naming: Naming<'a>,
+    aliases: BTreeSet<String>,
+}
+
+impl Visitor for Changed<'_> {
+    type Break = ();
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        if let Some(Table::Target(alias)) = self.naming.table(factor) {
+            self.aliases.insert(alias);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Stops at the first name for [`check_changed_names`].
+struct ChangedNames<'a> {
+    naming: Naming<'a>,
+    scopes: Scopes,
+    aliases: BTreeSet<String>,
+    /// The full name that each alias which has one stands for.
+    full: BTreeMap<String, Vec<String>>,
+}
+
+impl VisitorMut for ChangedNames<'_> {
+    type Break = Vec<Ident>;
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Vec<Ident>> {
+        self.scopes.enter(self.naming, query);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<Vec<Ident>> {
+        self.scopes.leave();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<Vec<Ident>> {
+        self.scopes.enter_select(self.naming, select);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_select(&mut self, _: &mut Select) -> ControlFlow<Vec<Ident>> {
+        self.scopes.leave_select();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Vec<Ident>> {
+        if let Some(qualifier @ [_, .., last]) = qualified(expr)
+            && self.aliases.contains(&last.value)
+            && bound(&self.scopes.levels, qualifier).is_none()
+            && !self
+                .full
+                .get(&last.value)
+                .is_some_and(|full| ends(full, qualifier))
+            && let Expr::CompoundIdentifier(ids) = expr
+            // A sequence of that name, which is looked for elsewhere.
+            && ids.last().is_none_or(|column| column.value != "NEXTVAL")
+        {
+            return ControlFlow::Break(ids.clone());
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 /// The aliases of a statement, and the tables that its longer qualifiers end in.

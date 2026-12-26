@@ -80,9 +80,10 @@ use crate::guarded_filter::GuardedFilter;
 use crate::in_order::InOrder;
 use crate::lazy::{self, BETWEEN, Lazy};
 use crate::limits::{KeepLimits, TopGroups};
-use crate::long::{KeepOrder, LONG, balance, balanced};
+use crate::long::{KeepOrder, LISTED, LONG, balance, balanced};
 use crate::missing_sorts::AddMissingSorts;
 use crate::regexp;
+use crate::sign;
 use crate::week::FUNCTIONS;
 
 /// `rules` with this module's in place of the engine's.
@@ -856,7 +857,8 @@ fn is_strict(name: &str) -> bool {
         || FUNCTIONS.iter().any(|f| f.0 == name)
 }
 
-const STRICT: [&str; 36] = [
+const STRICT: [&str; 38] = [
+    sign::NAME,
     crate::number_format::NAME,
     crate::number_text::FLOAT,
     float_step::CEIL,
@@ -878,6 +880,7 @@ const STRICT: [&str; 36] = [
     "snowmock_kept",
     "snowmock_neg",
     "snowmock_plus",
+    crate::nan::NAME,
     "snowmock_add",
     "snowmock_subtract",
     "snowmock_multiply",
@@ -1279,7 +1282,9 @@ fn guard_first(filter: Filter) -> Result<Transformed<LogicalPlan>> {
 
 /// Functions that have a result for all arguments and that Snowflake evaluates
 /// where they are written.
-const PLAIN: [&str; 51] = [
+const PLAIN: [&str; 53] = [
+    LISTED,
+    sign::NAME,
     BETWEEN,
     decode::LET,
     decode::SUBJECT,
@@ -1444,8 +1449,8 @@ pub(crate) fn own_class(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class
     } else if let Some(call) = expr.downcast_ref::<ScalarFunctionExpr>() {
         // `ReadZulu` adds the one after the conditions are in place, and the engine sees
         // the second as a range ([`lazy::ranges`]). The others are operators again by then.
-        moved |=
-            !["snowmock_zulu", BETWEEN].contains(&call.name()) && !chains::is_name(call.name());
+        moved |= !["snowmock_zulu", BETWEEN, LISTED].contains(&call.name())
+            && !chains::is_name(call.name());
         call_class(call, schema)
     } else if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
         use Operator::{
@@ -1604,7 +1609,8 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         | "snowmock_square"
         | "snowmock_try_to_boolean"
         // Rewrites a text, and fails on none.
-        | "snowmock_number_text" => Class::Plain,
+        | "snowmock_number_text"
+        | crate::nan::NAME => Class::Plain,
         "snowmock_neg" | "snowmock_plus" if numbers => Class::Plain,
         _ if numbers && EDGE.contains(&name) => Class::Edge,
         "to_char"

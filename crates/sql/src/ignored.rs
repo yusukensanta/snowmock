@@ -13,11 +13,12 @@
 
 use std::ops::ControlFlow;
 
+use crate::walk::Visit;
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
-    Expr, FromTable, FunctionArg, FunctionArgExpr, FunctionArguments, Join, LockType, Query,
-    Select, SetExpr, SetOperator, SetQuantifier, Statement, TableFactor, TableVersion, Visit,
-    Visitor,
+    DuplicateTreatment, Expr, FromTable, FunctionArg, FunctionArgExpr, FunctionArguments, Join,
+    LimitClause, LockType, ObjectNamePart, Query, Select, SetExpr, SetOperator, SetQuantifier,
+    Statement, TableFactor, TableVersion, Visitor,
 };
 
 use crate::query::{canon_ident, refers_to};
@@ -41,6 +42,15 @@ fn refuse(clause: &str) -> ControlFlow<SfError> {
     ControlFlow::Break(SfError::not_supported(clause))
 }
 
+/// `001003` for a word that Snowflake's grammar has no place for.
+fn syntax_error(word: &str) -> ControlFlow<SfError> {
+    ControlFlow::Break(SfError::new(
+        "001003",
+        "42000",
+        format!("SQL compilation error:\nsyntax error unexpected '{word}'."),
+    ))
+}
+
 /// Refuses `ALL` after anything but `UNION`, as Snowflake does: the engine
 /// doesn't count the duplicates there, and gave wrong rows.
 fn set_all(body: &SetExpr) -> ControlFlow<SfError> {
@@ -55,6 +65,10 @@ fn set_all(body: &SetExpr) -> ControlFlow<SfError> {
     };
     set_all(left)?;
     set_all(right)?;
+    // Snowflake's grammar has `DISTINCT` after `UNION` only.
+    if *set_quantifier == SetQuantifier::Distinct && *op != SetOperator::Union {
+        return syntax_error("DISTINCT");
+    }
     let shown = match op {
         SetOperator::Union => return ControlFlow::Continue(()),
         SetOperator::Except | SetOperator::Minus => "MINUS ALL",
@@ -135,9 +149,9 @@ impl Visitor for Ignored {
             with,
             body,
             order_by: _,
-            limit_clause: _,
+            limit_clause,
             // The engine refuses it.
-            fetch: _,
+            fetch,
             locks,
             for_clause,
             settings,
@@ -145,6 +159,18 @@ impl Visitor for Ignored {
             pipe_operators: _,
         } = query;
         set_all(body)?;
+        // Snowflake has an `OFFSET` only beside a `LIMIT` or a `FETCH`.
+        if let Some(LimitClause::LimitOffset {
+            limit: None,
+            offset: Some(_),
+            ..
+        }) = limit_clause
+            && fetch.is_none()
+            // After the rows of an `INSERT`, the error has its place (#764).
+            && !matches!(body.as_ref(), SetExpr::Values(_))
+        {
+            return syntax_error("<EOF>");
+        }
         // The engine drops the `FETCH` of a recursive CTE, and Snowflake has no
         // limit in a recursive term.
         for cte in with.iter().flat_map(|with| &with.cte_tables) {
@@ -177,6 +203,20 @@ impl Visitor for Ignored {
     }
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<SfError> {
+        // `TRIM(<text>, <characters>)` is all Snowflake has (recorded 2026-12-26).
+        if let Expr::Trim {
+            trim_where,
+            trim_what,
+            ..
+        } = expr
+            && (trim_where.is_some() || trim_what.is_some())
+        {
+            return ControlFlow::Break(SfError::new(
+                "001003",
+                "42000",
+                "SQL compilation error:\nsyntax error: TRIM takes no FROM, BOTH, LEADING or TRAILING",
+            ));
+        }
         // Snowflake counts the rows without a NULL (recorded 2026-12-26), the
         // engine those of a subquery with one too.
         if let Expr::Function(function) = expr
@@ -190,6 +230,23 @@ impl Visitor for Ignored {
             })
         {
             return refuse("COUNT(<name>.*)");
+        }
+        // The engine counted 1 for this. The name can be quoted.
+        if let Expr::Function(function) = expr
+            && let FunctionArguments::List(list) = &function.args
+            && let [ObjectNamePart::Identifier(name)] = function.name.0.as_slice()
+            && name.value.eq_ignore_ascii_case("count")
+            && list.duplicate_treatment == Some(DuplicateTreatment::Distinct)
+            && list
+                .args
+                .iter()
+                .any(|arg| matches!(arg, FunctionArg::Unnamed(FunctionArgExpr::Wildcard)))
+        {
+            return ControlFlow::Break(SfError::new(
+                "000002",
+                "0A000",
+                "Unsupported feature 'TOK_STAR'.",
+            ));
         }
         ControlFlow::Continue(())
     }
@@ -397,7 +454,7 @@ mod tests {
                 "CHANGES",
             ),
             (
-                "select id from t start with id = 1 connect by id = prior id + 1",
+                "select id from t start with id = 1 connect by nocycle id = prior id",
                 "CONNECT BY",
             ),
             ("select id from t for share", "FOR SHARE"),
