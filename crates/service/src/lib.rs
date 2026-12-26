@@ -717,18 +717,18 @@ impl Service {
         binds: &BTreeMap<usize, Bind>,
         mode: Mode,
     ) -> Result<QueryOutcome, QueryError> {
-        // `IDENTIFIER(?)` is a name before the statement is anything else.
-        let named = stage_exec::named(sql, binds)?;
-        let (sql, binds) = match &named {
-            Some((sql, binds)) => (sql.as_str(), binds),
-            None => (sql, binds),
-        };
         let session = self.session(token)?;
         let mut session = session
             .session
             .lock()
             .map_err(|_| SfError::internal("session poisoned"))?;
         let session = &mut *session;
+        // `IDENTIFIER(?)` is a name before the statement is anything else.
+        let named = stage_exec::named(sql, binds, &session.variables)?;
+        let (sql, binds) = match &named {
+            Some((sql, binds)) => (sql.as_str(), binds),
+            None => (sql, binds),
+        };
         // The session first: a statement that waits for the one before it in its session
         // must not take a turn that others could use.
         let bound = binds.values().filter_map(|b| b.array.as_ref());
