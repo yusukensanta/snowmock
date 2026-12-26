@@ -13,13 +13,14 @@
 //! ([`SqlQuery::with_views`]).
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
-    Ident, ObjectName, ObjectNamePart, Query, Statement, TableAlias, TableAliasColumnDef,
-    TableFactor, VisitMut, VisitorMut, visit_relations_mut,
+    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName, ObjectNamePart,
+    Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableAlias,
+    TableAliasColumnDef, TableFactor, TableWithJoins, VisitMut, VisitorMut, visit_relations_mut,
 };
 
 use crate::names::ObjName;
@@ -110,18 +111,288 @@ impl VisitorMut for RenameCtes<'_> {
     }
 }
 
-/// Puts a view's query where the view is read.
-struct Expand<'a> {
+/// A relation of a `FROM`: what a qualifier can call it.
+struct Named {
+    /// The parts of its name: a table's or a view's full name, or its alias.
+    name: Vec<String>,
+    /// Whether it is a view without an alias.
+    view: bool,
+}
+
+/// Points each qualifier that means a view to that view.
+///
+/// A view becomes a subquery, and a subquery has a name of one part. The engine
+/// takes every longer name that ends in it for that subquery, so
+/// `mart.orders.id` would read the view `raw.orders` beside the table
+/// `mart.orders`. So a view without an alias that shares its last part with
+/// another relation, or that some qualifier names in full, gets its whole name
+/// as its alias ([`whole_name`]), and what means it is written with that alias.
+struct Qualifiers<'a, 'v> {
     sql: &'a SqlQuery,
-    view: &'a dyn Fn(&ObjName) -> Option<&'a ViewDefinition>,
+    view: &'a dyn Fn(&ObjName) -> Option<&'v ViewDefinition>,
+    /// The views, by their full names, that get their whole name as an alias.
+    renamed: &'a BTreeSet<Vec<String>>,
+    /// The relations of each query and SELECT around the current place.
+    scopes: Vec<Vec<Named>>,
+    failure: Option<SfError>,
+}
+
+/// The alias of a view that its last part doesn't tell from other relations.
+fn whole_name(name: &[String]) -> String {
+    name.join(".")
+}
+
+/// What a qualifier calls `factor`; `None` for one without a name.
+fn named<'a>(
+    sql: &SqlQuery,
+    view: &dyn Fn(&ObjName) -> Option<&'a ViewDefinition>,
+    factor: &TableFactor,
+) -> Option<Named> {
+    match factor {
+        TableFactor::Table { name, alias, .. } => Some(match alias {
+            Some(alias) => Named {
+                name: vec![alias.name.value.clone()],
+                view: false,
+            },
+            None => {
+                let full = ObjName(parts(name));
+                Named {
+                    view: !sql.is_cte(name) && view(&full).is_some(),
+                    name: full.0,
+                }
+            }
+        }),
+        TableFactor::Derived { alias, .. }
+        | TableFactor::TableFunction { alias, .. }
+        | TableFactor::Function { alias, .. }
+        | TableFactor::NestedJoin { alias, .. } => alias.as_ref().map(|alias| Named {
+            name: vec![alias.name.value.clone()],
+            view: false,
+        }),
+        _ => None,
+    }
+}
+
+/// Calls `each` with every relation of a `FROM`, not those inside subqueries.
+fn each_relation(from: &[TableWithJoins], each: &mut dyn FnMut(&TableFactor)) {
+    for table in from {
+        for factor in
+            std::iter::once(&table.relation).chain(table.joins.iter().map(|join| &join.relation))
+        {
+            each(factor);
+            if let TableFactor::NestedJoin {
+                table_with_joins,
+                alias: None,
+            } = factor
+            {
+                each_relation(std::slice::from_ref(table_with_joins), each);
+            }
+        }
+    }
+}
+
+/// What a query's names say about its views: the last parts of qualifiers of
+/// more than one part, and every relation.
+struct Names<'a, 'b> {
+    sql: &'a SqlQuery,
+    view: &'a dyn Fn(&ObjName) -> Option<&'b ViewDefinition>,
+    long: BTreeSet<String>,
+    relations: Vec<Named>,
+}
+
+impl Names<'_, '_> {
+    fn qualifier(&mut self, qualifier: &[Ident]) {
+        if let [_, .., last] = qualifier {
+            self.long.insert(last.value.clone());
+        }
+    }
+
+    /// The views that need their whole name.
+    fn renamed(&self) -> BTreeSet<Vec<String>> {
+        let shared = |view: &Named| {
+            let mut others = self.relations.iter();
+            others.any(|other| other.name.last() == view.name.last() && other.name != view.name)
+        };
+        self.relations
+            .iter()
+            .filter(|r| r.view)
+            .filter(|r| r.name.last().is_some_and(|n| self.long.contains(n)) || shared(r))
+            .map(|r| r.name.clone())
+            .collect()
+    }
+}
+
+/// The qualifier of `name.*`.
+fn idents(name: &ObjectName) -> Vec<Ident> {
+    name.0
+        .iter()
+        .filter_map(|p| p.as_ident().cloned())
+        .collect()
+}
+
+/// The `name.*` among the arguments of a call, as in `COUNT(v.*)`.
+fn wildcard_arguments(expr: &mut Expr) -> impl Iterator<Item = &mut ObjectName> {
+    let list = match expr {
+        Expr::Function(function) => match &mut function.args {
+            FunctionArguments::List(list) => Some(&mut list.args),
+            _ => None,
+        },
+        _ => None,
+    };
+    list.into_iter().flatten().filter_map(|arg| match arg {
+        FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(name)) => Some(name),
+        _ => None,
+    })
+}
+
+impl VisitorMut for Names<'_, '_> {
+    type Break = ();
+
+    fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        self.relations.extend(named(self.sql, self.view, factor));
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+        for item in &select.projection {
+            if let SelectItem::QualifiedWildcard(
+                SelectItemQualifiedWildcardKind::ObjectName(name),
+                _,
+            ) = item
+            {
+                self.qualifier(&idents(name));
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if let Expr::CompoundIdentifier(ids) = expr
+            && let Some((_, qualifier)) = ids.split_last()
+        {
+            self.qualifier(qualifier);
+        }
+        for name in wildcard_arguments(expr) {
+            self.qualifier(&idents(name));
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+impl Qualifiers<'_, '_> {
+    fn scope(&self, select: &Select) -> Vec<Named> {
+        let mut found = Vec::new();
+        each_relation(&select.from, &mut |factor| {
+            found.extend(named(self.sql, self.view, factor));
+        });
+        found
+    }
+
+    /// The alias of the view that `qualifier` means; `None` when it means
+    /// another relation or nothing. The nearest `FROM` with a match counts.
+    fn alias(&mut self, qualifier: &[Ident]) -> Option<Ident> {
+        let means = |named: &&Named| {
+            named.name.len() >= qualifier.len()
+                && named
+                    .name
+                    .iter()
+                    .rev()
+                    .zip(qualifier.iter().rev())
+                    .all(|(part, id)| *part == id.value)
+        };
+        let scope = self.scopes.iter().rev();
+        let found: Vec<&Named> = scope
+            .map(|scope| scope.iter().filter(means).collect::<Vec<_>>())
+            .find(|found| !found.is_empty())?;
+        let view = found.iter().find(|n| n.view)?;
+        if !self.renamed.contains(&view.name) {
+            return None;
+        }
+        if found.iter().any(|other| other.name != view.name) {
+            let written: Vec<&str> = qualifier.iter().map(|id| id.value.as_str()).collect();
+            self.failure = Some(SfError::not_supported(format!(
+                "the name '{}' for a view beside another relation of that name",
+                written.join(".")
+            )));
+            return None;
+        }
+        Some(quoted(&whole_name(&view.name)))
+    }
+
+    fn wildcard(&mut self, name: &mut ObjectName) {
+        if let Some(alias) = self.alias(&idents(name)) {
+            *name = ObjectName::from(vec![alias]);
+        }
+    }
+}
+
+impl VisitorMut for Qualifiers<'_, '_> {
+    type Break = ();
+
+    // The query's own scope is for what stands outside its SELECT, such as an
+    // ORDER BY. A CTE sees it too, but what it finds there is no name that is
+    // valid in the CTE, nor is the alias.
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        let scope = match query.body.as_ref() {
+            SetExpr::Select(select) => self.scope(select),
+            _ => Vec::new(),
+        };
+        self.scopes.push(scope);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+        self.scopes.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+        self.scopes.push(self.scope(select));
+        for item in &mut select.projection {
+            if let SelectItem::QualifiedWildcard(
+                SelectItemQualifiedWildcardKind::ObjectName(name),
+                _,
+            ) = item
+            {
+                self.wildcard(name);
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_select(&mut self, _: &mut Select) -> ControlFlow<()> {
+        self.scopes.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if let Expr::CompoundIdentifier(ids) = expr
+            && let Some((column, qualifier)) = ids.split_last()
+            && let Some(alias) = self.alias(qualifier)
+        {
+            *ids = vec![alias, column.clone()];
+        }
+        for name in wildcard_arguments(expr) {
+            self.wildcard(name);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Puts a view's query where the view is read.
+struct Expand<'a, 'v> {
+    sql: &'a SqlQuery,
+    view: &'a dyn Fn(&ObjName) -> Option<&'v ViewDefinition>,
     /// The CTE names of the views that were put in: the new names they got.
     ctes: Vec<String>,
+    /// The views that get their whole name as an alias ([`Qualifiers`]).
+    renamed: &'a BTreeSet<Vec<String>>,
     /// How many names were made up for them.
     made: usize,
     failure: Option<SfError>,
 }
 
-impl Expand<'_> {
+impl Expand<'_, '_> {
     /// A CTE name that the statement doesn't have.
     fn fresh_name(&mut self) -> String {
         loop {
@@ -134,7 +405,7 @@ impl Expand<'_> {
     }
 }
 
-impl VisitorMut for Expand<'_> {
+impl VisitorMut for Expand<'_, '_> {
     type Break = ();
 
     // After the factor's own parts: what is put in is not looked at again.
@@ -181,7 +452,11 @@ impl VisitorMut for Expand<'_> {
         // view's name and its column list do.
         let mut alias = alias.take().unwrap_or_else(|| TableAlias {
             explicit: true,
-            name: quoted(name.last()),
+            name: if self.renamed.contains(&name.0) {
+                quoted(&whole_name(&name.0))
+            } else {
+                quoted(name.last())
+            },
             columns: Vec::new(),
             at: None,
         });
@@ -244,16 +519,38 @@ impl SqlQuery {
     /// definition has a `WITH`.
     ///
     /// # Errors
-    /// `SNOWMOCK-0001` for a reference with `SAMPLE`, `AT` or `BEFORE`, and
-    /// when the query gets too deep or too large.
+    /// `SNOWMOCK-0001` for a reference with `SAMPLE`, `AT` or `BEFORE`, for a
+    /// qualifier that a view and another relation of one `FROM` have, and when the query gets too deep or too large.
     pub fn with_views<'a>(
         &'a self,
         view: &'a dyn Fn(&ObjName) -> Option<&'a ViewDefinition>,
     ) -> SfResult<Self> {
         let mut out = self.clone();
+        let mut names = Names {
+            sql: self,
+            view,
+            long: BTreeSet::new(),
+            relations: Vec::new(),
+        };
+        let _ = VisitMut::visit(&mut *out.query, &mut names);
+        let renamed = names.renamed();
+        if !renamed.is_empty() {
+            let mut qualifiers = Qualifiers {
+                sql: self,
+                view,
+                renamed: &renamed,
+                scopes: Vec::new(),
+                failure: None,
+            };
+            let _ = VisitMut::visit(&mut *out.query, &mut qualifiers);
+            if let Some(failure) = qualifiers.failure {
+                return Err(failure);
+            }
+        }
         let mut expand = Expand {
             sql: self,
             view,
+            renamed: &renamed,
             ctes: Vec::new(),
             made: 0,
             failure: None,

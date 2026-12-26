@@ -21,7 +21,8 @@ use crate::{Compiled, DropKind, NewConstraint, NewKey, SqlQuery, TableChange, no
 /// What a `CREATE` does with an object that exists.
 ///
 /// # Errors
-/// `001004` for both clauses (recorded 2026-12-26 for a table and a view).
+/// `001004` for both clauses (recorded 2026-12-26 for a table, a view, a
+/// sequence and a stage).
 pub(crate) fn mode(or_replace: bool, if_not_exists: bool) -> SfResult<CreateMode> {
     match (or_replace, if_not_exists) {
         (true, true) => Err(SfError::new(
@@ -227,6 +228,22 @@ fn has_unnamed_item(body: &SetExpr) -> bool {
     }
 }
 
+/// `sql` from its first word on, without the comments before it.
+fn after_comments(mut sql: &str) -> &str {
+    loop {
+        sql = sql.trim_start();
+        let rest = if sql.starts_with("--") || sql.starts_with("//") {
+            sql.split_once('\n')
+        } else if sql.starts_with("/*") {
+            sql.split_once("*/")
+        } else {
+            return sql;
+        };
+        let Some((_, rest)) = rest else { return "" };
+        sql = rest;
+    }
+}
+
 /// A `CREATE TABLE name (a, b) ... AS <query>` without its list of names, and
 /// the names, canonical. The parser reads a column only with a type, so the
 /// list is cut out before it parses. Blanks take its place in the text as it
@@ -236,8 +253,8 @@ fn has_unnamed_item(body: &SetExpr) -> bool {
 /// The list is the parenthesis right after the table's name, and nothing
 /// else: one further on belongs to a clause or to the query.
 pub(crate) fn without_ctas_names(sql: &str) -> Option<(String, Vec<String>)> {
-    let starts_with_create = sql
-        .trim_start()
+    // Most statements are no CREATE, and can be long.
+    let starts_with_create = after_comments(sql)
         .get(..6)
         .is_some_and(|word| word.eq_ignore_ascii_case("create"));
     if !starts_with_create {

@@ -1259,4 +1259,119 @@ mod tests {
             ["A VARCHAR(16777216)", "B VARCHAR(16777216)", "C VARCHAR(1)"]
         );
     }
+
+    /// A view and another relation can have one name in two schemas: a longer
+    /// name means only the one that it names.
+    #[test]
+    fn a_view_is_told_from_a_relation_of_its_name_in_another_schema() {
+        let (svc, token) = shop();
+        for sql in [
+            "create schema shop.raw",
+            "create table src (id int, n int)",
+            "insert into src values (1, 10), (2, 20)",
+            "create view orders as select id, n from src",
+            "create schema shop.mart",
+            "create table orders (id int, n int)",
+            "insert into orders values (2, 0), (9, 0)",
+            "create view items as select 5 as id",
+            "create view raw.items as select 6 as id",
+        ] {
+            run(&svc, &token, sql);
+        }
+        let read = |sql: &str| rows(&svc, &token, sql);
+        for (sql, expected) in [
+            (
+                "select raw.orders.id, mart.orders.id from raw.orders, mart.orders order by 1, 2",
+                &["1|2", "1|9", "2|2", "2|9"][..],
+            ),
+            (
+                "select raw.orders.id from raw.orders left join mart.orders \
+                 on raw.orders.id = mart.orders.id where mart.orders.id is null",
+                &["1"],
+            ),
+            (
+                "select id from mart.orders where not exists \
+                 (select 1 from raw.orders where raw.orders.id = mart.orders.id)",
+                &["9"],
+            ),
+            // The nearest FROM decides for a short name.
+            (
+                "select orders.id from raw.orders where exists \
+                 (select 1 from mart.orders where orders.id = 9) order by orders.id",
+                &["1", "2"],
+            ),
+            (
+                "select id from raw.orders where id >= (select max(orders.id) - 7 from mart.orders)",
+                &["2"],
+            ),
+            (
+                "with orders as (select * from raw.orders) select orders.id from orders order by 1",
+                &["1", "2"],
+            ),
+            (
+                "select mart.items.id, raw.items.id from mart.items, raw.items",
+                &["5|6"],
+            ),
+            ("select * from mart.items, raw.items", &["5|6"]),
+            (
+                "select raw.items.*, shop.mart.items.* from mart.items, raw.items",
+                &["6|5"],
+            ),
+            (
+                "select raw.orders.* from raw.orders order by raw.orders.id desc limit 1",
+                &["2|20"],
+            ),
+            (
+                "select raw.items.id from raw.items union all select mart.items.id from mart.items \
+                 order by 1",
+                &["5", "6"],
+            ),
+        ] {
+            assert_eq!(read(sql), expected, "{sql}");
+        }
+        // A name of a relation that isn't there means nothing.
+        for sql in [
+            "select raw.items.id from mart.items",
+            "select mart.orders.id from raw.orders",
+        ] {
+            assert_eq!(fails(&svc, &token, sql).code, "000904", "{sql}");
+        }
+        // A short name that both have isn't guessed.
+        assert_eq!(
+            fails(
+                &svc,
+                &token,
+                "select orders.id from raw.orders, mart.orders"
+            )
+            .code,
+            "SNOWMOCK-0001"
+        );
+        run(
+            &svc,
+            &token,
+            "insert into mart.orders select raw.orders.id, raw.orders.n from raw.orders \
+             left join mart.orders on raw.orders.id = mart.orders.id where mart.orders.id is null",
+        );
+        assert_eq!(
+            read("select id from mart.orders order by 1"),
+            ["1", "2", "9"]
+        );
+        run(
+            &svc,
+            &token,
+            "delete from mart.orders where exists \
+             (select 1 from raw.orders where raw.orders.id = mart.orders.id)",
+        );
+        assert_eq!(read("select id from mart.orders"), ["9"]);
+        run(
+            &svc,
+            &token,
+            "merge into mart.orders using raw.orders r on mart.orders.id = r.id \
+             when not matched then insert values (r.id, r.n)",
+        );
+        assert_eq!(
+            read("select id, n from mart.orders order by 1"),
+            ["1|10", "2|20", "9|0"]
+        );
+    }
 }

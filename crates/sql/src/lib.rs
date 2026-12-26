@@ -1043,7 +1043,7 @@ mod tests {
             compile("create or replace database if not exists d")
                 .unwrap_err()
                 .code,
-            "001003"
+            "001004"
         );
     }
 
@@ -1858,6 +1858,13 @@ mod tests {
                 rendered, "SELECT (\"A\") AS \"B\", \"C\" AS \"C\" FROM \"U\"",
                 "{sql}"
             );
+        }
+        // After comments, as tools send them.
+        for sql in [
+            "/* dbt */ create table t (x, y) as select 1, 2",
+            "-- one\n // two\n /* three */ create table t (x, y) as select 1, 2",
+        ] {
+            assert_eq!(ctas(sql).0, ["X", "Y"], "{sql}");
         }
         // No query: the parser reports the list.
         for sql in ["create table t (a, b)", "create table t (a) like u"] {
