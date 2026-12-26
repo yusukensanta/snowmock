@@ -117,7 +117,7 @@ use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_storage::{PartitionInfo, PartitionStore};
 use tokio::runtime::Handle;
 
-pub use assign::{Refused, Target, incompatible, refused, takes};
+pub use assign::{Refused, Target, refused};
 pub use held::{HeldColumn, HeldTable};
 pub use merge::{Merge, MergeAction, Merged};
 pub use sequence::Sequences;
@@ -547,12 +547,15 @@ impl Engine {
                     ),
                 ));
             }
-            assign::check_types(
-                positions
-                    .iter()
-                    .filter_map(|&i| target.columns.get(i))
-                    .zip(schema.fields().iter().map(AsRef::as_ref)),
-            )?;
+            let pairs = positions
+                .iter()
+                .filter_map(|&i| target.columns.get(i))
+                .zip(schema.fields().iter().map(AsRef::as_ref));
+            if target.defines {
+                assign::check_defined(pairs)?;
+            } else {
+                assign::check_types(pairs)?;
+            }
             let (schema, batches) = plan.collect().await?;
             let source = concat_batches(&schema, &batches)
                 .map_err(|e| SfError::internal(format!("concat: {e}")))?;

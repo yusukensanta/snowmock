@@ -201,3 +201,49 @@ Table '~NOSUCH' does not exist or not authorized.
 > create or replace table tc4 (a int references nosuch(id)) as select nosuch from ts
 ERR 2003 42S02 SQL compilation error:
 Table '~NOSUCH' does not exist or not authorized.
+
+> create or replace table tn (a variant) as select null union all select null
+ok
+
+> create or replace table tn (a variant) as select column1 from values (null)
+ok
+
+> create or replace table tn (id int, v array) as select * from values (1,null),(2,null)
+ok
+
+> create or replace table tn (a variant) as select (select null) from ts
+ok
+
+> create or replace table tn (a variant) as select max(null) from ts
+ok
+
+> create or replace table tn (a variant) as select iff(true, null, null) from ts
+ok
+
+> create or replace table tn (a variant) as select iff(id = 1, null, null) from ts
+ok
+
+> create or replace table tn (a object) as select null as x
+ok
+
+> create or replace table tn (a variant) as select upper(v) as x from ts
+ERR 1010 42846 SQL compilation error:
+incompatible types: [VARCHAR(30)] and [VARIANT]
+
+> create or replace table tn (a variant) as select column1 from values ('abc'), ('d')
+ERR 1010 42846 SQL compilation error:
+incompatible types: [VARCHAR(3)] and [VARIANT]
+
+> create or replace table tn (a array) as select '[1]' as x
+ok
+snowmock: ERR 1010 42846 SQL compilation error:
+incompatible types: [VARCHAR(3)] and [ARRAY]
+
+> create or replace table tn (a int, a int, primary key (zz)) as select 1, 2
+ERR 904 42000 SQL compilation error: error line 1 at position 55
+invalid identifier 'ZZ'
+
+> create or replace table tn (primary key (id)) as select id from ts
+ERR 904 42000 SQL compilation error: error line 1 at position 41
+invalid identifier 'ID'
+snowmock: ERR SNOWMOCK-0001

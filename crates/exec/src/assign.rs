@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use arrow::array::timezone::Tz;
-use arrow::array::{Array, ArrayRef, AsArray, StringArray};
+use arrow::array::{Array, ArrayRef, AsArray, StringArray, new_null_array};
 use arrow::datatypes::{
     DataType, Decimal128Type, Field, Float64Type, Time64NanosecondType, TimeUnit,
     TimestampNanosecondType,
@@ -25,6 +25,10 @@ pub struct Target {
     pub table: String,
     /// Its columns, in order.
     pub columns: Vec<ColumnSpec>,
+    /// Whether the statement is a `CREATE TABLE` that defines these columns.
+    /// It has another error for a type that a column doesn't take, and takes
+    /// any expression that is NULL in every row (recorded 2026-12-26).
+    pub defines: bool,
 }
 
 impl From<Vec<ColumnSpec>> for Target {
@@ -32,13 +36,13 @@ impl From<Vec<ColumnSpec>> for Target {
         Self {
             table: String::new(),
             columns,
+            defines: false,
         }
     }
 }
 
 /// Whether a column of type `to` takes values of type `from`.
-#[must_use]
-pub fn takes(to: SfType, from: SfType) -> bool {
+pub(crate) fn takes(to: SfType, from: SfType) -> bool {
     let is_timestamp = matches!(
         from,
         SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. }
@@ -79,8 +83,7 @@ pub fn takes(to: SfType, from: SfType) -> bool {
 
 /// `001010`: a `CREATE TABLE … AS SELECT` has it for every column that doesn't
 /// take the query's type, the other statements for a time in a timestamp.
-#[must_use]
-pub fn incompatible(to: SfType, from: SfType) -> SfError {
+fn incompatible(to: SfType, from: SfType) -> SfError {
     SfError::new(
         "001010",
         "42846",
@@ -133,6 +136,24 @@ pub(crate) fn check_types<'a>(
             column,
             sized::with_length(now::with_scale(ty, field), field),
         )?;
+    }
+    Ok(())
+}
+
+/// [`check_types`] for a [`Target`] that a `CREATE TABLE` defines.
+pub(crate) fn check_defined<'a>(
+    pairs: impl IntoIterator<Item = (&'a ColumnSpec, &'a Field)>,
+) -> SfResult<()> {
+    for (column, field) in pairs {
+        let Ok(ty) = sf_type_of(field.data_type()) else {
+            continue;
+        };
+        let ty = sized::with_length(now::with_scale(ty, field), field);
+        // Only NULLs have the length 0.
+        let only_null = field.data_type().is_null() || ty == SfType::Varchar { length: 0 };
+        if !only_null && !takes(column.ty, ty) {
+            return Err(incompatible(column.ty, ty));
+        }
     }
     Ok(())
 }
@@ -346,6 +367,9 @@ impl Target {
             .get(at)
             .ok_or_else(|| SfError::internal("no such column"))?;
         if let Some(kind) = variant::Kind::of_sf(column.ty) {
+            if self.defines && from.null_count() == from.len() {
+                return Ok(new_null_array(to, from.len()));
+            }
             let stored =
                 variant::store(kind, from, constant).map_err(|e| self.failed(column, e))?;
             return stored.ok_or_else(|| mismatch(column, field));

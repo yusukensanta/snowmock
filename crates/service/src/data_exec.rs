@@ -21,7 +21,7 @@ use snowmock_core::types::{MAX_BINARY_LENGTH, MAX_VARCHAR_LENGTH};
 use snowmock_core::{Ident, SfError, SfResult, SfType, Value};
 use snowmock_exec::{
     ColumnSpec, Inserted, Planning, Refused, ResultColumn, ScanStats, StatementTime, TableInput,
-    Target, incompatible, stack_for, takes,
+    Target, stack_for,
 };
 use snowmock_sql::{
     BindLiteral, Compiled, ObjName, SqlQuery, VariableRef, is_large, view_comments,
@@ -616,10 +616,11 @@ impl CatalogExec<'_> {
         })
     }
 
-    /// `CREATE TABLE ... AS <query>`: the table gets the query's columns, with
-    /// the names and types its result would report, and its rows. Every column
-    /// takes NULL, also one that a `NOT NULL` column gives its values
-    /// (recorded 2026-12-26).
+    /// `CREATE TABLE ... AS <query>`: the table gets the query's rows. Its
+    /// columns are those of its list when that has types. Else they have the
+    /// names and types that the query's result would report, and every one
+    /// takes NULL, also where a `NOT NULL` column gives the values (recorded
+    /// 2026-12-26).
     ///
     /// The query runs and its partitions are written before the catalog
     /// changes, so a query that fails leaves no table behind, and one that
@@ -628,7 +629,9 @@ impl CatalogExec<'_> {
     /// # Errors
     /// `002002` when the table exists, `002026` when `names` are not as many
     /// as the query's columns, `002025` for a column name that repeats,
-    /// `003001` in `INFORMATION_SCHEMA`; whatever the query fails with.
+    /// `003001` in `INFORMATION_SCHEMA`, `001010` for a type that a column of
+    /// the list doesn't take, those of [`Self::define`]; whatever the query
+    /// fails with.
     pub(crate) fn create_table_as(&self, ctas: Compiled) -> SfResult<Output> {
         let Compiled::CreateTableAs {
             name,
@@ -643,6 +646,7 @@ impl CatalogExec<'_> {
         else {
             return Err(SfError::internal("not a CREATE TABLE ... AS SELECT"));
         };
+        let has_types = !definitions.is_empty();
         let (database, schema, name) = self.resolve_table(&name, "CREATE TABLE")?;
         if self.is_information_schema(&database, &schema)? {
             return Err(no_privileges("schema", &schema));
@@ -673,7 +677,7 @@ impl CatalogExec<'_> {
         // A wrong default or key is found before the query is even read
         // (recorded 2026-12-26). What they refer to can change meanwhile, so
         // they are resolved again below.
-        if !table.columns.is_empty() {
+        if has_types {
             let _alone = sequence::hold();
             self.define(&mut table.clone(), constraints.clone())?;
         }
@@ -690,16 +694,8 @@ impl CatalogExec<'_> {
                 "SQL compilation error:\nInvalid column definition list",
             ));
         }
-        if table.columns.is_empty() {
+        if !has_types {
             table.columns = named_columns(described, &names)?;
-        } else {
-            for (column, source) in table.columns.iter().zip(&described) {
-                // Only NULLs have the length 0, and every column takes them.
-                let only_null = source.ty == SfType::Varchar { length: 0 };
-                if !only_null && !takes(column.ty, source.ty) {
-                    return Err(incompatible(column.ty, source.ty));
-                }
-            }
         }
         // Now, not when the catalog stores it: the partitions carry the ids.
         table.assign_column_ids();
@@ -710,7 +706,15 @@ impl CatalogExec<'_> {
             partitions: Vec::new(),
         };
         let positions = (0..table.columns.len()).collect();
-        let inserted = self.engine_insert(&target, positions, (&sql, None), tables)?;
+        let target = Target {
+            defines: has_types,
+            ..written_table(&target)
+        };
+        let planning = self.planning(stack_for(&sql, &tables));
+        let time = self.statement_time();
+        let inserted = self
+            .engine
+            .insert_as(target, positions, &sql, tables, time, planning)?;
         let parts = self.catalog_partitions(inserted.partitions);
         // Not while the query runs, which can take values of a sequence. No
         // other DDL may write back what it has read of the replaced table.
@@ -1035,6 +1039,7 @@ fn written_table(input: &TableInput) -> Target {
             .collect::<Vec<_>>()
             .join("."),
         columns: input.columns.clone(),
+        defines: false,
     }
 }
 
