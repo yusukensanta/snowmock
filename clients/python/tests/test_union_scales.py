@@ -32,6 +32,8 @@ def test_conditionals_keep_the_widest_scale(conn, branches, expr):
         ("least(t2, null)", 2),
         ("nullif(t2, t5)", 2),
         ("nullif(t5, t2)", 5),
+        # A string takes the scale of the timestamp beside it, as on Snowflake.
+        ("greatest(n, '2024-03-04 10:00:00.123456')", 3),
     ],
 )
 def test_greatest_least_and_nullif_keep_the_scale_of_times(conn, expr, scale):
