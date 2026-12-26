@@ -375,9 +375,8 @@ fn staged_files_feed_statements_that_write() {
     check(&f, &[("select * from t", "1|one 2|two 3|three 4|four")]);
 }
 
-/// Recorded on 2026-12-26 with these files, each statement on the same rows.
-#[test]
-fn a_change_takes_its_rows_from_a_location() {
+/// The files and the table that the statements which change it were recorded with.
+fn changed() -> Fixture {
     let f = recorded();
     f.run("create table u (id number, name varchar)");
     f.put("PUT file:///u.csv @c/u", "u.csv", "1,one\n2,two\n5,five\n");
@@ -386,154 +385,167 @@ fn a_change_takes_its_rows_from_a_location() {
         "u.json",
         "{\"id\":1,\"n\":\"jone\"}",
     );
-    let start = || {
+    f
+}
+
+/// Runs each statement on the same rows: its counts and the table after it.
+fn check_changes(f: &Fixture, cases: &[(&str, &str, &str)]) {
+    for (sql, counts, expected) in cases {
         f.run("truncate table u");
         f.run("insert into u values (1, 'a'), (2, 'b'), (3, 'c')");
+        assert_eq!(rows(f, sql), *counts, "{sql}");
+        assert_eq!(rows(f, "select * from u"), *expected, "{sql}");
+    }
+}
+
+/// Recorded on 2026-12-26.
+#[test]
+fn a_merge_takes_its_rows_from_a_location() {
+    let on = |source: &str, then: &str| {
+        format!("merge into u t using {source} x on t.id = x.$1 when {then}")
     };
-    let one_two = "1|one 2|two 3|c";
-    let merge = "merge into u t using";
-    let on = "on t.id = x.$1 when matched";
-    for (sql, counts, expected) in [
+    let cases = [
         (
-            format!(
-                "{merge} @c/u x {on} then update set name = x.$2 \
-                 when not matched then insert (id, name) values (x.$1, x.$2)"
+            on(
+                "@c/u",
+                "matched then update set name = x.$2 \
+                 when not matched then insert (id, name) values (x.$1, x.$2)",
             ),
-            vec!["1", "2"],
+            "1|2",
             "1|one 2|two 3|c 5|five",
         ),
         (
-            format!("{merge} @c/u (file_format => fc) x {on} then delete"),
-            vec!["1"],
+            on("@c/u (file_format => fc)", "matched then delete"),
+            "1",
             "1|a 3|c",
         ),
         (
-            format!("{merge} @c/u on t.id = stage.$1 when matched then update set name = stage.$2"),
-            vec!["2"],
-            one_two,
-        ),
-        (
-            format!("{merge} @c/u x {on} then update set name = metadata$filename"),
-            vec!["2"],
+            on("@c/u", "matched then update set name = metadata$filename"),
+            "2",
             "1|u/u.csv 2|u/u.csv 3|c",
         ),
         (
-            format!(
-                "{merge} @c/u x {on} and x.$2 = 'two' then update set t.name = x.$2 || \
-                 x.metadata$file_row_number"
+            on(
+                "@c/u",
+                "matched and x.$2 = 'two' then update set t.name = x.$2 || x.metadata$file_row_number",
             ),
-            vec!["1"],
+            "1",
             "1|a 2|two2 3|c",
         ),
         (
-            format!("{merge} (@c/u) x {on} then update set name = x.$2"),
-            vec!["2"],
-            one_two,
+            on("(@c/u)", "matched then update set name = x.$2"),
+            "2",
+            "1|one 2|two 3|c",
         ),
         (
-            format!(
-                "{merge} @j/u x on t.id = x.$1:id::int when matched then update set name = x.$1:n"
-            ),
-            vec!["1"],
+            on("@c/u", "not matched then insert values (x.$1, x.$2)"),
+            "1",
+            "1|a 2|b 3|c 5|five",
+        ),
+        (on("@c/nofile", "matched then delete"), "0", "1|a 2|b 3|c"),
+    ];
+    let mut cases: Vec<_> = cases.iter().map(|(s, c, e)| (s.as_str(), *c, *e)).collect();
+    cases.extend([
+        (
+            "merge into u t using @c/u on t.id = stage.$1 \
+             when matched then update set name = stage.$2",
+            "2",
+            "1|one 2|two 3|c",
+        ),
+        (
+            "merge into u t using @j/u x on t.id = x.$1:id::int \
+             when matched then update set name = x.$1:n",
+            "1",
             "1|jone 2|b 3|c",
         ),
         (
-            format!(
-                "{merge} @c/u x on t.id = x.$1 when not matched then insert values (x.$1, x.$2)"
-            ),
-            vec!["1"],
-            "1|a 2|b 3|c 5|five",
-        ),
-        (
-            "merge into u using @c/u x on u.id = x.$1 when matched then update set name = \
-             u.$2 || x.$2"
-                .to_string(),
-            vec!["2"],
+            "merge into u using @c/u x on u.id = x.$1 \
+             when matched then update set name = u.$2 || x.$2",
+            "2",
             "1|aone 2|btwo 3|c",
         ),
-        (
-            format!("{merge} @c/nofile x {on} then delete"),
-            vec!["0"],
-            "1|a 2|b 3|c",
-        ),
-        (
-            "update u set name = x.$2 from @c/u x where u.id = x.$1".into(),
-            vec!["2", "0"],
-            one_two,
-        ),
-        (
-            "update u t set name = x.$2 from @c/u (file_format => fc) x where t.id = x.$1".into(),
-            vec!["1", "0"],
-            "1|a 2|two 3|c",
-        ),
-        (
-            "update u set name = y.b from (select $1 a, $2 b from @c/u) y, @c/u x \
-             where u.id = x.$1 and x.$1 = y.a"
-                .into(),
-            vec!["2", "0"],
-            one_two,
-        ),
-        (
-            "update u set name = x.$2 from @c/u x, @j/u k where u.id = x.$1 and k.$1:id = x.$1"
-                .into(),
-            vec!["1", "0"],
-            "1|one 2|b 3|c",
-        ),
-        (
-            "delete from u using @c/u x where u.id = x.$1".into(),
-            vec!["2"],
-            "3|c",
-        ),
-        (
-            "delete from u using @c/u where id = stage.$1".into(),
-            vec!["2"],
-            "3|c",
-        ),
-        (
-            "delete from u t using @c/u (file_format => fc) x where t.id = x.$1".into(),
-            vec!["1"],
-            "1|a 3|c",
-        ),
-        (
-            "delete from u using @c/u x where u.id = x.$9".into(),
-            vec!["0"],
-            "1|a 2|b 3|c",
-        ),
-    ] {
-        start();
-        assert_eq!(f.texts(&sql), [counts], "{sql}");
-        assert_eq!(rows(&f, "select * from u"), expected, "{sql}");
-    }
-    let two = "ambiguous column name '$2'";
-    check_errors(
-        &f,
+    ]);
+    check_changes(&changed(), &cases);
+}
+
+/// Recorded on 2026-12-26.
+#[test]
+fn an_update_and_a_delete_join_a_location() {
+    let one_two = "1|one 2|two 3|c";
+    check_changes(
+        &changed(),
         &[
             (
-                &format!("{merge} @c/u x on t.id = $2 when matched then delete"),
+                "update u set name = x.$2 from @c/u x where u.id = x.$1",
+                "2|0",
+                one_two,
+            ),
+            (
+                "update u t set name = x.$2 from @c/u (file_format => fc) x where t.id = x.$1",
+                "1|0",
+                "1|a 2|two 3|c",
+            ),
+            (
+                "update u set name = y.b from (select $1 a, $2 b from @c/u) y, @c/u x \
+                 where u.id = x.$1 and x.$1 = y.a",
+                "2|0",
+                one_two,
+            ),
+            (
+                "update u set name = x.$2 from @c/u x, @j/u k \
+                 where u.id = x.$1 and k.$1:id = x.$1",
+                "1|0",
+                "1|one 2|b 3|c",
+            ),
+            ("delete from u using @c/u x where u.id = x.$1", "2", "3|c"),
+            ("delete from u using @c/u where id = stage.$1", "2", "3|c"),
+            (
+                "delete from u t using @c/u (file_format => fc) x where t.id = x.$1",
+                "1",
+                "1|a 3|c",
+            ),
+            (
+                "delete from u using @c/u x where u.id = x.$9",
+                "0",
+                "1|a 2|b 3|c",
+            ),
+        ],
+    );
+}
+
+/// Recorded on 2026-12-26.
+#[test]
+fn a_change_from_a_location_finds_its_names_or_fails() {
+    let ambiguous = |name: &str| format!("ambiguous column name '{name}'");
+    check_errors(
+        &changed(),
+        &[
+            (
+                "merge into u t using @c/u x on t.id = $2 when matched then delete",
                 "002028",
                 "42601",
-                two,
+                &ambiguous("$2"),
             ),
             (
                 "update u set name = $2 from @c/u where id = $1",
                 "002028",
                 "42601",
-                two,
+                &ambiguous("$2"),
             ),
             (
                 "delete from u using @c/u where id = $1",
                 "002028",
                 "42601",
-                "ambiguous column name '$1'",
+                &ambiguous("$1"),
             ),
             (
-                &format!("{merge} @c/u x on t.id = x.nope when matched then delete"),
+                "merge into u t using @c/u x on t.id = x.nope when matched then delete",
                 "000904",
                 "42000",
                 "invalid identifier 'X.NOPE'",
             ),
             (
-                &format!("{merge} @c/u t on t.id = t.$1 when matched then delete"),
+                "merge into u t using @c/u t on t.id = t.$1 when matched then delete",
                 "002027",
                 "42601",
                 "duplicate alias 'T'",
