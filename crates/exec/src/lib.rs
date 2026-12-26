@@ -811,7 +811,7 @@ fn optimizer_rules(time_zone: &str) -> Vec<Arc<dyn OptimizerRule + Send + Sync>>
 }
 
 /// The planners that come before the engine's own, which plan `SUBSTR` without
-/// asking the others.
+/// asking the others, and ask for the types of a `||`.
 fn first_planners(time: &StatementTime, date_part: &ScalarUDF) -> Vec<Arc<dyn ExprPlanner>> {
     vec![
         Arc::new(format_funcs::Planner::new(time)),
@@ -821,6 +821,7 @@ fn first_planners(time: &StatementTime, date_part: &ScalarUDF) -> Vec<Arc<dyn Ex
         Arc::new(int_args::Planner::new()),
         Arc::new(null_args::Planner::new(date_part.clone())),
         Arc::new(number_funcs::Planner::new()),
+        Arc::new(concat::OperatorPlanner::new()),
     ]
 }
 
@@ -868,7 +869,7 @@ fn context(
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(strict_nulls::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
-    ctx.register_expr_planner(Arc::new(concat::Planner::new()))
+    ctx.register_expr_planner(Arc::new(concat::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(decode::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
@@ -1125,6 +1126,7 @@ async fn plan(
     }
     state.execution_props_mut().query_execution_start_time = start;
     let plan = scalar_subqueries::check(plan)
+        .and_then(concat::joined)
         .and_then(|p| variant::rewrite(p, &time.time_zone))
         .and_then(shift::rewrite)
         .and_then(format_funcs::from_numbers)

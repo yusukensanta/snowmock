@@ -45,6 +45,7 @@ use super::compare::key_call;
 use super::functions::{is_binary, json_type, scalar_call, to_kind_call, to_variant_call};
 use super::rewrite::{kind, target};
 use super::{Kind, extreme};
+use crate::concat;
 use crate::mixed_bytes;
 use crate::timestamp_tz::{self, is_timestamp_tz};
 
@@ -629,6 +630,12 @@ impl ExprPlanner for Planner {
             B::Spaceship => Operator::IsNotDistinctFrom,
             B::Plus | B::Minus | B::Multiply | B::Divide | B::Modulo => {
                 arithmetic(&mut expr.left, &mut expr.right, schema);
+                return Ok(PlannerResult::Original(expr));
+            }
+            // `a || b` before `|| c` is a string. Asking for its type takes time
+            // for all of a chain (#342).
+            B::StringConcat if concat::is_chain(&expr.left) => {
+                read_variant(&mut expr.right, As::Text, schema);
                 return Ok(PlannerResult::Original(expr));
             }
             B::StringConcat => {
