@@ -868,14 +868,18 @@ fn copy_field(s: &mut Scanner<'_>) -> Option<CopyField> {
     } else {
         s.pos = at;
     }
-    if s.bump() != Some('$') {
-        return None;
-    }
-    let field: usize = s
-        .take_while(|c| c.is_ascii_digit())
-        .parse()
-        .ok()
-        .filter(|n| *n > 0)?;
+    let field = match quoted_field(s) {
+        Some(field) => field,
+        None => {
+            if s.bump() != Some('$') {
+                return None;
+            }
+            s.take_while(|c| c.is_ascii_digit())
+                .parse()
+                .ok()
+                .filter(|n| *n > 0)?
+        }
+    };
     let mut item = CopyField {
         field,
         element: None,
@@ -908,6 +912,23 @@ fn copy_field(s: &mut Scanner<'_>) -> Option<CopyField> {
     }
 }
 
+/// `"$<n>"` at the cursor, which is read past: the same field as `$<n>`, as a
+/// staged file has no column of that name (recorded 2026-12-26). Snowpark
+/// quotes it. `None`, with the cursor where it was, for anything else.
+fn quoted_field(s: &mut Scanner<'_>) -> Option<usize> {
+    let digits = s.rest().strip_prefix("\"$")?;
+    let digits = &digits[..digits.find('"')?];
+    let plain = !digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit());
+    let field = digits.parse().ok()?;
+    // Not one half of a doubled quote.
+    let after = s.pos + digits.len() + 3;
+    let doubled = s.text[after..].starts_with('"');
+    (plain && !doubled && field <= MAX_FIELD).then(|| {
+        s.pos = after;
+        field
+    })
+}
+
 /// The highest `n` of a field `$<n>` (recorded 2026-12-25).
 pub(crate) const MAX_FIELD: usize = 4096;
 
@@ -932,7 +953,14 @@ fn copy_item(s: &mut Scanner<'_>) -> SfResult<(CopyItem, bool)> {
         }
         let start = s.pos;
         let digits = |rest: &str| rest.starts_with(|c: char| c.is_ascii_digit());
-        if s.rest().strip_prefix('$').is_some_and(digits) {
+        // Not the alias of an item: `$1 AS "$3"` reads one field.
+        let alias = (text.split_whitespace().next_back())
+            .is_some_and(|word| word.eq_ignore_ascii_case("AS"));
+        if let Some(n) = (!alias).then(|| quoted_field(s)).flatten() {
+            let _ = write!(text, "\"${n}\"");
+            reads.insert(n);
+            inside = false;
+        } else if s.rest().strip_prefix('$').is_some_and(digits) {
             s.bump();
             let n = s.take_while(|c| c.is_ascii_digit());
             let _ = write!(text, "\"${n}\"");
@@ -1447,6 +1475,25 @@ mod tests {
                 )],
             })
         );
+    }
+
+    /// Snowpark quotes the fields: `F.col("$1")`.
+    #[test]
+    fn a_quoted_field_of_a_transformation_is_the_field() {
+        let copy = |items: &str| compiled(&format!("copy into t from (select {items} from @s)"));
+        for (quoted, plain) in [
+            ("\"$1\", \"$2\"", "$1, $2"),
+            ("t.\"$1\", \"$2\"::int as n", "t.$1, $2::int as n"),
+            ("\"$1\":a, upper(\"$2\")", "$1:a, upper($2)"),
+        ] {
+            assert_eq!(copy(quoted), copy(plain), "{quoted}");
+        }
+        // An alias of that name reads no field.
+        let Compiled::CopyInto(aliased) = copy("$1 as \"$3\"") else {
+            panic!("not a COPY");
+        };
+        let items = aliased.select.unwrap_or_default();
+        assert_eq!(items[0].reads, BTreeSet::from([1]));
     }
 
     #[test]
