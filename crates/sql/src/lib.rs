@@ -1634,7 +1634,7 @@ mod tests {
         );
         assert_eq!(
             facts(" create view v as\n select 1 ").0,
-            ["text=create view v as\n select 1"]
+            ["text=create view v as\n select 1", "text_name=12:13"]
         );
     }
 
