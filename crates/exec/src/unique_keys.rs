@@ -19,8 +19,9 @@
 //! [`Planner`] takes the dependencies off each relation in `FROM`, since the engine's
 //! planner reads them for a window's frame and adds what they determine to a `GROUP BY`,
 //! and [`WithoutKeys`] off the plans that the optimizer rules reading them get. At worst
-//! such a rule leaves work in a plan that wasn't needed. One reader is left: the engine's
-//! check that a correlated scalar subquery without an aggregate gives one row (#346).
+//! such a rule leaves work in a plan that wasn't needed. The engine also reads them to
+//! accept a correlated scalar subquery without an aggregate, which
+//! [`crate::scalar_subqueries`] refuses before that.
 
 use std::sync::Arc;
 
