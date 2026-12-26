@@ -920,7 +920,7 @@
 - { id: 'fn.kurtosis', kind: function, name: 'KURTOSIS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/kurtosis', level: L0, crate: null }
 - { id: 'fn.lag', kind: function, name: 'LAG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/lag', level: L0, measured: same, crate: null }
 - { id: 'fn.last_day', kind: function, name: 'LAST_DAY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/last_day', level: L0, crate: null }
-- { id: 'fn.last_query_id', kind: function, name: 'LAST_QUERY_ID', docs: 'https://docs.snowflake.com/en/sql-reference/functions/last_query_id', level: L0, crate: null }
+- { id: 'fn.last_query_id', kind: function, name: 'LAST_QUERY_ID', docs: 'https://docs.snowflake.com/en/sql-reference/functions/last_query_id', level: L2, crate: snowmock-service, internals_note: docs/internals/query-results.md }
 - { id: 'fn.last_successful_scheduled_time', kind: function, name: 'LAST_SUCCESSFUL_SCHEDULED_TIME', docs: 'https://docs.snowflake.com/en/sql-reference/functions/last_successful_scheduled_time', level: L0, crate: null }
 - { id: 'fn.last_transaction', kind: function, name: 'LAST_TRANSACTION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/last_transaction', level: L0, crate: null }
 - { id: 'fn.last_value', kind: function, name: 'LAST_VALUE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/last_value', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
@@ -1057,7 +1057,7 @@
 - { id: 'fn.replication_group_usage_history', kind: function, name: 'REPLICATION_GROUP_USAGE_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/replication_group_usage_history', level: L0, crate: null }
 - { id: 'fn.replication_usage_history', kind: function, name: 'REPLICATION_USAGE_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/replication_usage_history', level: L0, crate: null }
 - { id: 'fn.rest_event_history', kind: function, name: 'REST_EVENT_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/rest_event_history', level: L0, crate: null }
-- { id: 'fn.result_scan', kind: function, name: 'RESULT_SCAN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/result_scan', level: L0, crate: null }
+- { id: 'fn.result_scan', kind: function, name: 'RESULT_SCAN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/result_scan', level: L2, crate: snowmock-service, internals_note: docs/internals/query-results.md }
 - { id: 'fn.reverse', kind: function, name: 'REVERSE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/reverse', level: L0, measured: differs, crate: null }
 - { id: 'fn.right', kind: function, name: 'RIGHT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/right', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.rlike', kind: function, name: '[ NOT ] RLIKE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/rlike', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }

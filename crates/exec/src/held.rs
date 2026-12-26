@@ -13,15 +13,16 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, BooleanArray, Decimal128Array, RecordBatch, StringArray, TimestampNanosecondArray,
+    ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float64Array, RecordBatch,
+    StringArray, Time64NanosecondArray, TimestampNanosecondArray,
 };
 use arrow::datatypes::DataType;
 use snowmock_catalog::PartitionMeta;
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_storage::held::Held;
 
-use crate::variant::Kind;
-use crate::{ColumnSpec, Engine, TableInput, arrow_type, file_schema};
+use crate::variant::{Kind, json};
+use crate::{ColumnSpec, Engine, TableInput, column_type, table_schema, timestamp_tz};
 
 /// The values of one column of a held table.
 #[derive(Debug)]
@@ -48,68 +49,95 @@ fn mismatch(column: &ColumnSpec, value: &Value) -> SfError {
     ))
 }
 
-/// `values` as the Arrow array a partition of `column` holds.
+/// The values of `column` as the Arrow array `C`: NULL, or what `read` gives. A
+/// value for which that is `None` isn't of the column's type.
+fn each<'a, T, C: FromIterator<Option<T>>>(
+    column: &ColumnSpec,
+    values: impl Iterator<Item = &'a Value>,
+    read: impl Fn(&'a Value) -> Option<T>,
+) -> SfResult<C> {
+    values
+        .map(|value| match value {
+            Value::Null => Ok(None),
+            value => read(value).map(Some).ok_or_else(|| mismatch(column, value)),
+        })
+        .collect()
+}
+
+/// `values` as the Arrow array that a scan of `column` gives.
 fn array<'a>(column: &ColumnSpec, values: impl Iterator<Item = &'a Value>) -> SfResult<ArrayRef> {
-    Ok(match arrow_type(column.ty)? {
-        DataType::Utf8 => Arc::new(
-            values
-                .map(|v| match v {
-                    Value::Null => Ok(None),
-                    Value::Text(t) => Ok(Some(t.as_str())),
-                    other => Err(mismatch(column, other)),
-                })
-                .collect::<SfResult<StringArray>>()?,
-        ),
-        DataType::Boolean => Arc::new(
-            values
-                .map(|v| match v {
-                    Value::Null => Ok(None),
-                    Value::Boolean(b) => Ok(Some(*b)),
-                    other => Err(mismatch(column, other)),
-                })
-                .collect::<SfResult<BooleanArray>>()?,
-        ),
+    let wrong = |e: &dyn std::fmt::Display| SfError::internal(format!("held table: {e}"));
+    if let Some(kind) = Kind::of_sf(column.ty) {
+        // As a result shows the value: JSON.
+        let texts = values
+            .map(|v| match v {
+                Value::Null => Ok(None),
+                Value::Text(shown) => json::read(shown).map(|json| Some(json.stored())),
+                other => Err(mismatch(column, other)),
+            })
+            .collect::<SfResult<StringArray>>()?;
+        return Ok(kind.column(texts));
+    }
+    Ok(match column_type(column.ty)? {
+        DataType::Utf8 => Arc::new(each::<_, StringArray>(column, values, |v| match v {
+            Value::Text(t) => Some(t.as_str()),
+            _ => None,
+        })?),
+        DataType::Boolean => Arc::new(each::<_, BooleanArray>(column, values, |v| match v {
+            Value::Boolean(b) => Some(*b),
+            _ => None,
+        })?),
         DataType::Decimal128(precision, scale) => Arc::new(
-            values
-                .map(|v| match v {
-                    Value::Null => Ok(None),
-                    Value::Number { unscaled, scale: s } if i8::try_from(*s) == Ok(scale) => {
-                        Ok(Some(*unscaled))
-                    }
-                    other => Err(mismatch(column, other)),
-                })
-                .collect::<SfResult<Decimal128Array>>()?
-                .with_precision_and_scale(precision, scale)
-                .map_err(|e| SfError::internal(format!("held table: {e}")))?,
+            each::<_, Decimal128Array>(column, values, |v| match v {
+                Value::Number { unscaled, scale: s } if i8::try_from(*s) == Ok(scale) => {
+                    Some(*unscaled)
+                }
+                _ => None,
+            })?
+            .with_precision_and_scale(precision, scale)
+            .map_err(|e| wrong(&e))?,
         ),
-        DataType::Timestamp(_, None) => Arc::new(
-            values
-                .map(|v| match v {
-                    Value::Null => Ok(None),
-                    Value::TimestampNtz(nanos) => i64::try_from(*nanos)
-                        .map(Some)
-                        .map_err(|_| mismatch(column, v)),
-                    other => Err(mismatch(column, other)),
-                })
-                .collect::<SfResult<TimestampNanosecondArray>>()?,
+        DataType::Float64 => Arc::new(each::<_, Float64Array>(column, values, |v| match v {
+            Value::Float(f) => Some(*f),
+            _ => None,
+        })?),
+        DataType::Date32 => Arc::new(each::<_, Date32Array>(column, values, |v| match v {
+            Value::Date(days) => Some(*days),
+            _ => None,
+        })?),
+        DataType::Time64(_) => Arc::new(each::<_, Time64NanosecondArray>(
+            column,
+            values,
+            |v| match v {
+                Value::Time(nanos) => Some(*nanos),
+                _ => None,
+            },
+        )?),
+        DataType::Binary => Arc::new(each::<_, BinaryArray>(column, values, |v| match v {
+            Value::Binary(bytes) => Some(bytes.as_slice()),
+            _ => None,
+        })?),
+        DataType::Timestamp(_, zone) => Arc::new(
+            each::<_, TimestampNanosecondArray>(column, values, |v| match (v, &zone) {
+                (Value::TimestampNtz(nanos), None) | (Value::TimestampLtz(nanos), Some(_)) => {
+                    i64::try_from(*nanos).ok()
+                }
+                _ => None,
+            })?
+            .with_timezone_opt(zone),
         ),
-        DataType::Timestamp(_, Some(zone)) => Arc::new(
-            values
-                .map(|v| match v {
-                    Value::Null => Ok(None),
-                    Value::TimestampLtz(nanos) => i64::try_from(*nanos)
-                        .map(Some)
-                        .map_err(|_| mismatch(column, v)),
-                    other => Err(mismatch(column, other)),
-                })
-                .collect::<SfResult<TimestampNanosecondArray>>()?
-                .with_timezone(zone),
-        ),
-        other => {
-            return Err(SfError::internal(format!(
-                "held table: no rows of type {other} yet"
-            )));
+        ty if timestamp_tz::is_timestamp_tz(&ty) => {
+            let values: Vec<_> = each(column, values, |v| match v {
+                Value::TimestampTz {
+                    nanos,
+                    offset_minutes,
+                } => Some((i64::try_from(*nanos).ok()?, *offset_minutes)),
+                _ => None,
+            })?;
+            let (instants, offsets) = values.into_iter().map(Option::unzip).unzip();
+            timestamp_tz::column(instants, offsets).map_err(|e| wrong(&e))?
         }
+        other => return Err(wrong(&format!("no rows of type {other} yet"))),
     })
 }
 
@@ -118,9 +146,7 @@ impl Engine {
     /// order. `now` is when the statement that reads it runs.
     ///
     /// # Errors
-    /// An internal error for a value that is not of its column's type, or a
-    /// column type that no held table has yet: VARCHAR, NUMBER, BOOLEAN and
-    /// `TIMESTAMP_LTZ` are built.
+    /// An internal error for a value that is not of its column's type.
     pub fn hold(
         &self,
         name: [String; 3],
@@ -199,7 +225,7 @@ impl Engine {
             };
             return Ok(HeldTable { input, _rows: None });
         }
-        let batch = RecordBatch::try_new(file_schema(&columns)?, arrays)
+        let batch = RecordBatch::try_new(table_schema(&columns)?, arrays)
             .map_err(|e| SfError::internal(format!("held table: {e}")))?;
         let held = self.storage.hold(batch);
         let partition = PartitionMeta {

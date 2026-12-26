@@ -45,6 +45,7 @@ impl Service {
             context: &mut session.context,
             session_parameters: &session.parameters,
             variables: &session.variables,
+            history: crate::history(&self.results, &session.queries, &session.user),
             now: self.clock.now(),
             large: &self.large,
             turn: Cell::new(None),

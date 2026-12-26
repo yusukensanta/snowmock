@@ -746,12 +746,21 @@ pub fn arrow_type(ty: SfType) -> SfResult<DataType> {
     })
 }
 
+/// As [`arrow_type`], and for a `TIMESTAMP_TZ`, which only a held table has: no
+/// partition is written with one.
+fn column_type(ty: SfType) -> SfResult<DataType> {
+    match ty {
+        SfType::TimestampTz { .. } => Ok(timestamp_tz::struct_type()),
+        ty => arrow_type(ty),
+    }
+}
+
 fn table_schema(columns: &[ColumnSpec]) -> SfResult<SchemaRef> {
     Ok(Arc::new(Schema::new(
         columns
             .iter()
             .map(|c| {
-                Ok(Field::new(&c.name, arrow_type(c.ty)?, c.nullable)
+                Ok(Field::new(&c.name, column_type(c.ty)?, c.nullable)
                     .with_metadata(widths::declared(c.ty)))
             })
             .collect::<SfResult<Vec<_>>>()?,
@@ -1369,7 +1378,7 @@ fn columns(schema: &Schema, tables: &[TableInput]) -> SfResult<Vec<ResultColumn>
                 .iter()
                 .flat_map(|t| &t.columns)
                 .filter(|_| !has_width(f.data_type()))
-                .find(|c| c.name == name && arrow_type(c.ty).is_ok_and(|a| a == *f.data_type()))
+                .find(|c| c.name == name && column_type(c.ty).is_ok_and(|a| a == *f.data_type()))
                 .map(|c| c.ty);
             let ty = declared.map_or_else(
                 || sf_type_of(f.data_type()).map(|t| sized::with_length(now::with_scale(t, f), f)),

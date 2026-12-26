@@ -41,6 +41,7 @@ pub mod names;
 mod placeholder;
 mod print;
 mod query;
+mod results;
 mod select;
 mod sequence;
 mod session;
@@ -83,6 +84,7 @@ pub use query::{
     BindLiteral, CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH, ColumnsOf, LIST_CELL, SqlQuery,
     VariableRef, column_name, engine_expr, string_constant,
 };
+pub use results::Results;
 pub use sequence::{
     NEXTVAL_FUNCTION, Relation, SequenceName, default_reference, engine_expr_with_sequences,
     expr_sequences, nextval_call,
@@ -720,6 +722,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     star::check(&stmt)?;
     flatten::check(&stmt)?;
     aggregates::check(&stmt)?;
+    results::check(&stmt)?;
     match stmt {
         // Engine-free SELECT statements (constants, context functions, binds) first;
         // anything else is a query for the engine.
