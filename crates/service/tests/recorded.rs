@@ -278,6 +278,7 @@ macro_rules! recorded {
 }
 
 recorded! {
+    trim_syntax
     any_value_variant
     array_compact
     binary
