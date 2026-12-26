@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 
-use snowmock_catalog::{Table, model::does_not_exist};
+use snowmock_catalog::Table;
 use snowmock_core::{SfError, SfResult, Value};
 use snowmock_exec::{MergeAction, TableInput, stack_for};
 use snowmock_sql::{Merge, MergeClause, MergeStatement};
@@ -262,20 +262,21 @@ impl CatalogExec<'_> {
             });
         // Another statement can change the table while this one computes its
         // next version from the one it read. Then this one starts again.
+        let mut found = self.changed_table(merge)?;
         for _ in 0..CHANGE_ATTEMPTS {
-            let (target, input) = self.changed_table(merge)?;
-            let merge = self.named(merge, &target)?;
-            let first = first_value(&target);
-            let (actions, defaults) = actions(&target, &merge.clauses)?;
+            let (target, input) = &found;
+            let merge = self.named(merge, target)?;
+            let first = first_value(target);
+            let (actions, defaults) = actions(target, &merge.clauses)?;
             let bound = self.bound(&merge.source)?;
-            let (sql, tables) = self.prepare(&bound, action, Some(&input))?;
-            let sql = self.with_left_out(sql, &target, &defaults)?;
+            let (sql, tables) = self.prepare(&bound, action, Some(input))?;
+            let sql = self.with_left_out(sql, target, &defaults)?;
             // The version that the engine reads is the one that must still be
             // current when the next one replaces it.
-            let read = partition_paths(&input);
+            let read = partition_paths(input);
             let planning = self.planning(stack_for(&sql, &tables));
             let merged = self.engine.merge_as(
-                written_table(&input),
+                written_table(input),
                 snowmock_exec::Merge {
                     actions,
                     constants: merge.constants.iter().map(|c| first + c).collect(),
@@ -286,30 +287,26 @@ impl CatalogExec<'_> {
                 self.statement_time(),
                 planning,
             )?;
-            let [d, s, t] = &input.name;
-            let replaced = merged.changed() == 0
-                || self
-                    .store
-                    .replace_partitions(
-                        (d, s, t),
-                        Some(&read),
-                        self.catalog_partitions(merged.partitions.clone()),
-                    )
-                    .map_err(|e| {
-                        if e.code == "002003" {
-                            does_not_exist("Table", t)
-                        } else {
-                            e
-                        }
-                    })?;
-            if replaced {
-                self.store.touch_table((d, s, t), self.now)?;
-                let row = result_row(&merge, &merged);
-                return Ok(Output {
-                    columns: result_columns(&merge),
-                    rows: vec![row],
-                    scan: Some(merged.scan),
-                });
+            let parts = self.catalog_partitions(merged.partitions.clone());
+            let replaced = self.if_still_there(target, |name| {
+                let replaced = merged.changed() == 0
+                    || self.store.replace_partitions(name, Some(&read), parts)?;
+                if replaced {
+                    self.store.touch_table(name, self.now)?;
+                }
+                Ok(replaced)
+            })?;
+            let done = Output {
+                columns: result_columns(&merge),
+                rows: vec![result_row(&merge, &merged)],
+                scan: Some(merged.scan),
+            };
+            if replaced.unwrap_or(true) {
+                return Ok(done);
+            }
+            match self.read_again(target, |name| self.table_input(name, action))? {
+                Some(now) => found = now,
+                None => return Ok(done),
             }
         }
         Err(SfError::internal(format!(

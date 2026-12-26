@@ -2062,7 +2062,7 @@ impl CatalogExec<'_> {
             .iter()
             .any(|(_, load)| matches!(load, FileLoad::Loaded { loaded, .. } if *loaded > 0))
         {
-            self.insert_loaded(&[&d, &s, &t], copy, (&plan, &format, &typed), into)?;
+            self.insert_loaded(&table, copy, (&plan, &format, &typed), into)?;
         }
         let loaded = done.iter().filter_map(|(file, load)| match load {
             FileLoad::Loaded { loaded, .. } => {
@@ -2076,7 +2076,8 @@ impl CatalogExec<'_> {
             }
             FileLoad::Checked(_) | FileLoad::Repeated => None,
         });
-        self.store.record_loads((&d, &s, &t), loaded.collect())?;
+        let loaded = loaded.collect();
+        self.if_still_there(&table, |name| self.store.record_loads(name, loaded))?;
         if options.purge {
             for (file, _) in &done {
                 stages.remove(&file.file.key)?;
@@ -2091,7 +2092,7 @@ impl CatalogExec<'_> {
     /// Inserts what a `COPY` has read into `table`.
     fn insert_loaded(
         &mut self,
-        table: &[&str; 3],
+        table: &Table,
         copy: &CopyInto,
         (plan, format, typed): (&Plan, &FileFormat, &[(&str, SfType)]),
         mut into: Loading<'_>,
@@ -2128,13 +2129,13 @@ impl CatalogExec<'_> {
     /// column that is not named gets its default.
     fn insert_text(
         &mut self,
-        table: &[&str; 3],
+        table: &Table,
         columns: &[&str],
         binds: &BTreeMap<usize, Bind>,
     ) -> SfResult<()> {
         let sql = format!(
             "INSERT INTO {} ({}) VALUES ({})",
-            table.map(quoted).join("."),
+            full_name(table),
             columns
                 .iter()
                 .map(|c| quoted(c))
@@ -2142,7 +2143,8 @@ impl CatalogExec<'_> {
                 .join(", "),
             vec!["?"; columns.len()].join(", ")
         );
-        self.insert_as(&sql, binds, Vec::new())
+        self.with_held(binds, Vec::new())
+            .run_insert_text(table, &sql)
     }
 
     /// Inserts the records that a `COPY` has read by a query over them, as an
@@ -2153,7 +2155,7 @@ impl CatalogExec<'_> {
     /// the value of target column `i`, where that is known already.
     fn insert_records(
         &mut self,
-        table: &[&str; 3],
+        table: &Table,
         alias: Option<&str>,
         plan: &Plan,
         columns: &[(&str, SfType)],
@@ -2168,7 +2170,7 @@ impl CatalogExec<'_> {
         let items = inserted_items(plan, columns, (read.objects(), read.parquet), &texts);
         let sql = format!(
             "INSERT INTO {} ({}) SELECT {} FROM {}",
-            table.map(quoted).join("."),
+            full_name(table),
             columns
                 .iter()
                 .map(|(c, _)| quoted(c))
@@ -2177,7 +2179,7 @@ impl CatalogExec<'_> {
             items.join(", "),
             from
         );
-        insert.run_insert_text(&sql)
+        insert.run_insert_text(table, &sql)
     }
 
     /// The records that were read as a table for the engine. `numbered`: with
@@ -2313,16 +2315,6 @@ impl CatalogExec<'_> {
             .collect())
     }
 
-    /// Runs an `INSERT` that a `COPY` consists of, with the tables `held` for it.
-    fn insert_as(
-        &mut self,
-        sql: &str,
-        binds: &BTreeMap<usize, Bind>,
-        held: Vec<HeldTable>,
-    ) -> SfResult<()> {
-        self.with_held(binds, held).run_insert_text(sql)
-    }
-
     /// This statement's context with other binds and the tables `held`.
     fn with_held<'b>(
         &'b mut self,
@@ -2350,17 +2342,15 @@ impl CatalogExec<'_> {
         }
     }
 
-    fn run_insert_text(self, sql: &str) -> SfResult<()> {
+    /// Runs the `INSERT` into `table` that a `COPY` consists of.
+    fn run_insert_text(self, table: &Table, sql: &str) -> SfResult<()> {
         let Compiled::Insert {
-            table,
-            columns,
-            source,
+            columns, source, ..
         } = snowmock_sql::compile(sql)?
         else {
             return Err(SfError::internal("COPY did not compile to an INSERT"));
         };
-        self.run_insert(&table, &columns, source)
-            .map(drop)
+        self.insert_copied(table, &columns, source)
             .map_err(|mut e| {
                 // A COPY names the file and the column at the end instead (recorded).
                 if e.message.starts_with("DML operation to table ")
@@ -2371,6 +2361,13 @@ impl CatalogExec<'_> {
                 e
             })
     }
+}
+
+/// The full name of `table`, as a statement writes it.
+fn full_name(table: &Table) -> String {
+    [&table.database, &table.schema, &table.name]
+        .map(|n| quoted(n))
+        .join(".")
 }
 
 /// The statement with its `IDENTIFIER(...)` calls replaced by the names, and

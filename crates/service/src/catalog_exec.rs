@@ -316,7 +316,7 @@ impl CatalogExec<'_> {
                 table,
                 columns,
                 source,
-            } => self.insert(&table, &columns, source, true),
+            } => self.insert(self.insert_target(&table)?, &columns, source, true),
             Compiled::Merge(merge) => self.run_merge(&merge),
             Compiled::Truncate { table, if_exists } => self.run_truncate(&table, if_exists),
             generic @ (Compiled::CreateObject { .. }

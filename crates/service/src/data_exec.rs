@@ -21,9 +21,12 @@ use snowmock_storage::PartitionInfo;
 
 use crate::catalog_exec::{CatalogExec, Output};
 use crate::info_schema::no_privileges;
+use crate::txn::Writes;
 use crate::{Bind, Column};
 
 mod merge;
+#[cfg(test)]
+mod replaced_tests;
 
 /// Snowflake's error for a single-row subquery that returns several rows.
 fn single_row_error() -> SfError {
@@ -483,7 +486,7 @@ impl CatalogExec<'_> {
     }
 
     /// The table an INSERT writes to.
-    fn insert_target(&self, name: &ObjName) -> SfResult<(Table, TableInput)> {
+    pub(crate) fn insert_target(&self, name: &ObjName) -> SfResult<(Table, TableInput)> {
         self.check_is_table(name, "INSERT")?;
         self.table_input(name, "INSERT").map_err(|e| {
             if e.code == "002003" {
@@ -512,7 +515,68 @@ impl CatalogExec<'_> {
         columns: &[String],
         source: SqlQuery,
     ) -> SfResult<Output> {
-        self.insert(table, columns, source, false)
+        self.insert(self.insert_target(table)?, columns, source, false)
+    }
+
+    /// The `INSERT` of a `COPY`, which has read `table` before its files.
+    pub(crate) fn insert_copied(
+        &self,
+        table: &Table,
+        columns: &[String],
+        source: SqlQuery,
+    ) -> SfResult<()> {
+        if let Some(found) = self.read_again(table, |name| self.insert_target(name))? {
+            self.insert(found, columns, source, false)?;
+        }
+        Ok(())
+    }
+
+    /// Reads `table` anew for a statement that has read it before. `None` when
+    /// it is gone.
+    fn read_again(
+        &self,
+        table: &Table,
+        read: impl FnOnce(&ObjName) -> SfResult<(Table, TableInput)>,
+    ) -> SfResult<Option<(Table, TableInput)>> {
+        self.if_still_there(table, |(d, s, t)| {
+            read(&ObjName([d, s, t].map(String::from).to_vec()))
+        })
+    }
+
+    /// The name that `table`, which the statement has read, has now. `None`
+    /// when it is gone, also when another one has its name.
+    fn name_now(&self, table: &Table) -> SfResult<Option<[String; 3]>> {
+        let same = |now: &Table| now.created_on == table.created_on;
+        let found = self
+            .store
+            .table(&table.database, &table.schema, &table.name)?
+            .filter(same);
+        let found =
+            match found {
+                // It can have been renamed.
+                None => self.store.tables(None, None)?.into_iter().find(|now| {
+                    same(now) && now.kind == table.kind && now.columns == table.columns
+                }),
+                found => found,
+            };
+        Ok(found.map(|t| [t.database, t.schema, t.name]))
+    }
+
+    /// Runs `write` for `table`, which the statement has read, by the name that
+    /// it has now, while no other session changes a table. `None`, and nothing
+    /// is written, when the table is gone. On Snowflake the statement succeeds
+    /// then, and what it wrote is in the table that was dropped or replaced
+    /// (recorded 2026-12-26, #515).
+    pub(crate) fn if_still_there<T>(
+        &self,
+        table: &Table,
+        write: impl FnOnce((&str, &str, &str)) -> SfResult<T>,
+    ) -> SfResult<Option<T>> {
+        #[cfg(test)]
+        replaced_tests::meanwhile(&table.name);
+        let _writes = Writes::hold()?;
+        let name = self.name_now(table)?;
+        name.map(|[d, s, t]| write((&d, &s, &t))).transpose()
     }
 
     /// `INSERT`: the engine writes the source's rows into new partitions,
@@ -527,13 +591,12 @@ impl CatalogExec<'_> {
     /// its rows would else replace a change that they don't have.
     pub(crate) fn insert(
         &self,
-        table: &ObjName,
+        found: (Table, TableInput),
         columns: &[String],
         source: SqlQuery,
         overwrite: bool,
     ) -> SfResult<Output> {
-        self.insert_target(table)
-            .and_then(|(target, _)| column_positions(&target, columns))?;
+        column_positions(&found.0, columns)?;
         let bound = self.bound_rows(&source)?;
         drop(source);
         // Here, and not only in `prepare`: a VALUES list is written out again below.
@@ -541,36 +604,42 @@ impl CatalogExec<'_> {
         // Only a source that reads a table can have to be read again.
         let again = (overwrite && !bound.tables().is_empty()).then(|| bound.clone());
         let mut next = Some(bound);
+        let mut found = found;
         for _ in 0..CHANGE_ATTEMPTS {
             let Some(bound) = next.take() else { break };
-            if let Some(done) = self.write_rows(table, columns, bound, overwrite)? {
+            let (written, done) = self.write_rows(&found, columns, bound, overwrite)?;
+            if written {
                 return Ok(done);
             }
             next.clone_from(&again);
+            match self.read_again(&found.0, |name| self.insert_target(name))? {
+                Some(now) => found = now,
+                None => return Ok(done),
+            }
         }
         Err(SfError::internal(format!(
-            "INSERT OVERWRITE: table '{table}' kept changing while the statement ran"
+            "INSERT OVERWRITE: table '{}' kept changing while the statement ran",
+            found.0.name
         )))
     }
 
-    /// One attempt of [`Self::insert`]; `None` when the table changed under an
+    /// One attempt of [`Self::insert`]; false when the table changed under an
     /// overwrite that reads it. Then nothing was written.
     fn write_rows(
         &self,
-        table: &ObjName,
+        (target, input): &(Table, TableInput),
         columns: &[String],
         bound: SqlQuery,
         overwrite: bool,
-    ) -> SfResult<Option<Output>> {
-        let (target, input) = self.insert_target(table)?;
-        let mut positions = column_positions(&target, columns)?;
+    ) -> SfResult<(bool, Output)> {
+        let mut positions = column_positions(target, columns)?;
         let bound = self
-            .with_defaults(&bound, &target, &positions)?
+            .with_defaults(&bound, target, &positions)?
             .unwrap_or(bound);
-        let (mut sql, tables) = self.prepare(&bound, "INSERT", Some(&input))?;
+        let (mut sql, tables) = self.prepare(&bound, "INSERT", Some(input))?;
         // The version that the source reads, if it reads the table.
         let read = (overwrite && tables.iter().any(|t| t.name == input.name))
-            .then(|| partition_paths(&input));
+            .then(|| partition_paths(input));
         let semi_structured: Vec<Option<(String, SfType)>> = positions
             .iter()
             .map(|&p| {
@@ -580,7 +649,7 @@ impl CatalogExec<'_> {
             })
             .collect();
         // Snowflake converts each value of a VALUES list on its own.
-        let name = written_table(&input).table;
+        let name = written_table(input).table;
         let rows = |as_text| bound.values_for_columns(&semi_structured, &name, as_text);
         let mut typed = rows(true).map(|text_rows| {
             let own = std::mem::replace(&mut sql, text_rows);
@@ -596,7 +665,7 @@ impl CatalogExec<'_> {
             .enumerate()
             .filter(|(i, _)| !positions.contains(i))
             .filter(|(_, c)| c.default.is_some() || c.identity.is_some())
-            .map(|(i, c)| Ok((i, self.value_without_one(&target, c)?)))
+            .map(|(i, c)| Ok((i, self.value_without_one(target, c)?)))
             .collect::<SfResult<_>>()?;
         if !defaults.is_empty() {
             let extra: Vec<String> = defaults
@@ -610,33 +679,22 @@ impl CatalogExec<'_> {
             }
             positions.extend(defaults.iter().map(|(i, _)| *i));
         }
-        let inserted = self.engine_insert(&input, positions, (&sql, typed.as_deref()), tables)?;
-        let [d, s, t] = &input.name;
+        let inserted = self.engine_insert(input, positions, (&sql, typed.as_deref()), tables)?;
         let parts = self.catalog_partitions(inserted.partitions);
-        let written = if overwrite {
-            self.store
-                .replace_partitions((d, s, t), read.as_deref(), parts)
-                .and_then(|replaced| {
-                    if replaced {
-                        self.store.clear_loads((d, s, t))?;
-                    }
-                    Ok(replaced)
-                })
-        } else {
-            self.store.add_partitions((d, s, t), parts).map(|()| true)
-        };
-        let written = written.map_err(|e| {
-            if e.code == "002003" {
-                does_not_exist("Table", t)
+        let written = self.if_still_there(target, |name| {
+            if overwrite {
+                let read = read.as_deref();
+                if !self.store.replace_partitions(name, read, parts)? {
+                    return Ok(false);
+                }
+                self.store.clear_loads(name)?;
             } else {
-                e
+                self.store.add_partitions(name, parts)?;
             }
+            self.store.touch_table(name, self.now)?;
+            Ok(true)
         })?;
-        if !written {
-            return Ok(None);
-        }
-        self.store.touch_table((d, s, t), self.now)?;
-        Ok(Some(Output {
+        let output = Output {
             columns: vec![rows_inserted_column()],
             rows: vec![vec![Value::Number {
                 unscaled: i128::from(inserted.rows),
@@ -644,7 +702,8 @@ impl CatalogExec<'_> {
             }]],
             // INSERT ... VALUES reads no table.
             scan: (inserted.scan.partitions_total > 0).then_some(inserted.scan),
-        }))
+        };
+        Ok((written.unwrap_or(true), output))
     }
 
     /// The values of `source` that an INSERT of it into `columns` of `table`

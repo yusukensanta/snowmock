@@ -53,8 +53,18 @@ Partitions are never edited, so these statements are copy-on-write: each writes 
 - **`TRUNCATE`** replaces the list with an empty one, without the engine. It also empties the table's load history, so that a `COPY` loads the same staged files again ([stages](stages.md)); a `DELETE` doesn't.
 - `UPDATE` returns `number of rows updated` and `number of multi-joined rows updated`; the second is 0 without `FROM`. The server reports the statement type ids recorded for the three ([catalog](catalog.md)); with them the Python connector's `rowcount` is the number of changed rows.
 
+## A table that changes its name while a statement runs
+
+A statement reads its table once and writes to that table, not to its name. Before it writes, it looks for the table by name and creation time, and no other session can change a table until it has written:
+
+- The table was renamed: the rows go to it under its new name.
+- It was dropped or replaced, or its schema was: the statement succeeds with its usual counts and writes nothing. A new table of the name keeps its rows, and after a `COPY` it has no load history.
+
+This holds for `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE` and `COPY`.
+
 ## Differences
 
+- What a statement writes to a table that was dropped or replaced meanwhile is lost. On Snowflake it is in the dropped table, and `UNDROP` shows it; snowmock has no `UNDROP TABLE`.
 - Pruning uses min, max and NULL count only, and its numbers are in the server log rather than a query profile (see [pruning](pruning.md)). Metadata-only `COUNT(*)`/MIN/MAX and `GET_QUERY_OPERATOR_STATS` come next.
 - Partition files of dropped or replaced tables stay in the store; there's no garbage collection or Time Travel retention yet.
 - Each INSERT, UPDATE, DELETE, MERGE and TRUNCATE is its own version, written immediately, also inside a transaction, which only remembers how to undo it ([transactions](transactions.md)).
@@ -87,12 +97,14 @@ Run on 2026-12-25 against Snowflake 10.44 (AWS). The statements and their answer
 - **Conversions**: `UPDATE` rounds to the column's scale, half away from zero; a boolean column takes numbers and `'yes'`; `1.50` in a text column is `1.5`; a date column takes a timestamp's date.
 - **`INSERT OVERWRITE INTO`** returns `number of rows inserted` and counts the new rows only. The source sees the old rows. A statement that fails keeps them. `INTO` is required, and `TABLE` is a syntax error, for `INSERT` too. So is `BY NAME`, in `INSERT INTO` and in `INSERT OVERWRITE INTO`; a `MERGE` has it.
 - **The load history** is empty after an `INSERT OVERWRITE`, so a `COPY` loads the same file again. A `ROLLBACK` brings back the rows and the history.
+- **A table replaced, dropped or renamed while a statement runs** (2026-12-26; `scripts/record/cases/round2/54_replaced_tables.sql`): the statement succeeds. `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE` and `MERGE` leave the new table of the name alone. After `DROP TABLE` and `UNDROP TABLE` the inserted rows are there, and after a rename they are in the renamed table. `COPY` was not recorded; snowmock treats it like `INSERT`.
+- **Rows added while an `INSERT OVERWRITE` runs** are gone when it finishes, if its source doesn't read the table (2026-12-26).
 - A scalar subquery with several rows is `090150`; a correlated one without an aggregate is `002031`.
 
 ## Not verified against Snowflake
 
 - [ ] Array binds (`executemany`) with `INSERT OVERWRITE INTO t VALUES (?, ?)`. snowmock: one overwrite that keeps every bound row, and a describe that says array binds are supported.
-- [ ] A statement that runs while another overwrites the table. snowmock: the overwrite replaces whatever the table holds when it finishes, also rows that were added while it ran. When its source reads the table itself, it starts again instead, like an `UPDATE`.
+- [ ] An `INSERT OVERWRITE` whose source reads the table itself, while another session adds rows. snowmock: it starts again and reads them, like an `UPDATE`.
 
 ## Try it
 
