@@ -321,6 +321,7 @@ recorded! {
     scalar_subqueries
     star_arguments
     subquery_joins
+    top
     ungrouped_columns
     union_by_name
     using_key_types
@@ -370,4 +371,23 @@ fn two_tables_of_one_name_in_a_subquery() {
     .unwrap();
     let counts: Vec<String> = out.rows.iter().map(|row| json(&row[1])).collect();
     assert_eq!(counts, ["1", "1", "2", "2"]);
+}
+
+/// Snowflake has no `LIMIT` in a recursive term, so a `TOP` there limits nothing:
+/// it is refused.
+#[test]
+fn a_top_in_a_recursive_term_is_refused() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("recorded".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    let sql = "with recursive r(n) as (select 1 union all select top 1 n + 1 from r where n < 4) \
+               select * from r";
+    let error = svc.execute(&token, sql).unwrap_err().error;
+    assert_eq!(error.code, "SNOWMOCK-0001", "{error}");
 }
