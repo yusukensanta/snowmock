@@ -139,6 +139,56 @@ pub(crate) fn parse(sql: &str) -> SfResult<Vec<Statement>> {
     parse_with_keys(sql).map(|(statements, _)| statements)
 }
 
+/// What the parser takes and Snowflake doesn't (recorded 2026-12-26), where the
+/// parsed statement no longer tells it apart: `LIMIT ALL`, `OFFSET` on the wrong
+/// side of a `LIMIT` or a `FETCH`, and `TRIM(FROM …)`.
+fn clause_order(tokens: &[TokenWithSpan]) -> SfResult<()> {
+    let words: Vec<&Token> = tokens
+        .iter()
+        .map(|t| &t.token)
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
+        .collect();
+    let word = |at: usize| match words.get(at) {
+        Some(Token::Word(w)) if w.quote_style.is_none() => w.value.to_ascii_uppercase(),
+        _ => String::new(),
+    };
+    let count = |at: usize| {
+        matches!(
+            words.get(at),
+            Some(Token::Number(..) | Token::SingleQuotedString(_) | Token::Placeholder(_))
+        ) || word(at) == "NULL"
+    };
+    // Where a count at `at`, with its words, ends.
+    let behind = |at: usize| at + 1 + usize::from(matches!(word(at + 1).as_str(), "ROW" | "ROWS"));
+    let wrong = |found: &str| {
+        Err(SfError::new(
+            "001003",
+            "42000",
+            format!("SQL compilation error:\nsyntax error: unexpected '{found}'"),
+        ))
+    };
+    for at in 0..words.len() {
+        match word(at).as_str() {
+            "LIMIT" if word(at + 1) == "ALL" => return wrong("all"),
+            "TRIM" if words.get(at + 1) == Some(&&Token::LParen) && word(at + 2) == "FROM" => {
+                return wrong("from");
+            }
+            "OFFSET" if count(at + 1) && word(behind(at + 1)) == "LIMIT" => return wrong("limit"),
+            "FETCH" => {
+                let at = at + 1 + usize::from(matches!(word(at + 1).as_str(), "FIRST" | "NEXT"));
+                if count(at) {
+                    let next = behind(at) + usize::from(word(behind(at)) == "ONLY");
+                    if word(next) == "OFFSET" {
+                        return wrong("offset");
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// [`parse`], and what the statement has written behind its keys.
 ///
 /// # Errors
@@ -150,6 +200,7 @@ pub(crate) fn parse_with_keys(sql: &str) -> SfResult<(Vec<Statement>, key_option
         .map_err(|e| syntax(&e.into()))?;
     let shape = Shape::of(&tokens);
     shape.check()?;
+    clause_order(&tokens)?;
     let optional = alter_actions::take(sql, &mut tokens)?;
     let mut keys = key_options::take(&mut tokens)?;
     keys.optional = optional;

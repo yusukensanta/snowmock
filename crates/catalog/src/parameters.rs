@@ -564,6 +564,39 @@ fn is_time_zone(name: &str) -> bool {
     jiff_tzdb::get(name).is_some_and(|(canonical, _)| canonical == name)
 }
 
+/// The values among the parameters of one query request that a session takes,
+/// in the form SHOW prints them. Other names are dropped, as at login: drivers
+/// send settings of their own here. A value is checked as `ALTER SESSION`
+/// checks it, but may come as text whatever the parameter's type.
+///
+/// # Errors
+/// `001008` for a value that the parameter doesn't take, and what [`check`]
+/// gives.
+pub fn request_values(sent: &[(String, String)]) -> SfResult<Vec<(&'static str, String)>> {
+    let mut out = Vec::new();
+    for (name, value) in sent {
+        let Some(param) = find(&name.to_ascii_uppercase()) else {
+            continue;
+        };
+        if !ParamLevel::Session.applies(param) {
+            continue;
+        }
+        let typed = match param.ty {
+            ParamType::Boolean => ["true", "false"]
+                .iter()
+                .find(|b| value.eq_ignore_ascii_case(b))
+                .map(ToString::to_string),
+            ParamType::Number => value.parse::<i64>().ok().map(|n| n.to_string()),
+            ParamType::String => Some(value.clone()),
+        };
+        let typed = typed.ok_or_else(|| invalid_value(param.name, value))?;
+        check(param, &typed)?;
+        check_in_session(param, &typed)?;
+        out.push((param.name, typed));
+    }
+    Ok(out)
+}
+
 /// The session-level values among parameters a client sent at login, keyed by
 /// upper-case name in the form SHOW prints them. Names match case-insensitively,
 /// and when one is sent twice the later value counts. Unknown names, parameters

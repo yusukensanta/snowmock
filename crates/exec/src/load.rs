@@ -15,19 +15,18 @@
 
 use std::io::Read;
 
+mod cells;
 mod records;
 
+pub use cells::{CellFormat, is_refused, refused_cell};
 pub use records::{ParquetFormat, ParquetRows};
 
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
 use arrow::datatypes::{
-    DataType, Date32Type, Decimal128Type, Field, Float64Type, Int64Type, Time64NanosecondType,
-    TimeUnit, TimestampNanosecondType, UInt64Type,
+    DataType, Date32Type, Decimal128Type, Float64Type, Int64Type, Time64NanosecondType, TimeUnit,
+    TimestampNanosecondType, UInt64Type,
 };
-use snowmock_core::{SfError, SfResult, SfType, civil};
-
-use crate::session_formats::{OWN_TEXT, SessionFormats};
-use crate::{format_funcs, ltz};
+use snowmock_core::{SfError, SfResult, civil};
 
 use crate::variant::json::{self, Duplicates, Json};
 pub use crate::variant::json::{BrokenFile, Readable};
@@ -785,74 +784,8 @@ pub struct Columns {
     moments: Vec<Vec<ArrayRef>>,
     /// For each name, whether its values are bytes, written as hexadecimal.
     bytes: Vec<bool>,
-}
-
-impl Columns {
-    /// The values of the column at `at` for a target column of type `to`, in a
-    /// session with `formats`. A date, time or timestamp of the file isn't text
-    /// that the input formats read, and becomes text in the output formats
-    /// (recorded 2026-12-26).
-    ///
-    /// # Errors
-    /// `SNOWMOCK-0001` for a value that an output format can't write.
-    pub fn cells(
-        &self,
-        at: usize,
-        to: SfType,
-        formats: &SessionFormats,
-    ) -> SfResult<Vec<Option<String>>> {
-        let values = &self.values[at];
-        let own = |text: &String| format!("{OWN_TEXT}{text}");
-        if self.bytes[at] && matches!(to, SfType::Binary { .. }) && formats.reads_binary() {
-            return Ok(values.iter().map(|v| v.as_ref().map(own)).collect());
-        }
-        let Some(first) = self.moments[at].first() else {
-            return Ok(values.clone());
-        };
-        let reads = match to {
-            SfType::Varchar { .. } => false,
-            SfType::Date
-            | SfType::Time { .. }
-            | SfType::TimestampNtz { .. }
-            | SfType::TimestampLtz { .. }
-            | SfType::TimestampTz { .. } => formats.reads(),
-            _ => return Ok(values.clone()),
-        };
-        if reads {
-            return Ok(values.iter().map(|v| v.as_ref().map(own)).collect());
-        }
-        if !matches!(to, SfType::Varchar { .. }) {
-            return Ok(values.clone());
-        }
-        let name = &self.names[at];
-        let (typed, in_utc) = one_type("", name, first)?;
-        // Which of the two types one in UTC has here isn't recorded.
-        let ntz = DataType::Timestamp(TimeUnit::Nanosecond, None);
-        if in_utc && (formats.output(&ntz).or(formats.output(typed.data_type()))).is_some() {
-            return Err(SfError::not_supported(format!(
-                "COPY of the Parquet column '{name}', a timestamp in UTC, as text with \
-                 TIMESTAMP_NTZ_OUTPUT_FORMAT or TIMESTAMP_LTZ_OUTPUT_FORMAT"
-            )));
-        }
-        let Some(format) = formats.output(typed.data_type()) else {
-            return Ok(values.clone());
-        };
-        let utc = ltz::zone("UTC").map_err(|e| crate::engine_error(&e))?;
-        let mut texts = Vec::with_capacity(values.len());
-        for array in &self.moments[at] {
-            let (typed, _) = one_type("", name, array)?;
-            let field = Field::new(name, typed.data_type().clone(), true);
-            let written = format_funcs::write_column(&typed, &field, utc, format)
-                .map_err(|e| crate::engine_error(&e))?;
-            texts.extend(
-                written
-                    .as_string::<i32>()
-                    .iter()
-                    .map(|t| t.map(str::to_string)),
-            );
-        }
-        Ok(texts)
-    }
+    /// For each name, its type in the file.
+    types: Vec<DataType>,
 }
 
 /// A decimal's unscaled value with its point put in.
@@ -1061,6 +994,7 @@ pub fn parquet(
             rows: 0,
             moments: Vec::new(),
             bytes: Vec::new(),
+            types: Vec::new(),
         });
     };
     let schema = first.schema();
@@ -1070,6 +1004,11 @@ pub fn parquet(
     let fields = schema.fields().iter();
     let bytes = fields
         .map(|f| f.data_type().is_binary() && !binary_as_text)
+        .collect();
+    let types = schema
+        .fields()
+        .iter()
+        .map(|f| f.data_type().clone())
         .collect();
     let mut rows = 0;
     for batch in batches {
@@ -1089,6 +1028,7 @@ pub fn parquet(
         rows,
         moments,
         bytes,
+        types,
     })
 }
 

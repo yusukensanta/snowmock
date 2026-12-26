@@ -157,7 +157,9 @@ pub(super) fn set_zone(f: &mut ScalarFunction, zone: &str) -> bool {
         f.func = zoned;
         return changed;
     }
-    if f.func.name() != SCALAR || f.args.len() != 3 {
+    // A cast to `FIXED` has its precision and scale as a fourth argument.
+    let fixed = || constant_text(f.args.get(1).and_then(Expr::as_literal)) == Some("FIXED");
+    if f.func.name() != SCALAR || !(f.args.len() == 3 || f.args.len() == 4 && fixed()) {
         return false;
     }
     let zone = lit(zone);
