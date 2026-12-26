@@ -30,7 +30,7 @@ use crate::query::{
 };
 use crate::stage::MAX_FIELD;
 use crate::stage::source::{StagedSource, is_staged, staged_source};
-use crate::staged_source::{OWN, stands_for, with_fields};
+use crate::staged_source::{MARKER, OWN, stands_for, with_fields};
 use crate::unnamed::HIDDEN;
 
 /// The columns of a staged file besides its fields.
@@ -633,7 +633,11 @@ impl Resolver<'_> {
                 match source.has(&name.value) {
                     Has::Yes => source,
                     // A column of the MERGE's query.
-                    Has::No if source.stands_for && name.value.starts_with(OWN) => {
+                    Has::No
+                        if source.stands_for
+                            && name.value.starts_with(OWN)
+                            && name.value != MARKER =>
+                    {
                         return Ok(None);
                     }
                     Has::No if source.staged().is_some() || field.is_some() => {

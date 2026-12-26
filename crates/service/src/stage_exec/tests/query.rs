@@ -550,6 +550,11 @@ fn a_merge_reads_a_location_as_a_delete_does() {
     let clause =
         "merge into u t using @c/w x on t.id = x.$1 when matched and $3 = '20' then delete";
     assert_eq!(run("u", clause), left("1"));
+    // One that reads no field, and a name that is snowmock's own.
+    let clause = "merge into u t using @c/w x on t.id = 1 when matched then delete";
+    assert_eq!(run("u", clause), left("2"));
+    let clause = "merge into u t using @c/w x on x.\"__SNOWMOCK_FIELDS\" when matched then delete";
+    assert_eq!(run("u", clause), error("000904"));
 }
 
 /// Recorded on 2026-12-26.

@@ -76,9 +76,9 @@ pub(crate) fn name_locations(sources: &mut [TableWithJoins]) {
     }
 }
 
-/// The column that marks the subquery which stands for a location. The query's
-/// columns of the location are put beside it once they are known.
-const MARKER: &str = "__SNOWMOCK_FIELDS";
+/// The column that marks the subquery which stands for a location. The columns
+/// that the query reads of the location take its place once they are known.
+pub(crate) const MARKER: &str = "__SNOWMOCK_FIELDS";
 
 /// What the names of the columns that a `MERGE`'s query has of its own start with.
 pub(crate) const OWN: &str = "__SNOWMOCK_";
@@ -163,7 +163,10 @@ pub(crate) fn with_fields(query: &mut Query, reads: &[StagedRead]) {
                         alias: name,
                     }
                 });
-                select.projection.extend(items);
+                let items: Vec<_> = items.collect();
+                if !items.is_empty() {
+                    select.projection = items;
+                }
             }
             ControlFlow::Continue(())
         }
