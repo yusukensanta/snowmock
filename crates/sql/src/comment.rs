@@ -20,7 +20,7 @@ use crate::names::ObjName;
 use crate::{ColumnComment, Compiled, ObjectAlter, TableChange};
 
 /// `'text'` or `$$text$$`.
-fn text(c: &mut Cursor<'_>) -> SfResult<String> {
+pub(crate) fn text(c: &mut Cursor<'_>) -> SfResult<String> {
     match c.next() {
         Some(Token::SingleQuotedString(text)) => Ok(text.clone()),
         Some(Token::DollarQuotedString(text)) => Ok(text.value.clone()),
@@ -178,7 +178,7 @@ pub(crate) fn alter_table(c: &Cursor<'_>) -> Option<Compiled> {
             Some(text(&mut c).ok()?)
         })
     } else if c.eat(&["ALTER"]) || c.eat(&["MODIFY"]) {
-        TableChange::CommentColumns(columns(&mut c)?)
+        crate::alter_columns::list(&mut c)?
     } else {
         return None;
     };

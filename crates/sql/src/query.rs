@@ -396,6 +396,10 @@ impl VisitorMut for Normalize<'_> {
         case_marker(expr);
         functions::regexp_operator(expr);
         extract(expr);
+        // After its arguments, whose numbers are in their shortest form.
+        if let Expr::Function(function) = expr {
+            functions::digits_of_default(function);
+        }
         ControlFlow::Continue(())
     }
 }

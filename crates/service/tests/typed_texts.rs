@@ -89,3 +89,63 @@ fn as_the_type_beside_it() {
     let out = svc.execute(&token, sql).ok().unwrap();
     assert_eq!(out.columns[0].ty.to_string(), "TIMESTAMP_NTZ(3)");
 }
+
+/// A number default widens the column of `LAG` and `LEAD` instead of being cut
+/// to the value's type (recorded, #862). `g` is a `NUMBER(3,0)` and `w` a
+/// `NUMBER(10,4)`.
+#[test]
+fn a_number_default_widens_the_column() {
+    let (svc, token) = session();
+    let from = "from (select 5::number(3,0) g, 1.5::number(10,4) w, 1.5::float f)";
+    for (column, expected) in [
+        ("lag(g, 1, 2.25) over (order by g)", "2.25"),
+        ("lag(g, 1, 2.25) over (order by g) + 1", "3.25"),
+        ("lag(g, 1, 1000) over (order by g)", "1000"),
+        ("lead(g, 1, -1.5) over (order by g)", "-1.5"),
+        ("lead(g, 1, 100.5) ignore nulls over (order by g)", "100.5"),
+        ("lag(w, 1, 7) over (order by g)", "7.0000"),
+        ("lag(g, 1, w) over (order by g)", "1.5000"),
+        ("lag(g, 1, 2.5::float) over (order by g)", "2.5"),
+        ("lag(g, 1, f) over (order by g)", "1.5"),
+        ("lag(f, 1, 2.25) over (order by g)", "2.25"),
+        ("lag(g, 1, '7') over (order by g)", "7"),
+        ("lag(g, 1, null) over (order by g)", "-"),
+        // Snowflake makes this a NUMBER(4,1); it was 8.
+        ("lag(g, 1, '7.5') over (order by g)", "SNOWMOCK-0001"),
+        ("lag(g, 1, 'x') over (order by g)", "100038"),
+    ] {
+        let sql = format!("select x::varchar from (select {column} x {from})");
+        assert_eq!(run(&svc, &token, &sql), expected, "{column}");
+    }
+    // A whole number beside another type is what it was.
+    for (column, expected) in [
+        ("lag(true, 1, 0) over (order by g)", "false"),
+        ("lag(g::varchar, 1, 1000) over (order by g)", "1000"),
+        (
+            "lag('2024-01-02'::date, 1, 0) over (order by g)",
+            "1970-01-01",
+        ),
+        ("lag(g, 1, (1000)) over (order by g)", "1000"),
+        ("lag(g, 1, -(1000)) over (order by g)", "-1000"),
+    ] {
+        let sql = format!("select x::varchar from (select {column} x {from})");
+        assert_eq!(run(&svc, &token, &sql), expected, "{column}");
+    }
+    // The engine's own integers, such as a count, widen too.
+    let sql = "select x::varchar from (select lag(count(*), 1, 2.25) over (order by 1) x \
+               from (select 1))";
+    assert_eq!(run(&svc, &token, sql), "2.25");
+    for call in ["lag()", "lag(1, 2, 3, 4)"] {
+        let sql = format!("select {call} over (order by 1)");
+        let error = svc.execute(&token, &sql).err().unwrap().error;
+        assert!(
+            error.message.contains("argument"),
+            "{call}: {}",
+            error.message
+        );
+    }
+    // The values of the column have the wider type too.
+    let sql = "select lag(g, 1, 0.5) over (order by g)::varchar \
+               from (select column1::number(3,0) g from values (1), (2)) order by 1";
+    assert_eq!(run(&svc, &token, sql), "0.5,1.0");
+}

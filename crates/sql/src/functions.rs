@@ -361,6 +361,42 @@ pub(crate) fn outer_null_treatment(function: &mut Function) {
     function.null_treatment = found;
 }
 
+/// Writes a whole number as the default of `LAG` or `LEAD` as a decimal. The
+/// engine would read it as a 64-bit integer, whose digits say nothing about how
+/// wide the column has to be (recorded, #862).
+pub(crate) fn digits_of_default(function: &mut Function) {
+    let [name] = function.name.0.as_slice() else {
+        return;
+    };
+    let shift = name.as_ident().is_some_and(|name| {
+        ["LAG", "LEAD"]
+            .iter()
+            .any(|shift| name.value.eq_ignore_ascii_case(shift))
+    });
+    let FunctionArguments::List(list) = &mut function.args else {
+        return;
+    };
+    if let (true, Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(default)))) =
+        (shift, list.args.get_mut(2))
+    {
+        let mut number = default;
+        while let Expr::Nested(inner)
+        | Expr::UnaryOp {
+            op: UnaryOperator::Minus | UnaryOperator::Plus,
+            expr: inner,
+        } = number
+        {
+            number = inner;
+        }
+        if let Expr::Value(value) = number
+            && let Value::Number(digits, _) = &mut value.value
+            && digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            digits.push('.');
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

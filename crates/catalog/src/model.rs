@@ -95,6 +95,9 @@ pub struct ColumnDef {
     /// The type as the statement named it, in upper case (`INT`,
     /// `VARCHAR(20)`), when a statement did.
     pub declared: Option<String>,
+    /// The DEFAULT that `DROP DEFAULT` took away: rows written before the
+    /// column was added still hold its value.
+    pub dropped_default: Option<String>,
 }
 
 /// The sequence of an `AUTOINCREMENT` / `IDENTITY` column. Snowflake keeps
@@ -142,6 +145,7 @@ impl ColumnDef {
             comment: None,
             identity: None,
             declared: None,
+            dropped_default: None,
         }
     }
 }
