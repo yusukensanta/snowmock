@@ -845,6 +845,22 @@ impl CatalogExec<'_> {
         }
     }
 
+    /// Keeps the columns of a view that was just created, for the lists of
+    /// columns. Where its query can't be planned the view has none there.
+    fn keep_view_columns(&self, mut view: CatalogObject) -> SfResult<()> {
+        let key = view.key.clone();
+        let full = [
+            key.database.clone().unwrap_or_default(),
+            key.schema.clone().unwrap_or_default(),
+            key.name.clone(),
+        ];
+        let Ok(columns) = self.view_columns(&view, &full) else {
+            return Ok(());
+        };
+        typed::keep_view_columns(&mut view.properties, &columns)?;
+        self.store.update_object(&key, view)
+    }
+
     /// Creates an object of a generic type. The caller holds [`sequence::hold`].
     fn create_object(&self, create: Compiled) -> SfResult<Output> {
         let Compiled::CreateObject {
@@ -893,7 +909,13 @@ impl CatalogExec<'_> {
             key,
         };
         let key = object.key.clone();
+        let view = (key.kind == "VIEW").then(|| object.clone());
         let created = self.store.create_object(object, mode)?;
+        if let Some(view) = view
+            && created != Created::AlreadyExisted
+        {
+            self.keep_view_columns(view)?;
+        }
         if created == Created::Replaced {
             self.reassign_from_role(&key, &self.context.role)?;
         }

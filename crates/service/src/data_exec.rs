@@ -14,7 +14,7 @@
 use snowmock_catalog::show;
 use snowmock_catalog::{
     CatalogObject, ColumnDef, ColumnStats, CreateMode, Created, LoadedFile, PartitionMeta, Table,
-    already_exists, model::does_not_exist, sequence,
+    already_exists, model::does_not_exist, sequence, typed,
 };
 use snowmock_core::stack::{self, on_own_stack, on_stack};
 use snowmock_core::types::{MAX_BINARY_LENGTH, MAX_VARCHAR_LENGTH};
@@ -520,12 +520,21 @@ impl CatalogExec<'_> {
                 ),
             ));
         };
-        let columns = self.view_columns(&view, &full)?;
+        // Those of the `CREATE VIEW`, as Snowflake shows them also when the
+        // query gives others now.
+        let columns = match typed::view_columns(&view)? {
+            Some(columns) => columns,
+            None => self.view_columns(&view, &full)?,
+        };
         Ok(Output::show(show::describe_columns(&columns)))
     }
 
     /// The columns of a view as its query gives them now.
-    fn view_columns(&self, view: &CatalogObject, name: &Full) -> SfResult<Vec<ColumnDef>> {
+    pub(crate) fn view_columns(
+        &self,
+        view: &CatalogObject,
+        name: &Full,
+    ) -> SfResult<Vec<ColumnDef>> {
         let quoted = name.each_ref().map(|part| part.replace('"', "\"\""));
         let Compiled::Query(query) =
             snowmock_sql::compile(&format!("SELECT * FROM \"{}\"", quoted.join("\".\"")))?

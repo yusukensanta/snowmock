@@ -16,8 +16,9 @@
 
 use std::collections::BTreeMap;
 
-use snowmock_core::{SfError, SfResult, Timestamp, Value};
+use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 
+use crate::model::{ColumnDef, Table, TableKind};
 use crate::object::CatalogObject;
 use crate::show::{ShowColumn, ShowResult, ltz, number, number9, text};
 
@@ -31,6 +32,95 @@ pub const UPDATED_ON: &str = "snowmock.updated_on";
 pub const CHANGED_BY: &str = "snowmock.changed_by";
 /// The statement that created a view, as the client sent it.
 pub const TEXT: &str = "snowmock.text";
+
+/// The columns a view had when it was created, as JSON.
+const COLUMNS: &str = "snowmock.columns";
+
+/// One of [`COLUMNS`].
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredViewColumn {
+    name: String,
+    ty: String,
+    nullable: bool,
+    comment: Option<String>,
+}
+
+/// Keeps `columns` as those of the view with `properties`.
+///
+/// # Errors
+/// When they can't be written.
+pub fn keep_view_columns(
+    properties: &mut BTreeMap<String, String>,
+    columns: &[ColumnDef],
+) -> SfResult<()> {
+    let stored: Vec<StoredViewColumn> = columns
+        .iter()
+        .map(|c| StoredViewColumn {
+            name: c.name.clone(),
+            ty: c.ty.to_string(),
+            nullable: c.nullable,
+            comment: c.comment.clone(),
+        })
+        .collect();
+    let json = serde_json::to_string(&stored).map_err(|e| SfError::internal(e.to_string()))?;
+    properties.insert(COLUMNS.to_string(), json);
+    Ok(())
+}
+
+/// The columns the view `object` had when it was created; `None` when they
+/// weren't kept.
+///
+/// # Errors
+/// When what is stored can't be read.
+pub fn view_columns(object: &CatalogObject) -> SfResult<Option<Vec<ColumnDef>>> {
+    let Some(json) = object.properties.get(COLUMNS) else {
+        return Ok(None);
+    };
+    let stored: Vec<StoredViewColumn> =
+        serde_json::from_str(json).map_err(|e| SfError::internal(e.to_string()))?;
+    stored
+        .into_iter()
+        .zip(1..)
+        .map(|(c, id)| {
+            let ty = c.ty.parse::<SfType>().map_err(SfError::internal)?;
+            Ok(ColumnDef {
+                id,
+                nullable: c.nullable,
+                comment: c.comment,
+                ..ColumnDef::new(c.name, ty)
+            })
+        })
+        .collect::<SfResult<Vec<_>>>()
+        .map(Some)
+}
+
+/// The views among `objects` whose columns were kept, each as a table with
+/// them, for the lists that show the columns of both.
+///
+/// # Errors
+/// As [`view_columns`].
+pub fn views_as_tables(objects: Vec<CatalogObject>) -> SfResult<Vec<Table>> {
+    let mut tables = Vec::new();
+    for object in objects {
+        let Some(columns) = view_columns(&object)? else {
+            continue;
+        };
+        tables.push(Table {
+            database: object.key.database.unwrap_or_default(),
+            schema: object.key.schema.unwrap_or_default(),
+            name: object.key.name,
+            kind: TableKind::Permanent,
+            created_on: object.created_on,
+            owner: object.owner,
+            comment: object.comment,
+            columns,
+            constraints: Vec::new(),
+            changed: None,
+            settings: crate::TableSettings::default(),
+        });
+    }
+    Ok(tables)
+}
 
 /// Whether `kind` (a storage type name) has type-specific behaviour.
 #[must_use]
