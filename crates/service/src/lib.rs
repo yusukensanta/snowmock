@@ -11,6 +11,7 @@
 #[allow(clippy::unwrap_used)]
 mod as_text_tests;
 mod catalog_exec;
+mod clone_exec;
 mod constraints;
 mod data_exec;
 #[cfg(test)]
@@ -25,6 +26,9 @@ mod function_tests;
 mod gate;
 mod grant_exec;
 mod info_schema;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod pivot_tests;
 mod results;
 mod sequences;
 #[cfg(test)]
@@ -327,10 +331,14 @@ impl StatementKind {
             Compiled::CreateDatabase { .. } => Self::CreateDatabase,
             Compiled::CreateTable { .. }
             | Compiled::CreateTableAs { .. }
-            | Compiled::CreateTableLike { .. } => Self::CreateTable,
+            | Compiled::CreateTableLike { .. }
+            | Compiled::CreateTableClone { .. } => Self::CreateTable,
             Compiled::CreateObject { ty, .. } if ty.name == "ROLE" => Self::CreateRole,
             Compiled::CreateObject { ty, .. } if ty.name == "VIEW" => Self::CreateView,
-            Compiled::CreateSchema { .. } | Compiled::CreateObject { .. } => Self::CreateOther,
+            Compiled::CreateSchema { .. }
+            | Compiled::CloneSchema(_)
+            | Compiled::CloneDatabase(_)
+            | Compiled::CreateObject { .. } => Self::CreateOther,
             Compiled::AlterTable { changes, .. }
                 if !changes.is_empty()
                     && changes
@@ -349,7 +357,10 @@ impl StatementKind {
             }
             Compiled::AlterTable { .. } | Compiled::AlterObject { .. } => Self::AlterOther,
             Compiled::Drop { .. } | Compiled::DropObject { .. } => Self::Drop,
-            Compiled::UndropObject { .. } => Self::Undrop,
+            Compiled::UndropObject { .. }
+            | Compiled::UndropTable(_)
+            | Compiled::UndropSchema(_)
+            | Compiled::UndropDatabase(_) => Self::Undrop,
             Compiled::Use(_) => Self::Use,
             Compiled::ShowDatabases(_)
             | Compiled::ShowSchemas { .. }

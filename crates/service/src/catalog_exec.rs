@@ -292,6 +292,26 @@ fn not_clustered(table: &str) -> SfError {
     )
 }
 
+/// What kind of table a clone of a `source` can be.
+fn check_clone_kind(source: TableKind, clone: TableKind) -> SfResult<()> {
+    let (code, message) = match (source, clone) {
+        (TableKind::Temporary, TableKind::Permanent) => (
+            "002119",
+            "Temp table cannot be cloned to a permanent table; clone to a transient table instead.",
+        ),
+        (TableKind::Transient, TableKind::Permanent) => (
+            "002120",
+            "Transient object cannot be cloned to a permanent object.",
+        ),
+        _ => return Ok(()),
+    };
+    Err(SfError::new(
+        code,
+        "0A000",
+        format!("SQL compilation error: {message}"),
+    ))
+}
+
 /// A transient or temporary table keeps at most one day, a permanent one at
 /// most 90 (recorded 2026-12-26).
 fn check_retention(kind: TableKind, days: u64) -> SfResult<()> {
@@ -511,14 +531,20 @@ impl CatalogExec<'_> {
                 comment,
             } => self.create_database(name.last(), mode, transient, comment),
             Compiled::CreateSchema { name, mode } => self.create_schema(&name, mode),
+            Compiled::CloneSchema(clone) => self.clone_schema(clone),
+            Compiled::CloneDatabase(clone) => self.clone_database(clone),
             table @ (Compiled::CreateTable { .. }
             | Compiled::CreateTableAs { .. }
-            | Compiled::CreateTableLike { .. }) => self.run_create_table(table),
+            | Compiled::CreateTableLike { .. }
+            | Compiled::CreateTableClone { .. }) => self.run_create_table(table),
             Compiled::Drop {
                 kind,
                 name,
                 if_exists,
             } => self.drop(kind, &name, if_exists),
+            Compiled::UndropTable(name) => self.undrop_table(&name),
+            Compiled::UndropSchema(name) => self.undrop_schema(&name),
+            Compiled::UndropDatabase(name) => self.undrop_database(name.last()),
             Compiled::AlterTable {
                 name,
                 if_exists,
@@ -568,7 +594,7 @@ impl CatalogExec<'_> {
         }
     }
 
-    /// `CREATE TABLE` in its three forms.
+    /// `CREATE TABLE` in its four forms.
     fn run_create_table(&mut self, compiled: Compiled) -> SfResult<Output> {
         match compiled {
             Compiled::CreateTable {
@@ -587,6 +613,13 @@ impl CatalogExec<'_> {
                 comment,
                 source,
             } => self.create_table_like(&name, mode, kind, comment, &source),
+            Compiled::CreateTableClone {
+                name,
+                mode,
+                kind,
+                comment,
+                source,
+            } => self.create_table_clone(&name, mode, kind, comment, &source),
             _ => Err(SfError::internal("not a CREATE TABLE")),
         }
     }
@@ -761,6 +794,88 @@ impl CatalogExec<'_> {
         self.set_options(&mut table)?;
         let name = table.name.clone();
         let created = self.store.create_table(table, mode)?;
+        Ok(Self::created(created, "Table", &name))
+    }
+
+    /// `CREATE TABLE ... CLONE source`: the source as it is now, with its
+    /// rows, keys and settings, and without its load history (recorded
+    /// 2026-12-26). The clone lists the source's partition files. That is safe
+    /// because a file is never changed, and nothing removes one.
+    fn create_table_clone(
+        &mut self,
+        name: &ObjName,
+        mode: CreateMode,
+        kind: TableKind,
+        comment: Option<String>,
+        source: &ObjName,
+    ) -> SfResult<Output> {
+        let (database, schema, name) = self.resolve_table(name, "CREATE TABLE")?;
+        if self.is_information_schema(&database, &schema)? {
+            return Err(no_privileges("schema", &schema));
+        }
+        // Neither the source's definition nor its rows may change between the
+        // two reads: values of an identity column that are taken in between
+        // would be handed out again by the clone.
+        let _alone = sequence::hold();
+        let _writes = crate::txn::Writes::hold()?;
+        self.require_database(&database)?;
+        self.require_stored_schema(&database, &schema)?;
+        if mode == CreateMode::Fail && self.has_table_of(kind, (&database, &schema, &name))? {
+            return Err(already_exists(&name));
+        }
+        if let Some(view) = self.own_view(source, "CREATE TABLE")? {
+            return Err(no_privileges("view", view.name));
+        }
+        let (d, s, t) = self.resolve_table(source, "CREATE TABLE")?;
+        let Some(mut table) = self.store.table(&d, &s, &t)? else {
+            let view = crate::views::object(self.store, &[d, s, t])?;
+            return Err(match view {
+                Some(_) => SfError::new(
+                    "002118",
+                    "0A000",
+                    "SQL compilation error: Cannot clone from a view object.",
+                ),
+                None => missing(source),
+            });
+        };
+        // Also before the kinds are compared (recorded).
+        let exists = self.has_table_of(kind, (&database, &schema, &name))?;
+        if exists && mode == CreateMode::IfNotExists {
+            return Ok(Self::created(Created::AlreadyExisted, "Table", &name));
+        }
+        check_clone_kind(table.kind, kind)?;
+        // A table can't replace itself.
+        let same_store = (kind == TableKind::Temporary) == (table.kind == TableKind::Temporary);
+        if exists && same_store && (&database, &schema, &name) == (&d, &s, &t) {
+            return Err(already_exists(&name));
+        }
+        constraint::drop_dead(self.store, &mut table)?;
+        let parts = self.store.partitions((&d, &s, &t))?;
+        // The columns keep their ids, by which the files are read, and an
+        // identity column goes on where the source's stands. Keys keep their
+        // names and what they refer to; their comments stay behind.
+        table.constraints = table
+            .constraints
+            .into_iter()
+            .map(|c| Constraint::new(c.name, c.kind, c.columns, self.now).described(c.rely, None))
+            .collect();
+        table.database = database;
+        table.schema = schema;
+        table.name = name;
+        table.kind = kind;
+        table.created_on = self.now;
+        table.owner.clone_from(&self.context.role);
+        table.comment = comment.or(table.comment);
+        table.changed = Some(self.changed());
+        // Automatic clustering is suspended for a clone. A transient or
+        // temporary one keeps a day at most.
+        table.settings.recluster_suspended = table.settings.cluster_by.is_some();
+        if kind != TableKind::Permanent {
+            table.settings.retention_days = table.settings.retention_days.map(|days| days.min(1));
+        }
+        self.set_options(&mut table)?;
+        let name = table.name.clone();
+        let created = self.store.create_filled_table(table, mode, parts)?;
         Ok(Self::created(created, "Table", &name))
     }
 
@@ -1513,7 +1628,7 @@ impl CatalogExec<'_> {
             }
             DropKind::Table => {
                 let (d, s, t) = self.resolve_table(name, "DROP TABLE")?;
-                (self.store.drop_table(&d, &s, &t)?, "Table")
+                (self.store.drop_table(&d, &s, &t, self.now)?, "Table")
             }
         };
         if kind == DropKind::Table && !existed && self.is_view(name, "DROP TABLE")? {
@@ -1527,6 +1642,76 @@ impl CatalogExec<'_> {
             ))),
             (false, false) => Err(does_not_exist(label, &name.to_string())),
         }
+    }
+
+    /// `UNDROP TABLE`: the table of this name that was dropped or replaced
+    /// last, with its rows. Its foreign keys do not come back, nor do those
+    /// that referred to it (recorded 2026-12-26).
+    fn undrop_table(&mut self, name: &ObjName) -> SfResult<Output> {
+        let (database, schema, name) = self.resolve_table(name, "UNDROP TABLE")?;
+        let _alone = sequence::hold();
+        let _writes = crate::txn::Writes::hold()?;
+        self.require_database(&database)?;
+        self.require_stored_schema(&database, &schema)?;
+        let full = [database, schema, name];
+        let [database, schema, name] = &full;
+        // A table or a view of the name is in the way.
+        if self.store.table(database, schema, name)?.is_some()
+            || crate::views::object(self.store, &full)?.is_some()
+        {
+            return Err(already_exists(name));
+        }
+        self.store.undrop_table(database, schema, name)?;
+        self.remake_keys(&full)?;
+        Ok(Output::status(format!(
+            "Table {name} successfully restored."
+        )))
+    }
+
+    /// `UNDROP SCHEMA`: the schema of this name that was dropped or replaced
+    /// last, with everything it had (recorded 2026-12-26). It does not become
+    /// the current one.
+    fn undrop_schema(&mut self, name: &ObjName) -> SfResult<Output> {
+        let (database, schema) = self.resolve_schema(name, "UNDROP SCHEMA")?;
+        let _alone = sequence::hold();
+        let _writes = crate::txn::Writes::hold()?;
+        self.require_database(&database)?;
+        self.store.undrop_schema(&database, &schema)?;
+        Ok(Output::status(format!(
+            "Schema {schema} successfully restored."
+        )))
+    }
+
+    /// `UNDROP DATABASE`, as `UNDROP SCHEMA`.
+    fn undrop_database(&mut self, name: &str) -> SfResult<Output> {
+        let _alone = sequence::hold();
+        let _writes = crate::txn::Writes::hold()?;
+        self.store.undrop_database(name)?;
+        Ok(Output::status(format!(
+            "Database {name} successfully restored."
+        )))
+    }
+
+    /// Takes the foreign keys out of the restored table `name`, and makes its
+    /// keys anew: the foreign keys that referred to it mean the keys of before,
+    /// wherever their tables are, also behind a temporary one.
+    fn remake_keys(&self, name: &[String; 3]) -> SfResult<()> {
+        let [database, schema, table] = name;
+        let Some(mut restored) = self.store.table(database, schema, table)? else {
+            return Ok(());
+        };
+        restored.constraints = std::mem::take(&mut restored.constraints)
+            .into_iter()
+            .filter(Constraint::is_key)
+            .map(|c| {
+                // Later than before, also with a clock that stands still.
+                let made = self
+                    .now
+                    .max(Timestamp::from_micros(c.created_on().as_micros() + 1));
+                Constraint::new(c.name, c.kind, c.columns, made).described(c.rely, c.comment)
+            })
+            .collect();
+        self.store.update_table((database, schema, table), restored)
     }
 
     /// Checks `column`, which is about to be added to `table`, and gives it an

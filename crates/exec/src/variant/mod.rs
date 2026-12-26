@@ -26,7 +26,7 @@ mod construct;
 mod extreme;
 mod flatten;
 mod functions;
-mod implicit;
+pub(crate) mod implicit;
 pub mod json;
 #[cfg(test)]
 mod json_recorded;
@@ -40,6 +40,7 @@ pub(crate) mod typed;
 
 pub(crate) use arrays::invalid_types;
 pub(crate) use functions::SCALAR;
+pub(crate) use implicit::VARIANT_TEXT;
 use std::sync::Arc;
 
 use arrow::array::timezone::Tz;
@@ -89,7 +90,8 @@ pub(crate) fn register(ctx: &SessionContext) {
         .chain(split_to_table::functions())
         .chain(compare::functions())
         .chain([flatten::function()])
-        .chain(implicit::markers());
+        .chain(implicit::markers())
+        .chain([implicit::ordered_function()]);
     for f in [
         construct::array_agg(),
         object_agg::function(),

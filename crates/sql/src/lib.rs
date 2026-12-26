@@ -23,6 +23,7 @@ mod aggregates;
 mod aliases;
 mod alter_actions;
 mod ambiguous;
+mod clone;
 mod cluster;
 mod comment;
 mod ctes;
@@ -33,16 +34,19 @@ mod dml_errors;
 mod flatten;
 mod functions;
 mod generic;
+mod getnextval;
 pub mod grant;
 mod identifier_fn;
 mod ignored;
 mod key_options;
 mod lexical;
+mod like_any;
 mod limits;
 mod marked;
 mod merge;
 pub mod names;
 mod one_key;
+mod pivot;
 mod placeholder;
 mod print;
 mod query;
@@ -79,6 +83,7 @@ pub use functions::{
     unknown_function,
 };
 pub use generic::ObjectAlter;
+pub use getnextval::PER_ROW;
 pub use identifier_fn::{Given, Named, resolve_identifiers};
 pub use key_options::KeyOptions;
 pub use limits::{is_large, stack_size};
@@ -389,6 +394,21 @@ pub enum ParamScope {
     Warehouse(ObjName),
 }
 
+/// A `CREATE SCHEMA … CLONE` or a `CREATE DATABASE … CLONE`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContainerClone {
+    /// The new schema or database.
+    pub name: ObjName,
+    /// What to do if it exists.
+    pub mode: CreateMode,
+    /// `TRANSIENT`.
+    pub transient: bool,
+    /// Comment, which wins over the source's.
+    pub comment: Option<String>,
+    /// What is cloned.
+    pub source: ObjName,
+}
+
 /// A compiled statement.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Compiled {
@@ -417,6 +437,10 @@ pub enum Compiled {
         /// What to do if it exists.
         mode: CreateMode,
     },
+    /// `CREATE [OR REPLACE] [TRANSIENT] SCHEMA [IF NOT EXISTS] name CLONE source`
+    CloneSchema(ContainerClone),
+    /// `CREATE [OR REPLACE] [TRANSIENT] DATABASE [IF NOT EXISTS] name CLONE source`
+    CloneDatabase(ContainerClone),
     /// `CREATE [OR REPLACE] [TRANSIENT | TEMPORARY] TABLE [IF NOT EXISTS] name (cols)`
     CreateTable {
         /// Table name (one to three parts).
@@ -462,6 +486,19 @@ pub enum Compiled {
         /// Comment.
         comment: Option<String>,
         /// The table whose columns are copied.
+        source: ObjName,
+    },
+    /// `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] name CLONE source`
+    CreateTableClone {
+        /// Table name (one to three parts).
+        name: ObjName,
+        /// What to do if it exists.
+        mode: CreateMode,
+        /// Permanent, transient or temporary.
+        kind: TableKind,
+        /// Comment, which wins over the source's.
+        comment: Option<String>,
+        /// The table that is cloned.
         source: ObjName,
     },
     /// `DROP { DATABASE | SCHEMA | TABLE } [IF EXISTS] name`
@@ -574,6 +611,12 @@ pub enum Compiled {
         /// Skip silently if missing.
         if_exists: bool,
     },
+    /// `UNDROP SCHEMA [db.]name`
+    UndropSchema(ObjName),
+    /// `UNDROP DATABASE name`
+    UndropDatabase(ObjName),
+    /// `UNDROP TABLE name`
+    UndropTable(ObjName),
     /// `UNDROP <type> name`
     UndropObject {
         /// The object type.
@@ -722,6 +765,9 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     if let Some(generic) = generic::compile(sql) {
         return generic;
     }
+    if let Some(cloned) = clone::compile(sql) {
+        return cloned;
+    }
     // Staged locations in a query are no SQL tokens: names stand for them.
     let marked = stage::source::mark(sql)?;
     // The list of names in `CREATE TABLE t (a, b) AS ...` is read here.
@@ -733,6 +779,8 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     // As is the word `LINEAR` of a `CREATE TABLE ... CLUSTER BY`.
     let unlinear = ddl::without_cluster_linear(sql);
     let sql = unlinear.as_deref().unwrap_or(sql);
+    // Before the parser, which drops a `CLONE` without a name.
+    ddl::check_clone(sql)?;
     let (mut statements, keys) = match limits::parse_with_keys(sql) {
         Ok(parsed) => parsed,
         Err(e) => return merge::unparsed(sql, e),
@@ -752,6 +800,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     types::check_casts(&stmt)?;
     star::check(&stmt)?;
     check_functions(&stmt)?;
+    query::check_recursions(&stmt)?;
     match stmt {
         // Engine-free SELECT statements (constants, context functions, binds) first;
         // anything else is a query for the engine.
@@ -831,6 +880,7 @@ fn insert_statement(insert: sqlparser::ast::Insert, sql: &str) -> SfResult<Compi
 /// Snowflake doesn't compile.
 pub(crate) fn check_functions(tree: &impl sqlparser::ast::Visit) -> SfResult<()> {
     flatten::check(tree)?;
+    getnextval::check(tree)?;
     aggregates::check(tree)?;
     results::check(tree)
 }
@@ -1768,11 +1818,22 @@ mod tests {
         assert!(matches!(compiled("drop database d"), Compiled::Drop { .. }));
     }
 
+    /// `CLONE` is no clause where it is a table's name.
+    #[test]
+    fn clone_as_a_table_name_compiles() {
+        for sql in [
+            "create table d..clone (a int)",
+            "create table d..t like d..clone",
+            "create table t like clone",
+        ] {
+            assert!(compile(sql).is_ok(), "{sql}");
+        }
+    }
+
     #[test]
     fn unsupported_variants_say_so() {
         for sql in [
             "show databases history",
-            "create table t2 clone t",
             "grant database role d.r to role r",
         ] {
             assert_eq!(compile(sql).unwrap_err().code, "SNOWMOCK-0001", "{sql}");
@@ -2094,7 +2155,6 @@ mod tests {
     #[test]
     fn create_table_forms_snowmock_cannot_run_are_rejected() {
         for sql in [
-            "create table t clone u",
             "create table t (a int) like u",
             "create table t with tag (x = 'y') as select 1 as a",
             // Clauses that would be dropped without a word.

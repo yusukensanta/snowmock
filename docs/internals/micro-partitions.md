@@ -71,13 +71,13 @@ This holds for `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE`, `COPY`
 
 ## Differences
 
-- What a statement writes to a table that was dropped or replaced meanwhile is lost. On Snowflake it is in the dropped table, and `UNDROP` shows it; snowmock has no `UNDROP TABLE`.
+- What a statement writes to a table that was dropped or replaced meanwhile is lost. On Snowflake it is in the dropped table, and `UNDROP TABLE` shows it; here `UNDROP TABLE` brings the table back without it.
 - A statement fails with `SNOWMOCK-0001` and writes nothing when its table was renamed meanwhile to the name of a temporary table of the session.
 - An `INSERT OVERWRITE` that reads its table through a view can lose a row in a rare case: another session changes and renames the table and replaces the view by one that reads the new name, so that the statement starts again, and then a row is added while it runs the second time.
 - **While it waits**, a large statement keeps what it compiled, beside the three whose turn it is ([statement limits](statement-limits.md)). Under a stream of inserts a statement computes 16 times, and takes identity values each time.
 - **Who waits.** Snowflake's statement waits for the lock and then runs once. Here a `TRUNCATE`, a `ROLLBACK` or a replaced partition list of another kind can still make a statement start again, 16 times at most; then it fails with an internal error. The wait has no `LOCK_TIMEOUT`.
 - Pruning uses min, max and NULL count only, and its numbers are in the server log rather than a query profile (see [pruning](pruning.md)). Metadata-only `COUNT(*)`/MIN/MAX and `GET_QUERY_OPERATOR_STATS` come next.
-- Partition files of dropped or replaced tables stay in the store; there's no garbage collection or Time Travel retention yet.
+- Partition files of dropped or replaced tables stay in the store; there's no garbage collection or Time Travel retention yet. [A clone](catalog.md#create-table--clone) lists the files of its source, so a garbage collection has to look at every table's list.
 - Each INSERT, UPDATE, DELETE, MERGE and TRUNCATE is its own version, written immediately, also inside a transaction, which only remembers how to undo it ([transactions](transactions.md)).
 - `UPDATE` and `DELETE` write every row that stays into new partitions, also the rows they don't change. Snowflake replaces only the partitions that hold changed rows. The whole table is held in memory while it is written. Their other differences are in [merge](merge.md#differences).
 - Outside a transaction `COMMIT` and `ROLLBACK` succeed and do nothing. Inside one, a `ROLLBACK` brings back what an `UPDATE`, a `DELETE` or an `INSERT OVERWRITE` changed, but not what a `TRUNCATE` removed.

@@ -1,10 +1,11 @@
 """One dbt project through the commands a team runs: build, build again (the
-incremental paths), full refresh, a changed source row, and docs generate.
+incremental paths), full refresh, a changed source row, docs generate, and clone.
 The tests run in order and share the server."""
 
 import datetime
 import hashlib
 import json
+import shutil
 
 from conftest import day
 
@@ -119,3 +120,29 @@ def test_docs_generate_lists_tables_and_views(dbt):
     }
     assert columns["STG_ORDERS"] == ["AMOUNT", "CUSTOMER", "ID", "ORDERED_ON"]  # a view
     assert columns["TOTALS"] == ["CUSTOMER", "ORDERS", "TOTAL"]
+
+
+def test_clone_makes_the_models_of_another_target(dbt, cursor):
+    state = dbt.project / "state"
+    state.mkdir(exist_ok=True)
+    dbt("compile")
+    shutil.copy(dbt.project / "target" / "manifest.json", state / "manifest.json")
+    # Snapshots have one schema for every target, so there is nothing to clone.
+    arguments = ["clone", "--state", "state", "--target", "ci", "--exclude", "resource_type:snapshot"]
+    dbt(*arguments)
+
+    def counts(schema):
+        return {
+            model: rows(cursor, f"select count(*) from DBT.{schema}.{model}")
+            for model in ["RAW_ORDERS", "TOTALS", "CUSTOMERS", "STG_ORDERS", "EVENTS_APPEND"]
+        }
+
+    assert counts("CI") == counts("DEV")
+    # A table is cloned, so it changes alone.
+    cursor.execute("delete from DBT.CI.TOTALS")
+    assert rows(cursor, "select count(*) from DBT.DEV.TOTALS") == [(2,)]
+    # What exists is left alone, until a full refresh replaces it.
+    dbt(*arguments)
+    assert rows(cursor, "select count(*) from DBT.CI.TOTALS") == [(0,)]
+    dbt(*arguments, "--full-refresh")
+    assert rows(cursor, "select count(*) from DBT.CI.TOTALS") == [(2,)]
