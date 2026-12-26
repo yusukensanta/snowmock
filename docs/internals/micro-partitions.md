@@ -76,7 +76,7 @@ This holds for `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE`, `COPY`
   - `TIMESTAMP_TZ` columns with data;
   - multi-table INSERT;
   - views;
-  - `* RENAME …` over anything but one plain table, which the engine doesn't implement (#145);
+  - `* RENAME …` over anything but a plain table, a join with `USING` or `NATURAL` whose columns are known, or a wildcard that also has an `ILIKE` or `REPLACE` (#145);
   - Time Travel (`AT`, `BEFORE`), `CHANGES`, `SAMPLE`/`TABLESAMPLE` and `CONNECT BY`. Snowflake reads an old version, the changes or a part of the rows; for a table without history it fails with `000707` or `000709`, and without change tracking with `091930` (recorded 2026-12-24, #354). snowmock refuses all of them, whatever the table.
 - `FOR UPDATE` fails with `000002` as on Snowflake (recorded, #354).
 - The engine's planner reads only the fields of the parsed statement that it knows, so a clause in any other field would be dropped without an error. `ignored.rs` in `snowmock-sql` refuses each such clause, in a query at any depth, the source of an `INSERT` and the query of a `SET`. Its patterns name every field of the parser's `Query`, `Select`, `Join` and of the three table factors that the engine plans (a table, a subquery, a function), so a parser update that adds a field to one of them doesn't compile until someone decides about it. Other types aren't covered: the types of an alias's columns (`t AS x (a INT)`) are still dropped.
