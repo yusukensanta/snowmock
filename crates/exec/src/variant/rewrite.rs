@@ -26,6 +26,7 @@
 //! A statement that names no semi-structured column and calls none of the
 //! functions is not looked at.
 
+use crate::typing::TypeOf as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -55,7 +56,7 @@ use super::functions::{
 };
 use super::implicit::{self, As, comparison, read_variant, sides, with_binary};
 use super::object_agg::OBJECT_AGG;
-use super::{array_union, arrays, as_number, counting, extreme, gives_lists, path, url};
+use super::{array_union, arrays, as_number, counting, extreme, gives_lists, ip, path, url};
 use crate::ltz::{input_schema, map_named};
 use crate::timestamp_tz::is_timestamp_tz;
 use crate::{block_function, collecting, events, literal, mixed_bytes, sized};
@@ -83,6 +84,7 @@ fn ours(name: &str) -> bool {
         || arrays::is_ours(name)
         || as_number::is_ours(name)
         || name == url::NAME
+        || name == ip::NAME
         || gives_lists(name)
         || crate::regexp::gives_array(name)
         || matches!(name, compare::KEY | compare::COUNT_KEY)
@@ -119,7 +121,7 @@ fn takes_values(name: &str) -> bool {
 fn instants(args: &mut [Expr], schema: &DFSchema, zone: &str) -> Result<bool> {
     let mut changed = false;
     for arg in args {
-        if matches!(arg.get_type(schema)?, DataType::Timestamp(..)) {
+        if matches!(arg.type_of(schema)?, DataType::Timestamp(..)) {
             *arg = ltz_call(std::mem::take(arg), zone);
             changed = true;
         }
@@ -202,7 +204,7 @@ pub(super) fn kind(expr: &Expr, schema: &DFSchema) -> Result<Option<Kind>> {
         | Expr::ScalarSubquery(_)
         | Expr::Literal(ScalarValue::Struct(_), _)
         | Expr::AggregateFunction(_)
-        | Expr::WindowFunction(_) => Ok(Kind::of(&expr.get_type(schema)?)),
+        | Expr::WindowFunction(_) => Ok(Kind::of(&expr.type_of(schema)?)),
         _ => Ok(None),
     }
 }
@@ -390,7 +392,7 @@ fn in_subquery(e: &InSubquery, schema: &DFSchema, zone: &str) -> Result<Option<E
     };
     let (x, y) = (kind(&e.expr, schema)?, Kind::of(field.data_type()));
     if (x.is_some() && is_binary(field.data_type()))
-        || (y.is_some() && is_binary(&e.expr.get_type(schema)?))
+        || (y.is_some() && is_binary(&e.expr.type_of(schema)?))
     {
         return Err(mixed_bytes::unlike_query(
             &e.expr,
@@ -915,7 +917,7 @@ fn set_join(mut join: Join, schema: &DFSchema, zone: &str) -> Result<Transformed
     let mut wrapped = Vec::new();
     let mut changed = false;
     for (left, right) in &mut join.on {
-        let types = [left.get_type(schema)?, right.get_type(schema)?];
+        let types = [left.type_of(schema)?, right.type_of(schema)?];
         match mixed(&types) {
             Mixed::First(to) if is_variant(&types[1]) => {
                 *right = cast_to(std::mem::take(right), &to, None, zone)?;
@@ -1162,7 +1164,7 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
                     f.args
                         .iter()
                         .skip(results)
-                        .map(|a| a.get_type(schema))
+                        .map(|a| a.type_of(schema))
                         .collect::<Result<Vec<_>>>()?,
                     "a COALESCE, NVL or NVL2",
                 )?;
@@ -1187,13 +1189,13 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
                     .chain(case.else_expr.as_deref());
                 one_kind(
                     results
-                        .map(|r| r.get_type(schema))
+                        .map(|r| r.type_of(schema))
                         .collect::<Result<Vec<_>>>()?,
                     "a CASE, IFF or DECODE",
                 )?;
             }
             // A struct from elsewhere that only looks like one.
-            Expr::Cast(_) | Expr::TryCast(_) if Kind::of(&e.get_type(schema)?).is_some() => {
+            Expr::Cast(_) | Expr::TryCast(_) if Kind::of(&e.type_of(schema)?).is_some() => {
                 return Err(refused("a cast to a struct that looks like a VARIANT"));
             }
             Expr::ScalarFunction(_) | Expr::Literal(ScalarValue::Struct(_), _)
@@ -1361,7 +1363,7 @@ fn no_numbers(node: &LogicalPlan, retyped: &Retyped) -> Result<()> {
             Expr::Cast(c)
                 if c.field.data_type().is_numeric()
                     && c.expr.exists(|e| Ok(is_retyped(e)))?
-                    && c.expr.get_type(&schema).as_ref().map_or(true, is_variant) =>
+                    && c.expr.type_of(&schema).as_ref().map_or(true, is_variant) =>
             {
                 Err(number_first())
             }

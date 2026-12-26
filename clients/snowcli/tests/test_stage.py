@@ -41,3 +41,15 @@ def test_a_csv_file_is_loaded(snow):
     (loaded,) = snow.sql(f"copy into {table} from {stage} file_format = (type = csv skip_header = 1)")
     assert (loaded["status"], loaded["rows_loaded"]) == ("LOADED", 2)
     assert snow.sql(f"select * from {table} order by i") == [{"I": 1, "S": "a"}, {"I": 2, "S": "b"}]
+
+
+def test_a_staged_script_is_executed(snow):
+    stage = f"{snow.db}.s.scripts"
+    snow("stage", "create", stage)
+    (snow.work / "setup.sql").write_text(
+        f"create table {snow.db}.s.t (i int);\n-- two rows\ninsert into {snow.db}.s.t values (1), (2);\n"
+    )
+    snow("stage", "copy", "setup.sql", f"@{stage}")
+    (done,) = snow.json("stage", "execute", f"@{stage}/setup.sql")
+    assert done["Status"] == "SUCCESS"
+    assert snow.sql(f"select sum(i) n from {snow.db}.s.t") == [{"N": 3}]

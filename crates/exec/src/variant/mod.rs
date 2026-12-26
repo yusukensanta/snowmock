@@ -27,6 +27,7 @@ mod extreme;
 mod flatten;
 mod functions;
 pub(crate) mod implicit;
+mod ip;
 pub mod json;
 #[cfg(test)]
 mod json_recorded;
@@ -39,6 +40,7 @@ mod split_to_table;
 pub(crate) mod typed;
 mod url;
 
+use crate::typing::TypeOf as _;
 pub(crate) use arrays::invalid_types;
 pub(crate) use functions::{SCALAR, convert, values, values_of_scale};
 pub(crate) use implicit::VARIANT_TEXT;
@@ -51,7 +53,7 @@ use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::AggregateUDF;
 use datafusion::logical_expr::planner::ExprPlanner;
-use datafusion::logical_expr::{Expr, ExprSchemable, ScalarUDF};
+use datafusion::logical_expr::{Expr, ScalarUDF};
 use datafusion::prelude::{DataFrame, SessionContext};
 use snowmock_core::{SfError, SfResult, SfType};
 
@@ -103,7 +105,7 @@ pub(crate) fn register(ctx: &SessionContext) {
         .chain(as_number::functions())
         .chain(split_to_table::functions())
         .chain(compare::functions())
-        .chain([flatten::function(), url::function()])
+        .chain([flatten::function(), url::function(), ip::function()])
         .chain(implicit::markers())
         .chain([implicit::ordered_function()]);
     for f in [
@@ -290,7 +292,7 @@ pub(crate) fn text_of(value: Expr) -> Expr {
 /// `001044` for an `ARRAY_UNION_AGG` of `args` if they aren't arrays.
 pub(crate) fn check_array_union(args: &[Expr], schema: &DFSchema) -> Result<(), DataFusionError> {
     for arg in args {
-        let ty = arg.get_type(schema)?;
+        let ty = arg.type_of(schema)?;
         if !ty.is_null() && !matches!(Kind::of(&ty), Some(Kind::Array | Kind::Variant)) {
             let name = "ARRAY_UNION_AGG";
             return Err(crate::mixed_bytes::no_such_arguments(name, args, schema)?);
@@ -375,7 +377,9 @@ pub(crate) fn read_as(
     ty: SfType,
     storing: &Storing,
 ) -> SfResult<ArrayRef> {
-    let Some(target) = rewrite::target(to) else {
+    // The column reads the text's offset.
+    let zoned = crate::timestamp_tz::is_timestamp_tz(to).then_some("TIMESTAMP_TZ");
+    let Some(target) = zoned.or_else(|| rewrite::target(to)) else {
         return Err(SfError::not_supported(format!(
             "writing a VARIANT to a {ty} column without a cast"
         )));

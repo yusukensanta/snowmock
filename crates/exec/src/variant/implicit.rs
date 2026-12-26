@@ -24,6 +24,7 @@
 //! puts the cast in its place. [`second_text`] does the same for `NOT`, `TRIM`
 //! and `POSITION`, which the engine doesn't plan as functions either.
 
+use crate::typing::TypeOf as _;
 use arrow::array::AsArray;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -37,8 +38,8 @@ use datafusion::logical_expr::planner::{
     ExprPlanner, PlannerResult, RawAggregateExpr, RawBinaryExpr, RawScalarExpr, RawWindowExpr,
 };
 use datafusion::logical_expr::{
-    BinaryExpr, Cast, ColumnarValue, Expr, ExprSchemable, Operator, ReturnFieldArgs,
-    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    BinaryExpr, Cast, ColumnarValue, Expr, Operator, ReturnFieldArgs, ScalarFunctionArgs,
+    ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion::prelude::lit;
 use datafusion::sql::sqlparser::ast::BinaryOperator;
@@ -53,7 +54,7 @@ use crate::timestamp_tz::{self, is_timestamp_tz};
 
 /// Whether a `BINARY` and a semi-structured value are both among `args`.
 pub(super) fn with_binary(args: &[Expr], schema: &DFSchema) -> bool {
-    let binary = |e: &Expr| e.get_type(schema).is_ok_and(|t| is_binary(&t));
+    let binary = |e: &Expr| e.type_of(schema).is_ok_and(|t| is_binary(&t));
     args.iter().any(binary) && args.iter().any(|e| semi(e, schema).is_some())
 }
 
@@ -149,6 +150,7 @@ const TEXT: &[(&str, &[usize])] = &[
     ("endswith", &[]),
     ("initcap", &[]),
     ("jarowinkler_similarity", &[]),
+    ("parse_ip", &[2]),
     ("parse_url", &[1]),
     ("rtrimmed_length", &[]),
     ("unicode", &[]),
@@ -365,7 +367,7 @@ pub(super) fn sides(left: &Expr, right: &Expr, schema: &DFSchema) -> Result<Opti
         (Some(_), None) => (left, right, false),
         (None, Some(_)) => (right, left, true),
     };
-    let to = other.get_type(schema)?;
+    let to = other.type_of(schema)?;
     if to == DataType::Null {
         return Ok(keys());
     }
@@ -425,7 +427,7 @@ pub(super) fn read_variant(value: &mut Expr, how: As, schema: &DFSchema) -> bool
 /// Makes the operands of `+` and the like numbers where one is a `VARIANT`.
 fn arithmetic(left: &mut Expr, right: &mut Expr, schema: &DFSchema) {
     // Beside a date or time it stays one, for `001044` (#540).
-    let temporal = |e: &Expr| e.get_type(schema).is_ok_and(|t| is_temporal(&t));
+    let temporal = |e: &Expr| e.type_of(schema).is_ok_and(|t| is_temporal(&t));
     if temporal(left) || temporal(right) {
         return;
     }
@@ -433,7 +435,7 @@ fn arithmetic(left: &mut Expr, right: &mut Expr, schema: &DFSchema) {
     let of_right = read_variant(right, As::Float, schema);
     for (side, other) in [(left, of_right), (right, of_left)] {
         let number = |t: DataType| t.is_numeric() || t.is_null() || is_text(&t);
-        if other && side.get_type(schema).is_ok_and(number) {
+        if other && side.type_of(schema).is_ok_and(number) {
             let inner = std::mem::replace(side, lit(ScalarValue::Null));
             *side = cast(inner, DataType::Float64);
         }
@@ -443,7 +445,7 @@ fn arithmetic(left: &mut Expr, right: &mut Expr, schema: &DFSchema) {
 /// The place and type of the first of `results` that isn't an untyped NULL.
 fn first_typed(results: &[&mut Expr], schema: &DFSchema) -> Result<Option<(usize, DataType)>> {
     for (i, result) in results.iter().enumerate() {
-        let ty = result.get_type(schema)?;
+        let ty = result.type_of(schema)?;
         if !ty.is_null() {
             return Ok(Some((i, ty)));
         }
@@ -522,7 +524,7 @@ fn extremes(args: &mut [Expr], schema: &DFSchema) -> Result<()> {
     // by then, if one of them is.
     let mut text = None;
     for (i, result) in results.iter().enumerate() {
-        if is_text(&result.get_type(schema)?) {
+        if is_text(&result.type_of(schema)?) {
             text = Some(i);
             break;
         }
@@ -534,7 +536,7 @@ fn extremes(args: &mut [Expr], schema: &DFSchema) -> Result<()> {
         && variant < text
     {
         for result in &mut results[..text] {
-            let ty = result.get_type(schema)?;
+            let ty = result.type_of(schema)?;
             if !ty.is_null() && json_type(&ty) && Kind::of(&ty) != Some(Kind::Variant) {
                 let inner = std::mem::replace(*result, lit(ScalarValue::Null));
                 **result = to_variant_call(inner);
@@ -553,7 +555,7 @@ fn one_type(results: &mut [&mut Expr], schema: &DFSchema) -> Result<()> {
     }
     let types = results
         .iter()
-        .map(|e| e.get_type(schema))
+        .map(|e| e.type_of(schema))
         .collect::<Result<Vec<_>>>()?;
     // A `VARIANT` and a `BINARY` are not mixed; the first of them decides.
     let first = types
@@ -593,7 +595,7 @@ fn one_type(results: &mut [&mut Expr], schema: &DFSchema) -> Result<()> {
 fn of_one_kind(args: &[Expr], schema: &DFSchema) -> Result<bool> {
     let mut typed = Vec::new();
     for arg in args {
-        let ty = arg.get_type(schema)?;
+        let ty = arg.type_of(schema)?;
         if !ty.is_null() {
             typed.push((arg, Kind::of(&ty)));
         }
@@ -731,7 +733,7 @@ impl ExprPlanner for Planner {
                 return Ok(PlannerResult::Original(expr));
             }
             B::StringConcat => {
-                let binary = |e: &Expr| e.get_type(schema).is_ok_and(|t| is_binary(&t));
+                let binary = |e: &Expr| e.type_of(schema).is_ok_and(|t| is_binary(&t));
                 let (left, right) = (&expr.left, &expr.right);
                 if (binary(left) && semi(right, schema).is_some())
                     || (binary(right) && semi(left, schema).is_some())

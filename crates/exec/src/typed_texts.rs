@@ -6,24 +6,25 @@
 //! - a string of a tuple in `(a, b) IN ((…), …)`;
 //! - the default of `LAG` and `LEAD`.
 
+use crate::typing::TypeOf as _;
 use arrow::datatypes::DataType;
 use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::error::Result;
 use datafusion::logical_expr::expr::Cast;
-use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan};
+use datafusion::logical_expr::{Expr, LogicalPlan};
 
 use crate::ltz::{input_schema, map_named};
 
 /// Casts `text` to the type of `beside`, if it is a string and that a date or
 /// time. Whether it did.
 fn typed(text: &mut Expr, beside: &Expr, schema: &DFSchema) -> Result<bool> {
-    let to = beside.get_type(schema)?;
+    let to = beside.type_of(schema)?;
     let temporal = matches!(
         to,
         DataType::Date32 | DataType::Time64(_) | DataType::Timestamp(..)
     );
-    if !temporal || !text.get_type(schema)?.is_string() {
+    if !temporal || !text.type_of(schema)?.is_string() {
         return Ok(false);
     }
     *text = Expr::Cast(Cast::new(Box::new(std::mem::take(text)), to));
@@ -46,11 +47,11 @@ fn expr(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
                 for (place, value) in values.iter().enumerate() {
                     // Another row's value of another type decides the type that
                     // the engine compares in, which the string keeps.
-                    let kind = value.get_type(schema)?;
+                    let kind = value.type_of(schema)?;
                     let mut mixed = false;
                     for item in &mut list.list {
                         if let Some(other) = tuple(item).and_then(|t| t.get(place)) {
-                            let other = other.get_type(schema)?;
+                            let other = other.type_of(schema)?;
                             mixed |= !other.is_string() && !other.is_null() && other != kind;
                         }
                     }

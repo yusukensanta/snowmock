@@ -1026,7 +1026,7 @@
 - { id: 'fn.octet_length', kind: function, name: 'OCTET_LENGTH', docs: 'https://docs.snowflake.com/en/sql-reference/functions/octet_length', level: L0, measured: same, crate: null }
 - { id: 'fn.online_feature_table_refresh_history', kind: function, name: 'ONLINE_FEATURE_TABLE_REFRESH_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/online-feature-table-refresh-history', level: L0, crate: null }
 - { id: 'fn.parse_document_snowflake_cortex', kind: function, name: 'PARSE_DOCUMENT (SNOWFLAKE.CORTEX)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/parse_document-snowflake-cortex', level: L0, crate: null }
-- { id: 'fn.parse_ip', kind: function, name: 'PARSE_IP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/parse_ip', level: L0, crate: null }
+- { id: 'fn.parse_ip', kind: function, name: 'PARSE_IP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/parse_ip', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.parse_json', kind: function, name: 'PARSE_JSON', docs: 'https://docs.snowflake.com/en/sql-reference/functions/parse_json', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.parse_url', kind: function, name: 'PARSE_URL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/parse_url', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.parse_xml', kind: function, name: 'PARSE_XML', docs: 'https://docs.snowflake.com/en/sql-reference/functions/parse_xml', level: L0, crate: null }
@@ -1242,7 +1242,7 @@
 - { id: 'fn.system_block_internal_stages_public_access_with_exception', kind: function, name: 'SYSTEM$BLOCK_INTERNAL_STAGES_PUBLIC_ACCESS_WITH_EXCEPTION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_block_internal_stages_public_access_with_exception', level: L0, crate: null }
 - { id: 'fn.system_block_snowflake_managed_storage_volume_public_access', kind: function, name: 'SYSTEM$BLOCK_SNOWFLAKE_MANAGED_STORAGE_VOLUME_PUBLIC_ACCESS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_block_snowflake_managed_storage_volume_public_access', level: L0, crate: null }
 - { id: 'fn.system_block_snowflake_managed_storage_volume_public_access_with_exception', kind: function, name: 'SYSTEM$BLOCK_SNOWFLAKE_MANAGED_STORAGE_VOLUME_PUBLIC_ACCESS_WITH_EXCEPTION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_block_snowflake_managed_storage_volume_public_access_with_exception', level: L0, crate: null }
-- { id: 'fn.system_cancel_all_queries', kind: function, name: 'SYSTEM$CANCEL_ALL_QUERIES', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_cancel_all_queries', level: L0, crate: null }
+- { id: 'fn.system_cancel_all_queries', kind: function, name: 'SYSTEM$CANCEL_ALL_QUERIES', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_cancel_all_queries', level: L1, crate: snowmock-service, internals_note: docs/internals/sessions.md }
 - { id: 'fn.system_cancel_query', kind: function, name: 'SYSTEM$CANCEL_QUERY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_cancel_query', level: L0, crate: null }
 - { id: 'fn.system_cancel_task_graph', kind: function, name: 'SYSTEM$CANCEL_TASK_GRAPH', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_cancel_task_graph', level: L0, crate: null }
 - { id: 'fn.system_cast_multi_party_approval_vote', kind: function, name: 'SYSTEM$CAST_MULTI_PARTY_APPROVAL_VOTE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_cast_multi_party_approval_vote', level: L0, crate: null }
@@ -2130,7 +2130,7 @@
 - { id: 'sql.execute_dcm', kind: command, name: 'EXECUTE DCM', docs: 'https://docs.snowflake.com/en/sql-reference/sql/execute-dcm', level: L0, crate: null }
 - { id: 'sql.execute_dcm_project', kind: command, name: 'EXECUTE DCM PROJECT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/execute-dcm-project', level: L0, crate: null }
 - { id: 'sql.execute_immediate', kind: command, name: 'EXECUTE IMMEDIATE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/execute-immediate', level: L2, crate: snowmock-service, internals_note: docs/internals/scripting.md }
-- { id: 'sql.execute_immediate_from', kind: command, name: 'EXECUTE IMMEDIATE FROM', docs: 'https://docs.snowflake.com/en/sql-reference/sql/execute-immediate-from', level: L0, crate: null }
+- { id: 'sql.execute_immediate_from', kind: command, name: 'EXECUTE IMMEDIATE FROM', docs: 'https://docs.snowflake.com/en/sql-reference/sql/execute-immediate-from', level: L2, crate: snowmock-service, internals_note: docs/internals/scripting.md }
 - { id: 'sql.execute_inference_job_service', kind: command, name: 'EXECUTE INFERENCE JOB SERVICE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/execute-inference-job-service', level: L0, crate: null }
 - { id: 'sql.execute_job_service', kind: command, name: 'EXECUTE JOB SERVICE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/execute-job-service', level: L0, crate: null }
 - { id: 'sql.execute_notebook', kind: command, name: 'EXECUTE NOTEBOOK', docs: 'https://docs.snowflake.com/en/sql-reference/sql/execute-notebook', level: L0, crate: null }

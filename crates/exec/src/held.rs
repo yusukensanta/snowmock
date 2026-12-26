@@ -22,7 +22,7 @@ use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_storage::held::Held;
 
 use crate::variant::{Kind, json};
-use crate::{ColumnSpec, Engine, TableInput, column_type, table_schema, timestamp_tz};
+use crate::{ColumnSpec, Engine, TableInput, arrow_type, table_schema, timestamp_tz};
 
 /// The values of one column of a held table.
 #[derive(Debug)]
@@ -81,7 +81,7 @@ pub(crate) fn array<'a>(
             .collect::<SfResult<StringArray>>()?;
         return Ok(kind.column(texts));
     }
-    Ok(match column_type(column.ty)? {
+    Ok(match arrow_type(column.ty)? {
         DataType::Utf8 => Arc::new(each::<_, StringArray>(column, values, |v| match v {
             Value::Text(t) => Some(t.as_str()),
             _ => None,

@@ -59,6 +59,8 @@ References: [Tabular SQL UDFs](https://docs.snowflake.com/en/developer-guide/udf
 
 ## Differences
 
+- `CREATE TEMPORARY FUNCTION | PROCEDURE … LANGUAGE PYTHON`, which Snowpark's `udf.register` and `sproc.register` send, is `SNOWMOCK-0001`: it could only be called, which snowmock can't do. Permanent ones are stored as before.
+
 - **Only SQL.** A call of a function in Python, Java, JavaScript or Scala is `SNOWMOCK-0001`. They can be created.
 - **No privileges.** Nothing is checked in snowmock ([grants](grants.md)), so a call needs no `USAGE`. What Snowflake answers without it isn't recorded.
 - **Several arguments and several overloads.** Where one overload takes one argument better and another overload another argument, Snowflake adds up costs that aren't known. Such a call is `SNOWMOCK-0001`; a cast of the arguments helps.

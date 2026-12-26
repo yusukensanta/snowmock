@@ -32,6 +32,7 @@
 //! value that isn't a date, time or timestamp fails with `002016`, and an
 //! untyped `NULL` value gives a `NULL` `VARCHAR`.
 
+use crate::typing::TypeOf as _;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -48,8 +49,8 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, TypeSignature, Volatility, lit,
+    ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    TypeSignature, Volatility, lit,
 };
 use snowmock_core::SfError;
 
@@ -369,7 +370,7 @@ impl ExprPlanner for Planner {
             _ => return Ok(PlannerResult::Original(expr)),
         };
         let date_trunc = function == "DATE_TRUNC";
-        let kind = value.get_type(schema).ok().as_ref().and_then(Kind::of);
+        let kind = value.type_of(schema).ok().as_ref().and_then(Kind::of);
         // `TRUNC` of anything else is the numeric function.
         if kind.is_none() && !date_trunc {
             return Ok(PlannerResult::Original(expr));
@@ -390,7 +391,7 @@ impl ExprPlanner for Planner {
             }
             other => {
                 // A part in the second place is a column that isn't there.
-                value.get_type(schema)?;
+                value.type_of(schema)?;
                 return Err(compile_error(
                     "002150",
                     &format!(
@@ -399,7 +400,7 @@ impl ExprPlanner for Planner {
                 ));
             }
         };
-        if value.get_type(schema)? == DataType::Null {
+        if value.type_of(schema)? == DataType::Null {
             return null();
         }
         let Some(part) = Part::parse(name) else {

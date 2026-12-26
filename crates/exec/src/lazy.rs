@@ -21,6 +21,7 @@
 //! holds the planned arguments and evaluates each only for the rows that need it
 //! ([`Lazy`]).
 
+use crate::typing::TypeOf as _;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -296,7 +297,7 @@ pub(crate) fn hide_conditions(case: Case, schema: &DFSchema) -> Result<Case> {
         // This, `DECODE`'s condition, is never NULL, which the engine sees at once.
         let distinct = matches!(when, Expr::BinaryExpr(b)
             if matches!(b.op, Operator::IsNotDistinctFrom | Operator::IsDistinctFrom));
-        Ok(!distinct && is_nested(when) && when.get_type(schema)? == DataType::Boolean)
+        Ok(!distinct && is_nested(when) && when.type_of(schema)? == DataType::Boolean)
     };
     if case.expr.is_some() {
         return Ok(case);

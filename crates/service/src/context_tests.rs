@@ -233,3 +233,17 @@ fn what_is_not_supported_fails() {
         assert!(row(&s, sql).is_err(), "{sql}");
     }
 }
+
+/// `Session.close()` of Snowpark asks for this first.
+#[test]
+fn cancelling_the_queries_of_the_own_session_finds_none() {
+    let s = session();
+    let id = row(&s, "select current_session()").unwrap();
+    check(
+        &s,
+        &format!("select system$cancel_all_queries({id})"),
+        "0 cancelled.",
+    );
+    let other = row(&s, "select system$cancel_all_queries(0)").unwrap_err();
+    assert_eq!(other.code, "SNOWMOCK-0001", "{other}");
+}

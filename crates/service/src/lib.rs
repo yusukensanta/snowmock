@@ -64,7 +64,7 @@ mod views;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use snowmock_catalog::parameters::{self, Literal, LiteralKind};
 use snowmock_catalog::{MemoryStore, MetadataStore};
@@ -154,8 +154,12 @@ struct Session {
     variables: variables::Variables,
     /// The ids of its statements, for `LAST_QUERY_ID`.
     queries: Vec<uuid::Uuid>,
+    /// How they ended, shared with [`OpenSession`].
+    statuses: Statuses,
     /// How many blocks and procedures run inside each other.
     blocks: usize,
+    /// Whether the statements of a script file run.
+    running_file: bool,
     /// Whether one of them is a procedure with the rights of its owner.
     owners_rights: bool,
     /// The session's transaction, open or not.
@@ -167,9 +171,25 @@ struct Session {
     temporary: temporary::Temporary,
 }
 
+/// The statements of a session that ended, with the error of one that failed.
+type Statuses = Arc<Mutex<HashMap<uuid::Uuid, Option<SfError>>>>;
+
+/// How a statement ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryStatus {
+    /// It ran.
+    Succeeded,
+    /// It failed, with this error.
+    Failed(SfError),
+}
+
 /// A session and what is known of it without waiting for its statement.
 #[derive(Debug)]
 struct OpenSession {
+    /// Its user, who may ask how the statements of another session ended.
+    user: String,
+    /// How its statements ended, to be read while one runs.
+    statuses: Statuses,
     /// When the client was last heard of. Not with the session, which a running statement
     /// locks: a heartbeat must not wait for that.
     last_seen: Mutex<Timestamp>,
@@ -799,6 +819,8 @@ impl Service {
             overridden: BTreeMap::new(),
             variables: variables::Variables::new(),
             queries: Vec::new(),
+            statuses: Statuses::default(),
+            running_file: false,
             blocks: 0,
             owners_rights: false,
             txn: txn::Transaction::default(),
@@ -821,6 +843,8 @@ impl Service {
             .insert(
                 outcome.session_token.clone(),
                 Arc::new(OpenSession {
+                    user: session.user.clone(),
+                    statuses: Arc::clone(&session.statuses),
                     last_seen: Mutex::new(self.clock.now()),
                     session: Mutex::new(session),
                 }),
@@ -842,6 +866,37 @@ impl Service {
             .lock()
             .map_err(|_| SfError::internal("session poisoned"))? = self.clock.now();
         Ok(session)
+    }
+
+    /// How the statement `id` ended, for a client that asks after sending it
+    /// asynchronously. `None` when it isn't known: no statement of this user
+    /// had the id, or it still runs.
+    ///
+    /// # Errors
+    /// `390111` when the token belongs to no open session.
+    pub fn query_status(&self, token: &str, id: &str) -> SfResult<Option<QueryStatus>> {
+        let open = self.session(token)?;
+        let Ok(id) = uuid::Uuid::parse_str(id) else {
+            return Ok(None);
+        };
+        // No session is locked: a status is asked for while statements run.
+        let sessions = self
+            .sessions
+            .read()
+            .map_err(|_| SfError::internal("session store poisoned"))?;
+        let of_user = sessions.values().filter(|s| s.user == open.user);
+        for session in of_user {
+            let statuses = session.statuses.lock();
+            let statuses = statuses.unwrap_or_else(PoisonError::into_inner);
+            if let Some(failed) = statuses.get(&id) {
+                return Ok(Some(match failed {
+                    Some(error) => QueryStatus::Failed(error.clone()),
+                    None => QueryStatus::Succeeded,
+                }));
+            }
+        }
+        // That of a session which is closed, while its result is kept.
+        Ok(self.results.status(id, &open.user, self.clock.now()))
     }
 
     /// Keeps a session alive. Doesn't wait for a statement that runs in it.
@@ -1016,6 +1071,12 @@ impl Service {
         let text = immediate::text(sql, binds, &session.variables)
             .map_err(|error| self.failed_early(session, error, mode))?;
         let sql = text.as_deref().unwrap_or(sql);
+        if let Some(snowmock_sql::StatementText::File(location)) =
+            snowmock_sql::execute_immediate(sql)
+                .map_err(|error| self.failed_early(session, error, mode))?
+        {
+            return self.run_file(session, &location, mode);
+        }
         if snowmock_sql::script::is_block(sql) {
             return self.block(session, sql, mode);
         }
@@ -1361,6 +1422,22 @@ fn const_item(
         ConstExpr::RoleInSession(name) => {
             let held = context::role_in_session(&s.context, catalog, &name)?;
             return Ok((Value::Boolean(held), SfType::Boolean, false));
+        }
+        // The statements of a session run one at a time, so while this one
+        // runs, none of the caller's is there to cancel. Those of another
+        // session can't be cancelled here.
+        ConstExpr::CancelAllQueries(id) => {
+            if id != s.id {
+                return Err(SfError::not_supported(
+                    "SYSTEM$CANCEL_ALL_QUERIES of another session",
+                ));
+            }
+            let text = match mode {
+                Mode::Execute => Value::Text("0 cancelled.".into()),
+                Mode::Describe => Value::Null,
+            };
+            let length = 134_217_728;
+            return Ok((text, SfType::Varchar { length }, true));
         }
         ConstExpr::Context(f) if context::has_long_type(f) => {
             let value = context::of_session(s, catalog, f)?;

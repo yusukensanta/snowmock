@@ -76,8 +76,10 @@ pub(crate) fn delete(delete: Delete, sql: &str) -> SfResult<Compiled> {
     if !order_by.is_empty() || limit.is_some() {
         return Err(Tokens::of(sql).order_or_limit());
     }
+    if returning.is_some() {
+        return Err(Tokens::of(sql).clause(&["RETURNING"]));
+    }
     if !tables.is_empty()
-        || returning.is_some()
         || output.is_some()
         || on_cluster.is_some()
         || settings.is_some()
@@ -147,8 +149,10 @@ pub(crate) fn update(update: Update, sql: &str) -> SfResult<Compiled> {
     if !order_by.is_empty() || limit.is_some() {
         return Err(Tokens::of(sql).order_or_limit());
     }
-    if returning.is_some()
-        || output.is_some()
+    if returning.is_some() {
+        return Err(Tokens::of(sql).clause(&["RETURNING"]));
+    }
+    if output.is_some()
         || or.is_some()
         || on_cluster.is_some()
         || settings.is_some()

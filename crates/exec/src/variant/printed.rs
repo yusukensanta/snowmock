@@ -8,6 +8,7 @@
 //! session's format before the function sees it. With the default formats
 //! nothing is replaced, and [`Json`] prints the value itself.
 
+use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
 use arrow::array::timezone::Tz;
@@ -17,8 +18,8 @@ use datafusion::common::DFSchema;
 use datafusion::error::Result;
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    Volatility,
 };
 use snowmock_core::SfResult;
 
@@ -106,7 +107,7 @@ pub(crate) fn print_arguments(
         let Some(arg) = call.args.get_mut(place) else {
             continue;
         };
-        if Kind::of(&arg.get_type(schema)?).is_some() {
+        if Kind::of(&arg.type_of(schema)?).is_some() {
             let printed = ScalarUDF::from(Printed {
                 formats: formats.clone(),
                 time_zone: time_zone.to_string(),

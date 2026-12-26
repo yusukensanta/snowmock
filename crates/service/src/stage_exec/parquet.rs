@@ -51,7 +51,13 @@ impl ParquetOptions {
     /// How columns are read that go to their targets as text:
     /// `BINARY_AS_TEXT` and `USE_LOGICAL_TYPE`.
     fn of_texts(self) -> (bool, bool) {
-        (self.binary_as_text, self.logical_types == Some(true))
+        (self.binary_as_text, self.logical())
+    }
+
+    /// Whether the newer logical types count: the vectorized scanner knows
+    /// them unless `USE_LOGICAL_TYPE` says otherwise.
+    pub(super) fn logical(self) -> bool {
+        self.logical_types.unwrap_or(self.vectorized)
     }
 
     /// How single columns are read as values. The vectorized scanner has
@@ -83,9 +89,6 @@ pub(super) fn copy_rows(
         Plan::Positional => false,
     };
     let texts = (0..columns.len()).filter(|i| text(*i)).count();
-    if texts > 0 && options.logical_types == Some(false) {
-        return Err(SfError::not_supported("USE_LOGICAL_TYPE = FALSE"));
-    }
     if texts == columns.len() {
         return parquet_rows(
             origin.0,
