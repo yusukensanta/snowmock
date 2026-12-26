@@ -9,7 +9,7 @@
 use std::cell::{Cell, RefCell};
 
 use snowmock_catalog::constraint::{self, Constraint, ConstraintKind, Renamed};
-use snowmock_catalog::object_types::{ObjectType, Scope};
+use snowmock_catalog::object_types::{self, ObjectType, Scope};
 use snowmock_catalog::parameters::{self, ParamLevel};
 use snowmock_catalog::show::{self, Current, ShowColumn, ShowFilter, ShowResult};
 use snowmock_catalog::{
@@ -173,6 +173,7 @@ fn of_a_view(change: &TableChange) -> Option<SfError> {
         )),
         TableChange::RenameConstraint { old, .. } => Some(constraint::no_constraint(old)),
         TableChange::RenameTo(_)
+        | TableChange::ViewColumnComments(_)
         | TableChange::ClusterBy(_)
         | TableChange::DropClusteringKey
         | TableChange::Recluster { .. }
@@ -312,6 +313,19 @@ fn check_retention(kind: TableKind, days: u64) -> SfResult<()> {
         ));
     }
     Ok(())
+}
+
+/// Drops the constraint `name`, or the primary key without one.
+fn drop_constraint(table: &mut Table, name: Option<&str>) -> SfResult<()> {
+    let found = constraint::remove(table, |c| match name {
+        Some(name) => c.name == name,
+        None => c.kind == ConstraintKind::PrimaryKey,
+    });
+    if found {
+        Ok(())
+    } else {
+        Err(constraint::no_constraint(name.unwrap_or("primary key")))
+    }
 }
 
 /// Sets the comments of columns. `if_exists` passes over a column that isn't there in
@@ -1124,6 +1138,7 @@ impl CatalogExec<'_> {
     ) -> SfResult<Output> {
         let is_view = key.kind == "VIEW";
         if is_view && let (Some(d), Some(s)) = (&key.database, &key.schema) {
+            self.require_database(d)?;
             self.require_schema(d, s)?;
             if matches!(action, ObjectAlter::Set(_) | ObjectAlter::Unset(_))
                 && self.store.table(d, s, &key.name)?.is_some()
@@ -1178,6 +1193,13 @@ impl CatalogExec<'_> {
                 } else {
                     let resolved = self.object_key(ty, &new, key.signature.clone(), "ALTER")?;
                     object.key = resolved;
+                }
+                // A view can't take the name of a table.
+                if key.kind == "VIEW"
+                    && let (Some(d), Some(s)) = (&object.key.database, &object.key.schema)
+                    && self.has_table_of(TableKind::Permanent, (d, s, &object.key.name))?
+                {
+                    return Err(already_exists(&object.key.qualified()));
                 }
                 // Its own name is taken too, as recorded on Snowflake.
                 if object.key == key {
@@ -1249,6 +1271,87 @@ impl CatalogExec<'_> {
                 self.context.role = new.name;
             }
         }
+        Ok(Output::status(SUCCESS))
+    }
+
+    /// What an `ALTER TABLE` does to a view as Snowflake does it; `None` for
+    /// anything else. The caller must not hold [`sequence::hold`].
+    fn alter_view_as_table(
+        &mut self,
+        name: &ObjName,
+        [database, schema, table]: [&str; 3],
+        if_exists: bool,
+        changes: &[TableChange],
+    ) -> SfResult<Option<Output>> {
+        // `ALTER VIEW` means the view also where a temporary table hides it.
+        let says_view = matches!(changes, [TableChange::ViewColumnComments(_)])
+            && crate::views::object(self.store, &[database, schema, table].map(str::to_string))?
+                .is_some();
+        if !says_view && self.store.table(database, schema, table)?.is_some() {
+            return Ok(None);
+        }
+        match changes {
+            [TableChange::ViewColumnComments(comments)] => {
+                let full = [database, schema, table].map(str::to_string);
+                self.comment_view_columns(full, if_exists, comments)
+                    .map(Some)
+            }
+            [TableChange::RenameTo(new)] if self.is_view(name, "ALTER TABLE")? => {
+                let (view, _) = object_types::by_name(&["VIEW"])
+                    .ok_or_else(|| SfError::internal("no type VIEW"))?;
+                let action = ObjectAlter::RenameTo(new.clone());
+                self.alter_object(view, name, String::new(), if_exists, action)
+                    .map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// `ALTER VIEW <v> ALTER COLUMN <c> COMMENT`, on the columns the view was
+    /// created with.
+    fn comment_view_columns(
+        &self,
+        [database, schema, name]: [String; 3],
+        if_exists: bool,
+        comments: &[ColumnComment],
+    ) -> SfResult<Output> {
+        self.require_database(&database)?;
+        self.require_schema(&database, &schema)?;
+        let key = ObjectKey {
+            kind: "VIEW".to_string(),
+            database: Some(database),
+            schema: Some(schema),
+            name,
+            signature: String::new(),
+        };
+        // One made before the columns were kept gets them now.
+        self.keep_view_columns(&key)?;
+        let _alone = sequence::hold();
+        let Some(mut view) = self.store.object(&key)? else {
+            return if if_exists {
+                Ok(Output::status(SUCCESS))
+            } else {
+                Err(no_such_table(&ObjName(vec![key.qualified()])))
+            };
+        };
+        let Some(mut columns) = typed::view_columns(&view)? else {
+            return Err(SfError::not_supported(
+                "comments on the columns of a view whose query snowmock can't plan",
+            ));
+        };
+        for new in comments {
+            match columns.iter_mut().find(|c| c.name == new.column) {
+                Some(column) => column.comment.clone_from(&new.comment),
+                None => return Err(no_column_to_comment(new)),
+            }
+        }
+        typed::keep_view_columns(&mut view.properties, &columns)?;
+        // As every `ALTER` of a view does.
+        view.properties
+            .insert(typed::UPDATED_ON.into(), self.now.as_micros().to_string());
+        view.properties
+            .insert(typed::CHANGED_BY.into(), self.context.user.clone());
+        self.store.update_object(&key, view)?;
         Ok(Output::status(SUCCESS))
     }
 
@@ -1508,10 +1611,15 @@ impl CatalogExec<'_> {
         changes: Vec<TableChange>,
     ) -> SfResult<Output> {
         let (d, s, t) = self.resolve_table(name, "ALTER TABLE")?;
+        // Before the lock below, which these take themselves.
+        if let Some(done) = self.alter_view_as_table(name, [&d, &s, &t], if_exists, &changes)? {
+            return Ok(done);
+        }
         // The table is read here and written back below. An INSERT that moved
         // an identity column's sequence in between would have its move undone.
         let _no_values_meanwhile = sequence::hold();
         let Some(mut table) = self.store.table(&d, &s, &t)? else {
+            self.require_database(&d)?;
             self.require_schema(&d, &s)?;
             if self.is_view(name, "ALTER TABLE")?
                 && let Some(e) = changes.first().and_then(of_a_view)
@@ -1563,18 +1671,10 @@ impl CatalogExec<'_> {
                     constraint::rename(&mut table, &old, &new)?;
                     renamed = Some((old, new));
                 }
-                TableChange::DropConstraint(name) => {
-                    let found = constraint::remove(&mut table, |c| match &name {
-                        Some(name) => c.name == *name,
-                        None => c.kind == ConstraintKind::PrimaryKey,
-                    });
-                    if !found {
-                        let name = name.as_deref().unwrap_or("primary key");
-                        return Err(constraint::no_constraint(name));
-                    }
-                }
+                TableChange::DropConstraint(name) => drop_constraint(&mut table, name.as_deref())?,
                 TableChange::SetComment(comment) => table.comment = comment,
-                TableChange::CommentColumns(comments) => {
+                TableChange::CommentColumns(comments)
+                | TableChange::ViewColumnComments(comments) => {
                     comment_columns(&mut table, comments, if_exists)?;
                 }
                 TableChange::RenameTo(new) => {

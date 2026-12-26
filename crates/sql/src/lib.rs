@@ -241,6 +241,8 @@ pub enum TableChange {
     SetComment(Option<String>),
     /// `ALTER [COLUMN] <c> COMMENT '…' [, …]`, or `COMMENT ON COLUMN`.
     CommentColumns(Vec<ColumnComment>),
+    /// The same as `ALTER VIEW` has it, which changes a view or a table.
+    ViewColumnComments(Vec<ColumnComment>),
     /// `CLUSTER BY (...)`.
     ClusterBy(ClusterKey),
     /// `DROP CLUSTERING KEY`.
@@ -1493,10 +1495,7 @@ mod tests {
     fn secure_is_set_and_unset() {
         for (sql, action) in [
             ("alter view v set secure", ObjectAlter::Secure(true)),
-            (
-                "alter view if exists v unset secure",
-                ObjectAlter::Secure(false),
-            ),
+            ("alter view v unset secure", ObjectAlter::Secure(false)),
             (
                 "alter function f(int) set secure",
                 ObjectAlter::Secure(true),

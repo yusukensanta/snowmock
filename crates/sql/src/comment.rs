@@ -169,6 +169,26 @@ pub(crate) fn alter_table(c: &Cursor<'_>) -> Option<Compiled> {
     })
 }
 
+/// `ALTER VIEW … {ALTER | MODIFY} …` after `ALTER`, when it sets comments of
+/// columns; `None` for any other statement.
+pub(crate) fn alter_view_columns(c: &Cursor<'_>) -> Option<Compiled> {
+    let mut c = c.clone();
+    if !c.eat(&["VIEW"]) {
+        return None;
+    }
+    let if_exists = c.eat(&["IF", "EXISTS"]);
+    let view = name(&mut c, 3).ok()?;
+    if !c.eat(&["ALTER"]) && !c.eat(&["MODIFY"]) {
+        return None;
+    }
+    let comments = columns(&mut c)?;
+    c.done().then_some(Compiled::AlterTable {
+        name: view,
+        if_exists,
+        changes: vec![TableChange::ViewColumnComments(comments)],
+    })
+}
+
 /// The list of columns and comments, in brackets or not.
 fn columns(c: &mut Cursor<'_>) -> Option<Vec<ColumnComment>> {
     let brackets = c.peek() == Some(&Token::LParen);
