@@ -14,4 +14,4 @@ shop:
       warehouse: WH
       database: DBT
       schema: DEV
-      threads: 1
+      threads: "{{ env_var('SNOWMOCK_DBT_THREADS', '4') | as_number }}"
