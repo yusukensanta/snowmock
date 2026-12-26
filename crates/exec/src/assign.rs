@@ -9,13 +9,14 @@ use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, StringArray, new_null_array};
 use arrow::datatypes::{
-    DataType, Decimal128Type, Field, Float64Type, Time64NanosecondType, TimeUnit,
+    DataType, Decimal128Type, Field, Float64Type, Int16Type, Time64NanosecondType, TimeUnit,
     TimestampNanosecondType,
 };
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use snowmock_core::{SfError, SfResult, SfType};
 
 use crate::session_formats::{OWN_TEXT, Storing};
+use crate::timestamp_tz::{cut_column, is_timestamp_tz};
 use crate::{ColumnSpec, StatementTime, cast, engine_error, now, sf_type_of, sized, variant};
 
 /// The table that a statement writes to.
@@ -59,7 +60,9 @@ pub(crate) fn takes(to: SfType, from: SfType) -> bool {
             !matches!(from, SfType::Binary { .. } | SfType::Array | SfType::Object)
         }
         SfType::Boolean => is_number || is_text || from == SfType::Boolean,
-        SfType::Date => is_timestamp || is_text || from == SfType::Date,
+        SfType::Date | SfType::TimestampTz { .. } => {
+            is_timestamp || is_text || from == SfType::Date
+        }
         SfType::Time { .. } => is_timestamp || is_text || matches!(from, SfType::Time { .. }),
         SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } => {
             is_text
@@ -77,7 +80,6 @@ pub(crate) fn takes(to: SfType, from: SfType) -> bool {
                 | SfType::Boolean
         ),
         SfType::Object | SfType::Array => from == to || from == SfType::Variant,
-        SfType::TimestampTz { .. } => true,
     }
 }
 
@@ -99,7 +101,7 @@ pub(crate) fn check_type(column: &ColumnSpec, from: SfType) -> SfResult<()> {
     }
     if matches!(
         column.ty,
-        SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. }
+        SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. }
     ) && matches!(from, SfType::Time { .. })
     {
         return Err(incompatible(column.ty, from));
@@ -166,6 +168,7 @@ fn cut(ty: SfType, values: &ArrayRef) -> SfResult<ArrayRef> {
         SfType::Time { scale }
         | SfType::TimestampNtz { scale }
         | SfType::TimestampLtz { scale }
+        | SfType::TimestampTz { scale }
             if scale < 9 =>
         {
             scale
@@ -186,6 +189,9 @@ fn cut(ty: SfType, values: &ArrayRef) -> SfResult<ArrayRef> {
                 .unary::<_, TimestampNanosecondType>(cut)
                 .with_timezone_opt(zone.clone()),
         ),
+        stored if is_timestamp_tz(stored) => {
+            cut_column(values, step).map_err(|e| engine_error(&e))?
+        }
         other => return Err(SfError::internal(format!("a {ty} column of {other}"))),
     })
 }
@@ -628,6 +634,15 @@ fn raw(ty: SfType, values: &ArrayRef, row: usize) -> String {
             | SfType::TimestampLtz { scale },
             DataType::Time64(TimeUnit::Nanosecond) | DataType::Timestamp(TimeUnit::Nanosecond, _),
         ) => units(scale),
+        // One number: the instant, and in its last 14 bits the minutes east of
+        // UTC and 1440 (recorded 2026-12-26).
+        (SfType::TimestampTz { scale }, stored) if is_timestamp_tz(stored) => {
+            let parts = values.as_struct();
+            let instant = parts.column(0).as_primitive::<TimestampNanosecondType>();
+            let offset = parts.column(1).as_primitive::<Int16Type>().value(row);
+            let units = instant.value(row) / 10_i64.pow(9 - u32::from(scale.min(9)));
+            ((i128::from(units) << 14) + i128::from(offset) + 1440).to_string()
+        }
         (SfType::Binary { .. }, DataType::Binary) => {
             let bytes = values.as_binary::<i32>().value(row);
             bytes.iter().fold("0x".to_string(), |mut text, b| {

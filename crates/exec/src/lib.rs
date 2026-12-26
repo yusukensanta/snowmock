@@ -837,7 +837,7 @@ fn wait<T: Send + 'static>(
 /// The Arrow type a column is stored as.
 ///
 /// # Errors
-/// `SNOWMOCK-0001` for types tables cannot hold yet.
+/// An internal error for a scale that no type has.
 pub fn arrow_type(ty: SfType) -> SfResult<DataType> {
     Ok(match ty {
         SfType::Number { precision, scale } => DataType::Decimal128(
@@ -857,21 +857,8 @@ pub fn arrow_type(ty: SfType) -> SfResult<DataType> {
         SfType::Variant => variant::Kind::Variant.data_type(),
         SfType::Object => variant::Kind::Object.data_type(),
         SfType::Array => variant::Kind::Array.data_type(),
-        other @ SfType::TimestampTz { .. } => {
-            return Err(SfError::not_supported(format!(
-                "{other} columns in table data (planned)"
-            )));
-        }
+        SfType::TimestampTz { .. } => timestamp_tz::struct_type(),
     })
-}
-
-/// As [`arrow_type`], and for a `TIMESTAMP_TZ`, which only a held table has: no
-/// partition is written with one.
-fn column_type(ty: SfType) -> SfResult<DataType> {
-    match ty {
-        SfType::TimestampTz { .. } => Ok(timestamp_tz::struct_type()),
-        ty => arrow_type(ty),
-    }
 }
 
 fn table_schema(columns: &[ColumnSpec]) -> SfResult<SchemaRef> {
@@ -879,7 +866,7 @@ fn table_schema(columns: &[ColumnSpec]) -> SfResult<SchemaRef> {
         columns
             .iter()
             .map(|c| {
-                Ok(Field::new(&c.name, column_type(c.ty)?, c.nullable)
+                Ok(Field::new(&c.name, arrow_type(c.ty)?, c.nullable)
                     .with_metadata(widths::declared(c.ty)))
             })
             .collect::<SfResult<Vec<_>>>()?,
@@ -1592,7 +1579,7 @@ fn columns(schema: &Schema, tables: &[TableInput]) -> SfResult<Vec<ResultColumn>
                 .iter()
                 .flat_map(|t| &t.columns)
                 .filter(|_| !has_width(f.data_type()))
-                .find(|c| c.name == name && column_type(c.ty).is_ok_and(|a| a == *f.data_type()))
+                .find(|c| c.name == name && arrow_type(c.ty).is_ok_and(|a| a == *f.data_type()))
                 .map(|c| c.ty);
             let ty = declared.map_or_else(
                 || sf_type_of(f.data_type()).map(|t| sized::with_length(now::with_scale(t, f), f)),
@@ -1613,6 +1600,7 @@ fn columns(schema: &Schema, tables: &[TableInput]) -> SfResult<Vec<ResultColumn>
 fn has_width(ty: &DataType) -> bool {
     ty.is_string()
         || ty.is_binary()
+        || timestamp_tz::is_timestamp_tz(ty)
         || matches!(
             ty,
             DataType::Null | DataType::Time32(_) | DataType::Time64(_) | DataType::Timestamp(_, _)

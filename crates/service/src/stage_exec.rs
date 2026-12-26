@@ -1329,6 +1329,11 @@ fn typed_columns<'a>(table: &Table, columns: &[&'a str]) -> SfResult<Vec<(&'a st
         .iter()
         .map(|name| {
             let column = table.columns.iter().find(|c| c.name == *name);
+            if let Some(ty @ SfType::TimestampTz { .. }) = column.map(|c| c.ty) {
+                return Err(SfError::not_supported(format!(
+                    "COPY INTO a table column of type {ty} ({name})"
+                )));
+            }
             column.map(|c| (*name, c.ty)).ok_or_else(|| {
                 SfError::new(
                     "000904",

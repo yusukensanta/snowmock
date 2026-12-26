@@ -804,7 +804,7 @@ impl CatalogExec<'_> {
             self.bind_default(column)?;
         }
         for column in &table.columns {
-            self.check_variant_default(table, column)?;
+            self.check_default_type(table, column)?;
         }
         // A foreign key can refer to a key of its own table that is
         // written after it (recorded 2026-12-25).
@@ -1940,7 +1940,7 @@ impl CatalogExec<'_> {
         // already there (recorded 2026-12-25).
         self.no_functions(column)?;
         self.bind_default(column)?;
-        self.check_variant_default(table, column)?;
+        self.check_default_type(table, column)?;
         let numbered = column.identity.is_some()
             || column
                 .default

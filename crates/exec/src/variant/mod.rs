@@ -377,7 +377,9 @@ pub(crate) fn read_as(
     ty: SfType,
     storing: &Storing,
 ) -> SfResult<ArrayRef> {
-    let Some(target) = rewrite::target(to) else {
+    // The column reads the text's offset.
+    let zoned = crate::timestamp_tz::is_timestamp_tz(to).then_some("TIMESTAMP_TZ");
+    let Some(target) = zoned.or_else(|| rewrite::target(to)) else {
         return Err(SfError::not_supported(format!(
             "writing a VARIANT to a {ty} column without a cast"
         )));

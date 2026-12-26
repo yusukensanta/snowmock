@@ -1,0 +1,272 @@
+//! Tables with a `TIMESTAMP_TZ` column (#221), beside what is recorded in
+//! `recorded/timestamp_tz_columns.txt`: which partitions a filter reads, that rows are
+//! told apart by the instant wherever they are compared, and what is still refused.
+
+#![allow(clippy::unwrap_used)]
+
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use snowmock_core::{SfType, Timestamp, Value, VirtualClock};
+use snowmock_service::{Credentials, QueryOutcome, RequestedContext, Service};
+
+struct Session {
+    svc: Service,
+    token: String,
+}
+
+impl Session {
+    /// A session in Los Angeles, after `setup`.
+    fn new(setup: &[&str]) -> Self {
+        let clock = Arc::new(VirtualClock::starting_at(Timestamp::from_micros(0)));
+        let svc = Service::new(clock);
+        let credentials = Credentials {
+            account: Some("acme".into()),
+            user: Some("tester".into()),
+        };
+        let login = svc.login(&credentials, &RequestedContext::default());
+        let token = login.unwrap().session_token;
+        let session = Self { svc, token };
+        for sql in ["create database d"].iter().chain(setup) {
+            session.run(sql);
+        }
+        session
+    }
+
+    fn run(&self, sql: &str) -> QueryOutcome {
+        match self.svc.execute(&self.token, sql) {
+            Ok(out) => out,
+            Err(e) => panic!("{sql}: {}", e.error),
+        }
+    }
+
+    /// The rows of `sql`: `1 2; 3 -`.
+    fn rows(&self, sql: &str) -> String {
+        let text = |value: &Value| match value {
+            Value::Null => "-".to_string(),
+            Value::Text(text) => text.clone(),
+            Value::Number { unscaled, scale: 0 } => unscaled.to_string(),
+            other => format!("{other:?}"),
+        };
+        let rows = self.run(sql).rows;
+        let rows = rows
+            .iter()
+            .map(|row| row.iter().map(text).collect::<Vec<_>>().join(" "));
+        rows.collect::<Vec<_>>().join("; ")
+    }
+
+    fn check(&self, cases: &[(&str, &str)]) {
+        let mut wrong = String::new();
+        for (sql, expected) in cases {
+            let got = self.rows(sql);
+            if got != *expected {
+                writeln!(wrong, "{sql}: {got}, not {expected}").unwrap();
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong}");
+    }
+}
+
+/// Each `INSERT` writes a partition. The wall clocks of the first three are in
+/// another order than their instants.
+#[test]
+fn a_filter_skips_partitions_by_the_instant() {
+    let s = Session::new(&[
+        "create table t (id int, tz timestamp_tz)",
+        "insert into t values (1, '2024-01-01 23:00:00 +14:00')", // 09:00Z
+        "insert into t values (2, '2024-01-01 02:00:00 -12:00')", // 14:00Z
+        "insert into t values (3, '2024-01-01 20:00:00 Z')",
+        "insert into t values (4, null)",
+        // 1969-12-31 23:59:59.999999999Z, and a NULL.
+        "insert into t values (5, '1970-01-01 00:59:59.999999999 +01:00'), (6, null)",
+    ]);
+    for (filter, ids, scanned) in [
+        ("tz = '2024-01-01 14:00:00 Z'", "2", 1),
+        ("tz = '2024-01-01 15:00:00 +01:00'::timestamp_tz", "2", 1),
+        ("tz < '2024-01-01 14:00:00 Z'", "1; 5", 2),
+        ("tz >= '2024-01-01 14:00:00 Z'", "2; 3", 2),
+        ("'2024-01-01 14:00:00 Z'::timestamp_ltz < tz", "3", 1),
+        // Without an offset it is Los Angeles' clock: 14:00Z.
+        ("tz = '2024-01-01 06:00:00'::timestamp_ntz", "2", 1),
+        ("tz between '2024-01-01' and '2024-01-02'", "1; 2; 3", 3),
+        ("tz < '1970-01-01 00:00:00 Z'", "5", 1),
+        ("tz >= '1970-01-01 00:00:00 Z' and id < 3", "1; 2", 2),
+        ("tz <> '2024-01-01 14:00:00 Z'", "1; 3; 5", 3),
+        (
+            "tz in ('2024-01-01 14:00:00 Z'::timestamp_tz, '2024-01-01 21:00:00 +01:00'::timestamp_tz)",
+            "2; 3",
+            2,
+        ),
+        ("tz is null", "4; 6", 2),
+        ("tz is not null", "1; 2; 3; 5", 4),
+        ("tz is null or tz > '2024-01-01 14:00:00 Z'", "3; 4; 6", 3),
+        // Says nothing about the instant, so only the other condition prunes.
+        ("tz::date = '2024-01-01'", "1; 2; 3", 5),
+        ("hour(tz) = 2 and id <= 2", "2", 2),
+        (
+            "hour(tz) = 20 or tz < '2024-01-01 10:00:00 Z'",
+            "1; 3; 5",
+            5,
+        ),
+        (
+            "coalesce(tz, '2024-01-01 14:00:00 Z'::timestamp_tz) = '2024-01-01 14:00:00 Z'",
+            "2; 4; 6",
+            5,
+        ),
+        ("not (tz < '2024-01-01 14:00:00 Z')", "2; 3", 2),
+    ] {
+        let sql = format!("select id from t where {filter} order by id");
+        assert_eq!(s.rows(&sql), ids, "{filter}");
+        let scan = s.run(&sql).scan.unwrap();
+        assert_eq!(scan.partitions_scanned, scanned, "{filter}");
+    }
+    // Statements that write read the same partitions.
+    s.run("update t set id = 20 where tz = '2024-01-01 14:00:00 Z'");
+    s.run("delete from t where tz < '1970-01-01 00:00:00 Z'");
+    s.check(&[("select id from t order by id", "1; 3; 4; 6; 20")]);
+}
+
+#[test]
+fn rows_are_told_apart_by_the_instant() {
+    let s = Session::new(&[
+        "create table p (id int, tz timestamp_tz, tz3 timestamp_tz(3))",
+        "insert into p values
+           (1, '2024-01-02 03:04:05.5 +01:00', '2024-01-02 03:04:05.5 +01:00'),
+           (2, '2024-01-02 02:04:05.5 Z', null),
+           (3, null, '2024-07-01 00:00:00 +09:00')",
+        "insert into p values (4, '2024-07-01 00:00:00 +09:00', '2024-01-01 00:00:00 Z')",
+    ]);
+    s.check(&[
+        ("select count(distinct tz), count(tz) from p", "2 3"),
+        ("select count(*) from p group by tz order by 1", "1; 1; 2"),
+        ("select count(*) from (select distinct tz from p)", "3"),
+        (
+            "select count(*) from (select tz from p union select tz3 from p)",
+            "4",
+        ),
+        (
+            "select count(*) from (select tz from p intersect select tz3 from p)",
+            "3",
+        ),
+        (
+            "select count(*) from (select tz from p except select '2024-01-02 02:04:05.5 Z'::timestamp_tz)",
+            "2",
+        ),
+        (
+            "select a.id, b.id from p a join p b using (tz) order by 1, 2",
+            "1 1; 1 2; 2 1; 2 2; 4 4",
+        ),
+        (
+            "select id, row_number() over (partition by tz order by id) from p order by id",
+            "1 1; 2 2; 3 1; 4 1",
+        ),
+        (
+            "select id, rank() over (order by tz) from p order by id",
+            "1 1; 2 1; 3 4; 4 3",
+        ),
+        (
+            "select id from p where tz in (select tz3 from p) order by id",
+            "1; 2; 4",
+        ),
+        (
+            "select id from p where tz = (select max(tz) from p)",
+            "4",
+        ),
+    ]);
+}
+
+/// The largest scale of the branches, as recorded. With a smaller one drivers and a
+/// `CREATE TABLE … AS` would cut the digits of the other branch.
+#[test]
+fn several_values_have_the_largest_scale() {
+    let s = Session::new(&[
+        "create table t (id int, z timestamp_tz, z3 timestamp_tz(3), d date)",
+        "insert into t values (1, '2024-01-01 00:00:00.123456789 +01:00', '2024-01-01 00:00:00.5 Z', null)",
+    ]);
+    let mut wrong = String::new();
+    for (query, scale) in [
+        ("select z3 from t union all select z from t", 9),
+        ("select z from t union all select z3 from t", 9),
+        ("select z3 from t union select z from t", 9),
+        ("select z3 from t union all select z3 from t", 3),
+        ("select z3 from t intersect select z from t", 9),
+        ("select coalesce(z3, z) from t", 9),
+        ("select coalesce(z3, null) from t", 3),
+        ("select iff(id = 1, z3, z3) from t", 3),
+        ("select case when id = 1 then z3 else z end from t", 9),
+        ("select nvl2(id, z3, z) from t", 9),
+        ("select lag(z3, 1, z) over (order by id) from t", 9),
+        ("select lag(z3, 1) over (order by id) from t", 3),
+        ("select max(z3) from t", 3),
+        // Named like a column of another scale.
+        ("select z as z3 from t", 9),
+        ("select z3 as z from t", 3),
+        (
+            "select * from values ('2024-01-01 00:00:00 Z'::timestamp_tz(0)), ('2024-01-01 00:00:00.5 Z'::timestamp_tz(3))",
+            3,
+        ),
+    ] {
+        let ty = s.run(query).columns[0].ty;
+        if ty != (SfType::TimestampTz { scale }) {
+            writeln!(wrong, "{query}: {ty}, not {scale}").unwrap();
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+    s.run("create table u as select z3 a from t union all select z from t");
+    s.check(&[(
+        "select to_varchar(a, 'FF9') from u order by a",
+        "123456789; 500000000",
+    )]);
+}
+
+/// A partition from before the column was added has NULLs, and one from before a
+/// column of its name was dropped doesn't show that one's values.
+#[test]
+fn an_added_column_is_null_in_older_partitions() {
+    let s = Session::new(&[
+        "create table t (id int, tz timestamp_tz)",
+        "insert into t values (1, '2024-01-01 00:00:00 Z')",
+        "alter table t drop column tz",
+        "alter table t add column tz timestamp_tz(3)",
+        "insert into t values (2, '2024-01-01 00:00:00.5555 +01:00')",
+    ]);
+    s.check(&[
+        (
+            "select id, tz::varchar from t order by id",
+            "1 -; 2 2024-01-01 00:00:00.555 +0100",
+        ),
+        ("select id from t where tz is null", "1"),
+        ("select id from t where tz = '2024-01-01 00:00:00 Z'", ""),
+        ("select id from t where tz <= '2024-01-01 00:00:00 Z'", "2"),
+    ]);
+}
+
+/// Values from before a `ROLLBACK` come back with their offsets.
+#[test]
+fn a_rollback_restores_the_values() {
+    let s = Session::new(&[
+        "create table t (id int, tz timestamp_tz)",
+        "insert into t values (1, '2024-01-01 00:00:00 +05:45')",
+        "begin",
+        "update t set tz = dateadd(day, 1, tz)",
+    ]);
+    let shown = "select tz::varchar from t";
+    s.check(&[(shown, "2024-01-02 00:00:00.000 +0545")]);
+    s.run("rollback");
+    s.check(&[(shown, "2024-01-01 00:00:00.000 +0545")]);
+}
+
+#[test]
+fn what_is_missing_fails() {
+    let s = Session::new(&[
+        "create table t (id int, tz timestamp_tz)",
+        "create stage st",
+    ]);
+    let failed = |sql: &str| match s.svc.execute(&s.token, sql) {
+        Ok(_) => panic!("{sql} runs"),
+        Err(e) => e.error,
+    };
+    let error = failed("copy into t from @st file_format = (type = csv)");
+    assert_eq!(error.code, "SNOWMOCK-0001", "{error}");
+    assert!(error.message.contains("TIMESTAMP_TZ(9) (TZ)"), "{error}");
+}
