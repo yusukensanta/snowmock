@@ -868,9 +868,10 @@ fn tuple_of_subquery(expr: &mut Expr, query: &mut Query) {
     };
     // A column's number would mean another column.
     let numbered = |e: &Expr| matches!(e, Expr::Value(_));
+    // `ALL` would group by the constant, so no input would give no row.
     let by_number = match &select.group_by {
         GroupByExpr::Expressions(groups, _) => groups.iter().any(numbered),
-        GroupByExpr::All(_) => false,
+        GroupByExpr::All(_) => true,
     };
     if engine_takes(parts) || by_number || query.order_by.is_some() {
         return;

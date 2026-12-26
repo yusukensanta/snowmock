@@ -193,4 +193,19 @@ fn expressions_in_a_tuple() {
         run(&svc, &token, "select (1+0, 2) in (('x'||'', 2))"),
         "100038"
     );
+    // A long list compares a `TIMESTAMP_TZ` by instant too, and a string
+    // beside one is a time in the session's zone.
+    let tz = "'2024-01-01 04:30:00 +00:00'::timestamp_tz";
+    let long: Vec<_> = (0..101).map(|n| format!("({n}, {tz})")).collect();
+    let sql = format!(
+        "select (0, '2024-01-01 05:30:00 +01:00'::timestamp_tz) in ({})",
+        long.join(",")
+    );
+    assert_eq!(run(&svc, &token, &sql), "Boolean(true)");
+    let sql = format!("select ({tz}, 1) in (('2023-12-31 20:30:00', 1))");
+    assert_eq!(run(&svc, &token, &sql), "Boolean(true)");
+    // `GROUP BY ALL` would group by the constant that a subquery gets.
+    let sql = "select (1+0, '0') in (select count(*), count(*)::varchar \
+               from (select 1) where false group by all)";
+    assert_eq!(run(&svc, &token, sql), "SNOWMOCK-0001");
 }
