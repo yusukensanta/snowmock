@@ -15,6 +15,7 @@ use sqlparser::ast::{
     Expr, FunctionArguments, Ident, ObjectName, ObjectNamePart, Query, SetExpr, Visitor,
 };
 
+use crate::connect_by::SOURCE;
 use crate::ctes::Ctes;
 use crate::query::canon_ident;
 use crate::sequence::NEXTVAL_FUNCTION;
@@ -25,6 +26,11 @@ use crate::sequence::NEXTVAL_FUNCTION;
 /// # Errors
 /// Not supported.
 pub(crate) fn check(query: &Query) -> SfResult<()> {
+    if counts_in_hierarchy(query) {
+        return Err(SfError::not_supported(
+            "CONNECT BY over rows with SEQn or a seeded RANDOM",
+        ));
+    }
     if !has_new_values(query) {
         return Ok(());
     }
@@ -41,6 +47,87 @@ pub(crate) fn check(query: &Query) -> SfResult<()> {
         ));
     }
     Ok(())
+}
+
+/// Whether the rows that a `CONNECT BY` reads have a value that counts the rows
+/// computed so far: `SEQn` or a seeded `RANDOM`. They go on counting at each
+/// step of the recursion, which reads the rows again, so the values would
+/// differ from level to level, and the hierarchy might not end. A plain `WITH`
+/// query that is read twice has them the same.
+fn counts_in_hierarchy(query: &Query) -> bool {
+    let mut queries = Queries::default();
+    let _ = Visit::visit(query, &mut queries);
+    // The source, and the `WITH` queries that it reads, by name.
+    let mut names = vec![SOURCE.to_string()];
+    let mut next = 0;
+    while let Some(name) = names.get(next).cloned() {
+        next += 1;
+        for body in queries
+            .0
+            .iter()
+            .filter(|(of, _)| *of == name)
+            .map(|(_, q)| q)
+        {
+            if has_counting(body) {
+                return true;
+            }
+            let _ = visit_relations(body, |relation| {
+                if let [ObjectNamePart::Identifier(id)] = relation.0.as_slice() {
+                    let read = canonical(id);
+                    if !names.contains(&read) {
+                        names.push(read);
+                    }
+                }
+                ControlFlow::<()>::Continue(())
+            });
+        }
+    }
+    false
+}
+
+/// Every `WITH` query of a statement, by name.
+#[derive(Default)]
+struct Queries(Vec<(String, Query)>);
+
+impl Visitor for Queries {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        for cte in query.with.iter().flat_map(|with| &with.cte_tables) {
+            self.0
+                .push((canonical(&cte.alias.name), (*cte.query).clone()));
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Whether `tree` has `SEQn` or `RANDOM` with a seed.
+fn has_counting(tree: &impl Visit) -> bool {
+    struct Counting;
+    impl Visitor for Counting {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            let Expr::Function(function) = expr else {
+                return ControlFlow::Continue(());
+            };
+            let name = function.name.0.last().and_then(ObjectNamePart::as_ident);
+            let seeded = matches!(
+                &function.args,
+                FunctionArguments::List(list) if !list.args.is_empty()
+            );
+            let counts = match name.map(canonical).as_deref() {
+                Some("SEQ1" | "SEQ2" | "SEQ4" | "SEQ8") => true,
+                Some("RANDOM" | "RAND") => seeded,
+                _ => false,
+            };
+            if counts {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        }
+    }
+    tree.visit(&mut Counting).is_break()
 }
 
 /// What is known about a `WITH` query.
