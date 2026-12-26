@@ -916,7 +916,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`ARRAY_SORT`](https://docs.snowflake.com/en/sql-reference/functions/array_sort) | Emulated |
 | [`ARRAY_SUM`](https://docs.snowflake.com/en/sql-reference/functions/array_sum) | Not supported |
 | [`ARRAY_TO_STRING`](https://docs.snowflake.com/en/sql-reference/functions/array_to_string) | Emulated |
-| [`ARRAY_UNION_AGG`](https://docs.snowflake.com/en/sql-reference/functions/array_union_agg) | Not supported |
+| [`ARRAY_UNION_AGG`](https://docs.snowflake.com/en/sql-reference/functions/array_union_agg) | Emulated |
 | [`ARRAY_UNIQUE_AGG`](https://docs.snowflake.com/en/sql-reference/functions/array_unique_agg) | Emulated |
 | [`ASCII`](https://docs.snowflake.com/en/sql-reference/functions/ascii) | Emulated |
 | [`ASIN`](https://docs.snowflake.com/en/sql-reference/functions/asin) | Emulated |
@@ -977,12 +977,12 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`BLANK_COUNT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_blank_count) | Not supported |
 | [`BLANK_PERCENT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_blank_percent) | Not supported |
 | [`BOOLAND`](https://docs.snowflake.com/en/sql-reference/functions/booland) | Not supported |
-| [`BOOLAND_AGG`](https://docs.snowflake.com/en/sql-reference/functions/booland_agg) | Not supported |
+| [`BOOLAND_AGG`](https://docs.snowflake.com/en/sql-reference/functions/booland_agg) | Emulated |
 | [`BOOLNOT`](https://docs.snowflake.com/en/sql-reference/functions/boolnot) | Not supported |
 | [`BOOLOR`](https://docs.snowflake.com/en/sql-reference/functions/boolor) | Not supported |
-| [`BOOLOR_AGG`](https://docs.snowflake.com/en/sql-reference/functions/boolor_agg) | Not supported |
+| [`BOOLOR_AGG`](https://docs.snowflake.com/en/sql-reference/functions/boolor_agg) | Emulated |
 | [`BOOLXOR`](https://docs.snowflake.com/en/sql-reference/functions/boolxor) | Not supported |
-| [`BOOLXOR_AGG`](https://docs.snowflake.com/en/sql-reference/functions/boolxor_agg) | Not supported |
+| [`BOOLXOR_AGG`](https://docs.snowflake.com/en/sql-reference/functions/boolxor_agg) | Emulated |
 | [`BUILD_SCOPED_FILE_URL`](https://docs.snowflake.com/en/sql-reference/functions/build_scoped_file_url) | Not supported |
 | [`BUILD_STAGE_FILE_URL`](https://docs.snowflake.com/en/sql-reference/functions/build_stage_file_url) | Not supported |
 | [`CASE`](https://docs.snowflake.com/en/sql-reference/functions/case) | Emulated |
@@ -1006,8 +1006,8 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`COMPRESS`](https://docs.snowflake.com/en/sql-reference/functions/compress) | Not supported |
 | [`CONCAT , \|\|`](https://docs.snowflake.com/en/sql-reference/functions/concat) | Emulated |
 | [`CONCAT_WS`](https://docs.snowflake.com/en/sql-reference/functions/concat_ws) | Emulated |
-| [`CONDITIONAL_CHANGE_EVENT`](https://docs.snowflake.com/en/sql-reference/functions/conditional_change_event) | Not supported |
-| [`CONDITIONAL_TRUE_EVENT`](https://docs.snowflake.com/en/sql-reference/functions/conditional_true_event) | Not supported |
+| [`CONDITIONAL_CHANGE_EVENT`](https://docs.snowflake.com/en/sql-reference/functions/conditional_change_event) | Emulated |
+| [`CONDITIONAL_TRUE_EVENT`](https://docs.snowflake.com/en/sql-reference/functions/conditional_true_event) | Emulated |
 | [`CONTAINS`](https://docs.snowflake.com/en/sql-reference/functions/contains) | Works |
 | [`CONTAINS_SPACES_COUNT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_contains_spaces_count) | Not supported |
 | [`CONTAINS_SPACES_PERCENT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_contains_spaces_percent) | Not supported |
@@ -1021,7 +1021,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`COSH`](https://docs.snowflake.com/en/sql-reference/functions/cosh) | Works |
 | [`COT`](https://docs.snowflake.com/en/sql-reference/functions/cot) | Works |
 | [`COUNT`](https://docs.snowflake.com/en/sql-reference/functions/count) | Works |
-| [`COUNT_IF`](https://docs.snowflake.com/en/sql-reference/functions/count_if) | Not supported |
+| [`COUNT_IF`](https://docs.snowflake.com/en/sql-reference/functions/count_if) | Emulated |
 | [`COUNT_TOKENS (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/count_tokens-snowflake-cortex) | Not supported |
 | [`COVAR_POP`](https://docs.snowflake.com/en/sql-reference/functions/covar_pop) | Works |
 | [`COVAR_SAMP`](https://docs.snowflake.com/en/sql-reference/functions/covar_samp) | Works |
@@ -1368,7 +1368,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`LENGTH, LEN`](https://docs.snowflake.com/en/sql-reference/functions/length) | Partly works |
 | [`LIKE ALL`](https://docs.snowflake.com/en/sql-reference/functions/like_all) | Not supported |
 | [`LIKE ANY`](https://docs.snowflake.com/en/sql-reference/functions/like_any) | Not supported |
-| [`LISTAGG`](https://docs.snowflake.com/en/sql-reference/functions/listagg) | Not supported |
+| [`LISTAGG`](https://docs.snowflake.com/en/sql-reference/functions/listagg) | Emulated |
 | [`LISTING_REFRESH_HISTORY`](https://docs.snowflake.com/en/sql-reference/functions/listing_refresh_history) | Not supported |
 | [`LN`](https://docs.snowflake.com/en/sql-reference/functions/ln) | Emulated |
 | [`LOCALTIME`](https://docs.snowflake.com/en/sql-reference/functions/localtime) | Emulated |
@@ -1392,7 +1392,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`MATERIALIZED_VIEW_REFRESH_HISTORY`](https://docs.snowflake.com/en/sql-reference/functions/materialized_view_refresh_history) | Not supported |
 | [`MAX`](https://docs.snowflake.com/en/sql-reference/functions/max) | Works |
 | [`MAX (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_max) | Not supported |
-| [`MAX_BY`](https://docs.snowflake.com/en/sql-reference/functions/max_by) | Not supported |
+| [`MAX_BY`](https://docs.snowflake.com/en/sql-reference/functions/max_by) | Emulated |
 | [`MAX_CHANGE_LAST_EIGHT_PERIODS (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_max_change_last_eight_periods) | Not supported |
 | [`MAX_CHANGE_LAST_FOUR_PERIODS (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_max_change_last_four_periods) | Not supported |
 | [`MAX_CHANGE_LAST_PERIOD (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_max_change_last_period) | Not supported |
@@ -1421,7 +1421,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`MIN (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_min) | Not supported |
 | [`MINHASH`](https://docs.snowflake.com/en/sql-reference/functions/minhash) | Not supported |
 | [`MINHASH_COMBINE`](https://docs.snowflake.com/en/sql-reference/functions/minhash_combine) | Not supported |
-| [`MIN_BY`](https://docs.snowflake.com/en/sql-reference/functions/min_by) | Not supported |
+| [`MIN_BY`](https://docs.snowflake.com/en/sql-reference/functions/min_by) | Emulated |
 | [`MIN_CHANGE_LAST_EIGHT_PERIODS (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_min_change_last_eight_periods) | Not supported |
 | [`MIN_CHANGE_LAST_FOUR_PERIODS (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_min_change_last_four_periods) | Not supported |
 | [`MIN_CHANGE_LAST_PERIOD (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_min_change_last_period) | Not supported |
@@ -1435,7 +1435,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`MISSING_VALUE_COUNT_LAST_PERIOD (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_missing_value_count_last_period) | Not supported |
 | [`MISSING_VALUE_COUNT_LAST_TWO_PERIODS (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_missing_value_count_last_two_periods) | Not supported |
 | [`MOD`](https://docs.snowflake.com/en/sql-reference/functions/mod) | Not supported |
-| [`MODE`](https://docs.snowflake.com/en/sql-reference/functions/mode) | Not supported |
+| [`MODE`](https://docs.snowflake.com/en/sql-reference/functions/mode) | Emulated |
 | [`MODEL_MONITOR_DRIFT_METRIC`](https://docs.snowflake.com/en/sql-reference/functions/model-monitor-drift-metric) | Not supported |
 | [`MODEL_MONITOR_PERFORMANCE_METRIC`](https://docs.snowflake.com/en/sql-reference/functions/model-monitor-performance-metric) | Not supported |
 | [`MODEL_MONITOR_STAT_METRIC`](https://docs.snowflake.com/en/sql-reference/functions/model-monitor-stat-metric) | Not supported |
@@ -1543,7 +1543,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`PARSE_URL`](https://docs.snowflake.com/en/sql-reference/functions/parse_url) | Not supported |
 | [`PARSE_XML`](https://docs.snowflake.com/en/sql-reference/functions/parse_xml) | Not supported |
 | [`PERCENTILE_CONT`](https://docs.snowflake.com/en/sql-reference/functions/percentile_cont) | Wrong results |
-| [`PERCENTILE_DISC`](https://docs.snowflake.com/en/sql-reference/functions/percentile_disc) | Not supported |
+| [`PERCENTILE_DISC`](https://docs.snowflake.com/en/sql-reference/functions/percentile_disc) | Emulated |
 | [`PERCENT_RANK`](https://docs.snowflake.com/en/sql-reference/functions/percent_rank) | Works |
 | [`PERIOD_BEGIN`](https://docs.snowflake.com/en/sql-reference/functions/period_begin) | Not supported |
 | [`PERIOD_CONSTRUCT`](https://docs.snowflake.com/en/sql-reference/functions/period_construct) | Not supported |
@@ -1577,7 +1577,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`RANDOM`](https://docs.snowflake.com/en/sql-reference/functions/random) | Emulated |
 | [`RANDSTR`](https://docs.snowflake.com/en/sql-reference/functions/randstr) | Not supported |
 | [`RANK`](https://docs.snowflake.com/en/sql-reference/functions/rank) | Works |
-| [`RATIO_TO_REPORT`](https://docs.snowflake.com/en/sql-reference/functions/ratio_to_report) | Not supported |
+| [`RATIO_TO_REPORT`](https://docs.snowflake.com/en/sql-reference/functions/ratio_to_report) | Emulated |
 | [`REDUCE`](https://docs.snowflake.com/en/sql-reference/functions/reduce) | Not supported |
 | [`REFERENTIAL_INTEGRITY_COUNT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_referential_integrity_count) | Not supported |
 | [`REGEXP_COUNT`](https://docs.snowflake.com/en/sql-reference/functions/regexp_count) | Emulated |

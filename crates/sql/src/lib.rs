@@ -19,6 +19,7 @@
 //!
 //! Anything else is reported as not supported, with a Snowflake-style error.
 
+mod aggregates;
 mod ambiguous;
 mod comment;
 mod ctes;
@@ -693,6 +694,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     types::check_casts(&stmt)?;
     star::check(&stmt)?;
     flatten::check(&stmt)?;
+    aggregates::check(&stmt)?;
     match stmt {
         // Engine-free SELECT statements (constants, context functions, binds) first;
         // anything else is a query for the engine.
