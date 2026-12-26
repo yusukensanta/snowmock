@@ -86,7 +86,8 @@ fn interval(expr: &Expr) -> Option<(&str, &str)> {
     ))
 }
 
-/// The parts that can be added to one value, in one text or in several intervals.
+/// The parts that can be added to one value, in one text or in several intervals,
+/// also when there are casts or functions between them.
 /// Each is a call around the one before it. The engine works out the types of
 /// such calls again and again: 400 take half a minute, and more use up the stack.
 const MAX_PARTS: usize = 100;
@@ -265,7 +266,7 @@ fn typed(text: &str, unit: &str) -> Result<Step> {
         "YEAR" => (whole(digits), Part::Year),
         "MONTH" => (whole(digits), Part::Month),
         // It moves the instant, which `DATEADD` of days doesn't.
-        "DAY" => (whole(digits).map(|n| n * 24), Part::Hour),
+        "DAY" => (whole(digits).map(|n| n * 86_400), Part::Second),
         "HOUR" => (whole(digits), Part::Hour),
         "MINUTE" => (whole(digits), Part::Minute),
         "SECOND" => {
@@ -372,7 +373,7 @@ impl ExprPlanner for Planner {
         {
             return Err(mismatch()?);
         }
-        if date_add::innermost(value).1 + steps.len() > MAX_PARTS {
+        if date_add::sums(value)? + steps.len() > MAX_PARTS {
             return Err(too_many());
         }
         let function = expr.op.to_string();

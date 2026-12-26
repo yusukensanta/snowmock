@@ -415,6 +415,13 @@ fn long_intervals() {
         [[Value::Text("2024-04-10".into())]]
     );
     assert_eq!(chain(900).err().unwrap().error.code, "SNOWMOCK-0001");
+    // Nor do casts between them start again.
+    let text = vec!["1 day"; 60].join(", ");
+    let sql = format!(
+        "select (('2024-01-01'::date + interval '{text}')::date + interval '{text}')::date"
+    );
+    let error = svc.execute(&token, &sql).err().unwrap().error;
+    assert_eq!(error.code, "SNOWMOCK-0001");
 }
 
 /// Where an interval isn't supported it fails, and doesn't lose the time of day.
@@ -428,9 +435,25 @@ fn an_interval_elsewhere_is_refused() {
         "'2024-01-01'::date + interval 1 hour",
         "interval '1' day",
         "interval '1' day is null",
+        "'2024-01-01'::date + '1 hour'::interval",
+        "'2024-01-01'::date + cast('1 hour' as interval)",
     ] {
         let error = svc.execute(&token, &format!("select {expr}")).err();
         let error = error.unwrap_or_else(|| panic!("{expr} works")).error;
         assert_eq!(error.code, "SNOWMOCK-0001", "{expr}: {error}");
     }
+}
+
+/// A minus in front doesn't repair a text that is no interval.
+#[test]
+fn a_negated_interval_is_checked() {
+    let (svc, token) = session();
+    for text in ["--1", "-+1", "", "x"] {
+        let sql = format!("select '2024-01-01'::date + (-interval '{text}' hour)");
+        let error = svc.execute(&token, &sql).err().unwrap().error;
+        assert_eq!(error.code, "260018", "{text}");
+        assert!(error.message.contains(&format!("'{text}'")), "{error}");
+    }
+    let sql = "select ('2024-01-01'::date + (-interval '-1' hour))::varchar";
+    assert_eq!(column(&svc, &token, sql), ["2024-01-01 01:00:00.000"]);
 }

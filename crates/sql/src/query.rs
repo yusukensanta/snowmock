@@ -276,6 +276,16 @@ fn interval_marker(expr: &mut Expr) {
             let value = std::mem::replace(interval.value.as_mut(), Expr::value(Value::Null));
             *expr = call(INTERVAL, vec![value, text(unit)]);
         }
+        // What Snowflake does with one isn't recorded; the name of a unit that
+        // there isn't makes it fail.
+        Expr::Cast {
+            expr: inner,
+            data_type: DataType::Interval { .. },
+            ..
+        } => {
+            let value = std::mem::replace(inner.as_mut(), Expr::value(Value::Null));
+            *expr = call(INTERVAL, vec![value, text("CAST".to_string())]);
+        }
         // `-INTERVAL '1' HOUR`; one without a unit can't be negated.
         Expr::UnaryOp {
             op: UnaryOperator::Minus,
@@ -288,12 +298,17 @@ fn interval_marker(expr: &mut Expr) {
                 return;
             };
             let (value, unit) = (text_of(&value.value), text_of(&unit.value));
-            if value.is_empty() || unit.is_empty() {
+            if unit.is_empty() {
                 return;
             }
-            let negated = match value.strip_prefix('-') {
-                Some(value) => value.to_string(),
-                None => format!("-{}", value.strip_prefix('+').unwrap_or(value)),
+            let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+            let negated = if !digits.starts_with(|c: char| c.is_ascii_digit()) {
+                // It fails as it is written.
+                value.to_string()
+            } else if value.starts_with('-') {
+                digits.to_string()
+            } else {
+                format!("-{digits}")
             };
             *expr = call(INTERVAL, vec![text(negated), text(unit.to_string())]);
         }
