@@ -180,7 +180,6 @@ impl Temporary {
                 CreateMode::Replace => created = Created::Replaced,
             }
             old.dropped_on = Some(object.created_on);
-            old.grants.clear();
         }
         entries.push(Entry {
             object,
@@ -203,9 +202,8 @@ impl Temporary {
         let Some(entry) = live(&mut entries, key) else {
             return Ok(false);
         };
+        // Its grants stay with it, for UNDROP.
         entry.dropped_on = Some(at);
-        // They don't come back with it.
-        entry.grants.clear();
         Ok(true)
     }
 
@@ -499,13 +497,23 @@ mod tests {
         let grants = f.texts("show grants on stage ts");
         assert_eq!(grants.len(), 1);
         assert!(!grants[0].contains(&"R2".to_string()), "{grants:?}");
-        // They don't come back with a replaced stage either.
+        // They come back with a replaced stage.
         f.run("create role r");
         f.run("grant read on stage ts to role r");
         f.then("create or replace temporary stage ts");
         f.then("alter stage ts rename to ts2");
+        assert_eq!(f.texts("show grants on stage ts2").len(), 1);
         f.then("undrop stage ts");
-        assert_eq!(f.texts("show grants on stage ts").len(), 1);
+        assert_eq!(f.texts("show grants on stage ts").len(), 2);
+        f.then("drop stage ts");
+        f.then("undrop stage ts");
+        assert_eq!(f.texts("show grants on stage ts").len(), 2);
+        // Nor does a permanent one lose them.
+        f.run("create stage lasting");
+        f.run("grant read on stage lasting to role r");
+        f.run("drop stage lasting");
+        f.run("undrop stage lasting");
+        assert_eq!(f.texts("show grants on stage lasting").len(), 2);
     }
 
     #[test]

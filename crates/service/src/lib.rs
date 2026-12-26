@@ -23,6 +23,8 @@ mod gate;
 mod grant_exec;
 mod info_schema;
 mod sequences;
+#[cfg(test)]
+mod session_format_tests;
 mod show_exec;
 mod stage_exec;
 mod temporary;
@@ -160,6 +162,32 @@ pub(crate) fn week_start(parameters: &BTreeMap<String, String>) -> u8 {
         .unwrap_or(0)
 }
 
+/// The parameters that a response reports for drivers to write values with.
+const OUTPUT_FORMATS: [&str; 6] = [
+    "DATE_OUTPUT_FORMAT",
+    "TIME_OUTPUT_FORMAT",
+    "TIMESTAMP_OUTPUT_FORMAT",
+    "TIMESTAMP_NTZ_OUTPUT_FORMAT",
+    "TIMESTAMP_LTZ_OUTPUT_FORMAT",
+    "TIMESTAMP_TZ_OUTPUT_FORMAT",
+];
+
+/// The effective value of each of [`OUTPUT_FORMATS`].
+fn output_formats(parameters: &BTreeMap<String, String>) -> Vec<(&'static str, String)> {
+    let value = |name| snowmock_catalog::parameters::effective(parameters, name);
+    OUTPUT_FORMATS
+        .into_iter()
+        .map(|name| (name, value(name).unwrap_or_default()))
+        .collect()
+}
+
+/// The effective `*_INPUT_FORMAT` and `*_OUTPUT_FORMAT`.
+pub(crate) fn formats(parameters: &BTreeMap<String, String>) -> snowmock_exec::SessionFormats {
+    snowmock_exec::SessionFormats::new(|name| {
+        snowmock_catalog::parameters::effective(parameters, name).unwrap_or_default()
+    })
+}
+
 /// The effective `WEEK_OF_YEAR_POLICY`: 0 or 1, by default 0.
 pub(crate) fn week_of_year_policy(parameters: &BTreeMap<String, String>) -> u8 {
     snowmock_catalog::parameters::effective(parameters, "WEEK_OF_YEAR_POLICY")
@@ -183,6 +211,8 @@ pub struct LoginOutcome {
     /// The session's effective `TIMEZONE`, which drivers use to render
     /// `TIMESTAMP_LTZ` values.
     pub time_zone: String,
+    /// The session's effective `*_OUTPUT_FORMAT` parameters, by name.
+    pub output_formats: Vec<(&'static str, String)>,
     /// The session's effective `AUTOCOMMIT`, which drivers take over as their
     /// connection's.
     pub autocommit: bool,
@@ -364,6 +394,8 @@ pub struct QueryOutcome {
     /// The session's effective `TIMEZONE`, which drivers use to render
     /// `TIMESTAMP_LTZ` values.
     pub time_zone: String,
+    /// The session's effective `*_OUTPUT_FORMAT` parameters, by name.
+    pub output_formats: Vec<(&'static str, String)>,
     /// The session's effective `AUTOCOMMIT`, which drivers take over as their
     /// connection's.
     pub autocommit: bool,
@@ -635,6 +667,7 @@ impl Service {
             user: session.user.clone(),
             context,
             time_zone: session.time_zone(),
+            output_formats: output_formats(&session.parameters),
             autocommit: session.autocommit(),
         };
         self.sessions
@@ -924,6 +957,7 @@ impl Service {
             bind_count,
             array_bind_supported,
             time_zone: s.time_zone(),
+            output_formats: output_formats(&s.parameters),
             autocommit: s.autocommit(),
             transfer,
         })
@@ -3717,6 +3751,30 @@ mod tests {
                  function [IFF] expected 3, got 4"
                     .into()
             )
+        );
+    }
+
+    #[test]
+    fn a_length_can_be_above_255() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        let run = |sql: &str| svc.execute(&token, sql);
+        run("create database d").unwrap();
+        run("create table t (s varchar(256), c char(1000), b binary(300))").unwrap();
+        run("insert into t select repeat('x', 256), 'c', '41'").unwrap();
+        let e = run("insert into t (s) select repeat('x', 257)").unwrap_err();
+        assert_eq!(e.error.code, "100078");
+        let out = run("select s, c, b, s::varchar(256), b::binary(8388608) from t").unwrap();
+        let types: Vec<String> = out.columns.iter().map(|c| c.ty.to_string()).collect();
+        assert_eq!(
+            types,
+            [
+                "VARCHAR(256)",
+                "VARCHAR(1000)",
+                "BINARY(300)",
+                "VARCHAR(256)",
+                "BINARY(8388608)"
+            ]
         );
     }
 
@@ -9358,7 +9416,10 @@ mod tests {
             "create function f(x string) returns string as 'x'",
         );
         let fns = run(&svc, &token, "show functions");
-        assert_eq!(texts(&fns, "name"), ["F(NUMBER)", "F(VARCHAR)"]);
+        assert_eq!(
+            texts(&fns, "arguments"),
+            ["F(NUMBER) RETURN NUMBER", "F(VARCHAR) RETURN VARCHAR"]
+        );
         // Two overloads: the name alone is ambiguous, so it matches neither.
         assert_eq!(
             svc.execute(&token, "drop function f")

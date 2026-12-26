@@ -21,6 +21,7 @@ use snowmock_core::SfError;
 use crate::cast::not_recognized;
 use crate::date_trunc::{civil_from_days, days_from_civil};
 use crate::formats::{Format, Moment};
+use crate::session_formats::OWN_TEXT;
 
 const DAY: i128 = 86_400_000_000_000;
 const SECOND: i128 = 1_000_000_000;
@@ -114,6 +115,11 @@ fn moment(text: &str) -> Option<Moment> {
     }
 }
 
+/// `text` without the spaces around it and snowmock's own mark.
+fn own(text: &str) -> &str {
+    text.strip_prefix(OWN_TEXT).unwrap_or(text).trim()
+}
+
 /// The nanoseconds since 1970 that a whole number stands for.
 fn number(text: &str) -> Option<i128> {
     let digits = text.strip_prefix('-').unwrap_or(text);
@@ -135,7 +141,7 @@ fn number(text: &str) -> Option<i128> {
 /// The wall clock of a timestamp in nanoseconds since 1970, and the minutes
 /// east of UTC if the text names an offset. A number is an instant in UTC.
 pub(crate) fn timestamp(text: &str) -> Option<(i128, Option<i32>)> {
-    let text = text.trim();
+    let text = own(text);
     if let Some(nanos) = number(text) {
         return Some((nanos, Some(0)));
     }
@@ -146,7 +152,7 @@ pub(crate) fn timestamp(text: &str) -> Option<(i128, Option<i32>)> {
 
 /// The days since 1970 of a `DATE`.
 pub(crate) fn date(text: &str) -> Option<i64> {
-    let text = text.trim();
+    let text = own(text);
     if let Some(nanos) = number(text) {
         // Cut to seconds toward 1970 first, as recorded.
         return i64::try_from((nanos / SECOND * SECOND).div_euclid(DAY)).ok();
@@ -177,7 +183,7 @@ fn far_date(text: &str) -> Option<i64> {
 
 /// The nanoseconds since midnight of a `TIME`.
 pub(crate) fn time(text: &str) -> Option<i64> {
-    let text = text.trim();
+    let text = own(text);
     if let Some(nanos) = number(text) {
         return i64::try_from(nanos.rem_euclid(DAY)).ok();
     }

@@ -122,6 +122,24 @@ CREATE TABLE IF NOT EXISTS grants (
     granted_by   TEXT NOT NULL,
     created_on   INTEGER NOT NULL
 );
+-- The grants on dropped versions of objects (`dropped`), which come back with them
+-- (UNDROP). A table of its own, so that nothing takes them for live ones.
+CREATE TABLE IF NOT EXISTS dropped_grants (
+    id           INTEGER PRIMARY KEY,
+    dropped      INTEGER NOT NULL REFERENCES objects(id) ON DELETE CASCADE,
+    privilege    TEXT NOT NULL,
+    scope        TEXT NOT NULL,
+    kind         TEXT NOT NULL,
+    database     TEXT,
+    schema       TEXT,
+    name         TEXT NOT NULL,
+    signature    TEXT NOT NULL,
+    grantee_kind TEXT NOT NULL,
+    grantee      TEXT NOT NULL,
+    grant_option INTEGER NOT NULL,
+    granted_by   TEXT NOT NULL,
+    created_on   INTEGER NOT NULL
+);
 ";
 
 /// The columns that `tables` got after its first version, with their types.
@@ -483,16 +501,20 @@ fn insert_object(conn: &Connection, o: &CatalogObject) -> SfResult<()> {
     Ok(())
 }
 
-/// Every grant, in the order they were made.
-fn load_grants(conn: &Connection) -> SfResult<Vec<Grant>> {
+/// The grants, or those kept with a `dropped` version of an object.
+fn load_grants(conn: &Connection, dropped: Option<i64>) -> SfResult<Vec<Grant>> {
+    let from = match dropped {
+        None => "grants",
+        Some(_) => "dropped_grants WHERE dropped = ?1",
+    };
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT privilege, scope, kind, database, schema, name, signature, grantee_kind, \
-             grantee, grant_option, granted_by, created_on FROM grants ORDER BY id",
-        )
+             grantee, grant_option, granted_by, created_on FROM {from} ORDER BY id",
+        ))
         .map_err(|e| sql_err(&e))?;
     let rows = stmt
-        .query_map([], |r| {
+        .query_map(rusqlite::params_from_iter(dropped), |r| {
             let scope: String = r.get(1)?;
             let key = ObjectKey {
                 kind: r.get(2)?,
@@ -539,15 +561,34 @@ fn change_grants<T>(
     tx: &Transaction<'_>,
     change: impl FnOnce(&mut Vec<Grant>) -> T,
 ) -> SfResult<T> {
-    let before = load_grants(tx)?;
+    let before = load_grants(tx, None)?;
     let mut grants = before.clone();
     let out = change(&mut grants);
     if grants == before {
         return Ok(out);
     }
-    tx.execute("DELETE FROM grants", [])
-        .map_err(|e| sql_err(&e))?;
-    for g in &grants {
+    write_grants(tx, &grants, None)?;
+    Ok(out)
+}
+
+/// Replaces the grants, or those kept with a `dropped` version of an object.
+fn write_grants(tx: &Transaction<'_>, grants: &[Grant], dropped: Option<i64>) -> SfResult<()> {
+    // An id of the store itself, so it can be part of the text.
+    let (clear, table, version) = match dropped {
+        None => ("DELETE FROM grants".to_string(), "grants (", String::new()),
+        Some(id) => (
+            format!("DELETE FROM dropped_grants WHERE dropped = {id}"),
+            "dropped_grants (dropped, ",
+            format!("{id}, "),
+        ),
+    };
+    tx.execute(&clear, []).map_err(|e| sql_err(&e))?;
+    let insert = format!(
+        "INSERT INTO {table}privilege, scope, kind, database, schema, name, signature, \
+         grantee_kind, grantee, grant_option, granted_by, created_on) \
+         VALUES ({version}?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+    );
+    for g in grants {
         let (scope, key) = match &g.on {
             Securable::Account => ("ACCOUNT", grant::account_key("ACCOUNT", "")),
             Securable::Object(key) => ("OBJECT", key.clone()),
@@ -565,9 +606,7 @@ fn change_grants<T>(
             ),
         };
         tx.execute(
-            "INSERT INTO grants (privilege, scope, kind, database, schema, name, signature, \
-             grantee_kind, grantee, grant_option, granted_by, created_on) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            &insert,
             params![
                 g.privilege,
                 scope,
@@ -585,7 +624,53 @@ fn change_grants<T>(
         )
         .map_err(|e| sql_err(&e))?;
     }
-    Ok(out)
+    Ok(())
+}
+
+/// The role or user `key` is gone, or has the name `new` now: it can hold grants on
+/// dropped objects.
+fn grantee_changed(tx: &Transaction<'_>, key: &ObjectKey, new: Option<&ObjectKey>) -> SfResult<()> {
+    if !matches!(key.kind.as_str(), grant::ROLE | grant::USER) {
+        return Ok(());
+    }
+    let mut stmt = tx
+        .prepare("SELECT DISTINCT dropped FROM dropped_grants")
+        .map_err(|e| sql_err(&e))?;
+    let versions: Vec<i64> = stmt
+        .query_map([], |r| r.get(0))
+        .and_then(Iterator::collect)
+        .map_err(|e| sql_err(&e))?;
+    for version in versions {
+        let mut grants = load_grants(tx, Some(version))?;
+        match new {
+            Some(new) => grant::renamed(&mut grants, key, new),
+            None => grant::dropped(&mut grants, key),
+        }
+        write_grants(tx, &grants, Some(version))?;
+    }
+    Ok(())
+}
+
+/// Drops the live version of an object, which keeps the grants on it for `UNDROP`; false
+/// if there is none.
+fn drop_live(tx: &Transaction<'_>, key: &ObjectKey, at: Timestamp) -> SfResult<bool> {
+    let live = format!("SELECT id FROM objects WHERE {OBJECT_KEY_MATCH} AND dropped_on IS NULL");
+    let id: Option<i64> = tx
+        .query_row(&live, key_params(key).as_slice(), |r| r.get(0))
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    let Some(id) = id else {
+        return Ok(false);
+    };
+    tx.execute(
+        "UPDATE objects SET dropped_on = ?2 WHERE id = ?1",
+        [id, at.as_micros()],
+    )
+    .map_err(|e| sql_err(&e))?;
+    let kept = change_grants(tx, |g| grant::set_aside(g, key))?;
+    write_grants(tx, &kept, Some(id))?;
+    grantee_changed(tx, key, None)?;
+    Ok(true)
 }
 
 /// Gives one object of any kind a new owner and returns the old one, or `None`
@@ -634,20 +719,6 @@ fn reassign_all(tx: &Transaction<'_>, from: &str, to: &str) -> SfResult<()> {
         .map_err(|e| sql_err(&e))?;
     }
     Ok(())
-}
-
-fn mark_dropped(conn: &Connection, key: &ObjectKey, at: Timestamp) -> SfResult<bool> {
-    let k = key_params(key);
-    let at = at.as_micros();
-    let n = conn
-        .execute(
-            &format!(
-                "UPDATE objects SET dropped_on = ?6 WHERE {OBJECT_KEY_MATCH} AND dropped_on IS NULL"
-            ),
-            [k[0], k[1], k[2], k[3], k[4], &at],
-        )
-        .map_err(|e| sql_err(&e))?;
-    Ok(n > 0)
 }
 
 impl MetadataStore for SqliteStore {
@@ -1036,15 +1107,12 @@ impl MetadataStore for SqliteStore {
         match outcome {
             Some(Created::AlreadyExisted) => return Ok(Created::AlreadyExisted),
             Some(Created::Replaced) => {
-                mark_dropped(&tx, &object.key, object.created_on)?;
+                drop_live(&tx, &object.key, object.created_on)?;
             }
             _ => {}
         }
         insert_object(&tx, &object)?;
         change_grants(&tx, |g| {
-            if outcome == Some(Created::Replaced) {
-                grant::dropped(g, &object.key);
-            }
             grant::created(g, &object.key, object.created_on);
         })?;
         tx.commit().map_err(|e| sql_err(&e))?;
@@ -1080,10 +1148,7 @@ impl MetadataStore for SqliteStore {
     fn drop_object(&self, key: &ObjectKey, at: Timestamp) -> SfResult<bool> {
         let mut conn = self.conn()?;
         let tx = conn.transaction().map_err(|e| sql_err(&e))?;
-        let existed = mark_dropped(&tx, key, at)?;
-        if existed {
-            change_grants(&tx, |g| grant::dropped(g, key))?;
-        }
+        let existed = drop_live(&tx, key, at)?;
         tx.commit().map_err(|e| sql_err(&e))?;
         Ok(existed)
     }
@@ -1108,6 +1173,9 @@ impl MetadataStore for SqliteStore {
         let id = id.ok_or_else(|| does_not_exist("Object", &key.qualified()))?;
         tx.execute("UPDATE objects SET dropped_on = NULL WHERE id = ?1", [id])
             .map_err(|e| sql_err(&e))?;
+        let kept = load_grants(&tx, Some(id))?;
+        write_grants(&tx, &[], Some(id))?;
+        change_grants(&tx, |g| grant::restored(g, key, kept))?;
         tx.commit().map_err(|e| sql_err(&e))
     }
 
@@ -1129,6 +1197,7 @@ impl MetadataStore for SqliteStore {
         insert_object(&tx, &object)?;
         if &object.key != old {
             change_grants(&tx, |g| grant::renamed(g, old, &object.key))?;
+            grantee_changed(&tx, old, Some(&object.key))?;
         }
         tx.commit().map_err(|e| sql_err(&e))
     }
@@ -1315,7 +1384,7 @@ impl MetadataStore for SqliteStore {
     }
 
     fn grants(&self) -> SfResult<Vec<Grant>> {
-        load_grants(&*self.conn()?)
+        load_grants(&*self.conn()?, None)
     }
 }
 
