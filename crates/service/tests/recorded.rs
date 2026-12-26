@@ -293,6 +293,7 @@ recorded! {
     insert_by_name
     insert_overwrite_and_truncate
     lateral_having
+    like_any
     like_escape
     limits
     merge_by_name
