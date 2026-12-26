@@ -24,6 +24,8 @@
 //! puts the cast in its place. [`second_text`] does the same for `NOT`, `TRIM`
 //! and `POSITION`, which the engine doesn't plan as functions either.
 
+use arrow::array::AsArray;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -61,10 +63,18 @@ pub(super) enum As {
     Text,
     Float,
     Boolean,
+    /// The value's text, marked as a `VARIANT`'s, for [`crate::percentile`].
+    Ordered,
 }
 
+/// The key in the metadata of a field that holds the text of a `VARIANT`.
+pub(crate) const VARIANT_TEXT: &str = "snowmock.variant_text";
+
+/// The function that gives a `VARIANT`'s text in such a field.
+pub(super) const ORDERED: &str = "snowmock_variant_ordered";
+
 impl As {
-    const ALL: [Self; 3] = [Self::Text, Self::Float, Self::Boolean];
+    const ALL: [Self; 4] = [Self::Text, Self::Float, Self::Boolean, Self::Ordered];
 
     /// The function that marks an argument to be read so ([`Argument`]).
     const fn marker(self) -> &'static str {
@@ -72,12 +82,13 @@ impl As {
             Self::Text => "snowmock_text_argument",
             Self::Float => "snowmock_float_argument",
             Self::Boolean => "snowmock_boolean_argument",
+            Self::Ordered => "snowmock_ordered_argument",
         }
     }
 
     fn data_type(self) -> DataType {
         match self {
-            Self::Text => DataType::Utf8,
+            Self::Text | Self::Ordered => DataType::Utf8,
             Self::Float => DataType::Float64,
             Self::Boolean => DataType::Boolean,
         }
@@ -89,6 +100,7 @@ impl As {
             Self::Text => scalar_call(value, "VARCHAR"),
             Self::Float => cast(scalar_call(value, "REAL"), DataType::Float64),
             Self::Boolean => cast(scalar_call(value, "BOOLEAN"), DataType::Boolean),
+            Self::Ordered => ordered_function().call(vec![value]),
         }
     }
 }
@@ -245,10 +257,59 @@ fn reads(name: &str, place: usize) -> Option<As> {
     })
 }
 
+fn variant_text() -> HashMap<String, String> {
+    HashMap::from([(VARIANT_TEXT.to_owned(), "true".to_owned())])
+}
+
+/// [`ORDERED`].
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Ordered {
+    signature: Signature,
+}
+
+pub(super) fn ordered_function() -> ScalarUDF {
+    ScalarUDF::from(Ordered {
+        signature: Signature::any(1, Volatility::Immutable),
+    })
+}
+
+impl ScalarUDFImpl for Ordered {
+    fn name(&self) -> &'static str {
+        ORDERED
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Utf8)
+    }
+
+    fn return_field_from_args(&self, _: ReturnFieldArgs) -> Result<FieldRef> {
+        let field = Field::new(ORDERED, DataType::Utf8, true);
+        Ok(Arc::new(field.with_metadata(variant_text())))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let [value] = args.args.as_slice() else {
+            return datafusion::common::internal_err!("{ORDERED} takes one value");
+        };
+        let array = value.to_array(args.number_rows)?;
+        let Some(values) = array.as_struct_opt() else {
+            return datafusion::common::internal_err!("{ORDERED} of {}", array.data_type());
+        };
+        // The text of a NULL value is NULL.
+        let texts = arrow::compute::nullif(values.column(0), &arrow::compute::is_null(values)?)?;
+        Ok(ColumnarValue::Array(texts))
+    }
+}
+
 /// How the aggregate `name` reads its argument, when it isn't as it is.
 fn aggregate_reads(name: &str) -> Option<As> {
     match name {
-        "sum" | "avg" | "median" | "stddev" | "stddev_pop" | "stddev_samp" | "var" | "var_pop"
+        "median" | "percentile_cont" => Some(As::Ordered),
+        "sum" | "avg" | "stddev" | "stddev_pop" | "stddev_samp" | "var" | "var_pop"
         | "var_samp" | "corr" | "covar_pop" | "covar_samp" => Some(As::Float),
         "string_agg" | "listagg" => Some(As::Text),
         _ => None,
@@ -842,7 +903,12 @@ impl ScalarUDFImpl for Argument {
             return datafusion::common::internal_err!("{} takes one value", self.name());
         };
         Ok(if Kind::of(field.data_type()) == Some(Kind::Variant) {
-            Arc::new(Field::new(self.name(), self.how.data_type(), true))
+            let read = Field::new(self.name(), self.how.data_type(), true);
+            Arc::new(if self.how == As::Ordered {
+                read.with_metadata(variant_text())
+            } else {
+                read
+            })
         } else {
             Arc::clone(field)
         })

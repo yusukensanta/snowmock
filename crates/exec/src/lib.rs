@@ -1034,7 +1034,10 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     SessionContext::register_udaf(ctx, sum::function(sum::Use::Total));
     SessionContext::register_udaf(ctx, median::function());
     SessionContext::register_udaf(ctx, percentile::function());
-    for function in variance::functions() {
+    for function in variance::functions()
+        .into_iter()
+        .chain(variance::deviations())
+    {
         SessionContext::register_udaf(ctx, function);
     }
     for function in events::functions() {

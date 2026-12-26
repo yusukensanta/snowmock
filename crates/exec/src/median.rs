@@ -110,7 +110,8 @@ impl AggregateUDFImpl for Median {
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         if let Some(ty @ DataType::Utf8) = args.expr_fields.first().map(|f| f.data_type()) {
             let median = Ordered::new(ty, &percentile::TEXT_TYPE, 0.5, false, args.is_distinct)?;
-            return Ok(Box::new(median));
+            let variants = percentile::is_variant(&args.expr_fields[0]);
+            return Ok(Box::new(median.of_variants(variants)));
         }
         let Some(DataType::Decimal128(p, s)) = args.expr_fields.first().map(|f| f.data_type())
         else {
