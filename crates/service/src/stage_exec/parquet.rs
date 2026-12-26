@@ -2,6 +2,7 @@
 //! (`snowmock-exec`, `load/records.rs`, has the rules).
 
 use snowmock_core::{SfError, SfResult, SfType, Timestamp};
+use snowmock_exec::SessionFormats;
 use snowmock_exec::load::{ParquetFormat, ParquetRows};
 use snowmock_sql::{Keys, keys_read};
 use snowmock_storage::stage::read_parquet_values;
@@ -66,6 +67,7 @@ pub(super) fn copy_rows(
     bytes: Vec<u8>,
     options: ParquetOptions,
     (plan, columns): (&Plan, &[(&str, SfType)]),
+    formats: &SessionFormats,
     into: &mut Loading<'_>,
 ) -> SfResult<u64> {
     let text = |i: usize| match plan {
@@ -79,11 +81,25 @@ pub(super) fn copy_rows(
         return Err(SfError::not_supported("USE_LOGICAL_TYPE = FALSE"));
     }
     if texts == columns.len() {
-        return parquet_rows(origin.0, bytes, options.binary_as_text, plan, into, &text);
+        return parquet_rows(
+            origin.0,
+            bytes,
+            options.binary_as_text,
+            (plan, columns, formats),
+            into,
+            &text,
+        );
     }
     if texts > 0 {
         let bytes = bytes.clone();
-        parquet_rows(origin.0, bytes, options.binary_as_text, plan, into, &text)?;
+        parquet_rows(
+            origin.0,
+            bytes,
+            options.binary_as_text,
+            (plan, columns, formats),
+            into,
+            &text,
+        )?;
     }
     let keys = match plan {
         Plan::Items(sources) => keys_read(sources.iter().filter_map(|source| match source {

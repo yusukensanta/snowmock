@@ -631,6 +631,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     let stmt = statements.remove(0);
     ignored::check(&stmt)?;
     star::check(&stmt)?;
+    types::check_casts(&stmt)?;
     flatten::check(&stmt)?;
     match stmt {
         // Engine-free SELECT statements (constants, context functions, binds) first;

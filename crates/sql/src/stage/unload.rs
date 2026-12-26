@@ -46,6 +46,7 @@ fn engine_query(sql: &str) -> SfResult<SqlQuery> {
         ));
     };
     ignored::check(&query)?;
+    crate::types::check_casts(&query)?;
     select::reject_sign_stacks(&query)?;
     Ok(SqlQuery::new(*query, sql))
 }
