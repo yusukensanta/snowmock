@@ -54,7 +54,7 @@
         'snowflake-connector-python',
         'snowflake-cli',
         'net.snowflake:snowflake-jdbc',
-        'github.com/snowflakedb/gosnowflake',
+        'github.com/snowflakedb/gosnowflake/v2',
         'snowflakedb/snowflake',
       ],
       labels: ['dependencies', 'area:clients', 'run-conformance'],

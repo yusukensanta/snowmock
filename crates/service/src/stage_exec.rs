@@ -64,7 +64,8 @@ pub struct Upload {
 /// What a `GET` answers: which staged files the driver downloads, and where to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Download {
-    /// The files, as paths below `location`.
+    /// The files, as paths below `location`. When there are none, the
+    /// statement's own empty result can be answered instead.
     pub files: Vec<String>,
     /// The key of the stage in the stage store: the file `path` is the staged
     /// file `<location>/<path>`.
@@ -126,6 +127,20 @@ pub(crate) fn named_root(key: &ObjectKey, created_on: Timestamp) -> String {
         segment(key.database.as_deref().unwrap_or_default()),
         segment(key.schema.as_deref().unwrap_or_default()),
         segment(&key.name),
+        created_on.as_micros()
+    )
+}
+
+/// The key prefix of the files in the stage of a table.
+pub(crate) fn table_root(
+    (database, schema, name): (&str, &str, &str),
+    created_on: Timestamp,
+) -> String {
+    format!(
+        "table/{}/{}/{}/{}",
+        segment(database),
+        segment(schema),
+        segment(name),
         created_on.as_micros()
     )
 }
@@ -1123,6 +1138,8 @@ struct Loading<'a> {
     origins: Vec<Origin>,
     /// Whether the files are Parquet files.
     parquet: bool,
+    /// The time zone of the session.
+    zone: &'a str,
 }
 
 /// How an error names a target column: by the table, the column's name, unless
@@ -1183,6 +1200,7 @@ impl Loading<'_> {
             fields: self.fields.iter().map(|(n, _)| (*n, Vec::new())).collect(),
             origins: Vec::new(),
             parquet: self.parquet,
+            zone: self.zone,
         }
     }
 
@@ -1321,10 +1339,11 @@ fn quoted(name: &str) -> String {
 }
 
 /// The type that a value is cast to for a column of type `ty`: without the
-/// length of a string, which the `INSERT` checks with an error of its own.
+/// length of a string or of bytes, which the `INSERT` checks with an error of its own.
 fn cast_name(ty: SfType) -> String {
     match ty {
         SfType::Varchar { .. } => "VARCHAR".to_string(),
+        SfType::Binary { .. } => "BINARY".to_string(),
         ty => ty.to_string(),
     }
 }
@@ -1591,13 +1610,7 @@ impl CatalogExec<'_> {
             StageRef::Table(name) => {
                 let (table, [d, s, t]) = self.staged_table(name, action)?;
                 Ok(Stage {
-                    root: format!(
-                        "table/{}/{}/{}/{}",
-                        segment(&d),
-                        segment(&s),
-                        segment(&t),
-                        table.created_on.as_micros()
-                    ),
+                    root: table_root((&d, &s, &t), table.created_on),
                     shown: String::new(),
                     object: None,
                 })
@@ -1740,22 +1753,22 @@ impl CatalogExec<'_> {
             .into_iter()
             .filter_map(|s| s.file.key.get(skip..).map(str::to_string))
             .collect();
-        if files.is_empty() {
+        // Without files the result is empty, not made by the driver.
+        let output = if files.is_empty() {
             let columns = vec![
                 column("file", SfType::TEXT),
                 column("size", SfType::INTEGER),
                 column("status", SfType::TEXT),
                 column("message", SfType::TEXT),
             ];
-            return Ok((
-                Output {
-                    columns,
-                    rows: Vec::new(),
-                    scan: None,
-                },
-                None,
-            ));
-        }
+            Output {
+                columns,
+                rows: Vec::new(),
+                scan: None,
+            }
+        } else {
+            nothing()
+        };
         let download = Download {
             files,
             location: stage.root,
@@ -1766,7 +1779,7 @@ impl CatalogExec<'_> {
                 .to_string(),
             parallel: threads,
         };
-        Ok((nothing(), Some(Transfer::Download(download))))
+        Ok((output, Some(Transfer::Download(download))))
     }
 
     /// A `REMOVE`: deletes the files that the location and `PATTERN` select,
@@ -2044,6 +2057,7 @@ impl CatalogExec<'_> {
 
         // Every file is read before anything is written: with ON_ERROR =
         // ABORT_STATEMENT one bad record means that nothing is loaded.
+        let zone = crate::time_zone(self.session_parameters);
         let mut into = Loading {
             table: &table,
             columns: &columns,
@@ -2055,6 +2069,7 @@ impl CatalogExec<'_> {
                 .collect(),
             origins: Vec::new(),
             parquet: matches!(format, FileFormat::Parquet(_)),
+            zone: &zone,
         };
         if let Some(validation) = options.validation {
             return self.validate(&job, validation, &picked, stages, into);
@@ -2337,6 +2352,7 @@ impl CatalogExec<'_> {
     ) -> CatalogExec<'b> {
         CatalogExec {
             store: self.store,
+            temporary: self.temporary,
             engine: self.engine,
             binds,
             context: &mut *self.context,
@@ -2535,8 +2551,8 @@ fn nothing() -> Output {
 }
 
 /// Runs or describes a statement for the catalog executor: a statement about
-/// staged files here, any other by `exec` itself. A `PUT`, and a `GET` that
-/// finds files, give the transfer they ask the driver for, and no rows.
+/// staged files here, any other by `exec` itself. A `PUT` and a `GET`
+/// give the transfer they ask the driver for, and no rows.
 pub(crate) fn run(
     exec: &mut CatalogExec<'_>,
     compiled: Compiled,
@@ -2603,14 +2619,20 @@ pub(crate) fn run(
             // The files go with the stage, or with the table whose stage it is.
             Some((before, new)) => {
                 let out = exec.run(other)?;
-                let after = match (&new.stage, &before.object) {
-                    // By its name it could be a temporary one that hides it.
-                    (StageRef::Named(name), Some(object)) => {
+                // Not found by its name, which a temporary one can hide.
+                let id = before.id().parse().unwrap_or_default();
+                let created_on = Timestamp::from_micros(id);
+                let after = match &new.stage {
+                    StageRef::Named(name) => {
                         let ty = CatalogExec::object_type(&["STAGE"])?;
                         let key = exec.object_key(ty, name, String::new(), "ALTER")?;
-                        named_root(&key, object.created_on)
+                        named_root(&key, created_on)
                     }
-                    _ => exec.stage(&new, user, "ALTER")?.root,
+                    StageRef::Table(name) => {
+                        let (d, s, t) = exec.resolve_table(name, "ALTER")?;
+                        table_root((&d, &s, &t), created_on)
+                    }
+                    StageRef::User => return Err(SfError::internal("a renamed user stage")),
                 };
                 stages.rename(&before.root, &after)?;
                 out
@@ -2741,9 +2763,14 @@ pub(crate) mod tests {
             self.run(sql)
         }
 
-        /// Whether any named stage has files.
-        pub(crate) fn has_files(&self) -> bool {
-            !self.svc.stages.list("named").unwrap().is_empty()
+        /// How many files are staged in named stages (`named`) or those of
+        /// tables (`table`).
+        pub(crate) fn stage_files(&self, kind: &str) -> usize {
+            self.svc.stages.list(kind).unwrap().len()
+        }
+
+        pub(crate) fn try_run(&self, sql: &str) -> Result<QueryOutcome, SfError> {
+            self.svc.execute(&self.token, sql).map_err(|e| e.error)
         }
 
         pub(crate) fn run(&self, sql: &str) -> QueryOutcome {
@@ -2952,9 +2979,11 @@ pub(crate) mod tests {
             None
         );
 
-        // Without files there is nothing to transfer: an empty result.
+        // Without files: a transfer of none, and an empty result that can be
+        // answered instead.
         let none = f.run("GET @s/nope file:///tmp/out");
-        assert_eq!(none.transfer, None);
+        let nothing = download("GET @s/nope file:///tmp/out");
+        assert_eq!(nothing.files, Vec::<String>::new());
         assert_eq!(
             none.columns
                 .iter()
@@ -4495,14 +4524,13 @@ pub(crate) mod tests {
     }
 
     /// Recorded on Snowflake 10.44 on 2026-12-25 (#355).
-    /// Recorded 2026-12-26 (query 01c9513e-c805-afd5-0006-11ba000e8dda).
-    #[test]
-    fn copy_keeps_the_dates_of_a_parquet_file_in_any_format() {
+    /// A Parquet file with 2026-04-03 06:07:08 in columns of each kind, and a row
+    /// of NULLs.
+    fn moments_parquet() -> Vec<u8> {
         use arrow::array::{
             ArrayRef, Date32Array, RecordBatch, StringArray, Time64MicrosecondArray,
             TimestampMicrosecondArray,
         };
-        let f = Fixture::new();
         let time = (6 * 3600 + 7 * 60 + 8) * 1_000_000;
         let columns: Vec<(&str, ArrayRef)> = vec![
             ("D", Arc::new(Date32Array::from(vec![Some(20_546), None]))),
@@ -4521,10 +4549,26 @@ pub(crate) mod tests {
                 "S",
                 Arc::new(StringArray::from(vec![Some("2026-04-03"), None])),
             ),
+            (
+                "U",
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![
+                        Some(20_546 * 86_400_000_000 + time),
+                        None,
+                    ])
+                    .with_timezone("UTC"),
+                ),
+            ),
         ];
         let batch = RecordBatch::try_from_iter(columns).unwrap();
-        let bytes = snowmock_storage::stage::write_parquet(&batch).unwrap();
-        f.put_bytes("PUT file:///d.parquet @s", "d.parquet", bytes);
+        snowmock_storage::stage::write_parquet(&batch).unwrap()
+    }
+
+    /// Recorded 2026-12-26 (query 01c9513e-c805-afd5-0006-11ba000e8dda).
+    #[test]
+    fn copy_keeps_the_dates_of_a_parquet_file_in_any_format() {
+        let f = Fixture::new();
+        f.put_bytes("PUT file:///d.parquet @s", "d.parquet", moments_parquet());
         f.run("create table x (d date, t time, n timestamp_ntz, s date)");
         f.run("create table y (d varchar, t varchar, n varchar, s varchar)");
         f.run(
@@ -4581,8 +4625,21 @@ pub(crate) mod tests {
         }
         f.run(
             "alter session set date_output_format = 'DD/MM/YY' time_output_format = 'HH24-MI' \
-             timestamp_ntz_output_format = 'YY'",
+             timestamp_ntz_output_format = 'YY' timestamp_ltz_output_format = 'MM TZH'",
         );
+        // With the logical types a timestamp in UTC is a TIMESTAMP_LTZ.
+        f.run("alter session set timezone = 'America/Los_Angeles'");
+        assert_eq!(
+            f.texts(&format!(
+                "select typeof($1:U), ($1:U)::varchar, to_json($1:U) {staged}"
+            )),
+            [["TIMESTAMP_LTZ", "04 -07", "\"04 -07\""]]
+        );
+        // Which format such a one has as text for a column isn't recorded.
+        let utc = format!("COPY INTO y (s) FROM (SELECT $1:U FROM @s/d.parquet) {parquet}");
+        assert_eq!(f.error(&utc).code, "SNOWMOCK-0001");
+        f.run("alter session unset timestamp_ltz_output_format");
+        assert_eq!(f.error(&utc).code, "SNOWMOCK-0001");
         for source in &sources {
             f.run(&format!("COPY INTO y FROM {source}"));
         }

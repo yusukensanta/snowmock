@@ -70,6 +70,7 @@ mod set_numbers;
 mod shift;
 mod sized;
 mod strict_nulls;
+mod sum;
 mod table;
 mod text_lengths;
 mod time_scale;
@@ -906,6 +907,7 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     ctx.register_expr_planner(Arc::new(average::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     SessionContext::register_udaf(ctx, average::function());
+    SessionContext::register_udaf(ctx, sum::function(sum::Use::Total));
     SessionContext::register_udaf(ctx, median::function());
     Ok(())
 }

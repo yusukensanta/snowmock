@@ -35,6 +35,7 @@ mod printed;
 mod rewrite;
 pub(crate) mod typed;
 
+pub(crate) use functions::SCALAR;
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, StringArray, StructArray};

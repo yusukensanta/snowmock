@@ -181,11 +181,6 @@ fn the_file_format_says_how_values_are_read() {
     };
     let text = |item: &str, format: &str| one(item, format).unwrap().rows[0][0].clone();
     assert_eq!(text("$1:bin", "hex"), Value::text("6162"));
-    // A TIMESTAMP_LTZ isn't read into a VARIANT here.
-    assert_eq!(one("$1:ts_utc", "logical").unwrap_err(), "SNOWMOCK-0001");
-    // Another column of the file doesn't matter.
-    let ts = "2026-12-25 06:07:08.123";
-    assert_eq!(text("$1:ts_us", "logical"), Value::text(ts));
     // This scanner gives other values.
     assert_eq!(one("$1:s", "fast").unwrap_err(), "SNOWMOCK-0001");
     let columns = vec![(
@@ -195,7 +190,10 @@ fn the_file_format_says_how_values_are_read() {
     f.put_bytes("PUT file:///n @p/plain", "n.parquet", file(columns));
     let sql = "select $1:ts::varchar, $1:ts::timestamp_ntz \
                from @p/plain (file_format => logical) order by metadata$file_row_number desc";
-    assert_eq!(column(&f.texts(sql), 0), ["1970-01-01 00:00:00.000", ts]);
+    assert_eq!(
+        column(&f.texts(sql), 0),
+        ["1970-01-01 00:00:00.000", "2026-12-25 06:07:08.123"]
+    );
     let e = f.error("select $2 from @p");
     assert_eq!((e.code.as_str(), e.sqlstate.as_str()), ("002019", "0A000"));
     assert!(e.message.contains("PARQUET file format"), "{}", e.message);
@@ -203,6 +201,111 @@ fn the_file_format_says_how_values_are_read() {
     let e = f.error("select count(*) from @s (file_format => hex)");
     assert_eq!(e.code, "100152");
     assert!(e.message.ends_with("line 0, column "), "{}", e.message);
+}
+
+/// Recorded on 2026-12-26, with the session in Los Angeles.
+#[test]
+fn dates_times_and_bytes_keep_their_types() {
+    let f = staged();
+    f.run("alter session set timezone = 'America/Los_Angeles'");
+    f.run("create file format typed type = parquet use_logical_type = true binary_as_text = false");
+    let values = |item: &str, format: &str| {
+        let sql = format!(
+            "select {item} from @p/types (file_format => {format}) \
+             where metadata$file_row_number = 1"
+        );
+        let out = f.svc.execute(&f.token, &sql).map_err(|e| e.error);
+        out.map(|out| out.rows[0].clone())
+    };
+    f.run("create file format plain type = parquet");
+    let columns = ["date", "time_us", "ts_us", "ts_utc", "bin"];
+    let of = |call: &dyn Fn(&str) -> String| columns.map(call).join(", ");
+    let kinds = of(&|c| format!("typeof($1:{c})"));
+    let texts = of(&|c| format!("$1:{c}::varchar"));
+    for (format, kind, text) in [
+        (
+            "plain",
+            ["DATE", "INTEGER", "INTEGER", "TIMESTAMP_NTZ", "VARCHAR"],
+            [
+                "2026-12-25",
+                "3723500000",
+                "1798178828123456",
+                "2026-12-25 06:07:08.123",
+                "ab",
+            ],
+        ),
+        (
+            "typed",
+            ["DATE", "TIME", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "BINARY"],
+            [
+                "2026-12-25",
+                "01:02:03",
+                "2026-12-25 06:07:08.123",
+                "2026-12-24 22:07:08.123 -0800",
+                "6162",
+            ],
+        ),
+    ] {
+        assert_eq!(values(&kinds, format).unwrap(), kind.map(Value::text));
+        assert_eq!(values(&texts, format).unwrap(), text.map(Value::text));
+        // Only its own type takes a date, and only timestamps a timestamp.
+        for (item, ty) in [("date", "TIMESTAMP_NTZ"), ("ts_utc", "DATE")] {
+            let e = values(&format!("$1:{item}::{ty}"), format).unwrap_err();
+            assert_eq!(e.code, "100071", "{}", e.message);
+            let value = if item == "date" { text[0] } else { text[3] };
+            let message = format!("Failed to cast variant value \"{value}\" to {ty}");
+            assert!(e.message.contains(&message), "{}", e.message);
+        }
+        let ts = text[3].trim_end_matches(" -0800");
+        assert_eq!(
+            values(
+                "$1:ts_utc::timestamp_ntz::varchar, $1:ts_utc::timestamp_ltz::varchar, \
+                 $1:date > '2026-01-01'",
+                format
+            )
+            .unwrap(),
+            [
+                Value::text(ts),
+                Value::text(format!("{ts} -0800")),
+                Value::Boolean(true)
+            ]
+        );
+    }
+    assert_eq!(
+        values("$1:bin::binary", "typed").unwrap(),
+        [Value::Binary(b"ab".to_vec())]
+    );
+    // All digits are there.
+    let digits = values("to_char($1:ts_utc::timestamp_ltz, 'FF6')", "typed").unwrap();
+    assert_eq!(digits, [Value::text("123456")]);
+    // The same values from a table, loaded by path and as a whole record.
+    f.run("create table v (r variant, d variant, t variant)");
+    f.run("COPY INTO v FROM (SELECT $1, $1:date, $1:ts_utc FROM @p/types) FILE_FORMAT = (FORMAT_NAME = typed)");
+    let sql = "select typeof(r:time_us), typeof(r:bin), typeof(d), typeof(t), t::varchar from v \
+               where d is not null";
+    let row = [
+        "TIME",
+        "BINARY",
+        "DATE",
+        "TIMESTAMP_LTZ",
+        "2026-12-24 22:07:08.123 -0800",
+    ];
+    assert_eq!(f.texts(sql), [row]);
+    // Bytes that are computed go to a BINARY column too.
+    f.run("create table b (b binary)");
+    for item in ["($1:bin)::binary", "iff(true, $1:bin::binary, null)"] {
+        f.run("truncate table b");
+        f.run(&format!(
+            "COPY INTO b FROM (SELECT {item} FROM @p/types) FILE_FORMAT = (FORMAT_NAME = typed) \
+             FORCE = TRUE"
+        ));
+        let rows = f.run("select b from b where b is not null").rows;
+        assert_eq!(rows, [[Value::Binary(b"ab".to_vec())]], "{item}");
+    }
+    f.run("create table short (b binary(1))");
+    let sql = "COPY INTO short FROM (SELECT ($1:bin)::binary FROM @p/types) \
+               FILE_FORMAT = (FORMAT_NAME = typed)";
+    assert_eq!(f.error(sql).code, "100145");
 }
 
 #[test]
@@ -307,7 +410,6 @@ fn columns_that_are_not_read_as_values_are_in_no_ones_way() {
     let all = "u64 variant, s variant, bin binary, ts_utc timestamp_ltz";
     f.run(&format!("create table w ({all})"));
     let logical = "FILE_FORMAT = (TYPE = PARQUET USE_LOGICAL_TYPE = TRUE BINARY_AS_TEXT = FALSE)";
-    // `ts_utc` can't be a value with USE_LOGICAL_TYPE, but it goes to a column of its own.
     let by_name =
         format!("COPY INTO w FROM @p/types {logical} MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE");
     f.run(&by_name);
@@ -361,10 +463,20 @@ fn the_vectorized_scanner_reads_plain_columns() {
 #[test]
 fn only_the_keys_that_are_read_are_built() {
     let f = staged();
-    // `ts_utc` can't be a value with this format, so a record that has it fails.
-    let from = "from @p/types (file_format => logical) t";
+    // `bad` can't be a value, so a record that has it fails.
+    let bytes = BinaryArray::from(vec![Some(b"\xff".as_slice()), None]);
+    let columns: Vec<(&str, ArrayRef)> = vec![
+        ("s", Arc::new(StringArray::from(vec![Some("x"), None]))),
+        (
+            "u64",
+            Arc::new(UInt64Array::from(vec![Some(1 << 63), None])),
+        ),
+        ("bad", Arc::new(bytes)),
+    ];
+    f.put_bytes("PUT file:///b @p/bad", "b.parquet", file(columns));
+    let from = "from @p/bad t";
     let one = [["x"]];
-    let whole = "SNOWMOCK-0001";
+    let whole = "100146";
     for item in [
         "$1:s::varchar",
         "t.$1:s::varchar",
@@ -385,7 +497,7 @@ fn only_the_keys_that_are_read_are_built() {
     for item in [
         "$1",
         "$1:s, $1",
-        "$1:ts_utc",
+        "$1:bad",
         "to_json($1)",
         "object_keys($1)",
         "get_path($1, 's')",
@@ -394,19 +506,19 @@ fn only_the_keys_that_are_read_are_built() {
         let e = f.error(&format!("select {item} {from}"));
         assert_eq!(e.code, whole, "{item}: {}", e.message);
     }
-    let sql = "select f.key from @p/types (file_format => logical) t, \
+    let sql = "select f.key from @p/bad t, \
                lateral flatten(input => t.$1) f";
-    assert!(f.error(sql).message.contains("ts_utc"));
+    assert!(f.error(sql).message.contains("Invalid UTF8"));
 
     f.run("create table k (s varchar, l variant)");
-    let logical = "FILE_FORMAT = (TYPE = PARQUET USE_LOGICAL_TYPE = TRUE)";
+    let logical = "FILE_FORMAT = (TYPE = PARQUET)";
     f.run(&format!(
-        "COPY INTO k (s) FROM (SELECT UPPER($1:s::VARCHAR) FROM @p/types) {logical}"
+        "COPY INTO k (s) FROM (SELECT UPPER($1:s::VARCHAR) FROM @p/bad) {logical}"
     ));
     assert_eq!(f.texts("select s from k where s is not null"), [["X"]]);
     let all =
-        format!("COPY INTO k (l) FROM (SELECT TO_JSON($1) FROM @p/types) {logical} FORCE = TRUE");
-    assert!(f.error(&all).message.contains("ts_utc"));
+        format!("COPY INTO k (l) FROM (SELECT TO_JSON($1) FROM @p/bad) {logical} FORCE = TRUE");
+    assert!(f.error(&all).message.contains("Invalid UTF8"));
 }
 
 #[test]

@@ -1,5 +1,5 @@
-//! Temporary stages and file formats: what a session makes with
-//! `CREATE TEMPORARY STAGE` is its own, hides a permanent object of the same
+//! Temporary tables (`tables.rs`), stages and file formats: what a session
+//! makes with `CREATE TEMPORARY TABLE` is its own, hides a permanent object of the same
 //! name, and goes when the session ends.
 //!
 //! They are not in the metadata store. [`Temporary`] is part of the session,
@@ -7,7 +7,9 @@
 //! use, asks it first. How they behave beside permanent objects is recorded
 //! (2026-12-25, `docs/internals/stages.md`).
 
-use std::sync::{Mutex, MutexGuard};
+mod tables;
+
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use snowmock_catalog::grant::{self, Grant, Securable};
 use snowmock_catalog::{
@@ -15,6 +17,8 @@ use snowmock_catalog::{
 };
 use snowmock_core::{SfError, SfResult, Timestamp};
 use snowmock_storage::stage::StageStore;
+
+pub(crate) use self::tables::{Sessions, Tables};
 
 /// The types whose temporary objects belong to a session.
 const KINDS: &[&str] = &["STAGE", "FILE FORMAT"];
@@ -33,9 +37,10 @@ struct Entry {
 }
 
 /// The temporary objects of a session.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Temporary {
     entries: Mutex<Vec<Entry>>,
+    pub(crate) tables: Tables,
 }
 
 /// Whether `object` was created with `TEMPORARY`.
@@ -53,6 +58,27 @@ fn schema_on(inner: &dyn MetadataStore, key: &ObjectKey) -> SfResult<Option<Time
     Ok(inner.schema(database, schema)?.map(|s| s.created_on))
 }
 
+/// The grants that a new object gets from the future grants of its schema.
+fn future_grants(
+    inner: &dyn MetadataStore,
+    key: &ObjectKey,
+    at: Timestamp,
+) -> SfResult<Vec<Grant>> {
+    let mut grants = inner.grants()?;
+    // Not those on a permanent object of its name.
+    grants.retain(|g| !is_on(g, key));
+    grant::created(&mut grants, key, at);
+    grants.retain(|g| is_on(g, key));
+    Ok(grants)
+}
+
+/// Removes the files of a stage, as many as can be; the first error.
+fn remove_files(stages: &StageStore, root: &str) -> SfResult<()> {
+    let files = stages.list(root)?;
+    let removed = files.iter().map(|file| stages.remove(&file.key));
+    removed.fold(Ok(()), Result::and)
+}
+
 fn is_on(grant: &Grant, key: &ObjectKey) -> bool {
     matches!(&grant.on, Securable::Object(on) if on == key)
 }
@@ -65,6 +91,13 @@ fn live<'e>(entries: &'e mut [Entry], key: &ObjectKey) -> Option<&'e mut Entry> 
 }
 
 impl Temporary {
+    pub(crate) fn new(sessions: &Arc<Sessions>) -> Self {
+        Self {
+            entries: Mutex::default(),
+            tables: Tables::new(sessions),
+        }
+    }
+
     fn locked(&self) -> SfResult<MutexGuard<'_, Vec<Entry>>> {
         self.entries
             .lock()
@@ -137,11 +170,7 @@ impl Temporary {
             let name: Vec<&str> = parts.map(String::as_str).collect();
             return Err(does_not_exist("Schema", &name.join(".")));
         }
-        // A new object starts with the future grants of its schema.
-        let mut grants = inner.grants()?;
-        grants.retain(|g| !is_on(g, key));
-        grant::created(&mut grants, key, object.created_on);
-        grants.retain(|g| is_on(g, key));
+        let grants = future_grants(inner, key, object.created_on)?;
         let mut entries = self.entries(inner)?;
         let mut created = Created::New;
         if let Some(old) = live(&mut entries, key) {
@@ -255,6 +284,7 @@ impl Temporary {
         inner: &dyn MetadataStore,
         mut grants: Vec<Grant>,
     ) -> SfResult<Vec<Grant>> {
+        grants = self.tables.with_grants(inner, grants)?;
         let entries = self.entries(inner)?;
         let live = entries.iter().filter(|e| e.dropped_on.is_none() && !e.gone);
         for entry in live {
@@ -270,6 +300,7 @@ impl Temporary {
         if !matches!(&*key.kind, grant::ROLE | grant::USER) {
             return Ok(());
         }
+        self.tables.follow(key, new)?;
         for entry in self.locked()?.iter_mut() {
             match new {
                 Some(new) => grant::renamed(&mut entry.grants, key, new),
@@ -281,6 +312,7 @@ impl Temporary {
 
     /// Everything the role `from` owns gets the owner `to`.
     pub(crate) fn reassign(&self, from: &str, to: &str) -> SfResult<()> {
+        self.tables.reassign(from, to)?;
         for entry in self.locked()?.iter_mut() {
             if entry.object.owner == from {
                 entry.object.owner = to.to_string();
@@ -298,13 +330,9 @@ impl Temporary {
         let mut done = Ok(());
         for entry in entries.iter().filter(|e| e.object.key.kind == "STAGE") {
             let root = crate::stage_exec::named_root(&entry.object.key, entry.object.created_on);
-            let removed = stages.list(&root).and_then(|files| {
-                let removed = files.iter().map(|file| stages.remove(&file.key));
-                removed.fold(Ok(()), Result::and)
-            });
-            done = done.and(removed);
+            done = done.and(remove_files(stages, &root));
         }
-        done
+        done.and(self.tables.end(stages))
     }
 }
 
@@ -387,7 +415,7 @@ mod tests {
         f.run("copy into t from @ts file_format = (format_name = pipes)");
         assert_eq!(f.texts("select id, name from t"), [["1", "a"]]);
         assert_eq!(names(&f, "show file formats"), ["PIPES"]);
-        assert!(f.has_files());
+        assert_eq!(f.stage_files("named"), 1);
 
         // Another session neither sees them nor loses its own.
         let other = f.other_session();
@@ -397,7 +425,7 @@ mod tests {
         assert_eq!(names(&other, "show file formats"), Vec::<String>::new());
 
         f.close();
-        assert!(!f.has_files());
+        assert_eq!(f.stage_files("named"), 0);
         assert_eq!(names(&other, "show stages"), ["S", "TS"]);
     }
 

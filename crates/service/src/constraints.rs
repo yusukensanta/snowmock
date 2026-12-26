@@ -76,15 +76,18 @@ impl CatalogExec<'_> {
         let shown = match keys {
             ShownKeys::Primary => show::show_keys(&tables, &ConstraintKind::PrimaryKey),
             ShownKeys::Unique => show::show_keys(&tables, &ConstraintKind::Unique),
-            ShownKeys::Imported => show::show_foreign_keys(self.store, &tables, |_| true)?,
+            ShownKeys::Imported => show::show_foreign_keys(self.store, &tables, |_, _| true)?,
             ShownKeys::Exported => {
                 // Any table can refer to these.
                 let all = self.store.tables(None, None)?;
-                show::show_foreign_keys(self.store, &all, |parent| {
+                show::show_foreign_keys(self.store, &all, |parent, made| {
                     let [d, s, t] = parent;
-                    tables
-                        .iter()
-                        .any(|own| (&own.database, &own.schema, &own.name) == (d, s, t))
+                    let made = snowmock_core::Timestamp::from_micros(made);
+                    tables.iter().any(|own| {
+                        // The key's time tells a temporary table from the one it hides.
+                        (&own.database, &own.schema, &own.name) == (d, s, t)
+                            && own.constraints.iter().any(|c| c.created_on() == made)
+                    })
                 })?
             }
         };
