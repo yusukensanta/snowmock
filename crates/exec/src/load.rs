@@ -950,7 +950,9 @@ pub fn parquet_type(ty: &DataType) -> Option<String> {
         | DataType::UInt8
         | DataType::UInt16
         | DataType::UInt32
-        | DataType::UInt64 => "NUMBER(38, 0)".to_string(),
+        | DataType::UInt64
+        // A column of only NULLs.
+        | DataType::Null => "NUMBER(38, 0)".to_string(),
         DataType::Float16 | DataType::Float32 | DataType::Float64 => "REAL".to_string(),
         DataType::Decimal128(precision, scale) if *scale >= 0 => {
             format!("NUMBER({precision}, {scale})")
@@ -965,8 +967,6 @@ pub fn parquet_type(ty: &DataType) -> Option<String> {
         | DataType::LargeBinary
         | DataType::FixedSizeBinary(_)
         | DataType::BinaryView => "BINARY".to_string(),
-        // A column of only NULLs.
-        DataType::Null => "NUMBER(38, 0)".to_string(),
         DataType::Date32 | DataType::Date64 => "DATE".to_string(),
         DataType::Time32(_) | DataType::Time64(_) => "TIME".to_string(),
         DataType::Timestamp(_, None) => "TIMESTAMP_NTZ".to_string(),
