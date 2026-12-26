@@ -1269,8 +1269,9 @@ mod conformance {
             .drop_object(&stage.key, Timestamp::from_micros(3))
             .unwrap();
         assert_eq!(kept(), 1);
+        // The schema is kept for `UNDROP`, and its dropped versions with it.
         store.drop_schema("D", "S").unwrap();
-        assert_eq!(kept(), 0);
+        assert_eq!(kept(), 1);
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();
     }

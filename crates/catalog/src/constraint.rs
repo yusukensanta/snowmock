@@ -224,14 +224,22 @@ pub fn is_alive(store: &dyn MetadataStore, constraint: &Constraint) -> SfResult<
 }
 
 /// Takes the foreign keys out of `table` whose key is gone ([`is_alive`]), so
-/// that a change of the table finds none that Snowflake doesn't have.
+/// that a change of the table finds none that Snowflake doesn't have. One into
+/// a schema or database that is dropped stays: `UNDROP` brings its key back
+/// (recorded 2026-12-26).
 ///
 /// # Errors
 /// Metadata store failures.
 pub fn drop_dead(store: &dyn MetadataStore, table: &mut Table) -> SfResult<()> {
     let mut alive = Vec::with_capacity(table.constraints.len());
     for constraint in std::mem::take(&mut table.constraints) {
-        if is_alive(store, &constraint)? {
+        let away = match &constraint.kind {
+            ConstraintKind::ForeignKey { table, .. } => {
+                store.schema(&table[0], &table[1])?.is_none()
+            }
+            _ => false,
+        };
+        if away || is_alive(store, &constraint)? {
             alive.push(constraint);
         }
     }
