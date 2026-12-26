@@ -19,8 +19,9 @@
 //! when a window function, a filter or a grouping is in between. [`KeepLimits`] looks for
 //! such a merge in the rule's result. If there is one, it runs the rule again on a plan in
 //! which that limit is an operator of its own. The engine's `LimitPushdown` moves it down
-//! again as far as it can go. Any other sort keeps its limit, so that it holds only the
-//! first `n` rows.
+//! again as far as it can go. A plan without such a merge isn't touched. In one that has it,
+//! any sort with a limit of the same size is treated alike, and one over a join can then
+//! hold all its rows.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
