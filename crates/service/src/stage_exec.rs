@@ -1307,10 +1307,11 @@ fn quoted(name: &str) -> String {
 }
 
 /// The type that a value is cast to for a column of type `ty`: without the
-/// length of a string, which the `INSERT` checks with an error of its own.
+/// length of a string or of bytes, which the `INSERT` checks with an error of its own.
 fn cast_name(ty: SfType) -> String {
     match ty {
         SfType::Varchar { .. } => "VARCHAR".to_string(),
+        SfType::Binary { .. } => "BINARY".to_string(),
         ty => ty.to_string(),
     }
 }

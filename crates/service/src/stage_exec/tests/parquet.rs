@@ -291,6 +291,21 @@ fn dates_times_and_bytes_keep_their_types() {
         "2026-12-24 22:07:08.123 -0800",
     ];
     assert_eq!(f.texts(sql), [row]);
+    // Bytes that are computed go to a BINARY column too.
+    f.run("create table b (b binary)");
+    for item in ["($1:bin)::binary", "iff(true, $1:bin::binary, null)"] {
+        f.run("truncate table b");
+        f.run(&format!(
+            "COPY INTO b FROM (SELECT {item} FROM @p/types) FILE_FORMAT = (FORMAT_NAME = typed) \
+             FORCE = TRUE"
+        ));
+        let rows = f.run("select b from b where b is not null").rows;
+        assert_eq!(rows, [[Value::Binary(b"ab".to_vec())]], "{item}");
+    }
+    f.run("create table short (b binary(1))");
+    let sql = "COPY INTO short FROM (SELECT ($1:bin)::binary FROM @p/types) \
+               FILE_FORMAT = (FORMAT_NAME = typed)";
+    assert_eq!(f.error(sql).code, "100145");
 }
 
 #[test]
