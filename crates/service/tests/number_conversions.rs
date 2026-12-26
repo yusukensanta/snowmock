@@ -248,9 +248,8 @@ fn casts_of_variants_and_booleans() {
     let sql = format!("select ({long})::varchar");
     assert_eq!(texts(&svc, &token, &sql), ["1"]);
     // The value of the error is shown in the session's time zone.
-    svc.execute(&token, "alter session set timezone = 'Asia/Tokyo'")
-        .map_err(|e| e.error.message)
-        .expect("alter session");
+    let set = "alter session set timezone = 'Asia/Tokyo'";
+    assert!(svc.execute(&token, set).is_ok(), "{set}");
     let sql = "select to_variant(to_timestamp_ltz('2024-01-01 00:00:00'))::number";
     let message = svc.execute(&token, sql).err().map(|e| e.error.message);
     let message = message.unwrap_or_default();
