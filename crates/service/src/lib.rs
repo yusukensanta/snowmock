@@ -5360,6 +5360,49 @@ mod tests {
         );
     }
 
+    /// `TIMESTAMP` is always `TIMESTAMP_NTZ` here, so another mapping is
+    /// refused rather than accepted without an effect (#814).
+    #[test]
+    fn another_timestamp_type_mapping_is_refused() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        let code = |change: &str| {
+            let sql = format!("alter session {change}");
+            svc.execute(&token, &sql)
+                .map_or_else(|e| e.error.code.clone(), |_| "ok".into())
+        };
+        for (change, expected) in [
+            ("set timestamp_type_mapping = 'TIMESTAMP_NTZ'", "ok"),
+            ("set timestamp_type_mapping = timestamp_ntz", "ok"),
+            ("unset timestamp_type_mapping", "ok"),
+            (
+                "set timestamp_type_mapping = 'TIMESTAMP_LTZ'",
+                "SNOWMOCK-0001",
+            ),
+            (
+                "set timestamp_type_mapping = 'timestamp_tz'",
+                "SNOWMOCK-0001",
+            ),
+            ("set timestamp_type_mapping = 'DATE'", "001008"),
+        ] {
+            assert_eq!(code(change), expected, "{change}");
+        }
+        let at_login = |value: &str| {
+            let credentials = Credentials {
+                account: Some("acme".into()),
+                user: Some("tester".into()),
+            };
+            let requested = RequestedContext {
+                parameters: vec![("TIMESTAMP_TYPE_MAPPING".into(), value.into())],
+                ..RequestedContext::default()
+            };
+            svc.login(&credentials, &requested)
+                .map_or_else(|e| e.code.clone(), |_| "ok".into())
+        };
+        assert_eq!(at_login("TIMESTAMP_NTZ"), "ok");
+        assert_eq!(at_login("TIMESTAMP_LTZ"), "SNOWMOCK-0001");
+    }
+
     #[test]
     fn a_failed_alter_session_changes_nothing() {
         let svc = service();
