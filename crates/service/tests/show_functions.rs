@@ -117,13 +117,13 @@ fn arguments_are_read_whatever_their_defaults_hold() {
         ("c double precision default 1", "DEFAULT FLOAT", "1"),
         ("a int not null", "NUMBER", "1"),
         (
-            "b varchar default 'a,b', c int",
-            "DEFAULT VARCHAR, NUMBER",
+            "b varchar default 'a,b', c int default 2",
+            "DEFAULT VARCHAR, DEFAULT NUMBER",
             "2",
         ),
         (
-            "b varchar default ')', c int",
-            "DEFAULT VARCHAR, NUMBER",
+            "b varchar default ')', c int default 2",
+            "DEFAULT VARCHAR, DEFAULT NUMBER",
             "2",
         ),
         ("/* first */ a int, -- c, d\n b int", "NUMBER, NUMBER", "2"),

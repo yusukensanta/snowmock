@@ -1,5 +1,6 @@
 //! `PIVOT` over a list of values: a subquery of conditional aggregates, one per
-//! value, grouped by the other columns of the source.
+//! value, grouped by the other columns of the source. (`UNPIVOT` is in
+//! `unpivot.rs`.)
 //!
 //! `using.rs` knows the columns of a source, so it calls [`rewrite`] when it
 //! reaches a `PIVOT`. The names of the result's columns and the errors are those
@@ -142,7 +143,19 @@ pub(crate) fn rewrite(factor: &mut TableFactor, columns: &[String]) -> SfResult<
     output.extend(values.iter().map(|value| value.name.clone()));
     let mut alias = alias.clone().or_else(|| source_alias(table));
     if let Some(alias) = &mut alias {
-        rename(alias, &mut output)?;
+        canon_ident(&mut alias.name);
+        if alias.columns.len() > output.len() {
+            return Err(SfError::new(
+                "001087",
+                "42601",
+                format!(
+                    "SQL compilation error:\nMismatch between number of columns produced by '{}' \
+                     and the number of aliases specified.",
+                    alias.name.value
+                ),
+            ));
+        }
+        rename(alias, &mut output);
     }
     number_outputs(&mut output);
 
@@ -203,7 +216,7 @@ fn group_names(group: &[String]) -> SfResult<Vec<String>> {
 
 /// Gives the repeats of a name other names for the engine, which [`column_name`]
 /// turns back.
-fn number_outputs(output: &mut [String]) {
+pub(crate) fn number_outputs(output: &mut [String]) {
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     for name in output {
         let shown = column_name(name).to_string();
@@ -214,28 +227,15 @@ fn number_outputs(output: &mut [String]) {
 }
 
 /// Gives the first columns the names that `alias` lists, and takes them off it.
-fn rename(alias: &mut TableAlias, output: &mut [String]) -> SfResult<()> {
+pub(crate) fn rename(alias: &mut TableAlias, output: &mut [String]) {
     canon_ident(&mut alias.name);
-    let listed = std::mem::take(&mut alias.columns);
-    if listed.len() > output.len() {
-        return Err(SfError::new(
-            "001087",
-            "42601",
-            format!(
-                "SQL compilation error:\nMismatch between number of columns produced by '{}' and \
-                 the number of aliases specified.",
-                alias.name.value
-            ),
-        ));
-    }
-    for (name, mut column) in output.iter_mut().zip(listed) {
+    for (name, mut column) in output.iter_mut().zip(std::mem::take(&mut alias.columns)) {
         canon_ident(&mut column.name);
         *name = column.name.value;
     }
-    Ok(())
 }
 
-fn item(expr: Expr, name: &str) -> SelectItem {
+pub(crate) fn item(expr: Expr, name: &str) -> SelectItem {
     SelectItem::ExprWithAlias {
         expr,
         alias: quoted(name),
@@ -243,7 +243,7 @@ fn item(expr: Expr, name: &str) -> SelectItem {
 }
 
 /// A table factor to leave behind while the source moves.
-fn empty_table() -> TableFactor {
+pub(crate) fn empty_table() -> TableFactor {
     TableFactor::Table {
         name: ObjectName::from(Vec::<Ident>::new()),
         alias: None,
@@ -259,7 +259,7 @@ fn empty_table() -> TableFactor {
     }
 }
 
-fn template(sql: &str) -> SfResult<Query> {
+pub(crate) fn template(sql: &str) -> SfResult<Query> {
     let statements = Parser::parse_sql(&SnowflakeDialect {}, sql).ok();
     match statements.and_then(|mut statements| statements.pop()) {
         Some(sqlparser::ast::Statement::Query(query)) => Ok(*query),
@@ -268,7 +268,7 @@ fn template(sql: &str) -> SfResult<Query> {
 }
 
 /// The call in `SELECT <name>(1)`, to fill in.
-fn call_of(sql: &str) -> SfResult<Function> {
+pub(crate) fn call_of(sql: &str) -> SfResult<Function> {
     let query = template(sql)?;
     let SetExpr::Select(select) = *query.body else {
         return Err(SfError::internal("a template that is no SELECT"));
@@ -279,7 +279,7 @@ fn call_of(sql: &str) -> SfResult<Function> {
     }
 }
 
-fn set_arguments(function: &mut Function, args: Vec<Expr>) {
+pub(crate) fn set_arguments(function: &mut Function, args: Vec<Expr>) {
     if let FunctionArguments::List(list) = &mut function.args {
         list.args = args
             .into_iter()
@@ -538,7 +538,7 @@ fn number(digits: &str) -> Option<String> {
 
 /// The alias of the result when the `PIVOT` has none: the name that reaches the
 /// source.
-fn source_alias(table: &TableFactor) -> Option<TableAlias> {
+pub(crate) fn source_alias(table: &TableFactor) -> Option<TableAlias> {
     match table {
         TableFactor::Table {
             alias: Some(alias), ..
@@ -550,7 +550,9 @@ fn source_alias(table: &TableFactor) -> Option<TableAlias> {
             let last = name.0.last().and_then(|part| part.as_ident());
             last.map(|id| crate::using::new_alias(&id.value))
         }
-        TableFactor::Pivot { table, .. } => source_alias(table),
+        TableFactor::Pivot { table, .. } | TableFactor::Unpivot { table, .. } => {
+            source_alias(table)
+        }
         _ => None,
     }
 }

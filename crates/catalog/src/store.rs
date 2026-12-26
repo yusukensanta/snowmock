@@ -61,6 +61,10 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     /// Schemas of one database, or of all databases, ordered by database then name.
     fn schemas(&self, database: Option<&str>) -> SfResult<Vec<Schema>>;
 
+    /// Gives a database, or its schema `schema`, a new comment. False when
+    /// there is none.
+    fn set_comment(&self, database: &str, schema: Option<&str>, comment: &str) -> SfResult<bool>;
+
     /// Creates a table. Errors with 002003 if the schema does not exist.
     fn create_table(&self, table: Table, mode: CreateMode) -> SfResult<Created>;
     /// Creates a table that has `parts` from the start, unless it exists and

@@ -992,6 +992,17 @@ impl Resolver<'_> {
     /// Leaves staged files out of what the `*` in `OBJECT_CONSTRUCT(*)` stands
     /// for: it shows nothing of a location (recorded 2026-12-26).
     fn star(&self, function: &mut Function) -> SfResult<()> {
+        let with_options = star::of_all(function).is_some() && star::of_object(function).is_none();
+        if with_options
+            && self
+                .frames
+                .last()
+                .is_some_and(|frame| frame.visible().iter().any(|s| s.staged().is_some()))
+        {
+            return Err(SfError::not_supported(
+                "OBJECT_CONSTRUCT(* …) with options over a staged location",
+            ));
+        }
         let table = match star::of_object(function) {
             None => return Ok(()),
             Some(star::Star::All) => None,

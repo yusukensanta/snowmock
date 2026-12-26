@@ -107,8 +107,12 @@ def test_a_view_that_cannot_be_read_and_a_view_that_is_written_to(cur):
     with pytest.raises(DatabaseError) as err:
         cur.execute("select * from no_such_view")
     assert (err.value.errno, err.value.sqlstate) == (2003, "42S02")
-    # snowmock checks a view's query when the view is read (Snowflake: when it is created).
+    with pytest.raises(DatabaseError) as err:
+        cur.execute("create view broken as select * from nowhere")
+    assert (err.value.errno, err.value.sqlstate) == (2003, "42S02")
+    cur.execute("create table nowhere (x int)")
     cur.execute("create view broken as select * from nowhere")
+    cur.execute("drop table nowhere")
     with pytest.raises(DatabaseError) as err:
         cur.execute("select * from broken")
     assert (err.value.errno, err.value.sqlstate) == (2037, "42601")

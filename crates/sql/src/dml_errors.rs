@@ -98,6 +98,58 @@ impl Tokens {
         self.unexpected(&[at.unwrap_or(self.end())])
     }
 
+    /// Snowflake's error for an `INSERT ALL` or `INSERT FIRST` whose first
+    /// clause is none that it can begin with (all recorded 2026-12-26).
+    pub(crate) fn multi_table_insert(&self) -> Option<SfError> {
+        let kind = 1 + usize::from(self.is(1, "OVERWRITE"));
+        if !self.is(0, "INSERT") || !(self.is(kind, "ALL") || self.is(kind, "FIRST")) {
+            return None;
+        }
+        let at = kind + 1;
+        let (code, place_of, text) = if self.is(at, "ELSE") {
+            (
+                "001036",
+                at,
+                "Invalid multi-table insert: must provide insert case prior to ELSE.",
+            )
+        } else if self.is(at, "INTO") && self.condition_after(at) {
+            (
+                "001033",
+                at,
+                "Conditional multi-table insert must begin with a condition.",
+            )
+        } else {
+            return None;
+        };
+        let start = self.0.get(place_of)?.span.start;
+        Some(SfError::new(
+            code,
+            "42601",
+            format!("SQL compilation error: error {}\n{text}", place(start)),
+        ))
+    }
+
+    /// Whether a `WHEN` of a multi-table `INSERT` comes after the clauses
+    /// that begin at `from`: one outside brackets and `CASE`, before the query.
+    fn condition_after(&self, from: usize) -> bool {
+        let mut depth = 0usize;
+        for n in from..self.0.len() {
+            if self.is_token(n, &Token::LParen) {
+                depth += 1;
+            } else if self.is_token(n, &Token::RParen) {
+                depth = depth.saturating_sub(1);
+            } else if depth == 0 {
+                if self.is(n, "SELECT") || self.is(n, "WITH") || self.is(n, "CASE") {
+                    return false;
+                }
+                if self.is(n, "WHEN") {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// The last `word` outside brackets.
     fn rfind_outside(&self, word: &str) -> Option<usize> {
         let mut depth = 0usize;

@@ -213,7 +213,7 @@ impl ExprPlanner for Planner {
     }
 }
 
-fn sf(e: SfError) -> DataFusionError {
+pub(crate) fn sf(e: SfError) -> DataFusionError {
     DataFusionError::External(Box::new(e))
 }
 

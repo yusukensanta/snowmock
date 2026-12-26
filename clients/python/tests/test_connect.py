@@ -611,3 +611,22 @@ def test_values_tables_can_be_joined_without_aliases(conn):
     cur = conn.cursor()
     cur.execute("select * from values (1) cross join values (2)")
     assert cur.fetchall() == [(1, 2)]
+
+
+def test_context_functions_of_the_connection(connect):
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute("select current_client(), current_ip_address(), current_statement()")
+        client, address, statement = cur.fetchone()
+    assert client.startswith("PythonConnector ")
+    assert address == "127.0.0.1"
+    assert statement.startswith("select current_client()")
+
+
+def test_context_functions_in_statements(connect):
+    with connect(user="alice", role="sysadmin") as conn, conn.cursor() as cur:
+        cur.execute("create or replace database py_ctx")
+        cur.execute("create table t (who varchar default current_user(), r varchar)")
+        cur.execute("insert into t (r) values (current_role())")
+        cur.execute("create view v as select who, r, current_schema() s from t")
+        row = cur.execute("select * from v where who = current_user()").fetchone()
+    assert row == ("ALICE", "SYSADMIN", "PUBLIC")

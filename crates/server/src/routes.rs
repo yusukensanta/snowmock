@@ -19,7 +19,7 @@ use snowmock_protocol::login::{LoginQuery, LoginRequest, LoginResponseData};
 use snowmock_protocol::query::{QueryQuery, QueryRequest};
 use snowmock_service::{Credentials, RequestedContext, Service, Transfer};
 
-use crate::client::Client;
+use crate::client::{Client, PeerAddress};
 use crate::wire;
 
 /// Shared state for all handlers.
@@ -74,6 +74,7 @@ pub(crate) async fn login(
     State(state): State<AppState>,
     Query(query): Query<LoginQuery>,
     client: Client,
+    peer: PeerAddress,
     body: Bytes,
 ) -> Response {
     let req: LoginRequest = match parse_body(&body) {
@@ -90,13 +91,21 @@ pub(crate) async fn login(
         account: req.data.account_name.clone(),
         user: req.data.login_name.clone(),
     };
-    let requested = RequestedContext {
-        role: query.role_name,
-        warehouse: query.warehouse,
-        database: query.database_name,
-        schema: query.schema_name,
-        parameters: wire::parameter_texts(&req.data.session_parameters),
-    };
+    let requested =
+        RequestedContext {
+            role: query.role_name,
+            warehouse: query.warehouse,
+            database: query.database_name,
+            schema: query.schema_name,
+            parameters: wire::parameter_texts(&req.data.session_parameters),
+            client: req.data.client_app_id.as_deref().map(|app| {
+                match &req.data.client_app_version {
+                    Some(version) => format!("{app} {version}"),
+                    None => app.to_string(),
+                }
+            }),
+            ip_address: peer.0,
+        };
     match state.service.login(&creds, &requested) {
         Ok(out) => Json(Envelope::ok(LoginResponseData::new(
             out.session_token,

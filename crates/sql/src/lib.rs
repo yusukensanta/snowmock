@@ -23,14 +23,17 @@ mod aggregates;
 mod aliases;
 mod alter_actions;
 mod ambiguous;
+mod calls;
 mod clone;
 mod cluster;
 mod comment;
+mod cte_names;
 mod ctes;
 mod ddl;
 mod default_value;
 mod dml;
 mod dml_errors;
+mod double_dot;
 mod flatten;
 mod functions;
 mod generic;
@@ -38,6 +41,7 @@ mod getnextval;
 pub mod grant;
 mod identifier_fn;
 mod ignored;
+mod insert_multi;
 mod key_options;
 mod lexical;
 mod like_any;
@@ -54,6 +58,7 @@ mod results;
 mod select;
 mod sequence;
 mod session;
+mod session_functions;
 mod show;
 mod source;
 pub mod stage;
@@ -63,6 +68,7 @@ mod star;
 mod transaction;
 mod types;
 mod unnamed;
+mod unpivot;
 mod using;
 mod variable;
 mod views;
@@ -75,16 +81,21 @@ use snowmock_catalog::{ColumnDef, CreateMode, TableKind};
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use sqlparser::ast::Statement;
 
+pub use calls::{
+    CallValue, Filling, FunctionBody, FunctionCall, PROBE, constant_type_of, default_calls,
+    function_body, is_script, with_default_calls,
+};
 pub use cluster::{ClusterKey, KeyColumn, TableOptions};
 pub use ddl::duplicate_column;
 pub use default_value::EngineExpr;
 pub use functions::{
-    CALL, ITEM, LIKE_ESCAPE, LIKE_PATTERN, NO_WINDOW, UNKNOWN, WINDOW, WINDOW_ONLY, is_function,
-    unknown_function,
+    CALL, ITEM, LIKE_ESCAPE, LIKE_PATTERN, NO_WINDOW, UNKNOWN, UNPIVOT, WINDOW, WINDOW_ONLY,
+    is_function, unknown_function,
 };
 pub use generic::ObjectAlter;
 pub use getnextval::PER_ROW;
 pub use identifier_fn::{Given, Named, resolve_identifiers};
+pub use insert_multi::{IntoRows, MultiInsert, MultiInto, MultiRows, SOURCE_ROWS};
 pub use key_options::KeyOptions;
 pub use limits::{is_large, stack_size};
 pub use marked::mark_arguments;
@@ -102,6 +113,7 @@ pub use sequence::{
     expr_sequences, nextval_call,
 };
 pub use session::{SessionChange, SessionValue};
+pub use session_functions::{SessionCalls, default_session_calls, default_with_session};
 pub use staged::{Keys, METADATA as STAGED_METADATA, StagedRead, keys_read};
 pub use star::is_own_column;
 pub use types::sf_type as type_of;
@@ -130,10 +142,50 @@ pub enum ContextFunction {
     Schema,
     /// `CURRENT_SESSION()`
     Session,
+    /// `CURRENT_REGION()`
+    Region,
+    /// `CURRENT_ACCOUNT_NAME()`
+    AccountName,
+    /// `CURRENT_ORGANIZATION_NAME()`
+    OrganizationName,
+    /// `CURRENT_CLIENT()`
+    Client,
+    /// `CURRENT_IP_ADDRESS()`
+    IpAddress,
+    /// `CURRENT_STATEMENT()`
+    Statement,
+    /// `CURRENT_TRANSACTION()`
+    Transaction,
+    /// `LAST_TRANSACTION()`
+    LastTransaction,
+    /// `CURRENT_AVAILABLE_ROLES()`
+    AvailableRoles,
+    /// `CURRENT_SCHEMAS()`
+    Schemas,
+    /// `CURRENT_ROLE_TYPE()`
+    RoleType,
+    /// `INVOKER_ROLE()`
+    InvokerRole,
 }
 
 impl ContextFunction {
-    fn from_name(name: &str) -> Option<Self> {
+    /// The older ones, which snowmock also takes without parentheses.
+    fn may_omit_parentheses(self) -> bool {
+        matches!(
+            self,
+            Self::Version
+                | Self::Account
+                | Self::User
+                | Self::Role
+                | Self::SecondaryRoles
+                | Self::Warehouse
+                | Self::Database
+                | Self::Schema
+                | Self::Session
+        )
+    }
+
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
         Some(match name.to_ascii_uppercase().as_str() {
             "CURRENT_VERSION" => Self::Version,
             "CURRENT_ACCOUNT" => Self::Account,
@@ -144,6 +196,18 @@ impl ContextFunction {
             "CURRENT_DATABASE" => Self::Database,
             "CURRENT_SCHEMA" => Self::Schema,
             "CURRENT_SESSION" => Self::Session,
+            "CURRENT_REGION" => Self::Region,
+            "CURRENT_ACCOUNT_NAME" => Self::AccountName,
+            "CURRENT_ORGANIZATION_NAME" => Self::OrganizationName,
+            "CURRENT_CLIENT" => Self::Client,
+            "CURRENT_IP_ADDRESS" => Self::IpAddress,
+            "CURRENT_STATEMENT" => Self::Statement,
+            "CURRENT_TRANSACTION" => Self::Transaction,
+            "LAST_TRANSACTION" => Self::LastTransaction,
+            "CURRENT_AVAILABLE_ROLES" => Self::AvailableRoles,
+            "CURRENT_SCHEMAS" => Self::Schemas,
+            "CURRENT_ROLE_TYPE" => Self::RoleType,
+            "INVOKER_ROLE" => Self::InvokerRole,
             _ => return None,
         })
     }
@@ -164,6 +228,8 @@ pub enum ConstExpr {
     },
     /// A value from the session context.
     Context(ContextFunction),
+    /// `IS_ROLE_IN_SESSION('name')`.
+    RoleInSession(String),
     /// A bind variable, supplied with the request.
     Bind {
         /// 1-based position in the request's bindings.
@@ -659,6 +725,19 @@ pub enum Compiled {
     /// `MERGE INTO t USING s ON ... WHEN ...`, `UPDATE t SET c = expr [, ...]
     /// [FROM ...] [WHERE ...]` and `DELETE FROM t [USING ...] [WHERE ...]`
     Merge(Box<Merge>),
+    /// `INSERT [OVERWRITE] ALL | FIRST`
+    MultiInsert(Box<MultiInsert>),
+    /// `COMMENT [IF EXISTS] ON DATABASE | SCHEMA name IS '<text>'`
+    CommentContainer {
+        /// The database, or the schema (one or two parts).
+        name: ObjName,
+        /// Whether it is a schema.
+        schema: bool,
+        /// `IF EXISTS`.
+        if_exists: bool,
+        /// The comment.
+        comment: String,
+    },
     /// `TRUNCATE [TABLE] [IF EXISTS] t`
     Truncate {
         /// The table to empty.
@@ -756,6 +835,9 @@ impl Compiled {
 pub fn compile(sql: &str) -> SfResult<Compiled> {
     // Before anything reads the text: none of it runs when this refuses it.
     lexical::check(sql)?;
+    // `database..name` for every reader that follows.
+    let written = double_dot::written_out(sql);
+    let sql = written.as_deref().unwrap_or(sql);
     if let Some(begin) = transaction::compile(sql) {
         return Ok(begin);
     }
@@ -800,7 +882,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     types::check_casts(&stmt)?;
     star::check(&stmt)?;
     check_functions(&stmt)?;
-    query::check_recursions(&stmt)?;
+    cte_names::check(&stmt)?;
     match stmt {
         // Engine-free SELECT statements (constants, context functions, binds) first;
         // anything else is a query for the engine.
@@ -838,6 +920,9 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
 }
 
 fn insert_statement(insert: sqlparser::ast::Insert, sql: &str) -> SfResult<Compiled> {
+    if insert.multi_table_insert_type.is_some() {
+        return insert_multi::compile(insert, sql);
+    }
     let sqlparser::ast::TableObject::TableName(table) = &insert.table else {
         return Err(SfError::not_supported("INSERT INTO TABLE(<function>)"));
     };
@@ -1460,8 +1545,34 @@ mod tests {
         };
         let facts = properties
             .iter()
+            .filter(|(k, _)| *k != snowmock_catalog::routine::PARAMETERS)
             .filter_map(|(k, v)| Some(format!("{}={v}", k.strip_prefix("snowmock.")?)));
         (facts.collect(), comment)
+    }
+
+    #[test]
+    fn a_function_keeps_the_types_and_defaults_of_its_parameters() {
+        use snowmock_catalog::routine::{PARAMETERS, parameters};
+        let Compiled::CreateObject { properties, .. } = compiled(
+            "create function f(x number(10, 2), \"y z\" varchar(3) default 'it''s, \\\\ ok', v array default [1, (2)], \
+             d int not null default 1 + 1) returns int as 'x'",
+        ) else {
+            panic!("not generic")
+        };
+        let found = parameters(&properties[PARAMETERS]);
+        let found: Vec<_> = found
+            .iter()
+            .map(|p| (p.name.as_str(), p.ty.as_str(), p.default.as_deref()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("X", "number(10, 2)", None),
+                ("y z", "varchar(3)", Some("'it''s, \\\\ ok'")),
+                ("V", "array", Some("[1, (2)]")),
+                ("D", "int", Some("1 + 1")),
+            ]
+        );
     }
 
     #[test]
@@ -1537,7 +1648,7 @@ mod tests {
         );
         assert_eq!(
             facts(" create view v as\n select 1 ").0,
-            ["text=create view v as\n select 1"]
+            ["text=create view v as\n select 1", "text_name=12:13"]
         );
     }
 

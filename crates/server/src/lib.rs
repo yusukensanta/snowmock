@@ -110,7 +110,8 @@ pub async fn serve(addr: SocketAddr, data_dir: Option<&std::path::Path>) -> anyh
     ));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(address = %listener.local_addr()?, version = VERSION, "snowmock listening");
-    axum::serve(listener, router(service))
+    let app = router(service).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     tracing::info!("snowmock stopped");
