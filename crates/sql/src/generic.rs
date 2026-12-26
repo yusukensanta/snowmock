@@ -371,7 +371,7 @@ fn arguments(c: &mut Cursor<'_>, named: bool) -> SfResult<Arguments> {
         };
         let default = if has_default { "DEFAULT " } else { "" };
         types.push(sf_type(ty_text).map_or_else(
-            |_| ty_text.to_ascii_uppercase(),
+            |_| with_one_blank(ty_text),
             |t| {
                 t.to_string()
                     .split('(')
@@ -393,6 +393,24 @@ fn arguments(c: &mut Cursor<'_>, named: bool) -> SfResult<Arguments> {
         named: list(&with_names),
         marked: list(&marked),
     })
+}
+
+/// A type that snowmock doesn't model, as Snowflake shows it in a signature,
+/// whatever blanks it was written with: `VECTOR(FLOAT, 3)`.
+fn with_one_blank(written: &str) -> String {
+    let words: Vec<&str> = written.split_whitespace().collect();
+    let mut out = words.join(" ").to_ascii_uppercase();
+    for (from, to) in [
+        (" (", "("),
+        ("( ", "("),
+        (" )", ")"),
+        (" ,", ","),
+        (", ", ","),
+        (",", ", "),
+    ] {
+        out = out.replace(from, to);
+    }
+    out
 }
 
 /// A return type as Snowflake shows it: `INT` is `NUMBER(38,0)`, and a string
@@ -496,8 +514,9 @@ fn split_arguments(tokens: &[Token]) -> Vec<(String, bool)> {
     let mut done = false;
     for token in tokens {
         match token {
-            Token::LParen => depth += 1,
-            Token::RParen => depth = depth.saturating_sub(1),
+            // A default can be an array or an object.
+            Token::LParen | Token::LBracket | Token::LBrace => depth += 1,
+            Token::RParen | Token::RBracket | Token::RBrace => depth = depth.saturating_sub(1),
             Token::Comma if depth == 0 => {
                 found.push((String::new(), false));
                 done = false;
