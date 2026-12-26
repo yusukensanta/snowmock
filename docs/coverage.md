@@ -810,6 +810,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`UNDROP TAG`](https://docs.snowflake.com/en/sql-reference/sql/undrop-tag) | Stored only |
 | [`UNDROP TYPE`](https://docs.snowflake.com/en/sql-reference/sql/undrop-type) | Stored only |
 | [`UNDROP VARIABLE`](https://docs.snowflake.com/en/sql-reference/sql/undrop-variable) | Stored only |
+| [`UNPIVOT`](https://docs.snowflake.com/en/sql-reference/constructs/unpivot) | Emulated |
 | [`UNSET`](https://docs.snowflake.com/en/sql-reference/sql/unset) | Emulated |
 | [`UPDATE`](https://docs.snowflake.com/en/sql-reference/sql/update) | Emulated |
 | [`USE <object>`](https://docs.snowflake.com/en/sql-reference/sql/use) | Not supported |

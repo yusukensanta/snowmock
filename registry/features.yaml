@@ -42,6 +42,14 @@
   crate: snowmock-sql
   internals_note: docs/internals/pivot.md
 
+- id: sql.unpivot
+  kind: command
+  name: UNPIVOT
+  docs: https://docs.snowflake.com/en/sql-reference/constructs/unpivot
+  level: L2
+  crate: snowmock-sql
+  internals_note: docs/internals/pivot.md
+
 - id: sql.drop_database
   kind: command
   docs: https://docs.snowflake.com/en/sql-reference/sql/drop-database

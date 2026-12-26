@@ -1,4 +1,4 @@
-# PIVOT
+# PIVOT and UNPIVOT
 
 Recorded on Snowflake 2026-12-26 (#654).
 
@@ -16,12 +16,24 @@ Recorded on Snowflake 2026-12-26 (#654).
 - An alias after the clause can list new names for the first columns (`AS p (e, j)`); more names than columns is `001087`.
 - A function that is no aggregate fails with `001086`, an unknown column with `000904`.
 
+[`UNPIVOT`](https://docs.snowflake.com/en/sql-reference/constructs/unpivot) turns columns into rows:
+
+- The result has the columns that aren't listed, then the name column and the value column. Each row of the source gives a row per listed column; without `INCLUDE NULLS` those with a `NULL` value are left out.
+- The name column is a `VARCHAR` of the column's name, or of its alias in the list (`b AS cee` gives `CEE`, `b AS "Bee"` gives `Bee`). A string as alias, a qualified column and an expression are syntax errors.
+- The listed columns have to be of one type, with the same precision and scale (`001090`). Strings of other lengths are one type; the value has the longest.
+- A new column named like any column of the source fails with `002025`.
+- An alias after the clause can rename the first columns; names beyond the columns are ignored.
+
 ## How snowmock does it
 
 `crates/sql/src/pivot.rs` replaces the clause with a subquery: the other columns, and per value the aggregate over `CASE WHEN <column> IS NOT DISTINCT FROM <value> THEN <argument> END`, with `GROUP BY` of the other columns. The columns of the source have to be known for that, so `using.rs`, which already follows them through subqueries, joins and `WITH` queries, calls it.
 
+`unpivot.rs` joins the source with one row per listed column, holding its place and name, and `snowmock_unpivot` (`crates/exec/src/unpivot.rs`) picks the value of that column. The function checks the types while the query is planned.
+
 ## Differences
 
+- Number literals in a subquery that `UNPIVOT` reads are of one type here (`SELECT 1 a, 100 b`), where Snowflake gives each the precision of its digits and fails.
+- The rows of `UNPIVOT` can come in another order without an `ORDER BY`.
 - Not supported (`SNOWMOCK-0001`):
   - `IN (ANY …)` and `IN (<subquery>)`;
   - a source whose columns aren't known (a table function's);
@@ -38,4 +50,5 @@ Recorded on Snowflake 2026-12-26 (#654).
 create table s (emp int, month varchar, amount number(10,2));
 insert into s values (1, 'JAN', 10), (1, 'FEB', 20), (2, 'JAN', 5);
 select * from s pivot (sum(amount) for month in ('JAN', 'FEB') default on null (0));
+select * from (select 1 as id, 2 as a, 3 as b) unpivot (v for n in (a, b));
 ```

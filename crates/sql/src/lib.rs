@@ -61,6 +61,7 @@ mod star;
 mod transaction;
 mod types;
 mod unnamed;
+mod unpivot;
 mod using;
 mod variable;
 mod views;
@@ -77,8 +78,8 @@ pub use cluster::{ClusterKey, KeyColumn, TableOptions};
 pub use ddl::duplicate_column;
 pub use default_value::EngineExpr;
 pub use functions::{
-    CALL, ITEM, LIKE_ESCAPE, LIKE_PATTERN, NO_WINDOW, UNKNOWN, WINDOW, WINDOW_ONLY, is_function,
-    unknown_function,
+    CALL, ITEM, LIKE_ESCAPE, LIKE_PATTERN, NO_WINDOW, UNKNOWN, UNPIVOT, WINDOW, WINDOW_ONLY,
+    is_function, unknown_function,
 };
 pub use generic::ObjectAlter;
 pub use getnextval::PER_ROW;
