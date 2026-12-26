@@ -631,6 +631,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     }
     let stmt = statements.remove(0);
     ignored::check(&stmt)?;
+    types::check_casts(&stmt)?;
     star::check(&stmt)?;
     flatten::check(&stmt)?;
     match stmt {
