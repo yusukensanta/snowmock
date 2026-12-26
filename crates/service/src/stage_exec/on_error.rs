@@ -13,7 +13,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use snowmock_catalog::LoadedFile;
 use snowmock_core::{SfError, SfResult, SfType, Value};
-use snowmock_exec::{ColumnSpec, HeldColumn, OWN_TEXT, Refused, SessionFormats, load, refused};
+use snowmock_exec::{
+    ColumnSpec, HeldColumn, OWN_TEXT, Refused, SessionFormats, Texts, load, refused,
+};
 use snowmock_sql::Compiled;
 use snowmock_sql::stage::{CopyInto, OptionValue};
 use snowmock_storage::stage::StageStore;
@@ -576,7 +578,7 @@ impl CatalogExec<'_> {
         let held = self.held_records((job.plan, job.typed), &read.cells, read, true)?;
         let from = records_from(job.copy.alias.as_deref());
         let binds = self.binds;
-        let exec = self.with_held(binds, vec![held]);
+        let exec = self.with_held(binds, vec![held], read.texts());
         let texts = exec.text_items(job.plan, job.typed, &from)?;
         let mut items = inserted_items(job.plan, job.typed, (read.objects(), read.parquet), &texts);
         items.push(quoted(ROW));
@@ -613,7 +615,9 @@ impl CatalogExec<'_> {
             fill: None,
         };
         let values = &read.cells[index];
-        let mut found: Vec<(usize, SfError)> = refused(&spec, values, &self.statement_time())?
+        let mut time = self.statement_time();
+        time.formats = time.formats.for_texts(read.texts());
+        let mut found: Vec<(usize, SfError)> = refused(&spec, values, &time)?
             .into_iter()
             .map(|r| (r.row, r.error))
             .collect();
@@ -860,7 +864,9 @@ impl CatalogExec<'_> {
             return Err(SfError::internal("the rows of a COPY are no query"));
         };
         let binds = self.binds;
-        let mut out = self.with_held(binds, vec![held]).run_query(query)?;
+        let mut out = self
+            .with_held(binds, vec![held], Texts::Session)
+            .run_query(query)?;
         out.scan = None;
         Ok(out)
     }

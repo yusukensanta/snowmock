@@ -16,6 +16,7 @@
 use crate::ctes::Ctes;
 use crate::default_value::EngineExpr;
 use crate::flatten;
+use crate::functions;
 use crate::limits::{self, Budget};
 use crate::placeholder::{Placeholder, Positions};
 use crate::print::sql_text;
@@ -154,6 +155,7 @@ impl VisitorMut for Normalize<'_> {
             canon_using(from);
             flatten::joins(from);
         }
+        functions::refuse_row(select);
         ControlFlow::Continue(())
     }
 
@@ -191,6 +193,10 @@ impl VisitorMut for Normalize<'_> {
         if self.staged {
             crate::staged::field(expr);
         }
+        // The engine's `unnest`, which Snowflake doesn't have, reads what `FLATTEN` became.
+        if flatten::is_column(expr) {
+            return ControlFlow::Continue(());
+        }
         match expr {
             Expr::Identifier(id) => canon_ident(id),
             Expr::CompoundIdentifier(ids) => ids.iter_mut().for_each(canon_ident),
@@ -206,6 +212,8 @@ impl VisitorMut for Normalize<'_> {
                 if let Some(crate::star::Star::Of(table)) = crate::star::of_object(f) {
                     canon_name(table);
                 }
+                functions::refuse_unknown(f);
+                functions::default_frame(f);
             }
             Expr::Like {
                 escape_char: None,
@@ -216,7 +224,7 @@ impl VisitorMut for Normalize<'_> {
                 escape_char: None,
                 pattern,
                 ..
-            } => plain_backslashes(pattern),
+            } => functions::plain_backslashes(pattern),
             Expr::Cast {
                 kind,
                 expr: inner,
@@ -248,48 +256,8 @@ impl VisitorMut for Normalize<'_> {
         array_agg_order(expr);
         decode_case(expr);
         case_marker(expr);
+        functions::regexp_operator(expr);
         ControlFlow::Continue(())
-    }
-}
-
-/// Escapes the backslashes that constants bring into the `pattern` of a `LIKE` without
-/// `ESCAPE`: they are plain text on Snowflake (recorded, #384) and escapes in the engine.
-fn plain_backslashes(pattern: &mut Expr) {
-    use sqlparser::ast::{DollarQuotedString, Value};
-    match pattern {
-        Expr::Nested(inner) => plain_backslashes(inner),
-        Expr::Tuple(patterns) => patterns.iter_mut().for_each(plain_backslashes),
-        Expr::Value(value) => {
-            if let Value::SingleQuotedString(text)
-            | Value::DollarQuotedString(DollarQuotedString { value: text, .. }) =
-                &mut value.value
-            {
-                *text = text.replace('\\', r"\\");
-            }
-        }
-        _ => {
-            let found = sqlparser::ast::visit_expressions(pattern, |expr| match expr {
-                Expr::Value(value) if text_of(&value.value).contains('\\') => {
-                    ControlFlow::Break(())
-                }
-                _ => ControlFlow::Continue(()),
-            });
-            if found.is_break() {
-                let text = |text: &str| Expr::value(Value::SingleQuotedString(text.into()));
-                let source = std::mem::replace(pattern, Expr::value(Value::Null));
-                *pattern = call("replace", vec![source, text(r"\"), text(r"\\")]);
-            }
-        }
-    }
-}
-
-/// The text of a string constant, or nothing.
-fn text_of(value: &sqlparser::ast::Value) -> &str {
-    use sqlparser::ast::Value;
-    match value {
-        Value::SingleQuotedString(text) => text,
-        Value::DollarQuotedString(dollar) => &dollar.value,
-        _ => "",
     }
 }
 
@@ -978,7 +946,8 @@ fn ceil_floor(expr: &mut Expr) {
 
 /// `CEIL(x, k)` and `FLOOR(x, k)` with a scale that is not a plain number
 /// (`-1`, `y::int`, a column) are read as calls of a function named `ceil` or
-/// `floor`: rename them like the form with a plain number.
+/// `floor`, and so is a quoted name (`"CEIL"(x)`): rename them like the form with a
+/// plain number.
 fn scaled_ceil_floor(f: &mut Function) {
     let [ObjectNamePart::Identifier(name)] = f.name.0.as_slice() else {
         return;
@@ -996,7 +965,7 @@ fn scaled_ceil_floor(f: &mut Function) {
         && f.within_group.is_empty()
         && list.clauses.is_empty()
         && list.duplicate_treatment.is_none()
-        && list.args.len() == 2
+        && (1..=2).contains(&list.args.len())
         && list
             .args
             .iter()
@@ -1834,7 +1803,15 @@ impl BindLiteral {
             Self::Number(n) => V::Number(n, false),
             Self::Text(t) => string_literal(t),
             Self::Boolean(b) => V::Boolean(b),
-            Self::Cast { text, ty } => return cast_expr(text, &ty),
+            Self::Cast { text, ty } => {
+                // Bytes are read alike whatever BINARY_INPUT_FORMAT is.
+                let literal = if ty == "BINARY" {
+                    V::HexStringLiteral
+                } else {
+                    string_literal
+                };
+                return cast_expr(text.map(literal), &ty);
+            }
         }))
     }
 }
@@ -1861,14 +1838,14 @@ pub(crate) fn string_literal(text: String) -> sqlparser::ast::Value {
 /// `CAST(<text> AS <ty>)`, normalised like any cast in a query. The text is
 /// put into the tree as a value, never re-read as SQL, so no character in it
 /// (quotes, backslashes) can change its meaning.
-fn cast_expr(text: Option<String>, ty: &str) -> snowmock_core::SfResult<Expr> {
+fn cast_expr(value: Option<sqlparser::ast::Value>, ty: &str) -> snowmock_core::SfResult<Expr> {
     let sql = format!("CAST(NULL AS {ty})");
     let mut expr = sqlparser::parser::Parser::new(&sqlparser::dialect::SnowflakeDialect {})
         .try_with_sql(&sql)
         .and_then(|mut p| p.parse_expr())
         .map_err(|e| snowmock_core::SfError::internal(format!("{sql}: {e}")))?;
-    if let (Some(text), Expr::Cast { expr: inner, .. }) = (text, &mut expr) {
-        **inner = Expr::value(string_literal(text));
+    if let (Some(value), Expr::Cast { expr: inner, .. }) = (value, &mut expr) {
+        **inner = Expr::value(value);
     }
     let _ = VisitMut::visit(
         &mut expr,
@@ -2526,7 +2503,7 @@ mod tests {
             assert!(sql.contains(want), "{want} in {sql}");
         }
         // A scale is passed on; a date part is left for the engine to refuse;
-        // a quoted name is another function.
+        // a quoted name in upper case is the same function.
         assert!(sql.contains("snowmock_ceil(\"A\", 1)"), "{sql}");
         // Any other scale, with the name as written.
         assert!(
@@ -2540,7 +2517,10 @@ mod tests {
             "{sql}"
         );
         assert!(sql.contains("TO DAY"), "{sql}");
-        assert!(sql.contains("\"CEIL\"(\"A\")"), "{sql}");
+        assert!(
+            sql.contains(r#"snowmock_ceil("A") AS """CEIL""(A)""#),
+            "{sql}"
+        );
         assert!(sql.ends_with("LIMIT 1 OFFSET 2"), "{sql}");
     }
 
