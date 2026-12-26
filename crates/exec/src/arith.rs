@@ -366,6 +366,11 @@ fn check_dates(op: Op, left: &Expr, right: &Expr, schema: &DFSchema) -> Result<(
     let (Ok(l), Ok(r)) = (left.get_type(schema), right.get_type(schema)) else {
         return Ok(());
     };
+    // The difference of two timestamps goes back onto one, as the engine does
+    // it; its other uses keep the engine's answer.
+    if matches!(l, DataType::Duration(_)) || matches!(r, DataType::Duration(_)) {
+        return Ok(());
+    }
     let (a, b) = (temporal(&l), temporal(&r));
     let allowed = match (op, a, b) {
         (_, None, None) => true,

@@ -180,3 +180,6 @@ NULL::int + '2024-02-28'::date => - DATE[SB4]
 NULL + '2024-02-27'::date => ERR 1044 42P13 SQL compilation error: error line 1 at position 8\nInvalid argument types for function '+': (NULL, DATE)
 '2024-02-28'::date * 2 => ERR 1044 42P13 SQL compilation error: error line 1 at position 8\nInvalid argument types for function '*': (DATE, NUMBER(1,0))
 '2024-02-28'::date - NULL::varchar => ERR 1044 42P13 SQL compilation error: error line 1 at position 8\nInvalid argument types for function '-': (DATE, VARCHAR(134217728))
+'2024-02-28 10:00:00'::timestamp_ntz + ('2024-02-29 12:00:00'::timestamp_ntz - '2024-02-28 10:00:00'::timestamp_ntz) => 2024-02-29 12:00:00.000 TIMESTAMP_NTZ(9)[SB16]
+('2024-02-29 12:00:00'::timestamp_ntz - '2024-02-28 10:00:00'::timestamp_ntz) + '2024-02-28 10:00:00'::timestamp_ntz => 2024-02-29 12:00:00.000 TIMESTAMP_NTZ(9)[SB16]
+'2024-02-29 12:00:00'::timestamp_ntz - ('2024-02-29 12:00:00'::timestamp_ntz - '2024-02-28 10:00:00'::timestamp_ntz) => 2024-02-28 10:00:00.000 TIMESTAMP_NTZ(9)[SB16]

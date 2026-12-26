@@ -57,7 +57,7 @@ A call with constants is computed while the statement is planned, `CURRENT_DATE(
 - In `002150` the expression is shown as the engine names it. Messages about the number of arguments name the function alone, and the place in `001044` is line 0.
 - An `INTERVAL` that isn't added to or subtracted from a date, time or timestamp fails with `SNOWMOCK-0001`: in a comparison, `CASE`, `COALESCE` or product, beside another one, in a cast (`'1 hour'::INTERVAL`), and on its own. So does one with two units (`'1-2' YEAR TO MONTH`), and adding more than 100 parts to one value, in one text or in several intervals. A table column can't have the type. The messages of `001003` and `260018` are shorter.
 - `'9999-12-31'::DATE - INTERVAL '1' DAY` fails, since its result is a timestamp past 2262 (#228). With `'1 day'` it stays a `DATE` and works. A recursive CTE that adds `INTERVAL '1' DAY` to a `DATE` fails too, as the types of its two parts differ; what Snowflake does there isn't recorded.
-- One timestamp minus another fails: there is no interval type (#577). `DIV0` over a date or time keeps the engine's answer. A number of days past what the engine can count fails with `SNOWMOCK-0001`, where Snowflake gives a date far in the future or past.
+- One timestamp minus another fails: there is no interval type (#577). `DIV0` over a date or time keeps the engine's answer. More than 106,751 days (about 292 years) at once is `SNOWMOCK-0001`, where Snowflake adds any number of 32 bits.
 
 ## Try it
 
