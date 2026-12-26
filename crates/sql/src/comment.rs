@@ -273,7 +273,8 @@ mod tests {
             ("comment on column (a) is 'y'", "001003"),
             ("comment on column a.b.c.d.e is 'y'", "002043"),
         ] {
-            assert_eq!(compile(sql).unwrap_err().code, code, "{sql}");
+            let error = compile(sql).err().map(|e| e.code);
+            assert_eq!(error.as_deref(), Some(code), "{sql}");
         }
     }
 
