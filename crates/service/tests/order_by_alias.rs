@@ -8,8 +8,7 @@ use std::sync::Arc;
 use snowmock_core::{Timestamp, Value, VirtualClock};
 use snowmock_service::{Credentials, RequestedContext, Service};
 
-#[test]
-fn the_alias_sorts() {
+fn session() -> (Service, String) {
     let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
         0,
     ))));
@@ -27,6 +26,12 @@ fn the_alias_sorts() {
     ] {
         assert!(svc.execute(&token, sql).is_ok(), "{sql}");
     }
+    (svc, token)
+}
+
+#[test]
+fn the_alias_sorts() {
+    let (svc, token) = session();
     // The first column of the rows: the alias `k`.
     let up = "1 2 2";
     let mut wrong = String::new();
@@ -65,6 +70,30 @@ fn the_alias_sorts() {
             "select x::int as k, k::float, count(*) from q group by 1, 2 order by q.k::float",
             "2 2 1",
         ),
+        (
+            "select x::int as k, to_double(k), count(*) from q group by 1, 2 order by 1",
+            up,
+        ),
+        (
+            "select x::int as k, to_number(k, 10, 1), count(*) from q group by 1, 2 order by 1",
+            up,
+        ),
+        (
+            "select x::int as k, +k::float, count(*) from q group by 1, 2 order by 1",
+            up,
+        ),
+        (
+            "select x::int as k, k::float, count(*) from q group by 1, 2 order by q.k::float, 1",
+            "2 2 1",
+        ),
+        (
+            "select x::int as k, k::float, q.k::float + 1, count(*) from q group by 1, 2 order by 1",
+            up,
+        ),
+        (
+            "select x::int as k, k::float, count(*) from q group by 1, 2 having q.k::float > 0 order by 1",
+            up,
+        ),
     ] {
         let got = match svc.execute(&token, sql) {
             Ok(out) => {
@@ -81,4 +110,17 @@ fn the_alias_sorts() {
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
+}
+
+#[test]
+fn the_result_has_the_alias_as_its_name() {
+    let (svc, token) = session();
+    let sql = "select x::int as k, k::float as m, count(*) as c from q group by 1, 2 order by 1";
+    let made = format!("create table made as {sql}");
+    assert!(svc.execute(&token, &made).is_ok());
+    for sql in [sql, "select * from made"] {
+        let out = svc.execute(&token, sql).unwrap();
+        let names: Vec<_> = out.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["K", "M", "C"], "{sql}");
+    }
 }

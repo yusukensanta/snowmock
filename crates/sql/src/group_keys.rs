@@ -202,51 +202,7 @@ fn alike(expr: &Expr) -> Expr {
     expr
 }
 
-/// The casts in `items` of a column that `order_by` also means by the alias of
-/// another item. The engine takes the alias in an `ORDER BY` for the column, and
-/// then for the item that casts it, whose name it has (#784).
-fn shadowing(items: &[SelectItem], order_by: &OrderBy) -> Vec<Expr> {
-    let OrderByKind::Expressions(by) = &order_by.kind else {
-        return Vec::new();
-    };
-    // The aliases that the `ORDER BY` reads, by name or by position.
-    let mut read: Vec<String> = Vec::new();
-    for order in by {
-        if let Expr::Value(value) = &order.expr
-            && let Value::Number(n, _) = &value.value
-        {
-            let at = n.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
-            if let Some(SelectItem::ExprWithAlias { alias, .. }) = at.and_then(|at| items.get(at)) {
-                read.push(alias.value.clone());
-            }
-        }
-        let _ = sqlparser::ast::visit_expressions(&order.expr, |e| {
-            if let Expr::Identifier(id) = e {
-                read.push(id.value.clone());
-            }
-            ControlFlow::<()>::Continue(())
-        });
-    }
-    let casts = items.iter().filter_map(|item| {
-        let SelectItem::ExprWithAlias { expr, alias } = item else {
-            return None;
-        };
-        let column = match uncast(expr) {
-            Expr::Identifier(id) => id.value,
-            Expr::CompoundIdentifier(mut ids) => ids.pop()?.value,
-            _ => return None,
-        };
-        let other_alias = column != alias.value
-            && items.iter().any(|item| {
-                matches!(item, SelectItem::ExprWithAlias { alias, .. } if alias.value == column)
-            });
-        (other_alias && has_cast(expr) && read.contains(&column)).then(|| expr.clone())
-    });
-    casts.collect()
-}
-
-/// The keys of the `GROUP BY` of `select` that need names of their own.
-fn apart_keys(select: &Select, columns: &ColumnsOf<'_>) -> Vec<Expr> {
+fn select_keys(select: &mut Select, order_by: Option<&mut OrderBy>, columns: &ColumnsOf<'_>) {
     let taken = Taken::of(&select.from, columns);
     let items = &select.projection;
     // Each key as the statement writes it, or the item that it stands for, and
@@ -259,31 +215,24 @@ fn apart_keys(select: &Select, columns: &ColumnsOf<'_>) -> Vec<Expr> {
         })
         .collect();
     if written.len() < 2 || !written.iter().any(|(_, key)| has_cast(key)) {
-        return Vec::new();
+        return;
     }
     let names: Vec<Expr> = written.iter().map(|(_, key)| uncast(key)).collect();
-    written
+    let apart: Vec<&Expr> = written
         .iter()
         .zip(&names)
         .filter(|((_, key), name)| {
             let mut others = written.iter().zip(&names);
             has_cast(key) && others.any(|((_, other), n)| n == *name && other != key)
         })
-        .map(|((at, _), _)| (*at).clone())
-        .collect()
-}
-
-fn select_keys(select: &mut Select, order_by: Option<&mut OrderBy>, columns: &ColumnsOf<'_>) {
-    let mut apart = apart_keys(select, columns);
-    if let Some(order_by) = order_by.as_deref() {
-        apart.extend(shadowing(&select.projection, order_by));
-    }
+        .map(|((at, _), _)| *at)
+        .collect();
     if apart.is_empty() {
         return;
     }
     // Every way of writing one key is replaced by the same one.
     let mut keys: Vec<(Expr, Expr)> = Vec::new();
-    for key in &apart {
+    for key in apart {
         let like = alike(key);
         if !keys.iter().any(|(known, _)| *known == like) {
             keys.push((like, key.clone()));
@@ -341,4 +290,96 @@ impl VisitorMut for Wrap {
         self.depth -= 1;
         ControlFlow::Continue(())
     }
+}
+
+/// Gives an alias that the `ORDER BY` of `query` reads a name that no column has,
+/// when another item reads a column of the alias's name (#784): the engine takes
+/// the alias in an `ORDER BY` for that column, and then for an item computed
+/// from it, where Snowflake sorts by the alias. The result has the alias's name
+/// all the same ([`crate::column_name`]).
+///
+/// Only for the statement's own query: what reads a subquery needs its names.
+pub(crate) fn sort_by_alias(query: &mut Query) {
+    let SetExpr::Select(select) = query.body.as_mut() else {
+        return;
+    };
+    let Some(OrderByKind::Expressions(by)) = query.order_by.as_mut().map(|o| &mut o.kind) else {
+        return;
+    };
+    let mut aliases: Vec<String> = Vec::new();
+    for order in by.iter() {
+        if let Expr::Value(value) = &order.expr
+            && let Value::Number(n, _) = &value.value
+        {
+            let at = n.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+            if let Some(SelectItem::ExprWithAlias { alias, .. }) =
+                at.and_then(|at| select.projection.get(at))
+            {
+                aliases.push(alias.value.clone());
+            }
+        }
+        let _ = sqlparser::ast::visit_expressions(&order.expr, |e| {
+            if let Expr::Identifier(id) = e {
+                aliases.push(id.value.clone());
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    }
+    for name in aliases {
+        let is_it = |item: &SelectItem| matches!(item, SelectItem::ExprWithAlias { alias, .. } if alias.value == name);
+        let Some(at) = select.projection.iter().position(is_it) else {
+            continue;
+        };
+        // Two items of one name are ambiguous to the `ORDER BY` (`002028`).
+        let called = |item: &SelectItem| {
+            matches!(item, SelectItem::ExprWithAlias { alias, .. }
+                if crate::column_name(&alias.value) == name)
+        };
+        if select.projection.iter().filter(|item| called(item)).count() > 1 {
+            continue;
+        }
+        // Another item reads a column of this name: what is left in an item of a
+        // name that is no column has been replaced already (`aliases::expand`).
+        let others = select.projection.iter().enumerate();
+        if !others
+            .filter(|(i, _)| *i != at)
+            .any(|(_, item)| reads(item, &name))
+        {
+            continue;
+        }
+        let Some(SelectItem::ExprWithAlias { alias, .. }) = select.projection.get_mut(at) else {
+            continue;
+        };
+        // No other name has a `0` after the separator.
+        alias.value = format!("{name}{}0", crate::query::REPEAT);
+        let renamed = alias.clone();
+        for order in by.iter_mut() {
+            let _ = visit_expressions_mut(&mut order.expr, |e| {
+                if matches!(e, Expr::Identifier(id) if id.value == name) {
+                    *e = Expr::Identifier(renamed.clone());
+                }
+                ControlFlow::<()>::Continue(())
+            });
+        }
+    }
+}
+
+/// Whether `item` reads `name`, with or without a table's name before it.
+fn reads(item: &SelectItem, name: &str) -> bool {
+    struct Reads<'a>(&'a str, bool);
+    impl Visitor for Reads<'_> {
+        type Break = ();
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            self.1 |= match expr {
+                Expr::Identifier(id) => id.value == self.0,
+                Expr::CompoundIdentifier(ids) => ids.last().is_some_and(|id| id.value == self.0),
+                _ => false,
+            };
+            ControlFlow::Continue(())
+        }
+    }
+    let mut reads = Reads(name, false);
+    let _ = Visit::visit(item, &mut reads);
+    reads.1
 }
