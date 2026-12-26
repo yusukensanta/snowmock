@@ -253,6 +253,18 @@ fn check_added_default(col: &ColumnDef, expr: &Expr) -> SfResult<()> {
     let Some(got) = value.literal_type() else {
         return Ok(()); // NULL
     };
+    // A `VARIANT` takes no number, and says so as for any new column
+    // (recorded 2026-12-26).
+    if col.ty == SfType::Variant && matches!(got, SfType::Number { .. } | SfType::Float) {
+        return Err(SfError::new(
+            "002262",
+            "22000",
+            format!(
+                "SQL compilation error:\nDefault value data type does not match data type for column {}",
+                col.name
+            ),
+        ));
+    }
     let fits = match got {
         SfType::Number { .. } | SfType::Float => {
             matches!(col.ty, SfType::Number { .. } | SfType::Float)

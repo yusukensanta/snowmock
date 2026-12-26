@@ -31,6 +31,7 @@ use super::json::{self, Duplicates, Json, Number};
 use super::typed::Typed;
 use super::{Kind, failed_cast};
 use crate::format_funcs::scale_of;
+use crate::sized;
 use crate::{literal, sf_type_of, timestamp_tz};
 
 /// What a function gives.
@@ -942,11 +943,11 @@ impl ScalarUDFImpl for Function {
         if !fits {
             return Err(sf(invalid_types(spec.name, &args)));
         }
-        Ok(Arc::new(Field::new(
-            spec.name,
-            spec.gives.data_type(),
-            true,
-        )))
+        let field = Field::new(spec.name, spec.gives.data_type(), true);
+        Ok(Arc::new(match spec.gives {
+            GivesText => sized::longest(field),
+            _ => field,
+        }))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
