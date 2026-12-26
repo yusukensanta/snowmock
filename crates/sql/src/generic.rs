@@ -32,7 +32,9 @@ use sqlparser::tokenizer::{Location, Span, Token, Tokenizer};
 
 use crate::names::ObjName;
 use crate::types::sf_type;
-use crate::{Compiled, ParamScope, ShowColumnsIn as ColumnsOf, ShowScope, ShownKeys, TableChange};
+use crate::{
+    AlteredKey, Compiled, ParamScope, ShowColumnsIn as ColumnsOf, ShowScope, ShownKeys, TableChange,
+};
 use crate::{comment, grant, session, variable};
 
 /// Words that may sit between `CREATE [OR REPLACE]` and the object type.
@@ -163,6 +165,16 @@ impl<'a> Cursor<'a> {
             None => self.spans.last().map(|s| s.end),
         };
         at.map_or((1, 0), |l| (l.line, l.column.saturating_sub(1)))
+    }
+
+    /// Goes behind `token`, if it is here.
+    fn eat_token(&mut self, token: &Token) -> bool {
+        let found = self
+            .idx
+            .get(self.pos)
+            .is_some_and(|at| self.all[*at] == *token);
+        self.pos += usize::from(found);
+        found
     }
 
     /// Consumes `words` if they come next.
@@ -758,7 +770,10 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     })())
 }
 
-/// The column names and the query text of a view, from the definition that
+/// A name in a view's column list, and its comment.
+type ListedColumn = (String, Option<String>);
+
+/// The column names, with their comments, and the query text of a view, from the definition that
 /// `CREATE VIEW` kept: `[(<column> [COMMENT '<text>'], ...)] [COMMENT = '<text>']
 /// [COPY GRANTS] AS <query>`. `COPY GRANTS` changes nothing where there are
 /// no grants.
@@ -766,7 +781,7 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
 /// # Errors
 /// `SNOWMOCK-0001` for any other clause (a policy, a tag), `001003` when
 /// there is no query.
-pub(crate) fn view_parts(definition: &str) -> SfResult<(Vec<String>, String)> {
+pub(crate) fn view_parts(definition: &str) -> SfResult<(Vec<ListedColumn>, String)> {
     let (tokens, spans): (Vec<Token>, Vec<Span>) = Tokenizer::new(&SnowflakeDialect {}, definition)
         .tokenize_with_location()
         .map_err(|e| syntax(&e.to_string()))?
@@ -782,10 +797,16 @@ pub(crate) fn view_parts(definition: &str) -> SfResult<(Vec<String>, String)> {
                 .next()
                 .and_then(canon_word)
                 .ok_or_else(|| syntax("expected a column name"))?;
-            columns.push(column);
-            if c.eat(&["COMMENT"]) && !matches!(c.next(), Some(Token::SingleQuotedString(_))) {
-                return Err(syntax("expected a comment"));
-            }
+            let comment = if c.eat(&["COMMENT"]) {
+                match c.next() {
+                    Some(Token::SingleQuotedString(text)) => Some(text.clone()),
+                    Some(Token::DollarQuotedString(text)) => Some(text.value.clone()),
+                    _ => return Err(syntax("expected a comment")),
+                }
+            } else {
+                None
+            };
+            columns.push((column, comment));
             match c.next() {
                 Some(Token::Comma) => {}
                 Some(Token::RParen) => break,
@@ -855,9 +876,67 @@ fn rename_constraint(c: &Cursor<'_>) -> Option<SfResult<Compiled>> {
     })())
 }
 
+/// `ALTER TABLE [IF EXISTS] <t> {ALTER | MODIFY} {CONSTRAINT <name> | PRIMARY
+/// KEY | UNIQUE (…) | FOREIGN KEY (…)} [NO]RELY`, after `ALTER` (recorded
+/// 2026-12-26). `None` for any other statement.
+fn alter_constraint(c: &Cursor<'_>) -> Option<SfResult<Compiled>> {
+    let mut c = c.clone();
+    if !c.eat(&["TABLE"]) {
+        return None;
+    }
+    let if_exists = c.eat(&["IF", "EXISTS"]);
+    let table = name(&mut c, 3).ok()?;
+    if !c.eat(&["ALTER"]) && !c.eat(&["MODIFY"]) {
+        return None;
+    }
+    let columns = |c: &mut Cursor<'_>| -> SfResult<Vec<String>> {
+        let mut found = Vec::new();
+        while c.eat_token(if found.is_empty() {
+            &Token::LParen
+        } else {
+            &Token::Comma
+        }) {
+            found.push(name(c, 1)?.last().to_string());
+        }
+        if found.is_empty() || !c.eat_token(&Token::RParen) {
+            return Err(syntax("expected the columns of the key"));
+        }
+        Ok(found)
+    };
+    let key = if c.eat(&["CONSTRAINT"]) {
+        name(&mut c, 1).map(|n| AlteredKey::Named(n.last().to_string()))
+    } else if c.eat(&["PRIMARY", "KEY"]) {
+        Ok(AlteredKey::Primary)
+    } else if c.eat(&["UNIQUE"]) {
+        columns(&mut c).map(AlteredKey::Unique)
+    } else if c.eat(&["FOREIGN", "KEY"]) {
+        columns(&mut c).map(AlteredKey::Foreign)
+    } else {
+        return None;
+    };
+    Some((|| {
+        let key = key?;
+        let rely = if c.eat(&["RELY"]) {
+            true
+        } else if c.eat(&["NORELY"]) {
+            false
+        } else {
+            return Err(SfError::not_supported(
+                "ALTER TABLE ... ALTER of a constraint with anything but RELY or NORELY",
+            ));
+        };
+        end(&c)?;
+        Ok(Compiled::AlterTable {
+            name: table,
+            if_exists,
+            changes: vec![TableChange::AlterConstraint { key, rely }],
+        })
+    })())
+}
+
 fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
-    if let Some(renamed) = rename_constraint(c) {
-        return Some(renamed);
+    if let Some(altered) = rename_constraint(c).or_else(|| alter_constraint(c)) {
+        return Some(altered);
     }
     if let Some(commented) = comment::alter_table(c) {
         return Some(Ok(commented));

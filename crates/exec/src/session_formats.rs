@@ -24,13 +24,28 @@ use arrow::array::timezone::Tz;
 use arrow::datatypes::{DataType, Field};
 use datafusion::error::Result;
 
+use snowmock_core::{SfError, SfResult};
+
 use crate::format_funcs::{self, Target};
+use crate::sized::Encoding;
 use crate::variant::typed::Typed;
 use crate::{StatementTime, ltz, timestamp_tz};
 
 /// What the text of a date, time or timestamp begins with that snowmock wrote
 /// for itself.
 pub const OWN_TEXT: char = '\u{1}';
+
+/// Where the texts come from that a statement stores in its columns.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Texts {
+    /// From anywhere but a CSV file: the session says how they are bytes.
+    #[default]
+    Session,
+    /// From a CSV file, whose format says so: as hexadecimal.
+    Csv,
+    /// Some from a CSV file and some not, and it isn't known which.
+    Mixed,
+}
 
 /// The formats of a session; `None` is the default.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -43,6 +58,9 @@ pub struct SessionFormats {
     ntz_output: Option<String>,
     ltz_output: Option<String>,
     tz_output: Option<String>,
+    binary_input: Option<Encoding>,
+    binary_base64: bool,
+    texts: Texts,
 }
 
 impl SessionFormats {
@@ -54,6 +72,7 @@ impl SessionFormats {
             let own = Some(value(name)).filter(|v| !v.is_empty());
             Some(own.unwrap_or_else(|| value("TIMESTAMP_OUTPUT_FORMAT"))).filter(|v| v != default)
         };
+        let binary = value("BINARY_INPUT_FORMAT").to_ascii_uppercase();
         Self {
             date_input: input("DATE_INPUT_FORMAT"),
             time_input: input("TIME_INPUT_FORMAT"),
@@ -69,7 +88,36 @@ impl SessionFormats {
                 "TIMESTAMP_TZ_OUTPUT_FORMAT",
                 "YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM",
             ),
+            binary_input: match binary.as_str() {
+                "BASE64" => Some(Encoding::Base64),
+                "UTF-8" | "UTF8" => Some(Encoding::Utf8),
+                _ => None,
+            },
+            binary_base64: value("BINARY_OUTPUT_FORMAT").eq_ignore_ascii_case("base64"),
+            texts: Texts::Session,
         }
+    }
+
+    /// These formats for storing `texts`.
+    #[must_use]
+    pub fn for_texts(self, texts: Texts) -> Self {
+        Self { texts, ..self }
+    }
+
+    /// Whether a cast reads text as bytes in another way than as hexadecimal.
+    #[must_use]
+    pub fn reads_binary(&self) -> bool {
+        self.binary_input.is_some()
+    }
+
+    /// How text is read as bytes, if not as hexadecimal.
+    pub(crate) fn binary_input(&self) -> Option<Encoding> {
+        self.binary_input
+    }
+
+    /// Whether bytes are written as Base64 and not as hexadecimal.
+    pub(crate) fn base64(&self) -> bool {
+        self.binary_base64
     }
 
     /// These formats without those for writing.
@@ -78,6 +126,8 @@ impl SessionFormats {
             date_input: self.date_input.clone(),
             time_input: self.time_input.clone(),
             timestamp_input: self.timestamp_input.clone(),
+            binary_input: self.binary_input,
+            texts: self.texts,
             ..Self::default()
         }
     }
@@ -152,6 +202,24 @@ impl<'a> Storing<'a> {
     /// The session's formats.
     pub(crate) fn formats(&self) -> &SessionFormats {
         self.formats
+    }
+
+    /// As [`SessionFormats::binary_input`], for a value that is stored.
+    ///
+    /// # Errors
+    /// `SNOWMOCK-0001` if it depends on where the text comes from, which isn't
+    /// known.
+    pub(crate) fn binary_input(&self) -> SfResult<Option<Encoding>> {
+        let encoding = self.formats.binary_input;
+        match self.formats.texts {
+            Texts::Session => Ok(encoding),
+            Texts::Csv => Ok(None),
+            Texts::Mixed if encoding.is_none() => Ok(None),
+            Texts::Mixed => Err(SfError::not_supported(
+                "text for a BINARY column from a staged CSV file beside another table, with a \
+                 BINARY_INPUT_FORMAT other than HEX (a cast to BINARY reads it in that format)",
+            )),
+        }
     }
 
     /// As [`SessionFormats::input`].
