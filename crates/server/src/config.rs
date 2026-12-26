@@ -37,10 +37,6 @@ pub struct Config {
     #[arg(long, env = "SNOWMOCK_LOG_FORMAT", value_enum, default_value_t = LogFormat::Json)]
     pub log_format: LogFormat,
 
-    /// Reject SQL that real Snowflake would reject, even if the engine could run it.
-    #[arg(long, env = "SNOWMOCK_STRICT", default_value_t = true, action = clap::ArgAction::Set)]
-    pub strict: bool,
-
     /// Probe `/healthz` on `--port` and exit 0 if healthy (for container health checks).
     #[arg(long)]
     pub healthcheck: bool,
@@ -63,10 +59,9 @@ mod tests {
     fn defaults_and_flags() {
         let cfg = Config::try_parse_from(["snowmock"]).unwrap();
         assert_eq!(cfg.port, 8080);
-        assert!(cfg.strict);
-        let cfg =
-            Config::try_parse_from(["snowmock", "--port", "9999", "--strict", "false"]).unwrap();
+        let cfg = Config::try_parse_from(["snowmock", "--port", "9999"]).unwrap();
         assert_eq!(cfg.addr().port(), 9999);
-        assert!(!cfg.strict);
+        // A flag that changed nothing (#856).
+        assert!(Config::try_parse_from(["snowmock", "--strict", "false"]).is_err());
     }
 }
