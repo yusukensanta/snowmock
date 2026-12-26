@@ -220,6 +220,33 @@ fn check_call(f: &Function) -> SfResult<()> {
     Ok(())
 }
 
+/// Whether `sql` can have a call whose argument [`rewrite`] copies.
+pub(crate) fn copies_in(sql: &str) -> bool {
+    let sql = sql.to_ascii_lowercase();
+    ["ratio_to_report", "percentile_disc"]
+        .iter()
+        .any(|name| sql.contains(name))
+}
+
+/// The columns of `expr` that are written with a table, as the table's name and the
+/// column's.
+fn qualified(expr: &Expr) -> Vec<[String; 2]> {
+    let mut found = Vec::new();
+    let _ = visit_expressions(expr, |e| {
+        if let Expr::CompoundIdentifier(ids) = e
+            && let [.., table, column] = ids.as_slice()
+        {
+            found.push([table, column].map(|id| {
+                let mut id = id.clone();
+                crate::query::canon_ident(&mut id);
+                id.value
+            }));
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    found
+}
+
 /// `expr` with its columns by their own names, unquoted ones in upper case, and
 /// without parentheses, so that two ways to write one expression are equal.
 fn plain(expr: &Expr) -> Expr {
@@ -252,6 +279,14 @@ fn plain(expr: &Expr) -> Expr {
 
 /// Whether `key` has one value for each value of `value`: it reads nothing else.
 fn derived(key: &Expr, value: &Expr) -> bool {
+    let of_value = qualified(value);
+    let other_table = qualified(key).into_iter().any(|[table, column]| {
+        let mut same_name = of_value.iter().filter(|[_, c]| *c == column).peekable();
+        same_name.peek().is_some() && same_name.all(|[t, _]| *t != table)
+    });
+    if other_table {
+        return false;
+    }
     let value = &plain(value);
     let mut key = plain(key);
     let _ = visit_expressions_mut(&mut key, |e| {

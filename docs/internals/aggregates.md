@@ -30,6 +30,8 @@ Everything here was recorded on 2026-12-26. Documentation: [aggregate functions]
 - **Which row is first.** For equal keys in `MAX_BY`, for equal counts in `MODE`, and for a `LISTAGG` without `WITHIN GROUP`, the result depends on the order of the rows. Snowflake promises none, and neither does snowmock: a table with several partitions is read by several threads.
 - **Places in messages.** `002303` names the place of the function, not that of the `OVER`. `001044` and the errors of `COUNT_IF` have no place. A column is named as the statement writes it (`N`), where Snowflake adds the table (`AG.N`).
 - **A `LISTAGG` in a window** repeats its text for each row. A partition whose texts have more than 2 GB together fails (`000013`).
+- **Other errors.** `CONDITIONAL_CHANGE_EVENT(v, 1)` is `000939` (Snowflake: `001015` about `LAG`), and `RATIO_TO_REPORT` of a date or a boolean `000013` (`001044` about `SUM`), as `SUM` itself. `001015` for the third argument of `MAX_BY` shows an expression with the engine's names.
+- **`PERCENTILE_DISC(0.5::NUMBER(2,1))`** is accepted, which Snowflake refuses (`001015`).
 - **`PERCENTILE_DISC`** with more than one argument is `SNOWMOCK-0001` (Snowflake: `001044`), and over a boolean `001010` (Snowflake: an internal error).
 
 - **`RATIO_TO_REPORT` of a string** fails, as `SUM` of a string does in snowmock. Snowflake reads both as a `FLOAT`.

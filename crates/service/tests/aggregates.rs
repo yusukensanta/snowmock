@@ -748,6 +748,10 @@ fn ways_to_write_one_column_are_equal() {
             ",A,B,X",
         ),
         (
+            "select listagg(distinct a.s, ',') within group (order by b.s) from ag a join ag b on a.g = b.g",
+            "002024 SQL compilation error:\n[B.S] is not a valid order by expression",
+        ),
+        (
             "select listagg(distinct upper(s), ',') within group (order by s) x from ag",
             "002024 SQL compilation error:\n[S] is not a valid order by expression",
         ),
