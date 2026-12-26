@@ -9,15 +9,16 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
+use serde_json::json;
 use snowmock_core::SfError;
 use snowmock_protocol::Envelope;
 use snowmock_protocol::login::{LoginQuery, LoginRequest, LoginResponseData};
 use snowmock_protocol::query::{QueryQuery, QueryRequest};
-use snowmock_service::{Credentials, RequestedContext, Service, Transfer};
+use snowmock_service::{Credentials, QueryStatus, RequestedContext, Service, Transfer};
 
 use crate::client::{Client, PeerAddress};
 use crate::wire;
@@ -214,6 +215,36 @@ pub(crate) async fn query(
             error_response(client, &e.error, e.query_id)
         }
     }
+}
+
+/// `GET /monitoring/queries/{id}`: how a statement ended. Drivers ask after
+/// an asynchronous one, which here has ended by the time it is answered.
+pub(crate) async fn query_status(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    client: Client,
+    headers: HeaderMap,
+) -> Response {
+    let status = session_token(&headers).and_then(|t| state.service.query_status(t, &id));
+    let queries = match status {
+        Ok(None) => vec![],
+        Ok(Some(QueryStatus::Succeeded)) => vec![json!({"id": id, "status": "SUCCESS"})],
+        Ok(Some(QueryStatus::Failed(error))) => {
+            // The Python connector reads the code as a number.
+            let (code, message) = match error.code.parse::<u32>() {
+                Ok(code) => (code, error.message),
+                Err(_) => (13, format!("{}: {}", error.code, error.message)),
+            };
+            vec![json!({
+                "id": id,
+                "status": "FAILED_WITH_ERROR",
+                "errorCode": code,
+                "errorMessage": message,
+            })]
+        }
+        Err(e) => return error_response(client, &e, None),
+    };
+    Json(Envelope::ok(json!({ "queries": queries }))).into_response()
 }
 
 /// `POST /session/heartbeat`

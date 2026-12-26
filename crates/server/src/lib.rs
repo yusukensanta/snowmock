@@ -59,6 +59,7 @@ pub fn router(service: Arc<Service>) -> Router {
         .route("/healthz", get(healthz))
         .route("/session/v1/login-request", post(routes::login))
         .route("/queries/v1/query-request", post(routes::query))
+        .route("/monitoring/queries/{id}", get(routes::query_status))
         .route("/session/heartbeat", post(routes::heartbeat))
         .route("/session", post(routes::session))
         .route("/telemetry/send", post(routes::telemetry))
@@ -285,6 +286,52 @@ mod tests {
         .await;
         assert_eq!(res["success"], false);
         assert_eq!(res["code"], "390111");
+    }
+
+    async fn get_json(app: &Router, uri: &str, token: &str) -> Value {
+        let request = Request::get(uri)
+            .header("Authorization", format!("Snowflake Token=\"{token}\""))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_status_of_a_statement() {
+        let app = app();
+        let token = login(&app).await;
+        let other = login(&app).await;
+        let mut ids = Vec::new();
+        for sql in ["select 1", "select 1/0"] {
+            let res = call(
+                &app,
+                "/queries/v1/query-request",
+                Some(&token),
+                Some(json!({"sqlText": sql, "asyncExec": true})),
+            )
+            .await;
+            ids.push(res["data"]["queryId"].as_str().unwrap().to_string());
+        }
+        // Also from another session of the same user.
+        for token in [&token, &other] {
+            let res = get_json(&app, &format!("/monitoring/queries/{}", ids[0]), token).await;
+            assert_eq!(res["data"]["queries"][0]["status"], "SUCCESS", "{res}");
+            let res = get_json(&app, &format!("/monitoring/queries/{}", ids[1]), token).await;
+            assert_eq!(
+                res["data"]["queries"][0]["status"], "FAILED_WITH_ERROR",
+                "{res}"
+            );
+        }
+        let failed = get_json(&app, &format!("/monitoring/queries/{}", ids[1]), &token).await;
+        assert_eq!(
+            failed["data"]["queries"][0]["errorCode"], 100_051,
+            "{failed}"
+        );
+        let unknown = "01234567-89ab-cdef-0123-456789abcdef";
+        let res = get_json(&app, &format!("/monitoring/queries/{unknown}"), &token).await;
+        assert_eq!(res["data"]["queries"], json!([]), "{res}");
     }
 
     #[tokio::test]

@@ -152,6 +152,8 @@ struct Session {
     variables: variables::Variables,
     /// The ids of its statements, for `LAST_QUERY_ID`.
     queries: Vec<uuid::Uuid>,
+    /// The errors of those that failed, for [`Service::query_status`].
+    failures: HashMap<uuid::Uuid, SfError>,
     /// How many blocks and procedures run inside each other.
     blocks: usize,
     /// Whether one of them is a procedure with the rights of its owner.
@@ -165,9 +167,20 @@ struct Session {
     temporary: temporary::Temporary,
 }
 
+/// How a statement ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryStatus {
+    /// It ran.
+    Succeeded,
+    /// It failed, with this error.
+    Failed(SfError),
+}
+
 /// A session and what is known of it without waiting for its statement.
 #[derive(Debug)]
 struct OpenSession {
+    /// Its user, who may ask how the statements of another session ended.
+    user: String,
     /// When the client was last heard of. Not with the session, which a running statement
     /// locks: a heartbeat must not wait for that.
     last_seen: Mutex<Timestamp>,
@@ -764,6 +777,7 @@ impl Service {
             )?,
             variables: variables::Variables::new(),
             queries: Vec::new(),
+            failures: HashMap::new(),
             blocks: 0,
             owners_rights: false,
             txn: txn::Transaction::default(),
@@ -786,6 +800,7 @@ impl Service {
             .insert(
                 outcome.session_token.clone(),
                 Arc::new(OpenSession {
+                    user: session.user.clone(),
                     last_seen: Mutex::new(self.clock.now()),
                     session: Mutex::new(session),
                 }),
@@ -807,6 +822,31 @@ impl Service {
             .lock()
             .map_err(|_| SfError::internal("session poisoned"))? = self.clock.now();
         Ok(session)
+    }
+
+    /// How the statement `id` ended, for a client that asks after sending it
+    /// asynchronously. `None` when it isn't known: no statement of this user
+    /// had the id, or it still runs.
+    ///
+    /// # Errors
+    /// `390111` when the token belongs to no open session.
+    pub fn query_status(&self, token: &str, id: &str) -> SfResult<Option<QueryStatus>> {
+        let open = self.session(token)?;
+        let Ok(id) = uuid::Uuid::parse_str(id) else {
+            return Ok(None);
+        };
+        // A statement that runs holds the session: then only what was kept
+        // for `RESULT_SCAN` is looked at, without waiting.
+        if let Ok(session) = open.session.try_lock() {
+            if let Some(error) = session.failures.get(&id) {
+                return Ok(Some(QueryStatus::Failed(error.clone())));
+            }
+            if session.queries.contains(&id) {
+                return Ok(Some(QueryStatus::Succeeded));
+            }
+        }
+        let user = open.user.as_str();
+        Ok(self.results.status(id, user, self.clock.now()))
     }
 
     /// Keeps a session alive. Doesn't wait for a statement that runs in it.
