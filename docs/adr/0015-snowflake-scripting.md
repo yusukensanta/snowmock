@@ -1,6 +1,6 @@
 # ADR 0015: Snowflake Scripting is an interpreter in the service
 
-Status: proposed (2026-12-26)
+Status: accepted (2026-12-26)
 
 ## Context
 
@@ -49,7 +49,7 @@ A large statement takes a turn in the lane for those (`gate.rs`). A script takes
 
 - A scope is a map from a canonical name to a type and a `Value`. Scopes nest with the blocks; an inner one hides, and a name declared twice in one is `092210`.
 - In a statement, `:x` is a bind by name. `bind` puts literals into the tree today, so a value can't change the structure of a statement. The literal gets a cast to the variable's type, since `1` would be a `NUMBER(1,0)`.
-- `IDENTIFIER(:x)` and `EXECUTE IMMEDIATE :q USING (a, b)` use what exists for binds from drivers. `USING` takes variables only, as recorded.
+- `IDENTIFIER(:x)` and `EXECUTE IMMEDIATE :q USING (a, b)` use what exists for binds from drivers. `USING` takes variables only, and their values reach the statement as text (`SELECT ?` with an `INT` is a `VARCHAR`), both as recorded.
 - `INTO :a, :b` is taken off a `SELECT` before it is compiled. No row makes the variables NULL, more than one is `092219`.
 - In an expression, a bare name is replaced by the value if it is a variable; else it is `000904`. A subquery in an expression is SQL again, where a variable needs its colon.
 - An expression is evaluated by the engine as `SELECT <expression>`, as `SET` does. That costs a plan each time, so comparisons, `AND`, `OR`, `NOT`, `||` of texts, and `+`, `-` and `*` of whole numbers are computed in the interpreter when all operands are variables or constants of these types. Everything else takes the engine, so that there is one place for Snowflake's rules. A test runs both ways over the same expressions and compares value and type.
@@ -89,14 +89,14 @@ The recorder of [ADR 0013](0013-transactions-undo-without-isolation.md) sits bel
 
 - One result per script, with the query id of the script. The statements in it aren't results of their own, so nothing changes in the protocol.
 - `describe` (a prepared script) runs nothing. It gives one `VARCHAR` column. What Snowflake sends isn't recorded.
-- The `statementTypeId` of a block and of a `CALL` isn't recorded, since the SQL API doesn't show it. A fixture of a driver's traffic is needed before step 1 is done: drivers choose by it what `execute` returns.
+- The `statementTypeId` of a block and of a `CALL` isn't recorded, since the SQL API doesn't show it. A fixture of a driver's traffic is needed before step 2 is done: drivers choose by it what `execute` returns.
 - The Python connector's `execute_string`, SnowSQL and the Snowflake CLI cut a text at each `;` themselves, which is why people wrap blocks in `$$`. Both forms arrive as one statement.
 
 ## Steps
 
 Each is a PR of its own that leaves nothing half done: what a step doesn't have is `SNOWMOCK-0001` when the block is read, before any statement of it runs.
 
-1. **`EXECUTE IMMEDIATE` of one statement**: a string, `$session_variable`, `USING`. No interpreter.
+1. **`EXECUTE IMMEDIATE` of one statement**: a string, `$session_variable`, a bind. The text takes the statement's place before anything else reads it, so the answer, its query id and its kind are those of the inner statement: one entry in the history, as recorded. No interpreter. `USING` belongs to step 2, since only a script can have it (`002041` elsewhere, also with session variables).
 2. **Blocks**: the parser for the whole language; `DECLARE`, `LET`, assignment, `RETURN`, `IF`, `CASE`, statements with `:x`, `SELECT … INTO`, `SQLROWCOUNT`, `SQLFOUND`, `SQLNOTFOUND`, the shape of the result, the rule for open transactions.
 3. **Exceptions**: declared ones, the built-in kinds, `RAISE`, uncaught errors with their place.
 4. **Loops**: `FOR` over numbers, `WHILE`, `REPEAT`, `LOOP`, labels, the limit on steps, the short way for simple expressions.
