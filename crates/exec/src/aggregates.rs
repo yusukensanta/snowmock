@@ -168,7 +168,11 @@ fn rewritten(agg: Aggregate) -> Result<LogicalPlan> {
     };
     let mut exprs = Vec::with_capacity(old.fields().len());
     for i in 0..groups {
-        exprs.push(column(i));
+        // The engine's own column of a `ROLLUP`: nothing above reads it, and
+        // the engine takes it away again where there is a `GROUPING`.
+        if schema.field(i).name() != Aggregate::INTERNAL_GROUPING_ID {
+            exprs.push(column(i));
+        }
     }
     for (k, out) in outs.iter().enumerate() {
         let e = match out {

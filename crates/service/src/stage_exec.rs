@@ -19,7 +19,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use snowmock_catalog::object_types::{self, ObjectType};
-use snowmock_catalog::parameters;
 use snowmock_catalog::{CatalogObject, LoadedFile, ObjectKey, Table};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value, civil};
 use snowmock_exec::load::{self, Compression, CsvFormat, JsonFormat};
@@ -65,7 +64,8 @@ pub struct Upload {
 /// What a `GET` answers: which staged files the driver downloads, and where to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Download {
-    /// The files, as paths below `location`.
+    /// The files, as paths below `location`. When there are none, the
+    /// statement's own empty result can be answered instead.
     pub files: Vec<String>,
     /// The key of the stage in the stage store: the file `path` is the staged
     /// file `<location>/<path>`.
@@ -1732,22 +1732,22 @@ impl CatalogExec<'_> {
             .into_iter()
             .filter_map(|s| s.file.key.get(skip..).map(str::to_string))
             .collect();
-        if files.is_empty() {
+        // Without files the result is empty, not made by the driver.
+        let output = if files.is_empty() {
             let columns = vec![
                 column("file", SfType::TEXT),
                 column("size", SfType::INTEGER),
                 column("status", SfType::TEXT),
                 column("message", SfType::TEXT),
             ];
-            return Ok((
-                Output {
-                    columns,
-                    rows: Vec::new(),
-                    scan: None,
-                },
-                None,
-            ));
-        }
+            Output {
+                columns,
+                rows: Vec::new(),
+                scan: None,
+            }
+        } else {
+            nothing()
+        };
         let download = Download {
             files,
             location: stage.root,
@@ -1758,7 +1758,7 @@ impl CatalogExec<'_> {
                 .to_string(),
             parallel: threads,
         };
-        Ok((nothing(), Some(Transfer::Download(download))))
+        Ok((output, Some(Transfer::Download(download))))
     }
 
     /// A `REMOVE`: deletes the files that the location and `PATTERN` select,
@@ -2508,8 +2508,7 @@ pub(crate) fn transaction(
         // The session's own state.
         Compiled::Use(_) | Compiled::ShowParameters { .. } => Ok(None),
         _ => {
-            let autocommit = parameters::effective(exec.session_parameters, "AUTOCOMMIT");
-            if autocommit.as_deref() == Some("false") {
+            if !crate::autocommit(exec.session_parameters) {
                 txn.begin()?;
             }
             Ok(None)
@@ -2527,8 +2526,8 @@ fn nothing() -> Output {
 }
 
 /// Runs or describes a statement for the catalog executor: a statement about
-/// staged files here, any other by `exec` itself. A `PUT`, and a `GET` that
-/// finds files, give the transfer they ask the driver for, and no rows.
+/// staged files here, any other by `exec` itself. A `PUT` and a `GET`
+/// give the transfer they ask the driver for, and no rows.
 pub(crate) fn run(
     exec: &mut CatalogExec<'_>,
     compiled: Compiled,
@@ -2944,9 +2943,11 @@ pub(crate) mod tests {
             None
         );
 
-        // Without files there is nothing to transfer: an empty result.
+        // Without files: a transfer of none, and an empty result that can be
+        // answered instead.
         let none = f.run("GET @s/nope file:///tmp/out");
-        assert_eq!(none.transfer, None);
+        let nothing = download("GET @s/nope file:///tmp/out");
+        assert_eq!(nothing.files, Vec::<String>::new());
         assert_eq!(
             none.columns
                 .iter()
