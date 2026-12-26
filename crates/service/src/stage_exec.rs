@@ -916,7 +916,7 @@ fn parquet_rows(
     texts: &dyn Fn(usize) -> bool,
 ) -> SfResult<u64> {
     let names = into.columns;
-    let batches = read_parquet(bytes).ok_or_else(not_parquet)?;
+    let batches = read_parquet(bytes, logical_types).ok_or_else(not_parquet)?;
     // Whether the target column at `index` takes the file's column `n`.
     let takes = |index: usize, n: &str| match plan {
         Plan::Items(sources) => matches!(&sources[index], Source::Element(e) if e == n),
@@ -2107,7 +2107,11 @@ impl CatalogExec<'_> {
         )];
         let stage = self.stage(&location, user, "INFER_SCHEMA")?;
         let format = self.format_of(Some(&OptionValue::Options(format)), &stage)?;
-        let FileFormat::Parquet(ParquetOptions { binary_as_text, .. }) = file_format(&format)?
+        let FileFormat::Parquet(ParquetOptions {
+            binary_as_text,
+            logical_types,
+            ..
+        }) = file_format(&format)?
         else {
             return Err(SfError::not_supported(
                 "INFER_SCHEMA for files that are not Parquet",
@@ -2119,7 +2123,8 @@ impl CatalogExec<'_> {
         let count = files.len();
         for (file, bytes) in &mut files {
             let name = stage.path(&file.file);
-            let schema = parquet_schema(std::mem::take(bytes)).ok_or_else(|| {
+            let logical = logical_types == Some(true);
+            let schema = parquet_schema(std::mem::take(bytes), logical).ok_or_else(|| {
                 SfError::not_supported(format!(
                     "INFER_SCHEMA from a file that can't be read as Parquet ('{name}')"
                 ))

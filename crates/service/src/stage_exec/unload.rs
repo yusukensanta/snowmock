@@ -1177,6 +1177,48 @@ mod tests {
         assert_eq!(f.texts("select a, v from c"), [["1", "{\"a\":1}"]]);
     }
 
+    /// Snowflake writes a time and a timestamp with the older annotation only,
+    /// and reads them back without `USE_LOGICAL_TYPE` (recorded 2026-12-26).
+    #[test]
+    fn an_unloaded_time_and_timestamp_are_read_back() {
+        let f = Fixture::new();
+        f.run("create file format pq type = parquet");
+        f.run("create file format logical type = parquet use_logical_type = true");
+        f.run(
+            "COPY INTO @s/t FROM (SELECT '2026-01-02 03:04:05.123'::TIMESTAMP_NTZ h, \
+             '03:04:05.123'::TIME i) FILE_FORMAT = (TYPE = PARQUET) HEADER = TRUE",
+        );
+        let values = "select typeof($1:H), $1:H::varchar, typeof($1:I), $1:I::varchar \
+                      from @s/t (file_format => 'pq')";
+        assert_eq!(
+            f.texts(values),
+            [["TIMESTAMP_NTZ", "2026-01-02 03:04:05.123", "TIME", "03:04:05"]]
+        );
+        let load = |ty: &str, options: &str| {
+            f.run(&format!("create or replace table back (h {ty})"));
+            f.run(&format!(
+                "copy into back from @s/t file_format = (type = parquet {options}) \
+                 match_by_column_name = case_insensitive force = true"
+            ));
+            f.texts("select h::varchar from back").concat().concat()
+        };
+        assert_eq!(load("timestamp_ntz", ""), "2026-01-02 03:04:05.123");
+        // The wall clock, not the instant.
+        assert_eq!(load("timestamp_ltz", ""), "2026-01-02 03:04:05.123 -0800");
+        assert_eq!(load("varchar", ""), "2026-01-02 03:04:05.123");
+        let logical = load("timestamp_ntz", "use_logical_type = true");
+        assert_eq!(logical, "2026-01-01 19:04:05.123");
+        let infer = |format: &str| {
+            let sql = format!(
+                "SELECT COLUMN_NAME, TYPE FROM TABLE(INFER_SCHEMA(LOCATION => '@s/t', \
+                 FILE_FORMAT => '{format}'))"
+            );
+            f.texts(&sql)
+        };
+        assert_eq!(infer("pq"), [["H", "TIMESTAMP_NTZ"], ["I", "TIME"]]);
+        assert_eq!(infer("logical"), [["H", "TIMESTAMP_LTZ"], ["I", "TIME"]]);
+    }
+
     #[test]
     fn sizes() {
         let f = Fixture::new();
