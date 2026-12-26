@@ -74,6 +74,22 @@ fn literal(value: Value) -> SfResult<BindLiteral> {
     })
 }
 
+/// The order of the values of a `PIVOT` over a subquery without `ORDER BY`:
+/// ascending, NULL last.
+fn pivot_order(a: &Value, b: &Value) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (Value::Null, Value::Null) => Ordering::Equal,
+        (Value::Null, _) => Ordering::Greater,
+        (_, Value::Null) => Ordering::Less,
+        (Value::Number { unscaled: a, .. }, Value::Number { unscaled: b, .. }) => a.cmp(b),
+        (Value::Text(a), Value::Text(b)) => a.cmp(b),
+        (Value::Date(a), Value::Date(b)) => a.cmp(b),
+        (Value::Boolean(a), Value::Boolean(b)) => a.cmp(b),
+        _ => Ordering::Equal,
+    }
+}
+
 /// The literal for one bind (scalar binds) or one row of it (array binds).
 fn bind_literal(bind: &Bind, row: Option<usize>) -> SfResult<BindLiteral> {
     let value = match (row, &bind.array) {
@@ -352,6 +368,20 @@ impl CatalogExec<'_> {
         }
         let staged = self.with_staged(query, depth, &mut names, &mut inputs)?;
         let query = staged.as_ref().and_then(Expanded::query).unwrap_or(query);
+        let pivoted = self.with_pivot_values(query, &names, &inputs, depth)?;
+        let query = pivoted.as_ref().unwrap_or(query);
+        let sql = self.engine_sql(query, &names, &inputs, depth)?;
+        Ok((sql, inputs))
+    }
+
+    /// The engine's SQL of `query`, whose tables `names` resolves to `inputs`.
+    fn engine_sql(
+        &self,
+        query: &SqlQuery,
+        names: &[(ObjName, [String; 3])],
+        inputs: &[TableInput],
+        depth: usize,
+    ) -> SfResult<String> {
         let resolve = |name: &ObjName| {
             names
                 .iter()
@@ -378,7 +408,58 @@ impl CatalogExec<'_> {
                 query.render_checked(&resolve, &columns)
             })??
         };
-        Ok((sql, inputs))
+        Ok(sql)
+    }
+
+    /// `query` with the values of its `PIVOT`s over `ANY` and over a subquery,
+    /// read from the data now: from the tables that the statement itself reads,
+    /// in the versions that it reads.
+    #[inline(never)]
+    fn with_pivot_values(
+        &self,
+        query: &SqlQuery,
+        names: &[(ObjName, [String; 3])],
+        inputs: &[TableInput],
+        depth: usize,
+    ) -> SfResult<Option<SqlQuery>> {
+        let mut filled: Option<SqlQuery> = None;
+        loop {
+            let current = filled.as_ref().unwrap_or(query);
+            let Some(values) = on_stack(depth, || current.pivot_values())?? else {
+                return Ok(filled);
+            };
+            let sql = self.engine_sql(&values.query, names, inputs, depth)?;
+            let planning = self.planning(stack_for(&sql, inputs));
+            let time = self.statement_time();
+            let result = self
+                .engine
+                .query_as(&sql, inputs.to_vec(), time, planning)?;
+            if result.columns.len() != 1 {
+                return Err(snowmock_sql::pivot_columns_error(result.columns.len()));
+            }
+            // A semi-structured value is a string here, which wouldn't be named so.
+            let plain = |column: &ResultColumn| {
+                !matches!(
+                    column.ty,
+                    SfType::Variant | SfType::Object | SfType::Array | SfType::Binary { .. }
+                )
+            };
+            if !result.columns.iter().all(plain) {
+                return Err(SfError::not_supported(
+                    "PIVOT over ANY or a subquery of semi-structured or binary values",
+                ));
+            }
+            let mut found: Vec<Value> = result
+                .rows
+                .into_iter()
+                .filter_map(|mut r| r.pop())
+                .collect();
+            if !values.ordered {
+                found.sort_by(pivot_order);
+                found.dedup();
+            }
+            filled = Some(on_stack(depth, || current.with_pivot_values(&found))??);
+        }
     }
 
     /// What the session answers to the context functions `query` calls.

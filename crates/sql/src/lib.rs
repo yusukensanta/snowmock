@@ -34,6 +34,7 @@ mod default_value;
 mod dml;
 mod dml_errors;
 mod double_dot;
+mod dynamic;
 mod flatten;
 mod functions;
 mod generic;
@@ -88,6 +89,7 @@ pub use calls::{
 pub use cluster::{ClusterKey, KeyColumn, TableOptions};
 pub use ddl::duplicate_column;
 pub use default_value::EngineExpr;
+pub use dynamic::{PivotValues, pivot_columns_error};
 pub use functions::{
     CALL, ITEM, LIKE_ESCAPE, LIKE_PATTERN, NO_WINDOW, UNKNOWN, UNPIVOT, WINDOW, WINDOW_ONLY,
     is_function, unknown_function,

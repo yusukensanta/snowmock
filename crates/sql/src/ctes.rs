@@ -64,6 +64,13 @@ impl<T> Ctes<T> {
         Some((frame, at))
     }
 
+    /// Those that can be read here, outermost first.
+    pub(crate) fn visible(&self) -> impl Iterator<Item = &Entry<T>> {
+        self.0
+            .iter()
+            .flat_map(|frame| frame.ctes[..frame.seen].iter())
+    }
+
     pub(crate) fn get(&self, name: &str) -> Option<&T> {
         let mut seen = self
             .0
