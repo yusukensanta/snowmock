@@ -863,7 +863,7 @@
 - { id: 'fn.h3_uncompact_cells_strings', kind: function, name: 'H3_UNCOMPACT_CELLS_STRINGS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/h3_uncompact_cells_strings', level: L0, crate: null }
 - { id: 'fn.hash', kind: function, name: 'HASH', docs: 'https://docs.snowflake.com/en/sql-reference/functions/hash', level: L0, crate: null }
 - { id: 'fn.hash_agg', kind: function, name: 'HASH_AGG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/hash_agg', level: L0, crate: null }
-- { id: 'fn.haversine', kind: function, name: 'HAVERSINE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/haversine', level: L0, crate: null }
+- { id: 'fn.haversine', kind: function, name: 'HAVERSINE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/haversine', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.hex_decode_binary', kind: function, name: 'HEX_DECODE_BINARY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/hex_decode_binary', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.hex_decode_string', kind: function, name: 'HEX_DECODE_STRING', docs: 'https://docs.snowflake.com/en/sql-reference/functions/hex_decode_string', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.hex_encode', kind: function, name: 'HEX_ENCODE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/hex_encode', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
@@ -921,7 +921,7 @@
 - { id: 'fn.is_time', kind: function, name: 'IS_TIME', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_time', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.is_timestamp', kind: function, name: 'IS_TIMESTAMP_', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_timestamp', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.is_user_imported', kind: function, name: 'IS_USER_IMPORTED (SYS_CONTEXT function)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_user_imported', level: L0, crate: null }
-- { id: 'fn.jarowinkler_similarity', kind: function, name: 'JAROWINKLER_SIMILARITY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/jarowinkler_similarity', level: L0, crate: null }
+- { id: 'fn.jarowinkler_similarity', kind: function, name: 'JAROWINKLER_SIMILARITY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/jarowinkler_similarity', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.json_extract_path_text', kind: function, name: 'JSON_EXTRACT_PATH_TEXT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/json_extract_path_text', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.kurtosis', kind: function, name: 'KURTOSIS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/kurtosis', level: L0, crate: null }
 - { id: 'fn.lag', kind: function, name: 'LAG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/lag', level: L0, measured: same, crate: null }
@@ -1072,7 +1072,7 @@
 - { id: 'fn.row_number', kind: function, name: 'ROW_NUMBER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/row_number', level: L0, measured: same, crate: null }
 - { id: 'fn.rpad', kind: function, name: 'RPAD', docs: 'https://docs.snowflake.com/en/sql-reference/functions/rpad', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.rtrim', kind: function, name: 'RTRIM', docs: 'https://docs.snowflake.com/en/sql-reference/functions/rtrim', level: L0, measured: same, crate: null }
-- { id: 'fn.rtrimmed_length', kind: function, name: 'RTRIMMED_LENGTH', docs: 'https://docs.snowflake.com/en/sql-reference/functions/rtrimmed_length', level: L0, crate: null }
+- { id: 'fn.rtrimmed_length', kind: function, name: 'RTRIMMED_LENGTH', docs: 'https://docs.snowflake.com/en/sql-reference/functions/rtrimmed_length', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.sanitize_webhook_content', kind: function, name: 'SANITIZE_WEBHOOK_CONTENT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/sanitize_webhook_content', level: L0, crate: null }
 - { id: 'fn.scheduled_time', kind: function, name: 'SCHEDULED_TIME', docs: 'https://docs.snowflake.com/en/sql-reference/functions/scheduled_time', level: L0, crate: null }
 - { id: 'fn.search', kind: function, name: 'SEARCH', docs: 'https://docs.snowflake.com/en/sql-reference/functions/search', level: L0, crate: null }
@@ -1549,7 +1549,7 @@
 - { id: 'fn.try_to_timestamp', kind: function, name: 'TRY_TO_TIMESTAMP / TRY_TO_TIMESTAMP_', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_to_timestamp', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.try_to_uuid', kind: function, name: 'TRY_TO_UUID', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_to_uuid', level: L0, crate: null }
 - { id: 'fn.typeof', kind: function, name: 'TYPEOF', docs: 'https://docs.snowflake.com/en/sql-reference/functions/typeof', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
-- { id: 'fn.unicode', kind: function, name: 'UNICODE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/unicode', level: L0, crate: null }
+- { id: 'fn.unicode', kind: function, name: 'UNICODE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/unicode', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.uniform', kind: function, name: 'UNIFORM', docs: 'https://docs.snowflake.com/en/sql-reference/functions/uniform', level: L2, crate: snowmock-exec, internals_note: docs/internals/generated-data.md }
 - { id: 'fn.upper', kind: function, name: 'UPPER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/upper', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.uuid_string', kind: function, name: 'UUID_STRING', docs: 'https://docs.snowflake.com/en/sql-reference/functions/uuid_string', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }

@@ -198,6 +198,12 @@ fn equal_null_of_a_timestamp_with_a_zone() {
     }
 }
 
+/// `UNICODE`, `RTRIMMED_LENGTH`, `JAROWINKLER_SIMILARITY` and `HAVERSINE`.
+#[test]
+fn measures() {
+    replay("measures", include_str!("recorded_calls/measures.txt"));
+}
+
 /// `DIV0`, `DIV0NULL`, `ZEROIFNULL`, `NULLIFZERO`, `SQUARE` and `MOD`.
 #[test]
 fn zero() {
