@@ -106,10 +106,10 @@ How far each Snowflake command and function is supported is tracked in `registry
 
 - There is no RBAC: owners are the current role, system roles aren't listed, and `USE ROLE` / `USE WAREHOUSE` accept any name.
 - Secondary roles are bookkeeping too: `USE SECONDARY ROLES` changes what `CURRENT_SECONDARY_ROLES()` returns, and a list of roles is refused ([warehouses, roles and users](internals/warehouses-roles-users.md)).
-- Grants are bookkeeping ([grants](internals/grants.md)). `GRANT` and `REVOKE` change what `SHOW GRANTS` shows and nothing else: any role can do anything.
+- Grants are bookkeeping ([grants](internals/grants.md)). `GRANT` and `REVOKE` change what `SHOW GRANTS` and the role views of `INFORMATION_SCHEMA` show and nothing else: any role can do anything.
   - `granted_by` is always the current role, and `REVOKE` removes a privilege whoever granted it.
   - Fail with `SNOWMOCK-0001`: `GRANT OWNERSHIP ON FUTURE …` and of a system role, database roles, shares, privileges granted to users (#433), timed grants of a role, grants on functions and procedures (#432), `INCLUDE HIERARCHY`, `CREATE TABLE … COPY GRANTS` (#431), and a `REVOKE` without `CASCADE` of a privilege that was granted on (Snowflake fails too, with an error that isn't recorded).
-  - The system roles are granted to each other in Snowflake, and hold privileges from the start. snowmock doesn't list that.
+  - The system roles are granted to each other in Snowflake, and hold privileges from the start. snowmock doesn't list that, except in `APPLICABLE_ROLES` and `ENABLED_ROLES`, which know the grants between them.
   - Future grants, and what `ALL` means for a few kinds of object, follow the documentation, not a recording.
   - `UNDROP` doesn't bring an object's grants back; in Snowflake it does (#439). `CREATE OR REPLACE VIEW … COPY GRANTS` drops the view's grants (#431).
 - Temporary tables belong to their session, hide a permanent table or a view of their name, and go when the session ends, as on Snowflake (recorded 2026-12-26; [catalog](internals/catalog.md)). Their data files stay in the data directory, as those of a dropped table do.
@@ -119,7 +119,8 @@ How far each Snowflake command and function is supported is tracked in `registry
 - Dropped objects are kept forever; there is no retention period.
 - Sequences hand out contiguous values (1, 2, 3, …). Snowflake promises only distinct values and skips some, so a test that relies on the exact ids can pass here and fail there. `TABLE(GETNEXTVAL(seq))` is not supported, a sequence in the condition of a `MERGE`'s `WHEN … AND` is refused, and a default reads a sequence that was replaced, where Snowflake fails ([sequences](internals/sequences.md)). `AUTOINCREMENT` / `IDENTITY` columns have the same contiguous values.
 - Primary, unique and foreign keys are kept and shown, and as on Snowflake not enforced. `RELY` and `COMMENT` on a constraint, and the words `FOREIGN KEY` before an inline `REFERENCES`, are syntax errors ([catalog](internals/catalog.md)).
-- `INFORMATION_SCHEMA` has thirteen views: `TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS`, `FUNCTIONS`, `PROCEDURES`, `TABLE_CONSTRAINTS`, `REFERENTIAL_CONSTRAINTS` and `INFORMATION_SCHEMA_CATALOG_NAME`. Any other view of Snowflake's fails with `SNOWMOCK-0001`, and so do the schema's table functions ([information-schema](internals/information-schema.md)).
+- `INFORMATION_SCHEMA` has fifteen views: `APPLICABLE_ROLES`, `ENABLED_ROLES`, `TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS`, `FUNCTIONS`, `PROCEDURES`, `TABLE_CONSTRAINTS`, `REFERENTIAL_CONSTRAINTS` and `INFORMATION_SCHEMA_CATALOG_NAME`. Any other view of Snowflake's fails with `SNOWMOCK-0001`, and so do the schema's table functions ([information-schema](internals/information-schema.md)).
+  - `ENABLED_ROLES` has the session's role even if the user was never granted it, and leaves out secondary roles.
   - Of the schema's own views only these are listed, without a comment, and `COLUMNS` has no rows for the columns of views.
   - `VIEW_DEFINITION` keeps a view's `COMMENT` clause and its first name, which Snowflake takes out or replaces.
   - Every object is shown whatever the role, and a result has no size limit.

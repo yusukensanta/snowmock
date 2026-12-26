@@ -218,7 +218,9 @@ fn columns_that_a_result_calls_not_null_are_never_null() {
     add_constraint(&mut t, key).unwrap();
     add_constraint(&mut t, Constraint::new("FK".into(), foreign, id(), CREATED)).unwrap();
     store.update_table(("DB", "S", "T"), t).unwrap();
-    for view in VIEWS {
+    // The session has the rows of the others.
+    let of_session = ["APPLICABLE_ROLES", "ENABLED_ROLES"];
+    for view in VIEWS.iter().filter(|v| !of_session.contains(&v.name)) {
         let rows = rows(&store, "DB", view).unwrap();
         assert!(!rows.is_empty(), "{}", view.name);
         for row in rows {
