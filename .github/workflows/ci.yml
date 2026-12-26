@@ -35,6 +35,8 @@ jobs:
       node: ${{ steps.filter.outputs.node }}
       terraform: ${{ steps.filter.outputs.terraform }}
       python: ${{ steps.filter.outputs.python }}
+      jdbc: ${{ steps.filter.outputs.jdbc }}
+      go: ${{ steps.filter.outputs.go }}
       docker-tools: ${{ steps.filter.outputs.docker-tools }}
       release-watch: ${{ steps.filter.outputs.release-watch }}
       # A release-please PR only bumps versions and the changelog: its code is
@@ -68,6 +70,12 @@ jobs:
             python:
               - '.github/workflows/ci.yml'
               - 'clients/python/**'
+            jdbc:
+              - '.github/workflows/ci.yml'
+              - 'clients/jdbc/**'
+            go:
+              - '.github/workflows/ci.yml'
+              - 'clients/go/**'
             # The slim image on PRs: its build, or the dependency set it
             # compiles, changed. Code-only changes are built on main.
             docker:
@@ -176,7 +184,7 @@ jobs:
 
   # Builds the server once for every e2e job (#80). The ci profile keeps line
   # tables only, so the binary is small enough to hand on as an artifact.
-  # The e2e jobs (Node, Terraform, Python) run when Rust code or their own
+  # The e2e jobs (Node, Terraform, Python, JDBC, Go) run when Rust code or their own
   # client changed, and always when started by hand (Actions > ci > Run
   # workflow). They are not required checks: look at them before merging.
   build:
@@ -184,7 +192,8 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' || (needs.changes.outputs.release != 'true'
       && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.node == 'true'
-      || needs.changes.outputs.terraform == 'true' || needs.changes.outputs.python == 'true'))
+      || needs.changes.outputs.terraform == 'true' || needs.changes.outputs.python == 'true'
+      || needs.changes.outputs.jdbc == 'true' || needs.changes.outputs.go == 'true'))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -277,6 +286,59 @@ jobs:
       - run: uv run --locked pytest
         if: ${{ !cancelled() }}
         working-directory: clients/python/connector-4
+        env:
+          SNOWMOCK_BIN: ${{ github.workspace }}/bin/snowmock
+
+  # The official JDBC driver, unmodified, against snowmock (#480). The runner
+  # image has the JDK. run.sh downloads the driver from Maven Central (100 MB)
+  # unless main has it in its cache.
+  e2e-jdbc:
+    needs: [changes, build]
+    if: >-
+      github.event_name == 'workflow_dispatch' || (needs.changes.outputs.release != 'true'
+      && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.jdbc == 'true'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: snowmock-bin, path: bin }
+      - run: chmod +x bin/snowmock  # artifacts don't keep the executable bit
+      # Maven Central limits how often runners may download the driver.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: driver
+        with:
+          path: clients/jdbc/target
+          key: jdbc-driver-${{ hashFiles('clients/jdbc/pom.xml', 'clients/jdbc/driver.sha256') }}
+      - run: ./run.sh
+        working-directory: clients/jdbc
+        env:
+          SNOWMOCK_BIN: ${{ github.workspace }}/bin/snowmock
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/main' && steps.driver.outputs.cache-hit != 'true'
+        with:
+          path: clients/jdbc/target
+          key: ${{ steps.driver.outputs.cache-primary-key }}
+
+  # The official Go driver, unmodified, against snowmock (#480).
+  e2e-go:
+    needs: [changes, build]
+    if: >-
+      github.event_name == 'workflow_dispatch' || (needs.changes.outputs.release != 'true'
+      && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.go == 'true'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: snowmock-bin, path: bin }
+      - run: chmod +x bin/snowmock  # artifacts don't keep the executable bit
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: clients/go/go.mod
+          cache-dependency-path: clients/go/go.sum
+      - run: go test ./...
+        working-directory: clients/go
         env:
           SNOWMOCK_BIN: ${{ github.workspace }}/bin/snowmock
 

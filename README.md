@@ -109,8 +109,10 @@ Warehouses, account roles, users, and grants of roles, privileges and ownership 
 | Area | State |
 | --- | --- |
 | Python connector (5.4.0, and file transfers with 4.8.1), Node.js driver | Tested in CI |
+| JDBC driver (4.4.2) | Tested in CI with queries, transactions and file transfers |
 | Terraform provider | Tested in CI with warehouses, account roles, users and grants |
-| Go driver, Snowflake CLI, other clients | Not tested |
+| Go driver (2.4.1) | Tested in CI with queries, errors and file transfers |
+| Snowflake CLI, other clients | Not tested |
 | Databases, schemas and tables, `SHOW`, `DESCRIBE` | Works, with gaps |
 | Sequences (`seq.NEXTVAL`) and `AUTOINCREMENT` / `IDENTITY` columns | Works; values are contiguous, which Snowflake doesn't promise; see the [sequences note](docs/internals/sequences.md) |
 | `INFORMATION_SCHEMA.TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS` and `FUNCTIONS` | Can be queried in every database; other views are not yet there; see the [information schema note](docs/internals/information-schema.md) |

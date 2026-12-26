@@ -194,7 +194,7 @@ Done when the criteria below are met.
 
 Milestones describe areas, not a strict order. Decided on 2026-12-24:
 
-1. **Wrong answers:** functions marked `differs` in the registry (#384), and every other open issue about a silently wrong result (#317, #362, #475).
+1. **Wrong answers:** functions marked `differs` in the registry (#384), and every other open issue about a silently wrong result (#317, #475).
 2. **Basic SQL:** common functions, starting with `DATEADD` and `DATEDIFF`. Views and `CREATE TABLE … AS` are done.
 3. **The rest of M2,** then `VARIANT` and `FLATTEN`, then transactions and Time Travel.
 4. **M5 to M8.**
