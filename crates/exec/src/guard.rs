@@ -857,7 +857,7 @@ fn is_strict(name: &str) -> bool {
         || FUNCTIONS.iter().any(|f| f.0 == name)
 }
 
-const STRICT: [&str; 37] = [
+const STRICT: [&str; 38] = [
     sign::NAME,
     crate::number_format::NAME,
     crate::number_text::FLOAT,
@@ -880,6 +880,7 @@ const STRICT: [&str; 37] = [
     "snowmock_kept",
     "snowmock_neg",
     "snowmock_plus",
+    crate::nan::NAME,
     "snowmock_add",
     "snowmock_subtract",
     "snowmock_multiply",
@@ -1608,7 +1609,8 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         | "snowmock_square"
         | "snowmock_try_to_boolean"
         // Rewrites a text, and fails on none.
-        | "snowmock_number_text" => Class::Plain,
+        | "snowmock_number_text"
+        | crate::nan::NAME => Class::Plain,
         "snowmock_neg" | "snowmock_plus" if numbers => Class::Plain,
         _ if numbers && EDGE.contains(&name) => Class::Edge,
         "to_char"

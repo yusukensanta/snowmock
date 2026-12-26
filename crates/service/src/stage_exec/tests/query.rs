@@ -1500,3 +1500,46 @@ fn staged_files_are_unloaded_by_a_query() {
     ));
     assert_eq!((e.code.as_str(), e.sqlstate.as_str()), ("001080", "42601"));
 }
+
+#[test]
+fn a_listed_file_that_is_gone_is_an_error_never_fewer_rows() {
+    let f = Fixture::new();
+    f.put("PUT file:///x @s/r", "a.csv", "1\n");
+    f.put("PUT file:///x @s/r", "b.csv", "2\n");
+    let files = f.svc.stages.list("named").unwrap();
+    let gone = files
+        .iter()
+        .find(|file| file.key.contains("a.csv"))
+        .unwrap();
+    f.svc.stages.remove_bytes(&gone.key).unwrap();
+    assert_eq!(f.error("select $1 from @s/r").code, "091016");
+    assert_eq!(f.svc.stage_read(&gone.key).unwrap_err().code, "091016");
+}
+
+#[test]
+fn a_file_removed_after_it_was_listed_is_listed_again() {
+    let f = Fixture::new();
+    f.put("PUT file:///x @s/r", "a.csv", "1\n");
+    f.put("PUT file:///x @s/r", "b.csv", "2\n");
+    let selected = |files: Vec<snowmock_storage::stage::StagedFile>| {
+        let shown = |file: snowmock_storage::stage::StagedFile| super::super::Selected {
+            shown: file.key.clone(),
+            file,
+        };
+        files.into_iter().map(shown).collect::<Vec<_>>()
+    };
+    let before = f.svc.stages.list("named").unwrap();
+    f.svc.stages.remove(&before[0].key).unwrap();
+    // The first listing is the one from before the REMOVE.
+    let mut listings = vec![before.clone()];
+    let read = super::super::read_listed(&f.svc.stages, || {
+        let files = listings.pop();
+        Ok(selected(match files {
+            Some(files) => files,
+            None => f.svc.stages.list("named")?,
+        }))
+    })
+    .unwrap();
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].0.file.key, before[1].key);
+}

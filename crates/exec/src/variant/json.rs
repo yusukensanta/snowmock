@@ -25,7 +25,7 @@ use snowmock_core::SfError;
 
 use arrow::array::timezone::Tz;
 
-use super::typed::{self, Typed};
+use super::typed::{self, Scale, Typed};
 
 /// A number inside a `VARIANT`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -231,7 +231,9 @@ impl Parser<'_> {
 
     /// A word of [`Typed::stored`].
     fn typed(&mut self) -> Result<Json, Broken> {
-        let end = self.run(self.pos, |c| is_word(c) || matches!(c, '@' | '/' | '-'));
+        let end = self.run(self.pos, |c| {
+            is_word(c) || matches!(c, '@' | '/' | '-' | '~')
+        });
         let value = Typed::read(&self.text[self.pos..end]).ok_or_else(|| self.invalid('@'))?;
         self.pos = end;
         Ok(Json::Typed(value))
@@ -1105,11 +1107,27 @@ impl Json {
     /// the time zone of the session that reads it.
     pub(super) fn show_in(&mut self, zone: Tz) {
         match self {
-            Self::Typed(Typed::Ltz(at, offset)) => {
+            Self::Typed(Typed::Ltz(at, offset, _)) => {
                 *offset = typed::offset(*at, zone).unwrap_or_default();
             }
             Self::Array(items) => items.iter_mut().for_each(|item| item.show_in(zone)),
             Self::Object(pairs) => pairs.iter_mut().for_each(|(_, v)| v.show_in(zone)),
+            _ => {}
+        }
+    }
+
+    /// Gives every time and timestamp in the value the full scale, so that
+    /// values that are equal have one stored text.
+    pub(crate) fn drop_scales(&mut self) {
+        match self {
+            Self::Typed(
+                Typed::Time(_, scale)
+                | Typed::Ntz(_, scale)
+                | Typed::Ltz(_, _, scale)
+                | Typed::Tz(_, _, scale),
+            ) => *scale = Scale::FULL,
+            Self::Array(items) => items.iter_mut().for_each(Self::drop_scales),
+            Self::Object(pairs) => pairs.iter_mut().for_each(|(_, v)| v.drop_scales()),
             _ => {}
         }
     }

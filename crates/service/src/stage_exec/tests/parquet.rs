@@ -533,3 +533,21 @@ fn a_record_without_the_keys_that_are_read_is_still_a_row() {
     assert_eq!(column(&rows, 0), ["NULL"; 4]);
     assert_eq!(column(&rows, 1), ["1", "2", "3", "4"]);
 }
+
+#[test]
+fn infer_schema_fails_for_a_listed_file_that_is_gone() {
+    let f = Fixture::new();
+    f.run("create stage p");
+    f.run("create file format pq type = parquet");
+    let id = || {
+        file(vec![(
+            "id",
+            Arc::new(Int64Array::from(vec![1])) as ArrayRef,
+        )])
+    };
+    f.put_bytes("PUT file:///a @p/i", "a.parquet", id());
+    let files = f.svc.stages.list("named").unwrap();
+    f.svc.stages.remove_bytes(&files[0].key).unwrap();
+    let sql = "SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => '@p/i', FILE_FORMAT => 'pq'))";
+    assert_eq!(f.error(sql).code, "091016");
+}

@@ -334,6 +334,7 @@ recorded! {
     set_operation_lengths
     set_operation_names
     sums
+    syntax_refused
     scalar_subqueries
     star_arguments
     subquery_joins

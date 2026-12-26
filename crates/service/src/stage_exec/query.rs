@@ -20,7 +20,7 @@ use super::on_error::Failure;
 use super::parquet::value_rows;
 use super::{
     FileFormat, Loading, Origin, Plan, Source, csv_rows, file_format, json_rows, number,
-    one_column, select, text,
+    one_column, read_listed, select, text,
 };
 use crate::Mode;
 use crate::catalog_exec::CatalogExec;
@@ -211,9 +211,10 @@ impl CatalogExec<'_> {
             truncate: false,
         };
         let mut digests: BTreeMap<std::rc::Rc<str>, String> = BTreeMap::new();
-        let files = Self::staged_files(read, &stage, &staging)?;
-        for file in files {
-            let bytes = staging.stages.read(&file.file.key)?;
+        let files = read_listed(staging.stages, || {
+            Self::staged_files(read, &stage, &staging)
+        })?;
+        for (file, bytes) in files {
             let path = stage.path(&file.file);
             let origin = (path, file.file.last_modified);
             match &format {

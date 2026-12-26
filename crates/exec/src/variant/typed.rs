@@ -14,21 +14,40 @@ use crate::{as_text, ltz};
 
 const SECOND: i128 = 1_000_000_000;
 
+/// The digits of the fraction that a time or timestamp was declared with, which
+/// `FF` in an output format writes. It is no part of the value: two that differ
+/// only in it are equal, as on Snowflake (recorded 2026-12-26, #579).
+#[derive(Debug, Clone, Copy)]
+pub struct Scale(pub u8);
+
+impl Scale {
+    /// The scale of a value that says nothing else.
+    pub const FULL: Self = Self(9);
+}
+
+impl PartialEq for Scale {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Scale {}
+
 /// A value of a type that JSON doesn't have. Times are in nanoseconds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Typed {
     /// A `DATE`: days since 1970.
     Date(i32),
     /// A `TIME`: since midnight.
-    Time(i64),
+    Time(i64, Scale),
     /// A `TIMESTAMP_NTZ`: the wall clock since 1970.
-    Ntz(i64),
+    Ntz(i64, Scale),
     /// A `TIMESTAMP_LTZ`: the instant, and the seconds east of UTC of the
     /// session that made the value, which is how it is printed. Some time zones
     /// had an offset with seconds before 1972.
-    Ltz(i64, i32),
+    Ltz(i64, i32, Scale),
     /// A `TIMESTAMP_TZ`: the instant and its minutes east of UTC.
-    Tz(i64, i16),
+    Tz(i64, i16, Scale),
     /// A `BINARY`.
     Binary(Vec<u8>),
 }
@@ -62,11 +81,22 @@ impl Typed {
     pub const fn name(&self) -> &'static str {
         match self {
             Self::Date(_) => "DATE",
-            Self::Time(_) => "TIME",
-            Self::Ntz(_) => "TIMESTAMP_NTZ",
+            Self::Time(..) => "TIME",
+            Self::Ntz(..) => "TIMESTAMP_NTZ",
             Self::Ltz(..) => "TIMESTAMP_LTZ",
             Self::Tz(..) => "TIMESTAMP_TZ",
             Self::Binary(_) => "BINARY",
+        }
+    }
+
+    /// The scale that `FF` writes.
+    pub(crate) const fn scale(&self) -> u8 {
+        match self {
+            Self::Time(_, scale)
+            | Self::Ntz(_, scale)
+            | Self::Ltz(_, _, scale)
+            | Self::Tz(_, _, scale) => scale.0,
+            Self::Date(_) | Self::Binary(_) => 0,
         }
     }
 
@@ -75,45 +105,56 @@ impl Typed {
     pub fn text(&self) -> String {
         match self {
             Self::Date(days) => civil::date_text(*days),
-            Self::Time(nanos) => as_text::time(i128::from(*nanos)),
-            Self::Ntz(wall) => as_text::timestamp(i128::from(*wall)),
-            Self::Ltz(instant, offset) => {
+            Self::Time(nanos, _) => as_text::time(i128::from(*nanos)),
+            Self::Ntz(wall, _) => as_text::timestamp(i128::from(*wall)),
+            Self::Ltz(instant, offset, _) => {
                 let east = i128::from(*offset) * SECOND;
                 ltz::format_ltz(i128::from(*instant) + east, east)
             }
-            Self::Tz(instant, offset) => {
+            Self::Tz(instant, offset, _) => {
                 ltz::format_ltz(at(*instant, *offset), i128::from(*offset) * 60 * SECOND)
             }
             Self::Binary(bytes) => civil::hex_text(bytes),
         }
     }
 
-    /// The word that stands for the value in the engine's text.
+    /// The word that stands for the value in the engine's text. A scale under
+    /// 9 ends it, so words that were stored without one read as before.
     pub(super) fn stored(&self) -> String {
-        match self {
-            Self::Date(days) => format!("@d{days}"),
-            Self::Time(nanos) => format!("@t{nanos}"),
-            Self::Ntz(wall) => format!("@n{wall}"),
-            Self::Ltz(instant, offset) => format!("@l{instant}/{offset}"),
-            Self::Tz(instant, offset) => format!("@z{instant}/{offset}"),
-            Self::Binary(bytes) => format!("@b{}", civil::hex_text(bytes)),
+        let (mut word, scale) = match self {
+            Self::Date(days) => (format!("@d{days}"), Scale::FULL),
+            Self::Time(nanos, scale) => (format!("@t{nanos}"), *scale),
+            Self::Ntz(wall, scale) => (format!("@n{wall}"), *scale),
+            Self::Ltz(instant, offset, scale) => (format!("@l{instant}/{offset}"), *scale),
+            Self::Tz(instant, offset, scale) => (format!("@z{instant}/{offset}"), *scale),
+            Self::Binary(bytes) => (format!("@b{}", civil::hex_text(bytes)), Scale::FULL),
+        };
+        if scale.0 < 9 {
+            word.push('~');
+            word.push_str(&scale.0.to_string());
         }
+        word
     }
 
     /// The value of a word that [`Self::stored`] wrote.
     pub(super) fn read(word: &str) -> Option<Self> {
         let rest = word.strip_prefix('@')?;
         let (kind, rest) = rest.split_at_checked(1)?;
+        let (rest, scale) = match rest.split_once('~') {
+            Some((rest, scale)) => (rest, Scale(scale.parse().ok()?)),
+            None => (rest, Scale::FULL),
+        };
         let parts = rest.split_once('/');
         Some(match kind {
             "d" => Self::Date(rest.parse().ok()?),
-            "t" => Self::Time(rest.parse().ok()?),
-            "n" => Self::Ntz(rest.parse().ok()?),
-            "l" => parts
-                .and_then(|(at, east)| Some(Self::Ltz(at.parse().ok()?, east.parse().ok()?)))?,
-            "z" => {
-                parts.and_then(|(at, east)| Some(Self::Tz(at.parse().ok()?, east.parse().ok()?)))?
-            }
+            "t" => Self::Time(rest.parse().ok()?, scale),
+            "n" => Self::Ntz(rest.parse().ok()?, scale),
+            "l" => parts.and_then(|(at, east)| {
+                Some(Self::Ltz(at.parse().ok()?, east.parse().ok()?, scale))
+            })?,
+            "z" => parts.and_then(|(at, east)| {
+                Some(Self::Tz(at.parse().ok()?, east.parse().ok()?, scale))
+            })?,
             "b" => {
                 let digits = rest.as_bytes().chunks(2);
                 let byte = |pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok();
@@ -129,23 +170,23 @@ impl Typed {
     pub(super) fn cast(&self, target: &str, zone: Tz) -> Option<String> {
         Some(match (target, self) {
             ("DATE", Self::Date(_)) | ("BINARY", Self::Binary(_)) => self.text(),
-            ("TIME", Self::Time(nanos)) => civil::time_text(*nanos),
-            ("TIMESTAMP_NTZ", Self::Ntz(wall)) => civil::timestamp_text(i128::from(*wall)),
-            ("TIMESTAMP_NTZ", Self::Tz(instant, offset)) => {
+            ("TIME", Self::Time(nanos, _)) => civil::time_text(*nanos),
+            ("TIMESTAMP_NTZ", Self::Ntz(wall, _)) => civil::timestamp_text(i128::from(*wall)),
+            ("TIMESTAMP_NTZ", Self::Tz(instant, offset, _)) => {
                 civil::timestamp_text(at(*instant, *offset))
             }
-            ("TIMESTAMP_NTZ", Self::Ltz(instant, _)) => {
+            ("TIMESTAMP_NTZ", Self::Ltz(instant, ..)) => {
                 civil::timestamp_text(local(*instant, Some(&zone))?)
             }
-            ("TIMESTAMP_LTZ" | "TIMESTAMP_TZ", Self::Ntz(wall)) => {
+            ("TIMESTAMP_LTZ" | "TIMESTAMP_TZ", Self::Ntz(wall, _)) => {
                 let instant = i64::try_from(instant(i128::from(*wall), Some(&zone))?).ok()?;
-                return Self::Ltz(instant, 0).cast(target, zone);
+                return Self::Ltz(instant, 0, Scale::FULL).cast(target, zone);
             }
-            ("TIMESTAMP_LTZ", Self::Ltz(instant, _) | Self::Tz(instant, _)) => {
+            ("TIMESTAMP_LTZ", Self::Ltz(instant, ..) | Self::Tz(instant, ..)) => {
                 zoned(i128::from(*instant), 0)
             }
-            ("TIMESTAMP_TZ", Self::Tz(instant, offset)) => zoned(at(*instant, *offset), *offset),
-            ("TIMESTAMP_TZ", Self::Ltz(instant, _)) => {
+            ("TIMESTAMP_TZ", Self::Tz(instant, offset, _)) => zoned(at(*instant, *offset), *offset),
+            ("TIMESTAMP_TZ", Self::Ltz(instant, ..)) => {
                 // A `TIMESTAMP_TZ` has whole minutes.
                 let offset = i16::try_from(offset(*instant, zone)? / 60).ok()?;
                 zoned(at(*instant, offset), offset)
@@ -164,10 +205,10 @@ mod tests {
     fn words_read_back() {
         for value in [
             Typed::Date(-719_162),
-            Typed::Time(3_723_123_456_789),
-            Typed::Ntz(-1),
-            Typed::Ltz(1_709_168_523_500_000_000, -28_800),
-            Typed::Tz(1_709_168_523_500_000_000, 330),
+            Typed::Time(3_723_123_456_789, Scale::FULL),
+            Typed::Ntz(-1, Scale(3)),
+            Typed::Ltz(1_709_168_523_500_000_000, -28_800, Scale(0)),
+            Typed::Tz(1_709_168_523_500_000_000, 330, Scale::FULL),
             Typed::Binary(vec![0, 255]),
             Typed::Binary(Vec::new()),
         ] {
