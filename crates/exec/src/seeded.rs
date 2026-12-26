@@ -30,7 +30,7 @@ use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::{Cast, ScalarFunction};
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
+    ColumnarValue, Expr, ExprSchemable, Operator, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
     ScalarUDFImpl, Signature, TypeSignature, Volatility,
 };
 use snowmock_core::SfError;
@@ -137,14 +137,17 @@ fn any_arguments(volatility: Volatility) -> Signature {
 
 /// Fails for a `SEQn` that not every row reaches. On Snowflake it counts all rows,
 /// and the engine gives a branch only its own.
-fn no_counter_in_a_branch(expr: &Expr) -> Result<()> {
+/// The sides of an `AND` or `OR` after the first are such branches too. In a
+/// `condition`, that of a `WHERE`, Snowflake has the second half of a range count the
+/// rows that the first leaves, and the engine doesn't.
+fn no_counter_in_a_branch(expr: &Expr, condition: bool) -> Result<()> {
     let counts = |e: &Expr| {
         e.exists(|e| Ok(matches!(e, Expr::ScalarFunction(f) if Width::of(f.func.name()).is_some())))
     };
     let refuse = |branch: &Expr| {
         if counts(branch)? {
             return Err(DataFusionError::External(Box::new(SfError::not_supported(
-                "a SEQ1, SEQ2, SEQ4 or SEQ8 in a branch of a conditional",
+                "a SEQ1, SEQ2, SEQ4 or SEQ8 in a branch of a conditional, an AND or an OR",
             ))));
         }
         Ok(())
@@ -159,6 +162,15 @@ fn no_counter_in_a_branch(expr: &Expr) -> Result<()> {
                     refuse(then)?;
                 }
                 case.else_expr.as_deref().map_or(Ok(()), refuse)?;
+            }
+            Expr::BinaryExpr(b) if matches!(b.op, Operator::And | Operator::Or) => {
+                refuse(&b.right)?;
+            }
+            Expr::Between(range) => {
+                refuse(&range.high)?;
+                if condition {
+                    refuse(&range.expr)?;
+                }
             }
             Expr::ScalarFunction(f)
                 if matches!(
@@ -175,9 +187,14 @@ fn no_counter_in_a_branch(expr: &Expr) -> Result<()> {
     .map(drop)
 }
 
-/// `expr` with each call of one of the functions in it prepared ([`prepare`]).
-pub(crate) fn prepared(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
-    no_counter_in_a_branch(&expr)?;
+/// `expr`, a `condition` or not, with each call of one of the functions in it prepared
+/// ([`prepare`]).
+pub(crate) fn prepared(
+    expr: Expr,
+    schema: &DFSchema,
+    condition: bool,
+) -> Result<Transformed<Expr>> {
+    no_counter_in_a_branch(&expr, condition)?;
     expr.transform_up(|mut expr| {
         let changed = match &mut expr {
             Expr::ScalarFunction(f) => prepare(f, schema)?,

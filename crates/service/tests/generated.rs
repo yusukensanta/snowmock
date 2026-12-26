@@ -398,7 +398,7 @@ fn a_default_can_have_a_random_seed() {
 /// Snowflake's `SEQ4` counts every row there, recorded 2026-12-26.
 #[test]
 fn a_counter_in_a_branch_is_refused() {
-    const REFUSED: &str = "SNOWMOCK-0001 a SEQ1, SEQ2, SEQ4 or SEQ8 in a branch of a conditional is not supported by snowmock yet";
+    const REFUSED: &str = "SNOWMOCK-0001 a SEQ1, SEQ2, SEQ4 or SEQ8 in a branch of a conditional, an AND or an OR is not supported by snowmock yet";
     check(&[
         (
             "select case when seq4() % 2 = 0 then seq4() else -1 end x from table(generator(rowcount => 6))",
@@ -423,6 +423,47 @@ fn a_counter_in_a_branch_is_refused() {
         (
             "select case when n % 2 = 0 then n else -1 end x from (select seq4() n from table(generator(rowcount => 4)))",
             "0;-1;2;-1",
+        ),
+    ]);
+}
+
+/// Recorded 2026-12-26.
+#[test]
+fn a_range_has_one_value_and_conditions_count_every_row() {
+    let refused = "SNOWMOCK-0001 a SEQ1, SEQ2, SEQ4 or SEQ8 in a branch of a conditional, an AND or an OR is not supported by snowmock yet";
+    check(&[
+        (
+            "select seq4() between 1 and 3 x from table(generator(rowcount => 5))",
+            "F;T;T;T;F",
+        ),
+        (
+            "select not (seq4() between 1 and 3) x from table(generator(rowcount => 5))",
+            "T;F;F;F;T",
+        ),
+        (
+            "select seq4() in (1, 3) x from table(generator(rowcount => 5))",
+            "F;T;F;T;F",
+        ),
+        (
+            "select count_if(uniform(1, 100, random()) between 41 and 60) between 19000 and 21000 x from table(generator(rowcount => 100000))",
+            "T",
+        ),
+        // Snowflake runs these, and in the WHERE counts the rows that are left.
+        (
+            "select seq4() = 1 or seq4() = 3 x from table(generator(rowcount => 5))",
+            refused,
+        ),
+        (
+            "select seq4() x from table(generator(rowcount => 5)) where seq4() between 1 and 3",
+            refused,
+        ),
+        (
+            "select seq4() x from table(generator(rowcount => 5)) where seq4() > 0 and seq4() > 1",
+            refused,
+        ),
+        (
+            "select column1 x from values (seq4()), (seq4())",
+            "002014 SQL compilation error:\nInvalid expression [SEQ4()] in VALUES clause",
         ),
     ]);
 }
