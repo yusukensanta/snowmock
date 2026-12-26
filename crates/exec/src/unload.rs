@@ -26,7 +26,7 @@ use crate::as_text;
 use crate::load::decimal_text;
 use crate::session_formats::SessionFormats;
 use crate::variant::json::{self, Json};
-use crate::variant::typed::Typed;
+use crate::variant::typed::{Scale, Typed};
 use crate::{format_funcs, ltz};
 
 /// How a CSV file is written.
@@ -138,26 +138,30 @@ fn formatted(
     formats: &SessionFormats,
 ) -> SfResult<Option<String>> {
     let nanos = |n: i128| i64::try_from(n).map_err(|_| SfError::internal("a time out of range"));
-    let typed = match value {
-        Value::Date(days) => Typed::Date(*days),
-        Value::Time(at) => Typed::Time(*at),
-        Value::TimestampNtz(at) => Typed::Ntz(nanos(*at)?),
-        Value::TimestampLtz(at) => {
-            let seconds = ltz::offset_at(*at, time_zone)? / 1_000_000_000;
-            Typed::Ltz(nanos(*at)?, i32::try_from(seconds).unwrap_or(0))
-        }
-        Value::TimestampTz {
-            nanos: at,
-            offset_minutes,
-        } => Typed::Tz(nanos(*at)?, *offset_minutes),
-        _ => return Ok(None),
-    };
     let scale = match ty {
         SfType::Time { scale }
         | SfType::TimestampNtz { scale }
         | SfType::TimestampLtz { scale }
         | SfType::TimestampTz { scale } => scale,
         _ => 0,
+    };
+    let typed = match value {
+        Value::Date(days) => Typed::Date(*days),
+        Value::Time(at) => Typed::Time(*at, Scale(scale)),
+        Value::TimestampNtz(at) => Typed::Ntz(nanos(*at)?, Scale(scale)),
+        Value::TimestampLtz(at) => {
+            let seconds = ltz::offset_at(*at, time_zone)? / 1_000_000_000;
+            Typed::Ltz(
+                nanos(*at)?,
+                i32::try_from(seconds).unwrap_or(0),
+                Scale(scale),
+            )
+        }
+        Value::TimestampTz {
+            nanos: at,
+            offset_minutes,
+        } => Typed::Tz(nanos(*at)?, *offset_minutes, Scale(scale)),
+        _ => return Ok(None),
     };
     formats
         .output_typed(&typed)

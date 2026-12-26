@@ -165,8 +165,8 @@ impl SessionFormats {
     pub(crate) fn output_typed(&self, value: &Typed) -> Option<&str> {
         match value {
             Typed::Date(_) => &self.date_output,
-            Typed::Time(_) => &self.time_output,
-            Typed::Ntz(_) => &self.ntz_output,
+            Typed::Time(..) => &self.time_output,
+            Typed::Ntz(..) => &self.ntz_output,
             Typed::Ltz(..) => &self.ltz_output,
             Typed::Tz(..) => &self.tz_output,
             Typed::Binary(_) => return None,

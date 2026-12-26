@@ -231,7 +231,9 @@ impl Parser<'_> {
 
     /// A word of [`Typed::stored`].
     fn typed(&mut self) -> Result<Json, Broken> {
-        let end = self.run(self.pos, |c| is_word(c) || matches!(c, '@' | '/' | '-'));
+        let end = self.run(self.pos, |c| {
+            is_word(c) || matches!(c, '@' | '/' | '-' | '~')
+        });
         let value = Typed::read(&self.text[self.pos..end]).ok_or_else(|| self.invalid('@'))?;
         self.pos = end;
         Ok(Json::Typed(value))
@@ -1105,7 +1107,7 @@ impl Json {
     /// the time zone of the session that reads it.
     pub(super) fn show_in(&mut self, zone: Tz) {
         match self {
-            Self::Typed(Typed::Ltz(at, offset)) => {
+            Self::Typed(Typed::Ltz(at, offset, _)) => {
                 *offset = typed::offset(*at, zone).unwrap_or_default();
             }
             Self::Array(items) => items.iter_mut().for_each(|item| item.show_in(zone)),
