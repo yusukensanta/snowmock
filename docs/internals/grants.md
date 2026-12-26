@@ -37,7 +37,7 @@ References: [GRANT OWNERSHIP](https://docs.snowflake.com/en/sql-reference/sql/gr
    - `GRANT OWNERSHIP` changes the `owner` of the objects, all or none. A grant on one of them stops it (`003036`) without a clause, except where the role owns the object already. `ON FUTURE` is refused (`SNOWMOCK-0001`).
    - `DROP ROLE` and `CREATE OR REPLACE ROLE` make the current role the owner of what the role owned, and `ALTER ROLE … RENAME` the new name; the session that renames its own role goes on under the new name. A stored role with a system role's name owns nothing: the system role is still there.
 4. **Store (`snowmock-catalog`, `grant.rs`).** `MetadataStore` has `grant`, `revoke` and `grants`, and `transfer` and `reassign` for owners. A grant is a privilege, a securable (the account, an object's key, or a future rule for a type in a schema or database), a grantee (role or user), the grant option, the grantor and the time. Both stores keep one list in the order granted and change it with the same functions ([ADR 0014](../adr/0014-grants-in-the-catalog.md)):
-   - a dropped or replaced object, schema or database takes the grants on it and in it;
+   - a dropped or replaced object, schema or database takes the grants on it and in it. Each dropped version of an object that `UNDROP` can restore keeps its own, out of sight, and gets them back;
    - a dropped role takes the grants to it and the grants of it; a dropped user takes the roles granted to the user;
    - a renamed table, object, role or user keeps its grants;
    - a created table, schema or object gets the future grants for its type.
@@ -93,6 +93,7 @@ Run on 2026-12-25 against Snowflake 10.44 with a role that may create roles but 
 - [ ] `ALL` on the kinds that aren't in the recorded list above. Their lists (alert, dynamic table, event table, external table, external volume, failover group, Iceberg table, integration, replication group, resource monitor, user) come from the documentation.
 - [ ] Future grants on stages. snowmock doesn't apply the rules for stages to them: a new internal stage can get `USAGE`, or `WRITE` without `READ`, and `ALL` stands for `READ` and `WRITE` on an external stage too.
 - [ ] `GRANT READ, USAGE ON ALL STAGES` where some are internal. snowmock grants on each stage the ones that fit.
+- [ ] `UNDROP` of anything but a table, and of an object whose grantee was dropped or renamed since the `DROP`.
 - [ ] `ALTER ROLE a RENAME TO c`: `granted_by` of what `a` granted. snowmock: the new name.
 - [ ] `GRANT OWNERSHIP ON FUTURE …`: the status, a second one for another role, and the owner of a new object. Refused by snowmock.
 - [ ] `GRANT OWNERSHIP` of a role that is granted to a user, without a clause. snowmock: `003036`, as for a role.

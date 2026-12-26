@@ -106,9 +106,7 @@ CREATE TABLE IF NOT EXISTS loads (
 -- Grants, in the order they were made (id order). `scope` is ACCOUNT, OBJECT
 -- or FUTURE; an object's key is in kind, database, schema, name and signature,
 -- and a future grant's type and place in kind, database and schema. No foreign
--- keys: the store changes this list itself (see `grant.rs`). Those with `dropped`,
--- the id of a dropped version of an object, come back with it (UNDROP) and count
--- for nothing until then.
+-- keys: the store changes this list itself (see `grant.rs`).
 CREATE TABLE IF NOT EXISTS grants (
     id           INTEGER PRIMARY KEY,
     privilege    TEXT NOT NULL,
@@ -122,22 +120,34 @@ CREATE TABLE IF NOT EXISTS grants (
     grantee      TEXT NOT NULL,
     grant_option INTEGER NOT NULL,
     granted_by   TEXT NOT NULL,
-    created_on   INTEGER NOT NULL,
-    dropped      INTEGER REFERENCES objects(id) ON DELETE CASCADE
+    created_on   INTEGER NOT NULL
+);
+-- The grants on dropped versions of objects (`dropped`), which come back with them
+-- (UNDROP). A table of its own, so that nothing takes them for live ones.
+CREATE TABLE IF NOT EXISTS dropped_grants (
+    id           INTEGER PRIMARY KEY,
+    dropped      INTEGER NOT NULL REFERENCES objects(id) ON DELETE CASCADE,
+    privilege    TEXT NOT NULL,
+    scope        TEXT NOT NULL,
+    kind         TEXT NOT NULL,
+    database     TEXT,
+    schema       TEXT,
+    name         TEXT NOT NULL,
+    signature    TEXT NOT NULL,
+    grantee_kind TEXT NOT NULL,
+    grantee      TEXT NOT NULL,
+    grant_option INTEGER NOT NULL,
+    granted_by   TEXT NOT NULL,
+    created_on   INTEGER NOT NULL
 );
 ";
 
-/// The columns that tables of the store got after their first version, with their types.
-const ADDED: &[(&str, &str, &str)] = &[
-    ("tables", "altered_on", "INTEGER"),
-    ("tables", "ddl_on", "INTEGER"),
-    ("tables", "ddl_by", "TEXT"),
-    ("tables", "constraints", "TEXT"),
-    (
-        "grants",
-        "dropped",
-        "INTEGER REFERENCES objects(id) ON DELETE CASCADE",
-    ),
+/// The columns that `tables` got after its first version, with their types.
+const ADDED_TO_TABLES: &[(&str, &str)] = &[
+    ("altered_on", "INTEGER"),
+    ("ddl_on", "INTEGER"),
+    ("ddl_by", "TEXT"),
+    ("constraints", "TEXT"),
 ];
 
 const OBJECT_COLUMNS: &str = "kind, database, schema, name, signature, subtype, created_on, owner, comment, properties, definition";
@@ -198,14 +208,14 @@ impl SqliteStore {
     fn init(conn: Connection) -> SfResult<Self> {
         conn.execute_batch(SCHEMA_SQL).map_err(|e| sql_err(&e))?;
         // A file of an older version.
-        for (table, column, ty) in ADDED {
+        for (column, ty) in ADDED_TO_TABLES {
             let found = exists(
                 &conn,
-                "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2",
-                &[table, column],
+                "SELECT 1 FROM pragma_table_info('tables') WHERE name = ?1",
+                &[column],
             )?;
             if !found {
-                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"))
+                conn.execute_batch(&format!("ALTER TABLE tables ADD COLUMN {column} {ty}"))
                     .map_err(|e| sql_err(&e))?;
             }
         }
@@ -491,18 +501,20 @@ fn insert_object(conn: &Connection, o: &CatalogObject) -> SfResult<()> {
     Ok(())
 }
 
-/// Every grant, in the order they were made.
 /// The grants, or those kept with a `dropped` version of an object.
 fn load_grants(conn: &Connection, dropped: Option<i64>) -> SfResult<Vec<Grant>> {
+    let from = match dropped {
+        None => "grants",
+        Some(_) => "dropped_grants WHERE dropped = ?1",
+    };
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT privilege, scope, kind, database, schema, name, signature, grantee_kind, \
-             grantee, grant_option, granted_by, created_on FROM grants WHERE dropped IS ?1 \
-             ORDER BY id",
-        )
+             grantee, grant_option, granted_by, created_on FROM {from} ORDER BY id",
+        ))
         .map_err(|e| sql_err(&e))?;
     let rows = stmt
-        .query_map([dropped], |r| {
+        .query_map(rusqlite::params_from_iter(dropped), |r| {
             let scope: String = r.get(1)?;
             let key = ObjectKey {
                 kind: r.get(2)?,
@@ -561,8 +573,21 @@ fn change_grants<T>(
 
 /// Replaces the grants, or those kept with a `dropped` version of an object.
 fn write_grants(tx: &Transaction<'_>, grants: &[Grant], dropped: Option<i64>) -> SfResult<()> {
-    tx.execute("DELETE FROM grants WHERE dropped IS ?1", [dropped])
-        .map_err(|e| sql_err(&e))?;
+    // An id of the store itself, so it can be part of the text.
+    let (clear, table, version) = match dropped {
+        None => ("DELETE FROM grants".to_string(), "grants (", String::new()),
+        Some(id) => (
+            format!("DELETE FROM dropped_grants WHERE dropped = {id}"),
+            "dropped_grants (dropped, ",
+            format!("{id}, "),
+        ),
+    };
+    tx.execute(&clear, []).map_err(|e| sql_err(&e))?;
+    let insert = format!(
+        "INSERT INTO {table}privilege, scope, kind, database, schema, name, signature, \
+         grantee_kind, grantee, grant_option, granted_by, created_on) \
+         VALUES ({version}?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+    );
     for g in grants {
         let (scope, key) = match &g.on {
             Securable::Account => ("ACCOUNT", grant::account_key("ACCOUNT", "")),
@@ -581,9 +606,7 @@ fn write_grants(tx: &Transaction<'_>, grants: &[Grant], dropped: Option<i64>) ->
             ),
         };
         tx.execute(
-            "INSERT INTO grants (privilege, scope, kind, database, schema, name, signature, \
-             grantee_kind, grantee, grant_option, granted_by, created_on, dropped) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            &insert,
             params![
                 g.privilege,
                 scope,
@@ -596,8 +619,7 @@ fn write_grants(tx: &Transaction<'_>, grants: &[Grant], dropped: Option<i64>) ->
                 g.grantee.name(),
                 g.grant_option,
                 g.granted_by,
-                g.created_on.as_micros(),
-                dropped
+                g.created_on.as_micros()
             ],
         )
         .map_err(|e| sql_err(&e))?;
@@ -612,7 +634,7 @@ fn grantee_changed(tx: &Transaction<'_>, key: &ObjectKey, new: Option<&ObjectKey
         return Ok(());
     }
     let mut stmt = tx
-        .prepare("SELECT DISTINCT dropped FROM grants WHERE dropped IS NOT NULL")
+        .prepare("SELECT DISTINCT dropped FROM dropped_grants")
         .map_err(|e| sql_err(&e))?;
     let versions: Vec<i64> = stmt
         .query_map([], |r| r.get(0))

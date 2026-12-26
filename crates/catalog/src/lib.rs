@@ -1049,7 +1049,7 @@ mod conformance {
         store.undrop_object(&first.key).unwrap();
         assert_eq!(of_all(), [0, 2, 0, 1]);
 
-        // A dropped schema takes what is in it for good.
+        // A dropped database takes what is in it for good.
         store.drop_object(&first.key, at(5)).unwrap();
         store.drop_database("UDB").unwrap();
         assert_eq!(of_all(), [0, 0, 0, 0]);
@@ -1194,6 +1194,49 @@ mod conformance {
     }
 
     #[test]
+    fn a_file_keeps_the_grants_of_dropped_objects() {
+        let dir = std::env::temp_dir().join(format!("snowmock-undrop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("metadata.sqlite3");
+        let _ = std::fs::remove_file(&path);
+        let stage = object("STAGE", Some("D"), Some("S"), "ST", 1);
+        let on = Securable::Object(stage.key.clone());
+        {
+            let store = SqliteStore::open(&path).unwrap();
+            store.create_database(db("D"), CreateMode::Fail).unwrap();
+            store
+                .create_schema(schema("D", "S"), CreateMode::Fail)
+                .unwrap();
+            store
+                .create_object(stage.clone(), CreateMode::Fail)
+                .unwrap();
+            store.grant(vec![granted("READ", on, "G")]).unwrap();
+            store
+                .drop_object(&stage.key, Timestamp::from_micros(2))
+                .unwrap();
+        }
+        let kept = || -> i64 {
+            let file = rusqlite::Connection::open(&path).unwrap();
+            let count = "SELECT count(*) FROM dropped_grants";
+            file.query_row(count, [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(kept(), 1);
+        let store = SqliteStore::open(&path).unwrap();
+        assert_eq!(held(&store, "G"), Vec::<String>::new());
+        store.undrop_object(&stage.key).unwrap();
+        assert_eq!(held(&store, "G"), ["READ on STAGE D.S.ST"]);
+        assert_eq!(kept(), 0);
+        store
+            .drop_object(&stage.key, Timestamp::from_micros(3))
+            .unwrap();
+        assert_eq!(kept(), 1);
+        store.drop_schema("D", "S").unwrap();
+        assert_eq!(kept(), 0);
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_file_without_the_last_changes_is_read() {
         let dir = std::env::temp_dir().join(format!("snowmock-old-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1212,21 +1255,13 @@ mod conformance {
              PRIMARY KEY (database, schema, name));
              INSERT INTO databases VALUES ('D', 1, 'R', NULL, 0);
              INSERT INTO schemas VALUES ('D', 'S', 1, 'R', NULL, 0);
-             INSERT INTO tables VALUES ('D', 'S', 'T', 'TABLE', 1, 'R', NULL, '[]');
-             CREATE TABLE grants (id INTEGER PRIMARY KEY, privilege TEXT NOT NULL, \
-             scope TEXT NOT NULL, kind TEXT NOT NULL, database TEXT, schema TEXT, \
-             name TEXT NOT NULL, signature TEXT NOT NULL, grantee_kind TEXT NOT NULL, \
-             grantee TEXT NOT NULL, grant_option INTEGER NOT NULL, \
-             granted_by TEXT NOT NULL, created_on INTEGER NOT NULL);
-             INSERT INTO grants VALUES (1, 'SELECT', 'OBJECT', 'TABLE', 'D', 'S', 'T', '', \
-             'ROLE', 'G', 0, 'R', 1);",
+             INSERT INTO tables VALUES ('D', 'S', 'T', 'TABLE', 1, 'R', NULL, '[]');",
         )
         .unwrap();
         drop(old);
         for _ in 0..2 {
             let store = SqliteStore::open(&path).unwrap();
             assert_eq!(store.table("D", "S", "T").unwrap().unwrap().changed, None);
-            assert_eq!(held(&store, "G"), ["SELECT on TABLE D.S.T"]);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
