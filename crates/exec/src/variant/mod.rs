@@ -33,6 +33,7 @@ mod lateral;
 mod object_agg;
 mod path;
 mod rewrite;
+mod split_to_table;
 mod typed;
 
 pub(crate) use functions::SCALAR;
@@ -48,6 +49,12 @@ use snowmock_core::{SfError, SfResult, SfType};
 
 pub(crate) use rewrite::rewrite;
 
+/// Whether `name` is an engine function that gives the lists of a table function
+/// in a `FROM` clause.
+fn gives_lists(name: &str) -> bool {
+    name == flatten::FLATTEN || split_to_table::is_ours(name)
+}
+
 use json::Json;
 
 /// Registers the functions in an engine session. After the wrappers that
@@ -60,6 +67,7 @@ pub(crate) fn register(ctx: &SessionContext) {
         .chain(construct::functions())
         .chain(arrays::functions())
         .chain(as_number::functions())
+        .chain(split_to_table::functions())
         .chain(compare::functions())
         .chain([flatten::function()])
         .chain(implicit::markers());

@@ -470,7 +470,7 @@ fn joined(items: Vec<Json>, separator: &str) -> SfResult<String> {
 }
 
 /// The parts of `text` between the characters of `delimiters`, none empty.
-fn tokens(text: &str, delimiters: &str) -> Vec<String> {
+pub(super) fn tokens(text: &str, delimiters: &str) -> Vec<String> {
     text.split(|c| delimiters.contains(c))
         .filter(|part| !part.is_empty())
         .map(str::to_string)

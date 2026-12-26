@@ -869,6 +869,23 @@ fn a_timestamp_ltz_is_printed_in_the_zone_of_the_session_that_reads_it() {
         ),
         ("select array_to_string(a, ',') from lz", format!("{at},1")),
         (
+            "select strtok(l, ' ', 3), split(l, ' '), strtok_to_array(l, ' '), split_part(l, ' ', 3) from lz",
+            r#"+0900|["2024-02-29","18:02:03.500","+0900"]|["2024-02-29","18:02:03.500","+0900"]|+0900"#
+                .to_string(),
+        ),
+        (
+            "select to_json(object_agg(l, 1)), to_json(object_insert(o, l, 1)) from lz group by o, l",
+            format!("{{\"{at}\":1}}|{{\"{at}\":1,\"k\":\"{at}\"}}"),
+        ),
+        (
+            "select to_json(object_agg(l, 1) over ()), to_json(object_delete(object_construct(l::varchar, 1), l)) from lz",
+            format!("{{\"{at}\":1}}|{{}}"),
+        ),
+        (
+            "select l::object from lz",
+            format!("100071 Failed to cast variant value \"{at}\" to OBJECT"),
+        ),
+        (
             "select coalesce(l, 'x'), upper(l), concat_ws('|', l, 'b'), greatest(l, 'x') from lz",
             format!("{at}|{at}|{at}|b|x"),
         ),
@@ -970,4 +987,72 @@ fn as_number_rounds_to_its_scale() {
             "000939 SQL compilation error: error line 0 at position 0\ntoo many arguments for function [AS_NUMBER], expected 3, got 4",
         ),
     ]);
+}
+
+/// Recorded 2026-12-26.
+#[test]
+fn split_to_table_gives_a_row_for_each_part() {
+    const COLUMNS: &str = "select seq::varchar, index::varchar, value from";
+    let (svc, t) = session();
+    for sql in [
+        "create table st (id int, x varchar, d varchar)",
+        "insert into st values (1, 'a,b', ','), (2, '', ','), (3, null, ','), (4, 'z-z', '-')",
+    ] {
+        svc.execute(&t, sql).unwrap();
+    }
+    let error = |what: &str| format!("SQL compilation error:\n{what}");
+    for (sql, want) in [
+        (format!("{COLUMNS} table(split_to_table('a.b..c', '.'))"), "1|1|a;1|2|b;1|3|;1|4|c".to_string()),
+        (format!("{COLUMNS} table(split_to_table('a--b--', '--'))"), "1|1|a;1|2|b;1|3|".into()),
+        (format!("{COLUMNS} table(split_to_table('abc', ''))"), "1|1|abc".into()),
+        (format!("{COLUMNS} table(strtok_split_to_table('a.b,,c', '.,'))"), "1|1|a;1|2|b;1|3|c".into()),
+        (format!("{COLUMNS} table(strtok_split_to_table('a b', ''))"), "1|1|a b".into()),
+        (format!("{COLUMNS} table(strtok_split_to_table(' a b '))"), "1|1|a;1|2|b".into()),
+        ("select count(*)::varchar from table(split_to_table('a,b', null))".into(), "0".into()),
+        (
+            "select st.id::varchar, s.seq::varchar, s.index::varchar, s.value from st, lateral split_to_table(st.x, ',') s order by st.id, s.index".into(),
+            "1|1|1|a;1|1|2|b;2|2|1|;4|4|1|z-z".into(),
+        ),
+        (
+            "select st.x, s.value from st, table(split_to_table(st.x, st.d)) s where st.id <> 2 order by 1, 2".into(),
+            "a,b|a;a,b|b;z-z|z;z-z|z".into(),
+        ),
+        (
+            "select st.id::varchar, s.value from st left join lateral split_to_table(st.x, ',') s order by 1, 2".into(),
+            "1|a;1|b;2|;4|z-z".into(),
+        ),
+        (
+            "select value from table(split_to_table(123, '2'))".into(),
+            format!("001007 {}", error("invalid type [NUMBER(3,0)] for parameter '1'")),
+        ),
+        (
+            "select value from table(split_to_table('a,b', 1))".into(),
+            format!("001007 {}", error("invalid type [NUMBER(1,0)] for parameter '2'")),
+        ),
+        (
+            "select value from table(split_to_table(parse_json('\"a,b\"'), ','))".into(),
+            format!("001007 {}", error("invalid type [VARIANT] for parameter '1'")),
+        ),
+        (
+            "select value from table(split_to_table())".into(),
+            "000938 SQL compilation error: error line 1 at position 24\nnot enough arguments for function [split_to_table], expected 1, got 0".into(),
+        ),
+        (
+            "select value from table(strtok_split_to_table('a', ',', 1))".into(),
+            "000939 SQL compilation error: error line 1 at position 24\ntoo many arguments for function [strtok_split_to_table] expected 2, got 3".into(),
+        ),
+        (
+            "select value from table(split_to_table(input => 'a,b', delimiter => ','))".into(),
+            "000937 SQL compilation error: error line 1 at position 24\ninvalid argument for function [split_to_table] unexpected argument [DELIMITER] at position 2,".into(),
+        ),
+        ("select value from table(split_to_table('abc'))".into(), "000938 SQL compilation error: error line 0 at position -1\nnot enough arguments for function [SPLIT('abc' AS \"1\")], expected 2, got 1".into()),
+        (
+            "select t.i from (select 1 i, 'a,b' x) t, lateral split_to_table(t.x, ',') s cross join (select 1 k) u".into(),
+            format!("001072 {}", error("Lateral View cannot be on the left side of join")),
+        ),
+        ("select key from table(split_to_table('a', 'r'))".into(), "000904 SQL compilation error: error line 0 at position 0\ninvalid identifier 'KEY'".into()),
+        ("select value from table(split_to_table(random()::varchar, '.'))".into(), "SNOWMOCK-0001 FLATTEN or SPLIT_TO_TABLE of a value that changes each time it is read is not supported by snowmock yet".into()),
+    ] {
+        assert_eq!(answer(&svc, &t, &sql), want, "{sql}");
+    }
 }

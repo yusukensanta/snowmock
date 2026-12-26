@@ -1673,7 +1673,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SPLIT_PART`](https://docs.snowflake.com/en/sql-reference/functions/split_part) | Partly works |
 | [`SPLIT_TEXT_MARKDOWN_HEADER (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/split_text_markdown_header-snowflake-cortex) | Not supported |
 | [`SPLIT_TEXT_RECURSIVE_CHARACTER (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/split_text_recursive_character-snowflake-cortex) | Not supported |
-| [`SPLIT_TO_TABLE`](https://docs.snowflake.com/en/sql-reference/functions/split_to_table) | Not supported |
+| [`SPLIT_TO_TABLE`](https://docs.snowflake.com/en/sql-reference/functions/split_to_table) | Emulated |
 | [`SQRT`](https://docs.snowflake.com/en/sql-reference/functions/sqrt) | Partly works |
 | [`SQUARE`](https://docs.snowflake.com/en/sql-reference/functions/square) | Not supported |
 | [`STAGE_DIRECTORY_FILE_REGISTRATION_HISTORY`](https://docs.snowflake.com/en/sql-reference/functions/stage_directory_file_registration_history) | Not supported |
@@ -1697,7 +1697,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`STRING_LENGTH_STDDEV (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_string_length_stddev) | Not supported |
 | [`STRIP_NULL_VALUE`](https://docs.snowflake.com/en/sql-reference/functions/strip_null_value) | Emulated |
 | [`STRTOK`](https://docs.snowflake.com/en/sql-reference/functions/strtok) | Emulated |
-| [`STRTOK_SPLIT_TO_TABLE`](https://docs.snowflake.com/en/sql-reference/functions/strtok_split_to_table) | Not supported |
+| [`STRTOK_SPLIT_TO_TABLE`](https://docs.snowflake.com/en/sql-reference/functions/strtok_split_to_table) | Emulated |
 | [`STRTOK_TO_ARRAY`](https://docs.snowflake.com/en/sql-reference/functions/strtok_to_array) | Emulated |
 | [`ST_AREA`](https://docs.snowflake.com/en/sql-reference/functions/st_area) | Not supported |
 | [`ST_ASEWKB`](https://docs.snowflake.com/en/sql-reference/functions/st_asewkb) | Not supported |

@@ -672,6 +672,7 @@ impl ScalarUDFImpl for Function {
                         .collect::<StringArray>(),
                 ) as ArrayRef
             }
+            Which::Ltz if no_ltz(&array) => array,
             Which::Ltz => {
                 let zone = crate::ltz::zone(constant_text(option.as_ref()).unwrap_or("UTC"))?;
                 let rows = values(&array).map_err(sf)?.into_iter().map(|v| {
@@ -696,6 +697,15 @@ impl ScalarUDFImpl for Function {
             }
         };
         Ok(ColumnarValue::Array(out))
+    }
+}
+
+/// Whether no value of a semi-structured column has a `TIMESTAMP_LTZ`, known
+/// without reading the values: `@l` starts one in the stored text.
+fn no_ltz(array: &ArrayRef) -> bool {
+    Kind::of(array.data_type()).is_some() && {
+        let texts = array.as_struct().column(0).as_string::<i32>();
+        !texts.iter().flatten().any(|text| text.contains("@l"))
     }
 }
 
