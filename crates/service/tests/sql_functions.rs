@@ -271,10 +271,8 @@ fn a_function_that_only_snowmock_lacks_is_created() {
         "create function f2(a variant) returns varchar as 'system$typeof(a)'",
         "create function f3() returns varchar as 'snowflake.cortex.complete(\\'m\\', \\'p\\')'",
         "create function f4() returns varchar as 'select max(table_name) from snowflake.account_usage.tables'",
-        "create function f5(a int) returns int as 'declare b int; begin b := a; return b; end'",
         "create function f6(a varchar) returns varchar as 'ai_complete(\\'m\\', a)'",
     ]);
-    assert_eq!(s.fails("select f5(1)").code, "SNOWMOCK-0001");
     assert_eq!(
         s.fails("create function f7() returns int as 'nosuch.x.f(1)'")
             .code,

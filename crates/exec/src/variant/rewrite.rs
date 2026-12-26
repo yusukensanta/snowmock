@@ -58,7 +58,7 @@ use super::object_agg::OBJECT_AGG;
 use super::{array_union, arrays, as_number, counting, extreme, gives_lists, path};
 use crate::ltz::{input_schema, map_named};
 use crate::timestamp_tz::is_timestamp_tz;
-use crate::{collecting, events, literal, mixed_bytes, sized};
+use crate::{block_function, collecting, events, literal, mixed_bytes, sized};
 
 /// Engine functions that hand a value on as it is: the INSERT's wrapper of a
 /// cell, and the marks of a length, a scale or nullability on a conditional.
@@ -1086,6 +1086,8 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
                     "FLATTEN or SPLIT_TO_TABLE of a value that changes each time it is read",
                 ));
             }
+            // Its arguments go to a block as a client gets them.
+            Expr::ScalarFunction(f) if block_function::is_ours(f.func.name()) => {}
             Expr::ScalarFunction(f) if ours(f.func.name()) || PASS.contains(&f.func.name()) => {}
             Expr::AggregateFunction(f)
                 if matches!(

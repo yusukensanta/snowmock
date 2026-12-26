@@ -65,7 +65,10 @@ fn each<'a, T, C: FromIterator<Option<T>>>(
 }
 
 /// `values` as the Arrow array that a scan of `column` gives.
-fn array<'a>(column: &ColumnSpec, values: impl Iterator<Item = &'a Value>) -> SfResult<ArrayRef> {
+pub(crate) fn array<'a>(
+    column: &ColumnSpec,
+    values: impl Iterator<Item = &'a Value>,
+) -> SfResult<ArrayRef> {
     let wrong = |e: &dyn std::fmt::Display| SfError::internal(format!("held table: {e}"));
     if let Some(kind) = Kind::of_sf(column.ty) {
         // As a result shows the value: JSON.

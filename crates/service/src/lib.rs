@@ -634,7 +634,9 @@ impl Service {
         Self {
             clock,
             stages: storage.stages(),
-            engine: snowmock_exec::Engine::new(storage).with_sequences(Arc::new(sequences)),
+            engine: snowmock_exec::Engine::new(storage)
+                .with_sequences(Arc::new(sequences))
+                .with_blocks(Arc::new(scripting::BlockFunctions)),
             temporary,
             catalog,
             sessions: RwLock::new(HashMap::new()),

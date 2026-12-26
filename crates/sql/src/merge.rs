@@ -361,7 +361,7 @@ fn has_query(expr: &Expr) -> bool {
 }
 
 /// Functions that can give another value each time they are computed.
-const VOLATILE: [&str; 11] = [
+pub(crate) const VOLATILE: [&str; 12] = [
     "RANDOM",
     "RANDSTR",
     "UNIFORM",
@@ -373,6 +373,7 @@ const VOLATILE: [&str; 11] = [
     "SEQ4",
     "SEQ8",
     "RAND",
+    "SNOWMOCK_CHANGING_BLOCK_FUNCTION",
 ];
 
 /// Whether a part of the statement can have another value when it is
@@ -385,7 +386,17 @@ pub(crate) fn is_volatile(tree: &impl Visit) -> bool {
 /// statement again: a `SEQn` counts the same rows there, and `UNIFORM`, `RANDSTR` and
 /// `NORMAL` depend only on their seed.
 pub(crate) fn repeats_in_a_row(tree: &impl Visit) -> bool {
-    !calls_one_of(tree, &["RANDOM", "RAND", "UUID", "UUID_STRING", "ZIPF"])
+    !calls_one_of(
+        tree,
+        &[
+            "RANDOM",
+            "RAND",
+            "UUID",
+            "UUID_STRING",
+            "ZIPF",
+            "SNOWMOCK_CHANGING_BLOCK_FUNCTION",
+        ],
+    )
 }
 
 fn calls_one_of(tree: &impl Visit, names: &[&str]) -> bool {
