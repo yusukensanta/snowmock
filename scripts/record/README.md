@@ -141,10 +141,10 @@ asked for twice.
 The answer to a `PUT` holds temporary credentials and an encryption key. Of
 that answer, the script writes only strings it knows to be harmless and the
 length of all others. The same goes for session parameters, except formats and
-the time zone; of an error of the driver itself, only its kind. In rows
-and Snowflake's own messages it replaces the names of the account, the
-organization, the user, the warehouse and the user's roles. Look through the
-file before you commit it all the same.
+the time zones that say nothing about the account; of an error of the driver
+itself, only its kind. In rows and Snowflake's own messages it replaces the
+names of the account, the organization, the user, the warehouse and the user's
+roles. Look through the file before you commit it all the same.
 
 It uses the Python connector 4.x: from 5.0 on, a native core reads the answers
 and a script can't see them. That version can't upload to snowmock, so with

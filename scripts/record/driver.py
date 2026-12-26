@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 import snowflake.connector
+from snowflake.connector.network import SnowflakeRestful
 from record import Interrupted, check_warehouse, connect, scalar
 
 # The strings of a PUT or GET answer that say how Snowflake works and nothing
@@ -53,9 +54,32 @@ def masked(value: Any, key: str = "") -> Any:
 
 
 def parameters(sent: dict[str, Any]) -> dict[str, Any]:
-    """Session parameters: a text could be the account's own, so only formats and the time zone keep theirs."""
-    shown = ("_FORMAT", "TIMEZONE")
-    return {k: v if k.endswith(shown) else masked(v) for k, v in sorted(sent.items())}
+    """Session parameters: a text could be the account's own, so only formats and usual time zones keep theirs."""
+    zones = ("America/Los_Angeles", "UTC")
+    return {k: v if k.endswith("_FORMAT") or v in zones else masked(v) for k, v in sorted(sent.items())}
+
+
+def by_name(data: dict[str, Any]) -> dict[str, Any]:
+    return {p["name"]: p["value"] for p in data.get("parameters") or []}
+
+
+def connect_and_listen(args: argparse.Namespace, **limits: Any) -> tuple[Any, dict[str, Any]]:
+    """A connection, and the data of the answer that logged it in."""
+    logins: list[dict[str, Any]] = []
+    post = SnowflakeRestful._post_request
+
+    def listen(self: Any, url: str, *rest: Any, **kwargs: Any) -> Any:
+        answer = post(self, url, *rest, **kwargs)
+        if "login-request" in url and isinstance(answer, dict) and answer.get("success"):
+            logins.append(answer.get("data") or {})
+        return answer
+
+    SnowflakeRestful._post_request = listen
+    try:
+        conn = connect(args, **limits)
+    finally:
+        SnowflakeRestful._post_request = post
+    return conn, logins[-1] if logins else {}
 
 
 # Roles that every account has.
@@ -193,7 +217,6 @@ def stages(rec: Recorder, tmp: Path) -> None:
     run(f"PUT file://{tmp}/nothing*.csv @s")
     # Whose backslashes are these? No such file exists, the server answers first.
     run("PUT 'file://C:\\\\temp\\\\x.csv' @s")
-    run(f"PUT 'file://{one}' ?", binds=[("TEXT", "@s/bound/")])
     run("LIST @s")
     get("GET @s OUT")
     get("GET @s/dir OUT")
@@ -203,6 +226,8 @@ def stages(rec: Recorder, tmp: Path) -> None:
     get("GET @s/dir OUT PATTERN = 'b.*'")
     get("GET @s OUT PARALLEL = 0")
     get("GET @s OUT PARALLEL = 100")
+    # Here, because no GET may find two files of one name.
+    run(f"PUT 'file://{one}' ?", binds=[("TEXT", "@s/bound/")])
     run("COPY INTO t FROM @s/dir/", describe=True)
     run("SELECT COUNT(*) FROM t")
     run("COPY INTO t FROM @s/dir/")
@@ -214,23 +239,21 @@ def stages(rec: Recorder, tmp: Path) -> None:
     run("SHOW TERSE STAGES")
 
 
-def session(rec: Recorder, login: dict[str, Any], again: Callable[[], Any]) -> None:
+def session(rec: Recorder, db: str, login: dict[str, Any], again: Callable[[], Any]) -> None:
     """What the server tells a driver about its session, and what the driver does with it."""
-    rec.write("session", {"login": parameters(login)})
+    rec.write("session", {"login": sorted(login), "parameters": parameters(by_name(login))})
     rec.run("session", "CREATE TABLE c (id INT)")
     for value in ("FALSE", "TRUE"):
         sql = f"ALTER SESSION SET AUTOCOMMIT = {value}"
         rec.run("session", sql)
         data = (rec.raw or {}).get("data") or {}
-        sent = {p["name"]: p["value"] for p in data.get("parameters") or []}
-        rec.write("session", {"parameters_after": sql, "parameters": parameters(sent)})
+        rec.write("session", {"parameters_after": sql, "parameters": parameters(by_name(data))})
     # Does the end of a `with` block commit a transaction that is still open?
-    table = scalar(rec.conn, "SELECT CURRENT_DATABASE()") + ".PUBLIC.c"
     line: dict[str, Any] = {"with_block": ["BEGIN", "INSERT INTO c VALUES (1)"]}
     try:
         with again() as conn:
             scalar(conn, "BEGIN")
-            scalar(conn, f"INSERT INTO {table} VALUES (1)")
+            scalar(conn, f"INSERT INTO {db}.PUBLIC.c VALUES (1)")
     except Exception as e:  # noqa: BLE001  the other parts must go on
         line["driver_error"] = {"kind": type(e).__name__, "errno": getattr(e, "errno", None)}
     rec.write("session", line)
@@ -373,8 +396,7 @@ def main() -> int:
     # well above what any of them takes with a warehouse that has to resume.
     limits = {"network_timeout": 120}
     snowflake.connector.paramstyle = "qmark"
-    conn = connect(args, **limits)
-    login = dict(conn._session_parameters)
+    conn, login = connect_and_listen(args, **limits)
     if not args.host:
         check_warehouse(conn, args.any_warehouse_size)
     scalar(conn, "ALTER SESSION SET TIMEZONE = 'UTC'")
@@ -414,7 +436,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp, path.open("x", encoding="utf-8") as out:
         parts: dict[str, Callable[[Recorder], None]] = {
             "stages": lambda rec: stages(rec, Path(tmp).resolve()),
-            "session": lambda rec: session(rec, login, lambda: connect(args, **limits)),
+            "session": lambda rec: session(rec, db, login, lambda: connect(args, **limits)),
             "binds": binds,
             "grants": lambda rec: grants(rec, db, quoted(first)),
         }
