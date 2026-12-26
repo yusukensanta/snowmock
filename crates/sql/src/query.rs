@@ -262,6 +262,7 @@ impl VisitorMut for Normalize<'_> {
 
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
         interval_marker(expr);
+        between_intervals(expr);
         number_literal(expr);
         unary_plus(expr);
         unary_minus(expr);
@@ -278,6 +279,42 @@ impl VisitorMut for Normalize<'_> {
         extract(expr);
         ControlFlow::Continue(())
     }
+}
+
+/// `x BETWEEN INTERVAL … AND …` as its two comparisons, which `snowmock-exec`
+/// can read an interval in.
+fn between_intervals(expr: &mut Expr) {
+    let Expr::Between {
+        expr: value,
+        negated,
+        low,
+        high,
+    } = expr
+    else {
+        return;
+    };
+    let is_interval = |e: &Expr| matches!(e, Expr::Function(f) if f.name.to_string() == INTERVAL);
+    if !is_interval(low) && !is_interval(high) {
+        return;
+    }
+    let compare = |op, bound: &Expr| Expr::BinaryOp {
+        left: value.clone(),
+        op,
+        right: Box::new(bound.clone()),
+    };
+    let both = Expr::Nested(Box::new(Expr::BinaryOp {
+        left: Box::new(compare(sqlparser::ast::BinaryOperator::GtEq, low)),
+        op: sqlparser::ast::BinaryOperator::And,
+        right: Box::new(compare(sqlparser::ast::BinaryOperator::LtEq, high)),
+    }));
+    *expr = if *negated {
+        Expr::UnaryOp {
+            op: sqlparser::ast::UnaryOperator::Not,
+            expr: Box::new(both),
+        }
+    } else {
+        both
+    };
 }
 
 /// Writes an `INTERVAL` as `snowmock_interval(value, unit)`, which

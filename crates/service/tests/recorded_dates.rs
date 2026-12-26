@@ -457,3 +457,27 @@ fn a_negated_interval_is_checked() {
     let sql = "select ('2024-01-01'::date + (-interval '-1' hour))::varchar";
     assert_eq!(column(&svc, &token, sql), ["2024-01-01 01:00:00.000"]);
 }
+
+/// A difference of two columns compared with an `INTERVAL`, as a filter.
+#[test]
+fn differences_compared_with_an_interval() {
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create table t (id int, a timestamp_ntz, b timestamp_ntz)",
+        "insert into t values (1, '2024-03-01 10:00:00', '2024-02-28 10:00:00'), \
+         (2, '2024-02-28 11:00:00', '2024-02-28 10:00:00'), (3, null, '2024-02-28 10:00:00')",
+    ] {
+        column(&svc, &token, sql);
+    }
+    for (filter, want) in [
+        ("a - b > interval '48' hour", vec!["1"]),
+        ("a - b <= interval '1' hour", vec!["2"]),
+        ("interval '1' day < a - b", vec!["1"]),
+        ("a - b between interval '1' hour and interval '1' day", vec!["2"]),
+        ("a - b not between interval '1' hour and interval '1' day", vec!["1"]),
+    ] {
+        let sql = format!("select id::varchar from t where {filter} order by id");
+        assert_eq!(column(&svc, &token, &sql), want, "{filter}");
+    }
+}
