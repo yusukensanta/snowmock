@@ -524,6 +524,9 @@ fn text(text: &str) -> FunctionArg {
 /// One less the number `share`, written out: itself if it is no share from 0 to
 /// 1, which the function refuses; `None` if it isn't a number.
 fn rest_of(share: &Expr) -> Option<Expr> {
+    if let Expr::Nested(inner) = share {
+        return rest_of(inner);
+    }
     // A constant is cast to its own type, which `1 - share` has too.
     if let Expr::Cast { expr, .. } = share {
         let mut cast = share.clone();

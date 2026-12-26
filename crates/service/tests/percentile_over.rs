@@ -31,6 +31,10 @@ fn over_a_partition() {
             "3000 3000 3000 10000 10000 -",
         ),
         (
+            "percentile_cont((0.25)) within group (order by v desc) over (partition by g)",
+            "3000 3000 3000 10000 10000 -",
+        ),
+        (
             "percentile_cont(0.5) within group (order by v) over ()",
             "3000 3000 3000 3000 3000 3000",
         ),
