@@ -19,7 +19,7 @@
 //! statements run. An upload first writes the bytes and then the metadata, and
 //! nothing serialises two uploads of one key.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use arrow::array::RecordBatch;
 use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
@@ -54,8 +54,6 @@ pub struct StagedFile {
 #[derive(Debug, Clone)]
 pub struct StageStore {
     store: Arc<dyn ObjectStore>,
-    /// Held while a file is moved to its present path ([`Self::adopt`]).
-    adopting: Arc<Mutex<()>>,
 }
 
 fn stage_error(context: &str, e: impl std::fmt::Display) -> SfError {
@@ -84,7 +82,39 @@ const FILE: &str = "%-";
 fn path(root: &str, key: &str) -> SfResult<ObjectPath> {
     let plain = directory(root, key)?;
     let (parent, name) = plain.as_ref().rsplit_once('/').unwrap_or_default();
+    marked(parent, name)
+}
+
+fn marked(parent: &str, name: &str) -> SfResult<ObjectPath> {
     ObjectPath::parse(format!("{parent}/{FILE}{name}")).map_err(|e| stage_error("file key", e))
+}
+
+/// Gives every file its [`path`] that an older version of snowmock kept under
+/// its plain name. For a store that was just opened, before anything uses it.
+/// When the older version stored a file again after this one had, its file is
+/// the newer.
+pub(crate) fn adopt(store: &dyn ObjectStore) -> SfResult<()> {
+    let failed = |e| stage_error("moving the files of an older version", e);
+    futures::executor::block_on(async {
+        // The bytes go first: a file is there once its metadata is.
+        for root in [DATA, META] {
+            let files: Vec<_> = store
+                .list(Some(&ObjectPath::from(root)))
+                .try_collect()
+                .await
+                .map_err(failed)?;
+            for old in files.into_iter().map(|f| f.location) {
+                let Some((parent, name)) = old.as_ref().rsplit_once('/') else {
+                    continue;
+                };
+                if !name.starts_with(FILE) {
+                    let new = marked(parent, name)?;
+                    store.rename(&old, &new).await.map_err(failed)?;
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
 fn sidecar(file: &StagedFile) -> String {
@@ -111,30 +141,7 @@ fn from_sidecar(text: &str) -> Option<StagedFile> {
 
 impl StageStore {
     pub(crate) fn new(store: Arc<dyn ObjectStore>) -> Self {
-        Self {
-            store,
-            adopting: Arc::default(),
-        }
-    }
-
-    /// Moves the file `key` to its [`path`] if it is where an older version of
-    /// snowmock kept it: under its plain name.
-    fn adopt(&self, key: &str) -> SfResult<()> {
-        let (old_data, old_meta) = (directory(DATA, key)?, directory(META, key)?);
-        let (data, meta) = (path(DATA, key)?, path(META, key)?);
-        // An error is a directory of that name, or no file.
-        if futures::executor::block_on(self.store.head(&old_meta)).is_err() {
-            return Ok(());
-        }
-        let _alone = self.adopting.lock().unwrap_or_else(PoisonError::into_inner);
-        // The metadata goes last: once it is moved, all is.
-        for (old, new) in [(old_data, data), (old_meta, meta)] {
-            match futures::executor::block_on(self.store.rename(&old, &new)) {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                Err(e) => return Err(stage_error("moving a file", e)),
-            }
-        }
-        Ok(())
+        Self { store }
     }
 
     /// Stores `bytes` as the file `key`, replacing any file with that key.
@@ -156,11 +163,6 @@ impl StageStore {
             digest,
         };
         let (data, meta) = (path(DATA, key)?, path(META, key)?);
-        // The file itself, and any that is where a directory of this one goes.
-        let directories = key.match_indices('/').filter_map(|(at, _)| key.get(..at));
-        for file in directories.chain([key]) {
-            self.adopt(file)?;
-        }
         futures::executor::block_on(async {
             // The file is listed once its metadata is there, so the bytes go first.
             self.store
@@ -181,7 +183,6 @@ impl StageStore {
     /// For an invalid key, or when the object store fails.
     pub fn head(&self, key: &str) -> SfResult<Option<StagedFile>> {
         let meta = path(META, key)?;
-        self.adopt(key)?;
         futures::executor::block_on(async {
             let found = match self.store.get(&meta).await {
                 Ok(found) => found,
@@ -199,7 +200,6 @@ impl StageStore {
     /// When there is no such file, or the object store fails.
     pub fn read(&self, key: &str) -> SfResult<Vec<u8>> {
         let data = path(DATA, key)?;
-        self.adopt(key)?;
         futures::executor::block_on(async {
             let bytes = self
                 .store
@@ -256,7 +256,6 @@ impl StageStore {
         }
         for mut file in self.list(from)? {
             let old = file.key.clone();
-            self.adopt(&old)?;
             let rest = old.get(from.len()..).unwrap_or_default();
             file.key = format!("{to}{rest}");
             let (data, new_data) = (path(DATA, &old)?, path(DATA, &file.key)?);
@@ -282,7 +281,6 @@ impl StageStore {
     /// For an invalid key, or when the object store fails.
     pub fn remove(&self, key: &str) -> SfResult<()> {
         let (data, meta) = (path(DATA, key)?, path(META, key)?);
-        self.adopt(key)?;
         futures::executor::block_on(async {
             for object in [meta, data] {
                 match self.store.delete(&object).await {
@@ -464,37 +462,54 @@ mod tests {
     #[test]
     fn files_of_an_older_version_are_found() {
         let dir = std::env::temp_dir().join(format!("snowmock-stage-{}", uuid::Uuid::new_v4()));
-        let store = PartitionStore::local(&dir).unwrap().stages();
+        let open = || PartitionStore::local(&dir).unwrap().stages();
         let at = Timestamp::from_micros(42);
-        let keys = ["s/a", "s/b", "s/c d#%-e", "s/dir/x", "s/r"];
+        // The longest name that an older version could store.
+        let long = format!("s/{}", "y".repeat(253));
+        let keys = ["s/a", "s/b", "s/c d#%-e", "s/dir/x", &long];
         for key in keys {
-            store.put(key, key.as_bytes().to_vec(), None, at).unwrap();
             for root in [DATA, META] {
-                let old = dir.join(directory(root, key).unwrap().as_ref());
-                std::fs::rename(dir.join(path(root, key).unwrap().as_ref()), old).unwrap();
+                let file = dir.join(directory(root, key).unwrap().as_ref());
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                let content = if root == DATA {
+                    key.to_string()
+                } else {
+                    sidecar(&StagedFile {
+                        key: key.to_string(),
+                        size: 3,
+                        md5: String::new(),
+                        last_modified: at,
+                        digest: None,
+                    })
+                };
+                std::fs::write(file, content).unwrap();
             }
         }
-        let listed = |root: &str| -> Vec<_> {
-            let files = store.list(root).unwrap();
+        // Bytes that never got their metadata.
+        std::fs::write(dir.join("stages/s/lost"), "x").unwrap();
+
+        let store = open();
+        let listed = |store: &StageStore| -> Vec<_> {
+            let files = store.list("s").unwrap();
             files.into_iter().map(|f| f.key).collect()
         };
-        assert_eq!(listed("s"), keys);
-        assert_eq!(store.read("s/c d#%-e").unwrap(), b"s/c d#%-e");
-        assert_eq!(store.head("s/b").unwrap().unwrap().size, 3);
-        assert_eq!(store.read("s/b").unwrap(), b"s/b");
-        // One is replaced, and one is where a directory has to go.
-        store.put("s/b", b"new".to_vec(), None, at).unwrap();
-        store.put("s/a/below", b"y".to_vec(), None, at).unwrap();
-        store.remove("s/r").unwrap();
-        assert_eq!(
-            listed("s"),
-            ["s/a", "s/a/below", "s/b", "s/c d#%-e", "s/dir/x"]
-        );
-        assert_eq!(store.read("s/a").unwrap(), b"s/a");
-        assert_eq!(store.read("s/b").unwrap(), b"new");
-        store.rename("s", "t").unwrap();
-        assert_eq!(store.read("t/dir/x").unwrap(), b"s/dir/x");
-        assert_eq!(listed("s"), Vec::<String>::new());
+        assert_eq!(listed(&store), keys);
+        for key in keys {
+            assert_eq!(store.read(key).unwrap(), key.as_bytes());
+        }
+        assert_eq!(store.head("s/a/below").unwrap(), None);
+        for key in ["s/a/below", "s/lost/below"] {
+            store.put(key, b"y".to_vec(), None, at).unwrap();
+        }
+
+        // The older version stores a file again, and this one opens the store
+        // twice more.
+        for root in ["stages", "stage-meta"] {
+            let new = std::fs::read(dir.join(root).join("s/dir/%-x")).unwrap();
+            std::fs::write(dir.join(root).join("s/b"), new).unwrap();
+        }
+        open();
+        assert_eq!(open().read("s/b").unwrap(), b"s/dir/x");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

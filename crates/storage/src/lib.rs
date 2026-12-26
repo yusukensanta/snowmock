@@ -107,6 +107,7 @@ impl PartitionStore {
         std::fs::create_dir_all(dir).map_err(|e| storage_error("creating data dir", e))?;
         let fs = object_store::local::LocalFileSystem::new_with_prefix(dir)
             .map_err(|e| storage_error("opening data dir", e))?;
+        stage::adopt(&fs)?;
         Ok(Self {
             store: Arc::new(fs),
             rows_per_partition: DEFAULT_ROWS_PER_PARTITION,
