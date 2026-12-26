@@ -7397,8 +7397,9 @@ mod tests {
              (select k, s, min(id) id from y group by k, s) y \
              where y.id < 4 and right(y.k || y.s, length(y.s))::date = x.d) = 2",
             // The outer column in another condition of the subquery.
-            "select x.id::varchar from x, lateral (select distinct y.k from y \
-             where nvl(y.d, x.d) = x.d and y.k = 'd' and y.s::date = x.d) q where x.id = 1",
+            // Not a `LATERAL`, which would be refused for its `DISTINCT` (#899).
+            "select x.id::varchar from x where exists (select distinct y.k from y \
+             where nvl(y.d, x.d) = x.d and y.k = 'd' and y.s::date = x.d) and x.id = 1",
             "select x.id::varchar from lx x where x.l >= '2024-05-18' and \
              (select count(*) from y where y.k = 'd' and y.s = x.l) > 1",
             "select x.id::varchar from lx x where x.l >= '2024-05-18' and \
@@ -7472,18 +7473,6 @@ mod tests {
                 format!("x where x.id in (select distinct y.id from y where {same})"),
                 &["1", "4"],
             ),
-            (
-                format!("x, lateral (select distinct y.k from y where {same}) q"),
-                &["1", "4"],
-            ),
-            // As is a division by zero, for row 4.
-            (
-                "x, lateral (select distinct y.k from y \
-                 where y.id = x.i and 6/(y.id - 4) is not distinct from -x.id - 1) q \
-                 where x.id < 3"
-                    .to_string(),
-                &["1", "2"],
-            ),
             // Rows 1 and 2 are one `k` on one day.
             (
                 "x, lateral (select distinct y.k from y \
@@ -7499,6 +7488,18 @@ mod tests {
             let sql = format!("select x.id::varchar from {rest} order by x.id");
             let want: Vec<_> = want.iter().map(|w| vec![Some(w.to_string())]).collect();
             assert_eq!(strings(&svc, &token, &sql), want, "{sql}");
+        }
+        // Keeping the computed side apart makes these `LATERAL`s repeat rows
+        // (#899).
+        for rest in [
+            format!("x, lateral (select distinct y.k from y where {same}) q"),
+            "x, lateral (select distinct y.k from y \
+             where y.id = x.i and 6/(y.id - 4) is not distinct from -x.id - 1) q \
+             where x.id < 3"
+                .to_string(),
+        ] {
+            let sql = format!("select x.id::varchar from {rest}");
+            assert_eq!(failure(&svc, &token, &sql).0, "SNOWMOCK-0001", "{sql}");
         }
     }
 

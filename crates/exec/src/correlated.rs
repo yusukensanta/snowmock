@@ -44,9 +44,9 @@ use datafusion::error::Result;
 use datafusion::logical_expr::expr::{GroupingSet, ScalarFunction};
 use datafusion::logical_expr::utils::{conjunction, split_conjunction, split_conjunction_owned};
 use datafusion::logical_expr::{
-    Aggregate, BinaryExpr, ColumnarValue, Expr, ExprSchemable, Filter, LogicalPlan, Operator,
-    Projection, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery,
-    Volatility, Window, check_subquery_expr,
+    Aggregate, BinaryExpr, ColumnarValue, Distinct, Expr, ExprSchemable, Filter, LogicalPlan,
+    Operator, Projection, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    Subquery, Volatility, Window, check_subquery_expr,
 };
 use datafusion::optimizer::decorrelate::PullUpCorrelatedExpr;
 use datafusion::optimizer::optimizer::{ApplyOrder, Optimizer};
@@ -288,6 +288,132 @@ fn joins_reading_the_outer_row(plan: &LogicalPlan) -> bool {
 /// for which the engine has only errors of its own.
 pub(crate) fn is_refused(plan: &LogicalPlan) -> bool {
     reads_two_levels_up(plan) || joins_reading_the_outer_row(plan)
+}
+
+/// Whether a `LATERAL` of `plan` would repeat rows: the engine moves a filter on the
+/// outer row out of it and groups a `DISTINCT` or a `GROUP BY` above the filter also by
+/// the columns that the filter reads
+/// (<https://github.com/apache/datafusion/issues/25808>). That changes nothing when the
+/// filter is an `=`, which gives those columns one value for each outer row, or when
+/// the rows are grouped by them already.
+pub(crate) fn repeats_rows(plan: &LogicalPlan) -> bool {
+    let mut found = false;
+    // The closure never fails.
+    let _ = plan.apply_with_subqueries(|node| {
+        // Only a `LATERAL` is joined. A query in an expression is a `Subquery`
+        // too, and `EXISTS` or `IN` finds the same with rows that repeat.
+        let joined = match node {
+            LogicalPlan::Join(join) => vec![lateral_of(&join.left), lateral_of(&join.right)],
+            _ => vec![],
+        };
+        for lateral in joined.into_iter().flatten() {
+            let _ = lateral.subquery.apply(|node| {
+                let (input, kept) = match node {
+                    LogicalPlan::Distinct(Distinct::All(input)) => {
+                        (input, input.schema().columns().into_iter().collect())
+                    }
+                    LogicalPlan::Distinct(Distinct::On(on)) => (&on.input, BTreeSet::new()),
+                    LogicalPlan::Aggregate(a) if a.aggr_expr.is_empty() => {
+                        let kept = a.group_expr.iter().filter_map(bare_column).cloned();
+                        (&a.input, kept.collect())
+                    }
+                    _ => return Ok(TreeNodeRecursion::Continue),
+                };
+                found |= splits(input, &kept)?;
+                Ok(TreeNodeRecursion::Continue)
+            });
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    found
+}
+
+/// The query of a `LATERAL` that `input` of a join is, under its names.
+fn lateral_of(input: &LogicalPlan) -> Option<&Subquery> {
+    match input {
+        LogicalPlan::Subquery(subquery) => Some(subquery),
+        LogicalPlan::SubqueryAlias(alias) => lateral_of(&alias.input),
+        LogicalPlan::Projection(projection) => lateral_of(&projection.input),
+        _ => None,
+    }
+}
+
+fn bare_column(expr: &Expr) -> Option<&Column> {
+    match expr {
+        Expr::Column(column) => Some(column),
+        Expr::Alias(alias) => bare_column(&alias.expr),
+        _ => None,
+    }
+}
+
+/// Whether a filter on the outer row at or below `plan` reads a column that isn't
+/// in `kept` and can have several values for one outer row. `kept` holds columns
+/// of `plan`, and each is followed down to the name it has below.
+fn splits(plan: &LogicalPlan, kept: &BTreeSet<Column>) -> Result<bool> {
+    let (condition, inputs) = match plan {
+        // A `LATERAL` further in. Its conditions are on its own outer row.
+        LogicalPlan::Subquery(_) => return Ok(false),
+        LogicalPlan::Filter(filter) => (Some(&filter.predicate), vec![&*filter.input]),
+        LogicalPlan::Join(join) => (join.filter.as_ref(), vec![&*join.left, &*join.right]),
+        _ => (None, plan.inputs()),
+    };
+    if let Some(condition) = condition
+        && splits_at(condition, kept, inputs[0].schema())
+    {
+        return Ok(true);
+    }
+    for input in inputs {
+        let kept = match plan {
+            LogicalPlan::Projection(p) => below(plan, kept, |i| bare_column(&p.expr[i]).cloned()),
+            LogicalPlan::Aggregate(a) => below(plan, kept, |i| {
+                a.group_expr.get(i).and_then(bare_column).cloned()
+            }),
+            LogicalPlan::SubqueryAlias(_) | LogicalPlan::Union(_) => {
+                let columns = input.schema().columns();
+                below(plan, kept, |i| columns.get(i).cloned())
+            }
+            _ => kept.clone(),
+        };
+        if splits(input, &kept)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The columns below `plan` that its columns in `kept` are.
+fn below(
+    plan: &LogicalPlan,
+    kept: &BTreeSet<Column>,
+    at: impl Fn(usize) -> Option<Column>,
+) -> BTreeSet<Column> {
+    kept.iter()
+        .filter_map(|c| plan.schema().maybe_index_of_column(c))
+        .filter_map(at)
+        .collect()
+}
+
+fn splits_at(condition: &Expr, kept: &BTreeSet<Column>, schema: &DFSchema) -> bool {
+    let outer: Vec<&Expr> = split_conjunction(condition)
+        .into_iter()
+        .filter(|c| c.contains_outer())
+        .collect();
+    let several = outer.len() > 1;
+    outer.into_iter().any(|conjunct| {
+        if conjunct.column_refs().iter().all(|c| kept.contains(*c)) {
+            return false;
+        }
+        let mut conjunct = conjunct.clone();
+        let equals = matches!(&conjunct, Expr::BinaryExpr(b) if b.op == Operator::Eq);
+        match subquery_side(&mut conjunct) {
+            // An `IS NOT DISTINCT FROM` beside another condition keeps a
+            // computed side apart, as [`Scope::compute_filter`] leaves it.
+            Ok(Some(side)) => {
+                !equals && several && !matches!(side, Expr::Column(_)) && !never_fails(side, schema)
+            }
+            _ => true,
+        }
+    })
 }
 
 /// Where a subquery is written.
@@ -1296,6 +1422,59 @@ mod tests {
                 renamed,
                 "{condition}\n{plan}"
             );
+        }
+    }
+
+    /// The engine groups by the columns of a filter that it moves out, so rows
+    /// that `DISTINCT` should merge would stay apart (#899).
+    #[test]
+    fn a_lateral_that_would_repeat_rows_is_refused() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let from = "from (values (0), (5)) po(k), lateral";
+        let pb = "(values (1, 1), (1, 2), (2, 3)) pb(x, y)";
+        for lateral in [
+            format!("(select distinct x from {pb} where y > po.k)"),
+            format!("(select x from {pb} where y <> po.k group by x)"),
+            format!("(select distinct x from {pb} where y = po.k or x > po.k)"),
+            // A column of the inner table under its own name again.
+            "(select distinct pb.y x from (select x as y from (values (1, 1), (1, 2)) pb(x, y) \
+             where pb.y > po.k) as pb)"
+                .to_string(),
+        ] {
+            let sql = format!("select po.k, s.x {from} {lateral} s");
+            let error = engine.query(&sql, vec![], T0).unwrap_err();
+            assert_eq!(error.code, "SNOWMOCK-0001", "{sql}: {error}");
+        }
+        // Rows that repeat change nothing for `EXISTS` and `IN`.
+        let sql = format!(
+            "select po.k from (values (0), (5)) po(k) where exists \
+             (select distinct x from {pb} where y > po.k)"
+        );
+        assert_eq!(engine.query(&sql, vec![], T0).unwrap().rows.len(), 1);
+        // An `=` gives the columns of the filter one value, and `DISTINCT` may
+        // group by them already.
+        for (lateral, rows) in [
+            (
+                format!("(select distinct x from {pb} where y = po.k + 1)"),
+                1,
+            ),
+            (
+                format!("(select distinct x, y from {pb} where y > po.k)"),
+                3,
+            ),
+            (format!("(select x from {pb} where y > po.k)"), 3),
+            // A `LATERAL` further in compares its own outer row.
+            (
+                format!(
+                    "(select distinct t.x from (values (1, 1), (1, 2), (2, 3)) t(x, y), lateral \
+                     (select u.y from (values (3)) u(y) where u.y > t.y) v where t.x = po.k)"
+                ),
+                0,
+            ),
+        ] {
+            let sql = format!("select po.k, s.x {from} {lateral} s");
+            let got = engine.query(&sql, vec![], T0).unwrap().rows;
+            assert_eq!(got.len(), rows, "{sql}");
         }
     }
 }
