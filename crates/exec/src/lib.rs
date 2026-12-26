@@ -4029,7 +4029,7 @@ mod tests {
                 ("coalesce(avg(y), 0)", "NUMBER(22,6)", "2022.666667"),
                 ("iff(true, avg(y), 0)", "NUMBER(22,6)", "2022.666667"),
                 ("abs(avg(y))", "NUMBER(22,6)", "2022.666667"),
-                ("avg(distinct y) - 1", "NUMBER(23,6)", "2021.500000"),
+                ("avg(distinct y) - 1", "NUMBER(20,3)", "2021.500"),
             ],
         );
     }
@@ -4262,6 +4262,33 @@ mod tests {
             )
             .unwrap();
         assert_eq!(res.rows.len(), 1);
+    }
+
+    /// `AVG(DISTINCT x)` has the type of a window `AVG`, cut (recorded
+    /// 2026-12-25 and 2026-12-26, #484).
+    #[test]
+    fn avg_distinct_has_three_more_places_cut() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let from = "from (select 0 x union all select 2 union all select 3 union all select 3)";
+        for (expr, ty, unscaled, scale) in [
+            ("avg(distinct x)", "NUMBER(38,3)", 1_666, 3),
+            ("avg(distinct -x)", "NUMBER(38,3)", -1_666, 3),
+            (
+                "avg(distinct cast(x as decimal(10,2)))",
+                "NUMBER(25,5)",
+                166_666,
+                5,
+            ),
+        ] {
+            let res = engine
+                .query(&format!("select {expr} {from}"), vec![], T0)
+                .unwrap_or_else(|e| panic!("{expr}: {e:?}"));
+            assert_eq!(res.columns[0].ty.to_string(), ty, "{expr}");
+            assert_eq!(res.rows[0][0], Value::Number { unscaled, scale }, "{expr}");
+        }
+        let sql = format!("select avg(distinct cast(x as decimal(38,37))) {from}");
+        let err = engine.query(&sql, vec![], T0).unwrap_err();
+        assert_eq!(err.code, "001814", "{err:?}");
     }
 
     /// `MEDIAN` reads every value, or fails as Snowflake does (recorded
