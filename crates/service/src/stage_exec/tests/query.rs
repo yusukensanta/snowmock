@@ -557,18 +557,13 @@ fn a_merge_reads_a_location_as_a_delete_does() {
     assert_eq!(run("u", clause), error("000904"));
 }
 
-/// What is left of `o` (1 and 2) was recorded on 2026-12-26, or the error is
-/// snowmock's. An inner source that has the name comes before the location; one
-/// that doesn't is passed over, also when it has the location's name.
+/// Recorded on 2026-12-26, but refused here: the columns aren't listed.
 #[test]
-fn a_name_in_a_subquery_is_of_the_nearest_source_that_has_it() {
+fn a_star_over_a_location_and_a_flatten_is_not_listed() {
     let f = recorded();
     f.put("PUT file:///w.csv @c/w", "w.csv", "1,one,10\n2,two,20\n");
     f.run("create table o (oid number)");
-    f.run("create table r (id number, r varchar)");
-    f.run("insert into r values (1, 'r1')");
     f.run("create table one (n number)");
-    f.run("insert into one values (1)");
     f.put(
         "PUT file:///j.json @c/j",
         "j.json",
@@ -594,6 +589,21 @@ fn a_name_in_a_subquery_is_of_the_nearest_source_that_has_it() {
             assert_eq!(f.error(&sql).code, refused, "{sql}");
         }
     }
+}
+
+/// What is left of `o` (1 and 2) was recorded on 2026-12-26, or the error is
+/// snowmock's. An inner source that has the name comes before the location; one
+/// that doesn't is passed over, also when it has the location's name.
+#[test]
+fn a_name_in_a_subquery_is_of_the_nearest_source_that_has_it() {
+    let f = recorded();
+    f.put("PUT file:///w.csv @c/w", "w.csv", "1,one,10\n2,two,20\n");
+    f.run("create table o (oid number)");
+    f.run("create table r (id number, r varchar)");
+    f.run("insert into r values (1, 'r1')");
+    f.run("create table one (n number)");
+    f.run("insert into one values (1)");
+    let refused = "SNOWMOCK-0001";
     for (from, left) in [
         ("(select * from r) y where $2 = 'two'", "1 2"),
         ("(select * from r) y where $2 = 'r1'", ""),

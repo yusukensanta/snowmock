@@ -773,6 +773,22 @@ impl Resolver<'_> {
         })
     }
 
+    /// The refusal of the column `written` of a `source` in the frame `at` when a
+    /// source further in has its name: the engine would read that one.
+    fn check_reachable(&self, at: usize, source: &Source, written: &str) -> SfResult<()> {
+        let Some(name) = &source.name else {
+            return Ok(());
+        };
+        let mut inner = self.frames[at + 1..].iter();
+        if inner.any(|f| f.visible().iter().any(|s| s.is(&name.value))) {
+            return Err(SfError::not_supported(format!(
+                "'{written}' of an outer source whose name '{}' an inner one has too",
+                name.value
+            )));
+        }
+        Ok(())
+    }
+
     fn select(&mut self, select: &mut Select) -> SfResult<()> {
         let mut sources = Vec::new();
         let mut all = Vec::new();
@@ -934,16 +950,7 @@ impl Resolver<'_> {
                     }
                 }
             };
-            if let Some(name) = &source.name
-                && let mut inner = self.frames[at + 1..].iter()
-                && inner.any(|f| f.visible().iter().any(|s| s.is(&name.value)))
-            {
-                return Err(SfError::not_supported(format!(
-                    "'{}' of an outer source whose name '{}' an inner one has too",
-                    written(),
-                    name.value
-                )));
-            }
+            self.check_reachable(at, source, &written())?;
             let column = match &source.columns {
                 Columns::Staged(_) if field.is_some_and(|n| n > MAX_FIELD) => {
                     return Err(no_such_field(field, &name.value, &written(), start));
