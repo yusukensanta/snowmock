@@ -487,7 +487,7 @@ impl Engine {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&storage, &tables, &counter, &time)?;
             sequence::register(&ctx, sequences);
-            let df = plan(&ctx, &sql, &time.time_zone, &[]).await?;
+            let df = plan(&ctx, &sql, &time, &[]).await?;
             let schema = df.schema().as_arrow();
             let mut described = columns(schema, &tables)?;
             for (i, (column, field)) in described.iter_mut().zip(schema.fields()).enumerate() {
