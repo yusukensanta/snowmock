@@ -116,7 +116,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 - Not supported yet (`SNOWMOCK-0001`):
   - in a `MERGE`: a window function in a value, an aggregate in the values of an `INSERT`, a random value or a sequence in a clause's condition, and with a `WHEN NOT MATCHED` clause a subquery in `ON` that depends on the source ([merge](internals/merge.md));
   - an aggregate in a condition or a value of `INSERT ALL` or `INSERT FIRST` ([multi-table insert](internals/multi-table-insert.md));
-  - `CLONE` of other objects than tables, schemas and databases, of a schema with anything but tables, views, sequences, file formats, functions, procedures and stages, `CLONE … AT | BEFORE`, and materialized and recursive views;
+  - `CLONE` of other objects than tables, schemas, databases, file formats and sequences ([catalog](internals/catalog.md#create-file-format--clone-and-create-sequence--clone)), of a schema with anything but tables, views, sequences, file formats, functions, procedures and stages, `CLONE … AT | BEFORE`, and materialized and recursive views;
   - `TIMESTAMP_TZ` columns holding data;
   - most `ALTER TABLE` actions ([catalog](internals/catalog.md));
   - clauses after a table that the engine doesn't apply: Time Travel (`AT`, `BEFORE`), `CHANGES`; and `CONNECT BY`. Until v0.14.13 they were ignored and the query read the whole current table (#354).

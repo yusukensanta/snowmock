@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use snowmock_catalog::object_types::{self, ObjectType, Verb};
 use snowmock_catalog::routine::Parameter;
 use snowmock_catalog::show::{ShowFilter, checked_limit};
-use snowmock_catalog::{routine, typed};
+use snowmock_catalog::{CreateMode, routine, typed};
 use snowmock_core::{Ident, SfError, SfResult, SfType};
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::tokenizer::{Location, Span, Token, Tokenizer};
@@ -34,7 +34,8 @@ use sqlparser::tokenizer::{Location, Span, Token, Tokenizer};
 use crate::names::ObjName;
 use crate::types::sf_type;
 use crate::{
-    AlteredKey, Compiled, ParamScope, ShowColumnsIn as ColumnsOf, ShowScope, ShownKeys, TableChange,
+    AlteredKey, Compiled, ObjectClone, ParamScope, ShowColumnsIn as ColumnsOf, ShowScope,
+    ShownKeys, TableChange,
 };
 use crate::{comment, grant, session, variable};
 
@@ -803,6 +804,16 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         let if_not_exists = c.eat(&["IF", "NOT", "EXISTS"]);
         let mode = crate::ddl::mode(or_replace, if_not_exists)?;
         let obj = name(c, max_parts(ty))?;
+        if clone_at(c.clone()) == Some(0) {
+            return clone(c, ty, obj, mode, modifiers);
+        }
+        // A `CLONE` further on would be kept as text, and nothing copied.
+        if clone_at(c.clone()).is_some() {
+            return Err(SfError::not_supported(format!(
+                "CREATE {} with CLONE after other clauses",
+                ty.name
+            )));
+        }
         let arguments = if ty.signature {
             arguments(c, true)?
         } else {
@@ -864,6 +875,90 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             create
         })
     })())
+}
+
+/// How many tokens stand before the word `CLONE`, if the statement has it
+/// outside brackets and before its `AS`.
+fn clone_at(mut c: Cursor<'_>) -> Option<usize> {
+    let mut depth = 0_usize;
+    let mut before: Option<&Token> = None;
+    let mut passed = 0;
+    loop {
+        let token = c.next()?;
+        match token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            // A value, such as `WAREHOUSE = clone`, or a part of a name.
+            Token::Word(w)
+                if depth == 0
+                    && w.quote_style.is_none()
+                    && !matches!(before, Some(Token::Eq | Token::Period)) =>
+            {
+                match w.value.to_ascii_uppercase().as_str() {
+                    // An alert has no `AS`: its action follows `THEN`.
+                    "AS" | "THEN" => return None,
+                    "CLONE" => return Some(passed),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        before = Some(token);
+        passed += 1;
+    }
+}
+
+/// `CREATE <type> <name> CLONE <source> …`, the cursor at `CLONE`.
+fn clone(
+    c: &mut Cursor<'_>,
+    ty: &'static ObjectType,
+    obj: ObjName,
+    mode: CreateMode,
+    modifiers: Vec<String>,
+) -> SfResult<Compiled> {
+    c.next();
+    match ty.name {
+        "FILE FORMAT" | "SEQUENCE" | "STAGE" => {}
+        // Snowflake doesn't know these forms (recorded 2026-12-26).
+        "VIEW" => {
+            let found = c.peek().map(token_text).unwrap_or_default();
+            return Err(syntax(&format!("unexpected '{found}'")));
+        }
+        "FUNCTION" | "PROCEDURE" => return Err(syntax("unexpected 'CLONE'")),
+        _ => {
+            return Err(SfError::not_supported(format!(
+                "CREATE {} ... CLONE",
+                ty.name
+            )));
+        }
+    }
+    let source = name(c, max_parts(ty))?;
+    let mut properties = BTreeMap::new();
+    if let Some(token) = c.peek() {
+        // Only a file format takes options of its own (recorded 2026-12-26).
+        if ty.name == "SEQUENCE" {
+            return Err(syntax(&format!("unexpected '{}'", token_text(token))));
+        }
+        if ty.name == "STAGE" {
+            return Err(SfError::not_supported(
+                "CREATE STAGE ... CLONE with options",
+            ));
+        }
+        properties = self::properties(c)?;
+        if !c.done() || properties.contains_key("TYPE") || properties.contains_key("COPY") {
+            return Err(SfError::not_supported(
+                "CREATE FILE FORMAT ... CLONE with this clause",
+            ));
+        }
+    }
+    Ok(Compiled::CloneObject(Box::new(ObjectClone {
+        ty,
+        name: obj,
+        mode,
+        source,
+        modifiers,
+        properties,
+    })))
 }
 
 /// Whether the words `COPY GRANTS` stand among a definition's clauses: outside
