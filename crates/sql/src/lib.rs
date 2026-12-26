@@ -371,6 +371,9 @@ pub enum ParamScope {
 /// A compiled statement.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Compiled {
+    /// A `CREATE ... COPY GRANTS`: the statement inside, whose object keeps
+    /// the grants of the one it replaces, or takes those of its source.
+    CopyGrants(Box<Compiled>),
     /// `SELECT <constants>` with no `FROM`: one row, computed without an engine.
     ConstSelect(Vec<ConstItem>),
     /// `CREATE [OR REPLACE] [TRANSIENT] DATABASE [IF NOT EXISTS] name [COMMENT = '...']`
@@ -2058,14 +2061,11 @@ mod tests {
         for sql in [
             "create table t clone u",
             "create table t (a int) cluster by (a) as select 1",
-            "create or replace table t (a int) copy grants as select 1",
             "create table t like u cluster by (a)",
             "create table t (a int) like u",
             "create table t with tag (x = 'y') as select 1 as a",
             // Clauses that would be dropped without a word.
             "create table t cluster by (a) as select 1 a",
-            "create or replace table t copy grants as select 1 a",
-            "create or replace table t like u copy grants",
             "create table t (a) cluster by (a) as select 1",
             "create table t change_tracking = true as select 1 a",
             "create table t data_retention_time_in_days = 1 as select 1 a",

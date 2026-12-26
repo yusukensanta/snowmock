@@ -1152,13 +1152,15 @@ mod tests {
         run(&svc, &token, "create or replace table u like t");
         assert_eq!(grants("table t"), ["OWNERSHIP MAKER"]);
         assert_eq!(grants("table u"), ["OWNERSHIP MAKER"]);
-        // Keeping the grants isn't there yet, so it is refused.
+        run(&svc, &token, "grant select on table t to role reader");
         for sql in [
             "create or replace table t copy grants as select 3 a",
             "create or replace table u like t copy grants",
         ] {
-            assert_eq!(fails(&svc, &token, sql).code, "SNOWMOCK-0001", "{sql}");
+            run(&svc, &token, sql);
         }
+        assert_eq!(grants("table t"), ["OWNERSHIP MAKER", "SELECT READER"]);
+        assert_eq!(grants("table u"), ["OWNERSHIP MAKER", "SELECT READER"]);
     }
 
     #[test]
