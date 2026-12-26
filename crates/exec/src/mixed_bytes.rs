@@ -22,9 +22,11 @@ use datafusion::logical_expr::{
 };
 use snowmock_core::{SfError, SfType};
 
-use crate::as_text::{cell_type, gives_bytes};
+use crate::as_text::cell_type;
 use crate::ltz::input_schema;
-use crate::{now, sf_type_of, sized, widths};
+use crate::text_lengths::binary_length_of;
+use crate::widths::{self, Width};
+use crate::{now, sf_type_of, sized};
 
 /// Whether `plan` has a binary value anywhere. Most statements don't, and need
 /// no look at their types.
@@ -74,15 +76,6 @@ fn is_bytes(ty: &DataType) -> Option<bool> {
     }
 }
 
-/// The type that `expr` has on Snowflake, as far as bytes and text go: the
-/// engine has text for `LEFT` of bytes (#287).
-fn value_type(expr: &Expr, schema: &DFSchema) -> Result<DataType> {
-    if gives_bytes(expr, schema)? {
-        return Ok(DataType::Binary);
-    }
-    expr.get_type(schema)
-}
-
 /// Whether one of the types is bytes where the other is text. Tuples are
 /// compared value by value.
 fn clash(a: &DataType, b: &DataType) -> bool {
@@ -112,17 +105,6 @@ fn type_name(expr: &Expr, schema: &DFSchema) -> Result<String> {
             .collect::<Result<Vec<_>>>()?;
         return Ok(format!("ROW({})", types.join(", ")));
     }
-    if let Expr::ScalarFunction(f) = widths::untagged(expr)
-        && gives_bytes(expr, schema)?
-    {
-        return match f.func.name() {
-            "lpad" | "rpad" => Ok(SfType::Binary {
-                length: snowmock_sql::CAST_BINARY_LENGTH,
-            }
-            .to_string()),
-            _ => type_name(&f.args[0], schema),
-        };
-    }
     if let Expr::Literal(ScalarValue::Int64(Some(n)), _) = expr {
         let digits = n.unsigned_abs().checked_ilog10().unwrap_or(0) + 1;
         return Ok(format!("NUMBER({digits},0)"));
@@ -131,6 +113,11 @@ fn type_name(expr: &Expr, schema: &DFSchema) -> Result<String> {
         return Ok(cell_type(expr, &expr.get_type(schema)?).to_string());
     }
     let (_, field) = expr.to_field(schema)?;
+    if field.data_type().is_binary()
+        && let Some(Width::Binary(length)) = binary_length_of(expr, schema)?
+    {
+        return Ok(SfType::Binary { length }.to_string());
+    }
     Ok(sf_type_of(field.data_type())
         .map(|ty| sized::with_length(now::with_scale(ty, &field), &field))
         .map_or_else(
@@ -175,7 +162,7 @@ fn written(expr: &Expr) -> String {
 fn same_kind<'a>(values: impl IntoIterator<Item = &'a Expr>, schema: &DFSchema) -> Result<()> {
     let mut first: Option<(&Expr, DataType)> = None;
     for value in values {
-        let ty = value_type(value, schema)?;
+        let ty = value.get_type(schema)?;
         if is_bytes(&ty).is_none() && !matches!(ty, DataType::Struct(_)) {
             continue;
         }
@@ -253,7 +240,7 @@ pub(crate) fn unlike_columns(
 fn no_mix(function: &str, args: &[&Expr], schema: &DFSchema) -> Result<()> {
     let kinds = args
         .iter()
-        .map(|a| Ok(is_bytes(&value_type(a, schema)?)))
+        .map(|a| Ok(is_bytes(&a.get_type(schema)?)))
         .collect::<Result<Vec<_>>>()?;
     if !(kinds.contains(&Some(true)) && kinds.contains(&Some(false))) {
         return Ok(());
@@ -300,7 +287,7 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
         Expr::InSubquery(q) => {
             let query = &q.subquery.subquery;
             let field = query.schema().field(0);
-            let expected = value_type(&q.expr, schema)?;
+            let expected = q.expr.get_type(schema)?;
             match (is_bytes(&expected), is_bytes(field.data_type())) {
                 (Some(a), Some(b)) if a != b => {
                     let column = Expr::Column(query.schema().columns()[0].clone());
@@ -342,7 +329,7 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
                 // Without a pad, only a string can be padded, with spaces.
                 name @ ("lpad" | "rpad") => {
                     let kind = |i: usize| match args.get(i) {
-                        Some(arg) => Ok(is_bytes(&value_type(arg, schema)?)),
+                        Some(arg) => Ok(is_bytes(&arg.get_type(schema)?)),
                         None => Ok::<_, DataFusionError>(Some(false)),
                     };
                     if matches!((kind(0)?, kind(2)?), (Some(a), Some(b)) if a != b) {
@@ -353,7 +340,7 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
                 }
                 // Snowflake's `REPEAT` is an `LPAD` of `''`, says its error.
                 "repeat" => match args.first() {
-                    Some(value) if is_bytes(&value_type(value, schema)?) == Some(true) => {
+                    Some(value) if is_bytes(&value.get_type(schema)?) == Some(true) => {
                         let value = type_name(value, schema)?;
                         let types = format!("VARCHAR(1), NUMBER(19,0), {value}");
                         Err(invalid_arguments("LPAD", &types))
@@ -392,10 +379,7 @@ fn branch(input: &LogicalPlan, index: usize) -> Result<(String, Option<bool>)> {
             expr = &c.expr;
         }
         let schema = p.input.schema();
-        return Ok((
-            type_name(expr, schema)?,
-            is_bytes(&value_type(expr, schema)?),
-        ));
+        return Ok((type_name(expr, schema)?, is_bytes(&expr.get_type(schema)?)));
     }
     let column = Expr::Column(input.schema().columns()[index].clone());
     let ty = column.get_type(input.schema())?;
@@ -440,7 +424,7 @@ pub(crate) fn check(plan: &LogicalPlan) -> Result<()> {
             // `EXCEPT` and `INTERSECT` are joins in which NULLs are equal.
             let is_set = join.null_equality == NullEquality::NullEqualsNull;
             for (left, right) in &join.on {
-                if is_set && clash(&value_type(left, &schema)?, &value_type(right, &schema)?) {
+                if is_set && clash(&left.get_type(&schema)?, &right.get_type(&schema)?) {
                     return Err(inconsistent(
                         &type_name(right, &schema)?,
                         &type_name(left, &schema)?,

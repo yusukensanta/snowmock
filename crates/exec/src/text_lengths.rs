@@ -144,7 +144,7 @@ fn call(expr: &Expr) -> Option<(&str, Vec<&Expr>)> {
 }
 
 /// The length of `expr`'s result, if `expr` returns bytes and has one.
-fn binary_length_of(expr: &Expr, schema: &DFSchema) -> Result<Option<Width>> {
+pub(crate) fn binary_length_of(expr: &Expr, schema: &DFSchema) -> Result<Option<Width>> {
     let Some((name, args)) = call(expr) else {
         return Ok(None);
     };
@@ -160,6 +160,11 @@ fn binary_length_of(expr: &Expr, schema: &DFSchema) -> Result<Option<Width>> {
             let sum = concat_ws_length(&args, |a| binary_length(a, schema))?;
             Some(Width::Binary(sum.min(UNBOUNDED_BINARY)))
         }
+        "left" | "right" | "reverse" | "substr" => args
+            .first()
+            .map(|a| binary_length(a, schema).map(Width::Binary))
+            .transpose()?,
+        "lpad" | "rpad" => Some(Width::Binary(UNBOUNDED_BINARY)),
         // `NULLIF(NULL, b)` is left as the engine types it: Snowflake's
         // `VARCHAR(0)` isn't a length of bytes.
         "greatest" | "least" | "nullif"
@@ -354,6 +359,12 @@ mod tests {
             (r#"x'' || "B""#, "BINARY(9)"),
             (r#"concat("B", "C")"#, "BINARY(12)"),
             (r#"concat("B")"#, "BINARY(8)"),
+            (r#"left("B", 2)"#, "BINARY(8)"),
+            (r#"right("B" || "C", 2)"#, "BINARY(12)"),
+            (r"reverse(x'C3A9')", "BINARY(2)"),
+            (r#"substr("B", 2)"#, "BINARY(8)"),
+            (r#"lpad("B", 7, "C")"#, "BINARY(67108864)"),
+            (r#"rpad("B", 7, "C")"#, "BINARY(67108864)"),
             (r#""B" || NULL"#, "BINARY(67108864)"),
             (r#"NULL || "B""#, "BINARY(67108864)"),
             (r#"concat("B", NULL)"#, "BINARY(67108864)"),

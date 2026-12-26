@@ -1,0 +1,701 @@
+//! Queries over staged files. The results are those recorded on Snowflake on
+//! 2026-12-25 for the same files and statements.
+
+use super::*;
+
+/// The stages, files, formats and table that the statements were recorded with.
+fn recorded() -> Fixture {
+    let f = Fixture::new();
+    for sql in [
+        "create stage c",
+        "create stage j file_format = (type = json)",
+        "create file format fj type = json",
+        "create file format fc type = csv skip_header = 1",
+        "create file format fz type = csv compression = gzip",
+        "create file format fq type = csv field_optionally_enclosed_by = '\"'",
+        "insert into t values (1, 'tone'), (2, 'ttwo')",
+    ] {
+        f.run(sql);
+    }
+    f.put("PUT file:///a.csv @c", "a.csv", "1,one,x\n2,two,y\n");
+    f.put("PUT file:///b.csv @c", "b.csv", "3,three\n4,four\n");
+    let records = "{\"a\":1,\"b\":[1,2]}\n{\"a\":2,\"b\":[1,2]}\n";
+    f.put("PUT file:///x.json @j", "x.json", records);
+    f
+}
+
+/// The rows of `sql`, sorted unless it has an order, values joined by `|`.
+fn rows(f: &Fixture, sql: &str) -> String {
+    let mut rows: Vec<String> = f.texts(sql).iter().map(|row| row.join("|")).collect();
+    if !sql.to_lowercase().contains("order by") {
+        rows.sort();
+    }
+    rows.join(" ")
+}
+
+fn names(f: &Fixture, sql: &str) -> Vec<String> {
+    f.run(sql).columns.into_iter().map(|c| c.name).collect()
+}
+
+fn check(f: &Fixture, cases: &[(&str, &str)]) {
+    for (sql, expected) in cases {
+        assert_eq!(rows(f, sql), *expected, "{sql}");
+    }
+}
+
+fn check_errors(f: &Fixture, cases: &[(&str, &str, &str, &str)]) {
+    for (sql, code, state, message) in cases {
+        let e = f.error(sql);
+        assert_eq!(
+            (e.code.as_str(), e.sqlstate.as_str()),
+            (*code, *state),
+            "{sql}: {}",
+            e.message
+        );
+        assert!(e.message.contains(message), "{sql}: {}", e.message);
+    }
+}
+
+#[test]
+fn the_fields_of_staged_records_are_columns() {
+    let f = recorded();
+    check(
+        &f,
+        &[
+            ("select $1, $2 from @c/a.csv", "1|one 2|two"),
+            ("select $1, $9 from @c/a.csv", "1|NULL 2|NULL"),
+            ("select 1 from @c", "1 1 1 1"),
+            ("select count(*) from @c", "4"),
+            ("select max($2), min(upper($2)) || '!' from @c", "two|FOUR!"),
+            ("select $1 from @c/nothing", ""),
+            ("select count(*) from @c/nothing", "0"),
+            ("select $1 from @~/nothing", ""),
+            ("select $1 from @%t", ""),
+            ("select $1 from @c//a.csv", ""),
+            ("select $1 from @c/a.csv--comment", ""),
+            ("select $1 from @c/a.csv;", "1 2"),
+            ("select $1 from (@c/a.csv)", "1 2"),
+            ("select $01, \"$2\" from @db.public.c/a.csv", "1|one 2|two"),
+            ("select $1 from '@db.public.c/a.csv'", "1 2"),
+            ("select x.$1 from @c/a.csv x where x.$2 = 'two'", "2"),
+            ("select $1 from @c/a.csv as \"q\" where \"q\".$1 = 1", "1"),
+            ("select stage.$1 from @c/a.csv", "1 2"),
+            ("select $1::int + 1 from @c/a.csv", "2 3"),
+            ("select $1 from @c/a.csv order by $2 desc", "2 1"),
+            (
+                "select $1, count(*) n from @c group by $1 order by $1",
+                "1|1 2|1 3|1 4|1",
+            ),
+            (
+                "select $1 from @c group by 1 having $1 > 2 order by 1",
+                "3 4",
+            ),
+            (
+                "select row_number() over (order by $1 desc) r, $1 from @c/a.csv order by r",
+                "1|2 2|1",
+            ),
+            (
+                "select '$1', $1 || '@c' /* $2 */ from @c/a.csv -- $3",
+                "$1|1@c $1|2@c",
+            ),
+            (
+                "select $1 from @c/a.csv union all select $2 from @c/b.csv",
+                "1 2 four three",
+            ),
+        ],
+    );
+    let sql = "select $1, t.$2, $1::int, trim($1), $1||$2, $01 from @c/a.csv t";
+    assert_eq!(
+        names(&f, sql),
+        ["$1", "$2", "$1::INT", "TRIM($1)", "$1||$2", "$01"]
+    );
+    assert_eq!(names(&f, "select $1, $1 from @c"), ["$1", "$1"]);
+    let sql = "select (select count(*) from @c), exists(select 1 from @c/a.csv t) from t";
+    let written = [
+        "(SELECT COUNT(*) FROM @C)",
+        "EXISTS(SELECT 1 FROM @C/A.CSV T)",
+    ];
+    assert_eq!(names(&f, sql), written);
+    check(&f, &[("select $4096 from @c/a.csv", "NULL NULL")]);
+    f.run("set v = 'one'");
+    check(
+        &f,
+        &[("select $1, $v from @c/a.csv where $2 = $v", "1|one")],
+    );
+    let out = f
+        .run_bound("select $1 from @c where $2 = ?", &["four"])
+        .unwrap();
+    assert_eq!(out.rows, vec![vec![Value::text("4")]]);
+    f.run("set n = (select count(*) from @c)");
+    check(&f, &[("select $n", "4")]);
+}
+
+#[test]
+fn formats_and_patterns_select_what_is_read() {
+    let f = recorded();
+    f.run("create stage h file_format = (type = csv skip_header = 1)");
+    f.put("PUT file:///a.csv @h", "a.csv", "id\n7\n");
+    check(
+        &f,
+        &[
+            ("select $1 from @h", "7"),
+            ("select $1 from @c/a.csv (file_format => 'fc')", "2"),
+            (
+                "select $1 from @c/a.csv(FILE_FORMAT => db.public.fc) x",
+                "2",
+            ),
+            ("select $1 from @c/ (pattern => '.*b[.]csv')", "3 4"),
+            (
+                "select $1 from @c (pattern => '.*b[.]csv', file_format => 'fc')",
+                "4",
+            ),
+            ("select $1 from @c ()", "1 2 3 4"),
+            ("select $1:a, $1:b[0]::int from @j", "1|1 2|1"),
+            (
+                "select a.$1:a, b.$2 from @j a, @c/a.csv b where a.$1:a = b.$1",
+                "1|one 2|two",
+            ),
+            ("select 1 from @j", "1 1"),
+        ],
+    );
+    assert_eq!(f.run("select $1 from @j").columns[0].ty, SfType::Variant);
+    assert_eq!(f.run("select $1 from @c").columns[0].ty, SfType::TEXT);
+}
+
+#[test]
+fn metadata_columns_tell_where_a_record_is_from() {
+    let f = recorded();
+    check(
+        &f,
+        &[
+            (
+                "select metadata$filename, x.METADATA$FILE_ROW_NUMBER, $1 from @c x",
+                "a.csv|1|1 a.csv|2|2 b.csv|1|3 b.csv|2|4",
+            ),
+            (
+                "select $1 from @c where metadata$filename = 'b.csv' and metadata$file_row_number = 2",
+                "4",
+            ),
+            ("select metadata$filename from @j", "x.json x.json"),
+        ],
+    );
+    let listed = f.texts("list @c/a.csv")[0][2].clone();
+    let sql = "select distinct metadata$file_content_key from @c/a.csv";
+    assert_eq!(f.texts(sql), [[listed]]);
+    let out = f.run("select metadata$file_last_modified, metadata$start_scan_time from @c/a.csv");
+    let nanos = i128::from(START) * 1000;
+    assert_eq!(
+        out.rows[0],
+        [Value::TimestampNtz(nanos), Value::TimestampLtz(nanos)]
+    );
+    assert_eq!(out.columns[0].ty, SfType::TimestampNtz { scale: 3 });
+    assert_eq!(out.columns[1].ty, SfType::TimestampLtz { scale: 9 });
+}
+
+#[test]
+fn staged_files_are_a_source_like_any_other() {
+    let f = recorded();
+    check(
+        &f,
+        &[
+            // A field by its name first, and else by its place.
+            ("select $2 from (select $2, $1 from @c/a.csv)", "one two"),
+            ("select $1 from (select $2 from @c/a.csv)", "one two"),
+            ("select $1 from (select $2 as x from @c/a.csv)", "one two"),
+            (
+                "select q.\"$2\" from (select $2, $1 from @c/a.csv) q",
+                "one two",
+            ),
+            (
+                "with w as (select $2, $1 from @c/a.csv) select $1 from w",
+                "1 2",
+            ),
+            (
+                "with w as (select $2, $1 from @c/a.csv) select * from w",
+                "one|1 two|2",
+            ),
+            (
+                "select * from (select $1, $2 as n from @c/a.csv) order by n desc",
+                "2|two 1|one",
+            ),
+            (
+                "select id from t where $1 = 1 and id in (select $1 from @c)",
+                "1",
+            ),
+            (
+                "select t.name, s.$2 from t join @c/a.csv s on s.$1 = t.id",
+                "tone|one ttwo|two",
+            ),
+            (
+                "select t.$2, s.$2 z from t join @c/a.csv s on s.$1 = t.id",
+                "tone|one ttwo|two",
+            ),
+            (
+                "select a.$1, b.$1 from @c/a.csv a, @c/b.csv b",
+                "1|3 1|4 2|3 2|4",
+            ),
+            ("select $2 from @c/a.csv, (select 1 as x)", "one two"),
+            ("select 1 from @c/a.csv, @c/b.csv b", "1 1 1 1"),
+            (
+                "select (select max(name) from t where id = s.$1) from @c/a.csv s",
+                "tone ttwo",
+            ),
+            (
+                "select name from t where exists (select 1 from @c/a.csv where $1 = t.id and $2 = 'one')",
+                "tone",
+            ),
+            (
+                "select name from t where id in (select $1 from @c/a.csv where $2 = 'one')",
+                "tone",
+            ),
+            // A field by its place is the outer one, whatever the inner source has.
+            (
+                "select x from (select $1::int + 100 as x, $2 as y, $1::int as id from @c/a.csv) \
+                 where exists (select 1 from t where $3 = id and name = 'tone')",
+                "101",
+            ),
+            (
+                "select x, (select max(name) from t where $3 = id) from \
+                 (select $1::int + 100 as x, $2 as y, $1::int as id from @c/a.csv)",
+                "101|tone 102|ttwo",
+            ),
+            (
+                "select id from t where '3' in \
+                 (select $1 from @c union all select $2 from @c order by $1 limit 3)",
+                "1 2",
+            ),
+            (
+                "select * from t, (select $1 k from @c/a.csv) where k = id",
+                "1|tone|1 2|ttwo|2",
+            ),
+            ("select * from (select 1 as x), @c/a.csv", "1 1"),
+            // The name as it is written comes before the number.
+            ("select $01 from (select $2, $01 from @c/a.csv)", "1 2"),
+            ("select $1 from (select $2, $01 from @c/a.csv)", "one two"),
+            ("select $0 from (select 5 as \"$0\"), @c/a.csv", "5 5"),
+            (
+                "select t.id, q.n from t, lateral (select n from \
+                 (select max(x.name) n from t x where x.id = t.id)) q \
+                 where t.id in (select $1 from @c)",
+                "1|tone 2|ttwo",
+            ),
+            // Wildcards don't show staged files.
+            (
+                "select * from t, @c/a.csv s where s.$1 = t.id",
+                "1|tone 2|ttwo",
+            ),
+            (
+                "select * from @c/a.csv s join t x on s.$1 = x.id",
+                "1|tone 2|ttwo",
+            ),
+            (
+                "select t.*, 1 from t, @c/a.csv s where s.$1 = t.id",
+                "1|tone|1 2|ttwo|1",
+            ),
+            ("select *, $1 from @c/a.csv", "1 2"),
+        ],
+    );
+}
+
+#[test]
+fn flatten_reads_staged_records() {
+    let f = recorded();
+    check(
+        &f,
+        &[
+            (
+                "select f.value::int from @j, lateral flatten(input => $1:b) f",
+                "1 1 2 2",
+            ),
+            (
+                "select j.$1:a::int, f.value::int from @j j, lateral flatten(input => j.$1:b) f",
+                "1|1 1|2 2|1 2|2",
+            ),
+        ],
+    );
+    check(
+        &f,
+        &[
+            (
+                "select g.v::int from @j j, lateral flatten(input => j.$1:b) g(a, b, c, d, v)",
+                "1 1 2 2",
+            ),
+            (
+                "select j.$1:a::int, f.value::int from @j j \
+                 left join lateral flatten(input => j.$1:b) f",
+                "1|1 1|2 2|1 2|2",
+            ),
+            (
+                "select x.$1, f.index from @c/a.csv x, \
+                 table(flatten(input => array_construct(x.$1, x.$2))) f",
+                "1|0 1|1 2|0 2|1",
+            ),
+        ],
+    );
+    let sql = "select f.value::int from @j j, lateral flatten(input => j.$1:b) f \
+               where j.$1:a::int = ? and f.index = ?";
+    let out = f.run_bound(sql, &["2", "1"]).unwrap();
+    assert_eq!(
+        out.rows,
+        vec![vec![Value::Number {
+            unscaled: 2,
+            scale: 0
+        }]]
+    );
+    // A path into a record makes it a column of the wildcard.
+    let columns = ["$1", "SEQ", "KEY", "PATH", "INDEX", "VALUE", "THIS"];
+    let sql = "select * from @j j, lateral flatten(input => j.$1:b) f";
+    assert_eq!(names(&f, sql), columns);
+    assert_eq!(
+        names(&f, "select * from @j, lateral flatten(input => $1:b)f"),
+        columns
+    );
+    let sql = "select * from @c c, lateral flatten(input => array_construct(c.$1)) f";
+    assert_eq!(names(&f, sql), columns[1..]);
+}
+
+#[test]
+fn staged_files_feed_statements_that_write() {
+    let f = recorded();
+    f.run("insert into t select $1, $2 from @c/b.csv");
+    check(&f, &[("select * from t", "1|tone 2|ttwo 3|three 4|four")]);
+    f.run("insert into t (name) select $1::int + 1 from @c/a.csv");
+    check(&f, &[("select name from t where id is null", "2 3")]);
+    f.run("insert overwrite into t select $1, metadata$filename from @c");
+    check(
+        &f,
+        &[("select * from t", "1|a.csv 2|a.csv 3|b.csv 4|b.csv")],
+    );
+    f.run("delete from t where id in (select $1 from @c/b.csv)");
+    check(&f, &[("select id from t", "1 2")]);
+    f.run(
+        "merge into t using (select $1 as a, $2 as b from @c) s on t.id = s.a \
+         when matched then update set name = s.b when not matched then insert values (s.a, s.b)",
+    );
+    check(&f, &[("select * from t", "1|one 2|two 3|three 4|four")]);
+}
+
+#[test]
+fn what_a_staged_location_does_not_have_fails() {
+    let f = recorded();
+    check_errors(
+        &f,
+        &[
+            (
+                "select * from @c",
+                "001080",
+                "42601",
+                "SQL compilation error: error line 1 at position 0\nSELECT with no columns",
+            ),
+            ("select s.* from @c s", "001080", "42601", "position 0"),
+            (
+                "select * from (select * from @c)",
+                "001080",
+                "42601",
+                "position 15",
+            ),
+            ("select * from @c a, @c b", "001080", "42601", "position 0"),
+            (
+                "select 1 from @c, @c",
+                "002027",
+                "42601",
+                "duplicate alias 'STAGE'",
+            ),
+            (
+                "select $1 from @c a, @c b",
+                "002028",
+                "42601",
+                "ambiguous column name '$1'",
+            ),
+            (
+                "select $1 from t, @c",
+                "002028",
+                "42601",
+                "ambiguous column name '$1'",
+            ),
+            (
+                "select metadata$filename from @c a, @c b",
+                "002028",
+                "42601",
+                "ambiguous column name 'METADATA$FILENAME'",
+            ),
+            (
+                "select $1:a from @j, lateral flatten(input => $1:b) f",
+                "002028",
+                "42601",
+                "ambiguous column name '$1'",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn names_that_no_source_has_fail() {
+    let f = recorded();
+    check_errors(
+        &f,
+        &[
+            (
+                "select a from @c",
+                "000904",
+                "42000",
+                "line 1 at position 7\ninvalid identifier 'A'",
+            ),
+            (
+                "select x.a from @c x",
+                "000904",
+                "42000",
+                "position 7\ninvalid identifier 'X.A'",
+            ),
+            (
+                "select t.$1 from @c",
+                "000904",
+                "42000",
+                "position 7\ninvalid identifier 'T.$1'",
+            ),
+            (
+                "select $4097 from @c",
+                "001431",
+                "42601",
+                "column '$4097' does not exist",
+            ),
+            (
+                "select $99999999999 from @c",
+                "000904",
+                "42000",
+                "invalid identifier '$99999999999'",
+            ),
+            (
+                "select $999999999999999999999 from @c",
+                "000904",
+                "42000",
+                "invalid identifier '$999999999999999999999'",
+            ),
+            (
+                "select $0 from @c",
+                "000904",
+                "42000",
+                "position 7\ninvalid identifier '$0'",
+            ),
+            (
+                "select $3 from (select $1, $2 from @c)",
+                "000904",
+                "42000",
+                "position 7\ninvalid identifier '$3'",
+            ),
+            (
+                "select metadata$nope from @c",
+                "000904",
+                "42000",
+                "position 7\ninvalid identifier 'METADATA$NOPE'",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn arguments_and_objects_that_do_not_exist_fail() {
+    let f = recorded();
+    let json_columns = "JSON file format can produce one and only one column";
+    check_errors(
+        &f,
+        &[
+            ("select $2 from @j", "002019", "0A000", json_columns),
+            (
+                "select $1 from @c (foo => 'x')",
+                "000002",
+                "0A000",
+                "Unsupported feature 'TABLE'.",
+            ),
+            (
+                "select $1 from @c (file_format => (type = csv skip_header = 1))",
+                "001003",
+                "42000",
+                "syntax error",
+            ),
+            (
+                "select $1 from @c (file_format => nope)",
+                "002003",
+                "02000",
+                "File format 'nope' does not exist or not authorized.",
+            ),
+            (
+                "select $1 from @c (file_format => 'NOPE')",
+                "002003",
+                "02000",
+                "File format 'NOPE' does not exist or not authorized.",
+            ),
+            (
+                "select $1 from @nope",
+                "002003",
+                "02000",
+                "Stage 'DB.PUBLIC.NOPE' does not exist",
+            ),
+            (
+                "select $1 from @c (pattern => '(')",
+                "091003",
+                "22000",
+                "Failure using stage area. Cause: [Invalid regular expression pattern '('.]",
+            ),
+        ],
+    );
+    let e = f.error("select $2::int from @c/a.csv");
+    assert_eq!((e.code.as_str(), e.sqlstate.as_str()), ("100038", "22018"));
+    assert_eq!(e.message, "Numeric value 'one' is not recognized");
+}
+
+#[test]
+fn a_header_is_not_for_queries_and_spaces_are_trimmed() {
+    let f = recorded();
+    f.run("create file format h type = csv parse_header = true");
+    f.run("create file format tq type = csv trim_space = true field_optionally_enclosed_by = '\"'");
+    f.run("create file format tb type = csv trim_space = true skip_blank_lines = true");
+    let content = "a, b \n 1 , x y \n   \n\" q \",z\n";
+    f.put("PUT file:///s.csv @c/s", "s.csv", content);
+    let refused = "Invalid file format \"PARSE_HEADER\" is only allowed for CSV INFER_SCHEMA and \
+                   MATCH_BY_COLUMN_NAME";
+    for select in [
+        "select $1 from @c/s",
+        "select $1 from @c/nofile",
+        "select count(*) from @c/s",
+    ] {
+        let sql = format!("{select} (file_format => h)");
+        check_errors(&f, &[(&sql, "002005", "42601", refused)]);
+    }
+    check(
+        &f,
+        &[
+            (
+                "select $1, $2, metadata$file_row_number n from @c/s (file_format => tq) order by n",
+                "a|b|1 1|x y|2 NULL|NULL|3  q |z|4",
+            ),
+            (
+                "select $1, $2, metadata$file_row_number n from @c/s (file_format => tb) order by n",
+                "a|b|1 1|x y|2 \" q \"|z|4",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_file_that_cannot_be_read_names_the_place() {
+    let f = recorded();
+    f.put("PUT file:///q.csv @c/bad", "q.csv", "\"a\"x,b\nc,d\n");
+    f.put("PUT file:///o.csv @c/bad", "o.csv", "a,\"b\n");
+    for (sql, code, message) in [
+        (
+            "select $1, $2 from @c/bad/q.csv (file_format => 'fq')",
+            "100065",
+            "Found character 'x' instead of field delimiter ','\n  File 'bad/q.csv', line 1, \
+             character 4\n  Row 1, column \"TRANSIENT_STAGE_TABLE\"[\"$1\":1]",
+        ),
+        (
+            "select $1 from @c/bad/q.csv (file_format => 'fq')",
+            "100066",
+            "Found character 'x' instead of record delimiter '\\n'\n  File 'bad/q.csv', line 1, \
+             character 4\n  Row 1, column \"TRANSIENT_STAGE_TABLE\"[\"$1\":1]",
+        ),
+        (
+            "select count(*) from @c/bad/o.csv (file_format => 'fq')",
+            "100014",
+            "matching enclosing character '\"' not found before end of file\n  File 'bad/o.csv', \
+             line 1, character 3\n  Row 1, column \"TRANSIENT_STAGE_TABLE\"[2]",
+        ),
+        (
+            "select $1 from @c/a.csv (file_format => 'fz')",
+            "100079",
+            "Invalid data encountered during decompression for file: 'a.csv',compression type \
+             used: 'GZIP', cause: 'data error'",
+        ),
+        (
+            "select $1 from @c/a.csv (file_format => 'fj')",
+            "100069",
+            "Error parsing JSON: unknown keyword \"one\"\n  File 'a.csv', line 1, character 6\n  \
+             Row 1, column $1",
+        ),
+        (
+            "select 1 from @c/bad/q.csv (file_format => 'fj')",
+            "100069",
+            "Error parsing JSON: unknown keyword \"x\"\n  File 'bad/q.csv', line 1, character 5\n  \
+             Row 1, column ",
+        ),
+    ] {
+        let e = f.error(sql);
+        assert_eq!(
+            (e.code.as_str(), e.message.as_str()),
+            (code, message),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn describing_a_query_reads_no_file() {
+    let f = recorded();
+    f.put("PUT file:///o.csv @c/bad", "o.csv", "a,\"b\n");
+    let sql = "select $1, metadata$file_row_number from @c/bad (file_format => 'fq')";
+    assert_eq!(f.error(sql).code, "100014");
+    let out = f.svc.describe(&f.token, sql, &BTreeMap::new()).unwrap();
+    let names: Vec<&str> = out.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["$1", "METADATA$FILE_ROW_NUMBER"]);
+    assert_eq!(out.rows.len(), 0);
+}
+
+#[test]
+fn an_order_by_place_never_sorts_by_another_column() {
+    let f = recorded();
+    // Snowflake sorts by the source's column here (recorded): -1, -2.
+    let sql = "select -a as a from (select $1::int as a from @c/a.csv) order by $1";
+    let e = f.error(sql);
+    assert_eq!(e.code, "SNOWMOCK-0001");
+    assert!(!e.message.contains(char::is_control), "{:?}", e.message);
+}
+
+#[test]
+fn a_changed_table_has_only_its_own_columns() {
+    let f = recorded();
+    for sql in [
+        "delete from t where $3 = 1 and id in (select $1 from @c)",
+        "update t set name = 'n' || $3 where id in (select $1 from @c)",
+        "merge into t using (select $1 as a, $2 as b from @c) s on t.id = s.a \
+         when matched and t.$3 = 1 then update set name = s.b",
+    ] {
+        let e = f.error(sql);
+        assert_eq!(e.code, "000904", "{sql}: {}", e.message);
+    }
+    check(&f, &[("select * from t", "1|tone 2|ttwo")]);
+    f.run("update t set name = $2 || '!' where id in (select $1 from @c where $2 = 'one')");
+    check(&f, &[("select * from t", "1|tone! 2|ttwo")]);
+}
+
+#[test]
+fn staged_files_are_unloaded_by_a_query() {
+    let f = recorded();
+    let csv = "FILE_FORMAT = (TYPE = CSV COMPRESSION = NONE) SINGLE = TRUE";
+    f.run(&format!(
+        "COPY INTO @c/out/b.csv FROM (SELECT $2, $1::INT + 1, METADATA$FILENAME FROM @c/a.csv) {csv}"
+    ));
+    check(
+        &f,
+        &[(
+            "select $1, $2, $3 from @c/out/b.csv",
+            "one|2|a.csv two|3|a.csv",
+        )],
+    );
+    f.run(&format!(
+        "COPY INTO @c/out/c.csv FROM (SELECT t.$1 FROM @c/a.csv (FILE_FORMAT => 'fc') t \
+         WHERE t.$2 = 'two') {csv}"
+    ));
+    check(&f, &[("select $1 from @c/out/c.csv", "2")]);
+    f.run(&format!(
+        "COPY INTO @c/out/h.csv FROM (SELECT $1, $2 FROM @c/a.csv) {csv} HEADER = TRUE"
+    ));
+    check(
+        &f,
+        &[("select $1, $2 from @c/out/h.csv", "$1|$2 1|one 2|two")],
+    );
+    let e = f.error(&format!(
+        "COPY INTO @c/out/d.csv FROM (SELECT * FROM @c/a.csv) {csv}"
+    ));
+    assert_eq!((e.code.as_str(), e.sqlstate.as_str()), ("001080", "42601"));
+}
