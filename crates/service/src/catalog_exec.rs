@@ -532,7 +532,12 @@ impl CatalogExec<'_> {
                 transient,
                 comment,
             } => self.create_database(name.last(), mode, transient, comment),
-            Compiled::CreateSchema { name, mode } => self.create_schema(&name, mode),
+            Compiled::CreateSchema {
+                name,
+                mode,
+                transient,
+                comment,
+            } => self.create_schema(&name, mode, transient, comment),
             table @ (Compiled::CreateTable { .. }
             | Compiled::CreateTableAs { .. }
             | Compiled::CreateTableLike { .. }
@@ -1584,7 +1589,13 @@ impl CatalogExec<'_> {
         Ok(Self::created(created, "Database", name))
     }
 
-    fn create_schema(&mut self, name: &ObjName, mode: CreateMode) -> SfResult<Output> {
+    fn create_schema(
+        &mut self,
+        name: &ObjName,
+        mode: CreateMode,
+        transient: bool,
+        comment: Option<String>,
+    ) -> SfResult<Output> {
         // A replacement drops what is in the old one: as in `drop`.
         let _alone = sequence::hold();
         let (database, schema) = self.resolve_schema(name, "CREATE SCHEMA")?;
@@ -1592,7 +1603,8 @@ impl CatalogExec<'_> {
             .store
             .database(&database)?
             .ok_or_else(|| does_not_exist("Database", &database))?
-            .transient;
+            .transient
+            || transient;
         if self.is_information_schema(&database, &schema)? {
             return crate::info_schema::create_refused(&database, mode);
         }
@@ -1602,7 +1614,7 @@ impl CatalogExec<'_> {
                 name: schema.clone(),
                 created_on: self.now,
                 owner: self.context.role.clone(),
-                comment: None,
+                comment,
                 transient,
             },
             mode,

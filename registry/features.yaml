@@ -809,7 +809,7 @@
 - { id: 'fn.get_condition_query_uuid', kind: function, name: 'GET_CONDITION_QUERY_UUID', docs: 'https://docs.snowflake.com/en/sql-reference/functions/get_condition_query_uuid', level: L0, crate: null }
 - { id: 'fn.get_configuration_value', kind: function, name: 'GET_CONFIGURATION_VALUE (SYS_CONTEXT function)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/get_configuration_value', level: L0, crate: null }
 - { id: 'fn.get_contacts', kind: function, name: 'GET_CONTACTS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/get_contacts', level: L0, crate: null }
-- { id: 'fn.get_ddl', kind: function, name: 'GET_DDL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/get_ddl', level: L0, crate: null }
+- { id: 'fn.get_ddl', kind: function, name: 'GET_DDL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/get_ddl', level: L2, crate: snowmock-service, internals_note: docs/internals/get-ddl.md }
 - { id: 'fn.get_ignore_case', kind: function, name: 'GET_IGNORE_CASE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/get_ignore_case', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.get_job_history', kind: function, name: 'GET_JOB_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/get_job_history', level: L0, crate: null }
 - { id: 'fn.get_lineage_snowflake_core', kind: function, name: 'GET_LINEAGE (SNOWFLAKE.CORE)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/get_lineage-snowflake-core', level: L0, crate: null }

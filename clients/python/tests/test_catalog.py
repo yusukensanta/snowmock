@@ -67,3 +67,13 @@ def test_commit_and_rollback_succeed_outside_a_transaction(cur):
     # when no transaction is open.
     assert status(cur, "commit") == "Statement executed successfully."
     assert status(cur, "rollback") == "Statement executed successfully."
+
+
+def test_get_ddl_makes_the_table_again(connect):
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute("create or replace database py_ddl")
+        cur.execute("create table t (id int autoincrement, n varchar(5) default 'x')")
+        text = cur.execute("select get_ddl('table', 't')").fetchone()[0]
+        cur.execute("drop table t")
+        cur.execute(text)
+        assert cur.execute("select get_ddl('table', 't')").fetchone()[0] == text

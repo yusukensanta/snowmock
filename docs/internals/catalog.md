@@ -9,7 +9,7 @@ Snowflake keeps object metadata (databases, schemas, tables and their columns) i
 Behaviour that clients notice:
 
 - Unquoted identifiers are stored upper-case; double-quoted ones keep their exact case.
-- A new database gets a `PUBLIC` schema, and `CREATE DATABASE` / `CREATE SCHEMA` make the new object the session's current one.
+- A new database gets a `PUBLIC` schema, and `CREATE DATABASE` / `CREATE SCHEMA` make the new object the session's current one. `CREATE SCHEMA` takes `TRANSIENT` and `COMMENT`.
 - DDL returns a single `status` column with a sentence such as `Table ORDERS successfully created.`
 - `IF NOT EXISTS` and `IF EXISTS` turn the "already exists" (002002) and "does not exist" (002003) errors into status messages.
 - An unqualified name needs a current database (and, for tables, a current schema). Without one the statement fails with error 090105 or 090106.
