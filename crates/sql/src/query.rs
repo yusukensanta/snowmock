@@ -2417,6 +2417,20 @@ pub(crate) fn constant_text(expr: &Expr) -> Option<&str> {
     }
 }
 
+/// An expression over staged files, normalised like [`engine_expr`]'s.
+pub(crate) fn engine_tree(text: &str) -> snowmock_core::SfResult<Expr> {
+    let mut expr = limits::parse_expr(text)?;
+    let _ = VisitMut::visit(
+        &mut expr,
+        &mut Normalize {
+            source: None,
+            values_seen: 0,
+            staged: true,
+        },
+    );
+    Ok(expr)
+}
+
 /// [`engine_expr`] for an expression that is parsed already.
 pub(crate) fn engine_expr_of(mut expr: Expr) -> EngineExpr {
     let _ = VisitMut::visit(

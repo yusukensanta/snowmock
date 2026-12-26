@@ -1,7 +1,7 @@
 //! What Snowflake's `CHECK_JSON`, `TO_JSON(TRY_PARSE_JSON(…))` and casts of a
 //! `FLOAT` gave (recorded 2026-12-25), as tests of [`super::json`].
 
-use super::json::{Broken, BrokenFile, Duplicates, Json, parse, records};
+use super::json::{Broken, BrokenFile, Duplicates, Json, parse, read_values, records, records_all};
 use crate::as_text::float;
 
 /// A text and its value as `TO_JSON` writes it; `-` is SQL NULL.
@@ -347,7 +347,7 @@ fn floats_are_written_as_a_cast_to_varchar_does() {
 #[allow(clippy::unwrap_used)]
 fn a_file_has_values_one_after_another() {
     let values = |text: &str| {
-        let all = records(text, Duplicates::Reject).unwrap();
+        let all = records(text, Duplicates::Reject, false).unwrap();
         all.iter().map(Json::compact).collect::<Vec<_>>()
     };
     assert_eq!(values("{\"a\":1},{\"a\":2}"), ["{\"a\":1}", "{\"a\":2}"]);
@@ -359,9 +359,13 @@ fn a_file_has_values_one_after_another() {
     assert_eq!(values("{\"a\":1}{\"a\":2}\n"), ["{\"a\":1}", "{\"a\":2}"]);
     assert_eq!(values("[1][2]\n"), ["[1]", "[2]"]);
     assert_eq!(values("\n {\"a\":1}\n\n"), ["{\"a\":1}"]);
-    assert_eq!(values(","), Vec::<String>::new());
+    // A comma without a value before it stands for one.
+    assert_eq!(values(","), ["null"]);
+    assert_eq!(values("1,,\n"), ["1", "null"]);
     for (text, reason, line, character, row, start) in [
         // The literal goes on to the line break after it.
+        // The line of a comma counts.
+        ("1\n,\n{bad}", "misplaced }", 3, 5, 1, 2),
         ("1-2\n", "garbage in the numeric literal: 1-2\n", 2, 0, 0, 1),
         (
             "1.2.3\n",
@@ -399,7 +403,7 @@ fn a_file_has_values_one_after_another() {
             character,
         };
         assert_eq!(
-            records(text, Duplicates::Reject).unwrap_err(),
+            records(text, Duplicates::Reject, false).unwrap_err(),
             BrokenFile { broken, row, start },
             "{text}"
         );
@@ -542,3 +546,153 @@ const MORE_ERRORS: &[(&str, &str)] = &[
         "duplicate object attribute \"a\", pos 12",
     ),
 ];
+
+/// Files with broken values, in which `~` is a line break and `#` a
+/// backslash, without and with `STRIP_OUTER_ARRAY`: the values that
+/// `ON_ERROR = CONTINUE` loads with their numbers in the file, and the places
+/// of the errors that `VALIDATION_MODE = RETURN_ALL_ERRORS` lists
+/// (recorded 2026-12-25).
+const BROKEN_FILES: &[(bool, &str, &str, &str)] = &[
+    (false, r#"[{"a":[1},2]~3"#, "2=3", "1,9 r0"),
+    (false, r#"[{"a":x,"b":[1},2]~3"#, "2=3", "1,8 r0"),
+    (false, r#"[[{"a":1],2],3]~4"#, "2=3 4=4", "1,9 r0; 1,15 r2"),
+    (
+        false,
+        "[[x},2],3]~4",
+        "2=2 4=3 6=4",
+        "1,4 r0; 1,7 r2; 1,10 r4",
+    ),
+    (false, "1 : 2}~5", "1=1 3=5", "1,3 r1"),
+    (false, r#"1 : 2~{"a":4}}~5"#, "1=1 3=5", "1,3 r1"),
+    (false, ":~5", "", "1,1 r0"),
+    (false, "[1 : 2]~5", "2=5", "1,4 r0"),
+    (false, "[1 : 2}]~5", "3=5", "1,4 r0; 1,8 r1"),
+    (false, r#"{"a":1 : 2}~5}~6"#, "2=5 4=6", "1,8 r0; 2,2 r2"),
+    (
+        false,
+        r#"{"a":{"b" : 1 : 2}}~5}~6"#,
+        "2=5 4=6",
+        "1,15 r0; 2,2 r2",
+    ),
+    (false, r#"{"a":x,"b":"q}"}~5"#, "2=5", "1,7 r0"),
+    (false, r#"[1 {"a":1}]~5"#, "2=5", "1,4 r0"),
+    (false, r#"{"a":1 {"b":2}}~5"#, "2=5", "1,8 r0"),
+    (false, r#"{"a":1~{"a":2}~{"a":3}"#, "", "2,1 r0"),
+    (false, r#"{"a":01x}~5"#, "2=5", "1,9 r0"),
+    (false, "1x2~5", "2=5", "2,0 r0"),
+    (
+        false,
+        r#"{"a":[1,}~{"a":4}]}~{"a":5}~6"#,
+        r#"2={"a":4} 5={"a":5} 6=6"#,
+        "1,9 r0; 2,8 r2; 2,9 r3",
+    ),
+    (
+        false,
+        r#"{"a":"x~{"a":2}~{"a":3}}~{"a":4}"#,
+        r#"2={"a":4}"#,
+        "2,0 r0",
+    ),
+    (
+        false,
+        r#"{"a":"x~"}~{"a":3}~}~{"a":4}"#,
+        r#"2={"a":4}"#,
+        "2,0 r0",
+    ),
+    (false, r#""x~1~{"a":4}"#, r#"2=1 3={"a":4}"#, "2,0 r0"),
+    (false, r#"{"a":1,"a":2}~{"a":3}"#, r#"2={"a":3}"#, "1,10 r0"),
+    (
+        false,
+        r#"x y z~{"a":4}"#,
+        r#"4={"a":4}"#,
+        "1,2 r0; 1,4 r1; 2,0 r2",
+    ),
+    (false, r##""#xzz"~5"##, "2=5", "1,4 r0"),
+    (false, r##"{"a":"#xzz}"}~5"##, "2=5", "1,9 r0"),
+    (false, r##""#400z"~5"##, "2=5", "1,5 r0"),
+    (false, "1,,2", "1=1 2=null 3=2", ""),
+    (false, "[1],~[2]~3", "1=[1] 2=[2] 3=3", ""),
+    (false, "&~5", "", "1,1 r0"),
+    (false, r#"-{"a":1}~5"#, "2=5", "1,2 r0"),
+    (false, r#"- {"a":1}~5"#, "2=5", "1,3 r0"),
+    (false, r#"-"x"~5"#, "2=5", "1,2 r0"),
+    (false, "-}~5", "2=5", "1,2 r0"),
+    (false, "- }~5", "2=5", "1,3 r0"),
+    (false, "--1~5", "2=5", "1,2 r0"),
+    (false, "[1,-]~5", "2=5", "1,5 r0"),
+    (true, "[1,-]~5", "1=1 3=5", "1,5 r1"),
+    (true, "[1,- ]~5", "1=1 3=5", "1,6 r1"),
+    (true, "[1, &]~5", "1=1 3=5", "1,5 r1"),
+    (true, "[1, & ]~5~6", "1=1 3=5 4=6", "1,5 r1"),
+    (false, "[1, &, 3]~5", "2=5", "1,5 r0"),
+    (true, "[1,2~3", "1=1 2=2 3=3", ""),
+    (true, "[1 2]~5", "1=1 2=2", "2,1 r2"),
+    (true, "[1]~[2]~3", "1=1 3=3", "2,1 r1"),
+    (true, "[1],2~3", "1=1 3=3", "1,4 r1"),
+    (true, "[1] 2 3 4", "1=1 3=3 4=4", "1,5 r1"),
+    (true, r#"{"a":1}~[2]~3"#, r#"1={"a":1} 2=2"#, "3,1 r2"),
+    (true, "[1,[2,x],3]~4,5", "1=1 3=3 5=5", "1,8 r1; 2,1 r3"),
+    (true, "[1,2}~3]~5", "1=1 2=2 4=3", "1,5 r2; 3,1 r4"),
+    (true, r#"[1,{"a":[1},3]~5"#, "1=1 3=3", "1,11 r1; 2,1 r3"),
+    (
+        true,
+        r#"[[{"a":1],2],3]~4"#,
+        "2=2 5=4",
+        "1,9 r0; 1,13 r2; 1,15 r3",
+    ),
+    (true, "[[x},2],3]~4", "2=2 5=4", "1,4 r0; 1,8 r2; 1,10 r3"),
+    (true, "[1 : 2]~5", "1=1 3=5", "1,4 r1"),
+    (true, "[1 : 2}]~5", "1=1", "1,4 r1; 2,1 r2"),
+    (true, "[[1]]~5~6", "1=[1] 3=6", "2,1 r1"),
+    (true, "[]~5~6", "2=6", "2,1 r0"),
+    (true, r#"[1,"x~2]~3"#, "1=1 3=2", "2,0 r1; 3,1 r3"),
+    (true, "1]~[2]~[3]", "1=1 3=2", "1,2 r1; 3,1 r3"),
+    (true, "[1]:2}~3", "1=1 4=3", "1,4 r1; 1,6 r2"),
+    (true, "[1]}~3", "1=1 3=3", "1,4 r1"),
+    (true, "[1]x~3", "1=1 3=3", "1,4 r1"),
+    (true, "[1,,2]", "1=1 2=null 3=2", ""),
+    (true, "[1,]~", "1=1", ""),
+    (true, "[,1]", "1=null 2=1", ""),
+    (true, "[,]", "1=null", ""),
+    (true, "[1, &, 3]~5", "1=1", "1,5 r1; 2,1 r2"),
+    (true, r#"[1]~{"a":1}~{"a":2}"#, r#"1=1 3={"a":2}"#, "2,1 r1"),
+];
+
+#[test]
+fn a_file_goes_on_after_its_broken_values() {
+    for (strip, text, values, errors) in BROKEN_FILES {
+        let file = text.replace('~', "\n").replace('#', "\\");
+        let mut found = Vec::new();
+        read_values(&file, Duplicates::Reject, *strip, &mut |value| {
+            if let Err(e) = value {
+                let Broken {
+                    line, character, ..
+                } = e.broken;
+                found.push(format!("{line},{character} r{}", e.row));
+            }
+            true
+        });
+        assert_eq!(found.join("; "), *errors, "{strip} {text}");
+        let all = records_all(&file, Duplicates::Reject, *strip);
+        let loaded = all
+            .values
+            .iter()
+            .map(|(row, v)| format!("{row}={}", v.stored()));
+        assert_eq!(
+            loaded.collect::<Vec<_>>().join(" "),
+            *values,
+            "{strip} {text}"
+        );
+        let first = records(&file, Duplicates::Reject, *strip).err();
+        assert_eq!(
+            (all.first, all.broken > 0),
+            (first.clone(), first.is_some())
+        );
+        assert_eq!(all.broken, found.len() as u64);
+    }
+    // A file of nothing but errors is read once.
+    let braces = "}".repeat(1_000_000);
+    assert_eq!(
+        records_all(&braces, Duplicates::Reject, false).broken,
+        1_000_000
+    );
+}
