@@ -14,7 +14,6 @@
 use std::ops::ControlFlow;
 
 use crate::walk::Visit;
-use crate::walk::Visit;
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     DuplicateTreatment, Expr, FromTable, FunctionArg, FunctionArgExpr, FunctionArguments, Join,
