@@ -69,7 +69,8 @@ References: [POSITION](https://docs.snowflake.com/en/sql-reference/functions/pos
 - `OVER (ORDER BY RANDOM(1))` twice in one select list can give two orders, as the second reads the rows in the order of the first. Not recorded on Snowflake.
 - The message for a quoted name that isn't one of a function shows it in upper case and without quotes.
 - `NTH_VALUE … FROM LAST` is a syntax error (`001003`), and a position such as `1 + 1` fails with `SNOWMOCK-0001`. `NTH_VALUE(id)` without a position and an `OVER` fails with `002064`, on Snowflake with `000938`.
-- `LIKE` with an `ESCAPE` other than a backslash, or with a number or boolean as pattern, isn't supported (#384).
+- `LIKE` with a number or boolean as pattern isn't supported (#384), and neither are `LIKE ANY` and `LIKE ALL`.
+- **`LIKE … ESCAPE`** with another character than the backslash works for constant and column patterns (recorded 2026-12-26, #555; `crates/service/tests/recorded/like_escape.txt`): the character makes `%`, `_` or itself plain, is dropped before any other, and a backslash is plain text. A pattern that ends in the escape character fails with `SNOWMOCK-0001`, and so does one in which a non-ASCII escape character escapes itself; Snowflake gives an answer for some such patterns and an error (`100142`, `100049`) for others. `like_escape.rs` writes the pattern with backslashes.
 - A `TIMESTAMP_LTZ` or `TIMESTAMP_TZ` as text in `POSITION`, `ASCII` and the regular expression functions fails with `SNOWMOCK-0001`; write `::VARCHAR` around a `TIMESTAMP_LTZ`.
 - `FACTORIAL` of a `VARIANT` that is no number names `REAL` in its `100071`, on Snowflake `FIXED`.
 - Errors that quote an argument (`001015`, `002064`) show an expression in the engine's form.

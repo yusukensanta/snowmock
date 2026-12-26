@@ -217,15 +217,15 @@ impl VisitorMut for Normalize<'_> {
                 functions::default_frame(f);
             }
             Expr::Like {
-                escape_char: None,
+                escape_char,
                 pattern,
                 ..
             }
             | Expr::ILike {
-                escape_char: None,
+                escape_char,
                 pattern,
                 ..
-            } => functions::plain_backslashes(pattern),
+            } => functions::like_pattern(pattern, escape_char),
             Expr::Cast {
                 kind,
                 expr: inner,

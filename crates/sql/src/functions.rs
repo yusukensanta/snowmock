@@ -41,6 +41,11 @@ pub const WINDOW_ONLY: [&str; 8] = [
 /// `REPLACE` of it that doubles its backslashes, if it is a string.
 pub const LIKE_PATTERN: &str = "snowmock_like_pattern";
 
+/// The pattern of a `LIKE` with an escape character other than the backslash,
+/// and that character. The engine crate writes the pattern with the backslash,
+/// which is the engine's only escape character.
+pub const LIKE_ESCAPE: &str = "snowmock_like_escape";
+
 /// The list of Snowflake's functions.
 const REGISTRY: &str = include_str!("../../../registry/features.yaml");
 
@@ -233,6 +238,38 @@ pub(crate) fn regexp_operator(expr: &mut Expr) {
     } else {
         call
     };
+}
+
+/// Writes the `pattern` of a `LIKE` for the engine, and takes its `ESCAPE` away
+/// where the engine can't have it.
+pub(crate) fn like_pattern(pattern: &mut Expr, escape_char: &mut Option<Box<Expr>>) {
+    let Some(escape) = escape_char else {
+        plain_backslashes(pattern);
+        return;
+    };
+    // Snowflake takes a constant only; a column is left for the engine to refuse.
+    let Expr::Value(value) = escape.as_ref() else {
+        return;
+    };
+    if matches!(&value.value, Value::SingleQuotedString(c) if c == r"\") {
+        return;
+    }
+    escaped_pattern(pattern, escape);
+    *escape_char = None;
+}
+
+/// Makes `pattern`, or each pattern of a `LIKE ANY`, a call of [`LIKE_ESCAPE`].
+fn escaped_pattern(pattern: &mut Expr, escape: &Expr) {
+    match pattern {
+        Expr::Nested(inner) => escaped_pattern(inner, escape),
+        Expr::Tuple(patterns) => patterns
+            .iter_mut()
+            .for_each(|pattern| escaped_pattern(pattern, escape)),
+        _ => {
+            let source = std::mem::replace(pattern, Expr::value(Value::Null));
+            *pattern = crate::query::call(LIKE_ESCAPE, vec![source, escape.clone()]);
+        }
+    }
 }
 
 /// Escapes the backslashes of the `pattern` of a `LIKE` without `ESCAPE`: they
