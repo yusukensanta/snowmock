@@ -28,8 +28,8 @@ from pathlib import Path
 from typing import Any
 
 import snowflake.connector
-from snowflake.connector.network import SnowflakeRestful
 from record import Interrupted, check_warehouse, connect, scalar
+from snowflake.connector.network import SnowflakeRestful
 
 # The strings of a PUT or GET answer that say how Snowflake works and nothing
 # about the account. An answer holds credentials and keys in more than one
