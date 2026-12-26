@@ -33,6 +33,7 @@ mod cast_names;
 mod chains;
 mod coerce;
 mod collecting;
+mod comparisons;
 mod concat;
 mod convert_timezone;
 mod correlated;
@@ -904,6 +905,7 @@ fn first_planners(time: &StatementTime, date_part: &ScalarUDF) -> Vec<Arc<dyn Ex
         Arc::new(format_funcs::Planner::new(time)),
         Arc::new(to_boolean::Planner),
         Arc::new(bool_funcs::Planner),
+        Arc::new(comparisons::Planner),
         Arc::new(to_number::Planner),
         Arc::new(date_trunc::Planner::new(&time.time_zone, time.week_start)),
         Arc::new(week::Planner),
@@ -1279,6 +1281,7 @@ async fn plan(
         .and_then(as_text::byte_lengths)
         .and_then(|p| {
             // Before the next step, which can add the engine's implied casts.
+            comparisons::check(&p)?;
             if mixed_bytes::has_bytes(&p)? {
                 mixed_bytes::check(&p)?;
                 as_text::no_characters_as_bytes(&p)?;

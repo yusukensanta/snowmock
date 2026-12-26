@@ -1,0 +1,638 @@
+-- Snowflake's answers; each block ran inside a procedure. ⏎ is a line feed.
+create or replace table rt (a int, b int)
+=> ok
+insert into rt values (1,10),(2,20),(3,30)
+=> [[3]] NUMBER(19,0)
+create or replace table rq (a int, b varchar)
+=> ok
+insert into rq values (2,'y')
+=> [[1]] NUMBER(19,0)
+
+
+begin execute immediate 'begin return 1; end'; return sqlrowcount; end
+=> [[null]] VARCHAR(134217728)
+
+begin return 1; end
+=> [[1]] NUMBER(1,0)
+begin return 1.50; end
+=> [[1.5]] NUMBER(2,1)
+begin return 'abc'; end
+=> [["abc"]] VARCHAR(134217728)
+begin return null; end
+=> [[null]] VARCHAR(134217728)
+begin return true; end
+=> [[true]] BOOLEAN
+begin return '2024-01-02'::date; end
+=> [["day 19724"]] DATE
+begin return array_construct(1,2); end
+=> [["[\n  1,\n  2\n]"]] ARRAY
+begin return 1::float; end
+=> [[1]] FLOAT
+begin return; end
+=> [[null]] VARCHAR(134217728)
+begin null; end
+=> [[null]] VARCHAR(134217728)
+begin end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 6 unexpected 'end'.
+begin ; end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 8 unexpected 'end'.
+snowmock: ERR 8 0A000 Actual statement count 2 did not match the desired statement count 1.
+begin select 1; end
+=> [[null]] VARCHAR(134217728)
+begin let x := 1; return x; end
+=> [[1]] NUMBER(1,0)
+begin let x := 1.55; x := 22.777; return x; end
+=> [[22.777]] FLOAT
+begin let x int := '7'; return x; end
+=> [[7]] NUMBER(38,0)
+begin let x number(5,2) := 1.236; return x; end
+=> [[1.24]] NUMBER(5,2)
+begin let x varchar(3) := 'abcdef'; return x; end
+=> ERR 100078 22000 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 26 : String 'abcdef' is too long and would be truncated
+begin let x varchar := 12; return x; end
+=> [["12"]] VARCHAR(134217728)
+begin let x; return x; end
+=> ERR 92229 P0000 SQL compilation error: error line 1 at position 6\n variable 'X' must have either a type or an initializer to infer a type from
+begin let x int; return x; end
+=> [[null]] NUMBER(38,0)
+declare x int; begin return x; end
+=> [[null]] NUMBER(38,0)
+declare x int default 5; begin return x; end
+=> [[5]] NUMBER(38,0)
+declare x int := 5; begin return x; end
+=> [[5]] NUMBER(38,0)
+declare x default 5; begin return x; end
+=> [[5]] NUMBER(1,0)
+declare x := 5; begin return x; end
+=> [[5]] NUMBER(1,0)
+declare x int default 5; y int default x + 1; begin return y; end
+=> [[6]] NUMBER(38,0)
+declare x int := 1; begin x := x + 1; x := :x + 1; return :x; end
+=> [[3]] NUMBER(38,0)
+declare x date := '2024-01-02'; begin x := x + 1; return x; end
+=> [["day 19725"]] DATE
+declare x boolean := 'true'; begin return x; end
+=> [[true]] BOOLEAN
+declare x variant := 1; begin return x; end
+=> [["1"]] VARIANT
+declare x variant := parse_json('{"a":[1,2]}'); begin return x:a[1]; end
+=> [["2"]] VARIANT
+declare x array := [1,2]; begin return x[1]; end
+=> [["2"]] VARIANT
+declare x object := {'a': 1}; begin return x; end
+=> [["{\n  \"a\": 1\n}"]] OBJECT
+declare x timestamp_ntz := '2024-01-02 03:04:05.678'; begin return x; end
+=> [[TimestampNtz(1704164645678000000)]] TIMESTAMP_NTZ(9)
+declare x float := 1; begin return x / 3; end
+=> [[0.3333333333333333]] FLOAT
+declare x int := 10; begin return x / 4; end
+=> [[2.5]] NUMBER(38,6)
+begin let x := 'a'; x := 5; return x; end
+=> [["5"]] VARCHAR(134217728)
+begin let x := 5; x := 'a'; return x; end
+=> ERR 100038 22018 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 23 : Numeric value 'a' is not recognized
+begin let x := null; x := 5; return x; end
+=> ERR 92228 P0000 SQL compilation error: error line 1 at position 6\n variable 'X' cannot have its type inferred from initializer
+begin let x := true; x := 0; return x; end
+=> [[false]] BOOLEAN
+begin let "x" := 1; let X := 2; return "x"; end
+=> [[1]] NUMBER(1,0)
+begin let x := 1; begin let x := 2; end; return x; end
+=> [[1]] NUMBER(1,0)
+begin let x := 1; begin x := 2; end; return x; end
+=> [[2]] NUMBER(38,0)
+begin begin let y := 2; end; return y; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 36\ninvalid identifier 'Y'
+begin y := 2; return 1; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 8\ninvalid identifier 'Y'
+begin return y; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 13\ninvalid identifier 'Y'
+begin select 1; return y; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 23\ninvalid identifier 'Y'
+
+begin if (1 = 1) then return 'y'; else return 'n'; end if; end
+=> [["y"]] VARCHAR(134217728)
+begin if 1 = 1 then return 'y'; end if; end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 9 unexpected '1'.\nsyntax error line 1 at position 15 unexpected 'then'.
+snowmock: ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 9 unexpected '1'.
+begin if (null) then return 'y'; else return 'n'; end if; end
+=> [["n"]] VARCHAR(134217728)
+begin if (1) then return 'y'; else return 'n'; end if; end
+=> [["y"]] VARCHAR(134217728)
+begin if ('true') then return 'y'; else return 'n'; end if; end
+=> [["y"]] VARCHAR(134217728)
+begin if ('abc') then return 'y'; else return 'n'; end if; end
+=> [["n"]] VARCHAR(134217728)
+begin let x := 3; if (x = 1) then return 'a'; elseif (x = 3) then return 'b'; else return 'c'; end if; end
+=> [["b"]] VARCHAR(134217728)
+begin let x := 3; if (x = 1) then return 'a'; else if (x = 3) then return 'b'; end if; end if; end
+=> [["b"]] VARCHAR(134217728)
+begin let x := 3; if (x = 1) then return 'a'; end if; return 'z'; end
+=> [["z"]] VARCHAR(134217728)
+begin let x := 3; case (x) when 1 then return 'a'; when 3 then return 'c'; else return 'z'; end; end
+=> [["c"]] VARCHAR(134217728)
+begin let x := 3; case when x = 1 then return 'a'; when x = 3 then return 'c'; else return 'z'; end case; end
+=> [["c"]] VARCHAR(134217728)
+begin let x := 4; case (x) when 1 then return 'a'; end; return 'none'; end
+=> [["none"]] VARCHAR(134217728)
+begin let x := 4; case x when 4 then return 'a'; end case; return 'none'; end
+=> [["a"]] VARCHAR(134217728)
+begin let x := case when 1=1 then 'q' else 'r' end; return x; end
+=> [["q"]] VARCHAR(134217728)
+begin if (exists (select 1 from rt where a = 1)) then return 'y'; else return 'n'; end if; end
+=> [["y"]] VARCHAR(134217728)
+begin let n := 1; if (exists (select 1 from rt where a = :n)) then return 'y'; else return 'n'; end if; end
+=> [["y"]] VARCHAR(134217728)
+begin let n := (select count(*) from rt); return n; end
+=> ERR 92228 P0000 SQL compilation error: error line 1 at position 6\n variable 'N' cannot have its type inferred from initializer
+begin let n := (select max(a) from rt where a > 100); return n; end
+=> ERR 92228 P0000 SQL compilation error: error line 1 at position 6\n variable 'N' cannot have its type inferred from initializer
+begin let n := (select a from rt); return n; end
+=> ERR 92228 P0000 SQL compilation error: error line 1 at position 6\n variable 'N' cannot have its type inferred from initializer
+begin let n := 1; let m := (select max(b) from rt where a = n); return m; end
+=> ERR 92228 P0000 SQL compilation error: error line 1 at position 18\n variable 'M' cannot have its type inferred from initializer
+begin let n := 1; let m := (select max(b) from rt where a = :n); return m; end
+=> ERR 92228 P0000 SQL compilation error: error line 1 at position 18\n variable 'M' cannot have its type inferred from initializer
+begin let n int; select max(a) into :n from rt; return n; end
+=> [[3]] NUMBER(38,0)
+begin let n int; select max(a) into n from rt; return n; end
+=> [[3]] NUMBER(38,0)
+begin let n int := 9; select a into :n from rt where a = 77; return n; end
+=> [[null]] VARCHAR(134217728)
+begin let n int := 9; select a into :n from rt; return n; end
+=> ERR 92219 22000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 22 : A SELECT INTO statement expects exactly 1 returned row, but got 3.
+begin let n int; let m int; select a, b into :n, :m from rt where a = 2; return n || ',' || m; end
+=> [["2,20"]] VARCHAR(134217728)
+begin let n int; let m int; select a into :n, :m from rt where a = 2; return n; end
+=> ERR 92216 P0000 SQL compilation error: error line 1 at position 28\n Number of SELECT values (1) does not match the number of INTO variables (2).
+begin let n int; select a, b into :n from rt where a = 2; return n; end
+=> ERR 92216 P0000 SQL compilation error: error line 1 at position 17\n Number of SELECT values (2) does not match the number of INTO variables (1).
+begin let n number(3,1); select 1.26 into :n; return n; end
+=> [[1.3]] NUMBER(3,1)
+begin let n int; select 'abc' into :n; return n; end
+=> ERR 100038 22018 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 17 : Numeric value 'abc' is not recognized
+begin select 5 into :nn; return nn; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 21\ninvalid identifier 'NN'
+begin let n := 1; select a, b from rt where a = :n; return sqlrowcount; end
+=> [[null]] VARCHAR(134217728)
+begin insert into rt values (50, 1), (51, 2); return sqlrowcount || ' ' || sqlfound || ' ' || sqlnotfound; end
+=> [["2 true false"]] VARCHAR(134217728)
+begin delete from rt where a > 1000; return sqlrowcount || ' ' || sqlfound || ' ' || sqlnotfound; end
+=> [["0 false true"]] VARCHAR(134217728)
+begin delete from rt where a >= 50; return sqlrowcount; end
+=> [[2]] NUMBER(38,0)
+begin return nvl(sqlrowcount::varchar, 'null') || nvl(sqlfound::varchar, 'null'); end
+=> [["nullnull"]] VARCHAR(134217728)
+begin update rt set b = b where a = 1; select 1; return nvl(sqlrowcount::varchar, 'null') || nvl(sqlfound::varchar, 'null')|| nvl(sqlnotfound::varchar, 'null'); end
+=> [["nullnullnull"]] VARCHAR(134217728)
+begin update rt set b = b where a = 1; create or replace table rz (a int); return nvl(sqlrowcount::varchar, 'null') || nvl(sqlfound::varchar, 'null')|| nvl(sqlnotfound::varchar, 'null'); end
+=> [["nullnullnull"]] VARCHAR(134217728)
+begin update rt set b = b where a = 1; let x := 5; return nvl(sqlrowcount::varchar, 'null'); end
+=> [["1"]] VARCHAR(134217728)
+begin merge into rt using (select 1 as k) s on rt.a = s.k when matched then update set b = b; return sqlrowcount; end
+=> [[1]] NUMBER(38,0)
+begin select a from rt where a < 3; return nvl(sqlrowcount::varchar, 'null') || nvl(sqlfound::varchar, 'null')|| nvl(sqlnotfound::varchar, 'null'); end
+=> [["nullnullnull"]] VARCHAR(134217728)
+begin select a from rt where a < 0; return nvl(sqlrowcount::varchar, 'null') || nvl(sqlfound::varchar, 'null')|| nvl(sqlnotfound::varchar, 'null'); end
+=> [["nullnullnull"]] VARCHAR(134217728)
+
+begin⏎  let x := 1;⏎  select nosuch from rt;⏎  return x;⏎end
+=> ERR 904 42000 Uncaught exception of type 'STATEMENT_ERROR' on line 3 at position 2 : SQL compilation error: error line 1 at position 7\ninvalid identifier 'NOSUCH'
+begin⏎  let x := 1/0;⏎  return x;⏎end
+=> ERR 100051 22012 Uncaught exception of type 'EXPRESSION_ERROR' on line 2 at position 11 : Division by zero
+begin⏎  return 1/0;⏎end
+=> ERR 100051 22012 Uncaught exception of type 'EXPRESSION_ERROR' on line 2 at position 9 : Division by zero
+begin⏎  if (1/0 = 1) then return 1; end if;⏎end
+=> ERR 100051 22012 Uncaught exception of type 'EXPRESSION_ERROR' on line 2 at position 6 : Division by zero
+begin⏎  let x int := 'abc';⏎end
+=> ERR 100038 22018 Uncaught exception of type 'EXPRESSION_ERROR' on line 2 at position 15 : Numeric value 'abc' is not recognized
+declare⏎  x int := 'abc';⏎begin⏎  return 1;⏎end
+=> ERR 100038 22018 Uncaught exception of type 'EXPRESSION_ERROR' on line 2 at position 11 : Numeric value 'abc' is not recognized
+begin⏎  let x := nosuch + 1;⏎end
+=> ERR 904 42000 SQL compilation error: error line 2 at position 11\ninvalid identifier 'NOSUCH'
+begin⏎  let x := 1;⏎  selec x;⏎end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 3 at position 8 unexpected 'x'.\nsyntax error line 4 at position 0 unexpected 'end'.
+snowmock: ERR 1003 42000 SQL compilation error:\nsyntax error: sql parser error: Expected: an SQL statement, found: selec at Line: 1, Column: 1
+begin⏎  let x := 1⏎  return x;⏎end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 3 at position 2 unexpected 'return'.\nsyntax error line 3 at position 9 unexpected 'x'.
+snowmock: ERR 1003 42000 SQL compilation error:\nsyntax error: sql parser error: Expected: ), found: return at Line: 2, Column: 3
+begin return 1 end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 15 unexpected 'end'.
+begin return 1; 
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 16 unexpected '<EOF>'.
+begin return 1; end; select 1
+=> ERR 8 0A000 Actual statement count 2 did not match the desired statement count 1.
+begin return 1; end;
+=> [[1]] NUMBER(1,0)
+begin select :nosuch; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 13\ninvalid identifier 'NOSUCH'
+begin let x := 1; let x := 2; end
+=> ERR 92210 P0000 SQL compilation error: error line 1 at position 18\n Variable with name 'X' declared twice.
+declare x int; x int; begin return 1; end
+=> ERR 92210 P0000 SQL compilation error: error line 1 at position 15\n Variable with name 'X' declared twice.
+declare x int; begin let x := 2; return x; end
+=> ERR 92210 P0000 SQL compilation error: error line 1 at position 21\n Variable with name 'X' declared twice.
+begin let x := 1; select 1; insert into nosuch values (1); return 5; end
+=> ERR 2003 42S02 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 28 : SQL compilation error:\nTable 'NOSUCH' does not exist or not authorized. Your primary role SNOWMOCK_CLAUDE_ROLE must have at least one privilege granted on TABLE NOSUCH.
+begin let x := foo(1); end
+=> ERR 2139 02000 SQL compilation error:\nUnknown function FOO.
+begin return (select a from rt); end
+=> ERR 90150 22000 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 13 : Single-row subquery returns more than one row.
+begin return 'a' + 1; end
+=> ERR 100038 22018 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 13 : Numeric value 'a' is not recognized
+begin let x int := 99999999999999999999999999999999999999999; return x; end
+=> ERR 1067 42601 SQL compilation error: Error line 1 at position 19\nInteger literal is out of representable range: 99999999999999999999999999999999999999999
+snowmock: ERR 1067 42601 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 19 : SQL compilation error: Error line 1 at position 8\nInteger literal is out of representable range: 99999999999999999999999999999999999999999
+begin let x := 1; execute immediate 'select ? + 1 as v' using (x); return 1; end
+=> [[1]] NUMBER(1,0)
+begin let x := 1; execute immediate 'selec'; return 1; end
+=> ERR 1003 42000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 18 : SQL compilation error:\nsyntax error line 1 at position 0 unexpected 'selec'.
+snowmock: ERR 1003 42000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 18 : SQL compilation error:\nsyntax error: sql parser error: Expected: an SQL statement, found: selec at Line: 1, Column: 1
+begin execute immediate ''; return 1; end
+=> ERR 92238 P0000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 6 : Executing NULL or empty statement is not permitted.
+begin execute immediate null; return 1; end
+=> ERR 92238 P0000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 6 : Executing NULL or empty statement is not permitted.
+begin execute immediate 'begin return 1/0; end'; return 1; end
+=> ERR 100051 22012 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 6 : Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 13 : Division by zero
+begin⏎ begin⏎   return 1/0;⏎ end;⏎end
+=> ERR 100051 22012 Uncaught exception of type 'EXPRESSION_ERROR' on line 3 at position 10 : Division by zero
+begin let x int := 5; let y varchar := 'q'; return x || y; end
+=> [["5q"]] VARCHAR(134217728)
+begin let t := 'rt'; select count(*) from identifier(:t); let n int; select count(*) into :n from identifier(:t); return n; end
+=> [[3]] NUMBER(38,0)
+begin let a := 2; let n int; select max(b) into :n from rt where a = :a; return n; end
+=> [[20]] NUMBER(38,0)
+begin let q := 2; let n int; select max(b) into :n from rt where a = q; return n; end
+=> ERR 904 42000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 29 : SQL compilation error: error line 1 at position 32\ninvalid identifier 'Q'
+
+begin let x := 1.55; return x; end
+=> [[1.55]] NUMBER(3,2)
+begin let x := 1.55; let y := x; return y; end
+=> [[1.55]] FLOAT
+begin let x := 2; let y := x + 1; return y; end
+=> [[3]] NUMBER(38,0)
+begin let x := 2; let y := x + 1; y := 1.6; return y; end
+=> [[2]] NUMBER(38,0)
+begin let x := 2 * 1.5; return x; end
+=> [[3]] NUMBER(3,1)
+begin let x := 'ab'; x := 'abcdef'; return x; end
+=> [["abcdef"]] VARCHAR(134217728)
+begin let x := '2024-01-02'::date; x := '2024-02-03'; return x; end
+=> [["day 19756"]] DATE
+begin let x := 1::number(10,2); x := 1.239; return x; end
+=> [[1.239]] FLOAT
+begin let x := '2024-01-02 03:04:05'::timestamp_ntz(0); x := '2024-01-02 03:04:05.678'; return x; end
+=> [[TimestampNtz(1704164645000000000)]] TIMESTAMP_NTZ(0)
+begin let x := array_construct(1); return x; end
+=> [["[\n  1\n]"]] ARRAY
+begin let x := object_construct('a', 1); return x; end
+=> [["{\n  \"a\": 1\n}"]] OBJECT
+begin let x := parse_json('1'); return x; end
+=> ERR 92228 P0000 SQL compilation error: error line 1 at position 6\n variable 'X' cannot have its type inferred from initializer
+begin let x := to_binary('ab'); return x; end
+=> [[Binary([171])]] BINARY(67108864)
+begin let x := '01:02:03'::time; return x; end
+=> [[Time(3723000000000)]] TIME(9)
+begin let x int := 5; x := null; return x; end
+=> [[null]] NUMBER(38,0)
+begin let x int := 5; let y int; x := y; return x; end
+=> [[null]] NUMBER(38,0)
+begin let x := 5; x := (select max(a) from rt); return x; end
+=> [[3]] NUMBER(38,0)
+begin let x int := (select max(a) from rt); return x; end
+=> [[3]] NUMBER(38,0)
+begin let x int := (select max(a) from rt where a = 99); return x; end
+=> [[null]] NUMBER(38,0)
+begin let x int; x := (select a from rt); return x; end
+=> ERR 90150 22000 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 22 : Single-row subquery returns more than one row.
+begin let x int := 2; let y int; y := (select max(b) from rt where a = x); return y; end
+=> ERR 904 42000 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 38 : SQL compilation error: error line 1 at position 48\ninvalid identifier 'X'
+begin let x int := 2; let y int; y := (select max(b) from rt where a = :x); return y; end
+=> [[20]] NUMBER(38,0)
+begin let a int := 2; let y int; y := (select max(b) from rt where a = :a); return y; end
+=> [[20]] NUMBER(38,0)
+begin let a int := 2; let y int; y := (select max(b) from rt where a = a); return y; end
+=> [[30]] NUMBER(38,0)
+begin let a int := 2; return (select max(b) from rt where a = :a) + a; end
+=> [[22]] NUMBER(38,0)
+begin let x int := 1; create or replace table rz as select :x as k, 'a' as l; let r varchar; select max(k) || max(l) into :r from rz; return r; end
+=> [["1a"]] VARCHAR(134217728)
+begin let x int := 1; insert into rz values (:x + 1, 'b'); update rz set l = 'c' where k = :x; let r varchar; select listagg(k || l, ',') within group (order by k) into :r from rz; return r; end
+=> [["1c,2b"]] VARCHAR(134217728)
+begin let x int := 1; create or replace view rv as select :x as k; return 1; end
+=> ERR 2210 0A000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 22 : SQL compilation error: error line 1 at position 36\nBind variables not allowed in view and UDF definitions.
+begin let x varchar := 'cmt'; create or replace table rz2 (a int) comment = :x; return 1; end
+=> [[1]] NUMBER(1,0)
+begin let x int := 7; create or replace table rz2 (a int default :x); return 1; end
+=> [[1]] NUMBER(1,0)
+snowmock: ERR SNOWMOCK-0001 0A000 a variable as the DEFAULT of a column in a block of Snowflake Scripting is not supported by snowmock yet
+begin let n int := 1; select * from rt limit :n; return 1; end
+=> [[1]] NUMBER(1,0)
+begin let n int := 1; let m int; select count(*) into :m from (select * from rt limit :n); return m; end
+=> [[1]] NUMBER(38,0)
+begin let x := $nosuch; return x; end
+=> ERR 2211 02000 SQL compilation error: error line 1 at position 15\nSession variable '$NOSUCH' does not exist
+
+begin insert into rt values (90, 1); let x := sqlrowcount; delete from rt where a = 90; return x; end
+=> [["1"]] VARCHAR(134217728)
+begin insert into rt values (90, 1); let x int := sqlrowcount; delete from rt where a = 90; return x + 1; end
+=> [[2]] NUMBER(38,0)
+begin delete from rt where a = 90; if (sqlfound) then return 'f'; elseif (sqlnotfound) then return 'nf'; end if; return 'none'; end
+=> [["nf"]] VARCHAR(134217728)
+begin begin insert into rt values (90, 1); end; let x int := sqlrowcount; delete from rt where a = 90; return x; end
+=> [[1]] NUMBER(38,0)
+begin begin delete from rt where a = 90; end; begin return sqlrowcount || 'x'; end; end
+=> [["0x"]] VARCHAR(134217728)
+begin let sqlrowcount := 5; return 1; end
+=> ERR 92210 P0000 SQL compilation error: error line 1 at position 6\n Variable with name 'SQLROWCOUNT' declared twice.
+begin execute immediate 'insert into rt values (90, 1)'; let x int := sqlrowcount; delete from rt where a = 90; return x; end
+=> [[1]] NUMBER(38,0)
+begin delete from rt where a = 90; begin transaction; commit; return nvl(sqlrowcount::varchar, 'null'); end
+=> [["null"]] VARCHAR(134217728)
+begin insert into rt values (90, 1); truncate table rt; return nvl(sqlrowcount::varchar, 'null'); end
+=> [["null"]] VARCHAR(134217728)
+begin insert into rt values (1,10),(2,20),(3,30); let n int; select count(*) into :n from rt; return nvl(sqlrowcount::varchar, 'null') || n; end
+=> [["null3"]] VARCHAR(134217728)
+begin begin transaction; insert into rt values (91, 1); return 1; end
+=> ERR 90232 25000 Stored procedure execution error: Scoped transaction started in stored procedure is incomplete and it was rolled back.
+begin select 1; begin; insert into rt values (91, 1); commit; let n int; select count(*) into :n from rt; delete from rt where a = 91; return n; end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 21 unexpected ';'.
+begin begin work; insert into rt values (92, 1); rollback; let n int; select count(*) into :n from rt; return n; end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 12 unexpected 'work'.
+snowmock: ERR 1003 42000 SQL compilation error:\nsyntax error: sql parser error: Expected: an SQL statement, found: work at Line: 1, Column: 1
+begin start transaction; rollback; return 1; end
+=> [[1]] NUMBER(1,0)
+begin commit; return 1; end
+=> [[1]] NUMBER(1,0)
+begin rollback; return 1; end
+=> [[1]] NUMBER(1,0)
+begin begin name foo; rollback; return 1; end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 12 unexpected 'name'.
+snowmock: ERR 1003 42000 SQL compilation error:\nsyntax error: sql parser error: Expected: an SQL statement, found: name at Line: 1, Column: 1
+begin⏎-- comment; with ' quotes⏎ /* a ; b */ return 1; -- end⏎end
+=> [[1]] NUMBER(1,0)
+begin return 'a;b'; end
+=> [["a;b"]] VARCHAR(134217728)
+begin select 'end;'; return $q$ab;c$q$; end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 30 unexpected '$ab'.\nsyntax error line 1 at position 38 unexpected ';'.
+snowmock: [["ab;c"]] VARCHAR(134217728)
+begin let x int := 1; return case when x = 1 then case x when 1 then 'in' end else 'o' end; end
+=> [["in"]] VARCHAR(134217728)
+begin select case when a = 1 then 'x' else 'y' end as c from rt; let r varchar; select case when max(a) = 3 then 'x' else 'y' end into :r from rt; return r; end
+=> [["x"]] VARCHAR(134217728)
+begin let begin_x := 1; return begin_x; end
+=> [[1]] NUMBER(1,0)
+begin let end_x := 1; let if_y := 2; return end_x + if_y; end
+=> [[3]] NUMBER(38,0)
+begin let return := 1; return return; end
+=> [[1]] NUMBER(1,0)
+begin let value int := 1; return value; end
+=> [[1]] NUMBER(38,0)
+begin let x int default 4; return x; end
+=> [[4]] NUMBER(38,0)
+begin let x int = 4; return x; end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 16 unexpected '='.
+begin x int := 4; return x; end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 8 unexpected 'int'.\nsyntax error line 1 at position 12 unexpected ':='.
+snowmock: ERR 1003 42000 SQL compilation error:\nsyntax error: sql parser error: Expected: an SQL statement, found: x at Line: 1, Column: 1
+begin declare x int; begin return 1; end; end
+=> [[1]] NUMBER(1,0)
+begin begin return 1; end; return 2; end
+=> [[1]] NUMBER(1,0)
+begin begin null; end; return 2; end
+=> [[2]] NUMBER(1,0)
+begin return 1; return 2; end
+=> [[1]] NUMBER(1,0)
+declare begin return 1; end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 8 unexpected 'begin'.
+declare x int := 1; y := x + 1; begin return y; end
+=> [[2]] NUMBER(38,0)
+declare y int := x; x int := 1; begin return y; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 17\ninvalid identifier 'X'
+declare x int; begin declare x int := 3; begin return x; end; end
+=> [[3]] NUMBER(38,0)
+begin; return 1; end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 7 unexpected 'return'.
+snowmock: ERR 8 0A000 Actual statement count 3 did not match the desired statement count 1.
+begin not atomic return 1; end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 6 unexpected 'not'.
+snowmock: ERR 1003 42000 SQL compilation error:\nsyntax error: sql parser error: Expected: an SQL statement, found: not at Line: 1, Column: 1
+begin let x number(3,1) := 5; return x; end
+=> [[5]] NUMBER(3,1)
+begin let x number(3,1); x := 1.26; return x; end
+=> [[1.3]] NUMBER(3,1)
+begin let x number(3,1); x := 1234; return x; end
+=> ERR 100046 22003 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 30 : Number out of representable range: type FIXED[SB2](3,1){not null}, value 1234
+begin if (1 = 2) then return nosuch; end if; return 1; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 29\ninvalid identifier 'NOSUCH'
+begin if (1 = 2) then select nosuch; end if; return 1; end
+=> [[1]] NUMBER(1,0)
+begin if (1 = 2) then selec nosuch; end if; return 1; end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 28 unexpected 'nosuch'.\nsyntax error line 1 at position 44 unexpected 'return'.
+snowmock: ERR 1003 42000 SQL compilation error:\nsyntax error: sql parser error: Expected: an SQL statement, found: selec at Line: 1, Column: 1
+begin if (1 = 2) then select :nosuch; end if; return 1; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 29\ninvalid identifier 'NOSUCH'
+begin if (1 = 1) then let x := 1; end if; return x; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 49\ninvalid identifier 'X'
+begin return x; let x := 1; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 13\ninvalid identifier 'X'
+begin let x := x; return x; end
+=> ERR 92228 P0000 SQL compilation error: error line 1 at position 6\n variable 'X' cannot have its type inferred from initializer
+begin let x := 1; return X::varchar || ':x' || :x; end
+=> [["1:x1"]] VARCHAR(134217728)
+begin return ?; end
+=> ERR 92240 P0000 SQL compilation error: error line 1 at position 13\n Unexpected unnamed bind in SQL stored procedure.
+
+begin insert into rq values (1,'x'); return sqlrowcount + 1; end
+=> [[2]] NUMBER(19,5)
+snowmock: [[2]] NUMBER(19,0)
+begin insert into rq values (1,'x'); return sqlrowcount = 1; end
+=> [[true]] BOOLEAN
+begin insert into rq values (1,'x'); let n int; select :sqlrowcount into :n; return n; end
+=> [[1]] NUMBER(38,0)
+begin insert into rq values (1,'x'),(2,'z'); let x number(5,1) := sqlrowcount / 4; return x; end
+=> [[0.5]] NUMBER(5,1)
+begin create or replace temporary stage s1; copy into @s1 from (select 1 as a, 'q' as b from table(generator(rowcount => 3))); return nvl(sqlrowcount::varchar, 'null'); end
+=> [["0"]] VARCHAR(134217728)
+begin copy into rq from @s1; return nvl(sqlrowcount::varchar, 'null') || nvl(sqlfound::varchar, 'null'); end
+=> [["3true"]] VARCHAR(134217728)
+begin create or replace table rq2 as select * from rq; return nvl(sqlrowcount::varchar, 'null'); end
+=> [["null"]] VARCHAR(134217728)
+begin insert overwrite into rq select 1, 'x'; return nvl(sqlrowcount::varchar, 'null'); end
+=> [["11"]] VARCHAR(134217728)
+snowmock: ERR SNOWMOCK-0001 0A000 SQLROWCOUNT, SQLFOUND and SQLNOTFOUND after this statement is not supported by snowmock yet
+insert into rq values (1, 'x'), (1, 'x')
+=> [[2]] NUMBER(19,0)
+begin merge into rq using (select 1 as k union all select 77) s on rq.a = s.k when matched then update set b = 'm' when not matched then insert values (77, 'n'); return nvl(sqlrowcount::varchar, 'null'); end
+=> [["4"]] VARCHAR(134217728)
+begin update rq set b = 'k' where a > 1000; return nvl(sqlrowcount::varchar, 'null') || nvl(sqlfound::varchar, 'null'); end
+=> [["0false"]] VARCHAR(134217728)
+begin begin transaction; insert into rq values (500, 'a'); execute immediate 'begin insert into rq values (501, ''b''); commit; end'; return 1; end
+=> ERR 90232 25000 Stored procedure execution error: Scoped transaction started in stored procedure is incomplete and it was rolled back.
+begin let n int; select count(*) into :n from rq where a >= 500; return n; end
+=> [[0]] NUMBER(38,0)
+begin begin transaction; insert into rq values (500, 'a'); execute immediate 'begin insert into rq values (501, ''b''); end'; rollback; let n int; select count(*) into :n from rq where a >= 500; return n; end
+=> [[0]] NUMBER(38,0)
+begin begin transaction; insert into rq values (500, 'a'); execute immediate 'begin insert into rq values (501, ''b''); rollback; end'; return 1; end
+=> ERR 90232 25000 Stored procedure execution error: Scoped transaction started in stored procedure is incomplete and it was rolled back.
+begin begin transaction; insert into rq values (500, 'a'); execute immediate 'begin begin transaction; insert into rq values (501, ''b''); commit; end'; rollback; let n int; select count(*) into :n from rq where a >= 500; return n; end
+=> [[1]] NUMBER(38,0)
+snowmock: ERR SNOWMOCK-0001 0A000 a transaction in a block that runs in another transaction is not supported by snowmock yet
+begin delete from rq where a >= 500; begin transaction; insert into rq values (500, 'a'); select nosuch; end
+=> ERR 90232 25000 Stored procedure execution error: Scoped transaction started in stored procedure is incomplete and it was rolled back.
+begin begin transaction; begin transaction; insert into rq values (500, 'a'); commit; return 1; end
+=> [[1]] NUMBER(1,0)
+begin begin transaction; insert into rq values (502, 'a'); begin commit; end; let n int; select count(*) into :n from rq where a = 502; return n; end
+=> [[1]] NUMBER(38,0)
+begin begin transaction; insert into rq values (503, 'a'); create or replace table rq3 (a int); let n int; select count(*) into :n from rq where a = 503; return n; end
+=> [[1]] NUMBER(38,0)
+
+begin let x int := true; return x; end
+=> [[1]] NUMBER(38,0)
+begin let x int := '2024-01-02'::date; return x; end
+=> ERR 1007 22023 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 19 : SQL compilation error:\ninvalid type [CAST(TO_DATE('2024-01-02') AS NUMBER(38,0))] for parameter 'TO_NUMBER'
+snowmock: ERR 1007 22023 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 19 : SQL compilation error:\ninvalid type [CAST(DATE AS NUMBER(38,0))]
+begin let x date := 5; return x; end
+=> ERR 1007 22023 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 20 : SQL compilation error:\ninvalid type [CAST(5 AS DATE)] for parameter 'TO_DATE'
+snowmock: ERR 1007 22023 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 20 : SQL compilation error:\ninvalid type [CAST(NUMBER(1,0) AS DATE)]
+begin let x boolean := 5; return x; end
+=> [[true]] BOOLEAN
+begin let x boolean := 'abc'; return x; end
+=> ERR 100037 22018 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 23 : Boolean value 'abc' is not recognized
+begin let x int := parse_json('"7"'); return x; end
+=> [[7]] NUMBER(38,0)
+begin let x varchar := parse_json('"7"'); return x; end
+=> [["7"]] VARCHAR(134217728)
+begin let x varchar := true; return x; end
+=> [["true"]] VARCHAR(134217728)
+begin let x varchar := 1.50; return x; end
+=> [["1.5"]] VARCHAR(134217728)
+begin let x varchar := '2024-01-02'::date; return x; end
+=> [["2024-01-02"]] VARCHAR(134217728)
+begin let x varchar := 1.5::float; return x; end
+=> [["1.5"]] VARCHAR(134217728)
+begin let x variant := 'abc'; return x; end
+=> [["\"abc\""]] VARIANT
+begin let x variant := '{"a":1}'; return x; end
+=> [["\"{\\\"a\\\":1}\""]] VARIANT
+begin let x variant := '2024-01-02'::date; let r varchar; select typeof(:x) into :r; return r; end
+=> [["VARCHAR"]] VARCHAR(134217728)
+begin let x array := 'abc'; return x; end
+=> [["[\n  \"abc\"\n]"]] ARRAY
+begin let x array := parse_json('[1]'); return x; end
+=> [["[\n  1\n]"]] ARRAY
+begin let x object := parse_json('{"a":1}'); return x; end
+=> [["{\n  \"a\": 1\n}"]] OBJECT
+begin let x variant := parse_json('null'); return x is null; end
+=> [[false]] BOOLEAN
+begin let x binary(1) := to_binary('abcd'); return x; end
+=> ERR 100145 22000 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 25 : Binary value 'ABCD' is too long and would be truncated
+begin let x time(0) := '01:02:03.999'; return x; end
+=> [[Time(3723000000000)]] TIME(0)
+begin let x float := 'abc'; return x; end
+=> ERR 100038 22018 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 21 : Numeric value 'abc' is not recognized
+begin if (current_date()) then return 1; end if; return 2; end
+=> [[2]] NUMBER(1,0)
+begin if (0.5) then return 1; end if; return 2; end
+=> [[2]] NUMBER(1,0)
+begin if ('yes') then return 1; end if; return 2; end
+=> [[2]] NUMBER(1,0)
+begin if ('1') then return 1; end if; return 2; end
+=> [[1]] NUMBER(1,0)
+begin if ('0') then return 1; end if; return 2; end
+=> [[2]] NUMBER(1,0)
+begin if ('2') then return 1; end if; return 2; end
+=> [[2]] NUMBER(1,0)
+begin if (parse_json('true')) then return 1; end if; return 2; end
+=> [[1]] NUMBER(1,0)
+begin let x := 1; case (x) when '1' then return 'eq'; end; return 'ne'; end
+=> [["eq"]] VARCHAR(134217728)
+begin let x int; case (x) when null then return 'eq'; else return 'ne'; end; end
+=> [["ne"]] VARCHAR(134217728)
+begin let x := 1; case (x) when 1/0 then return 'eq'; else return 'ne'; end; end
+=> ERR 100051 22012 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 32 : Division by zero
+begin let x int := 1; create or replace temporary table u6 as select :x, :x + 1; return 1; end
+=> ERR 2022 42601 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 22 : SQL compilation error:\nMissing column specification
+begin let x int := 2; let r varchar; select listagg(a, ',') within group (order by a) into :r from rt where a in (1, :x); return r; end
+=> [["1,2"]] VARCHAR(134217728)
+begin let x varchar := 'it''s \\ ok'; let r varchar; select :x || '!' into :r; return r; end
+=> [["it's \\ ok!"]] VARCHAR(134217728)
+begin let v variant := {'a': {'b': 3}}; let r varchar; select :v:a.b || '' into :r; return r; end
+=> [["3"]] VARCHAR(134217728)
+begin let v variant := {'a': {'b': 3}}; return v:a.b + 1; end
+=> [[4]] FLOAT
+begin let a int := 5; let r int; select max(rt.a) + :a into :r from rt; return r; end
+=> [[8]] NUMBER(38,0)
+begin let q varchar := 'execute immediate ''return 1'''; execute immediate :q; end
+=> ERR 1003 42000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 57 : SQL compilation error:\nsyntax error line 1 at position 0 unexpected 'return'.
+snowmock: ERR SNOWMOCK-0001 0A000 statement 'RETURN 1 …' is not supported by snowmock yet
+begin execute immediate 'select 1 as v' || ' from nosuch'; end
+=> ERR 2003 42S02 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 6 : SQL compilation error:\nObject 'NOSUCH' does not exist or not authorized. Your primary role SNOWMOCK_CLAUDE_ROLE must have at least one privilege granted on TABLE NOSUCH.
+begin insert into rq(a) select :nosuch; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 31\ninvalid identifier 'NOSUCH'
+
+begin if (2) then return 1; end if; return 2; end
+=> [[2]] NUMBER(1,0)
+begin if (-1) then return 1; end if; return 2; end
+=> [[2]] NUMBER(1,0)
+begin if (1.0) then return 1; end if; return 2; end
+=> [[1]] NUMBER(1,0)
+begin if (1::float) then return 1; end if; return 2; end
+=> [[1]] NUMBER(1,0)
+begin if ('TRUE') then return 1; end if; return 2; end
+=> [[1]] NUMBER(1,0)
+begin if ('t') then return 1; end if; return 2; end
+=> [[2]] NUMBER(1,0)
+begin if ('on') then return 1; end if; return 2; end
+=> [[2]] NUMBER(1,0)
+begin if (' true') then return 1; end if; return 2; end
+=> [[2]] NUMBER(1,0)
+begin if (parse_json('1')) then return 1; end if; return 2; end
+=> [[1]] NUMBER(1,0)
+begin if (parse_json('"true"')) then return 1; end if; return 2; end
+=> [[2]] NUMBER(1,0)
+begin let x := 2; if (x) then return 1; end if; return 2; end
+=> [[2]] NUMBER(1,0)
+begin let x int := 1; if (x) then return 1; end if; return 2; end
+=> [[1]] NUMBER(1,0)
+begin let x varchar := '1'; if (x) then return 1; end if; return 2; end
+=> [[1]] NUMBER(1,0)
+begin let x float := 1; if (x) then return 1; end if; return 2; end
+=> [[1]] NUMBER(1,0)
+begin case when 1 then return 1; else return 2; end; end
+=> [[1]] NUMBER(1,0)
+begin case when 2 then return 1; else return 2; end; end
+=> [[2]] NUMBER(1,0)
+begin case when 'x' then return 1; else return 2; end; end
+=> [[2]] NUMBER(1,0)
+begin if (sqlrowcount) then return 1; end if; return 2; end
+=> [[2]] NUMBER(1,0)
+begin insert into rq values (1, 'x'); if (sqlrowcount) then return 1; end if; return 2; end
+=> [[1]] NUMBER(1,0)
+
+begin let r int := 1; return:r; end
+=> [[1]] NUMBER(38,0)
+begin let r int := 1; let o varchar; select case when 1=:r then:r else:r end into:o; return o; end
+=> [["1"]] VARCHAR(134217728)
+begin let l int := 2; let m int; select count(*) into :m from (select * from rt limit:l); return m; end
+=> [[2]] NUMBER(38,0)
+begin case ((select seq4() from table(generator(rowcount => 1)))) when 0 then return 'zero'; end; end
+=> [["zero"]] VARCHAR(134217728)
+begin let n int; let m int; select count(*) into :m from (select * from rt limit :n); return m; end
+=> [[3]] NUMBER(38,0)
+begin let n varchar := '2'; let m int; select count(*) into :m from (select * from rt limit :n); return m; end
+=> ERR 2010 2201W Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 39 : SQL compilation error:\nInvalid row count ':n' in limit clause
+begin return current_user is not null; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 13\ninvalid identifier 'CURRENT_USER'
+begin return current_role is not null; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 13\ninvalid identifier 'CURRENT_ROLE'
+begin let a varchar := 'zz'; let r varchar; select max($1:a::varchar) into :r from (select parse_json('{"a": "path"}')); return r; end
+=> [["path"]] VARCHAR(134217728)
+begin let r varchar; select max($1:a::varchar) into :r from (select parse_json('{"a": "path"}')); return r; end
+=> [["path"]] VARCHAR(134217728)
+begin let r varchar; select max(t.$1:a::varchar) into :r from (select parse_json('{"a": "path"}')) t; return r; end
+=> [["path"]] VARCHAR(134217728)
+begin let n int := 3; case (n) when 1 then return 1; when '3' then return 'three'; end; end
+=> [["three"]] VARCHAR(134217728)
+begin let c int := 0; case (uniform(1, 1000000, random())) when 1 then return 'x'; when null then return 'n'; else return 'e'; end; end
+=> [["e"]] VARCHAR(134217728)
