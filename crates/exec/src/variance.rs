@@ -14,7 +14,7 @@ use arrow::array::{Array, ArrayRef, AsArray};
 use arrow::datatypes::{
     DataType, Decimal128Type, Decimal256Type, Field, FieldRef, Int64Type, i256,
 };
-use datafusion::common::{ScalarValue, internal_err, not_impl_err};
+use datafusion::common::{ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::functions_aggregate::variance::{var_pop_udaf, var_samp_udaf};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
@@ -22,6 +22,8 @@ use datafusion::logical_expr::{
     Accumulator, AggregateUDF, AggregateUDFImpl, GroupsAccumulator, Signature, Volatility,
 };
 use snowmock_core::SfError;
+
+use crate::percentile;
 
 const PRECISION: u8 = 38;
 
@@ -86,7 +88,9 @@ impl AggregateUDFImpl for Variance {
         Ok(vec![match ty {
             DataType::Decimal128(..) => ty.clone(),
             ty if ty.is_integer() => DataType::Decimal128(PRECISION, 0),
-            _ => DataType::Float64,
+            ty if ty.is_floating() || ty.is_string() || *ty == DataType::Null => DataType::Float64,
+            // Snowflake refuses a boolean.
+            ty => return datafusion::common::plan_err!("a variance of {ty}"),
         }])
     }
 
@@ -100,12 +104,14 @@ impl AggregateUDFImpl for Variance {
     }
 
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        let Some(&DataType::Decimal128(_, scale)) = args.expr_fields.first().map(|f| f.data_type())
+        let Some(&DataType::Decimal128(precision, scale)) =
+            args.expr_fields.first().map(|f| f.data_type())
         else {
             return self.engine.accumulator(args);
         };
         Ok(Box::new(Exact {
             sample: self.sample,
+            precision,
             scale,
             count: 0,
             sum: i256::ZERO,
@@ -125,8 +131,12 @@ impl AggregateUDFImpl for Variance {
 
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
         let ty = args.input_fields.first().map(|f| f.data_type());
-        if !matches!(ty, Some(DataType::Decimal128(..))) {
+        let Some(ty @ DataType::Decimal128(..)) = ty else {
             return self.engine.state_fields(args);
+        };
+        // The values themselves: the sums of two parts can share some.
+        if args.is_distinct {
+            return Ok(vec![percentile::state_field(args.name, ty)]);
         }
         let whole = DataType::Decimal256(76, 0);
         Ok([
@@ -157,6 +167,7 @@ impl AggregateUDFImpl for Variance {
 #[derive(Debug)]
 struct Exact {
     sample: bool,
+    precision: u8,
     scale: i8,
     count: i64,
     sum: i256,
@@ -278,8 +289,15 @@ impl Accumulator for Exact {
     }
 
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        if self.seen.is_some() {
-            return not_impl_err!("a partial variance of distinct numbers");
+        if let Some(seen) = &self.seen {
+            let (precision, scale) = (self.precision, self.scale);
+            let values: Vec<_> = seen
+                .keys()
+                .map(|v| ScalarValue::Decimal128(Some(*v), precision, scale))
+                .collect();
+            let ty = DataType::Decimal128(precision, scale);
+            let list = ScalarValue::new_list_nullable(&values, &ty);
+            return Ok(vec![ScalarValue::List(list)]);
         }
         Ok(vec![
             ScalarValue::from(self.count),
@@ -289,6 +307,15 @@ impl Accumulator for Exact {
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        if self.seen.is_some() {
+            let Some(lists) = states.first() else {
+                return internal_err!("a variance of distinct numbers has one state");
+            };
+            for list in lists.as_list::<i32>().iter().flatten() {
+                self.update_batch(&[list])?;
+            }
+            return Ok(());
+        }
         let [counts, sums, squares] = states else {
             return internal_err!("a variance has three states");
         };

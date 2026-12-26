@@ -71,7 +71,8 @@ impl AggregateUDFImpl for PercentileCont {
             DataType::Decimal128(..) => value.clone(),
             ty if ty.is_integer() => DataType::Decimal128(38, 0),
             ty if ty.is_string() => DataType::Utf8,
-            _ => DataType::Float64,
+            ty if ty.is_floating() || *ty == DataType::Null => DataType::Float64,
+            ty => return datafusion::common::plan_err!("PERCENTILE_CONT of {ty}"),
         };
         Ok(vec![value, DataType::Float64])
     }

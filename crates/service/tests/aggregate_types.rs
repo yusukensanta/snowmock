@@ -203,3 +203,34 @@ fn variances() {
         ),
     ]);
 }
+
+/// Over groups the parts of an aggregate are put together, also of distinct values.
+#[test]
+fn a_distinct_variance_over_groups() {
+    check(&[
+        (
+            "select var_pop(distinct x), count(*) from values (1, 1), (1, 4), (2, 7) as v (k, x) \
+             group by k order by k",
+            "2.250000 NUMBER(38,6), 2 NUMBER(38,0); 0.000000 NUMBER(38,6), 1 NUMBER(38,0)",
+        ),
+        (
+            "select var_pop(distinct x), count(distinct y) from values (1, 1), (1, 2), (3, 3) \
+             as v (x, y)",
+            "1.000000 NUMBER(38,6), 3 NUMBER(38,0)",
+        ),
+        (
+            "select var_pop(x) from values (0), (30000000000000000) as v (x)",
+            "ERR 100046 Number out of representable range",
+        ),
+    ]);
+    let (svc, token) = session();
+    for call in [
+        "var_pop(true)",
+        "percentile_cont(0.5) within group (order by true)",
+    ] {
+        assert!(
+            svc.execute(&token, &format!("select {call}")).is_err(),
+            "{call}"
+        );
+    }
+}
