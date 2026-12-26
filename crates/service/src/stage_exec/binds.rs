@@ -43,6 +43,7 @@ impl Service {
             engine: &self.engine,
             binds: &BTreeMap::new(),
             context: &mut session.context,
+            texts: snowmock_exec::Texts::Session,
             session_parameters: &session.parameters,
             variables: &session.variables,
             now: self.clock.now(),

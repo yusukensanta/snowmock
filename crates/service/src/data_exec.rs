@@ -430,7 +430,7 @@ impl CatalogExec<'_> {
             time_zone: crate::time_zone(self.session_parameters),
             week_start: crate::week_start(self.session_parameters),
             week_of_year_policy: crate::week_of_year_policy(self.session_parameters),
-            formats: crate::formats(self.session_parameters),
+            formats: crate::formats(self.session_parameters).for_texts(self.texts),
         }
     }
 
@@ -821,6 +821,12 @@ impl CatalogExec<'_> {
         (sql, typed): (&str, Option<&str>),
         tables: Vec<TableInput>,
     ) -> SfResult<Inserted> {
+        // A field of a staged CSV file is read as bytes as a COPY does it
+        // (recorded 2026-12-26).
+        let mut time = self.statement_time();
+        if let Some(texts) = crate::stage_exec::texts_of(&tables) {
+            time.formats = time.formats.for_texts(texts);
+        }
         let insert = |sql: &str, positions: Vec<usize>, tables: Vec<TableInput>| {
             let planning = self.planning(stack_for(sql, &tables));
             self.engine.insert_as(
@@ -828,7 +834,7 @@ impl CatalogExec<'_> {
                 positions,
                 sql,
                 tables,
-                self.statement_time(),
+                time.clone(),
                 planning,
             )
         };
