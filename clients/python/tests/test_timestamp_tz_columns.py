@@ -3,6 +3,7 @@
 import datetime as dt
 
 import pytest
+from snowflake.connector import __version__
 
 INDIA = dt.datetime(2024, 5, 6, 7, 8, 9, 123456, tzinfo=dt.timezone(dt.timedelta(hours=5, minutes=30)))
 OLD = dt.datetime(1969, 5, 6, 7, 8, 9, 999999, tzinfo=dt.timezone(dt.timedelta(hours=-3, minutes=-30)))
@@ -40,3 +41,27 @@ def test_an_aware_datetime_finds_its_instant(cur):
     found = "select id from f where tz = %s"
     assert cur.execute(found, (INDIA.astimezone(dt.timezone.utc),)).fetchall() == [(1,)]
     assert cur.execute(found, (INDIA + dt.timedelta(microseconds=1),)).fetchall() == []
+
+
+@pytest.mark.skipif(not __version__.startswith("4."), reason="5.x sends no offset")
+def test_bound_datetimes_keep_their_offsets(connect, cur):
+    with connect(paramstyle="qmark", database="py_tz_columns", schema="public") as conn:
+        bound = conn.cursor()
+        bound.execute("create or replace table b (id int, tz timestamp_tz)")
+        bound.execute("insert into b values (?, ?)", (1, ("TIMESTAMP_TZ", INDIA)))
+        rows = [(2, ("TIMESTAMP_TZ", OLD)), (3, ("TIMESTAMP_TZ", INDIA))]
+        bound.executemany("insert into b values (?, ?)", rows)
+        got = bound.execute("select tz from b order by id").fetchall()
+        assert got == [(INDIA,), (OLD,), (INDIA,)]
+        assert [row[0].utcoffset() for row in got[:2]] == [INDIA.utcoffset(), OLD.utcoffset()]
+
+
+def test_a_bound_datetime_alone_is_a_wall_clock(connect, cur):
+    with connect(paramstyle="qmark", database="py_tz_columns", schema="public") as conn:
+        bound = conn.cursor()
+        # The connector sends the time in UTC as a TIMESTAMP_NTZ, whatever the offset.
+        sent = INDIA.astimezone(dt.timezone.utc).replace(tzinfo=None)
+        assert bound.execute("select ?", (INDIA,)).fetchone() == (sent,)
+        bound.execute("create or replace table n (id int, at timestamp_ntz)")
+        bound.executemany("insert into n values (?, ?)", [(1, sent), (2, None)])
+        assert bound.execute("select at from n order by id").fetchall() == [(sent,), (None,)]
