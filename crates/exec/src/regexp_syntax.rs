@@ -6,6 +6,8 @@
 //! - `\w`, `\d` and the other classes hold ASCII characters only.
 //! - There are no groups that start with `(?`, so no flags and no look-ahead, and
 //!   no references to a group.
+//! - A repetition of a repetition is one of its result: `a*?` is `(a*)?`, which is
+//!   as greedy as `a*`. For the crate it is a lazy one.
 //! - Its reasons for a pattern that isn't valid have other words.
 //!
 //! Snowflake writes these reasons like the RE2 library, whose other rules for
@@ -26,30 +28,39 @@ pub(crate) fn translate(pattern: &str) -> Result<(String, usize), String> {
         out: String::with_capacity(pattern.len() + 8),
     };
     let mut groups = 0_usize;
-    let mut open = 0_usize;
-    // Whether there is something before this place that can be repeated.
-    let mut repeatable = false;
+    // Where the groups that are open start in the result.
+    let mut open = Vec::new();
+    // What is before this place, and where that starts in the result.
+    let mut last = Last::Nothing;
+    let mut atom = 0;
     while let Some(c) = reader.next() {
         let start = reader.at - c.len_utf8();
+        let written = reader.out.len();
         match c {
-            '\\' => reader.escape(false)?,
-            '[' => reader.class(start)?,
-            '(' => {
-                groups += 1;
-                open += 1;
-                reader.out.push(c);
-            }
-            ')' => {
-                open = open
-                    .checked_sub(1)
-                    .ok_or_else(|| format!("unexpected ): {pattern}"))?;
-                reader.out.push(c);
-            }
-            '*' | '+' | '?' if !repeatable => {
+            '*' | '+' | '?' if last == Last::Nothing => {
                 return Err(format!("no argument for repetition operator: {c}"));
             }
+            '*' | '+' | '?' => {
+                last = Last::Repeated(match last {
+                    // Of two that differ the result is any number.
+                    Last::Repeated(before) => {
+                        reader.out.pop();
+                        if before == c { c } else { '*' }
+                    }
+                    Last::Counted if c == '?' => {
+                        reader.out.insert_str(atom, "(?:");
+                        reader.out.push(')');
+                        c
+                    }
+                    _ => c,
+                });
+                if let Last::Repeated(c) = last {
+                    reader.out.push(c);
+                }
+                continue;
+            }
             '{' => match count(&pattern[start..]) {
-                Some(count) if !repeatable => {
+                Some(count) if last == Last::Nothing => {
                     return Err(format!("no argument for repetition operator: {count}"));
                 }
                 Some(count) if !is_size(count) => {
@@ -58,21 +69,54 @@ pub(crate) fn translate(pattern: &str) -> Result<(String, usize), String> {
                 Some(count) => {
                     reader.out.push_str(count);
                     reader.at = start + count.len();
+                    last = Last::Counted;
+                    continue;
                 }
                 None => reader.out.push_str(r"\{"),
             },
+            '\\' => reader.escape(false)?,
+            '[' => reader.class(start)?,
+            '(' => {
+                groups += 1;
+                open.push(written);
+                reader.out.push(c);
+            }
+            ')' => {
+                let group = open.pop();
+                atom = group.ok_or_else(|| format!("unexpected ): {pattern}"))?;
+                reader.out.push(c);
+            }
             ']' | '}' => {
                 reader.out.push('\\');
                 reader.out.push(c);
             }
             _ => reader.out.push(c),
         }
-        repeatable = !matches!(c, '(' | '|');
+        if c != ')' {
+            atom = written;
+        }
+        last = if matches!(c, '(' | '|') {
+            Last::Nothing
+        } else {
+            Last::Atom
+        };
     }
-    if open > 0 {
+    if !open.is_empty() {
         return Err(format!("missing ): {pattern}"));
     }
     Ok((reader.out, groups))
+}
+
+/// What a repetition operator would repeat.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Last {
+    /// The start of the pattern, of a group or of a side of `|`.
+    Nothing,
+    Atom,
+    /// Something with this operator.
+    Repeated(char),
+    /// Something with a count.
+    Counted,
 }
 
 /// The count such as `{2}`, `{2,}` or `{2,3}` at the start of `text`.
@@ -138,7 +182,7 @@ impl Reader<'_> {
                     self.at += end;
                 }
             }
-            c if c.is_ascii_punctuation() => self.literal(c),
+            c if c.is_ascii() && !c.is_ascii_alphanumeric() => self.literal(c),
             c => return Err(format!("invalid escape sequence: \\{c}")),
         }
         Ok(())
@@ -303,6 +347,9 @@ mod tests {
             ("[[:]", ":"),
             ("[[:]", "["),
             ("a#b c", "a#b c"),
+            (r"a\ b", "a b"),
+            (r"a[\ ]b", "a b"),
+            ("a\\\nb", "a\nb"),
             (r"\x41\x{e9}", "Aé"),
             (r"[\x41-\x43]", "B"),
         ] {
@@ -315,6 +362,30 @@ mod tests {
             ("^*a", "a"),
         ] {
             assert_eq!(matches(pattern, [text]), [true], "{pattern}");
+        }
+    }
+
+    #[test]
+    fn a_repetition_is_never_lazy() {
+        for (pattern, written) in [
+            ("a*?", "a*"),
+            ("a+?", "a*"),
+            ("a??", "a?"),
+            ("a???", "a?"),
+            ("a+??", "a*"),
+            ("a**", "a*"),
+            ("a*+b", "a*b"),
+            ("a{2}?", "(?:a{2})?"),
+            ("ba{1,2}{3}??", "b(?:a{1,2}{3})?"),
+            ("x(a|b){2}?", "x(?:(a|b){2})?"),
+            ("a{2}*", "a{2}*"),
+            ("a*{2}", "a*{2}"),
+            ("[a]*?", "[a]*"),
+            (r"\.*?", r"\.*"),
+            ("a{,2}?", r"a\{,2\}?"),
+            (r"a\??", r"a\??"),
+        ] {
+            assert_eq!(translate(pattern).unwrap().0, written, "{pattern}");
         }
     }
 

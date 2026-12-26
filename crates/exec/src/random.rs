@@ -1,4 +1,4 @@
-//! `RANDOM`: a signed 64-bit integer, where the engine's is a fraction of 1.
+//! `RANDOM`: a signed 64-bit integer as a `NUMBER(19,0)`, where the engine's is a fraction of 1.
 //!
 //! With a seed the values are the same each time the statement runs, and two
 //! calls with one seed agree on every row, unless one is in a branch that not every
@@ -12,7 +12,7 @@ use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use arrow::array::Int64Array;
+use arrow::array::Decimal128Array;
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue};
@@ -29,7 +29,11 @@ use crate::ltz::map_named;
 use crate::value_windows::{not_constant, written};
 
 const NAME: &str = "random";
-const SEEDED: &str = "snowmock_seeded_random";
+/// What the names of the calls with a seed start with. Each has a number of its own: the
+/// engine takes two columns of one name for one.
+const SEEDED: &str = "snowmock_seeded_random_";
+
+const TYPE: DataType = DataType::Decimal128(19, 0);
 
 pub(crate) fn function() -> ScalarUDF {
     ScalarUDF::from(Random::new(None))
@@ -37,6 +41,7 @@ pub(crate) fn function() -> ScalarUDF {
 
 #[derive(Debug)]
 struct Random {
+    name: String,
     seed: Option<i64>,
     /// How many rows this call has given a value, if it has a seed.
     rows: Arc<AtomicU64>,
@@ -45,7 +50,13 @@ struct Random {
 
 impl Random {
     fn new(seed: Option<i64>) -> Self {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        let name = match seed {
+            Some(_) => format!("{SEEDED}{}", CALLS.fetch_add(1, Ordering::Relaxed)),
+            None => NAME.to_string(),
+        };
         Self {
+            name,
             seed,
             rows: Arc::default(),
             signature: Signature::nullary(Volatility::Volatile),
@@ -83,7 +94,7 @@ fn value(start: u64, at: u64) -> i64 {
 
 impl ScalarUDFImpl for Random {
     fn name(&self) -> &str {
-        if self.seed.is_some() { SEEDED } else { NAME }
+        &self.name
     }
 
     fn signature(&self) -> &Signature {
@@ -91,11 +102,11 @@ impl ScalarUDFImpl for Random {
     }
 
     fn return_type(&self, _: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Int64)
+        Ok(TYPE)
     }
 
     fn return_field_from_args(&self, _: ReturnFieldArgs) -> Result<FieldRef> {
-        Ok(Arc::new(Field::new(self.name(), DataType::Int64, false)))
+        Ok(Arc::new(Field::new(self.name(), TYPE, false)))
     }
 
     fn invoke_with_args(&self, call: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -108,10 +119,9 @@ impl ScalarUDFImpl for Random {
             // The keys of a hash map are random.
             None => (RandomState::new().build_hasher().finish(), 0),
         };
-        let values = (first..first + rows).map(|at| value(start, at));
-        Ok(ColumnarValue::Array(Arc::new(
-            values.collect::<Int64Array>(),
-        )))
+        let values = (first..first + rows).map(|at| i128::from(value(start, at)));
+        let values = Decimal128Array::from_iter_values(values);
+        Ok(ColumnarValue::Array(Arc::new(values.with_data_type(TYPE))))
     }
 }
 
@@ -159,7 +169,11 @@ pub(crate) fn count_apart(plan: LogicalPlan) -> Result<LogicalPlan> {
                 let Some(random) = f.func.inner().downcast_ref::<Random>() else {
                     return Ok(Transformed::no(e));
                 };
-                let random = ScalarUDF::from(Random::new(random.seed));
+                let random = ScalarUDF::from(Random {
+                    name: random.name.clone(),
+                    rows: Arc::default(),
+                    ..Random::new(random.seed)
+                });
                 Ok(Transformed::yes(random.call(vec![])))
             })
         })
@@ -172,8 +186,9 @@ pub(crate) fn is_seeded(plan: &LogicalPlan) -> Result<bool> {
     let mut found = false;
     plan.apply_with_subqueries(|node| {
         node.apply_expressions(|expr| {
-            found |= expr
-                .exists(|e| Ok(matches!(e, Expr::ScalarFunction(f) if f.func.name() == SEEDED)))?;
+            found |= expr.exists(|e| {
+                Ok(matches!(e, Expr::ScalarFunction(f) if f.func.name().starts_with(SEEDED)))
+            })?;
             Ok(TreeNodeRecursion::Continue)
         })?;
         Ok(if found {

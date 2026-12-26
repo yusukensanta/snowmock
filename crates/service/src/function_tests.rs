@@ -1101,6 +1101,28 @@ fn conditions_guard_in_subqueries() {
 }
 
 /// As long as they can be, with one that can fail at the end.
+/// A flag that each of many subqueries uses twice doesn't double the plan each time.
+#[test]
+fn a_flag_used_twice_in_nested_queries_plans_fast() {
+    let session = session();
+    let rows = "values (1), (2), (3), (0), (null) as t (i)";
+    let mut query = format!("select i, i > 0 and i <> 1 and ln(i) >= 0 as c from {rows}");
+    for level in 0..12 {
+        query = format!("select i, c and (c or ln(i) > {level}) as c from ({query})");
+    }
+    let sql = format!("count(*) from ({query}) where c");
+    values(&session, "", &[(&sql, "2")]);
+    let cases = [
+        // NULL stays NULL.
+        (
+            "sum(iff((i > 0 or (i > 0 and 1 / i > 0)) is null, 1, 0))",
+            "1",
+        ),
+        ("sum(iff(i > 0 and (i > 0 or 1 / i > 0), 1, 0))", "3"),
+    ];
+    values(&session, &format!(" from {rows}"), &cases);
+}
+
 #[test]
 fn long_conditions_guard_too() {
     let session = session();
@@ -1828,6 +1850,149 @@ fn functions_read_floats_and_times_as_text() {
     let zoned = "select position('1', '2026-01-01 10:00:00'::timestamp_ltz)";
     let error = column(&session, zoned).unwrap_err();
     assert_eq!(error.code.as_str(), "SNOWMOCK-0001");
+}
+
+/// Snowflake has no lazy repetition: `a*?` is `(a*)?`. Recorded on 2026-12-26.
+#[test]
+fn a_repetition_of_a_repetition_is_greedy() {
+    let session = session();
+    let cases = [
+        ("regexp_replace('<a><b>', '<.*?>', '')", "''"),
+        ("regexp_replace('<a>x<b>', '<.*?>', '')", "''"),
+        ("regexp_replace('abcabc', 'a.*?c', 'x')", "'x'"),
+        ("regexp_count('<a><b>', '<.+?>')", "1"),
+        ("regexp_instr('<a><b>', '<.+?>', 1, 1, 1)", "7"),
+        ("regexp_like('aaa', 'a*?')", "true"),
+        (r"regexp_replace('aaab', '(a+?)(a*)b', '\\1-\\2')", "'aaa-'"),
+        (r"regexp_replace('aaab', '(a+?)+b', '[\\1]')", "'[aaa]'"),
+        (r"regexp_replace('aaa', '(a)*?', '[\\1]')", "'[a][]'"),
+    ];
+    values(&session, "", &cases);
+    let cases = [
+        ("aaa", "a+?", "xx"),
+        ("aaa", "a*?", "xx"),
+        ("aaa", "a??", "xxxx"),
+        ("aaa", "a???", "xxxx"),
+        ("aaa", "a+??", "xx"),
+        ("aaa", "a?*", "xx"),
+        ("aaa", "a**", "xx"),
+        ("aaa", "a*+", "xx"),
+        ("aaa", "a{1,2}?", "xxx"),
+        ("aaa", "a{2}?", "xxax"),
+        ("aaaa", "a{2}{2}", "x"),
+        ("aaaa", "a{2}*", "xx"),
+        ("aaaa", "a{2}+", "x"),
+        ("aaaa", "a*{2}", "xx"),
+        ("aaa", "a*?b", "aaa"),
+        ("aaa", "a*?$", "xx"),
+        ("aaa", "^*?", "xaxaxax"),
+        ("aaa", "(a*?)*", "xx"),
+        ("aaa", "(a|b)*?", "xx"),
+        ("aba", "a|b*?", "xxxx"),
+        ("aaa", "a{,2}?", "aaa"),
+        ("aa", "a{0}?", "xaxax"),
+        ("a.b", r"\\.*?", "xaxxbx"),
+        ("a?a", r"a\\??", "xx"),
+        // An escaped space, tab or line feed is itself.
+        ("a b", r"\\ ", "axb"),
+        ("a b", r"[\\ ]", "axb"),
+        ("a\tb", "\\\\\t", "axb"),
+        ("a\nb", "\\\\\n", "axb"),
+    ];
+    let cases = cases.map(|(text, pattern, want)| {
+        let call = format!("regexp_replace('{text}', '{pattern}', 'x')");
+        (call, format!("'{want}'"))
+    });
+    let cases: Vec<_> = cases.iter().map(|c| (c.0.as_str(), c.1.as_str())).collect();
+    values(&session, "", &cases);
+}
+
+/// Recorded on 2026-12-26.
+#[test]
+fn an_empty_match_counts_after_another_match() {
+    let session = session();
+    let cases = [
+        ("regexp_replace('aaa', 'a*', 'x')", "'xx'"),
+        ("regexp_replace('baaac', 'a*', 'x')", "'xbxxcx'"),
+        ("regexp_replace('aaa', 'a*', 'x', 1, 1)", "'x'"),
+        ("regexp_replace('aaa', 'a*', 'x', 1, 2)", "'aaax'"),
+        ("regexp_replace('aaa', 'a*', 'x', 1, 3)", "'aaa'"),
+        ("regexp_replace('baaac', 'a*', 'x', 2)", "'bxxcx'"),
+        ("regexp_replace('éaé', 'a*', 'x')", "'xéxxéx'"),
+        ("regexp_replace('ab', 'a|$', 'x')", "'xbx'"),
+        ("regexp_replace('ab', 'b|$', 'x')", "'axx'"),
+        (r"regexp_replace('a b', '\\b', '|')", "'|a| |b|'"),
+        (r"regexp_replace('ab cd', '\\w*', 'x')", "'xx xx'"),
+        ("regexp_replace('aa', '^a*', 'x')", "'x'"),
+        ("regexp_replace('ab', 'b*$', 'x')", "'axx'"),
+        (r"regexp_replace('aaa', '(a)*', '[\\1]')", "'[a][]'"),
+        (r"regexp_replace('aaa', '(a)*', '[\\0]')", "'[aaa][]'"),
+        (r"regexp_replace('b', '(a)?b', '[\\1]')", "'[]'"),
+        (r"regexp_replace('ba', '(a)*', '[\\1]')", "'[]b[a][]'"),
+        (r"regexp_replace('ab', '(a)|(b)', '[\\1\\2]')", "'[a][b]'"),
+        (r"regexp_replace('aXa', '(a)*', '<\\1>')", "'<a><>X<a><>'"),
+        ("regexp_count('aaa', 'a*')", "2"),
+        ("regexp_count('baaac', 'a*')", "4"),
+        ("regexp_count('abc', 'x*')", "4"),
+        ("regexp_count('', 'a*')", "1"),
+        ("regexp_count('éaé', 'a*')", "4"),
+        ("regexp_count('ab', 'b|$')", "2"),
+        ("regexp_count('aaa', '$')", "1"),
+        ("regexp_count('ab', 'b*$')", "2"),
+        ("regexp_instr('aaa', 'a*', 1, 2)", "4"),
+        ("regexp_instr('aaa', 'a*', 1, 3)", "0"),
+        ("regexp_instr('baaac', 'a*', 1, 2)", "2"),
+        ("regexp_instr('baaac', 'a*', 1, 3)", "5"),
+        ("regexp_instr('baaac', 'a*', 1, 4)", "6"),
+        ("regexp_instr('baaac', 'a*', 1, 5)", "0"),
+        ("regexp_instr('baaac', 'a*', 1, 2, 1)", "5"),
+        ("regexp_instr('baaac', 'a*', 1, 3, 1)", "5"),
+        ("regexp_instr('ab', 'b*$', 1, 2)", "3"),
+    ];
+    values(&session, "", &cases);
+}
+
+/// `RANDOM` is a `NUMBER(19,0)`, so a sum of it doesn't wrap at 64 bits.
+#[test]
+fn random_numbers_are_summed_and_repeated() {
+    let session = session();
+    let rows = (1..=30)
+        .map(|n| format!("({n})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let from = format!(" from values {rows} as t (n)");
+    let cases = [
+        ("sum(random(1)) = sum(random(1)::number(38, 0))", "true"),
+        ("sum(random(1)) = sum(random(2))", "false"),
+        ("max(random(1)) = max(random(1))", "true"),
+        (
+            "count(distinct random(1)) + count(distinct random(1))",
+            "60",
+        ),
+    ];
+    values(&session, &from, &cases);
+    let order = "row_number() over (order by random(1)) + row_number() over (order by random(2))";
+    let sql = format!("sum(both) from (select {order} as both{from})");
+    values(&session, "", &[(&sql, "930")]);
+}
+
+/// Recorded on 2026-12-26.
+#[test]
+fn quoted_names_work_in_any_case_and_windows_have_no_names() {
+    let session = session();
+    for sql in ["\"upper\"('a')", "\"Upper\"('a')", "\"UPPER\"('a')"] {
+        values(&session, "", &[(sql, "'A'")]);
+    }
+    let cases = [
+        ("\"Foo\"('a')", "002139", "02000", ""),
+        (
+            "last_value(x) over w from (select 1 as x) as t window w as (order by x)",
+            "001003",
+            "42000",
+            "syntax error unexpected 'w'.",
+        ),
+    ];
+    errors(&session, "", &cases);
 }
 
 /// Recorded on 2026-12-26.

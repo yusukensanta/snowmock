@@ -198,14 +198,17 @@ impl TreeNodeRewriter for Keep<'_> {
         }
         // One that can fail with those behind it that can't, which the engine simplifies.
         let mut steps: Vec<Vec<Expr>> = Vec::new();
-        for (side, fails) in sides_of(expr, op).into_iter().zip(fail) {
+        for (side, fails) in without_decided(sides_of(expr, op).into_iter().zip(fail), op) {
             match steps.last_mut() {
                 Some(step) if !fails => step.push(side),
                 _ => steps.push(vec![side]),
             }
         }
-        let args = steps.into_iter().filter_map(|step| joined(step, op));
-        let call = ScalarUDF::from(Chain::new(op, false)).call(args.collect());
+        let mut args: Vec<_> = steps.into_iter().filter_map(|s| joined(s, op)).collect();
+        if args.len() == 1 {
+            return Ok(Transformed::yes(args.remove(0)));
+        }
+        let call = ScalarUDF::from(Chain::new(op, false)).call(args);
         Ok(Transformed::yes(call))
     }
 }
@@ -279,6 +282,46 @@ fn without_repeated(expr: Expr, op: Operator) -> Transformed<Expr> {
     }
     let sides = sides.into_iter().cloned().collect();
     joined(sides, op).map_or_else(|| Transformed::no(expr), Transformed::yes)
+}
+
+/// `sides`, joined by `op`, without those that change nothing after one before them: the
+/// same again, and in `c AND (c OR x)` the `OR`. The engine doesn't find these in a call, and
+/// subqueries on each other that use a flag twice would double the plan each time.
+fn without_decided(
+    sides: impl Iterator<Item = (Expr, bool)>,
+    op: Operator,
+) -> impl Iterator<Item = (Expr, bool)> {
+    let other = if op == Operator::And {
+        Operator::Or
+    } else {
+        Operator::And
+    };
+    let mut seen = HashSet::new();
+    sides.filter(move |(side, _)| {
+        if parts_of(side, other).any(|part| seen.contains(&plain_form(part))) {
+            return false;
+        }
+        if !side.is_volatile() {
+            seen.insert(plain_form(side));
+        }
+        true
+    })
+}
+
+/// The sides of nested `op`s and of the calls that stand for them.
+fn parts_of(expr: &Expr, op: Operator) -> impl Iterator<Item = &Expr> {
+    let mut open = vec![expr];
+    std::iter::from_fn(move || {
+        loop {
+            match open.pop()? {
+                Expr::BinaryExpr(b) if b.op == op => open.extend([&*b.right, &*b.left]),
+                call @ Expr::ScalarFunction(f) if operator(call) == Some(op) => {
+                    open.extend(f.args.iter().rev());
+                }
+                part => return Some(part),
+            }
+        }
+    })
 }
 
 /// What is the same for two comparisons that the engine makes the same: `1 < x` and

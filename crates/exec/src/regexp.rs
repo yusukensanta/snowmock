@@ -38,7 +38,7 @@ use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
-use regex::{Regex, RegexBuilder};
+use regex::{Captures, Match, Regex, RegexBuilder};
 use snowmock_core::SfError;
 
 use crate::args::{self, Integers, Texts, text_type};
@@ -214,6 +214,43 @@ impl Compiled {
             size,
         })
     }
+}
+
+impl Compiled {
+    /// The matches in `text`.
+    fn finds<'t>(&self, text: &'t str) -> impl Iterator<Item = Match<'t>> {
+        matches(text, |at| self.regex.find_at(text, at), |found| *found)
+    }
+
+    /// The matches in `text` with their groups.
+    fn captures<'t>(&self, text: &'t str) -> impl Iterator<Item = Captures<'t>> {
+        let find = |at| self.regex.captures_at(text, at);
+        matches(text, find, Captures::get_match)
+    }
+}
+
+/// What `find` finds in `text` from one place after another. An empty match counts also where
+/// the match before it ends, as on Snowflake: `a*` matches twice in `aaa` (recorded
+/// 2026-12-26). The iterators of the crate leave it out.
+fn matches<'t, M>(
+    text: &'t str,
+    find: impl Fn(usize) -> Option<M>,
+    whole: impl Fn(&M) -> Match<'t>,
+) -> impl Iterator<Item = M> {
+    let mut at = Some(0);
+    std::iter::from_fn(move || {
+        let found = find(at?);
+        at = found.as_ref().and_then(|found| {
+            let found = whole(found);
+            if found.is_empty() {
+                let next = text[found.end()..].chars().next()?;
+                Some(found.end() + next.len_utf8())
+            } else {
+                Some(found.end())
+            }
+        });
+        found
+    })
 }
 
 /// `100048` for a pattern that isn't valid.
@@ -523,14 +560,14 @@ fn replace<'t>(
     };
     // Finding the groups takes longer than finding the match.
     if parts.iter().any(|p| matches!(p, Part::Group(1..))) {
-        for found in compiled.regex.captures_iter(searched).skip(skip).take(take) {
+        for found in compiled.captures(searched).skip(skip).take(take) {
             let whole = found.get_match();
             // A group that is not part of the match is empty.
             let group = |n: usize| found.get(n).map_or("", |group| group.as_str());
             add(whole.start(), whole.end(), &group)?;
         }
     } else {
-        for found in compiled.regex.find_iter(searched).skip(skip).take(take) {
+        for found in compiled.finds(searched).skip(skip).take(take) {
             add(found.start(), found.end(), &|_| found.as_str())?;
         }
     }
@@ -559,10 +596,10 @@ fn instr(
         let nth = usize::try_from(occurrence - 1).ok()?;
         let found = match usize::try_from(group) {
             Ok(group) if group > 0 => {
-                let found = compiled.regex.captures_iter(searched).nth(nth)?;
+                let found = compiled.captures(searched).nth(nth)?;
                 found.get(group)?
             }
-            _ => compiled.regex.find_iter(searched).nth(nth)?,
+            _ => compiled.finds(searched).nth(nth)?,
         };
         let at = if after { found.end() } else { found.start() };
         Some(text[..from + at].chars().count() + 1)
@@ -786,7 +823,7 @@ impl ScalarUDFImpl for Matcher {
                             let from = offset(text, position);
                             let from = from.filter(|_| !compiled.pattern.is_empty());
                             let searched = from.map(|from| &text[from..]);
-                            let found = searched.map(|text| compiled.regex.find_iter(text));
+                            let found = searched.map(|text| compiled.finds(text));
                             count(found.map_or(0, Iterator::count))
                         }))
                     });

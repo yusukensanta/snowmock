@@ -121,20 +121,13 @@ pub fn unknown_function(name: &str) -> SfError {
     )
 }
 
-/// The name of a function in lower case. A quoted one counts if it is in upper case,
-/// as Snowflake's own names are.
-fn lower_case(id: &Ident) -> Option<String> {
-    let is_upper = !id.value.contains(|c: char| c.is_ascii_lowercase());
-    (id.quote_style.is_none() || is_upper).then(|| id.value.to_ascii_lowercase())
-}
-
 /// Fails if the default `expr` of a column calls a function that Snowflake doesn't
 /// have.
 pub(crate) fn check_default(expr: &Expr) -> SfResult<()> {
     let found = visit_expressions(expr, |e| {
         if let Expr::Function(function) = e
             && let [ObjectNamePart::Identifier(id)] = function.name.0.as_slice()
-            && !lower_case(id).is_some_and(|name| is_function(&name))
+            && !is_function(&id.value.to_ascii_lowercase())
         {
             return ControlFlow::Break(unknown_function(&id.value));
         }
@@ -153,10 +146,12 @@ pub(crate) fn refuse_unknown(function: &mut Function) {
     let [ObjectNamePart::Identifier(id)] = function.name.0.as_mut_slice() else {
         return;
     };
-    if id.quote_style.is_some()
-        && let Some(name) = lower_case(id).filter(|name| is_function(name))
-    {
-        *id = Ident::new(name);
+    // Snowflake's own functions have a quoted name in any case (recorded, #384).
+    if id.quote_style.is_some() {
+        let name = id.value.to_ascii_lowercase();
+        if is_function(&name) {
+            *id = Ident::new(name);
+        }
     }
     let form = match (is_function(&id.value), &function.over) {
         (true, None) if WINDOW_ONLY.contains(&id.value.as_str()) => NO_WINDOW,
@@ -181,7 +176,7 @@ pub(crate) fn refuse_row(select: &mut Select) {
         }
         if let Expr::Function(function) = expr
             && let [ObjectNamePart::Identifier(id)] = function.name.0.as_slice()
-            && lower_case(id).is_some_and(|name| name == "row")
+            && id.value.eq_ignore_ascii_case("row")
         {
             refuse(function, ITEM);
         }
@@ -376,6 +371,7 @@ mod tests {
             ("rank()", "snowmock_unknown('rank', 'no window')"),
             ("rank() OVER (ORDER BY a)", "rank() OVER (ORDER BY a)"),
             (r#""UPPER"(a)"#, "upper(a)"),
+            (r#""Upper"(a)"#, "upper(a)"),
             (r#""FOO"(a)"#, "snowmock_unknown('FOO', 'call', a)"),
             ("row(a, b)", "row(a, b)"),
             ("position(a, b)", "position(a, b)"),
