@@ -240,7 +240,7 @@ fn casts_of_variants_and_booleans() {
         let sql = format!("select {cast}");
         let error = svc.execute(&token, &sql).err().map(|e| e.error);
         let (code, message) = error.map(|e| (e.code, e.message)).unwrap_or_default();
-        assert_eq!(code.to_string(), "100046", "{cast}");
+        assert_eq!(code, "100046", "{cast}");
         assert!(message.ends_with(value), "{cast}: {message}");
     }
     // Many digits and an exponent: the exponent is not cut off.
