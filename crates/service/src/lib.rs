@@ -7865,7 +7865,8 @@ mod tests {
             offset_minutes,
         };
         // Types and values recorded on Snowflake (#214): the value keeps its
-        // offset, the scale cuts, and a string without an offset is UTC here.
+        // offset, the scale cuts, and a string without an offset is in the
+        // session's zone, `America/Los_Angeles` by default (#575).
         let out = run(
             &svc,
             &token,
@@ -7885,9 +7886,9 @@ mod tests {
                 tz(secs - 3_600_000_000_000, 60),
                 tz(secs + 8 * 3_600_000_000_000 + 987_000_000, -480),
                 tz(secs - 19_800_000_000_000, 330),
+                tz(secs + 8 * 3_600_000_000_000, -480),
                 tz(secs, 0),
-                tz(secs, 0),
-                tz(secs, 0),
+                tz(secs + 8 * 3_600_000_000_000, -480),
                 tz(secs - 3_600_000_000_000, 60),
                 Value::Null,
                 tz(secs - 3_600_000_000_000, 60),

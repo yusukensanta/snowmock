@@ -210,9 +210,10 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 - The other way round, `(SELECT MAX(c) FROM (SELECT v, COUNT(*) c FROM u WHERE u.id = t.id GROUP BY v) q)` runs here and is `002031` on Snowflake. `(SELECT c FROM (SELECT COUNT(*) c FROM u WHERE u.id = t.id) q)` is 0 here for an outer row without a match, and `NULL` on Snowflake (recorded 2026-12-25). `u.id::VARCHAR = t.id` with a `HAVING` runs here only.
 - `TIMESTAMP_TZ` (#221, #575):
   - A value exists only as the result of a cast or of a function such as `CONVERT_TIMEZONE`: table columns of the type hold no data.
-  - It can be converted to other types ([time zones](time-zones.md)) and compared. Most other functions don't take it, nor does a `CASE`, `COALESCE`, `GREATEST` or `UNION` that mixes it with a `DATE`, another timestamp or a string (Snowflake gives a `TIMESTAMP_TZ`), nor `NULLIF` of another type and it (Snowflake compares them).
+  - It can be converted to other types ([time zones](time-zones.md)) and compared. Most other functions don't take it, nor does a `CASE`, `COALESCE`, `GREATEST` or `UNION` that mixes it with a `DATE`, another timestamp or a string (Snowflake gives a `TIMESTAMP_TZ`), nor `NULLIF` of it and a value of another type, in either order (Snowflake compares them). A row of values such as `(t, 1) IN (SELECT …)` and `ARRAY_AGG(DISTINCT t)` still tell two offsets of one instant apart.
   - Of two values of one instant, `GROUP BY`, `DISTINCT`, `GREATEST`, `LEAST`, `MIN` and `MAX` can give the other one than Snowflake, which shows in the offset.
-  - A cast of a date or time past 2262 to it is `SNOWMOCK-0001` (#228).
+  - A cast of a date or time past 2262 to it is `SNOWMOCK-0001`, under `TRY_CAST` too, which gave NULL before (#228).
+  - The offset is kept in whole minutes, so before the zone had standard time (1883 in Los Angeles) a wall clock is read seconds off and doesn't equal the same `TIMESTAMP_LTZ`, where Snowflake's does.
 - Around `TIMESTAMP_LTZ` (#294):
   - `TRY_CAST` of a timestamp or date works, where Snowflake fails with `001065`.
   - The error for a `FLOAT` or a `TRY_CAST` of a number names the value or type in the engine's words (`CAST(…)`), where Snowflake shows its own expression.
