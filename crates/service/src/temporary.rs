@@ -9,6 +9,7 @@
 
 use std::sync::{Mutex, MutexGuard};
 
+use snowmock_catalog::grant::{self, Grant, Securable};
 use snowmock_catalog::{
     CatalogObject, CreateMode, Created, MetadataStore, ObjectKey, already_exists, does_not_exist,
 };
@@ -21,8 +22,14 @@ const KINDS: &[&str] = &["STAGE", "FILE FORMAT"];
 #[derive(Debug)]
 struct Entry {
     object: CatalogObject,
+    /// The grants on it.
+    grants: Vec<Grant>,
+    /// When its schema was created: a new one of the same name is another.
+    schema_on: Option<Timestamp>,
     /// When it was dropped; `UNDROP` finds it again.
     dropped_on: Option<Timestamp>,
+    /// Whether its schema is gone, and it with it. Only its files are left.
+    gone: bool,
 }
 
 /// The temporary objects of a session.
@@ -38,21 +45,37 @@ fn is_temporary(object: &CatalogObject) -> bool {
     KINDS.contains(&&*object.key.kind) && words.any(|w| w == "TEMPORARY" || w == "TEMP")
 }
 
-/// Whether the schema that `object` was made in is still there: a new one of
-/// its name is another schema.
-fn has_schema(inner: &dyn MetadataStore, object: &CatalogObject) -> SfResult<bool> {
-    let (Some(database), Some(schema)) = (&object.key.database, &object.key.schema) else {
-        return Ok(true);
+/// When the schema of `key` was created.
+fn schema_on(inner: &dyn MetadataStore, key: &ObjectKey) -> SfResult<Option<Timestamp>> {
+    let (Some(database), Some(schema)) = (&key.database, &key.schema) else {
+        return Ok(None);
     };
-    let schema = inner.schema(database, schema)?;
-    Ok(schema.is_some_and(|s| s.created_on <= object.created_on))
+    Ok(inner.schema(database, schema)?.map(|s| s.created_on))
+}
+
+fn is_on(grant: &Grant, key: &ObjectKey) -> bool {
+    matches!(&grant.on, Securable::Object(on) if on == key)
+}
+
+/// The object `key` that isn't dropped.
+fn live<'e>(entries: &'e mut [Entry], key: &ObjectKey) -> Option<&'e mut Entry> {
+    entries
+        .iter_mut()
+        .find(|e| &e.object.key == key && e.dropped_on.is_none() && !e.gone)
 }
 
 impl Temporary {
-    fn entries(&self) -> SfResult<MutexGuard<'_, Vec<Entry>>> {
-        self.entries
+    /// The objects, after noting which of them went with their schemas.
+    fn entries(&self, inner: &dyn MetadataStore) -> SfResult<MutexGuard<'_, Vec<Entry>>> {
+        let mut entries = self
+            .entries
             .lock()
-            .map_err(|_| SfError::internal("temporary objects poisoned"))
+            .map_err(|_| SfError::internal("temporary objects poisoned"))?;
+        for entry in entries.iter_mut().filter(|e| !e.gone) {
+            let now = schema_on(inner, &entry.object.key)?;
+            entry.gone = now.is_none() || now != entry.schema_on;
+        }
+        Ok(entries)
     }
 
     /// The temporary object `key`.
@@ -61,11 +84,7 @@ impl Temporary {
         inner: &dyn MetadataStore,
         key: &ObjectKey,
     ) -> SfResult<Option<CatalogObject>> {
-        let mut entries = self.entries()?;
-        let Some(object) = live(&mut entries, key).map(|e| e.object.clone()) else {
-            return Ok(None);
-        };
-        Ok(has_schema(inner, &object)?.then_some(object))
+        Ok(live(&mut self.entries(inner)?, key).map(|e| e.object.clone()))
     }
 
     /// Puts the temporary objects of a type among the permanent ones
@@ -76,22 +95,19 @@ impl Temporary {
         (kind, database, schema): (&str, Option<&str>, Option<&str>),
         mut found: Vec<CatalogObject>,
     ) -> SfResult<Vec<CatalogObject>> {
-        let mut own = Vec::new();
-        for entry in self.entries()?.iter() {
+        for entry in self.entries(inner)?.iter() {
             let key = &entry.object.key;
             if entry.dropped_on.is_none()
+                && !entry.gone
                 && key.kind == kind
                 && database.is_none_or(|d| key.database.as_deref() == Some(d))
                 && schema.is_none_or(|s| key.schema.as_deref() == Some(s))
-                && has_schema(inner, &entry.object)?
             {
-                own.push(entry.object.clone());
+                match found.binary_search_by(|object| object.key.cmp(key)) {
+                    Ok(at) => found[at] = entry.object.clone(),
+                    Err(at) => found.insert(at, entry.object.clone()),
+                }
             }
-        }
-        if !own.is_empty() {
-            found.retain(|object| !own.iter().any(|o| o.key == object.key));
-            found.append(&mut own);
-            found.sort_by(|a, b| a.key.cmp(&b.key));
         }
         Ok(found)
     }
@@ -106,26 +122,34 @@ impl Temporary {
         if !is_temporary(&object) {
             return Ok(Err(object));
         }
-        if !has_schema(inner, &object)? {
-            let (database, schema) = (&object.key.database, &object.key.schema);
-            let parts = database.iter().chain(schema);
+        let key = &object.key;
+        let schema_on = schema_on(inner, key)?;
+        if schema_on.is_none() {
+            let parts = key.database.iter().chain(&key.schema);
             let name: Vec<&str> = parts.map(String::as_str).collect();
             return Err(does_not_exist("Schema", &name.join(".")));
         }
-        let there = self.object(inner, &object.key)?.is_some();
-        let created = match (there, mode) {
-            (true, CreateMode::Fail) => return Err(already_exists(&object.key.qualified())),
-            (true, CreateMode::IfNotExists) => return Ok(Ok(Created::AlreadyExisted)),
-            (true, CreateMode::Replace) => Created::Replaced,
-            (false, _) => Created::New,
-        };
-        let mut entries = self.entries()?;
-        if let Some(old) = live(&mut entries, &object.key) {
+        // A new object starts with the future grants of its schema.
+        let mut grants = inner.grants()?;
+        grants.retain(|g| !is_on(g, key));
+        grant::created(&mut grants, key, object.created_on);
+        grants.retain(|g| is_on(g, key));
+        let mut entries = self.entries(inner)?;
+        let mut created = Created::New;
+        if let Some(old) = live(&mut entries, key) {
+            match mode {
+                CreateMode::Fail => return Err(already_exists(&key.qualified())),
+                CreateMode::IfNotExists => return Ok(Ok(Created::AlreadyExisted)),
+                CreateMode::Replace => created = Created::Replaced,
+            }
             old.dropped_on = Some(object.created_on);
         }
         entries.push(Entry {
             object,
+            grants,
+            schema_on,
             dropped_on: None,
+            gone: false,
         });
         Ok(Ok(created))
     }
@@ -137,81 +161,121 @@ impl Temporary {
         key: &ObjectKey,
         at: Timestamp,
     ) -> SfResult<bool> {
-        if self.object(inner, key)?.is_none() {
+        let mut entries = self.entries(inner)?;
+        let Some(entry) = live(&mut entries, key) else {
             return Ok(false);
-        }
-        let mut entries = self.entries()?;
-        Ok(live(&mut entries, key)
-            .map(|e| e.dropped_on = Some(at))
-            .is_some())
+        };
+        entry.dropped_on = Some(at);
+        // They don't come back with it.
+        entry.grants.clear();
+        Ok(true)
     }
 
     /// Restores the temporary object of this name that was dropped last;
-    /// false if there is none.
+    /// false if there is none. It comes before a permanent one that was
+    /// dropped later (recorded).
     pub(crate) fn undrop(&self, inner: &dyn MetadataStore, key: &ObjectKey) -> SfResult<bool> {
-        let mut entries = self.entries()?;
+        let mut entries = self.entries(inner)?;
         let dropped = entries
             .iter_mut()
-            .filter(|e| &e.object.key == key && e.dropped_on.is_some())
+            .filter(|e| &e.object.key == key && e.dropped_on.is_some() && !e.gone)
             .max_by_key(|e| e.dropped_on);
-        match dropped {
-            Some(entry) if has_schema(inner, &entry.object)? => {
-                entry.dropped_on = None;
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
+        Ok(dropped.map(|entry| entry.dropped_on = None).is_some())
     }
 
     /// Replaces the temporary object `old`, possibly under a new name; false
-    /// if there is none. The name of a permanent object is taken (recorded),
-    /// while a permanent one can get the name of a temporary one.
+    /// if there is none. The name of a permanent object is taken, while a
+    /// permanent one can get the name of a temporary one; and a temporary
+    /// object stays in its schema (recorded).
     pub(crate) fn update(
         &self,
         inner: &dyn MetadataStore,
         old: &ObjectKey,
         object: &CatalogObject,
     ) -> SfResult<bool> {
-        if self.object(inner, old)?.is_none() {
+        let mut entries = self.entries(inner)?;
+        if live(&mut entries, old).is_none() {
             return Ok(false);
         }
         let key = &object.key;
-        if key != old && (self.object(inner, key)?.is_some() || inner.object(key)?.is_some()) {
+        if key != old && (live(&mut entries, key).is_some() || inner.object(key)?.is_some()) {
             return Err(already_exists(&key.qualified()));
         }
-        if !has_schema(inner, object)? {
-            // Another schema than its own, which has to exist.
-            let (database, schema) = (key.database.as_deref(), key.schema.as_deref());
-            let (database, schema) = (database.unwrap_or_default(), schema.unwrap_or_default());
-            if inner.schema(database, schema)?.is_none() {
-                return Err(does_not_exist("Schema", &format!("{database}.{schema}")));
-            }
+        if (&key.database, &key.schema) != (&old.database, &old.schema) {
+            let kind = if key.kind == "STAGE" {
+                "Stage"
+            } else {
+                "File format"
+            };
+            return Err(does_not_exist(kind, &key.qualified()));
         }
-        let mut entries = self.entries()?;
         if let Some(entry) = live(&mut entries, old) {
+            if key != old {
+                grant::renamed(&mut entry.grants, old, key);
+            }
             entry.object = object.clone();
         }
         Ok(true)
     }
 
+    /// Whether `on` is a temporary object.
+    pub(crate) fn has(&self, inner: &dyn MetadataStore, on: &Securable) -> SfResult<bool> {
+        match on {
+            Securable::Object(key) => Ok(self.object(inner, key)?.is_some()),
+            _ => Ok(false),
+        }
+    }
+
+    /// Changes the grants on the temporary object `key` by `change`, which
+    /// also gets its owner.
+    pub(crate) fn change_grants<T>(
+        &self,
+        inner: &dyn MetadataStore,
+        key: &ObjectKey,
+        change: impl FnOnce(&mut Vec<Grant>, &mut String) -> T,
+    ) -> SfResult<Option<T>> {
+        let mut entries = self.entries(inner)?;
+        let entry = live(&mut entries, key);
+        Ok(entry.map(|e| change(&mut e.grants, &mut e.object.owner)))
+    }
+
+    /// The grants on the temporary objects beside the others (`grants`),
+    /// instead of those on permanent objects that they hide.
+    pub(crate) fn with_grants(
+        &self,
+        inner: &dyn MetadataStore,
+        mut grants: Vec<Grant>,
+    ) -> SfResult<Vec<Grant>> {
+        let entries = self.entries(inner)?;
+        let live = entries.iter().filter(|e| e.dropped_on.is_none() && !e.gone);
+        for entry in live {
+            grants.retain(|g| !is_on(g, &entry.object.key));
+            grants.extend_from_slice(&entry.grants);
+        }
+        Ok(grants)
+    }
+
     /// Forgets them all and removes the files of the stages: the session ends.
+    ///
+    /// # Errors
+    /// The first one, after trying to remove every file.
     pub(crate) fn end(&self, stages: &StageStore) -> SfResult<()> {
-        let entries = std::mem::take(&mut *self.entries()?);
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| SfError::internal("temporary objects poisoned"))?;
+        let entries = std::mem::take(&mut *entries);
+        let mut done = Ok(());
         for entry in entries.iter().filter(|e| e.object.key.kind == "STAGE") {
             let root = crate::stage_exec::named_root(&entry.object.key, entry.object.created_on);
-            for file in stages.list(&root)? {
-                stages.remove(&file.key)?;
-            }
+            let removed = stages.list(&root).and_then(|files| {
+                let removed = files.iter().map(|file| stages.remove(&file.key));
+                removed.fold(Ok(()), Result::and)
+            });
+            done = done.and(removed);
         }
-        Ok(())
+        done
     }
-}
-
-/// The object `key` that isn't dropped.
-fn live<'e>(entries: &'e mut [Entry], key: &ObjectKey) -> Option<&'e mut Entry> {
-    entries
-        .iter_mut()
-        .find(|e| &e.object.key == key && e.dropped_on.is_none())
 }
 
 #[cfg(test)]
@@ -234,7 +298,7 @@ mod tests {
         let f = Fixture::new();
         f.put("PUT file:///x @s", "x.csv", "1,permanent\n");
         f.then("create temporary stage s");
-        assert!(f.run("list @s").rows.is_empty());
+        assert_eq!(f.texts("list @s").len(), 0);
         f.put("PUT file:///x @s", "y.csv", "2,temporary\n");
         assert_eq!(f.texts("list @s").len(), 1);
         assert_eq!(names(&f, "show stages"), ["S"]);
@@ -263,7 +327,7 @@ mod tests {
         f.then("undrop stage tq");
         assert_eq!(f.texts("list @tq").len(), 1);
         f.then("create or replace temporary stage tq");
-        assert!(f.run("list @tq").rows.is_empty());
+        assert_eq!(f.texts("list @tq").len(), 0);
     }
 
     /// Recorded 2026-12-25.
@@ -299,7 +363,7 @@ mod tests {
         let other = f.other_session();
         assert_eq!(code(&other, "list @ts"), "002003");
         other.then("create temporary stage ts");
-        assert!(other.run("list @ts").rows.is_empty());
+        assert_eq!(other.texts("list @ts").len(), 0);
         assert_eq!(names(&other, "show file formats"), Vec::<String>::new());
 
         f.close();
@@ -316,6 +380,55 @@ mod tests {
         f.then("drop schema sc");
         f.then("create schema sc");
         assert_eq!(code(&f, "list @sc.ts"), "002003");
-        f.then("create temporary stage sc.ts");
+        f.then("create temporary stage sc.other");
+        f.then("alter stage sc.other rename to sc.ts");
+        assert_eq!(names(&f, "show stages in schema sc"), ["TS"]);
+        // It stays in its schema (recorded).
+        assert_eq!(code(&f, "alter stage sc.ts rename to public.ts"), "002003");
+    }
+
+    /// Recorded 2026-12-26.
+    #[test]
+    fn undrop_restores_the_temporary_one_first() {
+        let f = Fixture::new();
+        f.then("create temporary stage u");
+        f.put("PUT file:///x @u", "t.csv", "1\n");
+        f.then("drop stage u");
+        f.then("create stage u");
+        f.then("drop stage u");
+        f.then("undrop stage u");
+        assert_eq!(f.texts("list @u").len(), 1);
+    }
+
+    #[test]
+    fn grants_on_a_temporary_object_are_not_on_the_permanent_one() {
+        let f = Fixture::new();
+        f.run("create role r");
+        f.run("grant read on stage s to role r");
+        let before = f.texts("show grants on stage s");
+        f.then("create temporary stage s");
+        f.then("create temporary file format ff type = csv");
+        assert_eq!(f.texts("show grants on stage s").len(), 1);
+        f.run("grant read on stage s to role r");
+        f.run("grant write on stage s to role r");
+        assert_eq!(f.texts("show grants on stage s").len(), 3);
+        f.run("revoke write on stage s from role r");
+        f.then("alter stage s rename to s9");
+        assert_eq!(f.texts("show grants on stage s9").len(), 2);
+        f.then("alter stage s9 rename to u");
+        f.run("revoke read on stage u from role r");
+        f.run("grant ownership on stage u to role r");
+        f.run("grant ownership on all file formats in schema db.public to role r");
+        assert_eq!(f.texts("show grants on stage s"), before);
+        assert_eq!(f.texts("show grants on stage u").len(), 1);
+    }
+
+    #[test]
+    fn a_variable_is_set_from_what_the_session_sees() {
+        let f = Fixture::new();
+        f.then("create temporary stage ts");
+        let count = "(select count(*) from information_schema.stages)";
+        f.run(&format!("set n = {count}"));
+        assert_eq!(f.texts("select $n"), [["2"]]);
     }
 }

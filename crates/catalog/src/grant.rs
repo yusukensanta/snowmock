@@ -185,7 +185,7 @@ pub struct NewOwner {
 }
 
 /// An object of `old_owner` was transferred.
-pub(crate) fn transferred(grants: &mut Vec<Grant>, transfer: &NewOwner, old_owner: &str) {
+pub fn transferred(grants: &mut Vec<Grant>, transfer: &NewOwner, old_owner: &str) {
     let on_it = |g: &Grant| matches!(&g.on, Securable::Object(k) if k == &transfer.key);
     match transfer.grants {
         CurrentGrants::Revoke => grants.retain(|g| !on_it(g)),
@@ -202,13 +202,15 @@ pub(crate) fn transferred(grants: &mut Vec<Grant>, transfer: &NewOwner, old_owne
     }
 }
 
-pub(crate) fn add_all(grants: &mut Vec<Grant>, new: Vec<Grant>) {
+/// Adds grants; one that is there already can only get the grant option.
+pub fn add_all(grants: &mut Vec<Grant>, new: Vec<Grant>) {
     for grant in new {
         add(grants, grant);
     }
 }
 
-pub(crate) fn remove_all(grants: &mut Vec<Grant>, revokes: &[Revoke]) -> Vec<usize> {
+/// Takes away what `revokes` name; returns how many grants each changed.
+pub fn remove_all(grants: &mut Vec<Grant>, revokes: &[Revoke]) -> Vec<usize> {
     revokes.iter().map(|r| remove(grants, r)).collect()
 }
 
@@ -288,7 +290,7 @@ pub(crate) fn dropped(grants: &mut Vec<Grant>, key: &ObjectKey) {
 
 /// An object has a new key: its grants follow it, and so do the grants to a
 /// renamed role or user, and what a renamed role granted.
-pub(crate) fn renamed(grants: &mut Vec<Grant>, old: &ObjectKey, new: &ObjectKey) {
+pub fn renamed(grants: &mut Vec<Grant>, old: &ObjectKey, new: &ObjectKey) {
     let (from, to) = (grantee_of(old), grantee_of(new));
     for g in grants.iter_mut() {
         if matches!(&g.on, Securable::Object(k) if k == old) {
@@ -325,7 +327,7 @@ fn grantee_of(key: &ObjectKey) -> Option<Grantee> {
 /// future grants for its type become grants on
 /// it. Those of its schema count; those of its database only when the schema
 /// has none for the type.
-pub(crate) fn created(grants: &mut Vec<Grant>, key: &ObjectKey, at: Timestamp) {
+pub fn created(grants: &mut Vec<Grant>, key: &ObjectKey, at: Timestamp) {
     // The system roles are granted without being stored, so a role that is new
     // to the store can have grants already.
     if key.kind != ROLE {
