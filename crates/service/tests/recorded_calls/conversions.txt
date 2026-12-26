@@ -1,0 +1,176 @@
+'.'::NUMBER => ["0","0","0"] NUMBER(38,0)[SB1]
+'e3'::NUMBER => ["0","0","0"] NUMBER(38,0)[SB1]
+'1e'::NUMBER => ["1","1","1"] NUMBER(38,0)[SB1]
+'1e+'::NUMBER => ["1","1","1"] NUMBER(38,0)[SB16]
+'1e40'::NUMBER => ERR 100038 22018 Numeric value '1e40' is not recognized
+snowmock: ERR 100039 22003 Numeric value '1e40' is out of range
+'1e-40'::NUMBER => ["0","0","0"] NUMBER(38,0)[SB1]
+'1e37'::NUMBER => ["10000000000000000000000000000000000000","10000000000000000000000000000000000000","10000000000000000000000000000000000000"] NUMBER(38,0)[SB16]
+'.e'::NUMBER => ["0","0","0"] NUMBER(38,0)[SB1]
+'+.'::NUMBER => ["0","0","0"] NUMBER(38,0)[SB1]
+'-'::NUMBER => ERR 100038 22018 Numeric value '-' is not recognized
+''::NUMBER => ERR 100038 22018 Numeric value '' is not recognized
+'   '::NUMBER => ERR 100038 22018 Numeric value '' is not recognized
+'\t1\n'::NUMBER => ["1","1","1"] NUMBER(38,0)[SB1]
+'0x1A'::NUMBER => ERR 100038 22018 Numeric value '0x1A' is not recognized
+'1d'::NUMBER => ERR 100038 22018 Numeric value '1d' is not recognized
+'000012'::NUMBER(2,0) => ["12","12","12"] NUMBER(2,0)[SB1]
+'1.'::NUMBER(5,2) => ["1.00","1.00","1.00"] NUMBER(5,2)[SB1]
+'-.5'::NUMBER => ["-1","-1","-1"] NUMBER(38,0)[SB1]
+'-0.4999999999999999999999999999999999999999'::NUMBER => ["0","0","0"] NUMBER(38,0)[SB1]
+'12.3456789012345678901234567890123456789012'::NUMBER(10,2) => ["12.35","12.35","12.35"] NUMBER(10,2)[SB2]
+'1.5E2'::NUMBER => ["150","150","150"] NUMBER(38,0)[SB2]
+'1.5e-3'::NUMBER(10,4) => ["0.0015","0.0015","0.0015"] NUMBER(10,4)[SB1]
+'.'::FLOAT => ERR 100038 22018 Numeric value '.' is not recognized
+'e3'::FLOAT => ERR 100038 22018 Numeric value 'e3' is not recognized
+'1e'::FLOAT => ERR 100038 22018 Numeric value '1e' is not recognized
+'0x1A'::FLOAT => ["26","26","26"] FLOAT[DOUBLE]
+'0X1a.8'::FLOAT => ["26.5","26.5","26.5"] FLOAT[DOUBLE]
+'-0x1A'::FLOAT => ["-26","-26","-26"] FLOAT[DOUBLE]
+'1d'::FLOAT => ["1","1","1"] FLOAT[DOUBLE]
+'1D'::FLOAT => ["1","1","1"] FLOAT[DOUBLE]
+'1.5f'::FLOAT => ["1.5","1.5","1.5"] FLOAT[DOUBLE]
+'1e400'::FLOAT => ["inf","inf","inf"] FLOAT[DOUBLE]
+'-1e400'::FLOAT => ["-inf","-inf","-inf"] FLOAT[DOUBLE]
+'1e-400'::FLOAT => ["0","0","0"] FLOAT[DOUBLE]
+'+infinity'::FLOAT => ["inf","inf","inf"] FLOAT[DOUBLE]
+'-nan'::FLOAT => ["NaN","NaN","NaN"] FLOAT[DOUBLE]
+'+nan'::FLOAT => ["NaN","NaN","NaN"] FLOAT[DOUBLE]
+'INF'::FLOAT => ["inf","inf","inf"] FLOAT[DOUBLE]
+'iNf'::FLOAT => ["inf","inf","inf"] FLOAT[DOUBLE]
+'NAN'::FLOAT => ["NaN","NaN","NaN"] FLOAT[DOUBLE]
+'\t1\n'::FLOAT => ["1","1","1"] FLOAT[DOUBLE]
+'.5'::FLOAT => ["0.5","0.5","0.5"] FLOAT[DOUBLE]
+'5.'::FLOAT => ["5","5","5"] FLOAT[DOUBLE]
+'+5'::FLOAT => ["5","5","5"] FLOAT[DOUBLE]
+'-0'::FLOAT => ["-0","-0","-0"] FLOAT[DOUBLE]
+'0x'::FLOAT => ERR 100038 22018 Numeric value '0x' is not recognized
+'1p3'::FLOAT => ERR 100038 22018 Numeric value '1p3' is not recognized
+'0x1p3'::FLOAT => ["8","8","8"] FLOAT[DOUBLE]
+'1_0'::FLOAT => ERR 100038 22018 Numeric value '1_0' is not recognized
+TRY_CAST('.' AS NUMBER) => ["0","0","0"] NUMBER(38,0)[SB1]
+TRY_CAST('0x1A' AS FLOAT) => ["26","26","26"] FLOAT[DOUBLE]
+TRY_CAST('1d' AS FLOAT) => ["1","1","1"] FLOAT[DOUBLE]
+TRY_TO_NUMBER('.') => ["0","0","0"] NUMBER(38,0)[SB1]
+TRY_TO_NUMBER('1e40') => ["-","-","-"] NUMBER(38,0)[SB16]
+TRY_TO_NUMBER('100', 2) => ["-","-","-"] NUMBER(2,0)[SB1]
+TRY_TO_NUMBER('1', 0) => ["-","-","-"] NUMBER(0,0)[SB1]
+snowmock: ERR SNOWMOCK-0001
+TRY_TO_NUMBER('1.005', 10, 2) => ["1.01","1.01","1.01"] NUMBER(10,2)[SB1]
+TRY_TO_DOUBLE('1e400') => ["inf","inf","inf"] FLOAT[DOUBLE]
+TO_NUMBER('  1  ', 1) => ["1","1","1"] NUMBER(1,0)[SB1]
+TO_NUMBER('-99.5', 2) => ERR 100039 22003 Numeric value '-99.5' is out of range
+TO_NUMBER('99.4', 2) => ["99","99","99"] NUMBER(2,0)[SB1]
+TO_NUMBER(0.99, 2, 2) => ["0.99","0.99","0.99"] NUMBER(2,2)[SB1]
+TO_NUMBER(-12.345::NUMBER(10,3), 10, 2) => ["-12.35","-12.35","-12.35"] NUMBER(10,2)[SB2]
+TO_NUMBER(1e3::FLOAT) => ["1000","1000","1000"] NUMBER(38,0)[SB2]
+TO_NUMBER(2.5::FLOAT) => ["3","3","3"] NUMBER(38,0)[SB1]
+TO_NUMBER(-2.5::FLOAT) => ["-3","-3","-3"] NUMBER(38,0)[SB16]
+TO_NUMBER(2.675::FLOAT, 10, 2) => ["2.67","2.67","2.67"] NUMBER(10,2)[SB2]
+TO_NUMBER(1.005::FLOAT, 10, 2) => ["1.00","1.00","1.00"] NUMBER(10,2)[SB1]
+TO_NUMBER(0.1::FLOAT, 38, 20) => ["0.10000000000000000555","0.10000000000000000555","0.10000000000000000555"] NUMBER(38,20)[SB16]
+TO_NUMBER(12345678901234567890::NUMBER(20,0)) => ["12345678901234567890","12345678901234567890","12345678901234567890"] NUMBER(38,0)[SB16]
+PARSE_JSON('"1.5"')::NUMBER(10,2) => ["1.50","1.50","1.50"] NUMBER(10,2)[SB8]
+PARSE_JSON('1.55')::NUMBER(10,1) => ["1.6","1.6","1.6"] NUMBER(10,1)[SB8]
+PARSE_JSON('1.55e0')::NUMBER(10,1) => ["1.6","1.6","1.6"] NUMBER(10,1)[SB8]
+TO_NUMBER(PARSE_JSON('1234'), 3) => ERR 100046 22003 Number out of representable range: type FIXED, value 1234
+snowmock: ERR 100039 22003 Numeric value '1234' is out of range
+PARSE_JSON('1234')::NUMBER(3,0) => ERR 100046 22003 Number out of representable range: type FIXED, value 1234
+snowmock: ERR 100039 22003 Numeric value '1234' is out of range
+TO_NUMBER(PARSE_JSON('1234.5'), 10, 2) => ["1234.50","1234.50","1234.50"] NUMBER(10,2)[SB8]
+TO_NUMBER(PARSE_JSON('false'), 10, 2) => ["0.00","0.00","0.00"] NUMBER(10,2)[SB8]
+PARSE_JSON('true')::NUMBER(10,2) => ["1.00","1.00","1.00"] NUMBER(10,2)[SB8]
+PARSE_JSON('true')::FLOAT => ["1","1","1"] FLOAT[DOUBLE]
+TRUE::NUMBER(10,2) => ["1.00","1.00","1.00"] NUMBER(10,2)[SB8]
+snowmock: ERR SNOWMOCK-0001
+TRY_CAST(TRUE AS NUMBER) => ERR 1065 22023 SQL compilation error:\nFunction TRY_CAST cannot be used with arguments of types BOOLEAN and NUMBER(38,0)
+snowmock: ERR SNOWMOCK-0001
+TO_NUMBER(o) => ["1","-","0"] NUMBER(38,0)[SB16]
+TO_NUMBER(n) => ["256","-","224"] NUMBER(38,0)[SB2]
+TO_NUMBER(f) => ["2","-","0"] NUMBER(38,0)[SB16]
+TO_NUMBER(f, 10, 2) => ["1.50","-","0.00"] NUMBER(10,2)[SB8]
+TO_DOUBLE(n) => ["256","-","224"] FLOAT[DOUBLE]
+TO_DOUBLE(f) => ["1.5","-","0"] FLOAT[DOUBLE]
+TO_NUMBER(m) => ["-","-","-"] NUMBER(38,0)[SB1]
+TO_DOUBLE(m) => ["-","-","-"] FLOAT[DOUBLE]
+TRY_TO_NUMBER(u) => ["-","-","-"] NUMBER(38,0)[SB16]
+TRY_TO_DOUBLE(u) => ["-","-","-"] FLOAT[DOUBLE]
+TRY_TO_NUMBER(u, 10, 2) => ["-","-","-"] NUMBER(10,2)[SB8]
+TRY_TO_DOUBLE(f) => ["1.5","-","0"] FLOAT[DOUBLE]
+TO_NUMBER(v) => ERR 100071 22000 Failed to cast variant value {"a":1} to FIXED
+TO_DOUBLE(v) => ERR 100071 22000 Failed to cast variant value {"a":1} to REAL
+TO_NUMBER(u) => ERR 100038 22018 Numeric value 'ab' is not recognized
+TO_NUMBER(d) => ERR 1007 22023 SQL compilation error:\ninvalid type [TO_NUMBER(K.D)] for parameter 'TO_NUMBER'
+TO_DOUBLE(o) => ERR 1007 22023 SQL compilation error:\ninvalid type [TO_DOUBLE(K.O)] for parameter 'TO_DOUBLE'
+TO_DOUBLE(b) => ERR 1007 22023 SQL compilation error:\ninvalid type [TO_DOUBLE(K.B)] for parameter 'TO_DOUBLE'
+TO_NUMBER(t) => ERR 1007 22023 SQL compilation error:\ninvalid type [TO_NUMBER(K.T)] for parameter 'TO_NUMBER'
+TO_NUMBER(n, 3) => ["256","-","224"] NUMBER(3,0)[SB2]
+TO_NUMBER(n, 2) => ERR 100046 22003 Number out of representable range: type FIXED[SB2](2,0){nullable}, value 256
+TO_NUMBER(IFF(id = 1, '12.5', '-3'), 10, 1) => ["12.5","-3.0","-3.0"] NUMBER(10,1)[SB8]
+TO_DOUBLE(IFF(id = 1, '12.5', '-3')) => ["12.5","-3","-3"] FLOAT[DOUBLE]
+TO_DECIMAL(n, 10, 2) => ["256.00","-","224.00"] NUMBER(10,2)[SB2]
+TO_NUMERIC(n, 10, 2) => ["256.00","-","224.00"] NUMBER(10,2)[SB2]
+TRY_TO_DECIMAL(IFF(id = 1, '12.5', 'x'), 10, 1) => ["12.5","-","-"] NUMBER(10,1)[SB8]
+TRY_TO_NUMERIC('7') => ["7","7","7"] NUMBER(38,0)[SB1]
+TRY_TO_NUMERIC('7', 39, 0) => ERR 1854 22023 Invalid number precision 39 in cast function 'TO_NUMERIC', must be between 1 and 38.
+TRY_TO_NUMBER('7', 5, 6) => ERR 1855 22023 Invalid number scale 6 in cast function 'TO_NUMBER', must be between 0 and 5.
+TRY_TO_NUMBER() => ERR 938 22023 SQL compilation error: error line 1 at position 137\nnot enough arguments for function [TRY_TO_NUMBER()], expected 1, got 0
+TRY_TO_DOUBLE() => ERR 938 22023 SQL compilation error: error line 1 at position 137\nnot enough arguments for function [TRY_TO_DOUBLE()], expected 1, got 0
+TRY_TO_NUMBER('a', 1, 0, 0) => ERR 937 22023 SQL compilation error: error line 1 at position 137\ninvalid argument for function [TO_NUMBER] unexpected argument [0] at position 3,
+TRY_TO_NUMBER(o) => ERR 1065 22023 SQL compilation error:\nFunction TRY_CAST cannot be used with arguments of types BOOLEAN and NUMBER(38,0)
+TRY_TO_NUMBER(v) => ERR 1065 22023 SQL compilation error:\nFunction TRY_CAST cannot be used with arguments of types VARIANT and NUMBER(38,0)
+TRY_TO_NUMBER(n) => ["256","-","224"] NUMBER(38,0)[SB2]
+TRY_TO_NUMBER(n::varchar, 2) => ["-","-","-"] NUMBER(2,0)[SB1]
+TRY_TO_DOUBLE(n) => ERR 1065 22023 SQL compilation error:\nFunction TRY_CAST cannot be used with arguments of types NUMBER(38,0) and FLOAT
+TO_NUMBER('7', 38, 37) => ["7.0000000000000000000000000000000000000","7.0000000000000000000000000000000000000","7.0000000000000000000000000000000000000"] NUMBER(38,37)[SB16]
+TO_NUMBER('7', 38, 38) => ERR 1855 22023 Invalid number scale 38 in cast function 'TO_NUMBER', must be between 0 and 37.
+TO_NUMBER('12', 38, 37) => ERR 100039 22003 Numeric value '12' is out of range
+TO_NUMBER(NULL, 5, 2) => ["-","-","-"] NUMBER(5,2)[SB1]
+TO_DOUBLE(NULL) => ["-","-","-"] FLOAT[DOUBLE]
+TO_NUMBER(NULL::DATE) => ERR 1007 22023 SQL compilation error:\ninvalid type [TO_NUMBER(SYSTEM$NULL_TO_DATE(NULL))] for parameter 'TO_NUMBER'
+snowmock: ERR 1007 22023 SQL compilation error:\ninvalid type [TO_NUMBER(NULL)] for parameter 'TO_NUMBER'
+TO_NUMBER(NULL::VARCHAR, 3) => ["-","-","-"] NUMBER(3,0)[SB1]
+TO_NUMBER(5, 1+1) => ERR 1015 22023 SQL compilation error:\nargument 2 to function TO_NUMBER needs to be constant, found '1 + 1'
+snowmock: ERR 1015 22023 SQL compilation error:\nargument 2 to function TO_NUMBER needs to be constant, found 'snowmock_add(Int64(1),Int64(1),Int64(2),Int64(0))'
+TO_NUMBER(5, 3::INT) => ERR 1015 22023 SQL compilation error:\nargument 2 to function TO_NUMBER needs to be constant, found 'CAST(3 AS NUMBER(38,0))'
+snowmock: ERR 1015 22023 SQL compilation error:\nargument 2 to function TO_NUMBER needs to be constant, found 'Int64(3)'
+TO_NUMBER(5, 3.0) => ["5","5","5"] NUMBER(3,0)[SB1]
+TO_NUMBER('123456', 3) => ERR 100039 22003 Numeric value '123456' is out of range
+TO_NUMBER(123456, 3) => ERR 100046 22003 Number out of representable range: type FIXED[SB4](3,0){not null}, value 123456
+TO_NUMBER('1', 0) => ERR 100039 22003 Numeric value '1' is out of range
+snowmock: ERR SNOWMOCK-0001
+TO_NUMBER('1', 2.5) => ERR 1016 22023 SQL compilation error:\nargument 2 to function TO_NUMBER needs to be an integer, found: '2.5'
+TO_NUMBER('1', NULL) => ERR 1016 22023 SQL compilation error:\nargument 2 to function TO_NUMBER needs to be an integer, found: 'null'
+TO_NUMBER('1', 5, NULL) => ERR 1016 22023 SQL compilation error:\nargument 3 to function TO_NUMBER needs to be an integer, found: 'null'
+TO_NUMBER('1', -1) => ERR 1854 22023 Invalid number precision -1 in cast function 'TO_NUMBER', must be between 1 and 38.
+TO_NUMBER() => ERR 938 22023 SQL compilation error: error line 1 at position 7\nnot enough arguments for function [TO_NUMBER()], expected 1, got 0
+TO_DECIMAL() => ERR 938 22023 SQL compilation error: error line 1 at position 7\nnot enough arguments for function [TO_DECIMAL()], expected 1, got 0
+TO_NUMBER('1', 1, 0, 0) => ERR 937 22023 SQL compilation error: error line 1 at position 7\ninvalid argument for function [TO_NUMBER] unexpected argument [0] at position 3,
+TO_NUMBER(1e40::FLOAT) => ERR 100046 22003 Number out of representable range: type FIXED[SB16](38,0){not null}, value 1e+40
+TO_NUMBER('99999999999999999999999999999999999999.9') => ERR 100039 22003 Numeric value '99999999999999999999999999999999999999.9' is out of range
+TO_NUMBER(99.995::NUMBER(5,3), 4, 2) => ERR 100046 22003 Number out of representable range: type FIXED[SB2](4,2){not null}, value 99.995
+snowmock: ERR 100046 22003 Number out of representable range: type FIXED[SB2](4,2){not null}, value 100
+TO_NUMBER(1234.5::FLOAT, 3) => ERR 100046 22003 Number out of representable range: type FIXED[SB2](3,0){not null}, value 1234.5
+TO_NUMBER(TRUE, 1, 1) => ERR 100046 22003 Number out of representable range: type FIXED[SB1](1,1){nullable}, value 1
+snowmock: ERR 100046 22003 Number out of representable range: type FIXED[SB1](1,1){not null}, value 1
+TO_NUMBER(PARSE_JSON('"abc"')) => ERR 100071 22000 Failed to cast variant value "abc" to FIXED
+TO_NUMBER(PARSE_JSON('[1]')) => ERR 100071 22000 Failed to cast variant value [1] to FIXED
+TO_NUMBER(PARSE_JSON('"1234"'), 3) => ERR 100071 22000 Failed to cast variant value "1234" to FIXED
+snowmock: ERR 100039 22003 Numeric value '1234' is out of range
+TO_DOUBLE(PARSE_JSON('"abc"')) => ERR 100071 22000 Failed to cast variant value "abc" to REAL
+TO_NUMBER(ARRAY_CONSTRUCT(1)) => ERR 1007 22023 SQL compilation error:\ninvalid type [TO_NUMBER(ARRAY_CONSTRUCT(1))] for parameter 'TO_NUMBER'
+snowmock: ERR 1007 22023 SQL compilation error:\ninvalid type [TO_NUMBER(ARRAY_CONSTRUCT(INT64(1)))] for parameter 'TO_NUMBER'
+TRY_TO_NUMBER(5) => ERR 1065 22023 SQL compilation error:\nFunction TRY_CAST cannot be used with arguments of types NUMBER(1,0) and NUMBER(38,0)
+TRY_TO_NUMBER(5.5::FLOAT) => ERR 1065 22023 SQL compilation error:\nFunction TRY_CAST cannot be used with arguments of types FLOAT and NUMBER(38,0)
+TRY_TO_NUMBER(NULL) => ERR 1065 22023 SQL compilation error:\nFunction TRY_CAST cannot be used with arguments of types NULL and NUMBER(38,0)
+TRY_TO_NUMBER(CURRENT_DATE()) => ERR 1007 22023 SQL compilation error:\ninvalid type [TRY_TO_NUMBER(CURRENT_DATE())] for parameter 'TO_NUMBER'
+TRY_TO_DOUBLE(TRUE) => ERR 1007 22023 SQL compilation error:\ninvalid type [TRY_TO_DOUBLE(TRUE)] for parameter 'TO_DOUBLE'
+TRY_TO_DOUBLE(PARSE_JSON('1')) => ERR 1065 22023 SQL compilation error:\nFunction TRY_CAST cannot be used with arguments of types VARIANT and FLOAT
+TRY_TO_DOUBLE(NULL) => ERR 1065 22023 SQL compilation error:\nFunction TRY_CAST cannot be used with arguments of types NULL and FLOAT
+TO_DOUBLE('1e400') => ["inf","inf","inf"] FLOAT[DOUBLE]
+TO_DOUBLE('  nan  ') => ["NaN","NaN","NaN"] FLOAT[DOUBLE]
+TO_DOUBLE('0x1A') => ["26","26","26"] FLOAT[DOUBLE]
+TO_DOUBLE(TRUE) => ERR 1007 22023 SQL compilation error:\ninvalid type [TO_DOUBLE(TRUE)] for parameter 'TO_DOUBLE'
+TO_DOUBLE(PARSE_JSON('true')) => ["1","1","1"] FLOAT[DOUBLE]
+TO_NUMBER(PARSE_JSON('true')) => ["1","1","1"] NUMBER(38,0)[SB1]
+TO_NUMBER(TRUE) => ["1","1","1"] NUMBER(38,0)[SB1]

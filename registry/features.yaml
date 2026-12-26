@@ -1514,8 +1514,8 @@
 - { id: 'fn.to_char', kind: function, name: 'TO_CHAR , TO_VARCHAR', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_char', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.to_date', kind: function, name: 'TO_DATE , DATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_date', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.to_decfloat', kind: function, name: 'TO_DECFLOAT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_decfloat', level: L0, crate: null }
-- { id: 'fn.to_decimal', kind: function, name: 'TO_DECIMAL , TO_NUMBER , TO_NUMERIC', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_decimal', level: L0, crate: null }
-- { id: 'fn.to_double', kind: function, name: 'TO_DOUBLE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_double', level: L0, crate: null }
+- { id: 'fn.to_decimal', kind: function, name: 'TO_DECIMAL , TO_NUMBER , TO_NUMERIC', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_decimal', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
+- { id: 'fn.to_double', kind: function, name: 'TO_DOUBLE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_double', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.to_file', kind: function, name: 'TO_FILE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_file', level: L0, crate: null }
 - { id: 'fn.to_geography', kind: function, name: 'TO_GEOGRAPHY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_geography', level: L0, crate: null }
 - { id: 'fn.to_geometry', kind: function, name: 'TO_GEOMETRY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_geometry', level: L0, crate: null }
@@ -1547,8 +1547,8 @@
 - { id: 'fn.try_to_boolean', kind: function, name: 'TRY_TO_BOOLEAN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_to_boolean', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.try_to_date', kind: function, name: 'TRY_TO_DATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_to_date', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.try_to_decfloat', kind: function, name: 'TRY_TO_DECFLOAT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_to_decfloat', level: L0, crate: null }
-- { id: 'fn.try_to_decimal', kind: function, name: 'TRY_TO_DECIMAL, TRY_TO_NUMBER, TRY_TO_NUMERIC', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_to_decimal', level: L0, crate: null }
-- { id: 'fn.try_to_double', kind: function, name: 'TRY_TO_DOUBLE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_to_double', level: L0, crate: null }
+- { id: 'fn.try_to_decimal', kind: function, name: 'TRY_TO_DECIMAL, TRY_TO_NUMBER, TRY_TO_NUMERIC', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_to_decimal', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
+- { id: 'fn.try_to_double', kind: function, name: 'TRY_TO_DOUBLE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_to_double', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.try_to_file', kind: function, name: 'TRY_TO_FILE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_to_file', level: L0, crate: null }
 - { id: 'fn.try_to_geography', kind: function, name: 'TRY_TO_GEOGRAPHY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_to_geography', level: L0, crate: null }
 - { id: 'fn.try_to_geometry', kind: function, name: 'TRY_TO_GEOMETRY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_to_geometry', level: L0, crate: null }
