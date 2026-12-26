@@ -535,7 +535,7 @@ fn a_record_without_the_keys_that_are_read_is_still_a_row() {
 }
 
 #[test]
-fn a_removed_file_does_not_make_inferred_columns_nullable() {
+fn infer_schema_fails_for_a_listed_file_that_is_gone() {
     let f = Fixture::new();
     f.run("create stage p");
     f.run("create file format pq type = parquet");
@@ -546,12 +546,8 @@ fn a_removed_file_does_not_make_inferred_columns_nullable() {
         )])
     };
     f.put_bytes("PUT file:///a @p/i", "a.parquet", id());
-    f.put_bytes("PUT file:///b @p/i", "b.parquet", id());
-    let sql = "SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => '@p/i', FILE_FORMAT => 'pq'))";
-    let nullable =
-        |f: &Fixture| -> Vec<String> { f.texts(sql).iter().map(|row| row[2].clone()).collect() };
-    let before = nullable(&f);
     let files = f.svc.stages.list("named").unwrap();
     f.svc.stages.remove_bytes(&files[0].key).unwrap();
-    assert_eq!(nullable(&f), before);
+    let sql = "SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => '@p/i', FILE_FORMAT => 'pq'))";
+    assert_eq!(f.error(sql).code, "091016");
 }
