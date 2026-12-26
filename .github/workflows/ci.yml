@@ -36,6 +36,7 @@ jobs:
       terraform: ${{ steps.filter.outputs.terraform }}
       python: ${{ steps.filter.outputs.python }}
       jdbc: ${{ steps.filter.outputs.jdbc }}
+      go: ${{ steps.filter.outputs.go }}
       docker-tools: ${{ steps.filter.outputs.docker-tools }}
       release-watch: ${{ steps.filter.outputs.release-watch }}
       # A release-please PR only bumps versions and the changelog: its code is
@@ -72,6 +73,9 @@ jobs:
             jdbc:
               - '.github/workflows/ci.yml'
               - 'clients/jdbc/**'
+            go:
+              - '.github/workflows/ci.yml'
+              - 'clients/go/**'
             # The slim image on PRs: its build, or the dependency set it
             # compiles, changed. Code-only changes are built on main.
             docker:
@@ -180,7 +184,7 @@ jobs:
 
   # Builds the server once for every e2e job (#80). The ci profile keeps line
   # tables only, so the binary is small enough to hand on as an artifact.
-  # The e2e jobs (Node, Terraform, Python, JDBC) run when Rust code or their own
+  # The e2e jobs (Node, Terraform, Python, JDBC, Go) run when Rust code or their own
   # client changed, and always when started by hand (Actions > ci > Run
   # workflow). They are not required checks: look at them before merging.
   build:
@@ -189,7 +193,7 @@ jobs:
       github.event_name == 'workflow_dispatch' || (needs.changes.outputs.release != 'true'
       && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.node == 'true'
       || needs.changes.outputs.terraform == 'true' || needs.changes.outputs.python == 'true'
-      || needs.changes.outputs.jdbc == 'true'))
+      || needs.changes.outputs.jdbc == 'true' || needs.changes.outputs.go == 'true'))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -315,6 +319,28 @@ jobs:
         with:
           path: clients/jdbc/target
           key: ${{ steps.driver.outputs.cache-primary-key }}
+
+  # The official Go driver, unmodified, against snowmock (#480).
+  e2e-go:
+    needs: [changes, build]
+    if: >-
+      github.event_name == 'workflow_dispatch' || (needs.changes.outputs.release != 'true'
+      && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.go == 'true'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: snowmock-bin, path: bin }
+      - run: chmod +x bin/snowmock  # artifacts don't keep the executable bit
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: clients/go/go.mod
+          cache-dependency-path: clients/go/go.sum
+      - run: go test ./...
+        working-directory: clients/go
+        env:
+          SNOWMOCK_BIN: ${{ github.workspace }}/bin/snowmock
 
   docker-slim:
     needs: changes

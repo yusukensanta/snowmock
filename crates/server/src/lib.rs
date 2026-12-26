@@ -18,6 +18,7 @@ use tower_http::trace::TraceLayer;
 
 mod client;
 pub mod config;
+mod go_names;
 mod routes;
 mod storage;
 mod wire;

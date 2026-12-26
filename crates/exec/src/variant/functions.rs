@@ -44,7 +44,7 @@ pub(super) const TO_VARIANT: &str = "to_variant";
 pub(super) const TO_OBJECT: &str = "to_object";
 pub(super) const TO_ARRAY: &str = "to_array";
 pub(super) const TO_JSON: &str = "to_json";
-pub(super) const SCALAR: &str = "snowmock_variant_scalar";
+pub(crate) const SCALAR: &str = "snowmock_variant_scalar";
 /// The zone of a call that has not been given the session's ([`set_zone`]).
 const DEFAULT_ZONE: &str = "+00:00";
 /// A `TIMESTAMP_LTZ` as a `VARIANT`, with the offset that a time zone, the

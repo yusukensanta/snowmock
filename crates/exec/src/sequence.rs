@@ -40,7 +40,8 @@ const PRECISION: u8 = 19;
 pub trait Sequences: Send + Sync + std::fmt::Debug {
     /// Takes `count` values: the first one and the step to the next. `name`
     /// is a sequence (database, schema, name) or, with a fourth part, an
-    /// `AUTOINCREMENT` / `IDENTITY` column of a table.
+    /// `AUTOINCREMENT` / `IDENTITY` column of a table. A fifth part says whose
+    /// temporary table it is.
     ///
     /// # Errors
     /// When the sequence or column doesn't exist (any more) or has run out
@@ -57,7 +58,11 @@ pub(crate) fn register(ctx: &SessionContext, source: Option<Arc<dyn Sequences>>)
         ctx.register_udf(ScalarUDF::from(NextVal {
             source,
             signature: Signature::one_of(
-                vec![TypeSignature::Any(3), TypeSignature::Any(4)],
+                vec![
+                    TypeSignature::Any(3),
+                    TypeSignature::Any(4),
+                    TypeSignature::Any(5),
+                ],
                 Volatility::Volatile,
             ),
         }));
@@ -98,7 +103,7 @@ impl ScalarUDFImpl for NextVal {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let mut name = Vec::with_capacity(4);
+        let mut name = Vec::with_capacity(5);
         for arg in &args.args {
             let ColumnarValue::Scalar(part) = arg else {
                 return internal_err!("{NEXTVAL_FUNCTION} takes constant names");
