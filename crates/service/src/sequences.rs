@@ -18,9 +18,9 @@ use snowmock_core::{SfError, SfResult, SfType, Timestamp};
 use snowmock_exec::variant::json::{self, Duplicates, Json};
 use snowmock_exec::{Sequences, TableInput};
 use snowmock_sql::{
-    EngineExpr, ObjName, Relation, SequenceName, SqlQuery, default_reference, engine_expr,
-    engine_expr_with_sequences, expr_sequences, is_large, nextval_call, stack_size,
-    string_constant,
+    EngineExpr, ObjName, Relation, SequenceName, SqlQuery, default_reference,
+    default_session_calls, default_with_session, engine_expr, engine_expr_with_sequences,
+    expr_sequences, is_large, nextval_call, stack_size, string_constant,
 };
 
 use crate::catalog_exec::CatalogExec;
@@ -448,6 +448,17 @@ impl CatalogExec<'_> {
             ])));
         }
         let stack = stack_size(default);
+        // The context functions of a default read the session that writes.
+        let answered = match on_stack(stack, || default_session_calls(default))? {
+            Some(calls) => {
+                let (values, roles) = self.answers(&calls)?;
+                Some(on_stack(stack, || {
+                    default_with_session(default, &values, &roles)
+                })??)
+            }
+            None => None,
+        };
+        let default = answered.as_deref().unwrap_or(default);
         if !default.to_ascii_uppercase().contains("NEXTVAL") {
             return on_stack(stack, || engine_expr(default).map(form))?;
         }

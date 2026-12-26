@@ -106,6 +106,8 @@ pub(crate) struct CatalogExec<'a> {
     /// Bind variables sent with the statement, by position.
     pub binds: &'a std::collections::BTreeMap<usize, crate::Bind>,
     pub context: &'a mut SessionContext,
+    /// What the context functions read beside it.
+    pub facts: crate::context::Facts<'a>,
     /// Session-level parameter values (sent at login or set by `ALTER
     /// SESSION`), by upper-case name.
     pub session_parameters: &'a std::collections::BTreeMap<String, String>,

@@ -620,3 +620,13 @@ def test_context_functions_of_the_connection(connect):
     assert client.startswith("PythonConnector ")
     assert address == "127.0.0.1"
     assert statement.startswith("select current_client()")
+
+
+def test_context_functions_in_statements(connect):
+    with connect(user="alice", role="sysadmin") as conn, conn.cursor() as cur:
+        cur.execute("create or replace database py_ctx")
+        cur.execute("create table t (who varchar default current_user(), r varchar)")
+        cur.execute("insert into t (r) values (current_role())")
+        cur.execute("create view v as select who, r, current_schema() s from t")
+        row = cur.execute("select * from v where who = current_user()").fetchone()
+    assert row == ("ALICE", "SYSADMIN", "PUBLIC")

@@ -24,7 +24,8 @@ use snowmock_exec::{
     Target, stack_for,
 };
 use snowmock_sql::{
-    BindLiteral, Compiled, ObjName, SqlQuery, VariableRef, is_large, view_comments,
+    BindLiteral, Compiled, ContextFunction, ObjName, SessionCalls, SqlQuery, VariableRef, is_large,
+    view_comments,
 };
 use snowmock_storage::PartitionInfo;
 
@@ -81,6 +82,10 @@ fn bind_literal(bind: &Bind, row: Option<usize>) -> SfResult<BindLiteral> {
     let (_, v) = bind.convert(value.as_deref())?;
     literal(v)
 }
+
+/// What a session answers to context functions: their values, and the roles in
+/// use.
+pub(crate) type Answers = (Vec<(ContextFunction, BindLiteral)>, Vec<String>);
 
 /// The engine's view of a table's columns. A column's DEFAULT is also what
 /// partitions written before the column was added hold in it.
@@ -276,6 +281,8 @@ impl CatalogExec<'_> {
         action: &str,
         target: Option<&TableInput>,
     ) -> SfResult<(String, Vec<TableInput>)> {
+        let answered = self.with_session(query, 0)?;
+        let query = answered.as_ref().unwrap_or(query);
         let per_row = self.with_getnextval(query)?;
         let query = per_row.as_ref().unwrap_or(query);
         let sequenced = self.with_sequences(query, target);
@@ -288,6 +295,11 @@ impl CatalogExec<'_> {
             0
         };
         let query = expanded.as_ref().and_then(Expanded::query).unwrap_or(query);
+        let in_views = match &expanded {
+            Some(_) => self.with_session(query, depth)?,
+            None => None,
+        };
+        let query = in_views.as_ref().unwrap_or(query);
         let mut names: Vec<(ObjName, [String; 3])> = Vec::new();
         let mut inputs: Vec<TableInput> = Vec::new();
         for name in Self::catalog_tables(query) {
@@ -357,10 +369,42 @@ impl CatalogExec<'_> {
         Ok((sql, inputs))
     }
 
+    /// What the session answers to the context functions `query` calls.
+    pub(crate) fn answers(&self, calls: &SessionCalls) -> SfResult<Answers> {
+        let mut values = Vec::new();
+        for f in &calls.functions {
+            let value = crate::context::value(self.facts, self.context, self.store, *f)?;
+            let text = match value {
+                Value::Text(t) => Some(t),
+                _ => None,
+            };
+            let ty = "VARCHAR(134217728)".to_string();
+            values.push((*f, BindLiteral::Cast { text, ty }));
+        }
+        let roles = if calls.roles {
+            let roles = crate::context::roles_in_use(self.context, self.store)?;
+            roles.into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        Ok((values, roles))
+    }
+
+    /// `query` with the context functions answered, `None` if it calls none.
+    /// A view's are in it only when the view has been put in, so this is done
+    /// after [`Self::with_views`]. `depth`: the stack its trees need.
+    fn with_session(&self, query: &SqlQuery, depth: usize) -> SfResult<Option<SqlQuery>> {
+        let Some(calls) = on_stack(depth, || query.session_calls())? else {
+            return Ok(None);
+        };
+        let (values, roles) = self.answers(&calls)?;
+        on_stack(depth, || query.with_session(&values, Some(&roles)))?.map(Some)
+    }
+
     /// The query with `$name` and `GETVARIABLE('name')` replaced by the
     /// session's variables.
     fn with_variables(&self, query: &SqlQuery) -> SfResult<SqlQuery> {
-        query.with_variables(&|reference, at| match reference {
+        let query = query.with_variables(&|reference, at| match reference {
             VariableRef::GetComputed(arg) => {
                 let name = self.constant_text(arg)?;
                 Ok(crate::variables::get_literal(
@@ -369,7 +413,9 @@ impl CatalogExec<'_> {
                 ))
             }
             other => crate::variables::reference(self.variables, other, at),
-        })
+        })?;
+        // And the context functions, which the engine doesn't have either.
+        Ok(self.with_session(&query, 0)?.unwrap_or(query))
     }
 
     /// The text `arg`, the argument of `GETVARIABLE`, computes: the engine

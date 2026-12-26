@@ -17,7 +17,9 @@ use snowmock_catalog::information_schema::SCHEMA;
 use snowmock_catalog::{CatalogObject, MetadataStore, ObjectKey};
 use snowmock_core::stack::on_stack;
 use snowmock_core::{SfError, SfResult};
-use snowmock_sql::{ObjName, SqlQuery, ViewDefinition, view_definition};
+use snowmock_sql::{
+    BindLiteral, ContextFunction, ObjName, SqlQuery, ViewDefinition, view_definition,
+};
 
 use crate::info_schema::missing;
 
@@ -200,8 +202,33 @@ impl Views<'_> {
                 ],
             })
         };
+        // In a view the database, the schema and the search path are the
+        // view's (recorded 2026-12-26); the rest is answered for the session
+        // that reads it.
+        let mut query = self.expand(&definition.query, &within, open)?;
+        if query.session_calls().is_some() {
+            let home = crate::SessionContext {
+                user: String::new(),
+                role: String::new(),
+                secondary_roles: false,
+                warehouse: None,
+                database: Some(database.clone()),
+                schema: Some(schema.clone()),
+            };
+            let path = crate::context::search_path(&home, self.store)?;
+            let text = |value: String| BindLiteral::Cast {
+                text: Some(value),
+                ty: "VARCHAR(134217728)".to_string(),
+            };
+            let own = [
+                (ContextFunction::Database, text(database.clone())),
+                (ContextFunction::Schema, text(schema.clone())),
+                (ContextFunction::Schemas, text(path)),
+            ];
+            query = query.with_session(&own, None)?;
+        }
         Ok(ViewDefinition {
-            query: self.expand(&definition.query, &within, open)?,
+            query,
             columns: definition.columns,
         })
     }

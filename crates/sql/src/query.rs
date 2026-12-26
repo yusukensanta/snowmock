@@ -203,6 +203,7 @@ impl VisitorMut for Normalize<'_> {
     }
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        crate::session_functions::call_current_user(expr);
         path_access(expr);
         semi_structured_constant(expr);
         sized_cast(expr);
