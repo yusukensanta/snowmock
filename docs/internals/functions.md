@@ -61,6 +61,9 @@ References: [POSITION](https://docs.snowflake.com/en/sql-reference/functions/pos
 - `::BOOLEAN` and an `INSERT` into a `BOOLEAN` column take a part of a word too (`'tr'`, `'ye'`), where Snowflake fails with `100037` (recorded for `TRY_CAST`).
 - The precision of a `BIT…` result differs for some constants: `BITOR(1.5, 1.25)` and `BITOR(-2.5, 0)` are `NUMBER(3,0)` on Snowflake and `NUMBER(2,0)` here. A value that rounds up to more digits than its type (`BITOR(99999999.99, 0)`) is returned as it is; not recorded on Snowflake.
 - A string with more than 38 digits fails with `100038` in the `BIT…` functions, and `WIDTH_BUCKET` counts 12 places of a string. Not recorded.
+- `WIDTH_BUCKET` over a `FLOAT` range that isn't finite, or with numbers too large to divide exactly, fails with `SNOWMOCK-0001`. Not recorded on Snowflake.
+- `BITSHIFTLEFT` can give -2^127, which has more digits than a `NUMBER(38,0)`. `ABS` of it gives it back, where Snowflake fails (recorded 2026-12-26), and other arithmetic on it fails with `SNOWMOCK-0001`.
+- A `VARIANT` in a `BIT…` function counts as a string from a column for the precision, so `BITAND(PARSE_JSON('5'), 1)` is `NUMBER(13,0)` here and `NUMBER(2,0)` for a JSON `null` on Snowflake.
 - A CTE with `UUID_STRING()` that is read twice has other values in each reading; on Snowflake both have the same (recorded).
 - Without a seed, a CTE with `RANDOM()` that is read twice has other numbers in each reading. On Snowflake both have the same.
 - `FACTORIAL` of 21 to 33 fails with `SNOWMOCK-0001` (#384).

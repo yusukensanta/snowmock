@@ -8,8 +8,8 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, AsArray, Decimal128Array};
-use arrow::compute::cast;
+use arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, StringArray};
+use arrow::compute::{CastOptions, cast, cast_with_options};
 use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Float64Type, i256};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::{
@@ -50,11 +50,34 @@ fn places(ty: &DataType) -> i8 {
     }
 }
 
+/// `array` as `to`, where a text that is no such number fails with `100038`.
+fn exact(array: &ArrayRef, to: &DataType) -> Result<ArrayRef> {
+    let options = CastOptions {
+        safe: false,
+        ..CastOptions::default()
+    };
+    cast_with_options(array, to, &options).map_err(|e| {
+        let texts = cast(array, &DataType::Utf8).ok();
+        let texts = texts.as_ref().map(AsArray::as_string::<i32>);
+        let wrong = texts.and_then(|texts| {
+            let mut texts = texts.iter().flatten();
+            texts.find(|text| {
+                let one: ArrayRef = Arc::new(StringArray::from(vec![*text]));
+                cast_with_options(&one, to, &options).is_err()
+            })
+        });
+        wrong.map_or_else(
+            || e.into(),
+            |text| failed(crate::cast::numeric_not_recognized(text)),
+        )
+    })
+}
+
 /// The values of `array` in units of `10^-scale`.
 fn units(array: &ArrayRef, scale: i8) -> Result<Vec<Option<i256>>> {
     let ten = |by: i8| i256::from_i128(10).wrapping_pow(u32::try_from(by).unwrap_or(0));
     let array = if array.data_type().is_string() {
-        cast(array, &DataType::Decimal128(38, PLACES))?
+        exact(array, &DataType::Decimal128(38, PLACES))?
     } else if matches!(array.data_type(), DataType::Decimal128(..)) {
         Arc::clone(array)
     } else {
@@ -115,7 +138,7 @@ fn buckets(call: &ScalarFunctionArgs, rows: usize) -> Result<Vec<Option<i128>>> 
     if arrays[..3].iter().any(|a| a.data_type().is_floating()) {
         let floats = arrays[..3]
             .iter()
-            .map(|a| Ok(cast(a, &DataType::Float64)?))
+            .map(|a| exact(a, &DataType::Float64))
             .collect::<Result<Vec<_>>>()?;
         let values: Vec<_> = floats
             .iter()
@@ -129,6 +152,11 @@ fn buckets(call: &ScalarFunctionArgs, rows: usize) -> Result<Vec<Option<i128>>> 
                 let [x, min, max] = [0, 1, 2].map(|i| values[i].value(row));
                 if n <= 0 || (min - max).abs() == 0.0 {
                     return Err(invalid(n, &min.to_string(), &max.to_string()));
+                }
+                // Not recorded, and the parts of such a range can't be computed.
+                if !(max - min).is_finite() {
+                    let what = "WIDTH_BUCKET over a range that isn't finite";
+                    return Err(failed(SfError::not_supported(what)));
                 }
                 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
                 let inside = || {
@@ -155,13 +183,16 @@ fn buckets(call: &ScalarFunctionArgs, rows: usize) -> Result<Vec<Option<i128>>> 
             if n <= 0 || min == max {
                 return Err(invalid(n, &text(min, scale), &text(max, scale)));
             }
-            let inside = || {
-                let part = x.wrapping_sub(min).checked_mul(i256::from_i128(n));
-                let part = part.and_then(|p| p.checked_div(max.wrapping_sub(min)));
-                part.and_then(i256::to_i128)
-                    .map_or(n, |p| p.saturating_add(1))
-            };
-            Ok(Some(bucket(x, min, max, n, inside)))
+            let part = x.wrapping_sub(min).checked_mul(i256::from_i128(n));
+            let part = part.and_then(|p| p.checked_div(max.wrapping_sub(min)));
+            let part = part.and_then(i256::to_i128);
+            // Outside the range the part isn't needed.
+            let found = bucket(x, min, max, n, || part.map_or(-1, |p| p.saturating_add(1)));
+            if found < 0 {
+                let what = "WIDTH_BUCKET with numbers of this size";
+                return Err(failed(SfError::not_supported(what)));
+            }
+            Ok(Some(found))
         })
         .collect()
 }

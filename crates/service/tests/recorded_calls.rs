@@ -261,3 +261,38 @@ fn a_random_uuid_is_new_each_time() {
 fn bits() {
     replay("bits", include_str!("recorded_calls/bits.txt"));
 }
+
+/// `WIDTH_BUCKET` and the `BIT…` functions fail where they can't answer.
+#[test]
+fn bit_and_bucket_arguments_are_read_exactly() {
+    let (svc, token) = session();
+    let run = |sql: &str| svc.execute(&token, sql);
+    for call in [
+        "width_bucket('abc', 0, 10, 5)",
+        "width_bucket(5, 'abc', 10, 5)",
+        "width_bucket('', 0, 10, 5)",
+        "width_bucket('abc', 0::float, 10, 5)",
+        "width_bucket(5, 0, parse_json('true'), 5)",
+    ] {
+        let error = run(&format!("select {call}")).err().unwrap().error;
+        assert_eq!(error.code, "100038", "{call}");
+    }
+    for call in [
+        "width_bucket(50000000000000000000000000000000000000, \
+         0.0000000000000000000000000000000000001, 90000000000000000000000000000000000000, 1000)",
+        "width_bucket(0, -1e308::float, 1e308::float, 4)",
+        "width_bucket(5, 'nan'::float, 10, 5)",
+    ] {
+        assert!(run(&format!("select {call}")).is_err(), "{call}");
+    }
+    let sql = "select bitor(parse_json('9007199254740993'), 0), \
+               width_bucket(parse_json('9007199254740993'), 9007199254740992, 9007199254740994, 2)";
+    let row = &run(sql).unwrap().rows[0];
+    let numbers = [9_007_199_254_740_993_i128, 2];
+    for (value, expected) in row.iter().zip(numbers) {
+        assert!(
+            matches!(value, Value::Number { unscaled, .. } if *unscaled == expected),
+            "{row:?}"
+        );
+    }
+}
