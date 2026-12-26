@@ -72,6 +72,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 - `EXCEPT DISTINCT`, `INTERSECT DISTINCT`, `MINUS DISTINCT` and an `OFFSET` without `LIMIT` or `FETCH` are `001003`, as on Snowflake (recorded 2026-12-26, #795). Up to v0.14.13 they ran.
 - `IS [NOT] NULL` of an expression that can fail fails with its error; up to v0.14.13 it answered without computing it over NOT NULL columns (#599).
 - `NaN` from float arithmetic is the one `NaN`; up to v0.14.13 `GROUP BY`, `DISTINCT`, joins and `ORDER BY` saw two (#794).
+- `PERCENTILE_CONT` works over a partition (#621).
 - `FILTER`, `TRANSFORM` and `REDUCE` work with lambdas ([functions](internals/functions.md)); an aggregate inside a lambda is refused with another code than Snowflake's.
 - Up to v0.14.13 an aggregate of a column and of its cast in one `SELECT` (`AVG(i), AVG(i::FLOAT)`) was refused, and `MEDIAN` of an integer was a `FLOAT` (#644). `GROUP BY` of keys that differ only by their casts (`v::INT, v::FLOAT`) was refused too (#671). `ORDER BY` an alias that is also a column which another item reads could sort by that item (#784); in a subquery, or inside a function, it still can.
 - `APPROX_COUNT_DISTINCT`, `HLL`, `APPROX_PERCENTILE`, `APPROX_TOP_K`, `BITAND_AGG`, `BITOR_AGG`, `BITXOR_AGG`, `SKEW`, `KURTOSIS` and `GROUPING_ID` work ([aggregates](internals/aggregates.md)); the approximate ones are exact here.
