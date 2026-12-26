@@ -46,6 +46,19 @@ pub(crate) fn is_table_column(plan: &LogicalPlan, i: usize) -> bool {
                     &join.right
                 }
             }
+            // `FLATTEN`: a column that isn't taken apart is the input's.
+            LogicalPlan::Unnest(u) => {
+                let Some(&at) = u.dependency_indices.get(i) else {
+                    return false;
+                };
+                let taken_apart = u.struct_type_columns.contains(&at)
+                    || u.list_type_columns.iter().any(|(list, _)| *list == at);
+                if taken_apart {
+                    return false;
+                }
+                i = at;
+                &u.input
+            }
             LogicalPlan::SubqueryAlias(s) => &s.input,
             LogicalPlan::Filter(f) => &f.input,
             LogicalPlan::Sort(s) => &s.input,

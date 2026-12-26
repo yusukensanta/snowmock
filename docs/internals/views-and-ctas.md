@@ -35,7 +35,7 @@ All of step 3 and the rendering run on a thread with a statement-sized stack of 
 
 A statement that writes to a view fails with `001759` before anything else is looked at (`check_is_table`).
 
-`DESCRIBE TABLE` and `DESCRIBE VIEW` take a table and a view alike, as recorded on 2026-12-26 (`describe_relation` in `data_exec.rs`). For a view the engine plans `SELECT * FROM <view>`. A column is `NOT NULL` only when it hands on a `NOT NULL` column of a table, through views, subqueries, joins, `GROUP BY` and `DISTINCT`; a constant, a `COUNT(*)`, a cast and a `UNION` are nullable (`stored.rs` in `snowmock-exec` follows the plan). dbt reads a temporary view this way to find new columns.
+`DESCRIBE TABLE` and `DESCRIBE VIEW` take a table and a view alike, as recorded on 2026-12-26 (`describe_relation` in `data_exec.rs`). For a view the engine plans `SELECT * FROM <view>`. A column is `NOT NULL` only when it hands on a `NOT NULL` column of a table, through views, subqueries, joins, a `FLATTEN` beside it, `GROUP BY` and `DISTINCT`; a constant, a `COUNT(*)`, a cast, a `UNION`, an `INTERSECT` and an `EXCEPT` are nullable (`stored.rs` in `snowmock-exec` follows the plan). dbt reads a temporary view this way to find new columns.
 
 ### `CREATE TABLE … AS SELECT`
 
@@ -72,7 +72,7 @@ Views:
 - What only snowmock can't do in a view keeps its `SNOWMOCK-` code, with the view's name in front of the message.
 - The position in an error about a view's column (`000904`) is one in the text of `CREATE VIEW` on Snowflake; snowmock's is always 0.
 - What a subquery in `FROM` can't do, a view can't either: see the differences for wildcards and repeated names in [micro-partitions](micro-partitions.md) and [joins](joins.md).
-- `DESCRIBE` plans the view's query each time. Snowflake shows the columns that the view got when it was created, also after a column or the table is dropped; here the first is gone from the list, and the second is `002037`. The types are those of a CTAS (below). `DESCRIBE VIEW … TYPE = STAGE` isn't supported.
+- `DESCRIBE` plans the view's query each time. Snowflake shows the columns that the view got when it was created, also after a column or the table is dropped; here the first is gone from the list, and the second is `002037`. For a view that snowmock can't read at all (a recursive view, one with a policy, a function that is missing) `DESCRIBE` fails like a `SELECT` from it. The types are those of a CTAS (below). `DESCRIBE VIEW … TYPE = STAGE` isn't supported.
 - `SHOW COLUMNS` and `INFORMATION_SCHEMA.COLUMNS` have no rows for a view's columns (#417).
 - A view created with v0.14.13 or earlier may have lost the quoting of its string literals (`'it''s'` was kept as `'it's'`, `'\\d'` as `'\d'`). Such a definition is not repaired: it fails when it is read, or reads the changed literal, until the view is created again.
 - An error from the engine about a CTE of a view names it `VIEW_CTE_<n>`, not as the view wrote it.

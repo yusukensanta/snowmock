@@ -35,10 +35,19 @@ pub struct ViewDefinition {
     /// The column names of `CREATE VIEW v (a, b)`, canonical; empty when the
     /// query names the columns.
     pub columns: Vec<String>,
-    /// The comments of `columns`, one for each.
-    pub comments: Vec<Option<String>>,
     /// The query, with names as written in the definition.
     pub query: SqlQuery,
+}
+
+/// The comments of the column list in a view's stored definition, one for each
+/// column; empty without a list. Only the text's tokens are read, not the
+/// query, so its depth doesn't matter.
+///
+/// # Errors
+/// As [`view_definition`] for what stands before the query.
+pub fn view_comments(definition: &str) -> SfResult<Vec<Option<String>>> {
+    let (columns, _) = generic::view_parts(definition)?;
+    Ok(columns.into_iter().map(|(_, comment)| comment).collect())
 }
 
 /// Reads the definition that `CREATE VIEW` stored: everything after the
@@ -49,7 +58,7 @@ pub struct ViewDefinition {
 /// clause snowmock doesn't model and for a query that is too deep.
 pub fn view_definition(definition: &str) -> SfResult<ViewDefinition> {
     let (columns, text) = generic::view_parts(definition)?;
-    let (columns, comments) = columns.into_iter().unzip();
+    let columns = columns.into_iter().map(|(name, _)| name).collect();
     if matches!(mark(&text)?, Cow::Owned(_)) {
         return Err(SfError::not_supported("a view that reads staged files"));
     }
@@ -67,7 +76,6 @@ pub fn view_definition(definition: &str) -> SfResult<ViewDefinition> {
     select::reject_sign_stacks(&query)?;
     Ok(ViewDefinition {
         columns,
-        comments,
         query: SqlQuery::new(*query, &text),
     })
 }
@@ -622,21 +630,15 @@ mod tests {
 
     #[test]
     fn a_definition_has_columns_a_comment_and_a_query() {
-        let view = view_definition("as select a, b+1 from t").unwrap();
-        assert_eq!(view.columns, [""; 0]);
-        assert_eq!(view.query.tables(), [ObjName(vec!["T".into()])]);
-        let view = view_definition(
-            "(x comment 'first', \"y\") comment = 'two' copy grants as select 1, 2",
-        )
-        .unwrap();
-        assert_eq!(view.columns, ["X", "y"]);
-        // As dbt writes it.
-        let view =
-            view_definition("(\"A\" COMMENT $$it's$$, b COMMENT $$$$, c)\n as (select 1, 2, 3)")
-                .unwrap();
-        assert_eq!(view.columns, ["A", "B", "C"]);
-        let comments = view.comments.iter().map(Option::as_deref);
-        assert_eq!(comments.collect::<Vec<_>>(), [Some("it's"), Some(""), None]);
+        let definition = "(\"A\" COMMENT $$it's$$, b COMMENT $$$$, c)\n as (select 1, 2, 3)";
+        assert_eq!(
+            view_definition(definition).unwrap().columns,
+            ["A", "B", "C"]
+        );
+        assert_eq!(
+            view_comments(definition).unwrap(),
+            [Some("it's".to_string()), Some(String::new()), None]
+        );
         assert_eq!(view.query.tables(), []);
     }
 

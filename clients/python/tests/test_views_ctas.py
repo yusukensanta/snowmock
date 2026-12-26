@@ -130,7 +130,7 @@ def test_show_describe_and_drop_view(cur):
     row = cur.fetchone()
     assert row[names.index("name")] == "LISTED"
     assert row[names.index("comment")] == "for show"
-    assert cur.execute("describe view listed").fetchall()
+    assert [r[0] for r in cur.execute("describe view listed").fetchall()] == ["ID"]
     assert cur.execute("select count(*) from listed").fetchone()[0] > 0
     assert cur.execute("drop view listed").fetchone() == ("LISTED successfully dropped.",)
     assert cur.execute("show views like 'listed'").fetchall() == []

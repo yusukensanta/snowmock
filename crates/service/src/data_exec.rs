@@ -24,7 +24,7 @@ use snowmock_exec::{
     Target, stack_for,
 };
 use snowmock_sql::{
-    BindLiteral, Compiled, ObjName, SqlQuery, VariableRef, is_large, view_definition,
+    BindLiteral, Compiled, ObjName, SqlQuery, VariableRef, is_large, view_comments,
 };
 use snowmock_storage::PartitionInfo;
 
@@ -507,7 +507,6 @@ impl CatalogExec<'_> {
 
     /// The columns of a view as its query gives them now.
     fn view_columns(&self, view: &CatalogObject, name: &Full) -> SfResult<Vec<ColumnDef>> {
-        let comments = view_definition(view.definition.as_deref().unwrap_or_default())?.comments;
         let quoted = name.each_ref().map(|part| part.replace('"', "\"\""));
         let Compiled::Query(query) =
             snowmock_sql::compile(&format!("SELECT * FROM \"{}\"", quoted.join("\".\"")))?
@@ -519,7 +518,8 @@ impl CatalogExec<'_> {
         let described = self
             .engine
             .describe_view(&sql, tables, self.statement_time(), planning)?;
-        let mut comments = comments.into_iter();
+        let definition = view.definition.as_deref().unwrap_or_default();
+        let mut comments = view_comments(definition)?.into_iter();
         Ok(described
             .into_iter()
             .map(|column| ColumnDef {

@@ -200,3 +200,41 @@ ID NUMBER(38,0) not null
 > describe table nosch.x
 ERR 2003 02000 SQL compilation error:
 Schema 'SNOWMOCK_CLAUDE_DB.NOSCH' does not exist or not authorized.
+
+> create or replace table fl(id int not null, j variant, k int)
+ok
+
+> create or replace view fv1 as select t.id, t.k, f.value, f.index, f.seq from fl t, lateral flatten(input => t.j) f
+ok
+
+> describe view fv1
+ID NUMBER(38,0) not null
+K NUMBER(38,0) null
+VALUE VARIANT null
+INDEX NUMBER(38,0) null
+SEQ NUMBER(38,0) null
+
+> create or replace view fv2 as select t.id, f.value from fl t, lateral flatten(input => t.j, outer => true) f
+ok
+
+> describe view fv2
+ID NUMBER(38,0) not null
+VALUE VARIANT null
+
+> create or replace view fv3 as select id from nn intersect select id from o
+ok
+
+> describe view fv3
+ID NUMBER(38,0) null
+
+> create or replace view fv4 as select id from nn except select id from o
+ok
+
+> describe view fv4
+ID NUMBER(38,0) null
+
+> create or replace view fv5 as select id from nn union select id from o
+ok
+
+> describe view fv5
+ID NUMBER(38,0) null
