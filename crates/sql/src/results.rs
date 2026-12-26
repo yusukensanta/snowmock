@@ -147,7 +147,15 @@ impl Visitor for Check {
 /// The error for the argument `arg` of `RESULT_SCAN`, unless it is a constant.
 fn not_constant(arg: &Expr) -> Option<SfError> {
     let start = |expr: &Expr| expr.span().start.column.saturating_sub(1);
-    let end = |expr: &Expr| expr.span().end.column.saturating_sub(1);
+    let end = |expr: &Expr| {
+        // The tree has the place of a call's last argument, or else of its name.
+        let brackets = match expr {
+            Expr::Function(f) if arguments(f).is_empty() => 2,
+            Expr::Function(_) => 1,
+            _ => 0,
+        };
+        expr.span().end.column.saturating_sub(1) + brackets
+    };
     let (found, at) = match arg {
         arg if is_filled_in(arg) || is_string(arg) || call(arg, LAST_QUERY_ID).is_some() => {
             return None;
