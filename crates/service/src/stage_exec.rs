@@ -337,6 +337,27 @@ fn character(key: &str, value: &OptionValue) -> SfResult<Option<char>> {
     }
 }
 
+/// A `FIELD_DELIMITER`: up to 20 characters without a line end. One that is
+/// written by its codes, such as `0x7c`, or by a name is refused: taken as it
+/// stands it would split wrongly. So is one of several characters with a quote
+/// in it.
+fn delimiter(key: &str, value: &OptionValue) -> SfResult<String> {
+    let found = match value {
+        OptionValue::Word(w) | OptionValue::Text(w) => w.as_str(),
+        _ => return Err(invalid(key, "a list")),
+    };
+    let several = found.chars().count() > 1;
+    let coded = several
+        && (found.starts_with("0x")
+            || found.starts_with("0X")
+            || found.contains(['\\', '"', '\''])
+            || found.chars().all(|c| c.is_ascii_alphabetic()));
+    if found.is_empty() || found.chars().count() > 20 || found.contains(['\n', '\r']) || coded {
+        return Err(SfError::not_supported(format!("{key} = '{found}'")));
+    }
+    Ok(found.to_string())
+}
+
 /// How a CSV or JSON file is compressed.
 fn compression(key: &str, value: &OptionValue) -> SfResult<Compression> {
     match word(key, value)?.as_str() {
@@ -889,7 +910,7 @@ fn push_objects<'r>(
 fn parquet_rows(
     file: &str,
     bytes: Vec<u8>,
-    binary_as_text: bool,
+    (binary_as_text, logical_types): (bool, bool),
     (plan, targets, formats): (&Plan, &[(&str, SfType)], &SessionFormats),
     into: &mut Loading<'_>,
     texts: &dyn Fn(usize) -> bool,
@@ -926,7 +947,14 @@ fn parquet_rows(
         match found {
             // A column the file doesn't have is NULL in every row.
             None => column.extend(std::iter::repeat_n(None, columns.rows)),
-            Some(at) => column.extend(columns.cells(at, targets[index].1, formats)?),
+            Some(at) => {
+                let format = load::CellFormat {
+                    formats,
+                    zone: into.zone,
+                    logical_types,
+                };
+                column.extend(columns.cells(at, targets[index].1, format)?);
+            }
         }
     }
     Ok(u64::try_from(columns.rows).unwrap_or(u64::MAX))
@@ -948,13 +976,7 @@ fn csv_format(options: &Options) -> SfResult<CsvFormat> {
                 }
             }
             "COMPRESSION" => format.compression = compression(key, value)?,
-            "FIELD_DELIMITER" => {
-                format.field_delimiter = character(key, value)?
-                    .filter(|c| *c != '\n' && *c != '\r')
-                    .ok_or_else(|| {
-                        SfError::not_supported("FIELD_DELIMITER = NONE or a line end")
-                    })?;
-            }
+            "FIELD_DELIMITER" => format.field_delimiter = delimiter(key, value)?,
             "RECORD_DELIMITER" => match value {
                 // A named file format's value has lost its quotes.
                 OptionValue::Text(t) | OptionValue::Word(t) if t == "\n" => {}
@@ -1461,9 +1483,10 @@ impl Loading<'_> {
             let (line, character) = record.begins[columns];
             let message = format!(
                 "Field delimiter '{}' found while expecting record delimiter '\\n'",
-                load::written(format.field_delimiter)
+                load::written_delimiter(&format.field_delimiter)
             );
-            let place = (line, character.saturating_sub(1));
+            let length = format.field_delimiter.chars().count();
+            let place = (line, character.saturating_sub(length));
             let column = self.column(columns.saturating_sub(1));
             return failure("100016", message, place, column);
         }
@@ -2497,7 +2520,7 @@ impl CatalogExec<'_> {
             let loads = std::mem::take(&mut into.loads);
             self.insert_text(&into, &binds, loads).map_err(|e| {
                 let cells: Vec<_> = binds.values().filter_map(|b| b.array.as_deref()).collect();
-                too_long(typed, into.located(&cells, e))
+                load::refused_cell(too_long(typed, into.located(&cells, e)))
             })?;
         } else {
             self.insert_records(table, copy.alias.as_deref(), plan, typed, &cells, &into)
@@ -2505,7 +2528,7 @@ impl CatalogExec<'_> {
                     // An error in the value of a record that is an object has no
                     // place (recorded).
                     if !matches!(format, FileFormat::Csv(_)) {
-                        return too_long(typed, e);
+                        return load::refused_cell(too_long(typed, e));
                     }
                     let cells: Vec<_> = cells.iter().map(Vec::as_slice).collect();
                     too_long(typed, into.located(&cells, e))
@@ -4319,7 +4342,6 @@ pub(crate) mod tests {
             "FILE_FORMAT = (TYPE = JSON TRIM_SPACE = TRUE)",
             "FILE_FORMAT = (TYPE = AVRO)",
             "FILE_FORMAT = (COMPRESSION = BZ2)",
-            "FILE_FORMAT = (FIELD_DELIMITER = '||')",
             "FILE_FORMAT = (RECORD_DELIMITER = ';')",
             "FILE_FORMAT = (ESCAPE = '\\\\')",
             "FILE_FORMAT = (ENCODING = 'SJIS')",
@@ -5218,6 +5240,44 @@ pub(crate) mod tests {
         // Snowflake, which snowmock can't do beside the file format's.
         for items in ["$1::DATE, $2, $3", "TRIM($1), $2, $3"] {
             let sql = format!("COPY INTO x FROM (SELECT {items} FROM @s/c/) {csv}");
+            assert_eq!(f.error(&sql).code, "SNOWMOCK-0001", "{sql}");
+        }
+    }
+
+    #[test]
+    fn copy_splits_at_delimiters_of_several_characters() {
+        let f = Fixture::new();
+        f.run("create table nn (a number, b number)");
+        f.put(
+            "PUT file:///m.csv @s/m",
+            "m.csv",
+            "1|~|2\n3|~|4|~|5\n6|~|7\n",
+        );
+        let csv = "FILE_FORMAT = (TYPE = CSV FIELD_DELIMITER = '|~|')";
+        let errors = f.texts(&format!(
+            "COPY INTO nn FROM @s/m/ {csv} VALIDATION_MODE = RETURN_ERRORS"
+        ));
+        // At the delimiter that is one too many (recorded).
+        assert_eq!([&errors[0][3], &errors[0][6]], ["6", "100016"]);
+        f.run(&format!(
+            "COPY INTO nn FROM @s/m/ {csv} ON_ERROR = CONTINUE"
+        ));
+        assert_eq!(
+            f.texts("select a || '/' || b from nn order by a").concat(),
+            ["1/2", "6/7"]
+        );
+        for refused in [
+            "'0x7c'",
+            "'0X7C'",
+            "'NONE'",
+            "NONE",
+            "'|\"|'",
+            "'123456789012345678901'",
+            "''",
+        ] {
+            let sql = format!(
+                "COPY INTO nn FROM @s/m/ FILE_FORMAT = (FIELD_DELIMITER = {refused}) FORCE = TRUE"
+            );
             assert_eq!(f.error(&sql).code, "SNOWMOCK-0001", "{sql}");
         }
     }

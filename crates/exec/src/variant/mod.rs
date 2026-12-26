@@ -151,7 +151,8 @@ pub(crate) async fn plan_again(
         .read()
         .config()
         .get_extension::<implicit::Arguments>();
-    let Some(arguments) = arguments.filter(|_| about_value(&error)) else {
+    let again = about_value(&error) || crate::boolean_text::about(&error);
+    let Some(arguments) = arguments.filter(|_| again) else {
         return Err(error);
     };
     arguments.set(true);

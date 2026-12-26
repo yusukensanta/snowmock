@@ -273,6 +273,7 @@ fn not_of_type(option: &str, ty: &str) -> SfError {
 }
 
 /// How files are written, and the end of their names.
+#[allow(clippy::too_many_lines)] // One arm for each file type.
 fn file_type(options: &Options) -> SfResult<(FileType, String)> {
     let written = options
         .iter()
@@ -355,9 +356,15 @@ fn file_type(options: &Options) -> SfResult<(FileType, String)> {
         }
         _ => {
             let read = csv_format(&shared)?;
+            let mut delimiter = read.field_delimiter.chars();
+            let (Some(field_delimiter), None) = (delimiter.next(), delimiter.next()) else {
+                return Err(SfError::not_supported(
+                    "COPY INTO <location> with a FIELD_DELIMITER of several characters",
+                ));
+            };
             FileType::Csv {
                 format: CsvFormat {
-                    field_delimiter: read.field_delimiter,
+                    field_delimiter,
                     enclosed_by: read.enclosed_by,
                     escape,
                     escape_unenclosed,
@@ -1159,7 +1166,10 @@ mod tests {
         );
         let back = f.run("select * from back").rows;
         let before = f.run("select * from ty").rows;
-        assert_eq!(back[0][..6], before[0][..6]);
+        // A `FLOAT` comes back with 32 bits (recorded 2026-12-26).
+        assert_eq!(back[0][2], Value::Float(f64::from(0.1_f32)));
+        assert_eq!(back[0][..2], before[0][..2]);
+        assert_eq!(back[0][3..6], before[0][3..6]);
         assert_eq!(back[0][8], before[0][8]);
         // Times keep milliseconds.
         assert_eq!(back[0][6], Value::Time(11_045_678_000_000));
