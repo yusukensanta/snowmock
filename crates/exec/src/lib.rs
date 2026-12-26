@@ -137,7 +137,7 @@ pub use assign::{Refused, Target, refused};
 pub use held::{HeldColumn, HeldTable};
 pub use merge::{Merge, MergeAction, Merged};
 pub use sequence::Sequences;
-pub use session_formats::{OWN_TEXT, SessionFormats};
+pub use session_formats::{OWN_TEXT, SessionFormats, Texts};
 pub use table::ScanStats;
 use table::{ScanCounter, SnowTable};
 
@@ -1093,7 +1093,7 @@ async fn plan(
         .and_then(|p| date_compare::rewrite(p, &time.time_zone))
         .and_then(|p| ltz::rewrite(p, &as_text::Rule::new(time), &types))
         .and_then(format_funcs::with_fractions)
-        .and_then(|p| as_text::exact_cells(p, columns, &types))
+        .and_then(|p| as_text::exact_cells(p, columns, &types, &time.formats))
         .and_then(|p| as_text::Rule::new(time).write_texts(p))
         .map_err(|e| engine_error(&e))?;
     if sql.contains("random(") && random::is_seeded(&plan).map_err(|e| engine_error(&e))? {
