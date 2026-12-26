@@ -32,11 +32,11 @@ use snowmock_core::types::MAX_NUMBER_PRECISION;
 use sqlparser::ast::{
     CaseWhen, CastKind, DataType, DateTimeField, ExactNumberInfo, ExcludeSelectItem, Expr,
     Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
-    JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, Query, RenameSelectItem, Select,
-    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetQuantifier, Statement, TableAlias,
-    TableAliasColumnDef, TableFactor, TableWithJoins, TimezoneInfo, Visit, VisitMut, Visitor,
-    VisitorMut, WildcardAdditionalOptions, WindowFrameBound, WindowSpec, WindowType,
-    visit_relations,
+    JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, OrderByExpr, OrderByKind, Query,
+    RenameSelectItem, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetQuantifier,
+    Statement, TableAlias, TableAliasColumnDef, TableFactor, TableWithJoins, TimezoneInfo, Visit,
+    VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions, WindowFrameBound, WindowSpec,
+    WindowType, visit_relations,
 };
 
 use crate::names::ObjName;
@@ -149,6 +149,7 @@ impl VisitorMut for Normalize<'_> {
             }
         }
         drop_plus_in_limits(query);
+        order_by_all(query);
         alias_projection(&mut query.body, self.source.as_ref());
         ControlFlow::Continue(())
     }
@@ -992,6 +993,50 @@ fn semi_structured_cast(expr: &mut Expr) {
     };
     let source = std::mem::replace(&mut **inner, Expr::value(sqlparser::ast::Value::Null));
     *expr = call(function, vec![source]);
+}
+
+/// `ORDER BY ALL` sorts by every column, in the order selected. The engine's
+/// parser reads `ALL` there as a name, so the columns are numbered here. With a
+/// `*` their number isn't known yet: the clause stays, and the engine fails.
+fn order_by_all(query: &mut Query) {
+    let Some(order_by) = &mut query.order_by else {
+        return;
+    };
+    let OrderByKind::All(options) = &order_by.kind else {
+        return;
+    };
+    let mut first = query.body.as_ref();
+    while let SetExpr::SetOperation {
+        left,
+        set_quantifier,
+        ..
+    } = first
+    {
+        // The result of `BY NAME` also has the columns that only a later branch
+        // names, which the first branch doesn't count.
+        if is_by_name(*set_quantifier) {
+            return;
+        }
+        first = left;
+    }
+    let SetExpr::Select(select) = first else {
+        return;
+    };
+    let named = |item: &SelectItem| {
+        matches!(
+            item,
+            SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
+        )
+    };
+    if !select.projection.iter().all(named) {
+        return;
+    }
+    let column = |position: usize| OrderByExpr {
+        expr: Expr::value(sqlparser::ast::Value::Number(position.to_string(), false)),
+        options: options.clone(),
+        with_fill: None,
+    };
+    order_by.kind = OrderByKind::Expressions((1..=select.projection.len()).map(column).collect());
 }
 
 /// A `+` before a `LIMIT` or `OFFSET` count is dropped before [`unary_plus`]
