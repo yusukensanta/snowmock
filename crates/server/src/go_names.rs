@@ -63,10 +63,15 @@ fn elements(pattern: &[char]) -> (Vec<Element>, bool) {
 
 /// Whether some name that `pattern` and anything after it match is `name`.
 fn begins(pattern: &[char], name: &[char]) -> bool {
-    let (elements, open) = elements(pattern);
-    // The driver cuts the `]` of a class only when the name has one too.
-    if open && !name.contains(&']') {
-        return false;
+    let (mut elements, open) = elements(pattern);
+    // The driver cuts the `]` of a class only when the name has one too, and
+    // may have cut characters of the class with it, so it can match any.
+    if open {
+        if !name.contains(&']') {
+            return false;
+        }
+        elements.pop();
+        elements.push(Element::AnyOne);
     }
     // `reached[i]`: the elements so far match the first `i` characters.
     let mut reached = vec![false; name.len() + 1];
@@ -157,6 +162,7 @@ mod tests {
             (".env[12]", ".env1.gz"),
             // The driver cuts the pattern's own `]` here.
             ("a*[12].csv", "a[x]1.csv.gz"),
+            ("sales_*_[0-9].csv", "sales_[x]_9.csv.gz"),
             // Names with characters of patterns.
             ("*.csv", "a[1].csv.gz"),
             ("*", "index.html?page=2.gz"),

@@ -38,7 +38,10 @@ pub(crate) enum Client {
     /// The JDBC driver.
     Jdbc,
     /// The Go driver, which the Terraform provider uses too.
-    Go,
+    Go {
+        /// Paths have backslashes there, which are escapes elsewhere.
+        windows: bool,
+    },
     /// Any other client.
     Other,
 }
@@ -51,7 +54,9 @@ impl Client {
         match (name, major) {
             ("PythonConnector", Some(..5)) => Self::OldPython,
             ("JDBC", _) => Self::Jdbc,
-            ("Go", _) => Self::Go,
+            ("Go", _) => Self::Go {
+                windows: rest.contains("(windows-"),
+            },
             _ => Self::Other,
         }
     }
@@ -111,7 +116,14 @@ mod tests {
             ("PythonConnector/10.0.0", Client::Other),
             ("PythonConnector/", Client::Other),
             ("JDBC/4.4.2 (Linux 6.8) JAVA/21.0.2", Client::Jdbc),
-            ("Go/2.4.1 (linux-amd64) gc/go1.27.5", Client::Go),
+            (
+                "Go/2.4.1 (linux-amd64) gc/go1.27.5",
+                Client::Go { windows: false },
+            ),
+            (
+                "Go/2.4.1 (windows-amd64) gc/go1.27.5",
+                Client::Go { windows: true },
+            ),
             ("JavaScript/3.5.0 (linux-x64) NodeJS/22.0.0", Client::Other),
             ("", Client::Other),
         ] {
