@@ -218,10 +218,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reports_a_stage_binding_threshold_no_driver_reaches() {
-        // Drivers upload array binds above this many cells to a stage, which
-        // snowmock doesn't have (#86). They read it at login and, for Node,
-        // again from every query response.
+    async fn reports_snowflakes_stage_binding_threshold() {
+        // Drivers upload array binds of this many cells to a stage (#91). They
+        // read it at login and, for Node, again from every query response.
         let app = app();
         let res = call(
             &app,
@@ -230,7 +229,7 @@ mod tests {
             Some(json!({"data": {"LOGIN_NAME": "alice", "PASSWORD": "x"}})),
         )
         .await;
-        let threshold = json!(i32::MAX);
+        let threshold = json!(65280);
         assert_eq!(
             parameter(&res, "CLIENT_STAGE_ARRAY_BINDING_THRESHOLD"),
             Some(&threshold),
