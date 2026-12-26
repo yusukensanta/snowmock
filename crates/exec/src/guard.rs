@@ -74,7 +74,7 @@ use snowmock_sql::{CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH};
 use crate::guarded_filter::GuardedFilter;
 use crate::in_order::InOrder;
 use crate::lazy::{self, BETWEEN, Lazy};
-use crate::limits::{LimitsAboveSorts, TopGroups};
+use crate::limits::{KeepLimits, TopGroups};
 use crate::long::{KeepOrder, LONG, balance, balanced};
 use crate::missing_sorts::AddMissingSorts;
 use crate::week::FUNCTIONS;
@@ -111,10 +111,9 @@ pub(crate) fn physical_optimizer_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + 
     for rule in &mut rules {
         if rule.name() == "LimitAggregation" {
             *rule = Arc::new(TopGroups);
+        } else if rule.name() == "EnsureRequirements" {
+            *rule = Arc::new(KeepLimits(Arc::clone(rule)));
         }
-    }
-    if let Some(at) = rules.iter().position(|r| r.name() == "EnsureRequirements") {
-        rules.insert(at, Arc::new(LimitsAboveSorts));
     }
     let at = rules.iter().position(|r| r.name() == "ProjectionPushdown");
     rules.insert(at.unwrap_or(rules.len()), Arc::new(PinProjections));

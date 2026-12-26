@@ -63,3 +63,9 @@ ok
 
 > SELECT k, r, COUNT(*) OVER () c FROM (SELECT id k, ROW_NUMBER() OVER (PARTITION BY id ORDER BY x) r FROM ~n) q ORDER BY k, r LIMIT 1
 [{"C":6,"K":1,"R":1}]
+
+> SELECT id, m, COUNT(*) OVER () c FROM (SELECT id, MAX(r) m FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY id ORDER BY x) r FROM ~n WHERE x > 0) GROUP BY id) q ORDER BY id LIMIT 1
+[{"C":5,"ID":1,"M":1}]
+
+> SELECT id, m, SUM(m) OVER () c FROM (SELECT id, MAX(r) m FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY id ORDER BY x) r FROM ~n) GROUP BY id) q ORDER BY m DESC LIMIT 1
+[{"C":6,"ID":4,"M":2}]

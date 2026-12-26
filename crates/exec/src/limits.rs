@@ -16,18 +16,22 @@
 //!
 //! `EnsureRequirements` leaves out a sort whose input is in order already, if the
 //! partitions below are merged in order, and gives the sort's limit to that merge, also
-//! when a window function or a filter is in between. [`LimitsAboveSorts`] runs before it
-//! and makes the limit an operator of its own there. The engine's `LimitPushdown` moves it
-//! down again as far as it can go. A sort whose input has no order keeps its limit, so
-//! that it holds only the first `n` rows.
+//! when a window function, a filter or a grouping is in between. [`KeepLimits`] looks for
+//! such a merge in the rule's result. If there is one, it runs the rule again on a plan in
+//! which that limit is an operator of its own. The engine's `LimitPushdown` moves it down
+//! again as far as it can go. Any other sort keeps its limit, so that it holds only the
+//! first `n` rows.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::error::Result;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_optimizer::optimizer::PhysicalOptimizerContext;
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
@@ -35,8 +39,8 @@ use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::union::UnionExec;
-use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 
 use arrow::compute::SortOptions;
 
@@ -76,56 +80,94 @@ impl PhysicalOptimizerRule for TopGroups {
     }
 }
 
-/// See the module's documentation.
+/// The engine's rule `EnsureRequirements`; see the module's documentation.
 #[derive(Debug)]
-pub(crate) struct LimitsAboveSorts;
+pub(crate) struct KeepLimits(pub(crate) Arc<dyn PhysicalOptimizerRule + Send + Sync>);
 
-impl PhysicalOptimizerRule for LimitsAboveSorts {
-    fn name(&self) -> &'static str {
-        "snowmock_limits_above_sorts"
+impl PhysicalOptimizerRule for KeepLimits {
+    fn name(&self) -> &str {
+        self.0.name()
     }
 
     fn schema_check(&self) -> bool {
-        true
+        self.0.schema_check()
     }
 
     fn optimize(
         &self,
         plan: Arc<dyn ExecutionPlan>,
-        _config: &ConfigOptions,
+        config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        plan.transform_up(|plan| {
-            let sort = plan.downcast_ref::<SortExec>();
-            let Some((sort, limit)) = sort.and_then(|sort| Some((sort, sort.fetch()?))) else {
-                return Ok(Transformed::no(plan));
-            };
-            if sort.preserve_partitioning() || !needs_rows(sort.input(), false) {
-                return Ok(Transformed::no(plan));
-            }
-            let all = Arc::new(sort.with_fetch(None));
-            let limit = GlobalLimitExec::new(all, 0, Some(limit));
-            Ok(Transformed::yes(Arc::new(limit)))
-        })
-        .data()
+        keep_limits(&plan, |plan| self.0.optimize(plan, config))
+    }
+
+    fn optimize_with_context(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        context: &dyn PhysicalOptimizerContext,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        keep_limits(&plan, |plan| self.0.optimize_with_context(plan, context))
     }
 }
 
-/// Whether `plan`, the input of a sort, can get an order from below an operator that needs
-/// more rows than the sort keeps, such as a window function, a filter or a join. Without
-/// such an order the sort stays, and with it its limit.
-fn needs_rows(plan: &Arc<dyn ExecutionPlan>, mut below: bool) -> bool {
-    let passes = plan.is::<ProjectionExec>() || plan.is::<UnionExec>() || passes_rows(plan);
-    let keeps_order = plan.maintains_input_order();
-    below |= !passes && keeps_order.contains(&true);
-    let children = plan.children();
-    let ordered = plan.is::<SortExec>()
-        || plan.required_input_ordering().iter().any(Option::is_some)
-        || (children.is_empty() && plan.output_ordering().is_some());
-    if below && ordered {
-        return true;
+/// `plan` as `rule` has it. If it gave limits of sorts to merges, it gets the plan again
+/// with those limits in operators of their own.
+fn keep_limits(
+    plan: &Arc<dyn ExecutionPlan>,
+    rule: impl Fn(Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let mut apart = BTreeSet::new();
+    loop {
+        let result = rule(limits_apart(Arc::clone(plan), &apart)?)?;
+        let before = apart.len();
+        result.apply(|plan| {
+            apart.extend(moved_limit(plan));
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        if apart.len() == before {
+            return Ok(result);
+        }
     }
-    let mut children = children.into_iter().zip(keeps_order);
-    children.any(|(child, keeps)| (passes || keeps) && needs_rows(child, below))
+}
+
+/// `plan` with a limit above each sort that keeps a number of rows in `limits`, in its place.
+fn limits_apart(
+    plan: Arc<dyn ExecutionPlan>,
+    limits: &BTreeSet<usize>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    if limits.is_empty() {
+        return Ok(plan);
+    }
+    plan.transform_up(|plan| {
+        let Some(sort) = plan.downcast_ref::<SortExec>() else {
+            return Ok(Transformed::no(plan));
+        };
+        match sort.fetch() {
+            Some(limit) if limits.contains(&limit) && !sort.preserve_partitioning() => {
+                let all = Arc::new(sort.with_fetch(None));
+                let limit = GlobalLimitExec::new(all, 0, Some(limit));
+                Ok(Transformed::yes(Arc::new(limit)))
+            }
+            _ => Ok(Transformed::no(plan)),
+        }
+    })
+    .data()
+}
+
+/// The limit of `plan`, an operator that brings partitions together, if it can be that of a
+/// sort further up. Over sorts of the partitions with the same limit it is their own.
+fn moved_limit(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+    if !plan.is::<SortPreservingMergeExec>() && !plan.is::<CoalescePartitionsExec>() {
+        return None;
+    }
+    let limit = plan.fetch()?;
+    let mut input = Arc::clone(plan.children().first()?);
+    while let Some(projection) = input.downcast_ref::<ProjectionExec>() {
+        input = Arc::clone(projection.input());
+    }
+    let sort = input.downcast_ref::<SortExec>();
+    sort.is_none_or(|sort| sort.fetch() != Some(limit))
+        .then_some(limit)
 }
 
 /// The rows that a sort keeps.
@@ -306,17 +348,26 @@ mod tests {
         assert!(!plan.contains("SortExec: expr"), "{plan}");
     }
 
-    /// The outer limit stays above the window, and the filter keeps all its rows.
+    /// The outer limit stays above the window, and what is below keeps all its rows.
     #[tokio::test]
     async fn a_limit_stays_above_a_window_over_sorted_rows() {
-        let plan = plan(&format!(
-            "select id, count(*) over () c from \
-             (select distinct id from {T} order by id desc limit 3) q \
-             where id > 1 order by id desc limit 1"
-        ))
-        .await;
-        let above = plan.split("WindowAggExec").next().unwrap();
-        assert!(above.contains("fetch=1"), "{plan}");
-        assert_eq!(plan.matches("fetch=1").count(), 1, "{plan}");
+        for sql in [
+            format!(
+                "select id, count(*) over () c from \
+                 (select distinct id from {T} order by id desc limit 3) q \
+                 where id > 1 order by id desc limit 1"
+            ),
+            // Only the rule itself gives the grouping an order.
+            format!(
+                "select id, m, count(*) over () c from (select id, max(r) m from \
+                 (select id, row_number() over (partition by id order by x) r from {T}) \
+                 group by id) q order by id limit 1"
+            ),
+        ] {
+            let plan = plan(&sql).await;
+            let above = plan.split(" WindowAggExec").next().unwrap();
+            assert!(above.contains("fetch=1"), "{plan}");
+            assert_eq!(plan.matches("fetch=1").count(), 1, "{plan}");
+        }
     }
 }
