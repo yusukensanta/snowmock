@@ -104,7 +104,7 @@ pub(crate) async fn login(
             out.session_id,
             &out.user,
             wire::session_info(&out.context),
-            wire::session_parameters(&out.time_zone),
+            wire::session_parameters(&out.time_zone, out.autocommit, client),
         )))
         .into_response(),
         Err(e) => error_response(client, &e, None),
@@ -141,6 +141,7 @@ pub(crate) async fn query(
     let service = state.service.clone();
     let token = token.to_string();
     let sql = req.sql_text;
+    let always_transfers = client.always_transfers(&sql);
     // describeOnly: drivers preparing a statement (executemany, prepared
     // statements) want its result shape and arrayBindSupported, not a run.
     let describe_only = req.describe_only;
@@ -175,8 +176,12 @@ pub(crate) async fn query(
             );
             // A PUT or a GET: the driver transfers to or from this server,
             // at the address it reached it by.
-            let Some(transfer) = &out.transfer else {
-                return Json(Envelope::ok(wire::query_response(&out))).into_response();
+            let transfer = out.transfer.as_ref().filter(|transfer| match transfer {
+                Transfer::Upload(_) => true,
+                Transfer::Download(download) => !download.files.is_empty() || always_transfers,
+            });
+            let Some(transfer) = transfer else {
+                return Json(Envelope::ok(wire::query_response(&out, client))).into_response();
             };
             let base = match base_url(&headers) {
                 Ok(base) => base,
