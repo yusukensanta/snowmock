@@ -153,7 +153,11 @@ impl ScalarUDFImpl for ByteFunction {
         let arrays = args
             .args
             .iter()
-            .map(|a| a.to_array(rows))
+            .map(|a| match a {
+                // Once, not for each row: a constant can be long.
+                ColumnarValue::Scalar(_) => a.to_array(1),
+                ColumnarValue::Array(_) => a.to_array(rows),
+            })
             .collect::<Result<Vec<_>>>()?;
         let out: ArrayRef = Arc::new(self.bytes(&arrays, rows, ARRAY_BYTES)?);
         Ok(if scalar {
@@ -169,16 +173,18 @@ impl ScalarUDFImpl for ByteFunction {
 }
 
 impl ByteFunction {
-    /// The results for each of `rows`, which may have `room` bytes together.
+    /// The results for each of `rows`, which may have `room` bytes together. An
+    /// argument with one value has it for all rows.
     fn bytes(&self, args: &[ArrayRef], rows: usize, mut room: usize) -> Result<BinaryArray> {
         let mut out = BinaryBuilder::new();
         for row in 0..rows {
-            if args.iter().any(|a| a.is_null(row)) {
+            let at = |i: usize| if args[i].len() == 1 { 0 } else { row };
+            if (0..args.len()).any(|i| args[i].is_null(at(i))) {
                 out.append_null();
                 continue;
             }
-            let bytes = |i: usize| args[i].as_binary::<i32>().value(row);
-            let number = |i: usize| args[i].as_primitive::<Int64Type>().value(row);
+            let bytes = |i: usize| args[i].as_binary::<i32>().value(at(i));
+            let number = |i: usize| args[i].as_primitive::<Int64Type>().value(at(i));
             let value = bytes(0);
             let result = match self.does {
                 Does::Left => Cow::from(&value[..count(number(1)).min(value.len())]),
@@ -248,7 +254,8 @@ mod tests {
         let args: [ArrayRef; 3] = [
             Arc::new(BinaryArray::from(vec![&b"a"[..], b"a"])),
             Arc::new(arrow::array::Int64Array::from(vec![3, 3])),
-            Arc::new(BinaryArray::from(vec![&b"b"[..], b"b"])),
+            // A constant.
+            Arc::new(BinaryArray::from(vec![&b"b"[..]])),
         ];
         let padded = function.bytes(&args, 2, 6).unwrap();
         assert_eq!(padded.iter().collect::<Vec<_>>(), [Some(&b"bba"[..]); 2]);
