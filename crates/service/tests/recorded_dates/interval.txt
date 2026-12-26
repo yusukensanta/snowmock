@@ -133,3 +133,39 @@ null::date + INTERVAL '1 day' => - DATE[SB4]
 null::date + INTERVAL '1 hour' => - TIMESTAMP_NTZ(9)[SB16]
 '2024-02-28'::date + INTERVAL '99999999999999999999 ns' => ERR 100046 22003 Number out of representable range: type FIXED[SB8](18,0){not null}, value 1e+20
 true + INTERVAL '1 day' => ERR 1044 42P13 SQL compilation error: error line 1 at position 22\nInvalid argument types for function '+': (BOOLEAN, INTERVAL)
+DATEDIFF(ns, '2024-02-28'::timestamp_ntz, '2024-02-28'::timestamp_ntz + INTERVAL '123456789.123456789' second) => 123456789123456789 NUMBER(38,0)[SB16]
+DATEDIFF(ns, '2024-02-28'::timestamp_ntz, '2024-02-28'::timestamp_ntz + INTERVAL '999999999.999999999' second) => 999999999999999999 NUMBER(38,0)[SB16]
+DATEDIFF(ns, '2024-02-28'::timestamp_ntz, '2024-02-28'::timestamp_ntz + INTERVAL '123456789012345678 ns') => 123456789012345680 NUMBER(38,0)[SB16]
+DATEDIFF(ns, '2024-02-28'::timestamp_ntz, '2024-02-28'::timestamp_ntz + INTERVAL '9007199254740993 ns') => 9007199254740992 NUMBER(38,0)[SB16]
+('2024-03-01 10:00:00'::timestamp_ntz - '2024-02-28 10:00:00'::timestamp_ntz) >= INTERVAL '48 hours' => ERR 1044 42P13 SQL compilation error: error line 1 at position 95\nInvalid argument types for function '>=': (INTERVAL DAY(9) TO SECOND(9), INTERVAL)
+('2024-03-01 10:00:00'::timestamp_ntz - '2024-02-28 10:00:00'::timestamp_ntz) >= INTERVAL '48' hour => true BOOLEAN[ROWINDEX]
+snowmock: ERR SNOWMOCK-0001
+('2024-03-01 10:00:00'::timestamp_ntz - '2024-02-28 10:00:00'::timestamp_ntz) > INTERVAL '1' day => true BOOLEAN[ROWINDEX]
+snowmock: ERR SNOWMOCK-0001
+('2024-03-01 10:00:00'::timestamp_ntz - '2024-02-28 10:00:00'::timestamp_ntz) between INTERVAL '1' day and INTERVAL '3' day => true BOOLEAN[ROWINDEX]
+snowmock: ERR SNOWMOCK-0001
+INTERVAL '1' day = INTERVAL '24' hour => true BOOLEAN[ROWINDEX]
+snowmock: ERR SNOWMOCK-0001
+INTERVAL '1 day' = INTERVAL '24 hours' => ERR 1044 42P13 SQL compilation error: error line 1 at position 34\nInvalid argument types for function '=': (INTERVAL, INTERVAL)
+INTERVAL '1' day + INTERVAL '1' hour => +1 01 INTERVAL DAY(9) TO HOUR[SB16]
+snowmock: ERR SNOWMOCK-0001
+INTERVAL '1' day * 2 => +2 INTERVAL DAY(9)[SB16]
+snowmock: ERR SNOWMOCK-0001
+INTERVAL '1 day' * 2 => ERR 1044 42P13 SQL compilation error: error line 1 at position 34\nInvalid argument types for function '*': (INTERVAL, NUMBER(1,0))
+'2024-02-28'::date + (-INTERVAL '1 hour') => ERR 1044 42P13 SQL compilation error: error line 1 at position 39\nInvalid argument types for function 'NEGATE': (INTERVAL)
+snowmock: ERR SNOWMOCK-0001
+'2024-02-28'::date + (-INTERVAL '1' hour) => 2024-02-27 23:00:00.000 TIMESTAMP_NTZ(9)[SB16]
+'2024-02-28'::date + case when true then INTERVAL '1 hour' else INTERVAL '2 days' end => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'INTERVAL_LITERAL('hour', '1')' of type [INTERVAL] into expected type [ANY]
+snowmock: ERR SNOWMOCK-0001
+'2024-02-28'::date + case when true then INTERVAL '1' hour else INTERVAL '2' hour end => 2024-02-28 01:00:00.000 TIMESTAMP_NTZ(9)[SB16]
+snowmock: ERR SNOWMOCK-0001
+'2024-02-28'::date + coalesce(null, INTERVAL '1 hour') => ERR 1044 42P13 SQL compilation error: error line 1 at position 38\nInvalid argument types for function 'IFNULL': (NULL, INTERVAL)
+snowmock: ERR SNOWMOCK-0001
+INTERVAL '1 day' is null => ERR 1044 42P13 SQL compilation error: error line 1 at position 34\nInvalid argument types for function 'IS NULL': (INTERVAL)
+snowmock: ERR SNOWMOCK-0001
+INTERVAL '1' day is null => false BOOLEAN[ROWINDEX]
+snowmock: ERR SNOWMOCK-0001
+INTERVAL '1' day => +1 INTERVAL DAY(9)[SB16]
+snowmock: ERR SNOWMOCK-0001
+'9999-12-31'::date - INTERVAL '1' day => 9999-12-30 00:00:00.000 TIMESTAMP_NTZ(9)[SB16]
+snowmock: ERR SNOWMOCK-0001

@@ -1,6 +1,6 @@
 # Date arithmetic
 
-`DATEADD` and `DATEDIFF`, and their other names `TIMEADD`, `TIMESTAMPADD`, `TIMEDIFF` and `TIMESTAMPDIFF`, and `+` and `-` with an `INTERVAL`. Recorded on Snowflake 2026-12-26 with about 480 calls (`crates/service/tests/recorded_dates/date_add.txt`), and 109 for intervals (`interval.txt`).
+`DATEADD` and `DATEDIFF`, and their other names `TIMEADD`, `TIMESTAMPADD`, `TIMEDIFF` and `TIMESTAMPDIFF`, and `+` and `-` with an `INTERVAL`. Recorded on Snowflake 2026-12-26 with about 480 calls (`crates/service/tests/recorded_dates/date_add.txt`), and 131 for intervals (`interval.txt`).
 
 ## How Snowflake does it
 
@@ -36,6 +36,7 @@ References: [DATEADD](https://docs.snowflake.com/en/sql-reference/functions/date
 - With `DAY` or less a `DATE` becomes a `TIMESTAMP_NTZ`; with `MONTH` and `YEAR` it stays a `DATE`. A day is 24 hours, so a `TIMESTAMP_LTZ` moves by the instant and not by the wall clock.
 - The number is whole, but for `SECOND` (`260018`). `WEEK` and `QUARTER` are no such units.
 - It can come first in a sum, and doesn't go with a `TIME` (`001044`).
+- It is a value like others: `-INTERVAL '1' HOUR`, comparisons, `CASE` and `* 2` work, and one timestamp minus another gives one. The form with the unit in its text goes only after `+` and `-` (`001044`).
 
 ## How snowmock does it
 
@@ -43,7 +44,7 @@ References: [DATEADD](https://docs.snowflake.com/en/sql-reference/functions/date
 
 `DATEDIFF` keeps a `DATE` as it is and computes in 128 bits, because a day like `9999-12-31` is no timestamp of nanoseconds.
 
-`snowmock-sql` writes an `INTERVAL` beside an operator as `snowmock_interval(text, unit)`. A planner in `interval.rs` reads the text and plans the additions as `DATEADD` does.
+`snowmock-sql` writes an `INTERVAL` as `snowmock_interval(text, unit)`, except in a window's frame. A planner in `interval.rs` reads the text and plans the additions as `DATEADD` does.
 
 A call with constants is computed while the statement is planned, `CURRENT_DATE()` included. So `d >= DATEADD(day, -7, CURRENT_DATE())` is a comparison with a constant, which skips partitions and rows as any other does.
 
@@ -52,7 +53,8 @@ A call with constants is computed while the statement is planned, `CURRENT_DATE(
 - A timestamp outside the range of nanoseconds (about 1677-09-21 to 2262-04-11), as a value or a result, fails with `SNOWMOCK-0001` (#228), and so does a `DATE` more than 5.8 million years away. `DATEDIFF` takes any `DATE`, such as `9999-12-31`, also beside a timestamp.
 - A `VARIANT` amount with too many digits is `100039` (#530).
 - In `002150` the expression is shown as the engine names it. Messages about the number of arguments name the function alone, and the place in `001044` is line 0.
-- An `INTERVAL` that isn't beside `+` or `-` (`SELECT INTERVAL '1 day'`, a table column) fails with `SNOWMOCK-0001`, and so does one with two units (`'1-2' YEAR TO MONTH`). The messages of `001003` and `260018` are shorter.
+- An `INTERVAL` that isn't added to or subtracted from a date, time or timestamp fails with `SNOWMOCK-0001`: in a comparison, `CASE`, `COALESCE` or product, beside another one, and on its own. So does one with two units (`'1-2' YEAR TO MONTH`), and adding more than 100 parts to one value, in one text or in several intervals. A table column can't have the type. The messages of `001003` and `260018` are shorter.
+- `'9999-12-31'::DATE - INTERVAL '1' DAY` fails, since its result is a timestamp past 2262 (#228). With `'1 day'` it stays a `DATE` and works.
 - Without an `INTERVAL`, `date + 1.5` fails, `date - date` is a `NUMBER(38,0)`, a wrong pair of types isn't `001044`, and one timestamp minus another fails (#540).
 
 ## Try it

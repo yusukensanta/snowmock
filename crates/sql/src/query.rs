@@ -30,10 +30,10 @@ use snowmock_core::types::MAX_NUMBER_PRECISION;
 use sqlparser::ast::{
     CaseWhen, CastKind, DataType, ExactNumberInfo, ExcludeSelectItem, Expr, Function, FunctionArg,
     FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, JoinConstraint, JoinOperator,
-    ObjectName, ObjectNamePart, Query, RenameSelectItem, Select, SelectItem,
+    NamedWindowExpr, ObjectName, ObjectNamePart, Query, RenameSelectItem, Select, SelectItem,
     SelectItemQualifiedWildcardKind, SetExpr, TableAlias, TableAliasColumnDef, TableFactor,
     TableWithJoins, TimezoneInfo, Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions,
-    visit_relations,
+    WindowFrameBound, WindowSpec, WindowType, visit_relations,
 };
 
 use crate::names::ObjName;
@@ -157,6 +157,15 @@ impl VisitorMut for Normalize<'_> {
         ControlFlow::Continue(())
     }
 
+    fn post_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+        for window in &mut select.named_window {
+            if let NamedWindowExpr::WindowSpec(spec) = &mut window.1 {
+                frame_intervals(spec);
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_relation(&mut self, relation: &mut ObjectName) -> ControlFlow<()> {
         canon_name(relation);
         ControlFlow::Continue(())
@@ -232,6 +241,7 @@ impl VisitorMut for Normalize<'_> {
     }
 
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        interval_marker(expr);
         number_literal(expr);
         unary_plus(expr);
         unary_minus(expr);
@@ -243,44 +253,112 @@ impl VisitorMut for Normalize<'_> {
         array_unique_agg(expr);
         array_agg_order(expr);
         decode_case(expr);
-        interval_operands(expr);
         case_marker(expr);
         ControlFlow::Continue(())
     }
 }
 
-/// Writes an `INTERVAL` beside an operator as `snowmock_interval(text, unit)`,
-/// which `snowmock-exec` adds as Snowflake does (`interval.rs`). One elsewhere,
-/// as in a window's frame, is the engine's.
-fn interval_operands(expr: &mut Expr) {
-    use sqlparser::ast::Value;
-    let Expr::BinaryOp { left, right, .. } = expr else {
+/// Writes an `INTERVAL` as `snowmock_interval(value, unit)`, which
+/// `snowmock-exec` adds as Snowflake does (`interval.rs`) and refuses elsewhere. The
+/// engine's own would lose the time of day beside a `DATE`.
+fn interval_marker(expr: &mut Expr) {
+    use sqlparser::ast::{UnaryOperator, Value};
+    let text = |text: String| Expr::value(Value::SingleQuotedString(text));
+    match expr {
+        Expr::Interval(interval) => {
+            let mut unit = interval
+                .leading_field
+                .as_ref()
+                .map_or_else(String::new, ToString::to_string);
+            if let Some(last) = &interval.last_field {
+                unit = format!("{unit} TO {last}");
+            }
+            let value = std::mem::replace(interval.value.as_mut(), Expr::value(Value::Null));
+            *expr = call(INTERVAL, vec![value, text(unit)]);
+        }
+        // `-INTERVAL '1' HOUR`; one without a unit can't be negated.
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr: inner,
+        } => {
+            let Some([value, unit]) = marked(inner) else {
+                return;
+            };
+            let (Expr::Value(value), Expr::Value(unit)) = (value, unit) else {
+                return;
+            };
+            let (value, unit) = (text_of(&value.value), text_of(&unit.value));
+            if value.is_empty() || unit.is_empty() {
+                return;
+            }
+            let negated = match value.strip_prefix('-') {
+                Some(value) => value.to_string(),
+                None => format!("-{}", value.strip_prefix('+').unwrap_or(value)),
+            };
+            *expr = call(INTERVAL, vec![text(negated), text(unit.to_string())]);
+        }
+        Expr::Function(function) => {
+            if let Some(WindowType::WindowSpec(spec)) = &mut function.over {
+                frame_intervals(spec);
+            }
+        }
+        _ => {}
+    }
+}
+
+const INTERVAL: &str = "snowmock_interval";
+
+/// The arguments of an [`interval_marker`].
+fn marked(expr: &Expr) -> Option<[&Expr; 2]> {
+    let mut expr = expr;
+    while let Expr::Nested(nested) = expr {
+        expr = nested;
+    }
+    let Expr::Function(function) = expr else {
+        return None;
+    };
+    let FunctionArguments::List(list) = &function.args else {
+        return None;
+    };
+    match list.args.as_slice() {
+        [
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(value)),
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(unit)),
+        ] if function.name.to_string() == INTERVAL => Some([value, unit]),
+        _ => None,
+    }
+}
+
+/// Gives the bounds of a window's frame their intervals back: those are the
+/// engine's.
+fn frame_intervals(spec: &mut WindowSpec) {
+    let Some(frame) = &mut spec.window_frame else {
         return;
     };
-    for operand in [left, right] {
-        let mut inner = operand.as_mut();
-        while let Expr::Nested(nested) = inner {
-            inner = nested;
+    for bound in std::iter::once(&mut frame.start_bound).chain(&mut frame.end_bound) {
+        let (WindowFrameBound::Preceding(Some(bound)) | WindowFrameBound::Following(Some(bound))) =
+            bound
+        else {
+            continue;
+        };
+        if let Some([value, Expr::Value(unit)]) = marked(bound) {
+            // The engine reads the unit in the text too.
+            let mut value = value.clone();
+            if let Expr::Value(value) = &mut value
+                && let sqlparser::ast::Value::SingleQuotedString(text) = &mut value.value
+            {
+                *text = format!("{text} {}", text_of(&unit.value))
+                    .trim_end()
+                    .to_string();
+            }
+            *bound.as_mut() = Expr::Interval(sqlparser::ast::Interval {
+                value: Box::new(value),
+                leading_field: None,
+                leading_precision: None,
+                last_field: None,
+                fractional_seconds_precision: None,
+            });
         }
-        let Expr::Interval(interval) = &*inner else {
-            continue;
-        };
-        let Expr::Value(value) = interval.value.as_ref() else {
-            continue;
-        };
-        let (Value::SingleQuotedString(_) | Value::DollarQuotedString(_)) = &value.value else {
-            continue;
-        };
-        let mut unit = interval
-            .leading_field
-            .as_ref()
-            .map_or_else(String::new, ToString::to_string);
-        if let Some(last) = &interval.last_field {
-            unit = format!("{unit} TO {last}");
-        }
-        let text = |text: String| Expr::value(Value::SingleQuotedString(text));
-        let args = vec![text(text_of(&value.value).to_string()), text(unit)];
-        *inner = call("snowmock_interval", args);
     }
 }
 

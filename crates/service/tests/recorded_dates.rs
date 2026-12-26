@@ -375,8 +375,62 @@ fn intervals_over_columns() {
     let frame = "select count(*) over (order by s range between interval '1 day' preceding and \
                  current row)::varchar from t where s is not null order by s";
     assert_eq!(column(&svc, &token, frame), ["1", "2"]);
+    let frame = "select count(*) over w::varchar from t where s is not null window w as (order \
+                 by s range between interval '1' day preceding and current row) order by s";
+    assert_eq!(column(&svc, &token, frame), ["1", "2"]);
     let out = svc
         .execute(&token, "select d + interval '1 day' from t")
         .ok();
     assert_eq!(out.unwrap().columns[0].name, "D + INTERVAL '1 DAY'");
+}
+
+/// A value takes a limited number of parts, in one text or in several, instead of
+/// a statement that runs for minutes or ends the process.
+#[test]
+fn long_intervals() {
+    let (svc, token) = session();
+    let sum = |parts: usize| {
+        let text = vec!["1 day"; parts].join(", ");
+        svc.execute(
+            &token,
+            &format!("select ('2024-01-01'::date + interval '{text}')::varchar"),
+        )
+    };
+    assert_eq!(
+        sum(100).ok().unwrap().rows,
+        [[Value::Text("2024-04-10".into())]]
+    );
+    for parts in [101, 100_000] {
+        assert_eq!(sum(parts).err().unwrap().error.code, "SNOWMOCK-0001");
+    }
+    let chain = |sums: usize| {
+        let sums = " + interval '1 day'".repeat(sums);
+        svc.execute(
+            &token,
+            &format!("select ('2024-01-01'::date{sums})::varchar"),
+        )
+    };
+    assert_eq!(
+        chain(100).ok().unwrap().rows,
+        [[Value::Text("2024-04-10".into())]]
+    );
+    assert_eq!(chain(900).err().unwrap().error.code, "SNOWMOCK-0001");
+}
+
+/// Where an interval isn't supported it fails, and doesn't lose the time of day.
+#[test]
+fn an_interval_elsewhere_is_refused() {
+    let (svc, token) = session();
+    for expr in [
+        "'2024-01-01'::date + case when true then interval '1' hour end",
+        "'2024-01-01'::date + (-interval '1 hour')",
+        "'2024-01-01'::date + coalesce(null, interval '1 hour')",
+        "'2024-01-01'::date + interval 1 hour",
+        "interval '1' day",
+        "interval '1' day is null",
+    ] {
+        let error = svc.execute(&token, &format!("select {expr}")).err();
+        let error = error.unwrap_or_else(|| panic!("{expr} works")).error;
+        assert_eq!(error.code, "SNOWMOCK-0001", "{expr}: {error}");
+    }
 }

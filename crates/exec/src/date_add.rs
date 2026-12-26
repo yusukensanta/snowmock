@@ -197,7 +197,7 @@ impl Planner {
         value: &Expr,
         schema: &DFSchema,
     ) -> Result<Expr> {
-        let kind = Kind::of(&value.get_type(schema)?);
+        let kind = kind_of(value, schema)?;
         if kind == Some(Kind::Time) && !is_of_time(part) {
             return Err(compile_error(
                 "002152",
@@ -292,6 +292,29 @@ impl Planner {
         let (from, to) = (read(from, a, b)?, read(to, b, a)?);
         Ok(self.diff.call(vec![from, to, lit(part.canonical())]))
     }
+}
+
+/// The kind of `expr`. Its type would be worked out again for each call inside
+/// it, but a sum has the type of the innermost value.
+pub(crate) fn kind_of(expr: &Expr, schema: &DFSchema) -> Result<Option<Kind>> {
+    Ok(Kind::of(&innermost(expr).0.get_type(schema)?))
+}
+
+/// The value that the sums of `expr` begin with, and how many there are.
+pub(crate) fn innermost(expr: &Expr) -> (&Expr, usize) {
+    let (mut value, mut sums) = (expr, 0);
+    while let Expr::ScalarFunction(call) = value
+        && call
+            .func
+            .inner()
+            .downcast_ref::<DateMath>()
+            .is_some_and(|f| !f.diff)
+        && let Some(inner) = call.args.first()
+    {
+        value = inner;
+        sums += 1;
+    }
+    (value, sums)
 }
 
 /// The type of a value in the message for one that can't be added to.

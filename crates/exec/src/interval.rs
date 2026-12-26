@@ -8,8 +8,9 @@
 //!   `TIMESTAMP_LTZ` moves by the instant. It can come first in a sum, and doesn't
 //!   go with a `TIME`.
 //!
-//! `snowmock-sql` writes an `INTERVAL` beside an operator as
-//! `snowmock_interval(text, unit)`, and [`Planner`] replaces it.
+//! `snowmock-sql` writes an `INTERVAL` as `snowmock_interval(text, unit)`, and
+//! [`Planner`] replaces the operator beside it. Elsewhere, and compared or
+//! multiplied, an interval isn't supported.
 
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
@@ -85,8 +86,19 @@ fn interval(expr: &Expr) -> Option<(&str, &str)> {
     ))
 }
 
-/// Something to add: how many of a part, and the part.
-type Step = (f64, Part);
+/// The parts that can be added to one value, in one text or in several intervals.
+/// Each is a call around the one before it. The engine works out the types of
+/// such calls again and again: 400 take half a minute, and more use up the stack.
+const MAX_PARTS: usize = 100;
+
+/// Something to add: how many of a part, a `FLOAT` or a `BIGINT`, and the part.
+type Step = (ScalarValue, Part);
+
+fn too_many() -> DataFusionError {
+    sf(SfError::not_supported(format!(
+        "adding more than {MAX_PARTS} parts of an INTERVAL to one value"
+    )))
+}
 
 /// Reads the text of an `INTERVAL` without a unit outside of it.
 struct Reader<'a> {
@@ -197,7 +209,10 @@ impl<'a> Reader<'a> {
                     ))
                 })?
             };
-            steps.push((amount, part));
+            if steps.len() == MAX_PARTS {
+                return Err(too_many());
+            }
+            steps.push((ScalarValue::from(amount), part));
             self.skip_spaces();
             if self.rest().is_empty() {
                 return Ok(steps);
@@ -240,20 +255,26 @@ fn typed(text: &str, unit: &str) -> Result<Step> {
     let is_whole = |digits: &str| {
         !digits.is_empty() && digits.len() <= 9 && digits.bytes().all(|b| b.is_ascii_digit())
     };
-    let whole = is_whole(digits).then(|| text.parse::<f64>().ok()).flatten();
+    let sign = if text.starts_with('-') { -1 } else { 1 };
+    let whole = |digits: &str| {
+        is_whole(digits)
+            .then(|| digits.parse::<i64>().ok())
+            .flatten()
+    };
     let step = match unit {
-        "YEAR" => (whole, Part::Year),
-        "MONTH" => (whole, Part::Month),
+        "YEAR" => (whole(digits), Part::Year),
+        "MONTH" => (whole(digits), Part::Month),
         // It moves the instant, which `DATEADD` of days doesn't.
-        "DAY" => (whole.map(|n| n * 24.0), Part::Hour),
-        "HOUR" => (whole, Part::Hour),
-        "MINUTE" => (whole, Part::Minute),
+        "DAY" => (whole(digits).map(|n| n * 24), Part::Hour),
+        "HOUR" => (whole(digits), Part::Hour),
+        "MINUTE" => (whole(digits), Part::Minute),
         "SECOND" => {
             let (seconds, fraction) = digits.split_once('.').unwrap_or((digits, "0"));
-            let nanos = (is_whole(seconds) && is_whole(fraction))
-                .then(|| text.parse::<f64>().ok())
-                .flatten();
-            (nanos.map(|n| (n * 1e9).round()), Part::Nanosecond)
+            let nanos = whole(fraction).and(whole(&format!("{fraction:0<9}")));
+            let sum = whole(seconds)
+                .zip(nanos)
+                .map(|(s, n)| s * 1_000_000_000 + n);
+            (sum, Part::Nanosecond)
         }
         "WEEK" | "QUARTER" => return Err(syntax_error(0, &unit.to_ascii_lowercase())),
         _ => {
@@ -261,7 +282,7 @@ fn typed(text: &str, unit: &str) -> Result<Step> {
         }
     };
     match step {
-        (Some(amount), part) => Ok((amount, part)),
+        (Some(amount), part) => Ok((ScalarValue::from(sign * amount), part)),
         (None, Part::Year | Part::Month) => Err(invalid("Year-Month", "'<sign>N(p)'")),
         (None, _) => Err(invalid("Day-Time", "'<sign>N(p)'")),
     }
@@ -290,6 +311,10 @@ fn shown(expr: &Expr, schema: &DFSchema) -> Result<String> {
             let unit = unit.to_ascii_uppercase();
             format!("INTERVAL {}(9)", unit.strip_suffix('S').unwrap_or(&unit))
         }
+        // One timestamp minus another.
+        None if matches!(expr.get_type(schema)?, DataType::Duration(_)) => {
+            "INTERVAL DAY(9) TO SECOND(9)".to_string()
+        }
         None => type_name(expr, schema)?,
     })
 }
@@ -304,24 +329,40 @@ impl ExprPlanner for Planner {
         if left.is_none() && right.is_none() {
             return Ok(PlannerResult::Original(expr));
         }
+        let is_typed = |side: Option<(&str, &str)>, expr: &Expr| -> Result<bool> {
+            Ok(match side {
+                Some((_, unit)) => !unit.is_empty(),
+                None => matches!(expr.get_type(schema)?, DataType::Duration(_)),
+            })
+        };
+        let types = (is_typed(left, &expr.left)?, is_typed(right, &expr.right)?);
+        let is_sum = matches!(expr.op, BinaryOperator::Plus | BinaryOperator::Minus);
+        // One without a unit goes with nothing but a value it is added to.
+        let has_untyped = [left, right].iter().flatten().any(|i| i.1.is_empty());
+        if !has_untyped && (types == (true, true) || !is_sum) {
+            return Err(sf(SfError::not_supported(format!(
+                "{} of a value of the type INTERVAL",
+                expr.op
+            ))));
+        }
         let mismatch = || -> Result<DataFusionError> {
             let types = [shown(&expr.left, schema)?, shown(&expr.right, schema)?];
             Ok(invalid_arguments(&expr.op.to_string(), &types.join(", ")))
         };
         let sign = match expr.op {
-            BinaryOperator::Plus => 1.0,
-            BinaryOperator::Minus => -1.0,
+            BinaryOperator::Plus => 1,
+            BinaryOperator::Minus => -1,
             _ => return Err(mismatch()?),
         };
         let (value, (text, unit)) = match (left, right) {
             (None, Some(interval)) => (expr.left.as_ref(), interval),
             // Only one with a type can come first.
-            (Some(interval), None) if sign > 0.0 && !interval.1.is_empty() => {
+            (Some(interval), None) if sign > 0 && !interval.1.is_empty() => {
                 (expr.right.as_ref(), interval)
             }
             _ => return Err(mismatch()?),
         };
-        let kind = Kind::of(&value.get_type(schema)?);
+        let kind = date_add::kind_of(value, schema)?;
         let steps = if unit.is_empty() {
             Reader { text, at: 0 }.steps()?
         } else {
@@ -331,12 +372,20 @@ impl ExprPlanner for Planner {
         {
             return Err(mismatch()?);
         }
+        if date_add::innermost(value).1 + steps.len() > MAX_PARTS {
+            return Err(too_many());
+        }
         let function = expr.op.to_string();
         let mut out = value.clone();
         for (amount, part) in steps {
+            let amount = if sign < 0 {
+                amount.arithmetic_negate()?
+            } else {
+                amount
+            };
             let name = part.canonical().to_ascii_uppercase();
             let call = (function.as_str(), name.as_str(), part);
-            out = self.dates.add(call, &lit(sign * amount), &out, schema)?;
+            out = self.dates.add(call, &lit(amount), &out, schema)?;
         }
         Ok(PlannerResult::Planned(out))
     }
