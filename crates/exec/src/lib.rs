@@ -881,7 +881,7 @@ fn context(
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(concat::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
-    ctx.register_expr_planner(Arc::new(decode::Planner))
+    ctx.register_expr_planner(Arc::new(decode::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(iff::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
@@ -915,6 +915,7 @@ fn context(
             date_part,
         ])
         .chain(branches::functions())
+        .chain(decode::functions())
         .chain(format_funcs::functions())
         .chain(date_add::functions())
         .chain([interval::function()])
