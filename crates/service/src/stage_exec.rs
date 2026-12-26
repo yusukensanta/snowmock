@@ -3803,6 +3803,28 @@ pub(crate) mod tests {
                 }
             }
         }
+        // A column that isn't text sends the others through a query.
+        f.run("create table w (b binary, v variant)");
+        let by_name = "MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE FORCE = TRUE \
+                       FILE_FORMAT = (TYPE = PARQUET BINARY_AS_TEXT = FALSE)";
+        let wide = |file: &str| {
+            f.run("delete from w");
+            for on_error in ["", "ON_ERROR = CONTINUE"] {
+                f.run(&format!("COPY INTO w FROM @s/{file} {by_name} {on_error}"));
+            }
+            f.texts("select b::varchar from w").concat()
+        };
+        assert_eq!(wide("phex"), ["E35E36", "E35E36"]);
+        // It isn't known which table a text comes from.
+        f.run("create table texts (s varchar)");
+        f.run("insert into texts values ('QUJD')");
+        for sql in [
+            "INSERT INTO b SELECT s FROM texts WHERE s IN (SELECT $1 FROM @s/b64)",
+            "INSERT INTO b SELECT x.$1 FROM @s/hex x, texts",
+        ] {
+            check(sql, "SNOWMOCK-0001");
+        }
+        check("INSERT INTO b SELECT s FROM texts", "414243");
         // Bytes of a file are no text.
         let bytes = Arc::new(arrow::array::BinaryArray::from(vec![&b"AB"[..]]));
         let bytes = bytes as arrow::array::ArrayRef;
@@ -3814,6 +3836,7 @@ pub(crate) mod tests {
              FILE_FORMAT = (TYPE = PARQUET BINARY_AS_TEXT = FALSE)",
             "4142",
         );
+        assert_eq!(wide("bytes"), ["4142", "4142"]);
     }
 
     /// The conversions Snowflake 10.44 made of these texts on 2026-12-25.

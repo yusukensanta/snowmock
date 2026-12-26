@@ -680,7 +680,19 @@ impl CatalogExec<'_> {
         // A field of a staged CSV file is read as bytes as a COPY does it
         // (recorded 2026-12-26).
         let mut time = self.statement_time();
-        if tables.iter().any(crate::stage_exec::has_csv_fields) {
+        let csv = tables
+            .iter()
+            .filter(|t| crate::stage_exec::has_csv_fields(t))
+            .count();
+        if csv > 0 {
+            let bytes = |i: &usize| matches!(input.columns[*i].ty, SfType::Binary { .. });
+            if csv < tables.len() && time.formats.reads_binary() && positions.iter().any(bytes) {
+                // Which of them a text comes from isn't known here.
+                return Err(SfError::not_supported(
+                    "INSERT into a BINARY column from a staged CSV file and another table, \
+                     with a BINARY_INPUT_FORMAT other than HEX",
+                ));
+            }
             time.formats = time.formats.for_loading(true);
         }
         let insert = |sql: &str, positions: Vec<usize>, tables: Vec<TableInput>| {

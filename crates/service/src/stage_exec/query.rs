@@ -43,10 +43,11 @@ impl<'a> Staging<'a> {
 /// The database and schema of the tables that hold staged records.
 const HELD: [&str; 2] = ["SNOWMOCK", "STAGED"];
 
-/// Whether `table` has the fields of a staged CSV file that a query reads.
+/// Whether `table` has the fields of a staged CSV file that a query reads. The
+/// table of a `COPY` is none: the `COPY` knows what its files are.
 pub(crate) fn has_csv_fields(table: &TableInput) -> bool {
     let field = |c: &ColumnSpec| c.name.starts_with('$') && matches!(c.ty, SfType::Varchar { .. });
-    table.name[..2] == HELD && table.columns.iter().any(field)
+    table.name[..2] == HELD && table.name != super::RECORDS && table.columns.iter().any(field)
 }
 
 /// The name that Snowflake's errors have for the table of staged records
