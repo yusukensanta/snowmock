@@ -33,6 +33,7 @@ mod date_trunc;
 mod decimal_step;
 mod decode;
 mod detect;
+mod encodings;
 mod exact_statistics;
 mod format_funcs;
 mod formats;
@@ -71,6 +72,7 @@ mod sized;
 mod strict_nulls;
 mod sum;
 mod table;
+mod text_funcs;
 mod text_lengths;
 mod time_scale;
 mod timestamp_scale;
@@ -809,6 +811,10 @@ fn context(
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(branches::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    ctx.register_expr_planner(Arc::new(encodings::Planner))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    ctx.register_expr_planner(Arc::new(text_funcs::Planner::new()))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_relation_planner(Arc::new(unique_keys::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     register_aggregates(&mut ctx)?;
@@ -828,6 +834,8 @@ fn context(
         ])
         .chain(branches::functions())
         .chain(format_funcs::functions())
+        .chain(encodings::functions())
+        .chain(text_funcs::functions())
         .chain(ltz::functions(&time.time_zone))
         .chain(week::functions(time))
     {
@@ -840,6 +848,12 @@ fn context(
             .as_ref()
             .clone()
             .with_aliases(["truncate"]),
+    );
+    ctx.register_udf(
+        datafusion::functions::string::chr()
+            .as_ref()
+            .clone()
+            .with_aliases(["char"]),
     );
     // The engine's own `DATE_TRUNC` (and `datetrunc`) goes: it ignores
     // `WEEK_START` and gives other types than Snowflake's.
