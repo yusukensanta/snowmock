@@ -284,6 +284,7 @@ recorded! {
     create_table_as_and_like
     defaults_and_conditions
     delete
+    describe_views
     delete_using
     dml_errors
     identity

@@ -11,9 +11,10 @@
 //! A view in a query is replaced by its own query before the engine sees the
 //! statement (`views.rs`).
 
+use snowmock_catalog::show;
 use snowmock_catalog::{
-    ColumnDef, ColumnStats, CreateMode, Created, LoadedFile, PartitionMeta, Table, TableKind,
-    already_exists, model::does_not_exist, sequence,
+    CatalogObject, ColumnDef, ColumnStats, CreateMode, Created, LoadedFile, PartitionMeta, Table,
+    TableKind, already_exists, model::does_not_exist, sequence,
 };
 use snowmock_core::stack::{self, on_own_stack, on_stack};
 use snowmock_core::types::{MAX_BINARY_LENGTH, MAX_VARCHAR_LENGTH};
@@ -22,7 +23,9 @@ use snowmock_exec::{
     ColumnSpec, Inserted, Planning, Refused, ResultColumn, ScanStats, StatementTime, TableInput,
     Target, stack_for,
 };
-use snowmock_sql::{BindLiteral, ObjName, SqlQuery, VariableRef, is_large};
+use snowmock_sql::{
+    BindLiteral, Compiled, ObjName, SqlQuery, VariableRef, is_large, view_comments,
+};
 use snowmock_storage::PartitionInfo;
 
 use crate::catalog_exec::{CatalogExec, Output};
@@ -491,6 +494,58 @@ impl CatalogExec<'_> {
             result.rows,
             Some(result.scan),
         ))
+    }
+
+    /// `DESCRIBE TABLE` and `DESCRIBE VIEW`, which each take a table and a view
+    /// (recorded 2026-12-26). `named` is what the statement calls it, for the
+    /// error.
+    pub(crate) fn describe_relation(&self, name: &ObjName, named: &str) -> SfResult<Output> {
+        let action = format!("DESCRIBE {}", named.to_ascii_uppercase());
+        if let Some(view) = self.own_view(name, &action)? {
+            return Ok(Output::show(show::describe_own_view(view)));
+        }
+        let (d, s, t) = self.resolve_table(name, &action)?;
+        if let Some(table) = self.store.table(&d, &s, &t)? {
+            return Ok(Output::show(show::describe_table(self.store, &table)?));
+        }
+        let full = [d, s, t];
+        let Some(view) = views::object(self.store, &full)? else {
+            self.require_schema(&full[0], &full[1])?;
+            return Err(SfError::new(
+                "002003",
+                "42S02",
+                format!(
+                    "SQL compilation error:\n{named} '{name}' does not exist or not authorized."
+                ),
+            ));
+        };
+        let columns = self.view_columns(&view, &full)?;
+        Ok(Output::show(show::describe_columns(&columns)))
+    }
+
+    /// The columns of a view as its query gives them now.
+    fn view_columns(&self, view: &CatalogObject, name: &Full) -> SfResult<Vec<ColumnDef>> {
+        let quoted = name.each_ref().map(|part| part.replace('"', "\"\""));
+        let Compiled::Query(query) =
+            snowmock_sql::compile(&format!("SELECT * FROM \"{}\"", quoted.join("\".\"")))?
+        else {
+            return Err(SfError::internal("a view that is no query"));
+        };
+        let (sql, tables) = self.prepared(&query)?;
+        let planning = self.planning(stack_for(&sql, &tables));
+        let described = self
+            .engine
+            .describe_view(&sql, tables, self.statement_time(), planning)?;
+        let definition = view.definition.as_deref().unwrap_or_default();
+        let mut comments = view_comments(definition)?.into_iter();
+        Ok(described
+            .into_iter()
+            .map(|column| ColumnDef {
+                nullable: column.nullable,
+                comment: comments.next().flatten(),
+                ..ColumnDef::new(column.name, stored_type(column.ty))
+            })
+            .collect())
     }
 
     /// `SET` from a query: the one row of `query` as `count` variables' types

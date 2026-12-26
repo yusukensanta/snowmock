@@ -83,6 +83,7 @@ mod session_formats;
 mod set_numbers;
 mod shift;
 mod sized;
+mod stored;
 mod strict_nulls;
 mod sum;
 mod table;
@@ -480,6 +481,36 @@ impl Engine {
             sequence::register(&ctx, sequences);
             let df = plan(&ctx, &sql, &time, &[]).await?;
             columns(df.schema().as_arrow(), &tables)
+        };
+        self.run(planning, plan, |columns| std::future::ready(Ok(columns)))
+    }
+
+    /// The columns that a view of the query `sql` has: as [`Self::describe_as`],
+    /// but only a table's own `NOT NULL` column is `NOT NULL`.
+    ///
+    /// # Errors
+    /// As [`Self::describe`].
+    pub fn describe_view(
+        &self,
+        sql: &str,
+        tables: Vec<TableInput>,
+        time: impl Into<StatementTime>,
+        planning: Planning<impl FnOnce()>,
+    ) -> SfResult<Vec<ResultColumn>> {
+        let (storage, sql, time) = (self.storage.clone(), sql.to_string(), time.into());
+        let sequences = self.sequences.clone();
+        let plan = async move {
+            let counter = Arc::new(ScanCounter::default());
+            let ctx = context(&storage, &tables, &counter, &time)?;
+            sequence::register(&ctx, sequences);
+            let df = plan(&ctx, &sql, &time, &[]).await?;
+            let schema = df.schema().as_arrow();
+            let mut described = columns(schema, &tables)?;
+            for (i, (column, field)) in described.iter_mut().zip(schema.fields()).enumerate() {
+                column.nullable =
+                    field.is_nullable() || !stored::is_table_column(df.logical_plan(), i);
+            }
+            Ok(described)
         };
         self.run(planning, plan, |columns| std::future::ready(Ok(columns)))
     }

@@ -1987,7 +1987,7 @@
 - { id: 'sql.desc_type', kind: command, name: 'DESCRIBE TYPE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-type', level: L1, crate: snowmock-catalog }
 - { id: 'sql.desc_user', kind: command, name: 'DESCRIBE USER', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-user', level: L2, crate: snowmock-catalog, internals_note: docs/internals/warehouses-roles-users.md }
 - { id: 'sql.desc_variable', kind: command, name: 'DESCRIBE VARIABLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-variable', level: L1, crate: snowmock-catalog }
-- { id: 'sql.desc_view', kind: command, name: 'DESCRIBE VIEW', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-view', level: L1, crate: snowmock-catalog }
+- { id: 'sql.desc_view', kind: command, name: 'DESCRIBE VIEW', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-view', level: L2, crate: snowmock-catalog, internals_note: docs/internals/views-and-ctas.md }
 - { id: 'sql.desc_warehouse', kind: command, name: 'DESCRIBE WAREHOUSE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-warehouse', level: L2, crate: snowmock-catalog, internals_note: docs/internals/warehouses-roles-users.md }
 - { id: 'sql.desc_zerocopy_connector', kind: command, name: 'DESCRIBE ZEROCOPY CONNECTOR', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-zerocopy-connector', level: L1, crate: snowmock-catalog }
 - { id: 'sql.drop', kind: command, name: 'DROP <object>', docs: 'https://docs.snowflake.com/en/sql-reference/sql/drop', level: L0, crate: null }

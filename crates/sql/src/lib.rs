@@ -92,7 +92,7 @@ pub use star::is_own_column;
 pub use types::sf_type as type_of;
 pub use unnamed::{is_hidden_alias, without_hidden};
 pub use variable::count_mismatch as variable_count_mismatch;
-pub use views::{ViewDefinition, view_definition};
+pub use views::{ViewDefinition, view_comments, view_definition};
 
 /// A context function: its value comes from the session, not the data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

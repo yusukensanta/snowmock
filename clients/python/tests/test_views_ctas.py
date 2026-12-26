@@ -130,7 +130,7 @@ def test_show_describe_and_drop_view(cur):
     row = cur.fetchone()
     assert row[names.index("name")] == "LISTED"
     assert row[names.index("comment")] == "for show"
-    assert cur.execute("describe view listed").fetchall()
+    assert [r[0] for r in cur.execute("describe view listed").fetchall()] == ["ID"]
     assert cur.execute("select count(*) from listed").fetchone()[0] > 0
     assert cur.execute("drop view listed").fetchone() == ("LISTED successfully dropped.",)
     assert cur.execute("show views like 'listed'").fetchall() == []
@@ -303,3 +303,18 @@ def test_create_table_as_select_keeps_its_string_literals_as_written(notes):
     expected = cur.execute(query).fetchall()
     cur.execute(f"create table s_slash (p, q) as {query}")
     assert cur.execute("select p, q from s_slash").fetchall() == expected == [("a/b", "x'y\\d")]
+
+
+def test_describe_of_a_view(cur):
+    """dbt describes a temporary view, as a table, to find a model's new columns."""
+    cur.execute("create or replace table described (id int not null, name varchar(10))")
+    cur.execute(
+        "create or replace temporary view described__tmp "
+        "(\"ID\" COMMENT $$the order's number$$, \"NAME\" COMMENT $$$$) as (select * from described)"
+    )
+    expected = [("ID", "NUMBER(38,0)", "N", "the order's number"), ("NAME", "VARCHAR(10)", "Y", "")]
+    for kind in ("table", "view"):
+        rows = cur.execute(f"describe {kind} described__tmp").fetchall()
+        assert [(r[0], r[1], r[3], r[9]) for r in rows] == expected
+        assert [c.name for c in cur.description][:4] == ["name", "type", "kind", "null?"]
+    assert cur.execute("select count(*) from described__tmp").fetchall() == [(0,)]

@@ -770,7 +770,10 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     })())
 }
 
-/// The column names and the query text of a view, from the definition that
+/// A name in a view's column list, and its comment.
+type ListedColumn = (String, Option<String>);
+
+/// The column names, with their comments, and the query text of a view, from the definition that
 /// `CREATE VIEW` kept: `[(<column> [COMMENT '<text>'], ...)] [COMMENT = '<text>']
 /// [COPY GRANTS] AS <query>`. `COPY GRANTS` changes nothing where there are
 /// no grants.
@@ -778,7 +781,7 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
 /// # Errors
 /// `SNOWMOCK-0001` for any other clause (a policy, a tag), `001003` when
 /// there is no query.
-pub(crate) fn view_parts(definition: &str) -> SfResult<(Vec<String>, String)> {
+pub(crate) fn view_parts(definition: &str) -> SfResult<(Vec<ListedColumn>, String)> {
     let (tokens, spans): (Vec<Token>, Vec<Span>) = Tokenizer::new(&SnowflakeDialect {}, definition)
         .tokenize_with_location()
         .map_err(|e| syntax(&e.to_string()))?
@@ -794,10 +797,16 @@ pub(crate) fn view_parts(definition: &str) -> SfResult<(Vec<String>, String)> {
                 .next()
                 .and_then(canon_word)
                 .ok_or_else(|| syntax("expected a column name"))?;
-            columns.push(column);
-            if c.eat(&["COMMENT"]) && !matches!(c.next(), Some(Token::SingleQuotedString(_))) {
-                return Err(syntax("expected a comment"));
-            }
+            let comment = if c.eat(&["COMMENT"]) {
+                match c.next() {
+                    Some(Token::SingleQuotedString(text)) => Some(text.clone()),
+                    Some(Token::DollarQuotedString(text)) => Some(text.value.clone()),
+                    _ => return Err(syntax("expected a comment")),
+                }
+            } else {
+                None
+            };
+            columns.push((column, comment));
             match c.next() {
                 Some(Token::Comma) => {}
                 Some(Token::RParen) => break,
