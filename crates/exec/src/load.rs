@@ -50,8 +50,8 @@ pub enum Compression {
 pub struct CsvFormat {
     /// `COMPRESSION`.
     pub compression: Compression,
-    /// `FIELD_DELIMITER`: one character.
-    pub field_delimiter: char,
+    /// `FIELD_DELIMITER`: one character or several, never a line end.
+    pub field_delimiter: String,
     /// `SKIP_HEADER`: lines to skip at the start of the file.
     pub skip_header: u64,
     /// `FIELD_OPTIONALLY_ENCLOSED_BY`: the quote character, if any.
@@ -78,7 +78,7 @@ impl Default for CsvFormat {
     fn default() -> Self {
         Self {
             compression: Compression::Auto,
-            field_delimiter: ',',
+            field_delimiter: ",".into(),
             skip_header: 0,
             enclosed_by: None,
             null_if: vec!["\\N".to_string()],
@@ -252,6 +252,31 @@ impl Reader<'_> {
         Some(c)
     }
 
+    /// Whether the field delimiter is at the cursor.
+    fn at_delimiter(&self) -> bool {
+        self.delimiter_at(self.chars.clone())
+    }
+
+    /// Whether the field delimiter comes next in `ahead`.
+    fn delimiter_at(&self, mut ahead: std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+        self.format
+            .field_delimiter
+            .chars()
+            .all(|c| ahead.next() == Some(c))
+    }
+
+    /// Consumes the field delimiter at the cursor.
+    fn take_delimiter(&mut self) {
+        for _ in self.format.field_delimiter.chars() {
+            self.next();
+        }
+    }
+
+    /// Whether a space or a tab that is no delimiter is at the cursor.
+    fn at_space(&mut self) -> bool {
+        matches!(self.chars.peek(), Some(' ' | '\t')) && !self.at_delimiter()
+    }
+
     /// Whether a record end (`\n` or `\r\n`) is at the cursor.
     fn at_record_end(&mut self) -> bool {
         match self.chars.peek() {
@@ -319,17 +344,12 @@ impl Reader<'_> {
         }
         // Spaces and tabs behind the enclosure don't count, whatever
         // `TRIM_SPACE` is (recorded 2026-12-26).
-        let delimiter = self.format.field_delimiter;
-        while self
-            .chars
-            .peek()
-            .is_some_and(|&c| matches!(c, ' ' | '\t') && c != delimiter)
-        {
+        while self.at_space() {
             self.next();
         }
         match self.chars.peek().copied() {
             None => {}
-            Some(c) if c == delimiter => {}
+            Some(_) if self.at_delimiter() => {}
             Some(_) if self.at_record_end() => {}
             // In the last column only a record can end.
             Some(found) if field + 1 == self.columns => {
@@ -343,7 +363,7 @@ impl Reader<'_> {
                 let message = format!(
                     "Found character '{}' instead of field delimiter '{}'",
                     written(found),
-                    written(delimiter)
+                    written_delimiter(&self.format.field_delimiter)
                 );
                 return Err(self.problem("100065", message, (self.line, self.character), field));
             }
@@ -357,12 +377,11 @@ impl Reader<'_> {
     /// a delimiter, a line feed and from itself, and stands for itself before
     /// anything else.
     fn unenclosed(&mut self) -> Option<String> {
-        let delimiter = self.format.field_delimiter;
         let mut text = String::new();
         // An escaped space isn't trimmed.
         let mut kept = 0;
         while let Some(&c) = self.chars.peek() {
-            if c == delimiter || self.at_record_end() {
+            if self.at_delimiter() || self.at_record_end() {
                 break;
             }
             self.next();
@@ -379,9 +398,14 @@ impl Reader<'_> {
                 self.next();
                 text.push_str("\r\n");
                 kept = text.len();
+            } else if Some(c) == self.format.escape_unenclosed && self.at_delimiter() {
+                // The escape takes the whole delimiter (recorded).
+                self.take_delimiter();
+                text.push_str(&self.format.field_delimiter);
+                kept = text.len();
             } else if Some(c) == self.format.escape_unenclosed
                 && let Some(&escaped) = self.chars.peek()
-                && (escaped == delimiter || escaped == c || escaped == '\n')
+                && (escaped == c || escaped == '\n')
             {
                 self.next();
                 text.push(escaped);
@@ -406,11 +430,7 @@ impl Reader<'_> {
 
     /// Goes over spaces and tabs, if they don't count.
     fn skip_space(&mut self) {
-        let delimiter = self.format.field_delimiter;
-        while self.format.trim_space
-            && let Some(' ' | '\t') = self.chars.peek()
-            && self.chars.peek() != Some(&delimiter)
-        {
+        while self.format.trim_space && self.at_space() {
             self.next();
         }
     }
@@ -419,11 +439,9 @@ impl Reader<'_> {
     fn at_blank_line(&mut self) -> bool {
         let mut chars = self.chars.clone();
         if self.format.trim_space {
-            let delimiter = self.format.field_delimiter;
-            while chars
-                .next_if(|c| matches!(c, ' ' | '\t') && *c != delimiter)
-                .is_some()
-            {}
+            while matches!(chars.peek(), Some(' ' | '\t')) && !self.delimiter_at(chars.clone()) {
+                chars.next();
+            }
         }
         let blank = match chars.next() {
             None | Some('\n') => true,
@@ -469,8 +487,8 @@ impl Reader<'_> {
             };
             fields.push(field);
             values.push(place);
-            if self.chars.peek() == Some(&self.format.field_delimiter) {
-                self.next();
+            if self.at_delimiter() {
+                self.take_delimiter();
                 continue;
             }
             let end = (self.line, self.character);
@@ -489,6 +507,12 @@ impl Reader<'_> {
             });
         }
     }
+}
+
+/// A delimiter as Snowflake writes it in a message.
+#[must_use]
+pub fn written_delimiter(delimiter: &str) -> String {
+    delimiter.chars().map(written).collect()
 }
 
 /// A character as Snowflake writes it in a message.
@@ -1325,7 +1349,7 @@ mod tests {
             ])]
         );
         let tabs = CsvFormat {
-            field_delimiter: '\t',
+            field_delimiter: "\t".into(),
             ..f
         };
         assert_eq!(
@@ -1336,6 +1360,48 @@ mod tests {
         assert_eq!(
             (bad.message.as_str(), bad.character),
             ("Found character 'x' instead of field delimiter '\\t'", 6)
+        );
+    }
+
+    #[test]
+    fn delimiters_of_several_characters() {
+        // Recorded on Snowflake.
+        let f = CsvFormat {
+            field_delimiter: "||".into(),
+            enclosed_by: Some('"'),
+            ..CsvFormat::default()
+        };
+        assert_eq!(
+            fields("a||b|c||\"d||e\"||\"f\"  \n", &f),
+            vec![row(&[Some("a"), Some("b|c"), Some("d||e"), Some("f")])]
+        );
+        assert_eq!(
+            fields("g\\||h||i|||j||\n", &f),
+            vec![row(&[Some("g||h"), Some("i"), Some("|j"), None])]
+        );
+        let tilde = CsvFormat {
+            field_delimiter: "|~|".into(),
+            ..f
+        };
+        let bad = problem("\"6\"x|~|7\n", &tilde, 2);
+        assert_eq!(
+            (bad.message.as_str(), bad.character),
+            ("Found character 'x' instead of field delimiter '|~|'", 4)
+        );
+        assert_eq!(fields("10|~11\n", &tilde), vec![row(&[Some("10|~11")])]);
+    }
+
+    #[test]
+    fn a_blank_line_beside_a_delimiter_that_starts_with_a_space() {
+        let f = CsvFormat {
+            field_delimiter: " |".into(),
+            trim_space: true,
+            skip_blank_lines: true,
+            ..CsvFormat::default()
+        };
+        assert_eq!(
+            fields("a\n   \nb\n", &f),
+            vec![row(&[Some("a")]), row(&[Some("b")])]
         );
     }
 
@@ -1360,7 +1426,7 @@ mod tests {
     #[test]
     fn other_delimiters_and_headers() {
         let f = CsvFormat {
-            field_delimiter: '|',
+            field_delimiter: "|".into(),
             skip_header: 2,
             ..CsvFormat::default()
         };
@@ -1371,7 +1437,7 @@ mod tests {
         // More header lines than the file has: no records.
         assert_eq!(fields("a\n", &f), Vec::<Vec<_>>::new());
         let tab = CsvFormat {
-            field_delimiter: '\t',
+            field_delimiter: "\t".into(),
             ..CsvFormat::default()
         };
         assert_eq!(
