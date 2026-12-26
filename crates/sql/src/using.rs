@@ -18,6 +18,7 @@
 //!
 //! A statement without such a join or option isn't touched.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::rc::Rc;
@@ -37,6 +38,7 @@ use sqlparser::parser::Parser;
 use crate::ambiguous::own_alias;
 use crate::limits::{self, Budget};
 use crate::names::ObjName;
+use crate::one_key::OneKey;
 use crate::query::{
     ColumnsOf, HIDDEN, SqlQuery, canon_ident, column_name, is_by_name, names_of_both,
     number_repeats, parts, refers_to, repeat_name,
@@ -73,9 +75,11 @@ pub(crate) fn rewrite(
         scopes: Vec::new(),
         outputs: None,
         unnamed: 0,
+        renamed: Rc::default(),
         names: ReadBy::Nobody,
         named: false,
         changed: false,
+        equal: Vec::new(),
         budget,
     };
     let result = rewriter.query(query);
@@ -242,7 +246,7 @@ fn restored(body: &SetExpr) -> Option<Vec<TableAliasColumnDef>> {
     }
 }
 
-fn new_alias(name: &str) -> TableAlias {
+pub(crate) fn new_alias(name: &str) -> TableAlias {
     TableAlias {
         explicit: true,
         name: quoted(name),
@@ -251,7 +255,7 @@ fn new_alias(name: &str) -> TableAlias {
     }
 }
 
-fn quoted(name: &str) -> Ident {
+pub(crate) fn quoted(name: &str) -> Ident {
     Ident::with_quote('"', name)
 }
 
@@ -303,7 +307,7 @@ fn no_columns() -> SfError {
 }
 
 /// `name` can't be placed because the columns of a table aren't known.
-fn unknown(name: &str) -> SfError {
+pub(crate) fn unknown(name: &str) -> SfError {
     SfError::not_supported(format!(
         "the column {name} over a source whose columns aren't known, in a query with a USING or NATURAL join or a wildcard with options"
     ))
@@ -323,7 +327,7 @@ struct Source {
 }
 
 /// A column by its source and its engine name.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Part {
     source: usize,
     column: String,
@@ -376,7 +380,7 @@ struct Scope {
 }
 
 /// The names a SELECT list gives, which `ORDER BY` reads first.
-struct Outputs {
+struct Outputs<'a> {
     names: BTreeSet<String>,
     /// Whether `names` is all of them.
     complete: bool,
@@ -384,11 +388,12 @@ struct Outputs {
     distinct: bool,
     /// Whether it has a `GROUP BY`.
     grouped: bool,
+    one_key: OneKey<'a>,
     /// The SELECT list, when the FROM merges.
     items: Vec<SelectItem>,
 }
 
-impl Outputs {
+impl Outputs<'_> {
     /// The output column whose value is `expr`.
     fn of(&self, expr: &Expr) -> Option<&Ident> {
         self.items.iter().find_map(|item| match item {
@@ -458,7 +463,7 @@ struct Rewriter<'a> {
     /// The scopes around the current expression, outermost first.
     scopes: Vec<Scope>,
     /// Set while an `ORDER BY` is visited.
-    outputs: Option<Outputs>,
+    outputs: Option<Outputs<'a>>,
     /// The subqueries given a made-up name so far.
     unnamed: usize,
     /// What reads the names that the next query gives.
@@ -468,9 +473,14 @@ struct Rewriter<'a> {
     named: bool,
     /// Whether the wildcards of the current SELECT are written out for their options.
     changed: bool,
+    /// The key columns that the inner joins of the current FROM make equal: the
+    /// left side's key and the right side's column.
+    equal: Vec<(Vec<Part>, Part)>,
     /// The columns that keys of full joins became so far, and the others that were named.
     /// When they are too many, nothing more is written, and the rewrite fails.
     budget: &'a Budget,
+    /// The tables of subqueries given another name so far.
+    renamed: Rc<Cell<usize>>,
 }
 
 impl ReadBy {
@@ -483,7 +493,7 @@ impl ReadBy {
     }
 }
 
-impl Rewriter<'_> {
+impl<'a> Rewriter<'a> {
     /// Rewrites `query`, whose names `names` reads.
     fn subquery(&mut self, query: &mut Query, names: ReadBy) -> SfResult<Option<Rc<Vec<String>>>> {
         self.names = match names {
@@ -671,7 +681,9 @@ impl Rewriter<'_> {
                 if let Some(order_by) = order_by {
                     self.outputs = Some(outputs);
                     self.visit(order_by)?;
-                    self.outputs = None;
+                    if let Some(mut outputs) = self.outputs.take() {
+                        outputs.one_key.put(order_by)?;
+                    }
                     self.hide_keys(select, order_by, names);
                 }
                 self.scopes.pop();
@@ -748,7 +760,7 @@ impl Rewriter<'_> {
         select: &mut Select,
         ordered: bool,
         read_by: ReadBy,
-    ) -> SfResult<(Option<Vec<String>>, Outputs)> {
+    ) -> SfResult<(Option<Vec<String>>, Outputs<'a>)> {
         let mut from = std::mem::take(&mut select.from);
         let merged = from.iter().any(merges);
         let wildcard = select
@@ -759,12 +771,14 @@ impl Rewriter<'_> {
         let written_out = merged || changed || (wildcard && read_by != ReadBy::Nobody);
         let around = std::mem::replace(&mut self.named, written_out);
         let around_changed = std::mem::replace(&mut self.changed, changed);
+        let around_equal = std::mem::take(&mut self.equal);
         let first = self.sources.len();
         let mut entries = Vec::new();
         for tables in &mut from {
             let given = self.tables(tables, merged, &mut entries)?;
             entries.push(given);
         }
+        let equal = std::mem::replace(&mut self.equal, around_equal);
         self.named = around;
         self.changed = around_changed;
         let sources = first..self.sources.len();
@@ -779,12 +793,18 @@ impl Rewriter<'_> {
 
         // With the FROM set aside, this reaches the select list and every clause.
         self.visit(select)?;
+        let mut one_key = self.one_key(&equal);
+        one_key.put(select)?;
         select.from = from;
+        let grouped = !matches!(&select.group_by, GroupByExpr::Expressions(by, _) if by.is_empty());
 
         let names = self.expand(&mut select.projection, merged || changed, read_by, sources)?;
+        // With the columns of the wildcards.
+        one_key.put(&mut select.projection)?;
         let outputs = Outputs {
             distinct: select.distinct.is_some(),
-            grouped: !matches!(&select.group_by, GroupByExpr::Expressions(by, _) if by.is_empty()),
+            grouped,
+            one_key,
             items: if merged && ordered {
                 select.projection.clone()
             } else {
@@ -996,6 +1016,39 @@ impl Rewriter<'_> {
         ))))
     }
 
+    /// The columns that the inner joins of `equal` replace, and by what.
+    fn one_key(&self, equal: &[(Vec<Part>, Part)]) -> OneKey<'a> {
+        let named = |part: &Part| {
+            let ids = &self.sources[part.source].qualifier;
+            let ids = ids.iter().map(|id| id.value.clone());
+            ids.chain([part.column.clone()]).collect::<Vec<_>>()
+        };
+        let mut one_key = OneKey::new(self.sql, self.resolve, self.renamed.clone());
+        for (left, right) in equal {
+            // The left key can be a right column of a join in parentheses.
+            let mut left = left.as_slice();
+            while let [one] = left
+                && let Some((further, _)) = equal.iter().find(|(_, right)| right == one)
+            {
+                left = further;
+            }
+            let Some(value) = self.value(left) else {
+                continue;
+            };
+            one_key.keys.push((named(right), value));
+            let source = &self.sources[right.source];
+            let qualifier = source.qualifier.iter().map(|id| id.value.clone());
+            let columns = source.columns.clone();
+            one_key.tables.push((qualifier.collect(), columns));
+        }
+        one_key
+    }
+
+    /// Puts the left keys in `node`, a part of the FROM being rewritten.
+    fn put_one_key(&self, node: &mut impl VisitMut) -> SfResult<()> {
+        self.one_key(&self.equal).put(node)
+    }
+
     /// The first of `parts` that isn't NULL. `None` when one can't be named.
     fn value(&self, parts: &[Part]) -> Option<Expr> {
         if parts.len() > 1 {
@@ -1058,7 +1111,7 @@ impl Rewriter<'_> {
 
     /// What the name of an output column stands for in `ORDER BY`. The engine
     /// finds it by itself, but not inside an expression when it is a key too.
-    fn output(&self, name: &str, place: Place, outputs: &Outputs) -> Option<Expr> {
+    fn output(&self, name: &str, place: Place, outputs: &Outputs<'_>) -> Option<Expr> {
         if place == Place::Alone || outputs.distinct {
             return None;
         }
@@ -1197,7 +1250,9 @@ impl Rewriter<'_> {
             } => {
                 self.names = ReadBy::alias(alias_columns(alias.as_ref()).as_ref());
                 let columns = if *lateral || apply {
-                    self.within(prior, |this| this.query(subquery))?
+                    let columns = self.within(prior, |this| this.query(subquery))?;
+                    self.put_one_key(subquery.as_mut())?;
+                    columns
                 } else {
                     // It sees neither its neighbours nor the outer query.
                     let scopes = std::mem::take(&mut self.scopes);
@@ -1241,6 +1296,7 @@ impl Rewriter<'_> {
             }
             other => {
                 self.within(prior, |this| this.visit_as(other, ReadBy::Clause))?;
+                self.put_one_key(other)?;
                 let (alias, columns) = match other {
                     TableFactor::Table { alias, .. }
                     | TableFactor::Function { alias, .. }
@@ -1361,6 +1417,7 @@ impl Rewriter<'_> {
         let Some(written) = written else {
             let mut entries = vec![left, right];
             self.within(&mut entries, |this| this.visit(operator))?;
+            self.put_one_key(operator)?;
             if let Some(only) = only {
                 return Ok(entries.swap_remove(usize::from(only == Keeps::Right)));
             }
@@ -1376,7 +1433,8 @@ impl Rewriter<'_> {
             None => common(&left, &right)?,
         };
         let kept = only.map(|only| if only == Keeps::Left { &left } else { &right }.clone());
-        let (on, entries) = self.merge(&keys, keeps, left, right)?;
+        let inner = matches!(operator, JoinOperator::Join(_) | JoinOperator::Inner(_));
+        let (on, entries) = self.merge(&keys, keeps, inner, left, right)?;
         let on = JoinConstraint::On(on);
         match operator {
             JoinOperator::Join(c)
@@ -1402,6 +1460,7 @@ impl Rewriter<'_> {
         } = operator
         {
             self.within(&mut entries, |this| this.visit(match_condition))?;
+            self.put_one_key(match_condition)?;
         }
         Ok(entries.pop().unwrap_or_default())
     }
@@ -1452,9 +1511,10 @@ impl Rewriter<'_> {
 
     /// Merges `keys`: the join condition, and what the join gives.
     fn merge(
-        &self,
+        &mut self,
         keys: &[String],
         keeps: Keeps,
+        inner: bool,
         left: Vec<Entry>,
         right: Vec<Entry>,
     ) -> SfResult<(Expr, Vec<Entry>)> {
@@ -1475,6 +1535,9 @@ impl Rewriter<'_> {
                 op: BinaryOperator::Eq,
                 right: Box::new(self.value(&r).ok_or_else(|| unknown(key))?),
             });
+            if let ([r], true) = (r.as_slice(), inner) {
+                self.equal.push((l.clone(), r.clone()));
+            }
             merged.push(Entry::Column {
                 name: key.clone(),
                 parts: match keeps {
@@ -1988,7 +2051,7 @@ mod tests {
             ),
             (
                 "select a.*, z.* from a join z using (id)",
-                "SELECT A.ID AS ID, A.X AS X, Z.ID AS ID\u{1f}2, Z.Y AS Y FROM A JOIN Z ON A.ID = Z.ID",
+                "SELECT A.ID AS ID, A.X AS X, A.ID AS ID\u{1f}2, Z.Y AS Y FROM A JOIN Z ON A.ID = Z.ID",
             ),
             (
                 "select * exclude (x) replace (y + 1 as y) rename (id as i) from a join z using (id)",

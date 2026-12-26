@@ -61,6 +61,7 @@ mod interval;
 mod join_order;
 mod lateral_having;
 mod lazy;
+mod like_escape;
 mod limits;
 mod list_cells;
 mod literal;
@@ -839,7 +840,7 @@ fn first_planners(time: &StatementTime, date_part: &ScalarUDF) -> Vec<Arc<dyn Ex
         Arc::new(to_boolean::Planner),
         Arc::new(date_trunc::Planner::new(&time.time_zone, time.week_start)),
         Arc::new(week::Planner),
-        Arc::new(date_part::Planner),
+        Arc::new(date_part::Planner::new(time)),
         Arc::new(int_args::Planner::new()),
         Arc::new(null_args::Planner::new(date_part.clone())),
         Arc::new(number_funcs::Planner::new()),
@@ -1066,6 +1067,7 @@ fn register_checked(ctx: &mut SessionContext) -> SfResult<()> {
             random::function(),
             names::function(),
             concat::like_pattern_function(),
+            like_escape::function(),
         ])
     {
         SessionContext::register_udf(ctx, f);

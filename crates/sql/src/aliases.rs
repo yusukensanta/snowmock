@@ -627,7 +627,7 @@ impl Visitor for Kind {
     }
 }
 
-fn is_aggregate(function: &Function) -> bool {
+pub(crate) fn is_aggregate(function: &Function) -> bool {
     let name = parts(&function.name);
     matches!(name.as_slice(), [name] if AGGREGATES.contains(&name.to_ascii_uppercase().as_str()))
 }

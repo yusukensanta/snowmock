@@ -288,10 +288,12 @@ recorded! {
     describe_views
     delete_using
     dml_errors
+    group_keys
     identity
     insert_by_name
     insert_overwrite_and_truncate
     lateral_having
+    like_escape
     limits
     merge_by_name
     merge_clauses
@@ -300,6 +302,7 @@ recorded! {
     merge_results
     merge_sources_and_casts
     numbers
+    qualified_in_subquery
     select_aliases
     select_star
     sums
@@ -307,6 +310,8 @@ recorded! {
     star_arguments
     ungrouped_columns
     union_by_name
+    using_key_types
+    using_shadowed_names
     unique_keys
     update
     update_casts
@@ -314,4 +319,41 @@ recorded! {
     view_aliases
     views
     windows_subqueries_and_joins
+}
+
+/// Two tables of one name in a subquery, each of its own schema. Snowflake wasn't
+/// asked: the recordings have one schema.
+#[test]
+fn two_tables_of_one_name_in_a_subquery() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        1_798_200_000_000_000,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("recorded".into()),
+    };
+    let session = svc.login(&credentials, &RequestedContext::default());
+    let token = session.unwrap().session_token;
+    let run = |sql: &str| svc.execute(&token, sql).map_err(|e| e.error.message);
+    for sql in [
+        "create database d",
+        "create schema d.one",
+        "create schema d.oth",
+        "create table d.one.g1 (id int, x int)",
+        "create table d.one.g2 (id int, y int)",
+        "create table d.oth.g1 (id int, x int)",
+        "insert into d.one.g1 values (1, 10), (2, 20), (2, 30), (7, 70)",
+        "insert into d.one.g2 values (1, 1), (1, 2), (2, 3), (9, 9)",
+        "insert into d.oth.g1 values (1, 1000), (2, 2000)",
+    ] {
+        run(sql).unwrap();
+    }
+    let out = run(
+        "select d.one.g1.x, (select count(*) from d.one.g1 join d.oth.g1 using (id) \
+                   where d.one.g1.id = d.one.g2.id) n \
+                   from d.one.g1 join d.one.g2 using (id) order by 1",
+    )
+    .unwrap();
+    let counts: Vec<String> = out.rows.iter().map(|row| json(&row[1])).collect();
+    assert_eq!(counts, ["1", "1", "2", "2"]);
 }

@@ -177,6 +177,7 @@ const TEXT: &[(&str, &[usize])] = &[
     ("right", &[1]),
     ("rpad", &[1]),
     ("rtrim", &[]),
+    (snowmock_sql::LIKE_ESCAPE, &[]),
     (snowmock_sql::LIKE_PATTERN, &[]),
     ("split_part", &[2]),
     ("starts_with", &[]),

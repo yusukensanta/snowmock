@@ -843,7 +843,12 @@ impl Service {
             turn.is_some() || bound.map(Vec::len).sum::<usize>() > SHORT_BINDS || is_large(sql);
         let turn = turn.or_else(|| is_large.then(|| self.large.enter()));
         let run = || {
-            let done = self.statement(session, sql, binds, mode, turn);
+            let done = self
+                .statement(session, sql, binds, mode, turn)
+                .map_err(|mut failed| {
+                    failed.error.message = snowmock_sql::written_names(&failed.error.message);
+                    failed
+                });
             if mode == Mode::Execute {
                 self.results.keep(session, &done, self.clock.now());
             }
