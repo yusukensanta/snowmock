@@ -62,7 +62,7 @@ A call with constants is computed while the statement is planned, `CURRENT_DATE(
 
 ## Differences
 
-- `LAST_DAY` with a part that isn't a constant fails with `SNOWMOCK-0001`. So does `TIME_SLICE` with a length, part or bound that isn't, a typed `NULL` included. `TIMESTAMP_FROM_PARTS` is always `TIMESTAMP_NTZ`, whatever `TIMESTAMP_TYPE_MAPPING` says. A year past 9999 prints with a `+`, and a timestamp outside 1677 to 2262 from these functions fails with `SNOWMOCK-0001` (#228).
+- `LAST_DAY` with a part that isn't a constant fails with `SNOWMOCK-0001`. So does `TIME_SLICE` with a length, part or bound that isn't, a typed `NULL` included. `TIMESTAMP_FROM_PARTS` is always `TIMESTAMP_NTZ`, whatever `TIMESTAMP_TYPE_MAPPING` says, as no other type name follows that parameter either. A `DATE` outside the years 0 to 9999 is written as Snowflake writes it, and a timestamp outside 1677 to 2262 from these functions fails with `SNOWMOCK-0001` (#228).
 - A timestamp outside the range of nanoseconds (about 1677-09-21 to 2262-04-11), as a value or a result, fails with `SNOWMOCK-0001` (#228), and so does a `DATE` more than 5.8 million years away. `DATEDIFF` takes any `DATE`, such as `9999-12-31`, also beside a timestamp.
 - A `VARIANT` amount with too many digits is `100039` (#530).
 - In `002150` the expression is shown as the engine names it. Messages about the number of arguments name the function alone, and the place in `001044` is line 0.
