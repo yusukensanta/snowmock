@@ -113,27 +113,24 @@ fn groups(text: &str) -> std::result::Result<Vec<u16>, Refused> {
 
 fn ipv6(text: &str) -> std::result::Result<u128, Refused> {
     let ambiguous = || invalid(6, "Includes ambiguous shortened notation.");
-    let all = match text.split_once("::") {
-        Some((head, tail)) => {
-            if tail.contains("::") || tail.starts_with(':') || head.ends_with(':') {
-                return Err(ambiguous());
-            }
-            let (mut head, tail) = (groups(head)?, groups(tail)?);
-            // `::` stands for two groups at least, unlike in the standard.
-            if head.len() + tail.len() > 6 {
-                return Err(invalid(6, "IP address includes too many fields."));
-            }
-            head.resize(8 - tail.len(), 0);
-            head.extend(tail);
-            head
+    let all = if let Some((head, tail)) = text.split_once("::") {
+        if tail.contains("::") || tail.starts_with(':') || head.ends_with(':') {
+            return Err(ambiguous());
         }
-        None => {
-            let all = groups(text)?;
-            match all.len() {
-                8 => all,
-                n if n < 8 => return Err(invalid(6, "IP address includes too few fields.")),
-                _ => return Err(invalid(6, "IP address includes too many fields.")),
-            }
+        let (mut head, tail) = (groups(head)?, groups(tail)?);
+        // `::` stands for two groups at least, unlike in the standard.
+        if head.len() + tail.len() > 6 {
+            return Err(invalid(6, "IP address includes too many fields."));
+        }
+        head.resize(8 - tail.len(), 0);
+        head.extend(tail);
+        head
+    } else {
+        let all = groups(text)?;
+        match all.len() {
+            8 => all,
+            n if n < 8 => return Err(invalid(6, "IP address includes too few fields.")),
+            _ => return Err(invalid(6, "IP address includes too many fields.")),
         }
     };
     Ok(all.iter().fold(0, |a, g| a << 16 | u128::from(*g)))
