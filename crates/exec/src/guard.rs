@@ -817,7 +817,8 @@ fn is_strict(name: &str) -> bool {
         || FUNCTIONS.iter().any(|f| f.0 == name)
 }
 
-const STRICT: [&str; 25] = [
+const STRICT: [&str; 26] = [
+    "snowmock_div0",
     "snowmock_zulu",
     "snowmock_text",
     "split_part",
@@ -1520,6 +1521,10 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         }
         _ if regexp::is_tried(name) => Class::Text,
         _ if FUNCTIONS.iter().any(|f| f.0 == name) => Class::Edge,
+        "snowmock_div0" => Class::Edge,
+        // Of a string, which may be no number.
+        "snowmock_null_if_zero" if are(DataType::is_string) => Class::Number,
+        "snowmock_null_if_zero" | "snowmock_zero_if_null" | "snowmock_square" => Class::Plain,
         "snowmock_neg" | "snowmock_plus" if numbers => Class::Plain,
         _ if numbers && EDGE.contains(&name) => Class::Edge,
         "to_char"

@@ -2446,3 +2446,27 @@ fn a_float_divided_by_zero_fails() {
     ];
     errors(&session, "", &cases);
 }
+
+/// Not recorded one by one: `DIV0` can fail for no divisor, a string in `NULLIFZERO` can.
+#[test]
+fn functions_about_zero_are_guarded() {
+    let session = with_bad_rows();
+    let cases = [
+        ("id from t where div0(1, n) = 1", "1"),
+        ("id from t where nullifzero(s) = 7 and id > 3", ""),
+        ("sum(iff(id > 3 and nullifzero(s) = 7, 1, 0)) from t", "0"),
+        ("sum(iff(n <> 0 and mod(5, n) = 0, 1, 0)) from t", "1"),
+        (
+            "count(*) from t a join t b on a.id = b.id where div0(a.n, b.n) = 1",
+            "1",
+        ),
+    ];
+    values(&session, "", &cases);
+    let bad = [(
+        "sum(iff(mod(5, n) = 0 and n <> 0, 1, 0)) from t",
+        "100051",
+        "22012",
+        "",
+    )];
+    errors(&session, "", &bad);
+}
