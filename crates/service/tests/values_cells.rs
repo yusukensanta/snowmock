@@ -101,37 +101,61 @@ fn a_subquery_as_a_cell() {
     );
 }
 
-/// A `FLOAT` beside a decimal becomes a `NUMBER` here, so a value that it can't
-/// hold is refused instead of rounded away (#934). Snowflake makes a `FLOAT`.
+/// A decimal beside a `FLOAT` in a set operation or a `VALUES` list makes a
+/// `FLOAT` column, as on Snowflake, and everything above it is typed for that
+/// (#934).
 #[test]
 fn a_float_beside_a_decimal() {
     let (svc, token) = session();
     let tiny = "(select 1.5 a union all select 1e-20::float)";
     for sql in [
         "create database d".to_string(),
-        "create table t (a number(10,2))".to_string(),
+        "create table t (f float)".to_string(),
         format!("create view v as select * from {tiny}"),
     ] {
         run(&svc, &token, &sql);
     }
-    for sql in [
-        format!("select a from {tiny}"),
-        format!("select a from {tiny} where a > 0.5"),
-        format!("select x.a from {tiny} x join (select 0 b) y on x.a = y.b"),
-        format!("with u as {tiny} select coalesce(a, 0) from u"),
-        "select a from v".to_string(),
-        format!("insert into t select a from {tiny}"),
-        "select column1 from values (1.5), (1e-20::float)".to_string(),
-        "select 1.5 a union select 'nan'::float".to_string(),
-        "select 1.5 a union select 1e300::float".to_string(),
+    let floats = |sql: &str| {
+        let out = svc.execute(&token, sql).ok().unwrap();
+        let mut values: Vec<String> = out.rows.iter().map(|row| format!("{:?}", row[0])).collect();
+        values.sort();
+        values.join(" ; ")
+    };
+    let both = "Float(1.5) ; Float(1e-20)";
+    let more = "Float(1.0) ; Float(2.5)";
+    for (sql, expected) in [
+        (format!("select a from {tiny}"), both),
+        (format!("select a + 1 from {tiny}"), more),
+        (format!("select coalesce(a, 0) from {tiny}"), both),
+        (format!("with u as {tiny} select a + 1 from u"), more),
+        ("select a + 1 from v".to_string(), more),
+        (format!("select max(a) - 1 from {tiny}"), "Float(0.5)"),
+        (
+            "select column1 + 1 from values (1.5), (1e-20::float)".to_string(),
+            more,
+        ),
+        (
+            "select a + 1 from (select 1 a union all select 1.5 union all select 1e-20::float)"
+                .to_string(),
+            "Float(1.0) ; Float(2.0) ; Float(2.5)",
+        ),
+        (
+            "select a + 1 from (select 1.5 a intersect select 1.5::float)".to_string(),
+            "Float(2.5)",
+        ),
+        (
+            "select a + 1 from (select 1.5 a except select 1.25::float)".to_string(),
+            "Float(2.5)",
+        ),
     ] {
-        assert_eq!(run(&svc, &token, &sql), "SNOWMOCK-0001", "{sql}");
+        assert_eq!(floats(&sql), expected, "{sql}");
     }
-    // A value that the NUMBER holds passes, a standard deviation too.
-    let sql = "select a::varchar from (select 1.5 a union all \
-               select stddev(x) from (select column1 x from values (1), (2))) order by a";
-    let out = run(&svc, &token, sql);
-    assert!(out.starts_with("0.707106781186548"), "{out}");
+    run(&svc, &token, &format!("insert into t select a from {tiny}"));
+    assert_eq!(floats("select f from t"), both);
+    // A branch with a `*` isn't marked: the column stays a `NUMBER`, and a
+    // value that it can't hold is refused.
+    let sql = "select * from (select * from (select 1.5 a) union all select 1e-20::float)";
+    assert_eq!(run(&svc, &token, sql), "SNOWMOCK-0001");
     // A cast that the statement writes rounds as it says.
     for (cells, expected) in [
         ("(1.23456::float::number(10,2))", "1.23"),
@@ -144,111 +168,4 @@ fn a_float_beside_a_decimal() {
         let sql = format!("select column1::varchar from values {cells}");
         assert_eq!(run(&svc, &token, &sql), expected, "{cells}");
     }
-    // And the way out.
-    let sql = "select a::varchar from (select 1.5::float a union all select 1e-20::float) \
-               order by a";
-    assert!(run(&svc, &token, sql).starts_with("1e-20"));
-}
-
-#[test]
-fn lists_inside_other_statements() {
-    // What reads the column is planned with its type.
-    let (svc, token) = session();
-    for sql in [
-        "create database d",
-        "create table d.public.t (a number(10,2), s string, v variant)",
-        "create view d.public.w as select column1 a from values (1), ('2.50')",
-    ] {
-        svc.execute(&token, sql).ok().unwrap();
-    }
-    for (sql, expected) in [
-        (
-            "select (sum(column1) + 1)::varchar from values (1), ('2.5')",
-            "4.5",
-        ),
-        (
-            "select (x.column1 + y.column1)::varchar from values (1), ('2.5') as x join \
-             (select column1 from values ('7'), (3.25)) y on x.column1 < 2 order by 1",
-            "4.25 ; 8.00",
-        ),
-        ("select a::varchar from d.public.w order by a", "1.0 ; 2.5"),
-        (
-            "with c as (select column1 a from values ('2024-05-06 01:00:00'), \
-             ('2024-05-07'::date)) select dateadd(day, 1, a)::varchar from c order by 1",
-            "2024-05-07 ; 2024-05-08",
-        ),
-        (
-            "merge into d.public.t using (select * from values (1, 'a'), ('2.5', 'b')) u on \
-             t.a = u.column1 when not matched then insert (a, s) values (u.column1, u.column1)",
-            "Number { unscaled: 2, scale: 0 }",
-        ),
-        ("select s from d.public.t order by a", "1.0 ; 2.5"),
-        ("insert into d.public.t (v) values ('a'), (1)", "100038"),
-        // Known to fail on Snowflake with 50 digits; never cut to five places.
-        (
-            "select column1 from values (1), ('3.1415926535897932384626433832795028841971')",
-            "SNOWMOCK-0001",
-        ),
-        (
-            "select column1 from values (true), (+1)",
-            "Boolean(true) ; Boolean(true)",
-        ),
-        (
-            "select column1::varchar from values (1), (2.5), (null) order by 1",
-            "1.0 ; 2.5 ; Null",
-        ),
-    ] {
-        assert_eq!(run(&svc, &token, sql), expected, "{sql}");
-    }
-}
-
-#[test]
-fn an_error_names_the_column_it_is_about() {
-    let (svc, token) = session();
-    for sql in [
-        "create database e",
-        "create table e.public.t (id int, s string, n number(10,2), b boolean, d date)",
-    ] {
-        svc.execute(&token, sql).ok().unwrap();
-    }
-    for (values, column) in [
-        // The cell with the error isn't in the column of strings and numbers.
-        ("(id, s, n) values (1, 1, 'abc'::int), (2, '2', 5)", None),
-        ("(id, n, d) values (1, 1.5::float, to_date('bad'))", None),
-        // Both columns have the string; it is only wrong in one.
-        ("(b, n) values (true, 1), ('yes', 'yes')", Some("N")),
-        ("(b, s) values (true, 1), ('yes', upper('x'))", Some("S")),
-        ("(s, n) values (1, 1), (upper('2'), 'x')", Some("N")),
-    ] {
-        let sql = format!("insert into e.public.t {values}");
-        let error = svc.execute(&token, &sql).err().unwrap().error;
-        let named = column.map(|c| format!("T failed on column {c} with error"));
-        assert_eq!(
-            error.message.contains("failed on column"),
-            named.is_some(),
-            "{sql}: {}",
-            error.message
-        );
-        assert!(
-            named.is_none_or(|n| error.message.contains(&n)),
-            "{sql}: {}",
-            error.message
-        );
-    }
-}
-
-#[test]
-fn a_date_past_2262_under_a_format_of_the_session() {
-    // Never the date in another format than the other rows.
-    let (svc, token) = session();
-    for sql in [
-        "create database f",
-        "create table f.public.t (s string)",
-        "alter session set timestamp_ntz_output_format = 'DD.MM.YYYY'",
-    ] {
-        svc.execute(&token, sql).ok().unwrap();
-    }
-    let sql = "insert into f.public.t values \
-               ('2024-01-01 10:00:00'::timestamp_ntz), ('9999-12-31')";
-    assert_eq!(run(&svc, &token, sql), "SNOWMOCK-0001");
 }

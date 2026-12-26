@@ -114,6 +114,7 @@ mod scalar_subqueries;
 mod seeded;
 mod sequence;
 mod session_formats;
+mod set_cells;
 mod set_numbers;
 mod shift;
 mod sign;
@@ -1095,6 +1096,7 @@ fn own_scalars() -> impl Iterator<Item = ScalarUDF> {
         .chain([uuid_string::function()])
         .chain(bitwise::functions())
         .chain([width_bucket::function(), unpivot::function()])
+        .chain([set_cells::function()])
         .chain(measures::functions())
 }
 
@@ -1330,7 +1332,7 @@ async fn plan(
         .read()
         .execution_props()
         .query_execution_start_time;
-    let parse = async || {
+    let parse = async |sql: &str| {
         let mut planned = match order_by_all::sql(ctx, sql).await {
             Err(e) => variant::plan_again(ctx, sql, e).await,
             planned => planned,
@@ -1348,8 +1350,11 @@ async fn plan(
     // The types of the columns of `VALUES` lists are only known once they have
     // been planned ([`list_cells`]).
     let mut first = true;
+    // The text with the branches of its set operations marked, once it is known
+    // to need that ([`set_cells`]).
+    let mut marked: Option<String> = None;
     let (mut state, plan) = loop {
-        let parsed = parse().await;
+        let parsed = parse(marked.as_deref().unwrap_or(sql)).await;
         // Each time there are more of them, until all are known: a list is
         // planned before what reads it.
         if list_cells::learn(ctx).map_err(|e| engine_error(&e))? {
@@ -1362,6 +1367,16 @@ async fn plan(
         if first && list_cells::set(ctx, columns).map_err(|e| engine_error(&e))? {
             first = false;
             continue;
+        }
+        match &marked {
+            None if set_cells::mixes(&plan).map_err(|e| engine_error(&e))? => {
+                marked = snowmock_sql::mark_set_branches(sql);
+                if marked.is_some() {
+                    continue;
+                }
+            }
+            Some(_) if set_cells::learn(ctx, &plan).map_err(|e| engine_error(&e))? => continue,
+            _ => {}
         }
         break (state, plan);
     };

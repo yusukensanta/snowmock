@@ -710,6 +710,8 @@ fn is_plain(cell: &Expr) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Number,
+    /// A cast to `FLOAT`: a decimal beside it makes a `FLOAT` column (#934).
+    Float,
     Text,
     Boolean,
     Date,
@@ -731,6 +733,7 @@ fn kind(cell: &Expr) -> Option<Kind> {
         Expr::Cast { data_type, .. } => match data_type {
             DataType::Boolean => Kind::Boolean,
             DataType::Date => Kind::Date,
+            DataType::Float(_) | DataType::Double(_) | DataType::DoublePrecision => Kind::Float,
             _ => Kind::Number,
         },
         Expr::BinaryOp { op, .. } => {
