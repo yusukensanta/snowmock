@@ -32,8 +32,8 @@ use snowmock_core::types::MAX_NUMBER_PRECISION;
 use sqlparser::ast::{
     CaseWhen, CastKind, DataType, DateTimeField, ExactNumberInfo, ExcludeSelectItem, Expr, Fetch,
     Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
-    JoinConstraint, JoinOperator, LambdaFunction, LimitClause, ObjectName, ObjectNamePart, Offset, OffsetRows,
-    OneOrManyWithParens, Query, RenameSelectItem, Select, SelectItem,
+    JoinConstraint, JoinOperator, LambdaFunction, LimitClause, ObjectName, ObjectNamePart, Offset,
+    OffsetRows, OneOrManyWithParens, Query, RenameSelectItem, Select, SelectItem,
     SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, TableAlias,
     TableAliasColumnDef, TableFactor, TableWithJoins, TimezoneInfo, Top, TopQuantity, Values,
     Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions, WindowFrameBound, WindowSpec,
