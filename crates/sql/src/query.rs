@@ -32,11 +32,11 @@ use snowmock_core::types::MAX_NUMBER_PRECISION;
 use sqlparser::ast::{
     CaseWhen, CastKind, DataType, DateTimeField, ExactNumberInfo, ExcludeSelectItem, Expr,
     Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
-    JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, Query, RenameSelectItem, Select,
-    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetQuantifier, Statement, TableAlias,
-    TableAliasColumnDef, TableFactor, TableWithJoins, TimezoneInfo, Visit, VisitMut, Visitor,
-    VisitorMut, WildcardAdditionalOptions, WindowFrameBound, WindowSpec, WindowType,
-    visit_relations,
+    JoinConstraint, JoinOperator, LimitClause, ObjectName, ObjectNamePart, Query, RenameSelectItem,
+    Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetQuantifier, Statement,
+    TableAlias, TableAliasColumnDef, TableFactor, TableWithJoins, TimezoneInfo, Top, TopQuantity,
+    Values, Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions, WindowFrameBound,
+    WindowSpec, WindowType, visit_relations,
 };
 
 use crate::names::ObjName;
@@ -142,12 +142,17 @@ impl VisitorMut for Normalize<'_> {
                 for col in &mut cte.alias.columns {
                     canon_ident(&mut col.name);
                 }
+                // Snowflake refuses a limit in a recursive term.
+                if refers_to(&cte.query, &cte.alias.name) {
+                    keep_tops(&mut cte.query.body);
+                }
                 if with.recursive && refers_to(&cte.query, &cte.alias.name) {
                     widen_anchor(&mut cte.query.body, self.source.as_ref());
                     alias_itself(&mut cte.query.body, &cte.alias.name);
                 }
             }
         }
+        top_as_limit(query);
         drop_plus_in_limits(query);
         alias_projection(&mut query.body, self.source.as_ref());
         ControlFlow::Continue(())
@@ -994,11 +999,111 @@ fn semi_structured_cast(expr: &mut Expr) {
     *expr = call(function, vec![source]);
 }
 
+/// Writes `SELECT TOP n` as the `LIMIT n` of its query, which the engine reads.
+/// A branch of a set operation becomes a query of its own for it. A `TOP` with
+/// anything but a number stays, and so does one beside a `LIMIT` or a `FETCH`:
+/// the engine refuses them, as Snowflake does.
+fn top_as_limit(query: &mut Query) {
+    if let SetExpr::Select(select) = query.body.as_mut() {
+        if query.limit_clause.is_none()
+            && query.fetch.is_none()
+            && let Some(limit) = taken_top(select)
+        {
+            query.limit_clause = Some(LimitClause::LimitOffset {
+                limit: Some(limit),
+                offset: None,
+                limit_by: Vec::new(),
+            });
+        }
+        return;
+    }
+    branch_tops(&mut query.body);
+}
+
+/// [`top_as_limit`] for the branches of set operations in `body`.
+fn branch_tops(body: &mut SetExpr) {
+    let SetExpr::SetOperation { left, right, .. } = body else {
+        return;
+    };
+    for branch in [left, right] {
+        let SetExpr::Select(select) = branch.as_mut() else {
+            branch_tops(branch);
+            continue;
+        };
+        let Some(limit) = taken_top(select) else {
+            continue;
+        };
+        let body = std::mem::replace(branch.as_mut(), SetExpr::Values(no_rows()));
+        **branch = SetExpr::Query(Box::new(Query {
+            with: None,
+            body: Box::new(body),
+            order_by: None,
+            limit_clause: Some(LimitClause::LimitOffset {
+                limit: Some(limit),
+                offset: None,
+                limit_by: Vec::new(),
+            }),
+            fetch: None,
+            locks: Vec::new(),
+            for_clause: None,
+            settings: None,
+            format_clause: None,
+            pipe_operators: Vec::new(),
+        }));
+    }
+}
+
+/// Writes the `TOP`s of set operations in `body` so that [`top_as_limit`]
+/// leaves them, for the engine to refuse.
+fn keep_tops(body: &mut SetExpr) {
+    let SetExpr::SetOperation { left, right, .. } = body else {
+        return;
+    };
+    for branch in [left, right] {
+        let SetExpr::Select(select) = branch.as_mut() else {
+            keep_tops(branch);
+            continue;
+        };
+        if let Some(top) = &mut select.top
+            && let Some(TopQuantity::Constant(n)) = top.quantity
+        {
+            let number = sqlparser::ast::Value::Number(n.to_string(), false);
+            top.quantity = Some(TopQuantity::Expr(Expr::value(number)));
+        }
+    }
+}
+
+/// The number of a `TOP n`, which is taken out of `select`.
+fn taken_top(select: &mut Select) -> Option<Expr> {
+    let Some(Top {
+        quantity: Some(TopQuantity::Constant(n)),
+        percent: false,
+        with_ties: false,
+    }) = select.top
+    else {
+        return None;
+    };
+    select.top = None;
+    Some(Expr::value(sqlparser::ast::Value::Number(
+        n.to_string(),
+        false,
+    )))
+}
+
+/// A `VALUES` without rows, to stand where a body is moved from.
+fn no_rows() -> Values {
+    Values {
+        explicit_row: false,
+        value_keyword: false,
+        rows: Vec::new(),
+    }
+}
+
 /// A `+` before a `LIMIT` or `OFFSET` count is dropped before [`unary_plus`]
 /// sees it: the engine needs an integer there, and `snowmock_plus` gives a
 /// `DECIMAL`. (Snowflake itself rejects such a sign with a syntax error.)
 fn drop_plus_in_limits(query: &mut Query) {
-    use sqlparser::ast::{LimitClause, UnaryOperator};
+    use sqlparser::ast::UnaryOperator;
     fn strip(expr: &mut Expr) {
         while let Expr::UnaryOp {
             op: UnaryOperator::Plus,
