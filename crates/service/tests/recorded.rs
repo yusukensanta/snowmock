@@ -245,6 +245,7 @@ recorded! {
     identity
     insert_by_name
     insert_overwrite_and_truncate
+    lateral_having
     limits
     merge_by_name
     merge_clauses
@@ -256,6 +257,7 @@ recorded! {
     select_star
     sums
     scalar_subqueries
+    star_arguments
     unique_keys
     update
     update_casts

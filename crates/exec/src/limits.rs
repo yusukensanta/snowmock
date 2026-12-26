@@ -294,7 +294,9 @@ mod tests {
 
     async fn plan(sql: &str) -> String {
         let ctx = crate::tests::empty_context();
-        let plan = crate::plan(&ctx, sql, "UTC", &[]).await.unwrap();
+        let plan = crate::plan(&ctx, sql, &crate::tests::utc(), &[])
+            .await
+            .unwrap();
         let plan = plan.create_physical_plan().await.unwrap();
         displayable(plan.as_ref()).indent(false).to_string()
     }
