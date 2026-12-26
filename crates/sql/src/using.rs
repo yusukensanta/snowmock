@@ -794,13 +794,15 @@ impl Rewriter<'_> {
                 Vec::new()
             },
             around: 0,
+            inner: Vec::new(),
         };
-        one_key.put(&mut select.projection);
         one_key.put(&mut select.group_by);
         one_key.put(&mut select.having);
         one_key.put(&mut select.qualify);
 
         let names = self.expand(&mut select.projection, merged || changed, read_by, sources)?;
+        // With the columns of the wildcards.
+        one_key.put(&mut select.projection);
         let outputs = Outputs {
             distinct: select.distinct.is_some(),
             grouped,
@@ -1019,12 +1021,21 @@ impl Rewriter<'_> {
     /// For each column that an inner join makes equal to others, the one of them that
     /// stands for all.
     fn one_key(&self, equal: &[(Part, Part)]) -> Vec<(Vec<String>, Expr)> {
+        /// The column that stands for `part` so far.
+        fn first<'p>(columns: &[(&'p Part, &'p Part)], part: &'p Part) -> &'p Part {
+            let known = columns.iter().find(|(known, _)| *known == part);
+            known.map_or(part, |(_, first)| *first)
+        }
         let mut columns: Vec<(&Part, &Part)> = Vec::new();
         for (left, right) in equal {
-            // The left side is a key of the joins before this one.
-            let first = columns.iter().find(|(part, _)| *part == left);
-            let first = first.map_or(left, |(_, first)| first);
-            columns.extend([(left, first), (right, first)]);
+            // Either side can be a key of other joins.
+            let (one, other) = (first(&columns, left), first(&columns, right));
+            for (_, first) in &mut columns {
+                if *first == other {
+                    *first = one;
+                }
+            }
+            columns.extend([(left, one), (right, one)]);
         }
         let named = |part: &Part| {
             let ids = &self.sources[part.source].qualifier;
@@ -1841,9 +1852,10 @@ impl Visitor for Qualified<'_> {
 struct OneKey {
     /// Each column by its full name, and the one that stands for it.
     keys: Vec<(Vec<String>, Expr)>,
-    /// How many subqueries and aggregate functions are around: what is in them needn't
-    /// be grouped.
+    /// How many aggregate functions are around: what is in them needn't be grouped.
     around: usize,
+    /// The names of the tables in each subquery around, which hide those of the keys.
+    inner: Vec<BTreeSet<String>>,
 }
 
 impl OneKey {
@@ -1854,20 +1866,49 @@ impl OneKey {
     }
 
     fn is_around(expr: &Expr) -> bool {
-        matches!(expr, Expr::Function(f) if f.over.is_none() && crate::aliases::is_aggregate(f))
+        // The argument of `GROUPING` is a key itself.
+        let grouping = |f: &Function| {
+            matches!(parts(&f.name).as_slice(), [name]
+                if name.eq_ignore_ascii_case("grouping") || name.eq_ignore_ascii_case("grouping_id"))
+        };
+        matches!(expr, Expr::Function(f)
+            if f.over.is_none() && crate::aliases::is_aggregate(f) && !grouping(f))
+    }
+}
+
+/// The names that the tables and subqueries in a query can be called by.
+struct TableNames(BTreeSet<String>);
+
+impl Visitor for TableNames {
+    type Break = ();
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        match factor {
+            TableFactor::Table { alias: Some(a), .. }
+            | TableFactor::Derived { alias: Some(a), .. }
+            | TableFactor::Function { alias: Some(a), .. }
+            | TableFactor::TableFunction { alias: Some(a), .. } => {
+                self.0.insert(a.name.value.clone());
+            }
+            TableFactor::Table { name, .. } => self.0.extend(parts(name).pop()),
+            _ => {}
+        }
+        ControlFlow::Continue(())
     }
 }
 
 impl VisitorMut for OneKey {
     type Break = ();
 
-    fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
-        self.around += 1;
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        let mut names = TableNames(BTreeSet::new());
+        let _ = Visit::visit(&*query, &mut names);
+        self.inner.push(names.0);
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
-        self.around -= 1;
+        self.inner.pop();
         ControlFlow::Continue(())
     }
 
@@ -1889,7 +1930,15 @@ impl VisitorMut for OneKey {
                         .all(|(n, id)| *n == id.value)
             })
         {
-            *expr = one.clone();
+            let table = |expr: &Expr| match expr {
+                Expr::CompoundIdentifier(ids) => ids.iter().rev().nth(1).map(|id| id.value.clone()),
+                _ => None,
+            };
+            let hidden = [table(expr), table(one)].into_iter().flatten();
+            let mut hidden = hidden.filter(|name| self.inner.iter().any(|i| i.contains(name)));
+            if hidden.next().is_none() {
+                *expr = one.clone();
+            }
         }
         ControlFlow::Continue(())
     }

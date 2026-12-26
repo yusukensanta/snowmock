@@ -168,3 +168,30 @@ snowmock: [{"C":4,"Y":"ab"}]
 > SELECT CONCAT('a', x) y, COUNT(*) c FROM ~g1 GROUP BY 'a' || x ORDER BY 1
 ERR 1104 42601 SQL compilation error: error line 1 at position 19
 'G1.X' in select clause is neither an aggregate nor in the group by clause.
+
+> SELECT b.*, COUNT(*) c FROM ~g1 a JOIN ~g3 b USING (id) GROUP BY b.id, b.z ORDER BY z
+[{"C":1,"ID":1,"Z":1},{"C":1,"ID":1,"Z":2},{"C":2,"ID":2,"Z":3}]
+
+> SELECT b.id, GROUPING(b.id) g, COUNT(*) c FROM ~g1 a JOIN ~g3 b USING (id) GROUP BY ROLLUP(b.id) ORDER BY 1
+[{"C":2,"G":0,"ID":1},{"C":2,"G":0,"ID":2},{"C":4,"G":1,"ID":null}]
+
+> SELECT b.id, (SELECT MAX(m.y) FROM ~g2 m WHERE m.id = b.id) s, COUNT(*) c FROM ~g1 a JOIN ~g3 b USING (id) GROUP BY b.id ORDER BY 1
+[{"C":2,"ID":1,"S":2},{"C":2,"ID":2,"S":3}]
+
+> SELECT b.id, COUNT(*) c FROM ~g2 a JOIN ~g1 b USING (id) GROUP BY b.id ORDER BY 1
+[{"C":1,"ID":"01"},{"C":1,"ID":"1"},{"C":2,"ID":"2"}]
+
+> SELECT a.id, COUNT(*) c FROM ~g2 a JOIN ~g1 b USING (id) GROUP BY a.id ORDER BY 1
+[{"C":1,"ID":"01"},{"C":1,"ID":"1"},{"C":2,"ID":"2"}]
+
+> SELECT id, COUNT(*) c FROM ~g2 a JOIN ~g1 b USING (id) GROUP BY id ORDER BY 1
+[{"C":1,"ID":"01"},{"C":1,"ID":"1"},{"C":2,"ID":"2"}]
+
+> SELECT a.id, b.id bid, COUNT(*) c FROM ~g1 a JOIN ~g3 b USING (id) GROUP BY ROLLUP(a.id, b.id) ORDER BY 1, 2, 3
+[{"BID":1,"C":2,"ID":1},{"BID":1,"C":2,"ID":1},{"BID":2,"C":2,"ID":2},{"BID":2,"C":2,"ID":2},{"BID":null,"C":4,"ID":null}]
+
+> SELECT a.id, b.id bid, COUNT(*) c FROM ~g1 a JOIN ~g3 b USING (id) GROUP BY GROUPING SETS ((a.id), (b.id)) ORDER BY 1, 2, 3
+[{"BID":1,"C":2,"ID":1},{"BID":1,"C":2,"ID":1},{"BID":2,"C":2,"ID":2},{"BID":2,"C":2,"ID":2}]
+
+> SELECT c.id, COUNT(*) n FROM ~g1 a JOIN (~g3 b JOIN ~g2 c USING (id)) USING (id) GROUP BY id ORDER BY 1
+[{"ID":1,"N":4},{"ID":2,"N":2}]
