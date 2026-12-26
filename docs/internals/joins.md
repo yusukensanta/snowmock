@@ -77,6 +77,13 @@ The engine notes which columns of a plan determine others, and leaves out what i
 
 A `HAVING` with `RANDOM()` keeps or drops whole groups (recorded 2026-12-25). The engine tested it for each row below the grouping, so counts and sums were too small; `grand_totals.rs` keeps volatile conditions above it (#336).
 
+### A limit above a window function or a grouping
+
+Two rules of the engine let the limit of an `ORDER BY … LIMIT` take away rows that something below the sort needs (#533). `limits.rs` in `snowmock-exec` changes both; the answers were recorded on Snowflake on 2026-12-26 and are replayed (`crates/service/tests/recorded/limits.txt`).
+
+- A grouping that returns its keys, or one `MIN` or `MAX`, forgets the groups that the limit drops. The engine looked for that grouping also below a window function, so `COUNT(*) OVER ()` over a `UNION` was too small, and it followed the sort's column by its name, so `SELECT -id AS id FROM (SELECT DISTINCT id FROM t) ORDER BY id LIMIT 1` kept the first `id`. snowmock's own rule follows the column by its position and stops at anything that doesn't pass on the rows as they are.
+- When the rows are sorted already, as after a subquery with `ORDER BY … LIMIT`, the engine leaves out the outer sort and merges the partitions in order. It gave that merge the outer limit, even below a `WHERE` and a window function. There the limit is now an operator of its own, which the engine moves down only as far as it may.
+
 ### A subquery in FROM without an alias
 
 The engine hides the tables of a subquery only behind an alias. Without one it read `a.id` above from the inner `a`. So `unnamed.rs` in `snowmock-sql` gives each such subquery an alias, U+001F and `q1`, `q2` and so on. This happens after the other rewriting, so none of that takes it for a written alias, and it is taken out of the engine's error messages. `(a JOIN b)` in parentheses is a join and keeps its names.

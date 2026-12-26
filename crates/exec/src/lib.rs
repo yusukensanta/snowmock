@@ -47,6 +47,7 @@ mod in_order;
 mod int_args;
 mod join_order;
 mod lazy;
+mod limits;
 mod list_cells;
 mod literal;
 pub mod load;
