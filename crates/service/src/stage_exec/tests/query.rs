@@ -468,6 +468,55 @@ fn a_merge_takes_its_rows_from_a_location() {
     check_changes(&changed(), &cases);
 }
 
+/// A `$n` without a name in a subquery is the field, not the n-th of the
+/// columns that the statement reads.
+#[test]
+fn a_subquery_of_a_merge_reads_the_field_of_the_location() {
+    let f = changed();
+    f.put("PUT file:///w.csv @c/w", "w.csv", "1,one,10\n2,two,20\n");
+    f.run("create table one (n number)");
+    f.run("insert into one values (1)");
+    f.run("create table o (id number)");
+    for (condition, left) in [
+        (
+            "x.$3 > 0 and exists (select 1 from one where $2 = '20')",
+            "1 2",
+        ),
+        (
+            "x.$3 > 0 and exists (select 1 from one where $2 = 'two')",
+            "1",
+        ),
+        (
+            "x.$2 is not null and x.metadata$filename is not null \
+             and exists (select 1 from one where $3 = 'w/w.csv')",
+            "1 2",
+        ),
+        (
+            "exists (select 1 from one where metadata$filename = 'w/w.csv')",
+            "",
+        ),
+        // This one is that of the location in the subquery.
+        ("exists (select 1 from @c/u/u.csv where $2 = 'one')", ""),
+    ] {
+        f.run("truncate table o");
+        f.run("insert into o values (1), (2)");
+        let joins = format!("merge into o t using @c/w x on t.id = x.$1 and {condition}");
+        f.run(&format!("{joins} when matched then delete"));
+        assert_eq!(rows(&f, "select * from o"), left, "{condition}");
+        f.run("truncate table o");
+        f.run("insert into o values (1), (2)");
+        f.run(&format!(
+            "delete from o t using @c/w x where t.id = x.$1 and {condition}"
+        ));
+        assert_eq!(rows(&f, "select * from o"), left, "DELETE: {condition}");
+    }
+    let e = f.error(
+        "merge into u t using @c/w x on t.id = x.$1 and exists (select 1 from one where $2 = 'b') \
+         when matched then delete",
+    );
+    assert_eq!(e.code, "002028", "{}", e.message);
+}
+
 /// Recorded on 2026-12-26.
 #[test]
 fn an_update_and_a_delete_join_a_location() {

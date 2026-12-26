@@ -12,7 +12,8 @@ use std::ops::ControlFlow;
 
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
-    Expr, Ident, Query, Statement, TableAlias, TableFactor, TableWithJoins, Value, Visit, Visitor,
+    Expr, Ident, Query, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins, Value, Visit,
+    Visitor,
 };
 
 use crate::limits;
@@ -75,13 +76,28 @@ pub(crate) fn name_locations(sources: &mut [TableWithJoins]) {
 }
 
 /// The fields and `METADATA$` columns that expressions read of the source
-/// `alias`: those with its name before them and, outside subqueries, those
-/// without a name.
+/// `alias`: those with its name before them, and those without a name that can
+/// be its own. None may be missing: `$3` would be the third of the columns that
+/// were found. One too many does no harm.
 struct Read {
     alias: String,
-    /// How many subqueries the cursor is in.
-    depth: usize,
+    /// For each subquery that the cursor is in, whether it reads a location,
+    /// which has every `$n` itself.
+    subqueries: Vec<bool>,
     columns: BTreeSet<String>,
+}
+
+/// Whether a location is among the sources of the `SELECT` that `query` is.
+fn reads_location(query: &Query) -> bool {
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return false;
+    };
+    select.from.iter().any(|tables| {
+        let joined = tables.joins.iter().map(|join| &join.relation);
+        std::iter::once(&tables.relation)
+            .chain(joined)
+            .any(is_location)
+    })
 }
 
 impl Read {
@@ -95,17 +111,18 @@ impl Read {
 impl Visitor for Read {
     type Break = ();
 
-    fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
-        self.depth += 1;
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        self.subqueries.push(reads_location(query));
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
-        self.depth -= 1;
+        self.subqueries.pop();
         ControlFlow::Continue(())
     }
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        let own = !self.subqueries.contains(&true);
         match expr {
             Expr::CompoundIdentifier(ids) => {
                 if let [qualifier, name] = ids.as_slice()
@@ -114,8 +131,8 @@ impl Visitor for Read {
                     self.add(&canon(name));
                 }
             }
-            Expr::Identifier(name) if self.depth == 0 => self.add(&canon(name)),
-            Expr::Value(value) if self.depth == 0 => {
+            Expr::Identifier(name) if own => self.add(&canon(name)),
+            Expr::Value(value) if own => {
                 if let Value::Placeholder(name) = &value.value {
                     self.add(name);
                 }
@@ -135,7 +152,7 @@ pub(crate) fn as_subquery<'a>(
 ) -> SfResult<TableFactor> {
     let mut read = Read {
         alias: canon(alias),
-        depth: 0,
+        subqueries: Vec::new(),
         columns: BTreeSet::new(),
     };
     for expr in expressions {
