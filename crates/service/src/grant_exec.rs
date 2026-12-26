@@ -1859,7 +1859,7 @@ mod tests {
         let other = f.other_session();
         for (grant, show) in [
             (
-                "grant select on table t to role gone",
+                "grant select on table db.public.t to role gone",
                 "show grants to role gone",
             ),
             ("grant role r to role gone", "show grants to role gone"),
@@ -1868,7 +1868,15 @@ mod tests {
             let mut granted = 0;
             for i in 0..200 {
                 f.run("create role gone");
-                let errors = at_once(&f, &other, grant, "drop role gone");
+                // The session that comes second to the barrier goes on first:
+                // each of them in turn.
+                let drop = "drop role gone";
+                let errors = if i % 2 == 0 {
+                    at_once(&f, &other, grant, drop)
+                } else {
+                    let [dropped, granted] = at_once(&f, &other, drop, grant);
+                    [granted, dropped]
+                };
                 match &errors {
                     [None, None] => granted += 1,
                     [Some(code), None] if code == "002003" => {}
@@ -1901,16 +1909,19 @@ mod tests {
         }
     }
 
-    /// A table is looked up, and kept or stored, in one go (#486).
+    /// A table is looked up, and kept or stored with its keys, in one go (#486).
     #[test]
     fn a_schema_replaced_in_another_session_can_get_a_table() {
         let f = Fixture::new();
         let other = f.other_session();
         f.run("create schema s");
         for i in 0..200 {
-            let create = "create table if not exists db.s.t (id number)";
+            let create = "create table if not exists db.s.t (id number primary key)";
             let errors = at_once(&f, &other, create, "create or replace schema db.s");
             assert_eq!(errors, [None, None], "{i}");
+            let tables = f.run("show tables in schema db.s").rows.len();
+            let keys = f.run("show primary keys in schema db.s").rows.len();
+            assert_eq!(tables, keys, "{i}");
         }
     }
 
