@@ -3046,6 +3046,7 @@ impl SqlQuery {
         crate::aliases::expand(&mut query, columns)?;
         crate::one_key::rename_further_in(&mut query, self, resolve);
         crate::one_key::uncover_full_names(&mut query, self, resolve);
+        crate::one_key::check_changed_names(&query, self, resolve)?;
         for name in crate::ambiguous::check(&query, columns)? {
             crate::one_key::rename_table(&mut query, &name);
         }

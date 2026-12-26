@@ -386,6 +386,14 @@ impl CatalogExec<'_> {
         inputs: &[TableInput],
         depth: usize,
     ) -> SfResult<String> {
+        // Also what a data change calls the tables it changes and merges, which
+        // the engine knows by other names: their full names are theirs still.
+        let mut names = names.to_vec();
+        for (written, _) in query.short_names() {
+            if let Ok((d, s, t)) = self.resolve_table(written, "SELECT") {
+                names.push((written.clone(), [d, s, t]));
+            }
+        }
         let resolve = |name: &ObjName| {
             names
                 .iter()
