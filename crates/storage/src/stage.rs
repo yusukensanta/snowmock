@@ -33,7 +33,9 @@ use snowmock_core::{SfError, SfResult, Timestamp};
 
 const DATA: &str = "stages";
 const META: &str = "stage-meta";
-/// Where a file is written before it gets its name.
+/// Where a file is written before it gets its name. One that was being written
+/// when snowmock was killed stays there: a start can't tell it from one that
+/// another server on the directory is writing.
 const NEW: &str = "stage-new";
 
 /// A staged file, without its bytes.
@@ -88,10 +90,10 @@ fn path(root: &str, key: &str) -> SfResult<ObjectPath> {
 }
 
 /// Gives every file below the data directory `dir` its [`path`] that an older
-/// version of snowmock kept under its plain name, and removes what was being
-/// written when snowmock ended. For a directory that is about to be opened. When
-/// the older version stored a file again after this one had, its file is the
-/// newer. What can't be renamed is left where it is, with a warning.
+/// version of snowmock kept under its plain name. For a directory that is about
+/// to be opened. When the older version stored a file again after this one had,
+/// its file is the newer. What can't be renamed is left where it is, with a
+/// warning.
 ///
 /// Not through the object store: that runs its calls on the server's async
 /// runtime, which this would block.
@@ -99,7 +101,6 @@ pub(crate) fn adopt(dir: &std::path::Path) {
     let warn = |path: &std::path::Path, e: &std::io::Error| {
         tracing::warn!(path = %path.display(), error = %e, "can't move a staged file of an older version");
     };
-    let _ = std::fs::remove_dir_all(dir.join(NEW));
     // The bytes go first: a file is there once its metadata is.
     for root in [DATA, META] {
         let mut directories = vec![dir.join(root)];
@@ -553,13 +554,15 @@ mod tests {
             // One that can't be moved stays, and the others don't wait for it.
             std::fs::write(dir.join(root).join("s/odd"), "x").unwrap();
         }
+        // What another server may be writing.
         std::fs::create_dir_all(dir.join(NEW)).unwrap();
+        std::fs::write(dir.join(NEW).join("upload"), "x").unwrap();
         PartitionStore::local(&dir).unwrap();
         for root in [DATA, META] {
             assert!((0..500).all(|i| dir.join(root).join(format!("s/%-{i}")).is_file()));
             assert!(dir.join(root).join("s/odd").is_file());
         }
-        assert!(!dir.join(NEW).exists());
+        assert!(dir.join(NEW).join("upload").is_file());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
