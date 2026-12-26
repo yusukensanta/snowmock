@@ -13,8 +13,8 @@
 //!   the form `bytes=<first>-<last>`, 206 and those bytes.
 //! - `PUT /storage/<key>`: stores the body. With `x-goog-if-generation-match:
 //!   0` the file must be new, or the answer is 412 and nothing changes. With
-//!   `?ifGenerationMatch=0`, which only the URLs that snowmock makes for old
-//!   Python connectors have, nothing changes either, but the answer is 200:
+//!   `?ifGenerationMatch=0`, which only the URLs of single uploads have
+//!   (see `client.rs`), nothing changes either, but the answer is 200:
 //!   they don't ask first, and take a 412 for a failed upload.
 //!
 //! Bodies are not decompressed here: a driver gzips a file before it uploads
@@ -530,6 +530,27 @@ mod tests {
         assert_eq!(upload(&app, path, b"longer\n", &[]).await, StatusCode::OK);
         let listed = sql(&app, &token, "LIST @s").await;
         assert_eq!(listed["data"]["rowset"][0][1], "7");
+    }
+
+    #[tokio::test]
+    async fn jdbc_keeps_the_directories_of_an_upload_s_name() {
+        let app = app();
+        let token = session(&app).await;
+        // `uploadStream` puts the name in the stage where the local path was.
+        for source in ["a/x.csv", "b/10:00/x.csv", "/tmp/c/y.csv", "C:\\d\\z.csv"] {
+            let uri = "/queries/v1/query-request?requestId=1";
+            let text = json!({"sqlText": format!("put 'file://{source}' @s overwrite=true")});
+            let res = post_as(&app, "JDBC/4.4.2", uri, Some(&token), text).await;
+            let path = target(&res["data"]["stageInfo"]["presignedUrl"]);
+            assert_eq!(upload(&app, path, b"x", &[]).await, StatusCode::OK);
+        }
+        let listed = sql(&app, &token, "LIST @s").await;
+        let rows = listed["data"]["rowset"].as_array().unwrap();
+        let names: Vec<&str> = rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+        assert_eq!(
+            names,
+            ["s/a/x.csv", "s/b/10:00/x.csv", "s/y.csv", "s/z.csv"]
+        );
     }
 
     #[tokio::test]

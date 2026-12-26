@@ -19,7 +19,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use snowmock_catalog::object_types::{self, ObjectType};
-use snowmock_catalog::parameters;
 use snowmock_catalog::{CatalogObject, LoadedFile, ObjectKey, Table};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value, civil};
 use snowmock_exec::load::{self, Compression, CsvFormat, JsonFormat};
@@ -2509,8 +2508,7 @@ pub(crate) fn transaction(
         // The session's own state.
         Compiled::Use(_) | Compiled::ShowParameters { .. } => Ok(None),
         _ => {
-            let autocommit = parameters::effective(exec.session_parameters, "AUTOCOMMIT");
-            if autocommit.as_deref() == Some("false") {
+            if !crate::autocommit(exec.session_parameters) {
                 txn.begin()?;
             }
             Ok(None)
