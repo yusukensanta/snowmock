@@ -54,6 +54,17 @@ An empty text, or one of comments only, is `000900`. A variable that runs itself
 - **Procedures and blocks can be 17 deep in each other**; one more is `090235`.
 - `CREATE PROCEDURE` checks the syntax of the body, not its names.
 
+### Functions
+
+`CREATE FUNCTION … AS 'BEGIN … END'` makes a function whose body is a block. A query can call it anywhere, and it runs for each row.
+
+- **Arguments and result are cast** to the declared types, as those of a procedure; one in SQL is a macro and casts nothing.
+- **It has less of the language**: no statement of SQL (`602000`), no query and no call of the user's own functions in an expression (`602003`), no cursor or `RESULTSET`, and it can't return a table, `VARIANT`, `ARRAY` or `OBJECT` (`602001`). `CREATE FUNCTION` checks that; an aggregate only fails when it is called.
+- **Another function in SQL can't call it** (`000002`), a view can.
+- An unknown name in the block fails the statement that calls it, also one without rows.
+- With `STRICT`, a NULL argument gives NULL.
+- A date, time or binary in a `VARIANT` argument is a string there, with the digits that a client sees: a timestamp has three after its point.
+
 References: [CALL](https://docs.snowflake.com/en/sql-reference/sql/call), [Stored procedures in SQL](https://docs.snowflake.com/en/developer-guide/stored-procedure/stored-procedures-snowflake-scripting), [EXECUTE IMMEDIATE](https://docs.snowflake.com/en/sql-reference/sql/execute-immediate), [Snowflake Scripting](https://docs.snowflake.com/en/developer-guide/snowflake-scripting/index).
 
 ## How snowmock does it
@@ -66,8 +77,11 @@ References: [CALL](https://docs.snowflake.com/en/sql-reference/sql/call), [Store
 
 6. **A `CALL`** (`service/src/scripting/procedure.rs`) computes its arguments with one `SELECT`, picks the overload as for a function, and runs the body. For the time of a call with owner's rights the session has the procedure's database and schema. For `TABLE(p(…))` the procedure runs first, and its answer is read like that of a `RESULT_SCAN`.
 
+7. **A call of a function whose body is a block** (`service/src/scripting/function.rs`) becomes a call of an engine function that has the whole function as a text, with the settings of the session. The engine hands the arguments of a batch of rows back to the service, and the block runs for each row, in a small service of its own: the engine of the statement is waiting meanwhile.
+
 ## Differences
 
+- **In a function**, wrong names fail when it is called, also a parameter that `DECLARE` has again; Snowflake refuses that one when it is created. A session variable in its block is `SNOWMOCK-0001`. The texts of `602000` and `602003` show the statement or expression as it is written. An expression that needs the engine costs milliseconds for each row. A value in a `VARIANT` argument is written in the session's output format; what Snowflake does with another than the default isn't recorded. A call with `RANDOM()` in its block, or another function of that kind, is `SNOWMOCK-0001` where it would be computed twice. Returning a `TIMESTAMP_TZ` is `SNOWMOCK-0001`.
 - **Missing, `SNOWMOCK-0001` before anything runs**: `FOR` over an array or object, a row as a value (`x || r`), `ASYNC`, `AWAIT`, and `EXECUTE IMMEDIATE FROM`.
 - **Procedures in Python, Java, JavaScript and Scala**, Snowflake's own (`CALL SYSTEM$…`), and `WITH … AS PROCEDURE … CALL` are `SNOWMOCK-0001` or a syntax error. So is `TABLE(p(…))` with a variable or bind as an argument.
 - **`CREATE PROCEDURE` checks only the shape of the body**: its blocks, branches and loops. Snowflake checks its statements and expressions too. Here a statement that snowmock can't read may be one that Snowflake can, so the call fails instead.

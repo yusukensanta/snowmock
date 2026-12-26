@@ -1621,7 +1621,7 @@ fn extract(expr: &mut Expr) {
 }
 
 /// Functions that give another value each time they are called.
-const NEW_VALUES: &[&str] = &[
+pub(crate) const NEW_VALUES: &[&str] = &[
     "NORMAL",
     "RANDOM",
     "RANDSTR",
@@ -1629,6 +1629,7 @@ const NEW_VALUES: &[&str] = &[
     "UUID",
     "UUID_STRING",
     "ZIPF",
+    "SNOWMOCK_CHANGING_BLOCK_FUNCTION",
 ];
 
 /// Whether `expr` can have another value when it is evaluated again: it calls

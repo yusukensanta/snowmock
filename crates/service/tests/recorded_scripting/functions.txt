@@ -1,0 +1,268 @@
+-- Functions whose body is a block, recorded as the blocks are.
+create or replace table rt (a int, b int)
+=> ok
+insert into rt values (1,10),(2,20),(3,30)
+=> [[3]] NUMBER(19,0)
+create or replace table rq (a int, b varchar)
+=> ok
+insert into rq values (2,'y')
+=> [[1]] NUMBER(19,0)
+
+create or replace function f3(a int) returns int as 'declare c cursor for select 1 a; begin open c; return 1; end'
+=> ERR 602000 0A000 Unsupported statement type for Snowscript UDF: cursor declaration
+create or replace function f4(a int) returns int as 'declare r resultset; begin return 1; end'
+=> ERR 602000 0A000 Unsupported statement type for Snowscript UDF: resultset declaration
+create or replace function f5(a int) returns int as 'begin execute immediate ''select 1''; return 1; end'
+=> ERR 602000 0A000 Unsupported statement type for Snowscript UDF: UNKNOWN
+create or replace function f6(a int) returns int as 'begin call p(); return 1; end'
+=> ERR 602000 0A000 Unsupported statement type for Snowscript UDF: SELECT
+create or replace function f7(a int) returns int as 'declare e exception (-20002, ''mine''); begin if (a = 2) then raise e; end if; return a; end'
+=> ok
+select f7(1)
+=> [[1]] NUMBER(38,0)
+select a, f7(a) from rt order by a
+=> ERR -20002 P0001 Uncaught exception of type 'E' on line 1 at position 60 : mine
+select a from rt where a <> 2 and f7(a) > 0 order by a
+=> [[1],[3]] NUMBER(38,0)
+select iff(a = 2, 0, f7(a)) from rt order by a
+=> [[1],[0],[3]] NUMBER(38,0)
+create or replace function f8(a int) returns array as 'begin return array_construct(a); end'
+=> ERR 602001 0A000 Unsupported return type for Snowscript UDF: ARRAY
+create or replace function f9(a int) returns object as 'begin return object_construct(); end'
+=> ERR 602001 0A000 Unsupported return type for Snowscript UDF: OBJECT
+create or replace function g1(a date) returns date as 'begin return dateadd(day, 1, a); end'
+=> ok
+select g1('2024-01-05'), g1('2024-01-05'::timestamp)
+=> [["day 19728","day 19728"]] DATE, DATE
+create or replace function g2(a timestamp_ntz) returns timestamp_ntz as 'begin return a; end'
+=> ok
+select g2('2024-01-05 01:02:03')
+=> [[TimestampNtz(1704416523000000000)]] TIMESTAMP_NTZ(9)
+create or replace function g3(a binary) returns binary as 'begin return a; end'
+=> ok
+select g3(to_binary('ab'))
+=> [[Binary([171])]] BINARY(67108864)
+snowmock: [[Binary([171])]] BINARY(8388608)
+create or replace function g4(a variant) returns varchar as 'begin return a:k; end'
+=> ok
+select g4(object_construct('k', 5)::variant)
+=> [["5"]] VARCHAR(134217728)
+create or replace function g5(a array) returns int as 'begin return array_size(a); end'
+=> ok
+select g5(array_construct(1,2))
+=> [[2]] NUMBER(38,0)
+create or replace function g6(a float) returns boolean as 'begin return a > 1.5; end'
+=> ok
+select g6(1.6), g6('1')
+=> [[true,false]] BOOLEAN, BOOLEAN
+create or replace function g7(a int) returns int as 'begin loop a := a + 1; if (a > 10) then break; end if; end loop; begin return a; end; end'
+=> ok
+select g7(1)
+=> [[11]] NUMBER(38,0)
+create or replace function g8(a int) returns int as 'begin null; end'
+=> ok
+select g8(1)
+=> [[null]] NUMBER(38,0)
+create or replace function g9(a int) returns int as 'begin return; end'
+=> ok
+select g9(1)
+=> [[null]] NUMBER(38,0)
+
+create or replace function fh0(a number(3,0)) returns int as 'begin return a; end'
+=> ok
+select fh0(12.6)
+=> [[13]] NUMBER(38,0)
+select fh0(12345)
+=> ERR 100046 22003 Number out of representable range: type FIXED[SB2](3,0){nullable}, value 12345
+snowmock: ERR 100046 22003 Number out of representable range: type FIXED[SB2](3,0){not null}, value 12345
+create or replace function fh1(a int) returns int as 'begin return a * 2; end'
+=> ok
+create or replace view hv as select a, fh1(a) as d from rt
+=> ok
+select * from hv order by a
+=> [[1,2],[2,4],[3,6]] NUMBER(38,0), NUMBER(38,0)
+create or replace function fh2(b int) returns int as 'fh1(b) + 1'
+=> ERR 2 0A000 Unsupported feature 'Snowflake Scripting UDF'.
+select fh2(3)
+=> ERR 2139 02000 SQL compilation error:\nUnknown function FH2.
+create or replace table ht (a int, d int default fh1(2))
+=> ERR 2263 22000 SQL compilation error:\nInvalid column default expression [TO_NUMBER(FH1(A))]
+snowmock: ERR 2263 22000 SQL compilation error:\nInvalid column default expression [fh1(2)]
+create or replace table ht (a int, d int)
+=> ok
+insert into ht select a, fh1(a) from rt where a < 3
+=> [[2]] NUMBER(19,0)
+update ht set d = fh1(d)
+=> [[2,0]] NUMBER(19,0), NUMBER(19,0)
+select * from ht order by a
+=> [[1,4],[2,8]] NUMBER(38,0), NUMBER(38,0)
+create or replace function fh3(a int) returns int as 'begin return a + $zz; end'
+=> ERR 2211 02000 SQL compilation error: error line 1 at position 17\nSession variable '$ZZ' does not exist
+snowmock: ok
+select fh3(1)
+=> ERR 2139 02000 SQL compilation error:\nUnknown function FH3.
+snowmock: ERR SNOWMOCK-0001 0A000 the session variable $ZZ in a function whose body is a block is not supported by snowmock yet
+create or replace function fh4(a int) returns int as 'begin select 1; return 1; end'
+=> ERR 602000 0A000 Unsupported statement type for Snowscript UDF: SELECT
+create or replace function fh5(a int) returns int as 'begin return (select 1); end'
+=> ERR 602003 0A000 Unsupported expression for Snowscript UDF: (SELECT 1 AS "1" FROM (VALUES (null)) DUAL)
+snowmock: ERR 602003 0A000 Unsupported expression for Snowscript UDF: (select 1)
+create or replace function fh6(a int) returns int as 'begin return sum(a); end'
+=> ok
+select fh6(1)
+=> ERR 602003 0A000 Unsupported expression for Snowscript UDF: SUM(A)
+snowmock: ERR 602003 0A000 Unsupported expression for Snowscript UDF: sum(A)
+create or replace function fh7(a int) returns varchar as 'begin return sqlrowcount; end'
+=> ok
+select fh7(1)
+=> [[null]] VARCHAR(134217728)
+create or replace function fh8(a int) returns varchar as 'begin return a / 0; exception when expression_error then return sqlcode || sqlerrm || sqlstate; end'
+=> ok
+select fh8(1)
+=> [["100051Division by zero22012"]] VARCHAR(134217728)
+select fh1('x')
+=> ERR 100038 22018 Numeric value 'x' is not recognized
+select fh1(1, 2)
+=> ERR 939 22023 SQL compilation error: error line 1 at position 7\ntoo many arguments for function [FH1(1, 2)] expected 1, got 2
+select fh1()
+=> ERR 1044 42P13 SQL compilation error: error line 1 at position 7\nInvalid argument types for function 'FH1': ()
+select fh1(a => 3)
+=> [[6]] NUMBER(38,0)
+create or replace function fh9(a int) returns int as 'begin begin transaction; return 1; end'
+=> ERR 602000 0A000 Unsupported statement type for Snowscript UDF: BEGIN_TRANSACTION
+create or replace function fi1(a int) returns int as 'begin return a; end;'
+=> ok
+select fi1(3)
+=> [[3]] NUMBER(38,0)
+create or replace function fi3(a int) returns int as 'begin let r resultset := (select 1); return 1; end'
+=> ERR 602000 0A000 Unsupported statement type for Snowscript UDF: resultset declaration
+create or replace function fi4(a int) returns int as 'begin while (a < 5) do a := a + 1; end while; case (a) when 5 then return 50; else return 0; end case; end'
+=> ok
+select fi4(1), fi4(9)
+=> [[50,0]] NUMBER(38,0), NUMBER(38,0)
+create or replace function fi5(a int) returns int as 'begin a := nosuch(a); return a; end'
+=> ERR 602003 0A000 Unsupported expression for Snowscript UDF: NOSUCH(A)
+snowmock: ERR 602003 0A000 Unsupported expression for Snowscript UDF: nosuch(A)
+select fi5(1)
+=> ERR 2139 02000 SQL compilation error:\nUnknown function FI5.
+create or replace function fi6(a time) returns time as 'begin return a; end'
+=> ok
+create or replace function fi7(a int) returns timestamp_tz as 'begin return current_timestamp(); end'
+=> ok
+create or replace function fi8(a int) returns int as 'begin set x = 1; return 1; end'
+=> ERR 602000 0A000 Unsupported statement type for Snowscript UDF: SET
+create or replace function fi9(a int) returns int as 'begin create table x (a int); return 1; end'
+=> ERR 602000 0A000 Unsupported statement type for Snowscript UDF: CREATE_TABLE
+create or replace function fj1(a int) returns int as 'begin return table(select 1); end'
+=> ERR 90203 42601 Compilation of SQL UDF failed: SQL compilation error:\nsyntax error line 1 at position 7 unexpected 'return'.\nsyntax error line 1 at position 20 unexpected 'select'.
+create or replace function fj2(a int) returns int as 'begin update rt set a = 1; delete from rt; return 1; end'
+=> ERR 602000 0A000 Unsupported statement type for Snowscript UDF: UPDATE
+create or replace function fj3(a int) returns int as 'begin return fh1(a); end'
+=> ERR 602003 0A000 Unsupported expression for Snowscript UDF: FH1(A)
+snowmock: ERR 602003 0A000 Unsupported expression for Snowscript UDF: fh1(A)
+create or replace function fj4(a int) returns int as 'begin let e exception; return 1; end'
+=> ok
+create or replace function fj5(a int) returns int as 'begin for x in (select 1) do null; end for; return 1; end'
+=> ERR 602003 0A000 Unsupported expression for Snowscript UDF: (SELECT 1 AS "1" FROM (VALUES (null)) DUAL)
+snowmock: ERR 90203 42601 Compilation of SQL UDF failed: SQL compilation error:\nsyntax error line 1 at position 15 unexpected '('.
+create or replace function fj6(a int) returns geography as 'begin return null; end'
+=> ERR 602001 0A000 Unsupported return type for Snowscript UDF: GEOGRAPHY
+create or replace function fj7(a int) returns int as 'begin if (exists (select 1)) then return 1; end if; return 1; end'
+=> ERR 602003 0A000 Unsupported expression for Snowscript UDF: EXISTS(SELECT 1 AS "1" FROM (VALUES (null)) DUAL)
+snowmock: ERR 602003 0A000 Unsupported expression for Snowscript UDF: exists (select 1)
+create or replace function fj8(a int) returns int as 'begin commit; return 1; end'
+=> ERR 602000 0A000 Unsupported statement type for Snowscript UDF: COMMIT
+create or replace function fj9(a int) returns int as 'begin return random(); end'
+=> ok
+select count(distinct fj9(1)) from rt
+=> [[3]] NUMBER(18,0)
+snowmock: [[3]] NUMBER(38,0)
+create or replace function fk1(a int) returns int as 'begin let v array := array_construct(1); return v[0]; end'
+=> ok
+select fk1(1)
+=> [[1]] NUMBER(38,0)
+
+create or replace procedure ne1() returns int language sql as begin return 1 end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 77 unexpected 'end'.
+create or replace procedure ne2() returns int language sql as begin return 1; end
+=> ok
+create or replace procedure ne3() returns int language sql as 'begin return 1 end'
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 15 unexpected 'end'.
+create or replace function ty1(a varchar(2)) returns varchar(3) as 'begin return a; end'
+=> ok
+create or replace table ty2 as select ty1('ab') x, ty1(null) y
+=> ok
+create or replace function ty3(a int) returns varchar as 'begin return a; end'
+=> ok
+select a, ty3(a) from rt where a < 3 group by a, ty3(a) order by ty3(a)
+=> [[1,"1"],[2,"2"]] NUMBER(38,0), VARCHAR(134217728)
+select r1.a from rt r1 join rt r2 on ty3(r1.a) = ty3(r2.a) order by 1
+=> [[1],[2],[3]] NUMBER(38,0)
+select a, row_number() over (order by ty3(a) desc) from rt order by a
+=> [[1,3],[2,2],[3,1]] NUMBER(38,0), NUMBER(18,0)
+snowmock: [[1,3],[2,2],[3,1]] NUMBER(38,0), NUMBER(38,0)
+create or replace function ty4(a int) returns int as 'begin return b; end'
+=> ok
+select ty4(a) from rt where false
+=> ERR 904 42000 SQL compilation error: error line 1 at position 13\ninvalid identifier 'B'
+select case when a = 1 then 0 else 10 / ty4(1) end from rt where a = 1
+=> ERR 904 42000 SQL compilation error: error line 1 at position 13\ninvalid identifier 'B'
+create or replace function ty5(a int, A int) returns int as 'begin return a; end'
+=> ERR 90200 42601 Argument 'A' repeats in the function signature.
+create or replace function ty6(a int) returns int as 'declare a int; begin return a; end'
+=> ERR 92210 P0000 SQL compilation error: error line 1 at position 8\n Variable with name 'A' declared twice.
+snowmock: ok
+select ty6(1)
+=> ERR 2139 02000 SQL compilation error:\nUnknown function TY6.
+snowmock: ERR 92210 P0000 SQL compilation error: error line 1 at position 8\n Variable with name 'A' declared twice.
+create or replace function ty7(a int) returns int as 'begin let a int := 5; return a; end'
+=> ok
+select ty7(1)
+=> ERR 92210 P0000 SQL compilation error: error line 1 at position 6\n Variable with name 'A' declared twice.
+
+create or replace function gj1(a array) returns int as 'begin let s int := 0; for x in a do s := s + 1; end for; return s; end'
+=> ok
+select gj1(array_construct(1,2))
+=> [[2]] NUMBER(38,0)
+snowmock: ERR SNOWMOCK-0001 0A000 FOR over an array or an object is not supported by snowmock yet
+create or replace function gj2() returns varchar as 'begin return last_query_id(); end'
+=> ERR 602003 0A000 Unsupported expression for Snowscript UDF: LAST_QUERY_ID()
+snowmock: ERR 602003 0A000 Unsupported expression for Snowscript UDF: last_query_id()
+select gj2() is null
+=> ERR 2139 02000 SQL compilation error:\nUnknown function GJ2.
+create or replace function gj3() returns varchar as 'begin return current_session(); end'
+=> ERR 602003 0A000 Unsupported expression for Snowscript UDF: CURRENT_SESSION()
+snowmock: ERR 602003 0A000 Unsupported expression for Snowscript UDF: current_session()
+select gj3() = current_session()
+=> ERR 2139 02000 SQL compilation error:\nUnknown function GJ3.
+create or replace function gj4() returns int as 'begin return abs(mod(random(), 3)); end'
+=> ok
+select count(*) from (select gj4() x from table(generator(rowcount => 300)) where x = 1) where x <> 1
+=> [[0]] NUMBER(18,0)
+snowmock: ERR SNOWMOCK-0001 0A000 reading 'X', an alias of a function that gives another value each time, is not supported by snowmock yet
+select count_if(x + 10 <> y) from (select gj4() x, x + 10 y from table(generator(rowcount => 300)))
+=> [[0]] NUMBER(13,0)
+snowmock: ERR SNOWMOCK-0001 0A000 reading 'X', an alias of a function that gives another value each time, is not supported by snowmock yet
+create or replace function gj5(a variant) returns varchar as 'begin return typeof(a) || a::varchar; end'
+=> ok
+select gj5('2024-02-01'::date::variant)
+=> [["VARCHAR2024-02-01"]] VARCHAR(134217728)
+create or replace function gj6(begin int) returns int as 'begin + 1'
+=> ok
+
+create or replace function gk1(a variant) returns varchar as 'begin return typeof(a) || a::varchar; end'
+=> ok
+select gk1('2024-02-01 01:02:03.123456789'::timestamp_ntz::variant)
+=> [["VARCHAR2024-02-01 01:02:03.123"]] VARCHAR(134217728)
+create or replace function gk2(a variant) returns varchar as 'begin return to_char(a::timestamp_ntz, ''HH24:MI:SS.FF9''); end'
+=> ok
+select gk2('2024-02-01 01:02:03.123456789'::timestamp_ntz::variant)
+=> [["01:02:03.123000000"]] VARCHAR(134217728)
+select gk1('01:02:03.123456789'::time::variant)
+=> [["VARCHAR01:02:03"]] VARCHAR(134217728)
+select gk1(to_binary('ab')::variant)
+=> [["VARCHARAB"]] VARCHAR(134217728)
+select gk1(array_construct('2024-02-01'::date)::variant)
+=> [["ARRAY[\"2024-02-01\"]"]] VARCHAR(134217728)
+select gk1('2024-02-01 01:02:03.123456789 +0900'::timestamp_tz::variant)
+=> [["VARCHAR2024-02-01 01:02:03.123 +0900"]] VARCHAR(134217728)
