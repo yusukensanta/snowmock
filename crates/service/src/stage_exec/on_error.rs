@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use snowmock_catalog::LoadedFile;
 use snowmock_core::{SfError, SfResult, SfType, Value};
-use snowmock_exec::{ColumnSpec, HeldColumn, Refused, load, refused};
+use snowmock_exec::{ColumnSpec, HeldColumn, OWN_TEXT, Refused, SessionFormats, load, refused};
 use snowmock_sql::Compiled;
 use snowmock_sql::stage::{CopyInto, OptionValue};
 use snowmock_storage::stage::StageStore;
@@ -284,6 +284,8 @@ pub(super) struct Job<'a> {
     pub(super) plan: &'a Plan,
     pub(super) stage: &'a Stage,
     pub(super) typed: &'a [(&'a str, SfType)],
+    /// The session's formats.
+    pub(super) formats: SessionFormats,
     pub(super) purge: bool,
 }
 
@@ -358,6 +360,7 @@ fn as_variant(error: SfError, value: Option<&str>, ty: SfType) -> SfError {
     let Some(value) = value.filter(|_| !matches!(&*error.code, "100072" | "100074")) else {
         return error;
     };
+    let value = value.trim_start_matches(OWN_TEXT);
     let to = match ty {
         SfType::Number { .. } => "FIXED".to_string(),
         SfType::Float => "REAL".to_string(),
@@ -494,6 +497,7 @@ impl CatalogExec<'_> {
                     bytes,
                     *options,
                     (job.plan, job.typed),
+                    &job.formats,
                     into,
                 )?;
                 // Columns that are only text come without them.
@@ -608,9 +612,8 @@ impl CatalogExec<'_> {
             nullable: target.nullable,
             fill: None,
         };
-        let zone = crate::time_zone(self.session_parameters);
         let values = &read.cells[index];
-        let mut found: Vec<(usize, SfError)> = refused(&spec, values, &zone)?
+        let mut found: Vec<(usize, SfError)> = refused(&spec, values, &self.statement_time())?
             .into_iter()
             .map(|r| (r.row, r.error))
             .collect();

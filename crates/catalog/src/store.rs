@@ -134,7 +134,8 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     /// the new one has it. Nothing is checked: neither that the object exists
     /// nor that the grantee does.
     ///
-    /// Grants follow their object: they go with a dropped or replaced object,
+    /// Grants follow their object: they go with a dropped or replaced object
+    /// ([`undrop_object`](Self::undrop_object) brings back those on it),
     /// database, schema, role or user, move with a renamed one, and an object
     /// created in a schema or database gets the future grants for its type
     /// (those of the schema; those of the database when the schema has none).

@@ -462,6 +462,13 @@ pub fn check(param: &Parameter, value: &str) -> SfResult<()> {
     let name = param.name;
     let allowed = match name {
         "TIMEZONE" => is_time_zone(value),
+        // Only an input format can be detected (recorded, #355).
+        "DATE_OUTPUT_FORMAT"
+        | "TIME_OUTPUT_FORMAT"
+        | "TIMESTAMP_OUTPUT_FORMAT"
+        | "TIMESTAMP_NTZ_OUTPUT_FORMAT"
+        | "TIMESTAMP_LTZ_OUTPUT_FORMAT"
+        | "TIMESTAMP_TZ_OUTPUT_FORMAT" => !value.eq_ignore_ascii_case("auto"),
         "QUERY_TAG" => value.chars().count() <= MAX_QUERY_TAG,
         _ => true,
     };
