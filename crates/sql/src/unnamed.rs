@@ -24,7 +24,7 @@ use crate::using::merges;
 
 /// Starts a made-up alias; a number follows. A column's repeat has the number
 /// right after U+001F ([`crate::column_name`]).
-const HIDDEN: &str = "\u{1f}q";
+pub(crate) const HIDDEN: &str = "\u{1f}q";
 
 /// Gives every subquery in a FROM of `query` that has no alias a hidden one.
 /// Runs on the query as the engine gets it, with the tables' full names, so

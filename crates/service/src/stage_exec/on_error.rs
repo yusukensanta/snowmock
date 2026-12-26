@@ -20,8 +20,8 @@ use snowmock_storage::stage::StageStore;
 
 use super::{
     FileFormat, FileLoad, Loading, Origin, Picked, Plan, RECORDS, ROW, Selected, Source, Stage,
-    column, column_text, copy_output, csv_rows, inserted_items, invalid, number, parquet_rows,
-    push_objects, quoted, records_from, remote_file_not_found, semi_structured, text,
+    column, column_text, copy_output, csv_rows, inserted_items, invalid, number, push_objects,
+    quoted, records_from, remote_file_not_found, semi_structured, text,
 };
 use crate::catalog_exec::{CatalogExec, Output};
 
@@ -488,21 +488,20 @@ impl CatalogExec<'_> {
                 unread = read.broken;
                 count(read.values.len()) + unread
             }
-            FileFormat::Parquet { binary_as_text } => {
-                let cells = &mut into.cells;
-                let columns = into.columns;
-                let rows = parquet_rows(
-                    &file.shown,
+            FileFormat::Parquet(options) => {
+                let rows = super::parquet::copy_rows(
+                    origin,
                     bytes,
-                    *binary_as_text,
-                    job.plan,
-                    columns,
-                    cells,
+                    *options,
+                    (job.plan, job.typed),
+                    into,
                 )?;
-                super::check_parquet(job.format, job.typed, cells)?;
-                let name: std::rc::Rc<str> = path.into();
-                let origins = (1..=rows).map(|row| Origin::of_object(&name, origin.1, row));
-                into.origins.extend(origins);
+                // Columns that are only text come without them.
+                if into.origins.is_empty() {
+                    let name: std::rc::Rc<str> = path.into();
+                    let origins = (1..=rows).map(|row| Origin::of_object(&name, origin.1, row));
+                    into.origins.extend(origins);
+                }
                 rows
             }
         };
@@ -512,7 +511,7 @@ impl CatalogExec<'_> {
                 !matches!(job.plan, Plan::Items(sources) if sources.iter().any(computed))
             }
             FileFormat::Json(_) => false,
-            FileFormat::Parquet { .. } => true,
+            FileFormat::Parquet(_) => super::as_text(job.plan, job.format, job.typed),
         };
         if texts {
             for index in 0..into.columns.len() {
@@ -527,6 +526,14 @@ impl CatalogExec<'_> {
                     && let Some(value) = &into.cells[index][refused.row]
                 {
                     refused.error.message = format!("Error parsing JSON: {value}");
+                }
+                // Text of a Parquet file beside values.
+                let ty = job.typed[index].1;
+                if into.parquet
+                    && !semi_structured(ty)
+                    && let Some(value) = into.cells[index].get(refused.row)
+                {
+                    refused.error = as_variant(refused.error, value.as_deref(), ty);
                 }
                 let failure = failure(into, (refused.row, index), refused.error);
                 by_row.entry(refused.row).or_default().push(failure);
@@ -562,12 +569,12 @@ impl CatalogExec<'_> {
         job: &Job<'_>,
         read: &Loading<'_>,
     ) -> SfResult<Vec<(usize, Refused)>> {
-        let held = self.held_records(job.plan, &read.cells, read, true)?;
+        let held = self.held_records((job.plan, job.typed), &read.cells, read, true)?;
         let from = records_from(job.copy.alias.as_deref());
         let binds = self.binds;
         let exec = self.with_held(binds, vec![held]);
         let texts = exec.text_items(job.plan, job.typed, &from)?;
-        let mut items = inserted_items(job.plan, job.typed, read.objects(), &texts);
+        let mut items = inserted_items(job.plan, job.typed, (read.objects(), read.parquet), &texts);
         items.push(quoted(ROW));
         let sql = format!("SELECT {} FROM {from}", items.join(", "));
         let Compiled::Query(query) = snowmock_sql::compile(&sql)? else {
@@ -670,6 +677,11 @@ impl CatalogExec<'_> {
                     // One that ends in an enclosure has no text (recorded).
                     let told = [super::header::HEADER_CODE, "100152"].contains(&&*e.code);
                     let error = if told { e.message } else { String::new() };
+                    // Nor the advice of a statement that ends (recorded).
+                    let error = match error.split_once("\n  Row 0 ") {
+                        Some((error, _)) => error.to_string(),
+                        None => error,
+                    };
                     let summary = Summary::unreadable(error);
                     done.push((file.shown, FileLoad::Checked(summary)));
                     continue;
@@ -1352,8 +1364,8 @@ mod tests {
         );
         // A cast that finds a string too long isn't the column.
         f.run("truncate table n");
-        let row = bad("n", "1, $2::VARCHAR(1), 1", "CONTINUE");
-        assert!(row.contains("|String '"), "{row}");
+        let row = bad("n", "1, $2::VARCHAR(4), 1", "CONTINUE");
+        assert!(row.contains("|String 'toolongvalue' is"), "{row}");
         // An aggregate has no rows to leave out.
         let sql =
             format!("COPY INTO lt (a) FROM (SELECT MAX($1) FROM @s/f/) {CSV} ON_ERROR = CONTINUE");
@@ -1522,18 +1534,37 @@ mod tests {
             );
         }
         assert_eq!(f.texts("select a from q order by a"), [["1"], ["5"]]);
-        f.run("create or replace table qv (a variant, z array)");
-        for on_error in ["CONTINUE", "ABORT_STATEMENT"] {
-            let e = f.error(&format!(
-                "COPY INTO qv FROM {by_name} ON_ERROR = {on_error}"
-            ));
-            assert_eq!(e.code, "SNOWMOCK-0001", "{on_error}");
+        // Values of its records, alone and beside columns that are read as text.
+        f.run("create or replace table qv (a int, b variant)");
+        let items =
+            |items: &str| format!("(SELECT {items} FROM @s) FILE_FORMAT = (TYPE = PARQUET)");
+        for (from, result) in [
+            (by_name.to_string(), "PARTIALLY_LOADED|5|4|5|1"),
+            (items("$1:A, $1:B"), "PARTIALLY_LOADED|5|4|5|1"),
+            (items("$1:A::INT + 1, $1"), "PARTIALLY_LOADED|5|4|5|1"),
+        ] {
+            f.run("truncate table qv");
+            let rows = f.texts(&format!("COPY INTO qv FROM {from} ON_ERROR = CONTINUE"));
+            assert_eq!(
+                rows[0][1..].join("|"),
+                format!("{result}|{first}"),
+                "{from}"
+            );
+            assert_eq!(f.texts("select count(b) from qv"), [["4"]], "{from}");
         }
+        f.run("create or replace table whole (v variant)");
+        let whole = "COPY INTO whole FROM @s FILE_FORMAT = (TYPE = PARQUET) ON_ERROR = SKIP_FILE";
+        assert_eq!(f.texts(whole)[0][1..6], ["LOADED", "5", "5", "1", "0"]);
+        assert_eq!(
+            f.texts("select v:A::varchar from whole where v:B = 'cd'"),
+            [["x"]]
+        );
         f.put("PUT file:///x @s/no", "x.csv", "1,a\n");
         let from = by_name.replace("@s", "@s/no");
         let rows = f.texts(&format!("COPY INTO q FROM {from} ON_ERROR = CONTINUE"));
         assert_eq!(rows[0][1..6], ["LOAD_FAILED", "0", "0", "1", "1"]);
         assert!(rows[0][6].starts_with("Error parsing the parquet file: Invalid:"));
+        assert!(rows[0][6].ends_with("this is not a parquet file."));
         let e = f.error(&format!(
             "COPY INTO q FROM {by_name} VALIDATION_MODE = RETURN_ERRORS"
         ));

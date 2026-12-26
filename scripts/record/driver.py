@@ -5,8 +5,9 @@
 # # answers, and a script can't see them.
 # dependencies = ["snowflake-connector-python>=4,<5"]
 # ///
-"""Records what record.py can't: PUT and GET, which only a driver can run, and
-grants between roles, which need roles of their own (#407).
+"""Records what record.py can't: PUT and GET, which only a driver can run,
+values bound with a type of their own, and grants between roles, which need
+roles (#407).
 
 Prints one JSON line per statement. Everything it creates has a random name and
 is dropped at the end. See README.md in this directory.
@@ -53,6 +54,10 @@ def masked(value: Any, key: str = "") -> Any:
 
 # Roles that every account has.
 SYSTEM_ROLES = {"ACCOUNTADMIN", "ORGADMIN", "PUBLIC", "SECURITYADMIN", "SYSADMIN", "USERADMIN"}
+
+
+# The type and the text of a value for a `?`.
+Bind = tuple[str, str | None]
 
 
 class Lost(Exception):
@@ -105,17 +110,21 @@ class Recorder:
         self.out.write(json.dumps(self.clean({"part": part, **line}), ensure_ascii=False) + "\n")
         self.out.flush()
 
-    def run(self, part: str, sql: str, *, describe: bool = False, files: Path | None = None) -> None:
+    def run(
+        self, part: str, sql: str, *, describe: bool = False, files: Path | None = None, binds: list[Bind] | None = None
+    ) -> None:
         """Runs one statement and writes its answer, or its error."""
         cur = self.conn.cursor()
         line: dict[str, Any] = {"sql": sql, "describe": describe}
+        if binds:
+            line["binds"] = binds
         moves_files = sql.startswith(("PUT ", "GET "))
         self.raw = None
         try:
             if describe:
                 line["columns"] = [(c.name, c.type_code) for c in cur.describe(sql) or []]
             else:
-                cur.execute(sql)
+                cur.execute(sql, binds)
                 line["columns"] = [(c.name, c.type_code) for c in cur.description or []]
                 line["rows"] = [list(row) for row in cur.fetchall()]
                 line["rowcount"] = cur.rowcount
@@ -196,6 +205,38 @@ def stages(rec: Recorder, tmp: Path) -> None:
     run("SHOW TERSE STAGES")
 
 
+def binds(rec: Recorder) -> None:
+    def run(sql: str, *values: Bind) -> None:
+        rec.run("binds", sql, binds=list(values))
+
+    texts = {
+        "VARIANT": ['{"b": 1, "a": [1.50, null]}', "7", '"x"', "plain text", "", "null", None],
+        "OBJECT": ['{"b": 1, "a": 2}', "[1]", "7", None],
+        "ARRAY": ["[1, 2]", '{"a": 1}', "7", None],
+    }
+    rec.run("binds", "CREATE TABLE b (id INT, v VARIANT, o OBJECT, a ARRAY)")
+    for kind, values in texts.items():
+        column = kind[0].lower()
+        for value in values:
+            bind = (kind, value)
+            # One at a time: an error of one would hide the others.
+            for expression in ("?", "TYPEOF(?::VARIANT)", "SYSTEM$TYPEOF(?)"):
+                run(f"SELECT {expression}", bind)
+            run(f"INSERT INTO b (id, {column}) VALUES (1, ?)", bind)
+            run(f"INSERT INTO b (id, {column}) SELECT 2, ?", bind)
+    # Other types for a semi-structured column, and the other way around.
+    for bind in (("TEXT", '{"a": 1}'), ("FIXED", "7"), ("BOOLEAN", "true"), ("REAL", "1.5")):
+        run("INSERT INTO b (id, v) VALUES (3, ?)", bind)
+        run("INSERT INTO b (id, v) SELECT 4, ?", bind)
+        run("INSERT INTO b (id, v) SELECT 5, PARSE_JSON(?)", bind)
+    run("INSERT INTO b (id) VALUES (?)", ("VARIANT", "6"))
+    run("SELECT ?:a", ("VARIANT", '{"a": 1}'))
+    run("SELECT ?[0]", ("ARRAY", "[5]"))
+    run("SELECT ? = 1", ("VARIANT", "1"))
+    run("SELECT COUNT(*) FROM b WHERE v = ?", ("VARIANT", "7"))
+    rec.run("binds", "SELECT id, v, TYPEOF(v), o, a FROM b ORDER BY id, v::VARCHAR, o::VARCHAR, a::VARCHAR")
+
+
 def grants(rec: Recorder, db: str, first: str) -> None:
     a, b = f"{db}_A", f"{db}_B"
     schema = f"{db}.PUBLIC"
@@ -269,6 +310,9 @@ def grants(rec: Recorder, db: str, first: str) -> None:
     )
 
 
+PARTS = ("stages", "binds", "grants")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     target = parser.add_mutually_exclusive_group(required=True)
@@ -276,7 +320,7 @@ def main() -> int:
     target.add_argument("--host", help="host of a running snowmock; given, no Snowflake account is used")
     parser.add_argument("--any-warehouse-size", action="store_true", help="run on a warehouse larger than X-Small")
     parser.add_argument("--port", type=int, default=8080)
-    parser.add_argument("--part", choices=("stages", "grants"), action="append", help="default: both")
+    parser.add_argument("--part", choices=PARTS, action="append", help="default: all")
     parser.add_argument("--out", type=Path, help="default: recordings/<UTC date>-driver.jsonl")
     args = parser.parse_args()
     args.protocol = "http"
@@ -296,6 +340,7 @@ def main() -> int:
     # Seconds. The driver also cancels a statement that runs longer, so this is
     # well above what any of them takes with a warehouse that has to resume.
     limits = {"network_timeout": 120}
+    snowflake.connector.paramstyle = "qmark"
     conn = connect(args, **limits)
     if not args.host:
         check_warehouse(conn, args.any_warehouse_size)
@@ -328,7 +373,7 @@ def main() -> int:
         (db, "REC"),
         *((f"{db}_{r}", f"ROLE_{r}") for r in "ABC"),
     ]
-    chosen = args.part or ["stages", "grants"]
+    chosen = args.part or list(PARTS)
     undo = [f"USE ROLE {quoted(first)}", f"DROP DATABASE IF EXISTS {db}"]
     if "grants" in chosen:
         undo += [f"DROP ROLE IF EXISTS {db}_{r}" for r in "ABC"]
@@ -336,6 +381,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp, path.open("x", encoding="utf-8") as out:
         parts: dict[str, Callable[[Recorder], None]] = {
             "stages": lambda rec: stages(rec, Path(tmp).resolve()),
+            "binds": binds,
             "grants": lambda rec: grants(rec, db, quoted(first)),
         }
         complete = lost = False
