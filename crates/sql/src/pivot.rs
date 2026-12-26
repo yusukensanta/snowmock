@@ -12,10 +12,10 @@ use std::ops::ControlFlow;
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
-    CaseWhen, CastKind, DataType, DuplicateTreatment, ExactNumberInfo, Expr, Function, FunctionArg,
-    FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, ObjectName, PivotValueSource, Query,
-    SelectItem, SetExpr, TableAlias, TableFactor, TableWithJoins, UnaryOperator, Value, Visit,
-    Visitor,
+    CaseWhen, CastKind, DataType, DuplicateTreatment, ExactNumberInfo, Expr, ExprWithAlias,
+    Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, ObjectName,
+    PivotValueSource, Query, SelectItem, SetExpr, TableAlias, TableFactor, TableWithJoins,
+    UnaryOperator, Value, Visit, Visitor,
 };
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;
@@ -103,8 +103,9 @@ pub(crate) fn rewrite(factor: &mut TableFactor, columns: &[String]) -> SfResult<
     else {
         return Err(SfError::internal("no PIVOT"));
     };
+    // The service puts the values in the place of `ANY` and of a subquery.
     let PivotValueSource::List(list) = value_source else {
-        return Err(SfError::not_supported("PIVOT over ANY or a subquery"));
+        return Err(SfError::not_supported("PIVOT over ANY or a subquery here"));
     };
     let [aggregate] = aggregate_functions.as_slice() else {
         return Err(SfError::not_supported("PIVOT with several aggregates"));
@@ -118,28 +119,20 @@ pub(crate) fn rewrite(factor: &mut TableFactor, columns: &[String]) -> SfResult<
     };
     let default = default_on_null.as_ref().map(constant_default).transpose()?;
 
+    let empty = list.is_empty();
     let mut group = columns.to_vec();
     group.retain(|column| *column != key_column && *column != aggregate.column);
-    let mut output = group_names(&group)?;
-    let mut values = Vec::new();
-    // A value can be named like a grouped column, but not like another value.
-    let mut names = BTreeSet::new();
-    for item in list.iter() {
-        let value = read_value(&item.expr, item.alias.as_ref(), aggregate.alias.as_ref())?;
-        if !names.insert(value.name.clone()) {
-            return Err(SfError::new(
-                "001085",
-                "42601",
-                format!(
-                    "SQL compilation error:\nThe column '{}' was specified multiple times for \
-                     'from'",
-                    value.name
-                ),
-            ));
-        }
-        values.push(value);
+    // Only `ANY` and a subquery can give no values.
+    if empty && group.is_empty() {
+        return Err(SfError::new(
+            "001146",
+            "42601",
+            "SQL compilation error: Invalid pivot subquery returns empty results with no GROUP BY \
+             columns specified.",
+        ));
     }
-
+    let mut output = group_names(&group)?;
+    let values = read_values(list, aggregate.alias.as_ref())?;
     output.extend(values.iter().map(|value| value.name.clone()));
     let mut alias = alias.clone().or_else(|| source_alias(table));
     if let Some(alias) = &mut alias {
@@ -212,6 +205,29 @@ fn group_names(group: &[String]) -> SfResult<Vec<String>> {
             })
         })
         .collect()
+}
+
+/// The values of the list, each with the name of its column.
+fn read_values(list: &[ExprWithAlias], suffix: Option<&Ident>) -> SfResult<Vec<PivotValue>> {
+    let mut values = Vec::new();
+    // A value can be named like a grouped column, but not like another value.
+    let mut names = BTreeSet::new();
+    for item in list {
+        let value = read_value(&item.expr, item.alias.as_ref(), suffix)?;
+        if !names.insert(value.name.clone()) {
+            return Err(SfError::new(
+                "001085",
+                "42601",
+                format!(
+                    "SQL compilation error:\nThe column '{}' was specified multiple times for \
+                     'from'",
+                    value.name
+                ),
+            ));
+        }
+        values.push(value);
+    }
+    Ok(values)
 }
 
 /// Gives the repeats of a name other names for the engine, which [`column_name`]
@@ -433,6 +449,9 @@ fn read_value(expr: &Expr, alias: Option<&Ident>, suffix: Option<&Ident>) -> SfR
             "a value of a PIVOT that isn't a constant",
         ));
     }
+    // A value that was read from the data comes with how it is written.
+    let written_already = alias.filter(|alias| alias.quote_style == Some(crate::dynamic::WRITTEN));
+    let alias = alias.filter(|_| written_already.is_none());
     let name = if let Some(alias) = alias {
         let mut alias = alias.clone();
         canon_ident(&mut alias);
@@ -442,7 +461,8 @@ fn read_value(expr: &Expr, alias: Option<&Ident>, suffix: Option<&Ident>) -> SfR
         }
         name
     } else {
-        let Some(mut name) = written(expr) else {
+        let written = written_already.map(|alias| alias.value.clone());
+        let Some(mut name) = written.or_else(|| self::written(expr)) else {
             return Err(SfError::not_supported(
                 "a PIVOT value without an alias that isn't a string, a number, TRUE, FALSE or NULL",
             ));
@@ -469,10 +489,9 @@ fn read_value(expr: &Expr, alias: Option<&Ident>, suffix: Option<&Ident>) -> SfR
 fn written(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Value(value) => match &value.value {
-            // Snowflake's writing of a backslash isn't known.
             Value::SingleQuotedString(s)
             | Value::DollarQuotedString(sqlparser::ast::DollarQuotedString { value: s, .. }) => {
-                (!s.contains('\\')).then(|| format!("'{}'", s.replace('\'', "''")))
+                Some(string_name(s))
             }
             Value::Number(digits, _) => number(digits),
             Value::Boolean(b) => Some(if *b { "TRUE" } else { "FALSE" }.to_string()),
@@ -502,8 +521,13 @@ fn written(expr: &Expr) -> Option<String> {
     }
 }
 
+/// A string as Snowflake writes it.
+pub(crate) fn string_name(text: &str) -> String {
+    format!("'{}'", text.replace('\\', "\\\\").replace('\'', "''"))
+}
+
 /// A number as Snowflake writes it: `1.50` is `1.5`, `1e2` is `100`.
-fn number(digits: &str) -> Option<String> {
+pub(crate) fn number(digits: &str) -> Option<String> {
     let (mantissa, exponent) = match digits.split_once(['e', 'E']) {
         Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().ok()?),
         None => (digits, 0),

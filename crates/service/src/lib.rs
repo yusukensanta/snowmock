@@ -22,6 +22,9 @@ mod data_exec;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod detect_tests;
+mod explain;
+#[cfg(test)]
+mod explain_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod format_tests;
@@ -30,6 +33,9 @@ mod function_calls;
 #[allow(clippy::unwrap_used)]
 mod function_tests;
 mod gate;
+mod get_ddl;
+#[cfg(test)]
+mod get_ddl_tests;
 mod grant_exec;
 mod info_schema;
 #[cfg(test)]
@@ -334,9 +340,10 @@ impl StatementKind {
     /// The kind of a compiled statement.
     pub(crate) fn of(compiled: &Compiled) -> Self {
         match compiled {
-            Compiled::ConstSelect(_) | Compiled::Query(_) | Compiled::InferSchema(_) => {
-                Self::Select
-            }
+            Compiled::ConstSelect(_)
+            | Compiled::Query(_)
+            | Compiled::InferSchema(_)
+            | Compiled::Explain { .. } => Self::Select,
             Compiled::Insert { .. } | Compiled::InsertOverwrite { .. } => Self::Insert,
             Compiled::MultiInsert(_) => Self::MultiInsert,
             Compiled::Merge(merge) => match merge.statement {
@@ -951,6 +958,61 @@ impl Service {
         Ok((out.columns, out.rows, None))
     }
 
+    /// Puts the text of each `GET_DDL` in its place, when executing.
+    fn get_ddls(
+        &self,
+        session: &mut Session,
+        items: &mut [ConstItem],
+        binds: &BTreeMap<usize, Bind>,
+        mode: Mode,
+    ) -> SfResult<()> {
+        if !items
+            .iter()
+            .any(|i| matches!(i.expr, ConstExpr::GetDdl { .. }))
+        {
+            return Ok(());
+        }
+        let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary);
+        let mut exec = catalog_exec::CatalogExec {
+            store: &store,
+            temporary: &session.temporary.tables,
+            engine: &self.engine,
+            binds,
+            context: &mut session.context,
+            facts: context::facts!(session),
+            session_parameters: &session.parameters,
+            texts: snowmock_exec::Texts::Session,
+            variables: &session.variables,
+            history: history(&self.results, &session.queries, &session.user),
+            now: self.clock.now(),
+            large: &self.large,
+            turn: Cell::new(None),
+            held: RefCell::default(),
+            staging: None,
+            copy_grants: false,
+            table_options: snowmock_sql::TableOptions::default(),
+        };
+        for item in items {
+            if let ConstExpr::GetDdl {
+                object_type,
+                name,
+                full,
+            } = &item.expr
+            {
+                let text = match (name, mode) {
+                    (Some(name), Mode::Execute) => Some(exec.get_ddl(object_type, name, *full)?),
+                    _ => None,
+                };
+                // As recorded, nullable only with the third argument.
+                item.expr = ConstExpr::Computed {
+                    value: Value::opt_text(text),
+                    nullable: *full,
+                };
+            }
+        }
+        Ok(())
+    }
+
     /// Runs a statement, a large one in its `turn`, which ends with the statement, or when
     /// the engine has evaluated its plan for a while.
     fn statement(
@@ -985,7 +1047,8 @@ impl Service {
         let changes_rows = mode == Mode::Execute && changes_rows(kind, &compiled);
         let now = self.clock.now();
         let (columns, rows, scan) = match compiled {
-            Compiled::ConstSelect(items) => {
+            Compiled::ConstSelect(mut items) => {
+                self.get_ddls(s, &mut items, binds, mode).map_err(with_id)?;
                 const_select((s, self.catalog.as_ref()), items, binds, mode).map_err(with_id)?
             }
             Compiled::SetVariables(assignments) => {
@@ -1028,10 +1091,15 @@ impl Service {
                     table_options,
                 };
                 let around = (session.user.as_str(), &self.stages, &session.txn);
-                let ran = if matches!(other, Compiled::Unload(_)) {
-                    unload::run(&mut exec, other, around, mode, &query_id)
-                } else {
-                    grant_exec::run(&mut exec, other, around, mode, &session.account)
+                let ran = match other {
+                    // Nothing runs, so no transaction begins or ends.
+                    Compiled::Explain { format, statement } => exec
+                        .explain(format, *statement, mode == Mode::Describe)
+                        .map(|out| (out, None)),
+                    other @ Compiled::Unload(_) => {
+                        unload::run(&mut exec, other, around, mode, &query_id)
+                    }
+                    other => grant_exec::run(&mut exec, other, around, mode, &session.account),
                 };
                 if changes_rows {
                     record_own_transaction(&session.txn, ran.as_ref().err(), now);
@@ -1144,6 +1212,11 @@ fn const_item(
             let value = context::of_session(s, catalog, f)?;
             let length = 134_217_728;
             let nullable = f != ContextFunction::Schemas;
+            return Ok((value, SfType::Varchar { length }, nullable));
+        }
+        ConstExpr::GetDdl { .. } => return Err(SfError::not_supported("GET_DDL here")),
+        ConstExpr::Computed { value, nullable } => {
+            let length = 134_217_728;
             return Ok((value, SfType::Varchar { length }, nullable));
         }
         ConstExpr::Literal(Value::Null) => (Value::Null, Some(SfType::Varchar { length: 0 })),

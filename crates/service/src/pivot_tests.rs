@@ -571,3 +571,166 @@ fn unpivot_fails_as_on_snowflake() {
         .collect();
     errors(&s, &cases);
 }
+
+#[test]
+fn pivot_reads_its_values_from_the_data() {
+    let s = session(&SALES);
+    let from = "(select month, amount from s)";
+    let pivot =
+        |values: &str| format!("select * from {from} pivot (sum(amount) for month in ({values}))");
+    check(
+        &s,
+        &pivot("any"),
+        "'FEB'|'JAN'|'MAR'|NULL",
+        &["20.00 16.50 - 7.00"],
+    );
+    check(
+        &s,
+        &pivot("any order by month desc nulls first"),
+        "NULL|'MAR'|'JAN'|'FEB'",
+        &["7.00 - 16.50 20.00"],
+    );
+    check(
+        &s,
+        &pivot("select distinct month from s where month <> 'MAR' order by month desc"),
+        "'JAN'|'FEB'",
+        &["16.50 20.00"],
+    );
+    check(
+        &s,
+        &pivot("select month from s"),
+        "'FEB'|'JAN'|'MAR'|NULL",
+        &["20.00 16.50 - 7.00"],
+    );
+    check(
+        &s,
+        &format!(
+            "with c as {from}, d as (select 'JAN' m) \
+                  select * from c pivot (sum(amount) as t for month in (select m from d))"
+        ),
+        "'JAN_T'",
+        &["16.50"],
+    );
+    check(
+        &s,
+        "select * from (select emp, month, amount from s where false) \
+         pivot (sum(amount) for month in (any))",
+        "EMP",
+        &[],
+    );
+    // Numbers, booleans, dates and strings with quotes are written as literals are.
+    check(
+        &s,
+        "select * from (select column1 k, column2 a from values (-1.50, 1), (0, 2), (100, 3)) \
+         pivot (sum(a) for k in (any))",
+        "-1.5|0|100",
+        &["1 2 3"],
+    );
+    check(
+        &s,
+        "select * from (select column1 k, column2 a from values (true, 1), (false, 2)) \
+         pivot (sum(a) for k in (any))",
+        "FALSE|TRUE",
+        &["2 1"],
+    );
+    check(
+        &s,
+        "select * from (select column1::date k, column2 a from values ('2024-02-01', 1), \
+         ('2024-01-01', 2)) pivot (sum(a) for k in (any order by k))",
+        "'2024-01-01'|'2024-02-01'",
+        &["2 1"],
+    );
+    check(
+        &s,
+        "select * from (select column1 k, column2 a from values ('a''b', 1), ('c\\\\d', 2), ('', 3)) \
+         pivot (sum(a) for k in (any order by k))",
+        "''|'a''b'|'c\\\\d'",
+        &["3 1 2"],
+    );
+    // The values are those of each run.
+    s.0.execute(&s.1, &format!("create view pv as {}", pivot("any")))
+        .unwrap();
+    s.0.execute(&s.1, "insert into s values (4, 'd', 'APR', 9, 1)")
+        .unwrap();
+    assert_eq!(
+        table(&s, "select * from pv").0,
+        "'APR'|'FEB'|'JAN'|'MAR'|NULL"
+    );
+}
+
+#[test]
+fn pivot_over_data_fails_as_on_snowflake() {
+    let s = session(&SALES);
+    let sql = |values: &str| {
+        format!(
+            "select * from (select month, amount from s) pivot (sum(amount) for month in ({values}))"
+        )
+    };
+    let cases = [
+        (
+            sql("select month from s order by month"),
+            "001150",
+            "42601",
+            "'SELECT \"MONTH\" FROM s ORDER BY \"MONTH\"'",
+        ),
+        (
+            sql("select 'a', 1"),
+            "001145",
+            "42601",
+            "but selected 2 instead.",
+        ),
+        (
+            sql("any order by 1"),
+            "001149",
+            "42601",
+            "must be column name in 'order by 1'",
+        ),
+        (
+            "select * from (select month, amount from s where false) \
+             pivot (sum(amount) for month in (any))"
+                .to_string(),
+            "001146",
+            "42601",
+            "with no GROUP BY columns specified.",
+        ),
+    ];
+    let mut cases: Vec<_> = cases
+        .iter()
+        .map(|(sql, code, state, end)| (sql.as_str(), *code, *state, *end))
+        .collect();
+    cases[0].3 = "'";
+    errors(&s, &cases);
+    for values in [
+        "select parse_json('1')",
+        "select 1.5::float",
+        "select current_timestamp",
+    ] {
+        let pivot = sql(values);
+        errors(
+            &s,
+            &[(
+                &pivot,
+                "SNOWMOCK-0001",
+                "0A000",
+                "is not supported by snowmock yet",
+            )],
+        );
+    }
+}
+
+/// A function written in SQL in the source, and over a column that a value made.
+#[test]
+fn functions_beside_any() {
+    let s = session(&[
+        "create table f (id int, region varchar, amt int)",
+        "insert into f values (1, 'east', 10), (2, 'west', 20), (1, 'west', 5)",
+        "create function dbl(x int) returns int as 'x * 2'",
+    ]);
+    check(
+        &s,
+        "select id, dbl(\"'west'\") d from (select dbl(id) id, region, amt from f) \
+         pivot (sum(amt) for region in (any)) order by id",
+        "ID|D",
+        &["2 10", "4 40"],
+    );
+}

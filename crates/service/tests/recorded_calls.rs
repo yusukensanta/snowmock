@@ -211,6 +211,12 @@ fn measures() {
     replay("measures", include_str!("recorded_calls/measures.txt"));
 }
 
+/// `PARSE_URL`.
+#[test]
+fn urls() {
+    replay("urls", include_str!("recorded_calls/urls.txt"));
+}
+
 /// `DIV0`, `DIV0NULL`, `ZEROIFNULL`, `NULLIFZERO`, `SQUARE` and `MOD`.
 #[test]
 fn zero() {

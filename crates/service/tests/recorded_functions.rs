@@ -1,5 +1,5 @@
 //! Functions written in SQL as Snowflake ran them: each statement of
-//! `tests/recorded_functions/scalar.txt` runs again here, in order, and its rows and
+//! `tests/recorded_functions/*.txt` runs again here, in order, and its rows and
 //! types, or its error, have to be the recorded ones.
 //!
 //! A statement is on one line and its answer on the next: `=> ok` for DDL,
@@ -133,4 +133,9 @@ fn replay(name: &str, script: &str) {
 #[test]
 fn scalar_functions() {
     replay("scalar", include_str!("recorded_functions/scalar.txt"));
+}
+
+#[test]
+fn table_functions() {
+    replay("table", include_str!("recorded_functions/table.txt"));
 }

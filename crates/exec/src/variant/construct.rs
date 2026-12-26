@@ -472,6 +472,19 @@ struct ArrayAgg {
     signature: Signature,
     /// Counts equal values once, whatever the call says.
     distinct: bool,
+    /// Whether it is NULL for an outer row without a match, as in a correlated scalar
+    /// subquery.
+    alone: bool,
+}
+
+/// `function`, if it is an `ARRAY_AGG`, as a correlated scalar subquery has it.
+pub(super) fn array_agg_alone(function: &AggregateUDF) -> Option<AggregateUDF> {
+    let array_agg = function.inner().downcast_ref::<ArrayAgg>()?;
+    Some(AggregateUDF::from(ArrayAgg {
+        signature: array_agg.signature.clone(),
+        distinct: array_agg.distinct,
+        alone: true,
+    }))
 }
 
 /// The aggregate to register in every engine session.
@@ -479,6 +492,7 @@ pub(super) fn array_agg() -> AggregateUDF {
     AggregateUDF::from(ArrayAgg {
         signature: Signature::any(1, Volatility::Immutable),
         distinct: false,
+        alone: false,
     })
 }
 
@@ -487,6 +501,7 @@ pub(crate) fn array_agg_distinct() -> AggregateUDF {
     AggregateUDF::from(ArrayAgg {
         signature: Signature::any(1, Volatility::Immutable),
         distinct: true,
+        alone: false,
     })
 }
 
@@ -531,6 +546,20 @@ impl AggregateUDFImpl for ArrayAgg {
             keys,
             distinct: args.is_distinct || self.distinct,
         }))
+    }
+
+    /// The value over no rows, which an outer row without a match has beside a
+    /// `LATERAL`.
+    fn default_value(&self, data_type: &DataType) -> Result<ScalarValue> {
+        if self.alone {
+            return ScalarValue::try_from(data_type);
+        }
+        Collected {
+            items: Vec::new(),
+            keys: None,
+            distinct: false,
+        }
+        .evaluate()
     }
 
     fn state_fields(&self, _args: StateFieldsArgs) -> Result<Vec<FieldRef>> {

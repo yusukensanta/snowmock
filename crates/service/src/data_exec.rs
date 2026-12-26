@@ -39,6 +39,7 @@ use crate::{Bind, Column};
 
 mod insert_multi;
 mod merge;
+pub(crate) use merge::actions;
 #[cfg(test)]
 pub(crate) mod replaced_tests;
 
@@ -72,6 +73,22 @@ fn literal(value: Value) -> SfResult<BindLiteral> {
         }
         other => return Err(SfError::not_supported(format!("bind value {other:?}"))),
     })
+}
+
+/// The order of the values of a `PIVOT` over a subquery without `ORDER BY`:
+/// ascending, NULL last.
+fn pivot_order(a: &Value, b: &Value) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (Value::Null, Value::Null) => Ordering::Equal,
+        (Value::Null, _) => Ordering::Greater,
+        (_, Value::Null) => Ordering::Less,
+        (Value::Number { unscaled: a, .. }, Value::Number { unscaled: b, .. }) => a.cmp(b),
+        (Value::Text(a), Value::Text(b)) => a.cmp(b),
+        (Value::Date(a), Value::Date(b)) => a.cmp(b),
+        (Value::Boolean(a), Value::Boolean(b)) => a.cmp(b),
+        _ => Ordering::Equal,
+    }
 }
 
 /// The literal for one bind (scalar binds) or one row of it (array binds).
@@ -352,6 +369,20 @@ impl CatalogExec<'_> {
         }
         let staged = self.with_staged(query, depth, &mut names, &mut inputs)?;
         let query = staged.as_ref().and_then(Expanded::query).unwrap_or(query);
+        let pivoted = self.with_pivot_values(query, &names, &inputs, depth)?;
+        let query = pivoted.as_ref().unwrap_or(query);
+        let sql = self.engine_sql(query, &names, &inputs, depth)?;
+        Ok((sql, inputs))
+    }
+
+    /// The engine's SQL of `query`, whose tables `names` resolves to `inputs`.
+    fn engine_sql(
+        &self,
+        query: &SqlQuery,
+        names: &[(ObjName, [String; 3])],
+        inputs: &[TableInput],
+        depth: usize,
+    ) -> SfResult<String> {
         let resolve = |name: &ObjName| {
             names
                 .iter()
@@ -378,7 +409,66 @@ impl CatalogExec<'_> {
                 query.render_checked(&resolve, &columns)
             })??
         };
-        Ok((sql, inputs))
+        Ok(sql)
+    }
+
+    /// `query` with the values of its `PIVOT`s over `ANY` and over a subquery,
+    /// read from the data now: from the tables that the statement itself reads,
+    /// in the versions that it reads.
+    #[inline(never)]
+    fn with_pivot_values(
+        &self,
+        query: &SqlQuery,
+        names: &[(ObjName, [String; 3])],
+        inputs: &[TableInput],
+        depth: usize,
+    ) -> SfResult<Option<SqlQuery>> {
+        let mut filled: Option<SqlQuery> = None;
+        loop {
+            let current = filled.as_ref().unwrap_or(query);
+            let Some(values) = on_stack(depth, || current.pivot_values())?? else {
+                return Ok(filled);
+            };
+            if values.probes {
+                // The types of a function's arguments are asked for, which the
+                // values don't change. What reads their columns is asked again.
+                filled = Some(on_stack(depth, || {
+                    current.with_pivot_values(&[Value::Null])
+                })??);
+                continue;
+            }
+            let sql = self.engine_sql(&values.query, names, inputs, depth)?;
+            let planning = self.planning(stack_for(&sql, inputs));
+            let time = self.statement_time();
+            let result = self
+                .engine
+                .query_as(&sql, inputs.to_vec(), time, planning)?;
+            if result.columns.len() != 1 {
+                return Err(snowmock_sql::pivot_columns_error(result.columns.len()));
+            }
+            // A semi-structured value is a string here, which wouldn't be named so.
+            let plain = |column: &ResultColumn| {
+                !matches!(
+                    column.ty,
+                    SfType::Variant | SfType::Object | SfType::Array | SfType::Binary { .. }
+                )
+            };
+            if !result.columns.iter().all(plain) {
+                return Err(SfError::not_supported(
+                    "PIVOT over ANY or a subquery of semi-structured or binary values",
+                ));
+            }
+            let mut found: Vec<Value> = result
+                .rows
+                .into_iter()
+                .filter_map(|mut r| r.pop())
+                .collect();
+            if !values.ordered {
+                found.sort_by(pivot_order);
+                found.dedup();
+            }
+            filled = Some(on_stack(depth, || current.with_pivot_values(&found))??);
+        }
     }
 
     /// What the session answers to the context functions `query` calls.
@@ -503,7 +593,7 @@ impl CatalogExec<'_> {
     /// Fills in placeholders for a describe request: the binds that were
     /// sent (an array's first element), NULL for the rest. Only the result's
     /// shape is wanted, and drivers describe before they have values.
-    fn described(&self, query: &SqlQuery) -> SfResult<SqlQuery> {
+    pub(crate) fn described(&self, query: &SqlQuery) -> SfResult<SqlQuery> {
         let query = &self.with_variables(query)?;
         let bound = query.bind(&|pos, _| match self.binds.get(&pos) {
             Some(bind) => bind_literal(bind, bind.array.as_ref().map(|_| 0)),
@@ -715,6 +805,29 @@ impl CatalogExec<'_> {
 
     /// [`Self::describe_query`] for a statement that changes `target`, which is
     /// loaded already.
+    /// The columns of a query and the tables it reads, from planning alone.
+    pub(crate) fn described_with_tables(
+        &self,
+        query: &SqlQuery,
+    ) -> SfResult<(Vec<snowmock_exec::ResultColumn>, Vec<TableInput>)> {
+        let query = self.described(query)?;
+        let (sql, tables) = self.prepare(&query, "SELECT", None)?;
+        let planning = self.planning(stack_for(&sql, &tables));
+        let time = self.statement_time();
+        let columns = self
+            .engine
+            .describe_as(&sql, tables.clone(), time, planning)?;
+        Ok((columns, tables))
+    }
+
+    /// Has the engine plan `sql` without running it.
+    pub(crate) fn planned(&self, sql: &str, tables: Vec<TableInput>) -> SfResult<()> {
+        let planning = self.planning(stack_for(sql, &tables));
+        let time = self.statement_time();
+        self.engine.describe_as(sql, tables, time, planning)?;
+        Ok(())
+    }
+
     fn describe_with(&self, query: &SqlQuery, target: Option<&TableInput>) -> SfResult<Output> {
         let query = self.described(query)?;
         let (sql, tables) = self.prepare(&query, "SELECT", target)?;
@@ -1420,7 +1533,7 @@ fn rows_inserted_column() -> Column {
 /// # Errors
 /// `000904` for a column the table does not have, `002025` for one that is
 /// named twice.
-fn column_positions(target: &Table, columns: &[String]) -> SfResult<Vec<usize>> {
+pub(crate) fn column_positions(target: &Table, columns: &[String]) -> SfResult<Vec<usize>> {
     if columns.is_empty() {
         return Ok((0..target.columns.len()).collect());
     }

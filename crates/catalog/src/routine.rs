@@ -14,6 +14,8 @@ pub const TYPES: &str = "snowmock.types";
 pub const PARAMETERS: &str = "snowmock.parameters";
 /// The return type as `SfType` prints it, or `TABLE (A NUMBER)`.
 pub const RETURNS: &str = "snowmock.returns";
+/// The columns of a table function, in the form of [`PARAMETERS`].
+pub const COLUMNS: &str = "snowmock.columns_returned";
 /// The language; without it SQL.
 pub const LANGUAGE: &str = "snowmock.language";
 /// The body, without its quotes.

@@ -15,15 +15,15 @@ use std::ops::ControlFlow;
 
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
-    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Join, LockType, Query, Select,
-    TableFactor, TableVersion, Visit, Visitor,
+    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Join, LockType, Query, Select, SetExpr,
+    SetOperator, SetQuantifier, TableFactor, TableVersion, Visit, Visitor,
 };
 
 /// Fails if `tree`, a statement or a query, holds a clause at any depth that the engine
 /// would drop.
 ///
 /// # Errors
-/// - `000002` / `0A000` for `FOR UPDATE`, as on Snowflake.
+/// - `000002` / `0A000` for `FOR UPDATE`, `EXCEPT ALL` and `INTERSECT ALL`, as on Snowflake.
 /// - `SNOWMOCK-0001` / `0A000` for every other such clause.
 pub(crate) fn check(tree: &impl Visit) -> SfResult<()> {
     match tree.visit(&mut Ignored) {
@@ -36,6 +36,38 @@ struct Ignored;
 
 fn refuse(clause: &str) -> ControlFlow<SfError> {
     ControlFlow::Break(SfError::not_supported(clause))
+}
+
+/// Refuses `ALL` after anything but `UNION`, as Snowflake does: the engine
+/// doesn't count the duplicates there, and gave wrong rows.
+fn set_all(body: &SetExpr) -> ControlFlow<SfError> {
+    let SetExpr::SetOperation {
+        op,
+        set_quantifier,
+        left,
+        right,
+    } = body
+    else {
+        return ControlFlow::Continue(());
+    };
+    set_all(left)?;
+    set_all(right)?;
+    let shown = match op {
+        SetOperator::Union => return ControlFlow::Continue(()),
+        SetOperator::Except | SetOperator::Minus => "MINUS ALL",
+        SetOperator::Intersect => "INTERSECT ALL",
+    };
+    if !matches!(
+        set_quantifier,
+        SetQuantifier::All | SetQuantifier::AllByName
+    ) {
+        return ControlFlow::Continue(());
+    }
+    ControlFlow::Break(SfError::new(
+        "000002",
+        "0A000",
+        format!("Unsupported feature '{shown}'."),
+    ))
 }
 
 /// Refuses a `GLOBAL` before one of `joins`, which the engine doesn't read.
@@ -59,7 +91,7 @@ impl Visitor for Ignored {
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<SfError> {
         let Query {
             with: _,
-            body: _,
+            body,
             order_by: _,
             limit_clause: _,
             // The engine refuses it.
@@ -70,6 +102,7 @@ impl Visitor for Ignored {
             format_clause,
             pipe_operators: _,
         } = query;
+        set_all(body)?;
         if let Some(lock) = locks.first() {
             return match lock.lock_type {
                 LockType::Update => ControlFlow::Break(SfError::new(

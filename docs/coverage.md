@@ -562,7 +562,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`EXECUTE TASK`](https://docs.snowflake.com/en/sql-reference/sql/execute-task) | Not supported |
 | [`EXECUTE TASK GRAPH`](https://docs.snowflake.com/en/sql-reference/sql/execute-task-graph) | Not supported |
 | [`EXPERIMENT (CREATE / EXECUTE / SHOW / DROP)`](https://docs.snowflake.com/en/sql-reference/sql/experiment) | Not supported |
-| [`EXPLAIN`](https://docs.snowflake.com/en/sql-reference/sql/explain) | Not supported |
+| [`EXPLAIN`](https://docs.snowflake.com/en/sql-reference/sql/explain) | Emulated |
 | [`GET`](https://docs.snowflake.com/en/sql-reference/sql/get) | Emulated |
 | [`GRANT <privilege> ... TO SHARE`](https://docs.snowflake.com/en/sql-reference/sql/grant-privilege-share) | Not supported |
 | [`GRANT <privileges> ... TO APPLICATION`](https://docs.snowflake.com/en/sql-reference/sql/grant-privilege-application) | Not supported |
@@ -1178,7 +1178,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`GET_CONDITION_QUERY_UUID`](https://docs.snowflake.com/en/sql-reference/functions/get_condition_query_uuid) | Not supported |
 | [`GET_CONFIGURATION_VALUE (SYS_CONTEXT function)`](https://docs.snowflake.com/en/sql-reference/functions/get_configuration_value) | Not supported |
 | [`GET_CONTACTS`](https://docs.snowflake.com/en/sql-reference/functions/get_contacts) | Not supported |
-| [`GET_DDL`](https://docs.snowflake.com/en/sql-reference/functions/get_ddl) | Not supported |
+| [`GET_DDL`](https://docs.snowflake.com/en/sql-reference/functions/get_ddl) | Emulated |
 | [`GET_IGNORE_CASE`](https://docs.snowflake.com/en/sql-reference/functions/get_ignore_case) | Emulated |
 | [`GET_JOB_HISTORY`](https://docs.snowflake.com/en/sql-reference/functions/get_job_history) | Not supported |
 | [`GET_LINEAGE (SNOWFLAKE.CORE)`](https://docs.snowflake.com/en/sql-reference/functions/get_lineage-snowflake-core) | Not supported |
@@ -1551,7 +1551,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`PARSE_DOCUMENT (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/parse_document-snowflake-cortex) | Not supported |
 | [`PARSE_IP`](https://docs.snowflake.com/en/sql-reference/functions/parse_ip) | Not supported |
 | [`PARSE_JSON`](https://docs.snowflake.com/en/sql-reference/functions/parse_json) | Emulated |
-| [`PARSE_URL`](https://docs.snowflake.com/en/sql-reference/functions/parse_url) | Not supported |
+| [`PARSE_URL`](https://docs.snowflake.com/en/sql-reference/functions/parse_url) | Emulated |
 | [`PARSE_XML`](https://docs.snowflake.com/en/sql-reference/functions/parse_xml) | Not supported |
 | [`PERCENTILE_CONT`](https://docs.snowflake.com/en/sql-reference/functions/percentile_cont) | Emulated |
 | [`PERCENTILE_DISC`](https://docs.snowflake.com/en/sql-reference/functions/percentile_disc) | Emulated |

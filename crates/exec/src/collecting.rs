@@ -168,7 +168,8 @@ pub(crate) fn prepare(plan: LogicalPlan) -> Result<LogicalPlan> {
     .map(|t| t.data)
 }
 
-/// A correlated scalar subquery with its `LISTAGG`s and `ARRAY_UNION_AGG`s nullable.
+/// A correlated scalar subquery with its `LISTAGG`s and the aggregates that make
+/// arrays and objects nullable.
 /// An outer row without a match has NULL there, which the engine would take to be
 /// impossible. Beside a `LATERAL` it has the value over no rows.
 fn outer_row_alone(expr: Expr) -> Result<Transformed<Expr>> {
@@ -183,11 +184,15 @@ fn outer_row_alone(expr: Expr) -> Result<Transformed<Expr>> {
         let node = map_named(node, |expr| {
             expr.transform_up(|mut expr| {
                 if let Expr::AggregateFunction(f) = &mut expr {
-                    f.func = Arc::new(match f.func.name() {
-                        LISTAGG => function(Which::Listagg, true),
-                        variant::ARRAY_UNION_AGG => variant::array_union_agg(true),
-                        _ => return Ok(Transformed::no(expr)),
-                    });
+                    let alone = if f.func.name() == LISTAGG {
+                        Some(function(Which::Listagg, true))
+                    } else {
+                        variant::alone(&f.func)
+                    };
+                    let Some(alone) = alone else {
+                        return Ok(Transformed::no(expr));
+                    };
+                    f.func = Arc::new(alone);
                     return Ok(Transformed::yes(expr));
                 }
                 Ok(Transformed::no(expr))

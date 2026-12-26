@@ -205,6 +205,9 @@ fn const_expr(expr: &Expr, positions: &mut Positions) -> SfResult<Option<ConstEx
             if name.value.eq_ignore_ascii_case("GETVARIABLE") {
                 return Ok(get_variable(&f.args));
             }
+            if name.value.eq_ignore_ascii_case("GET_DDL") {
+                return Ok(get_ddl(&f.args));
+            }
             if name.value.eq_ignore_ascii_case("IS_ROLE_IN_SESSION") {
                 return Ok(string_argument(&f.args).map(ConstExpr::RoleInSession));
             }
@@ -235,6 +238,39 @@ pub(crate) fn variable_name(placeholder: &str) -> Option<String> {
 /// `GETVARIABLE('name')`; `None` for any other argument.
 fn get_variable(args: &FunctionArguments) -> Option<ConstExpr> {
     string_argument(args).map(ConstExpr::GetVariable)
+}
+
+/// `GET_DDL` of literals; `None` for any other arguments.
+fn get_ddl(args: &FunctionArguments) -> Option<ConstExpr> {
+    let FunctionArguments::List(list) = args else {
+        return None;
+    };
+    let literals = list
+        .args
+        .iter()
+        .map(|arg| match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v))) => Some(&v.value),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let (object_type, name, full) = match literals.as_slice() {
+        [ty, name] => (ty, name, false),
+        [ty, name, AstValue::Boolean(full)] => (ty, name, *full),
+        _ => return None,
+    };
+    let AstValue::SingleQuotedString(object_type) = object_type else {
+        return None;
+    };
+    let name = match name {
+        AstValue::SingleQuotedString(name) => Some(name.clone()),
+        AstValue::Null => None,
+        _ => return None,
+    };
+    Some(ConstExpr::GetDdl {
+        object_type: object_type.clone(),
+        name,
+        full,
+    })
 }
 
 /// The argument of a call that has one, a string literal.

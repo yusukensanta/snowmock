@@ -55,7 +55,7 @@ use super::functions::{
 };
 use super::implicit::{self, As, comparison, read_variant, sides, with_binary};
 use super::object_agg::OBJECT_AGG;
-use super::{array_union, arrays, as_number, counting, extreme, gives_lists, path};
+use super::{array_union, arrays, as_number, counting, extreme, gives_lists, path, url};
 use crate::ltz::{input_schema, map_named};
 use crate::timestamp_tz::is_timestamp_tz;
 use crate::{collecting, events, literal, mixed_bytes, sized};
@@ -82,6 +82,7 @@ fn ours(name: &str) -> bool {
         || construct::is_ours(name)
         || arrays::is_ours(name)
         || as_number::is_ours(name)
+        || name == url::NAME
         || gives_lists(name)
         || crate::regexp::gives_array(name)
         || matches!(name, compare::KEY | compare::COUNT_KEY)
@@ -1393,10 +1394,11 @@ fn rewrite_node(
 /// as Snowflake makes them, or the error for a use of one that snowmock can't
 /// answer yet. `zone` is the session's time zone.
 pub(crate) fn rewrite(plan: LogicalPlan, zone: &str) -> Result<LogicalPlan> {
+    // Also a subquery without such values can read the row beside it.
+    let plan = super::lateral::decorrelate(plan)?;
     if !mentions(&plan)? {
         return Ok(plan);
     }
-    let plan = super::lateral::decorrelate(plan)?;
     // Once a set operation has made a number column a `VARIANT`, the nodes above
     // it have to learn that, though nothing in them changes.
     let mut retyped = Retyped::new();

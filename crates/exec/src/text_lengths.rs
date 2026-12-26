@@ -34,7 +34,7 @@
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::Result;
 use datafusion::logical_expr::expr::Alias;
@@ -42,6 +42,7 @@ use datafusion::logical_expr::{
     Aggregate, Expr, ExprSchemable, LogicalPlan, Operator, Projection, ScalarUDF,
 };
 
+use crate::outer_refs;
 use crate::widths::{self, Rule, Width};
 
 /// The length of a result Snowflake gives no narrower bound.
@@ -56,8 +57,13 @@ pub(crate) fn with_lengths(plan: LogicalPlan) -> Result<LogicalPlan> {
     if plan.exists(|node| Ok(matches!(node, LogicalPlan::RecursiveQuery(_))))? {
         return Ok(plan);
     }
+    let mut recursive = false;
+    plan.apply_with_subqueries(|node| {
+        recursive |= matches!(node, LogicalPlan::RecursiveQuery(_));
+        Ok(TreeNodeRecursion::Continue)
+    })?;
     let tag = Arc::new(widths::tag_function());
-    plan.transform_up(|node| {
+    let rewrite = |node: LogicalPlan| {
         Ok(Transformed::yes(match node {
             LogicalPlan::Projection(p) => {
                 let schema = Arc::clone(p.input.schema());
@@ -81,8 +87,15 @@ pub(crate) fn with_lengths(plan: LogicalPlan) -> Result<LogicalPlan> {
             // to carry the lengths up.
             other => other.recompute_schema()?,
         }))
-    })
-    .map(|t| t.data)
+    };
+    // Also in the subqueries of expressions, as for literals (#333). Not when
+    // one of them recurses, whose step is to stay as it is.
+    let rewritten = if recursive {
+        plan.transform_up(rewrite)
+    } else {
+        outer_refs::transform_up(plan, rewrite)
+    };
+    rewritten.map(|t| t.data)
 }
 
 /// `expr` with each string function in it tagged, under the name it had.

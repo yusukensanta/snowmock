@@ -377,3 +377,162 @@ fn a_body_calls_context_functions() {
         ("select * from elsewhere.v", &["HOME|ELSEWHERE"]),
     ]);
 }
+
+/// Table functions, where the recordings have nothing.
+#[test]
+fn table_functions_stand_wherever_a_table_can() {
+    let s = Session::new(&[
+        "create function of(k int) returns table (x int, y int) as 'select a, b from u where a = k'",
+        "create function sum_of(a int, b int) returns table (x int) as 'select a * 10 + b'",
+        "create function late(k int) returns table (x int) as 'select b as y from u where y > k'",
+        "create function values_of(v array) returns table (x int) as 'select value::int from table(flatten(v))'",
+        "create function highest(k int) returns int as 'select max(y) from table(of(k))'",
+        "create function third(a int) returns table (z number(7,6)) as 'select a / 3'",
+        "create function same(a number(4,1)) returns number(4,1) as 'a'",
+    ]);
+    s.check(&[
+        (
+            "select t.a, f.x, f.y from t, table(of(t.a)) f order by 1, 3",
+            &["1|1|100", "2|2|200", "2|2|201"],
+        ),
+        (
+            "select a, f.y from t, table(of(a)) f where f.y > 100 order by 2",
+            &["2|200", "2|201"],
+        ),
+        (
+            "select t.a, x from t, table(sum_of(t.a, t.b)) order by 1",
+            &["1|20", "2|40", "3|60"],
+        ),
+        (
+            "select t.a, f.x, g.y from t, table(sum_of(0, t.a)) f, table(of(f.x)) g order by 1, 3",
+            &["1|1|100", "2|2|200", "2|2|201"],
+        ),
+        (
+            "select g.x from table(of(1)) f, table(of(f.x + 1)) g",
+            &["2", "2"],
+        ),
+        ("select * from table(late(200))", &["201"]),
+        (
+            "select * from table(values_of([3, 4])) order by 1",
+            &["3", "4"],
+        ),
+        ("select highest(1), highest(2)", &["100|201"]),
+        (
+            "select same(z)::varchar from table(third(1))",
+            &["0.333333"],
+        ),
+        (
+            "with q as (select 2 k) select y from q, table(of(q.k)) order by 1",
+            &["200", "201"],
+        ),
+        (
+            "select a from t where a in (select x from table(of(2)))",
+            &["2"],
+        ),
+        ("insert into t (a, b) select x, y from table(of(1))", &["1"]),
+        ("select count(*) from t", &["4"]),
+    ]);
+    // An aggregate has a row for each call, which the engine can't plan beside a table.
+    s.rows("create function many(k int) returns table (n int) as 'select count(*) from u where a <= k'");
+    s.check(&[("select * from table(many(1))", &["1"])]);
+    let error = s.fails("select t.a, n from t, table(many(t.a))");
+    assert_eq!(error.code, "SNOWMOCK-0001");
+}
+
+/// Neither when the call is planned nor when its types are asked for.
+#[test]
+fn a_column_as_an_argument_is_not_the_one_that_the_function_declares() {
+    let s = Session::new(&[
+        "create function swapped(p int, q int) returns table (b int, a int) as 'select p, q'",
+        "create function exact(p int, q int) returns table (p int, q int) as 'select a, b from u where a = p and b = q'",
+        "create table dt (day date, month int)",
+        "insert into dt values ('2024-01-31', 1)",
+        "create function later(d date, n int) returns table (month date) as 'select dateadd(month, n, d)'",
+        "create function counted(k int) returns table (n int) as 'select count(*) from u where a <= k'",
+        "create function kinds(n int) returns table (x int) as 'select z from (select distinct a as z from u where b > n)'",
+        "create function within(k int) returns table (x int) as 'select a from u where a in (select a from t where b > k)'",
+    ]);
+    s.check(&[
+        (
+            "select t.a, t.b, f.b, f.a from t, table(swapped(a, b)) f order by 1",
+            &["1|10|1|10", "2|20|2|20", "3|30|3|30"],
+        ),
+        (
+            "select f.* from (select 1 as p, 999 as q) z, table(exact(p, q)) f",
+            &[],
+        ),
+        (
+            "select f.month::varchar from dt, table(later(day, month)) f",
+            &["2024-02-29"],
+        ),
+        // The names in these arguments are no columns of tables beside the call.
+        (
+            "select n from table(counted((select max(a) from t where a < 3)))",
+            &["3"],
+        ),
+        (
+            "select n from table(counted(datediff(day, '2024-05-16'::date, '2024-05-17'::date)))",
+            &["1"],
+        ),
+        ("select x from table(kinds(150)) order by 1", &["2"]),
+        ("select x from table(within(15)) order by 1", &["2", "2"]),
+    ]);
+    for sql in [
+        "select t.a, x from t, table(kinds(t.a * 50))",
+        "select t.a, x from t, table(within(t.b))",
+    ] {
+        assert_eq!(s.fails(sql).code, "SNOWMOCK-0001", "{sql}");
+    }
+}
+
+/// A subquery without a table reads the row beside it, also outside a function.
+#[test]
+fn a_lateral_subquery_of_one_row_reads_the_row_beside_it() {
+    let s = Session::new(&[]);
+    s.check(&[
+        ("select t.a, l.x from t, lateral (select t.a * 10 as x) l order by 1", &["1|10", "2|20", "3|30"]),
+        ("select t.a, l.x from t join lateral (select t.a * 10 as x) l on l.x > 10 order by 1", &["2|20", "3|30"]),
+        ("select l.x, m.y from t, lateral (select t.a * 10 as x) l, lateral (select l.x + t.b as y) m order by 1", &["10|20", "20|40", "30|60"]),
+        ("select t.a, l.a from t, lateral (select t.a + 1 as a) l where t.b = 10", &["1|2"]),
+        ("select count(*) from t, lateral (select t.a + 1 as a) l", &["3"]),
+    ]);
+    let left = "select t.a, l.x from t left join lateral (select t.a * 10 as x) l on l.x > 10";
+    assert_eq!(s.fails(left).code, "SNOWMOCK-0001");
+}
+
+/// `ARRAY_AGG` and `OBJECT_AGG` over no rows are empty beside a `LATERAL`, and NULL in a
+/// correlated scalar subquery (recorded 2026-12-26).
+#[test]
+fn an_empty_aggregate_is_null_only_in_a_scalar_subquery() {
+    let s = Session::new(&[
+        "create table e (a int, b int)",
+        "insert into e values (1, 100), (1, 101)",
+        "create function all_b(z int) returns array as 'array_agg(z)'",
+        "create function sizes(k int) returns table (x int) as 'select n from (select array_size(all_b(b)) as n from e where a = k)'",
+    ]);
+    s.check(&[
+        ("select t.a, x from t, table(sizes(t.a)) f order by 1", &["1|2", "2|0", "3|0"]),
+        ("select t.a, array_size(q) from t, lateral (select array_agg(b) q from e where a = t.a) order by 1", &["1|2", "2|0", "3|0"]),
+        ("select t.a, q::varchar from t, lateral (select object_agg(b, b) q from e where a = t.a) order by 1", &["1|{\"100\":100,\"101\":101}", "2|{}", "3|{}"]),
+        ("select t.a, array_size(q) from t, lateral (select b, array_agg(b) q from e where a = t.a group by b) order by 1", &["1|1", "1|1"]),
+        ("select t.a, array_size(q) from t, lateral (select array_agg(b) q from e where a = t.a having count(*) > 5) order by 1", &[]),
+        ("select t.a, array_size(q) from t, lateral (select array_agg(b) q from e where a = t.a having count(*) = 0) order by 1", &["2|0", "3|0"]),
+    ]);
+    for value in [
+        "array_agg(b)",
+        "array_size(array_agg(b))",
+        "array_unique_agg(b)",
+        "object_agg(b, b)",
+        "listagg(b)",
+    ] {
+        for having in ["", "having t.a = 1", "having count(*) > 1"] {
+            let sql = format!(
+                "select a, (select {value} from e where e.a = t.a {having}) is null from t order by 1"
+            );
+            s.check(&[(sql.as_str(), &["1|false", "2|true", "3|true"])]);
+        }
+        let sql =
+            format!("select a, (select {value} from e having t.a = 1) is null from t order by 1");
+        s.check(&[(sql.as_str(), &["1|false", "2|true", "3|true"])]);
+    }
+}

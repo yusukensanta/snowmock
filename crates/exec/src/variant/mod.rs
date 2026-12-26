@@ -37,6 +37,7 @@ mod printed;
 mod rewrite;
 mod split_to_table;
 pub(crate) mod typed;
+mod url;
 
 pub(crate) use arrays::invalid_types;
 pub(crate) use functions::{SCALAR, convert, values};
@@ -48,6 +49,7 @@ use arrow::array::{Array, ArrayRef, AsArray, StringArray, StructArray};
 use arrow::datatypes::{DataType, Field, Fields, Float64Type};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::DataFusionError;
+use datafusion::logical_expr::AggregateUDF;
 use datafusion::logical_expr::planner::ExprPlanner;
 use datafusion::logical_expr::{Expr, ExprSchemable, ScalarUDF};
 use datafusion::prelude::{DataFrame, SessionContext};
@@ -58,6 +60,16 @@ use crate::session_formats::Storing;
 pub(crate) use array_union::{NAME as ARRAY_UNION_AGG, function as array_union_agg};
 pub(crate) use construct::{ARRAY_AGG, array_agg_distinct};
 pub(crate) use rewrite::rewrite;
+
+/// `function`, an aggregate that makes an array or an object, as a correlated scalar
+/// subquery has it: NULL for an outer row without a match (recorded 2026-12-26).
+pub(crate) fn alone(function: &AggregateUDF) -> Option<AggregateUDF> {
+    match function.name() {
+        ARRAY_UNION_AGG => Some(array_union_agg(true)),
+        object_agg::OBJECT_AGG => Some(object_agg::function(true)),
+        _ => construct::array_agg_alone(function),
+    }
+}
 
 /// Whether `name` is an engine function that gives the lists of a table function
 /// in a `FROM` clause.
@@ -91,12 +103,12 @@ pub(crate) fn register(ctx: &SessionContext) {
         .chain(as_number::functions())
         .chain(split_to_table::functions())
         .chain(compare::functions())
-        .chain([flatten::function()])
+        .chain([flatten::function(), url::function()])
         .chain(implicit::markers())
         .chain([implicit::ordered_function()]);
     for f in [
         construct::array_agg(),
-        object_agg::function(),
+        object_agg::function(false),
         array_union::function(false),
     ] {
         ctx.register_udaf(f);
