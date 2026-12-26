@@ -170,9 +170,9 @@ fn variant_key(text: &str) -> Result<(u8, Option<i128>, String)> {
             (1, number(whole.map_err(|_| cast(text))?)?, string)
         }
         Json::Null => (2, None, String::new()),
-        // Snowflake reads a boolean as 1 or 0, which isn't recorded well enough.
-        Json::Bool(_) | Json::Typed(_) => {
-            let what = "MEDIAN or PERCENTILE_CONT of a VARIANT that holds no number or string";
+        Json::Bool(value) => (0, Some(i128::from(value)), String::new()),
+        Json::Typed(_) => {
+            let what = "MEDIAN or PERCENTILE_CONT of a VARIANT that holds a date or binary";
             return Err(crate::int_args::sf(SfError::not_supported(what)));
         }
         Json::Undefined | Json::Array(_) | Json::Object(_) => return Err(cast(text)),
@@ -263,13 +263,30 @@ impl Ordered {
 
     /// The values of `VARIANT`s in their order, `None` for a JSON `null`.
     fn sorted_variants(&self) -> Result<Vec<Option<i128>>> {
-        let mut keys = Vec::with_capacity(self.values.len());
+        let mut texts = Vec::with_capacity(self.values.len());
         for value in &self.values {
             let ScalarValue::Utf8(Some(text)) = value else {
                 return internal_err!("a percentile of {value}");
             };
-            keys.push(variant_key(text)?);
+            texts.push(text.as_str());
         }
+        // Before they are rounded: 1.2 and 1.4 are two values.
+        if self.distinct {
+            texts.sort_unstable();
+            texts.dedup();
+        }
+        let booleans = texts
+            .iter()
+            .filter(|t| matches!(**t, "true" | "false"))
+            .count();
+        let nulls = texts.iter().filter(|t| **t == "null").count();
+        // How a boolean stands among numbers and strings isn't recorded.
+        if booleans > 0 && booleans + nulls < texts.len() {
+            let what = "MEDIAN or PERCENTILE_CONT of booleans among other VARIANT values";
+            return Err(crate::int_args::sf(SfError::not_supported(what)));
+        }
+        let keys = texts.into_iter().map(variant_key);
+        let mut keys = keys.collect::<Result<Vec<_>>>()?;
         // Numbers by their value, strings as strings.
         keys.sort_by(|a, b| {
             a.0.cmp(&b.0).then_with(|| {
@@ -280,9 +297,6 @@ impl Ordered {
                 }
             })
         });
-        if self.distinct {
-            keys.dedup();
-        }
         if self.descending {
             keys.reverse();
         }

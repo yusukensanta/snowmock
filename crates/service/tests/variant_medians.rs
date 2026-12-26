@@ -74,6 +74,15 @@ fn variants_are_ordered_as_variants_and_read_as_whole_numbers() {
             format!("10000e-3 {n}, NULL {n}, NULL {n}"),
         ),
         (
+            "select median(distinct to_variant(column1)), median(to_variant(column1)) \
+             from values (1.2), (1.4), (3)",
+            format!("1000e-3 {n}, 1000e-3 {n}"),
+        ),
+        (
+            "select median(parse_json(column1)) from values ('true'), ('false')",
+            format!("500e-3 {n}"),
+        ),
+        (
             "select median(to_variant(column1)) from values ('a'), ('b')",
             "ERR 100071".into(),
         ),
