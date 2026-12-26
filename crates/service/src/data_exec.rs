@@ -98,8 +98,8 @@ fn spec(t: &Table) -> Vec<ColumnSpec> {
         .collect()
 }
 
-/// `002003` as `INSERT` and `TRUNCATE` have it: other statements say `Object`.
-fn no_such_table(name: &ObjName) -> SfError {
+/// `002003` as `INSERT`, `TRUNCATE` and `ALTER TABLE` have it: other statements say `Object`.
+pub(crate) fn no_such_table(name: &ObjName) -> SfError {
     SfError::new(
         "002003",
         "42S02",
@@ -427,12 +427,13 @@ impl CatalogExec<'_> {
 
     /// When and where the statement runs, for the engine's current-time
     /// functions: its start time and the session's time zone and week parameters.
-    fn statement_time(&self) -> StatementTime {
+    pub(crate) fn statement_time(&self) -> StatementTime {
         StatementTime {
             start: self.now,
             time_zone: crate::time_zone(self.session_parameters),
             week_start: crate::week_start(self.session_parameters),
             week_of_year_policy: crate::week_of_year_policy(self.session_parameters),
+            formats: crate::formats(self.session_parameters),
         }
     }
 

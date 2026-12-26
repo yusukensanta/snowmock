@@ -10,6 +10,7 @@
 //!        | UNSET <KEY> [, ...] | <other action: accepted, no effect> }
 //! DROP <type> [IF EXISTS] <name> [(<types>)] [CASCADE | RESTRICT]
 //! UNDROP <type> <name>
+//! COMMENT [IF EXISTS] ON <type> <name> IS '<text>'   (`comment.rs`)
 //! { DESCRIBE | DESC } <type> <name> [(<types>)]
 //! SHOW [TERSE] <plural> [LIKE '<p>'] [IN { ACCOUNT | DATABASE [<db>] | SCHEMA [<s>] | <s> }]
 //!        [STARTS WITH '<s>'] [LIMIT <n>]
@@ -32,7 +33,7 @@ use sqlparser::tokenizer::{Location, Span, Token, Tokenizer};
 use crate::names::ObjName;
 use crate::types::sf_type;
 use crate::{Compiled, ParamScope, ShowColumnsIn as ColumnsOf, ShowScope, ShownKeys, TableChange};
-use crate::{grant, session, variable};
+use crate::{comment, grant, session, variable};
 
 /// Words that may sit between `CREATE [OR REPLACE]` and the object type.
 const MODIFIERS: &[&str] = &[
@@ -156,7 +157,7 @@ impl<'a> Cursor<'a> {
 
     /// Where the next token starts (or the text ends), as Snowflake reports
     /// it in errors: 1-based line and 0-based column of the statement text.
-    fn location(&self) -> (u64, u64) {
+    pub(crate) fn location(&self) -> (u64, u64) {
         let at = match self.idx.get(self.pos) {
             Some(&i) => self.spans.get(i).map(|s| s.start),
             None => self.spans.last().map(|s| s.end),
@@ -191,6 +192,18 @@ impl<'a> Cursor<'a> {
                 .trim()
                 .to_string()
         })
+    }
+
+    /// The text of the tokens from `from` up to `to`, as written.
+    pub(crate) fn text_between(&self, from: usize, to: usize) -> String {
+        let Some(tokens) = self.idx.get(from..to) else {
+            return String::new();
+        };
+        match tokens {
+            [] => String::new(),
+            [first, .., last] => self.all[*first..=*last].iter().map(token_text).collect(),
+            [only] => token_text(&self.all[*only]),
+        }
     }
 
     /// The text from the current token to the last one, exactly as written:
@@ -296,7 +309,7 @@ pub(crate) fn name(c: &mut Cursor<'_>, max_parts: usize) -> SfResult<ObjName> {
 /// Canonical argument types, `(NUMBER, VARCHAR)`. In CREATE each argument is
 /// `<name> <type> [DEFAULT ...]`; elsewhere it is just `<type>`.
 pub(crate) fn signature(c: &mut Cursor<'_>, named: bool) -> SfResult<String> {
-    Ok(arguments(c, named)?.0)
+    Ok(arguments(c, named)?.types)
 }
 
 /// `<name> <type> ...` as the name and the rest. A quoted name can have spaces.
@@ -312,17 +325,29 @@ fn named_argument(arg: &str) -> (&str, &str) {
     (&arg[..end], arg[end..].trim())
 }
 
-/// [`signature`], and with the names in front, `(X NUMBER, Y VARCHAR)`, when
-/// the arguments are `named`.
-fn arguments(c: &mut Cursor<'_>, named: bool) -> SfResult<(String, String)> {
+/// The arguments of a function or procedure in the three ways they are shown.
+#[derive(Default)]
+struct Arguments {
+    /// [`signature`]: `(NUMBER, VARCHAR)`.
+    types: String,
+    /// With the names in front, `(X NUMBER, Y VARCHAR)`, when they have names.
+    named: String,
+    /// [`routine::TYPES`]: `(NUMBER, DEFAULT VARCHAR)`.
+    marked: String,
+}
+
+/// The arguments here, each with a name when they are `named`.
+fn arguments(c: &mut Cursor<'_>, named: bool) -> SfResult<Arguments> {
     if c.peek() != Some(&Token::LParen) {
-        return Ok((String::new(), String::new()));
+        return Ok(Arguments::default());
     }
-    let group = c.group_text()?;
-    let inner = &group[1..group.len() - 1];
+    let start = c.idx[c.pos];
+    c.group_text()?;
+    let end = c.idx[c.pos - 1];
     let mut types: Vec<String> = Vec::new();
     let mut with_names = Vec::new();
-    for arg in split_top_level(inner) {
+    let mut marked = Vec::new();
+    for (arg, has_default) in split_arguments(&c.all[start + 1..end]) {
         let arg = arg.trim();
         if arg.is_empty() {
             continue;
@@ -332,18 +357,7 @@ fn arguments(c: &mut Cursor<'_>, named: bool) -> SfResult<(String, String)> {
         } else {
             ("", arg)
         };
-        let ty_text =
-            ty_text
-                .split_once(|ch: char| ch.is_whitespace())
-                .map_or(ty_text, |(t, rest)| {
-                    // Keep multi-word types such as `TIMESTAMP WITH TIME ZONE`
-                    // but drop `DEFAULT ...` clauses.
-                    if rest.to_ascii_uppercase().starts_with("DEFAULT") {
-                        t
-                    } else {
-                        ty_text
-                    }
-                });
+        let default = if has_default { "DEFAULT " } else { "" };
         types.push(sf_type(ty_text).map_or_else(
             |_| ty_text.to_ascii_uppercase(),
             |t| {
@@ -354,12 +368,19 @@ fn arguments(c: &mut Cursor<'_>, named: bool) -> SfResult<(String, String)> {
                     .to_string()
             },
         ));
-        if let (true, Some(ty)) = (named, types.last()) {
-            with_names.push(format!("{} {ty}", Ident::normalize(name).as_str()));
+        if let Some(ty) = types.last() {
+            marked.push(format!("{default}{ty}"));
+            if named {
+                with_names.push(format!("{} {ty}", Ident::normalize(name).as_str()));
+            }
         }
     }
     let list = |items: &[String]| format!("({})", items.join(", "));
-    Ok((list(&types), list(&with_names)))
+    Ok(Arguments {
+        types: list(&types),
+        named: list(&with_names),
+        marked: list(&marked),
+    })
 }
 
 /// A return type as Snowflake shows it: `INT` is `NUMBER(38,0)`, and a string
@@ -390,10 +411,10 @@ fn routine_details(mut c: Cursor<'_>) -> (BTreeMap<String, String>, Option<Strin
             "RETURNS" if c.eat(&["NULL"]) => put(routine::NULL_CALL, "FALSE".into()),
             "STRICT" => put(routine::NULL_CALL, "FALSE".into()),
             "RETURNS" if c.eat(&["TABLE"]) => {
-                let Ok((_, columns)) = arguments(&mut c, true) else {
+                let Ok(columns) = arguments(&mut c, true) else {
                     break;
                 };
-                put(routine::RETURNS, format!("TABLE {columns}"));
+                put(routine::RETURNS, format!("TABLE {}", columns.named));
             }
             "RETURNS" => {
                 let mut ty = c.word_at(0).unwrap_or_default();
@@ -454,21 +475,46 @@ fn routine_details(mut c: Cursor<'_>) -> (BTreeMap<String, String>, Option<Strin
     (details, comment)
 }
 
-fn split_top_level(s: &str) -> Vec<&str> {
-    let (mut depth, mut start, mut out) = (0i32, 0usize, Vec::new());
-    for (i, ch) in s.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            ',' if depth == 0 => {
-                out.push(&s[start..i]);
-                start = i + 1;
+/// The arguments between the parentheses of a function, without comments and
+/// each only up to its `DEFAULT` or `NOT NULL`, and whether it has a default.
+fn split_arguments(tokens: &[Token]) -> Vec<(String, bool)> {
+    let mut found = vec![(String::new(), false)];
+    let mut depth = 0_usize;
+    // Behind the type of the last argument.
+    let mut done = false;
+    for token in tokens {
+        match token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            Token::Comma if depth == 0 => {
+                found.push((String::new(), false));
+                done = false;
+                continue;
+            }
+            // The first word is the argument's name.
+            Token::Word(word)
+                if depth == 0
+                    && word.quote_style.is_none()
+                    && found
+                        .last()
+                        .is_some_and(|(text, _)| !text.trim().is_empty()) =>
+            {
+                let is_default = word.value.eq_ignore_ascii_case("DEFAULT");
+                done |= is_default || word.value.eq_ignore_ascii_case("NOT");
+                if let (true, Some(last)) = (is_default, found.last_mut()) {
+                    last.1 = true;
+                }
             }
             _ => {}
         }
+        if let (false, Some((text, _))) = (done, found.last_mut()) {
+            match token {
+                Token::Whitespace(_) => text.push(' '),
+                token => text.push_str(&token_text(token)),
+            }
+        }
     }
-    out.push(&s[start..]);
-    out
+    found
 }
 
 /// A property value: a string literal (unquoted), a number, a `( ... )` group
@@ -621,7 +667,7 @@ fn type_after(c: &mut Cursor<'_>, verb: Verb) -> Option<SfResult<&'static Object
     })
 }
 
-fn max_parts(ty: &ObjectType) -> usize {
+pub(crate) fn max_parts(ty: &ObjectType) -> usize {
     match ty.scope {
         object_types::Scope::Account => 1,
         object_types::Scope::Database => 2,
@@ -670,11 +716,12 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         let if_not_exists = c.eat(&["IF", "NOT", "EXISTS"]);
         let mode = crate::ddl::mode(or_replace, if_not_exists)?;
         let obj = name(c, max_parts(ty))?;
-        let (signature, arguments) = if ty.signature {
+        let arguments = if ty.signature {
             arguments(c, true)?
         } else {
-            (String::new(), String::new())
+            Arguments::default()
         };
+        let signature = arguments.types;
         let mut properties = if ty.name == "SEQUENCE" {
             sequence_options(c, false)?
         } else {
@@ -687,7 +734,8 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         if ty.signature {
             let (details, written) = routine_details(c.clone());
             properties.extend(details);
-            properties.insert(routine::ARGUMENTS.to_string(), arguments);
+            properties.insert(routine::ARGUMENTS.to_string(), arguments.named);
+            properties.insert(routine::TYPES.to_string(), arguments.marked);
             comment = comment.or(written);
         }
         // A view's text is compiled again when it is read.
@@ -819,6 +867,9 @@ fn rename_constraint(c: &Cursor<'_>) -> Option<SfResult<Compiled>> {
 fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     if let Some(renamed) = rename_constraint(c) {
         return Some(renamed);
+    }
+    if let Some(commented) = comment::alter_table(c) {
+        return Some(Ok(commented));
     }
     let ty = match type_after(c, Verb::Alter)? {
         Ok(ty) => ty,
@@ -1163,6 +1214,10 @@ fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     if let Some(session) = show_session(c) {
         return Some(session);
     }
+    // `SHOW USER FUNCTIONS` leaves out Snowflake's own, which aren't listed here.
+    if ["FUNCTIONS", "PROCEDURES"].contains(&c.word_at(1).as_deref().unwrap_or_default()) {
+        let _ = c.eat(&["USER"]);
+    }
     let words = c.upcoming_words();
     let refs: Vec<&str> = words.iter().map(String::as_str).collect();
     let (ty, n) = object_types::by_plural(&refs)?;
@@ -1229,6 +1284,12 @@ fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         }
         starts_and_limit(c, &mut filter)?;
         end(c)?;
+        if ["FUNCTION", "PROCEDURE"].contains(&ty.name) {
+            // Read and ignored (recorded 2026-12-26).
+            filter.starts_with = None;
+            filter.limit = None;
+            filter.after = None;
+        }
         let shown = Compiled::ShowObjects { ty, scope, filter };
         // The types without a TERSE form of their own here are shown in full.
         Ok(if terse && ty.name == "VIEW" {
@@ -1280,6 +1341,7 @@ pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
             Some(session::compile(sql, &tokens[from..], &spans[from..], end))
         }
         "ALTER" => alter(&mut c),
+        "COMMENT" => Some(comment::compile(&mut c)),
         "DROP" => drop(&mut c),
         "UNDROP" => undrop(&mut c),
         "DESCRIBE" | "DESC" => describe(&mut c),

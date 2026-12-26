@@ -31,9 +31,9 @@ use sqlparser::ast::{
     CaseWhen, CastKind, DataType, ExactNumberInfo, ExcludeSelectItem, Expr, Function, FunctionArg,
     FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, JoinConstraint, JoinOperator,
     ObjectName, ObjectNamePart, Query, RenameSelectItem, Select, SelectItem,
-    SelectItemQualifiedWildcardKind, SetExpr, TableAlias, TableAliasColumnDef, TableFactor,
-    TableWithJoins, TimezoneInfo, Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions,
-    visit_relations,
+    SelectItemQualifiedWildcardKind, SetExpr, SetQuantifier, TableAlias, TableAliasColumnDef,
+    TableFactor, TableWithJoins, TimezoneInfo, Visit, VisitMut, Visitor, VisitorMut,
+    WildcardAdditionalOptions, visit_relations,
 };
 
 use crate::names::ObjName;
@@ -201,6 +201,10 @@ impl VisitorMut for Normalize<'_> {
                     {
                         id.value = id.value.to_ascii_lowercase();
                     }
+                }
+                // The visitor doesn't reach the name in `f(t.*)`.
+                if let Some(crate::star::Star::Of(table)) = crate::star::of_object(f) {
+                    canon_name(table);
                 }
             }
             Expr::Like {
@@ -1301,7 +1305,7 @@ fn result_name(item: &SelectItem) -> Option<String> {
 }
 
 /// The engine names of the columns a query gives, when its SELECT list
-/// names them all (no wildcard); a set operation has those of its left side.
+/// names them all (no wildcard).
 pub(crate) fn known_columns(body: &SetExpr) -> Option<Vec<String>> {
     match body {
         SetExpr::Select(select) => select
@@ -1313,10 +1317,36 @@ pub(crate) fn known_columns(body: &SetExpr) -> Option<Vec<String>> {
                 _ => None,
             })
             .collect(),
-        SetExpr::SetOperation { left, .. } => known_columns(left),
+        SetExpr::SetOperation {
+            left,
+            right,
+            set_quantifier,
+            ..
+        } => names_of_both(*set_quantifier, known_columns(left)?, || {
+            known_columns(right)
+        }),
         SetExpr::Query(q) => known_columns(&q.body),
         _ => None,
     }
+}
+
+/// The names of a set operation: those of its left side, and after them the ones
+/// that only the right side has if it is one `BY NAME` (recorded 2026-12-26).
+pub(crate) fn names_of_both(
+    quantifier: SetQuantifier,
+    mut left: Vec<String>,
+    right: impl FnOnce() -> Option<Vec<String>>,
+) -> Option<Vec<String>> {
+    if let SetQuantifier::ByName | SetQuantifier::AllByName | SetQuantifier::DistinctByName =
+        quantifier
+    {
+        for name in right()? {
+            if !left.contains(&name) {
+                left.push(name);
+            }
+        }
+    }
+    Some(left)
 }
 
 /// Whether `query` reads the table `name` (canonical) unqualified: a CTE
@@ -1704,29 +1734,29 @@ impl QualifyWildcards<'_> {
                     select.projection.extend(self.expand_rename(item, &scope));
                 }
                 self.distinct_names(select, &scope);
+                // `t.*` as the engine knows the table: with its full name.
+                let in_full = |name: &mut ObjectName| {
+                    let written = parts(name);
+                    if matches!(written.as_slice(), [one] if scope.names.contains(one)) {
+                        return;
+                    }
+                    let mut tables = scope.tables.iter();
+                    if let Some(full) =
+                        tables.find(|t| t.len() > written.len() && t.ends_with(&written))
+                    {
+                        let idents = full.iter().map(|part| Ident::with_quote('"', part));
+                        *name = ObjectName::from(idents.collect::<Vec<_>>());
+                    }
+                };
                 for item in &mut select.projection {
-                    let SelectItem::QualifiedWildcard(
+                    if let SelectItem::QualifiedWildcard(
                         SelectItemQualifiedWildcardKind::ObjectName(name),
                         _,
                     ) = item
-                    else {
-                        continue;
-                    };
-                    let written = parts(name);
-                    if matches!(written.as_slice(), [one] if scope.names.contains(one)) {
-                        continue;
-                    }
-                    if let Some(full) = scope
-                        .tables
-                        .iter()
-                        .find(|full| full.len() > written.len() && full.ends_with(&written))
                     {
-                        *name = ObjectName::from(
-                            full.iter()
-                                .map(|part| Ident::with_quote('"', part))
-                                .collect::<Vec<_>>(),
-                        );
+                        in_full(name);
                     }
+                    crate::star::each_table(item, &in_full);
                 }
             }
             SetExpr::SetOperation { left, right, .. } => {
@@ -2806,7 +2836,10 @@ mod tests {
         let sql = out.render(&qualify);
         assert!(sql.contains(r#""A" + 5"#), "{sql}");
         assert!(sql.contains("CAST('2026-12-18' AS DATE)"), "{sql}");
-        assert!(sql.contains("CAST(NULL AS VARCHAR(134217728))"), "{sql}");
+        assert!(
+            sql.contains("snowmock_cast_varchar(NULL, 134217728, false)"),
+            "{sql}"
+        );
         assert!(sql.contains('?') && sql.contains("$1"), "{sql}");
     }
 

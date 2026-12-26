@@ -199,8 +199,13 @@ fn comparable(answer: &str) -> String {
     {
         return text.into();
     }
-    // Where the parser stops, and what it says.
-    if answer.starts_with("ERR 1003 ") && answer.contains("sql parser error") {
+    if let Some(rest) = answer.strip_prefix("ERR 1104 42601 ")
+        && let Some((_, column)) = rest.split_once('\n')
+    {
+        return format!("ERR 1104 42601 {column}");
+    }
+    // Where a parser stops, and what it says: sqlparser, or one of our own.
+    if answer.starts_with("ERR 1003 ") && answer.contains("\nsyntax error: ") {
         return "ERR 1003".into();
     }
     // What the engine says about a query it can't run.
@@ -275,6 +280,7 @@ recorded! {
     binary_functions
     binary_mixes
     binary_variant
+    comments
     create_table_as_and_like
     defaults_and_conditions
     delete
@@ -284,6 +290,8 @@ recorded! {
     identity
     insert_by_name
     insert_overwrite_and_truncate
+    lateral_having
+    limits
     merge_by_name
     merge_clauses
     merge_duplicates
@@ -294,6 +302,8 @@ recorded! {
     select_star
     sums
     scalar_subqueries
+    star_arguments
+    ungrouped_columns
     unique_keys
     update
     update_casts
