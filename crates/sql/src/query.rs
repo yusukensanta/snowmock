@@ -142,6 +142,7 @@ impl VisitorMut for Normalize<'_> {
                 }
                 if with.recursive && refers_to(&cte.query, &cte.alias.name) {
                     widen_anchor(&mut cte.query.body, self.source.as_ref());
+                    alias_itself(&mut cte.query.body, &cte.alias.name);
                 }
             }
         }
@@ -1441,6 +1442,45 @@ pub(crate) fn refers_to(query: &Query, name: &Ident) -> bool {
         }
     })
     .is_break()
+}
+
+/// Gives the reference of a recursive CTE to itself its own name as an alias.
+/// The engine lower-cases the name of the table such a reference reads, so
+/// without the alias `r.id` in the recursive part doesn't find it (#352).
+fn alias_itself(body: &mut SetExpr, name: &Ident) {
+    let SetExpr::SetOperation { right, .. } = body else {
+        return;
+    };
+    let _ = VisitMut::visit(&mut **right, &mut AliasItself(name));
+}
+
+struct AliasItself<'a>(&'a Ident);
+
+impl VisitorMut for AliasItself<'_> {
+    type Break = ();
+
+    fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        if let TableFactor::Table {
+            name,
+            alias: alias @ None,
+            args: None,
+            ..
+        } = factor
+            && let [ObjectNamePart::Identifier(id)] = name.0.as_slice()
+        {
+            let mut id = id.clone();
+            canon_ident(&mut id);
+            if id.value == self.0.value {
+                *alias = Some(TableAlias {
+                    explicit: true,
+                    name: Ident::with_quote('"', id.value),
+                    columns: Vec::new(),
+                    at: None,
+                });
+            }
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 /// Wraps each column of a recursive CTE's anchor (the left side of its
@@ -2856,7 +2896,7 @@ mod tests {
         );
         assert_eq!(
             q.render(&qualify),
-            r#"WITH RECURSIVE "R" ("N", "S") AS (SELECT snowmock_widen(1) AS "1", snowmock_widen('a') AS "'A'" UNION ALL SELECT "N" + 1 AS "N + 1", "S" AS "S" FROM "R" WHERE "N" < 3) SELECT "N" AS "N" FROM "R""#
+            r#"WITH RECURSIVE "R" ("N", "S") AS (SELECT snowmock_widen(1) AS "1", snowmock_widen('a') AS "'A'" UNION ALL SELECT "N" + 1 AS "N + 1", "S" AS "S" FROM "R" AS "R" WHERE "N" < 3) SELECT "N" AS "N" FROM "R""#
         );
         for sql in [
             "with r as (select 1 n union all select 2) select n from r",
