@@ -194,14 +194,9 @@ impl ExprPlanner for Planner {
             }
             Does::Sha2(_) => {
                 if let Some(size) = expr.args.get(1) {
+                    // Whether there is such a size is seen when a row is computed:
+                    // no row, no error (recorded).
                     let size = constant(size, &name, 2)?;
-                    // A NULL fails when it is run: a bind is one while a
-                    // statement is described.
-                    if let Some(size) = size
-                        && ![224, 256, 384, 512].contains(&size)
-                    {
-                        return Err(no_size(size));
-                    }
                     expr.args[1] = lit(ScalarValue::Int64(size));
                 }
             }
@@ -519,8 +514,8 @@ enum Unread {
 
 impl Encoding {
     fn row(&self, args: &Args, row: usize) -> Result<Option<Value>> {
-        if matches!(self.does, Does::Sha2(_)) && args.is_null(1, row) {
-            return Err(no_size(0));
+        if matches!(self.does, Does::Sha2(_)) {
+            known_size(args, row)?;
         }
         if args.any_null(row) {
             return Ok(None);
@@ -551,8 +546,11 @@ impl Encoding {
                 return Ok(Some(Value::Text(text)));
             }
             Does::Base64Encode => {
-                args.check(row, value.len().div_ceil(3) * 4, "BASE64_ENCODE")?;
                 let line = usize::try_from(args.number(1, row).unwrap_or(0)).unwrap_or(0);
+                let plain = value.len().div_ceil(3) * 4;
+                // With a line feed between each two lines.
+                let feeds = plain.saturating_sub(1).checked_div(line).unwrap_or(0);
+                args.check(row, plain + feeds, "BASE64_ENCODE")?;
                 match Alphabet::new(args.text(2, row)) {
                     Ok(alphabet) => {
                         return Ok(Some(Value::Text(alphabet.encode(value, line))));
@@ -619,7 +617,21 @@ impl Encoding {
     }
 }
 
-/// The SHA-2 hash of `size` bits, which the planner has checked.
+/// Fails when `SHA2` has no hash of the size in its second argument.
+fn known_size(args: &Args, row: usize) -> Result<()> {
+    let size = if args.is_null(1, row) {
+        0
+    } else {
+        args.number(1, row).unwrap_or(256)
+    };
+    if [224, 256, 384, 512].contains(&size) {
+        Ok(())
+    } else {
+        Err(no_size(size))
+    }
+}
+
+/// The SHA-2 hash of `size` bits, which is one that there is.
 fn sha2(value: &[u8], size: i64) -> Vec<u8> {
     match size {
         224 => Sha224::digest(value).to_vec(),

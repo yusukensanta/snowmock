@@ -20,11 +20,13 @@ use datafusion::logical_expr::{
     Expr, ExprSchemable, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility, lit,
 };
 
+use snowmock_core::SfError;
+
 use crate::encodings::{Args, Out, Value, too_long};
 use crate::int_args::{self, MAX_STRING};
 use crate::mixed_bytes::{invalid_arguments, type_name, type_names};
 use crate::variant::Kind;
-use crate::week::arity_error;
+use crate::week::{arity_error, sf};
 
 const SPACE: &str = "space";
 const INSERT: &str = "insert";
@@ -207,7 +209,19 @@ impl ScalarUDFImpl for TextFunction {
                     let bytes = args.bytes(0, row).unwrap_or_default();
                     let (before, after) = kept(bytes.len(), before, after);
                     let new = args.bytes(3, row).unwrap_or_default();
-                    Value::Bytes([&bytes[..before], new, &bytes[after..]].concat())
+                    let out = [&bytes[..before], new, &bytes[after..]].concat();
+                    if out.len() > snowmock_sql::CAST_BINARY_LENGTH as usize {
+                        let start = snowmock_core::civil::hex_text(&out[..200]);
+                        return Err(sf(SfError::new(
+                            "100145",
+                            "22000",
+                            format!(
+                                "Binary value '{start}...' is too long and would be truncated in \
+                                 'CONCAT'"
+                            ),
+                        )));
+                    }
+                    Value::Bytes(out)
                 }
                 _ => return internal_err!("{} of values of other types", self.name),
             };

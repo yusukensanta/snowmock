@@ -17,6 +17,7 @@
 
 #![allow(clippy::unwrap_used)]
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -120,7 +121,7 @@ fn answer(svc: &Service, token: &str, call: &str) -> String {
     format!("[{}] {}", values.join(","), type_of(ty))
 }
 
-fn replay(name: &str, script: &str) {
+fn session() -> (Service, String) {
     let clock = Arc::new(VirtualClock::starting_at(Timestamp::from_micros(0)));
     let svc = Service::new(clock);
     let credentials = Credentials {
@@ -129,6 +130,11 @@ fn replay(name: &str, script: &str) {
     };
     let login = svc.login(&credentials, &RequestedContext::default());
     let token = login.unwrap().session_token;
+    (svc, token)
+}
+
+fn replay(name: &str, script: &str) {
+    let (svc, token) = session();
     for sql in TABLE {
         if let Err(e) = svc.execute(&token, sql) {
             panic!("{sql}: {}", e.error);
@@ -158,4 +164,51 @@ fn replay(name: &str, script: &str) {
 #[test]
 fn encodings() {
     replay("encodings", include_str!("recorded_calls/encodings.txt"));
+}
+
+/// A bind has no value while a statement is described.
+#[test]
+fn a_size_from_a_bind_is_described() {
+    let (svc, token) = session();
+    let described = svc
+        .describe(&token, "select sha2('a', ?)", &BTreeMap::new())
+        .unwrap();
+    assert_eq!(described.columns[0].ty, SfType::Varchar { length: 128 });
+}
+
+/// Recorded: `SHA2` looks at its size for each row.
+#[test]
+fn a_bad_size_is_no_error_without_a_row() {
+    let (svc, token) = session();
+    for size in ["null", "100"] {
+        let from = "from (select 'a' c where 1 = 0)";
+        let out = svc.execute(&token, &format!("select sha2(c, {size}) {from}"));
+        assert!(out.is_ok_and(|out| out.rows.is_empty()), "{size}");
+        let error = svc.execute(&token, &format!("select sha2('a', {size})"));
+        assert_eq!(error.err().unwrap().error.code, "100050", "{size}");
+    }
+}
+
+/// Recorded: line feeds count for the longest string, and `INSERT` of BINARY
+/// has the longest binary value as its limit.
+#[test]
+fn results_that_are_too_long() {
+    let (svc, token) = session();
+    let long = "to_binary(space(40000000), 'utf-8')";
+    for (sql, code, end) in [
+        (
+            "select length(base64_encode(space(50331649), 1))".to_owned(),
+            "100078",
+            "    ...' is too long and would be truncated in 'BASE64_ENCODE'",
+        ),
+        (
+            format!("select length(insert({long}, 1, 0, {long}))"),
+            "100145",
+            "2020...' is too long and would be truncated in 'CONCAT'",
+        ),
+    ] {
+        let error = svc.execute(&token, &sql).err().unwrap().error;
+        assert_eq!(error.code, code, "{sql}");
+        assert!(error.message.ends_with(end), "{sql}: {}", error.message);
+    }
 }
