@@ -355,6 +355,8 @@ fn ff_has_the_digits_of_the_largest_scale_of_a_set_operation() {
          '2026-04-03 01:02:03.456789', '2026-04-03 01:02:03.45', '2026-04-03 01:02:03', \
          '01:02:03.45', '01:02:03', '2026-04-03')",
     );
+    run(&s, "create table u (v varchar)");
+    run(&s, "insert into u values ('2026-04-03 01:02:05')");
     run(&s, "create table w (v varchar)");
     run(
         &s,
@@ -397,6 +399,51 @@ fn ff_has_the_digits_of_the_largest_scale_of_a_set_operation() {
         (
             "select n6 x from a union all select l3 from a",
             &["03.450000", "03.456789"],
+        ),
+        (
+            "select n3 x from a union all select null",
+            &["03.450", "NULL"],
+        ),
+        (
+            "select null x union all select n3 from a",
+            &["03.450", "NULL"],
+        ),
+        (
+            "select n3 x from a union all select d from a",
+            &["00.000", "03.450"],
+        ),
+        (
+            "select n3 x from a union all select null union all select n0 from a",
+            &["03.000", "03.450", "NULL"],
+        ),
+        (
+            "select n3 x from a union all select '2026-04-03 01:02:05'",
+            &["03.450", "05.000"],
+        ),
+        (
+            "select v x from u union all select n3 from a",
+            &["03.450", "05.000"],
+        ),
+        (
+            "select l3 x from a union all select v from u",
+            &["03.450", "05.000"],
+        ),
+        (
+            "select t3 x from a union all select '01:02:05'",
+            &["03.450", "05.000"],
+        ),
+        ("select n3 x from a union select null", &["03.450", "NULL"]),
+        (
+            "select l3 x from a union all select null",
+            &["03.450", "NULL"],
+        ),
+        (
+            "select t3 x from a union all select null",
+            &["03.450", "NULL"],
+        ),
+        (
+            "select d::timestamp_ntz x from a union all select n3 from a",
+            &["00.000000000", "03.450000000"],
         ),
         ("select n3 x from a", &["03.450"]),
         ("select n0 x from a", &["03."]),

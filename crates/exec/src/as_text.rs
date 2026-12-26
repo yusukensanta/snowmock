@@ -52,7 +52,9 @@ use crate::date_trunc::civil_from_days;
 use crate::format_funcs::{self, Target};
 use crate::ltz::{self, input_schema, map_named};
 use crate::session_formats::{OWN_TEXT, SessionFormats};
-use crate::{ColumnSpec, StatementTime, assign, detect, sf_type_of, timestamp_tz, variant};
+use crate::{
+    ColumnSpec, StatementTime, assign, detect, plan_widths, sf_type_of, timestamp_tz, variant,
+};
 
 const DAY: i128 = 86_400_000_000_000;
 
@@ -290,7 +292,8 @@ impl Rule {
     /// `plan` with the values that become text written in the session's
     /// formats. `FF` needs the scale of the value, and the engine forgets the
     /// scale of a set operation when it adds its implied casts. So they are
-    /// added now, and the scales given back. It comes after [`exact_cells`],
+    /// added now, and the scales given back; a branch that needs such a cast has the scale
+    /// of the set operation. It comes after [`exact_cells`],
     /// which marks the cells that no format is for.
     pub(crate) fn write_texts(&self, plan: LogicalPlan) -> Result<LogicalPlan> {
         if self.formats == self.formats.input_only() {
@@ -300,12 +303,12 @@ impl Rule {
         let Some(marked) = ltz::keys_as_positions(plan.clone())? else {
             return Ok(plan);
         };
+        let marked = plan_widths::branches_cast(marked)?;
         let coerced = TypeCoercion::new().analyze(marked, &ConfigOptions::default())?;
-        let written =
-            crate::plan_widths::widest(coerced)?.transform_up_with_subqueries(|node| {
-                let schema = input_schema(&node)?;
-                map_named(node, |e| e.transform_up(|e| self.formatted(e, &schema)))
-            })?;
+        let written = plan_widths::widest(coerced)?.transform_up_with_subqueries(|node| {
+            let schema = input_schema(&node)?;
+            map_named(node, |e| e.transform_up(|e| self.formatted(e, &schema)))
+        })?;
         written
             .data
             .transform_up_with_subqueries(ltz::positions_as_keys)

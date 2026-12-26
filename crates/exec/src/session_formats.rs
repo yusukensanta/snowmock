@@ -86,6 +86,11 @@ impl SessionFormats {
         .as_deref()
     }
 
+    /// Whether some text is read in a format of the session.
+    pub(crate) fn reads(&self) -> bool {
+        self.date_input.is_some() || self.time_input.is_some() || self.timestamp_input.is_some()
+    }
+
     /// The format that a value of this type is written with, if it isn't the
     /// default one.
     pub(crate) fn output(&self, ty: &DataType) -> Option<&str> {

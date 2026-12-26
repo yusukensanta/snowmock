@@ -21,10 +21,13 @@ pub use records::{ParquetFormat, ParquetRows};
 
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
 use arrow::datatypes::{
-    DataType, Date32Type, Decimal128Type, Float64Type, Int64Type, Time64NanosecondType, TimeUnit,
-    TimestampNanosecondType, UInt64Type,
+    DataType, Date32Type, Decimal128Type, Field, Float64Type, Int64Type, Time64NanosecondType,
+    TimeUnit, TimestampNanosecondType, UInt64Type,
 };
-use snowmock_core::{SfError, SfResult, civil};
+use snowmock_core::{SfError, SfResult, SfType, civil};
+
+use crate::session_formats::{OWN_TEXT, SessionFormats};
+use crate::{format_funcs, ltz};
 
 pub use crate::variant::json::BrokenFile;
 use crate::variant::json::{self, Duplicates, Json};
@@ -662,7 +665,7 @@ pub fn json(text: &str, format: JsonFormat) -> Result<Vec<JsonRecord>, BrokenFil
 }
 
 /// The rows of a file whose records are objects (Parquet), by column.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Columns {
     /// The file's column names, as written in it.
     pub names: Vec<String>,
@@ -671,6 +674,65 @@ pub struct Columns {
     pub values: Vec<Vec<Option<String>>>,
     /// The number of rows.
     pub rows: usize,
+    /// For each name, the arrays with its values, if they are dates, times or
+    /// timestamps.
+    moments: Vec<Vec<ArrayRef>>,
+}
+
+impl Columns {
+    /// The values of the column at `at` for a target column of type `to`, in a
+    /// session with `formats`. A date, time or timestamp of the file isn't text
+    /// that the input formats read, and becomes text in the output formats
+    /// (recorded 2026-12-26).
+    ///
+    /// # Errors
+    /// `SNOWMOCK-0001` for a value that an output format can't write.
+    pub fn cells(
+        &self,
+        at: usize,
+        to: SfType,
+        formats: &SessionFormats,
+    ) -> SfResult<Vec<Option<String>>> {
+        let values = &self.values[at];
+        let Some(first) = self.moments[at].first() else {
+            return Ok(values.clone());
+        };
+        if !matches!(to, SfType::Varchar { .. }) {
+            let own = |text: &String| format!("{OWN_TEXT}{text}");
+            return Ok(if formats.reads() {
+                values.iter().map(|v| v.as_ref().map(own)).collect()
+            } else {
+                values.clone()
+            });
+        }
+        let name = &self.names[at];
+        let (typed, in_utc) = one_type("", name, first)?;
+        let Some(format) = formats.output(typed.data_type()) else {
+            return Ok(values.clone());
+        };
+        if in_utc {
+            // Whether it is a TIMESTAMP_NTZ or a TIMESTAMP_LTZ isn't recorded.
+            return Err(SfError::not_supported(format!(
+                "COPY of the Parquet column '{name}', a timestamp in UTC, as text with \
+                 TIMESTAMP_LTZ_OUTPUT_FORMAT"
+            )));
+        }
+        let utc = ltz::zone("UTC").map_err(|e| crate::engine_error(&e))?;
+        let mut texts = Vec::with_capacity(values.len());
+        for array in &self.moments[at] {
+            let (typed, _) = one_type("", name, array)?;
+            let field = Field::new(name, typed.data_type().clone(), true);
+            let written = format_funcs::write_column(&typed, &field, utc, format)
+                .map_err(|e| crate::engine_error(&e))?;
+            texts.extend(
+                written
+                    .as_string::<i32>()
+                    .iter()
+                    .map(|t| t.map(str::to_string)),
+            );
+        }
+        Ok(texts)
+    }
 }
 
 /// A decimal's unscaled value with its point put in.
@@ -877,17 +939,22 @@ pub fn parquet(
             names: Vec::new(),
             values: Vec::new(),
             rows: 0,
+            moments: Vec::new(),
         });
     };
     let schema = first.schema();
     let names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
     let mut values = vec![Vec::new(); names.len()];
+    let mut moments = vec![Vec::new(); names.len()];
     let mut rows = 0;
     for batch in batches {
         rows += batch.num_rows();
-        for ((name, column), out) in names.iter().zip(batch.columns()).zip(&mut values) {
+        for (at, (name, column)) in names.iter().zip(batch.columns()).enumerate() {
             if wanted(name) {
-                out.extend(column_text(file, name, column, binary_as_text)?);
+                values[at].extend(column_text(file, name, column, binary_as_text)?);
+                if column.data_type().is_temporal() {
+                    moments[at].push(column.clone());
+                }
             }
         }
     }
@@ -895,6 +962,7 @@ pub fn parquet(
         names,
         values,
         rows,
+        moments,
     })
 }
 

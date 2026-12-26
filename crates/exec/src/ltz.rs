@@ -55,6 +55,7 @@ use crate::date_trunc::{civil_from_days, instant, local};
 use crate::detect;
 use crate::lazy;
 use crate::outer_refs;
+use crate::plan_widths;
 use crate::session_formats::OWN_TEXT;
 use crate::widths::{self, Width};
 
@@ -524,7 +525,8 @@ pub(crate) fn rewrite(
     // below it have taken.
     let promoted = outer_refs::transform_up(marked, promote)?;
     // The engine adds its implied casts while it optimizes; add them now.
-    let coerced = TypeCoercion::new().analyze(promoted.data, &ConfigOptions::default())?;
+    let cast = plan_widths::branches_cast(promoted.data)?;
+    let coerced = TypeCoercion::new().analyze(cast, &ConfigOptions::default())?;
     let rewritten = coerced.transform_up_with_subqueries(|node| {
         let schema = input_schema(&node)?;
         let node = match node {
@@ -550,7 +552,7 @@ pub(crate) fn rewrite(
         .transform_up_with_subqueries(|node| read_texts(node, time_zone, false))?;
     let read = read.data.transform_up_with_subqueries(positions_as_keys)?;
     // Coercion rebuilds a `UNION`'s columns, so give them their widths again.
-    crate::plan_widths::widest(read.data)
+    plan_widths::widest(read.data)
 }
 
 /// An aggregate's keys, those of a `ROLLUP`, `CUBE` or `GROUPING SETS` as they
@@ -940,7 +942,7 @@ fn zoned_union(union: Union) -> Result<Transformed<LogicalPlan>> {
     if !stale && !union.inputs.iter().any(|input| lacks(input)) {
         return Ok(Transformed::no(LogicalPlan::Union(union)));
     }
-    // A `DATE` has no fraction digits, so the other branches' scale stands.
+    // A `DATE` or a string has no scale, so the other branches' stands.
     let tag = Arc::new(widths::tag_function());
     let inputs = union
         .inputs
@@ -957,7 +959,7 @@ fn zoned_union(union: Union) -> Result<Transformed<LogicalPlan>> {
                     let column = Expr::Column(Column::new(qualifier.cloned(), f.name()));
                     if *z && needs_zone(f.data_type(), &ltz_type()) {
                         let mut cast = Expr::Cast(Cast::new(Box::new(column), ltz_type()));
-                        if *f.data_type() == DataType::Date32 {
+                        if *f.data_type() == DataType::Date32 || is_text(f.data_type()) {
                             cast = widths::tag(&tag, cast, Some(Width::Ltz(0)));
                         }
                         cast.alias_qualified(qualifier.cloned(), f.name())

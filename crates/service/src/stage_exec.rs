@@ -22,7 +22,7 @@ use snowmock_catalog::parameters;
 use snowmock_catalog::{CatalogObject, LoadedFile, Table};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value, civil};
 use snowmock_exec::load::{self, Compression, CsvFormat, JsonFormat};
-use snowmock_exec::{ColumnSpec, HeldColumn, HeldTable};
+use snowmock_exec::{ColumnSpec, HeldColumn, HeldTable, SessionFormats};
 use snowmock_sql::stage::{
     CopyField, CopyInto, CopyItem, Get, InferSchema, List, OptionValue, Options, Put, Remove,
     StageLocation, StageRef, format_options, list_items, object_name,
@@ -753,7 +753,7 @@ fn parquet_rows(
     file: &str,
     bytes: Vec<u8>,
     binary_as_text: bool,
-    plan: &Plan,
+    (plan, targets, formats): (&Plan, &[(&str, SfType)], &SessionFormats),
     into: &mut Loading<'_>,
     texts: &dyn Fn(usize) -> bool,
 ) -> SfResult<u64> {
@@ -789,7 +789,7 @@ fn parquet_rows(
         match found {
             // A column the file doesn't have is NULL in every row.
             None => column.extend(std::iter::repeat_n(None, columns.rows)),
-            Some(at) => column.extend(columns.values[at].iter().cloned()),
+            Some(at) => column.extend(columns.cells(at, targets[index].1, formats)?),
         }
     }
     Ok(u64::try_from(columns.rows).unwrap_or(u64::MAX))
@@ -1386,8 +1386,14 @@ fn read_files(
             }
             FileFormat::Json(json) => json_rows(origin, bytes, *json, job.plan, into)?,
             FileFormat::Parquet(options) => {
-                let rows =
-                    parquet::copy_rows(origin, bytes, *options, (job.plan, job.typed), into)?;
+                let rows = parquet::copy_rows(
+                    origin,
+                    bytes,
+                    *options,
+                    (job.plan, job.typed),
+                    &job.formats,
+                    into,
+                )?;
                 FileLoad::Loaded {
                     parsed: rows,
                     loaded: rows,
@@ -1953,6 +1959,7 @@ impl CatalogExec<'_> {
             plan: &plan,
             stage: &stage,
             typed: &typed,
+            formats: crate::formats(self.session_parameters),
             purge: options.purge,
         };
         let tolerant = options.on_error != OnError::Abort || options.validation.is_some();
@@ -4279,6 +4286,79 @@ mod tests {
     }
 
     /// Recorded on Snowflake 10.44 on 2026-12-25 (#355).
+    /// Recorded 2026-12-26 (query 01c9513e-c805-afd5-0006-11ba000e8dda).
+    #[test]
+    fn copy_keeps_the_dates_of_a_parquet_file_in_any_format() {
+        use arrow::array::{
+            ArrayRef, Date32Array, RecordBatch, StringArray, Time64MicrosecondArray,
+            TimestampMicrosecondArray,
+        };
+        let f = Fixture::new();
+        let time = (6 * 3600 + 7 * 60 + 8) * 1_000_000;
+        let columns: Vec<(&str, ArrayRef)> = vec![
+            ("D", Arc::new(Date32Array::from(vec![Some(20_546), None]))),
+            (
+                "T",
+                Arc::new(Time64MicrosecondArray::from(vec![Some(time), None])),
+            ),
+            (
+                "N",
+                Arc::new(TimestampMicrosecondArray::from(vec![
+                    Some(20_546 * 86_400_000_000 + time),
+                    None,
+                ])),
+            ),
+            (
+                "S",
+                Arc::new(StringArray::from(vec![Some("2026-04-03"), None])),
+            ),
+        ];
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let bytes = snowmock_storage::stage::write_parquet(&batch).unwrap();
+        f.put_bytes("PUT file:///d.parquet @s", "d.parquet", bytes);
+        f.run("create table x (d date, t time, n timestamp_ntz, s date)");
+        f.run("create table y (d varchar, t varchar, n varchar, s varchar)");
+        f.run(
+            "alter session set date_input_format = 'YYYY-DD-MM' time_input_format = 'HH24.MI.SS' \
+             timestamp_input_format = 'DD.MM.YYYY HH24:MI:SS'",
+        );
+        let parquet = "FILE_FORMAT = (TYPE = PARQUET) FORCE = TRUE";
+        let sources = [
+            format!("@s/d.parquet {parquet} MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE"),
+            format!("(SELECT $1:D, $1:T, $1:N, $1:S FROM @s/d.parquet) {parquet}"),
+        ];
+        for source in &sources {
+            f.run(&format!("COPY INTO x FROM {source}"));
+        }
+        let typed =
+            "select d::varchar, t::varchar, n::varchar, s::varchar from x where d is not null";
+        let rows = f.texts(typed);
+        assert_eq!(rows.len(), 2);
+        // Only the text is read in the session's format.
+        for row in rows {
+            let want = [
+                "2026-04-03",
+                "06:07:08",
+                "2026-04-03 06:07:08.000",
+                "2026-03-04",
+            ];
+            assert_eq!(row, want);
+        }
+        f.run(
+            "alter session set date_output_format = 'DD/MM/YY' time_output_format = 'HH24-MI' \
+             timestamp_ntz_output_format = 'YY'",
+        );
+        for source in &sources {
+            f.run(&format!("COPY INTO y FROM {source}"));
+        }
+        let rows = f.texts("select * from y where d is not null");
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row, ["03/04/26", "06-07", "26", "2026-04-03"]);
+        }
+        assert_eq!(f.texts("select count(*) from y where d is null"), [["2"]]);
+    }
+
     #[test]
     fn copy_reads_dates_in_the_sessions_formats() {
         let f = Fixture::new();

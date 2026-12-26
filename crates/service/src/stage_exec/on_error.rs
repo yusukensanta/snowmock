@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use snowmock_catalog::LoadedFile;
 use snowmock_core::{SfError, SfResult, SfType, Value};
-use snowmock_exec::{ColumnSpec, HeldColumn, load, refused};
+use snowmock_exec::{ColumnSpec, HeldColumn, SessionFormats, load, refused};
 use snowmock_sql::Compiled;
 use snowmock_sql::stage::{CopyInto, OptionValue};
 use snowmock_storage::stage::StageStore;
@@ -279,6 +279,8 @@ pub(super) struct Job<'a> {
     pub(super) plan: &'a Plan,
     pub(super) stage: &'a Stage,
     pub(super) typed: &'a [(&'a str, SfType)],
+    /// The session's formats.
+    pub(super) formats: SessionFormats,
     pub(super) purge: bool,
 }
 
