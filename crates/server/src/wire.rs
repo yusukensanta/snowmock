@@ -10,6 +10,7 @@ use snowmock_protocol::{ColumnMeta, NameValue, SfTypeName, encode};
 use std::collections::BTreeMap;
 
 use crate::client::Client;
+use crate::go_names;
 use snowmock_core::{SfError, SfResult};
 use snowmock_protocol::query::{BindValue, Binding};
 use snowmock_service::{
@@ -38,7 +39,7 @@ pub(crate) fn session_parameters(
             STAGE_ARRAY_BINDING_THRESHOLD,
         ),
     ];
-    if client.jdbc {
+    if client == Client::Jdbc {
         parameters.push(NameValue::new("AUTOCOMMIT", autocommit));
     }
     parameters
@@ -230,7 +231,7 @@ pub(crate) fn upload_response(
 ) -> UploadResponseData {
     let session = session_info(&out.context);
     let presigned_url = client
-        .presigned_urls
+        .presigned_urls()
         .then(|| upload_url(upload, base, client));
     UploadResponseData {
         command: "UPLOAD".to_string(),
@@ -279,17 +280,33 @@ fn file_url(base: &str, location: &str, name: &str) -> String {
 /// not found and says why. `[` is also taken for a file's own name when there
 /// is no directory, since `a[1].csv` is a common one.
 fn upload_url(upload: &Upload, base: &str, client: Client) -> String {
+    let is_drive = |path: &str| path.as_bytes().get(1) == Some(&b':');
     let source = upload.source.as_str();
-    let drive = source.as_bytes().get(1) == Some(&b':');
+    // `file:///C:\...`: the slash is not part of the path.
+    let source = source
+        .strip_prefix('/')
+        .filter(|s| is_drive(s))
+        .unwrap_or(source);
+    let drive = is_drive(source);
     let local = drive || source.starts_with('/') || source.contains('\\');
-    let (dir, name) = if client.jdbc && !local {
+    // `uploadStream` of JDBC takes names with directories.
+    let (dir, name) = if client == Client::Jdbc && !local {
         ("", source)
+    } else if client == (Client::Go { windows: false }) {
+        // A backslash is an escape in a pattern.
+        source.rsplit_once('/').unwrap_or(("", source))
     } else {
         source.rsplit_once(['/', '\\']).unwrap_or(("", source))
     };
-    if name.contains(['*', '?']) || (!dir.is_empty() && name.contains('[')) {
+    let one_file = if matches!(client, Client::Go { .. }) {
+        go_names::uploaded(name)
+    } else {
+        let pattern = name.contains(['*', '?']) || (!dir.is_empty() && name.contains('['));
+        (!pattern).then_some(name)
+    };
+    let Some(name) = one_file else {
         return format!("{base}/snowmock-needs-one-PUT-for-each-file-from-this-connector");
-    }
+    };
     let mut url = file_url(base, &upload.location, name);
     if !upload.overwrite {
         url.push_str(crate::storage::ONLY_NEW);
@@ -302,8 +319,8 @@ fn upload_url(upload: &Upload, base: &str, client: Client) -> String {
 fn stage_info(location: &str, base: &str, client: Client) -> StageInfo {
     // Not a secret: snowmock checks no credentials (SECURITY.md). With a
     // token such a driver would go to `end_point`, which it can't use.
-    let token =
-        (!client.presigned_urls).then(|| ("GCS_ACCESS_TOKEN".to_string(), "snowmock".to_string()));
+    let token = (!client.presigned_urls())
+        .then(|| ("GCS_ACCESS_TOKEN".to_string(), "snowmock".to_string()));
     StageInfo {
         location_type: "GCS".to_string(),
         location: location.to_string(),
@@ -330,7 +347,7 @@ pub(crate) fn download_response(
         local_location: download.target.clone(),
         parallel: download.parallel,
         stage_info: stage_info(&download.location, base, client),
-        presigned_urls: client.presigned_urls.then(|| {
+        presigned_urls: client.download_urls().then(|| {
             let files = download.files.iter();
             files
                 .map(|file| file_url(base, &download.location, file))

@@ -253,7 +253,15 @@ mod conformance {
             old: name("P"),
             new: name("Q"),
             key: Some(("PK".into(), "NEW".into())),
+            made: vec![3],
         };
+        // Keys of another table that has the name.
+        let other = Renamed {
+            made: vec![1, 4],
+            ..renamed.clone()
+        };
+        store.follow_renamed(&other).unwrap();
+        assert_eq!(found(), child);
         store.follow_renamed(&renamed).unwrap();
         child.constraints[0] = foreign("A", "Q", "NEW");
         child.constraints[1] = foreign("B", "Q", "U");

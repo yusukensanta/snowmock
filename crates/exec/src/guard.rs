@@ -1467,7 +1467,11 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
             }
         }
         // A path that isn't valid fails whatever the row, and text can be made of any value.
-        "snowmock_variant_key" | "snowmock_variant_count_key" | "get" => Class::Plain,
+        "snowmock_variant_key"
+        | "snowmock_variant_count_key"
+        | "snowmock_variant_greatest"
+        | "snowmock_variant_least"
+        | "get" => Class::Plain,
         "get_path" if literal(1).is_some() => Class::Plain,
         // The cast of a `VARIANT` to the type that the second argument names.
         "snowmock_variant_scalar" => match literal(1).and_then(|to| to.try_as_str().flatten()) {
