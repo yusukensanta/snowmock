@@ -76,7 +76,7 @@ References: [CREATE DATABASE](https://docs.snowflake.com/en/sql-reference/sql/cr
 - `SHOW ... HISTORY`, `CLONE`, `CREATE TABLE ... AS SELECT`/`LIKE`, check constraints, and most `ALTER TABLE` actions other than add column, drop column, rename, set or unset a comment, and add, rename and drop constraint are not supported (`SNOWMOCK-0001`).
 - `COMMENT ON DATABASE` and `COMMENT ON SCHEMA` are not supported (`SNOWMOCK-0001`); they work on Snowflake.
 - `ALTER VIEW … ALTER COLUMN … COMMENT` is accepted and does nothing, for a column that doesn't exist too, which is `000904` on Snowflake. There it also changes a table that is named as a view.
-- `ALTER TABLE` of a view: `RENAME TO` renames the view on Snowflake, and says here that there is no such table. For adding, dropping and commenting the errors are the recorded ones (`002203`, `001434`).
+- `ALTER TABLE` of a view: `RENAME TO` renames the view on Snowflake. Here there is no such table, so that with `IF EXISTS` it succeeds and does nothing. The other changes have the recorded errors (`002203`, `001434`, `001450`).
 - An unqualified target of `ALTER TABLE ... RENAME TO` stays in the table's own schema.
 - `ADD COLUMN` follows the recorded rules (#153). See [micro-partitions](micro-partitions.md) for how existing rows read the new column.
   - Its DEFAULT must be a literal, possibly in parentheses or with a minus sign (`002263` otherwise).

@@ -162,7 +162,7 @@ fn comparable(answer: &str) -> String {
     {
         return text.into();
     }
-    // Where the parser stops, and what it says.
+    // Where a parser stops, and what it says: sqlparser, or one of our own.
     if answer.starts_with("ERR 1003 ") && answer.contains("\nsyntax error: ") {
         return "ERR 1003".into();
     }

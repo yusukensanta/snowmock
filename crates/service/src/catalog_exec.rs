@@ -155,14 +155,15 @@ fn of_a_view(change: &TableChange) -> Option<SfError> {
         TableChange::CommentColumns(columns) if columns.iter().all(|c| c.at.is_none()) => {
             Some(found_type("VIEW", "TABLE"))
         }
-        TableChange::CommentColumns(_) | TableChange::DropConstraint(_) => Some(SfError::new(
+        TableChange::CommentColumns(_)
+        | TableChange::AddConstraint(_)
+        | TableChange::DropConstraint(_) => Some(SfError::new(
             "001434",
             "42601",
             "SQL compilation error:\ncannot use ALTER TABLE on a view; use ALTER VIEW instead",
         )),
-        TableChange::RenameTo(_)
-        | TableChange::AddConstraint(_)
-        | TableChange::RenameConstraint { .. } => None,
+        TableChange::RenameConstraint { old, .. } => Some(constraint::no_constraint(old)),
+        TableChange::RenameTo(_) => None,
     }
 }
 
@@ -788,12 +789,13 @@ impl CatalogExec<'_> {
         if_exists: bool,
     ) -> SfResult<Output> {
         let is_view = key.kind == "VIEW";
-        if is_view
-            && matches!(action, ObjectAlter::Set(_) | ObjectAlter::Unset(_))
-            && let (Some(d), Some(s)) = (&key.database, &key.schema)
-            && self.store.table(d, s, &key.name)?.is_some()
-        {
-            return Err(found_type("TABLE", "VIEW"));
+        if is_view && let (Some(d), Some(s)) = (&key.database, &key.schema) {
+            self.require_schema(d, s)?;
+            if matches!(action, ObjectAlter::Set(_) | ObjectAlter::Unset(_))
+                && self.store.table(d, s, &key.name)?.is_some()
+            {
+                return Err(found_type("TABLE", "VIEW"));
+            }
         }
         if if_exists {
             return Ok(Output::status(SUCCESS));
@@ -1176,6 +1178,7 @@ impl CatalogExec<'_> {
         // an identity column's sequence in between would have its move undone.
         let _no_values_meanwhile = sequence::hold();
         let Some(mut table) = self.store.table(&d, &s, &t)? else {
+            self.require_schema(&d, &s)?;
             if self.is_view(name, "ALTER TABLE")?
                 && let Some(e) = changes.first().and_then(of_a_view)
             {

@@ -105,17 +105,14 @@ fn is_text(c: &mut Cursor<'_>) -> SfResult<String> {
 fn column(c: &mut Cursor<'_>, if_exists: bool) -> SfResult<Compiled> {
     let (line, position) = c.location();
     let start = c.pos;
-    let Ok(ObjName(mut parts)) = name(c, 4) else {
-        return Err(if c.pos == start {
-            syntax("expected the name of a column")
-        } else {
-            SfError::new(
-                "002043",
-                "02000",
-                "SQL compilation error:\nObject does not exist, or operation cannot be performed.",
-            )
-        });
-    };
+    let ObjName(mut parts) = name(c, usize::MAX)?;
+    if parts.len() > 4 {
+        return Err(SfError::new(
+            "002043",
+            "02000",
+            "SQL compilation error:\nObject does not exist, or operation cannot be performed.",
+        ));
+    }
     let written = c.text_between(start, c.pos);
     let comment = is_text(c)?;
     let column = parts.pop().unwrap_or_default();
@@ -251,6 +248,33 @@ mod tests {
         assert_eq!(ty.name, "VIEW");
         let set = BTreeMap::from([("COMMENT".to_string(), "x".to_string())]);
         assert_eq!(action, ObjectAlter::Set(set));
+    }
+
+    #[test]
+    fn comment_on_column_names_the_table_and_the_column() {
+        let Ok(Compiled::AlterTable {
+            name,
+            if_exists,
+            changes,
+        }) = compile("comment if exists on column s.t.\"c\" is $$x$$")
+        else {
+            panic!("a column's comment");
+        };
+        assert_eq!(name, ObjName(vec!["S".into(), "T".into()]));
+        assert!(if_exists);
+        let expected = ColumnComment {
+            column: "c".into(),
+            comment: Some("x".into()),
+            at: None,
+        };
+        assert_eq!(changes, [TableChange::CommentColumns(vec![expected])]);
+        for (sql, code) in [
+            ("comment on column 'x' is 'y'", "001003"),
+            ("comment on column (a) is 'y'", "001003"),
+            ("comment on column a.b.c.d.e is 'y'", "002043"),
+        ] {
+            assert_eq!(compile(sql).unwrap_err().code, code, "{sql}");
+        }
     }
 
     #[test]

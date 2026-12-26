@@ -45,6 +45,9 @@ View '~NOSUCH' does not exist or not authorized.
 > comment on column ~ca."low" is 'c2'
 [{"status":"Statement executed successfully."}]
 
+> select column_name, comment from SNOWMOCK_CLAUDE_DB.INFORMATION_SCHEMA.COLUMNS where table_name = 'CA' order by ordinal_position
+[{"COLUMN_NAME":"ID","COMMENT":"c1"},{"COLUMN_NAME":"low","COMMENT":"c2"}]
+
 > comment on column ~ca.nope is 'c2'
 ERR 2001 02000 SQL compilation error:
 Object 'NOPE' does not exist or not authorized.
@@ -306,3 +309,47 @@ ok
 
 > comment on column ~tca.id is 'tc'
 [{"status":"Statement executed successfully."}]
+
+> comment on column nosch.ca.id is 'x'
+ERR 2003 02000 SQL compilation error:
+Schema 'SNOWMOCK_CLAUDE_DB.NOSCH' does not exist or not authorized.
+
+> comment on column SNOWMOCK_CLAUDE_DB.nosch.ca.id is 'x'
+ERR 2003 02000 SQL compilation error:
+Schema 'SNOWMOCK_CLAUDE_DB.NOSCH' does not exist or not authorized.
+
+> comment on table nosch.ca is 'x'
+ERR 2003 02000 SQL compilation error:
+Schema 'SNOWMOCK_CLAUDE_DB.NOSCH' does not exist or not authorized.
+
+> comment if exists on table nosch.ca is 'x'
+ERR 2003 02000 SQL compilation error:
+Schema 'SNOWMOCK_CLAUDE_DB.NOSCH' does not exist or not authorized.
+
+> comment if exists on column nosch.ca.id is 'x'
+ERR 2003 02000 SQL compilation error:
+Schema 'SNOWMOCK_CLAUDE_DB.NOSCH' does not exist or not authorized.
+
+> comment on view nosch.ca is 'x'
+ERR 2003 02000 SQL compilation error:
+Schema 'SNOWMOCK_CLAUDE_DB.NOSCH' does not exist or not authorized.
+
+> alter table nosch.ca set comment = 'x'
+ERR 2003 02000 SQL compilation error:
+Schema 'SNOWMOCK_CLAUDE_DB.NOSCH' does not exist or not authorized.
+
+> alter table nosch.ca add column b int
+ERR 2003 02000 SQL compilation error:
+Schema 'SNOWMOCK_CLAUDE_DB.NOSCH' does not exist or not authorized.
+
+> alter table if exists ~cv add constraint u unique (id)
+ERR 1434 42601 SQL compilation error:
+cannot use ALTER TABLE on a view; use ALTER VIEW instead
+
+> alter table ~cv add constraint u unique (id)
+ERR 1434 42601 SQL compilation error:
+cannot use ALTER TABLE on a view; use ALTER VIEW instead
+
+> alter table ~cv rename constraint u to w
+ERR 1450 42601 SQL compilation error:
+constraint 'U' does not exist
