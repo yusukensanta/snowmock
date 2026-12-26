@@ -1213,6 +1213,31 @@ fn computes(plan: &Plan) -> bool {
         .any(|s| matches!(s, Source::Expr(..) | Source::Field(_, true))))
 }
 
+/// The files that `list` selects, with their bytes, for a statement that reads
+/// them without keeping others out. A file that was removed since it was listed
+/// makes it list once more: the answer is then that of a moment later. A file
+/// that is listed and can't be read is an error, never fewer rows.
+fn read_listed(
+    stages: &StageStore,
+    mut list: impl FnMut() -> SfResult<Vec<Selected>>,
+) -> SfResult<Vec<(Selected, Vec<u8>)>> {
+    let mut again = true;
+    'listing: loop {
+        let mut read = Vec::new();
+        for file in list()? {
+            match stages.read_if_there(&file.file.key)? {
+                Some(bytes) => read.push((file, bytes)),
+                None if again && stages.head(&file.file.key)?.is_none() => {
+                    again = false;
+                    continue 'listing;
+                }
+                None => return Err(remote_file_not_found(&file.shown)),
+            }
+        }
+        return Ok(read);
+    }
+}
+
 /// The target columns of a `COPY` with their types.
 fn typed_columns<'a>(table: &Table, columns: &[&'a str]) -> SfResult<Vec<(&'a str, SfType)>> {
     columns
@@ -2077,10 +2102,11 @@ impl CatalogExec<'_> {
             ));
         };
         let mut found: Vec<Inferred> = Vec::new();
-        let files = select(stages, &stage, &location.path, None)?;
-        for file in &files {
+        let mut files = read_listed(stages, || select(stages, &stage, &location.path, None))?;
+        let count = files.len();
+        for (file, bytes) in &mut files {
             let name = stage.path(&file.file);
-            let schema = parquet_schema(stages.read(&file.file.key)?).ok_or_else(|| {
+            let schema = parquet_schema(std::mem::take(bytes)).ok_or_else(|| {
                 SfError::not_supported(format!(
                     "INFER_SCHEMA from a file that can't be read as Parquet ('{name}')"
                 ))
@@ -2122,7 +2148,7 @@ impl CatalogExec<'_> {
                     text(c.name.clone()),
                     text(c.ty.clone()),
                     // A column that some file lacks can be NULL (recorded).
-                    Value::Boolean(c.nullable || c.files.len() < files.len()),
+                    Value::Boolean(c.nullable || c.files.len() < count),
                     // As recorded, the name is not quoted, whatever is in it.
                     text(format!("$1:{}::{}", c.name, c.ty)),
                     text(c.files.join(", ")),
@@ -3067,9 +3093,14 @@ impl Service {
     /// # Errors
     /// For a key that is not a file key, or when storage fails.
     pub fn stage_read(&self, key: &str) -> SfResult<Option<(StagedFile, Vec<u8>)>> {
-        match self.stages.head(key)? {
-            Some(file) => Ok(Some((file, self.stages.read(key)?))),
-            None => Ok(None),
+        let Some(file) = self.stages.head(key)? else {
+            return Ok(None);
+        };
+        match self.stages.read_if_there(key)? {
+            Some(bytes) => Ok(Some((file, bytes))),
+            // Removed just now, or listed without its bytes.
+            None if self.stages.head(key)?.is_none() => Ok(None),
+            None => Err(remote_file_not_found(key)),
         }
     }
 }
