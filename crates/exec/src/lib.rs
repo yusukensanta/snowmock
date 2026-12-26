@@ -4250,6 +4250,89 @@ mod tests {
         assert_eq!(res.rows.len(), 1);
     }
 
+    /// A string beside a number in a set operation is converted to a number
+    /// (recorded 2026-12-26, #231).
+    #[test]
+    fn a_set_operation_converts_a_string_to_a_number() {
+        const T: &str = "select cast('3.123456789' as varchar) v";
+        const I: &str = "select cast(1 as int) v";
+        const N: &str = "select cast(2.5 as decimal(10,2)) v";
+        const F: &str = "select cast(1.5 as double) v";
+        let engine = Engine::new(PartitionStore::in_memory());
+        let n = |unscaled, scale| Value::Number { unscaled, scale };
+        let run = |sql: &str| {
+            let res = engine
+                .query(sql, vec![], T0)
+                .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+            let mut rows: Vec<Value> = res.rows.into_iter().map(|mut r| r.remove(0)).collect();
+            rows.sort_by_key(|v| format!("{v:?}"));
+            (res.columns[0].ty.to_string(), rows)
+        };
+        for (sql, ty) in [
+            (format!("{I} union all {T}"), "NUMBER(38,5)"),
+            (format!("{T} union {I}"), "NUMBER(38,5)"),
+            (format!("{N} union all {T}"), "NUMBER(18,5)"),
+            (format!("{F} union all {T}"), "FLOAT"),
+            (format!("{T} union all {I} union all {F}"), "FLOAT"),
+            (
+                format!("{T} union all {I} union all select cast(1 as decimal(19,9))"),
+                "NUMBER(38,9)",
+            ),
+            (format!("{I} union all select '2.50'"), "NUMBER(38,1)"),
+            ("select 1 v union all select '1e3'".into(), "NUMBER(4,0)"),
+            (
+                "select 1 v union all select ' -0.50 '".into(),
+                "NUMBER(18,5)",
+            ),
+            (
+                "select '0.1234567' v union all select 12".into(),
+                "NUMBER(9,7)",
+            ),
+            (
+                "select 1 v union all select cast(null as varchar) union all select '2.25'".into(),
+                "NUMBER(3,2)",
+            ),
+        ] {
+            assert_eq!(run(&sql).0, ty, "{sql}");
+        }
+        assert_eq!(
+            run(&format!("{I} union all {T}")).1,
+            [n(100_000, 5), n(312_346, 5)]
+        );
+        assert_eq!(
+            run(&format!(
+                "{T} intersect select cast(3.123456789 as decimal(19,9))"
+            ))
+            .1,
+            [n(3_123_456_789, 9)]
+        );
+        assert_eq!(run(&format!("{T} except {N}")).1, [n(312_346, 5)]);
+        for sql in [
+            "select 1 v union all select 'a'",
+            "select 1 v union all select ''",
+            "select 1 v union all select cast('a' as varchar)",
+        ] {
+            let err = engine.query(sql, vec![], T0).unwrap_err();
+            assert_eq!(err.code, "100038", "{sql}: {err:?}");
+        }
+        // What is written around the column gets the number as text.
+        let text = |v: &str| Value::Text(v.into());
+        let around = format!("from ({I} union all {T})");
+        assert_eq!(
+            run(&format!("select upper(v) {around}")).1,
+            [text("1.00000"), text("3.12346")]
+        );
+        assert_eq!(
+            run(&format!("select v || 'x' {around} where v = 1")).1,
+            [text("1.00000x")]
+        );
+        assert_eq!(
+            run(&format!("select upper(max(v)) {around}")).1,
+            [text("3.12346")]
+        );
+        assert_eq!(run(&format!("select sum(v) {around}")).1, [n(412_346, 5)]);
+    }
+
     /// `MEDIAN` reads every value, or fails as Snowflake does (recorded
     /// 2026-12-23).
     #[test]
