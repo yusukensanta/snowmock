@@ -31,10 +31,11 @@ use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::utils::AggregateOrderSensitivity;
 use datafusion::logical_expr::{
     Accumulator, AggregateUDF, AggregateUDFImpl, EmitTo, GroupsAccumulator, ReversedUDAF,
-    SetMonotonicity, Signature, StatisticsArgs,
+    SetMonotonicity, Signature, StatisticsArgs, Volatility,
 };
 use snowmock_core::SfError;
 
+use crate::aggregates::coerced;
 use crate::arith::MAX_PRECISION;
 
 /// The type that integers are added in.
@@ -58,6 +59,7 @@ pub(crate) fn function(purpose: Use) -> AggregateUDF {
     AggregateUDF::from(Sum {
         engine: sum_udaf(),
         purpose,
+        signature: Signature::user_defined(Volatility::Immutable),
     })
 }
 
@@ -65,6 +67,7 @@ pub(crate) fn function(purpose: Use) -> AggregateUDF {
 struct Sum {
     engine: Arc<AggregateUDF>,
     purpose: Use,
+    signature: Signature,
 }
 
 fn error(code: &str, sqlstate: &str, message: impl Into<String>) -> DataFusionError {
@@ -129,7 +132,17 @@ impl AggregateUDFImpl for Sum {
     }
 
     fn signature(&self) -> &Signature {
-        self.engine.signature()
+        &self.signature
+    }
+
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        // A string is read as a `FLOAT` (recorded 2026-12-26, #569).
+        if let [ty] = types
+            && ty.is_string()
+        {
+            return Ok(vec![DataType::Float64]);
+        }
+        coerced(&self.engine, types)
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {

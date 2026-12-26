@@ -4,8 +4,8 @@
 //! argument's type, so the middle of two whole numbers was cut to one; here it
 //! computes in 256 bits, at the result's scale, so that no value is lost. A
 //! median that does not fit the result fails `100046`, and a result scale past
-//! 38 fails `001814`, as on Snowflake (recorded 2026-12-23). Other types go to
-//! the engine unchanged.
+//! 38 fails `001814`, as on Snowflake (recorded 2026-12-23). A string's median
+//! is that of [`crate::percentile`]. Other types go to the engine unchanged.
 
 use std::cmp::min;
 use std::sync::Arc;
@@ -17,20 +17,25 @@ use datafusion::common::{ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::functions_aggregate::median::median_udaf;
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
-use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, Signature};
+use datafusion::logical_expr::{
+    Accumulator, AggregateUDF, AggregateUDFImpl, Signature, Volatility,
+};
 use snowmock_core::SfError;
 
+use crate::aggregates::coerced;
 use crate::arith::MAX_PRECISION;
+use crate::percentile::{self, Ordered};
 
 /// The engine's `median` with Snowflake's types for fixed-point numbers.
 pub(crate) fn function() -> AggregateUDF {
     AggregateUDF::from(Median {
         engine: median_udaf(),
+        signature: Signature::user_defined(Volatility::Immutable),
     })
 }
 
 /// The result's precision and scale for a `NUMBER(p,s)`.
-fn result_type(p: u8, s: i8) -> Result<(u8, i8)> {
+pub(crate) fn result_type(p: u8, s: i8) -> Result<(u8, i8)> {
     let digits = p.saturating_add(3);
     let scale = s.saturating_add(3);
     if u8::try_from(scale).is_ok_and(|s| s > MAX_PRECISION) {
@@ -70,6 +75,7 @@ fn widened(fields: &[FieldRef]) -> Vec<FieldRef> {
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Median {
     engine: Arc<AggregateUDF>,
+    signature: Signature,
 }
 
 impl AggregateUDFImpl for Median {
@@ -78,7 +84,16 @@ impl AggregateUDFImpl for Median {
     }
 
     fn signature(&self) -> &Signature {
-        self.engine.signature()
+        &self.signature
+    }
+
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        if let [ty] = types
+            && ty.is_string()
+        {
+            return Ok(vec![DataType::Utf8]);
+        }
+        coerced(&self.engine, types)
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
@@ -87,11 +102,16 @@ impl AggregateUDFImpl for Median {
                 let (precision, scale) = result_type(*p, *s)?;
                 Ok(DataType::Decimal128(precision, scale))
             }
+            Some(DataType::Utf8) => Ok(percentile::TEXT_TYPE),
             _ => self.engine.return_type(arg_types),
         }
     }
 
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        if let Some(ty @ DataType::Utf8) = args.expr_fields.first().map(|f| f.data_type()) {
+            let median = Ordered::new(ty, &percentile::TEXT_TYPE, 0.5, false, args.is_distinct)?;
+            return Ok(Box::new(median));
+        }
         let Some(DataType::Decimal128(p, s)) = args.expr_fields.first().map(|f| f.data_type())
         else {
             return self.engine.accumulator(args);
@@ -110,6 +130,9 @@ impl AggregateUDFImpl for Median {
     }
 
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
+        if let Some(ty @ DataType::Utf8) = args.input_fields.first().map(|f| f.data_type()) {
+            return Ok(vec![percentile::state_field(args.name, ty)]);
+        }
         let input_fields = widened(args.input_fields);
         self.engine.state_fields(StateFieldsArgs {
             input_fields: &input_fields,

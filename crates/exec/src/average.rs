@@ -22,20 +22,19 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, AsArray};
 use arrow::compute::cast;
-use arrow::datatypes::{DataType, Decimal128Type, DecimalType, Field, FieldRef, i256};
+use arrow::datatypes::{DataType, Decimal128Type, DecimalType, FieldRef, i256};
 use datafusion::common::{ScalarValue, internal_err, not_impl_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::functions_aggregate::average::avg_udaf;
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawWindowExpr};
-use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::{
     Accumulator, AggregateUDF, AggregateUDFImpl, GroupsAccumulator, Signature, Volatility,
     WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition,
 };
 use snowmock_core::SfError;
 
-use crate::aggregates::{avg_type, operand};
+use crate::aggregates::{avg_type, coerced, operand};
 use crate::arith::MAX_PRECISION;
 use crate::sum::{self, Use, frame_overflow};
 
@@ -124,14 +123,13 @@ impl AggregateUDFImpl for Average {
         {
             return Ok(arg_types.to_vec());
         }
-        let fields: Vec<FieldRef> = arg_types
-            .iter()
-            .map(|t| Arc::new(Field::new("x", t.clone(), true)))
-            .collect();
-        Ok(fields_with_udf(&fields, self.engine.as_ref())?
-            .iter()
-            .map(|f| f.data_type().clone())
-            .collect())
+        // A string is read as a `FLOAT` (recorded 2026-12-26, #569).
+        if let [arg] = arg_types
+            && arg.is_string()
+        {
+            return Ok(vec![DataType::Float64]);
+        }
+        coerced(&self.engine, arg_types)
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
