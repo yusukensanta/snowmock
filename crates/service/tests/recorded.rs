@@ -276,6 +276,7 @@ macro_rules! recorded {
 }
 
 recorded! {
+    any_value_variant
     binary
     binary_functions
     binary_mixes

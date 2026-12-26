@@ -1097,12 +1097,19 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
             Expr::AggregateFunction(f)
                 if matches!(
                     f.func.name(),
-                    "count" | "min" | "max" | "first_value" | "last_value"
+                    "count" | "min" | "max" | "first_value" | "last_value" | "any_value"
                 ) && f.params.order_by.is_empty() => {}
             Expr::WindowFunction(w)
                 if matches!(
                     w.fun.name(),
-                    "count" | "min" | "max" | "first_value" | "last_value" | "lag" | "lead"
+                    "count"
+                        | "min"
+                        | "max"
+                        | "first_value"
+                        | "last_value"
+                        | "any_value"
+                        | "lag"
+                        | "lead"
                 ) => {}
             Expr::ScalarFunction(f) if MIXED.contains(&f.func.name()) => {
                 let results = usize::from(f.func.name() == "nvl2");
