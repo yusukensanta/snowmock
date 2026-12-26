@@ -34,6 +34,7 @@ mod ctes;
 mod ddl;
 mod ddl_text;
 mod default_value;
+mod describe_type;
 mod dml;
 mod dml_errors;
 mod double_dot;
@@ -959,6 +960,9 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
             (*transient, *comment) = (options.transient, options.comment);
         }
         return Ok(compiled);
+    }
+    if let Some(rest) = describe_type::take(sql) {
+        return compile(&rest?);
     }
     if let Some(compiled) = without_parser(sql) {
         return compiled;
