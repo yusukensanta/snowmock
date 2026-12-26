@@ -660,7 +660,7 @@ impl CatalogExec<'_> {
         picked: Picked,
         stages: &StageStore,
         mut into: Loading<'_>,
-    ) -> SfResult<Output> {
+    ) -> SfResult<Option<(Output, Vec<String>)>> {
         let mut done: Vec<(String, FileLoad)> = Vec::new();
         let mut loads: Vec<LoadedFile> = Vec::new();
         let mut keys: Vec<String> = Vec::new();
@@ -737,11 +737,9 @@ impl CatalogExec<'_> {
 
         into.loads = loads;
         let rows = !into.origins.is_empty();
-        self.insert_loaded(rows, job.copy, (job.plan, job.format, job.typed), into)?;
-        for key in purged {
-            stages.remove(&key)?;
-        }
-        Ok(copy_output(done))
+        let written =
+            self.insert_loaded(rows, job.copy, (job.plan, job.format, job.typed), into)?;
+        Ok(written.then(|| (copy_output(done), purged)))
     }
 
     /// `COPY` with a `VALIDATION_MODE`.

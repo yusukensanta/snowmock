@@ -1,0 +1,131 @@
+//! What Snowflake's lexer refuses and sqlparser does not: a `/*` with no end,
+//! which the statements about stages took for a comment to the end of the
+//! text, and `#`, which sqlparser reads as the start of a comment.
+//!
+//! This runs before every other reader of a statement, so that none of them
+//! acts on a statement Snowflake would not run (issue #563).
+
+use snowmock_core::{SfError, SfResult};
+
+/// # Errors
+/// `001003` / `42000` for the first `/*` without `*/`, or `#` outside a
+/// string, a quoted name, a comment and a stage location.
+pub(crate) fn check(sql: &str) -> SfResult<()> {
+    let mut at = 0;
+    // In the statements about stages a path keeps `(` and `,`.
+    let mut staged = None;
+    while let Some(c) = sql[at..].chars().next() {
+        let rest = &sql[at..];
+        at += match c {
+            // A local path in quotes has no escapes (`C:\dir\`).
+            '\'' if starts_with(&rest[1..], "file://") => {
+                rest[1..].find('\'').map_or(rest.len(), |end| end + 2)
+            }
+            '\'' => quoted(rest, '\'', true),
+            '"' => quoted(rest, '"', false),
+            '$' if rest.starts_with("$$") => rest[2..].find("$$").map_or(rest.len(), |end| end + 4),
+            '-' if rest.starts_with("--") => line(rest),
+            '/' if rest.starts_with("//") => line(rest),
+            '/' if rest.starts_with("/*") => match rest[2..].find("*/") {
+                Some(end) => end + 4,
+                None => return Err(refusal(sql, sql.len(), "parse", "near '<EOF>'")),
+            },
+            '#' => {
+                // Snowflake names the `#` and the character after it.
+                let found: String = rest.chars().take(2).collect();
+                let found = format!("unexpected '{found}'");
+                return Err(refusal(sql, at, "syntax", &found));
+            }
+            '@' => location(rest, staged == Some(true)),
+            // A word, so that `$$` inside a name opens no string.
+            c if c.is_alphabetic() || c == '_' => {
+                let word = rest
+                    .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+                    .unwrap_or(rest.len());
+                staged.get_or_insert_with(|| {
+                    ["put", "get", "list", "ls", "remove", "rm", "copy"]
+                        .iter()
+                        .any(|verb| rest[..word].eq_ignore_ascii_case(verb))
+                });
+                if starts_with(rest, "file://") {
+                    // Without quotes: up to whitespace, or to a location in
+                    // quotes that follows without one, as the Node.js driver
+                    // writes it.
+                    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                    rest[..end].find("'@").unwrap_or(end)
+                } else {
+                    word
+                }
+            }
+            c => c.len_utf8(),
+        };
+    }
+    Ok(())
+}
+
+fn starts_with(text: &str, start: &str) -> bool {
+    text.get(..start.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(start))
+}
+
+/// The length of the string or quoted name at the start of `text`. A doubled
+/// quote reads as two of them, one after the other. One without an end takes
+/// the rest, for the parser to refuse.
+fn quoted(text: &str, quote: char, escapes: bool) -> usize {
+    let mut chars = text.char_indices().skip(1);
+    while let Some((i, c)) = chars.next() {
+        if c == quote {
+            return i + 1;
+        }
+        if escapes && c == '\\' {
+            chars.next();
+        }
+    }
+    text.len()
+}
+
+/// The length of a `--` or `//` comment, without its line break.
+fn line(text: &str) -> usize {
+    text.find('\n').unwrap_or(text.len())
+}
+
+/// The length of a stage location, `@stage/path`, which can hold `#`, `/*` and
+/// quotes. It ends where [`crate::stage`] ends it.
+fn location(text: &str, staged: bool) -> usize {
+    let mut at = 1;
+    let mut in_path = false;
+    while let Some(c) = text[at..].chars().next() {
+        at += match c {
+            '"' if !in_path => quoted(&text[at..], '"', false),
+            ';' | ')' => break,
+            c if c.is_whitespace() => break,
+            ',' if !staged => break,
+            // The arguments of a location in a query: `@s(PATTERN => '..')`.
+            '(' if !staged || opens_arguments(&text[at + 1..]) => break,
+            c => {
+                in_path |= c == '/';
+                c.len_utf8()
+            }
+        };
+    }
+    at
+}
+
+/// Whether what follows a `(` is `)` or `name =>`.
+fn opens_arguments(text: &str) -> bool {
+    let text = text.trim_start();
+    let after = text.trim_start_matches(|c: char| c.is_ascii_alphabetic() || c == '_');
+    text.starts_with(')') || after.len() < text.len() && after.trim_start().starts_with("=>")
+}
+
+/// Snowflake's error at the byte `offset`: lines from 1, characters from 0.
+fn refusal(sql: &str, offset: usize, kind: &str, what: &str) -> SfError {
+    let before = &sql[..offset];
+    let line = before.matches('\n').count() + 1;
+    let position = before.rsplit('\n').next().unwrap_or(before).chars().count();
+    SfError::new(
+        "001003",
+        "42000",
+        format!("SQL compilation error:\n{kind} error line {line} at position {position} {what}."),
+    )
+}
