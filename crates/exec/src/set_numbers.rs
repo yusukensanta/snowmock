@@ -489,7 +489,7 @@ pub(crate) fn casts_floats(values: &Values) -> bool {
 
 /// The cells of a `VALUES` list that the engine casts from a `FLOAT` to its
 /// column's decimal, cast by [`checked`] instead.
-pub(crate) fn values(mut values: Values) -> Result<Values> {
+pub(crate) fn values(mut values: Values) -> Values {
     for row in &mut values.values {
         for (cell, field) in row.iter_mut().zip(values.schema.fields()) {
             if let Some((float, precision, scale)) = float_cast(cell, field.data_type()) {
@@ -497,7 +497,7 @@ pub(crate) fn values(mut values: Values) -> Result<Values> {
             }
         }
     }
-    Ok(values)
+    values
 }
 
 /// `float` as `NUMBER(precision, scale)`, which fails for a value that the type
@@ -520,7 +520,7 @@ struct Checked {
 }
 
 impl ScalarUDFImpl for Checked {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "snowmock_checked_number"
     }
 

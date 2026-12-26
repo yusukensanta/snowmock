@@ -67,7 +67,7 @@ pub(crate) fn widest(plan: LogicalPlan) -> Result<LogicalPlan> {
                         inputs: union.inputs,
                     })
                 }
-                LogicalPlan::Values(values) => LogicalPlan::Values(set_numbers::values(values)?),
+                LogicalPlan::Values(values) => LogicalPlan::Values(set_numbers::values(values)),
                 LogicalPlan::Join(join) if set_operation(&join) => {
                     let join = set_numbers::join(join)?;
                     let schema = widened(&join.schema, |i| {
