@@ -109,6 +109,7 @@ mod set_numbers;
 mod shift;
 mod sized;
 mod stored;
+mod stored_paths;
 mod strict_nulls;
 mod sum;
 mod summaries;
@@ -1280,6 +1281,7 @@ async fn plan(
     let plan = scalar_subqueries::check(plan)
         .and_then(concat::joined)
         .and_then(collecting::prepare)
+        .and_then(stored_paths::mark)
         .and_then(|p| variant::rewrite(p, &time.time_zone))
         .and_then(count_tuples::rewrite)
         .and_then(typed_texts::rewrite)

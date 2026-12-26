@@ -97,20 +97,29 @@ impl Sized {
     }
 }
 
-/// The length and `try` arguments, which the rewrite writes as literals.
-fn options(length: Option<&ScalarValue>, try_: Option<&ScalarValue>) -> Result<(usize, bool)> {
+/// The `try` argument of a cast that [`crate::stored_paths`] found on a path
+/// into a stored column: only an object or an array must fit.
+pub(crate) const STORED_PATH: &str = "path";
+
+/// The length, `try` and stored-path arguments, which the rewrites write as
+/// literals.
+fn options(
+    length: Option<&ScalarValue>,
+    try_: Option<&ScalarValue>,
+) -> Result<(usize, bool, bool)> {
     let length = match length {
         Some(ScalarValue::Int64(Some(n))) => usize::try_from(*n).ok(),
         _ => None,
     };
-    let try_ = match try_ {
-        Some(ScalarValue::Boolean(Some(b))) => Some(*b),
-        _ => None,
+    let (try_, path) = match try_ {
+        Some(ScalarValue::Boolean(Some(b))) => (Some(*b), false),
+        Some(ScalarValue::Utf8(Some(mark))) if mark == STORED_PATH => (Some(false), true),
+        _ => (None, false),
     };
     let (Some(length), Some(try_)) = (length, try_) else {
         return internal_err!("a sized cast takes a constant length and a constant try flag");
     };
-    Ok((length, try_))
+    Ok((length, try_, path))
 }
 
 fn sf(e: SfError) -> DataFusionError {
@@ -134,7 +143,7 @@ impl ScalarUDFImpl for Sized {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let (length, try_) = options(
+        let (length, try_, _) = options(
             args.scalar_arguments.get(1).copied().flatten(),
             args.scalar_arguments.get(2).copied().flatten(),
         )?;
@@ -156,11 +165,11 @@ impl ScalarUDFImpl for Sized {
             ColumnarValue::Scalar(s) => Some(s.clone()),
             ColumnarValue::Array(_) => None,
         };
-        let (length, try_) = options(scalar(length).as_ref(), scalar(try_).as_ref())?;
+        let (length, try_, path) = options(scalar(length).as_ref(), scalar(try_).as_ref())?;
         let is_scalar = matches!(value, ColumnarValue::Scalar(_));
         let array = value.to_array(args.number_rows)?;
         let out = match self.kind {
-            Kind::Varchar => varchar(&array, length, try_)?,
+            Kind::Varchar => varchar(&array, length, try_, path)?,
             Kind::Binary => binary(&array, length, try_)?,
         };
         Ok(if is_scalar {
@@ -173,7 +182,7 @@ impl ScalarUDFImpl for Sized {
 
 /// Text no longer than `length` characters. Bytes are written as hex, unless
 /// [`write_call`] has written them; other types as [`crate::as_text`] does.
-fn varchar(array: &ArrayRef, length: usize, try_: bool) -> Result<ArrayRef> {
+fn varchar(array: &ArrayRef, length: usize, try_: bool, path: bool) -> Result<ArrayRef> {
     let text: ArrayRef = if matches!(
         array.data_type(),
         DataType::Binary | DataType::LargeBinary | DataType::BinaryView
@@ -193,7 +202,8 @@ fn varchar(array: &ArrayRef, length: usize, try_: bool) -> Result<ArrayRef> {
     let mut out = StringBuilder::with_capacity(text.len(), text.value_data().len());
     for s in text {
         match s {
-            Some(s) if s.chars().count() > length => {
+            // A text that begins like an object or an array is taken for one.
+            Some(s) if s.chars().count() > length && (!path || s.starts_with(['{', '['])) => {
                 if !try_ {
                     return Err(sf(SfError::new(
                         "100078",
@@ -431,18 +441,18 @@ mod tests {
     #[test]
     fn text_longer_than_its_length_fails_or_is_null() {
         let a: ArrayRef = Arc::new(StringArray::from(vec![Some("éé"), None, Some("ééé")]));
-        let e = varchar(&a, 2, false).unwrap_err();
+        let e = varchar(&a, 2, false, false).unwrap_err();
         assert_eq!(code(&e), "100078");
-        let out = varchar(&a, 2, true).unwrap();
+        let out = varchar(&a, 2, true, false).unwrap();
         assert_eq!(
             out.as_string::<i32>().iter().collect::<Vec<_>>(),
             [Some("éé"), None, None]
         );
         let b: ArrayRef = Arc::new(BinaryArray::from(vec![&b"A\xab"[..]]));
-        let hex = varchar(&b, 4, false).unwrap();
+        let hex = varchar(&b, 4, false, false).unwrap();
         assert_eq!(hex.as_string::<i32>().value(0), "41AB");
         let n: ArrayRef = Arc::new(Int64Array::from(vec![123, 123_456]));
-        assert_eq!(code(&varchar(&n, 3, false).unwrap_err()), "100078");
+        assert_eq!(code(&varchar(&n, 3, false, false).unwrap_err()), "100078");
     }
 
     #[test]

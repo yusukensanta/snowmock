@@ -278,7 +278,7 @@ macro_rules! recorded {
 }
 
 recorded! {
-    trim_syntax window_sums
+    trim_syntax variant_path_lengths window_sums
     any_value_variant
     array_compact
     binary

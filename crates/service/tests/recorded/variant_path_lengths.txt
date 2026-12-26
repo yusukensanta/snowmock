@@ -1,0 +1,62 @@
+> create table ~e (id int, p variant, o object, a array)
+ok
+
+> insert into ~e select 1, parse_json('{"type":"view","n":{"m":"view"},"items":["view"],"num":12345,"b":true,"obj":{"k":1}}'), parse_json('{"type":"view"}')::object, parse_json('["view"]')::array
+[{"#rows inserted":1}]
+
+> select p:n.m::varchar(2) a, p['type']::varchar(2) b, get(p,'type')::varchar(2) c, get_path(p,'type')::varchar(2) d, cast(p:type as varchar(2)) e, o:type::varchar(2) f, a[0]::varchar(2) g, p:items[0]::varchar(2) h, p:type::char(1) i from ~e
+[{"A":"view","B":"view","C":"view","D":"view","E":"view","F":"view","G":"view","H":"view","I":"view"}]
+
+> select p:num::varchar(2) a, p:b::varchar(2) b from ~e
+[{"A":"12345","B":"true"}]
+
+> select p:obj::varchar(2) a from ~e
+ERR 100078 22000 String '{"k":1}' is too long and would be truncated
+
+> select p:items::varchar(3) a from ~e
+ERR 100078 22000 String '["view"]' is too long and would be truncated
+
+> select p:type::string::varchar(2) a from ~e
+ERR 100078 22000 String 'view' is too long and would be truncated
+
+> select to_varchar(p:type)::varchar(2) a from ~e
+ERR 100078 22000 String 'view' is too long and would be truncated
+
+> select iff(true, p:type, null)::varchar(2) a from ~e
+ERR 100078 22000 String 'view' is too long and would be truncated
+
+> select parse_json('"view"')::varchar(2) a
+ERR 100078 22000 String 'view' is too long and would be truncated
+
+> select v:type::varchar(2) a from (select parse_json(column1) v from values ('{"type":"view"}'))
+ERR 100078 22000 String 'view' is too long and would be truncated
+
+> select f.value::varchar(2) a from ~e, lateral flatten(input => p:items) f
+ERR 100078 22000 String 'view' is too long and would be truncated
+
+> select p:type::varchar(2) a from (select p from ~e)
+[{"A":"view"}]
+
+> select t.p:type::varchar(2) a from ~e t join ~e u on t.id = u.id
+[{"A":"view"}]
+
+> select p:type::varchar(2) a from (select p from ~e union all select p from ~e)
+ERR 100078 22000 String 'view' is too long and would be truncated
+
+> select id from ~e where p:type::varchar(2) = 'view'
+[{"ID":1}]
+
+> select max(p:type::varchar(2)) a from ~e
+[{"A":"view"}]
+
+> select length(p:type::varchar(2)) l, upper(p:type::varchar(2)) u from ~e
+[{"L":4,"U":"VIEW"}]
+
+> select p:type::varchar(2) g, count(*) c from ~e group by 1
+[{"C":1,"G":"view"}]
+
+> create table ~w as select parse_json('"view"') v
+ok
+
+> select v::varchar(2) a from ~w
+ERR 100078 22000 String 'view' is too long and would be truncated
