@@ -123,3 +123,23 @@ fn keys_that_differ_by_a_cast() {
         ),
     ]);
 }
+
+#[test]
+fn a_column_comes_before_an_alias_of_its_name() {
+    check(&[
+        (
+            "select i::int as a, cast(a as varchar), count(*) from t group by i::int, a::varchar \
+             order by 1, 2",
+            "1, x, 1; 2, x, 1; 2, y, 1",
+        ),
+        (
+            "select i::int, count(*) from t group by i::int, cast(i as integer) order by 1",
+            "1, 1; 2, 2",
+        ),
+        (
+            "select i::float, i::number(10,2), count(*) from t group by cast(i as float), \
+             (i::number(10,2)) order by 1",
+            "1, 100e-2, 1; 2, 200e-2, 2",
+        ),
+    ]);
+}
