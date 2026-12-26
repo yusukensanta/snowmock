@@ -22,6 +22,7 @@
 mod aggregates;
 mod aliases;
 mod alter_actions;
+mod alter_columns;
 mod ambiguous;
 mod calls;
 mod clone;
@@ -358,6 +359,8 @@ pub enum TableChange {
     DropConstraint(Option<String>),
     /// `SET COMMENT = '…'`, `UNSET COMMENT`, or `COMMENT ON TABLE`.
     SetComment(Option<String>),
+    /// `ALTER | MODIFY` with a list of changes of columns, not all comments.
+    AlterColumns(Vec<ColumnAlter>),
     /// `ALTER [COLUMN] <c> COMMENT '…' [, …]`, or `COMMENT ON COLUMN`.
     CommentColumns(Vec<ColumnComment>),
     /// The same as `ALTER VIEW` has it, which changes a view or a table.
@@ -373,6 +376,42 @@ pub enum TableChange {
     },
     /// `SET DATA_RETENTION_TIME_IN_DAYS = <n>`, or `UNSET` for `None`.
     SetRetention(Option<u64>),
+}
+
+/// One change of a column in an `ALTER TABLE … ALTER | MODIFY`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnAlter {
+    /// The column.
+    pub column: String,
+    /// Line and position of its name.
+    pub at: (u64, u64),
+    /// What changes.
+    pub action: ColumnAction,
+}
+
+/// What [`ColumnAlter`] does to its column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColumnAction {
+    /// `COMMENT '…'`, or `UNSET COMMENT` for `None`.
+    Comment(Option<String>),
+    /// `SET NOT NULL` or `NOT NULL`.
+    SetNotNull,
+    /// `DROP NOT NULL`.
+    DropNotNull,
+    /// `DROP DEFAULT`.
+    DropDefault,
+    /// `SET DEFAULT …`, with whether it reads a sequence.
+    SetDefault {
+        /// Whether the new default is a sequence's next value.
+        sequence: bool,
+    },
+    /// `[SET DATA] TYPE <type>`, or the type alone.
+    SetType {
+        /// The new type.
+        ty: SfType,
+        /// The type as written, in upper case.
+        declared: String,
+    },
 }
 
 /// A new comment of a table's column.
@@ -1007,6 +1046,18 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
         Statement::Rollback {
             savepoint: None, ..
         } => return Ok(Compiled::EndTransaction { commit: false }),
+        // Snowflake has no savepoints (recorded 2026-12-26).
+        Statement::Savepoint { .. } | Statement::ReleaseSavepoint { .. } => {
+            return Err(dml_errors::Tokens::of(sql).unexpected(&[0]));
+        }
+        // `ROLLBACK [WORK] TO …`: the second word is the first that is wrong.
+        Statement::Rollback {
+            savepoint: Some(_), ..
+        } => {
+            let tokens = dml_errors::Tokens::of(sql);
+            let at = tokens.find("TO").unwrap_or(1);
+            return Err(tokens.unexpected(&[at]));
+        }
         _ => {}
     }
     let mut compiled = ddl::compile(&stmt, sql, ctas_names, &keys)

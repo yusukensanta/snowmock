@@ -1102,6 +1102,31 @@ fn own_scalars() -> impl Iterator<Item = ScalarUDF> {
         .chain(measures::functions())
 }
 
+/// The columns as the partitions have them. A `ROLLBACK`, or a write that
+/// began before `SET NOT NULL`, can leave a NULL in a `NOT NULL` column:
+/// there are no transactions that would keep them apart. The engine must not
+/// be told that there is none, or it answers `IS NULL` without looking.
+fn as_stored(t: &TableInput) -> Vec<ColumnSpec> {
+    let has_null = |column: &ColumnSpec| {
+        t.partitions.iter().any(|p| {
+            let by_id = p.columns.iter().any(|c| c.id != 0);
+            p.columns.iter().any(|c| {
+                let same = if by_id {
+                    c.id == column.id
+                } else {
+                    c.name == column.name
+                };
+                same && c.null_count > 0
+            })
+        })
+    };
+    let mut columns = t.columns.clone();
+    for column in &mut columns {
+        column.nullable = column.nullable || has_null(column);
+    }
+    columns
+}
+
 /// Makes a table known to `ctx` under its three-part name.
 fn register(
     ctx: &SessionContext,
@@ -1112,7 +1137,7 @@ fn register(
     let fills = t.columns.iter().map(|c| fill(ctx, c)).collect();
     let [db, sc, name] = &t.name;
     let table = SnowTable::new(
-        table_schema(&t.columns)?,
+        table_schema(&as_stored(t))?,
         t.columns.iter().map(|c| (c.id, c.name.clone())).collect(),
         fills,
         t.partitions.clone(),
