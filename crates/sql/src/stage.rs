@@ -164,6 +164,8 @@ pub struct InferSchema {
     pub format: OptionValue,
     /// `COLUMN_NAME, TYPE` in place of `*`: only the first two columns.
     pub names_and_types: bool,
+    /// Whether `ORDER BY ORDER_ID, COLUMN_NAME` follows, as Snowpark writes.
+    pub ordered: bool,
 }
 
 /// `COPY INTO <table> [(columns)] FROM <location> [options]`
@@ -1172,10 +1174,19 @@ fn infer_schema(s: &mut Scanner<'_>) -> Option<Compiled> {
     let format = argument(s, "FILE_FORMAT")?;
     tok(s, Tok::RParen)?;
     tok(s, Tok::RParen)?;
+    // Snowpark's order.
+    let ordered = !names_and_types && s.eat_word("ORDER");
+    if ordered {
+        word(s, "BY")?;
+        word(s, "ORDER_ID")?;
+        tok(s, Tok::Comma)?;
+        word(s, "COLUMN_NAME")?;
+    }
     s.done().then_some(Compiled::InferSchema(InferSchema {
         location,
         format,
         names_and_types,
+        ordered,
     }))
 }
 
@@ -1634,6 +1645,7 @@ mod tests {
                 location: OptionValue::Bind(1),
                 format: OptionValue::Bind(2),
                 names_and_types: false,
+                ordered: false,
             })
         );
         // What `write_pandas` of the Python connector 4.x sends.
@@ -1645,6 +1657,7 @@ mod tests {
                 location: OptionValue::Bind(1),
                 format: OptionValue::Bind(2),
                 names_and_types: true,
+                ordered: false,
             })
         );
         assert_eq!(
@@ -1655,10 +1668,20 @@ mod tests {
                 location: text("@s/dir"),
                 format: text("ff"),
                 names_and_types: false,
+                ordered: false,
             })
         );
+        // What Snowpark sends.
+        assert!(matches!(
+            compiled(
+                "SELECT  * FROM TABLE (INFER_SCHEMA(LOCATION  => '@s', FILE_FORMAT  => 'ff')) ORDER BY ORDER_ID, COLUMN_NAME"
+            ),
+            Compiled::InferSchema(_)
+        ));
         // Any other statement goes to the query parser.
         for sql in [
+            "SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => '@s', FILE_FORMAT => 'ff')) ORDER BY ORDER_ID, COLUMN_NAME DESC",
+            "SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => '@s', FILE_FORMAT => 'ff')) ORDER BY COLUMN_NAME",
             "SELECT * FROM t",
             "SELECT column_name FROM TABLE(INFER_SCHEMA(LOCATION => '@s', FILE_FORMAT => 'ff'))",
             "SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => '@s', FILE_FORMAT => 'ff')) WHERE 1 = 1",
