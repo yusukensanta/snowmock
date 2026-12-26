@@ -10,6 +10,7 @@
 
 mod header;
 mod on_error;
+mod query;
 pub(crate) mod unload;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,6 +32,7 @@ use snowmock_storage::stage::{parquet_schema, read_parquet};
 
 use self::header::Header;
 use self::on_error::{Failure, Job, OnError, Validation};
+pub(crate) use self::query::Staging;
 use crate::catalog_exec::{CatalogExec, Output};
 use crate::txn::Transaction;
 use crate::{Bind, Column, Mode, Service};
@@ -1952,7 +1954,7 @@ impl CatalogExec<'_> {
         }
         let format = file_format(&self.format_of(options.format, &stage)?)?;
         check_match_by(copy, &options, &format)?;
-        header::check(copy, &options, &format)?;
+        header::check(&format, options.match_by.is_some() && copy.select.is_none())?;
         let columns: Vec<&str> = if copy.columns.is_empty() {
             table.columns.iter().map(|c| c.name.as_str()).collect()
         } else {
@@ -2261,6 +2263,7 @@ impl CatalogExec<'_> {
                 std::cell::Cell::new(None)
             },
             held: std::cell::RefCell::new(held),
+            staging: self.staging,
         }
     }
 
@@ -2538,6 +2541,8 @@ impl Service {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    mod query;
+
     use std::sync::Arc;
 
     use snowmock_core::VirtualClock;

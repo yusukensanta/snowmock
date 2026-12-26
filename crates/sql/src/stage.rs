@@ -21,8 +21,6 @@
 //! <item> ::= an expression over [ <alias>. ] $<n> [ :<element> ] [ [ AS ] <name> ]
 //! ```
 
-mod unload;
-
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
@@ -31,6 +29,10 @@ use snowmock_core::{Ident, SfError, SfResult};
 use crate::names::ObjName;
 use crate::{Compiled, limits};
 
+pub(crate) mod source;
+mod unload;
+
+pub use source::{StagedSource, is_staged};
 pub use unload::Unload;
 
 /// Which stage a location names.
@@ -890,7 +892,7 @@ fn copy_field(s: &mut Scanner<'_>) -> Option<CopyField> {
 }
 
 /// The highest `n` of a field `$<n>` (recorded 2026-12-25).
-const MAX_FIELD: usize = 4096;
+pub(crate) const MAX_FIELD: usize = 4096;
 
 /// One item of a transformation, at the cursor, and the comma or `FROM`
 /// after it. The second value is whether another item follows.

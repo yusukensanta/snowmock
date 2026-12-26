@@ -8,17 +8,14 @@ use snowmock_core::{SfError, SfResult};
 use snowmock_exec::load::{self, CsvFormat};
 
 use super::on_error::Failure;
-use super::{CopyInto, CopyOptions, FileFormat, Loading, after, after_line, column_text};
+use super::{FileFormat, Loading, after, after_line, column_text};
 
 /// The code of everything that is wrong with a header.
 pub(super) const HEADER_CODE: &str = "100332";
 
 /// Fails for a `PARSE_HEADER` that doesn't go with the other options.
-pub(super) fn check(
-    copy: &CopyInto,
-    options: &CopyOptions<'_>,
-    format: &FileFormat,
-) -> SfResult<()> {
+/// `by_name`: whether the statement matches columns by their names.
+pub(super) fn check(format: &FileFormat, by_name: bool) -> SfResult<()> {
     let FileFormat::Csv(csv) = format else {
         return Ok(());
     };
@@ -33,7 +30,7 @@ pub(super) fn check(
              compatible to be used together.",
         ));
     }
-    if options.match_by.is_none() || copy.select.is_some() {
+    if !by_name {
         return Err(SfError::new(
             "002005",
             "42601",

@@ -42,6 +42,7 @@ mod session;
 mod show;
 mod source;
 pub mod stage;
+mod staged;
 mod transaction;
 mod types;
 mod unnamed;
@@ -65,14 +66,15 @@ pub use merge::{ByName, Merge, MergeClause, MergeStatement, ROW_NUMBER, TARGET};
 pub use names::ObjName;
 pub use placeholder::Placeholder;
 pub use query::{
-    BindLiteral, CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH, ColumnsOf, SqlQuery, VariableRef,
-    column_name, engine_expr, string_constant,
+    BindLiteral, CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH, ColumnsOf, LIST_CELL, SqlQuery,
+    VariableRef, column_name, engine_expr, string_constant,
 };
 pub use sequence::{
     NEXTVAL_FUNCTION, Relation, SequenceName, default_reference, engine_expr_with_sequences,
     expr_sequences, nextval_call,
 };
 pub use session::{SessionChange, SessionValue};
+pub use staged::{METADATA as STAGED_METADATA, StagedRead};
 pub use types::sf_type as type_of;
 pub use unnamed::{is_hidden_alias, without_hidden};
 pub use variable::count_mismatch as variable_count_mismatch;
@@ -567,7 +569,10 @@ pub enum Compiled {
 /// describe request reports it; 0 when there are none or it does not parse.
 #[must_use]
 pub fn bind_count(sql: &str) -> usize {
-    limits::parse(sql).map_or(0, |statements| {
+    let Ok(sql) = stage::source::mark(sql) else {
+        return 0;
+    };
+    limits::parse(&sql).map_or(0, |statements| {
         statements.iter().map(placeholder::count).max().unwrap_or(0)
     })
 }
@@ -604,6 +609,9 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     if let Some(generic) = generic::compile(sql) {
         return generic;
     }
+    // Staged locations in a query are no SQL tokens: names stand for them.
+    let marked = stage::source::mark(sql)?;
+    let sql = marked.as_ref();
     let mut statements = match limits::parse(sql) {
         Ok(statements) => statements,
         Err(e) => return merge::unparsed(sql, e),

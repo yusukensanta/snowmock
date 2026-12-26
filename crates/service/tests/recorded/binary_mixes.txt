@@ -183,7 +183,6 @@ snowmock: ERR SNOWMOCK-0001
 
 > SELECT LEFT(x, 1)::VARCHAR r FROM ~m WHERE n = 1
 [{"R":"50"}]
-snowmock: [{"R":"P"}]
 
 > SELECT LENGTH(x) r FROM ~m WHERE n = 1
 [{"R":1}]
