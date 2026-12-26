@@ -245,6 +245,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 - `INSERT … VALUES` stores a `TIMESTAMP_LTZ` that stands beside a later untyped `NULL`, as in `COALESCE(l, NULL)`; Snowflake rejects that cell at compile time with `002014` (recorded 2026-12-25, #443). It takes `NVL(NULL, l)` and `IFF(x, l, NULL)`, as snowmock does.
 - An error for a value of `INSERT … VALUES` shows the engine's text of a `FLOAT` or timestamp: `Numeric value '2026-01-01T10:00:00' is not recognized`. Snowflake's is not recorded.
 - `BINARY_INPUT_FORMAT` and `BINARY_OUTPUT_FORMAT` have no effect. A `%` in an output format fails with `SNOWMOCK-0001` when a value is written, as in `TO_CHAR`.
+- A `UNION` column that is `NULL` in every branch is reported as `VARCHAR(16777216)`, and as `VARCHAR(0)` while the session has an output format. Snowflake's type isn't recorded.
 - A string in a `UNION` with a time or timestamp keeps digits beyond the scale that the column reports. What Snowflake does with them isn't recorded.
 - A string in a tuple, such as `(d, id) IN (('03.04.2026', 1))`, and the default of `LAG` and `LEAD` are read as `2026-04-03` alone, whatever `DATE_INPUT_FORMAT` is. Snowflake's behaviour with a format isn't recorded there.
 - A string that names a timestamp outside 1677 to 2262, such as `12/25/26` or `9999-12-31`, fails, and `TRY_CAST` gives NULL: the engine counts nanoseconds in 64 bits. A cast fails with `SNOWMOCK-0001`, an `INSERT` and a cast to `TIMESTAMP_TZ` with `100035`. As a `DATE` it works.

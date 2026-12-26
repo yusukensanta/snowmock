@@ -340,6 +340,93 @@ fn a_set_operation_of_a_date_and_a_text_reads_the_format() {
     }
 }
 
+/// Set operations over `a` and `u`, and the texts of `x` in `SS.FF`.
+const SET_OPERATIONS: &[(&str, &[&str])] = &[
+    (
+        "select n3 x from a union all select n0 from a",
+        &["03.000", "03.450"],
+    ),
+    (
+        "select n0 x from a union all select n3 from a",
+        &["03.000", "03.450"],
+    ),
+    (
+        "select n3 x from a union select n0 from a",
+        &["03.000", "03.450"],
+    ),
+    (
+        "select n0 x from a union all select n3 from a union all select n0 from a",
+        &["03.000", "03.000", "03.450"],
+    ),
+    (
+        "select l3 x from a union all select l0 from a",
+        &["03.000", "03.450"],
+    ),
+    (
+        "select t3 x from a union all select t0 from a",
+        &["03.000", "03.450"],
+    ),
+    (
+        "select n3 x from a union all select l0 from a",
+        &["03.000", "03.450"],
+    ),
+    (
+        "select l3 x from a union all select d from a",
+        &["00.000", "03.450"],
+    ),
+    (
+        "select n6 x from a union all select l3 from a",
+        &["03.450000", "03.456789"],
+    ),
+    (
+        "select n3 x from a union all select null",
+        &["03.450", "NULL"],
+    ),
+    (
+        "select null x union all select n3 from a",
+        &["03.450", "NULL"],
+    ),
+    (
+        "select n3 x from a union all select d from a",
+        &["00.000", "03.450"],
+    ),
+    (
+        "select n3 x from a union all select null union all select n0 from a",
+        &["03.000", "03.450", "NULL"],
+    ),
+    (
+        "select n3 x from a union all select '2026-04-03 01:02:05'",
+        &["03.450", "05.000"],
+    ),
+    (
+        "select v x from u union all select n3 from a",
+        &["03.450", "05.000"],
+    ),
+    (
+        "select l3 x from a union all select v from u",
+        &["03.450", "05.000"],
+    ),
+    (
+        "select t3 x from a union all select '01:02:05'",
+        &["03.450", "05.000"],
+    ),
+    ("select n3 x from a union select null", &["03.450", "NULL"]),
+    (
+        "select l3 x from a union all select null",
+        &["03.450", "NULL"],
+    ),
+    (
+        "select t3 x from a union all select null",
+        &["03.450", "NULL"],
+    ),
+    (
+        "select d::timestamp_ntz x from a union all select n3 from a",
+        &["00.000000000", "03.450000000"],
+    ),
+    ("select n3 x from a", &["03.450"]),
+    ("select n0 x from a", &["03."]),
+];
+
 #[test]
 fn ff_has_the_digits_of_the_largest_scale_of_a_set_operation() {
     let s = session();
@@ -363,91 +450,7 @@ fn ff_has_the_digits_of_the_largest_scale_of_a_set_operation() {
         "alter session set timestamp_ntz_output_format = 'SS.FF' \
          timestamp_ltz_output_format = 'SS.FF' time_output_format = 'SS.FF'",
     );
-    for (query, want) in [
-        (
-            "select n3 x from a union all select n0 from a",
-            &["03.000", "03.450"][..],
-        ),
-        (
-            "select n0 x from a union all select n3 from a",
-            &["03.000", "03.450"],
-        ),
-        (
-            "select n3 x from a union select n0 from a",
-            &["03.000", "03.450"],
-        ),
-        (
-            "select n0 x from a union all select n3 from a union all select n0 from a",
-            &["03.000", "03.000", "03.450"],
-        ),
-        (
-            "select l3 x from a union all select l0 from a",
-            &["03.000", "03.450"],
-        ),
-        (
-            "select t3 x from a union all select t0 from a",
-            &["03.000", "03.450"],
-        ),
-        (
-            "select n3 x from a union all select l0 from a",
-            &["03.000", "03.450"],
-        ),
-        (
-            "select l3 x from a union all select d from a",
-            &["00.000", "03.450"],
-        ),
-        (
-            "select n6 x from a union all select l3 from a",
-            &["03.450000", "03.456789"],
-        ),
-        (
-            "select n3 x from a union all select null",
-            &["03.450", "NULL"],
-        ),
-        (
-            "select null x union all select n3 from a",
-            &["03.450", "NULL"],
-        ),
-        (
-            "select n3 x from a union all select d from a",
-            &["00.000", "03.450"],
-        ),
-        (
-            "select n3 x from a union all select null union all select n0 from a",
-            &["03.000", "03.450", "NULL"],
-        ),
-        (
-            "select n3 x from a union all select '2026-04-03 01:02:05'",
-            &["03.450", "05.000"],
-        ),
-        (
-            "select v x from u union all select n3 from a",
-            &["03.450", "05.000"],
-        ),
-        (
-            "select l3 x from a union all select v from u",
-            &["03.450", "05.000"],
-        ),
-        (
-            "select t3 x from a union all select '01:02:05'",
-            &["03.450", "05.000"],
-        ),
-        ("select n3 x from a union select null", &["03.450", "NULL"]),
-        (
-            "select l3 x from a union all select null",
-            &["03.450", "NULL"],
-        ),
-        (
-            "select t3 x from a union all select null",
-            &["03.450", "NULL"],
-        ),
-        (
-            "select d::timestamp_ntz x from a union all select n3 from a",
-            &["00.000000000", "03.450000000"],
-        ),
-        ("select n3 x from a", &["03.450"]),
-        ("select n0 x from a", &["03."]),
-    ] {
+    for (query, want) in SET_OPERATIONS {
         for text in ["x::varchar", "x || ''", "to_char(x)"] {
             check_rows(&s, &format!("select {text} from ({query})"), want);
         }
