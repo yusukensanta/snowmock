@@ -212,3 +212,13 @@ fn results_that_are_too_long() {
         assert!(error.message.ends_with(end), "{sql}: {}", error.message);
     }
 }
+
+/// `STARTSWITH`, `ENDSWITH`, `CONTAINS`, `EDITDISTANCE`, `REGEXP_SUBSTR`,
+/// `REGEXP_SUBSTR_ALL` and `REGEXP_INSTR` with a group (#569).
+#[test]
+fn text_matching() {
+    replay(
+        "text_matching",
+        include_str!("recorded_calls/text_matching.txt"),
+    );
+}

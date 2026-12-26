@@ -210,7 +210,7 @@ fn arity(name: &str, expected: usize, got: usize) -> SfError {
 }
 
 /// `001044`: a call with an argument of a type that the function doesn't take.
-pub(super) fn invalid_types(name: &str, args: &ReturnFieldArgs) -> SfError {
+pub(crate) fn invalid_types(name: &str, args: &ReturnFieldArgs) -> SfError {
     let types: Vec<String> = args
         .arg_fields
         .iter()

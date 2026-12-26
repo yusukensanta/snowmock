@@ -87,6 +87,7 @@ mod sum;
 mod table;
 mod text_funcs;
 mod text_lengths;
+mod text_match;
 mod text_search;
 mod time_scale;
 mod timestamp_scale;
@@ -865,6 +866,7 @@ fn context(
         .chain(date_add::functions())
         .chain(encodings::functions())
         .chain(text_funcs::functions())
+        .chain(text_match::functions())
         .chain(ltz::functions(&time.time_zone))
         .chain(week::functions(time))
     {

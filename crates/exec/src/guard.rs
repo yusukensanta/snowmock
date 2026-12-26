@@ -1282,7 +1282,7 @@ const PLAIN: [&str; 45] = [
 
 /// Text functions that have a result for all arguments. Snowflake evaluates
 /// them, and `LIKE`, after a conversion to a date in the same filter.
-const TEXT: [&str; 29] = [
+const TEXT: [&str; 32] = [
     "snowmock_zulu",
     "ascii",
     "bit_length",
@@ -1301,6 +1301,9 @@ const TEXT: [&str; 29] = [
     "starts_with",
     "ends_with",
     "contains",
+    "startswith",
+    "endswith",
+    "editdistance",
     "strpos",
     "position",
     "find_in_set",

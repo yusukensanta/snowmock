@@ -1,6 +1,7 @@
 //! Regular expressions: `REGEXP_LIKE` (also `RLIKE` and the operators `RLIKE`
 //! and `REGEXP`, which `snowmock-sql` turns into calls), `REGEXP_REPLACE`,
-//! `REGEXP_COUNT` and `REGEXP_INSTR`.
+//! `REGEXP_COUNT`, `REGEXP_INSTR`, `REGEXP_SUBSTR` and `REGEXP_SUBSTR_ALL`
+//! (also `REGEXP_EXTRACT_ALL`).
 //!
 //! What Snowflake does (recorded, #384; [`crate::regexp_syntax`] has the rules
 //! for patterns):
@@ -13,6 +14,12 @@
 //!   also in `REGEXP_COUNT` and `REGEXP_INSTR`.
 //! - `REGEXP_INSTR(text, pattern[, position[, occurrence[, option[, parameters[,
 //!   group]]]]])` gives where the match starts, or with option 1 the place after it.
+//! - `REGEXP_SUBSTR(text, pattern[, position[, occurrence[, parameters[, group]]]])`
+//!   gives a match, or NULL; `REGEXP_SUBSTR_ALL` gives an array of all from the
+//!   occurrence on. The empty pattern gives NULL.
+//! - A group counts also without the parameter `e`, which makes the first group the
+//!   default one. A group that the pattern lacks gives 0 or NULL. One that isn't
+//!   part of the match is an empty string, and at the position given.
 //! - Of the parameters `c` and `i` the later one counts; `m`, `s` and `e` are the
 //!   others. Another letter fails with `100050` and a pattern that isn't valid with
 //!   `100048`. A replacement that isn't valid, such as one with a group that the
@@ -31,12 +38,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, BooleanArray, Int64Array, StringBuilder};
-use arrow::datatypes::{DataType, Field};
+use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::{exec_err, plan_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    Volatility,
 };
 use regex::{Captures, Match, Regex, RegexBuilder};
 use snowmock_core::SfError;
@@ -44,6 +52,7 @@ use snowmock_core::SfError;
 use crate::args::{self, Integers, Texts, text_type};
 use crate::int_args::{MAX_STRING, sf};
 use crate::regexp_syntax;
+use crate::variant::{Kind as Semi, json::Json};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Kind {
@@ -51,10 +60,12 @@ enum Kind {
     Replace,
     Count,
     Instr,
+    Substr,
+    SubstrAll,
 }
 
 /// Each function, its name and that of its [`tried`] form.
-const NAMES: [(Kind, &str, &str); 4] = [
+const NAMES: [(Kind, &str, &str); 6] = [
     (Kind::Like, "regexp_like", "snowmock_try_regexp_like"),
     (
         Kind::Replace,
@@ -63,6 +74,12 @@ const NAMES: [(Kind, &str, &str); 4] = [
     ),
     (Kind::Count, "regexp_count", "snowmock_try_regexp_count"),
     (Kind::Instr, "regexp_instr", "snowmock_try_regexp_instr"),
+    (Kind::Substr, "regexp_substr", "snowmock_try_regexp_substr"),
+    (
+        Kind::SubstrAll,
+        "regexp_substr_all",
+        "snowmock_try_regexp_substr_all",
+    ),
 ];
 
 /// The functions, to register in place of the engine's.
@@ -80,6 +97,12 @@ pub(crate) fn is_one(name: &str) -> bool {
 /// Whether `name` is the [`tried`] form of one.
 pub(crate) fn is_tried(name: &str) -> bool {
     NAMES.iter().any(|(_, _, n)| *n == name)
+}
+
+/// Whether `name` is `REGEXP_SUBSTR_ALL`, which makes an `ARRAY` of texts.
+pub(crate) fn gives_array(name: &str) -> bool {
+    let kind = NAMES.iter().find(|(_, n, t)| *n == name || *t == name);
+    kind.is_some_and(|(kind, ..)| *kind == Kind::SubstrAll)
 }
 
 /// The function `name` with NULL in place of an error.
@@ -579,36 +602,93 @@ fn replace<'t>(
 }
 
 /// The character at which the match that `occurrence` names starts, or that its
-/// `group` does, or 0. With `after` it is the character after the match or group.
+/// `group` does (0 is the whole match), or 0. With `after` it is the character after
+/// it. A group that isn't part of the match is at `position`.
 fn instr(
     compiled: &Compiled,
     text: &str,
     (position, occurrence): (i64, i64),
-    group: i64,
+    group: usize,
     after: bool,
 ) -> i64 {
     let place = || {
-        if compiled.pattern.is_empty() {
+        if compiled.pattern.is_empty() || group > compiled.groups {
             return None;
         }
         let from = offset(text, position)?;
         let searched = &text[from..];
         let nth = usize::try_from(occurrence - 1).ok()?;
-        let found = match usize::try_from(group) {
-            Ok(group) if group > 0 => {
-                let found = compiled.captures(searched).nth(nth)?;
-                found.get(group)?
+        let found = if group > 0 {
+            let found = compiled.captures(searched).nth(nth)?;
+            match found.get(group) {
+                Some(found) => found,
+                None => return Some(position),
             }
-            _ => compiled.finds(searched).nth(nth)?,
+        } else {
+            compiled.finds(searched).nth(nth)?
         };
         let at = if after { found.end() } else { found.start() };
-        Some(text[..from + at].chars().count() + 1)
+        Some(count(text[..from + at].chars().count() + 1))
     };
-    place().map_or(0, count)
+    place().unwrap_or(0)
+}
+
+/// The group that a result is about: the one that is `given`, or else the first with the
+/// parameter `e`, if the pattern has one, and the whole match without. A negative one
+/// fails with `reason`.
+fn chosen(compiled: &Compiled, given: Option<i64>, reason: &str) -> Result<usize> {
+    match given {
+        None => Ok(usize::from(
+            compiled.parameters.extract && compiled.groups > 0,
+        )),
+        Some(group) => usize::try_from(group).map_err(|_| {
+            let message = format!("Invalid parameter value: {group}. Reason: {reason}");
+            sf(SfError::new("100050", "22023", message))
+        }),
+    }
+}
+
+/// The match that `occurrence` names, or every one from it on if `all`, as the text of
+/// `group`. `None` if the pattern is empty or lacks the group, or there is none and not
+/// `all`.
+fn extracts<'t>(
+    compiled: &Compiled,
+    text: &'t str,
+    (position, occurrence): (i64, i64),
+    group: usize,
+    all: bool,
+) -> Option<Vec<&'t str>> {
+    if compiled.pattern.is_empty() || group > compiled.groups {
+        return None;
+    }
+    let skip = usize::try_from(occurrence - 1).unwrap_or(usize::MAX);
+    let take = if all { usize::MAX } else { 1 };
+    let found: Vec<&str> = match offset(text, position) {
+        None => Vec::new(),
+        Some(from) if group == 0 => {
+            let found = compiled.finds(&text[from..]).skip(skip).take(take);
+            found.map(|found| found.as_str()).collect()
+        }
+        Some(from) => {
+            let found = compiled.captures(&text[from..]).skip(skip).take(take);
+            found
+                .map(|found| found.get(group).map_or("", |group| group.as_str()))
+                .collect()
+        }
+    };
+    (all || !found.is_empty()).then_some(found)
 }
 
 fn count(n: usize) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+/// The integer argument at `at`, or `default` if the call has none.
+fn integers(call: &ScalarFunctionArgs, at: usize, default: i64) -> Result<Integers> {
+    match call.args.get(at) {
+        Some(arg) => Integers::new(arg),
+        None => Ok(Integers::One(Some(default))),
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -622,10 +702,10 @@ struct Matcher {
 
 impl Matcher {
     fn new(kind: Kind, tries: bool) -> Self {
-        let aliases = if kind == Kind::Like && !tries {
-            vec!["rlike".into()]
-        } else {
-            Vec::new()
+        let aliases = match kind {
+            Kind::Like if !tries => vec!["rlike".into()],
+            Kind::SubstrAll if !tries => vec!["regexp_extract_all".into()],
+            _ => Vec::new(),
         };
         Self {
             kind,
@@ -644,6 +724,7 @@ impl Matcher {
             Kind::Replace => &[TEXT, TEXT, TEXT, INTEGER, INTEGER, TEXT],
             Kind::Count => &[TEXT, TEXT, INTEGER, TEXT],
             Kind::Instr => &[TEXT, TEXT, INTEGER, INTEGER, INTEGER, TEXT, INTEGER],
+            Kind::Substr | Kind::SubstrAll => &[TEXT, TEXT, INTEGER, INTEGER, TEXT, INTEGER],
         }
     }
 
@@ -657,6 +738,110 @@ impl Matcher {
 }
 
 impl Matcher {
+    /// The result of `REGEXP_INSTR`.
+    fn places(
+        &self,
+        rows: usize,
+        call: &ScalarFunctionArgs,
+        text: &Texts,
+        patterns: &mut Patterns,
+    ) -> Result<ArrayRef> {
+        let position = integers(call, 2, 1)?;
+        let occurrence = integers(call, 3, 1)?;
+        let option = integers(call, 4, 0)?;
+        let group = call.args.get(6).map(Integers::new).transpose()?;
+        let places = (0..rows).map(|row| {
+            let (Some(text), Some(position), Some(occurrence), Some(option)) = (
+                text.get(row),
+                position.get(row),
+                occurrence.get(row),
+                option.get(row),
+            ) else {
+                return Ok(None);
+            };
+            let group = match &group {
+                None => None,
+                Some(group) => match group.get(row) {
+                    Some(group) => Some(group),
+                    None => return Ok(None),
+                },
+            };
+            let place = patterns.get(row).and_then(|compiled| {
+                let Some(compiled) = compiled else {
+                    return Ok(None);
+                };
+                if !(0..=1).contains(&option) {
+                    let message = format!(
+                        "Invalid parameter value: {option}. Reason: Return option \
+                         must be 0, 1, or NULL"
+                    );
+                    return Err(sf(SfError::new("100050", "22023", message)));
+                }
+                // Snowflake's own words here.
+                let reason = "Capture group mustbe non-negative";
+                let group = chosen(&compiled, group, reason)?;
+                let at = (position, occurrence);
+                Ok(Some(instr(&compiled, text, at, group, option == 1)))
+            });
+            self.or_null(place)
+        });
+        Ok(Arc::new(places.collect::<Result<Int64Array>>()?))
+    }
+
+    /// The result of `REGEXP_SUBSTR` or `REGEXP_SUBSTR_ALL`.
+    fn substrings(
+        &self,
+        rows: usize,
+        call: &ScalarFunctionArgs,
+        text: &Texts,
+        patterns: &mut Patterns,
+    ) -> Result<ArrayRef> {
+        let position = integers(call, 2, 1)?;
+        let occurrence = integers(call, 3, 1)?;
+        let group = call.args.get(5).map(Integers::new).transpose()?;
+        let all = self.kind == Kind::SubstrAll;
+        let found = (0..rows).map(|row| {
+            let (Some(text), Some(position), Some(occurrence)) =
+                (text.get(row), position.get(row), occurrence.get(row))
+            else {
+                return Ok(None);
+            };
+            let group = match &group {
+                None => None,
+                Some(group) => match group.get(row) {
+                    Some(group) => Some(group),
+                    None => return Ok(None),
+                },
+            };
+            let found = patterns.get(row).and_then(|compiled| {
+                let Some(compiled) = compiled else {
+                    return Ok(None);
+                };
+                let reason = "Capture group must be non-negative";
+                let group = chosen(&compiled, group, reason)?;
+                let at = (position, occurrence);
+                Ok(extracts(&compiled, text, at, group, all))
+            });
+            self.or_null(found)
+        });
+        Ok(if all {
+            let mut arrays = StringBuilder::new();
+            for found in found {
+                arrays.append_option(found?.map(|found| {
+                    let texts = found.into_iter().map(|t| Json::String(t.into()));
+                    Json::Array(texts.collect()).stored()
+                }));
+            }
+            Semi::Array.column(arrays.finish())
+        } else {
+            let mut texts = StringBuilder::new();
+            for found in found {
+                texts.append_option(found?.and_then(|found| found.first().copied()));
+            }
+            Arc::new(texts.finish())
+        })
+    }
+
     /// The result of `REGEXP_REPLACE` with the replacements `new`, `at` positions
     /// and occurrences.
     fn replacements(
@@ -736,23 +921,19 @@ impl ScalarUDFImpl for Matcher {
 
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
         let arguments = self.arguments();
-        let types = if (2..=arguments.len()).contains(&types.len()) {
-            types.iter().zip(arguments).map(|(ty, argument)| {
-                if *argument == DataType::Utf8 {
-                    text_type(ty)
-                } else {
-                    // What [`crate::int_args`] made of a number.
-                    matches!(ty, DataType::Int64 | DataType::Null).then_some(DataType::Int64)
-                }
-            })
-        } else {
-            return plan_err!(
-                "{} with {} arguments",
-                self.name().to_uppercase(),
-                types.len()
-            );
-        };
-        let Some(types) = types.collect() else {
+        // Too few or too many are refused with the result's type.
+        if !(2..=arguments.len()).contains(&types.len()) {
+            return Ok(types.to_vec());
+        }
+        let coerced = types.iter().zip(arguments).map(|(ty, argument)| {
+            if *argument == DataType::Utf8 {
+                text_type(ty)
+            } else {
+                // What [`crate::int_args`] made of a number.
+                matches!(ty, DataType::Int64 | DataType::Null).then_some(DataType::Int64)
+            }
+        });
+        let Some(types) = coerced.collect() else {
             return plan_err!("the types of {}", self.name().to_uppercase());
         };
         Ok(types)
@@ -761,9 +942,28 @@ impl ScalarUDFImpl for Matcher {
     fn return_type(&self, _: &[DataType]) -> Result<DataType> {
         Ok(match self.kind {
             Kind::Like => DataType::Boolean,
-            Kind::Replace => DataType::Utf8,
+            Kind::Replace | Kind::Substr => DataType::Utf8,
             Kind::Count | Kind::Instr => DataType::Int64,
+            Kind::SubstrAll => Semi::Array.data_type(),
         })
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let (got, most) = (args.arg_fields.len(), self.arguments().len());
+        if !(2..=most).contains(&got) {
+            let expected = if got < 2 { 2 } else { most };
+            let name = self.name().to_uppercase();
+            return Err(sf(args::arity(&name, expected, got)));
+        }
+        let types: Vec<_> = args
+            .arg_fields
+            .iter()
+            .map(|f| f.data_type().clone())
+            .collect();
+        let nullable = matches!(self.kind, Kind::Substr | Kind::SubstrAll)
+            || args.arg_fields.iter().any(|f| f.is_nullable());
+        let ty = self.return_type(&types)?;
+        Ok(Arc::new(Field::new(self.name(), ty, nullable)))
     }
 
     fn is_strict(&self) -> bool {
@@ -783,15 +983,12 @@ impl ScalarUDFImpl for Matcher {
 
     fn invoke_with_args(&self, call: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let texts = |at: usize| call.args.get(at).map(Texts::new).transpose();
-        let integers = |at: usize, default: i64| match call.args.get(at) {
-            Some(arg) => Integers::new(arg),
-            None => Ok(Integers::One(Some(default))),
-        };
         let text = Texts::new(&call.args[0])?;
         let parameters = match self.kind {
             Kind::Like => texts(2)?,
             Kind::Replace | Kind::Instr => texts(5)?,
             Kind::Count => texts(3)?,
+            Kind::Substr | Kind::SubstrAll => texts(4)?,
         };
         let mut patterns = Patterns {
             pattern: Texts::new(&call.args[1])?,
@@ -812,7 +1009,7 @@ impl ScalarUDFImpl for Matcher {
                     Arc::new(matches.collect::<Result<BooleanArray>>()?)
                 }
                 Kind::Count => {
-                    let position = integers(2, 1)?;
+                    let position = integers(&call, 2, 1)?;
                     let counts = (0..rows).map(|row| {
                         let (Some(text), Some(position)) = (text.get(row), position.get(row))
                         else {
@@ -829,52 +1026,14 @@ impl ScalarUDFImpl for Matcher {
                     });
                     Arc::new(counts.collect::<Result<Int64Array>>()?)
                 }
-                Kind::Instr => {
-                    let position = integers(2, 1)?;
-                    let occurrence = integers(3, 1)?;
-                    let option = integers(4, 0)?;
-                    let group = integers(6, 0)?;
-                    let places = (0..rows).map(|row| {
-                        let (Some(text), Some(position), Some(occurrence)) =
-                            (text.get(row), position.get(row), occurrence.get(row))
-                        else {
-                            return Ok(None);
-                        };
-                        let (Some(option), Some(group)) = (option.get(row), group.get(row)) else {
-                            return Ok(None);
-                        };
-                        let place = patterns.get(row).and_then(|compiled| {
-                            let Some(compiled) = compiled else {
-                                return Ok(None);
-                            };
-                            if !(0..=1).contains(&option) {
-                                let message = format!(
-                                    "Invalid parameter value: {option}. Reason: Return option \
-                                     must be 0, 1, or NULL"
-                                );
-                                return Err(sf(SfError::new("100050", "22023", message)));
-                            }
-                            // Recorded for a group with 'e' only.
-                            let extract = compiled.parameters.extract;
-                            if extract && group < 1 {
-                                let call = "the parameter 'e' of REGEXP_INSTR without a group";
-                                return Err(sf(SfError::not_supported(call)));
-                            }
-                            if !extract && group > 0 && option == 1 {
-                                let call = "the option 1 of REGEXP_INSTR with a group but no 'e'";
-                                return Err(sf(SfError::not_supported(call)));
-                            }
-                            let at = (position, occurrence);
-                            Ok(Some(instr(&compiled, text, at, group, option == 1)))
-                        });
-                        self.or_null(place)
-                    });
-                    Arc::new(places.collect::<Result<Int64Array>>()?)
+                Kind::Instr => self.places(rows, &call, &text, &mut patterns)?,
+                Kind::Substr | Kind::SubstrAll => {
+                    self.substrings(rows, &call, &text, &mut patterns)?
                 }
                 Kind::Replace => {
                     let new = texts(2)?.unwrap_or(Texts::One(Some(String::new())));
-                    let position = integers(3, 1)?;
-                    let occurrence = integers(4, 0)?;
+                    let position = integers(&call, 3, 1)?;
+                    let occurrence = integers(&call, 4, 0)?;
                     let at = (&position, &occurrence);
                     self.replacements(rows, &text, &mut patterns, &new, at)?
                 }
