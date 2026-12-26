@@ -138,6 +138,7 @@ Options of `COPY INTO <location>`: `FILE_FORMAT`, `HEADER`, `SINGLE`, `OVERWRITE
 - **Nothing waits.** Two uploads of one file at once can both succeed. Two `COPY` statements at once both read the files, and the second to write starts again (#558). The values that a discarded attempt took from a sequence or an identity column are gone, so there can be a gap.
 - **A `GET` that finds no file** returns an empty result. What Snowflake answers then is not recorded.
 - **Statement type ids** of `GET`, `PUT`, `LIST`, `REMOVE`, `COPY INTO <table>` and `COPY INTO <location>` (`0x7101`, `0x7102`, `0x7103`, `0x7104`, `0x3600`, `0x3700`) are the JDBC driver's, not recorded.
+- A file that is removed (`REMOVE`, `PURGE`) while a query, `GET` or `INFER_SCHEMA` that has listed it is reading is left out, as if it had not been listed. What Snowflake does isn't recorded (#700).
 
 ## Recorded on Snowflake
 

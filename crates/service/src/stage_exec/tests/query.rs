@@ -1497,3 +1497,21 @@ fn staged_files_are_unloaded_by_a_query() {
     ));
     assert_eq!((e.code.as_str(), e.sqlstate.as_str()), ("001080", "42601"));
 }
+
+#[test]
+fn a_file_removed_while_it_is_read_has_no_rows() {
+    let f = Fixture::new();
+    f.put("PUT file:///x @s/r", "a.csv", "1\n");
+    f.put("PUT file:///x @s/r", "b.csv", "2\n");
+    let listed = f.texts("list @s/r");
+    assert_eq!(listed.len(), 2);
+    let files = f.svc.stages.list("named").unwrap();
+    let gone = files
+        .iter()
+        .find(|file| file.key.contains("a.csv"))
+        .unwrap();
+    let key = &gone.key;
+    f.svc.stages.remove_bytes(key).unwrap();
+    assert_eq!(f.texts("select $1 from @s/r"), [["2"]]);
+    assert_eq!(f.svc.stage_read(key).unwrap(), None);
+}

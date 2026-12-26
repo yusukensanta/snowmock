@@ -1932,7 +1932,11 @@ impl CatalogExec<'_> {
         let files = select(stages, &stage, &location.path, None)?;
         for file in &files {
             let name = stage.path(&file.file);
-            let schema = parquet_schema(stages.read(&file.file.key)?).ok_or_else(|| {
+            // Removed since it was listed: as if it had not been.
+            let Some(bytes) = stages.read_if_there(&file.file.key)? else {
+                continue;
+            };
+            let schema = parquet_schema(bytes).ok_or_else(|| {
                 SfError::not_supported(format!(
                     "INFER_SCHEMA from a file that can't be read as Parquet ('{name}')"
                 ))
@@ -2878,7 +2882,7 @@ impl Service {
     /// For a key that is not a file key, or when storage fails.
     pub fn stage_read(&self, key: &str) -> SfResult<Option<(StagedFile, Vec<u8>)>> {
         match self.stages.head(key)? {
-            Some(file) => Ok(Some((file, self.stages.read(key)?))),
+            Some(file) => Ok(self.stages.read_if_there(key)?.map(|bytes| (file, bytes))),
             None => Ok(None),
         }
     }

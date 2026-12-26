@@ -210,7 +210,10 @@ impl CatalogExec<'_> {
         let mut digests: BTreeMap<std::rc::Rc<str>, String> = BTreeMap::new();
         let files = Self::staged_files(read, &stage, &staging)?;
         for file in files {
-            let bytes = staging.stages.read(&file.file.key)?;
+            // Removed since it was listed: the rows are those of the others.
+            let Some(bytes) = staging.stages.read_if_there(&file.file.key)? else {
+                continue;
+            };
             let path = stage.path(&file.file);
             let origin = (path, file.file.last_modified);
             match &format {
