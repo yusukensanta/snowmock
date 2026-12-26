@@ -123,6 +123,7 @@ python clients/python/examples/load_csv.py
 | Terraform provider | Tested in CI with warehouses, account roles, users and grants |
 | Go driver (2.4.1) | Tested in CI with queries, errors and file transfers |
 | dbt (dbt-core 1.12.8, dbt-snowflake 1.12.6) | Tested in CI with seeds, views, tables, incremental models (microbatch too), snapshots, data and unit tests, `docs generate` and `clone` |
+| Snowpark for Python (1.60.0) | Tested in CI with DataFrame operations, `save_as_table`, `merge`, `update`, `delete`, `cache_result`, asynchronous queries, reading a stage with a schema and closing a session. Python UDFs and stored procedures are refused; `to_pandas` differs without Arrow results (#880); reading a stage without a schema, `write_pandas(auto_create_table=True)` and other gaps are in #870 |
 | Snowflake CLI, other clients | Not tested |
 | Databases, schemas, tables, views, `CREATE TABLE … AS SELECT`, `LIKE` and `CLONE`, `SHOW`, `DESCRIBE`, `INFORMATION_SCHEMA` | Works, with gaps ([views](docs/internals/views-and-ctas.md), [information schema](docs/internals/information-schema.md)) |
 | Queries (joins, CTEs, window functions, `QUALIFY`, `PIVOT`), `INSERT`, `UPDATE`, `DELETE`, `MERGE` | Works, with gaps ([merge](docs/internals/merge.md), [joins](docs/internals/joins.md)) |
