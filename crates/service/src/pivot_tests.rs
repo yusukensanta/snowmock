@@ -613,10 +613,8 @@ fn pivot_reads_its_values_from_the_data() {
     );
     check(
         &s,
-        &format!(
-            "select * from (select emp, month, amount from s where false) \
-                  pivot (sum(amount) for month in (any))"
-        ),
+        "select * from (select emp, month, amount from s where false) \
+         pivot (sum(amount) for month in (any))",
         "EMP",
         &[],
     );
