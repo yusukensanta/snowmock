@@ -40,6 +40,7 @@ mod identifier_fn;
 mod ignored;
 mod key_options;
 mod lexical;
+mod like_any;
 mod limits;
 mod marked;
 mod merge;
@@ -609,6 +610,8 @@ pub enum Compiled {
         /// Skip silently if missing.
         if_exists: bool,
     },
+    /// `UNDROP TABLE name`
+    UndropTable(ObjName),
     /// `UNDROP <type> name`
     UndropObject {
         /// The object type.
