@@ -148,6 +148,9 @@ const TEXT: &[(&str, &[usize])] = &[
     ("ends_with", &[]),
     ("endswith", &[]),
     ("initcap", &[]),
+    ("jarowinkler_similarity", &[]),
+    ("rtrimmed_length", &[]),
+    ("unicode", &[]),
     ("left", &[1]),
     ("length", &[]),
     ("levenshtein", &[]),
@@ -205,6 +208,7 @@ const TEXT: &[(&str, &[usize])] = &[
 
 /// Functions of numbers.
 const FLOAT: &[&str] = &[
+    "haversine",
     "abs",
     "acos",
     "acosh",

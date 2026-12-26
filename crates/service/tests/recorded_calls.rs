@@ -205,6 +205,12 @@ fn equal_null_of_a_timestamp_with_a_zone() {
     }
 }
 
+/// `UNICODE`, `RTRIMMED_LENGTH`, `JAROWINKLER_SIMILARITY` and `HAVERSINE`.
+#[test]
+fn measures() {
+    replay("measures", include_str!("recorded_calls/measures.txt"));
+}
+
 /// `DIV0`, `DIV0NULL`, `ZEROIFNULL`, `NULLIFZERO`, `SQUARE` and `MOD`.
 #[test]
 fn zero() {
@@ -358,4 +364,13 @@ fn bit_and_bucket_arguments_are_read_exactly() {
             "{row:?}"
         );
     }
+}
+
+/// `HAVERSINE` reads a number in a `VARIANT`, as other functions of numbers do.
+#[test]
+fn a_distance_of_variants() {
+    let (svc, token) = session();
+    let sql = "select round(haversine(parse_json('0'), parse_json('0'), 0, 1), 3)::varchar";
+    let out = svc.execute(&token, sql).map_err(|e| e.error).unwrap();
+    assert_eq!(out.rows, [[Value::Text("111.195".into())]]);
 }

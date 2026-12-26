@@ -74,6 +74,7 @@ mod literal;
 pub mod load;
 mod long;
 mod ltz;
+mod measures;
 mod median;
 mod merge;
 mod missing_sorts;
@@ -1046,6 +1047,7 @@ fn own_scalars() -> impl Iterator<Item = ScalarUDF> {
         .chain([uuid_string::function()])
         .chain(bitwise::functions())
         .chain([width_bucket::function(), unpivot::function()])
+        .chain(measures::functions())
 }
 
 /// Makes a table known to `ctx` under its three-part name.

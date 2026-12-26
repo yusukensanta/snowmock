@@ -1230,7 +1230,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`HARMONIC_MEAN (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_harmonic_mean) | Not supported |
 | [`HASH`](https://docs.snowflake.com/en/sql-reference/functions/hash) | Not supported |
 | [`HASH_AGG`](https://docs.snowflake.com/en/sql-reference/functions/hash_agg) | Not supported |
-| [`HAVERSINE`](https://docs.snowflake.com/en/sql-reference/functions/haversine) | Not supported |
+| [`HAVERSINE`](https://docs.snowflake.com/en/sql-reference/functions/haversine) | Emulated |
 | [`HEX_DECODE_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/hex_decode_binary) | Emulated |
 | [`HEX_DECODE_STRING`](https://docs.snowflake.com/en/sql-reference/functions/hex_decode_string) | Emulated |
 | [`HEX_ENCODE`](https://docs.snowflake.com/en/sql-reference/functions/hex_encode) | Emulated |
@@ -1354,7 +1354,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`IS_TIME`](https://docs.snowflake.com/en/sql-reference/functions/is_time) | Emulated |
 | [`IS_TIMESTAMP_`](https://docs.snowflake.com/en/sql-reference/functions/is_timestamp) | Emulated |
 | [`IS_USER_IMPORTED (SYS_CONTEXT function)`](https://docs.snowflake.com/en/sql-reference/functions/is_user_imported) | Not supported |
-| [`JAROWINKLER_SIMILARITY`](https://docs.snowflake.com/en/sql-reference/functions/jarowinkler_similarity) | Not supported |
+| [`JAROWINKLER_SIMILARITY`](https://docs.snowflake.com/en/sql-reference/functions/jarowinkler_similarity) | Emulated |
 | [`JSON_EXTRACT_PATH_TEXT`](https://docs.snowflake.com/en/sql-reference/functions/json_extract_path_text) | Emulated |
 | [`JS_DIVERGENCE_LAST_EIGHT_PERIODS (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_js_divergence_last_eight_periods) | Not supported |
 | [`JS_DIVERGENCE_LAST_FOUR_PERIODS (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_js_divergence_last_four_periods) | Not supported |
@@ -1646,7 +1646,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`ROW_NUMBER`](https://docs.snowflake.com/en/sql-reference/functions/row_number) | Works |
 | [`RPAD`](https://docs.snowflake.com/en/sql-reference/functions/rpad) | Emulated |
 | [`RTRIM`](https://docs.snowflake.com/en/sql-reference/functions/rtrim) | Works |
-| [`RTRIMMED_LENGTH`](https://docs.snowflake.com/en/sql-reference/functions/rtrimmed_length) | Not supported |
+| [`RTRIMMED_LENGTH`](https://docs.snowflake.com/en/sql-reference/functions/rtrimmed_length) | Emulated |
 | [`R_SQUARED (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_r_squared) | Not supported |
 | [`SANITIZE_WEBHOOK_CONTENT`](https://docs.snowflake.com/en/sql-reference/functions/sanitize_webhook_content) | Not supported |
 | [`SCHEDULED_TIME`](https://docs.snowflake.com/en/sql-reference/functions/scheduled_time) | Not supported |
@@ -2153,7 +2153,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`TRY_TO_TIMESTAMP / TRY_TO_TIMESTAMP_`](https://docs.snowflake.com/en/sql-reference/functions/try_to_timestamp) | Emulated |
 | [`TRY_TO_UUID`](https://docs.snowflake.com/en/sql-reference/functions/try_to_uuid) | Not supported |
 | [`TYPEOF`](https://docs.snowflake.com/en/sql-reference/functions/typeof) | Emulated |
-| [`UNICODE`](https://docs.snowflake.com/en/sql-reference/functions/unicode) | Not supported |
+| [`UNICODE`](https://docs.snowflake.com/en/sql-reference/functions/unicode) | Emulated |
 | [`UNIFORM`](https://docs.snowflake.com/en/sql-reference/functions/uniform) | Emulated |
 | [`UNIQUE_COUNT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_unique_count) | Not supported |
 | [`UNIQUE_COUNT_CHANGE_LAST_EIGHT_PERIODS (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_unique_count_change_last_eight_periods) | Not supported |
