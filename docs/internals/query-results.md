@@ -23,7 +23,7 @@ A driver sends a statement with `asyncExec`, takes its id, asks `GET /monitoring
 
 ## Differences
 
-- **A statement sent asynchronously** has run when the request is answered: it is never `RUNNING`, can't be cancelled, and one that fails raises its error when it is sent, where on Snowflake it raises when the result is read. An error read from the status of another session is `000711`, not the statement's own.
+- **A statement sent asynchronously** has run when the request is answered: it is never `RUNNING`, can't be cancelled, and one that fails raises its error when it is sent, where on Snowflake it raises when the result is read. The status of a statement of a session that was closed is known only while its result is kept, and its error is then `000711`, not the statement's own.
 - **Results over 64 MiB**, and older ones when all are over 256 MiB, can't be read (`SNOWMOCK-0001`). They are lost when the server stops.
 - **The result of a `PUT` or a `GET`** can't be read: the driver makes it, and doesn't send it.
 - **Another user's query** is `000709` here. What Snowflake answers wasn't recorded.

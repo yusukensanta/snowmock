@@ -6,7 +6,7 @@
 //! service of its own, without tables: the engine of the statement waits for it, and
 //! couldn't run its expressions meanwhile.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value, VirtualClock, stack};
@@ -127,7 +127,7 @@ impl Function {
             parameters: self.session_parameters.clone(),
             variables: variables::Variables::new(),
             queries: Vec::new(),
-            failures: HashMap::new(),
+            statuses: Arc::default(),
             blocks: 0,
             owners_rights: false,
             txn: txn::Transaction::default(),

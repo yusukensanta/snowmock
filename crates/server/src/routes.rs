@@ -225,11 +225,13 @@ pub(crate) async fn query_status(
     client: Client,
     headers: HeaderMap,
 ) -> Response {
+    let mut sql_state = None;
     let status = session_token(&headers).and_then(|t| state.service.query_status(t, &id));
     let queries = match status {
         Ok(None) => vec![],
         Ok(Some(QueryStatus::Succeeded)) => vec![json!({"id": id, "status": "SUCCESS"})],
         Ok(Some(QueryStatus::Failed(error))) => {
+            sql_state = Some(error.sqlstate.clone());
             // The Python connector reads the code as a number.
             let (code, message) = match error.code.parse::<u32>() {
                 Ok(code) => (code, error.message),
@@ -238,13 +240,16 @@ pub(crate) async fn query_status(
             vec![json!({
                 "id": id,
                 "status": "FAILED_WITH_ERROR",
-                "errorCode": code,
+                "errorCode": format!("{code:06}"),
                 "errorMessage": message,
             })]
         }
         Err(e) => return error_response(client, &e, None),
     };
-    Json(Envelope::ok(json!({ "queries": queries }))).into_response()
+    Json(Envelope::ok(
+        json!({ "queries": queries, "sqlState": sql_state }),
+    ))
+    .into_response()
 }
 
 /// `POST /session/heartbeat`

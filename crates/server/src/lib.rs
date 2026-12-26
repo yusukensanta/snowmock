@@ -326,9 +326,10 @@ mod tests {
         }
         let failed = get_json(&app, &format!("/monitoring/queries/{}", ids[1]), &token).await;
         assert_eq!(
-            failed["data"]["queries"][0]["errorCode"], 100_051,
+            failed["data"]["queries"][0]["errorCode"], "100051",
             "{failed}"
         );
+        assert_eq!(failed["data"]["sqlState"], "22012", "{failed}");
         let unknown = "01234567-89ab-cdef-0123-456789abcdef";
         let res = get_json(&app, &format!("/monitoring/queries/{unknown}"), &token).await;
         assert_eq!(res["data"]["queries"], json!([]), "{res}");

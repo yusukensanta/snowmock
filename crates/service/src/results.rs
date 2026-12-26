@@ -126,9 +126,11 @@ impl Kept {
             return;
         };
         session.queries.push(id);
-        if let Err(failed) = done {
-            session.failures.insert(id, failed.error.clone());
-        }
+        let failed = done.as_ref().err().map(|failed| failed.error.clone());
+        let statuses = session.statuses.lock();
+        statuses
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, failed);
         let (size, result) = match done {
             // The driver makes the result of a PUT or a GET.
             Ok(outcome) if outcome.transfer.is_some() => return,
