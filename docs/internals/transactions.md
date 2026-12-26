@@ -18,7 +18,7 @@ A table version is a list of partitions ([micro-partitions](micro-partitions.md)
 2. **`snowmock-service`** keeps a `Transaction` in each session (`txn.rs`). Before a statement runs, the dispatcher decides what it means for the transaction:
    - `BEGIN` opens one; in an open one it changes nothing.
    - `COMMIT` and `ROLLBACK` end it; without one they succeed and do nothing.
-   - `CREATE`, `ALTER`, `DROP`, `UNDROP` and `TRUNCATE TABLE` commit an open transaction first, except `CREATE STAGE` and `CREATE FILE FORMAT`, which do nothing to it. Drivers create a stage for [large array binds](sessions.md), maybe inside a transaction.
+   - `CREATE`, `ALTER`, `DROP`, `UNDROP` and `TRUNCATE TABLE` commit an open transaction first, except `CREATE STAGE`, `CREATE FILE FORMAT` and `ALTER TABLE … RENAME COLUMN`, which do nothing to it. Drivers create a stage for [large array binds](sessions.md), maybe inside a transaction.
    - `GRANT` and `REVOKE` do nothing to it, and are not undone with it ([grants](grants.md)).
    - With `AUTOCOMMIT` off, any other statement that reads or changes tables or the catalog opens one. `SET`, `USE`, `ALTER SESSION` and a `SELECT` of constants don't.
    - `ALTER SESSION SET AUTOCOMMIT = TRUE` (or `UNSET AUTOCOMMIT`) commits an open transaction, as a driver expects when autocommit is turned back on.
@@ -38,7 +38,7 @@ A table version is a list of partitions ([micro-partitions](micro-partitions.md)
 - **A table is known by the time it was made.** Two tables made in the same microsecond can be taken for each other once one of them is renamed or dropped during a transaction. The server's clock makes that practically impossible; a test's clock that stands still does not.
 - **A table that another session renames to the name of a temporary table** of the transaction's session keeps the changes: the `ROLLBACK` fails with `SNOWMOCK-0001`.
 - `TRUNCATE TABLE` commits like DDL and is not undone, as on Snowflake (recorded 2026-12-25).
-- **DDL that doesn't commit.** On Snowflake (recorded 2026-12-26, with the statements of `scripts/record/cases/round2/53_staged_binds.sql` and more) `CREATE STAGE`, temporary or not, `CREATE FILE FORMAT`, `CREATE SEQUENCE` and `ALTER STAGE … SET` leave an open transaction as it is. `CREATE TABLE`, also a temporary one, and `DROP STAGE` commit it. Here `CREATE SEQUENCE` and `ALTER STAGE` commit it too. Other types aren't recorded.
+- **DDL that doesn't commit.** On Snowflake (recorded 2026-12-26, with the statements of `scripts/record/cases/round2/53_staged_binds.sql` and more) `CREATE STAGE`, temporary or not, `CREATE FILE FORMAT`, `CREATE SEQUENCE`, `ALTER STAGE … SET` and `ALTER TABLE … RENAME COLUMN` (also when it fails) leave an open transaction as it is. `CREATE TABLE`, also a temporary one, `ALTER TABLE … ADD COLUMN` and `DROP STAGE` commit it. Here `CREATE SEQUENCE` and `ALTER STAGE` commit it too. Other types aren't recorded.
 - Not supported: `SHOW TRANSACTIONS`, `CURRENT_TRANSACTION()`, `TRANSACTION_ABORT_ON_ERROR`, `SYSTEM$ABORT_TRANSACTION`, transactions in stored procedures, and `BEGIN … END` scripting blocks.
 - The statement type id of `BEGIN` (`0x5400`) is recorded ([catalog](catalog.md)); those of `COMMIT` and `ROLLBACK` are too.
 

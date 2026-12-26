@@ -173,6 +173,7 @@ fn statement_type_id(kind: StatementKind) -> u32 {
         StatementKind::CreateView => statement_type::CREATE_VIEW,
         StatementKind::AlterTableAddColumn => statement_type::ALTER_TABLE_ADD_COLUMN,
         StatementKind::AlterTableDropColumn => statement_type::ALTER_TABLE_DROP_COLUMN,
+        StatementKind::AlterTableRenameColumn => statement_type::ALTER_TABLE_RENAME_COLUMN,
         StatementKind::AlterOther => statement_type::ALTER,
         StatementKind::Drop => statement_type::DROP,
         StatementKind::Undrop => statement_type::UNDROP,

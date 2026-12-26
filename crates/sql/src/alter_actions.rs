@@ -134,7 +134,8 @@ impl Actions<'_> {
                 // `ADD` names a column here.
                 let again =
                     self.is(at, "ADD") && (self.is(at + 1, "COLUMN") || self.any(at + 1, KEYS));
-                if key || text || again || self.are(at, &["RENAME", "TO"]) {
+                let rename = self.are(at, &["RENAME", "TO"]) || self.are(at, &["RENAME", "COLUMN"]);
+                if key || text || again || rename {
                     return Err(self.unexpected(sql, at + 1));
                 }
                 if self.is_end(at) {

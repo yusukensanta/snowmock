@@ -226,6 +226,16 @@ pub enum TableChange {
     RenameTo(ObjName),
     /// `ADD [CONSTRAINT <name>] { PRIMARY KEY | UNIQUE | FOREIGN KEY } (…)`
     AddConstraint(NewConstraint),
+    /// `RENAME COLUMN [IF EXISTS] <column> TO <name>`
+    RenameColumn {
+        /// The column as written: its name, behind the table's if the
+        /// statement has that.
+        column: ObjName,
+        /// Its new name.
+        to: String,
+        /// Skip silently if the column is missing.
+        if_exists: bool,
+    },
     /// `RENAME CONSTRAINT <old> TO <new>`
     RenameConstraint {
         /// The name it has.

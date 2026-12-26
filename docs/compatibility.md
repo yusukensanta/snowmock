@@ -192,6 +192,7 @@ These recorded behaviours are easy to get wrong, so each is listed here with the
 - **Qualified wildcards**: `t.*`, `schema.t.*` and `t.* EXCLUDE …` follow the same identifier rules as other names (#143).
 - **`SHOW EVENT ROUTING TABLES`** takes no `IN` clause, `STARTS WITH` or `LIMIT`. `IN` and `STARTS WITH` fail with a `TOK_IN` or `TOK_STARTS_WITH` error, and `LIMIT` is read as an object name (#115, #132).
 - **`DESCRIBE USER`** columns are `property`, `value`, `default` and `description`. That matches the docs' example, not their Output section.
+- **`ALTER TABLE … RENAME COLUMN`** (recorded 2026-12-26) leaves an open transaction open, unlike `ADD COLUMN`. A column of the clustering key can't be renamed (`003320`). A `SELECT *` view over the table shows the new name, where Snowflake fails with `002334`.
 - **`ALTER TABLE … ADD COLUMN`** on a table with rows (#153):
   - Existing rows read the new column's DEFAULT, or NULL.
   - A column dropped and added again reads NULL in old rows.

@@ -271,6 +271,8 @@ pub enum StatementKind {
     AlterTableAddColumn,
     /// `ALTER TABLE` whose every change is `DROP COLUMN`.
     AlterTableDropColumn,
+    /// `ALTER TABLE ... RENAME COLUMN`.
+    AlterTableRenameColumn,
     /// Any other `ALTER`.
     AlterOther,
     /// `DROP` of any object type.
@@ -354,6 +356,11 @@ impl StatementKind {
                         .all(|c| matches!(c, TableChange::DropColumns { .. })) =>
             {
                 Self::AlterTableDropColumn
+            }
+            Compiled::AlterTable { changes, .. }
+                if matches!(changes.as_slice(), [TableChange::RenameColumn { .. }]) =>
+            {
+                Self::AlterTableRenameColumn
             }
             Compiled::AlterTable { .. } | Compiled::AlterObject { .. } => Self::AlterOther,
             Compiled::Drop { .. } | Compiled::DropObject { .. } => Self::Drop,
@@ -1345,6 +1352,10 @@ mod tests {
             StatementKind::AlterTableDropColumn
         );
         assert_eq!(kind("alter table t rename to u"), StatementKind::AlterOther);
+        assert_eq!(
+            kind("alter table t rename column a to b"),
+            StatementKind::AlterTableRenameColumn
+        );
         assert_eq!(kind("create role r"), StatementKind::CreateRole);
         assert_eq!(
             kind("create or replace secure view v as select 1 as a"),

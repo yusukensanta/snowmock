@@ -122,8 +122,7 @@ pub mod statement_type {
     pub const ALTER_TABLE_DROP_COLUMN: u32 = 0x6203;
     /// `TRUNCATE TABLE`. Recorded.
     pub const TRUNCATE_TABLE: u32 = 0x6210;
-    /// `ALTER TABLE ... RENAME COLUMN`. Recorded; snowmock does not support
-    /// the statement yet.
+    /// `ALTER TABLE ... RENAME COLUMN`. Recorded.
     pub const ALTER_TABLE_RENAME_COLUMN: u32 = 0x6402;
     /// `DROP` (recorded for TABLE, DATABASE, SCHEMA and VIEW).
     pub const DROP: u32 = 0x6300;

@@ -167,6 +167,16 @@ impl<'a> Cursor<'a> {
         at.map_or((1, 0), |l| (l.line, l.column.saturating_sub(1)))
     }
 
+    /// `001003` at the next token.
+    fn unexpected(&self) -> SfError {
+        let at = self.idx.get(self.pos).and_then(|&i| self.spans.get(i));
+        let tokens = crate::dml_errors::Tokens::of(self.text);
+        at.map_or_else(
+            || syntax("unexpected end"),
+            |span| tokens.unexpected_from(span.start),
+        )
+    }
+
     /// Goes behind `token`, if it is here.
     fn eat_token(&mut self, token: &Token) -> bool {
         let found = self
@@ -954,6 +964,116 @@ fn rename_constraint(c: &Cursor<'_>) -> Option<SfResult<Compiled>> {
     })())
 }
 
+/// The words that can't be the new name of a column unless quoted: of the words
+/// tried on 2026-12-26, those that Snowflake refused.
+const RESERVED_WORDS: &[&str] = &[
+    "ALL",
+    "ALTER",
+    "AND",
+    "ANY",
+    "AS",
+    "BETWEEN",
+    "BY",
+    "CHECK",
+    "COLUMN",
+    "CONNECT",
+    "CREATE",
+    "CURRENT",
+    "DELETE",
+    "DISTINCT",
+    "DROP",
+    "ELSE",
+    "EXISTS",
+    "FOLLOWING",
+    "FOR",
+    "FROM",
+    "GRANT",
+    "GROUP",
+    "HAVING",
+    "ILIKE",
+    "IN",
+    "INCREMENT",
+    "INSERT",
+    "INTERSECT",
+    "INTO",
+    "IS",
+    "LIKE",
+    "MINUS",
+    "NOT",
+    "NULL",
+    "OF",
+    "ON",
+    "OR",
+    "ORDER",
+    "QUALIFY",
+    "REGEXP",
+    "REVOKE",
+    "RLIKE",
+    "ROW",
+    "ROWS",
+    "SAMPLE",
+    "SELECT",
+    "SET",
+    "SOME",
+    "START",
+    "TABLE",
+    "TABLESAMPLE",
+    "THEN",
+    "TO",
+    "TRIGGER",
+    "UNION",
+    "UNIQUE",
+    "UPDATE",
+    "VALUES",
+    "WHENEVER",
+    "WHERE",
+    "WITH",
+];
+
+/// `ALTER TABLE [IF EXISTS] <t> RENAME COLUMN [IF EXISTS] <c> TO <new>`, after
+/// `ALTER` (recorded 2026-12-26). `None` for any other statement; `001003` at
+/// `RENAME` for every other `RENAME` than these three.
+fn rename_column(c: &Cursor<'_>) -> Option<SfResult<Compiled>> {
+    let mut c = c.clone();
+    if !c.eat(&["TABLE"]) {
+        return None;
+    }
+    let if_exists = c.eat(&["IF", "EXISTS"]);
+    let table = name(&mut c, 3).ok()?;
+    if c.word_at(0).as_deref() != Some("RENAME")
+        || matches!(c.word_at(1).as_deref(), Some("TO" | "CONSTRAINT"))
+    {
+        return None;
+    }
+    let wrong = c.unexpected();
+    c.next();
+    let read = move || {
+        if !c.eat(&["COLUMN"]) {
+            return None;
+        }
+        let skip = c.eat(&["IF", "EXISTS"]);
+        let column = name(&mut c, 4).ok()?;
+        if !c.eat(&["TO"]) {
+            return None;
+        }
+        let reserved = c
+            .word_at(0)
+            .is_some_and(|w| RESERVED_WORDS.contains(&w.as_str()));
+        let new = name(&mut c, 4).ok()?.last().to_string();
+        end(&c).ok()?;
+        (!reserved).then(|| Compiled::AlterTable {
+            name: table,
+            if_exists,
+            changes: vec![TableChange::RenameColumn {
+                column,
+                to: new,
+                if_exists: skip,
+            }],
+        })
+    };
+    Some(read().ok_or(wrong))
+}
+
 /// `ALTER TABLE [IF EXISTS] <t> {ALTER | MODIFY} {CONSTRAINT <name> | PRIMARY
 /// KEY | UNIQUE (…) | FOREIGN KEY (…)} [NO]RELY`, after `ALTER` (recorded
 /// 2026-12-26). `None` for any other statement.
@@ -1013,7 +1133,10 @@ fn alter_constraint(c: &Cursor<'_>) -> Option<SfResult<Compiled>> {
 }
 
 fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
-    if let Some(altered) = rename_constraint(c).or_else(|| alter_constraint(c)) {
+    if let Some(altered) = rename_constraint(c)
+        .or_else(|| rename_column(c))
+        .or_else(|| alter_constraint(c))
+    {
         return Some(altered);
     }
     if let Some(altered) = crate::cluster::alter_table(c) {

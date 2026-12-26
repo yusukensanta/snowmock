@@ -267,6 +267,7 @@ mod conformance {
             old: name("P"),
             new: name("Q"),
             key: Some(("PK".into(), "NEW".into())),
+            column: None,
             made: vec![3],
             remade: None,
         };

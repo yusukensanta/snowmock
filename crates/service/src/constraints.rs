@@ -212,6 +212,24 @@ mod tests {
     const FOREIGN: &str = "pk_table_name pk_column_name fk_table_name fk_column_name \
                            key_sequence delete_rule fk_name pk_name";
 
+    /// Recorded 2026-12-26: keys follow a column's new name on both sides.
+    #[test]
+    fn keys_follow_a_renamed_column() {
+        let s = Session::new();
+        s.run("create table p (id int primary key)");
+        s.run("create table f (pid int unique references p (id), other int references f (pid))");
+        s.run("create temporary table t (a int primary key)");
+        s.run("alter table p rename column id to pkid");
+        s.run("alter table f rename column pid to p2");
+        s.run("alter table t rename column a to b");
+        let names = "pk_table_name pk_column_name fk_column_name";
+        let mut found = s.show("show imported keys in table f", names);
+        found.sort();
+        assert_eq!(found, ["F|P2|OTHER", "P|PKID|P2"]);
+        let primary = "table_name column_name";
+        assert_eq!(s.show("show primary keys in table t", primary), ["T|B"]);
+    }
+
     #[test]
     fn keys_are_kept_and_shown() {
         let s = Session::new();
