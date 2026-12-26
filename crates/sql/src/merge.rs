@@ -869,17 +869,22 @@ fn changed(
         let _ = write!(inner, ", {} AS \"__SNOWMOCK_SET_{n}\"", slots.slot(value));
     }
     let condition = condition.map_or_else(String::new, |c| format!(" WHERE {}", slots.slot(c)));
+    let changed = format!("\"{TARGET}\" AS {target}");
     let from = if sources.is_empty() {
-        String::new()
+        changed
+    } else if crate::getnextval::among(sources) {
+        // Before the changed table: the values are those of the source rows,
+        // which the target rows that join one share.
+        format!("{SOURCES}, {changed}")
     } else {
-        format!(", {SOURCES}")
+        format!("{changed}, {SOURCES}")
     };
     let mut query = template(&format!(
         "SELECT \"__SNOWMOCK_ALL\".*, {NEW}.\"__SNOWMOCK_SOURCE\", \
          CASE WHEN {NEW}.\"__SNOWMOCK_SOURCE\" THEN 0 END AS \"__SNOWMOCK_CLAUSE\"{outer} \
          FROM \"{TARGET}\" AS \"__SNOWMOCK_ALL\" LEFT JOIN (\
          SELECT {target}.\"{ROW_NUMBER}\" AS \"__SNOWMOCK_MATCH\", TRUE AS \"__SNOWMOCK_SOURCE\"{inner} \
-         FROM \"{TARGET}\" AS {target}{from}{condition}) AS {NEW} \
+         FROM {from}{condition}) AS {NEW} \
          ON \"__SNOWMOCK_ALL\".\"{ROW_NUMBER}\" = {NEW}.\"__SNOWMOCK_MATCH\""
     ))?;
     let _ = VisitMut::visit(&mut query, &mut slots);
@@ -1403,10 +1408,11 @@ pub(crate) fn merge(mut statement: Statement, sql: &str) -> SfResult<Compiled> {
 pub(crate) fn update_table(
     table: TableWithJoins,
     assignments: Vec<Assignment>,
-    sources: Vec<TableWithJoins>,
+    mut sources: Vec<TableWithJoins>,
     on: Option<Expr>,
     sql: &str,
 ) -> SfResult<Compiled> {
+    crate::getnextval::from(&mut sources);
     let parts = Parts {
         statement: MergeStatement::Update,
         table,
@@ -1427,10 +1433,11 @@ pub(crate) fn update_table(
 /// `DELETE FROM t [USING s, …] [WHERE …]`.
 pub(crate) fn delete_from(
     table: TableWithJoins,
-    sources: Vec<TableWithJoins>,
+    mut sources: Vec<TableWithJoins>,
     on: Option<Expr>,
     sql: &str,
 ) -> SfResult<Compiled> {
+    crate::getnextval::from(&mut sources);
     let parts = Parts {
         statement: MergeStatement::Delete,
         table,
