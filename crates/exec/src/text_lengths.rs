@@ -144,7 +144,7 @@ fn call(expr: &Expr) -> Option<(&str, Vec<&Expr>)> {
 }
 
 /// The length of `expr`'s result, if `expr` returns bytes and has one.
-fn binary_length_of(expr: &Expr, schema: &DFSchema) -> Result<Option<Width>> {
+pub(crate) fn binary_length_of(expr: &Expr, schema: &DFSchema) -> Result<Option<Width>> {
     let Some((name, args)) = call(expr) else {
         return Ok(None);
     };
@@ -160,6 +160,11 @@ fn binary_length_of(expr: &Expr, schema: &DFSchema) -> Result<Option<Width>> {
             let sum = concat_ws_length(&args, |a| binary_length(a, schema))?;
             Some(Width::Binary(sum.min(UNBOUNDED_BINARY)))
         }
+        "left" | "right" | "reverse" | "substr" => args
+            .first()
+            .map(|a| binary_length(a, schema).map(Width::Binary))
+            .transpose()?,
+        "lpad" | "rpad" => Some(Width::Binary(UNBOUNDED_BINARY)),
         // `NULLIF(NULL, b)` is left as the engine types it: Snowflake's
         // `VARCHAR(0)` isn't a length of bytes.
         "greatest" | "least" | "nullif"
@@ -174,7 +179,7 @@ fn binary_length_of(expr: &Expr, schema: &DFSchema) -> Result<Option<Width>> {
 /// The length `expr` counts for as an argument of a binary result: the longest
 /// for a `NULL` literal or anything without one.
 fn binary_length(expr: &Expr, schema: &DFSchema) -> Result<u32> {
-    if is_null(expr) || is_text_as_bytes(expr, schema)? {
+    if is_null(expr) {
         return Ok(UNBOUNDED_BINARY);
     }
     Ok(match Width::of_expr(expr, schema)? {
@@ -183,33 +188,9 @@ fn binary_length(expr: &Expr, schema: &DFSchema) -> Result<u32> {
     })
 }
 
-/// Whether `expr` is the engine's own cast of something else, such as a string,
-/// to bytes (`CAST(u AS BYTEA)`). The cast keeps the argument's length, which
-/// counts characters, so the bytes can be longer than it says.
-fn is_text_as_bytes(expr: &Expr, schema: &DFSchema) -> Result<bool> {
-    let inner = match expr {
-        Expr::Cast(c) => &c.expr,
-        Expr::TryCast(c) => &c.expr,
-        _ => return Ok(false),
-    };
-    Ok(!matches!(
-        inner.get_type(schema)?,
-        DataType::Binary | DataType::LargeBinary | DataType::BinaryView
-    ) || is_text_as_bytes(inner, schema)?)
-}
-
 /// What each of `args` contributes to a conditional-like function's result.
 fn branch_widths(args: &[&Expr], schema: &DFSchema) -> Result<Vec<Width>> {
-    args.iter()
-        .map(|a| {
-            if is_text_as_bytes(a, schema)? {
-                // Such a cast is bytes of any length.
-                Ok(Width::Binary(UNBOUNDED_BINARY))
-            } else {
-                branch_width(a, schema)
-            }
-        })
-        .collect()
+    args.iter().map(|a| branch_width(a, schema)).collect()
 }
 
 /// The length of `expr`'s result, if `expr` is a string function with one.
@@ -378,6 +359,12 @@ mod tests {
             (r#"x'' || "B""#, "BINARY(9)"),
             (r#"concat("B", "C")"#, "BINARY(12)"),
             (r#"concat("B")"#, "BINARY(8)"),
+            (r#"left("B", 2)"#, "BINARY(8)"),
+            (r#"right("B" || "C", 2)"#, "BINARY(12)"),
+            (r"reverse(x'C3A9')", "BINARY(2)"),
+            (r#"substr("B", 2)"#, "BINARY(8)"),
+            (r#"lpad("B", 7, "C")"#, "BINARY(67108864)"),
+            (r#"rpad("B", 7, "C")"#, "BINARY(67108864)"),
             (r#""B" || NULL"#, "BINARY(67108864)"),
             (r#"NULL || "B""#, "BINARY(67108864)"),
             (r#"concat("B", NULL)"#, "BINARY(67108864)"),
@@ -390,23 +377,19 @@ mod tests {
     }
 
     #[test]
-    fn text_cast_to_bytes_counts_as_the_longest_binary() {
-        // The engine's cast keeps the string's length in characters, which
-        // counts no bytes: `éüöäß` is 5 characters and 10 bytes.
+    fn hexadecimal_text_counts_as_its_binary_type() {
+        // The engine's own cast takes the characters for bytes. Snowflake has
+        // no `BYTEA`.
+        let engine = Engine::new(PartitionStore::in_memory());
+        let e = engine
+            .describe(
+                "SELECT CAST('ab' AS BYTEA) || x'41'",
+                vec![],
+                Timestamp::from_micros(0),
+            )
+            .unwrap_err();
+        assert_eq!(e.code, "SNOWMOCK-0001");
         check(&[
-            (r#"CAST("U" AS BYTEA) || "C""#, "BINARY(67108864)"),
-            (r#"concat("C", TRY_CAST("U" AS BYTEA))"#, "BINARY(67108864)"),
-            (
-                r#"concat_ws("C", CAST("U" AS BYTEA), "B")"#,
-                "BINARY(67108864)",
-            ),
-            (
-                r#"CAST(CAST("U" AS BYTEA) AS BYTEA) || "C""#,
-                "BINARY(67108864)",
-            ),
-            (r#"nullif(CAST("U" AS BYTEA), x'41')"#, "BINARY(67108864)"),
-            (r#"greatest("C", CAST("U" AS BYTEA))"#, "BINARY(67108864)"),
-            (r#"least(CAST("U" AS BYTEA), "C")"#, "BINARY(67108864)"),
             // Snowflake's own binary casts read hex and keep their length.
             // What the query rewrite makes of `::BINARY(3)` and `::VARBINARY`.
             (r#"snowmock_cast_binary("U", 3, false) || "C""#, "BINARY(7)"),

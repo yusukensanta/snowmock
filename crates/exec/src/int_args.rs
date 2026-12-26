@@ -298,7 +298,7 @@ impl ExprPlanner for Planner {
         // Planned here with the nullability wrapper (#152): the engine's own
         // planner would call its `substr` directly.
         let substr = Arc::new(crate::null_args::wrap(
-            datafusion::functions::unicode::substr(),
+            Arc::new(crate::byte_funcs::substr()),
         ));
         Ok(PlannerResult::Planned(match step {
             Some(step) => ReadOnce::call(substr, step, args),
