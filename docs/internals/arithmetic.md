@@ -58,9 +58,11 @@ Recorded on a trial account (#109, 2026-12-15). Below, `L` is the number of digi
 - `snowmock-exec` (`aggregates.rs`) rewrites each `SUM` and `AVG` over a `DECIMAL` or integer after planning. `SUM` takes its argument cast two digits wider, so the engine's own rule (`p+10`) gives `p+12`. `AVG` becomes a sum (cast to 38 digits at the argument's scale) and a count, and a projection above the aggregate divides them exactly, rounding half away from zero to the result scale, gives NULL for no rows and restores the column's name, so the average has all its result places.
 - `CEIL` and `FLOOR` with a scale that give a `FLOAT` are one function that takes the value once (`float_step.rs`), so the plan grows with the length of the statement and a volatile value is drawn once for each row. It was a `CASE` that wrote the value several times: each nested call took about 7 times as long to plan (#378). A `NULL` scale that is a constant gives `NULL` without reading the value.
 
+**`PERCENTILE_CONT(p) WITHIN GROUP (ORDER BY x) OVER (PARTITION BY …)`** (recorded 2026-12-26, #621) has one value for each partition; an `ORDER BY` in the `OVER` is `002303`. `snowmock-sql` writes it as the aggregate of `x` and `p` over the partition, with `1 - p` for `DESC`.
+
 ## Differences
 
-- `PERCENTILE_CONT` with an `OVER` isn't supported. `MEDIAN` and `PERCENTILE_CONT` of `VARIANT`s that hold booleans among other values, or a date or binary value, fail with `SNOWMOCK-0001`.
+- `PERCENTILE_CONT` with an `OVER` takes its percentile as a number literal when it sorts `DESC`. `MEDIAN` and `PERCENTILE_CONT` of `VARIANT`s that hold booleans among other values, or a date or binary value, fail with `SNOWMOCK-0001`.
 - `STDDEV` of strings can differ from Snowflake from the 16th digit on, as the values are added in another order.
 - A percentile is read to 30 places, and as far as a `FLOAT` keeps it, about 17 digits.
 - In a `WHERE`, a `FLOAT` division whose divisor isn't a constant keeps its place after a conversion: `s::INT > 1 AND 1 / (x + 1) > 0.6` fails with `100038` for a bad `s`. Snowflake divides first if the table's statistics rule out a divisor of 0, and answers; over a `VALUES` list it fails too (recorded 2026-12-26).
