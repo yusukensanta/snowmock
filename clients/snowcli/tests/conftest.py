@@ -96,6 +96,8 @@ def snow(port, tmp_path, request) -> Snow:
     config = home / "config.toml"
     config.write_text(
         'default_connection_name = "snowmock"\n'
+        # No look for a newer version on the internet.
+        "[cli]\nignore_new_version_warning = true\n"
         "[cli.logs]\nsave_logs = false\n"
         "[connections.snowmock]\n"
         'account = "snowmock"\nuser = "tester"\n'

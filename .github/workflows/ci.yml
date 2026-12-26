@@ -198,7 +198,7 @@ jobs:
 
   # Builds the server once for every e2e job (#80). The ci profile keeps line
   # tables only, so the binary is small enough to hand on as an artifact.
-  # The e2e jobs (Node, Terraform, Python, JDBC, Go, dbt) run when Rust code or their own
+  # The e2e jobs (Node, Terraform, Python, JDBC, Go, dbt, Snowflake CLI) run when Rust code or their own
   # client changed, and always when started by hand (Actions > ci > Run
   # workflow). They are not required checks: look at them before merging.
   build:
