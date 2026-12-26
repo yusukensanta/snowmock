@@ -29,10 +29,10 @@ fn run(svc: &Service, token: &str, sql: &str) -> Vec<Vec<Value>> {
 }
 
 fn fails(svc: &Service, token: &str, sql: &str) -> SfError {
-    svc.execute(token, sql)
-        .map(|out| out.rows)
-        .unwrap_err()
-        .error
+    match svc.execute(token, sql) {
+        Ok(out) => panic!("{sql}: {:?}", out.rows),
+        Err(failed) => failed.error,
+    }
 }
 
 fn number(n: i128) -> Value {
@@ -171,7 +171,10 @@ fn nothing_runs_when_a_block_has_an_error_that_can_be_told() {
         ("nosuch 1;", "001003"),
         ("let x := 1; let x := 2;", "092210"),
         ("let x int; select 1, 2 into :x;", "092216"),
-        ("for i in 1 to 3 do null; end for;", "SNOWMOCK-0001"),
+        ("for r in c do null; end for;", "SNOWMOCK-0001"),
+        ("break;", "092208"),
+        ("for i in 1 to 3 do i := 2; end for;", "092237"),
+        ("loop null; end while;", "001003"),
         ("raise nosuch;", "000904"),
         ("raise;", "092204"),
         (
@@ -314,7 +317,7 @@ fn what_snowmock_lacks_is_not_caught() {
     for how in ["", "continue"] {
         for lacks in [
             "execute immediate 'call p()'",
-            "execute immediate 'begin loop null; end loop; end'",
+            "execute immediate 'begin open c; end'",
             "select add_months('2024-01-31'::date, 1)",
             "let d := add_months('2024-01-31'::date, 1)",
         ] {
@@ -341,4 +344,61 @@ fn ddl_that_fails_has_ended_the_transaction() {
          exception when other then insert into tt values (5); return 'ok'; end";
     assert_eq!(run(&svc, &token, sql), [[Value::text("ok")]]);
     assert_eq!(run(&svc, &token, "select a from tt"), [[number(5)]]);
+}
+
+#[test]
+fn a_loop_without_an_end_is_stopped() {
+    let (svc, token) = session();
+    for sql in [
+        "begin loop null; end loop; end",
+        "begin loop loop break; end loop; end loop; end",
+        "begin for i in 1 to 999999999 do null; end for; end",
+        "begin loop null; end loop; exception when other then return 1; end",
+    ] {
+        assert_eq!(fails(&svc, &token, sql).code, "SNOWMOCK-0001", "{sql}");
+    }
+    assert_eq!(run(&svc, &token, "begin return 1; end"), [[number(1)]]);
+}
+
+#[test]
+fn a_handler_does_not_leave_the_loop_around_it() {
+    let (svc, token) = session();
+    for (leave, code) in [
+        ("break", "SNOWMOCK-0001"),
+        ("continue", "SNOWMOCK-0001"),
+        ("break l", "SNOWMOCK-0001"),
+        ("loop break l; end loop", "SNOWMOCK-0001"),
+        ("break k", "092209"),
+    ] {
+        let sql = format!(
+            "begin for i in 1 to 2 do
+               begin for j in 1 to 3 do select 1/0; end for l;
+               exception when other continue then {leave}; end;
+             end for l; end"
+        );
+        assert_eq!(fails(&svc, &token, &sql).code, code, "{sql}");
+    }
+    let sql = "declare s varchar := ''; begin
+         begin select 1/0; s := s || 'n';
+         exception when other continue then for i in 1 to 3 do s := s || i; break; end for; end;
+         return s; end";
+    assert_eq!(run(&svc, &token, sql), [[Value::text("1n")]]);
+}
+
+#[test]
+fn loops_run_statements_with_their_variables() {
+    let (svc, token) = session();
+    run(&svc, &token, "create table t (i int, j int)");
+    let sql = "declare total int := 0; begin
+          for i in 1 to 20 do
+            for j in reverse 1 to 3 do
+              if (j = 2) then continue; end if;
+              insert into t values (:i, :j);
+            end for;
+            exit when_ten;
+          end for when_ten;
+          select count(*) into :total from t;
+          return total;
+        end";
+    assert_eq!(run(&svc, &token, sql), [[number(2)]]);
 }

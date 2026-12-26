@@ -17,6 +17,8 @@ use crate::variables::{self, sql_literal};
 use crate::{Bind, Column, Mode, QueryError, QueryOutcome, Service, Session, StatementKind};
 use crate::{new_query_id, output_formats};
 
+mod simple;
+
 /// The type of a text without a length.
 const TEXT: SfType = SfType::Varchar {
     length: 134_217_728,
@@ -39,12 +41,27 @@ const EXPRESSION_ERROR: &str = "EXPRESSION_ERROR";
 /// How many blocks can run inside each other, through `EXECUTE IMMEDIATE`.
 const DEEPEST: usize = 16;
 
+/// How many steps a block can make. Snowflake stops one after a time instead, which is
+/// two days if nothing else is set.
+const MOST_STEPS: u32 = 1_000_000;
+
+/// The type of the variable of a `FOR`.
+const COUNTER: SfType = SfType::Number {
+    precision: 9,
+    scale: 0,
+};
+
 /// How a run of steps ended.
 enum End {
     /// At its last step.
     Next,
     /// With a `RETURN`.
     Return(Returned),
+    /// With a `BREAK` or, if it `goes_on`, a `CONTINUE`.
+    Leave {
+        label: Option<String>,
+        goes_on: bool,
+    },
 }
 
 /// What a `RETURN` gives.
@@ -81,6 +98,8 @@ struct Names {
     /// The types of the variables.
     variables: BTreeMap<String, SfType>,
     exceptions: BTreeSet<String>,
+    /// The variable of a `FOR`, which can't be assigned to.
+    counter: Option<String>,
     /// The variables that its handlers can't read, as a `LET` made them: reading one
     /// is an internal error on Snowflake (recorded).
     hidden: BTreeSet<String>,
@@ -181,6 +200,12 @@ struct Run<'a> {
     /// How many exceptions were declared.
     declared: usize,
     affected: Affected,
+    /// The labels of the loops around, while the block is checked.
+    loops: Vec<Option<String>>,
+    /// How many of them are around the handler with `CONTINUE` that is checked.
+    outside: usize,
+    /// How many steps the block has made.
+    made: u32,
     /// Whether a transaction was open when the block started.
     inside: bool,
     /// Whether the block has opened one that is still open.
@@ -325,6 +350,9 @@ impl Service {
             taken: Vec::new(),
             declared: 0,
             affected: Affected::Nothing,
+            loops: Vec::new(),
+            outside: 0,
+            made: 0,
             inside,
             opened: false,
         };
@@ -347,7 +375,7 @@ impl Service {
             };
         }
         Ok(match end? {
-            End::Next => nothing,
+            End::Next | End::Leave { .. } => nothing,
             End::Return(returned) => returned,
         })
     }
@@ -375,7 +403,12 @@ impl Run<'_> {
             for name in &handler.names {
                 exception(name, types)?;
             }
+            let outside = self.outside;
+            if handler.goes_on {
+                self.outside = self.loops.len();
+            }
             self.check_branch(&mut handler.steps, types)?;
+            self.outside = outside;
         }
         types.pop();
         Ok(())
@@ -389,12 +422,67 @@ impl Run<'_> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)] // one arm for each kind of step
     fn check_steps(&mut self, steps: &mut [Step], types: &mut Types) -> SfResult<()> {
         for step in steps {
             match step {
                 Step::Let(declared) => self.declare(declared, types)?,
-                Step::Assign { to, value } => {
+                Step::For {
+                    name,
+                    from,
+                    to,
+                    steps,
+                    label,
+                    ..
+                } => {
+                    self.check_names(from, types)?;
+                    self.check_names(to, types)?;
+                    types.push(Names {
+                        variables: BTreeMap::from([(name.clone(), COUNTER)]),
+                        counter: Some(name.clone()),
+                        ..Names::default()
+                    });
+                    self.check_loop(steps, label.as_ref(), types)?;
+                    types.pop();
+                }
+                Step::Loop {
+                    condition,
+                    steps,
+                    until,
+                    label,
+                } => {
+                    for condition in [condition, until].into_iter().flatten() {
+                        self.check_names(condition, types)?;
+                    }
+                    self.check_loop(steps, label.as_ref(), types)?;
+                }
+                Step::Leave { label, place, .. } => {
+                    if self.loops.is_empty() {
+                        return Err(at("092208", "P0000", *place, " Break used outside of loop"));
+                    }
+                    if label.is_some() && !self.loops.contains(label) {
+                        let label = label.as_deref().unwrap_or_default();
+                        let detail = format!(" Label '{label}' not found");
+                        return Err(at("092209", "P0000", *place, &detail));
+                    }
+                    let mut loops = self.loops.iter();
+                    let of = loops.rposition(|name| label.is_none() || name == label);
+                    if of.is_some_and(|of| of < self.outside) {
+                        // An internal error on Snowflake (recorded).
+                        return Err(SfError::not_supported(
+                            "leaving a loop from a handler with CONTINUE inside it",
+                        ));
+                    }
+                }
+                Step::Assign { to, value, place } => {
                     type_of(to, types)?;
+                    let mut scopes = types.iter().rev();
+                    let owner = scopes.find(|names| names.variables.contains_key(&to.name));
+                    if owner.is_some_and(|names| names.counter.as_ref() == Some(&to.name)) {
+                        let detail =
+                            format!(" Assignment to variable '{}' is not permitted.", to.name);
+                        return Err(at("092237", "P0000", *place, &detail));
+                    }
                     self.check_names(value, types)?;
                 }
                 Step::Return(value) => {
@@ -450,6 +538,18 @@ impl Run<'_> {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn check_loop(
+        &mut self,
+        steps: &mut [Step],
+        label: Option<&String>,
+        types: &mut Types,
+    ) -> SfResult<()> {
+        self.loops.push(label.cloned());
+        self.check_branch(steps, types)?;
+        self.loops.pop();
         Ok(())
     }
 
@@ -601,11 +701,10 @@ impl<'a> Run<'a> {
         // The block's own handlers aren't for these (recorded).
         for declared in &block.declared {
             match self.declare_now(declared) {
-                Err(Failed::Raised(raised)) => {
-                    if let End::Return(value) = self.go_on(raised)? {
-                        return Ok(End::Return(value));
-                    }
-                }
+                Err(Failed::Raised(raised)) => match self.go_on(raised)? {
+                    End::Next => {}
+                    end => return Ok(end),
+                },
                 other => other?,
             }
         }
@@ -696,13 +795,105 @@ impl<'a> Run<'a> {
 
     fn steps(&mut self, steps: &'a [Step]) -> Ran<End> {
         for step in steps {
+            self.count_step()?;
             let end = match self.step(step) {
                 Err(Failed::Raised(raised)) => self.go_on(raised)?,
                 other => other?,
             };
-            if let End::Return(value) = end {
-                return Ok(End::Return(value));
+            if !matches!(end, End::Next) {
+                return Ok(end);
             }
+        }
+        Ok(End::Next)
+    }
+
+    fn count_step(&mut self) -> SfResult<()> {
+        self.made += 1;
+        if self.made > MOST_STEPS {
+            return Err(SfError::not_supported(format!(
+                "a block that makes more than {MOST_STEPS} steps"
+            )));
+        }
+        Ok(())
+    }
+
+    /// One round of a loop: `None` if the loop goes on.
+    fn round(&mut self, steps: &'a [Step], label: Option<&String>) -> Ran<Option<End>> {
+        self.count_step()?;
+        Ok(match self.branch(steps)? {
+            End::Next => None,
+            End::Leave { label: to, goes_on } if to.is_none() || to.as_ref() == label => {
+                (!goes_on).then_some(End::Next)
+            }
+            end => Some(end),
+        })
+    }
+
+    fn is_met(&mut self, condition: &Fragment) -> Ran<bool> {
+        let (value, _) = self
+            .evaluated(&select(condition), condition)
+            .map_err(in_expression(condition.place))?;
+        Ok(is_true(&value))
+    }
+
+    /// A bound of a `FOR`. No handler takes an error in one (recorded).
+    fn bound(&mut self, bound: &Fragment, place: Place) -> Ran<Bound> {
+        let value = self.evaluated(&select(bound), bound);
+        let found = match value {
+            Err(error) if error.code.starts_with("SNOWMOCK") => return Err(error.into()),
+            Err(_) => None,
+            Ok((value, _)) => Bound::of(&value),
+        };
+        found.ok_or_else(|| {
+            let failed = in_statement(place)(SfError::new(
+                "092235",
+                "P0000",
+                "Expressions in range for loop do not evaluate to numbers",
+            ));
+            Failed::Fatal(failed.into())
+        })
+    }
+
+    fn count_through(
+        &mut self,
+        (name, reverse, label): (&str, bool, Option<&String>),
+        (from, to): (&Fragment, &Fragment),
+        steps: &'a [Step],
+        place: Place,
+    ) -> Ran<End> {
+        let (first, last) = (self.bound(from, place)?, self.bound(to, place)?);
+        if reverse && !(first.is_whole && last.is_whole) {
+            let error = SfError::not_supported("FOR … IN REVERSE with a bound that isn't whole");
+            return Err(error.into());
+        }
+        let (mut at, end) = if reverse {
+            (last.below, first.below)
+        } else {
+            (first.nearest, last.below)
+        };
+        while if reverse { at >= end } else { at <= end } {
+            if at.abs() > 999_999_999 {
+                return Err(in_expression(from.place)(SfError::new(
+                    "100046",
+                    "22003",
+                    format!("Number out of representable range: type {COUNTER}, value {at}"),
+                )));
+            }
+            let mut scope = Scope::default();
+            let counter = Variable {
+                ty: COUNTER,
+                value: whole(at),
+                // Recorded: `RETURN i` gives a text.
+                first: Some((Value::text(at.to_string()), TEXT)),
+            };
+            scope.variables.insert(name.to_string(), counter);
+            self.scopes.push(scope);
+            let end = self.round(steps, label);
+            self.scopes.pop();
+            if let Some(end) = end? {
+                return Ok(end);
+            }
+            at += if reverse { -1 } else { 1 };
         }
         Ok(End::Next)
     }
@@ -756,8 +947,46 @@ impl<'a> Run<'a> {
     fn step(&mut self, step: &'a Step) -> Ran<End> {
         match step {
             Step::Let(declared) => self.declare_now(declared)?,
+            Step::For {
+                name,
+                reverse,
+                from,
+                to,
+                steps,
+                label,
+                place,
+            } => {
+                let what = (name.as_str(), *reverse, label.as_ref());
+                return self.count_through(what, (from, to), steps, *place);
+            }
+            Step::Loop {
+                condition,
+                steps,
+                until,
+                label,
+            } => loop {
+                if let Some(condition) = condition
+                    && !self.is_met(condition)?
+                {
+                    return Ok(End::Next);
+                }
+                if let Some(end) = self.round(steps, label.as_ref())? {
+                    return Ok(end);
+                }
+                if let Some(until) = until
+                    && self.is_met(until)?
+                {
+                    return Ok(End::Next);
+                }
+            },
+            Step::Leave { label, goes_on, .. } => {
+                return Ok(End::Leave {
+                    label: label.clone(),
+                    goes_on: *goes_on,
+                });
+            }
             Step::Raise { name, place } => return Err(self.raise(name.as_ref(), *place)),
-            Step::Assign { to, value } => {
+            Step::Assign { to, value, .. } => {
                 let ty = self.variable(to)?.ty;
                 let failed = in_expression(value.place);
                 let (new, own) = self.evaluated(&select(value), value).map_err(&failed)?;
@@ -777,10 +1006,7 @@ impl<'a> Run<'a> {
                 otherwise,
             } => {
                 for (condition, steps) in branches {
-                    let (value, _) = self
-                        .evaluated(&select(condition), condition)
-                        .map_err(in_expression(condition.place))?;
-                    if is_true(&value) {
+                    if self.is_met(condition)? {
                         return self.branch(steps);
                     }
                 }
@@ -983,6 +1209,14 @@ impl<'a> Run<'a> {
 
     /// The value of the query `sql`, which has `expression` in it.
     fn evaluated(&mut self, sql: &str, expression: &Fragment) -> SfResult<(Value, SfType)> {
+        if let Some(simple) = &expression.simple
+            && let Some(value) = simple::value(simple, &|name| {
+                let variable = self.variable(expression.names.get(name)?).ok()?;
+                Some((variable.value, variable.ty))
+            })
+        {
+            return Ok(value);
+        }
         if let Some(name) = expression.variable()
             && sql == select(expression)
         {
@@ -1213,6 +1447,44 @@ fn whole(rows: i128) -> Value {
     }
 }
 
+/// A bound of a `FOR`.
+struct Bound {
+    /// The nearest whole number, where the loop starts.
+    nearest: i128,
+    /// The largest one that isn't above it, where it ends.
+    below: i128,
+    is_whole: bool,
+}
+
+impl Bound {
+    fn of(value: &Value) -> Option<Self> {
+        match value {
+            Value::Number { unscaled, scale } => {
+                let one = 10_i128.checked_pow(u32::from(*scale))?;
+                let below = unscaled.div_euclid(one);
+                let rest = unscaled.rem_euclid(one);
+                // Halves go away from zero.
+                let up = match (rest * 2).cmp(&one) {
+                    std::cmp::Ordering::Less => false,
+                    std::cmp::Ordering::Equal => *unscaled > 0,
+                    std::cmp::Ordering::Greater => true,
+                };
+                Some(Self {
+                    nearest: below + i128::from(up),
+                    below,
+                    is_whole: rest == 0,
+                })
+            }
+            Value::Float(f) => Self::of(&Value::parse_number(&f.to_string())?),
+            Value::Text(text) => match Value::parse_number(text.trim())? {
+                number @ Value::Number { .. } => Self::of(&number),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
 /// Whether a condition holds: if its value is written `true` or `1`. Any other
 /// number, `'yes'` and a date are false (recorded).
 fn is_true(value: &Value) -> bool {
@@ -1227,5 +1499,122 @@ fn is_one(value: &Value, text: &str) -> bool {
             10_i128.checked_pow(u32::from(*scale)) == Some(*unscaled)
         }
         _ => text == "1",
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use snowmock_core::{SfType, Timestamp, Value, VirtualClock};
+
+    use super::script::{self, Step};
+    use super::{TEXT, simple, whole};
+    use crate::{Bind, Credentials, RequestedContext, Service};
+
+    /// The short way gives what the engine gives, value and type.
+    #[test]
+    fn the_short_way_is_the_engines() {
+        let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+            0,
+        ))));
+        let who = Credentials {
+            account: Some("acme".into()),
+            user: Some("tester".into()),
+        };
+        let token = svc
+            .login(&who, &RequestedContext::default())
+            .unwrap()
+            .session_token;
+        let small = SfType::Number {
+            precision: 9,
+            scale: 0,
+        };
+        let variables = [
+            ("I", whole(7), SfType::INTEGER),
+            ("M", whole(-12), small),
+            ("N", Value::Null, SfType::INTEGER),
+            ("L", whole(10_i128.pow(37)), SfType::INTEGER),
+            ("S", Value::text("ab"), TEXT),
+            ("E", Value::text(""), TEXT),
+            ("U", Value::Null, TEXT),
+            ("T", Value::Boolean(true), SfType::Boolean),
+            ("F", Value::Boolean(false), SfType::Boolean),
+            ("B", Value::Null, SfType::Boolean),
+        ];
+        let numbers = ["i", "m", "n", "l", "0", "12"];
+        let texts = ["s", "e", "u", "'b'", "'Ab'", "'é'"];
+        let truths = ["t", "f", "b", "true"];
+        let mut all: Vec<String> = Vec::new();
+        for (operands, operators) in [
+            (
+                &numbers[..],
+                &["=", "<>", "<", "<=", ">", ">=", "+", "-", "*"][..],
+            ),
+            (&texts[..], &["=", "<>", "<", "<=", ">", ">=", "||"][..]),
+            (&truths[..], &["and", "or"][..]),
+        ] {
+            for a in operands {
+                all.extend([
+                    a.to_string(),
+                    format!("{a} is null"),
+                    format!("({a}) is not null"),
+                ]);
+                for op in operators {
+                    all.extend(operands.iter().map(|b| format!("{a} {op} {b}")));
+                }
+            }
+        }
+        all.extend(truths.map(|a| format!("not {a}")));
+        all.extend(numbers.map(|a| format!("s || {a} || 'x'")));
+        all.extend(
+            [
+                "i + 1 < 8 or t and not f",
+                "i - m - 3",
+                "i - (m - 3)",
+                "i + 2 * m",
+                "(i + 2) * m",
+                "n > 1 or i = 7",
+                "l * 100",
+                "l * l",
+            ]
+            .map(String::from),
+        );
+        let mut short = 0;
+        for text in &all {
+            let block = script::block(&format!("begin return {text}; end")).unwrap();
+            let [Step::Return(Some(expression))] = block.steps.as_slice() else {
+                panic!("{text}");
+            };
+            let variable = |at: usize| {
+                let name = &expression.names[at].name;
+                let found = variables.iter().find(|(own, ..)| own == name).unwrap();
+                (found.1.clone(), found.2)
+            };
+            let Some((value, ty)) = simple::value(expression.simple.as_ref().unwrap(), &|at| {
+                Some(variable(at))
+            }) else {
+                continue;
+            };
+            short += 1;
+            let binds: BTreeMap<usize, Bind> = (0..expression.names.len())
+                .map(|at| {
+                    let (value, ty) = variable(at);
+                    (at + 1, Bind::typed(ty, value))
+                })
+                .collect();
+            let out = svc
+                .execute_with_binds(&token, &super::select(expression), &binds)
+                .unwrap_or_else(|e| panic!("{text}: {}", e.error));
+            let same = |ty: SfType| match ty {
+                SfType::Varchar { .. } => TEXT,
+                other => other,
+            };
+            let engine = (out.rows[0][0].clone(), same(out.columns[0].ty));
+            assert_eq!((value, same(ty)), engine, "{text}");
+        }
+        assert!(short + 10 >= all.len(), "{short} of {}", all.len());
     }
 }
