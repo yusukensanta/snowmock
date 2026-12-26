@@ -69,6 +69,7 @@ This holds for `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE`, `COPY`
 
 - What a statement writes to a table that was dropped or replaced meanwhile is lost. On Snowflake it is in the dropped table, and `UNDROP` shows it; snowmock has no `UNDROP TABLE`.
 - A statement fails with `SNOWMOCK-0001` and writes nothing when its table was renamed meanwhile to the name of a temporary table of the session.
+- An `INSERT OVERWRITE` that reads its table through a view can lose a row in a rare case: another session changes and renames the table and replaces the view by one that reads the new name, so that the statement starts again, and then a row is added while it runs the second time.
 - Pruning uses min, max and NULL count only, and its numbers are in the server log rather than a query profile (see [pruning](pruning.md)). Metadata-only `COUNT(*)`/MIN/MAX and `GET_QUERY_OPERATOR_STATS` come next.
 - Partition files of dropped or replaced tables stay in the store; there's no garbage collection or Time Travel retention yet.
 - Each INSERT, UPDATE, DELETE, MERGE and TRUNCATE is its own version, written immediately, also inside a transaction, which only remembers how to undo it ([transactions](transactions.md)).
