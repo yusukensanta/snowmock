@@ -34,9 +34,11 @@ All of these were recorded on 2026-12-26 (#652).
 - One accumulator keeps the rows of a group with their keys as bytes that order like them. `MAX_BY` keeps only the best rows, `MODE` one row and a count for each value. Its state is three lists (values, keys, counts), which the engine merges when it has collected parts of a group apart.
 - `ARRAY_UNION_AGG` is in `variant/array_union.rs`, and the two events are window functions of their own in `events.rs`. `snowmock-sql` writes `RATIO_TO_REPORT` as the division.
 - **`GROUP BY` keys that differ only by their casts** (`v::INT, v::FLOAT`) get names of their own: `snowmock-sql` wraps them in `snowmock_named_key`, which the engine names with the casts (`group_keys.rs`, #671).
+- **`ORDER BY` an alias that is also a column** which another item reads (`SELECT x::INT AS k, k::FLOAT … GROUP BY 1, 2 ORDER BY k`) sorts by the alias: in the statement's own query with a `GROUP BY`, the alias gets an internal name that no column has, for sort keys of names, constants, operators and casts (#784).
 
 ## Differences
 
+- In a subquery, and for a sort key that calls a function (`ORDER BY ABS(k)`), such an `ORDER BY` can still sort by the column's item.
 - Two keys that are one value written two ways (`i::INT, i::NUMBER(38,0)`) fail (`000904`); Snowflake groups by it once.
 - The `APPROX_…` functions and `HLL` are exact. Snowflake estimates for many values, and gives values that occur equally often in an order of its own.
 - `SKEW` and `KURTOSIS` can differ from Snowflake from the 12th digit on.
