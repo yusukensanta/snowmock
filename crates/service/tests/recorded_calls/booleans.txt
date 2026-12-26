@@ -14,7 +14,6 @@ EQUAL_NULL(t, d) => ["false","true","true"] BOOLEAN[SB1]
 EQUAL_NULL(o, 1) => ["true","false","false"] BOOLEAN[SB1]
 snowmock: ERR SNOWMOCK-0001
 EQUAL_NULL(o, 'yes') => ["true","false","false"] BOOLEAN[SB1]
-snowmock: ERR SNOWMOCK-0001
 EQUAL_NULL(v, v) => ["true","true","true"] BOOLEAN[SB1]
 EQUAL_NULL(v, 1) => ["false","false","false"] BOOLEAN[SB1]
 EQUAL_NULL(b, x'0102FF') => ["true","false","false"] BOOLEAN[SB1]
