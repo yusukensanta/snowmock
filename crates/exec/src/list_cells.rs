@@ -356,6 +356,22 @@ fn invalid(cell: &Seen) -> DataFusionError {
     )
 }
 
+/// The type of a date or time and a later one, if they go together.
+fn together(before: Type, later: Type) -> Option<Type> {
+    use Type as T;
+    Some(match (before, later) {
+        (T::Date, T::Date) => T::Date,
+        (T::Time(a), T::Time(b)) => T::Time(a.max(b)),
+        (T::Date, ty @ (T::Ntz(_) | T::Ltz(_) | T::Tz(_)))
+        | (ty @ (T::Ntz(_) | T::Ltz(_) | T::Tz(_)), T::Date) => ty,
+        (T::Ntz(a), T::Ntz(b)) => T::Ntz(a.max(b)),
+        (T::Ltz(a) | T::Ntz(a), T::Ltz(b)) | (T::Ltz(a), T::Ntz(b)) => T::Ltz(a.max(b)),
+        // Not after one of the others (recorded).
+        (T::Tz(a), T::Tz(b) | T::Ltz(b) | T::Ntz(b)) => T::Tz(a.max(b)),
+        _ => return None,
+    })
+}
+
 /// The type of a column with these cells, in the order of the rows, if it is
 /// one of the types that the rule is known for. The flag is whether any cell is
 /// of another kind.
@@ -437,14 +453,6 @@ fn common(cells: &[Seen]) -> Result<Option<(Type, bool)>> {
             (T::Boolean, T::Float) => {
                 return Err(unsupported("a FLOAT after a BOOLEAN"));
             }
-            (T::Date, T::Date) => T::Date,
-            (T::Time(a), T::Time(b)) => T::Time(a.max(b)),
-            (T::Date, ty @ (T::Ntz(_) | T::Ltz(_) | T::Tz(_)))
-            | (ty @ (T::Ntz(_) | T::Ltz(_) | T::Tz(_)), T::Date) => ty,
-            (T::Ntz(a), T::Ntz(b)) => T::Ntz(a.max(b)),
-            (T::Ltz(a) | T::Ntz(a), T::Ltz(b)) | (T::Ltz(a), T::Ntz(b)) => T::Ltz(a.max(b)),
-            // Not after one of the others (recorded).
-            (T::Tz(a), T::Tz(b) | T::Ltz(b) | T::Ntz(b)) => T::Tz(a.max(b)),
             (time @ T::Time(_), other @ (T::Ntz(_) | T::Ltz(_) | T::Tz(_)))
             | (other @ (T::Ntz(_) | T::Ltz(_) | T::Tz(_)), time @ T::Time(_)) => {
                 return Err(failed(
@@ -457,7 +465,7 @@ fn common(cells: &[Seen]) -> Result<Option<(Type, bool)>> {
                     ),
                 ));
             }
-            _ => return Err(invalid(cell)),
+            _ => together(before, ty).ok_or_else(|| invalid(cell))?,
         };
         mixed |= std::mem::discriminant(&before) != std::mem::discriminant(&ty);
         column = Some(now);
