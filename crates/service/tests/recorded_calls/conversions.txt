@@ -74,9 +74,7 @@ PARSE_JSON('"1.5"')::NUMBER(10,2) => ["1.50","1.50","1.50"] NUMBER(10,2)[SB8]
 PARSE_JSON('1.55')::NUMBER(10,1) => ["1.6","1.6","1.6"] NUMBER(10,1)[SB8]
 PARSE_JSON('1.55e0')::NUMBER(10,1) => ["1.6","1.6","1.6"] NUMBER(10,1)[SB8]
 TO_NUMBER(PARSE_JSON('1234'), 3) => ERR 100046 22003 Number out of representable range: type FIXED, value 1234
-snowmock: ERR 100039 22003 Numeric value '1234' is out of range
 PARSE_JSON('1234')::NUMBER(3,0) => ERR 100046 22003 Number out of representable range: type FIXED, value 1234
-snowmock: ERR 100039 22003 Numeric value '1234' is out of range
 TO_NUMBER(PARSE_JSON('1234.5'), 10, 2) => ["1234.50","1234.50","1234.50"] NUMBER(10,2)[SB8]
 TO_NUMBER(PARSE_JSON('false'), 10, 2) => ["0.00","0.00","0.00"] NUMBER(10,2)[SB8]
 PARSE_JSON('true')::NUMBER(10,2) => ["1.00","1.00","1.00"] NUMBER(10,2)[SB8]
@@ -156,7 +154,6 @@ snowmock: ERR 100046 22003 Number out of representable range: type FIXED[SB1](1,
 TO_NUMBER(PARSE_JSON('"abc"')) => ERR 100071 22000 Failed to cast variant value "abc" to FIXED
 TO_NUMBER(PARSE_JSON('[1]')) => ERR 100071 22000 Failed to cast variant value [1] to FIXED
 TO_NUMBER(PARSE_JSON('"1234"'), 3) => ERR 100071 22000 Failed to cast variant value "1234" to FIXED
-snowmock: ERR 100039 22003 Numeric value '1234' is out of range
 TO_DOUBLE(PARSE_JSON('"abc"')) => ERR 100071 22000 Failed to cast variant value "abc" to REAL
 TO_NUMBER(ARRAY_CONSTRUCT(1)) => ERR 1007 22023 SQL compilation error:\ninvalid type [TO_NUMBER(ARRAY_CONSTRUCT(1))] for parameter 'TO_NUMBER'
 snowmock: ERR 1007 22023 SQL compilation error:\ninvalid type [TO_NUMBER(ARRAY_CONSTRUCT(INT64(1)))] for parameter 'TO_NUMBER'
