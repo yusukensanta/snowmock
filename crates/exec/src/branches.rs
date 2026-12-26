@@ -207,6 +207,13 @@ impl ExprPlanner for Planner {
     }
 }
 
+/// [`Nullable`], for [`crate::is_null`].
+pub(crate) fn nullable() -> ScalarUDF {
+    ScalarUDF::from(Nullable {
+        signature: Signature::any(2, Volatility::Immutable),
+    })
+}
+
 /// `snowmock_nullable(x, flag)`: `x`, reported nullable or not as `flag` says.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Nullable {

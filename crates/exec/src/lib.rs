@@ -58,6 +58,7 @@ mod in_order;
 mod inside;
 mod int_args;
 mod interval;
+mod is_null;
 mod join_order;
 mod lateral_having;
 mod lazy;
@@ -1207,6 +1208,7 @@ async fn plan(
         .and_then(format_funcs::with_fractions)
         .and_then(|p| as_text::exact_cells(p, columns, &types, &time.formats))
         .and_then(|p| as_text::Rule::new(time).write_texts(p))
+        .and_then(is_null::rewrite)
         .map_err(|e| engine_error(&e))?;
     if seeded::counts_in(sql)
         || (sql.contains("random(") && random::is_seeded(&plan).map_err(|e| engine_error(&e))?)
