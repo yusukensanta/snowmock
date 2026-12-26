@@ -50,7 +50,7 @@ Both forms commit the open transaction first, as every DDL statement does (`stag
 
 ### `CREATE TABLE … LIKE`
 
-`Compiled::CreateTableLike` copies the source table's columns in the catalog (`catalog_exec.rs`): names, types, nullability, defaults, comments, and the keys as constraints of the new table. A key that no statement named gets a new system name. Column ids start again from 1, and an identity column at its start. No partition is shared or copied.
+`Compiled::CreateTableLike` copies the source table's columns in the catalog (`catalog_exec.rs`): names, types, nullability, defaults, comments, and the keys as constraints of the new table, with `RELY` and without their own comments. A key that no statement named gets a new system name. Column ids start again from 1, and an identity column at its start. No partition is shared or copied.
 
 ## Differences
 

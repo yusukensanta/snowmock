@@ -90,7 +90,7 @@ References: [CREATE DATABASE](https://docs.snowflake.com/en/sql-reference/sql/cr
   - `DESCRIBE TABLE`: `write default` is NULL, as in the recording for plain columns.
   - `SHOW TERSE` of any other type returns the full columns.
 - **`SHOW COLUMNS` doesn't know a view's columns.** `SHOW COLUMNS IN VIEW v` is `SNOWMOCK-0001`, and a schema's or a database's list leaves out the columns of its views without saying so. The views of `INFORMATION_SCHEMA` have theirs, listed only when the schema or the view is named; whether Snowflake lists them for a whole database is not recorded. The JSON of `BOOLEAN`, `DATE`, `TIME`, `VARIANT`, `OBJECT` and `ARRAY` is not recorded either.
-- **Two keys over the same columns** can be added here. Snowflake refuses the second with `001455`, and keeps only the primary key of `a INT UNIQUE PRIMARY KEY` (recorded 2026-12-26). `ALTER TABLE … ALTER CONSTRAINT` takes `RELY` and `NORELY` only (`SNOWMOCK-0001` for others).
+- **Two keys over the same columns** can be added here. Snowflake refuses the second with `001455`, unless one of the two is never kept because of its options, and keeps only the primary key when a unique key has the same columns (recorded 2026-12-26). `ALTER TABLE … ALTER CONSTRAINT` takes `RELY` and `NORELY` only (`SNOWMOCK-0001` for others).
 - Tables of a catalog from before constraints were kept show their primary key as `SYS_CONSTRAINT_1` and each `UNIQUE` column as a key of its own.
 - `CLUSTER BY` and `DATA_RETENTION_TIME_IN_DAYS` in `CREATE TABLE` are accepted and have no effect: `SHOW TABLES` shows no clustering key and a retention of 1.
 - Which of the fixed values above Snowflake leaves NULL and which it fills hasn't been recorded for every column, so they are snowmock's choice.
@@ -108,7 +108,7 @@ Recorded 2026-12-26; the statements are in `scripts/record/cases/round2/53_tempo
 - **Transactions.** `CREATE` and `DROP` of a temporary table commit an open transaction like any DDL; what is written to one is rolled back like anywhere else.
 - **Files.** The table has its own stage (`@%t`) and its own load history: a file that was loaded into the hidden table is loaded again.
 - **Keys.** A foreign key of a permanent table can refer to a temporary one.
-- **Not in snowmock yet** (#404): `CREATE TEMPORARY TABLE … AS SELECT`, `LIKE` and `CLONE` work with a temporary table as the source and as the target. Only a permanent clone of a temporary table is refused: `002119` (`0A000`), `SQL compilation error: Temp table cannot be cloned to a permanent table; clone to a transient table instead.` A clone has the rows. `CREATE OR REPLACE TABLE tt AS SELECT` beside a temporary `tt` replaces the permanent one. `UNDROP TABLE` restores a temporary table with its rows. When a permanent table of the name was dropped after it, that one comes back.
+- **`CREATE TEMPORARY TABLE … AS SELECT`, `LIKE` and `CLONE`** work with a temporary table as the source and as the target; snowmock has no `CLONE` and no `UNDROP TABLE` yet. Only a permanent clone of a temporary table is refused: `002119` (`0A000`), `SQL compilation error: Temp table cannot be cloned to a permanent table; clone to a transient table instead.` A clone has the rows. `CREATE OR REPLACE TABLE tt AS SELECT` beside a temporary `tt` replaces the permanent one. `UNDROP TABLE` restores a temporary table with its rows. When a permanent table of the name was dropped after it, that one comes back.
 
 ## Try it
 

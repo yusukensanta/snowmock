@@ -443,7 +443,7 @@ impl CatalogExec<'_> {
     /// `CREATE TABLE ... LIKE source`: the source's columns with their
     /// defaults, nullability, keys and comments, and no rows (recorded
     /// 2026-12-26). An identity column begins again at its start. The table's
-    /// own comment is not copied.
+    /// own comment is not copied, nor are those of its keys.
     fn create_table_like(
         &mut self,
         name: &ObjName,

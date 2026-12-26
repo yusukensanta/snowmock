@@ -48,7 +48,7 @@ pub(crate) struct Written(Vec<(Kind, Location, KeyOptions)>);
 
 impl Written {
     /// Those of the key of `kind` whose first column is `column`. A column can
-    /// have several `REFERENCES`: `before` is how many came before this one.
+    /// have several of a kind: `before` is how many came before this one.
     pub(crate) fn of(&self, kind: Kind, column: Option<&Ident>, before: usize) -> KeyOptions {
         let at = column.map(|c| c.span.start);
         let here = |(k, l, _): &&(Kind, Location, KeyOptions)| *k == kind && Some(*l) == at;
@@ -549,6 +549,15 @@ mod tests {
         }
         let sql = "create table t comment = 'x' (a int references p (id) on delete cascade)";
         assert_eq!(options(sql), "-A::");
+    }
+
+    /// Recorded 2026-12-26.
+    #[test]
+    fn a_column_can_have_several_keys_of_a_kind() {
+        let sql = "create table t (a int constraint u1 unique enable constraint u2 unique rely)";
+        assert_eq!(options(sql), "-A:: A:RELY:");
+        let sql = "create table t (a int primary key rely primary key enable)";
+        assert_eq!(options(sql), "A:RELY: -A::");
     }
 
     /// Recorded 2026-12-26.

@@ -543,7 +543,7 @@ fn inline_constraints(
     keys: &Written,
 ) -> SfResult<Vec<NewConstraint>> {
     let mut found = Vec::new();
-    let mut references = 0;
+    let mut seen = Vec::new();
     for option in &def.options {
         let (kind, written) = match &option.option {
             ColumnOption::PrimaryKey(_) => (NewKey::Primary, Kind::Primary),
@@ -551,12 +551,8 @@ fn inline_constraints(
             ColumnOption::ForeignKey(key) => (foreign_key(key)?, Kind::Foreign),
             _ => continue,
         };
-        let before = if written == Kind::Foreign {
-            references += 1;
-            references - 1
-        } else {
-            0
-        };
+        let before = seen.iter().filter(|kind| **kind == written).count();
+        seen.push(written);
         found.push(NewConstraint {
             name: option.name.as_ref().map(canon),
             kind,
