@@ -18,6 +18,7 @@
 //! - The result conversion (`crate::value_at`) hands a driver the pretty text.
 
 mod arrays;
+mod as_number;
 mod cells;
 mod compare;
 mod construct;
@@ -33,15 +34,18 @@ mod object_agg;
 mod path;
 mod printed;
 mod rewrite;
+mod split_to_table;
 pub(crate) mod typed;
 
 pub(crate) use arrays::invalid_types;
 pub(crate) use functions::SCALAR;
 use std::sync::Arc;
 
+use arrow::array::timezone::Tz;
 use arrow::array::{Array, ArrayRef, AsArray, StringArray, StructArray};
 use arrow::datatypes::{DataType, Field, Fields};
 use datafusion::error::DataFusionError;
+use datafusion::logical_expr::ScalarUDF;
 use datafusion::logical_expr::planner::ExprPlanner;
 use datafusion::prelude::{DataFrame, SessionContext};
 use snowmock_core::{SfError, SfResult, SfType};
@@ -49,6 +53,22 @@ use snowmock_core::{SfError, SfResult, SfType};
 use crate::session_formats::Storing;
 
 pub(crate) use rewrite::rewrite;
+
+/// Whether `name` is an engine function that gives the lists of a table function
+/// in a `FROM` clause.
+fn gives_lists(name: &str) -> bool {
+    name == flatten::FLATTEN || split_to_table::is_ours(name)
+}
+
+/// The function `name`, one of those, with a counter of its own: `SEQ` numbers
+/// the input rows of each call from 1 (recorded 2026-12-26).
+fn counting(name: &str) -> ScalarUDF {
+    if name == flatten::FLATTEN {
+        flatten::function()
+    } else {
+        split_to_table::function(name)
+    }
+}
 
 use json::Json;
 
@@ -61,6 +81,8 @@ pub(crate) fn register(ctx: &SessionContext) {
         .chain(path::functions())
         .chain(construct::functions())
         .chain(arrays::functions())
+        .chain(as_number::functions())
+        .chain(split_to_table::functions())
         .chain(compare::functions())
         .chain([flatten::function()])
         .chain(implicit::markers());
@@ -194,11 +216,21 @@ fn text_at(column: &StructArray, i: usize) -> Option<&str> {
     (column.is_valid(i) && texts.is_valid(i)).then(|| texts.value(i))
 }
 
-/// The text a driver receives for row `i` of a semi-structured column.
-pub(crate) fn display_at(column: &ArrayRef, i: usize) -> SfResult<Option<String>> {
-    text_at(column.as_struct(), i)
-        .map(|text| json::read(text).map(|v| v.pretty()))
-        .transpose()
+/// The text a driver receives for row `i` of a semi-structured column, in a
+/// session with the time zone `zone`; without one, as the value was written.
+pub(crate) fn display_at(
+    column: &ArrayRef,
+    i: usize,
+    zone: Option<Tz>,
+) -> SfResult<Option<String>> {
+    let Some(text) = text_at(column.as_struct(), i) else {
+        return Ok(None);
+    };
+    let mut value = json::read(text)?;
+    if let Some(zone) = zone {
+        value.show_in(zone);
+    }
+    Ok(Some(value.pretty()))
 }
 
 /// `100071`: a value whose kind does not convert to `target`.

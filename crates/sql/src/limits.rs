@@ -31,6 +31,8 @@ use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 
+use crate::key_options;
+
 /// The most tokens between two commas. All of them can form one chain, in which a level
 /// takes two or more.
 const TOKENS: usize = 400_000;
@@ -130,12 +132,21 @@ const NESTED_STACK: usize = if cfg!(debug_assertions) {
 /// - `001796` / `42601` for too many conditions, `SNOWMOCK-0001` / `0A000` for other
 ///   statements that are too deep.
 pub(crate) fn parse(sql: &str) -> SfResult<Vec<Statement>> {
+    parse_with_keys(sql).map(|(statements, _)| statements)
+}
+
+/// [`parse`], and what the statement has written behind its keys.
+///
+/// # Errors
+/// Those of [`parse`], and those of [`key_options::take`].
+pub(crate) fn parse_with_keys(sql: &str) -> SfResult<(Vec<Statement>, key_options::Written)> {
     let dialect = SnowflakeDialect {};
-    let tokens = Tokenizer::new(&dialect, sql)
+    let mut tokens = Tokenizer::new(&dialect, sql)
         .tokenize_with_location()
         .map_err(|e| syntax(&e.into()))?;
     let shape = Shape::of(&tokens);
     shape.check()?;
+    let keys = key_options::take(&mut tokens)?;
     let mut statements = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
         .parse_statements()
@@ -143,7 +154,7 @@ pub(crate) fn parse(sql: &str) -> SfResult<Vec<Statement>> {
     for statement in &mut statements {
         settle(statement)?;
     }
-    Ok(statements)
+    Ok((statements, keys))
 }
 
 /// The next item of a select list, as [`parse`] leaves it in a statement that it has

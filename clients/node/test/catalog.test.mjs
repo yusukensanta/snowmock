@@ -68,7 +68,7 @@ describe("catalog: databases, schemas and tables", () => {
   it("reports missing objects with Snowflake's error code", async () => {
     const err = await query(conn, "describe table nope").catch((e) => e);
     expect(err.code).toBe("002003");
-    expect(err.sqlState).toBe("02000");
+    expect(err.sqlState).toBe("42S02");
     const dup = await query(conn, "create database e2e_catalog").catch((e) => e);
     expect(dup.code).toBe("002002");
   });

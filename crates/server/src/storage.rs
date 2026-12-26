@@ -554,6 +554,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn node_uploads_to_a_stage_whose_name_is_escaped() {
+        let app = app();
+        let token = session(&app).await;
+        sql(&app, &token, "create stage \"a $b\"").await;
+        let uri = "/queries/v1/query-request?requestId=1";
+        let text = json!({"sqlText": "PUT file://1'@\"a $b\"/dir' overwrite=true"});
+        let res = post_as(&app, "JavaScript/3.5.0", uri, Some(&token), text).await;
+        // The driver puts these together as they are.
+        let location = res["data"]["stageInfo"]["location"].as_str().unwrap();
+        let path = format!("/storage/{location}/1");
+        assert_eq!(upload(&app, &path, b"x", &[]).await, StatusCode::OK);
+        let listed = sql(&app, &token, "LIST @\"a $b\"").await;
+        assert_eq!(listed["data"]["rowset"][0][0], "a $b/dir/1");
+    }
+
+    #[tokio::test]
     async fn go_s_uploads_get_the_file_s_name() {
         let app = app();
         let token = session(&app).await;

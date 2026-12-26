@@ -8,7 +8,7 @@
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 
 use crate::constraint::{ConstraintKind, TableName, is_alive};
-use crate::model::{Database, Schema, Table};
+use crate::model::{ColumnDef, Database, Schema, Table};
 use crate::object::CatalogObject;
 use crate::object_types::{ObjectType, Scope};
 use crate::store::MetadataStore;
@@ -465,6 +465,29 @@ pub fn describe_table(store: &dyn MetadataStore, table: &Table) -> SfResult<Show
     })
 }
 
+/// `DESCRIBE` of a view with these columns.
+#[must_use]
+pub fn describe_columns(columns: &[ColumnDef]) -> ShowResult {
+    let rows = columns
+        .iter()
+        .map(|c| {
+            let mut row = vec![Value::Null; DESCRIBE_TABLE.len()];
+            row[0] = Value::text(&c.name);
+            row[1] = Value::text(c.ty.to_string());
+            row[2] = Value::text("COLUMN");
+            row[3] = yn(c.nullable);
+            row[5] = yn(false);
+            row[6] = yn(false);
+            row[9] = Value::opt_text(c.comment.clone());
+            row
+        })
+        .collect();
+    ShowResult {
+        columns: DESCRIBE_TABLE,
+        rows,
+    }
+}
+
 /// Columns of `SHOW OBJECTS` (recorded 2026-12-25).
 pub const SHOW_OBJECTS: &[ShowColumn] = &[
     ltz("created_on"),
@@ -776,8 +799,8 @@ pub fn show_keys(tables: &[Table], kind: &ConstraintKind) -> ShowResult {
                     Value::text(column),
                     key_sequence(at),
                     Value::text(&key.name),
-                    Value::text("false"),
-                    Value::Null,
+                    Value::text(if key.rely { "true" } else { "false" }),
+                    Value::opt_text(key.comment.clone()),
                 ]);
             }
         }
@@ -831,8 +854,8 @@ pub fn show_foreign_keys(
                     Value::text(&c.name),
                     Value::text(key),
                     Value::text("NOT DEFERRABLE"),
-                    Value::text("false"),
-                    Value::Null,
+                    Value::text(if c.rely { "true" } else { "false" }),
+                    Value::opt_text(c.comment.clone()),
                 ]);
             }
         }
