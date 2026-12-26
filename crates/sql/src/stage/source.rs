@@ -157,6 +157,14 @@ impl Scanner<'_> {
                         .iter()
                         .any(|b| b.eq_ignore_ascii_case(word))
         };
+        // The sign of a number.
+        if matches!(self.peek_char(), Some('-' | '+')) {
+            self.bump();
+            if !matches!(self.next()?, Some(Tok::Number(_))) {
+                return Err(syntax("expected a number after a sign"));
+            }
+            return Ok(());
+        }
         match (key.as_str(), self.value()?) {
             (_, OptionValue::Word(word)) if ignored(&word) => {}
             (_, OptionValue::Text(text)) | ("FILE_FORMAT", OptionValue::Word(text)) => {
@@ -369,7 +377,8 @@ pub(crate) fn mark(sql: &str) -> SfResult<Cow<'_, str>> {
     Ok(Cow::Owned(out))
 }
 
-/// Whether `sql` has a bind like `:1`, which `a::1` is not.
+/// Whether `sql`, without locations, has a bind like `:1`, which the ends of
+/// `a::1` and `[1:2]` are not.
 fn has_numbered_binds(sql: &str) -> bool {
     let mut s = Scanner {
         text: sql,
@@ -377,15 +386,21 @@ fn has_numbered_binds(sql: &str) -> bool {
         stored: false,
         binds: 0,
     };
-    let mut before = None;
-    while let Ok(Some(tok)) = s.next() {
-        let colon = tok == Tok::Other(':') && before != Some(Tok::Other(':'));
-        if colon && s.peek_char().is_some_and(|c| c.is_ascii_digit()) {
-            return true;
+    loop {
+        s.skip();
+        let before = sql[..s.pos].chars().next_back();
+        match s.next() {
+            Ok(Some(Tok::Other(':'))) => {
+                let operand = |c: char| c.is_alphanumeric() || "_$)]'\":".contains(c);
+                if !before.is_some_and(operand) && s.peek_char().is_some_and(|c| c.is_ascii_digit())
+                {
+                    return true;
+                }
+            }
+            Ok(Some(_)) => {}
+            _ => return false,
         }
-        before = Some(tok);
     }
-    false
 }
 
 /// Puts the values of binds and session variables into the arguments of staged
@@ -396,6 +411,17 @@ fn has_numbered_binds(sql: &str) -> bool {
 /// `002320` for a bind that isn't a string, `002049` and `002211` for a bind or
 /// a variable that is missing (recorded 2026-12-26).
 pub fn resolve_staged_arguments(sql: &str, given: Given<'_>) -> SfResult<Option<Named>> {
+    // The text of a view or a task is stored as it is written, variables
+    // included (recorded 2026-12-26).
+    let mut first = Scanner {
+        text: sql,
+        pos: 0,
+        stored: false,
+        binds: 0,
+    };
+    if ["CREATE", "ALTER"].contains(&first.peek_word().as_str()) {
+        return Ok(None);
+    }
     let (mut out, mut copied, mut binds) = (String::new(), 0, Vec::new());
     // Whatever else is wrong with a location, the compiler says.
     let mut wrong = None;
@@ -445,13 +471,14 @@ pub fn resolve_staged_arguments(sql: &str, given: Given<'_>) -> SfResult<Option<
     if copied == 0 || !matches!(read, Ok(true)) {
         return Ok(None);
     }
+    out.push_str(&sql[copied..]);
     // Those would mean other binds when the `?` are gone.
-    if !binds.is_empty() && has_numbered_binds(sql) {
+    let has_numbered = |sql: &str| Ok::<_, SfError>(has_numbered_binds(&mark(sql)?));
+    if !binds.is_empty() && has_numbered(&out)? {
         return Err(SfError::not_supported(
             "a ? in the arguments of a staged location beside numbered binds (:1)",
         ));
     }
-    out.push_str(&sql[copied..]);
     Ok(Some(Named { sql: out, binds }))
 }
 
@@ -686,6 +713,8 @@ mod tests {
             "select $1 from @s where a = ?",
             "select '@s (pattern => ?)'",
             "copy into t from @s pattern = ?",
+            "create view v as select $1 from @s (pattern => $u)",
+            "create task k as insert into t select $1 from @s (pattern => ?)",
         ] {
             assert_eq!(resolved(sql).unwrap(), None, "{sql}");
         }
@@ -697,6 +726,13 @@ mod tests {
         );
         let e = resolved("select $1 from @s (pattern => ?) where a = :2").unwrap_err();
         assert_eq!(e.code, "SNOWMOCK-0001");
+        // These have no numbered bind.
+        for sql in [
+            "select $1 from @s/2026-12-26T10:00:00/ (pattern => ?)",
+            "select $1, [1, 2, 3][1:2], $1::int, ':1' from @s (pattern => ?)",
+        ] {
+            assert_eq!(resolved(sql).unwrap().unwrap().binds, [1], "{sql}");
+        }
         let e = resolved("select $1\nfrom @s (pattern => $u)").unwrap_err();
         let place = "error line 2 at position 20\nSession variable '$U' does not exist";
         assert_eq!(e.message, format!("SQL compilation error: {place}"));

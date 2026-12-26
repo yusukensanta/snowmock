@@ -61,7 +61,7 @@ fn invalid(found: &str) -> SfError {
         "001003",
         "42000",
         format!(
-            "SQL compilation error:\nsyntax error: IDENTIFIER takes a string constant or a bind, found '{found}'"
+            "SQL compilation error:\nsyntax error: IDENTIFIER takes a string constant, a bind or a session variable, found '{found}'"
         ),
     )
 }

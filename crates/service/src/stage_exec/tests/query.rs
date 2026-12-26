@@ -609,6 +609,7 @@ fn arguments_can_be_binds_and_variables() {
             ("select $1 from @c/a.csv (file_format => $n)", "1 2"),
             ("select $1 from @c/a.csv (pattern => 5)", "1 2"),
             ("select $1 from @c/a.csv (pattern => null)", "1 2"),
+            ("select $1 from @c/a.csv (pattern => -5)", "1 2"),
             ("select $1 from @c/a.csv (pattern => true)", "1 2"),
             ("select $1 from @c/a.csv (file_format => null)", "1 2"),
             ("select $1 from @c/a.csv (file_format => 5)", "1 2"),
@@ -763,8 +764,13 @@ fn blank_lines_are_records_but_for_a_lone_one() {
         assert_eq!(rows, records, "{name}");
     }
     assert_eq!(loaded("two", "p1", ""), "LOADED|0|0");
-    let skip_blank = "file_format = (skip_blank_lines = true)";
-    assert_eq!(loaded("two", "p1", skip_blank), "LOADED|0|0");
+    for options in [
+        "file_format = (skip_blank_lines = true)",
+        "file_format = (skip_header = 1)",
+        "file_format = (parse_header = true) match_by_column_name = case_insensitive",
+    ] {
+        assert_eq!(loaded("two", "p1", options), "LOADED|0|0", "{options}");
+    }
     file("p6", "h,i\n\n");
     assert_eq!(
         loaded("one", "p6", "file_format = (skip_header = 1)"),
