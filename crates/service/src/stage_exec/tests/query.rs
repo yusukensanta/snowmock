@@ -583,6 +583,203 @@ fn a_header_is_not_for_queries_and_spaces_are_trimmed() {
     );
 }
 
+/// Recorded on 2026-12-26.
+#[test]
+fn arguments_can_be_binds_and_variables() {
+    let f = recorded();
+    for sql in [
+        "set p = '.*a[.]csv'",
+        "set fmt = 'db.public.fc'",
+        "set n = 5",
+        "set bad = 'not a name'",
+        "set tab = 't'",
+    ] {
+        f.run(sql);
+    }
+    check(
+        &f,
+        &[
+            ("select $1 from @c (pattern => $p)", "1 2"),
+            (
+                "select $1 from @c (pattern => $P, file_format => $fmt)",
+                "2",
+            ),
+            // A value that isn't a string is ignored, and the last one counts.
+            ("select $1 from @c/a.csv (pattern => $n)", "1 2"),
+            ("select $1 from @c/a.csv (file_format => $n)", "1 2"),
+            ("select $1 from @c/a.csv (pattern => 5)", "1 2"),
+            ("select $1 from @c/a.csv (pattern => null)", "1 2"),
+            ("select $1 from @c/a.csv (pattern => true)", "1 2"),
+            ("select $1 from @c/a.csv (file_format => null)", "1 2"),
+            ("select $1 from @c/a.csv (file_format => 5)", "1 2"),
+            (
+                "select $1 from @c/a.csv (pattern => 'x', pattern => '.*')",
+                "1 2",
+            ),
+            (
+                "select $1 from @c/a.csv (pattern => '.*', pattern => 'x')",
+                "",
+            ),
+            (
+                "select $1 from @c/a.csv (file_format => fj, file_format => fc)",
+                "2",
+            ),
+            (
+                "select $1 from @c/a.csv (file_format => identifier($fmt))",
+                "2",
+            ),
+            ("select count(*) from identifier($tab)", "2"),
+        ],
+    );
+    check_errors(
+        &f,
+        &[
+            (
+                "select $1 from @c (pattern => $unset)",
+                "002211",
+                "02000",
+                "Session variable '$UNSET' does not exist",
+            ),
+            (
+                "select $1 from @c (file_format => $bad)",
+                "002003",
+                "02000",
+                "File format '\"NOT A NAME\"' does not exist or not authorized",
+            ),
+            (
+                "select * from identifier($n)",
+                "000904",
+                "42000",
+                "position 25\ninvalid identifier '$N'",
+            ),
+        ],
+    );
+    let bind = |value: Option<&str>, bind_type: &str| crate::Bind::new(bind_type, value);
+    let bound = |sql: &str, values: Vec<crate::Bind>| {
+        let binds = (1..).zip(values).collect();
+        f.svc.execute_with_binds(&f.token, sql, &binds)
+    };
+    let sql = "select $1 from @c (file_format => ?, pattern => ?) where $1 = ?";
+    let values = ["fc", ".*[.]csv", "2"].map(|v| bind(Some(v), "TEXT"));
+    assert_eq!(
+        bound(sql, values.to_vec()).unwrap().rows,
+        [[Value::Text("2".into())]]
+    );
+    for value in [bind(None, "TEXT"), bind(Some("5"), "FIXED")] {
+        let e = bound("select $1 from @c (pattern => ?)", vec![value]).unwrap_err();
+        assert_eq!(e.error.code, "002320");
+    }
+}
+
+/// Recorded on 2026-12-26.
+#[test]
+fn a_named_format_can_have_other_options() {
+    let f = recorded();
+    f.run("create file format bar type = csv field_delimiter = '|'");
+    f.run("create file format h type = csv parse_header = true");
+    f.run("create table two (a varchar, b varchar)");
+    f.put("PUT file:///p.csv @c/p", "p.csv", "h,i\n1|x,y\n");
+    let copy =
+        |options: &str| format!("copy into two from @c/p file_format = ({options}) force = true");
+    f.run(&copy("format_name = bar skip_header = 1"));
+    f.run(&copy("format_name = bar type = csv skip_header = 1"));
+    f.run(&copy(
+        "field_delimiter = ',' skip_header = 1 format_name = bar",
+    ));
+    check(&f, &[("select a, b from two", "1|x,y 1|x,y 1|x|y")]);
+    let of_type = |option: &str, ty: &str| {
+        format!("SQL compilation error:\nOption {option} is not valid for file format type {ty}.")
+    };
+    for (options, code, message) in [
+        (
+            "type = json format_name = bar skip_header = 1",
+            "002135",
+            of_type("SKIP_HEADER", "JSON"),
+        ),
+        (
+            "format_name = bar type = json",
+            "002135",
+            of_type("RECORD_DELIMITER", "JSON"),
+        ),
+        (
+            "format_name = bar strip_outer_array = true",
+            "002135",
+            of_type("STRIP_OUTER_ARRAY", "CSV"),
+        ),
+        (
+            "format_name = bar nope = true",
+            "001006",
+            "SQL compilation error:\ninvalid parameter 'NOPE'".into(),
+        ),
+        (
+            "format_name = bar format_name = fc",
+            "002308",
+            "SQL compilation error: conflicting values file format parameter 'FORMAT_NAME'".into(),
+        ),
+        (
+            "format_name = nope skip_header = 1",
+            "002003",
+            "SQL compilation error:\nFile format".into(),
+        ),
+    ] {
+        let e = f.error(&copy(options));
+        assert_eq!(e.code, code, "{options}: {}", e.message);
+        assert!(e.message.starts_with(&message), "{options}: {}", e.message);
+    }
+    // Also for a stage, and in an unload.
+    f.run("create stage c2 file_format = (format_name = bar skip_header = 1)");
+    f.put("PUT file:///p.csv @c2", "p.csv", "h,i\n1|x,y\n");
+    check(&f, &[("select $1, $2 from @c2", "1|x,y")]);
+    f.run(
+        "copy into @c/u.csv from (select 1 a, 2 b) \
+         file_format = (format_name = bar compression = none) single = true header = true",
+    );
+    check(&f, &[("select $1 from @c/u.csv", "1|2 A|B")]);
+}
+
+/// Recorded on 2026-12-26, with files of these very bytes.
+#[test]
+fn blank_lines_are_records_but_for_a_lone_one() {
+    let f = recorded();
+    f.run("create table one (a varchar)");
+    f.run("create table two (a varchar, b varchar)");
+    let file = |name: &str, content: &str| {
+        f.put(&format!("PUT file:///{name} @c/{name}"), name, content);
+    };
+    let loaded = |table: &str, name: &str, options: &str| {
+        let sql = format!("copy into {table} from @c/{name} {options} force = true");
+        f.texts(&sql)[0][1..4].join("|")
+    };
+    for (name, content, records) in [
+        ("p1", "\n", 0),
+        ("p2", "\n\n", 2),
+        ("p3", "\r\n", 1),
+        ("p7", "", 0),
+    ] {
+        file(name, content);
+        let expected = format!("LOADED|{records}|{records}");
+        assert_eq!(loaded("one", name, ""), expected, "{name}");
+        let rows = f.texts(&format!("select $1 from @c/{name}")).len();
+        assert_eq!(rows, records, "{name}");
+    }
+    assert_eq!(loaded("two", "p1", ""), "LOADED|0|0");
+    let skip_blank = "file_format = (skip_blank_lines = true)";
+    assert_eq!(loaded("two", "p1", skip_blank), "LOADED|0|0");
+    file("p6", "h,i\n\n");
+    assert_eq!(
+        loaded("one", "p6", "file_format = (skip_header = 1)"),
+        "LOADED|1|1"
+    );
+    // A blank first line has the wrong number of fields, not too few.
+    file("p5", "\n1,a\n");
+    for name in ["p2", "p5"] {
+        let e = f.error(&format!("copy into two from @c/{name}"));
+        assert_eq!(e.code, "100080", "{}", e.message);
+        let place = "line 2, character 1\n  Row 1 starts at line 1, column \"TWO\"[\"A\":1]";
+        assert!(e.message.contains(place), "{}", e.message);
+    }
+}
+
 #[test]
 fn a_file_that_cannot_be_read_names_the_place() {
     let f = recorded();

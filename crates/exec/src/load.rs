@@ -518,6 +518,11 @@ fn records(
         header = Some(names.into_iter().map(Option::unwrap_or_default).collect());
     }
     let mut records = Vec::new();
+    // A file that is one line feed has no record. One that is `\r\n`, or
+    // that has more, has (recorded 2026-12-26).
+    if text == "\n" {
+        reader.next();
+    }
     while reader.chars.peek().is_some() {
         reader.row += 1;
         if format.skip_blank_lines && reader.at_blank_line() {
