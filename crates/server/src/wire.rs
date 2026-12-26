@@ -292,13 +292,13 @@ fn upload_url(upload: &Upload, base: &str, client: Client) -> String {
     // `uploadStream` of JDBC takes names with directories.
     let (dir, name) = if client == Client::Jdbc && !local {
         ("", source)
-    } else if client == Client::Go && source.starts_with('/') {
-        // A backslash is an escape in Go's patterns, except on Windows.
+    } else if client == (Client::Go { windows: false }) {
+        // A backslash is an escape in a pattern.
         source.rsplit_once('/').unwrap_or(("", source))
     } else {
         source.rsplit_once(['/', '\\']).unwrap_or(("", source))
     };
-    let one_file = if client == Client::Go {
+    let one_file = if matches!(client, Client::Go { .. }) {
         go_names::uploaded(name)
     } else {
         let pattern = name.contains(['*', '?']) || (!dir.is_empty() && name.contains('['));

@@ -557,25 +557,35 @@ mod tests {
     async fn go_s_uploads_get_the_file_s_name() {
         let app = app();
         let token = session(&app).await;
-        for source in [
-            "/tmp/part_*part_0.csv",
-            "/tmp/my\\my_file.csv",
-            "C:\\d\\c*c1.csv",
-            "/C:\\d\\c2.csv",
+        let (linux, windows) = ("Go/2.4.1 (linux-amd64)", "Go/2.4.1 (windows-amd64)");
+        for (client, source) in [
+            (linux, "/tmp/part_*part_0.csv"),
+            (linux, "/tmp/my\\my_file.csv"),
+            (linux, "data/my\\_*my_a.csv"),
+            (linux, "data/report\\[*report[1].csv"),
+            (windows, "C:\\d\\c*c1.csv"),
+            (windows, "/C:\\d\\c2.csv"),
+            (windows, "d\\c3.csv"),
         ] {
             let uri = "/queries/v1/query-request?requestId=1";
             let text = json!({"sqlText": format!("PUT 'file://{source}' @s")});
-            let res = post_as(&app, "Go/2.4.1", uri, Some(&token), text).await;
+            let res = post_as(&app, client, uri, Some(&token), text).await;
             let path = target(&res["data"]["stageInfo"]["presignedUrl"]);
             assert_eq!(upload(&app, path, b"x", &[]).await, StatusCode::OK);
         }
         let listed = sql(&app, &token, "LIST @s").await;
         let rows = listed["data"]["rowset"].as_array().unwrap();
         let names: Vec<&str> = rows.iter().map(|r| r[0].as_str().unwrap()).collect();
-        assert_eq!(
-            names,
-            ["s/c1.csv", "s/c2.csv", "s/my_file.csv", "s/part_0.csv"]
-        );
+        let expected = [
+            "s/c1.csv",
+            "s/c2.csv",
+            "s/c3.csv",
+            "s/my_a.csv",
+            "s/my_file.csv",
+            "s/part_0.csv",
+            "s/report[1].csv",
+        ];
+        assert_eq!(names, expected);
     }
 
     #[tokio::test]

@@ -14,13 +14,14 @@ JAR="target/snowflake-jdbc-$VERSION.jar"
 if [ ! -f "$JAR" ]; then
   mkdir -p target
   # Waits longer each time, 2 minutes in all: Maven Central answers 429 to many
-  # downloads from one network.
-  curl -fsSL --retry 7 -o "$JAR.part" \
+  # downloads from one network. Not longer, if it asks for that.
+  curl -fsSL --retry 7 --retry-max-time 240 -o "$JAR.part" \
     "https://repo1.maven.org/maven2/net/snowflake/snowflake-jdbc/$VERSION/snowflake-jdbc-$VERSION.jar"
   mv "$JAR.part" "$JAR"
 fi
 # Also when it comes from a cache. Only the pinned version has a checksum.
-if [ "$VERSION" = "$PINNED" ] && ! (cd target && sha256sum --check --strict ../driver.sha256); then
+if [ "$VERSION" = "$PINNED" ] \
+  && [ "$(sha256sum "$JAR" | cut -d' ' -f1)  $(basename "$JAR")" != "$(cat driver.sha256)" ]; then
   echo "$JAR is not the file that driver.sha256 names" >&2
   exit 1
 fi
