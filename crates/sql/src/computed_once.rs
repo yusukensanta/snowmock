@@ -2,7 +2,7 @@
 //!
 //! Snowflake computes a `WITH` query once, so every place that reads it has the
 //! same values. The engine plans its query in each place. With `RANDOM()`,
-//! `UUID_STRING()`, `SEQn` or a sequence in it, those places would have other
+//! `UUID_STRING()` or a sequence in it, those places would have other
 //! values, so such a statement is refused.
 
 use std::cell::Cell;
@@ -37,7 +37,7 @@ pub(crate) fn check(query: &Query) -> SfResult<()> {
     };
     if Visit::visit(query, &mut reads).is_break() {
         return Err(SfError::not_supported(
-            "a WITH query with RANDOM, UUID_STRING, SEQn or a sequence that is read more than once",
+            "a WITH query with RANDOM, UUID_STRING or a sequence that is read more than once",
         ));
     }
     Ok(())
@@ -94,7 +94,8 @@ fn has_new_values(tree: &impl Visit) -> bool {
             );
             let new = match name.map(canonical).as_deref() {
                 Some("RANDOM" | "RAND" | "UUID" | "UUID_STRING") => bare,
-                Some("ZIPF" | "SEQ1" | "SEQ2" | "SEQ4" | "SEQ8") => true,
+                // `SEQn` counts the rows of its place, so it gives the same again.
+                Some("ZIPF") => true,
                 Some(other) => other.eq_ignore_ascii_case(NEXTVAL_FUNCTION),
                 None => false,
             };

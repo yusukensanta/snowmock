@@ -20,7 +20,6 @@ snowmock: ERR SNOWMOCK-0001
 
 > with c as (select column1 x, seq4() r from values (1),(2),(3)) select count_if(a.r = b.r) same from c a join c b on a.x = b.x
 [{"SAME":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > with c as (select column1 x, random() r from values (1),(2),(3)), d as (select * from c) select count_if(a.r = b.r) same from d a join d b on a.x = b.x
 [{"SAME":3}]
