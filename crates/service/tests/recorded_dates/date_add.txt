@@ -293,7 +293,6 @@ DATEADD('', 1, '2024-02-28'::date) => ERR 2151 22023 SQL compilation error: ['']
 DATEADD('foo', 1, '2024-02-28'::date) => ERR 2151 22023 SQL compilation error: ['foo'] is not a valid date/time component for function DATEADD.
 DATEADD(NULL, 1, '2024-02-28'::date) => - NULL[LOB]
 DATEADD(1, 1, '2024-02-28'::date) => ERR 2150 42601 SQL compilation error: Date/time component [1 ]for function DATEADD needs to be an identifier or a string literal.
-snowmock: ERR 2150 42601 SQL compilation error: Date/time component [Int64(1) ]for function DATEADD needs to be an identifier or a string literal.
 DATEADD('d'||'ay', 1, '2024-02-28'::date) => ERR 2150 42601 SQL compilation error: Date/time component ['d' || 'ay' ]for function DATEADD needs to be an identifier or a string literal.
 snowmock: ERR 2150 42601 SQL compilation error: Date/time component [snowmock_concat(Utf8("d"),Utf8("ay")) ]for function DATEADD needs to be an identifier or a string literal.
 DATEADD(t.day, 1, '2024-02-28'::date) => 2024-02-29 DATE[SB4]

@@ -185,6 +185,40 @@ impl Planner {
         Ok(self.wrap(vec![amount], &[(0, range)])?.remove(0))
     }
 
+    /// For `INSERT(s, position, length, new)`: how many characters come before
+    /// the new ones, and the position of the first one after them, as `SUBSTR`
+    /// takes it. The sums are rounded, not the arguments.
+    pub(crate) fn around(
+        &self,
+        position: &Expr,
+        length: &Expr,
+        schema: &DFSchema,
+    ) -> Result<(Expr, Expr)> {
+        let number = |e: &Expr| -> Result<Expr> {
+            Ok(if is_text(&e.get_type(schema)?) {
+                self.wrap(vec![e.clone()], &[(0, Range::Any)])?.remove(0)
+            } else {
+                e.clone()
+            })
+        };
+        // With room for the sum of two of the largest integers.
+        let wide = |e: Expr| -> Result<Expr> {
+            let ty = e.get_type(schema)?;
+            Ok(if ty.is_integer() || ty.is_null() {
+                let ty = DataType::Decimal128(38, 0);
+                Expr::Cast(datafusion::logical_expr::Cast::new(Box::new(e), ty))
+            } else {
+                e
+            })
+        };
+        let (position, length) = (wide(number(position)?)?, wide(number(length)?)?);
+        let before = position.clone() - lit(1_i64);
+        let after = position + length;
+        let before = self.wrap(vec![before], &[(0, Range::Length)])?.remove(0);
+        let after = self.wrap(vec![after], &[(0, Range::Any)])?.remove(0);
+        Ok((before, after))
+    }
+
     /// `SUBSTR(s, position [, length])`'s arguments: the length as a
     /// [`Range::Length`], and the position as Snowflake reads it. A constant
     /// position of 0 becomes 1 here; one that may be negative needs each
@@ -216,12 +250,18 @@ fn result_length_step(args: &[Expr]) -> Option<Step> {
     (!fits).then_some(Step::ResultLength(Grow::Pad))
 }
 
+/// A number, rounded to a 64-bit integer.
+pub(crate) fn rounded(value: &ScalarValue) -> Result<ScalarValue> {
+    let out = IntegerArg::new(Range::Int64).to_int64(&value.to_array()?, false)?;
+    ScalarValue::try_from_array(&out, 0)
+}
+
 /// The value of `expr` if it is a constant number.
 ///
 /// A constant is converted while the query is planned, so the function sees
 /// a literal: `round` types its result by a literal scale, and by the input's
 /// scale otherwise.
-fn constant_number(expr: &Expr) -> Option<ScalarValue> {
+pub(crate) fn constant_number(expr: &Expr) -> Option<ScalarValue> {
     let folded = match expr {
         Expr::Literal(..) => expr.clone(),
         _ if expr.column_refs().is_empty() => {

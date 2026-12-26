@@ -796,7 +796,7 @@ pub fn show_keys(tables: &[Table], kind: &ConstraintKind) -> ShowResult {
 pub fn show_foreign_keys(
     store: &dyn MetadataStore,
     tables: &[Table],
-    wanted: impl Fn(&TableName) -> bool,
+    wanted: impl Fn(&TableName, i64) -> bool,
 ) -> SfResult<ShowResult> {
     let mut rows = Vec::new();
     for t in tables {
@@ -805,13 +805,13 @@ pub fn show_foreign_keys(
                 table,
                 key,
                 columns,
-                ..
+                made,
             } = &c.kind
             else {
                 continue;
             };
             let [database, schema, name] = table;
-            if !wanted(table) || !is_alive(store, c)? {
+            if !wanted(table, *made) || !is_alive(store, c)? {
                 continue;
             }
             for (at, (own, theirs)) in c.columns.iter().zip(columns).enumerate() {

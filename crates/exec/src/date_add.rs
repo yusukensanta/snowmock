@@ -226,12 +226,10 @@ impl Planner {
         }
         let wide = part.step().is_some_and(|step| step < 3_600_000_000_000);
         let amount = if is_variant {
-            {
-                // As a whole number of as many digits as the part's amount has.
-                let digits = if wide { 18 } else { 9 };
-                let ty = DataType::Decimal128(digits, 0);
-                Expr::Cast(Cast::new(Box::new(amount.clone()), ty))
-            }
+            // As a whole number of as many digits as the part's amount has.
+            let digits = if wide { 18 } else { 9 };
+            let ty = DataType::Decimal128(digits, 0);
+            Expr::Cast(Cast::new(Box::new(amount.clone()), ty))
         } else {
             amount.clone()
         };

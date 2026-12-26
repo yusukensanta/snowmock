@@ -138,6 +138,19 @@ pub(crate) fn written(expr: &Expr) -> String {
         Expr::Literal(ScalarValue::Binary(Some(b)), _) => {
             format!("X'{}'", snowmock_core::civil::hex_text(b))
         }
+        Expr::Literal(value, _)
+            if value.data_type().is_numeric() || value.data_type() == DataType::Boolean =>
+        {
+            value.to_string().to_uppercase()
+        }
+        // A `VARIANT` read as another type.
+        Expr::ScalarFunction(f)
+            if f.func.name() == crate::variant::SCALAR
+                && let [value, Expr::Literal(ScalarValue::Utf8(Some(to)), _), ..] =
+                    f.args.as_slice() =>
+        {
+            format!("CAST({} AS {to})", written(value))
+        }
         Expr::Column(c) => match &c.relation {
             Some(relation) => format!("{}.{}", relation.table(), c.name),
             None => c.name.clone(),

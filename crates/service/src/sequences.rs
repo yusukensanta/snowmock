@@ -24,6 +24,7 @@ use snowmock_sql::{
 };
 
 use crate::catalog_exec::CatalogExec;
+use crate::temporary::Sessions;
 
 fn key(name: &SequenceName) -> ObjectKey {
     let [database, schema, name] = name.clone();
@@ -38,7 +39,10 @@ fn key(name: &SequenceName) -> ObjectKey {
 
 /// The catalog as the engine's source of sequence values.
 #[derive(Debug)]
-pub(crate) struct CatalogSequences(pub Arc<dyn MetadataStore>);
+pub(crate) struct CatalogSequences {
+    pub catalog: Arc<dyn MetadataStore>,
+    pub temporary: Arc<Sessions>,
+}
 
 impl Sequences for CatalogSequences {
     fn take(&self, name: &[String], count: u64) -> SfResult<(i64, i64)> {
@@ -53,7 +57,7 @@ impl Sequences for CatalogSequences {
                 ),
             )
         };
-        let store = self.0.as_ref();
+        let store = self.catalog.as_ref();
         let block = match name {
             [database, schema, sequence] => {
                 let key = key(&[database.clone(), schema.clone(), sequence.clone()]);
@@ -64,16 +68,20 @@ impl Sequences for CatalogSequences {
                 sequence::next_identity_values(store, (database, schema, table), column, count)?
                     .ok_or_else(|| gone("Column", name.join(".")))?
             }
+            // A column of a temporary table.
+            [database, schema, table, column, session] => {
+                let table = (database.as_str(), schema.as_str(), table.as_str());
+                let store = self.temporary.store(session)?;
+                let taken = store.map(|store| {
+                    sequence::next_identity_values(store.as_ref(), table, column, count)
+                });
+                let taken = taken.transpose()?.flatten();
+                taken.ok_or_else(|| gone("Column", name[..4].join(".")))?
+            }
             _ => return Err(SfError::internal("a sequence name of the wrong length")),
         };
         Ok((block.first, block.increment))
     }
-}
-
-/// The engine's SQL for the next value of the `AUTOINCREMENT` / `IDENTITY`
-/// column `column` of `table`: what a row gets that doesn't name the column.
-fn identity_expr(table: &Table, column: &str) -> EngineExpr {
-    nextval_call(&[&table.database, &table.schema, &table.name, column])
 }
 
 /// Whether a column of the type `ty` can have the string constant `text` as its
@@ -102,6 +110,21 @@ fn check_json(ty: SfType, text: &str) -> SfResult<()> {
 }
 
 impl CatalogExec<'_> {
+    /// The engine's SQL for the next value of the `AUTOINCREMENT` / `IDENTITY`
+    /// column `column` of `table`: what a row gets that doesn't name the column.
+    fn identity_expr(&self, table: &Table, column: &str) -> SfResult<EngineExpr> {
+        let Table {
+            database,
+            schema,
+            name,
+            ..
+        } = table;
+        let mut names = vec![database.as_str(), schema, name, column];
+        let session = self.temporary.session((database, schema, name))?;
+        names.extend(session.as_deref());
+        Ok(nextval_call(&names))
+    }
+
     /// The sequence that `name` means, if it is one. A name of one or two
     /// parts is completed with `home` (a database and schema) or, without
     /// one, with the session's.
@@ -300,7 +323,7 @@ impl CatalogExec<'_> {
     ) -> SfResult<T> {
         match &column.default {
             Some(default) => self.default_as(table, &column.name, default, form),
-            None if column.identity.is_some() => Ok(form(identity_expr(table, &column.name))),
+            None if column.identity.is_some() => Ok(form(self.identity_expr(table, &column.name)?)),
             None => Ok(form(EngineExpr::null())),
         }
     }
