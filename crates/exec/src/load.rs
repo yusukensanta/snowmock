@@ -15,6 +15,10 @@
 
 use std::io::Read;
 
+mod records;
+
+pub use records::{ParquetFormat, ParquetRows};
+
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
 use arrow::datatypes::{
     DataType, Date32Type, Decimal128Type, Float64Type, Int64Type, Time64NanosecondType, TimeUnit,
@@ -662,7 +666,8 @@ pub fn json(text: &str, format: JsonFormat) -> Result<Vec<JsonRecord>, BrokenFil
 pub struct Columns {
     /// The file's column names, as written in it.
     pub names: Vec<String>,
-    /// For each name, its value in every row; `None` is NULL.
+    /// For each name, its value in every row; `None` is NULL. Empty for a
+    /// column that wasn't asked for.
     pub values: Vec<Vec<Option<String>>>,
     /// The number of rows.
     pub rows: usize,
@@ -849,15 +854,24 @@ pub fn parquet_type(ty: &DataType, binary_as_text: bool) -> Option<String> {
         DataType::Time32(_) | DataType::Time64(_) => "TIME".to_string(),
         DataType::Timestamp(_, None) => "TIMESTAMP_NTZ".to_string(),
         DataType::Timestamp(_, Some(_)) => "TIMESTAMP_LTZ".to_string(),
+        // Recorded 2026-12-25.
+        DataType::List(_) | DataType::LargeList(_) | DataType::Struct(_) | DataType::Map(_, _) => {
+            "VARIANT".to_string()
+        }
         _ => return None,
     })
 }
 
-/// The columns of a Parquet file as text.
+/// The columns of a Parquet file whose name is `wanted`, as text.
 ///
 /// # Errors
-/// `SNOWMOCK-0001` for a column of a nested or otherwise unsupported type.
-pub fn parquet(file: &str, batches: &[RecordBatch], binary_as_text: bool) -> SfResult<Columns> {
+/// `SNOWMOCK-0001` for such a column of a nested or otherwise unsupported type.
+pub fn parquet(
+    file: &str,
+    batches: &[RecordBatch],
+    binary_as_text: bool,
+    wanted: &dyn Fn(&str) -> bool,
+) -> SfResult<Columns> {
     let Some(first) = batches.first() else {
         return Ok(Columns {
             names: Vec::new(),
@@ -872,7 +886,9 @@ pub fn parquet(file: &str, batches: &[RecordBatch], binary_as_text: bool) -> SfR
     for batch in batches {
         rows += batch.num_rows();
         for ((name, column), out) in names.iter().zip(batch.columns()).zip(&mut values) {
-            out.extend(column_text(file, name, column, binary_as_text)?);
+            if wanted(name) {
+                out.extend(column_text(file, name, column, binary_as_text)?);
+            }
         }
     }
     Ok(Columns {
@@ -1177,7 +1193,7 @@ mod tests {
             ),
         ];
         let batch = RecordBatch::try_from_iter(columns).unwrap();
-        let read = parquet("f.parquet", std::slice::from_ref(&batch), false).unwrap();
+        let read = parquet("f.parquet", std::slice::from_ref(&batch), false, &|_| true).unwrap();
         assert_eq!(read.rows, 3);
         assert_eq!(read.names, ["i", "f", "s", "b", "d", "n", "t", "z", "x"]);
         let texts = |i: usize| -> Vec<Option<&str>> {
@@ -1203,7 +1219,7 @@ mod tests {
         assert_eq!(texts(7)[1], Some("1970-01-01 00:00:00.000001000 +00:00"));
         assert_eq!(texts(8), [Some("6162"), Some(""), Some("7A")]);
         // Bytes read as text.
-        let as_text = parquet("f.parquet", &[batch], true).unwrap();
+        let as_text = parquet("f.parquet", &[batch], true, &|_| true).unwrap();
         assert_eq!(as_text.values[8][0].as_deref(), Some("ab"));
 
         // A timestamp that nanoseconds can't hold is an error, not NULL.
@@ -1212,20 +1228,24 @@ mod tests {
         ]));
         let far = RecordBatch::try_from_iter(vec![("t", far)]).unwrap();
         assert_eq!(
-            parquet("f.parquet", &[far], false).unwrap_err().code,
+            parquet("f.parquet", &[far], false, &|_| true)
+                .unwrap_err()
+                .code,
             "SNOWMOCK-0001"
         );
 
-        // Nested values need a VARIANT, which is refused for now.
+        // A nested value has no text form; it is read as a value (`records.rs`).
         let list: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(vec![
             Some(vec![Some(1)]),
         ]));
         let nested = RecordBatch::try_from_iter(vec![("l", list)]).unwrap();
         assert_eq!(
-            parquet("f.parquet", &[nested], false).unwrap_err().code,
+            parquet("f.parquet", &[nested], false, &|_| true)
+                .unwrap_err()
+                .code,
             "SNOWMOCK-0001"
         );
-        assert_eq!(parquet("f.parquet", &[], false).unwrap().rows, 0);
+        assert_eq!(parquet("f.parquet", &[], false, &|_| true).unwrap().rows, 0);
     }
 
     #[test]
@@ -1253,6 +1273,8 @@ mod tests {
         );
         assert_eq!(ty(DataType::Duration(TimeUnit::Second)), None);
         assert_eq!(ty(DataType::Null), None);
+        let items = DataType::new_list(DataType::Int64, true);
+        assert_eq!(ty(items).as_deref(), Some("VARIANT"));
         // Bytes are what the file format's BINARY_AS_TEXT makes of them.
         assert_eq!(ty(DataType::Binary).as_deref(), Some("TEXT"));
         assert_eq!(
