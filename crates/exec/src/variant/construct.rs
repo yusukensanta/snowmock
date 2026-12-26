@@ -49,6 +49,8 @@ enum Is {
     Decimal,
     Double,
     NullValue,
+    /// The kind that `TYPEOF` calls this.
+    Typed(&'static str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -66,7 +68,7 @@ enum Which {
     TryParseJson,
 }
 
-const ALL: [Which; 17] = [
+const ALL: [Which; 24] = [
     Which::ArrayConstruct,
     Which::ArrayConstructCompact,
     Which::ObjectConstruct,
@@ -84,6 +86,13 @@ const ALL: [Which; 17] = [
     Which::Is(Is::Decimal, "is_decimal"),
     Which::Is(Is::Double, "is_double"),
     Which::Is(Is::NullValue, "is_null_value"),
+    Which::Is(Is::Typed("DATE"), "is_date"),
+    Which::Is(Is::Typed("DATE"), "is_date_value"),
+    Which::Is(Is::Typed("TIME"), "is_time"),
+    Which::Is(Is::Typed("TIMESTAMP_NTZ"), "is_timestamp_ntz"),
+    Which::Is(Is::Typed("TIMESTAMP_LTZ"), "is_timestamp_ltz"),
+    Which::Is(Is::Typed("TIMESTAMP_TZ"), "is_timestamp_tz"),
+    Which::Is(Is::Typed("BINARY"), "is_binary"),
 ];
 
 /// `IS_REAL` is `IS_DOUBLE`.
@@ -164,6 +173,7 @@ fn type_name(value: &Json) -> &'static str {
         Json::Number(Number::Fixed { .. }) => "DECIMAL",
         Json::Number(Number::Double(_)) => "DOUBLE",
         Json::String(_) => "VARCHAR",
+        Json::Typed(v) => v.name(),
         Json::Array(_) => "ARRAY",
         Json::Object(_) => "OBJECT",
     }
@@ -180,6 +190,7 @@ fn is(what: Is, value: &Json) -> bool {
         Is::Decimal => matches!(value, Json::Number(Number::Fixed { .. })),
         Is::Double => matches!(value, Json::Number(_)),
         Is::NullValue => matches!(value, Json::Null),
+        Is::Typed(name) => matches!(value, Json::Typed(v) if v.name() == name),
     }
 }
 

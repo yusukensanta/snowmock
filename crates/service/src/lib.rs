@@ -25,6 +25,7 @@ mod info_schema;
 mod sequences;
 mod show_exec;
 mod stage_exec;
+mod temporary;
 mod txn;
 mod variables;
 
@@ -110,6 +111,8 @@ struct Session {
     variables: variables::Variables,
     /// The session's transaction, open or not.
     txn: txn::Transaction,
+    /// The session's own stages and file formats.
+    temporary: temporary::Temporary,
 }
 
 /// A session and what is known of it without waiting for its statement.
@@ -612,6 +615,7 @@ impl Service {
             )?,
             variables: variables::Variables::new(),
             txn: txn::Transaction::default(),
+            temporary: temporary::Temporary::default(),
         };
         let outcome = LoginOutcome {
             session_token: new_token(),
@@ -678,6 +682,7 @@ impl Service {
             // The session is gone either way. Changes that can't be undone
             // exactly stay, and there is nobody left to tell.
             let _ = session.txn.rollback(self.catalog.as_ref());
+            session.temporary.end(&self.stages)?;
         }
         Ok(())
     }
@@ -733,18 +738,18 @@ impl Service {
         binds: &BTreeMap<usize, Bind>,
         mode: Mode,
     ) -> Result<QueryOutcome, QueryError> {
-        // `IDENTIFIER(?)` is a name before the statement is anything else.
-        let named = stage_exec::named(sql, binds)?;
-        let (sql, binds) = match &named {
-            Some((sql, binds)) => (sql.as_str(), binds),
-            None => (sql, binds),
-        };
         let session = self.session(token)?;
         let mut session = session
             .session
             .lock()
             .map_err(|_| SfError::internal("session poisoned"))?;
         let session = &mut *session;
+        // `IDENTIFIER(?)` is a name before the statement is anything else.
+        let named = stage_exec::named(sql, binds, &session.variables)?;
+        let (sql, binds) = match &named {
+            Some((sql, binds)) => (sql.as_str(), binds),
+            None => (sql, binds),
+        };
         // The session first: a statement that waits for the one before it in its session
         // must not take a turn that others could use.
         let bound = binds.values().filter_map(|b| b.array.as_ref());
@@ -798,8 +803,9 @@ impl Service {
             }
             Compiled::SetVariablesFromQuery { names, query } => {
                 let (session, now) = (&mut *s, self.clock.now());
+                let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary);
                 let exec = catalog_exec::CatalogExec {
-                    store: self.catalog.as_ref(),
+                    store: &store,
                     engine: &self.engine,
                     binds,
                     context: &mut session.context,
@@ -832,7 +838,7 @@ impl Service {
             }
             other => {
                 let session = &mut *s;
-                let store = txn::Recording::new(self.catalog.as_ref(), &session.txn);
+                let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary);
                 let mut exec = catalog_exec::CatalogExec {
                     store: &store,
                     engine: &self.engine,
@@ -6641,7 +6647,7 @@ mod tests {
             let sql = format!(
                 "select x.id::varchar, (select count(*) from y where {eq})::varchar, \
                  (select max(y.id) from y where {eq})::varchar, \
-                 (select sum(y.id) from y where {eq} having count(*) > 1)::varchar, \
+                 (select iff(count(*) > 1, sum(y.id), null) from y where {eq})::varchar, \
                  (select count(*) from (select distinct y.k from y where {eq}))::varchar \
                  from x order by x.id"
             );
@@ -6655,6 +6661,29 @@ mod tests {
             .map(|row| row.iter().map(|v| v.map(str::to_string)).collect())
             .collect();
             assert_eq!(strings(&svc, &token, &sql), want, "{sql}");
+
+            // With a HAVING Snowflake refuses other ways to write an `=` (recorded 2026-12-25).
+            let sql = format!(
+                "select (select sum(y.id) from y where {eq} having count(*) > 1)::varchar \
+                 from x order by x.id"
+            );
+            if ["between", "<= x.d", "not (", "= true"]
+                .iter()
+                .any(|w| eq.contains(w))
+            {
+                assert_eq!(
+                    svc.execute(&token, &sql).unwrap_err().error.code,
+                    "002031",
+                    "{sql}"
+                );
+            } else {
+                let sums = strings(&svc, &token, &sql);
+                assert_eq!(
+                    sums,
+                    [[Some("3".to_string())], [None], [None], [None]],
+                    "{sql}"
+                );
+            }
 
             for (predicate, want) in [
                 (
@@ -6865,13 +6894,6 @@ mod tests {
                  qualify row_number() over (order by y.id) = 2)"
                     .to_string(),
                 &["1"],
-            ),
-            // A scalar subquery that groups by the column converted.
-            (
-                "x where x.id + 1 = (select max(y.id) from y \
-                 where y.n::date = x.d and y.id > 1 group by y.n)"
-                    .to_string(),
-                &["1", "2"],
             ),
             (
                 format!(

@@ -494,6 +494,9 @@ fn records(
         empty_field_as_null: false,
         ..format.clone()
     };
+    // A file that is one line feed has no record and no header. One that is
+    // `\r\n`, or that has more, has (recorded 2026-12-26).
+    let text = if text == "\n" { "" } else { text };
     let mut reader = Reader {
         format,
         columns,

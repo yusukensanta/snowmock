@@ -6,7 +6,9 @@
 //! joins and groups by the key ([`super::rewrite`]). Snowflake's order,
 //! recorded 2026-12-25:
 //!
-//! - By kind first: booleans, numbers, strings, objects, arrays, JSON `null`.
+//! - By kind first: booleans, numbers, timestamps (`LTZ`, `NTZ`, `TZ`),
+//!   times, dates, strings, binary, objects, arrays, JSON `null`. So values of
+//!   two kinds are never equal, also two timestamps of one moment.
 //! - Numbers by value, whether exact or double, NaN last. A double counts as
 //!   the shortest decimal number that reads back as it.
 //! - Strings by code point.
@@ -31,6 +33,7 @@ use snowmock_core::SfError;
 
 use super::functions::{convertible, values};
 use super::json::{Json, Number};
+use super::typed::Typed;
 
 pub(super) const KEY: &str = "snowmock_variant_key";
 pub(super) const COUNT_KEY: &str = "snowmock_variant_count_key";
@@ -40,10 +43,10 @@ pub(super) const COUNT_KEY: &str = "snowmock_variant_count_key";
 const END: u8 = 0;
 
 /// The bytes of `text` and an end that orders before any more of them.
-fn string_key(out: &mut Vec<u8>, text: &str) {
-    for b in text.bytes() {
-        out.push(b);
-        if b == 0 {
+fn string_key(out: &mut Vec<u8>, text: &[u8]) {
+    for b in text {
+        out.push(*b);
+        if *b == 0 {
             out.push(0xFF);
         }
     }
@@ -105,15 +108,31 @@ fn write(out: &mut Vec<u8>, value: &Json) {
             }
         }
         Json::String(s) => {
-            out.push(6);
-            string_key(out, s);
+            out.push(8);
+            string_key(out, s.as_bytes());
+        }
+        Json::Typed(v) => {
+            let (kind, at) = match v {
+                Typed::Ltz(instant, _) => (3, *instant),
+                Typed::Ntz(wall) => (4, *wall),
+                Typed::Tz(instant, _) => (5, *instant),
+                Typed::Time(nanos) => (6, *nanos),
+                Typed::Date(days) => (7, i64::from(*days)),
+                Typed::Binary(bytes) => {
+                    out.push(9);
+                    return string_key(out, bytes);
+                }
+            };
+            out.push(kind);
+            // The sign bit turned over orders the bytes like the numbers.
+            out.extend((at ^ i64::MIN).to_be_bytes());
         }
         Json::Object(pairs) => {
-            out.push(8);
+            out.push(10);
             for (name, value) in pairs {
                 out.push(1);
                 let start = out.len();
-                string_key(out, name);
+                string_key(out, name.as_bytes());
                 // A later name comes first.
                 for b in &mut out[start..] {
                     *b = !*b;
@@ -123,14 +142,14 @@ fn write(out: &mut Vec<u8>, value: &Json) {
             out.push(END);
         }
         Json::Array(items) => {
-            out.push(9);
+            out.push(11);
             for item in items {
                 write(out, item);
             }
             out.push(END);
         }
-        Json::Null => out.push(10),
-        Json::Undefined => out.push(11),
+        Json::Null => out.push(12),
+        Json::Undefined => out.push(13),
     }
 }
 
@@ -244,10 +263,18 @@ mod tests {
                 "2",
                 "3",
                 "1e1",
+                "@l5/0",
+                "@n-7",
+                "@n5",
+                "@z5/60",
+                "@t9",
+                "@d-1",
+                "@d1",
                 "\"10\"",
                 "\"9\"",
                 "\"Abc\"",
                 "\"abc\"",
+                "@b00FF",
                 "{\"a\":0}",
                 "{\"a\":1}",
                 "[1,5]",
@@ -318,6 +345,7 @@ mod tests {
             ("100", "1e2"),
             ("-1.5", "-1.5e0"),
             ("NaN", "NaN"),
+            ("@z5/60", "@z5/0"),
             ("[1,{\"a\":2}]", "[1e0,{\"a\":2e0}]"),
         ] {
             assert_eq!(of(a), of(b), "{a} {b}");
