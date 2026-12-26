@@ -36,7 +36,7 @@ use super::functions::{convertible, duplicates, values};
 use super::json::{self, Duplicates, Json, Number};
 use super::{Kind, failed_cast};
 
-pub(super) const ARRAY_AGG: &str = "array_agg";
+pub(crate) const ARRAY_AGG: &str = "array_agg";
 
 /// What `is_…` asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -469,12 +469,23 @@ impl ScalarUDFImpl for Function {
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct ArrayAgg {
     signature: Signature,
+    /// Counts equal values once, whatever the call says.
+    distinct: bool,
 }
 
 /// The aggregate to register in every engine session.
 pub(super) fn array_agg() -> AggregateUDF {
     AggregateUDF::from(ArrayAgg {
         signature: Signature::any(1, Volatility::Immutable),
+        distinct: false,
+    })
+}
+
+/// `ARRAY_AGG(DISTINCT …)` for a call that the engine mustn't see as `DISTINCT`.
+pub(crate) fn array_agg_distinct() -> AggregateUDF {
+    AggregateUDF::from(ArrayAgg {
+        signature: Signature::any(1, Volatility::Immutable),
+        distinct: true,
     })
 }
 
@@ -517,7 +528,7 @@ impl AggregateUDFImpl for ArrayAgg {
         Ok(Box::new(Collected {
             items: Vec::new(),
             keys,
-            distinct: args.is_distinct,
+            distinct: args.is_distinct || self.distinct,
         }))
     }
 
