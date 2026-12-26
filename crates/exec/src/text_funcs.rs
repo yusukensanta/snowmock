@@ -20,9 +20,10 @@ use datafusion::logical_expr::{
     Expr, ExprSchemable, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility, lit,
 };
 
-use crate::encodings::{Args, Out, Value};
-use crate::int_args;
+use crate::encodings::{Args, Out, Value, too_long};
+use crate::int_args::{self, MAX_STRING};
 use crate::mixed_bytes::{invalid_arguments, type_name, type_names};
+use crate::variant::Kind;
 use crate::week::arity_error;
 
 const SPACE: &str = "space";
@@ -91,6 +92,9 @@ impl ExprPlanner for Planner {
         }
         match name.as_str() {
             "SPACE" => return self.space(expr.args.remove(0), schema),
+            "SOUNDEX" if is_nested(&expr.args[0], schema)? => {
+                return Err(invalid_arguments(&name, &type_names(&expr.args, schema)?));
+            }
             "SOUNDEX" if expr.args[0].get_type(schema)?.is_binary() => {
                 return Err(invalid_arguments(&name, &type_names(&expr.args, schema)?));
             }
@@ -103,6 +107,17 @@ impl ExprPlanner for Planner {
                     let types = type_names([value, new, value], schema)?;
                     return Err(invalid_arguments("||", &types));
                 }
+                for place in [position, length] {
+                    let ty = place.get_type(schema)?;
+                    if !(ty.is_numeric() || ty.is_string() || ty.is_null()) {
+                        let types = type_names([value, place], schema)?;
+                        return Err(invalid_arguments("SUBSTR", &types));
+                    }
+                }
+                if is_nested(value, schema)? {
+                    let types = type_names([value, position, length], schema)?;
+                    return Err(invalid_arguments("SUBSTR", &types));
+                }
                 let (before, after) = self.int_args.around(position, length, schema)?;
                 expr.args = vec![value.clone(), before, after, new.clone()];
             }
@@ -110,6 +125,12 @@ impl ExprPlanner for Planner {
         }
         Ok(PlannerResult::Original(expr))
     }
+}
+
+/// Whether `expr` is an `OBJECT` or an `ARRAY`.
+fn is_nested(expr: &Expr, schema: &DFSchema) -> Result<bool> {
+    let kind = Kind::of(&expr.get_type(schema)?);
+    Ok(matches!(kind, Some(Kind::Object | Kind::Array)))
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -161,11 +182,26 @@ impl ScalarUDFImpl for TextFunction {
             let value = match (self.name, args.text(0, row), before, after) {
                 (SOUNDEX, Some(text), ..) => Value::Text(soundex(text)),
                 (INSERT, Some(text), Some(before), Some(after)) => {
-                    let places: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
-                    let place = |i: usize| places.get(i).copied().unwrap_or(text.len());
-                    let (before, after) = kept(places.len(), before, after);
+                    let length = if text.is_ascii() {
+                        text.len()
+                    } else {
+                        text.chars().count()
+                    };
+                    let place = |i: usize| {
+                        if length == text.len() {
+                            i
+                        } else {
+                            text.char_indices().nth(i).map_or(text.len(), |(at, _)| at)
+                        }
+                    };
+                    let (before, after) = kept(length, before, after);
                     let new = args.text(3, row).unwrap_or_default();
-                    Value::Text([&text[..place(before)], new, &text[place(after)..]].concat())
+                    let out = [&text[..place(before)], new, &text[place(after)..]].concat();
+                    let longest = MAX_STRING as usize;
+                    if out.len() > longest && out.chars().count() > longest {
+                        return Err(too_long(&out, "CONCAT"));
+                    }
+                    Value::Text(out)
                 }
                 (INSERT, None, Some(before), Some(after)) => {
                     let bytes = args.bytes(0, row).unwrap_or_default();

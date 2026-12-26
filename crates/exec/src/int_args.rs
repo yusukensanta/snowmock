@@ -195,7 +195,17 @@ impl Planner {
                 e.clone()
             })
         };
-        let (position, length) = (number(position)?, number(length)?);
+        // With room for the sum of two of the largest integers.
+        let wide = |e: Expr| -> Result<Expr> {
+            let ty = e.get_type(schema)?;
+            Ok(if ty.is_integer() || ty.is_null() {
+                let ty = DataType::Decimal128(38, 0);
+                Expr::Cast(datafusion::logical_expr::Cast::new(Box::new(e), ty))
+            } else {
+                e
+            })
+        };
+        let (position, length) = (wide(number(position)?)?, wide(number(length)?)?);
         let before = position.clone() - lit(1_i64);
         let after = position + length;
         let before = self.wrap(vec![before], &[(0, Range::Length)])?.remove(0);

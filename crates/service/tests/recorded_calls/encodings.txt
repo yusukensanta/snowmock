@@ -298,3 +298,33 @@ MD5_NUMBER(u) => ERR 2139 02000 SQL compilation error:\nUnknown function MD5_NUM
 snowmock: ERR 2140 42601 SQL compilation error:\nUnknown function MD5_NUMBER
 SHA1(v:a) => ["356a192b7913b04c54574d18c28d46e6395428ab","-","-"] VARCHAR(40)[LOB]
 MD5(CONCAT_WS('|', u, n)) => ["5f9d422d2803e47ee69048669d4eaeaa","-","176fc093ac4dda788afa01b67206ce24"] VARCHAR(32)[LOB]
+LENGTH(HEX_ENCODE(SPACE(67108865))) => ERR 100078 22000 String '                                                                                                                                                                                                        ...' is too long and would be truncated in 'HEX_ENCODE'
+INSERT('abc', 9223372036854775807, 9223372036854775807, 'X') => ["abcX","abcX","abcX"] VARCHAR(7)[LOB]
+INSERT('abc', -9223372036854775808, 1, 'X') => ["X","X","X"] VARCHAR(7)[LOB]
+INSERT('abc', 2147483648, 1, 'X') => ["abcX","abcX","abcX"] VARCHAR(7)[LOB]
+INSERT('abc', 99999999999999999999999999999999999999, 1, 'X') => ERR 100046 22003 Number out of representable range: type FIXED[SB8](38,0){not null}, value 100000000000000000000000000000000000000
+snowmock: ["abcX","abcX","abcX"] VARCHAR(7)
+INSERT('abc', 99999999999999999999999999999999999999, 99999999999999999999999999999999999999, 'X') => ERR 100046 22003 Number out of representable range: type FIXED[SB16](38,0){not null}, value 2e+38
+snowmock: ERR SNOWMOCK-0001
+INSERT('abc', 1, 9223372036854775807, 'X') => ["X","X","X"] VARCHAR(7)[LOB]
+INSERT('abc', d, 1, 'X') => ERR 1044 42P13 SQL compilation error: error line 1 at position 135\nInvalid argument types for function 'SUBSTR': (VARCHAR(3), NUMBER(1,0), DATE)
+snowmock: ERR 1044 42P13 SQL compilation error: error line\nInvalid argument types for function 'SUBSTR': (VARCHAR(3), DATE)
+INSERT('abc', TRUE, 1, 'X') => ERR 1044 42P13 SQL compilation error: error line 1 at position 135\nInvalid argument types for function '-': (BOOLEAN, NUMBER(1,0))
+snowmock: ERR 1044 42P13 SQL compilation error: error line\nInvalid argument types for function 'SUBSTR': (VARCHAR(3), BOOLEAN)
+INSERT('abc', 1, d, 'X') => ERR 1044 42P13 SQL compilation error: error line 1 at position 135\nInvalid argument types for function 'SUBSTR': (VARCHAR(3), DATE)
+INSERT(d, 1, 1, 'X') => ["X024-05-17","-","X970-01-01"] VARCHAR(134217728)[LOB]
+INSERT(ARRAY_CONSTRUCT(1), 1, 1, 'X') => ERR 1044 42P13 SQL compilation error: error line 1 at position 135\nInvalid argument types for function 'SUBSTR': (ARRAY, NUMBER(1,0), NUMBER(2,0))
+snowmock: ERR 1044 42P13 SQL compilation error: error line\nInvalid argument types for function 'SUBSTR': (ARRAY, NUMBER(1,0), NUMBER(1,0))
+INSERT(v, 1, 1, 'X') => ["X\"a\":1}","-","Xb"] VARCHAR(134217728)[LOB]
+snowmock: ["X\"a\":1}","-","Xb"] VARCHAR(33554433)
+SOUNDEX(ARRAY_CONSTRUCT(1)) => ERR 1044 42P13 SQL compilation error: error line 1 at position 135\nInvalid argument types for function 'SOUNDEX': (ARRAY)
+SOUNDEX(OBJECT_CONSTRUCT()) => ERR 1044 42P13 SQL compilation error: error line 1 at position 135\nInvalid argument types for function 'SOUNDEX': (OBJECT)
+SOUNDEX(d) => ["2000","-","1000"] VARCHAR(7)[LOB]
+TRY_TO_BINARY(TO_VARIANT(b)) => ERR 1065 22023 SQL compilation error:\nFunction TRY_CAST cannot be used with arguments of types VARIANT and BINARY(67108864)
+TRY_TO_BINARY(v) => ERR 1065 22023 SQL compilation error:\nFunction TRY_CAST cannot be used with arguments of types VARIANT and BINARY(67108864)
+TRY_TO_BINARY(TO_VARIANT(b), 'hex') => ERR 1065 22023 SQL compilation error:\nFunction TRY_CAST cannot be used with arguments of types VARIANT and BINARY(67108864)
+TO_BINARY(TO_VARIANT(u), 'hex') => ERR 939 22023 SQL compilation error: error line 1 at position 135\ntoo many arguments for function [TO_BINARY(TO_VARIANT(K.U), 'hex')] expected 1, got 2
+HEX_DECODE_STRING(d) => ERR 100115 22000 The following string is not a legal hex-encoded value: '2024-05-17'
+HEX_ENCODE(ARRAY_CONSTRUCT(1)) => ERR 1044 42P13 SQL compilation error: error line 1 at position 135\nInvalid argument types for function 'HEX_ENCODE': (ARRAY)
+BASE64_ENCODE(v) => ["eyJhIjoxfQ==","-","YWI="] VARCHAR[LOB]
+snowmock: ["eyJhIjoxfQ==","-","YWI="] VARCHAR(89478488)

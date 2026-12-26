@@ -23,7 +23,7 @@ use std::sync::Arc;
 use arrow::array::{Array, ArrayRef, AsArray, BinaryBuilder, Decimal128Builder, StringBuilder};
 use arrow::datatypes::{DataType, Int64Type};
 use datafusion::common::{DFSchema, internal_err};
-use datafusion::error::Result;
+use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ExprSchemable, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
@@ -36,7 +36,7 @@ use sha2::{Sha224, Sha256, Sha384, Sha512};
 use snowmock_core::SfError;
 
 use crate::byte_funcs::{ARRAY_BYTES, too_much};
-use crate::int_args::constant_number;
+use crate::int_args::{MAX_STRING, constant_number};
 use crate::mixed_bytes::{invalid_arguments, type_names, written};
 use crate::sized::from_hex;
 use crate::variant::Kind;
@@ -194,17 +194,15 @@ impl ExprPlanner for Planner {
             }
             Does::Sha2(_) => {
                 if let Some(size) = expr.args.get(1) {
-                    let size = constant(size, &name, 2)?.unwrap_or_default();
-                    if ![224, 256, 384, 512].contains(&size) {
-                        return Err(sf(SfError::new(
-                            "100050",
-                            "22023",
-                            format!(
-                                "Invalid parameter value: {size}. Reason: invalid SHA2 digest size"
-                            ),
-                        )));
+                    let size = constant(size, &name, 2)?;
+                    // A NULL fails when it is run: a bind is one while a
+                    // statement is described.
+                    if let Some(size) = size
+                        && ![224, 256, 384, 512].contains(&size)
+                    {
+                        return Err(no_size(size));
                     }
-                    expr.args[1] = lit(size);
+                    expr.args[1] = lit(ScalarValue::Int64(size));
                 }
             }
             Does::Base64Encode => {
@@ -224,17 +222,29 @@ impl ExprPlanner for Planner {
                     expr.args[1] = lit(ScalarValue::Int64(length));
                 }
             }
-            Does::ToBinary(_) if Kind::of(&ty) == Some(Kind::Variant) && given == 1 => {
+            Does::ToBinary(true) if Kind::of(&ty).is_some() => {
+                let length = snowmock_sql::CAST_BINARY_LENGTH;
+                return Err(sf(SfError::new(
+                    "001065",
+                    "22023",
+                    format!(
+                        "SQL compilation error:\nFunction TRY_CAST cannot be used with arguments \
+                         of types VARIANT and BINARY({length})"
+                    ),
+                )));
+            }
+            Does::ToBinary(false) if Kind::of(&ty).is_some() && given == 1 => {
                 // As the cast, which knows the kinds of values.
                 let length = lit(i64::from(snowmock_sql::CAST_BINARY_LENGTH));
-                let tries = lit(does == Does::ToBinary(true));
                 let cast = Arc::new(crate::sized::binary_cast());
                 let value = expr.args.remove(0);
-                return Ok(PlannerResult::Planned(
-                    cast.call(vec![value, length, tries]),
-                ));
+                return Ok(PlannerResult::Planned(cast.call(vec![
+                    value,
+                    length,
+                    lit(false),
+                ])));
             }
-            Does::ToBinary(_) if ty.is_binary() && given > 1 => {
+            Does::ToBinary(_) if (ty.is_binary() || Kind::of(&ty).is_some()) && given > 1 => {
                 return Err(arity_error(&name, 1, given));
             }
             Does::ToBinary(_) if !ty.is_binary() && !is_text(&ty) => {
@@ -252,6 +262,25 @@ impl ExprPlanner for Planner {
         }
         Ok(PlannerResult::Original(expr))
     }
+}
+
+/// `SHA2` with a size it doesn't have.
+fn no_size(size: i64) -> DataFusionError {
+    sf(SfError::new(
+        "100050",
+        "22023",
+        format!("Invalid parameter value: {size}. Reason: invalid SHA2 digest size"),
+    ))
+}
+
+/// `text`, or what `function` makes of it, is longer than the longest string.
+pub(crate) fn too_long(text: &str, function: &str) -> DataFusionError {
+    let start: String = text.chars().take(200).collect();
+    sf(SfError::new(
+        "100078",
+        "22000",
+        format!("String '{start}...' is too long and would be truncated in '{function}'"),
+    ))
 }
 
 /// The number that the argument at `place` is, which has to be a constant.
@@ -370,7 +399,21 @@ impl Args {
 
     /// Whether one of the arguments of `row` is NULL.
     pub(crate) fn any_null(&self, row: usize) -> bool {
-        (0..self.arrays.len()).any(|i| self.at(i, row).is_some_and(|(a, at)| a.is_null(at)))
+        (0..self.arrays.len()).any(|i| self.is_null(i, row))
+    }
+
+    /// Whether there is an argument at `i` that is NULL.
+    fn is_null(&self, i: usize, row: usize) -> bool {
+        self.at(i, row).is_some_and(|(a, at)| a.is_null(at))
+    }
+
+    /// Fails when the text for `row` would have `length` characters and that is
+    /// more than a string can have.
+    fn check(&self, row: usize, length: usize, function: &str) -> Result<()> {
+        if length > MAX_STRING as usize {
+            return Err(too_long(self.text(0, row).unwrap_or_default(), function));
+        }
+        Ok(())
     }
 
     pub(crate) fn text(&self, i: usize, row: usize) -> Option<&str> {
@@ -476,6 +519,9 @@ enum Unread {
 
 impl Encoding {
     fn row(&self, args: &Args, row: usize) -> Result<Option<Value>> {
+        if matches!(self.does, Does::Sha2(_)) && args.is_null(1, row) {
+            return Err(no_size(0));
+        }
         if args.any_null(row) {
             return Ok(None);
         }
@@ -486,15 +532,11 @@ impl Encoding {
             Does::Md5(form) => return hashed(&Md5::digest(value), form).map(Some),
             Does::Sha1(form) => return hashed(&Sha1::digest(value), form).map(Some),
             Does::Sha2(form) => {
-                let hash = match args.number(1, row).unwrap_or(256) {
-                    224 => Sha224::digest(value).to_vec(),
-                    384 => Sha384::digest(value).to_vec(),
-                    512 => Sha512::digest(value).to_vec(),
-                    _ => Sha256::digest(value).to_vec(),
-                };
+                let hash = sha2(value, args.number(1, row).unwrap_or(256));
                 return hashed(&hash, form).map(Some);
             }
             Does::HexEncode => {
+                args.check(row, value.len() * 2, "HEX_ENCODE")?;
                 let text = match args.number(1, row).unwrap_or(1) {
                     0 => snowmock_core::civil::hex_text(value).to_lowercase(),
                     1 => snowmock_core::civil::hex_text(value),
@@ -509,6 +551,7 @@ impl Encoding {
                 return Ok(Some(Value::Text(text)));
             }
             Does::Base64Encode => {
+                args.check(row, value.len().div_ceil(3) * 4, "BASE64_ENCODE")?;
                 let line = usize::try_from(args.number(1, row).unwrap_or(0)).unwrap_or(0);
                 match Alphabet::new(args.text(2, row)) {
                     Ok(alphabet) => {
@@ -543,7 +586,17 @@ impl Encoding {
                     format!("Invalid UTF8 detected while decoding '{text}'"),
                 ),
             },
-            Ok(bytes) => return Ok(Some(Value::Bytes(bytes))),
+            Ok(bytes) if bytes.len() <= snowmock_sql::CAST_BINARY_LENGTH as usize => {
+                return Ok(Some(Value::Bytes(bytes)));
+            }
+            Ok(bytes) => SfError::new(
+                "100145",
+                "22000",
+                format!(
+                    "Binary value '{}' is too long and would be truncated",
+                    snowmock_core::civil::hex_text(&bytes)
+                ),
+            ),
             Err(Unread::Alphabet(characters)) => {
                 return Err(sf(SfError::new(
                     "100078",
@@ -563,6 +616,16 @@ impl Encoding {
             ),
         };
         if tries { Ok(None) } else { Err(sf(error)) }
+    }
+}
+
+/// The SHA-2 hash of `size` bits, which the planner has checked.
+fn sha2(value: &[u8], size: i64) -> Vec<u8> {
+    match size {
+        224 => Sha224::digest(value).to_vec(),
+        384 => Sha384::digest(value).to_vec(),
+        512 => Sha512::digest(value).to_vec(),
+        _ => Sha256::digest(value).to_vec(),
     }
 }
 

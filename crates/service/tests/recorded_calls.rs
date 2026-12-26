@@ -72,6 +72,11 @@ fn recorded_type(answer: &str) -> String {
 /// An error's text without the parts that aren't compared.
 fn compared(answer: &str) -> String {
     let mut text = answer.to_string();
+    if text.starts_with("ERR SNOWMOCK-") {
+        // The engine's own words, which an update of it can change.
+        let end = text.find(' ').map_or(0, |at| at + 1);
+        text.truncate(text[end..].find(' ').map_or(text.len(), |at| end + at));
+    }
     if let Some(at) = text.find("error line ") {
         let rest = &text[at..];
         let end = rest.find("\\n").unwrap_or(rest.len());
