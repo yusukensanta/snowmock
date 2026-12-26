@@ -89,15 +89,25 @@ fn differences(values: &[Expr], items: &[&[Expr]], schema: &DFSchema) -> Result<
     Ok(found)
 }
 
-/// A tuple `IN` list's values and tuples.
-fn tuple_list(expr: &Expr) -> Option<(&[Expr], Vec<&[Expr]>, bool)> {
+/// A tuple `IN` list: its values, its tuples and whether it is `NOT IN`.
+struct TupleList<'a> {
+    values: &'a [Expr],
+    items: Vec<&'a [Expr]>,
+    negated: bool,
+}
+
+fn tuple_list(expr: &Expr) -> Option<TupleList<'_>> {
     let Expr::InList(list) = expr else {
         return None;
     };
     let values = tuple(&list.expr)?;
     let items: Option<Vec<&[Expr]>> = list.list.iter().map(tuple).collect();
     let items = items?;
-    (items.iter().all(|item| item.len() == values.len())).then_some((values, items, list.negated))
+    (items.iter().all(|item| item.len() == values.len())).then_some(TupleList {
+        values,
+        items,
+        negated: list.negated,
+    })
 }
 
 /// Whether the list is one that [`written_out`] writes.
@@ -118,7 +128,11 @@ fn refuse(expr: &Expr, schema: &DFSchema, keeps: bool) -> Result<()> {
         refuse(&b.left, schema, keeps)?;
         return refuse(&b.right, schema, keeps);
     }
-    if let Some((values, items, negated)) = tuple_list(expr)
+    if let Some(TupleList {
+        values,
+        items,
+        negated,
+    }) = tuple_list(expr)
         && !writable(values, &items, schema)?
     {
         let found = differences(values, &items, schema)?;
@@ -155,7 +169,12 @@ fn balanced(mut terms: Vec<Expr>, join: fn(Expr, Expr) -> Expr) -> Option<Expr> 
 
 /// The comparisons that `expr` stands for, if it is such a list.
 fn written_out(expr: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
-    let Some((values, items, negated)) = tuple_list(expr) else {
+    let Some(TupleList {
+        values,
+        items,
+        negated,
+    }) = tuple_list(expr)
+    else {
         return Ok(None);
     };
     if !writable(values, &items, schema)? {
