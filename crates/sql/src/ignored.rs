@@ -15,8 +15,8 @@ use std::ops::ControlFlow;
 
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
-    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Join, LockType, Query, Select,
-    TableFactor, TableVersion, Visit, Visitor,
+    DuplicateTreatment, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Join, LockType,
+    ObjectNamePart, Query, Select, TableFactor, TableVersion, Visit, Visitor,
 };
 
 /// Fails if `tree`, a statement or a query, holds a clause at any depth that the engine
@@ -106,6 +106,23 @@ impl Visitor for Ignored {
             })
         {
             return refuse("COUNT(<name>.*)");
+        }
+        // The engine counted 1 for this. The name can be quoted.
+        if let Expr::Function(function) = expr
+            && let FunctionArguments::List(list) = &function.args
+            && let [ObjectNamePart::Identifier(name)] = function.name.0.as_slice()
+            && name.value.eq_ignore_ascii_case("count")
+            && list.duplicate_treatment == Some(DuplicateTreatment::Distinct)
+            && list
+                .args
+                .iter()
+                .any(|arg| matches!(arg, FunctionArg::Unnamed(FunctionArgExpr::Wildcard)))
+        {
+            return ControlFlow::Break(SfError::new(
+                "000002",
+                "0A000",
+                "Unsupported feature 'TOK_STAR'.",
+            ));
         }
         ControlFlow::Continue(())
     }

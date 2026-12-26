@@ -281,6 +281,7 @@ recorded! {
     binary_mixes
     binary_variant
     comments
+    count_distinct_star
     create_table_as_and_like
     ctes
     ctas_typed
