@@ -184,3 +184,25 @@ fn what_cannot_be_sorted_rightly_is_refused() {
     }
     assert!(run(&format!("({cast} order by 1 limit 1)")).contains("unscaled: 1,"));
 }
+
+#[test]
+fn a_cast_named_as_its_own_column_sorts_everywhere() {
+    // Recorded 2026-12-26: 9 comes first as a number, "10" as a text.
+    let (svc, token) = session();
+    svc.execute(
+        &token,
+        "create table t as select '10' as k union all select '9'",
+    )
+    .unwrap();
+    let item = "select k::int as k, count(*) as n from t group by";
+    for sql in [
+        format!("select * from ({item} 1 order by 1 limit 1)"),
+        format!("select * from ({item} k order by k limit 1)"),
+        format!("with c as ({item} 1 order by k limit 1) select * from c"),
+        format!("{item} 1 order by abs(k) limit 1"),
+    ] {
+        let out = svc.execute(&token, &sql).unwrap();
+        let first = format!("{:?}", out.rows[0][0]);
+        assert!(first.contains("unscaled: 9,"), "{sql}: {first}");
+    }
+}

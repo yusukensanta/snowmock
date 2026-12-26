@@ -555,22 +555,28 @@ fn mistaken(items: &[SelectItem], name: &str) -> bool {
         Expr::CompoundIdentifier(ids) => ids.last().is_some_and(|id| id.value == name),
         _ => false,
     };
-    let aliased = items.iter().any(|item| {
+    let aliased = |item: &SelectItem| {
         matches!(item, SelectItem::ExprWithAlias { expr, alias }
             if alias.value == name && !column(expr))
-    });
-    aliased
-        && items.iter().any(|item| {
-            let (SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr)) = item
-            else {
-                return false;
-            };
-            let mut within = expr;
-            while let Some(inner) = cast_of(within) {
-                within = inner;
-            }
-            !std::ptr::eq(within, expr) && column(within)
-        })
+    };
+    let casts = |item: &SelectItem| {
+        let (SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr)) = item else {
+            return false;
+        };
+        let mut within = expr;
+        while let Some(inner) = cast_of(within) {
+            within = inner;
+        }
+        !std::ptr::eq(within, expr) && column(within)
+    };
+    // Alone, `k::INT AS k` is the item that is meant.
+    items.iter().enumerate().any(|(at, item)| {
+        aliased(item)
+            && items
+                .iter()
+                .enumerate()
+                .any(|(other, item)| other != at && casts(item))
+    })
 }
 
 /// What `expr` casts, if the engine names it as what is in it: a cast, a unary
