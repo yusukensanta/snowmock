@@ -630,11 +630,18 @@ mod tests {
 
     #[test]
     fn a_definition_has_columns_a_comment_and_a_query() {
+        let view = view_definition("as select a, b+1 from t").unwrap();
+        assert_eq!(view.columns, [""; 0]);
+        assert_eq!(view.query.tables(), [ObjName(vec!["T".into()])]);
+        let view = view_definition(
+            "(x comment 'first', \"y\") comment = 'two' copy grants as select 1, 2",
+        )
+        .unwrap();
+        assert_eq!(view.columns, ["X", "y"]);
+        // As dbt writes it.
         let definition = "(\"A\" COMMENT $$it's$$, b COMMENT $$$$, c)\n as (select 1, 2, 3)";
-        assert_eq!(
-            view_definition(definition).unwrap().columns,
-            ["A", "B", "C"]
-        );
+        let view = view_definition(definition).unwrap();
+        assert_eq!(view.columns, ["A", "B", "C"]);
         assert_eq!(
             view_comments(definition).unwrap(),
             [Some("it's".to_string()), Some(String::new()), None]
