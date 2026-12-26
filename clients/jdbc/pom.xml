@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Only names the driver's version, for run.sh and for Renovate. Nothing is built with Maven. -->
+<!-- Only names the driver's version, for run.sh and for Renovate. Nothing is built with Maven.
+     With a new version, driver.sha256 changes too: `cd target && sha256sum snowflake-jdbc-<version>.jar`. -->
 <project xmlns="http://maven.apache.org/POM/4.0.0">
   <modelVersion>4.0.0</modelVersion>
   <groupId>snowmock</groupId>

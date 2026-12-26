@@ -19,6 +19,11 @@ if [ ! -f "$JAR" ]; then
     "https://repo1.maven.org/maven2/net/snowflake/snowflake-jdbc/$VERSION/snowflake-jdbc-$VERSION.jar"
   mv "$JAR.part" "$JAR"
 fi
+# Also when it comes from a cache. Only the pinned version has a checksum.
+if [ "$VERSION" = "$PINNED" ] && ! (cd target && sha256sum --check --strict ../driver.sha256); then
+  echo "$JAR is not the file that driver.sha256 names" >&2
+  exit 1
+fi
 
 PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
 WORK="$(mktemp -d)"
