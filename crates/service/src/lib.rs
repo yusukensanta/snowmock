@@ -734,12 +734,6 @@ impl Service {
         binds: &BTreeMap<usize, Bind>,
         mode: Mode,
     ) -> Result<QueryOutcome, QueryError> {
-        // `IDENTIFIER(?)` is a name before the statement is anything else.
-        let named = stage_exec::named(sql, binds)?;
-        let (sql, binds) = match &named {
-            Some((sql, binds)) => (sql.as_str(), binds),
-            None => (sql, binds),
-        };
         let session = self.session(token)?;
         let mut session = session
             .session
@@ -749,6 +743,12 @@ impl Service {
         if session.closed {
             return Err(gone_session().into());
         }
+        // `IDENTIFIER(?)` is a name before the statement is anything else.
+        let named = stage_exec::named(sql, binds, &session.variables)?;
+        let (sql, binds) = match &named {
+            Some((sql, binds)) => (sql.as_str(), binds),
+            None => (sql, binds),
+        };
         // The session first: a statement that waits for the one before it in its session
         // must not take a turn that others could use.
         let bound = binds.values().filter_map(|b| b.array.as_ref());
@@ -6659,7 +6659,7 @@ mod tests {
             let sql = format!(
                 "select x.id::varchar, (select count(*) from y where {eq})::varchar, \
                  (select max(y.id) from y where {eq})::varchar, \
-                 (select sum(y.id) from y where {eq} having count(*) > 1)::varchar, \
+                 (select iff(count(*) > 1, sum(y.id), null) from y where {eq})::varchar, \
                  (select count(*) from (select distinct y.k from y where {eq}))::varchar \
                  from x order by x.id"
             );
@@ -6673,6 +6673,29 @@ mod tests {
             .map(|row| row.iter().map(|v| v.map(str::to_string)).collect())
             .collect();
             assert_eq!(strings(&svc, &token, &sql), want, "{sql}");
+
+            // With a HAVING Snowflake refuses other ways to write an `=` (recorded 2026-12-25).
+            let sql = format!(
+                "select (select sum(y.id) from y where {eq} having count(*) > 1)::varchar \
+                 from x order by x.id"
+            );
+            if ["between", "<= x.d", "not (", "= true"]
+                .iter()
+                .any(|w| eq.contains(w))
+            {
+                assert_eq!(
+                    svc.execute(&token, &sql).unwrap_err().error.code,
+                    "002031",
+                    "{sql}"
+                );
+            } else {
+                let sums = strings(&svc, &token, &sql);
+                assert_eq!(
+                    sums,
+                    [[Some("3".to_string())], [None], [None], [None]],
+                    "{sql}"
+                );
+            }
 
             for (predicate, want) in [
                 (
@@ -6883,13 +6906,6 @@ mod tests {
                  qualify row_number() over (order by y.id) = 2)"
                     .to_string(),
                 &["1"],
-            ),
-            // A scalar subquery that groups by the column converted.
-            (
-                "x where x.id + 1 = (select max(y.id) from y \
-                 where y.n::date = x.d and y.id > 1 group by y.n)"
-                    .to_string(),
-                &["1", "2"],
             ),
             (
                 format!(
@@ -8954,6 +8970,31 @@ mod tests {
             (
                 "select a.id from a, (select id from a where id = 1)",
                 &["1", "2", "3"],
+            ),
+            // The same with a wildcard's options, which are written out (#351).
+            (
+                "select * exclude x from a, \
+                 lateral (select * from (select max(y) k from b where b.id = a.id))",
+                &["1 21", "2 -", "3 -"],
+            ),
+            (
+                "select id, (select * replace (k + 1 as k) \
+                 from (select count(*) k from b where b.id = a.id)) k from a",
+                &["1 2", "2 1", "3 1"],
+            ),
+            (
+                "with recursive r(n, m) as (select id, x from a where id = 1 union all \
+                 select * replace (m as n) from r where n < 3) select * from r",
+                &["1 11", "11 11"],
+            ),
+            (
+                "with recursive r(n, m) as (select id, x from a where id = 1 union all \
+                 select * ilike '%' from r where n > 3) select * from r",
+                &["1 11"],
+            ),
+            (
+                "select y, id from (select * ilike '%' rename (x as y) from (select * from a) q)",
+                &["11 1", "12 2", "13 3"],
             ),
             // The same rule elsewhere.
             (

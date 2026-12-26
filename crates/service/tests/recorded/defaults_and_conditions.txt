@@ -190,8 +190,6 @@ ERR 90150 22000 Single-row subquery returns more than one row.
 > SELECT (SELECT s FROM ~co b WHERE b.id = a.id) AS x FROM ~co a
 ERR 2031 42601 SQL compilation error:
 Unsupported subquery type cannot be evaluated at line 1, position 8
-snowmock: ERR 2031 42601 SQL compilation error:
-Unsupported subquery type cannot be evaluated at line 0, position 0
 
 > SELECT * FROM ~co ORDER BY id
 [{"ID":1,"S":"y"},{"ID":2,"S":"or"},{"ID":3,"S":"8"}]

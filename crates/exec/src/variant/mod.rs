@@ -32,6 +32,7 @@ mod lateral;
 mod object_agg;
 mod path;
 mod rewrite;
+mod typed;
 
 use std::sync::Arc;
 

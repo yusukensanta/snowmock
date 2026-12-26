@@ -454,7 +454,7 @@ fn too_many_keys() -> SfError {
 
 fn too_many_columns() -> SfError {
     SfError::not_supported(format!(
-        "a statement with a USING or NATURAL join whose wildcards and keys name more than \
+        "a statement with a USING or NATURAL join, or a wildcard with options, whose wildcards and keys name more than \
          {WRITTEN} columns"
     ))
 }

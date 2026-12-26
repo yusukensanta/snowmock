@@ -155,14 +155,10 @@ ok
 > UPDATE ~u10 SET v = (SELECT v FROM ~u10_src s WHERE s.id = u10.id) WHERE id = 1
 ERR 2031 42601 SQL compilation error:
 Unsupported subquery type cannot be evaluated at line 1, position 52
-snowmock: ERR 2031 42601 SQL compilation error:
-Unsupported subquery type cannot be evaluated at line 0, position 0
 
 > UPDATE ~u10 SET v = (SELECT v FROM ~u10_src s WHERE s.id = u10.id) WHERE id = 2
 ERR 2031 42601 SQL compilation error:
 Unsupported subquery type cannot be evaluated at line 1, position 52
-snowmock: ERR 2031 42601 SQL compilation error:
-Unsupported subquery type cannot be evaluated at line 0, position 0
 
 > UPDATE ~u10 SET v = (SELECT v FROM ~u10_src)
 ERR 90150 22000 Single-row subquery returns more than one row.
