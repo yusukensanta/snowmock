@@ -53,6 +53,7 @@ use crate::default_value::is_default;
 use crate::dml_errors::{self, Tokens};
 use crate::names::{ObjName, canon, obj_name};
 use crate::placeholder::Positions;
+use crate::staged_source::{as_subquery, is_location, name_locations};
 use crate::{Compiled, SqlQuery, dml, limits};
 
 /// The name a statement's source query gives the table it changes, with the
@@ -1038,6 +1039,7 @@ impl Parts {
         let kind = self.statement;
         let statement = kind.name();
         let (name, target) = dml::target(&self.table, statement)?;
+        name_locations(&mut self.sources);
         let mut names = vec![target.clone()];
         source_names(&self.sources, &mut names);
         // They are written into the template's text.
@@ -1072,6 +1074,20 @@ impl Parts {
         let mut condition_sequences = Vec::new();
         for condition in clauses.iter().filter_map(|c| c.condition.as_ref()) {
             condition_sequences.extend(crate::sequence::candidates(condition));
+        }
+        if kind == MergeStatement::Merge && is_location(self.source()?) {
+            if clauses.iter().any(|c| c.by_name) {
+                return Err(SfError::not_supported(
+                    "MERGE ... ALL BY NAME with a staged location as its source",
+                ));
+            }
+            let alias = source_qualifier(self.source()?)?;
+            let read = clauses.iter().flat_map(|c| c.condition.iter().chain(&c.values));
+            let subquery = as_subquery(self.source()?, &alias, self.on.iter().chain(read))?;
+            self.sources = vec![TableWithJoins {
+                relation: subquery,
+                joins: Vec::new(),
+            }];
         }
         let mut by_name = None;
         let query = if self.statement != MergeStatement::Merge {
@@ -1146,17 +1162,19 @@ pub(crate) fn merge(mut statement: Statement, sql: &str) -> SfResult<Compiled> {
             "MERGE with anything but INTO, USING, ON and WHEN clauses",
         ));
     }
-    source_qualifier(&source)?;
+    let mut sources = vec![TableWithJoins {
+        relation: source,
+        joins: Vec::new(),
+    }];
+    name_locations(&mut sources);
+    source_qualifier(&sources[0].relation)?;
     let parts = Parts {
         statement: MergeStatement::Merge,
         table: TableWithJoins {
             relation: table,
             joins: Vec::new(),
         },
-        sources: vec![TableWithJoins {
-            relation: source,
-            joins: Vec::new(),
-        }],
+        sources,
         on: Some(*on),
     };
     let clauses = clauses(parsed, &parts.target()?, sql)?;

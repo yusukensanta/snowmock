@@ -42,7 +42,7 @@ pub const METADATA: [&str; 5] = [
 ];
 
 /// The name that a staged location without an alias has.
-const DEFAULT_ALIAS: &str = "STAGE";
+pub(crate) const DEFAULT_ALIAS: &str = "STAGE";
 
 /// The number of the first subquery that gets a hidden name here: beyond the
 /// number of queries that a statement can have, which `unnamed.rs` counts.
@@ -177,7 +177,7 @@ pub(crate) fn reads(query: &Query) -> bool {
 }
 
 /// The `n` of a name `$n`.
-fn number(name: &str) -> Option<usize> {
+pub(crate) fn number(name: &str) -> Option<usize> {
     let digits = name.strip_prefix('$')?;
     let all = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
     all.then(|| digits.parse().unwrap_or(usize::MAX))
