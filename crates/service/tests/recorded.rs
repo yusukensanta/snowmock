@@ -312,6 +312,7 @@ recorded! {
     recursive_names
     numbers
     object_construct_star
+    positional_columns
     qualified_in_subquery
     select_aliases
     select_star
