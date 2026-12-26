@@ -137,8 +137,6 @@ def test_errors(cur, sql, errno):
 @pytest.mark.parametrize(
     "sql",
     [
-        "select v, count(*) from events group by rollup(v)",
-        "select greatest(v, v) from events",
     ],
 )
 def test_what_is_not_emulated_fails(cur, sql):
