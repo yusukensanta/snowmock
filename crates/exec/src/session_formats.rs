@@ -25,6 +25,7 @@ use arrow::datatypes::{DataType, Field};
 use datafusion::error::Result;
 
 use crate::format_funcs::{self, Target};
+use crate::variant::typed::Typed;
 use crate::{StatementTime, ltz, timestamp_tz};
 
 /// What the text of a date, time or timestamp begins with that snowmock wrote
@@ -41,6 +42,7 @@ pub struct SessionFormats {
     time_output: Option<String>,
     ntz_output: Option<String>,
     ltz_output: Option<String>,
+    tz_output: Option<String>,
 }
 
 impl SessionFormats {
@@ -61,6 +63,10 @@ impl SessionFormats {
             ntz_output: timestamp("TIMESTAMP_NTZ_OUTPUT_FORMAT", "YYYY-MM-DD HH24:MI:SS.FF3"),
             ltz_output: timestamp(
                 "TIMESTAMP_LTZ_OUTPUT_FORMAT",
+                "YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM",
+            ),
+            tz_output: timestamp(
+                "TIMESTAMP_TZ_OUTPUT_FORMAT",
                 "YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM",
             ),
         }
@@ -103,6 +109,24 @@ impl SessionFormats {
         }
         .as_deref()
     }
+
+    /// The same for a value in a `VARIANT`.
+    pub(crate) fn output_typed(&self, value: &Typed) -> Option<&str> {
+        match value {
+            Typed::Date(_) => &self.date_output,
+            Typed::Time(_) => &self.time_output,
+            Typed::Ntz(_) => &self.ntz_output,
+            Typed::Ltz(..) => &self.ltz_output,
+            Typed::Tz(..) => &self.tz_output,
+            Typed::Binary(_) => return None,
+        }
+        .as_deref()
+    }
+
+    /// Whether some value is written in a format of the session.
+    pub(crate) fn writes(&self) -> bool {
+        *self != self.input_only()
+    }
 }
 
 /// How a statement converts the values that it stores.
@@ -123,6 +147,11 @@ impl<'a> Storing<'a> {
     /// The session's zone.
     pub(crate) fn zone(&self) -> Tz {
         self.tz
+    }
+
+    /// The session's formats.
+    pub(crate) fn formats(&self) -> &SessionFormats {
+        self.formats
     }
 
     /// As [`SessionFormats::input`].

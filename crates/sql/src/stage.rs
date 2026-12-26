@@ -32,7 +32,7 @@ use crate::{Compiled, limits};
 pub(crate) mod source;
 mod unload;
 
-pub use source::{StagedSource, is_staged};
+pub use source::{StagedSource, is_staged, resolve_staged_arguments};
 pub use unload::Unload;
 
 /// Which stage a location names.
@@ -99,6 +99,15 @@ pub struct CopyField {
 /// `KEY = value` options in the order written, keys upper-case.
 pub type Options = Vec<(String, OptionValue)>;
 
+/// Where a `PUT` puts files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PutLocation {
+    /// A location in the statement.
+    Written(StageLocation),
+    /// `?`: the bind at this position holds the text of one.
+    Bind(usize),
+}
+
 /// `PUT file://<path> <location> [options]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Put {
@@ -106,7 +115,7 @@ pub struct Put {
     /// driver reads it.
     pub source: String,
     /// Where the files go.
-    pub location: StageLocation,
+    pub location: PutLocation,
     /// `PARALLEL`, `AUTO_COMPRESS`, `SOURCE_COMPRESSION`, `OVERWRITE`.
     pub options: Options,
 }
@@ -142,13 +151,16 @@ pub struct Remove {
 }
 
 /// `SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => ..., FILE_FORMAT => ...))`:
-/// the columns of staged files. Only this form of the statement is known.
+/// the columns of staged files. Only this form of the statement is known, and
+/// the same with `COLUMN_NAME, TYPE` for the `*`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InferSchema {
     /// `LOCATION`: a string that holds a stage location, or a bind.
     pub location: OptionValue,
     /// `FILE_FORMAT`: a string that holds a file format's name, or a bind.
     pub format: OptionValue,
+    /// `COLUMN_NAME, TYPE` in place of `*`: only the first two columns.
+    pub names_and_types: bool,
 }
 
 /// `COPY INTO <table> [(columns)] FROM <location> [options]`
@@ -734,7 +746,13 @@ fn file_url(s: &mut Scanner<'_>, statement: &str) -> SfResult<String> {
 
 fn put(s: &mut Scanner<'_>) -> SfResult<Compiled> {
     let source = file_url(s, "PUT")?;
-    let location = s.location()?;
+    let at = (s.pos, s.binds);
+    let location = if let Some(Tok::Placeholder(position)) = s.next()? {
+        PutLocation::Bind(position)
+    } else {
+        (s.pos, s.binds) = at;
+        PutLocation::Written(s.location()?)
+    };
     let options = s.options()?;
     s.end()?;
     Ok(Compiled::Put(Put {
@@ -1052,8 +1070,8 @@ fn copy_into(s: &mut Scanner<'_>) -> SfResult<Compiled> {
     }))
 }
 
-/// `* FROM TABLE(INFER_SCHEMA(LOCATION => v, FILE_FORMAT => v))` after
-/// `SELECT`, or `None` when the statement is anything else.
+/// `* FROM TABLE(INFER_SCHEMA(LOCATION => v, FILE_FORMAT => v))`, or
+/// `COLUMN_NAME, TYPE FROM` the same, after `SELECT`, or `None` when the statement is anything else.
 fn infer_schema(s: &mut Scanner<'_>) -> Option<Compiled> {
     let word = |s: &mut Scanner<'_>, word: &str| s.eat_word(word).then_some(());
     let tok = |s: &mut Scanner<'_>, tok: Tok| (s.next().ok()? == Some(tok)).then_some(());
@@ -1067,7 +1085,13 @@ fn infer_schema(s: &mut Scanner<'_>) -> Option<Compiled> {
             _ => None,
         }
     };
-    tok(s, Tok::Other('*'))?;
+    let names_and_types = s.eat_word("COLUMN_NAME");
+    if names_and_types {
+        tok(s, Tok::Comma)?;
+        word(s, "TYPE")?;
+    } else {
+        tok(s, Tok::Other('*'))?;
+    }
     word(s, "FROM")?;
     word(s, "TABLE")?;
     tok(s, Tok::LParen)?;
@@ -1078,8 +1102,11 @@ fn infer_schema(s: &mut Scanner<'_>) -> Option<Compiled> {
     let format = argument(s, "FILE_FORMAT")?;
     tok(s, Tok::RParen)?;
     tok(s, Tok::RParen)?;
-    s.done()
-        .then_some(Compiled::InferSchema(InferSchema { location, format }))
+    s.done().then_some(Compiled::InferSchema(InferSchema {
+        location,
+        format,
+        names_and_types,
+    }))
 }
 
 /// Compiles a statement about staged files, or returns `None` when `sql` is
@@ -1147,7 +1174,7 @@ mod tests {
             compiled("PUT file:///tmp/data/a*.csv @my_stage"),
             Compiled::Put(Put {
                 source: "file:///tmp/data/a*.csv".into(),
-                location: named(&["MY_STAGE"], ""),
+                location: PutLocation::Written(named(&["MY_STAGE"], "")),
                 options: Vec::new(),
             })
         );
@@ -1158,13 +1185,21 @@ mod tests {
             ),
             Compiled::Put(Put {
                 source: "file://C:\\temp\\my data.csv".into(),
-                location: named(&["DB", "s", "STG"], "in box/"),
+                location: PutLocation::Written(named(&["DB", "s", "STG"], "in box/")),
                 options: vec![
                     ("AUTO_COMPRESS".into(), word("false")),
                     ("OVERWRITE".into(), word("TRUE")),
                     ("PARALLEL".into(), word("8")),
                     ("SOURCE_COMPRESSION".into(), word("gzip")),
                 ],
+            })
+        );
+        assert_eq!(
+            compiled("PUT 'file:///tmp/a.csv' ? parallel=4"),
+            Compiled::Put(Put {
+                source: "file:///tmp/a.csv".into(),
+                location: PutLocation::Bind(1),
+                options: vec![("PARALLEL".into(), word("4"))],
             })
         );
         assert_eq!(error("PUT /tmp/a.csv @s").code, "001003");
@@ -1478,12 +1513,24 @@ mod tests {
     }
 
     #[test]
-    fn infer_schema_in_its_one_form() {
+    fn infer_schema_in_its_two_forms() {
         assert_eq!(
             compiled("SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => ?, FILE_FORMAT => ?))"),
             Compiled::InferSchema(InferSchema {
                 location: OptionValue::Bind(1),
                 format: OptionValue::Bind(2),
+                names_and_types: false,
+            })
+        );
+        // What `write_pandas` of the Python connector 4.x sends.
+        assert_eq!(
+            compiled(
+                "SELECT COLUMN_NAME, TYPE FROM table(infer_schema(location=>?, file_format=>?))"
+            ),
+            Compiled::InferSchema(InferSchema {
+                location: OptionValue::Bind(1),
+                format: OptionValue::Bind(2),
+                names_and_types: true,
             })
         );
         assert_eq!(
@@ -1493,6 +1540,7 @@ mod tests {
             Compiled::InferSchema(InferSchema {
                 location: text("@s/dir"),
                 format: text("ff"),
+                names_and_types: false,
             })
         );
         // Any other statement goes to the query parser.

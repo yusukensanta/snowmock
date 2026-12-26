@@ -13,8 +13,11 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, BooleanArray, Decimal128Array, Float64Array, StringArray};
-use arrow::datatypes::{DataType, Field, FieldRef};
+use arrow::array::{
+    ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float64Array, StringArray,
+    Time64NanosecondArray, TimestampNanosecondArray,
+};
+use arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
@@ -23,10 +26,11 @@ use datafusion::logical_expr::{
 use snowmock_core::{SfError, SfResult, SfType};
 
 use super::compare::key;
-use super::functions::{convertible, values};
+use super::functions::{convertible, is_binary, json_type, values};
 use super::json::{self, Duplicates, Json, Number};
+use super::typed::Typed;
 use super::{Kind, failed_cast};
-use crate::{literal, sf_type_of};
+use crate::{literal, sf_type_of, timestamp_tz};
 
 /// What a function gives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +43,8 @@ enum Gives {
     Float,
     /// `NUMBER(38,0)`.
     Number,
+    /// The type that `TYPEOF` calls this.
+    Own(&'static str),
 }
 
 /// What a parameter takes.
@@ -49,7 +55,7 @@ enum Takes {
     OnlyArray,
     Object,
     Variant,
-    /// A `VARIANT`, or a number or boolean, but not a string.
+    /// A `VARIANT`, or a number or boolean, but not a string or a date.
     Element,
     Any,
     Text,
@@ -58,7 +64,7 @@ enum Takes {
 }
 
 use Gives::{
-    Boolean as GivesBoolean, Float, Number as GivesNumber, Place, Semi, Text as GivesText,
+    Boolean as GivesBoolean, Float, Number as GivesNumber, Own, Place, Semi, Text as GivesText,
 };
 use Takes::{Any, Array, Boolean, Element, Object, OnlyArray, Text, Variant};
 
@@ -138,9 +144,24 @@ const FUNCTIONS: &[Spec] = &[
     spec("as_varchar", 1, &[Variant], GivesText),
     spec("as_char", 1, &[Variant], GivesText),
     spec("as_integer", 1, &[Variant], GivesNumber),
+    spec("as_date", 1, &[Variant], Own("DATE")),
+    spec("as_time", 1, &[Variant], Own("TIME")),
+    spec("as_timestamp_ntz", 1, &[Variant], Own("TIMESTAMP_NTZ")),
+    spec("as_timestamp_ltz", 1, &[Variant], Own("TIMESTAMP_LTZ")),
+    spec("as_timestamp_tz", 1, &[Variant], Own("TIMESTAMP_TZ")),
+    spec("as_binary", 1, &[Variant], Own("BINARY")),
     spec("as_double", 1, &[Variant], Float),
     spec("as_real", 1, &[Variant], Float),
 ];
+
+/// The places of the arguments of `name` that it reads as text.
+pub(super) fn text_places(name: &str) -> impl Iterator<Item = usize> {
+    let spec = FUNCTIONS.iter().find(|f| f.name == name);
+    let takes = spec.map_or(&[][..], |f| f.takes).iter().enumerate();
+    takes
+        .filter(|(_, takes)| matches!(takes, Text))
+        .map(|(place, _)| place)
+}
 
 /// Whether `name` is one of the functions.
 pub(super) fn is_ours(name: &str) -> bool {
@@ -230,9 +251,9 @@ impl Takes {
             Self::Array | Self::OnlyArray => variant || kind == Some(Kind::Array),
             Self::Object => variant || kind == Some(Kind::Object),
             Self::Variant => variant || kind.is_some(),
-            Self::Element => convertible(t) && !text,
+            Self::Element => json_type(t) && !text,
             Self::Any => convertible(t),
-            Self::Text => variant || (convertible(t) && kind.is_none()),
+            Self::Text => variant || (convertible(t) && !is_binary(t) && kind.is_none()),
             Self::Number => variant || t.is_numeric(),
             Self::Boolean => variant || *t == DataType::Boolean,
         }
@@ -771,10 +792,50 @@ fn answer(name: &str, args: Vec<Option<Json>>) -> SfResult<Option<Json>> {
             "as_array" => matches!(value, Json::Array(_)),
             "as_object" => matches!(value, Json::Object(_)),
             "as_boolean" => matches!(value, Json::Bool(_)),
+            "as_date" | "as_time" | "as_timestamp_ntz" | "as_timestamp_ltz" | "as_timestamp_tz"
+            | "as_binary" => matches!(value, Json::Typed(_)),
             "as_varchar" | "as_char" => matches!(value, Json::String(_)),
             _ => matches!(value, Json::Number(_)),
         })),
     }
+}
+
+/// The values of the type `name` among `rows`, as a column of that type. The
+/// others are NULL.
+fn own(name: &str, rows: Vec<Option<Json>>) -> SfResult<ArrayRef> {
+    let rows = rows.into_iter().map(|row| match row {
+        Some(Json::Typed(v)) if v.name() == name => Some(v),
+        _ => None,
+    });
+    let nanos = |v: Option<Typed>| match v {
+        Some(Typed::Time(at) | Typed::Ntz(at) | Typed::Ltz(at, _)) => Some(at),
+        _ => None,
+    };
+    Ok(match name {
+        "DATE" => Arc::new(Date32Array::from_iter(rows.map(|v| match v {
+            Some(Typed::Date(days)) => Some(days),
+            _ => None,
+        }))),
+        "TIME" => Arc::new(Time64NanosecondArray::from_iter(rows.map(nanos))),
+        "TIMESTAMP_NTZ" => Arc::new(TimestampNanosecondArray::from_iter(rows.map(nanos))),
+        "TIMESTAMP_LTZ" => {
+            Arc::new(TimestampNanosecondArray::from_iter(rows.map(nanos)).with_timezone("UTC"))
+        }
+        "TIMESTAMP_TZ" => {
+            let (instants, offsets) = rows
+                .map(|v| match v {
+                    Some(Typed::Tz(at, offset)) => (Some(at), Some(offset)),
+                    _ => (None, None),
+                })
+                .unzip();
+            timestamp_tz::column(instants, offsets)
+                .map_err(|e| SfError::internal(format!("AS_TIMESTAMP_TZ: {e}")))?
+        }
+        _ => Arc::new(BinaryArray::from_iter(rows.map(|v| match v {
+            Some(Typed::Binary(bytes)) => Some(bytes),
+            _ => None,
+        }))),
+    })
 }
 
 impl Gives {
@@ -786,6 +847,14 @@ impl Gives {
             GivesBoolean => DataType::Boolean,
             GivesText => DataType::Utf8,
             Float => DataType::Float64,
+            Own(name) => match name {
+                "DATE" => DataType::Date32,
+                "TIME" => DataType::Time64(TimeUnit::Nanosecond),
+                "TIMESTAMP_NTZ" => DataType::Timestamp(TimeUnit::Nanosecond, None),
+                "TIMESTAMP_LTZ" => DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+                "TIMESTAMP_TZ" => timestamp_tz::struct_type(),
+                _ => DataType::Binary,
+            },
         }
     }
 
@@ -820,6 +889,7 @@ impl Gives {
                 },
             ))),
             GivesText => Arc::new(StringArray::from_iter(rows.into_iter().map(text))),
+            Own(name) => own(name, rows)?,
             Float => Arc::new(Float64Array::from_iter(rows.into_iter().map(
                 |row| match row {
                     Some(Json::Number(n)) => Some(n.double()),

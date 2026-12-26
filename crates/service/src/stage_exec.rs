@@ -8,6 +8,7 @@
 //! driver where to upload to or download from, and the transfer goes over
 //! HTTP through [`Service::stage_put`] and [`Service::stage_read`].
 
+mod format_name;
 mod header;
 mod on_error;
 mod parquet;
@@ -23,11 +24,14 @@ use snowmock_catalog::{CatalogObject, LoadedFile, Table};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value, civil};
 use snowmock_exec::load::{self, Compression, CsvFormat, JsonFormat};
 use snowmock_exec::{ColumnSpec, HeldColumn, HeldTable, SessionFormats};
+use snowmock_sql::stage::resolve_staged_arguments;
 use snowmock_sql::stage::{
-    CopyField, CopyInto, CopyItem, Get, InferSchema, List, OptionValue, Options, Put, Remove,
-    StageLocation, StageRef, format_options, list_items, object_name,
+    CopyField, CopyInto, CopyItem, Get, InferSchema, List, OptionValue, Options, Put, PutLocation,
+    Remove, StageLocation, StageRef, format_options, list_items, object_name,
 };
-use snowmock_sql::{Compiled, ObjName, ObjectAlter, TableChange};
+use snowmock_sql::{
+    Compiled, Given, Named, ObjName, ObjectAlter, TableChange, resolve_identifiers,
+};
 use snowmock_storage::stage::{StageStore, StagedFile};
 use snowmock_storage::stage::{parquet_schema, read_parquet};
 
@@ -37,6 +41,7 @@ use self::parquet::{ParquetOptions, not_parquet};
 pub(crate) use self::query::Staging;
 use crate::catalog_exec::{CatalogExec, Output};
 use crate::txn::Transaction;
+use crate::variables::Variables;
 use crate::{Bind, Column, Mode, Service};
 
 /// What a `PUT` answers: where the driver uploads the files, and how.
@@ -1621,8 +1626,18 @@ impl CatalogExec<'_> {
     }
 
     fn put(&self, put: &Put, user: &str) -> SfResult<Upload> {
-        let stage = self.stage(&put.location, user, "PUT")?;
-        let path = clean_path(&put.location.path)?;
+        let location = match &put.location {
+            PutLocation::Written(location) => location.clone(),
+            PutLocation::Bind(position) => {
+                let bind = ("LOCATION".to_string(), OptionValue::Bind(*position));
+                match bound(vec![bind], self.binds)?.pop() {
+                    Some((_, OptionValue::Text(text))) => snowmock_sql::stage::location(&text)?,
+                    _ => return Err(SfError::internal("the bind of a PUT")),
+                }
+            }
+        };
+        let stage = self.stage(&location, user, "PUT")?;
+        let path = clean_path(&location.path)?;
         let mut upload = Upload {
             source: put
                 .source
@@ -1888,11 +1903,6 @@ impl CatalogExec<'_> {
         let Some((_, name)) = options.iter().find(|(k, _)| k == "FORMAT_NAME") else {
             return Ok(options);
         };
-        if options.len() > 1 {
-            return Err(SfError::not_supported(
-                "FORMAT_NAME together with other file format options",
-            ));
-        }
         let (OptionValue::Word(name) | OptionValue::Text(name)) = name else {
             return Err(invalid("FORMAT_NAME", "a list"));
         };
@@ -1903,13 +1913,14 @@ impl CatalogExec<'_> {
             .object(&key)?
             .ok_or_else(|| not_found("File format", &key.qualified()))?;
         // A stored value has lost its quotes; `csv_format` reads both kinds alike.
-        Ok(object
+        let named = object
             .properties
             .into_iter()
             // `TEMPORARY` and the like are kept as a property of the object.
             .filter(|(k, _)| k != "MODIFIERS")
             .map(|(k, v)| (k, OptionValue::Word(v)))
-            .collect())
+            .collect();
+        format_name::with_written(named, &options)
     }
 
     /// The files a `COPY` is to load: those its location, `FILES` or `PATTERN`
@@ -2356,27 +2367,64 @@ impl CatalogExec<'_> {
 }
 
 /// The statement with its `IDENTIFIER(...)` calls replaced by the names, and
-/// the binds that are left, numbered anew; `None` when it has no such call.
+/// the binds and session variables in the arguments of staged locations by
+/// their values, and the binds that are left, numbered anew; `None` when it has
+/// neither.
 pub(crate) fn named(
     sql: &str,
     binds: &BTreeMap<usize, Bind>,
+    variables: &Variables,
 ) -> SfResult<Option<(String, BTreeMap<usize, Bind>)>> {
     // Cheap for the statements that have none, which are nearly all.
-    if !sql
-        .as_bytes()
-        .windows(10)
-        .any(|w| w.eq_ignore_ascii_case(b"IDENTIFIER"))
-    {
-        return Ok(None);
+    let has = |word: &[u8]| {
+        let mut windows = sql.as_bytes().windows(word.len());
+        windows.any(|w| w.eq_ignore_ascii_case(word))
+    };
+    let mut named = None;
+    if has(b"IDENTIFIER") {
+        named = replaced(sql, binds, variables, &resolve_identifiers)?;
     }
-    let text = |position: usize| match binds.get(&position) {
-        Some(bind) if bind.array.is_none() && bind.bind_type == "TEXT" => Ok(bind.value.clone()),
+    if has(b"@") && has(b"=>") {
+        let (sql, binds) = match &named {
+            Some((sql, binds)) => (sql.as_str(), binds),
+            None => (sql, binds),
+        };
+        let next = replaced(sql, binds, variables, &resolve_staged_arguments)?;
+        named = next.or(named);
+    }
+    Ok(named)
+}
+
+/// What `resolve` makes of the statement, and the binds that it leaves.
+fn replaced(
+    sql: &str,
+    binds: &BTreeMap<usize, Bind>,
+    variables: &Variables,
+    resolve: &dyn Fn(&str, Given<'_>) -> SfResult<Option<Named>>,
+) -> SfResult<Option<(String, BTreeMap<usize, Bind>)>> {
+    let bind = |position: usize| match binds.get(&position) {
+        Some(Bind {
+            value: Some(text),
+            array: None,
+            bind_type,
+            ..
+        }) if bind_type == "TEXT" => Ok(Some(text.clone())),
         Some(_) => Err(SfError::not_supported(
             "IDENTIFIER(?) with a bind that is not one string",
         )),
         None => Ok(None),
     };
-    let Some(named) = snowmock_sql::resolve_identifiers(sql, &text)? else {
+    let variable = |name: &str| {
+        variables.get(name).map(|v| match &v.value {
+            Value::Text(text) => Some(text.clone()),
+            _ => None,
+        })
+    };
+    let given = Given {
+        bind: &bind,
+        variable: &variable,
+    };
+    let Some(named) = resolve(sql, given)? else {
         return Ok(None);
     };
     let left = binds
@@ -2501,6 +2549,7 @@ pub(crate) fn run(
             ..exec.list(&list, user, stages)?
         },
         (Compiled::InferSchema(infer), mode) => {
+            let names_and_types = infer.names_and_types;
             let both = vec![
                 ("LOCATION".to_string(), infer.location),
                 ("FILE_FORMAT".to_string(), infer.format),
@@ -2509,8 +2558,16 @@ pub(crate) fn run(
             let (Some(location), Some(format)) = (both.next(), both.next()) else {
                 return Err(SfError::internal("INFER_SCHEMA arguments"));
             };
-            let infer = InferSchema { location, format };
-            let out = exec.infer_schema(&infer, user, stages)?;
+            let infer = InferSchema {
+                location,
+                format,
+                names_and_types,
+            };
+            let mut out = exec.infer_schema(&infer, user, stages)?;
+            if names_and_types {
+                out.columns.truncate(2);
+                out.rows.iter_mut().for_each(|row| row.truncate(2));
+            }
             match mode {
                 Mode::Execute => out,
                 Mode::Describe => Output {
@@ -2700,6 +2757,23 @@ mod tests {
                 })
                 .collect()
         }
+    }
+
+    #[test]
+    fn put_takes_its_location_from_a_bind() {
+        // What the Python connector 4.x sends for `write_pandas`.
+        let f = Fixture::new();
+        let sql = "PUT 'file:///tmp/file0.txt' ? parallel=4";
+        let out = f.run_bound(sql, &["@\"S\"/in"]).unwrap();
+        let written = f.upload("PUT 'file:///tmp/file0.txt' @s/in parallel=4");
+        assert_eq!(out.transfer, Some(Transfer::Upload(written)));
+        // Without the `@` it is read as the URL of an external location, as
+        // a string in the statement is.
+        let no_stage = f.run_bound(sql, &["s"]).unwrap_err();
+        assert_eq!(no_stage, f.error("PUT 'file:///tmp/file0.txt' 's'"));
+        assert_eq!(no_stage.code, "SNOWMOCK-0001");
+        assert_eq!(f.run_bound(sql, &["@nope"]).unwrap_err().code, "002003");
+        assert_eq!(f.run_bound(sql, &[]).unwrap_err().code, "002049");
     }
 
     #[test]
@@ -3652,7 +3726,6 @@ mod tests {
             "FILE_FORMAT = (ESCAPE = '\\\\')",
             "FILE_FORMAT = (DATE_FORMAT = 'DD/MM/YYYY')",
             "FILE_FORMAT = (ENCODING = 'SJIS')",
-            "FILE_FORMAT = (FORMAT_NAME = ff SKIP_HEADER = 1)",
         ] {
             assert_eq!(
                 f.error(&format!("COPY INTO t FROM @s {options}")).code,
@@ -3923,6 +3996,9 @@ mod tests {
                 "ORDER_ID"
             ]
         );
+        let two = infer("@db.public.s/in/", "db.public.pq").replace('*', "COLUMN_NAME, TYPE");
+        assert_eq!(f.run(&two).columns, out.columns[..2]);
+        assert!(f.run(&two).rows.iter().all(|row| row.len() == 2));
         let files = "in/p.parquet, in/q.parquet";
         assert_eq!(
             f.texts(&infer("@db.public.s/in/", "db.public.pq")),
@@ -4392,6 +4468,21 @@ mod tests {
             f.run(&format!("COPY INTO x FROM {source}"));
             f.run(&format!("COPY INTO x FROM {source} ON_ERROR = CONTINUE"));
         }
+        let staged = "from @s/d.parquet (file_format => pq) where $1:D is not null";
+        f.run("create file format pq type = parquet use_logical_type = true");
+        assert_eq!(
+            f.texts(&format!(
+                "select typeof($1:D), ($1:D)::date::varchar, ($1:T)::time::varchar, \
+                 ($1:N)::timestamp_ntz::varchar, ($1:S)::date::varchar {staged}"
+            )),
+            [[
+                "DATE",
+                "2026-04-03",
+                "06:07:08",
+                "2026-04-03 06:07:08.000",
+                "2026-03-04"
+            ]]
+        );
         // The text of an error is the value's own.
         f.run("create table z (d date)");
         for end in ["", "ON_ERROR = SKIP_FILE"] {
@@ -4423,6 +4514,12 @@ mod tests {
         for source in &sources {
             f.run(&format!("COPY INTO y FROM {source}"));
         }
+        assert_eq!(
+            f.texts(&format!(
+                "select ($1:D)::varchar, ($1:N)::varchar, ($1:T)::varchar {staged}"
+            )),
+            [["03/04/26", "26", "06-07"]]
+        );
         let rows = f.texts("select * from y where d is not null");
         assert_eq!(rows.len(), 2);
         for row in rows {

@@ -296,7 +296,7 @@ impl Rule {
     /// of the set operation. It comes after [`exact_cells`],
     /// which marks the cells that no format is for.
     pub(crate) fn write_texts(&self, plan: LogicalPlan) -> Result<LogicalPlan> {
-        if self.formats == self.formats.input_only() {
+        if !self.formats.writes() {
             return Ok(plan);
         }
         // `GROUPING` finds its keys by their expressions.
@@ -331,6 +331,11 @@ impl Rule {
                     let mut call = f.clone();
                     let input = |target| self.formats.input(target).map(str::to_string);
                     if variant::set_format(&mut call, input) {
+                        return Ok(Transformed::yes(Expr::ScalarFunction(call)));
+                    }
+                    if self.formats.writes()
+                        && variant::print_arguments(&mut call, schema, &self.formats)?
+                    {
                         return Ok(Transformed::yes(Expr::ScalarFunction(call)));
                     }
                     // These go on with a value that is converted already.

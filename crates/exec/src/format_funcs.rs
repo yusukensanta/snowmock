@@ -33,13 +33,14 @@ use datafusion::logical_expr::{
     ColumnarValue, Expr, ExprSchemable, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs,
     ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility, lit,
 };
-use snowmock_core::{SfError, SfType};
+use snowmock_core::{SfError, SfResult, SfType};
 
 use crate::cast::not_recognized;
 use crate::date_trunc::local;
 use crate::formats::{Format, Written};
 use crate::now;
 use crate::session_formats::{OWN_TEXT, SessionFormats};
+use crate::variant::typed::Typed;
 use crate::week::{arity_error, sf};
 use crate::widths::{self, Width};
 use crate::{StatementTime, detect, ltz, outer_refs, sized, timestamp_scale, timestamp_tz};
@@ -613,10 +614,13 @@ fn format_argument(function: &str, format: Expr, schema: &DFSchema) -> Result<Ex
 /// turns `%Y` into `%-y`, and `%Y-%m` into `%-y-03` (recorded).
 fn writable(format: &str) -> Result<()> {
     if format.contains('%') {
-        let what = format!("'%' in the date format '{format}'");
-        return Err(sf(SfError::not_supported(what)));
+        return Err(sf(percent(format)));
     }
     Ok(())
+}
+
+fn percent(format: &str) -> SfError {
+    SfError::not_supported(format!("'%' in the date format '{format}'"))
 }
 
 /// The cast that a call with one argument is.
@@ -902,6 +906,26 @@ fn on_clock(nanos: i128, offset: i32, scale: u8) -> Written {
         offset,
         scale,
     }
+}
+
+/// A value in a `VARIANT` in `format`. `FF` has nine digits, as such a value
+/// has no scale (recorded 2026-12-26).
+pub(crate) fn write_typed(value: &Typed, format: &str) -> SfResult<String> {
+    if format.contains('%') {
+        return Err(percent(format));
+    }
+    let minutes = |n: i16| i128::from(n) * MINUTE;
+    let (wall, offset) = match value {
+        Typed::Date(days) => (i128::from(*days) * DAY, 0),
+        Typed::Time(nanos) | Typed::Ntz(nanos) => (i128::from(*nanos), 0),
+        Typed::Ltz(instant, seconds) => (
+            i128::from(*instant) + i128::from(*seconds) * 1_000_000_000,
+            seconds / 60,
+        ),
+        Typed::Tz(instant, offset) => (i128::from(*instant) + minutes(*offset), i32::from(*offset)),
+        Typed::Binary(_) => return Ok(value.text()),
+    };
+    Ok(Format::new(format).write(&on_clock(wall, offset, 9)))
 }
 
 /// The values of `array` to write, with wall clocks in `tz`.

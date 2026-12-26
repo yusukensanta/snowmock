@@ -143,7 +143,7 @@ fn a_record_is_a_value() {
     let simple = "{\"b\":true,\"bin\":\"ab\",\"date\":\"2026-12-25\",\"dec\":12.5,\
                   \"f32\":1.000000014901161e-01,\"s\":\"x\",\"time_us\":3723500000,\
                   \"ts_ns\":1798178828123456000,\"ts_us\":1798178828123456,\
-                  \"ts_utc\":\"2026-12-25 06:07:08.123456\",\"u64\":9223372036854775808,\
+                  \"ts_utc\":\"2026-12-25 06:07:08.123\",\"u64\":9223372036854775808,\
                   \"whole\":3.000000000000000e+00}";
     let sql = "select to_json($1) from @p/types order by metadata$file_row_number";
     assert_eq!(f.texts(sql), [[simple], ["null"]]);
@@ -181,10 +181,10 @@ fn the_file_format_says_how_values_are_read() {
     };
     let text = |item: &str, format: &str| one(item, format).unwrap().rows[0][0].clone();
     assert_eq!(text("$1:bin", "hex"), Value::text("6162"));
-    // A TIMESTAMP_LTZ can't be in a VARIANT here.
+    // A TIMESTAMP_LTZ isn't read into a VARIANT here.
     assert_eq!(one("$1:ts_utc", "logical").unwrap_err(), "SNOWMOCK-0001");
     // Another column of the file doesn't matter.
-    let ts = "2026-12-25 06:07:08.123456";
+    let ts = "2026-12-25 06:07:08.123";
     assert_eq!(text("$1:ts_us", "logical"), Value::text(ts));
     // This scanner gives other values.
     assert_eq!(one("$1:s", "fast").unwrap_err(), "SNOWMOCK-0001");
@@ -195,10 +195,7 @@ fn the_file_format_says_how_values_are_read() {
     f.put_bytes("PUT file:///n @p/plain", "n.parquet", file(columns));
     let sql = "select $1:ts::varchar, $1:ts::timestamp_ntz \
                from @p/plain (file_format => logical) order by metadata$file_row_number desc";
-    assert_eq!(
-        column(&f.texts(sql), 0),
-        ["1970-01-01 00:00:00.000", "2026-12-25 06:07:08.123456"]
-    );
+    assert_eq!(column(&f.texts(sql), 0), ["1970-01-01 00:00:00.000", ts]);
     let e = f.error("select $2 from @p");
     assert_eq!((e.code.as_str(), e.sqlstate.as_str()), ("002019", "0A000"));
     assert!(e.message.contains("PARQUET file format"), "{}", e.message);

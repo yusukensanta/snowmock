@@ -63,6 +63,7 @@ mod outer_refs;
 mod plan_widths;
 mod recursive_types;
 mod round_types;
+mod scalar_subqueries;
 mod sequence;
 mod session_formats;
 mod set_numbers;
@@ -409,14 +410,18 @@ impl Engine {
             let ctx = context(&storage, &tables, &counter, &time)?;
             sequence::register(&ctx, sequences);
             let plan = Plan::new(&ctx, &sql, &time, &[]).await?;
-            Ok((plan, tables, counter))
+            Ok((plan, tables, counter, time.formats))
         };
-        self.run(planning, plan, |(plan, tables, counter)| async move {
-            let (schema, batches) = plan.collect().await?;
-            let mut res = result(&schema, &batches, &tables)?;
-            res.scan = counter.stats();
-            Ok(res)
-        })
+        self.run(
+            planning,
+            plan,
+            |(plan, tables, counter, formats)| async move {
+                let (schema, batches) = plan.collect().await?;
+                let mut res = result(&schema, &batches, &tables, &formats)?;
+                res.scan = counter.stats();
+                Ok(res)
+            },
+        )
     }
 
     /// The result columns `sql` would have over `tables`, from planning alone:
@@ -1009,7 +1014,8 @@ async fn plan(
         (state, plan, _) = parse().await.map_err(|e| engine_error(&e))?;
     }
     state.execution_props_mut().query_execution_start_time = start;
-    let plan = variant::rewrite(plan, &time.time_zone)
+    let plan = scalar_subqueries::check(plan)
+        .and_then(|p| variant::rewrite(p, &time.time_zone))
         .and_then(shift::rewrite)
         .and_then(format_funcs::from_numbers)
         .and_then(format_funcs::with_scales)
@@ -1191,13 +1197,18 @@ fn result(
     schema: &SchemaRef,
     batches: &[RecordBatch],
     tables: &[TableInput],
+    formats: &SessionFormats,
 ) -> SfResult<QueryResult> {
     let columns = columns(schema, tables)?;
     let mut rows = Vec::new();
     for b in batches {
+        let values = b.columns().iter();
+        let values: Vec<_> = values
+            .map(|column| variant::printed_column(column, formats))
+            .collect::<SfResult<_>>()?;
         for i in 0..b.num_rows() {
             rows.push(
-                b.columns()
+                values
                     .iter()
                     .map(|col| value_at(col, i))
                     .collect::<SfResult<Vec<_>>>()?,

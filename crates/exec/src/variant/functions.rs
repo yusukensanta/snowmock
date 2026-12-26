@@ -15,8 +15,9 @@ use arrow::array::timezone::Tz;
 use arrow::array::{Array, ArrayRef, AsArray, StringArray, StringBuilder};
 use arrow::compute::cast;
 use arrow::datatypes::{
-    DataType, Decimal128Type, Field, FieldRef, Float32Type, Float64Type, Int8Type, Int16Type,
-    Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    DataType, Date32Type, Decimal128Type, Field, FieldRef, Float32Type, Float64Type, Int8Type,
+    Int16Type, Int32Type, Int64Type, Time64NanosecondType, TimeUnit, TimestampNanosecondType,
+    UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result};
@@ -26,15 +27,16 @@ use datafusion::logical_expr::{
     TypeSignature, Volatility,
 };
 use datafusion::prelude::lit;
-use snowmock_core::{SfError, SfResult, SfType, Value, civil};
+use snowmock_core::{SfError, SfResult, SfType, Value};
 
-use crate::date_trunc::local;
 use crate::detect;
 use crate::format_funcs::{self, Target};
-use crate::session_formats::Storing;
+use crate::session_formats::{OWN_TEXT, Storing};
+use crate::timestamp_tz::is_timestamp_tz;
 
 use super::arrays::invalid_types;
 use super::json::{self, Duplicates, Json, Number};
+use super::typed::{self, Typed};
 use super::{Kind, failed_cast, text_at};
 
 pub(super) const PARSE_JSON: &str = "parse_json";
@@ -45,12 +47,18 @@ pub(super) const TO_JSON: &str = "to_json";
 pub(super) const SCALAR: &str = "snowmock_variant_scalar";
 /// The zone of a call that has not been given the session's ([`set_zone`]).
 const DEFAULT_ZONE: &str = "+00:00";
+/// A `TIMESTAMP_LTZ` as a `VARIANT`, with the offset that a time zone, the
+/// second argument, has at that moment. The pass over the plan puts it around
+/// each `TIMESTAMP_LTZ` that becomes a part of a value.
+pub(super) const LTZ: &str = "snowmock_variant_ltz";
 /// What the service wraps each value of an `INSERT … VALUES` in that goes to a
 /// semi-structured column, with the column's name and type ([`super::cells`]).
 pub(super) const CELL: &str = "snowmock_cell";
 
 /// The functions that take or return a semi-structured value.
-pub(super) const NAMES: [&str; 6] = [PARSE_JSON, TO_VARIANT, TO_OBJECT, TO_ARRAY, TO_JSON, SCALAR];
+pub(super) const NAMES: [&str; 7] = [
+    PARSE_JSON, TO_VARIANT, TO_OBJECT, TO_ARRAY, TO_JSON, SCALAR, LTZ,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Which {
@@ -59,6 +67,7 @@ enum Which {
     Cell,
     ToJson,
     Scalar,
+    Ltz,
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -86,6 +95,7 @@ pub(crate) fn functions() -> Vec<ScalarUDF> {
         Which::ToJson,
         Which::Scalar,
         Which::Cell,
+        Which::Ltz,
     ]
     .into_iter()
     .map(|which| {
@@ -111,6 +121,16 @@ pub(super) fn scalar_call(value: Expr, target: &str) -> Expr {
     call(Which::Scalar, vec![value, lit(target), lit(DEFAULT_ZONE)])
 }
 
+/// `value`, a `TIMESTAMP_LTZ`, as a `VARIANT` that is printed in `zone`.
+pub(super) fn ltz_call(value: Expr, zone: &str) -> Expr {
+    call(Which::Ltz, vec![value, lit(zone)])
+}
+
+/// `value` as a value of `kind`.
+pub(super) fn to_kind_call(value: Expr, kind: Kind) -> Expr {
+    call(Which::To(kind), vec![value])
+}
+
 /// `value` as a `VARIANT`.
 pub(super) fn to_variant_call(value: Expr) -> Expr {
     call(Which::To(Kind::Variant), vec![value])
@@ -121,7 +141,7 @@ pub(super) fn to_variant_call(value: Expr) -> Expr {
 pub(super) fn set_zone(f: &mut ScalarFunction, zone: &str) -> bool {
     let timestamp = matches!(
         constant_text(f.args.get(1).and_then(Expr::as_literal)),
-        Some("TIMESTAMP_NTZ" | "TIMESTAMP_LTZ")
+        Some("TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" | "TIMESTAMP_TZ")
     );
     if f.func.name() != SCALAR || !timestamp || f.args.len() != 3 {
         return false;
@@ -150,6 +170,15 @@ pub(crate) fn set_format(
     true
 }
 
+/// Whether the function `name` writes its first argument as text.
+pub(super) fn writes_text(name: &str, args: &[Expr]) -> bool {
+    match name {
+        TO_JSON | PARSE_JSON => true,
+        SCALAR => constant_text(args.get(1).and_then(Expr::as_literal)) == Some("VARCHAR"),
+        _ => false,
+    }
+}
+
 /// The kind of date or time that a cast to `target` gives.
 fn temporal(target: &str) -> Option<Target> {
     Some(match target {
@@ -162,7 +191,7 @@ fn temporal(target: &str) -> Option<Target> {
     })
 }
 
-fn sf(e: SfError) -> DataFusionError {
+pub(super) fn sf(e: SfError) -> DataFusionError {
     DataFusionError::External(Box::new(e))
 }
 
@@ -266,6 +295,36 @@ pub(super) fn values(array: &ArrayRef) -> SfResult<Vec<Option<Json>>> {
         }
         DataType::Float32 => each(&|i| double(array.as_primitive::<Float32Type>().value(i).into())),
         DataType::Float64 => each(&|i| double(array.as_primitive::<Float64Type>().value(i))),
+        DataType::Date32 => each(&|i| {
+            Ok(Json::Typed(Typed::Date(
+                array.as_primitive::<Date32Type>().value(i),
+            )))
+        }),
+        DataType::Time64(TimeUnit::Nanosecond) => each(&|i| {
+            Ok(Json::Typed(Typed::Time(
+                array.as_primitive::<Time64NanosecondType>().value(i),
+            )))
+        }),
+        DataType::Timestamp(TimeUnit::Nanosecond, zone) => each(&|i| {
+            let at = array.as_primitive::<TimestampNanosecondType>().value(i);
+            Ok(Json::Typed(match zone {
+                // [`LTZ`] says what the offset is.
+                Some(_) => Typed::Ltz(at, 0),
+                None => Typed::Ntz(at),
+            }))
+        }),
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
+            let bytes = cast(array, &DataType::Binary)
+                .map_err(|e| SfError::internal(format!("binary: {e}")))?;
+            let bytes = bytes.as_binary::<i32>();
+            each(&|i| Ok(Json::Typed(Typed::Binary(bytes.value(i).to_vec()))))
+        }
+        t if is_timestamp_tz(t) => {
+            let column = array.as_struct();
+            let instants = column.column(0).as_primitive::<TimestampNanosecondType>();
+            let offsets = column.column(1).as_primitive::<Int16Type>();
+            each(&|i| Ok(Json::Typed(Typed::Tz(instants.value(i), offsets.value(i)))))
+        }
         t if is_text(t) => {
             let text = cast(array, &DataType::Utf8)
                 .map_err(|e| SfError::internal(format!("text: {e}")))?;
@@ -278,17 +337,35 @@ pub(super) fn values(array: &ArrayRef) -> SfResult<Vec<Option<Json>>> {
     }
 }
 
-/// The types `TO_VARIANT` takes on Snowflake and not here: a date, time,
-/// timestamp or binary value inside a `VARIANT` keeps its type there, which
-/// JSON text cannot say.
+/// The error for an engine type that Snowflake has no type for.
 fn unconvertible(t: &DataType) -> SfError {
     SfError::not_supported(format!(
         "a value of the engine type {t} as a VARIANT, OBJECT or ARRAY"
     ))
 }
 
+pub(super) fn is_binary(t: &DataType) -> bool {
+    matches!(
+        t,
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+    )
+}
+
 /// Whether [`values`] reads this type.
 pub(super) fn convertible(t: &DataType) -> bool {
+    json_type(t)
+        || is_timestamp_tz(t)
+        || is_binary(t)
+        || matches!(
+            t,
+            DataType::Date32
+                | DataType::Time64(TimeUnit::Nanosecond)
+                | DataType::Timestamp(TimeUnit::Nanosecond, _)
+        )
+}
+
+/// Whether [`values`] reads this type, and JSON has values of it.
+pub(super) fn json_type(t: &DataType) -> bool {
     Kind::of(t).is_some()
         || is_text(t)
         || t.is_integer()
@@ -385,8 +462,8 @@ fn converts(text: &str, target: &str) -> bool {
     }
 }
 
-/// The wall clock in `zone` that is `number` seconds after 1970 began.
-fn seconds(number: Number, zone: Tz) -> Option<String> {
+/// The instant `number` seconds after 1970 began, in nanoseconds.
+fn nanos(number: Number) -> Option<i64> {
     let nanos = match number {
         Number::Fixed { unscaled, scale } => {
             let digits = u32::from(scale);
@@ -399,15 +476,7 @@ fn seconds(number: Number, zone: Tz) -> Option<String> {
         #[allow(clippy::cast_possible_truncation)] // out of range fails below
         Number::Double(v) => (v * 1e9).round() as i128,
     };
-    let wall = local(i64::try_from(nanos).ok()?, Some(&zone))?;
-    Some(civil::timestamp_text(wall))
-}
-
-/// [`seconds`] as text that names the instant: a wall clock in the session's
-/// zone would name two when the clock repeats an hour.
-fn instant(number: Number) -> Option<String> {
-    let wall = seconds(number, DEFAULT_ZONE.parse().ok()?)?;
-    Some(format!("{wall} {DEFAULT_ZONE}"))
+    i64::try_from(nanos).ok()
 }
 
 /// `100046`: whether `text`, rounded to `NUMBER(precision, scale)`, has too
@@ -440,6 +509,7 @@ pub(super) fn read_as(
 ) -> SfResult<ArrayRef> {
     let format = temporal(target).and_then(|target| storing.input(target));
     let texts = texts(from, |v| {
+        let v = v.printed(storing.formats())?;
         let Some(text) = scalar(v, target, storing.zone(), format)? else {
             return Ok(None);
         };
@@ -474,6 +544,11 @@ fn scalar(value: Json, target: &str, zone: Tz, format: Option<&str>) -> SfResult
         let read = format_funcs::own_text(target_kind, text, format);
         return read.map(Some).ok_or_else(|| failed_cast(&value, target));
     }
+    if format.is_some() && matches!(value, Json::Typed(_) | Json::Number(_)) {
+        // The format is for strings.
+        let text = scalar(value, target, zone, None)?;
+        return Ok(text.map(|text| format!("{OWN_TEXT}{text}")));
+    }
     let fits = |n: Number| match n {
         Number::Fixed { unscaled, .. } => unscaled.unsigned_abs() < 10u128.pow(38),
         Number::Double(v) => v.abs() < 1e38,
@@ -487,21 +562,15 @@ fn scalar(value: Json, target: &str, zone: Tz, format: Option<&str>) -> SfResult
         ("FIXED" | "REAL", Json::Number(n)) => n.text(),
         ("FIXED" | "REAL", Json::Bool(b)) => u8::from(b).to_string(),
         ("BOOLEAN", Json::Bool(b)) => b.to_string(),
-        ("TIMESTAMP_NTZ" | "TIMESTAMP_LTZ", Json::Number(n)) => {
-            let time = if target == "TIMESTAMP_LTZ" {
-                instant(n)
-            } else {
-                seconds(n, zone)
-            };
-            time.ok_or_else(|| {
+        ("TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" | "TIMESTAMP_TZ", Json::Number(n)) => nanos(n)
+            .and_then(|at| Typed::Ltz(at, 0).cast(target, zone))
+            .ok_or_else(|| {
                 SfError::not_supported(format!("a timestamp of {} seconds", n.text()))
-            })?
-        }
-        ("TIMESTAMP_TZ", Json::Number(_)) => {
-            return Err(SfError::not_supported(
-                "a cast of a VARIANT that holds a number to TIMESTAMP_TZ",
-            ));
-        }
+            })?,
+        (_, Json::Typed(v)) => match v.cast(target, zone) {
+            Some(text) => text,
+            None => return Err(failed_cast(&Json::Typed(v), target)),
+        },
         (_, v) => return Err(failed_cast(&v, target)),
     }))
 }
@@ -535,6 +604,7 @@ impl Function {
             Which::Cell => CELL,
             Which::ToJson => TO_JSON,
             Which::Scalar => SCALAR,
+            Which::Ltz => LTZ,
         }
     }
 
@@ -544,6 +614,7 @@ impl Function {
         let name = Self::name_of(self.which);
         let (least, most) = match self.which {
             Which::ParseJson => (1, 2),
+            Which::Ltz => (2, 2),
             Which::Scalar => (3, 4),
             Which::Cell => (4, 4),
             _ => (1, 1),
@@ -558,16 +629,18 @@ impl Function {
         let known = match self.which {
             // A number or a boolean is read as its text.
             Which::ParseJson => {
-                convertible(first) && matches!(Kind::of(first), None | Some(Kind::Variant))
+                convertible(first)
+                    && !is_binary(first)
+                    && matches!(Kind::of(first), None | Some(Kind::Variant))
             }
-            Which::ToJson => convertible(first) && !is_text(first),
+            Which::ToJson => json_type(first) && !is_text(first),
             Which::To(Kind::Object) => {
                 matches!(Kind::of(first), Some(Kind::Object | Kind::Variant))
                     || *first == DataType::Null
             }
             Which::Scalar => Kind::of(first).is_some() || *first == DataType::Null,
             // The pass over the plan takes it away, with Snowflake's errors.
-            Which::Cell => true,
+            Which::Cell | Which::Ltz => true,
             Which::To(_) => convertible(first),
         };
         if known {
@@ -600,7 +673,7 @@ impl ScalarUDFImpl for Function {
             duplicates(args.scalar_arguments.get(1).copied().flatten())?;
         }
         let ty = match self.which {
-            Which::ParseJson | Which::Cell => Kind::Variant.data_type(),
+            Which::ParseJson | Which::Cell | Which::Ltz => Kind::Variant.data_type(),
             Which::To(kind) => kind.data_type(),
             Which::ToJson | Which::Scalar => DataType::Utf8,
         };
@@ -650,6 +723,17 @@ impl ScalarUDFImpl for Function {
                     rows.map(|v| v.map(|v| v.compact()))
                         .collect::<StringArray>(),
                 ) as ArrayRef
+            }
+            Which::Ltz => {
+                let zone = crate::ltz::zone(constant_text(option.as_ref()).unwrap_or("UTC"))?;
+                let rows = values(&array).map_err(sf)?.into_iter().map(|v| match v {
+                    Some(Json::Typed(Typed::Ltz(at, _))) => {
+                        let offset = typed::offset(at, zone).unwrap_or_default();
+                        Some(Json::Typed(Typed::Ltz(at, offset)))
+                    }
+                    v => v,
+                });
+                Kind::Variant.column(rows.map(|v| v.map(|v| v.stored())).collect())
             }
             Which::Scalar => {
                 let zone = match args.args.get(2) {

@@ -493,3 +493,106 @@ fn only_an_input_format_can_be_auto() {
         );
     }
 }
+
+/// Recorded 2026-12-26 (queries 01c9516b-c805-aa50-0006-11ba000eb4d2 and
+/// 01c9516b-c805-aa50-0006-11ba000eb606).
+#[test]
+fn a_variant_follows_the_formats_where_it_becomes_text() {
+    let s = session();
+    run(&s, "alter session set timezone = 'America/Los_Angeles'");
+    run(
+        &s,
+        "create table v (d variant, n variant, l variant, t variant, z variant, s variant, a array)",
+    );
+    run(
+        &s,
+        "insert into v select '2026-04-03'::date::variant, \
+         '2026-04-03 06:07:08.123456'::timestamp_ntz::variant, \
+         '2026-04-03 06:07:08.123456'::timestamp_ltz::variant, \
+         '06:07:08.123456'::time::variant, \
+         '2026-04-03 06:07:08 +0200'::timestamp_tz::variant, '2026-04-03'::variant, \
+         array_construct('2026-04-03'::date, '06:07:08.5'::time, \
+         '2026-04-03 06:07:08.123456'::timestamp_ntz, x'00ff')",
+    );
+    let check = |cases: &[(&str, &str)]| {
+        for (item, want) in cases {
+            check_rows(&s, &format!("select {item} from v"), &[want]);
+        }
+    };
+    run(
+        &s,
+        "alter session set date_input_format = 'YYYY-DD-MM' time_input_format = 'HH24.MI.SS' \
+         timestamp_input_format = 'DD.MM.YYYY HH24:MI:SS'",
+    );
+    check(&[
+        ("d::date::varchar", "2026-04-03"),
+        ("t::time::varchar", "06:07:08"),
+        ("n::timestamp_ntz::varchar", "2026-04-03 06:07:08.123"),
+        ("l::timestamp_ltz::varchar", "2026-04-03 06:07:08.123 -0700"),
+        ("n::timestamp_ltz::varchar", "2026-04-03 06:07:08.123 -0700"),
+        ("s::date::varchar", "2026-03-04"),
+        ("a[0]::date::varchar", "2026-04-03"),
+        ("as_date(d)::varchar", "2026-04-03"),
+        (
+            "1775196428::variant::timestamp_ntz::varchar",
+            "2026-04-02 23:07:08.000",
+        ),
+        ("to_date(d)::varchar", "2026-04-03"),
+        ("to_timestamp_ntz(n)::varchar", "2026-04-03 06:07:08.123"),
+        ("try_to_date(d::varchar)::varchar", "2026-03-04"),
+    ]);
+    run(
+        &s,
+        "alter session set date_output_format = 'DD/MM/YY' time_output_format = 'HH24-MI SS.FF' \
+         timestamp_ntz_output_format = 'YY SS.FF' \
+         timestamp_ltz_output_format = 'MM SS.FF TZHTZM' timestamp_tz_output_format = 'HH TZH'",
+    );
+    let list = "[\"03/04/26\",\"06-07 08.500000000\",\"26 08.123456000\",\"00FF\"]";
+    check(&[
+        ("d::varchar", "03/04/26"),
+        ("t::varchar", "06-07 08.123456000"),
+        ("n::varchar", "26 08.123456000"),
+        ("l::varchar", "04 08.123456000 -0700"),
+        ("z::varchar", "06 +02"),
+        ("d || ''", "03/04/26"),
+        ("to_varchar(n)", "26 08.123456000"),
+        ("to_json(d)", "\"03/04/26\""),
+        ("to_json(n)", "\"26 08.123456000\""),
+        ("to_json(a)", list),
+        ("a::varchar", list),
+        ("a[2]::varchar", "26 08.123456000"),
+        ("a[1]::varchar", "06-07 08.500000000"),
+        ("upper(d)", "03/04/26"),
+        (
+            "to_json(object_construct('d', d, 't', t, 'l', l))",
+            "{\"d\":\"03/04/26\",\"l\":\"04 08.123456000 -0700\",\"t\":\"06-07 08.123456000\"}",
+        ),
+        (
+            "array_to_string(a, '|')",
+            "03/04/26|06-07 08.500000000|26 08.123456000|00FF",
+        ),
+        ("as_varchar(d)", "NULL"),
+        ("length(d)::varchar", "8"),
+        ("iff(d = '03/04/26', 'y', 'n')", "y"),
+        ("iff(d = '2026-04-03', 'y', 'n')", "n"),
+        ("iff(d in ('2026-04-03'), 'y', 'n')", "n"),
+        // The result that a client gets.
+        ("d", "\"03/04/26\""),
+        ("object_construct('k', d)", "{\n  \"k\": \"03/04/26\"\n}"),
+        // The value keeps its type.
+        ("typeof(d)", "DATE"),
+        ("typeof(array_construct(d)[0])", "DATE"),
+    ]);
+    run(&s, "create table w as select d, a from v");
+    run(&s, "insert into w select d, a from v");
+    run(
+        &s,
+        "alter session unset date_output_format, time_output_format",
+    );
+    let stored = "2026-04-03|2026-04-03";
+    check_rows(
+        &s,
+        "select d::varchar, a[0]::varchar from w",
+        &[stored, stored],
+    );
+}

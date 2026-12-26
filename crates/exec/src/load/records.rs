@@ -19,6 +19,7 @@ use snowmock_core::{SfError, SfResult, civil};
 
 use super::one_type;
 use crate::variant::json::{Json, Number};
+use crate::variant::typed::Typed;
 
 /// How the values of a Parquet file are read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,19 +86,6 @@ fn decimal(mut unscaled: i128, mut scale: u8) -> Json {
         scale -= 1;
     }
     Json::Number(Number::Fixed { unscaled, scale })
-}
-
-/// The text of a time or timestamp with as many digits of a second as it
-/// has: none, or three at least after a date.
-fn trimmed(text: &str, digits: usize) -> String {
-    let Some((whole, fraction)) = text.split_once('.') else {
-        return text.to_string();
-    };
-    let kept = fraction.trim_end_matches('0').len().max(digits);
-    match fraction.get(..kept) {
-        Some(kept) if !kept.is_empty() => format!("{whole}.{kept}"),
-        _ => whole.to_string(),
-    }
 }
 
 /// The numbers that the times or timestamps of `column` are in the file.
@@ -220,7 +208,7 @@ impl Reader<'_> {
             one_type(self.file, name, column)?
         };
         if in_utc && self.format.logical_types {
-            // It would be a TIMESTAMP_LTZ, which its text isn't (#426).
+            // It would be a TIMESTAMP_LTZ, printed in the session's time zone.
             return Err(SfError::not_supported(format!(
                 "a timestamp in UTC inside a VARIANT, with USE_LOGICAL_TYPE = TRUE (the Parquet \
                  column '{name}' in '{}')",
@@ -275,7 +263,7 @@ impl Reader<'_> {
             DataType::Binary => each(&|i| {
                 let bytes = column.as_binary::<i32>().value(i);
                 if !self.format.binary_as_text {
-                    return Ok(Json::String(civil::hex_text(bytes)));
+                    return Ok(Json::Typed(Typed::Binary(bytes.to_vec())));
                 }
                 String::from_utf8(bytes.to_vec())
                     .map(Json::String)
@@ -292,16 +280,15 @@ impl Reader<'_> {
             }),
             DataType::Date32 => each(&|i| {
                 let days = column.as_primitive::<Date32Type>().value(i);
-                Ok(Json::String(civil::date_text(days)))
+                Ok(Json::Typed(Typed::Date(days)))
             }),
             DataType::Time64(_) => each(&|i| {
                 let nanos = column.as_primitive::<Time64NanosecondType>().value(i);
-                Ok(Json::String(trimmed(&civil::time_text(nanos), 0)))
+                Ok(Json::Typed(Typed::Time(nanos)))
             }),
             DataType::Timestamp(_, _) => each(&|i| {
                 let nanos = column.as_primitive::<TimestampNanosecondType>().value(i);
-                let text = civil::timestamp_text(nanos.into());
-                Ok(Json::String(trimmed(&text, 3)))
+                Ok(Json::Typed(Typed::Ntz(nanos)))
             }),
             other => Err(SfError::not_supported(format!(
                 "the Parquet column '{name}' of type {other} ('{}')",
