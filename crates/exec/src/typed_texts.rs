@@ -43,9 +43,24 @@ fn expr(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     match &mut expr {
         Expr::InList(list) => {
             if let Some(values) = tuple(&mut list.expr) {
-                for item in &mut list.list {
-                    for (text, value) in tuple(item).into_iter().flatten().zip(values.iter()) {
-                        changed |= typed(text, value, schema)?;
+                for (place, value) in values.iter().enumerate() {
+                    // Another row's value of another type decides the type that
+                    // the engine compares in, which the string keeps.
+                    let kind = value.get_type(schema)?;
+                    let mut mixed = false;
+                    for item in &mut list.list {
+                        if let Some(other) = tuple(item).and_then(|t| t.get(place)) {
+                            let other = other.get_type(schema)?;
+                            mixed |= !other.is_string() && !other.is_null() && other != kind;
+                        }
+                    }
+                    if mixed {
+                        continue;
+                    }
+                    for item in &mut list.list {
+                        if let Some(text) = tuple(item).and_then(|t| t.get_mut(place)) {
+                            changed |= typed(text, value, schema)?;
+                        }
                     }
                 }
             }

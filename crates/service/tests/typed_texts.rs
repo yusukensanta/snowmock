@@ -33,7 +33,7 @@ fn session() -> (Service, String) {
 fn run(svc: &Service, token: &str, sql: &str) -> String {
     let out = match svc.execute(token, sql) {
         Ok(out) => out,
-        Err(e) => return e.error.code.to_string(),
+        Err(e) => return e.error.code.clone(),
     };
     let text = |row: &Vec<Value>| match &row[0] {
         Value::Null => "-".to_string(),
