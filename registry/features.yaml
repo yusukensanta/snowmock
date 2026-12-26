@@ -2111,7 +2111,7 @@
 - { id: 'sql.execute_task', kind: command, name: 'EXECUTE TASK', docs: 'https://docs.snowflake.com/en/sql-reference/sql/execute-task', level: L0, crate: null }
 - { id: 'sql.execute_task_graph', kind: command, name: 'EXECUTE TASK GRAPH', docs: 'https://docs.snowflake.com/en/sql-reference/sql/execute-task-graph', level: L0, crate: null }
 - { id: 'sql.experiment', kind: command, name: 'EXPERIMENT (CREATE / EXECUTE / SHOW / DROP)', docs: 'https://docs.snowflake.com/en/sql-reference/sql/experiment', level: L0, crate: null }
-- { id: 'sql.explain', kind: command, name: 'EXPLAIN', docs: 'https://docs.snowflake.com/en/sql-reference/sql/explain', level: L0, crate: null }
+- { id: 'sql.explain', kind: command, name: 'EXPLAIN', docs: 'https://docs.snowflake.com/en/sql-reference/sql/explain', level: L2, crate: snowmock-service, internals_note: docs/internals/explain.md }
 - { id: 'sql.get', kind: command, name: 'GET', docs: 'https://docs.snowflake.com/en/sql-reference/sql/get', level: L2, crate: snowmock-service, internals_note: docs/internals/stages.md }
 - { id: 'sql.grant_application_role', kind: command, name: 'GRANT APPLICATION ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-application-role', level: L0, crate: null }
 - { id: 'sql.grant_artifact', kind: command, name: 'GRANT and REVOKE privileges on an artifact', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-artifact', level: L0, crate: null }

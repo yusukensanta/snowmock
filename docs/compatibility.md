@@ -43,6 +43,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 - Session and master tokens never expire, and token renewal (`/session/token-request`) isn't implemented.
 - Binds are supported only for `FIXED`, `REAL`, `TEXT` and `BOOLEAN`; named binds are not. From 65280 cells on, as with Snowflake, drivers upload array binds to a temporary stage, and snowmock reads them from there; the Python connector and the Node.js, JDBC and Go drivers are tested with it. What Snowflake does with such a request isn't recorded ([sessions](internals/sessions.md)).
 - `CURRENT_VERSION()` returns snowmock's version.
+- `EXPLAIN` has Snowflake's columns and forms with a plan of snowmock's own: tables read and what is written, without filters or joins ([EXPLAIN](internals/explain.md)).
 - `GET_DDL` writes tables, views, schemas, databases, sequences and `CSV`/`JSON` file formats; other types, and a schema that holds one, are refused ([GET_DDL](internals/get-ddl.md)).
 - `CURRENT_REGION()` and `CURRENT_ORGANIZATION_NAME()` are `SNOWMOCK`, and `CURRENT_ACCOUNT_NAME()` is the account of the login ([sessions](internals/sessions.md)).
 - A name can be written as `IDENTIFIER('db.schema.t')`, `IDENTIFIER(?)` or `IDENTIFIER($variable)` in any statement. A `TEMPORARY` stage or file format belongs to its session, hides a permanent one of its name and goes when the session ends ([stages](internals/stages.md)).

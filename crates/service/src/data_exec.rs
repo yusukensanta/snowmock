@@ -674,6 +674,21 @@ impl CatalogExec<'_> {
 
     /// [`Self::describe_query`] for a statement that changes `target`, which is
     /// loaded already.
+    /// The columns of a query and the tables it reads, from planning alone.
+    pub(crate) fn described_with_tables(
+        &self,
+        query: &SqlQuery,
+    ) -> SfResult<(Vec<snowmock_exec::ResultColumn>, Vec<TableInput>)> {
+        let query = self.described(query)?;
+        let (sql, tables) = self.prepare(&query, "SELECT", None)?;
+        let planning = self.planning(stack_for(&sql, &tables));
+        let time = self.statement_time();
+        let columns = self
+            .engine
+            .describe_as(&sql, tables.clone(), time, planning)?;
+        Ok((columns, tables))
+    }
+
     fn describe_with(&self, query: &SqlQuery, target: Option<&TableInput>) -> SfResult<Output> {
         let query = self.described(query)?;
         let (sql, tables) = self.prepare(&query, "SELECT", target)?;
