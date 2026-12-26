@@ -44,7 +44,7 @@ pub enum TableKind {
     Permanent,
     /// `CREATE TRANSIENT TABLE`.
     Transient,
-    /// `CREATE TEMPORARY TABLE` (session-scoped; scoping arrives later).
+    /// `CREATE TEMPORARY TABLE` (of a session; the service keeps it apart).
     Temporary,
 }
 
