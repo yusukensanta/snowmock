@@ -529,6 +529,7 @@ fn constraint_row(columns: &'static [ViewColumn], t: &Table, c: &Constraint) -> 
         .text("CONSTRAINT_NAME", &c.name)
         .at("CREATED", c.created_on())
         .at("LAST_ALTERED", c.created_on())
+        .comment(c.comment.as_deref())
 }
 
 /// The tables of a database, also those that temporary ones hide, ordered by
@@ -559,7 +560,8 @@ fn table_constraints(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<
                     .text("TABLE_NAME", &t.name)
                     .text("CONSTRAINT_TYPE", kind)
                     .yes_no("INITIALLY_DEFERRED", true)
-                    .no(&["IS_DEFERRABLE", "ENFORCED", "RELY"]),
+                    .yes_no("RELY", c.rely)
+                    .no(&["IS_DEFERRABLE", "ENFORCED"]),
             );
         }
     }

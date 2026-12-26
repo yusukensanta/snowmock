@@ -106,7 +106,7 @@ pub(crate) fn shorten<T: VisitMut>(node: &mut T, short: &dyn Fn(&ObjName) -> Opt
 }
 
 /// The engine's SQL for a call of [`NEXTVAL_FUNCTION`] with `names`: a
-/// sequence's three, or a table's three and a column's for the sequence of an
+/// sequence's three, or what says which column of which table it is, for an
 /// `AUTOINCREMENT` / `IDENTITY` column. The names are written as literals
 /// that the engine reads back unchanged, whatever characters they have.
 #[must_use]
