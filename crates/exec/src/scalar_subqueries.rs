@@ -22,18 +22,19 @@ use std::sync::Arc;
 use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchemaRef, not_impl_err, plan_err};
-use datafusion::error::Result;
+use datafusion::error::{DataFusionError, Result};
 use datafusion::functions_aggregate::expr_fn::count;
 use datafusion::logical_expr::expr::{Alias, Exists, InList, InSubquery, SetComparison};
 use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::utils::{conjunction, split_conjunction, split_conjunction_owned};
 use datafusion::logical_expr::{
     Aggregate, BinaryExpr, Distinct, Expr, ExprSchemable, Filter, LogicalPlan, Operator,
-    Projection, Subquery, SubqueryAlias, lit, when,
+    Projection, Subquery, SubqueryAlias, Values, lit, when,
 };
 use datafusion::optimizer::optimizer::ApplyOrder;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
+use snowmock_core::SfError;
 
 /// Fails on a correlated scalar subquery that Snowflake refuses.
 ///
@@ -41,6 +42,9 @@ use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 /// The engine's error for a subquery that isn't an aggregate, which becomes `002031`.
 pub(crate) fn check(plan: LogicalPlan) -> Result<LogicalPlan> {
     plan.apply_with_subqueries(|plan| {
+        if let LogicalPlan::Values(list) = plan {
+            values_without_subqueries(list)?;
+        }
         plan.apply_expressions(|expr| {
             expr.apply(|expr| {
                 if let Expr::ScalarSubquery(subquery) = expr
@@ -55,6 +59,27 @@ pub(crate) fn check(plan: LogicalPlan) -> Result<LogicalPlan> {
         })
     })?;
     Ok(plan)
+}
+
+/// `002014` for a scalar subquery in a `VALUES` list of several rows (recorded,
+/// #584). Snowflake runs it in a list of one row, which the engine can't.
+fn values_without_subqueries(list: &Values) -> Result<()> {
+    for cell in list.values.iter().flatten() {
+        if !cell.exists(|e| Ok(matches!(e, Expr::ScalarSubquery(_))))? {
+            continue;
+        }
+        let error = if list.values.len() > 1 {
+            SfError::new(
+                "002014",
+                "22000",
+                "SQL compilation error:\nInvalid expression [(SELECT …)] in VALUES clause",
+            )
+        } else {
+            SfError::not_supported("a subquery in a VALUES clause")
+        };
+        return Err(DataFusionError::External(Box::new(error)));
+    }
+    Ok(())
 }
 
 /// The columns that `plan` reads from outside it. What a `LATERAL` in it reads from
