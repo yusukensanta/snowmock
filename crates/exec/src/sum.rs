@@ -142,6 +142,10 @@ impl AggregateUDFImpl for Sum {
         {
             return Ok(vec![DataType::Float64]);
         }
+        // A bare NULL adds up as a `NUMBER(18,0)` does (recorded 2026-12-26).
+        if types == [DataType::Null] {
+            return Ok(vec![DataType::Decimal128(18, 0)]);
+        }
         coerced(&self.engine, types)
     }
 
