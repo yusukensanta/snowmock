@@ -2350,7 +2350,7 @@
 - { id: 'sql.undrop_snapshot', kind: command, name: 'UNDROP SNAPSHOT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/undrop-snapshot', level: L1, crate: snowmock-catalog }
 - { id: 'sql.undrop_stage', kind: command, name: 'UNDROP STAGE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/undrop-stage', level: L1, crate: snowmock-catalog }
 - { id: 'sql.undrop_streamlit', kind: command, name: 'UNDROP STREAMLIT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/undrop-streamlit', level: L1, crate: snowmock-catalog }
-- { id: 'sql.undrop_table', kind: command, name: 'UNDROP TABLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/undrop-table', level: L0, crate: null }
+- { id: 'sql.undrop_table', kind: command, name: 'UNDROP TABLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/undrop-table', level: L2, crate: snowmock-service, internals_note: docs/internals/catalog.md }
 - { id: 'sql.undrop_tag', kind: command, name: 'UNDROP TAG', docs: 'https://docs.snowflake.com/en/sql-reference/sql/undrop-tag', level: L1, crate: snowmock-catalog }
 - { id: 'sql.undrop_type', kind: command, name: 'UNDROP TYPE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/undrop-type', level: L1, crate: snowmock-catalog }
 - { id: 'sql.undrop_variable', kind: command, name: 'UNDROP VARIABLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/undrop-variable', level: L1, crate: snowmock-catalog }
