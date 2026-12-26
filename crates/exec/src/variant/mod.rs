@@ -55,6 +55,7 @@ use snowmock_core::{SfError, SfResult, SfType};
 use crate::session_formats::Storing;
 
 pub(crate) use array_union::{NAME as ARRAY_UNION_AGG, function as array_union_agg};
+pub(crate) use construct::{ARRAY_AGG, array_agg_distinct};
 pub(crate) use rewrite::rewrite;
 
 /// Whether `name` is an engine function that gives the lists of a table function

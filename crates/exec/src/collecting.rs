@@ -43,6 +43,8 @@ use crate::variant::{self, Kind};
 use crate::{events, mixed_bytes, seeded, sized};
 
 const LISTAGG: &str = "snowmock_listagg";
+/// Before the text of how `LISTAGG` orders: the last argument is what counts once.
+const SAME: char = '=';
 const PERCENTILE_DISC: &str = "snowmock_percentile_disc";
 /// The longest text, in characters.
 const LONGEST: usize = 134_217_728;
@@ -213,7 +215,7 @@ fn read_as(value: &mut Expr, ty: DataType) {
 }
 
 /// Checks `args` and converts them. Whether that changed any.
-fn arguments(which: Which, args: &mut [Expr], schema: &DFSchema) -> Result<bool> {
+fn arguments(which: Which, args: &mut Vec<Expr>, schema: &DFSchema) -> Result<bool> {
     let Some(first) = args.first() else {
         return internal_err!("{} without arguments", which.name());
     };
@@ -226,7 +228,8 @@ fn arguments(which: Which, args: &mut [Expr], schema: &DFSchema) -> Result<bool>
                 return Err(mixed_bytes::no_such_arguments("LISTAGG", types, schema)?);
             }
             constant(which, args, 1)?;
-            let mut changed = false;
+            let same = distinct_tz(args, schema)?;
+            let mut changed = same.is_some();
             for arg in &mut args[..2] {
                 let ty = arg.get_type(schema)?;
                 if is_timestamp_tz(&ty) {
@@ -237,6 +240,7 @@ fn arguments(which: Which, args: &mut [Expr], schema: &DFSchema) -> Result<bool>
                     changed = true;
                 }
             }
+            args.extend(same);
             Ok(changed)
         }
         Which::MaxBy | Which::MinBy => {
@@ -265,6 +269,28 @@ fn arguments(which: Which, args: &mut [Expr], schema: &DFSchema) -> Result<bool>
         Which::PercentileDisc => percentile_arguments(args, &ty, schema),
         Which::And | Which::Or | Which::Xor => condition(&mut args[0], schema),
     }
+}
+
+/// The value of a `LISTAGG(DISTINCT …)` of a `TIMESTAMP_TZ`. Its text tells two
+/// offsets of one instant apart, so the aggregate gets the value too, after the
+/// keys, and goes by it: the text that says how to order starts with [`SAME`].
+fn distinct_tz(args: &mut [Expr], schema: &DFSchema) -> Result<Option<Expr>> {
+    let [value, _, Expr::Literal(how, _), ..] = args else {
+        return Ok(None);
+    };
+    let distinct = how.try_as_str().flatten().filter(|h| h.starts_with('D'));
+    let Some(distinct) = distinct else {
+        return Ok(None);
+    };
+    // A second copy of a volatile one, a sequence's number say, would be
+    // another value: that one goes by its text.
+    if value.is_volatile() || !is_timestamp_tz(&value.get_type(schema)?) {
+        return Ok(None);
+    }
+    let text = format!("{SAME}{distinct}");
+    let value = value.clone();
+    args[2] = Expr::Literal(ScalarValue::Utf8(Some(text)), None);
+    Ok(Some(value))
 }
 
 /// Reads `value` as `TO_BOOLEAN` does. Whether that changed it.
@@ -483,11 +509,15 @@ impl AggregateUDFImpl for Collecting {
             Ok(text.unwrap_or_default().to_string())
         };
         let (mut distinct, mut options, mut first_key) = (false, vec![plain], 1);
+        let mut same = None;
         let mut job = Job::Mode;
         match self.which {
             Which::Listagg => {
-                (distinct, options) = order_of(&text(2)?);
+                let how = text(2)?;
+                let unmarked = how.strip_prefix(SAME);
+                (distinct, options) = order_of(unmarked.unwrap_or(&how));
                 first_key = 3;
+                same = unmarked.map(|_| args.exprs.len() - 1);
                 job = Job::Text(text(1)?);
             }
             Which::PercentileDisc => {
@@ -520,6 +550,7 @@ impl AggregateUDFImpl for Collecting {
         Ok(Box::new(Group {
             job,
             distinct,
+            same,
             key_places: first_key..first_key + keys,
             keys: RowConverter::new(fields)?,
             value_type,
@@ -621,6 +652,9 @@ struct Row {
 struct Group {
     job: Job,
     distinct: bool,
+    /// The argument whose equal values `DISTINCT` counts once, where that isn't
+    /// the text. Its bytes end each row's key, with their number.
+    same: Option<usize>,
     /// The arguments that are the keys.
     key_places: Range<usize>,
     keys: RowConverter,
@@ -631,6 +665,21 @@ struct Group {
 }
 
 impl Group {
+    /// `key` as the bytes of the order and those that [`Group::same`] put at
+    /// its end.
+    fn parts<'a>(&self, key: &'a [u8]) -> (&'a [u8], &'a [u8]) {
+        let plain = (key, &[][..]);
+        if self.same.is_none() {
+            return plain;
+        }
+        let Some((rest, length)) = key.split_last_chunk::<8>() else {
+            return plain;
+        };
+        let length = usize::try_from(u64::from_be_bytes(*length)).unwrap_or(0);
+        rest.split_at_checked(rest.len().wrapping_sub(length))
+            .unwrap_or(plain)
+    }
+
     fn add(&mut self, row: Row) {
         match self.job {
             Job::Mode => {
@@ -655,7 +704,8 @@ impl Group {
 
     fn text(&self, between: &str) -> Result<ScalarValue> {
         let mut rows: Vec<&Row> = self.rows.iter().collect();
-        rows.sort_by(|a, b| a.key.cmp(&b.key));
+        // By the keys of the order alone, so equal ones stay as they came.
+        rows.sort_by(|a, b| self.parts(&a.key).0.cmp(self.parts(&b.key).0));
         let mut seen = BTreeSet::new();
         let mut out = String::new();
         let mut first = true;
@@ -663,7 +713,11 @@ impl Group {
         let step = between.chars().count();
         for row in rows {
             let text = row.value.try_as_str().flatten().unwrap_or_default();
-            if self.distinct && !seen.insert(text) {
+            let identity = match self.same {
+                Some(_) => self.parts(&row.key).1,
+                None => text.as_bytes(),
+            };
+            if self.distinct && !seen.insert(identity) {
                 continue;
             }
             if !std::mem::take(&mut first) {
@@ -710,6 +764,8 @@ impl Accumulator for Group {
         } else {
             Some(self.keys.convert_columns(&given)?)
         };
+        let same = self.same.and_then(|at| columns.get(at));
+        let same = same.map(variant::comparable).transpose()?;
         // `MAX_BY` ignores the rows without a key, the others those without a value.
         let counted = match self.job {
             Job::Best(..) => given.first().map(Array::logical_nulls),
@@ -720,9 +776,14 @@ impl Accumulator for Group {
             if counted.as_ref().is_some_and(|valid| valid.is_null(i)) {
                 continue;
             }
-            let key = keys
+            let mut key = keys
                 .as_ref()
                 .map_or_else(Vec::new, |k| k.row(i).as_ref().to_vec());
+            if let Some(same) = &same {
+                let bytes = same.as_binary::<i32>().value(i);
+                key.extend_from_slice(bytes);
+                key.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+            }
             // Don't copy a value that won't stay.
             if let Job::Best(most, _) = self.job
                 && self.rows.len() >= most
