@@ -63,7 +63,8 @@ def cursor(port):
     with snowflake.connector.connect(
         account="snowmock",
         user="tester",
-        password="snowmock",  # snowmock accepts any password
+        # snowmock accepts any credentials; this is not a secret.
+        password=os.environ.get("SNOWMOCK_PASSWORD", "tester"),
         host="127.0.0.1",
         port=port,
         protocol="http",

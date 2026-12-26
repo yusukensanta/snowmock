@@ -5,8 +5,8 @@ shop:
       type: snowflake
       account: snowmock
       user: tester
-      # snowmock accepts any password.
-      password: snowmock
+      # snowmock accepts any credentials; this is not a secret.
+      password: "{{ env_var('SNOWMOCK_PASSWORD', 'tester') }}"
       host: 127.0.0.1
       port: "{{ env_var('SNOWMOCK_PORT') | as_number }}"
       protocol: http
