@@ -1,0 +1,244 @@
+-- Exceptions and handlers, recorded as the blocks are.
+create or replace table rt (a int, b int)
+=> ok
+insert into rt values (1,10),(2,20),(3,30)
+=> [[3]] NUMBER(19,0)
+create or replace table rq (a int, b varchar)
+=> ok
+insert into rq values (2,'y')
+=> [[1]] NUMBER(19,0)
+
+declare e exception (-20002, 'mine'); begin raise e; end
+=> ERR -20002 P0001 Uncaught exception of type 'E' on line 1 at position 44 : mine
+declare e exception; begin raise e; end
+=> ERR -20000 P0001 Uncaught exception of type 'E' on line 1 at position 27
+declare e exception (-20002); begin raise e; end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 27 unexpected ')'.
+declare e exception ('mine'); begin raise e; end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 21 unexpected ''mine''.
+declare e exception (-1, 'x'); begin raise e; end
+=> ERR 92207 P0000 SQL compilation error: error line 1 at position 8\n Invalid error code '-1'. Must be between -20,999 and -20,000
+declare e exception (-20000, 'x'); begin raise e; end
+=> ERR 92207 P0000 SQL compilation error: error line 1 at position 8\n Invalid error code '-20,000'. Must be between -20,999 and -20,000
+declare e exception (-20999, 'x'); begin raise e; end
+=> ERR 92207 P0000 SQL compilation error: error line 1 at position 8\n Invalid error code '-20,999'. Must be between -20,999 and -20,000
+declare e exception (-21000, 'x'); begin raise e; end
+=> ERR 92207 P0000 SQL compilation error: error line 1 at position 8\n Invalid error code '-21,000'. Must be between -20,999 and -20,000
+declare e exception (20002, 'x'); begin raise e; end
+=> ERR 92207 P0000 SQL compilation error: error line 1 at position 8\n Invalid error code '20,002'. Must be between -20,999 and -20,000
+declare e exception (-20002, 'a' || 'b'); begin raise e; end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 33 unexpected '||'.
+begin let e exception (-20002, 'x'); raise e; end
+=> ERR -20002 P0001 Uncaught exception of type 'E' on line 1 at position 37 : x
+begin raise nosuch; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 12\ninvalid identifier 'NOSUCH'
+begin raise; end
+=> ERR 92204 P0000 SQL compilation error: error line 1 at position 6\nRAISE without specifying exception only allowed inside a handler.
+begin raise statement_error; end
+=> ERR -20000 P0001 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 6
+begin raise other; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 12\ninvalid identifier 'OTHER'
+declare e exception (-20002, 'mine'); begin raise e; exception when e then return sqlcode || '|' || sqlstate || '|' || sqlerrm; end
+=> [["-20002|P0001|mine"]] VARCHAR(134217728)
+declare e exception (-20002, 'mine'); begin raise e; exception when other then return sqlcode || '|' || sqlstate || '|' || sqlerrm; end
+=> [["-20002|P0001|mine"]] VARCHAR(134217728)
+declare e exception (-20002, 'mine'); f exception (-20003, 'f'); begin raise e; exception when f then return 'f'; end
+=> ERR -20002 P0001 Uncaught exception of type 'E' on line 1 at position 71 : mine
+declare e exception (-20002, 'mine'); f exception (-20003, 'f'); begin raise e; exception when f or e then return 'both'; end
+=> [["both"]] VARCHAR(134217728)
+declare e exception (-20002, 'mine'); begin raise e; exception when e then return 1; when e then return 2; end
+=> [[1]] NUMBER(1,0)
+declare e exception (-20002, 'mine'); begin raise e; exception when other then return 1; when e then return 2; end
+=> ERR 92203 P0000 SQL compilation error: error line 1 at position 63\nThe OTHER handler must be the last handler
+begin select 1/0; exception when statement_error then return sqlcode || '|' || sqlstate || '|' || sqlerrm; end
+=> [["100051|22012|Division by zero"]] VARCHAR(134217728)
+begin select 1/0; exception when expression_error then return 1; end
+=> ERR 100051 22012 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 6 : Division by zero
+begin let x := 1/0; exception when expression_error then return sqlcode || '|' || sqlstate || '|' || sqlerrm; end
+=> [["100051|22012|Division by zero"]] VARCHAR(134217728)
+begin let x := 1/0; exception when statement_error or expression_error then return 'any'; end
+=> [["any"]] VARCHAR(134217728)
+begin select nosuch; exception when other then return sqlcode || '|' || sqlstate || '|' || sqlerrm; end
+=> [["904|42000|SQL compilation error: error line 1 at position 7\ninvalid identifier 'NOSUCH'"]] VARCHAR(134217728)
+begin select 1/0; exception when other then raise; end
+=> ERR 100051 22012 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 6 : Division by zero
+declare e exception (-20002, 'mine'); begin raise e; exception when other then raise; end
+=> ERR -20002 P0001 Uncaught exception of type 'E' on line 1 at position 44 : mine
+declare e exception (-20002, 'mine'); begin select 1/0; exception when other then raise e; end
+=> ERR -20002 P0001 Uncaught exception of type 'E' on line 1 at position 82 : mine
+begin select 1/0; exception when other then select nosuch; end
+=> ERR 904 42000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 44 : SQL compilation error: error line 1 at position 7\ninvalid identifier 'NOSUCH'
+begin select 1/0; exception when other then let y := 2; return y; end
+=> [[2]] NUMBER(1,0)
+begin let y := 2; select 1/0; exception when other then return y; end
+=> ERR 603 XX000 SQL execution internal error:\nProcessing aborted due to error 300010:3443530546; incident 4392116.
+snowmock: ERR SNOWMOCK-0001 0A000 reading Y, which a LET of the block made, in a handler of it is not supported by snowmock yet
+declare y int := 2; begin y := 3; select 1/0; exception when other then return y; end
+=> [[3]] NUMBER(38,0)
+begin select 1/0; exception when other then null; end
+=> [[null]] VARCHAR(134217728)
+begin begin select 1/0; exception when other then null; end; return 'after'; end
+=> [["after"]] VARCHAR(134217728)
+begin begin select 1/0; exception when expression_error then null; end; return 'after'; exception when statement_error then return 'outer'; end
+=> [["outer"]] VARCHAR(134217728)
+begin begin select 1/0; end; return 'after'; exception when statement_error then return 'outer ' || sqlerrm; end
+=> [["outer Division by zero"]] VARCHAR(134217728)
+begin return sqlcode; end
+=> [[null]] VARCHAR(134217728)
+begin return sqlerrm; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 13\ninvalid identifier 'SQLERRM'
+begin let sqlcode := 1; return sqlcode; end
+=> ERR 92210 P0000 SQL compilation error: error line 1 at position 6\n Variable with name 'SQLCODE' declared twice.
+begin begin select 1/0; exception when other then null; end; return nvl(sqlcode::varchar, 'null') || nvl(sqlerrm, 'null'); end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 105\ninvalid identifier 'SQLERRM'
+begin select 1/0; exception when other then return sqlcode; end
+=> [["100051"]] VARCHAR(134217728)
+begin select 1/0; exception when other then let c int := sqlcode; let r varchar; select :sqlcode || :sqlstate || :sqlerrm into :r; return r || c; end
+=> [["10005122012Division by zero100051"]] VARCHAR(134217728)
+declare x int := 1/0; begin return 1; exception when other then return 'caught'; end
+=> ERR 100051 22012 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 17 : Division by zero
+
+begin let r varchar := ''; select 1/0; r := r || 'a'; select nosuch; r := r || 'b'; return r; exception when other continue then r := r || 'E'; end
+=> ERR 603 XX000 SQL execution internal error:\nProcessing aborted due to error 300010:3443530546; incident 1363046.
+snowmock: ERR SNOWMOCK-0001 0A000 reading R, which a LET of the block made, in a handler of it is not supported by snowmock yet
+begin let r int := 1; r := 1/0; r := r + 1; return r; exception when expression_error continue then null; end
+=> [[2]] NUMBER(38,0)
+begin let r varchar := ''; select 1/0; return r || 'z'; exception when statement_error continue then r := r || sqlcode; end
+=> ERR 603 XX000 SQL execution internal error:\nProcessing aborted due to error 300010:3443530546; incident 9372799.
+snowmock: ERR SNOWMOCK-0001 0A000 reading R, which a LET of the block made, in a handler of it is not supported by snowmock yet
+begin let r varchar := ''; begin select 1/0; r := r || 'in'; end; r := r || 'out'; return r; exception when other continue then r := r || 'E'; end
+=> ERR 603 XX000 SQL execution internal error:\nProcessing aborted due to error 300010:3443530546; incident 7020068.
+snowmock: ERR SNOWMOCK-0001 0A000 reading R, which a LET of the block made, in a handler of it is not supported by snowmock yet
+begin let r varchar := ''; if (1/0 = 1) then r := r || 'then'; else r := r || 'else'; end if; r := r || 'after'; return r; exception when other continue then r := r || 'E'; end
+=> ERR 603 XX000 SQL execution internal error:\nProcessing aborted due to error 300010:3443530546; incident 9224352.
+snowmock: ERR SNOWMOCK-0001 0A000 reading R, which a LET of the block made, in a handler of it is not supported by snowmock yet
+begin let r varchar := ''; if (1 = 1) then select 1/0; r := r || 'then'; end if; r := r || 'after'; return r; exception when other continue then r := r || 'E'; end
+=> ERR 603 XX000 SQL execution internal error:\nProcessing aborted due to error 300010:3443530546; incident 6478744.
+snowmock: ERR SNOWMOCK-0001 0A000 reading R, which a LET of the block made, in a handler of it is not supported by snowmock yet
+declare r varchar := ''; begin select 1/0; r := r || 'a'; return r; exception when other continue then r := r || 'E'; end
+=> [["Ea"]] VARCHAR(134217728)
+declare r varchar := ''; begin select 1/0; r := r || 'a'; return r; exception when other continue then return 'H'; end
+=> [["H"]] VARCHAR(134217728)
+declare r varchar := ''; begin select 1/0; return 'n'; exception when other exit then return 'X'; end
+=> [["X"]] VARCHAR(134217728)
+declare r varchar := ''; e exception (-20002, 'm'); begin raise e; r := r || 'a'; return r; exception when e continue then r := r || 'E'; end
+=> [["Ea"]] VARCHAR(134217728)
+declare r varchar := ''; begin let x := 1/0; return nvl(x::varchar, 'null') || r; exception when other continue then r := r || 'E'; end
+=> [["nullE"]] VARCHAR(134217728)
+declare r varchar := ''; begin select 1/0; return 'n'; exception when other continue then select nosuch; end
+=> ERR 904 42000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 90 : SQL compilation error: error line 1 at position 7\ninvalid identifier 'NOSUCH'
+begin begin transaction; insert into rq values (600, 'a'); select 1/0; exception when other then rollback; return 'rolled'; end
+=> [["rolled"]] VARCHAR(134217728)
+begin begin transaction; insert into rq values (601, 'a'); select 1/0; exception when other then return 'open'; end
+=> ERR 90232 25000 Stored procedure execution error: Scoped transaction started in stored procedure is incomplete and it was rolled back.
+begin insert into rq values (602, 'a'); select 1/0; exception when other then return sqlrowcount; end
+=> [[1]] NUMBER(38,0)
+begin execute immediate 'begin select 1/0; end'; exception when other then return sqlcode || '|' || sqlstate || '|' || sqlerrm; end
+=> [["100051|22012|Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 6 : Division by zero"]] VARCHAR(134217728)
+declare e exception (-20002, 'mine'); begin execute immediate 'declare e exception (-20003, ''inner''); begin raise e; end'; exception when e then return 'e'; when statement_error then return 's ' || sqlcode || sqlerrm; when other then return 'o ' || sqlcode || sqlerrm; end
+=> [["s -20003Uncaught exception of type 'E' on line 1 at position 45 : inner"]] VARCHAR(134217728)
+begin execute immediate 'selec'; exception when statement_error then return sqlcode || '|' || sqlerrm; end
+=> [["1003|SQL compilation error:\nsyntax error line 1 at position 0 unexpected 'selec'."]] VARCHAR(134217728)
+snowmock: [["1003|SQL compilation error:\nsyntax error: sql parser error: Expected: an SQL statement, found: selec at Line: 1, Column: 1"]] VARCHAR(134217728)
+begin execute immediate 'begin return nosuch; end'; exception when other then return sqlcode || '|' || sqlerrm; end
+=> [["904|SQL compilation error: error line 1 at position 13\ninvalid identifier 'NOSUCH'"]] VARCHAR(134217728)
+begin execute immediate null; exception when statement_error then return sqlcode || '|' || sqlerrm; when other then return 'other'; end
+=> [["92238|Executing NULL or empty statement is not permitted."]] VARCHAR(134217728)
+begin let n int; select a into :n from rt; return n; exception when statement_error then return 's' || sqlcode || sqlerrm; when other then return 'o' || sqlcode; end
+=> [["s92219A SELECT INTO statement expects exactly 1 returned row, but got 3."]] VARCHAR(134217728)
+begin let n int; select 'abc' into :n; return n; exception when statement_error then return 's' || sqlcode; when expression_error then return 'e' || sqlcode; end
+=> [["e100038"]] VARCHAR(134217728)
+declare e exception (-20002, 'mine'); begin begin raise e; end; exception when e then return 'outer'; end
+=> [["outer"]] VARCHAR(134217728)
+declare e exception (-20002, 'outer'); begin declare e exception (-20003, 'inner'); begin raise e; end; exception when e then return sqlcode; when other then return 'other ' || sqlcode; end
+=> [["other -20003"]] VARCHAR(134217728)
+begin select 1/0; exception end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 28 unexpected 'end'.
+begin select 1/0; exception when nosuch then return 1; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 33\ninvalid identifier 'NOSUCH'
+begin exception when other then return 1; end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 6 unexpected 'exception'.
+begin null; exception when other then end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 38 unexpected 'end'.
+begin return 1; exception when other then return 2; end;
+=> [[1]] NUMBER(1,0)
+begin select 1/0; exception when other then begin select 1/0; exception when other then return 'nested ' || sqlcode; end; end
+=> [["nested 100051"]] VARCHAR(134217728)
+begin select 1/0; exception when other then begin null; end; return sqlcode; end
+=> [["100051"]] VARCHAR(134217728)
+declare e exception (-20002, 'mine'); begin return e; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 51\ninvalid identifier 'E'
+declare e exception (-20002, 'mine'); e int; begin return 1; end
+=> [[1]] NUMBER(1,0)
+declare statement_error exception (-20002, 'mine'); begin raise statement_error; end
+=> ERR 92210 P0000 SQL compilation error: error line 0 at position -1\n Variable with name 'STATEMENT_ERROR' declared twice.
+begin select 1/0; exception when other then return object_construct('Error type', 'x', 'SQLCODE', sqlcode, 'SQLERRM', sqlerrm, 'SQLSTATE', sqlstate); end
+=> [["{\n  \"Error type\": \"x\",\n  \"SQLCODE\": 100051,\n  \"SQLERRM\": \"Division by zero\",\n  \"SQLSTATE\": \"22012\"\n}"]] OBJECT
+declare e exception (-20002, 'it''s⏎two lines'); begin⏎  raise e;⏎end
+=> ERR -20002 P0001 Uncaught exception of type 'E' on line 3 at position 2 : it's\ntwo lines
+begin select 1/0; exception when other then return typeof(to_variant(sqlcode)) || typeof(to_variant(sqlstate)); end
+=> [["INTEGERVARCHAR"]] VARCHAR(134217728)
+begin let x := sqlcode; return x; end
+=> [[null]] VARCHAR(134217728)
+snowmock: [[null]] NUMBER(38,0)
+begin select 1/0; exception when other then return sqlcode + 1; end
+=> [[100052]] NUMBER(10,0)
+snowmock: [[100052]] NUMBER(38,0)
+begin commit; select 1/0; exception when other then return sqlcode = 100051; end
+=> [[true]] BOOLEAN
+
+declare r varchar := ''; begin select 1/0; r := r || 'a'; select nosuch; r := r || 'b'; return r; exception when other continue then r := r || 'E'; end
+=> [["EaEb"]] VARCHAR(134217728)
+declare r varchar := ''; begin begin select 1/0; r := r || 'in'; end; r := r || 'out'; return r; exception when other continue then r := r || 'E'; end
+=> [["Einout"]] VARCHAR(134217728)
+declare r varchar := ''; begin if (1/0 = 1) then r := r || 'then'; else r := r || 'else'; end if; r := r || 'after'; return r; exception when other continue then r := r || 'E'; end
+=> [["Eafter"]] VARCHAR(134217728)
+declare r varchar := ''; begin if (1 = 1) then select 1/0; r := r || 'then'; end if; r := r || 'after'; return r; exception when other continue then r := r || 'E'; end
+=> [["Ethenafter"]] VARCHAR(134217728)
+declare r varchar := ''; begin case (1/0) when 1 then r := r || 'then'; else r := r || 'else'; end case; r := r || 'after'; return r; exception when other continue then r := r || 'E'; end
+=> [["Eafter"]] VARCHAR(134217728)
+declare r varchar := ''; begin return 1/0; r := r || 'after'; return r; exception when other continue then r := r || 'E'; end
+=> [["Eafter"]] VARCHAR(134217728)
+declare r varchar := ''; begin begin select 1/0; r := r || 'in'; exception when expression_error then r := r || 'x'; end; r := r || 'out'; return r; exception when statement_error continue then r := r || 'E'; end
+=> [["Einout"]] VARCHAR(134217728)
+declare r varchar := ''; begin begin select 1/0; r := r || 'in'; exception when other then raise; end; r := r || 'out'; return r; exception when other continue then r := r || 'E'; end
+=> [["Eout"]] VARCHAR(134217728)
+declare r varchar := ''; x int := 5; begin x := 1/0; return x; exception when other continue then null; end
+=> [[5]] NUMBER(38,0)
+declare r varchar := ''; x int := 5; begin select 1/0 into :x; return x; exception when other continue then null; end
+=> [[5]] NUMBER(38,0)
+declare r varchar := ''; begin select 1/0; return r || nvl(sqlcode::varchar, 'null'); exception when other continue then r := r || 'E'; end
+=> [["Enull"]] VARCHAR(134217728)
+declare r varchar := ''; begin select 1/0; return r; exception when statement_error continue then r := r || 'S'; when other then r := r || 'O'; return r; end
+=> [["S"]] VARCHAR(134217728)
+declare r varchar := ''; begin select 1/0; return r; exception when other continue then begin r := r || 'B'; end; end
+=> [["B"]] VARCHAR(134217728)
+begin return sqlstate; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 13\ninvalid identifier 'SQLSTATE'
+begin begin select 1/0; exception when other then null; end; return nvl(sqlcode::varchar, 'null'); end
+=> [["null"]] VARCHAR(134217728)
+declare e exception; begin raise e; exception when other then return nvl(sqlerrm, 'null') || '|' || sqlcode; end
+=> [["null|-20000"]] VARCHAR(134217728)
+begin raise statement_error; exception when statement_error then return nvl(sqlerrm, 'null') || '|' || sqlcode || sqlstate; end
+=> [["null|-20000P0001"]] VARCHAR(134217728)
+declare e exception (-20001, 'x'); f exception (-20998, 'y'); begin raise f; end
+=> ERR -20998 P0001 Uncaught exception of type 'F' on line 1 at position 68 : y
+declare e exception (-20001, 'x'); f exception (-20001, 'y'); begin raise f; exception when e then return 'e'; when f then return 'f'; end
+=> [["f"]] VARCHAR(134217728)
+declare e exception (-20001, ''); begin raise e; end
+=> ERR -20001 P0001 Uncaught exception of type 'E' on line 1 at position 40 : 
+
+declare r varchar := ''; begin begin select 1/0; r := r || 'in'; exception when other then r := r || 'a'; select nosuch; r := r || 'b'; end; r := r || 'out'; return r; exception when other continue then r := r || '[' || sqlcode || ']'; end
+=> [["a[904]bout"]] VARCHAR(134217728)
+declare r varchar := ''; begin begin select 1/0; r := r || 'in'; exception when other continue then r := r || 'a'; select nosuch; r := r || 'b'; end; r := r || 'out'; return r; exception when other continue then r := r || '[' || sqlcode || ']'; end
+=> [["a[904]binout"]] VARCHAR(134217728)
+declare r varchar := ''; begin begin begin select 1/0; r := r || 'in2'; end; r := r || 'in'; exception when other continue then r := r || 'a'; select nosuch; r := r || 'b'; end; r := r || 'out'; return r; exception when other continue then r := r || '[' || sqlcode || ']'; end
+=> [["a[904]bin2inout"]] VARCHAR(134217728)
+declare r varchar := ''; begin begin declare x int := 1/0; begin r := r || 'in2'; exception when other continue then r := r || 'own'; end; r := r || 'in'; end; r := r || 'out'; return r; exception when other continue then r := r || '[' || sqlcode || ']'; end
+=> [["[100051]in2inout"]] VARCHAR(134217728)
+declare r varchar := ''; begin begin select 1/0; exception when other continue then r := r || sqlcode; end; r := r || nvl(sqlcode::varchar, 'null'); return r; end
+=> [["100051null"]] VARCHAR(134217728)
+declare r varchar := ''; begin select 1/0; exception when other then begin select nosuch; exception when other then r := r || sqlcode; end; r := r || sqlcode; raise; end
+=> ERR 100051 22012 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 31 : Division by zero
+declare r varchar := ''; begin select 1/0; exception when other then begin select nosuch; exception when other then r := r || sqlcode; end; r := r || sqlcode; return r; end
+=> [["904100051"]] VARCHAR(134217728)

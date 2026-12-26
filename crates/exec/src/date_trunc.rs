@@ -38,8 +38,8 @@ use std::sync::Arc;
 use arrow::array::timezone::Tz;
 use arrow::array::{Array, ArrayRef, AsArray};
 use arrow::datatypes::{
-    DataType, Date32Type, Field, FieldRef, Time64NanosecondType, TimeUnit, TimestampNanosecondType,
-    TimestampSecondType,
+    DataType, Date32Type, Field, FieldRef, Int16Type, Time64NanosecondType, TimeUnit,
+    TimestampNanosecondType, TimestampSecondType,
 };
 use arrow::temporal_conversions::as_datetime_with_timezone;
 use datafusion::common::metadata::FieldMetadata;
@@ -54,6 +54,7 @@ use datafusion::logical_expr::{
 use snowmock_core::SfError;
 
 use crate::now::{NTZ_SCALE, SCALE};
+use crate::timestamp_tz::{self, is_timestamp_tz};
 use crate::week::{arity_error, type_error};
 
 const NAME: &str = "snowmock_trunc_part";
@@ -261,6 +262,31 @@ fn cut_timestamp(ns: i64, part: Part, tz: Option<&Tz>, week_start: u8) -> Option
     i64::try_from(instant(wall, tz)?).ok()
 }
 
+/// `TIMESTAMP_TZ` values cut by the wall clocks of their offsets, which stay.
+fn cut_tz(array: &ArrayRef, part: Part, week_start: u8) -> Result<ArrayRef> {
+    let parts = array.as_struct();
+    let instants = parts.column(0).as_primitive::<TimestampNanosecondType>();
+    let offsets = parts.column(1).as_primitive::<Int16Type>();
+    let mut out = Vec::with_capacity(array.len());
+    let mut kept = Vec::with_capacity(array.len());
+    for i in 0..array.len() {
+        let value = (array.is_valid(i) && instants.is_valid(i))
+            .then(|| (instants.value(i), offsets.value(i)));
+        out.push(
+            value
+                .map(|(instant, offset)| {
+                    let offset = i128::from(offset) * 60_000_000_000;
+                    cut_wall(i128::from(instant) + offset, part, week_start)
+                        .and_then(|wall| i64::try_from(wall - offset).ok())
+                        .ok_or_else(out_of_range)
+                })
+                .transpose()?,
+        );
+        kept.push(value.map(|(_, offset)| offset));
+    }
+    timestamp_tz::column(out, kept)
+}
+
 /// A `TIME` (nanoseconds since midnight) cut to `part`, which is under a day.
 fn cut_time(ns: i64, part: Part) -> Option<i64> {
     let step = part.step()?;
@@ -274,6 +300,7 @@ enum Kind {
     Time,
     Ntz,
     Ltz,
+    Tz,
 }
 
 impl Kind {
@@ -283,6 +310,7 @@ impl Kind {
             DataType::Time64(TimeUnit::Nanosecond) => Some(Self::Time),
             DataType::Timestamp(TimeUnit::Nanosecond, None) => Some(Self::Ntz),
             DataType::Timestamp(TimeUnit::Nanosecond, Some(_)) => Some(Self::Ltz),
+            ty if is_timestamp_tz(ty) => Some(Self::Tz),
             _ => None,
         }
     }
@@ -361,6 +389,8 @@ impl ExprPlanner for Planner {
                 &column.name
             }
             other => {
+                // A part in the second place is a column that isn't there.
+                value.get_type(schema)?;
                 return Err(compile_error(
                     "002150",
                     &format!(
@@ -482,6 +512,7 @@ impl ScalarUDFImpl for TruncPart {
                     .with_timezone_opt(zone.clone());
                 Arc::new(cut)
             }
+            ty if is_timestamp_tz(ty) => cut_tz(&array, part, self.week_start)?,
             other => return internal_err!("{NAME} takes a date, time or timestamp, not {other}"),
         };
         Ok(match value {

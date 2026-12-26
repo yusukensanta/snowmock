@@ -1,0 +1,501 @@
+-- Procedures, recorded as the blocks are.
+create schema verify_udf
+=> ok
+use schema verify_udf
+=> ok
+create or replace table rt (a int, b int)
+=> ok
+insert into rt values (1,10),(2,20),(3,30)
+=> [[3]] NUMBER(19,0)
+create or replace table rq (a int, b varchar)
+=> ok
+insert into rq values (2,'y')
+=> [[1]] NUMBER(19,0)
+
+begin create or replace procedure c1(a int) returns int language sql as 'begin return a + 1; end'; return 1; end
+=> [[1]] NUMBER(1,0)
+call c1(5)
+=> [[6]] NUMBER(38,0)
+call c1(1.6)
+=> [[3]] NUMBER(38,0)
+call c1('7')
+=> [[8]] NUMBER(38,0)
+call c1(null)
+=> [[null]] NUMBER(38,0)
+call c1()
+=> [["VERIFY_UDF"]] VARCHAR(134217728)
+snowmock: ERR 1044 42P13 SQL compilation error: error line 1 at position 0\nInvalid argument types for function 'C1': ()
+call c1(1, 2)
+=> ERR 939 22023 SQL compilation error: error line 0 at position -1\ntoo many arguments for function [C1(1, 2)] expected 1, got 2
+call c1(a => 3)
+=> [[4]] NUMBER(38,0)
+call c1(b => 3)
+=> ERR 944 42601 SQL compilation error: error line 0 at position -1\nnamed arguments [B] do not match any signature for function C1
+call c1('x')
+=> ERR 100038 22018 Numeric value 'x' is not recognized
+call nosuch(1)
+=> ERR 2139 02000 SQL compilation error:\nUnknown function NOSUCH.
+call c1(1 + 1)
+=> [[3]] NUMBER(38,0)
+call c1((select max(a) from rt))
+=> [[4]] NUMBER(38,0)
+call VERIFY_UDF.c1(2)
+=> [[3]] NUMBER(38,0)
+begin create or replace procedure c2(a int, b varchar default 'd', c int default 5) returns varchar language sql as 'begin return a || b || c; end'; return 1; end
+=> [[1]] NUMBER(1,0)
+call c2(1)
+=> [["1d5"]] VARCHAR(134217728)
+call c2(1, 'x')
+=> [["1x5"]] VARCHAR(134217728)
+call c2(1, c => 9)
+=> ERR 943 42601 SQL compilation error: error line 1 at position 5\nillegal mixing of named and positional arguments for function C2
+call c2(c => 9, a => 1)
+=> [["1d9"]] VARCHAR(134217728)
+begin create or replace procedure c3() returns varchar language sql as 'begin select 1; end'; return 1; end
+=> [[1]] NUMBER(1,0)
+call c3()
+=> [[null]] VARCHAR(134217728)
+begin create or replace procedure c4() returns int language sql as 'begin return ''abc''; end'; return 1; end
+=> [[1]] NUMBER(1,0)
+call c4()
+=> ERR 100038 22018 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 13 : Numeric value 'abc' is not recognized
+begin create or replace procedure c5() returns number(5,1) language sql as 'begin return 1.26; end'; return 1; end
+=> [[1]] NUMBER(1,0)
+call c5()
+=> [[1.3]] NUMBER(5,1)
+begin create or replace procedure c6() returns varchar(2) language sql as 'begin return ''abc''; end'; return 1; end
+=> [[1]] NUMBER(1,0)
+call c6()
+=> ERR 100078 22000 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 13 : String 'abc' is too long and would be truncated
+begin create or replace procedure c7(a varchar(2), n number(5,1), d date) returns varchar language sql as 'begin return a || n || d; end'; return 1; end
+=> [[1]] NUMBER(1,0)
+call c7('abc', 1.26, '2024-01-02')
+=> [["abc1.32024-01-02"]] VARCHAR(134217728)
+call c7('ab', 1.26, '2024-01-02')
+=> [["ab1.32024-01-02"]] VARCHAR(134217728)
+call c7('ab', 1.26, 'x')
+=> ERR 100040 22007 Date 'x' is not recognized
+begin create or replace procedure c8(a int) returns varchar language sql as 'begin insert into rq values (:a, ''p''); return sqlrowcount; end'; return 1; end
+=> [[1]] NUMBER(1,0)
+call c8(800)
+=> [[1]] NUMBER(38,0)
+snowmock: [["1"]] VARCHAR(134217728)
+begin call c8(801); return sqlrowcount; end
+=> [[null]] VARCHAR(134217728)
+declare r varchar; begin call c8(802) into :r; return r; end
+=> ERR 100039 22003 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 25 : Numeric value '1' is out of range
+snowmock: [["1"]] VARCHAR(134217728)
+declare r varchar; begin call c8(803) into r; return r; end
+=> ERR 100039 22003 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 25 : Numeric value '1' is out of range
+snowmock: [["1"]] VARCHAR(134217728)
+declare r resultset; begin r := (call c8(804)); return table(r); end
+=> [[1]] NUMBER(38,0)
+snowmock: [["1"]] VARCHAR(134217728)
+declare n int := 5; r int; begin call c1(:n) into r; return r; end
+=> [[6]] NUMBER(38,0)
+declare n int := 5; r int; begin call c1(n) into r; return r; end
+=> ERR 904 42000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 33 : SQL compilation error: error line 1 at position 8\ninvalid identifier 'N'
+begin delete from rq where b = 'p'; return 1; end
+=> [[1]] NUMBER(1,0)
+begin let x := (call c1(1)); return x; end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 21 unexpected 'c1'.
+snowmock: ERR 1003 42000 SQL compilation error:\nsyntax error: sql parser error: Expected: ), found: c1 at Line: 1, Column: 15
+begin return c1(1); end
+=> ERR 2139 02000 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 13 : SQL compilation error:\nUnknown function C1.
+select c1(1)
+=> ERR 2139 02000 SQL compilation error:\nUnknown function C1.
+
+begin create or replace procedure d1() returns table (x int, y varchar) language sql as 'declare r resultset; begin r := (select a, b from rt order by a); return table(r); end'; return 1; end
+=> [[1]] NUMBER(1,0)
+call d1()
+=> ERR 92230 42804 Stored procedure execution error: data type of returned table does not match expected returned table type
+begin create or replace procedure d2() returns table () language sql as 'declare r resultset; begin r := (select a, b from rt order by a); return table(r); end'; return 1; end
+=> [[1]] NUMBER(1,0)
+call d2()
+=> [[1,10],[2,20],[3,30]] NUMBER(38,0), NUMBER(38,0)
+select * from table(d1()) order by 1
+=> ERR 92230 42804 Stored procedure execution error on line 1 position 20: Stored procedure execution error: data type of returned table does not match expected returned table type
+snowmock: ERR 92230 42804 Stored procedure execution error: data type of returned table does not match expected returned table type
+select x + 1 as z from table(d1()) where x > 1 order by 1
+=> ERR 92230 42804 Stored procedure execution error on line 1 position 29: Stored procedure execution error: data type of returned table does not match expected returned table type
+snowmock: ERR 92230 42804 Stored procedure execution error: data type of returned table does not match expected returned table type
+select * from table(d2()) order by 1
+=> ERR 1175 42000 SQL compilation error: Invalid stored procedure 'D2' in FROM clause: Return table must declare a nonzero number of columns.
+begin create or replace procedure d3() returns table (x int) language sql as 'declare r resultset; begin r := (select a, b from rt); return table(r); end'; return 1; end
+=> [[1]] NUMBER(1,0)
+call d3()
+=> ERR 92230 42804 Stored procedure execution error: data type of returned table does not match expected returned table type
+begin create or replace procedure d4() returns table (x date) language sql as 'declare r resultset; begin r := (select a from rt); return table(r); end'; return 1; end
+=> [[1]] NUMBER(1,0)
+call d4()
+=> ERR 92230 42804 Stored procedure execution error: data type of returned table does not match expected returned table type
+begin create or replace procedure d5() returns table (x number(5,1)) language sql as 'declare r resultset; begin r := (select 1.26 as q); return table(r); end'; return 1; end
+=> [[1]] NUMBER(1,0)
+call d5()
+=> [[1.3]] NUMBER(5,1)
+begin create or replace procedure d6() returns table (x int) language sql as 'begin return 5; end'; return 1; end
+=> [[1]] NUMBER(1,0)
+call d6()
+=> ERR 92225 P0000 SQL compilation error: error line 1 at position 6\n Declared return type 'TABLE' is incompatible with actual return type 'SCALAR'
+begin create or replace procedure d7() returns int language sql as 'declare r resultset; begin r := (select a from rt); return table(r); end'; return 1; end
+=> [[1]] NUMBER(1,0)
+call d7()
+=> ERR 92225 P0000 SQL compilation error: error line 1 at position 52\n Declared return type 'SCALAR' is incompatible with actual return type 'TABLE'
+begin create or replace procedure d8() returns table (x int) language sql as 'begin null; end'; return 1; end
+=> [[1]] NUMBER(1,0)
+call d8()
+=> ERR 92222 P0000 SQL compilation error: stored procedure is missing a return statement
+select * from table(c3())
+=> ERR 2142 42601 SQL compilation error:\nUnknown table function C3
+declare r resultset; begin r := (call d1()); let s varchar := ''; for q in r do s := s || q.x; end for; return s; end
+=> ERR 92230 42804 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 33 : Stored procedure execution error: data type of returned table does not match expected returned table type
+snowmock: ERR 92230 42804 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 32 : Stored procedure execution error: data type of returned table does not match expected returned table type
+begin create or replace procedure e1(a int) returns int language sql as 'begin a := a + 1; return a; end'; return 1; end
+=> [[1]] NUMBER(1,0)
+call e1(1)
+=> [[2]] NUMBER(38,0)
+begin create or replace procedure e2(a int) returns int language sql as 'declare a int := 9; begin return a; end'; return 1; end
+=> ERR 92210 P0000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 6 : SQL compilation error: error line 1 at position 8\n Variable with name 'A' declared twice.
+snowmock: [[1]] NUMBER(1,0)
+call e2(1)
+=> ERR 2139 02000 SQL compilation error:\nUnknown function E2.
+snowmock: ERR 92210 P0000 SQL compilation error: error line 1 at position 8\n Variable with name 'A' declared twice.
+begin create or replace procedure e3(a int) returns int language sql as 'begin let a := 9; return a; end'; return 1; end
+=> [[1]] NUMBER(1,0)
+call e3(1)
+=> ERR 92210 P0000 SQL compilation error: error line 1 at position 6\n Variable with name 'A' declared twice.
+begin create or replace procedure e4(n int) returns int language sql as 'begin if (n <= 1) then return 1; end if; let r int; call e4(:n - 1) into r; return r + 1; end'; return 1; end
+=> [[1]] NUMBER(1,0)
+call e4(5)
+=> [[5]] NUMBER(38,0)
+begin create or replace procedure e5(n int) returns int language sql as 'begin select 1/0; return 1; end'; return 1; end
+=> [[1]] NUMBER(1,0)
+call e5(5)
+=> ERR 100051 22012 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 6 : Division by zero
+begin call e5(5); return 1; end
+=> ERR 100051 22012 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 6 : Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 6 : Division by zero
+begin call e5(5); return 1; exception when statement_error then return sqlcode || '|' || sqlerrm; end
+=> [["100051|Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 6 : Division by zero"]] VARCHAR(134217728)
+begin create or replace procedure e6(a int) returns int language sql as 'begin return a + b; end'; return 1; end
+=> [[1]] NUMBER(1,0)
+call e6(5)
+=> ERR 904 42000 SQL compilation error: error line 1 at position 17\ninvalid identifier 'B'
+begin create or replace procedure e7(a int) returns int language sql as 'begin return a + ; end'; return 1; end
+=> ERR 1003 42000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 6 : SQL compilation error:\nsyntax error line 1 at position 17 unexpected ';'.
+snowmock: [[1]] NUMBER(1,0)
+begin create or replace procedure e8(a int) returns int language sql as 'select 1'; return 1; end
+=> ERR 1003 42000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 6 : SQL compilation error:\nsyntax error line 3 at position 4 unexpected '<EOF>'.
+snowmock: ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 0 unexpected 'select'.
+begin create or replace procedure e8(a int) returns int language sql as 'return a;'; return 1; end
+=> ERR 1003 42000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 6 : SQL compilation error:\nsyntax error line 1 at position 0 unexpected 'return'.
+snowmock: ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 0 unexpected 'return'.
+begin create or replace procedure e9(a int) returns int language sql as $q$ begin return a; end $q$; return 1; end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 72 unexpected '$q'.\nsyntax error line 1 at position 89 unexpected 'a'.
+snowmock: [[1]] NUMBER(1,0)
+create or replace procedure f1(a int) returns int language sql as begin return a * 2; end
+=> ok
+call f1(4)
+=> [[8]] NUMBER(38,0)
+create or replace procedure f2(a varchar) returns varchar language sql as 'begin return ''v''; end'
+=> ok
+create or replace procedure f2(a int) returns varchar language sql as 'begin return ''i''; end'
+=> ok
+call f2(1)
+=> [["i"]] VARCHAR(134217728)
+call f2('1')
+=> [["v"]] VARCHAR(134217728)
+call f2(1.5)
+=> [["i"]] VARCHAR(134217728)
+call f2(null)
+=> [["i"]] VARCHAR(134217728)
+create or replace procedure f3() returns int not null language sql as 'begin return null; end'
+=> ok
+call f3()
+=> [[null]] NUMBER(0,0)
+snowmock: [[null]] NUMBER(38,0)
+create or replace procedure f4() returns varchar language sql execute as caller as 'begin let r varchar; select current_schema() into :r; return r; end'
+=> ok
+call f4()
+=> [["VERIFY_UDF"]] VARCHAR(134217728)
+create or replace procedure f5() returns varchar language javascript as 'return 1;'
+=> ok
+
+create or replace procedure g1() returns varchar language sql as 'begin set gv = 5; return $gv; end'
+=> ERR 2211 02000 SQL compilation error: error line 1 at position 25\nSession variable '$GV' does not exist
+snowmock: ok
+call g1()
+=> ERR 2139 02000 SQL compilation error:\nUnknown function G1.
+snowmock: ERR 90236 42601 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 6 : Stored procedure execution error: Unsupported statement type 'SET'.
+create or replace procedure g2() returns varchar language sql as 'begin set gv = 5; return 1; end'
+=> ok
+call g2()
+=> ERR 90236 42601 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 6 : Stored procedure execution error: Unsupported statement type 'SET'.
+create or replace procedure g3() returns varchar language sql execute as caller as 'begin set gv = 5; return 1; end'
+=> ok
+call g3()
+=> [["1"]] VARCHAR(134217728)
+select $gv
+=> [[5]] NUMBER(1,0)
+create or replace procedure g4() returns varchar language sql as 'begin return $gv; end'
+=> ok
+call g4()
+=> ERR 90244 42601 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 13 : Use of session variable '$GV' is not allowed in owners rights stored procedure
+create or replace procedure g5() returns varchar language sql execute as caller as 'begin return $gv; end'
+=> ok
+call g5()
+=> [["5"]] VARCHAR(134217728)
+create or replace procedure g6() returns varchar language sql as 'begin use schema information_schema; return 1; end'
+=> ok
+call g6()
+=> ERR 90236 42601 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 6 : Stored procedure execution error: Unsupported statement type 'USE'.
+create or replace procedure g7() returns varchar language sql as 'begin let r varchar; select $gv into :r; return r; end'
+=> ok
+call g7()
+=> ERR 90244 42601 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 21 : Use of session variable '$GV' is not allowed in owners rights stored procedure
+create or replace procedure g8() returns varchar language sql as 'begin alter session set timezone = ''UTC''; return 1; end'
+=> ok
+call g8()
+=> ERR 90236 42601 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 6 : Stored procedure execution error: Unsupported statement type 'ALTER_SESSION'.
+create or replace procedure g9() returns varchar language sql as 'begin begin transaction; insert into rq values (900, ''t''); commit; return 1; end'
+=> ok
+call g9()
+=> [["1"]] VARCHAR(134217728)
+create or replace procedure h1() returns varchar language sql as 'begin insert into rq values (901, ''t''); return 1; end'
+=> ok
+begin begin transaction; call h1(); rollback; return (select count(*) from rq where a = 901); end
+=> [[0]] NUMBER(18,0)
+snowmock: [[0]] NUMBER(38,0)
+create or replace procedure h2() returns varchar language sql as 'begin insert into rq values (902, ''t''); commit; return 1; end'
+=> ok
+begin begin transaction; call h2(); return 1; end
+=> ERR 90232 25000 Stored procedure execution error: Scoped transaction started in stored procedure is incomplete and it was rolled back.
+begin delete from rq where b = 't'; return sqlrowcount || ''; end
+=> [["1"]] VARCHAR(134217728)
+create or replace temporary table tmpq (a int)
+=> ok
+create or replace procedure h3() returns varchar language sql as 'begin return (select count(*) from tmpq); end'
+=> ok
+call h3()
+=> [[0]] NUMBER(18,0)
+snowmock: [["0"]] VARCHAR(134217728)
+create or replace procedure h4() returns varchar language sql as 'begin create or replace temporary table tmpr (a int); return 1; end'
+=> ok
+call h4()
+=> [["1"]] VARCHAR(134217728)
+select count(*) as c from tmpr
+=> [[0]] NUMBER(18,0)
+snowmock: [[0]] NUMBER(38,0)
+create or replace procedure h5() returns varchar language sql as 'begin select 1 as inside; return last_query_id(); end'
+=> ok
+begin select 2 as outside; let r varchar; call h5() into r; return (select max($1) from table(result_scan(:r))); end
+=> [[1]] NUMBER(1,0)
+with w1 as procedure (a int) returns int language sql as 'begin return a * 3; end' call w1(4)
+=> [[12]] NUMBER(38,0)
+snowmock: ERR 1003 42000 SQL compilation error:\nsyntax error: sql parser error: Expected: (, found: procedure at Line: 1, Column: 12
+create or replace procedure h6(a variant, b array, c object, d timestamp_ntz, e boolean, f binary, g float) returns varchar language sql as 'begin return typeof(a) || b[0] || c:k || d || e || g; end'
+=> ok
+call h6('x'::variant, [1], {'k': 2}, '2024-01-02 03:04:05', true, to_binary('ab'), 1.5)
+=> [["VARCHAR122024-01-02 03:04:05.000true1.5"]] VARCHAR(134217728)
+call h6(1::variant, [1], {'k': 2}, '2024-01-02'::date, 'true', to_binary('ab'), 1)
+=> [["INTEGER122024-01-02 00:00:00.000true1"]] VARCHAR(134217728)
+create or replace procedure h7(a int) returns variant language sql as 'begin return a; end'
+=> ok
+call h7(4)
+=> [["4"]] VARIANT
+create or replace procedure h8() returns varchar as 'begin return 1; end'
+=> ok
+call h8()
+=> [["1"]] VARCHAR(134217728)
+call h8() into r
+=> ERR 1138 42601 SQL compilation error: error line 1 at position 10 INTO clause is not allowed in this context
+drop procedure h8()
+=> ok
+call h8()
+=> ERR 2139 02000 SQL compilation error:\nUnknown function H8.
+create or replace procedure i1(a int) returns int language sql strict as 'begin return 5; end'
+=> ok
+call i1(null)
+=> ERR 100072 22000 NULL result in a non-nullable column
+create or replace procedure i2(a int) returns int language sql as 'begin return a; exception when other then return -1; end'
+=> ok
+call i2(3)
+=> [[3]] NUMBER(38,0)
+create or replace procedure i3(a int) returns int language sql as 'begin insert into rq(a) values (a); return 1; end'
+=> ok
+call i3(3)
+=> ERR 904 42000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 6 : SQL compilation error: error line 1 at position 26\ninvalid identifier 'A'
+create or replace procedure i4(a int) returns int language sql as 'begin insert into rq(a) values (:a); return 1; end'
+=> ok
+call i4(903)
+=> [[1]] NUMBER(38,0)
+
+create or replace procedure j1() returns varchar language sql execute as caller as 'begin let r varchar; select current_schema() into :r; return r; end'
+=> ok
+create or replace procedure j2() returns varchar language sql as 'begin let r varchar; select current_schema() into :r; return r; end'
+=> ok
+create or replace procedure j3() returns varchar language sql execute as caller as 'begin let r varchar; select count(*) into :r from rt; return r; end'
+=> ok
+create or replace procedure j4() returns varchar language sql as 'begin let r varchar; select count(*) into :r from rt; return r; end'
+=> ok
+create or replace procedure j5() returns varchar language sql execute as caller as 'begin use schema information_schema; return 1; end'
+=> ok
+begin use schema information_schema; let a varchar; call verify_udf.j1() into a; use schema verify_udf; return a; end
+=> [["VERIFY_UDF"]] VARCHAR(134217728)
+snowmock: [["INFORMATION_SCHEMA"]] VARCHAR(134217728)
+begin use schema information_schema; let a varchar; call verify_udf.j2() into a; use schema verify_udf; return a; end
+=> [["VERIFY_UDF"]] VARCHAR(134217728)
+use schema information_schema
+=> ok
+call verify_udf.j1()
+=> [["INFORMATION_SCHEMA"]] VARCHAR(134217728)
+call verify_udf.j2()
+=> [["VERIFY_UDF"]] VARCHAR(134217728)
+call verify_udf.j3()
+=> ERR 2003 42S02 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 21 : SQL compilation error:\nObject 'RT' does not exist or not authorized. Your primary role SNOWMOCK_CLAUDE_ROLE must have at least one privilege granted on TABLE RT.
+call verify_udf.j4()
+=> [["3"]] VARCHAR(134217728)
+use schema verify_udf
+=> ok
+call j5()
+=> [["1"]] VARCHAR(134217728)
+begin let r varchar; select current_schema() into :r; return r; end
+=> [["INFORMATION_SCHEMA"]] VARCHAR(134217728)
+use schema verify_udf
+=> ok
+call e4(14)
+=> [[14]] NUMBER(38,0)
+call e4(15)
+=> [[15]] NUMBER(38,0)
+call e4(16)
+=> [[16]] NUMBER(38,0)
+create or replace procedure j6(a int, b int) returns int language sql as 'begin return a - b; end'
+=> ok
+call j6(b => 1, a => 5)
+=> [[4]] NUMBER(38,0)
+call j6(5)
+=> ERR 1044 42P13 SQL compilation error: error line 0 at position -1\nInvalid argument types for function 'J6': (NUMBER(1,0))
+create or replace procedure j7(a int) returns table (x int, y varchar) language sql as 'declare r resultset; begin r := (select a, b::varchar from rt where a >= :a order by a); return table(r); end'
+=> ok
+call j7(2)
+=> [[2,"20"],[3,"30"]] NUMBER(38,0), VARCHAR(134217728)
+select * from table(j7(2)) order by 1
+=> [[2,"20"],[3,"30"]] NUMBER(38,0), VARCHAR(134217728)
+select t.x, u.a from table(j7(2)) t join rt u on u.a = t.x order by 1
+=> [[2,2],[3,3]] NUMBER(38,0), NUMBER(38,0)
+call j7(2) ; 
+=> [[2,"20"],[3,"30"]] NUMBER(38,0), VARCHAR(134217728)
+create or replace procedure j8() returns varchar language sql as 'begin call j6(3, 1); return sqlrowcount; end'
+=> ok
+call j8()
+=> [[null]] NUMBER(0,0)
+snowmock: [[null]] VARCHAR(134217728)
+create or replace procedure j9(a int) returns int language sql as 'begin return case when a > 1 then a else 0 end; end'
+=> ok
+call j9(1)
+=> [[0]] NUMBER(38,0)
+call j9($nosuch)
+=> ERR 2211 02000 SQL compilation error: error line 1 at position 8\nSession variable '$NOSUCH' does not exist
+set pv = 7
+=> ok
+call j9($pv)
+=> [[7]] NUMBER(38,0)
+create or replace procedure k1(t varchar) returns int language sql as 'begin let n int; select count(*) into :n from identifier(:t); return n; end'
+=> ok
+call k1('rt')
+=> [[3]] NUMBER(38,0)
+create or replace procedure k2() returns string language sql as 'begin return ''s''; end'
+=> ok
+call k2()
+=> [["s"]] VARCHAR(134217728)
+create or replace procedure k3() returns int language sql comment = 'x' execute as owner as 'begin return 1; end'
+=> ok
+call k3()
+=> [[1]] NUMBER(38,0)
+create or replace procedure k4() returns float language sql as 'begin return 1; end'
+=> ok
+call k4()
+=> [[1]] FLOAT
+create or replace procedure k5() returns boolean language sql as 'begin return 1; end'
+=> ok
+call k5()
+=> [[true]] BOOLEAN
+create or replace procedure k6() returns date language sql as 'begin return ''2024-01-02''; end'
+=> ok
+call k6()
+=> [["day 19724"]] DATE
+create or replace procedure k7() returns int language sql as 'begin return; end'
+=> ok
+call k7()
+=> [[null]] VARCHAR(134217728)
+
+create or replace procedure g1x() returns varchar language sql as 'begin return current_schema(); end'
+=> ok
+alter procedure g1x() execute as caller
+=> ok
+create or replace procedure g2x() returns varchar language sql execute as restricted caller as 'begin return current_schema(); end'
+=> ok
+create or replace procedure g3x() returns table (x int) language sql as 'declare r resultset; begin insert into rq values (77, ''s''); r := (select 1); return table(r); end'
+=> ok
+select nosuch from table(g3x())
+=> ERR 904 42000 SQL compilation error: error line 1 at position 7\ninvalid identifier 'NOSUCH'
+select * from table(g3x()) where
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 32 unexpected '<EOF>'.
+snowmock: ERR 1003 42000 SQL compilation error:\nsyntax error: sql parser error: Expected: an expression, found: EOF
+select count(*) from rq where a = 77
+=> [[1]] NUMBER(18,0)
+snowmock: [[1]] NUMBER(38,0)
+create or replace procedure g4x() returns table (x int) language sql as 'declare r resultset; begin r := (select 1); return table(r); end'
+=> ok
+begin if ((select count(*) from table(g4x())) > 0) then return 'y'; end if; return 'n'; end
+=> [["y"]] VARCHAR(134217728)
+begin let n int := (select count(*) from table(g4x())); return n; end
+=> [[1]] NUMBER(38,0)
+create or replace table g5x as select * from table(g4x())
+=> ok
+select * from table(g4x()) as q(m)
+=> [[1]] NUMBER(38,0)
+create or replace procedure g6x() returns vector(int, 3) language sql as 'begin return [1,2,3]; end'
+=> ERR 2040 42601 SQL compilation error:\nUnsupported data type 'VECTOR(INT, 3)'.
+snowmock: ok
+create or replace procedure g7x() returns array(int) language sql as 'begin return [1,2]; end'
+=> ok
+create or replace procedure g8x() returns geography language sql as 'begin return ''POINT(1 2)''; end'
+=> ok
+create or replace procedure g9x(a int) returns table (x int) language sql as 'declare r resultset; begin r := (select 1); return table(r); end'
+=> ok
+create or replace procedure g9x(a varchar) returns int language sql as 'begin return 7; end'
+=> ok
+select * from table(g9x('a'))
+=> ERR 1044 42P13 SQL compilation error: error line 1 at position 20\nInvalid argument types for function 'G9X': (VARCHAR(1))
+snowmock: ERR 1044 42P13 SQL compilation error:\nInvalid argument types for function 'G9X': (VARCHAR(1))
+select * from table(g9x(1))
+=> [[1]] NUMBER(38,0)
+create or replace procedure h1x() returns int language sql as 'declare np procedure (x int) returns int as begin return x + 1; end; r int; begin call np(1) into r; return r; end'
+=> ok
+call h1x()
+=> [[2]] NUMBER(38,0)
+snowmock: ERR SNOWMOCK-0001 0A000 a procedure in a block of Snowflake Scripting is not supported by snowmock yet
+create or replace procedure h2x() returns int language sql as 'begin call db..p(1); return 1; end'
+=> ok
+create or replace procedure h3x(x varchar) returns int language sql as 'begin call identifier(:x)(1); return 1; end'
+=> ok
+create or replace procedure h4x() returns int language sql as 'begin for x in array_construct(1,2) do null; end for; return 1; end'
+=> ok
+create or replace procedure h5x(a boolean, b boolean) returns int language sql as 'begin if (a) and (b) then return 1; end if; return 2; end'
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 13 unexpected 'and'.\nsyntax error line 1 at position 33 unexpected '1'.
+snowmock: ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 13 unexpected 'and'.
+create or replace procedure h6x() returns table (x int) language sql as 'begin return table(select 1); end'
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 19 unexpected 'select'.
+create or replace procedure h7x() returns table (x int) language sql as 'declare r resultset; begin r := (select 1.5::float); return table(r); end'
+=> ok
+call h7x()
+=> ERR 92230 42804 Stored procedure execution error: data type of returned table does not match expected returned table type
+create or replace procedure h8x(b varchar default current_schema()) returns varchar language sql as 'begin return b; end'
+=> ok
+call h8x()
+=> [["VERIFY_UDF"]] VARCHAR(134217728)
+call h2x()
+=> ERR 2141 42601 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 6 : SQL compilation error:\nUnknown user-defined function DB.PUBLIC.P.
+snowmock: ERR SNOWMOCK-0001 0A000 a name without its schema (db..name) in a block of Snowflake Scripting is not supported by snowmock yet
+call h5x(true, true)
+=> ERR 2139 02000 SQL compilation error:\nUnknown function H5X.

@@ -9,11 +9,12 @@
 
 use std::ops::ControlFlow;
 
+use crate::walk::{Visit, VisitMut};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, JoinConstraint, JoinOperator,
     Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins, UpdateTableFromKind,
-    Visit, VisitMut, Visitor,
+    Visitor,
 };
 use sqlparser::tokenizer::Location;
 
@@ -265,7 +266,7 @@ pub(crate) fn replace<T: VisitMut>(
     node: &mut T,
     resolve: &dyn Fn(&ObjName) -> Option<SequenceName>,
 ) {
-    let _ = sqlparser::ast::visit_expressions_mut(node, |e| {
+    let _ = crate::walk::visit_expressions_mut(node, |e| {
         if let Expr::Function(f) = e
             && f.name.to_string() == PER_ROW
         {
@@ -279,7 +280,7 @@ pub(crate) fn replace<T: VisitMut>(
 /// place of its name.
 pub(crate) fn required<T: Visit>(node: &T) -> Vec<(ObjName, Location)> {
     let mut found = Vec::new();
-    let _ = sqlparser::ast::visit_expressions(node, |e| {
+    let _ = crate::walk::visit_expressions(node, |e| {
         if let Expr::Function(f) = e
             && f.name.to_string() == PER_ROW
             && let FunctionArguments::List(list) = &f.args

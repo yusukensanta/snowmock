@@ -8,10 +8,10 @@
 
 use std::ops::ControlFlow;
 
+use crate::walk::{VisitMut, visit_expressions, visit_expressions_mut};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, Value,
-    VisitMut, visit_expressions, visit_expressions_mut,
 };
 
 use crate::merge::is_volatile;

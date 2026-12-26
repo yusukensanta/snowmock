@@ -67,3 +67,54 @@ def test_an_error_in_a_block_says_where_it_was(cur):
     with pytest.raises(ProgrammingError, match="Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 13") as error:
         cur.execute("begin return 1/0; end")
     assert error.value.errno == 100051
+
+
+def test_a_block_returns_a_table(cur):
+    cur.execute("""
+        begin
+            let r resultset := (select a, b from t where a < 3 order by a);
+            return table(r);
+        end;
+    """)
+    assert [c.name for c in cur.description] == ["A", "B"]
+    assert cur.fetchall() == [(1, "x"), (2, "y")]
+
+
+def test_a_loop_over_a_cursor_with_a_handler(cur):
+    row = cur.execute("""
+        declare
+            c cursor for select a from t order by a;
+            log varchar default '';
+            odd exception (-20001, 'odd');
+        begin
+            for x in c do
+                if (x.a = 2) then raise odd; end if;
+                log := log || x.a;
+            end for;
+            return log;
+        exception
+            when odd continue then log := log || '!';
+        end;
+    """).fetchone()
+    assert row == ("1!23",)
+
+
+def test_a_procedure(cur):
+    cur.execute("""
+        create procedure total(least int, label varchar default 'sum')
+        returns varchar language sql as
+        $$
+        declare
+            n int;
+        begin
+            select sum(a) into :n from t where a >= :least;
+            return label || ' ' || n;
+        end;
+        $$
+    """)
+    cur.execute("call total(2)")
+    assert [c.name for c in cur.description] == ["TOTAL"]
+    assert cur.fetchone() == ("sum 5",)
+    assert cur.execute("call total(%s, %s)", (1, "all")).fetchone() == ("all 6",)
+    assert cur.callproc("total", (3, "last")) is not None
+    assert cur.fetchone() == ("last 3",)

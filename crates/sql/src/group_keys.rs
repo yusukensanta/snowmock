@@ -8,10 +8,10 @@
 
 use std::ops::ControlFlow;
 
+use crate::walk::{Visit, VisitMut, visit_expressions, visit_expressions_mut};
 use sqlparser::ast::{
     CastKind, DataType, Expr, GroupByExpr, GroupByWithModifier, OrderBy, OrderByKind, Query,
-    Select, SelectItem, SetExpr, TableFactor, TableWithJoins, Value, Visit, VisitMut, Visitor,
-    VisitorMut, visit_expressions_mut,
+    Select, SelectItem, SetExpr, TableFactor, TableWithJoins, Value, Visitor, VisitorMut,
 };
 
 use crate::query::ColumnsOf;
@@ -328,7 +328,7 @@ pub(crate) fn sort_by_alias(query: &mut Query) {
                 aliases.push(alias.value.clone());
             }
         }
-        let _ = sqlparser::ast::visit_expressions(&order.expr, |e| {
+        let _ = visit_expressions(&order.expr, |e| {
             if let Expr::Identifier(id) = e {
                 aliases.push(id.value.clone());
             }

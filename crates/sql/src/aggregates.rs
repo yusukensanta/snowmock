@@ -4,12 +4,13 @@
 
 use std::ops::ControlFlow;
 
+use crate::walk::{Visit, visit_expressions, visit_expressions_mut};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     BinaryOperator, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
     FunctionArgumentClause, FunctionArguments, Ident, ObjectName, ObjectNamePart, OrderByExpr,
-    OrderBySort, Query, Select, SelectItem, SetExpr, TableFactor, Value, Visit, Visitor,
-    WindowFrameBound, WindowSpec, WindowType, visit_expressions, visit_expressions_mut,
+    OrderBySort, Query, Select, SelectItem, SetExpr, TableFactor, Value, Visitor, WindowFrameBound,
+    WindowSpec, WindowType,
 };
 use sqlparser::tokenizer::Location;
 
@@ -132,7 +133,7 @@ impl Visitor for Check {
         let SetExpr::Values(values) = query.body.as_ref() else {
             return ControlFlow::Continue(());
         };
-        sqlparser::ast::visit_expressions(&values.rows, |expr| {
+        crate::walk::visit_expressions(&values.rows, |expr| {
             let counter = match expr {
                 Expr::Function(f) => name_of(f).map(|name| name.value.to_ascii_uppercase()),
                 _ => None,

@@ -8,10 +8,11 @@
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
+use crate::walk::VisitMut;
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     Expr, Query, SetExpr, Statement, TableFactor, TableSample, TableSampleKind, TableSampleMethod,
-    Value, VisitMut, VisitorMut,
+    Value, VisitorMut,
 };
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;
@@ -290,7 +291,7 @@ pub(crate) fn rewrite(query: &mut Query, ctes: &BTreeSet<String>) -> SfResult<()
 }
 
 /// Whether `tree` samples rows, which gives others each time.
-pub(crate) fn is_in(tree: &impl sqlparser::ast::Visit) -> bool {
+pub(crate) fn is_in(tree: &impl crate::walk::Visit) -> bool {
     struct Has;
     impl sqlparser::ast::Visitor for Has {
         type Break = ();

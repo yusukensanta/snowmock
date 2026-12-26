@@ -9,10 +9,10 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 
+use crate::walk::{Visit, visit_relations};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
-    Expr, FunctionArguments, Ident, ObjectName, ObjectNamePart, Query, SetExpr, Visit, Visitor,
-    visit_relations,
+    Expr, FunctionArguments, Ident, ObjectName, ObjectNamePart, Query, SetExpr, Visitor,
 };
 
 use crate::ctes::Ctes;

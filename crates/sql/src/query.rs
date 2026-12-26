@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::walk::{Visit, VisitMut, visit_relations};
 use snowmock_core::Ident as SfIdent;
 use snowmock_core::SfType;
 use snowmock_core::types::MAX_NUMBER_PRECISION;
@@ -36,8 +37,7 @@ use sqlparser::ast::{
     OffsetRows, OneOrManyWithParens, OrderByExpr, OrderByKind, Query, RenameSelectItem, Select,
     SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, TableAlias,
     TableAliasColumnDef, TableFactor, TableWithJoins, TimezoneInfo, Top, TopQuantity, Values,
-    Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions, WindowFrameBound, WindowSpec,
-    WindowType, visit_relations,
+    Visitor, VisitorMut, WildcardAdditionalOptions, WindowFrameBound, WindowSpec, WindowType,
 };
 
 use crate::names::ObjName;
@@ -412,7 +412,7 @@ fn changes_each_time(expr: &Expr) -> bool {
         "seq4",
         "seq8",
     ];
-    sqlparser::ast::visit_expressions(expr, |e| {
+    crate::walk::visit_expressions(expr, |e| {
         let changes = match e {
             Expr::Function(f) => RANDOM.contains(&f.name.to_string().to_ascii_lowercase().as_str()),
             Expr::CompoundIdentifier(ids) => ids
@@ -1397,7 +1397,8 @@ fn minus_as_except(body: &mut SetExpr) {
 
 /// `ORDER BY ALL` sorts by every column, in the order selected. The engine's
 /// parser reads `ALL` there as a name, so the columns are numbered here. With a
-/// `*` their number isn't known yet: the clause stays, and the engine fails.
+/// `*` their number isn't known yet: the clause stays, for `order_by_all.rs` in
+/// `snowmock-exec`.
 fn order_by_all(query: &mut Query) {
     let Some(order_by) = &mut query.order_by else {
         return;
@@ -1633,7 +1634,7 @@ const NEW_VALUES: &[&str] = &[
 /// Whether `expr` can have another value when it is evaluated again: it calls
 /// one of [`NEW_VALUES`] or reads a sequence.
 pub(crate) fn has_new_values(expr: &Expr) -> bool {
-    let calls = sqlparser::ast::visit_expressions(expr, |e| match e {
+    let calls = crate::walk::visit_expressions(expr, |e| match e {
         Expr::Function(f)
             if f.name.0.last().is_some_and(|name| {
                 name.as_ident()
@@ -1670,7 +1671,7 @@ const REPEATED: usize = 40;
 /// than [`REPEATED`] expressions.
 fn is_long_conditional(expr: &Expr) -> bool {
     let (mut length, mut conditional) = (0, false);
-    let long = sqlparser::ast::visit_expressions(expr, |e| {
+    let long = crate::walk::visit_expressions(expr, |e| {
         length += 1;
         conditional |= match e {
             Expr::Case { .. } => true,
@@ -1761,7 +1762,7 @@ fn ignore_nulls(expr: &mut Expr) {
 
 /// Whether `expr` has a `?`, which takes its number from where it stands.
 fn has_anonymous_bind(expr: &Expr) -> bool {
-    let binds = sqlparser::ast::visit_expressions(expr, |e| match e {
+    let binds = crate::walk::visit_expressions(expr, |e| match e {
         Expr::Value(value) if matches!(&value.value, sqlparser::ast::Value::Placeholder(p) if p == "?") => {
             ControlFlow::Break(())
         }
@@ -2670,7 +2671,7 @@ fn json_expr(text: String, ty: &str) -> snowmock_core::SfResult<Expr> {
     let sql = format!("CAST(PARSE_JSON('') AS {ty})");
     let mut expr = engine_expr_of(limits::parse_expr(&sql)?).0;
     let mut literal = Some(string_literal(text));
-    let _ = sqlparser::ast::visit_expressions_mut(&mut expr, |e| {
+    let _ = crate::walk::visit_expressions_mut(&mut expr, |e| {
         if let Expr::Value(v) = e
             && matches!(&v.value, sqlparser::ast::Value::SingleQuotedString(s) if s.is_empty())
             && let Some(literal) = literal.take()
@@ -2715,7 +2716,7 @@ fn substitute<T: VisitMut>(
 ) -> snowmock_core::SfResult<()> {
     let mut positions = Positions::new();
     let mut failure = None;
-    let _ = sqlparser::ast::visit_expressions_mut(node, |e| {
+    let _ = crate::walk::visit_expressions_mut(node, |e| {
         let Expr::Value(v) = e else {
             return ControlFlow::Continue(());
         };
@@ -2765,7 +2766,7 @@ fn substitute_variables<T: VisitMut>(
     value: &dyn Fn(VariableRef<'_>, &Placeholder) -> snowmock_core::SfResult<BindLiteral>,
 ) -> snowmock_core::SfResult<()> {
     let mut failure = None;
-    let _ = sqlparser::ast::visit_expressions_mut(node, |e| {
+    let _ = crate::walk::visit_expressions_mut(node, |e| {
         let mut computed = None;
         let (name, get, at) = match &*e {
             Expr::Value(v) => {
@@ -3048,6 +3049,7 @@ impl SqlQuery {
         crate::group_keys::sort_by_alias(&mut query);
         crate::one_key::rename_further_in(&mut query, self, resolve);
         crate::one_key::uncover_full_names(&mut query, self, resolve);
+        crate::one_key::check_changed_names(&query, self, resolve)?;
         for name in crate::ambiguous::check(&query, columns)? {
             crate::one_key::rename_table(&mut query, &name);
         }
@@ -3073,7 +3075,7 @@ impl SqlQuery {
                 budget,
             },
         );
-        let _ = sqlparser::ast::visit_relations_mut(&mut *query, |rel| {
+        let _ = crate::walk::visit_relations_mut(&mut *query, |rel| {
             if !self.is_cte(rel) {
                 let name = ObjName(
                     rel.0

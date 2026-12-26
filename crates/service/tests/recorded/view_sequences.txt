@@ -1,0 +1,48 @@
+> CREATE SEQUENCE ~q
+ok
+
+> CREATE VIEW ~w AS SELECT column1 x, ~q.NEXTVAL n FROM VALUES (1),(2),(3)
+ok
+
+> select count(*) c, count(distinct n) d from ~w
+[{"C":3,"D":3}]
+
+> select count(*) c, count_if(a.n = b.n) same from ~w a join ~w b on a.x = b.x
+[{"C":3,"SAME":0}]
+
+> with c as (select * from ~w) select count(*) k from c
+[{"K":3}]
+
+> CREATE TABLE ~t (x INT, n INT)
+ok
+
+> insert into ~t select * from ~w
+[{"#rows inserted":3}]
+
+> select count(distinct n) d from ~t
+[{"D":3}]
+
+> CREATE VIEW ~w1 AS SELECT * FROM ~w
+ok
+
+> select count(distinct n) d from ~w1
+[{"D":3}]
+
+> CREATE TABLE ~m (n INT)
+ok
+
+> merge into ~m using ~w s on ~m.n = s.n and exists (select 1 from ~m o where o.n = ~m.n) when not matched then insert (n) values (s.n)
+[]
+snowmock: ERR SNOWMOCK-0001
+
+> CREATE VIEW ~x AS SELECT 7 AS nextval
+ok
+
+> CREATE SEQUENCE ~x_seq
+ok
+
+> CREATE VIEW ~w3 AS SELECT ~x.NEXTVAL n FROM ~x
+ok
+
+> select n from ~w3
+[{"N":7}]

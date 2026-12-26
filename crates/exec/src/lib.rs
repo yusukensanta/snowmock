@@ -35,8 +35,10 @@ mod coerce;
 mod collecting;
 mod comparisons;
 mod concat;
+mod connect_path;
 mod convert_timezone;
 mod correlated;
+mod count_tuples;
 mod date_add;
 mod date_compare;
 mod date_part;
@@ -89,12 +91,14 @@ mod number_format;
 mod number_funcs;
 mod number_text;
 mod on_subqueries;
+mod order_by_all;
 mod outer_refs;
 mod per_row;
 mod percentile;
 mod plan_widths;
 mod probe;
 mod random;
+mod recursive_retry;
 mod recursive_types;
 mod regexp;
 mod regexp_syntax;
@@ -989,7 +993,7 @@ fn context(
         .chain(number_funcs::functions())
         .chain(seeded::functions())
         .chain(sized::functions())
-        .chain(widen::functions())
+        .chain([widen::functions(), connect_path::functions()].concat())
         .chain([
             time_scale::function(),
             timestamp_scale::function(),
@@ -1252,10 +1256,18 @@ async fn plan(
         .execution_props()
         .query_execution_start_time;
     let parse = async || {
-        let planned = match ctx.sql(sql).await {
+        let mut planned = match order_by_all::sql(ctx, sql).await {
             Err(e) => variant::plan_again(ctx, sql, e).await,
             planned => planned,
         };
+        // One column only: Snowflake types the columns together, so with two
+        // the types could depend on which one the engine refused first (#750).
+        if let Err(error) = &planned
+            && let Some(next) = recursive_retry::rewritten(sql, error)
+            && let Ok(retried) = ctx.sql(&next).await
+        {
+            planned = Ok(retried);
+        }
         let (state, plan) = planned?.into_parts();
         let (plan, lists) = list_cells::typed(plan, !columns.is_empty())?;
         Ok((state, plan, lists))
@@ -1271,6 +1283,7 @@ async fn plan(
         .and_then(concat::joined)
         .and_then(collecting::prepare)
         .and_then(|p| variant::rewrite(p, &time.time_zone))
+        .and_then(count_tuples::rewrite)
         .and_then(typed_texts::rewrite)
         .and_then(shift::rewrite)
         .and_then(format_funcs::from_numbers)
