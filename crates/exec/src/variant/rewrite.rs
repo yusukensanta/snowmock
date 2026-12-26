@@ -62,7 +62,14 @@ use crate::{collecting, events, literal, mixed_bytes, sized};
 
 /// Engine functions that hand a value on as it is: the INSERT's wrapper of a
 /// cell, and the marks of a length, a scale or nullability on a conditional.
-const PASS: [&str; 3] = [CELL, "snowmock_width", "snowmock_nullable"];
+const PASS: [&str; 5] = [
+    CELL,
+    "snowmock_width",
+    "snowmock_nullable",
+    // A `DECODE` whose first argument is evaluated once, and what stands for it.
+    crate::decode::LET,
+    crate::decode::SUBJECT,
+];
 
 /// Functions whose result is one of their arguments.
 const MIXED: [&str; 3] = ["coalesce", "nvl", "nvl2"];

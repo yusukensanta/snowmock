@@ -1217,6 +1217,33 @@ fn is_plain_literal(expr: &Expr) -> bool {
     }
 }
 
+/// How many expressions the first argument of a `DECODE` can hold and still be
+/// written once for each search value.
+const REPEATED: usize = 40;
+
+/// Whether `expr` holds a `CASE`, a `DECODE` that is one among them, and more
+/// than [`REPEATED`] expressions.
+fn is_long_conditional(expr: &Expr) -> bool {
+    let (mut length, mut conditional) = (0, false);
+    let long = sqlparser::ast::visit_expressions(expr, |e| {
+        length += 1;
+        conditional |= match e {
+            Expr::Case { .. } => true,
+            Expr::Function(f) => f.name.0.last().is_some_and(|name| {
+                name.as_ident()
+                    .is_some_and(|id| id.value == "snowmock_decode")
+            }),
+            _ => false,
+        };
+        if conditional && length > REPEATED {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    long.is_break()
+}
+
 /// `DECODE(e, s1, r1, …[, default])` as `CASE WHEN e IS NOT DISTINCT FROM s1
 /// THEN r1 … ELSE default END`: Snowflake's `DECODE` is that conditional (a
 /// NULL matches a NULL), typed like a `CASE`; the name is otherwise the
@@ -1261,18 +1288,22 @@ fn decode_case(expr: &mut Expr) {
         return;
     };
     let mut rest: Vec<Expr> = args.collect();
-    // The subject is written once for each search value, which one with a new
-    // value each time can't be. `CASE <subject> WHEN` evaluates it once, but
-    // there a NULL matches nothing, so this is for searches that aren't NULL.
-    // With any other the call is left as it is, and the engine refuses it.
-    let once = rest.len() > 3 && has_new_values(&subject);
-    if once
-        && !rest
+    // The subject is written once for each search value. One with a new value
+    // each time can't be, and one that holds a conditional would make the
+    // statement grow with each level. `CASE <subject> WHEN` evaluates it once,
+    // but there a NULL matches nothing, so this is for searches that aren't
+    // NULL. Otherwise `snowmock-exec` evaluates it once (`decode.rs`).
+    let several = rest.len() > 3;
+    let new_values = several && has_new_values(&subject);
+    let once = new_values
+        && rest
             .iter()
             .take(rest.len() / 2 * 2)
             .step_by(2)
-            .all(is_plain_literal)
-    {
+            .all(is_plain_literal);
+    if several && !once && (new_values || is_long_conditional(&subject)) {
+        rest.insert(0, subject);
+        *expr = call("snowmock_decode", rest);
         return;
     }
     let else_result = if rest.len() % 2 == 1 {
@@ -2461,6 +2492,7 @@ impl SqlQuery {
         crate::unnamed::hide_inner_names(&mut query, columns, budget)?;
         crate::aliases::expand(&mut query, columns)?;
         crate::one_key::rename_further_in(&mut query, self, resolve);
+        crate::one_key::uncover_full_names(&mut query, self, resolve);
         for name in crate::ambiguous::check(&query, columns)? {
             crate::one_key::rename_table(&mut query, &name);
         }
@@ -2877,6 +2909,21 @@ mod tests {
             q.render(&qualify),
             r#"SELECT snowmock_case(CASE WHEN "A" IS NOT DISTINCT FROM 1 THEN 'x' WHEN "A" IS NOT DISTINCT FROM NULL THEN 'n' ELSE 'z' END) AS "DECODE(A, 1, 'X', NULL, 'N', 'Z')", snowmock_case(CASE WHEN "A" IS NOT DISTINCT FROM 1 THEN 'x' END) AS "DECODE(A, 1, 'X')", decode("A", 1) AS "DECODE(A, 1)" FROM "DB"."S"."T""#
         );
+    }
+
+    #[test]
+    fn decode_writes_a_long_or_new_value_once() {
+        let inner = "decode(decode(decode(a, 1, 2, 2, b, c), 1, 2, 2, b, c), 1, 2, 2, b, c)";
+        let sql = query(&format!("select decode({inner}, 1, 'x', 2, 'y') from t")).render(&qualify);
+        assert!(sql.starts_with("SELECT snowmock_decode("), "{sql}");
+        let sql = query("select decode(random(), a, 'x', 2, 'y') from t").render(&qualify);
+        assert!(
+            sql.starts_with("SELECT snowmock_decode(random(), "),
+            "{sql}"
+        );
+        // A short value is planned as a `CASE` that repeats it.
+        let sql = query("select decode(decode(a, 1, 2), 1, 'x', 2, 'y') from t").render(&qualify);
+        assert!(!sql.contains("snowmock_decode"), "{sql}");
     }
 
     #[test]

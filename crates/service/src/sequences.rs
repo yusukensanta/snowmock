@@ -589,6 +589,15 @@ mod tests {
         let texts: BTreeSet<String> = out.rows.iter().map(|r| format!("{:?}", r[0])).collect();
         assert_eq!(texts.len(), 4, "{texts:?}");
         assert_eq!(values(&svc, &token, "select once.nextval"), [[5]]);
+        // Also with a search value that is NULL or no literal.
+        let out = run(
+            &svc,
+            &token,
+            "select decode(once.nextval, null, 'none', v.x + 100, 'far', 'other') \
+             from (values (1), (2)) v(x)",
+        );
+        assert_eq!(out.rows.len(), 2);
+        assert_eq!(values(&svc, &token, "select once.nextval"), [[8]]);
 
         // Describing a statement takes no value.
         let binds = std::collections::BTreeMap::new();
@@ -974,15 +983,6 @@ mod tests {
         run(&svc, &token, "create sequence b");
         run(&svc, &token, "create table filled (x int)");
         run(&svc, &token, "insert into filled values (1)");
-        // A search for NULL needs the subject once for each search value.
-        assert_eq!(
-            failure(
-                &svc,
-                &token,
-                "select decode(a.nextval, 1, 'one', null, 'none', 'other')"
-            ),
-            "SNOWMOCK-0001"
-        );
         run(&svc, &token, "create sequence \"Mixed\" start 3");
         assert_eq!(
             values(

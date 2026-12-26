@@ -27,12 +27,13 @@ use std::sync::Arc;
 
 use arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, RecordBatch, RecordBatchOptions, UInt32Array,
+    new_null_array,
 };
 use arrow::compute::{interleave, take};
-use arrow::datatypes::{DataType, Field, FieldRef, SchemaRef};
+use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion, TreeNodeVisitor};
 use datafusion::common::{Column, DFSchema, ScalarValue, exec_datafusion_err, internal_err};
-use datafusion::error::Result;
+use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::context::ExecutionProps;
 use datafusion::logical_expr::expr::{Case, ScalarFunction};
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
@@ -47,10 +48,11 @@ use datafusion::physical_expr::expressions::Column as PhysicalColumn;
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr, create_physical_expr};
 use datafusion::physical_expr_common::datum::apply_cmp;
+use snowmock_core::SfError;
 
 use crate::guard::EARLY;
 use crate::in_order::only;
-use crate::{chains, inside, ltz};
+use crate::{chains, decode, inside, ltz};
 
 /// How deep conditionals must be nested in an argument for it not to be repeated. With
 /// two, a call over one conditional, such as `COALESCE(COALESCE(a, b), c)`, is planned
@@ -62,6 +64,9 @@ pub(crate) const BETWEEN: &str = "snowmock_between";
 
 /// How the names of the columns start that the engine's `CommonSubexprEliminate` adds.
 const FACTORED: &str = "__common_expr";
+
+/// How the names of the columns start that take the place of a [`decode::Subject`].
+const SUBJECT: &str = "__snowmock_subject_";
 
 /// Whether conditionals are nested [`LEVELS`] deep in `expr`.
 fn is_nested(expr: &Expr) -> bool {
@@ -516,10 +521,17 @@ pub(crate) fn bind(plan: LogicalPlan, props: &ExecutionProps) -> Result<LogicalP
         if !calls && !conditions {
             return Ok(Transformed::new_transformed(node, rewritten));
         }
-        let schema = ltz::input_schema(&node)?;
+        let mut schema = ltz::input_schema(&node)?;
+        add_subjects(&node, &mut schema)?;
         let mut guarded = guarded.into_iter();
         ltz::map_named(node, |e| {
             let e = e.transform_up(|e| match e {
+                Expr::ScalarFunction(f) if subject_of(&f).is_some() => Ok(Transformed::yes(
+                    Expr::Column(Column::new_unqualified(subject_column(&f)?)),
+                )),
+                Expr::ScalarFunction(f) if f.func.name() == decode::LET => {
+                    Ok(Transformed::yes(bound_let(f, &schema, props)?))
+                }
                 Expr::ScalarFunction(f) if is_lazy(&f) => {
                     Ok(Transformed::yes(bound(f, &schema, props)?))
                 }
@@ -598,7 +610,108 @@ fn guard_conditions(
 }
 
 fn is_unbound(expr: &Expr) -> bool {
-    matches!(expr, Expr::ScalarFunction(f) if is_lazy(f))
+    matches!(expr, Expr::ScalarFunction(f)
+        if is_lazy(f) || f.func.name() == decode::LET || subject_of(f).is_some())
+}
+
+/// The value of a `DECODE` that `call` stands for, if it does.
+fn subject_of(call: &ScalarFunction) -> Option<&decode::Subject> {
+    call.func.inner().downcast_ref::<decode::Subject>()
+}
+
+/// The name of the column that takes the place of `call`. One name for each type: a
+/// `DECODE` reads only its own, also inside another.
+fn subject_column(call: &ScalarFunction) -> Result<String> {
+    let Some(subject) = subject_of(call) else {
+        return internal_err!("not a subject");
+    };
+    let mut hasher = std::hash::DefaultHasher::new();
+    subject.field.hash(&mut hasher);
+    Ok(format!("{SUBJECT}{:x}", hasher.finish()))
+}
+
+/// Adds to `schema` the columns that take the place of the subjects in `node`.
+fn add_subjects(node: &LogicalPlan, schema: &mut DFSchema) -> Result<()> {
+    let mut fields: Vec<FieldRef> = Vec::new();
+    node.apply_expressions(|e| {
+        e.apply(|e| {
+            if let Expr::ScalarFunction(f) = e
+                && let Some(subject) = subject_of(f)
+            {
+                let name = subject_column(f)?;
+                if fields.iter().all(|field| field.name() != &name) {
+                    fields.push(Arc::new(Field::clone(&subject.field).with_name(name)));
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+    })?;
+    if !fields.is_empty() {
+        let fields = fields.into_iter().map(|field| (None, field)).collect();
+        schema.merge(&DFSchema::new_with_metadata(
+            fields,
+            std::collections::HashMap::new(),
+        )?);
+    }
+    Ok(())
+}
+
+/// `snowmock_let(subject, body)`, in whose `body` the subject is a column by now, as a call
+/// of [`Lazy`].
+fn bound_let(mut call: ScalarFunction, schema: &DFSchema, props: &ExecutionProps) -> Result<Expr> {
+    let Some(body) = call.args.pop() else {
+        return internal_err!("{} takes two arguments", decode::LET);
+    };
+    // The `AND`s and `OR`s in it are guarded as those anywhere else in an expression.
+    let body = body
+        .transform_down(|e| {
+            let guarded = guard_conditions(e, false, schema, props)?;
+            Ok(guarded)
+        })?
+        .data;
+    let name = body
+        .column_refs()
+        .into_iter()
+        .find(|column| column.name.starts_with(SUBJECT))
+        .map(|column| column.name.clone());
+    call.args.push(body);
+    let volatile = call.args.iter().any(Expr::is_volatile);
+    let (planned, read, mut inputs) = planned(Expr::ScalarFunction(call), schema, props)?;
+    // The subject's column is no input: it gets its values from the first argument.
+    let slot = name
+        .as_ref()
+        .and_then(|name| read.fields().iter().position(|field| field.name() == name));
+    if let Some(slot) = slot {
+        let at = inputs
+            .iter()
+            .position(|e| matches!(e, Expr::Column(c) if Some(&c.name) == name.as_ref()));
+        if let Some(at) = at {
+            inputs.remove(at);
+        } else {
+            return internal_err!("no column {slot} for a subject");
+        }
+    }
+    // The `CASE` compares the value as it was typed when the statement was planned.
+    if let Some(slot) = slot
+        && let Some(call) = planned.downcast_ref::<ScalarFunctionExpr>()
+        && let Some(subject) = call.args().first()
+    {
+        let (now, then) = (subject.return_field(&read)?, read.field(slot));
+        // Its metadata only names the length or scale that it is printed with.
+        if now.data_type() != then.data_type() {
+            return Err(DataFusionError::External(Box::new(SfError::not_supported(
+                format!(
+                    "DECODE of a first argument of {} planned as {}",
+                    now.data_type(),
+                    then.data_type()
+                ),
+            ))));
+        }
+    }
+    let field = planned.return_field(&read)?;
+    let mut lazy = Lazy::new(planned, field, read, volatile);
+    lazy.slot = slot;
+    Ok(ScalarUDF::from(lazy).call(inputs))
 }
 
 /// Whether `call` is one that [`bind`] replaces, and not yet replaced.
@@ -666,6 +779,9 @@ pub(crate) struct Lazy {
     field: FieldRef,
     /// The positions of the columns that each argument reads.
     columns: Vec<Vec<usize>>,
+    /// Where `schema` has the column that the first argument of a
+    /// [`decode::LET`] fills.
+    slot: Option<usize>,
     signature: Signature,
 }
 
@@ -711,6 +827,7 @@ impl Lazy {
             schema,
             field,
             columns,
+            slot: None,
             signature: Signature::user_defined(volatility),
         }
     }
@@ -754,11 +871,13 @@ impl ScalarUDFImpl for Lazy {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let count = args.number_rows;
         let inputs = args.args.into_iter().map(|input| input.into_array(count));
-        let batch = RecordBatch::try_new_with_options(
-            Arc::clone(&self.schema),
-            inputs.collect::<Result<_>>()?,
-            &RecordBatchOptions::new().with_row_count(Some(count)),
-        )?;
+        let inputs = inputs.collect::<Result<Vec<_>>>()?;
+        if let Some(call) = self.call.downcast_ref::<ScalarFunctionExpr>()
+            && call.name() == decode::LET
+        {
+            return evaluate_let(call, &self.schema, self.slot, inputs, count);
+        }
+        let batch = batch_of(Arc::clone(&self.schema), inputs, count)?;
         let Some(call) = self.planned() else {
             return self.call.evaluate(&batch);
         };
@@ -772,6 +891,47 @@ impl ScalarUDFImpl for Lazy {
             first_value(count, call.args().len(), &evaluate)
         }
     }
+}
+
+fn batch_of(schema: SchemaRef, columns: Vec<ArrayRef>, rows: usize) -> Result<RecordBatch> {
+    let options = RecordBatchOptions::new().with_row_count(Some(rows));
+    Ok(RecordBatch::try_new_with_options(
+        schema, columns, &options,
+    )?)
+}
+
+/// The body of `let_call` for `count` rows, its first argument in the column `slot`.
+fn evaluate_let(
+    let_call: &ScalarFunctionExpr,
+    schema: &SchemaRef,
+    slot: Option<usize>,
+    mut columns: Vec<ArrayRef>,
+    count: usize,
+) -> Result<ColumnarValue> {
+    let [subject, body] = let_call.args() else {
+        return internal_err!("{} takes two arguments", decode::LET);
+    };
+    // The first argument reads the other columns, so this one can be NULL to it.
+    let mut open = schema.fields().to_vec();
+    if let Some(slot) = slot {
+        open[slot] = Arc::new(Field::clone(&open[slot]).with_nullable(true));
+        columns.insert(slot, new_null_array(open[slot].data_type(), count));
+    }
+    let open = Arc::new(Schema::new(open));
+    let mut batch = batch_of(Arc::clone(&open), columns, count)?;
+    let value = subject.evaluate(&batch)?.into_array(count)?;
+    if let Some(slot) = slot {
+        let mut columns = batch.columns().to_vec();
+        let expected = open.field(slot).data_type();
+        // Two string or binary arrays of one declared type.
+        columns[slot] = if value.data_type() == expected {
+            value
+        } else {
+            arrow::compute::cast(&value, expected)?
+        };
+        batch = batch_of(open, columns, count)?;
+    }
+    body.evaluate(&batch)
 }
 
 /// Evaluates the argument at a position, for some rows or for all.

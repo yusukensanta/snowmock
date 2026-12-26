@@ -27,6 +27,7 @@ mod branches;
 mod by_row;
 mod byte_funcs;
 mod cast;
+mod cast_names;
 mod chains;
 mod coerce;
 mod collecting;
@@ -902,7 +903,7 @@ fn context(
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(concat::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
-    ctx.register_expr_planner(Arc::new(decode::Planner))
+    ctx.register_expr_planner(Arc::new(decode::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(iff::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
@@ -936,6 +937,7 @@ fn context(
             date_part,
         ])
         .chain(branches::functions())
+        .chain(decode::functions())
         .chain(format_funcs::functions())
         .chain(date_add::functions())
         .chain([interval::function()])
@@ -1036,6 +1038,9 @@ fn register_relations(ctx: &SessionContext) -> SfResult<()> {
 /// Snowflake's `AVG` and `MEDIAN`, in place of the engine's.
 fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     ctx.register_expr_planner(Arc::new(average::Planner::new()))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    // After the planners that look at an argument as it was written.
+    ctx.register_expr_planner(Arc::new(cast_names::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     SessionContext::register_udaf(ctx, average::function());
     SessionContext::register_udaf(ctx, sum::function(sum::Use::Total));
