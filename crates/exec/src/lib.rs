@@ -103,6 +103,7 @@ mod time_scale;
 mod timestamp_scale;
 mod timestamp_tz;
 mod to_boolean;
+mod typed_texts;
 mod tz_compare;
 mod ungrouped;
 mod unions;
@@ -1184,6 +1185,7 @@ async fn plan(
         .and_then(concat::joined)
         .and_then(collecting::prepare)
         .and_then(|p| variant::rewrite(p, &time.time_zone))
+        .and_then(typed_texts::rewrite)
         .and_then(shift::rewrite)
         .and_then(format_funcs::from_numbers)
         .and_then(format_funcs::with_scales)
