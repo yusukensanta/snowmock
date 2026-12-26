@@ -323,7 +323,23 @@ fn coalesce(value: Expr, default: Expr) -> SfResult<Expr> {
 
 /// The aggregate over the rows that have `value` in the column `key`.
 fn conditional(aggregate: &Aggregate, key: &Expr, value: Expr) -> Expr {
-    let condition = Expr::IsNotDistinctFrom(Box::new(key.clone()), Box::new(value));
+    // A string or boolean value decides how the column is read, as Snowflake
+    // does in a `PIVOT` (recorded 2026-12-26, #768): a `BOOLEAN` column beside
+    // a string is its text, and a string column beside a boolean is read as one.
+    // Any other value is read as the column's type.
+    let decides = matches!(
+        &value,
+        Expr::Value(v) if matches!(
+            v.value,
+            sqlparser::ast::Value::SingleQuotedString(_) | sqlparser::ast::Value::Boolean(_)
+        )
+    );
+    let (first, second) = if decides {
+        (value, key.clone())
+    } else {
+        (key.clone(), value)
+    };
+    let condition = Expr::IsNotDistinctFrom(Box::new(first), Box::new(second));
     let case = Expr::Case {
         case_token: AttachedToken::empty(),
         end_token: AttachedToken::empty(),

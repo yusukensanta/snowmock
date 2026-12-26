@@ -125,6 +125,7 @@ impl Function {
             master_token: String::new(),
             context: self.context.clone(),
             parameters: self.session_parameters.clone(),
+            overridden: std::collections::BTreeMap::new(),
             variables: variables::Variables::new(),
             queries: Vec::new(),
             statuses: Arc::default(),

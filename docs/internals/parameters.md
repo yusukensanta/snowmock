@@ -66,10 +66,15 @@ References: [Parameters](https://docs.snowflake.com/en/sql-reference/parameters)
 
 - **In answers**: every login and query answer has the session's `TIMEZONE` among its `parameters`, and for the JDBC driver its `AUTOCOMMIT`. Its form, a boolean, comes from that driver: `SFLoginOutput.getAutoCommit` casts it to one, and without it no login works. The other parameters there are fixed.
 
+## Parameters of one request
+
+The `parameters` of a query request (the Python connector's `statement_parameters`) count for that statement alone (#875). A value is checked as `ALTER SESSION` checks it, but may come as text whatever the parameter's type. A name that is no session parameter is dropped, as at login (the JDBC and Go drivers send `NEW_SQL_FORMAT`). What an `ALTER SESSION` of the same statement or block sets stays.
+
 ## Differences
 
 - **`AUTOCOMMIT` in answers** goes only to the JDBC driver. Snowflake sends it (noted with #255, without the raw answer or the client it was seen with). The Python connector commits at the end of a `with` block unless the server reported `AUTOCOMMIT` as on, so here `with connect(...)` commits what an explicit `BEGIN` opened. On Snowflake it may be rolled back.
   - [ ] To record: the `parameters` of a login answer, and the rows left after `BEGIN; INSERT` in a `with` block.
+- A request that sets `AUTOCOMMIT` to another value than the session's fails with `SNOWMOCK-0001`. Snowflake's handling of a request's parameters, its errors included, is not recorded.
 - `ALTER ACCOUNT SET …` is not supported yet, so the account level always shows defaults.
 - Of the session's parameters, only the `*_INPUT_FORMAT` and `*_OUTPUT_FORMAT` ones ([casts](casts.md)), `TIMEZONE`, `WEEK_START` and `WEEK_OF_YEAR_POLICY` ([weeks](weeks.md)), `AUTOCOMMIT` ([transactions](transactions.md)) and `ERROR_ON_NONDETERMINISTIC_MERGE` and `ERROR_ON_NONDETERMINISTIC_UPDATE` ([merge](merge.md)) change behaviour. The others (`QUERY_TAG` included) only change what `SHOW PARAMETERS` reports.
 - `ALTER SESSION` (#255):

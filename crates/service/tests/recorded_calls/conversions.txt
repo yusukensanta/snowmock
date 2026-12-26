@@ -80,9 +80,7 @@ TO_NUMBER(PARSE_JSON('false'), 10, 2) => ["0.00","0.00","0.00"] NUMBER(10,2)[SB8
 PARSE_JSON('true')::NUMBER(10,2) => ["1.00","1.00","1.00"] NUMBER(10,2)[SB8]
 PARSE_JSON('true')::FLOAT => ["1","1","1"] FLOAT[DOUBLE]
 TRUE::NUMBER(10,2) => ["1.00","1.00","1.00"] NUMBER(10,2)[SB8]
-snowmock: ERR SNOWMOCK-0001
 TRY_CAST(TRUE AS NUMBER) => ERR 1065 22023 SQL compilation error:\nFunction TRY_CAST cannot be used with arguments of types BOOLEAN and NUMBER(38,0)
-snowmock: ERR SNOWMOCK-0001
 TO_NUMBER(o) => ["1","-","0"] NUMBER(38,0)[SB16]
 TO_NUMBER(n) => ["256","-","224"] NUMBER(38,0)[SB2]
 TO_NUMBER(f) => ["2","-","0"] NUMBER(38,0)[SB16]

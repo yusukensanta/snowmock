@@ -668,7 +668,7 @@ pub(super) fn read_values(
     text: &str,
     duplicates: Duplicates,
     strip: bool,
-    found: &mut dyn FnMut(Result<Json, BrokenFile>) -> bool,
+    found: &mut dyn FnMut(Result<Json, BrokenFile>, usize) -> bool,
 ) {
     let mut parser = Parser {
         text,
@@ -723,7 +723,8 @@ pub(super) fn read_values(
         let broken = match value {
             Ok(value) => {
                 row += 1;
-                if !found(Ok(value)) {
+                let end = text.len() - parser.text.len() + parser.pos;
+                if !found(Ok(value), end) {
                     return;
                 }
                 continue;
@@ -745,7 +746,7 @@ pub(super) fn read_values(
             start,
             end,
         };
-        if !found(Err(broken)) {
+        if !found(Err(broken), end) {
             return;
         }
         row += 1;
@@ -832,7 +833,7 @@ fn behind_string(text: &str, from: usize) -> usize {
 /// [`BrokenFile`] for the first value that is not JSON.
 pub fn records(text: &str, duplicates: Duplicates, strip: bool) -> Result<Vec<Json>, BrokenFile> {
     let (mut values, mut broken) = (Vec::new(), None);
-    read_values(text, duplicates, strip, &mut |value| {
+    read_values(text, duplicates, strip, &mut |value, _| {
         match value {
             Ok(value) => values.push(value),
             Err(e) => broken = Some(e),
@@ -862,7 +863,7 @@ pub fn records_all(text: &str, duplicates: Duplicates, strip: bool) -> Readable<
         broken: 0,
     };
     let mut row = 0;
-    read_values(text, duplicates, strip, &mut |value| {
+    read_values(text, duplicates, strip, &mut |value, _| {
         row += 1;
         match value {
             Ok(value) => all.values.push((row, value)),
@@ -880,8 +881,43 @@ pub fn records_all(text: &str, duplicates: Duplicates, strip: bool) -> Readable<
 #[must_use]
 pub fn every_broken(text: &str, duplicates: Duplicates, strip: bool) -> Vec<BrokenFile> {
     let mut all = Vec::new();
-    read_values(text, duplicates, strip, &mut |value| {
+    read_values(text, duplicates, strip, &mut |value, _| {
         all.extend(value.err());
+        true
+    });
+    all
+}
+
+/// What a value of a file is, as far as an `OBJECT` or `ARRAY` column asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shape {
+    /// An object.
+    Object,
+    /// An array.
+    Array,
+    /// JSON `null`.
+    Null,
+    /// A string, a number, `true` or `false`.
+    Other,
+    /// What isn't JSON.
+    Broken,
+}
+
+/// The shape of every value of a file, in its order, and where Snowflake says
+/// that it ends: behind its last byte, and one further for a number or a
+/// word, which it has to read past (recorded 2026-12-26).
+#[must_use]
+pub fn shapes(text: &str, duplicates: Duplicates, strip: bool) -> Vec<(Shape, usize)> {
+    let mut all = Vec::new();
+    read_values(text, duplicates, strip, &mut |value, end| {
+        all.push(match value {
+            Ok(Json::Object(_)) => (Shape::Object, end),
+            Ok(Json::Array(_)) => (Shape::Array, end),
+            Ok(Json::String(_)) => (Shape::Other, end),
+            Ok(Json::Null) => (Shape::Null, end + 1),
+            Ok(_) => (Shape::Other, end + 1),
+            Err(broken) => (Shape::Broken, broken.end),
+        });
         true
     });
     all
