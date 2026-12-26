@@ -9,12 +9,13 @@
 //! refuses before the engine has added its casts, while the types are still
 //! those of the statement.
 
+use crate::typing::TypeOf as _;
 use arrow::datatypes::DataType;
 use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
-use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, Operator, binary_expr};
+use datafusion::logical_expr::{Expr, LogicalPlan, Operator, binary_expr};
 use datafusion::sql::sqlparser::ast::BinaryOperator;
 use snowmock_core::SfError;
 
@@ -120,8 +121,8 @@ fn pair(first: &Expr, value: &Expr, schema: &DFSchema) -> Result<()> {
         return Ok(());
     }
     let (Some(a), Some(b)) = (
-        family(&first.get_type(schema)?),
-        family(&value.get_type(schema)?),
+        family(&first.type_of(schema)?),
+        family(&value.type_of(schema)?),
     ) else {
         return Ok(());
     };
@@ -203,7 +204,7 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
             let query = &q.subquery.subquery;
             let column = Expr::Column(query.schema().columns()[0].clone());
             let types = (
-                family(&q.expr.get_type(schema)?),
+                family(&q.expr.type_of(schema)?),
                 family(query.schema().field(0).data_type()),
             );
             match types {
@@ -243,7 +244,7 @@ fn has_narrow(plan: &LogicalPlan) -> Result<bool> {
                         Expr::Cast(c) => narrow(c.field.data_type()),
                         Expr::TryCast(c) => narrow(c.field.data_type()),
                         Expr::ScalarFunction(_) => {
-                            e.get_type(&DFSchema::empty()).is_ok_and(|t| narrow(&t))
+                            e.type_of(&DFSchema::empty()).is_ok_and(|t| narrow(&t))
                         }
                         _ => false,
                     };

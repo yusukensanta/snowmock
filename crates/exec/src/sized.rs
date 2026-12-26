@@ -119,7 +119,9 @@ impl Sized {
 }
 
 /// The `try` argument of a cast that [`crate::stored_paths`] found on a path
-/// into a stored column: only an object or an array must fit.
+/// into a stored column: only an object or an array must fit. Also the metadata
+/// key of a result column that is such a cast and nothing else, which a column
+/// takes whatever its length, as on Snowflake (recorded 2026-12-26, #843).
 pub(crate) const STORED_PATH: &str = "path";
 
 /// The length, `try` and stored-path arguments, which the rewrites write as

@@ -108,7 +108,7 @@ pub use ddl::duplicate_column;
 pub use ddl_text::{ddl_default, quoted_comment, view_head_comment, view_tail};
 pub use default_value::EngineExpr;
 pub use dynamic::{PivotValues, pivot_columns_error};
-pub use execute_immediate::{StatementText, execute_immediate};
+pub use execute_immediate::{FileStatement, StatementText, execute_immediate, file_statements};
 pub use functions::{
     CALL, ITEM, LIKE_ESCAPE, LIKE_PATTERN, NO_WINDOW, UNKNOWN, UNPIVOT, WINDOW, WINDOW_ONLY,
     is_function, unknown_function,

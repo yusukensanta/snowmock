@@ -12,6 +12,7 @@
 //! for that, while the types are still those of the statement.
 //! [`crate::as_text::no_characters_as_bytes`] finds what is left.
 
+use crate::typing::TypeOf as _;
 use arrow::datatypes::DataType;
 use datafusion::common::NullEquality;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -110,7 +111,7 @@ pub(crate) fn type_name(expr: &Expr, schema: &DFSchema) -> Result<String> {
         return Ok(format!("NUMBER({digits},0)"));
     }
     if matches!(expr, Expr::Literal(..)) {
-        return Ok(cell_type(expr, &expr.get_type(schema)?).to_string());
+        return Ok(cell_type(expr, &expr.type_of(schema)?).to_string());
     }
     let (_, field) = expr.to_field(schema)?;
     if field.data_type().is_binary()
@@ -175,7 +176,7 @@ pub(crate) fn written(expr: &Expr) -> String {
 fn same_kind<'a>(values: impl IntoIterator<Item = &'a Expr>, schema: &DFSchema) -> Result<()> {
     let mut first: Option<(&Expr, DataType)> = None;
     for value in values {
-        let ty = value.get_type(schema)?;
+        let ty = value.type_of(schema)?;
         if is_bytes(&ty).is_none() && !matches!(ty, DataType::Struct(_)) {
             continue;
         }
@@ -253,7 +254,7 @@ pub(crate) fn unlike_columns(
 fn no_mix(function: &str, args: &[&Expr], schema: &DFSchema) -> Result<()> {
     let kinds = args
         .iter()
-        .map(|a| Ok(is_bytes(&a.get_type(schema)?)))
+        .map(|a| Ok(is_bytes(&a.type_of(schema)?)))
         .collect::<Result<Vec<_>>>()?;
     if !(kinds.contains(&Some(true)) && kinds.contains(&Some(false))) {
         return Ok(());
@@ -306,7 +307,7 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
         Expr::InSubquery(q) => {
             let query = &q.subquery.subquery;
             let field = query.schema().field(0);
-            let expected = q.expr.get_type(schema)?;
+            let expected = q.expr.type_of(schema)?;
             match (is_bytes(&expected), is_bytes(field.data_type())) {
                 (Some(a), Some(b)) if a != b => {
                     let column = Expr::Column(query.schema().columns()[0].clone());
@@ -348,7 +349,7 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
                 // Without a pad, only a string can be padded, with spaces.
                 name @ ("lpad" | "rpad") => {
                     let kind = |i: usize| match args.get(i) {
-                        Some(arg) => Ok(is_bytes(&arg.get_type(schema)?)),
+                        Some(arg) => Ok(is_bytes(&arg.type_of(schema)?)),
                         None => Ok::<_, DataFusionError>(Some(false)),
                     };
                     if matches!((kind(0)?, kind(2)?), (Some(a), Some(b)) if a != b) {
@@ -359,7 +360,7 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
                 }
                 // Snowflake's `REPEAT` is an `LPAD` of `''`, says its error.
                 "repeat" => match args.first() {
-                    Some(value) if is_bytes(&value.get_type(schema)?) == Some(true) => {
+                    Some(value) if is_bytes(&value.type_of(schema)?) == Some(true) => {
                         let value = type_name(value, schema)?;
                         let types = format!("VARCHAR(1), NUMBER(19,0), {value}");
                         Err(invalid_arguments("LPAD", &types))
@@ -398,10 +399,10 @@ fn branch(input: &LogicalPlan, index: usize) -> Result<(String, Option<bool>)> {
             expr = &c.expr;
         }
         let schema = p.input.schema();
-        return Ok((type_name(expr, schema)?, is_bytes(&expr.get_type(schema)?)));
+        return Ok((type_name(expr, schema)?, is_bytes(&expr.type_of(schema)?)));
     }
     let column = Expr::Column(input.schema().columns()[index].clone());
-    let ty = column.get_type(input.schema())?;
+    let ty = column.type_of(input.schema())?;
     Ok((type_name(&column, input.schema())?, is_bytes(&ty)))
 }
 
@@ -443,7 +444,7 @@ pub(crate) fn check(plan: &LogicalPlan) -> Result<()> {
             // `EXCEPT` and `INTERSECT` are joins in which NULLs are equal.
             let is_set = join.null_equality == NullEquality::NullEqualsNull;
             for (left, right) in &join.on {
-                if is_set && clash(&left.get_type(&schema)?, &right.get_type(&schema)?) {
+                if is_set && clash(&left.type_of(&schema)?, &right.type_of(&schema)?) {
                     return Err(inconsistent(
                         &type_name(right, &schema)?,
                         &type_name(left, &schema)?,

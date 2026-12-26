@@ -42,7 +42,7 @@ pub(crate) enum Width {
     Binary(u32),
     /// A `TIME` of this scale.
     Time(u8),
-    /// A `TIMESTAMP_LTZ` of this scale.
+    /// A `TIMESTAMP_LTZ` or a `TIMESTAMP_TZ` of this scale.
     Ltz(u8),
     /// A `TIMESTAMP_NTZ` of this scale.
     Ntz(u8),
@@ -84,7 +84,7 @@ impl Width {
             SfType::Varchar { length } => Self::Text(length),
             SfType::Binary { length } => Self::Binary(length),
             SfType::Time { scale } => Self::Time(scale),
-            SfType::TimestampLtz { scale } => Self::Ltz(scale),
+            SfType::TimestampLtz { scale } | SfType::TimestampTz { scale } => Self::Ltz(scale),
             SfType::TimestampNtz { scale } => Self::Ntz(scale),
             SfType::Date => Self::Date,
             _ => Self::Other,
@@ -179,6 +179,7 @@ pub(crate) fn recorded(field: &Field) -> bool {
         DataType::Timestamp(_, None) => now::NTZ_SCALE,
         DataType::Timestamp(_, Some(_)) | DataType::Time32(_) | DataType::Time64(_) => now::SCALE,
         ty if ty.is_string() || ty.is_binary() => sized::LENGTH,
+        ty if crate::timestamp_tz::is_timestamp_tz(ty) => now::SCALE,
         _ => return false,
     };
     field.metadata().contains_key(key)
@@ -219,11 +220,8 @@ pub(crate) fn declared(ty: SfType) -> HashMap<String, String> {
         SfType::Varchar { length } => Some(Width::Text(length)),
         SfType::Binary { length } => Some(Width::Binary(length)),
         SfType::Time { scale } => Some(Width::Time(scale)),
-        SfType::TimestampLtz { scale } => Some(Width::Ltz(scale)),
+        SfType::TimestampLtz { scale } | SfType::TimestampTz { scale } => Some(Width::Ltz(scale)),
         SfType::TimestampNtz { scale } => Some(Width::Ntz(scale)),
-        SfType::TimestampTz { scale } => {
-            return HashMap::from([(now::SCALE.to_string(), scale.to_string())]);
-        }
         _ => None,
     };
     with_width(HashMap::new(), width)
@@ -337,6 +335,7 @@ impl ScalarUDFImpl for Tag {
                 DataType::Time32(_) | DataType::Time64(_) => Width::Time(u8::try_from(n).ok()?),
                 DataType::Timestamp(_, None) => Width::Ntz(u8::try_from(n).ok()?),
                 DataType::Timestamp(_, Some(_)) => Width::Ltz(u8::try_from(n).ok()?),
+                ty if crate::timestamp_tz::is_timestamp_tz(ty) => Width::Ltz(u8::try_from(n).ok()?),
                 _ => Width::Text(n),
             })
         });

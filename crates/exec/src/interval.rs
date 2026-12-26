@@ -13,14 +13,15 @@
 //! unit outside its text with the difference of two timestamps. Elsewhere an
 //! interval isn't supported.
 
+use crate::typing::TypeOf as _;
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::Operator;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
 use datafusion::logical_expr::sqlparser::ast::BinaryOperator;
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ExprSchemable, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
-    Volatility, binary_expr, lit,
+    ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    binary_expr, lit,
 };
 
 use arrow::datatypes::{DataType, TimeUnit};
@@ -315,7 +316,7 @@ fn shown(expr: &Expr, schema: &DFSchema) -> Result<String> {
             format!("INTERVAL {}(9)", unit.strip_suffix('S').unwrap_or(&unit))
         }
         // One timestamp minus another.
-        None if matches!(expr.get_type(schema)?, DataType::Duration(_)) => {
+        None if matches!(expr.type_of(schema)?, DataType::Duration(_)) => {
             "INTERVAL DAY(9) TO SECOND(9)".to_string()
         }
         None => type_name(expr, schema)?,
@@ -340,7 +341,7 @@ fn compared(expr: &RawBinaryExpr, schema: &DFSchema) -> Result<Option<Expr>> {
         (Some(interval), None) => (&expr.right, interval, true),
         _ => return Ok(None),
     };
-    let ty = difference.get_type(schema)?;
+    let ty = difference.type_of(schema)?;
     let DataType::Duration(TimeUnit::Nanosecond) = ty else {
         return Ok(None);
     };
@@ -395,7 +396,7 @@ impl ExprPlanner for Planner {
         let is_typed = |side: Option<(&str, &str)>, expr: &Expr| -> Result<bool> {
             Ok(match side {
                 Some((_, unit)) => !unit.is_empty(),
-                None => matches!(expr.get_type(schema)?, DataType::Duration(_)),
+                None => matches!(expr.type_of(schema)?, DataType::Duration(_)),
             })
         };
         let types = (is_typed(left, &expr.left)?, is_typed(right, &expr.right)?);
