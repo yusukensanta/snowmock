@@ -354,7 +354,16 @@ impl Target {
         };
         if let SfType::Binary { length } = column.ty {
             let length = usize::try_from(length).unwrap_or(usize::MAX);
-            return sized::column_bytes(from, length)
+            // What a VARIANT gave is hexadecimal already.
+            let text = field.data_type().is_string();
+            let encoding = if text { storing.binary_input()? } else { None };
+            let hex = match encoding {
+                Some(encoding) => encoding
+                    .stored(from)
+                    .map_err(|e| self.failed(column, engine_error(&e)))?,
+                _ => Arc::clone(from),
+            };
+            return sized::column_bytes(&hex, length)
                 .map_err(|e| self.failed(column, engine_error(&e)));
         }
         let cast = storing.convert(from, field, to).map_err(|e| {
@@ -588,7 +597,7 @@ fn raw(ty: SfType, values: &ArrayRef, row: usize) -> String {
             })
         }
         (_, stored) if variant::Kind::of(stored).is_some() => {
-            let text = variant::display_at(values, row).ok().flatten();
+            let text = variant::display_at(values, row, None).ok().flatten();
             text.unwrap_or_else(|| "NULL".into())
         }
         _ => shown(values, row),

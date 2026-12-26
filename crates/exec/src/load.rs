@@ -694,6 +694,8 @@ pub struct Columns {
     /// For each name, the arrays with its values, if they are dates, times or
     /// timestamps.
     moments: Vec<Vec<ArrayRef>>,
+    /// For each name, whether its values are bytes, written as hexadecimal.
+    bytes: Vec<bool>,
 }
 
 impl Columns {
@@ -711,6 +713,10 @@ impl Columns {
         formats: &SessionFormats,
     ) -> SfResult<Vec<Option<String>>> {
         let values = &self.values[at];
+        let own = |text: &String| format!("{OWN_TEXT}{text}");
+        if self.bytes[at] && matches!(to, SfType::Binary { .. }) && formats.reads_binary() {
+            return Ok(values.iter().map(|v| v.as_ref().map(own)).collect());
+        }
         let Some(first) = self.moments[at].first() else {
             return Ok(values.clone());
         };
@@ -724,7 +730,6 @@ impl Columns {
             _ => return Ok(values.clone()),
         };
         if reads {
-            let own = |text: &String| format!("{OWN_TEXT}{text}");
             return Ok(values.iter().map(|v| v.as_ref().map(own)).collect());
         }
         if !matches!(to, SfType::Varchar { .. }) {
@@ -966,12 +971,17 @@ pub fn parquet(
             values: Vec::new(),
             rows: 0,
             moments: Vec::new(),
+            bytes: Vec::new(),
         });
     };
     let schema = first.schema();
     let names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
     let mut values = vec![Vec::new(); names.len()];
     let mut moments = vec![Vec::new(); names.len()];
+    let fields = schema.fields().iter();
+    let bytes = fields
+        .map(|f| f.data_type().is_binary() && !binary_as_text)
+        .collect();
     let mut rows = 0;
     for batch in batches {
         rows += batch.num_rows();
@@ -989,6 +999,7 @@ pub fn parquet(
         values,
         rows,
         moments,
+        bytes,
     })
 }
 

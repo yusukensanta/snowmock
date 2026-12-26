@@ -799,8 +799,8 @@ pub fn show_keys(tables: &[Table], kind: &ConstraintKind) -> ShowResult {
                     Value::text(column),
                     key_sequence(at),
                     Value::text(&key.name),
-                    Value::text("false"),
-                    Value::Null,
+                    Value::text(if key.rely { "true" } else { "false" }),
+                    Value::opt_text(key.comment.clone()),
                 ]);
             }
         }
@@ -854,8 +854,8 @@ pub fn show_foreign_keys(
                     Value::text(&c.name),
                     Value::text(key),
                     Value::text("NOT DEFERRABLE"),
-                    Value::text("false"),
-                    Value::Null,
+                    Value::text(if c.rely { "true" } else { "false" }),
+                    Value::opt_text(c.comment.clone()),
                 ]);
             }
         }

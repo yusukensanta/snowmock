@@ -817,7 +817,10 @@ fn is_strict(name: &str) -> bool {
         || FUNCTIONS.iter().any(|f| f.0 == name)
 }
 
-const STRICT: [&str; 25] = [
+const STRICT: [&str; 28] = [
+    "snowmock_compared_day",
+    "snowmock_midnight",
+    "snowmock_div0",
     "snowmock_zulu",
     "snowmock_text",
     "split_part",
@@ -1229,13 +1232,15 @@ fn guard_first(filter: Filter) -> Result<Transformed<LogicalPlan>> {
 
 /// Functions that have a result for all arguments and that Snowflake evaluates
 /// where they are written.
-const PLAIN: [&str; 43] = [
+const PLAIN: [&str; 45] = [
     BETWEEN,
     chains::AND,
     chains::OR,
     chains::AND_IS_TRUE,
     chains::OR_IS_TRUE,
     "snowmock_text",
+    "snowmock_compared_day",
+    "snowmock_midnight",
     "snowmock_try_ltz_cast",
     EARLY,
     "coalesce",
@@ -1394,7 +1399,7 @@ pub(crate) fn own_class(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class
         };
         match binary.op() {
             Divide | Modulo | Plus | Minus | Multiply => match binary.data_type(schema) {
-                // By zero too: that gives infinity or NaN.
+                // A division by anything but a constant is one of `domains`.
                 Ok(ty) if ty.is_floating() => Class::Plain,
                 _ if matches!(binary.op(), Divide | Modulo) && !nonzero(binary.right()) => {
                     Class::Domain
@@ -1479,7 +1484,9 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         | "snowmock_variant_count_key"
         | "snowmock_variant_greatest"
         | "snowmock_variant_least"
-        | "get" => Class::Plain,
+        | "get"
+        // It has a result for every divisor.
+        | "snowmock_float_div0" => Class::Plain,
         "get_path" if literal(1).is_some() => Class::Plain,
         // The cast of a `VARIANT` to the type that the second argument names.
         "snowmock_variant_scalar" => match literal(1).and_then(|to| to.try_as_str().flatten()) {
@@ -1520,6 +1527,10 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         }
         _ if regexp::is_tried(name) => Class::Text,
         _ if FUNCTIONS.iter().any(|f| f.0 == name) => Class::Edge,
+        "snowmock_div0" => Class::Edge,
+        // Of a string, which may be no number.
+        "snowmock_null_if_zero" if are(DataType::is_string) => Class::Number,
+        "snowmock_null_if_zero" | "snowmock_zero_if_null" | "snowmock_square" => Class::Plain,
         "snowmock_neg" | "snowmock_plus" if numbers => Class::Plain,
         _ if numbers && EDGE.contains(&name) => Class::Edge,
         "to_char"
@@ -2518,8 +2529,7 @@ mod tests {
             // Functions with no value for some numbers.
             ("select id from y where q > 0 and sqrt(q - 1) >= 1".into(), &[1, 2, 4]),
             ("select id from y where q > 0 and power(q, -1) > 0.4".into(), &[1, 4, 5]),
-            // A zero divisor of a FLOAT gives infinity or NaN.
-            ("select id from y where q > 0 and 1 / q::float > 0.4 and 1::float / (q - q) > 1".into(), &[1, 4, 5]),
+            ("select id from y where q > 0 and 1 / q::float > 0.4".into(), &[1, 4, 5]),
             ("select id from y where r > 1 and split_part(s, '-', r - 1) = '2024'".into(), &[2]),
             // The condition of an outer join that only the join can evaluate.
             (
@@ -2611,16 +2621,16 @@ mod tests {
             ("+q > 1", Plain),
             ("f * 2 > 1", Plain),
             ("f / 2 > 1", Plain),
-            ("f / 0 > 1", Plain),
+            ("f / 0 > 1", Domain),
             ("q / 2 > 1", Edge),
             ("q / r > 1", Domain),
             ("q % 2 = 1", Edge),
             ("q % r = 1", Domain),
-            ("q / f > 1", Plain),
-            ("f / q > 1", Plain),
-            ("p % f > 1", Plain),
-            ("f % q > 1", Plain),
-            ("s / f > 1", Number),
+            ("q / f > 1", Domain),
+            ("f / q > 1", Domain),
+            ("p % f > 1", Domain),
+            ("f % q > 1", Domain),
+            ("s / f > 1", Domain),
             ("ceil(p) > 1", Plain),
             ("floor(p, 1) > 1", Edge),
             ("round(p) > 1", Edge),
@@ -2886,7 +2896,7 @@ mod tests {
             ),
             ("y.s::date is not null", "TRY_CAST", true),
             ("y.s::date::varchar like '2024%'", "TRY_CAST", true),
-            ("y.q::float / y.q > 0.5", " / ", false),
+            ("y.q::float / y.q > 0.5", "snowmock_try_float_divide(", true),
             ("y.q::varchar = '2'", "snowmock_cast_varchar", false),
             ("y.q * y.id > 0.5", "snowmock_multiply", false),
             ("y.q::float / 2 > 0.5", " / 2", false),

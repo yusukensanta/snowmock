@@ -19,7 +19,7 @@ use snowmock_core::{SfError, SfResult};
 
 use crate::ctes::Ctes;
 use crate::limits::{self, Budget, Planned};
-use crate::query::{ColumnsOf, column_name, number_repeats, parts, repeat_name};
+use crate::query::{ColumnsOf, column_name, names_of_both, number_repeats, parts, repeat_name};
 use crate::using::merges;
 
 /// Starts a made-up alias; a number follows. A column's repeat has the number
@@ -372,7 +372,12 @@ impl Hide<'_> {
                 });
                 Some(names.collect())
             }
-            SetExpr::SetOperation { left, .. } => self.output(left),
+            SetExpr::SetOperation {
+                left,
+                right,
+                set_quantifier,
+                ..
+            } => names_of_both(*set_quantifier, self.output(left)?, || self.output(right)),
             SetExpr::Query(query) => self.columns_of(query),
             _ => None,
         }

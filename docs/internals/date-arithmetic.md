@@ -1,0 +1,69 @@
+# Date arithmetic
+
+`DATEADD` and `DATEDIFF`, and their other names `TIMEADD`, `TIMESTAMPADD`, `TIMEDIFF` and `TIMESTAMPDIFF`, and `+` and `-` with an `INTERVAL`. Recorded on Snowflake 2026-12-26 with about 480 calls (`crates/service/tests/recorded_dates/date_add.txt`), and 131 for intervals (`interval.txt`).
+
+## How Snowflake does it
+
+References: [DATEADD](https://docs.snowflake.com/en/sql-reference/functions/dateadd), [DATEDIFF](https://docs.snowflake.com/en/sql-reference/functions/datediff), [interval constants](https://docs.snowflake.com/en/sql-reference/data-types-datetime#interval-constants).
+
+**The part** is a string literal or a word, quoted or not, with the spellings that `DATE_TRUNC` takes (`yy`, `qtr`, `mm`, `wk`, `dd`, `hh`, `mi`, `ns`, …). The parts of `DATE_PART` that are no length of time, such as `dayofweek`, `weekiso` and `epoch`, are `002151`. Another expression is `002150`, a day or more with a `TIME` `002152`, and a `NULL` gives an untyped `NULL`.
+
+**`DATEADD(part, amount, value)`**
+
+- A `DATE` stays one for a day and more. With an hour and less, and for a string, the result is a `TIMESTAMP_NTZ`. The other types stay, with scale 9.
+- The amount is rounded half away from zero (`1.5` months are 2), also from a string or a `FLOAT`. It has 32 bits for an hour and more (`100039`) and 64 below. A `VARIANT` is cast to a `NUMBER` of 9 or 18 digits (`100046`, or `100071` for a string in it), and is exact up to that.
+- After months, quarters and years the day is cut to the month's last: January 31 plus a month is February 29.
+- A `TIME` starts again at midnight.
+- Days and weeks added to a `TIMESTAMP_LTZ` move the instant by 24 hours each, and then by the change of the zone's offset, so the wall clock stays. Months and more are added to the wall clock. Both are the same except for a time that the clock skips: in Los Angeles, `2024-03-09 02:30` plus a day is `01:30`, and `2024-11-10 02:30` minus eight months is `03:30`, both on March 10. Hours and less move the instant.
+- A `TIMESTAMP_TZ` keeps its offset.
+
+**`DATEDIFF(part, from, to)`**
+
+- It counts how often the part starts between the two: `2023-12-31` to `2024-01-01` is a year. It is negative when `to` is earlier.
+- A week starts on the day that `WEEK_START` names, and `WEEK_OF_YEAR_POLICY` doesn't matter: weeks aren't cut at New Year.
+- For a day and more, each value counts by its own wall clock. Below that, both count by the offset of the first: `04:50 +0000` to `10:40 +0530` crosses an hour, `10:20 +0530` to `05:10 +0000`, the same two instants, doesn't.
+- Beside a `TIMESTAMP_LTZ` or `TIMESTAMP_TZ`, a `DATE` or `TIMESTAMP_NTZ` is a time in the session's zone. A string is read as the type of the other value, and two strings as `TIMESTAMP_NTZ`. Beside a `TIMESTAMP_TZ` it has its own offset, or else the session's zone. A `VARIANT` counts as a string here, and as a number for `DATEADD`'s amount. A `TIME` with anything else is `001044`.
+- The result is `NUMBER(9,0)`, `(18,0)` or `(38,0)`, by the part and the types: see `precision` in `date_add.rs`.
+
+**`x + INTERVAL '1 day, 2 hours'`**, and `-`
+
+- Each part of the text is a `DATEADD`, in the order written: `2024-01-31` plus `1 month, 1 month` is March 29, plus `2 months` March 31. So a `DATE` stays one unless a part is below a day, `0 hours` too.
+- A part is a number, which can have a sign, a fraction and an exponent, and a unit with the names of `DATEADD`. Without a unit it is seconds. A comma goes between two parts, else `001003`. Another unit is `002130`.
+- The interval comes second, and the value has to be a date, time or timestamp; a string isn't read as one (`001044`).
+
+**`x + INTERVAL '1' DAY`**, with the unit outside the text, is a value of a type of its own.
+
+- With `DAY` or less a `DATE` becomes a `TIMESTAMP_NTZ`; with `MONTH` and `YEAR` it stays a `DATE`. A day is 24 hours, so a `TIMESTAMP_LTZ` moves by the instant and not by the wall clock.
+- The number is whole, but for `SECOND` (`260018`). `WEEK` and `QUARTER` are no such units.
+- It can come first in a sum, and doesn't go with a `TIME` (`001044`).
+- It is a value like others: `-INTERVAL '1' HOUR`, comparisons, `CASE` and `* 2` work, and one timestamp minus another gives one. The form with the unit in its text goes only after `+` and `-` (`001044`).
+
+## How snowmock does it
+
+`date_add.rs` in `snowmock-exec`. The planner checks a call, gives its values the types above with casts, rounds the amount as other integer arguments are (`int_args.rs`), and plans a call of `snowmock_date_add` or `snowmock_date_diff`. These know the session's `TIMEZONE` and `WEEK_START` from the statement's `StatementTime`.
+
+`DATEDIFF` keeps a `DATE` as it is and computes in 128 bits, because a day like `9999-12-31` is no timestamp of nanoseconds.
+
+`snowmock-sql` writes an `INTERVAL` as `snowmock_interval(text, unit)`, except in a window's frame. A planner in `interval.rs` reads the text and plans the additions as `DATEADD` does.
+
+A call with constants is computed while the statement is planned, `CURRENT_DATE()` included. So `d >= DATEADD(day, -7, CURRENT_DATE())` is a comparison with a constant, which skips partitions and rows as any other does.
+
+## Differences
+
+- A timestamp outside the range of nanoseconds (about 1677-09-21 to 2262-04-11), as a value or a result, fails with `SNOWMOCK-0001` (#228), and so does a `DATE` more than 5.8 million years away. `DATEDIFF` takes any `DATE`, such as `9999-12-31`, also beside a timestamp.
+- A `VARIANT` amount with too many digits is `100039` (#530).
+- In `002150` the expression is shown as the engine names it. Messages about the number of arguments name the function alone, and the place in `001044` is line 0.
+- An `INTERVAL` that isn't added to or subtracted from a date, time or timestamp fails with `SNOWMOCK-0001`: in a comparison, `CASE`, `COALESCE` or product, beside another one, in a cast (`'1 hour'::INTERVAL`), and on its own. So does one with two units (`'1-2' YEAR TO MONTH`), and adding more than 100 parts to one value, in one text or in several intervals. A table column can't have the type. The messages of `001003` and `260018` are shorter.
+- `'9999-12-31'::DATE - INTERVAL '1' DAY` fails, since its result is a timestamp past 2262 (#228). With `'1 day'` it stays a `DATE` and works. A recursive CTE that adds `INTERVAL '1' DAY` to a `DATE` fails too, as the types of its two parts differ; what Snowflake does there isn't recorded.
+- Without an `INTERVAL`, `date + 1.5` fails, `date - date` is a `NUMBER(38,0)`, a wrong pair of types isn't `001044`, and one timestamp minus another fails (#540).
+
+## Try it
+
+```sql
+ALTER SESSION SET TIMEZONE = 'America/Los_Angeles', WEEK_START = 7;
+SELECT DATEADD(month, 1, '2024-01-31'::DATE),                        -- 2024-02-29
+       DATEADD(hour, 25, '2024-02-28'::DATE),                        -- 2024-02-29 01:00:00.000
+       DATEADD(day, 1, '2024-03-09 02:30:00'::TIMESTAMP_LTZ),        -- 2024-03-10 01:30:00.000 -0800
+       DATEDIFF(week, '2024-05-18'::DATE, '2024-05-19'::DATE),       -- 1
+       DATEDIFF(year, '2023-12-31'::DATE, '2024-01-01'::DATE);       -- 1
+```

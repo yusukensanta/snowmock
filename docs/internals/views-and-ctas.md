@@ -10,7 +10,7 @@
   - A view shares its namespace with tables: creating one over the other is `001998` (`Object 'T' already exists as TABLE`), with `OR REPLACE` and `IF NOT EXISTS` too. It can't be the target of `INSERT`, `UPDATE`, `DELETE` or `MERGE` (`001759`).
   - A secure view hides its text from other roles and gives up some optimisations; its rows are the same.
 - **`CREATE TABLE … AS SELECT` (CTAS).** The table gets one column for each column of the query, with the query's names and result types, and the query's rows, in one step: a failed query leaves no table. Every column takes NULL, also one that comes from a `NOT NULL` column; a text is `VARCHAR(16777216)` at most and a binary `BINARY(8388608)`, also when the source's column is declared longer. Defaults, keys and comments don't come along. A list of names after the table's name renames the columns; with types it also converts them, and an item may have a name alone beside others with types. `OR REPLACE` swaps the new table in, and the query may read the table it replaces.
-- **`CREATE TABLE … LIKE`.** The new table has the source's column definitions, keys (a named one keeps its name) and clustering, and no rows. An `AUTOINCREMENT` column begins again at its start. The table's comment and grants don't come along. A view can be the source too. Nothing connects the two afterwards.
+- **`CREATE TABLE … LIKE`.** The new table has the source's column definitions, keys (a named one keeps its name, and `RELY` comes along, but not a key's own comment; recorded 2026-12-26) and clustering, and no rows. An `AUTOINCREMENT` column begins again at its start. The table's comment and grants don't come along. A view can be the source too. Nothing connects the two afterwards.
 - **Transactions.** Each of these statements commits the open transaction once it has compiled, also when its query then fails on a value. One that doesn't compile, or finds its table there, leaves the transaction open.
 
 References: [CREATE VIEW](https://docs.snowflake.com/en/sql-reference/sql/create-view), [Overview of views](https://docs.snowflake.com/en/user-guide/views-introduction), [CREATE TABLE](https://docs.snowflake.com/en/sql-reference/sql/create-table) (the sections on `AS SELECT` and `LIKE`).
@@ -52,7 +52,7 @@ Both forms commit the open transaction first, as every DDL statement does (`stag
 
 ### `CREATE TABLE … LIKE`
 
-`Compiled::CreateTableLike` copies the source table's columns in the catalog (`catalog_exec.rs`): names, types, nullability, defaults, comments, and the keys as constraints of the new table. A key that no statement named gets a new system name. Column ids start again from 1, and an identity column at its start. No partition is shared or copied.
+`Compiled::CreateTableLike` copies the source table's columns in the catalog (`catalog_exec.rs`): names, types, nullability, defaults, comments, and the keys as constraints of the new table, with `RELY` and without their own comments. A key that no statement named gets a new system name. Column ids start again from 1, and an identity column at its start. No partition is shared or copied.
 
 ## Differences
 

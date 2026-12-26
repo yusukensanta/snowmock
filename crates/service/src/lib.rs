@@ -862,6 +862,7 @@ impl Service {
             binds,
             context: &mut session.context,
             session_parameters: &session.parameters,
+            texts: snowmock_exec::Texts::Session,
             variables: &session.variables,
             now,
             large: &self.large,
@@ -934,6 +935,7 @@ impl Service {
                     binds,
                     context: &mut session.context,
                     session_parameters: &session.parameters,
+                    texts: snowmock_exec::Texts::Session,
                     variables: &session.variables,
                     now: self.clock.now(),
                     large: &self.large,
@@ -9389,12 +9391,12 @@ mod tests {
                 ("date_trunc(year, d1)", "2026-01-01"),
                 ("date_part(year, d1)", "2026"),
                 ("extract(year from d1)", "2026"),
+                ("dateadd(day, 1, d1)", "2026-05-06"),
+                ("datediff(year, '2024-12-31', d1)", "2"),
             ] {
                 let sql = format!("select {call}::varchar {from}");
                 assert_eq!(sorted(&svc, &token, &sql), [want], "{sql}");
             }
-            let sql = format!("select dateadd(day, 1, d1) {from}");
-            assert_eq!(failure(&svc, &token, &sql).0, "002139", "{sql}");
         }
     }
 
