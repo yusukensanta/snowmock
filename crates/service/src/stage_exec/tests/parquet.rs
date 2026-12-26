@@ -2,9 +2,9 @@
 //! 2026-12-25 with files of these columns that pyarrow wrote.
 
 use arrow::array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array,
-    Float64Array, Int64Array, Int64Builder, ListBuilder, MapBuilder, RecordBatch, StringArray,
-    StringBuilder, StructArray, Time64MicrosecondArray, TimestampMicrosecondArray,
+    Array, ArrayRef, BinaryArray, BinaryBuilder, BooleanArray, Date32Array, Decimal128Array,
+    Float32Array, Float64Array, Int64Array, Int64Builder, ListBuilder, MapBuilder, RecordBatch,
+    StringArray, StringBuilder, StructArray, Time64MicrosecondArray, TimestampMicrosecondArray,
     TimestampNanosecondArray, UInt64Array,
 };
 use arrow::datatypes::{DataType, Field};
@@ -826,6 +826,18 @@ fn a_nested_column_is_compact_json_in_a_varchar_column() {
     );
     let m = load("m", "");
     assert_eq!(m[0..3], ["NULL", "NULL", r#"{"key_value":[{"key":"a"}]}"#]);
+    // The session's output formats count, at any depth.
+    f.run("alter session set binary_output_format = 'BASE64'");
+    let mut list = ListBuilder::new(BinaryBuilder::new());
+    list.append_value([Some(b"ab")]);
+    let list = Arc::new(list.finish()) as ArrayRef;
+    f.put_bytes("PUT file:///b @p/bin", "b.parquet", file(vec![("b", list)]));
+    f.run("create or replace table one (b varchar)");
+    f.run(
+        "copy into one from @p/bin file_format = (type = parquet binary_as_text = false) \
+         match_by_column_name = case_insensitive",
+    );
+    assert_eq!(f.texts("select b from one"), [[r#"["YWI="]"#]]);
     // As a transformation picks it.
     f.run("create or replace table one (id int, l varchar)");
     f.run("copy into one from (select $1:id, $1:l from @p/nested)");

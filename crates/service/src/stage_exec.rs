@@ -1027,7 +1027,7 @@ fn parquet_rows(
             numbers: &numbers,
             zone: into.zone,
         };
-        rows.compact_columns(nested, &as_json)?
+        rows.compact_columns((nested, formats), &as_json)?
     } else {
         Vec::new()
     };

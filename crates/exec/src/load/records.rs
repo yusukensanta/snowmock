@@ -20,6 +20,7 @@ use snowmock_core::{SfError, SfResult, civil};
 
 use super::one_type;
 use crate::ltz;
+use crate::session_formats::SessionFormats;
 use crate::variant::json::{Json, Number};
 use crate::variant::typed::{Scale, Typed, offset};
 
@@ -380,26 +381,31 @@ impl ParquetRows<'_> {
     }
 
     /// The values of each column whose name is `wanted`, by its name, as the
-    /// compact JSON that a `VARCHAR` column gets; `None` is NULL.
+    /// compact JSON that a `VARCHAR` column gets in a session with `formats`,
+    /// as a cast of a `VARIANT` writes it; `None` is NULL.
     ///
     /// # Errors
     /// Those of [`Self::records`].
     pub fn compact_columns(
         &self,
-        format: ParquetFormat,
+        (format, formats): (ParquetFormat, &SessionFormats),
         wanted: &dyn Fn(&str) -> bool,
     ) -> SfResult<Vec<(String, Vec<Option<String>>)>> {
+        let zone = ltz::zone(self.zone).map_err(|e| SfError::internal(e.to_string()))?;
         let text = |value: Json| match value {
-            Json::Undefined => None,
-            value => Some(of_key(value))
-                .filter(|v| *v != Json::Null)
-                .map(|v| v.compact()),
+            Json::Undefined => Ok(None),
+            value => match of_key(value) {
+                Json::Null => Ok(None),
+                value => Ok(Some(value.printed(formats, zone)?.compact())),
+            },
         };
-        let columns = self.columns(format, wanted)?;
-        Ok(columns
+        self.columns(format, wanted)?
             .into_iter()
-            .map(|(name, values)| (name, values.into_iter().map(text).collect()))
-            .collect())
+            .map(|(name, values)| {
+                let values = values.into_iter().map(text).collect::<SfResult<_>>()?;
+                Ok((name, values))
+            })
+            .collect()
     }
 
     /// The values of each column whose name is `wanted`, by its name, stored
