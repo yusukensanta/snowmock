@@ -460,6 +460,25 @@ const RANGES: &[(&str, i64, i64)] = &[
 /// whose message names the range.
 pub fn check(param: &Parameter, value: &str) -> SfResult<()> {
     let name = param.name;
+    let known: &[&str] = match name {
+        "BINARY_INPUT_FORMAT" => &["HEX", "BASE64", "UTF-8", "UTF8"],
+        "BINARY_OUTPUT_FORMAT" => &["HEX", "BASE64"],
+        _ => &[],
+    };
+    if !known.is_empty() && !known.iter().any(|k| value.eq_ignore_ascii_case(k)) {
+        let choice = if known.len() == 2 {
+            "'HEX' or 'BASE64'"
+        } else {
+            "'HEX', 'BASE64', or 'UTF-8'"
+        };
+        return Err(SfError::new(
+            "002104",
+            "42601",
+            format!(
+                "SQL compilation error:\nInvalid binary format string '{value}': Must be {choice}"
+            ),
+        ));
+    }
     let allowed = match name {
         "TIMEZONE" => is_time_zone(value),
         // Only an input format can be detected (recorded, #355).
