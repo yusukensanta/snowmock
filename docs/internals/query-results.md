@@ -17,8 +17,13 @@ Everything here was recorded on 2026-12-26, unless a point says otherwise. Docum
 - `snowmock-service` (`results.rs`) notes the id of each statement in its session, and keeps a copy of its result in memory, with the user and the time. When all are over 256 MiB, the oldest go.
 - Once a query's binds and variables are filled in, `snowmock-sql` (`results.rs`) replaces a call of `LAST_QUERY_ID` by the id and a `TABLE(RESULT_SCAN(…))` by the name of a table. The service makes that table from the copy, as it does for a view of the [information schema](information-schema.md), and it lives until the statement ends.
 
+## Asynchronous statements
+
+A driver sends a statement with `asyncExec`, takes its id, asks `GET /monitoring/queries/{id}` until it has ended, and reads the result with `RESULT_SCAN`. `collect_nowait`, `block=False`, `to_pandas_batches` and `to_local_iterator` of Snowpark do that. snowmock runs the statement before it answers the request, so the status is `SUCCESS` or `FAILED_WITH_ERROR` from the first time it is asked, for the statements of the same user; an unknown id has none.
+
 ## Differences
 
+- **A statement sent asynchronously** has run when the request is answered: it is never `RUNNING`, can't be cancelled, and one that fails raises its error when it is sent, where on Snowflake it raises when the result is read. The status of a statement of a session that was closed is known only while its result is kept, and its error is then `000711`, not the statement's own.
 - **Results over 64 MiB**, and older ones when all are over 256 MiB, can't be read (`SNOWMOCK-0001`). They are lost when the server stops.
 - **The result of a `PUT` or a `GET`** can't be read: the driver makes it, and doesn't send it.
 - **Another user's query** is `000709` here. What Snowflake answers wasn't recorded.
