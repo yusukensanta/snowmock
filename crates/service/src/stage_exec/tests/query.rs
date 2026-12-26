@@ -692,9 +692,9 @@ fn a_name_in_a_subquery_is_of_the_nearest_source_that_has_it() {
             "(select * from (select * from r) k(a, b)) y where $2 = 'r1'",
             "",
         ),
-        // Snowflake takes `$2` from the location: 1 is left.
-        ("(select id, r from r) y(a, b) where $2 = 'two'", refused),
-        ("(values (1, 'r1')) y(a, b) where $2 = 'two'", refused),
+        // A column list hides `$n`: it is the location's, and 1 is left.
+        ("(select id, r from r) y(a, b) where $2 = 'two'", "1"),
+        ("(values (1, 'r1')) y(a, b) where $2 = 'two'", "1"),
         // The columns of these aren't listed.
         (
             "(select * rename id as i from r) y where $2 = 'two'",

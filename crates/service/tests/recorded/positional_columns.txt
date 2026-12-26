@@ -99,3 +99,26 @@ ambiguous column name '$1'
 
 > SELECT $1:a::INT n FROM (SELECT PARSE_JSON('{"a":1}'))
 [{"N":1}]
+
+> CREATE TABLE ~q AS SELECT 'a' AS name, 7 AS v
+ok
+
+> CREATE VIEW ~qv AS SELECT $2 AS b, $1 AS a FROM ~q
+ok
+
+> SELECT * FROM ~qv
+[{"A":"a","B":7}]
+
+> SELECT $1, v.$2 FROM ~qv v
+[{"$1":7,"$2":"a"}]
+
+> SELECT "$1" FROM (SELECT 1 AS "$1", 2 AS b)
+[{"$1":1}]
+
+> SELECT "$1" AS a, $1 AS b FROM (SELECT 2 AS x, 1 AS "$1")
+[{"A":1,"B":1}]
+
+> SELECT "$1" FROM ~q
+[{"$1":"a"}]
+snowmock: ERR 904 42000 SQL compilation error: error line 0 at position 0
+invalid identifier '$1'

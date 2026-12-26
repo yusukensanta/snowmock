@@ -2320,6 +2320,9 @@ pub struct SqlQuery {
     pub(crate) ctes: BTreeSet<String>,
     /// Tables' names in the statement and what the query calls them instead.
     short: Vec<(ObjName, String)>,
+    /// The query, or a view put into it, has `$n`. Told before
+    /// normalisation, which writes it like a column named `"$n"`.
+    pub(crate) places: bool,
 }
 
 impl SqlQuery {
@@ -2328,7 +2331,8 @@ impl SqlQuery {
     #[must_use]
     pub fn new(mut query: Query, sql: &str) -> Self {
         flatten::number_binds(&mut query, sql);
-        let staged = crate::staged::reads(&query) || crate::staged::has_places(&query);
+        let places = crate::staged::has_places(&query);
+        let staged = places || crate::staged::reads(&query);
         let _ = VisitMut::visit(
             &mut query,
             &mut Normalize {
@@ -2343,6 +2347,7 @@ impl SqlQuery {
             query: Box::new(query),
             ctes: ctes.0,
             short: Vec::new(),
+            places,
         }
     }
 

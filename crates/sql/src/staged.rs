@@ -180,26 +180,21 @@ pub(crate) fn reads(query: &Query) -> bool {
     .is_break()
 }
 
-/// Whether `query` names a column by its place (`$1`) before it is normalised.
+/// Whether `query`, not yet normalised, names a column by its place: `$1`
+/// or `t.$1`. A quoted `"$1"` alone doesn't count: it is read as the column
+/// of that name.
 pub(crate) fn has_places(query: &Query) -> bool {
-    visit_expressions(query, |expr| match expr {
-        Expr::Value(value) if matches!(&value.value, Value::Placeholder(name) if number(name).is_some()) => {
-            ControlFlow::Break(())
-        }
-        _ => ControlFlow::Continue(()),
-    })
-    .is_break()
-}
-
-/// Whether a normalised `query` does.
-fn names_places(query: &Query) -> bool {
     visit_expressions(query, |expr| {
-        let name = match expr {
-            Expr::Identifier(id) => Some(id),
-            Expr::CompoundIdentifier(ids) => ids.last(),
-            _ => None,
+        let unquoted = |id: &Ident| id.quote_style.is_none() && number(&id.value).is_some();
+        let found = match expr {
+            Expr::Value(value) => {
+                matches!(&value.value, Value::Placeholder(name) if number(name).is_some())
+            }
+            Expr::Identifier(id) => unquoted(id),
+            Expr::CompoundIdentifier(ids) => ids.last().is_some_and(unquoted),
+            _ => false,
         };
-        if name.is_some_and(|id| number(&id.value).is_some()) {
+        if found {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
@@ -1363,7 +1358,7 @@ impl SqlQuery {
     /// which [`with_staged`](Self::with_staged) has to find.
     #[must_use]
     pub fn reads_staged(&self) -> bool {
-        reads(&self.query) || names_places(&self.query)
+        reads(&self.query) || self.places
     }
 
     /// The query with every column of staged files named and qualified, and
