@@ -648,3 +648,21 @@ fn a_whole_number_is_seconds_as_a_timestamp() {
     let refused = loaded(&f, "big", "timestamp_ntz", "");
     assert!(refused.starts_with("SNOWMOCK-0001 "), "{refused}");
 }
+
+/// The session's formats change neither what is refused nor what snowmock
+/// writes itself.
+#[test]
+fn input_formats_do_not_change_a_converted_value() {
+    let f = staged();
+    f.run("alter session set binary_input_format = 'UTF-8'");
+    let refused = loaded(&f, "b", "binary", "");
+    assert_eq!(
+        refused,
+        "100071 Failed to cast variant value true to BINARY"
+    );
+    f.run("alter session set timestamp_input_format = 'YYYY-DD-MM HH24:MI:SS.FF'");
+    let ntz = loaded(&f, "ts_utc", "timestamp_ntz(3)", "use_logical_type = true");
+    assert_eq!(ntz, "2026-12-24 22:07:08.123");
+    let ltz = loaded(&f, "ts_utc", "timestamp_ltz(3)", "use_logical_type = true");
+    assert_eq!(ltz, "2026-12-24 22:07:08.123 -0800");
+}

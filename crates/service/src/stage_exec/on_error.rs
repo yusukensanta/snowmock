@@ -375,7 +375,7 @@ fn as_variant(error: SfError, value: Option<&str>, ty: SfType) -> SfError {
         return error;
     };
     // A text that was made for the column to refuse says itself why.
-    if value.starts_with('\u{2}') {
+    if load::is_refused(value) {
         return load::refused_cell(SfError::new("100071", "22000", value));
     }
     let value = value.trim_start_matches(OWN_TEXT);

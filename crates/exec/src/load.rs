@@ -18,7 +18,7 @@ use std::io::Read;
 mod cells;
 mod records;
 
-pub use cells::{CellFormat, refused_cell};
+pub use cells::{CellFormat, is_refused, refused_cell};
 pub use records::{ParquetFormat, ParquetRows};
 
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};

@@ -8,6 +8,7 @@ use snowmock_core::{SfError, SfResult, SfType, civil};
 
 use super::{Columns, one_type};
 use crate::session_formats::{OWN_TEXT, SessionFormats};
+use crate::sized::Encoding;
 use crate::{as_text, format_funcs, ltz};
 
 /// How `COPY` converts the values of a Parquet file.
@@ -21,16 +22,19 @@ pub struct CellFormat<'a> {
     pub logical_types: bool,
 }
 
-/// Around a value that its column has to refuse and the name of the column's
-/// type. No column takes a text with it.
-const REFUSED: char = '\u{2}';
+/// Before a value that its column has to refuse. Then come the value and the
+/// name of the column's type, each closed by U+0002.
+const REFUSED: &str = "\u{2}refused\u{2}";
 
 /// `100071` for an error about a text of [`Columns::cells`] that its column
 /// had to refuse; any other error as it is. Snowflake converts a column of a
 /// Parquet file as a `VARIANT` value (recorded 2026-12-26).
 #[must_use]
 pub fn refused_cell(error: SfError) -> SfError {
-    let mut parts = error.message.split(REFUSED).skip(1);
+    let Some((_, rest)) = error.message.split_once(REFUSED) else {
+        return error;
+    };
+    let mut parts = rest.split('\u{2}');
     let (Some(shown), Some(to), Some(_)) = (parts.next(), parts.next(), parts.next()) else {
         return error;
     };
@@ -111,7 +115,16 @@ impl Columns {
         if never_converts(from, to)
             && let Some(target) = variant_target(to)
         {
-            return Ok(refused(from, values, target));
+            let texts = refused(from, values, target);
+            // Any text is bytes in this format, so no column would refuse one.
+            if matches!(formats.binary_input(), Some(Encoding::Utf8))
+                && matches!(to, SfType::Binary { .. })
+                && let Some(text) = texts.iter().flatten().next()
+            {
+                let error = SfError::new("100071", "22000", text.clone());
+                return Err(refused_cell(error));
+            }
+            return Ok(texts);
         }
         let timestamp = matches!(
             to,
@@ -119,7 +132,8 @@ impl Columns {
         );
         // Also decimals: whole numbers of a file that Snowflake wrote are those.
         if timestamp && (from.is_integer() || from.is_decimal()) {
-            return self.seconds(at, values, to, zone);
+            let texts = self.seconds(at, values, to, zone)?;
+            return Ok(own_texts(texts, formats.reads()));
         }
         if self.bytes[at] && matches!(to, SfType::Binary { .. }) && formats.reads_binary() {
             return Ok(values.iter().map(|v| v.as_ref().map(own)).collect());
@@ -147,15 +161,16 @@ impl Columns {
         // column gets its time in the session's zone.
         let local = in_utc && logical_types;
         if reads && !local {
-            return Ok(values.iter().map(|v| v.as_ref().map(own)).collect());
+            return Ok(own_texts(values.clone(), true));
         }
         if local && matches!(to, SfType::TimestampNtz { .. }) {
             let walls = self.walls(at, zone)?;
             let written = |wall: (i128, i128)| civil::timestamp_text(wall.0);
-            return Ok(walls.into_iter().map(|w| w.map(written)).collect());
+            let texts = walls.into_iter().map(|w| w.map(written)).collect();
+            return Ok(own_texts(texts, reads));
         }
         if !text {
-            return Ok(values.clone());
+            return Ok(own_texts(values.clone(), reads));
         }
         self.written(at, &typed, local.then_some(zone), (in_utc, values, formats))
     }
@@ -263,6 +278,25 @@ impl Columns {
     }
 }
 
+/// Texts that snowmock wrote itself, which an input format of the session
+/// doesn't read, so they are marked when there is one (`formats`).
+fn own_texts(texts: Vec<Option<String>>, formats: bool) -> Vec<Option<String>> {
+    let mark = |text: String| {
+        if formats {
+            format!("{OWN_TEXT}{text}")
+        } else {
+            text
+        }
+    };
+    texts.into_iter().map(|t| t.map(mark)).collect()
+}
+
+/// Whether `text` is one of [`Columns::cells`] that its column has to refuse.
+#[must_use]
+pub fn is_refused(text: &str) -> bool {
+    text.starts_with(REFUSED)
+}
+
 /// The texts of values of the type `from` that a column of the type `target`
 /// has to refuse.
 fn refused(from: &DataType, values: &[Option<String>], target: &str) -> Vec<Option<String>> {
@@ -272,7 +306,7 @@ fn refused(from: &DataType, values: &[Option<String>], target: &str) -> Vec<Opti
             _ => text.clone(),
         };
         let quote = if from.is_temporal() { "\"" } else { "" };
-        format!("{REFUSED}{quote}{text}{quote}{REFUSED}{target}{REFUSED}")
+        format!("{REFUSED}{quote}{text}{quote}\u{2}{target}\u{2}")
     };
     values.iter().map(|v| v.as_ref().map(shown)).collect()
 }
