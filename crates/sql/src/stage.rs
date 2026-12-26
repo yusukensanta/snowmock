@@ -1132,7 +1132,8 @@ fn infer_schema(s: &mut Scanner<'_>) -> Option<Compiled> {
 }
 
 /// The first word of a statement in upper case, after any comments.
-pub(crate) fn first_word(sql: &str) -> Option<String> {
+#[must_use]
+pub fn first_word(sql: &str) -> Option<String> {
     match Scanner::new(sql).next() {
         Ok(Some(Tok::Word {
             text,

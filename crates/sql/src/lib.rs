@@ -31,6 +31,7 @@ mod ddl;
 mod default_value;
 mod dml;
 mod dml_errors;
+mod execute_immediate;
 mod flatten;
 mod functions;
 mod generic;
@@ -80,6 +81,7 @@ pub use calls::{
 pub use cluster::{ClusterKey, KeyColumn, TableOptions};
 pub use ddl::duplicate_column;
 pub use default_value::EngineExpr;
+pub use execute_immediate::{StatementText, execute_immediate};
 pub use functions::{
     CALL, ITEM, LIKE_ESCAPE, LIKE_PATTERN, NO_WINDOW, UNKNOWN, WINDOW, WINDOW_ONLY, is_function,
     unknown_function,
@@ -104,6 +106,7 @@ pub use sequence::{
     expr_sequences, nextval_call,
 };
 pub use session::{SessionChange, SessionValue};
+pub use stage::first_word;
 pub use staged::{Keys, METADATA as STAGED_METADATA, StagedRead, keys_read};
 pub use star::is_own_column;
 pub use types::sf_type as type_of;
@@ -726,6 +729,7 @@ impl Compiled {
 ///
 /// # Errors
 /// - `001003` / `42000` when the text does not parse.
+/// - `000900` / `42601` for a text without a statement.
 /// - `001796` / `42601` for too many conditions in `AND`s and `OR`s.
 /// - `000002` / `0A000` for `FOR UPDATE`.
 /// - `001003` / `42000` for an unclosed `/*`, or `#`.
@@ -759,6 +763,13 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
         Ok(parsed) => parsed,
         Err(e) => return merge::unparsed(sql, e),
     };
+    if statements.is_empty() {
+        return Err(SfError::new(
+            "000900",
+            "42601",
+            "SQL compilation error:\nEmpty SQL statement.",
+        ));
+    }
     if statements.len() != 1 {
         return Err(SfError::new(
             "000008",

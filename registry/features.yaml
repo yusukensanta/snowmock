@@ -2102,7 +2102,7 @@
 - { id: 'sql.execute_dbt_project', kind: command, name: 'EXECUTE DBT PROJECT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/execute-dbt-project', level: L0, crate: null }
 - { id: 'sql.execute_dcm', kind: command, name: 'EXECUTE DCM', docs: 'https://docs.snowflake.com/en/sql-reference/sql/execute-dcm', level: L0, crate: null }
 - { id: 'sql.execute_dcm_project', kind: command, name: 'EXECUTE DCM PROJECT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/execute-dcm-project', level: L0, crate: null }
-- { id: 'sql.execute_immediate', kind: command, name: 'EXECUTE IMMEDIATE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/execute-immediate', level: L0, crate: null }
+- { id: 'sql.execute_immediate', kind: command, name: 'EXECUTE IMMEDIATE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/execute-immediate', level: L2, crate: snowmock-service, internals_note: docs/internals/scripting.md }
 - { id: 'sql.execute_immediate_from', kind: command, name: 'EXECUTE IMMEDIATE FROM', docs: 'https://docs.snowflake.com/en/sql-reference/sql/execute-immediate-from', level: L0, crate: null }
 - { id: 'sql.execute_inference_job_service', kind: command, name: 'EXECUTE INFERENCE JOB SERVICE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/execute-inference-job-service', level: L0, crate: null }
 - { id: 'sql.execute_job_service', kind: command, name: 'EXECUTE JOB SERVICE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/execute-job-service', level: L0, crate: null }
