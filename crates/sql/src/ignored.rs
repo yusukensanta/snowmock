@@ -15,8 +15,9 @@ use std::ops::ControlFlow;
 
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
-    Expr, FromTable, FunctionArg, FunctionArgExpr, FunctionArguments, Join, LockType, Query, Select, SetExpr,
-    SetOperator, SetQuantifier, Statement, TableFactor, TableVersion, Visit, Visitor,
+    Expr, FromTable, FunctionArg, FunctionArgExpr, FunctionArguments, Join, LockType, Query,
+    Select, SetExpr, SetOperator, SetQuantifier, Statement, TableFactor, TableVersion, Visit,
+    Visitor,
 };
 
 use crate::query::{canon_ident, refers_to};
