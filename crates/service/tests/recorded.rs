@@ -301,6 +301,7 @@ recorded! {
     merge_results
     merge_sources_and_casts
     numbers
+    qualified_in_subquery
     select_aliases
     select_star
     sums

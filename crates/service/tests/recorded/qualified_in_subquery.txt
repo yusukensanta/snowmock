@@ -1,0 +1,20 @@
+> CREATE OR REPLACE TABLE ~r (id NUMBER, r VARCHAR)
+ok
+
+> INSERT INTO ~r VALUES (1, 'r1'), (2, 'r2')
+[{"#rows inserted":2}]
+
+> SELECT a.id FROM ~r a WHERE EXISTS (SELECT 1 FROM (SELECT 'x' a) b WHERE a.id = 1)
+[{"ID":1}]
+
+> SELECT id FROM ~r WHERE EXISTS (SELECT 1 FROM (SELECT 'x' r) b WHERE ~r.id = 2)
+[{"ID":2}]
+
+> SELECT a.id FROM ~r a WHERE NOT EXISTS (SELECT 1 FROM (SELECT 'x' a) a WHERE a.a = 'x') ORDER BY 1
+[]
+
+> DELETE FROM ~r a WHERE EXISTS (SELECT 1 FROM (SELECT 'x' a) b WHERE a.id = 1)
+[{"#rows deleted":1}]
+
+> SELECT * FROM ~r
+[{"ID":2,"R":"r2"}]

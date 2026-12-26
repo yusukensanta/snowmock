@@ -2329,7 +2329,9 @@ impl SqlQuery {
         budget.check()?;
         crate::unnamed::hide_inner_names(&mut query, columns, budget)?;
         crate::aliases::expand(&mut query, columns)?;
-        crate::ambiguous::check(&query, columns)?;
+        for name in crate::ambiguous::check(&query, columns)? {
+            crate::using::rename_table(&mut query, &name);
+        }
         Ok(sql_text(query))
     }
 

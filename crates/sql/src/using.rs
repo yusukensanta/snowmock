@@ -1887,10 +1887,53 @@ fn hidden_key() -> SfError {
     )
 }
 
+/// Gives every table of `query` that is called `name` another name, and with it
+/// the columns that name it. Which column is which table's stays, and a column
+/// that is called `name` is out of the way (#567).
+pub(crate) fn rename_table(query: &mut Query, name: &str) {
+    let to = format!("{name}__SNOWMOCK_TABLE");
+    let mut tables = Unaliased {
+        name,
+        found: Vec::new(),
+    };
+    let _ = Visit::visit(&*query, &mut tables);
+    let mut rename = Rename {
+        from: name,
+        to: &to,
+        everywhere: true,
+        shadowed: Vec::new(),
+        tables: tables.found,
+    };
+    let _ = VisitMut::visit(query, &mut rename);
+}
+
+/// The names of the tables without an alias that are called `name`.
+struct Unaliased<'n> {
+    name: &'n str,
+    found: Vec<Vec<String>>,
+}
+
+impl Visitor for Unaliased<'_> {
+    type Break = ();
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        if let TableFactor::Table {
+            name, alias: None, ..
+        } = factor
+            && parts(name).last().is_some_and(|n| n == self.name)
+        {
+            self.found.push(parts(name));
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 /// Gives the table `from` of a subquery the name `to`.
 struct Rename<'n> {
     from: &'n str,
     to: &'n str,
+    /// Whether the tables of subqueries with that name are renamed too.
+    everywhere: bool,
     /// Whether each query around has a table of that name of its own.
     shadowed: Vec<bool>,
     /// The names of the tables that get an alias here, whose longer names are
@@ -1900,7 +1943,7 @@ struct Rename<'n> {
 
 impl Rename<'_> {
     fn is_off(&self) -> bool {
-        self.shadowed.iter().skip(1).any(|shadowed| *shadowed)
+        !self.everywhere && self.shadowed.iter().skip(1).any(|shadowed| *shadowed)
     }
 
     fn name(&self, name: &mut ObjectName) {
@@ -2217,6 +2260,7 @@ impl VisitorMut for OneKey {
                 let mut rename = Rename {
                     from: &from,
                     to: &to,
+                    everywhere: false,
                     shadowed: Vec::new(),
                     tables: unaliased(&query.body, &from),
                 };
