@@ -14,6 +14,7 @@ use datafusion::logical_expr::{
 };
 use snowmock_core::SfError;
 
+use crate::now::{NTZ_SCALE, SCALE};
 use crate::sized::LENGTH;
 
 pub(crate) fn function() -> ScalarUDF {
@@ -60,10 +61,13 @@ impl ScalarUDFImpl for Unpivot {
         let ty = first.data_type();
         let text = is_text(ty);
         for (at, column) in columns.iter().enumerate() {
+            // The scale of a time or a timestamp is beside its engine type.
+            let scale =
+                |field: &Field| [SCALE, NTZ_SCALE].map(|k| field.metadata().get(k).cloned());
             let same = if text {
                 is_text(column.data_type())
             } else {
-                column.data_type() == ty
+                column.data_type() == ty && scale(column) == scale(first)
             };
             if !same {
                 let name = args.scalar_arguments.get(1 + 2 * at).copied().flatten();

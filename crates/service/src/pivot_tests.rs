@@ -470,6 +470,60 @@ fn unpivot_turns_columns_into_rows() {
 }
 
 #[test]
+fn unpivot_compares_types_and_takes_any_one_type() {
+    let s = session(&[
+        "create table t (e time(0), f time(9), g timestamp_ntz(3), h timestamp_ntz(9))",
+        "create table v (p variant, q variant, a array, b array, x binary, y binary)",
+        "insert into v select parse_json('1'), parse_json('\"two\"'), array_construct(1), \
+         array_construct(2), to_binary('aa'), to_binary('bb')",
+    ]);
+    let conflict = "conflicts with the type of other columns in the UNPIVOT list.";
+    errors(
+        &s,
+        &[
+            (
+                "select * from t unpivot (v for n in (e, f))",
+                "001090",
+                "22000",
+                conflict,
+            ),
+            (
+                "select * from t unpivot (v for n in (g, h))",
+                "001090",
+                "22000",
+                conflict,
+            ),
+            (
+                "select * from (select 1 k, 2 k, 3 a) unpivot (v for n in (k, a))",
+                "002028",
+                "42601",
+                "ambiguous column name 'K'",
+            ),
+        ],
+    );
+    // Snowflake takes a column twice, and a repeated name that isn't listed.
+    check(
+        &s,
+        "select n, v from (select 1 a, 2 b) unpivot (v for n in (a, a))",
+        "N|V",
+        &["A 1", "A 1"],
+    );
+    check(
+        &s,
+        "select n, v from (select 1 k, 2 k, 3 a) unpivot (v for n in (a))",
+        "N|V",
+        &["A 3"],
+    );
+    for (list, ty) in [("p, q", SfType::Variant), ("a, b", SfType::Array)] {
+        let sql = format!("select v from v unpivot (v for n in ({list}))");
+        assert_eq!(types(&s, &sql), [(ty, true)], "{sql}");
+        assert_eq!(table(&s, &sql).1.len(), 2, "{sql}");
+    }
+    let sql = "select v from v unpivot (v for n in (x, y))";
+    assert_eq!(table(&s, sql).1.len(), 2);
+}
+
+#[test]
 fn unpivot_fails_as_on_snowflake() {
     let s = session(&WIDE);
     let sql = |rest: &str| format!("select * from u unpivot {rest}");

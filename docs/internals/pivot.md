@@ -22,6 +22,8 @@ Recorded on Snowflake 2026-12-26 (#654).
 - The name column is a `VARCHAR` of the column's name, or of its alias in the list (`b AS cee` gives `CEE`, `b AS "Bee"` gives `Bee`). A string as alias, a qualified column and an expression are syntax errors.
 - The listed columns have to be of one type, with the same precision and scale (`001090`). Strings of other lengths are one type; the value has the longest.
 - A new column named like any column of the source fails with `002025`.
+- A column listed twice gives its rows twice. Listing a name that the source has twice fails with `002028`.
+- `VARIANT`, `OBJECT`, `ARRAY` and `BINARY` columns work like others. Times and timestamps of different scales are different types.
 - An alias after the clause can rename the first columns; names beyond the columns are ignored.
 
 ## How snowmock does it

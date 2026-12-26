@@ -93,6 +93,14 @@ pub(crate) fn rewrite(factor: &mut TableFactor, columns: &[String]) -> SfResult<
         }
     }
     for item in &listed {
+        let shown = column_name(&item.column);
+        if columns.iter().filter(|c| column_name(c) == shown).count() > 1 {
+            return Err(SfError::new(
+                "002028",
+                "42601",
+                format!("SQL compilation error:\nambiguous column name '{shown}'"),
+            ));
+        }
         if item.label.contains('\\') || item.column.contains('\\') {
             return Err(SfError::not_supported(
                 "UNPIVOT of a column with a backslash in its name",
