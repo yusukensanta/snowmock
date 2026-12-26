@@ -26,7 +26,7 @@ use datafusion::logical_expr::expr::{
     Alias, Case, NullTreatment, WindowFunction, WindowFunctionParams,
 };
 use datafusion::logical_expr::{
-    Expr, LogicalPlan, Projection, Window, WindowFunctionDefinition, col, lit,
+    Expr, ExprSchemable, LogicalPlan, Projection, Window, WindowFunctionDefinition, col, lit,
 };
 
 use crate::widths::{self, Rule, Width};
@@ -116,9 +116,12 @@ fn window_rewritten(
         let marker_name = format!("__snowmock_shift_marker_{j}");
         exprs.push(with(vec![value.clone(), count.clone()]).alias(&value_name));
         exprs.push(with(vec![marker_value, count.clone()]).alias(&marker_name));
+        // A string read as a date or time ([`crate::typed_texts`]) takes the
+        // value's scale (recorded, #579).
+        let text = matches!(default, Expr::Cast(c) if c.expr.get_type(&input)?.is_string());
         let widths = [
             Width::of_expr(value, &input)?,
-            Width::of_expr(default, &input)?,
+            Width::of_expr(if text { value } else { default }, &input)?,
         ];
         let case = Expr::Case(Case {
             expr: None,

@@ -51,6 +51,7 @@ use datafusion::logical_expr::{
 use datafusion::optimizer::decorrelate::PullUpCorrelatedExpr;
 use datafusion::optimizer::optimizer::{ApplyOrder, Optimizer};
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
+use snowmock_core::SfError;
 
 use crate::hidden_aliases::ProjectHiddenAliases;
 use crate::in_names::NameInOutputs;
@@ -183,6 +184,110 @@ impl OptimizerRule for ComputeCorrelatedKeys {
         plan.transformed |= laterals;
         Ok(plan)
     }
+}
+
+/// `002031` for a subquery that Snowflake refuses (recorded 2026-12-26, #387).
+pub(crate) fn unsupported() -> SfError {
+    SfError::new(
+        "002031",
+        "42601",
+        "SQL compilation error:\nUnsupported subquery type cannot be evaluated",
+    )
+}
+
+/// `002001` for a `*` with a name that no table has, which the engine refuses in its own
+/// words, `text`.
+pub(crate) fn unknown_qualifier(text: &str) -> Option<SfError> {
+    let (_, rest) = text.split_once("Invalid qualifier ")?;
+    let name = rest.lines().next().unwrap_or_default();
+    Some(SfError::new(
+        "002001",
+        "02000",
+        format!("SQL compilation error:\nObject '{name}' does not exist or not authorized."),
+    ))
+}
+
+/// The query of `expr`, if it is one.
+fn query_of(expr: &Expr) -> Option<Subquery> {
+    match expr {
+        Expr::ScalarSubquery(subquery) => Some(subquery.clone()),
+        Expr::Exists(e) => Some(e.subquery.clone()),
+        Expr::InSubquery(e) => Some(e.subquery.clone()),
+        _ => None,
+    }
+}
+
+/// The subqueries in the expressions of `plan` and of the nodes below it.
+fn queries(plan: &LogicalPlan) -> Vec<Subquery> {
+    let mut found = Vec::new();
+    let mut nodes = vec![plan];
+    while let Some(node) = nodes.pop() {
+        nodes.extend(node.inputs());
+        let _ = node.apply_expressions(|expr| {
+            expr.apply(|e| {
+                found.extend(query_of(e));
+                Ok(TreeNodeRecursion::Continue)
+            })
+        });
+    }
+    found
+}
+
+/// Whether a subquery in a subquery reads a column from outside both.
+fn reads_two_levels_up(plan: &LogicalPlan) -> bool {
+    queries(plan).into_iter().any(|outer| {
+        let has = |column: &Column| {
+            let mut nodes = vec![outer.subquery.as_ref()];
+            while let Some(node) = nodes.pop() {
+                if node.schema().has_column(column) {
+                    return true;
+                }
+                nodes.extend(node.inputs());
+            }
+            false
+        };
+        let beyond = queries(&outer.subquery).into_iter().any(|inner| {
+            inner
+                .outer_ref_columns
+                .iter()
+                .any(|read| matches!(read, Expr::OuterReferenceColumn(_, column) if !has(column)))
+        });
+        beyond || reads_two_levels_up(&outer.subquery)
+    })
+}
+
+/// Whether a subquery or `LATERAL` of `plan` has a join that reads the outer row in the
+/// condition of an outer join, or on both sides.
+fn joins_reading_the_outer_row(plan: &LogicalPlan) -> bool {
+    let mut laterals = Vec::new();
+    let _ = plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::Subquery(subquery) = node {
+            laterals.push(subquery.clone());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    let reads = |plan: &LogicalPlan| {
+        plan.exists(|node| Ok(node.contains_outer_reference()))
+            .unwrap_or(false)
+    };
+    queries(plan).into_iter().chain(laterals).any(|query| {
+        query
+            .subquery
+            .exists(|node| {
+                Ok(matches!(node, LogicalPlan::Join(join)
+                    if (join.join_type.is_outer() && join.filter.iter()
+                        .chain(join.on.iter().flat_map(|(a, b)| [a, b]))
+                        .any(Expr::contains_outer))
+                        || (reads(&join.left) && reads(&join.right))))
+            })
+            .unwrap_or(false)
+    })
+}
+
+/// Whether `plan` has a subquery of a kind that Snowflake refuses with [`unsupported`],
+/// for which the engine has only errors of its own.
+pub(crate) fn is_refused(plan: &LogicalPlan) -> bool {
+    reads_two_levels_up(plan) || joins_reading_the_outer_row(plan)
 }
 
 /// Where a subquery is written.
