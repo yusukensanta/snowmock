@@ -173,7 +173,7 @@ fn what_it_refuses() {
     for sql in [
         "select * from table(getnextval(1))",
         "select * from l left join table(getnextval(q)) s on l.x > 1",
-        "select * from r, table(getnextval(q)) s join l on true",
+        "select * from r, table(getnextval(q)) s right join l on true",
     ] {
         assert_eq!(s.error(sql).0, "SNOWMOCK-0001", "{sql}");
     }
@@ -184,11 +184,8 @@ fn what_it_refuses() {
 fn what_would_share_a_value_is_refused() {
     let s = Session::new();
     for sql in [
-        "select t.x, s.nextval from l t, r u cross join table(getnextval(q)) s",
-        "select * from r, (l cross join table(getnextval(q)) s)",
-        "update l set x = s.nextval from r cross join table(getnextval(q)) s",
-        "update l set x = s.nextval from table(getnextval(q)) s",
-        "delete from l using table(getnextval(q)) s where l.x = s.nextval",
+        "merge into l using table(getnextval(q)) s on l.x = 1 \
+         when matched then update set x = s.nextval",
         "with c as (select s.nextval n from l, table(getnextval(q)) s) \
          select * from c a join c b on a.n = b.n",
     ] {
@@ -220,4 +217,59 @@ fn a_subquery_has_a_value_for_each_of_its_rows() {
                  union all select s.nextval from r, table(getnextval(q)) s";
     assert_eq!(s.distinct(union), 5);
     assert_eq!(s.distinct(&format!("select n from {numbered} m, r")), 3);
+}
+
+/// A comma and brackets join no differently (#636).
+#[test]
+fn a_join_behind_a_comma_or_in_brackets_has_a_value_for_each_row_before() {
+    let s = Session::new();
+    for (from, rows, values) in [
+        ("l t, table(getnextval(q)) s join r u on u.y > 0", 6, 3),
+        ("l t, table(getnextval(q)) s cross join r u", 6, 3),
+        ("l t, (r u join table(getnextval(q)) s)", 6, 6),
+        ("l t, r u join table(getnextval(q)) s", 6, 6),
+        (
+            "l t cross join (r u cross join table(getnextval(q)) s)",
+            6,
+            6,
+        ),
+        (
+            "(l t join r u on u.y > 10) join table(getnextval(q)) s",
+            3,
+            3,
+        ),
+    ] {
+        let sql = format!("select t.x, s.nextval from {from}");
+        assert_eq!(s.run(&sql).1.len(), rows, "{from}");
+        assert_eq!(s.distinct(&sql), values, "{from}");
+    }
+    // Not recorded, or with another meaning as one chain of joins.
+    for from in [
+        "l t, (table(getnextval(q)) s join r u)",
+        "l t, r u right join table(getnextval(q)) s",
+        "l t left join (r u join table(getnextval(q)) s) on t.x = u.y",
+        "l t, (r u cross join table(getnextval(q)) s) a",
+        "l t, r u natural join l v cross join table(getnextval(q)) s",
+        "l t, r u join l v using (x) cross join table(getnextval(q)) s",
+    ] {
+        let sql = format!("select * from {from}");
+        assert_eq!(s.error(&sql).0, "SNOWMOCK-0001", "{from}");
+    }
+}
+
+/// As a source of `UPDATE` and `DELETE` (#636, recorded 2026-12-26).
+#[test]
+fn a_source_of_update_and_delete() {
+    let s = Session::new();
+    // It stands first: all rows share one value.
+    s.rows("update l set x = s.nextval from table(getnextval(q)) s");
+    assert_eq!(s.rows("select count(*), count(distinct x) from l"), ["3 1"]);
+    // Behind a table each of its rows has its own.
+    s.rows("update r set y = s.nextval from r u, table(getnextval(q)) s where u.y = r.y");
+    assert_eq!(s.rows("select count(distinct y) from r"), ["2"]);
+    // The values are those of the source rows: targets that join one share it.
+    s.rows("update l set x = s.nextval from (select 1 one) u, table(getnextval(q)) s");
+    assert_eq!(s.rows("select count(*), count(distinct x) from l"), ["3 1"]);
+    s.rows("delete from l using table(getnextval(q)) s where s.nextval > 0");
+    assert_eq!(s.rows("select count(*) from l"), ["0"]);
 }

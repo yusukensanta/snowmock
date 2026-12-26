@@ -551,3 +551,118 @@ fn infer_schema_fails_for_a_listed_file_that_is_gone() {
     let sql = "SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => '@p/i', FILE_FORMAT => 'pq'))";
     assert_eq!(f.error(sql).code, "091016");
 }
+
+/// One column of the file loaded into a column of `ty`: the value, or the
+/// error's code and message.
+fn loaded(f: &Fixture, column: &str, ty: &str, options: &str) -> String {
+    f.run(&format!("create or replace table one (\"{column}\" {ty})"));
+    let copy = format!(
+        "copy into one from @p/types file_format = (type = parquet {options}) \
+         match_by_column_name = case_insensitive force = true"
+    );
+    match f.run_bound(&copy, &[]) {
+        Ok(_) => {
+            let text =
+                format!("select \"{column}\"::varchar from one where \"{column}\" is not null");
+            f.texts(&text).concat().concat()
+        }
+        Err(e) => format!("{} {}", e.code, e.message),
+    }
+}
+
+/// A column that goes to a typed column is converted as a `VARIANT` value of
+/// it is (recorded 2026-12-26).
+#[test]
+fn a_typed_column_takes_what_a_variant_would() {
+    let f = staged();
+    for (column, ty, value, to) in [
+        ("u64", "boolean", "9223372036854775808", "BOOLEAN"),
+        ("whole", "boolean", "3.0", "BOOLEAN"),
+        ("dec", "boolean", "12.5", "BOOLEAN"),
+        ("whole", "date", "3.0", "DATE"),
+        ("dec", "time", "12.5", "TIME"),
+        ("u64", "binary", "9223372036854775808", "BINARY"),
+        ("b", "binary", "true", "BINARY"),
+        ("date", "timestamp_ntz", "\"2026-12-25\"", "TIMESTAMP_NTZ"),
+        ("date", "timestamp_ltz", "\"2026-12-25\"", "TIMESTAMP_LTZ"),
+        ("ts_us", "date", "\"2026-12-25 06:07:08.123\"", "DATE"),
+        ("ts_utc", "date", "\"2026-12-25 06:07:08.123\"", "DATE"),
+    ] {
+        let want = format!("100071 Failed to cast variant value {value} to {to}");
+        assert_eq!(loaded(&f, column, ty, ""), want, "{column} into {ty}");
+    }
+}
+
+/// Text of a float and of a timestamp in a `VARCHAR` column.
+#[test]
+fn a_varchar_column_gets_the_text_of_the_value() {
+    let f = staged();
+    for (column, options, want) in [
+        ("whole", "", "3"),
+        ("f32", "", "0.1000000015"),
+        ("dec", "", "12.5"),
+        ("ts_us", "", "2026-12-25 06:07:08.123"),
+        ("ts_utc", "", "2026-12-25 06:07:08.123"),
+        (
+            "ts_utc",
+            "use_logical_type = true",
+            "2026-12-24 22:07:08.123 -0800",
+        ),
+        ("time_us", "", "01:02:03"),
+    ] {
+        assert_eq!(
+            loaded(&f, column, "varchar", options),
+            want,
+            "{column} {options}"
+        );
+    }
+}
+
+#[test]
+fn use_logical_type_gives_a_timestamp_in_utc_the_time_of_the_zone() {
+    let f = staged();
+    let ntz = |options| loaded(&f, "ts_utc", "timestamp_ntz(3)", options);
+    assert_eq!(ntz(""), "2026-12-25 06:07:08.123");
+    assert_eq!(ntz("use_logical_type = true"), "2026-12-24 22:07:08.123");
+}
+
+/// A number is seconds since 1970 as a timestamp, and a `TIMESTAMP_NTZ` shows
+/// them in the session's zone (recorded 2026-12-26).
+#[test]
+fn a_whole_number_is_seconds_as_a_timestamp() {
+    let f = Fixture::new();
+    f.run("create stage p file_format = (type = parquet)");
+    let n = Arc::new(Int64Array::from(vec![1])) as ArrayRef;
+    let big = Arc::new(Int64Array::from(vec![1_766_642_828_123])) as ArrayRef;
+    f.put_bytes(
+        "PUT file:///t @p/types",
+        "t.parquet",
+        file(vec![("n", n), ("big", big)]),
+    );
+    assert_eq!(
+        loaded(&f, "n", "timestamp_ntz(0)", ""),
+        "1969-12-31 16:00:01.000"
+    );
+    let ltz = loaded(&f, "n", "timestamp_ltz(0)", "");
+    assert_eq!(ltz, "1969-12-31 16:00:01.000 -0800");
+    let refused = loaded(&f, "big", "timestamp_ntz", "");
+    assert!(refused.starts_with("SNOWMOCK-0001 "), "{refused}");
+}
+
+/// The session's formats change neither what is refused nor what snowmock
+/// writes itself.
+#[test]
+fn input_formats_do_not_change_a_converted_value() {
+    let f = staged();
+    f.run("alter session set binary_input_format = 'UTF-8'");
+    let refused = loaded(&f, "b", "binary", "");
+    assert_eq!(
+        refused,
+        "100071 Failed to cast variant value true to BINARY"
+    );
+    f.run("alter session set timestamp_input_format = 'YYYY-DD-MM HH24:MI:SS.FF'");
+    let ntz = loaded(&f, "ts_utc", "timestamp_ntz(3)", "use_logical_type = true");
+    assert_eq!(ntz, "2026-12-24 22:07:08.123");
+    let ltz = loaded(&f, "ts_utc", "timestamp_ltz(3)", "use_logical_type = true");
+    assert_eq!(ltz, "2026-12-24 22:07:08.123 -0800");
+}

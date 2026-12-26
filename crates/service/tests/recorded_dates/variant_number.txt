@@ -1,0 +1,34 @@
+TO_VARIANT(1000000000)::NUMBER(9,0) => ERR 100046 22003 Number out of representable range: type FIXED, value 1000000000
+TO_NUMBER(PARSE_JSON('1000000000'), 9, 0) => ERR 100046 22003 Number out of representable range: type FIXED, value 1000000000
+PARSE_JSON('123.456')::NUMBER(4,2) => ERR 100046 22003 Number out of representable range: type FIXED, value 123.46
+TO_VARIANT(1e10::FLOAT)::NUMBER(9,0) => ERR 100046 22003 Number out of representable range: type FIXED, value 10000000000
+TO_VARIANT('1000000000')::NUMBER(9,0) => ERR 100071 22000 Failed to cast variant value "1000000000" to FIXED
+TO_VARIANT(-1000000000)::NUMBER(9,0) => ERR 100046 22003 Number out of representable range: type FIXED, value -1000000000
+TRY_CAST(TO_VARIANT(1000000000) AS NUMBER(9,0)) => ERR 1065 22023 SQL compilation error:\nFunction TRY_CAST cannot be used with arguments of types VARIANT and NUMBER(9,0)
+TO_VARIANT(1000)::INT => 1000 NUMBER(38,0)
+TO_VARIANT(99999999999999999999999999999999999999)::NUMBER(9,0) => ERR 100046 22003 Number out of representable range: type FIXED, value 99999999999999999999999999999999999999
+TO_VARIANT(1e40::FLOAT)::NUMBER(38,0) => ERR 100046 22003 Number out of representable range: type FIXED, value 1e+40
+TO_VARIANT('abc')::NUMBER(9,0) => ERR 100071 22000 Failed to cast variant value "abc" to FIXED
+TO_VARIANT(TRUE)::NUMBER(9,0) => 1 NUMBER(9,0)
+PARSE_JSON('null')::NUMBER(9,0) => - NUMBER(9,0)
+TO_VARIANT('12.345')::NUMBER(4,2) => 12.35 NUMBER(4,2)
+PARSE_JSON('99.995')::NUMBER(4,2) => ERR 100046 22003 Number out of representable range: type FIXED, value 100.00
+DATEADD(day, TO_VARIANT(1000000000), '2024-01-01'::DATE) => ERR 100046 22003 Number out of representable range: type FIXED, value 1000000000
+TO_DECIMAL(TO_VARIANT(1000000000), 9, 0) => ERR 100046 22003 Number out of representable range: type FIXED, value 1000000000
+TRY_TO_NUMBER(TO_VARIANT(1000000000), 9, 0) => ERR 1065 22023 SQL compilation error:\nFunction TRY_CAST cannot be used with arguments of types VARIANT and NUMBER(9,0)
+TO_VARIANT(1000000000)::NUMBER(9,2) => ERR 100046 22003 Number out of representable range: type FIXED, value 1000000000.00
+TO_VARIANT(2.5::FLOAT)::NUMBER(1,0) => 3 NUMBER(1,0)
+TO_VARIANT(9.5::FLOAT)::NUMBER(1,0) => ERR 100046 22003 Number out of representable range: type FIXED, value 9.5
+TO_VARIANT('NaN'::FLOAT)::NUMBER(9,0) => ERR 100046 22003 Number out of representable range: type FIXED, value NaN
+PARSE_JSON('[1]')::NUMBER(9,0) => ERR 100071 22000 Failed to cast variant value [1] to FIXED
+PARSE_JSON('1.5e300')::NUMBER(9,0) => ERR 100046 22003 Number out of representable range: type FIXED, value 1.5000000000000001e+300
+snowmock: ERR 100046 22003 Number out of representable range: type FIXED, value 1.5e+300
+TO_VARIANT(1000000000.5)::NUMBER(9,0) => ERR 100046 22003 Number out of representable range: type FIXED, value 1000000001
+TO_VARIANT(' 5000 ')::NUMBER(3,0) => ERR 100071 22000 Failed to cast variant value " 5000 " to FIXED
+TO_VARIANT('1e40')::NUMBER(38,0) => ERR 100071 22000 Failed to cast variant value "1e40" to FIXED
+TO_VARIANT(1e37::FLOAT)::NUMBER(38,2) => ERR 100046 22003 Number out of representable range: type FIXED, value 9.9999999999999995e+36
+snowmock: ERR 100046 22003 Number out of representable range: type FIXED, value 1e+37
+TO_VARIANT(' 5 ')::NUMBER(3,0) => 5 NUMBER(3,0)
+TO_VARIANT('123456.000000000000000000000000000000000000000e-5')::NUMBER(2,0) => 1 NUMBER(2,0)
+TO_VARIANT(12345678901234567890123456789012345678)::NUMBER(38,2) => ERR 100046 22003 Number out of representable range: type FIXED, value 12345678901234567890123456789012345678
+TO_VARIANT('000000000000000000000000000000000000001.5　')::NUMBER(10,1) => ERR 100071 22000 Failed to cast variant value "000000000000000000000000000000000000001.5　" to FIXED

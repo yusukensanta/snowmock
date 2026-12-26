@@ -116,7 +116,6 @@ create function f_variant(a variant) returns varchar as 'typeof(a)'
 => ok
 select f_variant(1), f_variant(true), f_variant(null), f_variant(1.5::float), f_variant([1]), f_variant({'a': 1}), f_variant('x'::variant)
 => [["INTEGER","BOOLEAN",null,"DOUBLE","ARRAY","OBJECT","VARCHAR"]] VARCHAR(134217728), VARCHAR(134217728), VARCHAR(134217728), VARCHAR(134217728), VARCHAR(134217728), VARCHAR(134217728), VARCHAR(134217728)
-snowmock: [["INTEGER","BOOLEAN",null,"DOUBLE","ARRAY","OBJECT","VARCHAR"]] VARCHAR(16777216), VARCHAR(16777216), VARCHAR(16777216), VARCHAR(16777216), VARCHAR(16777216), VARCHAR(16777216), VARCHAR(16777216)
 select f_variant('x')
 => ERR 1044 42P13 SQL compilation error: error line 1 at position 7\nInvalid argument types for function 'F_VARIANT': (VARCHAR(1))
 create function f_arr(a array) returns int as 'array_size(a)'
