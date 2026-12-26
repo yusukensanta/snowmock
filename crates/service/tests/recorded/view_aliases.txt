@@ -75,7 +75,6 @@ ok
 
 > SELECT 'a_b' LIKE p AS m, 'a\\xb' LIKE p AS n FROM (SELECT 'a\\_b' AS p) q
 [{"M":false,"N":true}]
-snowmock: [{"M":true,"N":false}]
 
 > SELECT 'a\\_b' AS p, id FROM ~v WHERE 'a_b' LIKE p ORDER BY id
 []
@@ -86,3 +85,28 @@ snowmock: ERR SNOWMOCK-0001
 
 > SELECT 'a%' AS p, 'abc' ILIKE p AS m, 'A' || p AS n
 [{"M":true,"N":"Aa%","P":"a%"}]
+
+> CREATE OR REPLACE TABLE ~w (id INT, s VARCHAR)
+ok
+
+> INSERT INTO ~w VALUES (1, 'ab'), (2, 'a_b'), (3, 'xb')
+[{"#rows inserted":3}]
+
+> SELECT id, 'a.*' AS p, s RLIKE p AS m, NOT m AS n FROM ~w WHERE m ORDER BY id
+[{"ID":1,"M":true,"N":false,"P":"a.*"},{"ID":2,"M":true,"N":false,"P":"a.*"}]
+
+> SELECT id, LAST_VALUE(s) OVER (ORDER BY id) AS l, l || '!' AS k FROM ~w ORDER BY id
+[{"ID":1,"K":"xb!","L":"xb"},{"ID":2,"K":"xb!","L":"xb"},{"ID":3,"K":"xb!","L":"xb"}]
+
+> SELECT id, FIRST_VALUE(id) OVER (ORDER BY id DESC) AS f, f - id AS d FROM ~w QUALIFY d > 0 ORDER BY id
+[{"D":2,"F":3,"ID":1},{"D":1,"F":3,"ID":2}]
+
+> SELECT id, s LIKE 'a\\_%' AS m FROM ~w WHERE NOT m ORDER BY id
+[{"ID":1,"M":false},{"ID":2,"M":false},{"ID":3,"M":false}]
+
+> SELECT id, s || '%' AS p, 'a_bc' LIKE p AS m FROM ~w WHERE m ORDER BY id
+[{"ID":2,"M":true,"P":"a_b%"}]
+
+> SELECT id, NO_SUCH_FN(id) AS n, n + 1 AS k FROM ~w
+ERR 2139 02000 SQL compilation error:
+Unknown function NO_SUCH_FN.
