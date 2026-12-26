@@ -978,6 +978,12 @@ fn copy_item(s: &mut Scanner<'_>) -> SfResult<(CopyItem, bool)> {
             };
             if let Some(more) = more {
                 let expr = limits::unnamed_item(&text)?;
+                // `*` would stand for whatever snowmock has read of the files.
+                if limits::parse_expr(&expr).is_ok_and(|e| crate::star::is_in(&e)) {
+                    return Err(SfError::not_supported(
+                        "a * as the argument of a function in a COPY transformation",
+                    ));
+                }
                 return Ok((CopyItem { expr, reads, field }, more));
             }
             text.push_str(&s.text[start..s.pos]);
