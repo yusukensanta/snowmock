@@ -1,0 +1,293 @@
+//! `GROUP BY` of keys that differ only by their casts (#671).
+//!
+//! The engine names an expression without the casts in it, so it took `v::INT`
+//! and `v::FLOAT` for one name and refused the statement, or read one key where
+//! the other was written. Such a key is wrapped in [`NAMED_KEY`], which the
+//! engine names with its casts, wherever the statement writes it. Keys that are
+//! equal stay as they are: the engine groups by them once.
+
+use std::ops::ControlFlow;
+
+use sqlparser::ast::{
+    CastKind, DataType, Expr, GroupByExpr, GroupByWithModifier, OrderBy, OrderByKind, Query,
+    Select, SelectItem, SetExpr, TableFactor, TableWithJoins, Value, Visit, VisitMut, Visitor,
+    VisitorMut, visit_expressions_mut,
+};
+
+use crate::query::ColumnsOf;
+
+/// The function that gives its argument as it is, under a name of its own.
+pub const NAMED_KEY: &str = "snowmock_named_key";
+
+/// Wraps the keys of each `GROUP BY` in `query` that need a name of their own.
+pub(crate) fn name_apart(query: &mut Query, columns: &ColumnsOf<'_>) {
+    let _ = VisitMut::visit(query, &mut Queries { columns });
+}
+
+struct Queries<'a> {
+    columns: &'a ColumnsOf<'a>,
+}
+
+impl VisitorMut for Queries<'_> {
+    type Break = ();
+
+    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        body(&mut query.body, query.order_by.as_mut(), self.columns);
+        ControlFlow::Continue(())
+    }
+}
+
+/// The selects of `body`; what is in brackets is a query of its own.
+fn body(of: &mut SetExpr, order_by: Option<&mut OrderBy>, columns: &ColumnsOf<'_>) {
+    match of {
+        SetExpr::Select(select) => select_keys(select, order_by, columns),
+        SetExpr::SetOperation { left, right, .. } => {
+            body(left, None, columns);
+            body(right, None, columns);
+        }
+        _ => {}
+    }
+}
+
+/// The expressions that `group_by` groups by, those of its `ROLLUP`, `CUBE` and
+/// `GROUPING SETS` one by one.
+fn keys(group_by: &GroupByExpr) -> Vec<&Expr> {
+    fn add<'a>(expr: &'a Expr, to: &mut Vec<&'a Expr>) {
+        match expr {
+            Expr::Rollup(sets) | Expr::Cube(sets) | Expr::GroupingSets(sets) => {
+                sets.iter().flatten().for_each(|e| add(e, to));
+            }
+            Expr::Nested(inner) => add(inner, to),
+            other => to.push(other),
+        }
+    }
+    let GroupByExpr::Expressions(exprs, modifiers) = group_by else {
+        return Vec::new();
+    };
+    let mut keys = Vec::new();
+    for expr in exprs {
+        add(expr, &mut keys);
+    }
+    for modifier in modifiers {
+        if let GroupByWithModifier::GroupingSets(expr) = modifier {
+            add(expr, &mut keys);
+        }
+    }
+    keys
+}
+
+/// The names of the columns that a `SELECT` reads from, when all its sources
+/// are tables whose columns are known.
+struct Taken(Option<Vec<String>>);
+
+impl Taken {
+    fn of(from: &[TableWithJoins], columns: &ColumnsOf<'_>) -> Self {
+        let mut names = Vec::new();
+        for table in from {
+            let joined = table.joins.iter().map(|join| &join.relation);
+            for factor in std::iter::once(&table.relation).chain(joined) {
+                let TableFactor::Table {
+                    name, args: None, ..
+                } = factor
+                else {
+                    return Self(None);
+                };
+                let parts = name.0.iter().filter_map(|p| p.as_ident());
+                let parts: Vec<String> = parts.map(|i| i.value.clone()).collect();
+                let Some(of_table) = columns(&parts) else {
+                    return Self(None);
+                };
+                names.extend(of_table);
+            }
+        }
+        Self(Some(names))
+    }
+
+    fn may_be_column(&self, name: &str) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|names| names.iter().any(|n| n == name))
+    }
+}
+
+/// What `key` stands for: the item of a position, or of an alias.
+fn meant<'a>(key: &'a Expr, items: &'a [SelectItem], taken: &Taken) -> &'a Expr {
+    let item = match key {
+        Expr::Value(value) => match &value.value {
+            Value::Number(n, _) => n
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| items.get(n.checked_sub(1)?)),
+            _ => None,
+        },
+        // A column of the same name comes before an alias.
+        Expr::Identifier(id) if !taken.may_be_column(&id.value) => items.iter().find(|item| {
+            matches!(item, SelectItem::ExprWithAlias { alias, .. } if alias.value == id.value)
+        }),
+        _ => None,
+    };
+    match item {
+        Some(SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) => expr,
+        _ => key,
+    }
+}
+
+/// `expr` as the engine names it: without its casts and brackets.
+fn uncast(expr: &Expr) -> Expr {
+    let mut expr = expr.clone();
+    let _ = visit_expressions_mut(&mut expr, |e| {
+        while let Expr::Cast { expr: inner, .. } | Expr::Nested(inner) = e {
+            *e = std::mem::replace(inner.as_mut(), Expr::Identifier("".into()));
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    expr
+}
+
+fn has_cast(expr: &Expr) -> bool {
+    struct Casts(bool);
+    impl Visitor for Casts {
+        type Break = ();
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            self.0 |= matches!(expr, Expr::Cast { .. });
+            ControlFlow::Continue(())
+        }
+    }
+    let mut casts = Casts(false);
+    let _ = Visit::visit(expr, &mut casts);
+    casts.0
+}
+
+/// `key` with each alias of `items` in it replaced by what it stands for.
+fn expanded(key: &Expr, items: &[SelectItem], taken: &Taken) -> Expr {
+    let mut expr = key.clone();
+    let _ = visit_expressions_mut(&mut expr, |e| {
+        if matches!(e, Expr::Identifier(_)) {
+            *e = meant(e, items, taken).clone();
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    expr
+}
+
+/// `expr` with what is written in more than one way written in one: casts with
+/// `::` or `CAST`, the integer types' names, and no brackets.
+fn alike(expr: &Expr) -> Expr {
+    let mut expr = expr.clone();
+    let _ = visit_expressions_mut(&mut expr, |e| {
+        while let Expr::Nested(inner) = e {
+            *e = std::mem::replace(inner.as_mut(), Expr::Identifier("".into()));
+        }
+        if let Expr::Cast {
+            kind, data_type, ..
+        } = e
+        {
+            if *kind == CastKind::DoubleColon {
+                *kind = CastKind::Cast;
+            }
+            if matches!(
+                data_type,
+                DataType::Int(_)
+                    | DataType::Integer(_)
+                    | DataType::BigInt(_)
+                    | DataType::SmallInt(_)
+                    | DataType::TinyInt(_)
+            ) {
+                *data_type = DataType::Int(None);
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    expr
+}
+
+fn select_keys(select: &mut Select, order_by: Option<&mut OrderBy>, columns: &ColumnsOf<'_>) {
+    let taken = Taken::of(&select.from, columns);
+    let items = &select.projection;
+    // Each key as the statement writes it, or the item that it stands for, and
+    // what it groups by.
+    let written: Vec<(&Expr, Expr)> = keys(&select.group_by)
+        .into_iter()
+        .map(|key| {
+            let key = meant(key, items, &taken);
+            (key, alike(&expanded(key, items, &taken)))
+        })
+        .collect();
+    if written.len() < 2 || !written.iter().any(|(_, key)| has_cast(key)) {
+        return;
+    }
+    let names: Vec<Expr> = written.iter().map(|(_, key)| uncast(key)).collect();
+    let apart: Vec<&Expr> = written
+        .iter()
+        .zip(&names)
+        .filter(|((_, key), name)| {
+            let mut others = written.iter().zip(&names);
+            has_cast(key) && others.any(|((_, other), n)| n == *name && other != key)
+        })
+        .map(|((at, _), _)| *at)
+        .collect();
+    if apart.is_empty() {
+        return;
+    }
+    // Every way of writing one key is replaced by the same one.
+    let mut keys: Vec<(Expr, Expr)> = Vec::new();
+    for key in apart {
+        let like = alike(key);
+        if !keys.iter().any(|(known, _)| *known == like) {
+            keys.push((like, key.clone()));
+        }
+    }
+    let mut wrap = Wrap {
+        keys,
+        depth: 0,
+        wrapped_at: None,
+    };
+    for item in &mut select.projection {
+        let _ = VisitMut::visit(item, &mut wrap);
+    }
+    if let GroupByExpr::Expressions(exprs, modifiers) = &mut select.group_by {
+        let _ = VisitMut::visit(exprs, &mut wrap);
+        let _ = VisitMut::visit(modifiers, &mut wrap);
+    }
+    let _ = VisitMut::visit(&mut select.having, &mut wrap);
+    let _ = VisitMut::visit(&mut select.qualify, &mut wrap);
+    if let Some(by) = order_by.and_then(|order| match &mut order.kind {
+        OrderByKind::Expressions(by) => Some(by),
+        OrderByKind::All(_) => None,
+    }) {
+        let _ = VisitMut::visit(by, &mut wrap);
+    }
+}
+
+/// Wraps each of `keys`, from the outside in: what is in a wrapped one stays.
+struct Wrap {
+    /// Each key as [`alike`] has it, and as it is written out.
+    keys: Vec<(Expr, Expr)>,
+    depth: usize,
+    wrapped_at: Option<usize>,
+}
+
+impl VisitorMut for Wrap {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        self.depth += 1;
+        if self.wrapped_at.is_none() {
+            let like = alike(expr);
+            if let Some((_, key)) = self.keys.iter().find(|(known, _)| *known == like) {
+                self.wrapped_at = Some(self.depth);
+                *expr = crate::query::call(NAMED_KEY, vec![key.clone()]);
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, _: &mut Expr) -> ControlFlow<()> {
+        if self.wrapped_at == Some(self.depth) {
+            self.wrapped_at = None;
+        }
+        self.depth -= 1;
+        ControlFlow::Continue(())
+    }
+}
