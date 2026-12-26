@@ -37,7 +37,7 @@ use datafusion::scalar::ScalarValue;
 use snowmock_core::SfError;
 
 /// The most bytes that an array holds: its offsets have 32 bits.
-const ARRAY_BYTES: usize = i32::MAX as usize;
+pub(crate) const ARRAY_BYTES: usize = i32::MAX as usize;
 
 /// How many bytes of text the engine's functions get or make at a time, apart
 /// from a single row that has more.
@@ -61,6 +61,11 @@ pub(crate) fn register(ctx: &SessionContext) {
 /// `SUBSTR`, for the planner that calls it without the registry.
 pub(crate) fn substr() -> ScalarUDF {
     wrap(unicode::substr(), Does::Substr)
+}
+
+/// `LPAD`, for the planner that calls it without the registry.
+pub(crate) fn lpad() -> ScalarUDF {
+    wrap(unicode::lpad(), Does::Pad { left: true })
 }
 
 fn wrap(inner: Arc<ScalarUDF>, does: Does) -> ScalarUDF {
@@ -332,7 +337,7 @@ fn parts(rows: usize, part: usize, bytes: impl Fn(usize) -> usize) -> Vec<Range<
     parts
 }
 
-fn too_much(what: &str) -> DataFusionError {
+pub(crate) fn too_much(what: &str) -> DataFusionError {
     DataFusionError::External(Box::new(SfError::not_supported(format!(
         "a batch of rows with more than 2 GB of {what}"
     ))))

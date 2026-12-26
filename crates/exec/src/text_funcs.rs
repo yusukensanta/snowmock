@@ -1,0 +1,245 @@
+//! `SPACE`, `INSERT` and `SOUNDEX`, and the number of `CHR`'s arguments. Recorded on Snowflake 2026-12-26 (#260):
+//!
+//! - `SPACE(n)` is `LPAD('', n, ' ')`, whose errors it has.
+//! - `INSERT(s, position, length, new)` is `LEFT(s, position - 1) || new ||
+//!   SUBSTR(s, position + length)`: the sums are what is rounded, so 1.5 and 1.5
+//!   take one character away, and a sum below 0 counts from the end. It takes
+//!   binary values too, both or none.
+//! - `SOUNDEX` keeps the first character as it is, whatever it is, and adds the
+//!   digits of the three next consonants. Two of one digit count once unless a
+//!   vowel or `y` is between them; every other character is passed over.
+
+use std::sync::Arc;
+
+use arrow::datatypes::DataType;
+use datafusion::common::{DFSchema, internal_err};
+use datafusion::error::Result;
+use datafusion::logical_expr::ColumnarValue;
+use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
+use datafusion::logical_expr::{
+    Expr, ExprSchemable, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility, lit,
+};
+
+use crate::encodings::{Args, Out, Value};
+use crate::int_args;
+use crate::mixed_bytes::{invalid_arguments, type_name, type_names};
+use crate::week::arity_error;
+
+const SPACE: &str = "space";
+const INSERT: &str = "insert";
+const SOUNDEX: &str = "soundex";
+
+/// The functions to register in every engine session.
+pub(crate) fn functions() -> [ScalarUDF; 3] {
+    [SPACE, INSERT, SOUNDEX].map(|name| {
+        ScalarUDF::from(TextFunction {
+            name,
+            signature: Signature::user_defined(Volatility::Immutable),
+        })
+    })
+}
+
+/// Checks the arguments of these functions when a call is planned, and plans
+/// `SPACE` as an `LPAD`.
+#[derive(Debug)]
+pub(crate) struct Planner {
+    lpad: Arc<ScalarUDF>,
+    int_args: int_args::Planner,
+}
+
+impl Planner {
+    pub(crate) fn new() -> Self {
+        Self {
+            lpad: Arc::new(crate::null_args::wrap(Arc::new(crate::byte_funcs::lpad()))),
+            int_args: int_args::Planner::new(),
+        }
+    }
+
+    /// `LPAD('', count, ' ')`.
+    fn space(&self, count: Expr, schema: &DFSchema) -> Result<PlannerResult<RawScalarExpr>> {
+        let ty = count.get_type(schema)?;
+        if !(ty.is_numeric() || ty.is_string() || ty.is_null()) {
+            let ty = type_name(&count, schema)?;
+            let types = format!("VARCHAR(1), {ty}, VARCHAR(1)");
+            return Err(invalid_arguments("LPAD", &types));
+        }
+        let call = RawScalarExpr {
+            func: self.lpad.clone(),
+            args: vec![lit(""), count, lit(" ")],
+        };
+        Ok(match self.int_args.plan_scalar(call, schema)? {
+            PlannerResult::Original(call) => PlannerResult::Planned(call.func.call(call.args)),
+            planned @ PlannerResult::Planned(_) => planned,
+        })
+    }
+}
+
+impl ExprPlanner for Planner {
+    fn plan_scalar(
+        &self,
+        mut expr: RawScalarExpr,
+        schema: &DFSchema,
+    ) -> Result<PlannerResult<RawScalarExpr>> {
+        let (name, expected) = match expr.func.name() {
+            // `CHAR` too. The engine has that function itself.
+            name @ (SPACE | SOUNDEX | "chr") => (name.to_ascii_uppercase(), 1),
+            name @ INSERT => (name.to_ascii_uppercase(), 4),
+            _ => return Ok(PlannerResult::Original(expr)),
+        };
+        if expr.args.len() != expected {
+            return Err(arity_error(&name, expected, expr.args.len()));
+        }
+        match name.as_str() {
+            "SPACE" => return self.space(expr.args.remove(0), schema),
+            "SOUNDEX" if expr.args[0].get_type(schema)?.is_binary() => {
+                return Err(invalid_arguments(&name, &type_names(&expr.args, schema)?));
+            }
+            "INSERT" => {
+                let [value, position, length, new] = expr.args.as_slice() else {
+                    return internal_err!("INSERT takes four arguments");
+                };
+                let (of, with) = (value.get_type(schema)?, new.get_type(schema)?);
+                if of.is_binary() != with.is_binary() && !of.is_null() && !with.is_null() {
+                    let types = type_names([value, new, value], schema)?;
+                    return Err(invalid_arguments("||", &types));
+                }
+                let (before, after) = self.int_args.around(position, length, schema)?;
+                expr.args = vec![value.clone(), before, after, new.clone()];
+            }
+            _ => {}
+        }
+        Ok(PlannerResult::Original(expr))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct TextFunction {
+    name: &'static str,
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for TextFunction {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        let value = if self.name == INSERT && types.iter().any(DataType::is_binary) {
+            DataType::Binary
+        } else {
+            DataType::Utf8
+        };
+        Ok((0..types.len())
+            .map(|i| match i {
+                1 | 2 => DataType::Int64,
+                _ => value.clone(),
+            })
+            .collect())
+    }
+
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        Ok(match types.first() {
+            Some(ty) if ty.is_binary() => DataType::Binary,
+            _ => DataType::Utf8,
+        })
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let ty = args.return_field.data_type().clone();
+        let args = Args::new(&args)?;
+        let mut out = Out::new(&ty)?;
+        for row in 0..args.rows {
+            if args.any_null(row) {
+                out.push_null();
+                continue;
+            }
+            let (before, after) = (args.number(1, row), args.number(2, row));
+            let value = match (self.name, args.text(0, row), before, after) {
+                (SOUNDEX, Some(text), ..) => Value::Text(soundex(text)),
+                (INSERT, Some(text), Some(before), Some(after)) => {
+                    let places: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+                    let place = |i: usize| places.get(i).copied().unwrap_or(text.len());
+                    let (before, after) = kept(places.len(), before, after);
+                    let new = args.text(3, row).unwrap_or_default();
+                    Value::Text([&text[..place(before)], new, &text[place(after)..]].concat())
+                }
+                (INSERT, None, Some(before), Some(after)) => {
+                    let bytes = args.bytes(0, row).unwrap_or_default();
+                    let (before, after) = kept(bytes.len(), before, after);
+                    let new = args.bytes(3, row).unwrap_or_default();
+                    Value::Bytes([&bytes[..before], new, &bytes[after..]].concat())
+                }
+                _ => return internal_err!("{} of values of other types", self.name),
+            };
+            out.push(value)?;
+        }
+        args.finish(out.finish())
+    }
+}
+
+/// Of a value `length` long, how much `LEFT(value, before)` keeps, and where
+/// `SUBSTR(value, after)` starts, from 0.
+fn kept(length: usize, before: i64, after: i64) -> (usize, usize) {
+    let size = |n: i64| usize::try_from(n).unwrap_or(0);
+    let start = match after {
+        0.. => size(after.saturating_sub(1)),
+        // From the end; one before the start is past the end.
+        _ => length
+            .checked_sub(usize::try_from(after.unsigned_abs()).unwrap_or(usize::MAX))
+            .unwrap_or(length),
+    };
+    (size(before).min(length), start.min(length))
+}
+
+/// What a character is to `SOUNDEX`.
+enum Sound {
+    Digit(char),
+    Vowel,
+    None,
+}
+
+fn sound(c: char) -> Sound {
+    Sound::Digit(match c.to_ascii_lowercase() {
+        'b' | 'f' | 'p' | 'v' => '1',
+        'c' | 'g' | 'j' | 'k' | 'q' | 's' | 'x' | 'z' => '2',
+        'd' | 't' => '3',
+        'l' => '4',
+        'm' | 'n' => '5',
+        'r' => '6',
+        'a' | 'e' | 'i' | 'o' | 'u' | 'y' => return Sound::Vowel,
+        _ => return Sound::None,
+    })
+}
+
+fn soundex(text: &str) -> String {
+    let mut characters = text.chars();
+    let first = characters.next();
+    let mut last = match first.map(sound) {
+        Some(Sound::Digit(digit)) => Some(digit),
+        _ => None,
+    };
+    let mut out: String = first.into_iter().collect();
+    let mut length = out.chars().count();
+    for c in characters {
+        if length == 4 {
+            break;
+        }
+        match sound(c) {
+            Sound::Digit(digit) => {
+                if last != Some(digit) {
+                    out.push(digit);
+                    length += 1;
+                }
+                last = Some(digit);
+            }
+            Sound::Vowel => last = None,
+            Sound::None => {}
+        }
+    }
+    out.extend(std::iter::repeat_n('0', 4 - length));
+    out
+}
