@@ -383,10 +383,10 @@ mod tests {
         assert_eq!(
             s.show("show columns in schema s limit 1", "column_name")
                 .len(),
-            4
+            5
         );
-        assert_eq!(s.show("show columns in table", "column_name").len(), 5);
-        // A view's columns aren't known yet: no empty answer.
-        assert_eq!(s.code("show columns in view v"), "SNOWMOCK-0001");
+        assert_eq!(s.show("show columns in table", "column_name").len(), 6);
+        // A view's columns are those it was created with.
+        assert_eq!(s.show("show columns in view v", "column_name"), ["X"]);
     }
 }
