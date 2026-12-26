@@ -4489,14 +4489,13 @@ pub(crate) mod tests {
     }
 
     /// Recorded on Snowflake 10.44 on 2026-12-25 (#355).
-    /// Recorded 2026-12-26 (query 01c9513e-c805-afd5-0006-11ba000e8dda).
-    #[test]
-    fn copy_keeps_the_dates_of_a_parquet_file_in_any_format() {
+    /// A Parquet file with 2026-04-03 06:07:08 in columns of each kind, and a row
+    /// of NULLs.
+    fn moments_parquet() -> Vec<u8> {
         use arrow::array::{
             ArrayRef, Date32Array, RecordBatch, StringArray, Time64MicrosecondArray,
             TimestampMicrosecondArray,
         };
-        let f = Fixture::new();
         let time = (6 * 3600 + 7 * 60 + 8) * 1_000_000;
         let columns: Vec<(&str, ArrayRef)> = vec![
             ("D", Arc::new(Date32Array::from(vec![Some(20_546), None]))),
@@ -4527,8 +4526,14 @@ pub(crate) mod tests {
             ),
         ];
         let batch = RecordBatch::try_from_iter(columns).unwrap();
-        let bytes = snowmock_storage::stage::write_parquet(&batch).unwrap();
-        f.put_bytes("PUT file:///d.parquet @s", "d.parquet", bytes);
+        snowmock_storage::stage::write_parquet(&batch).unwrap()
+    }
+
+    /// Recorded 2026-12-26 (query 01c9513e-c805-afd5-0006-11ba000e8dda).
+    #[test]
+    fn copy_keeps_the_dates_of_a_parquet_file_in_any_format() {
+        let f = Fixture::new();
+        f.put_bytes("PUT file:///d.parquet @s", "d.parquet", moments_parquet());
         f.run("create table x (d date, t time, n timestamp_ntz, s date)");
         f.run("create table y (d varchar, t varchar, n varchar, s varchar)");
         f.run(
