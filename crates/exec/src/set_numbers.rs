@@ -36,14 +36,16 @@ use crate::typing::TypeOf as _;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use arrow::datatypes::DataType;
+use arrow::array::{AsArray, Decimal128Array};
+use arrow::datatypes::{DataType, Float64Type};
 use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, DFSchema, internal_err};
 use datafusion::error::Result;
+use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::{
-    Distinct, Expr, ExprSchemable, Join, Limit, LogicalPlan, Operator, Projection, Sort, Union,
-    cast,
+    ColumnarValue, Distinct, Expr, ExprSchemable, Join, Limit, LogicalPlan, Operator, Projection,
+    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Sort, Union, Values, Volatility, cast,
 };
 use snowmock_core::SfError;
 
@@ -70,6 +72,20 @@ pub(crate) fn union(union: Union) -> Result<Union> {
                     texts: false,
                 });
             }
+        }
+    }
+    // A `FLOAT` beside a decimal becomes the engine's decimal, which the query
+    // above was planned for.
+    for (i, (target, field)) in targets.iter_mut().zip(now.schema.fields()).enumerate() {
+        let float = |p: &Arc<LogicalPlan>| p.schema().field(i).data_type().is_floating();
+        if target.is_none()
+            && matches!(field.data_type(), DataType::Decimal128(..))
+            && union.inputs.iter().any(float)
+        {
+            *target = Some(Target {
+                to: field.data_type().clone(),
+                texts: false,
+            });
         }
     }
     if targets.iter().all(Option::is_none) {
@@ -445,6 +461,115 @@ fn mixed(branches: &[Arc<LogicalPlan>]) -> bool {
     })
 }
 
+/// The decimal that the engine casts the `FLOAT` of `cell` to, in a column of
+/// the type `to`.
+fn float_cast<'a>(cell: &'a Expr, to: &DataType) -> Option<(&'a Expr, u8, i8)> {
+    let DataType::Decimal128(precision, scale) = *to else {
+        return None;
+    };
+    match cell {
+        Expr::Cast(c)
+            if c.expr
+                .type_of(&DFSchema::empty())
+                .is_ok_and(|t| t.is_floating()) =>
+        {
+            Some((c.expr.as_ref(), precision, scale))
+        }
+        _ => None,
+    }
+}
+
+/// Whether a column of a `VALUES` list has a `FLOAT` beside its decimals.
+pub(crate) fn casts_floats(values: &Values) -> bool {
+    values.values.iter().any(|row| {
+        let mut cells = row.iter().zip(values.schema.fields());
+        cells.any(|(cell, field)| float_cast(cell, field.data_type()).is_some())
+    })
+}
+
+/// The cells of a `VALUES` list that the engine casts from a `FLOAT` to its
+/// column's decimal, cast by [`checked`] instead.
+pub(crate) fn values(mut values: Values) -> Result<Values> {
+    for row in &mut values.values {
+        for (cell, field) in row.iter_mut().zip(values.schema.fields()) {
+            if let Some((float, precision, scale)) = float_cast(cell, field.data_type()) {
+                *cell = checked(float.clone(), precision, scale);
+            }
+        }
+    }
+    Ok(values)
+}
+
+/// `float` as `NUMBER(precision, scale)`, which fails for a value that the type
+/// can't hold to 12 digits. Snowflake's column is a `FLOAT` there (#934), so a
+/// value must not be rounded away without an error.
+fn checked(float: Expr, precision: u8, scale: i8) -> Expr {
+    let udf = ScalarUDF::from(Checked {
+        precision,
+        scale,
+        signature: Signature::any(1, Volatility::Immutable),
+    });
+    Expr::ScalarFunction(ScalarFunction::new_udf(Arc::new(udf), vec![float]))
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Checked {
+    precision: u8,
+    scale: i8,
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for Checked {
+    fn name(&self) -> &str {
+        "snowmock_checked_number"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Decimal128(self.precision, self.scale))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let [value] = args.args.as_slice() else {
+            return internal_err!("{} takes one argument", self.name());
+        };
+        let array = arrow::compute::cast(&value.to_array(args.number_rows)?, &DataType::Float64)?;
+        let numbers = array
+            .as_primitive::<Float64Type>()
+            .iter()
+            .map(|v| {
+                v.map(|v| unscaled(v, self.precision, self.scale))
+                    .transpose()
+            })
+            .collect::<Result<Decimal128Array>>()?
+            .with_precision_and_scale(self.precision, self.scale)?;
+        Ok(ColumnarValue::Array(Arc::new(numbers)))
+    }
+}
+
+/// The digits of `value` as a decimal of this precision and scale.
+fn unscaled(value: f64, precision: u8, scale: i8) -> Result<i128> {
+    let places = usize::try_from(scale).unwrap_or(0);
+    // Every digit of the float, rounded at the scale.
+    let text = format!("{value:.places$}");
+    let kept = text
+        .parse::<f64>()
+        .ok()
+        .filter(|kept| value.is_finite() && (kept - value).abs() <= value.abs() * 1e-12);
+    let digits = kept
+        .and_then(|_| text.replace('.', "").parse::<i128>().ok())
+        .filter(|d| d.unsigned_abs() < 10u128.saturating_pow(u32::from(precision)));
+    digits.ok_or_else(|| {
+        sf(SfError::not_supported(
+            "a FLOAT that the NUMBER column of a UNION or VALUES list can't hold \
+             (#934; cast the NUMBER values with ::FLOAT)",
+        ))
+    })
+}
+
 /// `plan` with each column that has a target cast to it.
 fn cast_columns(plan: Arc<LogicalPlan>, targets: &[Option<Target>]) -> Result<Arc<LogicalPlan>> {
     let exprs = plan
@@ -454,7 +579,12 @@ fn cast_columns(plan: Arc<LogicalPlan>, targets: &[Option<Target>]) -> Result<Ar
         .map(|((qualifier, field), target)| {
             let column = Expr::Column(Column::new(qualifier.cloned(), field.name()));
             let expr = match target {
-                Some(t) if field.data_type() != &t.to => cast(column, t.to.clone()),
+                Some(t) if field.data_type() != &t.to => match t.to {
+                    DataType::Decimal128(precision, scale) if field.data_type().is_floating() => {
+                        checked(column, precision, scale)
+                    }
+                    _ => cast(column, t.to.clone()),
+                },
                 _ => column,
             };
             let mark = target.as_ref().filter(|t| t.texts).map(|_| was_text());

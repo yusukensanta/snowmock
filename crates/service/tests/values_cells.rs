@@ -102,3 +102,40 @@ fn a_subquery_as_a_cell() {
         "SNOWMOCK-0001"
     );
 }
+
+/// A `FLOAT` beside a decimal becomes a `NUMBER` here, so a value that it can't
+/// hold is refused instead of rounded away (#934). Snowflake makes a `FLOAT`.
+#[test]
+fn a_float_beside_a_decimal() {
+    let (svc, token) = session();
+    let tiny = "(select 1.5 a union all select 1e-20::float)";
+    for sql in [
+        "create database d".to_string(),
+        "create table t (a number(10,2))".to_string(),
+        format!("create view v as select * from {tiny}"),
+    ] {
+        run(&svc, &token, &sql);
+    }
+    for sql in [
+        format!("select a from {tiny}"),
+        format!("select a from {tiny} where a > 0.5"),
+        format!("select x.a from {tiny} x join (select 0 b) y on x.a = y.b"),
+        format!("with u as {tiny} select coalesce(a, 0) from u"),
+        "select a from v".to_string(),
+        format!("insert into t select a from {tiny}"),
+        "select column1 from values (1.5), (1e-20::float)".to_string(),
+        "select 1.5 a union select 'nan'::float".to_string(),
+        "select 1.5 a union select 1e300::float".to_string(),
+    ] {
+        assert_eq!(run(&svc, &token, &sql), "SNOWMOCK-0001", "{sql}");
+    }
+    // A value that the NUMBER holds passes, a standard deviation too.
+    let sql = "select a::varchar from (select 1.5 a union all \
+               select stddev(x) from (select column1 x from values (1), (2))) order by a";
+    let out = run(&svc, &token, sql);
+    assert!(out.starts_with("0.707106781186548"), "{out}");
+    // And the way out.
+    let sql = "select a::varchar from (select 1.5::float a union all select 1e-20::float) \
+               order by a";
+    assert!(run(&svc, &token, sql).starts_with("1e-20"));
+}
