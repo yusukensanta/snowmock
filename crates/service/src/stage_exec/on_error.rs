@@ -22,8 +22,8 @@ use snowmock_storage::stage::StageStore;
 
 use super::{
     FileFormat, FileLoad, Loading, Origin, Picked, Plan, RECORDS, ROW, Selected, Source, Stage,
-    column, column_text, copy_output, csv_rows, inserted_items, invalid, number, push_objects,
-    quoted, records_from, remote_file_not_found, semi_structured, text,
+    column, column_text, copy_output, csv_rows, inserted_items, invalid, misfits, number,
+    push_objects, quoted, records_from, remote_file_not_found, semi_structured, text,
 };
 use crate::catalog_exec::{CatalogExec, Output};
 
@@ -484,6 +484,8 @@ impl CatalogExec<'_> {
         let path = job.stage.path(&file.file);
         let origin = (path, file.file.last_modified);
         let bytes = stages.read(&file.file.key)?;
+        // Of a JSON file, the values that the column refuses as they are.
+        let mut refused_whole = Vec::new();
         let mut failures = Vec::new();
         // The broken values of a JSON file, of which `failures` gets one.
         let mut unread = 0;
@@ -509,6 +511,7 @@ impl CatalogExec<'_> {
                 let read = load::json_all(&text, *json);
                 let records = read.values.iter().map(|(row, record)| (*row, record));
                 push_objects(origin, records, job.plan, into);
+                refused_whole = misfits(&text, *json, job.plan, (into.table, into.columns));
                 let broken = |b| broken_object(job, path, &b);
                 if every && read.broken > 0 {
                     failures.extend(load::json_errors(&text, *json).into_iter().map(broken));
@@ -571,6 +574,26 @@ impl CatalogExec<'_> {
             }
         }
         check_unnamed(into, &mut by_row);
+        for misfit in refused_whole {
+            // The records of one file are in the order of their numbers.
+            let Ok(row) = into.origins.binary_search_by_key(&misfit.row, |o| o.row) else {
+                continue;
+            };
+            // In place of what the column's conversion says.
+            let failure = Failure {
+                error: SfError::new("100069", "22P02", misfit.message),
+                file: job.stage.in_bucket(path),
+                line: 0,
+                character: 0,
+                row: misfit.row,
+                row_line: misfit.row_line,
+                next: FILE_END,
+                column: super::broken_column(job.plan, into.columns).to_string(),
+                order: 1,
+                end: Some(misfit.end),
+            };
+            by_row.insert(row, vec![failure]);
+        }
         let bad: BTreeSet<usize> = by_row.keys().copied().collect();
         let seen = unread.max(count(failures.len())) + count(bad.len());
         for mut found in by_row.into_values() {
@@ -1100,6 +1123,47 @@ mod tests {
 
     fn ids(f: &Fixture) -> String {
         f.texts("select a from lt order by a").concat().join(",")
+    }
+
+    /// The one `OBJECT` or `ARRAY` column takes only objects or arrays
+    /// (recorded on Snowflake 2026-12-26, #637).
+    #[test]
+    fn a_json_value_that_its_column_refuses() {
+        let f = Fixture::new();
+        f.run("create table ar (a array not null)");
+        let data = "{\"a\":1}\n[1]\n{\"b\":2}\n\"x\"\nnull\n{\"c\":\"é\"}\n5\n";
+        f.put("PUT file:///x @s/j", "v.json", data);
+        let copy = "COPY INTO ar FROM @s/j/ FILE_FORMAT = (TYPE = JSON)";
+        let shown = |row: &Vec<String>| {
+            let [error, _, line, character, offset, .., number, start, _] = row.as_slice() else {
+                panic!("{row:?}");
+            };
+            format!("{error}|{line} {character} {offset} {number} {start}")
+        };
+        let errors = f.texts(&format!("{copy} VALIDATION_MODE = RETURN_ERRORS"));
+        let errors: Vec<String> = errors.iter().map(shown).collect();
+        let not = "Error parsing JSON: not an array";
+        assert_eq!(
+            errors,
+            [
+                format!("{not}|0 0 7 0 1"),
+                format!("{not}|0 0 19 2 2"),
+                format!("{not}|0 0 23 3 3"),
+                "Error parsing JSON: ''|0 0 29 4 4".to_string(),
+                format!("{not}|0 0 39 5 6"),
+                format!("{not}|0 0 42 6 6"),
+            ]
+        );
+        let loaded = f.texts(&format!("{copy} ON_ERROR = CONTINUE"));
+        assert_eq!(loaded[0][2..6].join(" "), "7 1 7 6");
+        assert_eq!(f.texts("select count(*) from ar")[0][0], "1");
+        // Before a broken value, a plain load and a few rows name the same.
+        f.put("PUT file:///x @s/k", "w.json", "5\n{bad\n");
+        for options in ["", "VALIDATION_MODE = RETURN_1_ROWS"] {
+            let copy = format!("COPY INTO ar FROM @s/k/ FILE_FORMAT = (TYPE = JSON) {options}");
+            let error = f.error(&copy);
+            assert!(error.message.contains("not an array"), "{error}");
+        }
     }
 
     #[test]
@@ -2108,10 +2172,9 @@ mod object_tests {
         }
     }
 
-    /// Snowflake has rows of its own for these, which need places that
-    /// snowmock doesn't keep.
+    /// Recorded 2026-12-26 (#637).
     #[test]
-    fn a_value_that_the_column_refuses_is_not_validated() {
+    fn a_value_that_the_column_refuses_has_a_row() {
         let f = files();
         f.run("create table o (o object)");
         f.put(
@@ -2119,12 +2182,16 @@ mod object_tests {
             "o.json",
             "{\"a\":1}\n[1,2]\n",
         );
-        for mode in ["return_errors", "return_1_rows"] {
-            let sql = format!(
-                "copy into o from @s/o/ file_format = (type = json) validation_mode = {mode}"
-            );
-            assert_eq!(f.error(&sql).code, "SNOWMOCK-0001", "{mode}");
-        }
+        let copy = |mode: &str| {
+            format!("copy into o from @s/o/ file_format = (type = json) validation_mode = {mode}")
+        };
+        assert_eq!(
+            errors(&f, &copy("return_errors")),
+            [
+                "Error parsing JSON: not an object|stages/X/o/o.json|0|0|13|parsing|100069|22P02|O|1|1|-"
+            ]
+        );
+        assert_eq!(f.error(&copy("return_1_rows")).code, "100069");
     }
 
     /// Recorded 2026-12-26.
