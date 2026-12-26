@@ -382,3 +382,17 @@ fn a_distance_of_variants() {
     let out = svc.execute(&token, sql).map_err(|e| e.error).unwrap();
     assert_eq!(out.rows, [[Value::Text("111.195".into())]]);
 }
+
+/// What can't be written out with each argument several times is refused.
+#[test]
+fn ignoring_nulls_of_what_cannot_be_repeated() {
+    let (svc, token) = session();
+    let nested = (0..6).fold("1".to_string(), |inner, _| {
+        format!("greatest_ignore_nulls({inner}, 2)")
+    });
+    let out = svc.execute(&token, &format!("select {nested}"));
+    assert_eq!(out.err().unwrap().error.code, "002139");
+    // A `?` takes its number from its place, so it isn't copied.
+    let out = svc.execute(&token, "select greatest_ignore_nulls(?, 1)");
+    assert!(out.is_err());
+}
