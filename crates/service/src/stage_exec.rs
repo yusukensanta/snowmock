@@ -1517,6 +1517,17 @@ fn too_long(columns: &[(&str, SfType)], e: SfError) -> SfError {
     }
 }
 
+/// Whether one of the files `keys`, which a `COPY` has listed, is no longer
+/// there.
+fn any_gone(stages: &StageStore, keys: &[String]) -> SfResult<bool> {
+    for key in keys {
+        if stages.head(key)?.is_none() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Reads the files of a `COPY` that ends with the first error into `into`,
 /// and says what was in each.
 fn read_files(
@@ -2150,6 +2161,7 @@ impl CatalogExec<'_> {
                 files: new.map(|f| stage.loaded_as(&f.file)).collect(),
                 found: Cell::new(false),
             };
+            let keys: Vec<String> = picked.files.iter().map(|f| f.file.key.clone()).collect();
             match self.copy_picked(&job, &options, (&table, &columns), picked, &unseen, stages) {
                 Ok(Some((output, purge))) => {
                     for key in purge {
@@ -2160,9 +2172,11 @@ impl CatalogExec<'_> {
                 Ok(None) => {}
                 // The other statement can have purged a file before this one
                 // read it.
+                // `FORCE` looks at no history: there the file itself says it.
                 Err(e) => {
                     let look = |name: (&str, &str, &str)| unseen.look(self.store, name);
-                    if self.if_still_there(&table, look)? != Some(true) {
+                    if self.if_still_there(&table, look)? != Some(true) && !any_gone(stages, &keys)?
+                    {
                         return Err(e);
                     }
                 }
