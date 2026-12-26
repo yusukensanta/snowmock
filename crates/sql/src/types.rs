@@ -48,7 +48,8 @@ pub fn sf_type(text: &str) -> SfResult<SfType> {
             .map_or(Ok(default), |n| u8::try_from(*n).map_err(|_| invalid(text)))
     };
     let length = |default: u32| nums.first().copied().unwrap_or(default);
-    let ts_scale = small(0, DEFAULT_TIME_SCALE)?;
+    // Only for these types: the first number of the others can be above 255.
+    let ts_scale = || small(0, DEFAULT_TIME_SCALE);
     let ty = match (name, tz) {
         ("INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" | "BYTEINT", None) => {
             SfType::INTEGER
@@ -77,15 +78,15 @@ pub fn sf_type(text: &str) -> SfResult<SfType> {
         },
         ("BOOLEAN" | "BOOL", None) => SfType::Boolean,
         ("DATE", None) => SfType::Date,
-        ("TIME", None) => SfType::Time { scale: ts_scale },
+        ("TIME", None) => SfType::Time { scale: ts_scale()? },
         // TIMESTAMP follows TIMESTAMP_TYPE_MAPPING, whose default is TIMESTAMP_NTZ.
         ("DATETIME" | "TIMESTAMP" | "TIMESTAMP_NTZ" | "TIMESTAMPNTZ", None)
-        | ("TIMESTAMP", Some("NTZ")) => SfType::TimestampNtz { scale: ts_scale },
+        | ("TIMESTAMP", Some("NTZ")) => SfType::TimestampNtz { scale: ts_scale()? },
         ("TIMESTAMP_LTZ" | "TIMESTAMPLTZ", None) | ("TIMESTAMP", Some("LTZ")) => {
-            SfType::TimestampLtz { scale: ts_scale }
+            SfType::TimestampLtz { scale: ts_scale()? }
         }
         ("TIMESTAMP_TZ" | "TIMESTAMPTZ", None) | ("TIMESTAMP", Some("TZ")) => {
-            SfType::TimestampTz { scale: ts_scale }
+            SfType::TimestampTz { scale: ts_scale()? }
         }
         ("VARIANT", None) => SfType::Variant,
         ("OBJECT", None) => SfType::Object,
@@ -115,7 +116,11 @@ mod tests {
             ("DOUBLE", "FLOAT"),
             ("STRING", "VARCHAR(16777216)"),
             ("VARCHAR(30)", "VARCHAR(30)"),
+            ("VARCHAR(256)", "VARCHAR(256)"),
+            ("VARCHAR(16777216)", "VARCHAR(16777216)"),
+            ("CHAR(1000)", "VARCHAR(1000)"),
             ("CHAR", "VARCHAR(1)"),
+            ("BINARY(8388608)", "BINARY(8388608)"),
             ("BINARY", "BINARY(8388608)"),
             ("TIMESTAMP", "TIMESTAMP_NTZ(9)"),
             ("TIMESTAMP(3)", "TIMESTAMP_NTZ(3)"),
@@ -132,6 +137,9 @@ mod tests {
     #[test]
     fn rejects_invalid_types() {
         assert!(sf_type("NUMBER(39,0)").is_err());
+        assert!(sf_type("NUMBER(300)").is_err());
+        assert!(sf_type("TIME(300)").is_err());
+        assert!(sf_type("TIMESTAMP_LTZ(10)").is_err());
         assert!(sf_type("NUMBER(5,6)").is_err());
         assert!(sf_type("GEOGRAPHY").is_err());
     }
