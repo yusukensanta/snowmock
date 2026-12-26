@@ -34,7 +34,7 @@ def test_nextval_starts_at_start_and_steps_by_increment(cur):
 
 
 def test_every_row_gets_a_value_of_its_own(cur):
-    cur.execute("create sequence from_clause")
+    cur.execute("create sequence per_row")
     rows = cur.execute("select per_row.nextval, x from (values (10), (20), (30)) v(x)").fetchall()
     assert sorted(value for value, _ in rows) == [1, 2, 3]
     later = cur.execute("select per_row.nextval").fetchone()[0]
@@ -107,13 +107,13 @@ def test_alter_sequence_changes_the_increment(cur):
 
 
 def test_getnextval_in_a_from_clause(cur):
-    cur.execute("create sequence from_clause")
+    cur.execute("create sequence in_from")
     rows = cur.execute(
-        "select t.x, s.nextval, s.nextval from values (1), (2), (3) t(x), table(getnextval(from_clause)) s"
+        "select t.x, s.nextval, s.nextval from values (1), (2), (3) t(x), table(getnextval(in_from)) s"
     ).fetchall()
     assert [first == second for _, first, second in rows] == [True, True, True]
     assert len({value for _, value, _ in rows}) == 3
-    assert cur.execute("select * from table(getnextval(from_clause))").fetchone()[0] is None
+    assert cur.execute("select * from table(getnextval(in_from))").fetchone()[0] is None
 
 
 def test_what_snowmock_does_not_do_fails(cur):
