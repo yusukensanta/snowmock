@@ -25,12 +25,17 @@ pub(super) const OBJECT_AGG: &str = "object_agg";
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct ObjectAgg {
     signature: Signature,
+    /// Whether it is NULL for an outer row without a match, as in a correlated scalar
+    /// subquery.
+    alone: bool,
 }
 
-/// The aggregate to register in every engine session.
-pub(super) fn function() -> AggregateUDF {
+/// The aggregate to register in every engine session, or the one that a correlated
+/// scalar subquery has (`alone`).
+pub(super) fn function(alone: bool) -> AggregateUDF {
     AggregateUDF::from(ObjectAgg {
         signature: Signature::any(2, Volatility::Immutable),
+        alone,
     })
 }
 
@@ -72,7 +77,10 @@ impl AggregateUDFImpl for ObjectAgg {
 
     /// The value over no rows, which an outer row without a match has beside a
     /// `LATERAL`.
-    fn default_value(&self, _data_type: &DataType) -> Result<ScalarValue> {
+    fn default_value(&self, data_type: &DataType) -> Result<ScalarValue> {
+        if self.alone {
+            return ScalarValue::try_from(data_type);
+        }
         Pairs(Vec::new()).evaluate()
     }
 

@@ -439,25 +439,39 @@ fn a_lateral_subquery_of_one_row_reads_the_row_beside_it() {
     assert_eq!(s.fails(left).code, "SNOWMOCK-0001");
 }
 
-/// `ARRAY_AGG` and `OBJECT_AGG` over no rows are empty, not NULL, also for a row that
-/// has no match, and a group without rows is none.
+/// `ARRAY_AGG` and `OBJECT_AGG` over no rows are empty beside a `LATERAL`, and NULL in a
+/// correlated scalar subquery (recorded 2026-12-26).
 #[test]
-fn an_empty_aggregate_beside_a_row_is_not_null() {
+fn an_empty_aggregate_is_null_only_in_a_scalar_subquery() {
     let s = Session::new(&[
         "create table e (a int, b int)",
-        "insert into e values (1, 100)",
+        "insert into e values (1, 100), (1, 101)",
         "create function all_b(z int) returns array as 'array_agg(z)'",
         "create function sizes(k int) returns table (x int) as 'select n from (select array_size(all_b(b)) as n from e where a = k)'",
     ]);
     s.check(&[
-        ("select t.a, x from t, table(sizes(t.a)) f order by 1", &["1|1", "2|0", "3|0"]),
-        ("select t.a, array_size(q) from t, lateral (select array_agg(b) q from e where a = t.a) order by 1", &["1|1", "2|0", "3|0"]),
-        ("select t.a, q::varchar from t, lateral (select object_agg('k', b) q from e where a = t.a) order by 1", &["1|{\"k\":100}", "2|{}", "3|{}"]),
-        ("select t.a, array_size(q) from t, lateral (select b, array_agg(b) q from e where a = t.a group by b) order by 1", &["1|1"]),
-        ("select a, array_size((select array_agg(b) from e where e.a = t.a)) from t order by 1", &["1|1", "2|0", "3|0"]),
-        ("select a, (select array_size(array_agg(b)) from e where e.a = t.a having count(*) > 5) from t order by 1", &["1|-", "2|-", "3|-"]),
-        ("select a, (select listagg(b) from e where e.a = t.a having count(*) > 5) from t order by 1", &["1|-", "2|-", "3|-"]),
+        ("select t.a, x from t, table(sizes(t.a)) f order by 1", &["1|2", "2|0", "3|0"]),
+        ("select t.a, array_size(q) from t, lateral (select array_agg(b) q from e where a = t.a) order by 1", &["1|2", "2|0", "3|0"]),
+        ("select t.a, q::varchar from t, lateral (select object_agg(b, b) q from e where a = t.a) order by 1", &["1|{\"100\":100,\"101\":101}", "2|{}", "3|{}"]),
+        ("select t.a, array_size(q) from t, lateral (select b, array_agg(b) q from e where a = t.a group by b) order by 1", &["1|1", "1|1"]),
         ("select t.a, array_size(q) from t, lateral (select array_agg(b) q from e where a = t.a having count(*) > 5) order by 1", &[]),
         ("select t.a, array_size(q) from t, lateral (select array_agg(b) q from e where a = t.a having count(*) = 0) order by 1", &["2|0", "3|0"]),
     ]);
+    for value in [
+        "array_agg(b)",
+        "array_size(array_agg(b))",
+        "array_unique_agg(b)",
+        "object_agg(b, b)",
+        "listagg(b)",
+    ] {
+        for having in ["", "having t.a = 1", "having count(*) > 1"] {
+            let sql = format!(
+                "select a, (select {value} from e where e.a = t.a {having}) is null from t order by 1"
+            );
+            s.check(&[(sql.as_str(), &["1|false", "2|true", "3|true"])]);
+        }
+        let sql =
+            format!("select a, (select {value} from e having t.a = 1) is null from t order by 1");
+        s.check(&[(sql.as_str(), &["1|false", "2|true", "3|true"])]);
+    }
 }
