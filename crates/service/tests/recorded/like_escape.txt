@@ -1,0 +1,35 @@
+> SELECT 'a_b' LIKE 'a^_b' ESCAPE '^' a, 'a^b' LIKE 'a^^b' ESCAPE '^' b, 'axb' LIKE 'a^xb' ESCAPE '^' c, 'axb' LIKE 'a^_b' ESCAPE '^' d, 'A_B' ILIKE 'a^_b' ESCAPE '^' e
+[{"A":true,"B":true,"C":true,"D":false,"E":true}]
+
+> CREATE OR REPLACE TABLE ~l (v VARCHAR, p VARCHAR)
+ok
+
+> INSERT INTO ~l VALUES ('a_b', 'a^_b'), ('a^b', 'a^^b'), ('axb', 'a^xb'), ('a^_', 'a^^^_'), ('a\\b', 'a\\b'), ('a%b', 'a^%b'), ('axxb', 'a%b'), (NULL, 'a'), ('a', NULL)
+[{"#rows inserted":9}]
+
+> SELECT v LIKE p ESCAPE '^' l, v ILIKE p ESCAPE '^' i, v NOT LIKE p ESCAPE '^' n, COUNT(*) c FROM ~l GROUP BY 1, 2, 3 ORDER BY 1
+[{"C":7,"I":true,"L":true,"N":false},{"C":2,"I":null,"L":null,"N":null}]
+
+> SELECT 'a_b' LIKE 'a__b' ESCAPE '_' u, 'a%' LIKE 'a%%' ESCAPE '%' p, 'axb' LIKE 'a%b' ESCAPE '%' p2, 'ab' LIKE 'a%b' ESCAPE '%' p3, 'a%b' LIKE 'a%%b' ESCAPE '%' p4, 'axb' LIKE 'a_b' ESCAPE '_' u2, 'a_b' LIKE 'a%_b' ESCAPE '%' p5
+[{"P":true,"P2":false,"P3":true,"P4":true,"P5":true,"U":true,"U2":false}]
+
+> SELECT 'a_b' LIKE 'a^_b' ESCAPE '^' e, 'a%' LIKE '%^%' ESCAPE '^' f, 'a  ' LIKE 'a^ ^ ' ESCAPE '^' g, 'a1b' LIKE 'a1b' ESCAPE '1' h, 'a_b' LIKE 'a1_b' ESCAPE '1' i, 'ab' LIKE 'a b' ESCAPE ' ' j, 'a"b' LIKE 'a"""b' ESCAPE '"' k
+[{"E":true,"F":true,"G":true,"H":false,"I":true,"J":true,"K":true}]
+
+> SELECT 'a_b' LIKE 'a^_b' ESCAPE '^' x, 'a.b' LIKE 'a..b' ESCAPE '.' z, 'a''b' LIKE 'a|''b' ESCAPE '|' q, 'a\nb' LIKE 'a_b' ESCAPE '^' nl
+[{"NL":true,"Q":true,"X":true,"Z":true}]
+
+> SELECT 'a' LIKE 'a' ESCAPE NULL n
+[{"N":null}]
+
+> SELECT 'a' LIKE 'a' ESCAPE '^^'
+ERR 1008 22023 SQL compilation error:
+invalid value ['^^'] for parameter 'escape'
+
+> SELECT 'a' LIKE 'a' ESCAPE ''
+ERR 1008 22023 SQL compilation error:
+invalid value [''] for parameter 'escape'
+
+> SELECT 'abc' LIKE 'ab^' ESCAPE '^' t
+[{"T":false}]
+snowmock: ERR SNOWMOCK-0001

@@ -57,6 +57,7 @@ mod interval;
 mod join_order;
 mod lateral_having;
 mod lazy;
+mod like_escape;
 mod limits;
 mod list_cells;
 mod literal;
@@ -1013,6 +1014,7 @@ fn register_checked(ctx: &mut SessionContext) -> SfResult<()> {
             random::function(),
             names::function(),
             concat::like_pattern_function(),
+            like_escape::function(),
         ])
     {
         SessionContext::register_udf(ctx, f);

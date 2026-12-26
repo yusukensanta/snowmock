@@ -68,7 +68,7 @@ use sqlparser::ast::Statement;
 pub use ddl::duplicate_column;
 pub use default_value::EngineExpr;
 pub use functions::{
-    CALL, ITEM, LIKE_PATTERN, NO_WINDOW, UNKNOWN, WINDOW, WINDOW_ONLY, is_function,
+    CALL, ITEM, LIKE_ESCAPE, LIKE_PATTERN, NO_WINDOW, UNKNOWN, WINDOW, WINDOW_ONLY, is_function,
     unknown_function,
 };
 pub use generic::ObjectAlter;
