@@ -210,6 +210,8 @@ docker run --rm -p 127.0.0.1:8080:8080 --user "$(id -u):$(id -g)" \
   ghcr.io/yusukensanta/snowmock:latest
 ```
 
+The image runs as a user without root rights, so a new named volume (`-v snowmock:/data`) isn't writable and the server doesn't start (#946).
+
 `GET /healthz` answers once the server is ready.
 
 ## Security
