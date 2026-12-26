@@ -66,6 +66,16 @@ impl SessionFormats {
         }
     }
 
+    /// These formats without those for writing.
+    pub(crate) fn input_only(&self) -> Self {
+        Self {
+            date_input: self.date_input.clone(),
+            time_input: self.time_input.clone(),
+            timestamp_input: self.timestamp_input.clone(),
+            ..Self::default()
+        }
+    }
+
     /// The format that text is read with as a `target`, if it isn't detected.
     pub(crate) fn input(&self, target: Target) -> Option<&str> {
         match target {

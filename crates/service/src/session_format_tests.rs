@@ -235,6 +235,111 @@ fn stored_values_follow_the_formats() {
     );
 }
 
+/// The casts around a TIMESTAMP_LTZ are planned earlier than others.
+#[test]
+fn input_formats_count_beside_a_timestamp_ltz() {
+    let s = session();
+    run(&s, "alter session set timezone = 'America/Los_Angeles'");
+    run(
+        &s,
+        "create table a (id int, d date, l timestamp_ltz, v varchar)",
+    );
+    run(
+        &s,
+        "insert into a values (1, '2026-04-03', '2026-04-03 01:02:03', '03/04/2026')",
+    );
+    run(&s, "set dv = '2026-04-03'::date");
+    run(&s, "set lv = '2026-04-03 01:02:03'::timestamp_ltz");
+    run(
+        &s,
+        "alter session set date_input_format = 'DD/MM/YYYY' time_input_format = 'HH24.MI' \
+         timestamp_input_format = 'DD/MM/YYYY HH24:MI'",
+    );
+    for (query, want) in [
+        (
+            "select id from a where d = '03/04/2026' and l::date = d",
+            "1",
+        ),
+        ("select id from a where l::date = '03/04/2026'", "1"),
+        (
+            "select v::date::varchar from a where l::date = v::date",
+            "2026-04-03",
+        ),
+        (
+            "select try_to_date('03/04/2026')::varchar || (current_timestamp::date is null)",
+            "2026-04-03false",
+        ),
+        (
+            "select '06.07'::time::varchar || l::time::varchar from a",
+            "06:07:0001:02:03",
+        ),
+        (
+            "select '03/04/2026 06:07'::timestamp_ntz::varchar || l::date::varchar from a",
+            "2026-04-03 06:07:00.0002026-04-03",
+        ),
+        (
+            "select $dv::varchar || $lv::date::varchar",
+            "2026-04-032026-04-03",
+        ),
+        (
+            "select parse_json('\"03/04/2026\"')::date::varchar from a where l::date = d",
+            "2026-04-03",
+        ),
+    ] {
+        check_rows(&s, query, &[want]);
+    }
+    let e =
+        s.0.execute(&s.1, "select '2026-04-03'::date, l::date from a");
+    assert_eq!(e.unwrap_err().error.code, "100040");
+    run(&s, "create table w (id int, d date, l timestamp_ltz)");
+    run(
+        &s,
+        "insert into w values (1, '03/04/2026'::date, current_timestamp)",
+    );
+    run(
+        &s,
+        "insert into w values (2, $dv, $lv), (3, '03/04/2026'::date, null)",
+    );
+    run(
+        &s,
+        "insert into w (id, d) values (4, l_date()), (5, '03/04/2026')"
+            .replace("l_date()", "$lv::date")
+            .as_str(),
+    );
+    check_rows(
+        &s,
+        "select d::varchar, count(*) from w group by 1",
+        &["2026-04-03|5"],
+    );
+}
+
+#[test]
+fn a_set_operation_of_a_date_and_a_text_reads_the_format() {
+    let s = session();
+    run(&s, "create table a (d date, v varchar(10))");
+    run(&s, "insert into a values ('2026-04-03', '03/04/2026')");
+    run(&s, "alter session set date_input_format = 'DD/MM/YYYY'");
+    for query in [
+        "select d::varchar from (select d from a union select '03/04/2026')",
+        "select d::varchar from (select '03/04/2026' d union select d from a)",
+        "select d::varchar from (select d from a union select v from a)",
+        "select max(d)::varchar from (select d from a union all select '03/04/2026')",
+        "select distinct d::varchar from (select d from a union all select v from a)",
+    ] {
+        check_rows(&s, query, &["2026-04-03"]);
+    }
+    // A `%` is refused wherever a value is written.
+    run(&s, "alter session set date_output_format = '%Y'");
+    for sql in [
+        "insert into a (v) select d from a",
+        "update a set v = d",
+        "select d::varchar from a",
+    ] {
+        let e = s.0.execute(&s.1, sql).unwrap_err().error;
+        assert_eq!(e.code, "SNOWMOCK-0001", "{sql}: {}", e.message);
+    }
+}
+
 #[test]
 fn only_an_input_format_can_be_auto() {
     let s = session();

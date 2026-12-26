@@ -365,9 +365,13 @@ impl Target {
             return sized::column_bytes(from, length)
                 .map_err(|e| self.failed(column, engine_error(&e)));
         }
-        let cast = storing.convert(from, field, to).map_err(|_| {
+        let cast = storing.convert(from, field, to).map_err(|e| {
             if !explain {
                 return SfError::internal("a value that doesn't convert");
+            }
+            if to.is_string() {
+                // An output format that isn't supported.
+                return self.failed(column, engine_error(&e));
             }
             let error =
                 conversion_error(column, from, |one| storing.convert(one, field, to).is_ok());

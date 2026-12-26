@@ -298,7 +298,7 @@ pub(crate) fn with_fractions(plan: LogicalPlan) -> Result<LogicalPlan> {
         |e, schema| match (open(&e), e) {
             (Some(time_zone), Expr::ScalarFunction(mut call)) => {
                 let (_, field) = call.args[0].to_field(schema)?;
-                call.func = Arc::new(Write::function(time_zone, Some(scale_of(&field))));
+                call.func = Arc::new(Write::function(time_zone, Some(scale_of(&field)), false));
                 Ok(Transformed::yes(Expr::ScalarFunction(call)))
             }
             (_, e) => Ok(Transformed::no(e)),
@@ -513,7 +513,7 @@ impl Planner {
         if let Some(format) = crate::arith::string_literal(&format) {
             writable(format)?;
         }
-        let write = Write::function(self.time_zone.clone(), None);
+        let write = Write::function(self.time_zone.clone(), None, false);
         Ok(write.call(vec![value, format]))
     }
 
@@ -769,7 +769,7 @@ pub(crate) fn write_call(
     format: &str,
 ) -> Result<Expr> {
     let (_, field) = value.to_field(schema)?;
-    let write = Write::function(time_zone.to_string(), Some(scale_of(&field)));
+    let write = Write::function(time_zone.to_string(), Some(scale_of(&field)), true);
     Ok(write.call(vec![value, lit(format)]))
 }
 
@@ -851,16 +851,28 @@ struct Write {
     time_zone: String,
     /// The value's scale, once [`with_fractions`] knows it.
     scale: Option<u8>,
+    /// Whether it stands for a cast, in the session's format.
+    cast: bool,
     signature: Signature,
 }
 
 impl Write {
-    fn function(time_zone: String, scale: Option<u8>) -> ScalarUDF {
+    fn function(time_zone: String, scale: Option<u8>, cast: bool) -> ScalarUDF {
         ScalarUDF::from(Self {
             time_zone,
             scale,
+            cast,
             signature: Signature::any(2, Volatility::Immutable),
         })
+    }
+}
+
+/// `field`, with the metadata of the value if the function stands for a `cast`:
+/// the engine's cast keeps it, and the nodes above were planned with that.
+fn as_cast(field: Field, cast: bool, args: &ReturnFieldArgs) -> FieldRef {
+    match args.arg_fields.first() {
+        Some(input) if cast => Arc::new(field.with_metadata(input.metadata().clone())),
+        _ => Arc::new(field),
     }
 }
 
@@ -955,7 +967,8 @@ impl ScalarUDFImpl for Write {
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let nullable = args.arg_fields.iter().any(|f| f.is_nullable());
-        Ok(Arc::new(Field::new(self.name(), DataType::Utf8, nullable)))
+        let field = Field::new(self.name(), DataType::Utf8, nullable);
+        Ok(as_cast(field, self.cast, &args))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -1125,7 +1138,7 @@ impl ScalarUDFImpl for Read {
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let nullable = self.try_ || args.arg_fields.iter().any(|f| f.is_nullable());
         let field = Field::new(self.name(), self.target.data_type(), nullable);
-        Ok(Arc::new(field))
+        Ok(as_cast(field, self.source == Source::Session, &args))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {

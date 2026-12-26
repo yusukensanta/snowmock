@@ -406,7 +406,7 @@ impl Engine {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&storage, &tables, &counter, &time)?;
             sequence::register(&ctx, sequences);
-            let plan = Plan::new(&ctx, &sql, &time.time_zone, &[]).await?;
+            let plan = Plan::new(&ctx, &sql, &time, &[]).await?;
             Ok((plan, tables, counter))
         };
         self.run(planning, plan, |(plan, tables, counter)| async move {
@@ -449,7 +449,7 @@ impl Engine {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&storage, &tables, &counter, &time)?;
             sequence::register(&ctx, sequences);
-            let df = plan(&ctx, &sql, &time.time_zone, &[]).await?;
+            let df = plan(&ctx, &sql, &time, &[]).await?;
             columns(df.schema().as_arrow(), &tables)
         };
         self.run(planning, plan, |columns| std::future::ready(Ok(columns)))
@@ -501,7 +501,7 @@ impl Engine {
                 .iter()
                 .map(|&i| target.columns[i].clone())
                 .collect();
-            let plan = Plan::writing(&ctx, &sql, &time.time_zone, &written, &target).await?;
+            let plan = Plan::writing(&ctx, &sql, &time, &written, &target).await?;
             Ok((plan, target, positions, time, counter))
         };
         self.run(planning, plan, |(plan, target, positions, time, counter)| async move {
@@ -893,10 +893,10 @@ fn fill(ctx: &SessionContext, column: &ColumnSpec) -> Result<Option<ScalarValue>
 async fn plan(
     ctx: &SessionContext,
     sql: &str,
-    time_zone: &str,
+    time: &StatementTime,
     columns: &[ColumnSpec],
 ) -> SfResult<DataFrame> {
-    planned(ctx, sql, time_zone, columns, false).await
+    planned(ctx, sql, time, columns, false).await
 }
 
 /// [`plan`]; with `writes_bytes` for a statement that writes to a table with a
@@ -905,7 +905,7 @@ async fn plan(
 async fn planned(
     ctx: &SessionContext,
     sql: &str,
-    time_zone: &str,
+    time: &StatementTime,
     columns: &[ColumnSpec],
     writes_bytes: bool,
 ) -> SfResult<DataFrame> {
@@ -934,7 +934,7 @@ async fn planned(
         (state, plan, _) = parse().await.map_err(|e| engine_error(&e))?;
     }
     state.execution_props_mut().query_execution_start_time = start;
-    let plan = variant::rewrite(plan, time_zone)
+    let plan = variant::rewrite(plan, &time.time_zone)
         .and_then(shift::rewrite)
         .and_then(format_funcs::from_numbers)
         .and_then(format_funcs::with_scales)
@@ -952,7 +952,7 @@ async fn planned(
             }
             Ok(p)
         })
-        .and_then(|p| ltz::rewrite(p, time_zone, &types))
+        .and_then(|p| ltz::rewrite(p, &as_text::Rule::new(time), &types))
         .and_then(format_funcs::with_fractions)
         .and_then(|p| as_text::exact_cells(p, columns, &types))
         .map_err(|e| engine_error(&e))?;
@@ -970,21 +970,21 @@ impl Plan {
     async fn new(
         ctx: &SessionContext,
         sql: &str,
-        time_zone: &str,
+        time: &StatementTime,
         columns: &[ColumnSpec],
     ) -> SfResult<Self> {
-        Self::of(plan(ctx, sql, time_zone, columns).await?).await
+        Self::of(plan(ctx, sql, time, columns).await?).await
     }
 
     /// The plan of a statement that writes to `target`.
     async fn writing(
         ctx: &SessionContext,
         sql: &str,
-        time_zone: &str,
+        time: &StatementTime,
         columns: &[ColumnSpec],
         target: &Target,
     ) -> SfResult<Self> {
-        Self::of(planned(ctx, sql, time_zone, columns, target.has_binary()).await?).await
+        Self::of(planned(ctx, sql, time, columns, target.has_binary()).await?).await
     }
 
     async fn of(df: DataFrame) -> SfResult<Self> {

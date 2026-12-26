@@ -265,6 +265,28 @@ impl Rule {
         Ok(Some(read))
     }
 
+    pub(crate) fn time_zone(&self) -> &str {
+        &self.time_zone
+    }
+
+    /// `plan` with the text that is read as a date, time or timestamp read in
+    /// the session's formats. Values become text in them only once the plan is
+    /// analyzed: before, a cell of a `VALUES` list is no different from text.
+    pub(crate) fn read_texts(&self, plan: LogicalPlan) -> Result<LogicalPlan> {
+        if self.formats == SessionFormats::default() {
+            return Ok(plan);
+        }
+        let read = Self {
+            time_zone: self.time_zone.clone(),
+            formats: self.formats.input_only(),
+        };
+        plan.transform_up_with_subqueries(|node| {
+            let schema = input_schema(&node)?;
+            map_named(node, |e| e.transform_up(|e| read.formatted(e, &schema)))
+        })
+        .map(|t| t.data)
+    }
+
     /// `expr`, a cast or one of snowmock's functions for a cast, in the
     /// session's format.
     fn formatted(&self, expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {

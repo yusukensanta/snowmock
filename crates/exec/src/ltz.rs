@@ -505,13 +505,14 @@ pub(crate) fn input_schema(node: &LogicalPlan) -> Result<DFSchema> {
 }
 
 /// `plan` with its casts between `TIMESTAMP_LTZ` and zoneless types made in
-/// `time_zone`, the implied ones included. `columns` are the types an
-/// `INSERT` writes a `VALUES` list's cells to; a query has none.
+/// the time zone of `session`, the implied ones included. `columns` are the
+/// types an `INSERT` writes a `VALUES` list's cells to; a query has none.
 pub(crate) fn rewrite(
     plan: LogicalPlan,
-    time_zone: &str,
+    session: &as_text::Rule,
     columns: &[DataType],
 ) -> Result<LogicalPlan> {
+    let time_zone = session.time_zone();
     // A statement without a `TIMESTAMP_LTZ` is left as it is.
     if !mentions_zoned(&plan)? {
         return Ok(plan);
@@ -542,9 +543,10 @@ pub(crate) fn rewrite(
         return Ok(plan);
     }
     // Here the text read from a `TIMESTAMP_LTZ` must be readable before the
-    // engine folds it into a literal.
-    let read = rewritten
-        .data
+    // engine folds it into a literal. What the session has a format for is
+    // read in that.
+    let read = session
+        .read_texts(rewritten.data)?
         .transform_up_with_subqueries(|node| read_texts(node, time_zone, false))?;
     let read = read.data.transform_up_with_subqueries(positions_as_keys)?;
     // Coercion rebuilds a `UNION`'s columns, so give them their widths again.
