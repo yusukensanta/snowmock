@@ -245,30 +245,49 @@ impl<'a> Recording<'a> {
         }
     }
 
+    /// The store that has `table`: the session's for a temporary one.
+    fn at(&self, table: (&str, &str, &str)) -> SfResult<&dyn MetadataStore> {
+        let own = self.temporary.tables.of(self.inner, table)?;
+        Ok(own.unwrap_or(self.inner))
+    }
+
+    /// Whether `key` is a view that a temporary table hides (recorded
+    /// 2026-12-26).
+    fn hides_view(&self, key: &ObjectKey) -> SfResult<bool> {
+        let (Some(database), Some(schema)) = (&key.database, &key.schema) else {
+            return Ok(false);
+        };
+        if key.kind != "VIEW" {
+            return Ok(false);
+        }
+        let table = (database.as_str(), schema.as_str(), key.name.as_str());
+        Ok(self.temporary.tables.of(self.inner, table)?.is_some())
+    }
+
     /// Runs `change`, which changes the partitions of `table`, and remembers
     /// the table's lists around it. `loaded` are files it records as loaded.
     fn changing<T>(
         &self,
         table: (&str, &str, &str),
         loaded: &[LoadedFile],
-        change: impl FnOnce() -> SfResult<T>,
+        change: impl FnOnce(&dyn MetadataStore) -> SfResult<T>,
     ) -> SfResult<T> {
         // One change of a table's list at a time, over all sessions, so that
         // the lists before and after it differ by this change alone.
         let _writes = Writes::hold()?;
+        let store = self.at(table)?;
         if !self.txn.is_open() {
-            return change();
+            return change(store);
         }
-        let Some(created_on) = self
-            .inner
+        let Some(created_on) = store
             .table(table.0, table.1, table.2)?
             .map(|found| found.created_on)
         else {
-            return change();
+            return change(store);
         };
-        let before = self.inner.partitions(table)?;
-        let done = change()?;
-        let after = self.inner.partitions(table)?;
+        let before = store.partitions(table)?;
+        let done = change(store)?;
+        let after = store.partitions(table)?;
         let mut changes = self.txn.changes.lock().map_err(|_| poisoned())?;
         if let Some(changes) = changes.as_mut() {
             let key = (
@@ -326,33 +345,52 @@ impl MetadataStore for Recording<'_> {
     }
     fn create_table(&self, table: Table, mode: CreateMode) -> SfResult<Created> {
         let _writes = Writes::hold()?;
-        self.inner.create_table(table, mode)
+        match self.temporary.tables.create(self.inner, table, mode)? {
+            Ok(created) => Ok(created),
+            Err(permanent) => self.inner.create_table(permanent, mode),
+        }
     }
     fn drop_table(&self, database: &str, schema: &str, name: &str) -> SfResult<bool> {
         let _writes = Writes::hold()?;
-        self.inner.drop_table(database, schema, name)
+        let table = (database, schema, name);
+        Ok(self.temporary.tables.drop(self.inner, table)?
+            || self.inner.drop_table(database, schema, name)?)
     }
     fn table(&self, database: &str, schema: &str, name: &str) -> SfResult<Option<Table>> {
-        self.inner.table(database, schema, name)
+        self.at((database, schema, name))?
+            .table(database, schema, name)
     }
     fn tables(&self, database: Option<&str>, schema: Option<&str>) -> SfResult<Vec<Table>> {
-        self.inner.tables(database, schema)
+        let found = self.inner.tables(database, schema)?;
+        let tables = &self.temporary.tables;
+        tables.among(self.inner, (database, schema), found)
+    }
+    fn hidden_tables(&self, database: &str) -> SfResult<Vec<(Table, Vec<PartitionMeta>)>> {
+        self.temporary.tables.hidden(self.inner, database)
     }
     fn update_table(&self, old_name: (&str, &str, &str), table: Table) -> SfResult<()> {
         let _writes = Writes::hold()?;
-        self.inner.update_table(old_name, table)
+        let tables = &self.temporary.tables;
+        match tables.update(self.inner, old_name, table)? {
+            Some(permanent) => self.inner.update_table(old_name, permanent),
+            None => Ok(()),
+        }
     }
     fn replace_defaults(&self, old: &str, new: &str) -> SfResult<()> {
         let _writes = Writes::hold()?;
-        self.inner.replace_defaults(old, new)
+        self.inner.replace_defaults(old, new)?;
+        self.temporary.tables.replace_defaults(old, new)
     }
     fn follow_renamed(&self, renamed: &Renamed) -> SfResult<()> {
         let _writes = Writes::hold()?;
+        if self.temporary.tables.follow_renamed(self.inner, renamed)? {
+            return Ok(());
+        }
         self.inner.follow_renamed(renamed)
     }
     fn touch_table(&self, table: (&str, &str, &str), at: Timestamp) -> SfResult<()> {
         let _writes = Writes::hold()?;
-        self.inner.touch_table(table, at)
+        self.at(table)?.touch_table(table, at)
     }
     fn create_object(&self, object: CatalogObject, mode: CreateMode) -> SfResult<Created> {
         match self.temporary.create(self.inner, object, mode)? {
@@ -368,6 +406,9 @@ impl MetadataStore for Recording<'_> {
         }
     }
     fn object(&self, key: &ObjectKey) -> SfResult<Option<CatalogObject>> {
+        if self.hides_view(key)? {
+            return Ok(None);
+        }
         match self.temporary.object(self.inner, key)? {
             None => self.inner.object(key),
             found => Ok(found),
@@ -384,6 +425,13 @@ impl MetadataStore for Recording<'_> {
             .among(self.inner, (kind, database, schema), found)
     }
     fn drop_object(&self, key: &ObjectKey, at: Timestamp) -> SfResult<bool> {
+        if self.hides_view(key)? {
+            return Err(SfError::new(
+                "002203",
+                "02000",
+                "SQL compilation error: Object found is of type 'TABLE', not specified type 'VIEW'.",
+            ));
+        }
         if self.temporary.drop(self.inner, key, at)? {
             return Ok(true);
         }
@@ -411,7 +459,7 @@ impl MetadataStore for Recording<'_> {
         Ok(())
     }
     fn add_partitions(&self, table: (&str, &str, &str), parts: Vec<PartitionMeta>) -> SfResult<()> {
-        self.changing(table, &[], || self.inner.add_partitions(table, parts))
+        self.changing(table, &[], |store| store.add_partitions(table, parts))
     }
     fn replace_partitions(
         &self,
@@ -419,24 +467,24 @@ impl MetadataStore for Recording<'_> {
         expected: Option<&[String]>,
         parts: Vec<PartitionMeta>,
     ) -> SfResult<bool> {
-        self.changing(table, &[], || {
-            self.inner.replace_partitions(table, expected, parts)
+        self.changing(table, &[], |store| {
+            store.replace_partitions(table, expected, parts)
         })
     }
     fn partitions(&self, table: (&str, &str, &str)) -> SfResult<Vec<PartitionMeta>> {
-        self.inner.partitions(table)
+        self.at(table)?.partitions(table)
     }
     fn record_loads(&self, table: (&str, &str, &str), files: Vec<LoadedFile>) -> SfResult<()> {
         let loaded = files.clone();
-        self.changing(table, &loaded, || self.inner.record_loads(table, files))
+        self.changing(table, &loaded, |store| store.record_loads(table, files))
     }
     fn loads(&self, table: (&str, &str, &str)) -> SfResult<Vec<LoadedFile>> {
-        self.inner.loads(table)
+        self.at(table)?.loads(table)
     }
     fn clear_loads(&self, table: (&str, &str, &str)) -> SfResult<()> {
         let _writes = Writes::hold()?;
-        let before = self.inner.loads(table)?;
-        self.changing(table, &[], || self.inner.clear_loads(table))?;
+        let before = self.at(table)?.loads(table)?;
+        self.changing(table, &[], |store| store.clear_loads(table))?;
         let mut changes = self.txn.changes.lock().map_err(|_| poisoned())?;
         let key = (
             table.0.to_string(),
@@ -456,6 +504,10 @@ impl MetadataStore for Recording<'_> {
         let _writes = Writes::hold()?;
         let mut kept = Vec::with_capacity(grants.len());
         for grant in grants {
+            if let Some(own) = self.temporary.tables.of_grant(self.inner, &grant.on)? {
+                own.grant(vec![grant])?;
+                continue;
+            }
             match &grant.on {
                 Securable::Object(key) if self.temporary.has(self.inner, &grant.on)? => {
                     let key = key.clone();
@@ -473,6 +525,10 @@ impl MetadataStore for Recording<'_> {
         let (mut kept, mut places) = (Vec::new(), Vec::new());
         let mut changed = vec![0; revokes.len()];
         for (at, revoke) in revokes.iter().enumerate() {
+            if let Some(own) = self.temporary.tables.of_grant(self.inner, &revoke.on)? {
+                changed[at] = own.revoke(std::slice::from_ref(revoke))?.iter().sum();
+                continue;
+            }
             let own = match &revoke.on {
                 Securable::Object(key) => {
                     self.temporary.change_grants(self.inner, key, |own, _| {
@@ -498,7 +554,8 @@ impl MetadataStore for Recording<'_> {
         let (mut own, mut kept) = (Vec::new(), Vec::new());
         for transfer in transfers {
             let on = Securable::Object(transfer.key.clone());
-            if self.temporary.has(self.inner, &on)? {
+            let table = self.temporary.tables.of_grant(self.inner, &on)?;
+            if table.is_some() || self.temporary.has(self.inner, &on)? {
                 own.push(transfer);
             } else {
                 kept.push(transfer.clone());
@@ -506,6 +563,10 @@ impl MetadataStore for Recording<'_> {
         }
         self.inner.transfer(&kept)?;
         for transfer in own {
+            if let Some(table) = self.temporary.tables.of_key(self.inner, &transfer.key)? {
+                table.transfer(std::slice::from_ref(transfer))?;
+                continue;
+            }
             self.temporary
                 .change_grants(self.inner, &transfer.key, |grants, owner| {
                     let old = std::mem::replace(owner, transfer.owner.clone());

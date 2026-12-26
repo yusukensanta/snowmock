@@ -99,6 +99,8 @@ fn no_current_schema(action: &str) -> SfError {
 /// Statement execution against the catalog for one session.
 pub(crate) struct CatalogExec<'a> {
     pub store: &'a dyn MetadataStore,
+    /// The session's temporary tables, which [`Self::store`] has too.
+    pub temporary: &'a crate::temporary::Tables,
     pub engine: &'a snowmock_exec::Engine,
     /// Bind variables sent with the statement, by position.
     pub binds: &'a std::collections::BTreeMap<usize, crate::Bind>,

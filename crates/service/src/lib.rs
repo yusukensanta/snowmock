@@ -490,6 +490,8 @@ pub struct Service {
     clock: Arc<dyn Clock>,
     catalog: Arc<dyn MetadataStore>,
     engine: snowmock_exec::Engine,
+    /// The temporary tables of the sessions.
+    temporary: Arc<temporary::Sessions>,
     /// The files of internal stages, in the same storage as the partitions.
     stages: snowmock_storage::stage::StageStore,
     sessions: RwLock<HashMap<String, Arc<OpenSession>>>,
@@ -522,11 +524,16 @@ impl Service {
         catalog: Arc<dyn MetadataStore>,
         storage: snowmock_storage::PartitionStore,
     ) -> Self {
+        let temporary = Arc::new(temporary::Sessions::default());
+        let sequences = sequences::CatalogSequences {
+            catalog: Arc::clone(&catalog),
+            temporary: Arc::clone(&temporary),
+        };
         Self {
             clock,
             stages: storage.stages(),
-            engine: snowmock_exec::Engine::new(storage)
-                .with_sequences(Arc::new(sequences::CatalogSequences(Arc::clone(&catalog)))),
+            engine: snowmock_exec::Engine::new(storage).with_sequences(Arc::new(sequences)),
+            temporary,
             catalog,
             sessions: RwLock::new(HashMap::new()),
             next_session_id: AtomicU64::new(1),
@@ -600,7 +607,7 @@ impl Service {
             )?,
             variables: variables::Variables::new(),
             txn: txn::Transaction::default(),
-            temporary: temporary::Temporary::default(),
+            temporary: temporary::Temporary::new(&self.temporary),
         };
         let outcome = LoginOutcome {
             session_token: new_token(),
@@ -790,6 +797,7 @@ impl Service {
                 let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary);
                 let exec = catalog_exec::CatalogExec {
                     store: &store,
+                    temporary: &session.temporary.tables,
                     engine: &self.engine,
                     binds,
                     context: &mut session.context,
@@ -825,6 +833,7 @@ impl Service {
                 let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary);
                 let mut exec = catalog_exec::CatalogExec {
                     store: &store,
+                    temporary: &session.temporary.tables,
                     engine: &self.engine,
                     binds,
                     context: &mut session.context,
