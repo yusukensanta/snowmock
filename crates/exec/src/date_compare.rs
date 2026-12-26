@@ -9,9 +9,10 @@
 //! it and a join has its keys.
 //!
 //! A constant `DATE` is cast instead, to the nearest end of the range when it lies
-//! outside, so that the timestamp column stays bare. So is one in a `BETWEEN` or
-//! a list beside a timestamp that isn't constant or beside other timestamps. Only
-//! a timestamp at the very last nanosecond of the range would compare wrongly.
+//! outside, so that the timestamp column stays bare. So is any `DATE` in a
+//! `BETWEEN` of a timestamp that isn't constant, or in a list with other
+//! timestamps. Only a timestamp at the very first or last nanosecond of the range
+//! would compare wrongly with one of these.
 //!
 //! A function that gives the `DATE` back as a timestamp (`GREATEST`,
 //! `COALESCE`) still can't take such a day (#228).
@@ -23,7 +24,7 @@ use arrow::array::{AsArray, Date32Array, TimestampNanosecondArray};
 use arrow::datatypes::{DataType, Date32Type, Field, FieldRef, TimeUnit, TimestampNanosecondType};
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, DFSchema, ScalarValue, internal_err};
-use datafusion::error::Result;
+use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::Between;
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ExprSchemable, LogicalPlan, Operator, Projection, ReturnFieldArgs,
@@ -319,11 +320,19 @@ impl Rewriter<'_> {
         self.list(value, others, schema)
     }
 
-    /// A constant timestamp between two `DATE`s, as two comparisons: it becomes
-    /// a different day for each.
+    /// A constant timestamp between two values of which one is a `DATE` column, as
+    /// two comparisons: it becomes a different day for each `DATE`.
     fn between_days(&self, between: &Between, schema: &DFSchema) -> Result<Option<Expr>> {
         let (value, low, high) = (&between.expr, &between.low, &between.high);
-        if !is_constant(value) || Self::among_days(value, &[low, high], schema)?.is_none() {
+        let kind = |e: &Expr| Ok::<_, DataFusionError>(Kind::of(&e.get_type(schema)?));
+        let (of, bounds) = (kind(value)?, [(low, kind(low)?), (high, kind(high)?)]);
+        if !of.is_some_and(Kind::is_timestamp)
+            || !is_constant(value)
+            || bounds.iter().any(|(_, kind)| kind.is_none())
+            || !bounds
+                .iter()
+                .any(|(bound, kind)| *kind == Some(Kind::Date) && !is_constant(bound))
+        {
             return Ok(None);
         }
         let side = |op: Operator, bound: &Expr| -> Result<Expr> {

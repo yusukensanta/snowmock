@@ -342,6 +342,8 @@ fn partitions_are_skipped() {
         ),
         ("'2020-06-01'::timestamp_ltz between d and d", ""),
         ("current_timestamp() not between d and d", "abcd"),
+        ("'2020-01-01'::timestamp_ntz between d and n", "b"),
+        ("'2021-01-01 12:00:00'::timestamp_ltz between l and d", ""),
         ("'2020-01-01'::timestamp_ntz in (d, null)", "b"),
         ("'2020-01-01'::timestamp_ltz in (d)", "b"),
         ("n < '9999-12-31'::date", "bc"),
