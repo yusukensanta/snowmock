@@ -139,7 +139,7 @@ Done when a query profile shows pruned partitions.
 - ✅ Format strings in `TO_CHAR`, `TO_DATE` and `TO_TIMESTAMP` (#355)
 - 🟡 `VARIANT`, `OBJECT` and `ARRAY` columns, `PARSE_JSON`, casts, path access, the constructors, `ARRAY_AGG` and `FLATTEN` ([semi-structured](internals/semi-structured.md), [ADR 0012](adr/0012-semi-structured-values-as-json-text.md)); compared, ordered and grouped as recorded on Snowflake (#425), with about 50 array and object functions; dates, times, timestamps and binary keep their type in a value (#426)
 - ⬜ `TABLE(…)` functions, `PIVOT`, `TOP`, `LIKE ANY`
-- 🟡 User-defined functions and procedures are stored, and can't be called
+- 🟡 Scalar functions written in SQL can be called ([SQL functions](internals/sql-functions.md)). Table functions, procedures and functions in other languages are stored, and can't be called
 - ⬜ `EXECUTE IMMEDIATE`
 - ⬜ Conformance runner and cases
 
@@ -152,7 +152,7 @@ Done when 60% of the core conformance cases pass.
 - ✅ `UPDATE … FROM` and `DELETE … USING`, with several sources and joins
 - ⬜ Replacing only the partitions that hold changed rows
 - 🟡 `CLONE` of tables, schemas and databases ([catalog](internals/catalog.md#create-table--clone)), without Time Travel and without tasks, streams and pipes
-- 🟡 `UNDROP TABLE` ([catalog](internals/catalog.md#undrop-table)); schemas and databases can't be restored
+- ✅ `UNDROP TABLE`, `SCHEMA` and `DATABASE` ([catalog](internals/catalog.md#undrop-table)), without a retention period
 - ⬜ Time Travel and retention periods
 - ⬜ Reading streams
 - 🟡 Transactions: `BEGIN`, `COMMIT`, `ROLLBACK` and autocommit off undo a session's changes ([transactions](internals/transactions.md)); isolation between sessions is missing

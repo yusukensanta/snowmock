@@ -1,20 +1,22 @@
 //! Calls that the engine reads otherwise than Snowflake.
 
 use std::collections::HashSet;
-use std::ops::ControlFlow;
 use std::sync::LazyLock;
 
-use snowmock_core::{SfError, SfResult};
+use snowmock_core::SfError;
 use sqlparser::ast::{
     Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, Ident,
     NullTreatment, ObjectNamePart, Select, SelectItem, UnaryOperator, Value, WindowFrame,
-    WindowFrameBound, WindowFrameUnits, WindowType, visit_expressions,
+    WindowFrameBound, WindowFrameUnits, WindowType,
 };
 
 /// The function that a call becomes that Snowflake refuses for its name. The first
 /// argument is the name and the second one of the forms below; the engine plans the
 /// others before it fails, as Snowflake reports a column that doesn't exist first.
 pub const UNKNOWN: &str = "snowmock_unknown";
+
+/// The engine function that gives the value column of an `UNPIVOT`.
+pub const UNPIVOT: &str = "snowmock_unpivot";
 
 /// A call of a function that Snowflake doesn't have.
 pub const CALL: &str = "call";
@@ -51,7 +53,16 @@ const REGISTRY: &str = include_str!("../../../registry/features.yaml");
 
 /// Functions that Snowflake has and that the registry names in no entry of their
 /// own.
-const PARTLY_LISTED: [&str; 12] = [
+const PARTLY_LISTED: [&str; 21] = [
+    "datefromparts",
+    "timefromparts",
+    "timestamp_ltz_from_parts",
+    "timestamp_ntz_from_parts",
+    "timestamp_tz_from_parts",
+    "timestampfromparts",
+    "timestampltzfromparts",
+    "timestampntzfromparts",
+    "timestamptzfromparts",
     "bit_and",
     "bit_or",
     "bit_xor",
@@ -126,24 +137,6 @@ pub fn unknown_function(name: &str) -> SfError {
     )
 }
 
-/// Fails if the default `expr` of a column calls a function that Snowflake doesn't
-/// have.
-pub(crate) fn check_default(expr: &Expr) -> SfResult<()> {
-    let found = visit_expressions(expr, |e| {
-        if let Expr::Function(function) = e
-            && let [ObjectNamePart::Identifier(id)] = function.name.0.as_slice()
-            && !is_function(&id.value.to_ascii_lowercase())
-        {
-            return ControlFlow::Break(unknown_function(&id.value));
-        }
-        ControlFlow::Continue(())
-    });
-    match found {
-        ControlFlow::Break(error) => Err(error),
-        ControlFlow::Continue(()) => Ok(()),
-    }
-}
-
 /// Makes a call that Snowflake refuses for its name one of [`UNKNOWN`]. The engine
 /// has more functions, and needs some itself: `TRIM(s)` is its `btrim`. The name of
 /// `function` is in lower case unless it is quoted.
@@ -157,6 +150,10 @@ pub(crate) fn refuse_unknown(function: &mut Function) {
         if is_function(&name) {
             *id = Ident::new(name);
         }
+    }
+    // `GROUPING_ID` is another name for `GROUPING` with its arguments.
+    if id.value == "grouping_id" {
+        "grouping".clone_into(&mut id.value);
     }
     // The engine has aggregates of these names, which Snowflake doesn't.
     let two_numbers = ["bit_and", "bit_or", "bit_xor"].contains(&id.value.as_str());

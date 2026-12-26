@@ -200,7 +200,39 @@ CREATE INDEX IF NOT EXISTS dropped_partitions_of ON dropped_partitions (dropped)
 CREATE INDEX IF NOT EXISTS dropped_loads_of ON dropped_loads (dropped);
 CREATE INDEX IF NOT EXISTS dropped_table_grants_of ON dropped_table_grants (dropped);
 CREATE INDEX IF NOT EXISTS dropped_tables_named ON dropped_tables (database, schema, name);
+-- The databases (`schema` is NULL) and schemas that UNDROP can restore. What
+-- they had stays in its tables under a hidden name, which begins with a control
+-- character, can't be guessed, and every list leaves out.
+CREATE TABLE IF NOT EXISTS dropped_containers (
+    id       INTEGER PRIMARY KEY,
+    database TEXT NOT NULL,
+    schema   TEXT,
+    name     TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS dropped_container_grants (
+    id           INTEGER PRIMARY KEY,
+    dropped      INTEGER NOT NULL REFERENCES dropped_containers(id) ON DELETE CASCADE,
+    privilege    TEXT NOT NULL,
+    scope        TEXT NOT NULL,
+    kind         TEXT NOT NULL,
+    database     TEXT,
+    schema       TEXT,
+    name         TEXT NOT NULL,
+    signature    TEXT NOT NULL,
+    grantee_kind TEXT NOT NULL,
+    grantee      TEXT NOT NULL,
+    grant_option INTEGER NOT NULL,
+    granted_by   TEXT NOT NULL,
+    created_on   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS dropped_container_grants_of ON dropped_container_grants (dropped);
+-- What is kept stays in these, so a table's own rows have to be found.
+CREATE INDEX IF NOT EXISTS partitions_of ON partitions (database, schema, tbl);
+CREATE INDEX IF NOT EXISTS loads_of ON loads (database, schema, tbl);
 ";
+
+/// How a hidden name begins ([`hide`]).
+const HIDDEN: char = '\u{1}';
 
 const PARTITION_COLUMNS: &str = "path, row_count, bytes, created_on, columns";
 const LOAD_COLUMNS: &str = "file, md5, row_count, loaded_on";
@@ -210,6 +242,7 @@ const LOAD_COLUMNS: &str = "file, md5, row_count, loaded_on";
 enum Kept {
     Object(i64),
     Table(i64),
+    Container(i64),
 }
 
 impl Kept {
@@ -217,6 +250,7 @@ impl Kept {
         match self {
             Self::Object(id) => ("dropped_grants", id),
             Self::Table(id) => ("dropped_table_grants", id),
+            Self::Container(id) => ("dropped_container_grants", id),
         }
     }
 }
@@ -748,6 +782,11 @@ fn grantee_changed(tx: &Transaction<'_>, key: &ObjectKey, new: Option<&ObjectKey
             versions("dropped_table_grants")?
                 .into_iter()
                 .map(Kept::Table),
+        )
+        .chain(
+            versions("dropped_container_grants")?
+                .into_iter()
+                .map(Kept::Container),
         );
     for version in kept {
         let mut grants = load_grants(tx, Some(version))?;
@@ -897,6 +936,247 @@ fn read_loads(
     .map_err(|e| sql_err(&e))
 }
 
+/// Takes a database, or one schema of it, out of sight for `UNDROP`, with
+/// everything in it and the grants on it and on that. False if there is none.
+fn hide(tx: &Transaction<'_>, database: &str, schema: Option<&str>) -> SfResult<bool> {
+    let found = match schema {
+        None => exists(tx, "SELECT 1 FROM databases WHERE name = ?1", &[&database])?,
+        Some(name) => exists(
+            tx,
+            "SELECT 1 FROM schemas WHERE database = ?1 AND name = ?2",
+            &[&database, &name],
+        )?,
+    };
+    if !found {
+        return Ok(false);
+    }
+    let name = schema.unwrap_or(database);
+    tx.execute(
+        "INSERT INTO dropped_containers (database, schema, name) VALUES (?1, ?2, ?3)",
+        params![database, schema, name],
+    )
+    .map_err(|e| sql_err(&e))?;
+    let id = tx.last_insert_rowid();
+    // With a part that can't be guessed: a quoted name can hold any character.
+    let random: String = tx
+        .query_row("SELECT hex(randomblob(16))", [], |r| r.get(0))
+        .map_err(|e| sql_err(&e))?;
+    let hidden = format!("{HIDDEN}{id}-{random}");
+    match schema {
+        None => rename_database(tx, database, &hidden)?,
+        Some(name) => rename_schema(tx, database, name, &hidden)?,
+    }
+    tx.execute(
+        &format!(
+            "UPDATE dropped_containers SET {} = ?1 WHERE id = ?2",
+            if schema.is_none() {
+                "database"
+            } else {
+                "schema"
+            }
+        ),
+        params![hidden, id],
+    )
+    .map_err(|e| sql_err(&e))?;
+    let kept = change_grants(tx, |g| grant::set_aside_container(g, database, schema))?;
+    write_grants(tx, &kept, Some(Kept::Container(id)))?;
+    Ok(true)
+}
+
+/// Puts back the database, or the schema of it, that [`hide`] took last under
+/// this name.
+fn restore(tx: &Transaction<'_>, database: &str, schema: Option<&str>) -> SfResult<()> {
+    let name = schema.unwrap_or(database);
+    // For a schema, `database` of the kept one is the one it is in; for a
+    // database it is the hidden name.
+    let found: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT id, coalesce(schema, database) FROM dropped_containers \
+             WHERE name = ?2 AND (schema IS NULL) = ?3 AND (?3 OR database = ?1) \
+             ORDER BY id DESC LIMIT 1",
+            params![database, name, schema.is_none()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    let kind = if schema.is_none() {
+        "Database"
+    } else {
+        "Schema"
+    };
+    let (id, hidden) = found.ok_or_else(|| not_to_restore(kind, name))?;
+    match schema {
+        None => rename_database(tx, &hidden, database)?,
+        Some(name) => rename_schema(tx, database, &hidden, name)?,
+    }
+    let kept = load_grants(tx, Some(Kept::Container(id)))?;
+    change_grants(tx, |g| {
+        grant::dropped_container(g, database, schema);
+        grant::add_all(g, kept);
+    })?;
+    tx.execute("DELETE FROM dropped_containers WHERE id = ?1", [id])
+        .map_err(|e| sql_err(&e))?;
+    Ok(())
+}
+
+fn rename_database(tx: &Transaction<'_>, from: &str, to: &str) -> SfResult<()> {
+    // The rows that refer to each other are renamed one table at a time.
+    tx.execute_batch("PRAGMA defer_foreign_keys = ON")
+        .map_err(|e| sql_err(&e))?;
+    for (table, column) in [
+        ("databases", "name"),
+        ("schemas", "database"),
+        ("tables", "database"),
+        ("dropped_tables", "database"),
+        ("objects", "database"),
+        ("dropped_containers", "database"),
+    ] {
+        tx.execute(
+            &format!("UPDATE {table} SET {column} = ?2 WHERE {column} = ?1"),
+            [from, to],
+        )
+        .map_err(|e| sql_err(&e))?;
+    }
+    Ok(())
+}
+
+fn rename_schema(tx: &Transaction<'_>, database: &str, from: &str, to: &str) -> SfResult<()> {
+    tx.execute_batch("PRAGMA defer_foreign_keys = ON")
+        .map_err(|e| sql_err(&e))?;
+    for (table, column) in [
+        ("schemas", "name"),
+        ("tables", "schema"),
+        ("dropped_tables", "schema"),
+        ("objects", "schema"),
+    ] {
+        tx.execute(
+            &format!("UPDATE {table} SET {column} = ?3 WHERE database = ?1 AND {column} = ?2"),
+            [database, from, to],
+        )
+        .map_err(|e| sql_err(&e))?;
+    }
+    Ok(())
+}
+
+/// Amends the kept version `id` of a table.
+fn amend_kept(
+    tx: &Transaction<'_>,
+    id: i64,
+    amend: &mut dyn FnMut(&mut DroppedVersion),
+) -> SfResult<bool> {
+    let raw = tx
+        .query_row(
+            &format!("SELECT {TABLE_COLUMNS} FROM dropped_tables WHERE id = ?1"),
+            [id],
+            row_table,
+        )
+        .map_err(|e| sql_err(&e))?;
+    let mut version = DroppedVersion {
+        table: table_from_raw(raw)?,
+        partitions: read_partitions(tx, "FROM dropped_partitions WHERE dropped = ?1", [id])?,
+        loads: read_loads(tx, "FROM dropped_loads WHERE dropped = ?1", [id])?,
+    };
+    amend(&mut version);
+    // Only what a statement's writes change: the sequences of identity
+    // columns, the partitions and the load history.
+    tx.execute(
+        "UPDATE dropped_tables SET columns = ?1 WHERE id = ?2",
+        params![columns_json(&version.table)?, id],
+    )
+    .map_err(|e| sql_err(&e))?;
+    for table in ["dropped_partitions", "dropped_loads"] {
+        tx.execute(&format!("DELETE FROM {table} WHERE dropped = ?1"), [id])
+            .map_err(|e| sql_err(&e))?;
+    }
+    for p in version.partitions {
+        let columns =
+            serde_json::to_string(&p.columns).map_err(|e| SfError::internal(e.to_string()))?;
+        tx.execute(
+            &format!(
+                "INSERT INTO dropped_partitions (dropped, {PARTITION_COLUMNS}) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+            ),
+            params![
+                id,
+                p.path,
+                i64::try_from(p.row_count).unwrap_or(i64::MAX),
+                i64::try_from(p.bytes).unwrap_or(i64::MAX),
+                p.created_on.as_micros(),
+                columns
+            ],
+        )
+        .map_err(|e| sql_err(&e))?;
+    }
+    for f in version.loads {
+        tx.execute(
+            &format!(
+                "INSERT INTO dropped_loads (dropped, {LOAD_COLUMNS}) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)"
+            ),
+            params![
+                id,
+                f.file,
+                f.md5,
+                i64::try_from(f.rows).unwrap_or(i64::MAX),
+                f.loaded_on.as_micros()
+            ],
+        )
+        .map_err(|e| sql_err(&e))?;
+    }
+    Ok(true)
+}
+
+/// Amends the table of a hidden schema or database that was made at
+/// `created_on`, if there is one.
+fn amend_hidden(
+    tx: &Transaction<'_>,
+    name: &str,
+    created_on: Timestamp,
+    amend: &mut dyn FnMut(&mut DroppedVersion),
+) -> SfResult<bool> {
+    let found: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT database, schema, name FROM tables WHERE created_on = ?1 \
+             AND (substr(database, 1, 1) = char(1) OR substr(schema, 1, 1) = char(1)) \
+             ORDER BY (name = ?2) DESC LIMIT 1",
+            params![created_on.as_micros(), name],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    let Some((database, schema, name)) = found else {
+        return Ok(false);
+    };
+    let place = "database = ?1 AND schema = ?2 AND name = ?3";
+    let of = "database = ?1 AND schema = ?2 AND tbl = ?3";
+    let at = [&*database, &*schema, &*name];
+    let raw = tx
+        .query_row(
+            &format!("SELECT {TABLE_COLUMNS} FROM tables WHERE {place}"),
+            at,
+            row_table,
+        )
+        .map_err(|e| sql_err(&e))?;
+    let mut version = DroppedVersion {
+        table: table_from_raw(raw)?,
+        partitions: read_partitions(tx, &format!("FROM partitions WHERE {of}"), at)?,
+        loads: read_loads(tx, &format!("FROM loads WHERE {of}"), at)?,
+    };
+    amend(&mut version);
+    tx.execute(
+        &format!("UPDATE tables SET columns = ?4 WHERE {place}"),
+        params![database, schema, name, columns_json(&version.table)?],
+    )
+    .map_err(|e| sql_err(&e))?;
+    for table in ["partitions", "loads"] {
+        tx.execute(&format!("DELETE FROM {table} WHERE {of}"), at)
+            .map_err(|e| sql_err(&e))?;
+    }
+    insert_partitions(tx, (&database, &schema, &name), version.partitions)?;
+    insert_loads(tx, (&database, &schema, &name), version.loads)?;
+    Ok(true)
+}
+
 /// Gives one object of any kind a new owner and returns the old one, or `None`
 /// if the object does not exist.
 fn set_owner(tx: &Transaction<'_>, key: &ObjectKey, owner: &str) -> SfResult<Option<String>> {
@@ -960,11 +1240,11 @@ impl MetadataStore for SqliteStore {
         match outcome {
             Some(Created::AlreadyExisted) => return Ok(Created::AlreadyExisted),
             Some(Created::Replaced) => {
-                tx.execute("DELETE FROM databases WHERE name = ?1", [&db.name])
-                    .map_err(|e| sql_err(&e))?;
+                hide(&tx, &db.name, None)?;
             }
             _ => {}
         }
+        // What was granted on the name before there was anything goes.
         change_grants(&tx, |g| grant::dropped_container(g, &db.name, None))?;
         tx.execute(
             "INSERT INTO databases (name, created_on, owner, comment, transient) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -978,12 +1258,36 @@ impl MetadataStore for SqliteStore {
     fn drop_database(&self, name: &str) -> SfResult<bool> {
         let mut conn = self.conn()?;
         let tx = conn.transaction().map_err(|e| sql_err(&e))?;
-        let n = tx
-            .execute("DELETE FROM databases WHERE name = ?1", [name])
-            .map_err(|e| sql_err(&e))?;
-        change_grants(&tx, |g| grant::dropped_container(g, name, None))?;
+        let existed = hide(&tx, name, None)?;
         tx.commit().map_err(|e| sql_err(&e))?;
-        Ok(n > 0)
+        Ok(existed)
+    }
+
+    fn undrop_database(&self, name: &str) -> SfResult<()> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        if exists(&tx, "SELECT 1 FROM databases WHERE name = ?1", &[&name])? {
+            return Err(already_exists(name));
+        }
+        restore(&tx, name, None)?;
+        tx.commit().map_err(|e| sql_err(&e))
+    }
+
+    fn undrop_schema(&self, database: &str, name: &str) -> SfResult<()> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        if !exists(&tx, "SELECT 1 FROM databases WHERE name = ?1", &[&database])? {
+            return Err(does_not_exist("Database", database));
+        }
+        if exists(
+            &tx,
+            "SELECT 1 FROM schemas WHERE database = ?1 AND name = ?2",
+            &[&database, &name],
+        )? {
+            return Err(already_exists(name));
+        }
+        restore(&tx, database, Some(name))?;
+        tx.commit().map_err(|e| sql_err(&e))
     }
 
     fn database(&self, name: &str) -> SfResult<Option<Database>> {
@@ -1001,7 +1305,8 @@ impl MetadataStore for SqliteStore {
         let conn = self.conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT name, created_on, owner, comment, transient FROM databases ORDER BY name",
+                "SELECT name, created_on, owner, comment, transient FROM databases \
+                 WHERE substr(name, 1, 1) <> char(1) ORDER BY name",
             )
             .map_err(|e| sql_err(&e))?;
         stmt.query_map([], row_database)
@@ -1028,11 +1333,7 @@ impl MetadataStore for SqliteStore {
         match outcome {
             Some(Created::AlreadyExisted) => return Ok(Created::AlreadyExisted),
             Some(Created::Replaced) => {
-                tx.execute(
-                    "DELETE FROM schemas WHERE database = ?1 AND name = ?2",
-                    [&schema.database, &schema.name],
-                )
-                .map_err(|e| sql_err(&e))?;
+                hide(&tx, &schema.database, Some(&schema.name))?;
             }
             _ => {}
         }
@@ -1057,20 +1358,27 @@ impl MetadataStore for SqliteStore {
         Ok(outcome.unwrap_or(Created::New))
     }
 
+    fn set_comment(&self, database: &str, schema: Option<&str>, comment: &str) -> SfResult<bool> {
+        let conn = self.conn()?;
+        let changed = match schema {
+            Some(schema) => conn.execute(
+                "UPDATE schemas SET comment = ?3 WHERE database = ?1 AND name = ?2",
+                params![database, schema, comment],
+            ),
+            None => conn.execute(
+                "UPDATE databases SET comment = ?2 WHERE name = ?1",
+                params![database, comment],
+            ),
+        };
+        Ok(changed.map_err(|e| sql_err(&e))? > 0)
+    }
+
     fn drop_schema(&self, database: &str, name: &str) -> SfResult<bool> {
         let mut conn = self.conn()?;
         let tx = conn.transaction().map_err(|e| sql_err(&e))?;
-        let n = tx
-            .execute(
-                "DELETE FROM schemas WHERE database = ?1 AND name = ?2",
-                [database, name],
-            )
-            .map_err(|e| sql_err(&e))?;
-        change_grants(&tx, |g| {
-            grant::dropped_container(g, database, Some(name));
-        })?;
+        let existed = hide(&tx, database, Some(name))?;
         tx.commit().map_err(|e| sql_err(&e))?;
-        Ok(n > 0)
+        Ok(existed)
     }
 
     fn schema(&self, database: &str, name: &str) -> SfResult<Option<Schema>> {
@@ -1089,7 +1397,8 @@ impl MetadataStore for SqliteStore {
         let mut stmt = conn
             .prepare(
                 "SELECT database, name, created_on, owner, comment, transient FROM schemas \
-                 WHERE ?1 IS NULL OR database = ?1 ORDER BY database, name",
+                 WHERE (?1 IS NULL OR database = ?1) AND substr(database, 1, 1) <> char(1) \
+                 AND substr(name, 1, 1) <> char(1) ORDER BY database, name",
             )
             .map_err(|e| sql_err(&e))?;
         stmt.query_map([database], row_schema)
@@ -1161,7 +1470,9 @@ impl MetadataStore for SqliteStore {
     ) -> SfResult<bool> {
         let mut conn = self.conn()?;
         let tx = conn.transaction().map_err(|e| sql_err(&e))?;
-        let id: Option<i64> = tx
+        // The kept version of a table, or else a table that is out of sight
+        // with its schema or database.
+        let kept: Option<i64> = tx
             .query_row(
                 "SELECT id FROM dropped_tables WHERE created_on = ?1 \
                  ORDER BY (database = ?2 AND schema = ?3 AND name = ?4) DESC, id DESC LIMIT 1",
@@ -1170,70 +1481,12 @@ impl MetadataStore for SqliteStore {
             )
             .optional()
             .map_err(|e| sql_err(&e))?;
-        let Some(id) = id else {
-            return Ok(false);
+        let found = match kept {
+            Some(id) => amend_kept(&tx, id, amend)?,
+            None => amend_hidden(&tx, name, created_on, amend)?,
         };
-        let raw = tx
-            .query_row(
-                &format!("SELECT {TABLE_COLUMNS} FROM dropped_tables WHERE id = ?1"),
-                [id],
-                row_table,
-            )
-            .map_err(|e| sql_err(&e))?;
-        let mut version = DroppedVersion {
-            table: table_from_raw(raw)?,
-            partitions: read_partitions(&tx, "FROM dropped_partitions WHERE dropped = ?1", [id])?,
-            loads: read_loads(&tx, "FROM dropped_loads WHERE dropped = ?1", [id])?,
-        };
-        amend(&mut version);
-        // Only what a statement's writes change: the sequences of identity
-        // columns, the partitions and the load history.
-        tx.execute(
-            "UPDATE dropped_tables SET columns = ?1 WHERE id = ?2",
-            params![columns_json(&version.table)?, id],
-        )
-        .map_err(|e| sql_err(&e))?;
-        for table in ["dropped_partitions", "dropped_loads"] {
-            tx.execute(&format!("DELETE FROM {table} WHERE dropped = ?1"), [id])
-                .map_err(|e| sql_err(&e))?;
-        }
-        for p in version.partitions {
-            let columns =
-                serde_json::to_string(&p.columns).map_err(|e| SfError::internal(e.to_string()))?;
-            tx.execute(
-                &format!(
-                    "INSERT INTO dropped_partitions (dropped, {PARTITION_COLUMNS}) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
-                ),
-                params![
-                    id,
-                    p.path,
-                    i64::try_from(p.row_count).unwrap_or(i64::MAX),
-                    i64::try_from(p.bytes).unwrap_or(i64::MAX),
-                    p.created_on.as_micros(),
-                    columns
-                ],
-            )
-            .map_err(|e| sql_err(&e))?;
-        }
-        for f in version.loads {
-            tx.execute(
-                &format!(
-                    "INSERT INTO dropped_loads (dropped, {LOAD_COLUMNS}) \
-                     VALUES (?1, ?2, ?3, ?4, ?5)"
-                ),
-                params![
-                    id,
-                    f.file,
-                    f.md5,
-                    i64::try_from(f.rows).unwrap_or(i64::MAX),
-                    f.loaded_on.as_micros()
-                ],
-            )
-            .map_err(|e| sql_err(&e))?;
-        }
         tx.commit().map_err(|e| sql_err(&e))?;
-        Ok(true)
+        Ok(found)
     }
 
     fn undrop_table(&self, database: &str, schema: &str, name: &str) -> SfResult<()> {
@@ -1249,8 +1502,8 @@ impl MetadataStore for SqliteStore {
         if require_table(&tx, (database, schema, name)).is_ok() {
             return Err(already_exists(name));
         }
-        let (id, _) =
-            last_dropped(&tx, [database, schema, name])?.ok_or_else(|| not_to_restore(name))?;
+        let (id, _) = last_dropped(&tx, [database, schema, name])?
+            .ok_or_else(|| not_to_restore("Table", name))?;
         // Ids of the store itself, so they can be part of the text.
         tx.execute_batch(&format!(
             "INSERT INTO tables ({TABLE_COLUMNS}) \
@@ -1300,6 +1553,7 @@ impl MetadataStore for SqliteStore {
             .prepare(&format!(
                 "SELECT {TABLE_COLUMNS} FROM tables \
                  WHERE (?1 IS NULL OR database = ?1) AND (?2 IS NULL OR schema = ?2) \
+                 AND substr(database, 1, 1) <> char(1) AND substr(schema, 1, 1) <> char(1) \
                  ORDER BY database, schema, name"
             ))
             .map_err(|e| sql_err(&e))?;
@@ -1489,6 +1743,8 @@ impl MetadataStore for SqliteStore {
                 "SELECT {OBJECT_COLUMNS} FROM objects \
                  WHERE kind = ?1 AND dropped_on IS NULL \
                  AND (?2 IS NULL OR database = ?2) AND (?3 IS NULL OR schema = ?3) \
+                 AND substr(ifnull(database, ''), 1, 1) <> char(1) \
+                 AND substr(ifnull(schema, ''), 1, 1) <> char(1) \
                  ORDER BY database, schema, name, signature"
             ))
             .map_err(|e| sql_err(&e))?;
@@ -1619,22 +1875,7 @@ impl MetadataStore for SqliteStore {
         )? {
             return Err(does_not_exist("Table", &format!("{db}.{sc}.{name}")));
         }
-        for f in files {
-            tx.execute(
-                "INSERT INTO loads (database, schema, tbl, file, md5, row_count, loaded_on) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    db,
-                    sc,
-                    name,
-                    f.file,
-                    f.md5,
-                    i64::try_from(f.rows).unwrap_or(i64::MAX),
-                    f.loaded_on.as_micros()
-                ],
-            )
-            .map_err(|e| sql_err(&e))?;
-        }
+        insert_loads(&tx, table, files)?;
         tx.commit().map_err(|e| sql_err(&e))
     }
 
@@ -1728,6 +1969,31 @@ fn require_table(tx: &rusqlite::Transaction<'_>, table: (&str, &str, &str)) -> S
     } else {
         Err(does_not_exist("Table", &format!("{db}.{sc}.{name}")))
     }
+}
+
+/// Adds `files` to `table`'s load history.
+fn insert_loads(
+    tx: &rusqlite::Transaction<'_>,
+    (db, sc, name): (&str, &str, &str),
+    files: Vec<LoadedFile>,
+) -> SfResult<()> {
+    for f in files {
+        tx.execute(
+            "INSERT INTO loads (database, schema, tbl, file, md5, row_count, loaded_on) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                db,
+                sc,
+                name,
+                f.file,
+                f.md5,
+                i64::try_from(f.rows).unwrap_or(i64::MAX),
+                f.loaded_on.as_micros()
+            ],
+        )
+        .map_err(|e| sql_err(&e))?;
+    }
+    Ok(())
 }
 
 /// Appends `parts` to `table`'s partitions.

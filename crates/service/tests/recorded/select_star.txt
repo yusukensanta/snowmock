@@ -264,7 +264,6 @@ snowmock: ERR SNOWMOCK-0001
 
 > WITH RECURSIVE r(n, m) AS (SELECT 1, 5 UNION ALL SELECT * REPLACE (n + 1 AS n) FROM r WHERE n < 3) SELECT * FROM r ORDER BY n
 [{"M":5,"N":1},{"M":5,"N":2},{"M":5,"N":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > SELECT * EXCLUDE x FROM ~a1 a, LATERAL (SELECT * FROM (SELECT MAX(id) k FROM ~a2 b WHERE b.id = a.id)) ORDER BY 1
 [{"ID":1,"K":1},{"ID":2,"K":null}]

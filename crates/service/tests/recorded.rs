@@ -289,9 +289,12 @@ recorded! {
     describe_views
     delete_using
     dml_errors
+    dml_own_names
+    full_name_past_alias
     group_keys
     identity
     insert_by_name
+    insert_multi
     insert_overwrite_and_truncate
     lateral_further_in
     lateral_having
@@ -304,17 +307,21 @@ recorded! {
     merge_errors
     merge_results
     merge_sources_and_casts
+    recursive_names
     numbers
+    object_construct_star
     qualified_in_subquery
     select_aliases
     select_star
     sums
     scalar_subqueries
     star_arguments
+    subquery_joins
     ungrouped_columns
     union_by_name
     using_key_types
     using_shadowed_names
+    view_forms
     unique_keys
     update
     update_casts

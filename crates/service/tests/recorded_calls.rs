@@ -166,6 +166,15 @@ fn encodings() {
     replay("encodings", include_str!("recorded_calls/encodings.txt"));
 }
 
+/// `TO_NUMBER`, `TO_DOUBLE`, their `TRY_` forms and the casts of texts.
+#[test]
+fn conversions() {
+    replay(
+        "conversions",
+        include_str!("recorded_calls/conversions.txt"),
+    );
+}
+
 /// `DIV0`, `DIV0NULL`, `ZEROIFNULL`, `NULLIFZERO`, `SQUARE` and `MOD`.
 #[test]
 fn zero() {

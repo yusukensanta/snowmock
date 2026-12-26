@@ -616,6 +616,14 @@ pub fn without_hidden(text: &str) -> String {
             out.replace_range(start..end, "");
         }
     }
+    // A `WITH` query keeps its name before what marks it.
+    for mark in [crate::cte_names::MARK, "\\u{1f}w"] {
+        while let Some(at) = out.find(mark) {
+            let rest = &out[at + mark.len()..];
+            let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            out.replace_range(at..at + mark.len() + digits, "");
+        }
+    }
     out
 }
 
@@ -991,8 +999,9 @@ mod tests {
                 "with w as (select id from a) select * from \
                  (with w as (select y from b), v as (select * from w, a) select * from v, w) q, w",
                 "WITH W AS (SELECT ID AS ID FROM A) SELECT * FROM \
-                 (WITH W AS (SELECT Y AS Y FROM B), V AS (SELECT * FROM W, A) \
-                 SELECT V.Y AS Y, V.ID AS ID, V.X AS X, W.Y AS Y~2 FROM V, W) Q, W",
+                 (WITH W~w1 AS (SELECT Y AS Y FROM B), \
+                 V AS (SELECT W.ID AS ID, A.ID AS ID~2, A.X AS X FROM W, A) \
+                 SELECT V.ID AS ID, V.ID~2 AS ID~2, V.X AS X, W.ID AS ID~3 FROM V, W) Q, W",
             ),
             // Nor without knowing the columns: no alias, as the engine would
             // give the repeats other names.
@@ -1024,6 +1033,11 @@ mod tests {
             ("f(\u{1f}q1.X, \u{1f}q2.Y)", "f(X, Y)"),
             ("Bare { table: \"\\u{1f}q1\" }", "Bare { table: \"\" }"),
             ("Q.ID\u{1f}2", "Q.ID\u{1f}2"),
+            (
+                "Recursive CTE 'a\u{1f}w1' column 1",
+                "Recursive CTE 'a' column 1",
+            ),
+            ("value: \"A\\u{1f}w12\"", "value: \"A\""),
         ] {
             assert_eq!(without_hidden(text), want);
         }

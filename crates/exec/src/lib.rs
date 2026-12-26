@@ -26,6 +26,7 @@ mod bitwise;
 mod branches;
 mod by_row;
 mod byte_funcs;
+mod calendar;
 mod cast;
 mod cast_names;
 mod chains;
@@ -57,6 +58,7 @@ mod hidden_aliases;
 mod iff;
 mod in_names;
 mod in_order;
+mod insert_multi;
 mod inside;
 mod int_args;
 mod interval;
@@ -78,11 +80,15 @@ mod mixed_bytes;
 mod names;
 mod now;
 mod null_args;
+mod number_format;
 mod number_funcs;
+mod number_text;
+mod on_subqueries;
 mod outer_refs;
 mod per_row;
 mod percentile;
 mod plan_widths;
+mod probe;
 mod random;
 mod recursive_types;
 mod regexp;
@@ -98,6 +104,7 @@ mod sized;
 mod stored;
 mod strict_nulls;
 mod sum;
+mod summaries;
 mod table;
 mod text_funcs;
 mod text_lengths;
@@ -107,12 +114,14 @@ mod time_scale;
 mod timestamp_scale;
 mod timestamp_tz;
 mod to_boolean;
+mod to_number;
 mod typed_texts;
 mod tz_compare;
 mod ungrouped;
 mod unions;
 mod unique_keys;
 pub mod unload;
+mod unpivot;
 mod uuid_string;
 mod value_windows;
 mod variance;
@@ -123,6 +132,7 @@ mod width_bucket;
 mod widths;
 mod zero_funcs;
 
+use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -159,7 +169,9 @@ use tokio::runtime::Handle;
 
 pub use assign::{Refused, Target, refused};
 pub use held::{HeldColumn, HeldTable};
+pub use insert_multi::{HeldRows, IntoTarget, IntoWritten};
 pub use merge::{Merge, MergeAction, Merged};
+pub use probe::ArgumentTypes;
 pub use sequence::Sequences;
 pub use session_formats::{OWN_TEXT, SessionFormats, Texts};
 pub use table::ScanStats;
@@ -504,6 +516,42 @@ impl Engine {
         self.run(planning, plan, |columns| std::future::ready(Ok(columns)))
     }
 
+    /// The types of the arguments of each call of [`snowmock_sql::PROBE`] in `sql`,
+    /// by the number of the call: `returns` has the type of each call's result. They
+    /// are those that the plan told, also if it failed; then its error is beside
+    /// them.
+    ///
+    /// # Errors
+    /// When there is no engine.
+    #[allow(clippy::type_complexity)] // two results of one plan
+    pub fn argument_types(
+        &self,
+        sql: &str,
+        tables: Vec<TableInput>,
+        time: impl Into<StatementTime>,
+        returns: &[SfType],
+        planning: Planning<impl FnOnce()>,
+    ) -> SfResult<(BTreeMap<usize, Vec<ArgumentTypes>>, Option<SfError>)> {
+        let (storage, sql, time) = (self.storage.clone(), sql.to_string(), time.into());
+        let sequences = self.sequences.clone();
+        let returns = returns
+            .iter()
+            .map(|ty| arrow_type(*ty))
+            .collect::<SfResult<_>>()?;
+        let plan = async move {
+            let counter = Arc::new(ScanCounter::default());
+            let mut ctx = context(&storage, &tables, &counter, &time)?;
+            sequence::register(&ctx, sequences);
+            let (probes, function, planner) = probe::Probes::new(returns);
+            ctx.register_udf(function);
+            ctx.register_expr_planner(planner)
+                .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+            let failed = plan(&ctx, &sql, &time, &[]).await.err();
+            Ok((probes.found(), failed))
+        };
+        self.run(planning, plan, |found| std::future::ready(Ok(found)))
+    }
+
     /// The columns that a view of the query `sql` has: as [`Self::describe_as`],
     /// but only a table's own `NOT NULL` column is `NOT NULL`.
     ///
@@ -815,6 +863,13 @@ fn parser_config() -> SessionConfig {
         .set_usize("datafusion.sql_parser.recursion_limit", 2500)
 }
 
+/// The engine's analyzer rules and, after them, snowmock's.
+fn analyzer_rules(builder: SessionStateBuilder, time: &StatementTime) -> SessionStateBuilder {
+    builder
+        .with_analyzer_rule(Arc::new(as_text::Rule::new(time)))
+        .with_analyzer_rule(Arc::new(on_subqueries::Rule))
+}
+
 /// The engine's logical rules, with snowmock's.
 fn optimizer_rules(time_zone: &str) -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     let rules = guard::optimizer_rules(unions::optimizer_rules(join_order::optimizer_rules(
@@ -845,6 +900,7 @@ fn first_planners(time: &StatementTime, date_part: &ScalarUDF) -> Vec<Arc<dyn Ex
     vec![
         Arc::new(format_funcs::Planner::new(time)),
         Arc::new(to_boolean::Planner),
+        Arc::new(to_number::Planner),
         Arc::new(date_trunc::Planner::new(&time.time_zone, time.week_start)),
         Arc::new(week::Planner),
         Arc::new(date_part::Planner::new(time)),
@@ -880,11 +936,11 @@ fn context(
     planners.insert(0, variant_planner);
     planners.insert(0, Arc::new(interval::Planner::new(time)));
     planners.insert(0, Arc::new(tz_compare::Planner));
-    let state = SessionStateBuilder::new()
+    let builder = SessionStateBuilder::new()
         .with_config(parser_config().with_extension(arguments))
         .with_expr_planners(planners)
-        .with_default_features()
-        .with_analyzer_rule(Arc::new(as_text::Rule::new(time)))
+        .with_default_features();
+    let state = analyzer_rules(builder, time)
         .with_optimizer_rules(optimizer_rules(&time.time_zone))
         .with_physical_optimizer_rules(guard::physical_optimizer_rules())
         .with_statistics_registry(exact_statistics::registry())
@@ -918,7 +974,7 @@ fn context(
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     register_relations(&ctx)?;
     register_aggregates(&mut ctx)?;
-    register_checked(&mut ctx)?;
+    register_checked(&mut ctx, time)?;
     for f in now::functions(&time.time_zone)
         .into_iter()
         .chain(iff::functions())
@@ -982,9 +1038,11 @@ fn context(
 fn own_scalars() -> impl Iterator<Item = ScalarUDF> {
     text_match::functions()
         .chain(to_boolean::functions())
+        .chain(to_number::functions())
+        .chain([number_text::function()])
         .chain([uuid_string::function()])
         .chain(bitwise::functions())
-        .chain([width_bucket::function()])
+        .chain([width_bucket::function(), unpivot::function()])
 }
 
 /// Makes a table known to `ctx` under its three-part name.
@@ -1045,6 +1103,9 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     SessionContext::register_udaf(ctx, sum::function(sum::Use::Total));
     SessionContext::register_udaf(ctx, median::function());
     SessionContext::register_udaf(ctx, percentile::function());
+    for function in summaries::functions() {
+        SessionContext::register_udaf(ctx, function);
+    }
     for function in variance::functions()
         .into_iter()
         .chain(variance::deviations())
@@ -1061,8 +1122,9 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
 }
 
 /// Functions in place of the engine's that share their names and not their rules.
-fn register_checked(ctx: &mut SessionContext) -> SfResult<()> {
-    let planners: [Arc<dyn ExprPlanner>; 5] = [
+fn register_checked(ctx: &mut SessionContext, time: &StatementTime) -> SfResult<()> {
+    let planners: [Arc<dyn ExprPlanner>; 6] = [
+        Arc::new(calendar::Planner::new(time)),
         Arc::new(names::Planner),
         Arc::new(domains::Planner),
         Arc::new(random::Planner),
@@ -1074,6 +1136,7 @@ fn register_checked(ctx: &mut SessionContext) -> SfResult<()> {
             .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     }
     for f in domains::functions()
+        .chain(calendar::functions())
         .chain(regexp::functions())
         .chain(zero_funcs::functions())
         .chain([
@@ -4292,6 +4355,150 @@ mod tests {
         let sql = format!("select avg(distinct cast(x as decimal(38,37))) {from}");
         let err = engine.query(&sql, vec![], T0).unwrap_err();
         assert_eq!(err.code, "001814", "{err:?}");
+    }
+
+    /// A string beside a number in a set operation is converted to a number
+    /// (recorded 2026-12-26, #231).
+    #[test]
+    fn a_set_operation_converts_a_string_to_a_number() {
+        const T: &str = "select cast('3.123456789' as varchar) v";
+        const I: &str = "select cast(1 as int) v";
+        const N: &str = "select cast(2.5 as decimal(10,2)) v";
+        const F: &str = "select cast(1.5 as double) v";
+        let engine = Engine::new(PartitionStore::in_memory());
+        let n = |unscaled, scale| Value::Number { unscaled, scale };
+        let run = |sql: &str| {
+            let res = engine
+                .query(sql, vec![], T0)
+                .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+            let mut rows: Vec<Value> = res.rows.into_iter().map(|mut r| r.remove(0)).collect();
+            rows.sort_by_key(|v| format!("{v:?}"));
+            (res.columns[0].ty.to_string(), rows)
+        };
+        for (sql, ty) in [
+            (format!("{I} union all {T}"), "NUMBER(38,5)"),
+            (format!("{T} union {I}"), "NUMBER(38,5)"),
+            (format!("{N} union all {T}"), "NUMBER(18,5)"),
+            (format!("{F} union all {T}"), "FLOAT"),
+            (format!("{T} union all {I} union all {F}"), "FLOAT"),
+            (
+                format!("{T} union all {I} union all select cast(1 as decimal(19,9))"),
+                "NUMBER(38,9)",
+            ),
+            (format!("{I} union all select '2.50'"), "NUMBER(38,1)"),
+            ("select 1 v union all select '1e3'".into(), "NUMBER(4,0)"),
+            (
+                "select 1 v union all select ' -0.50 '".into(),
+                "NUMBER(18,5)",
+            ),
+            (
+                "select '0.1234567' v union all select 12".into(),
+                "NUMBER(9,7)",
+            ),
+            (
+                "select 1 v union all select cast(null as varchar) union all select '2.25'".into(),
+                "NUMBER(3,2)",
+            ),
+        ] {
+            assert_eq!(run(&sql).0, ty, "{sql}");
+        }
+        assert_eq!(
+            run(&format!("{I} union all {T}")).1,
+            [n(100_000, 5), n(312_346, 5)]
+        );
+        assert_eq!(
+            run(&format!(
+                "{T} intersect select cast(3.123456789 as decimal(19,9))"
+            ))
+            .1,
+            [n(3_123_456_789, 9)]
+        );
+        assert_eq!(run(&format!("{T} except {N}")).1, [n(312_346, 5)]);
+        for sql in [
+            "select 1 v union all select 'a'",
+            "select 1 v union all select ''",
+            "select 1 v union all select cast('a' as varchar)",
+        ] {
+            let err = engine.query(sql, vec![], T0).unwrap_err();
+            assert_eq!(err.code, "100038", "{sql}: {err:?}");
+        }
+        // What is written around the column gets the number as text.
+        let text = |v: &str| Value::Text(v.into());
+        let around = format!("from ({I} union all {T})");
+        assert_eq!(
+            run(&format!("select upper(v) {around}")).1,
+            [text("1.00000"), text("3.12346")]
+        );
+        assert_eq!(
+            run(&format!("select v || 'x' {around} where v = 1")).1,
+            [text("1.00000x")]
+        );
+        assert_eq!(
+            run(&format!("select upper(max(v)) {around}")).1,
+            [text("3.12346")]
+        );
+        assert_eq!(run(&format!("select sum(v) {around}")).1, [n(412_346, 5)]);
+    }
+
+    /// A `FLOAT` place of `ROUND` and `TRUNC`, and a fraction over a `FLOAT`,
+    /// is a real exponent (recorded 2026-12-19 and 2026-12-26, #251).
+    #[test]
+    fn round_and_trunc_take_a_float_place_as_an_exponent() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        for (expr, want) in [
+            ("round(1.234, cast(1.6 as double))", 1.230_824_351_439_694),
+            ("trunc(1.234, cast(1.5 as double))", 1.233_288_287_465_667_9),
+            ("round(-1.234, cast(1.6 as double))", -1.230_824_351_439_694),
+            ("round(1234.5, cast(-1.5 as double))", 1_233.288_287_465_668),
+            (
+                "round(123.456, cast(-0.5 as double))",
+                123.328_828_746_566_78,
+            ),
+            ("round(5, cast(0.5 as double))", 5.059_644_256_269_407),
+            ("round('1.234', cast(1.6 as double))", 1.230_824_351_439_694),
+            ("round(cast(1.234 as double), 1.6)", 1.230_824_351_439_694),
+            ("round(cast(1.005 as double), cast(2 as double))", 1.0),
+            ("trunc(cast(0.29 as double), cast(2 as double))", 0.28),
+            ("round(1234567.5, cast(-2 as double))", 1_234_600.0),
+        ] {
+            let res = engine
+                .query(&format!("select {expr}"), vec![], T0)
+                .unwrap_or_else(|e| panic!("{expr}: {e:?}"));
+            assert_eq!(res.rows[0][0], Value::Float(want), "{expr}");
+        }
+        for places in ["3e10", "-3e10", "400", "-400"] {
+            let sql = format!("select round(1.234, cast({places} as double))");
+            let res = engine.query(&sql, vec![], T0).unwrap();
+            let Value::Float(got) = res.rows[0][0] else {
+                panic!("{sql}: {:?}", res.rows);
+            };
+            assert!(got.is_nan(), "{sql}: {got}");
+        }
+        // The place is computed once for a row.
+        let res = engine
+            .query(
+                "select count(*) from (select round(1.234, cast(uniform(2, 3, random()) \
+                 as double)) r from table(generator(rowcount => 100))) where r not in (1.23, 1.234)",
+                vec![],
+                T0,
+            );
+        if let Ok(res) = res {
+            assert_eq!(
+                res.rows[0][0],
+                Value::Number {
+                    unscaled: 0,
+                    scale: 0
+                }
+            );
+        }
+        for value in ["true", "cast('2026-01-01' as timestamp)"] {
+            let sql = format!("select round({value}, cast(1.5 as double))");
+            assert!(engine.query(&sql, vec![], T0).is_err(), "{sql}");
+        }
+        let res = engine
+            .query("select round(1.234, cast(null as double))", vec![], T0)
+            .unwrap();
+        assert_eq!(res.rows[0][0], Value::Null);
     }
 
     /// `MEDIAN` reads every value, or fails as Snowflake does (recorded

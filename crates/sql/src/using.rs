@@ -30,7 +30,7 @@ use sqlparser::ast::{
     ObjectName, OrderBy, Query, RenameSelectItem, Select, SelectItem,
     SelectItemQualifiedWildcardKind, SetExpr, SetOperator, Statement, TableAlias,
     TableAliasColumnDef, TableFactor, TableWithJoins, Value, Visit, VisitMut, Visitor, VisitorMut,
-    WildcardAdditionalOptions,
+    WildcardAdditionalOptions, visit_expressions,
 };
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;
@@ -119,6 +119,22 @@ fn is_changed(item: &SelectItem) -> bool {
     options(item).is_some_and(|o| o.opt_ilike.is_some() || o.opt_replace.is_some())
 }
 
+/// Whether `select` has an `OBJECT_CONSTRUCT(*)` that the engine can't make by
+/// itself: one with options, or one beside a `GROUP BY`.
+fn has_object_to_write(select: &Select) -> bool {
+    let grouped = !matches!(&select.group_by, GroupByExpr::Expressions(by, _) if by.is_empty());
+    visit_expressions(select, |expr| match expr {
+        Expr::Function(function) => match crate::star::of_all(function) {
+            Some(options) if grouped || options != WildcardAdditionalOptions::default() => {
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        },
+        _ => ControlFlow::Continue(()),
+    })
+    .is_break()
+}
+
 /// Stops at the first query that has to be rewritten.
 struct FindWork;
 
@@ -128,13 +144,19 @@ impl Visitor for FindWork {
     fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
         let excludes = |item: &SelectItem| options(item).is_some_and(|o| o.opt_exclude.is_some());
         let mut items = select.projection.iter();
-        if items.any(|item| is_changed(item) || excludes(item)) {
+        if items.any(|item| is_changed(item) || excludes(item)) || has_object_to_write(select) {
             return ControlFlow::Break(());
         }
         FindMerge.pre_visit_select(select)
     }
 
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        if matches!(
+            factor,
+            TableFactor::Pivot { .. } | TableFactor::Unpivot { .. }
+        ) {
+            return ControlFlow::Break(());
+        }
         FindMerge.pre_visit_table_factor(factor)
     }
 }
@@ -768,7 +790,8 @@ impl<'a> Rewriter<'a> {
             .iter()
             .any(|item| item_alias(item).is_none());
         let changed = select.projection.iter().any(is_changed);
-        let written_out = merged || changed || (wildcard && read_by != ReadBy::Nobody);
+        let objects = has_object_to_write(select);
+        let written_out = merged || changed || objects || (wildcard && read_by != ReadBy::Nobody);
         let around = std::mem::replace(&mut self.named, written_out);
         let around_changed = std::mem::replace(&mut self.changed, changed);
         let around_equal = std::mem::take(&mut self.equal);
@@ -793,6 +816,9 @@ impl<'a> Rewriter<'a> {
 
         // With the FROM set aside, this reaches the select list and every clause.
         self.visit(select)?;
+        if merged || objects {
+            self.write_objects(select)?;
+        }
         let mut one_key = self.one_key(&equal);
         one_key.put(select)?;
         select.from = from;
@@ -951,6 +977,76 @@ impl<'a> Rewriter<'a> {
                     .zip(written.iter().rev())
                     .all(|(id, part)| id.value == *part)
         })
+    }
+
+    /// Writes out each `OBJECT_CONSTRUCT(*)` of `select`, but not of its
+    /// subqueries, as the names and values of the columns that `*` shows: a key
+    /// that a join merged once. Where not all of them are known, it stays.
+    fn write_objects(&self, select: &mut Select) -> SfResult<()> {
+        struct Objects<'r, 'a> {
+            rewriter: &'r Rewriter<'a>,
+            queries: usize,
+        }
+        impl VisitorMut for Objects<'_, '_> {
+            type Break = SfError;
+
+            fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<SfError> {
+                self.queries += 1;
+                ControlFlow::Continue(())
+            }
+
+            fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<SfError> {
+                self.queries -= 1;
+                ControlFlow::Continue(())
+            }
+
+            fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<SfError> {
+                let Expr::Function(function) = expr else {
+                    return ControlFlow::Continue(());
+                };
+                let Some(options) = crate::star::of_all(function).filter(|_| self.queries == 0)
+                else {
+                    return ControlFlow::Continue(());
+                };
+                let columns = match self.rewriter.all() {
+                    Some(list) => match apply(Some(list), &options) {
+                        Ok(columns) => columns,
+                        Err(e) => return ControlFlow::Break(e),
+                    },
+                    None => return ControlFlow::Continue(()),
+                };
+                let mut args = Vec::with_capacity(2 * columns.len());
+                for column in columns {
+                    let Item::Column {
+                        name,
+                        expr: Some(value),
+                        ..
+                    } = column
+                    else {
+                        return ControlFlow::Continue(());
+                    };
+                    if crate::star::is_own_column(&name) {
+                        continue;
+                    }
+                    let name = Expr::value(Value::SingleQuotedString(name));
+                    for arg in [name, *value] {
+                        args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(arg)));
+                    }
+                }
+                if let FunctionArguments::List(list) = &mut function.args {
+                    list.args = args;
+                }
+                ControlFlow::Continue(())
+            }
+        }
+        let mut objects = Objects {
+            rewriter: self,
+            queries: 0,
+        };
+        match VisitMut::visit(select, &mut objects) {
+            ControlFlow::Break(e) => Err(e),
+            ControlFlow::Continue(()) => Ok(()),
+        }
     }
 
     /// The columns of `*` in the innermost scope.
@@ -1294,6 +1390,7 @@ impl<'a> Rewriter<'a> {
                     columns: None,
                 }
             }
+            TableFactor::Pivot { .. } | TableFactor::Unpivot { .. } => self.pivot(factor, prior)?,
             other => {
                 self.within(prior, |this| this.visit_as(other, ReadBy::Clause))?;
                 self.put_one_key(other)?;
@@ -1304,8 +1401,6 @@ impl<'a> Rewriter<'a> {
                         (alias.as_ref(), alias_columns(alias.as_ref()))
                     }
                     TableFactor::UNNEST { alias, .. }
-                    | TableFactor::Pivot { alias, .. }
-                    | TableFactor::Unpivot { alias, .. }
                     | TableFactor::MatchRecognize { alias, .. } => (alias.as_ref(), None),
                     _ => (None, None),
                 };
@@ -1337,6 +1432,51 @@ impl<'a> Rewriter<'a> {
         };
         self.sources.push(source);
         Ok(entries)
+    }
+
+    /// A `PIVOT` or `UNPIVOT` becomes a subquery over the columns of its source
+    /// (`pivot.rs`, `unpivot.rs`).
+    fn pivot(&mut self, factor: &mut TableFactor, prior: &mut Vec<Vec<Entry>>) -> SfResult<Source> {
+        let unpivot = matches!(factor, TableFactor::Unpivot { .. });
+        let (TableFactor::Pivot { table, .. } | TableFactor::Unpivot { table, .. }) = factor else {
+            return Err(SfError::internal("no PIVOT"));
+        };
+        // Its columns are needed, so a `*` in it is written out.
+        let (named, first) = (self.named, self.sources.len());
+        self.named = true;
+        let read_by = self.names;
+        self.names = ReadBy::Alias;
+        let entries = self.factor(table, false, false, prior);
+        (self.named, self.names) = (named, read_by);
+        self.sources.truncate(first);
+        let mut columns = Vec::new();
+        for entry in entries? {
+            match entry {
+                Entry::Column { parts, .. } if parts.len() == 1 => {
+                    columns.extend(parts.into_iter().map(|part| part.column));
+                }
+                _ => {
+                    return Err(SfError::not_supported(
+                        "PIVOT over a source whose columns aren't known",
+                    ));
+                }
+            }
+        }
+        let columns = if unpivot {
+            crate::unpivot::rewrite(factor, &columns)?
+        } else {
+            crate::pivot::rewrite(factor, &columns)?
+        };
+        let TableFactor::Derived { alias, .. } = factor else {
+            return Err(SfError::internal("a PIVOT that is no subquery"));
+        };
+        self.name_columns(alias, None);
+        Ok(Source {
+            qualifier: alias_name(alias.as_ref()),
+            full: false,
+            aliased: false,
+            columns: Some(Rc::new(columns)),
+        })
     }
 
     /// A table or a CTE.

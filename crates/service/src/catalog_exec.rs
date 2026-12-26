@@ -29,6 +29,8 @@ use crate::gate::{Lane, Turn};
 use crate::info_schema::{missing, no_privileges};
 use crate::{Column, SessionContext};
 
+mod view_rules;
+
 /// Every database gets this schema when it is created.
 const PUBLIC: &str = "PUBLIC";
 
@@ -106,6 +108,8 @@ pub(crate) struct CatalogExec<'a> {
     /// Bind variables sent with the statement, by position.
     pub binds: &'a std::collections::BTreeMap<usize, crate::Bind>,
     pub context: &'a mut SessionContext,
+    /// What the context functions read beside it.
+    pub facts: crate::context::Facts<'a>,
     /// Session-level parameter values (sent at login or set by `ALTER
     /// SESSION`), by upper-case name.
     pub session_parameters: &'a std::collections::BTreeMap<String, String>,
@@ -479,6 +483,7 @@ impl CatalogExec<'_> {
                 self.describe_insert(&table, &columns)?
             }
             Compiled::Merge(merge) => self.describe_merge(&merge)?,
+            Compiled::MultiInsert(insert) => self.describe_multi_insert(&insert)?,
             read @ (Compiled::ShowDatabases(_)
             | Compiled::ShowSchemas { .. }
             | Compiled::ShowTables { .. }
@@ -543,6 +548,8 @@ impl CatalogExec<'_> {
                 if_exists,
             } => self.drop(kind, &name, if_exists),
             Compiled::UndropTable(name) => self.undrop_table(&name),
+            Compiled::UndropSchema(name) => self.undrop_schema(&name),
+            Compiled::UndropDatabase(name) => self.undrop_database(name.last()),
             Compiled::AlterTable {
                 name,
                 if_exists,
@@ -581,7 +588,14 @@ impl CatalogExec<'_> {
                 &Rows::Replace,
             ),
             Compiled::Merge(merge) => self.run_merge(&merge),
+            Compiled::MultiInsert(insert) => self.run_multi_insert(&insert),
             Compiled::Truncate { table, if_exists } => self.run_truncate(&table, if_exists),
+            Compiled::CommentContainer {
+                name,
+                schema,
+                if_exists,
+                comment,
+            } => self.comment_container(&name, schema, if_exists, &comment),
             generic @ (Compiled::CreateObject { .. }
             | Compiled::AlterObject { .. }
             | Compiled::DropObject { .. }
@@ -660,6 +674,7 @@ impl CatalogExec<'_> {
         // not get another name before this table is stored, and an ALTER that has
         // read the table must not write it back over its replacement.
         let _alone = sequence::hold();
+        self.check_no_view(kind, [&database, &schema, &name])?;
         let kept = mode == CreateMode::IfNotExists
             && self.has_table_of(kind, (&database, &schema, &name))?;
         let mut table = Table {
@@ -732,10 +747,13 @@ impl CatalogExec<'_> {
         if self.is_information_schema(&database, &schema)? {
             return Err(no_privileges("schema", &schema));
         }
+        // Before the lock, as planning a view's query takes its turn.
+        let viewed = self.view_as_source(source)?;
         // As in `create_table`; the source must not change meanwhile either.
         let _alone = sequence::hold();
         self.require_database(&database)?;
         self.require_stored_schema(&database, &schema)?;
+        self.check_no_view(kind, [&database, &schema, &name])?;
         // `IF NOT EXISTS` wants a source all the same, a plain CREATE doesn't.
         if mode == CreateMode::Fail && self.has_table_of(kind, (&database, &schema, &name))? {
             return Err(already_exists(&name));
@@ -743,13 +761,17 @@ impl CatalogExec<'_> {
         if let Some(view) = self.own_view(source, "CREATE TABLE")? {
             return Err(no_privileges("view", view.name));
         }
-        let (d, s, t) = self.resolve_table(source, "CREATE TABLE")?;
-        let mut like = self
-            .store
-            .table(&d, &s, &t)?
-            .ok_or_else(|| missing(source))?;
-        constraint::drop_dead(self.store, &mut like)?;
-        let mut columns = like.columns;
+        let (mut columns, constraints, settings) = if let Some(columns) = viewed {
+            (columns, Vec::new(), TableSettings::default())
+        } else {
+            let (d, s, t) = self.resolve_table(source, "CREATE TABLE")?;
+            let mut like = self
+                .store
+                .table(&d, &s, &t)?
+                .ok_or_else(|| missing(source))?;
+            constraint::drop_dead(self.store, &mut like)?;
+            (like.columns, like.constraints, like.settings)
+        };
         for column in &mut columns {
             // The new table numbers its own columns.
             column.id = 0;
@@ -757,8 +779,7 @@ impl CatalogExec<'_> {
                 identity.next = identity.start;
             }
         }
-        let constraints = like
-            .constraints
+        let constraints = constraints
             .into_iter()
             .map(|c| {
                 let name = if c.name.starts_with(constraint::SYSTEM_NAME) {
@@ -784,8 +805,8 @@ impl CatalogExec<'_> {
             // The key, with its clustering resumed; not the retention
             // (recorded 2026-12-26).
             settings: TableSettings {
-                cluster_by: like.settings.cluster_by,
-                cluster_columns: like.settings.cluster_columns,
+                cluster_by: settings.cluster_by,
+                cluster_columns: settings.cluster_columns,
                 ..TableSettings::default()
             },
         };
@@ -818,6 +839,8 @@ impl CatalogExec<'_> {
         let _writes = crate::txn::Writes::hold()?;
         self.require_database(&database)?;
         self.require_stored_schema(&database, &schema)?;
+        // Before the source is looked for (recorded).
+        self.check_no_view(kind, [&database, &schema, &name])?;
         if mode == CreateMode::Fail && self.has_table_of(kind, (&database, &schema, &name))? {
             return Err(already_exists(&name));
         }
@@ -955,6 +978,30 @@ impl CatalogExec<'_> {
                     } if ty.name == "VIEW" => Some((*ty, name.clone(), signature.clone())),
                     _ => None,
                 };
+                if view.is_some() {
+                    self.check_view(&create)?;
+                }
+                if let Compiled::CreateObject {
+                    ty,
+                    name,
+                    signature,
+                    mode,
+                    properties,
+                    ..
+                } = &create
+                    && ty.name == "FUNCTION"
+                {
+                    let new = CatalogObject {
+                        key: self.object_key(ty, name, signature.clone(), "CREATE")?,
+                        subtype: None,
+                        created_on: self.now,
+                        owner: self.context.role.clone(),
+                        comment: None,
+                        properties: properties.clone(),
+                        definition: None,
+                    };
+                    self.check_function(&new, *mode)?;
+                }
                 // An ALTER that has read the object must not write it back over
                 // its replacement.
                 let alone = sequence::hold();
@@ -1058,6 +1105,12 @@ impl CatalogExec<'_> {
             && self.is_information_schema(database, schema)?
         {
             return Err(no_privileges("schema", schema));
+        }
+        if key.kind == "VIEW"
+            && let (Some(database), Some(schema)) = (&key.database, &key.schema)
+            && self.has_table_of(TableKind::Permanent, (database, schema, &key.name))?
+        {
+            return Err(view_rules::exists_as(&key.name, "TABLE"));
         }
         let mut properties = properties;
         if key.kind == "VIEW" {
@@ -1218,6 +1271,13 @@ impl CatalogExec<'_> {
         let shown = key.name.clone();
         let _alone = sequence::hold();
         let dropped = self.store.drop_object(&key, self.now)?;
+        if !dropped
+            && key.kind == "VIEW"
+            && let (Some(d), Some(s)) = (&key.database, &key.schema)
+            && self.store.table(d, s, &key.name)?.is_some()
+        {
+            return Err(found_type("TABLE", "VIEW"));
+        }
         if dropped {
             self.reassign_from_role(&key, &self.context.role)?;
         }
@@ -1318,6 +1378,7 @@ impl CatalogExec<'_> {
                 if object.key == key {
                     return Err(already_exists(&key.qualified()));
                 }
+                typed::rename_view_text(&mut object.properties, &object.key.name);
             }
             ObjectAlter::Set(props) if key.kind == sequence::KIND => {
                 sequence::alter(&mut object, props)?;
@@ -1585,6 +1646,40 @@ impl CatalogExec<'_> {
         Ok(Self::created(created, "Database", name))
     }
 
+    /// `COMMENT ON DATABASE | SCHEMA`. `IF EXISTS` is about the named object:
+    /// the database of a schema must exist (recorded 2026-12-26).
+    fn comment_container(
+        &self,
+        name: &ObjName,
+        schema: bool,
+        if_exists: bool,
+        comment: &str,
+    ) -> SfResult<Output> {
+        let (kind, full, database, schema) = if schema {
+            let (database, schema) = self.resolve_schema(name, "COMMENT")?;
+            self.require_database(&database)?;
+            if self.is_information_schema(&database, &schema)? {
+                return Err(no_privileges("schema", &schema));
+            }
+            let full = format!("{database}.{schema}");
+            ("Schema", full, database, Some(schema))
+        } else {
+            let database = name.last().to_string();
+            ("Database", database.clone(), database, None)
+        };
+        // As for other DDL: none of it writes back what it read before this.
+        let _alone = sequence::hold();
+        if self
+            .store
+            .set_comment(&database, schema.as_deref(), comment)?
+            || if_exists
+        {
+            Ok(Output::status(SUCCESS))
+        } else {
+            Err(does_not_exist(kind, &full))
+        }
+    }
+
     fn create_schema(&mut self, name: &ObjName, mode: CreateMode) -> SfResult<Output> {
         // A replacement drops what is in the old one: as in `drop`.
         let _alone = sequence::hold();
@@ -1666,6 +1761,30 @@ impl CatalogExec<'_> {
         )))
     }
 
+    /// `UNDROP SCHEMA`: the schema of this name that was dropped or replaced
+    /// last, with everything it had (recorded 2026-12-26). It does not become
+    /// the current one.
+    fn undrop_schema(&mut self, name: &ObjName) -> SfResult<Output> {
+        let (database, schema) = self.resolve_schema(name, "UNDROP SCHEMA")?;
+        let _alone = sequence::hold();
+        let _writes = crate::txn::Writes::hold()?;
+        self.require_database(&database)?;
+        self.store.undrop_schema(&database, &schema)?;
+        Ok(Output::status(format!(
+            "Schema {schema} successfully restored."
+        )))
+    }
+
+    /// `UNDROP DATABASE`, as `UNDROP SCHEMA`.
+    fn undrop_database(&mut self, name: &str) -> SfResult<Output> {
+        let _alone = sequence::hold();
+        let _writes = crate::txn::Writes::hold()?;
+        self.store.undrop_database(name)?;
+        Ok(Output::status(format!(
+            "Database {name} successfully restored."
+        )))
+    }
+
     /// Takes the foreign keys out of the restored table `name`, and makes its
     /// keys anew: the foreign keys that referred to it mean the keys of before,
     /// wherever their tables are, also behind a temporary one.
@@ -1715,6 +1834,7 @@ impl CatalogExec<'_> {
         let filled = partitions.iter().any(|p| p.row_count > 0);
         // A value of its own for each row can't be given to rows
         // already there (recorded 2026-12-25).
+        self.no_functions(column)?;
         self.bind_default(column)?;
         let numbered = column.identity.is_some()
             || column
@@ -1847,6 +1967,7 @@ impl CatalogExec<'_> {
                         let name = format!("{new_db}.{new_schema}.{new_name}");
                         return Err(already_exists(&name));
                     }
+                    self.check_rename_onto_view(table.kind, [&new_db, &new_schema, &new_name])?;
                     table.database = new_db;
                     table.schema = new_schema;
                     table.name = new_name;

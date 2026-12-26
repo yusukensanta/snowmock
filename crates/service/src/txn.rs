@@ -137,6 +137,25 @@ fn table_key((database, schema, name): (&str, &str, &str), created_on: Timestamp
 pub(crate) struct Transaction {
     /// `None` when no transaction is open.
     changes: Mutex<Option<BTreeMap<TableKey, Change>>>,
+    ids: Mutex<Ids>,
+}
+
+/// The ids of the open transaction and of the last one that ended. An id is
+/// the time it began, in nanoseconds with a precision of milliseconds, and
+/// larger than the one before it.
+#[derive(Debug, Default)]
+struct Ids {
+    open: Option<i64>,
+    last: Option<i64>,
+}
+
+impl Ids {
+    fn next(&self, now: Timestamp) -> i64 {
+        let millisecond = 1_000_000;
+        let now = now.as_micros() / 1_000 * millisecond;
+        let after = self.last.map_or(now, |last| last + millisecond);
+        now.max(after)
+    }
 }
 
 /// Held while a table, its partition list or its load history is changed, by
@@ -184,17 +203,47 @@ impl Transaction {
     }
 
     /// Opens a transaction. In an open one this changes nothing.
-    pub(crate) fn begin(&self) -> SfResult<()> {
+    pub(crate) fn begin(&self, now: Timestamp) -> SfResult<()> {
         self.changes
             .lock()
             .map_err(|_| poisoned())?
             .get_or_insert_with(BTreeMap::new);
+        let mut ids = self.ids.lock().map_err(|_| poisoned())?;
+        if ids.open.is_none() {
+            ids.open = Some(ids.next(now));
+        }
         Ok(())
+    }
+
+    /// The id of the open transaction.
+    pub(crate) fn current(&self) -> Option<i64> {
+        self.ids.lock().ok().and_then(|ids| ids.open)
+    }
+
+    /// The id of the last transaction that was committed or rolled back.
+    pub(crate) fn last(&self) -> Option<i64> {
+        self.ids.lock().ok().and_then(|ids| ids.last)
+    }
+
+    /// A statement that was a transaction of its own.
+    pub(crate) fn passed(&self, now: Timestamp) {
+        if let Ok(mut ids) = self.ids.lock() {
+            ids.last = Some(ids.next(now));
+        }
+    }
+
+    fn end(&self) {
+        if let Ok(mut ids) = self.ids.lock()
+            && let Some(open) = ids.open.take()
+        {
+            ids.last = Some(open);
+        }
     }
 
     /// Ends the transaction and keeps its changes.
     pub(crate) fn commit(&self) -> SfResult<()> {
         *self.changes.lock().map_err(|_| poisoned())? = None;
+        self.end();
         Ok(())
     }
 
@@ -204,6 +253,7 @@ impl Transaction {
         let Some(changes) = self.changes.lock().map_err(|_| poisoned())?.take() else {
             return Ok(());
         };
+        self.end();
         // No table changes while its list is worked out and put back.
         let _writes = Writes::hold()?;
         let mut kept = Vec::new();
@@ -386,6 +436,14 @@ impl MetadataStore for Recording<'_> {
         let _writes = Writes::hold()?;
         self.inner.drop_database(name)
     }
+    fn undrop_database(&self, name: &str) -> SfResult<()> {
+        let _writes = Writes::hold()?;
+        self.inner.undrop_database(name)
+    }
+    fn undrop_schema(&self, database: &str, name: &str) -> SfResult<()> {
+        let _writes = Writes::hold()?;
+        self.inner.undrop_schema(database, name)
+    }
     fn database(&self, name: &str) -> SfResult<Option<Database>> {
         self.inner.database(name)
     }
@@ -396,6 +454,10 @@ impl MetadataStore for Recording<'_> {
         let _writes = Writes::hold()?;
         self.inner.create_schema(schema, mode)
     }
+    fn set_comment(&self, database: &str, schema: Option<&str>, comment: &str) -> SfResult<bool> {
+        self.inner.set_comment(database, schema, comment)
+    }
+
     fn drop_schema(&self, database: &str, name: &str) -> SfResult<bool> {
         let _writes = Writes::hold()?;
         self.inner.drop_schema(database, name)

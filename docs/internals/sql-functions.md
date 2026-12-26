@@ -1,0 +1,77 @@
+# Functions written in SQL (fidelity L2)
+
+Calls of scalar functions that `CREATE FUNCTION … AS '<expression or query>'` made. The statements behind every rule here were recorded on Snowflake on 2026-12-26 (#659); most of them run again in `crates/service/tests/recorded_functions.rs`.
+
+## How Snowflake does it
+
+**A call is replaced by the body, almost as text.** Snowflake compiles the statement with the body in place of the call. What looks like a call with typed arguments and a typed result is closer to a macro:
+
+- **The result has the type that the body has at that place**, not the declared one, and isn't rounded or cut to it. For `f(a INT) RETURNS INT AS 'a / 2'`, `f(3)` is `1.500000`, a `NUMBER(7,6)`.
+- **An argument of the parameter's own type stays as it is**, also if its precision or length is larger: `f(1.6)` for `f(a INT) … AS 'a + 1'` is `2.6`, and a `VARCHAR(3)` parameter takes and keeps `'abcdef'`. Only a `NUMBER` with fewer digits after the point than the parameter gets that scale (`1` is `1.0` for a `NUMBER(4,1)`). A time or timestamp gets the parameter's scale.
+- **An argument of another type is cast**, if an implicit conversion exists: `'2.7'` becomes `3` for an `INT`, `1.6::FLOAT` becomes `2`. Fewer exist than for casts: no `BOOLEAN` or `DATE` for a number, no `VARCHAR` for a `BINARY` or a `VARIANT` (`001044`). A `TIME` for a timestamp is `001010`.
+- **`STRICT` (`RETURNS NULL ON NULL INPUT`) and `NOT NULL` change nothing** for a body in SQL: `f(NULL, 1)` runs the body.
+- **An aggregate or window function in the body belongs to the query around the call.** `f() … AS 'count(*)'` counts the rows of that query.
+- An argument that has another value each time (`UUID_STRING()`, `RANDOM()`) has one value per row in the whole body, however often the body reads it. Inside a query of the body it has a new one for each of that query's rows.
+
+**Names.**
+
+- A parameter wins over a column of the same name wherever the name stands alone, also in `GROUP BY`. `t.a` is the column, and so is the name in a join's `USING (a)`.
+- The body finds a parameter by its name in upper case, also when it was declared as `"a"`. A named argument is matched by the name as declared.
+- Tables and functions in the body are looked for in the function's own schema. They are looked up at each call: a replaced function or table counts from then on.
+- In the body `CURRENT_DATABASE()` and `CURRENT_SCHEMA()` are the function's, and `CURRENT_SCHEMAS()` is the caller's (recorded 2026-12-26). For a call in a view that is the view's search path on Snowflake, and the session's here.
+- One of Snowflake's own functions wins over an unqualified name: `abs(-1)` is always Snowflake's, `my_schema.abs(-1)` can be another.
+- A parameter can't be the name of a date part, as in `DATEADD(p, 1, d)` (`002150`).
+- `$name` in the body is the session variable at the time of the call. A bind variable is `002210`.
+
+**Constants.** `GROUP BY f(1)` with a body that is the constant alone groups by a constant. In the body, a constant argument as a key of an `ORDER BY` or `GROUP BY` is the place of an item, and an error where there is none (`002024`, `000979`).
+
+**Overloads.** Functions of one name differ by the types of their parameters, without lengths and scales. For one argument the parameter types have a fixed order for each argument type, recorded with every pair of types, for example for a `VARCHAR`: `VARCHAR`, `BOOLEAN`, `DATE`, `FLOAT`, `TIMESTAMP_LTZ`, `_NTZ`, `_TZ`, `NUMBER`, `TIME`. The whole table is `taken_for` in `function_calls.rs`. An overload that some call would fit as well as another can't be created (`000949`): two functions clash when, for some number of arguments that both take, the types are the same.
+
+**When the function is created** the body is compiled with the declared types. It fails for a syntax error (`090203`), an unknown name (`000904`), table (`002003`) or function (`002139`), a call of itself, also through others (`090206`), and when its type isn't of the declared family (`090207`): `NUMBER(5,2)` takes any `NUMBER` and no `FLOAT`; for times and timestamps the scale counts too. So does a parameter without a default after one with (`000946`), a default with a query (`000947`) and a name that two parameters have (`090200`).
+
+**A column's `DEFAULT`** gets the body when the table is created: `DEFAULT f(1)` is stored as `1 + 1`, and replacing the function changes nothing. `ALTER TABLE … ADD COLUMN` takes no such default (`002263`).
+
+**Wrong calls**: `001044` for argument types that no overload takes and for too few arguments, `000939` for too many, `000944` for names that no overload has, `000942` for a name given twice, `000953` for an argument without a name after one with.
+
+References: [CREATE FUNCTION](https://docs.snowflake.com/en/sql-reference/sql/create-function), [Scalar SQL UDFs](https://docs.snowflake.com/en/developer-guide/udf/sql/udf-sql-scalar-functions), [Overloading](https://docs.snowflake.com/en/developer-guide/udf-stored-procedure-naming-conventions).
+
+## How snowmock does it
+
+1. **Create** (`generic.rs`, `catalog::routine`). The function is a [generic object](generic-objects.md). Beside what `SHOW` and `INFORMATION_SCHEMA` need, it keeps each parameter's name, full type and default (`snowmock.parameters`). `CatalogExec::check_function` then plans a call of it with NULLs of the declared types. It fails for the errors above only. Any other error can be snowmock's own, so the function is created and its call fails. So it is for a function that the registry lists as Snowflake's.
+2. **Mark** (`snowmock-sql`, `calls.rs`). When a query is normalised, each call of a function that Snowflake doesn't have, and each one with a schema in its name, is marked. Marks that no function of the catalog answers to become `002139` again before the engine sees them.
+3. **Replace** (`snowmock-service`, `function_calls.rs`), from the inside out, until no call is left:
+   - The overloads that fit the number and names of the arguments are found, and defaults filled in.
+   - The calls are taken part by part: those in CTEs and subqueries of a `FROM` first, then the SELECT list, then `HAVING`, `QUALIFY` and `ORDER BY`, which can name an item of the list. A column that a call computes has its real type by the time that another call reads it.
+   - The statement is planned with a stand-in for each call (`snowmock_probe`, `exec/probe.rs`), and the types of the arguments are read off the plan. Nothing runs.
+   - The overload is picked, the arguments get their casts, and the body takes the place of the call.
+   This happens after [views](views-and-ctas.md) were put in, which name functions in their own schema, and before the tables are loaded, so a body's tables are found like the statement's.
+4. **Keep names apart** (`Apart` in `calls.rs`). A body is an expression over its parameters, so without a query it has no other names. In a body with a query, every name gets a suffix, and each table is read through a subquery that renames its columns. So `f(a)` over a table with a column `a` can't be taken for the column `a` of a table in the body, nor can a name of the body be found in the statement around it.
+5. **Defaults of columns** are replaced in the text of the default (`expand_default`), when the table is created.
+
+## Differences
+
+- **Only SQL.** A call of a function in Python, Java, JavaScript or Scala is `SNOWMOCK-0001`. They can be created.
+- **No privileges.** Nothing is checked in snowmock ([grants](grants.md)), so a call needs no `USAGE`. What Snowflake answers without it isn't recorded.
+- **Several arguments and several overloads.** Where one overload takes one argument better and another overload another argument, Snowflake adds up costs that aren't known. Such a call is `SNOWMOCK-0001`; a cast of the arguments helps.
+- **An argument with a new value each time that the body reads twice** (`f(UUID_STRING())` with `a || a`) is `SNOWMOCK-0001`: the engine would compute two values.
+- **Scripts.** Snowflake takes a block of Snowflake Scripting as the body (`BEGIN RETURN a + 1; END`), and then casts arguments and result. Such a function can be created, and its call is `SNOWMOCK-0001` (#660).
+- **A query in a body** can't have a table function other than `FLATTEN` and `SPLIT_TO_TABLE`, `SAMPLE`, a `WINDOW` clause, a wildcard with options or as an argument, or a view of `INFORMATION_SCHEMA` (`SNOWMOCK-0001` when it is called). Sequences, staged files and lambdas aren't supported in any body, nor is a constant argument as the place of an item in an `ORDER BY`.
+- **A `SELECT DISTINCT` in a subquery of a body** is `SNOWMOCK-0001` when an argument is a column: the engine would give rows twice.
+- **A correlated query** that Snowflake refuses (`002031`) can work here, and one that the engine can't plan fails with `SNOWMOCK-0001`.
+- **A column's `DEFAULT`** takes functions with constants as arguments and an expression without calls of other functions as their body. The default is shown as the body is written, where Snowflake adds brackets (`1 + (10 * 2)`).
+- A function that a version up to v0.14.13 stored has no types of its parameters: its call is `SNOWMOCK-0001` until it is created again.
+- `090207` names a query with several columns `ROW` without their types. The place in an error's text is often not Snowflake's.
+- A call inside more than 50 others, a statement with more than 1000 calls, and one that the bodies make larger by more than 20,000 expressions are `SNOWMOCK-0001`. Snowflake's limits aren't recorded.
+- Table functions (`RETURNS TABLE`) can be created and not yet called.
+
+## Try it
+
+```sql
+create table prices (item varchar, net number(10,2));
+insert into prices values ('pen', 1.50), ('ink', 7);
+create function gross(net number(10,2), rate number(4,3) default 0.081) returns number(12,2)
+  as 'round(net * (1 + rate), 2)';
+select item, gross(net), gross(net, rate => 0.026) from prices;
+create function dearest() returns varchar as 'select max_by(item, net) from prices';
+select gross(1.5), dearest();
+```

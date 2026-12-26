@@ -34,7 +34,9 @@ pub struct DroppedVersion {
 pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     /// Creates a database. Errors with 002002 if it exists and `mode` is [`CreateMode::Fail`].
     fn create_database(&self, db: Database, mode: CreateMode) -> SfResult<Created>;
-    /// Drops a database and everything in it. Returns whether it existed.
+    /// Drops a database and everything in it. Returns whether it existed. It
+    /// is kept for [`Self::undrop_database`], and so is a database that
+    /// [`Self::create_database`] replaces.
     fn drop_database(&self, name: &str) -> SfResult<bool>;
     /// Looks up a database.
     fn database(&self, name: &str) -> SfResult<Option<Database>>;
@@ -43,12 +45,25 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
 
     /// Creates a schema. Errors with 002003 if the database does not exist.
     fn create_schema(&self, schema: Schema, mode: CreateMode) -> SfResult<Created>;
-    /// Drops a schema and its tables. Returns whether it existed.
+    /// Restores the database of this name that was dropped last, with
+    /// everything it had. Errors with 002002 if a database has the name and
+    /// 090025 if none was dropped.
+    fn undrop_database(&self, name: &str) -> SfResult<()>;
+    /// Restores a schema, as [`Self::undrop_database`] a database. Errors
+    /// with 002003 if the database does not exist.
+    fn undrop_schema(&self, database: &str, name: &str) -> SfResult<()>;
+    /// Drops a schema and its tables. Returns whether it existed. It is kept
+    /// for [`Self::undrop_schema`], and so is a schema that
+    /// [`Self::create_schema`] replaces.
     fn drop_schema(&self, database: &str, name: &str) -> SfResult<bool>;
     /// Looks up a schema.
     fn schema(&self, database: &str, name: &str) -> SfResult<Option<Schema>>;
     /// Schemas of one database, or of all databases, ordered by database then name.
     fn schemas(&self, database: Option<&str>) -> SfResult<Vec<Schema>>;
+
+    /// Gives a database, or its schema `schema`, a new comment. False when
+    /// there is none.
+    fn set_comment(&self, database: &str, schema: Option<&str>, comment: &str) -> SfResult<bool>;
 
     /// Creates a table. Errors with 002003 if the schema does not exist.
     fn create_table(&self, table: Table, mode: CreateMode) -> SfResult<Created>;

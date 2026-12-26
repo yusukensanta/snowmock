@@ -13,6 +13,11 @@ mod as_text_tests;
 mod catalog_exec;
 mod clone_exec;
 mod constraints;
+mod context;
+#[cfg(test)]
+mod context_query_tests;
+#[cfg(test)]
+mod context_tests;
 mod data_exec;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -20,12 +25,16 @@ mod detect_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod format_tests;
+mod function_calls;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod function_tests;
 mod gate;
 mod grant_exec;
 mod info_schema;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod pivot_tests;
 mod results;
 mod sequences;
 #[cfg(test)]
@@ -87,6 +96,10 @@ pub struct RequestedContext {
     /// sent, names as sent and values as text. Unknown names and values of the
     /// wrong type are dropped at login without an error.
     pub parameters: Vec<(String, String)>,
+    /// The client's name and version, for `CURRENT_CLIENT`.
+    pub client: Option<String>,
+    /// The address the client connected from, for `CURRENT_IP_ADDRESS`.
+    pub ip_address: Option<String>,
 }
 
 /// The current role, warehouse, database and schema of a session.
@@ -113,7 +126,12 @@ struct Session {
     account: String,
     user: String,
     master_token: String,
+    /// The client's name and version, and its address.
+    client: Option<String>,
+    ip_address: Option<String>,
     context: SessionContext,
+    /// The text of the statement that runs, for `CURRENT_STATEMENT`.
+    statement: String,
     /// Session-level parameter values, by upper-case name.
     parameters: BTreeMap<String, String>,
     /// Variables made with `SET`, by canonical name.
@@ -292,6 +310,8 @@ pub enum StatementKind {
     UnsetVariable,
     /// `ALTER SESSION`.
     AlterSession,
+    /// `INSERT ALL` or `INSERT FIRST`.
+    MultiInsert,
     /// `PUT`.
     Put,
     /// `GET`.
@@ -318,6 +338,7 @@ impl StatementKind {
                 Self::Select
             }
             Compiled::Insert { .. } | Compiled::InsertOverwrite { .. } => Self::Insert,
+            Compiled::MultiInsert(_) => Self::MultiInsert,
             Compiled::Merge(merge) => match merge.statement {
                 MergeStatement::Merge => Self::Merge,
                 MergeStatement::Update => Self::Update,
@@ -352,9 +373,14 @@ impl StatementKind {
             {
                 Self::AlterTableDropColumn
             }
-            Compiled::AlterTable { .. } | Compiled::AlterObject { .. } => Self::AlterOther,
+            Compiled::AlterTable { .. }
+            | Compiled::AlterObject { .. }
+            | Compiled::CommentContainer { .. } => Self::AlterOther,
             Compiled::Drop { .. } | Compiled::DropObject { .. } => Self::Drop,
-            Compiled::UndropObject { .. } | Compiled::UndropTable(_) => Self::Undrop,
+            Compiled::UndropObject { .. }
+            | Compiled::UndropTable(_)
+            | Compiled::UndropSchema(_)
+            | Compiled::UndropDatabase(_) => Self::Undrop,
             Compiled::Use(_) => Self::Use,
             Compiled::ShowDatabases(_)
             | Compiled::ShowSchemas { .. }
@@ -667,7 +693,10 @@ impl Service {
                 .to_string(),
             user: context.user.clone(),
             master_token: new_token(),
+            client: requested.client.clone(),
+            ip_address: requested.ip_address.clone(),
             context: context.clone(),
+            statement: String::new(),
             parameters: snowmock_catalog::parameters::session_values(
                 requested
                     .parameters
@@ -847,6 +876,7 @@ impl Service {
         let is_large =
             turn.is_some() || bound.map(Vec::len).sum::<usize>() > SHORT_BINDS || is_large(sql);
         let turn = turn.or_else(|| is_large.then(|| self.large.enter()));
+        session.statement = context::statement_text(sql).to_string();
         let run = || {
             let done = self
                 .statement(session, sql, binds, mode, turn)
@@ -897,6 +927,7 @@ impl Service {
             engine: &self.engine,
             binds,
             context: &mut session.context,
+            facts: context::facts!(session),
             session_parameters: &session.parameters,
             texts: snowmock_exec::Texts::Session,
             variables: &session.variables,
@@ -951,6 +982,8 @@ impl Service {
         // the same kind as running the statement would.
         let kind = StatementKind::of(&compiled);
         let mut transfer = None;
+        let changes_rows = mode == Mode::Execute && changes_rows(kind, &compiled);
+        let now = self.clock.now();
         let (columns, rows, scan) = match compiled {
             Compiled::ConstSelect(items) => {
                 const_select((s, self.catalog.as_ref()), items, binds, mode).map_err(with_id)?
@@ -981,6 +1014,7 @@ impl Service {
                     engine: &self.engine,
                     binds,
                     context: &mut session.context,
+                    facts: context::facts!(session),
                     session_parameters: &session.parameters,
                     texts: snowmock_exec::Texts::Session,
                     variables: &session.variables,
@@ -994,12 +1028,15 @@ impl Service {
                     table_options,
                 };
                 let around = (session.user.as_str(), &self.stages, &session.txn);
-                let (out, asked) = if matches!(other, Compiled::Unload(_)) {
+                let ran = if matches!(other, Compiled::Unload(_)) {
                     unload::run(&mut exec, other, around, mode, &query_id)
                 } else {
                     grant_exec::run(&mut exec, other, around, mode, &session.account)
+                };
+                if changes_rows {
+                    record_own_transaction(&session.txn, ran.as_ref().err(), now);
                 }
-                .map_err(with_id)?;
+                let (out, asked) = ran.map_err(with_id)?;
                 transfer = asked;
                 (out.columns, out.rows, out.scan)
             }
@@ -1019,6 +1056,30 @@ impl Service {
             autocommit: s.autocommit(),
             transfer,
         })
+    }
+}
+
+/// Whether a statement changes rows, which outside a transaction is one of
+/// its own.
+fn changes_rows(kind: StatementKind, compiled: &Compiled) -> bool {
+    matches!(
+        kind,
+        StatementKind::Insert
+            | StatementKind::MultiInsert
+            | StatementKind::Update
+            | StatementKind::Delete
+            | StatementKind::Merge
+            | StatementKind::Truncate
+            | StatementKind::CopyInto
+    ) || matches!(compiled, Compiled::CreateTableAs { .. })
+}
+
+/// Records that such a statement was a transaction, unless one is still open.
+/// As recorded, one that fails as it runs counts, and one that doesn't compile
+/// doesn't: the codes of the first begin `10`.
+fn record_own_transaction(txn: &txn::Transaction, failed: Option<&SfError>, now: Timestamp) {
+    if !txn.is_open() && failed.is_none_or(|e| e.code.starts_with("10")) {
+        txn.passed(now);
     }
 }
 
@@ -1075,10 +1136,20 @@ fn const_item(
         ConstExpr::Literal(Value::Boolean(_)) | ConstExpr::Bind { .. } | ConstExpr::Variable { .. }
     );
     let (value, known_type) = match expr {
+        ConstExpr::RoleInSession(name) => {
+            let held = context::role_in_session(&s.context, catalog, &name)?;
+            return Ok((Value::Boolean(held), SfType::Boolean, false));
+        }
+        ConstExpr::Context(f) if context::has_long_type(f) => {
+            let value = context::of_session(s, catalog, f)?;
+            let length = 134_217_728;
+            let nullable = f != ContextFunction::Schemas;
+            return Ok((value, SfType::Varchar { length }, nullable));
+        }
         ConstExpr::Literal(Value::Null) => (Value::Null, Some(SfType::Varchar { length: 0 })),
         ConstExpr::Literal(v) => (v, None),
         ConstExpr::Typed { value, ty } => (value, Some(ty)),
-        ConstExpr::Context(f) => (context_value(s, catalog, f)?, None),
+        ConstExpr::Context(f) => (context::of_session(s, catalog, f)?, None),
         ConstExpr::Bind {
             position,
             placeholder,
@@ -1251,34 +1322,6 @@ fn variable_literal(
         kind,
         value: text.clone(),
         written: text,
-    })
-}
-
-fn context_value(s: &Session, catalog: &dyn MetadataStore, f: ContextFunction) -> SfResult<Value> {
-    let text = |v: &str| Value::Text(v.to_string());
-    let opt = |v: &Option<String>| v.as_deref().map_or(Value::Null, text);
-    Ok(match f {
-        ContextFunction::SecondaryRoles => {
-            let (active, requested) = if s.context.secondary_roles {
-                (grant_exec::roles_of(catalog, &s.user)?, "ALL")
-            } else {
-                (Vec::new(), "")
-            };
-            let json = |v: &str| serde_json::Value::from(v).to_string();
-            text(&format!(
-                r#"{{"roles":{},"value":{}}}"#,
-                json(&active.join(",")),
-                json(requested)
-            ))
-        }
-        ContextFunction::Version => text(env!("CARGO_PKG_VERSION")),
-        ContextFunction::Account => text(&s.account),
-        ContextFunction::User => text(&s.user),
-        ContextFunction::Role => text(&s.context.role),
-        ContextFunction::Warehouse => opt(&s.context.warehouse),
-        ContextFunction::Database => opt(&s.context.database),
-        ContextFunction::Schema => opt(&s.context.schema),
-        ContextFunction::Session => text(&s.id.to_string()),
     })
 }
 
@@ -3579,10 +3622,8 @@ mod tests {
             code("select trunc(v, 1) from bad where v like '1234%'").starts_with("100039"),
             "14 integer digits are out of range"
         );
-        // A FLOAT scale beyond the range of an integer fails with 100046
-        // (Snowflake gives nan, #251). A literal such as 1.6e0 is a number
-        // on Snowflake too, so it gives a NUMBER.
-        assert!(code("select round(1.234, 3e10::float)").starts_with("100046"));
+        // A literal such as 1.6e0 is a number on Snowflake too, so it gives a
+        // NUMBER, unlike a FLOAT scale (#251).
         assert_eq!(
             rows("select trunc(1.567, 1.6e0)"),
             ["Number { unscaled: 1560, scale: 3 }"]

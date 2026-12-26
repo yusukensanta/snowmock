@@ -1,0 +1,573 @@
+//! `PIVOT` compared with recordings from a real Snowflake account (#654,
+//! recorded 2026-12-26).
+
+use std::sync::Arc;
+
+use snowmock_core::{SfType, Timestamp, Value, VirtualClock};
+
+use crate::{Credentials, QueryOutcome, RequestedContext, Service};
+
+pub(crate) struct Session(Service, String);
+
+pub(crate) fn session(setup: &[&str]) -> Session {
+    let clock = VirtualClock::starting_at(Timestamp::from_micros(0));
+    let service = Service::new(Arc::new(clock));
+    let user = Credentials {
+        account: None,
+        user: Some("alice".into()),
+    };
+    let login = service.login(&user, &RequestedContext::default());
+    let session = Session(service, login.unwrap().session_token);
+    let first = [
+        "create database d",
+        "create schema if not exists d.s",
+        "use schema d.s",
+    ];
+    for sql in first.iter().chain(setup) {
+        session.0.execute(&session.1, sql).unwrap();
+    }
+    session
+}
+
+fn run(session: &Session, sql: &str) -> QueryOutcome {
+    session
+        .0
+        .execute(&session.1, sql)
+        .unwrap_or_else(|e| panic!("{sql}: {:?}", e.error))
+}
+
+fn shown(value: &Value) -> String {
+    match value {
+        Value::Null => "-".into(),
+        Value::Boolean(b) => b.to_string(),
+        Value::Text(text) => text.clone(),
+        Value::Number { unscaled, scale: 0 } => unscaled.to_string(),
+        Value::Number { unscaled, scale } => {
+            let one = 10_i128.pow(u32::from(*scale));
+            let width = usize::from(*scale);
+            format!("{}.{:0width$}", unscaled / one, unscaled % one)
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+/// The names of the columns, and the rows, each as one text.
+pub(crate) fn table(session: &Session, sql: &str) -> (String, Vec<String>) {
+    let result = run(session, sql);
+    let names: Vec<&str> = result.columns.iter().map(|c| c.name.as_str()).collect();
+    let rows = result
+        .rows
+        .iter()
+        .map(|row| row.iter().map(shown).collect::<Vec<_>>().join(" "));
+    (names.join("|"), rows.collect())
+}
+
+/// The type and whether it takes NULL of each column.
+pub(crate) fn types(session: &Session, sql: &str) -> Vec<(SfType, bool)> {
+    let result = run(session, sql);
+    result.columns.iter().map(|c| (c.ty, c.nullable)).collect()
+}
+
+/// Checks the codes of the errors, and the ends of their messages.
+pub(crate) fn errors(session: &Session, cases: &[(&str, &str, &str, &str)]) {
+    let mut wrong = Vec::new();
+    for (sql, code, state, message) in cases {
+        let got = session.0.execute(&session.1, sql).map_err(|e| e.error);
+        let same = got.as_ref().is_err_and(|e| {
+            e.code == *code && e.sqlstate == *state && e.message.ends_with(message)
+        });
+        if !same {
+            wrong.push(format!("{sql}: {got:?}, not {code} {message}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[track_caller]
+pub(crate) fn check(session: &Session, sql: &str, names: &str, rows: &[&str]) {
+    let got = table(session, sql);
+    assert_eq!(got.0, names, "{sql}");
+    assert_eq!(got.1, rows, "{sql}");
+}
+
+const SALES: [&str; 2] = [
+    "create table s (emp int, dept varchar(10), month varchar(5), amount number(10,2), qty int)",
+    "insert into s values (1,'a','JAN',10.50,1),(1,'a','JAN',1,2),(1,'a','FEB',20,3),\
+     (2,'b','JAN',5,4),(2,'b',null,7,5),(3,null,'MAR',null,6)",
+];
+
+const THREE: &str = "(select emp, month, amount from s)";
+
+#[test]
+fn pivot_groups_by_the_other_columns() {
+    let s = session(&SALES);
+    check(
+        &s,
+        "select * from s pivot (sum(amount) for month in ('JAN','FEB',null)) order by 1,2,3",
+        "EMP|DEPT|QTY|'JAN'|'FEB'|NULL",
+        &[
+            "1 a 1 10.50 - -",
+            "1 a 2 1.00 - -",
+            "1 a 3 - 20.00 -",
+            "2 b 4 5.00 - -",
+            "2 b 5 - - 7.00",
+            "3 - 6 - - -",
+        ],
+    );
+    check(
+        &s,
+        &format!(
+            "select * from {THREE} pivot (sum(amount) as total for month in \
+             ('JAN' as j, 'FEB' \"f b\", 'MAR')) as p order by 1"
+        ),
+        "EMP|J_TOTAL|f b_TOTAL|'MAR_TOTAL'",
+        &["1 11.50 20.00 -", "2 5.00 - -", "3 - - -"],
+    );
+    // Without other columns there is one row, also over none.
+    check(
+        &s,
+        "select * from (select month, amount from s where false) \
+         pivot (sum(amount) for month in ('JAN'))",
+        "'JAN'",
+        &["-"],
+    );
+    check(
+        &s,
+        "select * from (select emp, month, amount from s where false) pivot (sum(amount) for month in ('JAN'))",
+        "EMP|'JAN'",
+        &[],
+    );
+    check(
+        &s,
+        "select * from (select month, amount from s) pivot (count(amount) for month in ('JAN','APR'))",
+        "'JAN'|'APR'",
+        &["3 0"],
+    );
+}
+
+#[test]
+fn pivot_names_a_value_as_snowflake_writes_it() {
+    let s = session(&SALES);
+    let names = |list: &str| {
+        let from = "(select qty, amount from s)";
+        table(
+            &s,
+            &format!("select * from {from} pivot (sum(amount) for qty in ({list}))"),
+        )
+        .0
+    };
+    assert_eq!(names("1, 2.0, -3, '5'"), "1|2|-3|'5'");
+    assert_eq!(names(".5, 1., -1.250, 1.5e-1"), "0.5|1|-1.25|0.15");
+    assert_eq!(names("1+3 as four, null"), "FOUR|NULL");
+    assert_eq!(
+        table(
+            &s,
+            "select * from (select month, amount from s) pivot (sum(amount) as \"lower\" for \
+             month in ('a''b', '', ' x ', Null as n, 'Jan' as \"q\"))"
+        )
+        .0,
+        "'a''b_lower'|'_lower'|' x _lower'|N_lower|q_lower"
+    );
+}
+
+#[test]
+fn pivot_has_the_recorded_types() {
+    let s = session(&SALES);
+    let number = |precision, scale| SfType::Number { precision, scale };
+    assert_eq!(
+        types(
+            &s,
+            &format!("select * from {THREE} pivot (sum(amount) for month in ('JAN'))")
+        ),
+        [(number(38, 0), true), (number(22, 2), true)]
+    );
+    assert_eq!(
+        types(
+            &s,
+            "select * from (select month, amount from s) pivot (count(amount) for month in ('JAN'))"
+        ),
+        // As `COUNT` here, where Snowflake has `NUMBER(18,0)`.
+        [(number(38, 0), false)]
+    );
+    assert_eq!(
+        types(
+            &s,
+            &format!(
+                "select * from {THREE} pivot (sum(amount) for month in ('JAN') \
+                 default on null (1.234+1))"
+            )
+        ),
+        // `NUMBER(23,3)` on Snowflake: `COALESCE` over a `SUM` is narrower here.
+        [(number(38, 0), true), (number(21, 3), false)]
+    );
+}
+
+#[test]
+fn pivot_defaults_and_alias_columns() {
+    let s = session(&SALES);
+    check(
+        &s,
+        &format!(
+            "select * from {THREE} pivot (sum(amount) for month in ('JAN','FEB') \
+             default on null (0)) order by 1"
+        ),
+        "EMP|'JAN'|'FEB'",
+        &["1 11.50 20.00", "2 5.00 0.00", "3 0.00 0.00"],
+    );
+    let pivot = "pivot (sum(amount) for month in ('JAN','FEB')) as p";
+    check(
+        &s,
+        &format!("select * from {THREE} {pivot} (e, j, f) order by 1"),
+        "E|J|F",
+        &["1 11.50 20.00", "2 5.00 -", "3 - -"],
+    );
+    check(
+        &s,
+        &format!("select p.e, \"'JAN'\" from {THREE} {pivot} (e) order by 1"),
+        "E|'JAN'",
+        &["1 11.50", "2 5.00", "3 -"],
+    );
+}
+
+#[test]
+fn pivot_takes_part_in_the_query_around_it() {
+    let mut setup = SALES.to_vec();
+    setup.push("create view v as select emp, month, amount from s");
+    let s = session(&setup);
+    check(
+        &s,
+        &format!(
+            "select p.\"'JAN'\", p.emp, x.dept from {THREE} pivot (sum(amount) for month in \
+             ('JAN','FEB')) p join (select distinct emp, dept from s) x on p.emp = x.emp \
+             where \"'JAN'\" > 1 order by p.emp"
+        ),
+        "'JAN'|EMP|DEPT",
+        &["11.50 1 a", "5.00 2 b"],
+    );
+    check(
+        &s,
+        &format!(
+            "select * from {THREE} pivot (sum(amount) for month in ('JAN')) p \
+             join (select distinct emp, dept from s) x using (emp) order by emp"
+        ),
+        "EMP|'JAN'|DEPT",
+        &["1 11.50 a", "2 5.00 b", "3 - -"],
+    );
+    for source in ["v", "c"] {
+        check(
+            &s,
+            &format!(
+                "with c as (select emp, month, amount from s) select * exclude (emp) from {source} pivot (sum(amount) for month in ('JAN')) \
+                 order by 1",
+            ),
+            "'JAN'",
+            &["5.00", "11.50", "-"],
+        );
+    }
+    check(
+        &s,
+        "select s.emp from s pivot (sum(amount) for s.month in ('JAN')) order by 1",
+        "EMP",
+        &["1", "1", "1", "2", "2", "3"],
+    );
+    check(
+        &s,
+        "select count(*), sum(\"'JAN'\") from (select * from s pivot \
+         (sum(amount) for month in ('JAN')))",
+        "COUNT(*)|SUM(\"'JAN'\")",
+        &["6 16.50"],
+    );
+    check(
+        &s,
+        "select * from (values ('a', 1)) v(k, n) pivot (sum(n) for k in ('a'))",
+        "'a'",
+        &["1"],
+    );
+    s.0.execute(
+        &s.1,
+        &format!(
+            "create view pv as select * from {THREE} pivot (sum(amount) for month in ('JAN'))"
+        ),
+    )
+    .unwrap();
+    check(
+        &s,
+        "select * from pv order by 1",
+        "EMP|'JAN'",
+        &["1 11.50", "2 5.00", "3 -"],
+    );
+    check(
+        &s,
+        "select * from (select emp, month, amount, qty from s) \
+         pivot (sum(amount) for month in ('JAN' as j)) pivot (sum(qty) for emp in (1,2)) \
+         order by 1",
+        "J|1|2",
+        &["1.00 2 -", "5.00 - 4", "10.50 1 -", "- 3 5"],
+    );
+    // A column whose name has a quote is shown in quotes.
+    check(
+        &s,
+        "select * from (select emp as \"'JAN'\", month, amount from s) \
+         pivot (sum(amount) for month in ('JAN')) order by 1",
+        "\"'JAN'\"|'JAN'",
+        &["1 11.50", "2 5.00", "3 -"],
+    );
+}
+
+#[test]
+fn a_value_can_be_named_like_a_grouped_column() {
+    let s = session(&[]);
+    let from = "(select 1 as g, true as b, 2 as x)";
+    check(
+        &s,
+        &format!("select * from {from} pivot (sum(x) for b in (true as g))"),
+        "G|G",
+        &["1 2"],
+    );
+    check(
+        &s,
+        &format!("select * from {from} pivot (sum(x) for b in (true, false))"),
+        "G|TRUE|FALSE",
+        &["1 2 -"],
+    );
+    let ambiguous = format!("select g from {from} pivot (sum(x) for b in (true as g))");
+    errors(
+        &s,
+        &[(&ambiguous, "002028", "42601", "ambiguous column name 'G'")],
+    );
+}
+
+#[test]
+fn pivot_fails_as_on_snowflake() {
+    let s = session(&SALES);
+    let from = "select * from (select emp, month, amount from s) pivot";
+    let sql = |rest: &str| format!("{from} {rest}");
+    let cases = [
+        (
+            sql("(sum(amount) for month in ('JAN','JAN'))"),
+            "001085",
+            "42601",
+            "The column ''JAN'' was specified multiple times for 'from'",
+        ),
+        (
+            sql("(upper(amount) for month in ('JAN'))"),
+            "001086",
+            "42601",
+            "'UPPER' is not a recognized aggregate function",
+        ),
+        (
+            sql("(sum(nope) for month in ('JAN'))"),
+            "000904",
+            "42000",
+            "invalid identifier 'NOPE'",
+        ),
+        (
+            sql("(sum(amount) for nope in ('JAN'))"),
+            "000904",
+            "42000",
+            "invalid identifier 'NOPE'",
+        ),
+        (
+            sql("(sum(amount) for month in ('JAN')) p (a,b,c)"),
+            "001087",
+            "42601",
+            "columns produced by 'P' and the number of aliases specified.",
+        ),
+        (
+            sql("(sum(amount) for month in ('JAN') default on null (amount))"),
+            "001144",
+            "42601",
+            "due to dependency on column AMOUNT.",
+        ),
+        (
+            "select amount from s pivot (sum(amount) for month in ('JAN'))".to_string(),
+            "000904",
+            "42000",
+            "invalid identifier 'AMOUNT'",
+        ),
+        (
+            sql("(sum(amount) for month in (month))"),
+            "SNOWMOCK-0001",
+            "0A000",
+            "is not supported by snowmock yet",
+        ),
+    ];
+    let cases: Vec<_> = cases
+        .iter()
+        .map(|(sql, code, state, end)| (sql.as_str(), *code, *state, *end))
+        .collect();
+    errors(&s, &cases);
+}
+
+const WIDE: [&str; 2] = [
+    "create table u (id int, \"a\" number(10,2), b number(10,2), c number(10,2), s varchar(3), \
+     t varchar(9))",
+    "insert into u values (1,1,null,3,'x','yy'),(2,null,null,null,null,null)",
+];
+
+#[test]
+fn unpivot_turns_columns_into_rows() {
+    let s = session(&WIDE);
+    check(
+        &s,
+        "select * from u unpivot (v for n in (\"a\", b, c)) order by id, n desc",
+        "ID|S|T|N|V",
+        &["1 x yy a 1.00", "1 x yy C 3.00"],
+    );
+    check(
+        &s,
+        "select * from u unpivot include nulls (v for n in (b as \"Bee\", c as cee, \"a\" as x)) \
+         order by id, n",
+        "ID|S|T|N|V",
+        &[
+            "1 x yy Bee -",
+            "1 x yy CEE 3.00",
+            "1 x yy X 1.00",
+            "2 - - Bee -",
+            "2 - - CEE -",
+            "2 - - X -",
+        ],
+    );
+    let number = |precision, scale| SfType::Number { precision, scale };
+    let varchar = |length| SfType::Varchar { length };
+    assert_eq!(
+        types(
+            &s,
+            "select n, v from u unpivot exclude nulls (v for n in (b, c))"
+        ),
+        [(varchar(134_217_728), true), (number(10, 2), true)]
+    );
+    assert_eq!(
+        types(&s, "select v from u unpivot (v for n in (s, t))"),
+        [(varchar(9), true)]
+    );
+    // Names after those of the columns are ignored.
+    check(
+        &s,
+        "select * from u unpivot (v for n in (b, c)) x (i, aa, ss, tt, nn, vv, ww)",
+        "I|AA|SS|TT|NN|VV",
+        &["1 1.00 x yy C 3.00"],
+    );
+    check(
+        &s,
+        "select x.id, x.v from u unpivot (v for n in (b, c)) x join u on u.id = x.id",
+        "ID|V",
+        &["1 3.00"],
+    );
+    check(
+        &s,
+        "select u.id, u.v from u unpivot (v for n in (b, c))",
+        "ID|V",
+        &["1 3.00"],
+    );
+    check(
+        &s,
+        "select * from (select 1 as \"'q'\", 2 as a, 3 as \"b b\") unpivot (v for n in (a, \"b b\")) \
+         order by n",
+        "'q'|N|V",
+        &["1 A 2", "1 b b 3"],
+    );
+}
+
+#[test]
+fn unpivot_compares_types_and_takes_any_one_type() {
+    let s = session(&[
+        "create table t (e time(0), f time(9), g timestamp_ntz(3), h timestamp_ntz(9))",
+        "create table v (p variant, q variant, a array, b array, x binary, y binary)",
+        "insert into v select parse_json('1'), parse_json('\"two\"'), array_construct(1), \
+         array_construct(2), to_binary('aa'), to_binary('bb')",
+    ]);
+    let conflict = "conflicts with the type of other columns in the UNPIVOT list.";
+    errors(
+        &s,
+        &[
+            (
+                "select * from t unpivot (v for n in (e, f))",
+                "001090",
+                "22000",
+                conflict,
+            ),
+            (
+                "select * from t unpivot (v for n in (g, h))",
+                "001090",
+                "22000",
+                conflict,
+            ),
+            (
+                "select * from (select 1 k, 2 k, 3 a) unpivot (v for n in (k, a))",
+                "002028",
+                "42601",
+                "ambiguous column name 'K'",
+            ),
+        ],
+    );
+    // Snowflake takes a column twice, and a repeated name that isn't listed.
+    check(
+        &s,
+        "select n, v from (select 1 a, 2 b) unpivot (v for n in (a, a))",
+        "N|V",
+        &["A 1", "A 1"],
+    );
+    check(
+        &s,
+        "select n, v from (select 1 k, 2 k, 3 a) unpivot (v for n in (a))",
+        "N|V",
+        &["A 3"],
+    );
+    for (list, ty) in [("p, q", SfType::Variant), ("a, b", SfType::Array)] {
+        let sql = format!("select v from v unpivot (v for n in ({list}))");
+        assert_eq!(types(&s, &sql), [(ty, true)], "{sql}");
+        assert_eq!(table(&s, &sql).1.len(), 2, "{sql}");
+    }
+    let sql = "select v from v unpivot (v for n in (x, y))";
+    assert_eq!(table(&s, sql).1.len(), 2);
+}
+
+#[test]
+fn unpivot_fails_as_on_snowflake() {
+    let s = session(&WIDE);
+    let sql = |rest: &str| format!("select * from u unpivot {rest}");
+    let conflict = "conflicts with the type of other columns in the UNPIVOT list.";
+    let cases = [
+        (
+            sql("(v for s in (b, c))"),
+            "002025",
+            "42S21",
+            "duplicate column name 'S'",
+        ),
+        (
+            sql("(id for n in (b, c))"),
+            "002025",
+            "42S21",
+            "duplicate column name 'ID'",
+        ),
+        (
+            sql("(b for n in (b, c))"),
+            "002025",
+            "42S21",
+            "duplicate column name 'B'",
+        ),
+        (
+            sql("(v for n in (\"a\", nope))"),
+            "000904",
+            "42000",
+            "invalid identifier 'NOPE'",
+        ),
+        (sql("(v for n in (\"a\", s))"), "001090", "22000", conflict),
+        (sql("(v for n in (id, b))"), "001090", "22000", conflict),
+        (sql("(v for n in (b + 1, c))"), "001003", "42000", "'."),
+        (sql("(v for n in (u.b, c))"), "001003", "42000", "'."),
+        (sql("(v for n in (b as 'Bee', c))"), "001003", "42000", "'."),
+        (
+            "select b from u unpivot (v for n in (b, c))".into(),
+            "000904",
+            "42000",
+            "'B'",
+        ),
+    ];
+    let cases: Vec<_> = cases
+        .iter()
+        .map(|(sql, code, state, end)| (sql.as_str(), *code, *state, *end))
+        .collect();
+    errors(&s, &cases);
+}
