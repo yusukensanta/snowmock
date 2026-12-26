@@ -557,6 +557,146 @@ fn a_merge_reads_a_location_as_a_delete_does() {
     assert_eq!(run("u", clause), error("000904"));
 }
 
+/// What is left of `o` (1 and 2) was recorded on 2026-12-26, or the error is
+/// snowmock's. An inner source that has the name comes before the location; one
+/// that doesn't is passed over, also when it has the location's name.
+#[test]
+fn a_name_in_a_subquery_is_of_the_nearest_source_that_has_it() {
+    let f = recorded();
+    f.put("PUT file:///w.csv @c/w", "w.csv", "1,one,10\n2,two,20\n");
+    f.run("create table o (oid number)");
+    f.run("create table r (id number, r varchar)");
+    f.run("insert into r values (1, 'r1')");
+    f.run("create table one (n number)");
+    f.run("insert into one values (1)");
+    let refused = "SNOWMOCK-0001";
+    for (from, left) in [
+        ("(select * from r) y where $2 = 'two'", "1 2"),
+        ("(select * from r) y where $2 = 'r1'", ""),
+        ("(select * from r) x where x.$2 = 'two'", "1 2"),
+        ("(select * from r) where $2 = 'r1'", ""),
+        ("(select * from r) where $2 = 'two'", "1 2"),
+        ("(select y.* from r y, one) z where $2 = 'two'", "1 2"),
+        (
+            "(select * from r union all select * from r) y where $2 = 'r1'",
+            "",
+        ),
+        (
+            "(select * from r union all select * from r) y where $2 = 'two'",
+            "1 2",
+        ),
+        ("(select * exclude id from r) y where $1 = 'r1'", ""),
+        ("(select * exclude id from r) y where $2 = 'two'", "1"),
+        (
+            "(select * from (select * from r)) y where $2 = 'two'",
+            "1 2",
+        ),
+        ("(r y join one z on true) where $3 = 1", "1 2"),
+        ("r y, one z where $2 = 'r1'", ""),
+        ("r y, one z where $2 = 'two'", "1 2"),
+        ("one where $3 = '20'", "1"),
+        ("one where $2 = 'two'", "1"),
+        ("r x where x.$2 = 'r1'", ""),
+        ("r x where x.$2 = 'two'", "1 2"),
+        ("r y where metadata$filename = 'w/w.csv'", ""),
+        ("r y where y.$3 = '20'", "000904"),
+        ("r x where x.nope = 1", "000904"),
+        ("(r y join one z on true) x where x.$2 = 'r1'", "000989"),
+        // Snowflake takes these from the location: 1 and nothing are left.
+        ("r x where x.$3 = '20'", refused),
+        ("r x where x.metadata$filename = 'w/w.csv'", refused),
+        // The columns of these aren't listed.
+        (
+            "(select * rename id as i from r) y where $2 = 'two'",
+            refused,
+        ),
+        (
+            "(select * from r y join r z using (id)) y where $2 = 'two'",
+            refused,
+        ),
+    ] {
+        for with in ["", "with q as "] {
+            let exists = match (with, from.split_once(')')) {
+                ("", _) => format!("exists (select 1 from {from})"),
+                // The same subquery as a CTE.
+                (_, Some(_)) if from.starts_with("(select * from r) y") => {
+                    let condition = &from["(select * from r) y".len()..];
+                    format!("exists ({with}(select * from r) select 1 from q{condition})")
+                }
+                _ => continue,
+            };
+            let on = format!("t.oid = x.$1 and x.$2 is not null and {exists}");
+            for sql in [
+                format!("delete from o t using @c/w x where {on}"),
+                format!("merge into o t using @c/w x on {on} when matched then delete"),
+            ] {
+                f.run("truncate table o");
+                f.run("insert into o values (1), (2)");
+                let got = match f.svc.execute(&f.token, &sql) {
+                    Ok(_) => rows(&f, "select * from o"),
+                    Err(e) => e.error.code,
+                };
+                assert_eq!(got, left, "{sql}");
+            }
+        }
+    }
+}
+
+/// Recorded on 2026-12-26: a text computed from a location's fields is read as
+/// JSON, but not one that comes from a subquery.
+#[test]
+fn a_variant_column_reads_a_field_as_json() {
+    let f = recorded();
+    f.put("PUT file:///w.csv @c/w", "w.csv", "1,one,10\n");
+    f.put(
+        "PUT file:///w.json @j/w",
+        "w.json",
+        "{\"id\":1,\"n\":\"5\"}",
+    );
+    f.run("create table v (oid number, v variant)");
+    let csv = "from @c/w x where oid = x.$1";
+    let merge = "merge into v t using @c/w x on t.oid = x.$1 when";
+    let json = "merge into v t using @j/w x on t.oid = x.$1:id when matched then update set v =";
+    for (sql, expected) in [
+        (format!("update v set v = x.$3 {csv}"), "1|INTEGER|10"),
+        (format!("update v set v = $3 {csv}"), "1|INTEGER|10"),
+        (format!("update v set v = x.$2 {csv}"), "100069"),
+        (format!("update v set v = x.$2 || '1' {csv}"), "100069"),
+        (
+            format!("update v set v = x.metadata$file_row_number {csv}"),
+            "1|INTEGER|1",
+        ),
+        (
+            "update v set v = y.c from (select $1 a, $3 c from @c/w) y where oid = y.a".into(),
+            "002023",
+        ),
+        (
+            format!("{merge} matched then update set v = $3"),
+            "1|INTEGER|10",
+        ),
+        (
+            format!("{merge} matched then update set v = upper(x.$3)"),
+            "1|INTEGER|10",
+        ),
+        (format!("{json} x.$1"), "1|OBJECT|{\"id\":1,\"n\":\"5\"}"),
+        (format!("{json} x.$1:n"), "1|VARCHAR|\"5\""),
+        ("insert into v select $1, $3 from @c/w".into(), "002023"),
+    ] {
+        f.run("truncate table v");
+        f.run("insert into v (oid) values (1)");
+        let got = match f.svc.execute(&f.token, &sql) {
+            Ok(_) => rows(&f, "select oid, typeof(v), to_json(v) from v"),
+            Err(e) => e.error.code,
+        };
+        assert_eq!(got, expected, "{sql}");
+    }
+    f.run(&format!("{merge} matched then delete"));
+    f.run(&format!(
+        "{merge} not matched then insert values (x.$1, $3)"
+    ));
+    assert_eq!(rows(&f, "select oid, typeof(v) from v"), "1|INTEGER");
+}
+
 /// Recorded on 2026-12-26.
 #[test]
 fn an_update_and_a_delete_join_a_location() {

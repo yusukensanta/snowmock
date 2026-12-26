@@ -14,14 +14,14 @@ use std::ops::ControlFlow;
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     Expr, Ident, Query, Select, SelectItem, SetExpr, Statement, TableAlias, TableFactor,
-    TableWithJoins, VisitMut, VisitorMut,
+    TableWithJoins, Value, Visit, VisitMut, Visitor, VisitorMut,
 };
 
 use crate::limits;
-use crate::names::ObjName;
+use crate::names::{ObjName, canon};
 use crate::query::parts;
 use crate::stage::source::is_staged;
-use crate::staged::{DEFAULT_ALIAS, StagedRead};
+use crate::staged::{DEFAULT_ALIAS, METADATA, StagedRead, number};
 
 /// Whether `factor` is a staged location.
 pub(crate) fn is_location(factor: &TableFactor) -> bool {
@@ -172,4 +172,72 @@ pub(crate) fn with_fields(query: &mut Query, reads: &[StagedRead]) {
         }
     }
     let _ = VisitMut::visit(query, &mut Fill(reads));
+}
+
+/// The names of the locations among `sources`.
+pub(crate) fn names_of_locations(sources: &[TableWithJoins]) -> Vec<String> {
+    let mut names = Vec::new();
+    for tables in sources {
+        let joined = tables.joins.iter().map(|join| &join.relation);
+        for factor in std::iter::once(&tables.relation).chain(joined) {
+            match factor {
+                TableFactor::Table {
+                    alias: Some(alias), ..
+                } if is_location(factor) => names.push(canon(&alias.name)),
+                TableFactor::NestedJoin {
+                    table_with_joins, ..
+                } => names.extend(names_of_locations(std::slice::from_ref(table_with_joins))),
+                _ => {}
+            }
+        }
+    }
+    names
+}
+
+/// Whether a new value is computed from a field of one of `locations`, outside
+/// subqueries. A `VARIANT` column reads such a text as JSON, like a constant
+/// (recorded 2026-12-26).
+pub(crate) fn reads_location(value: &Expr, locations: &[String]) -> bool {
+    struct Reads<'a> {
+        locations: &'a [String],
+        subqueries: usize,
+    }
+    impl Visitor for Reads<'_> {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.subqueries += 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.subqueries -= 1;
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            let special = |name: &str| number(name).is_some() || METADATA.contains(&name);
+            let reads = match expr {
+                Expr::CompoundIdentifier(ids) => {
+                    matches!(ids.as_slice(), [q, name]
+                        if self.locations.contains(&canon(q)) && special(&canon(name)))
+                }
+                Expr::Identifier(name) => special(&canon(name)),
+                Expr::Value(value) => {
+                    matches!(&value.value, Value::Placeholder(name) if number(name).is_some())
+                }
+                _ => false,
+            };
+            if reads && self.subqueries == 0 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        }
+    }
+    let mut reads = Reads {
+        locations,
+        subqueries: 0,
+    };
+    !locations.is_empty() && value.visit(&mut reads).is_break()
 }

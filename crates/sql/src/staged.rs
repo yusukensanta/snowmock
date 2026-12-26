@@ -16,15 +16,15 @@ use std::ops::ControlFlow;
 
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
-    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, JoinConstraint, JoinOperator,
-    ObjectName, ObjectNamePart, OrderBy, Query, Select, SelectItem,
+    ExcludeSelectItem, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident,
+    JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, OrderBy, Query, Select, SelectItem,
     SelectItemQualifiedWildcardKind, SetExpr, TableAlias, TableFactor, TableWithJoins, Value,
     Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions, visit_relations,
 };
 use sqlparser::tokenizer::Span;
 
 use crate::ctes::Ctes;
-use crate::names::ObjName;
+use crate::names::{ObjName, canon};
 use crate::query::{
     ColumnsOf, SqlQuery, column_ref, engine_tree, known_columns, number_repeats, parts,
 };
@@ -178,7 +178,7 @@ pub(crate) fn reads(query: &Query) -> bool {
 }
 
 /// The `n` of a name `$n`.
-fn number(name: &str) -> Option<usize> {
+pub(crate) fn number(name: &str) -> Option<usize> {
     let digits = name.strip_prefix('$')?;
     let all = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
     all.then(|| digits.parse().unwrap_or(usize::MAX))
@@ -235,6 +235,13 @@ fn no_such_field(field: Option<usize>, name: &str, written: &str, span: Span) ->
         "42601",
         format!("SQL compilation error:\ncolumn '{name}' does not exist"),
     )
+}
+
+/// The refusal of a name that a source may have whose columns aren't known.
+fn unlisted(name: &str) -> SfError {
+    SfError::not_supported(format!(
+        "'{name}' beside, or in a subquery over, a source whose columns aren't listed"
+    ))
 }
 
 /// What the columns of a source are.
@@ -361,6 +368,35 @@ fn factors<'a>(tables: &'a mut TableWithJoins, into: &mut Vec<&'a mut TableFacto
             into.push(factor);
         }
     }
+}
+
+/// The items of a `FROM`; a join in brackets is one.
+fn relations(tables: &TableWithJoins) -> Vec<&TableFactor> {
+    let joined = tables.joins.iter().map(|join| &join.relation);
+    std::iter::once(&tables.relation).chain(joined).collect()
+}
+
+/// `names` without those that the `options` of a wildcard exclude; `None` for
+/// other options.
+fn without_excluded(
+    mut names: Vec<String>,
+    options: &WildcardAdditionalOptions,
+) -> Option<Vec<String>> {
+    let plain = WildcardAdditionalOptions {
+        opt_exclude: None,
+        ..options.clone()
+    };
+    if plain != WildcardAdditionalOptions::default() {
+        return None;
+    }
+    let excluded = match &options.opt_exclude {
+        Some(ExcludeSelectItem::Single(name)) => std::slice::from_ref(name),
+        Some(ExcludeSelectItem::Multiple(names)) => names,
+        None => &[],
+    };
+    let excluded: Vec<String> = excluded.iter().filter_map(|n| parts(n).pop()).collect();
+    names.retain(|name| !excluded.contains(name));
+    Some(names)
 }
 
 /// The joins of a `FROM` that merge columns by their names.
@@ -510,12 +546,32 @@ impl Resolver<'_> {
                 }
                 let columns = match location {
                     Some(name) => Columns::Staged(self.staged(name)?),
-                    None => known_columns(&subquery.body).map_or(Columns::Unknown, Columns::Known),
+                    None => self
+                        .listed_query(subquery)
+                        .map_or(Columns::Unknown, Columns::Known),
                 };
                 (alias.clone(), columns)
             }
-            _ => (None, Columns::Unknown),
+            // One without an alias isn't a source of its own (`factors`).
+            TableFactor::NestedJoin { .. } => return Err(crate::dml_errors::merged_join()),
+            TableFactor::TableFunction { alias, .. }
+            | TableFactor::Function { alias, .. }
+            | TableFactor::UNNEST { alias, .. } => {
+                // Nothing else makes these names canonical.
+                let alias = alias.as_ref().map(|a| named(&canon(&a.name)));
+                (alias, Columns::Unknown)
+            }
+            _ => {
+                return Err(SfError::not_supported(format!(
+                    "'{factor}' in a query over staged files"
+                )));
+            }
         };
+        if let Columns::Known(names) = &mut columns {
+            // Those that snowmock adds to a MERGE's query come last, and are no
+            // columns to the statement.
+            names.retain(|name| !name.starts_with(OWN));
+        }
         if let Some(alias) = alias.as_ref().filter(|a| !a.columns.is_empty()) {
             if matches!(columns, Columns::Staged(_)) {
                 return Err(SfError::not_supported(
@@ -534,6 +590,141 @@ impl Resolver<'_> {
             table,
             columns,
             stands_for: is_subquery,
+        })
+    }
+
+    /// The names of the columns of a subquery, those that a `*` shows included,
+    /// or `None` when they can't be told.
+    fn listed_query(&self, query: &Query) -> Option<Vec<String>> {
+        if query.with.is_some() {
+            // The names of its CTEs aren't known here.
+            return known_columns(&query.body);
+        }
+        self.listed(&query.body)
+    }
+
+    fn listed(&self, body: &SetExpr) -> Option<Vec<String>> {
+        let select = match body {
+            SetExpr::Select(select) => select,
+            SetExpr::SetOperation { left, .. } => return self.listed(left),
+            SetExpr::Query(query) => return self.listed_query(query),
+            _ => return None,
+        };
+        let mut names = Vec::new();
+        for item in &select.projection {
+            let (found, options) = match item {
+                SelectItem::ExprWithAlias { alias, .. } => {
+                    names.push(alias.value.clone());
+                    continue;
+                }
+                SelectItem::UnnamedExpr(expr) => {
+                    names.push(column_ref(expr)?.value.clone());
+                    continue;
+                }
+                SelectItem::Wildcard(options) => (self.shown(select, None)?, options),
+                SelectItem::QualifiedWildcard(
+                    SelectItemQualifiedWildcardKind::ObjectName(name),
+                    options,
+                ) => (self.shown(select, parts(name).last())?, options),
+                _ => return None,
+            };
+            names.extend(without_excluded(found, options)?);
+        }
+        Some(names)
+    }
+
+    /// The columns that `*`, or `t.*` for a `table`, shows in a `SELECT`.
+    fn shown(&self, select: &Select, table: Option<&String>) -> Option<Vec<String>> {
+        let mut merged = Merged::default();
+        let mut sources = Vec::new();
+        for tables in &select.from {
+            merged.read(tables);
+            sources.extend(relations(tables));
+        }
+        // The keys of these joins are shown once, and before the others.
+        if merged.natural || merged.using {
+            return None;
+        }
+        let is_location = |factor: &TableFactor| matches!(factor, TableFactor::Table { name, .. } if is_staged(&ObjName(parts(name))));
+        // It shows a field of a location (see `wildcards`).
+        if sources.iter().any(|s| is_location(s)) && sources.iter().any(|s| flattened(s).is_some())
+        {
+            return None;
+        }
+        let Some(table) = table else {
+            let names = sources.into_iter().map(|source| self.names_of(source));
+            return Some(names.collect::<Option<Vec<_>>>()?.concat());
+        };
+        let mut named = sources.into_iter().filter(|source| {
+            let (TableFactor::Table { alias, .. }
+            | TableFactor::Derived { alias, .. }
+            | TableFactor::NestedJoin { alias, .. }) = source
+            else {
+                return false;
+            };
+            match (alias, source) {
+                (Some(alias), _) => alias.name.value == *table,
+                (None, TableFactor::Table { name, .. }) => parts(name).last() == Some(table),
+                _ => false,
+            }
+        });
+        match (named.next(), named.next()) {
+            (Some(source), None) => self.names_of(source),
+            _ => None,
+        }
+    }
+
+    /// The names of the columns of one source.
+    fn names_of(&self, factor: &TableFactor) -> Option<Vec<String>> {
+        let (TableFactor::Table { alias, .. }
+        | TableFactor::Derived { alias, .. }
+        | TableFactor::NestedJoin { alias, .. }) = factor
+        else {
+            return None;
+        };
+        if let Some(alias) = alias.as_ref().filter(|a| !a.columns.is_empty()) {
+            return Some(alias.columns.iter().map(|c| c.name.value.clone()).collect());
+        }
+        match factor {
+            TableFactor::Table { name, args, .. } => {
+                let written = ObjName(parts(name));
+                if is_staged(&written) {
+                    Some(Vec::new())
+                } else if args.is_some() {
+                    None
+                } else if self.sql.is_cte(name) {
+                    self.ctes.get(written.last()).cloned().flatten()
+                } else {
+                    (self.columns)(&(self.resolve)(&written).0)
+                }
+            }
+            TableFactor::Derived { subquery, .. } => self.listed_query(subquery),
+            TableFactor::NestedJoin {
+                table_with_joins, ..
+            } => {
+                let mut merged = Merged::default();
+                merged.read(table_with_joins);
+                if merged.natural || merged.using {
+                    return None;
+                }
+                let names = relations(table_with_joins).into_iter();
+                Some(
+                    names
+                        .map(|source| self.names_of(source))
+                        .collect::<Option<Vec<_>>>()?
+                        .concat(),
+                )
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a source further out than the frame `at` has, or may have, the
+    /// column `name`, for a name that is qualified with `qualifier`.
+    fn is_further_out(&self, at: usize, qualifier: Option<&Ident>, name: &str) -> bool {
+        self.frames[..at].iter().any(|frame| {
+            let mut sources = frame.visible().iter();
+            sources.any(|s| qualifier.is_none_or(|q| s.is(&q.value)) && s.has(name) != Has::No)
         })
     }
 
@@ -632,7 +823,10 @@ impl Resolver<'_> {
             None => name.value.clone(),
         };
         let start = qualifier.unwrap_or(name).span;
+        // Any other name is left to the engine.
+        let special = field.is_some() || METADATA.contains(&name.value.as_str());
         let mut any = false;
+        let mut lacking = false;
         for (at, frame) in self.frames.iter().enumerate().rev() {
             // After the SELECT, a name of the result comes first.
             if qualifier.is_none() && frame.results.iter().flatten().any(|r| *r == name.value) {
@@ -650,10 +844,21 @@ impl Resolver<'_> {
                 };
                 match source.has(&name.value) {
                     Has::Yes => source,
-                    // A column of the MERGE's query.
                     Has::No if source.has_own(&name.value) => return Ok(None),
-                    Has::No if source.staged().is_some() || field.is_some() => {
+                    // A source further out of the same name may have it (recorded
+                    // 2026-12-26).
+                    Has::No if special => {
+                        lacking = true;
+                        continue;
+                    }
+                    Has::No if source.staged().is_some() => {
                         return Err(invalid_identifier(&written(), start));
+                    }
+                    Has::Maybe
+                        if field.is_some()
+                            || special && self.is_further_out(at, qualifier, &name.value) =>
+                    {
+                        return Err(unlisted(&written()));
                     }
                     _ => return Ok(None),
                 }
@@ -661,6 +866,14 @@ impl Resolver<'_> {
                 let having = |has| sources.iter().filter(move |s| s.has(&name.value) == has);
                 match (having(Has::Yes).count(), having(Has::Maybe).count()) {
                     (0, 0) => continue,
+                    // It may be the n-th column of this source, and the engine would
+                    // take any other name from a source further out.
+                    (0, _)
+                        if field.is_some()
+                            || special && self.is_further_out(at, None, &name.value) =>
+                    {
+                        return Err(unlisted(&name.value));
+                    }
                     // The engine finds the name, or fails.
                     (0, 1) => return Ok(None),
                     (1, 0) => having(Has::Yes)
@@ -668,11 +881,7 @@ impl Resolver<'_> {
                         .ok_or_else(|| SfError::internal("a source of a column"))?,
                     (_, 0) => return Err(ambiguous(&name.value)),
                     _ => {
-                        return Err(SfError::not_supported(format!(
-                            "'{}' without the name of its table, beside a source whose columns \
-                             aren't listed",
-                            name.value
-                        )));
+                        return Err(unlisted(&name.value));
                     }
                 }
             };
@@ -712,7 +921,7 @@ impl Resolver<'_> {
             return Ok(Some(ids));
         }
         // The `ORDER BY` of a set operation has no sources.
-        if any && field.is_some() {
+        if lacking || any && field.is_some() {
             return Err(invalid_identifier(&written(), start));
         }
         Ok(None)
@@ -915,7 +1124,14 @@ impl VisitorMut for Resolver<'_> {
         if matches!(self.bodies.pop(), Some(Body::Select(_))) {
             self.frames.pop();
         }
-        self.ctes.leave(query);
+        // The columns of a CTE that a `*` in it shows; its own CTEs are known here.
+        let listed = self.listed(&query.body);
+        if let Some(cte) = self.ctes.leave(query)
+            && cte.alias.columns.is_empty()
+            && cte.known.is_none()
+        {
+            cte.known = listed;
+        }
         ControlFlow::Continue(())
     }
 

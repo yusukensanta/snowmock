@@ -53,7 +53,9 @@ use crate::default_value::is_default;
 use crate::dml_errors::{self, Tokens};
 use crate::names::{ObjName, canon, obj_name};
 use crate::placeholder::Positions;
-use crate::staged_source::{as_subquery, is_location, name_locations};
+use crate::staged_source::{
+    as_subquery, is_location, name_locations, names_of_locations, reads_location,
+};
 use crate::{Compiled, SqlQuery, dml, limits};
 
 /// The name a statement's source query gives the table it changes, with the
@@ -129,7 +131,8 @@ pub struct Merge {
     /// The rows, and what happens to each (see the module). With `by_name`,
     /// the rows of the statement's source instead.
     pub source: SqlQuery,
-    /// The values that are string constants (or bind variables), by their
+    /// The values that are string constants (or bind variables), or computed
+    /// from the fields of staged files, by their
     /// place among the value columns: a semi-structured column reads those as
     /// JSON.
     pub constants: Vec<usize>,
@@ -546,7 +549,9 @@ fn set(
 /// Whether a value is a string constant or a bind variable.
 fn is_constant(expr: &Expr) -> bool {
     crate::query::constant_text(expr).is_some()
-        || matches!(expr, Expr::Value(v) if matches!(v.value, AstValue::Placeholder(_)))
+        || matches!(expr, Expr::Value(v) if matches!(&v.value, AstValue::Placeholder(name)
+            // `$1` is a column.
+            if !name.starts_with('$') || name[1..].parse::<usize>().is_err()))
 }
 
 /// `INSERT [(a, …)] VALUES (…)` of a `WHEN NOT MATCHED` clause.
@@ -1066,9 +1071,10 @@ impl Parts {
         for expr in expressions {
             let _ = VisitMut::visit(expr, &mut shorten);
         }
+        let locations = names_of_locations(&self.sources);
         let values = clauses.iter().flat_map(|c| &c.values).enumerate();
         let constants = values
-            .filter(|(_, value)| is_constant(value))
+            .filter(|(_, value)| is_constant(value) || reads_location(value, &locations))
             .map(|(place, _)| place)
             .collect();
         let mut condition_sequences = Vec::new();
