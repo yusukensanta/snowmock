@@ -562,7 +562,7 @@ impl Planner {
             return epoch(target, try_, value, second.as_ref(), schema);
         }
         let Some(format) = second else {
-            return convert(target, try_, value, &ty, &self.time_zone);
+            return Ok(convert(target, try_, value, &self.time_zone));
         };
         let format = format_argument(target.function(), format, schema)?;
         let value = if ty.is_null() {
@@ -624,17 +624,7 @@ fn percent(format: &str) -> SfError {
 }
 
 /// The cast that a call with one argument is.
-fn convert(
-    target: Target,
-    try_: bool,
-    value: Expr,
-    from: &DataType,
-    time_zone: &str,
-) -> Result<Expr> {
-    if timestamp_tz::is_timestamp_tz(from) && target != Target::Tz {
-        let what = format!("{} over TIMESTAMP_TZ", target.function());
-        return Err(sf(SfError::not_supported(what)));
-    }
+fn convert(target: Target, try_: bool, value: Expr, time_zone: &str) -> Expr {
     let to = |value: Expr| {
         let (value, ty) = (Box::new(value), target.data_type());
         if try_ {
@@ -648,7 +638,7 @@ fn convert(
         Target::Ltz => ltz::to_ltz(try_, time_zone).call(vec![value]),
         Target::Tz => timestamp_tz::function().call(vec![value, lit(9_i64), lit(try_)]),
     };
-    Ok(target.scaled(value, 9))
+    target.scaled(value, 9)
 }
 
 /// The error for a `TRY_` function over a value that isn't text.

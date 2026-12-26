@@ -155,6 +155,7 @@ impl SessionFormats {
             DataType::Time64(_) => &self.time_output,
             DataType::Timestamp(_, None) => &self.ntz_output,
             DataType::Timestamp(_, Some(_)) => &self.ltz_output,
+            ty if timestamp_tz::is_timestamp_tz(ty) => &self.tz_output,
             _ => return None,
         }
         .as_deref()
