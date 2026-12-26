@@ -291,7 +291,6 @@ Unsupported subquery type cannot be evaluated at line 1, position 12
 > SELECT id, (SELECT MAX(u.v) FROM ~u u WHERE u.id = t.id HAVING u.id > 1) x FROM ~t t ORDER BY id
 ERR 979 42601 SQL compilation error:
 [U.ID] is not a valid group by expression
-snowmock: ERR SNOWMOCK-0001
 
 > SELECT id, (SELECT MAX(u.v) FROM ~u u WHERE u.id = t.id HAVING SUM(u.v) > t.n) x FROM ~t t ORDER BY id
 [{"ID":1,"X":10},{"ID":2,"X":null},{"ID":2,"X":null},{"ID":3,"X":31},{"ID":4,"X":null},{"ID":null,"X":null}]

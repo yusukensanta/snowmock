@@ -75,6 +75,7 @@ mod text_lengths;
 mod time_scale;
 mod timestamp_scale;
 mod timestamp_tz;
+mod ungrouped;
 mod unions;
 mod unique_keys;
 pub mod unload;
@@ -1170,6 +1171,9 @@ fn engine_error(e: &DataFusionError) -> SfError {
         );
     }
     if let Some(error) = predicate_error(&text) {
+        return error;
+    }
+    if let Some(error) = ungrouped::error(&text) {
         return error;
     }
     if text.contains("Invalid function") {

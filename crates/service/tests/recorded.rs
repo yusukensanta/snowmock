@@ -162,6 +162,11 @@ fn comparable(answer: &str) -> String {
     {
         return text.into();
     }
+    if let Some(rest) = answer.strip_prefix("ERR 1104 42601 ")
+        && let Some((_, column)) = rest.split_once('\n')
+    {
+        return format!("ERR 1104 42601 {column}");
+    }
     // Where the parser stops, and what it says.
     if answer.starts_with("ERR 1003 ") && answer.contains("sql parser error") {
         return "ERR 1003".into();
@@ -255,6 +260,7 @@ recorded! {
     select_star
     sums
     scalar_subqueries
+    ungrouped_columns
     unique_keys
     update
     update_casts
