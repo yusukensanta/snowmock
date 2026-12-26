@@ -27,6 +27,7 @@ use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, Operator, lit};
 use snowmock_core::SfError;
 
 use crate::ltz::{input_schema, map_named};
+use crate::timestamp_tz::is_timestamp_tz;
 use crate::typing::TypeOf as _;
 
 /// The most parts of a list that is written out: 100 pairs. The stack
@@ -56,7 +57,8 @@ fn converts_rows(values: &[Expr], items: &[&[Expr]], schema: &DFSchema) -> Resul
         .chain(items.iter().flat_map(|item| item.iter()));
     for part in parts {
         let ty = part.type_of(schema)?;
-        if ty.is_binary() || ty.is_nested() {
+        // A `TIMESTAMP_TZ` is a struct to the engine alone.
+        if ty.is_binary() || (ty.is_nested() && !is_timestamp_tz(&ty)) {
             return Ok(true);
         }
     }
@@ -78,13 +80,16 @@ fn differences(values: &[Expr], items: &[&[Expr]], schema: &DFSchema) -> Result<
     for (place, value) in values.iter().enumerate() {
         let ty = value.type_of(schema)?;
         found.value |= value.nullable(schema)?;
+        // The engine would compare the offsets too.
+        found.list |= is_timestamp_tz(&ty);
         for item in items {
             let Some(other) = item.get(place) else {
                 continue;
             };
             let kind = other.type_of(schema)?;
-            found.list |=
-                other.nullable(schema)? || (kind != ty && (temporal(&ty) || temporal(&kind)));
+            found.list |= other.nullable(schema)?
+                || is_timestamp_tz(&kind)
+                || (kind != ty && (temporal(&ty) || temporal(&kind)));
         }
     }
     Ok(found)

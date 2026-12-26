@@ -149,3 +149,48 @@ fn a_number_default_widens_the_column() {
                from (select column1::number(3,0) g from values (1), (2)) order by 1";
     assert_eq!(run(&svc, &token, sql), "0.5,1.0");
 }
+
+/// A tuple of an `IN` takes any expression, and compares part by part
+/// (recorded, #920).
+#[test]
+fn expressions_in_a_tuple() {
+    let (svc, token) = session();
+    let from = "with t as (select column1 g, column2 s from values (1,'a'), (2,'b'), (3,null))";
+    let answers = |condition: &str| {
+        let sql = format!("{from} select g from t where {condition} order by g");
+        run(&svc, &token, &sql)
+    };
+    let one = "Number { unscaled: 1, scale: 0 }";
+    let two = "Number { unscaled: 2, scale: 0 }";
+    let three = "Number { unscaled: 3, scale: 0 }";
+    for (condition, expected) in [
+        (
+            "(g::varchar, upper(s)) in (('1','A'), ('2','x'))",
+            vec![one],
+        ),
+        ("(g+1, s||'z') in ((2,'a'||'z'))", vec![one]),
+        ("(g, s) not in ((1, null), (2+0, 'b'))", vec![three]),
+        (
+            "(abs(g), s) in ((g::float, coalesce(s,'q')))",
+            vec![one, two],
+        ),
+        ("(g+1, upper(s)) in (select g, upper(s) from t)", vec![]),
+        (
+            "(g::varchar, coalesce(s,'x')) not in (select g::varchar, s from t where g = 1)",
+            vec![two, three],
+        ),
+        (
+            "(g+0, s) in (select g, s from t where g < 3)",
+            vec![one, two],
+        ),
+    ] {
+        assert_eq!(answers(condition), expected.join(","), "{condition}");
+    }
+    let sql = "select ('2024-01-01 04:30:00 +00:00'::timestamp_tz, 'a') \
+               in (('2024-01-01 05:30:00 +01:00'::timestamp_tz, 'a'))";
+    assert_eq!(run(&svc, &token, sql), "Boolean(true)");
+    assert_eq!(
+        run(&svc, &token, "select (1+0, 2) in (('x'||'', 2))"),
+        "100038"
+    );
+}
