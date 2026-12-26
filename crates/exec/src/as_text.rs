@@ -31,7 +31,7 @@ use std::sync::Arc;
 use arrow::array::{Array, ArrayRef, AsArray, StringArray};
 use arrow::compute::cast;
 use arrow::datatypes::{
-    DataType, Field, FieldRef, Float64Type, Time64NanosecondType, TimeUnit,
+    DataType, Date32Type, Field, FieldRef, Float64Type, Time64NanosecondType, TimeUnit,
     TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
     TimestampSecondType,
 };
@@ -61,7 +61,11 @@ const DAY: i128 = 86_400_000_000_000;
 
 /// Whether the engine writes a value of this type as other text than Snowflake.
 fn differs(ty: &DataType) -> bool {
-    ty.is_floating() || matches!(ty, DataType::Timestamp(_, None) | DataType::Time64(_))
+    ty.is_floating()
+        || matches!(
+            ty,
+            DataType::Timestamp(_, None) | DataType::Time64(_) | DataType::Date32
+        )
 }
 
 /// `array` as text. The types that this module doesn't write are cast by the
@@ -93,9 +97,25 @@ pub(crate) fn to_text(array: &ArrayRef) -> Result<ArrayRef> {
             TimeUnit::Microsecond => timestamps!(TimestampMicrosecondType, 1_000),
             TimeUnit::Nanosecond => timestamps!(TimestampNanosecondType, 1),
         },
+        DataType::Date32 => array
+            .as_primitive::<Date32Type>()
+            .iter()
+            .map(|v| v.map(|v| date(i64::from(v))))
+            .collect(),
         _ => return Ok(cast(array, &DataType::Utf8)?),
     };
     Ok(Arc::new(text))
+}
+
+/// The date `days` after 1970-01-01. Outside the years 0 to 9999 Snowflake
+/// writes no `+` and pads no negative year (recorded, #735).
+fn date(days: i64) -> String {
+    let (year, month, day) = civil_from_days(days);
+    if year < 0 {
+        format!("{year}-{month:02}-{day:02}")
+    } else {
+        format!("{year:04}-{month:02}-{day:02}")
+    }
 }
 
 /// The time of day `nanos` after midnight.
@@ -112,10 +132,9 @@ pub(crate) fn time(nanos: i128) -> String {
 /// The wall clock `nanos` after 1970.
 pub(crate) fn timestamp(nanos: i128) -> String {
     let days = i64::try_from(nanos.div_euclid(DAY)).unwrap_or(0);
-    let (year, month, day) = civil_from_days(days);
     let in_day = nanos.rem_euclid(DAY);
     let millis = in_day / 1_000_000 % 1_000;
-    format!("{year:04}-{month:02}-{day:02} {}.{millis:03}", time(in_day))
+    format!("{} {}.{millis:03}", date(days), time(in_day))
 }
 
 /// `value` as C's `%g` writes it with 9 digits after the point, but 10 to 15 in
@@ -731,7 +750,7 @@ pub(crate) fn exact_cells(
                     && !to.is_string()
                     && c.field.data_type().is_string()
                     && let from = c.expr.get_type(&schema)?
-                    && (differs(&from) || from == DataType::Date32)
+                    && differs(&from)
                 {
                     let moment = from.is_temporal() && detect::reads(to);
                     *c.expr = call((true, moment), std::mem::take(c.expr.as_mut()));
