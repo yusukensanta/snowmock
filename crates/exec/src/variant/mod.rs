@@ -32,7 +32,7 @@ mod lateral;
 mod object_agg;
 mod path;
 mod rewrite;
-mod typed;
+pub(crate) mod typed;
 
 pub(crate) use functions::SCALAR;
 use std::sync::Arc;
