@@ -10,7 +10,7 @@
 //! ([`crate::date_compare`], [`crate::ltz`]).
 //!
 //! `GROUP BY` and `DISTINCT` give the value too, so they group by the instant
-//! and take the group's first value.
+//! and take the group's value with the smallest offset (recorded 2026-12-26).
 //!
 //! `GREATEST`, `LEAST`, `MIN` and `MAX` compare the instant and then the offset,
 //! which differs only in which of two equal instants comes back.
@@ -20,7 +20,7 @@ use std::sync::Arc;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, DFSchema, ScalarValue};
 use datafusion::error::Result;
-use datafusion::functions_aggregate::expr_fn::first_value;
+use datafusion::functions_aggregate::expr_fn::min;
 use datafusion::logical_expr::expr::{Case, Cast, Sort};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
 use datafusion::logical_expr::sqlparser::ast;
@@ -299,10 +299,10 @@ fn grouped(aggregate: Aggregate) -> Result<Transformed<LogicalPlan>> {
         return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
     }
     let mut instant_keys = keys.clone();
-    let mut firsts = Vec::new();
+    let mut shown = Vec::new();
     for &at in &taken {
-        let first = first_value(keys[at].clone(), vec![]);
-        firsts.push(first.alias(format!("snowmock_tz_first_{at}")));
+        let least = min(keys[at].clone());
+        shown.push(least.alias(format!("snowmock_tz_shown_{at}")));
         instant(&mut instant_keys[at]);
         let name = format!("snowmock_tz_key_{at}");
         instant_keys[at] = std::mem::take(&mut instant_keys[at]).alias(name);
@@ -318,7 +318,7 @@ fn grouped(aggregate: Aggregate) -> Result<Transformed<LogicalPlan>> {
         .map(|(q, f)| (q.cloned(), f.name().clone()))
         .collect();
     let mut aggr_expr = aggregate.aggr_expr.clone();
-    aggr_expr.extend(firsts);
+    aggr_expr.extend(shown);
     let inner = Aggregate::try_new(Arc::clone(&aggregate.input), group_expr, aggr_expr)?;
     let inner_columns: Vec<_> = inner
         .schema
