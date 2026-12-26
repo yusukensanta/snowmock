@@ -172,9 +172,15 @@ fn nothing_runs_when_a_block_has_an_error_that_can_be_told() {
         ("let x := 1; let x := 2;", "092210"),
         ("let x int; select 1, 2 into :x;", "092216"),
         ("for i in 1 to 3 do null; end for;", "SNOWMOCK-0001"),
+        ("raise nosuch;", "000904"),
+        ("raise;", "092204"),
         (
-            "begin null; exception when other then null; end;",
-            "SNOWMOCK-0001",
+            "begin null; exception when nosuch then null; end;",
+            "000904",
+        ),
+        (
+            "begin null; exception when other then nosuch 1; end;",
+            "001003",
         ),
         ("return r.a;", "SNOWMOCK-0001"),
         ("return ?;", "092240"),
@@ -299,4 +305,40 @@ fn a_block_is_cut_where_it_should_be() {
         END;";
     let text = Value::text("end; begin;1;end;");
     assert_eq!(run(&svc, &token, sql), [[text]]);
+}
+
+/// Else the block would go on as if Snowflake had failed.
+#[test]
+fn what_snowmock_lacks_is_not_caught() {
+    let (svc, token) = session();
+    for how in ["", "continue"] {
+        for lacks in [
+            "execute immediate 'call p()'",
+            "execute immediate 'begin loop null; end loop; end'",
+            "select add_months('2024-01-31'::date, 1)",
+            "let d := add_months('2024-01-31'::date, 1)",
+        ] {
+            let sql = format!(
+                "begin {lacks}; return 1; exception when statement_error or expression_error {how} then return 2; when other {how} then return 3; end"
+            );
+            let code = fails(&svc, &token, &sql).code;
+            let expected = if lacks.contains("add_months") {
+                "002139"
+            } else {
+                "SNOWMOCK-0001"
+            };
+            assert_eq!(code, expected, "{sql}");
+        }
+    }
+}
+
+#[test]
+fn ddl_that_fails_has_ended_the_transaction() {
+    let (svc, token) = session();
+    run(&svc, &token, "create table tt (a int)");
+    run(&svc, &token, "alter session set autocommit = false");
+    let sql = "begin begin transaction; create table tt (a int); return 1;
+         exception when other then insert into tt values (5); return 'ok'; end";
+    assert_eq!(run(&svc, &token, sql), [[Value::text("ok")]]);
+    assert_eq!(run(&svc, &token, "select a from tt"), [[number(5)]]);
 }
