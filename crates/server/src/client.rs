@@ -2,11 +2,14 @@
 //!
 //! Every client gets the same answers, with these exceptions for drivers that
 //! can't use what the others can (#480): the Python connector before 5, the
-//! JDBC driver and the Go driver. The Node.js driver differs in a `GET` only.
+//! JDBC driver and the Go driver. The Node.js driver differs where it
+//! is named.
 //!
 //! - **File transfers.** They put `https://` before the `endPoint` of a `PUT`
 //!   or `GET` answer when it starts with `http://`. Without an access token
 //!   they use a URL for each file instead, as it is.
+//! - **Locations.** The Node.js driver puts the `location` of the answer to a
+//!   `PUT` into a URL as it is, where the others escape a `%` in it.
 //! - **`GET` with Node.js.** The driver uses the `endPoint`, but reads a URL
 //!   for each file from the answer without looking whether there is one. It
 //!   also takes an ordinary, empty result for a transfer and fails, so a
@@ -71,6 +74,11 @@ impl Client {
     /// Whether it transfers files by a URL for each one, not by the endpoint.
     pub(crate) fn presigned_urls(self) -> bool {
         matches!(self, Self::OldPython | Self::Jdbc | Self::Go { .. })
+    }
+
+    /// Whether it makes a URL of a location without escaping it.
+    pub(crate) fn unescaped_locations(self) -> bool {
+        self == Self::Node
     }
 
     /// Whether the answer to a `GET` has a URL for each file.
