@@ -534,6 +534,26 @@ fn a_copy_finds_that_another_one_purged_its_file() {
     }
 }
 
+/// `FORCE` loads whatever the history has, but no file that is gone: the
+/// statement starts again with the files that are left (#620).
+#[test]
+fn a_forced_copy_starts_again_when_a_file_was_purged() {
+    for options in ["", "on_error = continue"] {
+        let f = fixture("RACE_GONE");
+        f.put("put file:///tmp/a.csv @s", "a.csv", "5\n");
+        f.put("put file:///tmp/b.csv @s", "b.csv", "6\n");
+        let other = format!("copy into race_gone from @s files = ('a.csv') purge = true {options}");
+        let copy = format!("copy into race_gone from @s force = true {options}");
+        wait(&f, "RACE_GONE:picked", 0, &[&other]);
+        let rows = f.then(&copy).rows;
+        let files: Vec<_> = rows.iter().map(|r| r[0].clone()).collect();
+        assert_eq!(files, [Value::text("s/b.csv")], "{options}");
+        // `a` by the other statement, `b` by this one.
+        let all = [["1"], ["2"], ["5"], ["6"]];
+        assert_eq!(ids(&f, "RACE_GONE"), all, "{options}");
+    }
+}
+
 /// With `FILES`, the second statement says that it skipped the file, and it
 /// still loads the files that the other one did not.
 #[test]
