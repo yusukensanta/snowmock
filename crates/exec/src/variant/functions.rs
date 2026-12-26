@@ -33,7 +33,7 @@ use crate::detect;
 use crate::format_funcs::{self, Target};
 use crate::session_formats::{OWN_TEXT, Storing};
 use crate::sized::{self, Encoding};
-use crate::timestamp_tz::is_timestamp_tz;
+use crate::timestamp_tz::{self, is_timestamp_tz};
 
 use super::arrays::invalid_types;
 use super::json::{self, Duplicates, Json, Number};
@@ -142,6 +142,12 @@ pub(super) fn to_variant_call(value: Expr) -> Expr {
 /// number read as a timestamp and the text of a `TIMESTAMP_LTZ` need. Whether
 /// that changed it.
 pub(super) fn set_zone(f: &mut ScalarFunction, zone: &str) -> bool {
+    if f.func.name() == timestamp_tz::NAME {
+        let zoned = Arc::new(timestamp_tz::function(zone));
+        let changed = f.func != zoned;
+        f.func = zoned;
+        return changed;
+    }
     if f.func.name() != SCALAR || f.args.len() != 3 {
         return false;
     }

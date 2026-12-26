@@ -10,25 +10,28 @@
 //!
 //! The source is read here, not by the engine's own cast, because that cast
 //! drops the offset. A string with an offset after a space (`+01:00`, `+0100`
-//! or `Z`) keeps it. A string without one, a date and a `TIMESTAMP_NTZ` or
-//! `TIMESTAMP_LTZ` value get offset `+00:00`, not yet the session's (#221). A
-//! `TIMESTAMP_TZ` source keeps its offset and takes the new scale.
+//! or `Z`) keeps it. A string without one, a date and a `TIMESTAMP_NTZ` are a
+//! wall clock in the session's zone, read as for a `TIMESTAMP_LTZ`, and take the
+//! offset between that wall clock and the instant. A `TIMESTAMP_LTZ` keeps its
+//! instant and takes the zone's offset then (recorded, #575). A `TIMESTAMP_TZ`
+//! source keeps its offset and takes the new scale.
 //!
 //! The value is cut to `n` fractional digits, as for the other timestamp types
 //! ([`crate::timestamp_scale`]). A string that is not a timestamp fails with
 //! `100035`, or is NULL under `TRY_CAST`.
 //!
-//! Only the cast and the result conversion know this type: other functions,
-//! comparisons and table columns do not take it yet.
+//! Comparisons take such a value by its instant ([`crate::tz_compare`]). Most
+//! other functions do not take it yet.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use arrow::array::timezone::Tz;
 use arrow::array::{
     Array, ArrayRef, AsArray, Int16Array, Int16Builder, StructArray, TimestampNanosecondArray,
     TimestampNanosecondBuilder,
 };
-use arrow::compute::cast;
+use arrow::compute::{CastOptions, cast, cast_with_options};
 use arrow::datatypes::{
     DataType, Field, FieldRef, Fields, Int16Type, TimeUnit, TimestampNanosecondType,
 };
@@ -42,8 +45,9 @@ use datafusion::logical_expr::{
 };
 use snowmock_core::SfError;
 
-use crate::detect;
+use crate::date_trunc::local;
 use crate::now::SCALE;
+use crate::{detect, ltz};
 
 /// The struct field holding the UTC instant, in nanoseconds.
 pub(crate) const INSTANT: &str = "instant";
@@ -52,16 +56,18 @@ pub(crate) const OFFSET: &str = "offset_minutes";
 
 pub(crate) const NAME: &str = "snowmock_timestamp_tz";
 
-/// The function to register in every engine session.
-pub(crate) fn function() -> ScalarUDF {
+/// The function to register in every engine session, whose zone is `time_zone`.
+pub(crate) fn function(time_zone: &str) -> ScalarUDF {
     ScalarUDF::from(TimestampTz {
         signature: Signature::any(3, Volatility::Immutable),
+        time_zone: time_zone.to_string(),
     })
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct TimestampTz {
     signature: Signature,
+    time_zone: String,
 }
 
 /// The struct type a `TIMESTAMP_TZ` is held as in the engine.
@@ -118,18 +124,42 @@ fn cut(v: i64, step: i64) -> i64 {
     v.div_euclid(step) * step
 }
 
+const MINUTE: i128 = 60_000_000_000;
+
+/// A wall clock in `tz` as the instant and the zone's offset in minutes.
+/// `string` says that it was written as text, which a skipped hour reads
+/// differently ([`ltz::from_wall`]).
+pub(crate) fn zoned_wall(wall: i128, tz: Tz, string: bool) -> Option<(i64, i16)> {
+    let at = ltz::from_wall(wall, tz, string)?;
+    // For a time the clock skips, a string keeps its wall clock and the offset
+    // after the change; another value moves to the time after it.
+    let shown = if string { wall } else { local(at, Some(&tz))? };
+    // Whole minutes, so the wall clock is kept where the zone had seconds.
+    let offset = (shown - i128::from(at)) / MINUTE;
+    let instant = shown - offset * MINUTE;
+    Some((i64::try_from(instant).ok()?, i16::try_from(offset).ok()?))
+}
+
+/// The zone's offset at an instant, in minutes.
+fn offset_at(instant: i64, tz: Tz) -> Option<i16> {
+    let offset = local(instant, Some(&tz))? - i128::from(instant);
+    i16::try_from(offset / MINUTE).ok()
+}
+
 /// A timestamp string as the UTC instant and the offset it was written with;
-/// without one the value is at the session's offset, UTC.
-fn parse(text: &str) -> Option<(i64, i16)> {
+/// without one it is a wall clock in `tz`.
+fn parse(text: &str, tz: Tz) -> Option<(i64, i16)> {
     let (wall, offset) = detect::timestamp(text)?;
-    let offset = offset.unwrap_or(0);
-    let instant = wall - i128::from(offset) * 60_000_000_000;
+    let Some(offset) = offset else {
+        return zoned_wall(wall, tz, true);
+    };
+    let instant = wall - i128::from(offset) * MINUTE;
     Some((i64::try_from(instant).ok()?, i16::try_from(offset).ok()?))
 }
 
 /// The instant and offset columns of `array`, which is a string, date,
 /// timestamp or `TIMESTAMP_TZ` column; `Err` names the first bad string.
-fn read(array: &ArrayRef, try_: bool) -> Result<(TimestampNanosecondArray, Int16Array)> {
+fn read(array: &ArrayRef, try_: bool, tz: Tz) -> Result<(TimestampNanosecondArray, Int16Array)> {
     if let Some(s) = array.as_any().downcast_ref::<StructArray>()
         && is_timestamp_tz(array.data_type())
     {
@@ -157,7 +187,7 @@ fn read(array: &ArrayRef, try_: bool) -> Result<(TimestampNanosecondArray, Int16
                     offsets.append_null();
                     continue;
                 }
-                match parse(text.value(i)) {
+                match parse(text.value(i), tz) {
                     Some((instant, offset)) => {
                         instants.append_value(instant);
                         offsets.append_value(offset);
@@ -185,15 +215,44 @@ fn read(array: &ArrayRef, try_: bool) -> Result<(TimestampNanosecondArray, Int16
             ))
         }
         DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) => {
-            // A wall time or an instant at the session's offset, UTC.
-            let instant = cast(array, &DataType::Timestamp(TimeUnit::Nanosecond, None))?;
-            let instant = instant
-                .as_primitive::<TimestampNanosecondType>()
-                .clone()
-                .with_timezone("UTC");
-            let offsets =
-                Int16Array::from_iter((0..instant.len()).map(|i| instant.is_valid(i).then_some(0)));
-            Ok((instant, offsets))
+            let instant_already = matches!(array.data_type(), DataType::Timestamp(_, Some(_)));
+            // A date past 2262 would be NULL without `safe: false`.
+            let options = CastOptions {
+                safe: false,
+                ..CastOptions::default()
+            };
+            let ns_type = DataType::Timestamp(TimeUnit::Nanosecond, None);
+            let ns = cast_with_options(array, &ns_type, &options)
+                .map_err(|_| sf(SfError::not_supported("a timestamp this far from 1970")))?;
+            let ns = ns.as_primitive::<TimestampNanosecondType>();
+            let mut instants = TimestampNanosecondBuilder::with_capacity(ns.len());
+            let mut offsets = Int16Builder::with_capacity(ns.len());
+            for v in ns {
+                let Some(v) = v else {
+                    instants.append_null();
+                    offsets.append_null();
+                    continue;
+                };
+                let found = if instant_already {
+                    offset_at(v, tz).map(|offset| (v, offset))
+                } else {
+                    zoned_wall(v.into(), tz, false)
+                };
+                match found {
+                    Some((instant, offset)) => {
+                        instants.append_value(instant);
+                        offsets.append_value(offset);
+                    }
+                    None if try_ => {
+                        instants.append_null();
+                        offsets.append_null();
+                    }
+                    None => {
+                        return Err(sf(SfError::not_supported("a timestamp this far from 1970")));
+                    }
+                }
+            }
+            Ok((instants.finish().with_timezone("UTC"), offsets.finish()))
         }
         other => Err(sf(SfError::not_supported(format!(
             "a cast of {other} to TIMESTAMP_TZ"
@@ -243,7 +302,7 @@ impl ScalarUDFImpl for TimestampTz {
         let (scale, try_) = options(Some(scale_arg), Some(try_arg))?;
         let step = 10_i64.pow(9 - scale);
         let array = value.to_array(args.number_rows)?;
-        let (instants, offsets) = read(&array, try_)?;
+        let (instants, offsets) = read(&array, try_, ltz::zone(&self.time_zone)?)?;
         let instants = instants.unary::<_, TimestampNanosecondType>(|v| cut(v, step));
         let instants = instants.with_timezone("UTC");
         let nulls = instants.nulls().cloned();
@@ -264,7 +323,12 @@ mod tests {
     #[test]
     fn strings_keep_the_offset_after_the_space() {
         let wall = 1_704_164_645_000_000_000;
-        assert_eq!(parse("2024-01-02 03:04:05"), Some((wall, 0)));
+        let tz = ltz::zone("Asia/Tokyo").unwrap();
+        let parse = |text| parse(text, tz);
+        assert_eq!(
+            parse("2024-01-02 03:04:05"),
+            Some((wall - 9 * 3_600_000_000_000, 540))
+        );
         assert_eq!(
             parse("2024-01-02 03:04:05 +01:00"),
             Some((wall - 3_600_000_000_000, 60))
