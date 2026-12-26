@@ -1775,7 +1775,7 @@
 - { id: 'sql.create_catalog_integration_open_catalog', kind: command, name: 'CREATE CATALOG INTEGRATION (Snowflake Open Catalog)', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-catalog-integration-open-catalog', level: L0, crate: null }
 - { id: 'sql.create_catalog_integration_rest', kind: command, name: 'CREATE CATALOG INTEGRATION (Apache Iceberg™ REST)', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-catalog-integration-rest', level: L0, crate: null }
 - { id: 'sql.create_catalog_integration_snowflake_postgres', kind: command, name: 'CREATE CATALOG INTEGRATION (Snowflake Postgres)', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-catalog-integration-snowflake-postgres', level: L0, crate: null }
-- { id: 'sql.create_clone', kind: command, name: 'CREATE <object> ... CLONE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-clone', level: L0, crate: null }
+- { id: 'sql.create_clone', kind: command, name: 'CREATE <object> ... CLONE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-clone', level: L2, crate: snowmock-service, internals_note: docs/internals/catalog.md }
 - { id: 'sql.create_code_bundle', kind: command, name: 'CREATE CODE BUNDLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-code-bundle', level: L1, crate: snowmock-catalog }
 - { id: 'sql.create_compute_pool', kind: command, name: 'CREATE COMPUTE POOL', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-compute-pool', level: L1, crate: snowmock-catalog }
 - { id: 'sql.create_connection', kind: command, name: 'CREATE CONNECTION', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-connection', level: L1, crate: snowmock-catalog }

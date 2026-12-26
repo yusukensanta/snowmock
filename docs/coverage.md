@@ -196,7 +196,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`COPY INTO <location>`](https://docs.snowflake.com/en/sql-reference/sql/copy-into-location) | Emulated |
 | [`COPY INTO <table>`](https://docs.snowflake.com/en/sql-reference/sql/copy-into-table) | Emulated |
 | [`CREATE <object>`](https://docs.snowflake.com/en/sql-reference/sql/create) | Not supported |
-| [`CREATE <object> ... CLONE`](https://docs.snowflake.com/en/sql-reference/sql/create-clone) | Not supported |
+| [`CREATE <object> ... CLONE`](https://docs.snowflake.com/en/sql-reference/sql/create-clone) | Emulated |
 | [`CREATE ACCOUNT`](https://docs.snowflake.com/en/sql-reference/sql/create-account) | Stored only |
 | [`CREATE AGENT`](https://docs.snowflake.com/en/sql-reference/sql/create-agent) | Stored only |
 | [`CREATE AGGREGATION POLICY`](https://docs.snowflake.com/en/sql-reference/sql/create-aggregation-policy) | Stored only |

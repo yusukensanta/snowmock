@@ -458,6 +458,19 @@ pub enum Compiled {
         /// The table whose columns are copied.
         source: ObjName,
     },
+    /// `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] name CLONE source`
+    CreateTableClone {
+        /// Table name (one to three parts).
+        name: ObjName,
+        /// What to do if it exists.
+        mode: CreateMode,
+        /// Permanent, transient or temporary.
+        kind: TableKind,
+        /// Comment, which wins over the source's.
+        comment: Option<String>,
+        /// The table that is cloned.
+        source: ObjName,
+    },
     /// `DROP { DATABASE | SCHEMA | TABLE } [IF EXISTS] name`
     Drop {
         /// What to drop.
@@ -727,6 +740,8 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     // As is the word `LINEAR` of a `CREATE TABLE ... CLUSTER BY`.
     let unlinear = ddl::without_cluster_linear(sql);
     let sql = unlinear.as_deref().unwrap_or(sql);
+    // Before the parser, which drops a `CLONE` without a name.
+    ddl::check_clone(sql)?;
     let (mut statements, keys) = match limits::parse_with_keys(sql) {
         Ok(parsed) => parsed,
         Err(e) => return merge::unparsed(sql, e),
@@ -1764,11 +1779,22 @@ mod tests {
         assert!(matches!(compiled("drop database d"), Compiled::Drop { .. }));
     }
 
+    /// `CLONE` is no clause where it is a table's name.
+    #[test]
+    fn clone_as_a_table_name_compiles() {
+        for sql in [
+            "create table d..clone (a int)",
+            "create table d..t like d..clone",
+            "create table t like clone",
+        ] {
+            assert!(compile(sql).is_ok(), "{sql}");
+        }
+    }
+
     #[test]
     fn unsupported_variants_say_so() {
         for sql in [
             "show databases history",
-            "create table t2 clone t",
             "grant database role d.r to role r",
         ] {
             assert_eq!(compile(sql).unwrap_err().code, "SNOWMOCK-0001", "{sql}");
@@ -2090,7 +2116,6 @@ mod tests {
     #[test]
     fn create_table_forms_snowmock_cannot_run_are_rejected() {
         for sql in [
-            "create table t clone u",
             "create table t (a int) like u",
             "create table t with tag (x = 'y') as select 1 as a",
             // Clauses that would be dropped without a word.
