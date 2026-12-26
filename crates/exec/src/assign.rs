@@ -356,8 +356,9 @@ impl Target {
             let length = usize::try_from(length).unwrap_or(usize::MAX);
             // What a VARIANT gave is hexadecimal already.
             let text = field.data_type().is_string();
-            let hex = match storing.binary_input() {
-                Some(encoding) if text => encoding
+            let encoding = if text { storing.binary_input()? } else { None };
+            let hex = match encoding {
+                Some(encoding) => encoding
                     .stored(from)
                     .map_err(|e| self.failed(column, engine_error(&e)))?,
                 _ => Arc::clone(from),

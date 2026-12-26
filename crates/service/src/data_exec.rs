@@ -375,7 +375,7 @@ impl CatalogExec<'_> {
             time_zone: crate::time_zone(self.session_parameters),
             week_start: crate::week_start(self.session_parameters),
             week_of_year_policy: crate::week_of_year_policy(self.session_parameters),
-            formats: crate::formats(self.session_parameters).for_loading(self.loading),
+            formats: crate::formats(self.session_parameters).for_texts(self.texts),
         }
     }
 
@@ -680,20 +680,8 @@ impl CatalogExec<'_> {
         // A field of a staged CSV file is read as bytes as a COPY does it
         // (recorded 2026-12-26).
         let mut time = self.statement_time();
-        let csv = tables
-            .iter()
-            .filter(|t| crate::stage_exec::has_csv_fields(t))
-            .count();
-        if csv > 0 {
-            let bytes = |i: &usize| matches!(input.columns[*i].ty, SfType::Binary { .. });
-            if csv < tables.len() && time.formats.reads_binary() && positions.iter().any(bytes) {
-                // Which of them a text comes from isn't known here.
-                return Err(SfError::not_supported(
-                    "INSERT into a BINARY column from a staged CSV file and another table, \
-                     with a BINARY_INPUT_FORMAT other than HEX",
-                ));
-            }
-            time.formats = time.formats.for_loading(true);
+        if let Some(texts) = crate::stage_exec::texts_of(&tables) {
+            time.formats = time.formats.for_texts(texts);
         }
         let insert = |sql: &str, positions: Vec<usize>, tables: Vec<TableInput>| {
             let planning = self.planning(stack_for(sql, &tables));

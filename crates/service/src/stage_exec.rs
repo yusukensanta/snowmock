@@ -15,7 +15,7 @@ mod parquet;
 mod query;
 pub(crate) mod unload;
 
-pub(crate) use query::has_csv_fields;
+pub(crate) use query::texts_of;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -24,7 +24,7 @@ use snowmock_catalog::object_types::{self, ObjectType};
 use snowmock_catalog::{CatalogObject, LoadedFile, ObjectKey, Table};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value, civil};
 use snowmock_exec::load::{self, Compression, CsvFormat, JsonFormat};
-use snowmock_exec::{ColumnSpec, HeldColumn, HeldTable, SessionFormats};
+use snowmock_exec::{ColumnSpec, HeldColumn, HeldTable, SessionFormats, Texts};
 use snowmock_sql::stage::resolve_staged_arguments;
 use snowmock_sql::stage::{
     CopyField, CopyInto, CopyItem, Get, InferSchema, List, OptionValue, Options, Put, PutLocation,
@@ -1187,9 +1187,13 @@ impl Loading<'_> {
         }
     }
 
-    /// Whether the values are fields of a CSV file.
-    fn csv(&self) -> bool {
-        !self.parquet && !self.objects()
+    /// What the values are that are text.
+    fn texts(&self) -> Texts {
+        if self.parquet || self.objects() {
+            Texts::Session
+        } else {
+            Texts::Csv
+        }
     }
 
     /// Whether the records are objects, as in a JSON file.
@@ -2177,7 +2181,7 @@ impl CatalogExec<'_> {
                 .join(", "),
             vec!["?"; into.columns.len()].join(", ")
         );
-        self.with_held(binds, Vec::new(), into.csv())
+        self.with_held(binds, Vec::new(), into.texts())
             .run_insert_text(&sql)
     }
 
@@ -2199,7 +2203,7 @@ impl CatalogExec<'_> {
         let held = self.held_records((plan, columns), cells, read, false)?;
         let from = records_from(alias);
         let binds = self.binds;
-        let insert = self.with_held(binds, vec![held], read.csv());
+        let insert = self.with_held(binds, vec![held], read.texts());
         let texts = insert.text_items(plan, columns, &from)?;
         let items = inserted_items(plan, columns, (read.objects(), read.parquet), &texts);
         let sql = format!(
@@ -2350,12 +2354,12 @@ impl CatalogExec<'_> {
     }
 
     /// This statement's context with other binds and the tables `held`.
-    /// `loading`: for the texts of a CSV file.
+    /// `texts`: what it stores.
     fn with_held<'b>(
         &'b mut self,
         binds: &'b BTreeMap<usize, Bind>,
         held: Vec<HeldTable>,
-        loading: bool,
+        texts: Texts,
     ) -> CatalogExec<'b> {
         CatalogExec {
             store: self.store,
@@ -2364,7 +2368,7 @@ impl CatalogExec<'_> {
             binds,
             context: &mut *self.context,
             session_parameters: self.session_parameters,
-            loading,
+            texts,
             variables: self.variables,
             now: self.now,
             large: self.large,
@@ -3824,7 +3828,16 @@ pub(crate) mod tests {
         ] {
             check(sql, "SNOWMOCK-0001");
         }
-        check("INSERT INTO b SELECT s FROM texts", "414243");
+        for (sql, want) in [
+            ("INSERT INTO b SELECT s FROM texts", "414243"),
+            (
+                "INSERT INTO b SELECT x.$1::binary FROM @s/b64 x, texts",
+                "414243",
+            ),
+            ("INSERT INTO b SELECT y.$1 FROM @s/b64 x, @s/hex y", "4142"),
+        ] {
+            check(sql, want);
+        }
         // Bytes of a file are no text.
         let bytes = Arc::new(arrow::array::BinaryArray::from(vec![&b"AB"[..]]));
         let bytes = bytes as arrow::array::ArrayRef;

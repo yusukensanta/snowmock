@@ -108,8 +108,8 @@ pub(crate) struct CatalogExec<'a> {
     /// Session-level parameter values (sent at login or set by `ALTER
     /// SESSION`), by upper-case name.
     pub session_parameters: &'a std::collections::BTreeMap<String, String>,
-    /// Whether this is the `INSERT` that a `COPY` consists of.
-    pub loading: bool,
+    /// What the texts are that it stores, for the `INSERT` of a `COPY`.
+    pub texts: snowmock_exec::Texts,
     /// The session's variables, for `$name` inside queries.
     pub variables: &'a crate::variables::Variables,
     /// The statement's start time, from the service's clock. The engine's

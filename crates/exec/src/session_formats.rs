@@ -24,6 +24,8 @@ use arrow::array::timezone::Tz;
 use arrow::datatypes::{DataType, Field};
 use datafusion::error::Result;
 
+use snowmock_core::{SfError, SfResult};
+
 use crate::format_funcs::{self, Target};
 use crate::sized::Encoding;
 use crate::variant::typed::Typed;
@@ -32,6 +34,18 @@ use crate::{StatementTime, ltz, timestamp_tz};
 /// What the text of a date, time or timestamp begins with that snowmock wrote
 /// for itself.
 pub const OWN_TEXT: char = '\u{1}';
+
+/// Where the texts come from that a statement stores in its columns.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Texts {
+    /// From anywhere but a CSV file: the session says how they are bytes.
+    #[default]
+    Session,
+    /// From a CSV file, whose format says so: as hexadecimal.
+    Csv,
+    /// Some from a CSV file and some not, and it isn't known which.
+    Mixed,
+}
 
 /// The formats of a session; `None` is the default.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -46,9 +60,7 @@ pub struct SessionFormats {
     tz_output: Option<String>,
     binary_input: Option<Encoding>,
     binary_base64: bool,
-    /// Whether text goes from a file into the columns of a `COPY`. The file
-    /// format says how it is read as bytes there, and not the session.
-    loading: bool,
+    texts: Texts,
 }
 
 impl SessionFormats {
@@ -82,14 +94,14 @@ impl SessionFormats {
                 _ => None,
             },
             binary_base64: value("BINARY_OUTPUT_FORMAT").eq_ignore_ascii_case("base64"),
-            loading: false,
+            texts: Texts::Session,
         }
     }
 
-    /// These formats for storing the texts of a file ([`Self::loading`]).
+    /// These formats for storing `texts`.
     #[must_use]
-    pub fn for_loading(self, loading: bool) -> Self {
-        Self { loading, ..self }
+    pub fn for_texts(self, texts: Texts) -> Self {
+        Self { texts, ..self }
     }
 
     /// Whether a cast reads text as bytes in another way than as hexadecimal.
@@ -115,7 +127,7 @@ impl SessionFormats {
             time_input: self.time_input.clone(),
             timestamp_input: self.timestamp_input.clone(),
             binary_input: self.binary_input,
-            loading: self.loading,
+            texts: self.texts,
             ..Self::default()
         }
     }
@@ -193,8 +205,21 @@ impl<'a> Storing<'a> {
     }
 
     /// As [`SessionFormats::binary_input`], for a value that is stored.
-    pub(crate) fn binary_input(&self) -> Option<Encoding> {
-        self.formats.binary_input.filter(|_| !self.formats.loading)
+    ///
+    /// # Errors
+    /// `SNOWMOCK-0001` if it depends on where the text comes from, which isn't
+    /// known.
+    pub(crate) fn binary_input(&self) -> SfResult<Option<Encoding>> {
+        let encoding = self.formats.binary_input;
+        match self.formats.texts {
+            Texts::Session => Ok(encoding),
+            Texts::Csv => Ok(None),
+            Texts::Mixed if encoding.is_none() => Ok(None),
+            Texts::Mixed => Err(SfError::not_supported(
+                "text for a BINARY column from a staged CSV file beside another table, with a \
+                 BINARY_INPUT_FORMAT other than HEX (a cast to BINARY works)",
+            )),
+        }
     }
 
     /// As [`SessionFormats::input`].

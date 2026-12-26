@@ -121,7 +121,7 @@ pub use assign::{Refused, Target, refused};
 pub use held::{HeldColumn, HeldTable};
 pub use merge::{Merge, MergeAction, Merged};
 pub use sequence::Sequences;
-pub use session_formats::{OWN_TEXT, SessionFormats};
+pub use session_formats::{OWN_TEXT, SessionFormats, Texts};
 pub use table::ScanStats;
 use table::{ScanCounter, SnowTable};
 

@@ -528,7 +528,7 @@ pub(super) fn read_as(
     storing: &Storing,
 ) -> SfResult<ArrayRef> {
     let format = match target {
-        "BINARY" => storing.binary_input().map(encoding_name),
+        "BINARY" => storing.formats().binary_input().map(encoding_name),
         target => temporal(target).and_then(|target| storing.input(target)),
     };
     let texts = texts(from, |v| {
