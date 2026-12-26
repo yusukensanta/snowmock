@@ -488,3 +488,25 @@ fn differences_compared_with_an_interval() {
         assert_eq!(column(&svc, &token, &sql), want, "{filter}");
     }
 }
+
+/// What the comparison doesn't take: a sum of differences, which could wrap, and
+/// a value that changes each time it is read.
+#[test]
+fn differences_that_are_not_compared() {
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create sequence s",
+        "create table t (a timestamp_ntz)",
+    ] {
+        column(&svc, &token, sql);
+    }
+    for sql in [
+        "select sum(a - a) > interval '0' day from t",
+        "select d > interval '1' day from (select a - a d from t)",
+        "select dateadd(day, s.nextval, a) - a between interval '1' day and interval '2' day from t",
+    ] {
+        let error = svc.execute(&token, sql).err().unwrap().error;
+        assert_eq!(error.code, "SNOWMOCK-0001", "{sql}: {error}");
+    }
+}

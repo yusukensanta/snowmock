@@ -281,6 +281,36 @@ impl VisitorMut for Normalize<'_> {
     }
 }
 
+/// Whether `expr` reads a sequence or a random number.
+fn changes_each_time(expr: &Expr) -> bool {
+    const RANDOM: [&str; 9] = [
+        "random",
+        "uniform",
+        "randstr",
+        "normal",
+        "uuid_string",
+        "seq1",
+        "seq2",
+        "seq4",
+        "seq8",
+    ];
+    sqlparser::ast::visit_expressions(expr, |e| {
+        let changes = match e {
+            Expr::Function(f) => RANDOM.contains(&f.name.to_string().to_ascii_lowercase().as_str()),
+            Expr::CompoundIdentifier(ids) => ids
+                .last()
+                .is_some_and(|id| id.value.eq_ignore_ascii_case("nextval")),
+            _ => false,
+        };
+        if changes {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
+}
+
 /// `x BETWEEN INTERVAL … AND …` as its two comparisons, which `snowmock-exec`
 /// can read an interval in.
 fn between_intervals(expr: &mut Expr) {
@@ -294,7 +324,8 @@ fn between_intervals(expr: &mut Expr) {
         return;
     };
     let is_interval = |e: &Expr| matches!(e, Expr::Function(f) if f.name.to_string() == INTERVAL);
-    if !is_interval(low) && !is_interval(high) {
+    // The value is written twice, so it must give the same each time.
+    if (!is_interval(low) && !is_interval(high)) || changes_each_time(value) {
         return;
     }
     let compare = |op, bound: &Expr| Expr::BinaryOp {

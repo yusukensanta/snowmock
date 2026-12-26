@@ -322,7 +322,7 @@ fn shown(expr: &Expr, schema: &DFSchema) -> Result<String> {
     })
 }
 
-/// A comparison of the difference of two timestamps with an `INTERVAL` whose
+/// A comparison of a subtraction of two timestamps with an `INTERVAL` whose
 /// unit is outside its text (recorded, #577): the engine's difference beside a
 /// duration of the same length.
 fn compared(expr: &RawBinaryExpr, schema: &DFSchema) -> Result<Option<Expr>> {
@@ -344,7 +344,10 @@ fn compared(expr: &RawBinaryExpr, schema: &DFSchema) -> Result<Option<Expr>> {
     let DataType::Duration(TimeUnit::Nanosecond) = ty else {
         return Ok(None);
     };
-    if unit.is_empty() {
+    // The subtraction itself: the engine's sum of differences wraps past 292
+    // years, and a column could hold one.
+    let subtracted = matches!(difference, Expr::BinaryExpr(b) if b.op == Operator::Minus);
+    if unit.is_empty() || !subtracted {
         return Ok(None);
     }
     let (ScalarValue::Int64(Some(amount)), part) = typed(text, unit)? else {
