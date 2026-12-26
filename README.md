@@ -114,6 +114,29 @@ python clients/python/examples/load_csv.py
 # [('Ada', Decimal('24.99')), ('Lin', Decimal('42.50'))]
 ```
 
+## Snowflake CLI
+
+`snow` connects like any other client. In `config.toml` (which `snow` wants readable by you only, `chmod 600`):
+
+```toml
+[connections.snowmock]
+account = "snowmock"
+user = "tester"
+host = "127.0.0.1"
+port = 8080          # the port snowmock listens on
+protocol = "http"
+```
+
+snowmock accepts any password; give one in `SNOWFLAKE_CONNECTIONS_SNOWMOCK_PASSWORD`, then:
+
+```sh
+snow sql -c snowmock -q "create database d; create schema d.s; create stage d.s.files"
+snow stage copy -c snowmock people.csv @d.s.files
+snow object list table -c snowmock --database d --schema s
+```
+
+Not working yet: `snow stage execute` (`EXECUTE IMMEDIATE FROM`), `snow object create` (the REST API under `/api/v2`), and `snow sql --format json` or `json_ext` of a `BINARY` value, on which `snow` fails because snowmock answers in the JSON result format. See #878.
+
 ## What works
 
 | Area | State |
@@ -123,7 +146,10 @@ python clients/python/examples/load_csv.py
 | Terraform provider | Tested in CI with warehouses, account roles, users and grants |
 | Go driver (2.4.1) | Tested in CI with queries, errors and file transfers |
 | dbt (dbt-core 1.12.8, dbt-snowflake 1.12.6) | Tested in CI with seeds, views, tables, incremental models (microbatch too), snapshots, data and unit tests, `docs generate` and `clone` |
-| Snowflake CLI, other clients | Not tested |
+| Snowflake CLI (`snow` 3.36.0) | Tested in CI with `connection`, `sql`, `stage` and `object list`, `describe` and `drop`; `stage execute` and `object create` don't work ([below](#snowflake-cli)) |
+| SQLAlchemy (snowflake-sqlalchemy 2.1.0, with pandas and Alembic) | Tested in CI with Core and ORM statements, reflection, `MergeInto`, `CopyIntoStorage`, `read_sql`/`to_sql` and a migration |
+| Snowpark for Python (1.60.0) | Tested in CI with DataFrame operations, `save_as_table`, `merge`, `update`, `delete`, `cache_result`, asynchronous queries, reading a stage with a schema and closing a session. Python UDFs and stored procedures are refused; `to_pandas` differs without Arrow results (#880); reading a stage without a schema, `write_pandas(auto_create_table=True)` and other gaps are in #870 |
+| Other clients | Not tested |
 | Databases, schemas, tables, views, `CREATE TABLE … AS SELECT`, `LIKE` and `CLONE`, `SHOW`, `DESCRIBE`, `INFORMATION_SCHEMA` | Works, with gaps ([views](docs/internals/views-and-ctas.md), [information schema](docs/internals/information-schema.md)) |
 | Queries (joins, CTEs, window functions, `QUALIFY`, `PIVOT`), `INSERT`, `UPDATE`, `DELETE`, `MERGE` | Works, with gaps ([merge](docs/internals/merge.md), [joins](docs/internals/joins.md)) |
 | Number types, casts, arithmetic, sequences, `AUTOINCREMENT` | Compared with a real account; [differences](docs/compatibility.md) are listed |

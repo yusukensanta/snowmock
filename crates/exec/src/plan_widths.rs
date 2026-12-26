@@ -20,7 +20,7 @@
 use std::sync::Arc;
 
 use arrow::datatypes::Field;
-use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, DFSchemaRef, JoinType, NullEquality};
 use datafusion::error::Result;
 use datafusion::logical_expr::expr::{Alias, WindowFunction};
@@ -28,6 +28,7 @@ use datafusion::logical_expr::{
     Cast, Expr, Join, LogicalPlan, Projection, Union, Window, WindowFunctionDefinition,
 };
 
+use crate::ltz::{input_schema, map_named};
 use crate::widths::{self, Rule, Width};
 use crate::{outer_refs, recursive_types, set_numbers};
 
@@ -52,7 +53,7 @@ pub(crate) fn widest(plan: LogicalPlan) -> Result<LogicalPlan> {
     let plan = set_numbers::flatten(plan)?;
     outer_refs::transform_up(plan, |node| {
         Ok(Transformed::yes(
-            match set_numbers::as_texts(node)?.recompute_schema()? {
+            match retagged(set_numbers::as_texts(node)?)?.recompute_schema()? {
                 LogicalPlan::Union(union) => {
                     let union = set_numbers::union(union)?;
                     LogicalPlan::Union(Union {
@@ -85,6 +86,15 @@ pub(crate) fn widest(plan: LogicalPlan) -> Result<LogicalPlan> {
         ))
     })
     .map(|t| t.data)
+}
+
+/// `node`, over inputs already widened, with the scales of its conditionals
+/// read again ([`widths::retagged`]).
+fn retagged(node: LogicalPlan) -> Result<LogicalPlan> {
+    // Every node: a scalar subquery gives a time to a node whose inputs have
+    // none.
+    let schema = input_schema(&node)?;
+    map_named(node, |e| e.transform_up(|e| widths::retagged(e, &schema))).map(|t| t.data)
 }
 
 /// `plan` with the branches of its `UNION`s cast to the type of a time or

@@ -29,7 +29,7 @@ use arrow::datatypes::{
 use snowmock_core::{SfError, SfResult, civil};
 
 use crate::variant::json::{self, Duplicates, Json};
-pub use crate::variant::json::{BrokenFile, Readable};
+pub use crate::variant::json::{BrokenFile, Readable, Shape};
 
 /// How a staged file is compressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -745,6 +745,12 @@ impl JsonFormat {
 pub fn json(text: &str, format: JsonFormat) -> Result<Vec<JsonRecord>, BrokenFile> {
     let values = json::records(text, format.duplicates(), format.strip_outer_array)?;
     Ok(values.into_iter().map(|v| format.record(v)).collect())
+}
+
+/// [`json::shapes`] of a file.
+#[must_use]
+pub fn json_shapes(text: &str, format: JsonFormat) -> Vec<(Shape, usize)> {
+    json::shapes(text, format.duplicates(), format.strip_outer_array)
 }
 
 /// Every broken value of a file, in its order.
