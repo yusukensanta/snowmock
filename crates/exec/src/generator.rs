@@ -2,8 +2,8 @@
 //! 2026-12-26).
 //!
 //! `ROWCOUNT` is an expression of constants. A fraction is cut off, and NULL or
-//! no `ROWCOUNT` gives no row. `TIMELIMIT` alone gives none either: Snowflake
-//! generates rows for that long, and how many is chance.
+//! no `ROWCOUNT` gives no row. With a `TIMELIMIT` and no `ROWCOUNT`, Snowflake
+//! makes rows for that long, and how many is chance: snowmock refuses it.
 
 use std::any::Any;
 use std::fmt;
@@ -47,7 +47,7 @@ impl RelationPlanner for Planner {
         let TableFactor::TableFunction { expr, alias } = relation else {
             return Ok(RelationPlanning::Original(Box::new(relation)));
         };
-        let Some(count) = row_count(&expr) else {
+        let Some((count, time)) = limits(&expr) else {
             let relation = TableFactor::TableFunction { expr, alias };
             return Ok(RelationPlanning::Original(Box::new(relation)));
         };
@@ -56,8 +56,20 @@ impl RelationPlanner for Planner {
                 let count = context.sql_to_expr(count, &DFSchema::empty())?;
                 rows_of(count)?
             }
-            None => 0,
+            None => None,
         };
+        if rows.is_none()
+            && let Some(time) = time
+        {
+            let time = context.sql_to_expr(time, &DFSchema::empty())?;
+            if !matches!(&time, Expr::Literal(value, _) if value.is_null()) {
+                let what = "GENERATOR with a TIMELIMIT and no ROWCOUNT";
+                return Err(DataFusionError::External(Box::new(SfError::not_supported(
+                    what,
+                ))));
+            }
+        }
+        let rows = rows.unwrap_or(0);
         let table = provider_as_source(Arc::new(Rows(rows)));
         let plan = LogicalPlanBuilder::scan("generator", table, None)?.build()?;
         Ok(RelationPlanning::Planned(Box::new(PlannedRelation::new(
@@ -66,10 +78,9 @@ impl RelationPlanner for Planner {
     }
 }
 
-/// The last `ROWCOUNT` of a `GENERATOR`, or `None` within if it has none; `None` if
-/// `expr` is something else.
-#[allow(clippy::option_option)] // says both
-fn row_count(expr: &SqlExpr) -> Option<Option<SqlExpr>> {
+/// The last `ROWCOUNT` and `TIMELIMIT` of a `GENERATOR`, each if it has one;
+/// `None` if `expr` is something else.
+fn limits(expr: &SqlExpr) -> Option<(Option<SqlExpr>, Option<SqlExpr>)> {
     let SqlExpr::Function(f) = expr else {
         return None;
     };
@@ -77,21 +88,23 @@ fn row_count(expr: &SqlExpr) -> Option<Option<SqlExpr>> {
         return None;
     }
     let FunctionArguments::List(list) = &f.args else {
-        return Some(None);
+        return Some((None, None));
     };
-    let mut named = list.args.iter().rev().filter_map(|arg| match arg {
-        FunctionArg::Named {
-            name,
-            arg: FunctionArgExpr::Expr(value),
-            ..
-        } if name.value.eq_ignore_ascii_case("rowcount") => Some(value.clone()),
-        _ => None,
-    });
-    Some(named.next())
+    let named = |wanted: &str| {
+        list.args.iter().rev().find_map(|arg| match arg {
+            FunctionArg::Named {
+                name,
+                arg: FunctionArgExpr::Expr(value),
+                ..
+            } if name.value.eq_ignore_ascii_case(wanted) => Some(value.clone()),
+            _ => None,
+        })
+    };
+    Some((named("rowcount"), named("timelimit")))
 }
 
-/// The number of rows that `count` asks for.
-fn rows_of(count: Expr) -> Result<u64> {
+/// The number of rows that `count` asks for, or `None` if it is NULL.
+fn rows_of(count: Expr) -> Result<Option<u64>> {
     let failed = |code: &str, what: String| {
         let message = format!("SQL compilation error:\n{what}");
         DataFusionError::External(Box::new(SfError::new(code, "22023", message)))
@@ -105,7 +118,7 @@ fn rows_of(count: Expr) -> Result<u64> {
         return Err(failed("001015", what));
     };
     if value.is_null() {
-        return Ok(0);
+        return Ok(None);
     }
     if !value.data_type().is_numeric() {
         let name = mixed_bytes::type_name(&count, &DFSchema::empty())?;
@@ -122,7 +135,7 @@ fn rows_of(count: Expr) -> Result<u64> {
             _ => 0,
         },
     };
-    u64::try_from(whole).map_err(|_| {
+    u64::try_from(whole).map(Some).map_err(|_| {
         let what = format!(
             "Invalid value [{whole}] for function 'GENERATOR', parameter rowcount:  must be non-negative."
         );

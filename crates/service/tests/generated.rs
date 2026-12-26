@@ -93,6 +93,18 @@ fn generator_makes_rows_without_a_column() {
         ),
         ("select count(*) x from table(generator())", "0"),
         (
+            "select count(*) x from table(generator(timelimit => null))",
+            "0",
+        ),
+        (
+            "select count(*) x from table(generator(timelimit => 1))",
+            "SNOWMOCK-0001 GENERATOR with a TIMELIMIT and no ROWCOUNT is not supported by snowmock yet",
+        ),
+        (
+            "select count(*) x from table(generator(rowcount => null, timelimit => 1))",
+            "SNOWMOCK-0001 GENERATOR with a TIMELIMIT and no ROWCOUNT is not supported by snowmock yet",
+        ),
+        (
             "select count(*) x from table(generator(rowcount => 5, timelimit => 1))",
             "5",
         ),
