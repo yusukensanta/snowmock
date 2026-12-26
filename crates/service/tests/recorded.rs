@@ -188,7 +188,9 @@ fn comparable(answer: &str) -> String {
     let answer = answer
         .split(" Your primary role")
         .next()
-        .unwrap_or_default();
+        .unwrap_or_default()
+        // A message can end in a line break (`003320`), which a script can't.
+        .trim_end();
     if let Some(rest) = answer.strip_prefix("ERR 904 42000 ")
         && let Some((_, name)) = rest.split_once('\n')
     {
@@ -322,6 +324,7 @@ recorded! {
     object_construct_star
     positional_columns
     qualified_in_subquery
+    rename_column
     select_aliases
     select_star
     set_all
