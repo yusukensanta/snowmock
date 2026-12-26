@@ -17,8 +17,8 @@ use datafusion::error::Result;
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::utils::merge_schema;
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ExprSchemable, LogicalPlan, Operator, ReturnFieldArgs, ScalarFunctionArgs,
-    ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, Expr, ExprSchemable, GroupingSet, LogicalPlan, Operator, ReturnFieldArgs,
+    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion::optimizer::AnalyzerRule;
 
@@ -64,6 +64,18 @@ impl Rule {
         })
     }
 
+    /// [`Self::wrapped`], under the name that `expr` had.
+    fn named(
+        &self,
+        expr: Expr,
+        schema: &DFSchema,
+        names: &NamePreserver,
+    ) -> Result<Transformed<Expr>> {
+        let name = names.save(&expr);
+        let expr = self.wrapped(expr, schema)?;
+        Ok(expr.update_data(|e| name.restore(e)))
+    }
+
     fn node(&self, plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
         let mut schema = merge_schema(&plan.inputs());
         if let LogicalPlan::TableScan(scan) = &plan {
@@ -74,9 +86,33 @@ impl Rule {
         }
         let names = NamePreserver::new(&plan);
         let plan = plan.map_expressions(|expr| {
-            let name = names.save(&expr);
-            let expr = self.wrapped(expr, &schema)?;
-            Ok(expr.update_data(|e| name.restore(e)))
+            // A grouping set takes no name of its own: each key in it keeps its.
+            let Expr::GroupingSet(set) = expr else {
+                return self.named(expr, &schema, &names);
+            };
+            let mut changed = false;
+            let mut keys = |keys: Vec<Expr>| {
+                keys.into_iter()
+                    .map(|key| {
+                        let key = self.named(key, &schema, &names)?;
+                        changed |= key.transformed;
+                        Ok(key.data)
+                    })
+                    .collect::<Result<Vec<_>>>()
+            };
+            let set = match set {
+                GroupingSet::Rollup(list) => GroupingSet::Rollup(keys(list)?),
+                GroupingSet::Cube(list) => GroupingSet::Cube(keys(list)?),
+                GroupingSet::GroupingSets(lists) => {
+                    GroupingSet::GroupingSets(lists.into_iter().map(keys).collect::<Result<_>>()?)
+                }
+            };
+            let expr = Expr::GroupingSet(set);
+            Ok(if changed {
+                Transformed::yes(expr)
+            } else {
+                Transformed::no(expr)
+            })
         })?;
         if plan.transformed {
             plan.map_data(LogicalPlan::recompute_schema)

@@ -49,6 +49,30 @@ fn computed_nans_are_one_value() {
         ),
         ("select count(*) from i where p - q > 0", "2"),
         ("select sum(k) from i group by -(p - q)", "3"),
+        (
+            "select count(*) from n group by rollup(x * 1) order by 1",
+            "1; 4; 5",
+        ),
+        (
+            "select count(*) from n group by cube(-x) order by 1",
+            "1; 4; 5",
+        ),
+        (
+            "select count(*) from n group by grouping sets ((x + 1), (k)) order by 1",
+            "1; 1; 1; 1; 1; 1; 4",
+        ),
+        (
+            "select grouping(x + 1) from n group by rollup(x + 1) order by 1",
+            "0; 0; 1",
+        ),
+        (
+            "select sum(k * x) from n where k = 5 group by rollup(x + x) order by 1",
+            "Float(5.0); Float(5.0)",
+        ),
+        (
+            "select (x + 1) * 2 from n where k = 5 group by rollup(x + 1) order by 1",
+            "Float(4.0); Null",
+        ),
     ] {
         let got = match svc.execute(&token, sql) {
             Ok(out) => {
