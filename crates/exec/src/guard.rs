@@ -776,6 +776,7 @@ fn tried_call(mut call: ScalarFunction, schema: &DFSchema) -> Result<Transformed
         call.func.name(),
         "to_date"
             | "snowmock_divide"
+            | "snowmock_divide_cut"
             | "snowmock_modulo"
             | "snowmock_cast_varchar"
             | "snowmock_cast_binary"
@@ -794,7 +795,7 @@ fn tried_call(mut call: ScalarFunction, schema: &DFSchema) -> Result<Transformed
             Transformed::yes(Expr::TryCast(TryCast::new(text, DataType::Date32)))
         }
         // `NULLIF` doesn't take the `FLOAT` -0 for 0.
-        ("snowmock_divide" | "snowmock_modulo", [_, by, ..])
+        ("snowmock_divide" | "snowmock_divide_cut" | "snowmock_modulo", [_, by, ..])
             if by.is_numeric() && !by.is_floating() && call.args[1].as_literal().is_none() =>
         {
             let by = call.args.remove(1);
@@ -855,7 +856,7 @@ fn is_strict(name: &str) -> bool {
         || FUNCTIONS.iter().any(|f| f.0 == name)
 }
 
-const STRICT: [&str; 35] = [
+const STRICT: [&str; 36] = [
     crate::number_format::NAME,
     crate::number_text::FLOAT,
     float_step::CEIL,
@@ -881,6 +882,7 @@ const STRICT: [&str; 35] = [
     "snowmock_subtract",
     "snowmock_multiply",
     "snowmock_divide",
+    "snowmock_divide_cut",
     "snowmock_modulo",
     "round",
     "trunc",
@@ -1520,7 +1522,7 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         Some(arg.downcast_ref::<Literal>()?.value())
     };
     match name {
-        "snowmock_divide" | "snowmock_modulo"
+        "snowmock_divide" | "snowmock_divide_cut" | "snowmock_modulo"
             if numbers && call.args().get(1).is_some_and(nonzero) =>
         {
             Class::Edge
@@ -1557,7 +1559,9 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         "sqrt" | "power" if call.args().first().is_some_and(not_negative) => Class::Plain,
         "power" if literal(1).is_some_and(is_whole) => Class::Plain,
         "split_part" if call.args().get(2).is_some_and(nonzero) => Class::Text,
-        "snowmock_divide" | "snowmock_modulo" | "split_part" => Class::Domain,
+        "snowmock_divide" | "snowmock_divide_cut" | "snowmock_modulo" | "split_part" => {
+            Class::Domain
+        },
         "acos" | "asin" => Class::Angle,
         _ if domains::is_one(name) => Class::Domain,
         _ if domains::is_tried(name) => Class::Plain,
