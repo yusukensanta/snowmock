@@ -415,7 +415,7 @@ mod tests {
                 "CHANGES",
             ),
             (
-                "select id from t start with id = 1 connect by id = prior id + 1",
+                "select id from t start with id = 1 connect by nocycle id = prior id",
                 "CONNECT BY",
             ),
             ("select id from t for share", "FOR SHARE"),

@@ -79,11 +79,6 @@ ERR SNOWMOCK-0001
 > select id from ~h connect by parent = id
 ERR SNOWMOCK-0001
 
-> select id from ~h start with id = 1 connect by parent = prior id and name <> 'a'
-ERR SNOWMOCK-0001
-
-> select id, connect_by_root name from ~h start with id = 1 connect by parent = prior id
-ERR SNOWMOCK-0001
 
 > CREATE TABLE ~ht AS SELECT *, level AS l FROM ~h START WITH id = 1 CONNECT BY parent = PRIOR id
 ok
@@ -109,9 +104,6 @@ ERR SNOWMOCK-0001
 > select id from ~h start with id = 1 connect by parent = prior id order by h.id
 ERR SNOWMOCK-0001
 
-> select id, sys_connect_by_path(name, '/') from ~h start with id = 1 connect by parent = prior id
-ERR SNOWMOCK-0001
-
 > select level+1, (level), iff(level = 1, 'r', 'c') from ~h start with id = 1 connect by parent = prior id order by 1, 3
 [{"(LEVEL)":1,"IFF(LEVEL = 1, 'R', 'C')":"r","LEVEL+1":2},{"(LEVEL)":2,"IFF(LEVEL = 1, 'R', 'C')":"c","LEVEL+1":3},{"(LEVEL)":2,"IFF(LEVEL = 1, 'R', 'C')":"c","LEVEL+1":3},{"(LEVEL)":3,"IFF(LEVEL = 1, 'R', 'C')":"c","LEVEL+1":4}]
 
@@ -122,6 +114,43 @@ snowmock: ERR SNOWMOCK-0001
 > select object_construct(h.*) as o from ~h as h start with id = 1 connect by parent = prior id
 []
 snowmock: ERR SNOWMOCK-0001
+
+> select id, connect_by_root name, connect_by_root id as r, sys_connect_by_path(name, '/') from ~h start with id in (1, 2) connect by parent = prior id order by 4
+[{"ID":2,"NAME":"a","R":2,"SYS_CONNECT_BY_PATH(NAME, '/')":"/a"},{"ID":4,"NAME":"a","R":2,"SYS_CONNECT_BY_PATH(NAME, '/')":"/a/c"},{"ID":1,"NAME":"root","R":1,"SYS_CONNECT_BY_PATH(NAME, '/')":"/root"},{"ID":2,"NAME":"root","R":1,"SYS_CONNECT_BY_PATH(NAME, '/')":"/root/a"},{"ID":4,"NAME":"root","R":1,"SYS_CONNECT_BY_PATH(NAME, '/')":"/root/a/c"},{"ID":3,"NAME":"root","R":1,"SYS_CONNECT_BY_PATH(NAME, '/')":"/root/b"}]
+
+> select id, sys_connect_by_path(name, '-') p from ~h start with id = 1 connect by parent = prior id order by p desc
+[{"ID":3,"P":"-root-b"},{"ID":4,"P":"-root-a-c"},{"ID":2,"P":"-root-a"},{"ID":1,"P":"-root"}]
+
+> select id, sys_connect_by_path(name, 'a') p from ~h start with id = 1 connect by parent = prior id order by id
+[{"ID":1,"P":"aroot"},{"ID":2,"P":"arootaa"},{"ID":3,"P":"arootab"},{"ID":4,"P":"arootaaac"}]
+
+> select id, upper(sys_connect_by_path(name, '/')) || '!' p, level from ~h start with id = 1 connect by parent = prior id order by id
+[{"ID":1,"LEVEL":1,"P":"/ROOT!"},{"ID":2,"LEVEL":2,"P":"/ROOT/A!"},{"ID":3,"LEVEL":2,"P":"/ROOT/B!"},{"ID":4,"LEVEL":3,"P":"/ROOT/A/C!"}]
+
+> select id, sys_connect_by_path(parent, '/') p, sys_connect_by_path(name, '') e from ~h start with id = 1 connect by parent = prior id order by id
+[{"E":"root","ID":1,"P":null},{"E":"roota","ID":2,"P":null},{"E":"rootb","ID":3,"P":null},{"E":"rootac","ID":4,"P":null}]
+
+> select *, connect_by_root id as r, sys_connect_by_path(id, ',') as p from ~h start with id = 2 connect by parent = prior id order by id
+[{"ID":2,"NAME":"a","P":",2","PARENT":1,"R":2},{"ID":4,"NAME":"c","P":",2,4","PARENT":2,"R":2}]
+
+> select id, level from ~h start with id = 1 connect by parent = prior id and name <> 'a' order by id
+[{"ID":1,"LEVEL":1},{"ID":3,"LEVEL":2}]
+
+> select id, level from ~h start with id = 1 connect by parent = prior id and prior name <> 'a' order by id
+[{"ID":1,"LEVEL":1},{"ID":2,"LEVEL":2},{"ID":3,"LEVEL":2}]
+
+> select id, level from ~h start with id = 1 connect by parent = prior id + 0 order by id
+[{"ID":1,"LEVEL":1},{"ID":2,"LEVEL":2},{"ID":3,"LEVEL":2},{"ID":4,"LEVEL":3}]
+
+> select id, level from ~h start with id = 1 connect by prior id = parent or prior id = id - 3 order by id, level
+[{"ID":1,"LEVEL":1},{"ID":2,"LEVEL":2},{"ID":3,"LEVEL":2},{"ID":4,"LEVEL":2},{"ID":4,"LEVEL":3}]
+snowmock: ERR SNOWMOCK-0001
+
+> select id, level from ~h start with id = 1 connect by parent >= prior id and id > prior id and prior id < 3 order by id, level
+[{"ID":1,"LEVEL":1},{"ID":2,"LEVEL":2},{"ID":3,"LEVEL":2},{"ID":4,"LEVEL":2},{"ID":4,"LEVEL":3}]
+
+> select id from ~cyc start with id = 1 connect by parent = prior id or prior id is null
+ERR SNOWMOCK-0001
 
 > CREATE TABLE ~bin (id INT, b BINARY)
 ok
@@ -143,3 +172,18 @@ ERR SNOWMOCK-0001
 
 > select id, level from ~odd start with id = 3 connect by parent = prior id order by id
 [{"ID":3,"LEVEL":1},{"ID":4,"LEVEL":2}]
+
+> select id, connect_by_root name from ~h start with id = 1 connect by parent = prior id order by name, id
+[{"ID":1,"NAME":"root"},{"ID":2,"NAME":"root"},{"ID":3,"NAME":"root"},{"ID":4,"NAME":"root"}]
+
+> CREATE TABLE ~z (id INT, parent INT)
+ok
+
+> INSERT INTO ~z VALUES (1, NULL)
+[{"#rows inserted":1}]
+
+> select id from ~z start with id = 1 connect by prior parent is null
+ERR SNOWMOCK-0001
+
+> select id from ~z start with id = 1 connect by id = prior id and prior parent is null
+ERR SNOWMOCK-0001
