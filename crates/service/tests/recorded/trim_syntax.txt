@@ -1,0 +1,22 @@
+> select trim(both ' ' from '  z  ')
+ERR 1003 42000 SQL compilation error:
+syntax error: TRIM
+
+> select trim(leading ' ' from '  z  ')
+ERR 1003 42000 SQL compilation error:
+syntax error: TRIM
+
+> select trim(trailing from '  z  ')
+ERR 1003 42000 SQL compilation error:
+syntax error: TRIM
+
+> select trim(both from '  z  ')
+ERR 1003 42000 SQL compilation error:
+syntax error: TRIM
+
+> select trim(' ' from '  z  ')
+ERR 1003 42000 SQL compilation error:
+syntax error: TRIM
+
+> select trim('  z  ', ' ') a, trim('  z  ') b
+[{"A":"z","B":"z"}]

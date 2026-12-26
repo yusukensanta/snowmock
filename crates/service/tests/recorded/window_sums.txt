@@ -1,0 +1,26 @@
+> create table ~n (x number(10,2), g int, i int)
+ok
+
+> insert into ~n values (1.5,1,1)
+[{"#rows inserted":1}]
+
+> create table ~t4 as select sum(x) over () a, sum(x) over (partition by g order by i) b, sum(case when g>0 then 1 else 0 end) over () d, sum(x + x) over () l, x / sum(x) over () m from ~n
+ok
+
+> describe table ~t4
+A NUMBER(22,2) null
+B NUMBER(22,2) null
+D NUMBER(13,0) null
+L NUMBER(23,2) null
+M NUMBER(18,8) null
+
+> create table ~t5 as select sum(sum(x)) over () a, sum(x) b, sum(x) / sum(sum(x)) over () c, sum(max(x)) over () h, sum(sum(x)) over (order by g) l, sum(case when g>0 then 1 else 0 end) m from ~n group by g
+ok
+
+> describe table ~t5
+A NUMBER(34,2) null
+B NUMBER(22,2) null
+C NUMBER(30,8) null
+H NUMBER(22,2) null
+L NUMBER(34,2) null
+M NUMBER(13,0) null

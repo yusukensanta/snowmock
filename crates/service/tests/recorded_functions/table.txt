@@ -92,7 +92,6 @@ select u.a, sum(x) from u, table(tf(u.a)) group by u.a order by 1
 => [[1,1],[2,3]] NUMBER(38,0), NUMBER(38,0)
 select count(*) from table(tf(2)) p join table(tf(3)) q on p.x = q.x
 => [[2]] NUMBER(18,0)
-snowmock: [[2]] NUMBER(38,0)
 select * from table(tf((select max(a) from u))) order by 1
 => [[1,"one"],[2,"two"]] NUMBER(38,0), VARCHAR(134217728)
 select (select max(x) from table(tf(2)))

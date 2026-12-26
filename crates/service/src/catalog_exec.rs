@@ -29,6 +29,7 @@ use crate::gate::{Lane, Turn};
 use crate::info_schema::{missing, no_privileges};
 use crate::{Column, SessionContext};
 
+mod unchanged;
 mod view_rules;
 
 /// Every database gets this schema when it is created.
