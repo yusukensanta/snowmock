@@ -1239,10 +1239,17 @@ impl Plan {
     async fn of(df: DataFrame) -> SfResult<Self> {
         let schema = Arc::new(df.schema().as_arrow().clone());
         let context = Arc::new(df.task_ctx());
+        let refused = correlated::is_refused(df.logical_plan());
         let root = df.create_physical_plan().await;
         Ok(Self {
             schema,
-            root: root.map_err(|e| engine_error(&e))?,
+            root: root.map_err(|e| match engine_error(&e) {
+                // The engine finds no column there, or has no join for it.
+                e if refused && (e.code == "000904" || e.code.starts_with("SNOWMOCK")) => {
+                    correlated::unsupported()
+                }
+                e => e,
+            })?,
             context,
         })
     }
@@ -1330,6 +1337,9 @@ fn engine_error(e: &DataFusionError) -> SfError {
     let text = snowmock_sql::without_hidden(&e.to_string());
     if let Some(sf) = cast::error(&text) {
         return sf;
+    }
+    if let Some(error) = correlated::unknown_qualifier(&text) {
+        return error;
     }
     if let Some(rest) = text.split("No field named ").nth(1) {
         return names::invalid_identifier(&written_name(rest));
