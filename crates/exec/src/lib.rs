@@ -982,7 +982,7 @@ fn context(
     let mut planners = first_planners(time, &date_part);
     planners.insert(0, variant_planner);
     planners.insert(0, Arc::new(interval::Planner::new(time)));
-    planners.insert(0, Arc::new(tz_compare::Planner));
+    planners.insert(0, Arc::new(tz_compare::Planner::new(&time.time_zone)));
     let builder = SessionStateBuilder::new()
         .with_config(parser_config().with_extension(arguments))
         .with_expr_planners(planners)
@@ -1102,6 +1102,31 @@ fn register_aliased(ctx: &SessionContext) -> SfResult<()> {
     Ok(())
 }
 
+/// The columns as the partitions have them. A `ROLLBACK`, or a write that
+/// began before `SET NOT NULL`, can leave a NULL in a `NOT NULL` column:
+/// there are no transactions that would keep them apart. The engine must not
+/// be told that there is none, or it answers `IS NULL` without looking.
+fn as_stored(t: &TableInput) -> Vec<ColumnSpec> {
+    let has_null = |column: &ColumnSpec| {
+        t.partitions.iter().any(|p| {
+            let by_id = p.columns.iter().any(|c| c.id != 0);
+            p.columns.iter().any(|c| {
+                let same = if by_id {
+                    c.id == column.id
+                } else {
+                    c.name == column.name
+                };
+                same && c.null_count > 0
+            })
+        })
+    };
+    let mut columns = t.columns.clone();
+    for column in &mut columns {
+        column.nullable = column.nullable || has_null(column);
+    }
+    columns
+}
+
 /// Makes a table known to `ctx` under its three-part name.
 fn register(
     ctx: &SessionContext,
@@ -1112,7 +1137,7 @@ fn register(
     let fills = t.columns.iter().map(|c| fill(ctx, c)).collect();
     let [db, sc, name] = &t.name;
     let table = SnowTable::new(
-        table_schema(&t.columns)?,
+        table_schema(&as_stored(t))?,
         t.columns.iter().map(|c| (c.id, c.name.clone())).collect(),
         fills,
         t.partitions.clone(),
@@ -1171,7 +1196,7 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     {
         SessionContext::register_udaf(ctx, function);
     }
-    for function in events::functions() {
+    for function in events::functions().into_iter().chain(shift::functions()) {
         SessionContext::register_udwf(ctx, function);
     }
     for function in collecting::functions() {
@@ -1390,6 +1415,11 @@ impl Plan {
     async fn of(df: DataFrame) -> SfResult<Self> {
         let schema = Arc::new(df.schema().as_arrow().clone());
         let context = Arc::new(df.task_ctx());
+        if correlated::repeats_rows(df.logical_plan()) {
+            return Err(SfError::not_supported(
+                "a LATERAL with DISTINCT or GROUP BY whose condition on the outer row is not an =",
+            ));
+        }
         let refused = correlated::is_refused(df.logical_plan());
         let root = df.create_physical_plan().await;
         Ok(Self {

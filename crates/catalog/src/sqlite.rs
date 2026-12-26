@@ -290,6 +290,8 @@ struct StoredColumn {
     /// Absent in tables stored before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     declared: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dropped_default: Option<String>,
 }
 
 fn sql_err(e: &rusqlite::Error) -> SfError {
@@ -433,6 +435,7 @@ fn table_from_raw(raw: RawTable) -> SfResult<Table> {
                 comment: c.comment,
                 identity: c.identity,
                 declared: c.declared,
+                dropped_default: c.dropped_default,
             })
         })
         .collect::<SfResult<Vec<_>>>()?;
@@ -485,6 +488,7 @@ fn columns_json(table: &Table) -> SfResult<String> {
             comment: c.comment.clone(),
             identity: c.identity,
             declared: c.declared.clone(),
+            dropped_default: c.dropped_default.clone(),
         })
         .collect();
     serde_json::to_string(&stored).map_err(|e| SfError::internal(e.to_string()))

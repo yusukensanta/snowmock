@@ -195,6 +195,34 @@ impl ExprPlanner for Planner {
                         *a = cast(a.clone(), ty.clone());
                     }
                 }
+                // A time or timestamp has the scale of the widest argument,
+                // `NULLIF` that of its first (recorded 2026-12-26, #840).
+                let mut temporal = false;
+                for a in &expr.args {
+                    let ty = a.type_of(schema)?;
+                    temporal |= matches!(ty, DataType::Time64(_) | DataType::Timestamp(..));
+                }
+                if temporal {
+                    let counted = if expr.func.name() == "nullif" {
+                        1
+                    } else {
+                        expr.args.len()
+                    };
+                    let width = width_of(&expr.args[..counted.min(expr.args.len())], schema)?;
+                    // The first argument of `NULLIF` can be a string or a
+                    // `NULL`, whose length is no scale.
+                    if matches!(
+                        width,
+                        Some(Width::Time(_) | Width::Ltz(_) | Width::Ntz(_) | Width::Mixed(_))
+                    ) {
+                        let call = ScalarFunction::new_udf(expr.func, expr.args);
+                        return Ok(PlannerResult::Planned(format_funcs::tag(
+                            &self.width,
+                            Expr::ScalarFunction(call),
+                            width,
+                        )));
+                    }
+                }
                 return Ok(PlannerResult::Original(expr));
             }
             _ => return Ok(PlannerResult::Original(expr)),

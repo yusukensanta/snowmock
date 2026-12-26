@@ -326,10 +326,11 @@ fn a_timestamp_tz_is_compared_by_its_instant() {
             "select count(*)::varchar from v group by rollup (t) order by count(*)",
             "1,1,3,5",
         ),
+        // The smallest offset (this query was recorded 2026-12-26, #221).
         (
             "select coalesce(t::varchar, '-') || ' ' || count(*) || grouping(t) from v \
              group by grouping sets ((t), ()) order by grouping(t), t",
-            "2020-01-01 09:00:00.000 Z 10,2020-01-01 10:00:00.000 Z 30,- 10,- 51",
+            "2020-01-01 09:00:00.000 Z 10,2020-01-01 02:00:00.000 -0800 30,- 10,- 51",
         ),
         (
             "select t::varchar from v where id <> 2 and id <> 4 group by t order by t",

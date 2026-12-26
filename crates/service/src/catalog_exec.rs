@@ -6,6 +6,8 @@
 //! context side effects Snowflake has (for example, `CREATE DATABASE` makes the
 //! new database current).
 
+mod alter_column;
+
 use std::cell::{Cell, RefCell};
 
 use snowmock_catalog::constraint::{self, Constraint, ConstraintKind, Renamed};
@@ -177,6 +179,7 @@ fn of_a_view(change: &TableChange, view: &str) -> Option<SfError> {
             Some(found_type("VIEW", "TABLE"))
         }
         TableChange::CommentColumns(_)
+        | TableChange::AlterColumns(_)
         | TableChange::AddConstraint(_)
         | TableChange::AlterConstraint { .. }
         | TableChange::DropConstraint(_) => Some(SfError::new(
@@ -2009,6 +2012,25 @@ impl CatalogExec<'_> {
         Ok(())
     }
 
+    /// `ALTER TABLE … RENAME TO`: gives `table` its new name.
+    fn rename_table(&mut self, table: &mut Table, new: &ObjName) -> SfResult<()> {
+        // An unqualified new name stays in the table's own schema.
+        let (new_db, new_schema, new_name) = match new.0.as_slice() {
+            [n] => (table.database.clone(), table.schema.clone(), n.clone()),
+            _ => self.resolve_table(new, "ALTER TABLE")?,
+        };
+        let own = (&table.database, &table.schema, &table.name);
+        if own == (&new_db, &new_schema, &new_name) {
+            let name = format!("{new_db}.{new_schema}.{new_name}");
+            return Err(already_exists(&name));
+        }
+        self.check_rename_onto_view(table.kind, [&new_db, &new_schema, &new_name])?;
+        table.database = new_db;
+        table.schema = new_schema;
+        table.name = new_name;
+        Ok(())
+    }
+
     fn alter_table(
         &mut self,
         name: &ObjName,
@@ -2045,8 +2067,12 @@ impl CatalogExec<'_> {
         let mut renamed_column = None;
         // A unique key that a primary key took the place of.
         let mut replaced = None;
+        let mut status = None;
         for change in changes {
             match change {
+                TableChange::AlterColumns(columns) => {
+                    status = alter_column::alter_columns(&mut table, &partitions, columns)?;
+                }
                 TableChange::AddColumn {
                     mut column,
                     keys,
@@ -2092,22 +2118,7 @@ impl CatalogExec<'_> {
                 | TableChange::ViewColumnComments(comments) => {
                     comment_columns(&mut table, comments, if_exists)?;
                 }
-                TableChange::RenameTo(new) => {
-                    // An unqualified new name stays in the table's own schema.
-                    let (new_db, new_schema, new_name) = match new.0.as_slice() {
-                        [n] => (table.database.clone(), table.schema.clone(), n.clone()),
-                        _ => self.resolve_table(&new, "ALTER TABLE")?,
-                    };
-                    let own = (&table.database, &table.schema, &table.name);
-                    if own == (&new_db, &new_schema, &new_name) {
-                        let name = format!("{new_db}.{new_schema}.{new_name}");
-                        return Err(already_exists(&name));
-                    }
-                    self.check_rename_onto_view(table.kind, [&new_db, &new_schema, &new_name])?;
-                    table.database = new_db;
-                    table.schema = new_schema;
-                    table.name = new_name;
-                }
+                TableChange::RenameTo(new) => self.rename_table(&mut table, &new)?,
             }
         }
         // After all of them: a column that doesn't exist is the earlier error
@@ -2121,7 +2132,7 @@ impl CatalogExec<'_> {
         }
         let names = [renamed, renamed_column];
         self.store_altered([d, s, t], table, names, replaced)?;
-        Ok(Output::status(SUCCESS))
+        Ok(status.map_or_else(|| Output::status(SUCCESS), |s| Output::status(&s)))
     }
 
     fn use_(&mut self, target: UseTarget) -> SfResult<Output> {

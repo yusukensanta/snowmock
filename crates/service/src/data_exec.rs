@@ -100,8 +100,13 @@ fn bind_literal(bind: &Bind, row: Option<usize>) -> SfResult<BindLiteral> {
         (Some(r), Some(values)) => values.get(r).cloned().flatten(),
         _ => bind.value.clone(),
     };
-    let (_, v) = bind.convert(value.as_deref())?;
-    literal(v)
+    let (ty, v) = bind.convert(value.as_deref())?;
+    match ty {
+        SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. } => {
+            crate::variables::typed_literal(ty, &v)
+        }
+        _ => literal(v),
+    }
 }
 
 /// What a session answers to context functions: their values, and the roles in
@@ -124,6 +129,7 @@ fn spec(t: &Table) -> Vec<ColumnSpec> {
             fill: c
                 .default
                 .clone()
+                .or_else(|| c.dropped_default.clone())
                 .filter(|d| snowmock_catalog::sequence::default_sequence(d).is_none()),
         })
         .collect()
