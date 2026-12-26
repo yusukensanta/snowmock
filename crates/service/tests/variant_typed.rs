@@ -841,3 +841,58 @@ fn a_repeated_key_is_one_key() {
         ),
     ]);
 }
+
+/// Recorded 2026-12-26.
+#[test]
+fn a_timestamp_ltz_is_printed_in_the_zone_of_the_session_that_reads_it() {
+    let (svc, t) = session();
+    for sql in [
+        "create table lz (l variant, a array, o object)",
+        "insert into lz select to_variant('2024-02-29 01:02:03.5'::timestamp_ltz), array_construct('2024-02-29 01:02:03.5'::timestamp_ltz, 1), object_construct('k', '2024-02-29 01:02:03.5'::timestamp_ltz)",
+        "alter session set timezone = 'Asia/Tokyo'",
+    ] {
+        svc.execute(&t, sql).unwrap();
+    }
+    let at = "2024-02-29 18:02:03.500 +0900";
+    for (sql, want) in [
+        (
+            "select l, a, o, max(l) from lz group by l, a, o",
+            format!("\"{at}\"|[\"{at}\",1]|{{\"k\": \"{at}\"}}|\"{at}\""),
+        ),
+        (
+            "select l::varchar, l || 'x', get(a, 0)::varchar from lz",
+            format!("{at}|{at}x|{at}"),
+        ),
+        (
+            "select to_json(l), to_json(o), a::varchar from lz",
+            format!("\"{at}\"|{{\"k\":\"{at}\"}}|[\"{at}\",1]"),
+        ),
+        ("select array_to_string(a, ',') from lz", format!("{at},1")),
+        (
+            "select coalesce(l, 'x'), upper(l), concat_ws('|', l, 'b'), greatest(l, 'x') from lz",
+            format!("{at}|{at}|{at}|b|x"),
+        ),
+        (
+            "select l like '%+0900', l in ('2024-02-29 18:02:03.500 +0900'), length(l)::varchar from lz",
+            "T|T|29".to_string(),
+        ),
+        (
+            "select 'a' r union all select l from lz order by 1",
+            format!("100078 String '{at}' is too long and would be truncated"),
+        ),
+        (
+            "select s from (select 'a'::varchar s union all select l from lz) order by 1",
+            format!("{at};a"),
+        ),
+        (
+            "select f.value::varchar from lz, lateral flatten(a) f where f.index = 0",
+            at.to_string(),
+        ),
+        (
+            "select l = to_variant('2024-02-29 18:02:03.5'::timestamp_ltz), l::timestamp_ntz::varchar from lz",
+            "T|2024-02-29 18:02:03.500".to_string(),
+        ),
+    ] {
+        assert_eq!(answer(&svc, &t, sql).replace("{  ", "{"), want, "{sql}");
+    }
+}

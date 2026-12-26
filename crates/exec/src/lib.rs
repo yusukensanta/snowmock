@@ -405,11 +405,12 @@ impl Engine {
             let ctx = context(&storage, &tables, &counter, &time)?;
             sequence::register(&ctx, sequences);
             let plan = Plan::new(&ctx, &sql, &time.time_zone, &[]).await?;
-            Ok((plan, tables, counter))
+            let zone = ltz::zone(&time.time_zone).map_err(|e| engine_error(&e))?;
+            Ok((plan, tables, counter, zone))
         };
-        self.run(planning, plan, |(plan, tables, counter)| async move {
+        self.run(planning, plan, |(plan, tables, counter, zone)| async move {
             let (schema, batches) = plan.collect().await?;
-            let mut res = result(&schema, &batches, &tables)?;
+            let mut res = result(&schema, &batches, &tables, zone)?;
             res.scan = counter.stats();
             Ok(res)
         })
@@ -1187,6 +1188,7 @@ fn result(
     schema: &SchemaRef,
     batches: &[RecordBatch],
     tables: &[TableInput],
+    zone: Tz,
 ) -> SfResult<QueryResult> {
     let columns = columns(schema, tables)?;
     let mut rows = Vec::new();
@@ -1195,7 +1197,7 @@ fn result(
             rows.push(
                 b.columns()
                     .iter()
-                    .map(|col| value_at(col, i))
+                    .map(|col| value_at(col, i, zone))
                     .collect::<SfResult<Vec<_>>>()?,
             );
         }
@@ -1290,8 +1292,8 @@ fn nanos(unit: TimeUnit, v: i64) -> i128 {
     }
 }
 
-/// One cell as a snowmock value.
-fn value_at(col: &ArrayRef, i: usize) -> SfResult<Value> {
+/// One cell as a snowmock value, for a session with the time zone `zone`.
+fn value_at(col: &ArrayRef, i: usize, zone: Tz) -> SfResult<Value> {
     if col.is_null(i) {
         return Ok(Value::Null);
     }
@@ -1339,7 +1341,7 @@ fn value_at(col: &ArrayRef, i: usize) -> SfResult<Value> {
         }
         DataType::Null => Value::Null,
         t if variant::Kind::of(t).is_some() => {
-            variant::display_at(col, i)?.map_or(Value::Null, Value::Text)
+            variant::display_at(col, i, Some(zone))?.map_or(Value::Null, Value::Text)
         }
         t if timestamp_tz::is_timestamp_tz(t) => {
             let s = col.as_struct();

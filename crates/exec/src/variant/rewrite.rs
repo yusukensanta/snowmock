@@ -482,12 +482,22 @@ fn resolve(mut expr: Expr, schema: &DFSchema, zone: &str) -> Result<Transformed<
                 implicit::conditional(&mut f.args.iter_mut().collect::<Vec<_>>(), schema)?;
                 changed |= before != f.args;
             }
-            if changed && let Some(Expr::ScalarFunction(inner)) = f.args.first_mut() {
-                set_zone(inner, zone);
+            if changed {
+                for arg in &mut f.args {
+                    *arg = zoned(std::mem::take(arg), zone)?;
+                }
             }
             changed |= set_zone(f, zone);
             if takes_values(f.func.name()) {
                 changed |= instants(&mut f.args, schema, zone)?;
+            }
+            // These print the value.
+            if matches!(f.func.name(), "to_json" | "parse_json" | "array_to_string")
+                && let Some(value) = f.args.first_mut()
+                && kind(value, schema)?.is_some()
+            {
+                *value = ltz_call(std::mem::take(value), zone);
+                changed = true;
             }
             return Ok(Transformed::new_transformed(expr, changed));
         }
@@ -502,7 +512,7 @@ fn resolve(mut expr: Expr, schema: &DFSchema, zone: &str) -> Result<Transformed<
             }
             let mut changed = read_variant(&mut like.expr, As::Text, schema);
             changed |= read_variant(&mut like.pattern, As::Text, schema);
-            return Ok(Transformed::new_transformed(expr, changed));
+            return Ok(Transformed::new_transformed(zoned(expr, zone)?, changed));
         }
         Expr::AggregateFunction(f) => {
             let mut changed = order_keys(&mut f.params.order_by, schema)?;
@@ -759,7 +769,7 @@ fn cast_to(value: Expr, to: &DataType, length: Option<usize>, zone: &str) -> Res
     let Some(name) = target(to) else {
         return Err(refused("a set operation of a VARIANT and this type"));
     };
-    let text = scalar_call(value, name);
+    let text = zoned(scalar_call(value, name), zone)?;
     if to.is_string() {
         let length = length.and_then(|n| i64::try_from(n).ok());
         return Ok(match length {
@@ -767,7 +777,7 @@ fn cast_to(value: Expr, to: &DataType, length: Option<usize>, zone: &str) -> Res
             None => text,
         });
     }
-    zoned(Expr::Cast(Cast::new(Box::new(text), to.clone())), zone)
+    Ok(Expr::Cast(Cast::new(Box::new(text), to.clone())))
 }
 
 /// `union` with each column of one type where a `VARIANT` meets another.

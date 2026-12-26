@@ -191,11 +191,21 @@ fn text_at(column: &StructArray, i: usize) -> Option<&str> {
     (column.is_valid(i) && texts.is_valid(i)).then(|| texts.value(i))
 }
 
-/// The text a driver receives for row `i` of a semi-structured column.
-pub(crate) fn display_at(column: &ArrayRef, i: usize) -> SfResult<Option<String>> {
-    text_at(column.as_struct(), i)
-        .map(|text| json::read(text).map(|v| v.pretty()))
-        .transpose()
+/// The text a driver receives for row `i` of a semi-structured column, in a
+/// session with the time zone `zone`; without one, as the value was written.
+pub(crate) fn display_at(
+    column: &ArrayRef,
+    i: usize,
+    zone: Option<Tz>,
+) -> SfResult<Option<String>> {
+    let Some(text) = text_at(column.as_struct(), i) else {
+        return Ok(None);
+    };
+    let mut value = json::read(text)?;
+    if let Some(zone) = zone {
+        value.show_in(zone);
+    }
+    Ok(Some(value.pretty()))
 }
 
 /// `100071`: a value whose kind does not convert to `target`.
