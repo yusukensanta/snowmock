@@ -97,7 +97,7 @@ A few calls per function don't prove that it is right, so `measured` doesn't rai
 
 ## Milestones
 
-The state was checked on 2026-12-24 with version 0.14.10. ✅ is done, 🟡 is partly done and ⬜ is missing. Objects that are only stored count as partly done.
+The state was checked on 2026-12-26 on `main`, after version 0.14.13. ✅ is done, 🟡 is partly done and ⬜ is missing. Objects that are only stored count as partly done.
 
 ### M0 Foundations 🟡
 
@@ -114,7 +114,7 @@ Done when v0.1.0 is published and the coverage page is live. Both are met.
 - ✅ Storing the definitions of most other object types
 - ⬜ Recorded driver traffic to test against (#15, #36)
 
-Done when the Node.js suite passes and 50% of commands are at L1 or higher. Both are met (513 of 799 commands).
+Done when the Node.js suite passes and 50% of commands are at L1 or higher. Both are met (530 of 782 commands).
 
 ### M2 Storage and execution (#21) 🟡
 
@@ -125,7 +125,8 @@ Done when the Node.js suite passes and 50% of commands are at L1 or higher. Both
 - ✅ Views in queries, `CREATE TABLE … AS SELECT` and `LIKE` ([views and CTAS](internals/views-and-ctas.md))
 - 🟡 Materialized views: only their definition is stored
 - 🟡 `PUT`, `GET`, `LIST`, `REMOVE`, `COPY INTO <table>` and `COPY INTO <location>` for CSV, JSON and Parquet files in internal stages, with `write_pandas`, and queries over staged files ([stages](internals/stages.md))
-- ⬜ Answers from metadata alone, `EXPLAIN`, `GET_QUERY_OPERATOR_STATS`
+- 🟡 `EXPLAIN`, with a plan of snowmock's own ([EXPLAIN](internals/explain.md))
+- ⬜ Answers from metadata alone, `GET_QUERY_OPERATOR_STATS`
 
 Done when a query profile shows pruned partitions.
 
@@ -135,10 +136,11 @@ Done when a query profile shows pruned partitions.
 - 🟡 Functions: many string, numeric and window functions work, and a few have other result types or lack argument forms (#384)
 - 🟡 Snowflake's error codes
 - ✅ `DATEADD` and `DATEDIFF` ([date arithmetic](internals/date-arithmetic.md))
-- ⬜ `TO_NUMBER`, `LISTAGG` and many other common functions
+- 🟡 `TO_NUMBER`, `LISTAGG` and many other common functions work; [coverage.md](coverage.md) lists those that don't, such as the geospatial ones
 - ✅ Format strings in `TO_CHAR`, `TO_DATE` and `TO_TIMESTAMP` (#355)
 - 🟡 `VARIANT`, `OBJECT` and `ARRAY` columns, `PARSE_JSON`, casts, path access, the constructors, `ARRAY_AGG` and `FLATTEN` ([semi-structured](internals/semi-structured.md), [ADR 0012](adr/0012-semi-structured-values-as-json-text.md)); compared, ordered and grouped as recorded on Snowflake (#425), with about 50 array and object functions; dates, times, timestamps and binary keep their type in a value (#426)
-- ⬜ `TABLE(…)` functions, `PIVOT`, `TOP`, `LIKE ANY`
+- ✅ `PIVOT`, `UNPIVOT`, `TOP`, `LIKE ANY` and `LIKE ALL`
+- 🟡 `TABLE(…)` functions: `FLATTEN`, `SPLIT_TO_TABLE`, `GENERATOR`, `RESULT_SCAN` and functions written in SQL; those of `INFORMATION_SCHEMA` are missing
 - 🟡 Functions written in SQL can be called ([SQL functions](internals/sql-functions.md)). Those in other languages are stored, and can't be called
 - 🟡 Snowflake Scripting: `EXECUTE IMMEDIATE`, blocks, and procedures and functions whose body is a block ([scripting](internals/scripting.md)); procedures in other languages and `EXECUTE IMMEDIATE FROM` are missing ([ADR 0015](adr/0015-snowflake-scripting.md))
 - ⬜ Conformance runner and cases
@@ -156,7 +158,7 @@ Done when 60% of the core conformance cases pass.
 - ⬜ Time Travel and retention periods
 - ⬜ Reading streams
 - 🟡 Transactions: `BEGIN`, `COMMIT`, `ROLLBACK` and autocommit off undo a session's changes ([transactions](internals/transactions.md)); isolation between sessions is missing
-- 🟡 Client suites: Python is done, Go is missing
+- ✅ Client suites: Python, Node.js, Go, JDBC, dbt and Terraform run in CI
 - ⬜ Model tests for storage
 
 Done when the storage model tests and the Python and Go suites pass.
@@ -199,7 +201,7 @@ Milestones describe areas, not a strict order. Decided on 2026-12-24:
 
 1. **Wrong answers:** functions marked `differs` in the registry (#384), and every other open issue about a silently wrong result.
 2. **Basic SQL:** common functions, starting with those of dates. Views and `CREATE TABLE … AS` are done.
-3. **The rest of M2,** then `VARIANT` and `FLATTEN`, then transactions and Time Travel.
+3. **The rest of M2,** then `VARIANT` and `FLATTEN`, then transactions and Time Travel. `VARIANT` and `FLATTEN` work since.
 4. **M5 to M8.**
 
 Rare query shapes are filed. They are fixed early only when they stop the server or return wrong rows.
