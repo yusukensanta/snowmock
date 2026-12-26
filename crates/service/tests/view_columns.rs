@@ -141,5 +141,5 @@ fn show_columns_and_describe_keep_the_list_of_the_create() {
     svc.execute(&token, "alter view vw rename to vx").unwrap();
     assert_eq!(of_view(&svc, &token, "VX").len(), 1);
     svc.execute(&token, "drop view vx").unwrap();
-    assert!(of_view(&svc, &token, "VX").is_empty());
+    assert_eq!(of_view(&svc, &token, "VX"), [] as [String; 0]);
 }
