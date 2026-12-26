@@ -225,3 +225,38 @@ fn a_hash_or_a_comment_opener_in_a_name_a_string_or_a_path_is_taken() {
         }
     }
 }
+
+/// A stage path keeps quotes, brackets and commas, and a `file://` path has no
+/// escapes: what follows one is still checked, and what is inside one is not.
+#[test]
+fn the_check_splits_paths_as_the_stage_statements_do() {
+    for sql in [
+        "remove @s/a' /* oops",
+        "remove @s/a\"b /* oops",
+        "put 'file://C:\\temp\\' @s /* oops",
+        "get @s 'file://C:\\temp\\' /* oops",
+        "put file://1'@s/my dir' /* oops",
+        "copy into t from @s/o'brien.csv /* oops",
+    ] {
+        let (code, _, message) = refusal(sql);
+        assert_eq!(code, "001003", "{sql}: {message}");
+        assert!(message.contains("parse error"), "{sql}: {message}");
+    }
+    let (svc, token) = session();
+    for sql in [
+        "get @s 'file://C:\\temp\\' pattern='.*#.*'",
+        "put file://1'@s/my dir#1' overwrite=true",
+        "put file://1'@\"D\".public.\"S\"/dir#' overwrite=true",
+        "copy into t from @s/o'brien.csv file_format=(type=csv field_delimiter='#')",
+        "list @s/a(1#2",
+        "remove @s/report(#1",
+        "list @s/a,b/*c",
+        "select $1 from @s(pattern => '.*#.*')",
+        "select $1 from @s/a (pattern => '/*')",
+        "copy into t from (select $1 from @s (pattern=>'#'))",
+    ] {
+        if let Err(e) = svc.execute(&token, sql) {
+            assert!(e.error.code != "001003", "{sql}: {}", e.error.message);
+        }
+    }
+}

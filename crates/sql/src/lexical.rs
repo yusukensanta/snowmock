@@ -12,9 +12,15 @@ use snowmock_core::{SfError, SfResult};
 /// string, a quoted name, a comment and a stage location.
 pub(crate) fn check(sql: &str) -> SfResult<()> {
     let mut at = 0;
+    // In the statements about stages a path keeps `(` and `,`.
+    let mut staged = None;
     while let Some(c) = sql[at..].chars().next() {
         let rest = &sql[at..];
         at += match c {
+            // A local path in quotes has no escapes (`C:\dir\`).
+            '\'' if starts_with(&rest[1..], "file://") => {
+                rest[1..].find('\'').map_or(rest.len(), |end| end + 2)
+            }
             '\'' => quoted(rest, '\'', true),
             '"' => quoted(rest, '"', false),
             '$' if rest.starts_with("$$") => rest[2..].find("$$").map_or(rest.len(), |end| end + 4),
@@ -30,24 +36,36 @@ pub(crate) fn check(sql: &str) -> SfResult<()> {
                 let found = format!("unexpected '{found}'");
                 return Err(refusal(sql, at, "syntax", &found));
             }
-            '@' => location(rest),
+            '@' => location(rest, staged == Some(true)),
             // A word, so that `$$` inside a name opens no string.
             c if c.is_alphabetic() || c == '_' => {
-                if rest
-                    .get(..7)
-                    .is_some_and(|start| start.eq_ignore_ascii_case("file://"))
-                {
-                    // A local path, as `PUT` and `GET` take it without quotes.
-                    rest.find(char::is_whitespace).unwrap_or(rest.len())
+                let word = rest
+                    .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+                    .unwrap_or(rest.len());
+                staged.get_or_insert_with(|| {
+                    ["put", "get", "list", "ls", "remove", "rm", "copy"]
+                        .iter()
+                        .any(|verb| rest[..word].eq_ignore_ascii_case(verb))
+                });
+                if starts_with(rest, "file://") {
+                    // Without quotes: up to whitespace, or to a location in
+                    // quotes that follows without one, as the Node.js driver
+                    // writes it.
+                    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                    rest[..end].find("'@").unwrap_or(end)
                 } else {
-                    rest.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
-                        .unwrap_or(rest.len())
+                    word
                 }
             }
             c => c.len_utf8(),
         };
     }
     Ok(())
+}
+
+fn starts_with(text: &str, start: &str) -> bool {
+    text.get(..start.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(start))
 }
 
 /// The length of the string or quoted name at the start of `text`. A doubled
@@ -71,18 +89,33 @@ fn line(text: &str) -> usize {
     text.find('\n').unwrap_or(text.len())
 }
 
-/// The length of a stage location, `@stage/path`, which can hold `#` and `/*`.
-fn location(text: &str) -> usize {
+/// The length of a stage location, `@stage/path`, which can hold `#`, `/*` and
+/// quotes. It ends where [`crate::stage`] ends it.
+fn location(text: &str, staged: bool) -> usize {
     let mut at = 1;
+    let mut in_path = false;
     while let Some(c) = text[at..].chars().next() {
         at += match c {
-            '"' => quoted(&text[at..], '"', false),
-            '\'' | ';' | '(' | ')' | ',' => break,
+            '"' if !in_path => quoted(&text[at..], '"', false),
+            ';' | ')' => break,
             c if c.is_whitespace() => break,
-            c => c.len_utf8(),
+            ',' if !staged => break,
+            // The arguments of a location in a query: `@s(PATTERN => '..')`.
+            '(' if !staged || opens_arguments(&text[at + 1..]) => break,
+            c => {
+                in_path |= c == '/';
+                c.len_utf8()
+            }
         };
     }
     at
+}
+
+/// Whether what follows a `(` is `)` or `name =>`.
+fn opens_arguments(text: &str) -> bool {
+    let text = text.trim_start();
+    let after = text.trim_start_matches(|c: char| c.is_ascii_alphabetic() || c == '_');
+    text.starts_with(')') || after.len() < text.len() && after.trim_start().starts_with("=>")
 }
 
 /// Snowflake's error at the byte `offset`: lines from 1, characters from 0.
