@@ -20,19 +20,118 @@
 
 use std::sync::Arc;
 
+use arrow::datatypes::{DECIMAL128_MAX_PRECISION, DataType, FieldRef};
 use datafusion::common::tree_node::Transformed;
 use datafusion::error::Result;
+use datafusion::functions_window::lead_lag::{lag_udwf, lead_udwf};
 use datafusion::logical_expr::expr::{
-    Alias, Case, NullTreatment, WindowFunction, WindowFunctionParams,
+    Alias, Case, Cast, NullTreatment, WindowFunction, WindowFunctionParams,
+};
+use datafusion::logical_expr::function::{
+    ExpressionArgs, PartitionEvaluatorArgs, WindowUDFFieldArgs,
 };
 use datafusion::logical_expr::{
-    Expr, ExprSchemable, LogicalPlan, Projection, Window, WindowFunctionDefinition, col, lit,
+    Expr, ExprSchemable, LimitEffect, LogicalPlan, PartitionEvaluator, Projection, ReversedUDWF,
+    Signature, Volatility, Window, WindowFunctionDefinition, WindowUDF, WindowUDFImpl, col, lit,
 };
+use datafusion::physical_expr::PhysicalExpr;
 
 use crate::widths::{self, Rule, Width};
 
 /// The start of the name that the shift without its default has.
 pub(crate) const VALUE: &str = "__snowmock_shift_value_";
+
+/// `LAG` and `LEAD` as the engine has them, but for the type of a number with a
+/// default: the engine casts the default to the value's type.
+pub(crate) fn functions() -> [WindowUDF; 2] {
+    [lag_udwf(), lead_udwf()].map(|inner| {
+        WindowUDF::from(Shift {
+            inner,
+            signature: Signature::user_defined(Volatility::Immutable),
+        })
+    })
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Shift {
+    inner: Arc<WindowUDF>,
+    signature: Signature,
+}
+
+impl WindowUDFImpl for Shift {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    /// The engine asks while it plans, so whatever is around the call is typed
+    /// for the column's type (recorded, #862).
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        let mut types = types.to_vec();
+        if let [value, _, default] = types.as_mut_slice()
+            && let Some(both) = number_of_both(value, default)
+        {
+            *value = both.clone();
+            *default = both;
+        }
+        Ok(types)
+    }
+
+    fn expressions(&self, args: ExpressionArgs) -> Vec<Arc<dyn PhysicalExpr>> {
+        self.inner.inner().expressions(args)
+    }
+
+    fn partition_evaluator(
+        &self,
+        args: PartitionEvaluatorArgs,
+    ) -> Result<Box<dyn PartitionEvaluator>> {
+        self.inner.inner().partition_evaluator(args)
+    }
+
+    fn field(&self, args: WindowUDFFieldArgs) -> Result<FieldRef> {
+        self.inner.inner().field(args)
+    }
+
+    fn reverse_expr(&self) -> ReversedUDWF {
+        // The other direction with the same types.
+        let [lag, lead] = functions();
+        match self.inner.name() {
+            "lag" => ReversedUDWF::Reversed(Arc::new(lag)),
+            _ => ReversedUDWF::Reversed(Arc::new(lead)),
+        }
+    }
+
+    fn limit_effect(&self, args: &[Arc<dyn PhysicalExpr>]) -> LimitEffect {
+        self.inner.inner().limit_effect(args)
+    }
+}
+
+/// The number type that holds a value of `value` and one of `default`, if
+/// both are numbers of two types.
+fn number_of_both(value: &DataType, default: &DataType) -> Option<DataType> {
+    if value == default || !value.is_numeric() || !default.is_numeric() {
+        return None;
+    }
+    if value.is_floating() || default.is_floating() {
+        return Some(DataType::Float64);
+    }
+    // The digits before the point and after it.
+    let digits = |ty: &DataType| match ty {
+        // The engine writes 1000 as one digit with a scale of -3.
+        DataType::Decimal128(precision, scale) => Some(match u8::try_from(*scale) {
+            Ok(scale) => (precision.saturating_sub(scale), scale),
+            Err(_) => (precision.saturating_add(scale.unsigned_abs()), 0),
+        }),
+        _ => None,
+    };
+    let ((whole, scale), (other_whole, other_scale)) = (digits(value)?, digits(default)?);
+    let (whole, scale) = (whole.max(other_whole), scale.max(other_scale));
+    let precision = (whole + scale).min(DECIMAL128_MAX_PRECISION);
+    Some(DataType::Decimal128(precision, i8::try_from(scale).ok()?))
+}
 
 /// `plan` with each `LAG` and `LEAD` whose default is not a literal planned
 /// as a `CASE` over the shift and a marker shift.
@@ -88,6 +187,14 @@ fn window_rewritten(
         };
         let args = &call.params.args;
         let (value, count, default) = (&args[0], &args[1], &args[2]);
+        // The casts that the engine adds later, without which its `CASE` of a
+        // decimal and a float is a decimal.
+        let both = number_of_both(&value.get_type(&input)?, &default.get_type(&input)?);
+        let as_both = |expr: &Expr| match &both {
+            Some(ty) => Expr::Cast(Cast::new(Box::new(expr.clone()), ty.clone())),
+            None => expr.clone(),
+        };
+        let (value, default) = (&as_both(value), &as_both(default));
         let with = |args: Vec<Expr>| {
             Expr::WindowFunction(Box::new(WindowFunction {
                 fun: call.fun.clone(),

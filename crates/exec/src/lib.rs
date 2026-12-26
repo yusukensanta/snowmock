@@ -1170,7 +1170,7 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     {
         SessionContext::register_udaf(ctx, function);
     }
-    for function in events::functions() {
+    for function in events::functions().into_iter().chain(shift::functions()) {
         SessionContext::register_udwf(ctx, function);
     }
     for function in collecting::functions() {
