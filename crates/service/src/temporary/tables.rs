@@ -278,21 +278,21 @@ impl Tables {
         Ok(grants)
     }
 
-    /// Has the foreign keys here follow a renamed table or key. Returns
-    /// whether it is a temporary one: those of permanent tables mean the
-    /// permanent table of its name.
-    pub(crate) fn follow_renamed(
+    /// The permanent table that the temporary one `name` hides.
+    pub(crate) fn hidden_table(
         &self,
         inner: &dyn MetadataStore,
-        renamed: &Renamed,
-    ) -> SfResult<bool> {
-        let [database, schema, name] = &renamed.new;
-        let here = self.of(inner, (database, schema, name))?.is_some();
-        // Only a permanent table can get the name of one on the other side.
-        let own =
-            here && (renamed.new == renamed.old || inner.table(database, schema, name)?.is_none());
-        self.store.follow_renamed(renamed)?;
-        Ok(own)
+        name: Name<'_>,
+    ) -> SfResult<Option<Table>> {
+        if self.of(inner, name)?.is_none() {
+            return Ok(None);
+        }
+        inner.table(name.0, name.1, name.2)
+    }
+
+    /// Has the foreign keys here follow a renamed table or key.
+    pub(crate) fn follow_renamed(&self, renamed: &Renamed) -> SfResult<()> {
+        self.store.follow_renamed(renamed)
     }
 
     /// A sequence has another name.
@@ -512,6 +512,7 @@ mod tests {
         assert_eq!(code(&f, "drop view v"), "002203");
         f.then("drop table v");
         assert_eq!(code(&f, "truncate table v"), "002203");
+        assert_eq!(code(&f, "drop table v"), "002203");
         f.then("drop view v");
     }
 
@@ -541,6 +542,81 @@ mod tests {
         f.then("alter table p rename to p2");
         assert!(f.texts("show imported keys in table c")[0].contains(&"P2".to_string()));
         assert_eq!(f.texts("show grants on table p").len(), before.len());
+    }
+
+    #[test]
+    fn foreign_keys_mean_the_table_they_were_made_for() {
+        let f = Fixture::new();
+        let parents = |sql: &str| {
+            let rows = f.texts(sql);
+            rows.into_iter().map(|r| r[3].clone()).collect::<Vec<_>>()
+        };
+        f.then("create table p (id int primary key)");
+        f.then("create table c (r int references p (id))");
+        f.then("create temporary table tc (r int references p (id))");
+        f.then("create temporary table p (id int primary key)");
+        f.then("create table c2 (r int references p (id))");
+        // Any change of a table takes out its keys that are dead.
+        f.then("alter table c add column z int");
+        f.then("alter table tc add column z int");
+        assert_eq!(parents("show imported keys in table c"), ["P"]);
+        assert_eq!(f.texts("show exported keys in table p").len(), 1);
+        let count = "select count(*) from information_schema.referential_constraints";
+        assert_eq!(f.texts(count), [["3"]]);
+        f.then("alter table p rename to p2");
+        assert_eq!(parents("show imported keys in table c"), ["P"]);
+        assert_eq!(parents("show imported keys in table tc"), ["P"]);
+        assert_eq!(parents("show imported keys in table c2"), ["P2"]);
+        assert_eq!(f.texts("show exported keys in table p").len(), 2);
+        // The permanent one behind a temporary one of its new name.
+        f.then("create temporary table hides (x int)");
+        f.then("alter table p rename to hides");
+        f.then("alter table c add column y int");
+        assert_eq!(parents("show imported keys in table c"), ["HIDES"]);
+        f.then("drop table hides");
+        assert_eq!(f.texts("show exported keys in table hides").len(), 2);
+    }
+
+    #[test]
+    fn if_not_exists_makes_the_whole_table() {
+        let f = Fixture::new();
+        f.then("create sequence q");
+        let define = "tu (id int primary key, n int default q.nextval)";
+        f.then("create temporary table tu (a int)");
+        f.then(&format!("create table if not exists {define}"));
+        f.then("drop table tu");
+        assert_eq!(f.texts("show primary keys in table tu").len(), 1);
+        f.then("create temporary table if not exists tu (id int primary key)");
+        f.then("alter sequence q rename to q2");
+        assert_eq!(f.texts("show primary keys in table tu").len(), 1);
+        assert_eq!(f.texts("describe table tu").len(), 1);
+        f.then("drop table tu");
+        f.then("insert into tu (id) values (1)");
+        assert_eq!(f.texts("select n from tu"), [["1"]]);
+    }
+
+    /// Statements that wait for the session when it ends don't run: they
+    /// would reach the permanent table.
+    #[test]
+    fn a_closed_session_runs_nothing_more() {
+        for _ in 0..20 {
+            let f = Fixture::new();
+            f.then("insert into t values (1, 'kept')");
+            let other = f.other_session();
+            other.then("create temporary table t (id number, name varchar)");
+            std::thread::scope(|threads| {
+                for _ in 0..4 {
+                    threads.spawn(|| {
+                        for _ in 0..20 {
+                            let _ = other.try_run("delete from t");
+                        }
+                    });
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                other.close();
+            });
+            assert_eq!(f.texts("select id from t"), [["1"]]);
+        }
     }
 
     #[test]

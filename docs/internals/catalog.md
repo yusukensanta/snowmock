@@ -70,7 +70,7 @@ References: [CREATE DATABASE](https://docs.snowflake.com/en/sql-reference/sql/cr
 
 - There is no RBAC yet. Owners are the current role, and `USE ROLE` and `USE WAREHOUSE` accept any name. Grants are stored and shown, and nothing checks them ([grants](grants.md)).
 - `CREATE TABLE ... COPY GRANTS` fails with `SNOWMOCK-0001`. It was accepted and ignored before grants were stored.
-- Temporary tables (`temporary/tables.rs` in `snowmock-service`): the data files of one that is gone stay in the data directory, as those of any dropped table. A role that another session drops or renames keeps its name in the grants on them and as their owner. `UNDROP TABLE` isn't supported for any table.
+- Temporary tables (`temporary/tables.rs` in `snowmock-service`): the data files of one that is gone stay in the data directory, as those of any dropped table. What another session renames or drops keeps its name in them: a role in the grants on them and as their owner, a sequence in a default (`002073` on the next `INSERT`), and a permanent table in a foreign key. A foreign key of a permanent table to a temporary one is removed when another session alters that table. A temporary table that a version before this one stored in the data directory stays there for all sessions until it is dropped. `UNDROP TABLE` isn't supported for any table.
 - `AUTOINCREMENT` / `IDENTITY` columns are described in [sequences](sequences.md). `DESCRIBE TABLE` shows `IDENTITY START n INCREMENT n ORDER|NOORDER` as their default, as Snowflake does.
 - `SHOW ... HISTORY`, `CLONE`, `CREATE TABLE ... AS SELECT`/`LIKE`, check constraints, and most `ALTER TABLE` actions other than add column, drop column, rename, and add, rename and drop constraint are not supported (`SNOWMOCK-0001`).
 - An unqualified target of `ALTER TABLE ... RENAME TO` stays in the table's own schema.
@@ -103,7 +103,7 @@ Recorded 2026-12-26; the statements are in `scripts/record/cases/round2/53_tempo
 - **Names.** A temporary table can be made beside a permanent one of its name, whichever is first and also with `IF NOT EXISTS`. Every statement then means the temporary one. With both there, `CREATE TABLE` is `002002`, `CREATE OR REPLACE TABLE` replaces the permanent one, and `DROP TABLE` takes the temporary one first.
 - **Lists.** `SHOW TABLES` and `SHOW TERSE OBJECTS` have only the temporary one, of the kind `TEMPORARY`; `SHOW TERSE TABLES` says `TABLE`. `INFORMATION_SCHEMA.TABLES` and `COLUMNS` have both.
 - **Renaming.** The name of a permanent table is taken (`002002`), while a permanent table can get the name of a temporary one. A temporary table can go to another schema, and it goes with its schema.
-- **Views.** A temporary table hides a view of its name, and a view can be created beside it. `DROP VIEW` is then `002203`. A view reads the table that its name means in the session that reads it.
+- **Views.** A temporary table hides a view of its name, and a view can be created beside it. `DROP VIEW` is then `002203`, and so is `DROP TABLE` of a view that is not hidden. `DESCRIBE VIEW` shows the temporary table on Snowflake and the view here. A view reads the table that its name means in the session that reads it.
 - **Transactions.** `CREATE` and `DROP` of a temporary table commit an open transaction like any DDL; what is written to one is rolled back like anywhere else.
 - **Files.** The table has its own stage (`@%t`) and its own load history: a file that was loaded into the hidden table is loaded again.
 - **Keys.** A foreign key of a permanent table can refer to a temporary one.

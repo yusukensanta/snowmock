@@ -53,6 +53,10 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     fn hidden_tables(&self, _database: &str) -> SfResult<Vec<(Table, Vec<PartitionMeta>)>> {
         Ok(Vec::new())
     }
+    /// The permanent table that a temporary one of this name hides, if any.
+    fn hidden_table(&self, _database: &str, _schema: &str, _name: &str) -> SfResult<Option<Table>> {
+        Ok(None)
+    }
     /// Replaces an existing table's definition, possibly under a new name: for `ALTER TABLE`,
     /// and when an identity column hands out values (`sequence.rs`).
     /// A later `altered_on` than the one in `table` is kept.

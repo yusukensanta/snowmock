@@ -111,7 +111,10 @@ struct Session {
     variables: variables::Variables,
     /// The session's transaction, open or not.
     txn: txn::Transaction,
-    /// The session's own stages and file formats.
+    /// Whether it was closed. A statement that waited for the session then
+    /// would find the tables that its temporary ones hid.
+    closed: bool,
+    /// The session's own tables, stages and file formats.
     temporary: temporary::Temporary,
 }
 
@@ -607,6 +610,7 @@ impl Service {
             )?,
             variables: variables::Variables::new(),
             txn: txn::Transaction::default(),
+            closed: false,
             temporary: temporary::Temporary::new(&self.temporary),
         };
         let outcome = LoginOutcome {
@@ -666,10 +670,11 @@ impl Service {
             .remove(token);
         // A transaction that is still open ends without its changes.
         if let Some(closed) = closed {
-            let session = closed
+            let mut session = closed
                 .session
                 .lock()
                 .map_err(|_| SfError::internal("session poisoned"))?;
+            session.closed = true;
             // The session is gone either way. Changes that can't be undone
             // exactly stay, and there is nobody left to tell.
             let _ = session.txn.rollback(self.catalog.as_ref());
@@ -741,6 +746,9 @@ impl Service {
             .lock()
             .map_err(|_| SfError::internal("session poisoned"))?;
         let session = &mut *session;
+        if session.closed {
+            return Err(gone_session().into());
+        }
         // The session first: a statement that waits for the one before it in its session
         // must not take a turn that others could use.
         let bound = binds.values().filter_map(|b| b.array.as_ref());

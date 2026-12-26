@@ -159,9 +159,16 @@ impl CatalogExec<'_> {
         Ok((table, input))
     }
 
-    /// Whether `name` is a view.
-    fn is_view(&self, name: &ObjName, statement: &str) -> SfResult<bool> {
+    /// Whether `name` is a view, and no temporary table that hides one.
+    pub(crate) fn is_view(&self, name: &ObjName, statement: &str) -> SfResult<bool> {
         let (database, schema, name) = self.resolve_table(name, statement)?;
+        if self
+            .temporary
+            .session((&database, &schema, &name))?
+            .is_some()
+        {
+            return Ok(false);
+        }
         let key = ObjectKey {
             kind: "VIEW".to_string(),
             database: Some(database),

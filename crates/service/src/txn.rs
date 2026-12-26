@@ -368,6 +368,10 @@ impl MetadataStore for Recording<'_> {
     fn hidden_tables(&self, database: &str) -> SfResult<Vec<(Table, Vec<PartitionMeta>)>> {
         self.temporary.tables.hidden(self.inner, database)
     }
+    fn hidden_table(&self, database: &str, schema: &str, name: &str) -> SfResult<Option<Table>> {
+        let table = (database, schema, name);
+        self.temporary.tables.hidden_table(self.inner, table)
+    }
     fn update_table(&self, old_name: (&str, &str, &str), table: Table) -> SfResult<()> {
         let _writes = Writes::hold()?;
         let tables = &self.temporary.tables;
@@ -383,9 +387,7 @@ impl MetadataStore for Recording<'_> {
     }
     fn follow_renamed(&self, renamed: &Renamed) -> SfResult<()> {
         let _writes = Writes::hold()?;
-        if self.temporary.tables.follow_renamed(self.inner, renamed)? {
-            return Ok(());
-        }
+        self.temporary.tables.follow_renamed(renamed)?;
         self.inner.follow_renamed(renamed)
     }
     fn touch_table(&self, table: (&str, &str, &str), at: Timestamp) -> SfResult<()> {
@@ -406,9 +408,6 @@ impl MetadataStore for Recording<'_> {
         }
     }
     fn object(&self, key: &ObjectKey) -> SfResult<Option<CatalogObject>> {
-        if self.hides_view(key)? {
-            return Ok(None);
-        }
         match self.temporary.object(self.inner, key)? {
             None => self.inner.object(key),
             found => Ok(found),
