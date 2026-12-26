@@ -34,6 +34,15 @@ pub enum ConstraintKind {
     },
 }
 
+/// How the name of a constraint begins that no statement named.
+pub const SYSTEM_NAME: &str = "SYS_CONSTRAINT_";
+
+/// A name for a constraint that no statement named. `id` is unique.
+#[must_use]
+pub fn system_name(id: &str) -> String {
+    format!("{SYSTEM_NAME}{id}")
+}
+
 /// A constraint of a table.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Constraint {

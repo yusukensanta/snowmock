@@ -65,7 +65,7 @@ impl CatalogExec<'_> {
         }
         let name = new
             .name
-            .unwrap_or_else(|| format!("SYS_CONSTRAINT_{}", crate::new_query_id()));
+            .unwrap_or_else(|| constraint::system_name(&crate::new_query_id()));
         let rely = new.options.rely.unwrap_or(false);
         let constraint = Constraint::new(name, kind, new.columns, self.now);
         constraint::add(table, constraint.described(rely, new.options.comment))
@@ -389,6 +389,21 @@ mod tests {
         }
         s.run("create table tree (id int primary key, up int references tree (id))");
         assert_eq!(s.show("show imported keys in table tree", FOREIGN).len(), 1);
+    }
+
+    /// Recorded 2026-12-26.
+    #[test]
+    fn a_table_like_another_has_its_keys_with_rely_but_no_comment() {
+        let s = Session::new();
+        s.run("create table p (a int, constraint pa unique (a) rely comment 'of pa')");
+        s.run("create table l like p");
+        assert_eq!(
+            s.show(
+                "show unique keys in table l",
+                "constraint_name rely comment"
+            ),
+            ["PA|true|-"]
+        );
     }
 
     /// Recorded 2026-12-26.

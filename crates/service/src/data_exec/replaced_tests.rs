@@ -336,3 +336,159 @@ fn a_new_schema_of_the_name_is_not_written() {
         f.then(&format!("drop table {table}"));
     }
 }
+
+/// Runs `sql` with `change` as in [`race`], also in a transaction that is
+/// rolled back, and checks the rows of the tables in `left` after it.
+fn race_as(name: &str, change: &[&str], sql: &str, left: &[(&str, &[&str])]) {
+    let f = Fixture::new();
+    for transaction in [false, true] {
+        for (table, _) in left {
+            f.then(&format!("drop table if exists {table}"));
+        }
+        start(&f, name);
+        if transaction {
+            f.then("begin");
+        }
+        race(&f, name, 0, change, sql);
+        f.then("rollback");
+        for (table, rows) in left {
+            let rows: Vec<[&str; 1]> = rows.iter().map(|id| [*id]).collect();
+            assert_eq!(ids(&f, table), rows, "{table}, {transaction}: {sql}");
+        }
+    }
+}
+
+/// Recorded 2026-12-26.
+#[test]
+fn create_or_replace_as_takes_the_name_and_leaves_the_other_table() {
+    let sql = "create or replace table race_ctas as select 7::number id";
+    let replace = [
+        "create or replace table race_ctas (id number)",
+        "insert into race_ctas values (100)",
+    ];
+    let new: (&str, &[&str]) = ("RACE_CTAS", &["7"]);
+    race_as("RACE_CTAS", &replace, sql, &[new]);
+    race_as("RACE_CTAS", &["drop table race_ctas"], sql, &[new]);
+    let rename = ["alter table race_ctas rename to race_ctas_moved"];
+    let moved: (&str, &[&str]) = ("RACE_CTAS_MOVED", &["1", "2"]);
+    race_as("RACE_CTAS", &rename, sql, &[new, moved]);
+}
+
+/// Recorded 2026-12-26.
+#[test]
+fn create_as_leaves_a_table_that_took_the_name_alone() {
+    let f = Fixture::new();
+    let other = [
+        "create table race_made (id number)",
+        "insert into race_made values (100)",
+    ];
+    for begin in ["select 1", "begin"] {
+        f.then(begin);
+        wait(&f, "RACE_MADE", 0, &other);
+        let error = f.error("create table race_made as select 7::number id");
+        assert_eq!(error.code, "002002");
+        assert_eq!(ids(&f, "RACE_MADE"), [["100"]]);
+        f.then("rollback");
+        f.then("drop table race_made");
+        let sql = "create table if not exists race_made as select 7::number id";
+        let done = race(&f, "RACE_MADE", 0, &other, sql);
+        let kept = "RACE_MADE already exists, statement succeeded.";
+        assert_eq!(done, [Value::text(kept)]);
+        assert_eq!(ids(&f, "RACE_MADE"), [["100"]]);
+        f.then("drop table race_made");
+    }
+}
+
+#[test]
+fn a_table_replaced_by_a_query_is_not_written() {
+    let change = ["create or replace table race_query as select 100::number id"];
+    for sql in [
+        "insert into race_query values (3)",
+        "insert overwrite into race_query select id + 1 from race_query",
+        "delete from race_query",
+        "update race_query set id = 9",
+    ] {
+        race_as("RACE_QUERY", &change, sql, &[("RACE_QUERY", &["100"])]);
+    }
+}
+
+#[test]
+fn a_rollback_undoes_what_was_written_to_the_new_table_too() {
+    let f = fixture("RACE_UNDONE");
+    let other = f.other_session();
+    f.then("begin");
+    f.then("insert into race_undone values (3)");
+    f.then("delete from race_undone where id = 1");
+    other.then("create or replace table race_undone as select 100::number id");
+    f.then("insert into race_undone values (4)");
+    f.then("rollback");
+    assert_eq!(ids(&f, "RACE_UNDONE"), [["100"]]);
+}
+
+#[test]
+fn a_rollback_undoes_what_went_to_a_renamed_table() {
+    let f = fixture("RACE_BACK");
+    f.then("begin");
+    let rename = ["alter table race_back rename to race_away"];
+    race(
+        &f,
+        "RACE_BACK",
+        0,
+        &rename,
+        "insert into race_back values (3)",
+    );
+    f.then("rollback");
+    assert_eq!(ids(&f, "RACE_AWAY"), [["1"], ["2"]]);
+}
+
+/// A statement that starts again reads its table by the old name, whatever has
+/// that name now.
+#[test]
+fn a_statement_that_starts_again_reads_its_table_through_views_too() {
+    let moved = [
+        "insert into race_viewed values (3)",
+        "alter table race_viewed rename to race_base",
+    ];
+    let hidden = [
+        moved[0],
+        moved[1],
+        "create view race_viewed as select id from race_base where id > 1",
+    ];
+    let plain = "insert overwrite into race_viewed select id + 10 from race_viewed";
+    let joined = "insert overwrite into race_viewed \
+                  select t.id + 10 from race_viewed t join one on one.n = 1";
+    let through = "insert overwrite into race_viewed select id + 10 from over_it";
+    let merged = "merge into race_viewed t using (select id + 10 as id from race_viewed) s \
+                  on t.id = s.id when not matched then insert all by name";
+    let all = ["1", "11", "12", "13", "2", "3"];
+    for (change, sql, left) in [
+        (&hidden[..], plain, ["11", "12", "13"].as_slice()),
+        (&moved, plain, &["11", "12", "13"]),
+        (&moved, joined, &["11", "12", "13"]),
+        (&moved, through, &["11", "12", "13"]),
+        (&moved, merged, &all),
+        (&hidden, merged, &all),
+    ] {
+        let f = fixture("RACE_VIEWED");
+        f.then("create view one as select 1 n");
+        f.then("create view over_it as select id from race_viewed");
+        race(&f, "RACE_VIEWED", 0, change, sql);
+        let rows: Vec<[&str; 1]> = left.iter().map(|id| [*id]).collect();
+        assert_eq!(ids(&f, "RACE_BASE"), rows, "{sql}");
+    }
+}
+
+#[test]
+fn a_rollback_finds_a_table_that_was_renamed_away_and_back() {
+    let f = fixture("RACE_AWAY_AND_BACK");
+    let other = f.other_session();
+    f.then("begin");
+    f.then("insert into race_away_and_back values (3)");
+    other.then("alter table race_away_and_back rename to race_old");
+    other.then("create table race_away_and_back (id number)");
+    f.then("insert into race_away_and_back values (4)");
+    other.then("drop table race_away_and_back");
+    other.then("alter table race_old rename to race_away_and_back");
+    f.then("rollback");
+    assert_eq!(ids(&f, "RACE_AWAY_AND_BACK"), [["1"], ["2"]]);
+}

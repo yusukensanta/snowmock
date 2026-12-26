@@ -38,3 +38,8 @@ CREATE TABLE f (a INT REFERENCES p (id) REFERENCES p2 (id) ON DELETE CASCADE);
 CREATE TABLE g (a INT REFERENCES p (id) ON DELETE CASCADE REFERENCES p2 (id));
 CREATE TABLE h (a INT UNIQUE UNIQUE RELY);
 SELECT table_name, constraint_type, rely FROM information_schema.table_constraints WHERE table_schema = CURRENT_SCHEMA() ORDER BY table_name;
+
+-- case: key_options.like
+CREATE TABLE s (a INT, b INT, CONSTRAINT su UNIQUE (a) RELY COMMENT 'of the key', PRIMARY KEY (b) RELY);
+CREATE TABLE l LIKE s;
+SELECT table_name, constraint_type, rely, comment FROM information_schema.table_constraints WHERE table_schema = CURRENT_SCHEMA() ORDER BY table_name, constraint_type;
