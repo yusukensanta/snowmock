@@ -247,7 +247,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`CREATE FAILOVER GROUP`](https://docs.snowflake.com/en/sql-reference/sql/create-failover-group) | Stored only |
 | [`CREATE FEATURE POLICY`](https://docs.snowflake.com/en/sql-reference/sql/create-feature-policy) | Stored only |
 | [`CREATE FILE FORMAT`](https://docs.snowflake.com/en/sql-reference/sql/create-file-format) | Stored only |
-| [`CREATE FUNCTION`](https://docs.snowflake.com/en/sql-reference/sql/create-function) | Stored only |
+| [`CREATE FUNCTION`](https://docs.snowflake.com/en/sql-reference/sql/create-function) | Emulated |
 | [`CREATE FUNCTION (Snowpark Container Services)`](https://docs.snowflake.com/en/sql-reference/sql/create-function-spcs) | Not supported |
 | [`CREATE GATEWAY`](https://docs.snowflake.com/en/sql-reference/sql/create-gateway) | Stored only |
 | [`CREATE GIT REPOSITORY`](https://docs.snowflake.com/en/sql-reference/sql/create-git-repository) | Stored only |

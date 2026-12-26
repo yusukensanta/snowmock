@@ -973,6 +973,27 @@ impl CatalogExec<'_> {
                 if view.is_some() {
                     self.check_view(&create)?;
                 }
+                if let Compiled::CreateObject {
+                    ty,
+                    name,
+                    signature,
+                    mode,
+                    properties,
+                    ..
+                } = &create
+                    && ty.name == "FUNCTION"
+                {
+                    let new = CatalogObject {
+                        key: self.object_key(ty, name, signature.clone(), "CREATE")?,
+                        subtype: None,
+                        created_on: self.now,
+                        owner: self.context.role.clone(),
+                        comment: None,
+                        properties: properties.clone(),
+                        definition: None,
+                    };
+                    self.check_function(&new, *mode)?;
+                }
                 // An ALTER that has read the object must not write it back over
                 // its replacement.
                 let alone = sequence::hold();
@@ -1770,6 +1791,7 @@ impl CatalogExec<'_> {
         let filled = partitions.iter().any(|p| p.row_count > 0);
         // A value of its own for each row can't be given to rows
         // already there (recorded 2026-12-25).
+        self.no_functions(column)?;
         self.bind_default(column)?;
         let numbered = column.identity.is_some()
             || column

@@ -291,6 +291,7 @@ impl CatalogExec<'_> {
     /// more than the sequence's next value, `002262` when the column is not
     /// numeric.
     pub(crate) fn bind_default(&self, column: &mut ColumnDef) -> SfResult<()> {
+        self.expand_default(column)?;
         let Some(default) = &column.default else {
             return Ok(());
         };

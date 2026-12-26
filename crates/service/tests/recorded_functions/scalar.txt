@@ -1,0 +1,623 @@
+create table t (a number(1,0), s varchar(3), d number(3,2))
+=> ok
+insert into t values (1, 'one', 1.25), (2, 'two', 2.5), (3, null, null)
+=> [[3]] NUMBER(19,0)
+create table u (a int, b int)
+=> ok
+insert into u values (1, 10), (2, 20)
+=> [[2]] NUMBER(19,0)
+
+-- The body takes the place of the call: its type is the one it has there.
+create function f_inc(a int) returns int as 'a + 1'
+=> ok
+select f_inc(1)
+=> [[2]] NUMBER(2,0)
+select f_inc(a) from t order by a
+=> [[2],[3],[4]] NUMBER(2,0)
+select f_inc(1.6), f_inc('2'), f_inc('2.7')
+=> [[2.6,3,4]] NUMBER(4,1), NUMBER(38,0), NUMBER(38,0)
+select f_inc(d) from t order by a
+=> [[2.25],[3.5],[null]] NUMBER(5,2)
+select f_inc(s) from t
+=> ERR 100038 22018 Numeric value 'one' is not recognized
+select f_inc(true)
+=> ERR 1044 42P13 SQL compilation error: error line 1 at position 7\nInvalid argument types for function 'F_INC': (BOOLEAN)
+select f_inc('2024-01-01'::date)
+=> ERR 1044 42P13 SQL compilation error: error line 1 at position 7\nInvalid argument types for function 'F_INC': (DATE)
+select f_inc(null)
+=> [[null]] NUMBER(38,0)
+select f_inc()
+=> ERR 1044 42P13 SQL compilation error: error line 1 at position 7\nInvalid argument types for function 'F_INC': ()
+select f_inc(1, 2)
+=> ERR 939 22023 SQL compilation error: error line 1 at position 7\ntoo many arguments for function [F_INC(1, 2)] expected 1, got 2
+select nosuch_fn(1)
+=> ERR 2139 02000 SQL compilation error:\nUnknown function NOSUCH_FN.
+select d.public.nosuch_fn(1)
+=> ERR 2141 42601 SQL compilation error:\nUnknown user-defined function D.PUBLIC.NOSUCH_FN.
+select public.f_inc(1) as y
+=> [[2]] NUMBER(2,0)
+select f_inc(1.6::float), f_inc(2::float)
+=> [[3,3]] NUMBER(38,0), NUMBER(38,0)
+select f_inc(parse_json('5')), f_inc(parse_json('5.6'))
+=> [[6,7]] NUMBER(38,0), NUMBER(38,0)
+select f_inc(1) + f_inc(2) as s, -f_inc(1), f_inc(-1), 2 * f_inc(3)
+=> [[5,-2,0,8]] NUMBER(3,0), NUMBER(2,0), NUMBER(2,0), NUMBER(3,0)
+create function f_small(a number(4,1), s varchar(3)) returns varchar(5) as 'a || s'
+=> ok
+select f_small(12.34, 'ab')
+=> [["12.34ab"]] VARCHAR(134217728)
+select f_small(1, 'abcd')
+=> [["1.0abcd"]] VARCHAR(134217728)
+select f_small(12345.6, 'a')
+=> [["12345.6a"]] VARCHAR(134217728)
+select f_small(d, s) from t order by a
+=> [["1.25one"],["2.50two"],[null]] VARCHAR(134217728)
+create function f_nid(a number(4,1)) returns number as 'a'
+=> ok
+select f_nid(1), f_nid(1.26), f_nid(123456.7), f_nid('1.26'), f_nid(1.26::float), f_nid(null)
+=> [[1,1.26,123456.7,1.3,1.3,null]] NUMBER(4,1), NUMBER(3,2), NUMBER(7,1), NUMBER(4,1), NUMBER(4,1), NUMBER(4,1)
+select f_nid(a), f_nid(d) from t order by a
+=> [[1,1.25],[2,2.5],[3,null]] NUMBER(4,1), NUMBER(3,2)
+select f_nid(123456), f_nid(1234567::number(20,0))
+=> [[123456,1234567]] NUMBER(7,1), NUMBER(21,1)
+select f_nid('99999')
+=> ERR 100039 22003 Numeric value '99999' is out of range
+select f_nid('1.26'::variant)
+=> [[1.3]] NUMBER(4,1)
+select f_nid(a / 3) from t order by a
+=> [[0.333333],[0.666667],[1]] NUMBER(7,6)
+create function f_num(a number(4,1)) returns varchar as 'a::varchar'
+=> ok
+select f_num(1), f_num(1.26), f_num(123456.7), f_num('1.26'), f_num(1.26::float), f_num('999')
+=> [["1.0","1.26","123456.7","1.3","1.3","999.0"]] VARCHAR(134217728), VARCHAR(134217728), VARCHAR(134217728), VARCHAR(134217728), VARCHAR(134217728), VARCHAR(134217728)
+create function f_sid(a varchar(3)) returns varchar as 'a'
+=> ok
+select f_sid('abcdef'), f_sid(12345), f_sid(null), f_sid(s) from t order by a
+=> [["abcdef","12345",null,"one"],["abcdef","12345",null,"two"],["abcdef","12345",null,null]] VARCHAR(6), VARCHAR(134217728), VARCHAR(134217728), VARCHAR(3)
+select f_sid(1.50), f_sid(true), f_sid(1.5::float), f_sid('2024-01-02'::date)
+=> [["1.5","true","1.5","2024-01-02"]] VARCHAR(134217728), VARCHAR(134217728), VARCHAR(134217728), VARCHAR(134217728)
+create function f_half(a int) returns int as 'a / 2'
+=> ok
+select f_half(3), f_half(4)
+=> [[1.5,2]] NUMBER(7,6), NUMBER(7,6)
+create function f_dec2(a int) returns number(10,2) as 'a / 3'
+=> ok
+select f_dec2(1), f_dec2(a) from t order by a
+=> [[0.333333,0.333333],[0.333333,0.666667],[0.333333,1]] NUMBER(7,6), NUMBER(7,6)
+create function f_vs(a varchar) returns varchar(2) as 'a'
+=> ok
+select f_vs('abcdef')
+=> [["abcdef"]] VARCHAR(6)
+create function f_date(a date) returns varchar as 'a::varchar'
+=> ok
+select f_date('2024-01-02'), f_date('2024-01-02 03:04:05'::timestamp_ntz)
+=> [["2024-01-02","2024-01-02"]] VARCHAR(134217728), VARCHAR(134217728)
+select f_date(1)
+=> ERR 1044 42P13 SQL compilation error: error line 1 at position 7\nInvalid argument types for function 'F_DATE': (NUMBER(1,0))
+create function f_ts(a timestamp_ntz) returns varchar as 'a::varchar'
+=> ok
+select f_ts('2024-01-02'::date), f_ts('2024-01-02 03:04:05')
+=> [["2024-01-02 00:00:00.000","2024-01-02 03:04:05.000"]] VARCHAR(134217728), VARCHAR(134217728)
+create function f_ts3(a timestamp_ntz(3)) returns varchar as 'to_char(a, \'FF9\')'
+=> ok
+select f_ts3('2024-01-02 03:04:05.123456'::timestamp_ntz), f_ts3('2024-01-02 03:04:05.123456')
+=> [["123000000","123000000"]] VARCHAR(134217728), VARCHAR(134217728)
+create function f_time(a time) returns varchar as 'a::varchar'
+=> ok
+select f_time('03:04:05'), f_time('2024-01-02 03:04:05'::timestamp_ntz)
+=> [["03:04:05","03:04:05"]] VARCHAR(134217728), VARCHAR(134217728)
+select f_ts('01:02:03'::time)
+=> ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_NTZ(9)]
+create function f_bool(a boolean) returns varchar as 'a::varchar'
+=> ok
+select f_bool(1), f_bool('true'), f_bool(0), f_bool(1.5::float)
+=> [["true","true","false","true"]] VARCHAR(134217728), VARCHAR(134217728), VARCHAR(134217728), VARCHAR(134217728)
+create function f_variant(a variant) returns varchar as 'typeof(a)'
+=> ok
+select f_variant(1), f_variant(true), f_variant(null), f_variant(1.5::float), f_variant([1]), f_variant({'a': 1}), f_variant('x'::variant)
+=> [["INTEGER","BOOLEAN",null,"DOUBLE","ARRAY","OBJECT","VARCHAR"]] VARCHAR(134217728), VARCHAR(134217728), VARCHAR(134217728), VARCHAR(134217728), VARCHAR(134217728), VARCHAR(134217728), VARCHAR(134217728)
+snowmock: [["INTEGER","BOOLEAN",null,"DOUBLE","ARRAY","OBJECT","VARCHAR"]] VARCHAR(16777216), VARCHAR(16777216), VARCHAR(16777216), VARCHAR(16777216), VARCHAR(16777216), VARCHAR(16777216), VARCHAR(16777216)
+select f_variant('x')
+=> ERR 1044 42P13 SQL compilation error: error line 1 at position 7\nInvalid argument types for function 'F_VARIANT': (VARCHAR(1))
+create function f_arr(a array) returns int as 'array_size(a)'
+=> ok
+select f_arr([1,2]), f_arr(parse_json('[1,2,3]'))
+=> [[2,3]] NUMBER(9,0), NUMBER(9,0)
+select f_arr(1)
+=> ERR 1044 42P13 SQL compilation error: error line 1 at position 7\nInvalid argument types for function 'F_ARR': (NUMBER(1,0))
+create function f_obj(a object) returns varchar as 'a:k::varchar'
+=> ok
+select f_obj({'k': 'v'}), f_obj(parse_json('{"k": 2}'))
+=> [["v","2"]] VARCHAR(134217728), VARCHAR(134217728)
+create function f_bin(a binary) returns varchar as 'hex_encode(a)'
+=> ok
+select f_bin('AB'::binary)
+=> [["AB"]] VARCHAR(134217728)
+select f_bin('AB')
+=> ERR 1044 42P13 SQL compilation error: error line 1 at position 7\nInvalid argument types for function 'F_BIN': (VARCHAR(2))
+create function f_int(a int) returns number(5,1) as 'a'
+=> ok
+select f_int(123456)
+=> [[123456]] NUMBER(6,0)
+
+-- Overloads.
+create function f_ov(a number) returns varchar as '\'number\''
+=> ok
+create function f_ov(a varchar) returns varchar as '\'varchar\''
+=> ok
+create function f_ov(a float) returns varchar as '\'float\''
+=> ok
+select f_ov(1), f_ov(1.5), f_ov('x'), f_ov(1::float), f_ov(true), f_ov('2024-01-01'::date), f_ov(null)
+=> [["number","number","varchar","float","varchar","varchar","number"]] VARCHAR(6), VARCHAR(6), VARCHAR(7), VARCHAR(5), VARCHAR(7), VARCHAR(7), VARCHAR(6)
+select f_ov(parse_json('1'))
+=> [["varchar"]] VARCHAR(7)
+create function h(a float) returns varchar as '\'f\''
+=> ok
+create function h(a date) returns varchar as '\'d\''
+=> ok
+select h(1), h('2024-01-01'::date), h('1'), h('2024-01-01'::timestamp_ntz), h(null)
+=> [["f","d","d","d","d"]] VARCHAR(1), VARCHAR(1), VARCHAR(1), VARCHAR(1), VARCHAR(1)
+create function m(a int) returns varchar as '\'one\''
+=> ok
+create function m(a int, b int) returns varchar as '\'two\''
+=> ok
+create function m(a varchar, b int default 1) returns varchar as '\'varchar and default\''
+=> ok
+select m(1), m(1, 2), m('1'), m(b => 2, a => 1)
+=> [["one","two","varchar and default","two"]] VARCHAR(3), VARCHAR(3), VARCHAR(19), VARCHAR(3)
+select m(1, 2, 3)
+=> ERR 939 22023 SQL compilation error: error line 1 at position 7\ntoo many arguments for function [M(1, 2, 3)] expected 2, got 3
+select m()
+=> ERR 1044 42P13 SQL compilation error: error line 1 at position 7\nInvalid argument types for function 'M': ()
+select m(c => 1)
+=> ERR 944 42601 SQL compilation error: error line 1 at position 7\nnamed arguments [C] do not match any signature for function M
+create function g(a number, b number) returns varchar as '\'nn\''
+=> ok
+create function g(a varchar, b varchar) returns varchar as '\'vv\''
+=> ok
+select g(1, 2), g('1', '2')
+=> [["nn","vv"]] VARCHAR(2), VARCHAR(2)
+select g(1, '2')
+=> [["nn"]] VARCHAR(2)
+snowmock: ERR SNOWMOCK-0001 0A000 
+select g(1)
+=> ERR 1044 42P13 SQL compilation error: error line 1 at position 7\nInvalid argument types for function 'G': (NUMBER(1,0))
+select g(true, [1])
+=> ERR 1044 42P13 SQL compilation error: error line 1 at position 7\nInvalid argument types for function 'G': (BOOLEAN, ARRAY)
+create function o(a int, b int default 1) returns varchar as '\'od\''
+=> ok
+create function o(a int) returns varchar as '\'o\''
+=> ERR 949 42723 SQL compilation error: Cannot overload FUNCTION 'O' as it would cause ambiguous FUNCTION overloading.
+create function q2(a int, b int) returns int as '1'
+=> ok
+create function q2(a int, b varchar default 'x') returns int as '2'
+=> ok
+select q2(1), q2(1, 2), q2(1, '2')
+=> [[2,1,2]] NUMBER(1,0), NUMBER(1,0), NUMBER(1,0)
+create function q3(a int, b int default 1, c int default 2) returns int as '1'
+=> ok
+create function q3(a int, b int) returns int as '2'
+=> ERR 949 42723 SQL compilation error: Cannot overload FUNCTION 'Q3' as it would cause ambiguous FUNCTION overloading.
+create function q3(a int, b int, c int, d int) returns int as '4'
+=> ok
+create or replace function q3(a int) returns int as '1'
+=> ERR 949 42723 SQL compilation error: Cannot overload FUNCTION 'Q3' as it would cause ambiguous FUNCTION overloading.
+create function abs(a int) returns varchar as '\'mine\''
+=> ok
+select abs(-1), d.public.abs(-1)
+=> [[1,"mine"]] NUMBER(2,0), VARCHAR(4)
+
+-- Defaults and names.
+create function f_def(a int, b int default 10, c int default 100) returns int as 'a + b * c'
+=> ok
+select f_def(1), f_def(1, 2), f_def(1, 2, 3)
+=> [[1001,201,7]] NUMBER(6,0), NUMBER(5,0), NUMBER(3,0)
+select f_def(a => 1, c => 5), f_def(c => 1, b => 2, a => 3), f_def(1, c => 5)
+=> [[51,5,51]] NUMBER(4,0), NUMBER(3,0), NUMBER(4,0)
+select f_def(b => 5)
+=> ERR 944 42601 SQL compilation error: error line 1 at position 7\nnamed arguments [B] do not match any signature for function F_DEF
+select f_def(a => 1, z => 5)
+=> ERR 944 42601 SQL compilation error: error line 1 at position 7\nnamed arguments [A, Z] do not match any signature for function F_DEF
+select f_def(a => 1, a => 5)
+=> ERR 942 42601 SQL compilation error: error line 1 at position 26\nduplicate named argument A for function F_DEF
+select f_def(a => 1, 2)
+=> ERR 953 42601 SQL compilation error: error line 1 at position 21\npositional argument cannot follow named argument in function call 'F_DEF'
+select f_def('x', true)
+=> ERR 1044 42P13 SQL compilation error: error line 1 at position 7\nInvalid argument types for function 'F_DEF': (VARCHAR(1), BOOLEAN)
+select f_inc(A => 1), f_inc("A" => 1)
+=> [[2,2]] NUMBER(2,0), NUMBER(2,0)
+select f_inc("a" => 1)
+=> ERR 944 42601 SQL compilation error: error line 1 at position 7\nnamed arguments [a] do not match any signature for function F_INC
+create function pd(a int default 1, b int) returns int as 'a + b'
+=> ERR 946 42601 SQL compilation error: error line 1 at position 36\nrequired argument B cannot follow optional argument A
+create function pd2(a int, b int default a + 1) returns int as 'a + b'
+=> ERR 904 42000 SQL compilation error: error line 1 at position 41\ninvalid identifier 'A'
+create function pd3(a int, b varchar default 5) returns varchar as 'b'
+=> ok
+select pd3(1)
+=> [["5"]] VARCHAR(134217728)
+create function pd4(a int, b int default 'x') returns int as 'b'
+=> ok
+create function pd5(a int, b int default (select max(a) from t)) returns int as 'b'
+=> ERR 947 42601 SQL compilation error: error line 1 at position 42\ninvalid default argument expression (SELECT MAX(T.A) AS "MAX(A)" FROM T AS T)
+snowmock: ERR 947 42601 SQL compilation error: error line 1 at position 0\ninvalid default argument expression (select max(a) from t)
+create function pd6(a int, b timestamp_ltz default current_timestamp()) returns boolean as 'b is not null'
+=> ok
+select pd6(1)
+=> [[true]] BOOLEAN
+create function dup(a int, a int) returns int as 'a'
+=> ERR 90200 42601 Argument 'A' repeats in the function signature.
+create function f_quoted("a" int) returns int as '"a" + 1'
+=> ERR 904 42000 SQL compilation error: error line 1 at position 1\ninvalid identifier '"a"'
+create function f_quoted3("a" int) returns int as 'A + 1'
+=> ok
+select f_quoted3(1), f_quoted3("a" => 1)
+=> [[2,2]] NUMBER(2,0), NUMBER(2,0)
+select f_quoted3(a => 1)
+=> ERR 944 42601 SQL compilation error: error line 1 at position 7\nnamed arguments [A] do not match any signature for function F_QUOTED3
+
+-- STRICT changes nothing, and NULL is a value like others.
+create function f_strict(a int, b int) returns int returns null on null input as 'coalesce(a, 0) + coalesce(b, 0)'
+=> ok
+create function f_lax(a int, b int) returns int as 'coalesce(a, 0) + coalesce(b, 0)'
+=> ok
+select f_strict(null, 1), f_strict(1, 1), f_lax(null, 1)
+=> [[1,2,1]] NUMBER(38,0), NUMBER(2,0), NUMBER(38,0)
+select f_strict(a, null), f_strict(a, a) from (select null::int a union all select 1) order by 1
+=> [[0,0],[1,2]] NUMBER(38,0), NUMBER(38,0)
+create function f_imm(a int) returns int not null immutable as 'a'
+=> ok
+select f_imm(null)
+=> [[null]] NUMBER(38,0)
+
+-- The body is checked when the function is created.
+create function r1(a int) returns int as 'a + r1x'
+=> ERR 904 42000 SQL compilation error: error line 1 at position 5\ninvalid identifier 'R1X'
+create function r3(a int) returns int as 'nosuch(a)'
+=> ERR 2139 02000 SQL compilation error:\nUnknown function NOSUCH.
+create function r4(a int) returns int as 'select max(zz) from u'
+=> ERR 904 42000 SQL compilation error: error line 1 at position 12\ninvalid identifier 'ZZ'
+create function r5(a int) returns int as 'select max(b) from nosuch'
+=> ERR 2003 42S02 SQL compilation error:\nObject 'D.PUBLIC.NOSUCH' does not exist or not authorized.
+create function f_ret(x float) returns number(5,2) as 'x * 2'
+=> ERR 90207 42601 Declared return type 'NUMBER(5,2)' is incompatible with actual return type 'FLOAT'
+create function f_badtype(a int) returns date as 'a + 1'
+=> ERR 90207 42601 Declared return type 'DATE' is incompatible with actual return type 'NUMBER(38,0)'
+create function f_vn(a varchar) returns int as 'a'
+=> ERR 90207 42601 Declared return type 'NUMBER(38,0)' is incompatible with actual return type 'VARCHAR(134217728)'
+create function f_nv(a int) returns varchar as 'a'
+=> ERR 90207 42601 Declared return type 'VARCHAR(134217728)' is incompatible with actual return type 'NUMBER(38,0)'
+create function f_nvs(a int) returns varchar(2) as 'a'
+=> ERR 90207 42601 Declared return type 'VARCHAR(2)' is incompatible with actual return type 'NUMBER(38,0)'
+create function f_nf(a int) returns float as 'a'
+=> ERR 90207 42601 Declared return type 'FLOAT' is incompatible with actual return type 'NUMBER(38,0)'
+create function f_dt(a date) returns timestamp_ntz as 'a'
+=> ERR 90207 42601 Declared return type 'TIMESTAMP_NTZ(9)' is incompatible with actual return type 'DATE'
+create function f_tid(a timestamp_ntz(3)) returns timestamp_ntz as 'a'
+=> ERR 90207 42601 Declared return type 'TIMESTAMP_NTZ(9)' is incompatible with actual return type 'TIMESTAMP_NTZ(3)'
+create function f_vv(a variant) returns varchar as 'a:x'
+=> ERR 90207 42601 Declared return type 'VARCHAR(134217728)' is incompatible with actual return type 'VARIANT'
+create function r6(a varchar) returns date as 'a::date'
+=> ok
+create function r7(a int) returns varchar(3) as 'a::varchar(2)'
+=> ok
+create function r9(a int) returns time as 'current_time()'
+=> ok
+create function r11() returns object as 'parse_json(\'{}\')'
+=> ERR 90207 42601 Declared return type 'OBJECT' is incompatible with actual return type 'VARIANT'
+create function f_null() returns int as 'null'
+=> ok
+select f_null()
+=> [[null]] VARCHAR(0)
+create function f_twocol() returns int as 'select 1, 2'
+=> ERR 90207 42601 Declared return type 'NUMBER(38,0)' is incompatible with actual return type 'ROW(NUMBER(1,0), NUMBER(1,0))'
+snowmock: ERR 90207 42601 Declared return type 'NUMBER(38,0)' is incompatible with actual return type 'ROW'
+create function f_rec(a int) returns int as 'iff(a <= 0, 0, f_rec(a - 1))'
+=> ERR 90206 42601 Detected a cycle in SQL UDF: F_REC
+create function f_mut1(a int) returns int as 'a'
+=> ok
+create function f_mut2(a int) returns int as 'f_mut1(a)'
+=> ok
+create or replace function f_mut1(a int) returns int as 'f_mut2(a)'
+=> ERR 90206 42601 Detected a cycle in SQL UDF: F_MUT1
+select f_mut1(1)
+=> [[1]] NUMBER(1,0)
+create function f_param() returns int as '?'
+=> ERR 2210 0A000 SQL compilation error: error line 1 at position 1\nBind variables not allowed in view and UDF definitions.
+create function f_js(a float) returns float language javascript as 'return A + 1'
+=> ok
+select f_js(1)
+=> [[2]] FLOAT
+snowmock: ERR SNOWMOCK-0001 0A000 
+
+-- Functions that call functions, and names of the function's own schema.
+create function f_calls(a int) returns int as 'f_inc(f_inc(a)) * 10'
+=> ok
+select f_calls(a) x from t order by 1
+=> [[30],[40],[50]] NUMBER(5,0)
+create schema other
+=> ok
+select d.public.f_calls(1), d.public.f_inc(d.public.f_inc(1))
+=> [[30,3]] NUMBER(5,0), NUMBER(3,0)
+select f_calls(1)
+=> ERR 2139 02000 SQL compilation error:\nUnknown function F_CALLS.
+use schema public
+=> ok
+
+-- A parameter wins over a column of its name; a qualified name is the column.
+create function f_count(a int) returns int as 'select count(*) from t where t.a <= a'
+=> ok
+create function f_count2(n int) returns int as 'select count(*) from t where t.a <= n'
+=> ok
+select f_count(2) x, f_count2(2) y
+=> [[2,2]] NUMBER(18,0), NUMBER(18,0)
+snowmock: [[2,2]] NUMBER(38,0), NUMBER(38,0)
+create function f_paren(a int) returns int as '(select max(t.a) from t where t.a < a)'
+=> ok
+select f_paren(3)
+=> [[2]] NUMBER(1,0)
+create function f_paramcol(a int) returns int as 'select max(a) from t'
+=> ok
+select f_paramcol(100), f_paramcol(0)
+=> [[100,0]] NUMBER(3,0), NUMBER(1,0)
+snowmock: [[100,0]] NUMBER(38,0), NUMBER(38,0)
+create function f_paramcol2(a int) returns int as 'select sum(a) from (select 5 as a)'
+=> ok
+select f_paramcol2(100)
+=> [[100]] NUMBER(15,0)
+snowmock: [[100]] NUMBER(38,0)
+create function f_alias(a int) returns int as 'select x.a + a from t x where x.a = 1'
+=> ok
+select f_alias(100)
+=> [[101]] NUMBER(4,0)
+create function f_aliasp(a int) returns int as 'select max(z) from (select b as a, a as z from u)'
+=> ok
+select f_aliasp(7)
+=> [[7]] NUMBER(1,0)
+snowmock: [[7]] NUMBER(38,0)
+create function f_group(a int) returns int as 'select max(c) from (select a, count(*) c from u group by a)'
+=> ok
+select f_group(1)
+=> [[2]] NUMBER(18,0)
+snowmock: [[2]] NUMBER(38,0)
+create function f_using(a int) returns int as 'select count(*) from u join t using (a)'
+=> ok
+select f_using(1), f_using(9)
+=> [[2,2]] NUMBER(18,0), NUMBER(18,0)
+snowmock: [[2,2]] NUMBER(38,0), NUMBER(38,0)
+create function f_cte(a int) returns int as 'with q as (select a as z) select max(z) + a from q'
+=> ok
+select f_cte(4)
+=> [[8]] NUMBER(2,0)
+snowmock: [[8]] NUMBER(38,0)
+create function f_ord(n int) returns int as 'select b from (select a, b from u) order by n limit 1'
+=> ok
+select f_ord(2)
+=> ERR 2024 42601 SQL compilation error:\n[2] is not a valid order by expression
+
+-- A query in the body, and arguments with names like those in the body.
+create function f_lookup(k int) returns int as 'select max(b) from u where u.a = k'
+=> ok
+select t.a, f_lookup(t.a) from t order by 1
+=> [[1,10],[2,20],[3,null]] NUMBER(1,0), NUMBER(38,0)
+select u.a, f_lookup(u.a) from u order by 1
+=> [[1,10],[2,20]] NUMBER(38,0), NUMBER(38,0)
+select a, f_lookup(a) from u order by 1
+=> [[1,10],[2,20]] NUMBER(38,0), NUMBER(38,0)
+select a, f_lookup(a + 1) from u order by 1
+=> [[1,20],[2,null]] NUMBER(38,0), NUMBER(38,0)
+select a from u where f_lookup(a) = 20
+=> [[2]] NUMBER(38,0)
+select sum(f_lookup(a)) from u
+=> [[30]] NUMBER(38,0)
+snowmock: ERR SNOWMOCK-0001 0A000 this query in the engine (This feature is not implemented: Physical plan does not support logical expression ScalarSubquery(<subquery>)) is not supported by snowmock yet
+select f_lookup((select max(a) from u))
+=> [[20]] NUMBER(38,0)
+select a + 1 as z, f_inc(z), f_lookup(z) from u order by 1
+=> [[2,3,20],[3,4,null]] NUMBER(38,0), NUMBER(38,0), NUMBER(38,0)
+snowmock: ERR 904 42000 SQL compilation error: error line 0 at position 0\ninvalid identifier 'Z'
+create function f_rows() returns int as 'select a from t'
+=> ok
+select f_rows()
+=> ERR 90150 22000 Single-row subquery returns more than one row.
+create function f_rows2(n int) returns int as 'select a from t where a = n'
+=> ok
+select f_rows2(9), f_rows2(1)
+=> [[null,1]] NUMBER(1,0), NUMBER(1,0)
+create function f_drop(a int) returns int as 'select max(b) + a from u2'
+=> ERR 2003 42S02 SQL compilation error:\nObject 'D.PUBLIC.U2' does not exist or not authorized.
+
+-- Without a query, a body belongs to the query around the call.
+create function f_agg0() returns int as 'count(*)'
+=> ok
+select f_agg0()
+=> [[1]] NUMBER(18,0)
+snowmock: [[1]] NUMBER(38,0)
+select f_agg0() from t
+=> [[3]] NUMBER(18,0)
+snowmock: [[3]] NUMBER(38,0)
+create function f_aggb(a int) returns int as 'sum(a)'
+=> ok
+select f_aggb(a) from t
+=> [[6]] NUMBER(13,0)
+create function f_win(a int) returns int as 'row_number() over (order by a)'
+=> ok
+select a, f_win(a) from t order by a
+=> [[1,1],[2,2],[3,3]] NUMBER(1,0), NUMBER(18,0)
+snowmock: [[1,1],[2,2],[3,3]] NUMBER(1,0), NUMBER(38,0)
+create function f_id(a int) returns int as 'a'
+=> ok
+select b, a from (select 1 a, 9 b union all select 2, 5) order by f_id(1), a
+=> [[9,1],[5,2]] NUMBER(1,0), NUMBER(1,0)
+select 7 as k, count(*) from u group by f_id(1)
+=> [[7,2]] NUMBER(1,0), NUMBER(18,0)
+snowmock: [[7,2]] NUMBER(38,0), NUMBER(38,0)
+create function f_from(a int) returns int as 'select a'
+=> ok
+select f_from(a) from t order by 1
+=> [[1],[2],[3]] NUMBER(1,0)
+
+-- An argument with a new value each time has one in the body.
+create function f_twice(a varchar) returns boolean as 'a = a'
+=> ok
+select f_twice(uuid_string())
+=> [[true]] BOOLEAN
+snowmock: ERR SNOWMOCK-0001 0A000 
+create function f_volsub(r float) returns int as 'select count(distinct r) from t'
+=> ok
+select f_volsub(random())
+=> [[3]] NUMBER(18,0)
+snowmock: [[3]] NUMBER(38,0)
+
+-- Everywhere a call can be.
+select a, f_inc(a) from t where f_inc(a) > 2 order by 1
+=> [[2,3],[3,4]] NUMBER(1,0), NUMBER(2,0)
+select f_inc(a) k, count(*) from t group by f_inc(a) order by k
+=> [[2,1],[3,1],[4,1]] NUMBER(2,0), NUMBER(18,0)
+snowmock: [[2,1],[3,1],[4,1]] NUMBER(2,0), NUMBER(38,0)
+select f_inc(a) k, count(*) from t group by k having f_inc(a) > 2 order by f_inc(a)
+=> [[3,1],[4,1]] NUMBER(2,0), NUMBER(18,0)
+snowmock: [[3,1],[4,1]] NUMBER(2,0), NUMBER(38,0)
+select t.a from t join u on f_inc(t.a) = u.a order by 1
+=> [[1]] NUMBER(1,0)
+select f_inc(a) from t union all select f_inc(100) order by 1
+=> [[2],[3],[4],[101]] NUMBER(4,0)
+select sum(f_inc(a)) over (order by a) from t order by 1
+=> [[2],[5],[9]] NUMBER(14,0)
+snowmock: [[2],[5],[9]] NUMBER(12,0)
+select f_inc((select max(a) from t))
+=> [[4]] NUMBER(2,0)
+create view v as select f_inc(a) x, f_small(d, s) y from t
+=> ok
+select * from v order by 1
+=> [[2,"1.25one"],[3,"2.50two"],[4,null]] NUMBER(2,0), VARCHAR(134217728)
+create table c as select f_inc(a) x, f_small(d, s) y, f_ov(a) z from t
+=> ok
+select * from c order by 1
+=> [[2,"1.25one","number"],[3,"2.50two","number"],[4,null,"number"]] NUMBER(2,0), VARCHAR(16777216), VARCHAR(6)
+insert into c(x) select f_inc(10)
+=> [[1]] NUMBER(19,0)
+insert into c(x) values (f_inc(20))
+=> [[1]] NUMBER(19,0)
+select x from c order by x
+=> [[2],[3],[4],[11],[21]] NUMBER(2,0)
+delete from c where f_inc(x) > 11
+=> [[2]] NUMBER(19,0)
+update c set x = f_inc(x)
+=> [[3,0]] NUMBER(19,0), NUMBER(19,0)
+select x from c order by x
+=> [[3],[4],[5]] NUMBER(2,0)
+create or replace function f_inc(a int) returns int as 'a + 100'
+=> ok
+select * from v order by 1
+=> [[101,"1.25one"],[102,"2.50two"],[103,null]] NUMBER(4,0), VARCHAR(134217728)
+drop function f_inc(int)
+=> ok
+select * from v
+=> ERR 2139 02000 SQL compilation error:\nUnknown function F_INC.
+create function f_inc(a int) returns int as 'a + 1'
+=> ok
+
+-- Session variables are read when the function is called.
+set w = 'sv'
+=> ok
+create function f_ses() returns varchar as '$w'
+=> ok
+select f_ses()
+=> [["sv"]] VARCHAR(2)
+create secure function f_sec(a int) returns int as 'a + 1'
+=> ok
+create function f_memo(a int) returns int memoizable as 'a + 1'
+=> ok
+create function f_lang(a int) returns int language sql as 'a'
+=> ok
+select f_sec(1), f_memo(1), f_lang(1)
+=> [[2,2,1]] NUMBER(2,0), NUMBER(2,0), NUMBER(1,0)
+create function f_tab(a int) returns table (x int) as 'select a'
+=> ok
+select f_tab(1)
+=> ERR 2139 02000 SQL compilation error:\nUnknown function F_TAB.
+select f_inc(1) over ()
+=> ERR 2060 42601 SQL compilation error:\nInvalid function type [F_INC] for window function.
+
+-- The DEFAULT of a column gets the body when the table is created.
+create table dd (a int, b int default f_inc(1))
+=> ok
+create table dd3 (a int, b int default nosuch(1))
+=> ERR 2139 02000 SQL compilation error:\nUnknown function NOSUCH.
+create table dd5 (a int, b int default f_lookup(1))
+=> ERR 2272 22000 SQL compilation error:\nerror in line 1 position 39: While expanding UDF in default expression: SQL compilation error: error line 1 at position 8\naggregate functions are not allowed as part of the specification of a default value clause.
+snowmock: ERR SNOWMOCK-0001 0A000 
+create table dd6 (a int, b int default f_def(1, c => 2))
+=> ok
+insert into dd6(a) values (1), (2)
+=> [[2]] NUMBER(19,0)
+select * from dd6
+=> [[1,21],[2,21]] NUMBER(38,0), NUMBER(38,0)
+create table dd7 (a int)
+=> ok
+alter table dd7 add column b int default f_inc(1)
+=> ERR 2263 22000 SQL compilation error:\nInvalid column default expression [F_INC(1)]
+snowmock: ERR 2263 22000 SQL compilation error:\nInvalid column default expression [f_inc(1)]
+create or replace function f_inc(a int) returns int as 'a + 100'
+=> ok
+insert into dd(a) values (5)
+=> [[1]] NUMBER(19,0)
+select * from dd
+=> [[5,2]] NUMBER(38,0), NUMBER(38,0)
+
+-- A constant body is a constant as a key too, and a constant argument is a place.
+select count(*) from t group by f_id(5)
+=> [[3]] NUMBER(18,0)
+snowmock: [[3]] NUMBER(38,0)
+select a, count(*) from t group by f_id(1)
+=> ERR 1104 42601 SQL compilation error: error line 1 at position 7\n'T.A' in select clause is neither an aggregate nor in the group by clause.
+select a from t group by f_id(1), a order by 1
+=> [[1],[2],[3]] NUMBER(1,0)
+
+-- The type of an argument that another call computed.
+create function v_third(a int) returns int as 'a / 3'
+=> ok
+create function v_one(a number(4,1)) returns number(4,1) as 'a'
+=> ok
+select v_one(z) from (select v_third(1) z)
+=> [[0.333333]] NUMBER(7,6)
+
+-- A quoted name in lower case is one of Snowflake's functions too.
+create function "abs"(k int) returns int as 'k * 7'
+=> ok
+select "abs"(-2)
+=> [[2]] NUMBER(2,0)
+
+-- The part of a date is no parameter.
+create function v_trt(d date, m varchar) returns date as 'last_day(d, m)'
+=> ERR 2150 42601 SQL compilation error: Date/time component [CORRELATION(NULL) ]for function LAST_DAY needs to be an identifier or a string literal.
+snowmock: ERR 2150 42601 SQL compilation error: Date/time component [M] for function LAST_DAY needs to be an identifier or a string literal.
+create function v_da(d date, day int) returns date as 'dateadd(day, day, d)'
+=> ERR 2150 42601 SQL compilation error: Date/time component [CORRELATION(NULL) ]for function DATEADD needs to be an identifier or a string literal.
+snowmock: ERR 2150 42601 SQL compilation error: Date/time component [DAY] for function DATEADD needs to be an identifier or a string literal.
+create function v_trd(a number(10,4), d int) returns number(10,4) as 'trunc(a, d)'
+=> ok
+select v_trd(1.2345, 2)
+=> [[1.23]] NUMBER(6,2)
+
+-- Aliases, scripts, places in VALUES and comments in a body.
+create function v_lg(k int) returns int as 'select b + 1 as y from u where y = k'
+=> ok
+select v_lg(11)
+=> [[11]] NUMBER(38,0)
+create function v_lh() returns int as 'select max(z) from (select b + 1 as y, y + 1 as z from u)'
+=> ok
+select v_lh()
+=> [[22]] NUMBER(38,0)
+create function v_c3(a int) returns int language sql as 'begin return a + 1; end'
+=> ok
+select v_c3(1)
+=> [[2]] NUMBER(38,0)
+snowmock: ERR SNOWMOCK-0001 0A000 
+create function v_d1() returns int as 'select max($1) from values (1), (2)'
+=> ok
+create function v_c1(a int) returns int as 'a + 1 -- add one'
+=> ERR 90203 42601 Compilation of SQL UDF failed: SQL compilation error:\nsyntax error line 1 at position 18 unexpected '<EOF>'.
+create function v_cu() returns varchar as 'current_user()'
+=> ok

@@ -264,7 +264,7 @@ fn wraps(tokens: &[&Token]) -> bool {
 
 /// A token as SQL text. The tokenizer unescapes string literals and quoted names, so they
 /// are quoted again; every other token prints as it was written.
-fn token_text(token: &Token) -> String {
+pub(crate) fn token_text(token: &Token) -> String {
     match token {
         Token::SingleQuotedString(s) => {
             format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))

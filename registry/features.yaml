@@ -1814,7 +1814,7 @@
 - { id: 'sql.create_failover_group', kind: command, name: 'CREATE FAILOVER GROUP', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-failover-group', level: L1, crate: snowmock-catalog }
 - { id: 'sql.create_feature_policy', kind: command, name: 'CREATE FEATURE POLICY', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-feature-policy', level: L1, crate: snowmock-catalog }
 - { id: 'sql.create_file_format', kind: command, name: 'CREATE FILE FORMAT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-file-format', level: L1, crate: snowmock-catalog }
-- { id: 'sql.create_function', kind: command, name: 'CREATE FUNCTION', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-function', level: L1, crate: snowmock-catalog }
+- { id: 'sql.create_function', kind: command, name: 'CREATE FUNCTION', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-function', level: L2, crate: snowmock-catalog, internals_note: docs/internals/sql-functions.md }
 - { id: 'sql.create_function_spcs', kind: command, name: 'CREATE FUNCTION (Snowpark Container Services)', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-function-spcs', level: L0, crate: null }
 - { id: 'sql.create_gateway', kind: command, name: 'CREATE GATEWAY', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-gateway', level: L1, crate: snowmock-catalog }
 - { id: 'sql.create_git_repository', kind: command, name: 'CREATE GIT REPOSITORY', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-git-repository', level: L1, crate: snowmock-catalog }

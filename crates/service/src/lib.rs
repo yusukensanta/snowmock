@@ -23,6 +23,7 @@ mod detect_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod format_tests;
+mod function_calls;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod function_tests;
