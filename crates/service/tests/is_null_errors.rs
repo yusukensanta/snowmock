@@ -48,6 +48,34 @@ fn what_fails_fails_under_is_null() {
             assert_eq!(error.as_deref(), Some(code), "{sql}");
         }
     }
+    for (sql, code) in [
+        (
+            "select a is null from (select ln(x) a from d.public.n)",
+            "100043",
+        ),
+        (
+            "with c as (select s::int a from d.public.n) select count(*) from c where a is not null",
+            "100038",
+        ),
+        (
+            "select 1 from (select a from (select s::int a from d.public.n) q order by 1) \
+             where a is null",
+            "100038",
+        ),
+    ] {
+        let error = svc.execute(&token, sql).err().map(|e| e.error.code);
+        assert_eq!(error.as_deref(), Some(code), "{sql}");
+    }
+    for sql in [
+        "select ln(x) is null, grouping(ln(x) is null) from d.public.n where x > 0 \
+         group by ln(x) is null",
+        "select grouping(s::int is not null), count(*) from d.public.n where x > 0 \
+         group by grouping sets (s::int is not null, ())",
+        "select ln(x) is null from d.public.n where x > 0 group by 1",
+    ] {
+        let out = svc.execute(&token, sql);
+        assert!(out.is_ok(), "{sql}: {:?}", out.err().map(|e| e.error));
+    }
     // What has a result for every row is as before.
     for sql in [
         "select 1 from d.public.n where s is null",
