@@ -703,7 +703,9 @@ fn tried_call(mut call: ScalarFunction, schema: &DFSchema) -> Result<Transformed
 }
 
 /// Functions that are NULL if an argument is, beside the parts of dates.
-const STRICT: [&str; 27] = [
+const STRICT: [&str; 29] = [
+    "snowmock_compared_day",
+    "snowmock_midnight",
     "snowmock_zulu",
     "snowmock_text",
     "power",
@@ -1095,9 +1097,11 @@ fn guard_first(filter: Filter) -> Result<Transformed<LogicalPlan>> {
 
 /// Functions that have a result for all arguments and that Snowflake evaluates
 /// where they are written.
-const PLAIN: [&str; 44] = [
+const PLAIN: [&str; 46] = [
     BETWEEN,
     "snowmock_text",
+    "snowmock_compared_day",
+    "snowmock_midnight",
     "snowmock_try_ltz_cast",
     EARLY,
     "coalesce",
