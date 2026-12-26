@@ -1,0 +1,139 @@
+> CREATE OR REPLACE TABLE ~l (s VARCHAR, p VARCHAR NOT NULL)
+ok
+
+> INSERT INTO ~l VALUES ('abc', 'a%')
+[{"#rows inserted":1}]
+
+> /* hi */ CREATE OR REPLACE TABLE ~c (a, b) AS SELECT 1, 2
+[{"status":"Table C successfully created."}]
+
+> CREATE OR REPLACE TABLE IDENTIFIER('~ct') (a) AS SELECT 1
+ok
+
+> SELECT * FROM ~ct
+[{"A":1}]
+
+> CREATE OR REPLACE VIEW ~v1 (a, b COMMENT 'bee') AS SELECT s, p FROM ~l
+ok
+
+> SELECT ~v1.* FROM ~v1
+[{"A":"abc","B":"a%"}]
+
+> CREATE OR REPLACE TABLE ~lk LIKE ~v1
+ok
+
+> DESCRIBE TABLE ~lk
+A VARCHAR(16777216) null
+B VARCHAR(16777216) not null comment bee
+
+> DROP TABLE ~v1
+ERR 2203 02000 SQL compilation error: Object found is of type 'VIEW', not specified type 'TABLE'.
+
+> DROP TABLE IF EXISTS ~v1
+ERR 2203 02000 SQL compilation error: Object found is of type 'VIEW', not specified type 'TABLE'.
+
+> DROP VIEW IF EXISTS ~l
+ERR 2203 02000 SQL compilation error: Object found is of type 'TABLE', not specified type 'VIEW'.
+
+> CREATE TABLE IF NOT EXISTS ~v1 (x INT)
+ERR 1998 42710 SQL compilation error:
+Object 'V1' already exists as VIEW
+
+> CREATE OR REPLACE TABLE ~v1 AS SELECT * FROM ~nope
+ERR 1998 42710 SQL compilation error:
+Object 'V1' already exists as VIEW
+
+> CREATE OR REPLACE TABLE ~v1 LIKE ~l
+ERR 1998 42710 SQL compilation error:
+Object 'V1' already exists as VIEW
+
+> CREATE OR REPLACE VIEW ~l AS SELECT * FROM ~nope
+ERR 1998 42710 SQL compilation error:
+Object 'L' already exists as TABLE
+
+> ALTER TABLE ~lk RENAME TO ~v1
+ERR 2002 42710 SQL compilation error:
+Object '~V1' already exists.
+
+> ALTER VIEW ~v1 RENAME TO ~l
+ERR 2002 42710 SQL compilation error:
+Object '~L' already exists.
+
+> CREATE OR REPLACE TABLE ~gone (x INT)
+ok
+
+> DROP TABLE ~gone
+[{"status":"GONE successfully dropped."}]
+
+> CREATE OR REPLACE VIEW ~gone AS SELECT 1 a
+ok
+
+> CREATE VIEW IF NOT EXISTS ~gone AS SELECT * FROM ~nope
+ok
+
+> CREATE OR REPLACE VIEW ~v5 AS SELECT * FROM ~nope
+ERR 2003 42S02 SQL compilation error:
+Object '~NOPE' does not exist or not authorized.
+
+> CREATE OR REPLACE VIEW ~v5 AS SELECT nope FROM ~l
+ERR 904 42000 SQL compilation error: error line 1 at position 67
+invalid identifier 'NOPE'
+
+> CREATE OR REPLACE VIEW ~v5 AS SELECT 1+1
+ERR 2022 42601 SQL compilation error:
+Missing column specification
+
+> CREATE OR REPLACE VIEW ~v5 AS SELECT COUNT(*) FROM ~l
+ERR 2022 42601 SQL compilation error:
+Missing column specification
+
+> CREATE OR REPLACE VIEW ~v5 AS SELECT s::INT FROM ~l
+ERR 2022 42601 SQL compilation error:
+Missing column specification
+
+> CREATE OR REPLACE VIEW ~v5 AS SELECT PARSE_JSON('{}'):a
+ERR 2022 42601 SQL compilation error:
+Missing column specification
+
+> CREATE OR REPLACE VIEW ~v5 AS SELECT 1 a, 2 a
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'A'
+
+> CREATE OR REPLACE VIEW ~v5 (a, b) AS SELECT 1
+ERR 2026 42601 SQL compilation error:
+Invalid column definition list
+
+> CREATE OR REPLACE VIEW ~v5 AS SELECT (s), column1 FROM ~l, VALUES (1)
+ok
+
+> CREATE OR REPLACE VIEW ~v5 AS SELECT 1 UNION SELECT 2 a
+ok
+
+> CREATE OR REPLACE VIEW ~v5 AS WITH c AS (SELECT 1+1) SELECT * FROM c
+ok
+
+> CREATE OR REPLACE VIEW ~v1 AS SELECT * FROM ~v1
+ERR 2094 42601 SQL compilation error:
+View definition refers to view being defined: V1
+
+> CREATE OR REPLACE VIEW ~v5 AS SELECT ? a
+ERR 2210 0A000 SQL compilation error:
+Bind variables not allowed in view and UDF definitions.
+
+> CREATE OR REPLACE VIEW ~v5 AS SELECT $x a
+ERR 2211 02000 SQL compilation error: error line 1 at position 67
+Session variable '$X' does not exist
+snowmock: ERR 2211 02000 SQL compilation error: error line 1 at position 7
+Session variable '$X' does not exist
+
+> SET x = 5
+[{"status":"Statement executed successfully."}]
+
+> CREATE OR REPLACE VIEW ~v5 AS SELECT $x a
+ok
+
+> SET x = 6
+[{"status":"Statement executed successfully."}]
+
+> SELECT * FROM ~v5
+[{"A":6}]

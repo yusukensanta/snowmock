@@ -31,7 +31,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 | Sequences, `AUTOINCREMENT` / `IDENTITY` columns | `CREATE`/`ALTER`/`SHOW SEQUENCE`, `seq.NEXTVAL` in queries, `INSERT` and column defaults; identity columns in `INSERT`, `MERGE` and `COPY INTO`; results and errors match recordings; values are distinct and, unlike Snowflake's, contiguous | [sequences](internals/sequences.md) |
 | `INFORMATION_SCHEMA` | `TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS`, `FUNCTIONS`, `PROCEDURES`, `TABLE_CONSTRAINTS`, `REFERENTIAL_CONSTRAINTS`, `APPLICABLE_ROLES`, `ENABLED_ROLES` and `INFORMATION_SCHEMA_CATALOG_NAME` can be queried in every database; columns, types and values match recordings | [information-schema](internals/information-schema.md) |
 | Transactions | `BEGIN`, `COMMIT`, `ROLLBACK` and autocommit off work for one session; no isolation between sessions | [transactions](internals/transactions.md) |
-| Views, `CREATE TABLE … AS SELECT`, `CREATE TABLE … LIKE` | Work; column types, names, nullability and most errors match recordings; a view's query is checked when it is read, not when it is created | [views-and-ctas](internals/views-and-ctas.md) |
+| Views, `CREATE TABLE … AS SELECT`, `CREATE TABLE … LIKE` | Work; column types, names, nullability and most errors match recordings; `CREATE VIEW` checks its query for the common errors, others show when the view is read; a table and a view can't share a name | [views-and-ctas](internals/views-and-ctas.md) |
 | Time Travel | Not yet; Time Travel clauses and `SAMPLE` are rejected, not ignored | [micro-partitions](internals/micro-partitions.md) |
 
 ## Limitations
@@ -88,7 +88,7 @@ How far each Snowflake command and function is supported is tracked in `registry
   - `CREATE VIEW` doesn't check the query: a view over a missing table is created and fails when it is read (`002037`), where Snowflake rejects the `CREATE`. Reading a view gives the columns its query has now, where Snowflake fixes them at creation and then answers `002057`; `DESCRIBE`, `SHOW COLUMNS` and `INFORMATION_SCHEMA.COLUMNS` show those of the creation, as Snowflake does (#417).
   - A table and a view can share a name here, and the table is read; Snowflake refuses the second one (`001998`).
   - A view that reads a sequence, a session variable or staged files fails, and `SAMPLE` on a view is refused. All of these work on Snowflake.
-  - `CREATE TABLE … AS SELECT` with policies, tags, `CHANGE_TRACKING` and the collation settings are `SNOWMOCK-0001`, and so are those clauses on `CREATE TABLE … LIKE`. `LIKE` doesn't take a view as its source.
+  - `CREATE TABLE … AS SELECT` with policies, tags, `CHANGE_TRACKING` and the collation settings are `SNOWMOCK-0001`, and so are those clauses on `CREATE TABLE … LIKE`. `LIKE` takes a view as its source.
   - A CTAS that loses a race for its name leaves the files it wrote in the object store.
 - Context functions (`CURRENT_USER()`, …) work only in a plain `SELECT` that needs no table, not in a view or a `CREATE TABLE … AS SELECT`.
 - `MERGE`, `UPDATE` and `DELETE` ([merge](internals/merge.md)) write the whole table again. Their results and errors were compared with a real account on 2026-12-25, about 700 statements; a test replays them (`crates/service/tests/recorded/`). Where Snowflake doesn't define which of several source rows changes a target row, snowmock takes the first. An expression that fails while a new value is computed is reported without the table and the column.

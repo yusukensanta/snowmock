@@ -23,7 +23,6 @@ invalid identifier 'ID'
 > CREATE OR REPLACE VIEW v2 (a) AS SELECT id, v FROM v_base
 ERR 2026 42601 SQL compilation error:
 Invalid column definition list
-snowmock: ok
 
 > CREATE OR REPLACE VIEW v2 (a COMMENT 'first', b COMMENT 'second') COMMENT='vc' AS SELECT id, v FROM v_base
 ok

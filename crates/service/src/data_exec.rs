@@ -241,7 +241,7 @@ impl CatalogExec<'_> {
         if let Some(name) = gone {
             return Err(missing(&name));
         }
-        let store = self.store;
+        let (store, variables) = (self.store, self.variables);
         // What a view adds to the statement, its text didn't tell.
         let reader = self.results_reader();
         let results = &reader;
@@ -254,6 +254,7 @@ impl CatalogExec<'_> {
                 store,
                 target,
                 count: 0,
+                variables,
             };
             let expanded = reader.expand(query, &full, &mut Vec::new())?;
             // Those of the views; the statement's own are in it already.
@@ -538,6 +539,34 @@ impl CatalogExec<'_> {
         Ok(Output::show(show::describe_columns(&columns)))
     }
 
+    /// The names of the columns that the query of `view`, which isn't stored,
+    /// would give it.
+    ///
+    /// # Errors
+    /// What compiling and planning its query fails with.
+    pub(crate) fn plan_view(&self, view: &CatalogObject, name: Full) -> SfResult<Vec<String>> {
+        let (store, variables) = (self.store, self.variables);
+        let expanded = on_stack(stack::STATEMENT, move || {
+            let mut reader = Views {
+                store,
+                target: None,
+                count: 0,
+                variables,
+            };
+            let definition = reader.definition(view, &mut vec![name])?;
+            Ok::<_, SfError>(Expanded::new(definition.query, stack::STATEMENT))
+        })??;
+        let Some(query) = expanded.query() else {
+            return Err(SfError::internal("a view without a query"));
+        };
+        let (sql, tables) = self.prepared(query)?;
+        let planning = self.planning(stack_for(&sql, &tables));
+        let described = self
+            .engine
+            .describe_view(&sql, tables, self.statement_time(), planning)?;
+        Ok(described.into_iter().map(|column| column.name).collect())
+    }
+
     /// The columns of a view as its query gives them now.
     pub(crate) fn view_columns(
         &self,
@@ -696,6 +725,8 @@ impl CatalogExec<'_> {
         }
         self.require_database(&database)?;
         self.require_stored_schema(&database, &schema)?;
+        // Before the query is looked at.
+        self.check_no_view(kind, [&database, &schema, &name])?;
         if self.has_table_of(kind, (&database, &schema, &name))? {
             match mode {
                 CreateMode::Fail => return Err(already_exists(&name)),

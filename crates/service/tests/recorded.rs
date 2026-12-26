@@ -312,6 +312,7 @@ recorded! {
     union_by_name
     using_key_types
     using_shadowed_names
+    view_forms
     unique_keys
     update
     update_casts
