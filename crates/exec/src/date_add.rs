@@ -19,6 +19,7 @@
 //!   the session's zone. A string is read as the other value's type, and two as
 //!   `TIMESTAMP_NTZ`. A `TIME` goes only with a `TIME`.
 
+use crate::typing::TypeOf as _;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -34,8 +35,8 @@ use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
-    Cast, ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, TypeSignature, Volatility, lit,
+    Cast, ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+    Signature, TypeSignature, Volatility, lit,
 };
 use snowmock_core::SfError;
 
@@ -214,11 +215,11 @@ impl Planner {
             Some(Kind::Date) if is_of_time(part) => Kind::Ntz.read(value.clone())?,
             _ => value.clone(),
         };
-        let ty = amount.get_type(schema)?;
+        let ty = amount.type_of(schema)?;
         let is_variant = variant::Kind::of(&ty) == Some(variant::Kind::Variant);
         let is_number = ty.is_numeric() || ty.is_string() || is_variant;
         if kind.is_none() || !is_number {
-            let to = match Kind::of(&value.get_type(schema)?) {
+            let to = match Kind::of(&value.type_of(schema)?) {
                 Some(Kind::Date) => "DATE",
                 Some(Kind::Time) => "TIME",
                 _ => "TIMESTAMP",
@@ -246,7 +247,7 @@ impl Planner {
         [from, to]: [&Expr; 2],
         schema: &DFSchema,
     ) -> Result<Expr> {
-        let types = [from.get_type(schema)?, to.get_type(schema)?];
+        let types = [from.type_of(schema)?, to.type_of(schema)?];
         let kinds = [Kind::of(&types[0]), Kind::of(&types[1])];
         let [Some(a), Some(b)] = kinds else {
             let of = if kinds.contains(&Some(Kind::Date)) {
@@ -305,7 +306,7 @@ pub(crate) fn kind_of(expr: &Expr, schema: &DFSchema) -> Result<Option<Kind>> {
     {
         value = inner;
     }
-    Ok(Kind::of(&value.get_type(schema)?))
+    Ok(Kind::of(&value.type_of(schema)?))
 }
 
 /// Whether `expr` is a planned `DATEADD`.
@@ -378,7 +379,7 @@ impl ExprPlanner for Planner {
             ));
         };
         for value in [first, second] {
-            if value.get_type(schema)? == DataType::Null {
+            if value.type_of(schema)? == DataType::Null {
                 return null();
             }
         }

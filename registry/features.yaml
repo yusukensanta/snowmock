@@ -1748,7 +1748,7 @@
 - { id: 'sql.alter_storage_lifecycle_policy', kind: command, name: 'ALTER STORAGE LIFECYCLE POLICY', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-storage-lifecycle-policy', level: L1, crate: snowmock-catalog }
 - { id: 'sql.alter_stream', kind: command, name: 'ALTER STREAM', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-stream', level: L1, crate: snowmock-catalog }
 - { id: 'sql.alter_streamlit', kind: command, name: 'ALTER STREAMLIT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-streamlit', level: L1, crate: snowmock-catalog }
-- { id: 'sql.alter_table_column', kind: command, name: 'ALTER TABLE ... ALTER COLUMN', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-table-column', level: L1, crate: snowmock-service, internals_note: docs/internals/catalog.md }
+- { id: 'sql.alter_table_column', kind: command, name: 'ALTER TABLE ... ALTER COLUMN', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-table-column', level: L2, crate: snowmock-service, internals_note: docs/internals/catalog.md }
 - { id: 'sql.alter_table_event_table', kind: command, name: 'ALTER TABLE (event tables)', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-table-event-table', level: L0, crate: null }
 - { id: 'sql.alter_tag', kind: command, name: 'ALTER TAG', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-tag', level: L1, crate: snowmock-catalog }
 - { id: 'sql.alter_task', kind: command, name: 'ALTER TASK', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-task', level: L1, crate: snowmock-catalog }
@@ -2130,7 +2130,7 @@
 - { id: 'sql.execute_dcm', kind: command, name: 'EXECUTE DCM', docs: 'https://docs.snowflake.com/en/sql-reference/sql/execute-dcm', level: L0, crate: null }
 - { id: 'sql.execute_dcm_project', kind: command, name: 'EXECUTE DCM PROJECT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/execute-dcm-project', level: L0, crate: null }
 - { id: 'sql.execute_immediate', kind: command, name: 'EXECUTE IMMEDIATE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/execute-immediate', level: L2, crate: snowmock-service, internals_note: docs/internals/scripting.md }
-- { id: 'sql.execute_immediate_from', kind: command, name: 'EXECUTE IMMEDIATE FROM', docs: 'https://docs.snowflake.com/en/sql-reference/sql/execute-immediate-from', level: L0, crate: null }
+- { id: 'sql.execute_immediate_from', kind: command, name: 'EXECUTE IMMEDIATE FROM', docs: 'https://docs.snowflake.com/en/sql-reference/sql/execute-immediate-from', level: L2, crate: snowmock-service, internals_note: docs/internals/scripting.md }
 - { id: 'sql.execute_inference_job_service', kind: command, name: 'EXECUTE INFERENCE JOB SERVICE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/execute-inference-job-service', level: L0, crate: null }
 - { id: 'sql.execute_job_service', kind: command, name: 'EXECUTE JOB SERVICE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/execute-job-service', level: L0, crate: null }
 - { id: 'sql.execute_notebook', kind: command, name: 'EXECUTE NOTEBOOK', docs: 'https://docs.snowflake.com/en/sql-reference/sql/execute-notebook', level: L0, crate: null }

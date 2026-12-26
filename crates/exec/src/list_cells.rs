@@ -13,6 +13,7 @@
 //! gives every cell the column's type. So whatever reads the column is planned
 //! with it. [`typed`] takes the function out of the plan.
 
+use crate::typing::TypeOf as _;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -23,8 +24,8 @@ use datafusion::error::Result;
 use datafusion::execution::FunctionRegistry;
 use datafusion::logical_expr::expr::Cast;
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ExprSchemable, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs,
-    ScalarUDF, ScalarUDFImpl, Signature, Values, Volatility,
+    ColumnarValue, Expr, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature, Values, Volatility,
 };
 use datafusion::prelude::SessionContext;
 use snowmock_sql::LIST_CELL;
@@ -179,7 +180,7 @@ fn list(mut list: Values, own_list: bool, columns: &mut Columns) -> Result<Value
                 if own_list && as_text {
                     return Ok(());
                 }
-                let ty = own.get_type(&none)?;
+                let ty = own.type_of(&none)?;
                 found.number = Some(number);
                 found.zoned |= matches!(ty, DataType::Timestamp(_, Some(_)));
                 // A string beside another type is read as that.
@@ -226,7 +227,7 @@ fn unwrap(
         }
         _ => return Ok(()),
     }
-    let ty = cell.get_type(schema)?;
+    let ty = cell.type_of(schema)?;
     let Expr::ScalarFunction(mut function) = std::mem::take(cell) else {
         return internal_err!("the call just seen");
     };
@@ -237,7 +238,7 @@ fn unwrap(
         return internal_err!("{LIST_CELL} takes a cell");
     };
     seen(&own, number)?;
-    *cell = if own.get_type(schema)? == ty {
+    *cell = if own.type_of(schema)? == ty {
         own
     } else {
         Expr::Cast(Cast::new(Box::new(own), ty))

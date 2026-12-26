@@ -32,6 +32,7 @@
 //! [`ExtractKeys`] can go. Without [`OrderJoins`] the engine would then still join `a`
 //! with every row of `c` and test the pair at the end.
 
+use crate::typing::TypeOf as _;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
@@ -42,8 +43,8 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::error::Result;
 use datafusion::logical_expr::utils::{can_hash, conjunction, split_conjunction};
 use datafusion::logical_expr::{
-    BinaryExpr, Expr, ExprSchemable, Filter, Join, JoinConstraint, JoinType, LogicalPlan, Operator,
-    Projection, binary_expr, build_join_schema,
+    BinaryExpr, Expr, Filter, Join, JoinConstraint, JoinType, LogicalPlan, Operator, Projection,
+    binary_expr, build_join_schema,
 };
 use datafusion::optimizer::optimizer::ApplyOrder;
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
@@ -151,7 +152,7 @@ fn order_tree(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
     }
     let mut pairs = Vec::with_capacity(keys.0.len());
     for key in &keys.0 {
-        if can_hash(&key.0.get_type(top.schema())?) {
+        if can_hash(&key.0.type_of(top.schema())?) {
             pairs.push(Pair::new(key, &inputs));
         }
     }

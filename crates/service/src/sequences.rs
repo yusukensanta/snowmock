@@ -308,11 +308,16 @@ impl CatalogExec<'_> {
         })
     }
 
-    /// `002262` for a number as the DEFAULT of a `VARIANT` column of `table`
-    /// (recorded 2026-12-26). One that the engine can't type here is left to
+    /// `002262` for a number as the DEFAULT of a `VARIANT` column of `table`, and
+    /// for a string as that of a `TIMESTAMP_TZ` (recorded 2026-12-26). One that the engine can't type here is left to
     /// fail where it is used.
-    pub(crate) fn check_variant_default(&self, table: &Table, column: &ColumnDef) -> SfResult<()> {
-        if column.ty != SfType::Variant || column.default.is_none() {
+    pub(crate) fn check_default_type(&self, table: &Table, column: &ColumnDef) -> SfResult<()> {
+        let zoned = matches!(column.ty, SfType::TimestampTz { .. });
+        let Some(default) = &column.default else {
+            return Ok(());
+        };
+        // An untyped NULL is described as a string.
+        if !zoned && column.ty != SfType::Variant || default.eq_ignore_ascii_case("NULL") {
             return Ok(());
         }
         let value = self.value_as(table, column, EngineExpr::sql)?;
@@ -320,12 +325,14 @@ impl CatalogExec<'_> {
         let described = self
             .engine
             .describe(&sql, Vec::new(), self.statement_time());
-        let number = described.is_ok_and(|columns| {
-            columns
-                .first()
-                .is_some_and(|c| matches!(c.ty, SfType::Number { .. } | SfType::Float))
-        });
-        if number {
+        let refused = |ty: SfType| {
+            if zoned {
+                matches!(ty, SfType::Varchar { length } if length > 0)
+            } else {
+                matches!(ty, SfType::Number { .. } | SfType::Float)
+            }
+        };
+        if described.is_ok_and(|columns| columns.first().is_some_and(|c| refused(c.ty))) {
             return Err(default_type_error(&column.name));
         }
         Ok(())

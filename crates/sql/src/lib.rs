@@ -22,6 +22,7 @@
 mod aggregates;
 mod aliases;
 mod alter_actions;
+mod alter_columns;
 mod ambiguous;
 mod calls;
 mod clone;
@@ -107,7 +108,7 @@ pub use ddl::duplicate_column;
 pub use ddl_text::{ddl_default, quoted_comment, view_head_comment, view_tail};
 pub use default_value::EngineExpr;
 pub use dynamic::{PivotValues, pivot_columns_error};
-pub use execute_immediate::{StatementText, execute_immediate};
+pub use execute_immediate::{FileStatement, StatementText, execute_immediate, file_statements};
 pub use functions::{
     CALL, ITEM, LIKE_ESCAPE, LIKE_PATTERN, NO_WINDOW, UNKNOWN, UNPIVOT, WINDOW, WINDOW_ONLY,
     is_function, unknown_function,
@@ -361,6 +362,8 @@ pub enum TableChange {
     DropConstraint(Option<String>),
     /// `SET COMMENT = '…'`, `UNSET COMMENT`, or `COMMENT ON TABLE`.
     SetComment(Option<String>),
+    /// `ALTER | MODIFY` with a list of changes of columns, not all comments.
+    AlterColumns(Vec<ColumnAlter>),
     /// `ALTER [COLUMN] <c> COMMENT '…' [, …]`, or `COMMENT ON COLUMN`.
     CommentColumns(Vec<ColumnComment>),
     /// The same as `ALTER VIEW` has it, which changes a view or a table.
@@ -376,6 +379,42 @@ pub enum TableChange {
     },
     /// `SET DATA_RETENTION_TIME_IN_DAYS = <n>`, or `UNSET` for `None`.
     SetRetention(Option<u64>),
+}
+
+/// One change of a column in an `ALTER TABLE … ALTER | MODIFY`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnAlter {
+    /// The column.
+    pub column: String,
+    /// Line and position of its name.
+    pub at: (u64, u64),
+    /// What changes.
+    pub action: ColumnAction,
+}
+
+/// What [`ColumnAlter`] does to its column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColumnAction {
+    /// `COMMENT '…'`, or `UNSET COMMENT` for `None`.
+    Comment(Option<String>),
+    /// `SET NOT NULL` or `NOT NULL`.
+    SetNotNull,
+    /// `DROP NOT NULL`.
+    DropNotNull,
+    /// `DROP DEFAULT`.
+    DropDefault,
+    /// `SET DEFAULT …`, with whether it reads a sequence.
+    SetDefault {
+        /// Whether the new default is a sequence's next value.
+        sequence: bool,
+    },
+    /// `[SET DATA] TYPE <type>`, or the type alone.
+    SetType {
+        /// The new type.
+        ty: SfType,
+        /// The type as written, in upper case.
+        declared: String,
+    },
 }
 
 /// A new comment of a table's column.
@@ -933,6 +972,28 @@ fn without_parser(sql: &str) -> Option<SfResult<Compiled>> {
         .or_else(|| clone::compile(sql))
 }
 
+/// The one statement of a text.
+fn only_one(mut statements: Vec<Statement>) -> SfResult<Statement> {
+    if statements.is_empty() {
+        return Err(SfError::new(
+            "000900",
+            "42601",
+            "SQL compilation error:\nEmpty SQL statement.",
+        ));
+    }
+    if statements.len() != 1 {
+        return Err(SfError::new(
+            "000008",
+            "0A000",
+            format!(
+                "Actual statement count {} did not match the desired statement count 1.",
+                statements.len()
+            ),
+        ));
+    }
+    Ok(statements.remove(0))
+}
+
 /// Compiles one SQL statement.
 ///
 /// # Errors
@@ -981,7 +1042,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     let sql = unlinear.as_deref().unwrap_or(sql);
     // Before the parser, which drops a `CLONE` without a name.
     ddl::check_clone(sql)?;
-    let (mut statements, keys) = match limits::parse_with_keys(sql) {
+    let (statements, keys) = match limits::parse_with_keys(sql) {
         Ok(parsed) => parsed,
         Err(e) => {
             // Also where a comma follows the clause, which the parser doesn't read.
@@ -989,24 +1050,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
             return merge::unparsed(sql, e);
         }
     };
-    if statements.is_empty() {
-        return Err(SfError::new(
-            "000900",
-            "42601",
-            "SQL compilation error:\nEmpty SQL statement.",
-        ));
-    }
-    if statements.len() != 1 {
-        return Err(SfError::new(
-            "000008",
-            "0A000",
-            format!(
-                "Actual statement count {} did not match the desired statement count 1.",
-                statements.len()
-            ),
-        ));
-    }
-    let mut stmt = statements.remove(0);
+    let mut stmt = only_one(statements)?;
     // The parser reads most of these, so the tokens are looked at once it has.
     dml_errors::Tokens::check_null_treatment(written)?;
     // Before the clauses that nothing reads are refused.
@@ -1042,6 +1086,18 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
         Statement::Rollback {
             savepoint: None, ..
         } => return Ok(Compiled::EndTransaction { commit: false }),
+        // Snowflake has no savepoints (recorded 2026-12-26).
+        Statement::Savepoint { .. } | Statement::ReleaseSavepoint { .. } => {
+            return Err(dml_errors::Tokens::of(sql).unexpected(&[0]));
+        }
+        // `ROLLBACK [WORK] TO …`: the second word is the first that is wrong.
+        Statement::Rollback {
+            savepoint: Some(_), ..
+        } => {
+            let tokens = dml_errors::Tokens::of(sql);
+            let at = tokens.find("TO").unwrap_or(1);
+            return Err(tokens.unexpected(&[at]));
+        }
         _ => {}
     }
     let mut compiled = ddl::compile(&stmt, sql, ctas_names, &keys)

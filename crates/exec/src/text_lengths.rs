@@ -32,6 +32,7 @@
 //! plan, as [`crate::literal`] does for literals, and one inside another
 //! aggregate's arguments, a filter or a sort stays as it is.
 
+use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
@@ -39,9 +40,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::Result;
 use datafusion::logical_expr::expr::Alias;
-use datafusion::logical_expr::{
-    Aggregate, Expr, ExprSchemable, LogicalPlan, Operator, Projection, ScalarUDF,
-};
+use datafusion::logical_expr::{Aggregate, Expr, LogicalPlan, Operator, Projection, ScalarUDF};
 
 use crate::outer_refs;
 use crate::widths::{self, Rule, Width};
@@ -173,7 +172,7 @@ fn sized(tag: &Arc<ScalarUDF>, expr: Expr, schema: &DFSchema) -> Expr {
 /// `node`, tagged with its length if it is a string function with one. A call
 /// whose arguments can't be typed is left as it is.
 fn tagged(tag: &Arc<ScalarUDF>, node: Expr, schema: &DFSchema) -> Transformed<Expr> {
-    let binary = match node.get_type(schema) {
+    let binary = match node.type_of(schema) {
         Ok(DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null) => false,
         Ok(DataType::Binary | DataType::LargeBinary | DataType::BinaryView) => true,
         _ => return Transformed::no(node),
@@ -250,7 +249,7 @@ fn encoding_length(name: &str, args: &[&Expr], schema: &DFSchema) -> Result<Opti
         return Ok(None);
     };
     // A character has up to 4 bytes.
-    let (bytes, characters) = if value.get_type(schema)?.is_binary() {
+    let (bytes, characters) = if value.type_of(schema)?.is_binary() {
         (u64::from(binary_length(value, schema)?), 0)
     } else {
         let characters = u64::from(text_length(value, schema)?);
@@ -380,7 +379,7 @@ fn text_length(expr: &Expr, schema: &DFSchema) -> Result<u32> {
     }
     if let Expr::Cast(c) = expr
         && !matches!(
-            c.expr.get_type(schema)?,
+            c.expr.type_of(schema)?,
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
         )
     {

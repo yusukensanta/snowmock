@@ -17,6 +17,7 @@
 //!   at least that share of the values.
 //! - `BOOLXOR_AGG` is true if exactly one value is.
 
+use crate::typing::TypeOf as _;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
@@ -32,8 +33,8 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::Cast;
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{
-    Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, Expr, ExprSchemable, LogicalPlan,
-    Signature, TypeSignature, Volatility,
+    Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, Expr, LogicalPlan, Signature,
+    TypeSignature, Volatility,
 };
 use snowmock_core::SfError;
 
@@ -224,7 +225,7 @@ fn arguments(which: Which, args: &mut Vec<Expr>, schema: &DFSchema) -> Result<bo
     let Some(first) = args.first() else {
         return internal_err!("{} without arguments", which.name());
     };
-    let ty = first.get_type(schema)?;
+    let ty = first.type_of(schema)?;
     let container = matches!(Kind::of(&ty), Some(Kind::Array | Kind::Object));
     match which {
         Which::Listagg => {
@@ -236,7 +237,7 @@ fn arguments(which: Which, args: &mut Vec<Expr>, schema: &DFSchema) -> Result<bo
             let same = distinct_tz(args, schema)?;
             let mut changed = same.is_some();
             for arg in &mut args[..2] {
-                let ty = arg.get_type(schema)?;
+                let ty = arg.type_of(schema)?;
                 if is_timestamp_tz(&ty) {
                     *arg = variant::text_of(std::mem::take(arg));
                     changed = true;
@@ -250,7 +251,7 @@ fn arguments(which: Which, args: &mut Vec<Expr>, schema: &DFSchema) -> Result<bo
         }
         Which::MaxBy | Which::MinBy => {
             if let Some(limit) = args.get(2) {
-                let ty = limit.get_type(schema)?;
+                let ty = limit.type_of(schema)?;
                 if ty == DataType::Boolean {
                     let name = which.shown();
                     return Err(mixed_bytes::no_such_arguments(&name, args, schema)?);
@@ -289,7 +290,7 @@ fn distinct_tz(args: &mut [Expr], schema: &DFSchema) -> Result<Option<Expr>> {
     };
     // A second copy of a volatile one, a sequence's number say, would be
     // another value: that one goes by its text.
-    if value.is_volatile() || !is_timestamp_tz(&value.get_type(schema)?) {
+    if value.is_volatile() || !is_timestamp_tz(&value.type_of(schema)?) {
         return Ok(None);
     }
     let text = format!("{SAME}{distinct}");
@@ -300,7 +301,7 @@ fn distinct_tz(args: &mut [Expr], schema: &DFSchema) -> Result<Option<Expr>> {
 
 /// Reads `value` as `TO_BOOLEAN` does. Whether that changed it.
 fn condition(value: &mut Expr, schema: &DFSchema) -> Result<bool> {
-    let ty = value.get_type(schema)?;
+    let ty = value.type_of(schema)?;
     let container = matches!(Kind::of(&ty), Some(Kind::Array | Kind::Object));
     if ty.is_floating() || ty.is_temporal() || is_timestamp_tz(&ty) || container {
         let shown = mixed_bytes::written(value);

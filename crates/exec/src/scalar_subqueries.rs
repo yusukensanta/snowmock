@@ -16,6 +16,7 @@
 //! that reads the outer query stays: the engine makes a condition of the join of it,
 //! which gives the same.
 
+use crate::typing::TypeOf as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -319,7 +320,7 @@ fn counted(plan: &LogicalPlan) -> Result<Option<Counted>> {
                 let value = function.clone().transform_up(|expr| {
                     Ok(match &expr {
                         Expr::AggregateFunction(f) => {
-                            let of = expr.get_type(aggregate.input.schema())?;
+                            let of = expr.type_of(aggregate.input.schema())?;
                             Transformed::yes(Expr::Literal(f.func.default_value(&of)?, None))
                         }
                         _ => Transformed::no(expr),

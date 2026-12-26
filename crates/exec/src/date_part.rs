@@ -18,6 +18,7 @@
 //!
 //! `DATEPART` is no function of Snowflake's.
 
+use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, FieldRef};
@@ -26,8 +27,8 @@ use datafusion::error::Result;
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, Volatility, lit,
+    ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    Volatility, lit,
 };
 use snowmock_core::SfError;
 
@@ -131,7 +132,7 @@ impl ExprPlanner for Planner {
             let named = FUNCTIONS.iter().find(|f| f.0 == expr.func.name());
             if let Some(&(_, measure, iso)) = named
                 && let [value] = expr.args.as_slice()
-                && measure.is_of(&value.get_type(schema)?)
+                && measure.is_of(&value.type_of(schema)?)
                 && let Some(call) = self.call(measure, iso, value)
             {
                 return Ok(PlannerResult::Planned(call));
@@ -147,7 +148,7 @@ impl ExprPlanner for Planner {
             }
             _ => None,
         };
-        let ty = value.get_type(schema)?;
+        let ty = value.type_of(schema)?;
         // An interval has parts on Snowflake, whose results aren't recorded.
         if matches!(ty, DataType::Interval(_) | DataType::Duration(_)) {
             return Err(sf(SfError::not_supported("DATE_PART over an interval")));

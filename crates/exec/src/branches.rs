@@ -15,6 +15,7 @@
 //! `snowmock_case(…)`, which [`Planner`] replaces in the same way. Planning
 //! goes from the inside out, so a nested call sees its arguments' widths.
 
+use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
 use crate::coerce;
@@ -118,7 +119,7 @@ fn number_type(branches: &[Expr], schema: &DFSchema) -> Result<Option<Fixed>> {
 fn float_type(branches: &[Expr], schema: &DFSchema) -> Result<Option<DataType>> {
     let types = branches
         .iter()
-        .map(|b| b.get_type(schema))
+        .map(|b| b.type_of(schema))
         .collect::<Result<Vec<_>>>()?;
     Ok(coerce::float_meets_number(&types).then_some(DataType::Float64))
 }
@@ -174,6 +175,34 @@ impl ExprPlanner for Planner {
                 if let Some(ty) = float_type(&expr.args, schema)? {
                     for a in &mut expr.args {
                         *a = cast(a.clone(), ty.clone());
+                    }
+                }
+                // A time or timestamp has the scale of the widest argument,
+                // `NULLIF` that of its first (recorded 2026-12-26, #840).
+                let mut temporal = false;
+                for a in &expr.args {
+                    let ty = a.type_of(schema)?;
+                    temporal |= matches!(ty, DataType::Time64(_) | DataType::Timestamp(..));
+                }
+                if temporal {
+                    let counted = if expr.func.name() == "nullif" {
+                        1
+                    } else {
+                        expr.args.len()
+                    };
+                    let width = width_of(&expr.args[..counted.min(expr.args.len())], schema)?;
+                    // The first argument of `NULLIF` can be a string or a
+                    // `NULL`, whose length is no scale.
+                    if matches!(
+                        width,
+                        Some(Width::Time(_) | Width::Ltz(_) | Width::Ntz(_) | Width::Mixed(_))
+                    ) {
+                        let call = ScalarFunction::new_udf(expr.func, expr.args);
+                        return Ok(PlannerResult::Planned(format_funcs::tag(
+                            &self.width,
+                            Expr::ScalarFunction(call),
+                            width,
+                        )));
                     }
                 }
                 return Ok(PlannerResult::Original(expr));

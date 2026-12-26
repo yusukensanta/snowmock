@@ -18,21 +18,148 @@
 //! widest length or scale of the value and the default, as it does for a
 //! literal default ([`crate::plan_widths`]).
 
+use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
+use arrow::datatypes::{DECIMAL128_MAX_PRECISION, DataType, FieldRef};
+use datafusion::common::plan_err;
 use datafusion::common::tree_node::Transformed;
 use datafusion::error::Result;
+use datafusion::functions_window::lead_lag::{lag_udwf, lead_udwf};
 use datafusion::logical_expr::expr::{
-    Alias, Case, NullTreatment, WindowFunction, WindowFunctionParams,
+    Alias, Case, Cast, NullTreatment, WindowFunction, WindowFunctionParams,
+};
+use datafusion::logical_expr::function::{
+    ExpressionArgs, PartitionEvaluatorArgs, WindowUDFFieldArgs,
 };
 use datafusion::logical_expr::{
-    Expr, ExprSchemable, LogicalPlan, Projection, Window, WindowFunctionDefinition, col, lit,
+    Expr, LimitEffect, LogicalPlan, PartitionEvaluator, Projection, ReversedUDWF, Signature,
+    Volatility, Window, WindowFunctionDefinition, WindowUDF, WindowUDFImpl, col, lit,
 };
+use datafusion::physical_expr::PhysicalExpr;
 
 use crate::widths::{self, Rule, Width};
 
 /// The start of the name that the shift without its default has.
 pub(crate) const VALUE: &str = "__snowmock_shift_value_";
+
+/// `LAG` and `LEAD` as the engine has them, but for the type of a number with a
+/// default: the engine casts the default to the value's type.
+pub(crate) fn functions() -> [WindowUDF; 2] {
+    [lag_udwf(), lead_udwf()].map(|inner| {
+        WindowUDF::from(Shift {
+            inner,
+            signature: Signature::user_defined(Volatility::Immutable),
+        })
+    })
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Shift {
+    inner: Arc<WindowUDF>,
+    signature: Signature,
+}
+
+impl WindowUDFImpl for Shift {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    /// The engine asks while it plans, so whatever is around the call is typed
+    /// for the column's type (recorded, #862).
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        if types.len() > 3 {
+            return plan_err!("{} takes at most 3 arguments", self.name());
+        }
+        let mut types = types.to_vec();
+        if let [value, _, default] = types.as_mut_slice() {
+            (*value, *default) = common_types(value, default);
+        }
+        Ok(types)
+    }
+
+    fn expressions(&self, args: ExpressionArgs) -> Vec<Arc<dyn PhysicalExpr>> {
+        self.inner.inner().expressions(args)
+    }
+
+    fn partition_evaluator(
+        &self,
+        args: PartitionEvaluatorArgs,
+    ) -> Result<Box<dyn PartitionEvaluator>> {
+        self.inner.inner().partition_evaluator(args)
+    }
+
+    fn field(&self, args: WindowUDFFieldArgs) -> Result<FieldRef> {
+        // A signature of its own takes any number.
+        if args.input_fields().is_empty() {
+            return plan_err!("{} takes at least 1 argument", self.name());
+        }
+        self.inner.inner().field(args)
+    }
+
+    fn reverse_expr(&self) -> ReversedUDWF {
+        // The other direction with the same types.
+        let [lag, lead] = functions();
+        match self.inner.name() {
+            "lag" => ReversedUDWF::Reversed(Arc::new(lag)),
+            _ => ReversedUDWF::Reversed(Arc::new(lead)),
+        }
+    }
+
+    fn limit_effect(&self, args: &[Arc<dyn PhysicalExpr>]) -> LimitEffect {
+        self.inner.inner().limit_effect(args)
+    }
+}
+
+/// The types that `LAG` and `LEAD` read their value and their default as.
+fn common_types(value: &DataType, default: &DataType) -> (DataType, DataType) {
+    let as_they_are = (value.clone(), default.clone());
+    if value == default || !default.is_numeric() {
+        return as_they_are;
+    }
+    // A whole number beside an integer or no number stays the engine's integer,
+    // which it casts to more types than a decimal.
+    let whole_number = matches!(default, DataType::Decimal128(precision, scale)
+        if *scale <= 0 && i16::from(*precision) - i16::from(*scale) <= 18);
+    if whole_number && (value.is_integer() || !value.is_numeric() && !value.is_null()) {
+        return (value.clone(), DataType::Int64);
+    }
+    if !value.is_numeric() {
+        return as_they_are;
+    }
+    if value.is_floating() || default.is_floating() {
+        return (DataType::Float64, DataType::Float64);
+    }
+    // The digits before the point and after it.
+    let digits = |ty: &DataType| match ty {
+        // The engine writes 1000 as one digit with a scale of -3.
+        DataType::Decimal128(precision, scale) => Some(match u8::try_from(*scale) {
+            Ok(scale) => (precision.saturating_sub(scale), scale),
+            Err(_) => (precision.saturating_add(scale.unsigned_abs()), 0),
+        }),
+        ty if ty.is_integer() => Some((19, 0)),
+        _ => None,
+    };
+    let (Some((whole, scale)), Some((other_whole, other_scale))) = (digits(value), digits(default))
+    else {
+        return as_they_are;
+    };
+    // Two integers of the engine need no decimal.
+    if value.is_integer() && default.is_integer() {
+        return as_they_are;
+    }
+    let (whole, scale) = (whole.max(other_whole), scale.max(other_scale));
+    let precision = (whole + scale).min(DECIMAL128_MAX_PRECISION);
+    let Ok(scale) = i8::try_from(scale) else {
+        return as_they_are;
+    };
+    let both = DataType::Decimal128(precision, scale);
+    (both.clone(), both)
+}
 
 /// `plan` with each `LAG` and `LEAD` whose default is not a literal planned
 /// as a `CASE` over the shift and a marker shift.
@@ -88,6 +215,18 @@ fn window_rewritten(
         };
         let args = &call.params.args;
         let (value, count, default) = (&args[0], &args[1], &args[2]);
+        // The casts that the engine adds later, without which its `CASE` of a
+        // decimal and a float is a decimal.
+        let (of_value, of_default) = (value.type_of(&input)?, default.type_of(&input)?);
+        let (to_value, to_default) = common_types(&of_value, &of_default);
+        let cast_to = |expr: &Expr, from: &DataType, to: &DataType| {
+            if from == to {
+                return expr.clone();
+            }
+            Expr::Cast(Cast::new(Box::new(expr.clone()), to.clone()))
+        };
+        let value = &cast_to(value, &of_value, &to_value);
+        let default = &cast_to(default, &of_default, &to_default);
         let with = |args: Vec<Expr>| {
             Expr::WindowFunction(Box::new(WindowFunction {
                 fun: call.fun.clone(),
@@ -118,7 +257,7 @@ fn window_rewritten(
         exprs.push(with(vec![marker_value, count.clone()]).alias(&marker_name));
         // A string read as a date or time ([`crate::typed_texts`]) takes the
         // value's scale (recorded, #579).
-        let text = matches!(default, Expr::Cast(c) if c.expr.get_type(&input)?.is_string());
+        let text = matches!(default, Expr::Cast(c) if c.expr.type_of(&input)?.is_string());
         let widths = [
             Width::of_expr(value, &input)?,
             Width::of_expr(if text { value } else { default }, &input)?,

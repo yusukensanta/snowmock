@@ -165,7 +165,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`ALTER STREAMLIT`](https://docs.snowflake.com/en/sql-reference/sql/alter-streamlit) | Stored only |
 | [`ALTER TABLE`](https://docs.snowflake.com/en/sql-reference/sql/alter-table) | Emulated |
 | [`ALTER TABLE (event tables)`](https://docs.snowflake.com/en/sql-reference/sql/alter-table-event-table) | Not supported |
-| [`ALTER TABLE ... ALTER COLUMN`](https://docs.snowflake.com/en/sql-reference/sql/alter-table-column) | Stored only |
+| [`ALTER TABLE ... ALTER COLUMN`](https://docs.snowflake.com/en/sql-reference/sql/alter-table-column) | Emulated |
 | [`ALTER TAG`](https://docs.snowflake.com/en/sql-reference/sql/alter-tag) | Stored only |
 | [`ALTER TASK`](https://docs.snowflake.com/en/sql-reference/sql/alter-task) | Stored only |
 | [`ALTER TASK GRAPH`](https://docs.snowflake.com/en/sql-reference/sql/alter-task-graph) | Stored only |
@@ -554,7 +554,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`EXECUTE DCM`](https://docs.snowflake.com/en/sql-reference/sql/execute-dcm) | Not supported |
 | [`EXECUTE DCM PROJECT`](https://docs.snowflake.com/en/sql-reference/sql/execute-dcm-project) | Not supported |
 | [`EXECUTE IMMEDIATE`](https://docs.snowflake.com/en/sql-reference/sql/execute-immediate) | Emulated |
-| [`EXECUTE IMMEDIATE FROM`](https://docs.snowflake.com/en/sql-reference/sql/execute-immediate-from) | Not supported |
+| [`EXECUTE IMMEDIATE FROM`](https://docs.snowflake.com/en/sql-reference/sql/execute-immediate-from) | Emulated |
 | [`EXECUTE INFERENCE JOB SERVICE`](https://docs.snowflake.com/en/sql-reference/sql/execute-inference-job-service) | Not supported |
 | [`EXECUTE JOB SERVICE`](https://docs.snowflake.com/en/sql-reference/sql/execute-job-service) | Not supported |
 | [`EXECUTE NOTEBOOK`](https://docs.snowflake.com/en/sql-reference/sql/execute-notebook) | Not supported |
