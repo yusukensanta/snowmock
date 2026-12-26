@@ -4402,6 +4402,67 @@ mod tests {
         assert_eq!(run(&format!("select sum(v) {around}")).1, [n(412_346, 5)]);
     }
 
+    /// A `FLOAT` place of `ROUND` and `TRUNC`, and a fraction over a `FLOAT`,
+    /// is a real exponent (recorded 2026-12-19 and 2026-12-26, #251).
+    #[test]
+    fn round_and_trunc_take_a_float_place_as_an_exponent() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        for (expr, want) in [
+            ("round(1.234, cast(1.6 as double))", 1.230_824_351_439_694),
+            ("trunc(1.234, cast(1.5 as double))", 1.233_288_287_465_667_9),
+            ("round(-1.234, cast(1.6 as double))", -1.230_824_351_439_694),
+            ("round(1234.5, cast(-1.5 as double))", 1_233.288_287_465_668),
+            (
+                "round(123.456, cast(-0.5 as double))",
+                123.328_828_746_566_78,
+            ),
+            ("round(5, cast(0.5 as double))", 5.059_644_256_269_407),
+            ("round('1.234', cast(1.6 as double))", 1.230_824_351_439_694),
+            ("round(cast(1.234 as double), 1.6)", 1.230_824_351_439_694),
+            ("round(cast(1.005 as double), cast(2 as double))", 1.0),
+            ("trunc(cast(0.29 as double), cast(2 as double))", 0.28),
+            ("round(1234567.5, cast(-2 as double))", 1_234_600.0),
+        ] {
+            let res = engine
+                .query(&format!("select {expr}"), vec![], T0)
+                .unwrap_or_else(|e| panic!("{expr}: {e:?}"));
+            assert_eq!(res.rows[0][0], Value::Float(want), "{expr}");
+        }
+        for places in ["3e10", "-3e10", "400", "-400"] {
+            let sql = format!("select round(1.234, cast({places} as double))");
+            let res = engine.query(&sql, vec![], T0).unwrap();
+            let Value::Float(got) = res.rows[0][0] else {
+                panic!("{sql}: {:?}", res.rows);
+            };
+            assert!(got.is_nan(), "{sql}: {got}");
+        }
+        // The place is computed once for a row.
+        let res = engine
+            .query(
+                "select count(*) from (select round(1.234, cast(uniform(2, 3, random()) \
+                 as double)) r from table(generator(rowcount => 100))) where r not in (1.23, 1.234)",
+                vec![],
+                T0,
+            );
+        if let Ok(res) = res {
+            assert_eq!(
+                res.rows[0][0],
+                Value::Number {
+                    unscaled: 0,
+                    scale: 0
+                }
+            );
+        }
+        for value in ["true", "cast('2026-01-01' as timestamp)"] {
+            let sql = format!("select round({value}, cast(1.5 as double))");
+            assert!(engine.query(&sql, vec![], T0).is_err(), "{sql}");
+        }
+        let res = engine
+            .query("select round(1.234, cast(null as double))", vec![], T0)
+            .unwrap();
+        assert_eq!(res.rows[0][0], Value::Null);
+    }
+
     /// `MEDIAN` reads every value, or fails as Snowflake does (recorded
     /// 2026-12-23).
     #[test]
