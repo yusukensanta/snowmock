@@ -19,11 +19,24 @@ use crate::model::{CreateMode, Created, Database, Schema, Table};
 use crate::object::{CatalogObject, ObjectKey};
 use crate::partition::PartitionMeta;
 
+/// A table as it is kept for `UNDROP`.
+#[derive(Debug)]
+pub struct DroppedVersion {
+    /// Its definition.
+    pub table: Table,
+    /// Its partitions.
+    pub partitions: Vec<PartitionMeta>,
+    /// Its load history.
+    pub loads: Vec<LoadedFile>,
+}
+
 /// Storage for catalog objects. Names passed in are canonical.
 pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     /// Creates a database. Errors with 002002 if it exists and `mode` is [`CreateMode::Fail`].
     fn create_database(&self, db: Database, mode: CreateMode) -> SfResult<Created>;
-    /// Drops a database and everything in it. Returns whether it existed.
+    /// Drops a database and everything in it. Returns whether it existed. It
+    /// is kept for [`Self::undrop_database`], and so is a database that
+    /// [`Self::create_database`] replaces.
     fn drop_database(&self, name: &str) -> SfResult<bool>;
     /// Looks up a database.
     fn database(&self, name: &str) -> SfResult<Option<Database>>;
@@ -32,7 +45,16 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
 
     /// Creates a schema. Errors with 002003 if the database does not exist.
     fn create_schema(&self, schema: Schema, mode: CreateMode) -> SfResult<Created>;
-    /// Drops a schema and its tables. Returns whether it existed.
+    /// Restores the database of this name that was dropped last, with
+    /// everything it had. Errors with 002002 if a database has the name and
+    /// 090025 if none was dropped.
+    fn undrop_database(&self, name: &str) -> SfResult<()>;
+    /// Restores a schema, as [`Self::undrop_database`] a database. Errors
+    /// with 002003 if the database does not exist.
+    fn undrop_schema(&self, database: &str, name: &str) -> SfResult<()>;
+    /// Drops a schema and its tables. Returns whether it existed. It is kept
+    /// for [`Self::undrop_schema`], and so is a schema that
+    /// [`Self::create_schema`] replaces.
     fn drop_schema(&self, database: &str, name: &str) -> SfResult<bool>;
     /// Looks up a schema.
     fn schema(&self, database: &str, name: &str) -> SfResult<Option<Schema>>;
@@ -56,8 +78,27 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
         }
         Ok(created)
     }
-    /// Drops a table. Returns whether it existed.
-    fn drop_table(&self, database: &str, schema: &str, name: &str) -> SfResult<bool>;
+    /// Drops a table. Returns whether it existed. It is kept for
+    /// [`Self::undrop_table`], with its partitions, load history and grants,
+    /// unless its retention time is 0. So is a table that
+    /// [`Self::create_table`] replaces. It goes with its schema.
+    fn drop_table(&self, database: &str, schema: &str, name: &str, at: Timestamp)
+    -> SfResult<bool>;
+    /// When the table that [`Self::undrop_table`] would restore was dropped.
+    fn dropped_on(&self, database: &str, schema: &str, name: &str) -> SfResult<Option<Timestamp>>;
+    /// Changes the kept version of the table that was made at `created_on`,
+    /// by the name it had if several were: a statement or a transaction can
+    /// still write to a table that was dropped meanwhile. `false` when none is
+    /// kept.
+    fn amend_dropped(
+        &self,
+        table: (&str, &str, &str),
+        created_on: Timestamp,
+        amend: &mut dyn FnMut(&mut DroppedVersion),
+    ) -> SfResult<bool>;
+    /// Restores the table of this name that was dropped last. Errors with
+    /// 002002 if a table has the name and 090025 if none was dropped.
+    fn undrop_table(&self, database: &str, schema: &str, name: &str) -> SfResult<()>;
     /// Looks up a table.
     fn table(&self, database: &str, schema: &str, name: &str) -> SfResult<Option<Table>>;
     /// Tables in a database and/or schema (or all), ordered by database, schema, name.

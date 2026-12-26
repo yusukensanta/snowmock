@@ -71,7 +71,9 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use snowmock_sql::{CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH};
 
 use crate::chains;
+use crate::decode;
 use crate::domains;
+use crate::float_step;
 use crate::guarded_filter::GuardedFilter;
 use crate::in_order::InOrder;
 use crate::lazy::{self, BETWEEN, Lazy};
@@ -391,8 +393,28 @@ fn early(condition: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
     // The copy can't fail, so the order of its sides doesn't matter.
     let once = chains::as_written(condition.clone())?
         .data
-        .transform_up(|e| operand_once(e, schema))?;
+        // A `DECODE` that evaluates its first argument once is copied as one
+        // that repeats it, from the inside out, so that the comparisons with
+        // constants are in one `CASE` again before the next one is written out.
+        .transform_up(|e| {
+            // Where `operand_once` can't take the copies out again, it won't fit.
+            match decode::written_out(e, 8 * LARGEST) {
+                (e, None) => operand_once(e?, schema),
+                (e, Some(true)) => {
+                    let case = e?.transform_up(|e| operand_once(e, schema))?;
+                    copy.fits(&case.data);
+                    Ok(Transformed::yes(case.data))
+                }
+                (e, Some(false)) => {
+                    copy.too_large.set(true);
+                    Ok(Transformed::no(e?))
+                }
+            }
+        })?;
     let once = once.data;
+    if copy.too_large.get() {
+        return Ok(None);
+    }
     if !copy.fits(&once) {
         return Ok(None);
     }
@@ -823,7 +845,11 @@ fn is_strict(name: &str) -> bool {
         || FUNCTIONS.iter().any(|f| f.0 == name)
 }
 
-const STRICT: [&str; 28] = [
+const STRICT: [&str; 33] = [
+    float_step::CEIL,
+    float_step::FLOOR,
+    float_step::CEIL_AT,
+    float_step::FLOOR_AT,
     "snowmock_compared_day",
     "snowmock_midnight",
     "snowmock_div0",
@@ -836,6 +862,7 @@ const STRICT: [&str; 28] = [
     "snowmock_ltz_cast",
     "snowmock_width",
     "snowmock_nullable",
+    "snowmock_kept",
     "snowmock_neg",
     "snowmock_plus",
     "snowmock_add",
@@ -1238,8 +1265,14 @@ fn guard_first(filter: Filter) -> Result<Transformed<LogicalPlan>> {
 
 /// Functions that have a result for all arguments and that Snowflake evaluates
 /// where they are written.
-const PLAIN: [&str; 45] = [
+const PLAIN: [&str; 51] = [
     BETWEEN,
+    decode::LET,
+    decode::SUBJECT,
+    float_step::CEIL,
+    float_step::FLOOR,
+    float_step::CEIL_AT,
+    float_step::FLOOR_AT,
     chains::AND,
     chains::OR,
     chains::AND_IS_TRUE,

@@ -331,12 +331,31 @@ pub fn next_identity_values(
 ) -> SfResult<Option<Block>> {
     let _one_at_a_time = hold();
     let Some(mut stored) = table_now(store, table, created_on)? else {
-        return Ok(Some(Block {
+        // Dropped meanwhile. `UNDROP` can bring it back with the rows, so its
+        // kept version hands out the values.
+        let mut taken = None;
+        store.amend_dropped(table, created_on, &mut |version| {
+            taken = Some(take(&mut version.table, column, count));
+        })?;
+        return taken.unwrap_or(Ok(Some(Block {
             first: 0,
             increment: 0,
-        }));
+        })));
     };
-    let Some(identity) = stored
+    let block = take(&mut stored, column, count)?;
+    if block.is_none() || count == 0 {
+        return Ok(block);
+    }
+    let [database, schema, name] =
+        [&stored.database, &stored.schema, &stored.name].map(Clone::clone);
+    store.update_table((&database, &schema, &name), stored)?;
+    Ok(block)
+}
+
+/// The next `count` values of the identity column `column`, which `table` moves
+/// past. `None` for a column that is no identity column.
+fn take(table: &mut Table, column: &str, count: u64) -> SfResult<Option<Block>> {
+    let Some(identity) = table
         .columns
         .iter_mut()
         .find(|c| c.name == column)
@@ -348,14 +367,10 @@ pub fn next_identity_values(
         first: identity.next,
         increment: identity.increment,
     };
-    if count == 0 {
-        return Ok(Some(block));
+    if count > 0 {
+        identity.next = after(block.first, block.increment, count)
+            .ok_or_else(|| out_of_range("AUTOINCREMENT"))?;
     }
-    identity.next =
-        after(block.first, block.increment, count).ok_or_else(|| out_of_range("AUTOINCREMENT"))?;
-    let [database, schema, name] =
-        [&stored.database, &stored.schema, &stored.name].map(Clone::clone);
-    store.update_table((&database, &schema, &name), stored)?;
     Ok(Some(block))
 }
 

@@ -17,6 +17,7 @@ use crate::ctes::Ctes;
 use crate::default_value::EngineExpr;
 use crate::flatten;
 use crate::functions;
+use crate::getnextval;
 use crate::limits::{self, Budget};
 use crate::placeholder::{Placeholder, Positions};
 use crate::print::sql_text;
@@ -32,7 +33,7 @@ use sqlparser::ast::{
     CaseWhen, CastKind, DataType, DateTimeField, ExactNumberInfo, ExcludeSelectItem, Expr,
     Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
     JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, Query, RenameSelectItem, Select,
-    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetQuantifier, TableAlias,
+    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetQuantifier, Statement, TableAlias,
     TableAliasColumnDef, TableFactor, TableWithJoins, TimezoneInfo, Visit, VisitMut, Visitor,
     VisitorMut, WildcardAdditionalOptions, WindowFrameBound, WindowSpec, WindowType,
     visit_relations,
@@ -143,6 +144,7 @@ impl VisitorMut for Normalize<'_> {
                 }
                 if with.recursive && refers_to(&cte.query, &cte.alias.name) {
                     widen_anchor(&mut cte.query.body, self.source.as_ref());
+                    alias_itself(&mut cte.query.body, &cte.alias.name);
                 }
             }
         }
@@ -152,6 +154,7 @@ impl VisitorMut for Normalize<'_> {
     }
 
     fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+        getnextval::from(&mut select.from);
         for from in &mut select.from {
             canon_using(from);
             flatten::joins(from);
@@ -167,6 +170,7 @@ impl VisitorMut for Normalize<'_> {
 
     fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
         flatten::factor(factor);
+        getnextval::factor(factor);
         if let TableFactor::NestedJoin {
             table_with_joins, ..
         } = factor
@@ -1213,6 +1217,33 @@ fn is_plain_literal(expr: &Expr) -> bool {
     }
 }
 
+/// How many expressions the first argument of a `DECODE` can hold and still be
+/// written once for each search value.
+const REPEATED: usize = 40;
+
+/// Whether `expr` holds a `CASE`, a `DECODE` that is one among them, and more
+/// than [`REPEATED`] expressions.
+fn is_long_conditional(expr: &Expr) -> bool {
+    let (mut length, mut conditional) = (0, false);
+    let long = sqlparser::ast::visit_expressions(expr, |e| {
+        length += 1;
+        conditional |= match e {
+            Expr::Case { .. } => true,
+            Expr::Function(f) => f.name.0.last().is_some_and(|name| {
+                name.as_ident()
+                    .is_some_and(|id| id.value == "snowmock_decode")
+            }),
+            _ => false,
+        };
+        if conditional && length > REPEATED {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    long.is_break()
+}
+
 /// `DECODE(e, s1, r1, …[, default])` as `CASE WHEN e IS NOT DISTINCT FROM s1
 /// THEN r1 … ELSE default END`: Snowflake's `DECODE` is that conditional (a
 /// NULL matches a NULL), typed like a `CASE`; the name is otherwise the
@@ -1257,18 +1288,22 @@ fn decode_case(expr: &mut Expr) {
         return;
     };
     let mut rest: Vec<Expr> = args.collect();
-    // The subject is written once for each search value, which one with a new
-    // value each time can't be. `CASE <subject> WHEN` evaluates it once, but
-    // there a NULL matches nothing, so this is for searches that aren't NULL.
-    // With any other the call is left as it is, and the engine refuses it.
-    let once = rest.len() > 3 && has_new_values(&subject);
-    if once
-        && !rest
+    // The subject is written once for each search value. One with a new value
+    // each time can't be, and one that holds a conditional would make the
+    // statement grow with each level. `CASE <subject> WHEN` evaluates it once,
+    // but there a NULL matches nothing, so this is for searches that aren't
+    // NULL. Otherwise `snowmock-exec` evaluates it once (`decode.rs`).
+    let several = rest.len() > 3;
+    let new_values = several && has_new_values(&subject);
+    let once = new_values
+        && rest
             .iter()
             .take(rest.len() / 2 * 2)
             .step_by(2)
-            .all(is_plain_literal)
-    {
+            .all(is_plain_literal);
+    if several && !once && (new_values || is_long_conditional(&subject)) {
+        rest.insert(0, subject);
+        *expr = call("snowmock_decode", rest);
         return;
     }
     let else_result = if rest.len() % 2 == 1 {
@@ -1510,6 +1545,108 @@ pub(crate) fn refers_to(query: &Query, name: &Ident) -> bool {
         }
     })
     .is_break()
+}
+
+/// Gives the reference of a recursive CTE to itself its own name as an alias.
+/// The engine lower-cases the name of the table such a reference reads, so
+/// without the alias `r.id` in the recursive part doesn't find it (#352).
+fn alias_itself(body: &mut SetExpr, name: &Ident) {
+    let SetExpr::SetOperation { right, .. } = body else {
+        return;
+    };
+    let _ = VisitMut::visit(&mut **right, &mut AliasItself(name));
+}
+
+struct AliasItself<'a>(&'a Ident);
+
+impl VisitorMut for AliasItself<'_> {
+    type Break = ();
+
+    fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        if let TableFactor::Table {
+            name,
+            alias: alias @ None,
+            args: None,
+            ..
+        } = factor
+            && let [ObjectNamePart::Identifier(id)] = name.0.as_slice()
+        {
+            let mut id = id.clone();
+            canon_ident(&mut id);
+            if id.value == self.0.value {
+                *alias = Some(TableAlias {
+                    explicit: true,
+                    name: Ident::with_quote('"', id.value),
+                    columns: Vec::new(),
+                    at: None,
+                });
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Refuses a recursive part that reads, without an alias, a table of the CTE's
+/// name: `db.s.r` beside `r`. The engine takes its columns for those of the CTE
+/// and returns other rows. Snowflake refuses it too, as a second reference of
+/// the CTE to itself (recorded 2026-12-26).
+///
+/// # Errors
+/// Not supported for such a statement.
+pub(crate) fn check_recursions(statement: &Statement) -> snowmock_core::SfResult<()> {
+    match Visit::visit(statement, &mut Recursions) {
+        ControlFlow::Break(name) => Err(snowmock_core::SfError::not_supported(format!(
+            "a table named like the recursive CTE {name} in its recursive part"
+        ))),
+        ControlFlow::Continue(()) => Ok(()),
+    }
+}
+
+struct Recursions;
+
+impl Visitor for Recursions {
+    type Break = String;
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<String> {
+        let Some(with) = query.with.as_ref().filter(|with| with.recursive) else {
+            return ControlFlow::Continue(());
+        };
+        for cte in &with.cte_tables {
+            let mut name = cte.alias.name.clone();
+            canon_ident(&mut name);
+            if let SetExpr::SetOperation { right, .. } = &*cte.query.body
+                && refers_to(&cte.query, &name)
+                && Visit::visit(&**right, &mut SameName(&name.value)).is_break()
+            {
+                return ControlFlow::Break(name.value);
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+struct SameName<'a>(&'a str);
+
+impl Visitor for SameName<'_> {
+    type Break = ();
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        if let TableFactor::Table {
+            name,
+            alias: None,
+            args: None,
+            ..
+        } = factor
+            && let [_, .., ObjectNamePart::Identifier(last)] = name.0.as_slice()
+        {
+            let mut last = last.clone();
+            canon_ident(&mut last);
+            if last.value == self.0 {
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 /// Wraps each column of a recursive CTE's anchor (the left side of its
@@ -2354,6 +2491,8 @@ impl SqlQuery {
         budget.check()?;
         crate::unnamed::hide_inner_names(&mut query, columns, budget)?;
         crate::aliases::expand(&mut query, columns)?;
+        crate::one_key::rename_further_in(&mut query, self, resolve);
+        crate::one_key::uncover_full_names(&mut query, self, resolve);
         for name in crate::ambiguous::check(&query, columns)? {
             crate::one_key::rename_table(&mut query, &name);
         }
@@ -2418,6 +2557,25 @@ impl SqlQuery {
     #[must_use]
     pub fn sequence_candidates(&self) -> Vec<ObjName> {
         crate::sequence::candidates(&*self.query)
+    }
+
+    /// The sequences of the query's `TABLE(GETNEXTVAL(…))`, each with the
+    /// place of its name: each has to be a sequence.
+    #[must_use]
+    pub fn required_sequences(&self) -> Vec<(ObjName, sqlparser::tokenizer::Location)> {
+        getnextval::required(&*self.query)
+    }
+
+    /// The query with the sequences of its `TABLE(GETNEXTVAL(…))` for which
+    /// `resolve` gives one.
+    #[must_use]
+    pub fn with_required_sequences(
+        &self,
+        resolve: &dyn Fn(&ObjName) -> Option<crate::sequence::SequenceName>,
+    ) -> Self {
+        let mut out = self.clone();
+        getnextval::replace(&mut *out.query, resolve);
+        out
     }
 
     /// The relations of the query's FROM clauses, whose columns `<name>.NEXTVAL`
@@ -2637,7 +2795,6 @@ pub(crate) fn engine_expr_of(mut expr: Expr) -> EngineExpr {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use sqlparser::ast::Statement;
     use sqlparser::dialect::SnowflakeDialect;
     use sqlparser::parser::Parser;
 
@@ -2752,6 +2909,21 @@ mod tests {
             q.render(&qualify),
             r#"SELECT snowmock_case(CASE WHEN "A" IS NOT DISTINCT FROM 1 THEN 'x' WHEN "A" IS NOT DISTINCT FROM NULL THEN 'n' ELSE 'z' END) AS "DECODE(A, 1, 'X', NULL, 'N', 'Z')", snowmock_case(CASE WHEN "A" IS NOT DISTINCT FROM 1 THEN 'x' END) AS "DECODE(A, 1, 'X')", decode("A", 1) AS "DECODE(A, 1)" FROM "DB"."S"."T""#
         );
+    }
+
+    #[test]
+    fn decode_writes_a_long_or_new_value_once() {
+        let inner = "decode(decode(decode(a, 1, 2, 2, b, c), 1, 2, 2, b, c), 1, 2, 2, b, c)";
+        let sql = query(&format!("select decode({inner}, 1, 'x', 2, 'y') from t")).render(&qualify);
+        assert!(sql.starts_with("SELECT snowmock_decode("), "{sql}");
+        let sql = query("select decode(random(), a, 'x', 2, 'y') from t").render(&qualify);
+        assert!(
+            sql.starts_with("SELECT snowmock_decode(random(), "),
+            "{sql}"
+        );
+        // A short value is planned as a `CASE` that repeats it.
+        let sql = query("select decode(decode(a, 1, 2), 1, 'x', 2, 'y') from t").render(&qualify);
+        assert!(!sql.contains("snowmock_decode"), "{sql}");
     }
 
     #[test]
@@ -2927,7 +3099,7 @@ mod tests {
         );
         assert_eq!(
             q.render(&qualify),
-            r#"WITH RECURSIVE "R" ("N", "S") AS (SELECT snowmock_widen(1) AS "1", snowmock_widen('a') AS "'A'" UNION ALL SELECT "N" + 1 AS "N + 1", "S" AS "S" FROM "R" WHERE "N" < 3) SELECT "N" AS "N" FROM "R""#
+            r#"WITH RECURSIVE "R" ("N", "S") AS (SELECT snowmock_widen(1) AS "1", snowmock_widen('a') AS "'A'" UNION ALL SELECT "N" + 1 AS "N + 1", "S" AS "S" FROM "R" AS "R" WHERE "N" < 3) SELECT "N" AS "N" FROM "R""#
         );
         for sql in [
             "with r as (select 1 n union all select 2) select n from r",

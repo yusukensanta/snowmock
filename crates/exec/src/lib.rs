@@ -27,6 +27,7 @@ mod branches;
 mod by_row;
 mod byte_funcs;
 mod cast;
+mod cast_names;
 mod chains;
 mod coerce;
 mod collecting;
@@ -44,6 +45,7 @@ mod domains;
 mod encodings;
 mod events;
 mod exact_statistics;
+mod float_step;
 mod format_funcs;
 mod formats;
 mod generator;
@@ -58,6 +60,7 @@ mod in_order;
 mod inside;
 mod int_args;
 mod interval;
+mod is_null;
 mod join_order;
 mod lateral_having;
 mod lazy;
@@ -77,6 +80,7 @@ mod now;
 mod null_args;
 mod number_funcs;
 mod outer_refs;
+mod per_row;
 mod percentile;
 mod plan_widths;
 mod random;
@@ -821,6 +825,8 @@ fn optimizer_rules(time_zone: &str) -> Vec<Arc<dyn OptimizerRule + Send + Sync>>
     // Before the engine takes a `BETWEEN` apart, or moves a condition before its guard.
     rules.insert(0, Arc::new(lazy::KeepBetween));
     rules.insert(1, Arc::new(chains::KeepChains));
+    // Before anything moves a join's conditions or its sides.
+    rules.insert(0, Arc::new(per_row::ValuePerRow));
     // Each time before the engine computes constants, or `long` does.
     let read = Arc::new(ltz::ReadConstants::new(time_zone));
     let mut all: Vec<Arc<dyn OptimizerRule + Send + Sync>> = Vec::with_capacity(rules.len() + 1);
@@ -896,7 +902,7 @@ fn context(
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(concat::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
-    ctx.register_expr_planner(Arc::new(decode::Planner))
+    ctx.register_expr_planner(Arc::new(decode::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(iff::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
@@ -930,6 +936,7 @@ fn context(
             date_part,
         ])
         .chain(branches::functions())
+        .chain(decode::functions())
         .chain(format_funcs::functions())
         .chain(date_add::functions())
         .chain([interval::function()])
@@ -1031,11 +1038,17 @@ fn register_relations(ctx: &SessionContext) -> SfResult<()> {
 fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     ctx.register_expr_planner(Arc::new(average::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    // After the planners that look at an argument as it was written.
+    ctx.register_expr_planner(Arc::new(cast_names::Planner))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     SessionContext::register_udaf(ctx, average::function());
     SessionContext::register_udaf(ctx, sum::function(sum::Use::Total));
     SessionContext::register_udaf(ctx, median::function());
     SessionContext::register_udaf(ctx, percentile::function());
-    for function in variance::functions() {
+    for function in variance::functions()
+        .into_iter()
+        .chain(variance::deviations())
+    {
         SessionContext::register_udaf(ctx, function);
     }
     for function in events::functions() {
@@ -1209,6 +1222,7 @@ async fn plan(
         .and_then(format_funcs::with_fractions)
         .and_then(|p| as_text::exact_cells(p, columns, &types, &time.formats))
         .and_then(|p| as_text::Rule::new(time).write_texts(p))
+        .and_then(is_null::rewrite)
         .map_err(|e| engine_error(&e))?;
     if seeded::counts_in(sql)
         || (sql.contains("random(") && random::is_seeded(&plan).map_err(|e| engine_error(&e))?)

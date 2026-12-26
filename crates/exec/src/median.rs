@@ -93,6 +93,12 @@ impl AggregateUDFImpl for Median {
         {
             return Ok(vec![DataType::Utf8]);
         }
+        // The engine's median of integers is a `FLOAT`, Snowflake's a `NUMBER` (#644).
+        if let [ty] = types
+            && ty.is_integer()
+        {
+            return Ok(vec![DataType::Decimal128(MAX_PRECISION, 0)]);
+        }
         coerced(&self.engine, types)
     }
 
@@ -110,7 +116,8 @@ impl AggregateUDFImpl for Median {
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         if let Some(ty @ DataType::Utf8) = args.expr_fields.first().map(|f| f.data_type()) {
             let median = Ordered::new(ty, &percentile::TEXT_TYPE, 0.5, false, args.is_distinct)?;
-            return Ok(Box::new(median));
+            let variants = percentile::is_variant(&args.expr_fields[0]);
+            return Ok(Box::new(median.of_variants(variants)));
         }
         let Some(DataType::Decimal128(p, s)) = args.expr_fields.first().map(|f| f.data_type())
         else {

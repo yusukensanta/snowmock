@@ -8,49 +8,84 @@
 //! parts of its full name as the column has.
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::rc::Rc;
 
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
-    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName, Query,
-    Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor, TableWithJoins,
-    Value, Visit, VisitMut, Visitor, VisitorMut, visit_expressions,
+    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident,
+    ObjectName, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor,
+    TableWithJoins, Value, Visit, VisitMut, Visitor, VisitorMut, visit_expressions,
 };
 
+use crate::merge::TARGET;
 use crate::names::ObjName;
 use crate::query::{SqlQuery, column_name, parts};
 use crate::using::{new_alias, quoted, unknown};
 
-const TABLE_SUFFIX: &str = "__SNOWMOCK_TABLE";
-const KEY_SUFFIX: &str = "__SNOWMOCK_KEY";
+// With a control character, so that no name that a user writes is one of these.
+const TABLE_SUFFIX: &str = "\u{1e}__SNOWMOCK_TABLE";
+const KEY_SUFFIX: &str = "\u{1e}__SNOWMOCK_KEY";
+const INNER_SUFFIX: &str = "\u{1e}__SNOWMOCK_INNER";
+const HIDING_SUFFIX: &str = "\u{1e}__SNOWMOCK_ALIAS";
 
 /// The text of an error without the made-up names that tables are given here.
 #[must_use]
 pub fn written_names(message: &str) -> String {
     let mut text = message.replace(TABLE_SUFFIX, "");
-    while let Some(at) = text.find(KEY_SUFFIX) {
-        let rest = &text[at + KEY_SUFFIX.len()..];
-        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-        text.replace_range(at..at + KEY_SUFFIX.len() + digits, "");
+    for suffix in [KEY_SUFFIX, INNER_SUFFIX, HIDING_SUFFIX] {
+        while let Some(at) = text.find(suffix) {
+            let rest = &text[at + suffix.len()..];
+            let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            let end = at + suffix.len() + digits;
+            text.replace_range(at..end, "");
+            unquote(&mut text, at);
+        }
     }
     text
+}
+
+/// Takes away the quotes around the name that ends at `end`, which the engine
+/// wrote for the made-up part of it.
+fn unquote(text: &mut String, end: usize) {
+    if !text[end..].starts_with('"') {
+        return;
+    }
+    let plain = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
+    let start = text[..end].trim_end_matches(plain).len();
+    if text[..start].ends_with('"') {
+        text.remove(end);
+        text.remove(start - 1);
+    }
 }
 
 /// A table of a FROM, by what can qualify its columns.
 #[derive(Clone, PartialEq)]
 enum Table {
     Alias(String),
+    /// The alias of the table that a statement changes, or one that a `MERGE` adds
+    /// to its source: it stands for the table's full name too.
+    Target(String),
     /// The full name of a table that has no alias.
     Full(Vec<String>),
 }
 
 impl Table {
+    /// The name that a column of it can have for its qualifier.
+    fn name(&self) -> &str {
+        match self {
+            Self::Alias(alias) | Self::Target(alias) => alias,
+            Self::Full(full) => full.last().map_or("", String::as_str),
+        }
+    }
+
     /// Whether `qualifier` can name it.
     fn is_named(&self, qualifier: &[Ident]) -> bool {
         match self {
-            Self::Alias(alias) => matches!(qualifier, [one] if one.value == *alias),
+            Self::Alias(alias) | Self::Target(alias) => {
+                matches!(qualifier, [one] if one.value == *alias)
+            }
             Self::Full(name) => !qualifier.is_empty() && ends(name, qualifier),
         }
     }
@@ -60,7 +95,9 @@ impl Table {
     /// too.
     fn hides(&self, qualifier: &[Ident]) -> bool {
         match self {
-            Self::Alias(alias) => qualifier.last().is_some_and(|last| last.value == *alias),
+            Self::Alias(alias) | Self::Target(alias) => {
+                qualifier.last().is_some_and(|last| last.value == *alias)
+            }
             Self::Full(_) => self.is_named(qualifier),
         }
     }
@@ -101,7 +138,25 @@ struct Naming<'a> {
 
 impl Naming<'_> {
     fn table(&self, factor: &TableFactor) -> Option<Table> {
+        // The aliases that a `MERGE` gives its source stand for its full name.
+        let shortened = |a: &Ident| {
+            let names = self.sql.short_names().iter();
+            names.map(|(_, alias)| alias).any(|alias| *alias == a.value)
+        };
         match factor {
+            TableFactor::Table {
+                alias: Some(a),
+                name,
+                ..
+            } if parts(name)
+                .last()
+                .is_some_and(|n| n == TARGET || (n == &a.name.value && shortened(&a.name))) =>
+            {
+                Some(Table::Target(a.name.value.clone()))
+            }
+            TableFactor::Derived { alias: Some(a), .. } if shortened(&a.name) => {
+                Some(Table::Target(a.name.value.clone()))
+            }
             TableFactor::Table { alias: Some(a), .. }
             | TableFactor::Derived { alias: Some(a), .. }
             | TableFactor::Function { alias: Some(a), .. }
@@ -331,10 +386,7 @@ impl<'a> OneKey<'a> {
         }
         for qualifier in qualifiers {
             while let Some(at) = tables.iter().position(|t| t.hides(&qualifier)) {
-                let name = match &tables[at] {
-                    Table::Alias(alias) => alias.clone(),
-                    Table::Full(full) => full.last().cloned().unwrap_or_default(),
-                };
+                let name = tables[at].name();
                 self.renamed.set(self.renamed.get() + 1);
                 let to = format!("{name}{KEY_SUFFIX}{}", self.renamed.get());
                 // The names of `tables` are those of before this renaming.
@@ -753,6 +805,388 @@ impl VisitorMut for RenameAll<'_> {
                 }
             }
             _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Gives each table in a subquery or a CTE inside a `LATERAL` a name of its own.
+///
+/// The engine moves a comparison with a column from outside the `LATERAL` out of
+/// there with the column names it has inside. A table outside with the same name
+/// would take it, and every row would count for each outer row, without an error
+/// (#615). With a name of its own the engine gives the right rows or doesn't find
+/// the column (`000904`).
+pub(crate) fn rename_further_in(
+    query: &mut Query,
+    sql: &SqlQuery,
+    resolve: &dyn Fn(&ObjName) -> ObjName,
+) {
+    let mut laterals = Laterals::default();
+    let _ = Visit::visit(&*query, &mut laterals);
+    if laterals.further_in.is_empty() {
+        return;
+    }
+    let mut apart = Apart {
+        naming: Naming { sql, resolve },
+        queries: laterals.further_in,
+        named: laterals.named,
+        renamed: 0,
+    };
+    let _ = VisitMut::visit(query, &mut apart);
+}
+
+/// Finds the queries in a `LATERAL` that the engine moves comparisons out of.
+#[derive(Default)]
+struct Laterals {
+    /// How many `LATERAL`s are around.
+    depth: usize,
+    /// For each subquery in FROM around, whether it is a `LATERAL`.
+    factors: Vec<bool>,
+    /// For each query around, whether it is one of `further_in`.
+    queries: Vec<bool>,
+    /// The CTEs and the subqueries of FROMs inside a `LATERAL`, and all in them,
+    /// with the name of each CTE or subquery that has one.
+    further_in: BTreeMap<*const Query, Option<String>>,
+    /// How many tables of the statement are called each name.
+    named: BTreeMap<String, usize>,
+}
+
+impl Visitor for Laterals {
+    type Break = ();
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        let name = match factor {
+            TableFactor::Table { alias: Some(a), .. }
+            | TableFactor::Derived { alias: Some(a), .. }
+            | TableFactor::Function { alias: Some(a), .. }
+            | TableFactor::TableFunction { alias: Some(a), .. } => Some(a.name.value.clone()),
+            TableFactor::Table { name, .. } => parts(name).pop(),
+            _ => None,
+        };
+        if let Some(name) = name {
+            *self.named.entry(name).or_default() += 1;
+        }
+        if let TableFactor::Derived {
+            lateral,
+            subquery,
+            alias,
+            ..
+        } = factor
+        {
+            if self.depth > 0 && !lateral {
+                let alias = alias.as_ref().filter(|a| a.columns.is_empty());
+                let name = alias.map(|a| a.name.value.clone());
+                self.further_in
+                    .insert(std::ptr::from_ref(&**subquery), name);
+            }
+            self.depth += usize::from(*lateral);
+            self.factors.push(*lateral);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        if matches!(factor, TableFactor::Derived { .. }) {
+            self.depth -= usize::from(self.factors.pop() == Some(true));
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        let at = std::ptr::from_ref(query);
+        // A query in parentheses, or a subquery of an expression, goes with the
+        // one it is in.
+        if self.queries.last() == Some(&true) {
+            self.further_in.entry(at).or_default();
+        }
+        self.queries.push(self.further_in.contains_key(&at));
+        if let Some(with) = query.with.as_ref().filter(|_| self.depth > 0) {
+            for cte in &with.cte_tables {
+                let name = cte.alias.columns.is_empty();
+                let name = name.then(|| cte.alias.name.value.clone());
+                self.further_in
+                    .insert(std::ptr::from_ref(&*cte.query), name);
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        self.queries.pop();
+        ControlFlow::Continue(())
+    }
+}
+
+/// Whether `select` gives the columns of one table as they are.
+fn gives_its_table(select: &Select) -> bool {
+    let plain = |item: &SelectItem| match item {
+        SelectItem::Wildcard(options) => {
+            options.opt_exclude.is_none()
+                && options.opt_replace.is_none()
+                && options.opt_rename.is_none()
+                && options.opt_ilike.is_none()
+                && options.opt_except.is_none()
+        }
+        SelectItem::ExprWithAlias {
+            expr: Expr::CompoundIdentifier(ids),
+            alias,
+        } => ids.last().is_some_and(|column| column.value == alias.value),
+        _ => false,
+    };
+    matches!(select.from.as_slice(), [one] if one.joins.is_empty())
+        && matches!(&select.group_by, GroupByExpr::Expressions(by, _) if by.is_empty())
+        && select.projection.iter().all(plain)
+}
+
+/// Renames for [`rename_further_in`].
+struct Apart<'a> {
+    naming: Naming<'a>,
+    /// The queries whose tables are renamed. A visit changes names only, so
+    /// each stays where it is.
+    queries: BTreeMap<*const Query, Option<String>>,
+    /// How many tables of the statement are called each name.
+    named: BTreeMap<String, usize>,
+    renamed: usize,
+}
+
+impl Apart<'_> {
+    /// Renames the tables `tables` of the scope `node`; `scopes` is that scope
+    /// where the visit of `node` doesn't enter it.
+    fn tables(&mut self, node: &mut impl VisitMut, tables: &[Table], scopes: &Scopes) {
+        for (at, table) in tables.iter().enumerate() {
+            let name = table.name();
+            self.renamed += 1;
+            let to = format!("{name}{INNER_SUFFIX}{}", self.renamed);
+            let mut scopes = scopes.clone();
+            // The tables before this one have their new names by now.
+            if let Some(top) = scopes.levels.last_mut() {
+                for (renamed, old) in top.iter_mut().zip(tables).take(at) {
+                    renamed.clone_from(old);
+                }
+            }
+            let mut rename = Rename {
+                naming: self.naming,
+                from: table,
+                to: &to,
+                scopes,
+            };
+            let _ = VisitMut::visit(node, &mut rename);
+        }
+    }
+
+    fn branches(&mut self, body: &mut SetExpr) {
+        match body {
+            SetExpr::Select(select) => {
+                let tables = self.naming.tables(select);
+                let scopes = Scopes::of_select(self.naming, select);
+                self.tables(select.as_mut(), &tables, &scopes);
+            }
+            SetExpr::SetOperation { left, right, .. } => {
+                self.branches(left);
+                self.branches(right);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl VisitorMut for Apart<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        let Some(around) = self.queries.get(&std::ptr::from_ref(query)) else {
+            return ControlFlow::Continue(());
+        };
+        match &*query.body {
+            SetExpr::Select(select) => {
+                let tables = self.naming.tables(select);
+                // The moved name is then found on the subquery, or the CTE,
+                // whose columns are the table's, and nowhere else.
+                if let (Some(around), [table]) = (around, tables.as_slice())
+                    && table.name() == around
+                    && self.named.get(around) == Some(&2)
+                    && gives_its_table(select)
+                {
+                    return ControlFlow::Continue(());
+                }
+                self.tables(query, &tables, &Scopes::default());
+            }
+            _ => self.branches(&mut query.body),
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Gives another name to each table whose alias the engine would take a full name
+/// for (#627). In `FROM k g2 WHERE public.g2.id = …` the engine reads `g2.id` of
+/// `k`; Snowflake reads the table `public.g2` further out, as an alias is named by
+/// itself only.
+pub(crate) fn uncover_full_names(
+    query: &mut Query,
+    sql: &SqlQuery,
+    resolve: &dyn Fn(&ObjName) -> ObjName,
+) {
+    let mut names = LongNames {
+        naming: Naming { sql, resolve },
+        aliases: BTreeSet::new(),
+        long: BTreeSet::new(),
+    };
+    let _ = Visit::visit(&*query, &mut names);
+    if names.aliases.is_disjoint(&names.long) {
+        return;
+    }
+    let mut full = FullNames {
+        naming: Naming { sql, resolve },
+        split: Vec::new(),
+        renamed: 0,
+    };
+    let _ = VisitMut::visit(query, &mut full);
+}
+
+/// The aliases of a statement, and the tables that its longer qualifiers end in.
+struct LongNames<'a> {
+    naming: Naming<'a>,
+    aliases: BTreeSet<String>,
+    long: BTreeSet<String>,
+}
+
+impl Visitor for LongNames<'_> {
+    type Break = ();
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        if let TableFactor::Table { alias: Some(a), .. }
+        | TableFactor::Derived { alias: Some(a), .. }
+        | TableFactor::Function { alias: Some(a), .. }
+        | TableFactor::TableFunction { alias: Some(a), .. } = factor
+        {
+            self.aliases.insert(a.name.value.clone());
+        }
+        // A CTE that is read without an alias is named like one.
+        if let TableFactor::Table {
+            alias: None, name, ..
+        } = factor
+            && let Table::Alias(cte) = self.naming.unaliased(name)
+        {
+            self.aliases.insert(cte);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if let Some([_, .., last]) = qualified(expr) {
+            self.long.insert(last.value.clone());
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Stops at a column that the engine would take for one of the alias `alias`,
+/// which is of no table in the scopes.
+struct Takes<'a> {
+    naming: Naming<'a>,
+    scopes: Scopes,
+    alias: &'a str,
+}
+
+impl VisitorMut for Takes<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        self.scopes.enter(self.naming, query);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+        self.scopes.leave();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+        self.scopes.enter_select(self.naming, select);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_select(&mut self, _: &mut Select) -> ControlFlow<()> {
+        self.scopes.leave_select();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if let Some(qualifier @ [_, .., last]) = qualified(expr)
+            && last.value == self.alias
+            && bound(&self.scopes.levels, qualifier).is_none()
+        {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Renames for [`uncover_full_names`], a scope at a time from the outside in.
+struct FullNames<'a> {
+    naming: Naming<'a>,
+    /// For each query around, whether each SELECT in it has a scope of its own.
+    split: Vec<bool>,
+    renamed: usize,
+}
+
+impl FullNames<'_> {
+    /// Renames the aliases among `tables`, the scope of `node`; `own` is that
+    /// scope where the visit of `node` doesn't enter it.
+    fn scope(&mut self, node: &mut impl VisitMut, mut tables: Vec<Table>, own: Option<&Scopes>) {
+        for at in 0..tables.len() {
+            let Table::Alias(alias) = tables[at].clone() else {
+                continue;
+            };
+            let mut scopes = own.cloned().unwrap_or_default();
+            if let Some(top) = scopes.levels.last_mut() {
+                top.clone_from(&tables);
+            }
+            let mut takes = Takes {
+                naming: self.naming,
+                scopes: scopes.clone(),
+                alias: &alias,
+            };
+            // `Takes` only looks.
+            if VisitMut::visit(node, &mut takes).is_continue() {
+                continue;
+            }
+            self.renamed += 1;
+            let to = format!("{alias}{HIDING_SUFFIX}{}", self.renamed);
+            let mut rename = Rename {
+                naming: self.naming,
+                from: &tables[at],
+                to: &to,
+                scopes,
+            };
+            let _ = VisitMut::visit(node, &mut rename);
+            tables[at] = Table::Alias(to);
+        }
+    }
+}
+
+impl VisitorMut for FullNames<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        let tables = Scopes::of_query(self.naming, query);
+        self.scope(query, tables, None);
+        self.split
+            .push(matches!(&*query.body, SetExpr::SetOperation { .. }));
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+        self.split.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+        if self.split.last() == Some(&true) {
+            let own = Scopes::of_select(self.naming, select);
+            let tables = self.naming.tables(select);
+            self.scope(select, tables, Some(&own));
         }
         ControlFlow::Continue(())
     }
