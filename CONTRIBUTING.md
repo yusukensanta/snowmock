@@ -15,6 +15,8 @@ Thanks for helping. snowmock is a learning-driven project, so explanations are a
 | Build and run | `cargo run -- --log-format pretty` then `curl localhost:8080/healthz` |
 | Tests | `cargo ci-test` (nextest) or `cargo test --workspace` |
 | Driver e2e (Node.js) | `cargo build -p snowmock-server && cd clients/node && corepack pnpm install && corepack pnpm test` (`SF_LOG=DEBUG` shows the driver's own log) |
+| Driver e2e (JDBC) | `cargo build -p snowmock-server && clients/jdbc/run.sh` (needs Java 17; `JDBC_VERSION` tries another 4.x) |
+| Driver e2e (Go) | `cargo build -p snowmock-server && cd clients/go && go test ./...` |
 | Lints | `cargo fmt --all && cargo clippy --workspace --all-targets --all-features -- -D warnings` |
 | Layering | `cargo xtask check-layers` |
 | Registry | `cargo xtask registry coverage` after every registry change, `cargo xtask registry check`, `cargo xtask registry stats` |
