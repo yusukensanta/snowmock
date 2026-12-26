@@ -959,7 +959,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     // The parser reads most of these, so the tokens are looked at once it has.
     dml_errors::Tokens::check_null_treatment(written)?;
     // Before the clauses that nothing reads are refused.
-    connect_by::rewrite(&mut stmt)?;
+    connect_by::rewrite(&mut stmt, written)?;
     ignored::check(&stmt)?;
     types::check_casts(&stmt)?;
     star::check(&stmt)?;

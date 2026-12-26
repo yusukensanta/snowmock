@@ -20,14 +20,16 @@ use std::ops::ControlFlow;
 
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
-    BinaryOperator, ConnectByKind, Cte, ExcludeSelectItem, Expr, GroupByExpr, Ident, ObjectName,
-    ObjectNamePart, OrderByKind, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier,
-    Statement, TableAlias, TableFactor, TableWithJoins, Value, VisitMut, VisitorMut,
+    BinaryOperator, ConnectByKind, Cte, ExcludeSelectItem, Expr, Function, FunctionArg,
+    FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, ObjectName, ObjectNamePart,
+    OrderByKind, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement,
+    TableAlias, TableFactor, TableWithJoins, Value, VisitMut, VisitorMut,
     WildcardAdditionalOptions, With,
 };
 
 use crate::limits;
 use crate::query::{call, canon_ident};
+use crate::source::{Source, computed_name};
 
 /// The engine function that adds the values of a row to its path, and fails
 /// when they are on it already. Its arguments are the path and the values.
@@ -46,8 +48,9 @@ const PARENT: &str = "__SNOWMOCK_PRIOR";
 /// # Errors
 /// `000904` where Snowflake fails so, and `SNOWMOCK-0001` for a form that
 /// isn't supported.
-pub(crate) fn rewrite(statement: &mut Statement) -> SfResult<()> {
+pub(crate) fn rewrite(statement: &mut Statement, sql: &str) -> SfResult<()> {
     let mut rewrite = Rewrite {
+        source: Source::new(sql),
         count: 0,
         error: None,
     };
@@ -55,12 +58,13 @@ pub(crate) fn rewrite(statement: &mut Statement) -> SfResult<()> {
     rewrite.error.map_or(Ok(()), Err)
 }
 
-struct Rewrite {
+struct Rewrite<'a> {
+    source: Option<Source<'a>>,
     count: usize,
     error: Option<SfError>,
 }
 
-impl VisitorMut for Rewrite {
+impl VisitorMut for Rewrite<'_> {
     type Break = ();
 
     fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
@@ -71,7 +75,7 @@ impl VisitorMut for Rewrite {
             return ControlFlow::Continue(());
         }
         self.count += 1;
-        match hierarchy(query, self.count) {
+        match hierarchy(query, self.count, self.source.as_ref()) {
             Ok(()) => ControlFlow::Continue(()),
             Err(error) => {
                 self.error = Some(error);
@@ -222,6 +226,42 @@ fn has_hierarchy_function(item: &SelectItem) -> bool {
     .is_break()
 }
 
+/// Whether a function of `item` has `*` or `t.*` among its arguments, other than
+/// `COUNT(*)`, which counts rows.
+fn has_wildcard_argument(item: &SelectItem) -> bool {
+    let mut item = item.clone();
+    sqlparser::ast::visit_expressions_mut(&mut item, |expr| {
+        let found = match expr {
+            Expr::Function(Function {
+                name,
+                args: FunctionArguments::List(list),
+                ..
+            }) => {
+                let count = name
+                    .0
+                    .last()
+                    .and_then(ObjectNamePart::as_ident)
+                    .is_some_and(|name| canonical(name) == "COUNT");
+                list.args.iter().any(|arg| match arg {
+                    FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => !count,
+                    FunctionArg::Unnamed(
+                        FunctionArgExpr::QualifiedWildcard(_)
+                        | FunctionArgExpr::WildcardWithOptions(_),
+                    ) => true,
+                    _ => false,
+                })
+            }
+            _ => false,
+        };
+        if found {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
+}
+
 fn has_subquery(item: &SelectItem) -> bool {
     sqlparser::ast::Visit::visit(item, &mut Subqueries).is_break()
 }
@@ -238,7 +278,7 @@ impl sqlparser::ast::Visitor for Subqueries {
 
 /// The item of the outer SELECT list for `item`: `LEVEL` is a column of the
 /// recursion, and `*` leaves out the columns that it added.
-fn item(item: &SelectItem) -> SfResult<SelectItem> {
+fn item(item: &SelectItem, text: Option<&str>) -> SfResult<SelectItem> {
     let level = |expr: &mut Expr| {
         let _ = sqlparser::ast::visit_expressions_mut(expr, |e| {
             if matches!(e, Expr::Identifier(id) if canonical(id) == LEVEL) {
@@ -253,6 +293,12 @@ fn item(item: &SelectItem) -> SfResult<SelectItem> {
             "with SYS_CONNECT_BY_PATH or PRIOR in the SELECT list",
         ));
     }
+    // It would take in the columns that the recursion adds.
+    if has_wildcard_argument(&item) {
+        return Err(unsupported(
+            "with a wildcard in a function other than COUNT(*)",
+        ));
+    }
     // A subquery's `LEVEL` is its own, which the replacement below would take.
     if has_level(&item) && has_subquery(&item) {
         return Err(unsupported("with LEVEL beside a subquery"));
@@ -264,10 +310,15 @@ fn item(item: &SelectItem) -> SfResult<SelectItem> {
                 alias: quoted(LEVEL),
             };
         }
-        SelectItem::UnnamedExpr(expr) => {
-            // Its name is its text, which the replacement leaves as written.
+        SelectItem::UnnamedExpr(expr) if has_level(expr) => {
+            let name = computed_name(&text.map_or_else(|| expr.to_string(), str::to_string));
             level(expr);
+            item = SelectItem::ExprWithAlias {
+                expr: expr.clone(),
+                alias: quoted(&name),
+            };
         }
+        SelectItem::UnnamedExpr(_) => {}
         SelectItem::ExprWithAlias { expr, .. } => level(expr),
         SelectItem::Wildcard(options) => {
             if *options != WildcardAdditionalOptions::default() {
@@ -513,7 +564,7 @@ fn recursion(
 }
 
 /// Writes `query`, a SELECT with `CONNECT BY`, as a recursion.
-fn hierarchy(query: &mut Query, number: usize) -> SfResult<()> {
+fn hierarchy(query: &mut Query, number: usize, source: Option<&Source>) -> SfResult<()> {
     let SetExpr::Select(select) = &*query.body else {
         return Ok(());
     };
@@ -533,10 +584,13 @@ fn hierarchy(query: &mut Query, number: usize) -> SfResult<()> {
         return Err(invalid(LEVEL));
     }
     check_order(query, &select.projection)?;
+    // The names of items without one are their texts as written.
+    let texts = source.and_then(|source| source.items(&select));
     let items = select
         .projection
         .iter()
-        .map(item)
+        .enumerate()
+        .map(|(i, listed)| item(listed, texts.as_ref().and_then(|t| t.get(i)).copied()))
         .collect::<SfResult<Vec<_>>>()?;
 
     let recursion = recursion(query, &table, start, &pairs)?;

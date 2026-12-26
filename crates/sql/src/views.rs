@@ -72,7 +72,7 @@ pub fn view_definition(definition: &str) -> SfResult<ViewDefinition> {
     let (Some(mut statement), true) = (statements.pop(), statements.is_empty()) else {
         return Err(one_query());
     };
-    crate::connect_by::rewrite(&mut statement)?;
+    crate::connect_by::rewrite(&mut statement, &text)?;
     let Statement::Query(query) = statement else {
         return Err(one_query());
     };

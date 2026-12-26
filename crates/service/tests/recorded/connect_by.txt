@@ -111,3 +111,14 @@ ERR SNOWMOCK-0001
 
 > select id, sys_connect_by_path(name, '/') from ~h start with id = 1 connect by parent = prior id
 ERR SNOWMOCK-0001
+
+> select level+1, (level), iff(level = 1, 'r', 'c') from ~h start with id = 1 connect by parent = prior id order by 1, 3
+[{"(LEVEL)":1,"IFF(LEVEL = 1, 'R', 'C')":"r","LEVEL+1":2},{"(LEVEL)":2,"IFF(LEVEL = 1, 'R', 'C')":"c","LEVEL+1":3},{"(LEVEL)":2,"IFF(LEVEL = 1, 'R', 'C')":"c","LEVEL+1":3},{"(LEVEL)":3,"IFF(LEVEL = 1, 'R', 'C')":"c","LEVEL+1":4}]
+
+> select id, object_construct(*) as o from ~h start with id = 1 connect by parent = prior id order by id
+[]
+snowmock: ERR SNOWMOCK-0001
+
+> select object_construct(h.*) as o from ~h as h start with id = 1 connect by parent = prior id
+[]
+snowmock: ERR SNOWMOCK-0001
