@@ -72,6 +72,7 @@ pub(crate) fn compile_query(query: &Query, sql: &str) -> SfResult<Compiled> {
     if query.with.is_some()
         || query.order_by.is_some()
         || query.limit_clause.is_some()
+        || query.fetch.is_some()
         || !is_constant_select_shape(select)
     {
         return Err(not_supported(query));

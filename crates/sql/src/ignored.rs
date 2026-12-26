@@ -19,6 +19,8 @@ use sqlparser::ast::{
     SetOperator, SetQuantifier, TableFactor, TableVersion, Visit, Visitor,
 };
 
+use crate::query::{canon_ident, refers_to};
+
 /// Fails if `tree`, a statement or a query, holds a clause at any depth that the engine
 /// would drop.
 ///
@@ -70,6 +72,18 @@ fn set_all(body: &SetExpr) -> ControlFlow<SfError> {
     ))
 }
 
+/// Whether `query` or a branch of its set operations has a `FETCH`.
+fn fetches(query: &Query) -> bool {
+    fn branches(body: &SetExpr) -> bool {
+        match body {
+            SetExpr::SetOperation { left, right, .. } => branches(left) || branches(right),
+            SetExpr::Query(query) => fetches(query),
+            _ => false,
+        }
+    }
+    query.fetch.is_some() || branches(&query.body)
+}
+
 /// Refuses a `GLOBAL` before one of `joins`, which the engine doesn't read.
 fn global_join(joins: &[Join]) -> ControlFlow<SfError> {
     for join in joins {
@@ -90,7 +104,7 @@ impl Visitor for Ignored {
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<SfError> {
         let Query {
-            with: _,
+            with,
             body,
             order_by: _,
             limit_clause: _,
@@ -103,6 +117,15 @@ impl Visitor for Ignored {
             pipe_operators: _,
         } = query;
         set_all(body)?;
+        // The engine drops the `FETCH` of a recursive CTE, and Snowflake has no
+        // limit in a recursive term.
+        for cte in with.iter().flat_map(|with| &with.cte_tables) {
+            let mut name = cte.alias.name.clone();
+            canon_ident(&mut name);
+            if refers_to(&cte.query, &name) && fetches(&cte.query) {
+                return refuse("FETCH in a recursive CTE");
+            }
+        }
         if let Some(lock) = locks.first() {
             return match lock.lock_type {
                 LockType::Update => ControlFlow::Break(SfError::new(
