@@ -33,6 +33,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 | Transactions | `BEGIN`, `COMMIT`, `ROLLBACK` and autocommit off work for one session; no isolation between sessions | [transactions](internals/transactions.md) |
 | Views, `CREATE TABLE … AS SELECT`, `CREATE TABLE … LIKE` | Work; column types, names, nullability and most errors match recordings; a view's query is checked when it is read, not when it is created | [views-and-ctas](internals/views-and-ctas.md) |
 | `CREATE TABLE … CLONE` | Works, sharing the source's files; rows, keys, settings and errors match recordings; no `AT`/`BEFORE`; another session's uncommitted rows are cloned too | [catalog](internals/catalog.md#create-table--clone) |
+| `CREATE SCHEMA … CLONE`, `CREATE DATABASE … CLONE` | Work for tables, views, sequences, file formats, functions, procedures and external stages; the database form is not verified against Snowflake | [catalog](internals/catalog.md#create-schema--clone-and-create-database--clone) |
 | Time Travel | Not yet; Time Travel clauses and `SAMPLE` are rejected, not ignored | [micro-partitions](internals/micro-partitions.md) |
 
 ## Limitations
@@ -80,7 +81,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 - Not supported yet (`SNOWMOCK-0001`):
   - in a `MERGE`: a window function or an aggregate in a value, a random value or a sequence in a clause's condition, and with a `WHEN NOT MATCHED` clause a subquery in `ON` that depends on the source ([merge](internals/merge.md));
   - multi-table `INSERT`;
-  - `CLONE` of schemas, databases and other objects than tables, `CLONE … AT | BEFORE`, and materialized and recursive views;
+  - `CLONE` of other objects than tables, schemas and databases, of a schema with anything but tables, views, sequences, file formats, functions, procedures and stages, `CLONE … AT | BEFORE`, and materialized and recursive views;
   - `TIMESTAMP_TZ` columns holding data;
   - most `ALTER TABLE` actions, and `COMMENT ON DATABASE` or `SCHEMA` ([catalog](internals/catalog.md));
   - clauses after a table that the engine doesn't apply: Time Travel (`AT`, `BEFORE`), `CHANGES`, `SAMPLE` and `TABLESAMPLE`; and `CONNECT BY`. Until v0.14.13 they were ignored and the query read the whole current table (#354).

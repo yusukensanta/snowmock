@@ -245,6 +245,18 @@ def test_a_clone_has_the_rows_and_changes_alone(cur):
     assert "not supported by snowmock" in err.value.msg
 
 
+def test_a_cloned_schema_has_its_own_tables(cur):
+    cur.execute("create or replace schema cloned_from")
+    cur.execute("create table cloned_from.t (id int)")
+    cur.execute("insert into cloned_from.t values (1)")
+    cur.execute("create or replace schema cloned_to clone cloned_from")
+    assert cur.fetchone() == ("Schema CLONED_TO successfully created.",)
+    cur.execute("insert into cloned_to.t values (2)")
+    cur.execute("select id from cloned_from.t")
+    assert cur.fetchall() == [(1,)]
+    cur.execute("use schema py_views.public")
+
+
 def test_forms_that_are_not_supported_say_so(cur):
     for sql in [
         "create table typed (a int) change_tracking = true as select id from orders",
