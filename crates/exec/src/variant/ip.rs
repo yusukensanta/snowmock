@@ -167,16 +167,29 @@ fn parts(text: &str, ip_type: &str) -> std::result::Result<Json, Refused> {
             "Includes multiple network range prefixes.",
         ));
     }
+    // A prefix without an address isn't recorded.
+    if host.is_empty() {
+        return Err(Refused::Unknown);
+    }
     let address = if version == 6 {
-        ipv6(host)?
+        ipv6(host)
     } else {
-        ipv4(host)?
+        ipv4(host)
     };
     // A `/` with nothing behind it is no prefix.
-    let prefix = prefix.filter(|p| !p.is_empty()).map(decimal).transpose()?;
-    if prefix.is_some_and(|p| p > bits) {
-        return Err(invalid(version, "Network range prefix is too large."));
-    }
+    let prefix = prefix.filter(|p| !p.is_empty()).map(decimal).transpose();
+    let prefix = prefix.and_then(|prefix| {
+        if prefix.is_some_and(|p| p > bits) {
+            return Err(invalid(version, "Network range prefix is too large."));
+        }
+        Ok(prefix)
+    });
+    // Which of two faults Snowflake names isn't recorded.
+    let (address, prefix) = match (address, prefix) {
+        (Ok(address), Ok(prefix)) => (address, prefix),
+        (Err(_), Err(_)) => return Err(Refused::Unknown),
+        (Err(e), _) | (_, Err(e)) => return Err(e),
+    };
     // The bits behind the prefix.
     let range = prefix.map(|p| {
         let all = u128::MAX >> (128 - bits);
@@ -240,9 +253,10 @@ fn permissive(value: &ScalarValue) -> Result<Option<bool>> {
     if value.is_null() {
         return Ok(None);
     }
-    match value.cast_to(&DataType::Float64) {
-        Ok(ScalarValue::Float64(Some(number))) if value.data_type().is_numeric() => {
-            Ok(Some(number != 0.0))
+    // 0, 1 and 2 are recorded.
+    match value.cast_to(&DataType::Int64) {
+        Ok(ScalarValue::Int64(Some(number))) if value.data_type().is_integer() && number >= 0 => {
+            Ok(Some(number != 0))
         }
         _ => Err(sf(SfError::not_supported(
             "this third argument of PARSE_IP",
