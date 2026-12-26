@@ -18,6 +18,7 @@ use tower_http::trace::TraceLayer;
 
 mod client;
 pub mod config;
+mod go_names;
 mod routes;
 mod storage;
 mod wire;
@@ -431,6 +432,49 @@ mod tests {
             assert_eq!(reported_time_zone(&res), "Asia/Kolkata", "{res}");
             let res = sql(&app, &token, "alter session unset timezone").await;
             assert_eq!(reported_time_zone(&res), "America/Los_Angeles", "{res}");
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_report_the_session_s_autocommit_to_jdbc() {
+        async fn answer(app: &Router, client: &str, token: &str, uri: &str, body: Value) -> Value {
+            let req = Request::post(uri)
+                .header("User-Agent", client)
+                .header("Authorization", format!("Snowflake Token=\"{token}\""))
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            let body = res.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice(&body).unwrap()
+        }
+        let autocommit = |res: &Value| {
+            let parameters = res["data"]["parameters"].as_array().unwrap();
+            let found = parameters.iter().find(|p| p["name"] == "AUTOCOMMIT");
+            found.map_or(Value::Null, |p| p["value"].clone())
+        };
+        let app = app();
+        let jdbc = "JDBC/4.4.2 (Linux 6.8) JAVA/21.0.2";
+        for (sent, expected) in [(json!({}), true), (json!({"AUTOCOMMIT": false}), false)] {
+            let login = json!({"data": {
+                "LOGIN_NAME": "alice", "PASSWORD": "x", "SESSION_PARAMETERS": sent
+            }});
+            let uri = "/session/v1/login-request?requestId=1";
+            let res = answer(&app, jdbc, "", uri, login).await;
+            // A boolean: the driver casts it to one.
+            assert_eq!(autocommit(&res), expected, "{res}");
+            let token = res["data"]["token"].as_str().unwrap().to_string();
+            let uri = "/queries/v1/query-request?requestId=1";
+            for (text, expected) in [
+                ("select 1", expected),
+                ("alter session set autocommit = false", false),
+                ("alter session set autocommit = true", true),
+            ] {
+                let body = json!({"sqlText": text});
+                let res = answer(&app, jdbc, &token, uri, body.clone()).await;
+                assert_eq!(autocommit(&res), expected, "{text}: {res}");
+                let res = answer(&app, "PythonConnector/5.4.0", &token, uri, body).await;
+                assert_eq!(autocommit(&res), Value::Null, "{text}: {res}");
+            }
         }
     }
 
