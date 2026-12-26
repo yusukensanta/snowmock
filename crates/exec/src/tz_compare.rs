@@ -18,23 +18,26 @@
 use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
+use arrow::datatypes::DataType;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, DFSchema, ScalarValue};
 use datafusion::error::Result;
 use datafusion::functions_aggregate::expr_fn::min;
 use datafusion::logical_expr::expr::{Case, Cast, Sort};
-use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
+use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr, RawScalarExpr};
 use datafusion::logical_expr::sqlparser::ast;
 use datafusion::logical_expr::utils::grouping_set_to_exprlist;
 use datafusion::logical_expr::{
-    Aggregate, Distinct, Expr, GroupingSet, LogicalPlan, Operator, Projection, Subquery,
-    binary_expr, lit,
+    Aggregate, Distinct, Expr, ExprSchemable, GroupingSet, LogicalPlan, Operator, Projection,
+    ScalarUDF, Subquery, binary_expr, lit,
 };
 
+use crate::format_funcs::scale_of;
 use crate::ltz::{input_schema, keys_as_positions, ltz_type, map_named, positions_as_keys};
 use crate::outer_refs;
-use crate::timestamp_tz::is_timestamp_tz;
+use crate::timestamp_tz::{self, is_timestamp_tz};
 use crate::variant;
+use crate::{branches, iff};
 
 fn is_tz(expr: &Expr, schema: &DFSchema) -> bool {
     expr.type_of(schema).is_ok_and(|t| is_timestamp_tz(&t))
@@ -44,7 +47,7 @@ fn is_tz(expr: &Expr, schema: &DFSchema) -> bool {
 fn compares(expr: &Expr, schema: &DFSchema) -> bool {
     expr.type_of(schema).is_ok_and(|t| {
         is_timestamp_tz(&t)
-            || t.is_temporal() && !matches!(t, arrow::datatypes::DataType::Time64(_))
+            || t.is_temporal() && !matches!(t, DataType::Time64(_))
             || t.is_string()
             || t.is_null()
     })
@@ -398,10 +401,71 @@ fn node(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
 
 /// Makes a comparison its instants while the statement is planned: the type
 /// of a column of a `SELECT` is worked out then, before [`rewrite`].
+///
+/// Conditionals, `GREATEST` and `LEAST` of a `TIMESTAMP_TZ` and a date, another
+/// timestamp or a string are a `TIMESTAMP_TZ` (recorded 2026-12-26). The engine finds
+/// no common type for them, so this casts the other values, as `::TIMESTAMP_TZ` does.
 #[derive(Debug)]
-pub(crate) struct Planner;
+pub(crate) struct Planner {
+    cast: Arc<ScalarUDF>,
+}
+
+impl Planner {
+    pub(crate) fn new(time_zone: &str) -> Self {
+        Self {
+            cast: Arc::new(timestamp_tz::function(time_zone)),
+        }
+    }
+
+    /// Casts `values`, of which a call returns one, to `TIMESTAMP_TZ` if one of them is
+    /// that. The result has the largest scale of the timestamps. Any other type than
+    /// those of the module's comparisons is left for the engine to refuse.
+    fn cast_all(&self, values: &mut [&mut Expr], schema: &DFSchema) -> Result<()> {
+        if !values.iter().any(|v| is_tz(v, schema)) || !values.iter().all(|v| compares(v, schema)) {
+            return Ok(());
+        }
+        let mut scales = Vec::with_capacity(values.len());
+        for value in values.iter() {
+            let (_, field) = value.to_field(schema)?;
+            let timestamp = is_timestamp_tz(field.data_type())
+                || matches!(field.data_type(), DataType::Timestamp(..));
+            scales.push(timestamp.then(|| scale_of(&field)));
+        }
+        let largest = scales.iter().copied().flatten().max().unwrap_or(9);
+        for (value, scale) in values.iter_mut().zip(scales) {
+            if is_tz(value, schema) || value.type_of(schema)?.is_null() {
+                continue;
+            }
+            let scale = i64::from(scale.unwrap_or(largest));
+            let other = std::mem::take(*value);
+            **value = self.cast.call(vec![other, lit(scale), lit(false)]);
+        }
+        Ok(())
+    }
+}
 
 impl ExprPlanner for Planner {
+    fn plan_scalar(
+        &self,
+        mut expr: RawScalarExpr,
+        schema: &DFSchema,
+    ) -> Result<PlannerResult<RawScalarExpr>> {
+        let mut values: Vec<&mut Expr> = match (expr.func.name(), expr.args.as_mut_slice()) {
+            (branches::CASE, [Expr::Case(case)]) => {
+                let thens = case
+                    .when_then_expr
+                    .iter_mut()
+                    .map(|(_, then)| then.as_mut());
+                thens.chain(case.else_expr.as_deref_mut()).collect()
+            }
+            ("coalesce" | "nvl" | "greatest" | "least", args)
+            | (iff::NAME | "nvl2", [_, args @ ..]) => args.iter_mut().collect(),
+            _ => return Ok(PlannerResult::Original(expr)),
+        };
+        self.cast_all(&mut values, schema)?;
+        Ok(PlannerResult::Original(expr))
+    }
+
     fn plan_binary_op(
         &self,
         mut expr: RawBinaryExpr,
