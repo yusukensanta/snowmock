@@ -51,6 +51,7 @@ References: [POSITION](https://docs.snowflake.com/en/sql-reference/functions/pos
 - `ACOSH` and `CBRT` can differ in the last digit.
 - The reason in `100048` is the `regex` crate's for errors that aren't recorded.
 - Not recorded, so snowmock's choice: which error comes first if a call has several, and that a single backslash in an open bracket (`[a\`) is the trailing one.
+- A side of an `AND` or `OR` that an earlier side decides isn't read, even where it can fail before that shows: `c AND (LN(x) > 0 OR c)` is `c`. Not recorded on Snowflake.
 - `SELECT x > 0 AND LN(x) > 0` and `COALESCE(IFF(x > 0, NULL, 0), LN(x))` give a result where Snowflake reads the logarithm on every row and fails with `100043` ([casts](casts.md)).
 - `IFF(id = 1 AND v:n::INT = 5, 1, 0)` runs if `id = 1` excludes the rows with a bad `v:n`, and so does `IFF(IS_INTEGER(v:n) AND v:n::INT = 5, 1, 0)`. Snowflake casts the `VARIANT` on every row there and fails with `100071`; in a `WHERE` both run (recorded 2026-12-26).
 - In a `HAVING`, and in a `WHERE` over a `FLATTEN`, Snowflake keeps the written order: `HAVING LN(SUM(n)) >= 0 AND SUM(n) > 0` fails with `100043` (recorded 2026-12-26). Here the condition that can't fail goes first, as in any `WHERE`. Where a `VARIANT` cast and `LN` both fail (`LN(n) >= 0 AND v:n::INT = 5`), Snowflake reports the cast (`100071`) and snowmock the logarithm.

@@ -298,11 +298,14 @@ fn without_decided(
     };
     let mut seen = HashSet::new();
     sides.filter(move |(side, _)| {
-        if parts_of(side, other).any(|part| seen.contains(&plain_form(part))) {
+        let whole = plain_form(side);
+        if seen.contains(&whole)
+            || parts_of(side, other).any(|part| seen.contains(&plain_form(part)))
+        {
             return false;
         }
         if !side.is_volatile() {
-            seen.insert(plain_form(side));
+            seen.insert(whole);
         }
         true
     })

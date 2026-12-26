@@ -1112,6 +1112,13 @@ fn a_flag_used_twice_in_nested_queries_plans_fast() {
     }
     let sql = format!("count(*) from ({query}) where c");
     values(&session, "", &[(&sql, "2")]);
+    // The same with a side that is an `AND` itself.
+    let mut query = format!("select i, i > 0 and ln(i) >= 0 as c from {rows}");
+    for _ in 0..12 {
+        query = format!("select i, (c and ln(i) >= 0) or (c and ln(i) >= 0) as c from ({query})");
+    }
+    let sql = format!("count(*) from ({query}) where c");
+    values(&session, "", &[(&sql, "3")]);
     let cases = [
         // NULL stays NULL.
         (
