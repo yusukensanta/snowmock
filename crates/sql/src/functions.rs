@@ -7,8 +7,8 @@ use std::sync::LazyLock;
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, Ident,
-    ObjectNamePart, Select, SelectItem, UnaryOperator, Value, WindowFrame, WindowFrameBound,
-    WindowFrameUnits, WindowType, visit_expressions, visit_expressions_mut,
+    NullTreatment, ObjectNamePart, Select, SelectItem, UnaryOperator, Value, WindowFrame,
+    WindowFrameBound, WindowFrameUnits, WindowType, visit_expressions,
 };
 
 /// The function that a call becomes that Snowflake refuses for its name. The first
@@ -281,6 +281,24 @@ pub(crate) fn default_frame(function: &mut Function) {
     }
 }
 
+/// The clause that a call took which `expr` ends with: only there can the
+/// window function's own be. Elsewhere in it, one is followed by `)` or `,`.
+fn swallowed(expr: &mut Expr) -> Option<NullTreatment> {
+    match expr {
+        // A function with an `OVER` of its own keeps its clause.
+        Expr::Function(f) if f.over.is_none() => f.null_treatment.take(),
+        Expr::BinaryOp { right: last, .. }
+        | Expr::UnaryOp { expr: last, .. }
+        | Expr::IsDistinctFrom(_, last)
+        | Expr::IsNotDistinctFrom(_, last)
+        | Expr::Between { high: last, .. }
+        | Expr::Like { pattern: last, .. }
+        | Expr::ILike { pattern: last, .. }
+        | Expr::RLike { pattern: last, .. } => swallowed(last),
+        _ => None,
+    }
+}
+
 /// Writes a window function's `IGNORE NULLS` or `RESPECT NULLS` after its
 /// parentheses. Inside them, after a call (`f(g(x) IGNORE NULLS)`), the parser
 /// takes it for `g`'s, which would be dropped (#581). So does the engine's when
@@ -303,16 +321,11 @@ pub(crate) fn outer_null_treatment(function: &mut Function) {
         _ => true,
     });
     for arg in &mut list.args {
-        // A function with an `OVER` of its own keeps its clause.
-        let _ = visit_expressions_mut(arg, |expr| {
-            if found.is_none()
-                && let Expr::Function(inner) = expr
-                && inner.over.is_none()
-            {
-                found = inner.null_treatment.take();
-            }
-            ControlFlow::<()>::Continue(())
-        });
+        if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg
+            && found.is_none()
+        {
+            found = swallowed(expr);
+        }
     }
     function.null_treatment = found;
 }

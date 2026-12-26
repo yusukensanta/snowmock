@@ -87,6 +87,19 @@ fn the_clause_belongs_to_the_window_function() {
     }
 }
 
+/// A clause that isn't at the end of an argument is the inner call's. The engine
+/// takes none on `ARRAY_AGG`, and must not give it to the window function.
+#[test]
+fn an_inner_calls_own_clause_stays() {
+    let (svc, token) = session();
+    let sql = "select first_value(iff(id > 0, s, (select array_agg(s) ignore nulls from t)::varchar)) \
+               over (order by id desc) from t";
+    let error = svc.execute(&token, sql).err().unwrap().error;
+    assert_eq!(error.code, "SNOWMOCK-0001", "{error}");
+    let call = "last_value(s || upper(s) ignore nulls) over (order by id)";
+    assert_eq!(column(&svc, &token, call), "cC,cC,cC,cC");
+}
+
 /// The column keeps the name of the query's text.
 #[test]
 fn the_column_is_named_as_written() {
