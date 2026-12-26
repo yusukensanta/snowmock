@@ -5,13 +5,14 @@
 //! `VARIANT` are one value, and so are `0` and `-0` in a `FLOAT`, which also has
 //! one NaN, whatever the number of arguments.
 
+use crate::typing::TypeOf as _;
 use arrow::datatypes::DataType;
 use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::error::Result;
 use datafusion::functions::core::expr_fn::named_struct;
 use datafusion::functions::math::expr_fn::isnan;
-use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, lit, when};
+use datafusion::logical_expr::{Expr, LogicalPlan, lit, when};
 
 use crate::ltz::map_named;
 
@@ -44,7 +45,7 @@ fn one_argument(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     if call.func.name() != "count" || !call.params.distinct {
         return unchanged(call);
     }
-    let types = call.params.args.iter().map(|a| a.get_type(schema));
+    let types = call.params.args.iter().map(|a| a.type_of(schema));
     let types = types.collect::<Result<Vec<_>>>()?;
     let one = types.len() == 1;
     let floats = types.iter().any(DataType::is_floating);

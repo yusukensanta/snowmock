@@ -29,6 +29,7 @@
 //! products, rounding and parts of dates go below a join as they are
 //! ([`Class::Edge`]).
 
+use crate::typing::TypeOf as _;
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -47,8 +48,8 @@ use datafusion::logical_expr::utils::{
     conjunction, disjunction, split_binary_owned, split_conjunction_owned,
 };
 use datafusion::logical_expr::{
-    Cast, ColumnarValue, Expr, ExprSchemable, Filter, Join, JoinType, LogicalPlan, Operator,
-    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TryCast, Volatility, when,
+    Cast, ColumnarValue, Expr, Filter, Join, JoinType, LogicalPlan, Operator, ScalarFunctionArgs,
+    ScalarUDF, ScalarUDFImpl, Signature, TryCast, Volatility, when,
 };
 use datafusion::optimizer::OptimizerConfig;
 use datafusion::optimizer::optimizer::{ApplyOrder, OptimizerRule};
@@ -486,7 +487,7 @@ fn is_exact(comparison: &logical_expr::BinaryExpr, schema: &DFSchema) -> Result<
         value => value.data_type().is_floating(),
     };
     let left = &comparison.left;
-    Ok(!special && !left.is_volatile() && left.get_type(schema)? == value.data_type())
+    Ok(!special && !left.is_volatile() && left.type_of(schema)? == value.data_type())
 }
 
 /// A `CASE` that compares one expression with a constant in every branch, as
@@ -745,7 +746,7 @@ impl<'a> EarlyCopy<'a> {
 fn tried_here(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     Ok(match expr {
         Expr::Cast(Cast { expr, field })
-            if !cast_never_fails(&expr.get_type(schema)?, field.data_type()) =>
+            if !cast_never_fails(&expr.type_of(schema)?, field.data_type()) =>
         {
             Transformed::yes(Expr::TryCast(TryCast::new_from_field(expr, field)))
         }
@@ -788,7 +789,7 @@ fn tried_call(mut call: ScalarFunction, schema: &DFSchema) -> Result<Transformed
     ) {
         return Ok(tried_function(call));
     }
-    let types = call.args.iter().map(|a| a.get_type(schema));
+    let types = call.args.iter().map(|a| a.type_of(schema));
     let types = types.collect::<Result<Vec<_>>>()?;
     Ok(match (call.func.name(), types.as_slice()) {
         ("to_date", [text]) if text.is_string() => {

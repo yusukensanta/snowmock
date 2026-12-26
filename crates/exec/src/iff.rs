@@ -34,6 +34,7 @@
 //! with `001044`. Too few arguments fail with `000938`, too many with
 //! `000939`.
 
+use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
@@ -174,7 +175,7 @@ impl ExprPlanner for Planner {
         let [condition, a, b] =
             <[Expr; 3]>::try_from(expr.args).map_err(|args| sf(arity_error(args.len())))?;
         if !matches!(
-            condition.get_type(schema)?,
+            condition.type_of(schema)?,
             DataType::Boolean | DataType::Null
         ) {
             return Err(sf(argument_error(&[&condition, &a, &b], schema)?));
@@ -186,7 +187,7 @@ impl ExprPlanner for Planner {
             &[Width::of_expr(&a, schema)?, Width::of_expr(&b, schema)?],
             Rule::Conditional,
         );
-        let floats = coerce::float_meets_number(&[a.get_type(schema)?, b.get_type(schema)?]);
+        let floats = coerce::float_meets_number(&[a.type_of(schema)?, b.type_of(schema)?]);
         let (a, b) = match result {
             _ if floats => (cast(a, DataType::Float64), cast(b, DataType::Float64)),
             Typing::Number((p, s)) => {
@@ -265,7 +266,7 @@ pub(crate) fn type_name(expr: &Expr, schema: &DFSchema) -> Result<String> {
         Branch::Text(Some(n)) => format!("VARCHAR({n})"),
         Branch::Binary(Some(n)) => format!("BINARY({n})"),
         Branch::Text(None) | Branch::Binary(None) | Branch::Other => {
-            let ty = expr.get_type(schema)?;
+            let ty = expr.type_of(schema)?;
             crate::sf_type_of(&ty).map_or_else(|_| ty.to_string(), |t| t.to_string())
         }
     })

@@ -18,6 +18,7 @@
 //!
 //! The lengths of the results are in [`crate::text_lengths`].
 
+use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, BinaryBuilder, Decimal128Builder, StringBuilder};
@@ -26,8 +27,7 @@ use datafusion::common::{DFSchema, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ExprSchemable, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
-    Volatility, lit,
+    ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility, lit,
 };
 use datafusion::scalar::ScalarValue;
 use md5::{Digest, Md5};
@@ -183,7 +183,7 @@ impl ExprPlanner for Planner {
             return Err(arity_error(&name, most, given));
         }
         let value = &expr.args[0];
-        let ty = value.get_type(schema)?;
+        let ty = value.type_of(schema)?;
         if let Some(kind @ (Kind::Object | Kind::Array)) = Kind::of(&ty) {
             return Err(invalid_arguments(&name, &kind.sf_type().to_string()));
         }

@@ -59,7 +59,9 @@ def test_write_pandas_types(cur):
             "b": pd.array([True, None], dtype="boolean"),
         }
     )
-    success, _, nrows, _ = write_pandas(cur.connection, df, "typed")
+    success, _, nrows, _ = write_pandas(
+        cur.connection, df, "typed", use_logical_type=True
+    )
     assert (success, nrows) == (True, 2)
     cur.execute('select "d", "ts", "n", "i", "s", "b" from "typed" order by "i" nulls last')
     first, second = cur.fetchall()
@@ -105,7 +107,9 @@ def test_write_pandas_creates_the_table(cur):
             "ok": [True, False],
         }
     )
-    success, _, nrows, _ = write_pandas(cur.connection, df, "made", auto_create_table=True)
+    success, _, nrows, _ = write_pandas(
+        cur.connection, df, "made", auto_create_table=True, use_logical_type=True
+    )
     assert (success, nrows) == (True, 2)
     cur.execute('describe table "made"')
     types = {row[0]: row[1] for row in cur.fetchall()}
@@ -124,14 +128,34 @@ def test_write_pandas_creates_the_table(cur):
     ]
 
     # Again: the rows are added.
-    write_pandas(cur.connection, df, "made", auto_create_table=True)
+    write_pandas(cur.connection, df, "made", auto_create_table=True, use_logical_type=True)
     cur.execute('select count(*) from "made"')
     assert cur.fetchone() == (4,)
 
     # overwrite replaces the table's rows.
-    write_pandas(cur.connection, df.head(1), "made", overwrite=True)
+    write_pandas(cur.connection, df.head(1), "made", overwrite=True, use_logical_type=True)
     cur.execute('select "id" from "made"')
     assert cur.fetchall() == [(1,)]
+
+
+def test_write_pandas_needs_use_logical_type_for_datetimes(cur):
+    """As on Snowflake, without it the column gets the number in the file."""
+    at = pd.Timestamp("2026-12-25 06:07:08")
+    frame = {"at": [at], "tz": [at.tz_localize("UTC")]}
+    df = pd.DataFrame(frame).astype({"at": "datetime64[us]", "tz": "datetime64[us, UTC]"})
+    types = {}
+    for name, logical in (("plain", None), ("logical", True)):
+        write_pandas(cur.connection, df, name, auto_create_table=True, use_logical_type=logical)
+        cur.execute(f'describe table "{name}"')
+        types[name] = [row[1] for row in cur.fetchall()]
+    assert types == {
+        "plain": ["NUMBER(38,0)", "TIMESTAMP_NTZ(9)"],
+        "logical": ["TIMESTAMP_NTZ(9)", "TIMESTAMP_LTZ(9)"],
+    }
+    cur.execute('select "at" from "plain"')
+    assert cur.fetchone() == (1798178828000000,)
+    cur.execute('select "at", "tz" from "logical"')
+    assert cur.fetchone() == (at.to_pydatetime(), at.tz_localize("UTC").to_pydatetime())
 
 
 def test_the_temporary_stage_goes_with_the_session(cur, connect):

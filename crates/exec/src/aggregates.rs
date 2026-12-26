@@ -21,6 +21,7 @@
 //! column's name. The average therefore has all its result places. Both sums are
 //! those of [`crate::sum`], which fail rather than wrap.
 
+use crate::typing::TypeOf as _;
 use std::cmp::{max, min};
 use std::sync::Arc;
 
@@ -33,7 +34,7 @@ use datafusion::functions_aggregate::count::count_udaf;
 use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::{
-    Aggregate, AggregateUDF, Expr, ExprSchemable, LogicalPlan, Projection, cast, lit, when,
+    Aggregate, AggregateUDF, Expr, LogicalPlan, Projection, cast, lit, when,
 };
 
 use crate::arith::{MAX_PRECISION, divide};
@@ -107,7 +108,7 @@ fn rewritten(agg: Aggregate) -> Result<LogicalPlan> {
     let mut outs = Vec::with_capacity(agg.aggr_expr.len());
     for expr in &agg.aggr_expr {
         let found = average(expr).and_then(|f| {
-            let t = f.params.args[0].get_type(&input_schema).ok()?;
+            let t = f.params.args[0].type_of(&input_schema).ok()?;
             operand(&t).map(|o| (f, o))
         });
         let Some((f, (p, s, _))) = found else {

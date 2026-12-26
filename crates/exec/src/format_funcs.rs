@@ -12,6 +12,7 @@
 //! What each form takes and how it fails was recorded on Snowflake 10.44 on
 //! 2026-12-25 (#355).
 
+use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
 use arrow::array::timezone::Tz;
@@ -364,7 +365,7 @@ pub(crate) fn number_width(expr: &Expr, schema: &DFSchema) -> Result<Option<Widt
     let Some((value, target, _)) = cast.and_then(number_cast) else {
         return Ok(None);
     };
-    let ty = value.get_type(schema)?;
+    let ty = value.type_of(schema)?;
     Ok(
         (ty.is_integer() || matches!(ty, DataType::Decimal128(..))).then(|| {
             let scale = places(&ty).min(9);
@@ -407,7 +408,7 @@ pub(crate) fn from_numbers(plan: LogicalPlan) -> Result<LogicalPlan> {
             let Some((value, target, try_)) = number_cast(&e) else {
                 return Ok(Transformed::no(e));
             };
-            let ty = value.get_type(schema)?;
+            let ty = value.type_of(schema)?;
             if !ty.is_numeric() {
                 return Ok(Transformed::no(e));
             }
@@ -493,7 +494,7 @@ impl Planner {
             let length = i64::from(snowmock_sql::CAST_VARCHAR_LENGTH);
             return Ok(sized::varchar_cast().call(vec![value, lit(length), lit(false)]));
         };
-        let ty = value.get_type(schema)?;
+        let ty = value.type_of(schema)?;
         let takes_format = ty.is_temporal()
             || ty.is_numeric()
             || ty.is_null()
@@ -530,7 +531,7 @@ impl Planner {
         let Some(value) = args.next() else {
             return Err(arity_error(&name, 1, 0));
         };
-        let ty = value.get_type(schema)?;
+        let ty = value.type_of(schema)?;
         let timestamps = matches!(target, Target::Ntz | Target::Ltz | Target::Tz);
         let whole = ty.is_integer() || matches!(ty, DataType::Decimal128(..));
         let second = args.next();
@@ -599,7 +600,7 @@ fn null(ty: DataType) -> Expr {
 
 /// The format argument of `function`, which must be a string.
 fn format_argument(function: &str, format: Expr, schema: &DFSchema) -> Result<Expr> {
-    if format.get_type(schema)?.is_string() {
+    if format.type_of(schema)?.is_string() {
         return Ok(format);
     }
     let message = format!(
@@ -663,7 +664,7 @@ fn epoch(
     schema: &DFSchema,
 ) -> Result<Expr> {
     let function = target.function();
-    let places = places(&value.get_type(schema)?);
+    let places = places(&value.type_of(schema)?);
     let compile = |code: &str, message: String| {
         sf(SfError::new(
             code,
