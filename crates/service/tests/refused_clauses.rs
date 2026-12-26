@@ -75,7 +75,7 @@ fn a_clause_snowflake_does_not_have_is_a_syntax_error() {
             "REPLACE",
         ),
         (
-            format!("INSERT INTO {R} (id, s) OUTPUT id VALUES (2, 'a')"),
+            format!("INSERT INTO {R} (id, s) OUTPUT id SELECT 2, 'a'"),
             56,
             "OUTPUT",
         ),
