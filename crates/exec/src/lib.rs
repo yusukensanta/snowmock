@@ -916,11 +916,7 @@ fn context(
         .chain([interval::function()])
         .chain(encodings::functions())
         .chain(text_funcs::functions())
-        .chain(text_match::functions())
-        .chain(to_boolean::functions())
-        .chain([uuid_string::function()])
-        .chain(bitwise::functions())
-        .chain([width_bucket::function()])
+        .chain(own_scalars())
         .chain(ltz::functions(&time.time_zone))
         .chain(week::functions(time))
     {
@@ -954,6 +950,15 @@ fn context(
         register(&ctx, table, storage, counter)?;
     }
     Ok(ctx)
+}
+
+/// The functions of text, booleans, UUIDs and bits, which need nothing of the statement.
+fn own_scalars() -> impl Iterator<Item = ScalarUDF> {
+    text_match::functions()
+        .chain(to_boolean::functions())
+        .chain([uuid_string::function()])
+        .chain(bitwise::functions())
+        .chain([width_bucket::function()])
 }
 
 /// Makes a table known to `ctx` under its three-part name.
