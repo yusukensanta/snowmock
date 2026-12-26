@@ -194,6 +194,40 @@ impl CatalogExec<'_> {
         })
     }
 
+    /// `query` with the sequences of its `TABLE(GETNEXTVAL(…))`; `None` when
+    /// it has none. A name that is no sequence is `000904` (recorded
+    /// 2026-12-25 and 26).
+    pub(crate) fn with_getnextval(&self, query: &SqlQuery) -> SfResult<Option<SqlQuery>> {
+        let required = query.required_sequences();
+        if required.is_empty() {
+            return Ok(None);
+        }
+        let mut sequences: Vec<(ObjName, SequenceName)> = Vec::with_capacity(required.len());
+        for (name, at) in required {
+            let Some(full) = self.sequence(&name, None) else {
+                let written = match self.resolve_table(&name, "SELECT") {
+                    Ok((d, s, n)) => format!("{d}.{s}.{n}"),
+                    Err(_) => name.0.join("."),
+                };
+                return Err(SfError::new(
+                    "000904",
+                    "42000",
+                    format!(
+                        "SQL compilation error: error line {} at position {}\ninvalid identifier \
+                         '{written}'",
+                        at.line,
+                        at.column.saturating_sub(1)
+                    ),
+                ));
+            };
+            sequences.push((name, full));
+        }
+        Ok(Some(query.with_required_sequences(&|name| {
+            let found = sequences.iter().find(|(written, _)| written == name);
+            found.map(|(_, full)| full.clone())
+        })))
+    }
+
     /// `query` with its references to sequences as calls of the engine's
     /// function; `None` when it has none. `target` is the table that the
     /// query reads as [`snowmock_sql::TARGET`].
@@ -989,7 +1023,6 @@ mod tests {
             ("create table bad (c int default a.nextval + 1)", "002263"),
             ("create table bad (c varchar default a.nextval)", "002262"),
             ("alter sequence b set order", "002008"),
-            ("select * from table(getnextval(a))", "SNOWMOCK-0001"),
         ] {
             assert_eq!(failure(&svc, &token, sql), code, "{sql}");
         }

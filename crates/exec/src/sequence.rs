@@ -55,6 +55,7 @@ pub trait Sequences: Send + Sync + std::fmt::Debug {
 /// that make a function's result NULL when an argument is: this result
 /// doesn't follow from its arguments.
 pub(crate) fn register(ctx: &SessionContext, source: Option<Arc<dyn Sequences>>) {
+    crate::per_row::register(ctx);
     if let Some(source) = source {
         ctx.register_udf(ScalarUDF::from(NextVal {
             source,
