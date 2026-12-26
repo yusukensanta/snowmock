@@ -303,12 +303,12 @@ impl<'a> OneKey<'a> {
     /// Gives the tables `tables` of the scope `node` that hide one that a key is
     /// read from another name. `scopes` are those around `node`, and its own
     /// where the visit of `node` doesn't enter it.
-    fn uncover(&mut self, node: &mut impl VisitMut, mut tables: Vec<Table>, own: Option<Scopes>) {
+    fn uncover(&mut self, node: &mut impl VisitMut, mut tables: Vec<Table>, own: Option<&Scopes>) {
         if self.keys.is_empty() || tables.is_empty() {
             return;
         }
         let mut scopes = self.inner.clone();
-        if let Some(own) = &own {
+        if let Some(own) = own {
             scopes.levels.extend(own.levels.clone());
             scopes.split.extend(own.split.clone());
             scopes.blind.extend(own.blind.clone());
@@ -338,7 +338,7 @@ impl<'a> OneKey<'a> {
                 self.renamed.set(self.renamed.get() + 1);
                 let to = format!("{name}{KEY_SUFFIX}{}", self.renamed.get());
                 // The names of `tables` are those of before this renaming.
-                let mut scopes = own.clone().unwrap_or_default();
+                let mut scopes = own.cloned().unwrap_or_default();
                 if let Some(top) = scopes.levels.last_mut() {
                     top.clone_from(&tables);
                 }
@@ -439,7 +439,7 @@ impl VisitorMut for OneKey<'_> {
         if self.inner.split.last() == Some(&true) {
             let own = Scopes::of_select(self.naming, select);
             let tables = self.naming.tables(select);
-            self.uncover(select, tables, Some(own));
+            self.uncover(select, tables, Some(&own));
         }
         self.inner.enter_select(self.naming, select);
         ControlFlow::Continue(())
