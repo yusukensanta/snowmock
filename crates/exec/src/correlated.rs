@@ -54,10 +54,11 @@ use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 
 use crate::hidden_aliases::ProjectHiddenAliases;
 use crate::in_names::NameInOutputs;
+use crate::lateral_having::LiftConditions;
 use crate::scalar_subqueries::HavingInValue;
 
 /// The engine's rules, with [`ProjectHiddenAliases`], [`DropTrueFilters`],
-/// [`HavingInValue`], [`NameInOutputs`] and [`ComputeCorrelatedKeys`] before the first one that decorrelates.
+/// [`LiftConditions`], [`HavingInValue`], [`NameInOutputs`] and [`ComputeCorrelatedKeys`] before the first one that decorrelates.
 pub(crate) fn optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     let mut rules = Optimizer::new().rules;
     let at = rules
@@ -67,6 +68,7 @@ pub(crate) fn optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     rules.insert(at, Arc::new(ComputeCorrelatedKeys));
     rules.insert(at, Arc::new(NameInOutputs));
     rules.insert(at, Arc::new(HavingInValue));
+    rules.insert(at, Arc::new(LiftConditions));
     rules.insert(at, Arc::new(DropTrueFilters));
     rules.insert(at, Arc::new(ProjectHiddenAliases));
     rules

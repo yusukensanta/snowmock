@@ -1,0 +1,157 @@
+> CREATE OR REPLACE TABLE ~u (id INT, name VARCHAR)
+ok
+
+> CREATE OR REPLACE TABLE ~t2 (a INT, b VARCHAR)
+ok
+
+> INSERT INTO ~t2 VALUES (1, 'q')
+[{"#rows inserted":1}]
+
+> INSERT INTO ~u VALUES (1, 'a'), (2, 'b')
+[{"#rows inserted":2}]
+
+> UPDATE ~u SET name = TO_JSON(OBJECT_CONSTRUCT(*)) WHERE id = 1
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT * FROM ~u ORDER BY id
+[{"ID":1,"NAME":"{\"ID\":1,\"NAME\":\"a\"}"},{"ID":2,"NAME":"b"}]
+
+> INSERT OVERWRITE INTO ~u VALUES (1, 'a'), (2, 'b')
+[{"#rows inserted":2}]
+
+> UPDATE ~u SET name = TO_JSON(OBJECT_CONSTRUCT(*)) FROM ~t2 WHERE id = a
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT * FROM ~u ORDER BY id
+[{"ID":1,"NAME":"{\"A\":1,\"B\":\"q\",\"ID\":1,\"NAME\":\"a\"}"},{"ID":2,"NAME":"b"}]
+
+> INSERT OVERWRITE INTO ~u VALUES (1, 'a'), (2, 'b')
+[{"#rows inserted":2}]
+
+> UPDATE ~u SET name = TO_JSON(OBJECT_CONSTRUCT(t2.*)) || TO_JSON(OBJECT_CONSTRUCT_KEEP_NULL(u.*)) FROM ~t2 WHERE id = a
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT * FROM ~u ORDER BY id
+[{"ID":1,"NAME":"{\"A\":1,\"B\":\"q\"}{\"ID\":1,\"NAME\":\"a\"}"},{"ID":2,"NAME":"b"}]
+
+> INSERT OVERWRITE INTO ~u VALUES (1, NULL), (2, 'b')
+[{"#rows inserted":2}]
+
+> MERGE INTO ~u USING ~t2 ON u.id = t2.a WHEN MATCHED THEN UPDATE SET name = TO_JSON(OBJECT_CONSTRUCT_KEEP_NULL(*))
+[{"#rows updated":1}]
+
+> SELECT * FROM ~u ORDER BY id
+[{"ID":1,"NAME":"{\"A\":1,\"B\":\"q\",\"ID\":1,\"NAME\":null}"},{"ID":2,"NAME":"b"}]
+
+> INSERT OVERWRITE INTO ~u VALUES (1, 'a'), (2, 'b')
+[{"#rows inserted":2}]
+
+> MERGE INTO ~u USING (SELECT 9 a, 'z' b UNION ALL SELECT 1, 'y') s ON u.id = s.a WHEN MATCHED THEN UPDATE SET name = TO_JSON(OBJECT_CONSTRUCT(s.*)) WHEN NOT MATCHED THEN INSERT VALUES (s.a, TO_JSON(OBJECT_CONSTRUCT(*)))
+[{"#rows inserted":1,"#rows updated":1}]
+
+> SELECT * FROM ~u ORDER BY id
+[{"ID":1,"NAME":"{\"A\":1,\"B\":\"y\"}"},{"ID":2,"NAME":"b"},{"ID":9,"NAME":"{\"A\":9,\"B\":\"z\"}"}]
+
+> INSERT OVERWRITE INTO ~u VALUES (1, 'a'), (2, 'b')
+[{"#rows inserted":2}]
+
+> MERGE INTO ~u USING ~t2 ON u.id = t2.a WHEN MATCHED AND ARRAY_SIZE(OBJECT_KEYS(OBJECT_CONSTRUCT(*))) = 4 THEN DELETE
+[{"#rows deleted":1}]
+
+> SELECT * FROM ~u ORDER BY id
+[{"ID":2,"NAME":"b"}]
+
+> INSERT OVERWRITE INTO ~u VALUES (1, 'a'), (2, 'b')
+[{"#rows inserted":2}]
+
+> UPDATE ~u SET name = TO_JSON(OBJECT_CONSTRUCT(*)) FROM ~u v WHERE u.id = v.id AND u.id = 1
+ERR 100103 22000 Duplicate field key 'ID'
+
+> DELETE FROM ~u WHERE ARRAY_SIZE(OBJECT_KEYS(OBJECT_CONSTRUCT(*))) = 2
+ERR 2079 42601 SQL compilation error:
+Use of * as a function argument is only allowed in the SELECT clause.
+
+> DELETE FROM ~u USING ~t2 WHERE OBJECT_CONSTRUCT(t2.*):A = id
+ERR 2079 42601 SQL compilation error:
+Use of * as a function argument is only allowed in the SELECT clause.
+
+> UPDATE ~u SET name = 'x' WHERE OBJECT_CONSTRUCT(*):ID = 1
+ERR 2079 42601 SQL compilation error:
+Use of * as a function argument is only allowed in the SELECT clause.
+
+> MERGE INTO ~u USING ~t2 ON OBJECT_CONSTRUCT(*):ID = 1 WHEN MATCHED THEN DELETE
+ERR 2079 42601 SQL compilation error:
+Use of * as a function argument is only allowed in the SELECT clause.
+
+> SELECT id FROM ~u WHERE OBJECT_CONSTRUCT(*):ID = 1
+ERR 2079 42601 SQL compilation error:
+Use of * as a function argument is only allowed in the SELECT clause.
+
+> SELECT id FROM ~u GROUP BY id HAVING OBJECT_CONSTRUCT(*):ID = 1
+ERR 2079 42601 SQL compilation error:
+Use of * as a function argument is only allowed in the SELECT clause.
+
+> SELECT id FROM ~u GROUP BY id HAVING COUNT(*) = 1 ORDER BY id
+[{"ID":1},{"ID":2}]
+
+> SELECT id FROM ~u QUALIFY OBJECT_CONSTRUCT(*):ID = 1
+ERR 2079 42601 SQL compilation error:
+Use of * as a function argument is only allowed in the SELECT clause.
+
+> SELECT id FROM ~u ORDER BY TO_JSON(OBJECT_CONSTRUCT(*))
+ERR 2079 42601 SQL compilation error:
+Use of * as a function argument is only allowed in the SELECT clause.
+
+> SELECT u.id FROM ~u JOIN ~t2 ON OBJECT_CONSTRUCT(*):ID = 1
+ERR 2079 42601 SQL compilation error:
+Use of * as a function argument is only allowed in the SELECT clause.
+
+> SELECT id FROM ~u WHERE id IN (SELECT OBJECT_CONSTRUCT(*):A::INT FROM ~t2)
+[{"ID":1}]
+
+> SELECT id, ROW_NUMBER() OVER (ORDER BY TO_JSON(OBJECT_CONSTRUCT(*)) DESC) r, TO_JSON(OBJECT_CONSTRUCT(u.*)) o FROM ~u ORDER BY id
+[{"ID":1,"O":"{\"ID\":1,\"NAME\":\"a\"}","R":2},{"ID":2,"O":"{\"ID\":2,\"NAME\":\"b\"}","R":1}]
+
+> SELECT MAX(TO_JSON(OBJECT_CONSTRUCT(*))) m FROM ~u
+[{"M":"{\"ID\":2,\"NAME\":\"b\"}"}]
+
+> SELECT TO_JSON(OBJECT_CONSTRUCT(t2.*)) o, id FROM ~u, ~t2 ORDER BY id
+[{"ID":1,"O":"{\"A\":1,\"B\":\"q\"}"},{"ID":2,"O":"{\"A\":1,\"B\":\"q\"}"}]
+
+> CREATE OR REPLACE TABLE ~t3 (c INT)
+ok
+
+> UPDATE ~u SET name = 'x' FROM ~t2 JOIN ~t3 z ON OBJECT_CONSTRUCT(*):A = 1 WHERE id = t2.a
+ERR 2079 42601 SQL compilation error:
+Use of * as a function argument is only allowed in the SELECT clause.
+
+> SELECT 1 x FROM (~u JOIN ~t2 ON OBJECT_CONSTRUCT(*):ID = 1)
+ERR 2079 42601 SQL compilation error:
+Use of * as a function argument is only allowed in the SELECT clause.
+
+> DELETE FROM ~u USING (~t2 JOIN ~t3 ON OBJECT_CONSTRUCT(*):A = 1) WHERE u.id = t2.a
+ERR 2079 42601 SQL compilation error:
+Use of * as a function argument is only allowed in the SELECT clause.
+
+> SELECT f.key FROM ~t2, LATERAL FLATTEN(INPUT => OBJECT_CONSTRUCT(*)) f ORDER BY 1
+ERR 2079 42601 SQL compilation error:
+Use of * as a function argument is only allowed in the SELECT clause.
+
+> SELECT f.key FROM ~t2, LATERAL FLATTEN(INPUT => OBJECT_CONSTRUCT(t2.*)) f ORDER BY 1
+ERR 2079 42601 SQL compilation error:
+Use of * as a function argument is only allowed in the SELECT clause.
+
+> SELECT 1 x FROM ~u GROUP BY OBJECT_CONSTRUCT(*)
+[{"X":1},{"X":1}]
+
+> UPDATE ~u SET name = 'x' FROM (SELECT OBJECT_CONSTRUCT(*):A::INT a FROM ~t2) z WHERE id = z.a
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> INSERT OVERWRITE INTO ~u VALUES (1, 'a'), (2, 'b')
+[{"#rows inserted":2}]
+
+> MERGE INTO ~u k USING ~t2 ON k.id = t2.a WHEN MATCHED THEN UPDATE SET name = TO_JSON(OBJECT_CONSTRUCT(~t2.*))
+[{"#rows updated":1}]
+
+> SELECT * FROM ~u ORDER BY id
+[{"ID":1,"NAME":"{\"A\":1,\"B\":\"q\"}"},{"ID":2,"NAME":"b"}]

@@ -282,7 +282,9 @@ mod tests {
                 &StatementTime::from(T0),
             )
             .unwrap();
-            let plan = crate::plan(&ctx, &sql, "UTC", &[]).await.unwrap();
+            let plan = crate::plan(&ctx, &sql, &crate::tests::utc(), &[])
+                .await
+                .unwrap();
             let plan = plan.create_physical_plan().await.unwrap();
             let plan = displayable(plan.as_ref()).indent(false).to_string();
             assert!(
@@ -332,7 +334,7 @@ mod tests {
                 &StatementTime::from(T0),
             )
             .unwrap();
-            let (state, plan) = crate::plan(&ctx, &sql, "UTC", &[])
+            let (state, plan) = crate::plan(&ctx, &sql, &crate::tests::utc(), &[])
                 .await
                 .unwrap()
                 .into_parts();

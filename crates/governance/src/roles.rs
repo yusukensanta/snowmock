@@ -1,7 +1,7 @@
 //! The role hierarchy: a role granted to another role is its child, and the
 //! parent has everything the child has.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Whether granting `child` to `parent` would make a role contain itself:
 /// they are the same role, or `parent` is already below `child`. `edges` are
@@ -21,6 +21,32 @@ pub fn would_cycle(edges: &[(&str, &str)], child: &str, parent: &str) -> bool {
         }
     }
     false
+}
+
+/// The grants of a role to a role that give the roles `starts` something:
+/// those to them, and those to the roles that they get. `edges` as in
+/// [`would_cycle`]; each grant once, as `(child, parent)`, in order.
+#[must_use]
+pub fn reached<'r>(
+    edges: &[(&'r str, &'r str)],
+    starts: &BTreeSet<&'r str>,
+) -> BTreeSet<(&'r str, &'r str)> {
+    let mut children: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (child, parent) in edges.iter().chain(SYSTEM_GRANTS) {
+        children.entry(parent).or_default().push(child);
+    }
+    let mut found = BTreeSet::new();
+    let mut seen = starts.clone();
+    let mut todo: Vec<&str> = starts.iter().copied().collect();
+    while let Some(role) = todo.pop() {
+        for child in children.get(role).into_iter().flatten() {
+            found.insert((*child, role));
+            if seen.insert(child) {
+                todo.push(child);
+            }
+        }
+    }
+    found
 }
 
 /// Names of the roles every Snowflake account has. snowmock does not store
@@ -45,6 +71,26 @@ const SYSTEM_GRANTS: &[(&str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_role_gets_what_its_roles_have() {
+        let edges = [
+            ("C", "B"),
+            ("B", "A"),
+            ("C", "A"),
+            ("SYSADMIN", "C"),
+            ("X", "Y"),
+        ];
+        let from = |starts: &[&'static str]| {
+            let starts = starts.iter().copied().collect();
+            reached(&edges, &starts).into_iter().collect::<Vec<_>>()
+        };
+        let all = [("B", "A"), ("C", "A"), ("C", "B"), ("SYSADMIN", "C")];
+        assert_eq!(from(&["A"]), all);
+        assert_eq!(from(&["A", "B", "X"]), all);
+        assert_eq!(from(&["X"]), []);
+        assert_eq!(from(&["ACCOUNTADMIN"]).len(), 3);
+    }
 
     #[test]
     fn a_role_cannot_contain_itself() {

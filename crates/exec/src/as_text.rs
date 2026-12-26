@@ -49,8 +49,12 @@ use datafusion::optimizer::analyzer::type_coercion::TypeCoercion;
 use snowmock_core::{SfError, SfType};
 
 use crate::date_trunc::civil_from_days;
-use crate::ltz::{input_schema, map_named};
-use crate::{ColumnSpec, assign, detect, sf_type_of};
+use crate::format_funcs::{self, Target};
+use crate::ltz::{self, input_schema, map_named};
+use crate::session_formats::{OWN_TEXT, SessionFormats};
+use crate::{
+    ColumnSpec, StatementTime, assign, detect, plan_widths, sf_type_of, timestamp_tz, variant,
+};
 
 const DAY: i128 = 86_400_000_000_000;
 
@@ -148,14 +152,17 @@ pub(crate) fn float(value: f64) -> String {
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Text {
-    /// Every digit of the value, for a cell that a column reads again.
+    /// Every digit of the value, for a cell that a column reads again, and
+    /// before it [`OWN_TEXT`] if the column reads that.
     exact: bool,
+    marked: bool,
     signature: Signature,
 }
 
-fn call(exact: bool, value: Expr) -> Expr {
+fn call((exact, marked): (bool, bool), value: Expr) -> Expr {
     let udf = ScalarUDF::from(Text {
         exact,
+        marked,
         signature: Signature::any(1, Volatility::Immutable),
     });
     Expr::ScalarFunction(ScalarFunction::new_udf(Arc::new(udf), vec![value]))
@@ -193,7 +200,17 @@ impl ScalarUDFImpl for Text {
         };
         let array = value.to_array(args.number_rows)?;
         let text = if self.exact {
-            cast(&array, &DataType::Utf8)?
+            let text = cast(&array, &DataType::Utf8)?;
+            if self.marked {
+                let texts = text.as_string::<i32>().iter();
+                Arc::new(
+                    texts
+                        .map(|text| text.map(|text| format!("{OWN_TEXT}{text}")))
+                        .collect::<StringArray>(),
+                )
+            } else {
+                text
+            }
         } else {
             to_text(&array)?
         };
@@ -206,15 +223,168 @@ impl ScalarUDFImpl for Text {
     }
 }
 
-/// Replaces the engine's casts to text of the types that this module writes.
+/// Replaces the engine's casts to text of the types that this module writes,
+/// and the casts for which the session has a format
+/// ([`crate::session_formats`]).
 #[derive(Debug)]
-pub(crate) struct Rule;
+pub(crate) struct Rule {
+    time_zone: String,
+    formats: SessionFormats,
+}
+
+impl Rule {
+    pub(crate) fn new(time: &StatementTime) -> Self {
+        Self {
+            time_zone: time.time_zone.clone(),
+            formats: time.formats.clone(),
+        }
+    }
+
+    /// `value` as text in the session's format, if it has one for its type.
+    fn written(&self, value: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
+        let format = self.formats.output(&value.get_type(schema)?);
+        format
+            .map(|format| format_funcs::write_call(value.clone(), schema, &self.time_zone, format))
+            .transpose()
+    }
+
+    /// `text` read as `to` in the session's format, if it has one for it.
+    fn read(
+        &self,
+        text: &Expr,
+        to: &DataType,
+        try_: bool,
+        schema: &DFSchema,
+    ) -> Result<Option<Expr>> {
+        let Some((target, format)) = Target::of(to).and_then(|t| Some((t, self.formats.input(t)?)))
+        else {
+            return Ok(None);
+        };
+        if !text.get_type(schema)?.is_string() {
+            return Ok(None);
+        }
+        let read = format_funcs::read_call(text.clone(), target, try_, &self.time_zone, format);
+        Ok(Some(read))
+    }
+
+    pub(crate) fn time_zone(&self) -> &str {
+        &self.time_zone
+    }
+
+    /// `plan` with the text that is read as a date, time or timestamp read in
+    /// the session's formats. Values become text in them only once the plan is
+    /// analyzed: before, a cell of a `VALUES` list is no different from text.
+    pub(crate) fn read_texts(&self, plan: LogicalPlan) -> Result<LogicalPlan> {
+        if self.formats == SessionFormats::default() {
+            return Ok(plan);
+        }
+        let read = Self {
+            time_zone: self.time_zone.clone(),
+            formats: self.formats.input_only(),
+        };
+        plan.transform_up_with_subqueries(|node| {
+            let schema = input_schema(&node)?;
+            map_named(node, |e| e.transform_up(|e| read.formatted(e, &schema)))
+        })
+        .map(|t| t.data)
+    }
+
+    /// `plan` with the values that become text written in the session's
+    /// formats. `FF` needs the scale of the value, and the engine forgets the
+    /// scale of a set operation when it adds its implied casts. So they are
+    /// added now, and the scales given back; a branch that needs such a cast has the scale
+    /// of the set operation. It comes after [`exact_cells`],
+    /// which marks the cells that no format is for.
+    pub(crate) fn write_texts(&self, plan: LogicalPlan) -> Result<LogicalPlan> {
+        if !self.formats.writes() {
+            return Ok(plan);
+        }
+        // `GROUPING` finds its keys by their expressions.
+        let Some(marked) = ltz::keys_as_positions(plan.clone())? else {
+            return Ok(plan);
+        };
+        let marked = plan_widths::branches_cast(marked)?;
+        let coerced = TypeCoercion::new().analyze(marked, &ConfigOptions::default())?;
+        let written = plan_widths::widest(coerced)?.transform_up_with_subqueries(|node| {
+            let schema = input_schema(&node)?;
+            map_named(node, |e| e.transform_up(|e| self.formatted(e, &schema)))
+        })?;
+        written
+            .data
+            .transform_up_with_subqueries(ltz::positions_as_keys)
+            .map(|t| t.data)
+    }
+
+    /// `expr`, a cast or one of snowmock's functions for a cast, in the
+    /// session's format.
+    fn formatted(&self, expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+        let (value, to, try_) = match &expr {
+            Expr::Cast(c) => (c.expr.as_ref(), c.field.data_type().clone(), false),
+            Expr::TryCast(c) => (c.expr.as_ref(), c.field.data_type().clone(), true),
+            Expr::ScalarFunction(f) => {
+                let Some(value) = f.args.first() else {
+                    return Ok(Transformed::no(expr));
+                };
+                if let Some((to, try_)) = ltz::cast_of(&f.func) {
+                    (value, to, try_)
+                } else {
+                    let mut call = f.clone();
+                    let input = |target| self.formats.input(target).map(str::to_string);
+                    if variant::set_format(&mut call, input) {
+                        return Ok(Transformed::yes(Expr::ScalarFunction(call)));
+                    }
+                    if self.formats.writes()
+                        && variant::print_arguments(&mut call, schema, &self.formats, |value| {
+                            self.written(value, schema)
+                        })?
+                    {
+                        return Ok(Transformed::yes(Expr::ScalarFunction(call)));
+                    }
+                    // These go on with a value that is converted already.
+                    let first = match f.func.name() {
+                        "snowmock_cast_varchar" => self.written(value, schema)?,
+                        timestamp_tz::NAME => {
+                            let try_ = f.args.get(2) == Some(&lit(true));
+                            self.read(value, &timestamp_tz::struct_type(), try_, schema)?
+                        }
+                        _ => None,
+                    };
+                    let Some(first) = first else {
+                        return Ok(Transformed::no(expr));
+                    };
+                    let mut f = f.clone();
+                    f.args[0] = first;
+                    return Ok(Transformed::yes(Expr::ScalarFunction(f)));
+                }
+            }
+            _ => return Ok(Transformed::no(expr)),
+        };
+        let out = if to.is_string() {
+            self.written(value, schema)?
+        } else {
+            self.read(value, &to, try_, schema)?
+        };
+        let Some(out) = out else {
+            return Ok(Transformed::no(expr));
+        };
+        Ok(Transformed::yes(if out.get_type(schema)? == to {
+            out
+        } else {
+            Expr::Cast(Cast::new(Box::new(out), to))
+        }))
+    }
+}
 
 impl AnalyzerRule for Rule {
     fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> Result<LogicalPlan> {
         plan.transform_up_with_subqueries(|node| {
             let schema = input_schema(&node)?;
-            map_named(node, |e| rewrite(e, &schema))
+            let node = if self.formats == SessionFormats::default() {
+                Transformed::no(node)
+            } else {
+                map_named(node, |e| e.transform_up(|e| self.formatted(e, &schema)))?
+            };
+            node.transform_data(|node| map_named(node, |e| rewrite(e, &schema)))
         })
         .map(|t| t.data)
     }
@@ -341,7 +511,7 @@ fn rewrite(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
             Expr::TryCast(c) if is_ours(&c.expr, c.field.data_type(), schema)? => (c.expr, c.field),
             e => return Ok(Transformed::no(e)),
         };
-        let text = call(false, *value);
+        let text = call((false, false), *value);
         Ok(Transformed::yes(if *to.data_type() == DataType::Utf8 {
             text
         } else {
@@ -470,9 +640,12 @@ pub(crate) fn exact_cells(
                 }
                 if let Expr::Cast(c) = cell
                     && !to.is_string()
-                    && is_ours(&c.expr, c.field.data_type(), &schema)?
+                    && c.field.data_type().is_string()
+                    && let from = c.expr.get_type(&schema)?
+                    && (differs(&from) || from == DataType::Date32)
                 {
-                    *c.expr = call(true, std::mem::take(c.expr.as_mut()));
+                    let marked = from.is_temporal() && detect::reads(to);
+                    *c.expr = call((true, marked), std::mem::take(c.expr.as_mut()));
                     changed = true;
                 }
             }

@@ -43,6 +43,8 @@ mod show;
 mod source;
 pub mod stage;
 mod staged;
+mod staged_source;
+mod star;
 mod transaction;
 mod types;
 mod unnamed;
@@ -75,6 +77,7 @@ pub use sequence::{
 };
 pub use session::{SessionChange, SessionValue};
 pub use staged::{Keys, METADATA as STAGED_METADATA, StagedRead, keys_read};
+pub use star::is_own_column;
 pub use types::sf_type as type_of;
 pub use unnamed::{is_hidden_alias, without_hidden};
 pub use variable::count_mismatch as variable_count_mismatch;
@@ -628,6 +631,8 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     }
     let stmt = statements.remove(0);
     ignored::check(&stmt)?;
+    types::check_casts(&stmt)?;
+    star::check(&stmt)?;
     flatten::check(&stmt)?;
     match stmt {
         // Engine-free SELECT statements (constants, context functions, binds) first;
