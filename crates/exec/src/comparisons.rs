@@ -82,6 +82,20 @@ fn typed(expr: &Expr) -> bool {
         | Expr::TryCast(_)
         | Expr::ScalarFunction(_) => true,
         Expr::Alias(alias) => typed(&alias.expr),
+        Expr::ScalarSubquery(q) => typed_column(&q.subquery),
+        _ => false,
+    }
+}
+
+/// [`typed`] for the only column of a subquery.
+fn typed_column(query: &LogicalPlan) -> bool {
+    match query {
+        LogicalPlan::Projection(p) => p.expr.first().is_some_and(typed),
+        LogicalPlan::Sort(s) => typed_column(&s.input),
+        LogicalPlan::Limit(l) => typed_column(&l.input),
+        LogicalPlan::Distinct(datafusion::logical_expr::Distinct::All(input)) => {
+            typed_column(input)
+        }
         _ => false,
     }
 }
@@ -174,6 +188,17 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
                 .try_for_each(|(when, _)| pair(value, when, schema)),
             None => Ok(()),
         },
+        Expr::SetComparison(q) => {
+            let query = &q.subquery.subquery;
+            let column = Expr::Column(query.schema().columns()[0].clone());
+            let mut joined = schema.clone();
+            joined.merge(query.schema());
+            if typed_column(query) {
+                pair(&q.expr, &column, &joined)
+            } else {
+                Ok(())
+            }
+        }
         Expr::InSubquery(q) => {
             let query = &q.subquery.subquery;
             let column = Expr::Column(query.schema().columns()[0].clone());

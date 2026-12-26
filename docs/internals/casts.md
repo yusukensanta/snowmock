@@ -211,7 +211,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 
 ## Differences
 
-- Some pairs that Snowflake compares are `SNOWMOCK-0001`, such as a boolean and a number. Where arithmetic or a `CASE` is one side of a comparison that Snowflake refuses, snowmock can give a result; `IN` and `BETWEEN` over `OBJECT` or `ARRAY` fail with `SNOWMOCK-0001`.
+- Some pairs that Snowflake compares are `SNOWMOCK-0001`, such as a boolean and a number. Where arithmetic or a `CASE` is one side, or what a scalar subquery gives, of a comparison that Snowflake refuses, snowmock can give a result; `IN` and `BETWEEN` over `OBJECT` or `ARRAY` fail with `SNOWMOCK-0001`.
 
 - A cast to an integer name holds 64 bits in the engine: a value of more than 18 digits fails with `SNOWMOCK-0001`. On Snowflake it fits up to 38 digits.
 - A correlated subquery over an aggregate fails with the conversion error when its filter converts text that can't be read and the subquery's own conditions don't exclude it, as in `EXISTS (SELECT 1 FROM y WHERE y.k = x.k AND y.s::DATE = x.d HAVING COUNT(*) > 1)`, even if no outer row matches it. Snowflake fails too (recorded 2026-12-23, #318), so this is not a difference; `TRY_CAST` avoids it (#299).

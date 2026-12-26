@@ -128,6 +128,13 @@ fn a_constant_is_of_its_type() {
         "case d when 1 then true end",
         "(n, d) in ((1, 2))",
         "n in (select d from t)",
+        "d = (select 5)",
+        "(select 1) = d",
+        "d > (select 0)",
+        "d between (select 1) and (select 2)",
+        "d = (select n from t limit 1)",
+        "d = any (select 1)",
+        "d < all (select n from t)",
     ] {
         let out = svc.execute(&token, &format!("select * from t where {condition}"));
         let code = out.err().map(|e| e.error.code);
@@ -146,6 +153,11 @@ fn a_constant_is_of_its_type() {
         "d + interval '1 day' > ts",
         "date_part(year, d) = 2024",
         "(select max(d) from t) = d",
+        "(select d from t limit 1) = ts",
+        "n = (select count(*) from t)",
+        "n = (select max(n) from t)",
+        "d >= (select min(d) - 1 from t)",
+        "d = any (select ts from t)",
         "coalesce(null, d) = d",
         "iff(n = 1, d, null) = d",
         "case when n = 1 then d end = d",
