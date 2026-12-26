@@ -26,6 +26,7 @@ mod by_row;
 mod byte_funcs;
 mod cast;
 mod coerce;
+mod collecting;
 mod concat;
 mod correlated;
 mod date_part;
@@ -901,6 +902,9 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     SessionContext::register_udaf(ctx, average::function());
     SessionContext::register_udaf(ctx, sum::function(sum::Use::Total));
     SessionContext::register_udaf(ctx, median::function());
+    for function in collecting::functions() {
+        SessionContext::register_udaf(ctx, function);
+    }
     Ok(())
 }
 
@@ -1009,6 +1013,7 @@ async fn plan(
     }
     state.execution_props_mut().query_execution_start_time = start;
     let plan = scalar_subqueries::check(plan)
+        .and_then(collecting::prepare)
         .and_then(|p| variant::rewrite(p, time_zone))
         .and_then(shift::rewrite)
         .and_then(format_funcs::from_numbers)

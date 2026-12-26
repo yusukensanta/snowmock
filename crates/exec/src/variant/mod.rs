@@ -17,6 +17,7 @@
 //!   written to a column of these types.
 //! - The result conversion (`crate::value_at`) hands a driver the pretty text.
 
+mod array_union;
 mod arrays;
 mod as_number;
 mod cells;
@@ -42,12 +43,14 @@ use std::sync::Arc;
 use arrow::array::timezone::Tz;
 use arrow::array::{Array, ArrayRef, AsArray, StringArray, StructArray};
 use arrow::datatypes::{DataType, Field, Fields};
+use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::DataFusionError;
-use datafusion::logical_expr::ScalarUDF;
 use datafusion::logical_expr::planner::ExprPlanner;
+use datafusion::logical_expr::{Expr, ExprSchemable, ScalarUDF};
 use datafusion::prelude::{DataFrame, SessionContext};
 use snowmock_core::{SfError, SfResult, SfType};
 
+pub(crate) use array_union::NAME as ARRAY_UNION_AGG;
 pub(crate) use rewrite::rewrite;
 
 /// Whether `name` is an engine function that gives the lists of a table function
@@ -82,7 +85,11 @@ pub(crate) fn register(ctx: &SessionContext) {
         .chain(compare::functions())
         .chain([flatten::function()])
         .chain(implicit::markers());
-    for f in [construct::array_agg(), object_agg::function()] {
+    for f in [
+        construct::array_agg(),
+        object_agg::function(),
+        array_union::function(),
+    ] {
         ctx.register_udaf(f);
     }
     for f in scalars {
@@ -227,6 +234,49 @@ pub(crate) fn display_at(
         value.show_in(zone);
     }
     Ok(Some(value.pretty()))
+}
+
+/// The type of [`comparable`] for a column of the type `ty`.
+pub(crate) fn key_type(ty: &DataType) -> DataType {
+    if Kind::of(ty).is_some() || crate::timestamp_tz::is_timestamp_tz(ty) {
+        DataType::Binary
+    } else {
+        ty.clone()
+    }
+}
+
+/// `column`, or bytes that order like its values where the engine can't order
+/// them itself.
+pub(crate) fn comparable(column: &ArrayRef) -> Result<ArrayRef, DataFusionError> {
+    if key_type(column.data_type()) == *column.data_type() {
+        return Ok(Arc::clone(column));
+    }
+    compare::keys(column).map_err(|e| DataFusionError::External(Box::new(e)))
+}
+
+/// The text of `value`, a `TIMESTAMP_TZ`, which the engine can't cast.
+pub(crate) fn text_of(value: Expr) -> Expr {
+    functions::scalar_call(functions::to_variant_call(value), "VARCHAR")
+}
+
+/// `001044` for an `ARRAY_UNION_AGG` of `args` if they aren't arrays.
+pub(crate) fn check_array_union(args: &[Expr], schema: &DFSchema) -> Result<(), DataFusionError> {
+    for arg in args {
+        let ty = arg.get_type(schema)?;
+        if !ty.is_null() && !matches!(Kind::of(&ty), Some(Kind::Array | Kind::Variant)) {
+            let name = "ARRAY_UNION_AGG";
+            return Err(crate::mixed_bytes::no_such_arguments(name, args, schema)?);
+        }
+    }
+    Ok(())
+}
+
+/// An `ARRAY` of the values of `column`.
+pub(crate) fn array_of(column: &ArrayRef) -> Result<ScalarValue, DataFusionError> {
+    let items = functions::values(column).map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let items = items.into_iter().map(|v| v.unwrap_or(Json::Undefined));
+    let text = Json::Array(items.collect()).stored();
+    ScalarValue::try_from_array(&Kind::Array.column(StringArray::from(vec![Some(text)])), 0)
 }
 
 /// `100071`: a value whose kind does not convert to `target`.

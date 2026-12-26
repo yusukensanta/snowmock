@@ -97,7 +97,7 @@ fn tuple(expr: &Expr) -> Option<&[Expr]> {
 }
 
 /// The type of `expr`, as Snowflake's errors name it.
-fn type_name(expr: &Expr, schema: &DFSchema) -> Result<String> {
+pub(crate) fn type_name(expr: &Expr, schema: &DFSchema) -> Result<String> {
     if let Some(values) = tuple(expr) {
         let types = values
             .iter()
@@ -128,7 +128,7 @@ fn type_name(expr: &Expr, schema: &DFSchema) -> Result<String> {
 
 /// `expr` as Snowflake's errors show it, as far as the engine still knows how
 /// it was written.
-fn written(expr: &Expr) -> String {
+pub(crate) fn written(expr: &Expr) -> String {
     if let Some(values) = tuple(expr) {
         let values: Vec<_> = values.iter().map(written).collect();
         return format!("ROW({})", values.join(", "));

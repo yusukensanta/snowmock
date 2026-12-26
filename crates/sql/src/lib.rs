@@ -18,6 +18,7 @@
 //!
 //! Anything else is reported as not supported, with a Snowflake-style error.
 
+mod aggregates;
 mod ambiguous;
 mod ctes;
 mod ddl;
@@ -629,6 +630,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     let stmt = statements.remove(0);
     ignored::check(&stmt)?;
     flatten::check(&stmt)?;
+    aggregates::check(&stmt)?;
     match stmt {
         // Engine-free SELECT statements (constants, context functions, binds) first;
         // anything else is a query for the engine.
