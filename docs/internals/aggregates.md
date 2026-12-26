@@ -9,11 +9,11 @@ Everything here was recorded on 2026-12-26. Documentation: [aggregate functions]
 - **`LISTAGG(x, d)`** joins the texts of the values that aren't NULL. No values give an empty string, not NULL, and a NULL delimiter counts as an empty one. The delimiter can be an expression of constants, not a column (`001015`). An `ARRAY`, an `OBJECT` or a `BINARY` is refused (`001044`), and a `VARIANT` read as text. The result is `VARCHAR(134217728)`; one that is longer fails with `100078`. With `DISTINCT`, the rows can only be ordered by what is listed or something made of it (`002024`).
 - **`COUNT_IF(c)`** is `SUM(IFF(c, 1, 0))`. So it is NULL over no rows, a `NUMBER(13,0)`, and a condition that isn't a boolean fails with an error about `IFF`.
 - **`BOOLAND_AGG`, `BOOLOR_AGG` and `BOOLXOR_AGG`** read their argument as `TO_BOOLEAN` does, leave NULLs out, and give NULL for no values. `BOOLXOR_AGG` is true if exactly one value is true, not if an odd number is.
-- **`MAX_BY(v, k)` and `MIN_BY`** give the `v` of the row with the best `k`. Rows with a NULL `k` don't count, but `v` can be NULL. Of equal keys the first row counts. With a third argument from 1 to 1000 (else `001046`) the result is an `ARRAY` of the values of the best rows, or NULL for no rows.
+- **`MAX_BY(v, k)` and `MIN_BY`** give the `v` of the row with the best `k`. Rows with a NULL `k` don't count, but `v` can be NULL. Of equal keys the first row counts. With a third argument from 1 to 1000 (else `001046`; anything but a literal is `001015`) the result is an `ARRAY` of the values of the best rows, or NULL for no rows.
 - **`MODE(x)`** gives the most frequent value that isn't NULL. Of values that are there as often, it gave the one that came first.
 - **`PERCENTILE_DISC(p) WITHIN GROUP (ORDER BY x)`** gives a value that is there: the first, in order, up to which there are at least the share `p` of the values. `x` is a number, or a string that is read as one. `p` is a number literal (`001015`) from 0 to 1 (`100050`).
 - **`ARRAY_UNION_AGG(a)`** gives an array with each value as often as the array has it that has it most often. NULLs are left out, JSON `null` too. No arrays give an empty one.
-- **In a correlated subquery**, an outer row without a match has NULL for all of them, for `LISTAGG` too.
+- **In a correlated subquery**, an outer row without a match has NULL for all of them, for `LISTAGG` too. Beside a `LATERAL` it has the value over no rows, an empty string for `LISTAGG`.
 - **In a window** they work over whole partitions only. An `ORDER BY` in the `OVER`, or a frame that ends at a row, fails with `002303`; `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` is allowed. `COUNT_IF`, a sum, can also be cumulative.
 - **`RATIO_TO_REPORT(x) OVER (…)`** is `x / SUM(x) OVER (…)`, with the type of that division. It is NULL where the sum is 0. An `ORDER BY` in the window changes nothing.
 - **`CONDITIONAL_TRUE_EVENT(c)`** counts the rows up to this one, in the window's order, where `c` is true. **`CONDITIONAL_CHANGE_EVENT(v)`** counts those where `v` differs from the row before; where either is NULL, nothing has changed. Both are `NUMBER(18,0)`, and need an `ORDER BY` (`002061`) without a frame (`002303`).
@@ -29,6 +29,7 @@ Everything here was recorded on 2026-12-26. Documentation: [aggregate functions]
 
 - **Which row is first.** For equal keys in `MAX_BY`, for equal counts in `MODE`, and for a `LISTAGG` without `WITHIN GROUP`, the result depends on the order of the rows. Snowflake promises none, and neither does snowmock: a table with several partitions is read by several threads.
 - **Places in messages.** `002303` names the place of the function, not that of the `OVER`. `001044` and the errors of `COUNT_IF` have no place. A column is named as the statement writes it (`N`), where Snowflake adds the table (`AG.N`).
+- **A `LISTAGG` in a window** repeats its text for each row. A partition whose texts have more than 2 GB together fails (`000013`).
 - **`PERCENTILE_DISC`** with more than one argument is `SNOWMOCK-0001` (Snowflake: `001044`), and over a boolean `001010` (Snowflake: an internal error).
 
 - **`RATIO_TO_REPORT` of a string** fails, as `SUM` of a string does in snowmock. Snowflake reads both as a `FLOAT`.

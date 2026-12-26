@@ -42,7 +42,7 @@ use std::sync::Arc;
 
 use arrow::array::timezone::Tz;
 use arrow::array::{Array, ArrayRef, AsArray, StringArray, StructArray};
-use arrow::datatypes::{DataType, Field, Fields};
+use arrow::datatypes::{DataType, Field, Fields, Float64Type};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::planner::ExprPlanner;
@@ -50,7 +50,7 @@ use datafusion::logical_expr::{Expr, ExprSchemable, ScalarUDF};
 use datafusion::prelude::{DataFrame, SessionContext};
 use snowmock_core::{SfError, SfResult, SfType};
 
-pub(crate) use array_union::NAME as ARRAY_UNION_AGG;
+pub(crate) use array_union::{NAME as ARRAY_UNION_AGG, function as array_union_agg};
 pub(crate) use rewrite::rewrite;
 
 /// Whether `name` is an engine function that gives the lists of a table function
@@ -88,7 +88,7 @@ pub(crate) fn register(ctx: &SessionContext) {
     for f in [
         construct::array_agg(),
         object_agg::function(),
-        array_union::function(),
+        array_union::function(false),
     ] {
         ctx.register_udaf(f);
     }
@@ -248,6 +248,12 @@ pub(crate) fn key_type(ty: &DataType) -> DataType {
 /// `column`, or bytes that order like its values where the engine can't order
 /// them itself.
 pub(crate) fn comparable(column: &ArrayRef) -> Result<ArrayRef, DataFusionError> {
+    // `-0` equals `0`.
+    if *column.data_type() == DataType::Float64 {
+        let values = column.as_primitive::<Float64Type>();
+        let values = values.unary::<_, Float64Type>(|v| if v == 0.0 { 0.0 } else { v });
+        return Ok(Arc::new(values));
+    }
     if key_type(column.data_type()) == *column.data_type() {
         return Ok(Arc::clone(column));
     }

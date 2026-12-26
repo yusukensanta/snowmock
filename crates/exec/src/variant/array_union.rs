@@ -24,12 +24,14 @@ pub(crate) const NAME: &str = "array_union_agg";
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct ArrayUnion {
+    nullable: bool,
     signature: Signature,
 }
 
-/// The aggregate to register in every engine session.
-pub(super) fn function() -> AggregateUDF {
+/// The aggregate, whose result is declared `nullable` or not.
+pub(crate) fn function(nullable: bool) -> AggregateUDF {
     AggregateUDF::from(ArrayUnion {
+        nullable,
         signature: Signature::any(1, Volatility::Immutable),
     })
 }
@@ -49,6 +51,20 @@ impl AggregateUDFImpl for ArrayUnion {
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
         Ok(Kind::Array.data_type())
+    }
+
+    fn is_nullable(&self) -> bool {
+        self.nullable
+    }
+
+    /// The value over no rows, which an outer row without a match has beside a
+    /// `LATERAL`.
+    fn default_value(&self, data_type: &DataType) -> Result<ScalarValue> {
+        if self.nullable {
+            ScalarValue::try_from(data_type)
+        } else {
+            United::default().evaluate()
+        }
     }
 
     fn accumulator(&self, _args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {

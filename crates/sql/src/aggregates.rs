@@ -220,9 +220,40 @@ fn check_call(f: &Function) -> SfResult<()> {
     Ok(())
 }
 
+/// `expr` with its columns by their own names, unquoted ones in upper case, and
+/// without parentheses, so that two ways to write one expression are equal.
+fn plain(expr: &Expr) -> Expr {
+    let mut expr = expr.clone();
+    let _ = visit_expressions_mut(&mut expr, |e| {
+        if let Expr::CompoundIdentifier(ids) = e
+            && let Some(name) = ids.pop()
+        {
+            *e = Expr::Identifier(name);
+        }
+        match e {
+            Expr::Identifier(id) => crate::query::canon_ident(id),
+            Expr::Function(f) => {
+                for part in &mut f.name.0 {
+                    if let ObjectNamePart::Identifier(id) = part {
+                        crate::query::canon_ident(id);
+                    }
+                }
+            }
+            Expr::Nested(inner) => {
+                let inner = std::mem::replace(inner.as_mut(), Expr::value(Value::Null));
+                *e = inner;
+            }
+            _ => {}
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    expr
+}
+
 /// Whether `key` has one value for each value of `value`: it reads nothing else.
 fn derived(key: &Expr, value: &Expr) -> bool {
-    let mut key = key.clone();
+    let value = &plain(value);
+    let mut key = plain(key);
     let _ = visit_expressions_mut(&mut key, |e| {
         if e == value {
             *e = Expr::value(Value::Null);

@@ -571,10 +571,13 @@ fn an_outer_row_without_a_match_has_null() {
         assert_eq!(answer(&svc, &token, &sql), want, "{sql}");
     }
     let out = svc
-        .execute(&token, "select listagg(s), mode(s) from ag")
+        .execute(
+            &token,
+            "select listagg(s), mode(s), array_union_agg([n]) from ag",
+        )
         .unwrap();
     let nullable: Vec<bool> = out.columns.iter().map(|c| c.nullable).collect();
-    assert_eq!(nullable, [false, true]);
+    assert_eq!(nullable, [false, true, false]);
 }
 
 #[test]
@@ -711,4 +714,67 @@ fn conditional_events_count_rows_in_order() {
             "100037 Boolean value 'a' is not recognized",
         ),
     ]);
+}
+
+/// Recorded 2026-12-26: other than a scalar subquery, a `LATERAL` has the values
+/// over no rows.
+#[test]
+fn a_lateral_without_a_match_has_the_values_over_no_rows() {
+    check(&[
+        (
+            "select a.g, l.x, l.y, l.z, l.x is null n from (select distinct g from ag) a, lateral (select listagg(s, ',') within group (order by n) x, count_if(b) y, array_union_agg([n]) z from ag b where b.g = a.g + 1) l order by 1",
+            "1||0|[]|F;2|x,|2|[5]|F;3||-|[]|F",
+        ),
+        (
+            "select a.g, l.x, l.y from (select distinct g from ag) a, lateral (select listagg(s, ',') within group (order by n) x, count(*) y from ag b where b.g = a.g) l order by 1",
+            "1|a,b,a|3;2||1;3|x,|2",
+        ),
+    ]);
+}
+
+#[test]
+fn ways_to_write_one_column_are_equal() {
+    for sql in [
+        "select listagg(distinct S, ',') within group (order by s) x from ag",
+        "select listagg(distinct ag.s, ',') within group (order by s) x from ag",
+        "select listagg(distinct s, ',') within group (order by ag.s) x from ag",
+        "select listagg(distinct (s), ',') within group (order by s) x from ag",
+    ] {
+        check(&[(sql, ",a,b,x")]);
+    }
+    check(&[
+        (
+            "select listagg(distinct upper(S), ',') within group (order by UPPER(s)) x from ag",
+            ",A,B,X",
+        ),
+        (
+            "select listagg(distinct upper(s), ',') within group (order by s) x from ag",
+            "002024 SQL compilation error:\n[S] is not a valid order by expression",
+        ),
+        (
+            "select mode(column1::float) = 0 x from values ('-0'), ('0'), ('0'), ('-0'), ('1'), ('1'), ('1')",
+            "T",
+        ),
+        (
+            "select min_by(column2, column1) x from values (0::float, 'first'), (0::float * -1, 'second')",
+            "first",
+        ),
+        (
+            "select max_by(s, n, 99999999999999999999) x from ag",
+            "001046 SQL compilation error:\nInvalid value [99999999999999999999] for function 'MAX_BY', parameter 3: N (last argument) cannot be larger than 1000",
+        ),
+        (
+            "select max_by(s, n, 'a') x from ag",
+            "001015 SQL compilation error:\nargument 3 to function MAX_BY needs to be constant, found ''a''",
+        ),
+        (
+            "select max_by(s, n, true) x from ag",
+            "001044 SQL compilation error: error line 0 at position 0\nInvalid argument types for function 'MAX_BY': (VARCHAR(1), NUMBER(38,0), BOOLEAN)",
+        ),
+    ]);
+    let (svc, token) = session();
+    for n in ["1 + 1", "1.4", "2::int", "1.4::int"] {
+        let got = answer(&svc, &token, &format!("select max_by(s, n, {n}) x from ag"));
+        assert!(got.starts_with("001015 "), "{n}: {got}");
+    }
 }

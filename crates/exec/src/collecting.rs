@@ -164,8 +164,9 @@ pub(crate) fn prepare(plan: LogicalPlan) -> Result<LogicalPlan> {
     .map(|t| t.data)
 }
 
-/// A correlated subquery with its `LISTAGG`s nullable. An outer row without a match
-/// has NULL there, which the engine would take to be impossible.
+/// A correlated scalar subquery with its `LISTAGG`s and `ARRAY_UNION_AGG`s nullable.
+/// An outer row without a match has NULL there, which the engine would take to be
+/// impossible. Beside a `LATERAL` it has the value over no rows.
 fn outer_row_alone(expr: Expr) -> Result<Transformed<Expr>> {
     let Expr::ScalarSubquery(subquery) = expr else {
         return Ok(Transformed::no(expr));
@@ -177,10 +178,12 @@ fn outer_row_alone(expr: Expr) -> Result<Transformed<Expr>> {
     let plan = plan.transform_up(|node| {
         let node = map_named(node, |expr| {
             expr.transform_up(|mut expr| {
-                if let Expr::AggregateFunction(f) = &mut expr
-                    && f.func.name() == LISTAGG
-                {
-                    f.func = Arc::new(function(Which::Listagg, true));
+                if let Expr::AggregateFunction(f) = &mut expr {
+                    f.func = Arc::new(match f.func.name() {
+                        LISTAGG => function(Which::Listagg, true),
+                        variant::ARRAY_UNION_AGG => variant::array_union_agg(true),
+                        _ => return Ok(Transformed::no(expr)),
+                    });
                     return Ok(Transformed::yes(expr));
                 }
                 Ok(Transformed::no(expr))
@@ -236,7 +239,11 @@ fn arguments(which: Which, args: &mut [Expr], schema: &DFSchema) -> Result<bool>
         }
         Which::MaxBy | Which::MinBy => {
             if let Some(limit) = args.get(2) {
-                constant(which, args, 2)?;
+                let ty = limit.get_type(schema)?;
+                if ty == DataType::Boolean {
+                    let name = which.shown();
+                    return Err(mixed_bytes::no_such_arguments(&name, args, schema)?);
+                }
                 let most = limit_of(which, limit)?;
                 args[2] = Expr::Literal(ScalarValue::Int64(Some(most)), None);
             }
@@ -291,30 +298,33 @@ fn constant(which: Which, args: &[Expr], place: usize) -> Result<()> {
     Err(compile("001015", "22023", &what))
 }
 
-/// The `n` of a `MAX_BY(v, k, n)`.
+/// The `n` of a `MAX_BY(v, k, n)`: a whole number, or a string of one.
 fn limit_of(which: Which, limit: &Expr) -> Result<i64> {
-    let (shown, value) = match limit {
-        Expr::Literal(value, _) if value.is_null() => ("null".to_string(), None),
-        Expr::Literal(value, _) => {
-            let number = value.cast_to(&DataType::Int64).ok();
-            let number = number.and_then(|n| match n {
-                ScalarValue::Int64(n) => n,
-                _ => None,
-            });
-            (value.to_string(), number)
+    let written = mixed_bytes::written(limit);
+    let digits = written.trim_matches('\'');
+    let is_null = matches!(limit, Expr::Literal(value, _) if value.is_null());
+    let whole = digits.strip_prefix('-').unwrap_or(digits);
+    let is_whole = matches!(limit, Expr::Literal(..) | Expr::Negative(_))
+        && !whole.is_empty()
+        && whole.bytes().all(|b| b.is_ascii_digit());
+    if !is_null && !is_whole {
+        let what = format!(
+            "argument 3 to function {} needs to be constant, found '{written}'",
+            which.shown()
+        );
+        return Err(compile("001015", "22023", &what));
+    }
+    let reason = if is_null {
+        "must be non-null"
+    } else if digits.starts_with('-') || whole.bytes().all(|b| b == b'0') {
+        "must be a positive number"
+    } else {
+        match whole.parse::<i64>() {
+            Ok(n) if n <= MOST => return Ok(n),
+            _ => "cannot be larger than 1000",
         }
-        Expr::Negative(inner) => {
-            let n = limit_of(which, inner)?;
-            (format!("-{n}"), Some(-n))
-        }
-        other => (other.schema_name().to_string(), None),
     };
-    let reason = match value {
-        Some(n) if (1..=MOST).contains(&n) => return Ok(n),
-        Some(n) if n > MOST => "cannot be larger than 1000",
-        Some(_) => "must be a positive number",
-        None => "must be non-null",
-    };
+    let shown = if is_null { "null" } else { digits };
     let what = format!(
         "Invalid value [{shown}] for function '{}', parameter 3: N (last argument) {reason}",
         which.shown()
@@ -442,6 +452,15 @@ impl AggregateUDFImpl for Collecting {
                 .with_name(self.name())
                 .with_nullable(true),
         }))
+    }
+
+    /// The value over no rows.
+    fn default_value(&self, data_type: &DataType) -> Result<ScalarValue> {
+        if self.nullable {
+            ScalarValue::try_from(data_type)
+        } else {
+            Ok(ScalarValue::Utf8(Some(String::new())))
+        }
     }
 
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
@@ -638,6 +657,8 @@ impl Group {
         let mut seen = BTreeSet::new();
         let mut out = String::new();
         let mut first = true;
+        let mut length = 0;
+        let step = between.chars().count();
         for row in rows {
             let text = row.value.try_as_str().flatten().unwrap_or_default();
             if self.distinct && !seen.insert(text) {
@@ -645,10 +666,11 @@ impl Group {
             }
             if !std::mem::take(&mut first) {
                 out.push_str(between);
+                length += step;
             }
             out.push_str(text);
-            // A character has a byte at least.
-            if out.len() > LONGEST && out.chars().count() > LONGEST {
+            length += text.chars().count();
+            if length > LONGEST {
                 return Err(sf(
                     "100078",
                     "22000",
