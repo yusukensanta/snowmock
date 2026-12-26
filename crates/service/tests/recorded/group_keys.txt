@@ -189,6 +189,7 @@ ERR 1104 42601 SQL compilation error: error line 1 at position 19
 
 > SELECT a.id, b.id bid, COUNT(*) c FROM ~g1 a JOIN ~g3 b USING (id) GROUP BY ROLLUP(a.id, b.id) ORDER BY 1, 2, 3
 [{"BID":1,"C":2,"ID":1},{"BID":1,"C":2,"ID":1},{"BID":2,"C":2,"ID":2},{"BID":2,"C":2,"ID":2},{"BID":null,"C":4,"ID":null}]
+snowmock: ERR SNOWMOCK-0001
 
 > SELECT a.id, b.id bid, COUNT(*) c FROM ~g1 a JOIN ~g3 b USING (id) GROUP BY GROUPING SETS ((a.id), (b.id)) ORDER BY 1, 2, 3
 [{"BID":1,"C":2,"ID":1},{"BID":1,"C":2,"ID":1},{"BID":2,"C":2,"ID":2},{"BID":2,"C":2,"ID":2}]
