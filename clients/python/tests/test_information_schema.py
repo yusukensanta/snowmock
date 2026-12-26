@@ -130,7 +130,7 @@ def test_views_join_each_other_and_take_binds(cur):
         " where t.table_schema = %s group by t.table_name order by 2 desc, 1",
         ("SHOP",),
     ).fetchall()
-    assert rows == [("ORDERS", 4), ("Mixed Case", 1), ("STAGING", 1), ("BIG_ORDERS", 0)]
+    assert rows == [("ORDERS", 4), ("BIG_ORDERS", 1), ("Mixed Case", 1), ("STAGING", 1)]
 
 
 def test_schemata_and_views(cur):

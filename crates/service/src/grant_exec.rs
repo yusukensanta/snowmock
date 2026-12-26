@@ -5,7 +5,7 @@
 //! that the object and the grantee exist and that the privilege is one of the
 //! object's type, and builds the rows of `SHOW GRANTS`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use snowmock_catalog::grant::{
     self, DATABASE, ROLE, SCHEMA, SHOW_FUTURE_GRANTS, SHOW_GRANTS_OF_ROLE, SHOW_GRANTS_ON,
@@ -272,6 +272,120 @@ impl Resolved {
 }
 
 impl CatalogExec<'_> {
+    /// A `CREATE ... COPY GRANTS`: the new object has the grants of the one it
+    /// replaces and of its `LIKE` source, made now. `OWNERSHIP` goes to the
+    /// role that creates it, and with something to copy from, the future grants
+    /// don't apply (`docs/internals/grants.md`).
+    pub(crate) fn create_copying_grants(&mut self, create: Compiled) -> SfResult<Output> {
+        let (key, source, mode) = match &create {
+            Compiled::CreateTable { name, mode, .. }
+            | Compiled::CreateTableAs { name, mode, .. } => (self.table_key(name)?, None, *mode),
+            Compiled::CreateTableLike {
+                name, mode, source, ..
+            } => {
+                // A source that can't be found is the statement's error.
+                let source = self.table_key(source).ok();
+                (self.table_key(name)?, source, *mode)
+            }
+            Compiled::CreateObject {
+                ty,
+                name,
+                signature,
+                mode,
+                ..
+            } => {
+                let key = self.object_key(ty, name, signature.clone(), "CREATE")?;
+                (key, None, *mode)
+            }
+            _ => return Err(SfError::internal("not a CREATE with COPY GRANTS")),
+        };
+        self.one_object_of_that_name(&create, &key)?;
+        let replaced = self.grants_to_copy(&key)?;
+        let copied = match &source {
+            Some(source) => self.grants_to_copy(source)?,
+            None => None,
+        };
+        let existed = replaced.is_some();
+        let output = self.run(create)?;
+        let left_alone = existed && mode == snowmock_catalog::CreateMode::IfNotExists;
+        if left_alone || replaced.is_none() && copied.is_none() {
+            return Ok(output);
+        }
+        let mut grants = Vec::new();
+        for (owner, held) in replaced.into_iter().chain(copied) {
+            let regranted = held.into_iter().map(|grant| Grant {
+                on: Securable::Object(key.clone()),
+                created_on: self.now,
+                // What the old owner granted, the new one has.
+                granted_by: if grant.granted_by == owner {
+                    self.context.role.clone()
+                } else {
+                    grant.granted_by.clone()
+                },
+                ..grant
+            });
+            grant::add_all(&mut grants, regranted.collect());
+        }
+        self.store.set_grants_on(&key, grants)?;
+        Ok(output)
+    }
+
+    /// Grants are looked up and written by name. Where a temporary and a
+    /// permanent object would share it, that could be the wrong one's grants,
+    /// so the statement is refused.
+    fn one_object_of_that_name(&self, create: &Compiled, key: &ObjectKey) -> SfResult<()> {
+        let is_temporary = |properties: &BTreeMap<String, String>| {
+            properties
+                .get("MODIFIERS")
+                .is_some_and(|words| words.split(' ').any(|w| w == "TEMPORARY" || w == "TEMP"))
+        };
+        let shared = match create {
+            Compiled::CreateTable { kind, .. }
+            | Compiled::CreateTableAs { kind, .. }
+            | Compiled::CreateTableLike { kind, .. } => {
+                let database = key.database.as_deref().unwrap_or_default();
+                let schema = key.schema.as_deref().unwrap_or_default();
+                let found = self.store.table(database, schema, &key.name)?.is_some();
+                let temporary = found
+                    && self
+                        .temporary
+                        .session((database, schema, &key.name))?
+                        .is_some();
+                if *kind == snowmock_catalog::TableKind::Temporary {
+                    found && !temporary
+                } else {
+                    temporary
+                }
+            }
+            Compiled::CreateObject { properties, .. } => self
+                .store
+                .object(key)?
+                .is_some_and(|old| is_temporary(&old.properties) != is_temporary(properties)),
+            _ => false,
+        };
+        if shared {
+            return Err(SfError::not_supported(
+                "COPY GRANTS with a temporary and a permanent object of one name",
+            ));
+        }
+        Ok(())
+    }
+
+    fn table_key(&mut self, name: &ObjName) -> SfResult<ObjectKey> {
+        let (database, schema, name) = self.resolve_table(name, "CREATE TABLE")?;
+        Ok(grant::table_key(&database, &schema, &name))
+    }
+
+    /// The owner of the object `key` and the grants on it, if it exists.
+    fn grants_to_copy(&self, key: &ObjectKey) -> SfResult<Option<(String, Vec<Grant>)>> {
+        let Some((owner, _)) = self.owner(key)? else {
+            return Ok(None);
+        };
+        let mut grants = self.store.grants()?;
+        grants.retain(|g| matches!(&g.on, Securable::Object(on) if on == key));
+        Ok(Some((owner, grants)))
+    }
+
     pub(crate) fn role_exists(&self, name: &str) -> SfResult<bool> {
         Ok(roles::SYSTEM_ROLES.contains(&name)
             || self
@@ -2605,9 +2719,6 @@ mod tests {
             f.rows("show grants to role r", &["name"]),
             ["DB", "DB.PUBLIC"]
         );
-        // Keeping the grants of a replaced table is refused, not ignored.
-        let err = f.fails("create or replace table t9 (id number) copy grants");
-        assert_eq!(err.code, "SNOWMOCK-0001");
         f.run("alter role r rename to r_new");
         assert_eq!(
             f.rows("show grants to role r_new", &["name", "grantee_name"]),
@@ -2663,5 +2774,106 @@ mod tests {
             .unwrap();
         assert_eq!(described.columns.len(), 8);
         assert_eq!(described.rows, Vec::<Vec<Value>>::new());
+    }
+
+    /// Recorded 2026-12-26 (#431).
+    #[test]
+    fn copy_grants_keeps_the_grants() {
+        let f = Fixture::new();
+        for sql in [
+            "create function f() returns int as '1'",
+            "grant select on table t to role r with grant option",
+            "grant select on view v to role r",
+            "grant insert on future tables in schema db.public to role r2",
+        ] {
+            f.run(sql);
+        }
+        let held = |object: &str| {
+            f.rows(
+                &format!("show grants on {object}"),
+                &["privilege", "grantee_name", "grant_option"],
+            )
+        };
+        let table = held("table t");
+        for sql in [
+            "create or replace table t (id number) copy grants",
+            "create or replace transient table t copy grants as (select 1 as id)",
+            "create or replace table t like t copy grants",
+        ] {
+            f.run(sql);
+            assert_eq!(held("table t"), table, "{sql}");
+        }
+        for sql in [
+            "create or replace view v copy grants as select 2 as a",
+            "create or replace view v (a) copy grants as select 3",
+        ] {
+            f.run(sql);
+            assert!(
+                held("view v").contains(&"SELECT|R|true".to_string())
+                    || held("view v").contains(&"SELECT|R|false".to_string()),
+                "{sql}"
+            );
+        }
+        // A new table takes the source's grants and not the future ones.
+        f.run("create table u like t copy grants");
+        assert_eq!(held("table u"), table);
+        // Over a table with grants of its own, both, here also the one that the
+        // future grant gave it.
+        f.run("create table s (id number)");
+        f.run("grant delete on table s to role r");
+        f.run("create or replace table s like t copy grants");
+        assert_eq!(held("table s").len(), table.len() + 2);
+        // With nothing to copy from, the future grants apply.
+        f.run("create or replace table fresh (id number) copy grants");
+        assert!(
+            held("table fresh")
+                .iter()
+                .any(|g| g.starts_with("INSERT|R2"))
+        );
+        // Without the clause the grants go.
+        f.run("create or replace view v as select 1 as a");
+        assert_eq!(held("view v").len(), 1);
+        for (sql, advice) in [
+            ("create table w (id number) copy grants", ""),
+            ("create table if not exists t copy grants as select 1 a", ""),
+            ("create view w copy grants as select 1 a", ""),
+            ("create view if not exists w copy grants as select 1 a", ""),
+            (
+                "create function g() copy grants returns int as '1'",
+                " Please use OR REPLACE",
+            ),
+        ] {
+            let err = f.fails(sql);
+            assert_eq!(
+                (err.code.as_str(), err.sqlstate.as_str()),
+                ("002008", "55000"),
+                "{sql}"
+            );
+            assert!(
+                err.message.ends_with(&format!("source object.{advice}")),
+                "{sql}: {}",
+                err.message
+            );
+        }
+        f.run("create or replace function f() copy grants returns int as '2'");
+        f.run("create temporary table tmp (id number)");
+        f.run("grant select on table tmp to role r");
+        f.run("create or replace temporary table tmp (id number) copy grants");
+        assert!(held("table tmp").iter().any(|g| g.starts_with("SELECT|R")));
+        // By name, the grants of a temporary table and of a permanent one that
+        // it hides can't be told apart, so this is refused.
+        f.run("create temporary table u (id number)");
+        for sql in [
+            "create or replace table u (id number) copy grants",
+            "create temporary table if not exists s like t copy grants",
+            "create or replace temporary table s (id number) copy grants",
+        ] {
+            assert_eq!(f.fails(sql).code, "SNOWMOCK-0001", "{sql}");
+        }
+        // The words of an alert's action are not the alert's clause.
+        f.run(
+            "create alert al warehouse = w schedule = '1 minute' if (exists (select 1)) then \
+             create table z like t copy grants",
+        );
     }
 }

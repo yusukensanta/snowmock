@@ -655,6 +655,7 @@ mod tests {
             columns: vec![id, ColumnDef::new("V", SfType::INTEGER)],
             constraints: Vec::new(),
             changed: None,
+            settings: crate::TableSettings::default(),
         };
         store.create_table(table, CreateMode::Fail).unwrap();
         let (t, at) = (("DB", "S", "T"), Timestamp::from_micros(0));

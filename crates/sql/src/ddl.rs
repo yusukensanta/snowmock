@@ -1,5 +1,7 @@
 //! CREATE, DROP and ALTER for databases, schemas and tables.
 
+use std::collections::BTreeSet;
+
 use snowmock_catalog::{ColumnDef, CreateMode, Identity, TableKind, sequence};
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use sqlparser::ast::{
@@ -7,7 +9,7 @@ use sqlparser::ast::{
     CreateTableOptions, Expr, ForeignKeyConstraint, Ident, IdentityPropertyFormatKind,
     IdentityPropertyKind, IdentityPropertyOrder, IndexColumn, ObjectName, ObjectType, Query,
     RenameTableNameKind, SchemaName, SelectItem, SetExpr, SqlOption, Statement, TableConstraint,
-    UnaryOperator,
+    UnaryOperator, WrappedCollection,
 };
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
@@ -18,7 +20,74 @@ use crate::names::{ObjName, canon, obj_name};
 use crate::print::sql_text;
 use crate::select::literal;
 use crate::types::sf_type;
-use crate::{Compiled, DropKind, NewConstraint, NewKey, SqlQuery, TableChange, not_supported};
+use crate::{
+    Compiled, DropKind, NewConstraint, NewKey, SqlQuery, TableChange, TableOptions, not_supported,
+};
+
+/// `COPY GRANTS` where there is no object to take grants from (recorded
+/// 2026-12-26). Snowflake's message for a routine says more (`advice`).
+pub(crate) fn no_grants_source(advice: &str) -> SfError {
+    SfError::new(
+        "002008",
+        "55000",
+        format!(
+            "SQL compilation error:\nInvalid operation COPY GRANTS without specifying source object.{advice}"
+        ),
+    )
+}
+
+/// A `CREATE TABLE` without the `LINEAR` of its `CLUSTER BY`.
+pub(crate) fn without_cluster_linear(sql: &str) -> Option<String> {
+    let first = after_comments(sql).get(..6)?;
+    first
+        .eq_ignore_ascii_case("create")
+        .then(|| crate::cluster::without_linear(sql))?
+}
+
+/// Gives the clustering key of `compiled` its `LINEAR` back, from the text as
+/// it was written.
+pub(crate) fn keep_cluster_linear(compiled: &mut Compiled, sql: &str) {
+    match compiled {
+        Compiled::CopyGrants(inner) => keep_cluster_linear(inner, sql),
+        Compiled::WithOptions(_, options) => {
+            if let Some(key) = &mut options.cluster_by
+                && let Some(text) = crate::cluster::written(sql)
+            {
+                key.text = text;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A `CREATE TABLE`, wrapped when it gives settings that are kept.
+fn with_options(ct: &CreateTable, sql: &str, compiled: Compiled) -> Compiled {
+    let cluster_by = ct.cluster_by.as_ref().and_then(|by| {
+        let (WrappedCollection::Parentheses(exprs) | WrappedCollection::NoWrapping(exprs)) = by;
+        crate::cluster::key(sql, exprs)
+    });
+    let options = TableOptions {
+        cluster_by,
+        retention_days: ct.data_retention_time_in_days,
+    };
+    if options == TableOptions::default() {
+        compiled
+    } else {
+        Compiled::WithOptions(Box::new(compiled), options)
+    }
+}
+
+/// A `CREATE TABLE`, wrapped when it has `COPY GRANTS`: it needs `OR REPLACE`
+/// or `LIKE`, which name what the grants come from.
+fn copying_grants(ct: &CreateTable, compiled: Compiled) -> SfResult<Compiled> {
+    if !ct.copy_grants {
+        return Ok(compiled);
+    }
+    if !ct.or_replace && ct.like.is_none() {
+        return Err(no_grants_source(""));
+    }
+    Ok(Compiled::CopyGrants(Box::new(compiled)))
+}
 
 /// What a `CREATE` does with an object that exists.
 ///
@@ -167,9 +236,7 @@ fn table_kind(ct: &CreateTable) -> TableKind {
 /// The clauses of a `CREATE TABLE ... AS` or `... LIKE` that would change the
 /// table and that snowmock doesn't model.
 fn reject_table_clauses(ct: &CreateTable, form: &str) -> SfResult<()> {
-    let clause = if ct.cluster_by.is_some() {
-        "CLUSTER BY"
-    } else if ct.with_row_access_policy.is_some() {
+    let clause = if ct.with_row_access_policy.is_some() {
         "ROW ACCESS POLICY"
     } else if ct.with_aggregation_policy.is_some() {
         "AGGREGATION POLICY"
@@ -183,17 +250,12 @@ fn reject_table_clauses(ct: &CreateTable, form: &str) -> SfResult<()> {
         "DEFAULT_DDL_COLLATION"
     } else if ct.change_tracking.is_some() {
         "CHANGE_TRACKING"
-    } else if ct.data_retention_time_in_days.is_some() {
-        "DATA_RETENTION_TIME_IN_DAYS"
     } else if ct.max_data_extension_time_in_days.is_some() {
         "MAX_DATA_EXTENSION_TIME_IN_DAYS"
     } else if ct.enable_schema_evolution.is_some() {
         "ENABLE_SCHEMA_EVOLUTION"
     } else if ct.volatile {
         "VOLATILE"
-    } else if ct.copy_grants {
-        // The grants on a replaced table are dropped with it.
-        "COPY GRANTS"
     } else if has_other_options(ct) {
         "table options other than COMMENT"
     } else {
@@ -649,10 +711,6 @@ fn create_table(
             source: obj_name(&like.name, 3)?,
         });
     }
-    // The grants on a replaced table are dropped with it (docs/internals/grants.md).
-    if ct.copy_grants {
-        return Err(SfError::not_supported("CREATE TABLE ... COPY GRANTS"));
-    }
     let (columns, constraints) = columns_and_keys(ct, keys)?;
     Ok(Compiled::CreateTable {
         name: obj_name(&ct.name, 3)?,
@@ -680,19 +738,6 @@ fn single(names: &[ObjectName], max_parts: usize) -> SfResult<ObjName> {
     }
 }
 
-/// `RENAME TO` stands alone in a statement (recorded on Snowflake).
-fn check_rename_alone(changes: &[TableChange]) -> SfResult<()> {
-    let renames = |c: &TableChange| matches!(c, TableChange::RenameTo(_));
-    if changes.len() > 1 && changes.iter().any(renames) {
-        return Err(SfError::new(
-            "001003",
-            "42000",
-            "SQL compilation error:\nsyntax error unexpected 'RENAME'.",
-        ));
-    }
-    Ok(())
-}
-
 /// The column of `ALTER TABLE ... ADD COLUMN`, checked.
 fn added_column(def: &sqlparser::ast::ColumnDef) -> SfResult<ColumnDef> {
     let column = column(def)?;
@@ -708,11 +753,31 @@ fn added_column(def: &sqlparser::ast::ColumnDef) -> SfResult<ColumnDef> {
     Ok(column)
 }
 
-/// `ALTER TABLE` with one change or more.
+/// `ALTER TABLE` with one action, which can name several columns.
 fn alter_table(alter: &AlterTable, written: &Written) -> SfResult<Compiled> {
     let mut changes = Vec::new();
+    let mut dropped = BTreeSet::new();
     for op in &alter.operations {
         changes.push(match op {
+            AlterTableOperation::DropColumn {
+                column_names,
+                if_exists,
+                ..
+            } => {
+                for (i, name) in column_names.iter().enumerate() {
+                    // A column that is named twice is dropped once, and each
+                    // name has its own `IF EXISTS` (recorded).
+                    let column = canon(name);
+                    if dropped.insert(column.clone()) {
+                        let own = written.optional.contains(&name.span.start);
+                        changes.push(TableChange::DropColumns {
+                            names: vec![column],
+                            if_exists: own || i == 0 && *if_exists,
+                        });
+                    }
+                }
+                continue;
+            }
             AlterTableOperation::AddColumn {
                 column_def,
                 if_not_exists,
@@ -736,24 +801,32 @@ fn alter_table(alter: &AlterTable, written: &Written) -> SfResult<Compiled> {
                 ..
             } => TableChange::DropConstraint(Some(canon(name))),
             AlterTableOperation::DropPrimaryKey { .. } => TableChange::DropConstraint(None),
-            AlterTableOperation::DropColumn {
-                column_names,
-                if_exists,
-                ..
-            } => TableChange::DropColumns {
-                names: column_names.iter().map(canon).collect(),
-                if_exists: *if_exists,
-            },
             AlterTableOperation::RenameTable { table_name } => {
                 let (RenameTableNameKind::To(n) | RenameTableNameKind::As(n)) = table_name;
                 TableChange::RenameTo(obj_name(n, 3)?)
             }
+            AlterTableOperation::DropClusteringKey => TableChange::DropClusteringKey,
+            AlterTableOperation::SuspendRecluster => TableChange::Recluster { suspend: true },
+            AlterTableOperation::ResumeRecluster => TableChange::Recluster { suspend: false },
             other => {
                 return Err(SfError::not_supported(format!("ALTER TABLE ... {other}")));
             }
         });
     }
-    check_rename_alone(&changes)?;
+    // Only lists of columns come in several changes (`alter_actions.rs`).
+    let listed = |c: &TableChange| {
+        matches!(
+            c,
+            TableChange::AddColumn { .. } | TableChange::DropColumns { .. }
+        )
+    };
+    if changes.len() > 1 && !changes.iter().all(listed) {
+        return Err(SfError::new(
+            "001003",
+            "42000",
+            "SQL compilation error:\nsyntax error unexpected ','.",
+        ));
+    }
     Ok(Compiled::AlterTable {
         name: obj_name(&alter.name, 3)?,
         if_exists: alter.if_exists,
@@ -803,7 +876,9 @@ pub(crate) fn compile(
                 mode,
             })
         }),
-        Statement::CreateTable(ct) => create_table(ct, sql, ctas_names, keys),
+        Statement::CreateTable(ct) => create_table(ct, sql, ctas_names, keys)
+            .map(|compiled| with_options(ct, sql, compiled))
+            .and_then(|compiled| copying_grants(ct, compiled)),
         Statement::Drop {
             object_type,
             if_exists,

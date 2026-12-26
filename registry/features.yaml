@@ -266,7 +266,7 @@
 - { id: 'fn.array_sort', kind: function, name: 'ARRAY_SORT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/array_sort', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.array_sum', kind: function, name: 'ARRAY_SUM', docs: 'https://docs.snowflake.com/en/sql-reference/functions/array_sum', level: L0, crate: null }
 - { id: 'fn.array_to_string', kind: function, name: 'ARRAY_TO_STRING', docs: 'https://docs.snowflake.com/en/sql-reference/functions/array_to_string', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
-- { id: 'fn.array_union_agg', kind: function, name: 'ARRAY_UNION_AGG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/array_union_agg', level: L0, crate: null }
+- { id: 'fn.array_union_agg', kind: function, name: 'ARRAY_UNION_AGG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/array_union_agg', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
 - { id: 'fn.array_unique_agg', kind: function, name: 'ARRAY_UNIQUE_AGG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/array_unique_agg', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.arrays_overlap', kind: function, name: 'ARRAYS_OVERLAP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/arrays_overlap', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.arrays_to_object', kind: function, name: 'ARRAYS_TO_OBJECT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/arrays_to_object', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
@@ -326,12 +326,12 @@
 - { id: 'fn.bitxor', kind: function, name: 'BITXOR', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitxor', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.bitxor_agg', kind: function, name: 'BITXOR_AGG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitxor_agg', level: L0, crate: null }
 - { id: 'fn.booland', kind: function, name: 'BOOLAND', docs: 'https://docs.snowflake.com/en/sql-reference/functions/booland', level: L0, crate: null }
-- { id: 'fn.booland_agg', kind: function, name: 'BOOLAND_AGG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/booland_agg', level: L0, crate: null }
+- { id: 'fn.booland_agg', kind: function, name: 'BOOLAND_AGG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/booland_agg', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
 - { id: 'fn.boolnot', kind: function, name: 'BOOLNOT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/boolnot', level: L0, crate: null }
 - { id: 'fn.boolor', kind: function, name: 'BOOLOR', docs: 'https://docs.snowflake.com/en/sql-reference/functions/boolor', level: L0, crate: null }
-- { id: 'fn.boolor_agg', kind: function, name: 'BOOLOR_AGG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/boolor_agg', level: L0, crate: null }
+- { id: 'fn.boolor_agg', kind: function, name: 'BOOLOR_AGG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/boolor_agg', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
 - { id: 'fn.boolxor', kind: function, name: 'BOOLXOR', docs: 'https://docs.snowflake.com/en/sql-reference/functions/boolxor', level: L0, crate: null }
-- { id: 'fn.boolxor_agg', kind: function, name: 'BOOLXOR_AGG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/boolxor_agg', level: L0, crate: null }
+- { id: 'fn.boolxor_agg', kind: function, name: 'BOOLXOR_AGG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/boolxor_agg', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
 - { id: 'fn.build_scoped_file_url', kind: function, name: 'BUILD_SCOPED_FILE_URL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/build_scoped_file_url', level: L0, crate: null }
 - { id: 'fn.build_stage_file_url', kind: function, name: 'BUILD_STAGE_FILE_URL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/build_stage_file_url', level: L0, crate: null }
 - { id: 'fn.case', kind: function, name: 'CASE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/case', level: L2, crate: snowmock-exec, internals_note: docs/internals/conditional-expressions.md }
@@ -353,8 +353,8 @@
 - { id: 'fn.compress', kind: function, name: 'COMPRESS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/compress', level: L0, crate: null }
 - { id: 'fn.concat', kind: function, name: 'CONCAT , `||`', docs: 'https://docs.snowflake.com/en/sql-reference/functions/concat', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.concat_ws', kind: function, name: 'CONCAT_WS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/concat_ws', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
-- { id: 'fn.conditional_change_event', kind: function, name: 'CONDITIONAL_CHANGE_EVENT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/conditional_change_event', level: L0, crate: null }
-- { id: 'fn.conditional_true_event', kind: function, name: 'CONDITIONAL_TRUE_EVENT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/conditional_true_event', level: L0, crate: null }
+- { id: 'fn.conditional_change_event', kind: function, name: 'CONDITIONAL_CHANGE_EVENT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/conditional_change_event', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
+- { id: 'fn.conditional_true_event', kind: function, name: 'CONDITIONAL_TRUE_EVENT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/conditional_true_event', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
 - { id: 'fn.contains', kind: function, name: 'CONTAINS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/contains', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.convert_timezone', kind: function, name: 'CONVERT_TIMEZONE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/convert_timezone', level: L2, crate: snowmock-exec, internals_note: docs/internals/time-zones.md }
 - { id: 'fn.copy_history', kind: function, name: 'COPY_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/copy_history', level: L0, crate: null }
@@ -366,7 +366,7 @@
 - { id: 'fn.cosh', kind: function, name: 'COSH', docs: 'https://docs.snowflake.com/en/sql-reference/functions/cosh', level: L0, measured: same, crate: null }
 - { id: 'fn.cot', kind: function, name: 'COT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/cot', level: L0, measured: same, crate: null }
 - { id: 'fn.count', kind: function, name: 'COUNT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/count', level: L0, measured: same, crate: null }
-- { id: 'fn.count_if', kind: function, name: 'COUNT_IF', docs: 'https://docs.snowflake.com/en/sql-reference/functions/count_if', level: L0, crate: null }
+- { id: 'fn.count_if', kind: function, name: 'COUNT_IF', docs: 'https://docs.snowflake.com/en/sql-reference/functions/count_if', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
 - { id: 'fn.count_tokens_snowflake_cortex', kind: function, name: 'COUNT_TOKENS (SNOWFLAKE.CORTEX)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/count_tokens-snowflake-cortex', level: L0, crate: null }
 - { id: 'fn.covar_pop', kind: function, name: 'COVAR_POP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/covar_pop', level: L0, measured: same, crate: null }
 - { id: 'fn.covar_samp', kind: function, name: 'COVAR_SAMP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/covar_samp', level: L0, measured: same, crate: null }
@@ -938,7 +938,7 @@
 - { id: 'fn.like', kind: function, name: '[ NOT ] LIKE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/like', level: L0, measured: partial, crate: null }
 - { id: 'fn.like_all', kind: function, name: 'LIKE ALL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/like_all', level: L0, crate: null }
 - { id: 'fn.like_any', kind: function, name: 'LIKE ANY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/like_any', level: L0, crate: null }
-- { id: 'fn.listagg', kind: function, name: 'LISTAGG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/listagg', level: L0, crate: null }
+- { id: 'fn.listagg', kind: function, name: 'LISTAGG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/listagg', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
 - { id: 'fn.listing_refresh_history', kind: function, name: 'LISTING_REFRESH_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/listing_refresh_history', level: L0, crate: null }
 - { id: 'fn.ln', kind: function, name: 'LN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/ln', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.localtime', kind: function, name: 'LOCALTIME', docs: 'https://docs.snowflake.com/en/sql-reference/functions/localtime', level: L2, crate: snowmock-exec, internals_note: docs/internals/parameters.md }
@@ -959,7 +959,7 @@
 - { id: 'fn.map_size', kind: function, name: 'MAP_SIZE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/map_size', level: L0, crate: null }
 - { id: 'fn.materialized_view_refresh_history', kind: function, name: 'MATERIALIZED_VIEW_REFRESH_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/materialized_view_refresh_history', level: L0, crate: null }
 - { id: 'fn.max', kind: function, name: 'MAX', docs: 'https://docs.snowflake.com/en/sql-reference/functions/max', level: L0, measured: same, crate: null }
-- { id: 'fn.max_by', kind: function, name: 'MAX_BY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/max_by', level: L0, crate: null }
+- { id: 'fn.max_by', kind: function, name: 'MAX_BY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/max_by', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
 - { id: 'fn.md5', kind: function, name: 'MD5 , MD5_HEX', docs: 'https://docs.snowflake.com/en/sql-reference/functions/md5', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.md5_binary', kind: function, name: 'MD5_BINARY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/md5_binary', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.md5_number', kind: function, name: 'MD5_NUMBER — Obsoleted', docs: 'https://docs.snowflake.com/en/sql-reference/functions/md5_number', level: L0, crate: null }
@@ -967,11 +967,11 @@
 - { id: 'fn.md5_number_upper64', kind: function, name: 'MD5_NUMBER_UPPER64', docs: 'https://docs.snowflake.com/en/sql-reference/functions/md5_number_upper64', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.median', kind: function, name: 'MEDIAN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/median', level: L0, measured: differs, crate: null }
 - { id: 'fn.min', kind: function, name: 'MIN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/min', level: L0, measured: same, crate: null }
-- { id: 'fn.min_by', kind: function, name: 'MIN_BY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/min_by', level: L0, crate: null }
+- { id: 'fn.min_by', kind: function, name: 'MIN_BY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/min_by', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
 - { id: 'fn.minhash', kind: function, name: 'MINHASH', docs: 'https://docs.snowflake.com/en/sql-reference/functions/minhash', level: L0, crate: null }
 - { id: 'fn.minhash_combine', kind: function, name: 'MINHASH_COMBINE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/minhash_combine', level: L0, crate: null }
 - { id: 'fn.mod', kind: function, name: 'MOD', docs: 'https://docs.snowflake.com/en/sql-reference/functions/mod', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
-- { id: 'fn.mode', kind: function, name: 'MODE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/mode', level: L0, crate: null }
+- { id: 'fn.mode', kind: function, name: 'MODE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/mode', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
 - { id: 'fn.model_monitor_drift_metric', kind: function, name: 'MODEL_MONITOR_DRIFT_METRIC', docs: 'https://docs.snowflake.com/en/sql-reference/functions/model-monitor-drift-metric', level: L0, crate: null }
 - { id: 'fn.model_monitor_performance_metric', kind: function, name: 'MODEL_MONITOR_PERFORMANCE_METRIC', docs: 'https://docs.snowflake.com/en/sql-reference/functions/model-monitor-performance-metric', level: L0, crate: null }
 - { id: 'fn.model_monitor_stat_metric', kind: function, name: 'MODEL_MONITOR_STAT_METRIC', docs: 'https://docs.snowflake.com/en/sql-reference/functions/model-monitor-stat-metric', level: L0, crate: null }
@@ -1005,7 +1005,7 @@
 - { id: 'fn.parse_xml', kind: function, name: 'PARSE_XML', docs: 'https://docs.snowflake.com/en/sql-reference/functions/parse_xml', level: L0, crate: null }
 - { id: 'fn.percent_rank', kind: function, name: 'PERCENT_RANK', docs: 'https://docs.snowflake.com/en/sql-reference/functions/percent_rank', level: L0, measured: same, crate: null }
 - { id: 'fn.percentile_cont', kind: function, name: 'PERCENTILE_CONT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/percentile_cont', level: L0, measured: differs, crate: null }
-- { id: 'fn.percentile_disc', kind: function, name: 'PERCENTILE_DISC', docs: 'https://docs.snowflake.com/en/sql-reference/functions/percentile_disc', level: L0, crate: null }
+- { id: 'fn.percentile_disc', kind: function, name: 'PERCENTILE_DISC', docs: 'https://docs.snowflake.com/en/sql-reference/functions/percentile_disc', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
 - { id: 'fn.period_begin', kind: function, name: 'PERIOD_BEGIN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/period_begin', level: L0, crate: null }
 - { id: 'fn.period_construct', kind: function, name: 'PERIOD_CONSTRUCT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/period_construct', level: L0, crate: null }
 - { id: 'fn.period_contains', kind: function, name: 'PERIOD_CONTAINS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/period_contains', level: L0, crate: null }
@@ -1034,7 +1034,7 @@
 - { id: 'fn.random', kind: function, name: 'RANDOM', docs: 'https://docs.snowflake.com/en/sql-reference/functions/random', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.randstr', kind: function, name: 'RANDSTR', docs: 'https://docs.snowflake.com/en/sql-reference/functions/randstr', level: L0, crate: null }
 - { id: 'fn.rank', kind: function, name: 'RANK', docs: 'https://docs.snowflake.com/en/sql-reference/functions/rank', level: L0, measured: same, crate: null }
-- { id: 'fn.ratio_to_report', kind: function, name: 'RATIO_TO_REPORT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/ratio_to_report', level: L0, crate: null }
+- { id: 'fn.ratio_to_report', kind: function, name: 'RATIO_TO_REPORT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/ratio_to_report', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
 - { id: 'fn.reduce', kind: function, name: 'REDUCE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/reduce', level: L0, crate: null }
 - { id: 'fn.regexp', kind: function, name: '[ NOT ] REGEXP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/regexp', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.regexp_extract_all', kind: function, name: 'REGEXP_EXTRACT_ALL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/regexp_substr_all', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }

@@ -29,6 +29,7 @@ mod byte_funcs;
 mod cast;
 mod chains;
 mod coerce;
+mod collecting;
 mod concat;
 mod convert_timezone;
 mod correlated;
@@ -41,6 +42,7 @@ mod decode;
 mod detect;
 mod domains;
 mod encodings;
+mod events;
 mod exact_statistics;
 mod format_funcs;
 mod formats;
@@ -97,6 +99,7 @@ mod time_scale;
 mod timestamp_scale;
 mod timestamp_tz;
 mod to_boolean;
+mod tz_compare;
 mod ungrouped;
 mod unions;
 mod unique_keys;
@@ -855,6 +858,7 @@ fn context(
     let mut planners = first_planners(time, &date_part);
     planners.insert(0, variant_planner);
     planners.insert(0, Arc::new(interval::Planner::new(time)));
+    planners.insert(0, Arc::new(tz_compare::Planner));
     let state = SessionStateBuilder::new()
         .with_config(parser_config().with_extension(arguments))
         .with_expr_planners(planners)
@@ -905,7 +909,7 @@ fn context(
         .chain([
             time_scale::function(),
             timestamp_scale::function(),
-            timestamp_tz::function(),
+            timestamp_tz::function(&time.time_zone),
             convert_timezone::function(),
             list_cells::function(),
             date_part,
@@ -1006,6 +1010,12 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     SessionContext::register_udaf(ctx, average::function());
     SessionContext::register_udaf(ctx, sum::function(sum::Use::Total));
     SessionContext::register_udaf(ctx, median::function());
+    for function in events::functions() {
+        SessionContext::register_udwf(ctx, function);
+    }
+    for function in collecting::functions() {
+        SessionContext::register_udaf(ctx, function);
+    }
     Ok(())
 }
 
@@ -1143,6 +1153,7 @@ async fn plan(
     state.execution_props_mut().query_execution_start_time = start;
     let plan = scalar_subqueries::check(plan)
         .and_then(concat::joined)
+        .and_then(collecting::prepare)
         .and_then(|p| variant::rewrite(p, &time.time_zone))
         .and_then(shift::rewrite)
         .and_then(format_funcs::from_numbers)
@@ -1161,6 +1172,7 @@ async fn plan(
             }
             Ok(p)
         })
+        .and_then(tz_compare::rewrite)
         .and_then(|p| date_compare::rewrite(p, &time.time_zone))
         .and_then(|p| ltz::rewrite(p, &as_text::Rule::new(time), &types))
         .and_then(format_funcs::with_fractions)

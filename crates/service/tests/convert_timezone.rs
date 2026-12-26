@@ -263,3 +263,104 @@ fn cells_of_a_values_list() {
         ["2024-01-02 23:04:05.123456789 2024 -05:30"]
     );
 }
+
+/// Two offsets of one instant are one value wherever it is compared (recorded,
+/// #575).
+#[test]
+fn a_timestamp_tz_is_compared_by_its_instant() {
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create view v as select column1 id, column2::timestamp_tz t, '2020-01-01'::date d \
+         from values (1, '2020-01-01 10:00:00 +0000'), (2, '2020-01-01 02:00:00 -0800'), \
+         (3, '2020-01-01 09:00:00 +0000'), (4, '2020-01-01 11:00:00 +0100'), (5, null)",
+    ] {
+        rows(&svc, &token, sql);
+    }
+    let listed = |sql: &str| rows(&svc, &token, sql).join(",");
+    let ids = |rest: &str| listed(&format!("select id::varchar from v {rest}"));
+    for (rest, expected) in [
+        ("order by t, id", "3,1,2,4,5"),
+        (
+            "where t in (select '2020-01-01 10:00:00 +0000'::timestamp_tz) order by id",
+            "1,2,4",
+        ),
+        ("where t = '2020-01-01 02:00:00' order by id", "1,2,4"),
+        (
+            "where t >= d and t < dateadd(day, 1, d) order by id",
+            "1,2,3,4",
+        ),
+        (
+            "qualify count(*) over (partition by t) = 3 order by id",
+            "1,2,4",
+        ),
+        ("qualify rank() over (order by t) = 2 order by id", "1,2,4"),
+    ] {
+        assert_eq!(ids(rest), expected, "{rest}");
+    }
+    for (sql, expected) in [
+        (
+            "select a.id || '-' || b.id from v a join v b on a.t = b.t and a.id < b.id order by 1",
+            "1-2,1-4,2-4",
+        ),
+        ("select count(distinct t)::varchar from v", "2"),
+        (
+            "select count(*)::varchar from v group by t order by count(*), t",
+            "1,1,3",
+        ),
+        (
+            "select count(*)::varchar from (select distinct t from v)",
+            "3",
+        ),
+        (
+            "select coalesce(t::varchar, '-') from (select distinct t from v where id = 3 or id = 5) \
+             order by t",
+            "2020-01-01 09:00:00.000 Z,-",
+        ),
+        (
+            "select count(*)::varchar from (select '2020-01-01 02:00:00 -0800'::timestamp_tz t \
+             union select '2020-01-01 10:00:00 +0000'::timestamp_tz)",
+            "1",
+        ),
+        (
+            "select count(*)::varchar from v group by rollup (t) order by count(*)",
+            "1,1,3,5",
+        ),
+        (
+            "select coalesce(t::varchar, '-') || ' ' || count(*) || grouping(t) from v \
+             group by grouping sets ((t), ()) order by grouping(t), t",
+            "2020-01-01 09:00:00.000 Z 10,2020-01-01 10:00:00.000 Z 30,- 10,- 51",
+        ),
+        (
+            "select t::varchar from v where id <> 2 and id <> 4 group by t order by t",
+            "2020-01-01 09:00:00.000 Z,2020-01-01 10:00:00.000 Z,-",
+        ),
+    ] {
+        assert_eq!(listed(sql), expected, "{sql}");
+    }
+}
+
+/// As dbt's microbatch writes it: a `DATE` column between two `TIMESTAMP_TZ`.
+#[test]
+fn a_date_column_between_timestamps_with_a_zone_skips_partitions() {
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create table t (d date)",
+        "insert into t values ('2020-01-01')",
+        "insert into t values ('2020-01-02')",
+    ] {
+        rows(&svc, &token, sql);
+    }
+    let window = "d >= '2020-01-02 00:00:00 -0800'::timestamp_tz \
+                  and d < '2020-01-03 00:00:00 -0800'::timestamp_tz";
+    let sql = format!("select d::varchar from t where {window}");
+    let out = svc.execute(&token, &sql).ok().unwrap();
+    assert_eq!(out.scan.unwrap().partitions_scanned, 1);
+    assert_eq!(rows(&svc, &token, &sql), ["2020-01-02"]);
+    rows(&svc, &token, &format!("delete from t where {window}"));
+    assert_eq!(
+        rows(&svc, &token, "select d::varchar from t"),
+        ["2020-01-01"]
+    );
+}
