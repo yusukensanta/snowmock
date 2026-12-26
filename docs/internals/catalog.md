@@ -90,13 +90,32 @@ Refused with `SNOWMOCK-0001`: `AT` and `BEFORE` (there is no Time Travel), `CLUS
 
 Not verified against Snowflake: the statement type id of a clone (snowmock reports that of `CREATE TABLE`), and a clone of a temporary table (each recorded statement ran in a session of its own).
 
+## `CREATE SCHEMA … CLONE` and `CREATE DATABASE … CLONE`
+
+`CREATE [OR REPLACE] [TRANSIENT] { SCHEMA | DATABASE } [IF NOT EXISTS] name CLONE source`, with a `COMMENT` of its own. `clone.rs` in `snowmock-sql` reads it from tokens and refuses every other clause, because the parser would drop an `AT`. `clone_exec.rs` in `snowmock-service` reads the whole source before it creates anything, so a schema can be cloned over itself.
+
+Recorded 2026-12-26 for a schema:
+
+- **Cloned:** tables (as for [a table](#create-table--clone); Snowflake gives them one time of creation, snowmock a microsecond apart, because it finds a table again by that time), views, sequences, file formats, functions and external stages. An internal stage is left out. A clone's table stages are empty.
+- **References into the schema point into the clone:** a default that reads a sequence, and a foreign key. Those to another schema stay. A view keeps its text, so a full name in it still reads the source, and a bare name reads the clone.
+- A sequence goes on where the source's stands.
+- The objects keep the grants on them; the schema does not get those on the source schema.
+- A transient clone, also one in a transient database, makes every table transient. A permanent clone of a transient schema is `002120`.
+- `002002` for a name that is taken, `002003` for a missing source, also with `IF NOT EXISTS`, `003001` for `INFORMATION_SCHEMA`. `CREATE OR REPLACE SCHEMA s CLONE s` succeeds. The clone becomes the current schema.
+
+A database clone does the same for every schema, with references between them; the schemas keep their grants, the database does not. **This is not verified against Snowflake**: no database was made on the account. It follows the schema recordings and [Cloning considerations](https://docs.snowflake.com/en/user-guide/object-clone).
+
+`SNOWMOCK-0001`: `AT` and `BEFORE`, `INCLUDING INTERNAL STAGES`, `IGNORE …`, and a source with a temporary table or object, with an object of another type (a task, stream, pipe, dynamic table and so on), or with an object of the database itself, such as a database role. Snowflake clones many of these, each with rules of its own.
+
+Not verified against Snowflake either: who owns the cloned objects (snowmock: the role that clones, as for a table), procedures, future grants of the source schema (not copied), and whether future grants of the database reach the cloned objects (here they do, besides the copied ones).
+
 ## Differences
 
 - There is no RBAC yet. Owners are the current role, and `USE ROLE` and `USE WAREHOUSE` accept any name. Grants are stored and shown, and nothing checks them ([grants](grants.md)).
 - `CREATE TABLE ... AS SELECT` and `CREATE TABLE ... LIKE` work, with the differences listed in [views and CTAS](views-and-ctas.md#differences).
 - Temporary tables (`temporary/tables.rs` in `snowmock-service`): the data files of one that is gone stay in the data directory, as those of any dropped table. What another session renames or drops keeps its name in them: a role in the grants on them and as their owner, a sequence in a default (`002073` on the next `INSERT`), and a permanent table in a foreign key. A foreign key of a permanent table to a temporary one is removed when another session alters that table. A temporary table that a version before this one stored in the data directory stays there for all sessions until it is dropped. `UNDROP TABLE` isn't supported for any table.
 - `AUTOINCREMENT` / `IDENTITY` columns are described in [sequences](sequences.md). `DESCRIBE TABLE` shows `IDENTITY START n INCREMENT n ORDER|NOORDER` as their default, as Snowflake does.
-- `SHOW ... HISTORY`, `CLONE` of anything but a table ([below](#create-table--clone)), check constraints, and most `ALTER TABLE` actions other than add column, drop column, rename, set or unset a comment, and add, rename, drop and alter constraint are not supported (`SNOWMOCK-0001`).
+- `SHOW ... HISTORY`, `CLONE` of anything but a [table](#create-table--clone), a [schema or a database](#create-schema--clone-and-create-database--clone), check constraints, and most `ALTER TABLE` actions other than add column, drop column, rename, set or unset a comment, and add, rename, drop and alter constraint are not supported (`SNOWMOCK-0001`).
 - `COMMENT ON DATABASE` and `COMMENT ON SCHEMA` are not supported (`SNOWMOCK-0001`); they work on Snowflake.
 - `ALTER VIEW … ALTER | MODIFY … COMMENT` changes the comments that `DESCRIBE`, `SHOW COLUMNS` and `INFORMATION_SCHEMA.COLUMNS` show, on a view or a table, with `000904` for an unknown column, and `ALTER TABLE <view> RENAME TO` renames the view, both as recorded 2026-12-26 (#565). The view's definition keeps the comments it was written with. For a view whose query snowmock can't plan the statement is `SNOWMOCK-0001`.
 - **Syntax errors of a list in `ALTER TABLE`.** Snowflake can report two places; snowmock reports the first. For a second `ADD`, `ADD (…)` behind `COLUMN` and `DROP (…)` the code is `001003`, but the message is the parser's and has no place.

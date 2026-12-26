@@ -23,6 +23,7 @@ mod aggregates;
 mod aliases;
 mod alter_actions;
 mod ambiguous;
+mod clone;
 mod cluster;
 mod comment;
 mod ctes;
@@ -391,6 +392,21 @@ pub enum ParamScope {
     Warehouse(ObjName),
 }
 
+/// A `CREATE SCHEMA … CLONE` or a `CREATE DATABASE … CLONE`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContainerClone {
+    /// The new schema or database.
+    pub name: ObjName,
+    /// What to do if it exists.
+    pub mode: CreateMode,
+    /// `TRANSIENT`.
+    pub transient: bool,
+    /// Comment, which wins over the source's.
+    pub comment: Option<String>,
+    /// What is cloned.
+    pub source: ObjName,
+}
+
 /// A compiled statement.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Compiled {
@@ -419,6 +435,10 @@ pub enum Compiled {
         /// What to do if it exists.
         mode: CreateMode,
     },
+    /// `CREATE [OR REPLACE] [TRANSIENT] SCHEMA [IF NOT EXISTS] name CLONE source`
+    CloneSchema(ContainerClone),
+    /// `CREATE [OR REPLACE] [TRANSIENT] DATABASE [IF NOT EXISTS] name CLONE source`
+    CloneDatabase(ContainerClone),
     /// `CREATE [OR REPLACE] [TRANSIENT | TEMPORARY] TABLE [IF NOT EXISTS] name (cols)`
     CreateTable {
         /// Table name (one to three parts).
@@ -736,6 +756,9 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     }
     if let Some(generic) = generic::compile(sql) {
         return generic;
+    }
+    if let Some(cloned) = clone::compile(sql) {
+        return cloned;
     }
     // Staged locations in a query are no SQL tokens: names stand for them.
     let marked = stage::source::mark(sql)?;
