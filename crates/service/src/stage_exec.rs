@@ -2261,6 +2261,7 @@ impl CatalogExec<'_> {
         let listed = select(stages, &stage, &location.path, None)?;
         let mut files = read_listed(stages, listed)?;
         let count = files.len();
+        let mut names_of_first: Option<Vec<String>> = None;
         for (file, bytes) in &mut files {
             let name = stage.path(&file.file);
             let logical = options.logical();
@@ -2269,6 +2270,17 @@ impl CatalogExec<'_> {
                     "INFER_SCHEMA from a file that can't be read as Parquet ('{name}')"
                 ))
             })?;
+            // With files that differ, Snowpark's order is not the order found,
+            // and it asks again without its `PATTERN` when it gets an error.
+            // Refused, it reads each record as one `VARIANT`.
+            if infer.ordered {
+                let names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
+                if *names_of_first.get_or_insert_with(|| names.clone()) != names {
+                    return Err(SfError::not_supported(format!(
+                        "INFER_SCHEMA ... ORDER BY over files with different columns ('{name}')"
+                    )));
+                }
+            }
             for (order, field) in schema.fields().iter().enumerate() {
                 let ty = load::parquet_type(field.data_type()).ok_or_else(|| {
                     SfError::not_supported(format!(
@@ -3164,6 +3176,7 @@ pub(crate) fn run(
                 location,
                 format,
                 names_and_types,
+                ordered: infer.ordered,
             };
             let mut out = exec.infer_schema(&infer, user, stages)?;
             if names_and_types {
@@ -4731,6 +4744,25 @@ pub(crate) mod tests {
         let bad =
             format!("COPY INTO t FROM @s/other {parquet} MATCH_BY_COLUMN_NAME = CASE_SENSITIVE");
         assert_eq!(f.error(&bad).code, "100152");
+    }
+
+    /// Snowpark's `ORDER BY` is taken where the order found is that order.
+    #[test]
+    fn infer_schema_in_snowparks_order_refuses_files_that_differ() {
+        let f = Fixture::new();
+        f.run("create file format pq type = parquet");
+        let infer = "SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => '@s/in/', FILE_FORMAT => 'pq')) \
+                     ORDER BY ORDER_ID, COLUMN_NAME";
+        f.put_bytes("PUT file:///p.parquet @s/in", "p.parquet", people_parquet());
+        f.put_bytes("PUT file:///q.parquet @s/in", "q.parquet", people_parquet());
+        assert!(!f.texts(infer).is_empty());
+        f.run("create table other (zzz int)");
+        f.run("insert into other values (1)");
+        f.run("copy into @s/in/r from other file_format = (type = parquet) header = true");
+        let error = f.svc.execute(&f.token, infer).unwrap_err().error;
+        assert_eq!(error.code, "SNOWMOCK-0001", "{error}");
+        // Without the order, every column is listed as before.
+        assert!(!f.texts(infer.split(" ORDER").next().unwrap()).is_empty());
     }
 
     #[test]
