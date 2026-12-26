@@ -8,6 +8,7 @@
 //! then the query. A URL that doesn't parse fails, or with a permissive argument
 //! other than 0 gives an object that says why.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::{Array, AsArray, StringArray};
@@ -48,17 +49,15 @@ fn text(value: Option<&str>) -> Json {
 
 /// The object of the query's parameters; the last one of a name counts.
 fn parameters(query: &str) -> Json {
-    let mut object: Vec<(String, Json)> = Vec::new();
+    // Sorted by name, as the keys of an object are.
+    let mut object = BTreeMap::new();
     for piece in query.split('&').filter(|p| !p.is_empty()) {
         let (name, value) = piece
             .split_once('=')
             .map_or((piece, Json::Null), |(n, v)| (n, text(Some(v))));
-        match object.binary_search_by(|(k, _)| k.as_str().cmp(name)) {
-            Ok(at) => object[at].1 = value,
-            Err(at) => object.insert(at, (name.to_string(), value)),
-        }
+        object.insert(name.to_string(), value);
     }
-    Json::Object(object)
+    Json::Object(object.into_iter().collect())
 }
 
 /// The host and port of a network location.
@@ -195,7 +194,8 @@ impl ScalarUDFImpl for ParseUrl {
         }
         let url = args.arg_fields[0].data_type();
         let flag = args.arg_fields.get(1).map(|f| f.data_type());
-        if url.is_binary() || flag == Some(&DataType::Boolean) {
+        let semi = matches!(Kind::of(url), Some(Kind::Object | Kind::Array));
+        if semi || url.is_binary() || flag == Some(&DataType::Boolean) {
             return Err(sf(crate::variant::invalid_types("PARSE_URL", &args)));
         }
         if got == 2 && args.scalar_arguments[1].is_none() {
