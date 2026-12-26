@@ -4753,16 +4753,33 @@ pub(crate) mod tests {
         f.run("create file format pq type = parquet");
         let infer = "SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => '@s/in/', FILE_FORMAT => 'pq')) \
                      ORDER BY ORDER_ID, COLUMN_NAME";
-        f.put_bytes("PUT file:///p.parquet @s/in", "p.parquet", people_parquet());
-        f.put_bytes("PUT file:///q.parquet @s/in", "q.parquet", people_parquet());
-        assert!(!f.texts(infer).is_empty());
-        f.run("create table other (zzz int)");
-        f.run("insert into other values (1)");
-        f.run("copy into @s/in/r from other file_format = (type = parquet) header = true");
-        let error = f.svc.execute(&f.token, infer).unwrap_err().error;
-        assert_eq!(error.code, "SNOWMOCK-0001", "{error}");
-        // Without the order, every column is listed as before.
-        assert!(!f.texts(infer.split(" ORDER").next().unwrap()).is_empty());
+        let unload = |to: &str, select: &str| {
+            f.run(&format!(
+                "copy into @s/{to} from ({select}) file_format = (type = parquet) header = true"
+            ));
+        };
+        let none: [Vec<String>; 0] = [];
+        unload("in/a", "select 1 as a, 'x' as b");
+        unload("in/b", "select 2 as a, 'y' as b");
+        assert_ne!(f.texts(infer), none);
+        // Other columns, the same ones in another order, and another type.
+        for (other, listed) in [
+            ("select 3 as zzz", true),
+            ("select 'z' as b, 3 as a", true),
+            ("select 'three' as a, 'z' as b", false),
+        ] {
+            f.run("remove @s/in/c");
+            unload("in/c", other);
+            let error = f.svc.execute(&f.token, infer).unwrap_err().error;
+            assert_eq!(error.code, "SNOWMOCK-0001", "{other}: {error}");
+            // Without the order every column is listed, but for two types.
+            let unordered = infer.split(" ORDER").next().unwrap();
+            assert_eq!(
+                f.svc.execute(&f.token, unordered).is_ok(),
+                listed,
+                "{other}"
+            );
+        }
     }
 
     #[test]
