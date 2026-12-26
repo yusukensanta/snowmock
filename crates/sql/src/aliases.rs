@@ -9,8 +9,8 @@
 //! - an item sees only the aliases before it, `WHERE` and `ON` see all of them;
 //! - a query inside doesn't see them, and its own come before the columns further out;
 //! - an alias of `RANDOM()` has one value for a row, which an expression written twice
-//!   hasn't, so that is refused. A `SEQ4()` counts the same rows in every item, so only
-//!   the conditions can't read one.
+//!   hasn't, so that is refused. A `SEQ4()` counts the same rows in every item without a
+//!   window or an aggregate function, so those can read one.
 //!
 //! Where the columns of the `FROM` aren't known, nothing is replaced: a name that is no
 //! column fails in the engine.
@@ -158,6 +158,9 @@ struct Alias {
 #[derive(Clone, Copy, PartialEq)]
 enum Clause {
     Item,
+    /// An item with a window or an aggregate function, which is computed from other rows
+    /// than the items around it, or before they are ordered.
+    Rows,
     Where,
     On,
 }
@@ -239,7 +242,14 @@ impl Aliases<'_> {
                 (Expr::Identifier(id), None) => Some(id.clone()),
                 _ => None,
             };
-            let changed = self.replace(expr, &aliases, &sources, Clause::Item)?;
+            let mut kind = Kind::default();
+            let _ = Visit::visit(&*expr, &mut kind);
+            let clause = if kind.window || kind.aggregate {
+                Clause::Rows
+            } else {
+                Clause::Item
+            };
+            let changed = self.replace(expr, &aliases, &sources, clause)?;
             if let Some(name) = name {
                 let shown = column_name(name).to_string();
                 if *name != repeat_name(shown.clone(), HIDDEN) {
@@ -449,7 +459,7 @@ impl Replace<'_> {
             ))
         };
         match self.clause {
-            Clause::Item => {}
+            Clause::Item | Clause::Rows => {}
             _ if kind.window => {
                 return error(
                     "002063",
