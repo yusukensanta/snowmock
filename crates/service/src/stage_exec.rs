@@ -170,6 +170,16 @@ impl Stage {
     fn path<'a>(&self, file: &'a StagedFile) -> &'a str {
         file.key.get(self.root.len() + 1..).unwrap_or_default()
     }
+
+    /// The file at `path` as an error of a JSON value names it: a named
+    /// stage's files are below `stages/<id>/` in Snowflake's bucket
+    /// (recorded 2026-12-26).
+    fn in_bucket(&self, path: &str) -> String {
+        match self.object {
+            Some(_) => format!("stages/{}/{path}", self.id()),
+            None => path.to_string(),
+        }
+    }
 }
 
 /// The files that a `COPY` names.
@@ -720,6 +730,7 @@ fn unreadable(
         row_line: p.record_line,
         next,
         column: column_text(column),
+        end: None,
     }
 }
 
@@ -745,6 +756,7 @@ fn after(record: &load::Record) -> (u64, usize) {
 /// Adds the rows of one JSON file, whose path in the stage is `file`.
 fn json_rows(
     (file, modified): (&str, Timestamp),
+    in_errors: &str,
     bytes: Vec<u8>,
     format: JsonFormat,
     plan: &Plan,
@@ -759,7 +771,7 @@ fn json_rows(
                 "22P02",
                 &format!("Error parsing JSON: {}", broken.reason),
             ),
-            (file, broken.line, broken.character),
+            (in_errors, broken.line, broken.character),
             (e.row, e.start),
             broken_column(plan, into.columns),
         )
@@ -1209,6 +1221,7 @@ fn load_error(
         row_line,
         next: on_error::FILE_END,
         column: column.to_string(),
+        end: None,
     }
     .into_error(true)
 }
@@ -1276,6 +1289,7 @@ impl Loading<'_> {
             row_line: record.line,
             next: after(record),
             column: column_text(column),
+            end: None,
         };
         if first_fits && fields < columns {
             let column = self.column(fields);
@@ -1532,7 +1546,10 @@ fn read_files(
                 let loaded = u64::try_from(into.origins.len() - before).unwrap_or(u64::MAX);
                 FileLoad::Loaded { parsed, loaded }
             }
-            FileFormat::Json(json) => json_rows(origin, bytes, *json, job.plan, into)?,
+            FileFormat::Json(json) => {
+                let in_errors = job.stage.in_bucket(origin.0);
+                json_rows(origin, &in_errors, bytes, *json, job.plan, into)?
+            }
             FileFormat::Parquet(options) => {
                 let rows = parquet::copy_rows(
                     origin,
@@ -4454,11 +4471,13 @@ pub(crate) mod tests {
             (bad.code.as_str(), bad.sqlstate.as_str()),
             ("100069", "22P02")
         );
+        // A named stage's file is named as it is in Snowflake's bucket
+        // (recorded 2026-12-26).
+        let place = "/bad.json', line 2, character 8\n  \
+                     Row 1 starts at line 1, column V\n  If you would like to continue";
+        let start = "Error parsing JSON: misplaced }\n  File 'stages/";
         assert!(
-            bad.message.starts_with(
-                "Error parsing JSON: misplaced }\n  File 'bad.json', line 2, character 8\n  \
-                 Row 1 starts at line 1, column V\n  If you would like to continue"
-            ),
+            bad.message.starts_with(start) && bad.message.contains(place),
             "{}",
             bad.message
         );

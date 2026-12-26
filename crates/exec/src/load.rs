@@ -665,6 +665,12 @@ pub fn json(text: &str, format: JsonFormat) -> Result<Vec<JsonRecord>, BrokenFil
     Ok(values.into_iter().map(|v| format.record(v)).collect())
 }
 
+/// Every broken value of a file, in its order.
+#[must_use]
+pub fn json_errors(text: &str, format: JsonFormat) -> Vec<BrokenFile> {
+    json::every_broken(text, format.duplicates(), format.strip_outer_array)
+}
+
 /// [`json`] for a `COPY` that goes on after an error.
 #[must_use]
 pub fn json_all(text: &str, format: JsonFormat) -> Readable<JsonRecord> {

@@ -641,6 +641,9 @@ pub struct BrokenFile {
     /// The line on which the value before it ended, or the comma behind that,
     /// where Snowflake says that the broken one starts.
     pub start: u64,
+    /// The bytes of the file before the place where reading goes on, which is
+    /// behind the broken value.
+    pub end: usize,
 }
 
 /// Where a file with `STRIP_OUTER_ARRAY` is.
@@ -732,7 +735,15 @@ pub(super) fn read_values(
             }
         };
         let start = parser.line(start).0 + line - 1;
-        if !found(Err(BrokenFile { broken, row, start })) {
+        let next = behind_broken(parser.text, from, parser.pos, opens);
+        let end = text.len() - parser.text.len() + next;
+        let broken = BrokenFile {
+            broken,
+            row,
+            start,
+            end,
+        };
+        if !found(Err(broken)) {
             return;
         }
         row += 1;
@@ -740,7 +751,6 @@ pub(super) fn read_values(
         if outer == Outer::Behind {
             outer = Outer::Outside;
         }
-        let next = behind_broken(parser.text, from, parser.pos, opens);
         let (read, rest) = parser.text.split_at(next);
         line += u64::try_from(read.matches('\n').count()).unwrap_or(0);
         taken = match read.rfind('\n') {
@@ -859,6 +869,17 @@ pub fn records_all(text: &str, duplicates: Duplicates, strip: bool) -> Readable<
                 all.broken += 1;
             }
         }
+        true
+    });
+    all
+}
+
+/// Every broken value of a file, for a `COPY` that only looks for errors.
+#[must_use]
+pub fn every_broken(text: &str, duplicates: Duplicates, strip: bool) -> Vec<BrokenFile> {
+    let mut all = Vec::new();
+    read_values(text, duplicates, strip, &mut |value| {
+        all.extend(value.err());
         true
     });
     all

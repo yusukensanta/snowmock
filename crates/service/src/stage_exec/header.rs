@@ -132,6 +132,7 @@ impl Header {
             row_line: record.line,
             next: after(record),
             column: column_text(into.column(column.saturating_sub(1))),
+            end: None,
         })
     }
 
