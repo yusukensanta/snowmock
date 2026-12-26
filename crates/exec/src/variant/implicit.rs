@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::{Column, DFSchema, ScalarValue, TableReference};
-use datafusion::error::Result;
+use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::{AggregateFunction, Case};
 use datafusion::logical_expr::planner::{
     ExprPlanner, PlannerResult, RawAggregateExpr, RawBinaryExpr, RawScalarExpr, RawWindowExpr,
@@ -43,8 +43,16 @@ use datafusion::sql::sqlparser::ast::BinaryOperator;
 
 use super::Kind;
 use super::compare::key_call;
-use super::functions::{convertible, scalar_call, to_variant_call};
+use super::functions::{is_binary, json_type, scalar_call, to_variant_call};
 use super::rewrite::{kind, target};
+use crate::mixed_bytes;
+use crate::timestamp_tz::{self, is_timestamp_tz};
+
+/// Whether a `BINARY` and a semi-structured value are both among `args`.
+pub(super) fn with_binary(args: &[Expr], schema: &DFSchema) -> bool {
+    let binary = |e: &Expr| e.get_type(schema).is_ok_and(|t| is_binary(&t));
+    args.iter().any(binary) && args.iter().any(|e| semi(e, schema).is_some())
+}
 
 /// How a function reads a `VARIANT` argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -211,6 +219,15 @@ fn semi(expr: &Expr, schema: &DFSchema) -> Option<Kind> {
     kind(expr, schema).ok().flatten()
 }
 
+/// `value`, a `VARIANT`, cast to `TIMESTAMP_TZ`.
+pub(super) fn read_tz(value: Expr) -> Expr {
+    Arc::new(timestamp_tz::function()).call(vec![
+        scalar_call(value, "TIMESTAMP_TZ"),
+        lit(9i64),
+        lit(false),
+    ])
+}
+
 /// The two sides of a comparison as the engine can compare them. `None` when
 /// neither is semi-structured, or Snowflake doesn't compare them.
 pub(super) fn sides(left: &Expr, right: &Expr, schema: &DFSchema) -> Result<Option<(Expr, Expr)>> {
@@ -236,7 +253,17 @@ pub(super) fn sides(left: &Expr, right: &Expr, schema: &DFSchema) -> Result<Opti
         As::Text.read(variant.clone())
     } else if let Some(name) = target(&to).filter(|_| is_temporal(&to)) {
         cast(scalar_call(variant.clone(), name), to)
-    } else if convertible(&to) {
+    } else if is_timestamp_tz(&to) {
+        // Both by their instants.
+        let (read, other) = (key_call(read_tz(variant.clone())), key_call(other.clone()));
+        return Ok(Some(if mirrored {
+            (other, read)
+        } else {
+            (read, other)
+        }));
+    } else if is_binary(&to) {
+        return Err(mixed_bytes::unlike(left, right, schema)?);
+    } else if json_type(&to) {
         return Ok(keys());
     } else {
         return Ok(None);
@@ -272,9 +299,22 @@ pub(super) fn read_variant(value: &mut Expr, how: As, schema: &DFSchema) -> bool
     is_variant
 }
 
+/// Makes the operands of `+` and the like numbers where one is a `VARIANT`.
+fn arithmetic(left: &mut Expr, right: &mut Expr, schema: &DFSchema) {
+    let of_left = read_variant(left, As::Float, schema);
+    let of_right = read_variant(right, As::Float, schema);
+    for (side, other) in [(left, of_right), (right, of_left)] {
+        let number = |t: DataType| t.is_numeric() || t.is_null() || is_text(&t);
+        if other && side.get_type(schema).is_ok_and(number) {
+            let inner = std::mem::replace(side, lit(ScalarValue::Null));
+            *side = cast(inner, DataType::Float64);
+        }
+    }
+}
+
 /// Makes `results`, of which one is what the expression returns, of one type.
 /// Those that Snowflake doesn't mix stay, and are refused later.
-fn one_type(results: &mut [&mut Expr], schema: &DFSchema) -> Result<()> {
+pub(super) fn one_type(results: &mut [&mut Expr], schema: &DFSchema) -> Result<()> {
     let kinds: Vec<Option<Kind>> = results.iter().map(|e| semi(e, schema)).collect();
     if !kinds.contains(&Some(Kind::Variant)) {
         return Ok(());
@@ -283,18 +323,33 @@ fn one_type(results: &mut [&mut Expr], schema: &DFSchema) -> Result<()> {
         .iter()
         .map(|e| e.get_type(schema))
         .collect::<Result<Vec<_>>>()?;
+    // A `VARIANT` and a `BINARY` are not mixed; the first of them decides.
+    let first = types
+        .iter()
+        .position(|t| is_binary(t) || Kind::of(t) == Some(Kind::Variant));
+    let other = first.and_then(|first| {
+        let binary = is_binary(&types[first]);
+        let unlike =
+            |t: &DataType| is_binary(t) != binary && (is_binary(t) || Kind::of(t).is_some());
+        types.iter().position(unlike)
+    });
+    if let (Some(first), Some(other)) = (first, other) {
+        return Err(mixed_bytes::unlike(results[first], results[other], schema)?);
+    }
     let scalar = types
         .iter()
         .find(|t| is_text(t))
         .or_else(|| types.iter().find(|t| is_temporal(t)))
         .and_then(|t| Some((t.clone(), target(t)?)));
+    let zoned = scalar.is_none() && types.iter().any(is_timestamp_tz);
     for ((result, kind), ty) in results.iter_mut().zip(kinds).zip(&types) {
         let inner = std::mem::replace(*result, lit(ScalarValue::Null));
         **result = match (&scalar, kind) {
             (Some((to, _)), Some(Kind::Variant)) if is_text(to) => As::Text.read(inner),
             (Some((to, name)), Some(Kind::Variant)) => cast(scalar_call(inner, name), to.clone()),
+            (None, Some(Kind::Variant)) if zoned => read_tz(inner),
             (Some(_), _) | (None, Some(Kind::Variant)) => inner,
-            (None, _) if *ty == DataType::Null || !convertible(ty) => inner,
+            (None, _) if *ty == DataType::Null || !json_type(ty) => inner,
             (None, _) => to_variant_call(inner),
         };
     }
@@ -412,18 +467,18 @@ impl ExprPlanner for Planner {
             B::GtEq => Operator::GtEq,
             B::Spaceship => Operator::IsNotDistinctFrom,
             B::Plus | B::Minus | B::Multiply | B::Divide | B::Modulo => {
-                let left = read_variant(&mut expr.left, As::Float, schema);
-                let right = read_variant(&mut expr.right, As::Float, schema);
-                for (side, other) in [(&mut expr.left, right), (&mut expr.right, left)] {
-                    let number = |t: DataType| t.is_numeric() || t.is_null() || is_text(&t);
-                    if other && side.get_type(schema).is_ok_and(number) {
-                        let inner = std::mem::replace(side, lit(ScalarValue::Null));
-                        *side = cast(inner, DataType::Float64);
-                    }
-                }
+                arithmetic(&mut expr.left, &mut expr.right, schema);
                 return Ok(PlannerResult::Original(expr));
             }
             B::StringConcat => {
+                let binary = |e: &Expr| e.get_type(schema).is_ok_and(|t| is_binary(&t));
+                let (left, right) = (&expr.left, &expr.right);
+                if (binary(left) && semi(right, schema).is_some())
+                    || (binary(right) && semi(left, schema).is_some())
+                {
+                    let args = [left.as_ref().clone(), right.as_ref().clone()];
+                    return Err(mixed_bytes::no_such_arguments("||", &args, schema)?);
+                }
                 read_variant(&mut expr.left, As::Text, schema);
                 read_variant(&mut expr.right, As::Text, schema);
                 return Ok(PlannerResult::Original(expr));
@@ -436,12 +491,12 @@ impl ExprPlanner for Planner {
             _ => return Ok(PlannerResult::Original(expr)),
         };
         // A type that can't be told yet is not a `VARIANT` column's.
-        Ok(
-            match comparison(&expr.left, op, &expr.right, schema).unwrap_or_default() {
-                Some(planned) => PlannerResult::Planned(planned),
-                None => PlannerResult::Original(expr),
-            },
-        )
+        Ok(match comparison(&expr.left, op, &expr.right, schema) {
+            Ok(Some(planned)) => PlannerResult::Planned(planned),
+            // Snowflake's own error.
+            Err(e @ DataFusionError::External(_)) => return Err(e),
+            _ => PlannerResult::Original(expr),
+        })
     }
 
     fn plan_scalar(
@@ -477,6 +532,10 @@ impl ExprPlanner for Planner {
                 }
             }
             (name, args) => {
+                if matches!(name, "concat" | "concat_ws") && with_binary(args, schema) {
+                    let name = name.to_ascii_uppercase();
+                    return Err(mixed_bytes::no_such_arguments(&name, args, schema)?);
+                }
                 for (place, arg) in args.iter_mut().enumerate() {
                     if let Some(how) = reads(name, place) {
                         read_variant(arg, how, schema);

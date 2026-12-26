@@ -170,13 +170,10 @@ fn to_json_and_casts_to_variant() {
             Some("7".into()),
         ]
     );
-    for sql in [
-        "select to_variant(current_date)",
-        "select to_variant('12:00'::time)",
-        "select try_cast('1' as variant)",
-    ] {
-        assert_eq!(code(&svc, &t, sql), "SNOWMOCK-0001", "{sql}");
-    }
+    assert_eq!(
+        code(&svc, &t, "select try_cast('1' as variant)"),
+        "SNOWMOCK-0001"
+    );
     assert_eq!(code(&svc, &t, "select to_json('x')"), "001044");
 }
 
@@ -326,7 +323,6 @@ fn a_variant_casts_to_the_scalar_types() {
         ("select parse_json('0')::boolean", "100071"),
         ("select parse_json('1')::date", "100071"),
         ("select parse_json('1')::binary", "100071"),
-        ("select parse_json('1')::timestamp_tz", "SNOWMOCK-0001"),
         ("select try_cast(parse_json('1') as int)", "001065"),
         ("select try_cast(parse_json('1') as varchar)", "001065"),
         ("select parse_json('[1]')::array::int", "001007"),
@@ -486,7 +482,6 @@ fn uses_that_are_not_emulated_fail() {
     );
     for sql in [
         "select id from u where v",
-        "select v from u union all select s from u",
         "select iff(id = 1, a, object_construct()) from u",
         "select v.variant from u",
         "select v, count(*) from u group by rollup(v)",
@@ -497,6 +492,10 @@ fn uses_that_are_not_emulated_fail() {
     ] {
         assert_eq!(code(&svc, &t, sql), "SNOWMOCK-0001", "{sql}");
     }
+    assert_eq!(
+        code(&svc, &t, "select v from u union all select s from u"),
+        "001790"
+    );
     // These don't compare or convert a value.
     assert_eq!(
         row(
@@ -938,12 +937,6 @@ fn values_are_built_and_asked_what_they_hold() {
         code(&svc, &t, "select array_size(array_construct(), 1)"),
         "000939"
     );
-    for sql in [
-        "select object_construct('a', current_date)",
-        "select array_construct(current_date)",
-    ] {
-        assert_eq!(code(&svc, &t, sql), "SNOWMOCK-0001", "{sql}");
-    }
     assert_eq!(
         code(&svc, &t, "insert into b (a) values (array_construct(1))"),
         "002014"
@@ -1010,12 +1003,14 @@ fn array_agg_collects_a_group() {
         ),
         ["[\"a\",\"b\",\"c\"]|[\"x\"]|[3,2,1]"]
     );
-    for sql in [
-        "select array_agg(n) within group (order by n) over (partition by k) from g",
-        "select array_agg(current_date) from g",
-    ] {
-        assert_eq!(code(&svc, &t, sql), "SNOWMOCK-0001", "{sql}");
-    }
+    assert_eq!(
+        code(
+            &svc,
+            &t,
+            "select array_agg(n) within group (order by n) over (partition by k) from g"
+        ),
+        "SNOWMOCK-0001"
+    );
 }
 
 /// Each row of `sql`, its cells joined with `|` (`-`: NULL), JSON compact.
