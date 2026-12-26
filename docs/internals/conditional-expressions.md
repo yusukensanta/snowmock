@@ -21,6 +21,14 @@ Recorded on a trial account (#150, 2026-12-15), with `cursor.describe` for table
   - `LAG` and `LEAD` with a default take the wider of the value and the default (`LAG(u, 1, 'abcdefghij')` is `VARCHAR(10)`). `UNION`, `INTERSECT` and `EXCEPT` widen the same way, ignoring a `NULL` branch ([casts](casts.md), #191).
 - **`COALESCE`, `NVL`, `IFNULL` and `NVL2` over numbers** (recorded 2026-12-21, #258, on a table with `n NUMBER(5,2)`, `i NUMBER(3,0) NOT NULL`, `nn NUMBER(5,2) NOT NULL`): the type is the `NUMBER` that fits every returned branch, as for `IFF` (`coalesce(n, 1)` and `coalesce(n, 1.5)` are `NUMBER(5,2)`, `coalesce(i, nn)` `NUMBER(5,2)`, `coalesce(i, 1000)` `NUMBER(4,0)`, `nvl2(n, 1, 1.5)` `NUMBER(2,1)`, the tested value of `NVL2` not counting). `COALESCE`, `NVL` and `IFNULL` are nullable when their **last** argument is: `coalesce(n, nn)` is NOT NULL, `coalesce(nn, n)` and `coalesce(n, 1, NULL)` are nullable. `NVL2(a, b, c)` is nullable when `b` or `c` is. Strings and dates follow the same rule (`coalesce(vn, v)` is nullable, `coalesce(v, vn)` is not). Not matched: `coalesce(NULL, NULL)` and `nvl(NULL, 'a')` give odd string lengths, and a boolean result is nullable on Snowflake whatever the arguments.
 - Mixed branches convert: a string and a number give a `NUMBER` (`IFF(c, 1, 'x')` is `NUMBER(18,5)`, and fails with `100038` when `'x'` is taken), a number and a boolean give `BOOLEAN`.
+- A string beside another type, recorded in #863 for `IFF`, `CASE`, `DECODE`, `COALESCE`, `NVL`, `IFNULL`, `NVL2`, `GREATEST`, `LEAST` and `NULLIF`:
+  - beside a `FLOAT` it is a `FLOAT`;
+  - beside fixed-point numbers a column or expression counts as `NUMBER(18,5)`, and the result is the numbers' common type with that (`INT` gives `NUMBER(38,5)`). A literal counts with its own digits (`'7.125'` beside `NUMBER(10,2)` gives `NUMBER(11,3)`);
+  - beside a date or timestamp it is read as one, in either order;
+  - beside a boolean, the first branch that isn't `NULL` picks the type;
+  - `ZEROIFNULL` of a string is a `FLOAT`, `NULLIFZERO` a `VARCHAR`;
+  - `NULLIF(<string>, x)` keeps the string, and is `NULL` when it reads as `x`.
+  A string that doesn't convert fails only when its branch is taken (`100038`, `100040`, `100037`).
 
 ## How snowmock does it
 
@@ -47,10 +55,11 @@ That `CASE` writes `expr` once for each search value, so a `DECODE` nested in it
 
 ## Differences
 
-- Mixed branches follow the engine: a string and a number give a `VARCHAR` (Snowflake converts to `NUMBER`), and a number with a boolean fails with `SNOWMOCK-0001` (Snowflake gives `BOOLEAN`).
+- A number with a boolean fails with `SNOWMOCK-0001` (Snowflake gives `BOOLEAN`).
+- Strings beside `TIME`, `BINARY` or semi-structured values, beside two of numbers, booleans and dates at once, or as a `LAG`/`LEAD` default, follow the engine.
+- A literal written with an exponent counts as `NUMBER(18,5)`: `IFF(c, i, '1e2')` is `NUMBER(38,5)` (Snowflake: `NUMBER(38,0)`).
 - A branch cast that overflows the result type at planning time, such as `IFF(c, 99999999999999999999999999999999999999, 0.5)` (`NUMBER(38,1)`), fails with `100046` as Snowflake does, but whichever branch is taken: Snowflake fails only when that branch is taken (#176). A plain overflowing cast (`99999999999999999999999999999999999999::NUMBER(38,1)`) fails the same way.
 - Error messages show `[IFF]` where Snowflake echoes the call as written.
-- A `COALESCE`, `NVL`, `IFNULL` or `NVL2` with a string beside a number, or a boolean beside either, follows the engine, as does a `CASE` with a non-number branch beside a number.
 - `DECODE` is planned as a `CASE`, so a search value compares with the engine's rules: `DECODE(1, '1', …)` matches, but a boolean beside a number (`DECODE(TRUE, 1, …)`, a match on Snowflake) fails with `SNOWMOCK-0001`. A call with fewer than three arguments fails with `000938` but names `[DECODE]` where Snowflake echoes the call as written (#193).
 - Where `DECODE` evaluates a long first argument once, an argument that a later step retypes, such as a `TIMESTAMP_LTZ` in some conditionals, is refused with `SNOWMOCK-0001`.
 - A subquery in a branch that is never taken isn't run when the engine can tell so. In a `CASE … IS NULL` that is always false, it can't if a condition of that `CASE` has two nested conditionals and constants reduce it to fewer, as in `IFF(CASE WHEN CASE WHEN IFNULL(-3, r) > 1 THEN 2.5 ELSE r END > 1 THEN r ELSE -3 END IS NULL, (SELECT …), q)`. The same goes for an `NVL2` whose first argument is such a `CASE`. A subquery that fails then fails the statement (#380).

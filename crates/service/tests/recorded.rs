@@ -278,6 +278,7 @@ macro_rules! recorded {
 }
 
 recorded! {
+    mixed_conditionals
     refused_forms
     counting_types trim_syntax variant_path_lengths window_sums
     any_value_variant

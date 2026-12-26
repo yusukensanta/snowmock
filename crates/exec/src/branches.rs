@@ -18,6 +18,7 @@
 use std::sync::Arc;
 
 use crate::coerce;
+use crate::mixed_texts;
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::Result;
@@ -144,11 +145,18 @@ impl ExprPlanner for Planner {
     ) -> Result<PlannerResult<RawScalarExpr>> {
         let skip = match (expr.func.name(), expr.args.as_slice()) {
             (CASE, [Expr::Case(case)]) => {
-                let branches = case_branches(case);
+                let mut case = case.clone();
+                let mut thens: Vec<&mut Expr> = case
+                    .when_then_expr
+                    .iter_mut()
+                    .map(|(_, then)| then.as_mut())
+                    .chain(case.else_expr.as_deref_mut())
+                    .collect();
+                mixed_texts::convert(&mut thens, schema, &self.width)?;
+                let branches = case_branches(&case);
                 let width = width_of(&branches, schema)?;
                 let number = number_type(&branches, schema)?;
-                let [case] = <[Expr; 1]>::try_from(expr.args)
-                    .map_err(|_| datafusion::error::DataFusionError::Internal(CASE.into()))?;
+                let case = Expr::Case(case);
                 let ty = match number {
                     Some((p, s)) => Some(DataType::Decimal128(p, i8::try_from(s).unwrap_or(0))),
                     None => float_type(&branches, schema)?,
@@ -171,6 +179,16 @@ impl ExprPlanner for Planner {
             // Compared and returned as `FLOAT`s when one of them is one.
             ("greatest" | "least" | "nullif", _) => {
                 let mut expr = expr;
+                // `NULLIF` returns its first argument, a text too.
+                if expr.func.name() == "nullif"
+                    && let Some(planned) = mixed_texts::nullif_text(&expr.args, schema)?
+                {
+                    return Ok(PlannerResult::Planned(planned));
+                }
+                if expr.func.name() != "nullif" {
+                    let mut all: Vec<&mut Expr> = expr.args.iter_mut().collect();
+                    mixed_texts::convert(&mut all, schema, &self.width)?;
+                }
                 if let Some(ty) = float_type(&expr.args, schema)? {
                     for a in &mut expr.args {
                         *a = cast(a.clone(), ty.clone());
@@ -181,6 +199,8 @@ impl ExprPlanner for Planner {
             _ => return Ok(PlannerResult::Original(expr)),
         };
         let mut args = expr.args;
+        let mut returned: Vec<&mut Expr> = args[skip..].iter_mut().collect();
+        mixed_texts::convert(&mut returned, schema, &self.width)?;
         let width = width_of(&args[skip..], schema)?;
         // `COALESCE` and `NVL` are nullable by their last argument, `NVL2` by
         // either branch (#258).

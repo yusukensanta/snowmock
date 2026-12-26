@@ -1,0 +1,234 @@
+> create table ~m (c boolean, i int, n number(10,2), f float, b boolean, d date, t timestamp_ntz(3), big number(38,10), s varchar(20), nul_s varchar, bs varchar, ds varchar, ts varchar)
+ok
+
+> insert into ~m select false, 1, 2.25, 1.5, true, '2024-01-02', '2024-01-02 03:04:05.123', 5, '2.5', null, 'no', '2025-03-04', '2025-03-04 05:06:07'
+[{"#rows inserted":1}]
+
+> create table ~r1 as select iff(c,i,s) x01, iff(c,s,i) x02, iff(c,n,s) x03, iff(c,1,s) x04, iff(c,1.5,s) x05, iff(c,123456.1234567,s) x06, iff(c,big,s) x07, iff(c,i,'7') x08, iff(c,n,'7.125') x09, case when c then i else s end x10, case when c then s else i end x11, coalesce(i,s) x12, coalesce(s,i) x13, coalesce(nul_s,n,s) x14, nvl(i,s) x15, nvl(s,i) x16, ifnull(n,s) x17, nvl2(i,i,s) x18, nvl2(s,s,i) x19, decode(i,1,i,s) x22, decode(c,true,s,i) x23 from ~m
+ok
+
+> describe table ~r1
+X01 NUMBER(38,5) null
+X02 NUMBER(38,5) null
+X03 NUMBER(18,5) null
+X04 NUMBER(18,5) null
+X05 NUMBER(18,5) null
+X06 NUMBER(20,7) null
+X07 NUMBER(38,10) null
+X08 NUMBER(38,0) null
+X09 NUMBER(11,3) null
+X10 NUMBER(38,5) null
+X11 NUMBER(38,5) null
+X12 NUMBER(38,5) null
+X13 NUMBER(38,5) null
+X14 NUMBER(18,5) null
+X15 NUMBER(38,5) null
+X16 NUMBER(38,5) null
+X17 NUMBER(18,5) null
+X18 NUMBER(38,5) null
+X19 NUMBER(38,5) null
+X22 NUMBER(38,5) null
+X23 NUMBER(38,5) null
+
+> select x01 from ~r1
+[{"X01":2.5}]
+
+> select x02 from ~r1
+[{"X02":1}]
+
+> select x03 from ~r1
+[{"X03":2.5}]
+
+> select x04 from ~r1
+[{"X04":2.5}]
+
+> select x05 from ~r1
+[{"X05":2.5}]
+
+> select x06 from ~r1
+[{"X06":2.5}]
+
+> select x07 from ~r1
+[{"X07":2.5}]
+
+> select x08 from ~r1
+[{"X08":7}]
+
+> select x09 from ~r1
+[{"X09":7.125}]
+
+> select x10 from ~r1
+[{"X10":2.5}]
+
+> select x11 from ~r1
+[{"X11":1}]
+
+> select x12 from ~r1
+[{"X12":1}]
+
+> select x13 from ~r1
+[{"X13":2.5}]
+
+> select x14 from ~r1
+[{"X14":2.25}]
+
+> select x15 from ~r1
+[{"X15":1}]
+
+> select x16 from ~r1
+[{"X16":2.5}]
+
+> select x17 from ~r1
+[{"X17":2.25}]
+
+> select x18 from ~r1
+[{"X18":1}]
+
+> select x19 from ~r1
+[{"X19":2.5}]
+
+> select x22 from ~r1
+[{"X22":1}]
+
+> select x23 from ~r1
+[{"X23":1}]
+
+> create table ~r2 as select iff(c,f,s) y01, coalesce(s,f) y02, iff(c,b,bs) y03, coalesce(bs,b) y04, coalesce(d,ds) y05, coalesce(ds,d) y06, iff(c,t,ts) y07, coalesce(ts,t) y08, iff(c,i,s::varchar(3)) y09, iff(c,i,upper(s)) y10, iff(c,i,s||'') y11, coalesce(i,s,f) y12, iff(c,n,iff(c,s,'3')) y13, coalesce(nul_s,i) y14 from ~m
+ok
+
+> describe table ~r2
+Y01 FLOAT null
+Y02 FLOAT null
+Y03 BOOLEAN null
+Y04 VARCHAR(16777216) null
+Y05 DATE null
+Y06 DATE null
+Y07 TIMESTAMP_NTZ(3) null
+Y08 TIMESTAMP_NTZ(3) null
+Y09 NUMBER(38,5) null
+Y10 NUMBER(38,5) null
+Y11 NUMBER(38,5) null
+Y12 FLOAT null
+Y13 NUMBER(18,5) null
+Y14 NUMBER(38,5) null
+
+> select y01 from ~r2
+[{"Y01":2.500000000000000e+00}]
+
+> select y02 from ~r2
+[{"Y02":2.500000000000000e+00}]
+
+> select y03 from ~r2
+[{"Y03":false}]
+
+> select y04 from ~r2
+[{"Y04":"no"}]
+
+> select y05 from ~r2
+[{"Y05":"2024-01-02"}]
+
+> select y06 from ~r2
+[{"Y06":"2025-03-04"}]
+
+> select y07 from ~r2
+[{"Y07":"2025-03-04 05:06:07.000"}]
+
+> select y08 from ~r2
+[{"Y08":"2025-03-04 05:06:07.000"}]
+
+> select y09 from ~r2
+[{"Y09":2.5}]
+
+> select y10 from ~r2
+[{"Y10":2.5}]
+
+> select y11 from ~r2
+[{"Y11":2.5}]
+
+> select y12 from ~r2
+[{"Y12":1.000000000000000e+00}]
+
+> select y13 from ~r2
+[{"Y13":3}]
+
+> select y14 from ~r2
+[{"Y14":1}]
+
+> create table ~r3 as select greatest(i,s) z1, greatest(s,i) z2, least(n,s) z3, nullif(i,s) z4, nullif(s,i) z5, greatest(f,s) z6, greatest(d,ds) z7 from ~m
+ok
+
+> describe table ~r3
+Z1 NUMBER(38,5) null
+Z2 NUMBER(38,5) null
+Z3 NUMBER(18,5) null
+Z4 NUMBER(38,0) null
+Z5 VARCHAR(16777216) null
+Z6 FLOAT null
+Z7 DATE null
+
+> select z1 from ~r3
+[{"Z1":2.5}]
+
+> select z2 from ~r3
+[{"Z2":2.5}]
+
+> select z3 from ~r3
+[{"Z3":2.25}]
+
+> select z4 from ~r3
+[{"Z4":1}]
+
+> select z5 from ~r3
+[{"Z5":"2.5"}]
+
+> select z6 from ~r3
+[{"Z6":2.500000000000000e+00}]
+
+> select z7 from ~r3
+[{"Z7":"2025-03-04"}]
+
+> select coalesce(bs, i) from ~m
+ERR 100038 22018 Numeric value 'no' is not recognized
+
+> select iff(c, i, bs) a from ~m
+ERR 100038 22018 Numeric value 'no' is not recognized
+
+> select iff(c, d, bs) a from ~m
+ERR 100040 22007 Date 'no' is not recognized
+
+> select iff(true, i, bs) a from ~m
+[{"A":1}]
+
+> select coalesce(s, i) a from (select column1::varchar s, 0 i from values ('1.1234567'), (' 3 '), ('1e2'), ('-0.000005'))
+[{"A":1.12346},{"A":3},{"A":100},{"A":-0.00001}]
+
+> select coalesce(x, f) a from (select 'x'::varchar x, 1.5::float f)
+ERR 100038 22018 Numeric value 'x' is not recognized
+
+> select coalesce(f, x) a from (select 'x'::varchar x, 1.5::float f)
+[{"A":1.500000000000000e+00}]
+
+> select iff(not b, b, x) a from (select 'x'::varchar x, true b)
+ERR 100037 22018 Boolean value 'x' is not recognized
+
+> select coalesce(b, x) a from (select 'x'::varchar x, true b)
+[{"A":true}]
+
+> create table ~z as select zeroifnull(s) a, nullifzero(s) b from ~m
+ok
+
+> describe table ~z
+A FLOAT null
+B VARCHAR(16777216) null
+
+> select a, b from ~z
+[{"A":2.500000000000000e+00,"B":"2.5"}]
+
+> select iff(true, i, 'x') a from ~m
+[{"A":1}]
+
+> select iff(false, i, 'x') a from ~m
+ERR 100038 22018 Numeric value 'x' is not recognized
+
+> select x, iff(x, i, s) a from (select false x, 1 i, '2.5' s)
+[{"A":2.5,"X":false}]

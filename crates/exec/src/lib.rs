@@ -87,6 +87,7 @@ mod median;
 mod merge;
 mod missing_sorts;
 mod mixed_bytes;
+mod mixed_texts;
 mod names;
 mod nan;
 mod now;
