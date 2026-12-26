@@ -53,6 +53,7 @@ use crate::default_value::is_default;
 use crate::dml_errors::{self, Tokens};
 use crate::names::{ObjName, canon, obj_name};
 use crate::placeholder::Positions;
+use crate::star::{self, Star};
 use crate::{Compiled, SqlQuery, dml, limits};
 
 /// The name a statement's source query gives the table it changes, with the
@@ -458,6 +459,19 @@ impl VisitorMut for Shorten {
         ControlFlow::Continue(())
     }
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        // `OBJECT_CONSTRUCT(s.t.*)`.
+        if self.1 == 0
+            && let Expr::Function(function) = expr
+            && let Some(Star::Of(table)) = star::of_object(function)
+            && let Some((_, alias)) = self.0.iter().find(|(name, _)| {
+                name.0.len() == table.0.len()
+                    && name.0.iter().zip(&table.0).all(|(n, p)| {
+                        matches!((n.as_ident(), p.as_ident()), (Some(n), Some(p)) if canon(n) == canon(p))
+                    })
+            })
+        {
+            *table = ObjectName::from(vec![alias.clone()]);
+        }
         if self.1 == 0
             && let Expr::CompoundIdentifier(parts) = expr
             && parts.len() > 2

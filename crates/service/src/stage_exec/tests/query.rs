@@ -375,6 +375,32 @@ fn staged_files_feed_statements_that_write() {
     check(&f, &[("select * from t", "1|one 2|two 3|three 4|four")]);
 }
 
+/// Recorded on 2026-12-26: the `*` shows nothing of a location.
+#[test]
+fn an_object_of_all_columns_has_none_of_a_location() {
+    let f = recorded();
+    let object = "select to_json(object_construct";
+    for (sql, expected) in [
+        ("(*)) from @c/a.csv", "{} {}"),
+        ("(*)), $1 from @c/a.csv", "{}|1 {}|2"),
+        ("(s.*)) from @c/a.csv s", "{} {}"),
+        (
+            "(*)), s.$2 from t, @c/a.csv s where id = 1",
+            r#"{"ID":1,"NAME":"tone"}|one {"ID":1,"NAME":"tone"}|two"#,
+        ),
+        (
+            "(*)) from (select $1, $2 from @c/a.csv)",
+            r#"{"$1":"1","$2":"one"} {"$1":"2","$2":"two"}"#,
+        ),
+    ] {
+        assert_eq!(rows(&f, &format!("{object}{sql}")), expected, "{sql}");
+    }
+    let e = f.error("select object_construct(*) from t, t u, @c");
+    assert_eq!(e.code, "SNOWMOCK-0001");
+    let e = f.error("copy into t from (select $1, to_json(object_construct(*)) from @c/a.csv)");
+    assert_eq!(e.code, "SNOWMOCK-0001");
+}
+
 #[test]
 fn what_a_staged_location_does_not_have_fails() {
     let f = recorded();

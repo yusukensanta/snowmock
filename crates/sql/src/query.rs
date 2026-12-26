@@ -202,6 +202,10 @@ impl VisitorMut for Normalize<'_> {
                         id.value = id.value.to_ascii_lowercase();
                     }
                 }
+                // The visitor doesn't reach the name in `f(t.*)`.
+                if let Some(crate::star::Star::Of(table)) = crate::star::of_object(f) {
+                    canon_name(table);
+                }
             }
             Expr::Like {
                 escape_char: None,
@@ -1704,29 +1708,29 @@ impl QualifyWildcards<'_> {
                     select.projection.extend(self.expand_rename(item, &scope));
                 }
                 self.distinct_names(select, &scope);
+                // `t.*` as the engine knows the table: with its full name.
+                let in_full = |name: &mut ObjectName| {
+                    let written = parts(name);
+                    if matches!(written.as_slice(), [one] if scope.names.contains(one)) {
+                        return;
+                    }
+                    let mut tables = scope.tables.iter();
+                    if let Some(full) =
+                        tables.find(|t| t.len() > written.len() && t.ends_with(&written))
+                    {
+                        let idents = full.iter().map(|part| Ident::with_quote('"', part));
+                        *name = ObjectName::from(idents.collect::<Vec<_>>());
+                    }
+                };
                 for item in &mut select.projection {
-                    let SelectItem::QualifiedWildcard(
+                    if let SelectItem::QualifiedWildcard(
                         SelectItemQualifiedWildcardKind::ObjectName(name),
                         _,
                     ) = item
-                    else {
-                        continue;
-                    };
-                    let written = parts(name);
-                    if matches!(written.as_slice(), [one] if scope.names.contains(one)) {
-                        continue;
-                    }
-                    if let Some(full) = scope
-                        .tables
-                        .iter()
-                        .find(|full| full.len() > written.len() && full.ends_with(&written))
                     {
-                        *name = ObjectName::from(
-                            full.iter()
-                                .map(|part| Ident::with_quote('"', part))
-                                .collect::<Vec<_>>(),
-                        );
+                        in_full(name);
                     }
+                    crate::star::each_table(item, &in_full);
                 }
             }
             SetExpr::SetOperation { left, right, .. } => {
