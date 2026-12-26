@@ -3,9 +3,10 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
+use snowmock_core::stack::on_stack;
 use snowmock_core::{SfError, SfResult, Value};
 use snowmock_sql::stage::StageLocation;
-use snowmock_sql::{FileStatement, StatementText, execute_immediate, file_statements};
+use snowmock_sql::{FileStatement, StatementText, execute_immediate, file_statements, stack_size};
 
 use crate::catalog_exec::CatalogExec;
 use crate::variables::{self, Variables};
@@ -68,8 +69,12 @@ impl Service {
             let error = SfError::not_supported("a description of EXECUTE IMMEDIATE FROM");
             return Err(self.failed_early(session, error, mode));
         }
-        if session.running_file {
-            let error = SfError::not_supported("EXECUTE IMMEDIATE FROM in a script file");
+        // The statements of a file aren't held to what a block or a procedure
+        // may not do, such as the rights of an owner.
+        if session.running_file || session.blocks > 0 {
+            let error = SfError::not_supported(
+                "EXECUTE IMMEDIATE FROM in a script file, a block or a procedure",
+            );
             return Err(self.failed_early(session, error, mode));
         }
         let (name, statements) = match self.script_file(session, location) {
@@ -149,23 +154,9 @@ impl Service {
         let script = script.strip_prefix('\u{feff}').unwrap_or(&script);
         let parsed = file_statements(script).and_then(|statements| {
             for statement in &statements {
-                // Where it stands in the file, for the place of a syntax error.
-                let padded = format!(
-                    "{}{}{}",
-                    "\n".repeat(usize::try_from(statement.line - 1).unwrap_or(0)),
-                    " ".repeat(usize::try_from(statement.position).unwrap_or(0)),
-                    statement.text
-                );
-                // These are read elsewhere than by `compile`.
-                let word = snowmock_sql::first_word(&statement.text);
-                if matches!(word.as_deref(), Some("CALL" | "EXECUTE")) {
-                    continue;
-                }
-                if let Err(e) = snowmock_sql::compile(&padded)
-                    && e.code == "001003"
-                {
-                    return Err(e);
-                }
+                // A driver does these when it reads the statement it sent.
+                check(&statement.text)?;
+                syntax(statement)?;
             }
             Ok(statements)
         });
@@ -178,6 +169,35 @@ impl Service {
                 Err(e)
             }
         }
+    }
+}
+
+/// The syntax error of a statement of a file, at its place in the file.
+fn syntax(statement: &FileStatement) -> SfResult<()> {
+    let text = statement.text.as_str();
+    // These are rewritten, or read elsewhere, before they are compiled.
+    let word = snowmock_sql::first_word(text);
+    if matches!(word.as_deref(), Some("CALL" | "EXECUTE"))
+        || text.to_ascii_uppercase().contains("IDENTIFIER")
+        || text.contains('@') && text.contains("=>")
+    {
+        return Ok(());
+    }
+    // A deeply nested statement needs as much stack here as when it runs.
+    let compiled = |sql: &str| -> SfResult<()> {
+        on_stack(stack_size(sql), || snowmock_sql::compile(sql).map(drop))?
+    };
+    match compiled(text) {
+        Err(e) if e.code == "001003" => {
+            // Once more where it stands, for the place in the message.
+            let padded = format!(
+                "{}{}{text}",
+                "\n".repeat(usize::try_from(statement.line - 1).unwrap_or(0)),
+                " ".repeat(usize::try_from(statement.position).unwrap_or(0)),
+            );
+            compiled(&padded)
+        }
+        _ => Ok(()),
     }
 }
 
@@ -246,6 +266,47 @@ mod tests {
         );
         // The file's variables stay (recorded).
         assert_eq!(f.texts("select $v").concat(), ["a;b"]);
+    }
+
+    #[test]
+    fn a_file_can_do_no_more_than_its_statements() {
+        let f = staged();
+        for (name, content) in [
+            ("put.sql", "select 1;\nput file:///tmp/x.csv @s;\n"),
+            ("set.sql", "set made = 1;"),
+            (
+                "name.sql",
+                "set t = 'named';\ncreate table identifier($t) (x int);\n",
+            ),
+        ] {
+            f.put("PUT file:///x @s/y", name, content);
+        }
+        // Nothing runs of a file with what only a driver does.
+        assert_eq!(
+            f.error("execute immediate from @s/y/put.sql").code,
+            "SNOWMOCK-0001"
+        );
+        // A block or a procedure could get around what it may not do itself.
+        for sql in [
+            "execute immediate $$ begin execute immediate 'execute immediate from @s/y/set.sql'; \
+             end $$",
+        ] {
+            let e = f.error(sql);
+            assert!(
+                e.message
+                    .contains("EXECUTE IMMEDIATE FROM in a script file")
+                    || e.code == "SNOWMOCK-0001",
+                "{}: {}",
+                e.code,
+                e.message
+            );
+        }
+        assert_eq!(f.error("select $made").code, "002211");
+        f.run("execute immediate from @s/y/name.sql");
+        f.run("select * from named");
+        f.run("execute immediate 'execute immediate from @s/y/set.sql -- once /* more */'");
+        f.run("execute immediate from @s/y/set.sql /* {\"app\": \"x\"} */;");
+        assert_eq!(f.texts("select $made").concat(), ["1"]);
     }
 
     #[test]

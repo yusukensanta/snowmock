@@ -943,15 +943,15 @@ impl Service {
             .transpose()
             .map_err(|error| self.failed_early(session, error, mode))?;
         let binds = staged.as_ref().unwrap_or(binds);
+        let text = immediate::text(sql, binds, &session.variables)
+            .map_err(|error| self.failed_early(session, error, mode))?;
+        let sql = text.as_deref().unwrap_or(sql);
         if let Some(snowmock_sql::StatementText::File(location)) =
             snowmock_sql::execute_immediate(sql)
                 .map_err(|error| self.failed_early(session, error, mode))?
         {
             return self.run_file(session, &location, mode);
         }
-        let text = immediate::text(sql, binds, &session.variables)
-            .map_err(|error| self.failed_early(session, error, mode))?;
-        let sql = text.as_deref().unwrap_or(sql);
         if snowmock_sql::script::is_block(sql) {
             return self.block(session, sql, mode);
         }

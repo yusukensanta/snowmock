@@ -154,10 +154,15 @@ fn from_file(rest: &str) -> SfResult<StatementText> {
         let end = rest.find([' ', '\t', '\r', '\n', '(', ';']);
         rest.split_at(end.unwrap_or(rest.len()))
     };
-    if !after
-        .trim_matches(|c: char| c == ';' || c.is_whitespace())
-        .is_empty()
-    {
+    // Comments, such as a tool's query tag, may follow.
+    let bare = Tokenizer::new(&SnowflakeDialect {}, after)
+        .tokenize()
+        .is_ok_and(|tokens| {
+            tokens
+                .iter()
+                .all(|t| matches!(t, Token::Whitespace(_) | Token::SemiColon | Token::EOF))
+        });
+    if !bare {
         return Err(SfError::not_supported(
             "EXECUTE IMMEDIATE FROM with USING or other options",
         ));
@@ -187,10 +192,24 @@ pub fn file_statements(script: &str) -> SfResult<Vec<FileStatement>> {
     let tokens = Tokenizer::new(&SnowflakeDialect {}, script)
         .tokenize_with_location()
         .map_err(|_| SfError::not_supported("a script file that snowmock can't split"))?;
+    // Where each line starts, so that a long file is read once.
+    let lines: Vec<usize> = std::iter::once(0)
+        .chain(script.match_indices('\n').map(|(at, _)| at + 1))
+        .collect();
+    let offset = |token: &TokenWithSpan| {
+        let line = usize::try_from(token.span.start.line).unwrap_or(usize::MAX);
+        let column = usize::try_from(token.span.start.column).unwrap_or(usize::MAX);
+        let start = line.checked_sub(1).and_then(|at| lines.get(at));
+        let start = start.copied().unwrap_or(script.len());
+        let mut chars = script[start..].char_indices();
+        chars
+            .nth(column.saturating_sub(1))
+            .map_or(script.len(), |(at, _)| start + at)
+    };
     let mut statements = Vec::new();
     let mut first: Option<&TokenWithSpan> = None;
     let mut end = |first: &TokenWithSpan, to: usize| {
-        let text = script[offset(script, first)..to].trim_end().to_string();
+        let text = script[offset(first)..to].trim_end().to_string();
         statements.push(FileStatement {
             line: first.span.start.line,
             position: first.span.start.column.saturating_sub(1),
@@ -202,7 +221,7 @@ pub fn file_statements(script: &str) -> SfResult<Vec<FileStatement>> {
             Token::Whitespace(_) | Token::EOF => {}
             Token::SemiColon => {
                 if let Some(first) = first.take() {
-                    end(first, offset(script, token));
+                    end(first, offset(token));
                 }
             }
             _ => first = first.or(Some(token)),
