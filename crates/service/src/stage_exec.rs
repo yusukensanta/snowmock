@@ -1176,6 +1176,36 @@ fn take_date_formats(options: &mut Options) -> Vec<(String, String)> {
     taken
 }
 
+/// Refuses a `COPY` with formats of its file format that has to compute a
+/// DEFAULT which reads a text as a date or a time: Snowflake reads that one by
+/// the session's format.
+fn check_defaults(table: &Table, columns: &[&str]) -> SfResult<()> {
+    let reads = table.columns.iter().find(|c| {
+        !columns.contains(&c.name.as_str())
+            && c.default.as_ref().is_some_and(|default| {
+                let default = default.to_ascii_uppercase();
+                let temporal = matches!(
+                    c.ty,
+                    SfType::Date
+                        | SfType::Time { .. }
+                        | SfType::TimestampNtz { .. }
+                        | SfType::TimestampLtz { .. }
+                        | SfType::TimestampTz { .. }
+                );
+                default.contains('\'')
+                    && (temporal || default.contains("DATE") || default.contains("TIME"))
+            })
+    });
+    match reads {
+        Some(column) => Err(SfError::not_supported(format!(
+            "the DEFAULT of column {} beside a DATE_FORMAT, TIME_FORMAT or TIMESTAMP_FORMAT of \
+             the file format",
+            column.name
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Whether a transformation computes a value or writes a cast.
 fn computes(plan: &Plan) -> bool {
     matches!(plan, Plan::Items(sources) if sources
@@ -2266,6 +2296,9 @@ impl CatalogExec<'_> {
             copy.columns.iter().map(String::as_str).collect()
         };
         let typed = typed_columns(&table, &columns)?;
+        if in_formats {
+            check_defaults(&table, &columns)?;
+        }
         let formats = crate::formats(self.session_parameters);
         let plan = plan(copy, &options, &format, (&typed, &formats))?;
         // Snowflake reads what a transformation casts by the session's formats,
@@ -5144,6 +5177,14 @@ pub(crate) mod tests {
         for row in rows {
             assert_eq!(row, ["2026-12-25", "06:07:00", "2026-12-25 06:07:00.000"]);
         }
+        // A DEFAULT is read by the session's format on Snowflake (recorded),
+        // which one statement can't do beside the file format's.
+        f.run("create table dd (a date, e date default to_date('01/02/2026'), c timestamp default current_timestamp())");
+        let sql = format!("COPY INTO dd (a) FROM (SELECT $1 FROM @s/c/) {csv} ON_ERROR = CONTINUE");
+        assert_eq!(f.error(&sql).code, "SNOWMOCK-0001");
+        f.run(&format!(
+            "COPY INTO dd (a, e) FROM (SELECT $1, $1 FROM @s/c/) {csv} ON_ERROR = CONTINUE"
+        ));
         // The session's own formats are as before.
         assert_eq!(f.error("select '25/12/2026'::date").code, "100040");
         // A cast that a transformation writes reads by the session's format on
