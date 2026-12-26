@@ -338,6 +338,12 @@ fn grantee_of(key: &ObjectKey) -> Option<Grantee> {
     }
 }
 
+/// Puts `new` in the place of the grants on `key`.
+pub fn set_on(grants: &mut Vec<Grant>, key: &ObjectKey, new: Vec<Grant>) {
+    grants.retain(|g| !matches!(&g.on, Securable::Object(k) if k == key));
+    add_all(grants, new);
+}
+
 /// An object was created: no older grant is on it unless it is a role (one
 /// could be left by a `GRANT` that ran while the object was dropped), and the
 /// future grants for its type become grants on

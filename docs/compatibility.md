@@ -73,7 +73,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 - Not supported yet (`SNOWMOCK-0001`):
   - in a `MERGE`: a window function or an aggregate in a value, a random value or a sequence in a clause's condition, and with a `WHEN NOT MATCHED` clause a subquery in `ON` that depends on the source ([merge](internals/merge.md));
   - multi-table `INSERT`;
-  - `CLONE`, materialized and recursive views, and `COPY GRANTS`;
+  - `CLONE`, and materialized and recursive views;
   - `TIMESTAMP_TZ` columns holding data;
   - most `ALTER TABLE` actions, and `COMMENT ON DATABASE` or `SCHEMA` ([catalog](internals/catalog.md));
   - clauses after a table that the engine doesn't apply: Time Travel (`AT`, `BEFORE`), `CHANGES`, `SAMPLE` and `TABLESAMPLE`; and `CONNECT BY`. Until v0.14.13 they were ignored and the query read the whole current table (#354).
@@ -83,7 +83,7 @@ How far each Snowflake command and function is supported is tracked in `registry
   - `CREATE VIEW` doesn't check the query: a view over a missing table is created and fails when it is read (`002037`), where Snowflake rejects the `CREATE`. A view's columns follow its tables, where Snowflake fixes them at creation and then answers `002057`. `DESCRIBE` of a view plans its query too, so it fails when a table is gone; on Snowflake it still shows the columns.
   - A table and a view can share a name here, and the table is read; Snowflake refuses the second one (`001998`).
   - A view that reads a sequence, a session variable or staged files fails, and `SAMPLE` on a view is refused. All of these work on Snowflake.
-  - `CREATE TABLE … AS SELECT` with `CLUSTER BY`, `COPY GRANTS`, policies, tags, `CHANGE_TRACKING` and the retention and collation settings are `SNOWMOCK-0001`, and so are those clauses on `CREATE TABLE … LIKE`. `LIKE` doesn't take a view as its source.
+  - `CREATE TABLE … AS SELECT` with `CLUSTER BY`, policies, tags, `CHANGE_TRACKING` and the retention and collation settings are `SNOWMOCK-0001`, and so are those clauses on `CREATE TABLE … LIKE`. `LIKE` doesn't take a view as its source.
   - A CTAS that loses a race for its name leaves the files it wrote in the object store.
 - Context functions (`CURRENT_USER()`, …) work only in a plain `SELECT` that needs no table, not in a view or a `CREATE TABLE … AS SELECT`.
 - `MERGE`, `UPDATE` and `DELETE` ([merge](internals/merge.md)) write the whole table again. Their results and errors were compared with a real account on 2026-12-25, about 700 statements; a test replays them (`crates/service/tests/recorded/`). Where Snowflake doesn't define which of several source rows changes a target row, snowmock takes the first. An expression that fails while a new value is computed is reported without the table and the column.
@@ -122,10 +122,10 @@ How far each Snowflake command and function is supported is tracked in `registry
 - Secondary roles are bookkeeping too: `USE SECONDARY ROLES` changes what `CURRENT_SECONDARY_ROLES()` returns, and a list of roles is refused ([warehouses, roles and users](internals/warehouses-roles-users.md)).
 - Grants are bookkeeping ([grants](internals/grants.md)). `GRANT` and `REVOKE` change what `SHOW GRANTS` and the role views of `INFORMATION_SCHEMA` show and nothing else: any role can do anything.
   - `granted_by` is always the current role, and `REVOKE` removes a privilege whoever granted it.
-  - Fail with `SNOWMOCK-0001`: `GRANT OWNERSHIP ON FUTURE …` and of a system role, database roles, shares, privileges granted to users (#433), timed grants of a role, grants on functions and procedures (#432), `INCLUDE HIERARCHY`, `CREATE TABLE … COPY GRANTS` (#431), and a `REVOKE` without `CASCADE` of a privilege that was granted on (Snowflake fails too, with an error that isn't recorded).
+  - Fail with `SNOWMOCK-0001`: `GRANT OWNERSHIP ON FUTURE …` and of a system role, database roles, shares, privileges granted to users (#433), timed grants of a role, grants on functions and procedures (#432), `INCLUDE HIERARCHY`, and a `REVOKE` without `CASCADE` of a privilege that was granted on (Snowflake fails too, with an error that isn't recorded).
   - The system roles are granted to each other in Snowflake, and hold privileges from the start. snowmock doesn't list that, except in `APPLICABLE_ROLES` and `ENABLED_ROLES`, which know the grants between them.
   - Future grants, and what `ALL` means for a few kinds of object, follow the documentation, not a recording.
-  - Versions up to v0.14.13 lost an object's grants with `UNDROP` (#439). `CREATE OR REPLACE VIEW … COPY GRANTS` drops the view's grants (#431).
+  - Versions up to v0.14.13 lost an object's grants with `UNDROP` (#439). `COPY GRANTS` keeps the grants of a replaced object and takes those of a `LIKE` source (#431); what it does with future grants follows the documentation, not a recording ([grants](internals/grants.md)). Up to v0.14.13 `CREATE TABLE … COPY GRANTS` was `SNOWMOCK-0001` and a view dropped its grants.
 - Temporary tables belong to their session, hide a permanent table or a view of their name, and go when the session ends, as on Snowflake (recorded 2026-12-26; [catalog](internals/catalog.md)). Their data files stay in the data directory, as those of a dropped table do.
 - Object types without their own model are stored as written, without validating their properties. `SHOW` for them returns generic columns, and their runtime actions do nothing: tasks don't run, alerts don't fire, stages hold no files.
 - `SHOW COLUMNS` leaves out the columns of views, and fails for a view by name (`SNOWMOCK-0001`). `CLUSTER BY` and `DATA_RETENTION_TIME_IN_DAYS` in `CREATE TABLE` have no effect ([catalog](internals/catalog.md)).

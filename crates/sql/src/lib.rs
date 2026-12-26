@@ -371,6 +371,9 @@ pub enum ParamScope {
 /// A compiled statement.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Compiled {
+    /// A `CREATE ... COPY GRANTS`: the statement inside, whose object keeps
+    /// the grants of the one it replaces, or takes those of its source.
+    CopyGrants(Box<Compiled>),
     /// `SELECT <constants>` with no `FROM`: one row, computed without an engine.
     ConstSelect(Vec<ConstItem>),
     /// `CREATE [OR REPLACE] [TRANSIENT] DATABASE [IF NOT EXISTS] name [COMMENT = '...']`
