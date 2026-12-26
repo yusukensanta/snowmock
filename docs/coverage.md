@@ -2093,7 +2093,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`TIME_SLICE`](https://docs.snowflake.com/en/sql-reference/functions/time_slice) | Not supported |
 | [`TO_ARRAY`](https://docs.snowflake.com/en/sql-reference/functions/to_array) | Emulated |
 | [`TO_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/to_binary) | Emulated |
-| [`TO_BOOLEAN`](https://docs.snowflake.com/en/sql-reference/functions/to_boolean) | Not supported |
+| [`TO_BOOLEAN`](https://docs.snowflake.com/en/sql-reference/functions/to_boolean) | Emulated |
 | [`TO_CHAR , TO_VARCHAR`](https://docs.snowflake.com/en/sql-reference/functions/to_char) | Emulated |
 | [`TO_DATE , DATE`](https://docs.snowflake.com/en/sql-reference/functions/to_date) | Emulated |
 | [`TO_DECFLOAT`](https://docs.snowflake.com/en/sql-reference/functions/to_decfloat) | Not supported |
@@ -2129,7 +2129,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`TRY_HEX_DECODE_STRING`](https://docs.snowflake.com/en/sql-reference/functions/try_hex_decode_string) | Emulated |
 | [`TRY_PARSE_JSON`](https://docs.snowflake.com/en/sql-reference/functions/try_parse_json) | Emulated |
 | [`TRY_TO_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/try_to_binary) | Emulated |
-| [`TRY_TO_BOOLEAN`](https://docs.snowflake.com/en/sql-reference/functions/try_to_boolean) | Not supported |
+| [`TRY_TO_BOOLEAN`](https://docs.snowflake.com/en/sql-reference/functions/try_to_boolean) | Emulated |
 | [`TRY_TO_DATE`](https://docs.snowflake.com/en/sql-reference/functions/try_to_date) | Emulated |
 | [`TRY_TO_DECFLOAT`](https://docs.snowflake.com/en/sql-reference/functions/try_to_decfloat) | Not supported |
 | [`TRY_TO_DECIMAL, TRY_TO_NUMBER, TRY_TO_NUMERIC`](https://docs.snowflake.com/en/sql-reference/functions/try_to_decimal) | Not supported |
@@ -2159,7 +2159,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`UNTRIMMED_STRING_COUNT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_untrimmed_string_count) | Not supported |
 | [`UNTRIMMED_STRING_PERCENT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_untrimmed_string_percent) | Not supported |
 | [`UPPER`](https://docs.snowflake.com/en/sql-reference/functions/upper) | Emulated |
-| [`UUID_STRING`](https://docs.snowflake.com/en/sql-reference/functions/uuid_string) | Not supported |
+| [`UUID_STRING`](https://docs.snowflake.com/en/sql-reference/functions/uuid_string) | Emulated |
 | [`VALIDATE`](https://docs.snowflake.com/en/sql-reference/functions/validate) | Not supported |
 | [`VALIDATE_PIPE_LOAD`](https://docs.snowflake.com/en/sql-reference/functions/validate_pipe_load) | Not supported |
 | [`VARIANCE (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_variance) | Not supported |

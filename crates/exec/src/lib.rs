@@ -97,10 +97,12 @@ mod text_search;
 mod time_scale;
 mod timestamp_scale;
 mod timestamp_tz;
+mod to_boolean;
 mod ungrouped;
 mod unions;
 mod unique_keys;
 pub mod unload;
+mod uuid_string;
 mod value_windows;
 pub mod variant;
 mod week;
@@ -818,6 +820,7 @@ fn optimizer_rules(time_zone: &str) -> Vec<Arc<dyn OptimizerRule + Send + Sync>>
 fn first_planners(time: &StatementTime, date_part: &ScalarUDF) -> Vec<Arc<dyn ExprPlanner>> {
     vec![
         Arc::new(format_funcs::Planner::new(time)),
+        Arc::new(to_boolean::Planner),
         Arc::new(date_trunc::Planner::new(&time.time_zone, time.week_start)),
         Arc::new(week::Planner),
         Arc::new(date_part::Planner),
@@ -914,6 +917,8 @@ fn context(
         .chain(encodings::functions())
         .chain(text_funcs::functions())
         .chain(text_match::functions())
+        .chain(to_boolean::functions())
+        .chain([uuid_string::function()])
         .chain(ltz::functions(&time.time_zone))
         .chain(week::functions(time))
     {
