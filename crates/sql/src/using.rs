@@ -12,7 +12,11 @@
 //! The rewrite has to know which table gives a name. Where it doesn't (a table
 //! function, for one), it fails instead of guessing.
 //!
-//! A statement without such a join isn't touched.
+//! The options of a wildcard are applied here too, as this knows its columns: the
+//! engine ignores an `ILIKE`, and a `REPLACE` of a name it doesn't find (#351). A list
+//! with one of them is written out, and one with an `EXCLUDE` is checked.
+//!
+//! A statement without such a join or option isn't touched.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
@@ -37,10 +41,14 @@ use crate::query::{
     ColumnsOf, HIDDEN, SqlQuery, canon_ident, column_name, number_repeats, parts, refers_to,
     repeat_name,
 };
+use crate::unnamed::made_up_alias;
 
-/// Rewrites the `USING` and `NATURAL` joins of `query`, already normalised.
+/// Rewrites the `USING` and `NATURAL` joins of `query`, already normalised, and its
+/// wildcards with `ILIKE` or `REPLACE`.
 ///
 /// # Errors
+/// `001431` for a name in a wildcard's option that isn't among its columns, `001080`
+/// for a SELECT list left without any,
 /// `002004` for a key that a side doesn't have, `002025` for one listed twice,
 /// `002027` for an alias given to two tables, `002028` for a name that more than
 /// one column could mean, and not supported where the columns that decide aren't
@@ -52,7 +60,7 @@ pub(crate) fn rewrite(
     columns: &ColumnsOf<'_>,
     budget: &Budget,
 ) -> SfResult<()> {
-    if Visit::visit(&*query, &mut FindMerge).is_continue() {
+    if Visit::visit(&*query, &mut FindWork).is_continue() {
         return Ok(());
     }
     let mut rewriter = Rewriter {
@@ -67,6 +75,7 @@ pub(crate) fn rewrite(
         unnamed: 0,
         names: ReadBy::Nobody,
         named: false,
+        changed: false,
         budget,
     };
     let result = rewriter.query(query);
@@ -91,6 +100,39 @@ fn check_clauses(query: &Query) -> SfResult<()> {
         ));
     }
     Ok(())
+}
+
+/// The options of a wildcard.
+fn options(item: &SelectItem) -> Option<&WildcardAdditionalOptions> {
+    match item {
+        SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options) => Some(options),
+        _ => None,
+    }
+}
+
+/// Whether `item` is a wildcard that has to be written out, whatever its FROM.
+fn is_changed(item: &SelectItem) -> bool {
+    options(item).is_some_and(|o| o.opt_ilike.is_some() || o.opt_replace.is_some())
+}
+
+/// Stops at the first query that has to be rewritten.
+struct FindWork;
+
+impl Visitor for FindWork {
+    type Break = ();
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+        let excludes = |item: &SelectItem| options(item).is_some_and(|o| o.opt_exclude.is_some());
+        let mut items = select.projection.iter();
+        if items.any(|item| is_changed(item) || excludes(item)) {
+            return ControlFlow::Break(());
+        }
+        FindMerge.pre_visit_select(select)
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        FindMerge.pre_visit_table_factor(factor)
+    }
 }
 
 /// Stops at the first join that merges columns.
@@ -241,22 +283,29 @@ fn invalid_key(name: &str) -> SfError {
     )
 }
 
-const NOT_A_COLUMN: &str = "000904";
+const NOT_A_COLUMN: &str = "001431";
 
-/// What the engine's error becomes when a wildcard over one table excludes a
-/// column it doesn't have.
+/// An option of a wildcard names a column that the wildcard doesn't have.
 fn not_a_column(name: &str) -> SfError {
     SfError::new(
         NOT_A_COLUMN,
-        "42000",
-        format!("SQL compilation error: error line 0 at position 0\ninvalid identifier '{name}'"),
+        "42601",
+        format!("SQL compilation error:\ncolumn '{name}' does not exist"),
+    )
+}
+
+fn no_columns() -> SfError {
+    SfError::new(
+        "001080",
+        "42601",
+        "SQL compilation error: error line 1 at position 0\nSELECT with no columns",
     )
 }
 
 /// `name` can't be placed because the columns of a table aren't known.
 fn unknown(name: &str) -> SfError {
     SfError::not_supported(format!(
-        "the column {name} in a query with a USING or NATURAL join over a source whose columns aren't known"
+        "the column {name} over a source whose columns aren't known, in a query with a USING or NATURAL join or a wildcard with options"
     ))
 }
 
@@ -417,6 +466,8 @@ struct Rewriter<'a> {
     /// Whether the sources of the current FROM need a name, to write out a
     /// wildcard with.
     named: bool,
+    /// Whether the wildcards of the current SELECT are written out for their options.
+    changed: bool,
     /// The columns that keys of full joins became so far, and the others that were named.
     /// When they are too many, nothing more is written, and the rewrite fails.
     budget: &'a Budget,
@@ -538,7 +589,7 @@ impl Rewriter<'_> {
             return;
         };
         self.unnamed += 1;
-        let mut alias = new_alias(&format!("$USING{}", self.unnamed));
+        let mut alias = new_alias(&made_up_alias(self.unnamed));
         let projection = names
             .iter()
             .map(|column| SelectItem::ExprWithAlias {
@@ -571,7 +622,7 @@ impl Rewriter<'_> {
     ) {
         if alias.is_none() && (self.named || names.is_some()) {
             self.unnamed += 1;
-            *alias = Some(new_alias(&format!("$USING{}", self.unnamed)));
+            *alias = Some(new_alias(&made_up_alias(self.unnamed)));
         }
         if let (Some(alias), Some(names)) = (alias, names)
             && alias.columns.is_empty()
@@ -702,8 +753,10 @@ impl Rewriter<'_> {
             .projection
             .iter()
             .any(|item| item_alias(item).is_none());
-        let written_out = merged || (wildcard && read_by != ReadBy::Nobody);
+        let changed = select.projection.iter().any(is_changed);
+        let written_out = merged || changed || (wildcard && read_by != ReadBy::Nobody);
         let around = std::mem::replace(&mut self.named, written_out);
+        let around_changed = std::mem::replace(&mut self.changed, changed);
         let first = self.sources.len();
         let mut entries = Vec::new();
         for tables in &mut from {
@@ -711,6 +764,7 @@ impl Rewriter<'_> {
             entries.push(given);
         }
         self.named = around;
+        self.changed = around_changed;
         let sources = first..self.sources.len();
         if merged {
             self.check_names(sources.clone())?;
@@ -725,7 +779,7 @@ impl Rewriter<'_> {
         self.visit(select)?;
         select.from = from;
 
-        let names = self.expand(&mut select.projection, merged, read_by, sources)?;
+        let names = self.expand(&mut select.projection, merged || changed, read_by, sources)?;
         let outputs = Outputs {
             distinct: select.distinct.is_some(),
             grouped: !matches!(&select.group_by, GroupByExpr::Expressions(by, _) if by.is_empty()),
@@ -748,13 +802,13 @@ impl Rewriter<'_> {
         Ok((names.map(distinct), outputs))
     }
 
-    /// Expands the wildcards of a SELECT list whose FROM merges, or that repeats
-    /// a name the query around it could read: the engine has other names for
+    /// Expands the wildcards of a SELECT list that has to be written out (`write`), or
+    /// that repeats a name the query around it could read: the engine has other names for
     /// the repeats in a wildcard. Returns the names the list gives, when known.
     fn expand(
         &self,
         projection: &mut Vec<SelectItem>,
-        merged: bool,
+        write: bool,
         read_by: ReadBy,
         sources: std::ops::Range<usize>,
     ) -> SfResult<Option<Vec<String>>> {
@@ -773,10 +827,10 @@ impl Rewriter<'_> {
                     .map(|source| (self.of(source), options)),
                 _ => None,
             };
-            // Outside a FROM that merges, only the names are of interest, and
-            // options that can't be applied make them unknown.
+            // Otherwise only the names are of interest, and options that can't be
+            // applied make them unknown.
             let list = match list {
-                Some((list, options)) if merged => Some(apply(list, options)?),
+                Some((list, options)) if write => Some(apply(list, options)?),
                 Some((list, options)) => match apply(list, options) {
                     Err(e) if [NOT_A_COLUMN, "002028"].contains(&&*e.code) => return Err(e),
                     applied => applied.ok(),
@@ -817,10 +871,13 @@ impl Rewriter<'_> {
                 }
             }
         }
+        if names.as_ref().is_some_and(Vec::is_empty) {
+            return Err(no_columns());
+        }
         if !wildcards {
             return Ok(names);
         }
-        if merged {
+        if write {
             *projection = number_repeats(items.map_err(|name| unknown(&name))?);
         } else if read_by != ReadBy::Nobody
             && names.as_ref().is_some_and(|n| distinct(n.clone()) != *n)
@@ -1129,7 +1186,7 @@ impl Rewriter<'_> {
                 alias,
                 args: None,
                 ..
-            } => self.table(name, alias, merged),
+            } => self.table(name, alias, merged || self.changed),
             TableFactor::Derived {
                 lateral,
                 subquery,
@@ -1225,7 +1282,7 @@ impl Rewriter<'_> {
     }
 
     /// A table or a CTE.
-    fn table(&self, name: &ObjectName, alias: &mut Option<TableAlias>, merged: bool) -> Source {
+    fn table(&self, name: &ObjectName, alias: &mut Option<TableAlias>, qualified: bool) -> Source {
         let written = parts(name);
         let aliased = alias.is_some();
         let cte = match written.as_slice() {
@@ -1234,7 +1291,7 @@ impl Rewriter<'_> {
         };
         let (full, columns) = match cte {
             Some((cte, columns)) => {
-                if merged && alias.is_none() {
+                if qualified && alias.is_none() {
                     // The engine can't qualify the columns of a recursive CTE by
                     // its name inside the CTE itself, only by an alias (#352).
                     *alias = Some(new_alias(cte));
@@ -1517,20 +1574,108 @@ fn distinct(names: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+/// A part of the pattern of a wildcard's `ILIKE`.
+#[derive(PartialEq)]
+enum Like {
+    Any,
+    One,
+    Char(char),
+}
+
+/// The parts of `pattern`, in upper case. A backslash takes `%` and `_` for themselves.
+fn like_pattern(pattern: &str) -> Vec<Like> {
+    let mut parts = Vec::new();
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '%' => parts.push(Like::Any),
+            '_' => parts.push(Like::One),
+            c => {
+                let c = if c == '\\' {
+                    chars.next().unwrap_or(c)
+                } else {
+                    c
+                };
+                parts.extend(c.to_uppercase().map(Like::Char));
+            }
+        }
+    }
+    parts
+}
+
+fn is_like(pattern: &[Like], name: &str) -> bool {
+    let name: Vec<char> = name.chars().flat_map(char::to_uppercase).collect();
+    // For each number of characters, whether the parts so far match them.
+    let mut matched = vec![false; name.len() + 1];
+    matched[0] = true;
+    for part in pattern {
+        if *part == Like::Any {
+            for end in 1..matched.len() {
+                matched[end] |= matched[end - 1];
+            }
+            continue;
+        }
+        for end in (1..matched.len()).rev() {
+            matched[end] = matched[end - 1]
+                && match part {
+                    Like::Char(c) => *c == name[end - 1],
+                    _ => true,
+                };
+        }
+        matched[0] = false;
+    }
+    matched[name.len()]
+}
+
+/// Leaves the columns whose names match `pattern`.
+fn keep_like(list: &mut Vec<Item>, pattern: &str) {
+    let pattern = like_pattern(pattern);
+    list.retain(|item| match item {
+        Item::Column { name, .. } => is_like(&pattern, name),
+        Item::Wildcard(_) => true,
+    });
+}
+
+/// The new values that a `REPLACE` gives, by the columns' names.
+fn replacements(options: &WildcardAdditionalOptions) -> SfResult<BTreeMap<String, &Expr>> {
+    let mut replaced = BTreeMap::new();
+    for item in options.opt_replace.iter().flat_map(|r| &r.items) {
+        let mut id = item.column_name.clone();
+        canon_ident(&mut id);
+        if replaced.contains_key(&id.value) {
+            return Err(SfError::new(
+                "002025",
+                "42S21",
+                format!(
+                    "SQL compilation error:\nduplicate column name '{}'",
+                    id.value
+                ),
+            ));
+        }
+        replaced.insert(id.value, &item.expr);
+    }
+    Ok(replaced)
+}
+
 /// The columns of a wildcard with its options applied.
 fn apply(list: Option<Vec<Item>>, options: &WildcardAdditionalOptions) -> SfResult<Vec<Item>> {
     let unsupported = |what: &str| {
-        SfError::not_supported(format!("{what} in a wildcard over a USING or NATURAL join"))
+        SfError::not_supported(format!(
+            "{what} in a wildcard over a USING or NATURAL join, or with ILIKE or REPLACE"
+        ))
     };
-    if options.opt_ilike.is_some() {
-        return Err(unsupported("ILIKE"));
-    }
     if options.opt_except.is_some() || options.opt_alias.is_some() {
         return Err(unsupported("EXCEPT or AS"));
     }
-    let Some(list) = list else {
+    let Some(mut list) = list else {
         return Err(unsupported("a table without a name"));
     };
+    if let Some(ilike) = &options.opt_ilike {
+        if list.iter().any(|item| matches!(item, Item::Wildcard(_))) {
+            return Err(unsupported("ILIKE over columns that aren't known"));
+        }
+        keep_like(&mut list, &ilike.pattern);
+    }
     let excluded = match &options.opt_exclude {
         Some(ExcludeSelectItem::Single(name)) => std::slice::from_ref(name),
         Some(ExcludeSelectItem::Multiple(names)) => names,
@@ -1553,12 +1698,7 @@ fn apply(list: Option<Vec<Item>>, options: &WildcardAdditionalOptions) -> SfResu
             .collect(),
         None => BTreeMap::new(),
     };
-    let mut replaced: BTreeMap<String, &Expr> = BTreeMap::new();
-    for item in options.opt_replace.iter().flat_map(|r| &r.items) {
-        let mut id = item.column_name.clone();
-        canon_ident(&mut id);
-        replaced.insert(id.value, &item.expr);
-    }
+    let replaced = replacements(options)?;
     let named: BTreeSet<&String> = excluded
         .iter()
         .chain(renamed.keys())
@@ -1586,21 +1726,11 @@ fn apply(list: Option<Vec<Item>>, options: &WildcardAdditionalOptions) -> SfResu
         return Err(ambiguous(name));
     }
     if let Some((name, _)) = seen.iter().find(|(_, count)| **count == 0) {
-        if excluded.contains(*name) {
-            return Err(not_a_column(name));
-        }
-        // The engine would ignore a REPLACE of it.
-        return Err(unsupported(&format!(
-            "RENAME or REPLACE of {name}, which isn't a column,"
-        )));
+        return Err(not_a_column(name));
     }
-    if let Some(name) = excluded
-        .iter()
-        .find(|name| renamed.contains_key(*name) || replaced.contains_key(*name))
-    {
-        return Err(unsupported(&format!(
-            "RENAME or REPLACE of {name}, which is excluded,"
-        )));
+    let mut changed = renamed.keys().chain(replaced.keys());
+    if let Some(name) = changed.find(|name| excluded.contains(*name)) {
+        return Err(not_a_column(name));
     }
     Ok(list
         .into_iter()
@@ -1753,7 +1883,7 @@ impl VisitorMut for Names<'_, '_> {
             // A parameter could have the name of a key.
             Expr::Lambda(_) => {
                 return ControlFlow::Break(SfError::not_supported(
-                    "a lambda in a query with a USING or NATURAL join",
+                    "a lambda in a query with a USING or NATURAL join or a wildcard with options",
                 ));
             }
             _ => {}
@@ -1977,8 +2107,8 @@ mod tests {
             (
                 "((select id from a full join z using (id) order by z.id) limit 2) order by id",
                 format!(
-                    "(SELECT $USING1.ID AS ID FROM ((SELECT {key} AS ID\u{1f}0 {join} \
-                     ORDER BY Z.ID) LIMIT 2) AS $USING1 (ID)) ORDER BY ID"
+                    "(SELECT \u{1f}q01.ID AS ID FROM ((SELECT {key} AS ID\u{1f}0 {join} \
+                     ORDER BY Z.ID) LIMIT 2) AS \u{1f}q01 (ID)) ORDER BY ID"
                 ),
             ),
             (
@@ -1991,7 +2121,7 @@ mod tests {
             (
                 "select id from ((select id from a full join z using (id) order by z.id) limit 2)",
                 format!(
-                    "SELECT ID AS ID FROM ((SELECT {key} AS ID\u{1f}0 {join} ORDER BY Z.ID) LIMIT 2) AS $USING1 (ID)"
+                    "SELECT ID AS ID FROM ((SELECT {key} AS ID\u{1f}0 {join} ORDER BY Z.ID) LIMIT 2) AS \u{1f}q01 (ID)"
                 ),
             ),
             // Nothing outside reads the names of these.
@@ -2058,8 +2188,8 @@ mod tests {
             (
                 "select * from (select * from (select * from a join z on a.id = z.id)) q natural join w",
                 format!(
-                    "SELECT {list}, W.W AS W FROM (SELECT $USING1.ID AS ID, $USING1.X AS X, \
-                     $USING1.ID\u{1f}2 AS ID\u{1f}2, $USING1.Y AS Y FROM ({q}) AS $USING1) Q JOIN W ON true"
+                    "SELECT {list}, W.W AS W FROM (SELECT \u{1f}q01.ID AS ID, \u{1f}q01.X AS X, \
+                     \u{1f}q01.ID\u{1f}2 AS ID\u{1f}2, \u{1f}q01.Y AS Y FROM ({q}) AS \u{1f}q01) Q JOIN W ON true"
                 ),
             ),
             // The engine compares the sides of these by name.
@@ -2175,7 +2305,7 @@ mod tests {
                 "000989",
             ),
             // As over one table.
-            ("select * exclude (nope) from a join z using (id)", "000904"),
+            ("select * exclude (nope) from a join z using (id)", "001431"),
             // In a CTE of such a statement too.
             (
                 "with r as (select * from a join z on a.id = z.id), s as (select * exclude (id) from r) \
@@ -2184,22 +2314,18 @@ mod tests {
             ),
             (
                 "select * from (select * exclude (nope) from (select * from a)) q natural join z",
-                "000904",
+                "001431",
             ),
             ("select * from a join z using (id, id)", "002025"),
             ("select * from a join z using (w.nope)", "002004"),
-            (
-                "select * ilike 'x' from a join z using (id)",
-                "SNOWMOCK-0001",
-            ),
-            // The engine would ignore the REPLACE.
+            ("select * ilike 'nope' from a join z using (id)", "001080"),
             (
                 "select * replace (0 as nope) from a join z using (id)",
-                "SNOWMOCK-0001",
+                "001431",
             ),
             (
                 "select * exclude (x) replace (0 as x) from a join z using (id)",
-                "SNOWMOCK-0001",
+                "001431",
             ),
             (
                 "select * exclude (z.x) from a join z using (id)",
@@ -2212,6 +2338,31 @@ mod tests {
             ),
         ] {
             assert_eq!(code(sql), want, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_wildcards_ilike_takes_any_case_and_escapes() {
+        for (pattern, name, want) in [
+            ("%id%", "X_ID", true),
+            ("ID", "X_ID", false),
+            ("low", "low", true),
+            ("LOW", "low", true),
+            ("_", "X", true),
+            ("_", "ID", false),
+            ("", "X", false),
+            ("%", "X", true),
+            ("x\\_id", "X_ID", true),
+            ("x\\_id", "XAID", false),
+            ("x_id", "XAID", true),
+            ("%a%b", "ACABB", true),
+            ("%a%b", "ACABC", false),
+        ] {
+            assert_eq!(
+                super::is_like(&super::like_pattern(pattern), name),
+                want,
+                "{pattern} {name}"
+            );
         }
     }
 
