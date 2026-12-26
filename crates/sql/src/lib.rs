@@ -20,6 +20,7 @@
 //! Anything else is reported as not supported, with a Snowflake-style error.
 
 mod ambiguous;
+mod comment;
 mod ctes;
 mod ddl;
 mod default_value;
@@ -217,6 +218,22 @@ pub enum TableChange {
     },
     /// `DROP CONSTRAINT <name>`, or `DROP PRIMARY KEY` for `None`.
     DropConstraint(Option<String>),
+    /// `SET COMMENT = '…'`, `UNSET COMMENT`, or `COMMENT ON TABLE`.
+    SetComment(Option<String>),
+    /// `ALTER [COLUMN] <c> COMMENT '…' [, …]`, or `COMMENT ON COLUMN`.
+    CommentColumns(Vec<ColumnComment>),
+}
+
+/// A new comment of a table's column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnComment {
+    /// The column.
+    pub column: String,
+    /// The comment; `None` removes it.
+    pub comment: Option<String>,
+    /// Line and position of the column's name in an `ALTER TABLE`; `None` for
+    /// `COMMENT ON COLUMN`, which has other errors.
+    pub at: Option<(u64, u64)>,
 }
 
 /// A key that a statement gives a table.

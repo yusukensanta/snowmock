@@ -1,0 +1,306 @@
+//! `DATEADD` and `DATEDIFF` as Snowflake answered them: every call of
+//! `tests/recorded_dates/*.txt` runs again here, and its value, type or error has to
+//! be the recorded one.
+//!
+//! A line is `<call> => <answer>`: the value as text (`-` for NULL) and what
+//! `SYSTEM$TYPEOF` says of its type, where that was asked; or `ERR <code> <SQLSTATE>
+//! <message>`, or only the code. The place of an error and the arguments in the
+//! brackets of a message about their number are not compared. A line that starts with
+//! `!` is a statement for the session. Where snowmock answers something else,
+//! `snowmock: ` and its answer are on the next line: these are the known differences.
+//!
+//! Recorded on 2026-12-26, in blocks that ran `SELECT <call>` for each.
+//! `SNOWMOCK_RECORDED=print` prints every difference instead of failing.
+
+#![allow(clippy::unwrap_used)]
+
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use snowmock_core::{SfError, SfType, Timestamp, Value, VirtualClock};
+use snowmock_service::{Credentials, RequestedContext, Service};
+
+/// The part of a recorded answer that [`answer`] gives.
+fn compared(recorded: &str) -> String {
+    let mut text = recorded.to_string();
+    if text.starts_with("ERR SNOWMOCK-") {
+        // The engine's own words, which an update of it can change.
+        return text[4..].split(' ').next().unwrap().to_string();
+    }
+    if !text.starts_with("ERR ") {
+        // How the value is stored.
+        if text.ends_with(']') {
+            text.truncate(text.rfind('[').unwrap());
+        }
+        return text;
+    }
+    if let Some(at) = text.find("error line ") {
+        let end = text[at..].find("\\n").unwrap_or(text.len() - at);
+        text.replace_range(at..at + end, "error line");
+    }
+    if let Some(start) = text.find("arguments for function [") {
+        let name = start + "arguments for function [".len();
+        if let (Some(open), Some(close)) = (text[name..].find('('), text.rfind(']'))
+            && name + open < close
+        {
+            text.replace_range(name + open..close, "");
+        }
+    }
+    text
+}
+
+fn answer(svc: &Service, token: &str, call: &str) -> String {
+    let error = |e: &SfError| {
+        let code = e.code.trim_start_matches('0');
+        format!("ERR {code} {} {}", e.sqlstate, e.message).replace('\n', "\\n")
+    };
+    let ty = match svc.execute(token, &format!("select {call} r")) {
+        Ok(out) => match (out.columns[0].ty, &out.rows[0][0]) {
+            // An untyped NULL.
+            (SfType::Varchar { .. }, Value::Null) => "NULL".to_string(),
+            // Not to be had as text yet.
+            (
+                ty,
+                Value::TimestampTz {
+                    nanos,
+                    offset_minutes,
+                },
+            ) => {
+                let text = with_offset(*nanos, i128::from(*offset_minutes));
+                return format!("{text} {ty}");
+            }
+            (ty, _) => ty.to_string(),
+        },
+        Err(e) => return error(&e.error),
+    };
+    match svc.execute(token, &format!("select ({call})::varchar r")) {
+        Ok(out) => match &out.rows[0][0] {
+            Value::Null => format!("- {ty}"),
+            Value::Text(text) => format!("{text} {ty}"),
+            other => panic!("{call}: {other:?}"),
+        },
+        Err(e) => error(&e.error),
+    }
+}
+
+/// `2024-02-29 10:00:00.000 +0530`, for a day of 2024.
+fn with_offset(instant: i128, minutes: i128) -> String {
+    let millis = instant / 1_000_000 + minutes * 60_000;
+    // 2024-01-01 is day 19723.
+    let mut day = millis.div_euclid(86_400_000) - 19_723 + 1;
+    let mut month = 1;
+    for length in [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] {
+        if day <= length {
+            break;
+        }
+        day -= length;
+        month += 1;
+    }
+    let of_day = millis.rem_euclid(86_400_000);
+    let sign = if minutes < 0 { '-' } else { '+' };
+    format!(
+        "2024-{month:02}-{day:02} {:02}:{:02}:{:02}.{:03} {sign}{:02}{:02}",
+        of_day / 3_600_000,
+        of_day / 60_000 % 60,
+        of_day / 1000 % 60,
+        of_day % 1000,
+        minutes.abs() / 60,
+        minutes.abs() % 60
+    )
+}
+
+fn session() -> (Service, String) {
+    // 2024-03-10 12:00 in UTC.
+    let now = Timestamp::from_micros(1_710_072_000_000_000);
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(now)));
+    let credentials = Credentials {
+        account: Some("acme".into()),
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    (svc, token)
+}
+
+fn replay(name: &str, script: &str) {
+    let (svc, token) = session();
+    let mut wrong = String::new();
+    let mut lines = script.lines().peekable();
+    while let Some(line) = lines.next() {
+        if let Some(statement) = line.strip_prefix('!') {
+            if let Err(e) = svc.execute(&token, statement) {
+                panic!("{statement}: {}", e.error);
+            }
+            continue;
+        }
+        let (call, recorded) = line.split_once(" => ").unwrap();
+        let recorded = compared(recorded);
+        let differs = lines.next_if(|l| l.starts_with("snowmock: "));
+        let expected = differs.map_or(recorded.clone(), |l| compared(&l["snowmock: ".len()..]));
+        let full = answer(&svc, &token, call);
+        let got = compared(&full);
+        // The type wasn't asked for, or the message.
+        let same = |wanted: &str| got == wanted || got.starts_with(&format!("{wanted} "));
+        if !same(&expected) || (differs.is_some() && same(&recorded)) {
+            writeln!(wrong, "{line}\nsnowmock: {full}").unwrap();
+        }
+    }
+    if std::env::var("SNOWMOCK_RECORDED").is_ok_and(|v| v == "print") {
+        println!("{wrong}");
+        return;
+    }
+    assert!(wrong.is_empty(), "{name}:\n{wrong}");
+}
+
+#[test]
+fn date_add() {
+    replay("date_add", include_str!("recorded_dates/date_add.txt"));
+}
+
+/// The first column of `sql`'s rows, `-` for NULL.
+fn column(svc: &Service, token: &str, sql: &str) -> Vec<String> {
+    match svc.execute(token, sql) {
+        Ok(out) => out
+            .rows
+            .iter()
+            .map(|row| match &row[0] {
+                Value::Null => "-".to_string(),
+                Value::Text(text) => text.clone(),
+                Value::Number { unscaled, scale: 0 } => unscaled.to_string(),
+                other => format!("{other:?}"),
+            })
+            .collect(),
+        Err(e) => panic!("{sql}: {}", e.error),
+    }
+}
+
+/// The same rules over columns, where the amounts and values differ by row.
+#[test]
+fn over_columns() {
+    let (svc, token) = session();
+    for sql in [
+        "alter session set timezone = 'America/Los_Angeles'",
+        "create database d",
+        "create table t (id int, n int, d date, l timestamp_ltz, v variant, c time)",
+        "insert into t select column1, column2, column3, column4, parse_json(column5), column6 \
+         from values (1, 1, '2024-01-31', '2024-03-09 02:30:00', '\"2024-02-28\"', '23:30:00'), \
+         (2, -1, '2024-03-31', '2024-03-11 02:30:00', '\"2023-02-28\"', '00:10:00'), \
+         (3, null, '2024-05-31', '2024-05-31 02:30:00', '\"2024-02-28\"', '10:00:00'), \
+         (4, 1, null, null, null, null)",
+    ] {
+        column(&svc, &token, sql);
+    }
+    let check = |call: &str, want: [&str; 4]| {
+        let sql = format!("select ({call})::varchar from t order by id");
+        assert_eq!(column(&svc, &token, &sql), want, "{call}");
+    };
+    check(
+        "dateadd(month, n, d)",
+        ["2024-02-29", "2024-02-29", "-", "-"],
+    );
+    // Each as the recorded call with constants.
+    check(
+        "dateadd(day, n, l)",
+        [
+            "2024-03-10 01:30:00.000 -0800",
+            "2024-03-10 03:30:00.000 -0700",
+            "-",
+            "-",
+        ],
+    );
+    check(
+        "dateadd(day, n, v)",
+        [
+            "2024-02-29 00:00:00.000",
+            "2023-02-27 00:00:00.000",
+            "-",
+            "-",
+        ],
+    );
+    check("dateadd(hour, n, c)", ["00:30:00", "23:10:00", "-", "-"]);
+    check("datediff(day, d, l)", ["38", "-20", "0", "-"]);
+    check(
+        "datediff(month, '2024-01-01'::date, d)",
+        ["0", "2", "4", "-"],
+    );
+    // The end of a row that is still valid, in a dbt snapshot.
+    let end = "coalesce(iff(id = 1, null, d), '9999-12-31'::date)";
+    check(
+        &format!("datediff(day, l, {end})"),
+        ["2913105", "20", "0", "-"],
+    );
+    let sql = "select max(id) from t group by dateadd(day, 7 * n, d) \
+               having dateadd(day, 7 * n, d) > dateadd(year, -1, current_date()) \
+               order by dateadd(day, 7 * n, d)";
+    assert_eq!(column(&svc, &token, sql), ["1", "2"]);
+}
+
+/// `WHERE d >= DATEADD(day, -7, CURRENT_DATE())` reads only the partitions that
+/// can have such a day.
+#[test]
+fn a_filter_with_dateadd_skips_partitions() {
+    let (svc, token) = session();
+    for sql in [
+        "alter session set timezone = 'UTC'",
+        "create database d",
+        "create table t (d date, s timestamp_ntz)",
+        "insert into t values ('2024-01-01', '2024-01-01 10:00:00')",
+        "insert into t values ('2024-03-02', '2024-03-02 23:59:59')",
+        "insert into t values ('2024-03-03', '2024-03-03 00:00:00')",
+        "insert into t values ('2024-03-10', '2024-03-10 11:00:00'), (null, null)",
+    ] {
+        column(&svc, &token, sql);
+    }
+    for (filter, rows, scanned) in [
+        ("d >= dateadd(day, -7, current_date())", "2", 2),
+        ("d > dateadd('week', -1, current_date())", "1", 1),
+        ("d < dateadd(month, -2, current_date())", "1", 1),
+        ("s >= dateadd(day, -7, current_date())", "2", 2),
+        (
+            "s >= dateadd(hour, -1, current_timestamp()::timestamp_ntz)",
+            "1",
+            1,
+        ),
+        (
+            "d between dateadd(day, -8, current_date()) and dateadd(day, -7, current_date())",
+            "2",
+            2,
+        ),
+        // A call of the column says nothing about the partition.
+        ("dateadd(day, 7, d) >= current_date()", "2", 4),
+        ("datediff(day, d, current_date()) <= 7", "2", 4),
+    ] {
+        let sql = format!("select count(*) from t where {filter}");
+        let out = match svc.execute(&token, &sql) {
+            Ok(out) => out,
+            Err(e) => panic!("{sql}: {}", e.error),
+        };
+        assert_eq!(column(&svc, &token, &sql), [rows], "{filter}");
+        assert_eq!(out.scan.unwrap().partitions_scanned, scanned, "{filter}");
+    }
+}
+
+/// The same for a day after a time that the clock skips a day later: the wall
+/// clock of the constant is an hour earlier than that of the row before it.
+#[test]
+fn a_filter_across_a_clock_change_skips_partitions() {
+    let (svc, token) = session();
+    for sql in [
+        "alter session set timezone = 'America/Los_Angeles'",
+        "create database d",
+        "create table t (s timestamp_ltz)",
+        "insert into t values ('2024-03-09 02:30:00')",
+        "insert into t values ('2024-03-10 01:29:59')",
+        "insert into t values ('2024-03-10 01:30:00')",
+        "insert into t values ('2024-03-10 03:00:00')",
+    ] {
+        column(&svc, &token, sql);
+    }
+    let day_later = "dateadd(day, 1, '2024-03-09 02:30:00'::timestamp_ltz)";
+    for (filter, count) in [(">=", 2), ("<", 2), ("=", 1)] {
+        let sql = format!("select count(*) from t where s {filter} {day_later}");
+        let out = svc.execute(&token, &sql).ok().unwrap();
+        assert_eq!(out.scan.unwrap().partitions_scanned, count, "{filter}");
+        assert_eq!(column(&svc, &token, &sql), [count.to_string()], "{filter}");
+    }
+}

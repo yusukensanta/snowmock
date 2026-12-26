@@ -47,6 +47,7 @@ References: [POSITION](https://docs.snowflake.com/en/sql-reference/functions/pos
 
 ## Differences
 
+- `s::INT > 1 AND SQUARE(n) > 1` runs if `n` excludes the rows with a bad `s`. Snowflake converts first and fails with `100038` (recorded 2026-12-26).
 - `ZEROIFNULL(COUNT(x))` is a `NUMBER(38,0)`, on Snowflake a `NUMBER(18,0)`, as everywhere a count is used ([arithmetic](arithmetic.md)). `NULLIFZERO(NULL)` has the type `VARCHAR`, as `NULL` itself.
 - The numbers of `RANDOM` with a seed aren't Snowflake's. `SUM(RANDOM(1))` failed there with an internal error (`000603`) and works here.
 - Without a seed, a CTE with `RANDOM()` that is read twice has other numbers in each reading. On Snowflake both have the same.

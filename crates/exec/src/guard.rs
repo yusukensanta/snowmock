@@ -817,7 +817,9 @@ fn is_strict(name: &str) -> bool {
         || FUNCTIONS.iter().any(|f| f.0 == name)
 }
 
-const STRICT: [&str; 26] = [
+const STRICT: [&str; 28] = [
+    "snowmock_compared_day",
+    "snowmock_midnight",
     "snowmock_div0",
     "snowmock_zulu",
     "snowmock_text",
@@ -1230,13 +1232,15 @@ fn guard_first(filter: Filter) -> Result<Transformed<LogicalPlan>> {
 
 /// Functions that have a result for all arguments and that Snowflake evaluates
 /// where they are written.
-const PLAIN: [&str; 43] = [
+const PLAIN: [&str; 45] = [
     BETWEEN,
     chains::AND,
     chains::OR,
     chains::AND_IS_TRUE,
     chains::OR_IS_TRUE,
     "snowmock_text",
+    "snowmock_compared_day",
+    "snowmock_midnight",
     "snowmock_try_ltz_cast",
     EARLY,
     "coalesce",
@@ -1499,6 +1503,8 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         "split_part" if call.args().get(2).is_some_and(nonzero) => Class::Text,
         "snowmock_divide" | "snowmock_modulo" | "split_part" => Class::Domain,
         "acos" | "asin" => Class::Angle,
+        // It has a result for every divisor.
+        "snowmock_float_div0" => Class::Plain,
         _ if domains::is_one(name) => Class::Domain,
         _ if domains::is_tried(name) => Class::Plain,
         // With digits to spare the result fits.
