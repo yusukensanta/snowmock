@@ -840,6 +840,15 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         if ty.signature {
             let (details, written) = routine_details(c.clone());
             let is_sql = (details.get(routine::LANGUAGE)).is_none_or(|language| language == "SQL");
+            // What Snowpark's `udf.register` and `sproc.register` make for the
+            // session: it could only be called, which snowmock can't do.
+            let temporary = modifiers.iter().any(|m| m == "TEMPORARY" || m == "TEMP");
+            if temporary && (details.get(routine::LANGUAGE)).is_some_and(|l| l == "PYTHON") {
+                return Err(SfError::not_supported(format!(
+                    "a temporary {} in Python",
+                    ty.name.to_ascii_lowercase()
+                )));
+            }
             if ty.name == "PROCEDURE"
                 && is_sql
                 && let Some(body) = details.get(routine::BODY)

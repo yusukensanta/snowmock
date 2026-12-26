@@ -58,6 +58,7 @@
         'snowflakedb/snowflake',
         'dbt-core',
         'dbt-snowflake',
+        'snowflake-snowpark-python',
       ],
       labels: ['dependencies', 'area:clients', 'run-conformance'],
       schedule: ['at any time'],

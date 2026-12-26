@@ -887,6 +887,7 @@ pub fn creates_table(sql: &str) -> bool {
         "TEMPORARY",
         "VOLATILE",
         "TRANSIENT",
+        "SCOPED",
     ];
     let after = (1..reader.tokens.len()).find(|at| !kinds.iter().any(|kind| reader.is(*at, kind)));
     reader.is(0, "CREATE") && after.is_some_and(|at| reader.is(at, "TABLE"))
