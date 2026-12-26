@@ -720,9 +720,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     ignored::check(&stmt)?;
     types::check_casts(&stmt)?;
     star::check(&stmt)?;
-    flatten::check(&stmt)?;
-    aggregates::check(&stmt)?;
-    results::check(&stmt)?;
+    check_functions(&stmt)?;
     match stmt {
         // Engine-free SELECT statements (constants, context functions, binds) first;
         // anything else is a query for the engine.
@@ -792,6 +790,14 @@ fn insert_statement(insert: sqlparser::ast::Insert, sql: &str) -> SfResult<Compi
             source,
         }
     })
+}
+
+/// Fails a statement, or a query that is in one as text, with a call that
+/// Snowflake doesn't compile.
+pub(crate) fn check_functions(tree: &impl sqlparser::ast::Visit) -> SfResult<()> {
+    flatten::check(tree)?;
+    aggregates::check(tree)?;
+    results::check(tree)
 }
 
 pub(crate) fn not_supported(stmt: &impl std::fmt::Display) -> SfError {

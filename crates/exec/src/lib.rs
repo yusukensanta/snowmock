@@ -1085,7 +1085,7 @@ fn fill(ctx: &SessionContext, column: &ColumnSpec) -> Result<Option<ScalarValue>
     );
     let expr = ctx
         .parse_sql_expr(&sql, &schema)
-        .and_then(|e| Ok(seeded::prepared(e, &schema)?.data))
+        .and_then(|e| Ok(seeded::prepared(e, &schema, false)?.data))
         .and_then(|e| simplifier.coerce(e, &schema))
         .and_then(|e| simplifier.simplify(e))
         .and_then(|e| ctx.create_physical_expr(e, &schema))

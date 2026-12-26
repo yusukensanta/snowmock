@@ -11,8 +11,8 @@ use std::ops::ControlFlow;
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     CastKind, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName,
-    Select, Spanned, Statement, TableAlias, TableFactor, UnaryOperator, Value, Visit, VisitMut,
-    Visitor, VisitorMut,
+    Select, Spanned, TableAlias, TableFactor, UnaryOperator, Value, Visit, VisitMut, Visitor,
+    VisitorMut,
 };
 
 use crate::names::ObjName;
@@ -110,7 +110,7 @@ fn is_string(expr: &Expr) -> bool {
 /// # Errors
 /// `001015`, whose number is the place of what isn't constant, for
 /// `RESULT_SCAN`.
-pub(crate) fn check(statement: &Statement) -> SfResult<()> {
+pub(crate) fn check(statement: &impl Visit) -> SfResult<()> {
     match statement.visit(&mut Check) {
         ControlFlow::Break(e) => Err(e),
         ControlFlow::Continue(()) => Ok(()),

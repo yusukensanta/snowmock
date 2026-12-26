@@ -6,6 +6,7 @@ Everything here was recorded on 2026-12-26. Documentation: [`GENERATOR`](https:/
 
 - **`TABLE(GENERATOR(ROWCOUNT => n))`** gives `n` rows that have no column, so `SELECT *` over it fails (`001080`). `n` is made of constants and operators, not functions (`001015`), and a fraction is cut off. NULL, no `ROWCOUNT`, or an argument without its name give no row. A negative one is `001046`, a string `001007`.
 - **`SEQ1`, `SEQ2`, `SEQ4` and `SEQ8`** count, from 0, the rows that their place in the statement sees: `SELECT SEQ4() … WHERE SEQ4() > 2` counts in the `WHERE` over all rows and in the `SELECT` list over those that are left. They are `NUMBER(3,0)`, `(5,0)`, `(10,0)` and `(19,0)`. After the largest number of 1, 2, 4 or 8 bytes they start again, at 0, or at the smallest negative number for `SEQ1(1)`. They work in any query. Snowflake promises no order and no numbers without a gap for large results.
+- **`x BETWEEN a AND b`** in the `SELECT` list has one value of `x`. In a `WHERE` it is two conditions: each has a `RANDOM()` or a count of its own, and the second counts the rows that the first leaves. A `SEQn` in a `VALUES` list is `002014`.
 - **`UNIFORM(a, b, seed)`** gives a number from `a` to `b`. Two exact numbers give an exact one with the places of the finer; it has at least two digits before the point. A `FLOAT`, a string or a `VARIANT` among them gives a `FLOAT`. **`RANDSTR(length, seed)`** gives letters and digits, and **`NORMAL(mean, stddev, seed)`** a `FLOAT`.
 - **One seed gives one value**, in every session and on every day. For different values the seed is `RANDOM()` or a `SEQ4()`. A NULL seed gives NULL, and one of more than 64 bits is `100038`.
 - **The numbers.** The recorded values are those of a known generator, the linear congruential one of Knuth's MMIX with 64 bits: `x · 6364136223846793005 + 1442695040888963407`. It starts at the seed times `0x9E3779B97F4A7C15`, which is 2^64 divided by the golden ratio. `UNIFORM(0::FLOAT, 1::FLOAT, 1)` is `0.618…`, the first number divided by 2^64. Every recorded value of the three functions follows from it.
@@ -19,7 +20,7 @@ Everything here was recorded on 2026-12-26. Documentation: [`GENERATOR`](https:/
 ## Differences
 
 - **`GENERATOR(TIMELIMIT => s)`** without a `ROWCOUNT` gives no row. Snowflake generates rows for that many seconds.
-- **A `SEQn` in a branch** of a `CASE`, `IFF` or `COALESCE` is refused (`SNOWMOCK-0001`). Snowflake counts every row there, also those that take another branch. In a subquery below the conditional it works.
+- **A `SEQn` in a branch** of a `CASE`, `IFF` or `COALESCE`, or in a side of an `AND` or `OR` after the first, is refused (`SNOWMOCK-0001`). Snowflake counts every row there, also those that another branch or side decides. So are a `SEQn BETWEEN …` as a condition of a `WHERE`, and a `SEQn` in the `INSERT` of a `MERGE`. In a subquery below the conditional it works.
 - **`QUALIFY`** with a window function over the alias of a `SEQn` or a `RANDOM()` is refused. The window function in the `SELECT` list or a subquery works.
 - **A `RANDSTR`** with more than 2 GiB for one batch of rows is refused.
 - **`ZIPF`** doesn't exist in snowmock.

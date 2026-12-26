@@ -8,7 +8,7 @@ use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     BinaryOperator, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
     FunctionArgumentClause, FunctionArguments, Ident, ObjectName, ObjectNamePart, OrderByExpr,
-    OrderBySort, Select, SelectItem, Statement, TableFactor, Value, Visit, Visitor,
+    OrderBySort, Query, Select, SelectItem, SetExpr, TableFactor, Value, Visit, Visitor,
     WindowFrameBound, WindowSpec, WindowType, visit_expressions, visit_expressions_mut,
 };
 use sqlparser::tokenizer::Location;
@@ -101,13 +101,17 @@ fn name_of(f: &Function) -> Option<&Ident> {
 /// - `002303` for a window that isn't the whole partition;
 /// - `002074` for a `PERCENTILE_DISC` without one `ORDER BY` element;
 /// - `002024` for a `LISTAGG(DISTINCT …)` ordered by something else;
-/// - `001080` for a `*` over nothing but a `GENERATOR`.
-pub(crate) fn check(statement: &Statement) -> SfResult<()> {
+/// - `001080` for a `*` over nothing but a `GENERATOR`;
+/// - `002014` for a `SEQn` in a `VALUES` list.
+pub(crate) fn check(statement: &impl Visit) -> SfResult<()> {
     match statement.visit(&mut Check) {
         ControlFlow::Break(e) => Err(e),
         ControlFlow::Continue(()) => Ok(()),
     }
 }
+
+/// The functions that count rows.
+const COUNTERS: &[&str] = &["SEQ1", "SEQ2", "SEQ4", "SEQ8"];
 
 struct Check;
 
@@ -122,6 +126,29 @@ impl Visitor for Check {
             },
             _ => ControlFlow::Continue(()),
         }
+    }
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<SfError> {
+        let SetExpr::Values(values) = query.body.as_ref() else {
+            return ControlFlow::Continue(());
+        };
+        sqlparser::ast::visit_expressions(&values.rows, |expr| {
+            let counter = match expr {
+                Expr::Function(f) => name_of(f).map(|name| name.value.to_ascii_uppercase()),
+                _ => None,
+            };
+            if counter.is_some_and(|name| COUNTERS.contains(&name.as_str())) {
+                let shown = expr.to_string().to_uppercase();
+                return ControlFlow::Break(SfError::new(
+                    "002014",
+                    "22000",
+                    format!(
+                        "SQL compilation error:\nInvalid expression [{shown}] in VALUES clause"
+                    ),
+                ));
+            }
+            ControlFlow::Continue(())
+        })
     }
 
     fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<SfError> {
