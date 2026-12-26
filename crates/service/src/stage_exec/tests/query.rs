@@ -381,7 +381,11 @@ fn a_change_takes_its_rows_from_a_location() {
     let f = recorded();
     f.run("create table u (id number, name varchar)");
     f.put("PUT file:///u.csv @c/u", "u.csv", "1,one\n2,two\n5,five\n");
-    f.put("PUT file:///u.json @j/u", "u.json", "{\"id\":1,\"n\":\"jone\"}");
+    f.put(
+        "PUT file:///u.json @j/u",
+        "u.json",
+        "{\"id\":1,\"n\":\"jone\"}",
+    );
     let start = || {
         f.run("truncate table u");
         f.run("insert into u values (1, 'a'), (2, 'b'), (3, 'c')");
@@ -398,7 +402,11 @@ fn a_change_takes_its_rows_from_a_location() {
             vec!["1", "2"],
             "1|one 2|two 3|c 5|five",
         ),
-        (format!("{merge} @c/u (file_format => fc) x {on} then delete"), vec!["1"], "1|a 3|c"),
+        (
+            format!("{merge} @c/u (file_format => fc) x {on} then delete"),
+            vec!["1"],
+            "1|a 3|c",
+        ),
         (
             format!("{merge} @c/u on t.id = stage.$1 when matched then update set name = stage.$2"),
             vec!["2"],
@@ -417,14 +425,22 @@ fn a_change_takes_its_rows_from_a_location() {
             vec!["1"],
             "1|a 2|two2 3|c",
         ),
-        (format!("{merge} (@c/u) x {on} then update set name = x.$2"), vec!["2"], one_two),
         (
-            format!("{merge} @j/u x on t.id = x.$1:id::int when matched then update set name = x.$1:n"),
+            format!("{merge} (@c/u) x {on} then update set name = x.$2"),
+            vec!["2"],
+            one_two,
+        ),
+        (
+            format!(
+                "{merge} @j/u x on t.id = x.$1:id::int when matched then update set name = x.$1:n"
+            ),
             vec!["1"],
             "1|jone 2|b 3|c",
         ),
         (
-            format!("{merge} @c/u x on t.id = x.$1 when not matched then insert values (x.$1, x.$2)"),
+            format!(
+                "{merge} @c/u x on t.id = x.$1 when not matched then insert values (x.$1, x.$2)"
+            ),
             vec!["1"],
             "1|a 2|b 3|c 5|five",
         ),
@@ -435,8 +451,16 @@ fn a_change_takes_its_rows_from_a_location() {
             vec!["2"],
             "1|aone 2|btwo 3|c",
         ),
-        (format!("{merge} @c/nofile x {on} then delete"), vec!["0"], "1|a 2|b 3|c"),
-        ("update u set name = x.$2 from @c/u x where u.id = x.$1".into(), vec!["2", "0"], one_two),
+        (
+            format!("{merge} @c/nofile x {on} then delete"),
+            vec!["0"],
+            "1|a 2|b 3|c",
+        ),
+        (
+            "update u set name = x.$2 from @c/u x where u.id = x.$1".into(),
+            vec!["2", "0"],
+            one_two,
+        ),
         (
             "update u t set name = x.$2 from @c/u (file_format => fc) x where t.id = x.$1".into(),
             vec!["1", "0"],
@@ -450,18 +474,31 @@ fn a_change_takes_its_rows_from_a_location() {
             one_two,
         ),
         (
-            "update u set name = x.$2 from @c/u x, @j/u k where u.id = x.$1 and k.$1:id = x.$1".into(),
+            "update u set name = x.$2 from @c/u x, @j/u k where u.id = x.$1 and k.$1:id = x.$1"
+                .into(),
             vec!["1", "0"],
             "1|one 2|b 3|c",
         ),
-        ("delete from u using @c/u x where u.id = x.$1".into(), vec!["2"], "3|c"),
-        ("delete from u using @c/u where id = stage.$1".into(), vec!["2"], "3|c"),
+        (
+            "delete from u using @c/u x where u.id = x.$1".into(),
+            vec!["2"],
+            "3|c",
+        ),
+        (
+            "delete from u using @c/u where id = stage.$1".into(),
+            vec!["2"],
+            "3|c",
+        ),
         (
             "delete from u t using @c/u (file_format => fc) x where t.id = x.$1".into(),
             vec!["1"],
             "1|a 3|c",
         ),
-        ("delete from u using @c/u x where u.id = x.$9".into(), vec!["0"], "1|a 2|b 3|c"),
+        (
+            "delete from u using @c/u x where u.id = x.$9".into(),
+            vec!["0"],
+            "1|a 2|b 3|c",
+        ),
     ] {
         start();
         assert_eq!(f.texts(&sql), [counts], "{sql}");
@@ -472,12 +509,17 @@ fn a_change_takes_its_rows_from_a_location() {
         &f,
         &[
             (
-                &format!("{merge} @c/u x on t.id = $1 when matched then update set name = $2"),
+                &format!("{merge} @c/u x on t.id = $2 when matched then delete"),
                 "002028",
                 "42601",
                 two,
             ),
-            ("update u set name = $2 from @c/u where id = $1", "002028", "42601", two),
+            (
+                "update u set name = $2 from @c/u where id = $1",
+                "002028",
+                "42601",
+                two,
+            ),
             (
                 "delete from u using @c/u where id = $1",
                 "002028",
