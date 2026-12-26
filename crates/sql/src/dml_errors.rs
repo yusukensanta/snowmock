@@ -121,6 +121,16 @@ impl Tokens {
         self.unexpected(&[at.unwrap_or(self.end())])
     }
 
+    /// `001003` for a clause after the rows of an `INSERT … VALUES`.
+    pub(crate) fn after_values(&self) -> SfError {
+        let words = ["ORDER", "LIMIT", "OFFSET", "FETCH"];
+        let at = words
+            .iter()
+            .filter_map(|word| self.rfind_outside(word))
+            .min();
+        self.unexpected(&[at.unwrap_or(self.end())])
+    }
+
     /// `001003` at the first comma.
     pub(crate) fn comma(&self) -> SfError {
         let at = (0..self.end()).find(|&n| self.is_comma(n));

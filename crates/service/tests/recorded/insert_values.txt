@@ -1,0 +1,13 @@
+> CREATE OR REPLACE TABLE ~vl (x INT)
+ok
+
+> INSERT INTO ~vl VALUES (100),(101) LIMIT 1
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 66 unexpected 'LIMIT'.
+
+> INSERT INTO ~vl VALUES (100),(101) ORDER BY 1
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 66 unexpected 'ORDER'.
+
+> SELECT COUNT(*) c FROM ~vl
+[{"C":0}]
