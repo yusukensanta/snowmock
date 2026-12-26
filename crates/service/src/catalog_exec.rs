@@ -578,6 +578,7 @@ impl CatalogExec<'_> {
             | Compiled::ShowParameters { .. }
             | Compiled::ShowObjects { .. }
             | Compiled::DescribeTable(_)
+            | Compiled::DescribeContainer { .. }
             | Compiled::DescribeObject { .. }) => self.run(read)?,
             _ => Output::status(String::new()),
         };
@@ -694,6 +695,7 @@ impl CatalogExec<'_> {
             | Compiled::DescribeObject { .. }
             | Compiled::ShowObjects { .. }) => self.run_object(generic),
             Compiled::DescribeTable(name) => self.describe_relation(&name, "Table"),
+            Compiled::DescribeContainer { schema, name } => self.describe_container(schema, name),
         }
     }
 

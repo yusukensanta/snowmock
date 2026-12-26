@@ -457,7 +457,9 @@ impl StatementKind {
             Compiled::SetVariables(_) | Compiled::SetVariablesFromQuery { .. } => Self::SetVariable,
             Compiled::UnsetVariables(_) => Self::UnsetVariable,
             Compiled::AlterSession(_) => Self::AlterSession,
-            Compiled::DescribeTable(_) | Compiled::DescribeObject { .. } => Self::Describe,
+            Compiled::DescribeTable(_)
+            | Compiled::DescribeContainer { .. }
+            | Compiled::DescribeObject { .. } => Self::Describe,
             Compiled::Begin => Self::Begin,
             Compiled::EndTransaction { commit: true } => Self::Commit,
             Compiled::EndTransaction { commit: false } => Self::Rollback,

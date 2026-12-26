@@ -751,6 +751,13 @@ pub enum Compiled {
         /// Argument types, else empty.
         signature: String,
     },
+    /// `DESCRIBE DATABASE name` and, with `schema`, `DESCRIBE SCHEMA name`.
+    DescribeContainer {
+        /// Whether it is a schema.
+        schema: bool,
+        /// Name.
+        name: ObjName,
+    },
     /// `DESCRIBE <type> name`
     DescribeObject {
         /// The object type.
