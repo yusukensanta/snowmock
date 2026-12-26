@@ -58,6 +58,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 ### SQL and types
 
 - `SELECT TOP n` is `LIMIT n` (recorded 2026-12-26, #716). `TOP` beside a `LIMIT` fails with `SNOWMOCK-0001`, on Snowflake with a compilation error, and so do `TOP (n)`, on Snowflake with `002139`, and a `TOP` in a recursive CTE.
+- `EXCEPT ALL` and `INTERSECT ALL` fail with `000002`, as on Snowflake (recorded 2026-12-26). Up to v0.14.13 they ran and returned wrong rows.
 - `IS [NOT] NULL` of an expression that can fail fails with its error; up to v0.14.13 it answered without computing it over NOT NULL columns (#599).
 - `FILTER`, `TRANSFORM` and `REDUCE` work with lambdas ([functions](internals/functions.md)); an aggregate inside a lambda is refused with another code than Snowflake's.
 - Up to v0.14.13 an aggregate of a column and of its cast in one `SELECT` (`AVG(i), AVG(i::FLOAT)`) was refused, and `MEDIAN` of an integer was a `FLOAT` (#644). `GROUP BY v::INT, v::FLOAT` over a `VARIANT` is still refused.

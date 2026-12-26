@@ -316,6 +316,7 @@ recorded! {
     qualified_in_subquery
     select_aliases
     select_star
+    set_all
     set_operation_names
     sums
     scalar_subqueries
