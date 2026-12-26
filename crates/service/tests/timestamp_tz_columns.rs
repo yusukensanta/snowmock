@@ -219,6 +219,39 @@ fn several_values_have_the_largest_scale() {
     )]);
 }
 
+/// Of values of one instant the smallest offset is shown, whatever the order of the rows
+/// (recorded 2026-12-26 with three orders).
+#[test]
+fn a_group_shows_its_smallest_offset() {
+    let rows = [
+        "'2024-01-01 03:00:00 +03:00'",
+        "'2024-01-01 00:00:00 Z'",
+        "'2023-12-31 19:00:00 -05:00'",
+    ];
+    for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+        let s = Session::new(&["create table g (tz timestamp_tz)"]);
+        for at in order {
+            s.run(&format!("insert into g values ({})", rows[at]));
+        }
+        s.run("insert into g values (null)");
+        let text = "to_varchar(tz, 'HH24:MI TZHTZM')";
+        s.check(&[
+            (
+                &format!("select {text}, count(*) from g group by tz order by 2 desc"),
+                "19:00 -0500 3; - 1",
+            ),
+            (
+                &format!("select {text} from (select distinct tz from g) where tz is not null"),
+                "19:00 -0500",
+            ),
+            (
+                "select to_varchar(min(tz), 'HH24:MI TZHTZM'), to_varchar(max(tz), 'HH24:MI TZHTZM') from g",
+                "19:00 -0500 03:00 +0300",
+            ),
+        ]);
+    }
+}
+
 /// A partition from before the column was added has NULLs, and one from before a
 /// column of its name was dropped doesn't show that one's values.
 #[test]
