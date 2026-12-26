@@ -6,6 +6,8 @@ import datetime
 import hashlib
 import json
 
+from conftest import day
+
 
 def rows(cursor, sql):
     return cursor.execute(sql).fetchall()
@@ -27,9 +29,19 @@ def check_models(cursor):
     ]
 
 
+def micro(cursor):
+    return rows(cursor, "select id, happened_on from DBT.DEV.MICRO order by id")
+
+
+FIRST_BATCHES = [(1, day(3)), (2, day(3)), (3, day(1)), (4, day(0))]
+
+
 def test_build(dbt, cursor):
     output = dbt("build")
     assert "WARN 1 more_than_one_order" in output, output
+    # The first run takes each day from `begin` on.
+    assert "Batch 4 of 4" in output, output
+    assert micro(cursor) == FIRST_BATCHES
     check_models(cursor)
     for model in ["EVENTS", "EVENTS_DELETE", "INSOV", "EVENTS_APPEND"]:
         assert rows(cursor, f"select count(*) from DBT.DEV.{model}") == [(3,)], model
@@ -37,16 +49,28 @@ def test_build(dbt, cursor):
 
 
 def test_build_again_takes_the_incremental_paths(dbt, cursor):
-    dbt("build")
+    output = dbt("build")
+    # Yesterday's and today's batches again, each in the place of its rows.
+    assert "Batch 2 of 2" in output, output
+    assert micro(cursor) == FIRST_BATCHES
     for model in ["EVENTS", "EVENTS_DELETE", "INSOV"]:
         assert rows(cursor, f"select count(*) from DBT.DEV.{model}") == [(3,)], model
     # `append` appends every row again, and `append_new_columns` adds AMOUNT.
     assert rows(cursor, "select count(*), count(amount) from DBT.DEV.EVENTS_APPEND") == [(6, 3)]
 
 
+def test_a_late_row_inside_the_lookback_is_taken(dbt, cursor):
+    cursor.execute(f"insert into DBT.RAW.EVENTS values (5, '{day(1)}'), (6, '{day(3)}')")
+    cursor.execute("delete from DBT.RAW.EVENTS where id = 4")
+    dbt("run", "--select", "micro")
+    # 5 is yesterday's. 6 is older than the lookback. 4 left today's batch.
+    assert micro(cursor) == [(1, day(3)), (2, day(3)), (3, day(1)), (5, day(1))]
+
+
 def test_full_refresh(dbt, cursor):
     dbt("build", "--full-refresh")
     assert rows(cursor, "select count(*) from DBT.DEV.EVENTS_APPEND") == [(3,)]
+    assert [r[0] for r in micro(cursor)] == [1, 2, 3, 5, 6]
 
 
 def test_what_the_models_asked_for_is_there(cursor, dbt):
