@@ -280,8 +280,14 @@ fn file_url(base: &str, location: &str, name: &str) -> String {
 /// not found and says why. `[` is also taken for a file's own name when there
 /// is no directory, since `a[1].csv` is a common one.
 fn upload_url(upload: &Upload, base: &str, client: Client) -> String {
+    let is_drive = |path: &str| path.as_bytes().get(1) == Some(&b':');
     let source = upload.source.as_str();
-    let drive = source.as_bytes().get(1) == Some(&b':');
+    // `file:///C:\...`: the slash is not part of the path.
+    let source = source
+        .strip_prefix('/')
+        .filter(|s| is_drive(s))
+        .unwrap_or(source);
+    let drive = is_drive(source);
     let local = drive || source.starts_with('/') || source.contains('\\');
     // `uploadStream` of JDBC takes names with directories.
     let (dir, name) = if client == Client::Jdbc && !local {
