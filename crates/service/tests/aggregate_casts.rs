@@ -77,6 +77,9 @@ fn an_aggregate_of_a_column_and_of_its_cast() {
         "select sum(i), sum(i::float) from t group by i order by sum(i)",
         "select sum(i::float) from t having sum(i) > 0",
         "select sum(i) + sum(i::float), sum(i) from t",
+        "select count_if(i > (select avg(i) from t)), count_if(i > (select min(i) from t)) from t",
+        "select sum(i::int + (select 1)), sum(i::int + (select 2)) from t",
+        "select sum(i::float + (select 1)) over (), sum(i::float + (select 2)) over () from t",
         "select grouping(i::float), sum(i::float) from t group by rollup(i::float)",
     ] {
         answer(&svc, &token, sql);

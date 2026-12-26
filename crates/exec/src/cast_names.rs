@@ -28,7 +28,9 @@ fn name(args: &mut [Expr]) -> Result<()> {
         })?;
         // A constant has to stay one, as a percentile or a delimiter does.
         if casts && !arg.column_refs().is_empty() {
-            let named = arg.to_string();
+            // The engine's name, which tells subqueries apart, and the text, which
+            // has the casts but shows every subquery alike.
+            let named = format!("{} {arg}", arg.schema_name());
             *arg = std::mem::take(arg).alias(named);
         }
     }
