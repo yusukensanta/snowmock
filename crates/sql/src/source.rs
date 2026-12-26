@@ -21,6 +21,7 @@ const MAX_NAME_CHARS: usize = 255;
 
 /// Snowflake's name for an unaliased computed item written as `text`.
 pub(crate) fn computed_name(text: &str) -> String {
+    let text = crate::stage::source::unmarked(text);
     text.to_uppercase().chars().take(MAX_NAME_CHARS).collect()
 }
 

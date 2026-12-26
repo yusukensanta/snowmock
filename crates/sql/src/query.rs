@@ -125,6 +125,8 @@ struct Normalize<'a> {
     source: Option<Source<'a>>,
     /// `VALUES` lists given a made-up alias so far; keeps the aliases apart.
     values_seen: usize,
+    /// Whether the query reads staged files, so that `$1` is a column.
+    staged: bool,
 }
 
 impl VisitorMut for Normalize<'_> {
@@ -186,6 +188,9 @@ impl VisitorMut for Normalize<'_> {
         path_access(expr);
         semi_structured_constant(expr);
         sized_cast(expr);
+        if self.staged {
+            crate::staged::field(expr);
+        }
         match expr {
             Expr::Identifier(id) => canon_ident(id),
             Expr::CompoundIdentifier(ids) => ids.iter_mut().for_each(canon_ident),
@@ -1297,7 +1302,7 @@ fn result_name(item: &SelectItem) -> Option<String> {
 
 /// The engine names of the columns a query gives, when its SELECT list
 /// names them all (no wildcard); a set operation has those of its left side.
-fn known_columns(body: &SetExpr) -> Option<Vec<String>> {
+pub(crate) fn known_columns(body: &SetExpr) -> Option<Vec<String>> {
     match body {
         SetExpr::Select(select) => select
             .projection
@@ -1840,6 +1845,7 @@ fn cast_expr(text: Option<String>, ty: &str) -> snowmock_core::SfResult<Expr> {
         &mut Normalize {
             source: Source::new(&sql),
             values_seen: 0,
+            staged: false,
         },
     );
     Ok(expr)
@@ -1985,7 +1991,7 @@ impl Visitor for WrittenOut {
 /// A query over tables, normalised for the engine.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SqlQuery {
-    query: Box<Query>,
+    pub(crate) query: Box<Query>,
     /// Names defined by `WITH` anywhere in the query: not tables.
     ctes: BTreeSet<String>,
     /// Tables' names in the statement and what the query calls them instead.
@@ -1998,11 +2004,13 @@ impl SqlQuery {
     #[must_use]
     pub fn new(mut query: Query, sql: &str) -> Self {
         flatten::number_binds(&mut query, sql);
+        let staged = crate::staged::reads(&query);
         let _ = VisitMut::visit(
             &mut query,
             &mut Normalize {
                 source: Source::new(sql),
                 values_seen: 0,
+                staged,
             },
         );
         let mut ctes = CteNames(BTreeSet::new());
@@ -2409,6 +2417,20 @@ pub(crate) fn constant_text(expr: &Expr) -> Option<&str> {
     }
 }
 
+/// An expression over staged files, normalised like [`engine_expr`]'s.
+pub(crate) fn engine_tree(text: &str) -> snowmock_core::SfResult<Expr> {
+    let mut expr = limits::parse_expr(text)?;
+    let _ = VisitMut::visit(
+        &mut expr,
+        &mut Normalize {
+            source: None,
+            values_seen: 0,
+            staged: true,
+        },
+    );
+    Ok(expr)
+}
+
 /// [`engine_expr`] for an expression that is parsed already.
 pub(crate) fn engine_expr_of(mut expr: Expr) -> EngineExpr {
     let _ = VisitMut::visit(
@@ -2416,6 +2438,7 @@ pub(crate) fn engine_expr_of(mut expr: Expr) -> EngineExpr {
         &mut Normalize {
             source: None,
             values_seen: 0,
+            staged: false,
         },
     );
     EngineExpr(expr)

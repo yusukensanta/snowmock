@@ -406,43 +406,16 @@ pub(crate) fn byte_lengths(plan: LogicalPlan) -> Result<LogicalPlan> {
     .map(|t| t.data)
 }
 
-/// The functions that give bytes of bytes on Snowflake, and text of their
-/// characters in the engine (#287).
-const BYTE_FUNCTIONS: [&str; 5] = ["left", "right", "reverse", "lpad", "rpad"];
-
-/// Whether `expr` is text in the engine and bytes on Snowflake: a call of one
-/// of [`BYTE_FUNCTIONS`] with bytes.
-pub(crate) fn gives_bytes(expr: &Expr, schema: &DFSchema) -> Result<bool> {
-    let Expr::ScalarFunction(f) = crate::widths::untagged(expr) else {
-        return Ok(false);
-    };
-    let Some(value) = f.args.first() else {
-        return Ok(false);
-    };
-    // The engine may have cast the value to text already.
-    let value = match value {
-        Expr::Cast(c) => &c.expr,
-        value => value,
-    };
-    Ok(BYTE_FUNCTIONS.contains(&f.func.name())
-        && (value.get_type(schema)?.is_binary() || gives_bytes(value, schema)?))
-}
-
 /// Refuses a statement in which the engine itself casts bytes to text or text
 /// to bytes, because it takes the characters for the bytes then. A cast that
 /// the statement has itself is a function of [`crate::sized`] and right.
 /// [`crate::mixed_bytes`] has the errors for the cases that are recorded; this
 /// is for all others.
 ///
-/// `LEFT(x'3431', 2)` is text here and bytes on Snowflake ([`BYTE_FUNCTIONS`]).
-/// A query shows it, and compares it with bytes as their characters, but a
-/// `BINARY` column would read it as hexadecimal, so it is refused in a
-/// statement that writes to one (`writes_bytes`).
-///
 /// The engine implies the casts later. Of a constant it leaves nothing but the
 /// new constant, so this looks at a copy of the plan where every constant of
 /// bytes is inside a function: any other one in it was text before.
-pub(crate) fn no_characters_as_bytes(plan: &LogicalPlan, writes_bytes: bool) -> Result<()> {
+pub(crate) fn no_characters_as_bytes(plan: &LogicalPlan) -> Result<()> {
     let shield = Arc::new(crate::sized::binary_cast());
     let shielded = plan
         .clone()
@@ -479,7 +452,7 @@ pub(crate) fn no_characters_as_bytes(plan: &LogicalPlan, writes_bytes: bool) -> 
                 Expr::Cast(c) if is_list && c.field.data_type().is_string() => &c.expr,
                 _ => expr,
             };
-            no_implied_cast(expr, &schema, writes_bytes)?;
+            no_implied_cast(expr, &schema)?;
             Ok(TreeNodeRecursion::Continue)
         })
     })
@@ -487,7 +460,7 @@ pub(crate) fn no_characters_as_bytes(plan: &LogicalPlan, writes_bytes: bool) -> 
 }
 
 /// [`no_characters_as_bytes`] for one expression.
-fn no_implied_cast(expr: &Expr, schema: &DFSchema, writes_bytes: bool) -> Result<()> {
+fn no_implied_cast(expr: &Expr, schema: &DFSchema) -> Result<()> {
     let from_to = |e: &Expr| -> Result<Option<(bool, bool)>> {
         let (Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field })) = e else {
             return Ok(None);
@@ -500,29 +473,11 @@ fn no_implied_cast(expr: &Expr, schema: &DFSchema, writes_bytes: bool) -> Result
     };
     expr.apply(|e| {
         let mixes = match e {
-            // Back to the bytes that the text was made of.
-            Expr::Cast(c)
-                if !writes_bytes
-                    && c.field.data_type().is_binary()
-                    && gives_bytes(&c.expr, schema)? =>
-            {
-                false
-            }
             Expr::ScalarFunction(f) if f.func.name() == crate::sized::binary_cast().name() => {
                 return Ok(match f.args.first() {
                     Some(Expr::Literal(..)) => TreeNodeRecursion::Jump,
                     _ => TreeNodeRecursion::Continue,
                 });
-            }
-            Expr::ScalarFunction(f) if !writes_bytes && BYTE_FUNCTIONS.contains(&f.func.name()) => {
-                for arg in &f.args {
-                    let value = match (from_to(arg)?, arg) {
-                        (Some((true, _)), Expr::Cast(c)) => &c.expr,
-                        _ => arg,
-                    };
-                    no_implied_cast(value, schema, writes_bytes)?;
-                }
-                return Ok(TreeNodeRecursion::Jump);
             }
             Expr::Literal(value, _) => value.data_type().is_binary() && !value.is_null(),
             e => matches!(from_to(e)?, Some((true, _) | (_, true))),
