@@ -50,8 +50,8 @@ use super::cells::cells;
 use super::compare::{self, count_key_call, key_call};
 use super::construct::{self, ARRAY_AGG};
 use super::functions::{
-    CELL, LTZ, NAMES, SCALAR, is_binary, json_type, ltz_call, scalar_call, set_zone, to_kind_call,
-    to_variant_call,
+    CELL, LTZ, NAMES, SCALAR, is_binary, json_type, ltz_call, scalar_call, set_zone, sized_call,
+    to_kind_call, to_variant_call,
 };
 use super::implicit::{self, As, comparison, read_variant, sides, with_binary};
 use super::object_agg::OBJECT_AGG;
@@ -248,7 +248,12 @@ fn no_cast(value: &Expr, target: &str) -> DataFusionError {
 }
 
 /// `value`, of `kind`, read as text for a cast to `target`.
-fn as_text(value: &mut Expr, kind: Kind, target: Option<&'static str>) -> Result<()> {
+fn as_text(
+    value: &mut Expr,
+    kind: Kind,
+    target: Option<&'static str>,
+    to: Option<&DataType>,
+) -> Result<()> {
     let Some(target) = target else {
         return Err(refused("a cast of a VARIANT, OBJECT or ARRAY to this type"));
     };
@@ -256,8 +261,16 @@ fn as_text(value: &mut Expr, kind: Kind, target: Option<&'static str>) -> Result
         return Err(no_cast(value, target));
     }
     let inner = std::mem::replace(value, Expr::Literal(ScalarValue::Null, None));
-    *value = scalar_call(inner, target);
+    *value = read_call(inner, target, to);
     Ok(())
+}
+
+/// `value` read as text for a cast to `target`, whose engine type is `to`.
+fn read_call(value: Expr, target: &str, to: Option<&DataType>) -> Expr {
+    match to {
+        Some(&DataType::Decimal128(precision, scale)) => sized_call(value, precision, scale),
+        _ => scalar_call(value, target),
+    }
 }
 
 /// Whether the cast function's `try` argument is set.
@@ -301,7 +314,7 @@ fn unwrap_cast_function(f: &mut ScalarFunction, schema: &DFSchema) -> Result<boo
         };
         return Err(no_try_cast(k, &to));
     }
-    as_text(&mut f.args[0], k, Some(target))?;
+    as_text(&mut f.args[0], k, Some(target), None)?;
     Ok(true)
 }
 
@@ -515,7 +528,8 @@ fn resolve(mut expr: Expr, schema: &DFSchema, zone: &str) -> Result<Transformed<
     let new = match &mut expr {
         Expr::Cast(c) => match kind(&c.expr, schema)? {
             Some(k) => {
-                as_text(&mut c.expr, k, target(c.field.data_type()))?;
+                let to = c.field.data_type();
+                as_text(&mut c.expr, k, target(to), Some(to))?;
                 if let Expr::ScalarFunction(f) = c.expr.as_mut() {
                     set_zone(f, zone);
                 }
@@ -824,7 +838,7 @@ fn cast_to(value: Expr, to: &DataType, length: Option<usize>, zone: &str) -> Res
     let Some(name) = target(to) else {
         return Err(refused("a set operation of a VARIANT and this type"));
     };
-    let text = zoned(scalar_call(value, name), zone)?;
+    let text = zoned(read_call(value, name, Some(to)), zone)?;
     if to.is_string() {
         let length = length.and_then(|n| i64::try_from(n).ok());
         return Ok(match length {

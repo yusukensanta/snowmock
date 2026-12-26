@@ -122,6 +122,14 @@ pub(super) fn scalar_call(value: Expr, target: &str) -> Expr {
     call(Which::Scalar, vec![value, lit(target), lit(DEFAULT_ZONE)])
 }
 
+/// [`scalar_call`] for a cast to `NUMBER(precision, scale)`, which fails for a
+/// value with more digits.
+pub(super) fn sized_call(value: Expr, precision: u8, scale: i8) -> Expr {
+    let size = format!("{precision},{scale}");
+    let args = vec![value, lit("FIXED"), lit(DEFAULT_ZONE), lit(size)];
+    call(Which::Scalar, args)
+}
+
 /// `value`, a `TIMESTAMP_LTZ`, as a `VARIANT` that is printed in `zone`; of a
 /// semi-structured value, every `TIMESTAMP_LTZ` in it.
 pub(super) fn ltz_call(value: Expr, zone: &str) -> Expr {
@@ -543,6 +551,23 @@ fn too_many_digits(text: &str, precision: u8, scale: u8) -> Option<SfError> {
     })
 }
 
+/// The precision and scale that [`sized_call`] wrote.
+fn size(text: &str) -> Option<(u8, u8)> {
+    let (precision, scale) = text.split_once(',')?;
+    Some((precision.parse().ok()?, scale.parse().ok()?))
+}
+
+/// The error of a cast of `value` to a `NUMBER` that is too narrow for it,
+/// where `rounded` says so of its digits: a string is named as a string, and a
+/// double isn't rounded (recorded 2026-12-26, #530).
+fn too_narrow(value: &Json, rounded: SfError) -> SfError {
+    match value {
+        Json::String(_) => failed_cast(value, "FIXED"),
+        Json::Number(double @ Number::Double(_)) => out_of_range(*double),
+        _ => rounded,
+    }
+}
+
 /// The values of a `VARIANT` column as text for a column of the type `ty`.
 pub(super) fn read_as(
     from: &ArrayRef,
@@ -825,11 +850,28 @@ impl ScalarUDFImpl for Function {
                     return datafusion::common::internal_err!("{SCALAR} takes constants");
                 };
                 let zone = crate::ltz::zone(zone)?;
-                let format = match args.args.get(3) {
+                let last = match args.args.get(3) {
                     Some(ColumnarValue::Scalar(s)) => constant_text(Some(s)),
                     _ => None,
                 };
-                Arc::new(texts(&array, |v| scalar(v, target, zone, format)).map_err(sf)?)
+                // For a number it is the size of the cast, not a format.
+                let size = last.filter(|_| target == "FIXED").and_then(size);
+                let format = last.filter(|_| target != "FIXED");
+                let read = |v: Json| {
+                    let Some((precision, scale)) = size else {
+                        return scalar(v, target, zone, format);
+                    };
+                    let value = v.clone();
+                    let text = scalar(v, target, zone, format)?;
+                    match text
+                        .as_deref()
+                        .and_then(|t| too_many_digits(t, precision, scale))
+                    {
+                        Some(e) => Err(too_narrow(&value, e)),
+                        None => Ok(text),
+                    }
+                };
+                Arc::new(texts(&array, read).map_err(sf)?)
             }
         };
         Ok(ColumnarValue::Array(out))

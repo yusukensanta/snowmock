@@ -37,6 +37,8 @@ fn compared(recorded: &str) -> String {
     }
     // Snowflake breaks the line after these words, snowmock not everywhere.
     text = text.replace("compilation error:\\n", "compilation error: ");
+    // Snowflake breaks the line after these words, snowmock not everywhere.
+    text = text.replace("compilation error:\\n", "compilation error: ");
     if let Some(at) = text.find("error line ") {
         let end = text[at..].find("\\n").unwrap_or(text.len() - at);
         text.replace_range(at..at + end, "error line");
@@ -185,6 +187,15 @@ fn interval() {
 #[test]
 fn date_part() {
     replay("date_part", include_str!("recorded_dates/date_part.txt"));
+}
+
+/// A `VARIANT` read as a number that is too narrow for it.
+#[test]
+fn variant_number() {
+    replay(
+        "variant_number",
+        include_str!("recorded_dates/variant_number.txt"),
+    );
 }
 
 /// The first column of `sql`'s rows, `-` for NULL.
