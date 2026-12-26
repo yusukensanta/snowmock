@@ -141,6 +141,9 @@ impl Columns {
             let texts = self.seconds(at, values, to, zone)?;
             return Ok(own_texts(texts, formats.reads()));
         }
+        if matches!(to, SfType::TimestampTz { .. }) && matches!(from, DataType::Timestamp(_, _)) {
+            return self.zoned(at, zone);
+        }
         if self.bytes[at] && matches!(to, SfType::Binary { .. }) && formats.reads_binary() {
             return Ok(values.iter().map(|v| v.as_ref().map(own)).collect());
         }
@@ -179,6 +182,21 @@ impl Columns {
             return Ok(own_texts(values.clone(), reads));
         }
         self.written(at, &typed, local.then_some(zone), (in_utc, values, formats))
+    }
+
+    /// The timestamps at `at` for a `TIMESTAMP_TZ` column (recorded 2026-12-26). One that
+    /// is an instant keeps it and another its wall clock, both with the offset of the
+    /// session's zone.
+    fn zoned(&self, at: usize, zone: &str) -> SfResult<Vec<Option<String>>> {
+        let zone = ltz::zone(zone).map_err(|e| crate::engine_error(&e))?;
+        let mut texts = Vec::with_capacity(self.values[at].len());
+        for array in &self.moments[at] {
+            let (typed, _) = one_type("", &self.names[at], array)?;
+            let written = ltz::tz_texts(&typed, zone).map_err(|e| crate::engine_error(&e))?;
+            let written = written.as_string::<i32>().iter();
+            texts.extend(written.map(|text| text.map(str::to_string)));
+        }
+        Ok(texts)
     }
 
     /// The values of the dates, times or timestamps at `at` as text for a
@@ -253,7 +271,8 @@ impl Columns {
     }
 
     /// Whole numbers as timestamps of type `to`: seconds since 1970, which a
-    /// `TIMESTAMP_NTZ` shows in the session's zone (recorded 2026-12-26).
+    /// `TIMESTAMP_NTZ` shows in the session's zone (recorded 2026-12-26). A
+    /// `TIMESTAMP_TZ` has the offset of that zone.
     fn seconds(
         &self,
         at: usize,
@@ -274,6 +293,10 @@ impl Columns {
             if matches!(to, SfType::TimestampNtz { .. }) {
                 let offset = ltz::offset_at(nanos, zone)?;
                 return Ok(civil::timestamp_text(nanos + offset));
+            }
+            if matches!(to, SfType::TimestampTz { .. }) {
+                let offset = ltz::offset_at(nanos, zone)?;
+                return Ok(with_offset(nanos + offset, offset));
             }
             Ok(format!("{} +00:00", civil::timestamp_text(nanos)))
         };

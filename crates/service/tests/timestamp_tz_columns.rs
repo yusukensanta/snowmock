@@ -288,18 +288,3 @@ fn a_rollback_restores_the_values() {
     s.run("rollback");
     s.check(&[(shown, "2024-01-01 00:00:00.000 +0545")]);
 }
-
-#[test]
-fn what_is_missing_fails() {
-    let s = Session::new(&[
-        "create table t (id int, tz timestamp_tz)",
-        "create stage st",
-    ]);
-    let failed = |sql: &str| match s.svc.execute(&s.token, sql) {
-        Ok(_) => panic!("{sql} runs"),
-        Err(e) => e.error,
-    };
-    let error = failed("copy into t from @st file_format = (type = csv)");
-    assert_eq!(error.code, "SNOWMOCK-0001", "{error}");
-    assert!(error.message.contains("TIMESTAMP_TZ(9) (TZ)"), "{error}");
-}
