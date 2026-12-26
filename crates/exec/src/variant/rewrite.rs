@@ -445,6 +445,26 @@ fn keyed(expr: &mut Expr, schema: &DFSchema) -> Result<bool> {
     Ok(true)
 }
 
+/// `COUNT` leaves JSON `null` out, as it does SQL NULL, and `COUNT(DISTINCT …)`
+/// counts one value once: it counts the keys, which JSON `null` has none of.
+fn counted(args: &mut [Expr], distinct: bool, schema: &DFSchema) -> Result<bool> {
+    let single = distinct && args.len() == 1;
+    let mut changed = false;
+    for arg in args {
+        // Only a `VARIANT` holds JSON `null`.
+        let keyed = match kind(arg, schema)? {
+            Some(Kind::Variant) => true,
+            Some(_) => single,
+            None => false,
+        };
+        if keyed {
+            *arg = count_key_call(std::mem::take(arg));
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
 /// `002016`: an aggregate that takes a `VARIANT` but not the other two.
 fn unsupported(name: &str, kind: Kind) -> DataFusionError {
     DataFusionError::External(Box::new(SfError::new(
@@ -484,10 +504,8 @@ fn window(w: &mut WindowFunction, schema: &DFSchema, zone: &str) -> Result<bool>
         let max = w.fun.name() == "max";
         w.fun = WindowFunctionDefinition::AggregateUDF(Arc::new(extreme::function(max)));
         changed = true;
-    } else if of.is_some() && w.fun.name() == "count" && w.params.distinct {
-        let value = std::mem::take(&mut w.params.args[0]);
-        w.params.args[0] = count_key_call(value);
-        changed = true;
+    } else if w.fun.name() == "count" {
+        changed |= counted(&mut w.params.args, w.params.distinct, schema)?;
     }
     Ok(changed)
 }
@@ -563,19 +581,17 @@ fn resolve(mut expr: Expr, schema: &DFSchema, zone: &str) -> Result<Transformed<
                 .args
                 .first()
                 .map_or(Ok(None), |e| kind(e, schema))?;
-            if let Some(of) = of {
-                if implicit::is_extreme(f) {
-                    if of != Kind::Variant {
-                        return Err(unsupported(f.func.name(), of));
-                    }
-                    f.func = Arc::new(extreme::function(f.func.name() == "max"));
-                    changed = true;
-                } else if f.func.name() == "count" && f.params.distinct && f.params.args.len() == 1
-                {
-                    let value = std::mem::take(&mut f.params.args[0]);
-                    f.params.args[0] = count_key_call(value);
-                    changed = true;
+            if let Some(of) = of
+                && implicit::is_extreme(f)
+            {
+                if of != Kind::Variant {
+                    return Err(unsupported(f.func.name(), of));
                 }
+                f.func = Arc::new(extreme::function(f.func.name() == "max"));
+                changed = true;
+            }
+            if f.func.name() == "count" {
+                changed |= counted(&mut f.params.args, f.params.distinct, schema)?;
             }
             return Ok(Transformed::new_transformed(expr, changed));
         }
