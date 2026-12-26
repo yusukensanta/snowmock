@@ -312,7 +312,9 @@ fn coalesce(value: Expr, default: Expr) -> SfResult<Expr> {
 
 /// The aggregate over the rows that have `value` in the column `key`.
 fn conditional(aggregate: &Aggregate, key: &Expr, value: Expr) -> Expr {
-    let condition = Expr::IsNotDistinctFrom(Box::new(key.clone()), Box::new(value));
+    // The value first: beside a string, a `BOOLEAN` column is read as its text,
+    // as Snowflake does in a `PIVOT` (recorded 2026-12-26, #768).
+    let condition = Expr::IsNotDistinctFrom(Box::new(value), Box::new(key.clone()));
     let case = Expr::Case {
         case_token: AttachedToken::empty(),
         end_token: AttachedToken::empty(),
