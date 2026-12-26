@@ -489,7 +489,44 @@ fn a_later_item_reads_the_alias_of_a_counter() {
             "select count_if(a = b) x from (select uniform(1, 1000000, seq4()) a, a b from table(generator(rowcount => 100)))",
             "100",
         ),
-        // The condition would count other rows than the item does.
+        // A window function would count the rows in another order, a condition other rows.
+        (
+            "select seq4() a, row_number() over (order by a desc) r from table(generator(rowcount => 4))",
+            &refused("A"),
+        ),
+        (
+            "select seq4() a, sum(a) over (partition by a % 2) r from ag",
+            &refused("A"),
+        ),
+        (
+            "select uniform(1, 100, seq4()) a, a + 1 c, rank() over (order by c) r from ag",
+            &refused("C"),
+        ),
+        (
+            "select uniform(1, 100, seq4()) a, rank() over (order by a) r from ag",
+            &refused("A"),
+        ),
+        (
+            "select seq4() a, max(a) over (partition by n) r from ag",
+            &refused("A"),
+        ),
+        (
+            "select seq4() a, 1 + iff(a > 1, max(n) over (), 0) r from ag",
+            &refused("A"),
+        ),
+        (
+            "select g, seq4() a, max(a) x from ag group by g",
+            &refused("A"),
+        ),
+        (
+            "select seq4() a, a + 1 c, c * 2 e, row_number() over (order by n, d) > 0 r from ag where g = 1 order by a",
+            "0|1|2|T;1|2|4|T;2|3|6|T",
+        ),
+        ("select seq4() a, sum(a) x from ag", &refused("A")),
+        (
+            "select a, row_number() over (order by a desc) r from (select seq4() a from table(generator(rowcount => 4))) order by a",
+            "0|4;1|3;2|2;3|1",
+        ),
         (
             "select seq4() a from table(generator(rowcount => 4)) where a > 1",
             &refused("A"),
