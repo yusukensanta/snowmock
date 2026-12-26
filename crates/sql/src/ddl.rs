@@ -253,7 +253,7 @@ fn table_constraint(constraint: &TableConstraint, keys: &Written) -> SfResult<Ne
     };
     let (name, kind, columns, options) = match constraint {
         TableConstraint::PrimaryKey(key) => {
-            let options = keys.of(Kind::Primary, first(&key.columns).as_ref());
+            let options = keys.of(Kind::Primary, first(&key.columns).as_ref(), 0);
             (
                 &key.name,
                 NewKey::Primary,
@@ -262,7 +262,7 @@ fn table_constraint(constraint: &TableConstraint, keys: &Written) -> SfResult<Ne
             )
         }
         TableConstraint::Unique(key) => {
-            let options = keys.of(Kind::Unique, first(&key.columns).as_ref());
+            let options = keys.of(Kind::Unique, first(&key.columns).as_ref(), 0);
             (
                 &key.name,
                 NewKey::Unique,
@@ -271,7 +271,7 @@ fn table_constraint(constraint: &TableConstraint, keys: &Written) -> SfResult<Ne
             )
         }
         TableConstraint::ForeignKey(key) => {
-            let options = keys.of(Kind::Foreign, key.columns.first());
+            let options = keys.of(Kind::Foreign, key.columns.first(), 0);
             let columns = key.columns.iter().map(canon).collect();
             (&key.name, foreign_key(key)?, columns, options)
         }
@@ -296,6 +296,7 @@ fn inline_constraints(
     keys: &Written,
 ) -> SfResult<Vec<NewConstraint>> {
     let mut found = Vec::new();
+    let mut references = 0;
     for option in &def.options {
         let (kind, written) = match &option.option {
             ColumnOption::PrimaryKey(_) => (NewKey::Primary, Kind::Primary),
@@ -303,11 +304,17 @@ fn inline_constraints(
             ColumnOption::ForeignKey(key) => (foreign_key(key)?, Kind::Foreign),
             _ => continue,
         };
+        let before = if written == Kind::Foreign {
+            references += 1;
+            references - 1
+        } else {
+            0
+        };
         found.push(NewConstraint {
             name: option.name.as_ref().map(canon),
             kind,
             columns: vec![column.to_string()],
-            options: keys.of(written, Some(&def.name)),
+            options: keys.of(written, Some(&def.name), before),
         });
     }
     Ok(found)

@@ -34,7 +34,7 @@ impl Default for KeyOptions {
     }
 }
 
-/// The kinds of keys: a column can have one of each.
+/// The kinds of keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Primary,
@@ -47,10 +47,12 @@ pub(crate) enum Kind {
 pub(crate) struct Written(Vec<(Kind, Location, KeyOptions)>);
 
 impl Written {
-    /// Those of the key of `kind` whose first column is `column`.
-    pub(crate) fn of(&self, kind: Kind, column: Option<&Ident>) -> KeyOptions {
+    /// Those of the key of `kind` whose first column is `column`. A column can
+    /// have several `REFERENCES`: `before` is how many came before this one.
+    pub(crate) fn of(&self, kind: Kind, column: Option<&Ident>, before: usize) -> KeyOptions {
         let at = column.map(|c| c.span.start);
-        let found = self.0.iter().find(|(k, l, _)| *k == kind && Some(*l) == at);
+        let here = |(k, l, _): &&(Kind, Location, KeyOptions)| *k == kind && Some(*l) == at;
+        let found = self.0.iter().filter(here).nth(before);
         found.map(|(_, _, o)| o.clone()).unwrap_or_default()
     }
 }
@@ -269,11 +271,14 @@ fn find_elements(reader: &mut Reader<'_>) -> bool {
         reader.skip_name();
         // The first change can be another one, `DROP CONSTRAINT k, ADD …`.
         while !reader.is(0, "ADD") {
-            match reader.token(0) {
-                None => return false,
-                Some(Token::LParen) => reader.skip_brackets(),
-                Some(_) => reader.pos += 1,
+            while !matches!(reader.token(0), Some(Token::Comma)) {
+                match reader.token(0) {
+                    None => return false,
+                    Some(Token::LParen) => reader.skip_brackets(),
+                    Some(_) => reader.pos += 1,
+                }
             }
+            reader.pos += 1;
         }
         skip_add(reader);
         return true;
@@ -291,9 +296,35 @@ fn find_elements(reader: &mut Reader<'_>) -> bool {
     reader.pos += 1;
     reader.eat(&["IF", "NOT", "EXISTS"]);
     reader.skip_name();
-    let list = matches!(reader.token(0), Some(Token::LParen));
-    reader.pos += 1;
-    list
+    // Clauses can come before the columns (recorded 2026-12-26). Some have
+    // brackets of their own: `CLUSTER BY (a)`, `TAG (…)`, `ON (a)`, `= (…)`.
+    let mut own = false;
+    loop {
+        match reader.token(0) {
+            Some(Token::LParen) if own => {
+                reader.skip_brackets();
+                own = false;
+                continue;
+            }
+            Some(Token::LParen) => {
+                reader.pos += 1;
+                return true;
+            }
+            None | Some(Token::SemiColon) => return false,
+            _ => {}
+        }
+        if ["AS", "LIKE", "CLONE", "USING"]
+            .iter()
+            .any(|w| reader.is(0, w))
+        {
+            return false;
+        }
+        own = matches!(reader.token(0), Some(Token::Eq))
+            || ["BY", "LINEAR", "TAG", "ON", "KEY"]
+                .iter()
+                .any(|w| reader.is(0, w));
+        reader.pos += 1;
+    }
 }
 
 /// Goes behind `ADD [COLUMN] [IF NOT EXISTS]`.
@@ -467,6 +498,8 @@ mod tests {
         let sql = "alter table t drop constraint k, add foreign key (a) references p (id) \
                    on delete cascade, add b int unique rely";
         assert_eq!(options(sql), "-A:: B:RELY:");
+        let sql = "alter table t drop constraint add, add b int unique enable";
+        assert_eq!(options(sql), "-B::");
         let sql = "create table t (x int, add int primary key rely, column int unique enable)";
         assert_eq!(options(sql), "ADD:RELY: -COLUMN::");
         for sql in [
@@ -484,6 +517,37 @@ mod tests {
         ] {
             assert_eq!(compile(sql).unwrap_err().code, "001003", "{sql}");
         }
+    }
+
+    /// Recorded 2026-12-26.
+    #[test]
+    fn clauses_can_come_before_the_columns() {
+        for (clause, option, kept) in [
+            ("comment = 'x'", "rely", "A:RELY:"),
+            ("comment = 'x'", "deferrable", "-A::"),
+            ("cluster by (a)", "rely", "A:RELY:"),
+            ("cluster by linear(a) comment = '('", "deferrable", "-A::"),
+            ("data_retention_time_in_days = 1", "enable", "-A::"),
+        ] {
+            let sql = format!("create table t {clause} (a int primary key {option})");
+            assert_eq!(options(&sql), kept, "{sql}");
+            let sql = format!("create table t {clause} (a int, unique (a) {option})");
+            assert_eq!(options(&sql), kept, "{sql}");
+        }
+        let sql = "create table t comment = 'x' (a int references p (id) on delete cascade)";
+        assert_eq!(options(sql), "-A::");
+    }
+
+    /// Recorded 2026-12-26.
+    #[test]
+    fn a_column_can_refer_to_several_tables() {
+        let both = |first: &str, second: &str| {
+            options(&format!(
+                "create table t (a int references p (id) {first} references p2 (id) {second})"
+            ))
+        };
+        assert_eq!(both("", "on delete cascade"), "A:: -A::");
+        assert_eq!(both("on delete cascade", "rely"), "-A:: A:RELY:");
     }
 
     #[test]
