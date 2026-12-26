@@ -217,7 +217,7 @@ impl<'a> Storing<'a> {
             Texts::Mixed if encoding.is_none() => Ok(None),
             Texts::Mixed => Err(SfError::not_supported(
                 "text for a BINARY column from a staged CSV file beside another table, with a \
-                 BINARY_INPUT_FORMAT other than HEX (a cast to BINARY works)",
+                 BINARY_INPUT_FORMAT other than HEX (a cast to BINARY reads it in that format)",
             )),
         }
     }
