@@ -1,6 +1,6 @@
 # Date arithmetic
 
-`DATEADD` and `DATEDIFF`, and their other names `TIMEADD`, `TIMESTAMPADD`, `TIMEDIFF` and `TIMESTAMPDIFF`, and `+` and `-` with an `INTERVAL`. Recorded on Snowflake 2026-12-26 with about 480 calls (`crates/service/tests/recorded_dates/date_add.txt`), and 131 for intervals (`interval.txt`).
+`DATEADD` and `DATEDIFF`, and their other names `TIMEADD`, `TIMESTAMPADD`, `TIMEDIFF` and `TIMESTAMPDIFF`, and `+` and `-` with an `INTERVAL`, and the calendar functions. Recorded on Snowflake 2026-12-26 with about 480 calls (`crates/service/tests/recorded_dates/date_add.txt`), and 131 for intervals (`interval.txt`).
 
 ## How Snowflake does it
 
@@ -40,6 +40,15 @@ References: [DATEADD](https://docs.snowflake.com/en/sql-reference/functions/date
 
 **Without an `INTERVAL`** (#540), a `DATE` plus or minus a number is that many days away, the number rounded half away from zero, and a number plus a `DATE` is the same. Two dates differ by a `NUMBER(9,0)`. A typed `NULL` counts as its type (`d + NULL::INT` is a `DATE`, `d - NULL::DATE` a number). Every other `+`, `-`, `*`, `/` or `%` with a date or time is `001044`: an untyped `NULL`, a `FLOAT`, a string, a `BOOLEAN`, a `VARIANT`, two dates added, a number minus a date, a number beside a timestamp or time, the difference of two times or of a date and a timestamp.
 
+**Calendar functions** (#576, `recorded_dates/calendar.txt`). A value counts by its wall clock: a `TIMESTAMP_LTZ`'s in the session's zone, a `TIMESTAMP_TZ`'s by its own offset.
+
+- **`LAST_DAY(x [, part])`** is a `DATE`, for a year, quarter, month (the default) or week, which ends the day before `WEEK_START`. It takes a date or timestamp alone (`002016`), and any other part is `002151`.
+- **`ADD_MONTHS(x, n)`** keeps the type of a date or timestamp, and reads a string or `VARIANT` as a `TIMESTAMP_NTZ`. `n` is rounded. From the last day of a month it goes to a last day (`2024-02-29` and one month are `2024-03-31`), where `DATEADD` keeps the day (`2024-03-29`).
+- **`MONTHS_BETWEEN(a, b)`** is a `NUMBER(27,6)`: whole for the same day of two months or two last days, else with 31sts of a month for the days and the time of day between.
+- **`NEXT_DAY` and `PREVIOUS_DAY(x, day)`** are the `DATE` strictly after or before. The day is read by its first two letters, after blanks (`100059`).
+- **`DAYNAME` and `MONTHNAME`** are three letters, `VARCHAR(3)`.
+- **`DATE_FROM_PARTS`, `TIME_FROM_PARTS`, `TIMESTAMP_…_FROM_PARTS`** round each part, which may be past its range: month 13 is the next January, a day 0 the last of the month before. A time wraps at midnight. `TIMESTAMP_FROM_PARTS` is `_NTZ_`, which also takes a date and a time. `_TZ_` takes a time zone as its eighth argument (`100094` for an unknown one).
+
 ## How snowmock does it
 
 `date_add.rs` in `snowmock-exec`. The planner checks a call, gives its values the types above with casts, rounds the amount as other integer arguments are (`int_args.rs`), and plans a call of `snowmock_date_add` or `snowmock_date_diff`. These know the session's `TIMEZONE` and `WEEK_START` from the statement's `StatementTime`.
@@ -52,6 +61,7 @@ A call with constants is computed while the statement is planned, `CURRENT_DATE(
 
 ## Differences
 
+- `LAST_DAY` with a part that isn't a constant fails with `SNOWMOCK-0001`. `TIMESTAMP_FROM_PARTS` is always `TIMESTAMP_NTZ`, whatever `TIMESTAMP_TYPE_MAPPING` says. A year past 9999 prints with a `+`, and a timestamp outside 1677 to 2262 from these functions fails with `SNOWMOCK-0001` (#228).
 - A timestamp outside the range of nanoseconds (about 1677-09-21 to 2262-04-11), as a value or a result, fails with `SNOWMOCK-0001` (#228), and so does a `DATE` more than 5.8 million years away. `DATEDIFF` takes any `DATE`, such as `9999-12-31`, also beside a timestamp.
 - A `VARIANT` amount with too many digits is `100039` (#530).
 - In `002150` the expression is shown as the engine names it. Messages about the number of arguments name the function alone, and the place in `001044` is line 0.

@@ -51,7 +51,16 @@ const REGISTRY: &str = include_str!("../../../registry/features.yaml");
 
 /// Functions that Snowflake has and that the registry names in no entry of their
 /// own.
-const PARTLY_LISTED: [&str; 12] = [
+const PARTLY_LISTED: [&str; 21] = [
+    "datefromparts",
+    "timefromparts",
+    "timestamp_ltz_from_parts",
+    "timestamp_ntz_from_parts",
+    "timestamp_tz_from_parts",
+    "timestampfromparts",
+    "timestampltzfromparts",
+    "timestampntzfromparts",
+    "timestamptzfromparts",
     "bit_and",
     "bit_or",
     "bit_xor",

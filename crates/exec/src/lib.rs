@@ -26,6 +26,7 @@ mod bitwise;
 mod branches;
 mod by_row;
 mod byte_funcs;
+mod calendar;
 mod cast;
 mod chains;
 mod coerce;
@@ -917,7 +918,7 @@ fn context(
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     register_relations(&ctx)?;
     register_aggregates(&mut ctx)?;
-    register_checked(&mut ctx)?;
+    register_checked(&mut ctx, time)?;
     for f in now::functions(&time.time_zone)
         .into_iter()
         .chain(iff::functions())
@@ -937,6 +938,7 @@ fn context(
         .chain(branches::functions())
         .chain(format_funcs::functions())
         .chain(date_add::functions())
+        .chain(calendar::functions())
         .chain([interval::function()])
         .chain(encodings::functions())
         .chain(text_funcs::functions())
@@ -1056,8 +1058,9 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
 }
 
 /// Functions in place of the engine's that share their names and not their rules.
-fn register_checked(ctx: &mut SessionContext) -> SfResult<()> {
-    let planners: [Arc<dyn ExprPlanner>; 5] = [
+fn register_checked(ctx: &mut SessionContext, time: &StatementTime) -> SfResult<()> {
+    let planners: [Arc<dyn ExprPlanner>; 6] = [
+        Arc::new(calendar::Planner::new(time)),
         Arc::new(names::Planner),
         Arc::new(domains::Planner),
         Arc::new(random::Planner),
