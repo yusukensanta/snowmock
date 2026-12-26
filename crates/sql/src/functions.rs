@@ -6,9 +6,9 @@ use std::sync::LazyLock;
 
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
-    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectNamePart, Select,
-    SelectItem, UnaryOperator, Value, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowType,
-    visit_expressions,
+    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, Ident,
+    ObjectNamePart, Select, SelectItem, UnaryOperator, Value, WindowFrame, WindowFrameBound,
+    WindowFrameUnits, WindowType, visit_expressions, visit_expressions_mut,
 };
 
 /// The function that a call becomes that Snowflake refuses for its name. The first
@@ -279,6 +279,42 @@ pub(crate) fn default_frame(function: &mut Function) {
             end_bound: Some(WindowFrameBound::Following(None)),
         });
     }
+}
+
+/// Writes a window function's `IGNORE NULLS` or `RESPECT NULLS` after its
+/// parentheses. Inside them, after a call (`f(g(x) IGNORE NULLS)`), the parser
+/// takes it for `g`'s, which would be dropped (#581). So does the engine's when
+/// it reads the statement again, for a cast that became a call.
+///
+/// It runs before the arguments are rewritten: they still are as written.
+pub(crate) fn outer_null_treatment(function: &mut Function) {
+    if function.over.is_none() || function.null_treatment.is_some() {
+        return;
+    }
+    let FunctionArguments::List(list) = &mut function.args else {
+        return;
+    };
+    let mut found = None;
+    list.clauses.retain(|clause| match clause {
+        FunctionArgumentClause::IgnoreOrRespectNulls(treatment) => {
+            found = Some(*treatment);
+            false
+        }
+        _ => true,
+    });
+    for arg in &mut list.args {
+        // A function with an `OVER` of its own keeps its clause.
+        let _ = visit_expressions_mut(arg, |expr| {
+            if found.is_none()
+                && let Expr::Function(inner) = expr
+                && inner.over.is_none()
+            {
+                found = inner.null_treatment.take();
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    }
+    function.null_treatment = found;
 }
 
 #[cfg(test)]
