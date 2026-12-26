@@ -338,15 +338,20 @@ fn character(key: &str, value: &OptionValue) -> SfResult<Option<char>> {
 }
 
 /// A `FIELD_DELIMITER`: up to 20 characters without a line end. One that is
-/// written by its codes, such as `0x7c`, is refused: taken as it stands it
-/// would split nothing.
+/// written by its codes, such as `0x7c`, or by a name is refused: taken as it
+/// stands it would split wrongly. So is one of several characters with a quote
+/// in it.
 fn delimiter(key: &str, value: &OptionValue) -> SfResult<String> {
     let found = match value {
-        OptionValue::Word(w) if w.eq_ignore_ascii_case("NONE") => "",
         OptionValue::Word(w) | OptionValue::Text(w) => w.as_str(),
         _ => return Err(invalid(key, "a list")),
     };
-    let coded = found.len() > 1 && (found.starts_with("0x") || found.contains('\\'));
+    let several = found.chars().count() > 1;
+    let coded = several
+        && (found.starts_with("0x")
+            || found.starts_with("0X")
+            || found.contains(['\\', '"', '\''])
+            || found.chars().all(|c| c.is_ascii_alphabetic()));
     if found.is_empty() || found.chars().count() > 20 || found.contains(['\n', '\r']) || coded {
         return Err(SfError::not_supported(format!("{key} = '{found}'")));
     }
@@ -5258,7 +5263,15 @@ pub(crate) mod tests {
             f.texts("select a || '/' || b from nn order by a").concat(),
             ["1/2", "6/7"]
         );
-        for refused in ["'0x7c'", "'123456789012345678901'", "''"] {
+        for refused in [
+            "'0x7c'",
+            "'0X7C'",
+            "'NONE'",
+            "NONE",
+            "'|\"|'",
+            "'123456789012345678901'",
+            "''",
+        ] {
             let sql = format!(
                 "COPY INTO nn FROM @s/m/ FILE_FORMAT = (FIELD_DELIMITER = {refused}) FORCE = TRUE"
             );

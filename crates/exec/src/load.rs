@@ -254,7 +254,11 @@ impl Reader<'_> {
 
     /// Whether the field delimiter is at the cursor.
     fn at_delimiter(&self) -> bool {
-        let mut ahead = self.chars.clone();
+        self.delimiter_at(self.chars.clone())
+    }
+
+    /// Whether the field delimiter comes next in `ahead`.
+    fn delimiter_at(&self, mut ahead: std::iter::Peekable<std::str::Chars<'_>>) -> bool {
         self.format
             .field_delimiter
             .chars()
@@ -435,11 +439,9 @@ impl Reader<'_> {
     fn at_blank_line(&mut self) -> bool {
         let mut chars = self.chars.clone();
         if self.format.trim_space {
-            let first = self.format.field_delimiter.chars().next();
-            while chars
-                .next_if(|c| matches!(c, ' ' | '\t') && Some(*c) != first)
-                .is_some()
-            {}
+            while matches!(chars.peek(), Some(' ' | '\t')) && !self.delimiter_at(chars.clone()) {
+                chars.next();
+            }
         }
         let blank = match chars.next() {
             None | Some('\n') => true,
@@ -1387,6 +1389,20 @@ mod tests {
             ("Found character 'x' instead of field delimiter '|~|'", 4)
         );
         assert_eq!(fields("10|~11\n", &tilde), vec![row(&[Some("10|~11")])]);
+    }
+
+    #[test]
+    fn a_blank_line_beside_a_delimiter_that_starts_with_a_space() {
+        let f = CsvFormat {
+            field_delimiter: " |".into(),
+            trim_space: true,
+            skip_blank_lines: true,
+            ..CsvFormat::default()
+        };
+        assert_eq!(
+            fields("a\n   \nb\n", &f),
+            vec![row(&[Some("a")]), row(&[Some("b")])]
+        );
     }
 
     #[test]
