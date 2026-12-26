@@ -320,9 +320,7 @@ fn find_elements(reader: &mut Reader<'_>) -> bool {
             return false;
         }
         own = matches!(reader.token(0), Some(Token::Eq))
-            || ["BY", "LINEAR", "TAG", "ON", "KEY"]
-                .iter()
-                .any(|w| reader.is(0, w));
+            || ["BY", "TAG", "ON", "KEY"].iter().any(|w| reader.is(0, w));
         reader.pos += 1;
     }
 }
@@ -526,7 +524,7 @@ mod tests {
             ("comment = 'x'", "rely", "A:RELY:"),
             ("comment = 'x'", "deferrable", "-A::"),
             ("cluster by (a)", "rely", "A:RELY:"),
-            ("cluster by linear(a) comment = '('", "deferrable", "-A::"),
+            ("cluster by (a) comment = '('", "deferrable", "-A::"),
             ("data_retention_time_in_days = 1", "enable", "-A::"),
         ] {
             let sql = format!("create table t {clause} (a int primary key {option})");
