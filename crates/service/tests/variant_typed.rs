@@ -750,6 +750,39 @@ fn an_array_or_object_first_decides_about_a_conditional() {
     for (exprs, want) in [
         ("coalesce(a, v), nvl(a, v)", "[1]|[1]"),
         (
+            "case when 1 = 1 then a else o end",
+            "001038 SQL compilation error:\nCan not convert parameter 'O' of type [OBJECT] into expected type [ARRAY]",
+        ),
+        ("case when 1 = 2 then a when 1 = 1 then v else 1 end", "[5]"),
+        (
+            "coalesce(a, v, o), coalesce(a, v, 1), coalesce(1, v, a)",
+            "[1]|[1]|1",
+        ),
+        (
+            "coalesce(n, iff(false, a, n), v, 1), case when 1 = 1 then o when 1 = 2 then v else 1 end",
+            "[5]|{\"a\": 1}",
+        ),
+        (
+            "coalesce(a, v, 'x')",
+            "001038 SQL compilation error:\nCan not convert parameter 'CAST(V AS VARCHAR)' of type [VARCHAR(16777216)] into expected type [ARRAY]",
+        ),
+        (
+            "iff(true, a, 1)",
+            "001038 SQL compilation error:\nCan not convert parameter '1' of type [NUMBER(1,0)] into expected type [ARRAY]",
+        ),
+        (
+            "coalesce(1, a, v)",
+            "001038 SQL compilation error:\nCan not convert parameter 'A' of type [ARRAY] into expected type [NUMBER(1,0)]",
+        ),
+        (
+            "greatest(1, a, v)",
+            "001038 SQL compilation error:\nCan not convert parameter 'A' of type [ARRAY] into expected type [NUMBER(1,0)]",
+        ),
+        (
+            "greatest([1], 1)",
+            "001038 SQL compilation error:\nCan not convert parameter '1' of type [NUMBER(1,0)] into expected type [ARRAY]",
+        ),
+        (
             "iff(false, a, v), case when false then a else v end, decode(1, 2, a, v)",
             "[5]|[5]|[5]",
         ),
@@ -781,4 +814,26 @@ fn an_array_or_object_first_decides_about_a_conditional() {
         let sql = format!("select {exprs} {FROM}");
         assert_eq!(answer(&svc, &t, &sql).replace("{  ", "{"), want, "{exprs}");
     }
+}
+
+#[test]
+fn a_repeated_key_is_one_key() {
+    check(&[
+        (
+            "create table r (v variant, k varchar, n int)",
+            "Table R successfully created.",
+        ),
+        (
+            "insert into r select parse_json(column1), column2, column3 from values ('{\"a\":1}', 'x', 1), ('{\"a\":1}', 'y', 2)",
+            "Number { unscaled: 2, scale: 0 }",
+        ),
+        (
+            "select v:a x, v:a y, count(*)::varchar, sum(n)::varchar from r group by x, y",
+            "1|1|2|3",
+        ),
+        (
+            "select v:a, k, sum(n)::varchar, grouping(v:a)::varchar from r group by v:a, v:a, k, v:a order by k",
+            "1|x|1|0;1|y|2|0",
+        ),
+    ]);
 }

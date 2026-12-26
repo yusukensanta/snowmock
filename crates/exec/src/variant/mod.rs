@@ -34,6 +34,7 @@ mod path;
 mod rewrite;
 mod typed;
 
+pub(crate) use functions::SCALAR;
 use std::sync::Arc;
 
 use arrow::array::timezone::Tz;

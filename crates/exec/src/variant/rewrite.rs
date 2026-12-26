@@ -479,7 +479,7 @@ fn resolve(mut expr: Expr, schema: &DFSchema, zone: &str) -> Result<Transformed<
             let mut changed = unwrap_cast_function(f, schema)?;
             if matches!(f.func.name(), "coalesce" | "nvl" | "ifnull") {
                 let before = f.args.clone();
-                implicit::one_type(&mut f.args.iter_mut().collect::<Vec<_>>(), schema)?;
+                implicit::conditional(&mut f.args.iter_mut().collect::<Vec<_>>(), schema)?;
                 changed |= before != f.args;
             }
             if changed && let Some(Expr::ScalarFunction(inner)) = f.args.first_mut() {
@@ -544,7 +544,12 @@ fn resolve(mut expr: Expr, schema: &DFSchema, zone: &str) -> Result<Transformed<
 
 /// `aggregate` with each semi-structured key grouped by its bytes, and shown
 /// as the first value of the group.
-fn grouped(aggregate: Aggregate) -> Result<LogicalPlan> {
+fn grouped(mut aggregate: Aggregate) -> Result<LogicalPlan> {
+    // The output has a repeated key once.
+    aggregate.group_expr = grouping_set_to_exprlist(&aggregate.group_expr)?
+        .into_iter()
+        .cloned()
+        .collect();
     let input = Arc::clone(aggregate.input.schema());
     let semi = aggregate
         .group_expr

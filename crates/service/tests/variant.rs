@@ -482,7 +482,6 @@ fn uses_that_are_not_emulated_fail() {
     );
     for sql in [
         "select id from u where v",
-        "select iff(id = 1, a, object_construct()) from u",
         "select v.variant from u",
         "select id from u where a = 1",
         "with recursive r as (select v from u union select v from r) select to_json(v) from r",
