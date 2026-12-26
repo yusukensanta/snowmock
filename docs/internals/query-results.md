@@ -8,7 +8,7 @@ Everything here was recorded on 2026-12-26, unless a point says otherwise. Docum
 - **Every statement has one**: `SHOW` and `DESCRIBE`, whose lists can be filtered this way, a `CREATE TABLE` (a column `"status"`), an `INSERT` (`"number of rows inserted"`). A query that failed is `000711`, an id that doesn't exist `000709`.
 - **Columns** keep their names, types and order, and can all be NULL. A name that an earlier column has gets a number: `A`, `A`, `A` are `A`, `A_1`, `A_2`. A `VARIANT` is read back from its JSON, so a `DATE` inside one is a string afterwards.
 - **`LAST_QUERY_ID(n)`** counts the session's statements, those that failed too: `-1`, the default, is the last one, `1` the first. There is NULL where there is none, and for 0 and NULL.
-- **The argument of `RESULT_SCAN`** is a constant: a string, a bind, a variable, a call of `LAST_QUERY_ID`, or a number, which counts like that function's. Without one it is the last statement. A second one is ignored. Any other function is `001015`, a NULL `001045`.
+- **The argument of `RESULT_SCAN`** is a constant: a string, a bind, a `$variable`, a call of `LAST_QUERY_ID`, or a number, which counts like that function's. Without one it is the last statement. A second one is ignored. Anything else, such as a cast or `GETVARIABLE`, is `001015`, whose message has its place in the statement for a function's number; a NULL is `001045`. An id in capitals or without its hyphens isn't found.
 - **As a table** it is called `RESULT_SCAN` if it has no alias, so two without one are a duplicate alias (`002027`). Column names in the alias don't work: more than one is `001087`, and one is ignored.
 
 ## How snowmock does it
@@ -23,7 +23,9 @@ Everything here was recorded on 2026-12-26, unless a point says otherwise. Docum
 - **Another user's query** is `000709` here. What Snowflake answers wasn't recorded.
 - **`$1`** for the first column doesn't work, as for any other table in snowmock.
 - **`LAST_QUERY_ID`** can be NULL in a new session, so its column can be NULL. Snowflake says that it can't, and returns NULL.
-- **`RESULT_SCAN(LAST_QUERY_ID(1 - 3))`** is `001015`, as `LAST_QUERY_ID(1 - 3)` alone is on Snowflake too. Inside `RESULT_SCAN` Snowflake fails with an internal error.
+- **`RESULT_SCAN(LAST_QUERY_ID(1 - 3))`** is `001015`, as `LAST_QUERY_ID(1 - 3)` alone is on Snowflake too. Inside `RESULT_SCAN` Snowflake fails with an internal error. `LAST_QUERY_ID(TRUE)` is `001015` instead of `001044`.
+- **`DEFAULT LAST_QUERY_ID()`** of a column fails when a row is written.
+- **Describing** `RESULT_SCAN(?)` without the bind fails with `001045`. What Snowflake answers wasn't recorded.
 
 ## Try it
 

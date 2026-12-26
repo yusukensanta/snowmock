@@ -287,6 +287,7 @@ fn source_qualifier(source: &TableFactor) -> SfResult<Ident> {
             _ => Err(SfError::not_supported(format!("name '{name}'"))),
         },
         TableFactor::Derived { alias: None, .. } => Ok(Ident::with_quote('"', USING)),
+        factor if let Some(name) = crate::results::default_name(factor) => Ok(name),
         TableFactor::NestedJoin { .. } => Err(dml_errors::merged_join()),
         other => Err(SfError::not_supported(format!(
             "MERGE with a source that is neither a table, a subquery nor a function with an alias ('{other}')"
@@ -306,7 +307,7 @@ fn source_names(from: &[TableWithJoins], names: &mut Vec<Ident>) {
         | TableFactor::Function { alias: Some(_), .. } => {
             names.extend(source_qualifier(factor));
         }
-        _ => {}
+        factor => names.extend(crate::results::default_name(factor)),
     };
     for table in from {
         add(&table.relation);

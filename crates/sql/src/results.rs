@@ -10,8 +10,9 @@ use std::ops::ControlFlow;
 
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
-    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName, Select,
-    TableAlias, TableFactor, UnaryOperator, Value, VisitMut, VisitorMut,
+    CastKind, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName,
+    Select, Spanned, Statement, TableAlias, TableFactor, UnaryOperator, Value, Visit, VisitMut,
+    Visitor, VisitorMut,
 };
 
 use crate::names::ObjName;
@@ -60,8 +61,15 @@ fn arguments(f: &Function) -> Vec<&FunctionArg> {
     }
 }
 
-/// The value of a whole number, with its signs.
+/// The value of a whole number, with its signs. In a query that is prepared for
+/// the engine a plus is a call.
 fn whole(expr: &Expr) -> Option<i128> {
+    if let Some(plus) = call(expr, "snowmock_plus") {
+        return match arguments(plus).as_slice() {
+            [FunctionArg::Unnamed(FunctionArgExpr::Expr(inner))] => whole(inner),
+            _ => None,
+        };
+    }
     match expr {
         Expr::Value(v) => match &v.value {
             Value::Number(n, _) => n.parse().ok(),
@@ -75,6 +83,122 @@ fn whole(expr: &Expr) -> Option<i128> {
         Expr::Nested(expr) => whole(expr),
         _ => None,
     }
+}
+
+/// Whether `expr` is a placeholder of a bind or a variable, or NULL.
+fn is_filled_in(expr: &Expr) -> bool {
+    matches!(expr, Expr::Value(v) if matches!(v.value, Value::Placeholder(_) | Value::Null))
+}
+
+/// A number, whole or not, with its signs.
+fn is_number(expr: &Expr) -> bool {
+    match expr {
+        Expr::Value(v) => matches!(v.value, Value::Number(..)),
+        Expr::UnaryOp { expr, .. } | Expr::Nested(expr) => is_number(expr),
+        _ => false,
+    }
+}
+
+fn is_string(expr: &Expr) -> bool {
+    matches!(expr, Expr::Value(_)) && constant_text(expr).is_some()
+}
+
+/// Fails for an argument of either function that isn't a constant, as the
+/// statement has it (recorded 2026-12-26). [`SqlQuery::with_results`] sees what
+/// the engine is to get instead.
+///
+/// # Errors
+/// `001015`, whose number is the place of what isn't constant, for
+/// `RESULT_SCAN`.
+pub(crate) fn check(statement: &Statement) -> SfResult<()> {
+    match statement.visit(&mut Check) {
+        ControlFlow::Break(e) => Err(e),
+        ControlFlow::Continue(()) => Ok(()),
+    }
+}
+
+struct Check;
+
+impl Visitor for Check {
+    type Break = SfError;
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<SfError> {
+        let of = |name| {
+            call(expr, name).and_then(|f| match arguments(f).as_slice() {
+                [FunctionArg::Unnamed(FunctionArgExpr::Expr(arg)), ..] => Some(arg),
+                _ => None,
+            })
+        };
+        if let Some(arg) = of(LAST_QUERY_ID) {
+            return match arg {
+                arg if is_filled_in(arg) || is_number(arg) || is_string(arg) => {
+                    ControlFlow::Continue(())
+                }
+                arg => ControlFlow::Break(not_an_index(arg)),
+            };
+        }
+        match of(RESULT_SCAN).and_then(not_constant) {
+            Some(error) => ControlFlow::Break(error),
+            None => ControlFlow::Continue(()),
+        }
+    }
+}
+
+/// The error for the argument `arg` of `RESULT_SCAN`, unless it is a constant.
+fn not_constant(arg: &Expr) -> Option<SfError> {
+    let start = |expr: &Expr| expr.span().start.column.saturating_sub(1);
+    let end = |expr: &Expr| expr.span().end.column.saturating_sub(1);
+    let (found, at) = match arg {
+        arg if is_filled_in(arg) || is_string(arg) || call(arg, LAST_QUERY_ID).is_some() => {
+            return None;
+        }
+        Expr::Value(v) if matches!(v.value, Value::Number(..)) => return None,
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } if is_number(expr) => return None,
+        Expr::Function(f) => {
+            let name = f.name.to_string().to_lowercase();
+            (name, start(arg))
+        }
+        Expr::Cast {
+            kind: CastKind::DoubleColon,
+            expr,
+            ..
+        } => ("::".to_string(), end(expr)),
+        // The place of a sign isn't in the tree, only that of what follows it.
+        Expr::UnaryOp { op, expr } => (op.to_string(), start(expr).saturating_sub(1)),
+        Expr::BinaryOp { left, op, .. } => (op.to_string(), end(left)),
+        other => (other.to_string(), start(arg)),
+    };
+    Some(compilation(
+        "001015",
+        "22023",
+        &format!("argument 1 to function {at} needs to be constant, found '{found}'"),
+    ))
+}
+
+/// `001015` for the argument `arg` of `LAST_QUERY_ID`.
+fn not_an_index(arg: &Expr) -> SfError {
+    let found = match (arg, constant_text(arg)) {
+        (Expr::Value(_), Some(text)) => format!("TO_NUMBER('{text}', 18, 0)"),
+        (
+            Expr::Cast {
+                expr, data_type, ..
+            },
+            _,
+        ) => match crate::types::sf_type(&data_type.to_string()) {
+            Ok(ty) => format!("CAST({expr} AS {ty})"),
+            Err(_) => arg.to_string(),
+        },
+        _ if is_number(arg) => format!("CAST({arg} AS NUMBER(18,0))"),
+        _ => arg.to_string(),
+    };
+    compilation(
+        "001015",
+        "22023",
+        &format!("argument 1 to function {LAST_QUERY_ID} needs to be constant, found '{found}'"),
+    )
 }
 
 fn is_null(expr: &Expr) -> bool {
@@ -104,21 +228,10 @@ fn last_query_id(f: &Function, results: &dyn Results) -> SfResult<Option<String>
     if is_null(arg) {
         return Ok(None);
     }
-    if let Some(index) = whole(arg) {
-        return Ok(results.query_id(index));
-    }
-    let found = match (arg, constant_text(arg)) {
-        (_, Some(text)) => format!("TO_NUMBER('{text}', 18, 0)"),
-        (Expr::Value(v), None) if matches!(v.value, Value::Number(..)) => {
-            format!("CAST({arg} AS NUMBER(18,0))")
-        }
-        _ => arg.to_string(),
-    };
-    Err(compilation(
-        "001015",
-        "22023",
-        &format!("argument 1 to function {LAST_QUERY_ID} needs to be constant, found '{found}'"),
-    ))
+    let index = whole(arg).or_else(|| constant_text(arg)?.trim().parse().ok());
+    index
+        .map(|index| results.query_id(index))
+        .ok_or_else(|| not_an_index(arg))
 }
 
 /// The table that a call of `RESULT_SCAN` reads. Snowflake ignores a second
@@ -146,15 +259,8 @@ fn result(f: &Function, results: &dyn Results) -> SfResult<ObjName> {
             "argument needs to be a string: '1'",
         ));
     }
-    let found = match arg {
-        Expr::Function(f) => f.name.to_string().to_lowercase(),
-        other => other.to_string(),
-    };
-    Err(compilation(
-        "001015",
-        "22023",
-        &format!("argument 1 to function 48 needs to be constant, found '{found}'"),
-    ))
+    Err(not_constant(arg)
+        .unwrap_or_else(|| SfError::not_supported(format!("the argument {arg} of {RESULT_SCAN}"))))
 }
 
 /// The call if `factor` is `TABLE(RESULT_SCAN(…))`.
@@ -165,6 +271,11 @@ fn scan(factor: &TableFactor) -> Option<(&Function, Option<&TableAlias>)> {
         }
         _ => None,
     }
+}
+
+/// The name of `factor` in its query, if it is a `RESULT_SCAN` without an alias.
+pub(crate) fn default_name(factor: &TableFactor) -> Option<Ident> {
+    matches!(scan(factor), Some((_, None))).then(|| Ident::with_quote('"', RESULT_SCAN))
 }
 
 struct Replace<'a>(&'a dyn Results);
@@ -238,7 +349,7 @@ fn check_names(select: &Select) -> SfResult<()> {
         std::iter::once(&from.relation).chain(from.joins.iter().map(|join| &join.relation))
     });
     if factors
-        .filter(|factor| matches!(scan(factor), Some((_, None))))
+        .filter(|factor| default_name(factor).is_some())
         .count()
         > 1
     {

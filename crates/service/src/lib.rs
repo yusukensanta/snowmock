@@ -767,7 +767,18 @@ impl Service {
             return Err(gone_session().into());
         }
         // `IDENTIFIER(?)` is a name before the statement is anything else.
-        let named = stage_exec::named(sql, binds, &session.variables)?;
+        let named = match stage_exec::named(sql, binds, &session.variables) {
+            Err(error) if mode == Mode::Execute => {
+                // It counts as a statement that failed.
+                let failed = Err(QueryError {
+                    error,
+                    query_id: Some(new_query_id()),
+                });
+                self.results.keep(session, &failed, self.clock.now());
+                return failed;
+            }
+            named => named?,
+        };
         let (sql, binds) = match &named {
             Some((sql, binds)) => (sql.as_str(), binds),
             None => (sql, binds),

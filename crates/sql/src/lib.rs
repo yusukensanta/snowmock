@@ -633,6 +633,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     ignored::check(&stmt)?;
     flatten::check(&stmt)?;
     aggregates::check(&stmt)?;
+    results::check(&stmt)?;
     match stmt {
         // Engine-free SELECT statements (constants, context functions, binds) first;
         // anything else is a query for the engine.

@@ -286,6 +286,9 @@ fn last_query_id_counts_the_sessions_statements() {
 fn arguments_are_constants() {
     let c = "SQL compilation error:\n";
     let mismatch = "Mismatch between number of columns produced by 'RESULT_SCAN_T' and the number of aliases specified.";
+    let constant = |at: usize, found: &str| {
+        format!("001015 {c}argument 1 to function {at} needs to be constant, found '{found}'")
+    };
     let (svc, token) = session();
     for (sql, want) in [
         (
@@ -315,12 +318,49 @@ fn arguments_are_constants() {
             "000709 Statement NULL not found".to_string(),
         ),
         (
+            "select a from table(result_scan(getvariable('RV')))",
+            constant(32, "getvariable"),
+        ),
+        ("select a from table(result_scan(+1))", constant(32, "+")),
+        (
+            "select a from table(result_scan('x'::varchar))",
+            constant(35, "::"),
+        ),
+        (
+            "select a from table(result_scan(last_query_id(-2)::varchar))",
+            constant(49, "::"),
+        ),
+        (
+            "select last_query_id(1::int)",
+            format!(
+                "001015 {c}argument 1 to function LAST_QUERY_ID needs to be constant, found 'CAST(1 AS NUMBER(38,0))'"
+            ),
+        ),
+        (
+            "select last_query_id(1 - 3)",
+            format!(
+                "001015 {c}argument 1 to function LAST_QUERY_ID needs to be constant, found '1 - 3'"
+            ),
+        ),
+        (
+            "select last_query_id(+1) = last_query_id('1')",
+            "T".to_string(),
+        ),
+        ("select * from identifier($nope)", "@".to_string()),
+        ("create table m (a int)", "@".to_string()),
+        ("insert into m values (1)", "1".to_string()),
+        ("select 1 a", "1".to_string()),
+        (
+            "merge into m t using table(result_scan(last_query_id())) on result_scan.a = t.a when matched then delete",
+            "1".to_string(),
+        ),
+        (
             "select * from table(result_scan(null))",
             format!("001045 {c}argument needs to be a string: '1'"),
         ),
         (
             "select * from table(result_scan(lower('x')))",
-            format!("001015 {c}argument 1 to function 48 needs to be constant, found 'lower'"),
+            format!("001015 {c}argument 1 to function 32 needs to be constant, found 'lower'"),
         ),
         ("select 1 a, 2 b", "1|2".to_string()),
         (
@@ -337,7 +377,34 @@ fn arguments_are_constants() {
             format!("002139 {c}Unknown function RESULT_SCAN."),
         ),
     ] {
-        assert_eq!(answer(&svc, &token, sql), want, "{sql}");
+        let got = answer(&svc, &token, sql);
+        assert!(
+            want == "@" || got == want,
+            "{sql}\n   got  {got}\n   want {want}"
+        );
+    }
+}
+
+#[test]
+fn an_early_failure_counts_and_ids_have_one_spelling() {
+    let (svc, token) = session();
+    let id = svc.execute(&token, "select 1").unwrap().query_id;
+    let failed = svc
+        .execute(&token, "select * from identifier($nope)")
+        .unwrap_err();
+    assert_eq!(
+        answer(&svc, &token, "select last_query_id()"),
+        failed.query_id.unwrap()
+    );
+    for id in [id.to_uppercase(), id.replace('-', "")] {
+        assert_eq!(
+            answer(
+                &svc,
+                &token,
+                &format!("select * from table(result_scan('{id}'))")
+            ),
+            format!("000709 Statement {id} not found")
+        );
     }
 }
 

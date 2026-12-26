@@ -189,7 +189,9 @@ impl History<'_> {
             let id = id.unwrap_or("NULL");
             SfError::new("000709", "02000", format!("Statement {id} not found"))
         };
-        let Some(uuid) = id.and_then(|id| Uuid::parse_str(id).ok()) else {
+        // Only as the service writes it (recorded).
+        let parsed = id.and_then(|id| Uuid::parse_str(id).ok().filter(|u| u.to_string() == id));
+        let Some(uuid) = parsed else {
             return Err(unknown());
         };
         let entries = self.results.entries();
@@ -226,9 +228,7 @@ impl Results for CatalogExec<'_> {
     fn result(&self, id: Option<&str>) -> SfResult<ObjName> {
         let result = self.history.rows(id, self.now)?;
         let [database, schema] = PLACE.map(str::to_string);
-        // The id in one spelling, whatever the argument's was.
-        let name = id.unwrap_or_default().to_lowercase();
-        let name = [database, schema, name];
+        let name = [database, schema, id.unwrap_or_default().to_string()];
         let mut held = self.held.borrow_mut();
         if held.iter().all(|table| table.input.name != name) {
             let names = distinct_names(result.columns.iter().map(|c| c.name.as_str()));
