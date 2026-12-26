@@ -30,13 +30,13 @@ use snowmock_core::Ident as SfIdent;
 use snowmock_core::SfType;
 use snowmock_core::types::MAX_NUMBER_PRECISION;
 use sqlparser::ast::{
-    CaseWhen, CastKind, DataType, DateTimeField, ExactNumberInfo, ExcludeSelectItem, Expr,
+    CaseWhen, CastKind, DataType, DateTimeField, ExactNumberInfo, ExcludeSelectItem, Expr, Fetch,
     Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
-    JoinConstraint, JoinOperator, LimitClause, ObjectName, ObjectNamePart, Query, RenameSelectItem,
-    Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetQuantifier, Statement,
-    TableAlias, TableAliasColumnDef, TableFactor, TableWithJoins, TimezoneInfo, Top, TopQuantity,
-    Values, Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions, WindowFrameBound,
-    WindowSpec, WindowType, visit_relations,
+    JoinConstraint, JoinOperator, LimitClause, ObjectName, ObjectNamePart, Offset, OffsetRows,
+    Query, RenameSelectItem, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
+    SetQuantifier, Statement, TableAlias, TableAliasColumnDef, TableFactor, TableWithJoins,
+    TimezoneInfo, Top, TopQuantity, Values, Visit, VisitMut, Visitor, VisitorMut,
+    WildcardAdditionalOptions, WindowFrameBound, WindowSpec, WindowType, visit_relations,
 };
 
 use crate::names::ObjName;
@@ -152,6 +152,7 @@ impl VisitorMut for Normalize<'_> {
                 }
             }
         }
+        fetch_as_limit(query);
         top_as_limit(query);
         drop_plus_in_limits(query);
         alias_projection(&mut query.body, self.source.as_ref());
@@ -997,6 +998,45 @@ fn semi_structured_cast(expr: &mut Expr) {
     };
     let source = std::mem::replace(&mut **inner, Expr::value(sqlparser::ast::Value::Null));
     *expr = call(function, vec![source]);
+}
+
+/// Writes `FETCH n` as the `LIMIT n` of its query, which the engine reads;
+/// `FETCH NULL` is no limit. A `FETCH` without a count (a syntax error on
+/// Snowflake), with anything but a number, or beside a `LIMIT` stays, and the
+/// engine refuses it.
+fn fetch_as_limit(query: &mut Query) {
+    use sqlparser::ast::Value;
+    let Some(Fetch {
+        quantity: Some(Expr::Value(count)),
+        percent: false,
+        with_ties: false,
+    }) = &query.fetch
+    else {
+        return;
+    };
+    let limit = match &count.value {
+        Value::Number(..) => Some(Expr::Value(count.clone())),
+        Value::Null => None,
+        _ => return,
+    };
+    let offset = match &query.limit_clause {
+        None => None,
+        Some(LimitClause::LimitOffset {
+            limit: None,
+            offset,
+            ..
+        }) => offset.clone(),
+        Some(_) => return,
+    };
+    query.fetch = None;
+    query.limit_clause = Some(LimitClause::LimitOffset {
+        limit,
+        offset: offset.map(|offset| Offset {
+            rows: OffsetRows::None,
+            ..offset
+        }),
+        limit_by: Vec::new(),
+    });
 }
 
 /// Writes `SELECT TOP n` as the `LIMIT n` of its query, which the engine reads.

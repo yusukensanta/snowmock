@@ -289,6 +289,7 @@ recorded! {
     describe_views
     delete_using
     dml_errors
+    fetch
     full_name_past_alias
     group_keys
     identity
@@ -324,6 +325,28 @@ recorded! {
     view_aliases
     views
     windows_subqueries_and_joins
+}
+
+/// The same holds for a `FETCH`, at the end of the CTE or in a branch.
+#[test]
+fn a_fetch_in_a_recursive_term_is_refused() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("recorded".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    for term in [
+        "select n + 1 from r where n < 5 fetch 2",
+        "(select n + 1 from r where n < 5 fetch 1)",
+    ] {
+        let sql = format!("with recursive r(n) as (select 1 union all {term}) select * from r");
+        let error = svc.execute(&token, &sql).unwrap_err().error;
+        assert_eq!(error.code, "SNOWMOCK-0001", "{error}");
+    }
 }
 
 /// Two tables of one name in a subquery, each of its own schema. Snowflake wasn't

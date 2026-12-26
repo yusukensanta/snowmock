@@ -1,0 +1,22 @@
+> SELECT x FROM VALUES (3),(1),(2),(4) t(x) ORDER BY x FETCH FIRST 2 ROWS ONLY
+[{"X":1},{"X":2}]
+
+> SELECT x FROM VALUES (3),(1),(2),(4) t(x) ORDER BY x FETCH 2
+[{"X":1},{"X":2}]
+
+> SELECT x FROM VALUES (3),(1),(2),(4) t(x) ORDER BY x OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY
+[{"X":2},{"X":3}]
+
+> SELECT x FROM VALUES (3),(1),(2),(4) t(x) ORDER BY x OFFSET 2 FETCH 1
+[{"X":3}]
+
+> SELECT COUNT(*) FROM (SELECT x FROM VALUES (3),(1),(2) t(x) ORDER BY x OFFSET 1 FETCH NULL)
+[{"COUNT(*)":2}]
+
+> SELECT x FROM VALUES (3),(1),(2),(4) t(x) ORDER BY x FETCH FIRST ROW ONLY
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 65 unexpected 'ROW'.
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT 1 AS n FETCH 0
+[]
