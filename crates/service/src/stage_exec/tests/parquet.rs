@@ -751,3 +751,83 @@ fn a_boolean_is_one_or_zero_in_a_number_column() {
     assert_eq!(loaded(&f, "b", "number", ""), "1");
     assert_eq!(loaded(&f, "b", "float", ""), "1");
 }
+
+/// A float or decimal is seconds since 1970 as a timestamp, with its fraction
+/// (recorded 2026-12-26).
+#[test]
+fn a_number_with_a_fraction_is_seconds_as_a_timestamp() {
+    let f = Fixture::new();
+    f.run("create stage p file_format = (type = parquet)");
+    let floats = Float64Array::from(vec![-1.5]);
+    let exact = Float64Array::from(vec![1_766_642_828.123_456_789]);
+    let decimals = Decimal128Array::from(vec![1_766_642_828_123_456_789]);
+    let tiny = Decimal128Array::from(vec![1]);
+    let nan = Float64Array::from(vec![f64::NAN]);
+    let columns: Vec<(&str, ArrayRef)> = vec![
+        ("f", Arc::new(floats)),
+        ("exact", Arc::new(exact)),
+        (
+            "dec",
+            Arc::new(decimals.with_precision_and_scale(38, 9).unwrap()),
+        ),
+        (
+            "tiny",
+            Arc::new(tiny.with_precision_and_scale(38, 9).unwrap()),
+        ),
+        ("nan", Arc::new(nan)),
+    ];
+    f.put_bytes("PUT file:///t @p/types", "t.parquet", file(columns));
+    for (column, ty, want) in [
+        ("f", "timestamp_ntz", "1969-12-31 15:59:58.500"),
+        ("f", "timestamp_ltz(1)", "1969-12-31 15:59:58.500 -0800"),
+        ("exact", "timestamp_ltz", "2025-12-24 22:07:08.123 -0800"),
+        ("dec", "timestamp_ltz", "2025-12-24 22:07:08.123 -0800"),
+        ("tiny", "timestamp_ntz", "1969-12-31 16:00:00.000"),
+    ] {
+        assert_eq!(loaded(&f, column, ty, ""), want, "{column} {ty}");
+    }
+    f.run("create table ns (exact timestamp_ntz, dec timestamp_ntz, tiny timestamp_ntz)");
+    f.run("copy into ns from @p/types match_by_column_name = case_insensitive");
+    let text = "select to_char(exact, 'SS.FF9'), to_char(dec, 'SS.FF9'), \
+                to_char(tiny, 'SS.FF9') from ns";
+    assert_eq!(
+        f.texts(text),
+        [["08.123456717", "08.123456789", "00.000000001"]]
+    );
+    let refused = loaded(&f, "nan", "timestamp_ntz", "");
+    assert!(refused.starts_with("SNOWMOCK-0001 "), "{refused}");
+}
+
+/// A list, struct or map in a `VARCHAR` column is its compact JSON (recorded
+/// 2026-12-26).
+#[test]
+fn a_nested_column_is_compact_json_in_a_varchar_column() {
+    let f = staged();
+    let load = |column: &str, options: &str| {
+        f.run(&format!(
+            "create or replace table one (id int, \"{column}\" varchar)"
+        ));
+        f.run(&format!(
+            "copy into one from @p/nested file_format = (type = parquet {options}) \
+             match_by_column_name = case_insensitive force = true"
+        ));
+        let sql = format!("select coalesce(\"{column}\", 'NULL') from one order by id");
+        f.texts(&sql).concat()
+    };
+    assert_eq!(load("l", ""), ["NULL", "[]", "[null]", "[1,null,3]"]);
+    assert_eq!(
+        load("s", ""),
+        [
+            "NULL",
+            r#"{"x":1}"#,
+            r#"{"O":null,"x":1}"#,
+            r#"{"O":{"i":5}}"#
+        ]
+    );
+    let m = load("m", "");
+    assert_eq!(m[0..3], ["NULL", "NULL", r#"{"key_value":[{"key":"a"}]}"#]);
+    // As a transformation picks it.
+    f.run("create or replace table one (id int, l varchar)");
+    f.run("copy into one from (select $1:id, $1:l from @p/nested)");
+    assert_eq!(f.texts("select l from one where id = 4"), [["[1,null,3]"]]);
+}

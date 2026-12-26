@@ -379,6 +379,29 @@ impl ParquetRows<'_> {
             .collect())
     }
 
+    /// The values of each column whose name is `wanted`, by its name, as the
+    /// compact JSON that a `VARCHAR` column gets; `None` is NULL.
+    ///
+    /// # Errors
+    /// Those of [`Self::records`].
+    pub fn compact_columns(
+        &self,
+        format: ParquetFormat,
+        wanted: &dyn Fn(&str) -> bool,
+    ) -> SfResult<Vec<(String, Vec<Option<String>>)>> {
+        let text = |value: Json| match value {
+            Json::Undefined => None,
+            value => Some(of_key(value))
+                .filter(|v| *v != Json::Null)
+                .map(|v| v.compact()),
+        };
+        let columns = self.columns(format, wanted)?;
+        Ok(columns
+            .into_iter()
+            .map(|(name, values)| (name, values.into_iter().map(text).collect()))
+            .collect())
+    }
+
     /// The values of each column whose name is `wanted`, by its name, stored
     /// the same way; `None` is NULL.
     ///
