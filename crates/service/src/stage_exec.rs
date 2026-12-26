@@ -8,6 +8,8 @@
 //! driver where to upload to or download from, and the transfer goes over
 //! HTTP through [`Service::stage_put`] and [`Service::stage_read`].
 
+mod header;
+mod on_error;
 pub(crate) mod unload;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,6 +29,8 @@ use snowmock_sql::{Compiled, ObjName, ObjectAlter, TableChange};
 use snowmock_storage::stage::{StageStore, StagedFile};
 use snowmock_storage::stage::{parquet_schema, read_parquet};
 
+use self::header::Header;
+use self::on_error::{Failure, Job, OnError, Validation};
 use crate::catalog_exec::{CatalogExec, Output};
 use crate::txn::Transaction;
 use crate::{Bind, Column, Mode, Service};
@@ -127,6 +131,17 @@ impl Stage {
     fn path<'a>(&self, file: &'a StagedFile) -> &'a str {
         file.key.get(self.root.len() + 1..).unwrap_or_default()
     }
+}
+
+/// The files that a `COPY` names.
+#[derive(Default)]
+struct Picked {
+    /// Those to load.
+    files: Vec<Selected>,
+    /// Those in `FILES` that were loaded before.
+    loaded: Vec<Selected>,
+    /// The names in `FILES` that aren't staged.
+    missing: Vec<String>,
 }
 
 /// A staged file that a statement selected.
@@ -408,8 +423,8 @@ fn one_column(format: &str) -> SfError {
 }
 
 /// Fails for a `MATCH_BY_COLUMN_NAME` that Snowflake refuses: beside a
-/// transformation or a column list, and for CSV files (snowmock reads no
-/// `PARSE_HEADER`). It looks at nothing else of them first, not even whether
+/// transformation or a column list, and for CSV files without
+/// `PARSE_HEADER`. It looks at nothing else of them first, not even whether
 /// the columns exist (recorded 2026-12-25).
 fn check_match_by(copy: &CopyInto, options: &CopyOptions<'_>, format: &FileFormat) -> SfResult<()> {
     let refuse = |code: &str, message: &str| {
@@ -422,7 +437,7 @@ fn check_match_by(copy: &CopyInto, options: &CopyOptions<'_>, format: &FileForma
     if options.match_by.is_none() {
         return Ok(());
     }
-    if copy.select.is_none() && matches!(format, FileFormat::Csv(_)) {
+    if copy.select.is_none() && matches!(format, FileFormat::Csv(csv) if !csv.parse_header) {
         return refuse(
             "002170",
             "option is not supported for file format CSV without PARSE_HEADER = TRUE",
@@ -445,7 +460,6 @@ fn plan(
     let Some(items) = &copy.select else {
         return match (options.match_by, format) {
             (None, FileFormat::Csv(_)) => Ok(Plan::Positional),
-            // `check_match_by` has refused it for a CSV file.
             (Some(case_sensitive), _) => Ok(Plan::ByName { case_sensitive }),
             (None, FileFormat::Json(_)) => match columns {
                 [(_, ty)] if semi_structured(*ty) => Ok(Plan::Positional),
@@ -517,15 +531,17 @@ fn source(item: &CopyItem, column: &str, ty: SfType, format: &FileFormat) -> SfR
     }
 }
 
-/// Adds the rows of one CSV file, whose path in the stage is `file`.
+/// Adds the rows of one CSV file, whose path in the stage is `file`. Gives
+/// `failed` each record that can't be read, which ends the reading or leaves
+/// the record out. Returns the number of records.
 fn csv_rows(
     (file, modified): (&str, Timestamp),
-    bytes: Vec<u8>,
+    content: &str,
     format: &CsvFormat,
     plan: &Plan,
     into: &mut Loading<'_>,
-) -> SfResult<FileLoad> {
-    let content = load::text(file, bytes, format.compression)?;
+    failed: &mut dyn FnMut(Failure) -> SfResult<()>,
+) -> SfResult<u64> {
     // A transformation reads as many fields as the highest `$n` it names.
     let selected = match plan {
         Plan::Items(sources) => {
@@ -539,30 +555,37 @@ fn csv_rows(
         _ => None,
     };
     let expected = selected.unwrap_or(into.columns.len());
-    let read = load::csv(&content, format, expected).map_err(|e| match e {
-        load::CsvError::Problem(p) => {
-            // With a transformation Snowflake names the field, `$n`, and not
-            // the target column (recorded).
-            let field = format!("${}", p.field + 1);
-            let column = match selected {
-                Some(fields) => {
-                    let name = (p.field < fields).then_some(field.as_str());
-                    (into.table.name.as_str(), name, p.field + 1)
-                }
-                None => into.column(p.field),
-            };
-            load_error(
-                (p.code, p.sqlstate, &p.message),
-                (file, p.line, p.character),
-                (p.row, p.record_line),
-                &column_text(column),
-            )
-        }
+    let (read, unread) = load::csv_all(content, format, expected).map_err(|e| match e {
+        // In the header: any other is among the `unread`.
+        load::CsvError::Problem(p) => load_error(
+            (p.code, p.sqlstate, &p.message),
+            (file, p.line, p.character),
+            (p.row, p.record_line),
+            &column_text(into.column(p.field)),
+        ),
         load::CsvError::Other(e) => e,
     })?;
-    let loaded = u64::try_from(read.records.len()).unwrap_or(u64::MAX);
+    // Reported before any record (recorded).
+    let header = match (plan, &read.header) {
+        (Plan::ByName { case_sensitive }, Some(names)) => {
+            Some(Header::new(names, into.columns, *case_sensitive)?)
+        }
+        _ => None,
+    };
+    // With a transformation or a column list Snowflake names the field, `$n`,
+    // and not the target column (recorded).
+    let by_number = (selected.is_some() || into.listed).then_some(expected);
+    for record in unread {
+        failed(unreadable(into, file, by_number, record))?;
+    }
+    // Whether the first record has the right number of fields decides how
+    // Snowflake reports others that don't (recorded 2026-12-25).
+    let first = read.records.first().map(|r| r.fields.len());
+    let first_fits = first.is_none_or(|fields| fields == into.cells.len());
+    let strict = format.error_on_column_count_mismatch;
     let name: std::rc::Rc<str> = file.into();
     for record in read.records {
+        let next = after(&record);
         let mut starts = record.starts.clone();
         if let Plan::Items(sources) = plan {
             // A field the record doesn't have is NULL.
@@ -591,9 +614,19 @@ fn csv_rows(
                 let value = n.checked_sub(1).and_then(|at| record.fields.get(at));
                 field.push(value.cloned().flatten());
             }
+        } else if let Some(header) = &header {
+            if let Some(failure) = header.wrong_count(into, file, &record, format) {
+                failed(failure)?;
+                continue;
+            }
+            starts = header.push(into, &record);
         } else {
-            if format.error_on_column_count_mismatch && record.fields.len() != into.cells.len() {
-                return Err(into.column_count(file, &record));
+            // With a column list nothing is wrong with another number, as with
+            // a transformation (recorded 2026-12-25).
+            let right = into.cells.len();
+            if strict && !into.listed && record.fields.len() != right {
+                failed(into.column_count(file, &record, (right, first_fits), format))?;
+                continue;
             }
             // Without the check, fields that are missing are NULL and fields
             // beyond the columns are not loaded.
@@ -607,13 +640,58 @@ fn csv_rows(
             modified,
             line: record.line,
             row: record.row,
+            next,
             starts,
         });
     }
-    Ok(FileLoad::Loaded {
-        parsed: read.parsed,
-        loaded,
-    })
+    Ok(read.parsed)
+}
+
+/// The failure of a record that can't be read. `fields`: how many the
+/// statement reads, if it names them by their numbers.
+fn unreadable(
+    into: &Loading<'_>,
+    file: &str,
+    fields: Option<usize>,
+    load::Unread { problem: p, next }: load::Unread,
+) -> Failure {
+    let field = format!("${}", p.field + 1);
+    let column = match fields {
+        Some(fields) => {
+            let name = (p.field < fields).then_some(field.as_str());
+            (into.table.name.as_str(), name, p.field + 1)
+        }
+        None => into.column(p.field),
+    };
+    Failure {
+        error: SfError::new(p.code, p.sqlstate, p.message),
+        file: file.to_string(),
+        line: p.line,
+        character: p.character,
+        row: p.row,
+        row_line: p.record_line,
+        next,
+        column: column_text(column),
+    }
+}
+
+/// The place that Snowflake gives when it has read a whole record: the next
+/// line, unless the file ends.
+fn after_line(record: &load::Record) -> (u64, usize) {
+    if record.last {
+        record.end
+    } else {
+        (record.end.0 + 1, 1)
+    }
+}
+
+/// Where the record after `record` starts.
+fn after(record: &load::Record) -> (u64, usize) {
+    if record.last {
+        on_error::FILE_END
+    } else {
+        (record.end.0 + 1, 1)
+    }
 }
 
 /// Adds the rows of one JSON file, whose path in the stage is `file`.
@@ -655,6 +733,7 @@ fn json_rows(
             modified,
             line: 0,
             row,
+            next: on_error::FILE_END,
             starts: Vec::new(),
         });
     }
@@ -788,7 +867,9 @@ fn csv_format(options: &Options) -> SfResult<CsvFormat> {
             // Options whose default is all that snowmock does.
             "ESCAPE" => only(key, value, &["NONE"])?,
             "SKIP_BLANK_LINES" => format.skip_blank_lines = boolean(key, value)?,
-            "TRIM_SPACE" | "PARSE_HEADER" | "REPLACE_INVALID_CHARACTERS" | "MULTI_LINE" => {
+            "TRIM_SPACE" => format.trim_space = boolean(key, value)?,
+            "PARSE_HEADER" => format.parse_header = boolean(key, value)?,
+            "REPLACE_INVALID_CHARACTERS" | "MULTI_LINE" => {
                 only(key, value, &["FALSE"])?;
             }
             "SKIP_BYTE_ORDER_MARK" => only(key, value, &["TRUE"])?,
@@ -865,14 +946,15 @@ struct CopyOptions<'a> {
     format: Option<&'a OptionValue>,
     force: bool,
     purge: bool,
+    on_error: OnError,
+    validation: Option<Validation>,
     /// `MATCH_BY_COLUMN_NAME`: whether the case of the names counts; `None`
     /// when columns are not matched by name.
     match_by: Option<bool>,
 }
 
 impl<'a> CopyOptions<'a> {
-    /// Reads the options. One that snowmock doesn't know, or an `ON_ERROR`
-    /// that it doesn't do, is refused.
+    /// Reads the options. One that snowmock doesn't know is refused.
     fn read(options: &'a Options) -> SfResult<Self> {
         let mut read = Self {
             files: None,
@@ -880,6 +962,8 @@ impl<'a> CopyOptions<'a> {
             format: None,
             force: false,
             purge: false,
+            on_error: OnError::Abort,
+            validation: None,
             match_by: None,
         };
         for (key, value) in options {
@@ -893,7 +977,8 @@ impl<'a> CopyOptions<'a> {
                 "FILE_FORMAT" => read.format = Some(value),
                 "FORCE" => read.force = boolean(key, value)?,
                 "PURGE" => read.purge = boolean(key, value)?,
-                "ON_ERROR" => only(key, value, &["ABORT_STATEMENT"])?,
+                "ON_ERROR" => read.on_error = OnError::read(key, value)?,
+                "VALIDATION_MODE" => read.validation = Some(Validation::read(key, value)?),
                 "MATCH_BY_COLUMN_NAME" => {
                     read.match_by = match word(key, value)?.as_str() {
                         "NONE" => None,
@@ -966,6 +1051,8 @@ struct Origin {
     line: u64,
     /// The record's number in the file.
     row: u64,
+    /// Where the next record starts.
+    next: (u64, usize),
     /// Where each value starts: the line and the position in it.
     starts: Vec<(u64, usize)>,
 }
@@ -975,6 +1062,8 @@ struct Loading<'a> {
     table: &'a Table,
     /// The target columns, in the order of the values.
     columns: &'a [&'a str],
+    /// Whether the statement names them.
+    listed: bool,
     /// The values of each target column; none for one that gets an
     /// expression's.
     cells: Vec<Vec<Option<String>>>,
@@ -1000,22 +1089,17 @@ fn load_error(
     (row, row_line): (u64, u64),
     column: &str,
 ) -> SfError {
-    let starts = if row_line == line {
-        String::new()
-    } else {
-        format!(" starts at line {row_line}")
-    };
-    SfError::new(
-        code,
-        sqlstate,
-        format!(
-            "{message}\n  File '{file}', line {line}, character {character}\n  \
-             Row {row}{starts}, column {column}\n  \
-             If you would like to continue loading when an error is encountered, use other values \
-             such as 'SKIP_FILE' or 'CONTINUE' for the ON_ERROR option. For more information on \
-             loading options, please run 'info loading_data' in a SQL client."
-        ),
-    )
+    Failure {
+        error: SfError::new(code, sqlstate, message),
+        file: file.to_string(),
+        line,
+        character,
+        row,
+        row_line,
+        next: on_error::FILE_END,
+        column: column.to_string(),
+    }
+    .into_error(true)
 }
 
 impl Loading<'_> {
@@ -1032,44 +1116,69 @@ impl Loading<'_> {
         }
     }
 
+    /// The same loading without any rows.
+    fn empty(&self) -> Self {
+        Self {
+            table: self.table,
+            columns: self.columns,
+            listed: self.listed,
+            cells: vec![Vec::new(); self.cells.len()],
+            fields: self.fields.iter().map(|(n, _)| (*n, Vec::new())).collect(),
+            origins: Vec::new(),
+        }
+    }
+
     /// The error for a record with more or fewer fields than target columns.
-    fn column_count(&self, file: &str, record: &load::Record) -> SfError {
-        let (fields, columns) = (record.fields.len(), self.columns.len());
-        let row = (record.row, record.line);
-        if fields < columns {
+    /// `columns`: the right number, and whether the file's first record has it.
+    fn column_count(
+        &self,
+        file: &str,
+        record: &load::Record,
+        (columns, first_fits): (usize, bool),
+        format: &CsvFormat,
+    ) -> Failure {
+        let fields = record.fields.len();
+        let failure = |code: &str, message: String, (line, character), column| Failure {
+            error: SfError::new(code, "22000", message),
+            file: file.to_string(),
+            line,
+            character,
+            row: record.row,
+            row_line: record.line,
+            next: after(record),
+            column: column_text(column),
+        };
+        if first_fits && fields < columns {
             let column = self.column(fields);
             let message = format!(
-                "End of record reached while expected to parse column '\"{}\"[\"{}\":{}]'",
-                column.0,
-                column.1.unwrap_or_default(),
-                column.2
+                "End of record reached while expected to parse column '{}'",
+                column_text(column)
             );
-            let place = (file, record.end.0, record.end.1);
-            return load_error(
-                ("100068", "22000", &message),
-                place,
-                row,
-                &column_text(column),
+            return failure("100068", message, record.end, column);
+        }
+        if first_fits {
+            // At the delimiter before the first field that is too many.
+            let (line, character) = record.begins[columns];
+            let message = format!(
+                "Field delimiter '{}' found while expecting record delimiter '\\n'",
+                format.field_delimiter
             );
+            let place = (line, character.saturating_sub(1));
+            let column = self.column(columns.saturating_sub(1));
+            return failure("100016", message, place, column);
         }
         let message = format!(
             "Number of columns in file ({fields}) does not match that of the corresponding table \
              ({columns}), use file format option error_on_column_count_mismatch=false to ignore \
              this error"
         );
-        // Snowflake notices after it has read the record end.
-        let place = if record.last {
-            (file, record.end.0, record.end.1)
+        let place = after_line(record);
+        let column = if fields < columns {
+            self.column(fields.saturating_sub(1))
         } else {
-            (file, record.end.0 + 1, 1)
+            (self.table.name.as_str(), None, columns + 1)
         };
-        let column = (self.table.name.as_str(), None, columns + 1);
-        load_error(
-            ("100080", "22000", &message),
-            place,
-            row,
-            &column_text(column),
-        )
+        failure("100080", message, place, column)
     }
 
     /// The error `e` of the `INSERT` of these rows, with the place of the
@@ -1173,12 +1282,12 @@ fn inserted_items(
                     _ if semi_structured(*ty) => format!("PARSE_JSON(\"$c{i}\")::{to}"),
                     _ => format!("\"$c{i}\""),
                 },
+                Plan::ByName { .. } if objects => format!("\"$c{i}\"::{to}"),
                 Plan::Positional if objects => format!("\"$1\"::{to}"),
-                Plan::Positional if semi_structured(*ty) => {
+                Plan::Positional | Plan::ByName { .. } if semi_structured(*ty) => {
                     format!("PARSE_JSON(\"$c{i}\")::{to}")
                 }
-                Plan::Positional => format!("\"$c{i}\""),
-                Plan::ByName { .. } => format!("\"$c{i}\"::{to}"),
+                Plan::Positional | Plan::ByName { .. } => format!("\"$c{i}\""),
             }
         })
         .collect()
@@ -1243,16 +1352,69 @@ fn too_long(columns: &[(&str, SfType)], e: SfError) -> SfError {
     }
 }
 
+/// Reads the files of a `COPY` that ends with the first error into `into`,
+/// and says what was in each.
+fn read_files(
+    job: &Job<'_>,
+    files: Vec<Selected>,
+    stages: &StageStore,
+    into: &mut Loading<'_>,
+) -> SfResult<Vec<(Selected, FileLoad)>> {
+    let mut done: Vec<(Selected, FileLoad)> = Vec::with_capacity(files.len());
+    for file in files {
+        if done
+            .iter()
+            .any(|(before, _)| before.file.key == file.file.key)
+        {
+            done.push((file, FileLoad::Repeated));
+            continue;
+        }
+        let bytes = stages.read(&file.file.key)?;
+        let origin = (job.stage.path(&file.file), file.file.last_modified);
+        let load = match job.format {
+            FileFormat::Csv(csv) => {
+                let content = load::text(origin.0, bytes, csv.compression)?;
+                let before = into.origins.len();
+                let parsed = csv_rows(origin, &content, csv, job.plan, into, &mut |failure| {
+                    Err(failure.into_error(true))
+                })?;
+                let loaded = u64::try_from(into.origins.len() - before).unwrap_or(u64::MAX);
+                FileLoad::Loaded { parsed, loaded }
+            }
+            FileFormat::Json(json) => json_rows(origin, bytes, *json, job.plan, into)?,
+            FileFormat::Parquet { binary_as_text } => {
+                let cells = &mut into.cells;
+                let rows = parquet_rows(
+                    &file.shown,
+                    bytes,
+                    *binary_as_text,
+                    job.plan,
+                    into.columns,
+                    cells,
+                )?;
+                FileLoad::Loaded {
+                    parsed: rows,
+                    loaded: rows,
+                }
+            }
+        };
+        done.push((file, load));
+    }
+    Ok(done)
+}
+
 /// What a `COPY` did with one file.
 enum FileLoad {
     /// It read `parsed` records and loaded `loaded` of them.
     Loaded { parsed: u64, loaded: u64 },
-    /// The statement named the file before, so it was not loaded again.
+    /// A `COPY` that goes on after errors looked at it.
+    Checked(on_error::Summary),
+    /// It was loaded before, by this statement or another one.
     Repeated,
 }
 
 /// What a `COPY` that loaded files returns: one row for each file.
-fn copy_output(files: Vec<(Selected, FileLoad)>) -> Output {
+fn copy_output(files: Vec<(String, FileLoad)>) -> Output {
     Output {
         columns: vec![
             column("file", SfType::TEXT),
@@ -1269,8 +1431,12 @@ fn copy_output(files: Vec<(Selected, FileLoad)>) -> Output {
         rows: files
             .into_iter()
             .map(|(file, load)| {
-                let mut row = vec![text(file.shown)];
+                let mut row = vec![text(file)];
                 row.extend(match load {
+                    FileLoad::Checked(summary) => {
+                        row.extend(summary.row());
+                        return row;
+                    }
                     FileLoad::Loaded { parsed, loaded } => vec![
                         text("LOADED"),
                         number(parsed),
@@ -1279,7 +1445,7 @@ fn copy_output(files: Vec<(Selected, FileLoad)>) -> Output {
                         number(0),
                         Value::Null,
                     ],
-                    // A file that is named twice (recorded).
+                    // A file that is named twice, or was loaded before (recorded).
                     FileLoad::Repeated => vec![
                         text("LOAD_SKIPPED"),
                         number(0),
@@ -1715,9 +1881,10 @@ impl CatalogExec<'_> {
         stage: &Stage,
         table: (&str, &str, &str),
         stages: &StageStore,
-    ) -> SfResult<Vec<Selected>> {
+    ) -> SfResult<Picked> {
+        let mut picked = Picked::default();
         let pattern = options.pattern.as_deref();
-        let mut selected = match options.files {
+        let selected = match options.files {
             None => select(stages, stage, &copy.location.path, pattern)?,
             // With FILES, a PATTERN is ignored (recorded).
             Some(names) => {
@@ -1731,22 +1898,39 @@ impl CatalogExec<'_> {
                     let path = format!("{}{name}", copy.location.path);
                     let path = clean_path(&path)?;
                     let shown = format!("{}{path}", stage.shown);
-                    let file = stages
-                        .head(&format!("{}/{path}", stage.root))?
-                        .ok_or_else(|| remote_file_not_found(&shown))?;
-                    found.push(Selected { file, shown });
+                    let file = stages.head(&format!("{}/{path}", stage.root))?;
+                    match file {
+                        Some(file) => found.push(Selected { file, shown }),
+                        None if options.on_error == OnError::Abort
+                            && options.validation.is_none() =>
+                        {
+                            return Err(remote_file_not_found(&shown));
+                        }
+                        None => picked.missing.push(shown),
+                    }
                 }
                 found
             }
         };
-        if !options.force {
-            let loaded = self.store.loads(table)?;
-            selected.retain(|s| {
-                let (name, version) = stage.loaded_as(&s.file);
-                !loaded.iter().any(|l| l.file == name && l.md5 == version)
-            });
+        // These look at files that were loaded before too (recorded).
+        let again = matches!(
+            options.validation,
+            Some(Validation::Rows(_) | Validation::Errors { all: true })
+        );
+        if options.force || again {
+            picked.files = selected;
+            return Ok(picked);
         }
-        Ok(selected)
+        let loaded = self.store.loads(table)?;
+        for file in selected {
+            let (name, version) = stage.loaded_as(&file.file);
+            if !loaded.iter().any(|l| l.file == name && l.md5 == version) {
+                picked.files.push(file);
+            } else if options.files.is_some() {
+                picked.loaded.push(file);
+            }
+        }
+        Ok(picked)
     }
 
     fn copy(&mut self, copy: &CopyInto, user: &str, stages: &StageStore) -> SfResult<Output> {
@@ -1768,6 +1952,7 @@ impl CatalogExec<'_> {
         }
         let format = file_format(&self.format_of(options.format, &stage)?)?;
         check_match_by(copy, &options, &format)?;
+        header::check(copy, &options, &format)?;
         let columns: Vec<&str> = if copy.columns.is_empty() {
             table.columns.iter().map(|c| c.name.as_str()).collect()
         } else {
@@ -1775,8 +1960,21 @@ impl CatalogExec<'_> {
         };
         let typed = typed_columns(&table, &columns)?;
         let plan = plan(copy, &options, &format, &typed)?;
-        let selected = self.copy_files(copy, &options, &stage, (&d, &s, &t), stages)?;
-        if selected.is_empty() {
+        let job = Job {
+            copy,
+            format: &format,
+            plan: &plan,
+            stage: &stage,
+            typed: &typed,
+            purge: options.purge,
+        };
+        let tolerant = options.on_error != OnError::Abort || options.validation.is_some();
+        if tolerant {
+            Self::check_tolerant(&job, options.validation)?;
+        }
+        let picked = self.copy_files(copy, &options, &stage, (&d, &s, &t), stages)?;
+        let found = picked.files.len() + picked.loaded.len() + picked.missing.len();
+        if found == 0 && options.validation.is_none() {
             return Ok(Output::status("Copy executed with 0 files processed."));
         }
 
@@ -1785,6 +1983,7 @@ impl CatalogExec<'_> {
         let mut into = Loading {
             table: &table,
             columns: &columns,
+            listed: !copy.columns.is_empty(),
             cells: vec![Vec::new(); columns.len()],
             fields: expression_fields(&plan, &format)
                 .into_iter()
@@ -1792,32 +1991,13 @@ impl CatalogExec<'_> {
                 .collect(),
             origins: Vec::new(),
         };
-        let mut done: Vec<(Selected, FileLoad)> = Vec::with_capacity(selected.len());
-        for file in selected {
-            if done
-                .iter()
-                .any(|(before, _)| before.file.key == file.file.key)
-            {
-                done.push((file, FileLoad::Repeated));
-                continue;
-            }
-            let bytes = stages.read(&file.file.key)?;
-            let origin = (stage.path(&file.file), file.file.last_modified);
-            let load = match &format {
-                FileFormat::Csv(csv) => csv_rows(origin, bytes, csv, &plan, &mut into)?,
-                FileFormat::Json(json) => json_rows(origin, bytes, *json, &plan, &mut into)?,
-                FileFormat::Parquet { binary_as_text } => {
-                    let cells = &mut into.cells;
-                    let rows =
-                        parquet_rows(&file.shown, bytes, *binary_as_text, &plan, &columns, cells)?;
-                    FileLoad::Loaded {
-                        parsed: rows,
-                        loaded: rows,
-                    }
-                }
-            };
-            done.push((file, load));
+        if let Some(validation) = options.validation {
+            return self.validate(&job, validation, &picked, stages, into);
         }
+        if tolerant {
+            return self.copy_tolerant(&job, options.on_error, picked, stages, into);
+        }
+        let done = read_files(&job, picked.files, stages, &mut into)?;
 
         if done
             .iter()
@@ -1835,7 +2015,7 @@ impl CatalogExec<'_> {
                     loaded_on: self.now,
                 })
             }
-            FileLoad::Repeated => None,
+            FileLoad::Checked(_) | FileLoad::Repeated => None,
         });
         self.store.record_loads((&d, &s, &t), loaded.collect())?;
         if options.purge {
@@ -1843,7 +2023,10 @@ impl CatalogExec<'_> {
                 stages.remove(&file.file.key)?;
             }
         }
-        Ok(copy_output(done))
+        let mut rows: Vec<_> = done.into_iter().map(|(f, load)| (f.shown, load)).collect();
+        let loaded = picked.loaded.into_iter();
+        rows.extend(loaded.map(|file| (file.shown, FileLoad::Repeated)));
+        Ok(copy_output(rows))
     }
 
     /// Inserts what a `COPY` has read into `table`.
@@ -2365,7 +2548,7 @@ mod tests {
     /// 2026-12-25 06:00:00 UTC, a Friday.
     const START: i64 = 1_798_178_400_000_000;
 
-    struct Fixture {
+    pub(super) struct Fixture {
         svc: Service,
         clock: Arc<VirtualClock>,
         token: String,
@@ -2374,7 +2557,7 @@ mod tests {
     impl Fixture {
         /// A session in `DB.PUBLIC` with the table `T (ID NUMBER, NAME VARCHAR)`
         /// and the stage `S`.
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let clock = Arc::new(VirtualClock::starting_at(Timestamp::from_micros(START)));
             let svc = Service::new(clock.clone());
             let token = svc
@@ -2398,7 +2581,7 @@ mod tests {
             fixture
         }
 
-        fn run(&self, sql: &str) -> QueryOutcome {
+        pub(super) fn run(&self, sql: &str) -> QueryOutcome {
             self.svc
                 .execute(&self.token, sql)
                 .unwrap_or_else(|e| panic!("{sql}: {:?}", e.error))
@@ -2411,12 +2594,12 @@ mod tests {
             }
         }
 
-        fn error(&self, sql: &str) -> SfError {
+        pub(super) fn error(&self, sql: &str) -> SfError {
             self.svc.execute(&self.token, sql).unwrap_err().error
         }
 
         /// What a driver does with a `PUT`: asks where to upload, then uploads.
-        fn put(&self, sql: &str, name: &str, content: &str) -> Stored {
+        pub(super) fn put(&self, sql: &str, name: &str, content: &str) -> Stored {
             self.put_bytes(sql, name, content.as_bytes().to_vec())
         }
 
@@ -2439,7 +2622,7 @@ mod tests {
                 .map_err(|e| e.error)
         }
 
-        fn texts(&self, sql: &str) -> Vec<Vec<String>> {
+        pub(super) fn texts(&self, sql: &str) -> Vec<Vec<String>> {
             self.run(sql)
                 .rows
                 .into_iter()
@@ -3416,15 +3599,11 @@ mod tests {
         let f = Fixture::new();
         f.put("PUT file:///a.csv @s", "a.csv", "1,a\n");
         for options in [
-            "ON_ERROR = CONTINUE",
-            "ON_ERROR = SKIP_FILE",
-            "VALIDATION_MODE = RETURN_ERRORS",
             "FILE_FORMAT = (TYPE = JSON TRIM_SPACE = TRUE)",
             "FILE_FORMAT = (TYPE = AVRO)",
             "FILE_FORMAT = (COMPRESSION = BZ2)",
             "FILE_FORMAT = (FIELD_DELIMITER = '||')",
             "FILE_FORMAT = (RECORD_DELIMITER = ';')",
-            "FILE_FORMAT = (TRIM_SPACE = TRUE)",
             "FILE_FORMAT = (ESCAPE = '\\\\')",
             "FILE_FORMAT = (DATE_FORMAT = 'DD/MM/YYYY')",
             "FILE_FORMAT = (ENCODING = 'SJIS')",
@@ -3507,7 +3686,9 @@ mod tests {
         );
         assert_eq!(
             bound(
-                &format!("COPY INTO t FROM @s {parquet} ON_ERROR=?"),
+                &format!(
+                    "COPY INTO t FROM (SELECT $1:id, $1:\"Name\" FROM @s) {parquet} ON_ERROR=?"
+                ),
                 &["continue"]
             ),
             "SNOWMOCK-0001"

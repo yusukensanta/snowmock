@@ -356,6 +356,10 @@ impl CatalogExec<'_> {
         if self.is_information_schema(&database, &schema)? {
             return Err(no_privileges("schema", &schema));
         }
+        // A sequence of a default, or a table that a foreign key refers to, must
+        // not get another name before this table is stored, and an ALTER that has
+        // read the table must not write it back over its replacement.
+        let _alone = sequence::hold();
         let kept = mode == CreateMode::IfNotExists
             && self.store.table(&database, &schema, &name)?.is_some();
         if !kept {
@@ -375,9 +379,6 @@ impl CatalogExec<'_> {
             constraints: Vec::new(),
             changed: Some(self.changed()),
         };
-        // A table that a foreign key refers to must not get another name before
-        // this one is stored.
-        let _no_renames_meanwhile = (!constraints.is_empty()).then(sequence::hold);
         if !kept {
             // A foreign key can refer to a key of its own table that is
             // written after it (recorded 2026-12-25).
@@ -459,56 +460,11 @@ impl CatalogExec<'_> {
     /// Runs DDL for a generic object type (see `docs/internals/generic-objects.md`).
     fn run_object(&mut self, compiled: Compiled) -> SfResult<Output> {
         match compiled {
-            Compiled::CreateObject {
-                ty,
-                name,
-                signature,
-                mode,
-                comment,
-                properties,
-                definition,
-            } => {
-                let key = self.object_key(ty, &name, signature, "CREATE")?;
-                if let (Some(database), Some(schema)) = (&key.database, &key.schema)
-                    && self.is_information_schema(database, schema)?
-                {
-                    return Err(no_privileges("schema", schema));
-                }
-                let mut properties = properties;
-                if key.kind == "VIEW" {
-                    properties.insert(typed::CHANGED_BY.into(), self.context.user.clone());
-                }
-                typed::normalize(&key.kind, &key.name, &mut properties)?;
-                if key.kind == "WAREHOUSE" {
-                    // A new warehouse starts unless asked not to (metadata only:
-                    // no compute runs).
-                    let suspended = properties
-                        .get("INITIALLY_SUSPENDED")
-                        .is_some_and(|v| v == "TRUE");
-                    if suspended {
-                        properties.insert(typed::STATE.into(), "SUSPENDED".into());
-                    } else {
-                        properties.insert(typed::STATE.into(), "STARTED".into());
-                        properties
-                            .insert(typed::RESUMED_ON.into(), self.now.as_micros().to_string());
-                    }
-                }
-                let object = CatalogObject {
-                    subtype: ty.stored_as.map(|_| ty.name.to_string()),
-                    created_on: self.now,
-                    owner: self.context.role.clone(),
-                    comment,
-                    properties,
-                    definition,
-                    key,
-                };
-                let key = object.key.clone();
-                let created = self.store.create_object(object, mode)?;
-                if created == Created::Replaced {
-                    self.reassign_from_role(&key, &self.context.role)?;
-                }
-                let shown = key.name;
-                Ok(Self::created(created, &ty.display_name(), &shown))
+            create @ Compiled::CreateObject { .. } => {
+                // An ALTER that has read the object must not write it back over
+                // its replacement.
+                let _alone = sequence::hold();
+                self.create_object(create)
             }
             Compiled::AlterObject {
                 ty,
@@ -548,6 +504,62 @@ impl CatalogExec<'_> {
             Compiled::ShowObjects { ty, scope, filter } => self.show_objects(ty, scope, &filter),
             _ => Err(SfError::internal("not a generic object statement")),
         }
+    }
+
+    /// Creates an object of a generic type. The caller holds [`sequence::hold`].
+    fn create_object(&self, create: Compiled) -> SfResult<Output> {
+        let Compiled::CreateObject {
+            ty,
+            name,
+            signature,
+            mode,
+            comment,
+            properties,
+            definition,
+        } = create
+        else {
+            return Err(SfError::internal("not a CREATE of a generic object"));
+        };
+        let key = self.object_key(ty, &name, signature, "CREATE")?;
+        if let (Some(database), Some(schema)) = (&key.database, &key.schema)
+            && self.is_information_schema(database, schema)?
+        {
+            return Err(no_privileges("schema", schema));
+        }
+        let mut properties = properties;
+        if key.kind == "VIEW" {
+            properties.insert(typed::CHANGED_BY.into(), self.context.user.clone());
+        }
+        typed::normalize(&key.kind, &key.name, &mut properties)?;
+        if key.kind == "WAREHOUSE" {
+            // A new warehouse starts unless asked not to (metadata only:
+            // no compute runs).
+            let suspended = properties
+                .get("INITIALLY_SUSPENDED")
+                .is_some_and(|v| v == "TRUE");
+            if suspended {
+                properties.insert(typed::STATE.into(), "SUSPENDED".into());
+            } else {
+                properties.insert(typed::STATE.into(), "STARTED".into());
+                properties.insert(typed::RESUMED_ON.into(), self.now.as_micros().to_string());
+            }
+        }
+        let object = CatalogObject {
+            subtype: ty.stored_as.map(|_| ty.name.to_string()),
+            created_on: self.now,
+            owner: self.context.role.clone(),
+            comment,
+            properties,
+            definition,
+            key,
+        };
+        let key = object.key.clone();
+        let created = self.store.create_object(object, mode)?;
+        if created == Created::Replaced {
+            self.reassign_from_role(&key, &self.context.role)?;
+        }
+        let shown = key.name;
+        Ok(Self::created(created, &ty.display_name(), &shown))
     }
 
     fn show_objects(
@@ -671,6 +683,7 @@ impl CatalogExec<'_> {
     ) -> SfResult<Output> {
         let key = self.find_object(ty, name, signature, "DROP")?;
         let shown = key.name.clone();
+        let _alone = sequence::hold();
         let dropped = self.store.drop_object(&key, self.now)?;
         if dropped {
             self.reassign_from_role(&key, &self.context.role)?;
@@ -684,11 +697,11 @@ impl CatalogExec<'_> {
         }
     }
 
-    /// Everything a stored role owns gets the owner `to`.
+    /// Everything a stored role owns gets the owner `to`. The caller holds
+    /// [`sequence::hold`]: what the role owns is written back whole by an `ALTER`
+    /// and by a sequence that hands out a value.
     fn reassign_from_role(&self, role: &ObjectKey, to: &str) -> SfResult<()> {
         if is_own_role(role) {
-            // A sequence is written back whole when it hands out a value.
-            let _no_values_meanwhile = snowmock_catalog::sequence::hold();
             self.store.reassign(&role.name, to)?;
         }
         Ok(())
@@ -704,13 +717,13 @@ impl CatalogExec<'_> {
     ) -> SfResult<Output> {
         let key = self.find_object(ty, name, signature, "ALTER")?;
         // An ALTER reads the object and writes it back. In between, a statement
-        // that takes values of a sequence, or gives the object another owner,
-        // would have its change undone.
-        let alone = sequence::hold();
+        // that takes values of a sequence, replaces the object or gives it another
+        // owner would have its change undone.
+        let _alone = sequence::hold();
         let Some(mut object) = self.store.object(&key)? else {
             if let ObjectAlter::CreateOrAlter(mut properties) = action {
                 let comment = properties.remove("COMMENT");
-                return self.run_object(Compiled::CreateObject {
+                return self.create_object(Compiled::CreateObject {
                     ty,
                     name: name.clone(),
                     signature: String::new(),
@@ -798,8 +811,6 @@ impl CatalogExec<'_> {
             self.store
                 .replace_defaults(&sequence::default_of(&key), &sequence::default_of(&new))?;
         }
-        // `reassign_from_role` takes the lock itself.
-        drop(alone);
         if new.name != key.name {
             self.reassign_from_role(&key, &new.name)?;
             // The session goes on with its role under the new name.
@@ -898,6 +909,8 @@ impl CatalogExec<'_> {
         transient: bool,
         comment: Option<String>,
     ) -> SfResult<Output> {
+        // A replacement drops what is in the old one: as in `drop`.
+        let _alone = sequence::hold();
         let db = Database {
             name: name.to_string(),
             created_on: self.now,
@@ -926,6 +939,8 @@ impl CatalogExec<'_> {
     }
 
     fn create_schema(&mut self, name: &ObjName, mode: CreateMode) -> SfResult<Output> {
+        // A replacement drops what is in the old one: as in `drop`.
+        let _alone = sequence::hold();
         let (database, schema) = self.resolve_schema(name, "CREATE SCHEMA")?;
         let transient = self
             .store
@@ -954,6 +969,8 @@ impl CatalogExec<'_> {
     }
 
     fn drop(&mut self, kind: DropKind, name: &ObjName, if_exists: bool) -> SfResult<Output> {
+        // Not while another statement goes by what it has read of the object.
+        let _alone = sequence::hold();
         let (existed, label) = match kind {
             DropKind::Database => (self.store.drop_database(name.last())?, "Database"),
             DropKind::Schema => {
