@@ -805,7 +805,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`UNDROP SNAPSHOT`](https://docs.snowflake.com/en/sql-reference/sql/undrop-snapshot) | Stored only |
 | [`UNDROP STAGE`](https://docs.snowflake.com/en/sql-reference/sql/undrop-stage) | Stored only |
 | [`UNDROP STREAMLIT`](https://docs.snowflake.com/en/sql-reference/sql/undrop-streamlit) | Stored only |
-| [`UNDROP TABLE`](https://docs.snowflake.com/en/sql-reference/sql/undrop-table) | Not supported |
+| [`UNDROP TABLE`](https://docs.snowflake.com/en/sql-reference/sql/undrop-table) | Emulated |
 | [`UNDROP TAG`](https://docs.snowflake.com/en/sql-reference/sql/undrop-tag) | Stored only |
 | [`UNDROP TYPE`](https://docs.snowflake.com/en/sql-reference/sql/undrop-type) | Stored only |
 | [`UNDROP VARIABLE`](https://docs.snowflake.com/en/sql-reference/sql/undrop-variable) | Stored only |
@@ -1241,7 +1241,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`ICEBERG_TABLE_SNAPSHOT_REFRESH_HISTORY`](https://docs.snowflake.com/en/sql-reference/functions/iceberg_table_snapshot_refresh_history) | Not supported |
 | [`IFF`](https://docs.snowflake.com/en/sql-reference/functions/iff) | Emulated |
 | [`IFNULL`](https://docs.snowflake.com/en/sql-reference/functions/ifnull) | Emulated |
-| [`ILIKE ANY`](https://docs.snowflake.com/en/sql-reference/functions/ilike_any) | Not supported |
+| [`ILIKE ANY`](https://docs.snowflake.com/en/sql-reference/functions/ilike_any) | Emulated |
 | [`INFER_SCHEMA`](https://docs.snowflake.com/en/sql-reference/functions/infer_schema) | Emulated |
 | [`INITCAP`](https://docs.snowflake.com/en/sql-reference/functions/initcap) | Partly works |
 | [`INSERT`](https://docs.snowflake.com/en/sql-reference/functions/insert) | Emulated |
@@ -1372,8 +1372,8 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`LEAST_IGNORE_NULLS`](https://docs.snowflake.com/en/sql-reference/functions/least_ignore_nulls) | Not supported |
 | [`LEFT`](https://docs.snowflake.com/en/sql-reference/functions/left) | Emulated |
 | [`LENGTH, LEN`](https://docs.snowflake.com/en/sql-reference/functions/length) | Partly works |
-| [`LIKE ALL`](https://docs.snowflake.com/en/sql-reference/functions/like_all) | Not supported |
-| [`LIKE ANY`](https://docs.snowflake.com/en/sql-reference/functions/like_any) | Not supported |
+| [`LIKE ALL`](https://docs.snowflake.com/en/sql-reference/functions/like_all) | Emulated |
+| [`LIKE ANY`](https://docs.snowflake.com/en/sql-reference/functions/like_any) | Emulated |
 | [`LISTAGG`](https://docs.snowflake.com/en/sql-reference/functions/listagg) | Emulated |
 | [`LISTING_REFRESH_HISTORY`](https://docs.snowflake.com/en/sql-reference/functions/listing_refresh_history) | Not supported |
 | [`LN`](https://docs.snowflake.com/en/sql-reference/functions/ln) | Emulated |

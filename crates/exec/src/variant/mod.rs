@@ -26,7 +26,7 @@ mod construct;
 mod extreme;
 mod flatten;
 mod functions;
-mod implicit;
+pub(crate) mod implicit;
 pub mod json;
 #[cfg(test)]
 mod json_recorded;

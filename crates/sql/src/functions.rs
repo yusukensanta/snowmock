@@ -270,18 +270,13 @@ pub(crate) fn like_pattern(pattern: &mut Expr, escape_char: &mut Option<Box<Expr
     *escape_char = None;
 }
 
-/// Makes `pattern`, or each pattern of a `LIKE ANY`, a call of [`LIKE_ESCAPE`].
+/// Makes `pattern` a call of [`LIKE_ESCAPE`].
 fn escaped_pattern(pattern: &mut Expr, escape: &Expr) {
-    match pattern {
-        Expr::Nested(inner) => escaped_pattern(inner, escape),
-        Expr::Tuple(patterns) => patterns
-            .iter_mut()
-            .for_each(|pattern| escaped_pattern(pattern, escape)),
-        _ => {
-            let source = std::mem::replace(pattern, Expr::value(Value::Null));
-            *pattern = crate::query::call(LIKE_ESCAPE, vec![source, escape.clone()]);
-        }
+    if let Expr::Nested(inner) = pattern {
+        return escaped_pattern(inner, escape);
     }
+    let source = std::mem::replace(pattern, Expr::value(Value::Null));
+    *pattern = crate::query::call(LIKE_ESCAPE, vec![source, escape.clone()]);
 }
 
 /// Escapes the backslashes of the `pattern` of a `LIKE` without `ESCAPE`: they
@@ -291,7 +286,6 @@ pub(crate) fn plain_backslashes(pattern: &mut Expr) {
     use sqlparser::ast::DollarQuotedString;
     match pattern {
         Expr::Nested(inner) => plain_backslashes(inner),
-        Expr::Tuple(patterns) => patterns.iter_mut().for_each(plain_backslashes),
         // The values of variables and binds come later.
         Expr::Value(value) if !matches!(value.value, Value::Placeholder(_)) => {
             if let Value::SingleQuotedString(text)

@@ -31,6 +31,7 @@ use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 
+use crate::like_any;
 use crate::{alter_actions, key_options};
 
 /// The most tokens between two commas. All of them can form one chain, in which a level
@@ -155,6 +156,7 @@ pub(crate) fn parse_with_keys(sql: &str) -> SfResult<(Vec<Statement>, key_option
         .map_err(|e| shape.error(&e))?;
     for statement in &mut statements {
         settle(statement)?;
+        like_any::expand(statement)?;
     }
     Ok((statements, keys))
 }
@@ -164,6 +166,7 @@ pub(crate) fn parse_with_keys(sql: &str) -> SfResult<(Vec<Statement>, key_option
 pub(crate) fn parse_item(parser: &mut Parser<'_>) -> Option<SelectItem> {
     let mut item = parser.parse_select_item().ok()?;
     settle(&mut item).ok()?;
+    like_any::expand(&mut item).ok()?;
     Some(item)
 }
 
@@ -425,6 +428,7 @@ pub(crate) fn parse_expr(sql: &str) -> SfResult<Expr> {
         .parse_expr()
         .map_err(|e| shape.error(&e))?;
     settle(&mut expr)?;
+    like_any::expand(&mut expr)?;
     Ok(expr)
 }
 

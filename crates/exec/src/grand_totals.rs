@@ -186,7 +186,7 @@ mod tests {
             ("min(v)", "5"),
             ("max(v)", "6"),
             ("sum(id) + count(*)", "9"),
-            ("median(id)", "Float(2.0)"),
+            ("median(id)", "2000"),
         ] {
             let from = format!("select x from (select {aggregate} x, 'a' k, null::int n from t)");
             for never in [
