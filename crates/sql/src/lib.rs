@@ -127,9 +127,49 @@ pub enum ContextFunction {
     Schema,
     /// `CURRENT_SESSION()`
     Session,
+    /// `CURRENT_REGION()`
+    Region,
+    /// `CURRENT_ACCOUNT_NAME()`
+    AccountName,
+    /// `CURRENT_ORGANIZATION_NAME()`
+    OrganizationName,
+    /// `CURRENT_CLIENT()`
+    Client,
+    /// `CURRENT_IP_ADDRESS()`
+    IpAddress,
+    /// `CURRENT_STATEMENT()`
+    Statement,
+    /// `CURRENT_TRANSACTION()`
+    Transaction,
+    /// `LAST_TRANSACTION()`
+    LastTransaction,
+    /// `CURRENT_AVAILABLE_ROLES()`
+    AvailableRoles,
+    /// `CURRENT_SCHEMAS()`
+    Schemas,
+    /// `CURRENT_ROLE_TYPE()`
+    RoleType,
+    /// `INVOKER_ROLE()`
+    InvokerRole,
 }
 
 impl ContextFunction {
+    /// The older ones, which snowmock also takes without parentheses.
+    fn may_omit_parentheses(self) -> bool {
+        matches!(
+            self,
+            Self::Version
+                | Self::Account
+                | Self::User
+                | Self::Role
+                | Self::SecondaryRoles
+                | Self::Warehouse
+                | Self::Database
+                | Self::Schema
+                | Self::Session
+        )
+    }
+
     fn from_name(name: &str) -> Option<Self> {
         Some(match name.to_ascii_uppercase().as_str() {
             "CURRENT_VERSION" => Self::Version,
@@ -141,6 +181,18 @@ impl ContextFunction {
             "CURRENT_DATABASE" => Self::Database,
             "CURRENT_SCHEMA" => Self::Schema,
             "CURRENT_SESSION" => Self::Session,
+            "CURRENT_REGION" => Self::Region,
+            "CURRENT_ACCOUNT_NAME" => Self::AccountName,
+            "CURRENT_ORGANIZATION_NAME" => Self::OrganizationName,
+            "CURRENT_CLIENT" => Self::Client,
+            "CURRENT_IP_ADDRESS" => Self::IpAddress,
+            "CURRENT_STATEMENT" => Self::Statement,
+            "CURRENT_TRANSACTION" => Self::Transaction,
+            "LAST_TRANSACTION" => Self::LastTransaction,
+            "CURRENT_AVAILABLE_ROLES" => Self::AvailableRoles,
+            "CURRENT_SCHEMAS" => Self::Schemas,
+            "CURRENT_ROLE_TYPE" => Self::RoleType,
+            "INVOKER_ROLE" => Self::InvokerRole,
             _ => return None,
         })
     }
@@ -161,6 +213,8 @@ pub enum ConstExpr {
     },
     /// A value from the session context.
     Context(ContextFunction),
+    /// `IS_ROLE_IN_SESSION('name')`.
+    RoleInSession(String),
     /// A bind variable, supplied with the request.
     Bind {
         /// 1-based position in the request's bindings.

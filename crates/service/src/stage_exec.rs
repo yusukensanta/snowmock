@@ -2669,7 +2669,7 @@ pub(crate) fn transaction(
     let done = || Ok(Some(Output::status("Statement executed successfully.")));
     match compiled {
         Compiled::Begin => {
-            txn.begin()?;
+            txn.begin(exec.now)?;
             done()
         }
         Compiled::EndTransaction { commit: true } => {
@@ -2704,7 +2704,7 @@ pub(crate) fn transaction(
         Compiled::Use(_) | Compiled::ShowParameters { .. } => Ok(None),
         _ => {
             if !crate::autocommit(exec.session_parameters) {
-                txn.begin()?;
+                txn.begin(exec.now)?;
             }
             Ok(None)
         }

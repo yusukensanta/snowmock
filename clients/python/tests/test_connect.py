@@ -611,3 +611,12 @@ def test_values_tables_can_be_joined_without_aliases(conn):
     cur = conn.cursor()
     cur.execute("select * from values (1) cross join values (2)")
     assert cur.fetchall() == [(1, 2)]
+
+
+def test_context_functions_of_the_connection(connect):
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute("select current_client(), current_ip_address(), current_statement()")
+        client, address, statement = cur.fetchone()
+    assert client.startswith("PythonConnector ")
+    assert address == "127.0.0.1"
+    assert statement.startswith("select current_client()")

@@ -372,22 +372,22 @@
 - { id: 'fn.covar_samp', kind: function, name: 'COVAR_SAMP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/covar_samp', level: L0, measured: same, crate: null }
 - { id: 'fn.cume_dist', kind: function, name: 'CUME_DIST', docs: 'https://docs.snowflake.com/en/sql-reference/functions/cume_dist', level: L0, measured: same, crate: null }
 - { id: 'fn.cumulative_privacy_losses', kind: function, name: 'CUMULATIVE_PRIVACY_LOSSES', docs: 'https://docs.snowflake.com/en/sql-reference/functions/cumulative_privacy_losses', level: L0, crate: null }
-- { id: 'fn.current_account_name', kind: function, name: 'CURRENT_ACCOUNT_NAME', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_account_name', level: L0, crate: null }
-- { id: 'fn.current_available_roles', kind: function, name: 'CURRENT_AVAILABLE_ROLES', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_available_roles', level: L0, crate: null }
-- { id: 'fn.current_client', kind: function, name: 'CURRENT_CLIENT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_client', level: L0, crate: null }
+- { id: 'fn.current_account_name', kind: function, name: 'CURRENT_ACCOUNT_NAME', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_account_name', level: L2, crate: snowmock-service, internals_note: docs/internals/sessions.md }
+- { id: 'fn.current_available_roles', kind: function, name: 'CURRENT_AVAILABLE_ROLES', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_available_roles', level: L2, crate: snowmock-service, internals_note: docs/internals/sessions.md }
+- { id: 'fn.current_client', kind: function, name: 'CURRENT_CLIENT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_client', level: L2, crate: snowmock-service, internals_note: docs/internals/sessions.md }
 - { id: 'fn.current_date', kind: function, name: 'CURRENT_DATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_date', level: L2, crate: snowmock-exec, internals_note: docs/internals/parameters.md }
-- { id: 'fn.current_ip_address', kind: function, name: 'CURRENT_IP_ADDRESS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_ip_address', level: L0, crate: null }
-- { id: 'fn.current_organization_name', kind: function, name: 'CURRENT_ORGANIZATION_NAME', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_organization_name', level: L0, crate: null }
+- { id: 'fn.current_ip_address', kind: function, name: 'CURRENT_IP_ADDRESS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_ip_address', level: L2, crate: snowmock-service, internals_note: docs/internals/sessions.md }
+- { id: 'fn.current_organization_name', kind: function, name: 'CURRENT_ORGANIZATION_NAME', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_organization_name', level: L2, crate: snowmock-service, internals_note: docs/internals/sessions.md }
 - { id: 'fn.current_organization_user', kind: function, name: 'CURRENT_ORGANIZATION_USER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_organization_user', level: L0, crate: null }
-- { id: 'fn.current_region', kind: function, name: 'CURRENT_REGION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_region', level: L0, crate: null }
-- { id: 'fn.current_role_type', kind: function, name: 'CURRENT_ROLE_TYPE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_role_type', level: L0, crate: null }
-- { id: 'fn.current_schemas', kind: function, name: 'CURRENT_SCHEMAS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_schemas', level: L0, crate: null }
+- { id: 'fn.current_region', kind: function, name: 'CURRENT_REGION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_region', level: L2, crate: snowmock-service, internals_note: docs/internals/sessions.md }
+- { id: 'fn.current_role_type', kind: function, name: 'CURRENT_ROLE_TYPE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_role_type', level: L2, crate: snowmock-service, internals_note: docs/internals/sessions.md }
+- { id: 'fn.current_schemas', kind: function, name: 'CURRENT_SCHEMAS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_schemas', level: L2, crate: snowmock-service, internals_note: docs/internals/sessions.md }
 - { id: 'fn.current_secondary_roles', kind: function, name: 'CURRENT_SECONDARY_ROLES', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_secondary_roles', level: L2, crate: snowmock-service, internals_note: docs/internals/warehouses-roles-users.md }
-- { id: 'fn.current_statement', kind: function, name: 'CURRENT_STATEMENT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_statement', level: L0, crate: null }
+- { id: 'fn.current_statement', kind: function, name: 'CURRENT_STATEMENT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_statement', level: L2, crate: snowmock-service, internals_note: docs/internals/sessions.md }
 - { id: 'fn.current_task_graphs', kind: function, name: 'CURRENT_TASK_GRAPHS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_task_graphs', level: L0, crate: null }
 - { id: 'fn.current_time', kind: function, name: 'CURRENT_TIME', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_time', level: L2, crate: snowmock-exec, internals_note: docs/internals/parameters.md }
 - { id: 'fn.current_timestamp', kind: function, name: 'CURRENT_TIMESTAMP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_timestamp', level: L2, crate: snowmock-exec, internals_note: docs/internals/parameters.md }
-- { id: 'fn.current_transaction', kind: function, name: 'CURRENT_TRANSACTION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_transaction', level: L0, crate: null }
+- { id: 'fn.current_transaction', kind: function, name: 'CURRENT_TRANSACTION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_transaction', level: L2, crate: snowmock-service, internals_note: docs/internals/sessions.md }
 - { id: 'fn.data_agent_run_snowflake_cortex', kind: function, name: 'DATA_AGENT_RUN (SNOWFLAKE.CORTEX)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/data_agent_run-snowflake-cortex', level: L0, crate: null }
 - { id: 'fn.data_metric_function_expectations', kind: function, name: 'DATA_METRIC_FUNCTION_EXPECTATIONS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/data_metric_function_expectations', level: L0, crate: null }
 - { id: 'fn.data_metric_function_references', kind: function, name: 'DATA_METRIC_FUNCTION_REFERENCES', docs: 'https://docs.snowflake.com/en/sql-reference/functions/data_metric_function_references', level: L0, crate: null }
@@ -887,7 +887,7 @@
 - { id: 'fn.insert', kind: function, name: 'INSERT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/insert', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.integration', kind: function, name: 'INTEGRATION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/integration', level: L0, crate: null }
 - { id: 'fn.interpolate_bfill', kind: function, name: 'INTERPOLATE_BFILL, INTERPOLATE_FFILL, INTERPOLATE_LINEAR', docs: 'https://docs.snowflake.com/en/sql-reference/functions/interpolate_bfill', level: L0, crate: null }
-- { id: 'fn.invoker_role', kind: function, name: 'INVOKER_ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/invoker_role', level: L0, crate: null }
+- { id: 'fn.invoker_role', kind: function, name: 'INVOKER_ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/invoker_role', level: L2, crate: snowmock-service, internals_note: docs/internals/sessions.md }
 - { id: 'fn.invoker_share', kind: function, name: 'INVOKER_SHARE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/invoker_share', level: L0, crate: null }
 - { id: 'fn.ipaddress_trunc', kind: function, name: 'IPADDRESS_TRUNC', docs: 'https://docs.snowflake.com/en/sql-reference/functions/ipaddress_trunc', level: L0, crate: null }
 - { id: 'fn.is', kind: function, name: 'IS_<object_type>', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is', level: L0, crate: null }
@@ -917,7 +917,7 @@
 - { id: 'fn.is_organization_user_group', kind: function, name: 'IS_ORGANIZATION_USER_GROUP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_organization_user_group', level: L0, crate: null }
 - { id: 'fn.is_organization_user_group_in_session', kind: function, name: 'IS_ORGANIZATION_USER_GROUP_IN_SESSION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_organization_user_group_in_session', level: L0, crate: null }
 - { id: 'fn.is_role_activated', kind: function, name: 'IS_ROLE_ACTIVATED (SYS_CONTEXT function)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_role_activated', level: L0, crate: null }
-- { id: 'fn.is_role_in_session', kind: function, name: 'IS_ROLE_IN_SESSION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_role_in_session', level: L0, crate: null }
+- { id: 'fn.is_role_in_session', kind: function, name: 'IS_ROLE_IN_SESSION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_role_in_session', level: L2, crate: snowmock-service, internals_note: docs/internals/sessions.md }
 - { id: 'fn.is_time', kind: function, name: 'IS_TIME', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_time', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.is_timestamp', kind: function, name: 'IS_TIMESTAMP_', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_timestamp', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.is_user_imported', kind: function, name: 'IS_USER_IMPORTED (SYS_CONTEXT function)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_user_imported', level: L0, crate: null }
@@ -928,7 +928,7 @@
 - { id: 'fn.last_day', kind: function, name: 'LAST_DAY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/last_day', level: L0, crate: null }
 - { id: 'fn.last_query_id', kind: function, name: 'LAST_QUERY_ID', docs: 'https://docs.snowflake.com/en/sql-reference/functions/last_query_id', level: L2, crate: snowmock-service, internals_note: docs/internals/query-results.md }
 - { id: 'fn.last_successful_scheduled_time', kind: function, name: 'LAST_SUCCESSFUL_SCHEDULED_TIME', docs: 'https://docs.snowflake.com/en/sql-reference/functions/last_successful_scheduled_time', level: L0, crate: null }
-- { id: 'fn.last_transaction', kind: function, name: 'LAST_TRANSACTION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/last_transaction', level: L0, crate: null }
+- { id: 'fn.last_transaction', kind: function, name: 'LAST_TRANSACTION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/last_transaction', level: L2, crate: snowmock-service, internals_note: docs/internals/sessions.md }
 - { id: 'fn.last_value', kind: function, name: 'LAST_VALUE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/last_value', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.lead', kind: function, name: 'LEAD', docs: 'https://docs.snowflake.com/en/sql-reference/functions/lead', level: L0, measured: same, crate: null }
 - { id: 'fn.least', kind: function, name: 'LEAST', docs: 'https://docs.snowflake.com/en/sql-reference/functions/least', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
