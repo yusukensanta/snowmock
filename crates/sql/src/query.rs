@@ -179,6 +179,7 @@ impl VisitorMut for Normalize<'_> {
             flatten::joins(table_with_joins);
         }
         name_values_columns(factor, &mut self.values_seen);
+        read_texts_of_values(factor);
         if let TableFactor::Derived {
             lateral: true,
             subquery,
@@ -481,6 +482,55 @@ fn name_values_columns(factor: &mut TableFactor, seen: &mut usize) {
         columns,
         at: None,
     });
+}
+
+/// Casts each string of a column of a queried `VALUES` list to the date, time
+/// or timestamp that the column's casts name, as Snowflake reads it (recorded,
+/// #584). The engine refuses a list whose cells differ in type. An `INSERT`'s
+/// own list is left: its cells go to the table's column one by one, and such a
+/// cast could cut a time off a string.
+fn read_texts_of_values(factor: &mut TableFactor) {
+    use sqlparser::ast::Value;
+    let TableFactor::Derived { subquery, .. } = factor else {
+        return;
+    };
+    let SetExpr::Values(values) = subquery.body.as_mut() else {
+        return;
+    };
+    let width = values.rows.first().map_or(0, |row| row.len());
+    for at in 0..width {
+        let mut types = values.rows.iter().filter_map(|row| match row.get(at) {
+            Some(Expr::Cast { data_type, .. }) => Some(data_type),
+            _ => None,
+        });
+        let Some(first) = types.next() else {
+            continue;
+        };
+        // By its name: the parser has several variants for one type.
+        let name = first.to_string().to_ascii_uppercase();
+        let temporal = name.starts_with("DATE") || name.starts_with("TIME");
+        // Which of two types would read the strings isn't recorded.
+        if !temporal || types.any(|other| other != first) {
+            continue;
+        }
+        let data_type = first.clone();
+        for row in &mut values.rows {
+            let Some(cell) = row.get_mut(at) else {
+                continue;
+            };
+            if let Expr::Value(value) = cell
+                && matches!(value.value, Value::SingleQuotedString(_))
+            {
+                let text = std::mem::replace(cell, Expr::value(Value::Null));
+                *cell = Expr::Cast {
+                    kind: CastKind::DoubleColon,
+                    expr: Box::new(text),
+                    data_type: data_type.clone(),
+                    format: None,
+                };
+            }
+        }
+    }
 }
 
 /// Whether the value of a cell can have no length or scale of its own.
