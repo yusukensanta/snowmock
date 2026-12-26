@@ -41,6 +41,7 @@ public class E2e {
       check("login takes over AUTOCOMMIT", () -> same(true, connection.getAutoCommit()));
       check("autocommit off and rollback", () -> autocommit(connection));
       check("a prepared statement", () -> prepared(connection));
+      check("a large batch goes through a stage", () -> staged(connection, 65280 / 2));
       check("PUT, LIST, COPY and GET", E2e::transfers);
       check("PUT of a pattern", E2e::pattern);
       check("PUT of a file that is staged", E2e::staged);
@@ -63,6 +64,25 @@ public class E2e {
     connection.rollback();
     connection.setAutoCommit(true);
     same(List.of("0"), rows("select count(*) from t"));
+  }
+
+  /** From 65280 values on (#91). The driver sends them inline when the upload fails. */
+  private static void staged(Connection connection, int count) throws SQLException {
+    fresh("staged_binds");
+    try (PreparedStatement insert = connection.prepareStatement("insert into t values (?, ?)")) {
+      for (int i = 0; i < count; i++) {
+        insert.setInt(1, i);
+        insert.setString(2, i % 2 == 0 ? "a \"b\", \\" + i : null);
+        insert.addBatch();
+      }
+      insert.executeBatch();
+    }
+    same(true, !rows("list @SYSTEM$BIND").isEmpty());
+    List<String> expected = new ArrayList<>();
+    for (int i = 0; i < count; i++) {
+      expected.add(i + "|" + (i % 2 == 0 ? "a \"b\", \\" + i : null));
+    }
+    same(expected, rows("select * from t order by id"));
   }
 
   private static void prepared(Connection connection) throws SQLException {
