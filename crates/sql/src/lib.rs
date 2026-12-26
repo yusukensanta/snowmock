@@ -53,6 +53,7 @@ mod one_key;
 mod pivot;
 mod placeholder;
 mod print;
+mod qualify;
 mod query;
 mod results;
 mod select;
@@ -888,6 +889,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     ignored::check(&stmt)?;
     types::check_casts(&stmt)?;
     star::check(&stmt)?;
+    qualify::check(&stmt, written)?;
     check_functions(&stmt)?;
     cte_names::check(&stmt)?;
     match stmt {
