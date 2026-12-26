@@ -322,14 +322,12 @@ pub(crate) fn format_ltz(wall: i128, offset: i128) -> String {
     format!("{} {offset}", as_text::timestamp(wall))
 }
 
-/// The instant `ns` as text a column of type `to` reads.
-fn cell_text(ns: i64, to: &DataType, tz: Tz) -> Result<String> {
-    let wall = local(ns, Some(&tz)).ok_or_else(overflow)?;
+/// The date, and the time with nine fraction digits, of a wall clock.
+fn date_and_time(wall: i128) -> Result<(String, String)> {
     let days = i64::try_from(wall.div_euclid(DAY)).map_err(|_| overflow())?;
     let (year, month, day) = civil_from_days(days);
     let date = format!("{year:04}-{month:02}-{day:02}");
     let nanos = wall.rem_euclid(DAY);
-    // `HH:MM:SS` and nine fraction digits of the wall clock.
     let time = format!(
         "{:02}:{:02}:{:02}.{:09}",
         nanos / (3_600 * SECOND),
@@ -337,6 +335,13 @@ fn cell_text(ns: i64, to: &DataType, tz: Tz) -> Result<String> {
         nanos / SECOND % 60,
         nanos % SECOND
     );
+    Ok((date, time))
+}
+
+/// The instant `ns` as text a column of type `to` reads.
+fn cell_text(ns: i64, to: &DataType, tz: Tz) -> Result<String> {
+    let wall = local(ns, Some(&tz)).ok_or_else(overflow)?;
+    let (date, time) = date_and_time(wall)?;
     Ok(match to {
         DataType::Date32 => format!("{OWN_TEXT}{date}"),
         DataType::Time64(_) => format!("{OWN_TEXT}{time}"),
@@ -535,24 +540,22 @@ fn cells(array: &ArrayRef, to: &DataType, tz: Tz) -> Result<ArrayRef> {
 
 /// Each value of a `TIMESTAMP_TZ` column as text that such a column reads.
 fn tz_cells(array: &ArrayRef) -> Result<ArrayRef> {
-    let wall = DataType::Timestamp(TimeUnit::Nanosecond, None);
-    let walls = from_tz(array, &wall, &CastOptions::default())?;
-    let offsets = array.as_struct().column(1).as_primitive::<Int16Type>();
-    let utc = zone("UTC")?;
+    let (instants, offsets) = timestamp_tz::parts(array.as_struct());
     Ok(Arc::new(
-        walls
-            .as_primitive::<TimestampNanosecondType>()
+        instants
             .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                v.map(|v| {
-                    let offset = offsets.value(i);
-                    let sign = if offset < 0 { '-' } else { '+' };
-                    let (hours, minutes) = (offset.abs() / 60, offset.abs() % 60);
-                    let text = cell_text(v, &wall, utc)?;
-                    Ok(format!("{text} {sign}{hours:02}:{minutes:02}"))
-                })
-                .transpose()
+            .zip(&offsets)
+            .map(|value| {
+                let (Some(at), Some(offset)) = value else {
+                    return Ok(None);
+                };
+                let wall = i128::from(at) + i128::from(offset) * 60 * SECOND;
+                let (date, time) = date_and_time(wall)?;
+                let sign = if offset < 0 { '-' } else { '+' };
+                let (hours, minutes) = (offset.abs() / 60, offset.abs() % 60);
+                Ok(Some(format!(
+                    "{OWN_TEXT}{date} {time} {sign}{hours:02}:{minutes:02}"
+                )))
             })
             .collect::<Result<StringArray>>()?,
     ))
@@ -1111,11 +1114,12 @@ fn cell_value(cell: &mut Expr) -> &mut Expr {
 /// 2026-12-26). This casts the strings in the cells at `index` so.
 ///
 /// # Errors
-/// `002013` for a `TIMESTAMP_NTZ` beside a `TIMESTAMP_TZ`. `SNOWMOCK-0001` for a
-/// `TIMESTAMP_LTZ` beside another timestamp, which Snowflake doesn't take as an
-/// `INSERT` of each value would, and for a string beside values of a scale below 9.
+/// `002013` for a `TIMESTAMP_TZ` after a `TIMESTAMP_NTZ`, and for a `TIME` beside
+/// any of the types. `SNOWMOCK-0001` for other mixes of timestamps, which Snowflake
+/// doesn't take as an `INSERT` of each value would, and for a string beside values of a scale below 9.
 fn read_as_the_others(rows: &mut [Vec<Expr>], index: usize, schema: &DFSchema) -> Result<bool> {
     let error = |e: SfError| DataFusionError::External(Box::new(e));
+    let dated = |ty: &DataType| !matches!(ty, DataType::Time64(_));
     let mut common: Option<DataType> = None;
     let mut scale = None;
     let mut strings = false;
@@ -1130,19 +1134,28 @@ fn read_as_the_others(rows: &mut [Vec<Expr>], index: usize, schema: &DFSchema) -
         let (_, field) = value.to_field(schema)?;
         let ty = field.data_type().clone();
         strings |= is_text(&ty);
-        if !is_timestamp_tz(&ty) && !matches!(ty, DataType::Date32 | DataType::Timestamp(..)) {
+        let time = matches!(ty, DataType::Time64(_));
+        if !time
+            && !is_timestamp_tz(&ty)
+            && !matches!(ty, DataType::Date32 | DataType::Timestamp(..))
+        {
             continue;
         }
-        if ty != DataType::Date32 {
+        if !time && ty != DataType::Date32 {
             scale = scale.max(Some(format_funcs::scale_of(&field)));
         }
         common = Some(match common {
             None => ty,
-            Some(before) if before == ty || ty == DataType::Date32 => before,
-            Some(DataType::Date32) => ty,
-            Some(before) if zoned(&before) || zoned(&ty) => {
+            Some(before) if before == ty => before,
+            Some(before) if !time && ty == DataType::Date32 && dated(&before) => before,
+            Some(DataType::Date32) if !time => ty,
+            Some(before)
+                if !time
+                    && dated(&before)
+                    && (zoned(&before) || zoned(&ty) || is_timestamp_tz(&before)) =>
+            {
                 return Err(error(SfError::not_supported(
-                    "a TIMESTAMP_LTZ beside another timestamp in one column of a VALUES list for \
+                    "timestamps of several types in one column of a VALUES list for \
                      a TIMESTAMP_TZ column",
                 )));
             }
@@ -1166,8 +1179,8 @@ fn read_as_the_others(rows: &mut [Vec<Expr>], index: usize, schema: &DFSchema) -
              TIMESTAMP_TZ column",
         )));
     }
-    // Strings are read as a `TIMESTAMP_TZ` by the column itself.
-    if is_timestamp_tz(&common) {
+    // Strings are read as a `TIMESTAMP_TZ` by the column itself, which takes no `TIME`.
+    if is_timestamp_tz(&common) || !dated(&common) {
         return Ok(false);
     }
     for cell in rows.iter_mut().filter_map(|row| row.get_mut(index)) {

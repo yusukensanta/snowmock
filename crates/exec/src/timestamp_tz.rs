@@ -121,7 +121,7 @@ pub(crate) fn cut_column(array: &ArrayRef, step: i64) -> Result<ArrayRef> {
 
 /// The instants and the offsets of a `TIMESTAMP_TZ` column. An instant is NULL
 /// where the value is.
-fn parts(array: &StructArray) -> (TimestampNanosecondArray, Int16Array) {
+pub(crate) fn parts(array: &StructArray) -> (TimestampNanosecondArray, Int16Array) {
     let column = array.column(0).as_primitive::<TimestampNanosecondType>();
     let offsets = array.column(1).as_primitive::<Int16Type>().clone();
     // A NULL struct's children are arbitrary: mask them.

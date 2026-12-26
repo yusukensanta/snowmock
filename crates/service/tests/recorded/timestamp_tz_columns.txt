@@ -159,7 +159,6 @@ Expression type does not match column data type, expecting TIMESTAMP_TZ(9) but g
 > CREATE OR REPLACE TABLE ~D1 (id INT, a TIMESTAMP_TZ DEFAULT '2020-01-01 00:00:00 +05:30')
 ERR 2262 22000 SQL compilation error:
 Default value data type does not match data type for column A
-snowmock: ok
 
 > CREATE OR REPLACE TABLE ~D5 (id INT, a TIMESTAMP_TZ DEFAULT CURRENT_TIMESTAMP(3))
 ERR 2262 22000 SQL compilation error:
@@ -294,3 +293,29 @@ ok
 
 > CREATE OR REPLACE TABLE ~LK LIKE ~T
 ok
+
+> CREATE OR REPLACE TABLE ~DF (id INT, c TIMESTAMP_TZ DEFAULT '2020-01-01'::DATE, e TIMESTAMP_TZ DEFAULT '2020-01-01 09:00:00 +05:30'::TIMESTAMP_TZ)
+ok
+
+> INSERT INTO ~DF (id, c) VALUES (1, DEFAULT), (2, '2024-01-01 09:00:00 +02:00')
+[{"#rows inserted":2}]
+
+> INSERT INTO ~DF (id, e) VALUES (8, '10:00:00'::TIME), (9, '2024-01-01'::DATE)
+ERR 2013 22000 SQL compilation error:
+Invalid data type [DATE] in VALUES clause
+
+> INSERT INTO ~DF (id, e) VALUES (10, '10:00:00'::TIME), (11, '2024-01-01')
+ERR 1010 42846 SQL compilation error:
+incompatible types: [TIME(9)] and [TIMESTAMP_TZ(9)]
+snowmock: ERR 100035 22007 DML operation to table ~DF failed on column E with error: Timestamp '10:00:00' is not recognized
+
+> SELECT id, TO_VARCHAR(c, 'YYYY-MM-DD HH24:MI:SS TZHTZM') c, TO_VARCHAR(e, 'YYYY-MM-DD HH24:MI:SS TZHTZM') e FROM ~DF ORDER BY id
+[{"C":"2020-01-01 00:00:00 -0800","E":"2020-01-01 09:00:00 +0530","ID":1},{"C":"2024-01-01 00:00:00 -0800","E":"2020-01-01 09:00:00 +0530","ID":2}]
+
+> INSERT INTO ~DF (id, e) VALUES (3, DEFAULT), (4, '2024-01-01'::DATE), (5, '2024-01-01 09:00:00 +02:00')
+[{"#rows inserted":3}]
+snowmock: ERR SNOWMOCK-0001 0A000 the DEFAULT
+
+> INSERT INTO ~DF (id, e) VALUES (6, DEFAULT), (7, '2024-01-01 09:00:00'::TIMESTAMP_NTZ)
+[{"#rows inserted":2}]
+snowmock: ERR SNOWMOCK-0001 0A000 a mix
