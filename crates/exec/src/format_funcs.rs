@@ -494,9 +494,11 @@ impl Planner {
             return Ok(sized::varchar_cast().call(vec![value, lit(length), lit(false)]));
         };
         let ty = value.get_type(schema)?;
+        // An untyped `NULL` takes no format; a typed one does.
+        let untyped = matches!(value, Expr::Literal(ref v, _) if v.data_type() == DataType::Null);
         let takes_format = ty.is_temporal()
             || ty.is_numeric()
-            || ty.is_null()
+            || (ty.is_null() && !untyped)
             || timestamp_tz::is_timestamp_tz(&ty);
         if got > 2 || !takes_format {
             return Err(arity_error(&name, if takes_format { 2 } else { 1 }, got));
@@ -504,9 +506,7 @@ impl Planner {
         // Snowflake names `TO_CHAR` for both.
         let format = format_argument("TO_CHAR", format, schema)?;
         if ty.is_numeric() {
-            return Err(sf(SfError::not_supported(
-                "TO_CHAR of a number with a format",
-            )));
+            return crate::number_write::call(value, &ty, format);
         }
         if ty.is_null() {
             return Ok(null(DataType::Utf8));
