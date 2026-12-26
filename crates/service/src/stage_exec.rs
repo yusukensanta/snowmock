@@ -2520,6 +2520,7 @@ impl CatalogExec<'_> {
             engine: self.engine,
             binds,
             context: &mut *self.context,
+            facts: self.facts,
             session_parameters: self.session_parameters,
             texts,
             variables: self.variables,

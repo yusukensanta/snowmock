@@ -18,6 +18,7 @@ Calls of scalar functions that `CREATE FUNCTION … AS '<expression or query>'` 
 - A parameter wins over a column of the same name wherever the name stands alone, also in `GROUP BY`. `t.a` is the column, and so is the name in a join's `USING (a)`.
 - The body finds a parameter by its name in upper case, also when it was declared as `"a"`. A named argument is matched by the name as declared.
 - Tables and functions in the body are looked for in the function's own schema. They are looked up at each call: a replaced function or table counts from then on.
+- In the body `CURRENT_DATABASE()` and `CURRENT_SCHEMA()` are the function's, and `CURRENT_SCHEMAS()` is the caller's (recorded 2026-12-26). For a call in a view that is the view's search path on Snowflake, and the session's here.
 - One of Snowflake's own functions wins over an unqualified name: `abs(-1)` is always Snowflake's, `my_schema.abs(-1)` can be another.
 - A parameter can't be the name of a date part, as in `DATEADD(p, 1, d)` (`002150`).
 - `$name` in the body is the session variable at the time of the call. A bind variable is `002210`.

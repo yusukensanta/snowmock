@@ -15,6 +15,8 @@ mod clone_exec;
 mod constraints;
 mod context;
 #[cfg(test)]
+mod context_query_tests;
+#[cfg(test)]
 mod context_tests;
 mod data_exec;
 #[cfg(test)]
@@ -925,6 +927,7 @@ impl Service {
             engine: &self.engine,
             binds,
             context: &mut session.context,
+            facts: context::facts!(session),
             session_parameters: &session.parameters,
             texts: snowmock_exec::Texts::Session,
             variables: &session.variables,
@@ -1011,6 +1014,7 @@ impl Service {
                     engine: &self.engine,
                     binds,
                     context: &mut session.context,
+                    facts: context::facts!(session),
                     session_parameters: &session.parameters,
                     texts: snowmock_exec::Texts::Session,
                     variables: &session.variables,
@@ -1133,11 +1137,11 @@ fn const_item(
     );
     let (value, known_type) = match expr {
         ConstExpr::RoleInSession(name) => {
-            let held = context::role_in_session(s, catalog, &name)?;
+            let held = context::role_in_session(&s.context, catalog, &name)?;
             return Ok((Value::Boolean(held), SfType::Boolean, false));
         }
         ConstExpr::Context(f) if context::has_long_type(f) => {
-            let value = context::value(s, catalog, f)?;
+            let value = context::of_session(s, catalog, f)?;
             let length = 134_217_728;
             let nullable = f != ContextFunction::Schemas;
             return Ok((value, SfType::Varchar { length }, nullable));
@@ -1145,7 +1149,7 @@ fn const_item(
         ConstExpr::Literal(Value::Null) => (Value::Null, Some(SfType::Varchar { length: 0 })),
         ConstExpr::Literal(v) => (v, None),
         ConstExpr::Typed { value, ty } => (value, Some(ty)),
-        ConstExpr::Context(f) => (context::value(s, catalog, f)?, None),
+        ConstExpr::Context(f) => (context::of_session(s, catalog, f)?, None),
         ConstExpr::Bind {
             position,
             placeholder,

@@ -69,7 +69,6 @@ Views:
 - Two relations of one `FROM` with the same last part, one of them a view (`FROM raw.orders, mart.orders`), can't be named by that part alone: `orders.id` is `SNOWMOCK-0001`. That goes for the `ON` of a join and the argument of a `FLATTEN` too, where the other relation comes later in the `FROM` and can't be meant. Snowflake's answer is not recorded. An error about a column of such a view can name it by its whole name in quotes.
 - A view that reads a sequence (`000904`) or staged files (`SNOWMOCK-0001`) can't be read here. Snowflake runs both. `GETVARIABLE` of an expression in a view is `SNOWMOCK-0001`.
 - A `TEMPORARY` view is like any view: every session sees it, and it outlives its session.
-- Context functions (`CURRENT_USER()`, `CURRENT_DATABASE()`, …) fail with `002140` in a view and in a CTAS, as in every query that the engine runs. Snowflake runs them, and `CURRENT_SCHEMA()` is then the view's schema.
 - A secure view is read like any view. A recursive view (`CREATE RECURSIVE VIEW`), a view with a policy or tag clause, and a reference with `SAMPLE`, `AT` or `BEFORE` are `SNOWMOCK-0001`. Snowflake runs the first and the last. Materialized views are still stored only.
 - What only snowmock can't do in a view keeps its `SNOWMOCK-` code, with the view's name in front of the message.
 - The position in an error about a view's column (`000904`) is one in the text of `CREATE VIEW` on Snowflake; snowmock's is always 0.

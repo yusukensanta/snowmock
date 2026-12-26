@@ -58,6 +58,7 @@ mod results;
 mod select;
 mod sequence;
 mod session;
+mod session_functions;
 mod show;
 mod source;
 pub mod stage;
@@ -112,6 +113,7 @@ pub use sequence::{
     expr_sequences, nextval_call,
 };
 pub use session::{SessionChange, SessionValue};
+pub use session_functions::{SessionCalls, default_session_calls, default_with_session};
 pub use staged::{Keys, METADATA as STAGED_METADATA, StagedRead, keys_read};
 pub use star::is_own_column;
 pub use types::sf_type as type_of;
@@ -183,7 +185,7 @@ impl ContextFunction {
         )
     }
 
-    fn from_name(name: &str) -> Option<Self> {
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
         Some(match name.to_ascii_uppercase().as_str() {
             "CURRENT_VERSION" => Self::Version,
             "CURRENT_ACCOUNT" => Self::Account,

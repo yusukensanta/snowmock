@@ -17,7 +17,9 @@ use snowmock_catalog::information_schema::SCHEMA;
 use snowmock_catalog::{CatalogObject, MetadataStore, ObjectKey};
 use snowmock_core::stack::on_stack;
 use snowmock_core::{SfError, SfResult};
-use snowmock_sql::{ObjName, SqlQuery, VariableRef, ViewDefinition, view_definition};
+use snowmock_sql::{
+    BindLiteral, ContextFunction, ObjName, SqlQuery, VariableRef, ViewDefinition, view_definition,
+};
 
 use crate::info_schema::missing;
 use crate::variables::Variables;
@@ -107,6 +109,43 @@ pub(crate) struct Views<'a> {
     pub variables: &'a Variables,
     /// How many functions' bodies the query is in.
     pub depth: usize,
+}
+
+/// `query`, the text of an object in this schema, with the object's own answers to
+/// `CURRENT_DATABASE` and `CURRENT_SCHEMA`, and with `path` to `CURRENT_SCHEMAS`. The
+/// other context functions are answered for the session that reads the object
+/// (recorded 2026-12-26).
+pub(crate) fn at_home(
+    store: &dyn MetadataStore,
+    query: SqlQuery,
+    [database, schema]: [&str; 2],
+    path: bool,
+) -> SfResult<SqlQuery> {
+    let Some(calls) = query.session_calls() else {
+        return Ok(query);
+    };
+    let text = |value: String| BindLiteral::Cast {
+        text: Some(value),
+        ty: "VARCHAR(134217728)".to_string(),
+    };
+    let mut own = vec![
+        (ContextFunction::Database, text(database.to_string())),
+        (ContextFunction::Schema, text(schema.to_string())),
+    ];
+    // Only when asked: some names have no search path to write.
+    if path && calls.functions.contains(&ContextFunction::Schemas) {
+        let home = crate::SessionContext {
+            user: String::new(),
+            role: String::new(),
+            secondary_roles: false,
+            warehouse: None,
+            database: Some(database.to_string()),
+            schema: Some(schema.to_string()),
+        };
+        let path = crate::context::search_path(&home, store)?;
+        own.push((ContextFunction::Schemas, text(path)));
+    }
+    query.with_session(&own, None)
 }
 
 /// The full name that `written` has inside a view or a function of this database
@@ -219,8 +258,11 @@ impl Views<'_> {
                 other => crate::variables::reference(variables, other, at),
             })?;
         let query = definition.query.with_function_names(&full, self.depth);
+        // The search path is the view's too, unlike that of a function.
+        let query = self.expand(&query, &full, open)?;
+        let query = at_home(self.store, query, [&database, &schema], true)?;
         Ok(ViewDefinition {
-            query: self.expand(&query, &full, open)?,
+            query,
             ..definition
         })
     }

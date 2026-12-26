@@ -7,7 +7,7 @@ use snowmock_core::{SfError, SfResult, Value};
 use snowmock_governance::roles;
 use snowmock_sql::ContextFunction;
 
-use crate::{Session, grant_exec};
+use crate::{Session, SessionContext, grant_exec, txn};
 
 /// The region, organization and account that snowmock says it is.
 const DEPLOYMENT: &str = "SNOWMOCK";
@@ -33,8 +33,43 @@ pub(crate) fn has_long_type(f: ContextFunction) -> bool {
     )
 }
 
-pub(crate) fn value(
+/// What the functions read of a session, beside its context.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Facts<'a> {
+    pub id: u64,
+    pub account: &'a str,
+    pub client: Option<&'a str>,
+    pub ip_address: Option<&'a str>,
+    pub statement: &'a str,
+    pub txn: &'a txn::Transaction,
+}
+
+/// The [`Facts`] of a `Session`, borrowing those fields only.
+macro_rules! facts {
+    ($session:expr) => {
+        $crate::context::Facts {
+            id: $session.id,
+            account: &$session.account,
+            client: $session.client.as_deref(),
+            ip_address: $session.ip_address.as_deref(),
+            statement: &$session.statement,
+            txn: &$session.txn,
+        }
+    };
+}
+pub(crate) use facts;
+
+pub(crate) fn of_session(
     s: &Session,
+    catalog: &dyn MetadataStore,
+    f: ContextFunction,
+) -> SfResult<Value> {
+    value(facts!(s), &s.context, catalog, f)
+}
+
+pub(crate) fn value(
+    s: Facts<'_>,
+    context: &SessionContext,
     catalog: &dyn MetadataStore,
     f: ContextFunction,
 ) -> SfResult<Value> {
@@ -43,8 +78,8 @@ pub(crate) fn value(
     let id = |v: Option<i64>| v.map_or(Value::Null, |id| text(&id.to_string()));
     Ok(match f {
         ContextFunction::SecondaryRoles => {
-            let (active, requested) = if s.context.secondary_roles {
-                (grant_exec::roles_of(catalog, &s.user)?, "ALL")
+            let (active, requested) = if context.secondary_roles {
+                (grant_exec::roles_of(catalog, &context.user)?, "ALL")
             } else {
                 (Vec::new(), "")
             };
@@ -56,31 +91,31 @@ pub(crate) fn value(
             ))
         }
         ContextFunction::Version => text(env!("CARGO_PKG_VERSION")),
-        ContextFunction::Account | ContextFunction::AccountName => text(&s.account),
-        ContextFunction::User => text(&s.user),
-        ContextFunction::Role | ContextFunction::InvokerRole => text(&s.context.role),
-        ContextFunction::Warehouse => opt(&s.context.warehouse),
-        ContextFunction::Database => opt(&s.context.database),
-        ContextFunction::Schema => opt(&s.context.schema),
+        ContextFunction::Account | ContextFunction::AccountName => text(s.account),
+        ContextFunction::User => text(&context.user),
+        ContextFunction::Role | ContextFunction::InvokerRole => text(&context.role),
+        ContextFunction::Warehouse => opt(&context.warehouse),
+        ContextFunction::Database => opt(&context.database),
+        ContextFunction::Schema => opt(&context.schema),
         ContextFunction::Session => text(&s.id.to_string()),
         ContextFunction::Region | ContextFunction::OrganizationName => text(DEPLOYMENT),
-        ContextFunction::Client => opt(&s.client),
+        ContextFunction::Client => s.client.map_or(Value::Null, text),
         // A session that did not come over the network is on this machine.
-        ContextFunction::IpAddress => text(s.ip_address.as_deref().unwrap_or("127.0.0.1")),
-        ContextFunction::Statement => text(&s.statement),
+        ContextFunction::IpAddress => text(s.ip_address.unwrap_or("127.0.0.1")),
+        ContextFunction::Statement => text(s.statement),
         ContextFunction::Transaction => id(s.txn.current()),
         ContextFunction::LastTransaction => id(s.txn.last()),
         ContextFunction::RoleType => text("ROLE"),
         ContextFunction::AvailableRoles => {
-            let mut granted = grant_exec::roles_of(catalog, &s.user)?;
-            granted.push(s.context.role.clone());
+            let mut granted = grant_exec::roles_of(catalog, &context.user)?;
+            granted.push(context.role.clone());
             let names: Vec<String> = with_their_roles(catalog, granted)?
                 .iter()
                 .map(|name| serde_json::Value::from(name.as_str()).to_string())
                 .collect();
             text(&format!("[ {} ]", names.join(", ")))
         }
-        ContextFunction::Schemas => text(&search_path(s, catalog)?),
+        ContextFunction::Schemas => text(&search_path(context, catalog)?),
     })
 }
 
@@ -88,7 +123,7 @@ pub(crate) fn value(
 /// secondary role is `name` or has it. `name` is read as an identifier: in
 /// double quotes as written, and in any case otherwise.
 pub(crate) fn role_in_session(
-    s: &Session,
+    context: &SessionContext,
     catalog: &dyn MetadataStore,
     name: &str,
 ) -> SfResult<bool> {
@@ -96,11 +131,18 @@ pub(crate) fn role_in_session(
         Some(quoted) => quoted.replace("\"\"", "\""),
         None => name.to_uppercase(),
     };
-    let mut active = vec![s.context.role.clone()];
-    if s.context.secondary_roles {
-        active.extend(grant_exec::roles_of(catalog, &s.user)?);
+    Ok(roles_in_use(context, catalog)?.contains(&name))
+}
+
+pub(crate) fn roles_in_use(
+    context: &SessionContext,
+    catalog: &dyn MetadataStore,
+) -> SfResult<BTreeSet<String>> {
+    let mut active = vec![context.role.clone()];
+    if context.secondary_roles {
+        active.extend(grant_exec::roles_of(catalog, &context.user)?);
     }
-    Ok(with_their_roles(catalog, active)?.contains(&name))
+    with_their_roles(catalog, active)
 }
 
 /// `roles`, the roles below them, and `PUBLIC`, which every user has.
@@ -123,11 +165,14 @@ fn with_their_roles(
 /// `CURRENT_SCHEMAS`: the current schema and the database's `PUBLIC`, those of
 /// them that exist. Snowflake's `SEARCH_PATH` is not supported, so this is its
 /// default.
-fn search_path(s: &Session, catalog: &dyn MetadataStore) -> SfResult<String> {
-    let Some(database) = &s.context.database else {
+pub(crate) fn search_path(
+    context: &SessionContext,
+    catalog: &dyn MetadataStore,
+) -> SfResult<String> {
+    let Some(database) = &context.database else {
         return Ok("[]".to_string());
     };
-    let mut schemas: Vec<&str> = s.context.schema.iter().map(String::as_str).collect();
+    let mut schemas: Vec<&str> = context.schema.iter().map(String::as_str).collect();
     if !schemas.contains(&"PUBLIC") {
         schemas.push("PUBLIC");
     }

@@ -25,7 +25,7 @@ use snowmock_sql::{
 
 use crate::catalog_exec::CatalogExec;
 use crate::variables::Variables;
-use crate::views::{Expanded, Full, Views, within};
+use crate::views::{Expanded, Full, Views, at_home, within};
 
 /// The most calls that a statement has, with those in the bodies.
 const MOST: usize = 1000;
@@ -467,7 +467,8 @@ fn read_body(
         variables,
         depth,
     };
-    body.query = views.expand(&query, &full, &mut Vec::new())?;
+    let query = views.expand(&query, &full, &mut Vec::new())?;
+    body.query = at_home(store, query, overload.home(), false)?;
     Ok(body)
 }
 

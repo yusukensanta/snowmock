@@ -322,3 +322,24 @@ fn a_body_names_the_part_of_a_time_slice() {
         ("select quarter_end('2024-05-06')::varchar", &["2024-06-30"]),
     ]);
 }
+
+/// In a body the database and the schema are the function's, and the search path is
+/// the caller's (recorded 2026-12-26).
+#[test]
+fn a_body_calls_context_functions() {
+    let s = Session::new(&[
+        "create schema home",
+        "create function home.place() returns varchar as 'current_schema()'",
+        "create function home.path() returns varchar as 'current_schemas()'",
+        "create function home.who(x varchar) returns boolean as 'x = current_role()'",
+        "create schema elsewhere",
+        "create view v as select home.place() a, current_schema() b",
+        "use schema public",
+    ]);
+    s.check(&[
+        ("select home.place(), current_schema()", &["HOME|PUBLIC"]),
+        ("select home.path() = current_schemas()", &["true"]),
+        ("select home.who(current_role()), home.who('x')", &["true|false"]),
+        ("select * from elsewhere.v", &["HOME|ELSEWHERE"]),
+    ]);
+}
