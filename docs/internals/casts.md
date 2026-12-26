@@ -220,7 +220,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 - `GREATEST` and `LEAST` cast their arguments before they look for a NULL, so `GREATEST(1, 'x', NULL)` fails with `100038` where Snowflake returns NULL. Their number precision also differs from Snowflake's (#291).
 - A string function with no length rule above (`ARRAY_TO_STRING`, for example) reports the engine's `VARCHAR(16777216)`, whatever Snowflake derives for it.
 - `SPACE`, `SOUNDEX`, `MD5`, `SHA1`, `SHA2`, `HEX_ENCODE`, `BASE64_ENCODE`, `INSERT`, `TO_BINARY` and the binary forms of the hash and decoding functions are not implemented, nor is `CHAR` as a name for `CHR`. Snowflake's sizes for them are listed in #260.
-- `LEFT`, `RIGHT`, `REVERSE`, `LPAD`, `RPAD` and `SUBSTR` of binary values fail with `SNOWMOCK-0001` when the results of one batch of rows are longer than 2 GB together.
+- `LEFT`, `RIGHT`, `REVERSE`, `LPAD`, `RPAD` and `SUBSTR` fail with `SNOWMOCK-0001` when the results of one batch of rows are longer than 2 GB together (#489).
 - `RIGHT(b, 0)` of a binary value, or with a negative count, is empty. On Snowflake it fails with an internal error (`000603`, recorded 2026-12-25). `REVERSE` of a constant works in a `VALUES` list, where Snowflake rejects it with `002014`.
 - A call of `CONCAT`, `CONCAT_WS`, `GREATEST` or `LEAST` with too few arguments has Snowflake's code and counts, but the message names the function alone and line 0, position 0, where Snowflake quotes the call and its position (`[CONCAT_WS(',')]`).
 - `CAST(x AS BYTEA)`, the engine's own cast, is refused for a string, whose characters it would take for bytes. Snowflake has no such type, but its error is `002040` / `42601` (`Unsupported data type 'BYTEA'.`, recorded 2026-12-25), not `SNOWMOCK-0001`.
