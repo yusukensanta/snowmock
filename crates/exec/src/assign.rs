@@ -517,15 +517,14 @@ pub(crate) fn refused_parts(
 /// place itself.
 fn in_copy(column: &ColumnSpec, mut error: SfError) -> SfError {
     let place = error.message.split_once(" with error: ");
-    if let Some((_, reason)) = place.filter(|(place, _)| place.starts_with("DML operation")) {
-        error.message = reason.to_string();
-    }
+    let Some((_, reason)) = place.filter(|(place, _)| place.starts_with("DML operation")) else {
+        // It is the value that can't be computed, not the column that refuses it.
+        return error;
+    };
+    error.message = reason.to_string();
     let long = error.message.strip_prefix("String '");
     let long = long.and_then(|m| m.strip_suffix("' is too long and would be truncated"));
-    // Unless it is an explicit cast that found it too long.
-    if let (SfType::Varchar { length }, Some(value)) = (column.ty, long)
-        && value.chars().count() > usize::try_from(length).unwrap_or(usize::MAX)
-    {
+    if let (SfType::Varchar { length }, Some(value)) = (column.ty, long) {
         return SfError::new(
             "100074",
             "54000",

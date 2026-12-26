@@ -1364,8 +1364,8 @@ mod tests {
         );
         // A cast that finds a string too long isn't the column.
         f.run("truncate table n");
-        let row = bad("n", "1, $2::VARCHAR(1), 1", "CONTINUE");
-        assert!(row.contains("|String '"), "{row}");
+        let row = bad("n", "1, $2::VARCHAR(4), 1", "CONTINUE");
+        assert!(row.contains("|String 'toolongvalue' is"), "{row}");
         // An aggregate has no rows to leave out.
         let sql =
             format!("COPY INTO lt (a) FROM (SELECT MAX($1) FROM @s/f/) {CSV} ON_ERROR = CONTINUE");
