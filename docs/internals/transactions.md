@@ -30,7 +30,7 @@ A table version is a list of partitions ([micro-partitions](micro-partitions.md)
 ## Differences
 
 - **No isolation.** Other sessions see a transaction's changes before it commits, and see them disappear at a `ROLLBACK`. A statement inside a transaction sees what other sessions change meanwhile. Snowflake is read committed.
-- **No locks.** Two transactions can change the same rows at once. Neither waits, and the later `UPDATE` or `DELETE` starts again from the other's result as outside a transaction; Snowflake makes one wait or fail (`LOCK_TIMEOUT`).
+- **No locks.** Two transactions can change the same rows at once. Neither waits, and the later `UPDATE` or `DELETE` waits only while the other statement runs, not until its transaction ends; Snowflake makes one wait or fail (`LOCK_TIMEOUT`).
 - **A transaction is lost when the server stops.** What it changed stays, as if it had committed.
 - **A rollback after another session rewrote partitions the transaction wrote** (an `UPDATE` or `DELETE` that touched a partition the transaction had inserted or rewritten) fails with `SNOWMOCK-0001` for that table: both sessions' rows are in one partition by then. The transaction ends, and its changes to that table are kept. On Snowflake the other session would have waited for the transaction.
 - **A `TRUNCATE` or an `INSERT OVERWRITE` by another session** of a table from which the transaction only deleted rows is undone in part by the `ROLLBACK`: the rows the transaction deleted come back.

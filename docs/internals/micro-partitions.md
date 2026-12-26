@@ -54,6 +54,10 @@ Partitions are never edited, so these statements are copy-on-write: each writes 
 - **`TRUNCATE`** replaces the list with an empty one, without the engine. It also empties the table's load history, so that a `COPY` loads the same staged files again ([stages](stages.md)); a `DELETE` doesn't.
 - `UPDATE` returns `number of rows updated` and `number of multi-joined rows updated`; the second is 0 without `FROM`. The server reports the statement type ids recorded for the three ([catalog](catalog.md)); with them the Python connector's `rowcount` is the number of changed rows.
 
+## Statements that change one table at once
+
+`UPDATE`, `DELETE`, `MERGE` and an `INSERT OVERWRITE` that reads its table wait for one another when they change the same table (`table_writes.rs`), as on Snowflake: five such statements at once all succeed there (recorded 2026-12-26). `INSERT` and `COPY` don't wait. A statement whose table got rows while it ran starts again and reads them; when that has happened 15 times, the next attempt replaces only what it has read, and the rows added meanwhile stay, as if it had run before them.
+
 ## A table that changes its name while a statement runs
 
 A statement reads its table once and writes to that table, not to its name. Before it writes, it looks for the table by name and creation time, and until it has written no other session can create, drop, rename or write to a table:
@@ -70,6 +74,7 @@ This holds for `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE`, `COPY`
 - What a statement writes to a table that was dropped or replaced meanwhile is lost. On Snowflake it is in the dropped table, and `UNDROP` shows it; snowmock has no `UNDROP TABLE`.
 - A statement fails with `SNOWMOCK-0001` and writes nothing when its table was renamed meanwhile to the name of a temporary table of the session.
 - An `INSERT OVERWRITE` that reads its table through a view can lose a row in a rare case: another session changes and renames the table and replaces the view by one that reads the new name, so that the statement starts again, and then a row is added while it runs the second time.
+- **Who waits.** Snowflake's statement waits for the lock and then runs once. Here a `TRUNCATE`, a `ROLLBACK` or a replaced partition list of another kind can still make a statement start again, 16 times at most; then it fails with an internal error. The wait has no `LOCK_TIMEOUT`.
 - Pruning uses min, max and NULL count only, and its numbers are in the server log rather than a query profile (see [pruning](pruning.md)). Metadata-only `COUNT(*)`/MIN/MAX and `GET_QUERY_OPERATOR_STATS` come next.
 - Partition files of dropped or replaced tables stay in the store; there's no garbage collection or Time Travel retention yet.
 - Each INSERT, UPDATE, DELETE, MERGE and TRUNCATE is its own version, written immediately, also inside a transaction, which only remembers how to undo it ([transactions](transactions.md)).
