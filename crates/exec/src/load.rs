@@ -665,7 +665,16 @@ fn without_nulls(value: Json) -> Json {
                 .map(|(k, v)| (k, without_nulls(v)))
                 .collect(),
         ),
-        Json::Array(items) => Json::Array(items.into_iter().map(without_nulls).collect()),
+        // In an array it keeps its place, as a SQL NULL (recorded).
+        Json::Array(items) => Json::Array(
+            items
+                .into_iter()
+                .map(|item| match item {
+                    Json::Null => Json::Undefined,
+                    item => without_nulls(item),
+                })
+                .collect(),
+        ),
         other => other,
     }
 }
@@ -1089,6 +1098,20 @@ mod tests {
 
     fn row(cells: &[Option<&str>]) -> Vec<Option<String>> {
         cells.iter().map(|c| c.map(str::to_string)).collect()
+    }
+
+    #[test]
+    fn stripped_nulls_of_an_array_are_undefined() {
+        // Recorded on Snowflake 2026-12-26.
+        let format = JsonFormat {
+            strip_null_values: true,
+            ..JsonFormat::default()
+        };
+        let records = json(r#"{"a":1,"b":null,"c":[null,1,{"d":null},[null]]}"#, format);
+        assert_eq!(
+            records.ok().and_then(|r| r[0].stored()).as_deref(),
+            Some(r#"{"a":1,"c":[undefined,1,{},[undefined]]}"#)
+        );
     }
 
     #[test]
