@@ -200,6 +200,7 @@ impl Views<'_> {
         Ok(ViewDefinition {
             query: self.expand(&definition.query, &within, open)?,
             columns: definition.columns,
+            comments: definition.comments,
         })
     }
 }

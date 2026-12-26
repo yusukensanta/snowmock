@@ -320,17 +320,7 @@ impl CatalogExec<'_> {
             | Compiled::UndropObject { .. }
             | Compiled::DescribeObject { .. }
             | Compiled::ShowObjects { .. }) => self.run_object(generic),
-            Compiled::DescribeTable(name) => {
-                if let Some(view) = self.own_view(&name, "DESCRIBE TABLE")? {
-                    return Ok(Output::show(show::describe_own_view(view)));
-                }
-                let (d, s, t) = self.resolve_table(&name, "DESCRIBE TABLE")?;
-                let table = self
-                    .store
-                    .table(&d, &s, &t)?
-                    .ok_or_else(|| does_not_exist("Table", &name.to_string()))?;
-                Ok(Output::show(show::describe_table(self.store, &table)?))
-            }
+            Compiled::DescribeTable(name) => self.describe_relation(&name, "Table"),
         }
     }
 
@@ -601,10 +591,8 @@ impl CatalogExec<'_> {
                 name,
                 signature,
             } => {
-                if ty.name == "VIEW"
-                    && let Some(view) = self.own_view(&name, "DESCRIBE VIEW")?
-                {
-                    return Ok(Output::show(show::describe_own_view(view)));
+                if ty.name == "VIEW" {
+                    return self.describe_relation(&name, "View");
                 }
                 let key = self.find_object(ty, &name, signature, "DESCRIBE")?;
                 let object = self

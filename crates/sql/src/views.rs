@@ -35,6 +35,8 @@ pub struct ViewDefinition {
     /// The column names of `CREATE VIEW v (a, b)`, canonical; empty when the
     /// query names the columns.
     pub columns: Vec<String>,
+    /// The comments of `columns`, one for each.
+    pub comments: Vec<Option<String>>,
     /// The query, with names as written in the definition.
     pub query: SqlQuery,
 }
@@ -47,6 +49,7 @@ pub struct ViewDefinition {
 /// clause snowmock doesn't model and for a query that is too deep.
 pub fn view_definition(definition: &str) -> SfResult<ViewDefinition> {
     let (columns, text) = generic::view_parts(definition)?;
+    let (columns, comments) = columns.into_iter().unzip();
     if matches!(mark(&text)?, Cow::Owned(_)) {
         return Err(SfError::not_supported("a view that reads staged files"));
     }
@@ -64,6 +67,7 @@ pub fn view_definition(definition: &str) -> SfResult<ViewDefinition> {
     select::reject_sign_stacks(&query)?;
     Ok(ViewDefinition {
         columns,
+        comments,
         query: SqlQuery::new(*query, &text),
     })
 }
@@ -626,6 +630,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(view.columns, ["X", "y"]);
+        // As dbt writes it.
+        let view =
+            view_definition("(\"A\" COMMENT $$it's$$, b COMMENT $$$$, c)\n as (select 1, 2, 3)")
+                .unwrap();
+        assert_eq!(view.columns, ["A", "B", "C"]);
+        let comments = view.comments.iter().map(Option::as_deref);
+        assert_eq!(comments.collect::<Vec<_>>(), [Some("it's"), Some(""), None]);
         assert_eq!(view.query.tables(), []);
     }
 

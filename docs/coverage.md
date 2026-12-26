@@ -442,7 +442,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`DESCRIBE TYPE`](https://docs.snowflake.com/en/sql-reference/sql/desc-type) | Stored only |
 | [`DESCRIBE USER`](https://docs.snowflake.com/en/sql-reference/sql/desc-user) | Emulated |
 | [`DESCRIBE VARIABLE`](https://docs.snowflake.com/en/sql-reference/sql/desc-variable) | Stored only |
-| [`DESCRIBE VIEW`](https://docs.snowflake.com/en/sql-reference/sql/desc-view) | Stored only |
+| [`DESCRIBE VIEW`](https://docs.snowflake.com/en/sql-reference/sql/desc-view) | Emulated |
 | [`DESCRIBE WAREHOUSE`](https://docs.snowflake.com/en/sql-reference/sql/desc-warehouse) | Emulated |
 | [`DESCRIBE ZEROCOPY CONNECTOR`](https://docs.snowflake.com/en/sql-reference/sql/desc-zerocopy-connector) | Stored only |
 | [`DROP <object>`](https://docs.snowflake.com/en/sql-reference/sql/drop) | Not supported |
