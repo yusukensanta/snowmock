@@ -376,7 +376,6 @@ Object 'T2' already exists.
 
 > SELECT count(*) FROM t1
 [{"COUNT(*)":3}]
-snowmock: [{"COUNT(*)":4}]
 
 > BEGIN
 [{"status":"Statement executed successfully."}]

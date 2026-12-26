@@ -2729,7 +2729,7 @@ fn bound(options: Options, binds: &BTreeMap<usize, Bind>) -> SfResult<Options> {
 /// What a statement means for the session's transaction, before it runs:
 /// `BEGIN`, `COMMIT` and `ROLLBACK` are done here, and their result returned.
 /// A statement that changes the catalog first commits an open transaction,
-/// as on Snowflake. With `AUTOCOMMIT` off, any other statement opens one.
+/// as on Snowflake; one that is sure to change nothing may not (`unchanged.rs`). With `AUTOCOMMIT` off, any other statement opens one.
 pub(crate) fn transaction(
     exec: &CatalogExec<'_>,
     compiled: &Compiled,
@@ -2778,7 +2778,13 @@ pub(crate) fn transaction(
         | Compiled::UndropDatabase(_)
         | Compiled::Truncate { .. }
         | Compiled::CommentContainer { .. } => {
-            txn.commit()?;
+            // With `AUTOCOMMIT` off it isn't recorded, so there it commits.
+            let kept = txn.is_open()
+                && crate::autocommit(exec.session_parameters)
+                && exec.changes_nothing(compiled);
+            if !kept {
+                txn.commit()?;
+            }
             Ok(None)
         }
         // The session's own state.

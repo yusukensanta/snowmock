@@ -18,7 +18,7 @@ A table version is a list of partitions ([micro-partitions](micro-partitions.md)
 2. **`snowmock-service`** keeps a `Transaction` in each session (`txn.rs`). Before a statement runs, the dispatcher decides what it means for the transaction:
    - `BEGIN` opens one; in an open one it changes nothing.
    - `COMMIT` and `ROLLBACK` end it; without one they succeed and do nothing.
-   - `CREATE`, `ALTER`, `DROP`, `UNDROP` and `TRUNCATE TABLE` commit an open transaction first, except `CREATE STAGE`, `CREATE FILE FORMAT` and `ALTER TABLE … RENAME COLUMN`, which do nothing to it. Drivers create a stage for [large array binds](sessions.md), maybe inside a transaction.
+   - `CREATE`, `ALTER`, `DROP`, `UNDROP` and `TRUNCATE TABLE` commit an open transaction first, except `CREATE STAGE`, `CREATE FILE FORMAT` and `ALTER TABLE … RENAME COLUMN`, which do nothing to it. Nor does some DDL that changes nothing: a `CREATE` (not a `CLONE`) that finds its object, and a `CREATE TABLE`, `DROP TABLE` or `ALTER TABLE` that names what isn't there ([views and CTAS](views-and-ctas.md); recorded 2026-12-26). Drivers create a stage for [large array binds](sessions.md), maybe inside a transaction.
    - `GRANT` and `REVOKE` do nothing to it, and are not undone with it ([grants](grants.md)).
    - With `AUTOCOMMIT` off, any other statement that reads or changes tables or the catalog opens one. `SET`, `USE`, `ALTER SESSION` and a `SELECT` of constants don't.
    - `ALTER SESSION SET AUTOCOMMIT = TRUE` (or `UNSET AUTOCOMMIT`) commits an open transaction, as a driver expects when autocommit is turned back on.
