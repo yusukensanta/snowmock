@@ -354,7 +354,10 @@ impl StatementKind {
             }
             Compiled::AlterTable { .. } | Compiled::AlterObject { .. } => Self::AlterOther,
             Compiled::Drop { .. } | Compiled::DropObject { .. } => Self::Drop,
-            Compiled::UndropObject { .. } | Compiled::UndropTable(_) => Self::Undrop,
+            Compiled::UndropObject { .. }
+            | Compiled::UndropTable(_)
+            | Compiled::UndropSchema(_)
+            | Compiled::UndropDatabase(_) => Self::Undrop,
             Compiled::Use(_) => Self::Use,
             Compiled::ShowDatabases(_)
             | Compiled::ShowSchemas { .. }

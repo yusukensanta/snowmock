@@ -265,6 +265,14 @@ def test_a_dropped_table_comes_back(cur):
     assert cur.fetchone() == ("Table KEPT successfully restored.",)
     cur.execute("select id from kept")
     assert cur.fetchall() == [(1,)]
+    cur.execute("create or replace schema passing")
+    cur.execute("create table passing.t (id int)")
+    cur.execute("drop schema passing")
+    cur.execute("undrop schema passing")
+    assert cur.fetchone() == ("Schema PASSING successfully restored.",)
+    cur.execute("select count(*) from passing.t")
+    assert cur.fetchall() == [(0,)]
+    cur.execute("use schema py_views.public")
     with pytest.raises(DatabaseError) as err:
         cur.execute("undrop table never_there")
     assert (err.value.errno, err.value.sqlstate) == (90025, "02000")
