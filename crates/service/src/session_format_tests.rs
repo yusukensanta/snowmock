@@ -648,3 +648,102 @@ fn a_value_of_a_variant_is_stored_as_itself_in_any_format() {
         &[stored, stored],
     );
 }
+
+/// Recorded 2026-12-26 (queries 01c9516b-c805-aa50-0006-11ba000eb4d2,
+/// 01c95172-c805-afd5-0006-11ba000ed6a6 and 01c95173-c805-af85-0006-11ba000ea7ba).
+#[test]
+fn the_binary_formats_count_for_casts_and_stored_values() {
+    let s = session();
+    run(&s, "alter session set binary_output_format = 'Base64'");
+    check(
+        &s,
+        &[
+            ("x'00ff'", "AP8="),
+            ("x'00ff'::varchar || ''", "AP8="),
+            ("x''", ""),
+            ("x'00ff'::variant", "AP8="),
+            ("to_json(array_construct(x'00ff'))", "[\"AP8=\"]"),
+        ],
+    );
+    run(
+        &s,
+        "alter session set binary_output_format = 'hex' binary_input_format = 'BASE64'",
+    );
+    check(
+        &s,
+        &[
+            ("'QUJD'::binary", "414243"),
+            ("'4142'::binary", "E35E36"),
+            ("x'4142'", "4142"),
+            ("x'4142'::binary", "4142"),
+            ("'QU I='::binary", "4142"),
+            ("'QR=='::binary", "41"),
+            ("'+/8='::binary", "FBFF"),
+            ("' '::binary", ""),
+            ("''::binary", ""),
+            // What snowmock marks its own texts with is no such mark here.
+            ("(chr(1) || '4142')::binary", "100114"),
+            ("'QUJDRA=='::binary(2)", "100145"),
+            ("'Q!'::binary", "100114"),
+            ("'QUI'::binary", "100114"),
+            ("'-_8='::binary", "100114"),
+            ("try_cast('Q!' as binary)", "NULL"),
+            ("to_binary('QUJD')", "414243"),
+            ("to_binary('4142', 'HEX')", "4142"),
+            ("to_binary('QUJD'::variant)", "414243"),
+            ("try_to_binary('Q!')", "NULL"),
+            ("hex_encode('QUJD'::binary)", "414243"),
+            ("hex_encode('QUI=\\n'::binary)", "4142"),
+            ("'QUJD'::variant::binary", "414243"),
+            ("x'4142'::variant::binary", "4142"),
+            ("'!!'::variant::binary", "100071"),
+            ("iff(x'414243' = 'QUJD'::binary, 'y', 'n')", "y"),
+        ],
+    );
+    run(&s, "set b = x'4142'");
+    check(&s, &[("$b", "4142"), ("getvariable('B')", "X'4142'")]);
+    run(&s, "create table b (b binary)");
+    run(&s, "insert into b values ('QUJD')");
+    run(&s, "insert into b select 'QUJD'");
+    run(&s, "insert into b values (x'00ff')");
+    run(&s, "insert into b select x'00ff'");
+    run(&s, "insert into b select 'QUI='::variant::binary");
+    check_rows(
+        &s,
+        "select b::varchar from b",
+        &["00FF", "00FF", "4142", "414243", "414243"],
+    );
+    run(&s, "alter session set binary_input_format = 'utf-8'");
+    check(
+        &s,
+        &[
+            ("'QUJD'::binary", "51554A44"),
+            ("'é'::binary", "C3A9"),
+            ("(chr(1) || 'ab')::binary", "016162"),
+            ("'é'::variant::binary", "C3A9"),
+            ("$b", "4142"),
+        ],
+    );
+    for (name, choice) in [
+        ("BINARY_OUTPUT_FORMAT", "'HEX' or 'BASE64'"),
+        ("BINARY_INPUT_FORMAT", "'HEX', 'BASE64', or 'UTF-8'"),
+    ] {
+        let sql = format!("alter session set {name} = 'foo'");
+        let error = s.0.execute(&s.1, &sql).unwrap_err().error;
+        assert_eq!(
+            (
+                error.code.as_str(),
+                error.sqlstate.as_str(),
+                error.message.as_str()
+            ),
+            (
+                "002104",
+                "42601",
+                format!(
+                    "SQL compilation error:\nInvalid binary format string 'foo': Must be {choice}"
+                )
+                .as_str()
+            )
+        );
+    }
+}

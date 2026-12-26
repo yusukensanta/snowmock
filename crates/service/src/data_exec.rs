@@ -11,9 +11,10 @@
 //! A view in a query is replaced by its own query before the engine sees the
 //! statement (`views.rs`).
 
+use snowmock_catalog::show;
 use snowmock_catalog::{
-    ColumnDef, ColumnStats, CreateMode, Created, PartitionMeta, Table, TableKind, already_exists,
-    model::does_not_exist, sequence,
+    CatalogObject, ColumnDef, ColumnStats, CreateMode, Created, LoadedFile, PartitionMeta, Table,
+    already_exists, model::does_not_exist, sequence,
 };
 use snowmock_core::stack::{self, on_own_stack, on_stack};
 use snowmock_core::types::{MAX_BINARY_LENGTH, MAX_VARCHAR_LENGTH};
@@ -22,15 +23,20 @@ use snowmock_exec::{
     ColumnSpec, Inserted, Planning, Refused, ResultColumn, ScanStats, StatementTime, TableInput,
     Target, stack_for,
 };
-use snowmock_sql::{BindLiteral, ObjName, SqlQuery, VariableRef, is_large};
+use snowmock_sql::{
+    BindLiteral, Compiled, ObjName, SqlQuery, VariableRef, is_large, view_comments,
+};
 use snowmock_storage::PartitionInfo;
 
 use crate::catalog_exec::{CatalogExec, Output};
 use crate::info_schema::{missing, no_privileges};
+use crate::txn::Writes;
 use crate::views::{self, Expanded, Full, Views};
 use crate::{Bind, Column};
 
 mod merge;
+#[cfg(test)]
+pub(crate) mod replaced_tests;
 
 /// Snowflake's error for a single-row subquery that returns several rows.
 fn single_row_error() -> SfError {
@@ -186,12 +192,18 @@ impl CatalogExec<'_> {
 
     /// `query` with each view that it names replaced by the view's query and
     /// every other name in full; `None` when it names no view. A table wins
-    /// over a view of its name.
+    /// over a view of its name. `target` is a table that is loaded already, and
+    /// that can have another name by now.
     ///
     /// # Errors
     /// Those of [`Views::expand`]; `002003` for a name of the statement that
     /// is neither a table nor a view.
-    fn with_views(&self, query: &SqlQuery, action: &str) -> SfResult<Option<Expanded>> {
+    fn with_views(
+        &self,
+        query: &SqlQuery,
+        action: &str,
+        target: Option<&Full>,
+    ) -> SfResult<Option<Expanded>> {
         let mut names: Vec<(ObjName, Full)> = Vec::new();
         let (mut any, mut gone) = (false, None);
         for name in Self::catalog_tables(query) {
@@ -203,8 +215,12 @@ impl CatalogExec<'_> {
                 continue;
             }
             let (d, s, t) = self.resolve_table(&name, action)?;
-            if self.store.table(&d, &s, &t)?.is_none() && !self.is_information_schema(&d, &s)? {
-                let full = [d.clone(), s.clone(), t.clone()];
+            let full = [d, s, t];
+            let [d, s, t] = &full;
+            if target != Some(&full)
+                && self.store.table(d, s, t)?.is_none()
+                && !self.is_information_schema(d, s)?
+            {
                 match views::object(self.store, &full)? {
                     Some(view) => {
                         any = true;
@@ -215,7 +231,7 @@ impl CatalogExec<'_> {
                     None => gone = gone.or_else(|| Some(name.clone())),
                 }
             }
-            names.push((name, [d, s, t]));
+            names.push((name, full));
         }
         if !any {
             return Ok(None);
@@ -230,7 +246,11 @@ impl CatalogExec<'_> {
                 let known = names.iter().find(|(name, _)| name == written);
                 known.map(|(_, full)| full.clone())
             };
-            let mut reader = Views { store, count: 0 };
+            let mut reader = Views {
+                store,
+                target,
+                count: 0,
+            };
             reader
                 .expand(query, &full, &mut Vec::new())
                 .map(|expanded| Some(Expanded::new(expanded, stack::STATEMENT)))
@@ -251,7 +271,7 @@ impl CatalogExec<'_> {
     ) -> SfResult<(String, Vec<TableInput>)> {
         let sequenced = self.with_sequences(query, target);
         let query = sequenced.as_ref().unwrap_or(query);
-        let expanded = self.with_views(query, action)?;
+        let expanded = self.with_views(query, action, target.map(|t| &t.name))?;
         // The trees of an expanded query can be deeper than this thread's stack holds.
         let depth = if expanded.is_some() {
             stack::STATEMENT
@@ -430,7 +450,7 @@ impl CatalogExec<'_> {
             time_zone: crate::time_zone(self.session_parameters),
             week_start: crate::week_start(self.session_parameters),
             week_of_year_policy: crate::week_of_year_policy(self.session_parameters),
-            formats: crate::formats(self.session_parameters),
+            formats: crate::formats(self.session_parameters).for_texts(self.texts),
         }
     }
 
@@ -474,6 +494,58 @@ impl CatalogExec<'_> {
             result.rows,
             Some(result.scan),
         ))
+    }
+
+    /// `DESCRIBE TABLE` and `DESCRIBE VIEW`, which each take a table and a view
+    /// (recorded 2026-12-26). `named` is what the statement calls it, for the
+    /// error.
+    pub(crate) fn describe_relation(&self, name: &ObjName, named: &str) -> SfResult<Output> {
+        let action = format!("DESCRIBE {}", named.to_ascii_uppercase());
+        if let Some(view) = self.own_view(name, &action)? {
+            return Ok(Output::show(show::describe_own_view(view)));
+        }
+        let (d, s, t) = self.resolve_table(name, &action)?;
+        if let Some(table) = self.store.table(&d, &s, &t)? {
+            return Ok(Output::show(show::describe_table(self.store, &table)?));
+        }
+        let full = [d, s, t];
+        let Some(view) = views::object(self.store, &full)? else {
+            self.require_schema(&full[0], &full[1])?;
+            return Err(SfError::new(
+                "002003",
+                "42S02",
+                format!(
+                    "SQL compilation error:\n{named} '{name}' does not exist or not authorized."
+                ),
+            ));
+        };
+        let columns = self.view_columns(&view, &full)?;
+        Ok(Output::show(show::describe_columns(&columns)))
+    }
+
+    /// The columns of a view as its query gives them now.
+    fn view_columns(&self, view: &CatalogObject, name: &Full) -> SfResult<Vec<ColumnDef>> {
+        let quoted = name.each_ref().map(|part| part.replace('"', "\"\""));
+        let Compiled::Query(query) =
+            snowmock_sql::compile(&format!("SELECT * FROM \"{}\"", quoted.join("\".\"")))?
+        else {
+            return Err(SfError::internal("a view that is no query"));
+        };
+        let (sql, tables) = self.prepared(&query)?;
+        let planning = self.planning(stack_for(&sql, &tables));
+        let described = self
+            .engine
+            .describe_view(&sql, tables, self.statement_time(), planning)?;
+        let definition = view.definition.as_deref().unwrap_or_default();
+        let mut comments = view_comments(definition)?.into_iter();
+        Ok(described
+            .into_iter()
+            .map(|column| ColumnDef {
+                nullable: column.nullable,
+                comment: comments.next().flatten(),
+                ..ColumnDef::new(column.name, stored_type(column.ty))
+            })
+            .collect())
     }
 
     /// `SET` from a query: the one row of `query` as `count` variables' types
@@ -530,8 +602,14 @@ impl CatalogExec<'_> {
 
     /// The columns `query` would return, planned but not run.
     pub(crate) fn describe_query(&self, query: &SqlQuery) -> SfResult<Output> {
+        self.describe_with(query, None)
+    }
+
+    /// [`Self::describe_query`] for a statement that changes `target`, which is
+    /// loaded already.
+    fn describe_with(&self, query: &SqlQuery, target: Option<&TableInput>) -> SfResult<Output> {
         let query = self.described(query)?;
-        let (sql, tables) = self.prepare(&query, "SELECT", None)?;
+        let (sql, tables) = self.prepare(&query, "SELECT", target)?;
         let planning = self.planning(stack_for(&sql, &tables));
         let time = self.statement_time();
         let columns = self.engine.describe_as(&sql, tables, time, planning)?;
@@ -539,7 +617,7 @@ impl CatalogExec<'_> {
     }
 
     /// The table an INSERT writes to.
-    fn insert_target(&self, name: &ObjName) -> SfResult<(Table, TableInput)> {
+    pub(crate) fn insert_target(&self, name: &ObjName) -> SfResult<(Table, TableInput)> {
         self.check_is_table(name, "INSERT")?;
         self.table_input(name, "INSERT").map_err(|e| {
             if e.code == "002003" {
@@ -562,10 +640,11 @@ impl CatalogExec<'_> {
         })
     }
 
-    /// `CREATE TABLE ... AS <query>`: the table gets the query's columns, with
-    /// the names and types its result would report, and its rows. Every column
-    /// takes NULL, also one that a `NOT NULL` column gives its values
-    /// (recorded 2026-12-26).
+    /// `CREATE TABLE ... AS <query>`: the table gets the query's rows. Its
+    /// columns are those of its list when that has types. Else they have the
+    /// names and types that the query's result would report, and every one
+    /// takes NULL, also where a `NOT NULL` column gives the values (recorded
+    /// 2026-12-26).
     ///
     /// The query runs and its partitions are written before the catalog
     /// changes, so a query that fails leaves no table behind, and one that
@@ -574,17 +653,25 @@ impl CatalogExec<'_> {
     /// # Errors
     /// `002002` when the table exists, `002026` when `names` are not as many
     /// as the query's columns, `002025` for a column name that repeats,
-    /// `003001` in `INFORMATION_SCHEMA`; whatever the query fails with.
-    pub(crate) fn create_table_as(
-        &self,
-        name: &ObjName,
-        mode: CreateMode,
-        kind: TableKind,
-        names: &[String],
-        comment: Option<String>,
-        query: SqlQuery,
-    ) -> SfResult<Output> {
-        let (database, schema, name) = self.resolve_table(name, "CREATE TABLE")?;
+    /// `003001` in `INFORMATION_SCHEMA`, `001010` for a type that a column of
+    /// the list doesn't take, those of [`Self::define`]; whatever the query
+    /// fails with.
+    pub(crate) fn create_table_as(&self, ctas: Compiled) -> SfResult<Output> {
+        let Compiled::CreateTableAs {
+            name,
+            mode,
+            kind,
+            columns: names,
+            definitions,
+            constraints,
+            comment,
+            query,
+        } = ctas
+        else {
+            return Err(SfError::internal("not a CREATE TABLE ... AS SELECT"));
+        };
+        let has_types = !definitions.is_empty();
+        let (database, schema, name) = self.resolve_table(&name, "CREATE TABLE")?;
         if self.is_information_schema(&database, &schema)? {
             return Err(no_privileges("schema", &schema));
         }
@@ -599,6 +686,25 @@ impl CatalogExec<'_> {
                 CreateMode::Replace => {}
             }
         }
+        let mut table = Table {
+            database,
+            schema,
+            name,
+            kind,
+            created_on: self.now,
+            owner: self.context.role.clone(),
+            comment,
+            columns: definitions,
+            constraints: Vec::new(),
+            changed: Some(self.changed()),
+        };
+        // A wrong default or key is found before the query is even read
+        // (recorded 2026-12-26). What they refer to can change meanwhile, so
+        // they are resolved again below.
+        if has_types {
+            let _alone = sequence::hold();
+            self.define(&mut table.clone(), constraints.clone())?;
+        }
         let (sql, tables) = self.prepared(&query)?;
         drop(query);
         let planning = self.planning(stack_for(&sql, &tables));
@@ -612,26 +718,9 @@ impl CatalogExec<'_> {
                 "SQL compilation error:\nInvalid column definition list",
             ));
         }
-        let mut columns: Vec<ColumnDef> = Vec::with_capacity(described.len());
-        for (i, column) in described.into_iter().enumerate() {
-            let name = names.get(i).cloned().unwrap_or(column.name);
-            if columns.iter().any(|c| c.name == name) {
-                return Err(snowmock_sql::duplicate_column(&name));
-            }
-            columns.push(ColumnDef::new(name, stored_type(column.ty)));
+        if !has_types {
+            table.columns = named_columns(described, &names)?;
         }
-        let mut table = Table {
-            database,
-            schema,
-            name,
-            kind,
-            created_on: self.now,
-            owner: self.context.role.clone(),
-            comment,
-            columns,
-            constraints: Vec::new(),
-            changed: Some(self.changed()),
-        };
         // Now, not when the catalog stores it: the partitions carry the ids.
         table.assign_column_ids();
         let full = [&table.database, &table.schema, &table.name].map(Clone::clone);
@@ -641,11 +730,22 @@ impl CatalogExec<'_> {
             partitions: Vec::new(),
         };
         let positions = (0..table.columns.len()).collect();
-        let inserted = self.engine_insert(&target, positions, (&sql, None), tables)?;
+        let target = Target {
+            defines: has_types,
+            ..written_table(&target)
+        };
+        let planning = self.planning(stack_for(&sql, &tables));
+        let time = self.statement_time();
+        let inserted = self
+            .engine
+            .insert_as(target, positions, &sql, tables, time, planning)?;
         let parts = self.catalog_partitions(inserted.partitions);
+        #[cfg(test)]
+        replaced_tests::meanwhile(&table.name);
         // Not while the query runs, which can take values of a sequence. No
         // other DDL may write back what it has read of the replaced table.
         let _alone = sequence::hold();
+        self.define(&mut table, constraints)?;
         // When another session made the table in between, nothing changes.
         let created = self.store.create_filled_table(table, mode, parts)?;
         Ok(Self::created(created, "Table", &full[2]))
@@ -657,11 +757,84 @@ impl CatalogExec<'_> {
         columns: &[String],
         source: SqlQuery,
     ) -> SfResult<Output> {
-        self.insert(table, columns, source, false)
+        self.insert(
+            self.insert_target(table)?,
+            columns,
+            source,
+            &Rows::Add(Vec::new()),
+        )
+    }
+
+    /// The `INSERT` of a `COPY`, which has read `table` before its files. The
+    /// table remembers `loads`.
+    pub(crate) fn insert_copied(
+        &self,
+        table: &Table,
+        columns: &[String],
+        source: SqlQuery,
+        loads: Vec<LoadedFile>,
+    ) -> SfResult<()> {
+        let name = [&table.database, &table.schema, &table.name].map(Clone::clone);
+        if let Some(found) = self.read_again(table, &name, |name| self.insert_target(name))? {
+            self.insert(found, columns, source, &Rows::Add(loads))?;
+        }
+        Ok(())
+    }
+
+    /// Reads `table` anew for a statement that has read it before. `None` when
+    /// it is gone. For the engine it keeps `called`, the name that the
+    /// statement's text has, also when it was renamed.
+    fn read_again(
+        &self,
+        table: &Table,
+        called: &[String; 3],
+        read: impl FnOnce(&ObjName) -> SfResult<(Table, TableInput)>,
+    ) -> SfResult<Option<(Table, TableInput)>> {
+        self.if_still_there(table, |(d, s, t)| {
+            let (table, mut input) = read(&ObjName([d, s, t].map(String::from).to_vec()))?;
+            input.name.clone_from(called);
+            Ok((table, input))
+        })
+    }
+
+    /// The name that `table`, which the statement has read, has now. `None`
+    /// when it is gone, also when another one has its name.
+    fn name_now(&self, table: &Table) -> SfResult<Option<[String; 3]>> {
+        let name = (&*table.database, &*table.schema, &*table.name);
+        if let Some(now) = sequence::table_now(self.store, name, table.created_on)? {
+            return Ok(Some([now.database, now.schema, now.name]));
+        }
+        // It can have got the name of a temporary table of this session.
+        for database in self.store.databases()? {
+            let hidden = self.store.hidden_tables(&database.name)?;
+            if hidden.iter().any(|(t, _)| t.created_on == table.created_on) {
+                return Err(SfError::not_supported(
+                    "writing to a table that was renamed to the name of a temporary table meanwhile",
+                ));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Runs `write` for `table`, which the statement has read, by the name that
+    /// it has now, while no other session changes a table. `None`, and nothing
+    /// is written, when the table is gone. On Snowflake the statement succeeds
+    /// then, and what it wrote is in the table that was dropped or replaced
+    /// (recorded 2026-12-26, #515).
+    pub(crate) fn if_still_there<T>(
+        &self,
+        table: &Table,
+        write: impl FnOnce((&str, &str, &str)) -> SfResult<T>,
+    ) -> SfResult<Option<T>> {
+        #[cfg(test)]
+        replaced_tests::meanwhile(&table.name);
+        let _writes = Writes::hold()?;
+        let name = self.name_now(table)?;
+        name.map(|[d, s, t]| write((&d, &s, &t))).transpose()
     }
 
     /// `INSERT`: the engine writes the source's rows into new partitions,
-    /// which the catalog appends to the table. With `overwrite` they become
+    /// which the catalog appends to the table. With [`Rows::Replace`] they become
     /// the table's only ones instead, and its load history is emptied as by a
     /// `TRUNCATE`: the next version has the new rows alone. The source reads
     /// the version before it, and nothing changes when the engine can't write
@@ -672,50 +845,55 @@ impl CatalogExec<'_> {
     /// its rows would else replace a change that they don't have.
     pub(crate) fn insert(
         &self,
-        table: &ObjName,
+        found: (Table, TableInput),
         columns: &[String],
         source: SqlQuery,
-        overwrite: bool,
+        how: &Rows,
     ) -> SfResult<Output> {
-        self.insert_target(table)
-            .and_then(|(target, _)| column_positions(&target, columns))?;
+        column_positions(&found.0, columns)?;
         let bound = self.bound_rows(&source)?;
         drop(source);
         // Here, and not only in `prepare`: a VALUES list is written out again below.
         let bound = self.with_sequences(&bound, None).unwrap_or(bound);
         // Only a source that reads a table can have to be read again.
-        let again = (overwrite && !bound.tables().is_empty()).then(|| bound.clone());
+        let again = (how.replace() && !bound.tables().is_empty()).then(|| bound.clone());
         let mut next = Some(bound);
+        let mut found = found;
         for _ in 0..CHANGE_ATTEMPTS {
             let Some(bound) = next.take() else { break };
-            if let Some(done) = self.write_rows(table, columns, bound, overwrite)? {
+            let (written, done) = self.write_rows(&found, columns, bound, how)?;
+            if written {
                 return Ok(done);
             }
             next.clone_from(&again);
+            match self.read_again(&found.0, &found.1.name, |name| self.insert_target(name))? {
+                Some(now) => found = now,
+                None => return Ok(done),
+            }
         }
         Err(SfError::internal(format!(
-            "INSERT OVERWRITE: table '{table}' kept changing while the statement ran"
+            "INSERT OVERWRITE: table '{}' kept changing while the statement ran",
+            found.0.name
         )))
     }
 
-    /// One attempt of [`Self::insert`]; `None` when the table changed under an
+    /// One attempt of [`Self::insert`]; false when the table changed under an
     /// overwrite that reads it. Then nothing was written.
     fn write_rows(
         &self,
-        table: &ObjName,
+        (target, input): &(Table, TableInput),
         columns: &[String],
         bound: SqlQuery,
-        overwrite: bool,
-    ) -> SfResult<Option<Output>> {
-        let (target, input) = self.insert_target(table)?;
-        let mut positions = column_positions(&target, columns)?;
+        how: &Rows,
+    ) -> SfResult<(bool, Output)> {
+        let mut positions = column_positions(target, columns)?;
         let bound = self
-            .with_defaults(&bound, &target, &positions)?
+            .with_defaults(&bound, target, &positions)?
             .unwrap_or(bound);
-        let (mut sql, tables) = self.prepare(&bound, "INSERT", Some(&input))?;
+        let (mut sql, tables) = self.prepare(&bound, "INSERT", Some(input))?;
         // The version that the source reads, if it reads the table.
-        let read = (overwrite && tables.iter().any(|t| t.name == input.name))
-            .then(|| partition_paths(&input));
+        let read = (how.replace() && tables.iter().any(|t| t.name == input.name))
+            .then(|| partition_paths(input));
         let semi_structured: Vec<Option<(String, SfType)>> = positions
             .iter()
             .map(|&p| {
@@ -725,7 +903,7 @@ impl CatalogExec<'_> {
             })
             .collect();
         // Snowflake converts each value of a VALUES list on its own.
-        let name = written_table(&input).table;
+        let name = written_table(input).table;
         let rows = |as_text| bound.values_for_columns(&semi_structured, &name, as_text);
         let mut typed = rows(true).map(|text_rows| {
             let own = std::mem::replace(&mut sql, text_rows);
@@ -741,7 +919,7 @@ impl CatalogExec<'_> {
             .enumerate()
             .filter(|(i, _)| !positions.contains(i))
             .filter(|(_, c)| c.default.is_some() || c.identity.is_some())
-            .map(|(i, c)| Ok((i, self.value_without_one(&target, c)?)))
+            .map(|(i, c)| Ok((i, self.value_without_one(target, c)?)))
             .collect::<SfResult<_>>()?;
         if !defaults.is_empty() {
             let extra: Vec<String> = defaults
@@ -755,33 +933,28 @@ impl CatalogExec<'_> {
             }
             positions.extend(defaults.iter().map(|(i, _)| *i));
         }
-        let inserted = self.engine_insert(&input, positions, (&sql, typed.as_deref()), tables)?;
-        let [d, s, t] = &input.name;
+        let inserted = self.engine_insert(input, positions, (&sql, typed.as_deref()), tables)?;
         let parts = self.catalog_partitions(inserted.partitions);
-        let written = if overwrite {
-            self.store
-                .replace_partitions((d, s, t), read.as_deref(), parts)
-                .and_then(|replaced| {
-                    if replaced {
-                        self.store.clear_loads((d, s, t))?;
+        let written = self.if_still_there(target, |name| {
+            match how {
+                Rows::Replace => {
+                    let read = read.as_deref();
+                    if !self.store.replace_partitions(name, read, parts)? {
+                        return Ok(false);
                     }
-                    Ok(replaced)
-                })
-        } else {
-            self.store.add_partitions((d, s, t), parts).map(|()| true)
-        };
-        let written = written.map_err(|e| {
-            if e.code == "002003" {
-                does_not_exist("Table", t)
-            } else {
-                e
+                    self.store.clear_loads(name)?;
+                }
+                Rows::Add(loads) => {
+                    self.store.add_partitions(name, parts)?;
+                    if !loads.is_empty() {
+                        self.store.record_loads(name, loads.clone())?;
+                    }
+                }
             }
+            self.store.touch_table(name, self.now)?;
+            Ok(true)
         })?;
-        if !written {
-            return Ok(None);
-        }
-        self.store.touch_table((d, s, t), self.now)?;
-        Ok(Some(Output {
+        let output = Output {
             columns: vec![rows_inserted_column()],
             rows: vec![vec![Value::Number {
                 unscaled: i128::from(inserted.rows),
@@ -789,7 +962,8 @@ impl CatalogExec<'_> {
             }]],
             // INSERT ... VALUES reads no table.
             scan: (inserted.scan.partitions_total > 0).then_some(inserted.scan),
-        }))
+        };
+        Ok((written.unwrap_or(true), output))
     }
 
     /// The values of `source` that an INSERT of it into `columns` of `table`
@@ -797,12 +971,17 @@ impl CatalogExec<'_> {
     /// which are the last column of `source`. For a `COPY`.
     pub(crate) fn refused_by(
         &self,
-        table: &ObjName,
+        table: &Table,
         columns: &[String],
         source: &SqlQuery,
     ) -> SfResult<Vec<(usize, Refused)>> {
-        let (target, input) = self.insert_target(table)?;
-        let positions = column_positions(&target, columns)?;
+        let positions = column_positions(table, columns)?;
+        // Nothing reads or writes the table.
+        let input = TableInput {
+            name: [&table.database, &table.schema, &table.name].map(Clone::clone),
+            columns: spec(table),
+            partitions: Vec::new(),
+        };
         let bound = self.bound(source)?;
         let (sql, tables) = self.prepare(&bound, "INSERT", Some(&input))?;
         let planning = self.planning(stack_for(&sql, &tables));
@@ -821,6 +1000,12 @@ impl CatalogExec<'_> {
         (sql, typed): (&str, Option<&str>),
         tables: Vec<TableInput>,
     ) -> SfResult<Inserted> {
+        // A field of a staged CSV file is read as bytes as a COPY does it
+        // (recorded 2026-12-26).
+        let mut time = self.statement_time();
+        if let Some(texts) = crate::stage_exec::texts_of(&tables) {
+            time.formats = time.formats.for_texts(texts);
+        }
         let insert = |sql: &str, positions: Vec<usize>, tables: Vec<TableInput>| {
             let planning = self.planning(stack_for(sql, &tables));
             self.engine.insert_as(
@@ -828,7 +1013,7 @@ impl CatalogExec<'_> {
                 positions,
                 sql,
                 tables,
-                self.statement_time(),
+                time.clone(),
                 planning,
             )
         };
@@ -889,7 +1074,7 @@ impl CatalogExec<'_> {
             ));
         }
         let (d, s, t) = self.resolve_table(table, "TRUNCATE TABLE")?;
-        if self.store.table(&d, &s, &t)?.is_none() {
+        let Some(found) = self.store.table(&d, &s, &t)? else {
             // IF EXISTS is about the table, not about its schema.
             let exists = if s == "INFORMATION_SCHEMA" {
                 self.store.database(&d)?.is_some()
@@ -904,13 +1089,43 @@ impl CatalogExec<'_> {
             } else {
                 Err(no_such_table(table))
             };
-        }
-        self.store
-            .replace_partitions((&d, &s, &t), None, Vec::new())?;
-        self.store.clear_loads((&d, &s, &t))?;
-        self.store.touch_table((&d, &s, &t), self.now)?;
+        };
+        self.if_still_there(&found, |name| {
+            self.store.replace_partitions(name, None, Vec::new())?;
+            self.store.clear_loads(name)?;
+            self.store.touch_table(name, self.now)
+        })?;
         Ok(Output::status(crate::catalog_exec::SUCCESS))
     }
+}
+
+/// What an `INSERT` does with its rows.
+#[derive(Debug)]
+pub(crate) enum Rows {
+    /// Adds them, for a `COPY` with the files that they come from.
+    Add(Vec<LoadedFile>),
+    /// `OVERWRITE`: they take the place of the table's.
+    Replace,
+}
+
+impl Rows {
+    const fn replace(&self) -> bool {
+        matches!(self, Self::Replace)
+    }
+}
+
+/// The columns of a `CREATE TABLE … AS SELECT` whose list has no types: those
+/// of the query, by `names` if there are any.
+fn named_columns(described: Vec<ResultColumn>, names: &[String]) -> SfResult<Vec<ColumnDef>> {
+    let mut columns: Vec<ColumnDef> = Vec::with_capacity(described.len());
+    for (i, column) in described.into_iter().enumerate() {
+        let name = names.get(i).cloned().unwrap_or(column.name);
+        if columns.iter().any(|c| c.name == name) {
+            return Err(snowmock_sql::duplicate_column(&name));
+        }
+        columns.push(ColumnDef::new(name, stored_type(column.ty)));
+    }
+    Ok(columns)
 }
 
 /// The type of a table's column that gets the values of a query's column of
@@ -951,6 +1166,7 @@ fn written_table(input: &TableInput) -> Target {
             .collect::<Vec<_>>()
             .join("."),
         columns: input.columns.clone(),
+        defines: false,
     }
 }
 

@@ -1,0 +1,113 @@
+> CREATE OR REPLACE TABLE ~r (id INT, r VARCHAR)
+ok
+
+> CREATE OR REPLACE TABLE ~one (n INT)
+ok
+
+> INSERT INTO ~r VALUES (1, 'r1')
+[{"#rows inserted":1}]
+
+> INSERT INTO ~one VALUES (1)
+[{"#rows inserted":1}]
+
+> SELECT id FROM ~r UNION ALL BY NAME SELECT r FROM ~r ORDER BY id
+[{"ID":1,"R":null},{"ID":null,"R":"r1"}]
+
+> SELECT id FROM ~r UNION BY NAME SELECT id, r FROM ~r ORDER BY r
+[{"ID":1,"R":"r1"},{"ID":1,"R":null}]
+
+> SELECT * FROM (SELECT id, r FROM ~r UNION ALL BY NAME SELECT n FROM ~one) y ORDER BY id
+[{"ID":1,"N":null,"R":"r1"},{"ID":null,"N":1,"R":null}]
+
+> SELECT * FROM (SELECT id, r FROM ~r UNION ALL BY NAME SELECT n FROM ~one) y, ~one o ORDER BY y.id
+[{"ID":1,"N":1,"N":null,"R":"r1"},{"ID":null,"N":1,"N":1,"R":null}]
+
+> SELECT * REPLACE (1 AS id) FROM (SELECT id, r FROM ~r UNION ALL BY NAME SELECT n FROM ~one) y ORDER BY n
+[{"ID":1,"N":1,"R":null},{"ID":1,"N":null,"R":"r1"}]
+
+> SELECT * ILIKE '%' FROM (SELECT id, r FROM ~r UNION ALL BY NAME SELECT n FROM ~one) y ORDER BY id
+[{"ID":1,"N":null,"R":"r1"},{"ID":null,"N":1,"R":null}]
+
+> SELECT * ILIKE 'n' FROM (SELECT id, r FROM ~r UNION ALL BY NAME SELECT n FROM ~one) y ORDER BY n
+[{"N":1},{"N":null}]
+
+> SELECT * EXCLUDE n FROM (SELECT id, r FROM ~r UNION ALL BY NAME SELECT n FROM ~one) y ORDER BY id
+[{"ID":1,"R":"r1"},{"ID":null,"R":null}]
+
+> SELECT * EXCLUDE id FROM (SELECT id, r FROM ~r UNION ALL BY NAME SELECT n FROM ~one) y ORDER BY n
+[{"N":1,"R":null},{"N":null,"R":"r1"}]
+
+> SELECT * EXCLUDE nope FROM (SELECT id, r FROM ~r UNION ALL BY NAME SELECT n FROM ~one) y
+ERR 1431 42601 SQL compilation error:
+column 'NOPE' does not exist
+
+> SELECT * EXCLUDE r FROM (SELECT id FROM ~r UNION ALL BY NAME SELECT r FROM ~r) y ORDER BY id
+[{"ID":1},{"ID":null}]
+
+> SELECT * EXCLUDE id FROM (SELECT id FROM ~r UNION ALL BY NAME (SELECT r FROM ~r UNION ALL BY NAME SELECT n FROM ~one)) y ORDER BY r, n
+[{"N":null,"R":"r1"},{"N":1,"R":null},{"N":null,"R":null}]
+
+> SELECT * FROM (SELECT id, r FROM ~r UNION ALL BY NAME SELECT n FROM ~one) y NATURAL JOIN (SELECT 1 id) k
+[{"ID":1,"N":null,"R":"r1"}]
+
+> SELECT * FROM (SELECT id, r FROM ~r UNION ALL BY NAME SELECT n FROM ~one) y JOIN (SELECT 1 id, 5 m) k USING (id)
+[{"ID":1,"M":5,"N":null,"R":"r1"}]
+
+> SELECT y.* EXCLUDE id, k.m FROM (SELECT id, r FROM ~r UNION ALL BY NAME SELECT n FROM ~one) y JOIN (SELECT 1 id, 5 m) k USING (id)
+[{"M":5,"N":null,"R":"r1"}]
+
+> SELECT * FROM (SELECT id, r FROM ~r UNION ALL BY NAME SELECT n FROM ~one) y JOIN ~one o USING (n)
+[{"ID":null,"N":1,"R":null}]
+
+> SELECT n FROM (SELECT id, r FROM ~r UNION ALL BY NAME SELECT n FROM ~one) y JOIN ~one o USING (n)
+[{"N":1}]
+
+> WITH q AS (SELECT id, r FROM ~r UNION ALL BY NAME SELECT n FROM ~one) SELECT * FROM q JOIN ~one o USING (n)
+[{"ID":null,"N":1,"R":null}]
+
+> WITH q AS (SELECT id, r FROM ~r UNION ALL BY NAME SELECT n FROM ~one) SELECT * EXCLUDE n FROM q ORDER BY id
+[{"ID":1,"R":"r1"},{"ID":null,"R":null}]
+
+> WITH q (a, b, c) AS (SELECT id, r FROM ~r UNION ALL BY NAME SELECT n FROM ~one) SELECT * EXCLUDE a FROM q ORDER BY b
+[{"B":"r1","C":null},{"B":null,"C":1}]
+
+> SELECT * EXCLUDE a FROM (SELECT id, r FROM ~r UNION ALL BY NAME SELECT n FROM ~one) y (a, b, c) ORDER BY b
+[{"B":"r1","C":null},{"B":null,"C":1}]
+
+> SELECT n FROM (SELECT id, r FROM ~r UNION ALL BY NAME SELECT n FROM ~one) y, ~one o
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'N'
+
+> SELECT (SELECT MAX(n)) c FROM (SELECT id, r FROM ~r UNION ALL BY NAME SELECT n FROM ~one) y, ~one o
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'N'
+
+> SELECT o.n FROM ~one o WHERE EXISTS (SELECT 1 FROM (SELECT id, r FROM ~r UNION ALL BY NAME SELECT n FROM ~one) y WHERE n IS NULL)
+[{"N":1}]
+
+> SELECT id, id FROM ~r UNION ALL BY NAME SELECT n FROM ~one
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'ID'
+
+> SELECT n FROM ~one UNION ALL BY NAME SELECT id, id FROM ~r
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'ID'
+
+> SELECT id FROM ~r UNION ALL BY NAME SELECT id, id FROM ~r
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'ID'
+
+> SELECT n FROM ~one UNION ALL BY NAME SELECT * FROM ~r a JOIN ~r b USING (id)
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'R'
+
+> SELECT n FROM ~one UNION ALL BY NAME (SELECT id, id FROM ~r UNION ALL SELECT id, id FROM ~r)
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'ID'
+
+> SELECT * FROM (SELECT id, id FROM ~r UNION ALL BY NAME SELECT n FROM ~one) y
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'ID'
+
+> SELECT k.id, k.id k2 FROM ~r k JOIN ~r l USING (id) UNION ALL BY NAME SELECT n FROM ~one ORDER BY id
+[{"ID":1,"K2":1,"N":null},{"ID":null,"K2":null,"N":1}]
