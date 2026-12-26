@@ -262,11 +262,11 @@ fn file_url(base: &str, location: &str, name: &str) -> String {
     )
 }
 
-/// The URL that an old Python connector uploads one file of `upload` to.
+/// The URL that a driver which needs one uploads one file of `upload` to.
 ///
 /// For most `PUT`s in SQL it asks again for each file, by the name in the
-/// stage alone, and uses only those answers. `write_pandas` doesn't, nor does
-/// a `PUT` after a `--` comment: all files go to the URL of the first answer.
+/// stage alone, and uses only those answers. The Python connector's
+/// `write_pandas` doesn't, nor does its `PUT` after a `--` comment: all files go to the URL of the first answer.
 /// For a pattern that would leave one file of many, so it gets a URL that is
 /// not found and says why. `[` is also taken for a file's own name when there
 /// is no directory, since `a[1].csv` is a common one.
@@ -289,7 +289,7 @@ fn upload_url(upload: &Upload, base: &str) -> String {
 /// reached it at `base`.
 fn stage_info(location: &str, base: &str, client: Client) -> StageInfo {
     // Not a secret: snowmock checks no credentials (SECURITY.md). With a
-    // token the old connector would go to `end_point`, which it can't use.
+    // token such a driver would go to `end_point`, which it can't use.
     let token =
         (!client.presigned_urls).then(|| ("GCS_ACCESS_TOKEN".to_string(), "snowmock".to_string()));
     StageInfo {

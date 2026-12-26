@@ -62,6 +62,8 @@ References: [Parameters](https://docs.snowflake.com/en/sql-reference/parameters)
 - **`CURRENT_DATE`** (with or without parentheses) is the date in the session's `TIMEZONE`, as a `DATE` that is not nullable. With `Pacific/Chatham` (#147) and `Pacific/Kiritimati` (#186) it was already the next day while UTC was not. It takes no argument: `current_date(1)` and `current_date(null)` fail with `000939`. `exec` registers it next to `current_time`, with the same zone and start instant.
 - **Scopes**: `SESSION` (and `SHOW PARAMETERS` with no scope) reports the values sent at login or set by `ALTER SESSION` with level `SESSION` and defaults for the rest. `ACCOUNT` shows defaults. `IN USER u` / `IN WAREHOUSE w` look the object up (`002003` when it is missing) and report its overrides.
 
+- **In answers**: every login and query answer has the session's `TIMEZONE` and `AUTOCOMMIT` among its `parameters`. That Snowflake sends `AUTOCOMMIT` too was noted while recording `ALTER SESSION` (#255), without the raw answer. Its form, a boolean, comes from the JDBC driver: `SFLoginOutput.getAutoCommit` casts it to one, and without it no login works. The other parameters there are fixed.
+
 ## Differences
 
 - `ALTER ACCOUNT SET …` is not supported yet, so the account level always shows defaults.

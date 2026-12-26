@@ -23,6 +23,6 @@ snowmock has no cloud storage, so it has to give drivers a place they can upload
 
 - Uploads work wherever the driver can reach snowmock, with no shared directory and no second service.
 - What a driver sees differs from any real account: the cloud is always GCS, there are no credentials worth the name, and nothing is encrypted. A test that inspects the `PUT` answer itself will notice. The differences are listed in [the stages note](../internals/stages.md).
-- It relies on drivers honouring `endPoint` for GCS. The Python connector 5.4.0 does (the end-to-end suite uploads with it). Versions before 5 do so only for `https://`; they get a `presignedUrl` for each file instead, which GCS accounts had before access tokens, and which goes to the same routes. The answer depends on the client for this one case (#480). Other drivers have to be tried one by one before snowmock claims them.
+- It relies on drivers honouring `endPoint` for GCS. The Python connector 5.4.0 does (the end-to-end suite uploads with it). Its versions before 5 and the JDBC driver do so only for `https://`; they get a `presignedUrl` for each file instead, which GCS accounts had before access tokens, and which goes to the same routes. The answer depends on the client for this one purpose (#480). Other drivers have to be tried one by one before snowmock claims them.
 - The upload routes take any request, like the rest of snowmock ([SECURITY.md](../../SECURITY.md)).
 - If a driver ever needs S3 or Azure, the same stage store can get more routes. The SQL side doesn't change.
