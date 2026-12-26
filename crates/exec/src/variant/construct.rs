@@ -219,7 +219,8 @@ fn array_construct(args: &[ArrayRef], rows: usize, compact: bool) -> SfResult<Ar
         let items: Vec<Json> = columns
             .iter()
             .map(|c| c[i].clone().unwrap_or(Json::Undefined))
-            .filter(|v| !compact || !matches!(v, Json::Undefined | Json::Null))
+            // `_COMPACT` leaves out SQL NULL and keeps JSON `null`.
+            .filter(|v| !compact || !matches!(v, Json::Undefined))
             .collect();
         let value = Json::Array(items);
         if value.depth() > json::MAX_DEPTH {

@@ -276,6 +276,7 @@ macro_rules! recorded {
 }
 
 recorded! {
+    array_compact
     binary
     binary_functions
     binary_mixes
