@@ -19,13 +19,13 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::ControlFlow;
 
+use crate::walk::{Visit, VisitMut, visit_expressions, visit_expressions_mut};
 use snowmock_core::{SfError, SfResult, SfType};
 use sqlparser::ast::{
     Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident,
     JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, OrderBy, OrderByKind, Query, Select,
     SelectItem, SetExpr, Statement, TableAlias, TableAliasColumnDef, TableFactor, TableWithJoins,
-    UnaryOperator, Value, Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions, With,
-    visit_expressions, visit_expressions_mut,
+    UnaryOperator, Value, Visitor, VisitorMut, WildcardAdditionalOptions, With,
 };
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
@@ -264,7 +264,7 @@ pub(crate) fn unmark<T: VisitMut>(tree: &mut T) {
     });
 }
 
-fn has_calls(tree: &impl sqlparser::ast::Visit) -> bool {
+fn has_calls(tree: &impl crate::walk::Visit) -> bool {
     visit_expressions(tree, |e| match e {
         Expr::Function(f) if Name::decode(&f.name).is_some() => ControlFlow::Break(()),
         _ => ControlFlow::Continue(()),
@@ -284,6 +284,31 @@ pub struct FunctionCall {
 }
 
 impl FunctionCall {
+    /// The call of a procedure whose arguments have these names.
+    ///
+    /// # Errors
+    /// None that a caller could see.
+    pub fn of_procedure(name: &ObjName, names: &[Option<String>]) -> SfResult<Self> {
+        let Expr::Function(function) = limits::parse_expr("F()")? else {
+            return Err(SfError::internal("a call that is none"));
+        };
+        let null = limits::parse_expr("NULL")?;
+        Ok(Self {
+            function,
+            name: Name {
+                is_table: false,
+                written: name.0.clone(),
+                depth: 0,
+                unit: 0,
+                full: None,
+                signature: None,
+            },
+            args: names.iter().map(|n| (n.clone(), null.clone())).collect(),
+            ready: true,
+            simple: true,
+        })
+    }
+
     fn of(function: &Function) -> Option<Self> {
         let name = Name::decode(&function.name)?;
         let mut args = Vec::new();

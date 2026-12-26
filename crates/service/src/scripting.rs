@@ -19,6 +19,7 @@ use crate::variables::{self, sql_literal};
 use crate::{Bind, Column, Mode, QueryError, QueryOutcome, Service, Session, StatementKind};
 use crate::{new_query_id, output_formats};
 
+mod procedure;
 mod simple;
 
 /// The type of a text without a length.
@@ -43,8 +44,8 @@ const GIVEN: [&str; 6] = [ROW_COUNT, FOUND, NOT_FOUND, CODE, MESSAGE, STATE];
 const STATEMENT_ERROR: &str = "STATEMENT_ERROR";
 const EXPRESSION_ERROR: &str = "EXPRESSION_ERROR";
 
-/// How many blocks can run inside each other, through `EXECUTE IMMEDIATE`.
-const DEEPEST: usize = 16;
+/// How many blocks and procedures can run inside each other (recorded).
+const DEEPEST: usize = 17;
 
 /// How many steps a block can make. Snowflake stops one after a time instead, which is
 /// two days if nothing else is set.
@@ -264,6 +265,17 @@ struct Run<'a> {
     inside: bool,
     /// Whether the block has opened one that is still open.
     opened: bool,
+    /// What the procedure returns that this is the body of.
+    returns: Option<Returns>,
+    /// Whether there is a `RETURN` with a value, found when the body is checked.
+    returns_something: bool,
+}
+
+/// What a procedure returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Returns {
+    Value(SfType),
+    Table,
 }
 
 /// Snowflake's error for a transaction that doesn't start and end in one block.
@@ -347,17 +359,34 @@ impl Service {
         sql: &str,
         mode: Mode,
     ) -> Result<QueryOutcome, QueryError> {
+        self.script(session, mode, |session| self.returned(session, sql, mode))
+    }
+
+    /// Runs `script`, a block or the call of a procedure, as a statement of the session.
+    fn script(
+        &self,
+        session: &mut Session,
+        mode: Mode,
+        script: impl FnOnce(&mut Session) -> SfResult<Returned> + Send,
+    ) -> Result<QueryOutcome, QueryError> {
         let query_id = new_query_id();
         session.blocks += 1;
-        let done = stack::on_stack(stack::STATEMENT, || {
-            self.returned(session, sql, mode)
-                .map_err(|mut error: SfError| {
+        let done = if session.blocks > DEEPEST {
+            Err(SfError::new(
+                "090235",
+                "42601",
+                "Stored procedure execution error: Stored procedure exceeds the maximum allowed number of recursive calls.",
+            ))
+        } else {
+            stack::on_stack(stack::STATEMENT, || {
+                script(session).map_err(|mut error: SfError| {
                     error.message = snowmock_sql::written_names(&error.message);
                     error
                 })
-        });
+            })
+            .and_then(|returned| returned)
+        };
         session.blocks -= 1;
-        let done = done.and_then(|returned| returned);
         let done = match done {
             Ok(Returned { columns, rows }) => Ok(QueryOutcome {
                 query_id,
@@ -389,15 +418,23 @@ impl Service {
     }
 
     fn returned(&self, session: &mut Session, sql: &str, mode: Mode) -> SfResult<Returned> {
-        if session.blocks > DEEPEST {
-            return Err(SfError::not_supported(format!(
-                "more than {DEEPEST} blocks that run each other"
-            )));
-        }
         let mut block = script::block(sql)?;
-        let inside = session.txn.is_open();
-        let mut run = Run {
-            service: self,
+        let mut run = Run::new(self, session);
+        run.check(&mut block, &mut Vec::new(), BTreeMap::new())?;
+        if mode == Mode::Describe {
+            return Ok(Returned::value(Value::Null, TEXT));
+        }
+        Ok(run
+            .run_all(&block)?
+            .unwrap_or_else(|| Returned::value(Value::Null, TEXT)))
+    }
+}
+
+impl<'a> Run<'a> {
+    fn new(service: &'a Service, session: &'a mut Session) -> Self {
+        Run {
+            service,
+            inside: session.txn.is_open(),
             session,
             scopes: Vec::new(),
             around: Vec::new(),
@@ -407,18 +444,18 @@ impl Service {
             loops: Vec::new(),
             outside: 0,
             made: 0,
-            inside,
             opened: false,
-        };
-        run.check(&mut block, &mut Vec::new())?;
-        let nothing = Returned::value(Value::Null, TEXT);
-        if mode == Mode::Describe {
-            return Ok(nothing);
+            returns: None,
+            returns_something: false,
         }
-        let end = run.walk(&block).map_err(SfError::from);
-        if run.opened && run.session.txn.is_open() {
-            let store = std::sync::Arc::clone(&self.catalog);
-            run.session.txn.rollback(store.as_ref())?;
+    }
+
+    /// Runs the whole block. What it returns, if anything.
+    fn run_all(&mut self, block: &'a Block) -> SfResult<Option<Returned>> {
+        let end = self.walk(block).map_err(SfError::from);
+        if self.opened && self.session.txn.is_open() {
+            let store = std::sync::Arc::clone(&self.service.catalog);
+            self.session.txn.rollback(store.as_ref())?;
             // Whatever else went wrong (recorded), but for what snowmock doesn't have.
             return match end {
                 Err(error) if error.code.starts_with("SNOWMOCK") => Err(error),
@@ -426,8 +463,8 @@ impl Service {
             };
         }
         Ok(match end? {
-            End::Next | End::Leave { .. } => nothing,
-            End::Return(returned) => returned,
+            End::Next | End::Leave { .. } => None,
+            End::Return(returned) => Some(returned),
         })
     }
 }
@@ -435,8 +472,18 @@ impl Service {
 /// What Snowflake tells before a block runs: unknown names, names that are declared
 /// twice, and variables without a type.
 impl Run<'_> {
-    fn check(&mut self, block: &mut Block, types: &mut Types) -> SfResult<()> {
-        types.push(Names::default());
+    /// `parameters` are those of the procedure that `block` is the body of: a variable of
+    /// it can't have the same name.
+    fn check(
+        &mut self,
+        block: &mut Block,
+        types: &mut Types,
+        parameters: BTreeMap<String, SfType>,
+    ) -> SfResult<()> {
+        types.push(Names {
+            variables: parameters,
+            ..Names::default()
+        });
         for declared in &mut block.declared {
             self.declare(declared, types)?;
         }
@@ -529,8 +576,21 @@ impl Run<'_> {
                         type_of(name, types)?;
                     }
                 }
-                Step::Close { name, .. } | Step::ReturnTable { name, .. } => {
+                Step::Close { name, .. } => find_rows(name, types)?,
+                Step::ReturnTable { name, .. } => {
                     find_rows(name, types)?;
+                    self.returns_something = true;
+                    if matches!(self.returns, Some(Returns::Value(_))) {
+                        return Err(returns_other(name.place, "SCALAR", "TABLE"));
+                    }
+                }
+                Step::Call { call, into, .. } => {
+                    for (_, arg) in &call.args {
+                        self.check_names(arg, types)?;
+                    }
+                    for name in into {
+                        type_of(name, types)?;
+                    }
                 }
                 Step::Loop {
                     condition,
@@ -574,6 +634,10 @@ impl Run<'_> {
                 }
                 Step::Return(value) => {
                     if let Some(value) = value {
+                        self.returns_something = true;
+                        if self.returns == Some(Returns::Table) {
+                            return Err(returns_other(value.place, "TABLE", "SCALAR"));
+                        }
                         self.check_names(value, types)?;
                     }
                 }
@@ -610,7 +674,7 @@ impl Run<'_> {
                     }
                     self.check_branch(otherwise, types)?;
                 }
-                Step::Block(block) => self.check(block, types)?,
+                Step::Block(block) => self.check(block, types, BTreeMap::new())?,
                 Step::Execute { text, using, .. } => {
                     self.check_names(text, types)?;
                     for name in using {
@@ -645,7 +709,8 @@ impl Run<'_> {
             type_of(name, types)?;
         }
         for (name, at) in &fragment.session {
-            if !self.session.variables.contains_key(name) {
+            // Reading one fails later in a procedure with its owner's rights.
+            if !self.session.owners_rights && !self.session.variables.contains_key(name) {
                 return Err(at.missing_variable(name));
             }
         }
@@ -781,6 +846,25 @@ impl Run<'_> {
 /// `SELECT (<expression>)`; the bracket is on a line of its own, behind a comment.
 fn select(expression: &Fragment) -> String {
     format!("SELECT ({}\n)", expression.text)
+}
+
+/// Snowflake's error for a `RETURN` of the other kind than the procedure declares.
+fn returns_other(place: Place, declared: &str, actual: &str) -> SfError {
+    let detail = format!(
+        " Declared return type '{declared}' is incompatible with actual return type '{actual}'"
+    );
+    at("092225", "P0000", place, &detail)
+}
+
+/// Snowflake's error for a session variable where the owner's rights hold.
+fn not_the_owners(name: &str) -> SfError {
+    SfError::new(
+        "090244",
+        "42601",
+        format!(
+            "Use of session variable '${name}' is not allowed in owners rights stored procedure"
+        ),
+    )
 }
 
 fn declared_twice(name: &str, place: Place) -> SfError {
@@ -1111,6 +1195,7 @@ impl<'a> Run<'a> {
         let out = match step {
             Step::Sql { statement, .. } => self.sql_answer(statement)?,
             Step::Execute { text, using, place } => self.execute(text, using, *place)?,
+            Step::Call { call, place, .. } => self.call(call).map_err(in_statement(*place))?,
             _ => return Err(SfError::internal("the value of a RESULTSET").into()),
         };
         Ok(Answer {
@@ -1336,6 +1421,10 @@ impl<'a> Run<'a> {
                 // A cursor for it has the new rows too.
                 *self.held(to)?.rows.borrow_mut() = Some(rows);
             }
+            Step::Call { call, into, place } => {
+                let out = self.call(call).map_err(in_statement(*place))?;
+                self.into(out, into, *place)?;
+            }
             Step::Open { name, using, place } => self.open(name, using, *place)?,
             Step::Fetch { name, into } => self.fetch(name, into)?,
             Step::Close { name, place } => self.close(name, *place)?,
@@ -1407,6 +1496,7 @@ impl<'a> Run<'a> {
     }
 
     fn returns(&mut self, value: &Fragment) -> Ran<Returned> {
+        let place = value.place;
         let (value, ty) = match value.variable() {
             Some(name) if name.name == ROW_COUNT => match self.count()? {
                 Some(rows) => (whole(rows), SfType::INTEGER),
@@ -1423,6 +1513,15 @@ impl<'a> Run<'a> {
             None => self
                 .evaluated(&select(value), value)
                 .map_err(in_expression(value.place))?,
+        };
+        let (value, ty) = match self.returns {
+            Some(Returns::Value(declared)) => {
+                let value = self
+                    .converted(value, ty, declared)
+                    .map_err(in_expression(place))?;
+                (value, declared)
+            }
+            _ => (value, ty),
         };
         let ty = match ty {
             SfType::Varchar { .. } => TEXT,
@@ -1592,6 +1691,8 @@ impl<'a> Run<'a> {
         mode: Mode,
     ) -> SfResult<QueryOutcome> {
         let (service, session) = (self.service, &mut *self.session);
+        let called = service.with_called_tables(session, sql, mode)?;
+        let sql = called.as_deref().unwrap_or(sql);
         stack::on_stack(snowmock_sql::stack_size(sql), || {
             service.statement(session, sql, binds, mode, None)
         })?
@@ -1600,6 +1701,11 @@ impl<'a> Run<'a> {
 
     /// The value of the query `sql`, which has `expression` in it.
     fn evaluated(&mut self, sql: &str, expression: &Fragment) -> SfResult<(Value, SfType)> {
+        if self.session.owners_rights
+            && let Some((name, _)) = expression.session.first()
+        {
+            return Err(not_the_owners(name));
+        }
         if let Some(simple) = &expression.simple
             && let Some(value) = simple::value(simple, &|name| {
                 let variable = self.variable(expression.names.get(name)?).ok()?;
@@ -1744,15 +1850,18 @@ impl<'a> Run<'a> {
     }
 
     fn sql(&mut self, statement: &Fragment, into: &[Reference]) -> Ran<()> {
-        let failed = in_statement(statement.place);
         let out = self.sql_answer(statement)?;
+        self.into(out, into, statement.place)
+    }
+
+    /// Puts the one row of `out` into the variables `into`.
+    fn into(&mut self, out: QueryOutcome, into: &[Reference], place: Place) -> Ran<()> {
+        let failed = in_statement(place);
         if into.is_empty() {
             return Ok(());
         }
         if out.columns.len() != into.len() {
-            return Err(
-                script::into_mismatch(statement.place, out.columns.len(), into.len()).into(),
-            );
+            return Err(script::into_mismatch(place, out.columns.len(), into.len()).into());
         }
         let count = out.rows.len();
         let mut rows = out.rows.into_iter();
@@ -1775,7 +1884,7 @@ impl<'a> Run<'a> {
             let ty = self.variable(to)?.ty;
             let value = self
                 .converted(value, column.ty, ty)
-                .map_err(in_expression(statement.place))?;
+                .map_err(in_expression(place))?;
             self.assign(to, value, None)?;
         }
         Ok(())
@@ -1788,6 +1897,9 @@ impl<'a> Run<'a> {
         let inner = text.as_deref().unwrap_or(sql);
         let word = snowmock_sql::first_word(inner);
         let is_block = script::is_block(inner);
+        if self.session.owners_rights && !is_block {
+            self::procedure::check_owners(inner, word.as_deref())?;
+        }
         let (begins, ends) = match word.as_deref() {
             Some("BEGIN" | "START") if !is_block => (true, false),
             Some("COMMIT" | "ROLLBACK") => (false, true),

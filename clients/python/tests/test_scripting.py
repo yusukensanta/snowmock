@@ -97,3 +97,24 @@ def test_a_loop_over_a_cursor_with_a_handler(cur):
         end;
     """).fetchone()
     assert row == ("1!23",)
+
+
+def test_a_procedure(cur):
+    cur.execute("""
+        create procedure total(least int, label varchar default 'sum')
+        returns varchar language sql as
+        $$
+        declare
+            n int;
+        begin
+            select sum(a) into :n from t where a >= :least;
+            return label || ' ' || n;
+        end;
+        $$
+    """)
+    cur.execute("call total(2)")
+    assert [c.name for c in cur.description] == ["TOTAL"]
+    assert cur.fetchone() == ("sum 5",)
+    assert cur.execute("call total(%s, %s)", (1, "all")).fetchone() == ("all 6",)
+    assert cur.callproc("total", (3, "last")) is not None
+    assert cur.fetchone() == ("last 3",)

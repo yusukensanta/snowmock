@@ -1772,7 +1772,7 @@
 - { id: 'sql.alter_warehouse', kind: command, name: 'ALTER WAREHOUSE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-warehouse', level: L2, crate: snowmock-catalog, internals_note: docs/internals/warehouses-roles-users.md }
 - { id: 'sql.alter_zerocopy_connector', kind: command, name: 'ALTER ZEROCOPY CONNECTOR', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-zerocopy-connector', level: L1, crate: snowmock-catalog }
 - { id: 'sql.begin', kind: command, name: 'BEGIN', docs: 'https://docs.snowflake.com/en/sql-reference/sql/begin', level: L2, crate: snowmock-service, internals_note: docs/internals/transactions.md }
-- { id: 'sql.call', kind: command, name: 'CALL', docs: 'https://docs.snowflake.com/en/sql-reference/sql/call', level: L0, crate: null }
+- { id: 'sql.call', kind: command, name: 'CALL', docs: 'https://docs.snowflake.com/en/sql-reference/sql/call', level: L2, crate: snowmock-service, internals_note: docs/internals/scripting.md }
 - { id: 'sql.call_with', kind: command, name: 'CALL (with anonymous procedure)', docs: 'https://docs.snowflake.com/en/sql-reference/sql/call-with', level: L0, crate: null }
 - { id: 'sql.comment', kind: command, name: 'COMMENT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/comment', level: L2, crate: snowmock-service, internals_note: docs/internals/catalog.md }
 - { id: 'sql.commit', kind: command, name: 'COMMIT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/commit', level: L2, crate: snowmock-service, internals_note: docs/internals/transactions.md }
@@ -1886,7 +1886,7 @@
 - { id: 'sql.create_pipe', kind: command, name: 'CREATE PIPE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-pipe', level: L1, crate: snowmock-catalog }
 - { id: 'sql.create_postgres_instance', kind: command, name: 'CREATE POSTGRES INSTANCE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-postgres-instance', level: L1, crate: snowmock-catalog }
 - { id: 'sql.create_privacy_policy', kind: command, name: 'CREATE PRIVACY POLICY', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-privacy-policy', level: L1, crate: snowmock-catalog }
-- { id: 'sql.create_procedure', kind: command, name: 'CREATE PROCEDURE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-procedure', level: L1, crate: snowmock-catalog }
+- { id: 'sql.create_procedure', kind: command, name: 'CREATE PROCEDURE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-procedure', level: L2, crate: snowmock-catalog, internals_note: docs/internals/scripting.md }
 - { id: 'sql.create_projection_policy', kind: command, name: 'CREATE PROJECTION POLICY', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-projection-policy', level: L1, crate: snowmock-catalog }
 - { id: 'sql.create_replication_group', kind: command, name: 'CREATE REPLICATION GROUP', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-replication-group', level: L1, crate: snowmock-catalog }
 - { id: 'sql.create_resource_monitor', kind: command, name: 'CREATE RESOURCE MONITOR', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-resource-monitor', level: L1, crate: snowmock-catalog }

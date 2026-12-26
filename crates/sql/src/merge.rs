@@ -40,13 +40,13 @@
 use std::fmt::Write as _;
 use std::ops::ControlFlow;
 
+use crate::walk::{Visit, VisitMut, visit_expressions, visit_expressions_mut};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     Assignment, BinaryOperator, Expr, Function, Ident, InTarget, Merge as ParsedMerge, MergeAction,
     MergeClause as ParsedClause, MergeClauseKind, MergeInsertExpr, MergeInsertKind,
     MergeUpdateExpr, MergeUpdateKind, ObjectName, ObjectNamePart, Query, SetExpr, Statement,
-    TableAlias, TableFactor, TableWithJoins, Value as AstValue, Visit, VisitMut, Visitor,
-    VisitorMut, visit_expressions, visit_expressions_mut,
+    TableAlias, TableFactor, TableWithJoins, Value as AstValue, Visitor, VisitorMut,
 };
 use sqlparser::tokenizer::{Location, Span};
 

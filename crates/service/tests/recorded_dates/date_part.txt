@@ -1,0 +1,62 @@
+DATE_PART(millisecond, '2024-03-04'::DATE) => ERR 1008 22023 SQL compilation error:\ninvalid value [MILLISECOND] for parameter 'DATE_PART date/time part'
+DATE_PART('millisecond', '2024-03-04 01:02:03.5'::TIMESTAMP_NTZ) => ERR 1008 22023 SQL compilation error:\ninvalid value [millisecond] for parameter 'DATE_PART date/time part'
+EXTRACT(isodow FROM '2024-03-04'::DATE) => ERR 1008 22023 SQL compilation error:\ninvalid value [isodow] for parameter 'EXTRACT date/time part'
+snowmock: ERR 1008 22023 SQL compilation error: invalid value [ISODOW] for parameter 'DATE_PART date/time part'
+DATE_PART('isoyear', '2024-03-04'::DATE) => ERR 1008 22023 SQL compilation error:\ninvalid value [isoyear] for parameter 'DATE_PART date/time part'
+EXTRACT(timezone FROM '2024-03-04 01:02:03'::TIMESTAMP_NTZ) => ERR 1008 22023 SQL compilation error:\ninvalid value [timezone] for parameter 'EXTRACT date/time part'
+snowmock: ERR 1008 22023 SQL compilation error: invalid value [TIMEZONE] for parameter 'DATE_PART date/time part'
+DATEPART('year', '2024-03-04'::DATE) => ERR 2139 02000 SQL compilation error:\nUnknown functions DATEPART, DATEPART.
+snowmock: ERR 2139 02000 SQL compilation error:\nUnknown function DATEPART.
+DATEPART(year, '2024-03-04'::DATE) => ERR 904 42000 SQL compilation error: error line 1 at position 26\ninvalid identifier 'YEAR'
+DATE_PART('year', '2024-03-04') => ERR 2016 22000 SQL compilation error:\nFunction EXTRACT does not support VARCHAR(10) argument type
+EXTRACT(year FROM '2024-03-04') => ERR 2016 22000 SQL compilation error:\nFunction EXTRACT does not support VARCHAR(10) argument type
+EXTRACT(hour FROM '2024-03-04'::DATE) => ERR 1008 22023 SQL compilation error:\ninvalid value [hour] for parameter 'EXTRACT date/time part'
+snowmock: ERR 1008 22023 SQL compilation error: invalid value [HOUR] for parameter 'DATE_PART date/time part'
+DATE_PART('minute', '2024-03-04'::DATE) => ERR 1008 22023 SQL compilation error:\ninvalid value [minute] for parameter 'DATE_PART date/time part'
+EXTRACT('year' FROM '2024-03-04'::DATE) => ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 32 unexpected 'FROM'.\nsyntax error line 1 at position 56 unexpected ')'.
+snowmock: 2024 NUMBER(4,0)
+EXTRACT("year" FROM '2024-03-04'::DATE) => ERR 1008 22023 SQL compilation error:\ninvalid value ["year"] for parameter 'EXTRACT date/time part'
+snowmock: 2024 NUMBER(4,0)
+DATE_PART('bogus', '2024-03-04'::DATE) => ERR 1008 22023 SQL compilation error:\ninvalid value [bogus] for parameter 'DATE_PART date/time part'
+DATE_PART('year', '01:02:03'::TIME) => ERR 1008 22023 SQL compilation error:\ninvalid value [year] for parameter 'DATE_PART date/time part'
+DATE_PART(5, '2024-03-04'::DATE) => ERR 1008 22023 SQL compilation error:\ninvalid value [null] for parameter 'DATE_PART date/time part'
+DATE_PART(1+1, '2024-03-04'::DATE) => ERR 1006 22023 SQL compilation error:\ninvalid parameter '1 + 1 is not a constant'
+snowmock: ERR SNOWMOCK-0001
+DATE_PART('ye'||'ar', '2024-03-04'::DATE) => ERR 1006 22023 SQL compilation error:\ninvalid parameter ''ye' || 'ar' is not a constant'
+snowmock: ERR SNOWMOCK-0001
+EXTRACT(year FROM 5) => ERR 2016 22000 SQL compilation error:\nFunction EXTRACT does not support NUMBER(1,0) argument type
+DATE_PART('year', TRUE) => ERR 2016 22000 SQL compilation error:\nFunction EXTRACT does not support BOOLEAN argument type
+DATE_PART('year', '2024-03-04'::DATE, 1) => ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 53 unexpected ','.\nsyntax error line 1 at position 72 unexpected ')'.
+snowmock: ERR SNOWMOCK-0001
+DATE_PART('year') => ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 33 unexpected ')'.\nsyntax error line 1 at position 49 unexpected ')'.
+snowmock: ERR SNOWMOCK-0001
+DATE_PART('year', PARSE_JSON('"2024-01-01"')) => ERR 2016 22000 SQL compilation error:\nFunction EXTRACT does not support VARIANT argument type
+DATE_TRUNC(TO_DATE('2024-05-17'), week) => ERR 904 42000 SQL compilation error: error line 1 at position 51\ninvalid identifier 'WEEK'
+DATE_TRUNC('2024-05-17'::DATE, month) => ERR 904 42000 SQL compilation error: error line 1 at position 48\ninvalid identifier 'MONTH'
+DATE_TRUNC('2024-05-17'::DATE, 'month') => ERR 2150 42601 SQL compilation error: Date/time component [TO_DATE('2024-05-17') ]for function DATE_TRUNC needs to be an identifier or a string literal.
+snowmock: ERR 2150 42601 SQL compilation error: Date/time component [CAST(Utf8("2024-05-17") AS Date32) ]for function DATE_TRUNC needs to be an identifier or a string literal.
+DATE_PART('year', NULL::DATE) => - NUMBER(4,0)[SB1]
+DATE_PART(NULL, '2024-03-04'::DATE) => - NULL[LOB]
+DATE_PART('year', '1899-12-31'::DATE) => 1899 NUMBER(4,0)[SB2]
+DATE_PART('epoch_second', '1969-12-31'::DATE) => -86400 NUMBER(18,0)[SB8]
+DATE_PART('tzh', '2024-03-04'::DATE) => ERR 1008 22023 SQL compilation error:\ninvalid value [tzh] for parameter 'DATE_PART date/time part'
+DATE_PART(hour, '2023-12-31 23:30:00 -05:30'::TIMESTAMP_TZ) => 23 NUMBER(2,0)[SB1]
+DATE_PART(epoch_second, '2023-12-31 23:30:00 -05:30'::TIMESTAMP_TZ) => 1704085200 NUMBER(18,0)[SB4]
+DATE_PART(tzm, '2023-12-31 23:30:00 -05:30'::TIMESTAMP_TZ) => -30 NUMBER(9,0)[SB4]
+WEEK('2023-12-31 23:30:00 -05:30'::TIMESTAMP_TZ) => 52 NUMBER(2,0)[SB1]
+DAYOFWEEKISO('1969-12-31 23:59:59.5 +09:00'::TIMESTAMP_TZ) => 3 NUMBER(2,0)[SB1]
+DATE_PART(nanosecond, '1969-12-31 23:59:59.5 +09:00'::TIMESTAMP_TZ) => 500000000 NUMBER(9,0)[SB4]
+DATE_TRUNC('week', '1969-12-31 23:59:59.5 +09:00'::TIMESTAMP_TZ) => 1969-12-29 00:00:00.000 +0900 TIMESTAMP_TZ(9)[SB16]
+TRUNC('2023-12-31 23:30:00 -05:30'::TIMESTAMP_TZ, 'month') => 2023-12-01 00:00:00.000 -0530 TIMESTAMP_TZ(9)[SB16]
+YEAR(NULL::TIMESTAMP_TZ) => - NUMBER(4,0)[SB1]
+MILLISECOND('2024-03-04 01:02:03.5'::TIMESTAMP_NTZ) => ERR 2139 02000 SQL compilation error:\nUnknown functions MILLISECOND, MILLISECOND.
+snowmock: ERR 2139 02000 SQL compilation error:\nUnknown function MILLISECOND.
+DATE_PART(isodow, '2024-03-04'::DATE) => ERR 1008 22023 SQL compilation error:\ninvalid value [ISODOW] for parameter 'DATE_PART date/time part'
+EXTRACT(5 FROM '2024-03-04'::DATE) => ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 27 unexpected 'FROM'.\nsyntax error line 1 at position 51 unexpected ')'.
+snowmock: ERR 1003 42000 SQL compilation error:\nsyntax error: sql parser error: Expected: date/time field, found: 5 at Line: 1, Column: 16
+EXTRACT(century FROM '2024-03-04'::DATE) => ERR 1008 22023 SQL compilation error:\ninvalid value [century] for parameter 'EXTRACT date/time part'
+snowmock: ERR 1008 22023 SQL compilation error: invalid value [CENTURY] for parameter 'DATE_PART date/time part'
+DATE_PART('us', '2024-03-04 01:02:03.5'::TIMESTAMP_NTZ) => ERR 1008 22023 SQL compilation error:\ninvalid value [us] for parameter 'DATE_PART date/time part'
+DATE_TRUNC('quarter', '2023-12-31 23:30:00 -05:30'::TIMESTAMP_TZ) => 2023-10-01 00:00:00.000 -0530 TIMESTAMP_TZ(9)[SB16]
+DATE_TRUNC('hour', '2023-12-31 23:30:00.123 +05:45'::TIMESTAMP_TZ) => 2023-12-31 23:00:00.000 +0545 TIMESTAMP_TZ(9)[SB16]
+DATE_PART('year', '5'::VARCHAR) => ERR 2016 22000 SQL compilation error:\nFunction EXTRACT does not support VARCHAR(134217728) argument type
