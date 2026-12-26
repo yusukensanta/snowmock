@@ -1011,7 +1011,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`CONTAINS`](https://docs.snowflake.com/en/sql-reference/functions/contains) | Works |
 | [`CONTAINS_SPACES_COUNT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_contains_spaces_count) | Not supported |
 | [`CONTAINS_SPACES_PERCENT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_contains_spaces_percent) | Not supported |
-| [`CONVERT_TIMEZONE`](https://docs.snowflake.com/en/sql-reference/functions/convert_timezone) | Not supported |
+| [`CONVERT_TIMEZONE`](https://docs.snowflake.com/en/sql-reference/functions/convert_timezone) | Emulated |
 | [`COPY_HISTORY`](https://docs.snowflake.com/en/sql-reference/functions/copy_history) | Not supported |
 | [`CORR`](https://docs.snowflake.com/en/sql-reference/functions/corr) | Works |
 | [`CORTEX_SEARCH_BATCH`](https://docs.snowflake.com/en/sql-reference/functions/cortex_search_batch) | Not supported |
