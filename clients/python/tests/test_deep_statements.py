@@ -72,6 +72,10 @@ def test_ten_thousand_conditions(sessions):
     assert cur.fetchall() == [(1,), (9999,)]
     cur.execute("select a from deep where " + " and ".join(f"a <> {i}" for i in range(10_000)))
     assert cur.fetchall() == [(20000,)]
+    # The side that can fail reads only the rows that the others leave open.
+    guards = " and ".join(f"a <> {i}" for i in range(10_000))
+    cur.execute(f"select iff({guards} and ln(a - 9999) > 0, 1, 0) from deep order by a nulls first")
+    assert cur.fetchall() == [(0,), (0,), (0,), (1,)]
 
 
 @pytest.mark.parametrize("statement", ["select {}", "select count(*) from deep having {}", "set v = {}"])

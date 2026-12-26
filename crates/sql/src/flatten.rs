@@ -10,8 +10,8 @@ use std::ops::ControlFlow;
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, JoinConstraint,
-    JoinOperator, ObjectName, Query, Select, SelectItem, SetExpr, Statement, TableFactor,
-    TableWithJoins, Value, Visit, VisitMut, Visitor, VisitorMut,
+    JoinOperator, ObjectName, Query, Select, SelectItem, SetExpr, TableFactor, TableWithJoins,
+    Value, Visit, VisitMut, Visitor, VisitorMut,
 };
 use sqlparser::tokenizer::Location;
 
@@ -52,7 +52,7 @@ fn call_of(factor: &TableFactor) -> Option<(&[FunctionArg], Location)> {
 /// - `001072` for `LATERAL FLATTEN(…)` before a `CROSS`, `LEFT`, `RIGHT` or
 ///   `FULL JOIN`, also after an inner join. `TABLE(FLATTEN(…))` may be there.
 /// - `000938` without arguments, `000937` for one that it doesn't have.
-pub(crate) fn check(statement: &Statement) -> SfResult<()> {
+pub(crate) fn check(statement: &impl Visit) -> SfResult<()> {
     match Visit::visit(statement, &mut Check) {
         ControlFlow::Break(e) => Err(e),
         ControlFlow::Continue(()) => Ok(()),

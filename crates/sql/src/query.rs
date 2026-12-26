@@ -16,6 +16,7 @@
 use crate::ctes::Ctes;
 use crate::default_value::EngineExpr;
 use crate::flatten;
+use crate::functions;
 use crate::limits::{self, Budget};
 use crate::placeholder::{Placeholder, Positions};
 use crate::print::sql_text;
@@ -31,9 +32,9 @@ use sqlparser::ast::{
     CaseWhen, CastKind, DataType, ExactNumberInfo, ExcludeSelectItem, Expr, Function, FunctionArg,
     FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, JoinConstraint, JoinOperator,
     ObjectName, ObjectNamePart, Query, RenameSelectItem, Select, SelectItem,
-    SelectItemQualifiedWildcardKind, SetExpr, TableAlias, TableAliasColumnDef, TableFactor,
-    TableWithJoins, TimezoneInfo, Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions,
-    visit_relations,
+    SelectItemQualifiedWildcardKind, SetExpr, SetQuantifier, TableAlias, TableAliasColumnDef,
+    TableFactor, TableWithJoins, TimezoneInfo, Visit, VisitMut, Visitor, VisitorMut,
+    WildcardAdditionalOptions, visit_relations,
 };
 
 use crate::names::ObjName;
@@ -154,6 +155,7 @@ impl VisitorMut for Normalize<'_> {
             canon_using(from);
             flatten::joins(from);
         }
+        functions::refuse_row(select);
         ControlFlow::Continue(())
     }
 
@@ -191,6 +193,10 @@ impl VisitorMut for Normalize<'_> {
         if self.staged {
             crate::staged::field(expr);
         }
+        // The engine's `unnest`, which Snowflake doesn't have, reads what `FLATTEN` became.
+        if flatten::is_column(expr) {
+            return ControlFlow::Continue(());
+        }
         match expr {
             Expr::Identifier(id) => canon_ident(id),
             Expr::CompoundIdentifier(ids) => ids.iter_mut().for_each(canon_ident),
@@ -202,6 +208,12 @@ impl VisitorMut for Normalize<'_> {
                         id.value = id.value.to_ascii_lowercase();
                     }
                 }
+                // The visitor doesn't reach the name in `f(t.*)`.
+                if let Some(crate::star::Star::Of(table)) = crate::star::of_object(f) {
+                    canon_name(table);
+                }
+                functions::refuse_unknown(f);
+                functions::default_frame(f);
             }
             Expr::Like {
                 escape_char: None,
@@ -212,7 +224,7 @@ impl VisitorMut for Normalize<'_> {
                 escape_char: None,
                 pattern,
                 ..
-            } => plain_backslashes(pattern),
+            } => functions::plain_backslashes(pattern),
             Expr::Cast {
                 kind,
                 expr: inner,
@@ -244,48 +256,8 @@ impl VisitorMut for Normalize<'_> {
         array_agg_order(expr);
         decode_case(expr);
         case_marker(expr);
+        functions::regexp_operator(expr);
         ControlFlow::Continue(())
-    }
-}
-
-/// Escapes the backslashes that constants bring into the `pattern` of a `LIKE` without
-/// `ESCAPE`: they are plain text on Snowflake (recorded, #384) and escapes in the engine.
-fn plain_backslashes(pattern: &mut Expr) {
-    use sqlparser::ast::{DollarQuotedString, Value};
-    match pattern {
-        Expr::Nested(inner) => plain_backslashes(inner),
-        Expr::Tuple(patterns) => patterns.iter_mut().for_each(plain_backslashes),
-        Expr::Value(value) => {
-            if let Value::SingleQuotedString(text)
-            | Value::DollarQuotedString(DollarQuotedString { value: text, .. }) =
-                &mut value.value
-            {
-                *text = text.replace('\\', r"\\");
-            }
-        }
-        _ => {
-            let found = sqlparser::ast::visit_expressions(pattern, |expr| match expr {
-                Expr::Value(value) if text_of(&value.value).contains('\\') => {
-                    ControlFlow::Break(())
-                }
-                _ => ControlFlow::Continue(()),
-            });
-            if found.is_break() {
-                let text = |text: &str| Expr::value(Value::SingleQuotedString(text.into()));
-                let source = std::mem::replace(pattern, Expr::value(Value::Null));
-                *pattern = call("replace", vec![source, text(r"\"), text(r"\\")]);
-            }
-        }
-    }
-}
-
-/// The text of a string constant, or nothing.
-fn text_of(value: &sqlparser::ast::Value) -> &str {
-    use sqlparser::ast::Value;
-    match value {
-        Value::SingleQuotedString(text) => text,
-        Value::DollarQuotedString(dollar) => &dollar.value,
-        _ => "",
     }
 }
 
@@ -974,7 +946,8 @@ fn ceil_floor(expr: &mut Expr) {
 
 /// `CEIL(x, k)` and `FLOOR(x, k)` with a scale that is not a plain number
 /// (`-1`, `y::int`, a column) are read as calls of a function named `ceil` or
-/// `floor`: rename them like the form with a plain number.
+/// `floor`, and so is a quoted name (`"CEIL"(x)`): rename them like the form with a
+/// plain number.
 fn scaled_ceil_floor(f: &mut Function) {
     let [ObjectNamePart::Identifier(name)] = f.name.0.as_slice() else {
         return;
@@ -992,7 +965,7 @@ fn scaled_ceil_floor(f: &mut Function) {
         && f.within_group.is_empty()
         && list.clauses.is_empty()
         && list.duplicate_treatment.is_none()
-        && list.args.len() == 2
+        && (1..=2).contains(&list.args.len())
         && list
             .args
             .iter()
@@ -1301,7 +1274,7 @@ fn result_name(item: &SelectItem) -> Option<String> {
 }
 
 /// The engine names of the columns a query gives, when its SELECT list
-/// names them all (no wildcard); a set operation has those of its left side.
+/// names them all (no wildcard).
 pub(crate) fn known_columns(body: &SetExpr) -> Option<Vec<String>> {
     match body {
         SetExpr::Select(select) => select
@@ -1313,10 +1286,36 @@ pub(crate) fn known_columns(body: &SetExpr) -> Option<Vec<String>> {
                 _ => None,
             })
             .collect(),
-        SetExpr::SetOperation { left, .. } => known_columns(left),
+        SetExpr::SetOperation {
+            left,
+            right,
+            set_quantifier,
+            ..
+        } => names_of_both(*set_quantifier, known_columns(left)?, || {
+            known_columns(right)
+        }),
         SetExpr::Query(q) => known_columns(&q.body),
         _ => None,
     }
+}
+
+/// The names of a set operation: those of its left side, and after them the ones
+/// that only the right side has if it is one `BY NAME` (recorded 2026-12-26).
+pub(crate) fn names_of_both(
+    quantifier: SetQuantifier,
+    mut left: Vec<String>,
+    right: impl FnOnce() -> Option<Vec<String>>,
+) -> Option<Vec<String>> {
+    if let SetQuantifier::ByName | SetQuantifier::AllByName | SetQuantifier::DistinctByName =
+        quantifier
+    {
+        for name in right()? {
+            if !left.contains(&name) {
+                left.push(name);
+            }
+        }
+    }
+    Some(left)
 }
 
 /// Whether `query` reads the table `name` (canonical) unqualified: a CTE
@@ -1704,29 +1703,29 @@ impl QualifyWildcards<'_> {
                     select.projection.extend(self.expand_rename(item, &scope));
                 }
                 self.distinct_names(select, &scope);
+                // `t.*` as the engine knows the table: with its full name.
+                let in_full = |name: &mut ObjectName| {
+                    let written = parts(name);
+                    if matches!(written.as_slice(), [one] if scope.names.contains(one)) {
+                        return;
+                    }
+                    let mut tables = scope.tables.iter();
+                    if let Some(full) =
+                        tables.find(|t| t.len() > written.len() && t.ends_with(&written))
+                    {
+                        let idents = full.iter().map(|part| Ident::with_quote('"', part));
+                        *name = ObjectName::from(idents.collect::<Vec<_>>());
+                    }
+                };
                 for item in &mut select.projection {
-                    let SelectItem::QualifiedWildcard(
+                    if let SelectItem::QualifiedWildcard(
                         SelectItemQualifiedWildcardKind::ObjectName(name),
                         _,
                     ) = item
-                    else {
-                        continue;
-                    };
-                    let written = parts(name);
-                    if matches!(written.as_slice(), [one] if scope.names.contains(one)) {
-                        continue;
-                    }
-                    if let Some(full) = scope
-                        .tables
-                        .iter()
-                        .find(|full| full.len() > written.len() && full.ends_with(&written))
                     {
-                        *name = ObjectName::from(
-                            full.iter()
-                                .map(|part| Ident::with_quote('"', part))
-                                .collect::<Vec<_>>(),
-                        );
+                        in_full(name);
                     }
+                    crate::star::each_table(item, &in_full);
                 }
             }
             SetExpr::SetOperation { left, right, .. } => {
@@ -1993,7 +1992,7 @@ impl Visitor for WrittenOut {
 pub struct SqlQuery {
     pub(crate) query: Box<Query>,
     /// Names defined by `WITH` anywhere in the query: not tables.
-    ctes: BTreeSet<String>,
+    pub(crate) ctes: BTreeSet<String>,
     /// Tables' names in the statement and what the query calls them instead.
     short: Vec<(ObjName, String)>,
 }
@@ -2496,7 +2495,7 @@ mod tests {
             assert!(sql.contains(want), "{want} in {sql}");
         }
         // A scale is passed on; a date part is left for the engine to refuse;
-        // a quoted name is another function.
+        // a quoted name in upper case is the same function.
         assert!(sql.contains("snowmock_ceil(\"A\", 1)"), "{sql}");
         // Any other scale, with the name as written.
         assert!(
@@ -2510,7 +2509,10 @@ mod tests {
             "{sql}"
         );
         assert!(sql.contains("TO DAY"), "{sql}");
-        assert!(sql.contains("\"CEIL\"(\"A\")"), "{sql}");
+        assert!(
+            sql.contains(r#"snowmock_ceil("A") AS """CEIL""(A)""#),
+            "{sql}"
+        );
         assert!(sql.ends_with("LIMIT 1 OFFSET 2"), "{sql}");
     }
 
