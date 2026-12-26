@@ -12,12 +12,13 @@ use std::convert::Infallible;
 use std::fmt::Display;
 use std::ops::ControlFlow;
 
+use crate::walk::VisitMut;
 use sqlparser::ast::{
     ArrayElemTypeDef, ColumnDef, ColumnOption, DataType, EnumMember, Expr, ForClause, ForXml,
     FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, Ident, JsonPath,
     JsonPathElem, JsonTableColumn, OneOrManyWithParens, Query, Select, SelectItem, TableAlias,
-    TableFactor, TypeModifier, Value, ValueWithSpan, VisitMut, VisitorMut,
-    WildcardAdditionalOptions, XmlTableColumnOption,
+    TableFactor, TypeModifier, Value, ValueWithSpan, VisitorMut, WildcardAdditionalOptions,
+    XmlTableColumnOption,
 };
 
 /// `node` as SQL text.

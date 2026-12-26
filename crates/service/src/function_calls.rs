@@ -500,6 +500,143 @@ fn pick(
     }
 }
 
+/// A procedure that a `CALL` means.
+pub(crate) struct Procedure {
+    pub name: String,
+    /// The database and schema that it is in.
+    pub home: [String; 2],
+    pub parameters: Vec<ProcedureParameter>,
+    pub returns: SfType,
+    /// The columns of one that returns a table, each with its type.
+    pub table: Option<Vec<(String, SfType)>>,
+    pub body: String,
+    /// Whether it runs with the rights of its owner, and in its own schema.
+    pub is_owners: bool,
+    /// Whether it isn't called with a NULL.
+    pub is_strict: bool,
+}
+
+/// A parameter of a [`Procedure`], with what a call gives it.
+pub(crate) struct ProcedureParameter {
+    pub name: String,
+    pub ty: SfType,
+    /// Which argument of the call.
+    pub argument: Option<usize>,
+    /// The expression for its value if there is none.
+    pub default: Option<String>,
+}
+
+/// The procedures with this full name.
+pub(crate) fn procedures(store: &dyn MetadataStore, full: &Full) -> SfResult<Vec<CatalogObject>> {
+    let [database, schema, name] = full;
+    let mut all = store.objects("PROCEDURE", Some(database), Some(schema))?;
+    all.retain(|o| o.key.name == *name);
+    Ok(all)
+}
+
+/// The procedure `written`, in full `full`, that takes arguments of these names and
+/// types. A type is `None` for a NULL without one.
+///
+/// # Errors
+/// `002139` when there is none; those of [`fitting`] and [`pick`]; `000943` for
+/// arguments with and without names; `SNOWMOCK-0001` for one that isn't in SQL.
+pub(crate) fn procedure(
+    store: &dyn MetadataStore,
+    (written, full): (&ObjName, &Full),
+    names: &[Option<String>],
+    types: &[Option<SfType>],
+) -> SfResult<Procedure> {
+    let objects = procedures(store, full)?;
+    if objects.is_empty() {
+        return Err(SfError::new(
+            "002139",
+            "02000",
+            format!("SQL compilation error:\nUnknown function {written}."),
+        ));
+    }
+    let overloads: Vec<Overload> = objects.iter().map(|o| Overload::of(o, false)).collect();
+    let call = FunctionCall::of_procedure(written, names)?;
+    if names.iter().any(Option::is_some) && names.iter().any(Option::is_none) {
+        let name = written.last();
+        let detail =
+            format!("illegal mixing of named and positional arguments for function {name}");
+        return Err(at_call(&call, "000943", "42601", &detail));
+    }
+    let fits = fitting(&call, &overloads)?;
+    let picked = pick(&call, types, &fits, &overloads)?;
+    let (object, overload) = (&objects[picked.at], &overloads[picked.at]);
+    let slots = fits.into_iter().find(|(at, _)| *at == picked.at);
+    let (_, slots) = slots.ok_or_else(|| SfError::internal("a call without its overload"))?;
+    if overload.language != "SQL" {
+        return Err(SfError::not_supported(format!(
+            "a call of the procedure '{}', which isn't written in SQL ({})",
+            overload.key.name, overload.language
+        )));
+    }
+    let parameters = overload.parameters.iter().zip(slots);
+    let table = overload.table.as_ref().map(|columns| {
+        let columns = columns.iter();
+        columns
+            .map(|(name, ty)| Ok((name.clone(), snowmock_sql::type_of(ty)?)))
+            .collect::<SfResult<_>>()
+    });
+    let unsupported = |what: &str| {
+        Err(SfError::not_supported(format!(
+            "a call of the procedure '{}', {what}",
+            overload.key.name
+        )))
+    };
+    if object
+        .properties
+        .get(routine::EXECUTE_AS)
+        .is_some_and(|v| v == "RESTRICTED CALLER")
+    {
+        return unsupported("which runs with restricted rights of its caller");
+    }
+    let returns = match snowmock_sql::type_of(&overload.returns) {
+        _ if overload.table.is_some() => SfType::TEXT,
+        Ok(ty) => ty,
+        Err(_) => return unsupported(&format!("which returns the type {}", overload.returns)),
+    };
+    let is = |key: &str, value: &str| object.properties.get(key).is_some_and(|v| v == value);
+    Ok(Procedure {
+        name: overload.key.name.clone(),
+        home: [full[0].clone(), full[1].clone()],
+        parameters: parameters
+            .map(|(parameter, argument)| {
+                Ok(ProcedureParameter {
+                    name: parameter.name.clone(),
+                    ty: parameter.ty.clone()?,
+                    argument,
+                    default: parameter.default.clone(),
+                })
+            })
+            .collect::<SfResult<_>>()?,
+        returns,
+        table: table.transpose()?,
+        body: overload.body.clone().unwrap_or_default(),
+        is_owners: !is(routine::EXECUTE_AS, "CALLER"),
+        is_strict: is(routine::NULL_CALL, "FALSE"),
+    })
+}
+
+/// `001044` for a procedure that a `FROM` calls and that returns a value.
+pub(crate) fn no_table(name: &str, types: &[Option<SfType>]) -> SfError {
+    let types = types
+        .iter()
+        .map(|ty| ty.map_or_else(|| "NULL".to_string(), |ty| ty.to_string()));
+    let detail = format!(
+        "SQL compilation error:\nInvalid argument types for function '{name}': ({})",
+        types.collect::<Vec<_>>().join(", ")
+    );
+    SfError::new("001044", "42P13", detail)
+}
+
+/// Whether two types are of one family, as a procedure's returned columns have to be.
+pub(crate) fn are_alike(a: SfType, b: SfType) -> bool {
+    family(a) == family(b)
+}
+
 /// Reads `text`, the body of `overload` or a default of one of its parameters. Its
 /// names are those of the function's own schema, and views are put in.
 fn read_body(

@@ -21,17 +21,20 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 
+use crate::walk::VisitMut;
 use snowmock_core::{SfError, SfResult, stack};
 use sqlparser::ast::{
     BinaryOperator, Expr, Ident, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, Query,
-    Select, SelectItem, SetExpr, Statement, TableFactor, Value, VisitMut, VisitorMut,
+    Select, SelectItem, SetExpr, Statement, TableFactor, Value, VisitorMut,
 };
 use sqlparser::dialect::SnowflakeDialect;
+
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 
 use crate::like_any;
+use crate::qualify;
 use crate::{alter_actions, key_options};
 
 /// The most tokens between two commas. All of them can form one chain, in which a level
@@ -150,6 +153,7 @@ pub(crate) fn parse_with_keys(sql: &str) -> SfResult<(Vec<Statement>, key_option
     let optional = alter_actions::take(sql, &mut tokens)?;
     let mut keys = key_options::take(&mut tokens)?;
     keys.optional = optional;
+    qualify::without_from(&mut tokens);
     let mut statements = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
         .parse_statements()

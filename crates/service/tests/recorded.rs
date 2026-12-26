@@ -287,11 +287,13 @@ recorded! {
     binary_variant
     comments
     computed_once
+    connect_by
     count_distinct_columns
     count_distinct_star
     create_table_as_and_like
     ctes
     ctas_typed
+    default_text
     defaults_and_conditions
     delete
     describe_views
@@ -347,6 +349,7 @@ recorded! {
     update_casts
     update_from
     view_aliases
+    view_sequences
     views
     windows_subqueries_and_joins
 }

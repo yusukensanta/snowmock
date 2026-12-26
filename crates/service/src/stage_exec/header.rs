@@ -132,6 +132,7 @@ impl Header {
             row_line: record.line,
             next: after(record),
             column: column_text(into.column(column.saturating_sub(1))),
+            order: 0,
             end: None,
         })
     }
@@ -143,7 +144,7 @@ impl Header {
             .map(|(column, source)| {
                 let value = source.and_then(|at| record.fields.get(at));
                 column.push(value.cloned().flatten());
-                let start = source.and_then(|at| record.starts.get(at));
+                let start = source.and_then(|at| record.values.get(at));
                 start.copied().unwrap_or((record.line, 1))
             })
             .collect()

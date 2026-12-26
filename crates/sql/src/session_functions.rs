@@ -4,9 +4,9 @@
 
 use std::ops::ControlFlow;
 
+use crate::walk::VisitMut;
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget, ObjectNamePart,
-    VisitMut,
 };
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;
@@ -102,7 +102,7 @@ impl SqlQuery {
     #[must_use]
     pub fn session_calls(&self) -> Option<SessionCalls> {
         let mut found = SessionCalls::default();
-        let _: ControlFlow<()> = sqlparser::ast::visit_expressions(&*self.query, |e| {
+        let _: ControlFlow<()> = crate::walk::visit_expressions(&*self.query, |e| {
             found.add(e);
             ControlFlow::Continue(())
         });
@@ -129,7 +129,7 @@ impl SqlQuery {
 /// A column's DEFAULT as an expression, `CURRENT_USER` made a call.
 fn default_expr(text: &str) -> snowmock_core::SfResult<Expr> {
     let mut expr = crate::limits::parse_expr(text)?;
-    let _ = sqlparser::ast::visit_expressions_mut(&mut expr, |e| {
+    let _ = crate::walk::visit_expressions_mut(&mut expr, |e| {
         call_current_user(e);
         ControlFlow::<()>::Continue(())
     });
@@ -142,7 +142,7 @@ fn default_expr(text: &str) -> snowmock_core::SfResult<Expr> {
 pub fn default_session_calls(text: &str) -> Option<SessionCalls> {
     let expr = default_expr(text).ok()?;
     let mut found = SessionCalls::default();
-    let _: ControlFlow<()> = sqlparser::ast::visit_expressions(&expr, |e| {
+    let _: ControlFlow<()> = crate::walk::visit_expressions(&expr, |e| {
         found.add(e);
         ControlFlow::Continue(())
     });
@@ -169,7 +169,7 @@ fn replace<T: VisitMut>(
     roles: Option<&[String]>,
 ) -> snowmock_core::SfResult<()> {
     let mut failure = None;
-    let _ = sqlparser::ast::visit_expressions_mut(node, |e| {
+    let _ = crate::walk::visit_expressions_mut(node, |e| {
         let answer = match call(e) {
             // One without an answer here is answered later.
             Some(Call::Value(f)) => match values.iter().find(|(asked, _)| *asked == f) {

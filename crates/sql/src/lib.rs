@@ -28,6 +28,7 @@ mod clone;
 mod cluster;
 mod comment;
 mod computed_once;
+mod connect_by;
 mod cte_names;
 mod ctes;
 mod ddl;
@@ -59,6 +60,7 @@ mod one_key;
 mod pivot;
 mod placeholder;
 mod print;
+mod qualify;
 mod query;
 mod recursion_types;
 mod results;
@@ -82,6 +84,7 @@ mod unpivot;
 mod using;
 mod variable;
 mod views;
+mod walk;
 
 use snowmock_catalog::show::ShowFilter;
 use std::collections::BTreeMap;
@@ -96,6 +99,7 @@ pub use calls::{
     default_calls, function_body, is_query_in_brackets, is_script, with_default_calls,
 };
 pub use cluster::{ClusterKey, KeyColumn, TableOptions};
+pub use connect_by::PATH_FUNCTION;
 pub use ddl::duplicate_column;
 pub use ddl_text::{ddl_default, quoted_comment, view_head_comment, view_tail};
 pub use default_value::EngineExpr;
@@ -888,6 +892,15 @@ pub enum ExplainFormat {
     Text,
 }
 
+/// The statements that are read from their tokens, not by the parser.
+fn without_parser(sql: &str) -> Option<SfResult<Compiled>> {
+    explain::compile(sql)
+        .or_else(|| transaction::compile(sql).map(Ok))
+        .or_else(|| stage::compile(sql))
+        .or_else(|| generic::compile(sql))
+        .or_else(|| clone::compile(sql))
+}
+
 /// Compiles one SQL statement.
 ///
 /// # Errors
@@ -900,6 +913,7 @@ pub enum ExplainFormat {
 pub fn compile(sql: &str) -> SfResult<Compiled> {
     // Before anything reads the text: none of it runs when this refuses it.
     lexical::check(sql)?;
+    let typed = sql;
     // `database..name` for every reader that follows.
     let written = double_dot::written_out(sql);
     let sql = written.as_deref().unwrap_or(sql);
@@ -913,20 +927,8 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
         }
         return Ok(compiled);
     }
-    if let Some(explain) = explain::compile(sql) {
-        return explain;
-    }
-    if let Some(begin) = transaction::compile(sql) {
-        return Ok(begin);
-    }
-    if let Some(staged) = stage::compile(sql) {
-        return staged;
-    }
-    if let Some(generic) = generic::compile(sql) {
-        return generic;
-    }
-    if let Some(cloned) = clone::compile(sql) {
-        return cloned;
+    if let Some(compiled) = without_parser(sql) {
+        return compiled;
     }
     let written = sql;
     // Staged locations in a query are no SQL tokens: names stand for them.
@@ -967,12 +969,15 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
             ),
         ));
     }
-    let stmt = statements.remove(0);
+    let mut stmt = statements.remove(0);
     // The parser reads most of these, so the tokens are looked at once it has.
     dml_errors::Tokens::check_null_treatment(written)?;
+    // Before the clauses that nothing reads are refused.
+    connect_by::rewrite(&mut stmt, written)?;
     ignored::check(&stmt)?;
     types::check_casts(&stmt)?;
     star::check(&stmt)?;
+    qualify::check(&stmt, typed)?;
     check_functions(&stmt)?;
     cte_names::check(&stmt)?;
     match stmt {
@@ -1062,7 +1067,7 @@ fn insert_statement(insert: sqlparser::ast::Insert, sql: &str) -> SfResult<Compi
 
 /// Fails a statement, or a query that is in one as text, with a call that
 /// Snowflake doesn't compile.
-pub(crate) fn check_functions(tree: &impl sqlparser::ast::Visit) -> SfResult<()> {
+pub(crate) fn check_functions(tree: &impl crate::walk::Visit) -> SfResult<()> {
     flatten::check(tree)?;
     getnextval::check(tree)?;
     aggregates::check(tree)?;
@@ -1732,12 +1737,13 @@ mod tests {
         assert_eq!(
             facts(
                 "create procedure p() returns double precision language sql strict \
-                 execute as caller as begin return 1 end"
+                 execute as caller as begin return 1; end"
             )
             .0,
             [
                 "arguments=()",
-                "body=begin return 1 end",
+                "body=begin return 1; end",
+                "execute_as=CALLER",
                 "language=SQL",
                 "null_call=FALSE",
                 "returns=FLOAT",

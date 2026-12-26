@@ -6,9 +6,9 @@
 
 use std::ops::ControlFlow;
 
+use crate::walk::{VisitMut, visit_relations};
 use sqlparser::ast::{
-    Cte, Expr, ObjectNamePart, Query, SelectItem, SetExpr, Statement, VisitMut, VisitorMut,
-    visit_relations,
+    Cte, Expr, ObjectNamePart, Query, SelectItem, SetExpr, Statement, VisitorMut,
 };
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;

@@ -23,14 +23,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::rc::Rc;
 
+use crate::walk::{Visit, VisitMut, visit_expressions};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     BinaryOperator, ExcludeSelectItem, Expr, Function, FunctionArg, FunctionArgExpr,
     FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, JoinConstraint, JoinOperator,
     ObjectName, OrderBy, Query, RenameSelectItem, Select, SelectItem,
     SelectItemQualifiedWildcardKind, SetExpr, SetOperator, Statement, TableAlias,
-    TableAliasColumnDef, TableFactor, TableWithJoins, Value, Visit, VisitMut, Visitor, VisitorMut,
-    WildcardAdditionalOptions, visit_expressions,
+    TableAliasColumnDef, TableFactor, TableWithJoins, Value, Visitor, VisitorMut,
+    WildcardAdditionalOptions,
 };
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;

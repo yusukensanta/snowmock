@@ -20,6 +20,8 @@ pub const COLUMNS: &str = "snowmock.columns_returned";
 pub const LANGUAGE: &str = "snowmock.language";
 /// The body, without its quotes.
 pub const BODY: &str = "snowmock.body";
+/// `OWNER`, `CALLER` or `RESTRICTED CALLER`, as `EXECUTE AS` says; without it `OWNER`.
+pub const EXECUTE_AS: &str = "snowmock.execute_as";
 /// `VOLATILE` or `IMMUTABLE`; without it `VOLATILE`.
 pub const VOLATILITY: &str = "snowmock.volatility";
 /// `FALSE` for `STRICT`: the function isn't called with a NULL.

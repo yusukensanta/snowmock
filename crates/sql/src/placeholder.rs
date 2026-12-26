@@ -8,8 +8,9 @@
 
 use std::ops::ControlFlow;
 
+use crate::walk::visit_expressions;
 use snowmock_core::SfError;
-use sqlparser::ast::{Expr, Statement, Value as AstValue, visit_expressions};
+use sqlparser::ast::{Expr, Statement, Value as AstValue};
 use sqlparser::tokenizer::Location;
 
 /// A bind placeholder as written, and where it is in the statement text.
