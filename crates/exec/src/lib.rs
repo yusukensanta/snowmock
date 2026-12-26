@@ -1246,8 +1246,8 @@ fn result(
 
 /// Each result column's name, Snowflake type and nullability. A column passed
 /// through from a table keeps its declared type (say `VARCHAR(20)`, which Arrow
-/// can't tell apart from other lengths); a computed one gets the type of its
-/// Arrow type. Names are Snowflake's, which may repeat
+/// can't tell apart from other lengths: its field's metadata has it,
+/// [`widths::declared`]); a computed one gets the type of its Arrow type. Names are Snowflake's, which may repeat
 /// ([`snowmock_sql::column_name`]).
 ///
 /// Nullability is the engine's: table fields carry the declared `NOT NULL`,
@@ -1266,7 +1266,7 @@ fn columns(schema: &Schema, tables: &[TableInput]) -> SfResult<Vec<ResultColumn>
             let declared = tables
                 .iter()
                 .flat_map(|t| &t.columns)
-                .filter(|_| !now::is_current_time(f) && !sized::is_sized(f))
+                .filter(|_| !has_width(f.data_type()))
                 .find(|c| c.name == name && arrow_type(c.ty).is_ok_and(|a| a == *f.data_type()))
                 .map(|c| c.ty);
             let ty = declared.map_or_else(
@@ -1280,6 +1280,18 @@ fn columns(schema: &Schema, tables: &[TableInput]) -> SfResult<Vec<ResultColumn>
             })
         })
         .collect()
+}
+
+/// Whether a type has a length or a scale that rides in its field's metadata. A
+/// table's column has it there, so a field without it is a computed one, whose
+/// type is not that of a column that happens to have its name.
+fn has_width(ty: &DataType) -> bool {
+    ty.is_string()
+        || ty.is_binary()
+        || matches!(
+            ty,
+            DataType::Null | DataType::Time32(_) | DataType::Time64(_) | DataType::Timestamp(_, _)
+        )
 }
 
 /// The Snowflake type of a computed (non-column) result.

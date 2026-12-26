@@ -28,7 +28,8 @@ How far each Snowflake command and function is supported is tracked in `registry
 | Sequences, `AUTOINCREMENT` / `IDENTITY` columns | `CREATE`/`ALTER`/`SHOW SEQUENCE`, `seq.NEXTVAL` in queries, `INSERT` and column defaults; identity columns in `INSERT`, `MERGE` and `COPY INTO`; results and errors match recordings; values are distinct and, unlike Snowflake's, contiguous | [sequences](internals/sequences.md) |
 | `INFORMATION_SCHEMA` | `TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS`, `FUNCTIONS`, `PROCEDURES`, `TABLE_CONSTRAINTS`, `REFERENTIAL_CONSTRAINTS` and `INFORMATION_SCHEMA_CATALOG_NAME` can be queried in every database; columns, types and values match recordings | [information-schema](internals/information-schema.md) |
 | Transactions | `BEGIN`, `COMMIT`, `ROLLBACK` and autocommit off work for one session; no isolation between sessions | [transactions](internals/transactions.md) |
-| Views, Time Travel | Not yet; Time Travel clauses and `SAMPLE` are rejected, not ignored | [micro-partitions](internals/micro-partitions.md) |
+| Views, `CREATE TABLE … AS SELECT`, `CREATE TABLE … LIKE` | Work; column types, names, nullability and most errors match recordings; a view's query is checked when it is read, not when it is created | [views-and-ctas](internals/views-and-ctas.md) |
+| Time Travel | Not yet; Time Travel clauses and `SAMPLE` are rejected, not ignored | [micro-partitions](internals/micro-partitions.md) |
 
 ## Limitations
 
@@ -71,13 +72,19 @@ How far each Snowflake command and function is supported is tracked in `registry
 - Not supported yet (`SNOWMOCK-0001`):
   - in a `MERGE`: a window function or an aggregate in a value, a random value or a sequence in a clause's condition, and with a `WHEN NOT MATCHED` clause a subquery in `ON` that depends on the source ([merge](internals/merge.md));
   - multi-table `INSERT`;
-  - views;
-  - `CREATE TABLE … AS SELECT` / `LIKE`, and `CLONE`;
+  - `CLONE`, materialized and recursive views, `CREATE TABLE … AS SELECT` with column types, and `COPY GRANTS`;
   - `TIMESTAMP_TZ` columns holding data;
   - most `ALTER TABLE` actions;
   - clauses after a table that the engine doesn't apply: Time Travel (`AT`, `BEFORE`), `CHANGES`, `SAMPLE` and `TABLESAMPLE`; and `CONNECT BY`. Until v0.14.13 they were ignored and the query read the whole current table (#354).
+- `COUNT(x.*)` is `SNOWMOCK-0001`. Snowflake counts the rows without a NULL in any column (recorded 2026-12-26); versions up to v0.14.13 counted all rows when `x` was a subquery.
 - `FOR UPDATE` fails with `000002` (`0A000`), as recorded on Snowflake. For the Time Travel clauses Snowflake has errors of its own, recorded for a table without history (`000707`, `000709`) and without change tracking (`091930`); snowmock answers `SNOWMOCK-0001` in every case.
-- Context functions (`CURRENT_USER()`, …) work only in statements that need no table.
+- A query reads a view as the view's query in its place, also in joins, subqueries, CTEs and other views, with the view's tables resolved in the view's own schema. Compared with a real account on 2026-12-26 ([views-and-ctas](internals/views-and-ctas.md)), what differs is:
+  - `CREATE VIEW` doesn't check the query: a view over a missing table is created and fails when it is read (`002037`), where Snowflake rejects the `CREATE`. A view's columns follow its tables, where Snowflake fixes them at creation and then answers `002057`.
+  - A table and a view can share a name here, and the table is read; Snowflake refuses the second one (`001998`).
+  - A view that reads a sequence, a session variable or staged files fails, and `SAMPLE` on a view is refused. All of these work on Snowflake.
+  - `CREATE TABLE … AS SELECT` with column types, `CLUSTER BY`, `COPY GRANTS`, policies, tags, `CHANGE_TRACKING` and the retention and collation settings are `SNOWMOCK-0001`, and so are those clauses on `CREATE TABLE … LIKE`. `LIKE` doesn't take a view as its source.
+  - A CTAS that loses a race for its name leaves the files it wrote in the object store.
+- Context functions (`CURRENT_USER()`, …) work only in a plain `SELECT` that needs no table, not in a view or a `CREATE TABLE … AS SELECT`.
 - `MERGE`, `UPDATE` and `DELETE` ([merge](internals/merge.md)) write the whole table again. Their results and errors were compared with a real account on 2026-12-25, about 700 statements; a test replays them (`crates/service/tests/recorded/`). Where Snowflake doesn't define which of several source rows changes a target row, snowmock takes the first. An expression that fails while a new value is computed is reported without the table and the column.
 - `INSERT OVERWRITE INTO` replaces the table's rows in one version and empties its load history, as recorded ([micro-partitions](internals/micro-partitions.md)). Rows that another session adds while it runs are lost, unless its source reads the table: then it starts again.
 - A correlated subquery groups by the value its filter converts, except in a `LATERAL (SELECT DISTINCT …)` whose filter is not an `=`, which can repeat an outer row. Text that can't be converted fails unless the subquery's own conditions exclude it: a match with the outer row isn't enough, as on Snowflake ([casts](internals/casts.md), #299).

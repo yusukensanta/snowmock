@@ -1891,7 +1891,7 @@
 - { id: 'sql.create_user', kind: command, name: 'CREATE USER', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-user', level: L2, crate: snowmock-catalog, internals_note: docs/internals/warehouses-roles-users.md }
 - { id: 'sql.create_variable', kind: command, name: 'CREATE VARIABLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-variable', level: L1, crate: snowmock-catalog }
 - { id: 'sql.create_versioned_schema', kind: command, name: 'CREATE OR ALTER VERSIONED SCHEMA', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-versioned-schema', level: L0, crate: null }
-- { id: 'sql.create_view', kind: command, name: 'CREATE VIEW', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-view', level: L1, crate: snowmock-catalog }
+- { id: 'sql.create_view', kind: command, name: 'CREATE VIEW', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-view', level: L2, crate: snowmock-catalog, internals_note: docs/internals/views-and-ctas.md }
 - { id: 'sql.create_warehouse', kind: command, name: 'CREATE WAREHOUSE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-warehouse', level: L2, crate: snowmock-catalog, internals_note: docs/internals/warehouses-roles-users.md }
 - { id: 'sql.create_zerocopy_connector', kind: command, name: 'CREATE ZEROCOPY CONNECTOR', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-zerocopy-connector', level: L1, crate: snowmock-catalog }
 - { id: 'sql.delete', kind: command, name: 'DELETE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/delete', level: L2, crate: snowmock-service, internals_note: docs/internals/micro-partitions.md }

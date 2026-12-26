@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 
 use snowmock_catalog::object_types::{self, ObjectType, Verb};
 use snowmock_catalog::show::{ShowFilter, checked_limit};
-use snowmock_catalog::{CreateMode, routine, typed};
+use snowmock_catalog::{routine, typed};
 use snowmock_core::{Ident, SfError, SfResult, SfType};
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::tokenizer::{Location, Span, Token, Tokenizer};
@@ -90,6 +90,8 @@ pub(crate) struct Cursor<'a> {
     all: &'a [Token],
     /// Where each token of `all` is in the statement text.
     spans: &'a [Span],
+    /// The statement text.
+    text: &'a str,
     /// Indexes of the meaningful (non-whitespace) tokens in `all`.
     idx: Vec<usize>,
     pub(crate) pos: usize,
@@ -108,7 +110,7 @@ fn token_text(token: &Token) -> String {
 }
 
 impl<'a> Cursor<'a> {
-    fn new(all: &'a [Token], spans: &'a [Span]) -> Self {
+    fn new(all: &'a [Token], spans: &'a [Span], text: &'a str) -> Self {
         let idx = all
             .iter()
             .enumerate()
@@ -118,6 +120,7 @@ impl<'a> Cursor<'a> {
         Self {
             all,
             spans,
+            text,
             idx,
             pos: 0,
         }
@@ -178,7 +181,7 @@ impl<'a> Cursor<'a> {
         (0..).map_while(|i| self.word_at(i)).take(6).collect()
     }
 
-    /// The text from the current token to the end, as written.
+    /// The text from the current token to the end, written out from the tokens.
     pub(crate) fn rest_text(&self) -> String {
         self.idx.get(self.pos).map_or_else(String::new, |&start| {
             self.all[start..]
@@ -188,6 +191,21 @@ impl<'a> Cursor<'a> {
                 .trim()
                 .to_string()
         })
+    }
+
+    /// The text from the current token to the last one, exactly as written:
+    /// cut from the statement, never written out again from the tokens, which
+    /// have lost the quoting and the escapes of every string literal.
+    fn written_text(&self) -> String {
+        let (Some(first), Some(last)) = (
+            self.idx.get(self.pos).and_then(|&i| self.spans.get(i)),
+            self.idx.last().and_then(|&i| self.spans.get(i)),
+        ) else {
+            return String::new();
+        };
+        let from = offset(self.text, first.start);
+        let to = offset(self.text, last.end);
+        self.text.get(from..to).unwrap_or_default().to_string()
     }
 
     /// The text of a balanced `( ... )` group starting here, consumed.
@@ -209,6 +227,24 @@ impl<'a> Cursor<'a> {
         }
         Err(syntax("unbalanced parentheses"))
     }
+}
+
+/// The byte offset in `text` of a tokenizer location (a 1-based line and a
+/// 1-based column counted in characters); the length of `text` for a
+/// location past its end.
+pub(crate) fn offset(text: &str, at: Location) -> usize {
+    let (mut line, mut column) = (1u64, 1u64);
+    for (i, c) in text.char_indices() {
+        if (line, column) >= (at.line, at.column) {
+            return i;
+        }
+        (line, column) = if c == '\n' {
+            (line + 1, 1)
+        } else {
+            (line, column + 1)
+        };
+    }
+    text.len()
 }
 
 pub(crate) fn syntax(detail: &str) -> SfError {
@@ -665,16 +701,7 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     c.pos += n;
     Some((|| {
         let if_not_exists = c.eat(&["IF", "NOT", "EXISTS"]);
-        let mode = match (or_replace, if_not_exists) {
-            (true, true) => {
-                return Err(syntax(
-                    "OR REPLACE and IF NOT EXISTS cannot be used together",
-                ));
-            }
-            (true, false) => CreateMode::Replace,
-            (false, true) => CreateMode::IfNotExists,
-            (false, false) => CreateMode::Fail,
-        };
+        let mode = crate::ddl::mode(or_replace, if_not_exists)?;
         let obj = name(c, max_parts(ty))?;
         let arguments = if ty.signature {
             arguments(c, true)?
@@ -698,7 +725,14 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             properties.insert(routine::TYPES.to_string(), arguments.marked);
             comment = comment.or(written);
         }
-        let definition = (!c.done()).then(|| c.rest_text());
+        // A view's text is compiled again when it is read.
+        let definition = (!c.done()).then(|| {
+            if ty.name == "VIEW" {
+                c.written_text()
+            } else {
+                c.rest_text()
+            }
+        });
         Ok(Compiled::CreateObject {
             ty,
             name: obj,
@@ -709,6 +743,61 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             definition,
         })
     })())
+}
+
+/// The column names and the query text of a view, from the definition that
+/// `CREATE VIEW` kept: `[(<column> [COMMENT '<text>'], ...)] [COMMENT = '<text>']
+/// [COPY GRANTS] AS <query>`. `COPY GRANTS` changes nothing where there are
+/// no grants.
+///
+/// # Errors
+/// `SNOWMOCK-0001` for any other clause (a policy, a tag), `001003` when
+/// there is no query.
+pub(crate) fn view_parts(definition: &str) -> SfResult<(Vec<String>, String)> {
+    let (tokens, spans): (Vec<Token>, Vec<Span>) = Tokenizer::new(&SnowflakeDialect {}, definition)
+        .tokenize_with_location()
+        .map_err(|e| syntax(&e.to_string()))?
+        .into_iter()
+        .map(|t| (t.token, t.span))
+        .unzip();
+    let mut c = Cursor::new(&tokens, &spans, definition);
+    let mut columns = Vec::new();
+    if c.peek() == Some(&Token::LParen) {
+        c.next();
+        loop {
+            let column = c
+                .next()
+                .and_then(canon_word)
+                .ok_or_else(|| syntax("expected a column name"))?;
+            columns.push(column);
+            if c.eat(&["COMMENT"]) && !matches!(c.next(), Some(Token::SingleQuotedString(_))) {
+                return Err(syntax("expected a comment"));
+            }
+            match c.next() {
+                Some(Token::Comma) => {}
+                Some(Token::RParen) => break,
+                _ => return Err(SfError::not_supported("a view column with options")),
+            }
+        }
+    }
+    loop {
+        if c.eat(&["AS"]) {
+            break;
+        }
+        if c.eat(&["COPY", "GRANTS"]) {
+            continue;
+        }
+        if c.word_at(0).as_deref() == Some("COMMENT") && c.peek_at(1) == Some(&Token::Eq) {
+            c.pos += 2;
+            value(&mut c)?;
+            continue;
+        }
+        return Err(match c.word_at(0) {
+            Some(word) => SfError::not_supported(format!("a view with {word}")),
+            None => syntax("a view needs AS and a query"),
+        });
+    }
+    Ok((columns, c.written_text()))
 }
 
 /// Whether `ALTER` is followed by `SESSION`, and not by the object type
@@ -1215,7 +1304,7 @@ pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
     if tokens.contains(&Token::SemiColon) {
         return None;
     }
-    let mut c = Cursor::new(&tokens, &spans);
+    let mut c = Cursor::new(&tokens, &spans, sql);
     let verb = c.word_at(0)?;
     c.pos += 1;
     match verb.as_str() {

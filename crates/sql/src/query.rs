@@ -2023,7 +2023,7 @@ impl Visitor for WrittenOut {
 pub struct SqlQuery {
     pub(crate) query: Box<Query>,
     /// Names defined by `WITH` anywhere in the query: not tables.
-    ctes: BTreeSet<String>,
+    pub(crate) ctes: BTreeSet<String>,
     /// Tables' names in the statement and what the query calls them instead.
     short: Vec<(ObjName, String)>,
 }
