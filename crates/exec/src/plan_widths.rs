@@ -49,37 +49,40 @@ pub(crate) fn widest(plan: LogicalPlan) -> Result<LogicalPlan> {
         return Ok(plan);
     }
     let tag = Arc::new(widths::tag_function());
+    let plan = set_numbers::flatten(plan)?;
     outer_refs::transform_up(plan, |node| {
-        Ok(Transformed::yes(match node.recompute_schema()? {
-            LogicalPlan::Union(union) => {
-                let union = set_numbers::union(union)?;
-                LogicalPlan::Union(Union {
-                    schema: widened(&union.schema, |i| {
-                        union
-                            .inputs
-                            .iter()
-                            .map(|p| p.schema().field(i).as_ref())
-                            .collect()
-                    })?,
-                    inputs: union.inputs,
-                })
-            }
-            LogicalPlan::Join(join) if set_operation(&join) => {
-                let join = set_numbers::join(join)?;
-                let schema = widened(&join.schema, |i| {
-                    vec![
-                        join.left.schema().field(i).as_ref(),
-                        join.right.schema().field(i).as_ref(),
-                    ]
-                })?;
-                LogicalPlan::Join(Join { schema, ..join })
-            }
-            LogicalPlan::Window(window) => LogicalPlan::Window(window_widened(window)?),
-            LogicalPlan::RecursiveQuery(query) => {
-                LogicalPlan::RecursiveQuery(recursive_types::typed(&tag, query)?)
-            }
-            other => other,
-        }))
+        Ok(Transformed::yes(
+            match set_numbers::as_texts(node)?.recompute_schema()? {
+                LogicalPlan::Union(union) => {
+                    let union = set_numbers::union(union)?;
+                    LogicalPlan::Union(Union {
+                        schema: widened(&union.schema, |i| {
+                            union
+                                .inputs
+                                .iter()
+                                .map(|p| p.schema().field(i).as_ref())
+                                .collect()
+                        })?,
+                        inputs: union.inputs,
+                    })
+                }
+                LogicalPlan::Join(join) if set_operation(&join) => {
+                    let join = set_numbers::join(join)?;
+                    let schema = widened(&join.schema, |i| {
+                        vec![
+                            join.left.schema().field(i).as_ref(),
+                            join.right.schema().field(i).as_ref(),
+                        ]
+                    })?;
+                    LogicalPlan::Join(Join { schema, ..join })
+                }
+                LogicalPlan::Window(window) => LogicalPlan::Window(window_widened(window)?),
+                LogicalPlan::RecursiveQuery(query) => {
+                    LogicalPlan::RecursiveQuery(recursive_types::typed(&tag, query)?)
+                }
+                other => other,
+            },
+        ))
     })
     .map(|t| t.data)
 }

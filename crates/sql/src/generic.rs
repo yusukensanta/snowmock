@@ -24,6 +24,7 @@
 use std::collections::BTreeMap;
 
 use snowmock_catalog::object_types::{self, ObjectType, Verb};
+use snowmock_catalog::routine::Parameter;
 use snowmock_catalog::show::{ShowFilter, checked_limit};
 use snowmock_catalog::{routine, typed};
 use snowmock_core::{Ident, SfError, SfResult, SfType};
@@ -346,6 +347,8 @@ struct Arguments {
     named: String,
     /// [`routine::TYPES`]: `(NUMBER, DEFAULT VARCHAR)`.
     marked: String,
+    /// [`routine::PARAMETERS`].
+    parameters: String,
 }
 
 /// The arguments here, each with a name when they are `named`.
@@ -359,7 +362,8 @@ fn arguments(c: &mut Cursor<'_>, named: bool) -> SfResult<Arguments> {
     let mut types: Vec<String> = Vec::new();
     let mut with_names = Vec::new();
     let mut marked = Vec::new();
-    for (arg, has_default) in split_arguments(&c.all[start + 1..end]) {
+    let mut parameters = Vec::new();
+    for (arg, default) in split_arguments(&c.all[start + 1..end]) {
         let arg = arg.trim();
         if arg.is_empty() {
             continue;
@@ -369,8 +373,15 @@ fn arguments(c: &mut Cursor<'_>, named: bool) -> SfResult<Arguments> {
         } else {
             ("", arg)
         };
-        let default = if has_default { "DEFAULT " } else { "" };
         let ty_text = &with_one_blank(ty_text);
+        if named {
+            parameters.push(Parameter {
+                name: Ident::normalize(name).as_str().to_string(),
+                ty: ty_text.clone(),
+                default: default.as_deref().map(|text| text.trim().to_string()),
+            });
+        }
+        let default = if default.is_some() { "DEFAULT " } else { "" };
         types.push(sf_type(ty_text).map_or_else(
             |_| ty_text.to_ascii_uppercase(),
             |t| {
@@ -393,6 +404,7 @@ fn arguments(c: &mut Cursor<'_>, named: bool) -> SfResult<Arguments> {
         types: list(&types),
         named: list(&with_names),
         marked: list(&marked),
+        parameters: routine::parameters_text(&parameters),
     })
 }
 
@@ -517,9 +529,9 @@ fn routine_details(mut c: Cursor<'_>) -> (BTreeMap<String, String>, Option<Strin
 }
 
 /// The arguments between the parentheses of a function, without comments and
-/// each only up to its `DEFAULT` or `NOT NULL`, and whether it has a default.
-fn split_arguments(tokens: &[Token]) -> Vec<(String, bool)> {
-    let mut found = vec![(String::new(), false)];
+/// each only up to its `DEFAULT` or `NOT NULL`, and what follows its `DEFAULT`.
+fn split_arguments(tokens: &[Token]) -> Vec<(String, Option<String>)> {
+    let mut found: Vec<(String, Option<String>)> = vec![(String::new(), None)];
     let mut depth = 0_usize;
     // Behind the type of the last argument.
     let mut done = false;
@@ -529,7 +541,7 @@ fn split_arguments(tokens: &[Token]) -> Vec<(String, bool)> {
             Token::LParen | Token::LBracket | Token::LBrace => depth += 1,
             Token::RParen | Token::RBracket | Token::RBrace => depth = depth.saturating_sub(1),
             Token::Comma if depth == 0 => {
-                found.push((String::new(), false));
+                found.push((String::new(), None));
                 done = false;
                 continue;
             }
@@ -543,17 +555,26 @@ fn split_arguments(tokens: &[Token]) -> Vec<(String, bool)> {
             {
                 let is_default = word.value.eq_ignore_ascii_case("DEFAULT");
                 done |= is_default || word.value.eq_ignore_ascii_case("NOT");
-                if let (true, Some(last)) = (is_default, found.last_mut()) {
-                    last.1 = true;
+                if let (true, Some(last)) = (is_default, found.last_mut())
+                    && last.1.is_none()
+                {
+                    last.1 = Some(String::new());
+                    continue;
                 }
             }
             _ => {}
         }
-        if let (false, Some((text, _))) = (done, found.last_mut()) {
-            match token {
+        match found.last_mut() {
+            // Read again as SQL when the function is called.
+            Some((_, Some(default))) => match token {
+                Token::Whitespace(_) => default.push(' '),
+                token => default.push_str(&crate::variable::token_text(token)),
+            },
+            Some((text, None)) if !done => match token {
                 Token::Whitespace(_) => text.push(' '),
                 token => text.push_str(&token_text(token)),
-            }
+            },
+            _ => {}
         }
     }
     found
@@ -786,6 +807,7 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             properties.extend(details);
             properties.insert(routine::ARGUMENTS.to_string(), arguments.named);
             properties.insert(routine::TYPES.to_string(), arguments.marked);
+            properties.insert(routine::PARAMETERS.to_string(), arguments.parameters);
             comment = comment.or(written);
         }
         // A view's text is compiled again when it is read.
@@ -1476,6 +1498,70 @@ fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     })())
 }
 
+/// Where a `CREATE VIEW` statement has the view's name, and its `COMMENT`
+/// clause with one blank behind it, in bytes.
+type ViewSpans = (Option<Bytes>, Option<(Bytes, String)>);
+
+/// Where something starts and ends.
+type Bytes = (usize, usize);
+
+fn view_spans(sql: &str) -> ViewSpans {
+    let Ok(tokens) = Tokenizer::new(&SnowflakeDialect {}, sql).tokenize_with_location() else {
+        return (None, None);
+    };
+    let mut rest = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+        .peekable();
+    let is = |token: &Token, word: &str| matches!(token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word));
+    if !rest.by_ref().any(|t| is(&t.token, "VIEW")) {
+        return (None, None);
+    }
+    // All three words, as a view can be called `if`.
+    let mut ahead = rest.clone();
+    if ["IF", "NOT", "EXISTS"]
+        .iter()
+        .all(|word| ahead.next().is_some_and(|t| is(&t.token, word)))
+    {
+        rest = ahead;
+    }
+    let mut name = None;
+    while let Some(part) = rest.next_if(|t| matches!(t.token, Token::Word(_))) {
+        let start = name.map_or_else(|| offset(sql, part.span.start), |(start, _)| start);
+        name = Some((start, offset(sql, part.span.end)));
+        if rest.next_if(|t| t.token == Token::Period).is_none() {
+            break;
+        }
+    }
+    let (mut depth, mut comment) = (0usize, None);
+    while let Some(token) = rest.next() {
+        match &token.token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            word if depth == 0 && is(word, "AS") => break,
+            word if depth == 0 && is(word, "COMMENT") => {
+                if rest.next_if(|t| t.token == Token::Eq).is_some()
+                    && let Some(value) = rest.next()
+                {
+                    let mut end = offset(sql, value.span.end);
+                    if sql[end..].starts_with(' ') {
+                        end += 1;
+                    }
+                    // Of another value there is no comment to write back.
+                    let text = match &value.token {
+                        Token::SingleQuotedString(text) => text.clone(),
+                        Token::DollarQuotedString(text) => text.value.clone(),
+                        _ => continue,
+                    };
+                    comment = Some(((offset(sql, token.span.start), end), text));
+                }
+            }
+            _ => {}
+        }
+    }
+    (name, comment)
+}
+
 /// Compiles generic-object DDL, or returns `None` when `sql` is not about a
 /// generic object type.
 /// `compiled` with the statement's text, when it creates a view.
@@ -1484,10 +1570,27 @@ fn with_text(mut compiled: Compiled, sql: &str) -> Compiled {
         Compiled::CopyGrants(inner) => inner.as_mut(),
         other => other,
     };
-    if let Compiled::CreateObject { ty, properties, .. } = create
+    if let Compiled::CreateObject {
+        ty,
+        properties,
+        comment,
+        ..
+    } = create
         && ty.name == "VIEW"
     {
-        properties.insert(typed::TEXT.to_string(), sql.trim().to_string());
+        let text = sql.trim();
+        let (name, clause) = view_spans(text);
+        // Also a clause behind the list of columns gives the view its comment.
+        if comment.is_none() {
+            *comment = clause.as_ref().map(|(_, value)| value.clone());
+        }
+        let clause = clause.map(|(span, _)| span);
+        for (key, span) in [(typed::TEXT_NAME, name), (typed::TEXT_COMMENT, clause)] {
+            if let Some((start, end)) = span {
+                properties.insert(key.to_string(), format!("{start}:{end}"));
+            }
+        }
+        properties.insert(typed::TEXT.to_string(), text.to_string());
     }
     compiled
 }

@@ -33,7 +33,7 @@ use sqlparser::ast::{
     CaseWhen, CastKind, DataType, DateTimeField, ExactNumberInfo, ExcludeSelectItem, Expr,
     Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
     JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, Query, RenameSelectItem, Select,
-    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetQuantifier, Statement, TableAlias,
+    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetQuantifier, TableAlias,
     TableAliasColumnDef, TableFactor, TableWithJoins, TimezoneInfo, Visit, VisitMut, Visitor,
     VisitorMut, WildcardAdditionalOptions, WindowFrameBound, WindowSpec, WindowType,
     visit_relations,
@@ -130,6 +130,10 @@ struct Normalize<'a> {
     values_seen: usize,
     /// Whether the query reads staged files, so that `$1` is a column.
     staged: bool,
+    /// Whether a call can be one of a function that the user made (`calls.rs`).
+    calls: bool,
+    /// Whether the next call is that of a table function.
+    is_table: bool,
 }
 
 impl VisitorMut for Normalize<'_> {
@@ -179,6 +183,13 @@ impl VisitorMut for Normalize<'_> {
             flatten::joins(table_with_joins);
         }
         name_values_columns(factor, &mut self.values_seen);
+        self.is_table = matches!(
+            factor,
+            TableFactor::TableFunction {
+                expr: Expr::Function(_),
+                ..
+            }
+        );
         if let TableFactor::Derived {
             lateral: true,
             subquery,
@@ -203,6 +214,7 @@ impl VisitorMut for Normalize<'_> {
     }
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        crate::session_functions::call_current_user(expr);
         path_access(expr);
         semi_structured_constant(expr);
         sized_cast(expr);
@@ -224,11 +236,22 @@ impl VisitorMut for Normalize<'_> {
                         id.value = id.value.to_ascii_lowercase();
                     }
                 }
+                // Nor the columns in `f(* EXCLUDE …)`.
+                if let FunctionArguments::List(list) = &mut f.args {
+                    for arg in &mut list.args {
+                        if let FunctionArg::Unnamed(FunctionArgExpr::WildcardWithOptions(o)) = arg {
+                            canon_options(o);
+                        }
+                    }
+                }
                 // The visitor doesn't reach the name in `f(t.*)`.
                 if let Some(crate::star::Star::Of(table)) = crate::star::of_object(f) {
                     canon_name(table);
                 }
-                functions::refuse_unknown(f);
+                let is_table = std::mem::take(&mut self.is_table);
+                if is_table || !self.calls || !crate::calls::mark(f) {
+                    functions::refuse_unknown(f);
+                }
                 functions::default_frame(f);
                 functions::outer_null_treatment(f);
             }
@@ -622,7 +645,7 @@ fn is_number(text: &str) -> bool {
 /// zeros or trailing zeros after the point, and the number of those digits
 /// after the point: `("71", 1)`, `("1500", 0)`. `None` unless `text` is a
 /// number of at most 38 digits.
-fn canonical_number(text: &str) -> Option<(String, usize)> {
+pub(crate) fn canonical_number(text: &str) -> Option<(String, usize)> {
     if !is_number(text) {
         return None;
     }
@@ -1360,6 +1383,11 @@ fn canon_wildcard(item: &mut SelectItem) {
         SelectItem::Wildcard(options) => options,
         _ => return,
     };
+    canon_options(options);
+}
+
+/// Normalises the column names in the options of a wildcard.
+fn canon_options(options: &mut WildcardAdditionalOptions) {
     match &mut options.opt_exclude {
         Some(ExcludeSelectItem::Single(name)) => canon_name(name),
         Some(ExcludeSelectItem::Multiple(names)) => names.iter_mut().for_each(canon_name),
@@ -1580,69 +1608,6 @@ impl VisitorMut for AliasItself<'_> {
                     columns: Vec::new(),
                     at: None,
                 });
-            }
-        }
-        ControlFlow::Continue(())
-    }
-}
-
-/// Refuses a recursive part that reads, without an alias, a table of the CTE's
-/// name: `db.s.r` beside `r`. The engine takes its columns for those of the CTE
-/// and returns other rows. Snowflake refuses it too, as a second reference of
-/// the CTE to itself (recorded 2026-12-26).
-///
-/// # Errors
-/// Not supported for such a statement.
-pub(crate) fn check_recursions(statement: &Statement) -> snowmock_core::SfResult<()> {
-    match Visit::visit(statement, &mut Recursions) {
-        ControlFlow::Break(name) => Err(snowmock_core::SfError::not_supported(format!(
-            "a table named like the recursive CTE {name} in its recursive part"
-        ))),
-        ControlFlow::Continue(()) => Ok(()),
-    }
-}
-
-struct Recursions;
-
-impl Visitor for Recursions {
-    type Break = String;
-
-    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<String> {
-        let Some(with) = query.with.as_ref().filter(|with| with.recursive) else {
-            return ControlFlow::Continue(());
-        };
-        for cte in &with.cte_tables {
-            let mut name = cte.alias.name.clone();
-            canon_ident(&mut name);
-            if let SetExpr::SetOperation { right, .. } = &*cte.query.body
-                && refers_to(&cte.query, &name)
-                && Visit::visit(&**right, &mut SameName(&name.value)).is_break()
-            {
-                return ControlFlow::Break(name.value);
-            }
-        }
-        ControlFlow::Continue(())
-    }
-}
-
-struct SameName<'a>(&'a str);
-
-impl Visitor for SameName<'_> {
-    type Break = ();
-
-    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
-        if let TableFactor::Table {
-            name,
-            alias: None,
-            args: None,
-            ..
-        } = factor
-            && let [_, .., ObjectNamePart::Identifier(last)] = name.0.as_slice()
-        {
-            let mut last = last.clone();
-            canon_ident(&mut last);
-            if last.value == self.0 {
-                return ControlFlow::Break(());
             }
         }
         ControlFlow::Continue(())
@@ -2170,6 +2135,8 @@ fn cast_expr(value: Option<sqlparser::ast::Value>, ty: &str) -> snowmock_core::S
             source: Source::new(&sql),
             values_seen: 0,
             staged: false,
+            calls: false,
+            is_table: false,
         },
     );
     Ok(expr)
@@ -2328,6 +2295,7 @@ impl SqlQuery {
     #[must_use]
     pub fn new(mut query: Query, sql: &str) -> Self {
         flatten::number_binds(&mut query, sql);
+        crate::cte_names::settle(&mut query);
         let staged = crate::staged::reads(&query);
         let _ = VisitMut::visit(
             &mut query,
@@ -2335,15 +2303,24 @@ impl SqlQuery {
                 source: Source::new(sql),
                 values_seen: 0,
                 staged,
+                calls: true,
+                is_table: false,
             },
         );
-        let mut ctes = CteNames(BTreeSet::new());
-        let _ = Visit::visit(&query, &mut ctes);
-        Self {
+        let mut query = Self {
             query: Box::new(query),
-            ctes: ctes.0,
+            ctes: BTreeSet::new(),
             short: Vec::new(),
-        }
+        };
+        query.note_ctes();
+        query
+    }
+
+    /// Notes the names that its `WITH` clauses define.
+    pub(crate) fn note_ctes(&mut self) {
+        let mut ctes = CteNames(std::mem::take(&mut self.ctes));
+        let _ = Visit::visit(&self.query, &mut ctes);
+        self.ctes = ctes.0;
     }
 
     /// Notes that the query has the alias on the right for the table on the
@@ -2507,6 +2484,7 @@ impl SqlQuery {
         budget: &Budget,
     ) -> Query {
         let mut query = self.query.clone();
+        crate::calls::unmark(&mut *query);
         let _ = VisitMut::visit(
             &mut *query,
             &mut QualifyWildcards {
@@ -2683,7 +2661,11 @@ impl SqlQuery {
     ) -> Option<String> {
         let quoted =
             |text: &str| Expr::value(sqlparser::ast::Value::SingleQuotedString(text.into()));
-        let SetExpr::Values(values) = self.query.body.as_ref() else {
+        if !self.is_values() {
+            return None;
+        }
+        let plain = self.without_calls();
+        let SetExpr::Values(values) = plain.query().body.as_ref() else {
             return None;
         };
         let rows: Vec<String> = values
@@ -2774,6 +2756,8 @@ pub(crate) fn engine_tree(text: &str) -> snowmock_core::SfResult<Expr> {
             source: None,
             values_seen: 0,
             staged: true,
+            calls: false,
+            is_table: false,
         },
     );
     Ok(expr)
@@ -2787,6 +2771,8 @@ pub(crate) fn engine_expr_of(mut expr: Expr) -> EngineExpr {
             source: None,
             values_seen: 0,
             staged: false,
+            calls: false,
+            is_table: false,
         },
     );
     EngineExpr(expr)
@@ -2795,6 +2781,7 @@ pub(crate) fn engine_expr_of(mut expr: Expr) -> EngineExpr {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use sqlparser::ast::Statement;
     use sqlparser::dialect::SnowflakeDialect;
     use sqlparser::parser::Parser;
 

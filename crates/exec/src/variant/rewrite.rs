@@ -62,13 +62,14 @@ use crate::{collecting, events, literal, mixed_bytes, sized};
 
 /// Engine functions that hand a value on as it is: the INSERT's wrapper of a
 /// cell, and the marks of a length, a scale or nullability on a conditional.
-const PASS: [&str; 5] = [
+const PASS: [&str; 6] = [
     CELL,
     "snowmock_width",
     "snowmock_nullable",
     // A `DECODE` whose first argument is evaluated once, and what stands for it.
     crate::decode::LET,
     crate::decode::SUBJECT,
+    snowmock_sql::UNPIVOT,
 ];
 
 /// Functions whose result is one of their arguments.
@@ -91,7 +92,8 @@ fn ours(name: &str) -> bool {
 
 /// Whether `name` is an aggregate that makes an array or an object.
 fn collects(name: &str) -> bool {
-    name == ARRAY_AGG || name == OBJECT_AGG || name == array_union::NAME
+    let top = name == "approx_top_k";
+    name == ARRAY_AGG || name == OBJECT_AGG || name == array_union::NAME || top
 }
 
 /// Whether `name` is a function that puts its arguments in a value.
@@ -1116,6 +1118,8 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
                 )?;
             }
             Expr::AggregateFunction(f) if collects(f.func.name()) => {}
+            Expr::AggregateFunction(f) if crate::summaries::takes_values(f.func.name()) => {}
+            Expr::WindowFunction(w) if crate::summaries::takes_values(w.fun.name()) => {}
             Expr::AggregateFunction(f) if collecting::is_ours(f.func.name()) => {}
             Expr::WindowFunction(w) if collects(w.fun.name()) => {}
             Expr::WindowFunction(w)

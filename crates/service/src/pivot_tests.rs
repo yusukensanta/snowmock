@@ -398,3 +398,176 @@ fn pivot_fails_as_on_snowflake() {
         .collect();
     errors(&s, &cases);
 }
+
+const WIDE: [&str; 2] = [
+    "create table u (id int, \"a\" number(10,2), b number(10,2), c number(10,2), s varchar(3), \
+     t varchar(9))",
+    "insert into u values (1,1,null,3,'x','yy'),(2,null,null,null,null,null)",
+];
+
+#[test]
+fn unpivot_turns_columns_into_rows() {
+    let s = session(&WIDE);
+    check(
+        &s,
+        "select * from u unpivot (v for n in (\"a\", b, c)) order by id, n desc",
+        "ID|S|T|N|V",
+        &["1 x yy a 1.00", "1 x yy C 3.00"],
+    );
+    check(
+        &s,
+        "select * from u unpivot include nulls (v for n in (b as \"Bee\", c as cee, \"a\" as x)) \
+         order by id, n",
+        "ID|S|T|N|V",
+        &[
+            "1 x yy Bee -",
+            "1 x yy CEE 3.00",
+            "1 x yy X 1.00",
+            "2 - - Bee -",
+            "2 - - CEE -",
+            "2 - - X -",
+        ],
+    );
+    let number = |precision, scale| SfType::Number { precision, scale };
+    let varchar = |length| SfType::Varchar { length };
+    assert_eq!(
+        types(
+            &s,
+            "select n, v from u unpivot exclude nulls (v for n in (b, c))"
+        ),
+        [(varchar(134_217_728), true), (number(10, 2), true)]
+    );
+    assert_eq!(
+        types(&s, "select v from u unpivot (v for n in (s, t))"),
+        [(varchar(9), true)]
+    );
+    // Names after those of the columns are ignored.
+    check(
+        &s,
+        "select * from u unpivot (v for n in (b, c)) x (i, aa, ss, tt, nn, vv, ww)",
+        "I|AA|SS|TT|NN|VV",
+        &["1 1.00 x yy C 3.00"],
+    );
+    check(
+        &s,
+        "select x.id, x.v from u unpivot (v for n in (b, c)) x join u on u.id = x.id",
+        "ID|V",
+        &["1 3.00"],
+    );
+    check(
+        &s,
+        "select u.id, u.v from u unpivot (v for n in (b, c))",
+        "ID|V",
+        &["1 3.00"],
+    );
+    check(
+        &s,
+        "select * from (select 1 as \"'q'\", 2 as a, 3 as \"b b\") unpivot (v for n in (a, \"b b\")) \
+         order by n",
+        "'q'|N|V",
+        &["1 A 2", "1 b b 3"],
+    );
+}
+
+#[test]
+fn unpivot_compares_types_and_takes_any_one_type() {
+    let s = session(&[
+        "create table t (e time(0), f time(9), g timestamp_ntz(3), h timestamp_ntz(9))",
+        "create table v (p variant, q variant, a array, b array, x binary, y binary)",
+        "insert into v select parse_json('1'), parse_json('\"two\"'), array_construct(1), \
+         array_construct(2), to_binary('aa'), to_binary('bb')",
+    ]);
+    let conflict = "conflicts with the type of other columns in the UNPIVOT list.";
+    errors(
+        &s,
+        &[
+            (
+                "select * from t unpivot (v for n in (e, f))",
+                "001090",
+                "22000",
+                conflict,
+            ),
+            (
+                "select * from t unpivot (v for n in (g, h))",
+                "001090",
+                "22000",
+                conflict,
+            ),
+            (
+                "select * from (select 1 k, 2 k, 3 a) unpivot (v for n in (k, a))",
+                "002028",
+                "42601",
+                "ambiguous column name 'K'",
+            ),
+        ],
+    );
+    // Snowflake takes a column twice, and a repeated name that isn't listed.
+    check(
+        &s,
+        "select n, v from (select 1 a, 2 b) unpivot (v for n in (a, a))",
+        "N|V",
+        &["A 1", "A 1"],
+    );
+    check(
+        &s,
+        "select n, v from (select 1 k, 2 k, 3 a) unpivot (v for n in (a))",
+        "N|V",
+        &["A 3"],
+    );
+    for (list, ty) in [("p, q", SfType::Variant), ("a, b", SfType::Array)] {
+        let sql = format!("select v from v unpivot (v for n in ({list}))");
+        assert_eq!(types(&s, &sql), [(ty, true)], "{sql}");
+        assert_eq!(table(&s, &sql).1.len(), 2, "{sql}");
+    }
+    let sql = "select v from v unpivot (v for n in (x, y))";
+    assert_eq!(table(&s, sql).1.len(), 2);
+}
+
+#[test]
+fn unpivot_fails_as_on_snowflake() {
+    let s = session(&WIDE);
+    let sql = |rest: &str| format!("select * from u unpivot {rest}");
+    let conflict = "conflicts with the type of other columns in the UNPIVOT list.";
+    let cases = [
+        (
+            sql("(v for s in (b, c))"),
+            "002025",
+            "42S21",
+            "duplicate column name 'S'",
+        ),
+        (
+            sql("(id for n in (b, c))"),
+            "002025",
+            "42S21",
+            "duplicate column name 'ID'",
+        ),
+        (
+            sql("(b for n in (b, c))"),
+            "002025",
+            "42S21",
+            "duplicate column name 'B'",
+        ),
+        (
+            sql("(v for n in (\"a\", nope))"),
+            "000904",
+            "42000",
+            "invalid identifier 'NOPE'",
+        ),
+        (sql("(v for n in (\"a\", s))"), "001090", "22000", conflict),
+        (sql("(v for n in (id, b))"), "001090", "22000", conflict),
+        (sql("(v for n in (b + 1, c))"), "001003", "42000", "'."),
+        (sql("(v for n in (u.b, c))"), "001003", "42000", "'."),
+        (sql("(v for n in (b as 'Bee', c))"), "001003", "42000", "'."),
+        (
+            "select b from u unpivot (v for n in (b, c))".into(),
+            "000904",
+            "42000",
+            "'B'",
+        ),
+    ];
+    let cases: Vec<_> = cases
+        .iter()
+        .map(|(sql, code, state, end)| (sql.as_str(), *code, *state, *end))
+        .collect();
+    errors(&s, &cases);
+}

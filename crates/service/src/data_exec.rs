@@ -24,7 +24,8 @@ use snowmock_exec::{
     Target, stack_for,
 };
 use snowmock_sql::{
-    BindLiteral, Compiled, ObjName, SqlQuery, VariableRef, is_large, view_comments,
+    BindLiteral, Compiled, ContextFunction, ObjName, SessionCalls, SqlQuery, VariableRef, is_large,
+    view_comments,
 };
 use snowmock_storage::PartitionInfo;
 
@@ -36,6 +37,7 @@ use crate::txn::Writes;
 use crate::views::{self, Expanded, Full, Views};
 use crate::{Bind, Column};
 
+mod insert_multi;
 mod merge;
 #[cfg(test)]
 pub(crate) mod replaced_tests;
@@ -81,6 +83,10 @@ fn bind_literal(bind: &Bind, row: Option<usize>) -> SfResult<BindLiteral> {
     let (_, v) = bind.convert(value.as_deref())?;
     literal(v)
 }
+
+/// What a session answers to context functions: their values, and the roles in
+/// use.
+pub(crate) type Answers = (Vec<(ContextFunction, BindLiteral)>, Vec<String>);
 
 /// The engine's view of a table's columns. A column's DEFAULT is also what
 /// partitions written before the column was added hold in it.
@@ -241,7 +247,7 @@ impl CatalogExec<'_> {
         if let Some(name) = gone {
             return Err(missing(&name));
         }
-        let store = self.store;
+        let (store, variables) = (self.store, self.variables);
         // What a view adds to the statement, its text didn't tell.
         let reader = self.results_reader();
         let results = &reader;
@@ -254,6 +260,8 @@ impl CatalogExec<'_> {
                 store,
                 target,
                 count: 0,
+                variables,
+                depth: 0,
             };
             let expanded = reader.expand(query, &full, &mut Vec::new())?;
             // Those of the views; the statement's own are in it already.
@@ -270,12 +278,14 @@ impl CatalogExec<'_> {
     /// however often and under whatever names the query reads it. `target` is
     /// the table that the statement changes, if it is loaded already: the
     /// query reads that version of it, also as [`snowmock_sql::TARGET`].
-    fn prepare(
+    pub(crate) fn prepare(
         &self,
         query: &SqlQuery,
         action: &str,
         target: Option<&TableInput>,
     ) -> SfResult<(String, Vec<TableInput>)> {
+        let answered = self.with_session(query, 0)?;
+        let query = answered.as_ref().unwrap_or(query);
         let per_row = self.with_getnextval(query)?;
         let query = per_row.as_ref().unwrap_or(query);
         let sequenced = self.with_sequences(query, target);
@@ -288,6 +298,20 @@ impl CatalogExec<'_> {
             0
         };
         let query = expanded.as_ref().and_then(Expanded::query).unwrap_or(query);
+        let called = self.with_functions(query, depth, action, target)?;
+        let depth = if called.is_some() {
+            stack::STATEMENT
+        } else {
+            depth
+        };
+        let query = called.as_ref().and_then(Expanded::query).unwrap_or(query);
+        // Those that views and functions brought; the statement's own are answered.
+        let brought = if expanded.is_some() || called.is_some() {
+            self.with_session(query, depth)?
+        } else {
+            None
+        };
+        let query = brought.as_ref().unwrap_or(query);
         let mut names: Vec<(ObjName, [String; 3])> = Vec::new();
         let mut inputs: Vec<TableInput> = Vec::new();
         for name in Self::catalog_tables(query) {
@@ -357,10 +381,42 @@ impl CatalogExec<'_> {
         Ok((sql, inputs))
     }
 
+    /// What the session answers to the context functions `query` calls.
+    pub(crate) fn answers(&self, calls: &SessionCalls) -> SfResult<Answers> {
+        let mut values = Vec::new();
+        for f in &calls.functions {
+            let value = crate::context::value(self.facts, self.context, self.store, *f)?;
+            let text = match value {
+                Value::Text(t) => Some(t),
+                _ => None,
+            };
+            let ty = "VARCHAR(134217728)".to_string();
+            values.push((*f, BindLiteral::Cast { text, ty }));
+        }
+        let roles = if calls.roles {
+            let roles = crate::context::roles_in_use(self.context, self.store)?;
+            roles.into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        Ok((values, roles))
+    }
+
+    /// `query` with the context functions answered, `None` if it calls none.
+    /// A view's are in it only when the view has been put in, so this is done
+    /// after [`Self::with_views`]. `depth`: the stack its trees need.
+    fn with_session(&self, query: &SqlQuery, depth: usize) -> SfResult<Option<SqlQuery>> {
+        let Some(calls) = on_stack(depth, || query.session_calls())? else {
+            return Ok(None);
+        };
+        let (values, roles) = self.answers(&calls)?;
+        on_stack(depth, || query.with_session(&values, Some(&roles)))?.map(Some)
+    }
+
     /// The query with `$name` and `GETVARIABLE('name')` replaced by the
     /// session's variables.
     fn with_variables(&self, query: &SqlQuery) -> SfResult<SqlQuery> {
-        query.with_variables(&|reference, at| match reference {
+        let query = query.with_variables(&|reference, at| match reference {
             VariableRef::GetComputed(arg) => {
                 let name = self.constant_text(arg)?;
                 Ok(crate::variables::get_literal(
@@ -369,7 +425,9 @@ impl CatalogExec<'_> {
                 ))
             }
             other => crate::variables::reference(self.variables, other, at),
-        })
+        })?;
+        // And the context functions, which the engine doesn't have either.
+        Ok(self.with_session(&query, 0)?.unwrap_or(query))
     }
 
     /// The text `arg`, the argument of `GETVARIABLE`, computes: the engine
@@ -476,7 +534,7 @@ impl CatalogExec<'_> {
     /// How the engine is to run its SQL, which is all that is left of the statement by now:
     /// a large one is planned apart, and its turn ends when it takes long. `stack` is what
     /// it can need.
-    fn planning(&self, stack: usize) -> Planning<impl FnOnce()> {
+    pub(crate) fn planning(&self, stack: usize) -> Planning<impl FnOnce()> {
         if stack > stack::WORKER {
             self.take_turn();
         }
@@ -538,6 +596,35 @@ impl CatalogExec<'_> {
             None => self.view_columns(&view, &full)?,
         };
         Ok(Output::show(show::describe_columns(&columns)))
+    }
+
+    /// The names of the columns that the query of `view`, which isn't stored,
+    /// would give it.
+    ///
+    /// # Errors
+    /// What compiling and planning its query fails with.
+    pub(crate) fn plan_view(&self, view: &CatalogObject, name: Full) -> SfResult<Vec<String>> {
+        let (store, variables) = (self.store, self.variables);
+        let expanded = on_stack(stack::STATEMENT, move || {
+            let mut reader = Views {
+                store,
+                target: None,
+                count: 0,
+                variables,
+                depth: 0,
+            };
+            let definition = reader.definition(view, &mut vec![name])?;
+            Ok::<_, SfError>(Expanded::new(definition.query, stack::STATEMENT))
+        })??;
+        let Some(query) = expanded.query() else {
+            return Err(SfError::internal("a view without a query"));
+        };
+        let (sql, tables) = self.prepared(query)?;
+        let planning = self.planning(stack_for(&sql, &tables));
+        let described = self
+            .engine
+            .describe_view(&sql, tables, self.statement_time(), planning)?;
+        Ok(described.into_iter().map(|column| column.name).collect())
     }
 
     /// The columns of a view as its query gives them now.
@@ -698,6 +785,8 @@ impl CatalogExec<'_> {
         }
         self.require_database(&database)?;
         self.require_stored_schema(&database, &schema)?;
+        // Before the query is looked at.
+        self.check_no_view(kind, [&database, &schema, &name])?;
         if self.has_table_of(kind, (&database, &schema, &name))? {
             match mode {
                 CreateMode::Fail => return Err(already_exists(&name)),
@@ -977,10 +1066,17 @@ impl CatalogExec<'_> {
         last: bool,
     ) -> SfResult<(bool, Output)> {
         let mut positions = column_positions(target, columns)?;
-        let bound = self
+        let source = self
             .with_defaults(&bound, target, &positions)?
             .unwrap_or(bound);
-        let (mut sql, tables) = self.prepare(&bound, "INSERT", Some(input))?;
+        // A VALUES list is written out again below, so its calls are replaced here.
+        let called = if source.is_values() {
+            self.with_functions(&source, 0, "INSERT", Some(input))?
+        } else {
+            None
+        };
+        let bound = called.as_ref().and_then(Expanded::query).unwrap_or(&source);
+        let (mut sql, tables) = self.prepare(bound, "INSERT", Some(input))?;
         // The version that the source reads, if it reads the table.
         let read = (how.replace() && tables.iter().any(|t| t.name == input.name))
             .then(|| partition_paths(input));
@@ -994,13 +1090,26 @@ impl CatalogExec<'_> {
             .collect();
         // Snowflake converts each value of a VALUES list on its own.
         let name = written_table(input).table;
-        let rows = |as_text| bound.values_for_columns(&semi_structured, &name, as_text);
-        let mut typed = rows(true).map(|text_rows| {
-            let own = std::mem::replace(&mut sql, text_rows);
-            let semi = semi_structured.iter().any(Option::is_some);
-            rows(false).filter(|_| semi).unwrap_or(own)
-        });
-        drop(bound);
+        let depth = if called.is_some() {
+            stack::STATEMENT
+        } else {
+            0
+        };
+        let rows = |as_text| {
+            on_stack(depth, || {
+                bound.values_for_columns(&semi_structured, &name, as_text)
+            })
+        };
+        let mut typed = match rows(true)? {
+            Some(text_rows) => {
+                let own = std::mem::replace(&mut sql, text_rows);
+                let semi = semi_structured.iter().any(Option::is_some);
+                Some(rows(false)?.filter(|_| semi).unwrap_or(own))
+            }
+            None => None,
+        };
+        // They can be large.
+        drop((called, source));
         // Omitted columns with a DEFAULT get it, evaluated by the engine next to
         // the source rows.
         let defaults: Vec<(usize, String)> = target

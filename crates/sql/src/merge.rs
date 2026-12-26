@@ -45,8 +45,8 @@ use sqlparser::ast::{
     Assignment, BinaryOperator, Expr, Function, Ident, InTarget, Merge as ParsedMerge, MergeAction,
     MergeClause as ParsedClause, MergeClauseKind, MergeInsertExpr, MergeInsertKind,
     MergeUpdateExpr, MergeUpdateKind, ObjectName, ObjectNamePart, Query, SetExpr, Statement,
-    TableAlias, TableFactor, TableWithJoins, Value as AstValue, Visit, VisitMut, VisitorMut,
-    visit_expressions_mut,
+    TableAlias, TableFactor, TableWithJoins, Value as AstValue, Visit, VisitMut, Visitor,
+    VisitorMut, visit_expressions, visit_expressions_mut,
 };
 
 use crate::default_value::is_default;
@@ -220,11 +220,11 @@ fn broken() -> SfError {
 
 /// The expressions of the statement that the template has a slot for.
 #[derive(Default)]
-struct Slots(Vec<Option<Expr>>);
+pub(crate) struct Slots(Vec<Option<Expr>>);
 
 impl Slots {
     /// The text that stands for `expr` in the template.
-    fn slot(&mut self, expr: Expr) -> String {
+    pub(crate) fn slot(&mut self, expr: Expr) -> String {
         self.0.push(Some(expr));
         format!("(\"{SLOT}{}\")", self.0.len() - 1)
     }
@@ -253,7 +253,12 @@ impl VisitorMut for Slots {
 
 /// Gives every `?` its position as `:n`, in the order of the statement.
 pub(crate) fn number_placeholders(statement: &mut impl VisitMut) {
-    let mut positions = Positions::new();
+    number_from(statement, &mut Positions::new());
+}
+
+/// [`number_placeholders`] for a part of a statement, after the parts that
+/// `positions` has seen.
+pub(crate) fn number_from(statement: &mut impl VisitMut, positions: &mut Positions) {
     let _ = visit_expressions_mut(statement, |e| {
         if let Expr::Value(v) = e
             && let AstValue::Placeholder(p) = &mut v.value
@@ -349,7 +354,7 @@ fn window(tree: &impl Visit) -> Option<Function> {
 }
 
 /// Whether an expression has a subquery.
-fn has_query(expr: &Expr) -> bool {
+pub(crate) fn has_query(expr: &Expr) -> bool {
     struct Queries;
     impl sqlparser::ast::Visitor for Queries {
         type Break = ();
@@ -454,6 +459,56 @@ fn subquery_reads(on: &Expr, using: &Ident) -> bool {
         }
     }
     on.visit(&mut Reads(using, 0)).is_break()
+}
+
+/// The first call of an aggregate function in `expr`, outside its subqueries,
+/// as Snowflake writes it in an error: each column with its table, which is
+/// `target` where none is written.
+fn aggregate(expr: &Expr, target: &Ident) -> Option<String> {
+    struct Find(usize);
+    impl Visitor for Find {
+        type Break = Expr;
+
+        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<Expr> {
+            self.0 += 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<Expr> {
+            self.0 -= 1;
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Expr> {
+            match expr {
+                Expr::Function(f)
+                    if self.0 == 0 && f.over.is_none() && crate::aliases::is_aggregate(f) =>
+                {
+                    ControlFlow::Break(expr.clone())
+                }
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+    let ControlFlow::Break(mut found) = expr.visit(&mut Find(0)) else {
+        return None;
+    };
+    let _ = visit_expressions_mut(&mut found, |expr| {
+        let column = match expr {
+            Expr::Identifier(id) => Some(vec![target.clone(), id.clone()]),
+            Expr::CompoundIdentifier(ids) => Some(ids.clone()),
+            _ => None,
+        };
+        if let Some(ids) = column {
+            let names = ids.iter().map(|id| Ident::new(canon(id)));
+            *expr = Expr::CompoundIdentifier(names.collect());
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    let text = found.to_string();
+    // The name of the function is in lower case still.
+    let (name, rest) = text.split_at(text.find('(').unwrap_or(text.len()));
+    Some(format!("{}{rest}", name.to_ascii_uppercase()))
 }
 
 /// Writes `db.schema.t.a` as `t.a`, for the tables whose name in the
@@ -573,7 +628,7 @@ fn set(
 }
 
 /// Whether a value is a string constant or a bind variable.
-fn is_constant(expr: &Expr) -> bool {
+pub(crate) fn is_constant(expr: &Expr) -> bool {
     crate::query::constant_text(expr).is_some()
         || matches!(expr, Expr::Value(v) if matches!(&v.value, AstValue::Placeholder(name)
             // `$1` is a column.
@@ -742,7 +797,7 @@ fn first(clauses: &[Clause], matched: bool, slots: &mut Slots) -> String {
 }
 
 /// The one query of a template.
-fn template(text: &str) -> SfResult<Query> {
+pub(crate) fn template(text: &str) -> SfResult<Query> {
     match limits::parse(text)?.pop() {
         Some(Statement::Query(query)) => Ok(*query),
         _ => Err(broken()),
@@ -953,6 +1008,9 @@ fn read_by_name() -> (String, String) {
 /// Snowflake reads, or refuses, in another way than the parser.
 pub(crate) fn unparsed(sql: &str, error: SfError) -> SfResult<Compiled> {
     let tokens = Tokens::of(sql);
+    if let Some(wrong) = tokens.multi_table_insert() {
+        return Err(wrong);
+    }
     if tokens.is(0, "DELETE") && !tokens.is(1, "FROM") {
         return Err(tokens.unexpected(&[1]));
     }
@@ -1065,6 +1123,77 @@ impl Parts {
         }
     }
 
+    /// The query of the statement has columns of snowmock's own, which the
+    /// statement can't read.
+    fn check_own_names(&self, clauses: &[Clause]) -> SfResult<()> {
+        let exprs = clauses
+            .iter()
+            .flat_map(|c| c.condition.iter().chain(&c.values));
+        for expr in self.on.iter().chain(exprs) {
+            let found = visit_expressions(expr, |expr| {
+                let column = match expr {
+                    Expr::Identifier(id) => Some(id),
+                    Expr::CompoundIdentifier(ids) => ids.last(),
+                    _ => None,
+                };
+                match column {
+                    Some(id) if star::is_own_column(&canon(id)) => ControlFlow::Break(id.clone()),
+                    _ => ControlFlow::Continue(()),
+                }
+            });
+            if let ControlFlow::Break(id) = found {
+                let start = id.span.start;
+                return Err(SfError::new(
+                    "000904",
+                    "42000",
+                    format!(
+                        "SQL compilation error: error line {} at position {}\ninvalid identifier '{}'",
+                        start.line,
+                        start.column.saturating_sub(1),
+                        canon(&id)
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Snowflake's errors for an aggregate function where a statement that
+    /// changes rows has no group (recorded 2026-12-26). The values of an
+    /// `INSERT` aren't refused: Snowflake ran `VALUES (MAX(s.x), 1)`.
+    fn check_aggregates(&self, clauses: &[Clause]) -> SfResult<()> {
+        let fail = |code: &str, message: String| {
+            Err(SfError::new(
+                code,
+                "42601",
+                format!("SQL compilation error:\n{message}"),
+            ))
+        };
+        let (_, target) = dml::target(&self.table, self.statement.name())?;
+        let aggregate = |expr: &Expr| aggregate(expr, &target);
+        if let Some(found) = self.on.as_ref().and_then(aggregate) {
+            let (code, clause) = match self.statement {
+                MergeStatement::Merge => ("002083", "ON clause"),
+                _ => ("002035", "where clause"),
+            };
+            return fail(
+                code,
+                format!("Invalid aggregate function in {clause} [{found}]"),
+            );
+        }
+        let changed = clauses
+            .iter()
+            .filter(|c| c.matched)
+            .flat_map(|c| c.condition.iter().chain(&c.values));
+        if changed.into_iter().any(|expr| aggregate(expr).is_some()) {
+            return fail(
+                "000979",
+                "[PSEUDOCOLUMN(VOL_ID)] is not a valid group by expression".to_string(),
+            );
+        }
+        Ok(())
+    }
+
     /// The compiled statement, with `clauses`.
     fn compile(mut self, mut clauses: Vec<Clause>, sql: &str) -> SfResult<Compiled> {
         let kind = self.statement;
@@ -1083,6 +1212,8 @@ impl Parts {
             )));
         }
         dml_errors::distinct_aliases(&names)?;
+        self.check_own_names(&clauses)?;
+        self.check_aggregates(&clauses)?;
         self.check_windows(&clauses, &target)?;
         // The target's only alias is the one the template gives it.
         let mut shorten = Shorten(unaliased(&self.table.relation).into_iter().collect(), 0);

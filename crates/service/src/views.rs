@@ -17,9 +17,12 @@ use snowmock_catalog::information_schema::SCHEMA;
 use snowmock_catalog::{CatalogObject, MetadataStore, ObjectKey};
 use snowmock_core::stack::on_stack;
 use snowmock_core::{SfError, SfResult};
-use snowmock_sql::{ObjName, SqlQuery, ViewDefinition, view_definition};
+use snowmock_sql::{
+    BindLiteral, ContextFunction, ObjName, SqlQuery, VariableRef, ViewDefinition, view_definition,
+};
 
 use crate::info_schema::missing;
+use crate::variables::Variables;
 
 /// The most views one statement reads. Each query that [`Views::expand`]
 /// works through (the statement, then every definition) counts one for each
@@ -102,6 +105,61 @@ pub(crate) struct Views<'a> {
     /// How many views were read so far: one for each view a query names,
     /// for each query worked through.
     pub count: usize,
+    /// The session's variables, which `$name` in a view reads.
+    pub variables: &'a Variables,
+    /// How many functions' bodies the query is in.
+    pub depth: usize,
+}
+
+/// `query`, the text of an object in this schema, with the object's own answers to
+/// `CURRENT_DATABASE` and `CURRENT_SCHEMA`, and with `path` to `CURRENT_SCHEMAS`. The
+/// other context functions are answered for the session that reads the object
+/// (recorded 2026-12-26).
+pub(crate) fn at_home(
+    store: &dyn MetadataStore,
+    query: SqlQuery,
+    [database, schema]: [&str; 2],
+    path: bool,
+) -> SfResult<SqlQuery> {
+    let Some(calls) = query.session_calls() else {
+        return Ok(query);
+    };
+    let text = |value: String| BindLiteral::Cast {
+        text: Some(value),
+        ty: "VARCHAR(134217728)".to_string(),
+    };
+    let mut own = vec![
+        (ContextFunction::Database, text(database.to_string())),
+        (ContextFunction::Schema, text(schema.to_string())),
+    ];
+    // Only when asked: some names have no search path to write.
+    if path && calls.functions.contains(&ContextFunction::Schemas) {
+        let home = crate::SessionContext {
+            user: String::new(),
+            role: String::new(),
+            secondary_roles: false,
+            warehouse: None,
+            database: Some(database.to_string()),
+            schema: Some(schema.to_string()),
+        };
+        let path = crate::context::search_path(&home, store)?;
+        own.push((ContextFunction::Schemas, text(path)));
+    }
+    query.with_session(&own, None)
+}
+
+/// The full name that `written` has inside a view or a function of this database
+/// and schema.
+pub(crate) fn within([database, schema]: [&str; 2], written: &ObjName) -> Full {
+    match written.0.as_slice() {
+        [d, s, t] => [d.clone(), s.clone(), t.clone()],
+        [s, t] => [database.to_string(), s.clone(), t.clone()],
+        other => [
+            database.to_string(),
+            schema.to_string(),
+            other.last().cloned().unwrap_or_default(),
+        ],
+    }
 }
 
 impl Views<'_> {
@@ -172,7 +230,7 @@ impl Views<'_> {
 
     /// A view's definition with its own views put in. Its names resolve in
     /// the view's database and schema.
-    fn definition(
+    pub(crate) fn definition(
         &mut self,
         view: &CatalogObject,
         open: &mut Vec<Full>,
@@ -188,21 +246,24 @@ impl Views<'_> {
             (Some(database), Some(schema)) => (database.clone(), schema.clone()),
             _ => return Err(SfError::internal("view without a schema")),
         };
-        let definition = view_definition(view.definition.as_deref().unwrap_or_default())?;
-        let within = |written: &ObjName| -> Option<Full> {
-            Some(match written.0.as_slice() {
-                [d, s, t] => [d.clone(), s.clone(), t.clone()],
-                [s, t] => [database.clone(), s.clone(), t.clone()],
-                other => [
-                    database.clone(),
-                    schema.clone(),
-                    other.last().cloned().unwrap_or_default(),
-                ],
-            })
-        };
+        let full = |written: &ObjName| Some(within([&database, &schema], written));
+        let mut definition = view_definition(view.definition.as_deref().unwrap_or_default())?;
+        let variables = self.variables;
+        definition.query = definition
+            .query
+            .with_variables(&|reference, at| match reference {
+                VariableRef::GetComputed(_) => Err(SfError::not_supported(
+                    "GETVARIABLE of an expression in a view",
+                )),
+                other => crate::variables::reference(variables, other, at),
+            })?;
+        let query = definition.query.with_function_names(&full, self.depth);
+        // The search path is the view's too, unlike that of a function.
+        let query = self.expand(&query, &full, open)?;
+        let query = at_home(self.store, query, [&database, &schema], true)?;
         Ok(ViewDefinition {
-            query: self.expand(&definition.query, &within, open)?,
-            columns: definition.columns,
+            query,
+            ..definition
         })
     }
 }
@@ -462,8 +523,14 @@ mod tests {
             (missing.code.as_str(), missing.sqlstate.as_str()),
             ("002003", "42S02")
         );
-        // Nothing checks a view when it is created.
+        // What it read can go after it is created.
+        assert_eq!(
+            fails(&svc, &token, "create view broken as select * from nowhere").code,
+            "002003"
+        );
+        run(&svc, &token, "create table nowhere (x int)");
         run(&svc, &token, "create view broken as select * from nowhere");
+        run(&svc, &token, "drop table nowhere");
         let err = fails(&svc, &token, "select * from broken");
         assert_eq!(
             (err.code.as_str(), err.sqlstate.as_str()),
@@ -770,10 +837,10 @@ mod tests {
             ),
             ["1|ann", "2|bob", "3|ann"]
         );
-        // A repeated name in a view is found like one in a subquery.
-        run(&svc, &token, "create view dup as select id, id from orders");
-        assert_eq!(fails(&svc, &token, "select id from dup").code, "002028");
-        assert_eq!(rows(&svc, &token, "select * from dup where 1 = 0").len(), 0);
+        assert_eq!(
+            fails(&svc, &token, "create view dup as select id, id from orders").code,
+            "002025"
+        );
         // What a subquery in FROM can't have, a view can't have either.
         for sql in [
             "select * from v sample (10)",

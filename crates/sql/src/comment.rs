@@ -46,11 +46,12 @@ pub(crate) fn compile(c: &mut Cursor<'_>) -> SfResult<Compiled> {
     if c.eat(&["COLUMN"]) {
         return column(c, if_exists);
     }
-    for kind in ["DATABASE", "SCHEMA"] {
-        // `DATABASE ROLE` is a type of its own.
-        if c.word_at(0).as_deref() == Some(kind) && c.word_at(1).as_deref() != Some("ROLE") {
-            return Err(SfError::not_supported(format!("COMMENT ON {kind}")));
-        }
+    if c.eat(&["SCHEMA"]) {
+        return container(c, if_exists, 2);
+    }
+    // `DATABASE ROLE` is a type of its own.
+    if c.word_at(1).as_deref() != Some("ROLE") && c.eat(&["DATABASE"]) {
+        return container(c, if_exists, 1);
     }
     if c.eat(&["CONSTRAINT"]) {
         return Err(SfError::new(
@@ -88,6 +89,25 @@ pub(crate) fn compile(c: &mut Cursor<'_>) -> SfResult<Compiled> {
         signature,
         if_exists,
         action: ObjectAlter::Set(BTreeMap::from([("COMMENT".to_string(), comment)])),
+    })
+}
+
+/// `<database>` or `[<database>.]<schema>`, of at most `parts` parts, and
+/// `IS '<text>'`.
+fn container(c: &mut Cursor<'_>, if_exists: bool, parts: usize) -> SfResult<Compiled> {
+    let object = name(c, usize::MAX)?;
+    if object.0.len() > parts {
+        return Err(SfError::new(
+            "002043",
+            "02000",
+            "SQL compilation error:\nObject does not exist, or operation cannot be performed.",
+        ));
+    }
+    Ok(Compiled::CommentContainer {
+        name: object,
+        schema: parts == 2,
+        if_exists,
+        comment: is_text(c)?,
     })
 }
 
