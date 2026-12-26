@@ -31,6 +31,7 @@ mod ddl;
 mod default_value;
 mod dml;
 mod dml_errors;
+mod double_dot;
 mod flatten;
 mod functions;
 mod generic;
@@ -754,6 +755,9 @@ impl Compiled {
 pub fn compile(sql: &str) -> SfResult<Compiled> {
     // Before anything reads the text: none of it runs when this refuses it.
     lexical::check(sql)?;
+    // `database..name` for every reader that follows.
+    let written = double_dot::written_out(sql);
+    let sql = written.as_deref().unwrap_or(sql);
     if let Some(begin) = transaction::compile(sql) {
         return Ok(begin);
     }

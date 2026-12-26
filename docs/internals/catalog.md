@@ -22,6 +22,7 @@ References: [CREATE DATABASE](https://docs.snowflake.com/en/sql-reference/sql/cr
 1. **Compile (`snowmock-sql`).** `compile` parses the SQL with sqlparser's `SnowflakeDialect`.
    - `ddl.rs` and `show.rs` turn the AST into `Compiled::CreateTable`, `Compiled::ShowTables` and so on.
    - Names are canonicalised in `names.rs`. Each part is upper-cased unless it was quoted.
+   - `database..name` means `database.PUBLIC.name` (recorded 2026-12-26). Some statements are read by sqlparser and some from tokens, so `double_dot.rs` writes `PUBLIC` into the text before either reads it, and leaves the paths of stages and files alone.
    - Type names map to `SfType` in `types.rs`. For example, `INT` becomes `NUMBER(38,0)` and `STRING` becomes `VARCHAR(16777216)`. An unknown type raises error 002040.
    - This crate is pure. It resolves nothing against the session or the store.
 2. **Resolve and execute (`snowmock-service`, `catalog_exec.rs`).** `CatalogExec` resolves partial names against the session context, calls the store and applies the context side effects. It builds the status messages and errors.
@@ -143,6 +144,7 @@ A retention time of 0 on a schema or database is not modelled: they can always b
 
 ## Differences
 
+- A statement with `database..name` is read with `PUBLIC` written into it. So the text of a view made that way has `PUBLIC`, an unaliased column that is computed from such a name shows it, and the position in an error on the same line is 6 further for each. A name in the argument of `IDENTIFIER(…)` is not read that way.
 - There is no RBAC yet. Owners are the current role, and `USE ROLE` and `USE WAREHOUSE` accept any name. Grants are stored and shown, and nothing checks them ([grants](grants.md)).
 - `CREATE TABLE ... AS SELECT` and `CREATE TABLE ... LIKE` work, with the differences listed in [views and CTAS](views-and-ctas.md#differences).
 - Temporary tables (`temporary/tables.rs` in `snowmock-service`): the data files of one that is gone stay in the data directory, as those of any dropped table. What another session renames or drops keeps its name in them: a role in the grants on them and as their owner, a sequence in a default (`002073` on the next `INSERT`), and a permanent table in a foreign key. A foreign key of a permanent table to a temporary one is removed when another session alters that table. A temporary table that a version before this one stored in the data directory stays there for all sessions until it is dropped.
