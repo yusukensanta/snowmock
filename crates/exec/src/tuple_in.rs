@@ -7,8 +7,9 @@
 //! comparison (recorded 2026-12-26, #303). Writing the comparisons out gives
 //! both. A list that neither can change is left to the engine, which looks a
 //! value up in it: no part may be `NULL`, and no part mixes dates, times and
-//! timestamps. A list of more than [`MOST`] parts is left to it too: planning
-//! that many comparisons takes minutes.
+//! timestamps. A list of more than [`MOST`] parts is left to it too: the
+//! comparisons of a long one take minutes to plan, and overflow the stack in
+//! `UPDATE`, `DELETE` and correlated subqueries.
 
 use arrow::datatypes::DataType;
 use datafusion::common::DFSchema;
@@ -18,8 +19,9 @@ use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, lit};
 
 use crate::ltz::{input_schema, map_named};
 
-/// The most parts of a list that is written out: 1,000 pairs.
-const MOST: usize = 2_000;
+/// The most parts of a list that is written out: 100 pairs. The stack
+/// overflowed at about 1,000 parts.
+const MOST: usize = 200;
 
 /// The values of a tuple.
 fn tuple(expr: &Expr) -> Option<&[Expr]> {
