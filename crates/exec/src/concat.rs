@@ -28,6 +28,8 @@
 //! chain ([`is_chain`]), and [`joined`] makes one call with all its strings, once
 //! the engine has found what a `GROUP BY` has in the select list: that can be the
 //! beginning of a chain (`GROUP BY a || '-'` and `a || '-' || MAX(b)`).
+//!
+//! `REPLACE` has the same limit, and its error quotes no text (recorded, #384).
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -44,14 +46,19 @@ use datafusion::logical_expr::{
     ColumnarValue, Expr, ExprSchemable, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
     Signature, Volatility,
 };
+use datafusion::prelude::lit;
 use datafusion::sql::sqlparser::ast::BinaryOperator;
 use snowmock_core::SfError;
 
-use crate::int_args::{MAX_STRING, lengths};
+use crate::args::Texts;
+use crate::int_args::{MAX_STRING, lengths, sf};
 use crate::ltz::map_named;
+use crate::null_args;
 
 /// The engine name of `||` between two strings.
 const OPERATOR: &str = "snowmock_concat";
+
+const REPLACE: &str = "replace";
 
 /// How many characters of the result the error quotes.
 const QUOTED: usize = 200;
@@ -101,7 +108,7 @@ impl ExprPlanner for OperatorPlanner {
     }
 }
 
-/// Plans `CONCAT` with the length check. It comes after the planner of
+/// Plans `CONCAT` and `REPLACE` with the length check. It comes after the planner of
 /// [`crate::strict_nulls`].
 #[derive(Debug)]
 pub(crate) struct Planner;
@@ -110,12 +117,15 @@ impl ExprPlanner for Planner {
     fn plan_scalar(
         &self,
         expr: RawScalarExpr,
-        _schema: &DFSchema,
+        schema: &DFSchema,
     ) -> Result<PlannerResult<RawScalarExpr>> {
-        if expr.func.name() != "concat" {
+        if expr.func.name() == snowmock_sql::LIKE_PATTERN {
+            return like_pattern(expr, schema);
+        }
+        if !matches!(expr.func.name(), "concat" | REPLACE) {
             return Ok(PlannerResult::Original(expr));
         }
-        let udf = ScalarUDF::from(CheckedConcat { inner: expr.func });
+        let udf = ScalarUDF::from(Checked { inner: expr.func });
         Ok(PlannerResult::Planned(Expr::ScalarFunction(
             ScalarFunction::new_udf(Arc::new(udf), expr.args),
         )))
@@ -169,6 +179,73 @@ fn one_call(expr: Expr) -> Transformed<Expr> {
     }
 }
 
+/// Plans [`snowmock_sql::LIKE_PATTERN`]. Of another type than a string the pattern stays:
+/// it has no backslashes, and `LIKE` refuses it or not.
+fn like_pattern(
+    mut expr: RawScalarExpr,
+    schema: &DFSchema,
+) -> Result<PlannerResult<RawScalarExpr>> {
+    let (Some(pattern), true) = (expr.args.pop(), expr.args.is_empty()) else {
+        return internal_err!("{} takes one argument", snowmock_sql::LIKE_PATTERN);
+    };
+    let is_other = pattern.get_type(schema).is_ok_and(|ty| !is_text(&ty));
+    if is_other {
+        return Ok(PlannerResult::Planned(pattern));
+    }
+    let replace = null_args::wrap(datafusion::functions::string::replace());
+    let replace = ScalarUDF::from(Checked {
+        inner: Arc::new(replace),
+    });
+    let args = vec![pattern, lit(r"\"), lit(r"\\")];
+    Ok(PlannerResult::Planned(replace.call(args)))
+}
+
+/// The pattern of a `LIKE` as the statement has it, without the `REPLACE` of
+/// [`like_pattern`] and the length that [`crate::text_lengths`] gives that.
+pub(crate) fn written_pattern(pattern: &Expr) -> &Expr {
+    let text = |e: &Expr, text: &str| crate::arith::string_literal(e) == Some(text);
+    match pattern {
+        Expr::ScalarFunction(call) if call.func.name() == "snowmock_width" => {
+            call.args.first().map_or(pattern, written_pattern)
+        }
+        Expr::ScalarFunction(call) if call.func.name() == REPLACE => match call.args.as_slice() {
+            [pattern, from, to] if text(from, r"\") && text(to, r"\\") => pattern,
+            _ => pattern,
+        },
+        _ => pattern,
+    }
+}
+
+/// Stands for the pattern of a `LIKE` until [`Planner`] has planned it.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct LikePattern {
+    signature: Signature,
+}
+
+pub(crate) fn like_pattern_function() -> ScalarUDF {
+    ScalarUDF::from(LikePattern {
+        signature: Signature::any(1, Volatility::Immutable),
+    })
+}
+
+impl ScalarUDFImpl for LikePattern {
+    fn name(&self) -> &'static str {
+        snowmock_sql::LIKE_PATTERN
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        internal_err!("{} is gone once it is planned", self.name())
+    }
+
+    fn invoke_with_args(&self, _: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        internal_err!("{} is gone once it is planned", self.name())
+    }
+}
+
 /// The error for a result of more than the longest string, quoting the
 /// start of the row's strings.
 fn too_long(row: usize, strings: &[ArrayRef]) -> DataFusionError {
@@ -218,13 +295,44 @@ fn check_length(strings: &[ArrayRef], rows: usize, in_order: bool) -> Result<()>
     Ok(())
 }
 
-/// The engine's `concat`, after the length check.
+/// Fails if `REPLACE(text, from, to)` would be longer than the longest string on a row.
+fn check_replaced(args: &[ColumnarValue], rows: usize) -> Result<()> {
+    let [text, from, to] = args else {
+        return Ok(());
+    };
+    let (text, from, to) = (Texts::new(text)?, Texts::new(from)?, Texts::new(to)?);
+    let longest = MAX_STRING as usize;
+    for row in 0..rows {
+        let (Some(text), Some(from), Some(to)) = (text.get(row), from.get(row), to.get(row)) else {
+            continue;
+        };
+        // The engine replaces nothing then.
+        if from.is_empty() {
+            continue;
+        }
+        // The bytes tell that most results are short.
+        let most = text.len() / from.len() + 1;
+        if most.saturating_mul(to.len()).saturating_add(text.len()) <= longest {
+            continue;
+        }
+        let chars = |text: &str| text.chars().count();
+        let found = text.matches(from).count();
+        let kept = chars(text) - found * chars(from);
+        if found.saturating_mul(chars(to)).saturating_add(kept) > longest {
+            let message = "String '(REPLACE result)' is too long and would be truncated";
+            return Err(sf(SfError::new("100078", "22000", message)));
+        }
+    }
+    Ok(())
+}
+
+/// The engine's `concat` or `replace`, after the length check.
 #[derive(Debug, PartialEq, Eq, Hash)]
-struct CheckedConcat {
+struct Checked {
     inner: Arc<ScalarUDF>,
 }
 
-impl ScalarUDFImpl for CheckedConcat {
+impl ScalarUDFImpl for Checked {
     fn name(&self) -> &str {
         self.inner.name()
     }
@@ -249,12 +357,16 @@ impl ScalarUDFImpl for CheckedConcat {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let strings = args
-            .args
-            .iter()
-            .map(|a| a.to_array(args.number_rows))
-            .collect::<Result<Vec<_>>>()?;
-        check_length(&strings, args.number_rows, false)?;
+        if self.name() == REPLACE {
+            check_replaced(&args.args, args.number_rows)?;
+        } else {
+            let strings = args
+                .args
+                .iter()
+                .map(|a| a.to_array(args.number_rows))
+                .collect::<Result<Vec<_>>>()?;
+            check_length(&strings, args.number_rows, false)?;
+        }
         self.inner.invoke_with_args(args)
     }
 }
@@ -520,6 +632,42 @@ mod tests {
                 e.message,
                 format!("String '{start}...' is too long and would be truncated in 'CONCAT'"),
                 "{expr}"
+            );
+        }
+    }
+
+    #[test]
+    fn replace_has_the_same_limit() {
+        // Recorded for `REPLACE` and `REGEXP_REPLACE` (#384): two characters more fail.
+        let n = MAX_STRING / 2;
+        let part = "repeat('a', 1024)";
+        for (expr, length) in [
+            (
+                format!("replace(repeat('a', {n}), {part}, repeat('é', 2048))"),
+                MAX_STRING,
+            ),
+            (
+                format!("replace(repeat('a', 1000000), '', {part})"),
+                1_000_000,
+            ),
+        ] {
+            let length = Value::Number {
+                unscaled: length.into(),
+                scale: 0,
+            };
+            assert_eq!(query(&format!("length({expr})")).unwrap(), length, "{expr}");
+        }
+        assert_eq!(query("replace('abc', 'b', '')").unwrap(), text("ac"));
+        assert_eq!(query("replace('abc', 'b', NULL)").unwrap(), Value::Null);
+        for expr in [
+            format!("replace(repeat('a', {n}) || 'b', {part}, repeat('x', 2048))"),
+            "replace(repeat('a', 1000000), 'a', repeat('x', 500))".into(),
+        ] {
+            let e = query(&format!("length({expr})")).unwrap_err();
+            assert_eq!((e.code.as_str(), e.sqlstate.as_str()), ("100078", "22000"));
+            assert_eq!(
+                e.message,
+                "String '(REPLACE result)' is too long and would be truncated"
             );
         }
     }

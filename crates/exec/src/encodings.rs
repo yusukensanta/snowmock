@@ -679,6 +679,19 @@ fn to_binary(text: &str, format: &str) -> Result<Vec<u8>, Unread> {
     }
 }
 
+/// The bytes that `text` is in base64; `None` if it is illegal.
+pub(crate) fn from_base64(text: &str) -> Option<Vec<u8>> {
+    to_binary(text, "BASE64").ok()
+}
+
+/// `bytes` as base64, in one line.
+pub(crate) fn to_base64(bytes: &[u8]) -> String {
+    Alphabet(STANDARD).encode(bytes, 0)
+}
+
+/// What stands for the last two of the 64 characters, and for the padding.
+const STANDARD: [char; 3] = ['+', '/', '='];
+
 /// The characters of base64: the letters and digits, two more, and the padding.
 struct Alphabet([char; 3]);
 
@@ -688,7 +701,7 @@ impl Alphabet {
     /// With the characters that `chosen` has for `+`, `/` and `=`.
     fn new(chosen: Option<&str>) -> Result<Self, Unread> {
         let chosen = chosen.unwrap_or_default();
-        let mut characters = ['+', '/', '='];
+        let mut characters = STANDARD;
         for (i, c) in chosen.chars().enumerate() {
             match characters.get_mut(i) {
                 Some(character) => *character = c,

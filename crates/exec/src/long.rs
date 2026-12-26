@@ -145,7 +145,8 @@ fn split(expr: Expr, op: Operator, count: usize, conditions: &mut Vec<Expr>) {
 /// leaves open if they are few, and else on all. In `s = 'x' OR … OR s <> 'x' OR s::int > 5`
 /// that keeps the conversion from reading `x`, but not if it is in a half of its own. So a
 /// condition that can fail gets all that come before it on its left. Those of a filter are
-/// guarded for each row ([`crate::guard`]), except inside other expressions.
+/// guarded for each row ([`crate::guard`]), and at last those inside other expressions
+/// ([`crate::inside`]).
 ///
 /// The engine drops repeated conditions too, but only looks for one in what is joined to it on
 /// one side, so in halves it misses most. With `s::int = 7 OR n = 1 OR s::int = 7`, the second
