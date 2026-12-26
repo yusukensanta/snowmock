@@ -32,7 +32,7 @@ use crate::{Compiled, limits};
 pub(crate) mod source;
 mod unload;
 
-pub use source::{StagedSource, is_staged};
+pub use source::{StagedSource, is_staged, resolve_staged_arguments};
 pub use unload::Unload;
 
 /// Which stage a location names.

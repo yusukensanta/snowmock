@@ -63,6 +63,7 @@ mod outer_refs;
 mod plan_widths;
 mod recursive_types;
 mod round_types;
+mod scalar_subqueries;
 mod sequence;
 mod set_numbers;
 mod shift;
@@ -1004,7 +1005,8 @@ async fn plan(
         (state, plan, _) = parse().await.map_err(|e| engine_error(&e))?;
     }
     state.execution_props_mut().query_execution_start_time = start;
-    let plan = variant::rewrite(plan, time_zone)
+    let plan = scalar_subqueries::check(plan)
+        .and_then(|p| variant::rewrite(p, time_zone))
         .and_then(shift::rewrite)
         .and_then(format_funcs::from_numbers)
         .and_then(format_funcs::with_scales)
