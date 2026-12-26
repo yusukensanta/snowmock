@@ -754,6 +754,14 @@ impl Accumulator for Group {
         let Some(values) = columns.first() else {
             return Ok(());
         };
+        // A column can get another type after the call was planned
+        // ([`crate::set_numbers`]), and only a text joins.
+        let values = match self.job {
+            Job::Text(_) if values.data_type() != &DataType::Utf8 => {
+                &arrow::compute::cast(values, &DataType::Utf8)?
+            }
+            _ => values,
+        };
         let given = columns
             .get(self.key_places.clone())
             .unwrap_or_default()

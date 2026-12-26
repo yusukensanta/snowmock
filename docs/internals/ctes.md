@@ -10,12 +10,25 @@ A recursive CTE ([WITH](https://docs.snowflake.com/en/sql-reference/constructs/w
 - With an alias, `FROM r q`, the column is `q.id`, and `r.id` fails with `000904`.
 - A quoted name that isn't upper-case, `WITH RECURSIVE "r" …`, fails with `001100`, `'r' is an invalid Recursive CTE`.
 
+A recursion doesn't need the word `RECURSIVE` (recorded 2026-12-26).
+
+What a name means (recorded 2026-12-26, #360 and #391):
+
+- A `WITH` query can be read by those after it in its `WITH` and by the query of that `WITH`. Anywhere else its name is a table's: in `WITH b AS (SELECT * FROM a), a AS (…)`, `b` reads the table `a`.
+- Of the `WITH` queries of one name that can be read, the **first** counts: the one furthest out, not the nearest. In `WITH w AS (SELECT 1 k) SELECT * FROM (WITH w AS (SELECT 2 k) SELECT k FROM w) p` the answer is 1. The same holds in a subquery, in a branch of a `UNION` and for two queries of one name in one `WITH`. The query that loses is still compiled, so an unknown column in it fails.
+- A view's `WITH` queries are its own.
+- A `WITH` query that reads its own name is a recursion. It fails with `001100` when it isn't a set operation whose first part reads something else, or when it reads itself from a subquery; `UNION` without `ALL` isn't allowed in it.
+
 ## How snowmock does it
+
+The engine and the other passes take the nearest `WITH` query and have one namespace for all of them. So `cte_names.rs` in `snowmock-sql` renames, before anything else reads the statement, a `WITH` query that loses to an earlier one, and one whose name is also read as a table; references that mean it keep the old name as their alias. It also writes `RECURSIVE` where a query reads itself. The `001100` check runs on the statement as parsed.
 
 `snowmock-sql` (`query.rs`) finds a recursive CTE by its reading its own name under `WITH RECURSIVE`. The engine registers the rows of the previous step under that name in lower case, so it didn't find `r.id` under `R`. `alias_itself` therefore gives each reference to itself the CTE's name as an alias, unless one is written. The replayed statements are in `crates/service/tests/recorded/ctes.txt`.
 
 ## Differences
 
+- Without the word `RECURSIVE`, a recursion with `UNION` instead of `UNION ALL` is refused (`SNOWMOCK-0001`); Snowflake refuses it with or without the word, and here it runs with it.
+- A recursion that reads itself from a subquery in its recursive part, `UNION ALL SELECT id + 1 FROM (SELECT * FROM a) q`, runs here; Snowflake fails with `001100` (recorded 2026-12-26).
 - A recursive CTE with a quoted name that isn't upper-case runs here; Snowflake fails with `001100`.
 - A recursive part that reads a table of the CTE's name by its full name, such as `db.s.r` beside `r`, fails on Snowflake as a second self-reference (recorded 2026-12-26). snowmock refuses it without an alias (`SNOWMOCK-0001`), where the engine would return other rows, and runs it with one.
 - A wildcard beside a column of the same name over a recursive CTE, `SELECT r.id, r.* FROM r`, fails with `SNOWMOCK-0001`.

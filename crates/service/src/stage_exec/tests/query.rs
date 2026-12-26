@@ -957,6 +957,9 @@ fn an_object_of_all_columns_has_none_of_a_location() {
     assert_eq!(rows(&f, "select * from u where id > 1"), "2|{} 5|{}");
     let e = f.error("select object_construct(*) from t, t u, @c");
     assert_eq!(e.code, "SNOWMOCK-0001");
+    // With options the location's own columns would show.
+    let e = f.error("select object_construct(* exclude id) from @c/a.csv s, t");
+    assert_eq!(e.code, "SNOWMOCK-0001");
     let e = f.error("copy into t from (select $1, to_json(object_construct(*)) from @c/a.csv)");
     assert_eq!(e.code, "SNOWMOCK-0001");
 }

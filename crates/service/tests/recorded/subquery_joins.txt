@@ -1,0 +1,81 @@
+> CREATE TABLE ~a (id INT, x INT)
+ok
+
+> INSERT INTO ~a VALUES (1,10),(2,20)
+[{"#rows inserted":2}]
+
+> CREATE TABLE ~b (id INT, y INT)
+ok
+
+> INSERT INTO ~b VALUES (1,100),(3,300)
+[{"#rows inserted":2}]
+
+> select p.id from ~a p join ~a q on exists (select 1 from ~a z where z.id = p.x / 10) order by 1
+[{"ID":1},{"ID":1},{"ID":2},{"ID":2}]
+
+> select p.id pid, q.id qid from ~a p join ~a q on p.id = q.id and p.id in (select id from ~a where id > 1) order by 1
+[{"PID":2,"QID":2}]
+
+> select p.id pid, q.id qid from ~a p join ~b q on p.x = (select max(z.x) from ~a z where z.id = q.id) order by 1,2
+[{"PID":1,"QID":1}]
+
+> select p.id pid, q.id qid from ~a p join ~b q on p.id = q.id and not exists (select 1 from ~a z where z.x = q.y) order by 1
+[{"PID":1,"QID":1}]
+
+> select p.id pid, q.id qid from ~a p join ~b q on p.id = q.id and p.x > (select avg(x) from ~a) order by 1
+[]
+
+> select p.id pid, q.id qid from ~a p join ~b q on exists (select 1 from ~a z where z.id = p.id and z.id = q.id) order by 1,2
+[{"PID":1,"QID":1}]
+
+> select p.id pid, q.id qid from ~a p left join ~b q on p.id = q.id and exists (select 1 from ~a z where z.id = q.id) order by 1
+[{"PID":1,"QID":1},{"PID":2,"QID":null}]
+snowmock: ERR SNOWMOCK-0001
+
+> select p.id pid, q.id qid from ~a p left join ~b q on p.id = q.id and q.id in (select id from ~a) order by 1
+[{"PID":1,"QID":1},{"PID":2,"QID":null}]
+
+> select p.id pid, q.id qid from ~a p left join ~b q on p.id = q.id and p.x > (select avg(x) from ~a) order by 1
+[{"PID":1,"QID":null},{"PID":2,"QID":null}]
+
+> select p.id pid, q.id qid from ~a p left join ~b q on p.id = q.id and exists (select 1 from ~a z where z.id = 99) order by 1
+[{"PID":1,"QID":null},{"PID":2,"QID":null}]
+
+> select p.id pid, q.id qid from ~a p left join ~b q on p.id = q.id and p.id in (select id from ~a where id > 1) order by 1
+[{"PID":2,"QID":null}]
+snowmock: ERR SNOWMOCK-0001
+
+> select p.id pid, q.id qid from ~a p left join ~b q on p.id = q.id and exists (select 1 from ~a z where z.id = p.id and z.id = 2) order by 1
+[{"PID":2,"QID":null}]
+snowmock: ERR SNOWMOCK-0001
+
+> select p.id pid, q.id qid from ~a p join ~b q on exists (select 1 from ~a z where z.id = 99) order by 1,2
+[]
+
+> select p.id pid, q.id qid from ~a p join ~b q on p.id = q.id and exists (select 1 from ~a z where z.id = 1) order by 1,2
+[{"PID":1,"QID":1}]
+
+> select p.id pid, q.id qid from ~a p join ~b q on p.id = q.id or exists (select 1 from ~a z where z.id = p.id and z.id = q.id + 1) order by 1,2
+[{"PID":1,"QID":1},{"PID":2,"QID":1}]
+
+> select p.id pid, q.id qid, r.id rid from ~a p join ~b q on exists (select 1 from ~a z where z.id = p.id and z.id = q.id) left join ~b r on r.id = p.id + 2 order by 1,2,3
+[{"PID":1,"QID":1,"RID":3}]
+
+> select p.id pid from ~a p where p.id in (select q.id from ~a q join ~b r on exists (select 1 from ~a z where z.id = q.id and z.id = r.id)) order by 1
+[{"PID":1}]
+
+> select p.id pid, q.id qid from ~b q right join ~a p on p.id = q.id and p.id in (select id from ~a where id > 1) order by 1
+[{"PID":2,"QID":null}]
+snowmock: ERR SNOWMOCK-0001
+
+> select p.id pid, q.id qid from ~a p join ~b q on p.id in (select z.id from ~a z where z.x < q.y) order by 1,2
+[{"PID":1,"QID":1},{"PID":1,"QID":3},{"PID":2,"QID":1},{"PID":2,"QID":3}]
+
+> CREATE TABLE ~c (id INT, x INT)
+ok
+
+> INSERT INTO ~c VALUES (1,10),(2,0)
+[{"#rows inserted":2}]
+
+> select p.id pid from ~c p join ~c q on p.id = q.id and exists (select 1 from ~c z where z.id = p.id and z.x > 0) and q.x / p.x >= 0 order by 1
+[{"PID":1}]

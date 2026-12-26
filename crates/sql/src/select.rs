@@ -205,6 +205,9 @@ fn const_expr(expr: &Expr, positions: &mut Positions) -> SfResult<Option<ConstEx
             if name.value.eq_ignore_ascii_case("GETVARIABLE") {
                 return Ok(get_variable(&f.args));
             }
+            if name.value.eq_ignore_ascii_case("IS_ROLE_IN_SESSION") {
+                return Ok(string_argument(&f.args).map(ConstExpr::RoleInSession));
+            }
             if !takes_no_args {
                 return Ok(None);
             }
@@ -212,7 +215,9 @@ fn const_expr(expr: &Expr, positions: &mut Positions) -> SfResult<Option<ConstEx
         }
         // CURRENT_USER and friends may also appear without parentheses.
         Expr::Identifier(ident) if ident.quote_style.is_none() => {
-            ContextFunction::from_name(&ident.value).map(ConstExpr::Context)
+            ContextFunction::from_name(&ident.value)
+                .filter(|f| f.may_omit_parentheses())
+                .map(ConstExpr::Context)
         }
         _ => None,
     })
@@ -229,10 +234,11 @@ pub(crate) fn variable_name(placeholder: &str) -> Option<String> {
 
 /// `GETVARIABLE('name')`; `None` for any other argument.
 fn get_variable(args: &FunctionArguments) -> Option<ConstExpr> {
-    getvariable_name(args).map(ConstExpr::GetVariable)
+    string_argument(args).map(ConstExpr::GetVariable)
 }
 
-fn getvariable_name(args: &FunctionArguments) -> Option<String> {
+/// The argument of a call that has one, a string literal.
+fn string_argument(args: &FunctionArguments) -> Option<String> {
     let FunctionArguments::List(list) = args else {
         return None;
     };
@@ -251,7 +257,7 @@ pub(crate) fn getvariable_literal(f: &sqlparser::ast::Function) -> Option<String
         return None;
     };
     (id.quote_style.is_none() && id.value.eq_ignore_ascii_case("getvariable"))
-        .then(|| getvariable_name(&f.args))
+        .then(|| string_argument(&f.args))
         .flatten()
 }
 

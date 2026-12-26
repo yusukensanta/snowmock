@@ -1,0 +1,222 @@
+//! What Snowflake holds views to, and where their names meet those of tables
+//! (recorded 2026-12-26).
+
+use std::collections::BTreeSet;
+
+use snowmock_catalog::{
+    CatalogObject, ColumnDef, CreateMode, ObjectKey, TableKind, already_exists, typed,
+};
+use snowmock_core::{SfError, SfResult};
+use snowmock_sql::{Compiled, ObjName, SqlQuery, ViewDefinition};
+
+use super::CatalogExec;
+use crate::views::{self, Full};
+
+pub(super) fn exists_as(name: &str, kind: &str) -> SfError {
+    SfError::new(
+        "001998",
+        "42710",
+        format!("SQL compilation error:\nObject '{name}' already exists as {kind}"),
+    )
+}
+
+impl CatalogExec<'_> {
+    /// The columns of `source` when `LIKE` names a view: their types,
+    /// nullability and comments come along (recorded 2026-12-26).
+    pub(super) fn view_as_source(&self, source: &ObjName) -> SfResult<Option<Vec<ColumnDef>>> {
+        if self.own_view(source, "CREATE TABLE")?.is_some() {
+            return Ok(None);
+        }
+        let (d, s, t) = self.resolve_table(source, "CREATE TABLE")?;
+        if self.store.table(&d, &s, &t)?.is_some() {
+            return Ok(None);
+        }
+        let full = [d, s, t];
+        let Some(view) = views::object(self.store, &full)? else {
+            return Ok(None);
+        };
+        Ok(Some(match typed::view_columns(&view)? {
+            Some(columns) => columns,
+            None => self.view_columns(&view, &full)?,
+        }))
+    }
+
+    /// A table and a view share their names (recorded 2026-12-26); only a
+    /// temporary table hides a view.
+    pub(crate) fn check_no_view(&self, kind: TableKind, name: [&str; 3]) -> SfResult<()> {
+        if kind != TableKind::Temporary
+            && views::object(self.store, &name.map(str::to_string))?.is_some()
+        {
+            return Err(exists_as(name[2], "VIEW"));
+        }
+        Ok(())
+    }
+
+    /// As [`Self::check_no_view`] for a rename, which fails in other words.
+    pub(super) fn check_rename_onto_view(&self, kind: TableKind, name: [&str; 3]) -> SfResult<()> {
+        self.check_no_view(kind, name)
+            .map_err(|_| already_exists(&name.join(".")))
+    }
+
+    /// Fails as Snowflake's `CREATE VIEW` does for a query that can't be
+    /// compiled (recorded 2026-12-26). What only snowmock can't plan passes,
+    /// and fails when the view is read.
+    ///
+    /// The caller must not hold [`sequence::hold`], as for
+    /// [`Self::keep_view_columns`].
+    pub(super) fn check_view(&self, create: &Compiled) -> SfResult<()> {
+        let Compiled::CreateObject {
+            ty,
+            name,
+            signature,
+            mode,
+            properties,
+            definition: Some(definition),
+            ..
+        } = create
+        else {
+            return Ok(());
+        };
+        let key = self.object_key(ty, name, signature.clone(), "CREATE")?;
+        let (Some(database), Some(schema)) = (&key.database, &key.schema) else {
+            return Ok(());
+        };
+        let full = [database.clone(), schema.clone(), key.name.clone()];
+        let exists = self.store.object(&key)?.is_some();
+        // What `create_object` refuses, or doesn't replace.
+        if self.is_information_schema(database, schema)?
+            || self.store.schema(database, schema)?.is_none()
+            || self.has_table_of(TableKind::Permanent, (database, schema, &key.name))?
+            || (exists && *mode != CreateMode::Replace)
+            // A recursive view reads itself, and isn't read here.
+            || properties
+                .get("MODIFIERS")
+                .is_some_and(|m| m.split(' ').any(|word| word == "RECURSIVE"))
+        {
+            return Ok(());
+        }
+        let Ok(parsed) = snowmock_sql::view_definition(definition) else {
+            return Ok(());
+        };
+        if parsed.has_binds {
+            return Err(SfError::new(
+                "002210",
+                "0A000",
+                "SQL compilation error:\nBind variables not allowed in view and UDF definitions.",
+            ));
+        }
+        let read = read_by(&parsed.query, &full);
+        // A temporary table of the view's name is what such a query reads.
+        if exists
+            && read.contains(&full)
+            && self.store.table(database, schema, &key.name)?.is_none()
+        {
+            return Err(SfError::new(
+                "002094",
+                "42601",
+                format!(
+                    "SQL compilation error:\nView definition refers to view being defined: {}",
+                    key.name
+                ),
+            ));
+        }
+        for name in &read {
+            if self.cannot_read(name)? {
+                return Ok(());
+            }
+        }
+        let candidate = CatalogObject {
+            key: key.clone(),
+            subtype: None,
+            created_on: self.now,
+            owner: self.context.role.clone(),
+            comment: None,
+            properties: properties.clone(),
+            definition: Some(definition.clone()),
+        };
+        let sequences = !parsed.query.sequence_candidates().is_empty();
+        match self.plan_view(&candidate, full) {
+            Ok(columns) => check_names(&parsed, &columns),
+            // A view can read a sequence of the schema that reads it, which
+            // isn't found here.
+            Err(e) if e.code == "000904" && sequences => Ok(()),
+            Err(e) if ["002003", "000904", "002211"].contains(&e.code.as_str()) => Err(e),
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// Whether `name` is something a view can read that snowmock can't.
+    fn cannot_read(&self, [database, schema, name]: &Full) -> SfResult<bool> {
+        if self.is_information_schema(database, schema)?
+            // What an account shares, and `DIRECTORY(@stage)`.
+            || database.starts_with("SNOWFLAKE")
+            || name == "DIRECTORY"
+        {
+            return Ok(true);
+        }
+        for kind in [
+            "DYNAMIC TABLE",
+            "EVENT TABLE",
+            "EXTERNAL TABLE",
+            "HYBRID TABLE",
+            "ICEBERG TABLE",
+            "MATERIALIZED VIEW",
+            "STREAM",
+        ] {
+            let key = ObjectKey {
+                kind: kind.to_string(),
+                database: Some(database.clone()),
+                schema: Some(schema.clone()),
+                name: name.clone(),
+                signature: String::new(),
+            };
+            if self.store.object(&key)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// The full names that `query` reads, as written in a view of the name `view`.
+fn read_by(query: &SqlQuery, [database, schema, _]: &Full) -> Vec<Full> {
+    query
+        .tables()
+        .into_iter()
+        .map(|written| match written.0.as_slice() {
+            [d, s, t] => [d.clone(), s.clone(), t.clone()],
+            [s, t] => [database.clone(), s.clone(), t.clone()],
+            other => [
+                database.clone(),
+                schema.clone(),
+                other.last().cloned().unwrap_or_default(),
+            ],
+        })
+        .collect()
+}
+
+/// What the names of a view's columns have to be, `columns` being those of its
+/// query.
+fn check_names(view: &ViewDefinition, columns: &[String]) -> SfResult<()> {
+    let listed = &view.columns;
+    if !listed.is_empty() && listed.len() != columns.len() {
+        return Err(SfError::new(
+            "002026",
+            "42601",
+            "SQL compilation error:\nInvalid column definition list",
+        ));
+    }
+    if listed.is_empty() && view.has_unnamed {
+        return Err(SfError::new(
+            "002022",
+            "42601",
+            "SQL compilation error:\nMissing column specification",
+        ));
+    }
+    let names = if listed.is_empty() { columns } else { listed };
+    let mut seen = BTreeSet::new();
+    match names.iter().find(|name| !seen.insert(name.as_str())) {
+        Some(name) => Err(snowmock_sql::duplicate_column(name)),
+        None => Ok(()),
+    }
+}

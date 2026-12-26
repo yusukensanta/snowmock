@@ -57,7 +57,7 @@ A partition is never edited, so a `MERGE`, an `UPDATE` and a `DELETE` all write 
 - With `ERROR_ON_NONDETERMINISTIC_MERGE = FALSE`, and in an `UPDATE … FROM` by default, snowmock uses the first joined row that a clause takes. Snowflake doesn't define which one it uses, so the result can differ.
 - Refused with `SNOWMOCK-0001`, where Snowflake has an answer (recorded unless marked):
   - a window function in a value of a `MERGE`. Snowflake computes it over all joined rows, also those of other clauses;
-  - an aggregate in a value or a condition: Snowflake fails with `000979`, `002035` or `002083`, but `INSERT … VALUES (COUNT(*))` in a `MERGE` adds a row;
+  - an aggregate in the values or the condition of a `WHEN NOT MATCHED` clause: `INSERT … VALUES (MAX(s.x))` adds a row on Snowflake. Elsewhere an aggregate fails as there, with `000979`, `002035` or `002083`, whose message is recorded for few forms;
   - a `LATERAL` subquery in an `UPDATE` or a `DELETE` (`FLATTEN` works, and as the source of a `MERGE` it needs an alias);
   - a view as a source, which is `002003`;
   - a number or a text among the conditions that `AND`, `OR` and `NOT` join (`where 1 and id = 2`), which Snowflake reads as a boolean;
@@ -72,7 +72,7 @@ A partition is never edited, so a `MERGE`, an `UPDATE` and a `DELETE` all write 
   - a number literal is `NUMBER(38,0)` in `002023`, where Snowflake counts its digits;
   - `002034` shows only constants and columns, the rest as `...`, and has no length for a text column;
   - `002031` and `000904` have no position.
-- The query uses names that begin with `__SNOWMOCK_`. With a column of such a name in the target or the source a statement can fail; it then changes nothing. It never reads the wrong column.
+- The query has columns of its own whose names begin with `__SNOWMOCK_`. A statement that reads one fails with `000904`, as on Snowflake, also where its table has a column of that name.
 - A bind of a `MERGE` that isn't set is reported as `:n` with its position (`Bind variable :2 not set.`), also when the statement has `?`.
 - A describe-only request checks the table and the columns of the clauses, not the source or the expressions.
 
