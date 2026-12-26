@@ -108,7 +108,7 @@ Warehouses, account roles, users, and grants of roles, privileges and ownership 
 
 | Area | State |
 | --- | --- |
-| Python connector, Node.js driver | Tested in CI |
+| Python connector (5.4.0, and file transfers with 4.8.1), Node.js driver | Tested in CI |
 | Terraform provider | Tested in CI with warehouses, account roles, users and grants |
 | Go driver, Snowflake CLI, other clients | Not tested |
 | Databases, schemas and tables, `SHOW`, `DESCRIBE` | Works, with gaps |

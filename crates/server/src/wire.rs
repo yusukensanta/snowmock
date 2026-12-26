@@ -1,5 +1,6 @@
 //! Mapping between the service's types and the driver wire format.
 
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use snowmock_core::{SfType, Value};
 use snowmock_protocol::login::SessionInfo;
 use snowmock_protocol::query::{
@@ -8,6 +9,7 @@ use snowmock_protocol::query::{
 use snowmock_protocol::{ColumnMeta, NameValue, SfTypeName, encode};
 use std::collections::BTreeMap;
 
+use crate::client::Client;
 use snowmock_core::{SfError, SfResult};
 use snowmock_protocol::query::{BindValue, Binding};
 use snowmock_service::{
@@ -216,8 +218,12 @@ pub(crate) fn upload_response(
     out: &QueryOutcome,
     upload: &Upload,
     base: &str,
+    client: Client,
 ) -> UploadResponseData {
     let session = session_info(&out.context);
+    let presigned_url = client
+        .old_python_connector
+        .then(|| upload_url(upload, base));
     UploadResponseData {
         command: "UPLOAD".to_string(),
         src_locations: vec![upload.source.clone()],
@@ -225,7 +231,10 @@ pub(crate) fn upload_response(
         auto_compress: upload.auto_compress,
         overwrite: upload.overwrite,
         source_compression: upload.source_compression.clone(),
-        stage_info: stage_info(&upload.location, base),
+        stage_info: StageInfo {
+            presigned_url,
+            ..stage_info(&upload.location, base, client)
+        },
         query_id: out.query_id.clone(),
         statement_type_id: statement_type_id(out.kind),
         parameters: session_parameters(&out.time_zone),
@@ -236,16 +245,60 @@ pub(crate) fn upload_response(
     }
 }
 
+/// The URL of the staged file `name` below `location`, for a driver that uses
+/// it as it is.
+fn file_url(base: &str, location: &str, name: &str) -> String {
+    // Everything but the unreserved characters of a URL, and the separator.
+    const ESCAPED: &AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'.')
+        .remove(b'_')
+        .remove(b'~')
+        .remove(b'/');
+    let key = format!("{location}/{name}");
+    format!(
+        "{base}{STORAGE_PATH}/{}",
+        utf8_percent_encode(&key, ESCAPED)
+    )
+}
+
+/// The URL that an old Python connector uploads one file of `upload` to.
+///
+/// For most `PUT`s in SQL it asks again for each file, by the name in the
+/// stage alone, and uses only those answers. `write_pandas` doesn't, nor does
+/// a `PUT` after a `--` comment: all files go to the URL of the first answer.
+/// For a pattern that would leave one file of many, so it gets a URL that is
+/// not found and says why. `[` is also taken for a file's own name when there
+/// is no directory, since `a[1].csv` is a common one.
+fn upload_url(upload: &Upload, base: &str) -> String {
+    let (dir, name) = upload
+        .source
+        .rsplit_once(['/', '\\'])
+        .unwrap_or(("", &upload.source));
+    if name.contains(['*', '?']) || (!dir.is_empty() && name.contains('[')) {
+        return format!("{base}/snowmock-needs-one-PUT-for-each-file-from-this-connector");
+    }
+    let mut url = file_url(base, &upload.location, name);
+    if !upload.overwrite {
+        url.push_str(crate::storage::ONLY_NEW);
+    }
+    url
+}
+
 /// snowmock itself as the place of a stage's files, for a driver that
 /// reached it at `base`.
-fn stage_info(location: &str, base: &str) -> StageInfo {
+fn stage_info(location: &str, base: &str, client: Client) -> StageInfo {
+    // Not a secret: snowmock checks no credentials (SECURITY.md). With a
+    // token the old connector would go to `end_point`, which it can't use.
+    let token = (!client.old_python_connector)
+        .then(|| ("GCS_ACCESS_TOKEN".to_string(), "snowmock".to_string()));
     StageInfo {
         location_type: "GCS".to_string(),
         location: location.to_string(),
         region: "snowmock".to_string(),
         end_point: format!("{base}{STORAGE_PATH}"),
-        // Not a secret: snowmock checks no credentials (SECURITY.md).
-        creds: BTreeMap::from([("GCS_ACCESS_TOKEN".to_string(), "snowmock".to_string())]),
+        creds: token.into_iter().collect(),
+        presigned_url: None,
         is_client_side_encrypted: false,
     }
 }
@@ -256,6 +309,7 @@ pub(crate) fn download_response(
     out: &QueryOutcome,
     download: &Download,
     base: &str,
+    client: Client,
 ) -> DownloadResponseData {
     let session = session_info(&out.context);
     DownloadResponseData {
@@ -263,7 +317,13 @@ pub(crate) fn download_response(
         src_locations: download.files.clone(),
         local_location: download.target.clone(),
         parallel: download.parallel,
-        stage_info: stage_info(&download.location, base),
+        stage_info: stage_info(&download.location, base, client),
+        presigned_urls: client.old_python_connector.then(|| {
+            let files = download.files.iter();
+            files
+                .map(|file| file_url(base, &download.location, file))
+                .collect()
+        }),
         query_id: out.query_id.clone(),
         statement_type_id: statement_type_id(out.kind),
         parameters: session_parameters(&out.time_zone),

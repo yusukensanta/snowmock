@@ -19,6 +19,7 @@ use snowmock_protocol::login::{LoginQuery, LoginRequest, LoginResponseData};
 use snowmock_protocol::query::{QueryQuery, QueryRequest};
 use snowmock_service::{Credentials, RequestedContext, Service, Transfer};
 
+use crate::client::Client;
 use crate::wire;
 
 /// Shared state for all handlers.
@@ -27,8 +28,8 @@ pub(crate) struct AppState {
     pub(crate) service: Arc<Service>,
 }
 
-fn error_response(err: &SfError, query_id: Option<String>) -> Response {
-    Json(Envelope::error(err, query_id)).into_response()
+fn error_response(client: Client, err: &SfError, query_id: Option<String>) -> Response {
+    Json(Envelope::error(&client.readable(err), query_id)).into_response()
 }
 
 fn parse_body<T: for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, SfError> {
@@ -72,11 +73,12 @@ fn base_url(headers: &HeaderMap) -> Result<String, SfError> {
 pub(crate) async fn login(
     State(state): State<AppState>,
     Query(query): Query<LoginQuery>,
+    client: Client,
     body: Bytes,
 ) -> Response {
     let req: LoginRequest = match parse_body(&body) {
         Ok(r) => r,
-        Err(e) => return error_response(&e, None),
+        Err(e) => return error_response(client, &e, None),
     };
     tracing::info!(
         user = req.data.login_name.as_deref().unwrap_or(""),
@@ -105,7 +107,7 @@ pub(crate) async fn login(
             wire::session_parameters(&out.time_zone),
         )))
         .into_response(),
-        Err(e) => error_response(&e, None),
+        Err(e) => error_response(client, &e, None),
     }
 }
 
@@ -113,16 +115,17 @@ pub(crate) async fn login(
 pub(crate) async fn query(
     State(state): State<AppState>,
     Query(_query): Query<QueryQuery>,
+    client: Client,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let token = match session_token(&headers) {
         Ok(t) => t,
-        Err(e) => return error_response(&e, None),
+        Err(e) => return error_response(client, &e, None),
     };
     let req: QueryRequest = match parse_body(&body) {
         Ok(r) => r,
-        Err(e) => return error_response(&e, None),
+        Err(e) => return error_response(client, &e, None),
     };
     // A statement can wait for its turn, with one copy of its text.
     drop(body);
@@ -131,7 +134,7 @@ pub(crate) async fn query(
     tracing::debug!(sql = %req.sql_text, "query");
     let binds = match wire::binds(req.bindings.as_ref()) {
         Ok(b) => b,
-        Err(e) => return error_response(&e, None),
+        Err(e) => return error_response(client, &e, None),
     };
     // Statements can read and write table data now, so they run on a blocking
     // thread instead of holding up the async workers.
@@ -153,6 +156,7 @@ pub(crate) async fn query(
         Ok(o) => o,
         Err(e) => {
             return error_response(
+                client,
                 &snowmock_core::SfError::internal(format!("statement task failed: {e}")),
                 None,
             );
@@ -176,30 +180,35 @@ pub(crate) async fn query(
             };
             let base = match base_url(&headers) {
                 Ok(base) => base,
-                Err(e) => return error_response(&e, Some(out.query_id)),
+                Err(e) => return error_response(client, &e, Some(out.query_id)),
             };
             match transfer {
-                Transfer::Upload(upload) => {
-                    Json(Envelope::ok(wire::upload_response(&out, upload, &base))).into_response()
-                }
-                Transfer::Download(download) => {
-                    Json(Envelope::ok(wire::download_response(&out, download, &base)))
-                        .into_response()
-                }
+                Transfer::Upload(upload) => Json(Envelope::ok(wire::upload_response(
+                    &out, upload, &base, client,
+                )))
+                .into_response(),
+                Transfer::Download(download) => Json(Envelope::ok(wire::download_response(
+                    &out, download, &base, client,
+                )))
+                .into_response(),
             }
         }
         Err(e) => {
             tracing::info!(code = %e.error.code, query_id = ?e.query_id, "query failed");
-            error_response(&e.error, e.query_id)
+            error_response(client, &e.error, e.query_id)
         }
     }
 }
 
 /// `POST /session/heartbeat`
-pub(crate) async fn heartbeat(State(state): State<AppState>, headers: HeaderMap) -> Response {
+pub(crate) async fn heartbeat(
+    State(state): State<AppState>,
+    client: Client,
+    headers: HeaderMap,
+) -> Response {
     match session_token(&headers).and_then(|t| state.service.heartbeat(t)) {
         Ok(()) => Json(Envelope::empty_ok()).into_response(),
-        Err(e) => error_response(&e, None),
+        Err(e) => error_response(client, &e, None),
     }
 }
 
@@ -214,17 +223,19 @@ pub(crate) struct SessionQuery {
 pub(crate) async fn session(
     State(state): State<AppState>,
     Query(q): Query<SessionQuery>,
+    client: Client,
     headers: HeaderMap,
 ) -> Response {
     if !q.delete {
         return error_response(
+            client,
             &SfError::not_supported("POST /session without delete=true"),
             None,
         );
     }
     match session_token(&headers).and_then(|t| state.service.close(t)) {
         Ok(()) => Json(Envelope::empty_ok()).into_response(),
-        Err(e) => error_response(&e, None),
+        Err(e) => error_response(client, &e, None),
     }
 }
 
