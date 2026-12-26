@@ -26,6 +26,11 @@ use crate::using::merges;
 /// right after U+001F ([`crate::column_name`]).
 pub(crate) const HIDDEN: &str = "\u{1f}q";
 
+/// The `n`th alias that `using.rs` makes up, which none here is.
+pub(crate) fn made_up_alias(n: usize) -> String {
+    format!("{HIDDEN}0{n}")
+}
+
 /// Gives every subquery in a FROM of `query` that has no alias a hidden one.
 /// Runs on the query as the engine gets it, with the tables' full names, so
 /// that nothing before it takes the alias for a written one.
@@ -990,9 +995,12 @@ mod tests {
                 "select * from (select * from a, c)",
                 "SELECT * FROM (SELECT * FROM A, C)",
             ),
+            // `using.rs` has written this one out.
             (
                 "select * from (select * from (select * replace (0 as x) from a, b))",
-                "SELECT * FROM (SELECT * FROM (SELECT * REPLACE (0 AS x) FROM A, B))",
+                "SELECT * FROM (SELECT ~q01.ID AS ID, ~q01.X AS X, ~q01.ID~2 AS ID~2, \
+                 ~q01.Y AS Y FROM (SELECT A.ID AS ID, 0 AS X, B.ID AS ID~2, B.Y AS Y FROM A, B) \
+                 AS ~q01) AS ~q1",
             ),
             (
                 "select * from (select * from c)",

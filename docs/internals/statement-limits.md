@@ -35,7 +35,7 @@ A parsed statement is a tree, and the parser, snowmock's own passes and the engi
 | Levels of the select lists on the way to a table (the engine merges them into one) | 2,000 | `SNOWMOCK-0001` |
 | Tables and `SELECT`s without one, each counted as often as the statement reads it through its `WITH` queries | 50,000 | `SNOWMOCK-0001` |
 | Columns that the keys of full joins with `USING` or `NATURAL` become: one for each of the tables, wherever a key is read | 50,000 | `SNOWMOCK-0001` |
-| Other columns in a statement with such a join, once its wildcards and keys are written out | 200,000 | `SNOWMOCK-0001` |
+| Other columns in a statement with such a join or with an option in a wildcard (`EXCLUDE`, `ILIKE`, `REPLACE`), once its wildcards and keys are written out | 200,000 | `SNOWMOCK-0001` |
 | Columns written out for wildcards that repeat a name ([joins](joins.md#a-subquery-in-from-without-an-alias)), those of a `WITH` query as often as it is read. Beside a column of its name (`SELECT *, 1 AS id FROM a`) a wildcard over one table counts only once. Those of a `RENAME` have no limit | 12,500 | `SNOWMOCK-0001` |
 | Columns that wildcards read to find these repeats | 1,000,000 | `SNOWMOCK-0001` |
 | Copies of expressions that reading `WITH` queries more than once makes | 1,000,000 | `SNOWMOCK-0001` |
