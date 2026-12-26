@@ -47,22 +47,30 @@ pub fn pivot_columns_error(count: usize) -> SfError {
 /// aren't listed, and builds the query for them.
 struct Find {
     ctes: Ctes<Cte>,
+    /// Kept here and not in what a visit returns: every level of a deep tree
+    /// would have room for it on the stack.
+    found: Option<Box<Found>>,
+}
+
+struct Found {
+    query: SfResult<(Query, bool)>,
+    ctes: Vec<Cte>,
 }
 
 impl Visitor for Find {
-    type Break = SfResult<(Query, bool, Vec<Cte>)>;
+    type Break = ();
 
-    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
         self.ctes.enter(query, Clone::clone);
         ControlFlow::Continue(())
     }
 
-    fn post_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+    fn post_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
         self.ctes.leave(query);
         ControlFlow::Continue(())
     }
 
-    fn post_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
+    fn post_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
         let TableFactor::Pivot {
             table,
             value_column,
@@ -72,13 +80,35 @@ impl Visitor for Find {
         else {
             return ControlFlow::Continue(());
         };
-        let found = match value_source {
+        let query = match value_source {
             PivotValueSource::List(_) => return ControlFlow::Continue(()),
             PivotValueSource::Any(order_by) => any(table, value_column, order_by),
             PivotValueSource::Subquery(query) => subquery(query),
         };
         let ctes = self.ctes.visible().map(|entry| entry.known.clone());
-        ControlFlow::Break(found.map(|(query, ordered)| (query, ordered, ctes.collect())))
+        self.found = Some(Box::new(Found {
+            query,
+            ctes: ctes.collect(),
+        }));
+        ControlFlow::Break(())
+    }
+}
+
+/// Stops at a `PIVOT` whose values aren't listed.
+struct Has;
+
+impl Visitor for Has {
+    type Break = ();
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        match factor {
+            TableFactor::Pivot { value_source, .. }
+                if !matches!(value_source, PivotValueSource::List(_)) =>
+            {
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        }
     }
 }
 
@@ -245,11 +275,20 @@ impl SqlQuery {
     /// `001149` for `ANY` ordered by no column, `001150` for an ordered subquery
     /// without `DISTINCT`.
     pub fn pivot_values(&self) -> SfResult<Option<PivotValues>> {
-        let mut find = Find { ctes: Ctes::new() };
-        let ControlFlow::Break(found) = Visit::visit(self.query(), &mut find) else {
+        // `Find` copies the `WITH` queries that it passes.
+        if Visit::visit(self.query(), &mut Has).is_continue() {
+            return Ok(None);
+        }
+        let mut find = Find {
+            ctes: Ctes::new(),
+            found: None,
+        };
+        let _ = Visit::visit(self.query(), &mut find);
+        let Some(found) = find.found else {
             return Ok(None);
         };
-        let (mut query, ordered, ctes) = found?;
+        let Found { query, ctes } = *found;
+        let (mut query, ordered) = query?;
         if !ctes.is_empty() {
             let mut all = ctes;
             let mut recursive = self.query().with.as_ref().is_some_and(|w| w.recursive);
