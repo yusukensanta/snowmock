@@ -203,6 +203,7 @@ impl CatalogExec<'_> {
             origins: Vec::new(),
             parquet: matches!(format, FileFormat::Parquet(_)),
             loads: Vec::new(),
+            unseen: None,
             zone: &zone,
         };
         let mut digests: BTreeMap<std::rc::Rc<str>, String> = BTreeMap::new();

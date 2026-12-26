@@ -30,6 +30,7 @@ use snowmock_storage::PartitionInfo;
 
 use crate::catalog_exec::{CatalogExec, Output};
 use crate::info_schema::{missing, no_privileges};
+use crate::stage_exec::Unseen;
 use crate::txn::Writes;
 use crate::views::{self, Expanded, Full, Views};
 use crate::{Bind, Column};
@@ -769,7 +770,7 @@ impl CatalogExec<'_> {
             self.insert_target(table)?,
             columns,
             source,
-            &Rows::Add(Vec::new()),
+            &Rows::Add(Vec::new(), None),
         )
     }
 
@@ -780,11 +781,11 @@ impl CatalogExec<'_> {
         table: &Table,
         columns: &[String],
         source: SqlQuery,
-        loads: Vec<LoadedFile>,
+        (loads, unseen): (Vec<LoadedFile>, Option<&Unseen>),
     ) -> SfResult<()> {
         let name = [&table.database, &table.schema, &table.name].map(Clone::clone);
         if let Some(found) = self.read_again(table, &name, |name| self.insert_target(name))? {
-            self.insert(found, columns, source, &Rows::Add(loads))?;
+            self.insert(found, columns, source, &Rows::Add(loads, unseen))?;
         }
         Ok(())
     }
@@ -807,7 +808,7 @@ impl CatalogExec<'_> {
 
     /// The name that `table`, which the statement has read, has now. `None`
     /// when it is gone, also when another one has its name.
-    fn name_now(&self, table: &Table) -> SfResult<Option<[String; 3]>> {
+    pub(crate) fn name_now(&self, table: &Table) -> SfResult<Option<[String; 3]>> {
         let name = (&*table.database, &*table.schema, &*table.name);
         if let Some(now) = sequence::table_now(self.store, name, table.created_on)? {
             return Ok(Some([now.database, now.schema, now.name]));
@@ -952,7 +953,13 @@ impl CatalogExec<'_> {
                     }
                     self.store.clear_loads(name)?;
                 }
-                Rows::Add(loads) => {
+                Rows::Add(loads, unseen) => {
+                    // The COPY sees this and starts again.
+                    if let Some(unseen) = unseen
+                        && unseen.look(self.store, name)?
+                    {
+                        return Ok(true);
+                    }
                     self.store.add_partitions(name, parts)?;
                     if !loads.is_empty() {
                         self.store.record_loads(name, loads.clone())?;
@@ -1109,14 +1116,15 @@ impl CatalogExec<'_> {
 
 /// What an `INSERT` does with its rows.
 #[derive(Debug)]
-pub(crate) enum Rows {
-    /// Adds them, for a `COPY` with the files that they come from.
-    Add(Vec<LoadedFile>),
+pub(crate) enum Rows<'a> {
+    /// Adds them, for a `COPY` with the files that they come from, unless one
+    /// of those that must be new isn't by now.
+    Add(Vec<LoadedFile>, Option<&'a Unseen>),
     /// `OVERWRITE`: they take the place of the table's.
     Replace,
 }
 
-impl Rows {
+impl Rows<'_> {
     const fn replace(&self) -> bool {
         matches!(self, Self::Replace)
     }
@@ -1161,7 +1169,7 @@ fn partition_paths(input: &TableInput) -> Vec<String> {
 
 /// How often a statement that rewrites the table it reads starts again because the table changed
 /// under it.
-const CHANGE_ATTEMPTS: usize = 16;
+pub(crate) const CHANGE_ATTEMPTS: usize = 16;
 
 /// The table of `input` for the engine to write to, with its name as
 /// Snowflake's errors show it.

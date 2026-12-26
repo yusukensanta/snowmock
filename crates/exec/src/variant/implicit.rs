@@ -45,6 +45,7 @@ use super::compare::key_call;
 use super::functions::{is_binary, json_type, scalar_call, to_kind_call, to_variant_call};
 use super::rewrite::{kind, target};
 use super::{Kind, extreme};
+use crate::concat;
 use crate::mixed_bytes;
 use crate::timestamp_tz::{self, is_timestamp_tz};
 
@@ -118,6 +119,7 @@ const TEXT: &[(&str, &[usize])] = &[
     ("concat", &[]),
     ("concat_ws", &[]),
     ("contains", &[]),
+    ("editdistance", &[2]),
     ("ends_with", &[]),
     ("endswith", &[]),
     ("initcap", &[]),
@@ -153,6 +155,9 @@ const TEXT: &[(&str, &[usize])] = &[
     ("regexp_instr", &[2, 3, 4, 6]),
     ("regexp_like", &[]),
     ("regexp_replace", &[3, 4]),
+    ("regexp_substr", &[2, 3, 5]),
+    ("regexp_substr_all", &[2, 3, 5]),
+    ("regexp_extract_all", &[2, 3, 5]),
     ("repeat", &[1]),
     ("replace", &[]),
     ("reverse", &[]),
@@ -629,6 +634,12 @@ impl ExprPlanner for Planner {
             B::Spaceship => Operator::IsNotDistinctFrom,
             B::Plus | B::Minus | B::Multiply | B::Divide | B::Modulo => {
                 arithmetic(&mut expr.left, &mut expr.right, schema);
+                return Ok(PlannerResult::Original(expr));
+            }
+            // `a || b` before `|| c` is a string. Asking for its type takes time
+            // for all of a chain (#342).
+            B::StringConcat if concat::is_chain(&expr.left) => {
+                read_variant(&mut expr.right, As::Text, schema);
                 return Ok(PlannerResult::Original(expr));
             }
             B::StringConcat => {

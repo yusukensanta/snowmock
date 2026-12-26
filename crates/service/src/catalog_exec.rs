@@ -127,6 +127,8 @@ pub(crate) struct CatalogExec<'a> {
     pub held: RefCell<Vec<snowmock_exec::HeldTable>>,
     /// Where staged files are, for a query that reads them.
     pub staging: Option<crate::stage_exec::Staging<'a>>,
+    /// Whether the statement's `CREATE` has `COPY GRANTS`.
+    pub copy_grants: bool,
 }
 
 /// Whether an object is a role that can own things. A stored role with a system
@@ -327,6 +329,9 @@ impl CatalogExec<'_> {
     }
 
     pub(crate) fn run(&mut self, compiled: Compiled) -> SfResult<Output> {
+        if std::mem::take(&mut self.copy_grants) {
+            return self.create_copying_grants(compiled);
+        }
         match compiled {
             Compiled::ConstSelect(_) => Err(SfError::internal("constant SELECT sent to catalog")),
             Compiled::SetVariables(_)
@@ -343,6 +348,8 @@ impl CatalogExec<'_> {
             | Compiled::CopyInto(_)
             | Compiled::Unload(_)
             | Compiled::InferSchema(_) => Err(SfError::internal("stage statement sent to catalog")),
+            // Taken off where statements are compiled.
+            Compiled::CopyGrants(_) => Err(SfError::internal("COPY GRANTS not taken off")),
             Compiled::Grant(_) | Compiled::ShowGrants(_) => {
                 Err(SfError::internal("grant statement sent to catalog"))
             }

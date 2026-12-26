@@ -1116,7 +1116,7 @@ const NEW_VALUES: &[&str] = &[
 
 /// Whether `expr` can have another value when it is evaluated again: it calls
 /// one of [`NEW_VALUES`] or reads a sequence.
-fn has_new_values(expr: &Expr) -> bool {
+pub(crate) fn has_new_values(expr: &Expr) -> bool {
     let calls = sqlparser::ast::visit_expressions(expr, |e| match e {
         Expr::Function(f)
             if f.name.0.last().is_some_and(|name| {
@@ -2286,6 +2286,7 @@ impl SqlQuery {
         let mut query = merged.rendered(resolve, columns, budget);
         budget.check()?;
         crate::unnamed::hide_inner_names(&mut query, columns, budget)?;
+        crate::aliases::expand(&mut query, columns)?;
         crate::ambiguous::check(&query, columns)?;
         Ok(sql_text(query))
     }

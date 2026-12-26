@@ -30,6 +30,7 @@ mod chains;
 mod coerce;
 mod collecting;
 mod concat;
+mod convert_timezone;
 mod correlated;
 mod date_add;
 mod date_compare;
@@ -93,6 +94,7 @@ mod sum;
 mod table;
 mod text_funcs;
 mod text_lengths;
+mod text_match;
 mod text_search;
 mod time_scale;
 mod timestamp_scale;
@@ -823,7 +825,7 @@ fn optimizer_rules(time_zone: &str) -> Vec<Arc<dyn OptimizerRule + Send + Sync>>
 }
 
 /// The planners that come before the engine's own, which plan `SUBSTR` without
-/// asking the others.
+/// asking the others, and ask for the types of a `||`.
 fn first_planners(time: &StatementTime, date_part: &ScalarUDF) -> Vec<Arc<dyn ExprPlanner>> {
     vec![
         Arc::new(format_funcs::Planner::new(time)),
@@ -833,6 +835,7 @@ fn first_planners(time: &StatementTime, date_part: &ScalarUDF) -> Vec<Arc<dyn Ex
         Arc::new(int_args::Planner::new()),
         Arc::new(null_args::Planner::new(date_part.clone())),
         Arc::new(number_funcs::Planner::new()),
+        Arc::new(concat::OperatorPlanner::new()),
     ]
 }
 
@@ -880,7 +883,7 @@ fn context(
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(strict_nulls::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
-    ctx.register_expr_planner(Arc::new(concat::Planner::new()))
+    ctx.register_expr_planner(Arc::new(concat::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(decode::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
@@ -889,6 +892,8 @@ fn context(
     ctx.register_expr_planner(Arc::new(branches::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_relation_planner(Arc::new(generator::Planner))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    ctx.register_expr_planner(Arc::new(convert_timezone::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(date_add::Planner::new(time)))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
@@ -912,6 +917,7 @@ fn context(
             time_scale::function(),
             timestamp_scale::function(),
             timestamp_tz::function(),
+            convert_timezone::function(),
             list_cells::function(),
             date_part,
         ])
@@ -921,6 +927,7 @@ fn context(
         .chain([interval::function()])
         .chain(encodings::functions())
         .chain(text_funcs::functions())
+        .chain(text_match::functions())
         .chain(ltz::functions(&time.time_zone))
         .chain(week::functions(time))
     {
@@ -1144,6 +1151,7 @@ async fn plan(
     }
     state.execution_props_mut().query_execution_start_time = start;
     let plan = scalar_subqueries::check(plan)
+        .and_then(concat::joined)
         .and_then(collecting::prepare)
         .and_then(|p| variant::rewrite(p, &time.time_zone))
         .and_then(shift::rewrite)

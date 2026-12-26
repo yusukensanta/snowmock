@@ -1,0 +1,112 @@
+> CREATE OR REPLACE TABLE ~v (id INT, x INT)
+ok
+
+> INSERT INTO ~v VALUES (1, 10), (2, 20), (3, 30)
+[{"#rows inserted":3}]
+
+> CREATE OR REPLACE VIEW ~v1 AS SELECT id + 1 AS p, p * 2 AS q FROM ~v WHERE q > 4
+ok
+
+> SELECT p, q FROM ~v1 ORDER BY p
+[{"P":3,"Q":6},{"P":4,"Q":8}]
+
+> SELECT q AS r, r + p AS s FROM ~v1 WHERE s > 9 ORDER BY r
+[{"R":8,"S":12}]
+
+> SELECT p AS id, id + 1 AS n FROM ~v1 ORDER BY id
+[{"ID":3,"N":4},{"ID":4,"N":5}]
+
+> CREATE OR REPLACE VIEW ~v2 (a, b) AS SELECT id AS k, k + 1 AS l FROM ~v WHERE k < 3
+ok
+
+> SELECT a, b, b AS k, k + a AS t FROM ~v2 ORDER BY a
+[{"A":1,"B":2,"K":2,"T":3},{"A":2,"B":3,"K":3,"T":5}]
+
+> SELECT a AS k FROM ~v2 WHERE l = 2
+ERR 904 42000 SQL compilation error: error line 1 at position 60
+invalid identifier 'L'
+
+> CREATE OR REPLACE TABLE ~ct AS SELECT id AS k, k * 10 AS m FROM ~v WHERE m > 10
+ok
+
+> SELECT k, m FROM ~ct ORDER BY k
+[{"K":2,"M":20},{"K":3,"M":30}]
+
+> CREATE OR REPLACE TABLE ~cv AS SELECT p AS z, z + 1 AS y FROM ~v1 WHERE y > 4
+ok
+
+> SELECT z, y FROM ~cv ORDER BY z
+[{"Y":5,"Z":4}]
+
+> CREATE OR REPLACE VIEW ~v3 AS SELECT id AS k, k AS j FROM ~v WHERE nope = 1
+ERR 904 42000 SQL compilation error: error line 1 at position 129
+invalid identifier 'NOPE'
+snowmock: ok
+
+> CREATE OR REPLACE VIEW ~v4 AS SELECT id AS k, x AS k2, k + k2 AS s FROM ~v WHERE s > 11
+ok
+
+> CREATE OR REPLACE TABLE ~v (id INT, x INT, k INT)
+ok
+
+> INSERT INTO ~v VALUES (1, 10, 100), (2, 20, 200)
+[{"#rows inserted":2}]
+
+> SELECT * FROM ~v4 ORDER BY 1
+[{"K":1,"K2":10,"S":110},{"K":2,"K2":20,"S":220}]
+
+> CREATE OR REPLACE VIEW ~v5 AS SELECT id AS k, k AS j FROM ~v
+ok
+
+> SELECT * FROM ~v5 ORDER BY 1
+[{"J":100,"K":1},{"J":200,"K":2}]
+
+> INSERT INTO ~ct SELECT id AS u, u * 2 AS w FROM ~v WHERE w = 4
+[{"#rows inserted":1}]
+
+> SELECT k, m FROM ~ct ORDER BY k, m
+[{"K":2,"M":4},{"K":2,"M":20},{"K":3,"M":30}]
+
+> SELECT 'a\\_b' AS p, 'a_b' LIKE p AS m, 'a\\xb' LIKE p AS n
+[{"M":false,"N":true,"P":"a\\_b"}]
+
+> SELECT 'a_b' LIKE 'a\\_b' AS m, 'a\\xb' LIKE 'a\\_b' AS n
+[{"M":false,"N":true}]
+
+> SELECT 'a_b' LIKE p AS m, 'a\\xb' LIKE p AS n FROM (SELECT 'a\\_b' AS p) q
+[{"M":false,"N":true}]
+
+> SELECT 'a\\_b' AS p, id FROM ~v WHERE 'a_b' LIKE p ORDER BY id
+[]
+
+> SELECT 'a^_b' AS p, 'a_b' LIKE p ESCAPE '^' AS m
+[{"M":true,"P":"a^_b"}]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT 'a%' AS p, 'abc' ILIKE p AS m, 'A' || p AS n
+[{"M":true,"N":"Aa%","P":"a%"}]
+
+> CREATE OR REPLACE TABLE ~w (id INT, s VARCHAR)
+ok
+
+> INSERT INTO ~w VALUES (1, 'ab'), (2, 'a_b'), (3, 'xb')
+[{"#rows inserted":3}]
+
+> SELECT id, 'a.*' AS p, s RLIKE p AS m, NOT m AS n FROM ~w WHERE m ORDER BY id
+[{"ID":1,"M":true,"N":false,"P":"a.*"},{"ID":2,"M":true,"N":false,"P":"a.*"}]
+
+> SELECT id, LAST_VALUE(s) OVER (ORDER BY id) AS l, l || '!' AS k FROM ~w ORDER BY id
+[{"ID":1,"K":"xb!","L":"xb"},{"ID":2,"K":"xb!","L":"xb"},{"ID":3,"K":"xb!","L":"xb"}]
+
+> SELECT id, FIRST_VALUE(id) OVER (ORDER BY id DESC) AS f, f - id AS d FROM ~w QUALIFY d > 0 ORDER BY id
+[{"D":2,"F":3,"ID":1},{"D":1,"F":3,"ID":2}]
+
+> SELECT id, s LIKE 'a\\_%' AS m FROM ~w WHERE NOT m ORDER BY id
+[{"ID":1,"M":false},{"ID":2,"M":false},{"ID":3,"M":false}]
+
+> SELECT id, s || '%' AS p, 'a_bc' LIKE p AS m FROM ~w WHERE m ORDER BY id
+[{"ID":2,"M":true,"P":"a_b%"}]
+
+> SELECT id, NO_SUCH_FN(id) AS n, n + 1 AS k FROM ~w
+ERR 2139 02000 SQL compilation error:
+Unknown function NO_SUCH_FN.
