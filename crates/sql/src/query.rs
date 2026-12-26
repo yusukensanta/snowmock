@@ -387,6 +387,7 @@ impl VisitorMut for Normalize<'_> {
         array_unique_agg(expr);
         crate::aggregates::rewrite(expr);
         equal_null(expr);
+        ignore_nulls(expr);
         decode_case(expr);
         case_marker(expr);
         functions::regexp_operator(expr);
@@ -1600,6 +1601,87 @@ fn is_long_conditional(expr: &Expr) -> bool {
         }
     });
     long.is_break()
+}
+
+/// The most arguments for which `GREATEST_IGNORE_NULLS` is written out, and the
+/// longest they can be together: the text grows with the square of their number,
+/// and with each level of calls inside calls.
+const MOST_IGNORING: usize = 16;
+const LONGEST_IGNORING: usize = 500;
+
+/// `GREATEST_IGNORE_NULLS(a, b, c)` as `GREATEST(COALESCE(a, b, c),
+/// COALESCE(b, c, a), COALESCE(c, a, b))`, and `LEAST_IGNORE_NULLS` with
+/// `LEAST`: each NULL gives way to the next value, so the result is that of the
+/// values there are, with the type and errors of `GREATEST`. A call that can't
+/// be written so stays, and is an unknown function: with no arguments, too many
+/// or too long ones, or with one that gives a new value each time it is read or
+/// is a `?`, whose copies would each take a value of their own.
+fn ignore_nulls(expr: &mut Expr) {
+    let Expr::Function(f) = expr else {
+        return;
+    };
+    let [ObjectNamePart::Identifier(name)] = f.name.0.as_slice() else {
+        return;
+    };
+    let engine = match name.value.to_ascii_lowercase().as_str() {
+        "greatest_ignore_nulls" => "GREATEST",
+        "least_ignore_nulls" => "LEAST",
+        _ => return,
+    };
+    if name.quote_style.is_some()
+        || f.over.is_some()
+        || f.filter.is_some()
+        || !f.within_group.is_empty()
+    {
+        return;
+    }
+    let FunctionArguments::List(list) = &f.args else {
+        return;
+    };
+    if !list.clauses.is_empty() || list.duplicate_treatment.is_some() {
+        return;
+    }
+    let values: Option<Vec<Expr>> = list
+        .args
+        .iter()
+        .map(|arg| match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e.clone()),
+            _ => None,
+        })
+        .collect();
+    let Some(mut values) = values else {
+        return;
+    };
+    let count = values.len();
+    if count == 0 || count > MOST_IGNORING {
+        return;
+    }
+    if count == 1 {
+        *expr = call(engine, values);
+        return;
+    }
+    let length: usize = values.iter().map(|v| v.to_string().len()).sum();
+    let unrepeatable = |v: &Expr| has_new_values(v) || has_anonymous_bind(v);
+    if length > LONGEST_IGNORING || values.iter().any(unrepeatable) {
+        return;
+    }
+    let turns = (0..count).map(|_| {
+        let value = call("COALESCE", values.clone());
+        values.rotate_left(1);
+        value
+    });
+    *expr = call(engine, turns.collect());
+}
+
+/// Whether `expr` has a `?`, which takes its number from where it stands.
+fn has_anonymous_bind(expr: &Expr) -> bool {
+    let binds = sqlparser::ast::visit_expressions(expr, |e| match e {
+        Expr::Value(value) if matches!(&value.value, sqlparser::ast::Value::Placeholder(p) if p == "?") => {
+            ControlFlow::Break(())
+        }
+        _ => ControlFlow::Continue(()),
+    });
+    binds.is_break()
 }
 
 /// `EQUAL_NULL(a, b)` as `a <=> b`, the engine's `IS NOT DISTINCT FROM` that it
