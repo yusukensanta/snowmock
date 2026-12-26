@@ -191,7 +191,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 - Correlated scalar subqueries that Snowflake runs and snowmock refuses (recorded 2026-12-25). With `SNOWMOCK-0001`: a comparison other than `=`, no `FROM` (`(SELECT t.id + 1)`), the outer column in the SELECT list, or only in the `HAVING` when the value over no rows isn't `NULL`, an `ORDER BY`, and `IN`, `EXISTS` or `ANY` over a subquery in the `HAVING`. With `002031`: `SELECT DISTINCT COUNT(*)`.
 - The other way round, `(SELECT MAX(c) FROM (SELECT v, COUNT(*) c FROM u WHERE u.id = t.id GROUP BY v) q)` runs here and is `002031` on Snowflake. `(SELECT c FROM (SELECT COUNT(*) c FROM u WHERE u.id = t.id) q)` is 0 here for an outer row without a match, and `NULL` on Snowflake (recorded 2026-12-25). `u.id::VARCHAR = t.id` with a `HAVING` runs here only.
 - `LATERAL (SELECT COUNT(*) c FROM u WHERE u.id = t.id HAVING COUNT(*) > 1)` keeps the outer rows whose `HAVING` isn't true, with `NULL`s; Snowflake leaves them out (recorded 2026-12-25, #475).
-- A `TIMESTAMP_TZ` value exists only as a cast's result: functions, comparisons, casts from it to other types and table columns of the type fail (#221).
+- A `TIMESTAMP_TZ` value exists only as the result of a cast or of `CONVERT_TIMEZONE`. It can be converted to other types ([time zones](time-zones.md)), but other functions, comparisons and table columns of the type fail (#221).
 - A cast to `TIMESTAMP_TZ` doesn't use the session zone yet: a string without an offset, a date and a `TIMESTAMP_LTZ` or `TIMESTAMP_NTZ` value get offset `+00:00`, where Snowflake uses the session zone's offset at that wall time (`-08:00` in `America/Los_Angeles`) (#221).
 - Around `TIMESTAMP_LTZ` (#294):
   - `TRY_CAST` of a timestamp or date works, where Snowflake fails with `001065`.
@@ -246,7 +246,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 - Of the functions with a format string (#355):
   - A `%` in a format to write fails with `SNOWMOCK-0001`. Snowflake writes `%-y` for `%Y` and `%-y-03` for `%Y-%m`.
   - Snowflake leaves `FF9` empty for `1969-12-31 23:59:59.999999999`, though not `FF3` (recorded once); snowmock writes the digits.
-  - Number formats (`TO_CHAR(12.5, '999.99')`), `TO_TIMESTAMP(1.5, 3)`, `TO_TIMESTAMP_TZ` of a number, and `TO_DATE` and the like over a `TIMESTAMP_TZ` fail with `SNOWMOCK-0001`.
+  - Number formats (`TO_CHAR(12.5, '999.99')`), `TO_TIMESTAMP(1.5, 3)` and `TO_TIMESTAMP_TZ` of a number fail with `SNOWMOCK-0001`.
   - `TRY_TO_DATE(NULL)` is `NULL`; Snowflake rejects the literal (`001065`).
   - `TWO_DIGIT_CENTURY_START` has no effect.
   - In a `VALUES` list with one row, `TO_TIMESTAMP(5)` and `5.5::TIMESTAMP_NTZ` have scale 9, where Snowflake gives 0 and 1 (recorded). `002023` names scale 9 for such a cell, too.
@@ -254,7 +254,6 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - `GROUPING(TO_CHAR(…))` fails with a plain `GROUP BY`, as with other functions that give text; with `ROLLUP` and `CUBE` it works.
   - An offset of a day or more, such as `+99`, is kept as on Snowflake, but the Python connector can't show it.
   - The call in the messages of `001007` is as the engine prints it.
-- A `TIMESTAMP_TZ` can't be cast to text yet. Snowflake writes `2026-01-01 10:00:00.123 +0900` (recorded 2026-12-25), as for a `TIMESTAMP_LTZ`.
 - `COPY INTO` writes a `FLOAT`, a time or a timestamp of a Parquet file into a `VARCHAR` column with every digit (`load.rs`). What Snowflake stores there is not recorded.
 - `TO_NUMBER`, `TO_BOOLEAN`, `TO_DOUBLE` and `TO_BINARY` are not implemented.
 
