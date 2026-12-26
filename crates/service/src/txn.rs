@@ -14,14 +14,17 @@
 //! store that statements of a session write through.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use snowmock_catalog::constraint::Renamed;
+use snowmock_catalog::grant::{self, Securable};
 use snowmock_catalog::{
     CatalogObject, CreateMode, Created, Database, LoadedFile, MetadataStore, ObjectKey,
     PartitionMeta, Schema, Table,
 };
 use snowmock_core::{SfError, SfResult, Timestamp};
+
+use crate::temporary::Temporary;
 
 /// What a transaction did to one table.
 #[derive(Debug)]
@@ -226,11 +229,20 @@ impl Transaction {
 pub(crate) struct Recording<'a> {
     inner: &'a dyn MetadataStore,
     txn: &'a Transaction,
+    temporary: &'a Temporary,
 }
 
 impl<'a> Recording<'a> {
-    pub(crate) fn new(inner: &'a dyn MetadataStore, txn: &'a Transaction) -> Self {
-        Self { inner, txn }
+    pub(crate) fn new(
+        inner: &'a Arc<dyn MetadataStore>,
+        txn: &'a Transaction,
+        temporary: &'a Temporary,
+    ) -> Self {
+        Self {
+            inner: inner.as_ref(),
+            txn,
+            temporary,
+        }
     }
 
     /// Runs `change`, which changes the partitions of `table`, and remembers
@@ -343,10 +355,23 @@ impl MetadataStore for Recording<'_> {
         self.inner.touch_table(table, at)
     }
     fn create_object(&self, object: CatalogObject, mode: CreateMode) -> SfResult<Created> {
-        self.inner.create_object(object, mode)
+        match self.temporary.create(self.inner, object, mode)? {
+            Ok(created) => Ok(created),
+            Err(permanent) => {
+                let key = permanent.key.clone();
+                let created = self.inner.create_object(permanent, mode)?;
+                if created == Created::Replaced {
+                    self.temporary.follow(&key, None)?;
+                }
+                Ok(created)
+            }
+        }
     }
     fn object(&self, key: &ObjectKey) -> SfResult<Option<CatalogObject>> {
-        self.inner.object(key)
+        match self.temporary.object(self.inner, key)? {
+            None => self.inner.object(key),
+            found => Ok(found),
+        }
     }
     fn objects(
         &self,
@@ -354,16 +379,36 @@ impl MetadataStore for Recording<'_> {
         database: Option<&str>,
         schema: Option<&str>,
     ) -> SfResult<Vec<CatalogObject>> {
-        self.inner.objects(kind, database, schema)
+        let found = self.inner.objects(kind, database, schema)?;
+        self.temporary
+            .among(self.inner, (kind, database, schema), found)
     }
     fn drop_object(&self, key: &ObjectKey, at: Timestamp) -> SfResult<bool> {
-        self.inner.drop_object(key, at)
+        if self.temporary.drop(self.inner, key, at)? {
+            return Ok(true);
+        }
+        let dropped = self.inner.drop_object(key, at)?;
+        if dropped {
+            self.temporary.follow(key, None)?;
+        }
+        Ok(dropped)
     }
     fn undrop_object(&self, key: &ObjectKey) -> SfResult<()> {
+        if self.temporary.undrop(self.inner, key)? {
+            return Ok(());
+        }
         self.inner.undrop_object(key)
     }
     fn update_object(&self, old: &ObjectKey, object: CatalogObject) -> SfResult<()> {
-        self.inner.update_object(old, object)
+        if self.temporary.update(self.inner, old, &object)? {
+            return Ok(());
+        }
+        let new = object.key.clone();
+        self.inner.update_object(old, object)?;
+        if &new != old {
+            self.temporary.follow(old, Some(&new))?;
+        }
+        Ok(())
     }
     fn add_partitions(&self, table: (&str, &str, &str), parts: Vec<PartitionMeta>) -> SfResult<()> {
         self.changing(table, &[], || self.inner.add_partitions(table, parts))
@@ -409,22 +454,73 @@ impl MetadataStore for Recording<'_> {
     }
     fn grant(&self, grants: Vec<snowmock_catalog::Grant>) -> SfResult<()> {
         let _writes = Writes::hold()?;
-        self.inner.grant(grants)
+        let mut kept = Vec::with_capacity(grants.len());
+        for grant in grants {
+            match &grant.on {
+                Securable::Object(key) if self.temporary.has(self.inner, &grant.on)? => {
+                    let key = key.clone();
+                    self.temporary.change_grants(self.inner, &key, |own, _| {
+                        grant::add_all(own, vec![grant]);
+                    })?;
+                }
+                _ => kept.push(grant),
+            }
+        }
+        self.inner.grant(kept)
     }
     fn revoke(&self, revokes: &[snowmock_catalog::Revoke]) -> SfResult<Vec<usize>> {
         let _writes = Writes::hold()?;
-        self.inner.revoke(revokes)
+        let (mut kept, mut places) = (Vec::new(), Vec::new());
+        let mut changed = vec![0; revokes.len()];
+        for (at, revoke) in revokes.iter().enumerate() {
+            let own = match &revoke.on {
+                Securable::Object(key) => {
+                    self.temporary.change_grants(self.inner, key, |own, _| {
+                        grant::remove_all(own, std::slice::from_ref(revoke))
+                    })?
+                }
+                _ => None,
+            };
+            if let Some(own) = own {
+                changed[at] = own.iter().sum();
+            } else {
+                kept.push(revoke.clone());
+                places.push(at);
+            }
+        }
+        for (at, n) in places.into_iter().zip(self.inner.revoke(&kept)?) {
+            changed[at] = n;
+        }
+        Ok(changed)
     }
     fn transfer(&self, transfers: &[snowmock_catalog::NewOwner]) -> SfResult<()> {
         let _writes = Writes::hold()?;
-        self.inner.transfer(transfers)
+        let (mut own, mut kept) = (Vec::new(), Vec::new());
+        for transfer in transfers {
+            let on = Securable::Object(transfer.key.clone());
+            if self.temporary.has(self.inner, &on)? {
+                own.push(transfer);
+            } else {
+                kept.push(transfer.clone());
+            }
+        }
+        self.inner.transfer(&kept)?;
+        for transfer in own {
+            self.temporary
+                .change_grants(self.inner, &transfer.key, |grants, owner| {
+                    let old = std::mem::replace(owner, transfer.owner.clone());
+                    grant::transferred(grants, transfer, &old);
+                })?;
+        }
+        Ok(())
     }
     fn reassign(&self, from: &str, to: &str) -> SfResult<()> {
         let _writes = Writes::hold()?;
-        self.inner.reassign(from, to)
+        self.inner.reassign(from, to)?;
+        self.temporary.reassign(from, to)
     }
     fn grants(&self) -> SfResult<Vec<snowmock_catalog::Grant>> {
-        self.inner.grants()
+        self.temporary.with_grants(self.inner, self.inner.grants()?)
     }
 }
 
