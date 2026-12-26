@@ -200,3 +200,21 @@ def test_a_temporary_table_goes_with_the_session(cur, connect):
         assert own.execute('select "id" from "made"').fetchall() == [(3,)]
         assert [row[1] for row in cur.execute("show tables").fetchall()] == ["both"]
     assert cur.execute('select count(*) from "both"').fetchone() == (0,)
+
+
+def test_write_pandas_keeps_the_instants_of_a_timestamp_tz_column(cur):
+    cur.execute('create table "zoned" ("i" number, "tz" timestamp_tz)')
+    tokyo = pd.Timestamp("2026-12-25 06:07:08.123456", tz="Asia/Tokyo")
+    df = pd.DataFrame({"i": [1, 2], "tz": [tokyo, pd.NaT]})
+    success, _, nrows, _ = write_pandas(cur.connection, df, "zoned", use_logical_type=True)
+    assert (success, nrows) == (True, 2)
+    cur.execute('select "tz", "tz"::varchar from "zoned" order by "i"')
+    # Parquet has no offset, so each value gets that of the session's time zone.
+    first, second = cur.fetchall()
+    assert first == (tokyo.to_pydatetime(), "2026-12-24 13:07:08.123 -0800")
+    assert second == (None, None)
+    # Without the option its clock in UTC is read in the session's zone, as on Snowflake.
+    cur.execute('truncate table "zoned"')
+    write_pandas(cur.connection, df, "zoned")
+    cur.execute('select "tz"::varchar from "zoned" where "i" = 1')
+    assert cur.fetchone() == ("2026-12-24 21:07:08.123 -0800",)

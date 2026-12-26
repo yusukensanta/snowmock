@@ -528,7 +528,7 @@ fn cells(array: &ArrayRef, to: &DataType, tz: Tz) -> Result<ArrayRef> {
         ..CastOptions::default()
     };
     if is_timestamp_tz(to) {
-        return tz_cells(&timestamp_tz::from_array(array, tz, false)?);
+        return tz_texts(array, tz);
     }
     let (ns, tz) = if is_timestamp_tz(array.data_type()) {
         // Its wall clock, which is that of the same instant in UTC.
@@ -543,6 +543,12 @@ fn cells(array: &ArrayRef, to: &DataType, tz: Tz) -> Result<ArrayRef> {
             .map(|v| v.map(|v| cell_text(v, to, tz)).transpose())
             .collect::<Result<StringArray>>()?,
     ))
+}
+
+/// Each date or timestamp of `array` as the text of the `TIMESTAMP_TZ` that a cast
+/// makes of it in the zone `tz`.
+pub(crate) fn tz_texts(array: &ArrayRef, tz: Tz) -> Result<ArrayRef> {
+    tz_cells(&timestamp_tz::from_array(array, tz, false)?)
 }
 
 /// Each value of a `TIMESTAMP_TZ` column as text that such a column reads.

@@ -3,9 +3,12 @@
 import datetime as dt
 
 import pandas as pd
+import pytest
 import sqlalchemy as sa
 from alembic import command
 from alembic.config import Config
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 
 
 def test_to_sql_and_read_sql(engine):
@@ -63,3 +66,26 @@ def test_upgrade_and_downgrade(engine, tmp_path):
     assert state() == (True, ["0001"])
     command.downgrade(config, "base")
     assert state() == (False, [])
+
+
+def test_alembic_changes_columns(engine):
+    with engine.begin() as c:
+        c.exec_driver_sql("create table t (id int, n varchar(10), extra int default 1)")
+    with engine.connect() as c:
+        context = MigrationContext.configure(c)
+        with context.begin_transaction():
+            op = Operations(context)
+            op.alter_column("t", "n", type_=sa.String(20), nullable=False, existing_type=sa.String(10))
+            op.create_table_comment("t", "changed")
+            op.alter_column("t", "extra", nullable=False, existing_type=sa.Integer)
+            op.drop_column("t", "id")
+    inspector = sa.inspect(engine)
+    assert [(c["name"], str(c["type"]), c["nullable"]) for c in inspector.get_columns("t")] == [
+        ("n", "VARCHAR(20)", False),
+        ("extra", "DECIMAL(38, 0)", False),
+    ]
+    assert inspector.get_table_comment("t") == {"text": "changed"}
+    # Snowflake has no savepoints.
+    with pytest.raises(sa.exc.ProgrammingError, match="unexpected 'SAVEPOINT'"), engine.begin() as c:
+        with c.begin_nested():
+            pass

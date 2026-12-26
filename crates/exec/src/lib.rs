@@ -981,7 +981,7 @@ fn context(
     let mut planners = first_planners(time, &date_part);
     planners.insert(0, variant_planner);
     planners.insert(0, Arc::new(interval::Planner::new(time)));
-    planners.insert(0, Arc::new(tz_compare::Planner));
+    planners.insert(0, Arc::new(tz_compare::Planner::new(&time.time_zone)));
     let builder = SessionStateBuilder::new()
         .with_config(parser_config().with_extension(arguments))
         .with_expr_planners(planners)
@@ -1414,6 +1414,11 @@ impl Plan {
     async fn of(df: DataFrame) -> SfResult<Self> {
         let schema = Arc::new(df.schema().as_arrow().clone());
         let context = Arc::new(df.task_ctx());
+        if correlated::repeats_rows(df.logical_plan()) {
+            return Err(SfError::not_supported(
+                "a LATERAL with DISTINCT or GROUP BY whose condition on the outer row is not an =",
+            ));
+        }
         let refused = correlated::is_refused(df.logical_plan());
         let root = df.create_physical_plan().await;
         Ok(Self {

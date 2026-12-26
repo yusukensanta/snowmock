@@ -1132,3 +1132,18 @@ fn a_timestamp_ltz_has_the_format_and_the_zone_of_the_session_that_reads_it() {
         .unwrap();
     assert_eq!(answer(&svc, &t, "select s from texts"), at);
 }
+
+/// A string that is a JSON object is one as an `OBJECT` (recorded
+/// 2026-12-26).
+#[test]
+fn a_string_of_an_object_is_an_object() {
+    let (svc, token) = session();
+    let sql = "select to_json(to_variant('{\"a\":1}')::object), \
+               to_json(to_object(to_variant('{}'))), to_json(parse_json('\"{}\"')::object)";
+    assert_eq!(answer(&svc, &token, sql), r#"{"a":1}|{}|{}"#);
+    for string in ["abc", "[1]", "null", "", "{\"a\":1", "\"x\""] {
+        let sql = format!("select to_variant('{string}')::object");
+        let got = answer(&svc, &token, &sql);
+        assert!(got.starts_with("100071 "), "{string}: {got}");
+    }
+}
