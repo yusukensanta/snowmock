@@ -109,7 +109,7 @@ fn parts(mut plan: &Arc<LogicalPlan>) -> Option<Parts<'_>> {
     })
 }
 
-/// Whether `plan` is an aggregate without `GROUP BY`, below SELECTs that keep its row
+/// Whether `plan` is an aggregate without `GROUP BY`, below a `SELECT` list that keeps its row
 /// unless a condition takes it away.
 fn has_one_row(plan: &LogicalPlan) -> bool {
     match plan {
