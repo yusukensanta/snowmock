@@ -4563,6 +4563,23 @@ mod tests {
         assert_eq!(err.code, "001814", "{err:?}");
     }
 
+    /// The type of a column can grow after `GREATEST` is planned, here by the
+    /// default of `LAG`; its values keep their places.
+    #[test]
+    fn greatest_keeps_the_places_of_a_column_that_widens_later() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let sql = "select greatest(g, g) from (select lag(n0, 1, n2) over (order by n0) g \
+                   from (select cast(5 as decimal(3,0)) n0, cast(2.25 as decimal(5,2)) n2))";
+        let res = engine.query(sql, vec![], T0).unwrap();
+        assert_eq!(
+            res.rows[0][0],
+            Value::Number {
+                unscaled: 225,
+                scale: 2
+            }
+        );
+    }
+
     /// `GREATEST` and `LEAST` of numbers hold them all, a literal by its
     /// digits (recorded 2026-12-26, #291).
     #[test]

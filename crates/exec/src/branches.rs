@@ -28,7 +28,7 @@ use datafusion::logical_expr::{
     ScalarUDFImpl, Signature, Volatility, cast, lit,
 };
 
-use crate::arith::Fixed;
+use crate::arith::{Fixed, Operand, operand};
 use crate::format_funcs;
 use crate::iff::{self, Branch};
 use crate::lazy;
@@ -123,6 +123,23 @@ fn float_type(branches: &[Expr], schema: &DFSchema) -> Result<Option<DataType>> 
     Ok(coerce::float_meets_number(&types).then_some(DataType::Float64))
 }
 
+/// An integer literal as the `NUMBER` of its digits, as Snowflake types it
+/// (recorded 2026-12-26, #291), which the engine's `GREATEST` and `LEAST` then
+/// combine with the other arguments. Only a literal: the type of anything else
+/// can still change after this, and a cast to it would cut the value.
+fn count_digits(arg: &mut Expr, schema: &DFSchema) {
+    let literal = match &*arg {
+        Expr::Negative(inner) => inner.as_ref(),
+        other => other,
+    };
+    if let Expr::Literal(value, _) = literal
+        && value.data_type().is_integer()
+        && let Some(Operand::Number((p, 0))) = operand(arg, schema)
+    {
+        *arg = cast(std::mem::take(arg), DataType::Decimal128(p, 0));
+    }
+}
+
 /// `case` with its number branches cast to `ty`.
 fn cast_branches(case: Case, ty: &DataType) -> Case {
     let to = |e: Box<Expr>| Box::new(cast(*e, ty.clone()));
@@ -169,25 +186,16 @@ impl ExprPlanner for Planner {
             ("coalesce" | "nvl", [_, ..]) => 0,
             ("nvl2", [_, _, ..]) => 1,
             // Compared and returned as `FLOAT`s when one of them is one.
-            // `GREATEST` and `LEAST` of numbers have the `NUMBER` that holds
-            // them all, a literal counting by its digits, as `COALESCE` has
-            // (recorded 2026-12-26, #291).
-            (name @ ("greatest" | "least" | "nullif"), _) => {
-                let number = if name == "nullif" {
-                    None
-                } else {
-                    number_type(&expr.args, schema)?
-                };
-                let number =
-                    number.map(|(p, s)| DataType::Decimal128(p, i8::try_from(s).unwrap_or(0)));
+            ("greatest" | "least" | "nullif", _) => {
                 let mut expr = expr;
-                let ty = match number {
-                    Some(ty) => Some(ty),
-                    None => float_type(&expr.args, schema)?,
-                };
-                if let Some(ty) = ty {
+                if let Some(ty) = float_type(&expr.args, schema)? {
                     for a in &mut expr.args {
                         *a = cast(a.clone(), ty.clone());
+                    }
+                } else if expr.func.name() != "nullif" && number_type(&expr.args, schema)?.is_some()
+                {
+                    for a in &mut expr.args {
+                        count_digits(a, schema);
                     }
                 }
                 return Ok(PlannerResult::Original(expr));
