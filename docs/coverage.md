@@ -1550,7 +1550,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`OUTLIER_ZSCORE_PERCENT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_outlier_zscore_percent) | Not supported |
 | [`Optimize an AI function (AI_FUNCTION_OPTIMIZATION)`](https://docs.snowflake.com/en/sql-reference/functions/ai_function_optimization) | Not supported |
 | [`PARSE_DOCUMENT (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/parse_document-snowflake-cortex) | Not supported |
-| [`PARSE_IP`](https://docs.snowflake.com/en/sql-reference/functions/parse_ip) | Not supported |
+| [`PARSE_IP`](https://docs.snowflake.com/en/sql-reference/functions/parse_ip) | Emulated |
 | [`PARSE_JSON`](https://docs.snowflake.com/en/sql-reference/functions/parse_json) | Emulated |
 | [`PARSE_URL`](https://docs.snowflake.com/en/sql-reference/functions/parse_url) | Emulated |
 | [`PARSE_XML`](https://docs.snowflake.com/en/sql-reference/functions/parse_xml) | Not supported |
