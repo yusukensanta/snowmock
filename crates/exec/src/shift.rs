@@ -21,6 +21,7 @@
 use std::sync::Arc;
 
 use arrow::datatypes::{DECIMAL128_MAX_PRECISION, DataType, FieldRef};
+use datafusion::common::plan_err;
 use datafusion::common::tree_node::Transformed;
 use datafusion::error::Result;
 use datafusion::functions_window::lead_lag::{lag_udwf, lead_udwf};
@@ -70,12 +71,12 @@ impl WindowUDFImpl for Shift {
     /// The engine asks while it plans, so whatever is around the call is typed
     /// for the column's type (recorded, #862).
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        if types.len() > 3 {
+            return plan_err!("{} takes at most 3 arguments", self.name());
+        }
         let mut types = types.to_vec();
-        if let [value, _, default] = types.as_mut_slice()
-            && let Some(both) = number_of_both(value, default)
-        {
-            *value = both.clone();
-            *default = both;
+        if let [value, _, default] = types.as_mut_slice() {
+            (*value, *default) = common_types(value, default);
         }
         Ok(types)
     }
@@ -92,6 +93,10 @@ impl WindowUDFImpl for Shift {
     }
 
     fn field(&self, args: WindowUDFFieldArgs) -> Result<FieldRef> {
+        // A signature of its own takes any number.
+        if args.input_fields().is_empty() {
+            return plan_err!("{} takes at least 1 argument", self.name());
+        }
         self.inner.inner().field(args)
     }
 
@@ -109,14 +114,24 @@ impl WindowUDFImpl for Shift {
     }
 }
 
-/// The number type that holds a value of `value` and one of `default`, if
-/// both are numbers of two types.
-fn number_of_both(value: &DataType, default: &DataType) -> Option<DataType> {
-    if value == default || !value.is_numeric() || !default.is_numeric() {
-        return None;
+/// The types that `LAG` and `LEAD` read their value and their default as.
+fn common_types(value: &DataType, default: &DataType) -> (DataType, DataType) {
+    let as_they_are = (value.clone(), default.clone());
+    if value == default || !default.is_numeric() {
+        return as_they_are;
+    }
+    // A whole number beside an integer or no number stays the engine's integer,
+    // which it casts to more types than a decimal.
+    let whole_number = matches!(default, DataType::Decimal128(precision, scale)
+        if *scale <= 0 && i16::from(*precision) - i16::from(*scale) <= 18);
+    if whole_number && (value.is_integer() || !value.is_numeric() && !value.is_null()) {
+        return (value.clone(), DataType::Int64);
+    }
+    if !value.is_numeric() {
+        return as_they_are;
     }
     if value.is_floating() || default.is_floating() {
-        return Some(DataType::Float64);
+        return (DataType::Float64, DataType::Float64);
     }
     // The digits before the point and after it.
     let digits = |ty: &DataType| match ty {
@@ -125,12 +140,24 @@ fn number_of_both(value: &DataType, default: &DataType) -> Option<DataType> {
             Ok(scale) => (precision.saturating_sub(scale), scale),
             Err(_) => (precision.saturating_add(scale.unsigned_abs()), 0),
         }),
+        ty if ty.is_integer() => Some((19, 0)),
         _ => None,
     };
-    let ((whole, scale), (other_whole, other_scale)) = (digits(value)?, digits(default)?);
+    let (Some((whole, scale)), Some((other_whole, other_scale))) = (digits(value), digits(default))
+    else {
+        return as_they_are;
+    };
+    // Two integers of the engine need no decimal.
+    if value.is_integer() && default.is_integer() {
+        return as_they_are;
+    }
     let (whole, scale) = (whole.max(other_whole), scale.max(other_scale));
     let precision = (whole + scale).min(DECIMAL128_MAX_PRECISION);
-    Some(DataType::Decimal128(precision, i8::try_from(scale).ok()?))
+    let Ok(scale) = i8::try_from(scale) else {
+        return as_they_are;
+    };
+    let both = DataType::Decimal128(precision, scale);
+    (both.clone(), both)
 }
 
 /// `plan` with each `LAG` and `LEAD` whose default is not a literal planned
@@ -189,12 +216,16 @@ fn window_rewritten(
         let (value, count, default) = (&args[0], &args[1], &args[2]);
         // The casts that the engine adds later, without which its `CASE` of a
         // decimal and a float is a decimal.
-        let both = number_of_both(&value.get_type(&input)?, &default.get_type(&input)?);
-        let as_both = |expr: &Expr| match &both {
-            Some(ty) => Expr::Cast(Cast::new(Box::new(expr.clone()), ty.clone())),
-            None => expr.clone(),
+        let (of_value, of_default) = (value.get_type(&input)?, default.get_type(&input)?);
+        let (to_value, to_default) = common_types(&of_value, &of_default);
+        let cast_to = |expr: &Expr, from: &DataType, to: &DataType| {
+            if from == to {
+                return expr.clone();
+            }
+            Expr::Cast(Cast::new(Box::new(expr.clone()), to.clone()))
         };
-        let (value, default) = (&as_both(value), &as_both(default));
+        let value = &cast_to(value, &of_value, &to_value);
+        let default = &cast_to(default, &of_default, &to_default);
         let with = |args: Vec<Expr>| {
             Expr::WindowFunction(Box::new(WindowFunction {
                 fun: call.fun.clone(),

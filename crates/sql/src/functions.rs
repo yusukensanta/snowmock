@@ -379,13 +379,15 @@ pub(crate) fn digits_of_default(function: &mut Function) {
     if let (true, Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(default)))) =
         (shift, list.args.get_mut(2))
     {
-        let number = match default {
-            Expr::UnaryOp {
-                op: UnaryOperator::Minus | UnaryOperator::Plus,
-                expr,
-            } => expr.as_mut(),
-            default => default,
-        };
+        let mut number = default;
+        while let Expr::Nested(inner)
+        | Expr::UnaryOp {
+            op: UnaryOperator::Minus | UnaryOperator::Plus,
+            expr: inner,
+        } = number
+        {
+            number = inner;
+        }
         if let Expr::Value(value) = number
             && let Value::Number(digits, _) = &mut value.value
             && digits.bytes().all(|b| b.is_ascii_digit())
