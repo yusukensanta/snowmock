@@ -981,7 +981,7 @@ fn context(
     let mut planners = first_planners(time, &date_part);
     planners.insert(0, variant_planner);
     planners.insert(0, Arc::new(interval::Planner::new(time)));
-    planners.insert(0, Arc::new(tz_compare::Planner));
+    planners.insert(0, Arc::new(tz_compare::Planner::new(&time.time_zone)));
     let builder = SessionStateBuilder::new()
         .with_config(parser_config().with_extension(arguments))
         .with_expr_planners(planners)
