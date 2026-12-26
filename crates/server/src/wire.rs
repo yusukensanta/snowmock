@@ -10,6 +10,7 @@ use snowmock_protocol::{ColumnMeta, NameValue, SfTypeName, encode};
 use std::collections::BTreeMap;
 
 use crate::client::Client;
+use crate::go_names;
 use snowmock_core::{SfError, SfResult};
 use snowmock_protocol::query::{BindValue, Binding};
 use snowmock_service::{
@@ -285,11 +286,14 @@ fn upload_url(upload: &Upload, base: &str, client: Client) -> String {
     // `uploadStream` of JDBC takes names with directories.
     let (dir, name) = if client == Client::Jdbc && !local {
         ("", source)
+    } else if client == Client::Go && source.starts_with('/') {
+        // A backslash is an escape in Go's patterns, except on Windows.
+        source.rsplit_once('/').unwrap_or(("", source))
     } else {
         source.rsplit_once(['/', '\\']).unwrap_or(("", source))
     };
     let one_file = if client == Client::Go {
-        after_pattern(name)
+        go_names::uploaded(name)
     } else {
         let pattern = name.contains(['*', '?']) || (!dir.is_empty() && name.contains('['));
         (!pattern).then_some(name)
@@ -302,35 +306,6 @@ fn upload_url(upload: &Upload, base: &str, client: Client) -> String {
         url.push_str(crate::storage::ONLY_NEW);
     }
     url
-}
-
-/// The file's name in the `PUT` that the Go driver sends for one file, or
-/// `None` when that isn't clear.
-///
-/// It means to replace the pattern by the name, but cuts from the pattern's
-/// end only the characters that the name has too. So for `part_*.csv` it asks
-/// for `part_*part_0.csv.gz`. What it leaves always ends with the last
-/// wildcard, and the name begins with what the pattern begins with. Without
-/// such a name, the wildcard is a character of the file's own name. With `[`
-/// both can be possible: `*x[1]y1.csv.gz` is `y1.csv` or `x[1]y1.csv`.
-fn after_pattern(name: &str) -> Option<&str> {
-    let Some(first) = name.find(['*', '?', '[']) else {
-        return Some(name);
-    };
-    let after = |last: Option<usize>| {
-        let file = &name[last? + 1..];
-        (!file.is_empty() && file.starts_with(&name[..first])).then_some(file)
-    };
-    let star = name.rfind(['*', '?']);
-    let bracket = name.rfind(']').filter(|end| star < Some(*end));
-    match (
-        after(star),
-        after(bracket).filter(|file| !file.starts_with('.')),
-    ) {
-        (Some(_), Some(_)) => None,
-        (Some(file), None) | (None, Some(file)) => Some(file),
-        (None, None) => Some(name),
-    }
 }
 
 /// snowmock itself as the place of a stage's files, for a driver that
@@ -406,29 +381,6 @@ mod tests {
         ]
         .map(|(k, v)| (k.to_string(), v.to_string()));
         assert_eq!(texts, expected);
-    }
-
-    #[test]
-    fn go_s_names_are_found_after_the_pattern() {
-        for (sent, name) in [
-            ("a.csv.gz", "a.csv.gz"),
-            ("part_*part_0.csv.gz", "part_0.csv.gz"),
-            ("*a.csv.gz", "a.csv.gz"),
-            ("a?a1.csv.gz", "a1.csv.gz"),
-            ("a[12]a1.csv.gz", "a1.csv.gz"),
-            // A bracket or a wildcard in the file's own name.
-            ("a*a[1].csv.gz", "a[1].csv.gz"),
-            ("a[1].csv", "a[1].csv"),
-            ("a*b.csv.gz", "a*b.csv.gz"),
-            ("*a[1].csv.gz", "a[1].csv.gz"),
-            ("a*[12]ax1.csv.gz", "ax1.csv.gz"),
-            ("*", "*"),
-        ] {
-            assert_eq!(after_pattern(sent), Some(name), "{sent}");
-        }
-        for unclear in ["*[12]x1.csv.gz", "*x[1]y1.csv.gz", "a*a[12]aa1.csv.gz"] {
-            assert_eq!(after_pattern(unclear), None, "{unclear}");
-        }
     }
 
     #[test]

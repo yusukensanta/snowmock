@@ -181,6 +181,8 @@ func TestPutOfPatterns(t *testing.T) {
 		"*":             all,
 		"part_?.csv":    all[:3],
 		"part_[01].csv": all[:2],
+		"*_*.csv":       all,
+		"part\\_*.csv":  all,
 	} {
 		query(t, conn, "REMOVE @s")
 		query(t, conn, "PUT 'file://"+dir+"/"+pattern+"' @s")
@@ -188,6 +190,14 @@ func TestPutOfPatterns(t *testing.T) {
 			t.Errorf("%s: found %q, expected %q", pattern, found, expected)
 		}
 	}
+	// Names of their own with a wildcard, as wget makes them, stay apart.
+	pages := t.TempDir()
+	write(t, pages, "index.html?page=2", "")
+	write(t, pages, "about.html?page=2", "")
+	query(t, conn, "REMOVE @s")
+	query(t, conn, "PUT 'file://"+pages+"/*' @s")
+	same(t, staged(t, conn), []string{"s/about.html?page=2.gz", "s/index.html?page=2.gz"})
+
 	query(t, conn, "REMOVE @s")
 	query(t, conn, "PUT file://"+dir+"/part_*.csv @s")
 	query(t, conn, "COPY INTO t FROM @s")
