@@ -1,6 +1,6 @@
 # Snowflake Scripting (fidelity L2 for `EXECUTE IMMEDIATE`)
 
-The design is [ADR 0015](../adr/0015-snowflake-scripting.md), which lands in steps (#660). So far: `EXECUTE IMMEDIATE`, and blocks without cursors and result sets. The answers behind every rule here were recorded on Snowflake on 2026-12-26; most run again in `crates/service/tests/recorded_scripting.rs`.
+The design is [ADR 0015](../adr/0015-snowflake-scripting.md), which lands in steps (#660). So far: `EXECUTE IMMEDIATE`, and blocks. The answers behind every rule here were recorded on Snowflake on 2026-12-26; most run again in `crates/service/tests/recorded_scripting.rs`.
 
 ## How Snowflake does it
 
@@ -30,6 +30,9 @@ An empty text, or one of comments only, is `000900`. A variable that runs itself
 - **Names.** In an expression of the block a bare name is a variable. In a statement, and in a query within an expression, a variable is `:x`, and a bare name a column.
 - **A condition is true if its value is written `true` or `1`.** `2`, `'yes'`, `'t'`, a date and NULL are false, without an error.
 - **Loops.** `FOR i IN [REVERSE] a TO b` computes both bounds once. It starts at `a`, rounded, and runs while the number isn't above `b`; bounds that are no numbers are `092235`, which no handler takes. `i` is a `NUMBER(9,0)` of the loop alone, can't be assigned to (`092237`), and `RETURN i` gives a text. `WHILE (…)`, `REPEAT … UNTIL (…)` and `LOOP` are as elsewhere. `DO … END FOR` can be `LOOP … END LOOP`. `BREAK` (`EXIT`) and `CONTINUE` (`ITERATE`) take the label behind the end of a loop around them; without a loop they are `092208`, with an unknown label `092209`.
+- **`RESULTSET`s** hold the answer of a statement, which runs when it is assigned: `r := (SELECT …)`, or DML, DDL, `SHOW` and `EXECUTE IMMEDIATE`. `RETURN TABLE(r)` gives its rows and columns to the client; `RETURN r` is `092227`, and one without a value `092212`.
+- **Cursors** run their query at `OPEN`, with the variables after `USING` as texts for each `?`; a variable in the query itself has no value there (`002049`). `FETCH` gives the next row, and NULLs after the last. One that isn't open is `092201`, one that is open already `092215`.
+- **Each has one place for its rows.** `FOR r IN c` goes on from it, opens a cursor that is closed, and leaves it open behind the last row, so a second loop over the same `RESULTSET` finds nothing. A cursor for a `RESULTSET` shares its place. `r.a` is a value of the row that the cursor is at, in expressions only: `:r.a` is a syntax error. An unknown column is `100183`, when it is read.
 - **`SELECT … INTO`** takes one row; more are `092219`, and none makes the variables NULL.
 - **`SQLROWCOUNT`, `SQLFOUND`, `SQLNOTFOUND`** tell what the last `INSERT`, `UPDATE`, `DELETE`, `MERGE` or `COPY INTO` did. Any other statement makes them NULL; an assignment doesn't. They are texts: `LET x := SQLROWCOUNT` is a `VARCHAR`.
 - **Errors** say where they were, and keep code and SQLSTATE: `Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 6 : Division by zero`. One in an expression, or in the conversion to a variable, is an `EXPRESSION_ERROR`.
@@ -51,7 +54,7 @@ References: [EXECUTE IMMEDIATE](https://docs.snowflake.com/en/sql-reference/sql/
 
 ## Differences
 
-- **Missing, `SNOWMOCK-0001` before anything runs**: `FOR` over a cursor or a result set, `RESULTSET`, cursors, `RETURN TABLE(…)`, `CALL`, `ASYNC`, and `EXECUTE IMMEDIATE FROM`.
+- **Missing, `SNOWMOCK-0001` before anything runs**: `FOR` over an array or object, a row as a value (`x || r`), `CALL`, `ASYNC`, `AWAIT`, and `EXECUTE IMMEDIATE FROM`.
 - **No handler takes a `SNOWMOCK-…` error**, not even `OTHER`: the block would otherwise go on as if Snowflake had failed.
 - Reading a `LET` variable in a handler of its block is `SNOWMOCK-0001`, before the block runs.
 - A statement in a block that snowmock doesn't have fails the block before it runs, also in a branch that wouldn't be taken.
@@ -65,6 +68,8 @@ References: [EXECUTE IMMEDIATE](https://docs.snowflake.com/en/sql-reference/sql/
 - The value of a `VARIANT` variable is its JSON, so a date in it is a string.
 - **`PUT` and `GET` in a text** are `SNOWMOCK-0001`. A driver transfers the files itself when it sees such a statement, and it doesn't see this one. What Snowflake answers outside a block isn't recorded; in one it is `090236`, as here.
 - `CONTINUE` in a `REPEAT` whose condition isn't met is an internal error on Snowflake (`000603`) and works here.
+- **A variable without a type that starts with a row's value**: `LET y := r.a + 1` is a `NUMBER(38,0)` whatever `r.a` is, as on Snowflake. A first value that has the type of the column itself (`COALESCE(r.a, 0)`, `CASE … THEN r.a END`) is `SNOWMOCK-0001`; Snowflake infers a type for some of them and has an error for others (`092228`). With a date in `r.a` the variable is a date here; on Snowflake it can only be returned, and fails elsewhere (`100038`).
+- `RESULTSET`s and cursors that a `LET` made can't be read in a handler of their block either.
 - **`BREAK` or `CONTINUE` in a handler with `CONTINUE`** that leaves a loop around the handler is an internal error on Snowflake (`000603`) and `SNOWMOCK-0001` here, before the block runs.
 - `FOR … IN REVERSE` with a bound that isn't whole is `SNOWMOCK-0001`; it isn't recorded.
 - **Limits**: a block stops after 1,000,000 steps with `SNOWMOCK-0001`, where Snowflake has a time (`STATEMENT_TIMEOUT_IN_SECONDS`, two days if nothing is set); texts inside each other end after 100 with Snowflake's `001796`; blocks that run each other after 16, and blocks and branches in each other after 100, with `SNOWMOCK-0001`. Snowflake's limits aren't recorded.

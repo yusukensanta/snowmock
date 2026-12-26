@@ -171,7 +171,12 @@ fn nothing_runs_when_a_block_has_an_error_that_can_be_told() {
         ("nosuch 1;", "001003"),
         ("let x := 1; let x := 2;", "092210"),
         ("let x int; select 1, 2 into :x;", "092216"),
-        ("for r in c do null; end for;", "SNOWMOCK-0001"),
+        ("for r in c do null; end for;", "000904"),
+        ("call p();", "SNOWMOCK-0001"),
+        ("let r resultset := (call p());", "SNOWMOCK-0001"),
+        ("let r resultset := (selec 1);", "001003"),
+        ("let c cursor for selec 1;", "001003"),
+        ("open nosuch;", "000904"),
         ("break;", "092208"),
         ("for i in 1 to 3 do i := 2; end for;", "092237"),
         ("loop null; end while;", "001003"),
@@ -185,7 +190,7 @@ fn nothing_runs_when_a_block_has_an_error_that_can_be_told() {
             "begin null; exception when other then nosuch 1; end;",
             "001003",
         ),
-        ("return r.a;", "SNOWMOCK-0001"),
+        ("return r.a;", "000904"),
         ("return ?;", "092240"),
         (
             "let x int := 1; create table t (a int default :x);",
@@ -317,7 +322,7 @@ fn what_snowmock_lacks_is_not_caught() {
     for how in ["", "continue"] {
         for lacks in [
             "execute immediate 'call p()'",
-            "execute immediate 'begin open c; end'",
+            "execute immediate 'begin call p(); end'",
             "select add_months('2024-01-31'::date, 1)",
             "let d := add_months('2024-01-31'::date, 1)",
         ] {
@@ -401,4 +406,49 @@ fn loops_run_statements_with_their_variables() {
           return total;
         end";
     assert_eq!(run(&svc, &token, sql), [[number(2)]]);
+}
+
+/// The columns and types of the statement are those of the block.
+#[test]
+fn a_block_returns_a_table() {
+    let (svc, token) = session();
+    run(
+        &svc,
+        &token,
+        "create table t (a int, b varchar(5), c number(5,2))",
+    );
+    run(
+        &svc,
+        &token,
+        "insert into t values (1, 'x', 1.5), (2, null, 2.25)",
+    );
+    let plain = svc.execute(&token, "select * from t order by a").unwrap();
+    for sql in [
+        "begin let r resultset := (select * from t order by a); return table(r); end",
+        "declare c cursor for select * from t order by a; begin open c; return table(resultset_from_cursor(c)); end",
+        "begin let r resultset := (execute immediate 'select * from t order by a'); let s int := 0; for x in r do s := s + x.a; end for; return table(r); end",
+    ] {
+        let out = svc.execute(&token, sql).unwrap();
+        assert_eq!(
+            (&out.columns, &out.rows),
+            (&plain.columns, &plain.rows),
+            "{sql}"
+        );
+        let kept = svc.execute(&token, "select * from table(result_scan(last_query_id()))");
+        assert_eq!(kept.unwrap().rows, plain.rows, "{sql}");
+    }
+}
+
+#[test]
+fn a_statement_of_a_result_set_runs_once() {
+    let (svc, token) = session();
+    run(&svc, &token, "create table t (a int)");
+    let sql = "declare r resultset; n int := 1; begin
+          r := (insert into t values (:n));
+          for i in 1 to 2 do r := (insert into t select max(a) + 1 from t); end for;
+          let s int := 0;
+          for x in r do s := s + x.\"number of rows inserted\"; end for;
+          return s || ',' || (select count(*) from t);
+        end";
+    assert_eq!(run(&svc, &token, sql), [[Value::text("1,3")]]);
 }
