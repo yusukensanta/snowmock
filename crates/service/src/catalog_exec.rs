@@ -159,6 +159,7 @@ fn of_a_view(change: &TableChange) -> Option<SfError> {
         }
         TableChange::CommentColumns(_)
         | TableChange::AddConstraint(_)
+        | TableChange::AlterConstraint { .. }
         | TableChange::DropConstraint(_) => Some(SfError::new(
             "001434",
             "42601",
@@ -167,6 +168,27 @@ fn of_a_view(change: &TableChange) -> Option<SfError> {
         TableChange::RenameConstraint { old, .. } => Some(constraint::no_constraint(old)),
         TableChange::RenameTo(_) => None,
     }
+}
+
+/// `ALTER TABLE … DROP COLUMN`. A key goes with any of its columns (recorded
+/// 2026-12-25).
+fn drop_columns(table: &mut Table, names: Vec<String>, if_exists: bool) -> SfResult<()> {
+    for col in names {
+        let before = table.columns.len();
+        table.columns.retain(|c| c.name != col);
+        if table.columns.len() == before && !if_exists {
+            return Err(SfError::new(
+                "000904",
+                "42000",
+                format!("SQL compilation error:\ninvalid identifier '{col}'"),
+            ));
+        }
+        constraint::remove(table, |c| c.columns.contains(&col));
+    }
+    if table.columns.is_empty() {
+        return Err(SfError::not_supported("dropping every column of a table"));
+    }
+    Ok(())
 }
 
 /// The error of a comment for a column that the table doesn't have.
@@ -499,7 +521,7 @@ impl CatalogExec<'_> {
     /// `CREATE TABLE ... LIKE source`: the source's columns with their
     /// defaults, nullability, keys and comments, and no rows (recorded
     /// 2026-12-26). An identity column begins again at its start. The table's
-    /// own comment is not copied.
+    /// own comment is not copied, nor are those of its keys.
     fn create_table_like(
         &mut self,
         name: &ObjName,
@@ -546,7 +568,8 @@ impl CatalogExec<'_> {
                 } else {
                     c.name
                 };
-                Constraint::new(name, c.kind, c.columns, self.now)
+                // The comment stays behind (recorded 2026-12-26).
+                Constraint::new(name, c.kind, c.columns, self.now).described(c.rely, None)
             })
             .collect();
         let table = Table {
@@ -1313,24 +1336,12 @@ impl CatalogExec<'_> {
                     }
                 }
                 TableChange::DropColumns { names, if_exists } => {
-                    for col in names {
-                        let before = table.columns.len();
-                        table.columns.retain(|c| c.name != col);
-                        if table.columns.len() == before && !if_exists {
-                            return Err(SfError::new(
-                                "000904",
-                                "42000",
-                                format!("SQL compilation error:\ninvalid identifier '{col}'"),
-                            ));
-                        }
-                        // A key goes with any of its columns (recorded 2026-12-25).
-                        constraint::remove(&mut table, |c| c.columns.contains(&col));
-                    }
-                    if table.columns.is_empty() {
-                        return Err(SfError::not_supported("dropping every column of a table"));
-                    }
+                    drop_columns(&mut table, names, if_exists)?;
                 }
                 TableChange::AddConstraint(new) => self.add_constraint(&mut table, new)?,
+                TableChange::AlterConstraint { key, rely } => {
+                    Self::alter_constraint(&mut table, &key, rely)?;
+                }
                 TableChange::RenameConstraint { old, new } => {
                     constraint::rename(&mut table, &old, &new)?;
                     renamed = Some((old, new));
