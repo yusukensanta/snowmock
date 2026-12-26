@@ -157,6 +157,11 @@ fn date_add() {
     replay("date_add", include_str!("recorded_dates/date_add.txt"));
 }
 
+#[test]
+fn interval() {
+    replay("interval", include_str!("recorded_dates/interval.txt"));
+}
+
 /// The first column of `sql`'s rows, `-` for NULL.
 fn column(svc: &Service, token: &str, sql: &str) -> Vec<String> {
     match svc.execute(token, sql) {
@@ -303,4 +308,75 @@ fn a_filter_across_a_clock_change_skips_partitions() {
         assert_eq!(out.scan.unwrap().partitions_scanned, count, "{filter}");
         assert_eq!(column(&svc, &token, &sql), [count.to_string()], "{filter}");
     }
+}
+
+/// Intervals over columns, in each kind of statement.
+#[test]
+fn intervals_over_columns() {
+    let (svc, token) = session();
+    for sql in [
+        "alter session set timezone = 'UTC'",
+        "create database d",
+        "create table t (d date, s timestamp_ntz)",
+        "insert into t values ('2024-01-31', '2024-01-31 10:00:00')",
+        "insert into t values ('2024-03-10', '2024-03-10 10:00:00')",
+        "insert into t select null, null",
+    ] {
+        column(&svc, &token, sql);
+    }
+    for (expr, rows) in [
+        ("d + interval '1 month'", ["-", "2024-02-29", "2024-04-10"]),
+        (
+            "d - interval '1 day, 1 hour'",
+            ["-", "2024-01-29 23:00:00.000", "2024-03-08 23:00:00.000"],
+        ),
+        (
+            "s + interval '1' day - interval '30 minutes'",
+            ["-", "2024-02-01 09:30:00.000", "2024-03-11 09:30:00.000"],
+        ),
+    ] {
+        let sql = format!("select ({expr})::varchar from t order by d nulls first");
+        assert_eq!(column(&svc, &token, &sql), rows, "{expr}");
+    }
+    for (filter, count) in [
+        ("d >= current_date() - interval '7 days'", 1),
+        (
+            "s >= current_timestamp()::timestamp_ntz - interval '1 day, 1 hour'",
+            1,
+        ),
+        (
+            "d between current_date() - interval '40 days' and current_date()",
+            2,
+        ),
+        ("d < current_date() - interval '1' month", 1),
+    ] {
+        let sql = format!("select count(*)::varchar from t where {filter}");
+        let out = svc.execute(&token, &sql).ok().unwrap();
+        assert_eq!(out.scan.unwrap().partitions_scanned, count, "{filter}");
+        assert_eq!(column(&svc, &token, &sql), [count.to_string()], "{filter}");
+    }
+    for sql in [
+        "insert into t values (current_date() + interval '1 day', null)",
+        "update t set s = d + interval '2 hours' where d = '2024-03-11'",
+        "delete from t where d < current_date() - interval '30 days'",
+    ] {
+        column(&svc, &token, sql);
+    }
+    let left = column(
+        &svc,
+        &token,
+        "select s::varchar from t order by d nulls first",
+    );
+    assert_eq!(
+        left,
+        ["-", "2024-03-10 10:00:00.000", "2024-03-11 02:00:00.000"]
+    );
+    // A window's frame has intervals of the engine.
+    let frame = "select count(*) over (order by s range between interval '1 day' preceding and \
+                 current row)::varchar from t where s is not null order by s";
+    assert_eq!(column(&svc, &token, frame), ["1", "2"]);
+    let out = svc
+        .execute(&token, "select d + interval '1 day' from t")
+        .ok();
+    assert_eq!(out.unwrap().columns[0].name, "D + INTERVAL '1 DAY'");
 }

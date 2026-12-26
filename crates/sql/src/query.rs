@@ -243,8 +243,44 @@ impl VisitorMut for Normalize<'_> {
         array_unique_agg(expr);
         array_agg_order(expr);
         decode_case(expr);
+        interval_operands(expr);
         case_marker(expr);
         ControlFlow::Continue(())
+    }
+}
+
+/// Writes an `INTERVAL` beside an operator as `snowmock_interval(text, unit)`,
+/// which `snowmock-exec` adds as Snowflake does (`interval.rs`). One elsewhere,
+/// as in a window's frame, is the engine's.
+fn interval_operands(expr: &mut Expr) {
+    use sqlparser::ast::Value;
+    let Expr::BinaryOp { left, right, .. } = expr else {
+        return;
+    };
+    for operand in [left, right] {
+        let mut inner = operand.as_mut();
+        while let Expr::Nested(nested) = inner {
+            inner = nested;
+        }
+        let Expr::Interval(interval) = &*inner else {
+            continue;
+        };
+        let Expr::Value(value) = interval.value.as_ref() else {
+            continue;
+        };
+        let (Value::SingleQuotedString(_) | Value::DollarQuotedString(_)) = &value.value else {
+            continue;
+        };
+        let mut unit = interval
+            .leading_field
+            .as_ref()
+            .map_or_else(String::new, ToString::to_string);
+        if let Some(last) = &interval.last_field {
+            unit = format!("{unit} TO {last}");
+        }
+        let text = |text: String| Expr::value(Value::SingleQuotedString(text));
+        let args = vec![text(text_of(&value.value).to_string()), text(unit)];
+        *inner = call("snowmock_interval", args);
     }
 }
 

@@ -46,6 +46,7 @@ mod iff;
 mod in_names;
 mod in_order;
 mod int_args;
+mod interval;
 mod join_order;
 mod lazy;
 mod list_cells;
@@ -781,6 +782,7 @@ fn context(
     let (variant_planner, arguments) = variant::planner();
     let mut planners = first_planners(time, &date_part);
     planners.insert(0, variant_planner);
+    planners.insert(0, Arc::new(interval::Planner::new(time)));
     let state = SessionStateBuilder::new()
         .with_config(parser_config().with_extension(arguments))
         .with_expr_planners(planners)
@@ -831,6 +833,7 @@ fn context(
         .chain(branches::functions())
         .chain(format_funcs::functions())
         .chain(date_add::functions())
+        .chain([interval::function()])
         .chain(ltz::functions(&time.time_zone))
         .chain(week::functions(time))
     {
