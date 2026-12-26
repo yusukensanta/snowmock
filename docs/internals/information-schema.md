@@ -20,7 +20,7 @@ References: [Snowflake Information Schema](https://docs.snowflake.com/en/sql-ref
 
 ## How snowmock does it
 
-Thirteen views can be queried: `TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS`, `FUNCTIONS`, `PROCEDURES`, `TABLE_CONSTRAINTS`, `REFERENTIAL_CONSTRAINTS` and `INFORMATION_SCHEMA_CATALOG_NAME`. No object is stored for them. Their rows are computed from the catalog for each statement that reads one ([ADR 0012](../adr/0012-information-schema-as-held-rows.md)).
+Fifteen views can be queried: `APPLICABLE_ROLES`, `ENABLED_ROLES`, `TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS`, `FUNCTIONS`, `PROCEDURES`, `TABLE_CONSTRAINTS`, `REFERENTIAL_CONSTRAINTS` and `INFORMATION_SCHEMA_CATALOG_NAME`. No object is stored for them. Their rows are computed from the catalog for each statement that reads one ([ADR 0012](../adr/0012-information-schema-as-held-rows.md)).
 
 1. **Finding a view (`snowmock-service`, `info_schema.rs`).** A query's table names are resolved against the session as before. A name whose schema is `INFORMATION_SCHEMA` is looked up among the views, not among the tables: the database must exist, a view that snowmock answers gets its rows, any other view of Snowflake's fails with `SNOWMOCK-0001`, and any other name with `002003`. `USE SCHEMA <database>.INFORMATION_SCHEMA` makes the schema current, so a view's name alone works too.
 2. **Computing the rows (`snowmock-catalog`, `information_schema.rs`).** `columns.rs` next to it has each view's columns as recorded: order, both types, nullability. The module builds the rows from the `MetadataStore`, the same source `SHOW` reads (`show.rs`). A row starts as all NULL and is filled by column name.
@@ -57,7 +57,8 @@ The columns that Snowflake documents as not applicable are NULL on both sides, o
 
 ## Differences
 
-- **Thirteen views only.** The other views of Snowflake's list (`APPLICABLE_ROLES`, `OBJECT_PRIVILEGES`, `PIPES`, `LOAD_HISTORY`, …) fail with `SNOWMOCK-0001`. The table functions of the schema (`TABLE(INFORMATION_SCHEMA.QUERY_HISTORY())`, …) are not supported.
+- **Fifteen views only.** The other views of Snowflake's list (`OBJECT_PRIVILEGES`, `PIPES`, `LOAD_HISTORY`, …) fail with `SNOWMOCK-0001`. The table functions of the schema (`TABLE(INFORMATION_SCHEMA.QUERY_HISTORY())`, …) are not supported.
+- **Roles.** `ENABLED_ROLES` has the session's role, `PUBLIC` and what they have by grants, and `APPLICABLE_ROLES` a row for each grant that gives the user a role; the owner of a system role is NULL (recorded 2026-12-25). On the account where it was recorded the user had `PUBLIC` twice; here it is there once. Whether secondary roles count as enabled isn't recorded; here they don't.
 - **Only these views are listed** in `TABLES`, `VIEWS`, `COLUMNS` and `SHOW VIEWS`; Snowflake listed 65 on 2026-12-25. Snowflake has a `COMMENT` for each view and each of its columns; here it is NULL.
 - **`RELY` of a constraint is always `NO`**, and its `COMMENT` NULL ([catalog](catalog.md)).
 - **`COLUMNS` has no rows for the columns of views**, only of tables. A view's columns aren't in the catalog.

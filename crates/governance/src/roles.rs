@@ -23,6 +23,27 @@ pub fn would_cycle(edges: &[(&str, &str)], child: &str, parent: &str) -> bool {
     false
 }
 
+/// The grants of a role to a role that give `start` something: those to it, and
+/// those to the roles that it gets with them. `edges` as in [`would_cycle`];
+/// each grant once, as `(child, parent)`.
+#[must_use]
+pub fn reached<'r>(edges: &[(&'r str, &'r str)], start: &str) -> Vec<(&'r str, &'r str)> {
+    let mut found: Vec<(&str, &str)> = Vec::new();
+    let mut seen = BTreeSet::from([start]);
+    let mut todo = vec![start];
+    while let Some(role) = todo.pop() {
+        for (child, parent) in edges.iter().chain(SYSTEM_GRANTS) {
+            if *parent == role && !found.contains(&(child, parent)) {
+                found.push((child, parent));
+                if seen.insert(child) {
+                    todo.push(child);
+                }
+            }
+        }
+    }
+    found
+}
+
 /// Names of the roles every Snowflake account has. snowmock does not store
 /// them as objects, and a grant can still name them.
 pub const SYSTEM_ROLES: &[&str] = &[
@@ -45,6 +66,22 @@ const SYSTEM_GRANTS: &[(&str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_role_gets_what_its_roles_have() {
+        let edges = [
+            ("C", "B"),
+            ("B", "A"),
+            ("C", "A"),
+            ("SYSADMIN", "C"),
+            ("X", "Y"),
+        ];
+        let mut all = reached(&edges, "A");
+        all.sort_unstable();
+        assert_eq!(all, [("B", "A"), ("C", "A"), ("C", "B"), ("SYSADMIN", "C")]);
+        assert_eq!(reached(&edges, "X"), []);
+        assert_eq!(reached(&[], "ACCOUNTADMIN").len(), 3);
+    }
 
     #[test]
     fn a_role_cannot_contain_itself() {
