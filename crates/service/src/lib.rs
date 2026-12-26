@@ -3579,10 +3579,8 @@ mod tests {
             code("select trunc(v, 1) from bad where v like '1234%'").starts_with("100039"),
             "14 integer digits are out of range"
         );
-        // A FLOAT scale beyond the range of an integer fails with 100046
-        // (Snowflake gives nan, #251). A literal such as 1.6e0 is a number
-        // on Snowflake too, so it gives a NUMBER.
-        assert!(code("select round(1.234, 3e10::float)").starts_with("100046"));
+        // A literal such as 1.6e0 is a number on Snowflake too, so it gives a
+        // NUMBER, unlike a FLOAT scale (#251).
         assert_eq!(
             rows("select trunc(1.567, 1.6e0)"),
             ["Number { unscaled: 1560, scale: 3 }"]

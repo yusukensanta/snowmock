@@ -227,10 +227,10 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - Filters that convert the column, `l::DATE = …` and `l::DATE >= …`, or that convert the other side to compare with a `TIMESTAMP_LTZ` (`n > l`), read every micro-partition.
 - Integer arguments (#156):
   - `ROUND(1.5, -37::INT)` fails on Snowflake with `100050` too (shows -37); the rule for a cast scale isn't known, snowmock gives a result (#251).
-  - A `FLOAT` scale of `ROUND` or `TRUNC` (`1::FLOAT`) gives a `FLOAT` result, as recorded in #218. The value is snowmock's own: the scale is rounded half away from zero to an integer (`ROUND(1.234, 1.6::FLOAT)` is `1.23`), where Snowflake gives an odd float (`1.2308243514...`). One of 1e9 or more, or NaN, fails with `100046`, where Snowflake gives `nan` (`ROUND(1.234, 3e10::FLOAT)`) (#251). A literal such as `1.6e0` is a number on both (Snowflake: `NUMBER` of scale 3, precision unprobed; snowmock `NUMBER(18,3)`).
+  - A `FLOAT` scale of `ROUND` or `TRUNC` is a real exponent ([arithmetic](arithmetic.md), #251). A literal such as `1.6e0` is a number on both (Snowflake: `NUMBER` of scale 3, precision unprobed; snowmock `NUMBER(18,3)`).
   - A string count of `REPEAT` is typed from 18 digits in the `100046` message; Snowflake's precision rule for it isn't known beyond `'3000000000'` (36) and `'1e30'` (38).
   - `SUBSTR` of a number fails with `SNOWMOCK-0001`, as the engine's `substr` takes only strings. Snowflake takes one.
-  - `SPLIT_PART` takes any number from a column, where Snowflake fails any `NUMBER` that isn't a literal integer with `001016` (even `NUMBER(38,0)`; the rule for its type isn't known). The message's `found:` shows the constant's value, where Snowflake shows a cast or a column as written (#251).
+  - A `SPLIT_PART` index from a column or a cast works on both. Snowflake gave an empty string for some with a fraction (`id / 2`), where snowmock rounds to a part; the rule isn't known (recorded 2026-12-26, #251).
 - `ROUND`, `TRUNC` and `TRUNCATE` (#197):
   - The date, time and timestamp forms (`TRUNC(<date>, 'MONTH')`, #198) work for `DATE`, `TIME`, `TIMESTAMP_NTZ` and `TIMESTAMP_LTZ`, with these differences:
     - A `TIMESTAMP_TZ` input is not cut: the value #214 added is not accepted by other functions yet, so the call fails in the engine.

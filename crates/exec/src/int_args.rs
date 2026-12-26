@@ -72,8 +72,8 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, Volatility, lit,
+    BinaryExpr, Cast, ColumnarValue, Expr, ExprSchemable, Operator, ReturnFieldArgs,
+    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility, lit,
 };
 use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
 use snowmock_core::SfError;
@@ -330,6 +330,11 @@ impl ExprPlanner for Planner {
                 "round" | "trunc" => check_scale(raw_scale.as_ref())?,
                 _ => {}
             }
+            if matches!(name.as_str(), "round" | "trunc")
+                && let Some(planned) = real_places(&expr.func, &expr.args, schema)?
+            {
+                return Ok(PlannerResult::Planned(planned));
+            }
             // A `FLOAT` scale isn't an integer: the engine keeps it.
             let float_scale = matches!(name.as_str(), "round" | "trunc")
                 && raw_scale
@@ -382,6 +387,29 @@ impl ExprPlanner for Planner {
             None => substr.call(args),
         }))
     }
+}
+
+/// `ROUND(x, k)` or `TRUNC(x, k)` whose place is a real exponent, not a number
+/// of places: `k` is a `FLOAT`, or `x` is one and `k` has a fraction. The result
+/// is the `FLOAT` `f(x * 10^k) / 10^k`, `NaN` where the power leaves the range
+/// of a double (recorded 2026-12-19 and 2026-12-26, #251). `None` for other
+/// calls.
+fn real_places(func: &Arc<ScalarUDF>, args: &[Expr], schema: &DFSchema) -> Result<Option<Expr>> {
+    let [x, places] = args else {
+        return Ok(None);
+    };
+    let (input, ty) = (x.get_type(schema)?, places.get_type(schema)?);
+    let fraction = matches!(ty, DataType::Decimal128(_, s) if s > 0);
+    if !(ty.is_floating() || input.is_floating() && fraction) || input.is_null() {
+        return Ok(None);
+    }
+    let float = |e: &Expr| Expr::Cast(Cast::new(Box::new(e.clone()), DataType::Float64));
+    let binary =
+        |l: Expr, op, r: Expr| Expr::BinaryExpr(BinaryExpr::new(Box::new(l), op, Box::new(r)));
+    let power = datafusion::functions::math::power().call(vec![lit(10_f64), float(places)]);
+    let scaled = binary(float(x), Operator::Multiply, power.clone());
+    let rounded = Expr::ScalarFunction(ScalarFunction::new_udf(func.clone(), vec![scaled]));
+    Ok(Some(binary(rounded, Operator::Divide, power)))
 }
 
 /// `snowmock_int_arg(x)` (and its 32-bit and count forms): `x` rounded to a
