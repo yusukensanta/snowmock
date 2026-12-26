@@ -973,6 +973,9 @@ fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     if let Some(altered) = rename_constraint(c).or_else(|| alter_constraint(c)) {
         return Some(altered);
     }
+    if let Some(altered) = crate::cluster::alter_table(c) {
+        return Some(Ok(altered));
+    }
     if let Some(commented) = comment::alter_table(c) {
         return Some(Ok(commented));
     }

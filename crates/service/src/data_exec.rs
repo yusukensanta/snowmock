@@ -698,6 +698,7 @@ impl CatalogExec<'_> {
             columns: definitions,
             constraints: Vec::new(),
             changed: Some(self.changed()),
+            settings: snowmock_catalog::TableSettings::default(),
         };
         // A wrong default or key is found before the query is even read
         // (recorded 2026-12-26). What they refer to can change meanwhile, so
@@ -722,6 +723,8 @@ impl CatalogExec<'_> {
         if !has_types {
             table.columns = named_columns(described, &names)?;
         }
+        // Against the new columns, before the query runs.
+        self.set_options(&mut table)?;
         // Now, not when the catalog stores it: the partitions carry the ids.
         table.assign_column_ids();
         let full = [&table.database, &table.schema, &table.name].map(Clone::clone);

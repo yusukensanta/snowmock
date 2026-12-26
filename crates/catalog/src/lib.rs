@@ -28,7 +28,7 @@ pub use load::LoadedFile;
 pub use memory::MemoryStore;
 pub use model::{
     Changed, ColumnDef, CreateMode, Created, Database, Identity, Schema, Table, TableKind,
-    already_exists, does_not_exist,
+    TableSettings, already_exists, does_not_exist,
 };
 pub use object::{CatalogObject, ObjectKey};
 pub use object_types::{ObjectType, Scope, Verb};
@@ -106,6 +106,12 @@ mod conformance {
                 ddl_on: Timestamp::from_micros(4),
                 ddl_by: Some("ALICE".into()),
             }),
+            settings: TableSettings {
+                cluster_by: Some("LINEAR(ID)".into()),
+                cluster_columns: vec!["ID".into()],
+                recluster_suspended: true,
+                retention_days: Some(0),
+            },
         }
     }
 

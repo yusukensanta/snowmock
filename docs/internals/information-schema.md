@@ -31,7 +31,6 @@ What the columns hold:
 | View | Always NULL here, though Snowflake can have a value |
 | --- | --- |
 | `DATABASES`, `SCHEMATA`, `SEQUENCES` | nothing |
-| `TABLES` | `CLUSTERING_KEY` (no clustering) |
 | `VIEWS` | nothing |
 | `COLUMNS` | `COLLATION_NAME`, `DTD_IDENTIFIER`, `SCHEMA_EVOLUTION_RECORD`, `EXPRESSION` |
 | `STAGES` | `STAGE_REGION`, `ENDPOINT` |
