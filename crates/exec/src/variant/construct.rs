@@ -36,6 +36,7 @@ use super::functions::{convertible, duplicates, values, values_of_scale};
 use super::json::{self, Duplicates, Json, Number};
 use super::{Kind, failed_cast};
 use crate::format_funcs::scale_of;
+use crate::sized;
 
 pub(crate) const ARRAY_AGG: &str = "array_agg";
 
@@ -404,7 +405,11 @@ impl ScalarUDFImpl for Function {
             Which::TypeOf => (DataType::Utf8, true),
             Which::Is(..) => (DataType::Boolean, true),
         };
-        Ok(Arc::new(Field::new(self.name(), ty, nullable)))
+        let field = Field::new(self.name(), ty, nullable);
+        Ok(Arc::new(match self.which {
+            Which::TypeOf => sized::longest(field),
+            _ => field,
+        }))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {

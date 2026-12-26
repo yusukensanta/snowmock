@@ -14,7 +14,7 @@ use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
-use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, Operator};
+use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, Operator, binary_expr};
 use datafusion::sql::sqlparser::ast::BinaryOperator;
 use snowmock_core::SfError;
 
@@ -73,7 +73,7 @@ fn compare(a: Family, b: Family) -> bool {
 
 /// Whether the engine's type of `expr` is Snowflake's: arithmetic and `CASE`
 /// are typed once more after this.
-fn typed(expr: &Expr) -> bool {
+pub(crate) fn typed(expr: &Expr) -> bool {
     match expr {
         Expr::Column(_)
         | Expr::OuterReferenceColumn(..)
@@ -155,7 +155,7 @@ fn pair(first: &Expr, value: &Expr, schema: &DFSchema) -> Result<()> {
     ))))
 }
 
-fn is_comparison(op: Operator) -> bool {
+pub(crate) fn is_comparison(op: Operator) -> bool {
     matches!(
         op,
         Operator::Eq
@@ -276,11 +276,21 @@ impl ExprPlanner for Planner {
         schema: &DFSchema,
     ) -> Result<PlannerResult<RawBinaryExpr>> {
         use BinaryOperator as B;
-        if matches!(
-            expr.op,
-            B::Eq | B::NotEq | B::Lt | B::LtEq | B::Gt | B::GtEq | B::Spaceship
-        ) {
-            pair(&expr.left, &expr.right, schema)?;
+        let op = match expr.op {
+            B::Eq => Operator::Eq,
+            B::NotEq => Operator::NotEq,
+            B::Lt => Operator::Lt,
+            B::LtEq => Operator::LtEq,
+            B::Gt => Operator::Gt,
+            B::GtEq => Operator::GtEq,
+            B::Spaceship => Operator::IsNotDistinctFrom,
+            _ => return Ok(PlannerResult::Original(expr)),
+        };
+        pair(&expr.left, &expr.right, schema)?;
+        let mut expr = expr;
+        if crate::boolean_text::pair(&expr.left, &mut expr.right, schema)? {
+            let planned = binary_expr(expr.left, op, expr.right);
+            return Ok(PlannerResult::Planned(planned));
         }
         Ok(PlannerResult::Original(expr))
     }

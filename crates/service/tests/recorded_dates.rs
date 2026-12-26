@@ -187,6 +187,15 @@ fn date_part() {
     replay("date_part", include_str!("recorded_dates/date_part.txt"));
 }
 
+/// A `VARIANT` read as a number that is too narrow for it.
+#[test]
+fn variant_number() {
+    replay(
+        "variant_number",
+        include_str!("recorded_dates/variant_number.txt"),
+    );
+}
+
 /// The first column of `sql`'s rows, `-` for NULL.
 fn column(svc: &Service, token: &str, sql: &str) -> Vec<String> {
     match svc.execute(token, sql) {

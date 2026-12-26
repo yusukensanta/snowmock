@@ -38,6 +38,9 @@ use crate::whole_counts::PRECISION;
 /// Result-field metadata key holding a sized cast's length.
 pub(crate) const LENGTH: &str = "snowmock.length";
 
+/// The characters of the longest string.
+const LONGEST: u32 = 134_217_728;
+
 /// The functions to register in every engine session.
 pub(crate) fn functions() -> Vec<ScalarUDF> {
     vec![
@@ -54,6 +57,14 @@ pub(crate) fn varchar_cast() -> ScalarUDF {
 /// `snowmock_cast_binary`, for planners that size a result.
 pub(crate) fn binary_cast() -> ScalarUDF {
     ScalarUDF::from(Sized::new(Kind::Binary))
+}
+
+/// `field`, a text that can be as long as a string can be, saying so.
+pub(crate) fn longest(field: Field) -> Field {
+    let entry = (LENGTH.to_string(), LONGEST.to_string());
+    let mut metadata = field.metadata().clone();
+    metadata.extend([entry]);
+    field.with_metadata(metadata)
 }
 
 /// `ty` with the length `field`'s metadata records, if it has one. The engine
