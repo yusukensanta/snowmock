@@ -172,8 +172,7 @@ fn nothing_runs_when_a_block_has_an_error_that_can_be_told() {
         ("let x := 1; let x := 2;", "092210"),
         ("let x int; select 1, 2 into :x;", "092216"),
         ("for r in c do null; end for;", "000904"),
-        ("call p();", "SNOWMOCK-0001"),
-        ("let r resultset := (call p());", "SNOWMOCK-0001"),
+        ("let r resultset := (call p() into x);", "001003"),
         ("let r resultset := (selec 1);", "001003"),
         ("let c cursor for selec 1;", "001003"),
         ("open nosuch;", "000904"),
@@ -224,10 +223,7 @@ fn describing_a_block_runs_nothing() {
 fn blocks_end() {
     let (svc, token) = session();
     run(&svc, &token, "set q = 'begin execute immediate $q; end'");
-    assert_eq!(
-        fails(&svc, &token, "execute immediate $q").code,
-        "SNOWMOCK-0001"
-    );
+    assert_eq!(fails(&svc, &token, "execute immediate $q").code, "090235");
     let deep = |n: usize| format!("{}return 1;{}", "begin ".repeat(n), " end;".repeat(n));
     assert_eq!(run(&svc, &token, &deep(50)), [[number(1)]]);
     assert_eq!(fails(&svc, &token, &deep(5000)).code, "SNOWMOCK-0001");
@@ -321,8 +317,8 @@ fn what_snowmock_lacks_is_not_caught() {
     let (svc, token) = session();
     for how in ["", "continue"] {
         for lacks in [
-            "execute immediate 'call p()'",
-            "execute immediate 'begin call p(); end'",
+            "execute immediate 'call system$wait(1)'",
+            "execute immediate 'begin await all; end'",
             "select zipf(1, 10, 1)",
             "let d := zipf(1, 10, 1)",
         ] {
@@ -451,4 +447,179 @@ fn a_statement_of_a_result_set_runs_once() {
           return s || ',' || (select count(*) from t);
         end";
     assert_eq!(run(&svc, &token, sql), [[Value::text("1,3")]]);
+}
+
+#[test]
+fn a_procedure_is_called_with_binds() {
+    let (svc, token) = session();
+    run(
+        &svc,
+        &token,
+        "create procedure p(a int, b varchar, c date default '2024-01-02'::date) returns varchar language sql as 'begin return a || b || c; end'",
+    );
+    let binds = |values: &[(&str, &str)]| {
+        let binds = values.iter().map(|(kind, v)| Bind::new(*kind, Some(v)));
+        (1..).zip(binds).collect::<BTreeMap<usize, Bind>>()
+    };
+    let call = |sql: &str, values: &[(&str, &str)]| {
+        svc.execute_with_binds(&token, sql, &binds(values))
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.error))
+            .rows
+    };
+    let is = |text: &str| vec![vec![Value::text(text)]];
+    let both = [("FIXED", "7"), ("TEXT", "x")];
+    assert_eq!(call("call p(?, ?)", &both), is("7x2024-01-02"));
+    assert_eq!(
+        call("call p(:2::int, :1)", &[("TEXT", "y"), ("TEXT", "8")]),
+        is("8y2024-01-02")
+    );
+    assert_eq!(
+        call(
+            "call p(b => ?, a => 1 + ?)",
+            &[("TEXT", "z"), ("FIXED", "1")]
+        ),
+        is("2z2024-01-02")
+    );
+    let sql = "begin let n int := 3; let r varchar; call p(:n * 2, 'in') into r; return r; end";
+    assert_eq!(call(sql, &[]), is("6in2024-01-02"));
+    // Described, it runs nothing and has the declared type.
+    let out = svc.describe(&token, "call p(?, ?)", &binds(&both)).unwrap();
+    assert_eq!((out.columns[0].name.as_str(), out.rows.len()), ("P", 0));
+}
+
+/// A caller's session is as before when a procedure with its owner's rights ends, also
+/// with an error.
+#[test]
+fn a_procedure_leaves_the_session_alone() {
+    let (svc, token) = session();
+    for sql in [
+        "create schema other",
+        "use schema other",
+        "create table t (a int)",
+        "insert into t values (5)",
+        "create procedure mine() returns int language sql as 'begin return (select max(a) from t); end'",
+        "create procedure broken() returns int language sql as 'begin select 1/0; end'",
+        "create procedure callers() returns varchar language sql execute as caller as 'begin set v = 7; return 1; end'",
+        "create procedure nested() returns int language sql as 'begin let r int; call other.callers() into r; return r; end'",
+        "use schema public",
+    ] {
+        run(&svc, &token, sql);
+    }
+    assert_eq!(run(&svc, &token, "call other.mine()"), [[number(5)]]);
+    assert_eq!(fails(&svc, &token, "call other.broken()").code, "100051");
+    // What an owner's procedure calls has no more rights than it.
+    assert_eq!(fails(&svc, &token, "call other.nested()").code, "090236");
+    let schema = "select current_schema()";
+    assert_eq!(run(&svc, &token, schema), [[Value::text("PUBLIC")]]);
+    run(&svc, &token, "call other.callers()");
+    assert_eq!(run(&svc, &token, "select $v"), [[number(7)]]);
+}
+
+#[test]
+fn a_procedures_table_stands_in_a_from() {
+    let (svc, token) = session();
+    for sql in [
+        "create table t (a int, b varchar)",
+        "insert into t values (1, 'x'), (2, 'y')",
+        "create procedure rows_of(n int) returns table (k number(10,2), v varchar) language sql as 'declare r resultset; begin r := (select a, b from t where a >= :n order by a); return table(r); end'",
+        "create table copied as select 0 as k, 'z' as v",
+        "insert into copied select * from table(rows_of(1))",
+    ] {
+        run(&svc, &token, sql);
+    }
+    let sql = "select x.v, y.k::int from table(rows_of(1)) x join table(public.rows_of(2)) y on x.k <= y.k order by 1";
+    let y = |v: &str| vec![Value::text(v), number(2)];
+    assert_eq!(run(&svc, &token, sql), [y("x"), y("y")]);
+    assert_eq!(
+        run(&svc, &token, "select count(*) from copied"),
+        [[number(3)]]
+    );
+}
+
+/// A body is checked for its shape only: a statement that snowmock can't read may be
+/// one of Snowflake's.
+#[test]
+fn a_table_of_a_procedure_is_read_in_an_expression() {
+    let (svc, token) = session();
+    for sql in [
+        "create table log (a int)",
+        "create procedure p() returns table (x int) language sql as
+           'declare r resultset; begin insert into log values (1); r := (select 5); return table(r); end'",
+    ] {
+        run(&svc, &token, sql);
+    }
+    let sql = "begin let n int := (select max(x) from table(p())); return n; end";
+    assert_eq!(run(&svc, &token, sql), [[number(5)]]);
+    run(
+        &svc,
+        &token,
+        "create temporary table t as select * from table(p()) as q(m)",
+    );
+    assert_eq!(run(&svc, &token, "select m from t"), [[number(5)]]);
+    let logged = "select count(*) from log";
+    assert_eq!(run(&svc, &token, logged), [[number(2)]]);
+    run(
+        &svc,
+        &token,
+        "create procedure q(n int) returns table (x int) language sql as
+           'declare r resultset; begin r := (select :n + 1); return table(r); end'",
+    );
+    let sql = "select a.x, b.x from table(q((select max(x) from table(q(1))))) a, table(q(5)) b";
+    assert_eq!(run(&svc, &token, sql), [[number(3), number(6)]]);
+    // A statement that can't be read runs no procedure.
+    assert_eq!(
+        fails(&svc, &token, "select * from table(p()) where").code,
+        "001003"
+    );
+    assert_eq!(run(&svc, &token, logged), [[number(2)]]);
+}
+
+#[test]
+fn a_procedure_runs_with_the_rights_that_alter_gave_it() {
+    let (svc, token) = session();
+    for sql in [
+        "create procedure p() returns varchar language sql as 'begin return current_schema(); end'",
+        "create procedure restricted() returns int language sql execute as restricted caller as 'begin return 1; end'",
+        "create procedure points() returns geography language sql as 'begin return 1; end'",
+        "create schema other",
+    ] {
+        run(&svc, &token, sql);
+    }
+    let call = |expected: &str| {
+        let rows = run(&svc, &token, "call public.p()");
+        assert_eq!(rows, [[Value::text(expected)]]);
+    };
+    call("PUBLIC");
+    run(&svc, &token, "alter procedure public.p() execute as caller");
+    call("OTHER");
+    run(&svc, &token, "alter procedure public.p() execute as owner");
+    call("PUBLIC");
+    for name in ["restricted", "points"] {
+        let error = fails(&svc, &token, &format!("call public.{name}()"));
+        assert_eq!(error.code, "SNOWMOCK-0001", "{name}");
+    }
+}
+
+#[test]
+fn a_procedure_with_unknown_statements_is_created() {
+    let (svc, token) = session();
+    for body in [
+        "begin alter task x resume; call system$wait(1); return 1; end",
+        "begin copy files into @a from @b; let r := async (select 1); await r; return 1; end",
+        "declare x vector(float, 3); begin for i in 1 to 3 do something new; end for; end",
+        "begin create or replace dynamic table d target_lag = '1 minute' warehouse = w as select 1 as a; return 'x'; end",
+    ] {
+        let body = body.replace('\'', "''");
+        let sql =
+            format!("create or replace procedure p() returns varchar language sql as '{body}'");
+        run(&svc, &token, &sql);
+    }
+    for body in [
+        "select 1",
+        "begin return 1;",
+        "begin if (true) then return 1; end; end",
+    ] {
+        let sql = format!("create procedure q() returns varchar language sql as '{body}'");
+        assert_eq!(fails(&svc, &token, &sql).code, "001003", "{body}");
+    }
 }

@@ -1,0 +1,404 @@
+//! `CALL` of procedures written in SQL: the body is a block, the arguments are its first
+//! variables, and what it returns has the declared type.
+
+use std::collections::BTreeMap;
+
+use snowmock_core::{SfError, SfResult, SfType, Value};
+use snowmock_sql::ObjName;
+use snowmock_sql::script::{self, Call};
+
+use super::{Returned, Returns, Run, Scope, TEXT, Variable, not_the_owners};
+use crate::function_calls::{self, Procedure};
+use crate::{Bind, Column, Mode, QueryError, QueryOutcome, Service, Session};
+
+impl Service {
+    /// Runs the `CALL` in `sql`, or gives its shape.
+    pub(crate) fn call(
+        &self,
+        session: &mut Session,
+        sql: &str,
+        binds: &BTreeMap<usize, Bind>,
+        mode: Mode,
+    ) -> Result<QueryOutcome, QueryError> {
+        self.script(session, mode, |session| {
+            let call = script::call(sql)?;
+            self.answer_of(session, &call, binds, mode, false)
+        })
+    }
+
+    fn answer_of(
+        &self,
+        session: &mut Session,
+        call: &Call,
+        binds: &BTreeMap<usize, Bind>,
+        mode: Mode,
+        in_from: bool,
+    ) -> SfResult<Returned> {
+        if is_snowflakes(&call.name) {
+            return Err(SfError::not_supported(format!(
+                "a call of Snowflake's own procedure {}",
+                call.name
+            )));
+        }
+        let full = full_name(session, &call.name)?;
+        let mut run = Run::new(self, session);
+        // Before anything is evaluated: an unknown procedure is told first.
+        if function_calls::procedures(self.catalog.as_ref(), &full)?.is_empty() {
+            function_calls::procedure(self.catalog.as_ref(), (&call.name, &full), &[], &[])?;
+        }
+        let (mut values, mut types) = (Vec::new(), Vec::new());
+        if !call.args.is_empty() {
+            let out = run.statement(&call.values(), binds, mode)?;
+            types = out.columns.iter().map(|column| column.ty).collect();
+            values = out.rows.into_iter().next().unwrap_or_default();
+        }
+        // A NULL without a type is a text without a length.
+        let told: Vec<Option<SfType>> = types
+            .iter()
+            .map(|ty| Some(*ty).filter(|ty| *ty != SfType::Varchar { length: 0 }))
+            .collect();
+        let names: Vec<Option<String>> = call.args.iter().map(|(name, _)| name.clone()).collect();
+        let procedure =
+            function_calls::procedure(self.catalog.as_ref(), (&call.name, &full), &names, &told)?;
+        match &procedure.table {
+            None if in_from => return Err(function_calls::no_table(&procedure.name, &told)),
+            Some(columns) if in_from && columns.is_empty() => {
+                return Err(SfError::new(
+                    "001175",
+                    "42000",
+                    format!(
+                        "SQL compilation error: Invalid stored procedure '{}' in FROM clause: Return table must declare a nonzero number of columns.",
+                        procedure.name
+                    ),
+                ));
+            }
+            _ => {}
+        }
+        if mode == Mode::Describe {
+            return Ok(shape(&procedure));
+        }
+        let parameters = run.parameters(&procedure, &values, &types)?;
+        drop(run);
+
+        // The procedure's own schema is the current one while it runs with the rights of
+        // its owner, and nothing that it changes there stays.
+        let before = (session.context.clone(), session.owners_rights);
+        if procedure.is_owners {
+            let [database, schema] = &procedure.home;
+            session.context.database = Some(database.clone());
+            session.context.schema = Some(schema.clone());
+            session.owners_rights = true;
+        }
+        let done = self.run_procedure(session, &procedure, parameters);
+        if procedure.is_owners {
+            session.context = before.0;
+        }
+        session.owners_rights = before.1;
+        done
+    }
+
+    fn run_procedure(
+        &self,
+        session: &mut Session,
+        procedure: &Procedure,
+        parameters: BTreeMap<String, Variable>,
+    ) -> SfResult<Returned> {
+        let mut block = script::block(&procedure.body)?;
+        let mut run = Run::new(self, session);
+        run.returns = Some(match procedure.table {
+            Some(_) => Returns::Table,
+            None => Returns::Value(procedure.returns),
+        });
+        let types = parameters.iter().map(|(name, v)| (name.clone(), v.ty));
+        run.check(&mut block, &mut Vec::new(), types.collect())?;
+        if procedure.table.is_some() && !run.returns_something {
+            return Err(SfError::new(
+                "092222",
+                "P0000",
+                "SQL compilation error: stored procedure is missing a return statement",
+            ));
+        }
+        run.scopes.push(Scope {
+            variables: parameters,
+            ..Scope::default()
+        });
+        let returned = run.run_all(&block)?;
+        let mut returned = match (returned, &procedure.table) {
+            (Some(returned), Some(columns)) => run.as_declared(returned, columns)?,
+            (Some(returned), None) => returned,
+            (None, _) => Returned::value(Value::Null, TEXT),
+        };
+        if procedure.table.is_none()
+            && let Some(column) = returned.columns.first_mut()
+        {
+            column.name.clone_from(&procedure.name);
+        }
+        Ok(returned)
+    }
+
+    /// `sql` with the answer of each procedure that a `FROM` calls (`TABLE(p(1))`) in
+    /// place of the call; `None` if there is none.
+    pub(crate) fn with_called_tables(
+        &self,
+        session: &mut Session,
+        sql: &str,
+        mode: Mode,
+    ) -> SfResult<Option<String>> {
+        let word = snowmock_sql::first_word(sql);
+        let reads = ["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE"];
+        let reads = word.is_none_or(|word| reads.contains(&word.as_str()));
+        if !reads && !script::creates_table(sql) {
+            return Ok(None);
+        }
+        let mut calls: Vec<script::TableCall> = Vec::new();
+        for found in script::table_calls(sql) {
+            // One in the arguments of another runs when those are computed.
+            let is_inside = |outer: &script::TableCall| found.at.start < outer.at.end;
+            if !calls.last().is_some_and(is_inside)
+                && self.is_table_procedure(session, &found.call.name)?
+            {
+                calls.push(found);
+            }
+        }
+        if calls.is_empty() {
+            return Ok(None);
+        }
+        // Nothing runs for a statement with wrong syntax, which fails later on.
+        let mut outline = sql.to_string();
+        for call in calls.iter().rev() {
+            outline.replace_range(call.at.clone(), "RESULT_SCAN('')");
+        }
+        if snowmock_sql::compile(&outline).is_err_and(|error| error.code == "001003") {
+            return Ok(None);
+        }
+        let mut changed: Option<String> = None;
+        for found in calls.into_iter().rev() {
+            let has_binds = found.call.args.iter().any(|(_, arg)| {
+                !arg.names.is_empty()
+                    || snowmock_sql::bind_count(&format!("SELECT {}", arg.text)) > 0
+            });
+            if has_binds || mode == Mode::Describe {
+                return Err(SfError::not_supported(
+                    "TABLE(<procedure>) with a variable or bind, or only described",
+                ));
+            }
+            let out = self
+                .script(session, mode, |session| {
+                    self.answer_of(session, &found.call, &BTreeMap::new(), mode, true)
+                })
+                .map_err(|failed| failed.error)?;
+            let scan = format!("RESULT_SCAN('{}')", out.query_id);
+            let changed = changed.get_or_insert_with(|| sql.to_string());
+            // The columns of a `RESULT_SCAN` keep their names (recorded), those of a
+            // procedure don't.
+            match found.renamed {
+                Some(all) => changed.replace_range(all, &format!("(SELECT * FROM TABLE({scan}))")),
+                None => changed.replace_range(found.at, &scan),
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Whether a `FROM` can call `name`. A procedure that returns a value isn't found
+    /// there, as on Snowflake.
+    fn is_table_procedure(&self, session: &Session, name: &ObjName) -> SfResult<bool> {
+        let Ok(full) = full_name(session, name) else {
+            return Ok(false);
+        };
+        let procedures = function_calls::procedures(self.catalog.as_ref(), &full)?;
+        let has_table = procedures.iter().any(|procedure| {
+            let returns = (procedure.properties).get(snowmock_catalog::routine::RETURNS);
+            returns.is_some_and(|returns| returns.starts_with("TABLE "))
+        });
+        let [database, schema, name] = &full;
+        let functions = self
+            .catalog
+            .objects("FUNCTION", Some(database), Some(schema))?;
+        Ok(has_table && !functions.iter().any(|f| f.key.name == *name))
+    }
+}
+
+impl Run<'_> {
+    /// Runs a `CALL` of a block.
+    pub(super) fn call(&mut self, call: &Call) -> SfResult<QueryOutcome> {
+        let binds = self.binds(&call.names())?;
+        if self.session.owners_rights
+            && let Some(name) = script::reads_session_variables(&call.values())
+        {
+            return Err(not_the_owners(&name));
+        }
+        let service = self.service;
+        let out = service
+            .script(self.session, Mode::Execute, |session| {
+                service.answer_of(session, call, &binds, Mode::Execute, false)
+            })
+            .map_err(|failed| failed.error)?;
+        self.affected = super::Affected::Nothing;
+        Ok(out)
+    }
+
+    /// The first variables of the body.
+    fn parameters(
+        &mut self,
+        procedure: &Procedure,
+        values: &[Value],
+        types: &[SfType],
+    ) -> SfResult<BTreeMap<String, Variable>> {
+        let mut variables = BTreeMap::new();
+        for parameter in &procedure.parameters {
+            let given = parameter.argument.and_then(|at| {
+                let value = values.get(at)?.clone();
+                Some((value, *types.get(at)?))
+            });
+            let (value, from) = match (given, &parameter.default) {
+                (Some(given), _) => given,
+                (None, Some(text)) => {
+                    self.value(&format!("SELECT ({text}\n)"), &BTreeMap::new())?
+                }
+                (None, None) => return Err(SfError::internal("a parameter without a value")),
+            };
+            if procedure.is_strict && value == Value::Null {
+                return Err(SfError::new(
+                    "100072",
+                    "22000",
+                    "NULL result in a non-nullable column",
+                ));
+            }
+            // A text keeps its length, whatever is declared (recorded).
+            let ty = match parameter.ty {
+                SfType::Varchar { .. } => TEXT,
+                other => other,
+            };
+            let variable = Variable {
+                ty,
+                value: self.converted(value, from, ty)?,
+                first: None,
+            };
+            variables.insert(parameter.name.clone(), variable);
+        }
+        Ok(variables)
+    }
+
+    /// The returned table with the declared names and types. Without declared columns
+    /// (`RETURNS TABLE ()`) it stays as it is.
+    fn as_declared(
+        &mut self,
+        returned: Returned,
+        declared: &[(String, SfType)],
+    ) -> SfResult<Returned> {
+        if declared.is_empty() {
+            return Ok(returned);
+        }
+        let alike = returned.columns.len() == declared.len()
+            && (returned.columns.iter())
+                .zip(declared)
+                .all(|(column, (_, ty))| function_calls::are_alike(column.ty, *ty));
+        if !alike {
+            return Err(SfError::new(
+                "092230",
+                "42804",
+                "Stored procedure execution error: data type of returned table does not match expected returned table type",
+            ));
+        }
+        let from: Vec<SfType> = returned.columns.iter().map(|column| column.ty).collect();
+        let mut rows = Vec::with_capacity(returned.rows.len());
+        for row in returned.rows {
+            let mut converted = Vec::with_capacity(row.len());
+            for ((value, from), (_, to)) in row.into_iter().zip(&from).zip(declared) {
+                converted.push(self.converted(value, *from, *to)?);
+            }
+            rows.push(converted);
+        }
+        Ok(Returned {
+            columns: declared_columns(declared),
+            rows,
+        })
+    }
+}
+
+fn declared_columns(declared: &[(String, SfType)]) -> Vec<Column> {
+    let columns = declared.iter().map(|(name, ty)| Column {
+        name: name.clone(),
+        ty: match ty {
+            // One without a length has none, as elsewhere in a script.
+            SfType::Varchar { .. } if *ty == SfType::TEXT => TEXT,
+            other => *other,
+        },
+        nullable: true,
+    });
+    columns.collect()
+}
+
+/// What a `CALL` that is only described gives.
+fn shape(procedure: &Procedure) -> Returned {
+    if let Some(columns) = &procedure.table {
+        return Returned {
+            columns: declared_columns(columns),
+            rows: Vec::new(),
+        };
+    }
+    let ty = match procedure.returns {
+        SfType::Varchar { .. } => TEXT,
+        other => other,
+    };
+    let mut returned = Returned::value(Value::Null, ty);
+    returned.columns[0].name.clone_from(&procedure.name);
+    returned
+}
+
+/// Database, schema and name of the procedure `name`.
+fn full_name(session: &Session, name: &ObjName) -> SfResult<[String; 3]> {
+    let missing = |code: &str, what: &str| {
+        SfError::new(
+            code,
+            "22000",
+            format!(
+                "Cannot perform CALL. This session does not have a current {what}. Call 'USE {}', or use a qualified name.",
+                what.to_uppercase()
+            ),
+        )
+    };
+    let context = &session.context;
+    let database = || (context.database.clone()).ok_or_else(|| missing("090105", "database"));
+    let schema = || (context.schema.clone()).ok_or_else(|| missing("090106", "schema"));
+    Ok(match name.0.as_slice() {
+        [database, schema, name] => [database.clone(), schema.clone(), name.clone()],
+        [schema, name] => [database()?, schema.clone(), name.clone()],
+        other => [
+            database()?,
+            schema()?,
+            other.last().cloned().unwrap_or_default(),
+        ],
+    })
+}
+
+/// Whether `name` is one of Snowflake's own, which would be no unknown procedure there.
+fn is_snowflakes(name: &ObjName) -> bool {
+    match name.0.as_slice() {
+        [name] => {
+            name.contains('$') && name.starts_with("SYSTEM") || snowmock_sql::is_function(name)
+        }
+        [database, ..] => database == "SNOWFLAKE",
+        [] => false,
+    }
+}
+
+/// Fails for a statement that a procedure can't run with the rights of its owner.
+pub(super) fn check_owners(sql: &str, word: Option<&str>) -> SfResult<()> {
+    let kind = match word {
+        Some(word @ ("SET" | "UNSET" | "USE")) => Some(word),
+        Some("ALTER") if script::alters_session(sql) => Some("ALTER_SESSION"),
+        _ => None,
+    };
+    if let Some(kind) = kind {
+        return Err(SfError::new(
+            "090236",
+            "42601",
+            format!("Stored procedure execution error: Unsupported statement type '{kind}'."),
+        ));
+    }
+    match script::reads_session_variables(sql) {
+        Some(name) => Err(not_the_owners(&name)),
+        None => Ok(()),
+    }
+}

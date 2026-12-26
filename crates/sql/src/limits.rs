@@ -21,10 +21,11 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 
+use crate::walk::VisitMut;
 use snowmock_core::{SfError, SfResult, stack};
 use sqlparser::ast::{
     BinaryOperator, Expr, Ident, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, Query,
-    Select, SelectItem, SetExpr, Statement, TableFactor, Value, VisitMut, VisitorMut,
+    Select, SelectItem, SetExpr, Statement, TableFactor, Value, VisitorMut,
 };
 use sqlparser::dialect::SnowflakeDialect;
 

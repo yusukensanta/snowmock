@@ -409,10 +409,6 @@ ID NUMBER(38,0) not null
 V VARCHAR(10) null default 'dflt' comment a column comment
 N NUMBER(10,2) null
 FLAG BOOLEAN null default TRUE
-snowmock: ID NUMBER(38,0) not null
-V VARCHAR(10) null default 'dflt' comment a column comment
-N NUMBER(10,2) null
-FLAG BOOLEAN null default true
 
 > CREATE OR REPLACE TABLE l2_src (id INT AUTOINCREMENT START 100 INCREMENT 10, code VARCHAR(5) UNIQUE, CONSTRAINT pkname PRIMARY KEY (id))
 ok

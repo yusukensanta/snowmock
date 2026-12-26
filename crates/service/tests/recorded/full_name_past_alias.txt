@@ -173,3 +173,120 @@ ok
 
 > SELECT id, y FROM ~g2 ORDER BY id, y
 [{"ID":1,"Y":1},{"ID":1,"Y":2},{"ID":9,"Y":9}]
+
+> CREATE SCHEMA IF NOT EXISTS SNOWMOCK_CLAUDE_DB.VERIFY_NAMES_O
+ok
+
+> CREATE OR REPLACE TABLE SNOWMOCK_CLAUDE_DB.VERIFY_NAMES_O.g2 (id INT, y INT)
+ok
+
+> CREATE OR REPLACE TABLE SNOWMOCK_CLAUDE_DB.VERIFY_NAMES_O.k (id INT, x INT)
+ok
+
+> INSERT INTO SNOWMOCK_CLAUDE_DB.VERIFY_NAMES_O.g2 VALUES (9, 7)
+[{"#rows inserted":1}]
+
+> INSERT INTO SNOWMOCK_CLAUDE_DB.VERIFY_NAMES_O.k VALUES (2, 5)
+[{"#rows inserted":1}]
+
+> CREATE OR REPLACE TABLE ~g2 (id INT, y INT)
+ok
+
+> INSERT INTO ~g2 VALUES (1, 1), (1, 2), (2, 3), (9, 9)
+[{"#rows inserted":4}]
+
+> DELETE FROM ~g2 WHERE SNOWMOCK_CLAUDE_DB.VERIFY_NAMES_O.g2.id = 9
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'SNOWMOCK_CLAUDE_DB.VERIFY_NAMES_O.G2.ID'
+
+> DELETE FROM ~g2 a WHERE ~g2.id = 1
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier '~G2.ID'
+
+> DELETE FROM ~g2 g2 WHERE ~g2.id = 1
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier '~G2.ID'
+
+> UPDATE ~g2 SET y = SNOWMOCK_CLAUDE_DB.VERIFY_NAMES_O.g2.y
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'SNOWMOCK_CLAUDE_DB.VERIFY_NAMES_O.G2.Y'
+
+> UPDATE ~g2 a SET y = ~g2.y + 100
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier '~G2.Y'
+
+> UPDATE ~g2 SET y = 0 FROM ~k WHERE ~g2.id = SNOWMOCK_CLAUDE_DB.VERIFY_NAMES_O.k.id
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'SNOWMOCK_CLAUDE_DB.VERIFY_NAMES_O.K.ID'
+
+> UPDATE ~g2 SET y = SNOWMOCK_CLAUDE_DB.VERIFY_NAMES_O.k.x FROM ~k WHERE g2.id = k.id
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'SNOWMOCK_CLAUDE_DB.VERIFY_NAMES_O.K.X'
+
+> DELETE FROM ~g2 USING ~k WHERE g2.id = SNOWMOCK_CLAUDE_DB.VERIFY_NAMES_O.k.id
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'SNOWMOCK_CLAUDE_DB.VERIFY_NAMES_O.K.ID'
+
+> MERGE INTO ~g2 USING ~k ON SNOWMOCK_CLAUDE_DB.VERIFY_NAMES_O.g2.id = k.id WHEN MATCHED THEN DELETE
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'SNOWMOCK_CLAUDE_DB.VERIFY_NAMES_O.G2.ID'
+
+> MERGE INTO ~g2 USING ~k ON g2.id = SNOWMOCK_CLAUDE_DB.VERIFY_NAMES_O.k.id WHEN MATCHED THEN DELETE
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'SNOWMOCK_CLAUDE_DB.VERIFY_NAMES_O.K.ID'
+
+> MERGE INTO ~g2 USING ~k ON g2.id = k.id WHEN MATCHED AND SNOWMOCK_CLAUDE_DB.VERIFY_NAMES_O.g2.id = 9 THEN DELETE
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'SNOWMOCK_CLAUDE_DB.VERIFY_NAMES_O.G2.ID'
+
+> MERGE INTO ~g2 USING ~k ON g2.id = k.id WHEN MATCHED THEN UPDATE SET y = SNOWMOCK_CLAUDE_DB.VERIFY_NAMES_O.g2.y
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'SNOWMOCK_CLAUDE_DB.VERIFY_NAMES_O.G2.Y'
+
+> MERGE INTO ~g2 USING ~k ON g2.id = k.id WHEN NOT MATCHED THEN INSERT VALUES (SNOWMOCK_CLAUDE_DB.VERIFY_NAMES_O.k.id, 0)
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'SNOWMOCK_CLAUDE_DB.VERIFY_NAMES_O.K.ID'
+
+> MERGE INTO ~g2 a USING ~k ON ~g2.id = k.id WHEN MATCHED THEN DELETE
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier '~G2.ID'
+
+> MERGE INTO ~g2 a USING ~k s ON a.id = ~k.id WHEN MATCHED THEN DELETE
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier '~K.ID'
+
+> SELECT id, y FROM ~g2 ORDER BY id, y
+[{"ID":1,"Y":1},{"ID":1,"Y":2},{"ID":2,"Y":3},{"ID":9,"Y":9}]
+
+> CREATE OR REPLACE TABLE ~g2 (id INT, y INT)
+ok
+
+> INSERT INTO ~g2 VALUES (1, 1), (1, 2), (2, 3), (9, 9)
+[{"#rows inserted":4}]
+
+> UPDATE ~g2 SET y = ~g2.y + 100 WHERE ~g2.id = 1
+[{"#multi-joined rows updated":0,"#rows updated":2}]
+
+> SELECT id, y FROM ~g2 ORDER BY id, y
+[{"ID":1,"Y":101},{"ID":1,"Y":102},{"ID":2,"Y":3},{"ID":9,"Y":9}]
+
+> CREATE OR REPLACE TABLE ~g2 (id INT, y INT)
+ok
+
+> INSERT INTO ~g2 VALUES (1, 1), (1, 2), (2, 3), (9, 9)
+[{"#rows inserted":4}]
+
+> DELETE FROM ~g2 WHERE VERIFY_MERGE.g2.id = 1
+[{"#rows deleted":2}]
+
+> CREATE OR REPLACE TABLE ~g2 (id INT, y INT)
+ok
+
+> INSERT INTO ~g2 VALUES (1, 1), (1, 2), (2, 3), (9, 9)
+[{"#rows inserted":4}]
+
+> MERGE INTO ~g2 USING ~k ON ~g2.id = ~k.id WHEN MATCHED THEN DELETE
+[{"#rows deleted":3}]
+
+> SELECT id, y FROM ~g2 ORDER BY id, y
+[{"ID":9,"Y":9}]
