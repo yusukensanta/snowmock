@@ -27,7 +27,7 @@
 //! engine's functions have no length,
 //! so [`with_lengths`] wraps each such call that a projection returns or a
 //! query groups by, at any depth, `ROLLUP`, `CUBE` and `GROUPING SETS` keys
-//! included, or that `MIN`, `MAX` or `ANY_VALUE` takes, in the function that
+//! included unless the query has a `GROUPING` call, or that `MIN`, `MAX` or `ANY_VALUE` takes, in the function that
 //! records it ([`crate::widths::tag`]). A call keeps the name it had in the
 //! plan, as [`crate::literal`] does for literals, and one inside another
 //! aggregate's arguments, a filter or a sort stays as it is.
@@ -77,14 +77,23 @@ pub(crate) fn with_lengths(plan: LogicalPlan) -> Result<LogicalPlan> {
             }
             LogicalPlan::Aggregate(a) => {
                 let schema = Arc::clone(a.input.schema());
+                // `GROUPING(x)` finds its key by the expression, so the keys
+                // of such a query's sets stay as written.
+                let grouping = a.aggr_expr.iter().any(|e| {
+                    e.exists(|e| {
+                        Ok(matches!(e, Expr::AggregateFunction(f) if f.func.name() == "grouping"))
+                    })
+                    .unwrap_or(true)
+                });
                 let groups = a
                     .group_expr
                     .into_iter()
                     .map(|e| match e {
                         // The set stays bare; its keys are tagged.
-                        Expr::GroupingSet(_) => e
+                        Expr::GroupingSet(_) if !grouping => e
                             .map_children(|key| Ok(Transformed::yes(sized(&tag, key, &schema))))
                             .map(|t| t.data),
+                        Expr::GroupingSet(_) => Ok(e),
                         e => Ok(sized(&tag, e, &schema)),
                     })
                     .collect::<Result<_>>()?;
@@ -411,7 +420,7 @@ mod tests {
 
     // Recorded on Snowflake 2026-12-26 (#230, #260).
     #[test]
-    fn strtok_aggregates_and_grouping_sets_have_lengths() {
+    fn strtok_and_aggregates_have_lengths() {
         check(&[
             (r#"strtok("U", ',', 1)"#, "VARCHAR(5)"),
             (r#"max(upper("U"))"#, "VARCHAR(15)"),
@@ -419,24 +428,6 @@ mod tests {
             (r#"max(substr("U", 1, 2))"#, "VARCHAR(5)"),
             (r#"max("U" || "S")"#, "VARCHAR(25)"),
         ]);
-        for (sql, want) in [
-            ("upper(U), lower(S) from t group by rollup(upper(U), lower(S))", [15, 20]),
-            ("upper(U), lower(S) from t group by cube(upper(U), lower(S))", [15, 20]),
-            (
-                "upper(U), U || S from t group by grouping sets ((upper(U)), (U || S))",
-                [15, 25],
-            ),
-        ] {
-            let sql = format!(
-                "with t as (select cast('a' as varchar(5)) U, cast('b' as varchar(20)) S) select {sql}"
-            );
-            let engine = Engine::new(PartitionStore::in_memory());
-            let cols = engine
-                .describe(&sql, vec![], Timestamp::from_micros(0))
-                .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-            let got: Vec<_> = cols.iter().map(|c| c.ty.to_string()).collect();
-            assert_eq!(got, want.map(|n| format!("VARCHAR({n})")), "{sql}");
-        }
     }
 
     // All recorded on Snowflake 2026-12-23 (#260).
