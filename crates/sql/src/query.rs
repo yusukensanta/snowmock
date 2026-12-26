@@ -670,12 +670,12 @@ fn name_values_columns(factor: &mut TableFactor, seen: &mut usize) {
 }
 
 /// Casts each string of a column of a queried `VALUES` list to the date, time
-/// or timestamp that the column's casts name, as Snowflake reads it (recorded,
-/// #584). The engine refuses a list whose cells differ in type. An `INSERT`'s
-/// own list is left: its cells go to the table's column one by one, and such a
-/// cast could cut a time off a string.
+/// or timestamp that the column's other cells have, as Snowflake reads it
+/// (recorded, #584). The engine refuses a list whose cells differ in type. An
+/// `INSERT`'s own list is left: its cells go to the table's column one by one,
+/// and such a cast could cut a time off a string.
 fn read_texts_of_values(factor: &mut TableFactor) {
-    use sqlparser::ast::Value;
+    use sqlparser::ast::{DataType, Value};
     let TableFactor::Derived { subquery, .. } = factor else {
         return;
     };
@@ -684,34 +684,29 @@ fn read_texts_of_values(factor: &mut TableFactor) {
     };
     let width = values.rows.first().map_or(0, |row| row.len());
     for at in 0..width {
-        let mut types = values.rows.iter().filter_map(|row| match row.get(at) {
-            Some(Expr::Cast { data_type, .. }) => Some(data_type),
+        let cells = || values.rows.iter().filter_map(|row| row.get(at));
+        let first = cells().find_map(|cell| match cell {
+            Expr::Cast { data_type, .. } => Some(data_type.clone()),
+            cell if is_date_call(cell) => Some(DataType::Date),
             _ => None,
         });
-        let Some(first) = types.next() else {
+        let Some(first) = first else {
             continue;
         };
         // By its name: the parser has several variants for one type.
         let name = first.to_string().to_ascii_uppercase();
         let temporal = name.starts_with("DATE") || name.starts_with("TIME");
-        // Snowflake takes the column's type from all its cells, so another cell,
-        // such as a function call, could make it wider than the cast: a string
-        // read as the cast's type would lose its time (recorded, #584).
+        // Snowflake takes the column's type from all its cells, so a cell of
+        // another type could make it wider than the first one's: a string read
+        // as that would lose its time (recorded, #584).
         let read_by_it = |cell: &Expr| match cell {
-            Expr::Cast { data_type, .. } => data_type == first,
+            Expr::Cast { data_type, .. } => *data_type == first,
             Expr::Value(value) => matches!(value.value, Value::SingleQuotedString(_) | Value::Null),
-            _ => false,
+            cell => first == DataType::Date && is_date_call(cell),
         };
-        if !temporal
-            || !values
-                .rows
-                .iter()
-                .filter_map(|row| row.get(at))
-                .all(read_by_it)
-        {
+        if !temporal || !cells().all(read_by_it) {
             continue;
         }
-        let data_type = first.clone();
         for row in &mut values.rows {
             let Some(cell) = row.get_mut(at) else {
                 continue;
@@ -723,12 +718,29 @@ fn read_texts_of_values(factor: &mut TableFactor) {
                 *cell = Expr::Cast {
                     kind: CastKind::DoubleColon,
                     expr: Box::new(text),
-                    data_type: data_type.clone(),
+                    data_type: first.clone(),
                     format: None,
                 };
             }
         }
     }
+}
+
+/// Whether `cell` is a call of `CURRENT_DATE` or `TO_DATE`, which give a `DATE`
+/// whatever their arguments are.
+fn is_date_call(cell: &Expr) -> bool {
+    let Expr::Function(function) = cell else {
+        return false;
+    };
+    let [part] = function.name.0.as_slice() else {
+        return false;
+    };
+    part.as_ident().is_some_and(|name| {
+        name.quote_style.is_none()
+            && ["CURRENT_DATE", "TO_DATE"]
+                .iter()
+                .any(|date| name.value.eq_ignore_ascii_case(date))
+    })
 }
 
 /// Whether the value of a cell can have no length or scale of its own.
