@@ -12,6 +12,8 @@
 
 use snowmock_core::SfError;
 
+use crate::{collecting, variant};
+
 /// Snowflake's error for `text`, an error of the engine, if it is about such a column.
 pub(crate) fn error(text: &str) -> Option<SfError> {
     let (clause, rest) = text
@@ -87,7 +89,8 @@ fn has_group(valid: &str) -> bool {
 fn is_aggregate(name: &str) -> bool {
     let functions = datafusion::functions_aggregate::all_default_aggregate_functions();
     let name = name.to_ascii_lowercase();
-    name == "object_agg"
+    ["object_agg", variant::ARRAY_UNION_AGG].contains(&name.as_str())
+        || collecting::is_ours(&name)
         || functions
             .iter()
             .any(|f| f.name() == name || f.aliases().contains(&name))

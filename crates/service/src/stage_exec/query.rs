@@ -191,6 +191,7 @@ impl CatalogExec<'_> {
             comment: None,
             columns: Vec::new(),
             changed: None,
+            settings: snowmock_catalog::TableSettings::default(),
             constraints: Vec::new(),
         };
         let zone = crate::time_zone(self.session_parameters);

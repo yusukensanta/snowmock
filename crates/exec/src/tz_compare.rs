@@ -1,0 +1,415 @@
+//! Compares, orders and groups a `TIMESTAMP_TZ` by its instant, as Snowflake
+//! does whatever the offsets are (recorded, #575).
+//!
+//! The engine holds one as a struct of the instant and the offset
+//! ([`crate::timestamp_tz`]), so it would tell two offsets of one instant apart,
+//! and doesn't compare a struct with a date or a string at all. [`rewrite`]
+//! casts it to a `TIMESTAMP_LTZ`, its instant, wherever a value is only
+//! compared: a comparison, a join's keys, `ORDER BY`, `PARTITION BY` and
+//! `COUNT(DISTINCT)`. The rules for a `TIMESTAMP_LTZ` then apply
+//! ([`crate::date_compare`], [`crate::ltz`]).
+//!
+//! `GROUP BY` and `DISTINCT` give the value too, so they group by the instant
+//! and take the group's first value.
+//!
+//! `GREATEST`, `LEAST`, `MIN` and `MAX` compare the instant and then the offset,
+//! which differs only in which of two equal instants comes back.
+
+use std::sync::Arc;
+
+use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::{Column, DFSchema, ScalarValue};
+use datafusion::error::Result;
+use datafusion::functions_aggregate::expr_fn::first_value;
+use datafusion::logical_expr::expr::{Case, Cast, Sort};
+use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
+use datafusion::logical_expr::sqlparser::ast;
+use datafusion::logical_expr::utils::grouping_set_to_exprlist;
+use datafusion::logical_expr::{
+    Aggregate, Distinct, Expr, ExprSchemable, GroupingSet, LogicalPlan, Operator, Projection,
+    Subquery, binary_expr, lit,
+};
+
+use crate::ltz::{input_schema, keys_as_positions, ltz_type, map_named, positions_as_keys};
+use crate::outer_refs;
+use crate::timestamp_tz::is_timestamp_tz;
+
+fn is_tz(expr: &Expr, schema: &DFSchema) -> bool {
+    expr.get_type(schema).is_ok_and(|t| is_timestamp_tz(&t))
+}
+
+/// Whether Snowflake compares `expr` with a `TIMESTAMP_TZ` as a time.
+fn compares(expr: &Expr, schema: &DFSchema) -> bool {
+    expr.get_type(schema).is_ok_and(|t| {
+        is_timestamp_tz(&t)
+            || t.is_temporal() && !matches!(t, arrow::datatypes::DataType::Time64(_))
+            || t.is_string()
+            || t.is_null()
+    })
+}
+
+/// `expr` as its instant.
+fn instant(expr: &mut Expr) {
+    *expr = Expr::Cast(Cast::new(Box::new(std::mem::take(expr)), ltz_type()));
+}
+
+/// Makes each `TIMESTAMP_TZ` of `values`, compared with each other, its instant.
+fn instants(values: &mut [&mut Expr], schema: &DFSchema) -> bool {
+    if !values.iter().any(|v| is_tz(v, schema)) || !values.iter().all(|v| compares(v, schema)) {
+        return false;
+    }
+    for value in values {
+        if is_tz(value, schema) {
+            instant(value);
+        }
+    }
+    true
+}
+
+/// Makes a key, which is only compared, its instant.
+fn key(expr: &mut Expr, schema: &DFSchema) -> bool {
+    let tz = is_tz(expr, schema);
+    if tz {
+        instant(expr);
+    }
+    tz
+}
+
+fn sort_keys(keys: &mut [Sort], schema: &DFSchema) -> bool {
+    keys.iter_mut()
+        .fold(false, |changed, k| key(&mut k.expr, schema) | changed)
+}
+
+/// The same for the value of an `IN`, `ANY` or `ALL` and the column that its
+/// subquery gives.
+fn subquery(value: &mut Expr, subquery: &mut Subquery, schema: &DFSchema) -> Result<bool> {
+    let plan = Arc::clone(&subquery.subquery);
+    let mut columns = plan.schema().iter();
+    let (Some((qualifier, field)), None) = (columns.next(), columns.next()) else {
+        return Ok(false);
+    };
+    let mut column = Expr::Column(Column::new(qualifier.cloned(), field.name()));
+    let of = plan.schema().as_ref();
+    let either = is_tz(value, schema) || is_tz(&column, of);
+    if !either || !compares(value, schema) || !compares(&column, of) {
+        return Ok(false);
+    }
+    key(value, schema);
+    if key(&mut column, of) {
+        let column = column.alias_qualified(qualifier.cloned(), field.name());
+        subquery.subquery = Arc::new(LogicalPlan::Projection(Projection::try_new(
+            vec![column],
+            Arc::clone(&plan),
+        )?));
+    }
+    Ok(true)
+}
+
+fn is_comparison(op: Operator) -> bool {
+    matches!(
+        op,
+        Operator::Eq
+            | Operator::NotEq
+            | Operator::Lt
+            | Operator::LtEq
+            | Operator::Gt
+            | Operator::GtEq
+            | Operator::IsDistinctFrom
+            | Operator::IsNotDistinctFrom
+    )
+}
+
+/// `NULLIF` of a `TIMESTAMP_TZ` compares instants and gives the value as it is.
+fn nullif(expr: &mut Expr, schema: &DFSchema) -> Result<bool> {
+    let Expr::ScalarFunction(f) = expr else {
+        return Ok(false);
+    };
+    let [first, second] = f.args.as_mut_slice() else {
+        return Ok(false);
+    };
+    if !compares(first, schema) || !compares(second, schema) {
+        return Ok(false);
+    }
+    if !is_tz(first, schema) {
+        return Ok(key(second, schema));
+    }
+    let value = std::mem::take(first);
+    let null = lit(ScalarValue::try_from(&value.get_type(schema)?)?);
+    let (mut left, mut right) = (value.clone(), std::mem::take(second));
+    instant(&mut left);
+    key(&mut right, schema);
+    *expr = Expr::Case(Case::new(
+        None,
+        vec![(
+            Box::new(binary_expr(left, Operator::Eq, right)),
+            Box::new(null),
+        )],
+        Some(Box::new(value)),
+    ));
+    Ok(true)
+}
+
+fn compare(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    let changed = match &mut expr {
+        Expr::BinaryExpr(b) if is_comparison(b.op) => {
+            instants(&mut [b.left.as_mut(), b.right.as_mut()], schema)
+        }
+        Expr::Between(b) => instants(
+            &mut [b.expr.as_mut(), b.low.as_mut(), b.high.as_mut()],
+            schema,
+        ),
+        Expr::InList(list) => {
+            let mut values: Vec<&mut Expr> = std::iter::once(list.expr.as_mut())
+                .chain(&mut list.list)
+                .collect();
+            instants(&mut values, schema)
+        }
+        Expr::Case(case) => match &mut case.expr {
+            Some(operand) => {
+                let mut values: Vec<&mut Expr> = std::iter::once(operand.as_mut())
+                    .chain(
+                        case.when_then_expr
+                            .iter_mut()
+                            .map(|(when, _)| when.as_mut()),
+                    )
+                    .collect();
+                instants(&mut values, schema)
+            }
+            None => false,
+        },
+        Expr::InSubquery(s) => subquery(&mut s.expr, &mut s.subquery, schema)?,
+        Expr::SetComparison(s) => subquery(&mut s.expr, &mut s.subquery, schema)?,
+        Expr::ScalarFunction(f) if f.func.name() == "nullif" => nullif(&mut expr, schema)?,
+        Expr::WindowFunction(w) => {
+            let params = &mut w.params;
+            let mut changed = sort_keys(&mut params.order_by, schema);
+            for partition in &mut params.partition_by {
+                changed |= key(partition, schema);
+            }
+            if params.distinct && w.fun.name() == "count" {
+                for arg in &mut params.args {
+                    changed |= key(arg, schema);
+                }
+            }
+            changed
+        }
+        Expr::AggregateFunction(a) => {
+            let params = &mut a.params;
+            let mut changed = sort_keys(&mut params.order_by, schema);
+            if params.distinct && a.func.name() == "count" {
+                for arg in &mut params.args {
+                    changed |= key(arg, schema);
+                }
+            }
+            changed
+        }
+        _ => false,
+    };
+    Ok(Transformed::new_transformed(expr, changed))
+}
+
+/// `key`, one of an aggregate's keys or its `ROLLUP`, `CUBE` or `GROUPING
+/// SETS`, with each of `from` in it replaced by its `to`.
+fn replaced(key: &Expr, from: &[Expr], to: &[Expr]) -> Expr {
+    let one = |e: &Expr| {
+        let at = from.iter().position(|f| f == e);
+        at.map_or_else(|| e.clone(), |at| to[at].clone())
+    };
+    let all = |keys: &[Expr]| keys.iter().map(one).collect::<Vec<_>>();
+    match key {
+        Expr::GroupingSet(set) => Expr::GroupingSet(match set {
+            GroupingSet::Rollup(keys) => GroupingSet::Rollup(all(keys)),
+            GroupingSet::Cube(keys) => GroupingSet::Cube(all(keys)),
+            GroupingSet::GroupingSets(sets) => {
+                GroupingSet::GroupingSets(sets.iter().map(|keys| all(keys)).collect())
+            }
+        }),
+        key => one(key),
+    }
+}
+
+/// `aggregate` with its `TIMESTAMP_TZ` keys grouped by their instants, under the
+/// same column names.
+fn grouped(aggregate: Aggregate) -> Result<Transformed<LogicalPlan>> {
+    let schema = Arc::clone(aggregate.input.schema());
+    // Each key once, in the order of the output columns.
+    let keys: Vec<Expr> = grouping_set_to_exprlist(&aggregate.group_expr)?
+        .into_iter()
+        .cloned()
+        .collect();
+    let taken: Vec<usize> = (0..keys.len())
+        .filter(|at| is_tz(&keys[*at], &schema))
+        .collect();
+    if taken.is_empty() {
+        return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
+    }
+    let mut instant_keys = keys.clone();
+    let mut firsts = Vec::new();
+    for &at in &taken {
+        let first = first_value(keys[at].clone(), vec![]);
+        firsts.push(first.alias(format!("snowmock_tz_first_{at}")));
+        instant(&mut instant_keys[at]);
+        let name = format!("snowmock_tz_key_{at}");
+        instant_keys[at] = std::mem::take(&mut instant_keys[at]).alias(name);
+    }
+    let group_expr = aggregate
+        .group_expr
+        .iter()
+        .map(|key| replaced(key, &keys, &instant_keys))
+        .collect();
+    let names: Vec<_> = aggregate
+        .schema
+        .iter()
+        .map(|(q, f)| (q.cloned(), f.name().clone()))
+        .collect();
+    let mut aggr_expr = aggregate.aggr_expr.clone();
+    aggr_expr.extend(firsts);
+    let inner = Aggregate::try_new(Arc::clone(&aggregate.input), group_expr, aggr_expr)?;
+    let inner_columns: Vec<_> = inner
+        .schema
+        .iter()
+        .map(|(q, f)| Expr::Column(Column::new(q.cloned(), f.name())))
+        .collect();
+    let sets = aggregate
+        .group_expr
+        .iter()
+        .any(|key| matches!(key, Expr::GroupingSet(_)));
+    let null = lit(ScalarValue::try_from(&crate::timestamp_tz::struct_type())?);
+    let mut columns = Vec::with_capacity(names.len());
+    for (i, (qualifier, name)) in names.iter().enumerate() {
+        // The engine's own column, which nothing above reads.
+        if name == Aggregate::INTERNAL_GROUPING_ID {
+            continue;
+        }
+        let mut from = inner_columns[i].clone();
+        if let Some(n) = taken.iter().position(|at| *at == i) {
+            let first = inner_columns[names.len() + n].clone();
+            // A subtotal's row has no value of the key.
+            from = if sets {
+                Expr::Case(Case::new(
+                    None,
+                    vec![(Box::new(from.is_null()), Box::new(null.clone()))],
+                    Some(Box::new(first)),
+                ))
+            } else {
+                first
+            };
+        }
+        columns.push(from.alias_qualified(qualifier.clone(), name));
+    }
+    let projection = Projection::try_new(columns, Arc::new(LogicalPlan::Aggregate(inner)))?;
+    Ok(Transformed::yes(LogicalPlan::Projection(projection)))
+}
+
+fn node(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    let schema = input_schema(&node)?;
+    let mut node = map_named(node, |e| e.transform_up(|e| compare(e, &schema)))?;
+    match &mut node.data {
+        // A join's keys are pairs of expressions, compared with each other.
+        LogicalPlan::Join(join) => {
+            for (left, right) in &mut join.on {
+                node.transformed |= instants(&mut [left, right], &schema);
+            }
+        }
+        LogicalPlan::Sort(sort) => node.transformed |= sort_keys(&mut sort.expr, &schema),
+        _ => {}
+    }
+    let changed = node.transformed;
+    let node = match node.data {
+        LogicalPlan::Aggregate(aggregate) => grouped(aggregate)?,
+        // `DISTINCT` is a `GROUP BY` of every column.
+        LogicalPlan::Distinct(Distinct::All(input))
+            if input
+                .schema()
+                .fields()
+                .iter()
+                .any(|f| is_timestamp_tz(f.data_type())) =>
+        {
+            let columns = input
+                .schema()
+                .iter()
+                .map(|(q, f)| Expr::Column(Column::new(q.cloned(), f.name())))
+                .collect();
+            grouped(Aggregate::try_new(input, columns, vec![])?)?
+        }
+        other => Transformed::no(other),
+    };
+    let changed = changed || node.transformed;
+    node.data
+        .recompute_schema()
+        .map(|data| Transformed::new_transformed(data, changed))
+}
+
+/// Makes a comparison its instants while the statement is planned: the type
+/// of a column of a `SELECT` is worked out then, before [`rewrite`].
+#[derive(Debug)]
+pub(crate) struct Planner;
+
+impl ExprPlanner for Planner {
+    fn plan_binary_op(
+        &self,
+        mut expr: RawBinaryExpr,
+        schema: &DFSchema,
+    ) -> Result<PlannerResult<RawBinaryExpr>> {
+        let op = match expr.op {
+            ast::BinaryOperator::Eq => Operator::Eq,
+            ast::BinaryOperator::NotEq => Operator::NotEq,
+            ast::BinaryOperator::Lt => Operator::Lt,
+            ast::BinaryOperator::LtEq => Operator::LtEq,
+            ast::BinaryOperator::Gt => Operator::Gt,
+            ast::BinaryOperator::GtEq => Operator::GtEq,
+            _ => return Ok(PlannerResult::Original(expr)),
+        };
+        if !instants(&mut [&mut expr.left, &mut expr.right], schema) {
+            return Ok(PlannerResult::Original(expr));
+        }
+        Ok(PlannerResult::Planned(binary_expr(
+            expr.left, op, expr.right,
+        )))
+    }
+}
+
+/// Whether any column or expression of `plan` is a `TIMESTAMP_TZ`.
+fn mentions_tz(plan: &LogicalPlan) -> Result<bool> {
+    let mut found = false;
+    plan.apply_with_subqueries(|node| {
+        found |= node
+            .schema()
+            .fields()
+            .iter()
+            .any(|f| is_timestamp_tz(f.data_type()));
+        let schema = input_schema(node)?;
+        node.apply_expressions(|expr| {
+            expr.apply(|e| {
+                found |= is_tz(e, &schema);
+                Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+            })
+        })?;
+        Ok(if found {
+            datafusion::common::tree_node::TreeNodeRecursion::Stop
+        } else {
+            datafusion::common::tree_node::TreeNodeRecursion::Continue
+        })
+    })?;
+    Ok(found)
+}
+
+/// `plan` with each `TIMESTAMP_TZ` compared by its instant.
+pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
+    if !mentions_tz(&plan)? {
+        return Ok(plan);
+    }
+    // `GROUPING` has to find its key again after both are rewritten.
+    let Some(marked) = keys_as_positions(plan.clone())? else {
+        return Ok(plan);
+    };
+    let rewritten = outer_refs::transform_up(marked, node)?;
+    if !rewritten.transformed {
+        return Ok(plan);
+    }
+    let rewritten = rewritten
+        .data
+        .transform_up_with_subqueries(positions_as_keys)?;
+    // The walk worked the schemas out again, so give the columns their widths.
+    crate::plan_widths::widest(rewritten.data)
+}

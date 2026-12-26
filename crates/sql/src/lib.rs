@@ -19,9 +19,11 @@
 //!
 //! Anything else is reported as not supported, with a Snowflake-style error.
 
+mod aggregates;
 mod aliases;
 mod alter_actions;
 mod ambiguous;
+mod cluster;
 mod comment;
 mod ctes;
 mod ddl;
@@ -67,6 +69,7 @@ use snowmock_catalog::{ColumnDef, CreateMode, TableKind};
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use sqlparser::ast::Statement;
 
+pub use cluster::{ClusterKey, KeyColumn, TableOptions};
 pub use ddl::duplicate_column;
 pub use default_value::EngineExpr;
 pub use functions::{
@@ -234,6 +237,17 @@ pub enum TableChange {
     SetComment(Option<String>),
     /// `ALTER [COLUMN] <c> COMMENT '…' [, …]`, or `COMMENT ON COLUMN`.
     CommentColumns(Vec<ColumnComment>),
+    /// `CLUSTER BY (...)`.
+    ClusterBy(ClusterKey),
+    /// `DROP CLUSTERING KEY`.
+    DropClusteringKey,
+    /// `SUSPEND RECLUSTER` or `RESUME RECLUSTER`.
+    Recluster {
+        /// Which of the two.
+        suspend: bool,
+    },
+    /// `SET DATA_RETENTION_TIME_IN_DAYS = <n>`, or `UNSET` for `None`.
+    SetRetention(Option<u64>),
 }
 
 /// A new comment of a table's column.
@@ -375,6 +389,8 @@ pub enum Compiled {
     /// A `CREATE ... COPY GRANTS`: the statement inside, whose object keeps
     /// the grants of the one it replaces, or takes those of its source.
     CopyGrants(Box<Compiled>),
+    /// A `CREATE TABLE` with settings that are kept with the table.
+    WithOptions(Box<Compiled>, TableOptions),
     /// `SELECT <constants>` with no `FROM`: one row, computed without an engine.
     ConstSelect(Vec<ConstItem>),
     /// `CREATE [OR REPLACE] [TRANSIENT] DATABASE [IF NOT EXISTS] name [COMMENT = '...']`
@@ -708,6 +724,9 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
         Some((text, names)) => (text.as_str(), names.as_slice()),
         None => (marked.as_ref(), &[][..]),
     };
+    // As is the word `LINEAR` of a `CREATE TABLE ... CLUSTER BY`.
+    let unlinear = ddl::without_cluster_linear(sql);
+    let sql = unlinear.as_deref().unwrap_or(sql);
     let (mut statements, keys) = match limits::parse_with_keys(sql) {
         Ok(parsed) => parsed,
         Err(e) => return merge::unparsed(sql, e),
@@ -726,7 +745,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     ignored::check(&stmt)?;
     types::check_casts(&stmt)?;
     star::check(&stmt)?;
-    flatten::check(&stmt)?;
+    check_functions(&stmt)?;
     match stmt {
         // Engine-free SELECT statements (constants, context functions, binds) first;
         // anything else is a query for the engine.
@@ -754,9 +773,13 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
         } => return Ok(Compiled::EndTransaction { commit: false }),
         _ => {}
     }
-    ddl::compile(&stmt, sql, ctas_names, &keys)
+    let mut compiled = ddl::compile(&stmt, sql, ctas_names, &keys)
         .or_else(|| show::compile(&stmt))
-        .unwrap_or_else(|| Err(not_supported(&stmt)))
+        .unwrap_or_else(|| Err(not_supported(&stmt)))?;
+    if unlinear.is_some() {
+        ddl::keep_cluster_linear(&mut compiled, &marked);
+    }
+    Ok(compiled)
 }
 
 fn insert_statement(insert: sqlparser::ast::Insert, sql: &str) -> SfResult<Compiled> {
@@ -796,6 +819,13 @@ fn insert_statement(insert: sqlparser::ast::Insert, sql: &str) -> SfResult<Compi
             source,
         }
     })
+}
+
+/// Fails a statement, or a query that is in one as text, with a call that
+/// Snowflake doesn't compile.
+pub(crate) fn check_functions(tree: &impl sqlparser::ast::Visit) -> SfResult<()> {
+    flatten::check(tree)?;
+    aggregates::check(tree)
 }
 
 pub(crate) fn not_supported(stmt: &impl std::fmt::Display) -> SfError {
@@ -2061,22 +2091,16 @@ mod tests {
     fn create_table_forms_snowmock_cannot_run_are_rejected() {
         for sql in [
             "create table t clone u",
-            "create table t (a int) cluster by (a) as select 1",
-            "create table t like u cluster by (a)",
             "create table t (a int) like u",
             "create table t with tag (x = 'y') as select 1 as a",
             // Clauses that would be dropped without a word.
-            "create table t cluster by (a) as select 1 a",
-            "create table t (a) cluster by (a) as select 1",
             "create table t change_tracking = true as select 1 a",
-            "create table t data_retention_time_in_days = 1 as select 1 a",
             "create table t max_data_extension_time_in_days = 1 as select 1 a",
             "create table t default_ddl_collation = 'de' as select 1 a",
             "create table t enable_schema_evolution = true as select 1 a",
             "create table t with storage lifecycle policy p on (a) as select 1 a",
             "create volatile table t as select 1 a",
             "create table t like u change_tracking = true",
-            "create table t like u data_retention_time_in_days = 0",
             "create table t like u max_data_extension_time_in_days = 1",
             "create table t like u default_ddl_collation = 'de'",
             "create table t like u enable_schema_evolution = false",

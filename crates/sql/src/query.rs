@@ -214,6 +214,7 @@ impl VisitorMut for Normalize<'_> {
                 }
                 functions::refuse_unknown(f);
                 functions::default_frame(f);
+                functions::outer_null_treatment(f);
             }
             Expr::Like {
                 escape_char: None,
@@ -254,7 +255,7 @@ impl VisitorMut for Normalize<'_> {
         timestamp_tz_cast(expr);
         semi_structured_cast(expr);
         array_unique_agg(expr);
-        array_agg_order(expr);
+        crate::aggregates::rewrite(expr);
         decode_case(expr);
         case_marker(expr);
         functions::regexp_operator(expr);
@@ -912,32 +913,6 @@ fn array_unique_agg(expr: &mut Expr) {
         name.value = "array_agg".into();
         list.duplicate_treatment = Some(sqlparser::ast::DuplicateTreatment::Distinct);
     }
-}
-
-/// `ARRAY_AGG(x) WITHIN GROUP (ORDER BY y)` as the engine writes it,
-/// `array_agg(x ORDER BY y)`.
-fn array_agg_order(expr: &mut Expr) {
-    use sqlparser::ast::FunctionArgumentClause;
-    let Expr::Function(f) = expr else {
-        return;
-    };
-    if f.within_group.is_empty() || f.name.to_string() != "array_agg" {
-        return;
-    }
-    let FunctionArguments::List(list) = &mut f.args else {
-        return;
-    };
-    if list
-        .clauses
-        .iter()
-        .any(|c| matches!(c, FunctionArgumentClause::OrderBy(_)))
-    {
-        return;
-    }
-    list.clauses
-        .push(FunctionArgumentClause::OrderBy(std::mem::take(
-            &mut f.within_group,
-        )));
 }
 
 /// A cast to `VARIANT`, `OBJECT` or `ARRAY`, as the engine function that makes
