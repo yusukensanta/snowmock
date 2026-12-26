@@ -26,7 +26,8 @@ use sqlparser::tokenizer::Span;
 use crate::ctes::Ctes;
 use crate::names::{ObjName, canon};
 use crate::query::{
-    ColumnsOf, SqlQuery, column_ref, engine_tree, known_columns, number_repeats, parts,
+    ColumnsOf, SqlQuery, column_ref, engine_tree, known_columns, names_of_both, number_repeats,
+    parts,
 };
 use crate::stage::MAX_FIELD;
 use crate::stage::source::{StagedSource, is_staged, staged_source};
@@ -670,7 +671,12 @@ impl Resolver<'_> {
     fn listed(&self, body: &SetExpr) -> Option<Vec<String>> {
         let select = match body {
             SetExpr::Select(select) => select,
-            SetExpr::SetOperation { left, .. } => return self.listed(left),
+            SetExpr::SetOperation {
+                left,
+                right,
+                set_quantifier,
+                ..
+            } => return names_of_both(*set_quantifier, self.listed(left)?, || self.listed(right)),
             SetExpr::Query(query) => return self.listed_query(query),
             _ => return None,
         };

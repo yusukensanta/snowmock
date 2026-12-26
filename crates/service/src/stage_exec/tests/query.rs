@@ -604,6 +604,12 @@ fn a_name_in_a_subquery_is_of_the_nearest_source_that_has_it() {
     f.run("create table one (n number)");
     f.run("insert into one values (1)");
     let refused = "SNOWMOCK-0001";
+    // As a CTE, listed by the names alone.
+    let by_name = "with q as (select id from r union all by name select r from r)";
+    let sql = format!("{by_name} select x.$1, q.$2 from @c/w x, q where $2 = 'two'");
+    assert_eq!(f.error(&sql).code, "002028");
+    let sql = format!("{by_name} select x.$1, q.$2 from @c/w x, q where q.$2 = 'r1'");
+    assert_eq!(rows(&f, &sql), "1|r1 2|r1");
     for (from, left) in [
         ("(select * from r) y where $2 = 'two'", "1 2"),
         ("(select * from r) y where $2 = 'r1'", ""),
@@ -639,6 +645,32 @@ fn a_name_in_a_subquery_is_of_the_nearest_source_that_has_it() {
         // Snowflake takes these from the location: 1 and nothing are left.
         ("r x where x.$3 = '20'", refused),
         ("r x where x.metadata$filename = 'w/w.csv'", refused),
+        // `BY NAME` adds the columns that only the right side has.
+        (
+            "(select id from r union all by name select r from r) y where $2 = 'two'",
+            "1 2",
+        ),
+        (
+            "(select id from r union all by name select r from r) y where y.$2 = 'r1'",
+            "",
+        ),
+        (
+            "(select id from r union by name select r from r) y where $2 = 'r1'",
+            "",
+        ),
+        (
+            "(select id from r union all by name select r, id from r) y where $2 = 'r1'",
+            "",
+        ),
+        (
+            "(select id from r union all by name select * from r) y where $3 = '20'",
+            "1",
+        ),
+        (
+            "(with k as (select id from r union all by name select r from r) \
+             select * from k) y where $2 = 'two'",
+            refused,
+        ),
         ("(select * from (r y cross join one z)) q where $3 = 1", ""),
         (
             "(select * from (r y cross join one z)) q where $3 = '20'",
