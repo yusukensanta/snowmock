@@ -1,7 +1,7 @@
 //! `START WITH … CONNECT BY`, as a recursive `WITH` query (#661).
 //!
-//! [`rewrite`] turns the one form that is supported, a hierarchy over one
-//! table with `PRIOR` equalities, into a recursion that the engine runs:
+//! [`rewrite`] turns a hierarchy over one table into a recursion that the
+//! engine runs:
 //!
 //! ```sql
 //! WITH RECURSIVE h AS (
@@ -21,9 +21,9 @@ use std::ops::ControlFlow;
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     BinaryOperator, ConnectByKind, Cte, ExcludeSelectItem, Expr, Function, FunctionArg,
-    FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, ObjectName, ObjectNamePart,
-    OrderByKind, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement,
-    TableAlias, TableFactor, TableWithJoins, Value, VisitMut, VisitorMut,
+    FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, InTarget, ObjectName, ObjectNamePart,
+    OrderByKind, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator,
+    SetQuantifier, Statement, TableAlias, TableFactor, TableWithJoins, Value, VisitMut, VisitorMut,
     WildcardAdditionalOptions, With,
 };
 
@@ -36,7 +36,7 @@ use crate::source::{Source, computed_name};
 pub const PATH_FUNCTION: &str = "snowmock_connect_path";
 
 const LEVEL: &str = "LEVEL";
-/// The columns that the recursion adds.
+/// Columns that the recursion adds.
 const LEVEL_COLUMN: &str = "__SNOWMOCK_LEVEL";
 const PATH_COLUMN: &str = "__SNOWMOCK_PATH";
 /// The names of the recursion and of the rows before, in its step.
@@ -162,36 +162,183 @@ fn own_column(expr: &Expr, table: &str) -> Option<Ident> {
     }
 }
 
-/// `child = PRIOR parent` for each condition: the pairs of columns.
-fn relationships(exprs: &[Expr], table: &str) -> SfResult<Vec<(Ident, Ident)>> {
-    let mut pairs = Vec::new();
-    let mut rest: Vec<&Expr> = exprs.iter().collect();
-    rest.reverse();
-    while let Some(expr) = rest.pop() {
-        let Expr::BinaryOp { left, op, right } = expr else {
-            if let Expr::Nested(inner) = expr {
-                rest.push(inner);
-                continue;
-            }
-            return Err(unsupported("with a condition other than a PRIOR equality"));
-        };
-        if *op == BinaryOperator::And {
-            rest.push(right);
-            rest.push(left);
-            continue;
+/// The condition of a `CONNECT BY` for the join of its step, and the columns
+/// that `PRIOR` reads in it.
+struct Condition {
+    join: Expr,
+    keys: Vec<Ident>,
+}
+
+/// Qualifies the columns of `expr`: those of `PRIOR` with the rows before, the
+/// others with the table. Only operators on columns and constants, whose
+/// columns are known and whose value is the same each time.
+fn qualify(expr: &mut Expr, table: &str, keys: &mut Vec<Ident>) -> SfResult<()> {
+    let other = || unsupported("with this condition");
+    match expr {
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+            let column = own_column(expr, table).ok_or_else(other)?;
+            *expr = Expr::CompoundIdentifier(vec![quoted(table), column]);
         }
-        let pair = match (&**left, &**right) {
-            _ if *op != BinaryOperator::Eq => None,
-            (Expr::Prior(parent), child) | (child, Expr::Prior(parent)) => {
-                own_column(child, table).zip(own_column(parent, table))
+        Expr::Prior(inner) => {
+            let column = own_column(inner, table).ok_or_else(other)?;
+            if !keys.iter().any(|k| canonical(k) == canonical(&column)) {
+                keys.push(column.clone());
             }
-            _ => None,
-        };
-        let pair =
-            pair.ok_or_else(|| unsupported("with a condition other than a PRIOR equality"))?;
-        pairs.push(pair);
+            *expr = Expr::CompoundIdentifier(vec![quoted(PARENT), column]);
+        }
+        Expr::Value(_) => {}
+        Expr::Nested(inner)
+        | Expr::IsNull(inner)
+        | Expr::IsNotNull(inner)
+        | Expr::UnaryOp { expr: inner, .. } => qualify(inner, table, keys)?,
+        Expr::BinaryOp { left, right, .. } => {
+            qualify(left, table, keys)?;
+            qualify(right, table, keys)?;
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            qualify(expr, table, keys)?;
+            qualify(low, table, keys)?;
+            qualify(high, table, keys)?;
+        }
+        Expr::In {
+            expr,
+            target: InTarget::List(list),
+            ..
+        } => {
+            qualify(expr, table, keys)?;
+            for item in list {
+                qualify(item, table, keys)?;
+            }
+        }
+        Expr::Like { expr, pattern, .. } | Expr::ILike { expr, pattern, .. } => {
+            qualify(expr, table, keys)?;
+            qualify(pattern, table, keys)?;
+        }
+        _ => return Err(other()),
     }
-    Ok(pairs)
+    Ok(())
+}
+
+fn condition(exprs: &[Expr], table: &str) -> SfResult<Condition> {
+    let mut keys = Vec::new();
+    let mut join: Option<Expr> = None;
+    for expr in exprs {
+        if has_level(expr) {
+            return Err(invalid(LEVEL));
+        }
+        let mut expr = Expr::Nested(Box::new(expr.clone()));
+        qualify(&mut expr, table, &mut keys)?;
+        join = Some(match join {
+            Some(before) => Expr::BinaryOp {
+                left: Box::new(before),
+                op: BinaryOperator::And,
+                right: Box::new(expr),
+            },
+            None => expr,
+        });
+    }
+    match join {
+        Some(join) if !keys.is_empty() => Ok(Condition { join, keys }),
+        _ => Err(unsupported("without PRIOR")),
+    }
+}
+
+/// What the SELECT list reads of a row's ancestors.
+#[derive(Default)]
+struct Carried {
+    /// The columns of `CONNECT_BY_ROOT`.
+    roots: Vec<Ident>,
+    /// The values and separators of `SYS_CONNECT_BY_PATH`.
+    paths: Vec<(Expr, Expr)>,
+}
+
+fn root_column(n: usize) -> String {
+    format!("__SNOWMOCK_ROOT{n}")
+}
+
+fn path_column(n: usize) -> String {
+    format!("__SNOWMOCK_PATH{n}")
+}
+
+fn value_column(n: usize) -> String {
+    format!("__SNOWMOCK_VALUE{n}")
+}
+
+impl Carried {
+    /// Every column that the recursion adds.
+    fn added(&self) -> Vec<String> {
+        let mut names = vec![LEVEL_COLUMN.to_string(), PATH_COLUMN.to_string()];
+        names.extend((0..self.roots.len()).map(root_column));
+        names.extend((0..self.paths.len()).map(path_column));
+        names.extend((0..self.paths.len()).map(value_column));
+        names
+    }
+
+    /// Puts the recursion's columns in the place of `LEVEL`, `CONNECT_BY_ROOT`
+    /// and `SYS_CONNECT_BY_PATH` in `expr`.
+    fn replace(&mut self, expr: &mut Expr, table: &str) -> SfResult<()> {
+        let mut failed = None;
+        let _ = sqlparser::ast::visit_expressions_mut(expr, |e| {
+            match self.replacement(e, table) {
+                Ok(Some(column)) => *e = Expr::Identifier(quoted(&column)),
+                Ok(None) => {}
+                Err(error) => {
+                    failed = Some(error);
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        failed.map_or(Ok(()), Err)
+    }
+
+    fn replacement(&mut self, expr: &Expr, table: &str) -> SfResult<Option<String>> {
+        match expr {
+            Expr::Identifier(id) if canonical(id) == LEVEL => Ok(Some(LEVEL_COLUMN.to_string())),
+            Expr::Prefixed { prefix, value }
+                if prefix.value.eq_ignore_ascii_case("CONNECT_BY_ROOT") =>
+            {
+                let column = own_column(value, table)
+                    .ok_or_else(|| unsupported("with CONNECT_BY_ROOT of no column"))?;
+                self.roots.push(column);
+                Ok(Some(root_column(self.roots.len() - 1)))
+            }
+            Expr::Function(function) if is_path(function) => {
+                let (value, separator) = path_arguments(function)
+                    .ok_or_else(|| unsupported("with these arguments of SYS_CONNECT_BY_PATH"))?;
+                self.paths.push((value, separator));
+                Ok(Some(path_column(self.paths.len() - 1)))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+fn is_path(function: &Function) -> bool {
+    let name = function.name.0.last().and_then(ObjectNamePart::as_ident);
+    name.is_some_and(|name| canonical(name) == "SYS_CONNECT_BY_PATH")
+}
+
+/// The value and the separator, a constant, of a plain call.
+fn path_arguments(function: &Function) -> Option<(Expr, Expr)> {
+    let FunctionArguments::List(list) = &function.args else {
+        return None;
+    };
+    if function.over.is_some() || !list.clauses.is_empty() || list.duplicate_treatment.is_some() {
+        return None;
+    }
+    let [
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(value)),
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(separator)),
+    ] = list.args.as_slice()
+    else {
+        return None;
+    };
+    let constant = matches!(separator, Expr::Value(v)
+        if matches!(v.value, Value::SingleQuotedString(_)));
+    constant.then(|| (value.clone(), separator.clone()))
 }
 
 /// Whether `expr` names `LEVEL` anywhere.
@@ -200,28 +347,6 @@ fn has_level<T: VisitMut + Clone>(tree: &T) -> bool {
     sqlparser::ast::visit_expressions_mut(&mut tree, |expr| match expr {
         Expr::Identifier(id) if canonical(id) == LEVEL => ControlFlow::Break(()),
         _ => ControlFlow::Continue(()),
-    })
-    .is_break()
-}
-
-fn has_hierarchy_function(item: &SelectItem) -> bool {
-    let mut item = item.clone();
-    sqlparser::ast::visit_expressions_mut(&mut item, |expr| {
-        let found = match expr {
-            Expr::Prior(_) => true,
-            Expr::Function(f) => f
-                .name
-                .0
-                .last()
-                .and_then(ObjectNamePart::as_ident)
-                .is_some_and(|name| canonical(name) == "SYS_CONNECT_BY_PATH"),
-            _ => false,
-        };
-        if found {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
     })
     .is_break()
 }
@@ -276,22 +401,45 @@ impl sqlparser::ast::Visitor for Subqueries {
     }
 }
 
-/// The item of the outer SELECT list for `item`: `LEVEL` is a column of the
-/// recursion, and `*` leaves out the columns that it added.
-fn item(item: &SelectItem, text: Option<&str>) -> SfResult<SelectItem> {
-    let level = |expr: &mut Expr| {
-        let _ = sqlparser::ast::visit_expressions_mut(expr, |e| {
-            if matches!(e, Expr::Identifier(id) if canonical(id) == LEVEL) {
-                *e = Expr::Identifier(quoted(LEVEL_COLUMN));
-            }
-            ControlFlow::<()>::Continue(())
-        });
-    };
+/// Whether `item` has something that [`Carried::replace`] replaces.
+fn reads_hierarchy<T: VisitMut + Clone>(tree: &T) -> bool {
+    let mut tree = tree.clone();
+    sqlparser::ast::visit_expressions_mut(&mut tree, |expr| {
+        let found = match expr {
+            Expr::Identifier(id) => canonical(id) == LEVEL,
+            Expr::Prefixed { prefix, .. } => prefix.value.eq_ignore_ascii_case("CONNECT_BY_ROOT"),
+            Expr::Function(f) => is_path(f),
+            _ => false,
+        };
+        if found {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
+}
+
+/// Whether `item` has `PRIOR`, which Snowflake has in no SELECT list.
+fn has_prior(item: &SelectItem) -> bool {
     let mut item = item.clone();
-    if has_hierarchy_function(&item) {
-        return Err(unsupported(
-            "with SYS_CONNECT_BY_PATH or PRIOR in the SELECT list",
-        ));
+    sqlparser::ast::visit_expressions_mut(&mut item, |expr| match expr {
+        Expr::Prior(_) => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    })
+    .is_break()
+}
+
+/// The item of the outer SELECT list for `item`, written as `text`.
+fn item(
+    item: &SelectItem,
+    text: Option<&str>,
+    table: &str,
+    carried: &mut Carried,
+) -> SfResult<SelectItem> {
+    let mut item = item.clone();
+    if has_prior(&item) {
+        return Err(unsupported("with PRIOR in the SELECT list"));
     }
     // It would take in the columns that the recursion adds.
     if has_wildcard_argument(&item) {
@@ -300,35 +448,32 @@ fn item(item: &SelectItem, text: Option<&str>) -> SfResult<SelectItem> {
         ));
     }
     // A subquery's `LEVEL` is its own, which the replacement below would take.
-    if has_level(&item) && has_subquery(&item) {
+    if reads_hierarchy(&item) && has_subquery(&item) {
         return Err(unsupported("with LEVEL beside a subquery"));
     }
     match &mut item {
-        SelectItem::UnnamedExpr(expr @ Expr::Identifier(_)) if has_level(expr) => {
-            item = SelectItem::ExprWithAlias {
-                expr: Expr::Identifier(quoted(LEVEL_COLUMN)),
-                alias: quoted(LEVEL),
+        SelectItem::UnnamedExpr(expr) if reads_hierarchy(expr) => {
+            // `CONNECT_BY_ROOT c` is named `C`, anything else by its text.
+            let name = match &*expr {
+                Expr::Prefixed { value, .. } => own_column(value, table).map(|c| canonical(&c)),
+                Expr::Identifier(_) => Some(LEVEL.to_string()),
+                _ => None,
             };
-        }
-        SelectItem::UnnamedExpr(expr) if has_level(expr) => {
-            let name = computed_name(&text.map_or_else(|| expr.to_string(), str::to_string));
-            level(expr);
+            let name = name.unwrap_or_else(|| {
+                computed_name(&text.map_or_else(|| expr.to_string(), str::to_string))
+            });
+            carried.replace(expr, table)?;
             item = SelectItem::ExprWithAlias {
                 expr: expr.clone(),
                 alias: quoted(&name),
             };
         }
         SelectItem::UnnamedExpr(_) => {}
-        SelectItem::ExprWithAlias { expr, .. } => level(expr),
+        SelectItem::ExprWithAlias { expr, .. } => carried.replace(expr, table)?,
         SelectItem::Wildcard(options) => {
             if *options != WildcardAdditionalOptions::default() {
                 return Err(unsupported("with options of a wildcard"));
             }
-            options.opt_exclude = Some(ExcludeSelectItem::Multiple(
-                [LEVEL_COLUMN, PATH_COLUMN]
-                    .map(|name| ObjectName::from(vec![quoted(name)]))
-                    .to_vec(),
-            ));
         }
         SelectItem::QualifiedWildcard(..) => return Err(unsupported("with a qualified wildcard")),
         SelectItem::ExprWithAliases { .. } => {
@@ -336,6 +481,21 @@ fn item(item: &SelectItem, text: Option<&str>) -> SfResult<SelectItem> {
         }
     }
     Ok(item)
+}
+
+/// `*` without the columns that the recursion added.
+fn exclude(items: &mut [SelectItem], carried: &Carried) {
+    for item in items {
+        if let SelectItem::Wildcard(options) = item {
+            let names = carried.added();
+            options.opt_exclude = Some(ExcludeSelectItem::Multiple(
+                names
+                    .iter()
+                    .map(|name| ObjectName::from(vec![quoted(name)]))
+                    .collect(),
+            ));
+        }
+    }
 }
 
 /// The name of an item's column, when it has one that `ORDER BY` can give.
@@ -398,7 +558,7 @@ fn part(
 }
 
 /// `join` of the step: the rows before with the table's.
-fn joined(table: &Table, pairs: &[(Ident, Ident)]) -> SfResult<TableWithJoins> {
+fn joined(source: TableFactor, condition: Expr) -> SfResult<TableWithJoins> {
     let mut statements = limits::parse("SELECT 1 FROM a JOIN b ON true")?;
     let Some(Statement::Query(query)) = statements.pop() else {
         return Err(SfError::internal("no SELECT"));
@@ -411,30 +571,11 @@ fn joined(table: &Table, pairs: &[(Ident, Ident)]) -> SfResult<TableWithJoins> {
         .pop()
         .ok_or_else(|| SfError::internal("no FROM"))?;
     from.relation = named(RECURSION, PARENT)?;
-    let condition = pairs
-        .iter()
-        .map(|(child, parent)| Expr::BinaryOp {
-            left: Box::new(Expr::CompoundIdentifier(vec![
-                quoted(&table.alias),
-                child.clone(),
-            ])),
-            op: BinaryOperator::Eq,
-            right: Box::new(Expr::CompoundIdentifier(vec![
-                quoted(PARENT),
-                parent.clone(),
-            ])),
-        })
-        .reduce(|left, right| Expr::BinaryOp {
-            left: Box::new(left),
-            op: BinaryOperator::And,
-            right: Box::new(right),
-        })
-        .ok_or_else(|| unsupported("without a condition"))?;
     let join = from
         .joins
         .first_mut()
         .ok_or_else(|| SfError::internal("no JOIN"))?;
-    join.relation = table.factor.clone();
+    join.relation = source;
     let sqlparser::ast::JoinOperator::Join(constraint) = &mut join.join_operator else {
         return Err(SfError::internal("no JOIN"));
     };
@@ -469,38 +610,105 @@ fn first_relation(sql: &str) -> SfResult<TableFactor> {
     Ok(from.relation)
 }
 
-/// The items of one SELECT of the recursion: the table's columns, the level and
-/// the path.
-fn columns(table: &Table, level: Expr, path: Expr, keys: &[(Ident, Ident)]) -> Vec<SelectItem> {
-    let mut values = vec![path];
-    values.extend(
-        keys.iter().map(|(_, parent)| {
-            Expr::CompoundIdentifier(vec![quoted(&table.alias), parent.clone()])
-        }),
-    );
-    let named = |expr, name| SelectItem::ExprWithAlias {
+/// The items of one SELECT of the recursion: the table's columns, the level,
+/// the values that `PRIOR` reads and what the SELECT list reads of the
+/// ancestors. The first SELECT has no rows before it.
+fn columns(table: &Table, keys: &[Ident], carried: &Carried, first: bool) -> Vec<SelectItem> {
+    let own = |name: &Ident| Expr::CompoundIdentifier(vec![quoted(&table.alias), name.clone()]);
+    let named = |expr, name: String| SelectItem::ExprWithAlias {
         expr,
-        alias: quoted(name),
+        alias: quoted(&name),
     };
-    vec![
+    let plus = |left, right| Expr::BinaryOp {
+        left: Box::new(left),
+        op: BinaryOperator::Plus,
+        right: Box::new(right),
+    };
+    let one = Expr::value(Value::Number("1".into(), false));
+    let level = if first {
+        one.clone()
+    } else {
+        plus(column(PARENT, LEVEL_COLUMN), one)
+    };
+    let mut values = vec![if first {
+        Expr::value(Value::SingleQuotedString(String::new()))
+    } else {
+        column(PARENT, PATH_COLUMN)
+    }];
+    values.extend(keys.iter().map(&own));
+    let mut items = vec![
         SelectItem::QualifiedWildcard(
-            sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(ObjectName::from(vec![
-                quoted(&table.alias),
-            ])),
+            SelectItemQualifiedWildcardKind::ObjectName(ObjectName::from(vec![quoted(
+                &table.alias,
+            )])),
             WildcardAdditionalOptions::default(),
         ),
-        named(level, LEVEL_COLUMN),
-        named(call(PATH_FUNCTION, values), PATH_COLUMN),
-    ]
+        named(level, LEVEL_COLUMN.to_string()),
+        named(call(PATH_FUNCTION, values), PATH_COLUMN.to_string()),
+    ];
+    for (n, root) in carried.roots.iter().enumerate() {
+        let value = if first {
+            own(root)
+        } else {
+            column(PARENT, &root_column(n))
+        };
+        items.push(named(value, root_column(n)));
+    }
+    for (n, (_, separator)) in carried.paths.iter().enumerate() {
+        let joined = |left, right| Expr::BinaryOp {
+            left: Box::new(left),
+            op: BinaryOperator::StringConcat,
+            right: Box::new(right),
+        };
+        let value = own(&quoted(&value_column(n)));
+        let path = joined(separator.clone(), value);
+        let path = if first {
+            path
+        } else {
+            joined(
+                column(PARENT, &path_column(n)),
+                Expr::Nested(Box::new(path)),
+            )
+        };
+        items.push(named(path, path_column(n)));
+    }
+    items
 }
 
-/// A child's column and the parent's column that it equals.
-type Pairs = Vec<(Ident, Ident)>;
+/// The table that the recursion reads: with the values of the paths, each
+/// computed over the table alone.
+fn source(table: &Table, carried: &Carried) -> SfResult<TableFactor> {
+    if carried.paths.is_empty() {
+        return Ok(table.factor.clone());
+    }
+    let mut factor = first_relation(&format!(
+        "SELECT 1 FROM (SELECT 1) AS {}",
+        crate::print::quoted_name(&table.alias)
+    ))?;
+    let TableFactor::Derived { subquery, .. } = &mut factor else {
+        return Err(SfError::internal("no subquery"));
+    };
+    let SetExpr::Select(select) = &mut *subquery.body else {
+        return Err(SfError::internal("no SELECT"));
+    };
+    select.projection = vec![SelectItem::Wildcard(WildcardAdditionalOptions::default())];
+    for (n, (value, _)) in carried.paths.iter().enumerate() {
+        select.projection.push(SelectItem::ExprWithAlias {
+            expr: value.clone(),
+            alias: quoted(&value_column(n)),
+        });
+    }
+    select.from = vec![TableWithJoins {
+        relation: table.factor.clone(),
+        joins: Vec::new(),
+    }];
+    Ok(factor)
+}
 
-/// The condition of `START WITH` and the pairs of `CONNECT BY`.
-fn clauses(select: &Select, table: &Table) -> SfResult<(Option<Expr>, Pairs)> {
+/// The conditions of `START WITH` and `CONNECT BY`.
+fn clauses(select: &Select, table: &Table) -> SfResult<(Option<Expr>, Condition)> {
     let mut start = None;
-    let mut pairs = None;
+    let mut found = None;
     for clause in &select.connect_by {
         match clause {
             ConnectByKind::StartWith { condition, .. } if start.is_none() => {
@@ -510,12 +718,12 @@ fn clauses(select: &Select, table: &Table) -> SfResult<(Option<Expr>, Pairs)> {
                 nocycle: false,
                 relationships: exprs,
                 ..
-            } if pairs.is_none() => pairs = Some(relationships(exprs, &table.alias)?),
+            } if found.is_none() => found = Some(condition(exprs, &table.alias)?),
             _ => return Err(unsupported("with NOCYCLE or a clause given twice")),
         }
     }
-    let pairs = pairs.ok_or_else(|| unsupported("without CONNECT BY"))?;
-    Ok((start, pairs))
+    let found = found.ok_or_else(|| unsupported("without CONNECT BY"))?;
+    Ok((start, found))
 }
 
 /// The query of the recursion, made like `query`, which has its own clauses.
@@ -523,30 +731,21 @@ fn recursion(
     query: &Query,
     table: &Table,
     start: Option<Expr>,
-    pairs: &[(Ident, Ident)],
+    condition: Condition,
+    carried: &Carried,
 ) -> SfResult<Query> {
-    let number_of = |n: &str| Expr::value(Value::Number(n.into(), false));
-    let text = |t: &str| Expr::value(Value::SingleQuotedString(t.to_string()));
+    let source = source(table, carried)?;
     let anchor = part(
-        columns(table, number_of("1"), text(""), pairs),
+        columns(table, &condition.keys, carried, true),
         TableWithJoins {
-            relation: table.factor.clone(),
+            relation: source.clone(),
             joins: Vec::new(),
         },
         start,
     )?;
     let step = part(
-        columns(
-            table,
-            Expr::BinaryOp {
-                left: Box::new(column(PARENT, LEVEL_COLUMN)),
-                op: BinaryOperator::Plus,
-                right: Box::new(number_of("1")),
-            },
-            column(PARENT, PATH_COLUMN),
-            pairs,
-        ),
-        joined(table, pairs)?,
+        columns(table, &condition.keys, carried, false),
+        joined(source, condition.join)?,
         None,
     )?;
     let mut recursion = query.clone();
@@ -573,7 +772,7 @@ fn hierarchy(query: &mut Query, number: usize, source: Option<&Source>) -> SfRes
         return Err(unsupported("more than once in a statement"));
     }
     let table = table(&select)?;
-    let (start, pairs) = clauses(&select, &table)?;
+    let (start, condition) = clauses(&select, &table)?;
     if !matches!(&select.group_by, GroupByExpr::Expressions(e, m) if e.is_empty() && m.is_empty())
         || select.having.is_some()
         || select.qualify.is_some()
@@ -583,17 +782,25 @@ fn hierarchy(query: &mut Query, number: usize, source: Option<&Source>) -> SfRes
     if start.iter().chain(&select.selection).any(has_level) {
         return Err(invalid(LEVEL));
     }
+    if start.iter().chain(&select.selection).any(reads_hierarchy) {
+        return Err(unsupported("with a hierarchy function in a condition"));
+    }
     check_order(query, &select.projection)?;
     // The names of items without one are their texts as written.
     let texts = source.and_then(|source| source.items(&select));
-    let items = select
+    let mut carried = Carried::default();
+    let mut items = select
         .projection
         .iter()
         .enumerate()
-        .map(|(i, listed)| item(listed, texts.as_ref().and_then(|t| t.get(i)).copied()))
+        .map(|(i, listed)| {
+            let text = texts.as_ref().and_then(|t| t.get(i)).copied();
+            item(listed, text, &table.alias, &mut carried)
+        })
         .collect::<SfResult<Vec<_>>>()?;
+    exclude(&mut items, &carried);
 
-    let recursion = recursion(query, &table, start, &pairs)?;
+    let recursion = recursion(query, &table, start, condition, &carried)?;
     let mut body = select;
     body.projection = items;
     body.connect_by = Vec::new();
