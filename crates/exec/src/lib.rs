@@ -1375,18 +1375,10 @@ async fn plan(
             first = false;
             continue;
         }
-        match &marked {
-            None if !unmarked => {
-                let columns = set_cells::mixes(&plan).map_err(|e| engine_error(&e))?;
-                if !columns.is_empty() {
-                    marked = snowmock_sql::mark_set_branches(sql, &columns);
-                    if marked.is_some() {
-                        continue;
-                    }
-                }
-            }
-            Some(_) if set_cells::learn(ctx, &plan).map_err(|e| engine_error(&e))? => continue,
-            _ => {}
+        if !unmarked
+            && set_cells::again(ctx, &plan, sql, &mut marked).map_err(|e| engine_error(&e))?
+        {
+            continue;
         }
         break (state, plan);
     };

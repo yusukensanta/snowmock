@@ -123,9 +123,27 @@ fn branches(node: &LogicalPlan) -> Vec<&LogicalPlan> {
     }
 }
 
+/// Whether `sql`, which gave `plan`, has to be planned once more: `marked` is
+/// the text to plan then, once a set operation is found to need it.
+pub(crate) fn again(
+    ctx: &SessionContext,
+    plan: &LogicalPlan,
+    sql: &str,
+    marked: &mut Option<String>,
+) -> Result<bool> {
+    if marked.is_some() {
+        return learn(ctx, plan);
+    }
+    let columns = mixes(plan)?;
+    if !columns.is_empty() {
+        *marked = snowmock_sql::mark_set_branches(sql, &columns);
+    }
+    Ok(marked.is_some())
+}
+
 /// The places of the columns of `plan`'s set operations that have a `FLOAT`
 /// and a decimal.
-pub(crate) fn mixes(plan: &LogicalPlan) -> Result<Vec<usize>> {
+fn mixes(plan: &LogicalPlan) -> Result<Vec<usize>> {
     let mut found = Vec::new();
     plan.apply_with_subqueries(|node| {
         found.extend(mixed_columns(&branches(node)));
@@ -150,7 +168,7 @@ fn mixed_columns(branches: &[&LogicalPlan]) -> Vec<usize> {
 /// Makes a `FLOAT` of each marked column of `plan` that stands in a column with
 /// a `FLOAT` and a decimal. Whether there is a new one, so that the statement is
 /// to be planned once more.
-pub(crate) fn learn(ctx: &SessionContext, plan: &LogicalPlan) -> Result<bool> {
+fn learn(ctx: &SessionContext, plan: &LogicalPlan) -> Result<bool> {
     let mut numbers = Vec::new();
     plan.apply_with_subqueries(|node| {
         let branches = branches(node);
