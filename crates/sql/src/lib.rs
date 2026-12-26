@@ -27,6 +27,7 @@ mod calls;
 mod clone;
 mod cluster;
 mod comment;
+mod computed_once;
 mod cte_names;
 mod ctes;
 mod ddl;

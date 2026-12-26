@@ -3035,6 +3035,7 @@ impl SqlQuery {
         columns: &ColumnsOf<'_>,
         budget: &Budget,
     ) -> snowmock_core::SfResult<String> {
+        crate::computed_once::check(&self.query)?;
         let mut merged = self.clone();
         crate::sample::rewrite(&mut merged.query, &self.ctes)?;
         crate::using::rewrite(&mut merged.query, self, resolve, columns, budget)?;
