@@ -277,7 +277,7 @@
 - { id: 'fn.as_boolean', kind: function, name: 'AS_BOOLEAN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/as_boolean', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.as_char_varchar', kind: function, name: 'AS_CHAR , AS_VARCHAR', docs: 'https://docs.snowflake.com/en/sql-reference/functions/as_char-varchar', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.as_date', kind: function, name: 'AS_DATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/as_date', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
-- { id: 'fn.as_decimal_number', kind: function, name: 'AS_DECIMAL , AS_NUMBER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/as_decimal-number', level: L0, crate: null }
+- { id: 'fn.as_decimal_number', kind: function, name: 'AS_DECIMAL , AS_NUMBER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/as_decimal-number', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.as_double_real', kind: function, name: 'AS_DOUBLE , AS_REAL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/as_double-real', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.as_integer', kind: function, name: 'AS_INTEGER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/as_integer', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.as_object', kind: function, name: 'AS_OBJECT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/as_object', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
@@ -1099,7 +1099,7 @@
 - { id: 'fn.split_part', kind: function, name: 'SPLIT_PART', docs: 'https://docs.snowflake.com/en/sql-reference/functions/split_part', level: L0, measured: partial, crate: null }
 - { id: 'fn.split_text_markdown_header_snowflake_cortex', kind: function, name: 'SPLIT_TEXT_MARKDOWN_HEADER (SNOWFLAKE.CORTEX)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/split_text_markdown_header-snowflake-cortex', level: L0, crate: null }
 - { id: 'fn.split_text_recursive_character_snowflake_cortex', kind: function, name: 'SPLIT_TEXT_RECURSIVE_CHARACTER (SNOWFLAKE.CORTEX)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/split_text_recursive_character-snowflake-cortex', level: L0, crate: null }
-- { id: 'fn.split_to_table', kind: function, name: 'SPLIT_TO_TABLE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/split_to_table', level: L0, crate: null }
+- { id: 'fn.split_to_table', kind: function, name: 'SPLIT_TO_TABLE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/split_to_table', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.sqrt', kind: function, name: 'SQRT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/sqrt', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.square', kind: function, name: 'SQUARE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/square', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.st_area', kind: function, name: 'ST_AREA', docs: 'https://docs.snowflake.com/en/sql-reference/functions/st_area', level: L0, crate: null }
@@ -1169,7 +1169,7 @@
 - { id: 'fn.storage_lifecycle_policy_history', kind: function, name: 'STORAGE_LIFECYCLE_POLICY_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/storage_lifecycle_policy_history', level: L0, crate: null }
 - { id: 'fn.strip_null_value', kind: function, name: 'STRIP_NULL_VALUE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/strip_null_value', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.strtok', kind: function, name: 'STRTOK', docs: 'https://docs.snowflake.com/en/sql-reference/functions/strtok', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
-- { id: 'fn.strtok_split_to_table', kind: function, name: 'STRTOK_SPLIT_TO_TABLE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/strtok_split_to_table', level: L0, crate: null }
+- { id: 'fn.strtok_split_to_table', kind: function, name: 'STRTOK_SPLIT_TO_TABLE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/strtok_split_to_table', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.strtok_to_array', kind: function, name: 'STRTOK_TO_ARRAY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/strtok_to_array', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.substr', kind: function, name: 'SUBSTR , SUBSTRING', docs: 'https://docs.snowflake.com/en/sql-reference/functions/substr', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.sum', kind: function, name: 'SUM', docs: 'https://docs.snowflake.com/en/sql-reference/functions/sum', level: L0, measured: differs, crate: null }

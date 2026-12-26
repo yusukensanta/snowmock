@@ -29,6 +29,7 @@ use arrow::datatypes::{
     Time64NanosecondType, TimeUnit, TimestampNanosecondType,
 };
 use datafusion::common::metadata::FieldMetadata;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
@@ -101,7 +102,7 @@ impl ScalarUDFImpl for Named {
 
 /// The kinds of value that have a date or time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Date,
     Time,
     Ntz,
@@ -112,7 +113,7 @@ enum Kind {
 }
 
 impl Kind {
-    fn of(ty: &DataType) -> Option<Self> {
+    pub(crate) fn of(ty: &DataType) -> Option<Self> {
         Some(match ty {
             DataType::Date32 => Self::Date,
             DataType::Time64(TimeUnit::Nanosecond) => Self::Time,
@@ -188,14 +189,16 @@ impl Planner {
         }
     }
 
-    fn add(
+    /// `DATEADD(part, amount, value)`. The function and the part have the names that
+    /// errors show.
+    pub(crate) fn add(
         &self,
         (function, name, part): (&str, &str, Part),
         amount: &Expr,
         value: &Expr,
         schema: &DFSchema,
     ) -> Result<Expr> {
-        let kind = Kind::of(&value.get_type(schema)?);
+        let kind = kind_of(value, schema)?;
         if kind == Some(Kind::Time) && !is_of_time(part) {
             return Err(compile_error(
                 "002152",
@@ -290,6 +293,35 @@ impl Planner {
         let (from, to) = (read(from, a, b)?, read(to, b, a)?);
         Ok(self.diff.call(vec![from, to, lit(part.canonical())]))
     }
+}
+
+/// The kind of `expr`. Its type would be worked out again for each call inside
+/// it, but a sum has the type of the innermost value.
+pub(crate) fn kind_of(expr: &Expr, schema: &DFSchema) -> Result<Option<Kind>> {
+    let mut value = expr;
+    while is_sum(value)
+        && let Expr::ScalarFunction(call) = value
+        && let Some(inner) = call.args.first()
+    {
+        value = inner;
+    }
+    Ok(Kind::of(&value.get_type(schema)?))
+}
+
+/// Whether `expr` is a planned `DATEADD`.
+fn is_sum(expr: &Expr) -> bool {
+    matches!(expr, Expr::ScalarFunction(call)
+        if call.func.inner().downcast_ref::<DateMath>().is_some_and(|f| !f.diff))
+}
+
+/// How many planned `DATEADD`s there are in `expr`, at any depth.
+pub(crate) fn sums(expr: &Expr) -> Result<usize> {
+    let mut sums = 0;
+    expr.apply(|e| {
+        sums += usize::from(is_sum(e));
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(sums)
 }
 
 /// The type of a value in the message for one that can't be added to.

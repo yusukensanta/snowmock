@@ -927,7 +927,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`AS_BOOLEAN`](https://docs.snowflake.com/en/sql-reference/functions/as_boolean) | Emulated |
 | [`AS_CHAR , AS_VARCHAR`](https://docs.snowflake.com/en/sql-reference/functions/as_char-varchar) | Emulated |
 | [`AS_DATE`](https://docs.snowflake.com/en/sql-reference/functions/as_date) | Emulated |
-| [`AS_DECIMAL , AS_NUMBER`](https://docs.snowflake.com/en/sql-reference/functions/as_decimal-number) | Not supported |
+| [`AS_DECIMAL , AS_NUMBER`](https://docs.snowflake.com/en/sql-reference/functions/as_decimal-number) | Emulated |
 | [`AS_DOUBLE , AS_REAL`](https://docs.snowflake.com/en/sql-reference/functions/as_double-real) | Emulated |
 | [`AS_INTEGER`](https://docs.snowflake.com/en/sql-reference/functions/as_integer) | Emulated |
 | [`AS_OBJECT`](https://docs.snowflake.com/en/sql-reference/functions/as_object) | Emulated |
@@ -1673,7 +1673,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SPLIT_PART`](https://docs.snowflake.com/en/sql-reference/functions/split_part) | Partly works |
 | [`SPLIT_TEXT_MARKDOWN_HEADER (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/split_text_markdown_header-snowflake-cortex) | Not supported |
 | [`SPLIT_TEXT_RECURSIVE_CHARACTER (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/split_text_recursive_character-snowflake-cortex) | Not supported |
-| [`SPLIT_TO_TABLE`](https://docs.snowflake.com/en/sql-reference/functions/split_to_table) | Not supported |
+| [`SPLIT_TO_TABLE`](https://docs.snowflake.com/en/sql-reference/functions/split_to_table) | Emulated |
 | [`SQRT`](https://docs.snowflake.com/en/sql-reference/functions/sqrt) | Emulated |
 | [`SQUARE`](https://docs.snowflake.com/en/sql-reference/functions/square) | Emulated |
 | [`STAGE_DIRECTORY_FILE_REGISTRATION_HISTORY`](https://docs.snowflake.com/en/sql-reference/functions/stage_directory_file_registration_history) | Not supported |
@@ -1697,7 +1697,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`STRING_LENGTH_STDDEV (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_string_length_stddev) | Not supported |
 | [`STRIP_NULL_VALUE`](https://docs.snowflake.com/en/sql-reference/functions/strip_null_value) | Emulated |
 | [`STRTOK`](https://docs.snowflake.com/en/sql-reference/functions/strtok) | Emulated |
-| [`STRTOK_SPLIT_TO_TABLE`](https://docs.snowflake.com/en/sql-reference/functions/strtok_split_to_table) | Not supported |
+| [`STRTOK_SPLIT_TO_TABLE`](https://docs.snowflake.com/en/sql-reference/functions/strtok_split_to_table) | Emulated |
 | [`STRTOK_TO_ARRAY`](https://docs.snowflake.com/en/sql-reference/functions/strtok_to_array) | Emulated |
 | [`ST_AREA`](https://docs.snowflake.com/en/sql-reference/functions/st_area) | Not supported |
 | [`ST_ASEWKB`](https://docs.snowflake.com/en/sql-reference/functions/st_asewkb) | Not supported |

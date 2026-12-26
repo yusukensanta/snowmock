@@ -157,6 +157,11 @@ fn date_add() {
     replay("date_add", include_str!("recorded_dates/date_add.txt"));
 }
 
+#[test]
+fn interval() {
+    replay("interval", include_str!("recorded_dates/interval.txt"));
+}
+
 /// The first column of `sql`'s rows, `-` for NULL.
 fn column(svc: &Service, token: &str, sql: &str) -> Vec<String> {
     match svc.execute(token, sql) {
@@ -303,4 +308,152 @@ fn a_filter_across_a_clock_change_skips_partitions() {
         assert_eq!(out.scan.unwrap().partitions_scanned, count, "{filter}");
         assert_eq!(column(&svc, &token, &sql), [count.to_string()], "{filter}");
     }
+}
+
+/// Intervals over columns, in each kind of statement.
+#[test]
+fn intervals_over_columns() {
+    let (svc, token) = session();
+    for sql in [
+        "alter session set timezone = 'UTC'",
+        "create database d",
+        "create table t (d date, s timestamp_ntz)",
+        "insert into t values ('2024-01-31', '2024-01-31 10:00:00')",
+        "insert into t values ('2024-03-10', '2024-03-10 10:00:00')",
+        "insert into t select null, null",
+    ] {
+        column(&svc, &token, sql);
+    }
+    for (expr, rows) in [
+        ("d + interval '1 month'", ["-", "2024-02-29", "2024-04-10"]),
+        (
+            "d - interval '1 day, 1 hour'",
+            ["-", "2024-01-29 23:00:00.000", "2024-03-08 23:00:00.000"],
+        ),
+        (
+            "s + interval '1' day - interval '30 minutes'",
+            ["-", "2024-02-01 09:30:00.000", "2024-03-11 09:30:00.000"],
+        ),
+    ] {
+        let sql = format!("select ({expr})::varchar from t order by d nulls first");
+        assert_eq!(column(&svc, &token, &sql), rows, "{expr}");
+    }
+    for (filter, count) in [
+        ("d >= current_date() - interval '7 days'", 1),
+        (
+            "s >= current_timestamp()::timestamp_ntz - interval '1 day, 1 hour'",
+            1,
+        ),
+        (
+            "d between current_date() - interval '40 days' and current_date()",
+            2,
+        ),
+        ("d < current_date() - interval '1' month", 1),
+    ] {
+        let sql = format!("select count(*)::varchar from t where {filter}");
+        let out = svc.execute(&token, &sql).ok().unwrap();
+        assert_eq!(out.scan.unwrap().partitions_scanned, count, "{filter}");
+        assert_eq!(column(&svc, &token, &sql), [count.to_string()], "{filter}");
+    }
+    for sql in [
+        "insert into t values (current_date() + interval '1 day', null)",
+        "update t set s = d + interval '2 hours' where d = '2024-03-11'",
+        "delete from t where d < current_date() - interval '30 days'",
+    ] {
+        column(&svc, &token, sql);
+    }
+    let left = column(
+        &svc,
+        &token,
+        "select s::varchar from t order by d nulls first",
+    );
+    assert_eq!(
+        left,
+        ["-", "2024-03-10 10:00:00.000", "2024-03-11 02:00:00.000"]
+    );
+    // A window's frame has intervals of the engine.
+    let frame = "select count(*) over (order by s range between interval '1 day' preceding and \
+                 current row)::varchar from t where s is not null order by s";
+    assert_eq!(column(&svc, &token, frame), ["1", "2"]);
+    let frame = "select count(*) over (order by s range between interval '1' day preceding and \
+                 current row)::varchar from t where s is not null order by s";
+    assert_eq!(column(&svc, &token, frame), ["1", "2"]);
+    let out = svc
+        .execute(&token, "select d + interval '1 day' from t")
+        .ok();
+    assert_eq!(out.unwrap().columns[0].name, "D + INTERVAL '1 DAY'");
+}
+
+/// A value takes a limited number of parts, in one text or in several, instead of
+/// a statement that runs for minutes or ends the process.
+#[test]
+fn long_intervals() {
+    let (svc, token) = session();
+    let sum = |parts: usize| {
+        let text = vec!["1 day"; parts].join(", ");
+        svc.execute(
+            &token,
+            &format!("select ('2024-01-01'::date + interval '{text}')::varchar"),
+        )
+    };
+    assert_eq!(
+        sum(100).ok().unwrap().rows,
+        [[Value::Text("2024-04-10".into())]]
+    );
+    for parts in [101, 100_000] {
+        assert_eq!(sum(parts).err().unwrap().error.code, "SNOWMOCK-0001");
+    }
+    let chain = |sums: usize| {
+        let sums = " + interval '1 day'".repeat(sums);
+        svc.execute(
+            &token,
+            &format!("select ('2024-01-01'::date{sums})::varchar"),
+        )
+    };
+    assert_eq!(
+        chain(100).ok().unwrap().rows,
+        [[Value::Text("2024-04-10".into())]]
+    );
+    assert_eq!(chain(900).err().unwrap().error.code, "SNOWMOCK-0001");
+    // Nor do casts between them start again.
+    let text = vec!["1 day"; 60].join(", ");
+    let sql = format!(
+        "select (('2024-01-01'::date + interval '{text}')::date + interval '{text}')::date"
+    );
+    let error = svc.execute(&token, &sql).err().unwrap().error;
+    assert_eq!(error.code, "SNOWMOCK-0001");
+}
+
+/// Where an interval isn't supported it fails, and doesn't lose the time of day.
+#[test]
+fn an_interval_elsewhere_is_refused() {
+    let (svc, token) = session();
+    for expr in [
+        "'2024-01-01'::date + case when true then interval '1' hour end",
+        "'2024-01-01'::date + (-interval '1 hour')",
+        "'2024-01-01'::date + coalesce(null, interval '1 hour')",
+        "'2024-01-01'::date + interval 1 hour",
+        "interval '1' day",
+        "interval '1' day is null",
+        "'2024-01-01'::date + '1 hour'::interval",
+        "'2024-01-01'::date + cast('1 hour' as interval)",
+    ] {
+        let error = svc.execute(&token, &format!("select {expr}")).err();
+        let error = error.unwrap_or_else(|| panic!("{expr} works")).error;
+        assert_eq!(error.code, "SNOWMOCK-0001", "{expr}: {error}");
+    }
+}
+
+/// A minus in front doesn't repair a text that is no interval.
+#[test]
+fn a_negated_interval_is_checked() {
+    let (svc, token) = session();
+    for text in ["--1", "-+1", "", "x"] {
+        let sql = format!("select '2024-01-01'::date + (-interval '{text}' hour)");
+        let error = svc.execute(&token, &sql).err().unwrap().error;
+        assert_eq!(error.code, "260018", "{text}");
+        assert!(error.message.contains(&format!("'{text}'")), "{error}");
+    }
+    let sql = "select ('2024-01-01'::date + (-interval '-1' hour))::varchar";
+    assert_eq!(column(&svc, &token, sql), ["2024-01-01 01:00:00.000"]);
 }
