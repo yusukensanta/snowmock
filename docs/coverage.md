@@ -372,7 +372,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`DESCRIBE CORTEX SEARCH SERVICE`](https://docs.snowflake.com/en/sql-reference/sql/desc-cortex-search) | Stored only |
 | [`DESCRIBE DATA MOVEMENT POLICY`](https://docs.snowflake.com/en/sql-reference/sql/desc-data-movement-policy) | Stored only |
 | [`DESCRIBE DATA MOVEMENT RULE`](https://docs.snowflake.com/en/sql-reference/sql/desc-data-movement-rule) | Stored only |
-| [`DESCRIBE DATABASE`](https://docs.snowflake.com/en/sql-reference/sql/desc-database) | Not supported |
+| [`DESCRIBE DATABASE`](https://docs.snowflake.com/en/sql-reference/sql/desc-database) | Emulated |
 | [`DESCRIBE DBT PROJECT`](https://docs.snowflake.com/en/sql-reference/sql/desc-dbt-project) | Stored only |
 | [`DESCRIBE DCM PROJECT`](https://docs.snowflake.com/en/sql-reference/sql/desc-dcm-project) | Stored only |
 | [`DESCRIBE DYNAMIC TABLE`](https://docs.snowflake.com/en/sql-reference/sql/desc-dynamic-table) | Stored only |
@@ -420,7 +420,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`DESCRIBE RESTRICTED SESSION SCOPE`](https://docs.snowflake.com/en/sql-reference/sql/desc-restricted-session-scope) | Stored only |
 | [`DESCRIBE RESULT`](https://docs.snowflake.com/en/sql-reference/sql/desc-result) | Not supported |
 | [`DESCRIBE ROW ACCESS POLICY`](https://docs.snowflake.com/en/sql-reference/sql/desc-row-access-policy) | Stored only |
-| [`DESCRIBE SCHEMA`](https://docs.snowflake.com/en/sql-reference/sql/desc-schema) | Not supported |
+| [`DESCRIBE SCHEMA`](https://docs.snowflake.com/en/sql-reference/sql/desc-schema) | Emulated |
 | [`DESCRIBE SEARCH OPTIMIZATION`](https://docs.snowflake.com/en/sql-reference/sql/desc-search-optimization) | Not supported |
 | [`DESCRIBE SECRET`](https://docs.snowflake.com/en/sql-reference/sql/desc-secret) | Stored only |
 | [`DESCRIBE SEMANTIC VIEW`](https://docs.snowflake.com/en/sql-reference/sql/desc-semantic-view) | Stored only |

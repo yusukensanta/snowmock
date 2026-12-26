@@ -13,7 +13,7 @@ use snowmock_catalog::{
     TableKind, already_exists, does_not_exist, sequence,
 };
 use snowmock_core::{SfError, SfResult, Timestamp};
-use snowmock_sql::ContainerClone;
+use snowmock_sql::{Compiled, ContainerClone, ObjectClone};
 
 use crate::catalog_exec::{CatalogExec, Output};
 use crate::info_schema::no_privileges;
@@ -79,6 +79,51 @@ fn is_temporary(object: &CatalogObject) -> bool {
 }
 
 impl CatalogExec<'_> {
+    /// `CREATE FILE FORMAT | SEQUENCE | STAGE … CLONE`.
+    pub(crate) fn clone_object(&self, clone: ObjectClone) -> SfResult<Output> {
+        let ty = clone.ty;
+        // A sequence gives no value while it is read.
+        let _alone = sequence::hold();
+        let key = self.object_key(ty, &clone.name, String::new(), "CREATE")?;
+        if clone.mode == CreateMode::Fail && self.store.object(&key)?.is_some() {
+            return Err(already_exists(&key.qualified()));
+        }
+        let from = self.object_key(ty, &clone.source, String::new(), "CREATE")?;
+        let source = self
+            .store
+            .object(&from)?
+            .ok_or_else(|| does_not_exist(&ty.display_name(), &from.qualified()))?;
+        if ty.name == "STAGE" {
+            // An external stage can be cloned on Snowflake; how isn't recorded.
+            return Err(if source.properties.contains_key("URL") {
+                refused("an external stage")
+            } else {
+                SfError::new(
+                    "000002",
+                    "0A000",
+                    "Unsupported feature 'Cloning internal and temporary stages'.",
+                )
+            });
+        }
+        let mut properties = source.properties;
+        properties.remove("MODIFIERS");
+        if !clone.modifiers.is_empty() {
+            properties.insert("MODIFIERS".into(), clone.modifiers.join(" "));
+        }
+        let mut options = clone.properties;
+        let comment = options.remove("COMMENT").or(source.comment);
+        properties.extend(options);
+        self.create_object(Compiled::CreateObject {
+            ty,
+            name: clone.name,
+            signature: String::new(),
+            mode: clone.mode,
+            comment,
+            properties,
+            definition: source.definition,
+        })
+    }
+
     pub(crate) fn clone_schema(&mut self, clone: ContainerClone) -> SfResult<Output> {
         let (database, name) = self.resolve_schema(&clone.name, "CREATE SCHEMA")?;
         let (from_database, from) = self.resolve_schema(&clone.source, "CREATE SCHEMA")?;
