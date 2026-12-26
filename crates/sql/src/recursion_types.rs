@@ -6,7 +6,10 @@
 
 use std::ops::ControlFlow;
 
-use sqlparser::ast::{Expr, Query, SelectItem, SetExpr, Statement, VisitMut, VisitorMut};
+use sqlparser::ast::{
+    Cte, Expr, ObjectNamePart, Query, SelectItem, SetExpr, Statement, VisitMut, VisitorMut,
+    visit_relations,
+};
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;
 
@@ -101,14 +104,31 @@ impl Retype<'_> {
     }
 }
 
+impl Retype<'_> {
+    /// Whether `cte` is the recursion of that name: it reads itself.
+    fn is_it(&self, cte: &Cte) -> bool {
+        let SetExpr::SetOperation { right, .. } = &*cte.query.body else {
+            return false;
+        };
+        cte.alias.name.value == self.name
+            && visit_relations(right, |relation| match relation.0.as_slice() {
+                [ObjectNamePart::Identifier(id)] if id.value == self.name => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            })
+            .is_break()
+    }
+}
+
 impl VisitorMut for Retype<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
         for cte in query.with.iter_mut().flat_map(|with| &mut with.cte_tables) {
-            if cte.alias.name.value.eq_ignore_ascii_case(self.name)
-                && matches!(*cte.query.body, SetExpr::SetOperation { .. })
-            {
+            if self.is_it(cte) {
+                // The engine names one of them; two can't be told apart.
+                if self.done {
+                    return ControlFlow::Break(());
+                }
                 self.body(&mut cte.query.body, true)?;
             }
         }

@@ -33,3 +33,17 @@ snowmock: ERR SNOWMOCK-0001
 
 > with recursive r (s, k) as (select 'ab'::varchar(2), 0 union all select 'abcdef'::varchar(6), k + 1 from r where k < 1) select s from r order by k
 [{"S":"ab"},{"S":"abcdef"}]
+
+> with recursive r (a, b) as (select 1, 1 union all select a + 0.5, a * 1.25 from r where a < 3) select a, b from r order by a
+[{"A":1,"B":1},{"A":1.5,"B":1.25},{"A":2,"B":1.875},{"A":2.5,"B":2.5},{"A":3,"B":3.125}]
+snowmock: ERR SNOWMOCK-0001
+
+> with recursive r (b, a) as (select 1, 1 union all select a * 1.25, a + 0.5 from r where a < 3) select a, b from r order by a
+[{"A":1,"B":1},{"A":1.5,"B":1.25},{"A":2,"B":1.875},{"A":2.5,"B":2.5},{"A":3,"B":3.125}]
+snowmock: ERR SNOWMOCK-0001
+
+> with recursive r (n, k) as (select 1::number(3,0), 0 union all select n / 7, k + 1 from r where k < 4) select n from r order by k
+[{"N":1},{"N":0.142857},{"N":0.020408},{"N":0.002915},{"N":0.000416}]
+
+> select n from (with recursive r (n) as (select 1 union all select n + 1.5 from r where n < 3) select n from r) a union all select n from (with r as (select 1.25 n union all select 2.35) select n from r) b order by 1
+[{"N":1},{"N":1.25},{"N":2.35},{"N":2.5},{"N":4}]

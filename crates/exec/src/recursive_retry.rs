@@ -3,7 +3,8 @@
 //! Snowflake gives a number column the larger scale of the anchor's and the
 //! step's (`select 1 union all select n + 1.4 …` is `NUMBER(38,1)`), and a
 //! `FLOAT` column takes a number (recorded 2026-12-26). The engine says which
-//! column and which types; [`rewritten`] writes the casts.
+//! column and which types; [`rewritten`] writes the casts. It does so for one column
+//! of a statement.
 
 use datafusion::error::DataFusionError;
 
@@ -20,7 +21,11 @@ pub(crate) fn rewritten(sql: &str, error: &DataFusionError) -> Option<String> {
     let column = column.parse::<usize>().ok()?.checked_sub(1)?;
     let (ty, both) = match (scale(anchor), scale(step)) {
         (Some(anchor), Some(step)) if step > anchor => (format!("DECIMAL(38, {step})"), true),
-        (None, Some(_)) if anchor == "Float64" => ("DOUBLE".to_string(), false),
+        (None, step_scale)
+            if anchor == "Float64" && (step_scale.is_some() || step.starts_with("Int")) =>
+        {
+            ("DOUBLE".to_string(), false)
+        }
         _ => return None,
     };
     snowmock_sql::retype_recursion(sql, name, column, &ty, both)

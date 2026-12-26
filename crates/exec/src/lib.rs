@@ -1226,9 +1226,6 @@ fn fill(ctx: &SessionContext, column: &ColumnSpec) -> Result<Option<ScalarValue>
     value.cast_to(&ty).map(Some).map_err(|e| engine_error(&e))
 }
 
-/// How many columns of recursive CTEs [`plan`] widens.
-const RECURSIVE_RETRIES: usize = 16;
-
 /// The engine's plan for `sql`, with Snowflake's lengths on its literals
 /// ([`literal`]).
 ///
@@ -1256,15 +1253,13 @@ async fn plan(
             Err(e) => variant::plan_again(ctx, sql, e).await,
             planned => planned,
         };
-        let mut text = sql.to_string();
-        // Each try settles a column of a recursive CTE.
-        for _ in 0..RECURSIVE_RETRIES {
-            let Err(error) = &planned else { break };
-            let Some(next) = recursive_retry::rewritten(&text, error) else {
-                break;
-            };
-            planned = ctx.sql(&next).await;
-            text = next;
+        // One column only: Snowflake types the columns together, so with two
+        // the types could depend on which one the engine refused first (#750).
+        if let Err(error) = &planned
+            && let Some(next) = recursive_retry::rewritten(sql, error)
+            && let Ok(retried) = ctx.sql(&next).await
+        {
+            planned = Ok(retried);
         }
         let (state, plan) = planned?.into_parts();
         let (plan, lists) = list_cells::typed(plan, !columns.is_empty())?;
