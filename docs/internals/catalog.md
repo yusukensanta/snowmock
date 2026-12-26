@@ -111,6 +111,18 @@ A database clone does the same for every schema, with references between them; t
 
 Not verified against Snowflake either: who owns the cloned objects (snowmock: the role that clones, as for a table), procedures, future grants of the source schema (not copied), and whether future grants of the database reach the cloned objects (here they do, besides the copied ones).
 
+## `CREATE FILE FORMAT … CLONE` and `CREATE SEQUENCE … CLONE`
+
+`generic.rs` in `snowmock-sql` reads the statement, and `clone_object` in `clone_exec.rs` copies the source's catalog object. As recorded (2026-12-26):
+
+- A **file format** clone has the source's type, options and comment. Options and a comment written after the source win.
+- A **sequence** clone has the increment and comment, and goes on from the source's next value. The two then count apart. It takes no clause after the source (`001003`). Snowflake hands out values in blocks, so there the next value is further on.
+- `002002` for a name that is taken, `002003` for a missing source, also with `IF NOT EXISTS`. `OR REPLACE` can name the object itself.
+- A view, function or procedure can't be cloned (`001003`).
+- An internal or temporary stage is `000002` (`Unsupported feature 'Cloning internal and temporary stages'.`).
+
+`SNOWMOCK-0001`: an external stage, a changed `TYPE` of a file format, and every other type, also where Snowflake clones it (streams, tasks and so on). A `CLONE` behind other clauses is refused too. Versions up to v0.14.13 kept such a statement's `CLONE` as text and made an object without the source's content.
+
 ## `UNDROP TABLE`
 
 A table that is dropped, or replaced by any `CREATE OR REPLACE`, is kept by the store with its partitions, load history and grants. `UNDROP TABLE` puts back the one of the name that was dropped last (`undrop_table` in `catalog_exec.rs`). The partition files never left the store.
@@ -156,12 +168,15 @@ A list of changes of columns (`ALTER` or `MODIFY`, in brackets or not) is made a
 
 - A `ROLLBACK`, or a write that began before `SET NOT NULL` or a lower precision, is not kept apart from the `ALTER` ([transactions](transactions.md#differences)). A NULL that comes back is found by queries, though the column says `NOT NULL`; a number too wide for the new precision fails the queries that read it.
 - `ALTER COLUMN`: two changes of one column in a statement, another scale of a time or length of a binary, a lower precision of a column added with a default, and `SET DEFAULT` of a sequence over a default that reads one are `SNOWMOCK-0001`.
+- `DESCRIBE TABLE | VIEW … TYPE = COLUMNS` lists the columns, as without the clause, and another word is `001008`. `TYPE = STAGE`, which lists a table stage's properties on Snowflake, is `SNOWMOCK-0001`.
 - A statement with `database..name` is read with `PUBLIC` written into it. So the text of a view made that way has `PUBLIC`, an unaliased column that is computed from such a name shows it, and the position in an error on the same line is 6 further for each. A name in the argument of `IDENTIFIER(…)` is not read that way.
 - There is no RBAC yet. Owners are the current role, and `USE ROLE` and `USE WAREHOUSE` accept any name. Grants are stored and shown, and nothing checks them ([grants](grants.md)).
 - `CREATE TABLE ... AS SELECT` and `CREATE TABLE ... LIKE` work, with the differences listed in [views and CTAS](views-and-ctas.md#differences).
 - Temporary tables (`temporary/tables.rs` in `snowmock-service`): the data files of one that is gone stay in the data directory, as those of any dropped table. What another session renames or drops keeps its name in them: a role in the grants on them and as their owner, a sequence in a default (`002073` on the next `INSERT`), and a permanent table in a foreign key. A foreign key of a permanent table to a temporary one is removed when another session alters that table. A temporary table that a version before this one stored in the data directory stays there for all sessions until it is dropped.
+- `DESCRIBE DATABASE` lists the schemas of a database, `INFORMATION_SCHEMA` included, and `DESCRIBE SCHEMA` the tables and views of a schema, each with `created_on`, `name` and `kind` and ordered by name. Stages, file formats and sequences are not listed, and a transient table is a `TABLE` (recorded 2026-12-26).
+- A sequence clone goes on from the source's next value, which is the next number here. Snowflake hands out blocks, so there the clone starts further on, at the `next_value` that `SHOW SEQUENCES` lists. `SHOW SEQUENCES` here lists the end of the block for both, as for any sequence.
 - `AUTOINCREMENT` / `IDENTITY` columns are described in [sequences](sequences.md). `DESCRIBE TABLE` shows `IDENTITY START n INCREMENT n ORDER|NOORDER` as their default, as Snowflake does.
-- `SHOW ... HISTORY`, `CLONE` of anything but a [table](#create-table--clone), a [schema or a database](#create-schema--clone-and-create-database--clone), check constraints, and most `ALTER TABLE` actions other than add column, drop column, rename column, rename, set or unset a comment, and add, rename, drop and alter constraint are not supported (`SNOWMOCK-0001`). Some `CLONE`s of other objects are wrongly accepted and copy nothing (#867).
+- `SHOW ... HISTORY`, `CLONE` of anything but a [table](#create-table--clone), a [schema or a database](#create-schema--clone-and-create-database--clone), a [file format or a sequence](#create-file-format--clone-and-create-sequence--clone), check constraints, and most `ALTER TABLE` actions other than add column, drop column, rename column, rename, set or unset a comment, and add, rename, drop and alter constraint are not supported (`SNOWMOCK-0001`).
 - `COMMENT ON DATABASE | SCHEMA` replaces the comment and commits an open transaction. `IF EXISTS` is about the named object, so a schema in a database that doesn't exist is `002003` with it too; `INFORMATION_SCHEMA` is `003001`, and a name with too many parts `002043` (all recorded 2026-12-26). A comment on a database that exists wasn't recorded.
 - `ALTER VIEW … ALTER | MODIFY … COMMENT` changes the comments that `DESCRIBE`, `SHOW COLUMNS` and `INFORMATION_SCHEMA.COLUMNS` show, on a view or a table, with `000904` for an unknown column, and `ALTER TABLE <view> RENAME TO` renames the view, both as recorded 2026-12-26 (#565). The view's definition keeps the comments it was written with. For a view whose query snowmock can't plan the statement is `SNOWMOCK-0001`.
 - **Syntax errors of a list in `ALTER TABLE`.** Snowflake can report two places; snowmock reports the first. For a second `ADD`, `ADD (…)` behind `COLUMN` and `DROP (…)` the code is `001003`, but the message is the parser's and has no place.
@@ -206,6 +221,7 @@ Recorded 2026-12-26; the statements are in `scripts/record/cases/round2/53_tempo
 - **Transactions.** `CREATE` and `DROP` of a temporary table commit an open transaction like any DDL; what is written to one is rolled back like anywhere else.
 - **Files.** The table has its own stage (`@%t`) and its own load history: a file that was loaded into the hidden table is loaded again.
 - **Keys.** A foreign key of a permanent table can refer to a temporary one.
+- **`SCOPED`.** Snowpark writes `CREATE SCOPED TEMPORARY TABLE | STAGE | FILE FORMAT` for its own temporary objects, and each is the temporary object. Snowflake takes `SCOPED TEMPORARY VIEW` too, which is refused here, since a temporary view is not the session's own ([views and CTAS](views-and-ctas.md)). Snowflake also takes `LOCAL SCOPED TEMPORARY` and `SCOPED VOLATILE`, which are refused here; `SCOPED TRANSIENT`, `SCOPED` alone and `TEMPORARY SCOPED` are syntax errors there.
 - **`CREATE TEMPORARY TABLE … AS SELECT`, `LIKE` and `CLONE`** work with a temporary table as the source and as the target. Only a permanent clone of a temporary table is refused: `002119` (`0A000`), `SQL compilation error: Temp table cannot be cloned to a permanent table; clone to a transient table instead.` A clone has the rows. `CREATE OR REPLACE TABLE tt AS SELECT` beside a temporary `tt` replaces the permanent one. `UNDROP TABLE` restores a temporary table with its rows. When a permanent table of the name was dropped after it, that one comes back.
 
 ## Try it

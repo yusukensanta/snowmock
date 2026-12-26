@@ -372,7 +372,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`DESCRIBE CORTEX SEARCH SERVICE`](https://docs.snowflake.com/en/sql-reference/sql/desc-cortex-search) | Stored only |
 | [`DESCRIBE DATA MOVEMENT POLICY`](https://docs.snowflake.com/en/sql-reference/sql/desc-data-movement-policy) | Stored only |
 | [`DESCRIBE DATA MOVEMENT RULE`](https://docs.snowflake.com/en/sql-reference/sql/desc-data-movement-rule) | Stored only |
-| [`DESCRIBE DATABASE`](https://docs.snowflake.com/en/sql-reference/sql/desc-database) | Not supported |
+| [`DESCRIBE DATABASE`](https://docs.snowflake.com/en/sql-reference/sql/desc-database) | Emulated |
 | [`DESCRIBE DBT PROJECT`](https://docs.snowflake.com/en/sql-reference/sql/desc-dbt-project) | Stored only |
 | [`DESCRIBE DCM PROJECT`](https://docs.snowflake.com/en/sql-reference/sql/desc-dcm-project) | Stored only |
 | [`DESCRIBE DYNAMIC TABLE`](https://docs.snowflake.com/en/sql-reference/sql/desc-dynamic-table) | Stored only |
@@ -420,7 +420,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`DESCRIBE RESTRICTED SESSION SCOPE`](https://docs.snowflake.com/en/sql-reference/sql/desc-restricted-session-scope) | Stored only |
 | [`DESCRIBE RESULT`](https://docs.snowflake.com/en/sql-reference/sql/desc-result) | Not supported |
 | [`DESCRIBE ROW ACCESS POLICY`](https://docs.snowflake.com/en/sql-reference/sql/desc-row-access-policy) | Stored only |
-| [`DESCRIBE SCHEMA`](https://docs.snowflake.com/en/sql-reference/sql/desc-schema) | Not supported |
+| [`DESCRIBE SCHEMA`](https://docs.snowflake.com/en/sql-reference/sql/desc-schema) | Emulated |
 | [`DESCRIBE SEARCH OPTIMIZATION`](https://docs.snowflake.com/en/sql-reference/sql/desc-search-optimization) | Not supported |
 | [`DESCRIBE SECRET`](https://docs.snowflake.com/en/sql-reference/sql/desc-secret) | Stored only |
 | [`DESCRIBE SEMANTIC VIEW`](https://docs.snowflake.com/en/sql-reference/sql/desc-semantic-view) | Stored only |
@@ -1550,7 +1550,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`OUTLIER_ZSCORE_PERCENT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_outlier_zscore_percent) | Not supported |
 | [`Optimize an AI function (AI_FUNCTION_OPTIMIZATION)`](https://docs.snowflake.com/en/sql-reference/functions/ai_function_optimization) | Not supported |
 | [`PARSE_DOCUMENT (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/parse_document-snowflake-cortex) | Not supported |
-| [`PARSE_IP`](https://docs.snowflake.com/en/sql-reference/functions/parse_ip) | Not supported |
+| [`PARSE_IP`](https://docs.snowflake.com/en/sql-reference/functions/parse_ip) | Emulated |
 | [`PARSE_JSON`](https://docs.snowflake.com/en/sql-reference/functions/parse_json) | Emulated |
 | [`PARSE_URL`](https://docs.snowflake.com/en/sql-reference/functions/parse_url) | Emulated |
 | [`PARSE_XML`](https://docs.snowflake.com/en/sql-reference/functions/parse_xml) | Not supported |
@@ -1808,7 +1808,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SYSTEM$BLOCK_INTERNAL_STAGES_PUBLIC_ACCESS_WITH_EXCEPTION`](https://docs.snowflake.com/en/sql-reference/functions/system_block_internal_stages_public_access_with_exception) | Not supported |
 | [`SYSTEM$BLOCK_SNOWFLAKE_MANAGED_STORAGE_VOLUME_PUBLIC_ACCESS`](https://docs.snowflake.com/en/sql-reference/functions/system_block_snowflake_managed_storage_volume_public_access) | Not supported |
 | [`SYSTEM$BLOCK_SNOWFLAKE_MANAGED_STORAGE_VOLUME_PUBLIC_ACCESS_WITH_EXCEPTION`](https://docs.snowflake.com/en/sql-reference/functions/system_block_snowflake_managed_storage_volume_public_access_with_exception) | Not supported |
-| [`SYSTEM$CANCEL_ALL_QUERIES`](https://docs.snowflake.com/en/sql-reference/functions/system_cancel_all_queries) | Not supported |
+| [`SYSTEM$CANCEL_ALL_QUERIES`](https://docs.snowflake.com/en/sql-reference/functions/system_cancel_all_queries) | Stored only |
 | [`SYSTEM$CANCEL_QUERY`](https://docs.snowflake.com/en/sql-reference/functions/system_cancel_query) | Not supported |
 | [`SYSTEM$CANCEL_TASK_GRAPH`](https://docs.snowflake.com/en/sql-reference/functions/system_cancel_task_graph) | Not supported |
 | [`SYSTEM$CAST_MULTI_PARTY_APPROVAL_VOTE`](https://docs.snowflake.com/en/sql-reference/functions/system_cast_multi_party_approval_vote) | Not supported |

@@ -1026,7 +1026,7 @@
 - { id: 'fn.octet_length', kind: function, name: 'OCTET_LENGTH', docs: 'https://docs.snowflake.com/en/sql-reference/functions/octet_length', level: L0, measured: same, crate: null }
 - { id: 'fn.online_feature_table_refresh_history', kind: function, name: 'ONLINE_FEATURE_TABLE_REFRESH_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/online-feature-table-refresh-history', level: L0, crate: null }
 - { id: 'fn.parse_document_snowflake_cortex', kind: function, name: 'PARSE_DOCUMENT (SNOWFLAKE.CORTEX)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/parse_document-snowflake-cortex', level: L0, crate: null }
-- { id: 'fn.parse_ip', kind: function, name: 'PARSE_IP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/parse_ip', level: L0, crate: null }
+- { id: 'fn.parse_ip', kind: function, name: 'PARSE_IP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/parse_ip', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.parse_json', kind: function, name: 'PARSE_JSON', docs: 'https://docs.snowflake.com/en/sql-reference/functions/parse_json', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.parse_url', kind: function, name: 'PARSE_URL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/parse_url', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.parse_xml', kind: function, name: 'PARSE_XML', docs: 'https://docs.snowflake.com/en/sql-reference/functions/parse_xml', level: L0, crate: null }
@@ -1242,7 +1242,7 @@
 - { id: 'fn.system_block_internal_stages_public_access_with_exception', kind: function, name: 'SYSTEM$BLOCK_INTERNAL_STAGES_PUBLIC_ACCESS_WITH_EXCEPTION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_block_internal_stages_public_access_with_exception', level: L0, crate: null }
 - { id: 'fn.system_block_snowflake_managed_storage_volume_public_access', kind: function, name: 'SYSTEM$BLOCK_SNOWFLAKE_MANAGED_STORAGE_VOLUME_PUBLIC_ACCESS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_block_snowflake_managed_storage_volume_public_access', level: L0, crate: null }
 - { id: 'fn.system_block_snowflake_managed_storage_volume_public_access_with_exception', kind: function, name: 'SYSTEM$BLOCK_SNOWFLAKE_MANAGED_STORAGE_VOLUME_PUBLIC_ACCESS_WITH_EXCEPTION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_block_snowflake_managed_storage_volume_public_access_with_exception', level: L0, crate: null }
-- { id: 'fn.system_cancel_all_queries', kind: function, name: 'SYSTEM$CANCEL_ALL_QUERIES', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_cancel_all_queries', level: L0, crate: null }
+- { id: 'fn.system_cancel_all_queries', kind: function, name: 'SYSTEM$CANCEL_ALL_QUERIES', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_cancel_all_queries', level: L1, crate: snowmock-service, internals_note: docs/internals/sessions.md }
 - { id: 'fn.system_cancel_query', kind: function, name: 'SYSTEM$CANCEL_QUERY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_cancel_query', level: L0, crate: null }
 - { id: 'fn.system_cancel_task_graph', kind: function, name: 'SYSTEM$CANCEL_TASK_GRAPH', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_cancel_task_graph', level: L0, crate: null }
 - { id: 'fn.system_cast_multi_party_approval_vote', kind: function, name: 'SYSTEM$CAST_MULTI_PARTY_APPROVAL_VOTE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_cast_multi_party_approval_vote', level: L0, crate: null }
@@ -1951,7 +1951,7 @@
 - { id: 'sql.desc_cortex_search', kind: command, name: 'DESCRIBE CORTEX SEARCH SERVICE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-cortex-search', level: L1, crate: snowmock-catalog }
 - { id: 'sql.desc_data_movement_policy', kind: command, name: 'DESCRIBE DATA MOVEMENT POLICY', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-data-movement-policy', level: L1, crate: snowmock-catalog }
 - { id: 'sql.desc_data_movement_rule', kind: command, name: 'DESCRIBE DATA MOVEMENT RULE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-data-movement-rule', level: L1, crate: snowmock-catalog }
-- { id: 'sql.desc_database', kind: command, name: 'DESCRIBE DATABASE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-database', level: L0, crate: null }
+- { id: 'sql.desc_database', kind: command, name: 'DESCRIBE DATABASE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-database', level: L2, crate: snowmock-service, internals_note: docs/internals/catalog.md }
 - { id: 'sql.desc_dbt_project', kind: command, name: 'DESCRIBE DBT PROJECT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-dbt-project', level: L1, crate: snowmock-catalog }
 - { id: 'sql.desc_dcm_project', kind: command, name: 'DESCRIBE DCM PROJECT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-dcm-project', level: L1, crate: snowmock-catalog }
 - { id: 'sql.desc_dynamic_table', kind: command, name: 'DESCRIBE DYNAMIC TABLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-dynamic-table', level: L1, crate: snowmock-catalog }
@@ -1999,7 +1999,7 @@
 - { id: 'sql.desc_restricted_session_scope', kind: command, name: 'DESCRIBE RESTRICTED SESSION SCOPE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-restricted-session-scope', level: L1, crate: snowmock-catalog }
 - { id: 'sql.desc_result', kind: command, name: 'DESCRIBE RESULT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-result', level: L0, crate: null }
 - { id: 'sql.desc_row_access_policy', kind: command, name: 'DESCRIBE ROW ACCESS POLICY', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-row-access-policy', level: L1, crate: snowmock-catalog }
-- { id: 'sql.desc_schema', kind: command, name: 'DESCRIBE SCHEMA', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-schema', level: L0, crate: null }
+- { id: 'sql.desc_schema', kind: command, name: 'DESCRIBE SCHEMA', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-schema', level: L2, crate: snowmock-service, internals_note: docs/internals/catalog.md }
 - { id: 'sql.desc_search_optimization', kind: command, name: 'DESCRIBE SEARCH OPTIMIZATION', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-search-optimization', level: L0, crate: null }
 - { id: 'sql.desc_secret', kind: command, name: 'DESCRIBE SECRET', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-secret', level: L1, crate: snowmock-catalog }
 - { id: 'sql.desc_semantic_view', kind: command, name: 'DESCRIBE SEMANTIC VIEW', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-semantic-view', level: L1, crate: snowmock-catalog }

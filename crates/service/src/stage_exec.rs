@@ -851,7 +851,22 @@ fn json_rows(
     into: &mut Loading<'_>,
 ) -> SfResult<FileLoad> {
     let content = load::text(file, bytes, format.compression)?;
-    let records = load::json(&content, format).map_err(|e| {
+    let records = load::json(&content, format);
+    // The first record that is wrong, whichever way, as the file has them. The
+    // records before a broken one are those that its number counts.
+    let unread = records.as_ref().err().map_or(u64::MAX, |e| e.row);
+    if let Some(first) = misfits(&content, format, plan, (into.table, into.columns)).first()
+        && first.row <= unread
+    {
+        return Err(load_error(
+            ("100069", "22P02", first.message),
+            (in_errors, 0, 0),
+            // The records before it.
+            (first.row - 1, first.row_line),
+            broken_column(plan, into.columns),
+        ));
+    }
+    let records = records.map_err(|e| {
         let broken = &e.broken;
         load_error(
             (
@@ -871,6 +886,65 @@ fn json_rows(
         parsed: count,
         loaded: count,
     })
+}
+
+/// A JSON value that the one `OBJECT` or `ARRAY` column of a `COPY` refuses.
+#[derive(Debug)]
+struct Misfit {
+    /// The record's number in the file, from 1.
+    row: u64,
+    /// The line on which the value before it ends, or 1.
+    row_line: u64,
+    /// [`load::json_shapes`]'s end of it.
+    end: usize,
+    message: &'static str,
+}
+
+/// The values of a file that have no place in the column that gets them whole:
+/// an `OBJECT` column takes objects and an `ARRAY` column arrays, and either
+/// takes JSON `null` as SQL NULL, if it may be NULL (recorded 2026-12-26).
+/// None for any other load.
+fn misfits(
+    content: &str,
+    format: JsonFormat,
+    plan: &Plan,
+    (table, columns): (&Table, &[&str]),
+) -> Vec<Misfit> {
+    let (Plan::Positional, [name]) = (plan, columns) else {
+        return Vec::new();
+    };
+    let Some(column) = table.columns.iter().find(|c| c.name == *name) else {
+        return Vec::new();
+    };
+    let (wanted, message) = match column.ty {
+        SfType::Object => (load::Shape::Object, "Error parsing JSON: not an object"),
+        SfType::Array => (load::Shape::Array, "Error parsing JSON: not an array"),
+        _ => return Vec::new(),
+    };
+    let mut found = Vec::new();
+    let (mut line, mut counted) = (1, 0);
+    for (row, (shape, end)) in (1..).zip(load::json_shapes(content, format)) {
+        let message = match shape {
+            load::Shape::Null if !column.nullable => "Error parsing JSON: ''",
+            load::Shape::Null | load::Shape::Broken => "",
+            shape if shape == wanted => "",
+            _ => message,
+        };
+        if !message.is_empty() {
+            found.push(Misfit {
+                row,
+                row_line: line,
+                end,
+                message,
+            });
+        }
+        // Each byte is looked at once.
+        let to = end.min(content.len()).max(counted);
+        let read = &content.as_bytes()[counted..to];
+        line += read.iter().map(|b| u64::from(*b == b'\n')).sum::<u64>();
+        counted = to;
+    }
+    found
 }
 
 /// What an error calls the place of a JSON value that can't be read: the
@@ -916,7 +990,7 @@ fn parquet_rows(
     texts: &dyn Fn(usize) -> bool,
 ) -> SfResult<u64> {
     let names = into.columns;
-    let batches = read_parquet(bytes).ok_or_else(not_parquet)?;
+    let batches = read_parquet(bytes, logical_types).ok_or_else(not_parquet)?;
     // Whether the target column at `index` takes the file's column `n`.
     let takes = |index: usize, n: &str| match plan {
         Plan::Items(sources) => matches!(&sources[index], Source::Element(e) if e == n),
@@ -2107,7 +2181,11 @@ impl CatalogExec<'_> {
         )];
         let stage = self.stage(&location, user, "INFER_SCHEMA")?;
         let format = self.format_of(Some(&OptionValue::Options(format)), &stage)?;
-        let FileFormat::Parquet(ParquetOptions { binary_as_text, .. }) = file_format(&format)?
+        let FileFormat::Parquet(ParquetOptions {
+            binary_as_text,
+            logical_types,
+            ..
+        }) = file_format(&format)?
         else {
             return Err(SfError::not_supported(
                 "INFER_SCHEMA for files that are not Parquet",
@@ -2119,7 +2197,8 @@ impl CatalogExec<'_> {
         let count = files.len();
         for (file, bytes) in &mut files {
             let name = stage.path(&file.file);
-            let schema = parquet_schema(std::mem::take(bytes)).ok_or_else(|| {
+            let logical = logical_types == Some(true);
+            let schema = parquet_schema(std::mem::take(bytes), logical).ok_or_else(|| {
                 SfError::not_supported(format!(
                     "INFER_SCHEMA from a file that can't be read as Parquet ('{name}')"
                 ))
@@ -2922,6 +3001,9 @@ pub(crate) fn transaction(
         // 2026-12-26). Drivers create a stage for large array binds, which may
         // be in the middle of one.
         Compiled::CreateObject { ty, .. } if matches!(ty.name, "STAGE" | "FILE FORMAT") => Ok(None),
+        Compiled::CloneObject(clone) if matches!(clone.ty.name, "STAGE" | "FILE FORMAT") => {
+            Ok(None)
+        }
         // Nor does a column's new name, also when the statement fails.
         Compiled::AlterTable { changes, .. }
             if matches!(changes.as_slice(), [TableChange::RenameColumn { .. }]) =>
@@ -2936,6 +3018,7 @@ pub(crate) fn transaction(
         | Compiled::CreateTableClone { .. }
         | Compiled::CloneSchema(_)
         | Compiled::CloneDatabase(_)
+        | Compiled::CloneObject(_)
         | Compiled::CreateObject { .. }
         | Compiled::AlterTable { .. }
         | Compiled::AlterObject { .. }
