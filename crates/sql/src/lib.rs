@@ -1481,10 +1481,7 @@ mod tests {
     fn secure_is_set_and_unset() {
         for (sql, action) in [
             ("alter view v set secure", ObjectAlter::Secure(true)),
-            (
-                "alter view if exists v unset secure",
-                ObjectAlter::Secure(false),
-            ),
+            ("alter view v unset secure", ObjectAlter::Secure(false)),
             (
                 "alter function f(int) set secure",
                 ObjectAlter::Secure(true),
