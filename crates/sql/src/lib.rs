@@ -32,6 +32,7 @@ mod generic;
 pub mod grant;
 mod identifier_fn;
 mod ignored;
+mod lexical;
 mod limits;
 mod marked;
 mod merge;
@@ -659,8 +660,11 @@ impl Compiled {
 /// - `001003` / `42000` when the text does not parse.
 /// - `001796` / `42601` for too many conditions in `AND`s and `OR`s.
 /// - `000002` / `0A000` for `FOR UPDATE`.
+/// - `001003` / `42000` for an unclosed `/*`, or `#`.
 /// - `SNOWMOCK-0001` / `0A000` for valid SQL that snowmock cannot run yet.
 pub fn compile(sql: &str) -> SfResult<Compiled> {
+    // Before anything reads the text: none of it runs when this refuses it.
+    lexical::check(sql)?;
     if let Some(begin) = transaction::compile(sql) {
         return Ok(begin);
     }
