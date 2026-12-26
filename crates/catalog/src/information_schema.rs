@@ -216,9 +216,9 @@ impl Row {
         self.set(name, value.map_or(Value::Null, Value::text))
     }
 
-    /// A comment: NULL when there is none, or an empty one.
+    /// A comment: NULL when there is none. An empty one stays (recorded 2026-12-26).
     fn comment(self, comment: Option<&str>) -> Self {
-        self.optional("COMMENT", comment.filter(|c| !c.is_empty()))
+        self.optional("COMMENT", comment)
     }
 
     fn at(self, name: &str, at: Timestamp) -> Self {

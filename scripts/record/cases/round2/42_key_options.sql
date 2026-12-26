@@ -46,3 +46,6 @@ SELECT table_name, constraint_type, rely FROM information_schema.table_constrain
 CREATE TABLE s (a INT, b INT, CONSTRAINT su UNIQUE (a) RELY COMMENT 'of the key', PRIMARY KEY (b) RELY);
 CREATE TABLE l LIKE s;
 SELECT table_name, constraint_type, rely, comment FROM information_schema.table_constraints WHERE table_schema = CURRENT_SCHEMA() ORDER BY table_name, constraint_type;
+CREATE VIEW v AS SELECT a FROM s;
+ALTER TABLE v ALTER CONSTRAINT su RELY;
+ALTER TABLE v ALTER PRIMARY KEY RELY;

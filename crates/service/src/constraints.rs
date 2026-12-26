@@ -393,6 +393,22 @@ mod tests {
 
     /// Recorded 2026-12-26.
     #[test]
+    fn a_view_has_no_keys_to_alter() {
+        let s = Session::new();
+        s.run("create table p (a int, constraint k unique (a))");
+        s.run("create view v as select a from p");
+        for key in [
+            "constraint k",
+            "primary key",
+            "unique (a)",
+            "foreign key (a)",
+        ] {
+            assert_eq!(s.code(&format!("alter table v alter {key} rely")), "001434");
+        }
+    }
+
+    /// Recorded 2026-12-26.
+    #[test]
     fn a_table_like_another_has_its_keys_with_rely_but_no_comment() {
         let s = Session::new();
         s.run("create table p (a int, constraint pa unique (a) rely comment 'of pa')");

@@ -71,9 +71,9 @@ References: [Parameters](https://docs.snowflake.com/en/sql-reference/parameters)
 - **`AUTOCOMMIT` in answers** goes only to the JDBC driver. Snowflake sends it (noted with #255, without the raw answer or the client it was seen with). The Python connector commits at the end of a `with` block unless the server reported `AUTOCOMMIT` as on, so here `with connect(...)` commits what an explicit `BEGIN` opened. On Snowflake it may be rolled back.
   - [ ] To record: the `parameters` of a login answer, and the rows left after `BEGIN; INSERT` in a `with` block.
 - `ALTER ACCOUNT SET …` is not supported yet, so the account level always shows defaults.
-- Of the session's parameters, only the `*_INPUT_FORMAT` and `*_OUTPUT_FORMAT` ones for dates, times and timestamps ([casts](casts.md)), `TIMEZONE`, `WEEK_START` and `WEEK_OF_YEAR_POLICY` ([weeks](weeks.md)) and `ERROR_ON_NONDETERMINISTIC_MERGE` and `ERROR_ON_NONDETERMINISTIC_UPDATE` ([merge](merge.md)) change behaviour. The others (`AUTOCOMMIT` and `QUERY_TAG` included) only change what `SHOW PARAMETERS` reports.
+- Of the session's parameters, only the `*_INPUT_FORMAT` and `*_OUTPUT_FORMAT` ones ([casts](casts.md)), `TIMEZONE`, `WEEK_START` and `WEEK_OF_YEAR_POLICY` ([weeks](weeks.md)) and `ERROR_ON_NONDETERMINISTIC_MERGE` and `ERROR_ON_NONDETERMINISTIC_UPDATE` ([merge](merge.md)) change behaviour. The others (`AUTOCOMMIT` and `QUERY_TAG` included) only change what `SHOW PARAMETERS` reports.
 - `ALTER SESSION` (#255):
-  - Some parameters have rules on Snowflake that snowmock does not check, so it accepts any string: `BINARY_OUTPUT_FORMAT` (`002104`), `LOG_LEVEL` (`394007`), `TIMESTAMP_TYPE_MAPPING` and `S3_STAGE_VPCE_DNS_NAME` (`001008`). Login and DDL don't check them either.
+  - Some parameters have rules on Snowflake that snowmock does not check, so it accepts any string: `LOG_LEVEL` (`394007`), `TIMESTAMP_TYPE_MAPPING` and `S3_STAGE_VPCE_DNS_NAME` (`001008`). Login and DDL don't check them either.
   - Snowflake stores some odd values that snowmock rejects as syntax errors: `('x')` is stored as `TOK_CONSTANT_LIST`, `:1` as `:` and `x'41'` as written.
   - A variable of another type than text, number or boolean fails with `SNOWMOCK-0001`; Snowflake's behaviour is not recorded.
   - With two wrong types in one statement, which one Snowflake names follows no order we could tell; snowmock names the first by parameter name.
@@ -81,7 +81,6 @@ References: [Parameters](https://docs.snowflake.com/en/sql-reference/parameters)
   - Words other than `ON` and `SELECT` that Snowflake reserves are read as strings. A path written without quotes (`America/New_York`) is a syntax error on both, with fewer lines in snowmock's message.
   - `SHOW PARAMETERS IN SESSION` lists `MAX_CONCURRENCY_LEVEL`, which Snowflake doesn't list there (not new).
 - The `TIMEZONE` part is described under **Time zone** above. Recorded on Snowflake but not yet in snowmock:
-  - `NOW()` is accepted as `CURRENT_TIMESTAMP`; Snowflake has no `NOW` (`002139`).
   - A precision too large for 32 bits wraps around on Snowflake: `current_timestamp(4294967296)` is `TIMESTAMP_LTZ(0)`, and `99999999999999999999` is reported as `1,661,992,959`; `CURRENT_TIME` does the same (#147). snowmock rejects any whole number outside 0–9 with `001813` (`001815` for `CURRENT_TIME`) and shows its integer value (`10.0` shows as `10`); one beyond 38 digits fails with `001046`.
   - Error messages show the function name where Snowflake shows the call as written (`[GETDATE(3)]`, `[1 + 2]`), and line and position are 0.
   - A user's own `TIMEZONE` applies to their sessions. In snowmock the logged-in user is not a catalog object, so only the session's value and the default count.

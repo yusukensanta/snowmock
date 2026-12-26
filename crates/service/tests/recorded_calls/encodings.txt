@@ -295,7 +295,6 @@ MD5(ARRAY_CONSTRUCT(1, 'a')) => ERR 1044 42P13 SQL compilation error: error line
 LENGTH(MD5(u)) => ["32","-","32"] NUMBER(18,0)[SB8]
 snowmock: ["32","-","32"] NUMBER(38,0)
 MD5_NUMBER(u) => ERR 2139 02000 SQL compilation error:\nUnknown function MD5_NUMBER.
-snowmock: ERR 2140 42601 SQL compilation error:\nUnknown function MD5_NUMBER
 SHA1(v:a) => ["356a192b7913b04c54574d18c28d46e6395428ab","-","-"] VARCHAR(40)[LOB]
 MD5(CONCAT_WS('|', u, n)) => ["5f9d422d2803e47ee69048669d4eaeaa","-","176fc093ac4dda788afa01b67206ce24"] VARCHAR(32)[LOB]
 LENGTH(HEX_ENCODE(SPACE(67108865))) => ERR 100078 22000 String '                                                                                                                                                                                                        ...' is too long and would be truncated in 'HEX_ENCODE'

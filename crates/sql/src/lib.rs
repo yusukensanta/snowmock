@@ -20,12 +20,14 @@
 //! Anything else is reported as not supported, with a Snowflake-style error.
 
 mod ambiguous;
+mod comment;
 mod ctes;
 mod ddl;
 mod default_value;
 mod dml;
 mod dml_errors;
 mod flatten;
+mod functions;
 mod generic;
 pub mod grant;
 mod identifier_fn;
@@ -64,6 +66,10 @@ use sqlparser::ast::Statement;
 
 pub use ddl::duplicate_column;
 pub use default_value::EngineExpr;
+pub use functions::{
+    CALL, ITEM, LIKE_PATTERN, NO_WINDOW, UNKNOWN, WINDOW, WINDOW_ONLY, is_function,
+    unknown_function,
+};
 pub use generic::ObjectAlter;
 pub use identifier_fn::{Given, Named, resolve_identifiers};
 pub use key_options::KeyOptions;
@@ -221,6 +227,22 @@ pub enum TableChange {
     },
     /// `DROP CONSTRAINT <name>`, or `DROP PRIMARY KEY` for `None`.
     DropConstraint(Option<String>),
+    /// `SET COMMENT = '…'`, `UNSET COMMENT`, or `COMMENT ON TABLE`.
+    SetComment(Option<String>),
+    /// `ALTER [COLUMN] <c> COMMENT '…' [, …]`, or `COMMENT ON COLUMN`.
+    CommentColumns(Vec<ColumnComment>),
+}
+
+/// A new comment of a table's column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnComment {
+    /// The column.
+    pub column: String,
+    /// The comment; `None` removes it.
+    pub comment: Option<String>,
+    /// Line and position of the column's name in an `ALTER TABLE`; `None` for
+    /// `COMMENT ON COLUMN`, which has other errors.
+    pub at: Option<(u64, u64)>,
 }
 
 /// A key that a statement gives a table.

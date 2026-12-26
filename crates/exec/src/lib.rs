@@ -17,6 +17,7 @@
 //! runtimes. Callers in async code should call it from a blocking task.
 
 mod aggregates;
+mod args;
 mod arith;
 mod as_text;
 mod assign;
@@ -25,6 +26,7 @@ mod branches;
 mod by_row;
 mod byte_funcs;
 mod cast;
+mod chains;
 mod coerce;
 mod concat;
 mod correlated;
@@ -33,6 +35,7 @@ mod date_trunc;
 mod decimal_step;
 mod decode;
 mod detect;
+mod domains;
 mod encodings;
 mod exact_statistics;
 mod format_funcs;
@@ -45,6 +48,7 @@ mod hidden_aliases;
 mod iff;
 mod in_names;
 mod in_order;
+mod inside;
 mod int_args;
 mod join_order;
 mod lateral_having;
@@ -59,12 +63,16 @@ mod median;
 mod merge;
 mod missing_sorts;
 mod mixed_bytes;
+mod names;
 mod now;
 mod null_args;
 mod number_funcs;
 mod outer_refs;
 mod plan_widths;
+mod random;
 mod recursive_types;
+mod regexp;
+mod regexp_syntax;
 mod round_types;
 mod scalar_subqueries;
 mod sequence;
@@ -77,6 +85,7 @@ mod sum;
 mod table;
 mod text_funcs;
 mod text_lengths;
+mod text_search;
 mod time_scale;
 mod timestamp_scale;
 mod timestamp_tz;
@@ -84,6 +93,7 @@ mod ungrouped;
 mod unions;
 mod unique_keys;
 pub mod unload;
+mod value_windows;
 pub mod variant;
 mod week;
 mod widen;
@@ -126,7 +136,7 @@ pub use assign::{Refused, Target, refused};
 pub use held::{HeldColumn, HeldTable};
 pub use merge::{Merge, MergeAction, Merged};
 pub use sequence::Sequences;
-pub use session_formats::{OWN_TEXT, SessionFormats};
+pub use session_formats::{OWN_TEXT, SessionFormats, Texts};
 pub use table::ScanStats;
 use table::{ScanCounter, SnowTable};
 
@@ -744,8 +754,9 @@ fn optimizer_rules(time_zone: &str) -> Vec<Arc<dyn OptimizerRule + Send + Sync>>
     )));
     // Last, since `guard` replaces `push_down_filter` and would drop this one's wrapper.
     let mut rules = unique_keys::optimizer_rules(grand_totals::optimizer_rules(rules));
-    // Before the engine takes a `BETWEEN` apart.
+    // Before the engine takes a `BETWEEN` apart, or moves a condition before its guard.
     rules.insert(0, Arc::new(lazy::KeepBetween));
+    rules.insert(1, Arc::new(chains::KeepChains));
     // Each time before the engine computes constants, or `long` does.
     let read = Arc::new(ltz::ReadConstants::new(time_zone));
     let mut all: Vec<Arc<dyn OptimizerRule + Send + Sync>> = Vec::with_capacity(rules.len() + 1);
@@ -830,6 +841,7 @@ fn context(
     ctx.register_relation_planner(Arc::new(unique_keys::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     register_aggregates(&mut ctx)?;
+    register_checked(&mut ctx)?;
     for f in now::functions(&time.time_zone)
         .into_iter()
         .chain(iff::functions())
@@ -874,6 +886,8 @@ fn context(
     strict_nulls::wrap_all(&ctx);
     byte_funcs::register(&ctx);
     null_args::wrap_all(&ctx);
+    // Last, as `position` is also an alias of the engine's `strpos`.
+    ctx.register_udf(null_args::wrap(Arc::new(text_search::position())));
     variant::register(&ctx);
     for table in tables {
         register(&ctx, table, storage, counter)?;
@@ -926,6 +940,29 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     SessionContext::register_udaf(ctx, average::function());
     SessionContext::register_udaf(ctx, sum::function(sum::Use::Total));
     SessionContext::register_udaf(ctx, median::function());
+    Ok(())
+}
+
+/// Functions in place of the engine's that share their names and not their rules.
+fn register_checked(ctx: &mut SessionContext) -> SfResult<()> {
+    let planners: [Arc<dyn ExprPlanner>; 4] = [
+        Arc::new(names::Planner),
+        Arc::new(domains::Planner),
+        Arc::new(random::Planner),
+        Arc::new(value_windows::Planner),
+    ];
+    for planner in planners {
+        ctx.register_expr_planner(planner)
+            .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    }
+    for f in domains::functions().chain(regexp::functions()).chain([
+        text_search::ascii(),
+        random::function(),
+        names::function(),
+        concat::like_pattern_function(),
+    ]) {
+        SessionContext::register_udf(ctx, f);
+    }
     Ok(())
 }
 
@@ -1054,9 +1091,13 @@ async fn plan(
         })
         .and_then(|p| ltz::rewrite(p, &as_text::Rule::new(time), &types))
         .and_then(format_funcs::with_fractions)
-        .and_then(|p| as_text::exact_cells(p, columns, &types))
+        .and_then(|p| as_text::exact_cells(p, columns, &types, &time.formats))
         .and_then(|p| as_text::Rule::new(time).write_texts(p))
         .map_err(|e| engine_error(&e))?;
+    if sql.contains("random(") && random::is_seeded(&plan).map_err(|e| engine_error(&e))? {
+        let options = state.config_mut().options_mut();
+        options.execution.target_partitions = 1;
+    }
     Ok(DataFrame::new(state, plan))
 }
 
@@ -1173,14 +1214,7 @@ fn engine_error(e: &DataFusionError) -> SfError {
         return sf;
     }
     if let Some(rest) = text.split("No field named ").nth(1) {
-        let name = written_name(rest);
-        return SfError::new(
-            "000904",
-            "42000",
-            format!(
-                "SQL compilation error: error line 0 at position 0\ninvalid identifier '{name}'"
-            ),
-        );
+        return names::invalid_identifier(&written_name(rest));
     }
     if text.contains("Scalar subquery returned more than one row") {
         return SfError::new(
@@ -1203,12 +1237,12 @@ fn engine_error(e: &DataFusionError) -> SfError {
         return error;
     }
     if text.contains("Invalid function") {
-        let name = text.split('\'').nth(1).unwrap_or("?").to_ascii_uppercase();
-        return SfError::new(
-            "002140",
-            "42601",
-            format!("SQL compilation error:\nUnknown function {name}"),
-        );
+        let name = text.split('\'').nth(1).unwrap_or("?");
+        return if name.contains('.') {
+            names::unknown_in_schema(name)
+        } else {
+            snowmock_sql::unknown_function(name)
+        };
     }
     SfError::not_supported(format!("this query in the engine ({text})"))
 }
@@ -2579,7 +2613,7 @@ mod tests {
         assert!(engine.query(sql, vec![t.clone()], T0).is_ok());
         t.partitions = table(&old).partitions;
         let code = |sql: &str| engine.query(sql, vec![t.clone()], T0).unwrap_err().code;
-        assert_eq!(code(r#"SELECT "B" AS "B" FROM "DB"."S"."T""#), "002140");
+        assert_eq!(code(r#"SELECT "B" AS "B" FROM "DB"."S"."T""#), "002139");
         assert_eq!(code(r#"SELECT "C" AS "C" FROM "DB"."S"."T""#), "001003");
         // Columns the partition has don't need a fill.
         assert!(
@@ -2745,7 +2779,7 @@ mod tests {
         let err = engine
             .query(r#"SELECT no_such_fn(1) AS "X""#, vec![], T0)
             .unwrap_err();
-        assert_eq!(err.code, "002140");
+        assert_eq!(err.code, "002139");
     }
 
     /// Six rows in id order, two per partition: ids 1-2, 3-4 and 5-6.
