@@ -1,0 +1,221 @@
+//! `ALTER TABLE … ALTER | MODIFY` of columns: what Snowflake lets change, with
+//! its errors and messages (recorded 2026-12-26).
+
+use std::collections::BTreeSet;
+
+use snowmock_catalog::{ColumnDef, PartitionMeta, Table};
+use snowmock_core::{SfError, SfResult, SfType};
+use snowmock_sql::{ColumnAction, ColumnAlter};
+
+/// Makes the changes, and returns the status for a statement that had nothing
+/// to change.
+pub(super) fn alter_columns(
+    table: &mut Table,
+    partitions: &[PartitionMeta],
+    changes: Vec<ColumnAlter>,
+) -> SfResult<Option<String>> {
+    let mut named = BTreeSet::new();
+    let mut idle = Vec::new();
+    let count = changes.len();
+    for change in changes {
+        let ColumnAlter { column, at, action } = change;
+        let Some(found) = table.columns.iter_mut().find(|c| c.name == column) else {
+            let (line, position) = at;
+            return Err(SfError::new(
+                "000904",
+                "42000",
+                format!(
+                    "SQL compilation error: error line {line} at position {position}\ninvalid identifier '{column}'"
+                ),
+            ));
+        };
+        // Snowflake's answers to two changes of one column follow no rule
+        // that was recorded.
+        if !named.insert(column.clone()) {
+            return Err(SfError::not_supported(
+                "ALTER TABLE with two changes of one column",
+            ));
+        }
+        match action {
+            ColumnAction::Comment(comment) => found.comment = comment,
+            ColumnAction::SetNotNull if !found.nullable => idle.push(format!(
+                "Not null constraint already exists for column '{column}'"
+            )),
+            ColumnAction::SetNotNull => {
+                if has_null(found, partitions) {
+                    return Err(SfError::new(
+                        "001471",
+                        "42601",
+                        format!(
+                            "SQL compilation error:\nColumn '{column}' contains null values. Not null constraint cannot be added.\n"
+                        ),
+                    ));
+                }
+                found.nullable = false;
+            }
+            ColumnAction::DropNotNull if found.nullable => idle.push(format!(
+                "Not null constraint does not exist for column '{column}'"
+            )),
+            ColumnAction::DropNotNull => found.nullable = true,
+            ColumnAction::DropDefault if found.identity.is_some() => found.identity = None,
+            ColumnAction::DropDefault => match found.default.take() {
+                Some(default) => found.dropped_default = Some(default),
+                None => idle.push(format!(
+                    "Default constraint does not exist for column '{column}'"
+                )),
+            },
+            ColumnAction::SetDefault { sequence } => {
+                // A column that reads a sequence can get another one, which
+                // isn't recorded.
+                if sequence && found.default.as_deref().is_some_and(reads_sequence) {
+                    return Err(SfError::not_supported("ALTER COLUMN ... SET DEFAULT"));
+                }
+                return Err(SfError::new(
+                    "000002",
+                    "0A000",
+                    "Unsupported feature 'Alter Column Set Default'.",
+                ));
+            }
+            ColumnAction::SetType { ty, declared } => {
+                if ty != found.ty {
+                    check_type(found, ty, partitions)?;
+                    found.ty = ty;
+                    found.declared = Some(declared);
+                }
+            }
+        }
+    }
+    // Each change had nothing to do.
+    Ok((idle.len() == count).then(|| idle.swap_remove(0)))
+}
+
+fn reads_sequence(default: &str) -> bool {
+    snowmock_catalog::sequence::default_sequence(default).is_some()
+}
+
+/// The statistics of `column` in `partition`, matched as a scan does.
+fn stats<'p>(
+    column: &ColumnDef,
+    partition: &'p PartitionMeta,
+) -> Option<&'p snowmock_catalog::ColumnStats> {
+    let by_id = partition.columns.iter().any(|c| c.id != 0);
+    partition.columns.iter().find(|c| {
+        if by_id {
+            c.id == column.id
+        } else {
+            c.name == column.name
+        }
+    })
+}
+
+fn has_null(column: &ColumnDef, partitions: &[PartitionMeta]) -> bool {
+    partitions
+        .iter()
+        .filter(|p| p.row_count > 0)
+        .any(|p| match stats(column, p) {
+            Some(stats) => stats.null_count > 0,
+            // Written before the column: its default, if it had one.
+            // Only a constant is known not to be NULL.
+            None => !column
+                .default
+                .as_deref()
+                .or(column.dropped_default.as_deref())
+                .is_some_and(is_constant),
+        })
+}
+
+/// Whether a default is a number, a text or a boolean as written.
+fn is_constant(default: &str) -> bool {
+    let number = default.strip_prefix('-').unwrap_or(default);
+    let quoted = default.len() > 1
+        && default.starts_with('\'')
+        && default.ends_with('\'')
+        && !default[1..default.len() - 1]
+            .replace("''", "")
+            .contains('\'');
+    quoted
+        || default.eq_ignore_ascii_case("TRUE")
+        || default.eq_ignore_ascii_case("FALSE")
+        || (number.starts_with(|c: char| c.is_ascii_digit()) && number.parse::<f64>().is_ok())
+}
+
+/// Snowflake changes the length of a text and the precision of a number, and
+/// no other part of a type.
+fn check_type(column: &ColumnDef, to: SfType, partitions: &[PartitionMeta]) -> SfResult<()> {
+    let from = column.ty;
+    let refused = |code: &str, why: String| {
+        Err(SfError::new(
+            code,
+            "22000",
+            format!(
+                "SQL compilation error: cannot change column {} from type {from} to {to}{why}\n",
+                column.name
+            ),
+        ))
+    };
+    match (from, to) {
+        (SfType::Varchar { length: old }, SfType::Varchar { length: new }) if new < old => refused(
+            "040050",
+            " because reducing the byte-length of a varchar is not supported.".into(),
+        ),
+        (SfType::Varchar { .. }, SfType::Varchar { .. }) => Ok(()),
+        (SfType::Number { scale: old, .. }, SfType::Number { scale: new, .. }) if old != new => {
+            refused(
+                "040052",
+                " because changing the scale of a number is not supported.".into(),
+            )
+        }
+        (
+            SfType::Number { precision: old, .. },
+            SfType::Number {
+                precision: new,
+                scale,
+            },
+        ) => {
+            let digits = usize::from(new.saturating_sub(scale));
+            if new < old && !all_fit(column, digits, partitions)? {
+                return refused(
+                    "040051",
+                    format!(
+                        " because some existing values cannot be represented using precision {new} instead of precision {old}."
+                    ),
+                );
+            }
+            Ok(())
+        }
+        // Another scale of a time, or length of a binary: not recorded.
+        _ if std::mem::discriminant(&from) == std::mem::discriminant(&to) => Err(
+            SfError::not_supported(format!("ALTER COLUMN from {from} to {to}")),
+        ),
+        _ => refused("002108", String::new()),
+    }
+}
+
+/// Whether every number of `column` has at most `digits` before the point, by
+/// the smallest and largest of each partition.
+fn all_fit(column: &ColumnDef, digits: usize, partitions: &[PartitionMeta]) -> SfResult<bool> {
+    let fits = |value: &str| {
+        let whole = value.trim_start_matches('-');
+        let whole = whole.split('.').next().unwrap_or_default();
+        whole.trim_start_matches('0').len() <= digits
+    };
+    for partition in partitions.iter().filter(|p| p.row_count > 0) {
+        let Some(stats) = stats(column, partition) else {
+            // Rows from before the column hold its default.
+            if column.default.is_some() || column.dropped_default.is_some() {
+                return Err(SfError::not_supported(
+                    "ALTER COLUMN to a lower precision of a column added with a default",
+                ));
+            }
+            continue;
+        };
+        if ![&stats.min, &stats.max]
+            .into_iter()
+            .flatten()
+            .all(|v| fits(v))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
