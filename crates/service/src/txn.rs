@@ -350,6 +350,26 @@ impl MetadataStore for Recording<'_> {
             Err(permanent) => self.inner.create_table(permanent, mode),
         }
     }
+    fn create_filled_table(
+        &self,
+        table: Table,
+        mode: CreateMode,
+        parts: Vec<PartitionMeta>,
+    ) -> SfResult<Created> {
+        // The rows go where the table went, also when a temporary table hides
+        // a permanent one of its name; and nobody changes it in between.
+        let _writes = Writes::hold()?;
+        let key = [&table.database, &table.schema, &table.name].map(Clone::clone);
+        match self.temporary.tables.create(self.inner, table, mode)? {
+            Ok(created) => {
+                if created != Created::AlreadyExisted {
+                    self.add_partitions((&key[0], &key[1], &key[2]), parts)?;
+                }
+                Ok(created)
+            }
+            Err(permanent) => self.inner.create_filled_table(permanent, mode, parts),
+        }
+    }
     fn drop_table(&self, database: &str, schema: &str, name: &str) -> SfResult<bool> {
         let _writes = Writes::hold()?;
         let table = (database, schema, name);

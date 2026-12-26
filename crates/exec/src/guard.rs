@@ -39,7 +39,6 @@ use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, Tr
 use datafusion::common::{DFSchema, JoinSide, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::functions::core::nullif;
-use datafusion::functions::math::abs;
 use datafusion::logical_expr;
 use datafusion::logical_expr::execution_props::ExecutionProps;
 use datafusion::logical_expr::expr::{Case, ScalarFunction};
@@ -71,11 +70,15 @@ use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec};
 use datafusion::physical_plan::projection::ProjectionExec;
 use snowmock_sql::{CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH};
 
+use crate::chains;
+use crate::domains;
 use crate::guarded_filter::GuardedFilter;
 use crate::in_order::InOrder;
 use crate::lazy::{self, BETWEEN, Lazy};
+use crate::limits::{KeepLimits, TopGroups};
 use crate::long::{KeepOrder, LONG, balance, balanced};
 use crate::missing_sorts::AddMissingSorts;
+use crate::regexp;
 use crate::week::FUNCTIONS;
 
 /// `rules` with this module's in place of the engine's.
@@ -107,6 +110,13 @@ pub(crate) fn physical_optimizer_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + 
     if let Some(at) = rules.iter().position(|r| r.name() == "FilterPushdown") {
         rules.remove(at);
     }
+    for rule in &mut rules {
+        if rule.name() == "LimitAggregation" {
+            *rule = Arc::new(TopGroups);
+        } else if rule.name() == "EnsureRequirements" {
+            *rule = Arc::new(KeepLimits(Arc::clone(rule)));
+        }
+    }
     let at = rules.iter().position(|r| r.name() == "ProjectionPushdown");
     rules.insert(at.unwrap_or(rules.len()), Arc::new(PinProjections));
     rules.push(Arc::new(GuardFilters));
@@ -133,9 +143,11 @@ impl OptimizerRule for PushDownFilters {
         plan: LogicalPlan,
         config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        let LogicalPlan::Filter(filter) = plan else {
+        let LogicalPlan::Filter(mut filter) = plan else {
             return self.0.rewrite(plan, config)?.transform_data(balance);
         };
+        let opened = chains::start_as_written(std::mem::take(&mut filter.predicate))?;
+        filter.predicate = opened.data;
         // The filters below come first, as the engine has it.
         let mut conditions = split_conjunction_owned(filter.predicate.clone());
         let mut input = Arc::clone(&filter.input);
@@ -160,7 +172,7 @@ impl OptimizerRule for PushDownFilters {
             for condition in std::mem::take(&mut pushed) {
                 let side = side_of(&condition, join);
                 let class = side.and_then(|_| class_of(&condition, input.schema()));
-                if class.is_none_or(|(class, _)| class < Class::Number) {
+                if class.is_none_or(|(class, _)| class < Class::Angle) {
                     pushed.push(condition);
                     continue;
                 }
@@ -175,9 +187,11 @@ impl OptimizerRule for PushDownFilters {
                 pushed.extend(early(&condition, input.schema())?);
             }
         }
+        let reordered = loses_order(&pushed, input.schema());
         let mut plan = match conjunction(pushed) {
             Some(pushed)
                 if !merged
+                    && !reordered
                     && held.is_empty()
                     && pushed == filter.predicate
                     && lazy::ranges(&pushed)?.is_none() =>
@@ -187,8 +201,15 @@ impl OptimizerRule for PushDownFilters {
             Some(pushed) => {
                 let ranges = lazy::ranges(&pushed)?;
                 let has_ranges = ranges.is_some();
-                let filter = Filter::try_new(ranges.unwrap_or(pushed), input)?;
+                let mut pushed = ranges.unwrap_or(pushed);
+                if reordered {
+                    pushed = Placed::calls(pushed);
+                }
+                let filter = Filter::try_new(pushed, input)?;
                 let mut plan = self.0.rewrite(LogicalPlan::Filter(filter), config)?;
+                if reordered {
+                    plan.data = Placed::removed(plan.data)?;
+                }
                 if has_ranges {
                     plan.data = lazy::calls(plan.data)?;
                 }
@@ -203,7 +224,105 @@ impl OptimizerRule for PushDownFilters {
         if let Some(held) = conjunction(held) {
             plan.data = LogicalPlan::Filter(Filter::try_new(held, Arc::new(plan.data))?);
         }
+        plan.transformed |= opened.transformed;
         plan.transform_data(balance)
+    }
+}
+
+/// Whether the engine's filter pushdown would move one of `conditions` that can fail before
+/// another one: it puts those with a call or a pattern last.
+fn loses_order(conditions: &[Expr], schema: &DFSchema) -> bool {
+    let mut any_last = false;
+    conditions.iter().any(|condition| {
+        let last = condition.exists(|e| {
+            Ok(match e {
+                Expr::ScalarFunction(f) => f.func.name() != BETWEEN,
+                Expr::BinaryExpr(b) => {
+                    !(b.op.is_logic_operator()
+                        || b.op.supports_propagation()
+                        || b.op.is_numerical_operators())
+                }
+                Expr::Like(_)
+                | Expr::SimilarTo(_)
+                | Expr::Exists(_)
+                | Expr::InSubquery(_)
+                | Expr::ScalarSubquery(_) => true,
+                _ => false,
+            })
+        });
+        // The closure never fails.
+        if last.unwrap_or(true) {
+            // Snowflake evaluates `Text` late too.
+            any_last |= class_of(condition, schema).is_none_or(|(class, _)| class != Class::Text);
+            return false;
+        }
+        any_last
+            && compared_column(condition).is_none()
+            && class_of(condition, schema).is_none_or(|(class, _)| class >= Class::Angle)
+    })
+}
+
+/// The call that each condition of a filter is in while the engine's filter pushdown runs,
+/// which then keeps their order: it puts those with a call last, and all have one.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Placed {
+    signature: Signature,
+}
+
+const PLACED: &str = "snowmock_placed";
+
+impl Placed {
+    fn calls(predicate: Expr) -> Expr {
+        let udf = Arc::new(ScalarUDF::from(Self {
+            signature: Signature::any(1, Volatility::Immutable),
+        }));
+        let call = |e| Expr::ScalarFunction(ScalarFunction::new_udf(Arc::clone(&udf), vec![e]));
+        let conditions = split_conjunction_owned(predicate).into_iter().map(call);
+        // A filter has at least one.
+        conjunction(conditions).unwrap_or_else(|| constant(true))
+    }
+
+    /// `plan` with the conditions in place of their calls.
+    fn removed(plan: LogicalPlan) -> Result<LogicalPlan> {
+        let removed = plan.transform_down(|node| {
+            let mut node = node.map_expressions(|e| {
+                e.transform_down(|e| match e {
+                    Expr::ScalarFunction(mut f) if f.func.name() == PLACED => {
+                        Ok(Transformed::yes(f.args.pop().unwrap_or_default()))
+                    }
+                    e => Ok(Transformed::no(e)),
+                })
+            })?;
+            // As in [`lazy::calls`].
+            if let LogicalPlan::TableScan(scan) = &mut node.data {
+                let mut seen = HashSet::new();
+                scan.filters.retain(|filter| seen.insert(filter.clone()));
+            }
+            Ok(node)
+        })?;
+        Ok(removed.data)
+    }
+}
+
+impl ScalarUDFImpl for Placed {
+    fn name(&self) -> &'static str {
+        PLACED
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Boolean)
+    }
+
+    /// The engine asks whether a condition is true for a row of NULLs.
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let Some(condition) = args.args.into_iter().next() else {
+            return internal_err!("{PLACED} takes one condition");
+        };
+        Ok(condition)
     }
 }
 
@@ -269,8 +388,9 @@ fn early(condition: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
         }
     }
     let copy = EarlyCopy::new(schema);
-    let once = condition
-        .clone()
+    // The copy can't fail, so the order of its sides doesn't matter.
+    let once = chains::as_written(condition.clone())?
+        .data
         .transform_up(|e| operand_once(e, schema))?;
     let once = once.data;
     if !copy.fits(&once) {
@@ -291,7 +411,7 @@ fn early(condition: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
 
 /// Whether `expr` has a result for every row, but for those at the end of a type's range.
 pub(crate) fn never_fails(expr: &Expr, schema: &DFSchema) -> bool {
-    class_of(expr, schema).is_some_and(|(class, _)| class < Class::Number)
+    class_of(expr, schema).is_some_and(|(class, _)| class < Class::Angle)
 }
 
 /// `sides` of an `OR`, with those that compare one conversion with constants of
@@ -427,14 +547,7 @@ impl<'a> EarlyCopy<'a> {
 
     /// `expr` with NULL where a conversion or division in it would fail.
     fn tried(&self, expr: &Expr) -> Result<Transformed<Expr>> {
-        expr.clone().transform_up(|e| {
-            let mut e = tried_here(e, self.schema)?;
-            // Roots and powers now have their argument twice.
-            if e.transformed && !self.fits(&e.data) {
-                e.tnr = TreeNodeRecursion::Stop;
-            }
-            Ok(e)
-        })
+        expr.clone().transform_up(|e| tried_here(e, self.schema))
     }
 
     /// Whether `expr` would fail on a row, as an expression that can't. `None` if it
@@ -580,7 +693,7 @@ impl<'a> EarlyCopy<'a> {
                     }
                     return self.null_if_any_fails(last);
                 }
-                if !STRICT.contains(&name) && FUNCTIONS.iter().all(|f| f.0 != name) {
+                if !is_strict(name) {
                     return Ok(false);
                 }
                 all(&mut f.args.iter())
@@ -617,8 +730,8 @@ fn tried_here(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
 }
 
 /// `call` with NULL where it would fail: a cast that is a function, `TO_DATE`
-/// of a text, which reads it as a cast does, a division by zero, the root of a
-/// negative number, and a power of zero.
+/// of a text, which reads it as a cast does, a division by zero, and a function
+/// outside its domain or with a pattern that isn't valid.
 fn tried_call(mut call: ScalarFunction, schema: &DFSchema) -> Result<Transformed<Expr>> {
     // The engine takes long to find the types in nested calls.
     if !matches!(
@@ -632,10 +745,8 @@ fn tried_call(mut call: ScalarFunction, schema: &DFSchema) -> Result<Transformed
             | "snowmock_ltz_cast"
             | "snowmock_zulu"
             | "split_part"
-            | "sqrt"
-            | "power"
     ) {
-        return Ok(Transformed::no(Expr::ScalarFunction(call)));
+        return Ok(tried_function(call));
     }
     let types = call.args.iter().map(|a| a.get_type(schema));
     let types = types.collect::<Result<Vec<_>>>()?;
@@ -678,37 +789,39 @@ fn tried_call(mut call: ScalarFunction, schema: &DFSchema) -> Result<Transformed
             call.args.push(nullif().call(vec![at, zero]));
             Transformed::yes(Expr::ScalarFunction(call))
         }
-        // As [`not_negative`] knows it.
-        ("sqrt", [ty]) if call.args[0].as_literal().is_none() => {
-            let value = call.args.remove(0);
-            let zero = Expr::Literal(ScalarValue::new_zero(ty)?, None);
-            let root = when(value.clone().gt_eq(zero), value).end()?;
-            call.args.push(root);
-            Transformed::yes(Expr::ScalarFunction(call))
-        }
-        // As [`not_zero`] knows it. `NULLIF` doesn't take -0 for 0.
-        ("power", [ty, _])
-            if ty.is_floating()
-                && call.args[0].as_literal().is_none()
-                && !call.args[1].as_literal().is_some_and(at_least_zero) =>
-        {
-            let base = call.args.remove(0);
-            let zero = Expr::Literal(ScalarValue::new_zero(ty)?, None);
-            let size = abs().call(vec![base.clone()]);
-            call.args.insert(0, when(size.gt(zero), base).end()?);
-            Transformed::yes(Expr::ScalarFunction(call))
-        }
         _ => Transformed::no(Expr::ScalarFunction(call)),
     })
 }
 
-/// Functions that are NULL if an argument is, beside the parts of dates.
-const STRICT: [&str; 29] = [
+/// [`tried_call`] for a function that has a form of its own for this.
+fn tried_function(mut call: ScalarFunction) -> Transformed<Expr> {
+    let name = call.func.name();
+    // As far as [`call_class`] knows, a constant pattern is valid.
+    let constant = regexp::is_one(name) && call.args[1..].iter().all(|a| a.as_literal().is_some());
+    let tried = domains::tried(name).or_else(|| regexp::tried(name));
+    match tried.filter(|_| !constant) {
+        Some(tried) => {
+            call.func = Arc::new(tried);
+            Transformed::yes(Expr::ScalarFunction(call))
+        }
+        None => Transformed::no(Expr::ScalarFunction(call)),
+    }
+}
+
+/// Whether `name` is a function that is NULL if an argument is, beside the parts
+/// of dates.
+fn is_strict(name: &str) -> bool {
+    STRICT.contains(&name)
+        || domains::is_one(name)
+        || regexp::is_one(name)
+        || FUNCTIONS.iter().any(|f| f.0 == name)
+}
+
+const STRICT: [&str; 27] = [
     "snowmock_compared_day",
     "snowmock_midnight",
     "snowmock_zulu",
     "snowmock_text",
-    "power",
     "split_part",
     "snowmock_cast_varchar",
     "snowmock_cast_binary",
@@ -716,7 +829,6 @@ const STRICT: [&str; 29] = [
     "snowmock_ltz_cast",
     "snowmock_width",
     "snowmock_nullable",
-    "sqrt",
     "snowmock_neg",
     "snowmock_plus",
     "snowmock_add",
@@ -735,7 +847,7 @@ const STRICT: [&str; 29] = [
     "snowmock_timestamp_scale",
 ];
 
-const EARLY: &str = "snowmock_early";
+pub(crate) const EARLY: &str = "snowmock_early";
 
 /// Its argument: an early condition ([`early`]).
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -820,7 +932,21 @@ pub(crate) fn prunable(filter: &Expr) -> Result<Expr> {
         }
         Ok(Transformed::no(e))
     })?;
-    Ok(filter.data)
+    Ok(with_prefixes(filter.data))
+}
+
+/// `condition` with a comparison in place of each regular expression that has one
+/// ([`regexp::prefix_of`]). The comparison can keep more rows, so this is only for
+/// sides of the condition's `AND`s and `OR`s.
+fn with_prefixes(condition: Expr) -> Expr {
+    match condition {
+        Expr::BinaryExpr(mut b) if matches!(b.op, Operator::And | Operator::Or) => {
+            *b.left = with_prefixes(std::mem::take(&mut *b.left));
+            *b.right = with_prefixes(std::mem::take(&mut *b.right));
+            Expr::BinaryExpr(b)
+        }
+        condition => regexp::prefix_of(&condition).unwrap_or(condition),
+    }
 }
 
 /// The longest list that the engine's pruner reads.
@@ -1024,6 +1150,14 @@ fn class_of(condition: &Expr, schema: &DFSchema) -> Option<(Class, bool)> {
             let (left, right) = (class_of(&b.left, schema)?, class_of(&b.right, schema)?);
             return Some((left.0.max(right.0), left.1 | right.1));
         }
+        Expr::ScalarFunction(f) if chains::operator(condition).is_some() => {
+            let mut class = (Class::Plain, false);
+            for side in &f.args {
+                let side = class_of(side, schema)?;
+                class = (class.0.max(side.0), class.1 | side.1);
+            }
+            return Some(class);
+        }
         // Planning a list takes long, as it makes a set of the values.
         Expr::InList(i) if i.list.iter().all(|value| value.as_literal().is_some()) => {
             return class_of(&i.expr, schema);
@@ -1079,7 +1213,7 @@ fn guard_first(filter: Filter) -> Result<Transformed<LogicalPlan>> {
     let conditions: Vec<_> = written.iter().cloned().zip(classes).collect();
     if conditions
         .iter()
-        .all(|(_, (class, _))| *class < Class::Number)
+        .all(|(_, (class, _))| *class < Class::Angle)
     {
         return Ok(Transformed::no(LogicalPlan::Filter(filter)));
     }
@@ -1097,8 +1231,12 @@ fn guard_first(filter: Filter) -> Result<Transformed<LogicalPlan>> {
 
 /// Functions that have a result for all arguments and that Snowflake evaluates
 /// where they are written.
-const PLAIN: [&str; 46] = [
+const PLAIN: [&str; 45] = [
     BETWEEN,
+    chains::AND,
+    chains::OR,
+    chains::AND_IS_TRUE,
+    chains::OR_IS_TRUE,
     "snowmock_text",
     "snowmock_compared_day",
     "snowmock_midnight",
@@ -1122,21 +1260,16 @@ const PLAIN: [&str; 46] = [
     "snowmock_try_to_ltz",
     "snowmock_time_scale",
     "snowmock_timestamp_scale",
-    // The engine gives NaN or an infinity where these have no value.
-    "acos",
-    "acosh",
-    "asin",
     "asinh",
     "atan",
     "atan2",
-    "atanh",
     "cbrt",
     "cos",
     "cosh",
     "cot",
     "degrees",
     "exp",
-    "ln",
+    // The engine gives NaN or an infinity where these have no value.
     "log2",
     "log10",
     "pi",
@@ -1149,7 +1282,7 @@ const PLAIN: [&str; 46] = [
 
 /// Text functions that have a result for all arguments. Snowflake evaluates
 /// them, and `LIKE`, after a conversion to a date in the same filter.
-const TEXT: [&str; 31] = [
+const TEXT: [&str; 29] = [
     "snowmock_zulu",
     "ascii",
     "bit_length",
@@ -1169,6 +1302,7 @@ const TEXT: [&str; 31] = [
     "ends_with",
     "contains",
     "strpos",
+    "position",
     "find_in_set",
     "levenshtein",
     "substr",
@@ -1178,13 +1312,10 @@ const TEXT: [&str; 31] = [
     "replace",
     "translate",
     "to_hex",
-    "regexp_count",
-    "regexp_like",
-    "regexp_replace",
 ];
 
 /// Functions of numbers that fail only at the end of a type's range.
-const EDGE: [&str; 16] = [
+const EDGE: [&str; 15] = [
     "snowmock_add",
     "snowmock_subtract",
     "snowmock_multiply",
@@ -1200,12 +1331,11 @@ const EDGE: [&str; 16] = [
     "trunc",
     "gcd",
     "lcm",
-    "log",
 ];
 
 /// What evaluating an expression on a row can do, from the least to the most.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Class {
+pub(crate) enum Class {
     /// It has a result for every row.
     Plain,
     /// So does this, but Snowflake evaluates it late.
@@ -1213,23 +1343,28 @@ enum Class {
     /// It fails only at the end of a type's range: sums, products, rounding,
     /// division by a constant and parts of dates.
     Edge,
-    /// It can fail, on a row that all other conditions of the filter keep:
-    /// conversions to numbers and booleans, and division.
+    /// `ACOS` and `ASIN`: as `Domain`, but after an `AND` Snowflake evaluates them
+    /// before the conversions to numbers that they follow ([`angles_first`]).
+    Angle,
+    /// It can fail, on a row that all conditions of the filter that can't fail keep:
+    /// conversions to numbers and booleans.
     Number,
+    /// So can this: divisions, and functions such as `LN`.
+    Domain,
     /// It can fail, on a row that the conditions written before it keep:
     /// conversions to dates and times, and what isn't known here.
     Date,
 }
 
 impl Class {
-    fn can_fail(self) -> bool {
+    pub(crate) fn can_fail(self) -> bool {
         self >= Class::Edge
     }
 }
 
 /// The class of `expr`, and whether it calls a function or matches a pattern,
 /// before which the engine moves other conditions.
-fn classify(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class, bool) {
+pub(crate) fn classify(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class, bool) {
     // Its arguments are only the columns that it reads.
     if let Some(call) = expr.downcast_ref::<ScalarFunctionExpr>()
         && let Some((call, schema)) = Lazy::of(call)
@@ -1237,7 +1372,13 @@ fn classify(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class, bool) {
         return classify(call, schema);
     }
     let inputs = expr.children().into_iter().map(|e| classify(e, schema));
-    let (inputs, mut moved) = inputs.fold((Class::Plain, false), |a, b| (a.0.max(b.0), a.1 | b.1));
+    let own = own_class(expr, schema);
+    inputs.fold(own, |a, b| (a.0.max(b.0), a.1 | b.1))
+}
+
+/// [`classify`] for `expr` alone, whatever is inside it.
+pub(crate) fn own_class(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class, bool) {
+    let mut moved = false;
     let own = if let Some(cast) = expr.downcast_ref::<CastExpr>() {
         match cast.expr().data_type(schema) {
             Ok(from) => cast_class(&from, cast.cast_type()),
@@ -1245,8 +1386,9 @@ fn classify(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class, bool) {
         }
     } else if let Some(call) = expr.downcast_ref::<ScalarFunctionExpr>() {
         // `ReadZulu` adds the one after the conditions are in place, and the engine sees
-        // the other as a range ([`lazy::ranges`]).
-        moved |= !["snowmock_zulu", BETWEEN].contains(&call.name());
+        // the second as a range ([`lazy::ranges`]). The others are operators again by then.
+        moved |=
+            !["snowmock_zulu", BETWEEN].contains(&call.name()) && !chains::is_name(call.name());
         call_class(call, schema)
     } else if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
         use Operator::{
@@ -1259,7 +1401,7 @@ fn classify(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class, bool) {
                 // By zero too: that gives infinity or NaN.
                 Ok(ty) if ty.is_floating() => Class::Plain,
                 _ if matches!(binary.op(), Divide | Modulo) && !nonzero(binary.right()) => {
-                    Class::Number
+                    Class::Domain
                 }
                 _ => Class::Edge,
             },
@@ -1267,7 +1409,7 @@ fn classify(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class, bool) {
                 moved = true;
                 Class::Text
             }
-            // What `REGEXP_LIKE` becomes. The pattern may not be valid.
+            // The pattern may not be valid.
             RegexMatch | RegexIMatch | RegexNotMatch | RegexNotIMatch => {
                 moved = true;
                 if binary.right().is::<Literal>() {
@@ -1308,7 +1450,7 @@ fn classify(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class, bool) {
         moved = true;
         Class::Date
     };
-    (own.max(inputs), moved)
+    (own, moved)
 }
 
 fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
@@ -1336,22 +1478,32 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
                 _ => Class::Number,
             }
         }
+        // A path that isn't valid fails whatever the row, and text can be made of any value.
+        "snowmock_variant_key"
+        | "snowmock_variant_count_key"
+        | "snowmock_variant_greatest"
+        | "snowmock_variant_least"
+        | "get" => Class::Plain,
+        "get_path" if literal(1).is_some() => Class::Plain,
+        // The cast of a `VARIANT` to the type that the second argument names.
+        "snowmock_variant_scalar" => match literal(1).and_then(|to| to.try_as_str().flatten()) {
+            Some("VARCHAR") => Class::Plain,
+            Some("REAL" | "FIXED" | "BOOLEAN") => Class::Number,
+            _ => Class::Date,
+        },
         "snowmock_timestamp_tz" => match call.args().first().map(|a| a.data_type(schema)) {
             _ if literal(2) == Some(&ScalarValue::from(true)) => Class::Plain,
             Some(Ok(from)) if from.is_temporal() => Class::Edge,
             _ => Class::Date,
         },
-        // They fail for a zero divisor, a negative number, zero to a negative
-        // power, and part 0.
-        "sqrt" if call.args().first().is_some_and(not_negative) => Class::Plain,
-        "power"
-            if call.args().first().is_some_and(not_zero)
-                || call.args().get(1).is_some_and(not_negative) =>
-        {
-            Class::Edge
-        }
+        // They fail for a zero divisor, a negative number, and part 0.
+        "sqrt" | "power" if call.args().first().is_some_and(not_negative) => Class::Plain,
+        "power" if literal(1).is_some_and(is_whole) => Class::Plain,
         "split_part" if call.args().get(2).is_some_and(nonzero) => Class::Text,
-        "snowmock_divide" | "snowmock_modulo" | "sqrt" | "power" | "split_part" => Class::Number,
+        "snowmock_divide" | "snowmock_modulo" | "split_part" => Class::Domain,
+        "acos" | "asin" => Class::Angle,
+        _ if domains::is_one(name) => Class::Domain,
+        _ if domains::is_tried(name) => Class::Plain,
         // With digits to spare the result fits.
         "snowmock_add" | "snowmock_subtract" | "snowmock_multiply"
             if matches!(call.return_type(), DataType::Decimal128(p, _) if *p < 38)
@@ -1361,13 +1513,16 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         }
         // The last three fail only on a result of over 128 MB.
         "snowmock_trunc_part" | "date_part" | "repeat" | "lpad" | "rpad" => Class::Edge,
-        // The pattern, the flags or the position may not be valid. A replacement is.
-        "regexp_count" | "regexp_like" | "regexp_replace"
-            if (1..call.args().len())
-                .any(|at| literal(at).is_none() && (name, at) != ("regexp_replace", 2)) =>
-        {
-            Class::Date
+        // The pattern, the parameters, the replacement or the position may not be
+        // valid. A constant one that isn't fails whatever the row.
+        _ if regexp::is_one(name) => {
+            if (1..call.args().len()).all(|at| literal(at).is_some()) {
+                Class::Text
+            } else {
+                Class::Date
+            }
         }
+        _ if regexp::is_tried(name) => Class::Text,
         _ if FUNCTIONS.iter().any(|f| f.0 == name) => Class::Edge,
         "snowmock_neg" | "snowmock_plus" if numbers => Class::Plain,
         _ if numbers && EDGE.contains(&name) => Class::Edge,
@@ -1409,8 +1564,13 @@ fn is_zero(expr: &Arc<dyn PhysicalExpr>) -> Option<bool> {
     (!value.is_null()).then(|| *value == zero || negated == Some(zero))
 }
 
-/// Whether `expr` is a constant that isn't negative, an `ABS`, or NULL for a
-/// negative number, as in an early copy ([`tried_call`]).
+/// Whether `value` is a number without a fraction.
+#[allow(clippy::float_cmp)] // A whole number is its own rounding.
+fn is_whole(value: &ScalarValue) -> bool {
+    matches!(value, ScalarValue::Float64(Some(x)) if x.is_finite() && x.trunc() == *x)
+}
+
+/// Whether `expr` is a constant that isn't negative or an `ABS`.
 fn not_negative(expr: &Arc<dyn PhysicalExpr>) -> bool {
     if let Some(literal) = expr.downcast_ref::<Literal>() {
         return at_least_zero(literal.value());
@@ -1418,38 +1578,8 @@ fn not_negative(expr: &Arc<dyn PhysicalExpr>) -> bool {
     if let Some(cast) = expr.downcast_ref::<CastExpr>() {
         return not_negative(cast.expr());
     }
-    if let Some(call) = expr.downcast_ref::<ScalarFunctionExpr>() {
-        return call.name() == "abs";
-    }
-    only_when(expr).is_some_and(|(when, then)| {
-        let from = when.right().downcast_ref::<Literal>();
-        *when.op() == Operator::GtEq
-            && when.left().eq(then)
-            && from.is_some_and(|from| at_least_zero(from.value()))
-    })
-}
-
-/// Whether `expr` is a constant other than zero, or NULL for zero, as in the
-/// early copy of a power ([`tried_call`]).
-fn not_zero(expr: &Arc<dyn PhysicalExpr>) -> bool {
-    is_zero(expr) == Some(false)
-        || only_when(expr).is_some_and(|(when, then)| {
-            let size = when.left().downcast_ref::<ScalarFunctionExpr>();
-            *when.op() == Operator::Gt
-                && is_zero(when.right()) == Some(true)
-                && size
-                    .is_some_and(|size| size.name() == "abs" && size.args().first() == Some(then))
-        })
-}
-
-/// The comparison and the value of a `CASE` with one branch and no `ELSE`.
-fn only_when(expr: &Arc<dyn PhysicalExpr>) -> Option<(&BinaryExpr, &Arc<dyn PhysicalExpr>)> {
-    let case = expr.downcast_ref::<CaseExpr>()?;
-    let ([(when, then)], None, None) = (case.when_then_expr(), case.expr(), case.else_expr())
-    else {
-        return None;
-    };
-    Some((when.downcast_ref::<BinaryExpr>()?, then))
+    let call = expr.downcast_ref::<ScalarFunctionExpr>();
+    call.is_some_and(|call| call.name() == "abs")
 }
 
 fn at_least_zero(value: &ScalarValue) -> bool {
@@ -1686,7 +1816,7 @@ fn guarded_pairs(filter: &JoinFilter, moves: bool) -> Option<JoinFilter> {
         .expression()
         .downcast_ref::<BinaryExpr>()
         .is_some_and(|b| matches!(b.op(), Operator::And | Operator::Or));
-    if !joined || classify(filter.expression(), schema).0 < Class::Number {
+    if !joined || classify(filter.expression(), schema).0 < Class::Angle {
         return None;
     }
     let input = |e: &Arc<dyn PhysicalExpr>| {
@@ -1775,13 +1905,31 @@ fn guards_first<T>(conditions: Vec<(T, (Class, bool))>) -> Vec<(T, Class)> {
         });
     }
     numbers_last(&mut conditions);
+    angles_first(&mut conditions);
     conditions
 }
 
-/// Moves each condition of class `Number` after those behind it of a lower class.
+/// Moves each condition that can fail, other than `Date`, after those behind it that can't.
 fn numbers_last<T>(conditions: &mut [(T, Class)]) {
     for part in conditions.split_mut(|(_, class)| *class == Class::Date) {
-        part.sort_by_key(|(_, class)| *class);
+        part.sort_by_key(|(_, class)| (*class).min(Class::Angle));
+    }
+}
+
+/// Moves each `Angle` before the conversions to numbers right before it. Of the conditions of
+/// a filter Snowflake evaluates `ACOS(x) > 0` before `s::INT > 1` in either order, but after
+/// an `LN(x) > 0` or a division that is written first, and the sides of an `OR` as written
+/// (recorded 2026-12-25, #384). One with an `LN` between it and the conversion stays: that
+/// isn't recorded, and the `LN` may guard it and be guarded by the conversion.
+fn angles_first<T>(conditions: &mut [(T, Class)]) {
+    for at in 1..conditions.len() {
+        if conditions[at].1 != Class::Angle {
+            continue;
+        }
+        let before = conditions[..at].iter().rev();
+        let passed = before.take_while(|(_, class)| *class == Class::Number);
+        let to = at - passed.count();
+        conditions[to..=at].rotate_right(1);
     }
 }
 
@@ -1816,31 +1964,44 @@ fn in_order(
     sides: Vec<(Arc<dyn PhysicalExpr>, Class)>,
     op: Operator,
 ) -> Option<Arc<dyn PhysicalExpr>> {
-    let mut steps: Vec<Arc<dyn PhysicalExpr>> = Vec::new();
+    let mut steps: Vec<Vec<Arc<dyn PhysicalExpr>>> = Vec::new();
     for (side, class) in sides {
         match steps.last_mut() {
-            Some(step) if !class.can_fail() => {
-                *step = Arc::new(BinaryExpr::new(Arc::clone(step), op, side));
-            }
-            _ => steps.push(side),
+            Some(step) if !class.can_fail() => step.push(side),
+            _ => steps.push(vec![side]),
         }
     }
+    let mut steps: Vec<_> = steps.into_iter().filter_map(|s| joined(s, op)).collect();
     if steps.len() > 1 {
         return Some(Arc::new(InOrder::new(op, steps)));
     }
     steps.pop()
 }
 
-/// The sides of nested `op`s, in order.
-fn sides_of(expr: &Arc<dyn PhysicalExpr>, op: Operator) -> Vec<Arc<dyn PhysicalExpr>> {
-    match expr.downcast_ref::<BinaryExpr>() {
-        Some(binary) if *binary.op() == op => {
-            let mut sides = sides_of(binary.left(), op);
-            sides.extend(sides_of(binary.right(), op));
-            sides
-        }
-        _ => vec![Arc::clone(expr)],
+/// `sides` joined by `op`: many of them in halves, as in [`crate::long`].
+pub(crate) fn joined(
+    mut sides: Vec<Arc<dyn PhysicalExpr>>,
+    op: Operator,
+) -> Option<Arc<dyn PhysicalExpr>> {
+    let join = |left, right| Arc::new(BinaryExpr::new(left, op, right)) as _;
+    if sides.len() < LONG {
+        return sides.into_iter().reduce(join);
     }
+    let right = sides.split_off(sides.len().div_ceil(2));
+    Some(join(joined(sides, op)?, joined(right, op)?))
+}
+
+/// The sides of nested `op`s, in order.
+pub(crate) fn sides_of(expr: &Arc<dyn PhysicalExpr>, op: Operator) -> Vec<Arc<dyn PhysicalExpr>> {
+    let mut sides = Vec::new();
+    let mut open = vec![expr];
+    while let Some(expr) = open.pop() {
+        match expr.downcast_ref::<BinaryExpr>() {
+            Some(binary) if *binary.op() == op => open.extend([binary.right(), binary.left()]),
+            _ => sides.push(Arc::clone(expr)),
+        }
+    }
+    sides
 }
 
 #[cfg(test)]
@@ -2387,7 +2548,7 @@ mod tests {
     #[allow(clippy::too_many_lines)] // a list of expressions
     #[tokio::test]
     async fn rewritten_expressions_have_the_class_they_were_written_with() {
-        use Class::{Date, Edge, Number, Plain, Text};
+        use Class::{Angle, Date, Domain, Edge, Number, Plain, Text};
         let t = "(select column1 k, column2 s, column3 q, column4 r, column5 p, column6 f, \
             column7 d, column8 z, column9 b, column10 l from (values \
             ('d', '2024-05-17', 2::number(38,0), 1::number(38,0), 1.5::number(10,2), 2.5::float, \
@@ -2456,9 +2617,9 @@ mod tests {
             ("f / 2 > 1", Plain),
             ("f / 0 > 1", Plain),
             ("q / 2 > 1", Edge),
-            ("q / r > 1", Number),
+            ("q / r > 1", Domain),
             ("q % 2 = 1", Edge),
-            ("q % r = 1", Number),
+            ("q % r = 1", Domain),
             ("q / f > 1", Plain),
             ("f / q > 1", Plain),
             ("p % f > 1", Plain),
@@ -2470,18 +2631,26 @@ mod tests {
             ("round(p, 1) > 1", Edge),
             ("abs(q) > 1", Plain),
             ("sign(q) > 0", Plain),
-            ("sqrt(q) > 1", Number),
+            ("sqrt(q) > 1", Domain),
             ("sqrt(abs(q)) > 1", Plain),
-            ("ln(q) > 1", Plain),
-            ("power(q, 2) > 1", Edge),
-            ("power(q, -1) > 1", Number),
-            ("power(q, r) > 1", Number),
-            ("power(2, r) > 1", Edge),
-            ("power(0, r) > 1", Number),
+            ("ln(q) > 1", Domain),
+            ("log(2, q) > 1", Domain),
+            ("acos(q) > 1", Angle),
+            ("asin(q) > 1", Angle),
+            ("acos(s) > 1", Number),
+            ("atanh(q) > 1", Domain),
+            ("factorial(q) > 1", Domain),
+            ("exp(q) > 1", Plain),
+            ("power(q, 2) > 1", Plain),
+            ("power(q, -1) > 1", Plain),
+            ("power(q, 0.5) > 1", Domain),
+            ("power(q, r) > 1", Domain),
+            ("power(2, r) > 1", Plain),
+            ("power(-2, r) > 1", Domain),
             // Conditionals.
-            ("iff(q = 0, 0, 10 / q) > 1", Number),
+            ("iff(q = 0, 0, 10 / q) > 1", Domain),
             ("iff(q = 0, 0, 1) = 1", Plain),
-            ("case when q > 0 then 10 / q end > 1", Number),
+            ("case when q > 0 then 10 / q end > 1", Domain),
             ("decode(k, 'd', 1, 0) = 1", Plain),
             ("coalesce(k, 'x') = 'd'", Plain),
             ("nvl(q, 0) = 1", Plain),
@@ -2494,7 +2663,7 @@ mod tests {
             ("substr(s, 1, 4) = '2024'", Text),
             ("left(s, 4) = '2024'", Text),
             ("split_part(s, '-', 1) = '2024'", Text),
-            ("split_part(s, '-', r) = '2024'", Number),
+            ("split_part(s, '-', r) = '2024'", Domain),
             ("regexp_count(k, 'd') > 0", Text),
             ("regexp_count(k, 'd', 1) > 0", Text),
             ("regexp_count(k, 'd', r) > 0", Date),
@@ -2506,8 +2675,13 @@ mod tests {
             ("regexp_like(k, 'd', 'i')", Text),
             ("not regexp_like(k, 'd')", Text),
             ("not regexp_like(s, k)", Date),
-            ("regexp_replace(k, 'd', s) = 'abc'", Text),
-            ("regexp_replace(k, 'd', 'x', k) = 'x'", Date),
+            ("regexp_replace(k, 'd', s) = 'abc'", Date),
+            ("regexp_replace(k, 'd', 'x', 1, 0, k) = 'x'", Date),
+            ("regexp_replace(k, 'd', 'x') = 'x'", Text),
+            ("k rlike 'd'", Text),
+            ("position('d', k) = 1", Text),
+            ("position('d', k, r) = 1", Edge),
+            ("ascii(k) = 1", Text),
             ("regexp_replace(s, k, 'x') = 'x'", Date),
             ("regexp_instr(k, 'd', r) > 0", Date),
             ("lpad(k, 3, 'x') = 'xxd'", Edge),
@@ -2518,7 +2692,6 @@ mod tests {
             ("dayofweek(z) = 1", Edge),
             ("to_char(d, 'YYYY') = '2024'", Edge),
             // Unknown here.
-            ("factorial(q) > 1", Date),
             ("chr(q) = 'a'", Date),
         ] {
             let sql = format!("select 1 from {t} where {condition}");
@@ -2702,10 +2875,14 @@ mod tests {
             ("y.s::varchar(3) = 'abc'", ", 3, true)", true),
             ("iff(y.q = 0, 0, 10 / y.q) > 1", "nullif", true),
             ("case when y.q > 0 then 10 / y.q end > 1", "nullif", true),
-            ("sqrt(y.q) > 1", "sqrt(CASE", true),
+            ("sqrt(y.q) > 1", "snowmock_try_sqrt(", true),
+            ("ln(y.q) > 0", "snowmock_try_ln(", true),
+            ("factorial(y.q) > 1", "snowmock_try_factorial(", true),
+            ("regexp_like(y.s, y.s)", "snowmock_try_regexp_like(", true),
+            ("regexp_like(y.s, 'a.*')", "regexp_like(", false),
             ("split_part(y.s, '-', y.q) = '05'", "nullif", true),
-            ("power(y.q, -1) > 0.1", "power(CASE", true),
-            ("power(y.q, y.id) > 0.1", "power(CASE", true),
+            ("power(y.q, -1) > 0.1", " power(", false),
+            ("power(y.q, y.id) > 0.1", "snowmock_try_power(", true),
             (
                 "coalesce(y.s::date, y.s::date) > '2024-05-01'",
                 "TRY_CAST",
@@ -2756,7 +2933,8 @@ mod tests {
             (sum(2), 1),
             (sum(20), 0),
             (format!("{}y.q{}", "sqrt(".repeat(2), ")".repeat(2)), 1),
-            (format!("{}y.q{}", "sqrt(".repeat(8), ")".repeat(8)), 0),
+            (format!("{}y.q{}", "sqrt(".repeat(8), ")".repeat(8)), 1),
+            (format!("{}y.q{}", "sqrt(".repeat(12), ")".repeat(12)), 0),
         ] {
             let sql = format!(
                 "select y.id from {y} y join (values (1), (2)) x(id) on y.id = x.id \
@@ -2976,27 +3154,29 @@ mod tests {
         );
     }
 
+    /// A copy of a value has as many nodes, but the test for whether it fails has
+    /// more for each level.
     #[test]
     fn a_large_copy_is_not_built_to_the_end() {
         let field = arrow::datatypes::Field::new("f", DataType::Float64, true);
         let schema = DFSchema::try_from(Schema::new(vec![field])).unwrap();
-        let sqrt = datafusion::functions::math::sqrt();
+        let sqrt = domains::functions().find(|f| f.name() == "sqrt").unwrap();
         let column = Expr::Column("f".into());
         let condition = (0..12).fold(column, |inner, _| sqrt.call(vec![inner]));
         let copy = EarlyCopy::new(&schema);
         assert!(copy.fits(&condition));
-        let tried = copy.tried(&condition).unwrap().data;
+        assert!(copy.fits(&copy.tried(&condition).unwrap().data));
+        let failed = copy.failed(&condition).unwrap().unwrap();
         assert!(copy.too_large.get());
+        // It stops with the call whose test is too large.
         let mut nodes = 0;
-        tried
+        failed
             .apply(|_| {
                 nodes += 1;
                 Ok(TreeNodeRecursion::Continue)
             })
             .unwrap();
-        // The last call that was copied has its argument twice.
-        assert!(nodes < 3 * LARGEST, "{nodes}");
-        assert_eq!(copy.failed(&condition).unwrap(), None);
+        assert!(nodes < 2 * LARGEST, "{nodes}");
     }
 
     /// With a copy below the join and without one.

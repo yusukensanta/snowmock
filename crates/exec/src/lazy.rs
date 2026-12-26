@@ -48,8 +48,9 @@ use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr, create_physical_expr};
 use datafusion::physical_expr_common::datum::apply_cmp;
 
+use crate::guard::EARLY;
 use crate::in_order::only;
-use crate::ltz;
+use crate::{chains, inside, ltz};
 
 /// How deep conditionals must be nested in an argument for it not to be repeated. With
 /// two, a call over one conditional, such as `COALESCE(COALESCE(a, b), c)`, is planned
@@ -234,7 +235,7 @@ impl ScalarUDFImpl for Conditional {
 /// `condition` in a form that is never NULL, so the engine doesn't look into it to tell
 /// whether a `CASE` can be NULL. Not a function: the engine's filter pushdown moves other
 /// conditions before one that calls a function, which they may rely on.
-fn hidden(condition: Expr) -> Expr {
+pub(crate) fn hidden(condition: Expr) -> Expr {
     let is_true = Expr::Literal(ScalarValue::from(true), None);
     binary_expr(condition, Operator::IsNotDistinctFrom, is_true)
 }
@@ -478,28 +479,115 @@ impl ScalarUDFImpl for Between {
 }
 
 /// `plan`, which is optimized, with each argument of the calls in it evaluated only for
-/// the rows that need it.
+/// the rows that need it, and so each side of the `AND`s and `OR`s inside expressions
+/// ([`inside`]).
 pub(crate) fn bind(plan: LogicalPlan, props: &ExecutionProps) -> Result<LogicalPlan> {
     let bound = plan.transform_up_with_subqueries(|node| {
-        let mut calls = false;
+        let Transformed {
+            data: node,
+            transformed: rewritten,
+            ..
+        } = chains::node_as_written(node)?;
+        // The scan only prunes with its filters.
+        let scan = matches!(node, LogicalPlan::TableScan(_));
+        let (mut calls, mut conditions) = (false, false);
+        // For each expression, whether the `AND`s and `OR`s that it starts with are
+        // [`crate::guard`]'s.
+        let mut guarded = Vec::new();
         node.apply_expressions(|e| {
+            let condition = match &node {
+                LogicalPlan::Filter(filter) => Some(&filter.predicate),
+                LogicalPlan::Join(join) => join.filter.as_ref(),
+                _ => None,
+            };
+            let is_guarded = condition.is_some_and(|condition| std::ptr::eq(condition, e));
             calls |= e.exists(|e| Ok(is_unbound(e)))?;
+            conditions |= !scan && has_conditions(e, is_guarded)?;
+            guarded.push(is_guarded);
             Ok(TreeNodeRecursion::Continue)
         })?;
-        if !calls {
-            return Ok(Transformed::no(node));
+        if !calls && !conditions {
+            return Ok(Transformed::new_transformed(node, rewritten));
         }
         let schema = ltz::input_schema(&node)?;
+        let mut guarded = guarded.into_iter();
         ltz::map_named(node, |e| {
-            e.transform_up(|e| match e {
+            let e = e.transform_up(|e| match e {
                 Expr::ScalarFunction(f) if is_lazy(&f) => {
                     Ok(Transformed::yes(bound(f, &schema, props)?))
                 }
                 e => Ok(Transformed::no(e)),
-            })
+            })?;
+            let is_guarded = guarded.next().unwrap_or(false);
+            if !conditions {
+                return Ok(e);
+            }
+            e.transform_data(|e| guard_conditions(e, is_guarded, &schema, props))
         })
     })?;
     Ok(bound.data)
+}
+
+fn is_and_or(expr: &Expr) -> bool {
+    matches!(expr, Expr::BinaryExpr(b) if matches!(b.op, Operator::And | Operator::Or))
+}
+
+/// Whether `expr` has an `AND` or `OR`, other than those it starts with if it `is_guarded`.
+pub(crate) fn has_conditions(expr: &Expr, is_guarded: bool) -> Result<bool> {
+    let mut found = false;
+    expr.apply(|e| {
+        if is_and_or(e) && is_guarded {
+            return Ok(TreeNodeRecursion::Continue);
+        }
+        found = found || e.exists(|e| Ok(is_and_or(e)))?;
+        Ok(TreeNodeRecursion::Jump)
+    })?;
+    Ok(found)
+}
+
+/// `expr` with the outermost expressions in it that hold an `AND` or `OR` with something
+/// to guard as calls of [`Lazy`]. If it `is_guarded`, those it starts with aren't looked at.
+fn guard_conditions(
+    expr: Expr,
+    is_guarded: bool,
+    schema: &DFSchema,
+    props: &ExecutionProps,
+) -> Result<Transformed<Expr>> {
+    if is_guarded {
+        return expr.transform_down(|e| {
+            if is_and_or(&e) {
+                return Ok(Transformed::no(e));
+            }
+            let mut side = guard_conditions(e, false, schema, props)?;
+            side.tnr = TreeNodeRecursion::Jump;
+            Ok(side)
+        });
+    }
+    expr.transform_down(|e| {
+        // A copy of a condition below a join doesn't fail.
+        if matches!(&e, Expr::ScalarFunction(f) if f.func.name() == EARLY) {
+            return Ok(Transformed::new(e, false, TreeNodeRecursion::Jump));
+        }
+        // The whole `CASE`, as its type depends on the form of its conditions.
+        let holds =
+            is_and_or(&e) || matches!(e, Expr::Case(_)) || !std::ptr::eq(shown(&e), &raw const e);
+        if !holds {
+            return Ok(Transformed::no(e));
+        }
+        let mut guarded = None;
+        // What the engine can't plan fails later, with its message.
+        if has_conditions(&e, false)?
+            && let Ok((planned, read, inputs)) = planned(e.clone(), schema, props)
+            && let Some(inner) = inside::guarded(&planned, &read)?
+        {
+            let field = planned.return_field(&read)?;
+            let lazy = Lazy::new(inner, field, read, e.is_volatile());
+            guarded = Some(ScalarUDF::from(lazy).call(inputs));
+        }
+        let transformed = guarded.is_some();
+        let e = guarded.unwrap_or(e);
+        Ok(Transformed::new(e, transformed, TreeNodeRecursion::Jump))
+    })
 }
 
 fn is_unbound(expr: &Expr) -> bool {
@@ -514,10 +602,24 @@ fn is_lazy(call: &ScalarFunction) -> bool {
 
 /// `call` as a call of [`Lazy`] with the columns and subqueries in it.
 fn bound(call: ScalarFunction, schema: &DFSchema, props: &ExecutionProps) -> Result<Expr> {
+    let volatile = call.args.iter().any(Expr::is_volatile);
+    let (planned, schema, inputs) = planned(Expr::ScalarFunction(call), schema, props)?;
+    let field = planned.return_field(&schema)?;
+    let planned = inside::guarded(&planned, &schema)?.unwrap_or(planned);
+    let lazy = Lazy::new(planned, field, schema, volatile);
+    Ok(ScalarUDF::from(lazy).call(inputs))
+}
+
+/// The physical form of `expr`, which reads `schema`, over only the columns and subqueries
+/// in it: those are the second and third.
+fn planned(
+    expr: Expr,
+    schema: &DFSchema,
+    props: &ExecutionProps,
+) -> Result<(Arc<dyn PhysicalExpr>, SchemaRef, Vec<Expr>)> {
     let mut inputs: Vec<Expr> = Vec::new();
     let mut fields = Vec::new();
-    let volatile = call.args.iter().any(Expr::is_volatile);
-    let call = Expr::ScalarFunction(call).transform_down(|e| match e {
+    let expr = expr.transform_down(|e| match e {
         Expr::Column(column) => {
             let (qualifier, field) = schema.qualified_field_from_column(&column)?;
             let field = (qualifier.cloned(), Arc::clone(field));
@@ -540,16 +642,16 @@ fn bound(call: ScalarFunction, schema: &DFSchema, props: &ExecutionProps) -> Res
     })?;
     let schema = DFSchema::new_with_metadata(fields, std::collections::HashMap::new())?;
     let planned = create_physical_expr(
-        &call.data,
+        &expr.data,
         &schema,
         props,
         &PhysicalPlanningContext::default(),
     )?;
-    let lazy = Lazy::new(planned, Arc::clone(schema.inner()), volatile)?;
-    Ok(ScalarUDF::from(lazy).call(inputs))
+    Ok((planned, Arc::clone(schema.inner()), inputs))
 }
 
-/// A call whose arguments are planned, for rows of `schema`.
+/// A call whose arguments are planned, for rows of `schema`, or an expression that
+/// [`inside`] has guarded.
 #[derive(Debug, Eq)]
 pub(crate) struct Lazy {
     call: Arc<dyn PhysicalExpr>,
@@ -579,8 +681,12 @@ impl Hash for Lazy {
 }
 
 impl Lazy {
-    fn new(call: Arc<dyn PhysicalExpr>, schema: SchemaRef, volatile: bool) -> Result<Self> {
-        let field = call.return_field(&schema)?;
+    fn new(
+        call: Arc<dyn PhysicalExpr>,
+        field: FieldRef,
+        schema: SchemaRef,
+        volatile: bool,
+    ) -> Self {
         let reads = |arg: &Arc<dyn PhysicalExpr>| {
             let columns = collect_columns(arg);
             let mut columns: Vec<_> = columns.iter().map(PhysicalColumn::index).collect();
@@ -593,13 +699,13 @@ impl Lazy {
         } else {
             Volatility::Immutable
         };
-        Ok(Self {
+        Self {
             call,
             schema,
             field,
             columns,
             signature: Signature::user_defined(volatility),
-        })
+        }
     }
 
     /// The call that `call` stands for, and the schema that it reads.
@@ -608,11 +714,11 @@ impl Lazy {
         Some((&lazy.call, &lazy.schema))
     }
 
-    fn planned(&self) -> Result<&ScalarFunctionExpr> {
-        let Some(call) = self.call.downcast_ref() else {
-            return internal_err!("not a call: {}", self.call);
-        };
-        Ok(call)
+    /// The call, unless this is a guarded expression.
+    fn planned(&self) -> Option<&ScalarFunctionExpr> {
+        self.call
+            .downcast_ref::<ScalarFunctionExpr>()
+            .filter(|call| matches!(call.name(), "coalesce" | "nvl" | BETWEEN))
     }
 }
 
@@ -646,7 +752,9 @@ impl ScalarUDFImpl for Lazy {
             inputs.collect::<Result<_>>()?,
             &RecordBatchOptions::new().with_row_count(Some(count)),
         )?;
-        let call = self.planned()?;
+        let Some(call) = self.planned() else {
+            return self.call.evaluate(&batch);
+        };
         let evaluate = |at: usize, rows: Option<&UInt32Array>| match rows {
             Some(rows) => call.args()[at].evaluate(&only(&batch, rows, &self.columns[at])?),
             None => call.args()[at].evaluate(&batch),
