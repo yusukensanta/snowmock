@@ -11,14 +11,23 @@
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, StringArray};
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion::common::internal_err;
 use datafusion::error::Result;
 use datafusion::logical_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    Volatility,
 };
 use snowmock_core::{SfError, SfResult};
 
 use crate::int_args::sf;
+
+fn is_text(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null
+    )
+}
 
 pub(crate) fn function() -> ScalarUDF {
     ScalarUDF::from(LikeEscape {
@@ -43,6 +52,12 @@ fn translate(pattern: &str, escape: char) -> SfResult<String> {
                 "a LIKE pattern that ends in its escape character",
             ));
         };
+        if plain == escape && !escape.is_ascii() {
+            // Snowflake refuses it in some patterns (`100049`).
+            return Err(SfError::not_supported(
+                "a LIKE pattern in which a non-ASCII escape character escapes itself",
+            ));
+        }
         if matches!(plain, '%' | '_' | '\\') {
             translated.push('\\');
         }
@@ -79,11 +94,28 @@ impl ScalarUDFImpl for LikeEscape {
     }
 
     fn return_type(&self, _: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Utf8)
+        internal_err!("{} has its type from its arguments", self.name())
+    }
+
+    /// A constant that is no single character fails here, rows or no rows.
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        if let Some(Some(text)) = args.scalar_arguments.get(1)
+            && let Some(Some(text)) = text.try_as_str()
+        {
+            character(text).map_err(sf)?;
+        }
+        // A pattern of another type stays, for `LIKE` to refuse it.
+        let pattern = args.arg_fields.first().map(|field| field.data_type());
+        let result = match pattern {
+            Some(other) if !is_text(other) => other.clone(),
+            _ => DataType::Utf8,
+        };
+        Ok(Arc::new(Field::new(self.name(), result, true)))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let rows = args.number_rows;
+        let kept = !args.return_field.data_type().eq(&DataType::Utf8);
         let [patterns, escapes] = ColumnarValue::values_to_arrays(&args.args)?
             .try_into()
             .map_err(|_| {
@@ -91,6 +123,9 @@ impl ScalarUDFImpl for LikeEscape {
                     "snowmock_like_escape takes two arguments",
                 ))
             })?;
+        if kept {
+            return Ok(ColumnarValue::Array(patterns));
+        }
         let text = |array: &ArrayRef| arrow::compute::cast(array, &DataType::Utf8);
         let (patterns, escapes) = (text(&patterns)?, text(&escapes)?);
         let (patterns, escapes) = (patterns.as_string::<i32>(), escapes.as_string::<i32>());

@@ -81,7 +81,6 @@ ok
 
 > SELECT 'a^_b' AS p, 'a_b' LIKE p ESCAPE '^' AS m
 [{"M":true,"P":"a^_b"}]
-snowmock: ERR SNOWMOCK-0001
 
 > SELECT 'a%' AS p, 'abc' ILIKE p AS m, 'A' || p AS n
 [{"M":true,"N":"Aa%","P":"a%"}]

@@ -33,3 +33,13 @@ invalid value [''] for parameter 'escape'
 > SELECT 'abc' LIKE 'ab^' ESCAPE '^' t
 [{"T":false}]
 snowmock: ERR SNOWMOCK-0001
+
+> SELECT v LIKE p ESCAPE 'ab' FROM ~l WHERE v = 'none'
+ERR 1008 22023 SQL compilation error:
+invalid value ['ab'] for parameter 'escape'
+
+> SELECT 'a' LIKE x'61' ESCAPE '^' a
+ERR 1044 42P13 SQL compilation error: error line 1 at position 11
+Invalid argument types for function 'LIKE': (VARCHAR(1), BINARY(1), VARCHAR(1))
+snowmock: ERR 1044 42P13 SQL compilation error: error line 0 at position 0
+Invalid argument types for function 'LIKE': (VARCHAR(1), BINARY(8388608))
