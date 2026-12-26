@@ -141,6 +141,7 @@ Options of `COPY INTO <location>`: `FILE_FORMAT`, `HEADER`, `SINGLE`, `OVERWRITE
 - With `DATE_FORMAT`, `TIME_FORMAT` or `TIMESTAMP_FORMAT` in a file format, a transformation that computes a value or writes a cast is `SNOWMOCK-0001`: Snowflake reads a cast by the session's format and a field by the file format's. A JSON string that the format doesn't read is `Failed to cast variant value "…" to DATE`; Snowflake's message is `Can't parse '…' as date with format '…'`. So is a column that the statement leaves out and whose `DEFAULT` reads a text as a date or a time, which Snowflake reads by the session's format (2026-12-26). Unloading and Parquet files refuse these options.
 - `TRUNCATECOLUMNS` and `ENFORCE_LENGTH = FALSE` work for CSV files without expressions or casts in a transformation, and are `SNOWMOCK-0001` otherwise.
 - A query over a stage, a `GET` or `INFER_SCHEMA` that has listed a file and finds it removed (`REMOVE`, `PURGE`) lists once more and answers as of then. A file that is listed and can't be read is `091016`, never fewer rows; a `GET` of it gets an HTTP error. The race isn't recorded on Snowflake (#700).
+- A `FIELD_DELIMITER` of several characters splits as recorded. In a `VALIDATION_MODE` of such a file Snowflake counts lines differently (every record on line 1 in one recording); snowmock counts them as for one character. A delimiter written by its codes (`0x7c`) is `SNOWMOCK-0001`.
 
 ## Recorded on Snowflake
 
