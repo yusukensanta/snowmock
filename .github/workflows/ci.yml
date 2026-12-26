@@ -309,7 +309,7 @@ jobs:
         id: driver
         with:
           path: clients/jdbc/target
-          key: jdbc-driver-${{ hashFiles('clients/jdbc/pom.xml') }}
+          key: jdbc-driver-${{ hashFiles('clients/jdbc/pom.xml', 'clients/jdbc/driver.sha256') }}
       - run: ./run.sh
         working-directory: clients/jdbc
         env:
