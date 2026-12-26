@@ -304,8 +304,6 @@ impl CatalogExec<'_> {
             0
         };
         let query = expanded.as_ref().and_then(Expanded::query).unwrap_or(query);
-        let pivoted = self.with_pivot_values(query, action, target, depth)?;
-        let query = pivoted.as_ref().unwrap_or(query);
         let mut names: Vec<(ObjName, [String; 3])> = Vec::new();
         let mut inputs: Vec<TableInput> = Vec::new();
         for name in Self::catalog_tables(query) {
@@ -346,6 +344,20 @@ impl CatalogExec<'_> {
         }
         let staged = self.with_staged(query, depth, &mut names, &mut inputs)?;
         let query = staged.as_ref().and_then(Expanded::query).unwrap_or(query);
+        let pivoted = self.with_pivot_values(query, &names, &inputs, depth)?;
+        let query = pivoted.as_ref().unwrap_or(query);
+        let sql = self.engine_sql(query, &names, &inputs, depth)?;
+        Ok((sql, inputs))
+    }
+
+    /// The engine's SQL of `query`, whose tables `names` resolves to `inputs`.
+    fn engine_sql(
+        &self,
+        query: &SqlQuery,
+        names: &[(ObjName, [String; 3])],
+        inputs: &[TableInput],
+        depth: usize,
+    ) -> SfResult<String> {
         let resolve = |name: &ObjName| {
             names
                 .iter()
@@ -372,16 +384,18 @@ impl CatalogExec<'_> {
                 query.render_checked(&resolve, &columns)
             })??
         };
-        Ok((sql, inputs))
+        Ok(sql)
     }
 
     /// `query` with the values of its `PIVOT`s over `ANY` and over a subquery,
-    /// read from the data now.
+    /// read from the data now: from the tables that the statement itself reads,
+    /// in the versions that it reads.
+    #[inline(never)]
     fn with_pivot_values(
         &self,
         query: &SqlQuery,
-        action: &str,
-        target: Option<&TableInput>,
+        names: &[(ObjName, [String; 3])],
+        inputs: &[TableInput],
         depth: usize,
     ) -> SfResult<Option<SqlQuery>> {
         let mut filled: Option<SqlQuery> = None;
@@ -390,10 +404,12 @@ impl CatalogExec<'_> {
             let Some(values) = on_stack(depth, || current.pivot_values())?? else {
                 return Ok(filled);
             };
-            let (sql, tables) = self.prepare(&values.query, action, target)?;
-            let planning = self.planning(stack_for(&sql, &tables));
+            let sql = self.engine_sql(&values.query, names, inputs, depth)?;
+            let planning = self.planning(stack_for(&sql, inputs));
             let time = self.statement_time();
-            let result = self.engine.query_as(&sql, tables, time, planning)?;
+            let result = self
+                .engine
+                .query_as(&sql, inputs.to_vec(), time, planning)?;
             if result.columns.len() != 1 {
                 return Err(snowmock_sql::pivot_columns_error(result.columns.len()));
             }

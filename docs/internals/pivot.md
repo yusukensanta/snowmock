@@ -40,6 +40,9 @@ For `ANY` and subqueries the service first runs a query for the values (`dynamic
 ## Differences
 
 - Without `ORDER BY`, the values of `ANY` and of a subquery come in ascending order with `NULL` last. Snowflake's order then isn't guaranteed.
+- Random values and sequences in the source or a `WITH` query it reads are refused with `ANY` and subqueries, whose values are read apart from the rows.
+- Describing a statement whose values depend on a bind that isn't given reads them with `NULL`: it can report fewer columns, or fail with `001146`.
+- A subquery of the `IN` list can't have a `WITH` of a name that a `WITH` around the `PIVOT` has.
 - A view over `ANY` or a subquery describes the columns that its data gave when it was described.
 - Number literals in a subquery that `UNPIVOT` reads are of one type here (`SELECT 1 a, 100 b`), where Snowflake gives each the precision of its digits and fails.
 - The rows of `UNPIVOT` can come in another order without an `ORDER BY`.

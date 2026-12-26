@@ -15,6 +15,7 @@ use sqlparser::ast::{
 };
 
 use crate::ctes::Ctes;
+use crate::merge::is_volatile;
 use crate::pivot::{number, string_name, template};
 use crate::query::SqlQuery;
 
@@ -302,6 +303,12 @@ impl SqlQuery {
             with.recursive = recursive;
             with.cte_tables = all;
             query.with = Some(with);
+        }
+        // The values are read apart from the rows, so both have to be the same.
+        if is_volatile(&query) {
+            return Err(SfError::not_supported(
+                "PIVOT over ANY or a subquery with random values or sequences",
+            ));
         }
         let mut values = self.clone();
         *values.query_mut() = query;
