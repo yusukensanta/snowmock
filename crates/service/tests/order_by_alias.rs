@@ -124,3 +124,18 @@ fn the_result_has_the_alias_as_its_name() {
         assert_eq!(names, ["K", "M", "C"], "{sql}");
     }
 }
+
+#[test]
+fn names_in_calls_and_subqueries_stay() {
+    let (svc, token) = session();
+    for sql in [
+        "select k, k + 1, max(k) from q group by k order by max(k)",
+        "select k, max(k) from q group by k order by min(k), 1",
+        "select k, k + 1 from q group by k order by 1, (select max(k) from q)",
+        "select k, k + 1 from q group by k order by sum(k) over (), k",
+        "select k, k + 1 from q order by (select max(k) from q), k",
+    ] {
+        let out = svc.execute(&token, sql);
+        assert_eq!(out.map(|o| o.rows.len()).ok(), Some(3), "{sql}");
+    }
+}

@@ -298,16 +298,26 @@ impl VisitorMut for Wrap {
 /// from it, where Snowflake sorts by the alias. The result has the alias's name
 /// all the same ([`crate::column_name`]).
 ///
-/// Only for the statement's own query: what reads a subquery needs its names.
+/// Only for the statement's own query (what reads a subquery needs its names),
+/// only with a `GROUP BY` (without one the engine sorts by the alias), and only
+/// for sort keys of names, constants, operators and casts: a name in a call or a
+/// subquery is the column, or no name at all.
 pub(crate) fn sort_by_alias(query: &mut Query) {
     let SetExpr::Select(select) = query.body.as_mut() else {
         return;
     };
+    let grouped = match &select.group_by {
+        GroupByExpr::All(_) => true,
+        GroupByExpr::Expressions(by, _) => !by.is_empty(),
+    };
     let Some(OrderByKind::Expressions(by)) = query.order_by.as_mut().map(|o| &mut o.kind) else {
         return;
     };
+    if !grouped {
+        return;
+    }
     let mut aliases: Vec<String> = Vec::new();
-    for order in by.iter() {
+    for order in by.iter().filter(|order| plain(&order.expr)) {
         if let Expr::Value(value) = &order.expr
             && let Value::Number(n, _) = &value.value
         {
@@ -353,7 +363,7 @@ pub(crate) fn sort_by_alias(query: &mut Query) {
         // No other name has a `0` after the separator.
         alias.value = format!("{name}{}0", crate::query::REPEAT);
         let renamed = alias.clone();
-        for order in by.iter_mut() {
+        for order in by.iter_mut().filter(|order| plain(&order.expr)) {
             let _ = visit_expressions_mut(&mut order.expr, |e| {
                 if matches!(e, Expr::Identifier(id) if id.value == name) {
                     *e = Expr::Identifier(renamed.clone());
@@ -361,6 +371,18 @@ pub(crate) fn sort_by_alias(query: &mut Query) {
                 ControlFlow::<()>::Continue(())
             });
         }
+    }
+}
+
+/// Whether every name in `expr` is read as a value of the row.
+fn plain(expr: &Expr) -> bool {
+    match expr {
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Value(_) => true,
+        Expr::Nested(inner)
+        | Expr::UnaryOp { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. } => plain(inner),
+        Expr::BinaryOp { left, right, .. } => plain(left) && plain(right),
+        _ => false,
     }
 }
 
