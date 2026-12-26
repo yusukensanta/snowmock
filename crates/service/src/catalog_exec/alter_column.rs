@@ -57,13 +57,31 @@ pub(super) fn alter_columns(
                 "Not null constraint does not exist for column '{column}'"
             )),
             ColumnAction::DropNotNull => found.nullable = true,
+            // Also without one, and when the rows are gone since. A rollback
+            // can bring back rows from before a column that was added to an
+            // empty table.
+            ColumnAction::DropDefault
+                if found.added_to_rows
+                    || partitions
+                        .iter()
+                        .any(|p| p.row_count > 0 && stats(found, p).is_none()) =>
+            {
+                return Err(SfError::new(
+                    "001484",
+                    "42601",
+                    format!(
+                        "Dropping default value is not allowed for column '{column}' because the column was added after table was created."
+                    ),
+                ));
+            }
             ColumnAction::DropDefault if found.identity.is_some() => found.identity = None,
-            ColumnAction::DropDefault => match found.default.take() {
-                Some(default) => found.dropped_default = Some(default),
-                None => idle.push(format!(
-                    "Default constraint does not exist for column '{column}'"
-                )),
-            },
+            ColumnAction::DropDefault => {
+                if found.default.take().is_none() {
+                    idle.push(format!(
+                        "Default constraint does not exist for column '{column}'"
+                    ));
+                }
+            }
             ColumnAction::SetDefault { sequence } => {
                 // A column that reads a sequence can get another one, which
                 // isn't recorded.
@@ -116,11 +134,7 @@ fn has_null(column: &ColumnDef, partitions: &[PartitionMeta]) -> bool {
             Some(stats) => stats.null_count > 0,
             // Written before the column: its default, if it had one.
             // Only a constant is known not to be NULL.
-            None => !column
-                .default
-                .as_deref()
-                .or(column.dropped_default.as_deref())
-                .is_some_and(is_constant),
+            None => !column.default.as_deref().is_some_and(is_constant),
         })
 }
 
@@ -202,7 +216,7 @@ fn all_fit(column: &ColumnDef, digits: usize, partitions: &[PartitionMeta]) -> S
     for partition in partitions.iter().filter(|p| p.row_count > 0) {
         let Some(stats) = stats(column, partition) else {
             // Rows from before the column hold its default.
-            if column.default.is_some() || column.dropped_default.is_some() {
+            if column.default.is_some() {
                 return Err(SfError::not_supported(
                     "ALTER COLUMN to a lower precision of a column added with a default",
                 ));

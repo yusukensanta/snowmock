@@ -129,7 +129,6 @@ fn spec(t: &Table) -> Vec<ColumnSpec> {
             fill: c
                 .default
                 .clone()
-                .or_else(|| c.dropped_default.clone())
                 .filter(|d| snowmock_catalog::sequence::default_sequence(d).is_none()),
         })
         .collect()
