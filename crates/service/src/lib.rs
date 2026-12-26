@@ -642,11 +642,17 @@ impl Bind {
             "REAL" => SfType::Float,
             "TEXT" => SfType::TEXT,
             "BOOLEAN" => SfType::Boolean,
+            "TIMESTAMP_NTZ" => SfType::TimestampNtz { scale: 9 },
+            "TIMESTAMP_LTZ" => SfType::TimestampLtz { scale: 9 },
+            "TIMESTAMP_TZ" => SfType::TimestampTz { scale: 9 },
             other => return Err(SfError::not_supported(format!("bind type {other}"))),
         };
         let Some(text) = value else {
             return Ok((ty, Value::Null));
         };
+        if self.bind_type.starts_with("TIMESTAMP") {
+            return bound_timestamp(ty, text).map(|value| (ty, value));
+        }
         let value = match ty {
             SfType::Float => Value::Float(text.trim().parse().map_err(|_| bad())?),
             SfType::Boolean => match text.trim().to_ascii_lowercase().as_str() {
@@ -676,6 +682,30 @@ impl Bind {
         };
         Ok((ty, value))
     }
+}
+
+/// The value of a bind of the timestamp type `ty`: the nanoseconds since 1970 (of the
+/// wall clock for a `TIMESTAMP_NTZ`), and for a `TIMESTAMP_TZ` after a space the minutes
+/// east of UTC and 1440. This is what the drivers send.
+fn bound_timestamp(ty: SfType, text: &str) -> SfResult<Value> {
+    let refused = || SfError::not_supported(format!("the bind '{text}' of type {ty}"));
+    let nanos = |text: &str| text.parse::<i64>().map(i128::from).map_err(|_| refused());
+    Ok(match ty {
+        SfType::TimestampNtz { .. } => Value::TimestampNtz(nanos(text)?),
+        SfType::TimestampLtz { .. } => Value::TimestampLtz(nanos(text)?),
+        _ => {
+            // Without an offset it isn't known which one Snowflake gives it.
+            let (at, offset) = text.split_once(' ').ok_or_else(refused)?;
+            let offset: i16 = offset.trim().parse().map_err(|_| refused())?;
+            if !(0..=2880).contains(&offset) {
+                return Err(refused());
+            }
+            Value::TimestampTz {
+                nanos: nanos(at)?,
+                offset_minutes: offset - 1440,
+            }
+        }
+    })
 }
 
 /// The session for a token that does not exist (never issued, or closed).
@@ -10230,6 +10260,100 @@ mod tests {
             ]
         );
         assert!(out.columns[2].nullable);
+    }
+
+    /// The forms of the Python connector's `to_snowflake_bindings`.
+    #[test]
+    fn timestamps_are_bound() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "create database d");
+        run(
+            &svc,
+            &token,
+            "create table t (id int, z timestamp_tz, l timestamp_ltz, n timestamp_ntz)",
+        );
+        let at = 1_714_959_489_123_456_000;
+        let zoned = |nanos, offset_minutes| Value::TimestampTz {
+            nanos,
+            offset_minutes,
+        };
+        let binds: BTreeMap<usize, Bind> = [
+            (
+                1,
+                Bind::new("TIMESTAMP_TZ", Some("1714959489123456000 1770")),
+            ),
+            (2, Bind::new("TIMESTAMP_LTZ", Some("1714959489123456000"))),
+            (3, Bind::new("TIMESTAMP_NTZ", Some("-1"))),
+            (4, Bind::new("TIMESTAMP_TZ", None)),
+        ]
+        .into();
+        let row = vec![
+            zoned(at, 330),
+            Value::TimestampLtz(at),
+            Value::TimestampNtz(-1),
+        ];
+        let out = svc
+            .execute_with_binds(&token, "select ? a, ? b, ? c, ? d", &binds)
+            .unwrap();
+        assert_eq!(out.rows[0][..3], row);
+        assert_eq!(out.rows[0][3], Value::Null);
+        let types: Vec<String> = out.columns.iter().map(|c| c.ty.to_string()).collect();
+        assert_eq!(
+            types,
+            [
+                "TIMESTAMP_TZ(9)",
+                "TIMESTAMP_LTZ(9)",
+                "TIMESTAMP_NTZ(9)",
+                "TIMESTAMP_TZ(9)"
+            ]
+        );
+
+        let insert = "insert into t values (1, ?, ?, ?)";
+        svc.execute_with_binds(&token, insert, &binds).unwrap();
+        // Array binds, with a NULL and another offset.
+        let array = |ty: &str, values: [Option<&str>; 3]| {
+            Bind::array(ty, values.map(|v| v.map(String::from)).to_vec())
+        };
+        let arrays: BTreeMap<usize, Bind> = [
+            (1, array("FIXED", [Some("2"), Some("3"), Some("4")])),
+            (
+                2,
+                array(
+                    "TIMESTAMP_TZ",
+                    [Some("1714959489123456789 1230"), None, Some("0 1440")],
+                ),
+            ),
+        ]
+        .into();
+        svc.execute_with_binds(&token, "insert into t (id, z) values (?, ?)", &arrays)
+            .unwrap();
+        let rows = run(&svc, &token, "select z from t order by id").rows;
+        assert_eq!(
+            rows,
+            [
+                vec![zoned(at, 330)],
+                vec![zoned(at + 789, -210)],
+                vec![Value::Null],
+                vec![zoned(0, 0)],
+            ]
+        );
+        assert_eq!(
+            run(&svc, &token, "select z, l, n from t where id = 1").rows,
+            [row]
+        );
+        let found = svc.execute_with_binds(&token, "select id from t where z = ?", &binds);
+        assert_eq!(found.unwrap().rows.len(), 1);
+
+        for (ty, value) in [
+            ("TIMESTAMP_TZ", "1714959489123456000"),
+            ("TIMESTAMP_TZ", "1 9999"),
+            ("TIMESTAMP_NTZ", "2024-01-01"),
+        ] {
+            let bind = [(1, Bind::new(ty, Some(value)))].into();
+            let error = svc.execute_with_binds(&token, "select ?", &bind);
+            assert_eq!(error.unwrap_err().error.code, "SNOWMOCK-0001", "{value}");
+        }
     }
 
     #[test]
