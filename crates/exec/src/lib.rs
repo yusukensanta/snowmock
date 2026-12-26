@@ -30,6 +30,7 @@ mod chains;
 mod coerce;
 mod concat;
 mod correlated;
+mod date_compare;
 mod date_part;
 mod date_trunc;
 mod decimal_step;
@@ -1091,6 +1092,7 @@ async fn plan(
             }
             Ok(p)
         })
+        .and_then(|p| date_compare::rewrite(p, &time.time_zone))
         .and_then(|p| ltz::rewrite(p, &as_text::Rule::new(time), &types))
         .and_then(format_funcs::with_fractions)
         .and_then(|p| as_text::exact_cells(p, columns, &types, &time.formats))
