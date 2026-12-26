@@ -135,7 +135,7 @@ snow stage copy -c snowmock people.csv @d.s.files
 snow object list table -c snowmock --database d --schema s
 ```
 
-`snow stage execute` runs files of plain SQL statements (no `-D` variables, which need templates). Not working yet: `snow object create` (the REST API under `/api/v2`, #889), and `snow sql --format json` or `json_ext` of a `BINARY` value, on which `snow` fails because snowmock answers in the JSON result format.
+`snow stage execute` runs files of plain SQL statements (no `-D` variables, which need templates). Not working yet: `snow object create` (the REST API under `/api/v2`, #889), and `snow sql --format json` or `json_ext` of a `BINARY` value, on which `snow` fails because snowmock answers in the JSON result format (#880).
 
 ## What works
 
