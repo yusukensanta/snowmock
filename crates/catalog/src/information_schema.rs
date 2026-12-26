@@ -70,6 +70,16 @@ pub const VIEWS: &[View] = &[
         columns: columns::TABLE_CONSTRAINTS,
     },
     View {
+        name: "APPLICABLE_ROLES",
+        docs: "https://docs.snowflake.com/en/sql-reference/info-schema/applicable_roles",
+        columns: columns::APPLICABLE_ROLES,
+    },
+    View {
+        name: "ENABLED_ROLES",
+        docs: "https://docs.snowflake.com/en/sql-reference/info-schema/enabled_roles",
+        columns: columns::ENABLED_ROLES,
+    },
+    View {
         name: "DATABASES",
         docs: "https://docs.snowflake.com/en/sql-reference/info-schema/databases",
         columns: columns::DATABASES,
@@ -120,7 +130,6 @@ pub const VIEWS: &[View] = &[
 /// (<https://docs.snowflake.com/en/sql-reference/info-schema>). A query over
 /// one of them fails as not supported, not as a name that doesn't exist.
 const NOT_YET: &[&str] = &[
-    "APPLICABLE_ROLES",
     "APPLICATION_CONFIGURATIONS",
     "APPLICATION_SPECIFICATIONS",
     "CHECK_CONSTRAINTS",
@@ -132,7 +141,6 @@ const NOT_YET: &[&str] = &[
     "CORTEX_SEARCH_SERVICE_SCORING_PROFILES",
     "CURRENT_PACKAGES_POLICY",
     "ELEMENT_TYPES",
-    "ENABLED_ROLES",
     "EVENT_TABLES",
     "EXTERNAL_TABLES",
     "FIELDS",
@@ -208,9 +216,9 @@ impl Row {
         self.set(name, value.map_or(Value::Null, Value::text))
     }
 
-    /// A comment: NULL when there is none, or an empty one.
+    /// A comment: NULL when there is none. An empty one stays (recorded 2026-12-26).
     fn comment(self, comment: Option<&str>) -> Self {
-        self.optional("COMMENT", comment.filter(|c| !c.is_empty()))
+        self.optional("COMMENT", comment)
     }
 
     fn at(self, name: &str, at: Timestamp) -> Self {
@@ -243,7 +251,9 @@ impl Row {
 }
 
 /// The rows of `view` in `database`: one for each object of the database,
-/// ordered by schema and name (Snowflake promises no order).
+/// ordered by schema and name (Snowflake promises no order). The rows of
+/// `APPLICABLE_ROLES` and `ENABLED_ROLES` depend on the session, which knows
+/// them.
 ///
 /// # Errors
 /// Metadata store failures.

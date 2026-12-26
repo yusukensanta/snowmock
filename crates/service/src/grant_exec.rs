@@ -501,15 +501,7 @@ impl CatalogExec<'_> {
     /// A role can't be granted to itself or to a role below it.
     fn check_hierarchy(&self, child: &str, parent: &str) -> SfResult<()> {
         let grants = self.store.grants()?;
-        let edges: Vec<(&str, &str)> = grants
-            .iter()
-            .filter_map(|g| match (&g.on, &g.grantee) {
-                (Securable::Object(key), Grantee::Role(parent)) if key.kind == ROLE => {
-                    Some((key.name.as_str(), parent.as_str()))
-                }
-                _ => None,
-            })
-            .collect();
+        let edges = role_grants(&grants);
         if roles::would_cycle(&edges, child, parent) {
             return Err(SfError::new(
                 "003010",
@@ -1060,6 +1052,15 @@ fn ownership_row(
         row.push(Value::text(ROLE));
     }
     row
+}
+
+/// The grants of a role to a role, as `(child, parent)`.
+pub(crate) fn role_grants(grants: &[Grant]) -> Vec<(&str, &str)> {
+    let edges = grants.iter().filter_map(|g| match &g.grantee {
+        Grantee::Role(parent) => Some((granted_role(g)?, parent.as_str())),
+        Grantee::User(_) => None,
+    });
+    edges.collect()
 }
 
 /// The roles granted to a user, by name.
@@ -2184,6 +2185,36 @@ mod tests {
         f.run("rollback");
         assert_eq!(f.run("select id from t").rows.len(), 1);
         assert_eq!(f.rows("show grants on t", &["grantee_name"]), ["R"]);
+    }
+
+    #[test]
+    fn the_information_schema_has_the_roles_of_the_session() {
+        let f = Fixture::new();
+        let rows = |sql: &str| {
+            let rows = f.run(sql).rows;
+            let text = |v: &Value| match v {
+                Value::Text(s) => s.clone(),
+                _ => "-".to_string(),
+            };
+            let rows = rows.iter().map(|r| r.iter().map(text).collect::<Vec<_>>());
+            rows.map(|r| r.join("|")).collect::<Vec<_>>().join(" ")
+        };
+        let enabled = "select * from db.information_schema.enabled_roles order by 1";
+        assert_eq!(rows(enabled), "PUBLIC|- SYSADMIN|-");
+        f.run("grant role r to role r2");
+        f.run("grant role r2 to user tester");
+        f.run("grant role sysadmin to role r");
+        f.run("use role r2");
+        assert_eq!(rows(enabled), "PUBLIC|- R|SYSADMIN R2|SYSADMIN SYSADMIN|-");
+        assert_eq!(
+            rows("select * from db.information_schema.applicable_roles order by 1, 2"),
+            "R|SYSADMIN|-|NO R2|R|SYSADMIN|NO TESTER|PUBLIC|-|NO TESTER|R2|SYSADMIN|NO"
+        );
+        f.run("use role accountadmin");
+        assert_eq!(
+            rows("select role_name from db.information_schema.enabled_roles order by 1"),
+            "ACCOUNTADMIN PUBLIC SECURITYADMIN SYSADMIN USERADMIN"
+        );
     }
 
     #[test]

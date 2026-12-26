@@ -6,13 +6,21 @@
 //! table that lives as long as the statement (`snowmock-exec`, `held.rs`).
 //! From there on a view is filtered, joined and sorted like any table.
 
+use std::collections::BTreeSet;
+
+use snowmock_catalog::grant::{ROLE, account_key};
 use snowmock_catalog::information_schema::{self, SCHEMA};
 use snowmock_catalog::{CreateMode, already_exists, model::does_not_exist};
-use snowmock_core::{SfError, SfResult};
+use snowmock_core::{SfError, SfResult, Value};
 use snowmock_exec::{ColumnSpec, TableInput};
+use snowmock_governance::roles;
 use snowmock_sql::ObjName;
 
 use crate::catalog_exec::{CatalogExec, Output};
+use crate::grant_exec::{role_grants, roles_of};
+
+/// The role that every user and every role has.
+const PUBLIC_ROLE: &str = "PUBLIC";
 
 /// Snowflake's error for a name in a query that is no table and no view.
 pub(crate) fn missing(name: &ObjName) -> SfError {
@@ -98,7 +106,11 @@ impl CatalogExec<'_> {
                 missing(name)
             });
         };
-        let rows = information_schema::rows(self.store, &database, definition)?;
+        let rows = match definition.name {
+            "APPLICABLE_ROLES" => self.applicable_roles()?,
+            "ENABLED_ROLES" => self.enabled_roles()?,
+            _ => information_schema::rows(self.store, &database, definition)?,
+        };
         let columns = definition
             .columns
             .iter()
@@ -116,6 +128,53 @@ impl CatalogExec<'_> {
         let input = held.input.clone();
         self.held.borrow_mut().push(held);
         Ok(Some(input))
+    }
+}
+
+impl CatalogExec<'_> {
+    /// The owner of a role; NULL for a system role, and for a name that is
+    /// no role, which a session can have here.
+    fn role_owner(&self, role: &str) -> SfResult<Value> {
+        let system = roles::SYSTEM_ROLES.contains(&role);
+        let stored = self.store.object(&account_key(ROLE, role))?;
+        let owner = stored.filter(|_| !system).map(|o| o.owner);
+        Ok(Value::opt_text(owner))
+    }
+
+    /// `ENABLED_ROLES`: the session's role, `PUBLIC` and the roles that they
+    /// have by grants (recorded 2026-12-25).
+    fn enabled_roles(&self) -> SfResult<Vec<Vec<Value>>> {
+        let grants = self.store.grants()?;
+        let edges = role_grants(&grants);
+        let mut names = BTreeSet::from([self.context.role.as_str(), PUBLIC_ROLE]);
+        let below = roles::reached(&edges, &names);
+        names.extend(below.into_iter().map(|(role, _)| role));
+        let row = |role: &str| Ok(vec![Value::text(role), self.role_owner(role)?]);
+        names.into_iter().map(row).collect()
+    }
+
+    /// `APPLICABLE_ROLES`: the grants that give the user a role, directly or
+    /// by another role (recorded 2026-12-25).
+    fn applicable_roles(&self) -> SfResult<Vec<Vec<Value>>> {
+        let user = self.context.user.as_str();
+        let grants = self.store.grants()?;
+        let edges = role_grants(&grants);
+        let own = roles_of(self.store, user)?;
+        let mut starts: BTreeSet<&str> = own.iter().map(String::as_str).collect();
+        starts.insert(PUBLIC_ROLE);
+        let to_user = starts.iter().map(|role| (*role, user));
+        let to_roles = roles::reached(&edges, &starts);
+        to_user
+            .chain(to_roles)
+            .map(|(role, grantee)| {
+                Ok(vec![
+                    Value::text(grantee),
+                    Value::text(role),
+                    self.role_owner(role)?,
+                    Value::text("NO"),
+                ])
+            })
+            .collect()
     }
 }
 

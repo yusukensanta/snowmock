@@ -20,6 +20,7 @@
 //! Anything else is reported as not supported, with a Snowflake-style error.
 
 mod ambiguous;
+mod comment;
 mod ctes;
 mod ddl;
 mod default_value;
@@ -44,6 +45,8 @@ mod show;
 mod source;
 pub mod stage;
 mod staged;
+mod staged_source;
+mod star;
 mod transaction;
 mod types;
 mod unnamed;
@@ -78,6 +81,7 @@ pub use sequence::{
 };
 pub use session::{SessionChange, SessionValue};
 pub use staged::{Keys, METADATA as STAGED_METADATA, StagedRead, keys_read};
+pub use star::is_own_column;
 pub use types::sf_type as type_of;
 pub use unnamed::{is_hidden_alias, without_hidden};
 pub use variable::count_mismatch as variable_count_mismatch;
@@ -209,6 +213,22 @@ pub enum TableChange {
     },
     /// `DROP CONSTRAINT <name>`, or `DROP PRIMARY KEY` for `None`.
     DropConstraint(Option<String>),
+    /// `SET COMMENT = '…'`, `UNSET COMMENT`, or `COMMENT ON TABLE`.
+    SetComment(Option<String>),
+    /// `ALTER [COLUMN] <c> COMMENT '…' [, …]`, or `COMMENT ON COLUMN`.
+    CommentColumns(Vec<ColumnComment>),
+}
+
+/// A new comment of a table's column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnComment {
+    /// The column.
+    pub column: String,
+    /// The comment; `None` removes it.
+    pub comment: Option<String>,
+    /// Line and position of the column's name in an `ALTER TABLE`; `None` for
+    /// `COMMENT ON COLUMN`, which has other errors.
+    pub at: Option<(u64, u64)>,
 }
 
 /// A key that a statement gives a table.
@@ -669,6 +689,8 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     }
     let stmt = statements.remove(0);
     ignored::check(&stmt)?;
+    types::check_casts(&stmt)?;
+    star::check(&stmt)?;
     flatten::check(&stmt)?;
     match stmt {
         // Engine-free SELECT statements (constants, context functions, binds) first;
@@ -1330,7 +1352,8 @@ mod tests {
             [
                 "arguments=(X NUMBER, y \"z VARCHAR)",
                 "body=x + 1",
-                "returns=NUMBER(38,0)"
+                "returns=NUMBER(38,0)",
+                "types=(NUMBER, DEFAULT VARCHAR)"
             ]
         );
         assert_eq!(comment, None);
@@ -1348,6 +1371,7 @@ mod tests {
                 "memoizable=TRUE",
                 "null_call=FALSE",
                 "returns=VARCHAR(10)",
+                "types=(FLOAT)",
                 "volatility=IMMUTABLE"
             ]
         );
@@ -1365,7 +1389,8 @@ mod tests {
                 "language=PYTHON",
                 "packages=('numpy')",
                 "returns=TABLE (A NUMBER, B VARCHAR)",
-                "runtime_version=3.11"
+                "runtime_version=3.11",
+                "types=()"
             ]
         );
         // A body without quotes, and types of several words.
@@ -1380,7 +1405,8 @@ mod tests {
                 "body=begin return 1 end",
                 "language=SQL",
                 "null_call=FALSE",
-                "returns=FLOAT"
+                "returns=FLOAT",
+                "types=()"
             ]
         );
         assert_eq!(
