@@ -1,7 +1,8 @@
 //! `TO_NUMBER`, `TO_DECIMAL`, `TO_NUMERIC`, `TO_DOUBLE` and their `TRY_`
 //! forms.
 //!
-//! Each is the cast to `NUMBER(p,s)` or `FLOAT`, so a value is read, rounded
+//! With a format, a text is read by [`crate::number_format`]. Without one,
+//! each is the cast to `NUMBER(p,s)` or `FLOAT`, so a value is read, rounded
 //! and refused as a cast does it. What a function adds is the types it takes
 //! and the checks of its precision and scale (recorded on Snowflake
 //! 2026-12-26, `recorded_calls/conversions.txt`).
@@ -17,7 +18,7 @@ use datafusion::logical_expr::{
 use snowmock_core::SfError;
 
 use crate::variant::Kind;
-use crate::{args, iff, mixed_bytes};
+use crate::{args, iff, mixed_bytes, number_format};
 
 /// The names; each also has a `try_` form.
 const NAMES: [&str; 4] = ["to_number", "to_decimal", "to_numeric", "to_double"];
@@ -121,10 +122,9 @@ impl Call {
             return Err(sf(args::arity(&self.written, most, got)));
         }
         if format || (self.double && got == 2) {
-            let what = format!("{} with a format", self.written);
-            return Err(sf(SfError::not_supported(what)));
+            return self.formatted(args, schema);
         }
-        let to = self.target(&args, schema)?;
+        let to = self.target(&args, 0, schema)?;
         args.truncate(1);
         let Some(value) = args.pop() else {
             return internal_err!("{} takes a value", self.written);
@@ -132,12 +132,41 @@ impl Call {
         self.convert(value, to, schema)
     }
 
+    /// The call with a format as its second argument.
+    fn formatted(&self, mut args: Vec<Expr>, schema: &DFSchema) -> Result<Expr> {
+        let value = args.remove(0);
+        let format = args.remove(0);
+        let ty = value.get_type(schema)?;
+        if !ty.is_string() {
+            // `TO_DOUBLE` of a number takes no format.
+            if self.double && ty.is_floating() {
+                return Err(sf(args::arity(&self.written, 1, 2)));
+            }
+            let shown = match &value {
+                Expr::Literal(v, _) if v.is_null() => "null".to_string(),
+                value => mixed_bytes::written(value),
+            };
+            let message = format!("argument needs to be a string: '{shown}'");
+            return Err(sf(compilation("001045", &message)));
+        }
+        let format_type = format.get_type(schema)?;
+        if !(format_type.is_string() || format_type == DataType::Null) {
+            let message = "argument 2 to function TO_DOUBLE needs to be a string";
+            return Err(sf(SfError::not_supported(message)));
+        }
+        // The precision and scale follow the format.
+        args.insert(0, value.clone());
+        let to = self.target(&args, 1, schema)?;
+        Ok(number_format::call(value, format, &to, self.try_))
+    }
+
     /// The type that the precision and scale ask for.
-    fn target(&self, args: &[Expr], schema: &DFSchema) -> Result<DataType> {
+    /// `skipped` arguments stand before the precision in the call as written.
+    fn target(&self, args: &[Expr], skipped: usize, schema: &DFSchema) -> Result<DataType> {
         if self.double {
             return Ok(DataType::Float64);
         }
-        let precision = self.digits(args, 1, schema)?.unwrap_or(38);
+        let precision = self.digits(args, 1, skipped, schema)?.unwrap_or(38);
         if !(0..=38).contains(&precision) {
             let message = format!(
                 "Invalid number precision {precision} in cast function '{}', must be between 1 \
@@ -146,7 +175,7 @@ impl Call {
             );
             return Err(sf(SfError::new("001854", "22023", message)));
         }
-        let scale = self.digits(args, 2, schema)?.unwrap_or(0);
+        let scale = self.digits(args, 2, skipped, schema)?.unwrap_or(0);
         let most = precision.min(37);
         if !(0..=most).contains(&scale) {
             let message = format!(
@@ -165,13 +194,19 @@ impl Call {
     }
 
     /// The constant whole number at `place`, if there is one there.
-    fn digits(&self, args: &[Expr], place: usize, schema: &DFSchema) -> Result<Option<i64>> {
+    fn digits(
+        &self,
+        args: &[Expr],
+        place: usize,
+        skipped: usize,
+        schema: &DFSchema,
+    ) -> Result<Option<i64>> {
         let Some(arg) = args.get(place) else {
             return Ok(None);
         };
         let argument = format!(
             "argument {} to function {} needs to be",
-            place + 1,
+            place + skipped + 1,
             self.base
         );
         let (value, negative) = match arg {
@@ -195,7 +230,7 @@ impl Call {
             return Ok(Some(if negative { -whole } else { whole }));
         }
         let found = match value.try_as_str() {
-            Some(Some(text)) => format!("'{text}'"),
+            Some(Some(text)) => format!("''{text}''"),
             _ if value.is_null() || arg.get_type(schema)? == DataType::Null => "'null'".to_string(),
             _ => format!("'{}'", mixed_bytes::written(arg).to_ascii_lowercase()),
         };

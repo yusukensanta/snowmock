@@ -76,6 +76,7 @@ mod mixed_bytes;
 mod names;
 mod now;
 mod null_args;
+mod number_format;
 mod number_funcs;
 mod number_text;
 mod outer_refs;
