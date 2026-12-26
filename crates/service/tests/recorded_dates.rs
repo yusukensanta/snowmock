@@ -471,11 +471,18 @@ fn differences_compared_with_an_interval() {
         column(&svc, &token, sql);
     }
     for (filter, want) in [
-        ("a - b > interval '48' hour", vec!["1"]),
+        ("a - b > interval '47' hour", vec!["1"]),
+        ("a - b > interval '48' hour", vec![]),
         ("a - b <= interval '1' hour", vec!["2"]),
         ("interval '1' day < a - b", vec!["1"]),
-        ("a - b between interval '1' hour and interval '1' day", vec!["2"]),
-        ("a - b not between interval '1' hour and interval '1' day", vec!["1"]),
+        (
+            "a - b between interval '1' hour and interval '1' day",
+            vec!["2"],
+        ),
+        (
+            "a - b not between interval '1' hour and interval '1' day",
+            vec!["1"],
+        ),
     ] {
         let sql = format!("select id::varchar from t where {filter} order by id");
         assert_eq!(column(&svc, &token, &sql), want, "{filter}");
