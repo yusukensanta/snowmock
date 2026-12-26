@@ -9,9 +9,11 @@
 use std::ops::ControlFlow;
 
 use crate::walk::{Visit, VisitMut, visit_expressions_mut};
+use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
-    CastKind, DataType, Expr, GroupByExpr, GroupByWithModifier, OrderBy, OrderByKind, Query,
-    Select, SelectItem, SetExpr, TableFactor, TableWithJoins, Value, Visitor, VisitorMut,
+    CastKind, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr,
+    GroupByWithModifier, OrderBy, OrderByKind, Query, Select, SelectItem, SetExpr, TableFactor,
+    TableWithJoins, Value, Visitor, VisitorMut,
 };
 
 use crate::query::ColumnsOf;
@@ -292,6 +294,13 @@ impl VisitorMut for Wrap {
     }
 }
 
+fn grouped(select: &Select) -> bool {
+    match &select.group_by {
+        GroupByExpr::All(_) => true,
+        GroupByExpr::Expressions(by, _) => !by.is_empty(),
+    }
+}
+
 /// Gives an alias that the `ORDER BY` of `query` reads a name that no column has,
 /// when another item reads a column of the alias's name (#784): the engine takes
 /// the alias in an `ORDER BY` for that column, and then for an item computed
@@ -303,17 +312,20 @@ impl VisitorMut for Wrap {
 /// for sort keys of names, constants, operators and casts: a name in a call or a
 /// subquery is the column, or no name at all.
 pub(crate) fn sort_by_alias(query: &mut Query) {
+    // What is in the parentheses that are all of a statement is its own query.
+    if let SetExpr::Query(inner) = query.body.as_mut()
+        && query.order_by.is_none()
+        && query.limit_clause.is_none()
+    {
+        return sort_by_alias(inner);
+    }
     let SetExpr::Select(select) = query.body.as_mut() else {
         return;
-    };
-    let grouped = match &select.group_by {
-        GroupByExpr::All(_) => true,
-        GroupByExpr::Expressions(by, _) => !by.is_empty(),
     };
     let Some(OrderByKind::Expressions(by)) = query.order_by.as_mut().map(|o| &mut o.kind) else {
         return;
     };
-    if !grouped {
+    if !grouped(select) {
         return;
     }
     let mut aliases: Vec<String> = Vec::new();
@@ -404,4 +416,162 @@ fn reads(item: &SelectItem, name: &str) -> bool {
     let mut reads = Reads(name, false);
     let _ = Visit::visit(item, &mut reads);
     reads.1
+}
+
+/// Fails a query in which `ORDER BY` can sort by another item than Snowflake
+/// does (#838): an alias `k` that isn't the column `k`, beside an item that casts
+/// that column, which the engine names as it names the column. [`sort_by_alias`]
+/// sorts rightly by a name or a position in the statement's own query; a
+/// subquery's can't be renamed, nor what a sort key's call reads.
+pub(crate) fn check_sorted(query: &Query) -> SfResult<()> {
+    let mut sorted = Sorted {
+        own: own_query(query),
+    };
+    match Visit::visit(query, &mut sorted) {
+        ControlFlow::Break(e) => Err(e),
+        ControlFlow::Continue(()) => Ok(()),
+    }
+}
+
+/// The query whose rows are the statement's: `query`, or what is in the
+/// parentheses that are all of it.
+fn own_query(query: &Query) -> &Query {
+    match query.body.as_ref() {
+        SetExpr::Query(inner) if query.order_by.is_none() && query.limit_clause.is_none() => {
+            own_query(inner)
+        }
+        _ => query,
+    }
+}
+
+struct Sorted<'a> {
+    own: &'a Query,
+}
+
+impl Visitor for Sorted<'_> {
+    type Break = SfError;
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<SfError> {
+        let SetExpr::Select(select) = query.body.as_ref() else {
+            return ControlFlow::Continue(());
+        };
+        let Some(OrderByKind::Expressions(by)) = query.order_by.as_ref().map(|o| &o.kind) else {
+            return ControlFlow::Continue(());
+        };
+        let own = std::ptr::eq(query, self.own);
+        // A subquery's order shows only in which rows it keeps.
+        let kept = query.limit_clause.is_some() || query.fetch.is_some() || select.top.is_some();
+        if !grouped(select) || !(own || kept) {
+            return ControlFlow::Continue(());
+        }
+        for order in by {
+            if own && plain(&order.expr) {
+                continue;
+            }
+            let mut names = Vec::new();
+            if let Expr::Value(value) = &order.expr
+                && let Value::Number(n, _) = &value.value
+            {
+                let at = n.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+                let item = at.and_then(|at| select.projection.get(at));
+                if let Some(SelectItem::ExprWithAlias { alias, .. }) = item {
+                    names.push(alias.value.clone());
+                }
+            }
+            values_read(&order.expr, &mut names);
+            if names.iter().any(|name| mistaken(&select.projection, name)) {
+                return ControlFlow::Break(SfError::not_supported(
+                    "ORDER BY an alias that is also a column which another item casts, \
+                     in a subquery or in a function,",
+                ));
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// The names that `expr` reads outside its aggregates, windows and subqueries,
+/// where a name is the column.
+fn values_read(expr: &Expr, names: &mut Vec<String>) {
+    struct Values<'a> {
+        names: &'a mut Vec<String>,
+        columns: usize,
+    }
+    impl Values<'_> {
+        fn columns_only(expr: &Expr) -> bool {
+            match expr {
+                Expr::Function(f) => f.over.is_some() || crate::aliases::is_aggregate(f),
+                Expr::Subquery(_) | Expr::Exists { .. } => true,
+                _ => false,
+            }
+        }
+    }
+    impl Visitor for Values<'_> {
+        type Break = ();
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            self.columns += usize::from(Self::columns_only(expr));
+            if let Expr::Identifier(id) = expr
+                && self.columns == 0
+            {
+                self.names.push(id.value.clone());
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            self.columns -= usize::from(Self::columns_only(expr));
+            ControlFlow::Continue(())
+        }
+    }
+    let _ = Visit::visit(expr, &mut Values { names, columns: 0 });
+}
+
+/// Whether the engine can take the alias `name` for another item: it isn't the
+/// column of its name, and an item casts that column.
+fn mistaken(items: &[SelectItem], name: &str) -> bool {
+    let column = |expr: &Expr| match expr {
+        Expr::Identifier(id) => id.value == name,
+        Expr::CompoundIdentifier(ids) => ids.last().is_some_and(|id| id.value == name),
+        _ => false,
+    };
+    let aliased = items.iter().any(|item| {
+        matches!(item, SelectItem::ExprWithAlias { expr, alias }
+            if alias.value == name && !column(expr))
+    });
+    aliased
+        && items.iter().any(|item| {
+            let (SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr)) = item
+            else {
+                return false;
+            };
+            let mut within = expr;
+            while let Some(inner) = cast_of(within) {
+                within = inner;
+            }
+            !std::ptr::eq(within, expr) && column(within)
+        })
+}
+
+/// What `expr` casts, if the engine names it as what is in it: a cast, a unary
+/// plus, brackets around either, or a `TO_…` function that becomes a cast.
+fn cast_of(expr: &Expr) -> Option<&Expr> {
+    match expr {
+        Expr::Cast { expr, .. } | Expr::Nested(expr) => Some(expr),
+        Expr::Function(f) => {
+            let name = f.name.to_string().to_ascii_lowercase();
+            let name = name.strip_prefix("try_").unwrap_or(&name);
+            // A unary plus is written as `snowmock_plus`.
+            let casts = name == "snowmock_plus"
+                || name.starts_with("to_") && !matches!(name, "to_char" | "to_varchar");
+            let FunctionArguments::List(list) = &f.args else {
+                return None;
+            };
+            match list.args.first() {
+                Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(first))) if casts => Some(first),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }

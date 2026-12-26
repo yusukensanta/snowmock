@@ -38,7 +38,7 @@ All of these were recorded on 2026-12-26 (#652).
 
 ## Differences
 
-- In a subquery, and for a sort key that calls a function (`ORDER BY ABS(k)`), such an `ORDER BY` can still sort by the column's item.
+- Such an `ORDER BY` in a subquery or view that keeps only some rows, or in a sort key that calls a function, is `SNOWMOCK-0001` when another item casts the column (#838): the engine would sort by that item.
 - Two keys that are one value written two ways (`i::INT, i::NUMBER(38,0)`) fail (`000904`); Snowflake groups by it once.
 - The `APPROX_…` functions and `HLL` are exact. Snowflake estimates for many values, and gives values that occur equally often in an order of its own.
 - `SKEW` and `KURTOSIS` can differ from Snowflake from the 12th digit on.

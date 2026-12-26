@@ -139,3 +139,41 @@ fn names_in_calls_and_subqueries_stay() {
         assert_eq!(out.map(|o| o.rows.len()).ok(), Some(3), "{sql}");
     }
 }
+
+#[test]
+fn what_cannot_be_sorted_rightly_is_refused() {
+    let (svc, token) = session();
+    let cast = "select x::int as k, k::float as m from q group by 1, 2";
+    let run = |sql: &str| {
+        let out = svc.execute(&token, sql);
+        match out {
+            Ok(out) => format!("{:?}", out.rows.first().and_then(|r| r.first())),
+            Err(e) => e.error.code.clone(),
+        }
+    };
+    let refused = "SNOWMOCK-0001";
+    for sql in [
+        format!("select * from ({cast} order by 1 limit 1)"),
+        format!("with c as ({cast} order by k limit 1) select * from c"),
+        format!("{cast} order by abs(k)"),
+        "select * from (select x::int as k, +k as m from q group by 1, 2 order by 1 limit 1)"
+            .into(),
+        "select * from (select x::int as k, to_double(k) from q group by 1, 2 order by 1 limit 1)"
+            .into(),
+    ] {
+        assert_eq!(run(&sql), refused, "{sql}");
+    }
+    // These the engine sorts rightly.
+    for sql in [
+        format!("select * from ({cast} order by 1)"),
+        format!("({cast} order by 1 limit 1)"),
+        format!("{cast} order by max(k), 1"),
+        "select * from (select x::int as k, to_varchar(k) from q group by 1, 2 order by 1 limit 1)"
+            .into(),
+        "select * from (select k, k::varchar from q group by 1, 2 order by 1 limit 1)".into(),
+        "select k, max(k) from q group by k order by abs(k)".into(),
+    ] {
+        assert_ne!(run(&sql), refused, "{sql}");
+    }
+    assert!(run(&format!("({cast} order by 1 limit 1)")).contains("unscaled: 1,"));
+}
