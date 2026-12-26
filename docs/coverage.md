@@ -1248,7 +1248,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`IFNULL`](https://docs.snowflake.com/en/sql-reference/functions/ifnull) | Emulated |
 | [`ILIKE ANY`](https://docs.snowflake.com/en/sql-reference/functions/ilike_any) | Emulated |
 | [`INFER_SCHEMA`](https://docs.snowflake.com/en/sql-reference/functions/infer_schema) | Emulated |
-| [`INITCAP`](https://docs.snowflake.com/en/sql-reference/functions/initcap) | Partly works |
+| [`INITCAP`](https://docs.snowflake.com/en/sql-reference/functions/initcap) | Emulated |
 | [`INSERT`](https://docs.snowflake.com/en/sql-reference/functions/insert) | Emulated |
 | [`INTEGRATION`](https://docs.snowflake.com/en/sql-reference/functions/integration) | Not supported |
 | [`INTERPOLATE_BFILL, INTERPOLATE_FFILL, INTERPOLATE_LINEAR`](https://docs.snowflake.com/en/sql-reference/functions/interpolate_bfill) | Not supported |
@@ -1610,7 +1610,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`REGR_VALX`](https://docs.snowflake.com/en/sql-reference/functions/regr_valx) | Not supported |
 | [`REGR_VALY`](https://docs.snowflake.com/en/sql-reference/functions/regr_valy) | Not supported |
 | [`REPEAT`](https://docs.snowflake.com/en/sql-reference/functions/repeat) | Emulated |
-| [`REPLACE`](https://docs.snowflake.com/en/sql-reference/functions/replace) | Partly works |
+| [`REPLACE`](https://docs.snowflake.com/en/sql-reference/functions/replace) | Emulated |
 | [`REPLICATION_GROUP_DANGLING_REFERENCES`](https://docs.snowflake.com/en/sql-reference/functions/replication_group_dangling_references) | Not supported |
 | [`REPLICATION_GROUP_LAG_HISTORY`](https://docs.snowflake.com/en/sql-reference/functions/replication_group_lag_history) | Not supported |
 | [`REPLICATION_GROUP_REFRESH_HISTORY, REPLICATION_GROUP_REFRESH_HISTORY_ALL`](https://docs.snowflake.com/en/sql-reference/functions/replication_group_refresh_history) | Not supported |
@@ -1682,7 +1682,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SPECIAL_CHARACTER_COUNT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_special_character_count) | Not supported |
 | [`SPECIAL_CHARACTER_PERCENT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_special_character_percent) | Not supported |
 | [`SPLIT`](https://docs.snowflake.com/en/sql-reference/functions/split) | Emulated |
-| [`SPLIT_PART`](https://docs.snowflake.com/en/sql-reference/functions/split_part) | Partly works |
+| [`SPLIT_PART`](https://docs.snowflake.com/en/sql-reference/functions/split_part) | Emulated |
 | [`SPLIT_TEXT_MARKDOWN_HEADER (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/split_text_markdown_header-snowflake-cortex) | Not supported |
 | [`SPLIT_TEXT_RECURSIVE_CHARACTER (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/split_text_recursive_character-snowflake-cortex) | Not supported |
 | [`SPLIT_TO_TABLE`](https://docs.snowflake.com/en/sql-reference/functions/split_to_table) | Emulated |

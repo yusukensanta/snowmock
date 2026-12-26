@@ -161,6 +161,13 @@ fn replay(name: &str, script: &str) {
     assert!(wrong.is_empty(), "{name}:\n{wrong}");
 }
 
+/// `REPLACE` without a replacement, `INITCAP`, `SPLIT_PART`'s part 0 and
+/// `FACTORIAL` (#384).
+#[test]
+fn strings() {
+    replay("strings", include_str!("recorded_calls/strings.txt"));
+}
+
 #[test]
 fn encodings() {
     replay("encodings", include_str!("recorded_calls/encodings.txt"));

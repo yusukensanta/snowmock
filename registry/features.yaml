@@ -902,7 +902,7 @@
 - { id: 'fn.ilike_any', kind: function, name: 'ILIKE ANY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/ilike_any', level: L2, crate: snowmock-sql, internals_note: docs/internals/functions.md }
 - { id: 'fn.in', kind: function, name: '[ NOT ] IN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/in', level: L0, measured: same, crate: null }
 - { id: 'fn.infer_schema', kind: function, name: 'INFER_SCHEMA', docs: 'https://docs.snowflake.com/en/sql-reference/functions/infer_schema', level: L2, crate: snowmock-service, internals_note: docs/internals/stages.md }
-- { id: 'fn.initcap', kind: function, name: 'INITCAP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/initcap', level: L0, measured: partial, crate: null }
+- { id: 'fn.initcap', kind: function, name: 'INITCAP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/initcap', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.insert', kind: function, name: 'INSERT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/insert', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.integration', kind: function, name: 'INTEGRATION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/integration', level: L0, crate: null }
 - { id: 'fn.interpolate_bfill', kind: function, name: 'INTERPOLATE_BFILL, INTERPOLATE_FFILL, INTERPOLATE_LINEAR', docs: 'https://docs.snowflake.com/en/sql-reference/functions/interpolate_bfill', level: L0, crate: null }
@@ -1075,7 +1075,7 @@
 - { id: 'fn.regr_valx', kind: function, name: 'REGR_VALX', docs: 'https://docs.snowflake.com/en/sql-reference/functions/regr_valx', level: L0, crate: null }
 - { id: 'fn.regr_valy', kind: function, name: 'REGR_VALY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/regr_valy', level: L0, crate: null }
 - { id: 'fn.repeat', kind: function, name: 'REPEAT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/repeat', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
-- { id: 'fn.replace', kind: function, name: 'REPLACE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/replace', level: L0, measured: partial, crate: null }
+- { id: 'fn.replace', kind: function, name: 'REPLACE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/replace', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.replication_group_dangling_references', kind: function, name: 'REPLICATION_GROUP_DANGLING_REFERENCES', docs: 'https://docs.snowflake.com/en/sql-reference/functions/replication_group_dangling_references', level: L0, crate: null }
 - { id: 'fn.replication_group_lag_history', kind: function, name: 'REPLICATION_GROUP_LAG_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/replication_group_lag_history', level: L0, crate: null }
 - { id: 'fn.replication_group_refresh_history', kind: function, name: 'REPLICATION_GROUP_REFRESH_HISTORY, REPLICATION_GROUP_REFRESH_HISTORY_ALL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/replication_group_refresh_history', level: L0, crate: null }
@@ -1122,7 +1122,7 @@
 - { id: 'fn.spcs_get_metrics', kind: function, name: '<service_name>!SPCS_GET_METRICS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/spcs_get_metrics', level: L0, crate: null }
 - { id: 'fn.spcs_wait_for', kind: function, name: '<service_name>!SPCS_WAIT_FOR', docs: 'https://docs.snowflake.com/en/sql-reference/functions/spcs_wait_for', level: L0, crate: null }
 - { id: 'fn.split', kind: function, name: 'SPLIT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/split', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
-- { id: 'fn.split_part', kind: function, name: 'SPLIT_PART', docs: 'https://docs.snowflake.com/en/sql-reference/functions/split_part', level: L0, measured: partial, crate: null }
+- { id: 'fn.split_part', kind: function, name: 'SPLIT_PART', docs: 'https://docs.snowflake.com/en/sql-reference/functions/split_part', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.split_text_markdown_header_snowflake_cortex', kind: function, name: 'SPLIT_TEXT_MARKDOWN_HEADER (SNOWFLAKE.CORTEX)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/split_text_markdown_header-snowflake-cortex', level: L0, crate: null }
 - { id: 'fn.split_text_recursive_character_snowflake_cortex', kind: function, name: 'SPLIT_TEXT_RECURSIVE_CHARACTER (SNOWFLAKE.CORTEX)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/split_text_recursive_character-snowflake-cortex', level: L0, crate: null }
 - { id: 'fn.split_to_table', kind: function, name: 'SPLIT_TO_TABLE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/split_to_table', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
