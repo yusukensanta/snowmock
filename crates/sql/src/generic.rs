@@ -370,8 +370,9 @@ fn arguments(c: &mut Cursor<'_>, named: bool) -> SfResult<Arguments> {
             ("", arg)
         };
         let default = if has_default { "DEFAULT " } else { "" };
+        let ty_text = &with_one_blank(ty_text);
         types.push(sf_type(ty_text).map_or_else(
-            |_| with_one_blank(ty_text),
+            |_| ty_text.to_ascii_uppercase(),
             |t| {
                 t.to_string()
                     .split('(')
@@ -398,19 +399,29 @@ fn arguments(c: &mut Cursor<'_>, named: bool) -> SfResult<Arguments> {
 /// A type that snowmock doesn't model, as Snowflake shows it in a signature,
 /// whatever blanks it was written with: `VECTOR(FLOAT, 3)`.
 fn with_one_blank(written: &str) -> String {
-    let words: Vec<&str> = written.split_whitespace().collect();
-    let mut out = words.join(" ").to_ascii_uppercase();
-    for (from, to) in [
-        (" (", "("),
-        ("( ", "("),
-        (" )", ")"),
-        (" ,", ","),
-        (", ", ","),
-        (",", ", "),
-    ] {
-        out = out.replace(from, to);
-    }
-    out
+    let parts = written.split('"').enumerate().map(|(i, part)| {
+        // What is in quotes is a name, and stays.
+        if i % 2 == 1 {
+            return part.to_string();
+        }
+        let mut out = String::new();
+        for c in part.chars() {
+            let c = if c.is_whitespace() { ' ' } else { c };
+            // No blank beside another, after `(`, or before `(`, `)` and `,`.
+            if c == ' ' && out.ends_with([' ', '(']) {
+                continue;
+            }
+            if matches!(c, '(' | ')' | ',') && out.ends_with(' ') {
+                out.pop();
+            }
+            if out.ends_with(',') && c != ' ' {
+                out.push(' ');
+            }
+            out.push(c);
+        }
+        out
+    });
+    parts.collect::<Vec<_>>().join("\"")
 }
 
 /// A return type as Snowflake shows it: `INT` is `NUMBER(38,0)`, and a string

@@ -187,4 +187,13 @@ fn brackets_in_a_default_and_blanks_in_a_type() {
     run("drop function d.s.g(vector(float,3), array, object)");
     run("create function d.s.h(a vector(float,3)) returns int as '1'");
     run("drop function d.s.h(VECTOR(FLOAT, 3))");
+    run(
+        "create function d.s.i(a double   precision, b object(\"a,  b\" int ,c int)) returns int as '1'",
+    );
+    let shown = rows(&run("show user functions like 'i' in schema d.s"));
+    assert!(
+        shown[0].contains("|I(FLOAT, OBJECT(\"A,  B\" "),
+        "{shown:?}"
+    );
+    run("drop function d.s.i(double precision, object(\"a,  b\" int, c int))");
 }
