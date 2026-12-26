@@ -14,6 +14,7 @@ Functions that share a name with one of the engine's but not its rules. The stat
 - **`STARTSWITH`, `ENDSWITH` and `CONTAINS`** take two texts or two binary values, which they compare byte by byte, so `CONTAINS(x'ABCD', x'BC')` is false. One of each fails with `001044`.
 - **`EDITDISTANCE(a, b[, max])`** is the Levenshtein distance in characters, `max` at most; a negative `max` is 0.
 - **`TO_BOOLEAN` and `TRY_TO_BOOLEAN`** are the casts to `BOOLEAN` for a text, a boolean and, without `TRY_`, a number (zero is false) or a `VARIANT`. A `FLOAT`, a date, a time, a timestamp or binary fails with `001007`, a number in `TRY_TO_BOOLEAN` with `001065`, also a `VARIANT` or a `NULL` written there.
+- **The words** that `TO_BOOLEAN` takes are `true`, `t`, `yes`, `y`, `on`, `1`, `false`, `f`, `no`, `n`, `off` and `0`, in any case and with white space around them.
 - **`UUID_STRING()`** is a random UUID of version 4, another one for each call and row. `UUID_STRING(uuid, name)` is the version 5 UUID of the two; a NULL name is an empty one, and a `uuid` that isn't one with hyphens, or is NULL, fails with `100156`.
 - **Patterns** have `\w`, `\d`, `\s`, `\b` and `[[:alpha:]]` for ASCII characters only, though `i` matches `É` with `é`. There are no groups that start with `(?`, so no flags and no look-ahead, and no `\1`, `\A`, `\z`, `\p` or `\Q` in a pattern. A count is 1000 at most. No repetition is lazy: `X*?` is `(X*)?`, as greedy as `X*`, so `REGEXP_REPLACE('<a>x<b>', '<.*?>', '')` is empty (recorded 2026-12-26). A backslash before an ASCII character that is no letter or digit, a space too, stands for that character. Of the sides of `a|ab` the first that matches wins.
 - **Parameters** are `c`, `i`, `m`, `s` and `e`; of `c` and `i` the last one counts. Another letter fails with `100050`, which quotes all parameters, and a pattern that isn't valid with `100048`. A replacement that ends in a single backslash, has one before a letter or names a group that the pattern lacks fails with `100077`, but only if there is a match to replace. A position below 1 or an occurrence below 0 fails with `100050`. The text starts at the position, so `^` matches there.
@@ -54,6 +55,7 @@ References: [POSITION](https://docs.snowflake.com/en/sql-reference/functions/pos
 ## Differences
 
 - The numbers of `RANDOM` with a seed aren't Snowflake's. `SUM(RANDOM(1))` failed there with an internal error (`000603`) and works here.
+- `::BOOLEAN` and an `INSERT` into a `BOOLEAN` column take a part of a word too (`'tr'`, `'ye'`), where Snowflake fails with `100037` (recorded for `TRY_CAST`).
 - A CTE with `UUID_STRING()` that is read twice has other values in each reading; on Snowflake both have the same (recorded).
 - Without a seed, a CTE with `RANDOM()` that is read twice has other numbers in each reading. On Snowflake both have the same.
 - `FACTORIAL` of 21 to 33 fails with `SNOWMOCK-0001` (#384).

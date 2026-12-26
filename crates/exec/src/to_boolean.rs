@@ -1,10 +1,14 @@
 //! `TO_BOOLEAN` and `TRY_TO_BOOLEAN`.
 //!
-//! Both are the casts `::BOOLEAN` and `TRY_CAST(.. AS BOOLEAN)` for the types
-//! that they take (recorded on Snowflake 2026-12-26, #569): a `FLOAT`, a date,
-//! a time, a timestamp and binary fail with `001007`, and `TRY_TO_BOOLEAN`
-//! takes a text or a boolean only (`001065`).
+//! For a boolean, a number and a `VARIANT` they are the casts to `BOOLEAN`
+//! (recorded on Snowflake 2026-12-26, #569): a `FLOAT`, a date, a time, a
+//! timestamp and binary fail with `001007`, and `TRY_TO_BOOLEAN` takes a text
+//! or a boolean only (`001065`). They read a text themselves, as the engine's
+//! cast also takes a part of a word, such as `tr`.
 
+use std::sync::Arc;
+
+use arrow::array::BooleanArray;
 use arrow::datatypes::DataType;
 use datafusion::common::{DFSchema, internal_err};
 use datafusion::error::{DataFusionError, Result};
@@ -15,8 +19,9 @@ use datafusion::logical_expr::{
 };
 use snowmock_core::SfError;
 
+use crate::args::{self, Texts};
 use crate::variant::Kind;
-use crate::{args, iff, mixed_bytes};
+use crate::{cast, iff, mixed_bytes};
 
 const TO: &str = "to_boolean";
 const TRY: &str = "try_to_boolean";
@@ -52,6 +57,70 @@ impl ScalarUDFImpl for Named {
 
     fn invoke_with_args(&self, _: ScalarFunctionArgs) -> Result<ColumnarValue> {
         internal_err!("{} is planned as a cast", self.name)
+    }
+}
+
+/// The boolean that `text` says: one of these words in any case, with white
+/// space around it.
+fn word(text: &str) -> Option<bool> {
+    let text = text.trim_matches(|c: char| c.is_ascii_whitespace());
+    let is = |words: &[&str]| words.iter().any(|w| text.eq_ignore_ascii_case(w));
+    if is(&["true", "t", "yes", "y", "on", "1"]) {
+        Some(true)
+    } else {
+        is(&["false", "f", "no", "n", "off", "0"]).then_some(false)
+    }
+}
+
+/// The two functions of a text.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Words {
+    /// Whether another text is NULL and no error.
+    try_: bool,
+    signature: Signature,
+}
+
+impl Words {
+    fn new(try_: bool) -> Self {
+        Self {
+            try_,
+            signature: Signature::any(1, Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for Words {
+    fn name(&self) -> &'static str {
+        if self.try_ {
+            "snowmock_try_to_boolean"
+        } else {
+            "snowmock_to_boolean"
+        }
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Boolean)
+    }
+
+    fn invoke_with_args(&self, call: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let text = Texts::new(&call.args[0])?;
+        args::result(&call.args, call.number_rows, |rows| {
+            let values = (0..rows).map(|row| {
+                let Some(text) = text.get(row) else {
+                    return Ok(None);
+                };
+                let value = word(text);
+                if value.is_none() && !self.try_ {
+                    return Err(sf(cast::not_recognized("100037", "Boolean value", text)));
+                }
+                Ok(value)
+            });
+            Ok(Arc::new(values.collect::<Result<BooleanArray>>()?))
+        })
     }
 }
 
@@ -107,6 +176,9 @@ fn convert(name: &str, try_: bool, value: Expr, schema: &DFSchema) -> Result<Exp
                  types {from} and BOOLEAN"
             ),
         )));
+    }
+    if ty.is_string() {
+        return Ok(ScalarUDF::from(Words::new(try_)).call(vec![value]));
     }
     let value = Box::new(value);
     Ok(if try_ {

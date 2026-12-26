@@ -66,3 +66,11 @@ UUID_STRING(x'00','a') => ERR 1044 42P13 SQL compilation error: error line 1 at 
 snowmock: ERR 1044 42P13 SQL compilation error: error line 1 at position N\nInvalid argument types for function 'UUID_STRING': (BINARY(8388608), VARCHAR(1))
 UUID_STRING('a','b','c') => ERR 939 22023 SQL compilation error: error line 1 at position N\ntoo many arguments for function [UUID_STRING('a', 'b', 'c')] expected 2, got 3
 UUID_STRING() RLIKE '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}' => ["true","true","true"] BOOLEAN
+TRY_TO_BOOLEAN('tr') => ["-","-","-"] BOOLEAN
+TRY_TO_BOOLEAN('tru') => ["-","-","-"] BOOLEAN
+TRY_TO_BOOLEAN('ye') => ["-","-","-"] BOOLEAN
+TRY_TO_BOOLEAN('of') => ["-","-","-"] BOOLEAN
+TRY_TO_BOOLEAN('fa') => ["-","-","-"] BOOLEAN
+TO_BOOLEAN('tr') => ERR 100037 22018 Boolean value 'tr' is not recognized
+TRY_TO_BOOLEAN('\t true \r\n') => ["true","true","true"] BOOLEAN
+TRY_TO_BOOLEAN('true\u00a0') => ["-","-","-"] BOOLEAN
