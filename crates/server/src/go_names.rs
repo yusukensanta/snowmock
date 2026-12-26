@@ -106,7 +106,8 @@ fn begins(pattern: &[char], name: &[char]) -> bool {
 /// have cut it, and when the pattern can match the name. When the pattern ends
 /// in an open `[` and the name begins with the rest of it, the split is inside
 /// brackets and isn't considered. Without a possible split, `sent` is a file's
-/// name that has such characters of its own.
+/// name that has such characters of its own, unless a split inside brackets
+/// after a `*` or `?` fits: then the file's name can have a `]` alone.
 ///
 /// `*_*a_b.csv` can be `a_b.csv` or `_*a_b.csv`. Hardly a file has a `*` or a
 /// `\` in its name, so such a name only counts when there is no other. A `?` is
@@ -117,12 +118,18 @@ pub(crate) fn uploaded(sent: &str) -> Option<&str> {
     }
     let chars: Vec<char> = sent.chars().collect();
     let mut names: Vec<&str> = Vec::new();
+    let mut unclear = false;
     for (split, (at, _)) in sent.char_indices().enumerate().skip(1) {
         let (pattern, name) = chars.split_at(split);
         let cut = pattern.last().is_none_or(|last| name.contains(last));
         let bracket = name.iter().find(|c| matches!(c, '[' | ']'));
         let inside = bracket == Some(&']') && elements(pattern).1;
-        if !cut && !inside && begins(pattern, name) {
+        if cut || !begins(pattern, name) {
+            continue;
+        }
+        if inside {
+            unclear |= pattern.contains(&'*') || pattern.contains(&'?');
+        } else {
             names.push(&sent[at..]);
         }
     }
@@ -131,7 +138,7 @@ pub(crate) fn uploaded(sent: &str) -> Option<&str> {
         names.retain(|name| !name.contains(rare));
     }
     match names[..] {
-        [] => Some(sent),
+        [] => (!unclear).then_some(sent),
         [name] => Some(name),
         _ => None,
     }
@@ -185,6 +192,8 @@ mod tests {
         }
         // `*[12].csv` with `x1.csv`, or `*.csv` with `[12]x1.csv`.
         assert_eq!(uploaded("*[12]x1.csv.gz"), None);
+        // The pattern's `]` is cut, and the name has one alone.
+        assert_eq!(uploaded(&sent("a*[0-9].csv", "ax]_1.csv.gz")), None);
         // `*` with `page?page=2`, or `*page?` with `page=2`.
         assert_eq!(uploaded("*page?page=2.gz"), None);
     }
