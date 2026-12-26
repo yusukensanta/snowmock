@@ -12,9 +12,9 @@ use std::ops::ControlFlow;
 use crate::walk::{Visit, VisitMut};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
-    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, JoinConstraint, JoinOperator,
-    Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins, UpdateTableFromKind,
-    Visitor,
+    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, Join, JoinConstraint,
+    JoinOperator, Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins,
+    UpdateTableFromKind, Visitor,
 };
 use sqlparser::tokenizer::Location;
 
@@ -81,34 +81,171 @@ pub(crate) fn check(statement: &impl Visit) -> SfResult<()> {
 
 struct Check;
 
+const APART: &str = "a join with TABLE(GETNEXTVAL(…)) behind a comma or in brackets";
+
 impl Check {
-    fn tables(tables: &TableWithJoins, after_comma: bool) -> ControlFlow<SfError> {
-        let refuse = |what: &str| ControlFlow::Break(SfError::not_supported(what.to_string()));
-        // A comma binds looser than a join, so the engine would give the
-        // function a value for each row of its own side only, not for the rows
-        // before the comma.
-        if after_comma && !tables.joins.is_empty() && calls(tables) {
-            return refuse("a join with TABLE(GETNEXTVAL(…)) behind a comma or in brackets");
+    /// The tables of a `FROM`, or of the `FROM` of an `UPDATE` or the `USING`
+    /// of a `DELETE`.
+    fn from(from: &[TableWithJoins]) -> ControlFlow<SfError> {
+        if apart(from) {
+            return match one_chain(from) {
+                Some(chain) => Self::tables(&chain),
+                None => refuse(APART),
+            };
         }
+        for tables in from {
+            Self::tables(tables)?;
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn tables(tables: &TableWithJoins) -> ControlFlow<SfError> {
         for join in &tables.joins {
-            if call_of(&join.relation).is_none() {
-                continue;
-            }
-            let inner = matches!(
-                join.join_operator,
-                JoinOperator::Join(_) | JoinOperator::Inner(_) | JoinOperator::CrossJoin(_)
-            );
-            let plain_left = matches!(
-                join.join_operator,
-                JoinOperator::Left(JoinConstraint::None)
-                    | JoinOperator::LeftOuter(JoinConstraint::None)
-            );
-            if !inner && !plain_left {
+            if call_of(&join.relation).is_some() && !is_inner(join) && !is_plain_left(join) {
                 return refuse("an outer join with TABLE(GETNEXTVAL(…))");
             }
         }
         ControlFlow::Continue(())
     }
+}
+
+fn refuse(what: &str) -> ControlFlow<SfError> {
+    ControlFlow::Break(SfError::not_supported(what.to_string()))
+}
+
+fn is_inner(join: &Join) -> bool {
+    matches!(
+        join.join_operator,
+        JoinOperator::Join(_) | JoinOperator::Inner(_) | JoinOperator::CrossJoin(_)
+    )
+}
+
+fn is_plain_left(join: &Join) -> bool {
+    matches!(
+        join.join_operator,
+        JoinOperator::Left(JoinConstraint::None) | JoinOperator::LeftOuter(JoinConstraint::None)
+    )
+}
+
+/// The tables that brackets around `factor` hold, if it is such.
+fn bracketed(factor: &TableFactor) -> Option<&TableWithJoins> {
+    match factor {
+        TableFactor::NestedJoin {
+            table_with_joins,
+            alias: None,
+        } => Some(table_with_joins),
+        _ => None,
+    }
+}
+
+/// Whether the function is in brackets, or behind a comma with a join, where the
+/// engine would give it a value for each row of its own side only.
+fn apart(from: &[TableWithJoins]) -> bool {
+    fn in_brackets(tables: &TableWithJoins) -> bool {
+        let factors =
+            std::iter::once(&tables.relation).chain(tables.joins.iter().map(|join| &join.relation));
+        factors.into_iter().any(|factor| match factor {
+            TableFactor::NestedJoin {
+                table_with_joins, ..
+            } => calls(table_with_joins) || in_brackets(table_with_joins),
+            _ => false,
+        })
+    }
+    from.iter().enumerate().any(|(i, tables)| {
+        in_brackets(tables) || (i > 0 && !tables.joins.is_empty() && calls(tables))
+    })
+}
+
+/// Whether `factor` is brackets that hold the function.
+fn holds(factor: &TableFactor) -> bool {
+    matches!(factor, TableFactor::NestedJoin { table_with_joins, .. }
+        if calls(table_with_joins)
+            || holds(&table_with_joins.relation)
+            || table_with_joins.joins.iter().any(|join| holds(&join.relation)))
+}
+
+/// Whether `join` is a `NATURAL` one or has `USING`.
+fn by_name(join: &Join) -> bool {
+    matches!(
+        &join.join_operator,
+        JoinOperator::Join(JoinConstraint::Using(_) | JoinConstraint::Natural)
+            | JoinOperator::Inner(JoinConstraint::Using(_) | JoinConstraint::Natural)
+            | JoinOperator::CrossJoin(JoinConstraint::Using(_) | JoinConstraint::Natural)
+    )
+}
+
+/// The tables of a `FROM` as one chain of joins, which Snowflake reads from left
+/// to right: a comma and brackets change no rows of inner joins, and each row of
+/// what stands before the function has a value of its own (recorded 2026-12-26).
+/// `None` if a join isn't inner, brackets have a condition on them or an alias, or
+/// the function stands first in brackets, which isn't recorded.
+fn one_chain(from: &[TableWithJoins]) -> Option<TableWithJoins> {
+    fn push(factor: &TableFactor, joins: &mut Vec<Join>, join: &Join) -> Option<()> {
+        match bracketed(factor) {
+            // Brackets with a condition on them stay a table of their own.
+            Some(inner) if matches!(join.join_operator, JoinOperator::CrossJoin(_)) => {
+                if call_of(&inner.relation).is_some() {
+                    return None;
+                }
+                push(&inner.relation, joins, join)?;
+                append(&inner.joins, joins)
+            }
+            Some(_) => None,
+            // Brackets with an alias stay a table, which must not hold the function.
+            None if holds(factor) => None,
+            None => {
+                joins.push(Join {
+                    relation: factor.clone(),
+                    ..join.clone()
+                });
+                Some(())
+            }
+        }
+    }
+    fn append(more: &[Join], joins: &mut Vec<Join>) -> Option<()> {
+        for join in more {
+            if !(is_inner(join) || is_plain_left(join) && call_of(&join.relation).is_some()) {
+                return None;
+            }
+            // As one chain, these would look for their columns in the tables
+            // before the comma too.
+            if by_name(join) {
+                return None;
+            }
+            push(&join.relation, joins, join)?;
+        }
+        Some(())
+    }
+    let (first, rest) = from.split_first()?;
+    let mut relation = &first.relation;
+    let mut joins = Vec::new();
+    // Brackets that begin the chain.
+    while let Some(inner) = bracketed(relation) {
+        if call_of(&inner.relation).is_some() {
+            return None;
+        }
+        let mut tail = Vec::new();
+        append(&inner.joins, &mut tail)?;
+        tail.append(&mut joins);
+        joins = tail;
+        relation = &inner.relation;
+    }
+    if bracketed(relation).is_none() && holds(relation) {
+        return None;
+    }
+    append(&first.joins, &mut joins)?;
+    for tables in rest {
+        push(
+            &tables.relation,
+            &mut joins,
+            &cross(tables.relation.clone()),
+        )?;
+        append(&tables.joins, &mut joins)?;
+    }
+    Some(TableWithJoins {
+        relation: relation.clone(),
+        joins,
+    })
 }
 
 /// Whether the function is one of `tables` itself, not only in a subquery.
@@ -120,42 +257,29 @@ fn calls(tables: &TableWithJoins) -> bool {
 impl Visitor for Check {
     type Break = SfError;
 
-    /// The sources of a `DELETE`, an `UPDATE` or a `MERGE` stand behind the
-    /// changed table, where the function would not have a value for each row.
+    /// A `MERGE` can read its source twice, and each reading would take values
+    /// of its own.
     fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<SfError> {
-        let found = match statement {
-            Statement::Update(update) => update.from.as_ref().is_some_and(|from| {
-                let (UpdateTableFromKind::BeforeSet(tables)
-                | UpdateTableFromKind::AfterSet(tables)) = from;
-                tables.iter().any(calls)
-            }),
-            Statement::Delete(delete) => delete.using.iter().flatten().any(calls),
-            Statement::Merge(merge) => call_of(&merge.source).is_some(),
-            _ => false,
-        };
-        if found {
-            return ControlFlow::Break(SfError::not_supported(
-                "TABLE(GETNEXTVAL(…)) as a source of UPDATE, DELETE or MERGE",
-            ));
+        match statement {
+            Statement::Merge(merge) if call_of(&merge.source).is_some() => {
+                refuse("TABLE(GETNEXTVAL(…)) as a source of MERGE")
+            }
+            Statement::Update(update) => match &update.from {
+                Some(
+                    UpdateTableFromKind::BeforeSet(from) | UpdateTableFromKind::AfterSet(from),
+                ) => Self::from(from),
+                None => ControlFlow::Continue(()),
+            },
+            Statement::Delete(delete) => Self::from(delete.using.as_deref().unwrap_or_default()),
+            _ => ControlFlow::Continue(()),
         }
-        ControlFlow::Continue(())
     }
 
     fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<SfError> {
-        for (i, tables) in select.from.iter().enumerate() {
-            Self::tables(tables, i > 0)?;
-        }
-        ControlFlow::Continue(())
+        Self::from(&select.from)
     }
 
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<SfError> {
-        if let TableFactor::NestedJoin {
-            table_with_joins, ..
-        } = factor
-        {
-            // Behind brackets it is as after a comma.
-            Self::tables(table_with_joins, true)?;
-        }
         let Some((args, at)) = call_of(factor) else {
             return ControlFlow::Continue(());
         };
@@ -181,10 +305,30 @@ impl Visitor for Check {
     }
 }
 
+fn cross(relation: TableFactor) -> Join {
+    Join {
+        relation,
+        global: false,
+        join_operator: JoinOperator::CrossJoin(JoinConstraint::None),
+    }
+}
+
+/// Whether the function is one of `tables`.
+pub(crate) fn among(tables: &[TableWithJoins]) -> bool {
+    tables.iter().any(|tables| {
+        calls(tables) || holds(&tables.relation) || tables.joins.iter().any(|j| holds(&j.relation))
+    })
+}
+
 /// Puts the row of `COLUMN1` before a `FROM` that begins with the function,
 /// and writes a `LEFT JOIN` of it without a condition as the `CROSS JOIN` that
 /// it is (recorded).
 pub(crate) fn from(tables: &mut Vec<TableWithJoins>) {
+    if apart(tables)
+        && let Some(chain) = one_chain(tables)
+    {
+        *tables = vec![chain];
+    }
     for tables in tables.iter_mut() {
         for join in &mut tables.joins {
             if matches!(

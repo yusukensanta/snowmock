@@ -44,6 +44,17 @@ pub(crate) struct CatalogSequences {
     pub temporary: Arc<Sessions>,
 }
 
+/// `002262`: a DEFAULT of a type that the column doesn't take.
+fn default_type_error(column: &str) -> SfError {
+    SfError::new(
+        "002262",
+        "22000",
+        format!(
+            "SQL compilation error:\nDefault value data type does not match data type for column {column}"
+        ),
+    )
+}
+
 impl Sequences for CatalogSequences {
     fn take(&self, name: &[String], count: u64) -> SfResult<(i64, i64)> {
         // The sequence or column was there when the statement was compiled.
@@ -297,6 +308,29 @@ impl CatalogExec<'_> {
         })
     }
 
+    /// `002262` for a number as the DEFAULT of a `VARIANT` column of `table`
+    /// (recorded 2026-12-26). One that the engine can't type here is left to
+    /// fail where it is used.
+    pub(crate) fn check_variant_default(&self, table: &Table, column: &ColumnDef) -> SfResult<()> {
+        if column.ty != SfType::Variant || column.default.is_none() {
+            return Ok(());
+        }
+        let value = self.value_as(table, column, EngineExpr::sql)?;
+        let sql = format!("SELECT {value}");
+        let described = self
+            .engine
+            .describe(&sql, Vec::new(), self.statement_time());
+        let number = described.is_ok_and(|columns| {
+            columns
+                .first()
+                .is_some_and(|c| matches!(c.ty, SfType::Number { .. } | SfType::Float))
+        });
+        if number {
+            return Err(default_type_error(&column.name));
+        }
+        Ok(())
+    }
+
     /// Gives the DEFAULT of a new column its sequence's full name, as
     /// Snowflake does when it creates the column. Any other DEFAULT stays as
     /// it is. The errors are recorded (2026-12-25).
@@ -337,14 +371,7 @@ impl CatalogExec<'_> {
             ));
         };
         if !matches!(column.ty, SfType::Number { .. } | SfType::Float) {
-            return Err(SfError::new(
-                "002262",
-                "22000",
-                format!(
-                    "SQL compilation error:\nDefault value data type does not match data type for column {}",
-                    column.name
-                ),
-            ));
+            return Err(default_type_error(&column.name));
         }
         column.default = Some(sequence::default_text([&database, &schema, &name]));
         Ok(())
