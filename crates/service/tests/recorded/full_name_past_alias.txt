@@ -1,0 +1,58 @@
+> CREATE OR REPLACE TABLE ~g2 (id INT, y INT)
+ok
+
+> CREATE OR REPLACE TABLE ~k (id INT, x INT)
+ok
+
+> INSERT INTO ~g2 VALUES (1, 1), (1, 2), (2, 3), (9, 9)
+[{"#rows inserted":4}]
+
+> INSERT INTO ~k VALUES (1, 1), (2, 2), (3, 1)
+[{"#rows inserted":3}]
+
+> SELECT ~g2.y, (SELECT MAX(g2.x) FROM ~k g2 WHERE g2.id = ~g2.id) m FROM ~g2 ORDER BY 1
+[{"M":1,"Y":1},{"M":1,"Y":2},{"M":2,"Y":3},{"M":null,"Y":9}]
+
+> SELECT ~g2.y FROM ~g2 WHERE EXISTS (SELECT 1 FROM ~k g2 WHERE g2.id = ~g2.id AND g2.x = 2) ORDER BY 1
+[{"Y":3}]
+
+> SELECT ~g2.y FROM ~g2 WHERE ~g2.id IN (SELECT g2.x FROM ~k g2) ORDER BY 1
+[{"Y":1},{"Y":2},{"Y":3}]
+
+> DELETE FROM ~g2 WHERE EXISTS (SELECT 1 FROM ~k g2 WHERE g2.id = ~g2.id AND g2.x = 2)
+[{"#rows deleted":1}]
+
+> SELECT y FROM ~g2 ORDER BY 1
+[{"Y":1},{"Y":2},{"Y":9}]
+
+> SELECT ~k.x FROM ~k g2
+ERR 904 42000 SQL compilation error: error line 1 at position 7
+invalid identifier '~K.X'
+
+> UPDATE ~g2 SET y = y + 100 FROM ~k WHERE ~g2.id = ~k.id AND EXISTS (SELECT 1 FROM ~g2 z WHERE z.id = ~k.id AND z.id = ~g2.id)
+[{"#multi-joined rows updated":0,"#rows updated":2}]
+
+> MERGE INTO ~g2 USING ~k ON ~g2.id = ~k.id WHEN MATCHED AND EXISTS (SELECT 1 FROM ~k z WHERE z.id = ~k.id AND z.id = ~g2.id) THEN UPDATE SET y = y + 1
+[{"#rows updated":2}]
+
+> DELETE FROM ~g2 USING ~k WHERE ~g2.id = ~k.id AND EXISTS (SELECT 1 FROM ~g2 z WHERE z.id = ~k.id AND ~k.x = 1)
+[{"#rows deleted":2}]
+
+> CREATE OR REPLACE TABLE ~g2 (id INT, y INT)
+ok
+
+> INSERT INTO ~g2 VALUES (1, 1), (1, 2), (2, 3), (9, 9)
+[{"#rows inserted":4}]
+
+> WITH g2 AS (SELECT * FROM ~k) SELECT ~g2.y FROM ~g2 WHERE EXISTS (SELECT 1 FROM g2 WHERE g2.id = ~g2.id) ORDER BY 1
+[{"Y":1},{"Y":2},{"Y":3}]
+
+> SELECT ~g2.y FROM ~g2 WHERE EXISTS (SELECT 1 FROM ~k g2 WHERE g2.id = ~g2.id AND g2.x = 2) AND ~g2.id IN (SELECT g2.id FROM ~g2 g2)
+[{"Y":3}]
+
+> MERGE INTO ~g2 USING ~k ON ~g2.id = ~k.id WHEN MATCHED AND EXISTS (SELECT 1 FROM ~g2 k WHERE k.id = ~k.id AND k.y > 100) THEN UPDATE SET y = 99
+[{"#rows updated":0}]
+
+> SELECT ~k.x FROM ~k k
+ERR 904 42000 SQL compilation error: error line 1 at position 7
+invalid identifier '~K.X'
