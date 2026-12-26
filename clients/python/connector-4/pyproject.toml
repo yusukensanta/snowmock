@@ -24,6 +24,7 @@ testpaths = [
     "../tests/test_stage_binds.py",
     "../tests/test_stage_load.py",
     "../tests/test_stage_unload.py",
+    "../tests/test_timestamp_tz_columns.py",
     "../tests/test_write_pandas.py",
 ]
 addopts = "-ra --strict-markers"
