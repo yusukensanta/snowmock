@@ -345,6 +345,14 @@ impl Rule {
                     {
                         return Ok(Transformed::yes(Expr::ScalarFunction(call)));
                     }
+                    // Without a format it reads text in the session's.
+                    if let ("to_binary" | "try_to_binary", [value], Some(encoding)) =
+                        (f.func.name(), &f.args[..], self.formats.binary_input())
+                        && value.get_type(schema)?.is_string()
+                    {
+                        call.args.push(lit(encoding.name()));
+                        return Ok(Transformed::yes(Expr::ScalarFunction(call)));
+                    }
                     // These go on with a value that is converted already.
                     let first = match f.func.name() {
                         "snowmock_cast_varchar" => self.written(value, schema)?,

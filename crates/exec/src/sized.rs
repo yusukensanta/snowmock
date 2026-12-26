@@ -21,9 +21,6 @@ use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, BinaryBuilder, StringArray, StringBuilder};
 use arrow::datatypes::{DataType, Field, FieldRef};
-use base64::Engine as _;
-use base64::alphabet;
-use base64::engine::{GeneralPurpose, GeneralPurposeConfig};
 use datafusion::common::ScalarValue;
 use datafusion::common::internal_err;
 use datafusion::common::metadata::FieldMetadata;
@@ -34,6 +31,7 @@ use datafusion::logical_expr::{
 };
 use snowmock_core::{SfError, SfType};
 
+use crate::encodings::{from_base64, to_base64};
 use crate::session_formats::OWN_TEXT;
 
 /// Result-field metadata key holding a sized cast's length.
@@ -276,21 +274,19 @@ pub(crate) enum Encoding {
     Utf8,
 }
 
-/// Recorded 2026-12-26: white space is ignored, and so are bits that the last
-/// character has too many; the padding must be there.
-const BASE64: GeneralPurpose = GeneralPurpose::new(
-    &alphabet::STANDARD,
-    GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
-);
-
 impl Encoding {
+    /// Its name as a format.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Base64 => "BASE64",
+            Self::Utf8 => "UTF-8",
+        }
+    }
+
     /// The bytes that `text` is; `None` if it is illegal.
     pub(crate) fn bytes(self, text: &str) -> Option<Vec<u8>> {
         match self {
-            Self::Base64 => {
-                let digits: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-                BASE64.decode(digits).ok()
-            }
+            Self::Base64 => from_base64(text),
             Self::Utf8 => Some(text.as_bytes().to_vec()),
         }
     }
@@ -328,11 +324,6 @@ impl Encoding {
     pub(crate) fn stored(self, array: &ArrayRef) -> Result<ArrayRef> {
         self.column(array, true, false)
     }
-}
-
-/// `bytes` as Base64.
-pub(crate) fn base64(bytes: &[u8]) -> String {
-    BASE64.encode(bytes)
 }
 
 /// The bytes that `text` is in `encoding`.
@@ -404,7 +395,7 @@ impl ScalarUDFImpl for Recoded {
         };
         let out = match self.what {
             Recode::Read(encoding, try_) => encoding.column(&array, false, try_)?,
-            Recode::Base64 => written(&base64)?,
+            Recode::Base64 => written(&to_base64)?,
             Recode::Own => written(&|b| format!("{OWN_TEXT}{}", to_hex(b)))?,
         };
         Ok(ColumnarValue::Array(out))

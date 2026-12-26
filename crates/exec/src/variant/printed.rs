@@ -24,9 +24,9 @@ use snowmock_core::SfResult;
 use super::json::{self, Json};
 use super::typed::Typed;
 use super::{Kind, arrays, functions, text_at};
+use crate::encodings::to_base64;
 use crate::format_funcs;
 use crate::session_formats::SessionFormats;
-use crate::sized;
 
 impl Json {
     /// The value with the dates, times, timestamps and bytes in it that have an
@@ -34,7 +34,7 @@ impl Json {
     pub(super) fn printed(self, formats: &SessionFormats) -> SfResult<Self> {
         Ok(match self {
             Self::Typed(Typed::Binary(bytes)) if formats.base64() => {
-                Self::String(sized::base64(&bytes))
+                Self::String(to_base64(&bytes))
             }
             Self::Typed(value) => match formats.output_typed(&value) {
                 // The scale of the type that it came from isn't kept.

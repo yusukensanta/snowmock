@@ -166,7 +166,7 @@ pub(crate) fn set_format(
     }
     let target = constant_text(f.args.get(1).and_then(Expr::as_literal));
     let format = match target {
-        Some("BINARY") => binary.map(|encoding| encoding_name(encoding).to_string()),
+        Some("BINARY") => binary.map(|encoding| encoding.name().to_string()),
         target => target.and_then(temporal).and_then(input),
     };
     let Some(format) = format else {
@@ -188,14 +188,6 @@ pub(super) fn writes_text(name: &str, args: &[Expr]) -> bool {
         TO_JSON | PARSE_JSON => true,
         SCALAR => constant_text(args.get(1).and_then(Expr::as_literal)) == Some("VARCHAR"),
         _ => false,
-    }
-}
-
-/// An encoding as the format for a cast to `BINARY`.
-const fn encoding_name(encoding: Encoding) -> &'static str {
-    match encoding {
-        Encoding::Base64 => "BASE64",
-        Encoding::Utf8 => "UTF-8",
     }
 }
 
@@ -528,7 +520,7 @@ pub(super) fn read_as(
     storing: &Storing,
 ) -> SfResult<ArrayRef> {
     let format = match target {
-        "BINARY" => storing.formats().binary_input().map(encoding_name),
+        "BINARY" => storing.formats().binary_input().map(Encoding::name),
         target => temporal(target).and_then(|target| storing.input(target)),
     };
     let texts = texts(from, |v| {
@@ -572,7 +564,7 @@ fn scalar(value: Json, target: &str, zone: Tz, format: Option<&str>) -> SfResult
         return read.map(Some).ok_or_else(|| failed_cast(&value, target));
     }
     if let (Json::String(text), "BINARY", Some(format)) = (&value, target, format) {
-        let encoding = if format == encoding_name(Encoding::Utf8) {
+        let encoding = if format == Encoding::Utf8.name() {
             Encoding::Utf8
         } else {
             Encoding::Base64
