@@ -532,10 +532,10 @@ fn rewrite(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         // The engine's cast of a text to a boolean takes a part of a word too.
         let e = match e {
             Expr::Cast(c) if says_boolean(&c.expr, c.field.data_type(), schema)? => {
-                return Ok(Transformed::yes(to_boolean::words(*c.expr, false)?));
+                return Ok(Transformed::yes(to_boolean::cast_words(*c.expr, false)?));
             }
             Expr::TryCast(c) if says_boolean(&c.expr, c.field.data_type(), schema)? => {
-                return Ok(Transformed::yes(to_boolean::words(*c.expr, true)?));
+                return Ok(Transformed::yes(to_boolean::cast_words(*c.expr, true)?));
             }
             e => e,
         };

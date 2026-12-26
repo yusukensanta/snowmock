@@ -36,7 +36,7 @@ fn a_part_of_a_word_is_no_boolean() {
         "select 'tr'::boolean",
         "select 'maybe'::boolean from d.public.t where i > 9",
         "select s::boolean from d.public.t",
-        "select cast('fals' as boolean)",
+        "select cast('fal' as boolean)",
         "select case when 'ye' then 1 end",
         "select i from d.public.t where s::boolean",
         "insert into d.public.t values (4, 'tr', null)",
@@ -103,5 +103,41 @@ fn the_words_are_booleans() {
             format!("{expected:?}"),
             "{sql}"
         );
+    }
+}
+
+/// The function in place of a cast has the cast's field, which unions and recursive
+/// queries compare.
+#[test]
+fn a_cast_keeps_its_field() {
+    let (svc, token) = session();
+    for sql in [
+        "create table d.public.g (s varchar not null)",
+        "insert into d.public.g values ('yes'), ('no')",
+    ] {
+        assert!(svc.execute(&token, sql).is_ok(), "{sql}");
+    }
+    for (sql, rows) in [
+        ("select s::boolean from d.public.g union select true", 2),
+        (
+            "select try_cast(s as boolean) from d.public.g union select true",
+            2,
+        ),
+        (
+            "select s::boolean from d.public.t where i = 2 union select s::boolean from d.public.g",
+            2,
+        ),
+        (
+            "with recursive r (i, b) as (select 1, 'yes'::boolean union all select i + 1, \
+             (iff(b, 'no', 'yes'))::boolean from r where i < 4) select * from r",
+            4,
+        ),
+        ("select to_boolean('abc') from d.public.g where false", 0),
+        ("select iff(false, to_boolean('abc'), true)", 1),
+    ] {
+        let out = svc
+            .execute(&token, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.error));
+        assert_eq!(out.rows.len(), rows, "{sql}");
     }
 }

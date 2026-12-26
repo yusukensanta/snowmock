@@ -737,7 +737,7 @@ fn tried_call(mut call: ScalarFunction, schema: &DFSchema) -> Result<Transformed
         && let [_] = call.args.as_slice()
     {
         let text = call.args.remove(0);
-        return Ok(Transformed::yes(crate::to_boolean::words(text, true)?));
+        return Ok(Transformed::yes(crate::to_boolean::words(text, true)));
     }
     // The engine takes long to find the types in nested calls.
     if !matches!(
