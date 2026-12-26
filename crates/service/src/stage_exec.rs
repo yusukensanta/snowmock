@@ -595,7 +595,7 @@ fn csv_rows(
     (file, modified): (&str, Timestamp),
     content: &str,
     format: &CsvFormat,
-    plan: &Plan,
+    (plan, formats): (&Plan, &SessionFormats),
     into: &mut Loading<'_>,
     failed: &mut dyn FnMut(Failure) -> SfResult<()>,
 ) -> SfResult<u64> {
@@ -643,7 +643,7 @@ fn csv_rows(
     let name: std::rc::Rc<str> = file.into();
     for record in read.records {
         let next = after(&record);
-        let mut starts = record.starts.clone();
+        let mut starts = record.values.clone();
         if let Plan::Items(sources) = plan {
             // A field the record doesn't have is NULL.
             starts.clear();
@@ -652,7 +652,7 @@ fn csv_rows(
                     Source::Field(index, _) => index,
                     Source::Expr(_, reads) => {
                         // An error in it is shown at the first field it reads.
-                        let first = reads.first().and_then(|n| record.starts.get(n - 1));
+                        let first = reads.first().and_then(|n| record.values.get(n - 1));
                         starts.push(first.copied().unwrap_or((record.line, 1)));
                         continue;
                     }
@@ -663,7 +663,7 @@ fn csv_rows(
                 column.push(record.fields.get(*index).cloned().flatten());
                 starts.push(
                     record
-                        .starts
+                        .values
                         .get(*index)
                         .copied()
                         .unwrap_or((record.line, 1)),
@@ -705,7 +705,7 @@ fn csv_rows(
             starts,
         });
     }
-    mark_padded(into, plan, from);
+    mark_padded(into, plan, formats, from);
     Ok(read.parsed)
 }
 
@@ -716,7 +716,7 @@ const PADDED: char = '\u{2}';
 /// Marks those of the rows from `from` on whose padding Snowflake's `COPY`
 /// refuses (recorded 2026-12-26): white space before a date or a timestamp,
 /// and white space around a number that stands for a date or a time.
-fn mark_padded(into: &mut Loading<'_>, plan: &Plan, from: usize) {
+fn mark_padded(into: &mut Loading<'_>, plan: &Plan, formats: &SessionFormats, from: usize) {
     for (index, (column, values)) in into.columns.iter().zip(&mut into.cells).enumerate() {
         // A cast that is written reads the field as any cast does.
         if let Plan::Items(sources) = plan
@@ -725,6 +725,10 @@ fn mark_padded(into: &mut Loading<'_>, plan: &Plan, from: usize) {
             continue;
         }
         let ty = into.table.columns.iter().find(|c| c.name == *column);
+        // How a format of the session takes padding isn't recorded.
+        if ty.is_some_and(|c| !formats.reads_auto(c.ty)) {
+            continue;
+        }
         let leading = match ty.map(|c| c.ty) {
             Some(
                 SfType::Date
@@ -1596,9 +1600,14 @@ fn read_files(
             FileFormat::Csv(csv) => {
                 let content = load::text(origin.0, bytes, csv.compression)?;
                 let before = into.origins.len();
-                let parsed = csv_rows(origin, &content, csv, job.plan, into, &mut |failure| {
-                    Err(failure.into_error(true))
-                })?;
+                let parsed = csv_rows(
+                    origin,
+                    &content,
+                    csv,
+                    (job.plan, &job.formats),
+                    into,
+                    &mut |failure| Err(failure.into_error(true)),
+                )?;
                 let loaded = u64::try_from(into.origins.len() - before).unwrap_or(u64::MAX);
                 FileLoad::Loaded { parsed, loaded }
             }

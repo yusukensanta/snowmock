@@ -144,7 +144,7 @@ impl Header {
             .map(|(column, source)| {
                 let value = source.and_then(|at| record.fields.get(at));
                 column.push(value.cloned().flatten());
-                let start = source.and_then(|at| record.starts.get(at));
+                let start = source.and_then(|at| record.values.get(at));
                 start.copied().unwrap_or((record.line, 1))
             })
             .collect()

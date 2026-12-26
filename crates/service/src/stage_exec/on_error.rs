@@ -471,6 +471,7 @@ impl CatalogExec<'_> {
     }
 
     /// Reads `file` into `into`, which is empty, and looks for its errors.
+    #[allow(clippy::too_many_lines)] // One arm for each file type, and then what is common.
     fn check_file(
         &mut self,
         job: &Job<'_>,
@@ -491,10 +492,17 @@ impl CatalogExec<'_> {
         let parsed = match job.format {
             FileFormat::Csv(csv) => {
                 content = load::text(path, bytes, csv.compression)?;
-                csv_rows(origin, &content, csv, job.plan, into, &mut |failure| {
-                    failures.push(failure);
-                    Ok(())
-                })?
+                csv_rows(
+                    origin,
+                    &content,
+                    csv,
+                    (job.plan, &job.formats),
+                    into,
+                    &mut |failure| {
+                        failures.push(failure);
+                        Ok(())
+                    },
+                )?
             }
             FileFormat::Json(json) => {
                 let text = load::text(path, bytes, json.compression)?;
@@ -1828,6 +1836,10 @@ mod tests {
         );
         // A cast that is written takes the spaces away.
         f.run("COPY INTO w (d) FROM (SELECT $1::DATE FROM @s/p/)");
+        // So does a format of the session's, as before.
+        f.run("alter session set date_input_format = 'DD.MM.YYYY'");
+        f.put("PUT file:///x @s/q", "q.csv", " 02.01.2026\n");
+        f.run("COPY INTO w (d) FROM @s/q/");
     }
 
     #[test]

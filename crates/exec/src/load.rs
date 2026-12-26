@@ -103,6 +103,9 @@ pub struct Record {
     pub fields: Vec<Option<String>>,
     /// Where each field starts: the line and the position in it.
     pub starts: Vec<(u64, usize)>,
+    /// Where an error in each field's value is told: as `starts`, but behind
+    /// the quote of a value that has one.
+    pub values: Vec<(u64, usize)>,
     /// The places right after the delimiters: before the spaces that
     /// `TRIM_SPACE` leaves out.
     pub begins: Vec<(u64, usize)>,
@@ -446,25 +449,26 @@ impl Reader<'_> {
         let line = self.line;
         self.record_line = line;
         let (mut fields, mut starts, mut begins) = (Vec::new(), Vec::new(), Vec::new());
+        let mut values = Vec::new();
         loop {
             begins.push((self.line, self.character));
             self.skip_space();
-            starts.push((self.line, self.character));
+            let mut place = (self.line, self.character);
+            starts.push(place);
             let field = match self.format.enclosed_by {
                 Some(quote) if self.chars.peek() == Some(&quote) => {
                     let value = self.enclosed(quote, fields.len())?;
                     // Snowflake places a value behind its quote, and one that
                     // had a doubled quote nowhere (recorded 2026-12-26).
-                    if let Some(text) = value.as_ref().filter(|t| !t.is_empty())
-                        && let Some(start) = starts.last_mut()
-                    {
-                        start.1 = if text.contains(quote) { 0 } else { start.1 + 1 };
+                    if let Some(text) = value.as_ref().filter(|t| !t.is_empty()) {
+                        place.1 = if text.contains(quote) { 0 } else { place.1 + 1 };
                     }
                     value
                 }
                 _ => self.unenclosed(),
             };
             fields.push(field);
+            values.push(place);
             if self.chars.peek() == Some(&self.format.field_delimiter) {
                 self.next();
                 continue;
@@ -478,6 +482,7 @@ impl Reader<'_> {
                 row: self.row,
                 fields,
                 starts,
+                values,
                 begins,
                 end,
                 last: self.chars.peek().is_none(),
