@@ -53,7 +53,7 @@ snowmock: ONE NUMBER(38,0) null
 TXT VARCHAR(3) null
 NUL VARCHAR(16777216) null
 ID NUMBER(38,0) not null
-C NUMBER(38,0) null
+C NUMBER(18,0) null
 U VARCHAR(60) null
 NOW TIMESTAMP_LTZ(9) null
 EMPTY VARCHAR(1) null
@@ -142,9 +142,6 @@ ok
 K NUMBER(38,0) not null
 C NUMBER(18,0) null
 M NUMBER(38,0) null
-snowmock: K NUMBER(38,0) not null
-C NUMBER(38,0) null
-M NUMBER(38,0) null
 
 > create or replace view nv3 as select id from nn union all select id from o
 ok
@@ -171,10 +168,6 @@ ok
 > describe view nv7
 ID NUMBER(38,0) not null
 R NUMBER(18,0) null
-CO NUMBER(38,0) null
-P NUMBER(38,0) null
-snowmock: ID NUMBER(38,0) not null
-R NUMBER(38,0) null
 CO NUMBER(38,0) null
 P NUMBER(38,0) null
 

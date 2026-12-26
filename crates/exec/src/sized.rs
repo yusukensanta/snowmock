@@ -33,6 +33,7 @@ use snowmock_core::{SfError, SfType};
 
 use crate::encodings::{from_base64, to_base64};
 use crate::session_formats::OWN_TEXT;
+use crate::whole_counts::PRECISION;
 
 /// Result-field metadata key holding a sized cast's length.
 pub(crate) const LENGTH: &str = "snowmock.length";
@@ -65,6 +66,15 @@ pub(crate) fn with_length(ty: SfType, field: &Field) -> SfType {
     ) {
         (SfType::Varchar { .. }, Some(length)) => SfType::Varchar { length },
         (SfType::Binary { .. }, Some(length)) => SfType::Binary { length },
+        // Also a whole number that counts or places has its precision there
+        // (`whole_counts.rs`).
+        (SfType::Number { scale: 0, .. }, _) if field.data_type().is_integer() => {
+            let precision = field.metadata().get(PRECISION);
+            SfType::Number {
+                precision: precision.and_then(|p| p.parse().ok()).unwrap_or(38),
+                scale: 0,
+            }
+        }
         (other, _) => other,
     }
 }

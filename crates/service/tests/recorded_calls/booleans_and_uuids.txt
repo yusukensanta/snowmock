@@ -49,7 +49,6 @@ TRY_TO_BOOLEAN(v) => ERR 1065 22023 SQL compilation error:\nFunction TRY_CAST ca
 TRY_TO_BOOLEAN(d) => ERR 1007 22023 SQL compilation error:\ninvalid type [TRY_TO_BOOLEAN(K.D)] for parameter 'TO_BOOLEAN'
 TRY_TO_BOOLEAN(f) => ERR 1007 22023 SQL compilation error:\ninvalid type [TRY_TO_BOOLEAN(K.F)] for parameter 'TO_BOOLEAN'
 LENGTH(UUID_STRING()) => ["36","36","36"] NUMBER(18,0)
-snowmock: ["36","36","36"] NUMBER(38,0)
 UUID_STRING('fe971b24-9572-4005-b22f-351e9c09274d','foo') => ["dc0b6f65-fca6-5b4b-9d37-ccc3fde1f3e2","dc0b6f65-fca6-5b4b-9d37-ccc3fde1f3e2","dc0b6f65-fca6-5b4b-9d37-ccc3fde1f3e2"] VARCHAR(36)
 UUID_STRING('6ba7b810-9dad-11d1-80b4-00c04fd430c8','www.example.com') => ["2ed6657d-e927-568b-95e1-2665a8aea6a2","2ed6657d-e927-568b-95e1-2665a8aea6a2","2ed6657d-e927-568b-95e1-2665a8aea6a2"] VARCHAR(36)
 UUID_STRING('FE971B24-9572-4005-B22F-351E9C09274D','foo') => ["dc0b6f65-fca6-5b4b-9d37-ccc3fde1f3e2","dc0b6f65-fca6-5b4b-9d37-ccc3fde1f3e2","dc0b6f65-fca6-5b4b-9d37-ccc3fde1f3e2"] VARCHAR(36)

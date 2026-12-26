@@ -135,6 +135,7 @@ mod value_windows;
 mod variance;
 pub mod variant;
 mod week;
+mod whole_counts;
 mod widen;
 mod width_bucket;
 mod widths;
@@ -1310,6 +1311,7 @@ async fn plan(
         .and_then(|p| as_text::exact_cells(p, columns, &types, &time.formats))
         .and_then(|p| as_text::Rule::new(time).write_texts(p))
         .and_then(is_null::rewrite)
+        .and_then(whole_counts::declare)
         .map_err(|e| engine_error(&e))?;
     if seeded::counts_in(sql)
         || (sql.contains("random(") && random::is_seeded(&plan).map_err(|e| engine_error(&e))?)
@@ -2933,7 +2935,12 @@ mod tests {
                 T0,
             )
             .unwrap();
-        assert_eq!(agg.columns[0].ty, SfType::INTEGER);
+        // `COUNT` has 18 digits.
+        let count = SfType::Number {
+            precision: 18,
+            scale: 0,
+        };
+        assert_eq!(agg.columns[0].ty, count);
         assert_eq!(
             agg.rows[0][0],
             Value::Number {
@@ -3990,15 +3997,17 @@ mod tests {
         let sql = r#"SELECT substr("S", 1, 2) AS "A", length("S") AS "B", upper("S") AS "C", "S" || 'xy' AS "D", extract(year FROM "TS") AS "E" FROM "DB"."S"."T""#;
         let res = engine.query(sql, vec![input.clone()], T0).unwrap();
         let got: Vec<_> = res.columns.iter().map(|c| (c.ty, c.nullable)).collect();
-        let int = SfType::Number {
-            precision: 38,
-            scale: 0,
-        };
         assert_eq!(
             got,
             [
                 (SfType::Varchar { length: 10 }, false),
-                (int, false),
+                (
+                    SfType::Number {
+                        precision: 18,
+                        scale: 0
+                    },
+                    false
+                ),
                 (SfType::Varchar { length: 30 }, false),
                 (SfType::Varchar { length: 12 }, false),
                 (
