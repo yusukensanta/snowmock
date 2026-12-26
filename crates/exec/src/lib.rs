@@ -4563,6 +4563,28 @@ mod tests {
         assert_eq!(err.code, "001814", "{err:?}");
     }
 
+    /// `GREATEST` and `LEAST` of numbers hold them all, a literal by its
+    /// digits (recorded 2026-12-26, #291).
+    #[test]
+    fn greatest_and_least_have_the_number_that_holds_their_arguments() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let from = "from (select cast(1 as int) i, cast(2.5 as decimal(5,2)) n, \
+                    cast(3.125 as decimal(10,3)) m)";
+        for (expr, want) in [
+            ("greatest(1, 2)", "NUMBER(1,0)"),
+            ("least(1.5, 100)", "NUMBER(4,1)"),
+            ("greatest(i, n)", "NUMBER(38,2)"),
+            ("least(n, m)", "NUMBER(10,3)"),
+            ("greatest(n, 1)", "NUMBER(5,2)"),
+            ("greatest(1, 2, null)", "NUMBER(1,0)"),
+        ] {
+            let cols = engine
+                .describe(&format!("select {expr} {from}"), vec![], T0)
+                .unwrap_or_else(|e| panic!("{expr}: {e:?}"));
+            assert_eq!(cols[0].ty.to_string(), want, "{expr}");
+        }
+    }
+
     /// `MEDIAN` reads every value, or fails as Snowflake does (recorded
     /// 2026-12-23).
     #[test]

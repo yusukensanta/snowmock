@@ -169,9 +169,23 @@ impl ExprPlanner for Planner {
             ("coalesce" | "nvl", [_, ..]) => 0,
             ("nvl2", [_, _, ..]) => 1,
             // Compared and returned as `FLOAT`s when one of them is one.
-            ("greatest" | "least" | "nullif", _) => {
+            // `GREATEST` and `LEAST` of numbers have the `NUMBER` that holds
+            // them all, a literal counting by its digits, as `COALESCE` has
+            // (recorded 2026-12-26, #291).
+            (name @ ("greatest" | "least" | "nullif"), _) => {
+                let number = if name == "nullif" {
+                    None
+                } else {
+                    number_type(&expr.args, schema)?
+                };
+                let number =
+                    number.map(|(p, s)| DataType::Decimal128(p, i8::try_from(s).unwrap_or(0)));
                 let mut expr = expr;
-                if let Some(ty) = float_type(&expr.args, schema)? {
+                let ty = match number {
+                    Some(ty) => Some(ty),
+                    None => float_type(&expr.args, schema)?,
+                };
+                if let Some(ty) = ty {
                     for a in &mut expr.args {
                         *a = cast(a.clone(), ty.clone());
                     }
