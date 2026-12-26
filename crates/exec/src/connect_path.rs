@@ -21,6 +21,9 @@ use snowmock_sql::PATH_FUNCTION;
 /// Stands before and after each row's values in a path.
 const END: char = '\u{1e}';
 
+/// The most bytes a path has: tens of thousands of rows of short values.
+const LONGEST: usize = 1 << 19;
+
 /// The function, for every engine session.
 pub(crate) fn functions() -> Vec<ScalarUDF> {
     vec![ScalarUDF::from(ConnectPath {
@@ -106,6 +109,12 @@ impl ScalarUDFImpl for ConnectPath {
                 ))));
             }
             path.push_str(&node);
+            // Whatever a cycle's values are, a branch ends here.
+            if path.len() > LONGEST {
+                return Err(DataFusionError::External(Box::new(SfError::not_supported(
+                    "a CONNECT BY branch this deep",
+                ))));
+            }
             out.append_value(path);
         }
         Ok(ColumnarValue::Array(Arc::new(out.finish())))

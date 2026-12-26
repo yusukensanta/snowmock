@@ -45,7 +45,7 @@ const PATH_COLUMN: &str = "\u{1d}PATH";
 const RECURSION: &str = "__SNOWMOCK_HIERARCHY";
 const PARENT: &str = "__SNOWMOCK_PRIOR";
 /// The `WITH` query of the rows of the `FROM`.
-const SOURCE: &str = "\u{1d}SOURCE";
+pub(crate) const SOURCE: &str = "\u{1d}SOURCE";
 /// The alias of a subquery without one.
 const SUBQUERY: &str = "\u{1d}SUBQUERY";
 

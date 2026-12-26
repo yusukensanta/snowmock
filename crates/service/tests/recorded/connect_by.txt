@@ -211,3 +211,23 @@ snowmock: ERR SNOWMOCK-0001
 > select id from (select id, parent from ~h order by id limit 3) start with id = 1 connect by parent = prior id
 []
 snowmock: ERR SNOWMOCK-0001
+
+> select id from (select id, parent, seq4() as n from ~h) start with id = 1 connect by parent = prior id
+[]
+snowmock: ERR SNOWMOCK-0001
+
+> with s as (select id, parent, random(1) as n from ~h) select id from s start with id = 1 connect by parent = prior id
+[]
+snowmock: ERR SNOWMOCK-0001
+
+> select * from (select id, parent, 1+1 from ~h where id = 1) start with id = 1 connect by parent = prior id
+[{"1+1":2,"ID":1,"PARENT":null}]
+
+> CREATE TABLE ~deep (id INT, parent INT)
+ok
+
+> INSERT INTO ~deep SELECT seq4(), seq4() - 1 FROM TABLE(GENERATOR(ROWCOUNT => 300))
+[{"#rows inserted":300}]
+
+> select max(level) as m from ~deep start with id = 0 connect by parent = prior id
+[{"M":300}]
