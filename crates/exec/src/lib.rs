@@ -76,6 +76,7 @@ mod now;
 mod null_args;
 mod number_funcs;
 mod outer_refs;
+mod percentile;
 mod plan_widths;
 mod random;
 mod recursive_types;
@@ -108,6 +109,7 @@ mod unique_keys;
 pub mod unload;
 mod uuid_string;
 mod value_windows;
+mod variance;
 pub mod variant;
 mod week;
 mod widen;
@@ -1030,6 +1032,10 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     SessionContext::register_udaf(ctx, average::function());
     SessionContext::register_udaf(ctx, sum::function(sum::Use::Total));
     SessionContext::register_udaf(ctx, median::function());
+    SessionContext::register_udaf(ctx, percentile::function());
+    for function in variance::functions() {
+        SessionContext::register_udaf(ctx, function);
+    }
     for function in events::functions() {
         SessionContext::register_udwf(ctx, function);
     }

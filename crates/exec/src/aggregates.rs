@@ -24,15 +24,16 @@
 use std::cmp::{max, min};
 use std::sync::Arc;
 
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::Column;
 use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::Transformed;
 use datafusion::error::Result;
 use datafusion::functions_aggregate::count::count_udaf;
 use datafusion::logical_expr::expr::AggregateFunction;
+use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::{
-    Aggregate, Expr, ExprSchemable, LogicalPlan, Projection, cast, lit, when,
+    Aggregate, AggregateUDF, Expr, ExprSchemable, LogicalPlan, Projection, cast, lit, when,
 };
 
 use crate::arith::{MAX_PRECISION, divide};
@@ -46,6 +47,16 @@ pub(crate) fn retype(plan: LogicalPlan) -> Result<LogicalPlan> {
         other => Ok(Transformed::no(other)),
     })
     .map(|t| t.data)
+}
+
+/// The types that the engine's `function` reads arguments of `types` as.
+pub(crate) fn coerced(function: &AggregateUDF, types: &[DataType]) -> Result<Vec<DataType>> {
+    let fields: Vec<FieldRef> = types
+        .iter()
+        .map(|t| Arc::new(Field::new("x", t.clone(), true)))
+        .collect();
+    let fields = fields_with_udf(&fields, function)?;
+    Ok(fields.iter().map(|f| f.data_type().clone()).collect())
 }
 
 /// How a call is retyped.

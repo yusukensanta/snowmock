@@ -940,7 +940,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`AUTO_REFRESH_REGISTRATION_HISTORY`](https://docs.snowflake.com/en/sql-reference/functions/auto_refresh_registration_history) | Not supported |
 | [`AVAILABLE_LISTINGS`](https://docs.snowflake.com/en/sql-reference/functions/available_listings) | Not supported |
 | [`AVAILABLE_LISTING_REFRESH_HISTORY`](https://docs.snowflake.com/en/sql-reference/functions/available_listing_refresh_history) | Not supported |
-| [`AVG`](https://docs.snowflake.com/en/sql-reference/functions/avg) | Wrong results |
+| [`AVG`](https://docs.snowflake.com/en/sql-reference/functions/avg) | Emulated |
 | [`AVG (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_avg) | Not supported |
 | [`AVG_CHANGE_LAST_EIGHT_PERIODS (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_avg_change_last_eight_periods) | Not supported |
 | [`AVG_CHANGE_LAST_FOUR_PERIODS (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_avg_change_last_four_periods) | Not supported |
@@ -1413,7 +1413,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`MD5_NUMBER_LOWER64`](https://docs.snowflake.com/en/sql-reference/functions/md5_number_lower64) | Emulated |
 | [`MD5_NUMBER_UPPER64`](https://docs.snowflake.com/en/sql-reference/functions/md5_number_upper64) | Emulated |
 | [`MEAN_ERROR (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_mean_error) | Not supported |
-| [`MEDIAN`](https://docs.snowflake.com/en/sql-reference/functions/median) | Wrong results |
+| [`MEDIAN`](https://docs.snowflake.com/en/sql-reference/functions/median) | Emulated |
 | [`MEDIAN (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_median) | Not supported |
 | [`MEDIAN_CHANGE_LAST_EIGHT_PERIODS (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_median_change_last_eight_periods) | Not supported |
 | [`MEDIAN_CHANGE_LAST_FOUR_PERIODS (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_median_change_last_four_periods) | Not supported |
@@ -1548,7 +1548,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`PARSE_JSON`](https://docs.snowflake.com/en/sql-reference/functions/parse_json) | Emulated |
 | [`PARSE_URL`](https://docs.snowflake.com/en/sql-reference/functions/parse_url) | Not supported |
 | [`PARSE_XML`](https://docs.snowflake.com/en/sql-reference/functions/parse_xml) | Not supported |
-| [`PERCENTILE_CONT`](https://docs.snowflake.com/en/sql-reference/functions/percentile_cont) | Wrong results |
+| [`PERCENTILE_CONT`](https://docs.snowflake.com/en/sql-reference/functions/percentile_cont) | Emulated |
 | [`PERCENTILE_DISC`](https://docs.snowflake.com/en/sql-reference/functions/percentile_disc) | Emulated |
 | [`PERCENT_RANK`](https://docs.snowflake.com/en/sql-reference/functions/percent_rank) | Works |
 | [`PERIOD_BEGIN`](https://docs.snowflake.com/en/sql-reference/functions/period_begin) | Not supported |
@@ -1614,7 +1614,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`REPLICATION_USAGE_HISTORY`](https://docs.snowflake.com/en/sql-reference/functions/replication_usage_history) | Not supported |
 | [`REST_EVENT_HISTORY`](https://docs.snowflake.com/en/sql-reference/functions/rest_event_history) | Not supported |
 | [`RESULT_SCAN`](https://docs.snowflake.com/en/sql-reference/functions/result_scan) | Emulated |
-| [`REVERSE`](https://docs.snowflake.com/en/sql-reference/functions/reverse) | Wrong results |
+| [`REVERSE`](https://docs.snowflake.com/en/sql-reference/functions/reverse) | Works |
 | [`RIGHT`](https://docs.snowflake.com/en/sql-reference/functions/right) | Emulated |
 | [`RMSE (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_rmse) | Not supported |
 | [`ROUND`](https://docs.snowflake.com/en/sql-reference/functions/round) | Emulated |
@@ -1766,7 +1766,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`ST_YMAX`](https://docs.snowflake.com/en/sql-reference/functions/st_ymax) | Not supported |
 | [`ST_YMIN`](https://docs.snowflake.com/en/sql-reference/functions/st_ymin) | Not supported |
 | [`SUBSTR , SUBSTRING`](https://docs.snowflake.com/en/sql-reference/functions/substr) | Emulated |
-| [`SUM`](https://docs.snowflake.com/en/sql-reference/functions/sum) | Wrong results |
+| [`SUM`](https://docs.snowflake.com/en/sql-reference/functions/sum) | Emulated |
 | [`SUM (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_sum) | Not supported |
 | [`SUM_CHANGE_LAST_EIGHT_PERIODS (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_sum_change_last_eight_periods) | Not supported |
 | [`SUM_CHANGE_LAST_FOUR_PERIODS (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_sum_change_last_four_periods) | Not supported |
@@ -2169,10 +2169,10 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`VALIDATE`](https://docs.snowflake.com/en/sql-reference/functions/validate) | Not supported |
 | [`VALIDATE_PIPE_LOAD`](https://docs.snowflake.com/en/sql-reference/functions/validate_pipe_load) | Not supported |
 | [`VARIANCE (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_variance) | Not supported |
-| [`VARIANCE , VARIANCE_SAMP`](https://docs.snowflake.com/en/sql-reference/functions/variance) | Not supported |
-| [`VARIANCE_POP`](https://docs.snowflake.com/en/sql-reference/functions/variance_pop) | Not supported |
-| [`VAR_POP`](https://docs.snowflake.com/en/sql-reference/functions/var_pop) | Wrong results |
-| [`VAR_SAMP`](https://docs.snowflake.com/en/sql-reference/functions/var_samp) | Wrong results |
+| [`VARIANCE , VARIANCE_SAMP`](https://docs.snowflake.com/en/sql-reference/functions/variance) | Emulated |
+| [`VARIANCE_POP`](https://docs.snowflake.com/en/sql-reference/functions/variance_pop) | Emulated |
+| [`VAR_POP`](https://docs.snowflake.com/en/sql-reference/functions/var_pop) | Emulated |
+| [`VAR_SAMP`](https://docs.snowflake.com/en/sql-reference/functions/var_samp) | Emulated |
 | [`VECTOR_AVG`](https://docs.snowflake.com/en/sql-reference/functions/vector_avg) | Not supported |
 | [`VECTOR_COSINE_SIMILARITY`](https://docs.snowflake.com/en/sql-reference/functions/vector_cosine_similarity) | Not supported |
 | [`VECTOR_INNER_PRODUCT`](https://docs.snowflake.com/en/sql-reference/functions/vector_inner_product) | Not supported |
