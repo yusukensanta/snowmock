@@ -4,14 +4,16 @@
 //! number (#317). Snowflake adds in 128 bits too, but fails (recorded 2026-12-25):
 //!
 //! - `100058` when an addition passes 128 bits, as an aggregate or over a whole
-//!   partition, even if later rows bring the sum back (with `DISTINCT`, here only when
-//!   the whole sum does);
+//!   partition, even if later rows bring the sum back;
 //! - `100045` when the sum of a frame does, for a window that moves or grows;
 //! - `100071` when the sum fits 128 bits but not 38 digits.
 //!
 //! The sum that an `AVG` is computed from ([`crate::aggregates`]) may pass 38 digits:
 //! its average is checked, or the sum with `100046` where the average has the scale of
 //! its argument.
+//!
+//! A `DISTINCT` sum has no order of its values, so only its total is checked. That isn't so
+//! where the engine makes a plain sum over a `GROUP BY` of it, for a single argument.
 //!
 //! A sum of the engine's integers (literals, counts) stays one of 64 bits, but fails past
 //! them rather than wrap. Other argument types go to the engine's `sum`.
@@ -523,7 +525,7 @@ mod tests {
     #[test]
     fn a_distinct_sum_depends_on_no_order() {
         let (a, b) = (9 * 10_i128.pow(37), 89 * 10_i128.pow(36));
-        let mut values = vec![a, b, 1, -a, -b, -b];
+        let mut values = [a, b, 1, -a, -b, -b];
         for _ in 0..values.len() {
             values.rotate_left(1);
             let mut whole = distinct();
