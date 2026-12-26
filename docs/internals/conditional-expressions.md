@@ -58,7 +58,6 @@ That `CASE` writes `expr` once for each search value, so a `DECODE` nested in it
 
 - A number with a boolean fails with `SNOWMOCK-0001` (Snowflake gives `BOOLEAN`).
 - Strings beside `TIME`, `BINARY` or semi-structured values, beside two of numbers, booleans and dates at once, or as a `LAG`/`LEAD` default, follow the engine.
-- A string with too many digits for the result fails with `100039` (Snowflake: `400109`).
 - A literal written with an exponent counts as `NUMBER(18,5)`: `IFF(c, i, '1e2')` is `NUMBER(38,5)` (Snowflake: `NUMBER(38,0)`).
 - A branch cast that overflows the result type at planning time, such as `IFF(c, 99999999999999999999999999999999999999, 0.5)` (`NUMBER(38,1)`), fails with `100046` as Snowflake does, but whichever branch is taken: Snowflake fails only when that branch is taken (#176). A plain overflowing cast (`99999999999999999999999999999999999999::NUMBER(38,1)`) fails the same way.
 - Error messages show `[IFF]` where Snowflake echoes the call as written.
