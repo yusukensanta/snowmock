@@ -1178,7 +1178,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`GET_CONDITION_QUERY_UUID`](https://docs.snowflake.com/en/sql-reference/functions/get_condition_query_uuid) | Not supported |
 | [`GET_CONFIGURATION_VALUE (SYS_CONTEXT function)`](https://docs.snowflake.com/en/sql-reference/functions/get_configuration_value) | Not supported |
 | [`GET_CONTACTS`](https://docs.snowflake.com/en/sql-reference/functions/get_contacts) | Not supported |
-| [`GET_DDL`](https://docs.snowflake.com/en/sql-reference/functions/get_ddl) | Not supported |
+| [`GET_DDL`](https://docs.snowflake.com/en/sql-reference/functions/get_ddl) | Emulated |
 | [`GET_IGNORE_CASE`](https://docs.snowflake.com/en/sql-reference/functions/get_ignore_case) | Emulated |
 | [`GET_JOB_HISTORY`](https://docs.snowflake.com/en/sql-reference/functions/get_job_history) | Not supported |
 | [`GET_LINEAGE (SNOWFLAKE.CORE)`](https://docs.snowflake.com/en/sql-reference/functions/get_lineage-snowflake-core) | Not supported |

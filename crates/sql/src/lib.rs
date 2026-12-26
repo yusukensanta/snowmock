@@ -30,6 +30,7 @@ mod comment;
 mod cte_names;
 mod ctes;
 mod ddl;
+mod ddl_text;
 mod default_value;
 mod dml;
 mod dml_errors;
@@ -56,6 +57,7 @@ mod placeholder;
 mod print;
 mod query;
 mod results;
+mod schema_options;
 mod select;
 mod sequence;
 mod session;
@@ -88,6 +90,7 @@ pub use calls::{
 };
 pub use cluster::{ClusterKey, KeyColumn, TableOptions};
 pub use ddl::duplicate_column;
+pub use ddl_text::{ddl_default, quoted_comment, view_head_comment, view_tail};
 pub use default_value::EngineExpr;
 pub use dynamic::{PivotValues, pivot_columns_error};
 pub use functions::{
@@ -230,6 +233,22 @@ pub enum ConstExpr {
     },
     /// A value from the session context.
     Context(ContextFunction),
+    /// `GET_DDL('type', 'name'[, full])`.
+    GetDdl {
+        /// The type of the object, as written.
+        object_type: String,
+        /// Its name; `None` for NULL.
+        name: Option<String>,
+        /// Whether the text names the object in full.
+        full: bool,
+    },
+    /// What the service has computed already, a text.
+    Computed {
+        /// The text, or NULL.
+        value: Value,
+        /// Whether the column is nullable.
+        nullable: bool,
+    },
     /// `IS_ROLE_IN_SESSION('name')`.
     RoleInSession(String),
     /// A bind variable, supplied with the request.
@@ -504,6 +523,10 @@ pub enum Compiled {
         name: ObjName,
         /// What to do if it exists.
         mode: CreateMode,
+        /// `CREATE TRANSIENT SCHEMA`.
+        transient: bool,
+        /// `COMMENT`
+        comment: Option<String>,
     },
     /// `CREATE [OR REPLACE] [TRANSIENT] SCHEMA [IF NOT EXISTS] name CLONE source`
     CloneSchema(ContainerClone),
@@ -840,6 +863,16 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     // `database..name` for every reader that follows.
     let written = double_dot::written_out(sql);
     let sql = written.as_deref().unwrap_or(sql);
+    if let Some(options) = schema_options::take(sql) {
+        let mut compiled = compile(&options.rest)?;
+        if let Compiled::CreateSchema {
+            transient, comment, ..
+        } = &mut compiled
+        {
+            (*transient, *comment) = (options.transient, options.comment);
+        }
+        return Ok(compiled);
+    }
     if let Some(begin) = transaction::compile(sql) {
         return Ok(begin);
     }
