@@ -235,7 +235,7 @@ fn stored_values_follow_the_formats() {
     );
 }
 
-/// The casts around a TIMESTAMP_LTZ are planned earlier than others.
+/// The casts around a `TIMESTAMP_LTZ` are planned earlier than others.
 #[test]
 fn input_formats_count_beside_a_timestamp_ltz() {
     let s = session();
@@ -338,6 +338,84 @@ fn a_set_operation_of_a_date_and_a_text_reads_the_format() {
         let e = s.0.execute(&s.1, sql).unwrap_err().error;
         assert_eq!(e.code, "SNOWMOCK-0001", "{sql}: {}", e.message);
     }
+}
+
+#[test]
+fn ff_has_the_digits_of_the_largest_scale_of_a_set_operation() {
+    let s = session();
+    run(&s, "alter session set timezone = 'America/Los_Angeles'");
+    run(
+        &s,
+        "create table a (n3 timestamp_ntz(3), n0 timestamp_ntz(0), n6 timestamp_ntz(6), \
+         l3 timestamp_ltz(3), l0 timestamp_ltz(0), t3 time(3), t0 time(0), d date)",
+    );
+    run(
+        &s,
+        "insert into a values ('2026-04-03 01:02:03.45', '2026-04-03 01:02:03', \
+         '2026-04-03 01:02:03.456789', '2026-04-03 01:02:03.45', '2026-04-03 01:02:03', \
+         '01:02:03.45', '01:02:03', '2026-04-03')",
+    );
+    run(&s, "create table w (v varchar)");
+    run(
+        &s,
+        "alter session set timestamp_ntz_output_format = 'SS.FF' \
+         timestamp_ltz_output_format = 'SS.FF' time_output_format = 'SS.FF'",
+    );
+    for (query, want) in [
+        (
+            "select n3 x from a union all select n0 from a",
+            &["03.000", "03.450"][..],
+        ),
+        (
+            "select n0 x from a union all select n3 from a",
+            &["03.000", "03.450"],
+        ),
+        (
+            "select n3 x from a union select n0 from a",
+            &["03.000", "03.450"],
+        ),
+        (
+            "select n0 x from a union all select n3 from a union all select n0 from a",
+            &["03.000", "03.000", "03.450"],
+        ),
+        (
+            "select l3 x from a union all select l0 from a",
+            &["03.000", "03.450"],
+        ),
+        (
+            "select t3 x from a union all select t0 from a",
+            &["03.000", "03.450"],
+        ),
+        (
+            "select n3 x from a union all select l0 from a",
+            &["03.000", "03.450"],
+        ),
+        (
+            "select l3 x from a union all select d from a",
+            &["00.000", "03.450"],
+        ),
+        (
+            "select n6 x from a union all select l3 from a",
+            &["03.450000", "03.456789"],
+        ),
+        ("select n3 x from a", &["03.450"]),
+        ("select n0 x from a", &["03."]),
+    ] {
+        for text in ["x::varchar", "x || ''", "to_char(x)"] {
+            check_rows(&s, &format!("select {text} from ({query})"), want);
+        }
+        run(&s, "delete from w");
+        run(
+            &s,
+            &format!("insert into w select x::varchar from ({query})"),
+        );
+        check_rows(&s, "select v from w", want);
+    }
+    check_rows(
+        &s,
+        "select n3::varchar, grouping(n3::varchar), count(*) from a group by rollup(n3::varchar)",
+        &["03.450|0|1", "NULL|1|1"],
+    );
 }
 
 #[test]

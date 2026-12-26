@@ -287,6 +287,31 @@ impl Rule {
         .map(|t| t.data)
     }
 
+    /// `plan` with the values that become text written in the session's
+    /// formats. `FF` needs the scale of the value, and the engine forgets the
+    /// scale of a set operation when it adds its implied casts. So they are
+    /// added now, and the scales given back. It comes after [`exact_cells`],
+    /// which marks the cells that no format is for.
+    pub(crate) fn write_texts(&self, plan: LogicalPlan) -> Result<LogicalPlan> {
+        if self.formats == self.formats.input_only() {
+            return Ok(plan);
+        }
+        // `GROUPING` finds its keys by their expressions.
+        let Some(marked) = ltz::keys_as_positions(plan.clone())? else {
+            return Ok(plan);
+        };
+        let coerced = TypeCoercion::new().analyze(marked, &ConfigOptions::default())?;
+        let written =
+            crate::plan_widths::widest(coerced)?.transform_up_with_subqueries(|node| {
+                let schema = input_schema(&node)?;
+                map_named(node, |e| e.transform_up(|e| self.formatted(e, &schema)))
+            })?;
+        written
+            .data
+            .transform_up_with_subqueries(ltz::positions_as_keys)
+            .map(|t| t.data)
+    }
+
     /// `expr`, a cast or one of snowmock's functions for a cast, in the
     /// session's format.
     fn formatted(&self, expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {

@@ -955,6 +955,7 @@ async fn planned(
         .and_then(|p| ltz::rewrite(p, &as_text::Rule::new(time), &types))
         .and_then(format_funcs::with_fractions)
         .and_then(|p| as_text::exact_cells(p, columns, &types))
+        .and_then(|p| as_text::Rule::new(time).write_texts(p))
         .map_err(|e| engine_error(&e))?;
     Ok(DataFrame::new(state, plan))
 }
@@ -1325,6 +1326,11 @@ fn shape(
 mod tests {
     use super::*;
 
+    /// A statement at the epoch, in UTC and with the default formats.
+    pub(crate) fn utc() -> StatementTime {
+        StatementTime::from(Timestamp::from_micros(0))
+    }
+
     pub(crate) fn empty_context() -> SessionContext {
         context(
             &PartitionStore::in_memory(),
@@ -1342,7 +1348,7 @@ mod tests {
         let ctx = empty_context();
         let sql = "select (select count(*) from (values ('2024-05-18')) y(s) \
                    where y.s::date in (x.d)) from (select current_date d) x";
-        let plan = plan(&ctx, sql, "UTC", &[]).await.unwrap();
+        let plan = plan(&ctx, sql, &crate::tests::utc(), &[]).await.unwrap();
         let plan = plan
             .into_optimized_plan()
             .unwrap()
@@ -1366,7 +1372,7 @@ mod tests {
                    (values (1, '2024-05-18'), (2, '2024-05-17')) v(id, d)) x where x.d >= '2024-05-01' and \
                    (select count(*) from (values ('d', '2024-05-18'), ('x', 'abc')) y(k, s) \
                     where y.k = 'd' and y.s::date = x.d) > 0";
-        let plan = plan(&ctx, sql, "UTC", &[]).await.unwrap();
+        let plan = plan(&ctx, sql, &crate::tests::utc(), &[]).await.unwrap();
         let logical = plan.clone().into_optimized_plan().unwrap();
         let logical = logical.display_indent().to_string();
         let physical = plan.create_physical_plan().await.unwrap();
@@ -1403,7 +1409,10 @@ mod tests {
             format!("select count(*) from {y}, {x} where y.s::date = x.d"),
         ] {
             let ctx = empty_context();
-            let (state, plan) = plan(&ctx, &sql, "UTC", &[]).await.unwrap().into_parts();
+            let (state, plan) = plan(&ctx, &sql, &crate::tests::utc(), &[])
+                .await
+                .unwrap()
+                .into_parts();
             let ours = state.optimize(&plan).unwrap().display_indent().to_string();
             let ctx = empty_context();
             let state = SessionStateBuilder::new_from_existing(ctx.state())
