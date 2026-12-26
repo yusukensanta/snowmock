@@ -6168,6 +6168,7 @@ mod tests {
             ("select upper(u) from t union all select 'abc'", varchar(15)),
             ("select upper(u) from t where upper(u) = 'V'", varchar(15)),
             ("select max(upper(u)) from t", varchar(15)),
+            ("select max(lower(u)) from t", varchar(16_777_216)),
             (
                 "select upper(u) from t group by rollup(upper(u))",
                 varchar(15),

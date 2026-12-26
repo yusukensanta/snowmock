@@ -91,7 +91,9 @@ pub(crate) fn with_lengths(plan: LogicalPlan) -> Result<LogicalPlan> {
                     .map(|e| match e {
                         // The set stays bare; its keys are tagged.
                         Expr::GroupingSet(_) if !grouping => e
-                            .map_children(|key| Ok(Transformed::yes(sized(&tag, key, &schema))))
+                            .map_children(|key| {
+                                Ok(Transformed::yes(sized_if_safe(&tag, key, &schema)))
+                            })
                             .map(|t| t.data),
                         Expr::GroupingSet(_) => Ok(e),
                         e => Ok(sized(&tag, e, &schema)),
@@ -106,7 +108,7 @@ pub(crate) fn with_lengths(plan: LogicalPlan) -> Result<LogicalPlan> {
                         Expr::AggregateFunction(f)
                             if matches!(f.func.name(), "min" | "max" | "any_value") =>
                         {
-                            sized(&tag, e, &schema)
+                            sized_if_safe(&tag, e, &schema)
                         }
                         _ => e,
                     })
@@ -126,6 +128,17 @@ pub(crate) fn with_lengths(plan: LogicalPlan) -> Result<LogicalPlan> {
         outer_refs::transform_up(plan, rewrite)
     };
     rewritten.map(|t| t.data)
+}
+
+/// [`sized`], but for an expression with `LOWER`, which can be longer than its
+/// argument (`'İ'` gives two characters): a `CREATE TABLE … AS` would refuse
+/// such a value where Snowflake takes it (recorded 2026-12-26).
+fn sized_if_safe(tag: &Arc<ScalarUDF>, expr: Expr, schema: &DFSchema) -> Expr {
+    let lower = |e: &Expr| Ok(matches!(e, Expr::ScalarFunction(f) if f.name() == "lower"));
+    if expr.exists(lower).unwrap_or(true) {
+        return expr;
+    }
+    sized(tag, expr, schema)
 }
 
 /// `expr` with each string function in it tagged, under the name it had.
