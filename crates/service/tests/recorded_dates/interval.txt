@@ -3,11 +3,8 @@
 1 + '2024-02-28'::date => 2024-02-29 DATE[SB4]
 '2024-02-28'::date - 1 => 2024-02-27 DATE[SB4]
 '2024-03-01'::date - '2024-02-28'::date => 2 NUMBER(9,0)[SB4]
-snowmock: 2 NUMBER(38,0)
 '2024-02-28'::date + 1.5 => 2024-03-01 DATE[SB4]
-snowmock: ERR SNOWMOCK-0001
 '2024-02-28 10:00:00'::timestamp_ntz + 1 => ERR 1044 42P13 SQL compilation error: error line 1 at position 52\nInvalid argument types for function '+': (TIMESTAMP_NTZ(9), NUMBER(1,0))
-snowmock: ERR SNOWMOCK-0001
 '2024-02-28 10:00:00'::timestamp_ntz - '2024-02-27'::timestamp_ntz => +1 10:00:00.000000000 INTERVAL DAY(9) TO SECOND(9)[SB16]
 snowmock: ERR SNOWMOCK-0001
 '2024-02-28'::date + INTERVAL '1 day' => 2024-02-29 DATE[SB4]
@@ -23,9 +20,7 @@ INTERVAL '1 day' + '2024-02-28'::date => ERR 1044 42P13 SQL compilation error: e
 '2024-02-28'::date + INTERVAL '-1 day' => 2024-02-27 DATE[SB4]
 '2024-02-28 10:00:00'::timestamp_ltz + INTERVAL '1 d' => 2024-02-29 10:00:00.000 +0530 TIMESTAMP_LTZ(9)[SB16]
 '2024-02-28'::date + '1' => ERR 1044 42P13 SQL compilation error: error line 1 at position 34\nInvalid argument types for function '+': (DATE, VARCHAR(1))
-snowmock: ERR SNOWMOCK-0001
 '2024-02-28'::date + NULL => ERR 1044 42P13 SQL compilation error: error line 1 at position 34\nInvalid argument types for function '+': (DATE, NULL)
-snowmock: ERR SNOWMOCK-0001
 !alter session set timezone='America/Los_Angeles'
 '2024-02-28'::date + INTERVAL '1 day 2 hours' => ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 6 unexpected '2'.
 '2024-02-28'::date + INTERVAL '1 day,2 hours' => 2024-02-29 02:00:00.000 TIMESTAMP_NTZ(9)[SB16]
@@ -75,27 +70,16 @@ PARSE_JSON('"2024-02-28"') + INTERVAL '1 day' => ERR 1044 42P13 SQL compilation 
 '2024-02-28 10:00:00'::timestamp_ntz - INTERVAL '1 day, 1 hour' => 2024-02-27 09:00:00.000 TIMESTAMP_NTZ(9)[SB16]
 DATEADD(day, 1, '2024-02-28'::date + INTERVAL '1 day') => 2024-03-01 DATE[SB4]
 '2024-02-28'::date - 1.5 => 2024-02-26 DATE[SB4]
-snowmock: ERR SNOWMOCK-0001
 '2024-02-28'::date + 1.5::float => ERR 1044 42P13 SQL compilation error: error line 1 at position 34\nInvalid argument types for function '+': (DATE, FLOAT)
-snowmock: ERR SNOWMOCK-0001
 '2024-02-28'::date + '2024-02-28'::date => ERR 1044 42P13 SQL compilation error: error line 1 at position 34\nInvalid argument types for function '+': (DATE, DATE)
-snowmock: ERR SNOWMOCK-0001
 1 - '2024-02-28'::date => ERR 1044 42P13 SQL compilation error: error line 1 at position 17\nInvalid argument types for function '-': (NUMBER(1,0), DATE)
-snowmock: ERR SNOWMOCK-0001
 '2024-02-28'::date - '2024-02-27 10:00:00'::timestamp_ntz => ERR 1044 42P13 SQL compilation error: error line 1 at position 34\nInvalid argument types for function '-': (DATE, TIMESTAMP_NTZ(9))
-snowmock: ERR SNOWMOCK-0001
 '2024-02-28'::date - NULL => ERR 1044 42P13 SQL compilation error: error line 1 at position 34\nInvalid argument types for function '-': (DATE, NULL)
-snowmock: - NUMBER(38,0)
 '2024-02-28'::date - '2024-02-27' => ERR 1044 42P13 SQL compilation error: error line 1 at position 34\nInvalid argument types for function '-': (DATE, VARCHAR(10))
-snowmock: ERR 100038 22018 Numeric value '2024-02-27' is not recognized
 '2024-02-28'::date + 99999999999 => ERR 100039 22003 Numeric value '99999999999' is out of range
-snowmock: ERR SNOWMOCK-0001
 '2024-02-28'::date + TRUE => ERR 1044 42P13 SQL compilation error: error line 1 at position 34\nInvalid argument types for function '+': (DATE, BOOLEAN)
-snowmock: ERR SNOWMOCK-0001
 '10:00:00'::time - '09:00:00'::time => ERR 1044 42P13 SQL compilation error: error line 1 at position 32\nInvalid argument types for function '-': (TIME(9), TIME(9))
-snowmock: ERR SNOWMOCK-0001
 '10:00:00'::time + 1 => ERR 1044 42P13 SQL compilation error: error line 1 at position 32\nInvalid argument types for function '+': (TIME(9), NUMBER(1,0))
-snowmock: ERR SNOWMOCK-0001
 '2024-02-28'::date + INTERVAL '-1' day => 2024-02-27 00:00:00.000 TIMESTAMP_NTZ(9)[SB16]
 '2024-02-28'::date - INTERVAL '2' day => 2024-02-26 00:00:00.000 TIMESTAMP_NTZ(9)[SB16]
 '2024-01-31'::date + INTERVAL '1' year => 2025-01-31 DATE[SB4]
@@ -169,3 +153,30 @@ INTERVAL '1' day => +1 INTERVAL DAY(9)[SB16]
 snowmock: ERR SNOWMOCK-0001
 '9999-12-31'::date - INTERVAL '1' day => 9999-12-30 00:00:00.000 TIMESTAMP_NTZ(9)[SB16]
 snowmock: ERR SNOWMOCK-0001
+'2024-02-28'::date + NULL::int => - DATE[SB4]
+'2024-02-28'::date - NULL::int => - DATE[SB4]
+'2024-02-28'::date - NULL::date => - NUMBER(9,0)[SB4]
+NULL::date + 1 => - DATE[SB4]
+NULL::date - '2024-02-28'::date => - NUMBER(9,0)[SB4]
+'2024-02-28'::date + NULL::number(10,2) => - DATE[SB4]
+NULL::int + '2024-02-28'::date => - DATE[SB4]
+'2024-02-28'::date + 1.5::number(5,1) => 2024-03-01 DATE[SB4]
+'2024-02-28'::date - 1.5::number(5,1) => 2024-02-26 DATE[SB4]
+1.5 + '2024-02-28'::date => 2024-03-01 DATE[SB4]
+1.5::number(5,1) + '2024-02-28'::date => 2024-03-01 DATE[SB4]
+'2024-02-28'::date + 2.50::number(10,2) => 2024-03-02 DATE[SB4]
+'2024-02-28'::date + -2.5 => 2024-02-25 DATE[SB4]
+'2024-02-28'::date - 0.5 => 2024-02-27 DATE[SB4]
+'2024-02-28'::date + 1 + 1.4 => 2024-03-01 DATE[SB4]
+'2024-02-28'::date + 2 * 1.5 => 2024-03-02 DATE[SB4]
+('2024-02-28'::date - '2024-01-01'::date) + 1 => 59 NUMBER(10,0)[SB8]
+('2024-02-28'::date - '2024-01-01'::date) / 7 => 8.285714 NUMBER(15,6)[SB8]
+'2024-02-28'::date + parse_json('1') => ERR 1044 42P13 SQL compilation error: error line 1 at position 8\nInvalid argument types for function '+': (DATE, VARIANT)
+'2024-02-28 10:00:00'::timestamp_ntz - 1 => ERR 1044 42P13 SQL compilation error: error line 1 at position 8\nInvalid argument types for function '-': (TIMESTAMP_NTZ(9), NUMBER(1,0))
+'2024-02-28 10:00:00'::timestamp_ltz - NULL => ERR 1044 42P13 SQL compilation error: error line 1 at position 8\nInvalid argument types for function '-': (TIMESTAMP_LTZ(9), NULL)
+'2024-02-27 01:00:00 +0000'::timestamp_tz + 1 => ERR 1044 42P13 SQL compilation error: error line 1 at position 8\nInvalid argument types for function '+': (TIMESTAMP_TZ(9), NUMBER(1,0))
+'2024-02-28 00:00:00'::timestamp_ntz - '2024-02-27'::date => ERR 1044 42P13 SQL compilation error: error line 1 at position 8\nInvalid argument types for function '-': (TIMESTAMP_NTZ(9), DATE)
+'2024-03-01' - '2024-02-27'::date => ERR 1044 42P13 SQL compilation error: error line 1 at position 8\nInvalid argument types for function '-': (VARCHAR(10), DATE)
+NULL + '2024-02-27'::date => ERR 1044 42P13 SQL compilation error: error line 1 at position 8\nInvalid argument types for function '+': (NULL, DATE)
+'2024-02-28'::date * 2 => ERR 1044 42P13 SQL compilation error: error line 1 at position 8\nInvalid argument types for function '*': (DATE, NUMBER(1,0))
+'2024-02-28'::date - NULL::varchar => ERR 1044 42P13 SQL compilation error: error line 1 at position 8\nInvalid argument types for function '-': (DATE, VARCHAR(134217728))
