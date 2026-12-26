@@ -1,0 +1,42 @@
+> CREATE OR REPLACE TABLE ~g_a AS SELECT column1 id, column2 g, column3 k FROM VALUES (1,'a1',1),(2,'a2',2)
+ok
+
+> CREATE OR REPLACE TABLE ~g_b AS SELECT column1 id, column2 g, column3 k FROM VALUES (2,'b2',20),(3,'b3',30)
+ok
+
+> SELECT g, k, id FROM ~g_a a FULL JOIN ~g_b b USING (id) ORDER BY id
+[{"G":"a1","ID":1,"K":1},{"G":"a2","ID":2,"K":2},{"G":null,"ID":3,"K":null}]
+
+> SELECT g, COUNT(*) c, MAX(k) m FROM ~g_a RIGHT JOIN ~g_b USING (id) WHERE k IS NULL OR k > 0 GROUP BY g ORDER BY g
+[{"C":1,"G":"a2","M":2},{"C":1,"G":null,"M":null}]
+
+> SELECT g, k, id FROM ~g_b b JOIN ~g_a a USING (id) JOIN ~g_b c USING (id)
+[{"G":"b2","ID":2,"K":20}]
+
+> SELECT g, k + 1 k1, a.g ag, b.g bg FROM ~g_a a FULL JOIN ~g_b b USING (id) WHERE g IS NULL OR k < 10 ORDER BY COALESCE(k, 99), id
+[{"AG":"a1","BG":null,"G":"a1","K1":2},{"AG":"a2","BG":"b2","G":"a2","K1":3},{"AG":null,"BG":"b3","G":null,"K1":null}]
+
+> SELECT g FROM ~g_a a JOIN ~g_b b USING (id) JOIN (SELECT 2 x) c ON c.x = a.id
+[{"G":"a2"}]
+
+> SELECT g FROM (~g_a a JOIN ~g_b b USING (id)) JOIN ~g_b c USING (id)
+[{"G":"a2"}]
+
+> SELECT g FROM ~g_a a JOIN ~g_b b USING (id) JOIN ~g_b c ON c.id = a.id
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'G'
+
+> SELECT g FROM ~g_a a JOIN ~g_b b USING (id), ~g_b c
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'G'
+
+> SELECT g FROM ~g_a a JOIN ~g_b b USING (id) JOIN (SELECT 'a2' g, 7 id2) c USING (g)
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'G'
+
+> SELECT * FROM ~g_a a LEFT JOIN ~g_b b USING (id) ORDER BY g
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'G'
+
+> SELECT g FROM (SELECT 1 id, 'a' g) a JOIN (SELECT 1 id, 'b' g, 'b2' g) b USING (id)
+[{"G":"a"}]
