@@ -8,10 +8,10 @@
 
 use std::ops::ControlFlow;
 
+use crate::walk::{Visit, VisitMut, visit_expressions_mut};
 use sqlparser::ast::{
     CastKind, DataType, Expr, GroupByExpr, GroupByWithModifier, OrderBy, OrderByKind, Query,
-    Select, SelectItem, SetExpr, TableFactor, TableWithJoins, Value, Visit, VisitMut, Visitor,
-    VisitorMut, visit_expressions_mut,
+    Select, SelectItem, SetExpr, TableFactor, TableWithJoins, Value, Visitor, VisitorMut,
 };
 
 use crate::query::ColumnsOf;

@@ -35,6 +35,7 @@ mod coerce;
 mod collecting;
 mod comparisons;
 mod concat;
+mod connect_path;
 mod convert_timezone;
 mod correlated;
 mod count_tuples;
@@ -90,6 +91,7 @@ mod number_format;
 mod number_funcs;
 mod number_text;
 mod on_subqueries;
+mod order_by_all;
 mod outer_refs;
 mod per_row;
 mod percentile;
@@ -991,7 +993,7 @@ fn context(
         .chain(number_funcs::functions())
         .chain(seeded::functions())
         .chain(sized::functions())
-        .chain(widen::functions())
+        .chain([widen::functions(), connect_path::functions()].concat())
         .chain([
             time_scale::function(),
             timestamp_scale::function(),
@@ -1254,7 +1256,7 @@ async fn plan(
         .execution_props()
         .query_execution_start_time;
     let parse = async || {
-        let mut planned = match ctx.sql(sql).await {
+        let mut planned = match order_by_all::sql(ctx, sql).await {
             Err(e) => variant::plan_again(ctx, sql, e).await,
             planned => planned,
         };

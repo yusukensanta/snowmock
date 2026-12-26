@@ -7,11 +7,12 @@
 
 use std::ops::ControlFlow;
 
+use crate::walk::{Visit, VisitMut};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     Expr, FromTable, Function, FunctionArg, FunctionArgExpr, FunctionArguments, JoinConstraint,
     JoinOperator, ObjectName, OrderBy, OrderByKind, Query, Select, SelectItem, Statement,
-    TableFactor, TableWithJoins, UpdateTableFromKind, Visit, VisitMut, Visitor, VisitorMut,
+    TableFactor, TableWithJoins, UpdateTableFromKind, Visitor, VisitorMut,
     WildcardAdditionalOptions,
 };
 

@@ -9,13 +9,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
+use crate::walk::Visit;
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
     CaseWhen, CastKind, DataType, DuplicateTreatment, ExactNumberInfo, Expr, ExprWithAlias,
     Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, ObjectName,
     PivotValueSource, Query, SelectItem, SetExpr, TableAlias, TableFactor, TableWithJoins,
-    UnaryOperator, Value, Visit, Visitor,
+    UnaryOperator, Value, Visitor,
 };
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;

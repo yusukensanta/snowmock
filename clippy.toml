@@ -4,6 +4,15 @@ disallowed-methods = [
   { path = "std::time::Instant::now", reason = "use snowmock_core::Clock" },
   { path = "chrono::Utc::now", reason = "use snowmock_core::Clock" },
   { path = "chrono::Local::now", reason = "use snowmock_core::Clock" },
+  # Each visitor would compile its own copy of the walk over the whole syntax tree (#820).
+  { path = "sqlparser::ast::Visit::visit", reason = "use crate::walk in snowmock-sql" },
+  { path = "sqlparser::ast::VisitMut::visit", reason = "use crate::walk in snowmock-sql" },
+  { path = "sqlparser::ast::visit_expressions", reason = "use crate::walk in snowmock-sql" },
+  { path = "sqlparser::ast::visit_expressions_mut", reason = "use crate::walk in snowmock-sql" },
+  { path = "sqlparser::ast::visit_relations", reason = "use crate::walk in snowmock-sql" },
+  { path = "sqlparser::ast::visit_relations_mut", reason = "use crate::walk in snowmock-sql" },
+  { path = "sqlparser::ast::visit_statements", reason = "use crate::walk in snowmock-sql" },
+  { path = "sqlparser::ast::visit_statements_mut", reason = "use crate::walk in snowmock-sql" },
 ]
 # Product names allowed in doc comments without backticks (".." keeps clippy's defaults).
 doc-valid-idents = ["SQLite", "FoundationDB", "DataFusion", ".."]

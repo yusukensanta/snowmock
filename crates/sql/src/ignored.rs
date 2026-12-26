@@ -13,11 +13,12 @@
 
 use std::ops::ControlFlow;
 
+use crate::walk::Visit;
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     DuplicateTreatment, Expr, FromTable, FunctionArg, FunctionArgExpr, FunctionArguments, Join,
     LockType, ObjectNamePart, Query, Select, SetExpr, SetOperator, SetQuantifier, Statement,
-    TableFactor, TableVersion, Visit, Visitor,
+    TableFactor, TableVersion, Visitor,
 };
 
 use crate::query::{canon_ident, refers_to};
