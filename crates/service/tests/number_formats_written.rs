@@ -31,7 +31,7 @@ fn texts(svc: &Service, token: &str, sql: &str) -> Vec<String> {
                 other => format!("{other:?}"),
             })
             .collect(),
-        Err(e) => vec![e.error.code.to_string()],
+        Err(e) => vec![e.error.code],
     }
 }
 
