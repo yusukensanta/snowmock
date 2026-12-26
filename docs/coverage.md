@@ -982,12 +982,12 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`BIT_XOR`](https://docs.snowflake.com/en/sql-reference/functions/bitxor) | Emulated |
 | [`BLANK_COUNT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_blank_count) | Not supported |
 | [`BLANK_PERCENT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_blank_percent) | Not supported |
-| [`BOOLAND`](https://docs.snowflake.com/en/sql-reference/functions/booland) | Not supported |
+| [`BOOLAND`](https://docs.snowflake.com/en/sql-reference/functions/booland) | Emulated |
 | [`BOOLAND_AGG`](https://docs.snowflake.com/en/sql-reference/functions/booland_agg) | Emulated |
-| [`BOOLNOT`](https://docs.snowflake.com/en/sql-reference/functions/boolnot) | Not supported |
-| [`BOOLOR`](https://docs.snowflake.com/en/sql-reference/functions/boolor) | Not supported |
+| [`BOOLNOT`](https://docs.snowflake.com/en/sql-reference/functions/boolnot) | Emulated |
+| [`BOOLOR`](https://docs.snowflake.com/en/sql-reference/functions/boolor) | Emulated |
 | [`BOOLOR_AGG`](https://docs.snowflake.com/en/sql-reference/functions/boolor_agg) | Emulated |
-| [`BOOLXOR`](https://docs.snowflake.com/en/sql-reference/functions/boolxor) | Not supported |
+| [`BOOLXOR`](https://docs.snowflake.com/en/sql-reference/functions/boolxor) | Emulated |
 | [`BOOLXOR_AGG`](https://docs.snowflake.com/en/sql-reference/functions/boolxor_agg) | Emulated |
 | [`BUILD_SCOPED_FILE_URL`](https://docs.snowflake.com/en/sql-reference/functions/build_scoped_file_url) | Not supported |
 | [`BUILD_STAGE_FILE_URL`](https://docs.snowflake.com/en/sql-reference/functions/build_stage_file_url) | Not supported |
@@ -2209,7 +2209,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`ZERO_PERCENT_CHANGE_PERCENT_LAST_TWO_PERIODS (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_zero_percent_change_percent_last_two_periods) | Not supported |
 | [`ZIPF`](https://docs.snowflake.com/en/sql-reference/functions/zipf) | Not supported |
 | [`[ NOT ] BETWEEN`](https://docs.snowflake.com/en/sql-reference/functions/between) | Works |
-| [`[ NOT ] EQUAL_NULL`](https://docs.snowflake.com/en/sql-reference/functions/equal_null) | Not supported |
+| [`[ NOT ] EQUAL_NULL`](https://docs.snowflake.com/en/sql-reference/functions/equal_null) | Emulated |
 | [`[ NOT ] ILIKE`](https://docs.snowflake.com/en/sql-reference/functions/ilike) | Works |
 | [`[ NOT ] IN`](https://docs.snowflake.com/en/sql-reference/functions/in) | Works |
 | [`[ NOT ] LIKE`](https://docs.snowflake.com/en/sql-reference/functions/like) | Partly works |

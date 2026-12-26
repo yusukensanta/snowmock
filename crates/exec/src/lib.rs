@@ -23,6 +23,7 @@ mod as_text;
 mod assign;
 mod average;
 mod bitwise;
+mod bool_funcs;
 mod branches;
 mod by_row;
 mod byte_funcs;
@@ -846,6 +847,7 @@ fn first_planners(time: &StatementTime, date_part: &ScalarUDF) -> Vec<Arc<dyn Ex
     vec![
         Arc::new(format_funcs::Planner::new(time)),
         Arc::new(to_boolean::Planner),
+        Arc::new(bool_funcs::Planner),
         Arc::new(to_number::Planner),
         Arc::new(date_trunc::Planner::new(&time.time_zone, time.week_start)),
         Arc::new(week::Planner),
@@ -983,6 +985,7 @@ fn context(
 fn own_scalars() -> impl Iterator<Item = ScalarUDF> {
     text_match::functions()
         .chain(to_boolean::functions())
+        .chain(bool_funcs::functions())
         .chain(to_number::functions())
         .chain([number_text::function()])
         .chain([uuid_string::function()])

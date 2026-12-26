@@ -175,6 +175,12 @@ fn conversions() {
     );
 }
 
+/// `EQUAL_NULL`, `BOOLAND`, `BOOLOR`, `BOOLXOR` and `BOOLNOT`.
+#[test]
+fn booleans() {
+    replay("booleans", include_str!("recorded_calls/booleans.txt"));
+}
+
 /// `DIV0`, `DIV0NULL`, `ZEROIFNULL`, `NULLIFZERO`, `SQUARE` and `MOD`.
 #[test]
 fn zero() {

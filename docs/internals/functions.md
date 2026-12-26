@@ -15,6 +15,8 @@ Functions that share a name with one of the engine's but not its rules. The stat
 - **`EDITDISTANCE(a, b[, max])`** is the Levenshtein distance in characters, `max` at most; a negative `max` is 0.
 - **`TO_BOOLEAN` and `TRY_TO_BOOLEAN`** are the casts to `BOOLEAN` for a text, a boolean and, without `TRY_`, a number (zero is false) or a `VARIANT`. A `FLOAT`, a date, a time, a timestamp or binary fails with `001007`, a number in `TRY_TO_BOOLEAN` with `001065`, also a `VARIANT` or a `NULL` written there.
 - **The words** that `TO_BOOLEAN`, a cast and a `BOOLEAN` column take are `true`, `t`, `yes`, `y`, `on`, `1`, `false`, `f`, `no`, `n`, `off` and `0`, in any case and with white space around them.
+- **`EQUAL_NULL(a, b)`** is `a IS NOT DISTINCT FROM b`: the values are compared as `=` compares them, two `NULL`s are equal, and the result is never `NULL` (recorded 2026-12-26, #651; `recorded_calls/booleans.txt`).
+- **`BOOLAND`, `BOOLOR`, `BOOLXOR` and `BOOLNOT`** take numbers, strings and `VARIANT`s, not booleans (`001044`). Each argument is read as a `NUMBER(18,0)`, so `0.3` and `0.4` are false and `0.6` is true; 0 is false. `BOOLAND` and `BOOLOR` are `NULL` only where the other value doesn't decide, `BOOLXOR` and `BOOLNOT` for any `NULL`.
 - **`UUID_STRING()`** is a random UUID of version 4, another one for each call and row. `UUID_STRING(uuid, name)` is the version 5 UUID of the two; a NULL name is an empty one, and a `uuid` that isn't one with hyphens, or is NULL, fails with `100156`.
 - **`BITAND`, `BITOR`, `BITXOR`, `BITNOT`, `BITSHIFTLEFT` and `BITSHIFTRIGHT`**, also as `BIT_AND` and so on, read a number, a string or a `VARIANT` as a whole number, rounded half away from zero, and work on 128 bits in two's complement: `BITSHIFTLEFT(1, 127)` is negative and a shift by 128 or more gives 0, or -1 for a negative number shifted right. A negative shift fails with `100050`. On binary values they keep the length; two of different lengths fail with `100544` without `'LEFT'` or `'RIGHT'`, the side the shorter one is padded on. A result has the digits of the longest argument, one more for `BITOR` and 2 at least for the others (recorded 2026-12-26, #569).
 - **`WIDTH_BUCKET(x, min, max, n)`** is the part of the range that holds `x`, from 1, with 0 before it and `n + 1` from its end on, and counts downwards if `min` is larger. `n` is rounded; unless it is positive and `min` differs from `max` the call fails with `100150`.
@@ -46,6 +48,7 @@ References: [POSITION](https://docs.snowflake.com/en/sql-reference/functions/pos
 - `text_search.rs`: `POSITION` and `ASCII`. `POSITION(a IN b)` is planned as the same function (`null_args.rs`).
 - `text_match.rs`: `STARTSWITH`, `ENDSWITH`, `CONTAINS` (in place of the engine's) and `EDITDISTANCE`.
 - `to_boolean.rs` plans `TO_BOOLEAN` and `TRY_TO_BOOLEAN` as casts and reads the words of a text, which `as_text.rs` and `session_formats.rs` use for casts and columns, and `uuid_string.rs` has `UUID_STRING`.
+- `bool_funcs.rs` plans the `BOOL…` functions as casts to `DECIMAL(18,0)` and comparisons with 0. `snowmock-sql` writes `EQUAL_NULL(a, b)` as `a <=> b`, the engine's `IS NOT DISTINCT FROM` that it asks its planners about.
 - `bitwise.rs` has the `BIT…` functions, one for each name, and `width_bucket.rs` `WIDTH_BUCKET`.
 - `regexp.rs`: the regular expression functions, on the `regex` crate. `regexp_syntax.rs` writes a pattern in the crate's syntax and finds most errors. Each thread keeps the last compiled patterns, also when they come from a column: those used last, 256 small ones or fewer large ones, 16 MB in all (64 MB while a batch is read). A result of `REGEXP_REPLACE` or `REPLACE` (`concat.rs`) longer than 134,217,728 characters fails with `100078` before it is built. That is Snowflake's limit too (recorded for both: 134,217,728 pass, two more fail). The engine evaluates constants again in each of its passes, so a call of constants that is too long becomes one that fails at once.
 - `domains.rs`: the functions that fail for some numbers.
@@ -61,6 +64,8 @@ References: [POSITION](https://docs.snowflake.com/en/sql-reference/functions/pos
 ## Differences
 
 - `LAG` and `LEAD` take `IGNORE NULLS` inside the parentheses too, a syntax error on Snowflake.
+- `EQUAL_NULL` of a boolean and a number or a string is `SNOWMOCK-0001`, as `=` of them is; Snowflake compares them.
+- A date, time or timestamp compared with a number or boolean fails with `001038` in `EQUAL_NULL` as on Snowflake, but `=`, `IS NOT DISTINCT FROM` and `DECODE` answer `FALSE` for some of these, where Snowflake fails.
 - `s::INT > 1 AND SQUARE(n) > 1` runs if `n` excludes the rows with a bad `s`. Snowflake converts first and fails with `100038` (recorded 2026-12-26).
 - `ZEROIFNULL(COUNT(x))` is a `NUMBER(38,0)`, on Snowflake a `NUMBER(18,0)`, as everywhere a count is used ([arithmetic](arithmetic.md)). `NULLIFZERO(NULL)` has the type `VARCHAR`, as `NULL` itself.
 - The numbers of `RANDOM` with a seed aren't Snowflake's. `SUM(RANDOM(1))` failed there with an internal error (`000603`) and works here.

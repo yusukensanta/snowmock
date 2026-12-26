@@ -272,6 +272,7 @@ impl VisitorMut for Normalize<'_> {
         semi_structured_cast(expr);
         array_unique_agg(expr);
         crate::aggregates::rewrite(expr);
+        equal_null(expr);
         decode_case(expr);
         case_marker(expr);
         functions::regexp_operator(expr);
@@ -1215,6 +1216,43 @@ fn is_plain_literal(expr: &Expr) -> bool {
         ),
         _ => false,
     }
+}
+
+/// `EQUAL_NULL(a, b)` as `a <=> b`, the engine's `IS NOT DISTINCT FROM` that it
+/// asks its planners about. A call with another number of arguments stays, for
+/// the engine to fail it (`snowmock-exec`, `bool_funcs.rs`).
+fn equal_null(expr: &mut Expr) {
+    let Expr::Function(f) = expr else {
+        return;
+    };
+    let [ObjectNamePart::Identifier(name)] = f.name.0.as_slice() else {
+        return;
+    };
+    if name.quote_style.is_some()
+        || !name.value.eq_ignore_ascii_case("equal_null")
+        || f.over.is_some()
+        || f.filter.is_some()
+        || !f.within_group.is_empty()
+    {
+        return;
+    }
+    let FunctionArguments::List(list) = &f.args else {
+        return;
+    };
+    if !list.clauses.is_empty() || list.duplicate_treatment.is_some() {
+        return;
+    }
+    let [
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(left)),
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(right)),
+    ] = list.args.as_slice()
+    else {
+        return;
+    };
+    let nested = |e: &Expr| Box::new(Expr::Nested(Box::new(e.clone())));
+    let (left, right) = (nested(left), nested(right));
+    let op = sqlparser::ast::BinaryOperator::Spaceship;
+    *expr = Expr::Nested(Box::new(Expr::BinaryOp { left, op, right }));
 }
 
 /// `DECODE(e, s1, r1, …[, default])` as `CASE WHEN e IS NOT DISTINCT FROM s1
