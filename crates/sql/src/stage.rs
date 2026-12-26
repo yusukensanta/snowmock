@@ -222,6 +222,16 @@ struct Scanner<'a> {
 }
 
 impl<'a> Scanner<'a> {
+    /// At the start of a statement.
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            pos: 0,
+            stored: false,
+            binds: 0,
+        }
+    }
+
     fn rest(&self) -> &'a str {
         &self.text[self.pos..]
     }
@@ -244,8 +254,9 @@ impl<'a> Scanner<'a> {
                 self.pos += c.len_utf8();
             } else if rest.starts_with("--") || rest.starts_with("//") {
                 self.pos += rest.find('\n').unwrap_or(rest.len());
-            } else if rest.starts_with("/*") {
-                self.pos += rest.find("*/").map_or(rest.len(), |end| end + 2);
+            } else if let Some(comment) = rest.strip_prefix("/*") {
+                // `/*/` opens a comment and doesn't close it.
+                self.pos += comment.find("*/").map_or(rest.len(), |end| end + 4);
             } else {
                 return;
             }
@@ -1115,15 +1126,21 @@ fn infer_schema(s: &mut Scanner<'_>) -> Option<Compiled> {
     }))
 }
 
+/// The first word of a statement in upper case, after any comments.
+pub(crate) fn first_word(sql: &str) -> Option<String> {
+    match Scanner::new(sql).next() {
+        Ok(Some(Tok::Word {
+            text,
+            quoted: false,
+        })) => Some(text.to_ascii_uppercase()),
+        _ => None,
+    }
+}
+
 /// Compiles a statement about staged files, or returns `None` when `sql` is
 /// not one.
 pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
-    let mut s = Scanner {
-        text: sql,
-        pos: 0,
-        stored: false,
-        binds: 0,
-    };
+    let mut s = Scanner::new(sql);
     let verb = match s.next() {
         Ok(Some(Tok::Word {
             text,

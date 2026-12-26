@@ -2310,9 +2310,9 @@
 - { id: 'sql.show_telemetry_event_definitions', kind: command, name: 'SHOW TELEMETRY EVENT DEFINITIONS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-telemetry-event-definitions', level: L0, crate: null }
 - { id: 'sql.show_transactions', kind: command, name: 'SHOW TRANSACTIONS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-transactions', level: L0, crate: null }
 - { id: 'sql.show_types', kind: command, name: 'SHOW TYPES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-types', level: L1, crate: snowmock-catalog }
-- { id: 'sql.show_user_functions', kind: command, name: 'SHOW USER FUNCTIONS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-user-functions', level: L0, crate: null }
+- { id: 'sql.show_user_functions', kind: command, name: 'SHOW USER FUNCTIONS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-user-functions', level: L2, crate: snowmock-catalog, internals_note: docs/internals/generic-objects.md }
 - { id: 'sql.show_user_key_pairs', kind: command, name: 'SHOW USER KEY PAIRS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-user-key-pairs', level: L0, crate: null }
-- { id: 'sql.show_user_procedures', kind: command, name: 'SHOW USER PROCEDURES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-user-procedures', level: L0, crate: null }
+- { id: 'sql.show_user_procedures', kind: command, name: 'SHOW USER PROCEDURES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-user-procedures', level: L2, crate: snowmock-catalog, internals_note: docs/internals/generic-objects.md }
 - { id: 'sql.show_user_programmatic_access_tokens', kind: command, name: 'SHOW USER PROGRAMMATIC ACCESS TOKENS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-user-programmatic-access-tokens', level: L0, crate: null }
 - { id: 'sql.show_user_workload_identity_authentication_methods', kind: command, name: 'SHOW USER WORKLOAD IDENTITY AUTHENTICATION METHODS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-user-workload-identity-authentication-methods', level: L0, crate: null }
 - { id: 'sql.show_users', kind: command, name: 'SHOW USERS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-users', level: L2, crate: snowmock-catalog, internals_note: docs/internals/warehouses-roles-users.md }

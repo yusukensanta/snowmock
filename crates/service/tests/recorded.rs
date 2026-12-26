@@ -247,6 +247,7 @@ recorded! {
     insert_by_name
     insert_overwrite_and_truncate
     lateral_having
+    limits
     merge_by_name
     merge_clauses
     merge_duplicates
