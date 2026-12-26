@@ -787,8 +787,7 @@ impl Service {
             }
             Compiled::SetVariablesFromQuery { names, query } => {
                 let (session, now) = (&mut *s, self.clock.now());
-                let store =
-                    txn::Recording::new(self.catalog.as_ref(), &session.txn, &session.temporary);
+                let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary);
                 let exec = catalog_exec::CatalogExec {
                     store: &store,
                     engine: &self.engine,
@@ -823,8 +822,7 @@ impl Service {
             }
             other => {
                 let session = &mut *s;
-                let store =
-                    txn::Recording::new(self.catalog.as_ref(), &session.txn, &session.temporary);
+                let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary);
                 let mut exec = catalog_exec::CatalogExec {
                     store: &store,
                     engine: &self.engine,

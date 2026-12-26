@@ -14,7 +14,7 @@
 //! store that statements of a session write through.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use snowmock_catalog::constraint::Renamed;
 use snowmock_catalog::grant::{self, Securable};
@@ -234,12 +234,12 @@ pub(crate) struct Recording<'a> {
 
 impl<'a> Recording<'a> {
     pub(crate) fn new(
-        inner: &'a dyn MetadataStore,
+        inner: &'a Arc<dyn MetadataStore>,
         txn: &'a Transaction,
         temporary: &'a Temporary,
     ) -> Self {
         Self {
-            inner,
+            inner: inner.as_ref(),
             txn,
             temporary,
         }
