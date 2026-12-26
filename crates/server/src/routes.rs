@@ -141,6 +141,7 @@ pub(crate) async fn query(
     let service = state.service.clone();
     let token = token.to_string();
     let sql = req.sql_text;
+    let always_transfers = client.always_transfers(&sql);
     // describeOnly: drivers preparing a statement (executemany, prepared
     // statements) want its result shape and arrayBindSupported, not a run.
     let describe_only = req.describe_only;
@@ -177,9 +178,7 @@ pub(crate) async fn query(
             // at the address it reached it by.
             let transfer = out.transfer.as_ref().filter(|transfer| match transfer {
                 Transfer::Upload(_) => true,
-                Transfer::Download(download) => {
-                    !download.files.is_empty() || client.always_transfers()
-                }
+                Transfer::Download(download) => !download.files.is_empty() || always_transfers,
             });
             let Some(transfer) = transfer else {
                 return Json(Envelope::ok(wire::query_response(&out, client))).into_response();

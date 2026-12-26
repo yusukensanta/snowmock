@@ -2477,8 +2477,8 @@ fn nothing() -> Output {
 }
 
 /// Runs or describes a statement for the catalog executor: a statement about
-/// staged files here, any other by `exec` itself. A `PUT`, and a `GET` that
-/// finds files, give the transfer they ask the driver for, and no rows.
+/// staged files here, any other by `exec` itself. A `PUT` and a `GET`
+/// give the transfer they ask the driver for, and no rows.
 pub(crate) fn run(
     exec: &mut CatalogExec<'_>,
     compiled: Compiled,
@@ -2860,9 +2860,10 @@ mod tests {
             None
         );
 
-        // Without files there is nothing to transfer: an empty result.
+        // Without files: a transfer of none, and an empty result that can be
+        // answered instead.
         let none = f.run("GET @s/nope file:///tmp/out");
-        assert_eq!(none.transfer, None);
+        assert!(download("GET @s/nope file:///tmp/out").files.is_empty());
         assert_eq!(
             none.columns
                 .iter()

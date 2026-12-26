@@ -183,6 +183,8 @@ func TestPutOfPatterns(t *testing.T) {
 		"part_[01].csv": all[:2],
 		"*_*.csv":       all,
 		"part\\_*.csv":  all,
+		"part\\_0.csv":  all[:1],
+		"*\\_1.csv":     all[1:2],
 	} {
 		query(t, conn, "REMOVE @s")
 		query(t, conn, "PUT 'file://"+dir+"/"+pattern+"' @s")

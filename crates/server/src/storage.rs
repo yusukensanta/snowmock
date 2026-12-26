@@ -554,6 +554,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn go_s_uploads_get_the_file_s_name() {
+        let app = app();
+        let token = session(&app).await;
+        for source in [
+            "/tmp/part_*part_0.csv",
+            "/tmp/my\\my_file.csv",
+            "C:\\d\\c*c1.csv",
+            "/C:\\d\\c2.csv",
+        ] {
+            let uri = "/queries/v1/query-request?requestId=1";
+            let text = json!({"sqlText": format!("PUT 'file://{source}' @s")});
+            let res = post_as(&app, "Go/2.4.1", uri, Some(&token), text).await;
+            let path = target(&res["data"]["stageInfo"]["presignedUrl"]);
+            assert_eq!(upload(&app, path, b"x", &[]).await, StatusCode::OK);
+        }
+        let listed = sql(&app, &token, "LIST @s").await;
+        let rows = listed["data"]["rowset"].as_array().unwrap();
+        let names: Vec<&str> = rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+        assert_eq!(
+            names,
+            ["s/c1.csv", "s/c2.csv", "s/my_file.csv", "s/part_0.csv"]
+        );
+    }
+
+    #[tokio::test]
     async fn connector_4_can_t_upload_many_files_to_one_url() {
         let app = app();
         let token = session(&app).await;

@@ -18,7 +18,9 @@ enum Element {
     },
 }
 
-/// The elements of `pattern`, and whether its last class is still open.
+/// The elements of `pattern`, and whether its last class is still open. A `\`
+/// at the end has lost the character it escapes to the driver's cut, and is
+/// left out.
 fn elements(pattern: &[char]) -> (Vec<Element>, bool) {
     let mut chars = pattern.iter().copied().peekable();
     let mut elements = Vec::new();
@@ -27,7 +29,10 @@ fn elements(pattern: &[char]) -> (Vec<Element>, bool) {
         elements.push(match c {
             '*' => Element::Any,
             '?' => Element::AnyOne,
-            '\\' => Element::One(chars.next().unwrap_or('\\')),
+            '\\' => match chars.next() {
+                Some(escaped) => Element::One(escaped),
+                None => break,
+            },
             '[' => {
                 let negated = chars.next_if_eq(&'^').is_some();
                 let mut ranges = Vec::new();
@@ -93,16 +98,16 @@ fn begins(pattern: &[char], name: &[char]) -> bool {
 ///
 /// A split of `sent` into what is left of a pattern and a name is possible
 /// when the pattern's last character isn't in the name, or the driver would
-/// have cut it, and when the pattern can match the name. A name with a `]`
-/// before any `[` isn't considered: the split is inside brackets then. Without
-/// a possible split, `sent` is a file's name that has a `*`, `?` or `[` of its
-/// own.
+/// have cut it, and when the pattern can match the name. When the pattern ends
+/// in an open `[` and the name begins with the rest of it, the split is inside
+/// brackets and isn't considered. Without a possible split, `sent` is a file's
+/// name that has such characters of its own.
 ///
-/// `*_*a_b.csv` can be `a_b.csv` or `_*a_b.csv`. Hardly a file has a `*` in its
-/// name, so such a name only counts when there is no other. A `?` is not so
-/// rare (`index.html?page=2`), and brackets aren't either.
+/// `*_*a_b.csv` can be `a_b.csv` or `_*a_b.csv`. Hardly a file has a `*` or a
+/// `\` in its name, so such a name only counts when there is no other. A `?` is
+/// not so rare (`index.html?page=2`), and brackets aren't either.
 pub(crate) fn uploaded(sent: &str) -> Option<&str> {
-    if !sent.contains(['*', '?', '[']) {
+    if !sent.contains(['*', '?', '[', '\\']) {
         return Some(sent);
     }
     let chars: Vec<char> = sent.chars().collect();
@@ -111,12 +116,14 @@ pub(crate) fn uploaded(sent: &str) -> Option<&str> {
         let (pattern, name) = chars.split_at(split);
         let cut = pattern.last().is_none_or(|last| name.contains(last));
         let bracket = name.iter().find(|c| matches!(c, '[' | ']'));
-        if !cut && bracket != Some(&']') && begins(pattern, name) {
+        let inside = bracket == Some(&']') && elements(pattern).1;
+        if !cut && !inside && begins(pattern, name) {
             names.push(&sent[at..]);
         }
     }
-    if names.iter().any(|name| !name.contains('*')) {
-        names.retain(|name| !name.contains('*'));
+    let rare = ['*', '\\'];
+    if names.iter().any(|name| !name.contains(rare)) {
+        names.retain(|name| !name.contains(rare));
     }
     match names[..] {
         [] => Some(sent),
@@ -159,6 +166,12 @@ mod tests {
             // Escapes.
             ("report\\[1\\]_*.csv", "report[1]_a.csv.gz"),
             ("part\\_*.csv", "part_0.csv.gz"),
+            ("my\\_file.csv", "my_file.csv.gz"),
+            ("report\\[1\\].csv", "report[1].csv.gz"),
+            ("*\\_0.csv", "part_0.csv.gz"),
+            // A `]` alone.
+            ("*", "a].csv.gz"),
+            ("a*.csv", "a].csv.gz"),
             ("日本*.csv", "日本語.csv.gz"),
         ] {
             let sent = sent(pattern, name);
@@ -193,7 +206,7 @@ mod tests {
         }
         let names = words(&["a", "1", "_", "."], 4);
         let (mut right, mut refused) = (0, 0);
-        for pattern in words(&["*", "?", "[a1]", "[^a]", "a", "_", "."], 4) {
+        for pattern in words(&["*", "?", "[a1]", "[^a]", "a", "\\_", "."], 4) {
             for name in names.iter().filter(|name| matches(&pattern, name)) {
                 for name in [name.clone(), format!("{name}.gz")] {
                     match uploaded(&sent(&pattern, &name)) {

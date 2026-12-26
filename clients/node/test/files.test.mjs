@@ -46,4 +46,7 @@ test('PUT, COPY and GET of several files', async () => {
 test('GET of no file', async () => {
   const got = await query(connection, `GET @s/nothing 'file://${dir}'`);
   expect(got.rows).toEqual([]);
+  // The driver takes this one for a query, by its first word.
+  const commented = await query(connection, `/* none */ GET @s/nothing 'file://${dir}'`);
+  expect(commented.rows).toEqual([]);
 });

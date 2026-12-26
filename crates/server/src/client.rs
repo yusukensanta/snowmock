@@ -73,10 +73,12 @@ impl Client {
         self.presigned_urls() || self == Self::Node
     }
 
-    /// Whether it takes every answer to a `GET` for a transfer, also when
-    /// there is no file.
-    pub(crate) fn always_transfers(self) -> bool {
-        self == Self::Node
+    /// Whether it takes the answer to the `GET` in `sql` for a transfer, also
+    /// when there is no file. The Node.js driver does when the text begins
+    /// with the word, so not after a comment.
+    pub(crate) fn always_transfers(self, sql: &str) -> bool {
+        let word = sql.trim_start().get(..3);
+        self == Self::Node && word.is_some_and(|word| word.eq_ignore_ascii_case("GET"))
     }
 
     /// Whether it reads error codes as numbers.
