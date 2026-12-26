@@ -65,6 +65,7 @@ fn functions_are_listed_as_recorded() {
         "create function ug1 (a number(10,2), b timestamp_ntz(3), c array, d variant, e binary, \
          f date, g boolean, h char(3)) returns number(5,2) as '1'",
         "create function \"ug lower\" () returns timestamp_ltz as 'current_timestamp()'",
+        "create function uv1 (a vector(float, 3), b array(number)) returns vector(float, 3) as 'a'",
     ] {
         run(sql);
     }
@@ -74,6 +75,8 @@ fn functions_are_listed_as_recorded() {
         "UF3|S|N|N|N|1|1|UF3(FLOAT) RETURN FLOAT|user-defined function|D|N|N|Y|||N|JAVASCRIPT|N|N|N",
         "UG1|S|N|N|N|8|8|UG1(NUMBER, TIMESTAMP_NTZ, ARRAY, VARIANT, BINARY, DATE, BOOLEAN, VARCHAR) \
          RETURN NUMBER|user-defined function|D|N|N|N|||N|SQL|N|N|N",
+        "UV1|S|N|N|N|2|2|UV1(VECTOR(FLOAT, 3), ARRAY(NUMBER)) RETURN VECTOR(FLOAT, 3)|user-defined \
+         function|D|N|N|N|||N|SQL|N|N|N",
         "ug lower|S|N|N|N|0|0|ug lower() RETURN TIMESTAMP_LTZ|user-defined function|D|N|N|N|||N|SQL|N|N|N",
     ];
     for sql in [

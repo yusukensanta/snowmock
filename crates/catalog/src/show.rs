@@ -1129,11 +1129,12 @@ fn show_routines(kind: &str, routines: &[CatalogObject]) -> ShowResult {
             let count = argument_count(types);
             let returns = fact(routine::RETURNS).unwrap_or_default();
             let is_table = returns.starts_with("TABLE ");
-            // A type is shown without its length or precision.
-            let returned = if is_table {
-                returns
-            } else {
+            // A type is shown without its length or precision, but
+            // `VECTOR(FLOAT, 3)` and `ARRAY(NUMBER)` as they are.
+            let returned = if returns.parse::<SfType>().is_ok() {
                 returns.split('(').next().unwrap_or_default()
+            } else {
+                returns
             };
             let of_kind = |subtype: &str| yn(o.subtype.as_deref() == Some(subtype));
             let count = || Value::Number {
