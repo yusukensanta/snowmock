@@ -173,8 +173,7 @@ impl ScalarUDFImpl for Sized {
 }
 
 /// Text no longer than `length` characters. Bytes are written as hex (the
-/// default `BINARY_OUTPUT_FORMAT`); other types as the engine's own cast to
-/// text formats them.
+/// default `BINARY_OUTPUT_FORMAT`); other types as [`crate::as_text`] does.
 fn varchar(array: &ArrayRef, length: usize, try_: bool) -> Result<ArrayRef> {
     let text: ArrayRef = if matches!(
         array.data_type(),
@@ -189,7 +188,7 @@ fn varchar(array: &ArrayRef, length: usize, try_: bool) -> Result<ArrayRef> {
                 .collect::<arrow::array::StringArray>(),
         )
     } else {
-        arrow::compute::cast(array, &DataType::Utf8)?
+        crate::as_text::to_text(array)?
     };
     let text = text.as_string::<i32>();
     let mut out = StringBuilder::with_capacity(text.len(), text.value_data().len());
@@ -257,7 +256,15 @@ fn binary(array: &ArrayRef, length: usize, try_: bool) -> Result<ArrayRef> {
     Ok(Arc::new(out.finish()))
 }
 
-fn from_hex(s: &str) -> Option<Vec<u8>> {
+/// `array` as a `BINARY(length)` column stores it. Unlike a cast, writing to a
+/// column checks the length of bytes that were text, too (recorded).
+pub(crate) fn column_bytes(array: &ArrayRef, length: usize) -> Result<ArrayRef> {
+    let bytes = binary(array, length, false)?;
+    binary(&bytes, length, false)
+}
+
+/// The bytes that hexadecimal text of either case stands for.
+pub(crate) fn from_hex(s: &str) -> Option<Vec<u8>> {
     if !s.len().is_multiple_of(2) {
         return None;
     }

@@ -5,6 +5,9 @@ use std::sync::Mutex;
 
 use snowmock_core::{SfError, SfResult, Timestamp};
 
+use crate::constraint::{Renamed, follow};
+use crate::grant::{self, Grant, NewOwner, Revoke};
+use crate::load::LoadedFile;
 use crate::model::{CreateMode, Created, Database, Schema, Table, already_exists, does_not_exist};
 use crate::object::{CatalogObject, ObjectKey};
 use crate::partition::PartitionMeta;
@@ -16,6 +19,8 @@ struct SchemaEntry {
     tables: BTreeMap<String, Table>,
     /// Partitions per table name; dropped together with the table or schema.
     partitions: BTreeMap<String, Vec<PartitionMeta>>,
+    /// Load history per table name; goes where the table's partitions go.
+    loads: BTreeMap<String, Vec<LoadedFile>>,
 }
 
 #[derive(Debug)]
@@ -33,11 +38,12 @@ struct ObjectEntry {
 
 /// A [`MetadataStore`] that keeps everything in memory.
 ///
-/// Lock order: `dbs` before `objects`.
+/// Lock order: `dbs` before `objects` before `grants`.
 #[derive(Debug, Default)]
 pub struct MemoryStore {
     dbs: Mutex<BTreeMap<String, DatabaseEntry>>,
     objects: Mutex<Vec<ObjectEntry>>,
+    grants: Mutex<Vec<Grant>>,
 }
 
 impl MemoryStore {
@@ -59,8 +65,16 @@ impl MemoryStore {
             .map_err(|_| SfError::internal("metadata store poisoned"))
     }
 
-    /// Removes every object (live or dropped) inside a database, or one schema of it.
+    fn lock_grants(&self) -> SfResult<std::sync::MutexGuard<'_, Vec<Grant>>> {
+        self.grants
+            .lock()
+            .map_err(|_| SfError::internal("metadata store poisoned"))
+    }
+
+    /// Removes every object (live or dropped) inside a database, or one schema
+    /// of it, and the grants on it and on what was in it.
     fn purge_objects(&self, database: &str, schema: Option<&str>) -> SfResult<()> {
+        grant::dropped_container(&mut *self.lock_grants()?, database, schema);
         self.lock_objects()?.retain(|e| {
             let k = &e.object.key;
             !(k.database.as_deref() == Some(database)
@@ -82,6 +96,55 @@ fn check_parent(dbs: &BTreeMap<String, DatabaseEntry>, key: &ObjectKey) -> SfRes
         return Err(does_not_exist("Schema", &format!("{db}.{schema}")));
     }
     Ok(())
+}
+
+/// The owner of an object of any kind, to read or change.
+fn owner_of<'a>(
+    dbs: &'a mut BTreeMap<String, DatabaseEntry>,
+    objects: &'a mut [ObjectEntry],
+    key: &ObjectKey,
+) -> Option<&'a mut String> {
+    let database = key.database.as_deref().unwrap_or_default();
+    match key.kind.as_str() {
+        grant::DATABASE => dbs.get_mut(&key.name).map(|d| &mut d.info.owner),
+        grant::SCHEMA => dbs
+            .get_mut(database)
+            .and_then(|d| d.schemas.get_mut(&key.name))
+            .and_then(|s| s.info.as_mut())
+            .map(|s| &mut s.owner),
+        grant::TABLE => dbs
+            .get_mut(database)
+            .and_then(|d| d.schemas.get_mut(key.schema.as_deref()?))
+            .and_then(|s| s.tables.get_mut(&key.name))
+            .map(|t| &mut t.owner),
+        _ => live(objects, key).map(|e| &mut e.object.owner),
+    }
+}
+
+/// Everything `from` owns goes to `to`, dropped objects included.
+fn reassign_all(
+    dbs: &mut BTreeMap<String, DatabaseEntry>,
+    objects: &mut [ObjectEntry],
+    from: &str,
+    to: &str,
+) {
+    let give = |owner: &mut String| {
+        if owner == from {
+            *owner = to.to_string();
+        }
+    };
+    for d in dbs.values_mut() {
+        give(&mut d.info.owner);
+        for s in d.schemas.values_mut() {
+            if let Some(info) = &mut s.info {
+                give(&mut info.owner);
+            }
+            s.tables.values_mut().for_each(|t| give(&mut t.owner));
+        }
+    }
+    for e in objects {
+        give(&mut e.object.owner);
+    }
 }
 
 fn live<'a>(objects: &'a mut [ObjectEntry], key: &ObjectKey) -> Option<&'a mut ObjectEntry> {
@@ -147,6 +210,11 @@ impl MetadataStore for MemoryStore {
             return Ok(Created::AlreadyExisted);
         }
         self.purge_objects(&schema.database, Some(&schema.name))?;
+        grant::created(
+            &mut *self.lock_grants()?,
+            &grant::schema_key(&schema.database, &schema.name),
+            schema.created_on,
+        );
         db.schemas.insert(
             schema.name.clone(),
             SchemaEntry {
@@ -196,19 +264,32 @@ impl MetadataStore for MemoryStore {
         if outcome == Some(Created::AlreadyExisted) {
             return Ok(Created::AlreadyExisted);
         }
-        // A replaced table starts empty.
+        // A replaced table starts empty, and without the grants on the old one.
+        let key = grant::table_key(&table.database, &table.schema, &table.name);
+        let mut grants = self.lock_grants()?;
+        if outcome == Some(Created::Replaced) {
+            grant::dropped(&mut grants, &key);
+        }
+        grant::created(&mut grants, &key, table.created_on);
+        drop(grants);
         schema.partitions.remove(&table.name);
+        schema.loads.remove(&table.name);
         schema.tables.insert(table.name.clone(), table);
         Ok(outcome.unwrap_or(Created::New))
     }
 
     fn drop_table(&self, database: &str, schema: &str, name: &str) -> SfResult<bool> {
-        Ok(self
-            .lock()?
+        let mut dbs = self.lock()?;
+        grant::dropped(
+            &mut *self.lock_grants()?,
+            &grant::table_key(database, schema, name),
+        );
+        Ok(dbs
             .get_mut(database)
             .and_then(|db| db.schemas.get_mut(schema))
             .and_then(|s| {
                 s.partitions.remove(name);
+                s.loads.remove(name);
                 s.tables.remove(name)
             })
             .is_some())
@@ -235,6 +316,47 @@ impl MetadataStore for MemoryStore {
                     .flat_map(|(_, s)| s.tables.values().cloned())
             })
             .collect())
+    }
+
+    fn replace_defaults(&self, old: &str, new: &str) -> SfResult<()> {
+        let mut dbs = self.lock()?;
+        for column in dbs
+            .values_mut()
+            .flat_map(|db| db.schemas.values_mut())
+            .flat_map(|s| s.tables.values_mut())
+            .flat_map(|t| &mut t.columns)
+        {
+            if column.default.as_deref() == Some(old) {
+                column.default = Some(new.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    fn follow_renamed(&self, renamed: &Renamed) -> SfResult<()> {
+        let mut dbs = self.lock()?;
+        for table in dbs
+            .values_mut()
+            .flat_map(|db| db.schemas.values_mut())
+            .flat_map(|s| s.tables.values_mut())
+        {
+            follow(&mut table.constraints, renamed);
+        }
+        Ok(())
+    }
+
+    fn touch_table(&self, table: (&str, &str, &str), at: Timestamp) -> SfResult<()> {
+        let (db, sc, name) = table;
+        if let Some(changed) = self
+            .lock()?
+            .get_mut(db)
+            .and_then(|d| d.schemas.get_mut(sc))
+            .and_then(|s| s.tables.get_mut(name))
+            .and_then(|t| t.changed.as_mut())
+        {
+            changed.altered_on = changed.altered_on.max(at);
+        }
+        Ok(())
     }
 
     fn update_table(&self, old: (&str, &str, &str), mut table: Table) -> SfResult<()> {
@@ -264,10 +386,22 @@ impl MetadataStore for MemoryStore {
                 return Err(already_exists(&table.name));
             }
         }
+        if renamed {
+            grant::renamed(
+                &mut *self.lock_grants()?,
+                &grant::table_key(db, sc, name),
+                &grant::table_key(&table.database, &table.schema, &table.name),
+            );
+        }
         let mut parts = Vec::new();
+        let mut loads = Vec::new();
         if let Some(s) = dbs.get_mut(db).and_then(|d| d.schemas.get_mut(sc)) {
-            s.tables.remove(name);
+            let old = s.tables.remove(name).and_then(|old| old.changed);
+            if let (Some(old), Some(new)) = (old, table.changed.as_mut()) {
+                new.altered_on = new.altered_on.max(old.altered_on);
+            }
             parts = s.partitions.remove(name).unwrap_or_default();
+            loads = s.loads.remove(name).unwrap_or_default();
         }
         if let Some(s) = dbs
             .get_mut(&table.database)
@@ -276,6 +410,9 @@ impl MetadataStore for MemoryStore {
             // Partitions follow the table when it is renamed or moved.
             if !parts.is_empty() {
                 s.partitions.insert(table.name.clone(), parts);
+            }
+            if !loads.is_empty() {
+                s.loads.insert(table.name.clone(), loads);
             }
             s.tables.insert(table.name.clone(), table);
         }
@@ -294,6 +431,12 @@ impl MetadataStore for MemoryStore {
             (Some(Created::Replaced), Some(old)) => old.dropped_on = Some(now),
             _ => {}
         }
+        let mut grants = self.lock_grants()?;
+        if outcome == Some(Created::Replaced) {
+            grant::dropped(&mut grants, &object.key);
+        }
+        grant::created(&mut grants, &object.key, now);
+        drop(grants);
         objects.push(ObjectEntry {
             object,
             dropped_on: None,
@@ -328,9 +471,14 @@ impl MetadataStore for MemoryStore {
     }
 
     fn drop_object(&self, key: &ObjectKey, at: Timestamp) -> SfResult<bool> {
-        Ok(live(&mut self.lock_objects()?, key)
+        let mut objects = self.lock_objects()?;
+        let existed = live(&mut objects, key)
             .map(|e| e.dropped_on = Some(at))
-            .is_some())
+            .is_some();
+        if existed {
+            grant::dropped(&mut *self.lock_grants()?, key);
+        }
+        Ok(existed)
     }
 
     fn undrop_object(&self, key: &ObjectKey) -> SfResult<()> {
@@ -357,6 +505,9 @@ impl MetadataStore for MemoryStore {
         if &object.key != old && live(&mut objects, &object.key).is_some() {
             return Err(already_exists(&object.key.qualified()));
         }
+        if &object.key != old {
+            grant::renamed(&mut *self.lock_grants()?, old, &object.key);
+        }
         if let Some(entry) = live(&mut objects, old) {
             entry.object = object;
         }
@@ -379,6 +530,27 @@ impl MetadataStore for MemoryStore {
         Ok(())
     }
 
+    fn replace_partitions(
+        &self,
+        table: (&str, &str, &str),
+        expected: Option<&[String]>,
+        parts: Vec<PartitionMeta>,
+    ) -> SfResult<bool> {
+        let (db, sc, name) = table;
+        let mut dbs = self.lock()?;
+        let schema = dbs
+            .get_mut(db)
+            .and_then(|d| d.schemas.get_mut(sc))
+            .filter(|s| s.tables.contains_key(name))
+            .ok_or_else(|| does_not_exist("Table", &format!("{db}.{sc}.{name}")))?;
+        let current = schema.partitions.entry(name.to_string()).or_default();
+        if expected.is_some_and(|paths| !current.iter().map(|p| &p.path).eq(paths)) {
+            return Ok(false);
+        }
+        *current = parts;
+        Ok(true)
+    }
+
     fn partitions(&self, table: (&str, &str, &str)) -> SfResult<Vec<PartitionMeta>> {
         let (db, sc, name) = table;
         Ok(self
@@ -388,5 +560,80 @@ impl MetadataStore for MemoryStore {
             .and_then(|s| s.partitions.get(name))
             .cloned()
             .unwrap_or_default())
+    }
+
+    fn record_loads(&self, table: (&str, &str, &str), files: Vec<LoadedFile>) -> SfResult<()> {
+        let (db, sc, name) = table;
+        let mut dbs = self.lock()?;
+        let schema = dbs
+            .get_mut(db)
+            .and_then(|d| d.schemas.get_mut(sc))
+            .filter(|s| s.tables.contains_key(name))
+            .ok_or_else(|| does_not_exist("Table", &format!("{db}.{sc}.{name}")))?;
+        schema
+            .loads
+            .entry(name.to_string())
+            .or_default()
+            .extend(files);
+        Ok(())
+    }
+
+    fn clear_loads(&self, table: (&str, &str, &str)) -> SfResult<()> {
+        let (db, sc, name) = table;
+        let mut dbs = self.lock()?;
+        let schema = dbs
+            .get_mut(db)
+            .and_then(|d| d.schemas.get_mut(sc))
+            .filter(|s| s.tables.contains_key(name))
+            .ok_or_else(|| does_not_exist("Table", &format!("{db}.{sc}.{name}")))?;
+        schema.loads.remove(name);
+        Ok(())
+    }
+
+    fn loads(&self, table: (&str, &str, &str)) -> SfResult<Vec<LoadedFile>> {
+        let (db, sc, name) = table;
+        Ok(self
+            .lock()?
+            .get(db)
+            .and_then(|d| d.schemas.get(sc))
+            .and_then(|s| s.loads.get(name))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn grant(&self, grants: Vec<Grant>) -> SfResult<()> {
+        grant::add_all(&mut *self.lock_grants()?, grants);
+        Ok(())
+    }
+
+    fn revoke(&self, revokes: &[Revoke]) -> SfResult<Vec<usize>> {
+        Ok(grant::remove_all(&mut *self.lock_grants()?, revokes))
+    }
+
+    fn transfer(&self, transfers: &[NewOwner]) -> SfResult<()> {
+        let mut dbs = self.lock()?;
+        let mut objects = self.lock_objects()?;
+        for t in transfers {
+            if owner_of(&mut dbs, &mut objects, &t.key).is_none() {
+                return Err(does_not_exist("Object", &t.key.qualified()));
+            }
+        }
+        let mut grants = self.lock_grants()?;
+        for t in transfers {
+            if let Some(owner) = owner_of(&mut dbs, &mut objects, &t.key) {
+                let old = std::mem::replace(owner, t.owner.clone());
+                grant::transferred(&mut grants, t, &old);
+            }
+        }
+        Ok(())
+    }
+
+    fn reassign(&self, from: &str, to: &str) -> SfResult<()> {
+        reassign_all(&mut *self.lock()?, &mut self.lock_objects()?, from, to);
+        Ok(())
+    }
+
+    fn grants(&self) -> SfResult<Vec<Grant>> {
+        Ok(self.lock_grants()?.clone())
     }
 }

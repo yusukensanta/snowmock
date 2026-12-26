@@ -12,6 +12,9 @@ use snowmock_core::SfResult;
 
 use snowmock_core::Timestamp;
 
+use crate::constraint::Renamed;
+use crate::grant::{Grant, NewOwner, Revoke};
+use crate::load::LoadedFile;
 use crate::model::{CreateMode, Created, Database, Schema, Table};
 use crate::object::{CatalogObject, ObjectKey};
 use crate::partition::PartitionMeta;
@@ -44,9 +47,22 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     fn table(&self, database: &str, schema: &str, name: &str) -> SfResult<Option<Table>>;
     /// Tables in a database and/or schema (or all), ordered by database, schema, name.
     fn tables(&self, database: Option<&str>, schema: Option<&str>) -> SfResult<Vec<Table>>;
-    /// Replaces an existing table's definition (for `ALTER TABLE`), possibly under a new name.
+    /// Replaces an existing table's definition, possibly under a new name: for `ALTER TABLE`,
+    /// and when an identity column hands out values (`sequence.rs`).
+    /// A later `altered_on` than the one in `table` is kept.
     /// Errors with 002003 if the old table is missing and 002002 if the new name is taken.
     fn update_table(&self, old_name: (&str, &str, &str), table: Table) -> SfResult<()>;
+
+    /// Replaces the DEFAULT `old` of every column of every table by `new`, in
+    /// one step: a sequence was renamed.
+    fn replace_defaults(&self, old: &str, new: &str) -> SfResult<()>;
+    /// Has every foreign key that refers to a renamed table or key refer to
+    /// its new name, in one step.
+    fn follow_renamed(&self, renamed: &Renamed) -> SfResult<()>;
+    /// Notes that a statement wrote to a table at `at`
+    /// ([`crate::Changed::altered_on`]), unless a later time is noted. A table
+    /// that is gone is left alone.
+    fn touch_table(&self, table: (&str, &str, &str), at: Timestamp) -> SfResult<()>;
 
     /// Creates a generic object. Errors with 002003 if its database or schema
     /// does not exist. `OR REPLACE` keeps the old version as dropped, like Time Travel.
@@ -74,7 +90,55 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     /// if the table does not exist. Dropping, replacing or renaming the table
     /// drops or carries its partitions with it.
     fn add_partitions(&self, table: (&str, &str, &str), parts: Vec<PartitionMeta>) -> SfResult<()>;
+    /// Replaces a table's partitions with `parts`: the new table version that
+    /// `DELETE`, `UPDATE` and `TRUNCATE` write. The files of the old version
+    /// are left alone. With `expected`, only when the current version is
+    /// exactly these paths in this order; `false` when it is not (another
+    /// statement changed the table meanwhile), and nothing changes. Errors
+    /// with 002003 when the table does not exist.
+    fn replace_partitions(
+        &self,
+        table: (&str, &str, &str),
+        expected: Option<&[String]>,
+        parts: Vec<PartitionMeta>,
+    ) -> SfResult<bool>;
     /// A table's partitions in the order they were added (empty for a table
     /// without data or one that does not exist).
     fn partitions(&self, table: (&str, &str, &str)) -> SfResult<Vec<PartitionMeta>>;
+
+    /// Adds staged files to a table's load history. Errors with 002003 if the
+    /// table does not exist. Dropping, replacing or renaming the table drops
+    /// or carries its history with it.
+    fn record_loads(&self, table: (&str, &str, &str), files: Vec<LoadedFile>) -> SfResult<()>;
+    /// A table's load history in the order it was recorded (empty for a table
+    /// that nothing was loaded into or one that does not exist).
+    fn loads(&self, table: (&str, &str, &str)) -> SfResult<Vec<LoadedFile>>;
+    /// Empties a table's load history, as `TRUNCATE TABLE` does, so that the
+    /// same files can be loaded again. Errors with 002003 if the table does
+    /// not exist.
+    fn clear_loads(&self, table: (&str, &str, &str)) -> SfResult<()>;
+
+    /// Stores the grants of one statement, all of them or none. The same
+    /// privilege on the same thing to the same grantee by the same role is one
+    /// grant: granting it again keeps the first and adds the grant option when
+    /// the new one has it. Nothing is checked: neither that the object exists
+    /// nor that the grantee does.
+    ///
+    /// Grants follow their object: they go with a dropped or replaced object,
+    /// database, schema, role or user, move with a renamed one, and an object
+    /// created in a schema or database gets the future grants for its type
+    /// (those of the schema; those of the database when the schema has none).
+    fn grant(&self, grants: Vec<Grant>) -> SfResult<()>;
+    /// Takes away what one statement revokes, all of it or nothing. Returns
+    /// how many grants each of `revokes` changed, in their order.
+    fn revoke(&self, revokes: &[Revoke]) -> SfResult<Vec<usize>>;
+    /// Gives objects a new owner and changes the grants on them, all of them or
+    /// none. Errors with 002003 if one does not exist.
+    fn transfer(&self, transfers: &[NewOwner]) -> SfResult<()>;
+    /// Makes `to` the owner of everything that `from` owns, for when the role
+    /// `from` goes or has a new name. The store doesn't do it by itself: it
+    /// doesn't know the system roles, which own objects without being stored.
+    fn reassign(&self, from: &str, to: &str) -> SfResult<()>;
+    /// Every grant, in the order they were made.
+    fn grants(&self) -> SfResult<Vec<Grant>>;
 }

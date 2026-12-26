@@ -34,6 +34,10 @@ References: [CREATE DATABASE](https://docs.snowflake.com/en/sql-reference/sql/cr
    - The column lists in `show.rs` are checked against `registry/schemas/*.yaml` by golden tests. Those files hold names, types and nullability in the order recorded from a real account (#36).
    - Snowflake reports `object_visibility`, `data_quality_monitoring_settings`, `resharing_settings` and `privacy domain` as `OBJECT`, and `search_optimization_progress`/`search_optimization_bytes` as `NUMBER(38,0)`; snowmock uses the same types.
    - `created_on` is `TIMESTAMP_LTZ(3)`. On the wire it goes out as epoch seconds with milliseconds, and drivers turn it into a date value.
+   - `SHOW OBJECTS` is the rows of `SHOW TABLES` and `SHOW VIEWS` in one list, in which a transient table is a `TABLE`. `SHOW TERSE` for objects, tables, views, schemas and databases has five columns (`show_exec.rs` in `snowmock-service`). dbt reads both.
+   - `SHOW COLUMNS` has a row for each column, its type as JSON. `null?` is `NOT_NULL` or `true`, and the sequence of an identity column or of a default is in `autoincrement`, not in `default`. JDBC's `getColumns` reads it.
+   - `LIMIT <n> FROM '<name>'` of `SHOW TABLES`, `VIEWS`, `OBJECTS` and the others gives the names after that one, by their characters, so that a tool can read pages. `SHOW COLUMNS` accepts `LIMIT` and ignores it, as Snowflake does.
+   - **Keys** (`constraint.rs` in `snowmock-catalog`, `constraints.rs` in `snowmock-service`). `PRIMARY KEY`, `UNIQUE` and `FOREIGN KEY`, inline, out of line or with `ALTER TABLE … ADD`/`RENAME`/`DROP CONSTRAINT`, are kept with the table and never enforced. One without a name is called `SYS_CONSTRAINT_<uuid>`. `SHOW PRIMARY`, `UNIQUE`, `IMPORTED` and `EXPORTED KEYS` list them, a row for each column; JDBC and BI tools read these to find joins. A foreign key needs a primary or unique key over the same columns, follows that key and its table when they are renamed, and goes when they do. One with another rule than `NO ACTION` or `MATCH FULL` (such as `ON DELETE CASCADE`) is accepted and, as on Snowflake, not kept.
    - `LIKE` is case-insensitive and `STARTS WITH` is case-sensitive, as in Snowflake.
 5. **Wire (`snowmock-server`).** Every response carries a `statementTypeId`. `snowmock-service` derives a `StatementKind` from the compiled statement (so a describe-only request reports the same value as running the statement), and `wire.rs` maps it to the id. Drivers use the id to decide whether a statement returns rows: the Python connector 5.x reads the family (`id & 0xF000`) and treats the SHOW and DESCRIBE classes (`0x4400`, `0x4500`) as row-returning.
 
@@ -41,6 +45,9 @@ References: [CREATE DATABASE](https://docs.snowflake.com/en/sql-reference/sql/cr
    |---|---|---|
    | `SELECT` | `0x1000` | recorded |
    | `INSERT` | `0x3100` | recorded |
+   | `UPDATE` | `0x3200` | recorded |
+   | `DELETE` | `0x3300` | recorded |
+   | `TRUNCATE TABLE` | `0x6210` | recorded |
    | `USE` (any target) | `0x4300` | recorded for DATABASE, SCHEMA, ROLE and WAREHOUSE |
    | `SHOW` (any) | `0x4400` | recorded for eight object types |
    | `DESCRIBE` (any) | `0x4500` | recorded for TABLE, WAREHOUSE, DATABASE, SCHEMA and VIEW |
@@ -56,13 +63,15 @@ References: [CREATE DATABASE](https://docs.snowflake.com/en/sql-reference/sql/cr
    | `DROP` (any type) | `0x6300` | recorded for TABLE, DATABASE, SCHEMA and VIEW |
    | `UNDROP` (any type) | `0x6800` | recorded for TABLE and SCHEMA |
 
-   Recordings: Python connector 5.4.0 against Snowflake, tables in #36 and #116. Where every recorded variant of a statement shares one id (USE, SHOW, DESCRIBE, DROP, UNDROP), the other variants get it too. CREATE and ALTER ids vary with the object type or the action, so variants snowmock does not tell apart get the value recorded for most types (`0x6100`, `0x6200`); some unrecorded ones (a materialized view, a database role) may differ on Snowflake. `BEGIN` (`0x5400`), `UPDATE`/`DELETE`/`MERGE` (`0x3200`/`0x3300`/`0x3400`), `TRUNCATE TABLE` (`0x6210`), `ALTER TABLE ... RENAME COLUMN` (`0x6402`), `GRANT`/`REVOKE` (`0x6600`/`0x6700`) and `SET`/`UNSET` of a variable (`0x6901`/`0x6902`) were recorded too, and their constants are in `snowmock-protocol`, but snowmock does not support those statements yet.
+   Recordings: Python connector 5.4.0 against Snowflake, tables in #36 and #116. Where every recorded variant of a statement shares one id (USE, SHOW, DESCRIBE, DROP, UNDROP), the other variants get it too. CREATE and ALTER ids vary with the object type or the action, so variants snowmock does not tell apart get the value recorded for most types (`0x6100`, `0x6200`); some unrecorded ones (a materialized view, a database role) may differ on Snowflake. `UPDATE` (`0x3200`), `DELETE` (`0x3300`) and `TRUNCATE TABLE` (`0x6210`) report their recorded ids ([micro-partitions](micro-partitions.md#update-delete-and-truncate)). `GRANT` and `REVOKE` report the ids recorded for `GRANT ROLE` and `REVOKE ROLE` (`0x6600`, `0x6700`; [grants](grants.md)). `BEGIN` (`0x5400`), `MERGE` (`0x3400`), `ALTER TABLE ... RENAME COLUMN` (`0x6402`) and `SET`/`UNSET` of a variable (`0x6901`/`0x6902`) were recorded too, and their constants are in `snowmock-protocol`, but snowmock does not support those statements yet.
 
 ## Differences
 
-- There is no RBAC yet. Owners are the current role, and `USE ROLE` and `USE WAREHOUSE` accept any name.
+- There is no RBAC yet. Owners are the current role, and `USE ROLE` and `USE WAREHOUSE` accept any name. Grants are stored and shown, and nothing checks them ([grants](grants.md)).
+- `CREATE TABLE ... COPY GRANTS` fails with `SNOWMOCK-0001`. It was accepted and ignored before grants were stored.
 - Temporary tables are stored like permanent ones: they are neither session-scoped nor dropped at logout.
-- `SHOW ... HISTORY`, `CLONE`, `CREATE TABLE ... AS SELECT`/`LIKE`, check constraints, and most `ALTER TABLE` actions other than add column, drop column and rename are not supported (`SNOWMOCK-0001`).
+- `AUTOINCREMENT` / `IDENTITY` columns are described in [sequences](sequences.md). `DESCRIBE TABLE` shows `IDENTITY START n INCREMENT n ORDER|NOORDER` as their default, as Snowflake does.
+- `SHOW ... HISTORY`, `CLONE`, `CREATE TABLE ... AS SELECT`/`LIKE`, check constraints, and most `ALTER TABLE` actions other than add column, drop column, rename, and add, rename and drop constraint are not supported (`SNOWMOCK-0001`).
 - An unqualified target of `ALTER TABLE ... RENAME TO` stays in the table's own schema.
 - `ADD COLUMN` follows the recorded rules (#153). See [micro-partitions](micro-partitions.md) for how existing rows read the new column.
   - Its DEFAULT must be a literal, possibly in parentheses or with a minus sign (`002263` otherwise).
@@ -77,7 +86,12 @@ References: [CREATE DATABASE](https://docs.snowflake.com/en/sql-reference/sql/cr
   - `SHOW SCHEMAS`: `classification_profile_database`, `classification_profile_schema` and `classification_profile` are NULL (no classification profiles); `is_nested` is the text `false` (recorded; snowmock has no nested schemas).
   - `SHOW TABLES`: `is_dynamic` and `is_cluster_by_auto` are `N`; `row_timestamp` is `OFF` (the Terraform provider reads `ON` as enabled).
   - `DESCRIBE TABLE`: `write default` is NULL, as in the recording for plain columns.
-  - Which of these Snowflake leaves NULL and which it fills hasn't been recorded for every column, so the values above are snowmock's choice.
+  - `SHOW TERSE` of any other type returns the full columns.
+- **`SHOW COLUMNS` doesn't know a view's columns.** `SHOW COLUMNS IN VIEW v` is `SNOWMOCK-0001`, and a schema's or a database's list leaves out the columns of its views without saying so. The views of `INFORMATION_SCHEMA` have theirs, listed only when the schema or the view is named; whether Snowflake lists them for a whole database is not recorded. The JSON of `BOOLEAN`, `DATE`, `TIME`, `VARIANT`, `OBJECT` and `ARRAY` is not recorded either.
+- **`RELY`, `NORELY` and `COMMENT` on a constraint** are syntax errors (`001003`). Snowflake stores them and shows them in `SHOW PRIMARY KEYS`. So are the words `FOREIGN KEY` before an inline `REFERENCES`, which Snowflake accepts.
+- Tables of a catalog from before constraints were kept show their primary key as `SYS_CONSTRAINT_1` and each `UNIQUE` column as a key of its own.
+- `CLUSTER BY` and `DATA_RETENTION_TIME_IN_DAYS` in `CREATE TABLE` are accepted and have no effect: `SHOW TABLES` shows no clustering key and a retention of 1.
+- Which of the fixed values above Snowflake leaves NULL and which it fills hasn't been recorded for every column, so they are snowmock's choice.
 - `statementTypeId` values for variants that have not been recorded follow the rule above and are not checked against Snowflake: `CREATE` of types other than database, schema, warehouse, table, role and view; `ALTER` other than the recorded ones; and `SHOW`, `DESCRIBE`, `DROP`, `UNDROP` and `USE` of unrecorded types.
 - No conformance cases exist yet, so these features are L2 rather than L3.
 

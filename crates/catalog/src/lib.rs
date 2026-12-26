@@ -6,21 +6,29 @@
 //!
 //! Tables are metadata only until the storage layer lands in M2.
 
+pub mod constraint;
+pub mod grant;
+pub mod information_schema;
+pub mod load;
 pub mod memory;
 pub mod model;
 pub mod object;
 pub mod object_types;
 pub mod parameters;
 pub mod partition;
+pub mod routine;
+pub mod sequence;
 pub mod show;
 pub mod sqlite;
 pub mod store;
 pub mod typed;
 
+pub use grant::{CurrentGrants, Grant, Grantee, NewOwner, Revoke, Securable};
+pub use load::LoadedFile;
 pub use memory::MemoryStore;
 pub use model::{
-    ColumnDef, CreateMode, Created, Database, Schema, Table, TableKind, already_exists,
-    does_not_exist,
+    Changed, ColumnDef, CreateMode, Created, Database, Identity, Schema, Table, TableKind,
+    already_exists, does_not_exist,
 };
 pub use object::{CatalogObject, ObjectKey};
 pub use object_types::{ObjectType, Scope, Verb};
@@ -71,15 +79,33 @@ mod conformance {
                     id: 1,
                     nullable: false,
                     primary_key: true,
+                    identity: Some(crate::Identity {
+                        start: 10,
+                        increment: 5,
+                        order: Some(true),
+                        next: 20,
+                    }),
                     ..ColumnDef::new("ID", SfType::INTEGER)
                 },
                 ColumnDef {
                     id: 2,
                     default: Some("'n/a'".into()),
                     comment: Some("free text".into()),
+                    declared: Some("STRING(30)".into()),
                     ..ColumnDef::new("NOTE", SfType::Varchar { length: 30 })
                 },
             ],
+            constraints: vec![constraint::Constraint::new(
+                "PK".into(),
+                constraint::ConstraintKind::PrimaryKey,
+                vec!["ID".into()],
+                Timestamp::from_micros(3),
+            )],
+            changed: Some(Changed {
+                altered_on: Timestamp::from_micros(5),
+                ddl_on: Timestamp::from_micros(4),
+                ddl_by: Some("ALICE".into()),
+            }),
         }
     }
 
@@ -88,9 +114,12 @@ mod conformance {
         schemas_and_tables(store);
         replace_and_cascade(store);
         update_table(store);
+        follow_renamed(store);
         objects(store);
         object_cascade(store);
         partitions(store);
+        loads(store);
+        grants(store);
     }
 
     fn databases(store: &dyn MetadataStore) {
@@ -194,6 +223,44 @@ mod conformance {
         assert_eq!(store.tables(Some("R"), None).unwrap(), vec![]);
     }
 
+    fn follow_renamed(store: &dyn MetadataStore) {
+        use crate::constraint::{Constraint, ConstraintKind, Renamed};
+        let name = |table: &str| ["K", "S", table].map(String::from);
+        store.create_database(db("K"), CreateMode::Fail).unwrap();
+        store
+            .create_schema(schema("K", "S"), CreateMode::Fail)
+            .unwrap();
+        let foreign = |fk: &str, parent: &str, key: &str| {
+            let kind = ConstraintKind::ForeignKey {
+                table: name(parent),
+                key: key.into(),
+                columns: vec!["ID".into()],
+                made: 3,
+            };
+            let at = Timestamp::from_micros(4);
+            Constraint::new(fk.into(), kind, vec!["ID".into()], at)
+        };
+        let mut child = table("K", "S", "CHILD");
+        child.constraints = vec![
+            foreign("A", "P", "PK"),
+            foreign("B", "P", "U"),
+            foreign("C", "OTHER", "PK"),
+        ];
+        store.create_table(child.clone(), CreateMode::Fail).unwrap();
+        let found = || store.table("K", "S", "CHILD").unwrap().unwrap();
+        assert_eq!(found(), child);
+        let renamed = Renamed {
+            old: name("P"),
+            new: name("Q"),
+            key: Some(("PK".into(), "NEW".into())),
+        };
+        store.follow_renamed(&renamed).unwrap();
+        child.constraints[0] = foreign("A", "Q", "NEW");
+        child.constraints[1] = foreign("B", "Q", "U");
+        assert_eq!(found(), child);
+        store.drop_database("K").unwrap();
+    }
+
     fn update_table(store: &dyn MetadataStore) {
         store.create_database(db("U"), CreateMode::Fail).unwrap();
         store
@@ -205,6 +272,36 @@ mod conformance {
         store
             .create_table(table("U", "S", "OTHER"), CreateMode::Fail)
             .unwrap();
+
+        store
+            .create_table(table("U", "S", "TOUCHED"), CreateMode::Fail)
+            .unwrap();
+        let touched = ("U", "S", "TOUCHED");
+        store
+            .touch_table(touched, Timestamp::from_micros(9))
+            .unwrap();
+        let found = store.table("U", "S", "TOUCHED").unwrap().unwrap();
+        let mut expected = table("U", "S", "TOUCHED");
+        expected.changed.as_mut().unwrap().altered_on = Timestamp::from_micros(9);
+        assert_eq!(found, expected);
+        store
+            .touch_table(("U", "S", "GONE"), Timestamp::from_micros(9))
+            .unwrap();
+        // An earlier time doesn't take the later one back.
+        store
+            .touch_table(touched, Timestamp::from_micros(7))
+            .unwrap();
+        store
+            .update_table(touched, table("U", "S", "TOUCHED"))
+            .unwrap();
+        assert_eq!(
+            store.table("U", "S", "TOUCHED").unwrap(),
+            Some(expected.clone())
+        );
+        store.replace_defaults("'n/a'", "'none'").unwrap();
+        expected.columns[1].default = Some("'none'".into());
+        assert_eq!(store.table("U", "S", "TOUCHED").unwrap(), Some(expected));
+        assert!(store.drop_table("U", "S", "TOUCHED").unwrap());
 
         let mut t = table("U", "S", "T");
         t.columns.push(ColumnDef::new("EXTRA", SfType::Boolean));
@@ -315,6 +412,35 @@ mod conformance {
             "002003"
         );
 
+        // A new version replaces the list, when the one it was made from is
+        // still current.
+        let stale = ["a".to_string(), "b".to_string()];
+        assert!(
+            !store
+                .replace_partitions(key, Some(&stale), vec![part("z", 1)])
+                .unwrap()
+        );
+        assert_eq!(store.partitions(key).unwrap().len(), 3);
+        let current = ["a".to_string(), "b".to_string(), "c".to_string()];
+        assert!(
+            store
+                .replace_partitions(key, Some(&current), vec![part("e", 4), part("f", 1)])
+                .unwrap()
+        );
+        assert_eq!(store.partitions(key).unwrap(), [part("e", 4), part("f", 1)]);
+        assert!(
+            store
+                .replace_partitions(key, None, vec![part("a", 2), part("b", 3), part("c", 1)])
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .replace_partitions(("PDB", "S", "NOPE"), None, Vec::new())
+                .unwrap_err()
+                .code,
+            "002003"
+        );
+
         // Rename carries partitions; drop and replace remove them.
         let mut renamed = store.table("PDB", "S", "T").unwrap().unwrap();
         renamed.name = "T2".into();
@@ -339,6 +465,88 @@ mod conformance {
             store.partitions(("PDB", "S", "T2")).unwrap(),
             Vec::new(),
             "gone with the schema"
+        );
+    }
+
+    fn loaded(file: &str, md5: &str) -> crate::LoadedFile {
+        crate::LoadedFile {
+            file: file.into(),
+            md5: md5.into(),
+            rows: 2,
+            loaded_on: Timestamp::from_micros(7),
+        }
+    }
+
+    fn loads(store: &dyn MetadataStore) {
+        store.create_database(db("LDB"), CreateMode::Fail).unwrap();
+        store
+            .create_schema(schema("LDB", "S"), CreateMode::Fail)
+            .unwrap();
+        store
+            .create_table(table("LDB", "S", "T"), CreateMode::Fail)
+            .unwrap();
+        let key = ("LDB", "S", "T");
+        assert_eq!(store.loads(key).unwrap(), Vec::new());
+        store
+            .record_loads(key, vec![loaded("s/a.csv", "m1"), loaded("s/b.csv", "m2")])
+            .unwrap();
+        // The same file with other content is another load.
+        store
+            .record_loads(key, vec![loaded("s/a.csv", "m3")])
+            .unwrap();
+        assert_eq!(
+            store.loads(key).unwrap(),
+            [
+                loaded("s/a.csv", "m1"),
+                loaded("s/b.csv", "m2"),
+                loaded("s/a.csv", "m3")
+            ]
+        );
+        assert_eq!(
+            store
+                .record_loads(("LDB", "S", "NOPE"), vec![loaded("x", "m")])
+                .unwrap_err()
+                .code,
+            "002003"
+        );
+
+        // Clearing empties one table's history and no other's.
+        store
+            .create_table(table("LDB", "S", "OTHER"), CreateMode::Fail)
+            .unwrap();
+        store
+            .record_loads(("LDB", "S", "OTHER"), vec![loaded("s/a.csv", "m1")])
+            .unwrap();
+        store.clear_loads(("LDB", "S", "OTHER")).unwrap();
+        store.clear_loads(("LDB", "S", "OTHER")).unwrap();
+        assert_eq!(store.loads(("LDB", "S", "OTHER")).unwrap(), Vec::new());
+        assert_eq!(store.loads(key).unwrap().len(), 3);
+        assert_eq!(
+            store.clear_loads(("LDB", "S", "NOPE")).unwrap_err().code,
+            "002003"
+        );
+
+        // Rename carries the history; replace and drop remove it.
+        let mut renamed = store.table("LDB", "S", "T").unwrap().unwrap();
+        renamed.name = "T2".into();
+        store.update_table(key, renamed).unwrap();
+        assert_eq!(store.loads(key).unwrap(), Vec::new());
+        assert_eq!(store.loads(("LDB", "S", "T2")).unwrap().len(), 3);
+        store
+            .create_table(table("LDB", "S", "T2"), CreateMode::Replace)
+            .unwrap();
+        assert_eq!(store.loads(("LDB", "S", "T2")).unwrap(), Vec::new());
+        store
+            .record_loads(("LDB", "S", "T2"), vec![loaded("s/c.csv", "m")])
+            .unwrap();
+        store.drop_table("LDB", "S", "T2").unwrap();
+        store
+            .create_table(table("LDB", "S", "T2"), CreateMode::Fail)
+            .unwrap();
+        assert_eq!(
+            store.loads(("LDB", "S", "T2")).unwrap(),
+            Vec::new(),
+            "gone with the table"
         );
     }
 
@@ -467,6 +675,400 @@ mod conformance {
         );
     }
 
+    fn granted(privilege: &str, on: Securable, role: &str) -> Grant {
+        Grant {
+            privilege: privilege.into(),
+            on,
+            grantee: Grantee::Role(role.into()),
+            grant_option: false,
+            granted_by: "SYSADMIN".into(),
+            created_on: Timestamp::from_micros(5),
+        }
+    }
+
+    /// What `role` holds, as `PRIVILEGE on NAME` in the order granted.
+    fn held(store: &dyn MetadataStore, role: &str) -> Vec<String> {
+        store
+            .grants()
+            .unwrap()
+            .into_iter()
+            .filter(|g| g.grantee == Grantee::Role(role.into()))
+            .map(|g| {
+                let on = match g.on {
+                    Securable::Account => "ACCOUNT".to_string(),
+                    Securable::Object(key) => format!("{} {}", key.kind, key.qualified()),
+                    Securable::Future { kind, .. } => format!("FUTURE {kind}"),
+                };
+                format!("{} on {on}", g.privilege)
+            })
+            .collect()
+    }
+
+    fn grants(store: &dyn MetadataStore) {
+        grant_and_revoke(store);
+        grants_follow_tables(store);
+        future_grants(store);
+        grants_follow_objects(store);
+        grants_go_with_containers(store);
+        a_new_object_has_no_old_grants(store);
+        ownership(store);
+    }
+
+    fn grant_and_revoke(store: &dyn MetadataStore) {
+        store.create_database(db("GDB"), CreateMode::Fail).unwrap();
+        store
+            .create_schema(schema("GDB", "S"), CreateMode::Fail)
+            .unwrap();
+        store
+            .create_table(table("GDB", "S", "T"), CreateMode::Fail)
+            .unwrap();
+        let t = Securable::table("GDB", "S", "T");
+        let r = Grantee::Role("GR".into());
+
+        // The same grant twice is one grant, with the grant option of either.
+        store
+            .grant(vec![granted("SELECT", t.clone(), "GR")])
+            .unwrap();
+        store
+            .grant(vec![Grant {
+                grant_option: true,
+                created_on: Timestamp::from_micros(6),
+                ..granted("SELECT", t.clone(), "GR")
+            }])
+            .unwrap();
+        // Another grantor's is another grant.
+        let other = Grant {
+            granted_by: "OTHER".into(),
+            ..granted("SELECT", t.clone(), "GR")
+        };
+        store.grant(vec![other.clone()]).unwrap();
+        let all = store.grants().unwrap();
+        let mine: Vec<&Grant> = all.iter().filter(|g| g.grantee == r).collect();
+        assert_eq!(mine.len(), 2);
+        assert!(mine[0].grant_option, "the option is added");
+        assert_eq!(mine[0].created_on, Timestamp::from_micros(5));
+        assert_eq!(*mine[1], other, "round-trips");
+
+        let revoke = |option_only: bool| {
+            let what = Revoke {
+                privilege: "SELECT".into(),
+                on: t.clone(),
+                grantee: r.clone(),
+                granted_by: None,
+                option_only,
+            };
+            // The counts are in the order of the list.
+            let not_held = Revoke {
+                privilege: "INSERT".into(),
+                ..what.clone()
+            };
+            let changed = store.revoke(&[not_held, what]).unwrap();
+            assert_eq!(changed[0], 0);
+            changed[1]
+        };
+        // Revoking the option leaves the privilege; revoking takes every grantor's.
+        assert_eq!(revoke(true), 1);
+        assert_eq!(held(store, "GR").len(), 2);
+        assert!(store.grants().unwrap().iter().all(|g| !g.grant_option));
+        store
+            .grant(vec![granted("INSERT", t.clone(), "GR")])
+            .unwrap();
+        let by_other = |privilege: &str| Revoke {
+            privilege: privilege.into(),
+            on: t.clone(),
+            grantee: r.clone(),
+            granted_by: Some("OTHER".into()),
+            option_only: false,
+        };
+        let changed = store.revoke(&[by_other("INSERT"), by_other("SELECT")]);
+        assert_eq!(changed.unwrap(), [0, 1], "only that grantor's");
+        store
+            .revoke(&[Revoke {
+                granted_by: None,
+                ..by_other("INSERT")
+            }])
+            .unwrap();
+        store.grant(vec![other]).unwrap();
+        assert_eq!(revoke(false), 2);
+        assert_eq!(revoke(false), 0);
+        assert_eq!(held(store, "GR"), Vec::<String>::new());
+    }
+
+    /// Grants move with a renamed table and go with a dropped or replaced one.
+    fn grants_follow_tables(store: &dyn MetadataStore) {
+        let t = Securable::table("GDB", "S", "T");
+        store.grant(vec![granted("SELECT", t, "GR")]).unwrap();
+        store
+            .grant(vec![granted("USAGE", Securable::Account, "GR")])
+            .unwrap();
+        let mut renamed = table("GDB", "S", "T");
+        renamed.name = "T2".into();
+        store.update_table(("GDB", "S", "T"), renamed).unwrap();
+        assert_eq!(
+            held(store, "GR"),
+            ["SELECT on TABLE GDB.S.T2", "USAGE on ACCOUNT"]
+        );
+        store
+            .create_table(table("GDB", "S", "T2"), CreateMode::IfNotExists)
+            .unwrap();
+        assert_eq!(held(store, "GR").len(), 2, "left alone, grants stay");
+        store
+            .create_table(table("GDB", "S", "T2"), CreateMode::Replace)
+            .unwrap();
+        assert_eq!(held(store, "GR"), ["USAGE on ACCOUNT"]);
+        store
+            .grant(vec![granted(
+                "SELECT",
+                Securable::table("GDB", "S", "T2"),
+                "GR",
+            )])
+            .unwrap();
+        store.drop_table("GDB", "S", "T2").unwrap();
+        assert_eq!(held(store, "GR"), ["USAGE on ACCOUNT"]);
+    }
+
+    /// Future grants become grants on what is created later: the schema's, or
+    /// the database's when the schema has none for the type.
+    fn future_grants(store: &dyn MetadataStore) {
+        let future = |kind: &str, schema: Option<&str>| Securable::Future {
+            kind: kind.into(),
+            database: "GDB".into(),
+            schema: schema.map(Into::into),
+        };
+        for (privilege, on) in [
+            ("SELECT", future("TABLE", None)),
+            ("INSERT", future("TABLE", Some("S"))),
+            ("USAGE", future("SCHEMA", None)),
+            ("USAGE", future("STAGE", Some("S"))),
+        ] {
+            store.grant(vec![granted(privilege, on, "FR")]).unwrap();
+        }
+        store
+            .create_table(table("GDB", "S", "NEW"), CreateMode::Fail)
+            .unwrap();
+        store
+            .create_schema(schema("GDB", "S2"), CreateMode::Fail)
+            .unwrap();
+        store
+            .create_table(table("GDB", "S2", "NEW"), CreateMode::Fail)
+            .unwrap();
+        let stage = object("STAGE", Some("GDB"), Some("S"), "ST", 7);
+        store.create_object(stage, CreateMode::Fail).unwrap();
+        assert_eq!(
+            held(store, "FR")[4..],
+            [
+                "INSERT on TABLE GDB.S.NEW",
+                "USAGE on SCHEMA GDB.S2",
+                "SELECT on TABLE GDB.S2.NEW",
+                "USAGE on STAGE GDB.S.ST"
+            ]
+        );
+    }
+
+    /// An object of every kind of table a store has gets a new owner, with its
+    /// grants.
+    fn ownership(store: &dyn MetadataStore) {
+        store
+            .create_database(db("OWNDB"), CreateMode::Fail)
+            .unwrap();
+        store
+            .create_schema(schema("OWNDB", "S"), CreateMode::Fail)
+            .unwrap();
+        store
+            .create_table(table("OWNDB", "S", "T"), CreateMode::Fail)
+            .unwrap();
+        let stage = object("STAGE", Some("OWNDB"), Some("S"), "ST", 7);
+        store
+            .create_object(stage.clone(), CreateMode::Fail)
+            .unwrap();
+        let keys = [
+            grant::account_key("DATABASE", "OWNDB"),
+            grant::schema_key("OWNDB", "S"),
+            grant::table_key("OWNDB", "S", "T"),
+            stage.key.clone(),
+        ];
+        let owners = || {
+            [
+                store.database("OWNDB").unwrap().unwrap().owner,
+                store.schema("OWNDB", "S").unwrap().unwrap().owner,
+                store.table("OWNDB", "S", "T").unwrap().unwrap().owner,
+                store.object(&stage.key).unwrap().unwrap().owner,
+            ]
+        };
+        let old = owners();
+        let transfer = |key: &ObjectKey, owner: &str, grants| NewOwner {
+            key: key.clone(),
+            owner: owner.into(),
+            grants,
+        };
+
+        // The new owner is the grantor of what the old one granted, once.
+        let on_table = Securable::Object(keys[2].clone());
+        let by = |grantor: &str, privilege: &str| Grant {
+            granted_by: grantor.into(),
+            ..granted(privilege, on_table.clone(), "OR")
+        };
+        store
+            .grant(vec![
+                by(&old[2], "SELECT"),
+                by("OWN", "SELECT"),
+                by("THIRD", "INSERT"),
+            ])
+            .unwrap();
+        let all: Vec<NewOwner> = keys
+            .iter()
+            .map(|k| transfer(k, "OWN", CurrentGrants::Copy))
+            .collect();
+        store.transfer(&all).unwrap();
+        assert_eq!(owners(), ["OWN"; 4]);
+        let on_it = || -> Vec<(String, String)> {
+            let all = store.grants().unwrap().into_iter();
+            all.filter(|g| g.on == on_table)
+                .map(|g| (g.privilege, g.granted_by))
+                .collect()
+        };
+        assert_eq!(
+            on_it(),
+            [
+                ("SELECT".into(), "OWN".into()),
+                ("INSERT".into(), "THIRD".into())
+            ]
+        );
+
+        // One that does not exist: nothing changes.
+        let missing = grant::table_key("OWNDB", "S", "MISSING");
+        let err = store
+            .transfer(&[
+                transfer(&keys[2], "OTHER", CurrentGrants::Revoke),
+                transfer(&missing, "OTHER", CurrentGrants::Revoke),
+            ])
+            .unwrap_err();
+        assert_eq!(err.code, "002003");
+        assert_eq!(owners(), ["OWN"; 4]);
+        assert_eq!(on_it().len(), 2);
+        store
+            .transfer(&[transfer(&keys[2], "OTHER", CurrentGrants::Revoke)])
+            .unwrap();
+        assert_eq!(owners(), ["OWN", "OWN", "OTHER", "OWN"]);
+        assert_eq!(on_it(), []);
+
+        // A dropped object comes back with the new owner.
+        let at = Timestamp::from_micros(8);
+        store.drop_object(&stage.key, at).unwrap();
+        store.reassign("OWN", "LAST").unwrap();
+        store.undrop_object(&stage.key).unwrap();
+        assert_eq!(owners(), ["LAST", "LAST", "OTHER", "LAST"]);
+        store.drop_database("OWNDB").unwrap();
+    }
+
+    /// The store takes a grant on what doesn't exist (its object can be dropped
+    /// by another session meanwhile). It must not show up on a later object.
+    fn a_new_object_has_no_old_grants(store: &dyn MetadataStore) {
+        let table_on = Securable::table("GDB2", "S", "LATE");
+        let stage = object("STAGE", Some("GDB2"), Some("S"), "LATE", 7);
+        store
+            .grant(vec![
+                granted("USAGE", Securable::database("GDB2"), "LR"),
+                granted("USAGE", Securable::schema("GDB2", "S"), "LR"),
+            ])
+            .unwrap();
+        store.create_database(db("GDB2"), CreateMode::Fail).unwrap();
+        store
+            .create_schema(schema("GDB2", "S"), CreateMode::Fail)
+            .unwrap();
+        store
+            .grant(vec![
+                granted("SELECT", table_on, "LR"),
+                granted("READ", Securable::Object(stage.key.clone()), "LR"),
+            ])
+            .unwrap();
+        store
+            .create_table(table("GDB2", "S", "LATE"), CreateMode::IfNotExists)
+            .unwrap();
+        store.create_object(stage, CreateMode::IfNotExists).unwrap();
+        assert_eq!(held(store, "LR"), Vec::<String>::new());
+        store.drop_database("GDB2").unwrap();
+    }
+
+    fn grants_follow_objects(store: &dyn MetadataStore) {
+        // An object's grants go with it and do not come back with UNDROP; a
+        // renamed object keeps them.
+        let stage = object("STAGE", Some("GDB"), Some("S"), "ST", 7);
+        let mut moved = stage.clone();
+        moved.key.name = "ST2".into();
+        store.update_object(&stage.key, moved.clone()).unwrap();
+        assert_eq!(held(store, "FR")[7], "USAGE on STAGE GDB.S.ST2");
+        store
+            .drop_object(&moved.key, Timestamp::from_micros(8))
+            .unwrap();
+        store.undrop_object(&moved.key).unwrap();
+        assert_eq!(held(store, "FR").len(), 7);
+
+        // A role's grants, and the grants of the role to others, go with it; a
+        // renamed role and a renamed user keep theirs.
+        let role = object("ROLE", None, None, "GR", 1);
+        let user = object("USER", None, None, "GU", 1);
+        store.create_object(role.clone(), CreateMode::Fail).unwrap();
+        store.create_object(user.clone(), CreateMode::Fail).unwrap();
+        store
+            .grant(vec![Grant {
+                grantee: Grantee::User("GU".into()),
+                ..granted("USAGE", Securable::role("GR"), "")
+            }])
+            .unwrap();
+        store
+            .grant(vec![granted("USAGE", Securable::role("GR"), "PARENT")])
+            .unwrap();
+        let mut role2 = role.clone();
+        role2.key.name = "GR2".into();
+        store.update_object(&role.key, role2.clone()).unwrap();
+        let mut user2 = user.clone();
+        user2.key.name = "GU2".into();
+        store.update_object(&user.key, user2.clone()).unwrap();
+        assert_eq!(held(store, "GR2"), ["USAGE on ACCOUNT"]);
+        assert_eq!(held(store, "PARENT"), ["USAGE on ROLE GR2"]);
+        let to_users = || -> Vec<Grantee> {
+            let all = store.grants().unwrap();
+            let grantees = all.into_iter().map(|g| g.grantee);
+            grantees.filter(|g| matches!(g, Grantee::User(_))).collect()
+        };
+        assert_eq!(to_users(), [Grantee::User("GU2".into())]);
+        store
+            .drop_object(&user2.key, Timestamp::from_micros(9))
+            .unwrap();
+        assert_eq!(to_users(), []);
+        store
+            .drop_object(&role2.key, Timestamp::from_micros(9))
+            .unwrap();
+        assert_eq!(held(store, "GR2"), Vec::<String>::new());
+        assert_eq!(held(store, "PARENT"), Vec::<String>::new());
+    }
+
+    /// A schema takes the grants on it and in it; a database takes the rest.
+    fn grants_go_with_containers(store: &dyn MetadataStore) {
+        store
+            .grant(vec![granted("USAGE", Securable::schema("GDB", "S"), "FR")])
+            .unwrap();
+        store
+            .grant(vec![granted("USAGE", Securable::database("GDB"), "FR")])
+            .unwrap();
+        store.drop_schema("GDB", "S").unwrap();
+        assert_eq!(
+            held(store, "FR"),
+            [
+                "SELECT on FUTURE TABLE",
+                "USAGE on FUTURE SCHEMA",
+                "USAGE on SCHEMA GDB.S2",
+                "SELECT on TABLE GDB.S2.NEW",
+                "USAGE on DATABASE GDB"
+            ]
+        );
+        store
+            .create_database(db("GDB"), CreateMode::Replace)
+            .unwrap();
+        assert_eq!(held(store, "FR"), Vec::<String>::new());
+    }
+
     #[test]
     fn memory_store_conforms() {
         run_all(&MemoryStore::new());
@@ -483,6 +1085,28 @@ mod conformance {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("metadata.sqlite3");
         let _ = std::fs::remove_file(&path);
+        // One of each kind of securable and grantee.
+        let grants = vec![
+            Grant {
+                grant_option: true,
+                ..granted("SELECT", Securable::table("P", "S", "T"), "R")
+            },
+            granted("USAGE", Securable::database("P"), "R"),
+            granted("MONITOR USAGE", Securable::Account, "R"),
+            granted(
+                "SELECT",
+                Securable::Future {
+                    kind: "TABLE".into(),
+                    database: "P".into(),
+                    schema: None,
+                },
+                "R",
+            ),
+            Grant {
+                grantee: Grantee::User("U".into()),
+                ..granted("USAGE", Securable::role("R"), "")
+            },
+        ];
         {
             let store = SqliteStore::open(&path).unwrap();
             store.create_database(db("P"), CreateMode::Fail).unwrap();
@@ -492,12 +1116,44 @@ mod conformance {
             store
                 .create_table(table("P", "S", "T"), CreateMode::Fail)
                 .unwrap();
+            store.grant(grants.clone()).unwrap();
         }
         let store = SqliteStore::open(&path).unwrap();
+        assert_eq!(store.grants().unwrap(), grants);
         assert_eq!(
             store.table("P", "S", "T").unwrap(),
             Some(table("P", "S", "T"))
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_without_the_last_changes_is_read() {
+        let dir = std::env::temp_dir().join(format!("snowmock-old-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("metadata.sqlite3");
+        let _ = std::fs::remove_file(&path);
+        let old = rusqlite::Connection::open(&path).unwrap();
+        old.execute_batch(
+            "CREATE TABLE databases (name TEXT PRIMARY KEY, created_on INTEGER NOT NULL, \
+             owner TEXT NOT NULL, comment TEXT, transient INTEGER NOT NULL);
+             CREATE TABLE schemas (database TEXT NOT NULL, name TEXT NOT NULL, \
+             created_on INTEGER NOT NULL, owner TEXT NOT NULL, comment TEXT, \
+             transient INTEGER NOT NULL, PRIMARY KEY (database, name));
+             CREATE TABLE tables (database TEXT NOT NULL, schema TEXT NOT NULL, \
+             name TEXT NOT NULL, kind TEXT NOT NULL, created_on INTEGER NOT NULL, \
+             owner TEXT NOT NULL, comment TEXT, columns TEXT NOT NULL, \
+             PRIMARY KEY (database, schema, name));
+             INSERT INTO databases VALUES ('D', 1, 'R', NULL, 0);
+             INSERT INTO schemas VALUES ('D', 'S', 1, 'R', NULL, 0);
+             INSERT INTO tables VALUES ('D', 'S', 'T', 'TABLE', 1, 'R', NULL, '[]');",
+        )
+        .unwrap();
+        drop(old);
+        for _ in 0..2 {
+            let store = SqliteStore::open(&path).unwrap();
+            assert_eq!(store.table("D", "S", "T").unwrap().unwrap().changed, None);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

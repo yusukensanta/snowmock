@@ -90,6 +90,42 @@ pub struct ColumnDef {
     pub unique: bool,
     /// Comment, if any.
     pub comment: Option<String>,
+    /// `AUTOINCREMENT` or `IDENTITY`: the column's own sequence, if it has one.
+    pub identity: Option<Identity>,
+    /// The type as the statement named it, in upper case (`INT`,
+    /// `VARCHAR(20)`), when a statement did.
+    pub declared: Option<String>,
+}
+
+/// The sequence of an `AUTOINCREMENT` / `IDENTITY` column. Snowflake keeps
+/// one for every such column; here it is part of the column's definition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Identity {
+    /// The first value.
+    pub start: i64,
+    /// The step between two values; never 0.
+    pub increment: i64,
+    /// `ORDER` (`true`) or `NOORDER`, when the column was declared with one.
+    pub order: Option<bool>,
+    /// The next value to hand out.
+    pub next: i64,
+}
+
+impl Identity {
+    /// What `DESCRIBE TABLE` shows as the column's default.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        format!(
+            "IDENTITY START {} INCREMENT {} {}",
+            self.start,
+            self.increment,
+            if self.order == Some(true) {
+                "ORDER"
+            } else {
+                "NOORDER"
+            }
+        )
+    }
 }
 
 impl ColumnDef {
@@ -104,8 +140,22 @@ impl ColumnDef {
             primary_key: false,
             unique: false,
             comment: None,
+            identity: None,
+            declared: None,
         }
     }
+}
+
+/// When a table was last changed, and by whom.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Changed {
+    /// The last statement that changed the table or wrote to it. A `DELETE`
+    /// that finds no row counts too.
+    pub altered_on: Timestamp,
+    /// The last statement that changed the table itself.
+    pub ddl_on: Timestamp,
+    /// The user of that statement.
+    pub ddl_by: Option<String>,
 }
 
 /// A table (metadata only until the storage layer arrives in M2).
@@ -127,6 +177,10 @@ pub struct Table {
     pub comment: Option<String>,
     /// Columns in order.
     pub columns: Vec<ColumnDef>,
+    /// Its keys (`constraint.rs`).
+    pub constraints: Vec<crate::constraint::Constraint>,
+    /// The last changes; `None` for a table stored before they were kept.
+    pub changed: Option<Changed>,
 }
 
 impl Table {
@@ -206,6 +260,8 @@ mod tests {
                 ColumnDef::new("A", SfType::INTEGER),
                 ColumnDef::new("B", SfType::INTEGER),
             ],
+            constraints: Vec::new(),
+            changed: None,
         };
         t.assign_column_ids();
         let ids = |t: &Table| t.columns.iter().map(|c| c.id).collect::<Vec<_>>();

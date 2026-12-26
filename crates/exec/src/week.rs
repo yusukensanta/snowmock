@@ -640,7 +640,7 @@ mod tests {
             ),
             time(0, 0),
         );
-        assert_eq!(values[0], "2024-05-17T13:00:00");
+        assert_eq!(values[0], "2024-05-17 13:00:00.000");
         assert_eq!(
             types,
             [

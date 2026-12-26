@@ -37,6 +37,10 @@ pub const WINDOW_ONLY: [&str; 8] = [
     "cume_dist",
 ];
 
+/// The pattern of a `LIKE` that isn't a constant. The engine crate makes a call of
+/// `REPLACE` of it that doubles its backslashes, if it is a string.
+pub const LIKE_PATTERN: &str = "snowmock_like_pattern";
+
 /// The list of Snowflake's functions.
 const REGISTRY: &str = include_str!("../../../registry/features.yaml");
 
@@ -81,7 +85,14 @@ fn listed() -> &'static HashSet<String> {
                     .split([',', '/'])
                     .map(str::trim)
                     .filter(|name| !name.is_empty());
-                listed.extend(names.map(str::to_ascii_lowercase));
+                for name in names.map(str::to_ascii_lowercase) {
+                    // `TO_TIMESTAMP_` stands for one function for each type.
+                    if name.ends_with('_') {
+                        listed.extend(["ltz", "ntz", "tz"].map(|zone| format!("{name}{zone}")));
+                    } else {
+                        listed.insert(name);
+                    }
+                }
             }
         }
         listed
@@ -247,9 +258,8 @@ pub(crate) fn plain_backslashes(pattern: &mut Expr) {
             }
         }
         _ => {
-            let text = |text: &str| Expr::value(Value::SingleQuotedString(text.into()));
             let source = std::mem::replace(pattern, Expr::value(Value::Null));
-            *pattern = crate::query::call("replace", vec![source, text(r"\"), text(r"\\")]);
+            *pattern = crate::query::call(LIKE_PATTERN, vec![source]);
         }
     }
 }
@@ -310,11 +320,11 @@ mod tests {
         for (text, pattern) in [
             (r"$$a\b$$", r"$$a\\b$$"),
             (r"($$a\b$$)", r"($$a\\b$$)"),
-            ("a", r"replace(a, '\', '\\')"),
-            ("a || b", r"replace(a || b, '\', '\\')"),
+            ("a", "snowmock_like_pattern(a)"),
+            ("a || b", "snowmock_like_pattern(a || b)"),
             ("1", "1"),
             ("NULL", "NULL"),
-            ("$v", r"replace($v, '\', '\\')"),
+            ("$v", "snowmock_like_pattern($v)"),
         ] {
             assert_eq!(changed(text, plain_backslashes), pattern);
         }
@@ -388,6 +398,10 @@ mod tests {
             "listagg",
             "startswith",
             "editdistance",
+            "to_timestamp_ntz",
+            "try_to_timestamp_tz",
+            "as_timestamp_ltz",
+            "is_timestamp_ntz",
         ] {
             assert!(is_function(name), "{name}");
         }
@@ -399,6 +413,7 @@ mod tests {
             "list_sum",
             "",
             "foo",
+            "to_timestamp_",
         ] {
             assert!(!is_function(name), "{name}");
         }

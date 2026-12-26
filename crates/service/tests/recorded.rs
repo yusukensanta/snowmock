@@ -1,0 +1,261 @@
+//! DML and queries as Snowflake answered them: every statement of `tests/recorded/*.txt`
+//! runs again here, and the answer has to be the recorded one.
+//!
+//! A file is a script. `> ` starts a statement (its other lines are indented
+//! by two spaces), and what follows is Snowflake's answer: the rows as JSON,
+//! `ok` for a `CREATE`, or `ERR <code> <SQLSTATE> <message>`. `~` stands for
+//! the schema the script ran in, and `#` for `number of ` in a column's name.
+//! Where snowmock answers something else, `snowmock: ` and its answer follow:
+//! these are the known differences, described in `docs/internals/merge.md`,
+//! `micro-partitions.md` and `joins.md`.
+//!
+//! Recorded on 2026-12-25 against Snowflake 10.44, each file in one session.
+//! `SNOWMOCK_RECORDED=print` prints every difference instead of failing.
+
+#![allow(clippy::unwrap_used)]
+
+use std::fmt::Write as _;
+use std::path::Path;
+use std::sync::Arc;
+
+use snowmock_core::{Timestamp, Value, VirtualClock};
+use snowmock_service::{Credentials, QueryOutcome, RequestedContext, Service};
+
+/// The schema the scripts ran in. Its length counts in the positions of errors.
+const SCHEMA: &str = "SNOWMOCK_CLAUDE_DB.VERIFY_MERGE.";
+
+/// One statement of a script and its answers.
+struct Step {
+    sql: String,
+    recorded: String,
+    /// What snowmock answers, where that is something else.
+    differs: Option<String>,
+}
+
+fn steps(script: &str) -> Vec<Step> {
+    let mut steps: Vec<Step> = Vec::new();
+    let mut in_sql = false;
+    for line in script.lines() {
+        if let Some(sql) = line.strip_prefix("> ") {
+            steps.push(Step {
+                sql: sql.to_string(),
+                recorded: String::new(),
+                differs: None,
+            });
+            in_sql = true;
+            continue;
+        }
+        let Some(step) = steps.last_mut() else {
+            continue;
+        };
+        if in_sql && let Some(more) = line.strip_prefix("  ") {
+            write!(step.sql, "\n{more}").unwrap();
+        } else if let Some(answer) = line.strip_prefix("snowmock: ") {
+            step.differs = Some(answer.to_string());
+        } else if !line.is_empty() {
+            in_sql = false;
+            let answer = step.differs.as_mut().unwrap_or(&mut step.recorded);
+            write!(
+                answer,
+                "{}{line}",
+                if answer.is_empty() { "" } else { "\n" }
+            )
+            .unwrap();
+        }
+    }
+    steps
+}
+
+fn json_text(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn json(value: &Value) -> String {
+    match value {
+        Value::Null => "null".into(),
+        Value::Boolean(b) => b.to_string(),
+        Value::Number { unscaled, scale } => {
+            let digits = unscaled.unsigned_abs().to_string();
+            let scale = usize::from(*scale);
+            let padded = format!("{digits:0>width$}", width = scale + 1);
+            let (whole, fraction) = padded.split_at(padded.len() - scale);
+            let fraction = fraction.trim_end_matches('0');
+            let sign = if *unscaled < 0 { "-" } else { "" };
+            let point = if fraction.is_empty() { "" } else { "." };
+            format!("{sign}{whole}{point}{fraction}")
+        }
+        Value::Text(text) => json_text(text),
+        Value::Float(f) => {
+            let text = format!("{f:.15e}");
+            let (mantissa, exponent) = text.split_once('e').unwrap();
+            format!("{mantissa}e{:+03}", exponent.parse::<i32>().unwrap())
+        }
+        Value::Date(days) => json_text(&date(i64::from(*days))),
+        Value::TimestampNtz(nanos) => {
+            let day = 86_400_000_000_000;
+            let (days, rest) = (nanos.div_euclid(day), nanos.rem_euclid(day) / 1_000_000);
+            json_text(&format!(
+                "{} {:02}:{:02}:{:02}.{:03}",
+                date(i64::try_from(days).unwrap()),
+                rest / 3_600_000,
+                rest / 60_000 % 60,
+                rest / 1000 % 60,
+                rest % 1000
+            ))
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+/// `YYYY-MM-DD` of a day after 1970-01-01.
+fn date(days: i64) -> String {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{:02}", doy - (153 * mp + 2) / 5 + 1)
+}
+
+fn answer(sql: &str, out: &QueryOutcome) -> String {
+    if sql.to_ascii_uppercase().starts_with("CREATE") {
+        return "ok".into();
+    }
+    let rows: Vec<String> = out
+        .rows
+        .iter()
+        .map(|row| {
+            let mut cells: Vec<String> = out
+                .columns
+                .iter()
+                .zip(row)
+                .map(|(c, v)| {
+                    let name = c.name.replace("number of ", "#");
+                    format!("{}:{}", json_text(&name), json(v))
+                })
+                .collect();
+            cells.sort();
+            format!("{{{}}}", cells.join(","))
+        })
+        .collect();
+    format!("[{}]", rows.join(","))
+}
+
+/// An answer without the parts of a message that snowmock has nowhere yet:
+/// the position of an unknown name or of a subquery, the hint about the role's privileges, and
+/// what the parser says about a statement it can't read.
+fn comparable(answer: &str) -> String {
+    let answer = answer
+        .split(" Your primary role")
+        .next()
+        .unwrap_or_default();
+    if let Some(rest) = answer.strip_prefix("ERR 904 42000 ")
+        && let Some((_, name)) = rest.split_once('\n')
+    {
+        return format!("ERR 904 42000 {name}");
+    }
+    if answer.starts_with("ERR 2031 ")
+        && let Some((text, _)) = answer.split_once(" at line ")
+    {
+        return text.into();
+    }
+    // Where the parser stops, and what it says.
+    if answer.starts_with("ERR 1003 ") && answer.contains("sql parser error") {
+        return "ERR 1003".into();
+    }
+    // What the engine says about a query it can't run.
+    if answer.starts_with("ERR SNOWMOCK-0001") {
+        return "ERR SNOWMOCK-0001".into();
+    }
+    answer.to_string()
+}
+
+/// Whether `got` is the answer `expected`.
+fn same(got: &str, expected: &str) -> bool {
+    let (got, expected) = (comparable(got), comparable(expected));
+    got == expected || (got == "ERR 1003" && expected.starts_with("ERR 1003 "))
+}
+
+fn replay(name: &str) {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        1_798_200_000_000_000,
+    ))));
+    let token = svc
+        .login(
+            &Credentials {
+                account: None,
+                user: Some("recorded".into()),
+            },
+            &RequestedContext::default(),
+        )
+        .unwrap()
+        .session_token;
+    for sql in [
+        "create database SNOWMOCK_CLAUDE_DB",
+        "create schema SNOWMOCK_CLAUDE_DB.VERIFY_MERGE",
+    ] {
+        svc.execute(&token, sql).unwrap();
+    }
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/recorded/{name}.txt"));
+    let mut wrong = String::new();
+    for step in steps(&std::fs::read_to_string(path).unwrap()) {
+        let got = match svc.execute(&token, &step.sql.replace('~', SCHEMA)) {
+            Ok(out) => answer(&step.sql, &out),
+            Err(e) => {
+                let e = e.error;
+                let code = e.code.trim_start_matches('0');
+                format!("ERR {code} {} {}", e.sqlstate, e.message).replace(SCHEMA, "~")
+            }
+        };
+        let expected = step.differs.as_ref().unwrap_or(&step.recorded);
+        if !same(&got, expected) {
+            writeln!(wrong, "> {}\n{expected}\nsnowmock: {got}\n", step.sql).unwrap();
+        } else if step.differs.is_some() && same(&got, &step.recorded) {
+            writeln!(wrong, "> {}\nis no difference any more\n", step.sql).unwrap();
+        }
+    }
+    if std::env::var("SNOWMOCK_RECORDED").is_ok_and(|v| v == "print") {
+        println!("===== {name}\n{wrong}");
+        return;
+    }
+    assert!(wrong.is_empty(), "{name}:\n{wrong}");
+}
+
+macro_rules! recorded {
+    ($($name:ident)*) => { $(
+        #[test]
+        fn $name() {
+            replay(stringify!($name));
+        }
+    )* };
+}
+
+recorded! {
+    binary
+    binary_functions
+    binary_mixes
+    binary_variant
+    defaults_and_conditions
+    delete
+    delete_using
+    dml_errors
+    identity
+    insert_by_name
+    insert_overwrite_and_truncate
+    merge_by_name
+    merge_clauses
+    merge_duplicates
+    merge_errors
+    merge_results
+    merge_sources_and_casts
+    numbers
+    scalar_subqueries
+    unique_keys
+    update
+    update_casts
+    update_from
+    windows_subqueries_and_joins
+}

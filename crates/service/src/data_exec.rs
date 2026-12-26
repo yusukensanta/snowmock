@@ -1,23 +1,29 @@
-//! Data statements (issue #61): `SELECT ... FROM` and `INSERT`.
+//! Data statements (issue #61): `SELECT ... FROM`, `INSERT`, `DELETE`, `UPDATE`,
+//! `MERGE` (in `merge.rs`) and `TRUNCATE TABLE`.
 //!
 //! The service resolves table names against the session (cloud services),
 //! picks the partitions of each table's current version from the catalog, and
 //! hands the normalised SQL to the engine (compute). For `INSERT` the engine
 //! writes new partitions and the catalog appends them to the table: a new
-//! table version, as in Snowflake.
+//! table version, as in Snowflake. `DELETE` and `UPDATE` are copy-on-write:
+//! the engine writes the rows of the next version into new partitions, and the
+//! catalog swaps the table's list for them. `TRUNCATE` swaps it for an empty one.
 
-use snowmock_catalog::{ColumnStats, PartitionMeta, Table, model::does_not_exist};
-use snowmock_core::stack::{self, on_own_stack, on_stack};
-use snowmock_core::{SfError, SfResult, SfType, Value};
+use snowmock_catalog::{ColumnStats, ObjectKey, PartitionMeta, Table, model::does_not_exist};
+use snowmock_core::stack::{self, on_own_stack};
+use snowmock_core::{Ident, SfError, SfResult, SfType, Value};
 use snowmock_exec::{
-    ColumnSpec, Planning, ResultColumn, ScanStats, StatementTime, TableInput, stack_for,
+    ColumnSpec, Inserted, Planning, Refused, ResultColumn, ScanStats, StatementTime, TableInput,
+    Target, stack_for,
 };
-use snowmock_sql::{
-    BindLiteral, ObjName, SqlQuery, VariableRef, engine_expr, is_large, stack_size,
-};
+use snowmock_sql::{BindLiteral, ObjName, SqlQuery, VariableRef};
+use snowmock_storage::PartitionInfo;
 
 use crate::catalog_exec::{CatalogExec, Output};
+use crate::info_schema::no_privileges;
 use crate::{Bind, Column};
+
+mod merge;
 
 /// Snowflake's error for a single-row subquery that returns several rows.
 fn single_row_error() -> SfError {
@@ -71,25 +77,80 @@ fn spec(t: &Table) -> Vec<ColumnSpec> {
             name: c.name.clone(),
             ty: c.ty,
             nullable: c.nullable,
-            fill: c.default.clone(),
+            // A sequence has no value for rows from before the column. There are
+            // such rows only when a statement that ran at the same time as the
+            // ALTER TABLE added them: they have NULL.
+            fill: c
+                .default
+                .clone()
+                .filter(|d| snowmock_catalog::sequence::default_sequence(d).is_none()),
         })
         .collect()
+}
+
+/// `002003` as `INSERT` and `TRUNCATE` have it: other statements say `Object`.
+fn no_such_table(name: &ObjName) -> SfError {
+    SfError::new(
+        "002003",
+        "42S02",
+        format!("SQL compilation error:\nTable '{name}' does not exist or not authorized."),
+    )
+}
+
+/// Whether a value didn't convert to the type of the column it was written to.
+fn is_conversion(error: &SfError) -> bool {
+    matches!(
+        error.code.as_str(),
+        "100035" | "100037" | "100038" | "100039" | "100040" | "100046" | "100108"
+    ) && error.message.starts_with("DML operation to table ")
+}
+
+/// `table` as [`snowmock_sql::TARGET`]: its last column is the number of the row.
+fn numbered(table: &TableInput) -> TableInput {
+    let mut table = table.clone();
+    table.name[2] = snowmock_sql::TARGET.to_string();
+    table.columns.push(ColumnSpec {
+        id: u32::MAX,
+        name: snowmock_sql::ROW_NUMBER.to_string(),
+        ty: SfType::INTEGER,
+        nullable: false,
+        fill: None,
+    });
+    table
 }
 
 impl CatalogExec<'_> {
     /// Loads a table and its current partitions for the engine.
     fn table_input(&self, name: &ObjName, action: &str) -> SfResult<(Table, TableInput)> {
         let (d, s, t) = self.resolve_table(name, action)?;
-        let table = self.store.table(&d, &s, &t)?.ok_or_else(|| {
-            SfError::new(
-                "002003",
-                "42S02",
-                format!(
-                    "SQL compilation error:\nObject '{name}' does not exist or not authorized."
-                ),
-            )
-        })?;
-        let partitions = self.store.partitions((&d, &s, &t))?;
+        // A statement that writes: `prepare` finds the views that a query reads.
+        if self.is_information_schema(&d, &s)?
+            && snowmock_catalog::information_schema::view(&t).is_some()
+        {
+            return Err(no_privileges("view", &t));
+        }
+        let read = || {
+            self.store.table(&d, &s, &t)?.ok_or_else(|| {
+                SfError::new(
+                    "002003",
+                    "42S02",
+                    format!(
+                        "SQL compilation error:\nObject '{name}' does not exist or not authorized."
+                    ),
+                )
+            })
+        };
+        // The columns and the partitions are two reads, and another statement
+        // can change or replace the table in between: they have to belong together.
+        let mut table = read()?;
+        let partitions = loop {
+            let partitions = self.store.partitions((&d, &s, &t))?;
+            let now = read()?;
+            if now == table {
+                break partitions;
+            }
+            table = now;
+        };
         let input = TableInput {
             name: [d, s, t],
             columns: spec(&table),
@@ -98,26 +159,97 @@ impl CatalogExec<'_> {
         Ok((table, input))
     }
 
-    /// Resolves every table a query reads; returns them and the engine SQL.
-    fn prepare(&self, query: &SqlQuery, action: &str) -> SfResult<(String, Vec<TableInput>)> {
-        let mut inputs: Vec<(ObjName, TableInput)> = Vec::new();
-        for name in query.tables() {
-            let (_, input) = self.table_input(&name, action)?;
-            inputs.push((name, input));
+    /// Whether `name` is a view.
+    fn is_view(&self, name: &ObjName, statement: &str) -> SfResult<bool> {
+        let (database, schema, name) = self.resolve_table(name, statement)?;
+        let key = ObjectKey {
+            kind: "VIEW".to_string(),
+            database: Some(database),
+            schema: Some(schema),
+            name,
+            signature: String::new(),
+        };
+        Ok(self.store.object(&key)?.is_some())
+    }
+
+    /// Fails when `name`, the table that `statement` writes to, is a view.
+    fn check_is_table(&self, name: &ObjName, statement: &str) -> SfResult<()> {
+        if self.is_view(name, statement)? {
+            return Err(SfError::new(
+                "001759",
+                "42601",
+                format!("SQL compilation error:\n{statement} statement's target must be a table"),
+            ));
         }
+        Ok(())
+    }
+
+    /// Resolves every table a query reads; returns them and the engine SQL.
+    /// A table is loaded once, however often and under whatever names the
+    /// query reads it. `target` is the table that the statement changes, if it
+    /// is loaded already: the query reads that version of it, also as
+    /// [`snowmock_sql::TARGET`].
+    fn prepare(
+        &self,
+        query: &SqlQuery,
+        action: &str,
+        target: Option<&TableInput>,
+    ) -> SfResult<(String, Vec<TableInput>)> {
+        let sequenced = self.with_sequences(query, target);
+        let query = sequenced.as_ref().unwrap_or(query);
+        let mut names: Vec<(ObjName, [String; 3])> = Vec::new();
+        let mut inputs: Vec<TableInput> = Vec::new();
+        for name in Self::catalog_tables(query) {
+            // The records of staged files, for the INSERT of a COPY.
+            let held = self
+                .held
+                .borrow()
+                .iter()
+                .find(|h| name.0 == h.input.name)
+                .map(|h| h.input.clone());
+            let is_target = |t: &TableInput| {
+                matches!(name.0.as_slice(), [one] if one == snowmock_sql::TARGET)
+                    .then(|| numbered(t))
+            };
+            let input = if let Some(numbered) = target.and_then(is_target) {
+                numbered
+            } else if let Some(held) = held {
+                held
+            } else {
+                let (d, s, t) = self.resolve_table(&name, action)?;
+                let full = [d, s, t];
+                if inputs.iter().any(|t| t.name == full) {
+                    names.push((name, full));
+                    continue;
+                }
+                if let Some(view) = self.metadata_view(&name, action)? {
+                    view
+                } else if let Some(target) = target.filter(|t| t.name == full) {
+                    target.clone()
+                } else {
+                    self.table_input(&name, action)?.1
+                }
+            };
+            names.push((name, input.name.clone()));
+            if inputs.iter().all(|t| t.name != input.name) {
+                inputs.push(input);
+            }
+        }
+        let staged = self.with_staged(query, &mut names, &mut inputs)?;
+        let query = staged.as_ref().unwrap_or(query);
         let resolve = |name: &ObjName| {
-            inputs
+            names
                 .iter()
                 .find(|(n, _)| n == name)
-                .map_or_else(|| name.clone(), |(_, t)| ObjName(t.name.to_vec()))
+                .map_or_else(|| name.clone(), |(_, full)| ObjName(full.to_vec()))
         };
         let columns = |full: &[String]| {
             inputs
                 .iter()
-                .find(|(_, t)| t.name.as_slice() == full)
-                .map(|(_, t)| t.columns.iter().map(|c| c.name.clone()).collect())
+                .find(|t| t.name.as_slice() == full)
+                .map(|t| t.columns.iter().map(|c| c.name.clone()).collect())
         };
-        let widest = inputs.iter().map(|(_, t)| t.columns.len()).max();
+        let widest = inputs.iter().map(|t| t.columns.len()).max();
         let sql = if let Some(sql) = query.render_short(&resolve, &columns, widest.unwrap_or(0))? {
             sql
         } else {
@@ -128,7 +260,7 @@ impl CatalogExec<'_> {
                 query.render_checked(&resolve, &columns)
             })??
         };
-        Ok((sql, inputs.into_iter().map(|(_, t)| t).collect()))
+        Ok((sql, inputs))
     }
 
     /// The query with `$name` and `GETVARIABLE('name')` replaced by the
@@ -238,7 +370,7 @@ impl CatalogExec<'_> {
 
     /// Waits for a turn if the statement has none. For one whose text didn't tell that it is
     /// large, for example because it reads a long DEFAULT.
-    fn take_turn(&self) {
+    pub(crate) fn take_turn(&self) {
         let turn = self.turn.take().unwrap_or_else(|| self.large.enter());
         self.turn.set(Some(turn));
     }
@@ -262,7 +394,7 @@ impl CatalogExec<'_> {
 
     /// The engine's SQL of a query and its tables.
     fn prepared(&self, query: &SqlQuery) -> SfResult<(String, Vec<TableInput>)> {
-        self.prepare(&self.bound(query)?, "SELECT")
+        self.prepare(&self.bound(query)?, "SELECT", None)
     }
 
     pub(crate) fn run_query(&self, query: SqlQuery) -> SfResult<Output> {
@@ -305,17 +437,7 @@ impl CatalogExec<'_> {
         let planning = self.planning(stack_for(&sql, &tables));
         let result = self
             .engine
-            .query_as(&sql, tables, self.statement_time(), planning)
-            .map_err(|e| {
-                // The engine's scalar subquery check is Snowflake's `090150`.
-                if e.message
-                    .contains("Scalar subquery returned more than one row")
-                {
-                    single_row_error()
-                } else {
-                    e
-                }
-            })?;
+            .query_as(&sql, tables, self.statement_time(), planning)?;
         if result.columns.len() != count {
             return Err(snowmock_sql::variable_count_mismatch(
                 count,
@@ -343,18 +465,30 @@ impl CatalogExec<'_> {
     /// The columns `query` would return, planned but not run.
     pub(crate) fn describe_query(&self, query: &SqlQuery) -> SfResult<Output> {
         let query = self.described(query)?;
-        let (sql, tables) = self.prepare(&query, "SELECT")?;
+        let (sql, tables) = self.prepare(&query, "SELECT", None)?;
         let planning = self.planning(stack_for(&sql, &tables));
         let time = self.statement_time();
         let columns = self.engine.describe_as(&sql, tables, time, planning)?;
         Ok(select_output(columns, Vec::new(), None))
     }
 
+    /// The table an INSERT writes to.
+    fn insert_target(&self, name: &ObjName) -> SfResult<(Table, TableInput)> {
+        self.check_is_table(name, "INSERT")?;
+        self.table_input(name, "INSERT").map_err(|e| {
+            if e.code == "002003" {
+                no_such_table(name)
+            } else {
+                e
+            }
+        })
+    }
+
     /// An INSERT's result shape, after the checks compiling it does (the
     /// table and the named columns exist). Nothing is written.
     pub(crate) fn describe_insert(&self, table: &ObjName, columns: &[String]) -> SfResult<Output> {
-        let (target, _) = self.table_input(table, "INSERT")?;
-        insert_positions(&target, columns)?;
+        let (target, _) = self.insert_target(table)?;
+        column_positions(&target, columns)?;
         Ok(Output {
             columns: vec![rows_inserted_column()],
             rows: Vec::new(),
@@ -368,14 +502,81 @@ impl CatalogExec<'_> {
         columns: &[String],
         source: SqlQuery,
     ) -> SfResult<Output> {
-        let (target, input) = self.table_input(table, "INSERT")?;
-        let mut positions = insert_positions(&target, columns)?;
+        self.insert(table, columns, source, false)
+    }
+
+    /// `INSERT`: the engine writes the source's rows into new partitions,
+    /// which the catalog appends to the table. With `overwrite` they become
+    /// the table's only ones instead, and its load history is emptied as by a
+    /// `TRUNCATE`: the next version has the new rows alone. The source reads
+    /// the version before it, and nothing changes when the engine can't write
+    /// the new rows.
+    ///
+    /// An overwrite whose source reads the table itself starts again when
+    /// another statement changed the table meanwhile, as an `UPDATE` does:
+    /// its rows would else replace a change that they don't have.
+    pub(crate) fn insert(
+        &self,
+        table: &ObjName,
+        columns: &[String],
+        source: SqlQuery,
+        overwrite: bool,
+    ) -> SfResult<Output> {
+        self.insert_target(table)
+            .and_then(|(target, _)| column_positions(&target, columns))?;
         let bound = self.bound_rows(&source)?;
         drop(source);
-        let (mut sql, tables) = self.prepare(&bound, "INSERT")?;
-        if let Some(text_rows) = bound.values_as_text() {
-            sql = text_rows;
+        // Here, and not only in `prepare`: a VALUES list is written out again below.
+        let bound = self.with_sequences(&bound, None).unwrap_or(bound);
+        // Only a source that reads a table can have to be read again.
+        let again = (overwrite && !bound.tables().is_empty()).then(|| bound.clone());
+        let mut next = Some(bound);
+        for _ in 0..CHANGE_ATTEMPTS {
+            let Some(bound) = next.take() else { break };
+            if let Some(done) = self.write_rows(table, columns, bound, overwrite)? {
+                return Ok(done);
+            }
+            next.clone_from(&again);
         }
+        Err(SfError::internal(format!(
+            "INSERT OVERWRITE: table '{table}' kept changing while the statement ran"
+        )))
+    }
+
+    /// One attempt of [`Self::insert`]; `None` when the table changed under an
+    /// overwrite that reads it. Then nothing was written.
+    fn write_rows(
+        &self,
+        table: &ObjName,
+        columns: &[String],
+        bound: SqlQuery,
+        overwrite: bool,
+    ) -> SfResult<Option<Output>> {
+        let (target, input) = self.insert_target(table)?;
+        let mut positions = column_positions(&target, columns)?;
+        let bound = self
+            .with_defaults(&bound, &target, &positions)?
+            .unwrap_or(bound);
+        let (mut sql, tables) = self.prepare(&bound, "INSERT", Some(&input))?;
+        // The version that the source reads, if it reads the table.
+        let read = (overwrite && tables.iter().any(|t| t.name == input.name))
+            .then(|| partition_paths(&input));
+        let semi_structured: Vec<Option<(String, SfType)>> = positions
+            .iter()
+            .map(|&p| {
+                let column = &target.columns[p];
+                matches!(column.ty, SfType::Variant | SfType::Object | SfType::Array)
+                    .then(|| (column.name.clone(), column.ty))
+            })
+            .collect();
+        // Snowflake converts each value of a VALUES list on its own.
+        let name = written_table(&input).table;
+        let rows = |as_text| bound.values_for_columns(&semi_structured, &name, as_text);
+        let mut typed = rows(true).map(|text_rows| {
+            let own = std::mem::replace(&mut sql, text_rows);
+            let semi = semi_structured.iter().any(Option::is_some);
+            rows(false).filter(|_| semi).unwrap_or(own)
+        });
         drop(bound);
         // Omitted columns with a DEFAULT get it, evaluated by the engine next to
         // the source rows.
@@ -384,14 +585,8 @@ impl CatalogExec<'_> {
             .iter()
             .enumerate()
             .filter(|(i, _)| !positions.contains(i))
-            .filter_map(|(i, c)| c.default.as_deref().map(|d| (i, d)))
-            .map(|(i, d)| {
-                if is_large(d) {
-                    self.take_turn();
-                }
-                // Its own stack: the statement can be shorter than the DEFAULT.
-                on_stack(stack_size(d), || engine_expr(d))?.map(|e| (i, e))
-            })
+            .filter(|(_, c)| c.default.is_some() || c.identity.is_some())
+            .map(|(i, c)| Ok((i, self.value_without_one(&target, c)?)))
             .collect::<SfResult<_>>()?;
         if !defaults.is_empty() {
             let extra: Vec<String> = defaults
@@ -399,24 +594,112 @@ impl CatalogExec<'_> {
                 .enumerate()
                 .map(|(n, (_, e))| format!("{e} AS \"__DEFAULT_{n}\""))
                 .collect();
-            sql = format!(
-                "SELECT *, {} FROM ({sql}) AS \"__SOURCE\"",
-                extra.join(", ")
-            );
+            let extra = extra.join(", ");
+            for sql in std::iter::once(&mut sql).chain(&mut typed) {
+                *sql = format!("SELECT *, {extra} FROM ({sql}) AS \"__SOURCE\"");
+            }
             positions.extend(defaults.iter().map(|(i, _)| *i));
         }
-        let planning = self.planning(stack_for(&sql, &tables));
-        let inserted = self.engine.insert_as(
-            input.columns,
-            positions,
-            &sql,
-            tables,
-            self.statement_time(),
-            planning,
-        )?;
+        let inserted = self.engine_insert(&input, positions, (&sql, typed.as_deref()), tables)?;
         let [d, s, t] = &input.name;
-        let parts = inserted
-            .partitions
+        let parts = self.catalog_partitions(inserted.partitions);
+        let written = if overwrite {
+            self.store
+                .replace_partitions((d, s, t), read.as_deref(), parts)
+                .and_then(|replaced| {
+                    if replaced {
+                        self.store.clear_loads((d, s, t))?;
+                    }
+                    Ok(replaced)
+                })
+        } else {
+            self.store.add_partitions((d, s, t), parts).map(|()| true)
+        };
+        let written = written.map_err(|e| {
+            if e.code == "002003" {
+                does_not_exist("Table", t)
+            } else {
+                e
+            }
+        })?;
+        if !written {
+            return Ok(None);
+        }
+        self.store.touch_table((d, s, t), self.now)?;
+        Ok(Some(Output {
+            columns: vec![rows_inserted_column()],
+            rows: vec![vec![Value::Number {
+                unscaled: i128::from(inserted.rows),
+                scale: 0,
+            }]],
+            // INSERT ... VALUES reads no table.
+            scan: (inserted.scan.partitions_total > 0).then_some(inserted.scan),
+        }))
+    }
+
+    /// The values of `source` that an INSERT of it into `columns` of `table`
+    /// fails on, with their places among the columns and the rows' numbers,
+    /// which are the last column of `source`. For a `COPY`.
+    pub(crate) fn refused_by(
+        &self,
+        table: &ObjName,
+        columns: &[String],
+        source: &SqlQuery,
+    ) -> SfResult<Vec<(usize, Refused)>> {
+        let (target, input) = self.insert_target(table)?;
+        let positions = column_positions(&target, columns)?;
+        let bound = self.bound(source)?;
+        let (sql, tables) = self.prepare(&bound, "INSERT", Some(&input))?;
+        let planning = self.planning(stack_for(&sql, &tables));
+        let time = self.statement_time();
+        let target = written_table(&input);
+        self.engine
+            .refused_values(target, positions, &sql, tables, time, planning)
+    }
+
+    /// Has the engine write the rows of `sql` for `input`. `typed` is a
+    /// `VALUES` list with its own types, where `sql` has it as text.
+    fn engine_insert(
+        &self,
+        input: &TableInput,
+        positions: Vec<usize>,
+        (sql, typed): (&str, Option<&str>),
+        tables: Vec<TableInput>,
+    ) -> SfResult<Inserted> {
+        let insert = |sql: &str, positions: Vec<usize>, tables: Vec<TableInput>| {
+            let planning = self.planning(stack_for(sql, &tables));
+            self.engine.insert_as(
+                written_table(input),
+                positions,
+                sql,
+                tables,
+                self.statement_time(),
+                planning,
+            )
+        };
+        match typed {
+            None => insert(sql, positions, tables),
+            Some(typed) => insert(sql, positions.clone(), tables.clone()).map_err(|error| {
+                // Snowflake's error depends on the type that the value has
+                // before it becomes the column's: whether the column takes
+                // that type, or why the value doesn't convert. Nothing else
+                // counts, as the engine also fails on lists of mixed types.
+                match insert(typed, positions, tables) {
+                    Err(own)
+                        if matches!(own.code.as_str(), "002023" | "001010")
+                            || (is_conversion(&error) && is_conversion(&own)) =>
+                    {
+                        own
+                    }
+                    _ => error,
+                }
+            }),
+        }
+    }
+
+    /// What the engine wrote, as the catalog records it.
+    fn catalog_partitions(&self, written: Vec<PartitionInfo>) -> Vec<PartitionMeta> {
+        written
             .into_iter()
             .map(|p| PartitionMeta {
                 path: p.path,
@@ -435,23 +718,66 @@ impl CatalogExec<'_> {
                     })
                     .collect(),
             })
-            .collect();
-        self.store.add_partitions((d, s, t), parts).map_err(|e| {
-            if e.code == "002003" {
-                does_not_exist("Table", t)
+            .collect()
+    }
+
+    /// `TRUNCATE [TABLE] [IF EXISTS]`: the table's next version has no
+    /// partitions. The files of the old one stay in the store. The table's
+    /// load history is emptied too, as on Snowflake, so that a `COPY` loads
+    /// the same staged files again.
+    pub(crate) fn run_truncate(&self, table: &ObjName, if_exists: bool) -> SfResult<Output> {
+        if self.is_view(table, "TRUNCATE TABLE")? {
+            return Err(SfError::new(
+                "002203",
+                "02000",
+                "SQL compilation error: Object found is of type 'VIEW', not specified type 'TABLE'.",
+            ));
+        }
+        let (d, s, t) = self.resolve_table(table, "TRUNCATE TABLE")?;
+        if self.store.table(&d, &s, &t)?.is_none() {
+            // IF EXISTS is about the table, not about its schema.
+            let exists = if s == "INFORMATION_SCHEMA" {
+                self.store.database(&d)?.is_some()
             } else {
-                e
+                self.store.schema(&d, &s)?.is_some()
+            };
+            if !exists {
+                return Err(does_not_exist("Schema", &format!("{d}.{s}")));
             }
-        })?;
-        Ok(Output {
-            columns: vec![rows_inserted_column()],
-            rows: vec![vec![Value::Number {
-                unscaled: i128::from(inserted.rows),
-                scale: 0,
-            }]],
-            // INSERT ... VALUES reads no table.
-            scan: (inserted.scan.partitions_total > 0).then_some(inserted.scan),
-        })
+            return if if_exists {
+                Ok(Output::status(crate::catalog_exec::SUCCESS))
+            } else {
+                Err(no_such_table(table))
+            };
+        }
+        self.store
+            .replace_partitions((&d, &s, &t), None, Vec::new())?;
+        self.store.clear_loads((&d, &s, &t))?;
+        self.store.touch_table((&d, &s, &t), self.now)?;
+        Ok(Output::status(crate::catalog_exec::SUCCESS))
+    }
+}
+
+/// The version of a table that was read: the paths of its partitions.
+fn partition_paths(input: &TableInput) -> Vec<String> {
+    input.partitions.iter().map(|p| p.path.clone()).collect()
+}
+
+/// How often a statement that rewrites the table it reads starts again because the table changed
+/// under it.
+const CHANGE_ATTEMPTS: usize = 16;
+
+/// The table of `input` for the engine to write to, with its name as
+/// Snowflake's errors show it.
+fn written_table(input: &TableInput) -> Target {
+    Target {
+        table: input
+            .name
+            .iter()
+            .map(|part| Ident::normalize(&format!("\"{}\"", part.replace('"', "\"\""))).to_string())
+            .collect::<Vec<_>>()
+            .join("."),
+        columns: input.columns.clone(),
     }
 }
 
@@ -475,31 +801,54 @@ fn select_output(
     }
 }
 
+/// The type of the counts that a statement returns.
+const COUNT: SfType = SfType::Number {
+    precision: 19,
+    scale: 0,
+};
+
 /// The one column an INSERT returns.
 fn rows_inserted_column() -> Column {
     Column {
         name: "number of rows inserted".to_string(),
-        ty: SfType::INTEGER,
+        ty: COUNT,
         nullable: false,
     }
 }
 
-/// For each INSERT column (all of the table's when none are named, in order),
-/// its index in `target`.
-fn insert_positions(target: &Table, columns: &[String]) -> SfResult<Vec<usize>> {
+/// The index in `target` of each column that a statement writes: those it
+/// names, or all when it names none.
+///
+/// # Errors
+/// `000904` for a column the table does not have, `002025` for one that is
+/// named twice.
+fn column_positions(target: &Table, columns: &[String]) -> SfResult<Vec<usize>> {
     if columns.is_empty() {
         return Ok((0..target.columns.len()).collect());
     }
-    columns
-        .iter()
-        .map(|c| {
-            target.columns.iter().position(|col| col.name == *c).ok_or_else(|| {
+    let mut positions = Vec::with_capacity(columns.len());
+    for name in columns {
+        let position = target
+            .columns
+            .iter()
+            .position(|c| c.name == *name)
+            .ok_or_else(|| {
                 SfError::new(
                     "000904",
                     "42000",
-                    format!("SQL compilation error: error line 0 at position 0\ninvalid identifier '{c}'"),
+                    format!(
+                        "SQL compilation error: error line 0 at position 0\ninvalid identifier '{name}'"
+                    ),
                 )
-            })
-        })
-        .collect()
+            })?;
+        if positions.contains(&position) {
+            return Err(SfError::new(
+                "002025",
+                "42S21",
+                format!("SQL compilation error:\nduplicate column name '{name}'"),
+            ));
+        }
+        positions.push(position);
+    }
+    Ok(positions)
 }

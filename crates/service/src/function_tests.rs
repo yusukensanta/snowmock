@@ -1795,32 +1795,92 @@ fn functions_over_a_table_do_what_is_recorded() {
     errors(&session, "", &cases);
 }
 
-/// The text of these isn't Snowflake's yet: a cast gives `1.0` for `1::float`.
+/// Recorded on 2026-12-26: they read the text of `::VARCHAR`.
 #[test]
-fn functions_refuse_types_with_another_text() {
+fn functions_read_floats_and_times_as_text() {
     let session = session();
-    let time = "'10:00:00'::time";
-    let timestamp = "'2026-01-01 10:00:00'::timestamp";
-    let mut calls = vec![];
-    for value in ["1::float", time, timestamp] {
-        calls.extend([
-            format!("position('1', {value})"),
-            format!("ascii({value})"),
-            format!("regexp_like({value}, '1.*')"),
-            format!("{value} rlike '1.*'"),
-        ]);
-    }
-    for value in [time, timestamp] {
-        calls.extend([
-            format!("regexp_replace({value}, '1')"),
-            format!("regexp_count({value}, '1')"),
-            format!("regexp_instr({value}, '1')"),
-        ]);
-    }
-    for call in calls {
-        let error = column(&session, &format!("select {call}")).unwrap_err();
-        assert_eq!(error.code.as_str(), "SNOWMOCK-0001", "{call}");
-    }
+    let cases = [
+        ("position('1', 1::float)", "1"),
+        ("position('5', 1.5::float)", "3"),
+        ("position(1.5::float, 'a1.5')", "2"),
+        ("position('10', '2026-01-01 10:00:00'::timestamp_ntz)", "12"),
+        ("ascii('10:00:00'::time)", "49"),
+        ("ascii(1.5::float)", "49"),
+        ("regexp_like(1::float, '1')", "true"),
+        ("regexp_like('10:11:12.5'::time, '10:11:12')", "true"),
+        (
+            "'2026-01-01 10:00:00'::timestamp_ntz rlike '.* 10:00:00.000'",
+            "true",
+        ),
+        ("regexp_replace(1.5::float, '1', '2')", "'2.5'"),
+        (
+            "regexp_replace('2026-01-01 10:00:00'::timestamp_ntz, '1', 'x')",
+            "'2026-0x-0x x0:00:00.000'",
+        ),
+        (
+            "regexp_count('2026-01-01 10:00:00.123456'::timestamp_ntz, '[0-9]')",
+            "17",
+        ),
+        ("regexp_instr('10:00:01'::time, '1', 2)", "8"),
+    ];
+    values(&session, "", &cases);
+    // Its text would be the engine's.
+    let zoned = "select position('1', '2026-01-01 10:00:00'::timestamp_ltz)";
+    let error = column(&session, zoned).unwrap_err();
+    assert_eq!(error.code.as_str(), "SNOWMOCK-0001");
+}
+
+/// Recorded on 2026-12-26.
+#[test]
+fn functions_read_a_variant() {
+    let session = session();
+    let from = r#" from (select parse_json('{"s":"abc","one":1,"zero":0,"h":100,"neg":-1}') v)"#;
+    let cases = [
+        ("position('b', v:s)", "2"),
+        ("position('b' in v:s)", "2"),
+        ("position(v:s, 'xabc')", "2"),
+        ("position('b', v:s, v:one)", "2"),
+        ("charindex('b', v:s)", "2"),
+        ("position(1, v:h)", "1"),
+        ("ascii(v:s)", "97"),
+        ("ascii(v:h)", "49"),
+        ("regexp_like(v:s, 'abc')", "true"),
+        ("regexp_like(v:h, '1.*')", "true"),
+        ("v:s rlike 'abc'", "true"),
+        ("regexp_replace(v:s, 'b', 'x', v:one, v:one)", "'axc'"),
+        ("regexp_replace(v:s, 'b', v:s)", "'aabcc'"),
+        ("regexp_instr(v:s, 'b', 1, v:one)", "2"),
+        ("regexp_instr(v:s, '(b)', 1, 1, v:zero, 'e', v:one)", "2"),
+        ("regexp_count(v:s, 'b')", "1"),
+        ("ln(v:one)", "0.0"),
+        ("log(10, v:h)", "2.0"),
+        ("log(v:h, 10)", "0.5"),
+        ("sqrt(v:h)", "10.0"),
+        ("acos(v:one)", "0.0"),
+        ("acosh(v:one)", "0.0"),
+        ("asinh(v:zero)", "0.0"),
+        ("atanh(v:zero)", "0.0"),
+        ("sinh(v:zero)", "0.0"),
+        ("cosh(v:zero)", "1.0"),
+        ("tanh(v:zero)", "0.0"),
+        ("power(v:h, 2)", "10000.0"),
+        ("factorial(v:one)", "1"),
+        ("iff(v:zero > 0 and ln(v:zero) > 0, 1, 0)", "0"),
+    ];
+    values(&session, from, &cases);
+    let cases = [
+        ("ln(v:zero)", "100043", "2201E", "log(e,0)"),
+        ("sqrt(v:neg)", "100044", "22P01", "sqrt(-1)"),
+        ("asin(v:h)", "100044", "22P01", "asin(100)"),
+        ("atanh(v:h)", "100044", "22P01", "atanh(100)"),
+        (
+            "ln(v:s)",
+            "100071",
+            "22000",
+            "Failed to cast variant value \"abc\" to REAL",
+        ),
+    ];
+    errors(&session, from, &cases);
 }
 
 #[test]
@@ -1832,6 +1892,12 @@ fn a_default_can_not_call_an_unknown_function() {
         assert_eq!(error.code.as_str(), "002139", "{default}");
         assert_eq!(error.sqlstate.as_str(), "02000", "{default}");
     }
+    column(&session, "create table t8 (a int)").unwrap();
+    let error = column(
+        &session,
+        "alter table t8 add column b timestamp default now()",
+    );
+    assert_eq!(error.unwrap_err().code.as_str(), "002139");
     for default in [
         "current_timestamp()",
         "\"CURRENT_TIMESTAMP\"()",
@@ -1840,4 +1906,241 @@ fn a_default_can_not_call_an_unknown_function() {
         let sql = format!("create or replace table t9 (a varchar default {default})");
         column(&session, &sql).unwrap();
     }
+}
+
+/// `t` with rows of which the later ones are bad input for most functions.
+fn with_bad_rows() -> (Service, String) {
+    let session = session();
+    for sql in [
+        "create table t (id int, n int, s varchar, v variant)",
+        r#"insert into t select column1, column2, column3, parse_json(column4) from values
+           (1, 1, '{"a":1}', '{"n":5,"z":1,"l":[1,2]}'),
+           (2, 0, '2024-05-01', '{"n":"abc","z":0,"l":[0,3]}'),
+           (3, 0, 'zzz', '{"n":"q","z":-1}')"#,
+    ] {
+        column(&session, sql).unwrap();
+    }
+    session
+}
+
+/// Recorded on 2026-12-26.
+#[test]
+fn conditions_guard_formats_variants_and_flatten() {
+    let session = with_bad_rows();
+    let cases = [
+        ("sum(iff(id = 1 and parse_json(s):a = 1, 1, 0)) from t", "1"),
+        ("count(*) from t where id = 1 and parse_json(s):a = 1", "1"),
+        (
+            "sum(iff(id = 2 and to_date(s, 'YYYY-MM-DD') > '2020-01-01', 1, 0)) from t",
+            "1",
+        ),
+        (
+            "count(*) from t where id = 2 and to_date(s, 'YYYY-MM-DD') > '2020-01-01'",
+            "1",
+        ),
+        ("count(*) from t where id = 1 and v:n::int = 5", "1"),
+        ("count(*) from t where n > 0 and ln(v:z) > 0", "0"),
+        ("sum(iff(n > 0 and ln(v:z) > 0, 1, 0)) from t", "0"),
+        ("sum(iff(v:z > 0 and ln(v:z) > 0, 1, 0)) from t", "0"),
+        ("sum(iff(v:z > 0 and ln(n) >= 0, 1, 0)) from t", "1"),
+        (
+            "count(*) from t where is_integer(v:n) and v:n::int = 5",
+            "1",
+        ),
+        (
+            "count(*) from t, lateral flatten(v:l) f where f.value > 0 and ln(f.value) > 0",
+            "2",
+        ),
+        (
+            "sum(iff(f.value > 0 and ln(f.value) > 0, 1, 0)) from t, lateral flatten(v:l) f",
+            "2",
+        ),
+        (
+            "iff(n > 0 and ln(n) >= (select min(id) - 1 from t b where b.id = t.id), 1, 0) \
+             from t order by id",
+            "1, 0, 0",
+        ),
+        (
+            "count(*) from t where n > 0 \
+             and ln(n) >= (select min(id) - 1 from t b where b.id = t.id)",
+            "1",
+        ),
+        (
+            "sum(iff(n > 0 and array_size(v:l) > 0 and ln(n) >= 0, 1, 0)) from t",
+            "1",
+        ),
+        (
+            "id from t group by id having sum(n) > 0 and ln(sum(n)) >= 0",
+            "1",
+        ),
+        (
+            "sum(x) from (select case when n > 0 and ln(n) >= 0 then 1 else 0 end x from t \
+             qualify row_number() over (order by id) < 3)",
+            "1",
+        ),
+        (
+            "sum(iff(n > 0 and v:x:y is null and ln(n) >= 0, 1, 0)) from t",
+            "1",
+        ),
+    ];
+    values(&session, "", &cases);
+    let cases = [
+        (
+            "sum(iff(parse_json(s):a = 1 and id = 1, 1, 0)) from t",
+            "100069",
+            "22P02",
+            "",
+        ),
+        (
+            "sum(iff(to_date(s, 'YYYY-MM-DD') > '2020-01-01' and id = 2, 1, 0)) from t",
+            "100097",
+            "22007",
+            "",
+        ),
+        (
+            "sum(iff(v:n::int = 5 and id = 1, 1, 0)) from t",
+            "100071",
+            "22000",
+            "",
+        ),
+    ];
+    errors(&session, "", &cases);
+}
+
+/// A comparison of a path can't fail, so it goes before what can. The checks of a type
+/// keep their place. Recorded on 2026-12-26.
+#[test]
+fn a_path_guards_a_condition_written_before_it() {
+    let session = with_bad_rows();
+    let count = "count(*) from t where ";
+    let runs = [
+        ("1/n > 0 and v:z = 1", "1"),
+        ("1/n > 0 and v:z::varchar = '1'", "1"),
+        ("1/n > 0 and v:z in (1, 7)", "1"),
+        ("1/n > 0 and v:l[0] = 1", "1"),
+        ("1/n > 0 and get_path(v, 'l[1]') = 2", "1"),
+        ("1/n > 0 and v:x is null and id = 1", "1"),
+        ("1/n > 0 and array_size(v:l) = 2 and id = 1", "1"),
+        ("ln(n) >= 0 and v:z = 1", "1"),
+        ("s::int > 0 and v:z = 7", "0"),
+        ("v:n::int = 5 and v:z = 1", "1"),
+        ("v:n::int = 5 and id = 1", "1"),
+        ("parse_json(s):a = 1 and v:z = 1", "1"),
+    ];
+    let runs = runs.map(|(condition, rows)| (format!("{count}{condition}"), rows));
+    let runs: Vec<_> = runs
+        .iter()
+        .map(|(sql, rows)| (sql.as_str(), *rows))
+        .collect();
+    values(&session, "", &runs);
+    for condition in [
+        "is_integer(v:n)",
+        "typeof(v:n) = 'INTEGER'",
+        "as_integer(v:n) = 5",
+        "try_parse_json(s) is not null",
+        "to_json(v:z) = '1'",
+        "array_contains(1::variant, v:l)",
+    ] {
+        let sql = format!("{count}1/n > 0 and {condition}");
+        errors(
+            &session,
+            "",
+            &[(&sql, "100051", "22012", "Division by zero")],
+        );
+    }
+}
+
+/// Recorded on 2026-12-26.
+#[test]
+fn conditions_guard_in_changes_and_names_are_checked() {
+    let session = with_bad_rows();
+    let ok = |rows: &str| Ok::<_, &str>(rows.to_string());
+    for (sql, want) in [
+        ("update t2 set n = 9 where n > 0 and ln(n) >= 0", ok("1")),
+        ("update t2 set n = 9 where ln(n) >= 0 and n > 0", ok("1")),
+        ("update t2 set n = iff(n > 0 and ln(n) >= 0, 5, n)", ok("3")),
+        ("delete from t2 where n > 0 and ln(n) > 100", ok("0")),
+        (
+            "merge into t2 using t on t2.id = t.id \
+             when matched and t.n > 0 and ln(t.n) >= 0 then update set n = 3",
+            ok("1"),
+        ),
+        (
+            "merge into t2 using t on t2.id = t.id and t.n > 0 and ln(t.n) >= 0 \
+             when matched then update set n = 4",
+            ok("1"),
+        ),
+        (
+            "insert into t2 select id, iff(n > 0 and ln(n) >= 0, 1, 0) from t",
+            ok("3"),
+        ),
+        (
+            "merge into t2 using t on t2.id = t.id \
+             when matched then update set n = strpos(t.s, 'a')",
+            Err("002139"),
+        ),
+        ("insert into t2 values (1, now())", Err("002139")),
+        (
+            "insert into t2 (id) select instr(s, 'a') from t",
+            Err("002139"),
+        ),
+        ("update t2 set n = log10(n)", Err("002139")),
+        ("delete from t2 where bool_and(true)", Err("002139")),
+        ("select unnest(array_construct(1))", Err("002139")),
+        (
+            "alter table t2 add column z timestamp default now()",
+            Err("002139"),
+        ),
+        (
+            "alter table t2 add column z binary default foo(1)",
+            Err("002139"),
+        ),
+        (
+            "alter table t2 add column z int default abs(1)",
+            Err("002263"),
+        ),
+        ("create table t3 (z binary default foo(1))", Err("002139")),
+    ] {
+        column(&session, "create or replace table t2 (id int, n int)").unwrap();
+        column(&session, "insert into t2 select id, n from t").unwrap();
+        let first = service_first(&session, sql);
+        assert_eq!(
+            first.as_ref().map_err(|e| e.code.as_str()),
+            want.as_ref().map_err(|e| *e),
+            "{sql}"
+        );
+    }
+}
+
+/// The pattern of a `LIKE` keeps its type, though its backslashes are doubled.
+#[test]
+fn a_pattern_of_another_type_is_refused_as_itself() {
+    let session = session();
+    column(&session, "create table p (b binary, s varchar, t varchar)").unwrap();
+    column(&session, r"insert into p (s, t) values ('a\\b', 'a\\%')").unwrap();
+    values(
+        &session,
+        " from p",
+        &[("s like t", "true"), ("b is null", "true")],
+    );
+    // One from a `VARIANT` is read as text (recorded 2026-12-26).
+    let from = r#" from (select s, parse_json('{"p":"a\\\\%"}') v from p)"#;
+    values(
+        &session,
+        from,
+        &[("s like v:p", "true"), ("v:p like s", "false")],
+    );
+    for (like, types) in [
+        ("s like b", "(VARCHAR(16777216), BINARY(8388608))"),
+        ("b like s", "(BINARY(8388608), VARCHAR(16777216))"),
+    ] {
+        let message = format!("Invalid argument types for function 'LIKE': {types}");
+        errors(&session, " from p", &[(like, "001044", "42P13", &message)]);
+    }
+}
+
+/// The first value of the result of `sql`, such as the number of changed rows.
+fn service_first((service, token): &(Service, String), sql: &str) -> Result<String, SfError> {
+    let result = service.execute(token, sql).map_err(|e| e.error)?;
+    Ok(shown(&result.rows[0][0]))
 }

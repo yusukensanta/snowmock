@@ -1,0 +1,287 @@
+> CREATE OR REPLACE TABLE ~m (x BINARY, v VARCHAR, n INT)
+ok
+
+> INSERT INTO ~m VALUES (x'50', '50', 1)
+[{"#rows inserted":1}]
+
+> INSERT INTO ~m VALUES (NULL, NULL, 2)
+[{"#rows inserted":1}]
+
+> SELECT COUNT(*) c FROM ~m WHERE x = '50'
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter ''50'' of type [VARCHAR(2)] into expected type [BINARY(8388608)]
+
+> SELECT COUNT(*) c FROM ~m WHERE '50' = x
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'M.X' of type [BINARY(8388608)] into expected type [VARCHAR(2)]
+
+> SELECT COUNT(*) c FROM ~m WHERE x = v
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'M.V' of type [VARCHAR(16777216)] into expected type [BINARY(8388608)]
+
+> SELECT COUNT(*) c FROM ~m WHERE v = x
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'M.X' of type [BINARY(8388608)] into expected type [VARCHAR(16777216)]
+
+> SELECT COUNT(*) c FROM ~m m WHERE m.x <> m.v
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'M.V' of type [VARCHAR(16777216)] into expected type [BINARY(8388608)]
+
+> SELECT COUNT(*) c FROM ~m WHERE x < '50'
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter ''50'' of type [VARCHAR(2)] into expected type [BINARY(8388608)]
+
+> SELECT COUNT(*) c FROM ~m WHERE x = UPPER(v)
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'UPPER(M.V)' of type [VARCHAR(50331648)] into expected type [BINARY(8388608)]
+snowmock: ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'upper(~M.V)' of type [VARCHAR(16777216)] into expected type [BINARY(8388608)]
+
+> SELECT COUNT(*) c FROM ~m WHERE x IS DISTINCT FROM '50'
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter ''50'' of type [VARCHAR(2)] into expected type [BINARY(8388608)]
+
+> SELECT COUNT(*) c FROM ~m WHERE x IN ('50')
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter ''50'' of type [VARCHAR(2)] into expected type [BINARY(8388608)]
+
+> SELECT COUNT(*) c FROM ~m WHERE x IN (x'50', '51')
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter ''51'' of type [VARCHAR(2)] into expected type [BINARY(8388608)]
+
+> SELECT COUNT(*) c FROM ~m WHERE x NOT IN ('50', '51')
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter ''50'' of type [VARCHAR(2)] into expected type [BINARY(8388608)]
+
+> SELECT COUNT(*) c FROM ~m WHERE v IN (x'50')
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'X'50'' of type [BINARY(1)] into expected type [VARCHAR(16777216)]
+
+> SELECT COUNT(*) c FROM ~m WHERE x BETWEEN '40' AND '60'
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter ''40'' of type [VARCHAR(2)] into expected type [BINARY(8388608)]
+
+> SELECT COUNT(*) c FROM ~m WHERE x IN (SELECT v FROM ~m)
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'ANY(SELECT M.V AS "V" FROM ~M AS M)' of type [VARCHAR(16777216)] into expected type [BINARY(8388608)]
+snowmock: ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'ANY(SELECT ...)' of type [VARCHAR(16777216)] into expected type [BINARY(8388608)]
+
+> SELECT COUNT(*) c FROM ~m a JOIN ~m b ON a.x = b.v
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'B.V' of type [VARCHAR(16777216)] into expected type [BINARY(8388608)]
+
+> SELECT COUNT(*) c FROM ~m WHERE x LIKE '5%'
+ERR 1044 42P13 SQL compilation error: error line 1 at position 66
+Invalid argument types for function 'LIKE': (BINARY(8388608), VARCHAR(2))
+snowmock: ERR 1044 42P13 SQL compilation error: error line 0 at position 0
+Invalid argument types for function 'LIKE': (BINARY(8388608), VARCHAR(2))
+
+> SELECT COALESCE(x, '41') r FROM ~m
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter ''41'' of type [VARCHAR(2)] into expected type [BINARY(8388608)]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT COALESCE('41', x) r FROM ~m
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'M.X' of type [BINARY(8388608)] into expected type [VARCHAR(2)]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT NVL(x, v) r FROM ~m
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'M.V' of type [VARCHAR(16777216)] into expected type [BINARY(8388608)]
+
+> SELECT IFF(n = 2, '41', x) r FROM ~m
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'M.X' of type [BINARY(8388608)] into expected type [VARCHAR(2)]
+
+> SELECT IFF(n = 2, x, '41') r FROM ~m
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter ''41'' of type [VARCHAR(2)] into expected type [BINARY(8388608)]
+
+> SELECT CASE WHEN n = 2 THEN '41' ELSE x END r FROM ~m
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'M.X' of type [BINARY(8388608)] into expected type [VARCHAR(2)]
+
+> SELECT CASE WHEN n = 2 THEN x ELSE v END r FROM ~m
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'M.V' of type [VARCHAR(16777216)] into expected type [BINARY(8388608)]
+
+> SELECT CASE x WHEN '50' THEN 1 END r FROM ~m
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter ''50'' of type [VARCHAR(2)] into expected type [BINARY(8388608)]
+
+> SELECT NULLIF(x, '50') r FROM ~m
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter ''50'' of type [VARCHAR(2)] into expected type [BINARY(8388608)]
+
+> SELECT GREATEST(x, '41') r FROM ~m
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter ''41'' of type [VARCHAR(2)] into expected type [BINARY(8388608)]
+
+> SELECT LEAST(v, x) r FROM ~m
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'M.X' of type [BINARY(8388608)] into expected type [VARCHAR(16777216)]
+
+> SELECT NVL2(n, x, '41') r FROM ~m
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter ''41'' of type [VARCHAR(2)] into expected type [BINARY(8388608)]
+
+> SELECT x || '41' r FROM ~m
+ERR 1044 42P13 SQL compilation error: error line 1 at position 9
+Invalid argument types for function '||': (BINARY(8388608), VARCHAR(2))
+snowmock: ERR 1044 42P13 SQL compilation error: error line 0 at position 0
+Invalid argument types for function '||': (BINARY(8388608), VARCHAR(2))
+
+> SELECT v || x r FROM ~m
+ERR 1044 42P13 SQL compilation error: error line 1 at position 9
+Invalid argument types for function '||': (VARCHAR(16777216), BINARY(8388608))
+snowmock: ERR 1044 42P13 SQL compilation error: error line 0 at position 0
+Invalid argument types for function '||': (VARCHAR(16777216), BINARY(8388608))
+
+> SELECT CONCAT(x, v) r FROM ~m
+ERR 1044 42P13 SQL compilation error: error line 1 at position 7
+Invalid argument types for function 'CONCAT': (BINARY(8388608), VARCHAR(16777216))
+snowmock: ERR 1044 42P13 SQL compilation error: error line 0 at position 0
+Invalid argument types for function 'CONCAT': (BINARY(8388608), VARCHAR(16777216))
+
+> SELECT CONCAT('a', 'b', x) r FROM ~m
+ERR 1044 42P13 SQL compilation error: error line 1 at position 7
+Invalid argument types for function 'CONCAT': (VARCHAR(1), VARCHAR(1), BINARY(8388608))
+snowmock: ERR 1044 42P13 SQL compilation error: error line 0 at position 0
+Invalid argument types for function 'CONCAT': (VARCHAR(1), VARCHAR(1), BINARY(8388608))
+
+> SELECT CONCAT_WS(',', v, x) r FROM ~m
+ERR 1044 42P13 SQL compilation error: error line 1 at position 7
+Invalid argument types for function 'CONCAT': (VARCHAR(16777216), VARCHAR(1), BINARY(8388608))
+snowmock: ERR 1044 42P13 SQL compilation error: error line 0 at position 0
+Invalid argument types for function 'CONCAT_WS': (VARCHAR(1), VARCHAR(16777216), BINARY(8388608))
+
+> SELECT x r FROM ~m UNION ALL SELECT v FROM ~m
+ERR 1790 42601 SQL compilation error:
+inconsistent data type for result columns for set operator input branches, expected VARCHAR(16777216), got BINARY(8388608)
+
+> SELECT v r FROM ~m UNION SELECT x FROM ~m
+ERR 1790 42601 SQL compilation error:
+inconsistent data type for result columns for set operator input branches, expected BINARY(8388608), got VARCHAR(16777216)
+
+> SELECT x = NULL r FROM ~m
+[{"R":null},{"R":null}]
+
+> SELECT COALESCE(x, NULL) IS NULL r FROM ~m ORDER BY 1
+[{"R":false},{"R":true}]
+
+> SELECT UPPER(x) r FROM ~m
+ERR 1044 42P13 SQL compilation error: error line 1 at position 7
+Invalid argument types for function 'UPPER': (BINARY(8388608))
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT REPLACE(x, '5', '6') r FROM ~m
+ERR 1044 42P13 SQL compilation error: error line 1 at position 7
+Invalid argument types for function 'REPLACE': (BINARY(8388608), VARCHAR(1), VARCHAR(1))
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT LEFT(x, 1)::VARCHAR r FROM ~m WHERE n = 1
+[{"R":"50"}]
+
+> SELECT LENGTH(x) r FROM ~m WHERE n = 1
+[{"R":1}]
+
+> SELECT DECODE(x, '50', 1) r FROM ~m
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter ''50'' of type [VARCHAR(2)] into expected type [BINARY(8388608)]
+
+> SELECT x = 1 r FROM ~m
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter '1' of type [NUMBER(1,0)] into expected type [BINARY(8388608)]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT EQUAL_NULL(x, '50') r FROM ~m
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter ''50'' of type [VARCHAR(2)] into expected type [BINARY(8388608)]
+snowmock: ERR 2139 02000 SQL compilation error:
+Unknown function EQUAL_NULL.
+
+> SELECT MIN(x) = '50' r FROM ~m
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter ''50'' of type [VARCHAR(2)] into expected type [BINARY(8388608)]
+
+> SELECT LAG(x, 1, '50') OVER (ORDER BY n) r FROM ~m
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter ''50'' of type [VARCHAR(2)] into expected type [BINARY(8388608)]
+
+> SELECT LAG(v, 1, x'50') OVER (ORDER BY n) r FROM ~m
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'X'50'' of type [BINARY(1)] into expected type [VARCHAR(16777216)]
+
+> SELECT LEAD(x, 1, v) OVER (ORDER BY n) r FROM ~m
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'M.V' of type [VARCHAR(16777216)] into expected type [BINARY(8388608)]
+
+> SELECT LAG(x, 1, x'51') OVER (ORDER BY n)::VARCHAR r FROM ~m ORDER BY n
+[{"R":"51"},{"R":"50"}]
+
+> SELECT COUNT(*) r FROM ~m WHERE (x, v) IN (('50', '50'))
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'ROW('50', '50')' of type [ROW(VARCHAR(2), VARCHAR(2))] into expected type [ROW(BINARY(8388608), VARCHAR(16777216))]
+
+> SELECT COUNT(*) r FROM ~m WHERE (x, v) = ('50', '50')
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'ROW('50', '50')' of type [ROW(VARCHAR(2), VARCHAR(2))] into expected type [ROW(BINARY(8388608), VARCHAR(16777216))]
+
+> SELECT COUNT(*) r FROM ~m WHERE (x, v) IN ((x'50', '50'))
+[{"R":1}]
+
+> SELECT x r FROM ~m EXCEPT SELECT v FROM ~m
+ERR 1790 42601 SQL compilation error:
+inconsistent data type for result columns for set operator input branches, expected VARCHAR(16777216), got BINARY(8388608)
+
+> SELECT v r FROM ~m INTERSECT SELECT x FROM ~m
+ERR 1790 42601 SQL compilation error:
+inconsistent data type for result columns for set operator input branches, expected BINARY(8388608), got VARCHAR(16777216)
+
+> SELECT x r FROM ~m MINUS SELECT '50'
+ERR 1790 42601 SQL compilation error:
+inconsistent data type for result columns for set operator input branches, expected VARCHAR(2), got BINARY(8388608)
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT LPAD(x, 3, '0') r FROM ~m
+ERR 1044 42P13 SQL compilation error: error line 1 at position 7
+Invalid argument types for function 'LPAD': (BINARY(8388608), NUMBER(1,0), VARCHAR(1))
+snowmock: ERR 1044 42P13 SQL compilation error: error line 0 at position 0
+Invalid argument types for function 'LPAD': (BINARY(8388608), NUMBER(1,0), VARCHAR(1))
+
+> SELECT LPAD(v, 3, x'41') r FROM ~m
+ERR 1044 42P13 SQL compilation error: error line 1 at position 7
+Invalid argument types for function 'LPAD': (VARCHAR(16777216), NUMBER(1,0), BINARY(1))
+snowmock: ERR 1044 42P13 SQL compilation error: error line 0 at position 0
+Invalid argument types for function 'LPAD': (VARCHAR(16777216), NUMBER(1,0), BINARY(1))
+
+> SELECT RPAD(x, 3) r FROM ~m
+ERR 1044 42P13 SQL compilation error: error line 1 at position 7
+Invalid argument types for function 'RPAD': (BINARY(8388608), NUMBER(1,0))
+snowmock: ERR 1044 42P13 SQL compilation error: error line 0 at position 0
+Invalid argument types for function 'RPAD': (BINARY(8388608), NUMBER(1,0))
+
+> SELECT REPEAT(x, 2) r FROM ~m
+ERR 1044 42P13 SQL compilation error: error line 1 at position 7
+Invalid argument types for function 'LPAD': (VARCHAR(1), NUMBER(19,0), BINARY(8388608))
+snowmock: ERR 1044 42P13 SQL compilation error: error line 0 at position 0
+Invalid argument types for function 'LPAD': (VARCHAR(1), NUMBER(19,0), BINARY(8388608))
+
+> SELECT COUNT(*) r FROM ~m WHERE LEFT(x, 1) = x'50'
+[{"R":1}]
+
+> SELECT COUNT(*) r FROM ~m WHERE LEFT(x, 1) = '50'
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter ''50'' of type [VARCHAR(2)] into expected type [BINARY(8388608)]
+
+> SELECT COUNT(*) r FROM ~m WHERE LPAD(x, 2, x'00') = '50'
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter ''50'' of type [VARCHAR(2)] into expected type [BINARY(67108864)]
+
+> SELECT LEFT(x, 1) || 'a' r FROM ~m
+ERR 1044 42P13 SQL compilation error: error line 1 at position 18
+Invalid argument types for function '||': (BINARY(8388608), VARCHAR(1))
+snowmock: ERR 1044 42P13 SQL compilation error: error line 0 at position 0
+Invalid argument types for function '||': (BINARY(8388608), VARCHAR(1))

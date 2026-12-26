@@ -60,6 +60,12 @@ The engine takes a tree of inner, comma and cross joins apart and joins the inpu
 
 So the order written decides whether a conversion reads a row that another join excludes, except in a tree that would lose a condition. The engine has fixes for the lost and mixed conditions after version 56 ([datafusion#27066](https://github.com/apache/datafusion/pull/27066), [datafusion#27222](https://github.com/apache/datafusion/pull/27222)). With them it still joins `a` with every row of `c` in the example.
 
+### Keys of a subquery that is joined
+
+The engine notes which columns of a plan determine others, and leaves out what it takes to be done already. The only such keys in snowmock are those of a `GROUP BY` or `DISTINCT` in a subquery. In DataFusion 56 a grouping over a join takes a key of one joined subquery for a key of the whole result. Over `(SELECT DISTINCT a.x, t.id i3 FROM a, (SELECT DISTINCT id FROM b) t) q` it left out `SELECT DISTINCT i3`, the second key of `ORDER BY i3, x` and the repeated rows of a `LEFT JOIN` on `i3`, and `OVER (ORDER BY i3)` had no ties (#388). `unique_keys.rs` in `snowmock-exec` therefore hides these keys from the engine's planner and from the rules that read them. The plan can keep a step it doesn't need. The answers were recorded on Snowflake on 2026-12-25 and are replayed (`crates/service/tests/recorded/unique_keys.txt`).
+
+A `HAVING` with `RANDOM()` keeps or drops whole groups (recorded 2026-12-25). The engine tested it for each row below the grouping, so counts and sums were too small; `grand_totals.rs` keeps volatile conditions above it (#336).
+
 ### A subquery in FROM without an alias
 
 The engine hides the tables of a subquery only behind an alias. Without one it read `a.id` above from the inner `a`. So `unnamed.rs` in `snowmock-sql` gives each such subquery an alias, U+001F and `q1`, `q2` and so on. This happens after the other rewriting, so none of that takes it for a written alias, and it is taken out of the engine's error messages. `(a JOIN b)` in parentheses is a join and keeps its names.

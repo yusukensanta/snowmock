@@ -5,13 +5,14 @@
 //! Snowflake's exactly. They are checked against the golden files in
 //! `registry/schemas/` (see the tests at the bottom).
 
-use snowmock_core::{SfResult, SfType, Value};
+use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 
+use crate::constraint::{ConstraintKind, TableName, is_alive};
 use crate::model::{Database, Schema, Table};
 use crate::object::CatalogObject;
 use crate::object_types::{ObjectType, Scope};
 use crate::store::MetadataStore;
-use crate::typed;
+use crate::{information_schema, typed};
 
 /// One output column of a SHOW or DESCRIBE command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,6 +166,37 @@ pub struct ShowFilter {
     pub starts_with: Option<String>,
     /// Maximum rows returned.
     pub limit: Option<usize>,
+    /// `LIMIT <n> FROM '<name>'`: only names after this one, by its characters
+    /// (recorded 2026-12-25). Tools read a long list in pages with it.
+    pub after: Option<String>,
+}
+
+/// The number after `LIMIT`.
+///
+/// # Errors
+/// `090037` for 0 and `090154` for more than 10000 (recorded 2026-12-25),
+/// `001003` for no whole number.
+pub fn checked_limit(written: &str) -> SfResult<usize> {
+    let limit: usize = written.parse().map_err(|_| {
+        SfError::new(
+            "001003",
+            "42000",
+            format!("SQL compilation error:\ninvalid LIMIT {written}"),
+        )
+    })?;
+    match limit {
+        0 => Err(SfError::new(
+            "090037",
+            "22023",
+            "page size \"0\" must be greater than 0 in limit clause",
+        )),
+        1..=10_000 => Ok(limit),
+        _ => Err(SfError::new(
+            "090154",
+            "22000",
+            "The LIMIT value for SHOW commands cannot exceed 10,000.",
+        )),
+    }
 }
 
 impl ShowFilter {
@@ -176,6 +208,7 @@ impl ShowFilter {
                 .starts_with
                 .as_deref()
                 .is_none_or(|p| name.starts_with(p))
+            && self.after.as_deref().is_none_or(|after| name > after)
     }
 
     /// The items whose name passes `LIKE` and `STARTS WITH`, up to `LIMIT`.
@@ -268,7 +301,8 @@ pub fn show_databases(
 }
 
 /// Snowflake lists a read-only `INFORMATION_SCHEMA` in every database.
-fn information_schema(db: &Database) -> Schema {
+#[must_use]
+pub fn schema_of_views(db: &Database) -> Schema {
     Schema {
         database: db.name.clone(),
         name: "INFORMATION_SCHEMA".to_string(),
@@ -295,7 +329,7 @@ pub fn show_schemas(
             continue;
         }
         let mut in_db = store.schemas(Some(&db.name))?;
-        in_db.push(information_schema(&db));
+        in_db.push(schema_of_views(&db));
         in_db.sort_by(|a, b| a.name.cmp(&b.name));
         schemas.extend(in_db);
     }
@@ -383,8 +417,8 @@ pub fn show_tables(
                 yn(false),
                 // row_timestamp (the Terraform provider reads ON as enabled)
                 Value::text("OFF"),
-                // error_logging, is_cluster_by_auto
-                yn(false),
+                // error_logging (recorded 2026-12-25: not Y or N), is_cluster_by_auto
+                Value::text("OFF"),
                 yn(false),
             ])
         })
@@ -396,18 +430,24 @@ pub fn show_tables(
 }
 
 /// `DESCRIBE TABLE`.
-#[must_use]
-pub fn describe_table(table: &Table) -> ShowResult {
+///
+/// # Errors
+/// Metadata store failures.
+pub fn describe_table(store: &dyn MetadataStore, table: &Table) -> SfResult<ShowResult> {
     let rows = table
         .columns
         .iter()
         .map(|c| {
-            vec![
+            let default = match c.identity {
+                Some(identity) => Some(identity.describe()),
+                None => crate::sequence::shown_default(store, c)?,
+            };
+            Ok(vec![
                 Value::text(&c.name),
                 Value::text(c.ty.to_string()),
                 Value::text("COLUMN"),
                 yn(c.nullable),
-                Value::opt_text(c.default.clone()),
+                Value::opt_text(default),
                 yn(c.primary_key),
                 yn(c.unique),
                 Value::Null,
@@ -416,7 +456,488 @@ pub fn describe_table(table: &Table) -> ShowResult {
                 Value::Null,
                 Value::Null,
                 Value::Null,
+            ])
+        })
+        .collect::<SfResult<_>>()?;
+    Ok(ShowResult {
+        columns: DESCRIBE_TABLE,
+        rows,
+    })
+}
+
+/// Columns of `SHOW OBJECTS` (recorded 2026-12-25).
+pub const SHOW_OBJECTS: &[ShowColumn] = &[
+    ltz("created_on"),
+    text("name"),
+    text("database_name"),
+    text("schema_name"),
+    text("kind"),
+    text("comment"),
+    text("cluster_by"),
+    number("rows"),
+    number("bytes"),
+    text("owner"),
+    text("retention_time"),
+    text("owner_role_type"),
+    text("is_hybrid"),
+    text("is_dynamic"),
+    text("is_iceberg"),
+    text("is_interactive"),
+];
+
+/// Columns of `SHOW TERSE` for databases, schemas, tables, views and objects
+/// (recorded 2026-12-25).
+pub const SHOW_TERSE: [ShowColumn; 5] = [
+    ltz("created_on"),
+    text("name"),
+    text("kind"),
+    text("database_name"),
+    text("schema_name"),
+];
+
+/// Columns of `SHOW COLUMNS` (recorded 2026-12-25).
+pub const SHOW_COLUMNS: &[ShowColumn] = &[
+    text("table_name"),
+    text("schema_name"),
+    text("column_name"),
+    text("data_type"),
+    text("null?"),
+    text("default"),
+    text("kind"),
+    text("expression"),
+    text("comment"),
+    text("database_name"),
+    text("autoincrement"),
+    text("schema_evolution_record"),
+    text("write_default"),
+];
+
+/// The value of the column `name` in `row`, a row of `from`.
+fn value_of(from: &[ShowColumn], row: &[Value], name: &str) -> Value {
+    from.iter()
+        .position(|c| c.name == name)
+        .and_then(|at| row.get(at).cloned())
+        .unwrap_or(Value::Null)
+}
+
+/// `SHOW OBJECTS`: the rows of `SHOW TABLES` and `SHOW VIEWS` in one list. A
+/// transient table is a `TABLE` here, and a view has 0 rows and bytes
+/// (recorded 2026-12-25).
+///
+/// # Errors
+/// Metadata store failures.
+pub fn show_relations(
+    store: &dyn MetadataStore,
+    database: Option<&str>,
+    schema: Option<&str>,
+    filter: &ShowFilter,
+) -> SfResult<ShowResult> {
+    let unlimited = ShowFilter {
+        limit: None,
+        ..filter.clone()
+    };
+    let tables = show_tables(store, database, schema, &unlimited)?;
+    let views = store.objects("VIEW", database, schema)?;
+    let views = show_views(store, views, database, schema, &unlimited)?;
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    for (shown, is_view) in [(&tables, false), (&views, true)] {
+        for row in &shown.rows {
+            rows.push(
+                SHOW_OBJECTS
+                    .iter()
+                    .map(|column| match column.name {
+                        "kind" if is_view => Value::text("VIEW"),
+                        "kind"
+                            if value_of(shown.columns, row, "kind") == Value::text("TRANSIENT") =>
+                        {
+                            Value::text("TABLE")
+                        }
+                        "rows" | "bytes" if is_view => Value::Number {
+                            unscaled: 0,
+                            scale: 0,
+                        },
+                        "cluster_by" if is_view => Value::text(""),
+                        "retention_time" if is_view => Value::text(RETENTION),
+                        name if is_view && name.starts_with("is_") => yn(false),
+                        name => value_of(shown.columns, row, name),
+                    })
+                    .collect(),
+            );
+        }
+    }
+    let key = |row: &[Value]| {
+        ["database_name", "schema_name", "name"].map(|name| {
+            match value_of(SHOW_OBJECTS, row, name) {
+                Value::Text(text) => text,
+                _ => String::new(),
+            }
+        })
+    };
+    rows.sort_by_cached_key(|row| key(row));
+    rows.truncate(filter.limit.unwrap_or(usize::MAX));
+    Ok(ShowResult {
+        columns: SHOW_OBJECTS,
+        rows,
+    })
+}
+
+/// `data_type` in `SHOW COLUMNS`: the type as the drivers know it, in JSON.
+fn type_json(ty: SfType, nullable: bool) -> String {
+    let sized = |name: &str, length: u32, bytes: u32, fixed: bool| {
+        format!(
+            r#"{{"type":"{name}","length":{length},"byteLength":{bytes},"nullable":{nullable},"fixed":{fixed}}}"#
+        )
+    };
+    let timed = |name: &str, scale: u8| {
+        format!(r#"{{"type":"{name}","precision":0,"scale":{scale},"nullable":{nullable}}}"#)
+    };
+    let plain = |name: &str| format!(r#"{{"type":"{name}","nullable":{nullable}}}"#);
+    match ty {
+        SfType::Number { precision, scale } => format!(
+            r#"{{"type":"FIXED","precision":{precision},"scale":{scale},"nullable":{nullable}}}"#
+        ),
+        SfType::Float => plain("REAL"),
+        SfType::Varchar { length } => sized(
+            "TEXT",
+            length,
+            length.saturating_mul(4).min(134_217_728),
+            false,
+        ),
+        SfType::Binary { length } => sized("BINARY", length, length, true),
+        SfType::Boolean => plain("BOOLEAN"),
+        SfType::Date => plain("DATE"),
+        SfType::Time { scale } => timed("TIME", scale),
+        SfType::TimestampNtz { scale } => timed("TIMESTAMP_NTZ", scale),
+        SfType::TimestampLtz { scale } => timed("TIMESTAMP_LTZ", scale),
+        SfType::TimestampTz { scale } => timed("TIMESTAMP_TZ", scale),
+        SfType::Variant => plain("VARIANT"),
+        SfType::Object => plain("OBJECT"),
+        SfType::Array => plain("ARRAY"),
+    }
+}
+
+/// A row of `SHOW COLUMNS` for a column of `[database, schema, table]`.
+fn column_row(
+    [database, schema, table]: [&str; 3],
+    (name, ty, nullable): (&str, SfType, bool),
+    (default, autoincrement): (&str, &str),
+    (kind, comment): (&str, &str),
+) -> Vec<Value> {
+    vec![
+        Value::text(table),
+        Value::text(schema),
+        Value::text(name),
+        Value::text(type_json(ty, nullable)),
+        Value::text(if nullable { "true" } else { "NOT_NULL" }),
+        Value::text(default),
+        Value::text(kind),
+        Value::text(""),
+        Value::text(comment),
+        Value::text(database),
+        Value::text(autoincrement),
+        Value::Null,
+        Value::Null,
+    ]
+}
+
+/// `SHOW COLUMNS` for `tables`. The sequence of an identity column or of a
+/// default is in `autoincrement`, any other default in `default` (recorded
+/// 2026-12-25).
+///
+/// # Errors
+/// Metadata store failures.
+pub fn show_columns(
+    store: &dyn MetadataStore,
+    tables: &[Table],
+    filter: &ShowFilter,
+) -> SfResult<ShowResult> {
+    let mut rows = Vec::new();
+    for t in tables {
+        for c in &t.columns {
+            let sequence = c
+                .default
+                .as_deref()
+                .is_some_and(|d| crate::sequence::default_sequence(d).is_some());
+            let default = crate::sequence::shown_default(store, c)?.unwrap_or_default();
+            let (default, autoincrement) = match c.identity {
+                Some(identity) => (String::new(), identity.describe()),
+                None if sequence => (String::new(), default),
+                None => (default, String::new()),
+            };
+            rows.push(column_row(
+                [&t.database, &t.schema, &t.name],
+                (&c.name, c.ty, c.nullable),
+                (&default, &autoincrement),
+                ("COLUMN", c.comment.as_deref().unwrap_or("")),
+            ));
+        }
+    }
+    Ok(kept_columns(rows, filter))
+}
+
+/// `SHOW COLUMNS` for views of the `INFORMATION_SCHEMA` of `database`.
+/// Snowflake has a comment for each column.
+#[must_use]
+pub fn show_own_columns(
+    database: &str,
+    views: &[&information_schema::View],
+    filter: &ShowFilter,
+) -> ShowResult {
+    let rows = views
+        .iter()
+        .flat_map(|view| {
+            view.columns.iter().map(|c| {
+                column_row(
+                    [database, information_schema::SCHEMA, view.name],
+                    (c.name, c.declared, c.declared_nullable),
+                    ("", ""),
+                    ("VIEW_COLUMN", ""),
+                )
+            })
+        })
+        .collect();
+    kept_columns(rows, filter)
+}
+
+/// The rows of `SHOW COLUMNS` that pass `filter`, which is about the columns'
+/// names. Snowflake accepts `LIMIT` here and ignores it (recorded 2026-12-25).
+fn kept_columns(rows: Vec<Vec<Value>>, filter: &ShowFilter) -> ShowResult {
+    let filter = ShowFilter {
+        limit: None,
+        after: None,
+        ..filter.clone()
+    };
+    let rows = filter.apply(rows, |row| match &row[2] {
+        Value::Text(name) => name,
+        _ => "",
+    });
+    ShowResult {
+        columns: SHOW_COLUMNS,
+        rows,
+    }
+}
+
+/// Columns of `SHOW PRIMARY KEYS` and `SHOW UNIQUE KEYS` (recorded
+/// 2026-12-25).
+pub const SHOW_KEYS: &[ShowColumn] = &[
+    ltz("created_on"),
+    text("database_name"),
+    text("schema_name"),
+    text("table_name"),
+    text("column_name"),
+    number9("key_sequence"),
+    text("constraint_name"),
+    text("rely"),
+    text("comment"),
+];
+
+/// Columns of `SHOW IMPORTED KEYS` and `SHOW EXPORTED KEYS` (recorded
+/// 2026-12-25).
+pub const SHOW_FOREIGN_KEYS: &[ShowColumn] = &[
+    ltz("created_on"),
+    text("pk_database_name"),
+    text("pk_schema_name"),
+    text("pk_table_name"),
+    text("pk_column_name"),
+    text("fk_database_name"),
+    text("fk_schema_name"),
+    text("fk_table_name"),
+    text("fk_column_name"),
+    number9("key_sequence"),
+    text("update_rule"),
+    text("delete_rule"),
+    text("fk_name"),
+    text("pk_name"),
+    text("deferrability"),
+    text("rely"),
+    text("comment"),
+];
+
+fn key_sequence(at: usize) -> Value {
+    Value::Number {
+        unscaled: i128::try_from(at + 1).unwrap_or(i128::MAX),
+        scale: 0,
+    }
+}
+
+/// `SHOW PRIMARY KEYS` or `SHOW UNIQUE KEYS` (`kind`) of `tables`: a row for
+/// each column of a key, in the key's order.
+#[must_use]
+pub fn show_keys(tables: &[Table], kind: &ConstraintKind) -> ShowResult {
+    let mut rows = Vec::new();
+    for t in tables {
+        for key in t.constraints.iter().filter(|c| c.kind == *kind) {
+            for (at, column) in key.columns.iter().enumerate() {
+                rows.push(vec![
+                    Value::timestamp_ltz(key.created_on()),
+                    Value::text(&t.database),
+                    Value::text(&t.schema),
+                    Value::text(&t.name),
+                    Value::text(column),
+                    key_sequence(at),
+                    Value::text(&key.name),
+                    Value::text("false"),
+                    Value::Null,
+                ]);
+            }
+        }
+    }
+    ShowResult {
+        columns: SHOW_KEYS,
+        rows,
+    }
+}
+
+/// The foreign keys of `tables` that `wanted` picks by the table they refer
+/// to, as `SHOW IMPORTED KEYS` and `SHOW EXPORTED KEYS` show them.
+///
+/// # Errors
+/// Metadata store failures.
+pub fn show_foreign_keys(
+    store: &dyn MetadataStore,
+    tables: &[Table],
+    wanted: impl Fn(&TableName) -> bool,
+) -> SfResult<ShowResult> {
+    let mut rows = Vec::new();
+    for t in tables {
+        for c in &t.constraints {
+            let ConstraintKind::ForeignKey {
+                table,
+                key,
+                columns,
+                ..
+            } = &c.kind
+            else {
+                continue;
+            };
+            let [database, schema, name] = table;
+            if !wanted(table) || !is_alive(store, c)? {
+                continue;
+            }
+            for (at, (own, theirs)) in c.columns.iter().zip(columns).enumerate() {
+                rows.push(vec![
+                    Value::timestamp_ltz(c.created_on()),
+                    Value::text(database),
+                    Value::text(schema),
+                    Value::text(name),
+                    Value::text(theirs),
+                    Value::text(&t.database),
+                    Value::text(&t.schema),
+                    Value::text(&t.name),
+                    Value::text(own),
+                    key_sequence(at),
+                    Value::text("NO ACTION"),
+                    Value::text("NO ACTION"),
+                    Value::text(&c.name),
+                    Value::text(key),
+                    Value::text("NOT DEFERRABLE"),
+                    Value::text("false"),
+                    Value::Null,
+                ]);
+            }
+        }
+    }
+    Ok(ShowResult {
+        columns: SHOW_FOREIGN_KEYS,
+        rows,
+    })
+}
+
+/// Columns of `SHOW VIEWS` (recorded 2026-12-25).
+pub const SHOW_VIEWS: &[ShowColumn] = &[
+    ltz("created_on"),
+    text("name"),
+    text("reserved"),
+    text("database_name"),
+    text("schema_name"),
+    text("owner"),
+    text("comment"),
+    text("text"),
+    text("is_secure"),
+    text("is_materialized"),
+    text("owner_role_type"),
+    text("change_tracking"),
+];
+
+/// `SHOW VIEWS`: `objects`, the stored views, and the views of each
+/// `INFORMATION_SCHEMA` in the scope, which Snowflake lists too, without an
+/// owner and as created in 1970.
+fn show_views(
+    store: &dyn MetadataStore,
+    objects: Vec<CatalogObject>,
+    database: Option<&str>,
+    schema: Option<&str>,
+    filter: &ShowFilter,
+) -> SfResult<ShowResult> {
+    let mut views: Vec<((String, String, String), Option<CatalogObject>)> = objects
+        .into_iter()
+        .map(|o| {
+            let part = |p: &Option<String>| p.clone().unwrap_or_default();
+            let name = (
+                part(&o.key.database),
+                part(&o.key.schema),
+                o.key.name.clone(),
+            );
+            (name, Some(o))
+        })
+        .collect();
+    if schema.is_none_or(|s| s == information_schema::SCHEMA) {
+        for db in store.databases()? {
+            if database.is_none_or(|d| d == db.name) {
+                views.extend(information_schema::VIEWS.iter().map(|view| {
+                    let schema = information_schema::SCHEMA.to_string();
+                    ((db.name.clone(), schema, view.name.to_string()), None)
+                }));
+            }
+        }
+    }
+    views.sort_by(|a, b| a.0.cmp(&b.0));
+    let rows = filter
+        .apply(views, |((_, _, name), _)| name)
+        .into_iter()
+        .map(|((database, schema, name), view)| {
+            let view = view.as_ref();
+            let created = view.map_or(Timestamp::from_micros(0), |v| v.created_on);
+            let text = view.and_then(|v| v.properties.get(typed::TEXT));
+            let secure = view.is_some_and(information_schema::is_secure);
+            vec![
+                Value::timestamp_ltz(created),
+                Value::text(name),
+                Value::text(""),
+                Value::text(database),
+                Value::text(schema),
+                Value::text(view.map_or("", |v| &v.owner)),
+                Value::text(view.and_then(|v| v.comment.as_deref()).unwrap_or("")),
+                Value::text(text.map_or("", String::as_str)),
+                Value::text(if secure { "true" } else { "false" }),
+                Value::text("false"),
+                Value::text(if view.is_some() { "ROLE" } else { "" }),
+                Value::text("OFF"),
             ]
+        })
+        .collect();
+    Ok(ShowResult {
+        columns: SHOW_VIEWS,
+        rows,
+    })
+}
+
+/// `DESCRIBE VIEW` of a view of `INFORMATION_SCHEMA`: the columns as they are
+/// declared. Snowflake has a comment for each.
+#[must_use]
+pub fn describe_own_view(view: &information_schema::View) -> ShowResult {
+    let rows = view
+        .columns
+        .iter()
+        .map(|c| {
+            let mut row = vec![Value::Null; DESCRIBE_TABLE.len()];
+            row[0] = Value::text(c.name);
+            row[1] = Value::text(c.declared.to_string());
+            row[2] = Value::text("COLUMN");
+            row[3] = yn(c.declared_nullable);
+            row[5] = yn(false);
+            row[6] = yn(false);
+            row
         })
         .collect();
     ShowResult {
@@ -492,9 +1013,18 @@ pub fn show_objects(
         .into_iter()
         .filter(|o| ty.stored_as.is_none() || o.subtype.as_deref() == Some(ty.name))
         .collect();
+    if ty.storage_name() == crate::sequence::KIND {
+        return crate::sequence::show(&filter.apply(objects, |o| &o.key.name));
+    }
+    if ty.name == "VIEW" {
+        return show_views(store, objects, database, schema, filter);
+    }
     if typed::is_typed(ty.storage_name()) {
         let kept = filter.apply(objects, |o| &o.key.name);
-        if let Some(result) = typed::show(ty.storage_name(), &kept, session) {
+        if let Some(mut result) = typed::show(ty.storage_name(), &kept, session) {
+            if ty.storage_name() == crate::grant::ROLE {
+                typed::count_role_grants(&mut result.rows, &store.grants()?);
+            }
             return Ok(result);
         }
         return Err(snowmock_core::SfError::internal(
@@ -678,6 +1208,34 @@ mod tests {
         assert_matches_golden(
             SHOW_SCHEMA_VARIABLES,
             include_str!("../../../registry/schemas/show_schema_variables.yaml"),
+        );
+    }
+
+    #[test]
+    fn shows_of_what_schemas_hold_match_golden() {
+        assert_matches_golden(
+            crate::sequence::SHOW_SEQUENCES,
+            include_str!("../../../registry/schemas/show_sequences.yaml"),
+        );
+        assert_matches_golden(
+            SHOW_VIEWS,
+            include_str!("../../../registry/schemas/show_views.yaml"),
+        );
+        assert_matches_golden(
+            SHOW_OBJECTS,
+            include_str!("../../../registry/schemas/show_objects.yaml"),
+        );
+        assert_matches_golden(
+            SHOW_COLUMNS,
+            include_str!("../../../registry/schemas/show_columns.yaml"),
+        );
+        assert_matches_golden(
+            SHOW_KEYS,
+            include_str!("../../../registry/schemas/show_primary_keys.yaml"),
+        );
+        assert_matches_golden(
+            SHOW_FOREIGN_KEYS,
+            include_str!("../../../registry/schemas/show_imported_keys.yaml"),
         );
     }
 

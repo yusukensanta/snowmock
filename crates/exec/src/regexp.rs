@@ -702,14 +702,7 @@ impl ScalarUDFImpl for Matcher {
         let types = if (2..=arguments.len()).contains(&types.len()) {
             types.iter().zip(arguments).map(|(ty, argument)| {
                 if *argument == DataType::Utf8 {
-                    // These read a float as text before snowmock had its own, so they
-                    // still do, though the text of some differs from Snowflake's.
-                    let float = self.kind != Kind::Like && ty.is_floating();
-                    if float {
-                        Some(DataType::Utf8)
-                    } else {
-                        text_type(ty)
-                    }
+                    text_type(ty)
                 } else {
                     // What [`crate::int_args`] made of a number.
                     matches!(ty, DataType::Int64 | DataType::Null).then_some(DataType::Int64)

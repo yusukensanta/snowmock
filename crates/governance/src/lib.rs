@@ -1,4 +1,10 @@
-//! Role graph, privilege checks and policy resolution for masking, row access and tag-based policies (cloud services layer).
+//! Governance: roles, privileges and policies (cloud services layer).
 //!
-//! This crate is a placeholder created in milestone M0. See docs/design.md
-//! and the GitHub issues labelled for this area for what it will contain.
+//! Today this crate knows which privileges exist for which kind of object
+//! ([`privileges`]) and how roles contain each other ([`roles`]). Grants are
+//! stored by `snowmock-catalog` and nothing checks them yet; privilege checks,
+//! masking, row access and tag-based policies are later work (milestone M5,
+//! `docs/design.md`).
+
+pub mod privileges;
+pub mod roles;

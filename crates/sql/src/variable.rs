@@ -285,10 +285,13 @@ enum Values {
 /// The values of `sql`: a `SELECT` of a comma-separated list of items, or a
 /// query.
 fn values(sql: &str) -> SfResult<Values> {
+    let marked = crate::stage::source::mark(sql)?;
+    let sql = marked.as_ref();
     let mut statements = limits::parse(sql)?;
     let (1, Some(Statement::Query(query))) = (statements.len(), statements.pop()) else {
         return Err(syntax("expected a list of values"));
     };
+    crate::ignored::check(&query)?;
     select::reject_sign_stacks(&query)?;
     match select::compile_query(&query, sql) {
         Ok(Compiled::ConstSelect(items)) => Ok(Values::Constants(

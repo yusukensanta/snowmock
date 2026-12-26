@@ -36,11 +36,13 @@ use datafusion::logical_expr::{
     ColumnarValue, Expr, ExprSchemable, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
     Volatility,
 };
+use datafusion::prelude::lit;
 use datafusion::sql::sqlparser::ast::BinaryOperator;
 use snowmock_core::SfError;
 
 use crate::args::Texts;
 use crate::int_args::{MAX_STRING, lengths, sf};
+use crate::null_args;
 
 /// The engine name of `||` between two strings.
 const OPERATOR: &str = "snowmock_concat";
@@ -90,8 +92,11 @@ impl ExprPlanner for Planner {
     fn plan_scalar(
         &self,
         expr: RawScalarExpr,
-        _schema: &DFSchema,
+        schema: &DFSchema,
     ) -> Result<PlannerResult<RawScalarExpr>> {
+        if expr.func.name() == snowmock_sql::LIKE_PATTERN {
+            return like_pattern(expr, schema);
+        }
         if !matches!(expr.func.name(), "concat" | REPLACE) {
             return Ok(PlannerResult::Original(expr));
         }
@@ -99,6 +104,73 @@ impl ExprPlanner for Planner {
         Ok(PlannerResult::Planned(Expr::ScalarFunction(
             ScalarFunction::new_udf(Arc::new(udf), expr.args),
         )))
+    }
+}
+
+/// Plans [`snowmock_sql::LIKE_PATTERN`]. Of another type than a string the pattern stays:
+/// it has no backslashes, and `LIKE` refuses it or not.
+fn like_pattern(
+    mut expr: RawScalarExpr,
+    schema: &DFSchema,
+) -> Result<PlannerResult<RawScalarExpr>> {
+    let (Some(pattern), true) = (expr.args.pop(), expr.args.is_empty()) else {
+        return internal_err!("{} takes one argument", snowmock_sql::LIKE_PATTERN);
+    };
+    let is_other = pattern.get_type(schema).is_ok_and(|ty| !is_text(&ty));
+    if is_other {
+        return Ok(PlannerResult::Planned(pattern));
+    }
+    let replace = null_args::wrap(datafusion::functions::string::replace());
+    let replace = ScalarUDF::from(Checked {
+        inner: Arc::new(replace),
+    });
+    let args = vec![pattern, lit(r"\"), lit(r"\\")];
+    Ok(PlannerResult::Planned(replace.call(args)))
+}
+
+/// The pattern of a `LIKE` as the statement has it, without the `REPLACE` of
+/// [`like_pattern`] and the length that [`crate::text_lengths`] gives that.
+pub(crate) fn written_pattern(pattern: &Expr) -> &Expr {
+    let text = |e: &Expr, text: &str| crate::arith::string_literal(e) == Some(text);
+    match pattern {
+        Expr::ScalarFunction(call) if call.func.name() == "snowmock_width" => {
+            call.args.first().map_or(pattern, written_pattern)
+        }
+        Expr::ScalarFunction(call) if call.func.name() == REPLACE => match call.args.as_slice() {
+            [pattern, from, to] if text(from, r"\") && text(to, r"\\") => pattern,
+            _ => pattern,
+        },
+        _ => pattern,
+    }
+}
+
+/// Stands for the pattern of a `LIKE` until [`Planner`] has planned it.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct LikePattern {
+    signature: Signature,
+}
+
+pub(crate) fn like_pattern_function() -> ScalarUDF {
+    ScalarUDF::from(LikePattern {
+        signature: Signature::any(1, Volatility::Immutable),
+    })
+}
+
+impl ScalarUDFImpl for LikePattern {
+    fn name(&self) -> &'static str {
+        snowmock_sql::LIKE_PATTERN
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        internal_err!("{} is gone once it is planned", self.name())
+    }
+
+    fn invoke_with_args(&self, _: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        internal_err!("{} is gone once it is planned", self.name())
     }
 }
 

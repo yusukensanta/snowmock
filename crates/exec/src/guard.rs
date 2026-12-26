@@ -735,6 +735,7 @@ fn tried_call(mut call: ScalarFunction, schema: &DFSchema) -> Result<Transformed
             | "snowmock_cast_binary"
             | "snowmock_to_ltz"
             | "snowmock_ltz_cast"
+            | "snowmock_zulu"
             | "split_part"
     ) {
         return Ok(tried_function(call));
@@ -764,7 +765,7 @@ fn tried_call(mut call: ScalarFunction, schema: &DFSchema) -> Result<Transformed
             call.args.push(constant(true));
             Transformed::yes(Expr::ScalarFunction(call))
         }
-        ("snowmock_to_ltz" | "snowmock_ltz_cast", [from]) => {
+        ("snowmock_to_ltz" | "snowmock_ltz_cast" | "snowmock_zulu", [from]) => {
             match crate::ltz::tried(&call.func, from) {
                 Some(func) => {
                     call.func = Arc::new(func);
@@ -808,7 +809,9 @@ fn is_strict(name: &str) -> bool {
         || FUNCTIONS.iter().any(|f| f.0 == name)
 }
 
-const STRICT: [&str; 23] = [
+const STRICT: [&str; 25] = [
+    "snowmock_zulu",
+    "snowmock_text",
     "split_part",
     "snowmock_cast_varchar",
     "snowmock_cast_binary",
@@ -1218,12 +1221,13 @@ fn guard_first(filter: Filter) -> Result<Transformed<LogicalPlan>> {
 
 /// Functions that have a result for all arguments and that Snowflake evaluates
 /// where they are written.
-const PLAIN: [&str; 42] = [
+const PLAIN: [&str; 43] = [
     BETWEEN,
     chains::AND,
     chains::OR,
     chains::AND_IS_TRUE,
     chains::OR_IS_TRUE,
+    "snowmock_text",
     "snowmock_try_ltz_cast",
     EARLY,
     "coalesce",
@@ -1462,6 +1466,15 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
                 _ => Class::Number,
             }
         }
+        // A path that isn't valid fails whatever the row, and text can be made of any value.
+        "snowmock_variant_key" | "snowmock_variant_count_key" | "get" => Class::Plain,
+        "get_path" if literal(1).is_some() => Class::Plain,
+        // The cast of a `VARIANT` to the type that the second argument names.
+        "snowmock_variant_scalar" => match literal(1).and_then(|to| to.try_as_str().flatten()) {
+            Some("VARCHAR") => Class::Plain,
+            Some("REAL" | "FIXED" | "BOOLEAN") => Class::Number,
+            _ => Class::Date,
+        },
         "snowmock_timestamp_tz" => match call.args().first().map(|a| a.data_type(schema)) {
             _ if literal(2) == Some(&ScalarValue::from(true)) => Class::Plain,
             Some(Ok(from)) if from.is_temporal() => Class::Edge,
@@ -2567,7 +2580,7 @@ mod tests {
             ("s::timestamp_tz is not null", Date),
             ("to_date(s) > '2024-05-01'", Date),
             ("try_cast(s as date) > '2024-05-01'", Text),
-            ("try_cast(s as time) > '01:00'", Plain),
+            ("try_cast(s as time) > '01:00'", Text),
             ("try_cast(s as timestamp_ntz) > '2024-05-01'", Text),
             ("try_cast(s as timestamp_ltz) > '2024-05-01'", Plain),
             ("try_cast(s as timestamp_tz) is not null", Plain),

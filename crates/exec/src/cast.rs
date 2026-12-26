@@ -49,7 +49,8 @@ pub(crate) fn numeric_not_recognized(value: &str) -> SfError {
     not_recognized("100038", "Numeric value", value)
 }
 
-fn not_recognized(code: &str, what: &str, value: &str) -> SfError {
+/// The error for a string that isn't a value of the type `what`.
+pub(crate) fn not_recognized(code: &str, what: &str, value: &str) -> SfError {
     let state = if what == "Date" || what == "Time" || what == "Timestamp" {
         "22007"
     } else {
@@ -136,7 +137,7 @@ fn out_of_range(text: &str) -> Option<SfError> {
 }
 
 /// The bytes a fixed-point column of `precision` digits is stored in.
-fn width_of_precision(precision: usize) -> u8 {
+pub(crate) fn width_of_precision(precision: usize) -> u8 {
     match precision {
         0..=2 => 1,
         3..=4 => 2,

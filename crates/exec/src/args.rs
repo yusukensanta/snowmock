@@ -7,16 +7,17 @@ use datafusion::error::Result;
 use datafusion::logical_expr::ColumnarValue;
 
 /// The type in which a function that takes a string reads an argument of type
-/// `ty`. The engine casts the others to it, as `::VARCHAR` does. `None` for types
-/// whose text differs from Snowflake's, such as floats (`1.0` for `1`) and
-/// timestamps, which the caller rejects.
+/// `ty`. The engine casts the others to it, and [`crate::as_text`] gives those casts
+/// the text of `::VARCHAR`. `None` for types that the caller rejects: the engine's
+/// text of a timestamp with a zone isn't Snowflake's.
 pub(crate) fn text_type(ty: &DataType) -> Option<DataType> {
     match ty {
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Some(ty.clone()),
         DataType::Null | DataType::Boolean | DataType::Decimal128(..) | DataType::Date32 => {
             Some(DataType::Utf8)
         }
-        ty if ty.is_integer() => Some(DataType::Utf8),
+        DataType::Time64(_) | DataType::Timestamp(_, None) => Some(DataType::Utf8),
+        ty if ty.is_integer() || ty.is_floating() => Some(DataType::Utf8),
         _ => None,
     }
 }

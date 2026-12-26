@@ -54,9 +54,10 @@ use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 
 use crate::hidden_aliases::ProjectHiddenAliases;
 use crate::in_names::NameInOutputs;
+use crate::scalar_subqueries::HavingInValue;
 
 /// The engine's rules, with [`ProjectHiddenAliases`], [`DropTrueFilters`],
-/// [`NameInOutputs`] and [`ComputeCorrelatedKeys`] before the first one that decorrelates.
+/// [`HavingInValue`], [`NameInOutputs`] and [`ComputeCorrelatedKeys`] before the first one that decorrelates.
 pub(crate) fn optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     let mut rules = Optimizer::new().rules;
     let at = rules
@@ -65,6 +66,7 @@ pub(crate) fn optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
         .unwrap_or(rules.len());
     rules.insert(at, Arc::new(ComputeCorrelatedKeys));
     rules.insert(at, Arc::new(NameInOutputs));
+    rules.insert(at, Arc::new(HavingInValue));
     rules.insert(at, Arc::new(DropTrueFilters));
     rules.insert(at, Arc::new(ProjectHiddenAliases));
     rules
@@ -1088,30 +1090,24 @@ mod tests {
         ]);
     }
 
-    /// The engine takes a `GROUP BY` here only of columns the filter compares.
+    /// Snowflake refuses any `GROUP BY` here (recorded 2026-12-25), and the engine could
+    /// repeat outer rows (#346).
     #[test]
-    fn a_scalar_subquery_can_group_by_the_columns() {
-        let count = |group_by: &str| {
-            format!(
-                "select id, (select count(*) from t a, t b \
+    fn a_scalar_subquery_cant_group() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        for group_by in [
+            "a.id, b.id",
+            "b.id",
+            "a.id + 1",
+            "a.id, b.id having b.id > 2",
+        ] {
+            let query = format!(
+                "{T} select id, (select count(*) from t a, t b \
                  where a.id = t.id and b.id = t.id + 1 group by {group_by}) from t"
-            )
-        };
-        let expected: &[&str] = &["1 1", "2 1", "3 1", "4 null"];
-        check(&[
-            (&count("a.id, b.id"), expected),
-            (&count("b.id"), expected),
-            (&count("a.id + 1"), expected),
-            (
-                &count("a.id, b.id having b.id > 2"),
-                &["1 null", "2 1", "3 1", "4 null"],
-            ),
-            (
-                "select id, (select count(*) from (select a.id from t a where a.id = t.id) p, t q \
-                 where q.id = t.id + 1 group by q.id) from t",
-                expected,
-            ),
-        ]);
+            );
+            let error = engine.query(&query, vec![], T0).unwrap_err();
+            assert_eq!(error.code, "002031", "{query}");
+        }
     }
 
     #[test]
@@ -1141,7 +1137,7 @@ mod tests {
         check(&[
             (&count("1 = 1"), &["1 1", "2 1", "3 2", "4 0"]),
             (&count("count(*) >= 0"), &["1 1", "2 1", "3 2", "4 0"]),
-            (&count("1 = 0"), &["1 null", "2 null", "3 null", "4 null"]),
+            (&count("1 = 0"), &["1 0", "2 0", "3 0", "4 0"]),
             (
                 "select id from t where (select count(*) from u where u.id = t.id having 1 = 1) = 0",
                 &["4"],

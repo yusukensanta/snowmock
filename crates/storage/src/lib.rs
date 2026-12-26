@@ -14,9 +14,18 @@
 //!   memory otherwise), and returns a [`PartitionInfo`] with its statistics
 //!   for the catalog to record.
 //! - [`PartitionStore::read`] reads a partition back as Arrow record batches.
+//! - [`PartitionStore::hold`] keeps rows that were never a file, such as those
+//!   of an `INFORMATION_SCHEMA` view, readable like a partition for as long as
+//!   one statement needs them ([`held`]).
+//! - [`PartitionStore::stages`] gives the files of internal stages, which live
+//!   in the same object store ([`stage`]).
 //!
 //! This crate knows nothing about tables or SQL; the catalog decides which
 //! partitions make up a table version.
+
+pub mod held;
+pub mod stage;
+pub mod unload;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -72,6 +81,7 @@ pub struct PartitionInfo {
 pub struct PartitionStore {
     store: Arc<dyn ObjectStore>,
     rows_per_partition: usize,
+    held: held::Shelf,
 }
 
 fn storage_error(context: &str, e: impl std::fmt::Display) -> SfError {
@@ -85,6 +95,7 @@ impl PartitionStore {
         Self {
             store: Arc::new(InMemory::new()),
             rows_per_partition: DEFAULT_ROWS_PER_PARTITION,
+            held: held::Shelf::default(),
         }
     }
 
@@ -99,7 +110,21 @@ impl PartitionStore {
         Ok(Self {
             store: Arc::new(fs),
             rows_per_partition: DEFAULT_ROWS_PER_PARTITION,
+            held: held::Shelf::default(),
         })
+    }
+
+    /// The staged files kept in the same object store (see [`stage`]).
+    #[must_use]
+    pub fn stages(&self) -> stage::StageStore {
+        stage::StageStore::new(Arc::clone(&self.store))
+    }
+
+    /// Keeps `batch` in memory and readable with [`Self::read`] under the
+    /// path of the returned [`held::Held`], until that is dropped.
+    #[must_use]
+    pub fn hold(&self, batch: RecordBatch) -> held::Held {
+        self.held.hold(batch)
     }
 
     /// Sets the row target per partition (at least 1).
@@ -167,6 +192,9 @@ impl PartitionStore {
     /// # Errors
     /// When the object is missing or not valid Parquet.
     pub async fn read(&self, path: &str) -> SfResult<Vec<RecordBatch>> {
+        if held::is_held(path) {
+            return self.held.read(path);
+        }
         let bytes = self
             .store
             .get(&ObjectPath::from(path))
@@ -186,11 +214,15 @@ impl PartitionStore {
 }
 
 /// Min, max and null count of one column, for any Arrow type that can be
-/// ordered. Types that cannot be compared get no min/max.
+/// ordered. Types that cannot be compared get no min/max, and neither does a
+/// struct: a `VARIANT`, `OBJECT` or `ARRAY` is one (ADR 0012), and the order
+/// of its text is not the order of its values.
 fn column_stats(name: &str, col: &ArrayRef) -> ColumnStats {
     let null_count = u64::try_from(col.null_count()).unwrap_or(u64::MAX);
+    let ordered = !matches!(col.data_type(), arrow::datatypes::DataType::Struct(_));
     let extremes = arrow::array::make_comparator(col, col, SortOptions::default())
         .ok()
+        .filter(|_| ordered)
         .and_then(|cmp| {
             let mut non_null = (0..col.len()).filter(|&i| col.is_valid(i));
             let first = non_null.next()?;
@@ -246,6 +278,32 @@ mod tests {
             ],
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_struct_column_has_a_null_count_and_no_min_or_max() {
+        use arrow::array::StructArray;
+        use arrow::datatypes::Fields;
+
+        let fields = Fields::from(vec![Field::new("variant", DataType::Utf8, true)]);
+        let texts = StringArray::from(vec![Some("2"), None, Some("10")]);
+        let nulls = texts.nulls().cloned();
+        let column = StructArray::new(fields.clone(), vec![Arc::new(texts) as ArrayRef], nulls);
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "v",
+            DataType::Struct(fields),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(column)]).unwrap();
+        let store = PartitionStore::in_memory();
+        let parts = store.write(&batch).await.unwrap();
+        let stats = &parts[0].columns[0];
+        assert_eq!(
+            (stats.min.as_deref(), stats.max.as_deref(), stats.null_count),
+            (None, None, 1)
+        );
+        let read = store.read(&parts[0].path).await.unwrap();
+        assert_eq!(read[0].column(0).null_count(), 1);
     }
 
     #[tokio::test]

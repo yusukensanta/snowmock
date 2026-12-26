@@ -1,0 +1,643 @@
+//! Dates, times, timestamps and binary inside a `VARIANT`, with the answers
+//! that Snowflake gave on 2026-12-25 (docs/internals/semi-structured.md).
+
+#![allow(clippy::unwrap_used, clippy::panic, missing_docs)]
+
+use std::sync::Arc;
+
+use snowmock_core::{Timestamp, Value, VirtualClock};
+use snowmock_service::{Credentials, RequestedContext, Service};
+
+/// A session in Los Angeles with the table `td`, which has a value of each type.
+fn session() -> (Service, String) {
+    let clock = VirtualClock::starting_at(Timestamp::from_micros(0));
+    let svc = Service::new(Arc::new(clock));
+    let login = || {
+        svc.login(
+            &Credentials {
+                account: Some("acme".into()),
+                user: Some("alice".into()),
+            },
+            &RequestedContext {
+                database: Some("db".into()),
+                schema: Some("public".into()),
+                ..RequestedContext::default()
+            },
+        )
+        .unwrap()
+        .session_token
+    };
+    svc.execute(&login(), "create database db").unwrap();
+    let token = login();
+    for sql in [
+        "alter session set timezone = 'America/Los_Angeles'",
+        "create table td (d variant, t variant, n variant, z variant, l variant, b variant)",
+        "insert into td select to_variant('2024-02-29'::date), to_variant('01:02:03.5'::time), to_variant('2024-02-29 01:02:03.5'::timestamp_ntz), to_variant('2024-02-29 01:02:03.5 +0100'::timestamp_tz), to_variant('2024-02-29 01:02:03.5'::timestamp_ltz), to_variant('00FF'::binary)",
+    ] {
+        svc.execute(&token, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.error));
+    }
+    (svc, token)
+}
+
+/// The rows of `sql`, `;` between them and `|` between cells (`-`: NULL), with
+/// JSON on one line; or the error's code and message.
+fn answer(svc: &Service, token: &str, sql: &str) -> String {
+    let out = match svc.execute(token, sql) {
+        Ok(out) => out,
+        Err(e) => return format!("{} {}", e.error.code, e.error.message),
+    };
+    let cell = |v: &Value| match v {
+        Value::Null => "-".to_string(),
+        Value::Text(t) => t.replace("\n  ", "").replace('\n', ""),
+        Value::Boolean(b) => if *b { "T" } else { "F" }.to_string(),
+        other => format!("{other:?}"),
+    };
+    let row = |r: &Vec<Value>| r.iter().map(cell).collect::<Vec<_>>().join("|");
+    out.rows.iter().map(row).collect::<Vec<_>>().join(";")
+}
+
+fn check(statements: &[(&str, &str)]) {
+    let (svc, token) = session();
+    let mut wrong = Vec::new();
+    for (sql, want) in statements {
+        let got = answer(&svc, &token, sql);
+        if got != *want {
+            wrong.push(format!("{sql}\n   got  {got}\n   want {want}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn values_keep_their_type() {
+    check(&[
+        (
+            "select d, t, n, z, l, b from td",
+            r#""2024-02-29"|"01:02:03"|"2024-02-29 01:02:03.500"|"2024-02-29 01:02:03.500 +0100"|"2024-02-29 01:02:03.500 -0800"|"00FF""#,
+        ),
+        (
+            "select typeof(d), typeof(t), typeof(n), typeof(z), typeof(l), typeof(b) from td",
+            "DATE|TIME|TIMESTAMP_NTZ|TIMESTAMP_TZ|TIMESTAMP_LTZ|BINARY",
+        ),
+        (
+            "select d::array, to_json(n), to_json(object_construct('d', d, 'b', b)), to_json(array_construct('2024-02-29 01:02:03.5'::timestamp_ltz)) from td",
+            r#"["2024-02-29"]|"2024-02-29 01:02:03.500"|{"b":"00FF","d":"2024-02-29"}|["2024-02-29 01:02:03.500 -0800"]"#,
+        ),
+        (
+            "select typeof(get(array_construct(d), 0)), typeof(get(parse_json(to_json(array_construct(d))), 0)), coalesce(d, 'x'), d || 'x' from td",
+            "DATE|VARCHAR|2024-02-29|2024-02-29x",
+        ),
+        (
+            "select to_variant('2024-02-29 01:02:03.123456789'::timestamp_ntz)::timestamp_ntz = '2024-02-29 01:02:03.123456789'::timestamp_ntz, to_variant('01:02:03.123456789'::time), to_variant('12024-02-29'::date), to_variant('0001-01-01'::date)",
+            r#"T|"01:02:03"|"12024-02-29"|"0001-01-01""#,
+        ),
+        (
+            "select 'NaN'::float::variant, 'inf'::float::variant, typeof('NaN'::float::variant)",
+            "NaN|Infinity|DOUBLE",
+        ),
+        (
+            "select parse_json('@d1')",
+            "100069 Error parsing JSON: invalid character outside of a string: '@', pos 1",
+        ),
+    ]);
+}
+
+#[test]
+fn only_timestamps_are_cast_to_each_other() {
+    check(&[
+        (
+            "select d::date::varchar, t::time::varchar, n::timestamp_ntz::varchar, l::timestamp_ltz::varchar, b::binary::varchar from td",
+            "2024-02-29|01:02:03|2024-02-29 01:02:03.500|2024-02-29 01:02:03.500 -0800|00FF",
+        ),
+        (
+            "select d::varchar, t::varchar, n::varchar, z::varchar, l::varchar, b::varchar from td",
+            "2024-02-29|01:02:03|2024-02-29 01:02:03.500|2024-02-29 01:02:03.500 +0100|2024-02-29 01:02:03.500 -0800|00FF",
+        ),
+        (
+            "select n::timestamp_ltz::varchar, z::timestamp_ntz::varchar, z::timestamp_ltz::varchar, l::timestamp_ntz::varchar from td",
+            "2024-02-29 01:02:03.500 -0800|2024-02-29 01:02:03.500|2024-02-28 16:02:03.500 -0800|2024-02-29 01:02:03.500",
+        ),
+        // To TIMESTAMP_TZ, at the session's offset.
+        (
+            "select to_variant(n::timestamp_tz), to_variant(l::timestamp_tz), to_variant(z::timestamp_tz), to_variant(parse_json('1700000000')::timestamp_tz) from td",
+            r#""2024-02-29 01:02:03.500 -0800"|"2024-02-29 01:02:03.500 -0800"|"2024-02-29 01:02:03.500 +0100"|"2023-11-14 14:13:20.000 -0800""#,
+        ),
+        (
+            "select d::timestamp_ntz from td",
+            "100071 Failed to cast variant value \"2024-02-29\" to TIMESTAMP_NTZ",
+        ),
+        (
+            "select d::timestamp_ltz from td",
+            "100071 Failed to cast variant value \"2024-02-29\" to TIMESTAMP_LTZ",
+        ),
+        (
+            "select d::timestamp_tz from td",
+            "100071 Failed to cast variant value \"2024-02-29\" to TIMESTAMP_TZ",
+        ),
+        (
+            "select d::time from td",
+            "100071 Failed to cast variant value \"2024-02-29\" to TIME",
+        ),
+        (
+            "select n::date from td",
+            "100071 Failed to cast variant value \"2024-02-29 01:02:03.500\" to DATE",
+        ),
+        (
+            "select n::time from td",
+            "100071 Failed to cast variant value \"2024-02-29 01:02:03.500\" to TIME",
+        ),
+        (
+            "select z::date from td",
+            "100071 Failed to cast variant value \"2024-02-29 01:02:03.500 +0100\" to DATE",
+        ),
+        (
+            "select l::date from td",
+            "100071 Failed to cast variant value \"2024-02-29 01:02:03.500 -0800\" to DATE",
+        ),
+        (
+            "select t::timestamp_ntz from td",
+            "100071 Failed to cast variant value \"01:02:03\" to TIMESTAMP_NTZ",
+        ),
+        (
+            "select t::date from td",
+            "100071 Failed to cast variant value \"01:02:03\" to DATE",
+        ),
+        (
+            "select b::int from td",
+            "100071 Failed to cast variant value \"00FF\" to FIXED",
+        ),
+        (
+            "select b::date from td",
+            "100071 Failed to cast variant value \"00FF\" to DATE",
+        ),
+        (
+            "select d::binary from td",
+            "100071 Failed to cast variant value \"2024-02-29\" to BINARY",
+        ),
+        (
+            "select d::boolean from td",
+            "100071 Failed to cast variant value \"2024-02-29\" to BOOLEAN",
+        ),
+        (
+            "select n::float from td",
+            "100071 Failed to cast variant value \"2024-02-29 01:02:03.500\" to REAL",
+        ),
+        (
+            "select d + 1 from td",
+            "100071 Failed to cast variant value \"2024-02-29\" to REAL",
+        ),
+    ]);
+}
+
+#[test]
+fn values_of_two_types_are_never_equal() {
+    check(&[
+        (
+            "select l = n, l = z, n = z, d = n, l > n, d < n, t < d, b > d from td",
+            "F|F|F|F|F|F|T|T",
+        ),
+        (
+            "select d = '2024-02-29'::date, n = '2024-02-29 01:02:03.5'::timestamp_ntz, z = '2024-02-29 01:02:03.5 +0100'::timestamp_tz, l = '2024-02-29 01:02:03.5'::timestamp_ltz, t = '01:02:03.5'::time from td",
+            "T|T|T|T|T",
+        ),
+        (
+            "select z = '2024-02-29 00:02:03.5 +0000'::timestamp_tz::variant, z = '2024-02-29 00:02:03.5 +0000'::timestamp_tz from td",
+            "T|T",
+        ),
+        (
+            "select d = 1, d = 'x', parse_json('\"2024-02-29\"') = d::date from td",
+            "F|F|T",
+        ),
+        (
+            "select d = '2024-02-29'::timestamp_ntz from td",
+            "100071 Failed to cast variant value \"2024-02-29\" to TIMESTAMP_NTZ",
+        ),
+        (
+            "select n = '2024-02-29'::date from td",
+            "100071 Failed to cast variant value \"2024-02-29 01:02:03.500\" to DATE",
+        ),
+        (
+            "select min(d), max(n) from td",
+            r#""2024-02-29"|"2024-02-29 01:02:03.500""#,
+        ),
+        (
+            "select array_contains('2024-02-29'::date::variant, array_construct(d)), array_contains('2024-02-29'::variant, array_construct(d)) from td",
+            "T|F",
+        ),
+    ]);
+}
+
+#[test]
+fn functions_ask_for_a_type_and_give_it() {
+    check(&[
+        (
+            "select is_date(d), is_date_value(d), is_date(n), is_timestamp_ntz(n), is_timestamp_ltz(l), is_timestamp_tz(z), is_timestamp_ntz(l), is_time(t), is_binary(b), is_date(null), is_varchar(d), is_date(parse_json('\"2024-01-01\"')) from td",
+            "T|T|F|T|T|T|F|T|T|-|F|F",
+        ),
+        (
+            "select as_date(d)::varchar, as_date(n), as_time(t)::varchar, as_timestamp_ntz(n)::varchar, as_timestamp_ltz(l)::varchar, to_variant(as_timestamp_tz(z)), as_binary(b)::varchar, as_date(parse_json('\"2024-01-01\"')) from td",
+            "2024-02-29|-|01:02:03|2024-02-29 01:02:03.500|2024-02-29 01:02:03.500 -0800|\"2024-02-29 01:02:03.500 +0100\"|00FF|-",
+        ),
+        (
+            "select date_trunc('month', n) from td",
+            "002016 SQL compilation error: Function DATE_TRUNC does not support VARIANT argument type",
+        ),
+        (
+            "select year(d) from td",
+            "002016 SQL compilation error: Function EXTRACT does not support VARIANT argument type",
+        ),
+    ]);
+}
+
+#[test]
+fn values_meet_other_types() {
+    let (svc, token) = session();
+    let code = |sql: &str| {
+        let answer = answer(&svc, &token, sql);
+        answer.split(' ').next().unwrap_or_default().to_string()
+    };
+    for (sql, want) in [
+        ("select to_json('2024-02-29'::date)", "001044"),
+        ("select object_agg('k', '2024-02-29'::date)", "001044"),
+        (
+            "select array_contains('2024-02-29'::date, array_construct('2024-02-29'::date))",
+            "001044",
+        ),
+        ("select '2024-02-29'::date::object", "001007"),
+        ("select coalesce(d, '00'::binary) from td", "001038"),
+        ("select b = '00FF'::binary from td", "001038"),
+        ("select coalesce(d, '01:00'::time) from td", "100071"),
+        ("select sum(d) from td", "100071"),
+        (
+            "select d from td union all select '2024-01-01'::date",
+            "001790",
+        ),
+        (
+            "create table te (d date, n timestamp_ntz, l timestamp_ltz, t time)",
+            "Table",
+        ),
+        ("insert into te (d) select n from td", "100071"),
+        ("insert into td (d) select '2024-02-29'::date", "002023"),
+    ] {
+        assert_eq!(code(sql), want, "{sql}");
+    }
+    check(&[
+        (
+            "select coalesce(d, '2024-01-01'::date)::varchar, array_to_string(array_construct('2024-02-29'::date, '00FF'::binary), ',') from td",
+            "2024-02-29|2024-02-29,00FF",
+        ),
+        (
+            "select to_json(array_agg('2024-02-29 01:02:03.5'::timestamp_ltz))",
+            r#"["2024-02-29 01:02:03.500 -0800"]"#,
+        ),
+        (
+            "select f.value, typeof(f.value) from td, lateral flatten(array_construct(d, b)) f order by f.index",
+            r#""2024-02-29"|DATE;"00FF"|BINARY"#,
+        ),
+        (
+            "select count(*) from td where l in ('2024-02-29 01:02:03.5'::timestamp_ltz)",
+            "Number { unscaled: 1, scale: 0 }",
+        ),
+        (
+            "create table te (d date, n timestamp_ntz, l timestamp_ltz, t time)",
+            "Table TE successfully created.",
+        ),
+        (
+            "insert into te select d, n, l, t from td",
+            "Number { unscaled: 1, scale: 0 }",
+        ),
+        (
+            "select d::varchar, n::varchar, l::varchar, t::varchar from te",
+            "2024-02-29|2024-02-29 01:02:03.500|2024-02-29 01:02:03.500 -0800|01:02:03",
+        ),
+        (
+            "select n, d from td group by n, d",
+            r#""2024-02-29 01:02:03.500"|"2024-02-29""#,
+        ),
+    ]);
+}
+
+#[test]
+fn a_timestamp_ltz_beside_a_date_is_printed_in_the_sessions_zone() {
+    let want = r#""2024-02-29 01:02:03.500 -0800"|TIMESTAMP_LTZ"#;
+    check(&[
+        (
+            "select x, typeof(x) from (select to_variant(coalesce('2024-02-29 01:02:03.5'::timestamp_ltz, '2024-01-01'::date)) x)",
+            want,
+        ),
+        (
+            "select to_variant(x), typeof(to_variant(x)) from (select '2024-02-29 01:02:03.5'::timestamp_ltz x union all select '2024-01-01'::date) order by x",
+            r#""2024-01-01 00:00:00.000 -0800"|TIMESTAMP_LTZ;"2024-02-29 01:02:03.500 -0800"|TIMESTAMP_LTZ"#,
+        ),
+        (
+            "select to_json(array_agg(x) within group (order by x)) from (select '2024-02-29 01:02:03.5'::timestamp_ltz x union all select '2024-01-01'::date)",
+            r#"["2024-01-01 00:00:00.000 -0800","2024-02-29 01:02:03.500 -0800"]"#,
+        ),
+        (
+            "alter session set timezone = 'Africa/Monrovia'",
+            "Statement executed successfully.",
+        ),
+        // 44 minutes and 30 seconds.
+        (
+            "select to_variant('1970-01-01 00:00:00'::timestamp_ltz)",
+            r#""1970-01-01 00:00:00.000 -0044""#,
+        ),
+    ]);
+}
+
+#[test]
+fn a_variant_beside_a_timestamp_tz_becomes_one() {
+    check(&[(
+        "select to_variant(coalesce(z, '2024-01-01 00:00:00 +0100'::timestamp_tz)), to_variant(iff(false, '2024-01-01 00:00:00 +0100'::timestamp_tz, n)) from td",
+        r#""2024-02-29 01:02:03.500 +0100"|"2024-02-29 01:02:03.500 -0800""#,
+    )]);
+}
+
+#[test]
+fn functions_of_text_read_dates_and_refuse_binary() {
+    check(&[
+        (
+            "select parse_json('2024-01-01'::date)",
+            "100069 Error parsing JSON: garbage in the numeric literal: 2024-01-01 , pos 11",
+        ),
+        (
+            "select to_json(split('2024-01-02'::date, '-')), to_json(strtok_to_array('2024-01-02'::date, '-'))",
+            r#"["2024","01","02"]|["2024","01","02"]"#,
+        ),
+    ]);
+    let (svc, token) = session();
+    for sql in [
+        "select parse_json('3132'::binary)",
+        "select split('00FF'::binary, '0')",
+    ] {
+        assert!(answer(&svc, &token, sql).starts_with("001044 "), "{sql}");
+    }
+}
+
+#[test]
+fn the_first_branch_of_a_set_operation_decides() {
+    check(&[
+        (
+            "create table ex (x binary, s varchar(2), n int, v variant, d date)",
+            "Table EX successfully created.",
+        ),
+        (
+            "insert into ex select '50'::binary, '50', 1, parse_json('\"50\"'), '2024-01-01'::date",
+            "Number { unscaled: 1, scale: 0 }",
+        ),
+        ("select s from ex union all select v from ex", "50;50"),
+        ("select s from ex union select v from ex", "50"),
+        ("select s from ex except select v from ex", ""),
+        (
+            "select s from ex union all select v from ex union all select s from ex",
+            "50;50;50",
+        ),
+        (
+            "select b from (select true b union all select parse_json('false')) order by b desc",
+            "T;F",
+        ),
+        (
+            "select d::varchar from (select d from ex union all select v from ex) order by d",
+            "1970-01-01;2024-01-01",
+        ),
+        (
+            "select v::date::varchar from (select v::date v from ex union all select v from ex)",
+            "1970-01-01;1970-01-01",
+        ),
+        (
+            "select typeof(r) from (select n r from ex union all select v from ex) order by 1",
+            "INTEGER;VARCHAR",
+        ),
+        (
+            "select typeof(r) from (select 1.5::float r union all select v from ex) order by 1",
+            "DOUBLE;VARCHAR",
+        ),
+        ("select v from ex except select n from ex", "\"50\""),
+        ("select v from ex except select null", "\"50\""),
+        ("select n from ex intersect select parse_json('1')", "1"),
+    ]);
+}
+
+#[test]
+fn a_variant_and_a_type_it_does_not_mix_with() {
+    let (svc, token) = session();
+    for sql in [
+        "create table ex (x binary, s varchar(2), n int, v variant, d date)",
+        "insert into ex select '50'::binary, '50', 1, parse_json('\"50\"'), '2024-01-01'::date",
+    ] {
+        svc.execute(&token, sql).unwrap();
+    }
+    for (sql, later, before) in [
+        (
+            "select v from ex except select s from ex",
+            "VARCHAR(2)",
+            "VARIANT",
+        ),
+        (
+            "select v from ex intersect select d from ex",
+            "DATE",
+            "VARIANT",
+        ),
+        (
+            "select x from ex except select v from ex",
+            "VARIANT",
+            "BINARY(8388608)",
+        ),
+        (
+            "select v from ex intersect select x from ex",
+            "BINARY(8388608)",
+            "VARIANT",
+        ),
+        (
+            "select v from ex union all select '2024-01-01'::date",
+            "DATE",
+            "VARIANT",
+        ),
+        (
+            "select v from ex union all select s from ex",
+            "VARCHAR(2)",
+            "VARIANT",
+        ),
+        (
+            "select null union all select v from ex union all select s from ex",
+            "VARCHAR(2)",
+            "VARIANT",
+        ),
+    ] {
+        assert_eq!(
+            answer(&svc, &token, sql),
+            format!(
+                "001790 SQL compilation error:\ninconsistent data type for result columns for set operator input branches, expected {later}, got {before}"
+            ),
+            "{sql}"
+        );
+    }
+    let not = |value: &str, got: &str, expected: &str| {
+        format!(
+            "001038 SQL compilation error:\nCan not convert parameter '{value}' of type [{got}] into expected type [{expected}]"
+        )
+    };
+    for (sql, want) in [
+        ("select count(*) from ex where v in (select x from ex)", not("ANY(SELECT ...)", "BINARY(8388608)", "VARIANT")),
+        ("select count(*) from ex where x in (select v from ex)", not("ANY(SELECT ...)", "VARIANT", "BINARY(8388608)")),
+        ("select lag(x, 1, v) over (order by n) from ex", not("EX.V", "VARIANT", "BINARY(8388608)")),
+        ("select lag(v, 1, x) over (order by n) from ex", not("EX.X", "BINARY(8388608)", "VARIANT")),
+        ("select concat(v, x) from ex", "001044 SQL compilation error: error line 0 at position 0\nInvalid argument types for function 'CONCAT': (VARIANT, BINARY(8388608))".to_string()),
+        ("select v like x from ex", "001044 SQL compilation error: error line 0 at position 0\nInvalid argument types for function 'LIKE': (VARIANT, BINARY(8388608))".to_string()),
+    ] {
+        assert_eq!(answer(&svc, &token, sql), want, "{sql}");
+    }
+}
+
+#[test]
+fn what_is_above_a_set_operation_sees_its_variant() {
+    check(&[
+        (
+            "select r from (select 10 r union all select parse_json('9')) order by r",
+            "9;10",
+        ),
+        (
+            "select max(r), min(r) from (select 10 r union all select parse_json('9'))",
+            "10|9",
+        ),
+        (
+            "select sum(r) from (select 10 r union all select parse_json('9'))",
+            "SNOWMOCK-0001 calculating with a column that starts as a number and is a VARIANT in a later branch of a UNION, EXCEPT or INTERSECT (write the first as x::VARIANT) is not supported by snowmock yet",
+        ),
+        (
+            "with q as (select 1 r union all select parse_json('1e0')) select count(*)::varchar from q group by r",
+            "2",
+        ),
+        (
+            "select count(*)::varchar from (select distinct r from (select 1 r union all select parse_json('1e0')))",
+            "1",
+        ),
+        (
+            "select coalesce(r, 0) from (select 10 r union all select parse_json('9')) where r = 10",
+            "SNOWMOCK-0001 calculating with a column that starts as a number and is a VARIANT in a later branch of a UNION, EXCEPT or INTERSECT (write the first as x::VARIANT) is not supported by snowmock yet",
+        ),
+        (
+            "select abs(q) from (select r q from (select 10 r union all select parse_json('9.5')))",
+            "SNOWMOCK-0001 calculating with a column that starts as a number and is a VARIANT in a later branch of a UNION, EXCEPT or INTERSECT (write the first as x::VARIANT) is not supported by snowmock yet",
+        ),
+        (
+            "select distinct a.r::int from (select '5'::variant r) a, (select 10 r union all select parse_json('9.5')) b",
+            "Number { unscaled: 5, scale: 0 }",
+        ),
+        (
+            "select nvl(r, 0) from (select 10 r union all select parse_json('null'))",
+            "SNOWMOCK-0001 calculating with a column that starts as a number and is a VARIANT in a later branch of a UNION, EXCEPT or INTERSECT (write the first as x::VARIANT) is not supported by snowmock yet",
+        ),
+        (
+            "select coalesce(r, 0), abs(r) from (select 10::variant r union all select parse_json('9.5')) order by r",
+            "9.5|Float(9.5);10|Float(10.0)",
+        ),
+        (
+            "select r + 1 from (select 10 r union all select parse_json('9')) where r = 10",
+            "SNOWMOCK-0001 calculating with a column that starts as a number and is a VARIANT in a later branch of a UNION, EXCEPT or INTERSECT (write the first as x::VARIANT) is not supported by snowmock yet",
+        ),
+        (
+            "select sum(r), max(r + 1) from (select parse_json('9') r union all select 10)",
+            "Float(19.0)|Float(11.0)",
+        ),
+        (
+            "select row_number() over (order by r)::varchar, r from (select 10 r union all select parse_json('9')) order by r",
+            "1|9;2|10",
+        ),
+    ]);
+}
+
+#[test]
+fn a_set_operation_casts_to_its_first_branch() {
+    check(&[
+        (
+            "create table ex (o object, s varchar(2), n int, v variant)",
+            "Table EX successfully created.",
+        ),
+        (
+            "insert into ex select {'a':1}, '50', 1, parse_json('5')",
+            "Number { unscaled: 1, scale: 0 }",
+        ),
+        (
+            "select typeof(r), r from (select n r from ex intersect select parse_json('1'))",
+            "INTEGER|1",
+        ),
+        (
+            "select r from (select n r from ex except select parse_json('2')) where r = 1",
+            "1",
+        ),
+        ("select true except select parse_json('\"true\"')", ""),
+        ("select true intersect select parse_json('\"true\"')", "T"),
+        (
+            "select true except select parse_json('\"abc\"')",
+            "100071 Failed to cast variant value \"abc\" to BOOLEAN",
+        ),
+        (
+            "select s from ex union all select parse_json('[1]')",
+            "100078 String '[1]' is too long and would be truncated",
+        ),
+        (
+            "select 'a' r union all select parse_json('\"bcd\"')",
+            "100078 String 'bcd' is too long and would be truncated",
+        ),
+        (
+            "select to_json(r) from (select [1] r union all select parse_json('5')) order by 1",
+            "[1];[5]",
+        ),
+        ("select [5] r intersect select parse_json('5')", "[5]"),
+        (
+            "select to_json(r) from (select {'a':1} r union all select parse_json('{\"b\":2}')) order by 1",
+            "{\"a\":1};{\"b\":2}",
+        ),
+        (
+            "select {'a':1} r except select parse_json('5')",
+            "100071 Failed to cast variant value 5 to OBJECT",
+        ),
+        (
+            "select o from ex union all select v from ex",
+            "100071 Failed to cast variant value 5 to OBJECT",
+        ),
+    ]);
+}
+
+#[test]
+fn set_operations_of_set_operations_see_their_variant() {
+    const THREE: &str =
+        "(select 10 r union all select parse_json('9.5') union all select parse_json('2'))";
+    const TWO: &str = "(select 10 r union all select parse_json('9.5'))";
+    const REFUSED: &str = "SNOWMOCK-0001 calculating with a column that starts as a number and is a VARIANT in a later branch of a UNION, EXCEPT or INTERSECT (write the first as x::VARIANT) is not supported by snowmock yet";
+    let (svc, t) = session();
+    for (sql, want) in [
+        (format!("select r from {THREE} order by r"), "2;9.5;10"),
+        (format!("select max(r), min(r) from {THREE}"), "10|2"),
+        (
+            "select count(*) from (select 10 r union select parse_json('10.0') union select parse_json('1e1'))".into(),
+            "Number { unscaled: 1, scale: 0 }",
+        ),
+        (
+            format!("with q as {TWO} select max(r) from (select r from q union all select r from q)"),
+            "10",
+        ),
+        (
+            "select max(r) from ((select 10 r intersect select parse_json('10')) union all select parse_json('9.5'))".into(),
+            "10",
+        ),
+        (format!("select r from {THREE} where r = 10"), "10"),
+        (format!("select abs((select min(r) from {TWO}))"), REFUSED),
+        (format!("select coalesce((select min(r) from {TWO}), 0)"), REFUSED),
+        (format!("select iff(true, (select min(r) from {TWO}), 0)"), REFUSED),
+        (format!("select round((select min(r) from {TWO}), 1)"), REFUSED),
+        (format!("select abs(coalesce(r, r)) from {TWO}"), REFUSED),
+        (
+            format!("select a.m, b.m from (select max(r) m from {TWO} q) a, (select sum(r::float) m from (select 1.5 r) q) b"),
+            "10|Float(1.5)",
+        ),
+        (
+            format!("select coalesce(q.r, 5) from (select count(*) r from {TWO} q where q.r > 1) q"),
+            "Number { unscaled: 2, scale: 0 }",
+        ),
+    ] {
+        assert_eq!(answer(&svc, &t, &sql), want, "{sql}");
+    }
+}

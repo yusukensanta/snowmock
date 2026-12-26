@@ -11,7 +11,7 @@
 //! | BOOLEAN         | `"1"` or `"0"`                                   | `"1"`                    |
 //! | DATE            | days since 1970-01-01                            | `"19700"`                |
 //! | TIME(s)         | seconds since midnight with `s` digits           | `"3600.500"`             |
-//! | `TIMESTAMP_NTZ/LTZ` | seconds since the epoch with `s` digits      | `"1700000000.123"`       |
+//! | `TIMESTAMP_NTZ/LTZ` | seconds since the epoch with `s` digits, negative before it | `"-0.500"` |
 //! | `TIMESTAMP_TZ`  | as above, a space, then offset minutes + 1440    | `"1700000000.000 1980"`  |
 //! | BINARY          | upper-case hex                                   | `"CAFE"`                 |
 //! | TEXT, VARIANT…  | the text itself (JSON text for semi-structured)  | `"{\"a\":1}"`            |
@@ -59,36 +59,25 @@ pub fn date(days_since_epoch: i32) -> String {
     days_since_epoch.to_string()
 }
 
-/// Seconds-and-fraction form shared by TIME and the timestamps.
-///
-/// `nanos` is the sub-second part (0..1e9) of a value whose whole seconds are
-/// `seconds`; for negative instants Snowflake still uses a non-negative fraction
-/// that is added to `seconds` (floor division), which this function expects.
-fn seconds_with_fraction(seconds: i64, nanos: u32, scale: u8) -> String {
+/// `nanos` as seconds with `scale` decimal places, the form that TIME and the
+/// timestamps share: one signed number, so half a second before 1970 is
+/// `-0.500`. Digits beyond the scale are cut toward the past. Recorded on
+/// Snowflake 10.44 on 2026-12-25 for `TIMESTAMP_LTZ` (#461).
+fn seconds(nanos: i128, scale: u8) -> String {
     let scale = scale.min(9);
-    let mut out = seconds.to_string();
-    if scale > 0 {
-        let frac = nanos / 10u32.pow(9 - u32::from(scale));
-        let _ = write!(out, ".{frac:0>width$}", width = usize::from(scale));
-    }
-    out
+    fixed(nanos.div_euclid(10_i128.pow(9 - u32::from(scale))), scale)
 }
 
 /// TIME(scale): `nanos_since_midnight` in `0..86_400 * 10^9`.
 #[must_use]
 pub fn time(nanos_since_midnight: i64, scale: u8) -> String {
-    let secs = nanos_since_midnight.div_euclid(1_000_000_000);
-    // rem_euclid of a positive modulus is always in 0..1e9, so the cast is lossless.
-    let nanos = u32::try_from(nanos_since_midnight.rem_euclid(1_000_000_000)).unwrap_or(0);
-    seconds_with_fraction(secs, nanos, scale)
+    seconds(nanos_since_midnight.into(), scale)
 }
 
 /// `TIMESTAMP_NTZ` or `TIMESTAMP_LTZ`: nanoseconds since the Unix epoch (UTC).
 #[must_use]
 pub fn timestamp(nanos_since_epoch: i128, scale: u8) -> String {
-    let secs = nanos_since_epoch.div_euclid(1_000_000_000);
-    let nanos = u32::try_from(nanos_since_epoch.rem_euclid(1_000_000_000)).unwrap_or(0);
-    seconds_with_fraction(i64::try_from(secs).unwrap_or(i64::MAX), nanos, scale)
+    seconds(nanos_since_epoch, scale)
 }
 
 /// `TIMESTAMP_TZ`: the UTC instant, then the value's offset from UTC in minutes
@@ -153,8 +142,21 @@ mod tests {
         assert_eq!(timestamp(ts, 9), "1700000000.123456789");
         assert_eq!(timestamp(ts, 3), "1700000000.123");
         assert_eq!(timestamp(ts, 0), "1700000000");
-        // Half a second before the epoch: floor seconds, positive fraction.
-        assert_eq!(timestamp(-500_000_000, 3), "-1.500");
+        // Before the epoch, as recorded (#461).
+        for (nanos, scale, sent) in [
+            (-500_000_000, 9, "-0.500000000"),
+            (-500_000_000, 3, "-0.500"),
+            (-500_000_000, 0, "-1"),
+            (-1, 9, "-0.000000001"),
+            (-2_000_000_000, 0, "-2"),
+            (-2_000_000_000, 3, "-2.000"),
+            (-1_750_000_000, 3, "-1.750"),
+            (-1_000_400_000, 3, "-1.001"),
+            (-8_520_335_999_876_543_211, 9, "-8520335999.876543211"),
+        ] {
+            assert_eq!(timestamp(nanos, scale), sent);
+        }
+        assert_eq!(timestamp_tz(-500_000_000, 0, 3), "-0.500 1440");
         assert_eq!(timestamp_tz(ts, 540, 3), "1700000000.123 1980"); // +09:00
         assert_eq!(timestamp_tz(0, 0, 0), "0 1440"); // UTC
         assert_eq!(timestamp_tz(0, -480, 0), "0 960"); // -08:00
@@ -167,18 +169,14 @@ mod tests {
     }
 
     proptest! {
-        /// Decoding the way drivers do (seconds + fraction) gives back the input,
-        /// truncated to the column scale.
+        /// Decoding the way drivers do (one signed decimal) gives back the
+        /// input, cut to the column's scale.
         #[test]
-        fn timestamp_round_trips(nanos in -4_000_000_000_000_000_000_i128..4_000_000_000_000_000_000_i128, scale in 0u8..=9) {
+        fn timestamp_round_trips(nanos in -9_000_000_000_000_000_000_i128..9_000_000_000_000_000_000_i128, scale in 0u8..=9) {
             let s = timestamp(nanos, scale);
-            let (secs, frac) = match s.split_once('.') {
-                Some((a, b)) => (a.parse::<i128>().unwrap_or(0), b.parse::<i128>().unwrap_or(0)),
-                None => (s.parse::<i128>().unwrap_or(0), 0),
-            };
+            let digits: String = s.chars().filter(|c| *c != '.').collect();
             let unit = 10_i128.pow(9 - u32::from(scale));
-            let decoded = secs * 1_000_000_000 + frac * unit;
-            prop_assert_eq!(decoded, nanos.div_euclid(unit) * unit);
+            prop_assert_eq!(digits.parse::<i128>().ok(), Some(nanos.div_euclid(unit)));
         }
 
         #[test]

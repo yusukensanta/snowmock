@@ -573,10 +573,11 @@ fn output(select: &Select, sources: &[Source]) -> SfResult<Columns> {
 
 /// The alias of `item` if it is a name of its own: not that of a plain column,
 /// which only repeats the name of its input.
-fn own_alias(item: &SelectItem) -> Option<String> {
+pub(crate) fn own_alias(item: &SelectItem) -> Option<String> {
     match item {
         SelectItem::ExprWithAlias { expr, alias }
-            if column_ref(expr).is_none_or(|column| column.value != alias.value) =>
+            if column_ref(expr).is_none_or(|column| column.value != alias.value)
+                && !crate::flatten::is_column(expr) =>
         {
             Some(column_name(&alias.value).to_string())
         }

@@ -16,6 +16,7 @@ publish = false            # until the library API is stable
 # first crate starts using it: cargo warns about unused entries.
 snowmock-core = { path = "crates/core" }
 snowmock-catalog = { path = "crates/catalog" }
+snowmock-governance = { path = "crates/governance" }
 snowmock-sql = { path = "crates/sql" }
 snowmock-service = { path = "crates/service" }
 snowmock-exec = { path = "crates/exec" }
@@ -35,6 +36,7 @@ jiff-tzdb = "0.1"
 # runtime and server
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net"] }
 axum = "0.8"
+percent-encoding = "2"
 tower-http = { version = "0.7", features = ["trace", "compression-gzip", "decompression-gzip", "timeout"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

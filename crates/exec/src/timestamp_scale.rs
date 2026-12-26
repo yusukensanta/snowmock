@@ -45,7 +45,7 @@ struct TimestampScale {
     signature: Signature,
 }
 
-const NAME: &str = "snowmock_timestamp_scale";
+pub(crate) const NAME: &str = "snowmock_timestamp_scale";
 
 /// The scale argument, which the rewrite writes as a literal from 0 to 9.
 fn scale(arg: Option<&ScalarValue>) -> Result<u32> {

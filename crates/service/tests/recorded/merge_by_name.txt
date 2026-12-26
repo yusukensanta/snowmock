@@ -1,0 +1,89 @@
+> CREATE OR REPLACE TABLE ~b1 (id INT, x INT, y VARCHAR DEFAULT 'dy')
+ok
+
+> CREATE OR REPLACE TABLE ~b_less (id INT, x INT)
+ok
+
+> CREATE OR REPLACE TABLE ~b_more (id INT, x INT, y VARCHAR, z INT)
+ok
+
+> CREATE OR REPLACE TABLE ~b_other (id INT, x INT, z VARCHAR)
+ok
+
+> CREATE OR REPLACE TABLE ~b_case ("id" INT, "X" INT, y VARCHAR)
+ok
+
+> CREATE OR REPLACE TABLE ~b_type (y INT, x VARCHAR, id INT)
+ok
+
+> INSERT INTO ~b1 VALUES (1, 10, 'a')
+[{"#rows inserted":1}]
+
+> INSERT INTO ~b_less VALUES (1, 11), (2, 20)
+[{"#rows inserted":2}]
+
+> INSERT INTO ~b_more VALUES (1, 11, 'A', 0), (2, 20, 'B', 0)
+[{"#rows inserted":2}]
+
+> INSERT INTO ~b_other VALUES (1, 11, 'A'), (2, 20, 'B')
+[{"#rows inserted":2}]
+
+> INSERT INTO ~b_case VALUES (1, 11, 'A'), (2, 20, 'B')
+[{"#rows inserted":2}]
+
+> INSERT INTO ~b_type VALUES (5, '11', 1), (6, '20', 2)
+[{"#rows inserted":2}]
+
+> MERGE INTO ~b1 USING ~b_less s ON b1.id = s.id WHEN MATCHED THEN UPDATE ALL BY NAME
+ERR 2032 21000 SQL compilation error: error line 1 at position 0
+Column count mismatch in MERGE statement with ALL BY NAME subclause, source table has (2) columns but target table has (3).
+
+> MERGE INTO ~b1 USING ~b_less s ON b1.id = s.id WHEN NOT MATCHED THEN INSERT ALL BY NAME
+ERR 2032 21000 SQL compilation error: error line 1 at position 0
+Column count mismatch in MERGE statement with ALL BY NAME subclause, source table has (2) columns but target table has (3).
+
+> MERGE INTO ~b1 USING ~b_more s ON b1.id = s.id WHEN MATCHED THEN UPDATE ALL BY NAME
+ERR 2032 21000 SQL compilation error: error line 1 at position 0
+Column count mismatch in MERGE statement with ALL BY NAME subclause, source table has (4) columns but target table has (3).
+
+> MERGE INTO ~b1 USING ~b_more s ON b1.id = s.id WHEN NOT MATCHED THEN INSERT ALL BY NAME
+ERR 2032 21000 SQL compilation error: error line 1 at position 0
+Column count mismatch in MERGE statement with ALL BY NAME subclause, source table has (4) columns but target table has (3).
+
+> MERGE INTO ~b1 USING ~b_other s ON b1.id = s.id WHEN MATCHED THEN UPDATE ALL BY NAME
+ERR 2033 42601 SQL compilation error: error line 1 at position 0
+Missing column in MERGE statement with ALL BY NAME subclause, the column Y is in the target table but not the source.
+
+> MERGE INTO ~b1 USING ~b_other s ON b1.id = s.id WHEN NOT MATCHED THEN INSERT ALL BY NAME
+ERR 2033 42601 SQL compilation error: error line 1 at position 0
+Missing column in MERGE statement with ALL BY NAME subclause, the column Y is in the target table but not the source.
+
+> MERGE INTO ~b1 USING ~b_case s ON b1.id = s."id" WHEN MATCHED THEN UPDATE ALL BY NAME
+ERR 2033 42601 SQL compilation error: error line 1 at position 0
+Missing column in MERGE statement with ALL BY NAME subclause, the column ID is in the target table but not the source.
+
+> SELECT * FROM ~b1 ORDER BY id
+[{"ID":1,"X":10,"Y":"a"}]
+
+> MERGE INTO ~b1 USING ~b_type s ON b1.id = s.id WHEN MATCHED THEN UPDATE ALL BY NAME WHEN NOT MATCHED THEN INSERT ALL BY NAME
+[{"#rows inserted":1,"#rows updated":1}]
+
+> SELECT * FROM ~b1 ORDER BY id
+[{"ID":1,"X":11,"Y":"5"},{"ID":2,"X":20,"Y":"6"}]
+
+> MERGE INTO ~b1 USING (SELECT 3 AS id, 'q' AS y, 30 AS x) s ON b1.id = s.id WHEN MATCHED AND s.id = 3 THEN UPDATE ALL BY NAME WHEN NOT MATCHED AND s.x > 5 THEN INSERT ALL BY NAME
+[{"#rows inserted":1,"#rows updated":0}]
+
+> MERGE INTO ~b1 USING (SELECT 3 AS id, 'r' AS y, 31 AS x) s ON b1.id = s.id WHEN MATCHED AND s.id = 3 THEN UPDATE ALL BY NAME WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)
+[{"#rows inserted":0,"#rows updated":1}]
+
+> SELECT * FROM ~b1 ORDER BY id
+[{"ID":1,"X":11,"Y":"5"},{"ID":2,"X":20,"Y":"6"},{"ID":3,"X":31,"Y":"r"}]
+
+> MERGE INTO ~b1 USING (SELECT 3 AS id, 'r' AS y, 31 AS x, 5 AS x) s ON b1.id = s.id WHEN MATCHED THEN UPDATE ALL BY NAME
+ERR 2032 21000 SQL compilation error: error line 1 at position 0
+Column count mismatch in MERGE statement with ALL BY NAME subclause, source table has (4) columns but target table has (3).
+
+> UPDATE ~b1 SET ALL BY NAME FROM ~b_type s WHERE b1.id = s.id
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected 'ALL'.

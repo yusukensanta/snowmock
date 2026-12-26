@@ -1,0 +1,426 @@
+//! Parquet records as values. What they look like was recorded on Snowflake on
+//! 2026-12-25 with files of these columns that pyarrow wrote.
+
+use arrow::array::{
+    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array,
+    Float64Array, Int64Array, Int64Builder, ListBuilder, MapBuilder, RecordBatch, StringArray,
+    StringBuilder, StructArray, Time64MicrosecondArray, TimestampMicrosecondArray,
+    TimestampNanosecondArray, UInt64Array,
+};
+use arrow::datatypes::{DataType, Field};
+
+use super::*;
+
+/// 2026-12-25 06:07:08.123456 in microseconds.
+const MICROS: i64 = 1_798_178_828_123_456;
+
+fn file(columns: Vec<(&str, ArrayRef)>) -> Vec<u8> {
+    let columns = columns.into_iter().map(|(name, array)| (name, array, true));
+    let batch = RecordBatch::try_from_iter_with_nullable(columns).unwrap();
+    snowmock_storage::stage::write_parquet(&batch).unwrap()
+}
+
+/// A row of values of simple types, and one of NULLs.
+fn types() -> Vec<u8> {
+    let decimals = Decimal128Array::from(vec![Some(1250), None]);
+    let in_utc = TimestampMicrosecondArray::from(vec![Some(MICROS), None]).with_timezone("UTC");
+    file(vec![
+        (
+            "u64",
+            Arc::new(UInt64Array::from(vec![Some(1 << 63), None])),
+        ),
+        ("f32", Arc::new(Float32Array::from(vec![Some(0.1), None]))),
+        ("whole", Arc::new(Float64Array::from(vec![Some(3.0), None]))),
+        (
+            "dec",
+            Arc::new(decimals.with_precision_and_scale(10, 2).unwrap()),
+        ),
+        ("s", Arc::new(StringArray::from(vec![Some("x"), None]))),
+        ("date", Arc::new(Date32Array::from(vec![Some(20812), None]))),
+        (
+            "time_us",
+            Arc::new(Time64MicrosecondArray::from(vec![
+                Some(3_723_500_000),
+                None,
+            ])),
+        ),
+        (
+            "ts_us",
+            Arc::new(TimestampMicrosecondArray::from(vec![Some(MICROS), None])),
+        ),
+        ("ts_utc", Arc::new(in_utc)),
+        (
+            "ts_ns",
+            Arc::new(TimestampNanosecondArray::from(vec![
+                Some(MICROS * 1000),
+                None,
+            ])),
+        ),
+        (
+            "bin",
+            Arc::new(BinaryArray::from(vec![Some(b"ab".as_slice()), None])),
+        ),
+        ("b", Arc::new(BooleanArray::from(vec![Some(true), None]))),
+    ])
+}
+
+/// The columns `id`, `l` (a list), `s` (a struct with a struct) and `m` (a map).
+fn nested() -> Vec<u8> {
+    let mut l = ListBuilder::new(Int64Builder::new());
+    l.append_null();
+    l.append(true);
+    l.append_value([None]);
+    l.append_value([Some(1), None, Some(3)]);
+    let inner = StructArray::new(
+        vec![Field::new("i", DataType::Int64, true)].into(),
+        vec![Arc::new(Int64Array::from(vec![None, None, None, Some(5)]))],
+        Some(vec![false, false, true, true].into()),
+    );
+    let x = Int64Array::from(vec![None, Some(1), Some(1), None]);
+    let s = StructArray::new(
+        vec![
+            Field::new("x", DataType::Int64, true),
+            Field::new("O", inner.data_type().clone(), true),
+        ]
+        .into(),
+        vec![Arc::new(x), Arc::new(inner)],
+        Some(vec![false, true, true, true].into()),
+    );
+    let mut m = MapBuilder::new(None, StringBuilder::new(), Int64Builder::new());
+    m.append(false).unwrap();
+    m.append(true).unwrap();
+    m.keys().append_value("a");
+    m.values().append_null();
+    m.append(true).unwrap();
+    m.keys().append_value("k2");
+    m.values().append_value(2);
+    m.keys().append_value("k1");
+    m.values().append_value(1);
+    m.append(true).unwrap();
+    file(vec![
+        ("id", Arc::new(Int64Array::from(vec![1, 2, 3, 4]))),
+        ("l", Arc::new(l.finish())),
+        ("s", Arc::new(s)),
+        ("m", Arc::new(m.finish())),
+    ])
+}
+
+fn staged() -> Fixture {
+    let f = Fixture::new();
+    f.run("create stage p file_format = (type = parquet)");
+    f.run("create file format logical type = parquet use_logical_type = true");
+    f.run("create file format hex type = parquet binary_as_text = false");
+    f.run("create file format fast type = parquet use_vectorized_scanner = true");
+    f.put_bytes("PUT file:///t @p/types", "t.parquet", types());
+    f.put_bytes("PUT file:///n @p/nested", "n.parquet", nested());
+    f
+}
+
+const RECORDS: [&str; 4] = [
+    r#"{"id":1}"#,
+    r#"{"id":2,"l":[],"m":null,"s":{"x":1}}"#,
+    r#"{"id":3,"l":[null],"m":{"key_value":[{"key":"a"}]},"s":{"O":null,"x":1}}"#,
+    r#"{"id":4,"l":[1,null,3],"m":{"key_value":[{"key":"k2","value":2},{"key":"k1","value":1}]},"s":{"O":{"i":5}}}"#,
+];
+
+fn column(rows: &[Vec<String>], at: usize) -> Vec<&str> {
+    rows.iter().map(|row| row[at].as_str()).collect()
+}
+
+#[test]
+fn a_record_is_a_value() {
+    let f = staged();
+    let sql = "select to_json($1), $1:l is null, $1:m is null, $1:s.\"O\" is null \
+               from @p/nested order by $1:id::int";
+    let rows = f.texts(sql);
+    assert_eq!(column(&rows, 0), RECORDS);
+    let (yes, no) = ("Boolean(true)", "Boolean(false)");
+    assert_eq!(column(&rows, 1), [yes, no, no, no]);
+    assert_eq!(column(&rows, 2), [yes, no, no, no]);
+    assert_eq!(column(&rows, 3), [yes, yes, no, no]);
+
+    // Times and timestamps that aren't in UTC are the numbers of the file.
+    let simple = "{\"b\":true,\"bin\":\"ab\",\"date\":\"2026-12-25\",\"dec\":12.5,\
+                  \"f32\":1.000000014901161e-01,\"s\":\"x\",\"time_us\":3723500000,\
+                  \"ts_ns\":1798178828123456000,\"ts_us\":1798178828123456,\
+                  \"ts_utc\":\"2026-12-25 06:07:08.123456\",\"u64\":9223372036854775808,\
+                  \"whole\":3.000000000000000e+00}";
+    let sql = "select to_json($1) from @p/types order by metadata$file_row_number";
+    assert_eq!(f.texts(sql), [[simple], ["null"]]);
+}
+
+#[test]
+fn a_path_reads_nested_columns() {
+    let f = staged();
+    let sql = "select $1:s.x, $1:l[2]::int, $1:m.key_value[0].key::varchar, metadata$filename \
+               from @p/nested where $1:id::int in (2, 4) order by $1:id::int";
+    let nulls = ["NULL", "NULL"];
+    let file = "nested/n.parquet";
+    assert_eq!(
+        f.texts(sql),
+        [["1", nulls[0], nulls[1], file], ["NULL", "3", "k2", file]]
+    );
+    assert_eq!(f.texts("select count(*) from @p"), [["6"]]);
+    let sql = "select $1:id::int, f.value::int from @p/nested, lateral flatten(input => $1:l) f \
+               where f.value::int = 3";
+    assert_eq!(f.error(sql).code, "002028");
+    let sql = "select n.$1:id::int, f.value::int from @p/nested n, \
+               lateral flatten(input => n.$1:l) f where f.value::int = 3";
+    assert_eq!(f.texts(sql), [["4", "3"]]);
+}
+
+#[test]
+fn the_file_format_says_how_values_are_read() {
+    let f = staged();
+    let one = |item: &str, format: &str| {
+        let sql = format!(
+            "select {item}::varchar from @p/types (file_format => {format}) \
+             where metadata$file_row_number = 1"
+        );
+        f.svc.execute(&f.token, &sql).map_err(|e| e.error.code)
+    };
+    let text = |item: &str, format: &str| one(item, format).unwrap().rows[0][0].clone();
+    assert_eq!(text("$1:bin", "hex"), Value::text("6162"));
+    // A TIMESTAMP_LTZ can't be in a VARIANT here.
+    assert_eq!(one("$1:ts_utc", "logical").unwrap_err(), "SNOWMOCK-0001");
+    // Another column of the file doesn't matter.
+    let ts = "2026-12-25 06:07:08.123456";
+    assert_eq!(text("$1:ts_us", "logical"), Value::text(ts));
+    // This scanner gives other values.
+    assert_eq!(one("$1:s", "fast").unwrap_err(), "SNOWMOCK-0001");
+    let columns = vec![(
+        "ts",
+        Arc::new(TimestampMicrosecondArray::from(vec![MICROS, 0])) as ArrayRef,
+    )];
+    f.put_bytes("PUT file:///n @p/plain", "n.parquet", file(columns));
+    let sql = "select $1:ts::varchar, $1:ts::timestamp_ntz \
+               from @p/plain (file_format => logical) order by metadata$file_row_number desc";
+    assert_eq!(
+        column(&f.texts(sql), 0),
+        ["1970-01-01 00:00:00.000", "2026-12-25 06:07:08.123456"]
+    );
+    let e = f.error("select $2 from @p");
+    assert_eq!((e.code.as_str(), e.sqlstate.as_str()), ("002019", "0A000"));
+    assert!(e.message.contains("PARQUET file format"), "{}", e.message);
+    f.put("PUT file:///a.csv @s", "a.csv", "1\n");
+    let e = f.error("select count(*) from @s (file_format => hex)");
+    assert_eq!(e.code, "100152");
+    assert!(e.message.ends_with("line 0, column "), "{}", e.message);
+}
+
+#[test]
+fn copy_loads_whole_records() {
+    let f = staged();
+    let parquet = "FILE_FORMAT = (TYPE = PARQUET)";
+    f.run("create table v (v variant)");
+    let out = f.run(&format!("COPY INTO v FROM @p/nested {parquet}"));
+    assert_eq!(out.rows[0][2], number(4));
+    let rows = f.texts("select to_json(v) from v order by v:id::int");
+    assert_eq!(column(&rows, 0), RECORDS);
+    // A record of NULLs is JSON null.
+    f.run("create or replace table v (v variant)");
+    f.run(&format!("COPY INTO v FROM @p/types {parquet}"));
+    let sql = "select count(*) from v where v is not null and is_null_value(v)";
+    assert_eq!(f.texts(sql), [["1"]]);
+
+    f.run("create table two (a variant, b variant)");
+    f.run("create table o (o object)");
+    let copy = |t: &str| f.error(&format!("COPY INTO {t} FROM @p/nested {parquet}"));
+    assert_eq!(copy("two").code, "002019");
+    assert_eq!(copy("t").code, "002019");
+    assert_eq!(copy("o").code, "SNOWMOCK-0001");
+}
+
+#[test]
+fn copy_computes_expressions_over_records() {
+    let f = staged();
+    let parquet = "FILE_FORMAT = (TYPE = PARQUET)";
+    f.run("create table n (id number, l array, s object, m variant, x varchar, f varchar)");
+    f.run(&format!(
+        "COPY INTO n FROM (SELECT $1:id, $1:l, $1:s, $1:m, $1:s.x::int + 1, METADATA$FILENAME \
+         FROM @p/nested) {parquet}"
+    ));
+    let sql = "select id, to_json(l), to_json(s), m:key_value[0].key::varchar, x, f \
+               from n order by id";
+    let file = "nested/n.parquet";
+    let null = "NULL";
+    assert_eq!(
+        f.texts(sql),
+        [
+            ["1", null, null, null, null, file],
+            ["2", "[]", r#"{"x":1}"#, null, "2", file],
+            ["3", "[null]", r#"{"O":null,"x":1}"#, "a", "2", file],
+            ["4", "[1,null,3]", r#"{"O":{"i":5}}"#, "k2", null, file],
+        ]
+    );
+    // The same columns by name; those that aren't semi-structured beside them.
+    f.run("truncate table n");
+    f.run(&format!(
+        "COPY INTO n FROM @p/nested {parquet} MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE"
+    ));
+    let sql =
+        "select id, to_json(l), to_json(s), m is null, x from n where id in (1, 4) order by id";
+    assert_eq!(
+        f.texts(sql),
+        [
+            ["1", null, null, "Boolean(true)", null],
+            [
+                "4",
+                "[1,null,3]",
+                r#"{"O":{"i":5}}"#,
+                "Boolean(false)",
+                null
+            ],
+        ]
+    );
+    // A nested column that isn't read is in no one's way.
+    f.run(&format!(
+        "COPY INTO t (id) FROM (SELECT $1:id FROM @p/nested) {parquet}"
+    ));
+    assert_eq!(f.texts("select sum(id) from t"), [["10"]]);
+    f.run("create table u (a varchar, b number)");
+    f.run(&format!(
+        "COPY INTO u FROM (SELECT UPPER($1:s::varchar), $1:dec::number(10, 2) * 2 FROM @p/types) {parquet}"
+    ));
+    assert_eq!(
+        f.texts("select * from u where a is not null"),
+        [["X", "25"]]
+    );
+}
+
+#[test]
+fn a_value_keeps_its_kind_in_a_variant_column() {
+    let f = staged();
+    f.run("create table k (u64 variant, dec variant, s variant, b variant, date variant)");
+    f.run(
+        "COPY INTO k FROM @p/types FILE_FORMAT = (TYPE = PARQUET) \
+         MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE",
+    );
+    let sql = "select typeof(u64), typeof(dec), typeof(s), typeof(b), date::date::varchar from k \
+               where u64 is not null";
+    assert_eq!(
+        f.texts(sql),
+        [["INTEGER", "DECIMAL", "VARCHAR", "BOOLEAN", "2026-12-25"]]
+    );
+}
+
+#[test]
+fn columns_that_are_not_read_as_values_are_in_no_ones_way() {
+    let f = staged();
+    let all = "u64 variant, s variant, bin binary, ts_utc timestamp_ltz";
+    f.run(&format!("create table w ({all})"));
+    let logical = "FILE_FORMAT = (TYPE = PARQUET USE_LOGICAL_TYPE = TRUE BINARY_AS_TEXT = FALSE)";
+    // `ts_utc` can't be a value with USE_LOGICAL_TYPE, but it goes to a column of its own.
+    let by_name =
+        format!("COPY INTO w FROM @p/types {logical} MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE");
+    f.run(&by_name);
+    let by_item = format!(
+        "COPY INTO w FROM (SELECT $1:u64, $1:s::VARIANT, $1:bin, $1:ts_utc FROM @p/types) \
+         {logical} FORCE = TRUE"
+    );
+    f.run(&by_item);
+    let sql = "select typeof(u64), typeof(s), bin, ts_utc from w where s is not null";
+    let rows = f.run(sql).rows;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0], rows[1]);
+    let ts = Value::TimestampLtz(i128::from(MICROS) * 1000);
+    let kinds = [Value::text("INTEGER"), Value::text("VARCHAR")];
+    assert_eq!([&rows[0][..2], &rows[0][3..]], [&kinds[..], &[ts][..]]);
+    assert_eq!(f.texts("select count(*) from w where s is null"), [["2"]]);
+}
+
+#[test]
+fn the_vectorized_scanner_reads_plain_columns() {
+    let f = staged();
+    f.run("create table w (s variant, dec variant, bin variant)");
+    let fast = "FILE_FORMAT = (TYPE = PARQUET USE_VECTORIZED_SCANNER = TRUE)";
+    let sql = "select s, dec, bin, typeof(s) from w order by s is null, is_null_value(s)";
+    f.run(&format!(
+        "COPY INTO w FROM (SELECT $1:s, $1:dec, $1:bin FROM @p/types) {fast}"
+    ));
+    let null = "NULL";
+    let first = ["\"x\"", "12.5", "\"6162\"", "VARCHAR"];
+    assert_eq!(f.texts(sql), [first, [null, null, null, null]]);
+    // By name, NULL is JSON null (recorded).
+    f.run("truncate table w");
+    f.run(&format!(
+        "COPY INTO w FROM @p/types {fast} MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE"
+    ));
+    assert_eq!(
+        f.texts(sql),
+        [first, ["null", "null", "null", "NULL_VALUE"]]
+    );
+    f.run("create table l (l variant)");
+    for copy in [
+        format!("COPY INTO l FROM (SELECT $1:l FROM @p/nested) {fast}"),
+        format!("COPY INTO l FROM @p/nested {fast}"),
+    ] {
+        assert_eq!(f.error(&copy).code, "SNOWMOCK-0001", "{copy}");
+    }
+    let count = "select count(*) from @p/types (file_format => fast)";
+    assert_eq!(f.texts(count), [["2"]]);
+}
+
+#[test]
+fn only_the_keys_that_are_read_are_built() {
+    let f = staged();
+    // `ts_utc` can't be a value with this format, so a record that has it fails.
+    let from = "from @p/types (file_format => logical) t";
+    let one = [["x"]];
+    let whole = "SNOWMOCK-0001";
+    for item in [
+        "$1:s::varchar",
+        "t.$1:s::varchar",
+        "$1['s']::varchar",
+        "get($1, 's')::varchar",
+        "coalesce($1:s::varchar, $1:u64::varchar)",
+        "iff(t.$1:u64::varchar > '1', $1:s::varchar, 'no')",
+    ] {
+        let sql = format!("select {item} {from} where $1:u64 is not null");
+        assert_eq!(f.texts(&sql), one, "{item}");
+    }
+    assert_eq!(
+        f.texts(&format!(
+            "select $1:s::varchar {from} where $1:s is not null"
+        )),
+        one
+    );
+    for item in [
+        "$1",
+        "$1:s, $1",
+        "$1:ts_utc",
+        "to_json($1)",
+        "object_keys($1)",
+        "get_path($1, 's')",
+        "$1[t.$1:s::varchar]",
+    ] {
+        let e = f.error(&format!("select {item} {from}"));
+        assert_eq!(e.code, whole, "{item}: {}", e.message);
+    }
+    let sql = "select f.key from @p/types (file_format => logical) t, \
+               lateral flatten(input => t.$1) f";
+    assert!(f.error(sql).message.contains("ts_utc"));
+
+    f.run("create table k (s varchar, l variant)");
+    let logical = "FILE_FORMAT = (TYPE = PARQUET USE_LOGICAL_TYPE = TRUE)";
+    f.run(&format!(
+        "COPY INTO k (s) FROM (SELECT UPPER($1:s::VARCHAR) FROM @p/types) {logical}"
+    ));
+    assert_eq!(f.texts("select s from k where s is not null"), [["X"]]);
+    let all =
+        format!("COPY INTO k (l) FROM (SELECT TO_JSON($1) FROM @p/types) {logical} FORCE = TRUE");
+    assert!(f.error(&all).message.contains("ts_utc"));
+}
+
+#[test]
+fn a_record_without_the_keys_that_are_read_is_still_a_row() {
+    let f = staged();
+    assert_eq!(
+        f.texts("select count(*) from @p/types where $1:nope is null"),
+        [["2"]]
+    );
+    let sql = "select $1:nope, $1:id::int from @p/nested order by 2";
+    let rows = f.texts(sql);
+    assert_eq!(column(&rows, 0), ["NULL"; 4]);
+    assert_eq!(column(&rows, 1), ["1", "2", "3", "4"]);
+}
