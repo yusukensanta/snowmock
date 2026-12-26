@@ -160,3 +160,19 @@ def test_write_pandas_uploads_all_chunks_at_once(cur):
     assert write_pandas(cur.connection, df, "bulk", **options)[0]
     cur.execute('select count(*) from "bulk"')
     assert cur.fetchone() == (5,)
+
+
+def test_a_temporary_table_goes_with_the_session(cur, connect):
+    database, schema = cur.execute("select current_database(), current_schema()").fetchone()
+    where = {"database": database, "schema": schema}
+    cur.execute('create table "both" ("id" number)')
+    with connect(**where) as other:
+        own = other.cursor()
+        own.execute('create temporary table "both" ("id" number)')
+        write_pandas(other, pd.DataFrame({"id": [1, 2]}), "both")
+        options = {"auto_create_table": True, "table_type": "temp"}
+        write_pandas(other, pd.DataFrame({"id": [3]}), "made", **options)
+        assert own.execute('select sum("id") from "both"').fetchone() == (3,)
+        assert own.execute('select "id" from "made"').fetchall() == [(3,)]
+        assert [row[1] for row in cur.execute("show tables").fetchall()] == ["both"]
+    assert cur.execute('select count(*) from "both"').fetchone() == (0,)

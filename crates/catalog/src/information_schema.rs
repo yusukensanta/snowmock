@@ -521,9 +521,18 @@ fn constraint_row(columns: &'static [ViewColumn], t: &Table, c: &Constraint) -> 
         .at("LAST_ALTERED", c.created_on())
 }
 
+/// The tables of a database, also those that temporary ones hide, ordered by
+/// schema and name.
+fn all_tables(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Table>> {
+    let mut tables = store.tables(Some(database), None)?;
+    tables.extend(store.hidden_tables(database)?.into_iter().map(|(t, _)| t));
+    tables.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));
+    Ok(tables)
+}
+
 fn table_constraints(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
     let mut rows = Vec::new();
-    for t in store.tables(Some(database), None)? {
+    for t in all_tables(store, database)? {
         for c in &t.constraints {
             if !is_alive(store, c)? {
                 continue;
@@ -549,7 +558,7 @@ fn table_constraints(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<
 
 fn referential_constraints(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
     let mut rows = Vec::new();
-    for t in store.tables(Some(database), None)? {
+    for t in all_tables(store, database)? {
         for c in &t.constraints {
             let ConstraintKind::ForeignKey { table, key, .. } = &c.kind else {
                 continue;
@@ -625,8 +634,7 @@ fn relation_row(database: &str, schema: &str, name: &str) -> Row {
         ])
 }
 
-fn table_row(store: &dyn MetadataStore, t: &Table) -> SfResult<Row> {
-    let parts = store.partitions((&t.database, &t.schema, &t.name))?;
+fn table_row(t: &Table, parts: &[PartitionMeta]) -> Row {
     let sum = |of: fn(&PartitionMeta) -> u64| parts.iter().map(|p| i128::from(of(p))).sum::<i128>();
     let temporary = t.kind == TableKind::Temporary;
     let changed = t.changed.as_ref();
@@ -653,11 +661,11 @@ fn table_row(store: &dyn MetadataStore, t: &Table) -> SfResult<Row> {
         .optional("LAST_DDL_BY", changed.and_then(|c| c.ddl_by.as_deref()))
         .comment(t.comment.as_deref())
         .yes_no("IS_TEMPORARY", temporary);
-    Ok(if temporary {
+    if temporary {
         row
     } else {
         row.yes_no("IS_TRANSIENT", t.kind == TableKind::Transient)
-    })
+    }
 }
 
 /// The owner, times and comment of a view, for `TABLES` and `VIEWS`.
@@ -682,7 +690,11 @@ fn in_order(mut rows: Named) -> Vec<Row> {
 fn tables(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
     let mut rows: Named = Vec::new();
     for t in store.tables(Some(database), None)? {
-        let row = table_row(store, &t)?;
+        let row = table_row(&t, &store.partitions((&t.database, &t.schema, &t.name))?);
+        rows.push(((t.schema, t.name), row));
+    }
+    for (t, parts) in store.hidden_tables(database)? {
+        let row = table_row(&t, &parts);
         rows.push(((t.schema, t.name), row));
     }
     for v in store.objects("VIEW", Some(database), None)? {
@@ -814,7 +826,7 @@ fn table_columns(store: &dyn MetadataStore, t: &Table) -> SfResult<Vec<Row>> {
 fn columns(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
     // Tables come ordered by schema and name; the schema's own views are put
     // where they belong.
-    let mut tables = store.tables(Some(database), None)?;
+    let mut tables = all_tables(store, database)?;
     let after = tables.split_off(tables.partition_point(|t| t.schema.as_str() < SCHEMA));
     let mut rows = Vec::new();
     for table in tables {

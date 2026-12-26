@@ -131,6 +131,20 @@ pub(crate) fn named_root(key: &ObjectKey, created_on: Timestamp) -> String {
     )
 }
 
+/// The key prefix of the files in the stage of a table.
+pub(crate) fn table_root(
+    (database, schema, name): (&str, &str, &str),
+    created_on: Timestamp,
+) -> String {
+    format!(
+        "table/{}/{}/{}/{}",
+        segment(database),
+        segment(schema),
+        segment(name),
+        created_on.as_micros()
+    )
+}
+
 impl Stage {
     /// What tells this stage from others: the last part of its key.
     fn id(&self) -> &str {
@@ -1583,13 +1597,7 @@ impl CatalogExec<'_> {
             StageRef::Table(name) => {
                 let (table, [d, s, t]) = self.staged_table(name, action)?;
                 Ok(Stage {
-                    root: format!(
-                        "table/{}/{}/{}/{}",
-                        segment(&d),
-                        segment(&s),
-                        segment(&t),
-                        table.created_on.as_micros()
-                    ),
+                    root: table_root((&d, &s, &t), table.created_on),
                     shown: String::new(),
                     object: None,
                 })
@@ -2329,6 +2337,7 @@ impl CatalogExec<'_> {
     ) -> CatalogExec<'b> {
         CatalogExec {
             store: self.store,
+            temporary: self.temporary,
             engine: self.engine,
             binds,
             context: &mut *self.context,
@@ -2594,14 +2603,20 @@ pub(crate) fn run(
             // The files go with the stage, or with the table whose stage it is.
             Some((before, new)) => {
                 let out = exec.run(other)?;
-                let after = match (&new.stage, &before.object) {
-                    // By its name it could be a temporary one that hides it.
-                    (StageRef::Named(name), Some(object)) => {
+                // Not found by its name, which a temporary one can hide.
+                let id = before.id().parse().unwrap_or_default();
+                let created_on = Timestamp::from_micros(id);
+                let after = match &new.stage {
+                    StageRef::Named(name) => {
                         let ty = CatalogExec::object_type(&["STAGE"])?;
                         let key = exec.object_key(ty, name, String::new(), "ALTER")?;
-                        named_root(&key, object.created_on)
+                        named_root(&key, created_on)
                     }
-                    _ => exec.stage(&new, user, "ALTER")?.root,
+                    StageRef::Table(name) => {
+                        let (d, s, t) = exec.resolve_table(name, "ALTER")?;
+                        table_root((&d, &s, &t), created_on)
+                    }
+                    StageRef::User => return Err(SfError::internal("a renamed user stage")),
                 };
                 stages.rename(&before.root, &after)?;
                 out
@@ -2732,9 +2747,14 @@ pub(crate) mod tests {
             self.run(sql)
         }
 
-        /// Whether any named stage has files.
-        pub(crate) fn has_files(&self) -> bool {
-            !self.svc.stages.list("named").unwrap().is_empty()
+        /// How many files are staged in named stages (`named`) or those of
+        /// tables (`table`).
+        pub(crate) fn stage_files(&self, kind: &str) -> usize {
+            self.svc.stages.list(kind).unwrap().len()
+        }
+
+        pub(crate) fn try_run(&self, sql: &str) -> Result<QueryOutcome, SfError> {
+            self.svc.execute(&self.token, sql).map_err(|e| e.error)
         }
 
         pub(crate) fn run(&self, sql: &str) -> QueryOutcome {
