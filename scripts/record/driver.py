@@ -1,0 +1,394 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.12"
+# # The last version written in Python: from 5.0 on, a native core reads the
+# # answers, and a script can't see them.
+# dependencies = ["snowflake-connector-python>=4,<5"]
+# ///
+"""Records what record.py can't: PUT and GET, which only a driver can run, and
+grants between roles, which need roles of their own (#407).
+
+Prints one JSON line per statement. Everything it creates has a random name and
+is dropped at the end. See README.md in this directory.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import re
+import secrets
+import signal
+import sys
+import tempfile
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import snowflake.connector
+from record import Interrupted, check_warehouse, connect, scalar
+
+# The strings of a PUT or GET answer that say how Snowflake works and nothing
+# about the account. An answer holds credentials and keys in more than one
+# place, so every other string is replaced by its length: an unknown field
+# then shows that it exists, and nothing else.
+PLAIN = {
+    "command", "operation", "kind", "src_locations", "sourceCompression", "localLocation", "locationType",
+    "databaseProvider", "errorCode", "sqlState",
+}  # fmt: skip
+
+
+def masked(value: Any, key: str = "") -> Any:
+    """`value` with every string replaced that isn't known to be harmless."""
+    if isinstance(value, dict):
+        return {k: masked(v, k) for k, v in value.items()}
+    if isinstance(value, list):
+        return [masked(v, key) for v in value]
+    if isinstance(value, str) and key not in PLAIN:
+        return f"<text of {len(value)}>"
+    # `smkId`, a number, names a key.
+    return "<number>" if key == "smkId" else value
+
+
+# Roles that every account has.
+SYSTEM_ROLES = {"ACCOUNTADMIN", "ORGADMIN", "PUBLIC", "SECURITYADMIN", "SYSADMIN", "USERADMIN"}
+
+
+class Lost(Exception):
+    """The server no longer answers."""
+
+
+class Recorder:
+    def __init__(self, conn: Any, out: Any) -> None:
+        self.conn, self.out = conn, out
+        self.raw: Any = None
+        self.names: dict[str, str] = {}
+        send = conn.cmd_query
+
+        def cmd_query(*args: Any, **kwargs: Any) -> Any:
+            self.raw = None
+            self.raw = send(*args, **kwargs)
+            return self.raw
+
+        conn.cmd_query = cmd_query
+
+    def hide(self, name: str | None, shown: str) -> None:
+        if name:
+            self.names[name] = shown
+
+    def clean(self, value: Any) -> Any:
+        """`value` with the names replaced in every string of it."""
+        if isinstance(value, dict):
+            return {k: self.clean(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [self.clean(v) for v in value]
+        if value is None or isinstance(value, (bool, int, float)):
+            return value
+        text = str(value)
+        for name in sorted(self.names, key=len, reverse=True):
+            text = re.sub(rf"(?<!\w){re.escape(name)}(?!\w)", lambda _, n=name: self.names[n], text, flags=re.IGNORECASE)
+        return text
+
+    def own_roles(self, value: Any) -> Any:
+        """The answer of CURRENT_SECONDARY_ROLES(), which lists all roles of the user, without those of the account."""
+        try:
+            answer = json.loads(value)
+            roles = answer["roles"].split(",")
+        except (TypeError, ValueError, KeyError, AttributeError):
+            return masked(value)
+        known = {*SYSTEM_ROLES, *(n.upper() for n, shown in self.names.items() if shown.startswith("ROLE_"))}
+        answer["roles"] = ",".join(r if r.strip().upper() in known or not r else "<ROLE>" for r in roles)
+        return json.dumps(answer)
+
+    def write(self, part: str, line: dict[str, Any]) -> None:
+        self.out.write(json.dumps(self.clean({"part": part, **line}), ensure_ascii=False) + "\n")
+        self.out.flush()
+
+    def run(self, part: str, sql: str, *, describe: bool = False, files: Path | None = None) -> None:
+        """Runs one statement and writes its answer, or its error."""
+        cur = self.conn.cursor()
+        line: dict[str, Any] = {"sql": sql, "describe": describe}
+        moves_files = sql.startswith(("PUT ", "GET "))
+        self.raw = None
+        try:
+            if describe:
+                line["columns"] = [(c.name, c.type_code) for c in cur.describe(sql) or []]
+            else:
+                cur.execute(sql)
+                line["columns"] = [(c.name, c.type_code) for c in cur.description or []]
+                line["rows"] = [list(row) for row in cur.fetchall()]
+                line["rowcount"] = cur.rowcount
+                if moves_files and line["columns"][-1:] and line["columns"][-1][0] == "message":
+                    # The driver's own words about a transfer.
+                    for row in line["rows"]:
+                        row[-1] = masked(row[-1])
+                if "CURRENT_SECONDARY_ROLES" in sql:
+                    line["rows"] = [[*row[:-1], self.own_roles(row[-1])] for row in line["rows"]]
+        except Exception as e:  # noqa: BLE001  the driver's own failure is an answer too
+            # Its text can hold a signed URL, so only its kind is kept.
+            line["driver_error"] = {"kind": type(e).__name__, "errno": getattr(e, "errno", None)}
+        finally:
+            cur.close()
+        raw = self.raw if isinstance(self.raw, dict) else {}
+        data = raw.get("data") or {}
+        if raw and not raw.get("success"):
+            line.pop("driver_error", None)
+            line["error"] = {"code": raw.get("code"), "sqlstate": data.get("sqlState"), "message": raw.get("message")}
+        line["statement_type_id"] = data.get("statementTypeId")
+        if moves_files:
+            line["data"] = masked({k: v for k, v in data.items() if k not in {"rowset", "rowtype", "parameters"}})
+        if files is not None:
+            line["files"] = sorted(str(p.relative_to(files)) for p in files.rglob("*") if p.is_file())
+        self.write(part, line)
+        if not raw:
+            raise Lost(f"no answer to `{self.clean(sql)}`")
+
+
+def stages(rec: Recorder, tmp: Path) -> None:
+    src, one = tmp / "src", tmp / "src" / "a.csv"
+    src.mkdir()
+    # One name per directory of the stage: the driver writes all files of a GET
+    # into one directory, at the same time.
+    two, three = src / "b.csv", src / "c.csv"
+    for path in (one, two, three):
+        path.write_text("1,one\n2,two\n")
+    rec.hide(str(tmp), "/tmp/rec")
+
+    def run(sql: str, **kwargs: Any) -> None:
+        rec.run("stages", sql, **kwargs)
+
+    def get(sql: str) -> None:
+        out = tmp / f"out{secrets.token_hex(3)}"
+        out.mkdir()
+        rec.hide(str(out), "/tmp/rec/out")
+        run(sql.replace("OUT", f"file://{out}"), files=out)
+
+    run("CREATE STAGE s")
+    run("CREATE TABLE t (id NUMBER, name VARCHAR)")
+    run(f"PUT file://{one} @s")
+    run(f"PUT 'file://{one}' @s")
+    run(f"PUT file://{one} @s OVERWRITE = TRUE AUTO_COMPRESS = FALSE")
+    run(f"PUT file://{two} @s/dir")
+    run(f"PUT file://{two} @s/dir/")
+    run(f"PUT file://{three} @s/other/")
+    run(f"PUT file://{one} @no_such_stage")
+    for option in ("PARALLEL = 0", "PARALLEL = 100", "OVERWRITE = maybe", "SOURCE_COMPRESSION = rar", "COLOR = red"):
+        run(f"PUT file://{one} @s {option}")
+    run(f"PUT file://{tmp}/nothing*.csv @s")
+    run("LIST @s")
+    get("GET @s OUT")
+    get("GET @s/dir OUT")
+    get("GET @s/dir/b.csv.gz OUT")
+    get("GET @s/nothing OUT")
+    get("GET @s OUT PATTERN = '.*[.]gz'")
+    get("GET @s/dir OUT PATTERN = 'b.*'")
+    get("GET @s OUT PARALLEL = 0")
+    get("GET @s OUT PARALLEL = 100")
+    run("COPY INTO t FROM @s/dir/", describe=True)
+    run("SELECT COUNT(*) FROM t")
+    run("COPY INTO t FROM @s/dir/")
+    two.write_text("1,one\n2,two\n3,three\n")
+    run(f"PUT file://{two} @s/dir/ OVERWRITE = TRUE")
+    run("COPY INTO t FROM @s/dir/")
+    run("COPY INTO @s/unload/ FROM t")
+    run("REMOVE @s/other/")
+    run("SHOW TERSE STAGES")
+
+
+def grants(rec: Recorder, db: str, first: str) -> None:
+    a, b = f"{db}_A", f"{db}_B"
+    schema = f"{db}.PUBLIC"
+
+    def run(*statements: str) -> None:
+        for sql in statements:
+            rec.run("grants", sql)
+
+    run(f"CREATE ROLE {a}", f"CREATE ROLE {b}", f"GRANT ROLE {a} TO ROLE {first}", f"GRANT ROLE {b} TO ROLE {first}")
+    for role in (a, b):
+        run(f"GRANT USAGE ON DATABASE {db} TO ROLE {role}", f"GRANT USAGE ON SCHEMA {schema} TO ROLE {role}")
+    # A privilege that was granted on: REVOKE with and without CASCADE.
+    run(
+        "USE SECONDARY ROLES NONE",
+        f"CREATE TABLE {schema}.g (id INT)",
+        f"GRANT SELECT ON TABLE {schema}.g TO ROLE {a} WITH GRANT OPTION",
+        f"USE ROLE {a}",
+        f"GRANT SELECT ON TABLE {schema}.g TO ROLE {b}",
+        f"USE ROLE {first}",
+        f"SHOW GRANTS ON TABLE {schema}.g",
+        f"REVOKE SELECT ON TABLE {schema}.g FROM ROLE {a}",
+        f"REVOKE SELECT ON TABLE {schema}.g FROM ROLE {a} RESTRICT",
+        f"REVOKE GRANT OPTION FOR SELECT ON TABLE {schema}.g FROM ROLE {a}",
+        f"SHOW GRANTS ON TABLE {schema}.g",
+        f"REVOKE SELECT ON TABLE {schema}.g FROM ROLE {a} CASCADE",
+        f"SHOW GRANTS ON TABLE {schema}.g",
+    )
+    # Future grants, ownership among them.
+    run(
+        f"GRANT SELECT ON FUTURE TABLES IN SCHEMA {schema} TO ROLE {a}",
+        f"GRANT SELECT, INSERT ON FUTURE TABLES IN SCHEMA {schema} TO ROLE {b} WITH GRANT OPTION",
+        f"GRANT ALL ON FUTURE TABLES IN DATABASE {db} TO ROLE {b}",
+        f"GRANT USAGE ON FUTURE SCHEMAS IN DATABASE {db} TO ROLE {a}",
+        f"GRANT OWNERSHIP ON FUTURE TABLES IN SCHEMA {schema} TO ROLE {a}",
+        f"GRANT OWNERSHIP ON FUTURE TABLES IN SCHEMA {schema} TO ROLE {b}",
+        f"SHOW FUTURE GRANTS IN SCHEMA {schema}",
+        f"SHOW FUTURE GRANTS IN DATABASE {db}",
+        f"SHOW FUTURE GRANTS TO ROLE {a}",
+        f"CREATE TABLE {schema}.f (id INT)",
+        f"SHOW GRANTS ON TABLE {schema}.f",
+        f"REVOKE OWNERSHIP ON FUTURE TABLES IN SCHEMA {schema} FROM ROLE {b}",
+        f"REVOKE SELECT, INSERT ON FUTURE TABLES IN SCHEMA {schema} FROM ROLE {b}",
+        f"REVOKE SELECT ON FUTURE TABLES IN SCHEMA {schema} FROM ROLE {b}",
+        f"SHOW FUTURE GRANTS IN SCHEMA {schema}",
+    )
+    # Secondary roles.
+    current = "SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()"
+    for choice in ("ALL", "NONE", a, f"{a}, {b}", f"ALL, {a}", f"{db}_MISSING"):
+        run(f"USE SECONDARY ROLES {choice}", current)
+    for choice in ("ALL", f"{a}, {b}"):
+        run(f"USE SECONDARY ROLES {choice}", f"USE ROLE {b}", current, f"USE ROLE {first}", current)
+    # A role that is renamed or dropped, with what it owns and granted. In a
+    # schema without future grants on tables, which would give it the table.
+    later = f"{db}.LATER"
+    run(
+        "USE SECONDARY ROLES NONE",
+        f"REVOKE ALL ON FUTURE TABLES IN DATABASE {db} FROM ROLE {b}",
+        f"CREATE SCHEMA {later}",
+        f"SHOW GRANTS ON SCHEMA {later}",
+        f"CREATE TABLE {later}.r (id INT)",
+        f"GRANT SELECT ON TABLE {later}.r TO ROLE {a} WITH GRANT OPTION",
+        f"USE ROLE {a}",
+        f"GRANT SELECT ON TABLE {later}.r TO ROLE {b}",
+        f"USE ROLE {first}",
+        f"ALTER ROLE {a} RENAME TO {db}_C",
+        f"SHOW GRANTS ON TABLE {later}.r",
+        f"GRANT OWNERSHIP ON TABLE {later}.r TO ROLE {db}_C COPY CURRENT GRANTS",
+        f"SHOW GRANTS ON TABLE {later}.r",
+        f"DROP ROLE {db}_C",
+        f"SHOW GRANTS ON TABLE {later}.r",
+    )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--connection", help="name in connections.toml")
+    target.add_argument("--host", help="host of a running snowmock; given, no Snowflake account is used")
+    parser.add_argument("--any-warehouse-size", action="store_true", help="run on a warehouse larger than X-Small")
+    parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--part", choices=("stages", "grants"), action="append", help="default: both")
+    parser.add_argument("--out", type=Path, help="default: recordings/<UTC date>-driver.jsonl")
+    args = parser.parse_args()
+    args.protocol = "http"
+    today = dt.datetime.now(dt.UTC).date().isoformat()
+    path = args.out or Path(__file__).resolve().parents[2] / "recordings" / f"{today}-driver.jsonl"
+    if path.exists():
+        parser.error(f"{path} exists; move it away or name another file with --out")
+    path.parent.mkdir(exist_ok=True)
+
+    def stop(signum: int, _frame: Any) -> None:
+        raise Interrupted(signal.Signals(signum).name)
+
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), stop)
+
+    # Seconds. The driver also cancels a statement that runs longer, so this is
+    # well above what any of them takes with a warehouse that has to resume.
+    limits = {"network_timeout": 120}
+    conn = connect(args, **limits)
+    if not args.host:
+        check_warehouse(conn, args.any_warehouse_size)
+    scalar(conn, "ALTER SESSION SET TIMEZONE = 'UTC'")
+
+    def secret(sql: str) -> str | None:
+        try:
+            return scalar(conn, sql)
+        except Exception:
+            # snowmock lacks some of these. An account has them all, and a name
+            # that can't be hidden ends the run.
+            if args.host:
+                return None
+            raise
+
+    db = f"SNOWMOCK_RECORD_{secrets.token_hex(4).upper()}"
+    first = conn.role
+    if not first:
+        sys.exit("The connection has no role. Name one in connections.toml (role = ...).")
+    hidden = [
+        (conn.account, "<ACCOUNT>"),
+        (conn.host.split(".")[0], "<ACCOUNT>"),
+        (secret("SELECT CURRENT_ACCOUNT()"), "<ACCOUNT>"),
+        (secret("SELECT CURRENT_ACCOUNT_NAME()"), "<ACCOUNT>"),
+        (secret("SELECT CURRENT_ORGANIZATION_NAME()"), "<ORGANIZATION>"),
+        (conn.user, "<USER>"),
+        (secret("SELECT CURRENT_USER()"), "<USER>"),
+        (secret("SELECT CURRENT_WAREHOUSE()"), "<WAREHOUSE>"),
+        (None if first.upper() in SYSTEM_ROLES else first, "ROLE_FIRST"),
+        (db, "REC"),
+        *((f"{db}_{r}", f"ROLE_{r}") for r in "ABC"),
+    ]
+    chosen = args.part or ["stages", "grants"]
+    undo = [f"USE ROLE {quoted(first)}", f"DROP DATABASE IF EXISTS {db}"]
+    if "grants" in chosen:
+        undo += [f"DROP ROLE IF EXISTS {db}_{r}" for r in "ABC"]
+    print("If this is cut off, these statements clean up:", *(f"  {s};" for s in undo), sep="\n")
+    with tempfile.TemporaryDirectory() as tmp, path.open("x", encoding="utf-8") as out:
+        parts: dict[str, Callable[[Recorder], None]] = {
+            "stages": lambda rec: stages(rec, Path(tmp).resolve()),
+            "grants": lambda rec: grants(rec, db, quoted(first)),
+        }
+        complete = lost = False
+        try:
+            rec = Recorder(conn, out)
+            for name, shown in hidden:
+                rec.hide(name, shown)
+            rec.write(
+                "about", {"version": scalar(conn, "SELECT CURRENT_VERSION()"), "connector": snowflake.connector.__version__}
+            )
+            scalar(conn, f"CREATE DATABASE {db}")
+            scalar(conn, f"USE SCHEMA {db}.PUBLIC")
+            for name in chosen:
+                print(f"recording {name} ...")
+                parts[name](rec)
+            complete = True
+        except (Lost, Interrupted, KeyboardInterrupt) as e:
+            lost = isinstance(e, Lost)
+            print(f"stopped: {e or type(e).__name__}", file=sys.stderr)
+        finally:
+            left = undo if lost else clean_up(conn, undo)
+            if left:
+                print("trying again on a new connection ...", file=sys.stderr)
+                try:
+                    left = clean_up(connect(args, **limits), undo)
+                except BaseException as e:  # noqa: BLE001  the list below must be printed
+                    print(f"could not connect ({type(e).__name__})", file=sys.stderr)
+            if left:
+                print("\n!!! Not cleaned up. Please run these yourself:", *(f"    {s};" for s in left), sep="\n", file=sys.stderr)
+    print(f"wrote {path}{'' if complete else ' (incomplete)'}")
+    return 0 if complete and not left else 2
+
+
+def quoted(name: str) -> str:
+    """`name` as SQL writes it."""
+    return name if re.fullmatch(r"[A-Z_][A-Z0-9_$]*", name) else '"' + name.replace('"', '""') + '"'
+
+
+def clean_up(conn: Any, statements: list[str]) -> list[str]:
+    """Runs `statements` whatever happens to one of them, and returns those that failed."""
+    left = []
+    for sql in statements:
+        try:
+            scalar(conn, sql)
+        except BaseException as e:  # noqa: BLE001  a second Ctrl-C must not leave the rest behind
+            print(f"`{sql}` failed ({type(e).__name__} {getattr(e, 'errno', '')})", file=sys.stderr)
+            left.append(sql)
+    try:
+        conn.close()
+    except BaseException:  # noqa: BLE001, S110  what is left must still be printed
+        pass
+    return left
+
+
+if __name__ == "__main__":
+    sys.exit(main())
