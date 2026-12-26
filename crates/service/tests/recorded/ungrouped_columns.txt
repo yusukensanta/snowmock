@@ -1,0 +1,182 @@
+> CREATE OR REPLACE TABLE ~a (id INT, x INT)
+ok
+
+> CREATE OR REPLACE TABLE ~b (id INT, "y y" INT)
+ok
+
+> SELECT id, x FROM ~a GROUP BY id
+ERR 1104 42601 SQL compilation error: error line 1 at position 11
+'A.X' in select clause is neither an aggregate nor in the group by clause.
+
+> SELECT id, a.x FROM ~a a GROUP BY id
+ERR 1104 42601 SQL compilation error: error line 1 at position 11
+'A.X' in select clause is neither an aggregate nor in the group by clause.
+
+> SELECT id, x + 1 AS k FROM ~a GROUP BY id
+ERR 1104 42601 SQL compilation error: error line 1 at position 11
+'A.X' in select clause is neither an aggregate nor in the group by clause.
+
+> SELECT x, COUNT(*) FROM ~a
+ERR 979 42601 SQL compilation error:
+[A.X] is not a valid group by expression
+
+> SELECT COUNT(*), x FROM ~a
+ERR 979 42601 SQL compilation error:
+[A.X] is not a valid group by expression
+
+> SELECT id, x, COUNT(*) FROM ~a GROUP BY id
+ERR 1104 42601 SQL compilation error: error line 1 at position 11
+'A.X' in select clause is neither an aggregate nor in the group by clause.
+
+> SELECT * FROM ~a GROUP BY id
+ERR 1104 42601 SQL compilation error: error line 0 at position -1
+'A.X' in select clause is neither an aggregate nor in the group by clause.
+
+> SELECT a.* FROM ~a a GROUP BY id
+ERR 1104 42601 SQL compilation error: error line 0 at position -1
+'A.X' in select clause is neither an aggregate nor in the group by clause.
+
+> SELECT id, COUNT(*) FROM ~a
+ERR 979 42601 SQL compilation error:
+[A.ID] is not a valid group by expression
+
+> SELECT id FROM ~a HAVING COUNT(*) > 1
+ERR 979 42601 SQL compilation error:
+[A.ID] is not a valid group by expression
+
+> SELECT id FROM ~a GROUP BY id HAVING x > 1
+ERR 979 42601 SQL compilation error:
+[A.X] is not a valid group by expression
+
+> SELECT id FROM ~a GROUP BY id ORDER BY x
+ERR 2024 42601 SQL compilation error:
+[A.X] is not a valid order by expression
+
+> SELECT id, "y y" FROM ~b GROUP BY id
+ERR 1104 42601 SQL compilation error: error line 1 at position 11
+'B."y y"' in select clause is neither an aggregate nor in the group by clause.
+
+> SELECT id, x FROM (SELECT * FROM ~a) q GROUP BY id
+ERR 1104 42601 SQL compilation error: error line 1 at position 11
+'Q.X' in select clause is neither an aggregate nor in the group by clause.
+
+> SELECT id, x FROM (SELECT * FROM ~a) GROUP BY id
+ERR 1104 42601 SQL compilation error: error line 1 at position 11
+'"values".X' in select clause is neither an aggregate nor in the group by clause.
+
+> WITH q AS (SELECT * FROM ~a) SELECT id, x FROM q GROUP BY id
+ERR 1104 42601 SQL compilation error: error line 1 at position 71
+'Q.X' in select clause is neither an aggregate nor in the group by clause.
+
+> SELECT id + 1, x FROM ~a GROUP BY id + 1
+ERR 1104 42601 SQL compilation error: error line 1 at position 15
+'A.X' in select clause is neither an aggregate nor in the group by clause.
+
+> SELECT id, UPPER(x) FROM ~a GROUP BY id
+ERR 1104 42601 SQL compilation error: error line 1 at position 17
+'A.X' in select clause is neither an aggregate nor in the group by clause.
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT id, CASE WHEN x > 1 THEN 1 END c FROM ~a GROUP BY id
+ERR 1104 42601 SQL compilation error: error line 1 at position 21
+'A.X' in select clause is neither an aggregate nor in the group by clause.
+
+> SELECT id, SUM(x) OVER (ORDER BY id) FROM ~a GROUP BY id
+ERR 979 42601 SQL compilation error:
+[A.X] is not a valid group by expression
+snowmock: ERR 1104 42601 SQL compilation error: error line 0 at position -1
+'A.X' in select clause is neither an aggregate nor in the group by clause.
+
+> SELECT id, x FROM ~a GROUP BY ROLLUP(id)
+ERR 1104 42601 SQL compilation error: error line 1 at position 11
+'A.X' in select clause is neither an aggregate nor in the group by clause.
+
+> SELECT 1 FROM ~a WHERE id IN (SELECT x FROM ~a GROUP BY id)
+ERR 1104 42601 SQL compilation error: error line 1 at position 68
+'A.X' in select clause is neither an aggregate nor in the group by clause.
+
+> SELECT id,
+    x FROM ~a GROUP BY id
+ERR 1104 42601 SQL compilation error: error line 2 at position 2
+'A.X' in select clause is neither an aggregate nor in the group by clause.
+
+> SELECT a.id, b.id FROM ~a a JOIN ~b b ON a.id = b.id GROUP BY a.id
+ERR 1104 42601 SQL compilation error: error line 1 at position 13
+'B.ID' in select clause is neither an aggregate nor in the group by clause.
+
+> SELECT x, y FROM (SELECT id x, x y FROM ~a) GROUP BY x
+ERR 1104 42601 SQL compilation error: error line 1 at position 10
+'"values".Y' in select clause is neither an aggregate nor in the group by clause.
+
+> SELECT MAX(id), x, id FROM ~a
+ERR 979 42601 SQL compilation error:
+[A.X] is not a valid group by expression
+
+> SELECT id FROM ~a GROUP BY x QUALIFY ROW_NUMBER() OVER (ORDER BY x) = 1
+ERR 1104 42601 SQL compilation error: error line 1 at position 7
+'A.ID' in select clause is neither an aggregate nor in the group by clause.
+
+> SELECT MAX(x) AS id FROM ~a a JOIN ~b b USING (id) HAVING id > 1
+ERR 979 42601 SQL compilation error:
+[SYS_VW.ID] is not a valid group by expression
+snowmock: ERR 979 42601 SQL compilation error:
+[A.ID] is not a valid group by expression
+
+> SELECT x AS y FROM ~a a GROUP BY id
+ERR 1104 42601 SQL compilation error: error line 1 at position 7
+'A.X' in select clause is neither an aggregate nor in the group by clause.
+
+> SELECT id, (SELECT MAX(b.id) FROM ~b b WHERE b.id = a.x) FROM ~a a GROUP BY id
+ERR 1104 42601 SQL compilation error: error line 1 at position 83
+'A.X' in select clause is neither an aggregate nor in the group by clause.
+snowmock: ERR 904 42000 SQL compilation error: error line 0 at position 0
+invalid identifier 'A.X'
+
+> SELECT id FROM ~a GROUP BY id ORDER BY x + 1
+ERR 2024 42601 SQL compilation error:
+[A.X] is not a valid order by expression
+
+> SELECT x FROM ~a GROUP BY 'a, b'
+ERR 1104 42601 SQL compilation error: error line 1 at position 7
+'A.X' in select clause is neither an aggregate nor in the group by clause.
+
+> SELECT DISTINCT x, id FROM ~a GROUP BY id
+ERR 1104 42601 SQL compilation error: error line 1 at position 16
+'A.X' in select clause is neither an aggregate nor in the group by clause.
+
+> SELECT MEDIAN(id) l, x FROM ~a
+ERR 979 42601 SQL compilation error:
+[A.X] is not a valid group by expression
+
+> SELECT ANY_VALUE(id) l, x FROM ~a
+ERR 979 42601 SQL compilation error:
+[A.X] is not a valid group by expression
+
+> SELECT 1 c FROM ~a a WHERE EXISTS (SELECT b.id FROM ~b b GROUP BY b."y y")
+ERR 1104 42601 SQL compilation error: error line 1 at position 73
+'B.ID' in select clause is neither an aggregate nor in the group by clause.
+
+> SELECT id FROM ~a HAVING id > 1
+[]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT id FROM ~a GROUP BY id QUALIFY ROW_NUMBER() OVER (ORDER BY x) = 1
+ERR 979 42601 SQL compilation error:
+[A.X] is not a valid group by expression
+
+> SELECT x, MAX(REPLACE(id::VARCHAR, '))', '')) m FROM ~a
+ERR 979 42601 SQL compilation error:
+[A.X] is not a valid group by expression
+
+> SELECT x, MIN(id) m, MAX(IFF(x > 1, 'a, b', '(')) n FROM ~a
+ERR 979 42601 SQL compilation error:
+[A.X] is not a valid group by expression
+
+> SELECT COUNT(*) c FROM ~a HAVING id > 1
+ERR 979 42601 SQL compilation error:
+[A.ID] is not a valid group by expression
+
+> UPDATE ~b SET id = s.c FROM (SELECT id, COUNT(*) c FROM ~a) s WHERE s.id = b.id
+ERR 979 42601 SQL compilation error:
+[A.ID] is not a valid group by expression
+snowmock: ERR SNOWMOCK-0001

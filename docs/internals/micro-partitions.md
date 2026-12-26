@@ -33,6 +33,7 @@ The work follows Snowflake's three layers. Each layer's crate does only its own 
    - **Printing.** The rewritten query goes to the engine as text, always through `sql_text` (`print.rs`), which escapes every quoted name and constant first. A name in single quotes (an alias, the key of an object) is escaped like a constant, because it is read like one. sqlparser's `to_string` alone doesn't: it takes a quote after a backslash, or next to another quote, for one that is escaped already. A value then ends early and the rest of it is read as SQL. Column defaults, the argument of `GETVARIABLE` and other text that is parsed again are written the same way.
    - **Routing.** Engine-free `SELECT`s (constants, context functions, binds) keep their own path. Anything else is a `Compiled::Query`.
 4. **`snowmock-service`** (`data_exec.rs`) resolves every table name through the session context, as DDL does, and loads the table's columns and current partitions from the catalog.
+   - A name that is a view is replaced by the view's query first, and `CREATE TABLE … AS SELECT` runs a query through the same path: see [views and CTAS](views-and-ctas.md).
    - It renders the SQL with fully qualified names and calls the engine.
    - For `INSERT` it maps the target columns, adds `DEFAULT` expressions for omitted columns, and appends the engine's new partitions to the table.
    - For `INSERT OVERWRITE INTO` the new partitions become the table's only ones: the catalog swaps the list, as for `TRUNCATE`, instead of appending to it. The source reads the version before, so it can read the table itself (`insert overwrite into t select … from t`), and a statement whose rows can't be written (a value that doesn't fit, a NULL in a NOT NULL column) leaves the old rows. Array binds give one statement with all their rows, as for `INSERT`. The table's load history is emptied, as by `TRUNCATE`. The result counts the inserted rows only ([INSERT](https://docs.snowflake.com/en/sql-reference/sql/insert) describes `OVERWRITE` as truncating the table before the insert).
@@ -62,6 +63,8 @@ A statement reads its table once and writes to that table, not to its name. Befo
 
 This holds for `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE`, `COPY` and `TRUNCATE`. The values of an `AUTOINCREMENT` column come from the same table, so a new table of the name starts with its own first value.
 
+`CREATE TABLE … AS` writes its rows to the table that it creates and to no other: the catalog stores both in one step after the query has run. When another session has made a table of the name by then, a plain `CREATE` fails with `002002`, `IF NOT EXISTS` leaves that table alone, and `OR REPLACE` replaces it. A table that was renamed meanwhile keeps its rows.
+
 ## Differences
 
 - What a statement writes to a table that was dropped or replaced meanwhile is lost. On Snowflake it is in the dropped table, and `UNDROP` shows it; snowmock has no `UNDROP TABLE`.
@@ -75,7 +78,6 @@ This holds for `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE`, `COPY`
 - Unsupported so far, reported as `SNOWMOCK-0001`:
   - `TIMESTAMP_TZ` columns with data;
   - multi-table INSERT;
-  - views;
   - `* RENAME …` over anything but a plain table, a join with `USING` or `NATURAL` whose columns are known, or a wildcard that also has an `ILIKE` or `REPLACE` (#145);
   - Time Travel (`AT`, `BEFORE`), `CHANGES`, `SAMPLE`/`TABLESAMPLE` and `CONNECT BY`. Snowflake reads an old version, the changes or a part of the rows; for a table without history it fails with `000707` or `000709`, and without change tracking with `091930` (recorded 2026-12-24, #354). snowmock refuses all of them, whatever the table.
 - `FOR UPDATE` fails with `000002` as on Snowflake (recorded, #354).
@@ -99,6 +101,7 @@ Run on 2026-12-25 against Snowflake 10.44 (AWS). The statements and their answer
 - **`INSERT OVERWRITE INTO`** returns `number of rows inserted` and counts the new rows only. The source sees the old rows. A statement that fails keeps them. `INTO` is required, and `TABLE` is a syntax error, for `INSERT` too. So is `BY NAME`, in `INSERT INTO` and in `INSERT OVERWRITE INTO`; a `MERGE` has it.
 - **The load history** is empty after an `INSERT OVERWRITE`, so a `COPY` loads the same file again. A `ROLLBACK` brings back the rows and the history.
 - **A table replaced, dropped or renamed while a statement runs** (2026-12-26; `scripts/record/cases/round2/54_replaced_tables.sql`): the statement succeeds. `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE` and `MERGE` leave the new table of the name alone. After `DROP TABLE` and `UNDROP TABLE` the inserted rows are there, and after a rename they are in the renamed table. `COPY` was not recorded; snowmock treats it like `INSERT`.
+- **`CREATE TABLE … AS` in the same race** (2026-12-26, same script): as described above.
 - **Rows added while an `INSERT OVERWRITE` runs** are gone when it finishes, if its source doesn't read the table (2026-12-26).
 - A scalar subquery with several rows is `090150`; a correlated one without an aggregate is `002031`.
 

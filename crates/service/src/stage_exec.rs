@@ -2516,6 +2516,8 @@ pub(crate) fn transaction(
         Compiled::CreateDatabase { .. }
         | Compiled::CreateSchema { .. }
         | Compiled::CreateTable { .. }
+        | Compiled::CreateTableAs { .. }
+        | Compiled::CreateTableLike { .. }
         | Compiled::CreateObject { .. }
         | Compiled::AlterTable { .. }
         | Compiled::AlterObject { .. }
