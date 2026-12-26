@@ -379,7 +379,9 @@ impl Unloading<'_> {
                 self.text_files(rows, *gzip, &header, |row, line| {
                     // SQL NULL is an empty line.
                     let value = row.first().unwrap_or(&Value::Null);
-                    line.push_str(&text(value, *ty, self.time_zone, self.formats)?.unwrap_or_default());
+                    line.push_str(
+                        &text(value, *ty, self.time_zone, self.formats)?.unwrap_or_default(),
+                    );
                     Ok(())
                 })
             }
@@ -662,7 +664,13 @@ mod tests {
                 "[1,undefined]",
             ),
         ] {
-            let text = text(&value, ty, "America/Los_Angeles", &SessionFormats::default()).unwrap();
+            let text = text(
+                &value,
+                ty,
+                "America/Los_Angeles",
+                &SessionFormats::default(),
+            )
+            .unwrap();
             assert_eq!(text.as_deref(), Some(expected));
         }
     }

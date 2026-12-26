@@ -1368,7 +1368,11 @@ mod tests {
              timestamp_tz_output_format = 'HH TZH' binary_output_format = 'BASE64'",
         );
         f.run(
-            "create table u as select '2026-04-03'::date d, '06:07:08.5'::time(3) t, \
+            "create table u (d date, t time(3), n timestamp_ntz(6), l timestamp_ltz(3), b binary, \
+             v variant, a array)",
+        );
+        f.run(
+            "insert into u select '2026-04-03'::date d, '06:07:08.5'::time(3) t, \
              '2026-04-03 06:07:08.123456'::timestamp_ntz(6) n, \
              '2026-04-03 06:07:08.123'::timestamp_ltz(3) l, x'00ff' b, \
              '2026-04-03'::date::variant v, array_construct('2026-04-03'::date, x'00ff') a",

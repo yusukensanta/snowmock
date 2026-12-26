@@ -25,8 +25,8 @@ use super::json::{self, Json};
 use super::typed::Typed;
 use super::{Kind, arrays, functions, text_at};
 use crate::format_funcs;
-use crate::sized;
 use crate::session_formats::SessionFormats;
+use crate::sized;
 
 impl Json {
     /// The value with the dates, times, timestamps and bytes in it that have an

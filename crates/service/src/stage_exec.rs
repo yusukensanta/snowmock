@@ -3672,11 +3672,18 @@ mod tests {
         f.put("PUT file:///a.csv @s", "a.csv", "QUJD\n");
         let csv = "FILE_FORMAT = (TYPE = CSV)";
         for from in ["@s/a.csv", "(SELECT $1 FROM @s/a.csv)"] {
-            assert_eq!(f.error(&format!("COPY INTO b FROM {from} {csv}")).code, "100115");
-            f.run(&format!("COPY INTO b FROM {from} {csv} ON_ERROR = CONTINUE"));
+            assert_eq!(
+                f.error(&format!("COPY INTO b FROM {from} {csv}")).code,
+                "100115"
+            );
+            f.run(&format!(
+                "COPY INTO b FROM {from} {csv} ON_ERROR = CONTINUE"
+            ));
         }
         assert_eq!(f.texts("select count(*) from b"), [["0"]]);
-        f.run(&format!("COPY INTO b FROM (SELECT $1::binary FROM @s/a.csv) {csv} FORCE = TRUE"));
+        f.run(&format!(
+            "COPY INTO b FROM (SELECT $1::binary FROM @s/a.csv) {csv} FORCE = TRUE"
+        ));
         assert_eq!(f.texts("select x::varchar from b"), [["414243"]]);
     }
 

@@ -53,7 +53,8 @@ use crate::format_funcs::{self, Target};
 use crate::ltz::{self, input_schema, map_named};
 use crate::session_formats::{OWN_TEXT, SessionFormats};
 use crate::{
-    ColumnSpec, StatementTime, assign, detect, plan_widths, sf_type_of, sized, timestamp_tz, variant,
+    ColumnSpec, StatementTime, assign, detect, plan_widths, sf_type_of, sized, timestamp_tz,
+    variant,
 };
 
 const DAY: i128 = 86_400_000_000_000;
