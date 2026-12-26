@@ -14,8 +14,8 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, StringArray};
-use arrow::datatypes::Float64Type;
 use arrow::datatypes::{DataType, Field, FieldRef};
+use arrow::datatypes::{Float64Type, i256};
 use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::{
@@ -231,24 +231,41 @@ impl ScalarUDFImpl for NumberText {
 pub(crate) const FLOAT: &str = "snowmock_float_to_number";
 
 /// `value` times ten to the `scale`, rounded half away from zero from all its
-/// binary digits; `None` for no number or more than 38 digits.
+/// binary digits; `None` for no number or one past 128 bits.
 fn scaled(value: f64, scale: u8) -> Option<i128> {
     if !value.is_finite() {
         return None;
     }
-    // Far from a half, and exact enough, the product says it.
-    let product = value * 10_f64.powi(i32::from(scale));
-    let half = (product.fract().abs() - 0.5).abs();
-    if scale <= 22 && product.abs() < 1e15 && half > product.abs() * f64::EPSILON {
-        #[allow(clippy::cast_possible_truncation)]
-        return Some(product.round() as i128);
-    }
-    // No `f64` has more than 1074 digits after the point.
-    let exact = format!("{:.1100}", value.abs());
-    let (whole, fraction) = exact.split_once('.')?;
-    let (kept, rest) = fraction.split_at(usize::from(scale));
-    let number: i128 = format!("{whole}{kept}").parse().ok()?;
-    let number = number.checked_add(i128::from(rest.starts_with(['5', '6', '7', '8', '9'])))?;
+    // `value` is `mantissa * 2^exponent`.
+    let bits = value.to_bits();
+    let biased = i32::try_from((bits >> 52) & 0x7ff).ok()?;
+    let fraction = bits & ((1 << 52) - 1);
+    let mantissa = if biased == 0 {
+        fraction
+    } else {
+        fraction | (1 << 52)
+    };
+    let exponent = biased.max(1) - 1075;
+    // Under 2^53 times under 2^127, so it fits 256 bits.
+    let product = i256::from_i128(10_i128.checked_pow(u32::from(scale))?)
+        .checked_mul(i256::from_i128(i128::from(mantissa)))?;
+    let number = if exponent >= 0 {
+        let factor = 1_i128.checked_shl(u32::try_from(exponent).ok()?);
+        let factor = factor.filter(|f| exponent < 127 && *f > 0);
+        match factor {
+            Some(factor) => product.checked_mul(i256::from_i128(factor))?,
+            None if product == i256::ZERO => product,
+            None => return None,
+        }
+    } else {
+        match u8::try_from(-exponent) {
+            // The half is added before the digits after the point are dropped.
+            Ok(places) if places < 200 => (product + (i256::ONE << (places - 1))) >> places,
+            // Less than half of the last place.
+            _ => i256::ZERO,
+        }
+    };
+    let number = number.to_i128()?;
     Some(if value < 0.0 { -number } else { number })
 }
 
@@ -370,6 +387,12 @@ mod tests {
         }
         assert_eq!(scaled(f64::NAN, 0), None);
         assert_eq!(scaled(1e40, 0), None);
+        assert_eq!(scaled(f64::MAX, 37), None);
+        assert_eq!(scaled(f64::MIN_POSITIVE, 37), Some(0));
+        assert_eq!(scaled(5e-324, 0), Some(0));
+        assert_eq!(scaled(0.0, 37), Some(0));
+        assert_eq!(scaled(-1e22, 0), Some(-10_000_000_000_000_000_000_000));
+        assert_eq!(scaled(1e-37, 37), Some(1));
     }
 
     #[test]

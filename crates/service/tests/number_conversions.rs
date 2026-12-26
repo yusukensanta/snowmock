@@ -90,3 +90,25 @@ fn a_cast_of_a_float_that_does_not_fit_fails() {
         assert_eq!(error.as_deref(), Some("100046"), "{sql}");
     }
 }
+
+/// `TRY_CAST` of a `FLOAT` can't fail, so it guards what is written after it,
+/// also before a condition that can.
+#[test]
+fn a_try_cast_of_a_float_guards_as_any_condition_that_cannot_fail() {
+    let (svc, token) = session();
+    for sql in [
+        "create table d.public.g (id int, f float, x int, s varchar)",
+        "insert into d.public.g values (1, 1.5, 1, '1.5'), (2, 1e40, 0, 'abc')",
+    ] {
+        svc.execute(&token, sql).map_err(|e| e.error).unwrap();
+    }
+    for condition in [
+        "1 / x > 0 and try_cast(f as number(10,2)) > 0",
+        "ln(x) >= 0 and try_cast(f as number(10,2)) is not null",
+        "s::float > 0 and try_cast(f as number(10,2)) > 0",
+        "f::number(10,2) > 0 and try_cast(f as number(10,2)) is not null",
+    ] {
+        let sql = format!("select id::varchar from d.public.g where {condition}");
+        assert_eq!(texts(&svc, &token, &sql), ["1"], "{condition}");
+    }
+}

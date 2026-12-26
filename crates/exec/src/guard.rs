@@ -740,10 +740,12 @@ fn tried_call(mut call: ScalarFunction, schema: &DFSchema) -> Result<Transformed
         let text = call.args.remove(0);
         return Ok(Transformed::yes(crate::to_boolean::words(text, true)));
     }
+    // Its second argument says whether it is `TRY_CAST`, which is tried already.
     if call.func.name() == crate::number_text::FLOAT
-        && let [_, _] = call.args.as_slice()
+        && let [_, try_] = call.args.as_mut_slice()
+        && *try_ == datafusion::logical_expr::lit(false)
     {
-        call.args[1] = datafusion::logical_expr::lit(true);
+        *try_ = datafusion::logical_expr::lit(true);
         return Ok(Transformed::yes(Expr::ScalarFunction(call)));
     }
     // The engine takes long to find the types in nested calls.
@@ -830,7 +832,8 @@ fn is_strict(name: &str) -> bool {
         || FUNCTIONS.iter().any(|f| f.0 == name)
 }
 
-const STRICT: [&str; 32] = [
+const STRICT: [&str; 33] = [
+    crate::number_text::FLOAT,
     float_step::CEIL,
     float_step::FLOOR,
     float_step::CEIL_AT,
@@ -1555,7 +1558,11 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         // Of a string, which may be no number.
         "snowmock_null_if_zero" if are(DataType::is_string) => Class::Number,
         // As the casts of a text or a `FLOAT` that they stand for.
-        "snowmock_to_boolean" | "snowmock_float_to_number" => Class::Number,
+        "snowmock_to_boolean" => Class::Number,
+        "snowmock_float_to_number" => match literal(1) {
+            Some(ScalarValue::Boolean(Some(true))) => Class::Plain,
+            _ => Class::Number,
+        },
         "snowmock_null_if_zero"
         | "snowmock_zero_if_null"
         | "snowmock_square"

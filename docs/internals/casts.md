@@ -295,6 +295,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 - `COPY INTO` writes a `FLOAT`, a time or a timestamp of a Parquet file into a `VARCHAR` column with every digit (`load.rs`). What Snowflake stores there is not recorded.
 - Of `TO_NUMBER`, `TO_DOUBLE` and the `TRY_` forms (#650): a format, and a precision of 0, are `SNOWMOCK-0001`. The messages of `001007`, `001015` and `001016` show an expression as the engine prints it.
 - A boolean cast to `NUMBER` as written (`TRUE::NUMBER`, `TRY_CAST(TRUE AS NUMBER)`) is `SNOWMOCK-0001`; Snowflake gives 1, and `001065` for `TRY_CAST`. `TO_NUMBER(TRUE)` works.
+- A filter on a `FLOAT` column cast to `NUMBER` reads every micro-partition: the statistics would be rounded as the engine rounds, which isn't Snowflake's way. A `FLOAT` in a `VARIANT` is still rounded from its decimal text.
 - `'1e40'::NUMBER` is `100039`, where Snowflake has `100038`. A `VARIANT` that doesn't fit `NUMBER(p,s)`, or holds a string that doesn't, fails with `100039`; Snowflake has `100046` (`type FIXED`) for a number and `100071` for a string.
 - `TRY_CAST` of a number to another numeric type works, where Snowflake fails with `001065` (`TRY_TO_NUMBER` fails as there).
 
