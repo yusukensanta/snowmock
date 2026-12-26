@@ -448,6 +448,15 @@ fn returned_type(written: &str) -> String {
     }
 }
 
+/// Whose rights `AS OWNER`, `AS CALLER` or `AS RESTRICTED CALLER` after an `EXECUTE` says.
+fn rights(c: &mut Cursor<'_>) -> Option<&'static str> {
+    let all = ["OWNER", "CALLER", "RESTRICTED CALLER"];
+    all.into_iter().find(|rights| {
+        let words: Vec<&str> = ["AS"].into_iter().chain(rights.split(' ')).collect();
+        c.eat(&words)
+    })
+}
+
 /// What the text of a function or procedure after its arguments says about
 /// it, for `INFORMATION_SCHEMA`: the properties that
 /// [`snowmock_catalog::routine`] names, and the comment. Nothing is checked:
@@ -522,7 +531,11 @@ fn routine_details(mut c: Cursor<'_>) -> (BTreeMap<String, String>, Option<Strin
                 }
             }
             // `NOT NULL`, `CALLED ON NULL INPUT`, `EXECUTE AS CALLER`, ...
-            "EXECUTE" => c.pos += 2,
+            "EXECUTE" => {
+                if let Some(rights) = rights(&mut c) {
+                    put(routine::EXECUTE_AS, rights.into());
+                }
+            }
             _ => {}
         }
     }
@@ -805,6 +818,13 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         let mut comment = properties.remove("COMMENT");
         if ty.signature {
             let (details, written) = routine_details(c.clone());
+            let is_sql = (details.get(routine::LANGUAGE)).is_none_or(|language| language == "SQL");
+            if ty.name == "PROCEDURE"
+                && is_sql
+                && let Some(body) = details.get(routine::BODY)
+            {
+                crate::script::check_body(body)?;
+            }
             properties.extend(details);
             properties.insert(routine::ARGUMENTS.to_string(), arguments.named);
             properties.insert(routine::TYPES.to_string(), arguments.marked);
@@ -1082,6 +1102,13 @@ fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             let props = properties(c)?;
             end(c)?;
             ObjectAlter::Set(props)
+        } else if ty.name == "PROCEDURE" && c.eat(&["EXECUTE"]) {
+            let rights = rights(c).ok_or_else(|| syntax("expected AS OWNER or AS CALLER"))?;
+            end(c)?;
+            ObjectAlter::Set(BTreeMap::from([(
+                routine::EXECUTE_AS.to_string(),
+                rights.to_string(),
+            )]))
         } else if c.eat(&["UNSET"]) {
             let mut keys = Vec::new();
             while let Some(k) = c.word_at(0) {
@@ -1492,6 +1519,28 @@ fn with_text(mut compiled: Compiled, sql: &str) -> Compiled {
     compiled
 }
 
+/// Whether `tokens` are one `CREATE` of a function or procedure whose body is a block
+/// without quotes: `… AS BEGIN …; END`.
+fn has_script(tokens: &[Token]) -> bool {
+    let words = |tokens: &[Token]| -> Vec<String> {
+        let first = tokens.iter().take_while(|t| **t != Token::SemiColon);
+        first
+            .filter_map(|t| match t {
+                Token::Word(w) if w.quote_style.is_none() => Some(w.value.to_uppercase()),
+                _ => None,
+            })
+            .collect()
+    };
+    let head = words(tokens);
+    let creates = head.first().is_some_and(|word| word == "CREATE")
+        && (head.iter().take(6)).any(|word| word == "PROCEDURE" || word == "FUNCTION");
+    let ends = matches!(tokens.last(), Some(Token::Word(w)) if w.value.eq_ignore_ascii_case("END"));
+    creates
+        && ends
+        && (head.windows(2))
+            .any(|pair| pair[0] == "AS" && ["BEGIN", "DECLARE"].contains(&pair[1].as_str()))
+}
+
 pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
     let (mut tokens, mut spans): (Vec<Token>, Vec<Span>) =
         Tokenizer::new(&SnowflakeDialect {}, sql)
@@ -1506,7 +1555,7 @@ pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
         spans.pop();
     }
     // Several statements: let the main path report the count error.
-    if tokens.contains(&Token::SemiColon) {
+    if tokens.contains(&Token::SemiColon) && !has_script(&tokens) {
         return None;
     }
     let mut c = Cursor::new(&tokens, &spans, sql);

@@ -1534,12 +1534,13 @@ mod tests {
         assert_eq!(
             facts(
                 "create procedure p() returns double precision language sql strict \
-                 execute as caller as begin return 1 end"
+                 execute as caller as begin return 1; end"
             )
             .0,
             [
                 "arguments=()",
-                "body=begin return 1 end",
+                "body=begin return 1; end",
+                "execute_as=CALLER",
                 "language=SQL",
                 "null_call=FALSE",
                 "returns=FLOAT",

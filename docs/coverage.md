@@ -188,7 +188,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`ALTER WAREHOUSE`](https://docs.snowflake.com/en/sql-reference/sql/alter-warehouse) | Emulated |
 | [`ALTER ZEROCOPY CONNECTOR`](https://docs.snowflake.com/en/sql-reference/sql/alter-zerocopy-connector) | Stored only |
 | [`BEGIN`](https://docs.snowflake.com/en/sql-reference/sql/begin) | Emulated |
-| [`CALL`](https://docs.snowflake.com/en/sql-reference/sql/call) | Not supported |
+| [`CALL`](https://docs.snowflake.com/en/sql-reference/sql/call) | Emulated |
 | [`CALL (with anonymous procedure)`](https://docs.snowflake.com/en/sql-reference/sql/call-with) | Not supported |
 | [`COMMENT`](https://docs.snowflake.com/en/sql-reference/sql/comment) | Emulated |
 | [`COMMIT`](https://docs.snowflake.com/en/sql-reference/sql/commit) | Emulated |
@@ -305,7 +305,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`CREATE PIPE`](https://docs.snowflake.com/en/sql-reference/sql/create-pipe) | Stored only |
 | [`CREATE POSTGRES INSTANCE`](https://docs.snowflake.com/en/sql-reference/sql/create-postgres-instance) | Stored only |
 | [`CREATE PRIVACY POLICY`](https://docs.snowflake.com/en/sql-reference/sql/create-privacy-policy) | Stored only |
-| [`CREATE PROCEDURE`](https://docs.snowflake.com/en/sql-reference/sql/create-procedure) | Stored only |
+| [`CREATE PROCEDURE`](https://docs.snowflake.com/en/sql-reference/sql/create-procedure) | Emulated |
 | [`CREATE PROJECTION POLICY`](https://docs.snowflake.com/en/sql-reference/sql/create-projection-policy) | Stored only |
 | [`CREATE REPLICATION GROUP`](https://docs.snowflake.com/en/sql-reference/sql/create-replication-group) | Stored only |
 | [`CREATE RESOURCE MONITOR`](https://docs.snowflake.com/en/sql-reference/sql/create-resource-monitor) | Stored only |
