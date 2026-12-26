@@ -175,6 +175,29 @@ fn conversions() {
     );
 }
 
+/// `EQUAL_NULL`, `BOOLAND`, `BOOLOR`, `BOOLXOR` and `BOOLNOT`.
+#[test]
+fn booleans() {
+    replay("booleans", include_str!("recorded_calls/booleans.txt"));
+}
+
+/// `EQUAL_NULL` compares a `TIMESTAMP_TZ` by its instant, as `=` does.
+#[test]
+fn equal_null_of_a_timestamp_with_a_zone() {
+    let (svc, token) = session();
+    let zoned = "to_timestamp_tz('2024-01-01 00:00 +00:00')";
+    for other in [
+        "'2024-01-01 00:00 +00:00'",
+        "to_timestamp_tz('2024-01-01 01:00 +01:00')",
+        "'2024-01-01'::timestamp_ntz",
+    ] {
+        let sql =
+            format!("select equal_null({zoned}, {other})::varchar, ({zoned} = {other})::varchar");
+        let out = svc.execute(&token, &sql).map_err(|e| e.error).unwrap();
+        assert_eq!(out.rows[0][0], out.rows[0][1], "{other}");
+    }
+}
+
 /// `DIV0`, `DIV0NULL`, `ZEROIFNULL`, `NULLIFZERO`, `SQUARE` and `MOD`.
 #[test]
 fn zero() {

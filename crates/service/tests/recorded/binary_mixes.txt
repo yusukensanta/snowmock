@@ -199,8 +199,6 @@ snowmock: ERR SNOWMOCK-0001
 > SELECT EQUAL_NULL(x, '50') r FROM ~m
 ERR 1038 22023 SQL compilation error:
 Can not convert parameter ''50'' of type [VARCHAR(2)] into expected type [BINARY(8388608)]
-snowmock: ERR 2139 02000 SQL compilation error:
-Unknown function EQUAL_NULL.
 
 > SELECT MIN(x) = '50' r FROM ~m
 ERR 1038 22023 SQL compilation error:
