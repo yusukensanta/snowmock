@@ -4576,6 +4576,33 @@ mod tests {
         assert_eq!(err.code, "001814", "{err:?}");
     }
 
+    /// A conditional over a `UNION` column has the column's scale, whichever
+    /// branch has it, and keeps every fraction (#879).
+    #[test]
+    fn a_conditional_over_a_union_keeps_its_fractions() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let fine = "select cast('01:02:03.123' as time(3)) h";
+        let coarse = "select cast('01:02:03' as time(0)) h";
+        for from in [
+            format!("({fine} union all {coarse})"),
+            format!("({coarse} union all {fine})"),
+        ] {
+            for expr in [
+                "coalesce(h, h)",
+                "nvl(h, h)",
+                "iff(true, h, h)",
+                "case when true then h end",
+                "coalesce(coalesce(h, h), null)",
+            ] {
+                let sql = format!("select {expr} from {from}");
+                let res = engine
+                    .query(&sql, vec![], T0)
+                    .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+                assert_eq!(res.columns[0].ty.to_string(), "TIME(3)", "{sql}");
+            }
+        }
+    }
+
     /// `MEDIAN` reads every value, or fails as Snowflake does (recorded
     /// 2026-12-23).
     #[test]
