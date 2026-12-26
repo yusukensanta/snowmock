@@ -8942,6 +8942,31 @@ mod tests {
                 "select a.id from a, (select id from a where id = 1)",
                 &["1", "2", "3"],
             ),
+            // The same with a wildcard's options, which are written out (#351).
+            (
+                "select * exclude x from a, \
+                 lateral (select * from (select max(y) k from b where b.id = a.id))",
+                &["1 21", "2 -", "3 -"],
+            ),
+            (
+                "select id, (select * replace (k + 1 as k) \
+                 from (select count(*) k from b where b.id = a.id)) k from a",
+                &["1 2", "2 1", "3 1"],
+            ),
+            (
+                "with recursive r(n, m) as (select id, x from a where id = 1 union all \
+                 select * replace (m as n) from r where n < 3) select * from r",
+                &["1 11", "11 11"],
+            ),
+            (
+                "with recursive r(n, m) as (select id, x from a where id = 1 union all \
+                 select * ilike '%' from r where n > 3) select * from r",
+                &["1 11"],
+            ),
+            (
+                "select y, id from (select * ilike '%' rename (x as y) from (select * from a) q)",
+                &["11 1", "12 2", "13 3"],
+            ),
             // The same rule elsewhere.
             (
                 "select id from a where id in (select k from (select id + 1 k from a) where k = a.id)",
