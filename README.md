@@ -7,7 +7,7 @@
 snowmock is a local emulator of [Snowflake](https://www.snowflake.com), written in Rust. It speaks the Snowflake driver protocol, so the official drivers connect to it without changes. You need no account and spend no credits.
 
 > [!WARNING]
-> **snowmock is an early release (0.x) and covers a small part of Snowflake.** Tables, views, `INSERT`, `UPDATE`, `DELETE`, `MERGE` and many `SELECT` queries work. Transactions have no isolation between sessions, and semi-structured data is partly there. Check [what works](#what-works) before you build on it.
+> **snowmock is an early release (0.x) and covers a small part of Snowflake.** Tables, views, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, semi-structured data and many `SELECT` queries work. Time Travel and cloning don't work yet, and transactions are not isolated from other sessions. Check [what works](#what-works) before you build on it.
 
 snowmock is an independent project. It is not affiliated with or endorsed by Snowflake Inc.
 
@@ -115,7 +115,7 @@ Warehouses, account roles, users, and grants of roles, privileges and ownership 
 | Snowflake CLI, other clients | Not tested |
 | Databases, schemas and tables, `SHOW`, `DESCRIBE` | Works, with gaps |
 | Sequences (`seq.NEXTVAL`) and `AUTOINCREMENT` / `IDENTITY` columns | Works; values are contiguous, which Snowflake doesn't promise; see the [sequences note](docs/internals/sequences.md) |
-| `INFORMATION_SCHEMA.TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS` and `FUNCTIONS` | Can be queried in every database; other views are not yet there; see the [information schema note](docs/internals/information-schema.md) |
+| `INFORMATION_SCHEMA.TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS`, `FUNCTIONS`, `PROCEDURES`, `TABLE_CONSTRAINTS`, `REFERENTIAL_CONSTRAINTS`, `APPLICABLE_ROLES`, `ENABLED_ROLES` and `INFORMATION_SCHEMA_CATALOG_NAME` | Can be queried in every database; other views are not yet there; see the [information schema note](docs/internals/information-schema.md) |
 | `INSERT` and `SELECT`: joins, CTEs, window functions, `QUALIFY` | Works, with gaps |
 | Number types, casts and arithmetic | Compared with a real Snowflake account; [known differences](docs/compatibility.md) are listed |
 | Warehouses, roles and users | Stored, but nothing runs on a warehouse and permissions are not checked |
@@ -123,11 +123,11 @@ Warehouses, account roles, users, and grants of roles, privileges and ownership 
 | `PUT`, `GET`, `LIST`, `REMOVE`, `COPY INTO <table>` and `COPY INTO <location>` with the Python connector; `PUT` and `GET` also with the JDBC, Go and Node.js drivers | Works for CSV, JSON and Parquet files in internal stages, and for `write_pandas`; staged files can also be queried (`SELECT $1 FROM @s`); see the [stages note](docs/internals/stages.md) |
 | Views, `CREATE TABLE … AS SELECT`, `CREATE TABLE … LIKE` | Works, with gaps: a view's query is checked when it is read; see the [views note](docs/internals/views-and-ctas.md) |
 | Streams, tasks, functions, procedures and policies | `CREATE` succeeds, but they have no effect and can't be queried or run |
-| `UPDATE`, `DELETE` and `TRUNCATE TABLE` | Works; `UPDATE … FROM` and `DELETE … USING` take one other table or subquery |
-| `MERGE` with `UPDATE`, `DELETE` and `INSERT` clauses | Works, also for dbt's incremental models; no `ALL BY NAME`; see the [merge note](docs/internals/merge.md) |
+| `UPDATE`, `DELETE` and `TRUNCATE TABLE` | Works, also `UPDATE … FROM` and `DELETE … USING` with several tables or subqueries; see the [merge note](docs/internals/merge.md) |
+| `MERGE` with `UPDATE`, `DELETE` and `INSERT` clauses | Works, also with `ALL BY NAME` and for dbt's incremental models; see the [merge note](docs/internals/merge.md) |
 | Transactions | `BEGIN`, `COMMIT` and `ROLLBACK` work for one session; other sessions see uncommitted changes |
 | Time Travel, cloning | Not yet |
-| `VARIANT`, `OBJECT`, `ARRAY`, `FLATTEN` | Not yet |
+| `VARIANT`, `OBJECT`, `ARRAY`, `FLATTEN` | Works, with gaps: no `SPLIT_TO_TABLE` and no `VARIANT` bind variables; see the [semi-structured note](docs/internals/semi-structured.md) |
 | Many functions, including `DATEADD`, `DATEDIFF` and `LISTAGG` | Not yet |
 
 Most unsupported statements and functions fail with an error. Some SQL is accepted but behaves differently from Snowflake:
@@ -136,7 +136,6 @@ Most unsupported statements and functions fail with an error. Some SQL is accept
 - `REGEXP_LIKE` matches part of a string, where Snowflake needs the whole string to match.
 - `REGEXP_REPLACE` replaces only the first match.
 - `POSITION(a, b)` takes its arguments in the opposite order.
-- `TO_CHAR` returns a format such as `'YYYY-MM'` as plain text instead of applying it.
 
 [docs/coverage.md](docs/coverage.md) lists the state of every command and function, and [docs/compatibility.md](docs/compatibility.md) has more known differences. If you find one that isn't listed, please [open an issue](https://github.com/yusukensanta/snowmock/issues/new/choose).
 
@@ -200,7 +199,7 @@ The [design document](docs/design.md) describes the goals, the crates and the st
 
 ## Roadmap
 
-Next come fixes for wrong results and wider SQL support, then Time Travel and transactions, access control, warehouses and scheduling, and monitoring. The [design document](docs/design.md#milestones) has the details. Until 1.0, any release may change behaviour.
+Next come fixes for wrong results and wider SQL support, then Time Travel and transaction isolation, access control, warehouses and scheduling, and monitoring. The [design document](docs/design.md#milestones) has the details. Until 1.0, any release may change behaviour.
 
 [`registry/features.yaml`](registry/features.yaml) tracks each Snowflake command and function with a level, from L0 (not supported) to L3 (verified against Snowflake). Nothing has reached L3 yet. Some functions at L0 do run, and the registry records how they compared with Snowflake.
 
