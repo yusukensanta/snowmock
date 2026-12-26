@@ -24,8 +24,12 @@ const STAGE_ARRAY_BINDING_THRESHOLD: i32 = i32::MAX;
 
 /// Session parameters reported to clients. Drivers use `TIMEZONE`, the
 /// session's effective time zone, to render `TIMESTAMP_LTZ` values.
-pub(crate) fn session_parameters(time_zone: &str) -> Vec<NameValue> {
-    vec![
+pub(crate) fn session_parameters(
+    time_zone: &str,
+    autocommit: bool,
+    client: Client,
+) -> Vec<NameValue> {
+    let mut parameters = vec![
         NameValue::new("TIMEZONE", time_zone),
         NameValue::new("CLIENT_SESSION_KEEP_ALIVE", false),
         NameValue::new("CLIENT_SESSION_KEEP_ALIVE_HEARTBEAT_FREQUENCY", 3600),
@@ -33,7 +37,11 @@ pub(crate) fn session_parameters(time_zone: &str) -> Vec<NameValue> {
             "CLIENT_STAGE_ARRAY_BINDING_THRESHOLD",
             STAGE_ARRAY_BINDING_THRESHOLD,
         ),
-    ]
+    ];
+    if client.jdbc {
+        parameters.push(NameValue::new("AUTOCOMMIT", autocommit));
+    }
+    parameters
 }
 
 /// Session parameters sent at login as text, the form the service checks them
@@ -185,7 +193,7 @@ fn statement_type_id(kind: StatementKind) -> u32 {
 }
 
 /// Builds the JSON result for a finished (or described) statement.
-pub(crate) fn query_response(out: &QueryOutcome) -> QueryResponseData {
+pub(crate) fn query_response(out: &QueryOutcome, client: Client) -> QueryResponseData {
     let statement_type_id = statement_type_id(out.kind);
     let mut data = QueryResponseData::json(
         out.query_id.clone(),
@@ -203,7 +211,7 @@ pub(crate) fn query_response(out: &QueryOutcome) -> QueryResponseData {
         session_info(&out.context),
         out.finished_at.as_micros() / 1000,
     );
-    data.parameters = session_parameters(&out.time_zone);
+    data.parameters = session_parameters(&out.time_zone, out.autocommit, client);
     data.number_of_binds = u32::try_from(out.bind_count).unwrap_or(u32::MAX);
     data.array_bind_supported = out.array_bind_supported;
     data
@@ -222,8 +230,8 @@ pub(crate) fn upload_response(
 ) -> UploadResponseData {
     let session = session_info(&out.context);
     let presigned_url = client
-        .old_python_connector
-        .then(|| upload_url(upload, base));
+        .presigned_urls
+        .then(|| upload_url(upload, base, client));
     UploadResponseData {
         command: "UPLOAD".to_string(),
         src_locations: vec![upload.source.clone()],
@@ -237,7 +245,7 @@ pub(crate) fn upload_response(
         },
         query_id: out.query_id.clone(),
         statement_type_id: statement_type_id(out.kind),
-        parameters: session_parameters(&out.time_zone),
+        parameters: session_parameters(&out.time_zone, out.autocommit, client),
         final_database_name: session.database_name,
         final_schema_name: session.schema_name,
         final_warehouse_name: session.warehouse_name,
@@ -262,19 +270,23 @@ fn file_url(base: &str, location: &str, name: &str) -> String {
     )
 }
 
-/// The URL that an old Python connector uploads one file of `upload` to.
+/// The URL that a driver which needs one uploads one file of `upload` to.
 ///
 /// For most `PUT`s in SQL it asks again for each file, by the name in the
-/// stage alone, and uses only those answers. `write_pandas` doesn't, nor does
-/// a `PUT` after a `--` comment: all files go to the URL of the first answer.
+/// stage alone, and uses only those answers. The Python connector's
+/// `write_pandas` doesn't, nor does its `PUT` after a `--` comment: all files go to the URL of the first answer.
 /// For a pattern that would leave one file of many, so it gets a URL that is
 /// not found and says why. `[` is also taken for a file's own name when there
 /// is no directory, since `a[1].csv` is a common one.
-fn upload_url(upload: &Upload, base: &str) -> String {
-    let (dir, name) = upload
-        .source
-        .rsplit_once(['/', '\\'])
-        .unwrap_or(("", &upload.source));
+fn upload_url(upload: &Upload, base: &str, client: Client) -> String {
+    let source = upload.source.as_str();
+    let drive = source.as_bytes().get(1) == Some(&b':');
+    let local = drive || source.starts_with('/') || source.contains('\\');
+    let (dir, name) = if client.jdbc && !local {
+        ("", source)
+    } else {
+        source.rsplit_once(['/', '\\']).unwrap_or(("", source))
+    };
     if name.contains(['*', '?']) || (!dir.is_empty() && name.contains('[')) {
         return format!("{base}/snowmock-needs-one-PUT-for-each-file-from-this-connector");
     }
@@ -289,9 +301,9 @@ fn upload_url(upload: &Upload, base: &str) -> String {
 /// reached it at `base`.
 fn stage_info(location: &str, base: &str, client: Client) -> StageInfo {
     // Not a secret: snowmock checks no credentials (SECURITY.md). With a
-    // token the old connector would go to `end_point`, which it can't use.
-    let token = (!client.old_python_connector)
-        .then(|| ("GCS_ACCESS_TOKEN".to_string(), "snowmock".to_string()));
+    // token such a driver would go to `end_point`, which it can't use.
+    let token =
+        (!client.presigned_urls).then(|| ("GCS_ACCESS_TOKEN".to_string(), "snowmock".to_string()));
     StageInfo {
         location_type: "GCS".to_string(),
         location: location.to_string(),
@@ -318,7 +330,7 @@ pub(crate) fn download_response(
         local_location: download.target.clone(),
         parallel: download.parallel,
         stage_info: stage_info(&download.location, base, client),
-        presigned_urls: client.old_python_connector.then(|| {
+        presigned_urls: client.presigned_urls.then(|| {
             let files = download.files.iter();
             files
                 .map(|file| file_url(base, &download.location, file))
@@ -326,7 +338,7 @@ pub(crate) fn download_response(
         }),
         query_id: out.query_id.clone(),
         statement_type_id: statement_type_id(out.kind),
-        parameters: session_parameters(&out.time_zone),
+        parameters: session_parameters(&out.time_zone, out.autocommit, client),
         final_database_name: session.database_name,
         final_schema_name: session.schema_name,
         final_warehouse_name: session.warehouse_name,

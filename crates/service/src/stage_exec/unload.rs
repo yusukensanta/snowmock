@@ -9,14 +9,14 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use snowmock_catalog::parameters;
 use snowmock_exec::unload::{self as files, CsvFormat, FileType, UnloadColumn, Unloading, Written};
 use snowmock_sql::stage::Unload;
 
 use super::{
     Bind, CatalogExec, CatalogObject, Column, Compiled, Mode, OptionValue, Options, Output,
     SfError, SfResult, SfType, Stage, StageStore, Transaction, Transfer, Value, bound, character,
-    column, csv_format, invalid, json_format, number, parameters, parquet_format, select, text,
-    transaction,
+    column, csv_format, invalid, json_format, number, parquet_format, select, text, transaction,
 };
 
 /// `MAX_FILE_SIZE` when the statement has none.

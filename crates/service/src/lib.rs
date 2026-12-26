@@ -131,12 +131,22 @@ impl Session {
     fn time_zone(&self) -> String {
         time_zone(&self.parameters)
     }
+
+    /// The effective `AUTOCOMMIT`, looked up like the time zone.
+    fn autocommit(&self) -> bool {
+        autocommit(&self.parameters)
+    }
 }
 
 /// The effective `TIMEZONE` among session-level `parameters`: the value sent
 /// at login or set by `ALTER SESSION`, or the default.
 pub(crate) fn time_zone(parameters: &BTreeMap<String, String>) -> String {
     snowmock_catalog::parameters::effective(parameters, "TIMEZONE").unwrap_or_default()
+}
+
+/// The effective `AUTOCOMMIT` among session-level `parameters`.
+pub(crate) fn autocommit(parameters: &BTreeMap<String, String>) -> bool {
+    snowmock_catalog::parameters::effective(parameters, "AUTOCOMMIT").as_deref() != Some("false")
 }
 
 /// The effective `WEEK_START` among session-level `parameters`: 0 to 7, as
@@ -170,6 +180,9 @@ pub struct LoginOutcome {
     /// The session's effective `TIMEZONE`, which drivers use to render
     /// `TIMESTAMP_LTZ` values.
     pub time_zone: String,
+    /// The session's effective `AUTOCOMMIT`, which drivers take over as their
+    /// connection's.
+    pub autocommit: bool,
 }
 
 /// One result column.
@@ -348,6 +361,9 @@ pub struct QueryOutcome {
     /// The session's effective `TIMEZONE`, which drivers use to render
     /// `TIMESTAMP_LTZ` values.
     pub time_zone: String,
+    /// The session's effective `AUTOCOMMIT`, which drivers take over as their
+    /// connection's.
+    pub autocommit: bool,
     /// For a `PUT` or a `GET` that found files: the transfer the driver is to
     /// make. The statement has no rows of its own then; the driver reports
     /// what it transferred.
@@ -609,6 +625,7 @@ impl Service {
             user: session.user.clone(),
             context,
             time_zone: session.time_zone(),
+            autocommit: session.autocommit(),
         };
         self.sessions
             .write()
@@ -813,13 +830,7 @@ impl Service {
             }
             Compiled::UnsetVariables(names) => unset_variables(s, &names, mode),
             Compiled::AlterSession(c) => alter_session(s, c, mode).map_err(with_id)?,
-            Compiled::ShowVariables(filter) => {
-                let rows = match mode {
-                    Mode::Execute => variables::show_rows(&s.variables, s.id, &filter),
-                    Mode::Describe => Vec::new(),
-                };
-                (variables::show_columns(), rows, None)
-            }
+            Compiled::ShowVariables(filter) => show_variables(s, &filter, mode),
             other => {
                 let session = &mut *s;
                 let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary);
@@ -858,6 +869,7 @@ impl Service {
             bind_count,
             array_bind_supported,
             time_zone: s.time_zone(),
+            autocommit: s.autocommit(),
             transfer,
         })
     }
@@ -970,6 +982,19 @@ fn set_variables(
 
 /// A statement's columns and rows, and what it scanned.
 type StatementOutput = (Vec<Column>, Vec<Vec<Value>>, Option<ScanStats>);
+
+/// The rows of a `SHOW VARIABLES`, or only its columns when describing.
+fn show_variables(
+    s: &Session,
+    filter: &snowmock_catalog::show::ShowFilter,
+    mode: Mode,
+) -> StatementOutput {
+    let rows = match mode {
+        Mode::Execute => variables::show_rows(&s.variables, s.id, filter),
+        Mode::Describe => Vec::new(),
+    };
+    (variables::show_columns(), rows, None)
+}
 
 /// `UNSET`: a variable that is not set is no error. Describing removes nothing.
 fn unset_variables(s: &mut Session, names: &[String], mode: Mode) -> StatementOutput {
