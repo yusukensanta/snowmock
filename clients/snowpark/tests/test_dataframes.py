@@ -110,3 +110,14 @@ def test_closing_a_session(options):
     session.close()
     with pytest.raises(SnowparkSessionException):
         session.sql("select 1").collect()
+
+
+def test_asynchronous_queries(session, emp):
+    job = emp.sort("id").collect_nowait()
+    assert [r.ID for r in job.result()] == [1, 2, 3, 4]
+    assert job.is_done()
+    assert emp.count(block=False).result() == 4
+    assert [r.ID for r in emp.sort("id").to_local_iterator()] == [1, 2, 3, 4]
+    saved = emp.write.save_as_table("saved", block=False)
+    saved.result()
+    assert session.table("saved").count() == 4

@@ -128,6 +128,7 @@ impl Function {
             overridden: std::collections::BTreeMap::new(),
             variables: variables::Variables::new(),
             queries: Vec::new(),
+            statuses: Arc::default(),
             blocks: 0,
             owners_rights: false,
             txn: txn::Transaction::default(),

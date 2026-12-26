@@ -64,7 +64,7 @@ mod views;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use snowmock_catalog::parameters::{self, Literal, LiteralKind};
 use snowmock_catalog::{MemoryStore, MetadataStore};
@@ -154,6 +154,8 @@ struct Session {
     variables: variables::Variables,
     /// The ids of its statements, for `LAST_QUERY_ID`.
     queries: Vec<uuid::Uuid>,
+    /// How they ended, shared with [`OpenSession`].
+    statuses: Statuses,
     /// How many blocks and procedures run inside each other.
     blocks: usize,
     /// Whether one of them is a procedure with the rights of its owner.
@@ -167,9 +169,25 @@ struct Session {
     temporary: temporary::Temporary,
 }
 
+/// The statements of a session that ended, with the error of one that failed.
+type Statuses = Arc<Mutex<HashMap<uuid::Uuid, Option<SfError>>>>;
+
+/// How a statement ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryStatus {
+    /// It ran.
+    Succeeded,
+    /// It failed, with this error.
+    Failed(SfError),
+}
+
 /// A session and what is known of it without waiting for its statement.
 #[derive(Debug)]
 struct OpenSession {
+    /// Its user, who may ask how the statements of another session ended.
+    user: String,
+    /// How its statements ended, to be read while one runs.
+    statuses: Statuses,
     /// When the client was last heard of. Not with the session, which a running statement
     /// locks: a heartbeat must not wait for that.
     last_seen: Mutex<Timestamp>,
@@ -799,6 +817,7 @@ impl Service {
             overridden: BTreeMap::new(),
             variables: variables::Variables::new(),
             queries: Vec::new(),
+            statuses: Statuses::default(),
             blocks: 0,
             owners_rights: false,
             txn: txn::Transaction::default(),
@@ -821,6 +840,8 @@ impl Service {
             .insert(
                 outcome.session_token.clone(),
                 Arc::new(OpenSession {
+                    user: session.user.clone(),
+                    statuses: Arc::clone(&session.statuses),
                     last_seen: Mutex::new(self.clock.now()),
                     session: Mutex::new(session),
                 }),
@@ -842,6 +863,37 @@ impl Service {
             .lock()
             .map_err(|_| SfError::internal("session poisoned"))? = self.clock.now();
         Ok(session)
+    }
+
+    /// How the statement `id` ended, for a client that asks after sending it
+    /// asynchronously. `None` when it isn't known: no statement of this user
+    /// had the id, or it still runs.
+    ///
+    /// # Errors
+    /// `390111` when the token belongs to no open session.
+    pub fn query_status(&self, token: &str, id: &str) -> SfResult<Option<QueryStatus>> {
+        let open = self.session(token)?;
+        let Ok(id) = uuid::Uuid::parse_str(id) else {
+            return Ok(None);
+        };
+        // No session is locked: a status is asked for while statements run.
+        let sessions = self
+            .sessions
+            .read()
+            .map_err(|_| SfError::internal("session store poisoned"))?;
+        let of_user = sessions.values().filter(|s| s.user == open.user);
+        for session in of_user {
+            let statuses = session.statuses.lock();
+            let statuses = statuses.unwrap_or_else(PoisonError::into_inner);
+            if let Some(failed) = statuses.get(&id) {
+                return Ok(Some(match failed {
+                    Some(error) => QueryStatus::Failed(error.clone()),
+                    None => QueryStatus::Succeeded,
+                }));
+            }
+        }
+        // That of a session which is closed, while its result is kept.
+        Ok(self.results.status(id, &open.user, self.clock.now()))
     }
 
     /// Keeps a session alive. Doesn't wait for a statement that runs in it.
