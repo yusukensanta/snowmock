@@ -149,7 +149,9 @@ pub(super) fn set_zone(f: &mut ScalarFunction, zone: &str) -> bool {
         f.func = zoned;
         return changed;
     }
-    if f.func.name() != SCALAR || f.args.len() != 3 {
+    // A cast to `FIXED` has its precision and scale as a fourth argument.
+    let fixed = || constant_text(f.args.get(1).and_then(Expr::as_literal)) == Some("FIXED");
+    if f.func.name() != SCALAR || !(f.args.len() == 3 || f.args.len() == 4 && fixed()) {
         return false;
     }
     let zone = lit(zone);
@@ -535,7 +537,10 @@ fn too_many_digits(text: &str, precision: u8, scale: u8) -> Option<SfError> {
     // A double has more digits than a number literal can; rounding needs only
     // the first one dropped.
     let text = match text.split_once('.') {
-        Some((whole, fraction)) if whole.len() + fraction.len() > 38 => {
+        // An exponent is left whole: cutting the fraction would cut it too.
+        Some((whole, fraction))
+            if whole.len() + fraction.len() > 38 && !fraction.contains(['e', 'E']) =>
+        {
             let keep = fraction.len().min(usize::from(scale) + 1);
             &text[..whole.len() + 1 + keep]
         }

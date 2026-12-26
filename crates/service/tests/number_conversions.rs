@@ -227,4 +227,19 @@ fn casts_of_variants_and_booleans() {
         let error = svc.execute(&token, &sql).err().map(|e| e.error.code);
         assert_eq!(error.as_deref(), Some(code), "{value}");
     }
+    // Many digits and an exponent: the exponent is not cut off.
+    let long = "parse_json('\"1234.000000000000000000000000000000000000e-3\"')::number(3,0)";
+    let sql = format!("select ({long})::varchar");
+    assert_eq!(texts(&svc, &token, &sql), ["1"]);
+    // The value of the error is shown in the session's time zone.
+    svc.execute(&token, "alter session set timezone = 'Asia/Tokyo'")
+        .map_err(|e| e.error.message)
+        .expect("alter session");
+    let sql = "select to_variant(to_timestamp_ltz('2024-01-01 00:00:00'))::number";
+    let message = svc.execute(&token, sql).err().map(|e| e.error.message);
+    let message = message.unwrap_or_default();
+    assert!(
+        message.contains("2024-01-01 00:00:00.000 +0900"),
+        "{message}"
+    );
 }
