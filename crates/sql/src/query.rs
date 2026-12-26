@@ -33,7 +33,7 @@ use sqlparser::ast::{
     CaseWhen, CastKind, DataType, DateTimeField, ExactNumberInfo, ExcludeSelectItem, Expr,
     Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
     JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, Query, RenameSelectItem, Select,
-    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetQuantifier, Statement, TableAlias,
+    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetQuantifier, TableAlias,
     TableAliasColumnDef, TableFactor, TableWithJoins, TimezoneInfo, Visit, VisitMut, Visitor,
     VisitorMut, WildcardAdditionalOptions, WindowFrameBound, WindowSpec, WindowType,
     visit_relations,
@@ -1586,69 +1586,6 @@ impl VisitorMut for AliasItself<'_> {
     }
 }
 
-/// Refuses a recursive part that reads, without an alias, a table of the CTE's
-/// name: `db.s.r` beside `r`. The engine takes its columns for those of the CTE
-/// and returns other rows. Snowflake refuses it too, as a second reference of
-/// the CTE to itself (recorded 2026-12-26).
-///
-/// # Errors
-/// Not supported for such a statement.
-pub(crate) fn check_recursions(statement: &Statement) -> snowmock_core::SfResult<()> {
-    match Visit::visit(statement, &mut Recursions) {
-        ControlFlow::Break(name) => Err(snowmock_core::SfError::not_supported(format!(
-            "a table named like the recursive CTE {name} in its recursive part"
-        ))),
-        ControlFlow::Continue(()) => Ok(()),
-    }
-}
-
-struct Recursions;
-
-impl Visitor for Recursions {
-    type Break = String;
-
-    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<String> {
-        let Some(with) = query.with.as_ref().filter(|with| with.recursive) else {
-            return ControlFlow::Continue(());
-        };
-        for cte in &with.cte_tables {
-            let mut name = cte.alias.name.clone();
-            canon_ident(&mut name);
-            if let SetExpr::SetOperation { right, .. } = &*cte.query.body
-                && refers_to(&cte.query, &name)
-                && Visit::visit(&**right, &mut SameName(&name.value)).is_break()
-            {
-                return ControlFlow::Break(name.value);
-            }
-        }
-        ControlFlow::Continue(())
-    }
-}
-
-struct SameName<'a>(&'a str);
-
-impl Visitor for SameName<'_> {
-    type Break = ();
-
-    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
-        if let TableFactor::Table {
-            name,
-            alias: None,
-            args: None,
-            ..
-        } = factor
-            && let [_, .., ObjectNamePart::Identifier(last)] = name.0.as_slice()
-        {
-            let mut last = last.clone();
-            canon_ident(&mut last);
-            if last.value == self.0 {
-                return ControlFlow::Break(());
-            }
-        }
-        ControlFlow::Continue(())
-    }
-}
-
 /// Wraps each column of a recursive CTE's anchor (the left side of its
 /// `UNION`) in `snowmock_widen`, which types a number as `NUMBER(38,s)`, as
 /// Snowflake types the CTE's column. The columns are aliased first, so their
@@ -2328,6 +2265,7 @@ impl SqlQuery {
     #[must_use]
     pub fn new(mut query: Query, sql: &str) -> Self {
         flatten::number_binds(&mut query, sql);
+        crate::cte_names::settle(&mut query);
         let staged = crate::staged::reads(&query);
         let _ = VisitMut::visit(
             &mut query,
@@ -2795,6 +2733,7 @@ pub(crate) fn engine_expr_of(mut expr: Expr) -> EngineExpr {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use sqlparser::ast::Statement;
     use sqlparser::dialect::SnowflakeDialect;
     use sqlparser::parser::Parser;
 
