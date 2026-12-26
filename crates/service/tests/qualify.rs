@@ -69,3 +69,38 @@ fn as_recorded() {
         assert_eq!(run(sql), Err(("000992".to_string(), message)), "{sql}");
     }
 }
+
+/// A column called `qualify` stays a column, and a view is checked too.
+#[test]
+fn other_uses_of_the_word() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: Some("acme".into()),
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    let code = |sql: &str| svc.execute(&token, sql).err().map(|e| e.error.code);
+    for sql in [
+        "create database d",
+        "create table k (qualify int, a int)",
+        "select a + qualify, -qualify, a = qualify from k",
+        "select case when qualify = 1 then 2 end, not qualify = 1 from k",
+        "select a as x, a * qualify from k",
+        "select qualify from k",
+        "select a qualify from k",
+    ] {
+        assert_eq!(code(sql), None, "{sql}");
+    }
+    for sql in [
+        "create view w as select 1 as a qualify true",
+        "create view w as select a from k qualify true",
+        "select 1 is distinct from 2 qualify true",
+    ] {
+        assert_eq!(code(sql).as_deref(), Some("000992"), "{sql}");
+    }
+    let many = format!("select 1{}", " + qualify".repeat(20_000));
+    assert!(code(&many).is_some());
+}

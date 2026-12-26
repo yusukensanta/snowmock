@@ -836,6 +836,7 @@ impl Compiled {
 pub fn compile(sql: &str) -> SfResult<Compiled> {
     // Before anything reads the text: none of it runs when this refuses it.
     lexical::check(sql)?;
+    let typed = sql;
     // `database..name` for every reader that follows.
     let written = double_dot::written_out(sql);
     let sql = written.as_deref().unwrap_or(sql);
@@ -889,7 +890,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     ignored::check(&stmt)?;
     types::check_casts(&stmt)?;
     star::check(&stmt)?;
-    qualify::check(&stmt, written)?;
+    qualify::check(&stmt, typed)?;
     check_functions(&stmt)?;
     cte_names::check(&stmt)?;
     match stmt {
