@@ -44,6 +44,10 @@ const PATH_COLUMN: &str = "\u{1d}PATH";
 /// The names of the recursion and of the rows before, in its step.
 const RECURSION: &str = "__SNOWMOCK_HIERARCHY";
 const PARENT: &str = "__SNOWMOCK_PRIOR";
+/// The `WITH` query of the rows of the `FROM`.
+pub(crate) const SOURCE: &str = "\u{1d}SOURCE";
+/// The alias of a subquery without one.
+const SUBQUERY: &str = "\u{1d}SUBQUERY";
 
 /// Writes each query of `statement` that has `CONNECT BY` as a recursion.
 ///
@@ -113,42 +117,129 @@ fn column(table: &str, name: &str) -> Expr {
     Expr::CompoundIdentifier(vec![quoted(table), quoted(name)])
 }
 
-/// The table of the `FROM`: what the query calls it, and the name of its columns.
+/// The table of the `FROM`: what the query calls it, and what reads its rows.
 struct Table {
     factor: TableFactor,
     alias: String,
 }
 
-fn table(select: &Select) -> SfResult<Table> {
+/// The one source of the `FROM`, a table or a subquery, and its alias.
+fn source_of(select: &Select) -> SfResult<(TableFactor, String)> {
     let [TableWithJoins { relation, joins }] = select.from.as_slice() else {
         return Err(unsupported("over more than one table"));
     };
-    let TableFactor::Table {
-        name,
-        alias,
-        args: None,
-        sample: None,
-        ..
-    } = relation
-    else {
-        return Err(unsupported("over anything but a table"));
-    };
     if !joins.is_empty() {
-        return Err(unsupported("over a join"));
+        return Err(unsupported("over a join; put it in a subquery"));
     }
+    let (alias, default) = match relation {
+        TableFactor::Table {
+            name,
+            alias,
+            args: None,
+            sample: None,
+            ..
+        } => {
+            let last = name.0.last().and_then(ObjectNamePart::as_ident);
+            (alias, last.map(canonical))
+        }
+        TableFactor::Derived {
+            lateral: false,
+            subquery,
+            alias,
+            sample: None,
+        } => {
+            // The recursion reads it twice, and these can then give other rows.
+            if crate::walk::Visit::visit(&**subquery, &mut Cuts).is_break() {
+                return Err(unsupported(
+                    "over a subquery with LIMIT, TOP, FETCH or SAMPLE",
+                ));
+            }
+            (alias, Some(SUBQUERY.to_string()))
+        }
+        _ => return Err(unsupported("over anything but a table or a subquery")),
+    };
     if alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
         return Err(unsupported("over a table with column names in its alias"));
     }
-    let last = name.0.last().and_then(ObjectNamePart::as_ident);
     let alias = alias
         .as_ref()
         .map(|a| canonical(&a.name))
-        .or_else(|| last.map(canonical))
+        .or(default)
         .ok_or_else(|| unsupported("over this table"))?;
-    Ok(Table {
-        factor: relation.clone(),
-        alias,
-    })
+    let mut factor = relation.clone();
+    // A table's alias is that of what reads its rows.
+    if let TableFactor::Table { alias, .. } = &mut factor {
+        *alias = None;
+    }
+    Ok((factor, alias))
+}
+
+/// Finds what gives only some of a query's rows.
+struct Cuts;
+
+impl sqlparser::ast::Visitor for Cuts {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        if query.limit_clause.is_some() || query.fetch.is_some() {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+        if select.top.is_some() {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        match factor {
+            TableFactor::Table {
+                sample: Some(_), ..
+            }
+            | TableFactor::Derived {
+                sample: Some(_), ..
+            } => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        }
+    }
+}
+
+/// The `WITH` query that reads `factor`. The recursion reads it twice, so what
+/// has other values each time is refused as in any `WITH` query
+/// ([`crate::computed_once`]), also inside a view.
+fn read_once(factor: TableFactor) -> SfResult<Cte> {
+    let mut statements = limits::parse("SELECT * FROM t")?;
+    let Some(Statement::Query(mut query)) = statements.pop() else {
+        return Err(SfError::internal("no SELECT"));
+    };
+    let SetExpr::Select(select) = &mut *query.body else {
+        return Err(SfError::internal("no SELECT"));
+    };
+    select.from = vec![TableWithJoins {
+        relation: factor,
+        joins: Vec::new(),
+    }];
+    Ok(cte(SOURCE, *query))
+}
+
+/// The `WITH` query `name AS (query)`.
+fn cte(name: &str, query: Query) -> Cte {
+    Cte {
+        alias: TableAlias {
+            // Written before the CTE's own `AS`.
+            explicit: false,
+            name: quoted(name),
+            columns: Vec::new(),
+            at: None,
+        },
+        query: Box::new(query),
+        from: None,
+        materialized: None,
+        closing_paren_token: sqlparser::ast::helpers::attached_token::AttachedToken::empty(),
+    }
 }
 
 /// The column that `expr` names, of the hierarchy's table.
@@ -773,7 +864,11 @@ fn hierarchy(query: &mut Query, number: usize, source: Option<&Source>) -> SfRes
     if number > 1 {
         return Err(unsupported("more than once in a statement"));
     }
-    let table = table(&select)?;
+    let (factor, alias) = source_of(&select)?;
+    let table = Table {
+        factor: named(SOURCE, &alias)?,
+        alias,
+    };
     let (start, condition) = clauses(&select, &table)?;
     if !matches!(&select.group_by, GroupByExpr::Expressions(e, m) if e.is_empty() && m.is_empty())
         || select.having.is_some()
@@ -810,30 +905,18 @@ fn hierarchy(query: &mut Query, number: usize, source: Option<&Source>) -> SfRes
         relation: named(RECURSION, &table.alias)?,
         joins: Vec::new(),
     }];
-    let cte = Cte {
-        alias: TableAlias {
-            // Written before the CTE's own `AS`.
-            explicit: false,
-            name: quoted(RECURSION),
-            columns: Vec::new(),
-            at: None,
-        },
-        query: Box::new(recursion),
-        from: None,
-        materialized: None,
-        closing_paren_token: sqlparser::ast::helpers::attached_token::AttachedToken::empty(),
-    };
+    let ctes = [read_once(factor)?, cte(RECURSION, recursion)];
     *query.body = SetExpr::Select(body);
     match &mut query.with {
         Some(with) => {
             with.recursive = true;
-            with.cte_tables.push(cte);
+            with.cte_tables.extend(ctes);
         }
         None => {
             query.with = Some(With {
                 with_token: sqlparser::ast::helpers::attached_token::AttachedToken::empty(),
                 recursive: true,
-                cte_tables: vec![cte],
+                cte_tables: ctes.into(),
             });
         }
     }

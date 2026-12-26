@@ -55,8 +55,6 @@ For `ANY` and subqueries the service first runs a query for the values (`dynamic
   - several aggregates, `FOR (a, b)` and other forms that are syntax errors on Snowflake.
 - A `BOOLEAN` column can't be matched with strings (`IN ('true')`), which fails: the engine doesn't compare them, in a `WHERE` neither.
 - `COUNT_IF` in a `PIVOT` has the type of `COUNT_IF` elsewhere here (Snowflake: `NUMBER(13,0)`), and `SUM(IFF(c, 1, 0))`, a syntax error there, runs as it.
-- `COUNT` gives `NUMBER(38,0)`, as elsewhere here (Snowflake: `NUMBER(18,0)`).
-- `DEFAULT ON NULL` over a `SUM` can have less precision than Snowflake's (`NUMBER(21,3)` for `NUMBER(23,3)`), as `COALESCE` over it has.
 
 ## Try it
 

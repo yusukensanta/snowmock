@@ -1213,29 +1213,18 @@ fn computes(plan: &Plan) -> bool {
         .any(|s| matches!(s, Source::Expr(..) | Source::Field(_, true))))
 }
 
-/// The files that `list` selects, with their bytes, for a statement that reads
-/// them without keeping others out. A file that was removed since it was listed
-/// makes it list once more: the answer is then that of a moment later. A file
-/// that is listed and can't be read is an error, never fewer rows.
-fn read_listed(
-    stages: &StageStore,
-    mut list: impl FnMut() -> SfResult<Vec<Selected>>,
-) -> SfResult<Vec<(Selected, Vec<u8>)>> {
-    let mut again = true;
-    'listing: loop {
-        let mut read = Vec::new();
-        for file in list()? {
-            match stages.read_if_there(&file.file.key)? {
-                Some(bytes) => read.push((file, bytes)),
-                None if again && stages.head(&file.file.key)?.is_none() => {
-                    again = false;
-                    continue 'listing;
-                }
-                None => return Err(remote_file_not_found(&file.shown)),
-            }
-        }
-        return Ok(read);
-    }
+/// The listed `files` with their bytes, for a statement that reads them without
+/// keeping others out. One that is gone is an error and never fewer rows.
+/// Listing once more wouldn't do: a stage that is renamed meanwhile lists
+/// nothing under its old place.
+fn read_listed(stages: &StageStore, files: Vec<Selected>) -> SfResult<Vec<(Selected, Vec<u8>)>> {
+    files
+        .into_iter()
+        .map(|file| match stages.read_if_there(&file.file.key)? {
+            Some(bytes) => Ok((file, bytes)),
+            None => Err(remote_file_not_found(&file.shown)),
+        })
+        .collect()
 }
 
 /// The target columns of a `COPY` with their types.
@@ -2102,7 +2091,8 @@ impl CatalogExec<'_> {
             ));
         };
         let mut found: Vec<Inferred> = Vec::new();
-        let mut files = read_listed(stages, || select(stages, &stage, &location.path, None))?;
+        let listed = select(stages, &stage, &location.path, None)?;
+        let mut files = read_listed(stages, listed)?;
         let count = files.len();
         for (file, bytes) in &mut files {
             let name = stage.path(&file.file);
@@ -2885,7 +2875,7 @@ fn bound(options: Options, binds: &BTreeMap<usize, Bind>) -> SfResult<Options> {
 /// What a statement means for the session's transaction, before it runs:
 /// `BEGIN`, `COMMIT` and `ROLLBACK` are done here, and their result returned.
 /// A statement that changes the catalog first commits an open transaction,
-/// as on Snowflake. With `AUTOCOMMIT` off, any other statement opens one.
+/// as on Snowflake; one that is sure to change nothing may not (`unchanged.rs`). With `AUTOCOMMIT` off, any other statement opens one.
 pub(crate) fn transaction(
     exec: &CatalogExec<'_>,
     compiled: &Compiled,
@@ -2934,7 +2924,13 @@ pub(crate) fn transaction(
         | Compiled::UndropDatabase(_)
         | Compiled::Truncate { .. }
         | Compiled::CommentContainer { .. } => {
-            txn.commit()?;
+            // With `AUTOCOMMIT` off it isn't recorded, so there it commits.
+            let kept = txn.is_open()
+                && crate::autocommit(exec.session_parameters)
+                && exec.changes_nothing(compiled);
+            if !kept {
+                txn.commit()?;
+            }
             Ok(None)
         }
         // The session's own state.
