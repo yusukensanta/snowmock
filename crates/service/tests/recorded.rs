@@ -311,6 +311,7 @@ recorded! {
     sums
     scalar_subqueries
     star_arguments
+    subquery_joins
     ungrouped_columns
     union_by_name
     using_key_types

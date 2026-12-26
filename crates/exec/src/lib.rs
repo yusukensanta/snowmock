@@ -79,6 +79,7 @@ mod names;
 mod now;
 mod null_args;
 mod number_funcs;
+mod on_subqueries;
 mod outer_refs;
 mod per_row;
 mod percentile;
@@ -885,6 +886,7 @@ fn context(
         .with_expr_planners(planners)
         .with_default_features()
         .with_analyzer_rule(Arc::new(as_text::Rule::new(time)))
+        .with_analyzer_rule(Arc::new(on_subqueries::Rule))
         .with_optimizer_rules(optimizer_rules(&time.time_zone))
         .with_physical_optimizer_rules(guard::physical_optimizer_rules())
         .with_statistics_registry(exact_statistics::registry())

@@ -112,7 +112,18 @@ The engine can't move a correlated condition out through an alias that hides the
 
 An aggregate without `GROUP BY` gives a row for every outer row, so `LATERAL (SELECT COUNT(*) c FROM u WHERE u.id = t.id)` keeps them all, with 0 where nothing matches. A `HAVING` then takes outer rows away, unlike in a scalar subquery ([casts](casts.md)), where the value over no rows takes the place (recorded 2026-12-25, replayed by `crates/service/tests/recorded/lateral_having.txt`). The engine kept those rows with `NULL`s. `lateral_having.rs` in `snowmock-exec` therefore leaves only the aggregate in the `LATERAL`, and moves the `HAVING` and the SELECT list above the join (#475). As on Snowflake, `002031` refuses `IN` or `EXISTS` in the `HAVING`, a subquery that reads the aggregate, and a `HAVING` that reads a query further out.
 
+### Subqueries in `ON`
+
+Recorded on 2026-12-26 (#332), replayed by `crates/service/tests/recorded/subquery_joins.txt`:
+
+- An inner join takes `EXISTS`, `IN` and scalar subqueries in its `ON`, also correlated ones.
+- In an outer join, a subquery condition that reads the side whose rows are kept drops rows of that side: with `a` = 1, 2 and no match for 2, `a LEFT JOIN b ON a.id = b.id AND a.id IN (SELECT 2)` gives only `2, NULL`.
+
+The engine runs `EXISTS` and a correlated scalar subquery only in a filter. For an inner join `snowmock-exec` (`on_subqueries.rs`) moves such a condition above the join, which keeps the same rows.
+
 ## Differences
+
+- **`EXISTS` and correlated scalar subqueries in the `ON` of an outer join** are not supported (`SNOWMOCK-0001`), and neither is `IN` over the side whose rows are kept. Snowflake runs some of these; its rows for the last kind aren't those of the standard, so they aren't copied.
 
 - **Versions up to v0.14.11** let names outside a subquery without an alias read the tables inside it (#362). A correlated condition could compare the inner table with itself and return wrong rows, `SELECT b.y FROM (SELECT * FROM b)` worked, and the same table beside such a subquery failed with `000013`.
 - **A `WITH` name used again** (recorded 2026-12-25). `WITH a AS (SELECT * FROM a) SELECT id FROM a` fails with `000013`, on Snowflake with `001100`, `'A' is an invalid Recursive CTE`. An inner `WITH` that reads and reuses the name of an outer one, `WITH w AS (SELECT 1 k) SELECT * FROM (WITH w AS (SELECT k + 1 k FROM w) SELECT k FROM w) p`, runs on Snowflake and fails here with `000013`.
