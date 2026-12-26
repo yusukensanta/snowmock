@@ -1,0 +1,26 @@
+[project]
+name = "snowmock-sqlalchemy-e2e"
+version = "0"
+description = "snowflake-sqlalchemy, pandas and Alembic against snowmock"
+requires-python = ">=3.12"
+# Pinned exactly, as clients/python: a bump is a compatibility event.
+dependencies = [
+    "snowflake-connector-python==5.4.0",
+    "snowflake-sqlalchemy==2.1.0",
+    "sqlalchemy==2.1.10",
+    "alembic==1.20.1",
+    "pandas==3.1.2",
+]
+
+[dependency-groups]
+dev = [
+    "pyarrow>=27.0.0",
+    "pytest>=8",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"

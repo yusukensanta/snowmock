@@ -145,6 +145,7 @@ A retention time of 0 on a schema or database is not modelled: they can always b
 
 ## Differences
 
+- `DESCRIBE TABLE | VIEW … TYPE = COLUMNS` lists the columns, as without the clause, and another word is `001008`. `TYPE = STAGE`, which lists a table stage's properties on Snowflake, is `SNOWMOCK-0001`.
 - A statement with `database..name` is read with `PUBLIC` written into it. So the text of a view made that way has `PUBLIC`, an unaliased column that is computed from such a name shows it, and the position in an error on the same line is 6 further for each. A name in the argument of `IDENTIFIER(…)` is not read that way.
 - There is no RBAC yet. Owners are the current role, and `USE ROLE` and `USE WAREHOUSE` accept any name. Grants are stored and shown, and nothing checks them ([grants](grants.md)).
 - `CREATE TABLE ... AS SELECT` and `CREATE TABLE ... LIKE` work, with the differences listed in [views and CTAS](views-and-ctas.md#differences).
