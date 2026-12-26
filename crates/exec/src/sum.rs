@@ -4,7 +4,8 @@
 //! number (#317). Snowflake adds in 128 bits too, but fails (recorded 2026-12-25):
 //!
 //! - `100058` when an addition passes 128 bits, as an aggregate or over a whole
-//!   partition, even if later rows bring the sum back;
+//!   partition, even if later rows bring the sum back (with `DISTINCT`, here only when
+//!   the whole sum does);
 //! - `100045` when the sum of a frame does, for a window that moves or grows;
 //! - `100071` when the sum fits 128 bits but not 38 digits.
 //!
@@ -231,15 +232,15 @@ struct Total {
     scale: i8,
     purpose: Use,
     sum: Option<i128>,
-    /// The values so far, for `DISTINCT`.
+    /// The values so far, for `DISTINCT`. They have no order, so they are added at the
+    /// end, in 256 bits: only the total can pass 128.
     seen: Option<HashMap<i128, u64>>,
 }
 
 impl Total {
     fn add(&mut self, value: i128) -> Result<()> {
-        if let Some(seen) = &mut self.seen
-            && seen.insert(value, 1).is_some()
-        {
+        if let Some(seen) = &mut self.seen {
+            seen.insert(value, 1);
             return Ok(());
         }
         let sum = self.sum.unwrap_or(0).checked_add(value);
@@ -287,12 +288,9 @@ impl Accumulator for Total {
         let Some(seen) = &self.seen else {
             return Ok(vec![scalar(self.sum, &self.result)?]);
         };
-        // In one order each time: it decides whether adding them passes 128 bits.
-        let mut values: Vec<_> = seen.keys().copied().collect();
-        values.sort_unstable();
-        let values = values
-            .into_iter()
-            .map(|value| scalar(Some(value), &self.result))
+        let values = seen
+            .keys()
+            .map(|value| scalar(Some(*value), &self.result))
             .collect::<Result<Vec<_>>>()?;
         Ok(vec![ScalarValue::List(ScalarValue::new_list(
             &values,
@@ -302,7 +300,16 @@ impl Accumulator for Total {
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        let sum = self.sum.map(|sum| checked(sum, self.scale, self.purpose));
+        let sum = match &self.seen {
+            Some(seen) if !seen.is_empty() => {
+                let sum = seen.keys().fold(i256::ZERO, |sum, value| {
+                    sum.wrapping_add(i256::from_i128(*value))
+                });
+                Some(sum.to_i128().ok_or_else(overflow)?)
+            }
+            _ => self.sum,
+        };
+        let sum = sum.map(|sum| checked(sum, self.scale, self.purpose));
         scalar(sum.transpose()?, &self.result)
     }
 
@@ -486,5 +493,58 @@ impl GroupsAccumulator for Groups {
 
     fn size(&self) -> usize {
         size_of_val(self) + self.sums.capacity() * size_of::<Option<i128>>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use arrow::array::Decimal128Array;
+
+    use super::*;
+
+    fn distinct() -> Total {
+        Total {
+            result: WHOLE,
+            scale: 0,
+            purpose: Use::Total,
+            sum: None,
+            seen: Some(HashMap::new()),
+        }
+    }
+
+    fn array(values: &[i128]) -> ArrayRef {
+        let array = Decimal128Array::from(values.to_vec());
+        Arc::new(array.with_precision_and_scale(MAX_PRECISION, 0).unwrap())
+    }
+
+    /// The values pass 128 bits in some orders, but their sum doesn't.
+    #[test]
+    fn a_distinct_sum_depends_on_no_order() {
+        let (a, b) = (9 * 10_i128.pow(37), 89 * 10_i128.pow(36));
+        let mut values = vec![a, b, 1, -a, -b, -b];
+        for _ in 0..values.len() {
+            values.rotate_left(1);
+            let mut whole = distinct();
+            for part in values.chunks(4) {
+                let mut partial = distinct();
+                partial.update_batch(&[array(part)]).unwrap();
+                let state = partial.state().unwrap();
+                let state: Vec<_> = state.iter().map(|s| s.to_array().unwrap()).collect();
+                whole.merge_batch(&state).unwrap();
+            }
+            assert_eq!(whole.evaluate().unwrap(), scalar(Some(1), &WHOLE).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_distinct_sum_past_128_bits_fails() {
+        let mut total = distinct();
+        assert_eq!(total.evaluate().unwrap(), scalar(None, &WHOLE).unwrap());
+        let a = 9 * 10_i128.pow(37);
+        total.update_batch(&[array(&[a, a - 1])]).unwrap();
+        let error = total.evaluate().unwrap_err().to_string();
+        assert!(error.contains("Value overflow"), "{error}");
     }
 }
