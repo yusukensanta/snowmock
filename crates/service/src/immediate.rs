@@ -1,12 +1,15 @@
 //! `EXECUTE IMMEDIATE`: finds the statement that a text holds.
 
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
 use snowmock_core::{SfError, SfResult, Value};
-use snowmock_sql::{StatementText, execute_immediate};
+use snowmock_sql::stage::StageLocation;
+use snowmock_sql::{FileStatement, StatementText, execute_immediate, file_statements};
 
-use crate::Bind;
+use crate::catalog_exec::CatalogExec;
 use crate::variables::{self, Variables};
+use crate::{Bind, Mode, QueryError, QueryOutcome, Service, Session, context, txn};
 
 /// How many texts can be inside each other. More are a variable that runs itself.
 const DEEPEST: usize = 100;
@@ -22,7 +25,10 @@ pub(crate) fn text(
     let mut found: Option<String> = None;
     for _ in 0..DEEPEST {
         let next = match execute_immediate(found.as_deref().unwrap_or(sql))? {
-            None => return found.map_or(Ok(None), |sql| check(&sql).map(|()| Some(sql))),
+            // A file runs statement by statement; see `Service::run_file`.
+            None | Some(StatementText::File(_)) => {
+                return found.map_or(Ok(None), |sql| check(&sql).map(|()| Some(sql)));
+            }
             Some(StatementText::Given(text)) => text,
             // One that is NULL doesn't exist here (recorded).
             Some(StatementText::Variable { name, at }) => variables
@@ -48,6 +54,138 @@ pub(crate) fn text(
     ))
 }
 
+impl Service {
+    /// `EXECUTE IMMEDIATE FROM`: runs the statements of the staged file at
+    /// `location` in the session, and gives the result of the last one. All of
+    /// the file is parsed before the first one runs (recorded 2026-12-26).
+    pub(crate) fn run_file(
+        &self,
+        session: &mut Session,
+        location: &str,
+        mode: Mode,
+    ) -> Result<QueryOutcome, QueryError> {
+        if mode != Mode::Execute {
+            let error = SfError::not_supported("a description of EXECUTE IMMEDIATE FROM");
+            return Err(self.failed_early(session, error, mode));
+        }
+        if session.running_file {
+            let error = SfError::not_supported("EXECUTE IMMEDIATE FROM in a script file");
+            return Err(self.failed_early(session, error, mode));
+        }
+        let (name, statements) = match self.script_file(session, location) {
+            Ok(found) => found,
+            Err(error) => return Err(self.failed_early(session, error, mode)),
+        };
+        session.running_file = true;
+        let mut last = Err(QueryError::from(SfError::internal("no statement")));
+        for statement in statements {
+            last = self
+                .run_in(session, &statement.text, &BTreeMap::new(), None, mode)
+                .map_err(|mut failed| {
+                    let at = format!(
+                        " on line {} at position {}",
+                        statement.line, statement.position
+                    );
+                    failed.error.message = uncaught(&name, &at, &failed.error.message);
+                    failed
+                });
+            if last.is_err() {
+                break;
+            }
+        }
+        session.running_file = false;
+        last
+    }
+
+    /// The name of a staged script for messages, and its bytes.
+    fn staged_script(
+        &self,
+        session: &mut Session,
+        location: &StageLocation,
+    ) -> SfResult<(String, Vec<u8>)> {
+        let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary);
+        let exec = CatalogExec {
+            store: &store,
+            temporary: &session.temporary.tables,
+            engine: &self.engine,
+            binds: &BTreeMap::new(),
+            context: &mut session.context,
+            facts: context::facts!(session),
+            session_parameters: &session.parameters,
+            texts: snowmock_exec::Texts::Session,
+            variables: &session.variables,
+            history: crate::history(&self.results, &session.queries, &session.user),
+            now: self.clock.now(),
+            large: &self.large,
+            turn: Cell::new(None),
+            held: RefCell::default(),
+            staging: None,
+            copy_grants: false,
+            table_options: snowmock_sql::TableOptions::default(),
+        };
+        exec.script_bytes(&self.stages, location, &session.user)
+    }
+
+    /// The name of a staged script for messages, and its statements.
+    fn script_file(
+        &self,
+        session: &mut Session,
+        location: &str,
+    ) -> SfResult<(String, Vec<FileStatement>)> {
+        if !location.starts_with('@') {
+            return Err(SfError::new(
+                "001503",
+                "42601",
+                format!(
+                    "Relative file references like '{location}' cannot be used in top-level \
+                     EXECUTE IMMEDIATE calls."
+                ),
+            ));
+        }
+        let (name, bytes) =
+            self.staged_script(session, &snowmock_sql::stage::location(location)?)?;
+        let script = String::from_utf8(bytes)
+            .map_err(|_| SfError::not_supported("a script file that is not UTF-8"))?;
+        let script = script.strip_prefix('\u{feff}').unwrap_or(&script);
+        let parsed = file_statements(script).and_then(|statements| {
+            for statement in &statements {
+                // Where it stands in the file, for the place of a syntax error.
+                let padded = format!(
+                    "{}{}{}",
+                    "\n".repeat(usize::try_from(statement.line - 1).unwrap_or(0)),
+                    " ".repeat(usize::try_from(statement.position).unwrap_or(0)),
+                    statement.text
+                );
+                // These are read elsewhere than by `compile`.
+                let word = snowmock_sql::first_word(&statement.text);
+                if matches!(word.as_deref(), Some("CALL" | "EXECUTE")) {
+                    continue;
+                }
+                if let Err(e) = snowmock_sql::compile(&padded)
+                    && e.code == "001003"
+                {
+                    return Err(e);
+                }
+            }
+            Ok(statements)
+        });
+        match parsed {
+            Ok(statements) => Ok((name, statements)),
+            Err(mut e) => {
+                if e.code != "SNOWMOCK-0001" {
+                    e.message = uncaught(&name, "", &e.message);
+                }
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Snowflake's message for an error in a script file.
+fn uncaught(file: &str, place: &str, message: &str) -> String {
+    format!("Uncaught exception of type 'STATEMENT_ERROR' in file {file}{place}: \n{message}")
+}
+
 /// Snowflake's error for a text that is NULL or empty.
 pub(crate) fn empty() -> SfError {
     SfError::new(
@@ -65,5 +203,94 @@ fn check(sql: &str) -> SfResult<()> {
             "{verb} in EXECUTE IMMEDIATE"
         ))),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use crate::stage_exec::tests::Fixture;
+
+    fn staged() -> Fixture {
+        let f = Fixture::new();
+        for (name, content) in [
+            (
+                "two.sql",
+                "create or replace table e1 (x int);\ninsert into e1 values (1), (2); -- a; comment\n\
+                 select x * 10 y from e1 order by 1;\n",
+            ),
+            (
+                "bad.sql",
+                "insert into e1 values (3);\nselect * from nope;\ninsert into e1 values (4);\n",
+            ),
+            ("syn.sql", "insert into e1 values (9);\nselec 1;\n"),
+            ("empty.sql", "-- only a comment\n"),
+            ("ctx.sql", "set v = 'a;b';\nselect $v v"),
+            ("deep.sql", "execute immediate from @s/x/two.sql;"),
+        ] {
+            f.put("PUT file:///x @s/x", name, content);
+        }
+        f
+    }
+
+    #[test]
+    fn a_staged_file_runs_and_gives_its_last_result() {
+        let f = staged();
+        assert_eq!(
+            f.texts("execute immediate from @s/x/two.sql").concat(),
+            ["10", "20"]
+        );
+        assert_eq!(
+            f.texts("EXECUTE IMMEDIATE FROM '@s/x/ctx.sql';").concat(),
+            ["a;b"]
+        );
+        // The file's variables stay (recorded).
+        assert_eq!(f.texts("select $v").concat(), ["a;b"]);
+    }
+
+    #[test]
+    fn errors_name_the_file_as_recorded() {
+        let f = staged();
+        f.run("execute immediate from @s/x/two.sql");
+        let e = f.error("execute immediate from @s/x/bad.sql");
+        assert_eq!((e.code.as_str(), e.sqlstate.as_str()), ("002003", "42S02"));
+        assert!(
+            e.message.starts_with(
+                "Uncaught exception of type 'STATEMENT_ERROR' in file @S/x/bad.sql on line 2 at \
+                 position 0: \nSQL compilation error:\n"
+            ),
+            "{}",
+            e.message
+        );
+        // The statements before it ran.
+        assert_eq!(
+            f.texts("select count(*) from e1 where x = 3").concat(),
+            ["1"]
+        );
+        // A file is parsed before any of it runs.
+        let e = f.error("execute immediate from @s/x/syn.sql");
+        assert_eq!(e.code, "001003");
+        let start = "Uncaught exception of type 'STATEMENT_ERROR' in file @S/x/syn.sql: \n\
+                     SQL compilation error:\n";
+        assert!(e.message.starts_with(start), "{}", e.message);
+        // The line in the file.
+        assert!(e.message.contains("Line: 2"), "{}", e.message);
+        assert_eq!(
+            f.texts("select count(*) from e1 where x = 9").concat(),
+            ["0"]
+        );
+        let e = f.error("execute immediate from @s/x/empty.sql");
+        assert_eq!(e.code, "000900");
+        let e = f.error("execute immediate from @s/x/nothing.sql");
+        assert_eq!((e.code.as_str(), e.sqlstate.as_str()), ("001501", "02000"));
+        let e = f.error("execute immediate from './two.sql'");
+        assert_eq!((e.code.as_str(), e.sqlstate.as_str()), ("001503", "42601"));
+        assert_eq!(f.error("execute immediate from @nope/a.sql").code, "002003");
+        for refused in [
+            "execute immediate from @s/x/two.sql using (a => 1)",
+            "execute immediate from @s/x/deep.sql",
+        ] {
+            assert_eq!(f.error(refused).code, "SNOWMOCK-0001", "{refused}");
+        }
     }
 }

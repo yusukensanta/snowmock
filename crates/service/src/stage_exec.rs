@@ -1903,6 +1903,43 @@ impl CatalogExec<'_> {
         }
     }
 
+    /// The staged file that an `EXECUTE IMMEDIATE FROM` names: what its errors
+    /// call it, and its bytes.
+    pub(crate) fn script_bytes(
+        &self,
+        stages: &StageStore,
+        location: &StageLocation,
+        user: &str,
+    ) -> SfResult<(String, Vec<u8>)> {
+        let stage = self.stage(location, user, "EXECUTE IMMEDIATE")?;
+        let path = clean_path(&location.path)?;
+        let key = format!("{}/{path}", stage.root);
+        let stage_name = match &location.stage {
+            StageRef::Named(name) => name.last().to_string(),
+            StageRef::User | StageRef::Table(_) => {
+                return Err(SfError::not_supported(
+                    "EXECUTE IMMEDIATE FROM a user or a table stage",
+                ));
+            }
+        };
+        let found = match stages.head(&key)? {
+            Some(_) => stages.read_if_there(&key)?,
+            None => None,
+        };
+        let Some(bytes) = found else {
+            let full = stage.object.as_ref().map(|o| o.key.qualified());
+            return Err(SfError::new(
+                "001501",
+                "02000",
+                format!(
+                    "File '/{path}' not found in stage '{}'.",
+                    full.unwrap_or_default()
+                ),
+            ));
+        };
+        Ok((format!("@{stage_name}/{path}"), bytes))
+    }
+
     fn staged_table(&self, name: &ObjName, action: &str) -> SfResult<(Table, [String; 3])> {
         let (d, s, t) = self.resolve_table(name, action)?;
         let table = self.store.table(&d, &s, &t)?.ok_or_else(|| {

@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! EXECUTE IMMEDIATE { '<statement>' | $<variable> | ? | (<query>) }
+//! EXECUTE IMMEDIATE FROM { @<stage>/<path> | '@<stage>/<path>' }
 //! ```
 //!
 //! This only finds where the text is. The service puts it in place of the
@@ -20,6 +21,9 @@ use crate::dml_errors::Tokens;
 pub enum StatementText {
     /// A string, or a query in brackets.
     Given(String),
+    /// `FROM <location>`: the statements of a staged file. The location as it
+    /// is written, without quotes.
+    File(String),
     /// `$name`
     Variable {
         /// Canonical variable name.
@@ -42,7 +46,7 @@ pub enum StatementText {
 /// # Errors
 /// - `001003` / `42000` for anything else than one of the forms above.
 /// - `002041` / `42601` for `USING`, which only a script can have.
-/// - `SNOWMOCK-0001` for `EXECUTE IMMEDIATE FROM`.
+/// - `SNOWMOCK-0001` for `USING` and other options of `EXECUTE IMMEDIATE FROM`.
 pub fn execute_immediate(sql: &str) -> SfResult<Option<StatementText>> {
     if crate::stage::first_word(sql).as_deref() != Some("EXECUTE") {
         return Ok(None);
@@ -60,6 +64,9 @@ pub fn execute_immediate(sql: &str) -> SfResult<Option<StatementText>> {
     }
     if !tokens.get(1).is_some_and(|t| is_word(t, "IMMEDIATE")) {
         return Ok(None);
+    }
+    if tokens.get(2).is_some_and(|t| is_word(t, "FROM")) && tokens.len() > 3 {
+        return from_file(&sql[offset(sql, &tokens[3])..]).map(Some);
     }
     let unexpected = |at: usize| Tokens::of(sql).unexpected(&[at]);
     let mut brackets = 0;
@@ -115,9 +122,6 @@ pub fn execute_immediate(sql: &str) -> SfResult<Option<StatementText>> {
         (Token::Colon, Some(Token::Word(word))) => {
             return Err(placeholder(first, &word.value).missing_bind());
         }
-        (Token::Word(_), _) if is_word(first, "FROM") => {
-            return Err(SfError::not_supported("EXECUTE IMMEDIATE FROM"));
-        }
         (Token::Comma | Token::RParen | Token::SemiColon, _) => return Err(unexpected(at)),
         (Token::Word(_), _) if is_word(first, "SELECT") => return Err(unexpected(at)),
         _ => return Err(no_text(first)),
@@ -140,6 +144,88 @@ pub fn execute_immediate(sql: &str) -> SfResult<Option<StatementText>> {
 }
 
 /// Whether `token` is the unquoted word `word`.
+/// What follows `FROM`: a location, in quotes or not.
+fn from_file(rest: &str) -> SfResult<StatementText> {
+    let (location, after) = if let Some(quoted) = rest.strip_prefix('\'') {
+        quoted
+            .split_once('\'')
+            .ok_or_else(|| SfError::not_supported("EXECUTE IMMEDIATE FROM with this location"))?
+    } else {
+        let end = rest.find([' ', '\t', '\r', '\n', '(', ';']);
+        rest.split_at(end.unwrap_or(rest.len()))
+    };
+    if !after
+        .trim_matches(|c: char| c == ';' || c.is_whitespace())
+        .is_empty()
+    {
+        return Err(SfError::not_supported(
+            "EXECUTE IMMEDIATE FROM with USING or other options",
+        ));
+    }
+    Ok(StatementText::File(location.to_string()))
+}
+
+/// A statement of a script file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileStatement {
+    /// The line it starts on, counted from 1.
+    pub line: u64,
+    /// Where it starts in that line, counted from 0.
+    pub position: u64,
+    /// Its text, without the `;`.
+    pub text: String,
+}
+
+/// The statements of a script file: what stands between its semicolons, but for
+/// comments.
+///
+/// # Errors
+/// As a statement for text that can't be read, `000900` for a file without a
+/// statement, and `SNOWMOCK-0001` for a block of Snowflake Scripting.
+pub fn file_statements(script: &str) -> SfResult<Vec<FileStatement>> {
+    crate::lexical::check(script)?;
+    let tokens = Tokenizer::new(&SnowflakeDialect {}, script)
+        .tokenize_with_location()
+        .map_err(|_| SfError::not_supported("a script file that snowmock can't split"))?;
+    let mut statements = Vec::new();
+    let mut first: Option<&TokenWithSpan> = None;
+    let mut end = |first: &TokenWithSpan, to: usize| {
+        let text = script[offset(script, first)..to].trim_end().to_string();
+        statements.push(FileStatement {
+            line: first.span.start.line,
+            position: first.span.start.column.saturating_sub(1),
+            text,
+        });
+    };
+    for token in &tokens {
+        match &token.token {
+            Token::Whitespace(_) | Token::EOF => {}
+            Token::SemiColon => {
+                if let Some(first) = first.take() {
+                    end(first, offset(script, token));
+                }
+            }
+            _ => first = first.or(Some(token)),
+        }
+    }
+    if let Some(first) = first {
+        end(first, script.len());
+    }
+    if statements.is_empty() {
+        return Err(SfError::new(
+            "000900",
+            "42601",
+            "SQL compilation error:\nEmpty SQL statement.",
+        ));
+    }
+    if statements.iter().any(|s| crate::script::is_block(&s.text)) {
+        return Err(SfError::not_supported(
+            "a block of Snowflake Scripting in a script file",
+        ));
+    }
+    Ok(statements)
+}
+
 fn is_word(token: &TokenWithSpan, word: &str) -> bool {
     matches!(&token.token, Token::Word(w)
         if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word))

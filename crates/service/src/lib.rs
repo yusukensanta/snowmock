@@ -154,6 +154,8 @@ struct Session {
     queries: Vec<uuid::Uuid>,
     /// How many blocks and procedures run inside each other.
     blocks: usize,
+    /// Whether the statements of a script file run.
+    running_file: bool,
     /// Whether one of them is a procedure with the rights of its owner.
     owners_rights: bool,
     /// The session's transaction, open or not.
@@ -766,6 +768,7 @@ impl Service {
             )?,
             variables: variables::Variables::new(),
             queries: Vec::new(),
+            running_file: false,
             blocks: 0,
             owners_rights: false,
             txn: txn::Transaction::default(),
@@ -940,6 +943,12 @@ impl Service {
             .transpose()
             .map_err(|error| self.failed_early(session, error, mode))?;
         let binds = staged.as_ref().unwrap_or(binds);
+        if let Some(snowmock_sql::StatementText::File(location)) =
+            snowmock_sql::execute_immediate(sql)
+                .map_err(|error| self.failed_early(session, error, mode))?
+        {
+            return self.run_file(session, &location, mode);
+        }
         let text = immediate::text(sql, binds, &session.variables)
             .map_err(|error| self.failed_early(session, error, mode))?;
         let sql = text.as_deref().unwrap_or(sql);

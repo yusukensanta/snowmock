@@ -127,6 +127,7 @@ impl Function {
             parameters: self.session_parameters.clone(),
             variables: variables::Variables::new(),
             queries: Vec::new(),
+            running_file: false,
             blocks: 0,
             owners_rights: false,
             txn: txn::Transaction::default(),
