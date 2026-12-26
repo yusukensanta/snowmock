@@ -26,9 +26,10 @@
 //! [`exact_cells`] keeps the digits that this text leaves out, and writes bytes
 //! as hexadecimal.
 
+use std::fmt::Write;
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, AsArray, StringArray};
+use arrow::array::{Array, ArrayRef, AsArray, StringArray, StringBuilder};
 use arrow::compute::cast;
 use arrow::datatypes::{
     DataType, Date32Type, Field, FieldRef, Float64Type, Time64NanosecondType, TimeUnit,
@@ -97,11 +98,21 @@ pub(crate) fn to_text(array: &ArrayRef) -> Result<ArrayRef> {
             TimeUnit::Microsecond => timestamps!(TimestampMicrosecondType, 1_000),
             TimeUnit::Nanosecond => timestamps!(TimestampNanosecondType, 1),
         },
-        DataType::Date32 => array
-            .as_primitive::<Date32Type>()
-            .iter()
-            .map(|v| v.map(|v| date(i64::from(v))))
-            .collect(),
+        DataType::Date32 => {
+            let days = array.as_primitive::<Date32Type>();
+            // Written into one buffer: an array of dates is common.
+            let mut texts = StringBuilder::with_capacity(days.len(), days.len() * 10);
+            for value in days {
+                if let Some(value) = value {
+                    write_date(&mut texts, i64::from(value))
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    texts.append_value("");
+                } else {
+                    texts.append_null();
+                }
+            }
+            texts.finish()
+        }
         _ => return Ok(cast(array, &DataType::Utf8)?),
     };
     Ok(Arc::new(text))
@@ -109,13 +120,10 @@ pub(crate) fn to_text(array: &ArrayRef) -> Result<ArrayRef> {
 
 /// The date `days` after 1970-01-01. Outside the years 0 to 9999 Snowflake
 /// writes no `+` and pads no negative year (recorded, #735).
-fn date(days: i64) -> String {
+fn write_date(out: &mut impl Write, days: i64) -> std::fmt::Result {
     let (year, month, day) = civil_from_days(days);
-    if year < 0 {
-        format!("{year}-{month:02}-{day:02}")
-    } else {
-        format!("{year:04}-{month:02}-{day:02}")
-    }
+    let width = if year < 0 { 0 } else { 4 };
+    write!(out, "{year:0width$}-{month:02}-{day:02}")
 }
 
 /// The time of day `nanos` after midnight.
@@ -134,7 +142,11 @@ pub(crate) fn timestamp(nanos: i128) -> String {
     let days = i64::try_from(nanos.div_euclid(DAY)).unwrap_or(0);
     let in_day = nanos.rem_euclid(DAY);
     let millis = in_day / 1_000_000 % 1_000;
-    format!("{} {}.{millis:03}", date(days), time(in_day))
+    let mut text = String::new();
+    // Writing into a `String` can't fail.
+    let _ = write_date(&mut text, days);
+    let _ = write!(text, " {}.{millis:03}", time(in_day));
+    text
 }
 
 /// `value` as C's `%g` writes it with 9 digits after the point, but 10 to 15 in
@@ -220,7 +232,12 @@ impl ScalarUDFImpl for Text {
         };
         let array = value.to_array(args.number_rows)?;
         let text = if self.exact {
-            let text = cast(&array, &DataType::Utf8)?;
+            // A date has one text, which the engine writes otherwise.
+            let text = if array.data_type() == &DataType::Date32 {
+                to_text(&array)?
+            } else {
+                cast(&array, &DataType::Utf8)?
+            };
             if self.marked {
                 let texts = text.as_string::<i32>().iter();
                 Arc::new(

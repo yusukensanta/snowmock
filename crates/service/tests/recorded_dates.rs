@@ -553,6 +553,21 @@ fn time_slice_weeks() {
     }
 }
 
+/// A date past 9999 goes through a `VALUES` list into a `DATE` column.
+#[test]
+fn a_far_date_in_values() {
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create table t (d date)",
+        "insert into t (d) values (date_from_parts(12345, 1, 1)), ('2024-01-01')",
+    ] {
+        column(&svc, &token, sql);
+    }
+    let sql = "select d::varchar from t order by d";
+    assert_eq!(column(&svc, &token, sql), ["2024-01-01", "12345-01-01"]);
+}
+
 /// A difference of two columns compared with an `INTERVAL`, as a filter.
 #[test]
 fn differences_compared_with_an_interval() {
