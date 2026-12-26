@@ -467,6 +467,11 @@ fn float_cast<'a>(cell: &'a Expr, to: &DataType) -> Option<(&'a Expr, u8, i8)> {
     let DataType::Decimal128(precision, scale) = *to else {
         return None;
     };
+    // The engine's decimal for a `FLOAT` beside one has at least 30 digits, 15
+    // of them after the point. Any other cast is as the statement wrote it.
+    if precision < 30 || scale < 15 {
+        return None;
+    }
     match cell {
         Expr::Cast(c)
             if c.expr

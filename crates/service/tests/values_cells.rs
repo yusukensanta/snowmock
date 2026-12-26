@@ -134,6 +134,18 @@ fn a_float_beside_a_decimal() {
                select stddev(x) from (select column1 x from values (1), (2))) order by a";
     let out = run(&svc, &token, sql);
     assert!(out.starts_with("0.707106781186548"), "{out}");
+    // A cast that the statement writes rounds as it says.
+    for (cells, expected) in [
+        ("(1.23456::float::number(10,2))", "1.23"),
+        (
+            "(cast(1.23456::float as number(10,2))), (2.5::number(10,2))",
+            "1.23 ; 2.50",
+        ),
+        ("(pi()::number(38,5))", "3.14159"),
+    ] {
+        let sql = format!("select column1::varchar from values {cells}");
+        assert_eq!(run(&svc, &token, &sql), expected, "{cells}");
+    }
     // And the way out.
     let sql = "select a::varchar from (select 1.5::float a union all select 1e-20::float) \
                order by a";
