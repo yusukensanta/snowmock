@@ -138,3 +138,10 @@ def test_write_pandas_creates_the_table(session):
     session.write_pandas(frame, "made", auto_create_table=True)
     # Snowpark quotes the name: the table is `"made"`.
     assert session.table('"made"').sort("A").collect() == [Row(A=1, B="x"), Row(A=2, B=None)]
+
+
+def test_describe(emp):
+    rows = {r.SUMMARY: (r.ID, r.NAME, r.SAL) for r in emp.describe().collect()}
+    assert rows["count"] == (4.0, "3", 3.0)
+    assert rows["mean"] == (2.5, None, 200.0)
+    assert rows["max"] == (4.0, "c", 300.0)

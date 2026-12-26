@@ -120,6 +120,10 @@ impl AggregateUDFImpl for Average {
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        // A bare NULL averages as a `NUMBER(18,0)` does (recorded 2026-12-26).
+        if arg_types == [DataType::Null] {
+            return Ok(vec![DataType::Decimal128(18, 0)]);
+        }
         if let [arg] = arg_types
             && operand(arg).is_some()
         {

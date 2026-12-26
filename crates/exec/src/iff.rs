@@ -50,6 +50,7 @@ use snowmock_core::SfError;
 
 use crate::arith::{Fixed, MAX_PRECISION, Operand, operand};
 use crate::coerce;
+use crate::mixed_texts;
 use crate::widths::{self, Rule, Width};
 use crate::{format_funcs, literal, sized};
 
@@ -179,6 +180,8 @@ impl ExprPlanner for Planner {
         ) {
             return Err(sf(argument_error(&[&condition, &a, &b], schema)?));
         }
+        let (mut a, mut b) = (a, b);
+        mixed_texts::convert(&mut [&mut a, &mut b], schema, &self.width)?;
         let result = result_type(branch(&a, schema)?, branch(&b, schema)?);
         let width = widths::widest(
             &[Width::of_expr(&a, schema)?, Width::of_expr(&b, schema)?],

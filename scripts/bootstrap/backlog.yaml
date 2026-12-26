@@ -99,7 +99,7 @@ issues:
     labels: [type:feature, area:protocol]
     body: |
       ## Scope
-      `snowmock` binary with clap config (`SNOWMOCK_HOST`, `SNOWMOCK_PORT`, `SNOWMOCK_DATA_DIR`, `SNOWMOCK_LOG`, `SNOWMOCK_LOG_FORMAT`, `SNOWMOCK_STRICT`), JSON/pretty logs via `tracing`, `/healthz`, graceful shutdown on SIGTERM/Ctrl-C.
+      `snowmock` binary with clap config (`SNOWMOCK_HOST`, `SNOWMOCK_PORT`, `SNOWMOCK_DATA_DIR`, `SNOWMOCK_LOG`, `SNOWMOCK_LOG_FORMAT`), JSON/pretty logs via `tracing`, `/healthz`, graceful shutdown on SIGTERM/Ctrl-C.
 
       ## Acceptance criteria
       - [ ] `curl localhost:8080/healthz` returns `{"status":"ok","version":...}`.

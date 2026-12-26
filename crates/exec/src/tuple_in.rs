@@ -23,10 +23,12 @@ use arrow::datatypes::DataType;
 use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::expr::Cast;
 use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, Operator, lit};
 use snowmock_core::SfError;
 
-use crate::ltz::{input_schema, map_named};
+use crate::ltz::{input_schema, ltz_type, map_named};
+use crate::timestamp_tz::is_timestamp_tz;
 use crate::typing::TypeOf as _;
 
 /// The most parts of a list that is written out: 100 pairs. The stack
@@ -196,11 +198,36 @@ fn written_out(expr: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
     Ok(Some(if negated { !any } else { any }))
 }
 
+/// Makes each `TIMESTAMP_TZ` part of a tuple `IN` list its instant, by which
+/// Snowflake compares it: the engine would compare the offsets too.
+fn instants(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    let Expr::InList(list) = &mut expr else {
+        return Ok(Transformed::no(expr));
+    };
+    if tuple(&list.expr).is_none() {
+        return Ok(Transformed::no(expr));
+    }
+    let mut changed = false;
+    for row in std::iter::once(list.expr.as_mut()).chain(&mut list.list) {
+        let Expr::ScalarFunction(f) = row else {
+            continue;
+        };
+        for part in &mut f.args {
+            if is_timestamp_tz(&part.type_of(schema)?) {
+                *part = Expr::Cast(Cast::new(Box::new(std::mem::take(part)), ltz_type()));
+                changed = true;
+            }
+        }
+    }
+    Ok(Transformed::new_transformed(expr, changed))
+}
+
 /// `plan` with those lists written out. It comes after [`crate::typed_texts`],
 /// which reads the strings of a list as it was written.
 pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
     plan.transform_up_with_subqueries(|node| {
         let schema = input_schema(&node)?;
+        let node = map_named(node, |e| e.transform_up(|e| instants(e, &schema)))?.data;
         let condition = match &node {
             LogicalPlan::Filter(filter) => Some(&filter.predicate),
             LogicalPlan::Join(join) => join.filter.as_ref(),

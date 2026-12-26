@@ -73,6 +73,8 @@ pub(crate) fn operand(t: &DataType) -> Option<(u8, i8, u8)> {
         DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
             Some((MAX_PRECISION, 0, 20))
         }
+        // A bare NULL, before the plan is coerced (recorded 2026-12-26).
+        DataType::Null => Some((18, 0, 18)),
         _ => None,
     }
 }

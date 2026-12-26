@@ -71,6 +71,7 @@ impl TableKind {
 
 /// One column of a table.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // one for each thing a column can be
 pub struct ColumnDef {
     /// The column's id in its table: never reused there, so partitions written
     /// before a column was dropped and another of the same name added don't
@@ -95,9 +96,9 @@ pub struct ColumnDef {
     /// The type as the statement named it, in upper case (`INT`,
     /// `VARCHAR(20)`), when a statement did.
     pub declared: Option<String>,
-    /// The DEFAULT that `DROP DEFAULT` took away: rows written before the
-    /// column was added still hold its value.
-    pub dropped_default: Option<String>,
+    /// Whether `ADD COLUMN` added it to a table that had rows. Such a column
+    /// keeps its DEFAULT, which those rows still read.
+    pub added_to_rows: bool,
 }
 
 /// The sequence of an `AUTOINCREMENT` / `IDENTITY` column. Snowflake keeps
@@ -145,7 +146,7 @@ impl ColumnDef {
             comment: None,
             identity: None,
             declared: None,
-            dropped_default: None,
+            added_to_rows: false,
         }
     }
 }

@@ -271,6 +271,7 @@ const OBJECT_KEY_MATCH: &str =
 
 /// Column definition as persisted (JSON inside the `tables.columns` field).
 #[derive(Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)] // one for each thing a column can be
 struct StoredColumn {
     /// Absent in tables stored before column ids existed.
     #[serde(default)]
@@ -290,8 +291,8 @@ struct StoredColumn {
     /// Absent in tables stored before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     declared: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    dropped_default: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    added_to_rows: bool,
 }
 
 fn sql_err(e: &rusqlite::Error) -> SfError {
@@ -435,7 +436,7 @@ fn table_from_raw(raw: RawTable) -> SfResult<Table> {
                 comment: c.comment,
                 identity: c.identity,
                 declared: c.declared,
-                dropped_default: c.dropped_default,
+                added_to_rows: c.added_to_rows,
             })
         })
         .collect::<SfResult<Vec<_>>>()?;
@@ -488,7 +489,7 @@ fn columns_json(table: &Table) -> SfResult<String> {
             comment: c.comment.clone(),
             identity: c.identity,
             declared: c.declared.clone(),
-            dropped_default: c.dropped_default.clone(),
+            added_to_rows: c.added_to_rows,
         })
         .collect();
     serde_json::to_string(&stored).map_err(|e| SfError::internal(e.to_string()))

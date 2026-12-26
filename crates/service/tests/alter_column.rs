@@ -198,17 +198,33 @@ fn other_changes_of_a_type_are_refused() {
 #[test]
 fn defaults_are_dropped_and_not_set() {
     let s = Session::new();
-    s.rows("alter table b add column n int default 7");
-    assert_eq!(s.status("alter column n drop default"), DONE);
+    s.rows("create table e (a int)");
+    s.rows("alter table e add column n int default 7");
+    s.rows("insert into e (a) values (1)");
+    assert_eq!(s.rows("alter table e alter column n drop default"), [DONE]);
     assert_eq!(
-        s.status("alter column n drop default"),
-        "Default constraint does not exist for column 'N'"
+        s.rows("alter table e alter column n drop default"),
+        ["Default constraint does not exist for column 'N'"]
     );
-    s.rows("insert into b (id) values (2)");
-    // Rows from before the column keep the value they were given.
-    assert_eq!(s.rows("select n from b order by id"), ["7e-0", "-"]);
+    s.rows("insert into e (a) values (2)");
+    assert_eq!(s.rows("select n from e order by a"), ["7e-0", "-"]);
+    // Added to a table that had rows, with a default or without one.
+    s.rows("alter table b add column n int default 7");
+    s.rows("alter table b add column g int");
+    s.rows("delete from b");
+    for column in ["N", "G"] {
+        assert_eq!(
+            s.error(&format!("alter table b alter column {column} drop default")),
+            (
+                "001484".into(),
+                format!(
+                    "Dropping default value is not allowed for column '{column}' because the column was added after table was created."
+                )
+            )
+        );
+    }
     assert_eq!(
-        s.error("alter table b alter column n set default 1"),
+        s.error("alter table b alter column f set default 1"),
         (
             "000002".into(),
             "Unsupported feature 'Alter Column Set Default'.".into()

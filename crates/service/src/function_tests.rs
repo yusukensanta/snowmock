@@ -2489,3 +2489,29 @@ fn functions_about_zero_are_guarded() {
     )];
     errors(&session, "", &bad);
 }
+
+/// `describe()` of Snowpark averages a bare NULL for each column of text.
+#[test]
+fn a_bare_null_adds_and_averages_as_a_number_of_18_digits() {
+    let s = session();
+    for from in ["", " from (select null a union all select null)"] {
+        let arg = if from.is_empty() { "null" } else { "a" };
+        for (call, precision, scale) in [
+            ("sum(@)", 30, 0),
+            ("avg(@)", 36, 6),
+            ("sum(distinct @)", 30, 0),
+            ("avg(distinct @)", 33, 3),
+            ("sum(@) over ()", 30, 0),
+            ("avg(@) over ()", 33, 3),
+        ] {
+            let sql = format!("select {}{from}", call.replace('@', arg));
+            let result = s.0.execute(&s.1, &sql).unwrap();
+            assert_eq!(result.rows[0], [Value::Null], "{sql}");
+            assert_eq!(
+                result.columns[0].ty,
+                snowmock_core::SfType::Number { precision, scale },
+                "{sql}"
+            );
+        }
+    }
+}

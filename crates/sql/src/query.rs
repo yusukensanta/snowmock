@@ -30,14 +30,16 @@ use crate::walk::{Visit, VisitMut, visit_relations};
 use snowmock_core::Ident as SfIdent;
 use snowmock_core::SfType;
 use snowmock_core::types::MAX_NUMBER_PRECISION;
+
 use sqlparser::ast::{
     CaseWhen, CastKind, DataType, DateTimeField, ExactNumberInfo, ExcludeSelectItem, Expr, Fetch,
-    Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
-    JoinConstraint, JoinOperator, LambdaFunction, LimitClause, ObjectName, ObjectNamePart, Offset,
-    OffsetRows, OneOrManyWithParens, OrderByExpr, OrderByKind, Query, RenameSelectItem, Select,
-    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, TableAlias,
-    TableAliasColumnDef, TableFactor, TableWithJoins, TimezoneInfo, Top, TopQuantity, Values,
-    Visitor, VisitorMut, WildcardAdditionalOptions, WindowFrameBound, WindowSpec, WindowType,
+    Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr,
+    Ident, InTarget, JoinConstraint, JoinOperator, LambdaFunction, LimitClause, ObjectName,
+    ObjectNamePart, Offset, OffsetRows, OneOrManyWithParens, OrderByExpr, OrderByKind, Query,
+    RenameSelectItem, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator,
+    SetQuantifier, TableAlias, TableAliasColumnDef, TableFactor, TableWithJoins, TimezoneInfo, Top,
+    TopQuantity, Values, Visitor, VisitorMut, WildcardAdditionalOptions, WindowFrameBound,
+    WindowSpec, WindowType,
 };
 
 use crate::names::ObjName;
@@ -396,6 +398,7 @@ impl VisitorMut for Normalize<'_> {
         case_marker(expr);
         functions::regexp_operator(expr);
         extract(expr);
+        tuples_of_in(expr);
         // After its arguments, whose numbers are in their shortest form.
         if let Expr::Function(function) = expr {
             functions::digits_of_default(function);
@@ -817,6 +820,65 @@ fn wrap_cells(values: &mut sqlparser::ast::Values) {
             *cell = call(LIST_CELL, vec![value, column]);
         }
     }
+}
+
+/// Writes a tuple of an `IN` that begins with an expression as the function
+/// that the engine makes of a tuple: its parser takes one only if it begins
+/// with a name or a literal (#920).
+fn tuples_of_in(expr: &mut Expr) {
+    let Expr::In { expr, target, .. } = expr else {
+        return;
+    };
+    match target {
+        InTarget::List(list) if matches!(**expr, Expr::Tuple(_)) => {
+            tuple_call(expr);
+            list.iter_mut().for_each(tuple_call);
+        }
+        InTarget::Subquery(query) => tuple_of_subquery(expr, query),
+        _ => {}
+    }
+}
+
+/// Whether the engine takes `parts` as a tuple.
+fn engine_takes(parts: &[Expr]) -> bool {
+    matches!(
+        parts.first(),
+        None | Some(Expr::Identifier(_) | Expr::Value(_) | Expr::CompoundIdentifier(_))
+    )
+}
+
+fn tuple_call(expr: &mut Expr) {
+    let Expr::Tuple(parts) = expr else {
+        return;
+    };
+    if !engine_takes(parts) {
+        *expr = call("struct", std::mem::take(parts));
+    }
+}
+
+/// The engine compares a subquery of several columns only with a tuple that it
+/// takes as written, so one that begins with an expression gets a constant
+/// first part, and the subquery the same first column.
+fn tuple_of_subquery(expr: &mut Expr, query: &mut Query) {
+    let Expr::Tuple(parts) = expr else {
+        return;
+    };
+    let SetExpr::Select(select) = query.body.as_mut() else {
+        return;
+    };
+    // A column's number would mean another column.
+    let numbered = |e: &Expr| matches!(e, Expr::Value(_));
+    // `ALL` would group by the constant, so no input would give no row.
+    let by_number = match &select.group_by {
+        GroupByExpr::Expressions(groups, _) => groups.iter().any(numbered),
+        GroupByExpr::All(_) => true,
+    };
+    if engine_takes(parts) || by_number || query.order_by.is_some() {
+        return;
+    }
+    let one = || Expr::value(sqlparser::ast::Value::Number("1".into(), false));
+    parts.insert(0, one());
+    select.projection.insert(0, SelectItem::UnnamedExpr(one()));
 }
 
 /// A number literal as Snowflake types it: the smallest `NUMBER(p,s)` that
