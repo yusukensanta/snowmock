@@ -56,6 +56,7 @@ mod guard;
 mod guarded_filter;
 mod held;
 mod hidden_aliases;
+mod higher_order;
 mod iff;
 mod in_names;
 mod in_order;

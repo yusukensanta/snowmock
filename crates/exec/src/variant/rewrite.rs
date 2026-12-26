@@ -195,6 +195,8 @@ pub(super) fn kind(expr: &Expr, schema: &DFSchema) -> Result<Option<Kind>> {
         | Expr::OuterReferenceColumn(..)
         | Expr::Alias(_)
         | Expr::ScalarFunction(_)
+        | Expr::HigherOrderFunction(_)
+        | Expr::LambdaVariable(_)
         | Expr::Case(_)
         | Expr::ScalarSubquery(_)
         | Expr::Literal(ScalarValue::Struct(_), _)
@@ -1084,7 +1086,16 @@ fn one_kind(types: impl IntoIterator<Item = DataType>, what: &str) -> Result<()>
 fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
     expr.apply(|e| {
         match e {
-            Expr::Alias(_) | Expr::IsNull(_) | Expr::IsNotNull(_) => {}
+            Expr::Alias(_)
+            | Expr::IsNull(_)
+            | Expr::IsNotNull(_)
+            | Expr::Lambda(_)
+            | Expr::LambdaVariable(_) => {}
+            // `FILTER`, `TRANSFORM` and `REDUCE` know these values; what is in a
+            // lambda's body is looked at as any expression is.
+            Expr::HigherOrderFunction(f) => {
+                crate::higher_order::check(f.func.name(), &f.args, schema)?;
+            }
             Expr::Literal(value, _) if value.is_null() => {}
             // The columns of a FLATTEN or a split each evaluate its input: they
             // must all see the same value.
