@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use snowmock_catalog::{ColumnDef, MetadataStore, ObjectKey, Table, sequence};
 use snowmock_core::stack::{ORDINARY, on_stack};
-use snowmock_core::{SfError, SfResult, SfType};
+use snowmock_core::{SfError, SfResult, SfType, Timestamp};
 use snowmock_exec::variant::json::{self, Duplicates, Json};
 use snowmock_exec::{Sequences, TableInput};
 use snowmock_sql::{
@@ -64,19 +64,28 @@ impl Sequences for CatalogSequences {
                 sequence::next_values(store, &key, count)?
                     .ok_or_else(|| gone("Sequence", key.qualified()))?
             }
-            [database, schema, table, column] => {
-                sequence::next_identity_values(store, (database, schema, table), column, count)?
-                    .ok_or_else(|| gone("Column", name.join(".")))?
-            }
-            // A column of a temporary table.
-            [database, schema, table, column, session] => {
-                let table = (database.as_str(), schema.as_str(), table.as_str());
-                let store = self.temporary.store(session)?;
-                let taken = store.map(|store| {
-                    sequence::next_identity_values(store.as_ref(), table, column, count)
-                });
-                let taken = taken.transpose()?.flatten();
-                taken.ok_or_else(|| gone("Column", name[..4].join(".")))?
+            // A column of a table, and its session when that is temporary.
+            [database, schema, table, column, created_on, session @ ..] => {
+                #[cfg(test)]
+                crate::data_exec::replaced_tests::meanwhile(table);
+                let at = (database.as_str(), schema.as_str(), table.as_str());
+                let created_on = created_on
+                    .parse()
+                    .map(Timestamp::from_micros)
+                    .map_err(|_| SfError::internal("a table without a creation time"))?;
+                let own = match session {
+                    [] => None,
+                    [session, ..] => Some(
+                        self.temporary
+                            .store(session)?
+                            .ok_or_else(|| gone("Column", name[..4].join(".")))?,
+                    ),
+                };
+                let store = own
+                    .as_deref()
+                    .map_or(store, |own| own as &dyn MetadataStore);
+                sequence::next_identity_values(store, at, created_on, column, count)?
+                    .ok_or_else(|| gone("Column", name[..4].join(".")))?
             }
             _ => return Err(SfError::internal("a sequence name of the wrong length")),
         };
@@ -117,9 +126,11 @@ impl CatalogExec<'_> {
             database,
             schema,
             name,
+            created_on,
             ..
         } = table;
-        let mut names = vec![database.as_str(), schema, name, column];
+        let created_on = created_on.as_micros().to_string();
+        let mut names = vec![database.as_str(), schema, name, column, &created_on];
         let session = self.temporary.session((database, schema, name))?;
         names.extend(session.as_deref());
         Ok(nextval_call(&names))
