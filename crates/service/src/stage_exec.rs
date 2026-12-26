@@ -2863,7 +2863,8 @@ mod tests {
         // Without files: a transfer of none, and an empty result that can be
         // answered instead.
         let none = f.run("GET @s/nope file:///tmp/out");
-        assert!(download("GET @s/nope file:///tmp/out").files.is_empty());
+        let nothing = download("GET @s/nope file:///tmp/out");
+        assert_eq!(nothing.files, Vec::<String>::new());
         assert_eq!(
             none.columns
                 .iter()
