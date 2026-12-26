@@ -740,6 +740,7 @@ mod tests {
         let target = Target {
             table: "T".into(),
             columns: cells.iter().map(|(ty, _, _)| column(*ty)).collect(),
+            defines: false,
         };
         let values: Vec<ArrayRef> = cells.iter().map(|(_, v, _)| Arc::clone(v)).collect();
         let texts: Vec<&str> = cells.iter().map(|(_, _, text)| *text).collect();
