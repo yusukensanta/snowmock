@@ -21,23 +21,18 @@ use sqlparser::ast::{
 use sqlparser::tokenizer::Span;
 
 use crate::query::{
-    ColumnsOf, HIDDEN, canon_ident, column_name, column_ref, parts, refers_to, repeat_name,
+    ColumnsOf, HIDDEN, canon_ident, column_name, column_ref, is_by_name, parts, refers_to,
+    repeat_name,
 };
 
 /// `002028` when `query` names a column that a subquery, a CTE or its own
 /// SELECT list repeats. Runs on the query as the engine gets it, so that
 /// repeats made by wildcards count.
 pub(crate) fn check(query: &Query, columns: &ColumnsOf<'_>) -> SfResult<()> {
-    let mut check = Check {
-        columns,
-        ctes: Vec::new(),
-        scopes: Vec::new(),
-        before: Vec::new(),
-    };
-    check.query(query, None).map(drop)
+    Check::new(columns).query(query, None).map(drop)
 }
 
-fn fail(name: &str) -> SfError {
+pub(crate) fn fail(name: &str) -> SfError {
     SfError::new(
         "002028",
         "42601",
@@ -47,7 +42,7 @@ fn fail(name: &str) -> SfError {
 
 /// The column names of a query or table, as Snowflake has them.
 #[derive(Clone, Debug, Default)]
-struct Columns {
+pub(crate) struct Columns {
     /// Whether more than one column has the name.
     names: BTreeMap<String, bool>,
     /// Whether there may be others.
@@ -56,7 +51,7 @@ struct Columns {
 
 /// What a scope makes of a name.
 #[derive(Clone, Copy, PartialEq)]
-enum Found {
+pub(crate) enum Found {
     Repeated,
     One,
     /// The engine finds out.
@@ -65,7 +60,7 @@ enum Found {
 }
 
 impl Columns {
-    fn unknown() -> Self {
+    pub(crate) fn unknown() -> Self {
         Self {
             names: BTreeMap::new(),
             open: true,
@@ -103,6 +98,18 @@ impl Columns {
             self.add(name, *repeated);
         }
         self.open |= other.open;
+    }
+
+    /// Adds the columns that only the right side of a set operation `BY NAME` has.
+    /// Neither side can have a name twice (recorded 2026-12-26).
+    fn join_by_name(&mut self, right: Self) -> SfResult<()> {
+        let mut names = self.names.iter().chain(&right.names);
+        if let Some((name, _)) = names.find(|(_, repeated)| **repeated) {
+            return Err(fail(name));
+        }
+        self.names.extend(right.names);
+        self.open |= right.open;
+        Ok(())
     }
 
     fn find(&self, name: &str) -> Found {
@@ -161,7 +168,7 @@ impl Columns {
 
 /// A table or subquery of a FROM.
 #[derive(Clone)]
-struct Source {
+pub(crate) struct Source {
     /// The parts of the name that reaches it.
     called: Vec<String>,
     /// Its columns for a reference. Under the column list of an alias
@@ -173,7 +180,7 @@ struct Source {
 }
 
 impl Source {
-    fn new(called: Vec<String>, alias: Option<&TableAlias>, inner: Rc<Columns>) -> Self {
+    pub(crate) fn new(called: Vec<String>, alias: Option<&TableAlias>, inner: Rc<Columns>) -> Self {
         let called = alias.map_or(called, |a| vec![a.name.value.clone()]);
         let Some(given) = alias.and_then(listed) else {
             return Self {
@@ -195,6 +202,11 @@ impl Source {
             named: Rc::new(named),
             given: Rc::new(given),
         }
+    }
+
+    /// What a name without a qualifier is in it.
+    pub(crate) fn find(&self, name: &str) -> Found {
+        self.named.find(name)
     }
 
     fn is_called(&self, qualifier: &[String]) -> bool {
@@ -297,7 +309,7 @@ impl Scope {
 }
 
 /// What the sources of a FROM together make of a name.
-fn together(found: impl Iterator<Item = Found>) -> Found {
+pub(crate) fn together(found: impl Iterator<Item = Found>) -> Found {
     found.fold(Found::No, |all, one| match (all, one) {
         (Found::Repeated, _) | (_, Found::Repeated) | (Found::One, Found::One) => Found::Repeated,
         (Found::One, _) | (_, Found::One) => Found::One,
@@ -306,7 +318,7 @@ fn together(found: impl Iterator<Item = Found>) -> Found {
     })
 }
 
-struct Check<'a> {
+pub(crate) struct Check<'a> {
     /// The columns of a table, by its full name, when known.
     columns: &'a ColumnsOf<'a>,
     /// The CTEs that can be read here, the nearest last.
@@ -317,7 +329,28 @@ struct Check<'a> {
     before: Vec<Source>,
 }
 
+impl<'a> Check<'a> {
+    pub(crate) fn new(columns: &'a ColumnsOf<'a>) -> Self {
+        Self {
+            columns,
+            ctes: Vec::new(),
+            scopes: Vec::new(),
+            before: Vec::new(),
+        }
+    }
+}
+
 impl Check<'_> {
+    /// How many CTEs can be read here, for [`Self::forget`].
+    pub(crate) fn known(&self) -> usize {
+        self.ctes.len()
+    }
+
+    /// Leaves the first `known` CTEs.
+    pub(crate) fn forget(&mut self, known: usize) {
+        self.ctes.truncate(known);
+    }
+
     /// Checks `query` and returns its columns. `recursive` is the alias of the
     /// CTE it defines when it reads itself.
     fn query(&mut self, query: &Query, recursive: Option<&TableAlias>) -> SfResult<Columns> {
@@ -335,7 +368,7 @@ impl Check<'_> {
         Ok(columns)
     }
 
-    fn define(&mut self, alias: &TableAlias, columns: &Columns) {
+    pub(crate) fn define(&mut self, alias: &TableAlias, columns: &Columns) {
         let columns = listed(alias).unwrap_or_else(|| columns.clone());
         self.ctes.push((alias.name.value.clone(), Rc::new(columns)));
     }
@@ -348,13 +381,21 @@ impl Check<'_> {
     ) -> SfResult<Columns> {
         let columns = match body {
             SetExpr::Select(select) => return self.select(select, order_by),
-            // The names are those of the left side.
-            SetExpr::SetOperation { left, right, .. } => {
-                let columns = self.body(left, None, None)?;
+            // The names are those of the left side, or of both.
+            SetExpr::SetOperation {
+                left,
+                right,
+                set_quantifier,
+                ..
+            } => {
+                let mut columns = self.body(left, None, None)?;
                 if let Some(alias) = recursive {
                     self.define(alias, &columns);
                 }
-                self.body(right, None, None)?;
+                let right = self.body(right, None, None)?;
+                if is_by_name(*set_quantifier) {
+                    columns.join_by_name(right)?;
+                }
                 columns
             }
             SetExpr::Query(query) => self.query(query, None)?,
@@ -500,7 +541,7 @@ impl Check<'_> {
         Ok(vec![source])
     }
 
-    fn table(&self, name: &[String]) -> Rc<Columns> {
+    pub(crate) fn table(&self, name: &[String]) -> Rc<Columns> {
         if let [one] = name
             && let Some((_, columns)) = self.ctes.iter().rev().find(|(cte, _)| cte == one)
         {
@@ -539,7 +580,7 @@ impl Check<'_> {
 }
 
 /// The columns that a SELECT gives.
-fn output(select: &Select, sources: &[Source]) -> SfResult<Columns> {
+pub(crate) fn output(select: &Select, sources: &[Source]) -> SfResult<Columns> {
     let all = |qualifier: &[String]| {
         let mut columns = Columns::default();
         let mut any = false;
@@ -587,7 +628,7 @@ pub(crate) fn own_alias(item: &SelectItem) -> Option<String> {
 
 /// Whether the identifier comes from the statement text. The columns a
 /// wildcard is expanded to don't: they name what the user didn't.
-fn written(id: &Ident) -> bool {
+pub(crate) fn written(id: &Ident) -> bool {
     id.span != Span::empty()
 }
 
@@ -596,7 +637,7 @@ fn written(id: &Ident) -> bool {
 ///
 /// `TRUNC(x, day)`, `TIME_SLICE(x, 1, day)` and `NEXT_DAY(x, day)` aren't here: a
 /// name there is ambiguous when it repeats (recorded 2026-12-25).
-fn date_part(function: &Function) -> Option<&Expr> {
+pub(crate) fn date_part(function: &Function) -> Option<&Expr> {
     let name = parts(&function.name);
     let [name] = name.as_slice() else {
         return None;

@@ -1,4 +1,5 @@
-//! Lets a `FLATTEN` read the row beside it.
+//! Lets a `FLATTEN` read the row beside it, and a `SPLIT_TO_TABLE`, which is
+//! written the same way.
 //!
 //! `snowmock_sql` writes `FROM t, LATERAL FLATTEN(INPUT => t.v)` as a lateral
 //! subquery that unnests lists made from `t.v` ([`super::flatten`]). The
@@ -29,14 +30,14 @@ use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::{Expr, Join, JoinType, LogicalPlan, LogicalPlanBuilder, Subquery};
 use snowmock_core::SfError;
 
-use super::flatten::FLATTEN;
+use super::gives_lists;
 
 fn refused(what: &str) -> DataFusionError {
     DataFusionError::External(Box::new(SfError::not_supported(what)))
 }
 
 /// Whether an expression of `plan` or of a plan under it calls
-/// `snowmock_flatten`.
+/// `snowmock_flatten` or a split.
 fn flattens(plan: &LogicalPlan) -> Result<bool> {
     any_flatten(plan, |_| true)
 }
@@ -52,7 +53,7 @@ fn any_flatten(plan: &LogicalPlan, which: impl Fn(&ScalarFunction) -> bool) -> R
         node.apply_expressions(|expr| {
             expr.apply(|e| {
                 found |=
-                    matches!(e, Expr::ScalarFunction(f) if f.func.name() == FLATTEN && which(f));
+                    matches!(e, Expr::ScalarFunction(f) if gives_lists(f.func.name()) && which(f));
                 Ok(TreeNodeRecursion::Continue)
             })
         })?;

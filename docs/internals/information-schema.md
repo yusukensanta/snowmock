@@ -38,7 +38,6 @@ What the columns hold:
 | `FILE_FORMATS` | nothing |
 | `FUNCTIONS` | the columns of external functions (`API_INTEGRATION` to `COMPRESSION`), `IMPORTS`, `TARGET_PATH`, `INSTALLED_PACKAGES`, `EXTERNAL_ACCESS_INTEGRATIONS`, `SECRETS`, `ARTIFACT_REPOSITORY` |
 | `PROCEDURES` | `INSTALLED_PACKAGES`, `EXTERNAL_ACCESS_INTEGRATIONS`, `SECRETS`, `ARTIFACT_REPOSITORY` |
-| `TABLE_CONSTRAINTS`, `REFERENTIAL_CONSTRAINTS` | `COMMENT` |
 | `INFORMATION_SCHEMA_CATALOG_NAME` | nothing |
 
 The columns that Snowflake documents as not applicable are NULL on both sides, or have the constant that was recorded (`IS_INSERTABLE_INTO` and `IS_TYPED` `YES`, `CHECK_OPTION` `NONE`, …).
@@ -60,7 +59,6 @@ The columns that Snowflake documents as not applicable are NULL on both sides, o
 - **Fifteen views only.** The other views of Snowflake's list (`OBJECT_PRIVILEGES`, `PIPES`, `LOAD_HISTORY`, …) fail with `SNOWMOCK-0001`. The table functions of the schema (`TABLE(INFORMATION_SCHEMA.QUERY_HISTORY())`, …) are not supported.
 - **Roles.** `ENABLED_ROLES` has the session's role, `PUBLIC` and what they have by grants, and `APPLICABLE_ROLES` a row for each grant that gives the user a role; the owner of a system role is NULL (recorded 2026-12-25). On the account where it was recorded the user had `PUBLIC` twice; here it is there once. A session can have a role here that its user was never granted; it is in `ENABLED_ROLES` then and not in `APPLICABLE_ROLES`. When the session's role is dropped, or another session renames it, `ENABLED_ROLES` keeps the old name, with NULL as its owner.
 - **Only these views are listed** in `TABLES`, `VIEWS`, `COLUMNS` and `SHOW VIEWS`; Snowflake listed 65 on 2026-12-25. Snowflake has a `COMMENT` for each view and each of its columns; here it is NULL.
-- **`RELY` of a constraint is always `NO`**, and its `COMMENT` NULL ([catalog](catalog.md)).
 - **`COLUMNS` has no rows for the columns of views**, only of tables. A view's columns aren't in the catalog.
 - **Columns that are always NULL** are in the table above.
 - **`VIEW_DEFINITION` leaves nothing out.** Snowflake takes the `COMMENT = '…'` clause out of it, and writes a renamed view's new name into its text.

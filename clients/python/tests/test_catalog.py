@@ -56,7 +56,7 @@ def test_lists_databases_with_show_and_a_timestamp_created_on(cur):
 def test_reports_missing_objects_with_snowflakes_error_code(cur):
     with pytest.raises(ProgrammingError) as err:
         cur.execute("describe table nope")
-    assert (err.value.errno, err.value.sqlstate) == (2003, "02000")
+    assert (err.value.errno, err.value.sqlstate) == (2003, "42S02")
     with pytest.raises(ProgrammingError) as err:
         cur.execute("create database py_catalog")
     assert err.value.errno == 2002

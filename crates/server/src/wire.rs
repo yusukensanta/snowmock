@@ -17,11 +17,10 @@ use snowmock_service::{
     Bind, Column, Download, QueryOutcome, SessionContext, StatementKind, Upload,
 };
 
-/// Reported as `CLIENT_STAGE_ARRAY_BINDING_THRESHOLD`. Above that many bound
-/// cells (rows × columns) drivers upload array binds to a temporary stage
-/// instead of sending them inline. snowmock has no stages yet, so it reports a
-/// threshold no request reaches. `i32::MAX` because JDBC reads it as an `int`.
-const STAGE_ARRAY_BINDING_THRESHOLD: i32 = i32::MAX;
+/// Reported as `CLIENT_STAGE_ARRAY_BINDING_THRESHOLD`, with Snowflake's value
+/// (recorded 2026-12-13). From that many bound cells (rows × columns) drivers
+/// upload array binds to a temporary stage instead of sending them inline.
+const STAGE_ARRAY_BINDING_THRESHOLD: i32 = 65280;
 
 /// Session parameters reported to clients. Drivers use `TIMEZONE`, the
 /// session's effective time zone, to render `TIMESTAMP_LTZ` values, and Node's
@@ -328,7 +327,12 @@ fn stage_info(location: &str, base: &str, client: Client) -> StageInfo {
         .then(|| ("GCS_ACCESS_TOKEN".to_string(), "snowmock".to_string()));
     StageInfo {
         location_type: "GCS".to_string(),
-        location: location.to_string(),
+        // A name's `$` or space is `%24` or `%20` in the key itself.
+        location: if client.unescaped_locations() {
+            location.replace('%', "%25")
+        } else {
+            location.to_string()
+        },
         region: "snowmock".to_string(),
         end_point: format!("{base}{STORAGE_PATH}"),
         creds: token.into_iter().collect(),

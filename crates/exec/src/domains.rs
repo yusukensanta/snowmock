@@ -19,12 +19,12 @@ use datafusion::common::{DFSchema, plan_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    Cast, ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
 use snowmock_core::SfError;
 
-use crate::args;
 use crate::int_args::{format_g, sf};
+use crate::{args, arith};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Op {
@@ -37,10 +37,15 @@ enum Op {
     Sqrt,
     Power,
     Factorial,
+    /// `/` and `%` of a `FLOAT`, which [`crate::arith`] plans.
+    Divide,
+    /// `DIV0` of a `FLOAT`: 0 for a divisor of 0.
+    Div0,
+    Modulo,
 }
 
 /// Each function, its engine name and that of its [`tried`] form.
-const NAMES: [(Op, &str, &str); 9] = [
+const NAMES: [(Op, &str, &str); 12] = [
     (Op::Ln, "ln", "snowmock_try_ln"),
     (Op::Log, "log", "snowmock_try_log"),
     (Op::Acos, "acos", "snowmock_try_acos"),
@@ -50,7 +55,30 @@ const NAMES: [(Op, &str, &str); 9] = [
     (Op::Sqrt, "sqrt", "snowmock_try_sqrt"),
     (Op::Power, "power", "snowmock_try_power"),
     (Op::Factorial, "factorial", "snowmock_try_factorial"),
+    (
+        Op::Divide,
+        "snowmock_float_divide",
+        "snowmock_try_float_divide",
+    ),
+    (Op::Div0, "snowmock_float_div0", "snowmock_try_float_div0"),
+    (
+        Op::Modulo,
+        "snowmock_float_modulo",
+        "snowmock_try_float_modulo",
+    ),
 ];
+
+/// The division `left op right` of numbers as a `FLOAT`. That of `/` and `%` fails for a zero
+/// divisor.
+pub(crate) fn float_division(op: arith::Op, left: Expr, right: Expr) -> Expr {
+    let op = match op {
+        arith::Op::Modulo => Op::Modulo,
+        arith::Op::Div0 => Op::Div0,
+        _ => Op::Divide,
+    };
+    let read = |e: Expr| Expr::Cast(Cast::new(Box::new(e), DataType::Float64));
+    ScalarUDF::from(Checked::new(op, false)).call(vec![read(left), read(right)])
+}
 
 /// The functions, to register in place of the engine's.
 pub(crate) fn functions() -> impl Iterator<Item = ScalarUDF> {
@@ -172,6 +200,25 @@ fn power(base: f64, exponent: f64) -> Result<f64> {
     })
 }
 
+/// `value` unless the `divisor` is zero, whatever is divided (recorded 2026-12-26).
+fn divided(divisor: f64, value: f64) -> Result<f64> {
+    if divisor == 0.0 {
+        let message = "Division by zero";
+        return Err(sf(SfError::new("100051", "22012", message)));
+    }
+    Ok(value)
+}
+
+fn modulo(left: f64, right: f64) -> Result<f64> {
+    // Without a remainder on Snowflake, where Rust gives `left`.
+    let value = if right.is_infinite() {
+        f64::NAN
+    } else {
+        left % right
+    };
+    divided(right, value)
+}
+
 fn factorial(n: i64) -> Result<i64> {
     let reason = match n {
         ..0 => format!("Input of factorial function can't be negative. {n} is invalid."),
@@ -203,7 +250,10 @@ impl ScalarUDFImpl for Checked {
     }
 
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
-        let arity = if matches!(self.op, Op::Log | Op::Power) {
+        let arity = if matches!(
+            self.op,
+            Op::Log | Op::Power | Op::Divide | Op::Div0 | Op::Modulo
+        ) {
             2
         } else {
             1
@@ -243,6 +293,15 @@ impl ScalarUDFImpl for Checked {
                 Op::Ln => self.unary::<Float64Type>(&first, ln),
                 Op::Log => self.binary(&first, &call.args[1].to_array(rows)?, log),
                 Op::Power => self.binary(&first, &call.args[1].to_array(rows)?, power),
+                Op::Divide => {
+                    let divide = |l, r| divided(r, l / r);
+                    self.binary(&first, &call.args[1].to_array(rows)?, divide)
+                }
+                Op::Div0 => {
+                    let divide = |l, r| Ok(if r == 0.0 { 0.0 } else { l / r });
+                    self.binary(&first, &call.args[1].to_array(rows)?, divide)
+                }
+                Op::Modulo => self.binary(&first, &call.args[1].to_array(rows)?, modulo),
                 Op::Factorial => self.unary::<Int64Type>(&first, factorial),
                 Op::Acos => function(|x| x.abs() <= 1.0, f64::acos, "acos"),
                 Op::Asin => function(|x| x.abs() <= 1.0, f64::asin, "asin"),

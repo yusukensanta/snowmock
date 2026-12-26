@@ -45,6 +45,7 @@ use super::compare::key_call;
 use super::functions::{is_binary, json_type, scalar_call, to_kind_call, to_variant_call};
 use super::rewrite::{kind, target};
 use super::{Kind, extreme};
+use crate::concat;
 use crate::mixed_bytes;
 use crate::timestamp_tz::{self, is_timestamp_tz};
 
@@ -187,20 +188,25 @@ const FLOAT: &[&str] = &[
     "cosh",
     "cot",
     "degrees",
+    "div0",
+    "div0null",
     "exp",
     "factorial",
     "floor",
     "ln",
     "log",
+    "mod",
     "power",
     "radians",
     "round",
     "sin",
     "sinh",
     "sqrt",
+    "square",
     "tan",
     "tanh",
     "trunc",
+    "zeroifnull",
     "snowmock_ceil",
     "snowmock_floor",
     "snowmock_neg",
@@ -626,6 +632,12 @@ impl ExprPlanner for Planner {
                 arithmetic(&mut expr.left, &mut expr.right, schema);
                 return Ok(PlannerResult::Original(expr));
             }
+            // `a || b` before `|| c` is a string. Asking for its type takes time
+            // for all of a chain (#342).
+            B::StringConcat if concat::is_chain(&expr.left) => {
+                read_variant(&mut expr.right, As::Text, schema);
+                return Ok(PlannerResult::Original(expr));
+            }
             B::StringConcat => {
                 let binary = |e: &Expr| e.get_type(schema).is_ok_and(|t| is_binary(&t));
                 let (left, right) = (&expr.left, &expr.right);
@@ -692,6 +704,15 @@ impl ExprPlanner for Planner {
                         vec![(Box::new(equal), Box::new(lit(ScalarValue::Null)))],
                         Some(Box::new(value.clone())),
                     ))));
+                }
+            }
+            // `NULLIF(value, 0)`; the engine crate's `zero_funcs` has the other types.
+            ("nullifzero", [value]) => {
+                if let Some(equal) = comparison(value, Operator::Eq, &lit(0_i64), schema)? {
+                    let null = Box::new(lit(ScalarValue::Null));
+                    let rest = Some(Box::new(value.clone()));
+                    let case = Case::new(None, vec![(Box::new(equal), null)], rest);
+                    return Ok(PlannerResult::Planned(Expr::Case(case)));
                 }
             }
             (name, args) => {

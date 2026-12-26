@@ -190,6 +190,12 @@ impl Planner {
             .collect()
     }
 
+    /// `amount` rounded to a whole number of 64 bits, or else of 32.
+    pub(crate) fn whole(&self, amount: Expr, wide: bool) -> Result<Expr> {
+        let range = if wide { Range::Int64 } else { Range::Int32 };
+        Ok(self.wrap(vec![amount], &[(0, range)])?.remove(0))
+    }
+
     /// For `INSERT(s, position, length, new)`: how many characters come before
     /// the new ones, and the position of the first one after them, as `SUBSTR`
     /// takes it. The sums are rounded, not the arguments.

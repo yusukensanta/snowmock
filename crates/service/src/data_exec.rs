@@ -11,8 +11,9 @@
 //! A view in a query is replaced by its own query before the engine sees the
 //! statement (`views.rs`).
 
+use snowmock_catalog::show;
 use snowmock_catalog::{
-    ColumnDef, ColumnStats, CreateMode, Created, LoadedFile, PartitionMeta, Table, TableKind,
+    CatalogObject, ColumnDef, ColumnStats, CreateMode, Created, LoadedFile, PartitionMeta, Table,
     already_exists, model::does_not_exist, sequence,
 };
 use snowmock_core::stack::{self, on_own_stack, on_stack};
@@ -22,7 +23,9 @@ use snowmock_exec::{
     ColumnSpec, Inserted, Planning, Refused, ResultColumn, ScanStats, StatementTime, TableInput,
     Target, stack_for,
 };
-use snowmock_sql::{BindLiteral, ObjName, SqlQuery, VariableRef, is_large};
+use snowmock_sql::{
+    BindLiteral, Compiled, ObjName, SqlQuery, VariableRef, is_large, view_comments,
+};
 use snowmock_storage::PartitionInfo;
 
 use crate::catalog_exec::{CatalogExec, Output};
@@ -494,6 +497,58 @@ impl CatalogExec<'_> {
         ))
     }
 
+    /// `DESCRIBE TABLE` and `DESCRIBE VIEW`, which each take a table and a view
+    /// (recorded 2026-12-26). `named` is what the statement calls it, for the
+    /// error.
+    pub(crate) fn describe_relation(&self, name: &ObjName, named: &str) -> SfResult<Output> {
+        let action = format!("DESCRIBE {}", named.to_ascii_uppercase());
+        if let Some(view) = self.own_view(name, &action)? {
+            return Ok(Output::show(show::describe_own_view(view)));
+        }
+        let (d, s, t) = self.resolve_table(name, &action)?;
+        if let Some(table) = self.store.table(&d, &s, &t)? {
+            return Ok(Output::show(show::describe_table(self.store, &table)?));
+        }
+        let full = [d, s, t];
+        let Some(view) = views::object(self.store, &full)? else {
+            self.require_schema(&full[0], &full[1])?;
+            return Err(SfError::new(
+                "002003",
+                "42S02",
+                format!(
+                    "SQL compilation error:\n{named} '{name}' does not exist or not authorized."
+                ),
+            ));
+        };
+        let columns = self.view_columns(&view, &full)?;
+        Ok(Output::show(show::describe_columns(&columns)))
+    }
+
+    /// The columns of a view as its query gives them now.
+    fn view_columns(&self, view: &CatalogObject, name: &Full) -> SfResult<Vec<ColumnDef>> {
+        let quoted = name.each_ref().map(|part| part.replace('"', "\"\""));
+        let Compiled::Query(query) =
+            snowmock_sql::compile(&format!("SELECT * FROM \"{}\"", quoted.join("\".\"")))?
+        else {
+            return Err(SfError::internal("a view that is no query"));
+        };
+        let (sql, tables) = self.prepared(&query)?;
+        let planning = self.planning(stack_for(&sql, &tables));
+        let described = self
+            .engine
+            .describe_view(&sql, tables, self.statement_time(), planning)?;
+        let definition = view.definition.as_deref().unwrap_or_default();
+        let mut comments = view_comments(definition)?.into_iter();
+        Ok(described
+            .into_iter()
+            .map(|column| ColumnDef {
+                nullable: column.nullable,
+                comment: comments.next().flatten(),
+                ..ColumnDef::new(column.name, stored_type(column.ty))
+            })
+            .collect())
+    }
+
     /// `SET` from a query: the one row of `query` as `count` variables' types
     /// and values. Describing only plans the query and returns `None`.
     ///
@@ -586,10 +641,11 @@ impl CatalogExec<'_> {
         })
     }
 
-    /// `CREATE TABLE ... AS <query>`: the table gets the query's columns, with
-    /// the names and types its result would report, and its rows. Every column
-    /// takes NULL, also one that a `NOT NULL` column gives its values
-    /// (recorded 2026-12-26).
+    /// `CREATE TABLE ... AS <query>`: the table gets the query's rows. Its
+    /// columns are those of its list when that has types. Else they have the
+    /// names and types that the query's result would report, and every one
+    /// takes NULL, also where a `NOT NULL` column gives the values (recorded
+    /// 2026-12-26).
     ///
     /// The query runs and its partitions are written before the catalog
     /// changes, so a query that fails leaves no table behind, and one that
@@ -598,17 +654,25 @@ impl CatalogExec<'_> {
     /// # Errors
     /// `002002` when the table exists, `002026` when `names` are not as many
     /// as the query's columns, `002025` for a column name that repeats,
-    /// `003001` in `INFORMATION_SCHEMA`; whatever the query fails with.
-    pub(crate) fn create_table_as(
-        &self,
-        name: &ObjName,
-        mode: CreateMode,
-        kind: TableKind,
-        names: &[String],
-        comment: Option<String>,
-        query: SqlQuery,
-    ) -> SfResult<Output> {
-        let (database, schema, name) = self.resolve_table(name, "CREATE TABLE")?;
+    /// `003001` in `INFORMATION_SCHEMA`, `001010` for a type that a column of
+    /// the list doesn't take, those of [`Self::define`]; whatever the query
+    /// fails with.
+    pub(crate) fn create_table_as(&self, ctas: Compiled) -> SfResult<Output> {
+        let Compiled::CreateTableAs {
+            name,
+            mode,
+            kind,
+            columns: names,
+            definitions,
+            constraints,
+            comment,
+            query,
+        } = ctas
+        else {
+            return Err(SfError::internal("not a CREATE TABLE ... AS SELECT"));
+        };
+        let has_types = !definitions.is_empty();
+        let (database, schema, name) = self.resolve_table(&name, "CREATE TABLE")?;
         if self.is_information_schema(&database, &schema)? {
             return Err(no_privileges("schema", &schema));
         }
@@ -623,6 +687,25 @@ impl CatalogExec<'_> {
                 CreateMode::Replace => {}
             }
         }
+        let mut table = Table {
+            database,
+            schema,
+            name,
+            kind,
+            created_on: self.now,
+            owner: self.context.role.clone(),
+            comment,
+            columns: definitions,
+            constraints: Vec::new(),
+            changed: Some(self.changed()),
+        };
+        // A wrong default or key is found before the query is even read
+        // (recorded 2026-12-26). What they refer to can change meanwhile, so
+        // they are resolved again below.
+        if has_types {
+            let _alone = sequence::hold();
+            self.define(&mut table.clone(), constraints.clone())?;
+        }
         let (sql, tables) = self.prepared(&query)?;
         drop(query);
         let planning = self.planning(stack_for(&sql, &tables));
@@ -636,26 +719,9 @@ impl CatalogExec<'_> {
                 "SQL compilation error:\nInvalid column definition list",
             ));
         }
-        let mut columns: Vec<ColumnDef> = Vec::with_capacity(described.len());
-        for (i, column) in described.into_iter().enumerate() {
-            let name = names.get(i).cloned().unwrap_or(column.name);
-            if columns.iter().any(|c| c.name == name) {
-                return Err(snowmock_sql::duplicate_column(&name));
-            }
-            columns.push(ColumnDef::new(name, stored_type(column.ty)));
+        if !has_types {
+            table.columns = named_columns(described, &names)?;
         }
-        let mut table = Table {
-            database,
-            schema,
-            name,
-            kind,
-            created_on: self.now,
-            owner: self.context.role.clone(),
-            comment,
-            columns,
-            constraints: Vec::new(),
-            changed: Some(self.changed()),
-        };
         // Now, not when the catalog stores it: the partitions carry the ids.
         table.assign_column_ids();
         let full = [&table.database, &table.schema, &table.name].map(Clone::clone);
@@ -665,13 +731,22 @@ impl CatalogExec<'_> {
             partitions: Vec::new(),
         };
         let positions = (0..table.columns.len()).collect();
-        let inserted = self.engine_insert(&target, positions, (&sql, None), tables)?;
+        let target = Target {
+            defines: has_types,
+            ..written_table(&target)
+        };
+        let planning = self.planning(stack_for(&sql, &tables));
+        let time = self.statement_time();
+        let inserted = self
+            .engine
+            .insert_as(target, positions, &sql, tables, time, planning)?;
         let parts = self.catalog_partitions(inserted.partitions);
         #[cfg(test)]
         replaced_tests::meanwhile(&table.name);
         // Not while the query runs, which can take values of a sequence. No
         // other DDL may write back what it has read of the replaced table.
         let _alone = sequence::hold();
+        self.define(&mut table, constraints)?;
         // When another session made the table in between, nothing changes.
         let created = self.store.create_filled_table(table, mode, parts)?;
         Ok(Self::created(created, "Table", &full[2]))
@@ -1047,6 +1122,20 @@ impl Rows<'_> {
     }
 }
 
+/// The columns of a `CREATE TABLE … AS SELECT` whose list has no types: those
+/// of the query, by `names` if there are any.
+fn named_columns(described: Vec<ResultColumn>, names: &[String]) -> SfResult<Vec<ColumnDef>> {
+    let mut columns: Vec<ColumnDef> = Vec::with_capacity(described.len());
+    for (i, column) in described.into_iter().enumerate() {
+        let name = names.get(i).cloned().unwrap_or(column.name);
+        if columns.iter().any(|c| c.name == name) {
+            return Err(snowmock_sql::duplicate_column(&name));
+        }
+        columns.push(ColumnDef::new(name, stored_type(column.ty)));
+    }
+    Ok(columns)
+}
+
 /// The type of a table's column that gets the values of a query's column of
 /// the type `ty`: no text and no binary is longer than a type without a
 /// length, nor has it the length 0. A column of bare NULLs is one of text of
@@ -1085,6 +1174,7 @@ fn written_table(input: &TableInput) -> Target {
             .collect::<Vec<_>>()
             .join("."),
         columns: input.columns.clone(),
+        defines: false,
     }
 }
 

@@ -1,0 +1,377 @@
+> CREATE OR REPLACE TABLE ~s (id INT, x INT, name VARCHAR)
+ok
+
+> INSERT INTO ~s VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'b'), (4, NULL, 'c')
+[{"#rows inserted":4}]
+
+> CREATE OR REPLACE TABLE ~r (id INT, y INT)
+ok
+
+> INSERT INTO ~r VALUES (1, 2), (2, 3), (5, 1)
+[{"#rows inserted":3}]
+
+> SELECT id AS k FROM ~s WHERE k = 1
+[{"K":1}]
+
+> SELECT id + 1 AS p, p + 1 AS q FROM ~s ORDER BY p
+[{"P":2,"Q":3},{"P":3,"Q":4},{"P":4,"Q":5},{"P":5,"Q":6}]
+
+> SELECT id + 1 AS p, p + 1 AS q, q * 2 AS r FROM ~s WHERE r > 8 ORDER BY r
+[{"P":4,"Q":5,"R":10},{"P":5,"Q":6,"R":12}]
+
+> SELECT q + 1 AS p, id AS q FROM ~s
+ERR 904 42000 SQL compilation error: error line 1 at position 7
+invalid identifier 'Q'
+
+> SELECT id + 1 AS id, id * 10 AS q FROM ~s ORDER BY q
+[{"ID":2,"Q":10},{"ID":3,"Q":20},{"ID":4,"Q":30},{"ID":5,"Q":40}]
+
+> SELECT id + 1 AS id FROM ~s WHERE id = 1
+[{"ID":2}]
+
+> SELECT x AS id, id AS z FROM ~s ORDER BY z
+[{"ID":10,"Z":1},{"ID":20,"Z":2},{"ID":30,"Z":3},{"ID":null,"Z":4}]
+
+> SELECT id AS "k" FROM ~s WHERE "k" = 1
+[{"k":1}]
+
+> SELECT id AS "k" FROM ~s WHERE k = 1
+ERR 904 42000 SQL compilation error: error line 1 at position 62
+invalid identifier 'K'
+
+> SELECT id AS k FROM ~s WHERE "K" = 1
+[{"K":1}]
+
+> SELECT id AS k FROM ~s s WHERE s.k = 1
+ERR 904 42000 SQL compilation error: error line 1 at position 62
+invalid identifier 'S.K'
+
+> SELECT COUNT(*) AS c, c + 1 AS d FROM ~s
+[{"C":4,"D":5}]
+
+> SELECT name, SUM(x) AS t, t * 2 AS d FROM ~s GROUP BY name ORDER BY name
+[{"D":20,"NAME":"a","T":10},{"D":100,"NAME":"b","T":50},{"D":null,"NAME":"c","T":null}]
+
+> SELECT name, SUM(x) AS t FROM ~s WHERE t > 1 GROUP BY name
+ERR 990 42601 SQL compilation error: error line 1 at position 70
+aggregate function alias 'T' cannot be used in the WHERE clause
+snowmock: ERR 990 42601 SQL compilation error: error line 0 at position -1
+aggregate function alias 'T' cannot be used in the WHERE clause
+
+> SELECT name, SUM(x) AS t FROM ~s GROUP BY name HAVING t > 15 ORDER BY name
+[{"NAME":"b","T":50}]
+
+> SELECT name, SUM(x) AS t, t + 1 AS d FROM ~s GROUP BY name HAVING d > 15 ORDER BY name
+[{"D":51,"NAME":"b","T":50}]
+
+> SELECT UPPER(name) AS n, COUNT(*) AS c FROM ~s GROUP BY n ORDER BY n
+[{"C":1,"N":"A"},{"C":2,"N":"B"},{"C":1,"N":"C"}]
+
+> SELECT UPPER(name) AS n, n || '!' AS m, COUNT(*) AS c FROM ~s GROUP BY n, m ORDER BY n
+[{"C":1,"M":"A!","N":"A"},{"C":2,"M":"B!","N":"B"},{"C":1,"M":"C!","N":"C"}]
+
+> SELECT UPPER(name) AS n, n || '!' AS m, COUNT(*) AS c FROM ~s GROUP BY n ORDER BY n
+[{"C":1,"M":"A!","N":"A"},{"C":2,"M":"B!","N":"B"},{"C":1,"M":"C!","N":"C"}]
+
+> SELECT UPPER(name) AS name, COUNT(*) AS c FROM ~s GROUP BY name ORDER BY 1
+[{"C":1,"NAME":"A"},{"C":2,"NAME":"B"},{"C":1,"NAME":"C"}]
+
+> SELECT x AS id, MAX(name) AS m FROM ~s GROUP BY id ORDER BY 1
+ERR 1104 42601 SQL compilation error: error line 1 at position 7
+'S.X' in select clause is neither an aggregate nor in the group by clause.
+
+> SELECT id, ROW_NUMBER() OVER (ORDER BY id DESC) AS rn, rn + 1 AS s FROM ~s ORDER BY id
+[{"ID":1,"RN":4,"S":5},{"ID":2,"RN":3,"S":4},{"ID":3,"RN":2,"S":3},{"ID":4,"RN":1,"S":2}]
+
+> SELECT id, ROW_NUMBER() OVER (ORDER BY id DESC) AS rn FROM ~s WHERE rn = 1
+ERR 2063 42601 SQL compilation error:
+Window function [ROW_NUMBER() OVER (ORDER BY S.ID DESC NULLS FIRST)] appears outside of SELECT, QUALIFY, and ORDER BY clauses.
+snowmock: ERR 2063 42601 SQL compilation error:
+Window function [row_number() OVER (ORDER BY "ID" DESC)] appears outside of SELECT, QUALIFY, and ORDER BY clauses.
+
+> SELECT id, ROW_NUMBER() OVER (ORDER BY id DESC) AS rn FROM ~s QUALIFY rn = 1
+[{"ID":4,"RN":1}]
+
+> SELECT id, id * -1 AS n, ROW_NUMBER() OVER (ORDER BY n) AS rn FROM ~s ORDER BY id
+[{"ID":1,"N":-1,"RN":4},{"ID":2,"N":-2,"RN":3},{"ID":3,"N":-3,"RN":2},{"ID":4,"N":-4,"RN":1}]
+
+> SELECT id, ROW_NUMBER() OVER (ORDER BY id DESC) AS rn, SUM(rn) OVER () AS s FROM ~s ORDER BY id
+ERR 2062 42601 SQL compilation error:
+Window function [ROW_NUMBER() OVER (ORDER BY S.ID DESC NULLS FIRST)] may not be nested inside another window function.
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT id, SUM(x) AS t, SUM(t) AS u FROM ~s GROUP BY id
+ERR 2082 42601 SQL compilation error: 
+Aggregate functions cannot be nested: [SUM(S.X)] nested in [SUM(T)]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT id, id + 1 AS p, SUM(p) AS u FROM ~s GROUP BY id ORDER BY id
+[{"ID":1,"P":2,"U":2},{"ID":2,"P":3,"U":3},{"ID":3,"P":4,"U":4},{"ID":4,"P":5,"U":5}]
+
+> SELECT id + 1 AS p, SUM(p) AS u FROM ~s GROUP BY p ORDER BY p
+[{"P":2,"U":2},{"P":3,"U":3},{"P":4,"U":4},{"P":5,"U":5}]
+
+> SELECT s.id + 1 AS k, r.y FROM ~s s JOIN ~r r ON k = r.y ORDER BY k
+[{"K":2,"Y":2},{"K":3,"Y":3}]
+
+> SELECT s.id AS k, r.y AS w FROM ~s s LEFT JOIN ~r r ON w = k ORDER BY k
+[{"K":1,"W":1},{"K":2,"W":2},{"K":3,"W":3},{"K":4,"W":null}]
+
+> SELECT s.id AS y, r.y AS z FROM ~s s JOIN ~r r ON y = 3 ORDER BY 1
+[{"Y":1,"Z":3},{"Y":2,"Z":3},{"Y":3,"Z":3},{"Y":4,"Z":3}]
+
+> SELECT s.id AS id FROM ~s s JOIN ~r r ON s.id = r.id WHERE id = 1
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'ID'
+
+> SELECT s.id AS id, id + 1 AS n FROM ~s s JOIN ~r r ON s.id = r.id
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'ID'
+
+> SELECT *, id + 1 AS p, p * 2 AS q FROM ~s ORDER BY id
+[{"ID":1,"NAME":"a","P":2,"Q":4,"X":10},{"ID":2,"NAME":"b","P":3,"Q":6,"X":20},{"ID":3,"NAME":"b","P":4,"Q":8,"X":30},{"ID":4,"NAME":"c","P":5,"Q":10,"X":null}]
+
+> SELECT s.*, id + 1 AS p FROM ~s s WHERE p = 2
+[{"ID":1,"NAME":"a","P":2,"X":10}]
+
+> SELECT id + 1 AS p, * FROM ~s WHERE p = 2
+[{"ID":1,"NAME":"a","P":2,"X":10}]
+
+> SELECT id AS k, x AS k FROM ~s WHERE k = 1
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'K'
+
+> SELECT id AS k, x AS k FROM ~s ORDER BY id
+[{"K":1,"K_1":10},{"K":2,"K_1":20},{"K":3,"K_1":30},{"K":4,"K_1":null}]
+snowmock: [{"K":1,"K":10},{"K":2,"K":20},{"K":3,"K":30},{"K":4,"K":null}]
+
+> SELECT id AS k, x AS k, k + 1 AS z FROM ~s
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'K'
+
+> SELECT id AS k, k + 1 AS z, x AS k FROM ~s
+[{"K":1,"K_1":10,"Z":2},{"K":2,"K_1":20,"Z":3},{"K":3,"K_1":30,"Z":4},{"K":4,"K_1":null,"Z":5}]
+snowmock: [{"K":1,"K":10,"Z":2},{"K":2,"K":20,"Z":3},{"K":3,"K":30,"Z":4},{"K":4,"K":null,"Z":5}]
+
+> SELECT id AS k, (SELECT MAX(y) FROM ~r r WHERE r.id = k) AS m FROM ~s ORDER BY id
+ERR 904 42000 SQL compilation error: error line 1 at position 85
+invalid identifier 'K'
+
+> SELECT id AS k FROM ~s WHERE EXISTS (SELECT 1 FROM ~r r WHERE r.id = k) ORDER BY 1
+ERR 904 42000 SQL compilation error: error line 1 at position 131
+invalid identifier 'K'
+
+> SELECT id AS k FROM ~s WHERE k IN (SELECT id FROM ~r) ORDER BY 1
+[{"K":1},{"K":2}]
+
+> SELECT (SELECT MAX(y) FROM ~r) AS m, m + 1 AS n FROM ~s WHERE id = 1
+[{"M":3,"N":4}]
+
+> SELECT id AS y FROM ~s WHERE EXISTS (SELECT 1 FROM ~r r WHERE y = 3) ORDER BY 1
+[{"Y":1},{"Y":2},{"Y":3},{"Y":4}]
+
+> SELECT RANDOM() AS a, a = a AS b, a - a AS c FROM ~s WHERE id = 1
+[{"A":2415498451384246416,"B":true,"C":0}]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT RANDOM() AS a, a AS b, IFF(a = b, 'same', 'other') AS c FROM ~s WHERE id < 3
+[{"A":1460986010176574948,"B":1460986010176574948,"C":"same"},{"A":-659008572127782870,"B":-659008572127782870,"C":"same"}]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT UUID_STRING() AS a, IFF(a = a, 'same', 'other') AS c, LENGTH(a) l FROM ~s WHERE id < 0
+[]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT UNIFORM(1, 1000000000, RANDOM()) AS a, COUNT(*) OVER () AS n, IFF(a > 500000000, 'big', 'small') = IFF(a > 500000000, 'big', 'small') AS c FROM ~s WHERE id = 1
+[{"A":613976711,"C":true,"N":1}]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT 1 AS one, one + 1 AS two, two + one AS three
+[{"ONE":1,"THREE":3,"TWO":2}]
+
+> SELECT 1 AS one WHERE one = 1
+[{"ONE":1}]
+
+> SELECT DISTINCT name AS n, n || 'x' AS m FROM ~s ORDER BY m
+[{"M":"ax","N":"a"},{"M":"bx","N":"b"},{"M":"cx","N":"c"}]
+
+> SELECT id AS k FROM ~s UNION ALL SELECT id AS k2 FROM ~r WHERE k2 = 5 ORDER BY k
+[{"K":1},{"K":2},{"K":3},{"K":4},{"K":5}]
+
+> SELECT id k FROM ~s WHERE k = 2
+[{"K":2}]
+
+> SELECT id + 1 AS k, x / 0 AS bad FROM ~s WHERE k = 2 AND bad > 1
+ERR 100051 22012 Division by zero
+
+> SELECT IFF(id = 1, NULL, 1 / (id - 1)) AS d FROM ~s WHERE d IS NOT NULL ORDER BY 1
+[{"D":0.333333},{"D":0.5},{"D":1}]
+
+> SELECT name AS id FROM ~s WHERE id = 1
+[{"ID":"a"}]
+
+> SELECT id AS k, CASE k WHEN 1 THEN 'one' ELSE 'more' END AS w FROM ~s WHERE w = 'one'
+[{"K":1,"W":"one"}]
+
+> SELECT id::VARCHAR AS k, LENGTH(k) AS l FROM ~s WHERE k LIKE '1%'
+[{"K":"1","L":1}]
+
+> SELECT s.id FROM ~s s WHERE EXISTS (SELECT r.y AS x FROM ~r r WHERE x = 10) ORDER BY 1
+[]
+
+> SELECT s.id, (SELECT MAX(x) FROM (SELECT r.y AS x FROM ~r r WHERE x = 3)) m FROM ~s s ORDER BY 1
+[{"ID":1,"M":3},{"ID":2,"M":3},{"ID":3,"M":3},{"ID":4,"M":3}]
+
+> SELECT COUNT(*) AS c FROM ~s s JOIN ~r r ON c = 1
+ERR 2083 42601 SQL compilation error:
+Invalid aggregate function in ON clause [COUNT(*)]
+snowmock: ERR 2083 42601 SQL compilation error:
+Invalid aggregate function in ON clause [count(*)]
+
+> SELECT s.id, ROW_NUMBER() OVER (ORDER BY s.id) AS rn FROM ~s s JOIN ~r r ON rn = 1
+ERR 2063 42601 SQL compilation error:
+Window function [ROW_NUMBER() OVER (ORDER BY S.ID ASC NULLS LAST)] appears outside of SELECT, QUALIFY, and ORDER BY clauses.
+snowmock: ERR 2063 42601 SQL compilation error:
+Window function [row_number() OVER (ORDER BY "S"."ID")] appears outside of SELECT, QUALIFY, and ORDER BY clauses.
+
+> SELECT id AS month, DATE_TRUNC(month, '2024-01-15'::DATE) AS d, DATE_TRUNC('month', d) AS e FROM ~s WHERE id = 2
+[{"D":"2024-01-01","E":"2024-01-01","MONTH":2}]
+
+> SELECT RANDOM() AS a FROM ~s WHERE a = a AND id = 1 AND a < 0 AND a > 0
+[]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT id AS k, SUM(x) AS t FROM ~s GROUP BY ALL HAVING k > 1 ORDER BY k
+[{"K":2,"T":20},{"K":3,"T":30},{"K":4,"T":null}]
+snowmock: ERR 979 42601 SQL compilation error:
+[S.ID] is not a valid group by expression
+
+> SELECT id AS k, SUM(x) OVER (PARTITION BY k) AS t FROM ~s ORDER BY k
+[{"K":1,"T":10},{"K":2,"T":20},{"K":3,"T":30},{"K":4,"T":null}]
+
+> SELECT id AS k, SUM(x) AS t FROM ~s GROUP BY k QUALIFY ROW_NUMBER() OVER (ORDER BY t DESC NULLS LAST) = 1
+[{"K":3,"T":30}]
+
+> SELECT id AS k, x AS v FROM ~s ORDER BY k + v, v * 2 DESC
+[{"K":1,"V":10},{"K":2,"V":20},{"K":3,"V":30},{"K":4,"V":null}]
+
+> SELECT MAX(x) AS m, id FROM ~s GROUP BY id HAVING MAX(m) > 1
+ERR 2082 42601 SQL compilation error: 
+Aggregate functions cannot be nested: [MAX(S.X)] nested in [MAX(M)]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT MAX(x) AS x, id FROM ~s GROUP BY id HAVING x > 15
+ERR 979 42601 SQL compilation error:
+[S.X] is not a valid group by expression
+
+> SELECT id + 1 AS k, COUNT(*) AS c FROM ~s WHERE k > 2 GROUP BY k HAVING c = 1 ORDER BY k
+[{"C":1,"K":3},{"C":1,"K":4},{"C":1,"K":5}]
+
+> WITH q AS (SELECT id + 1 AS k, k * 2 AS l FROM ~s WHERE l > 4) SELECT k AS z, z + l AS w FROM q WHERE w > 9 ORDER BY 1
+[{"W":12,"Z":4},{"W":15,"Z":5}]
+
+> SELECT q.z AS k, k + 1 AS l FROM (SELECT id AS z, z + 1 AS y FROM ~s) q WHERE l = 2
+[{"K":1,"L":2}]
+
+> SELECT id AS k, k AS j, j AS k2, k + j + k2 AS total FROM ~s WHERE total = 6
+[{"J":2,"K":2,"K2":2,"TOTAL":6}]
+
+> SELECT id AS k FROM ~s WHERE k BETWEEN 2 AND 3 ORDER BY k
+[{"K":2},{"K":3}]
+
+> SELECT value AS k, k + 1 AS l FROM TABLE(FLATTEN(PARSE_JSON('[1,2]'))) ORDER BY 1
+[{"K":1,"L":2.000000000000000e+00},{"K":2,"L":3.000000000000000e+00}]
+snowmock: [{"K":"1","L":2.000000000000000e+00},{"K":"2","L":3.000000000000000e+00}]
+
+> SELECT value AS index, index + 1 AS l FROM TABLE(FLATTEN(PARSE_JSON('[5,6]'))) ORDER BY 1
+[{"INDEX":5,"L":1},{"INDEX":6,"L":2}]
+snowmock: [{"INDEX":"5","L":1},{"INDEX":"6","L":2}]
+
+> SELECT column1 AS k, k + 1 AS l FROM VALUES (1), (2) ORDER BY 1
+[{"K":1,"L":2},{"K":2,"L":3}]
+
+> SELECT id AS "a b", "a b" + 1 AS c FROM ~s WHERE "a b" = 1
+[{"C":2,"a b":1}]
+
+> SELECT id, id AS k, COUNT(k) AS n FROM ~s GROUP BY 1, 2 ORDER BY 1
+[{"ID":1,"K":1,"N":1},{"ID":2,"K":2,"N":1},{"ID":3,"K":3,"N":1},{"ID":4,"K":4,"N":1}]
+
+> SELECT 'x' AS name, name AS n FROM ~s WHERE id = 1
+[{"N":"a","NAME":"x"}]
+
+> SELECT id AS k FROM ~s GROUP BY k HAVING k IN (SELECT id FROM ~r) ORDER BY k
+[{"K":1},{"K":2}]
+
+> SELECT SUM(x) AS t, IFF(t > 1, 'y', 'n') AS f FROM ~s
+[{"F":"y","T":60}]
+
+> SELECT SUM(x) AS t, SUM(id) AS u, t / u AS r FROM ~s HAVING r > 1
+[{"R":6,"T":60,"U":10}]
+
+> SELECT id AS k, SUM(x) OVER (ORDER BY id) AS run, run - x AS prev FROM ~s QUALIFY prev >= 0 ORDER BY k
+[{"K":1,"PREV":0,"RUN":10},{"K":2,"PREV":10,"RUN":30},{"K":3,"PREV":30,"RUN":60}]
+
+> SELECT 1 AS a, 2 AS b UNION ALL SELECT id AS a, a + 1 AS b FROM ~s WHERE a = 1 ORDER BY a, b
+[{"A":1,"B":2},{"A":1,"B":2}]
+
+> SELECT id AS k, k FROM ~s WHERE k = 1
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'K'
+
+> SELECT id + 1 AS p, p, p + 1 AS r FROM ~s WHERE id = 1
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'P'
+
+> SELECT id + 1 AS p, (p), p + 1 AS r FROM ~s WHERE id = 1
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'P'
+
+> SELECT id + 1 AS p, p AS p FROM ~s WHERE p = 2
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'P'
+
+> SELECT s.id FROM ~s s JOIN ~s t ON s.id = t.id WHERE EXISTS (SELECT s.x FROM ~r r WHERE r.id = s.id AND x = 10)
+[{"ID":1}]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT VAR_POP(x) AS v FROM ~s WHERE v > 1
+ERR 990 42601 SQL compilation error: error line 1 at position 68
+aggregate function alias 'V' cannot be used in the WHERE clause
+snowmock: ERR 990 42601 SQL compilation error: error line 0 at position -1
+aggregate function alias 'V' cannot be used in the WHERE clause
+
+> SELECT s.id, (SELECT MAX(y) FROM ~r r WHERE r.id = s.id) AS m FROM ~s s JOIN ~r c ON c.y = m ORDER BY 1
+ERR 993 42601 SQL compilation error: error line 1 at position 184
+SELECT alias 'M' referring to a subquery cannot be used in the ON clause
+snowmock: ERR 993 42601 SQL compilation error: error line 0 at position -1
+SELECT alias 'M' referring to a subquery cannot be used in the ON clause
+
+> SELECT s.id, (SELECT MAX(y) FROM ~r r WHERE r.id = s.id) AS m, m + 1 AS n FROM ~s s WHERE m > 1 ORDER BY 1
+[{"ID":1,"M":2,"N":3},{"ID":2,"M":3,"N":4}]
+
+> SELECT s.id, (SELECT MAX(y) FROM ~r r) + 1 AS m FROM ~s s JOIN ~r c ON c.y = m - 1 ORDER BY 1
+ERR 993 42601 SQL compilation error: error line 1 at position 170
+SELECT alias 'M' referring to a subquery cannot be used in the ON clause
+snowmock: ERR 993 42601 SQL compilation error: error line 0 at position -1
+SELECT alias 'M' referring to a subquery cannot be used in the ON clause
+
+> SELECT s.id, IFF(s.x > (SELECT MAX(y) FROM ~r r), 1, 2) AS m FROM ~s s JOIN ~r c ON c.id = m ORDER BY 1
+ERR 993 42601 SQL compilation error: error line 1 at position 184
+SELECT alias 'M' referring to a subquery cannot be used in the ON clause
+snowmock: ERR 993 42601 SQL compilation error: error line 0 at position -1
+SELECT alias 'M' referring to a subquery cannot be used in the ON clause
+
+> SELECT s.id, (SELECT MAX(y) FROM ~r r) AS m, m + 1 AS n FROM ~s s JOIN ~r c ON c.y = n ORDER BY 1
+ERR 993 42601 SQL compilation error: error line 1 at position 178
+SELECT alias 'N' referring to a subquery cannot be used in the ON clause
+snowmock: ERR 993 42601 SQL compilation error: error line 0 at position -1
+SELECT alias 'N' referring to a subquery cannot be used in the ON clause
+
+> SELECT s.id, s.id IN (SELECT id FROM ~r) AS m FROM ~s s JOIN ~r c ON m AND c.id = s.id ORDER BY 1
+ERR 993 42601 SQL compilation error: error line 1 at position 162
+SELECT alias 'M' referring to a subquery cannot be used in the ON clause
+snowmock: ERR 993 42601 SQL compilation error: error line 0 at position -1
+SELECT alias 'M' referring to a subquery cannot be used in the ON clause
+
+> SELECT s.id FROM ~s s JOIN ~r c ON c.y = (SELECT MAX(y) FROM ~r r) ORDER BY 1
+[{"ID":1},{"ID":2},{"ID":3},{"ID":4}]

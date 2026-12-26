@@ -159,6 +159,7 @@ fn of_a_view(change: &TableChange) -> Option<SfError> {
         }
         TableChange::CommentColumns(_)
         | TableChange::AddConstraint(_)
+        | TableChange::AlterConstraint { .. }
         | TableChange::DropConstraint(_) => Some(SfError::new(
             "001434",
             "42601",
@@ -167,6 +168,27 @@ fn of_a_view(change: &TableChange) -> Option<SfError> {
         TableChange::RenameConstraint { old, .. } => Some(constraint::no_constraint(old)),
         TableChange::RenameTo(_) => None,
     }
+}
+
+/// `ALTER TABLE … DROP COLUMN`. A key goes with any of its columns (recorded
+/// 2026-12-25).
+fn drop_columns(table: &mut Table, names: Vec<String>, if_exists: bool) -> SfResult<()> {
+    for col in names {
+        let before = table.columns.len();
+        table.columns.retain(|c| c.name != col);
+        if table.columns.len() == before && !if_exists {
+            return Err(SfError::new(
+                "000904",
+                "42000",
+                format!("SQL compilation error:\ninvalid identifier '{col}'"),
+            ));
+        }
+        constraint::remove(table, |c| c.columns.contains(&col));
+    }
+    if table.columns.is_empty() {
+        return Err(SfError::not_supported("dropping every column of a table"));
+    }
+    Ok(())
 }
 
 /// The error of a comment for a column that the table doesn't have.
@@ -382,17 +404,7 @@ impl CatalogExec<'_> {
             | Compiled::UndropObject { .. }
             | Compiled::DescribeObject { .. }
             | Compiled::ShowObjects { .. }) => self.run_object(generic),
-            Compiled::DescribeTable(name) => {
-                if let Some(view) = self.own_view(&name, "DESCRIBE TABLE")? {
-                    return Ok(Output::show(show::describe_own_view(view)));
-                }
-                let (d, s, t) = self.resolve_table(&name, "DESCRIBE TABLE")?;
-                let table = self
-                    .store
-                    .table(&d, &s, &t)?
-                    .ok_or_else(|| does_not_exist("Table", &name.to_string()))?;
-                Ok(Output::show(show::describe_table(self.store, &table)?))
-            }
+            Compiled::DescribeTable(name) => self.describe_relation(&name, "Table"),
         }
     }
 
@@ -407,14 +419,7 @@ impl CatalogExec<'_> {
                 constraints,
                 comment,
             } => self.create_table(&name, mode, kind, (columns, constraints), comment),
-            Compiled::CreateTableAs {
-                name,
-                mode,
-                kind,
-                columns,
-                comment,
-                query,
-            } => self.create_table_as(&name, mode, kind, &columns, comment, query),
+            ctas @ Compiled::CreateTableAs { .. } => self.create_table_as(ctas),
             Compiled::CreateTableLike {
                 name,
                 mode,
@@ -453,7 +458,7 @@ impl CatalogExec<'_> {
         name: &ObjName,
         mode: CreateMode,
         kind: TableKind,
-        (mut columns, mut constraints): (Vec<ColumnDef>, Vec<NewConstraint>),
+        (columns, constraints): (Vec<ColumnDef>, Vec<NewConstraint>),
         comment: Option<String>,
     ) -> SfResult<Output> {
         let (database, schema, name) = self.resolve_table(name, "CREATE TABLE")?;
@@ -466,11 +471,6 @@ impl CatalogExec<'_> {
         let _alone = sequence::hold();
         let kept = mode == CreateMode::IfNotExists
             && self.has_table_of(kind, (&database, &schema, &name))?;
-        if !kept {
-            for column in &mut columns {
-                self.bind_default(column)?;
-            }
-        }
         let mut table = Table {
             database,
             schema,
@@ -484,22 +484,36 @@ impl CatalogExec<'_> {
             changed: Some(self.changed()),
         };
         if !kept {
-            // A foreign key can refer to a key of its own table that is
-            // written after it (recorded 2026-12-25).
-            constraints.sort_by_key(|new| matches!(new.kind, NewKey::Foreign { .. }));
-            for new in constraints {
-                self.add_constraint(&mut table, new)?;
-            }
+            self.define(&mut table, constraints)?;
         }
         let name = table.name.clone();
         let created = self.store.create_table(table, mode)?;
         Ok(Self::created(created, "Table", &name))
     }
 
+    /// Resolves the defaults of a new table's columns and gives it its keys.
+    /// The caller holds [`sequence::hold`].
+    pub(crate) fn define(
+        &self,
+        table: &mut Table,
+        mut constraints: Vec<NewConstraint>,
+    ) -> SfResult<()> {
+        for column in &mut table.columns {
+            self.bind_default(column)?;
+        }
+        // A foreign key can refer to a key of its own table that is
+        // written after it (recorded 2026-12-25).
+        constraints.sort_by_key(|new| matches!(new.kind, NewKey::Foreign { .. }));
+        for new in constraints {
+            self.add_constraint(table, new)?;
+        }
+        Ok(())
+    }
+
     /// `CREATE TABLE ... LIKE source`: the source's columns with their
     /// defaults, nullability, keys and comments, and no rows (recorded
     /// 2026-12-26). An identity column begins again at its start. The table's
-    /// own comment is not copied.
+    /// own comment is not copied, nor are those of its keys.
     fn create_table_like(
         &mut self,
         name: &ObjName,
@@ -546,7 +560,8 @@ impl CatalogExec<'_> {
                 } else {
                     c.name
                 };
-                Constraint::new(name, c.kind, c.columns, self.now)
+                // The comment stays behind (recorded 2026-12-26).
+                Constraint::new(name, c.kind, c.columns, self.now).described(c.rely, None)
             })
             .collect();
         let table = Table {
@@ -663,10 +678,8 @@ impl CatalogExec<'_> {
                 name,
                 signature,
             } => {
-                if ty.name == "VIEW"
-                    && let Some(view) = self.own_view(&name, "DESCRIBE VIEW")?
-                {
-                    return Ok(Output::show(show::describe_own_view(view)));
+                if ty.name == "VIEW" {
+                    return self.describe_relation(&name, "View");
                 }
                 let key = self.find_object(ty, &name, signature, "DESCRIBE")?;
                 let object = self
@@ -1313,24 +1326,12 @@ impl CatalogExec<'_> {
                     }
                 }
                 TableChange::DropColumns { names, if_exists } => {
-                    for col in names {
-                        let before = table.columns.len();
-                        table.columns.retain(|c| c.name != col);
-                        if table.columns.len() == before && !if_exists {
-                            return Err(SfError::new(
-                                "000904",
-                                "42000",
-                                format!("SQL compilation error:\ninvalid identifier '{col}'"),
-                            ));
-                        }
-                        // A key goes with any of its columns (recorded 2026-12-25).
-                        constraint::remove(&mut table, |c| c.columns.contains(&col));
-                    }
-                    if table.columns.is_empty() {
-                        return Err(SfError::not_supported("dropping every column of a table"));
-                    }
+                    drop_columns(&mut table, names, if_exists)?;
                 }
                 TableChange::AddConstraint(new) => self.add_constraint(&mut table, new)?,
+                TableChange::AlterConstraint { key, rely } => {
+                    Self::alter_constraint(&mut table, &key, rely)?;
+                }
                 TableChange::RenameConstraint { old, new } => {
                     constraint::rename(&mut table, &old, &new)?;
                     renamed = Some((old, new));
