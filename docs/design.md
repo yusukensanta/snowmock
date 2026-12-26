@@ -176,7 +176,7 @@ Done when the scheduler tests pass on the virtual clock.
 
 ### M7 Monitoring (#26) 🟡
 
-- 🟡 `INFORMATION_SCHEMA`: `TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS` and `FUNCTIONS` can be queried ([information-schema](internals/information-schema.md)); the other views and the table functions are missing
+- 🟡 `INFORMATION_SCHEMA`: fifteen views of catalog objects, keys and roles can be queried ([information-schema](internals/information-schema.md)); the other views and the table functions are missing
 - ⬜ Event log, `ACCOUNT_USAGE`
 - 🟡 Resource monitors, event tables and notification integrations are stored, and have no effect
 - ⬜ Traces, metrics and dashboards
@@ -193,7 +193,7 @@ Done when the criteria below are met.
 
 Milestones describe areas, not a strict order. Decided on 2026-12-24:
 
-1. **Wrong answers:** functions marked `differs` in the registry (#384), and every other open issue about a silently wrong result (#317, #362, #475).
+1. **Wrong answers:** functions marked `differs` in the registry (#384), and every other open issue about a silently wrong result (#475).
 2. **Basic SQL:** views and `CREATE TABLE … AS`; common functions, starting with `DATEADD` and `DATEDIFF`.
 3. **The rest of M2,** then `VARIANT` and `FLATTEN`, then transactions and Time Travel.
 4. **M5 to M8.**

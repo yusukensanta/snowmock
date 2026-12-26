@@ -166,6 +166,7 @@ impl CatalogExec<'_> {
             changed: None,
             constraints: Vec::new(),
         };
+        let zone = crate::time_zone(self.session_parameters);
         let mut into = Loading {
             table: &table,
             columns: &[],
@@ -174,6 +175,8 @@ impl CatalogExec<'_> {
             fields: read.fields.iter().map(|n| (*n, Vec::new())).collect(),
             origins: Vec::new(),
             parquet: matches!(format, FileFormat::Parquet(_)),
+            loads: Vec::new(),
+            zone: &zone,
         };
         let mut digests: BTreeMap<std::rc::Rc<str>, String> = BTreeMap::new();
         let files = Self::staged_files(read, &stage, &staging)?;

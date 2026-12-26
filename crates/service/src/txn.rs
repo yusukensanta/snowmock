@@ -117,10 +117,10 @@ thread_local! {
 
 /// [`WRITES`], held until this is dropped. Taking it again on the same
 /// thread gives a guard that holds nothing more.
-struct Writes(Option<std::sync::MutexGuard<'static, ()>>);
+pub(crate) struct Writes(Option<std::sync::MutexGuard<'static, ()>>);
 
 impl Writes {
-    fn hold() -> SfResult<Self> {
+    pub(crate) fn hold() -> SfResult<Self> {
         if HOLDS_WRITES.get() {
             return Ok(Self(None));
         }

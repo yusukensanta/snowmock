@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use snowmock_catalog::LoadedFile;
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use snowmock_exec::{ColumnSpec, HeldColumn, Refused, load, refused};
+use snowmock_sql::Compiled;
 use snowmock_sql::stage::{CopyInto, OptionValue};
-use snowmock_sql::{Compiled, ObjName};
 use snowmock_storage::stage::StageStore;
 
 use super::{
@@ -580,14 +580,8 @@ impl CatalogExec<'_> {
         let Compiled::Query(query) = snowmock_sql::compile(&sql)? else {
             return Err(SfError::internal("the items of a COPY are no query"));
         };
-        let table = read.table;
-        let table = ObjName(vec![
-            table.database.clone(),
-            table.schema.clone(),
-            table.name.clone(),
-        ]);
         let columns: Vec<String> = read.columns.iter().map(|c| (*c).to_string()).collect();
-        exec.refused_by(&table, &columns, &query).map_err(|e| {
+        exec.refused_by(read.table, &columns, &query).map_err(|e| {
             // The numbers of the rows beside an aggregate.
             if e.code == "000979" {
                 return SfError::not_supported("ON_ERROR with an aggregate in the transformation");
@@ -734,13 +728,9 @@ impl CatalogExec<'_> {
         let loaded = picked.loaded.into_iter();
         done.extend(loaded.map(|file| (file.shown, FileLoad::Repeated)));
 
-        let table = into.table;
-        let names = [&*table.database, &*table.schema, &*table.name];
-        if !into.origins.is_empty() {
-            self.insert_loaded(&names, job.copy, (job.plan, job.format, job.typed), into)?;
-        }
-        self.store
-            .record_loads((names[0], names[1], names[2]), loads)?;
+        into.loads = loads;
+        let rows = !into.origins.is_empty();
+        self.insert_loaded(rows, job.copy, (job.plan, job.format, job.typed), into)?;
         for key in purged {
             stages.remove(&key)?;
         }

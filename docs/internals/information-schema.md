@@ -57,7 +57,7 @@ The columns that Snowflake documents as not applicable are NULL on both sides, o
 ## Differences
 
 - **Fifteen views only.** The other views of Snowflake's list (`OBJECT_PRIVILEGES`, `PIPES`, `LOAD_HISTORY`, …) fail with `SNOWMOCK-0001`. The table functions of the schema (`TABLE(INFORMATION_SCHEMA.QUERY_HISTORY())`, …) are not supported.
-- **Roles.** `ENABLED_ROLES` has the session's role, `PUBLIC` and what they have by grants, and `APPLICABLE_ROLES` a row for each grant that gives the user a role; the owner of a system role is NULL (recorded 2026-12-25). On the account where it was recorded the user had `PUBLIC` twice; here it is there once. A session can have a role here that its user was never granted; it is in `ENABLED_ROLES` then and not in `APPLICABLE_ROLES`.
+- **Roles.** `ENABLED_ROLES` has the session's role, `PUBLIC` and what they have by grants, and `APPLICABLE_ROLES` a row for each grant that gives the user a role; the owner of a system role is NULL (recorded 2026-12-25). On the account where it was recorded the user had `PUBLIC` twice; here it is there once. A session can have a role here that its user was never granted; it is in `ENABLED_ROLES` then and not in `APPLICABLE_ROLES`. When the session's role is dropped, or another session renames it, `ENABLED_ROLES` keeps the old name, with NULL as its owner.
 - **Only these views are listed** in `TABLES`, `VIEWS`, `COLUMNS` and `SHOW VIEWS`; Snowflake listed 65 on 2026-12-25. Snowflake has a `COMMENT` for each view and each of its columns; here it is NULL.
 - **`COLUMNS` has no rows for the columns of views**, only of tables. A view's columns aren't in the catalog.
 - **Columns that are always NULL** are in the table above.
@@ -70,7 +70,7 @@ The columns that Snowflake documents as not applicable are NULL on both sides, o
 - **Materialized views, and the specialised tables** that snowmock stores as generic objects (dynamic, Iceberg, external, event, hybrid), are in no view.
 - **No privileges.** Every object of the database is shown ([catalog](catalog.md)).
 - **No limit on the size of a result,** so no `Information schema query returned too much data`, and no warehouse is needed.
-- **Rows come in the order of schema and name**, or of the role. Snowflake promises no order.
+- **Rows come in the order of schema and name**, or of the role. `APPLICABLE_ROLES` has the grants to the user first, then those to roles. Snowflake promises no order.
 - **`INFORMATION_SCHEMA` is not an object of the catalog.** `CREATE SCHEMA INFORMATION_SCHEMA` fails with `002002` as on Snowflake; with `IF NOT EXISTS` it succeeds without doing anything, and `OR REPLACE` is `SNOWMOCK-0001`. `DROP SCHEMA INFORMATION_SCHEMA` says that it doesn't exist (`002003`); Snowflake's answer is not recorded.
 - **A view inside a stored view** is not found (`002003`) until views are read through this path too.
 - **A login that names `INFORMATION_SCHEMA` as its schema** gets no current schema.

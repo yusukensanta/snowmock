@@ -39,7 +39,7 @@ fn at(instant: i64, offset: i16) -> i128 {
 }
 
 /// The seconds east of UTC of `zone` at an instant.
-pub(super) fn offset(instant: i64, zone: Tz) -> Option<i32> {
+pub(crate) fn offset(instant: i64, zone: Tz) -> Option<i32> {
     let east = local(instant, Some(&zone))? - i128::from(instant);
     i32::try_from(east / SECOND).ok()
 }
