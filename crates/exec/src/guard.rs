@@ -74,6 +74,7 @@ use snowmock_sql::{CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH};
 use crate::guarded_filter::GuardedFilter;
 use crate::in_order::InOrder;
 use crate::lazy::{self, BETWEEN, Lazy};
+use crate::limits::{KeepLimits, TopGroups};
 use crate::long::{KeepOrder, LONG, balance, balanced};
 use crate::missing_sorts::AddMissingSorts;
 use crate::week::FUNCTIONS;
@@ -106,6 +107,13 @@ pub(crate) fn physical_optimizer_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + 
     // the end of the list passes on what joins and sorts learn as they run.)
     if let Some(at) = rules.iter().position(|r| r.name() == "FilterPushdown") {
         rules.remove(at);
+    }
+    for rule in &mut rules {
+        if rule.name() == "LimitAggregation" {
+            *rule = Arc::new(TopGroups);
+        } else if rule.name() == "EnsureRequirements" {
+            *rule = Arc::new(KeepLimits(Arc::clone(rule)));
+        }
     }
     let at = rules.iter().position(|r| r.name() == "ProjectionPushdown");
     rules.insert(at.unwrap_or(rules.len()), Arc::new(PinProjections));
@@ -2580,7 +2588,7 @@ mod tests {
                  (select * from {y} where {condition} union all select * from {y} where {condition})"
             );
             let ctx = crate::tests::empty_context();
-            let (state, plan) = crate::plan(&ctx, &rewritten(&sql), "UTC", &[])
+            let (state, plan) = crate::plan(&ctx, &rewritten(&sql), &crate::tests::utc(), &[])
                 .await
                 .unwrap()
                 .into_parts();
@@ -2621,7 +2629,7 @@ mod tests {
 
     async fn physical_plan(sql: &str, ours: bool) -> Arc<dyn ExecutionPlan> {
         let ctx = crate::tests::empty_context();
-        let (state, plan) = crate::plan(&ctx, &rewritten(sql), "UTC", &[])
+        let (state, plan) = crate::plan(&ctx, &rewritten(sql), &crate::tests::utc(), &[])
             .await
             .unwrap()
             .into_parts();
