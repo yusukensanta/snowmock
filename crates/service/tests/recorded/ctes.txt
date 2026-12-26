@@ -25,3 +25,117 @@
 > with recursive r(id) as (select 1 union all select r.id+1 from r q where q.id<3) select * from r
 ERR 904 42000 SQL compilation error: error line 1 at position 51
 invalid identifier 'R.ID'
+
+> CREATE OR REPLACE TABLE ~a (id INT, x INT)
+ok
+
+> INSERT INTO ~a VALUES (1,10),(2,20)
+[{"#rows inserted":2}]
+
+> with b as (select * from ~a), a as (select id from b) select * from a order by 1
+[{"ID":1},{"ID":2}]
+
+> with w as (select 1 k) select * from (with w as (select k + 1 k from w) select k from w) p
+[{"K":1}]
+
+> with w as (select 1 k) select * from (with w as (select k + 10 k from w) select k from w) p
+[{"K":1}]
+
+> with w as (select 5 k) select * from (with w as (select k + 10 k from w) select k from w) p
+[{"K":5}]
+
+> with w as (select 5 k) select * from (with v as (select k + 10 k from w) select k from v) p
+[{"K":15}]
+
+> with w as (select 5 k) select * from (with w as (select 7 k) select k from w) p
+[{"K":5}]
+
+> with w as (select 5 k) select * from (with w as (select k + 10 k, 2 extra from w) select * from w) p
+[{"K":5}]
+
+> with w as (select 5 k) select * from (with w as (select nope from w) select k from w) p
+ERR 904 42000 SQL compilation error: error line 1 at position 56
+invalid identifier 'NOPE'
+
+> with w as (select 5 k) select (with w as (select k + 10 k from w) select k from w) as s
+[{"S":5}]
+
+> with w as (select 5 k), v as (with w as (select k + 10 k from w) select k from w) select * from v
+[{"K":5}]
+
+> with w as (select 5 k) select (with w as (select 7 k) select k from w) as s, (select max(k) from w) t
+[{"S":5,"T":5}]
+
+> select * from (with w as (select 5 k) select * from (with w as (select 7 k) select k from w) q) p
+[{"K":5}]
+
+> with w as (select 5 k), v as (with w as (select 7 k) select k from w) select * from v
+[{"K":5}]
+
+> with v as (with w as (select 7 k) select k from w), w as (select 5 k) select * from v
+[{"K":7}]
+
+> with a as (select 5 id) select * from (with a as (select 7 id) select id from ~a) p order by 1
+[{"ID":1},{"ID":2}]
+
+> with a as (select 5 id, 6 x) select * from ~a where id in (with a as (select 2 id) select id from a)
+[]
+
+> with a as (select 5 k) select * from (select * from (with a as (select 7 k) select * from a) q) p
+[{"K":5}]
+
+> with a as (select 5 k) select 1 n, k from a union all (with a as (select 7 k) select 2 n, k from a) order by 1
+[{"K":5,"N":1},{"K":5,"N":2}]
+
+> with w as (select 1 k) select * from (with w as (select 2 k) select * from (with w as (select 3 k) select k from w) q) p
+[{"K":1}]
+
+> select * from (with w as (select 2 k) select * from (with w as (select 3 k) select k from w) q) p
+[{"K":2}]
+
+> with w as (select 1 k), w as (select 2 k) select * from w
+[{"K":1}]
+
+> with w as (select 1 k), w as (select k+1 k from w) select * from w
+[{"K":1}]
+
+> with r as (select 100 id) select * from (with recursive r(id) as (select 1 union all select id+1 from r where id<3) select * from r) p order by 1
+[{"ID":100}]
+
+> with w as (select 5 a) select * from (with w as (select 7 b) select * from w) p
+[{"A":5}]
+
+> CREATE OR REPLACE VIEW ~v AS WITH W AS (SELECT 7 K) SELECT K FROM W
+ok
+
+> with w as (select 5 k) select * from ~v
+[{"K":7}]
+
+> with a as (select 5 id, 6 x) select * from (with a as (select 7 id, 8 x) select * from (select * from a) z) p
+[{"ID":5,"X":6}]
+
+> with a as (select 5 id, 6 x) select * from (with b as (select 1), a as (select 7 id, 8 x) select * from a) p
+[{"ID":5,"X":6}]
+
+> with a as (select * from a union all select 1, 2) select * from a
+ERR 1100 42601 SQL compilation error:
+'A' is an invalid Recursive CTE
+
+> with a as (select * from a where id = 1) select * from a
+ERR 1100 42601 SQL compilation error:
+'A' is an invalid Recursive CTE
+
+> with a as (select 1 id union all select id+1 from (select * from a) q where id<3) select * from a order by 1
+ERR 1100 42601 SQL compilation error:
+'A' is an invalid Recursive CTE
+snowmock: [{"ID":1},{"ID":2},{"ID":3}]
+
+> with a as (select 1 id union all select id+1 from a where id<3) select * from a order by 1
+[{"ID":1},{"ID":2},{"ID":3}]
+
+> with b as (select * from ~a), w as (select 1 k), v as (with w as (select nope from b) select k from w) select * from v
+ERR 904 42000 SQL compilation error: error line 1 at position 102
+invalid identifier 'NOPE'
+
+> with b as (select * from ~a), a as (select 1 id union all select a.id+1 from a where a.id<3) select a.id, b.x from a join b on a.id = b.id order by 1
+[{"ID":1,"X":10},{"ID":2,"X":20}]

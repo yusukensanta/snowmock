@@ -991,8 +991,9 @@ mod tests {
                 "with w as (select id from a) select * from \
                  (with w as (select y from b), v as (select * from w, a) select * from v, w) q, w",
                 "WITH W AS (SELECT ID AS ID FROM A) SELECT * FROM \
-                 (WITH W AS (SELECT Y AS Y FROM B), V AS (SELECT * FROM W, A) \
-                 SELECT V.Y AS Y, V.ID AS ID, V.X AS X, W.Y AS Y~2 FROM V, W) Q, W",
+                 (WITH ~w1 AS (SELECT Y AS Y FROM B), \
+                 V AS (SELECT W.ID AS ID, A.ID AS ID~2, A.X AS X FROM W, A) \
+                 SELECT V.ID AS ID, V.ID~2 AS ID~2, V.X AS X, W.ID AS ID~3 FROM V, W) Q, W",
             ),
             // Nor without knowing the columns: no alias, as the engine would
             // give the repeats other names.

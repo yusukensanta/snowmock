@@ -2162,6 +2162,7 @@ impl SqlQuery {
     #[must_use]
     pub fn new(mut query: Query, sql: &str) -> Self {
         flatten::number_binds(&mut query, sql);
+        crate::cte_names::settle(&mut query);
         let staged = crate::staged::reads(&query);
         let _ = VisitMut::visit(
             &mut query,
