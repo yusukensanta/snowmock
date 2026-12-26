@@ -36,9 +36,10 @@ use crate::source::{Source, computed_name};
 pub const PATH_FUNCTION: &str = "snowmock_connect_path";
 
 const LEVEL: &str = "LEVEL";
-/// The columns that the recursion adds.
-const LEVEL_COLUMN: &str = "__SNOWMOCK_LEVEL";
-const PATH_COLUMN: &str = "__SNOWMOCK_PATH";
+/// The columns that the recursion adds. A control character, which no table's
+/// column has in its name, keeps them apart from the table's.
+const LEVEL_COLUMN: &str = "\u{1d}LEVEL";
+const PATH_COLUMN: &str = "\u{1d}PATH";
 /// The names of the recursion and of the rows before, in its step.
 const RECURSION: &str = "__SNOWMOCK_HIERARCHY";
 const PARENT: &str = "__SNOWMOCK_PRIOR";
