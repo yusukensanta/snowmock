@@ -222,8 +222,6 @@ impl Transaction {
                 store.record_loads(table, left)?;
             }
         }
-        // Where a table had two entries, both are under its present name.
-        kept.dedup();
         if kept.is_empty() {
             return Ok(());
         }
