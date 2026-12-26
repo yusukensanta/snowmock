@@ -297,20 +297,24 @@ fn find_elements(reader: &mut Reader<'_>) -> bool {
     reader.eat(&["IF", "NOT", "EXISTS"]);
     reader.skip_name();
     // Clauses can come before the columns (recorded 2026-12-26). Some have
-    // brackets of their own: `CLUSTER BY (a)`, `TAG (…)`, `ON (a)`, `= (…)`.
-    let mut own = false;
+    // brackets of their own, and some a name, which can be any word:
+    // `CLUSTER BY (a)`, `TAG (…)`, `ROW ACCESS POLICY p ON (a)`, `x = (…)`.
     loop {
         match reader.token(0) {
-            Some(Token::LParen) if own => {
-                reader.skip_brackets();
-                own = false;
-                continue;
-            }
+            None | Some(Token::SemiColon) => return false,
             Some(Token::LParen) => {
                 reader.pos += 1;
                 return true;
             }
-            None | Some(Token::SemiColon) => return false,
+            Some(Token::Eq) => {
+                reader.pos += 1;
+                if matches!(reader.token(0), Some(Token::LParen)) {
+                    reader.skip_brackets();
+                } else {
+                    reader.skip_name();
+                }
+                continue;
+            }
             _ => {}
         }
         if ["AS", "LIKE", "CLONE", "USING"]
@@ -319,9 +323,15 @@ fn find_elements(reader: &mut Reader<'_>) -> bool {
         {
             return false;
         }
-        own = matches!(reader.token(0), Some(Token::Eq))
-            || ["BY", "TAG", "ON", "KEY"].iter().any(|w| reader.is(0, w));
+        if reader.eat(&["POLICY"]) {
+            reader.skip_name();
+            continue;
+        }
+        let brackets = ["BY", "TAG", "ON"].iter().any(|w| reader.is(0, w));
         reader.pos += 1;
+        if brackets && matches!(reader.token(0), Some(Token::LParen)) {
+            reader.skip_brackets();
+        }
     }
 }
 
@@ -526,6 +536,11 @@ mod tests {
             ("cluster by (a)", "rely", "A:RELY:"),
             ("cluster by (a) comment = '('", "deferrable", "-A::"),
             ("data_retention_time_in_days = 1", "enable", "-A::"),
+            ("with tag (cost = 'x')", "rely", "A:RELY:"),
+            ("row access policy s.p on (a)", "deferrable", "-A::"),
+            // Names that are words of other clauses.
+            ("with aggregation policy tag", "deferrable", "-A::"),
+            ("with aggregation policy s.clone", "rely", "A:RELY:"),
         ] {
             let sql = format!("create table t {clause} (a int primary key {option})");
             assert_eq!(options(&sql), kept, "{sql}");
@@ -546,6 +561,9 @@ mod tests {
         };
         assert_eq!(both("", "on delete cascade"), "A:: -A::");
         assert_eq!(both("on delete cascade", "rely"), "-A:: A:RELY:");
+        let sql = "create table t (a int references p (id) rely \
+                   foreign key references p2 (id) match simple)";
+        assert_eq!(options(sql), "A:RELY: -A::");
     }
 
     #[test]
