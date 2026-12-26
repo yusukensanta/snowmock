@@ -15,6 +15,10 @@ extend-exclude = [
 [default.extend-words]
 # Snowflake function names that look like misspellings.
 mape = "mape" # MAPE: mean absolute percentage error
+# REGEXP_REPLACE('ab', '(a)(b)', '\\2\\1')
+ba = "ba"
+# REGEXP_LIKE('abc', 'a.c', 'iz'): a bad letter after a good one
+iz = "iz"
 # Snowflake number format elements (scripts/record/cases).
 tme = "tme" # TME: text-minimal format with an exponent
 # A cut-off `true` in a recorded JSON error (crates/exec/src/variant/json.rs).
