@@ -4271,7 +4271,7 @@ mod tests {
         let engine = Engine::new(PartitionStore::in_memory());
         for (expr, want) in [
             ("round(1.234, cast(1.6 as double))", 1.230_824_351_439_694),
-            ("trunc(1.234, cast(1.5 as double))", 1.233_288_287_465_668),
+            ("trunc(1.234, cast(1.5 as double))", 1.233_288_287_465_667_9),
             ("round(-1.234, cast(1.6 as double))", -1.230_824_351_439_694),
             ("round(1234.5, cast(-1.5 as double))", 1_233.288_287_465_668),
             (
