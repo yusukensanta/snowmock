@@ -18,8 +18,8 @@
 //! argument's scale) and a count, and a projection above the aggregate
 //! divides them exactly, rounding half away from zero to the result scale
 //! ([`crate::arith::divide`]), gives NULL for no rows, and restores the
-//! column's name. The average therefore has all its result places. A sum
-//! that passes 38 digits fails, as it does for `SUM`.
+//! column's name. The average therefore has all its result places. Both sums are
+//! those of [`crate::sum`], which fail rather than wrap.
 
 use std::cmp::{max, min};
 use std::sync::Arc;
@@ -30,7 +30,6 @@ use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::Transformed;
 use datafusion::error::Result;
 use datafusion::functions_aggregate::count::count_udaf;
-use datafusion::functions_aggregate::sum::sum_udaf;
 use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::logical_expr::{
     Aggregate, Expr, ExprSchemable, LogicalPlan, Projection, cast, lit, when,
@@ -38,6 +37,7 @@ use datafusion::logical_expr::{
 
 use crate::arith::{MAX_PRECISION, divide};
 use crate::outer_refs;
+use crate::sum::{self, Use};
 
 /// `plan` with each `SUM` and `AVG` over a number typed as Snowflake types it.
 pub(crate) fn retype(plan: LogicalPlan) -> Result<LogicalPlan> {
@@ -114,7 +114,7 @@ fn rewritten(agg: Aggregate) -> Result<LogicalPlan> {
         };
         let arg = f.params.args[0].clone();
         match kind {
-            // An integer sums as an integer already.
+            // An integer sums to 38 digits already.
             Kind::Sum if held != p => {
                 outs.push(Out::Call(calls.len()));
                 calls.push(expr.clone());
@@ -135,7 +135,11 @@ fn rewritten(agg: Aggregate) -> Result<LogicalPlan> {
                 // 38 digits) and the count and divide them exactly.
                 let mut sum = f.clone();
                 sum.params.args = vec![cast(arg.clone(), DataType::Decimal128(MAX_PRECISION, s))];
-                sum.func = sum_udaf();
+                sum.func = Arc::new(sum::function(if avg_type(p, s).1 == s {
+                    Use::AverageAsWide
+                } else {
+                    Use::Average
+                }));
                 let count = AggregateFunction::new_udf(
                     count_udaf(),
                     vec![arg],
@@ -168,7 +172,11 @@ fn rewritten(agg: Aggregate) -> Result<LogicalPlan> {
     };
     let mut exprs = Vec::with_capacity(old.fields().len());
     for i in 0..groups {
-        exprs.push(column(i));
+        // The engine's own column of a `ROLLUP`: nothing above reads it, and
+        // the engine takes it away again where there is a `GROUPING`.
+        if schema.field(i).name() != Aggregate::INTERNAL_GROUPING_ID {
+            exprs.push(column(i));
+        }
     }
     for (k, out) in outs.iter().enumerate() {
         let e = match out {

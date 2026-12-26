@@ -19,11 +19,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use snowmock_catalog::object_types::{self, ObjectType};
-use snowmock_catalog::parameters;
 use snowmock_catalog::{CatalogObject, LoadedFile, ObjectKey, Table};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value, civil};
 use snowmock_exec::load::{self, Compression, CsvFormat, JsonFormat};
-use snowmock_exec::{ColumnSpec, HeldColumn, HeldTable};
+use snowmock_exec::{ColumnSpec, HeldColumn, HeldTable, SessionFormats};
 use snowmock_sql::stage::resolve_staged_arguments;
 use snowmock_sql::stage::{
     CopyField, CopyInto, CopyItem, Get, InferSchema, List, OptionValue, Options, Put, PutLocation,
@@ -65,7 +64,8 @@ pub struct Upload {
 /// What a `GET` answers: which staged files the driver downloads, and where to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Download {
-    /// The files, as paths below `location`.
+    /// The files, as paths below `location`. When there are none, the
+    /// statement's own empty result can be answered instead.
     pub files: Vec<String>,
     /// The key of the stage in the stage store: the file `path` is the staged
     /// file `<location>/<path>`.
@@ -127,6 +127,20 @@ pub(crate) fn named_root(key: &ObjectKey, created_on: Timestamp) -> String {
         segment(key.database.as_deref().unwrap_or_default()),
         segment(key.schema.as_deref().unwrap_or_default()),
         segment(&key.name),
+        created_on.as_micros()
+    )
+}
+
+/// The key prefix of the files in the stage of a table.
+pub(crate) fn table_root(
+    (database, schema, name): (&str, &str, &str),
+    created_on: Timestamp,
+) -> String {
+    format!(
+        "table/{}/{}/{}/{}",
+        segment(database),
+        segment(schema),
+        segment(name),
         created_on.as_micros()
     )
 }
@@ -785,7 +799,7 @@ fn parquet_rows(
     file: &str,
     bytes: Vec<u8>,
     binary_as_text: bool,
-    plan: &Plan,
+    (plan, targets, formats): (&Plan, &[(&str, SfType)], &SessionFormats),
     into: &mut Loading<'_>,
     texts: &dyn Fn(usize) -> bool,
 ) -> SfResult<u64> {
@@ -821,7 +835,7 @@ fn parquet_rows(
         match found {
             // A column the file doesn't have is NULL in every row.
             None => column.extend(std::iter::repeat_n(None, columns.rows)),
-            Some(at) => column.extend(columns.values[at].iter().cloned()),
+            Some(at) => column.extend(columns.cells(at, targets[index].1, formats)?),
         }
     }
     Ok(u64::try_from(columns.rows).unwrap_or(u64::MAX))
@@ -1117,6 +1131,8 @@ struct Loading<'a> {
     origins: Vec<Origin>,
     /// Whether the files are Parquet files.
     parquet: bool,
+    /// The time zone of the session.
+    zone: &'a str,
 }
 
 /// How an error names a target column: by the table, the column's name, unless
@@ -1177,6 +1193,7 @@ impl Loading<'_> {
             fields: self.fields.iter().map(|(n, _)| (*n, Vec::new())).collect(),
             origins: Vec::new(),
             parquet: self.parquet,
+            zone: self.zone,
         }
     }
 
@@ -1315,10 +1332,11 @@ fn quoted(name: &str) -> String {
 }
 
 /// The type that a value is cast to for a column of type `ty`: without the
-/// length of a string, which the `INSERT` checks with an error of its own.
+/// length of a string or of bytes, which the `INSERT` checks with an error of its own.
 fn cast_name(ty: SfType) -> String {
     match ty {
         SfType::Varchar { .. } => "VARCHAR".to_string(),
+        SfType::Binary { .. } => "BINARY".to_string(),
         ty => ty.to_string(),
     }
 }
@@ -1449,8 +1467,14 @@ fn read_files(
             }
             FileFormat::Json(json) => json_rows(origin, bytes, *json, job.plan, into)?,
             FileFormat::Parquet(options) => {
-                let rows =
-                    parquet::copy_rows(origin, bytes, *options, (job.plan, job.typed), into)?;
+                let rows = parquet::copy_rows(
+                    origin,
+                    bytes,
+                    *options,
+                    (job.plan, job.typed),
+                    &job.formats,
+                    into,
+                )?;
                 FileLoad::Loaded {
                     parsed: rows,
                     loaded: rows,
@@ -1579,13 +1603,7 @@ impl CatalogExec<'_> {
             StageRef::Table(name) => {
                 let (table, [d, s, t]) = self.staged_table(name, action)?;
                 Ok(Stage {
-                    root: format!(
-                        "table/{}/{}/{}/{}",
-                        segment(&d),
-                        segment(&s),
-                        segment(&t),
-                        table.created_on.as_micros()
-                    ),
+                    root: table_root((&d, &s, &t), table.created_on),
                     shown: String::new(),
                     object: None,
                 })
@@ -1728,22 +1746,22 @@ impl CatalogExec<'_> {
             .into_iter()
             .filter_map(|s| s.file.key.get(skip..).map(str::to_string))
             .collect();
-        if files.is_empty() {
+        // Without files the result is empty, not made by the driver.
+        let output = if files.is_empty() {
             let columns = vec![
                 column("file", SfType::TEXT),
                 column("size", SfType::INTEGER),
                 column("status", SfType::TEXT),
                 column("message", SfType::TEXT),
             ];
-            return Ok((
-                Output {
-                    columns,
-                    rows: Vec::new(),
-                    scan: None,
-                },
-                None,
-            ));
-        }
+            Output {
+                columns,
+                rows: Vec::new(),
+                scan: None,
+            }
+        } else {
+            nothing()
+        };
         let download = Download {
             files,
             location: stage.root,
@@ -1754,7 +1772,7 @@ impl CatalogExec<'_> {
                 .to_string(),
             parallel: threads,
         };
-        Ok((nothing(), Some(Transfer::Download(download))))
+        Ok((output, Some(Transfer::Download(download))))
     }
 
     /// A `REMOVE`: deletes the files that the location and `PATTERN` select,
@@ -2016,6 +2034,7 @@ impl CatalogExec<'_> {
             plan: &plan,
             stage: &stage,
             typed: &typed,
+            formats: crate::formats(self.session_parameters),
             purge: options.purge,
         };
         let tolerant = options.on_error != OnError::Abort || options.validation.is_some();
@@ -2030,6 +2049,7 @@ impl CatalogExec<'_> {
 
         // Every file is read before anything is written: with ON_ERROR =
         // ABORT_STATEMENT one bad record means that nothing is loaded.
+        let zone = crate::time_zone(self.session_parameters);
         let mut into = Loading {
             table: &table,
             columns: &columns,
@@ -2041,6 +2061,7 @@ impl CatalogExec<'_> {
                 .collect(),
             origins: Vec::new(),
             parquet: matches!(format, FileFormat::Parquet(_)),
+            zone: &zone,
         };
         if let Some(validation) = options.validation {
             return self.validate(&job, validation, &picked, stages, into);
@@ -2323,6 +2344,7 @@ impl CatalogExec<'_> {
     ) -> CatalogExec<'b> {
         CatalogExec {
             store: self.store,
+            temporary: self.temporary,
             engine: self.engine,
             binds,
             context: &mut *self.context,
@@ -2502,8 +2524,7 @@ pub(crate) fn transaction(
         // The session's own state.
         Compiled::Use(_) | Compiled::ShowParameters { .. } => Ok(None),
         _ => {
-            let autocommit = parameters::effective(exec.session_parameters, "AUTOCOMMIT");
-            if autocommit.as_deref() == Some("false") {
+            if !crate::autocommit(exec.session_parameters) {
                 txn.begin()?;
             }
             Ok(None)
@@ -2521,8 +2542,8 @@ fn nothing() -> Output {
 }
 
 /// Runs or describes a statement for the catalog executor: a statement about
-/// staged files here, any other by `exec` itself. A `PUT`, and a `GET` that
-/// finds files, give the transfer they ask the driver for, and no rows.
+/// staged files here, any other by `exec` itself. A `PUT` and a `GET`
+/// give the transfer they ask the driver for, and no rows.
 pub(crate) fn run(
     exec: &mut CatalogExec<'_>,
     compiled: Compiled,
@@ -2589,14 +2610,20 @@ pub(crate) fn run(
             // The files go with the stage, or with the table whose stage it is.
             Some((before, new)) => {
                 let out = exec.run(other)?;
-                let after = match (&new.stage, &before.object) {
-                    // By its name it could be a temporary one that hides it.
-                    (StageRef::Named(name), Some(object)) => {
+                // Not found by its name, which a temporary one can hide.
+                let id = before.id().parse().unwrap_or_default();
+                let created_on = Timestamp::from_micros(id);
+                let after = match &new.stage {
+                    StageRef::Named(name) => {
                         let ty = CatalogExec::object_type(&["STAGE"])?;
                         let key = exec.object_key(ty, name, String::new(), "ALTER")?;
-                        named_root(&key, object.created_on)
+                        named_root(&key, created_on)
                     }
-                    _ => exec.stage(&new, user, "ALTER")?.root,
+                    StageRef::Table(name) => {
+                        let (d, s, t) = exec.resolve_table(name, "ALTER")?;
+                        table_root((&d, &s, &t), created_on)
+                    }
+                    StageRef::User => return Err(SfError::internal("a renamed user stage")),
                 };
                 stages.rename(&before.root, &after)?;
                 out
@@ -2727,9 +2754,14 @@ pub(crate) mod tests {
             self.run(sql)
         }
 
-        /// Whether any named stage has files.
-        pub(crate) fn has_files(&self) -> bool {
-            !self.svc.stages.list("named").unwrap().is_empty()
+        /// How many files are staged in named stages (`named`) or those of
+        /// tables (`table`).
+        pub(crate) fn stage_files(&self, kind: &str) -> usize {
+            self.svc.stages.list(kind).unwrap().len()
+        }
+
+        pub(crate) fn try_run(&self, sql: &str) -> Result<QueryOutcome, SfError> {
+            self.svc.execute(&self.token, sql).map_err(|e| e.error)
         }
 
         pub(crate) fn run(&self, sql: &str) -> QueryOutcome {
@@ -2938,9 +2970,11 @@ pub(crate) mod tests {
             None
         );
 
-        // Without files there is nothing to transfer: an empty result.
+        // Without files: a transfer of none, and an empty result that can be
+        // answered instead.
         let none = f.run("GET @s/nope file:///tmp/out");
-        assert_eq!(none.transfer, None);
+        let nothing = download("GET @s/nope file:///tmp/out");
+        assert_eq!(nothing.files, Vec::<String>::new());
         assert_eq!(
             none.columns
                 .iter()
@@ -4449,6 +4483,208 @@ pub(crate) mod tests {
         ));
         assert!(
             e.message.contains("Date '25/12/2026' is not recognized"),
+            "{}",
+            e.message
+        );
+    }
+
+    /// Recorded on Snowflake 10.44 on 2026-12-25 (#355).
+    /// A Parquet file with 2026-04-03 06:07:08 in columns of each kind, and a row
+    /// of NULLs.
+    fn moments_parquet() -> Vec<u8> {
+        use arrow::array::{
+            ArrayRef, Date32Array, RecordBatch, StringArray, Time64MicrosecondArray,
+            TimestampMicrosecondArray,
+        };
+        let time = (6 * 3600 + 7 * 60 + 8) * 1_000_000;
+        let columns: Vec<(&str, ArrayRef)> = vec![
+            ("D", Arc::new(Date32Array::from(vec![Some(20_546), None]))),
+            (
+                "T",
+                Arc::new(Time64MicrosecondArray::from(vec![Some(time), None])),
+            ),
+            (
+                "N",
+                Arc::new(TimestampMicrosecondArray::from(vec![
+                    Some(20_546 * 86_400_000_000 + time),
+                    None,
+                ])),
+            ),
+            (
+                "S",
+                Arc::new(StringArray::from(vec![Some("2026-04-03"), None])),
+            ),
+            (
+                "U",
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![
+                        Some(20_546 * 86_400_000_000 + time),
+                        None,
+                    ])
+                    .with_timezone("UTC"),
+                ),
+            ),
+        ];
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        snowmock_storage::stage::write_parquet(&batch).unwrap()
+    }
+
+    /// Recorded 2026-12-26 (query 01c9513e-c805-afd5-0006-11ba000e8dda).
+    #[test]
+    fn copy_keeps_the_dates_of_a_parquet_file_in_any_format() {
+        let f = Fixture::new();
+        f.put_bytes("PUT file:///d.parquet @s", "d.parquet", moments_parquet());
+        f.run("create table x (d date, t time, n timestamp_ntz, s date)");
+        f.run("create table y (d varchar, t varchar, n varchar, s varchar)");
+        f.run(
+            "alter session set date_input_format = 'YYYY-DD-MM' time_input_format = 'HH24.MI.SS' \
+             timestamp_input_format = 'DD.MM.YYYY HH24:MI:SS'",
+        );
+        let parquet = "FILE_FORMAT = (TYPE = PARQUET) FORCE = TRUE";
+        let sources = [
+            format!("@s/d.parquet {parquet} MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE"),
+            format!("(SELECT $1:D, $1:T, $1:N, $1:S FROM @s/d.parquet) {parquet}"),
+        ];
+        for source in &sources {
+            f.run(&format!("COPY INTO x FROM {source}"));
+            f.run(&format!("COPY INTO x FROM {source} ON_ERROR = CONTINUE"));
+        }
+        let staged = "from @s/d.parquet (file_format => pq) where $1:D is not null";
+        f.run("create file format pq type = parquet use_logical_type = true");
+        assert_eq!(
+            f.texts(&format!(
+                "select typeof($1:D), ($1:D)::date::varchar, ($1:T)::time::varchar, \
+                 ($1:N)::timestamp_ntz::varchar, ($1:S)::date::varchar {staged}"
+            )),
+            [[
+                "DATE",
+                "2026-04-03",
+                "06:07:08",
+                "2026-04-03 06:07:08.000",
+                "2026-03-04"
+            ]]
+        );
+        // The text of an error is the value's own.
+        f.run("create table z (d date)");
+        for end in ["", "ON_ERROR = SKIP_FILE"] {
+            let sql = format!("COPY INTO z FROM (SELECT $1:T FROM @s/d.parquet) {parquet} {end}");
+            let seen = f
+                .run_bound(&sql, &[])
+                .map_or_else(|e| e.message, |out| format!("{out:?}"));
+            assert!(seen.contains("06:07:08"), "{seen}");
+            assert!(!seen.contains('\u{1}') && !seen.contains("u{1}"), "{seen}");
+        }
+        let typed =
+            "select d::varchar, t::varchar, n::varchar, s::varchar from x where d is not null";
+        let rows = f.texts(typed);
+        assert_eq!(rows.len(), 4);
+        // Only the text is read in the session's format.
+        for row in rows {
+            let want = [
+                "2026-04-03",
+                "06:07:08",
+                "2026-04-03 06:07:08.000",
+                "2026-03-04",
+            ];
+            assert_eq!(row, want);
+        }
+        f.run(
+            "alter session set date_output_format = 'DD/MM/YY' time_output_format = 'HH24-MI' \
+             timestamp_ntz_output_format = 'YY' timestamp_ltz_output_format = 'MM TZH'",
+        );
+        // With the logical types a timestamp in UTC is a TIMESTAMP_LTZ.
+        f.run("alter session set timezone = 'America/Los_Angeles'");
+        assert_eq!(
+            f.texts(&format!(
+                "select typeof($1:U), ($1:U)::varchar, to_json($1:U) {staged}"
+            )),
+            [["TIMESTAMP_LTZ", "04 -07", "\"04 -07\""]]
+        );
+        // Which format such a one has as text for a column isn't recorded.
+        let utc = format!("COPY INTO y (s) FROM (SELECT $1:U FROM @s/d.parquet) {parquet}");
+        assert_eq!(f.error(&utc).code, "SNOWMOCK-0001");
+        f.run("alter session unset timestamp_ltz_output_format");
+        assert_eq!(f.error(&utc).code, "SNOWMOCK-0001");
+        for source in &sources {
+            f.run(&format!("COPY INTO y FROM {source}"));
+        }
+        assert_eq!(
+            f.texts(&format!(
+                "select ($1:D)::varchar, ($1:N)::varchar, ($1:T)::varchar {staged}"
+            )),
+            [["03/04/26", "26", "06-07"]]
+        );
+        let rows = f.texts("select * from y where d is not null");
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row, ["03/04/26", "06-07", "26", "2026-04-03"]);
+        }
+        assert_eq!(f.texts("select count(*) from y where d is null"), [["2"]]);
+    }
+
+    #[test]
+    fn copy_reads_dates_in_the_sessions_formats() {
+        let f = Fixture::new();
+        f.run("create table x (d date, t time, n timestamp_ntz)");
+        f.run(
+            "alter session set date_input_format = 'DD.MM.YYYY' time_input_format = 'HH24.MI' \
+             timestamp_input_format = 'DD.MM.YYYY HH24:MI'",
+        );
+        f.put(
+            "PUT file:///a.csv @s",
+            "a.csv",
+            "25.12.2026,06.07,25.12.2026 06:07\n",
+        );
+        f.put(
+            "PUT file:///c.json @s",
+            "c.json",
+            "{\"d\":\"25.12.2026\",\"t\":\"06.07\",\"n\":\"25.12.2026 06:07\"}",
+        );
+        let csv = "FILE_FORMAT = (TYPE = CSV) FORCE = TRUE";
+        let json = "FILE_FORMAT = (TYPE = JSON) FORCE = TRUE";
+        for copy in [
+            format!("COPY INTO x FROM @s/a.csv {csv}"),
+            format!("COPY INTO x FROM (SELECT $1, $2, $3 FROM @s/a.csv) {csv}"),
+            format!(
+                "COPY INTO x FROM (SELECT $1::date, $2::time, $3::timestamp_ntz FROM @s/a.csv) {csv}"
+            ),
+            format!("COPY INTO x FROM (SELECT $1:d, $1:t, $1:n FROM @s/c.json) {json}"),
+            format!(
+                "COPY INTO x FROM (SELECT $1:d::date, $1:t::time, $1:n::timestamp_ntz FROM @s/c.json) {json}"
+            ),
+        ] {
+            f.run(&copy);
+        }
+        let rows = f.texts("select d::varchar, t::varchar, n::varchar from x");
+        assert_eq!(rows.len(), 5);
+        for row in rows {
+            assert_eq!(row, ["2026-12-25", "06:07:00", "2026-12-25 06:07:00.000"]);
+        }
+        // A `COPY` that goes on after an error takes the good rows alone.
+        f.put(
+            "PUT file:///m.csv @s",
+            "m.csv",
+            "25.12.2026,06.07,25.12.2026 06:07\n2026-12-25,06.07,25.12.2026 06:07\n",
+        );
+        f.run("delete from x");
+        f.run(&format!(
+            "COPY INTO x FROM @s/m.csv {csv} ON_ERROR = CONTINUE"
+        ));
+        assert_eq!(f.texts("select count(*) from x"), [["1"]]);
+        f.run(&format!(
+            "COPY INTO x FROM (SELECT TRIM($1), $2, $3 FROM @s/m.csv) {csv} ON_ERROR = CONTINUE"
+        ));
+        assert_eq!(f.texts("select count(*) from x"), [["2"]]);
+        f.put(
+            "PUT file:///b.csv @s",
+            "b.csv",
+            "2026-12-25,06.07,25.12.2026 06:07\n",
+        );
+        let e = f.error(&format!("COPY INTO x FROM @s/b.csv {csv}"));
+        assert!(
+            e.message.starts_with(
+                "Date '2026-12-25' is not recognized\n  File 'b.csv', line 1, character 1\n"
+            ),
             "{}",
             e.message
         );

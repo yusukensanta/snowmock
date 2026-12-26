@@ -2,7 +2,7 @@
 
 ## How Snowflake does it
 
-`MERGE INTO <target> USING <source> ON <condition>` joins a table with a source, a table or a subquery, and changes the table by what the join finds ([MERGE](https://docs.snowflake.com/en/sql-reference/sql/merge)):
+`MERGE INTO <target> USING <source> ON <condition>` joins a table with a source, a table, a subquery or [staged files](stages.md), and changes the table by what the join finds ([MERGE](https://docs.snowflake.com/en/sql-reference/sql/merge)):
 
 - **`WHEN MATCHED [AND …] THEN UPDATE SET … | DELETE`** acts on a target row that the condition joins with a source row. Its expressions read both rows.
 - **`WHEN NOT MATCHED [AND …] THEN INSERT [(columns)] VALUES (…)`** makes a new row from a source row that the condition joins with no target row. Its expressions read the source only.

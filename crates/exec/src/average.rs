@@ -11,6 +11,9 @@
 //!   `NUMBER(min(38, p+15), s+3)`, cut (recorded on Snowflake 2026-12-23).
 //!   [`Planner`] picks this one.
 //!
+//! A window whose sum or average doesn't fit fails as on Snowflake (recorded 2026-12-25).
+//! [`Planner`] also gives a window `SUM` its kind ([`crate::sum`]).
+//!
 //! An aggregate is then rewritten into a sum and a count ([`aggregates`]); a
 //! window runs [`Exact`]. Other argument types go to the engine's `avg`.
 
@@ -19,7 +22,7 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, AsArray};
 use arrow::compute::cast;
-use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, i256};
+use arrow::datatypes::{DataType, Decimal128Type, DecimalType, Field, FieldRef, i256};
 use datafusion::common::{ScalarValue, internal_err, not_impl_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::functions_aggregate::average::avg_udaf;
@@ -34,6 +37,7 @@ use snowmock_core::SfError;
 
 use crate::aggregates::{avg_type, operand};
 use crate::arith::MAX_PRECISION;
+use crate::sum::{self, Use, frame_overflow};
 
 /// The engine's `avg` with Snowflake's types for fixed-point numbers.
 pub(crate) fn function() -> AggregateUDF {
@@ -41,10 +45,20 @@ pub(crate) fn function() -> AggregateUDF {
 }
 
 /// The type over a whole partition or a `ROWS` frame.
-fn window_type(p: u8, s: i8) -> (u8, i8) {
-    let scale = s.saturating_add(3).min(37);
+///
+/// # Errors
+/// `001814` when the scale passes 38. The 41 digits in it are recorded for 37 and 38.
+fn window_type(p: u8, s: i8) -> Result<(u8, i8)> {
+    let scale = s.saturating_add(3);
+    if u8::try_from(scale).is_ok_and(|scale| scale > MAX_PRECISION) {
+        return Err(DataFusionError::External(Box::new(SfError::new(
+            "001814",
+            "22000",
+            format!("SQL compilation error: \nInvalid intermediate datatype: NUMBER(41,{scale})."),
+        ))));
+    }
     let digits = p.saturating_add(15).min(MAX_PRECISION);
-    (digits.max(u8::try_from(scale).unwrap_or(0)), scale)
+    Ok((digits.max(u8::try_from(scale).unwrap_or(0)), scale))
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -65,19 +79,21 @@ impl Average {
     }
 
     /// The argument's scale and the result type, for a fixed-point argument.
-    fn fixed(&self, arg: &DataType) -> Option<(i8, (u8, i8))> {
-        let (p, s, _) = operand(arg)?;
+    fn fixed(&self, arg: &DataType) -> Result<Option<(i8, (u8, i8))>> {
+        let Some((p, s, _)) = operand(arg) else {
+            return Ok(None);
+        };
         let result = if self.window {
-            window_type(p, s)
+            window_type(p, s)?
         } else {
             avg_type(p, s)
         };
-        Some((s, result))
+        Ok(Some((s, result)))
     }
 
     fn exact(&self, args: &AccumulatorArgs) -> Option<Exact> {
         let arg = args.expr_fields.first()?.data_type();
-        let (scale, result) = self.fixed(arg)?;
+        let (scale, result) = self.fixed(arg).ok()??;
         Some(Exact {
             scale,
             result,
@@ -120,7 +136,7 @@ impl AggregateUDFImpl for Average {
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
         match arg_types {
-            [arg] => match self.fixed(arg) {
+            [arg] => match self.fixed(arg)? {
                 Some((_, (p, s))) => Ok(DataType::Decimal128(p, s)),
                 None => self.engine.return_type(arg_types),
             },
@@ -201,11 +217,23 @@ impl Exact {
         let (precision, scale) = self.result;
         let places = u32::from(u8::try_from(scale - self.scale).unwrap_or(0));
         let count = i256::from_i128(i128::from(self.count));
+        // A sum in 128 bits, but for a whole partition.
+        if !self.cut && self.sum.to_i128().is_none() {
+            return Err(frame_overflow());
+        }
         let out_of_range = || {
+            // Recorded for a whole partition: the average at the argument's scale.
+            let detail = match (self.sum / count).to_i128() {
+                Some(value) if self.cut => format!(
+                    ": type FIXED[SB16]({precision},{scale}){{nullable}}, value {}",
+                    Decimal128Type::format_decimal(value, MAX_PRECISION, self.scale)
+                ),
+                _ => String::new(),
+            };
             DataFusionError::External(Box::new(SfError::new(
                 "100046",
                 "22003",
-                "Number out of representable range",
+                format!("Number out of representable range{detail}"),
             )))
         };
         let scaled = i256::from_i128(10)
@@ -292,28 +320,48 @@ impl Accumulator for Exact {
 #[derive(Debug)]
 pub(crate) struct Planner {
     window: Arc<AggregateUDF>,
+    /// `SUM` over a whole partition, and over a frame that moves or grows.
+    total: Arc<AggregateUDF>,
+    frame: Arc<AggregateUDF>,
 }
 
 impl Planner {
     pub(crate) fn new() -> Self {
         Self {
             window: Arc::new(AggregateUDF::from(Average::new(true))),
+            total: Arc::new(sum::function(Use::Total)),
+            frame: Arc::new(sum::function(Use::Frame)),
         }
     }
 }
 
 impl ExprPlanner for Planner {
     fn plan_window(&self, mut expr: RawWindowExpr) -> Result<PlannerResult<RawWindowExpr>> {
-        let avg = matches!(
-            &expr.func_def,
-            WindowFunctionDefinition::AggregateUDF(f) if f.name() == "avg"
-        );
+        let is = |name: &str| {
+            matches!(
+                &expr.func_def,
+                WindowFunctionDefinition::AggregateUDF(f) if f.name() == name
+            )
+        };
+        let (avg, sum) = (is("avg"), is("sum"));
         let frame = &expr.window_frame;
         let cumulative = !expr.order_by.is_empty()
             && frame.units == WindowFrameUnits::Range
             && !matches!(&frame.end_bound, WindowFrameBound::Following(v) if v.is_null());
-        if avg && !cumulative {
-            expr.func_def = WindowFunctionDefinition::AggregateUDF(Arc::clone(&self.window));
+        let unbounded = |bound: &WindowFrameBound| match bound {
+            WindowFrameBound::Preceding(v) | WindowFrameBound::Following(v) => v.is_null(),
+            WindowFrameBound::CurrentRow => false,
+        };
+        let whole = (expr.order_by.is_empty() && frame.units == WindowFrameUnits::Range)
+            || (unbounded(&frame.start_bound) && unbounded(&frame.end_bound));
+        let function = match (avg, sum) {
+            (true, _) if !cumulative => Some(&self.window),
+            (_, true) if whole => Some(&self.total),
+            (_, true) => Some(&self.frame),
+            _ => None,
+        };
+        if let Some(function) = function {
+            expr.func_def = WindowFunctionDefinition::AggregateUDF(Arc::clone(function));
         }
         Ok(PlannerResult::Original(expr))
     }

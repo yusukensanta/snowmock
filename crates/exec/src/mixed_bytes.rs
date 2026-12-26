@@ -97,7 +97,7 @@ fn tuple(expr: &Expr) -> Option<&[Expr]> {
 }
 
 /// The type of `expr`, as Snowflake's errors name it.
-fn type_name(expr: &Expr, schema: &DFSchema) -> Result<String> {
+pub(crate) fn type_name(expr: &Expr, schema: &DFSchema) -> Result<String> {
     if let Some(values) = tuple(expr) {
         let types = values
             .iter()
@@ -128,7 +128,7 @@ fn type_name(expr: &Expr, schema: &DFSchema) -> Result<String> {
 
 /// `expr` as Snowflake's errors show it, as far as the engine still knows how
 /// it was written.
-fn written(expr: &Expr) -> String {
+pub(crate) fn written(expr: &Expr) -> String {
     if let Some(values) = tuple(expr) {
         let values: Vec<_> = values.iter().map(written).collect();
         return format!("ROW({})", values.join(", "));
@@ -137,6 +137,19 @@ fn written(expr: &Expr) -> String {
         Expr::Literal(ScalarValue::Utf8(Some(t)), _) => format!("'{}'", t.replace('\'', "''")),
         Expr::Literal(ScalarValue::Binary(Some(b)), _) => {
             format!("X'{}'", snowmock_core::civil::hex_text(b))
+        }
+        Expr::Literal(value, _)
+            if value.data_type().is_numeric() || value.data_type() == DataType::Boolean =>
+        {
+            value.to_string().to_uppercase()
+        }
+        // A `VARIANT` read as another type.
+        Expr::ScalarFunction(f)
+            if f.func.name() == crate::variant::SCALAR
+                && let [value, Expr::Literal(ScalarValue::Utf8(Some(to)), _), ..] =
+                    f.args.as_slice() =>
+        {
+            format!("CAST({} AS {to})", written(value))
         }
         Expr::Column(c) => match &c.relation {
             Some(relation) => format!("{}.{}", relation.table(), c.name),
@@ -252,7 +265,10 @@ fn no_mix(function: &str, args: &[&Expr], schema: &DFSchema) -> Result<()> {
 }
 
 /// The types of `args`, as Snowflake's errors list them.
-fn type_names<'a>(args: impl IntoIterator<Item = &'a Expr>, schema: &DFSchema) -> Result<String> {
+pub(crate) fn type_names<'a>(
+    args: impl IntoIterator<Item = &'a Expr>,
+    schema: &DFSchema,
+) -> Result<String> {
     let types: Vec<_> = args
         .into_iter()
         .map(|a| type_name(a, schema))
@@ -261,7 +277,7 @@ fn type_names<'a>(args: impl IntoIterator<Item = &'a Expr>, schema: &DFSchema) -
 }
 
 /// `001044` for `function`, which doesn't take arguments of these `types`.
-fn invalid_arguments(function: &str, types: &str) -> DataFusionError {
+pub(crate) fn invalid_arguments(function: &str, types: &str) -> DataFusionError {
     failed(
         "001044",
         "42P13",

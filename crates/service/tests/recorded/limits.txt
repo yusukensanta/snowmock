@@ -1,0 +1,71 @@
+> CREATE OR REPLACE TABLE ~n (id INT, x INT)
+ok
+
+> INSERT INTO ~n VALUES (1, 5), (2, 4), (3, 9), (4, 2), (4, 7), (NULL, 1)
+[{"#rows inserted":6}]
+
+> SELECT id, COUNT(*) OVER () c FROM (SELECT id FROM ~n UNION SELECT 30) q ORDER BY id LIMIT 1
+[{"C":6,"ID":1}]
+
+> SELECT id, SUM(id) OVER () c FROM (SELECT DISTINCT id FROM ~n) q ORDER BY id LIMIT 2
+[{"C":10,"ID":1},{"C":10,"ID":2}]
+
+> SELECT id, SUM(id) OVER (ORDER BY id) c FROM (SELECT DISTINCT id FROM ~n) q ORDER BY id DESC LIMIT 2
+[{"C":10,"ID":null},{"C":10,"ID":4}]
+
+> SELECT id, ROW_NUMBER() OVER (ORDER BY id DESC) c FROM (SELECT id FROM ~n GROUP BY id) q ORDER BY id LIMIT 2
+[{"C":5,"ID":1},{"C":4,"ID":2}]
+
+> SELECT id, MAX(x) m, COUNT(*) OVER () c FROM ~n GROUP BY id ORDER BY m DESC LIMIT 2
+[{"C":5,"ID":3,"M":9},{"C":5,"ID":4,"M":7}]
+
+> SELECT id, MIN(x) m, RANK() OVER (ORDER BY MIN(x) DESC) c FROM ~n GROUP BY id ORDER BY m LIMIT 2
+[{"C":5,"ID":null,"M":1},{"C":4,"ID":4,"M":2}]
+
+> SELECT DISTINCT id, COUNT(*) OVER () c FROM ~n ORDER BY id LIMIT 1
+[{"C":6,"ID":1}]
+
+> SELECT -id AS id FROM (SELECT DISTINCT id FROM ~n) q ORDER BY id LIMIT 1
+[{"ID":-4}]
+
+> SELECT 10 - id AS id, id AS x FROM (SELECT id FROM ~n GROUP BY id) q ORDER BY id LIMIT 2
+[{"ID":6,"X":4},{"ID":7,"X":3}]
+
+> SELECT -id AS id FROM (SELECT id FROM ~n UNION SELECT 30) q ORDER BY id LIMIT 1 OFFSET 1
+[{"ID":-4}]
+
+> SELECT id, COUNT(*) OVER () c FROM (SELECT id FROM ~n UNION SELECT 30 ORDER BY id LIMIT 3) q ORDER BY id
+[{"C":3,"ID":1},{"C":3,"ID":2},{"C":3,"ID":3}]
+
+> SELECT id, COUNT(*) OVER () c, SUM(id) OVER (ORDER BY id) s FROM (SELECT DISTINCT id FROM ~n ORDER BY id DESC NULLS LAST LIMIT 3) q ORDER BY id LIMIT 2
+[{"C":3,"ID":2,"S":2},{"C":3,"ID":3,"S":5}]
+
+> SELECT id, ROW_NUMBER() OVER (ORDER BY id DESC) r FROM (SELECT DISTINCT id FROM ~n) q QUALIFY r <= 3 ORDER BY id LIMIT 1
+[{"ID":3,"R":3}]
+
+> SELECT id, LAG(id) OVER (ORDER BY id DESC) c FROM (SELECT DISTINCT id FROM ~n) q ORDER BY id LIMIT 2
+[{"C":2,"ID":1},{"C":3,"ID":2}]
+
+> SELECT id, NTILE(2) OVER (ORDER BY id) c FROM (SELECT DISTINCT id FROM ~n) q ORDER BY id LIMIT 4
+[{"C":1,"ID":1},{"C":1,"ID":2},{"C":1,"ID":3},{"C":2,"ID":4}]
+
+> SELECT id, COUNT(*) OVER () c FROM (SELECT DISTINCT id FROM ~n ORDER BY id DESC NULLS LAST LIMIT 3) q WHERE id > 1 ORDER BY id DESC LIMIT 1
+[{"C":3,"ID":4}]
+
+> SELECT id, SUM(id) OVER () c FROM (SELECT id FROM ~n UNION SELECT 30 ORDER BY id LIMIT 4) q WHERE id > 1 ORDER BY id LIMIT 2
+[{"C":9,"ID":2},{"C":9,"ID":3}]
+
+> SELECT id, SUM(id) OVER (ORDER BY id DESC) c FROM (SELECT id FROM ~n GROUP BY id ORDER BY id DESC NULLS LAST LIMIT 4) q WHERE id < 4 ORDER BY id LIMIT 1
+[{"C":6,"ID":1}]
+
+> SELECT a.id, COUNT(*) OVER () c FROM (SELECT DISTINCT id FROM ~n ORDER BY id DESC NULLS LAST LIMIT 3) a JOIN (SELECT DISTINCT id FROM ~n) b ON a.id = b.id ORDER BY a.id LIMIT 1
+[{"C":3,"ID":2}]
+
+> SELECT k, r, COUNT(*) OVER () c FROM (SELECT id k, ROW_NUMBER() OVER (PARTITION BY id ORDER BY x) r FROM ~n) q ORDER BY k, r LIMIT 1
+[{"C":6,"K":1,"R":1}]
+
+> SELECT id, m, COUNT(*) OVER () c FROM (SELECT id, MAX(r) m FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY id ORDER BY x) r FROM ~n WHERE x > 0) GROUP BY id) q ORDER BY id LIMIT 1
+[{"C":5,"ID":1,"M":1}]
+
+> SELECT id, m, SUM(m) OVER () c FROM (SELECT id, MAX(r) m FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY id ORDER BY x) r FROM ~n) GROUP BY id) q ORDER BY m DESC LIMIT 1
+[{"C":6,"ID":4,"M":2}]

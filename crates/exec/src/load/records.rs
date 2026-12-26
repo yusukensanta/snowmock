@@ -8,7 +8,8 @@
 //!   where it is the value of a key, or the whole record, and `{}` in an array.
 //! - A map is an object with the key `key_value`, an array of `key`/`value` pairs.
 //! - A time or timestamp of the newer kind that isn't in UTC is the number in
-//!   the file, unless `USE_LOGICAL_TYPE = TRUE`.
+//!   the file, unless `USE_LOGICAL_TYPE = TRUE`. One in UTC is a `TIMESTAMP_NTZ`,
+//!   and with that option a `TIMESTAMP_LTZ`.
 
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
 use arrow::datatypes::{
@@ -18,7 +19,9 @@ use arrow::datatypes::{
 use snowmock_core::{SfError, SfResult, civil};
 
 use super::one_type;
+use crate::ltz;
 use crate::variant::json::{Json, Number};
+use crate::variant::typed::{Typed, offset};
 
 /// How the values of a Parquet file are read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +45,8 @@ pub struct ParquetRows<'a> {
     /// whether it is a time or timestamp that is a number without
     /// `USE_LOGICAL_TYPE`.
     pub numbers: &'a [bool],
+    /// The time zone of the session.
+    pub zone: &'a str,
 }
 
 /// How many columns that hold values a column of type `ty` consists of.
@@ -58,6 +63,7 @@ struct Reader<'a> {
     file: &'a str,
     format: ParquetFormat,
     numbers: std::slice::Iter<'a, bool>,
+    zone: &'a str,
 }
 
 /// The value of a key: an object without keys is `null` there.
@@ -85,19 +91,6 @@ fn decimal(mut unscaled: i128, mut scale: u8) -> Json {
         scale -= 1;
     }
     Json::Number(Number::Fixed { unscaled, scale })
-}
-
-/// The text of a time or timestamp with as many digits of a second as it
-/// has: none, or three at least after a date.
-fn trimmed(text: &str, digits: usize) -> String {
-    let Some((whole, fraction)) = text.split_once('.') else {
-        return text.to_string();
-    };
-    let kept = fraction.trim_end_matches('0').len().max(digits);
-    match fraction.get(..kept) {
-        Some(kept) if !kept.is_empty() => format!("{whole}.{kept}"),
-        _ => whole.to_string(),
-    }
 }
 
 /// The numbers that the times or timestamps of `column` are in the file.
@@ -219,14 +212,6 @@ impl Reader<'_> {
         } else {
             one_type(self.file, name, column)?
         };
-        if in_utc && self.format.logical_types {
-            // It would be a TIMESTAMP_LTZ, which its text isn't (#426).
-            return Err(SfError::not_supported(format!(
-                "a timestamp in UTC inside a VARIANT, with USE_LOGICAL_TYPE = TRUE (the Parquet \
-                 column '{name}' in '{}')",
-                self.file
-            )));
-        }
         let each = |value: &dyn Fn(usize) -> SfResult<Json>| -> SfResult<Vec<Json>> {
             (0..column.len())
                 .map(|i| {
@@ -275,7 +260,7 @@ impl Reader<'_> {
             DataType::Binary => each(&|i| {
                 let bytes = column.as_binary::<i32>().value(i);
                 if !self.format.binary_as_text {
-                    return Ok(Json::String(civil::hex_text(bytes)));
+                    return Ok(Json::Typed(Typed::Binary(bytes.to_vec())));
                 }
                 String::from_utf8(bytes.to_vec())
                     .map(Json::String)
@@ -292,17 +277,27 @@ impl Reader<'_> {
             }),
             DataType::Date32 => each(&|i| {
                 let days = column.as_primitive::<Date32Type>().value(i);
-                Ok(Json::String(civil::date_text(days)))
+                Ok(Json::Typed(Typed::Date(days)))
             }),
             DataType::Time64(_) => each(&|i| {
                 let nanos = column.as_primitive::<Time64NanosecondType>().value(i);
-                Ok(Json::String(trimmed(&civil::time_text(nanos), 0)))
+                Ok(Json::Typed(Typed::Time(nanos)))
             }),
-            DataType::Timestamp(_, _) => each(&|i| {
-                let nanos = column.as_primitive::<TimestampNanosecondType>().value(i);
-                let text = civil::timestamp_text(nanos.into());
-                Ok(Json::String(trimmed(&text, 3)))
-            }),
+            DataType::Timestamp(_, _) => {
+                // One in UTC is a TIMESTAMP_LTZ only with the logical types.
+                let zone = (in_utc && self.format.logical_types)
+                    .then(|| ltz::zone(self.zone).map_err(|e| SfError::internal(e.to_string())))
+                    .transpose()?;
+                each(&|i| {
+                    let nanos = column.as_primitive::<TimestampNanosecondType>().value(i);
+                    let Some(zone) = zone else {
+                        return Ok(Json::Typed(Typed::Ntz(nanos)));
+                    };
+                    let east = offset(nanos, zone)
+                        .ok_or_else(|| SfError::internal("the offset of a timestamp"))?;
+                    Ok(Json::Typed(Typed::Ltz(nanos, east)))
+                })
+            }
             other => Err(SfError::not_supported(format!(
                 "the Parquet column '{name}' of type {other} ('{}')",
                 self.file
@@ -329,6 +324,7 @@ impl ParquetRows<'_> {
                 file: self.file,
                 format,
                 numbers: self.numbers.iter(),
+                zone: self.zone,
             };
             for ((name, values), column) in columns.iter_mut().zip(batch.columns()) {
                 if wanted(name) {

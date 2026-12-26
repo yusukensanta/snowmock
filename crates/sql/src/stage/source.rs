@@ -266,22 +266,10 @@ fn each_source(
     // Whether a table can stand at the cursor.
     let mut table = false;
     let mut before = None;
-    // Whether the statement is one that joins its source to a table it changes.
-    let verb = s.peek_word();
-    let changes = ["MERGE", "UPDATE", "DELETE"].contains(&verb.as_str());
     loop {
         s.skip();
         let start = s.pos;
         if table && (s.rest().starts_with('@') || s.rest().starts_with("'@")) {
-            // Brackets around the location alone change nothing.
-            let in_query = !outer.is_empty()
-                && (level.select || outer.iter().skip(1).any(|around| around.select));
-            if changes && !in_query {
-                return Err(SfError::not_supported(
-                    "a staged location as the source of a MERGE, UPDATE or DELETE itself; read it \
-                     in a subquery (USING (SELECT $1 AS a FROM @s) t)",
-                ));
-            }
             let mut open = Vec::new();
             s.staged_source(&mut open)?;
             found(start..s.pos, open)?;
@@ -628,18 +616,6 @@ mod tests {
         assert_ne!(marked, sql);
         assert_eq!(unmarked(&marked), sql);
         assert_eq!(unmarked("a + \"b\""), "a + \"b\"");
-    }
-
-    #[test]
-    fn a_location_is_no_source_of_a_change() {
-        for sql in [
-            "merge into t using @s s on t.a = s.$1 when matched then delete",
-            "merge into t using (@s) s on t.a = s.$1 when matched then delete",
-            "update t set a = s.$1 from ((@s s))",
-            "delete from t using '@s' s where t.a = s.$1",
-        ] {
-            assert_eq!(mark(sql).unwrap_err().code, "SNOWMOCK-0001", "{sql}");
-        }
     }
 
     #[test]

@@ -109,8 +109,10 @@ Warehouses, account roles, users, and grants of roles, privileges and ownership 
 | Area | State |
 | --- | --- |
 | Python connector (5.4.0, and file transfers with 4.8.1), Node.js driver | Tested in CI |
+| JDBC driver (4.4.2) | Tested in CI with queries, transactions and file transfers |
 | Terraform provider | Tested in CI with warehouses, account roles, users and grants |
-| Go driver, Snowflake CLI, other clients | Not tested |
+| Go driver (2.4.1) | Tested in CI with queries, errors and file transfers |
+| Snowflake CLI, other clients | Not tested |
 | Databases, schemas and tables, `SHOW`, `DESCRIBE` | Works, with gaps |
 | Sequences (`seq.NEXTVAL`) and `AUTOINCREMENT` / `IDENTITY` columns | Works; values are contiguous, which Snowflake doesn't promise; see the [sequences note](docs/internals/sequences.md) |
 | `INFORMATION_SCHEMA.TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS`, `FUNCTIONS`, `PROCEDURES`, `TABLE_CONSTRAINTS`, `REFERENTIAL_CONSTRAINTS` and `INFORMATION_SCHEMA_CATALOG_NAME` | Can be queried in every database; other views are not yet there; see the [information schema note](docs/internals/information-schema.md) |
@@ -118,7 +120,7 @@ Warehouses, account roles, users, and grants of roles, privileges and ownership 
 | Number types, casts and arithmetic | Compared with a real Snowflake account; [known differences](docs/compatibility.md) are listed |
 | Warehouses, roles and users | Stored, but nothing runs on a warehouse and permissions are not checked |
 | `GRANT`, `REVOKE`, `GRANT OWNERSHIP` and `SHOW GRANTS` | Stored and shown for roles, but nothing is checked: any role can do anything; see the [grants note](docs/internals/grants.md) |
-| `PUT`, `GET`, `LIST`, `REMOVE`, `COPY INTO <table>` and `COPY INTO <location>` with the Python connector | Works for CSV, JSON and Parquet files in internal stages, and for `write_pandas`; staged files can also be queried (`SELECT $1 FROM @s`); see the [stages note](docs/internals/stages.md) |
+| `PUT`, `GET`, `LIST`, `REMOVE`, `COPY INTO <table>` and `COPY INTO <location>` with the Python connector; `PUT` and `GET` also with the JDBC, Go and Node.js drivers | Works for CSV, JSON and Parquet files in internal stages, and for `write_pandas`; staged files can also be queried (`SELECT $1 FROM @s`); see the [stages note](docs/internals/stages.md) |
 | Views, streams, tasks, functions, procedures and policies | `CREATE` succeeds, but they have no effect and can't be queried or run |
 | `UPDATE`, `DELETE` and `TRUNCATE TABLE` | Works, also `UPDATE … FROM` and `DELETE … USING` with several tables or subqueries; see the [merge note](docs/internals/merge.md) |
 | `MERGE` with `UPDATE`, `DELETE` and `INSERT` clauses | Works, also with `ALL BY NAME` and for dbt's incremental models; see the [merge note](docs/internals/merge.md) |

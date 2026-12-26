@@ -23,6 +23,8 @@ mod gate;
 mod grant_exec;
 mod info_schema;
 mod sequences;
+#[cfg(test)]
+mod session_format_tests;
 mod show_exec;
 mod stage_exec;
 mod temporary;
@@ -111,7 +113,10 @@ struct Session {
     variables: variables::Variables,
     /// The session's transaction, open or not.
     txn: txn::Transaction,
-    /// The session's own stages and file formats.
+    /// Whether it was closed. A statement that waited for the session then
+    /// would find the tables that its temporary ones hid.
+    closed: bool,
+    /// The session's own tables, stages and file formats.
     temporary: temporary::Temporary,
 }
 
@@ -131,6 +136,11 @@ impl Session {
     fn time_zone(&self) -> String {
         time_zone(&self.parameters)
     }
+
+    /// The effective `AUTOCOMMIT`, looked up like the time zone.
+    fn autocommit(&self) -> bool {
+        autocommit(&self.parameters)
+    }
 }
 
 /// The effective `TIMEZONE` among session-level `parameters`: the value sent
@@ -139,12 +149,43 @@ pub(crate) fn time_zone(parameters: &BTreeMap<String, String>) -> String {
     snowmock_catalog::parameters::effective(parameters, "TIMEZONE").unwrap_or_default()
 }
 
+/// The effective `AUTOCOMMIT` among session-level `parameters`.
+pub(crate) fn autocommit(parameters: &BTreeMap<String, String>) -> bool {
+    snowmock_catalog::parameters::effective(parameters, "AUTOCOMMIT").as_deref() != Some("false")
+}
+
 /// The effective `WEEK_START` among session-level `parameters`: 0 to 7, as
 /// the parameter rules already keep it, or the default 0.
 pub(crate) fn week_start(parameters: &BTreeMap<String, String>) -> u8 {
     snowmock_catalog::parameters::effective(parameters, "WEEK_START")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0)
+}
+
+/// The parameters that a response reports for drivers to write values with.
+const OUTPUT_FORMATS: [&str; 6] = [
+    "DATE_OUTPUT_FORMAT",
+    "TIME_OUTPUT_FORMAT",
+    "TIMESTAMP_OUTPUT_FORMAT",
+    "TIMESTAMP_NTZ_OUTPUT_FORMAT",
+    "TIMESTAMP_LTZ_OUTPUT_FORMAT",
+    "TIMESTAMP_TZ_OUTPUT_FORMAT",
+];
+
+/// The effective value of each of [`OUTPUT_FORMATS`].
+fn output_formats(parameters: &BTreeMap<String, String>) -> Vec<(&'static str, String)> {
+    let value = |name| snowmock_catalog::parameters::effective(parameters, name);
+    OUTPUT_FORMATS
+        .into_iter()
+        .map(|name| (name, value(name).unwrap_or_default()))
+        .collect()
+}
+
+/// The effective `*_INPUT_FORMAT` and `*_OUTPUT_FORMAT`.
+pub(crate) fn formats(parameters: &BTreeMap<String, String>) -> snowmock_exec::SessionFormats {
+    snowmock_exec::SessionFormats::new(|name| {
+        snowmock_catalog::parameters::effective(parameters, name).unwrap_or_default()
+    })
 }
 
 /// The effective `WEEK_OF_YEAR_POLICY`: 0 or 1, by default 0.
@@ -170,6 +211,11 @@ pub struct LoginOutcome {
     /// The session's effective `TIMEZONE`, which drivers use to render
     /// `TIMESTAMP_LTZ` values.
     pub time_zone: String,
+    /// The session's effective `*_OUTPUT_FORMAT` parameters, by name.
+    pub output_formats: Vec<(&'static str, String)>,
+    /// The session's effective `AUTOCOMMIT`, which drivers take over as their
+    /// connection's.
+    pub autocommit: bool,
 }
 
 /// One result column.
@@ -348,8 +394,12 @@ pub struct QueryOutcome {
     /// The session's effective `TIMEZONE`, which drivers use to render
     /// `TIMESTAMP_LTZ` values.
     pub time_zone: String,
-    /// For a `PUT` or a `GET` that found files: the transfer the driver is to
-    /// make. The statement has no rows of its own then; the driver reports
+    /// The session's effective `*_OUTPUT_FORMAT` parameters, by name.
+    pub output_formats: Vec<(&'static str, String)>,
+    /// The session's effective `AUTOCOMMIT`, which drivers take over as their
+    /// connection's.
+    pub autocommit: bool,
+    /// For a `PUT` or a `GET`: the transfer the driver is to make. The statement has no rows of its own then; the driver reports
     /// what it transferred.
     pub transfer: Option<Transfer>,
 }
@@ -490,6 +540,8 @@ pub struct Service {
     clock: Arc<dyn Clock>,
     catalog: Arc<dyn MetadataStore>,
     engine: snowmock_exec::Engine,
+    /// The temporary tables of the sessions.
+    temporary: Arc<temporary::Sessions>,
     /// The files of internal stages, in the same storage as the partitions.
     stages: snowmock_storage::stage::StageStore,
     sessions: RwLock<HashMap<String, Arc<OpenSession>>>,
@@ -522,11 +574,16 @@ impl Service {
         catalog: Arc<dyn MetadataStore>,
         storage: snowmock_storage::PartitionStore,
     ) -> Self {
+        let temporary = Arc::new(temporary::Sessions::default());
+        let sequences = sequences::CatalogSequences {
+            catalog: Arc::clone(&catalog),
+            temporary: Arc::clone(&temporary),
+        };
         Self {
             clock,
             stages: storage.stages(),
-            engine: snowmock_exec::Engine::new(storage)
-                .with_sequences(Arc::new(sequences::CatalogSequences(Arc::clone(&catalog)))),
+            engine: snowmock_exec::Engine::new(storage).with_sequences(Arc::new(sequences)),
+            temporary,
             catalog,
             sessions: RwLock::new(HashMap::new()),
             next_session_id: AtomicU64::new(1),
@@ -600,7 +657,8 @@ impl Service {
             )?,
             variables: variables::Variables::new(),
             txn: txn::Transaction::default(),
-            temporary: temporary::Temporary::default(),
+            closed: false,
+            temporary: temporary::Temporary::new(&self.temporary),
         };
         let outcome = LoginOutcome {
             session_token: new_token(),
@@ -609,6 +667,8 @@ impl Service {
             user: session.user.clone(),
             context,
             time_zone: session.time_zone(),
+            output_formats: output_formats(&session.parameters),
+            autocommit: session.autocommit(),
         };
         self.sessions
             .write()
@@ -659,10 +719,11 @@ impl Service {
             .remove(token);
         // A transaction that is still open ends without its changes.
         if let Some(closed) = closed {
-            let session = closed
+            let mut session = closed
                 .session
                 .lock()
                 .map_err(|_| SfError::internal("session poisoned"))?;
+            session.closed = true;
             // The session is gone either way. Changes that can't be undone
             // exactly stay, and there is nobody left to tell.
             let _ = session.txn.rollback(self.catalog.as_ref());
@@ -728,6 +789,9 @@ impl Service {
             .lock()
             .map_err(|_| SfError::internal("session poisoned"))?;
         let session = &mut *session;
+        if session.closed {
+            return Err(gone_session().into());
+        }
         // `IDENTIFIER(?)` is a name before the statement is anything else.
         let named = stage_exec::named(sql, binds, &session.variables)?;
         let (sql, binds) = match &named {
@@ -745,6 +809,42 @@ impl Service {
         } else {
             on_stack(stack_size(sql), run)?
         }
+    }
+
+    /// `SET v = (SELECT …)`.
+    fn set_from_query<'a>(
+        &'a self,
+        s: &mut Session,
+        (names, query): (Vec<String>, snowmock_sql::SqlQuery),
+        binds: &BTreeMap<usize, Bind>,
+        mode: Mode,
+        turn: Option<Turn<'a>>,
+    ) -> SfResult<StatementOutput> {
+        let (session, now) = (s, self.clock.now());
+        let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary);
+        let exec = catalog_exec::CatalogExec {
+            store: &store,
+            temporary: &session.temporary.tables,
+            engine: &self.engine,
+            binds,
+            context: &mut session.context,
+            session_parameters: &session.parameters,
+            variables: &session.variables,
+            now,
+            large: &self.large,
+            turn: Cell::new(turn),
+            held: RefCell::default(),
+            staging: Some(Staging::new(&session.user, &self.stages, mode)),
+        };
+        let evaluated = exec.set_values(query, names.len(), mode)?;
+        drop(exec);
+        if let Some(values) = evaluated {
+            for (name, (value, ty)) in names.into_iter().zip(values) {
+                variables::set(&mut session.variables, name, value, ty, now);
+            }
+        }
+        let out = catalog_exec::Output::status("Statement executed successfully.");
+        Ok((out.columns, out.rows, None))
     }
 
     /// Runs a statement, a large one in its `turn`, which ends with the statement, or when
@@ -785,46 +885,18 @@ impl Service {
                 .map_err(with_id)?;
                 (out.0, out.1, None)
             }
-            Compiled::SetVariablesFromQuery { names, query } => {
-                let (session, now) = (&mut *s, self.clock.now());
-                let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary);
-                let exec = catalog_exec::CatalogExec {
-                    store: &store,
-                    engine: &self.engine,
-                    binds,
-                    context: &mut session.context,
-                    session_parameters: &session.parameters,
-                    variables: &session.variables,
-                    now,
-                    large: &self.large,
-                    turn: Cell::new(turn),
-                    held: RefCell::default(),
-                    staging: Some(Staging::new(&session.user, &self.stages, mode)),
-                };
-                let evaluated = exec.set_values(query, names.len(), mode).map_err(with_id)?;
-                drop(exec);
-                if let Some(values) = evaluated {
-                    for (name, (value, ty)) in names.into_iter().zip(values) {
-                        variables::set(&mut session.variables, name, value, ty, now);
-                    }
-                }
-                let out = catalog_exec::Output::status("Statement executed successfully.");
-                (out.columns, out.rows, None)
-            }
+            Compiled::SetVariablesFromQuery { names, query } => self
+                .set_from_query(s, (names, query), binds, mode, turn)
+                .map_err(with_id)?,
             Compiled::UnsetVariables(names) => unset_variables(s, &names, mode),
             Compiled::AlterSession(c) => alter_session(s, c, mode).map_err(with_id)?,
-            Compiled::ShowVariables(filter) => {
-                let rows = match mode {
-                    Mode::Execute => variables::show_rows(&s.variables, s.id, &filter),
-                    Mode::Describe => Vec::new(),
-                };
-                (variables::show_columns(), rows, None)
-            }
+            Compiled::ShowVariables(filter) => show_variables(s, &filter, mode),
             other => {
                 let session = &mut *s;
                 let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary);
                 let mut exec = catalog_exec::CatalogExec {
                     store: &store,
+                    temporary: &session.temporary.tables,
                     engine: &self.engine,
                     binds,
                     context: &mut session.context,
@@ -858,6 +930,8 @@ impl Service {
             bind_count,
             array_bind_supported,
             time_zone: s.time_zone(),
+            output_formats: output_formats(&s.parameters),
+            autocommit: s.autocommit(),
             transfer,
         })
     }
@@ -970,6 +1044,19 @@ fn set_variables(
 
 /// A statement's columns and rows, and what it scanned.
 type StatementOutput = (Vec<Column>, Vec<Vec<Value>>, Option<ScanStats>);
+
+/// The rows of a `SHOW VARIABLES`, or only its columns when describing.
+fn show_variables(
+    s: &Session,
+    filter: &snowmock_catalog::show::ShowFilter,
+    mode: Mode,
+) -> StatementOutput {
+    let rows = match mode {
+        Mode::Execute => variables::show_rows(&s.variables, s.id, filter),
+        Mode::Describe => Vec::new(),
+    };
+    (variables::show_columns(), rows, None)
+}
 
 /// `UNSET`: a variable that is not set is no error. Describing removes nothing.
 fn unset_variables(s: &mut Session, names: &[String], mode: Mode) -> StatementOutput {
@@ -3637,6 +3724,30 @@ mod tests {
                  function [IFF] expected 3, got 4"
                     .into()
             )
+        );
+    }
+
+    #[test]
+    fn a_length_can_be_above_255() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        let run = |sql: &str| svc.execute(&token, sql);
+        run("create database d").unwrap();
+        run("create table t (s varchar(256), c char(1000), b binary(300))").unwrap();
+        run("insert into t select repeat('x', 256), 'c', '41'").unwrap();
+        let e = run("insert into t (s) select repeat('x', 257)").unwrap_err();
+        assert_eq!(e.error.code, "100078");
+        let out = run("select s, c, b, s::varchar(256), b::binary(8388608) from t").unwrap();
+        let types: Vec<String> = out.columns.iter().map(|c| c.ty.to_string()).collect();
+        assert_eq!(
+            types,
+            [
+                "VARCHAR(256)",
+                "VARCHAR(1000)",
+                "BINARY(300)",
+                "VARCHAR(256)",
+                "BINARY(8388608)"
+            ]
         );
     }
 
@@ -9278,7 +9389,10 @@ mod tests {
             "create function f(x string) returns string as 'x'",
         );
         let fns = run(&svc, &token, "show functions");
-        assert_eq!(texts(&fns, "name"), ["F(NUMBER)", "F(VARCHAR)"]);
+        assert_eq!(
+            texts(&fns, "arguments"),
+            ["F(NUMBER) RETURN NUMBER", "F(VARCHAR) RETURN VARCHAR"]
+        );
         // Two overloads: the name alone is ambiguous, so it matches neither.
         assert_eq!(
             svc.execute(&token, "drop function f")
