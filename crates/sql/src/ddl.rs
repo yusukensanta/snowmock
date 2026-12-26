@@ -77,13 +77,104 @@ fn with_options(ct: &CreateTable, sql: &str, compiled: Compiled) -> Compiled {
     }
 }
 
-/// A `CREATE TABLE`, wrapped when it has `COPY GRANTS`: it needs `OR REPLACE`
-/// or `LIKE`, which name what the grants come from.
+/// Refuses what the parser would not report about the `CLONE` of a
+/// `CREATE TABLE`: it drops the clause when no name follows, which would make
+/// an empty table, and it has no `AT` and `BEFORE`.
+///
+/// # Errors
+/// `001003` without a name, `SNOWMOCK-0001` for Time Travel.
+pub(crate) fn check_clone(sql: &str) -> SfResult<()> {
+    let starts_with_create = after_comments(sql)
+        .get(..6)
+        .is_some_and(|word| word.eq_ignore_ascii_case("create"));
+    if !starts_with_create {
+        return Ok(());
+    }
+    // What can't be read is the parser's error.
+    let Ok(tokens) = Tokenizer::new(&SnowflakeDialect {}, sql).tokenize() else {
+        return Ok(());
+    };
+    let mut rest = tokens
+        .iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
+        .peekable();
+    let word = |token: &Token, expected: &str| matches!(token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(expected));
+    // `CREATE [OR REPLACE] [<modifier> ...] TABLE`: words only.
+    loop {
+        match rest.next() {
+            Some(token) if word(token, "TABLE") => break,
+            Some(Token::Word(w)) if w.quote_style.is_none() => {}
+            _ => return Ok(()),
+        }
+    }
+    while rest
+        .peek()
+        .is_some_and(|t| ["IF", "NOT", "EXISTS"].iter().any(|w| word(t, w)))
+    {
+        rest.next();
+    }
+    // The table's own name, which can be `clone`.
+    rest.next();
+    // Also `database..name`.
+    while rest.next_if(|t| **t == Token::Period).is_some() {
+        rest.next_if(|t| **t == Token::Period);
+        rest.next();
+    }
+    let mut depth = 0_usize;
+    // Behind a dot, `LIKE` or `POLICY` the word is a name.
+    let mut before: Option<&Token> = None;
+    loop {
+        // A statement without the clause.
+        let Some(token) = rest.next() else {
+            return Ok(());
+        };
+        match token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            // The query of `AS` can call a column `clone`.
+            _ if depth == 0 && word(token, "AS") => return Ok(()),
+            _ if depth == 0
+                && word(token, "CLONE")
+                && !before.is_some_and(|t| {
+                    *t == Token::Period || word(t, "LIKE") || word(t, "POLICY")
+                }) =>
+            {
+                break;
+            }
+            _ => {}
+        }
+        before = Some(token);
+    }
+    if !matches!(rest.next(), Some(Token::Word(_))) {
+        return Err(SfError::new(
+            "001003",
+            "42000",
+            "SQL compilation error:\nsyntax error unexpected 'CLONE'.",
+        ));
+    }
+    while rest.peek() == Some(&&Token::Period) {
+        rest.next();
+        rest.next();
+    }
+    let travels = rest
+        .next()
+        .is_some_and(|t| word(t, "AT") || word(t, "BEFORE"))
+        && rest.next() == Some(&Token::LParen);
+    if travels {
+        return Err(SfError::not_supported(
+            "CREATE TABLE ... CLONE ... AT | BEFORE",
+        ));
+    }
+    Ok(())
+}
+
+/// A `CREATE TABLE`, wrapped when it has `COPY GRANTS`: it needs `OR REPLACE`,
+/// `LIKE` or `CLONE`, which name what the grants come from.
 fn copying_grants(ct: &CreateTable, compiled: Compiled) -> SfResult<Compiled> {
     if !ct.copy_grants {
         return Ok(compiled);
     }
-    if !ct.or_replace && ct.like.is_none() {
+    if !ct.or_replace && ct.like.is_none() && ct.clone.is_none() {
         return Err(no_grants_source(""));
     }
     Ok(Compiled::CopyGrants(Box::new(compiled)))
@@ -692,8 +783,8 @@ fn create_table(
     names: &[String],
     keys: &Written,
 ) -> SfResult<Compiled> {
-    if ct.clone.is_some() {
-        return Err(SfError::not_supported("CREATE TABLE ... CLONE"));
+    if let Some(source) = &ct.clone {
+        return create_table_clone(ct, source);
     }
     if let Some(query) = &ct.query {
         if ct.like.is_some() {
@@ -733,6 +824,35 @@ fn create_table(
         constraints,
         comment: table_comment(ct),
     })
+}
+
+/// `CREATE TABLE name CLONE source`. Besides its mode and kind it can give a
+/// comment and a retention time.
+fn create_table_clone(ct: &CreateTable, source: &ObjectName) -> SfResult<Compiled> {
+    // `AT` or `BEFORE` behind another clause, where [`check_clone`] doesn't look.
+    let clause = if ct.version.is_some() {
+        "AT | BEFORE"
+    } else if ct.query.is_some() {
+        "AS SELECT"
+    } else if ct.like.is_some() {
+        "LIKE"
+    } else if !ct.columns.is_empty() {
+        "columns"
+    } else if ct.cluster_by.is_some() {
+        "CLUSTER BY"
+    } else {
+        reject_table_clauses(ct, "CLONE")?;
+        return Ok(Compiled::CreateTableClone {
+            name: obj_name(&ct.name, 3)?,
+            mode: mode(ct.or_replace, ct.if_not_exists)?,
+            kind: table_kind(ct),
+            comment: table_comment(ct),
+            source: obj_name(source, 3)?,
+        });
+    };
+    Err(SfError::not_supported(format!(
+        "CREATE TABLE ... CLONE with {clause}"
+    )))
 }
 
 fn schema_name(name: &SchemaName) -> SfResult<ObjName> {

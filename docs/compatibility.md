@@ -32,6 +32,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 | `INFORMATION_SCHEMA` | `TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS`, `FUNCTIONS`, `PROCEDURES`, `TABLE_CONSTRAINTS`, `REFERENTIAL_CONSTRAINTS`, `APPLICABLE_ROLES`, `ENABLED_ROLES` and `INFORMATION_SCHEMA_CATALOG_NAME` can be queried in every database; columns, types and values match recordings | [information-schema](internals/information-schema.md) |
 | Transactions | `BEGIN`, `COMMIT`, `ROLLBACK` and autocommit off work for one session; no isolation between sessions | [transactions](internals/transactions.md) |
 | Views, `CREATE TABLE … AS SELECT`, `CREATE TABLE … LIKE` | Work; column types, names, nullability and most errors match recordings; a view's query is checked when it is read, not when it is created | [views-and-ctas](internals/views-and-ctas.md) |
+| `CREATE TABLE … CLONE` | Works, sharing the source's files; rows, keys, settings and errors match recordings; no `AT`/`BEFORE`; another session's uncommitted rows are cloned too | [catalog](internals/catalog.md#create-table--clone) |
 | Time Travel | Not yet; Time Travel clauses and `SAMPLE` are rejected, not ignored | [micro-partitions](internals/micro-partitions.md) |
 
 ## Limitations
@@ -78,7 +79,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 - Not supported yet (`SNOWMOCK-0001`):
   - in a `MERGE`: a window function or an aggregate in a value, a random value or a sequence in a clause's condition, and with a `WHEN NOT MATCHED` clause a subquery in `ON` that depends on the source ([merge](internals/merge.md));
   - multi-table `INSERT`;
-  - `CLONE`, and materialized and recursive views;
+  - `CLONE` of schemas, databases and other objects than tables, `CLONE … AT | BEFORE`, and materialized and recursive views;
   - `TIMESTAMP_TZ` columns holding data;
   - most `ALTER TABLE` actions, and `COMMENT ON DATABASE` or `SCHEMA` ([catalog](internals/catalog.md));
   - clauses after a table that the engine doesn't apply: Time Travel (`AT`, `BEFORE`), `CHANGES`, `SAMPLE` and `TABLESAMPLE`; and `CONNECT BY`. Until v0.14.13 they were ignored and the query read the whole current table (#354).
@@ -132,7 +133,7 @@ How far each Snowflake command and function is supported is tracked in `registry
   - Fail with `SNOWMOCK-0001`: `GRANT OWNERSHIP ON FUTURE …` and of a system role, database roles, shares, privileges granted to users (#433), timed grants of a role, grants on functions and procedures (#432), `INCLUDE HIERARCHY`, and a `REVOKE` without `CASCADE` of a privilege that was granted on (Snowflake fails too, with an error that isn't recorded).
   - The system roles are granted to each other in Snowflake, and hold privileges from the start. snowmock doesn't list that, except in `APPLICABLE_ROLES` and `ENABLED_ROLES`, which know the grants between them.
   - Future grants, and what `ALL` means for a few kinds of object, follow the documentation, not a recording.
-  - Versions up to v0.14.13 lost an object's grants with `UNDROP` (#439). `COPY GRANTS` keeps the grants of a replaced object and takes those of a `LIKE` source (#431); what it does with future grants follows the documentation, not a recording ([grants](internals/grants.md)). Up to v0.14.13 `CREATE TABLE … COPY GRANTS` was `SNOWMOCK-0001` and a view dropped its grants.
+  - Versions up to v0.14.13 lost an object's grants with `UNDROP` (#439). `COPY GRANTS` keeps the grants of a replaced object and takes those of a `LIKE` source (#431) or of a `CLONE` source when it replaces nothing (#566); what it does with future grants follows the documentation, not a recording ([grants](internals/grants.md)). Up to v0.14.13 `CREATE TABLE … COPY GRANTS` was `SNOWMOCK-0001` and a view dropped its grants.
 - Temporary tables belong to their session, hide a permanent table or a view of their name, and go when the session ends, as on Snowflake (recorded 2026-12-26; [catalog](internals/catalog.md)). Their data files stay in the data directory, as those of a dropped table do.
 - Object types without their own model are stored as written, without validating their properties. `SHOW` for them returns generic columns, and their runtime actions do nothing: tasks don't run, alerts don't fire, stages hold no files.
 - A view that snowmock can't plan when it is created, or that an earlier version made, has no columns in `SHOW COLUMNS` and `INFORMATION_SCHEMA.COLUMNS`. The clustering key and `DATA_RETENTION_TIME_IN_DAYS` of a table are kept and shown, and nothing is clustered or retained (#451, [catalog](internals/catalog.md)).
