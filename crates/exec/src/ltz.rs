@@ -121,7 +121,7 @@ fn needs_zone(from: &DataType, to: &DataType) -> bool {
     }
 }
 
-fn overflow() -> DataFusionError {
+pub(crate) fn overflow() -> DataFusionError {
     DataFusionError::External(Box::new(SfError::not_supported(
         "a timestamp this far from 1970",
     )))

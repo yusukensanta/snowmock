@@ -135,11 +135,54 @@ fn lists_inside_other_statements() {
         ),
         ("select s from d.public.t order by a", "1.0 ; 2.5"),
         ("insert into d.public.t (v) values ('a'), (1)", "100038"),
+        // Known to fail on Snowflake with 50 digits; never cut to five places.
+        (
+            "select column1 from values (1), ('3.1415926535897932384626433832795028841971')",
+            "SNOWMOCK-0001",
+        ),
+        (
+            "select column1 from values (true), (+1)",
+            "Boolean(true) ; Boolean(true)",
+        ),
         (
             "select column1::varchar from values (1), (2.5), (null) order by 1",
             "1.0 ; 2.5 ; Null",
         ),
     ] {
         assert_eq!(run(&svc, &token, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn an_error_names_the_column_it_is_about() {
+    let (svc, token) = session();
+    for sql in [
+        "create database e",
+        "create table e.public.t (id int, s string, n number(10,2), b boolean, d date)",
+    ] {
+        svc.execute(&token, sql).ok().unwrap();
+    }
+    for (values, column) in [
+        // The cell with the error isn't in the column of strings and numbers.
+        ("(id, s, n) values (1, 1, 'abc'::int), (2, '2', 5)", None),
+        ("(id, n, d) values (1, 1.5::float, to_date('bad'))", None),
+        // Both columns have the string; it is only wrong in one.
+        ("(b, n) values (true, 1), ('yes', 'yes')", Some("N")),
+        ("(b, s) values (true, 1), ('yes', upper('x'))", Some("S")),
+    ] {
+        let sql = format!("insert into e.public.t {values}");
+        let error = svc.execute(&token, &sql).err().unwrap().error;
+        let named = column.map(|c| format!("T failed on column {c} with error"));
+        assert_eq!(
+            error.message.contains("failed on column"),
+            named.is_some(),
+            "{sql}: {}",
+            error.message
+        );
+        assert!(
+            named.is_none_or(|n| error.message.contains(&n)),
+            "{sql}: {}",
+            error.message
+        );
     }
 }

@@ -17,7 +17,8 @@
 //! with it. [`typed`] takes the function out of the plan and converts the cells.
 //!
 //! The own list of an `INSERT` has its cells as text, which the engine always
-//! plans, and no such function: [`typed`] converts its cells below the cast to text.
+//! plans; there the function, with the number [`OWN_CELL`], only hides the metadata
+//! that a cast keeps. [`typed`] converts these cells below the cast to text.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -40,7 +41,9 @@ use snowmock_sql::{LIST_CELL, OWN_CELL};
 
 use crate::arith::Fixed;
 use crate::widths::{self, Rule, Width};
-use crate::{ColumnSpec, assign, cast, iff, literal, ltz, timestamp_scale, timestamp_tz, variant};
+use crate::{
+    ColumnSpec, assign, cast, iff, literal, ltz, sized, timestamp_scale, timestamp_tz, variant,
+};
 
 /// The name of an `INSERT`'s source beside the columns that it leaves out.
 const SOURCE: &str = "__SOURCE";
@@ -112,8 +115,7 @@ impl Type {
 #[derive(Debug, Clone, PartialEq)]
 enum Kind {
     Null,
-    /// A string, and the number that a constant one is.
-    Text(Option<Fixed>),
+    Text(Text),
     /// Any other value of a type that the rule is known for. A number constant
     /// comes with its digits.
     Typed(Type, Option<String>),
@@ -121,9 +123,25 @@ enum Kind {
     Other,
 }
 
+/// A string, by what it counts as beside a number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Text {
+    /// `NULL::VARCHAR`, which counts for nothing.
+    Null,
+    /// A constant that is a number.
+    Number(Fixed),
+    /// A constant that is a number of more than 38 digits.
+    Long,
+    /// Any other (recorded: `VALUES (1), ('1.5' || '05')` is a `NUMBER(18,5)`).
+    Other,
+}
+
 /// A cell, as [`Cell`] notes it and [`typed`] sees it.
 #[derive(Debug, Clone, PartialEq)]
 struct Seen {
+    /// Whether this is all that can be known of the cell: [`Cell`] sees only the
+    /// type of one that isn't a constant.
+    whole: bool,
     kind: Kind,
     width: Width,
 }
@@ -142,7 +160,14 @@ impl Seen {
             iff::Branch::Number(fixed) => Some(fixed),
             _ => None,
         };
-        Ok(Self::new(field.data_type(), constant, number, width))
+        let mut seen = Self::new(field.data_type(), constant, number, width);
+        seen.whole = true;
+        match &mut seen.kind {
+            Kind::Typed(Type::Number(_), digits) if digits.is_none() => *digits = digits_of(own),
+            Kind::Text(text) if is_null(own) => *text = Text::Null,
+            _ => {}
+        }
+        Ok(seen)
     }
 
     fn new(
@@ -169,8 +194,12 @@ impl Seen {
                     ScalarValue::Utf8(Some(t))
                     | ScalarValue::LargeUtf8(Some(t))
                     | ScalarValue::Utf8View(Some(t)),
-                ) => snowmock_sql::number_in_text(t),
-                _ => None,
+                ) => match snowmock_sql::number_in_text(t) {
+                    Some(number) => Text::Number(number),
+                    None if snowmock_sql::is_long_number(t) => Text::Long,
+                    None => Text::Other,
+                },
+                _ => Text::Other,
             }),
             ty if ty.is_binary() => Kind::Bytes,
             DataType::Boolean => typed(Type::Boolean),
@@ -181,7 +210,7 @@ impl Seen {
             ty if timestamp_tz::is_timestamp_tz(ty) => typed(Type::Tz(scale)),
             DataType::Float64 | DataType::Float32 => typed(Type::Float),
             ty if ty.is_integer() || matches!(ty, DataType::Decimal128(..)) => {
-                let digits = constant.map(ToString::to_string);
+                let digits = constant.and_then(digits);
                 let fixed = number.unwrap_or(match (ty, &digits) {
                     (DataType::Decimal128(p, s), _) => (*p, u8::try_from(*s).unwrap_or(0)),
                     (_, Some(digits)) => snowmock_sql::number_in_text(digits).unwrap_or((38, 0)),
@@ -191,7 +220,8 @@ impl Seen {
             }
             _ => Kind::Other,
         };
-        Self { kind, width }
+        let whole = constant.is_some();
+        Self { whole, kind, width }
     }
 
     /// As Snowflake's errors name it.
@@ -212,8 +242,81 @@ impl Seen {
     }
 }
 
-/// The type of a string beside a number, unless it is a constant number
-/// (recorded: `VALUES (1), ('1.5' || '05')` is a `NUMBER(18,5)`).
+/// The digits of a whole or decimal constant, without zeros at the end of its
+/// places.
+fn digits(constant: &ScalarValue) -> Option<String> {
+    let ScalarValue::Decimal128(Some(unscaled), _, scale) = constant else {
+        return (!constant.is_null()).then(|| constant.to_string());
+    };
+    let places = usize::try_from(*scale).ok()?;
+    let digits = unscaled.unsigned_abs().to_string();
+    let digits = format!("{digits:0>width$}", width = places + 1);
+    let (whole, fraction) = digits.split_at(digits.len() - places);
+    let fraction = fraction.trim_end_matches('0');
+    let point = if fraction.is_empty() { "" } else { "." };
+    let sign = if *unscaled < 0 { "-" } else { "" };
+    Some(format!("{sign}{whole}{point}{fraction}"))
+}
+
+/// [`digits`] of a constant with signs and casts to a number around it:
+/// `1::NUMBER(10,2)` is 1 (recorded). `None` if a cast could change it.
+fn digits_of(own: &Expr) -> Option<String> {
+    match own {
+        Expr::Literal(value, _) if !value.data_type().is_string() => digits(value),
+        Expr::Alias(a) => digits_of(&a.expr),
+        Expr::ScalarFunction(f) if f.func.name() == "snowmock_plus" => digits_of(f.args.first()?),
+        Expr::Negative(inner) => match digits_of(inner)? {
+            digits if digits == "0" => Some(digits),
+            digits => Some(match digits.strip_prefix('-') {
+                Some(positive) => positive.to_string(),
+                None => format!("-{digits}"),
+            }),
+        },
+        Expr::Cast(c) => {
+            let to = c.field.data_type();
+            let number = to.is_integer() || matches!(to, DataType::Decimal128(..));
+            digits_of(&c.expr).filter(|digits| number && !digits.contains('.'))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `own` is a `NULL` with casts around it.
+fn is_null(own: &Expr) -> bool {
+    match own {
+        Expr::Literal(value, _) => value.is_null(),
+        Expr::Alias(a) => is_null(&a.expr),
+        Expr::Cast(c) => is_null(&c.expr),
+        Expr::ScalarFunction(f) => {
+            f.func.name() == sized::varchar_cast().name() && f.args.first().is_some_and(is_null)
+        }
+        _ => false,
+    }
+}
+
+/// The constant date that `own` is, written alone or cast to a `DATE`, if the
+/// engine has no timestamp for it.
+fn far_date(own: &Expr) -> Option<String> {
+    let text = match own {
+        Expr::Alias(a) => return far_date(&a.expr),
+        Expr::Cast(c) if *c.field.data_type() == DataType::Date32 => return far_date(&c.expr),
+        Expr::Literal(value, _) => value.try_as_str().flatten()?,
+        _ => return None,
+    };
+    let shape = |(at, b): (usize, u8)| match at {
+        4 | 7 => b == b'-',
+        _ => b.is_ascii_digit(),
+    };
+    if text.len() != 10 || !text.bytes().enumerate().all(shape) {
+        return None;
+    }
+    let day = ScalarValue::from(text).cast_to(&DataType::Date32).ok()?;
+    let nanos = DataType::Timestamp(TimeUnit::Nanosecond, None);
+    let fails = !day.is_null() && day.cast_to(&nanos).is_err();
+    fails.then(|| text.to_string())
+}
+
+/// The type of a string beside a number, unless it is a constant number.
 const TEXT_AS_NUMBER: Fixed = (18, 5);
 
 fn external(error: SfError) -> DataFusionError {
@@ -272,20 +375,31 @@ fn common(cells: &[Seen]) -> Result<Option<(Type, bool)>> {
     let mut mixed = false;
     // The strings as numbers.
     let mut texts: Option<Fixed> = None;
+    let mut strings = false;
+    let mut long = false;
     let mut bytes = false;
     let mut others = false;
     for cell in cells {
         let (ty, digits) = match &cell.kind {
             Kind::Null => continue,
             Kind::Other => return Ok(None),
-            Kind::Bytes if texts.is_some() || column.is_some() => return Err(invalid(cell)),
+            Kind::Bytes if strings || column.is_some() => return Err(invalid(cell)),
             Kind::Bytes => {
                 bytes = true;
                 continue;
             }
             _ if bytes => return Err(invalid(cell)),
-            Kind::Text(number) => {
-                let number = number.unwrap_or(TEXT_AS_NUMBER);
+            Kind::Text(text) => {
+                strings = true;
+                let number = match text {
+                    Text::Null => continue,
+                    Text::Number(number) => *number,
+                    Text::Long => {
+                        long = true;
+                        continue;
+                    }
+                    Text::Other => TEXT_AS_NUMBER,
+                };
                 texts = Some(texts.map_or(number, |t| iff::common(t, number)));
                 continue;
             }
@@ -293,7 +407,7 @@ fn common(cells: &[Seen]) -> Result<Option<(Type, bool)>> {
         };
         let Some(before) = column else {
             column = Some(ty);
-            others |= texts.is_some() && ty == Type::Boolean;
+            others |= (texts.is_some() || long) && ty == Type::Boolean;
             continue;
         };
         let now = match (before, ty) {
@@ -312,6 +426,8 @@ fn common(cells: &[Seen]) -> Result<Option<(Type, bool)>> {
                         digits,
                     )));
                 }
+                // It is looked at again once the list is planned.
+                None if !cell.whole => T::Boolean,
                 None => {
                     return Err(unsupported(
                         "a number that isn't a constant after a BOOLEAN",
@@ -346,9 +462,15 @@ fn common(cells: &[Seen]) -> Result<Option<(Type, bool)>> {
         mixed |= std::mem::discriminant(&before) != std::mem::discriminant(&ty);
         column = Some(now);
     }
+    if long && matches!(column, Some(T::Number(_))) {
+        // Snowflake fails for one with 50 digits, as it has no such type.
+        return Err(unsupported(
+            "a number of more than 38 digits, written as a string beside a number,",
+        ));
+    }
     Ok(column.map(|ty| match (ty, texts) {
         (T::Number(a), Some(b)) => (T::Number(iff::common(a, b)), true),
-        (ty, texts) => (ty, mixed || texts.is_some()),
+        (ty, _) => (ty, mixed || strings),
     }))
 }
 
@@ -371,7 +493,10 @@ impl Convert {
     }
 
     /// The cell `own` as a value of `to`.
-    fn cell(&self, own: Expr, seen: &Seen, to: Type) -> Expr {
+    ///
+    /// # Errors
+    /// `SNOWMOCK-0001` for a constant date that is no timestamp in the engine.
+    fn cell(&self, own: Expr, seen: &Seen, to: Type) -> Result<Expr> {
         let plain = |own| Expr::Cast(Cast::new(Box::new(own), to.arrow()));
         let places = |s: u8| lit(i64::from(s));
         let from = match &seen.kind {
@@ -379,13 +504,17 @@ impl Convert {
             // A string.
             _ => None,
         };
-        match (from, to) {
-            (_, Type::Number(_) | Type::Float | Type::Date) => plain(own),
+        let stamp = matches!(to, Type::Ntz(_) | Type::Ltz(_) | Type::Tz(_));
+        if stamp && matches!(from, None | Some(Type::Date)) && far_date(&own).is_some() {
+            return Err(ltz::overflow());
+        }
+        Ok(match (from, to) {
             (Some(Type::Number(_)), Type::Boolean) => match &seen.kind {
                 Kind::Typed(_, Some(digits)) => lit(digits == "1"),
                 _ => plain(own),
             },
-            (_, Type::Boolean) => plain(own),
+            (_, Type::Number(_) | Type::Float | Type::Date | Type::Boolean)
+            | (Some(Type::Date), Type::Ntz(_)) => plain(own),
             (None, Type::Time(s)) => self.time_scale.call(vec![plain(own), places(s)]),
             (None, Type::Ntz(s)) => {
                 let args = vec![plain(own), places(s), lit(false)];
@@ -399,14 +528,13 @@ impl Convert {
                 self.to_tz.call(vec![own, places(s), lit(false)])
             }
             (Some(Type::Date), Type::Ltz(_)) => self.to_ltz.call(vec![own]),
-            (Some(Type::Date), Type::Ntz(_)) => plain(own),
             // The clock as if it were UTC's (recorded).
             (Some(Type::Ntz(_)), Type::Ltz(_))
             | (Some(Type::Ntz(_) | Type::Ltz(_)), Type::Tz(_)) => {
                 in_utc(to.arrow()).call(vec![own])
             }
             _ => own,
-        }
+        })
     }
 }
 
@@ -433,8 +561,27 @@ struct State {
 #[derive(Debug)]
 struct Converted {
     column: String,
+    /// The type; `None` for one that the statement fails on at once.
+    to: Option<Type>,
     /// The constants in it.
     constants: Vec<String>,
+    /// Whether it has strings that aren't constants.
+    computed: bool,
+}
+
+impl Converted {
+    /// Whether an error with this code about `value` can come from here.
+    fn fails(&self, code: &str, value: &str) -> bool {
+        let codes: &[&str] = match self.to {
+            None => return true,
+            Some(Type::Number(_) | Type::Float) => &["100038", "100039"],
+            Some(Type::Boolean) => &["100037"],
+            Some(Type::Date) => &["100040"],
+            Some(Type::Time(_)) => &["100108"],
+            Some(Type::Ntz(_) | Type::Ltz(_) | Type::Tz(_)) => &["100035"],
+        };
+        codes.contains(&code) && (self.computed || self.constants.iter().any(|c| c == value))
+    }
 }
 
 /// `error` with the column that it is about, as Snowflake reports it for a value
@@ -454,13 +601,10 @@ pub(crate) fn named(ctx: &SessionContext, table: &str, error: SfError) -> SfErro
         return error;
     };
     let column = with_state(ctx, |state| {
-        let holds = |c: &&Converted| c.constants.iter().any(|constant| constant == value);
-        let found = state.converted.iter().find(holds);
-        let only = match state.converted.as_slice() {
-            [only] => Some(only),
-            _ => None,
-        };
-        found.or(only).map(|c| c.column.clone())
+        // The last one can be the one that failed at once.
+        let last = state.converted.last().filter(|c| c.to.is_none());
+        let found = || state.converted.iter().find(|c| c.fails(&error.code, value));
+        last.or_else(found).map(|c| c.column.clone())
     });
     match column {
         Ok(Some(column)) => assign::failed(table, &column, error),
@@ -521,13 +665,12 @@ fn column(cells: &[Seen]) -> Result<Column> {
         Some((ty, true)) => Some(ty),
         _ => None,
     };
-    let width = match to {
-        Some(ty) => ty.width(),
-        None => {
-            let widths: Vec<Width> = cells.iter().map(|cell| cell.width).collect();
-            widths::widest(&widths, Rule::Union)
-                .filter(|width| !matches!(width, Width::Null | Width::Date | Width::Other))
-        }
+    let width = if let Some(ty) = to {
+        ty.width()
+    } else {
+        let widths: Vec<Width> = cells.iter().map(|cell| cell.width).collect();
+        widths::widest(&widths, Rule::Union)
+            .filter(|width| !matches!(width, Width::Null | Width::Date | Width::Other))
     };
     Ok(Column { to, width })
 }
@@ -587,20 +730,16 @@ impl ScalarUDFImpl for Cell {
                 input.is_nullable(),
             )));
         }
-        Ok(Arc::new(match state.columns.get(number) {
-            Some(column) => {
-                let to = column.to.filter(|_| !ty.is_null());
-                let ty = to.map_or_else(|| ty.clone(), Type::arrow);
-                let field = Field::new(LIST_CELL, ty, input.is_nullable());
-                widths::field_with(&field, column.width)
-            }
-            None => {
-                let constant = args.scalar_arguments.first().copied().flatten();
-                let seen = Seen::new(ty, constant, None, Width::of_field(input));
-                state.seen.entry(*number).or_default().push(seen);
-                Field::new(LIST_CELL, DataType::Null, true)
-            }
-        }))
+        if let Some(column) = state.columns.get(number) {
+            let to = column.to.filter(|_| !ty.is_null());
+            let ty = to.map_or_else(|| ty.clone(), Type::arrow);
+            let field = Field::new(LIST_CELL, ty, input.is_nullable());
+            return Ok(Arc::new(widths::field_with(&field, column.width)));
+        }
+        let constant = args.scalar_arguments.first().copied().flatten();
+        let seen = Seen::new(ty, constant, None, Width::of_field(input));
+        state.seen.entry(*number).or_default().push(seen);
+        Ok(Arc::new(Field::new(LIST_CELL, DataType::Null, true)))
     }
 
     fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -681,7 +820,7 @@ fn wrapped(list: &mut Values, convert: &Convert, columns: &mut Columns) -> Resul
                 let own = arguments(cell)?.0.clone();
                 *cell = match (column.to, cells.next()) {
                     (Some(to), Some(seen)) if seen.kind != Kind::Null => {
-                        convert.cell(own, &seen, to)
+                        convert.cell(own, &seen, to)?
                     }
                     _ => own,
                 };
@@ -752,9 +891,14 @@ fn as_text(
             (Expr::Literal(value, _), _) => Some(value.to_string()),
             _ => None,
         };
+        let computed = |(cell, seen): (&&mut Expr, &Seen)| {
+            matches!(seen.kind, Kind::Text(_)) && !matches!(&**cell, Expr::Literal(..))
+        };
         // For the errors from here on.
         converted.push(Converted {
             column: column.name.clone(),
+            to: None,
+            computed: cells.iter().zip(&seen).any(computed),
             constants: cells.iter().zip(&seen).filter_map(constant).collect(),
         });
         let Some((to, mixed)) = common(&seen)? else {
@@ -794,13 +938,28 @@ fn as_text(
         }
         assign::check_type(column, to.sf()).map_err(external)?;
         fits(&seen, to)?;
+        if let Some(converted) = converted.last_mut() {
+            converted.to = Some(to);
+        }
         for (cell, seen) in cells.iter_mut().zip(&seen) {
             if seen.kind == Kind::Null {
                 continue;
             }
             let mut own = std::mem::take(*cell);
+            // The engine's timestamps end in 2262, and a DATE column doesn't
+            // need them, nor does the text of one without a zone.
+            let day = matches!(seen.kind, Kind::Typed(Type::Date, _));
+            let far = far_date(&own);
+            if column.ty == SfType::Date && (day || far.is_some()) {
+                **cell = Expr::Cast(Cast::new(Box::new(own), DataType::Date32));
+                continue;
+            }
+            if let (Some(date), Type::Ntz(_), SfType::Varchar { .. }) = (far, to, column.ty) {
+                **cell = lit(format!("{date} 00:00:00.000"));
+                continue;
+            }
             if same {
-                own = convert.cell(own, seen, to);
+                own = convert.cell(own, seen, to)?;
             }
             **cell = match &through {
                 Some(ty @ DataType::Decimal128(..)) => rounded(own, ty),

@@ -188,7 +188,6 @@ Invalid data type [BOOLEAN] in VALUES clause
 
 > SELECT column1 FROM VALUES (TRUE), (5::NUMBER(10,2))
 ERR 100037 22018 Boolean value '5' is not recognized
-snowmock: ERR SNOWMOCK-0001 0A000 a number after a BOOLEAN
 
 > SELECT column1 FROM VALUES ('1'), (TRUE), (1)
 ERR 100038 22018 Numeric value 'TRUE' is not recognized
@@ -332,6 +331,43 @@ ERR 100037 22018 DML operation to table ~J failed on column V with error: Boolea
 > SELECT id, v::VARCHAR v, TYPEOF(v) t FROM ~J ORDER BY id
 [{"ID":3,"T":"DECIMAL","V":"2.5"},{"ID":4,"T":"DECIMAL","V":"1"},{"ID":5,"T":"DECIMAL","V":"1.25"},{"ID":6,"T":"BOOLEAN","V":"true"},{"ID":7,"T":"BOOLEAN","V":"true"},{"ID":10,"T":"DOUBLE","V":"1"},{"ID":11,"T":"DOUBLE","V":"2.5"},{"ID":12,"T":null,"V":null},{"ID":13,"T":"DOUBLE","V":"1.5"}]
 snowmock: [{"ID":3,"T":"DECIMAL","V":"2.5"},{"ID":4,"T":"INTEGER","V":"1"},{"ID":5,"T":"DECIMAL","V":"1.25"},{"ID":6,"T":"BOOLEAN","V":"true"},{"ID":7,"T":"BOOLEAN","V":"true"},{"ID":10,"T":"DOUBLE","V":"1"},{"ID":11,"T":"DOUBLE","V":"2.5"},{"ID":12,"T":null,"V":null},{"ID":13,"T":"DOUBLE","V":"1.5"}]
+
+> SELECT column1 FROM VALUES (TRUE), (LENGTH('a'))
+ERR 2014 22000 SQL compilation error:
+Invalid expression [LENGTH('a')] in VALUES clause
+snowmock: ERR SNOWMOCK-0001 0A000 a number that isn't a constant
+
+> SELECT column1 FROM VALUES (TRUE), (1::NUMBER(10,2))
+[{"COLUMN1":true},{"COLUMN1":true}]
+
+> SELECT column1 FROM VALUES (TRUE), (1::FLOAT)
+ERR 100037 22018 Boolean value '1.0' is not recognized
+snowmock: ERR SNOWMOCK-0001 0A000 a FLOAT after a BOOLEAN
+
+> SELECT column1 FROM VALUES (TRUE), (-1)
+ERR 100037 22018 Boolean value '-1' is not recognized
+
+> SELECT column1 FROM VALUES ('yes'), (TRUE), (1)
+ERR 100038 22018 Numeric value 'yes' is not recognized
+snowmock: ERR SNOWMOCK-0001 0A000 a string, a BOOLEAN and a number
+
+> INSERT INTO ~V (id, s) VALUES (120, 'a'), (121, NULL::INT)
+ERR 100038 22018 DML operation to table ~V failed on column S with error: Numeric value 'a' is not recognized
+
+> INSERT INTO ~V (id, s) VALUES (122, 1), (123, '0.12345678901234567890123456789012345678')
+ERR 100039 22003 DML operation to table ~V failed on column S with error: Numeric value '1' is out of range
+
+> INSERT INTO ~V (id, d, s) VALUES (124, '9999-12-31'::DATE, '9999-12-31'::DATE), (125, '2024-07-01 10:00:00'::TIMESTAMP_NTZ, '2024-07-01 10:00:00'::TIMESTAMP_NTZ), (126, '0001-01-01', '0001-01-01')
+[{"#rows inserted":3}]
+
+> INSERT INTO ~V (id, d) VALUES (127, CURRENT_TIMESTAMP()), (128, '9999-12-31'), (129, '9999-12-30'::DATE)
+[{"#rows inserted":3}]
+
+> SELECT id, d, s FROM ~V WHERE id >= 120 AND id <> 127 ORDER BY 1
+[{"D":"9999-12-31","ID":124,"S":"9999-12-31 00:00:00.000"},{"D":"2024-07-01","ID":125,"S":"2024-07-01 10:00:00.000"},{"D":"0001-01-01","ID":126,"S":"0001-01-01 00:00:00.000"},{"D":"9999-12-31","ID":128,"S":null},{"D":"9999-12-30","ID":129,"S":null}]
+
+> INSERT INTO ~V (b, n) VALUES (TRUE, 1), ('yes', 'yes')
+ERR 100038 22018 DML operation to table ~V failed on column N with error: Numeric value 'yes' is not recognized
 
 > CREATE OR REPLACE TABLE ~D (id INT, s STRING DEFAULT 'x', n NUMBER(10,2) DEFAULT 1.5, nn NUMBER(10,4) DEFAULT 5, ts TIMESTAMP_NTZ DEFAULT '2024-01-01'::DATE, tn TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP()::TIMESTAMP_NTZ, d DATE DEFAULT CURRENT_DATE(), nodef STRING, f FLOAT DEFAULT 1, l TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP(), b BOOLEAN DEFAULT TRUE)
 ok

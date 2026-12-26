@@ -828,12 +828,23 @@ pub(crate) fn set_cell_value(cell: &mut Expr, value: Expr) {
     }
 }
 
+fn unsigned(text: &str) -> &str {
+    text.strip_prefix(['-', '+']).unwrap_or(text)
+}
+
+/// Whether a string constant is just a number, but one with more digits than a
+/// `NUMBER` has.
+#[must_use]
+pub fn is_long_number(text: &str) -> bool {
+    is_number(unsigned(text)) && canonical_number(unsigned(text)).is_none()
+}
+
 /// The digits and the decimal places of the number that a string constant is:
-/// `'1.50'` is a `NUMBER(2,1)`. `None` for a string that isn't just a number.
+/// `'1.50'` is a `NUMBER(2,1)`. `None` for a string that isn't just a number,
+/// or for one that [`is_long_number`].
 #[must_use]
 pub fn number_in_text(text: &str) -> Option<(u8, u8)> {
-    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
-    let (digits, scale) = canonical_number(digits)?;
+    let (digits, scale) = canonical_number(unsigned(text))?;
     let precision = digits.len().max(if scale > 0 { scale + 1 } else { 1 });
     let precision = precision.min(MAX_PRECISION);
     Some((u8::try_from(precision).ok()?, u8::try_from(scale).ok()?))
