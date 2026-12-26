@@ -719,6 +719,7 @@ mod conformance {
         grants_follow_objects(store);
         grants_go_with_containers(store);
         a_new_object_has_no_old_grants(store);
+        grants_wait_for_undrop(store);
         ownership(store);
     }
 
@@ -998,9 +999,65 @@ mod conformance {
         store.drop_database("GDB2").unwrap();
     }
 
+    /// Each dropped version keeps its own grants, which follow the roles that hold them.
+    fn grants_wait_for_undrop(store: &dyn MetadataStore) {
+        let at = Timestamp::from_micros;
+        let read = |on: &ObjectKey, role: &str| {
+            let on = Securable::Object(on.clone());
+            store.grant(vec![granted("READ", on, role)]).unwrap();
+        };
+        store.create_database(db("UDB"), CreateMode::Fail).unwrap();
+        store
+            .create_schema(schema("UDB", "S"), CreateMode::Fail)
+            .unwrap();
+        for role in ["U1", "U2"] {
+            let role = object("ROLE", None, None, role, 1);
+            store.create_object(role, CreateMode::Fail).unwrap();
+        }
+        let first = object("STAGE", Some("UDB"), Some("S"), "ST", 1);
+        let second = object("STAGE", Some("UDB"), Some("S"), "ST", 2);
+        store
+            .create_object(first.clone(), CreateMode::Fail)
+            .unwrap();
+        for role in ["U1", "U2", "U3"] {
+            read(&first.key, role);
+        }
+        store
+            .create_object(second.clone(), CreateMode::Replace)
+            .unwrap();
+        assert_eq!(held(store, "U1"), Vec::<String>::new());
+        read(&second.key, "U1");
+        store.drop_object(&second.key, at(3)).unwrap();
+
+        // While both are dropped: a role gets another name, and one is dropped and
+        // made again.
+        let one = object("ROLE", None, None, "U1", 1);
+        let new = object("ROLE", None, None, "U1NEW", 1);
+        store.update_object(&one.key, new).unwrap();
+        let two = object("ROLE", None, None, "U2", 1);
+        store.drop_object(&two.key, at(4)).unwrap();
+        store.create_object(two, CreateMode::Fail).unwrap();
+        // Not on the version that comes back.
+        read(&second.key, "U3");
+
+        let of_all = || ["U1", "U1NEW", "U2", "U3"].map(|role| held(store, role).len());
+        store.undrop_object(&second.key).unwrap();
+        assert_eq!(of_all(), [0, 1, 0, 0]);
+        let mut away = second.clone();
+        away.key.name = "AWAY".into();
+        store.update_object(&second.key, away).unwrap();
+        store.undrop_object(&first.key).unwrap();
+        assert_eq!(of_all(), [0, 2, 0, 1]);
+
+        // A dropped database takes what is in it for good.
+        store.drop_object(&first.key, at(5)).unwrap();
+        store.drop_database("UDB").unwrap();
+        assert_eq!(of_all(), [0, 0, 0, 0]);
+    }
+
     fn grants_follow_objects(store: &dyn MetadataStore) {
-        // An object's grants go with it and do not come back with UNDROP; a
-        // renamed object keeps them.
+        // An object's grants go with it and come back with UNDROP; a renamed
+        // object keeps them.
         let stage = object("STAGE", Some("GDB"), Some("S"), "ST", 7);
         let mut moved = stage.clone();
         moved.key.name = "ST2".into();
@@ -1009,8 +1066,9 @@ mod conformance {
         store
             .drop_object(&moved.key, Timestamp::from_micros(8))
             .unwrap();
-        store.undrop_object(&moved.key).unwrap();
         assert_eq!(held(store, "FR").len(), 7);
+        store.undrop_object(&moved.key).unwrap();
+        assert_eq!(held(store, "FR")[7], "USAGE on STAGE GDB.S.ST2");
 
         // A role's grants, and the grants of the role to others, go with it; a
         // renamed role and a renamed user keep theirs.
@@ -1132,6 +1190,49 @@ mod conformance {
             store.table("P", "S", "T").unwrap(),
             Some(table("P", "S", "T"))
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_keeps_the_grants_of_dropped_objects() {
+        let dir = std::env::temp_dir().join(format!("snowmock-undrop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("metadata.sqlite3");
+        let _ = std::fs::remove_file(&path);
+        let stage = object("STAGE", Some("D"), Some("S"), "ST", 1);
+        let on = Securable::Object(stage.key.clone());
+        {
+            let store = SqliteStore::open(&path).unwrap();
+            store.create_database(db("D"), CreateMode::Fail).unwrap();
+            store
+                .create_schema(schema("D", "S"), CreateMode::Fail)
+                .unwrap();
+            store
+                .create_object(stage.clone(), CreateMode::Fail)
+                .unwrap();
+            store.grant(vec![granted("READ", on, "G")]).unwrap();
+            store
+                .drop_object(&stage.key, Timestamp::from_micros(2))
+                .unwrap();
+        }
+        let kept = || -> i64 {
+            let file = rusqlite::Connection::open(&path).unwrap();
+            let count = "SELECT count(*) FROM dropped_grants";
+            file.query_row(count, [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(kept(), 1);
+        let store = SqliteStore::open(&path).unwrap();
+        assert_eq!(held(&store, "G"), Vec::<String>::new());
+        store.undrop_object(&stage.key).unwrap();
+        assert_eq!(held(&store, "G"), ["READ on STAGE D.S.ST"]);
+        assert_eq!(kept(), 0);
+        store
+            .drop_object(&stage.key, Timestamp::from_micros(3))
+            .unwrap();
+        assert_eq!(kept(), 1);
+        store.drop_schema("D", "S").unwrap();
+        assert_eq!(kept(), 0);
+        drop(store);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

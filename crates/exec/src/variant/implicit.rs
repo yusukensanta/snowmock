@@ -127,6 +127,25 @@ const TEXT: &[(&str, &[usize])] = &[
     ("lpad", &[1]),
     ("ltrim", &[]),
     ("md5", &[]),
+    ("md5_binary", &[]),
+    ("md5_number_lower64", &[]),
+    ("md5_number_upper64", &[]),
+    ("sha1", &[]),
+    ("sha1_binary", &[]),
+    ("sha2", &[1]),
+    ("sha2_binary", &[1]),
+    ("hex_encode", &[1]),
+    ("hex_decode_string", &[]),
+    ("hex_decode_binary", &[]),
+    ("try_hex_decode_string", &[]),
+    ("try_hex_decode_binary", &[]),
+    ("base64_encode", &[1]),
+    ("base64_decode_string", &[]),
+    ("base64_decode_binary", &[]),
+    ("try_base64_decode_string", &[]),
+    ("try_base64_decode_binary", &[]),
+    ("soundex", &[]),
+    ("insert", &[1, 2]),
     ("octet_length", &[]),
     ("regexp_count", &[2]),
     ("regexp_instr", &[2, 3, 4]),
@@ -534,7 +553,7 @@ fn every_column(args: &[Expr], schema: &DFSchema) -> Option<Vec<Expr>> {
     Some(
         schema
             .iter()
-            .filter(|(table, _)| of_table(*table))
+            .filter(|(table, field)| of_table(*table) && !snowmock_sql::is_own_column(field.name()))
             .flat_map(|(table, field)| {
                 let name = snowmock_sql::column_name(field.name()).to_string();
                 [lit(name), Expr::Column(Column::from((table, field)))]

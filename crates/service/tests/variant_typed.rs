@@ -1100,3 +1100,35 @@ fn seq_numbers_the_input_of_each_call() {
         ),
     ]);
 }
+
+/// Recorded 2026-12-26: the output format of the reading session, in its zone.
+#[test]
+fn a_timestamp_ltz_has_the_format_and_the_zone_of_the_session_that_reads_it() {
+    let (svc, t) = session();
+    for sql in [
+        "create table lz (v variant, a array)",
+        "insert into lz select '2024-07-01 12:00:00 +0000'::timestamp_ltz::variant, array_construct('2024-07-01 12:00:00 +0000'::timestamp_ltz)",
+        "alter session set timezone = 'Asia/Tokyo', timestamp_ltz_output_format = 'YYYY/MM/DD HH24:MI TZH:TZM'",
+    ] {
+        svc.execute(&t, sql).unwrap();
+    }
+    let at = "2024/07/01 21:00 +09:00";
+    for (sql, want) in [
+        ("select v, a from lz", format!("\"{at}\"|[\"{at}\"]")),
+        (
+            "select v::varchar, to_json(a), array_to_string(a, ','), v || '!' from lz",
+            format!("{at}|[\"{at}\"]|{at}|{at}!"),
+        ),
+        (
+            "select v = '2024/07/01 21:00 +09:00', split(v, ' ')[1]::varchar from lz",
+            "T|21:00".to_string(),
+        ),
+    ] {
+        assert_eq!(answer(&svc, &t, sql), want, "{sql}");
+    }
+    // Written to a column of text.
+    svc.execute(&t, "create table texts (s varchar)").unwrap();
+    svc.execute(&t, "insert into texts select v from lz")
+        .unwrap();
+    assert_eq!(answer(&svc, &t, "select s from texts"), at);
+}

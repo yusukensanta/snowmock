@@ -32,6 +32,7 @@ mod json_recorded;
 mod lateral;
 mod object_agg;
 mod path;
+mod printed;
 mod rewrite;
 mod split_to_table;
 pub(crate) mod typed;
@@ -47,6 +48,8 @@ use datafusion::logical_expr::ScalarUDF;
 use datafusion::logical_expr::planner::ExprPlanner;
 use datafusion::prelude::{DataFrame, SessionContext};
 use snowmock_core::{SfError, SfResult, SfType};
+
+use crate::session_formats::Storing;
 
 pub(crate) use rewrite::rewrite;
 
@@ -285,14 +288,22 @@ pub(crate) fn store(kind: Kind, from: &ArrayRef, constant: bool) -> SfResult<Opt
     Ok(None)
 }
 
+pub(crate) use functions::set_format;
+pub(crate) use printed::{print_arguments, printed_column};
+
 /// The values of a `VARIANT` column as text for a column of the type `ty`,
 /// which the engine then converts like a string written to it. `to` is its
 /// engine type.
-pub(crate) fn read_as(from: &ArrayRef, to: &DataType, ty: SfType, zone: Tz) -> SfResult<ArrayRef> {
+pub(crate) fn read_as(
+    from: &ArrayRef,
+    to: &DataType,
+    ty: SfType,
+    storing: &Storing,
+) -> SfResult<ArrayRef> {
     let Some(target) = rewrite::target(to) else {
         return Err(SfError::not_supported(format!(
             "writing a VARIANT to a {ty} column without a cast"
         )));
     };
-    functions::read_as(from, target, ty, zone)
+    functions::read_as(from, target, ty, storing)
 }

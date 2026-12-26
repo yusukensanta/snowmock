@@ -30,6 +30,8 @@ use datafusion::prelude::lit;
 use snowmock_core::{SfError, SfResult, SfType, Value};
 
 use crate::detect;
+use crate::format_funcs::{self, Target};
+use crate::session_formats::{OWN_TEXT, Storing};
 use crate::timestamp_tz::is_timestamp_tz;
 
 use super::arrays::invalid_types;
@@ -114,6 +116,7 @@ fn call(which: Which, args: Vec<Expr>) -> Expr {
 }
 
 /// A call of `snowmock_variant_scalar` over `value` for a cast to `target`.
+/// [`set_format`] can add the session's format for that type.
 pub(super) fn scalar_call(value: Expr, target: &str) -> Expr {
     call(Which::Scalar, vec![value, lit(target), lit(DEFAULT_ZONE)])
 }
@@ -147,7 +150,46 @@ pub(super) fn set_zone(f: &mut ScalarFunction, zone: &str) -> bool {
     changed
 }
 
-fn sf(e: SfError) -> DataFusionError {
+/// Gives a call of `snowmock_variant_scalar` the format that the session has
+/// for its type, which `input` knows, unless it has one. Whether it is such a
+/// call and has one now.
+pub(crate) fn set_format(
+    f: &mut ScalarFunction,
+    input: impl FnOnce(Target) -> Option<String>,
+) -> bool {
+    if f.func.name() != SCALAR || f.args.len() != 3 {
+        return false;
+    }
+    let target = constant_text(f.args.get(1).and_then(Expr::as_literal)).and_then(temporal);
+    let Some(format) = target.and_then(input) else {
+        return false;
+    };
+    f.args.push(lit(format));
+    true
+}
+
+/// Whether the function `name` writes its first argument as text.
+pub(super) fn writes_text(name: &str, args: &[Expr]) -> bool {
+    match name {
+        TO_JSON | PARSE_JSON => true,
+        SCALAR => constant_text(args.get(1).and_then(Expr::as_literal)) == Some("VARCHAR"),
+        _ => false,
+    }
+}
+
+/// The kind of date or time that a cast to `target` gives.
+fn temporal(target: &str) -> Option<Target> {
+    Some(match target {
+        "DATE" => Target::Date,
+        "TIME" => Target::Time,
+        "TIMESTAMP_NTZ" => Target::Ntz,
+        "TIMESTAMP_LTZ" => Target::Ltz,
+        "TIMESTAMP_TZ" => Target::Tz,
+        _ => return None,
+    })
+}
+
+pub(super) fn sf(e: SfError) -> DataFusionError {
     DataFusionError::External(Box::new(e))
 }
 
@@ -457,9 +499,20 @@ fn too_many_digits(text: &str, precision: u8, scale: u8) -> Option<SfError> {
 }
 
 /// The values of a `VARIANT` column as text for a column of the type `ty`.
-pub(super) fn read_as(from: &ArrayRef, target: &str, ty: SfType, zone: Tz) -> SfResult<ArrayRef> {
+pub(super) fn read_as(
+    from: &ArrayRef,
+    target: &str,
+    ty: SfType,
+    storing: &Storing,
+) -> SfResult<ArrayRef> {
+    let format = temporal(target).and_then(|target| storing.input(target));
     let texts = texts(from, |v| {
-        let Some(text) = scalar(v, target, zone)? else {
+        // Only a value that becomes text is written in a format.
+        let v = match target {
+            "VARCHAR" => v.printed(storing.formats(), storing.zone())?,
+            _ => v,
+        };
+        let Some(text) = scalar(v, target, storing.zone(), format)? else {
             return Ok(None);
         };
         match ty {
@@ -484,9 +537,26 @@ pub(super) fn read_as(from: &ArrayRef, target: &str, ty: SfType, zone: Tz) -> Sf
     Ok(Arc::new(texts))
 }
 
-/// The text of `value` for a cast to `target` (`None`: SQL NULL).
-fn scalar(mut value: Json, target: &str, zone: Tz) -> SfResult<Option<String>> {
+/// The text of `value` for a cast to `target` (`None`: SQL NULL). A date or
+/// time is read in the session's `format`, if it has one.
+fn scalar(
+    mut value: Json,
+    target: &str,
+    zone: Tz,
+    format: Option<&str>,
+) -> SfResult<Option<String>> {
     value.show_in(zone);
+    if let (Json::String(text), Some(target_kind), Some(format)) =
+        (&value, temporal(target), format)
+    {
+        let read = format_funcs::own_text(target_kind, text, format);
+        return read.map(Some).ok_or_else(|| failed_cast(&value, target));
+    }
+    if format.is_some() && matches!(value, Json::Typed(_) | Json::Number(_)) {
+        // The format is for strings.
+        let text = scalar(value, target, zone, None)?;
+        return Ok(text.map(|text| format!("{OWN_TEXT}{text}")));
+    }
     let fits = |n: Number| match n {
         Number::Fixed { unscaled, .. } => unscaled.unsigned_abs() < 10u128.pow(38),
         Number::Double(v) => v.abs() < 1e38,
@@ -553,7 +623,7 @@ impl Function {
         let (least, most) = match self.which {
             Which::ParseJson => (1, 2),
             Which::Ltz => (2, 2),
-            Which::Scalar => (3, 3),
+            Which::Scalar => (3, 4),
             Which::Cell => (4, 4),
             _ => (1, 1),
         };
@@ -693,7 +763,11 @@ impl ScalarUDFImpl for Function {
                     return datafusion::common::internal_err!("{SCALAR} takes constants");
                 };
                 let zone = crate::ltz::zone(zone)?;
-                Arc::new(texts(&array, |v| scalar(v, target, zone)).map_err(sf)?)
+                let format = match args.args.get(3) {
+                    Some(ColumnarValue::Scalar(s)) => constant_text(Some(s)),
+                    _ => None,
+                };
+                Arc::new(texts(&array, |v| scalar(v, target, zone, format)).map_err(sf)?)
             }
         };
         Ok(ColumnarValue::Array(out))

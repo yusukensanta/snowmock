@@ -1,0 +1,214 @@
+//! Function calls as Snowflake answered them: every call of
+//! `tests/recorded_calls/*.txt` runs again here, and its value, type or error has
+//! to be the recorded one.
+//!
+//! A line is `<call> => <answer>`: the call's value as text for each row of the
+//! table that [`TABLE`] makes, `-` for NULL, and what `SYSTEM$TYPEOF` says of its
+//! type; or `ERR <code> <SQLSTATE> <message>`, with `\n` for a line feed
+//! and `\r` for a carriage return. The
+//! place of an error is not compared, and nor are the arguments in the brackets
+//! of a message about their number. Where snowmock answers something else,
+//! `snowmock: ` and its answer are on the next line: these are the known
+//! differences.
+//!
+//! Recorded on 2026-12-26 against Snowflake, in a block that ran
+//! `SELECT <call> r` over the table for each.
+//! `SNOWMOCK_RECORDED=print` prints every difference instead of failing.
+
+#![allow(clippy::unwrap_used)]
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use snowmock_core::{SfType, Timestamp, Value, VirtualClock};
+use snowmock_service::{Credentials, RequestedContext, Service};
+
+const TABLE: [&str; 3] = [
+    "create database d",
+    "create table k (id int, u varchar(5), b binary(8), n int, f float, d date, t timestamp_ntz, \
+     o boolean, v variant, m varchar)",
+    "insert into k select column1, column2, column3, column4, column5, column6, column7, column8, \
+     parse_json(column9), null from values \
+     (1, 'ab', x'0102FF', 256, 1.5, '2024-05-17'::date, '2024-05-17 10:11:12'::timestamp_ntz, true, \
+     '{\"a\":1}'), (2, null, null, null, null, null, null, null, null), \
+     (3, '', x'', 224, 0, '1970-01-01'::date, '1970-01-01'::timestamp_ntz, false, '\"ab\"')",
+];
+
+fn json_text(text: &str) -> String {
+    let mut out = String::from('"');
+    for c in text.chars() {
+        match c {
+            '"' | '\\' => out.extend(['\\', c]),
+            '\n' => out.push_str("\\n"),
+            c if u32::from(c) < 32 => write!(out, "\\u{:04x}", u32::from(c)).unwrap(),
+            c => out.push(c),
+        }
+    }
+    out + "\""
+}
+
+/// `ty` as `SYSTEM$TYPEOF` writes it, without how the values are stored.
+fn type_of(ty: SfType) -> String {
+    match ty {
+        SfType::Varchar {
+            length: 134_217_728,
+        } => "VARCHAR".into(),
+        SfType::Binary { length: 67_108_864 } => "BINARY".into(),
+        ty => ty.to_string(),
+    }
+}
+
+/// The part of a recorded type that [`type_of`] gives.
+fn recorded_type(answer: &str) -> String {
+    let answer = answer
+        .replace("VARCHAR(134217728)[", "VARCHAR[")
+        .replace("BINARY(67108864)[", "BINARY[");
+    match (answer.starts_with('['), answer.rfind('[')) {
+        (true, Some(at)) if at > 0 => answer[..at].to_string(),
+        _ => answer,
+    }
+}
+
+/// An error's text without the parts that aren't compared.
+fn compared(answer: &str) -> String {
+    let mut text = answer.to_string();
+    if text.starts_with("ERR SNOWMOCK-") {
+        // The engine's own words, which an update of it can change.
+        let end = text.find(' ').map_or(0, |at| at + 1);
+        text.truncate(text[end..].find(' ').map_or(text.len(), |at| end + at));
+    }
+    if let Some(at) = text.find("error line ") {
+        let rest = &text[at..];
+        let end = rest.find("\\n").unwrap_or(rest.len());
+        text.replace_range(at..at + end, "error line");
+    }
+    if let Some(start) = text.find("arguments for function [") {
+        let name = start + "arguments for function [".len();
+        if let (Some(open), Some(close)) = (text[name..].find('('), text.rfind(']'))
+            && name + open < close
+        {
+            text.replace_range(name + open..close, "");
+        }
+    }
+    text
+}
+
+fn answer(svc: &Service, token: &str, call: &str) -> String {
+    let error = |e: snowmock_core::SfError| {
+        let code = e.code.trim_start_matches('0');
+        format!("ERR {code} {} {}", e.sqlstate, e.message)
+            .replace('\n', "\\n")
+            .replace('\r', "\\r")
+    };
+    let ty = match svc.execute(token, &format!("select {call} r from d.public.k")) {
+        Ok(out) => out.columns[0].ty,
+        Err(e) => return error(e.error),
+    };
+    let texts = format!("select ({call})::varchar r from d.public.k order by id");
+    let rows = match svc.execute(token, &texts) {
+        Ok(out) => out.rows,
+        Err(e) => return error(e.error),
+    };
+    let values: Vec<_> = rows
+        .iter()
+        .map(|row| match &row[0] {
+            Value::Null => json_text("-"),
+            Value::Text(text) => json_text(text),
+            other => panic!("{call}: {other:?}"),
+        })
+        .collect();
+    format!("[{}] {}", values.join(","), type_of(ty))
+}
+
+fn session() -> (Service, String) {
+    let clock = Arc::new(VirtualClock::starting_at(Timestamp::from_micros(0)));
+    let svc = Service::new(clock);
+    let credentials = Credentials {
+        account: Some("acme".into()),
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    (svc, token)
+}
+
+fn replay(name: &str, script: &str) {
+    let (svc, token) = session();
+    for sql in TABLE {
+        if let Err(e) = svc.execute(&token, sql) {
+            panic!("{sql}: {}", e.error);
+        }
+    }
+    let mut wrong = String::new();
+    let mut lines = script.lines().peekable();
+    while let Some(line) = lines.next() {
+        let (call, recorded) = line.split_once(" => ").unwrap();
+        let recorded = compared(&recorded_type(recorded));
+        let differs = lines.next_if(|l| l.starts_with("snowmock: "));
+        let expected = differs.map_or(recorded.clone(), |l| {
+            compared(&recorded_type(&l["snowmock: ".len()..]))
+        });
+        let got = compared(&answer(&svc, &token, call));
+        if got != expected || (differs.is_some() && got == recorded) {
+            writeln!(wrong, "{line}\nsnowmock: {got}").unwrap();
+        }
+    }
+    if std::env::var("SNOWMOCK_RECORDED").is_ok_and(|v| v == "print") {
+        println!("{wrong}");
+        return;
+    }
+    assert!(wrong.is_empty(), "{name}:\n{wrong}");
+}
+
+#[test]
+fn encodings() {
+    replay("encodings", include_str!("recorded_calls/encodings.txt"));
+}
+
+/// A bind has no value while a statement is described.
+#[test]
+fn a_size_from_a_bind_is_described() {
+    let (svc, token) = session();
+    let described = svc
+        .describe(&token, "select sha2('a', ?)", &BTreeMap::new())
+        .unwrap();
+    assert_eq!(described.columns[0].ty, SfType::Varchar { length: 128 });
+}
+
+/// Recorded: `SHA2` looks at its size for each row.
+#[test]
+fn a_bad_size_is_no_error_without_a_row() {
+    let (svc, token) = session();
+    for size in ["null", "100"] {
+        let from = "from (select 'a' c where 1 = 0)";
+        let out = svc.execute(&token, &format!("select sha2(c, {size}) {from}"));
+        assert!(out.is_ok_and(|out| out.rows.is_empty()), "{size}");
+        let error = svc.execute(&token, &format!("select sha2('a', {size})"));
+        assert_eq!(error.err().unwrap().error.code, "100050", "{size}");
+    }
+}
+
+/// Recorded: line feeds count for the longest string, and `INSERT` of BINARY
+/// has the longest binary value as its limit.
+#[test]
+fn results_that_are_too_long() {
+    let (svc, token) = session();
+    let long = "to_binary(space(40000000), 'utf-8')";
+    for (sql, code, end) in [
+        (
+            "select length(base64_encode(space(50331649), 1))".to_owned(),
+            "100078",
+            "    ...' is too long and would be truncated in 'BASE64_ENCODE'",
+        ),
+        (
+            format!("select length(insert({long}, 1, 0, {long}))"),
+            "100145",
+            "2020...' is too long and would be truncated in 'CONCAT'",
+        ),
+    ] {
+        let error = svc.execute(&token, &sql).err().unwrap().error;
+        assert_eq!(error.code, code, "{sql}");
+        assert!(error.message.ends_with(end), "{sql}: {}", error.message);
+    }
+}

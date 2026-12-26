@@ -7,7 +7,6 @@
 
 use std::sync::Arc;
 
-use arrow::array::timezone::Tz;
 use arrow::array::{Array, ArrayRef, AsArray, StringArray};
 use arrow::datatypes::{
     DataType, Decimal128Type, Field, Float64Type, Time64NanosecondType, TimeUnit,
@@ -16,7 +15,8 @@ use arrow::datatypes::{
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use snowmock_core::{SfError, SfResult, SfType};
 
-use crate::{ColumnSpec, cast, engine_error, ltz, now, sf_type_of, sized, variant};
+use crate::session_formats::{OWN_TEXT, Storing};
+use crate::{ColumnSpec, StatementTime, cast, engine_error, now, sf_type_of, sized, variant};
 
 /// The table that a statement writes to.
 #[derive(Debug, Clone, Default)]
@@ -216,7 +216,12 @@ fn shown(values: &ArrayRef, i: usize) -> String {
         return general(floats.value(i));
     }
     ArrayFormatter::try_new(values.as_ref(), &FormatOptions::default())
-        .map(|f| f.value(i).to_string())
+        .map(|f| {
+            f.value(i)
+                .to_string()
+                .trim_start_matches(OWN_TEXT)
+                .to_string()
+        })
         .unwrap_or_default()
 }
 
@@ -312,9 +317,9 @@ impl Target {
         to: &DataType,
         source: (&Field, &ArrayRef),
         constant: bool,
-        zone: Tz,
+        storing: &Storing,
     ) -> SfResult<ArrayRef> {
-        self.convert(at, to, source, constant, zone, true)
+        self.convert(at, to, source, constant, storing, true)
     }
 
     /// [`Self::stored`]. Without `explain` the error for a value that doesn't
@@ -325,7 +330,7 @@ impl Target {
         to: &DataType,
         (field, from): (&Field, &ArrayRef),
         constant: bool,
-        zone: Tz,
+        storing: &Storing,
         explain: bool,
     ) -> SfResult<ArrayRef> {
         let column = self
@@ -340,7 +345,7 @@ impl Target {
         let read;
         let from = match variant::Kind::of(from.data_type()) {
             Some(variant::Kind::Variant) => {
-                read = variant::read_as(from, to, column.ty, zone)
+                read = variant::read_as(from, to, column.ty, storing)
                     .map_err(|e| self.failed(column, e))?;
                 &read
             }
@@ -352,13 +357,16 @@ impl Target {
             return sized::column_bytes(from, length)
                 .map_err(|e| self.failed(column, engine_error(&e)));
         }
-        let cast = ltz::convert(from, to, zone, false).map_err(|_| {
+        let cast = storing.convert(from, field, to).map_err(|e| {
             if !explain {
                 return SfError::internal("a value that doesn't convert");
             }
-            let error = conversion_error(column, from, |one| {
-                ltz::convert(one, to, zone, false).is_ok()
-            });
+            if to.is_string() {
+                // An output format that isn't supported.
+                return self.failed(column, engine_error(&e));
+            }
+            let error =
+                conversion_error(column, from, |one| storing.convert(one, field, to).is_ok());
             self.failed(column, error)
         })?;
         if let SfType::Varchar { length } = column.ty {
@@ -418,13 +426,13 @@ pub struct Refused {
 /// error leaves out. A semi-structured column isn't checked but for NULL.
 ///
 /// # Errors
-/// An unknown `time_zone`.
+/// An unknown time zone in `time`, whose formats the texts are read in.
 pub fn refused(
     column: &ColumnSpec,
     values: &[Option<String>],
-    time_zone: &str,
+    time: &StatementTime,
 ) -> SfResult<Vec<Refused>> {
-    let zone = ltz::zone(time_zone).map_err(|e| crate::engine_error(&e))?;
+    let storing = Storing::new(time).map_err(|e| engine_error(&e))?;
     let schema = crate::file_schema(std::slice::from_ref(column))?;
     let to = schema.field(0).data_type();
     let target = Target::from(vec![column.clone()]);
@@ -440,13 +448,13 @@ pub fn refused(
             }
             let part = texts.slice(start, len);
             if len > 1 {
-                let whole = target.convert(0, to, (&text, &part), false, zone, false);
+                let whole = target.convert(0, to, (&text, &part), false, &storing, false);
                 if whole.is_err() {
                     let half = len / 2;
                     parts.push((start + half, len - half));
                     parts.push((start, half));
                 }
-            } else if let Err(error) = target.stored(0, to, (&text, &part), false, zone) {
+            } else if let Err(error) = target.stored(0, to, (&text, &part), false, &storing) {
                 found.push(Refused {
                     row: start,
                     error: in_copy(column, error),
@@ -474,7 +482,7 @@ pub(crate) fn refused_parts(
     column: &ColumnSpec,
     field: &Field,
     rows: usize,
-    zone: Tz,
+    storing: &Storing<'_>,
     value: &dyn Fn(usize, usize) -> SfResult<ArrayRef>,
 ) -> SfResult<Vec<Refused>> {
     let schema = crate::file_schema(std::slice::from_ref(column))?;
@@ -487,7 +495,7 @@ pub(crate) fn refused_parts(
             continue;
         }
         let stored = value(start, len)
-            .and_then(|from| target.convert(0, to, (field, &from), false, zone, len == 1));
+            .and_then(|from| target.convert(0, to, (field, &from), false, storing, len == 1));
         match stored {
             Ok(stored) if !column.nullable && stored.null_count() > 0 => {
                 let nulls = (0..len).filter(|&at| stored.is_null(at));

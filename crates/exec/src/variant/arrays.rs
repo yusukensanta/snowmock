@@ -154,6 +154,15 @@ const FUNCTIONS: &[Spec] = &[
     spec("as_real", 1, &[Variant], Float),
 ];
 
+/// The places of the arguments of `name` that it reads as text.
+pub(super) fn text_places(name: &str) -> impl Iterator<Item = usize> {
+    let spec = FUNCTIONS.iter().find(|f| f.name == name);
+    let takes = spec.map_or(&[][..], |f| f.takes).iter().enumerate();
+    takes
+        .filter(|(_, takes)| matches!(takes, Text))
+        .map(|(place, _)| place)
+}
+
 /// Whether `name` is one of the functions.
 pub(super) fn is_ours(name: &str) -> bool {
     FUNCTIONS.iter().any(|f| f.name == name)
