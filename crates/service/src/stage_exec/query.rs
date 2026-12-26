@@ -208,6 +208,7 @@ impl CatalogExec<'_> {
             loads: Vec::new(),
             unseen: None,
             zone: &zone,
+            truncate: false,
         };
         let mut digests: BTreeMap<std::rc::Rc<str>, String> = BTreeMap::new();
         let files = Self::staged_files(read, &stage, &staging)?;

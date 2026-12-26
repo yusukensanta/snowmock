@@ -22,7 +22,6 @@ use arrow::datatypes::{DataType, Int64Type};
 use snowmock_core::{SfError, SfResult};
 use snowmock_storage::PartitionInfo;
 
-use crate::sequence;
 use crate::session_formats::Storing;
 use crate::table::ScanCounter;
 use crate::{
@@ -139,11 +138,11 @@ impl Engine {
             .flat_map(|t| &t.partitions)
             .map(|p| p.row_count)
             .sum();
-        let sequences = self.sequences.clone();
+        let sources = self.sources();
         let plan = async move {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&read, &tables, &counter, &time)?;
-            sequence::register(&ctx, sequences);
+            sources.register(&ctx, &time)?;
             let plan = Plan::new(&ctx, &sql, &time, &[]).await;
             let plan = plan.map_err(ungrouped::in_written_query)?;
             Ok((plan, target, merge, time, counter))

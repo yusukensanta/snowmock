@@ -73,6 +73,7 @@ mod session;
 mod session_functions;
 mod show;
 mod source;
+mod source_names;
 pub mod stage;
 mod staged;
 mod staged_source;
@@ -95,8 +96,9 @@ use snowmock_core::{SfError, SfResult, SfType, Value};
 use sqlparser::ast::{SetExpr, Statement};
 
 pub use calls::{
-    CallValue, Filling, FunctionBody, FunctionCall, PROBE, TABLE_FUNCTION, constant_type_of,
-    default_calls, function_body, is_query_in_brackets, is_script, with_default_calls,
+    BLOCK_FUNCTION, CHANGING_BLOCK_FUNCTION, CallValue, Filling, FunctionBody, FunctionCall, PROBE,
+    TABLE_FUNCTION, constant_type_of, default_calls, function_body, function_of_block,
+    is_query_in_brackets, is_script, with_default_calls,
 };
 pub use cluster::{ClusterKey, KeyColumn, TableOptions};
 pub use connect_by::PATH_FUNCTION;
@@ -1071,7 +1073,9 @@ pub(crate) fn check_functions(tree: &impl crate::walk::Visit) -> SfResult<()> {
     flatten::check(tree)?;
     getnextval::check(tree)?;
     aggregates::check(tree)?;
-    results::check(tree)
+    results::check(tree)?;
+    // After the results, which have their own name in this.
+    source_names::check(tree)
 }
 
 pub(crate) fn not_supported(stmt: &impl std::fmt::Display) -> SfError {

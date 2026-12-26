@@ -366,6 +366,10 @@ enum Entry {
         parts: Vec<Part>,
         /// Whether a join merged it.
         key: bool,
+        /// Whether a `USING` or `NATURAL` join has a column of this name on its
+        /// left side: an unqualified name then means that one. `*`, a qualified
+        /// name and a later join's key still see both (#799).
+        hidden: bool,
     },
     /// The columns of a source that aren't known, less the keys taken from it.
     Rest { source: usize, less: Vec<String> },
@@ -1237,15 +1241,25 @@ impl<'a> Rewriter<'a> {
         for (depth, scope) in self.scopes.iter().enumerate().rev() {
             let mut keys = None;
             let (mut found, mut maybe) = (0, 0);
+            // The one column that isn't hidden, and whether another is.
+            let (mut shown, mut hides) = (None, false);
             for entries in &scope.entries {
                 let here = find(entries, name);
-                found += here.columns.len();
                 maybe += here.maybe.len();
                 for i in here.columns {
-                    if let Entry::Column {
-                        parts, key: true, ..
+                    let Entry::Column {
+                        parts, key, hidden, ..
                     } = &entries[i]
-                    {
+                    else {
+                        continue;
+                    };
+                    if *hidden {
+                        hides = true;
+                        continue;
+                    }
+                    found += 1;
+                    shown = Some(parts);
+                    if *key {
                         keys = Some(parts);
                     }
                 }
@@ -1257,6 +1271,14 @@ impl<'a> Rewriter<'a> {
                 if maybe > 0 {
                     return Err(unknown(name));
                 }
+                return self.value(parts).map(Some).ok_or_else(|| unknown(name));
+            }
+            // The engine would find the hidden column too.
+            if hides
+                && found == 1
+                && maybe == 0
+                && let Some(parts) = shown
+            {
                 return self.value(parts).map(Some).ok_or_else(|| unknown(name));
             }
             if found > 0 {
@@ -1424,6 +1446,7 @@ impl<'a> Rewriter<'a> {
                         column: column.clone(),
                     }],
                     key: false,
+                    hidden: false,
                 })
                 .collect(),
             None => vec![Entry::Rest {
@@ -1690,10 +1713,38 @@ impl<'a> Rewriter<'a> {
                     }
                 },
                 key: true,
+                hidden: false,
             });
         }
+        hide(&left, &mut right);
         merged.extend(left.into_iter().chain(right).flatten());
         Ok((all_of(conditions), merged))
+    }
+}
+
+/// Hides each column of `right` that `left` has once under the same name,
+/// neither of them a key.
+fn hide(left: &[Option<Entry>], right: &mut [Option<Entry>]) {
+    let once = |wanted: &str| {
+        let mut named = left.iter().flatten().filter_map(|entry| match entry {
+            Entry::Column {
+                name, key, hidden, ..
+            } if name == wanted && !*hidden => Some(*key),
+            _ => None,
+        });
+        matches!((named.next(), named.next()), (Some(false), None))
+    };
+    for entry in right.iter_mut().flatten() {
+        if let Entry::Column {
+            name,
+            key: false,
+            hidden,
+            ..
+        } = entry
+            && once(name)
+        {
+            *hidden = true;
+        }
     }
 }
 
@@ -2496,7 +2547,7 @@ mod tests {
             ),
             ("select * from a q join a q using (id)", "002027"),
             ("select * from a q join z q using (id)", "002027"),
-            // Only two written aliases are recorded.
+            // `compile` refuses these with `002027` before this is asked.
             ("select * from a join a using (id)", "SNOWMOCK-0001"),
             ("select * from a join z a using (id)", "SNOWMOCK-0001"),
             (

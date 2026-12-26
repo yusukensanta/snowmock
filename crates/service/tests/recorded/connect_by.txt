@@ -122,3 +122,24 @@ snowmock: ERR SNOWMOCK-0001
 > select object_construct(h.*) as o from ~h as h start with id = 1 connect by parent = prior id
 []
 snowmock: ERR SNOWMOCK-0001
+
+> CREATE TABLE ~bin (id INT, b BINARY)
+ok
+
+> INSERT INTO ~bin SELECT 1, TO_BINARY('FF', 'HEX')
+[{"#rows inserted":1}]
+
+> select id from ~bin start with id = 1 connect by b = prior b
+ERR SNOWMOCK-0001
+
+> CREATE TABLE ~odd (id INT, parent INT, __snowmock_level INT, __snowmock_path VARCHAR)
+ok
+
+> INSERT INTO ~odd VALUES (1, 2, 7, 'z'), (2, 1, 7, 'z'), (3, NULL, 7, 'z'), (4, 3, 7, 'z')
+[{"#rows inserted":4}]
+
+> select id from ~odd start with id = 1 connect by parent = prior id
+ERR SNOWMOCK-0001
+
+> select id, level from ~odd start with id = 3 connect by parent = prior id order by id
+[{"ID":3,"LEVEL":1},{"ID":4,"LEVEL":2}]

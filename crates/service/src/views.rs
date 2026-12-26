@@ -1370,18 +1370,9 @@ mod tests {
         let read = |sql: &str| rows(&svc, &token, sql);
         for (sql, expected) in [
             (
-                "select raw.orders.id, mart.orders.id from raw.orders, mart.orders order by 1, 2",
-                &["1|2", "1|9", "2|2", "2|9"][..],
-            ),
-            (
-                "select raw.orders.id from raw.orders left join mart.orders \
-                 on raw.orders.id = mart.orders.id where mart.orders.id is null",
-                &["1"],
-            ),
-            (
                 "select id from mart.orders where not exists \
                  (select 1 from raw.orders where raw.orders.id = mart.orders.id)",
-                &["9"],
+                &["9"][..],
             ),
             // The nearest FROM decides for a short name.
             (
@@ -1396,15 +1387,6 @@ mod tests {
             (
                 "with orders as (select * from raw.orders) select orders.id from orders order by 1",
                 &["1", "2"],
-            ),
-            (
-                "select mart.items.id, raw.items.id from mart.items, raw.items",
-                &["5|6"],
-            ),
-            ("select * from mart.items, raw.items", &["5|6"]),
-            (
-                "select raw.items.*, shop.mart.items.* from mart.items, raw.items",
-                &["6|5"],
             ),
             (
                 "select raw.orders.* from raw.orders order by raw.orders.id desc limit 1",
@@ -1434,16 +1416,15 @@ mod tests {
             fails(&svc, &token, "select count(orders.*) from raw.orders").code,
             "SNOWMOCK-0001"
         );
-        // A short name that both have isn't guessed.
-        assert_eq!(
-            fails(
-                &svc,
-                &token,
-                "select orders.id from raw.orders, mart.orders"
-            )
-            .code,
-            "SNOWMOCK-0001"
-        );
+        // Two sources of one FROM can't have one name (recorded 2026-12-26).
+        for sql in [
+            "select raw.orders.id, mart.orders.id from raw.orders, mart.orders",
+            "select raw.orders.id from raw.orders left join mart.orders \
+             on raw.orders.id = mart.orders.id",
+            "select mart.items.id, raw.items.id from mart.items, raw.items",
+        ] {
+            assert_eq!(fails(&svc, &token, sql).code, "002027", "{sql}");
+        }
     }
 
     #[test]
@@ -1454,7 +1435,7 @@ mod tests {
             &svc,
             &token,
             "insert into mart.orders select raw.orders.id, raw.orders.n from raw.orders \
-             left join mart.orders on raw.orders.id = mart.orders.id where mart.orders.id is null",
+             left join mart.orders m on raw.orders.id = m.id where m.id is null",
         );
         assert_eq!(
             read("select id from mart.orders order by 1"),

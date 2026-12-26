@@ -1030,6 +1030,40 @@ pub fn is_script(text: &str) -> bool {
         && ["BEGIN", "DECLARE"].contains(&word.value.to_ascii_uppercase().as_str()))
 }
 
+/// The engine function that runs a [`function_of_block`].
+pub const BLOCK_FUNCTION: &str = "snowmock_block_function";
+
+/// [`BLOCK_FUNCTION`] for a block that can give another value each time, for example with
+/// `RANDOM()`. Such a call must not be written twice.
+pub const CHANGING_BLOCK_FUNCTION: &str = "snowmock_changing_block_function";
+
+/// The body in SQL of a function whose own is a block: a call of [`BLOCK_FUNCTION`] with
+/// `function`, which the engine hands to whatever runs it, and the parameters, each a name
+/// and the type that a call casts it to.
+#[must_use]
+pub fn function_of_block(
+    function: &str,
+    returns: &str,
+    parameters: &[(String, Option<String>)],
+    changes: bool,
+) -> String {
+    let literal = |text: &str| format!("'{}'", text.replace('\\', "\\\\").replace('\'', "''"));
+    let mut args = vec![literal(function), literal(returns)];
+    args.extend(parameters.iter().map(|(name, ty)| {
+        let name = format!("\"{}\"", name.replace('"', "\"\""));
+        match ty {
+            Some(ty) => format!("CAST({name} AS {ty})"),
+            None => name,
+        }
+    }));
+    let name = if changes {
+        CHANGING_BLOCK_FUNCTION
+    } else {
+        BLOCK_FUNCTION
+    };
+    format!("CAST({name}({}) AS {returns})", args.join(", "))
+}
+
 fn wrong_body(detail: &str) -> SfError {
     SfError::new(
         "001003",
