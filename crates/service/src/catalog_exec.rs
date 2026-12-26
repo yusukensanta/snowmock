@@ -1939,6 +1939,7 @@ impl CatalogExec<'_> {
             ));
         }
         let filled = partitions.iter().any(|p| p.row_count > 0);
+        column.added_to_rows = filled;
         // A value of its own for each row can't be given to rows
         // already there (recorded 2026-12-25).
         self.no_functions(column)?;

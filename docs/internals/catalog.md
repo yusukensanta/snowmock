@@ -161,7 +161,7 @@ A list of changes of columns (`ALTER` or `MODIFY`, in brackets or not) is made a
 
 - `SET NOT NULL` (also `NOT NULL`) is `001471` over a column with a NULL, `DROP NOT NULL` takes it away, also from a primary key. A change that has nothing to do says so in the status.
 - A type changes in the length of a text (`040050` when it would shrink) and the precision of a number (`040051` when a value doesn't fit, `040052` for another scale). Another type is `002108`.
-- `DROP DEFAULT` takes the default, or the identity, away. Rows written before the column was added keep the value they had from it.
+- `DROP DEFAULT` takes the default, or the identity, away. A column that `ADD COLUMN` added to a table with rows keeps both: `001484`, also without a default and after the rows are deleted.
 - `SET DEFAULT` is `000002`.
 
 ## Differences
