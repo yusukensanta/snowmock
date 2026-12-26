@@ -134,7 +134,7 @@ Ctrl-C, SIGTERM or a lost connection. The statements that do so are printed
 first, and again if they fail. The role of the connection must be allowed to
 create roles and databases (`ACCOUNTADMIN`), and the warehouse is checked as
 `record.py` does. `--part stages`, `--part session`,
-`--part binds` and `--part grants` record one part alone; only the last creates
+`--part binds`, `--part staged-binds` and `--part grants` record one part alone; only the last creates
 roles. The part `session` connects a second time, so a login in the browser is
 asked for twice.
 
