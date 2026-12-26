@@ -23,10 +23,13 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::ops::ControlFlow;
 
 use snowmock_core::{Ident, SfError, SfResult};
+use sqlparser::ast::Expr;
 
 use crate::names::ObjName;
+use crate::walk::visit_expressions;
 use crate::{Compiled, limits};
 
 pub(crate) mod source;
@@ -929,6 +932,27 @@ fn quoted_field(s: &mut Scanner<'_>) -> Option<usize> {
     })
 }
 
+/// The fields that `expr` names as columns `"$<n>"`. Only the parsed expression
+/// tells them from an element's name (`$1:"$2"`) and from an alias.
+fn quoted_fields(expr: &Expr) -> BTreeSet<usize> {
+    let mut fields = BTreeSet::new();
+    let _ = visit_expressions(expr, |expr| {
+        let name = match expr {
+            Expr::Identifier(name) => Some(name),
+            Expr::CompoundIdentifier(names) => names.last(),
+            _ => None,
+        };
+        let digits = name
+            .filter(|name| name.quote_style == Some('"'))
+            .and_then(|name| name.value.strip_prefix('$'))
+            .filter(|digits| !digits.starts_with('0'));
+        let field: Option<usize> = digits.and_then(|digits| digits.parse().ok());
+        fields.extend(field.filter(|n| *n <= MAX_FIELD));
+        ControlFlow::<()>::Continue(())
+    });
+    fields
+}
+
 /// The highest `n` of a field `$<n>` (recorded 2026-12-25).
 pub(crate) const MAX_FIELD: usize = 4096;
 
@@ -953,14 +977,7 @@ fn copy_item(s: &mut Scanner<'_>) -> SfResult<(CopyItem, bool)> {
         }
         let start = s.pos;
         let digits = |rest: &str| rest.starts_with(|c: char| c.is_ascii_digit());
-        // Not the alias of an item: `$1 AS "$3"` reads one field.
-        let alias = (text.split_whitespace().next_back())
-            .is_some_and(|word| word.eq_ignore_ascii_case("AS"));
-        if let Some(n) = (!alias).then(|| quoted_field(s)).flatten() {
-            let _ = write!(text, "\"${n}\"");
-            reads.insert(n);
-            inside = false;
-        } else if s.rest().strip_prefix('$').is_some_and(digits) {
+        if s.rest().strip_prefix('$').is_some_and(digits) {
             s.bump();
             let n = s.take_while(|c| c.is_ascii_digit());
             let _ = write!(text, "\"${n}\"");
@@ -1012,11 +1029,14 @@ fn copy_item(s: &mut Scanner<'_>) -> SfResult<(CopyItem, bool)> {
             };
             if let Some(more) = more {
                 let expr = limits::unnamed_item(&text)?;
-                // `*` would stand for whatever snowmock has read of the files.
-                if limits::parse_expr(&expr).is_ok_and(|e| crate::star::is_in(&e)) {
-                    return Err(SfError::not_supported(
-                        "a * as the argument of a function in a COPY transformation",
-                    ));
+                if let Ok(parsed) = limits::parse_expr(&expr) {
+                    // `*` would stand for whatever snowmock has read of the files.
+                    if crate::star::is_in(&parsed) {
+                        return Err(SfError::not_supported(
+                            "a * as the argument of a function in a COPY transformation",
+                        ));
+                    }
+                    reads.extend(quoted_fields(&parsed));
                 }
                 return Ok((CopyItem { expr, reads, field }, more));
             }
@@ -1488,12 +1508,21 @@ mod tests {
         ] {
             assert_eq!(copy(quoted), copy(plain), "{quoted}");
         }
-        // An alias of that name reads no field.
-        let Compiled::CopyInto(aliased) = copy("$1 as \"$3\"") else {
-            panic!("not a COPY");
-        };
-        let items = aliased.select.unwrap_or_default();
-        assert_eq!(items[0].reads, BTreeSet::from([1]));
+        // An alias or an element of that name reads no field.
+        for item in [
+            "$1 as \"$3\"",
+            "$1 \"$3\"",
+            "upper($1)as \"$3\"",
+            "$1:\"$3\"",
+            "$1:a.\"$3\"",
+            "upper($1:\"$3\") \"$4\"",
+        ] {
+            let Compiled::CopyInto(copied) = copy(item) else {
+                panic!("not a COPY");
+            };
+            let items = copied.select.unwrap_or_default();
+            assert_eq!(items[0].reads, BTreeSet::from([1]), "{item}");
+        }
     }
 
     #[test]
