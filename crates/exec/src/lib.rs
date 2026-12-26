@@ -90,6 +90,7 @@ mod number_format;
 mod number_funcs;
 mod number_text;
 mod on_subqueries;
+mod order_by_all;
 mod outer_refs;
 mod per_row;
 mod percentile;
@@ -1254,7 +1255,7 @@ async fn plan(
         .execution_props()
         .query_execution_start_time;
     let parse = async || {
-        let mut planned = match ctx.sql(sql).await {
+        let mut planned = match order_by_all::sql(ctx, sql).await {
             Err(e) => variant::plan_again(ctx, sql, e).await,
             planned => planned,
         };
