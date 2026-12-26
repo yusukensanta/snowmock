@@ -44,6 +44,7 @@ mod domains;
 mod encodings;
 mod events;
 mod exact_statistics;
+mod float_step;
 mod format_funcs;
 mod formats;
 mod grand_totals;

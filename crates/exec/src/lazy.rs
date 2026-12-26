@@ -840,7 +840,7 @@ fn between(count: usize, evaluate: Evaluate) -> Result<ColumnarValue> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used)]
 
     use std::cell::Cell;
@@ -943,7 +943,7 @@ mod tests {
 
     /// The most nodes that the expressions of a plan for `sql` have after any rule, and
     /// the most columns that the engine reads to tell the type of them.
-    async fn work(sql: &str) -> (usize, usize) {
+    pub(crate) async fn work(sql: &str) -> (usize, usize) {
         let ctx = crate::tests::empty_context();
         let (state, plan) = crate::plan(&ctx, &rewritten(sql), &crate::tests::utc(), &[])
             .await
