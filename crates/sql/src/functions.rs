@@ -153,7 +153,10 @@ pub(crate) fn refuse_unknown(function: &mut Function) {
             *id = Ident::new(name);
         }
     }
+    // The engine has aggregates of these names, which Snowflake doesn't.
+    let two_numbers = ["bit_and", "bit_or", "bit_xor"].contains(&id.value.as_str());
     let form = match (is_function(&id.value), &function.over) {
+        (true, Some(_)) if two_numbers => WINDOW,
         (true, None) if WINDOW_ONLY.contains(&id.value.as_str()) => NO_WINDOW,
         (true, _) => return,
         (false, None) => CALL,

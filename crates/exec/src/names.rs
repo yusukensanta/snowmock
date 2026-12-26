@@ -5,14 +5,12 @@
 //! fails first: `datepart(year, d)` reports `YEAR` (recorded on Snowflake, #384).
 //!
 //! `BIT_AND`, `BIT_OR` and `BIT_XOR` take two numbers there and are aggregates in
-//! the engine.
+//! the engine. [`crate::bitwise`] takes their names.
 
 use arrow::datatypes::DataType;
 use datafusion::common::{DFSchema, internal_err};
 use datafusion::error::Result;
-use datafusion::logical_expr::planner::{
-    ExprPlanner, PlannerResult, RawAggregateExpr, RawScalarExpr, RawWindowExpr,
-};
+use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
@@ -79,12 +77,6 @@ impl ScalarUDFImpl for Unknown {
     }
 }
 
-/// Whether the engine has `name` as an aggregate and Snowflake as a function of two
-/// numbers.
-fn takes_two_numbers(name: &str) -> bool {
-    ["bit_and", "bit_or", "bit_xor"].contains(&name)
-}
-
 #[derive(Debug)]
 pub(crate) struct Planner;
 
@@ -94,6 +86,19 @@ impl ExprPlanner for Planner {
         expr: RawScalarExpr,
         schema: &DFSchema,
     ) -> Result<PlannerResult<RawScalarExpr>> {
+        // With one argument Snowflake shows it (recorded, #384).
+        let name = expr.func.name();
+        if let ([arg], "bit_and" | "bit_or" | "bit_xor") = (expr.args.as_slice(), name) {
+            let call = format!("{}({})", name.to_ascii_uppercase(), written(arg));
+            return Err(sf(SfError::new(
+                "000938",
+                "22023",
+                format!(
+                    "SQL compilation error: error line 0 at position 0\n\
+                     not enough arguments for function [{call}], expected 2, got 1"
+                ),
+            )));
+        }
         if expr.func.name() != snowmock_sql::UNKNOWN {
             return Ok(PlannerResult::Original(expr));
         }
@@ -122,29 +127,6 @@ impl ExprPlanner for Planner {
             ),
             _ => snowmock_sql::unknown_function(name),
         }))
-    }
-
-    fn plan_aggregate(&self, expr: RawAggregateExpr) -> Result<PlannerResult<RawAggregateExpr>> {
-        let ([arg], true) = (expr.args.as_slice(), takes_two_numbers(expr.func.name())) else {
-            return Ok(PlannerResult::Original(expr));
-        };
-        let name = expr.func.name().to_ascii_uppercase();
-        let call = format!("{name}({})", written(arg));
-        Err(sf(SfError::new(
-            "000938",
-            "22023",
-            format!(
-                "SQL compilation error: error line 0 at position 0\n\
-                 not enough arguments for function [{call}], expected 2, got 1"
-            ),
-        )))
-    }
-
-    fn plan_window(&self, expr: RawWindowExpr) -> Result<PlannerResult<RawWindowExpr>> {
-        if takes_two_numbers(expr.func_def.name()) {
-            return Err(sf(no_window_function(expr.func_def.name())));
-        }
-        Ok(PlannerResult::Original(expr))
     }
 }
 

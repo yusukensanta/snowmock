@@ -167,7 +167,9 @@ pub(crate) fn binary_length_of(expr: &Expr, schema: &DFSchema) -> Result<Option<
             .first()
             .map(|a| binary_length(a, schema).map(Width::Binary))
             .transpose()?,
-        "lpad" | "rpad" => Some(Width::Binary(UNBOUNDED_BINARY)),
+        "lpad" | "rpad" | "bitand" | "bitor" | "bitxor" | "bitnot" | "bitshiftleft"
+        | "bitshiftright" | "bit_and" | "bit_or" | "bit_xor" | "bit_not" | "bit_shiftleft"
+        | "bit_shiftright" => Some(Width::Binary(UNBOUNDED_BINARY)),
         "insert" => {
             let of = |i: usize| {
                 args.get(i)
@@ -240,12 +242,20 @@ fn length_of(expr: &Expr, schema: &DFSchema) -> Result<Option<u32>> {
         "upper" | "initcap" => first()?.saturating_mul(3),
         "lower" | "substr" | "left" | "right" | "btrim" | "ltrim" | "rtrim" | "reverse"
         | "split_part" => first()?,
+        // The longer of the text and the pattern.
+        "regexp_substr" => {
+            let pattern = args
+                .get(1)
+                .map_or(Ok(UNBOUNDED), |a| text_length(a, schema))?;
+            first()?.max(pattern)
+        }
         "concat" | "snowmock_concat" => args.iter().try_fold(0_u32, |sum, a| {
             text_length(a, schema).map(|n| sum.saturating_add(n))
         })?,
         "concat_ws" => concat_ws_length(&args, |a| text_length(a, schema))?,
         "chr" => 1,
         "soundex" => 7,
+        "uuid_string" => 36,
         // Snowflake counts the string for each of its two parts.
         "insert" => {
             let new = args
