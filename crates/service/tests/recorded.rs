@@ -230,6 +230,7 @@ macro_rules! recorded {
 
 recorded! {
     binary
+    binary_functions
     binary_mixes
     binary_variant
     defaults_and_conditions

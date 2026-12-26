@@ -23,6 +23,7 @@ mod assign;
 mod average;
 mod branches;
 mod by_row;
+mod byte_funcs;
 mod cast;
 mod coerce;
 mod concat;
@@ -46,6 +47,7 @@ mod in_order;
 mod int_args;
 mod join_order;
 mod lazy;
+mod list_cells;
 mod literal;
 pub mod load;
 mod long;
@@ -496,7 +498,7 @@ impl Engine {
                 .iter()
                 .map(|&i| target.columns[i].clone())
                 .collect();
-            let plan = Plan::writing(&ctx, &sql, &time.time_zone, &written, &target).await?;
+            let plan = Plan::new(&ctx, &sql, &time.time_zone, &written).await?;
             Ok((plan, target, positions, time, counter))
         };
         self.run(planning, plan, |(plan, target, positions, time, counter)| async move {
@@ -568,7 +570,7 @@ impl Engine {
                 .iter()
                 .map(|&i| target.columns[i].clone())
                 .collect();
-            let plan = Plan::writing(&ctx, &sql, &time.time_zone, &written, &target).await?;
+            let plan = Plan::new(&ctx, &sql, &time.time_zone, &written).await?;
             Ok((plan, target, positions, time))
         };
         self.run(
@@ -819,6 +821,7 @@ fn context(
             time_scale::function(),
             timestamp_scale::function(),
             timestamp_tz::function(),
+            list_cells::function(),
             date_part,
         ])
         .chain(branches::functions())
@@ -841,6 +844,7 @@ fn context(
     ctx.deregister_udf("date_trunc");
     ctx.register_udf(date_trunc::date_trunc_function());
     strict_nulls::wrap_all(&ctx);
+    byte_funcs::register(&ctx);
     null_args::wrap_all(&ctx);
     variant::register(&ctx);
     for table in tables {
@@ -975,19 +979,6 @@ async fn plan(
     time_zone: &str,
     columns: &[ColumnSpec],
 ) -> SfResult<DataFrame> {
-    planned(ctx, sql, time_zone, columns, false).await
-}
-
-/// [`plan`]; with `writes_bytes` for a statement that writes to a table with a
-/// `BINARY` column, which is refused where [`as_text::no_characters_as_bytes`]
-/// says so.
-async fn planned(
-    ctx: &SessionContext,
-    sql: &str,
-    time_zone: &str,
-    columns: &[ColumnSpec],
-    writes_bytes: bool,
-) -> SfResult<DataFrame> {
     let types = columns
         .iter()
         .map(|column| arrow_type(column.ty))
@@ -997,11 +988,21 @@ async fn planned(
         .read()
         .execution_props()
         .query_execution_start_time;
-    let planned = match ctx.sql(sql).await {
-        Err(e) => variant::plan_again(ctx, sql, e).await,
-        planned => planned,
+    let parse = async || {
+        let planned = match ctx.sql(sql).await {
+            Err(e) => variant::plan_again(ctx, sql, e).await,
+            planned => planned,
+        };
+        let (state, plan) = planned?.into_parts();
+        let (plan, lists) = list_cells::typed(plan, !columns.is_empty())?;
+        Ok((state, plan, lists))
     };
-    let (mut state, plan) = planned.map_err(|e| engine_error(&e))?.into_parts();
+    let (mut state, mut plan, lists) = parse().await.map_err(|e| engine_error(&e))?;
+    if !lists.is_empty() {
+        // Again, with the types of the columns of its `VALUES` lists.
+        list_cells::set(ctx, lists).map_err(|e| engine_error(&e))?;
+        (state, plan, _) = parse().await.map_err(|e| engine_error(&e))?;
+    }
     state.execution_props_mut().query_execution_start_time = start;
     let plan = variant::rewrite(plan, time_zone)
         .and_then(shift::rewrite)
@@ -1017,7 +1018,7 @@ async fn planned(
             // Before the next step, which can add the engine's implied casts.
             if mixed_bytes::has_bytes(&p)? {
                 mixed_bytes::check(&p)?;
-                as_text::no_characters_as_bytes(&p, writes_bytes)?;
+                as_text::no_characters_as_bytes(&p)?;
             }
             Ok(p)
         })
@@ -1043,17 +1044,6 @@ impl Plan {
         columns: &[ColumnSpec],
     ) -> SfResult<Self> {
         Self::of(plan(ctx, sql, time_zone, columns).await?).await
-    }
-
-    /// The plan of a statement that writes to `target`.
-    async fn writing(
-        ctx: &SessionContext,
-        sql: &str,
-        time_zone: &str,
-        columns: &[ColumnSpec],
-        target: &Target,
-    ) -> SfResult<Self> {
-        Self::of(planned(ctx, sql, time_zone, columns, target.has_binary()).await?).await
     }
 
     async fn of(df: DataFrame) -> SfResult<Self> {
