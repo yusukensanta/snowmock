@@ -8,6 +8,7 @@
 //!
 //! The syntax of all of it is checked here, before anything runs. Names aren't.
 
+use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
 use snowmock_core::{SfError, SfResult, SfType};
@@ -47,6 +48,8 @@ pub struct Reference {
     pub name: String,
     /// Where it is in the block.
     pub place: Place,
+    /// The column behind it, if it is a row: `r.a`.
+    pub field: Option<String>,
     /// Whether it stands where only a plain number can: `LIMIT :n`.
     pub is_count: bool,
     /// The byte of the fragment's text where its `?` is.
@@ -225,6 +228,45 @@ pub enum Declared {
     Variable(Declaration),
     /// An exception.
     Exception(ExceptionDeclaration),
+    /// A `RESULTSET` or a cursor.
+    Rows(RowsDeclaration),
+}
+
+/// `<name> RESULTSET [:= (<statement>)]` or `<name> CURSOR FOR …`
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowsDeclaration {
+    /// Canonical name.
+    pub name: String,
+    /// Where it is declared.
+    pub place: Place,
+    /// Where the rows come from.
+    pub source: RowsSource,
+}
+
+/// Where the rows of a [`RowsDeclaration`] come from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RowsSource {
+    /// A `RESULTSET` without a first value.
+    Nothing,
+    /// A `RESULTSET` with one: a [`Step::Sql`] or [`Step::Execute`].
+    Statement(Box<Step>),
+    /// A cursor for a query, which runs when it is opened.
+    Query {
+        /// The query. Its `?` are for the `USING` of the `OPEN`.
+        text: String,
+        /// The first variable in it, which has no value there.
+        variable: Option<String>,
+    },
+    /// A cursor for a `RESULTSET`.
+    Of(Reference),
+}
+
+impl RowsSource {
+    /// Whether it is one of a cursor.
+    #[must_use]
+    pub fn is_cursor(&self) -> bool {
+        matches!(self, Self::Query { .. } | Self::Of(_))
+    }
 }
 
 /// `<name> EXCEPTION [(<number>, '<message>')]`
@@ -279,6 +321,56 @@ pub enum Step {
         label: Option<String>,
         /// Where the statement is.
         place: Place,
+    },
+    /// `FOR r IN <cursor or RESULTSET> DO … END FOR [<label>]`
+    ForRows {
+        /// The row.
+        name: String,
+        /// What is walked over.
+        over: Reference,
+        /// What runs for each row.
+        steps: Vec<Step>,
+        /// As in a `FOR`.
+        label: Option<String>,
+        /// Where the statement is.
+        place: Place,
+    },
+    /// `<resultset> := (<statement>)`
+    AssignRows {
+        /// The `RESULTSET`.
+        to: Reference,
+        /// A [`Step::Sql`] or [`Step::Execute`].
+        value: Box<Step>,
+    },
+    /// `OPEN <cursor> [USING (…)]`
+    Open {
+        /// The cursor.
+        name: Reference,
+        /// The variables that are the binds of its query.
+        using: Vec<Reference>,
+        /// Where the statement is.
+        place: Place,
+    },
+    /// `FETCH <cursor> INTO …`
+    Fetch {
+        /// The cursor.
+        name: Reference,
+        /// Where the values go.
+        into: Vec<Reference>,
+    },
+    /// `CLOSE <cursor>`
+    Close {
+        /// The cursor.
+        name: Reference,
+        /// Where the statement is.
+        place: Place,
+    },
+    /// `RETURN TABLE(<resultset>)`, or `TABLE(RESULTSET_FROM_CURSOR(<cursor>))`
+    ReturnTable {
+        /// The `RESULTSET` or the cursor.
+        name: Reference,
+        /// Whether it has to be a cursor.
+        from_cursor: bool,
     },
     /// `WHILE (…) DO … END WHILE`, `REPEAT … UNTIL (…) END REPEAT` and
     /// `LOOP … END LOOP`, each with a label if it has one.
@@ -421,15 +513,30 @@ struct Piece {
     end: usize,
 }
 
+/// What a name is, as far as the syntax depends on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Cursor,
+    ResultSet,
+    /// A variable or a row.
+    Other,
+    /// A cursor or `RESULTSET` that a `LET` made, in a handler of its block.
+    Hidden,
+}
+
 struct Reader<'a> {
     sql: &'a str,
     /// Without blanks and comments.
     tokens: Vec<Piece>,
     at: usize,
+    /// The bracket that ends the statement in brackets that is read.
+    closing: Option<usize>,
+    /// What each name is, scope by scope.
+    kinds: Vec<BTreeMap<String, Kind>>,
 }
 
 /// The words that start a statement of the language which isn't here yet.
-const MISSING: [&str; 7] = ["OPEN", "FETCH", "CLOSE", "CANCEL", "AWAIT", "ASYNC", "CALL"];
+const MISSING: [&str; 4] = ["CANCEL", "AWAIT", "ASYNC", "CALL"];
 
 /// The words that can stand right before a variable (`RETURN:x`), and are no name of a
 /// column with a path behind it.
@@ -515,7 +622,13 @@ impl<'a> Reader<'a> {
         {
             last.end = sql.len();
         }
-        Ok(Self { sql, tokens, at: 0 })
+        Ok(Self {
+            sql,
+            tokens,
+            at: 0,
+            closing: None,
+            kinds: Vec::new(),
+        })
     }
 
     fn is(&self, at: usize, word: &str) -> bool {
@@ -613,6 +726,9 @@ impl<'a> Reader<'a> {
     /// The end of the statement or expression from `from` on: its `;`, which has to
     /// be there.
     fn semicolon(&self, from: usize) -> SfResult<usize> {
+        if let Some(closing) = self.closing {
+            return Ok(closing);
+        }
         let end = self.find(from, &|_| false);
         if self.is_token(end, &Token::SemiColon) {
             Ok(end)
@@ -625,6 +741,13 @@ impl<'a> Reader<'a> {
         if depth > DEEPEST {
             return Err(not_yet(&format!("more than {DEEPEST} levels")));
         }
+        self.kinds.push(BTreeMap::new());
+        let block = self.block_in_scope(depth);
+        self.kinds.pop();
+        block
+    }
+
+    fn block_in_scope(&mut self, depth: usize) -> SfResult<Block> {
         let mut declared = Vec::new();
         if self.is(self.at, "DECLARE") {
             self.at += 1;
@@ -637,7 +760,15 @@ impl<'a> Reader<'a> {
             }
         }
         self.word("BEGIN")?;
-        let steps = self.steps(depth, &["EXCEPTION", "END"])?;
+        let own = self.kinds.last().cloned().unwrap_or_default();
+        let steps = self.steps_in_scope(depth, &["EXCEPTION", "END"])?;
+        if let Some(scope) = self.kinds.last_mut() {
+            for (name, kind) in scope {
+                if !own.contains_key(name) && *kind != Kind::Other {
+                    *kind = Kind::Hidden;
+                }
+            }
+        }
         let mut handlers = Vec::new();
         if self.is(self.at, "EXCEPTION") {
             self.at += 1;
@@ -704,8 +835,13 @@ impl<'a> Reader<'a> {
     /// `<name> EXCEPTION [(<number>, '<message>')]`, or a variable.
     fn declared(&mut self) -> SfResult<Declared> {
         let start = self.at;
+        if self.is(start + 1, "CURSOR") || self.is(start + 1, "RESULTSET") {
+            return self.rows_declared().map(Declared::Rows);
+        }
         if !self.is(start + 1, "EXCEPTION") {
-            return self.declaration().map(Declared::Variable);
+            let variable = self.declaration()?;
+            self.declare(&variable.name, Kind::Other);
+            return Ok(Declared::Variable(variable));
         }
         let mut exception = ExceptionDeclaration {
             name: self.name(start)?,
@@ -759,11 +895,6 @@ impl<'a> Reader<'a> {
         let end = self.semicolon(start)?;
         let assigns = |at: usize| self.is_token(at, &Token::Assignment) || self.is(at, "DEFAULT");
         let value_at = self.find(start + 1, &assigns).min(end);
-        for (word, what) in [("CURSOR", "a cursor"), ("RESULTSET", "a RESULTSET")] {
-            if self.is(start + 1, word) {
-                return Err(not_yet(what));
-            }
-        }
         let ty = if value_at == start + 1 {
             None
         } else {
@@ -790,8 +921,217 @@ impl<'a> Reader<'a> {
         })
     }
 
+    /// `<name> RESULTSET …` or `<name> CURSOR …`
+    fn rows_declared(&mut self) -> SfResult<RowsDeclaration> {
+        let start = self.at;
+        let name = self.name(start)?;
+        let end = self.semicolon(start)?;
+        let from = start + 3;
+        if self.is(from, "ASYNC") {
+            return Err(not_yet("ASYNC"));
+        }
+        let source = if self.is(start + 1, "CURSOR") {
+            if !self.is(start + 2, "FOR") {
+                return Err(self.unexpected(start + 2));
+            }
+            if end == from + 1 && matches!(self.tokens[from].token, Token::Word(_)) {
+                let of = self.reference(from)?;
+                if self.kind(&of.name) != Some(Kind::ResultSet) {
+                    return Err(unknown(&of));
+                }
+                RowsSource::Of(of)
+            } else {
+                let starts = self.is(from, "SELECT") || self.is(from, "WITH");
+                if !starts && !self.is_token(from, &Token::LParen) {
+                    return Err(self.unexpected(from));
+                }
+                let text = self.slice(from, end).to_string();
+                Self::check_query(&text)?;
+                let variable = (from..end).find(|at| self.is_bind(*at));
+                RowsSource::Query {
+                    text,
+                    variable: variable.map(|at| self.name(at + 1)).transpose()?,
+                }
+            }
+        } else if end == start + 2 {
+            RowsSource::Nothing
+        } else {
+            let assigns =
+                self.is_token(start + 2, &Token::Assignment) || self.is(start + 2, "DEFAULT");
+            if !assigns {
+                return Err(self.unexpected(start + 2));
+            }
+            RowsSource::Statement(Box::new(self.in_brackets(from, end)?))
+        };
+        self.at = end;
+        let kind = if source.is_cursor() {
+            Kind::Cursor
+        } else {
+            Kind::ResultSet
+        };
+        self.declare(&name, kind);
+        Ok(RowsDeclaration {
+            name,
+            place: self.place(start),
+            source,
+        })
+    }
+
+    /// Fails for a query of a cursor whose syntax is wrong, or that snowmock lacks.
+    fn check_query(text: &str) -> SfResult<()> {
+        let mut text = text.to_string();
+        // The variables, which have no value there, are no syntax error.
+        if let Ok(reader) = Reader::new(&text) {
+            let end = reader.tokens.len();
+            text = reader.replaced(0, end)?.text;
+        }
+        match crate::compile(&text) {
+            Err(e) if e.code == "001003" || e.code.starts_with("SNOWMOCK") => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// The statement in the brackets from the token at `open` to `end`.
+    fn in_brackets(&mut self, open: usize, end: usize) -> SfResult<Step> {
+        let close = self.find(open + 1, &|at| self.is_token(at, &Token::RParen));
+        if !self.is_token(open, &Token::LParen) {
+            return Err(self.unexpected(open));
+        }
+        if close + 1 != end || close == open + 1 {
+            return Err(self.unexpected((close + 1).min(end)));
+        }
+        self.at = open + 1;
+        self.closing = Some(close);
+        let step = if self.is(self.at, "EXECUTE") && self.is(self.at + 1, "IMMEDIATE") {
+            self.execute()
+        } else if ["CALL", "BEGIN", "DECLARE"]
+            .iter()
+            .any(|word| self.is(self.at, word))
+        {
+            Err(not_yet("such a statement as the value of a RESULTSET"))
+        } else {
+            self.sql()
+        };
+        self.closing = None;
+        self.at = end;
+        let mut step = step?;
+        match &mut step {
+            Step::Sql { statement, into } if into.is_empty() => {
+                statement.place = self.place(open);
+            }
+            Step::Execute { place, .. } => *place = self.place(open),
+            _ => return Err(self.unexpected(open + 1)),
+        }
+        Ok(step)
+    }
+
+    /// `(a, b)`, from the bracket on.
+    fn variables(&mut self) -> SfResult<Vec<Reference>> {
+        self.token(&Token::LParen)?;
+        let names = self.list()?;
+        self.token(&Token::RParen)?;
+        Ok(names)
+    }
+
+    /// `a, :b`
+    fn list(&mut self) -> SfResult<Vec<Reference>> {
+        let mut names = Vec::new();
+        loop {
+            self.at += usize::from(self.is_token(self.at, &Token::Colon));
+            names.push(self.reference(self.at)?);
+            self.at += 1;
+            if !self.is_token(self.at, &Token::Comma) {
+                return Ok(names);
+            }
+            self.at += 1;
+        }
+    }
+
+    /// `OPEN`, `FETCH` and `CLOSE`.
+    fn cursor(&mut self) -> SfResult<Step> {
+        let start = self.at;
+        let place = self.place(start);
+        let name = self.reference(start + 1)?;
+        self.check_visible(&name)?;
+        if self.kind(&name.name) != Some(Kind::Cursor) {
+            return Err(unknown(&name));
+        }
+        self.at += 2;
+        if self.is(start, "CLOSE") {
+            return Ok(Step::Close { name, place });
+        }
+        if self.is(start, "FETCH") {
+            self.word("INTO")?;
+            let into = self.list()?;
+            return Ok(Step::Fetch { name, into });
+        }
+        let mut using = Vec::new();
+        if self.is(self.at, "USING") {
+            self.at += 1;
+            using = self.variables()?;
+        }
+        Ok(Step::Open { name, using, place })
+    }
+
+    /// `RETURN TABLE(…)`
+    fn return_table(&mut self) -> SfResult<Step> {
+        self.at += 2;
+        self.token(&Token::LParen)?;
+        let from_cursor = self.is(self.at, "RESULTSET_FROM_CURSOR");
+        if from_cursor {
+            self.at += 1;
+            self.token(&Token::LParen)?;
+        }
+        let name = self.reference(self.at)?;
+        self.at += 1;
+        for _ in 0..=usize::from(from_cursor) {
+            self.token(&Token::RParen)?;
+        }
+        self.check_visible(&name)?;
+        let wanted = if from_cursor {
+            Kind::Cursor
+        } else {
+            Kind::ResultSet
+        };
+        if self.kind(&name.name) != Some(wanted) {
+            return Err(unknown(&name));
+        }
+        Ok(Step::ReturnTable { name, from_cursor })
+    }
+
     /// The statements up to one of the words `until`; at least one.
+    /// They have a scope of their own, but for those of a block, which has it already.
     fn steps(&mut self, depth: usize, until: &[&str]) -> SfResult<Vec<Step>> {
+        self.kinds.push(BTreeMap::new());
+        let steps = self.steps_in_scope(depth, until);
+        self.kinds.pop();
+        steps
+    }
+
+    fn declare(&mut self, name: &str, kind: Kind) {
+        if let Some(scope) = self.kinds.last_mut() {
+            scope.insert(name.to_string(), kind);
+        }
+    }
+
+    fn kind(&self, name: &str) -> Option<Kind> {
+        let mut scopes = self.kinds.iter().rev();
+        scopes.find_map(|scope| scope.get(name)).copied()
+    }
+
+    /// Fails for a name that a handler can't read: an internal error on Snowflake
+    /// (recorded).
+    fn check_visible(&self, name: &Reference) -> SfResult<()> {
+        if self.kind(&name.name) == Some(Kind::Hidden) {
+            return Err(not_yet(&format!(
+                "{}, which a LET of the block made, in a handler of it",
+                name.name
+            )));
+        }
+        Ok(())
+    }
+
+    fn steps_in_scope(&mut self, depth: usize, until: &[&str]) -> SfResult<Vec<Step>> {
         let mut steps = Vec::new();
         loop {
             let ends = until.iter().any(|word| self.is(self.at, word))
@@ -807,6 +1147,7 @@ impl<'a> Reader<'a> {
         }
     }
 
+    #[allow(clippy::too_many_lines)] // one part for each kind of step
     fn step(&mut self, depth: usize) -> SfResult<Step> {
         if depth > DEEPEST {
             return Err(not_yet(&format!("more than {DEEPEST} levels")));
@@ -816,6 +1157,28 @@ impl<'a> Reader<'a> {
         if self.is_token(start + colon + 1, &Token::Assignment) {
             let to = self.reference(start + colon)?;
             let end = self.semicolon(start)?;
+            self.check_visible(&to)?;
+            if let Some(kind @ (Kind::Cursor | Kind::ResultSet)) = self.kind(&to.name) {
+                let value = start + colon + 2;
+                if self.is(value, "ASYNC") {
+                    return Err(not_yet("ASYNC"));
+                }
+                if kind == Kind::Cursor {
+                    return Err(unknown(&to));
+                }
+                if !self.is_token(value, &Token::LParen) {
+                    return Err(match self.tokens.get(value).map(|t| &t.token) {
+                        Some(Token::Word(_)) if !self.is(value, "NULL") => self.unexpected(value),
+                        _ => SfError::new(
+                            "002088",
+                            "22000",
+                            "SQL compilation error:\nInvalid expression value (1) for assignment.",
+                        ),
+                    });
+                }
+                let value = Box::new(self.in_brackets(value, end)?);
+                return Ok(Step::AssignRows { to, value });
+            }
             let value = self.expression(start + colon + 2, end)?;
             self.at = end;
             return Ok(Step::Assign {
@@ -830,9 +1193,19 @@ impl<'a> Reader<'a> {
         }
         if self.is(start, "RETURN") {
             let end = self.semicolon(start)?;
-            self.at = end;
             if self.is(start + 1, "TABLE") {
-                return Err(not_yet("RETURN TABLE(…)"));
+                return self.return_table();
+            }
+            self.at = end;
+            if end == start + 2
+                && let Ok(name) = self.reference(start + 1)
+                && let Some(kind @ (Kind::Cursor | Kind::ResultSet)) = self.kind(&name.name)
+            {
+                return Err(returned_whole(
+                    &name,
+                    kind == Kind::Cursor,
+                    self.place(start),
+                ));
             }
             let value = (end > start + 1).then(|| self.expression(start + 1, end));
             return Ok(Step::Return(value.transpose()?));
@@ -865,6 +1238,12 @@ impl<'a> Reader<'a> {
         }
         if self.is(start, "EXECUTE") && self.is(start + 1, "IMMEDIATE") {
             return self.execute();
+        }
+        if ["OPEN", "FETCH", "CLOSE"]
+            .iter()
+            .any(|word| self.is(start, word))
+        {
+            return self.cursor();
         }
         if self.is(start, "FOR") {
             return self.for_loop(depth);
@@ -919,6 +1298,14 @@ impl<'a> Reader<'a> {
     }
 
     fn for_loop(&mut self, depth: usize) -> SfResult<Step> {
+        // The variable or row is one in the loop only.
+        self.kinds.push(BTreeMap::new());
+        let step = self.for_loop_in_scope(depth);
+        self.kinds.pop();
+        step
+    }
+
+    fn for_loop_in_scope(&mut self, depth: usize) -> SfResult<Step> {
         let start = self.at;
         let name = self.name(start + 1)?;
         self.at += 2;
@@ -932,11 +1319,26 @@ impl<'a> Reader<'a> {
         }
         let to_at = self.find(self.at, &|at| self.is(at, "TO")).min(end);
         if to_at == end {
-            return Err(not_yet("FOR over a cursor or a RESULTSET"));
+            let over = self.reference(self.at)?;
+            self.check_visible(&over)?;
+            if end != self.at + 1 || reverse {
+                return Err(self.unexpected(self.at + 1));
+            }
+            self.at = end;
+            self.declare(&name, Kind::Other);
+            let (steps, label) = self.body(depth, "FOR")?;
+            return Ok(Step::ForRows {
+                name,
+                over,
+                steps,
+                label,
+                place: self.place(start),
+            });
         }
         let from = self.expression(self.at, to_at)?;
         let to = self.expression(to_at + 1, end)?;
         self.at = end;
+        self.declare(&name, Kind::Other);
         let (steps, label) = self.body(depth, "FOR")?;
         Ok(Step::For {
             name,
@@ -1083,17 +1485,7 @@ impl<'a> Reader<'a> {
         let mut using = Vec::new();
         if using_at < end {
             self.at = using_at + 1;
-            self.token(&Token::LParen)?;
-            loop {
-                self.at += usize::from(self.is_token(self.at, &Token::Colon));
-                using.push(self.reference(self.at)?);
-                self.at += 1;
-                if !self.is_token(self.at, &Token::Comma) {
-                    break;
-                }
-                self.at += 1;
-            }
-            self.token(&Token::RParen)?;
+            using = self.variables()?;
             if self.at < end {
                 return Err(self.unexpected(self.at));
             }
@@ -1111,6 +1503,7 @@ impl<'a> Reader<'a> {
         Ok(Reference {
             name: self.name(at)?,
             place: self.place(at),
+            field: None,
             is_count: false,
             at: 0,
             length: 0,
@@ -1148,8 +1541,18 @@ impl<'a> Reader<'a> {
             })
     }
 
-    /// The tokens from `from` to `to`, with a `?` for each `:x`.
+    /// The tokens from `from` to `to`, with a `?` for each `:x`, and no other.
     fn fragment(&self, from: usize, to: usize) -> SfResult<Fragment> {
+        let unnamed_at = (from..to).find(|at| {
+            matches!(&self.tokens[*at].token, Token::Placeholder(text) if !text.starts_with('$'))
+        });
+        match unnamed_at {
+            Some(at) => Err(unnamed(self.place(at))),
+            None => self.replaced(from, to),
+        }
+    }
+
+    fn replaced(&self, from: usize, to: usize) -> SfResult<Fragment> {
         let start = self.tokens.get(from).map_or(self.sql.len(), |t| t.start);
         let mut fragment = Fragment {
             text: self.slice(from, to).to_string(),
@@ -1160,11 +1563,6 @@ impl<'a> Reader<'a> {
             simple: None,
         };
         for at in from..to {
-            if let Token::Placeholder(text) = &self.tokens[at].token
-                && !text.starts_with('$')
-            {
-                return Err(unnamed(self.place(at)));
-            }
             if self.is_bind(at) && at + 1 < to {
                 let mut name = self.reference(at + 1)?;
                 name.at = self.tokens[at].start - start;
@@ -1207,7 +1605,7 @@ impl<'a> Reader<'a> {
                 .unwrap_or_else(|| SfError::internal("names of an expression")));
         }
         let start = self.tokens[from].start;
-        for (name, at) in names.found {
+        for (name, field, at) in names.found {
             // The first line has the words before the expression.
             let column = if at.line == 1 {
                 at.column.saturating_sub(BEFORE.len() as u64)
@@ -1219,15 +1617,22 @@ impl<'a> Reader<'a> {
                 line: line + at.line.saturating_sub(1),
                 position: column.saturating_sub(1) + if at.line == 1 { first } else { 0 },
             };
-            let Some(token) = self.tokens[from..to].iter().find(|t| t.place == place) else {
+            let found = (from..to).find(|at| self.tokens[*at].place == place);
+            // `r.a` is three tokens.
+            let last = found.map(|at| at + if field.is_some() { 2 } else { 0 });
+            let (Some(token), Some(last)) = (
+                found.map(|at| &self.tokens[at]),
+                last.and_then(|at| self.tokens.get(at)),
+            ) else {
                 return Err(SfError::internal("the place of a name in an expression"));
             };
             fragment.names.push(Reference {
                 name,
                 place,
+                field,
                 is_count: false,
                 at: token.start - start,
-                length: token.end - token.start,
+                length: last.end - token.start,
             });
         }
         fragment.names.sort_by_key(|name| name.at);
@@ -1433,6 +1838,38 @@ fn grouped(number: i64) -> String {
     if number < 0 { format!("-{out}") } else { out }
 }
 
+fn unknown(name: &Reference) -> SfError {
+    SfError::new(
+        "000904",
+        "42000",
+        format!(
+            "SQL compilation error: error line {} at position {}\ninvalid identifier '{}'",
+            name.place.line, name.place.position, name.name
+        ),
+    )
+}
+
+/// Snowflake's error for the `RETURN` of a cursor or a `RESULTSET` without `TABLE`.
+fn returned_whole(name: &Reference, is_cursor: bool, place: Place) -> SfError {
+    let error = |code: &str, sqlstate: &str, detail: &str| {
+        SfError::new(
+            code,
+            sqlstate,
+            format!(
+                "SQL compilation error: error line {} at position {}\n {detail}",
+                place.line, place.position
+            ),
+        )
+    };
+    if is_cursor {
+        let detail = format!("Invalid use of cursor '{}'.", name.name);
+        error("092224", "42601", &detail)
+    } else {
+        let detail = "return resultset need to be wrapped with table";
+        error("092227", "P0000", detail)
+    }
+}
+
 /// Snowflake's error for a `?` in a block.
 fn unnamed(place: Place) -> SfError {
     SfError::new(
@@ -1466,7 +1903,8 @@ fn only_item(query: &Query) -> Option<Expr> {
 /// The names in an expression outside its queries.
 #[derive(Default)]
 struct Names {
-    found: Vec<(String, Location)>,
+    /// Each with its column, if it is a row.
+    found: Vec<(String, Option<String>, Location)>,
     depth: usize,
     has_query: bool,
     failure: Option<SfError>,
@@ -1492,18 +1930,16 @@ impl Visitor for Names {
         }
         match expr {
             Expr::Identifier(id) => {
-                self.found.push((crate::names::canon(id), id.span.start));
+                self.found
+                    .push((crate::names::canon(id), None, id.span.start));
             }
             Expr::CompoundIdentifier(ids) => {
-                self.failure = Some(match ids.first() {
-                    Some(first) => {
-                        let names: Vec<&str> = ids.iter().map(|id| id.value.as_str()).collect();
-                        let _ = first;
-                        not_yet(&format!("the name {}", names.join(".")))
-                    }
-                    None => SfError::internal("a name without parts"),
-                });
-                return ControlFlow::Break(());
+                let [row, column] = ids.as_slice() else {
+                    self.failure = Some(not_yet("a name with more than two parts"));
+                    return ControlFlow::Break(());
+                };
+                let (row_name, column) = (crate::names::canon(row), crate::names::canon(column));
+                self.found.push((row_name, Some(column), row.span.start));
             }
             Expr::Lambda(_) => {
                 self.failure = Some(not_yet("a lambda in an expression"));

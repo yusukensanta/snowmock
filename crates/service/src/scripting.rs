@@ -5,12 +5,14 @@
 //! goes the way that a client's does, with its own query id; an expression is a
 //! `SELECT` that leaves no trace in the session's history.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use snowmock_core::{SfError, SfResult, SfType, Value, stack};
 use snowmock_sql::script::{
     self, Block, Declaration, Declared, ExceptionDeclaration, Fragment, Handler, Place, Reference,
-    Step,
+    RowsDeclaration, RowsSource, Step,
 };
 
 use crate::variables::{self, sql_literal};
@@ -33,6 +35,9 @@ const NOT_FOUND: &str = "SQLNOTFOUND";
 const CODE: &str = "SQLCODE";
 const MESSAGE: &str = "SQLERRM";
 const STATE: &str = "SQLSTATE";
+
+/// The names that a block can't declare.
+const GIVEN: [&str; 6] = [ROW_COUNT, FOUND, NOT_FOUND, CODE, MESSAGE, STATE];
 
 /// The names of the exceptions that errors raise.
 const STATEMENT_ERROR: &str = "STATEMENT_ERROR";
@@ -66,8 +71,51 @@ enum End {
 
 /// What a `RETURN` gives.
 struct Returned {
-    value: Value,
-    ty: SfType,
+    columns: Vec<Column>,
+    rows: Vec<Vec<Value>>,
+}
+
+impl Returned {
+    fn value(value: Value, ty: SfType) -> Self {
+        Self {
+            columns: vec![Column {
+                name: "anonymous block".to_string(),
+                ty,
+                nullable: true,
+            }],
+            rows: vec![vec![value]],
+        }
+    }
+}
+
+/// The answer of a statement, and the place in it. A cursor for a `RESULTSET` has the
+/// place in common with it, and each `FOR` over one of them goes on from there
+/// (recorded).
+#[derive(Debug)]
+struct Answer {
+    columns: Rc<[Column]>,
+    rows: Vec<Vec<Value>>,
+    at: usize,
+}
+
+/// A row with its columns.
+type NextRow = (Rc<[Column]>, Vec<Value>);
+
+/// A `RESULTSET` or a cursor.
+#[derive(Debug, Clone)]
+struct Held {
+    source: RowsSource,
+    /// Whether it is a cursor that is open.
+    is_open: bool,
+    /// `None` before anything was assigned or opened.
+    rows: Rc<RefCell<Option<Answer>>>,
+}
+
+/// The row of a `FOR`: the one that its cursor or `RESULTSET` is at, also when
+/// something else has moved that on meanwhile (recorded).
+struct Row {
+    name: String,
+    of: Rc<RefCell<Option<Answer>>>,
 }
 
 /// A variable while a block runs.
@@ -100,6 +148,10 @@ struct Names {
     exceptions: BTreeSet<String>,
     /// The variable of a `FOR`, which can't be assigned to.
     counter: Option<String>,
+    /// The row of a `FOR` over a cursor or `RESULTSET`.
+    row: Option<String>,
+    /// The cursors and `RESULTSET`s.
+    rows: BTreeSet<String>,
     /// The variables that its handlers can't read, as a `LET` made them: reading one
     /// is an internal error on Snowflake (recorded).
     hidden: BTreeSet<String>,
@@ -116,6 +168,8 @@ struct Scope {
     /// The exceptions, each with a number that no other has: two of one name in two
     /// blocks are two.
     exceptions: BTreeMap<String, (usize, ExceptionDeclaration)>,
+    rows: BTreeMap<String, Held>,
+    row: Option<Row>,
 }
 
 /// What kind of exception an error is.
@@ -266,7 +320,11 @@ fn at(code: &str, sqlstate: &str, place: Place, detail: &str) -> SfError {
 }
 
 fn unknown(name: &Reference) -> SfError {
-    let detail = format!("invalid identifier '{}'", name.name);
+    let field = name
+        .field
+        .as_ref()
+        .map_or(String::new(), |f| format!(".{f}"));
+    let detail = format!("invalid identifier '{}{field}'", name.name);
     at("000904", "42000", name.place, &detail)
 }
 
@@ -301,16 +359,12 @@ impl Service {
         session.blocks -= 1;
         let done = done.and_then(|returned| returned);
         let done = match done {
-            Ok(Returned { value, ty }) => Ok(QueryOutcome {
+            Ok(Returned { columns, rows }) => Ok(QueryOutcome {
                 query_id,
                 kind: StatementKind::Script,
-                columns: vec![Column {
-                    name: "anonymous block".to_string(),
-                    ty,
-                    nullable: true,
-                }],
+                columns,
                 rows: match mode {
-                    Mode::Execute => vec![vec![value]],
+                    Mode::Execute => rows,
                     Mode::Describe => Vec::new(),
                 },
                 context: session.context.clone(),
@@ -357,10 +411,7 @@ impl Service {
             opened: false,
         };
         run.check(&mut block, &mut Vec::new())?;
-        let nothing = Returned {
-            value: Value::Null,
-            ty: TEXT,
-        };
+        let nothing = Returned::value(Value::Null, TEXT);
         if mode == Mode::Describe {
             return Ok(nothing);
         }
@@ -444,6 +495,42 @@ impl Run<'_> {
                     });
                     self.check_loop(steps, label.as_ref(), types)?;
                     types.pop();
+                }
+                Step::ForRows {
+                    name,
+                    over,
+                    steps,
+                    label,
+                    ..
+                } => {
+                    if find_rows(over, types).is_err() {
+                        type_of(over, types)?;
+                        return Err(SfError::not_supported("FOR over an array or an object"));
+                    }
+                    types.push(Names {
+                        row: Some(name.clone()),
+                        ..Names::default()
+                    });
+                    self.check_loop(steps, label.as_ref(), types)?;
+                    types.pop();
+                }
+                Step::AssignRows { to, value } => {
+                    find_rows(to, types)?;
+                    self.check_steps(std::slice::from_mut(&mut **value), types)?;
+                }
+                Step::Open {
+                    name, using: names, ..
+                }
+                | Step::Fetch {
+                    name, into: names, ..
+                } => {
+                    find_rows(name, types)?;
+                    for name in names {
+                        type_of(name, types)?;
+                    }
+                }
+                Step::Close { name, .. } | Step::ReturnTable { name, .. } => {
+                    find_rows(name, types)?;
                 }
                 Step::Loop {
                     condition,
@@ -568,6 +655,26 @@ impl Run<'_> {
     fn declare(&mut self, declared: &mut Declared, types: &mut Types) -> SfResult<()> {
         let declared = match declared {
             Declared::Variable(variable) => variable,
+            Declared::Rows(rows) => {
+                match &mut rows.source {
+                    RowsSource::Statement(step) => {
+                        self.check_steps(std::slice::from_mut(&mut **step), types)?;
+                    }
+                    RowsSource::Of(of) => find_rows(of, types)?,
+                    RowsSource::Nothing | RowsSource::Query { .. } => {}
+                }
+                let Some(names) = types.last_mut() else {
+                    return Err(SfError::internal("a block without a scope"));
+                };
+                let new = !names.variables.contains_key(&rows.name)
+                    && !GIVEN.contains(&rows.name.as_str())
+                    && names.rows.insert(rows.name.clone());
+                return if new {
+                    Ok(())
+                } else {
+                    Err(declared_twice(&rows.name, rows.place))
+                };
+            }
             Declared::Exception(exception) => {
                 let name = &exception.name;
                 let taken = [STATEMENT_ERROR, EXPRESSION_ERROR, "OTHER"].contains(&name.as_str());
@@ -581,11 +688,10 @@ impl Run<'_> {
                 };
             }
         };
-        let twice = types
-            .last()
-            .is_some_and(|names| names.variables.contains_key(&declared.name));
-        let given = [ROW_COUNT, FOUND, NOT_FOUND, CODE, MESSAGE, STATE];
-        if twice || given.contains(&declared.name.as_str()) {
+        let twice = types.last().is_some_and(|names| {
+            names.variables.contains_key(&declared.name) || names.rows.contains(&declared.name)
+        });
+        if twice || GIVEN.contains(&declared.name.as_str()) {
             return Err(declared_twice(&declared.name, declared.place));
         }
         let ty = match (&declared.ty, &declared.value) {
@@ -634,12 +740,40 @@ impl Run<'_> {
         if let Some(name) = value.variable() {
             return Ok(inferred(type_of(name, types)?));
         }
+        let text = self.type_with(value, TEXT, types);
+        if value.names.iter().all(|name| name.field.is_none()) {
+            return text;
+        }
+        // A value of a row has no type before the block runs, and Snowflake takes it for
+        // a whole number where that is possible: a variable that starts as `r.a + 1` is
+        // `NUMBER(38,0)` whatever `r.a` is (recorded).
+        let whole = self.type_with(value, SfType::INTEGER, types);
+        match (text, whole) {
+            (Ok(Some(TEXT)), Ok(Some(SfType::INTEGER))) => Err(SfError::not_supported(
+                "a variable without a type whose first value has the type of a row's column",
+            )),
+            (Ok(Some(SfType::Float)) | Err(_), Ok(Some(ty))) => Ok(Some(ty)),
+            (text, _) => text,
+        }
+    }
+
+    /// The type that a variable with this first value gets if the values of rows in it
+    /// have type `of_rows`.
+    fn type_with(
+        &mut self,
+        value: &Fragment,
+        of_rows: SfType,
+        types: &Types,
+    ) -> SfResult<Option<SfType>> {
         let mut binds = BTreeMap::new();
         for (n, name) in (1..).zip(&value.names) {
-            binds.insert(n, Bind::typed(type_of(name, types)?, Value::Null));
+            let ty = match type_of(name, types)? {
+                _ if name.field.is_some() => of_rows,
+                ty => ty,
+            };
+            binds.insert(n, Bind::typed(ty, Value::Null));
         }
-        let sql = select(value);
-        let out = self.statement(&sql, &binds, Mode::Describe)?;
+        let out = self.statement(&select(value), &binds, Mode::Describe)?;
         Ok(out.columns.first().and_then(|column| inferred(column.ty)))
     }
 }
@@ -659,7 +793,31 @@ fn find(types: &Types, name: &str) -> Option<SfType> {
     scopes.find_map(|names| names.variables.get(name)).copied()
 }
 
+/// Fails unless there is a cursor or `RESULTSET` of this name.
+fn find_rows(name: &Reference, types: &Types) -> SfResult<()> {
+    for names in types.iter().rev() {
+        if names.rows.contains(&name.name) {
+            return Ok(());
+        }
+        if names.variables.contains_key(&name.name) {
+            break;
+        }
+    }
+    Err(unknown(name))
+}
+
 fn type_of(name: &Reference, types: &Types) -> SfResult<SfType> {
+    if name.field.is_some() {
+        // Its columns are known when the loop runs.
+        let is_row = types
+            .iter()
+            .any(|names| names.row.as_ref() == Some(&name.name));
+        return if is_row {
+            Ok(SfType::Variant)
+        } else {
+            Err(unknown(name))
+        };
+    }
     match name.name.as_str() {
         ROW_COUNT | FOUND | NOT_FOUND => return Ok(TEXT),
         CODE => return Ok(SfType::INTEGER),
@@ -669,6 +827,12 @@ fn type_of(name: &Reference, types: &Types) -> SfResult<SfType> {
     for names in types.iter().rev() {
         if let Some(ty) = names.variables.get(&name.name) {
             return Ok(*ty);
+        }
+        if names.row.as_ref() == Some(&name.name) || names.rows.contains(&name.name) {
+            return Err(SfError::not_supported(format!(
+                "{} as a value: a row, a cursor or a RESULTSET",
+                name.name
+            )));
         }
         if names.hidden.contains(&name.name) {
             return Err(SfError::not_supported(format!(
@@ -898,9 +1062,10 @@ impl<'a> Run<'a> {
         Ok(End::Next)
     }
 
-    fn declare_now(&mut self, declared: &Declared) -> Ran<()> {
+    fn declare_now(&mut self, declared: &'a Declared) -> Ran<()> {
         match declared {
             Declared::Variable(variable) => self.set_first(variable),
+            Declared::Rows(rows) => self.hold(rows),
             Declared::Exception(exception) => {
                 self.declared += 1;
                 let numbered = (self.declared, exception.clone());
@@ -909,6 +1074,179 @@ impl<'a> Run<'a> {
                 }
                 Ok(())
             }
+        }
+    }
+
+    /// Declares a cursor or `RESULTSET`.
+    fn hold(&mut self, declared: &'a RowsDeclaration) -> Ran<()> {
+        let mut held = Held {
+            source: declared.source.clone(),
+            is_open: false,
+            rows: Rc::default(),
+        };
+        let mut done = Ok(());
+        match &declared.source {
+            RowsSource::Of(of) => held.rows = Rc::clone(&self.held(of)?.rows),
+            RowsSource::Statement(step) => match self.answer(step) {
+                Ok(rows) => *held.rows.borrow_mut() = Some(rows),
+                Err(failed) => done = Err(failed),
+            },
+            RowsSource::Nothing | RowsSource::Query { .. } => {}
+        }
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.rows.insert(declared.name.clone(), held);
+        }
+        done
+    }
+
+    fn held(&mut self, name: &Reference) -> SfResult<&mut Held> {
+        let mut scopes = self.scopes.iter_mut().rev();
+        scopes
+            .find_map(|scope| scope.rows.get_mut(&name.name))
+            .ok_or_else(|| unknown(name))
+    }
+
+    /// Runs the statement of a `RESULTSET`.
+    fn answer(&mut self, step: &Step) -> Ran<Answer> {
+        let out = match step {
+            Step::Sql { statement, .. } => self.sql_answer(statement)?,
+            Step::Execute { text, using, place } => self.execute(text, using, *place)?,
+            _ => return Err(SfError::internal("the value of a RESULTSET").into()),
+        };
+        Ok(Answer {
+            columns: out.columns.into(),
+            rows: out.rows,
+            at: 0,
+        })
+    }
+
+    fn open(&mut self, name: &Reference, using: &[Reference], place: Place) -> Ran<()> {
+        let failed = in_statement(place);
+        let held = self.held(name)?.clone();
+        if held.is_open {
+            return Err(failed(SfError::new(
+                "092215",
+                "P0000",
+                format!(
+                    "Stored procedure execution error: CURSOR '{}' is already open.",
+                    name.name
+                ),
+            )));
+        }
+        if let RowsSource::Query { text, variable } = &held.source {
+            if let Some(variable) = variable {
+                return Err(failed(SfError::new(
+                    "002049",
+                    "42601",
+                    format!(
+                        "SQL compilation error: error line 1 at position 0\nBind variable :{} not set.",
+                        variable.to_lowercase()
+                    ),
+                )));
+            }
+            let binds = self.texts(using)?;
+            let out = self.run(text, &binds).map_err(&failed)?;
+            *held.rows.borrow_mut() = Some(Answer {
+                columns: out.columns.into(),
+                rows: out.rows,
+                at: 0,
+            });
+        } else if held.rows.borrow().is_none() {
+            return Err(uninitialized(name, place));
+        }
+        self.held(name)?.is_open = true;
+        Ok(())
+    }
+
+    fn close(&mut self, name: &Reference, place: Place) -> Ran<()> {
+        let held = self.held(name)?;
+        if !held.is_open {
+            return Err(in_statement(place)(not_open(name)));
+        }
+        held.is_open = false;
+        if matches!(held.source, RowsSource::Query { .. }) {
+            *held.rows.borrow_mut() = None;
+        }
+        Ok(())
+    }
+
+    /// The next row of a cursor or `RESULTSET`, with its columns.
+    fn next(&mut self, name: &Reference) -> SfResult<Option<NextRow>> {
+        let held = Rc::clone(&self.held(name)?.rows);
+        let mut held = held.borrow_mut();
+        Ok(held.as_mut().and_then(|rows| {
+            let row = rows.rows.get(rows.at)?.clone();
+            rows.at += 1;
+            Some((Rc::clone(&rows.columns), row))
+        }))
+    }
+
+    fn fetch(&mut self, name: &Reference, into: &[Reference]) -> Ran<()> {
+        if !self.held(name)?.is_open {
+            // Not worded as an uncaught exception (recorded).
+            return Err(not_open(name).into());
+        }
+        let Some((columns, row)) = self.next(name)? else {
+            for to in into {
+                self.assign(to, Value::Null, Some(TEXT))?;
+            }
+            return Ok(());
+        };
+        // Those that have no column stay as they are (recorded).
+        for ((to, value), column) in into.iter().zip(row).zip(columns.iter()) {
+            let ty = self.variable(to)?.ty;
+            let value = self
+                .converted(value, column.ty, ty)
+                .map_err(in_expression(name.place))?;
+            self.assign(to, value, None)?;
+        }
+        Ok(())
+    }
+
+    fn for_rows(
+        &mut self,
+        (name, label): (&str, Option<&String>),
+        over: &Reference,
+        steps: &'a [Step],
+        place: Place,
+    ) -> Ran<End> {
+        let held = self.held(over)?;
+        if held.source.is_cursor() {
+            if !held.is_open {
+                self.open(over, &[], place)?;
+            }
+        } else if held.rows.borrow().is_none() {
+            return Err(uninitialized(over, place));
+        }
+        let rows = Rc::clone(&self.held(over)?.rows);
+        while self.next(over)?.is_some() {
+            self.scopes.push(Scope {
+                row: Some(Row {
+                    name: name.to_string(),
+                    of: Rc::clone(&rows),
+                }),
+                ..Scope::default()
+            });
+            let end = self.round(steps, label);
+            self.scopes.pop();
+            if let Some(end) = end? {
+                return Ok(end);
+            }
+        }
+        Ok(End::Next)
+    }
+
+    fn return_table(&mut self, name: &Reference, from_cursor: bool) -> Ran<End> {
+        let held = self.held(name)?;
+        if from_cursor && !held.is_open {
+            return Err(not_open(name).into());
+        }
+        match held.rows.borrow().as_ref() {
+            Some(rows) => Ok(End::Return(Returned {
+                columns: rows.columns.to_vec(),
+                rows: rows.rows.clone(),
+            })),
+            None => Err(uninitialized(name, name.place)),
         }
     }
 
@@ -944,6 +1282,7 @@ impl<'a> Run<'a> {
         }))
     }
 
+    #[allow(clippy::too_many_lines)] // one arm for each kind of step
     fn step(&mut self, step: &'a Step) -> Ran<End> {
         match step {
             Step::Let(declared) => self.declare_now(declared)?,
@@ -985,6 +1324,24 @@ impl<'a> Run<'a> {
                     goes_on: *goes_on,
                 });
             }
+            Step::ForRows {
+                name,
+                over,
+                steps,
+                label,
+                place,
+            } => return self.for_rows((name, label.as_ref()), over, steps, *place),
+            Step::AssignRows { to, value } => {
+                let rows = self.answer(value)?;
+                // A cursor for it has the new rows too.
+                *self.held(to)?.rows.borrow_mut() = Some(rows);
+            }
+            Step::Open { name, using, place } => self.open(name, using, *place)?,
+            Step::Fetch { name, into } => self.fetch(name, into)?,
+            Step::Close { name, place } => self.close(name, *place)?,
+            Step::ReturnTable { name, from_cursor } => {
+                return self.return_table(name, *from_cursor);
+            }
             Step::Raise { name, place } => return Err(self.raise(name.as_ref(), *place)),
             Step::Assign { to, value, .. } => {
                 let ty = self.variable(to)?.ty;
@@ -994,10 +1351,7 @@ impl<'a> Run<'a> {
                 self.assign(to, new, None)?;
             }
             Step::Return(None) => {
-                return Ok(End::Return(Returned {
-                    value: Value::Null,
-                    ty: TEXT,
-                }));
+                return Ok(End::Return(Returned::value(Value::Null, TEXT)));
             }
             Step::Return(Some(value)) => return self.returns(value).map(End::Return),
             Step::Nothing => {}
@@ -1032,7 +1386,9 @@ impl<'a> Run<'a> {
                 return self.branch(otherwise);
             }
             Step::Block(block) => return self.walk(block),
-            Step::Execute { text, using, place } => self.execute(text, using, *place)?,
+            Step::Execute { text, using, place } => {
+                self.execute(text, using, *place)?;
+            }
             Step::Sql { statement, into } => self.sql(statement, into)?,
         }
         Ok(End::Next)
@@ -1072,7 +1428,7 @@ impl<'a> Run<'a> {
             SfType::Varchar { .. } => TEXT,
             other => other,
         };
-        Ok(Returned { value, ty })
+        Ok(Returned::value(value, ty))
     }
 
     /// Makes a variable and gives it its first value.
@@ -1104,6 +1460,17 @@ impl<'a> Run<'a> {
     ) -> Ran<()> {
         let failed = in_expression(value.place);
         let (first, own) = self.evaluated(&select(value), value).map_err(&failed)?;
+        // Taken for a whole number, and a date after all: `r.d + 1`.
+        if is_inferred
+            && variable.ty == SfType::INTEGER
+            && !matches!(
+                own,
+                SfType::Number { .. } | SfType::Float | SfType::Varchar { .. }
+            )
+            && first != Value::Null
+        {
+            variable.ty = own;
+        }
         let converted = self
             .converted(first.clone(), own, variable.ty)
             .map_err(&failed)?;
@@ -1131,6 +1498,30 @@ impl<'a> Run<'a> {
             first: None,
         };
         let found = |yes: bool| Some(yes.to_string());
+        if let Some(field) = &name.field {
+            let mut scopes = self.scopes.iter().rev();
+            let row = scopes
+                .find_map(|scope| scope.row.as_ref().filter(|row| row.name == name.name))
+                .ok_or_else(|| unknown(name))?;
+            let rows = row.of.borrow();
+            let found = rows.as_ref().and_then(|rows| {
+                let at = rows.columns.iter().position(|c| c.name == *field)?;
+                let row = rows.rows.get(rows.at.checked_sub(1)?)?;
+                Some((rows.columns.get(at)?.ty, row.get(at)?.clone()))
+            });
+            let Some((ty, value)) = found else {
+                return Err(SfError::new(
+                    "100183",
+                    "P0000",
+                    format!("Given column name/index does not exist: {field}"),
+                ));
+            };
+            return Ok(Variable {
+                ty,
+                value,
+                first: None,
+            });
+        }
         // These are texts, whatever they look like (recorded).
         Ok(match name.name.as_str() {
             CODE => Variable {
@@ -1239,6 +1630,9 @@ impl<'a> Run<'a> {
         if from == to || value == Value::Null {
             return Ok(value);
         }
+        if let Some(value) = rescaled(&value, to) {
+            return Ok(value);
+        }
         if let SfType::Varchar { length } = to {
             let text = match value {
                 Value::Text(text) if matches!(from, SfType::Varchar { .. }) => text,
@@ -1289,7 +1683,7 @@ impl<'a> Run<'a> {
         Ok(self.value(&format!("SELECT CAST(? AS {to})"), &binds)?.0)
     }
 
-    fn execute(&mut self, text: &Fragment, using: &[Reference], place: Place) -> Ran<()> {
+    fn execute(&mut self, text: &Fragment, using: &[Reference], place: Place) -> Ran<QueryOutcome> {
         let (value, _) = self
             .evaluated(&select(text), text)
             .map_err(in_expression(text.place))?;
@@ -1297,6 +1691,12 @@ impl<'a> Run<'a> {
             Some(sql) if !sql.is_empty() => sql,
             _ => return Err(in_statement(place)(crate::immediate::empty())),
         };
+        let binds = self.texts(using)?;
+        self.run(&sql, &binds).map_err(in_statement(place))
+    }
+
+    /// The variables of a `USING`.
+    fn texts(&self, using: &[Reference]) -> Ran<BTreeMap<usize, Bind>> {
         let mut binds = BTreeMap::new();
         for (n, name) in (1..).zip(using) {
             // The values are texts in the statement (recorded).
@@ -1312,11 +1712,10 @@ impl<'a> Run<'a> {
             };
             binds.insert(n, Bind::new("TEXT", text.as_deref()));
         }
-        self.run(&sql, &binds).map_err(in_statement(place))?;
-        Ok(())
+        Ok(binds)
     }
 
-    fn sql(&mut self, statement: &Fragment, into: &[Reference]) -> Ran<()> {
+    fn sql_answer(&mut self, statement: &Fragment) -> Ran<QueryOutcome> {
         let failed = in_statement(statement.place);
         if script::is_view_of_variables(statement) {
             return Err(failed(SfError::new(
@@ -1325,9 +1724,9 @@ impl<'a> Run<'a> {
                 "SQL compilation error: error line 1 at position 0\nBind variables not allowed in view and UDF definitions.",
             )));
         }
-        let out = if script::takes_binds(&statement.text) {
+        if script::takes_binds(&statement.text) {
             let binds = self.binds(&statement.names).map_err(&failed)?;
-            self.run(&statement.text, &binds).map_err(&failed)?
+            self.run(&statement.text, &binds).map_err(&failed)
         } else {
             // These have no place for a bind, so the values are written into the text.
             let has_select = statement.has_select();
@@ -1340,8 +1739,13 @@ impl<'a> Run<'a> {
                 })
                 .collect::<SfResult<Vec<_>>>()?;
             let sql = statement.with(&values);
-            self.run(&sql, &BTreeMap::new()).map_err(&failed)?
-        };
+            self.run(&sql, &BTreeMap::new()).map_err(&failed)
+        }
+    }
+
+    fn sql(&mut self, statement: &Fragment, into: &[Reference]) -> Ran<()> {
+        let failed = in_statement(statement.place);
+        let out = self.sql_answer(statement)?;
         if into.is_empty() {
             return Ok(());
         }
@@ -1438,6 +1842,43 @@ fn affected(sql: &str, out: &QueryOutcome) -> Affected {
         StatementKind::Unload => Affected::Rows(0),
         _ => Affected::Nothing,
     }
+}
+
+fn not_open(name: &Reference) -> SfError {
+    let message = format!("CURSOR {} is not open", name.name);
+    SfError::new("092201", "P0000", message)
+}
+
+fn uninitialized(name: &Reference, place: Place) -> Failed {
+    in_statement(place)(SfError::new(
+        "092212",
+        "P0000",
+        format!(
+            "Stored procedure execution error: uninitialized resultSet '{}'",
+            name.name
+        ),
+    ))
+}
+
+/// A number that `ty` holds exactly, with its scale: most need no engine.
+fn rescaled(value: &Value, ty: SfType) -> Option<Value> {
+    let (
+        Value::Number { unscaled, scale },
+        SfType::Number {
+            precision,
+            scale: to,
+        },
+    ) = (value, ty)
+    else {
+        return None;
+    };
+    let more = to.checked_sub(*scale)?;
+    let unscaled = unscaled.checked_mul(10_i128.checked_pow(u32::from(more))?)?;
+    let fits = unscaled.unsigned_abs() < 10_u128.checked_pow(u32::from(precision))?;
+    fits.then_some(Value::Number {
+        unscaled,
+        scale: to,
+    })
 }
 
 fn whole(rows: i128) -> Value {
