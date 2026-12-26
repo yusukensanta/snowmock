@@ -778,12 +778,32 @@ impl CatalogExec<'_> {
         Ok(())
     }
 
-    /// Whether there is a table of a view's name.
-    fn table_of(&self, view: &ObjectKey) -> SfResult<bool> {
-        let (Some(d), Some(s)) = (&view.database, &view.schema) else {
-            return Ok(false);
-        };
-        Ok(self.store.table(d, s, &view.name)?.is_some())
+    /// What an `ALTER` answers when there is no such object. For a view the
+    /// answers are the ones recorded on 2026-12-26.
+    fn nothing_to_alter(
+        &self,
+        ty: &ObjectType,
+        key: &ObjectKey,
+        action: &ObjectAlter,
+        if_exists: bool,
+    ) -> SfResult<Output> {
+        let is_view = key.kind == "VIEW";
+        if is_view
+            && matches!(action, ObjectAlter::Set(_) | ObjectAlter::Unset(_))
+            && let (Some(d), Some(s)) = (&key.database, &key.schema)
+            && self.store.table(d, s, &key.name)?.is_some()
+        {
+            return Err(found_type("TABLE", "VIEW"));
+        }
+        if if_exists {
+            return Ok(Output::status(SUCCESS));
+        }
+        let missing = does_not_exist(&ty.display_name(), &key.qualified());
+        Err(if is_view {
+            SfError::new(&missing.code, "42S02", missing.message)
+        } else {
+            missing
+        })
     }
 
     fn alter_object(
@@ -812,22 +832,7 @@ impl CatalogExec<'_> {
                     definition: None,
                 });
             }
-            if key.kind == "VIEW" {
-                if matches!(action, ObjectAlter::Set(_) | ObjectAlter::Unset(_))
-                    && self.table_of(&key)?
-                {
-                    return Err(found_type("TABLE", "VIEW"));
-                }
-                if !if_exists {
-                    let missing = does_not_exist("View", &key.qualified());
-                    return Err(SfError::new(&missing.code, "42S02", missing.message));
-                }
-            }
-            return if if_exists {
-                Ok(Output::status(SUCCESS))
-            } else {
-                Err(does_not_exist(&ty.display_name(), &key.qualified()))
-            };
+            return self.nothing_to_alter(ty, &key, &action, if_exists);
         };
         match action {
             ObjectAlter::RenameTo(new) => {
