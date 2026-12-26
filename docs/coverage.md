@@ -1808,7 +1808,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SYSTEM$BLOCK_INTERNAL_STAGES_PUBLIC_ACCESS_WITH_EXCEPTION`](https://docs.snowflake.com/en/sql-reference/functions/system_block_internal_stages_public_access_with_exception) | Not supported |
 | [`SYSTEM$BLOCK_SNOWFLAKE_MANAGED_STORAGE_VOLUME_PUBLIC_ACCESS`](https://docs.snowflake.com/en/sql-reference/functions/system_block_snowflake_managed_storage_volume_public_access) | Not supported |
 | [`SYSTEM$BLOCK_SNOWFLAKE_MANAGED_STORAGE_VOLUME_PUBLIC_ACCESS_WITH_EXCEPTION`](https://docs.snowflake.com/en/sql-reference/functions/system_block_snowflake_managed_storage_volume_public_access_with_exception) | Not supported |
-| [`SYSTEM$CANCEL_ALL_QUERIES`](https://docs.snowflake.com/en/sql-reference/functions/system_cancel_all_queries) | Not supported |
+| [`SYSTEM$CANCEL_ALL_QUERIES`](https://docs.snowflake.com/en/sql-reference/functions/system_cancel_all_queries) | Stored only |
 | [`SYSTEM$CANCEL_QUERY`](https://docs.snowflake.com/en/sql-reference/functions/system_cancel_query) | Not supported |
 | [`SYSTEM$CANCEL_TASK_GRAPH`](https://docs.snowflake.com/en/sql-reference/functions/system_cancel_task_graph) | Not supported |
 | [`SYSTEM$CAST_MULTI_PARTY_APPROVAL_VOTE`](https://docs.snowflake.com/en/sql-reference/functions/system_cast_multi_party_approval_vote) | Not supported |

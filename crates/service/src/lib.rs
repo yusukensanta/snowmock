@@ -1287,6 +1287,22 @@ fn const_item(
             let held = context::role_in_session(&s.context, catalog, &name)?;
             return Ok((Value::Boolean(held), SfType::Boolean, false));
         }
+        // The statements of a session run one at a time, so while this one
+        // runs, none of the caller's is there to cancel. Those of another
+        // session can't be cancelled here.
+        ConstExpr::CancelAllQueries(id) => {
+            if id != s.id {
+                return Err(SfError::not_supported(
+                    "SYSTEM$CANCEL_ALL_QUERIES of another session",
+                ));
+            }
+            let text = match mode {
+                Mode::Execute => Value::Text("0 cancelled.".into()),
+                Mode::Describe => Value::Null,
+            };
+            let length = 134_217_728;
+            return Ok((text, SfType::Varchar { length }, true));
+        }
         ConstExpr::Context(f) if context::has_long_type(f) => {
             let value = context::of_session(s, catalog, f)?;
             let length = 134_217_728;

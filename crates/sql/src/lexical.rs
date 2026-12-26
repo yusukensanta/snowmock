@@ -63,6 +63,62 @@ pub(crate) fn check(sql: &str) -> SfResult<()> {
     Ok(())
 }
 
+/// The statement without the word `SCOPED` of `CREATE [OR REPLACE] SCOPED
+/// {TEMPORARY | TEMP}`, which Snowpark writes for its own temporary objects;
+/// `None` when there is none. The word is blanked, so positions stay. Snowflake
+/// takes it nowhere else (recorded 2026-12-26).
+pub(crate) fn without_scoped(sql: &str) -> Option<String> {
+    let mut at = 0;
+    if !next_word(sql, &mut at)?.1.eq_ignore_ascii_case("create") {
+        return None;
+    }
+    let mut word = next_word(sql, &mut at)?;
+    if word.1.eq_ignore_ascii_case("or") {
+        if !next_word(sql, &mut at)?.1.eq_ignore_ascii_case("replace") {
+            return None;
+        }
+        word = next_word(sql, &mut at)?;
+    }
+    let (start, scoped) = word;
+    let kind = next_word(sql, &mut at)?.1;
+    let temporary = ["temporary", "temp"]
+        .iter()
+        .any(|t| kind.eq_ignore_ascii_case(t));
+    (scoped.eq_ignore_ascii_case("scoped") && temporary).then(|| {
+        let end = start + scoped.len();
+        format!(
+            "{}{}{}",
+            &sql[..start],
+            " ".repeat(scoped.len()),
+            &sql[end..]
+        )
+    })
+}
+
+/// The next word after `at`, over whitespace and comments, and where it starts.
+fn next_word<'a>(sql: &'a str, at: &mut usize) -> Option<(usize, &'a str)> {
+    loop {
+        let rest = &sql[*at..];
+        let trimmed = rest.trim_start();
+        *at += rest.len() - trimmed.len();
+        if trimmed.starts_with("--") || trimmed.starts_with("//") {
+            *at += line(trimmed);
+        } else if let Some(comment) = trimmed.strip_prefix("/*") {
+            *at += comment.find("*/")? + 4;
+        } else {
+            let end = trimmed
+                .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+                .unwrap_or(trimmed.len());
+            if end == 0 {
+                return None;
+            }
+            let start = *at;
+            *at += end;
+            return Some((start, &trimmed[..end]));
+        }
+    }
+}
+
 fn starts_with(text: &str, start: &str) -> bool {
     text.get(..start.len())
         .is_some_and(|head| head.eq_ignore_ascii_case(start))
