@@ -27,14 +27,17 @@ use sqlparser::ast::{
 use crate::ambiguous::{Check, Columns, Found, Source, date_part, fail, output, together, written};
 use crate::limits;
 use crate::merge::is_volatile;
-use crate::query::{ColumnsOf, HIDDEN, column_name, has_new_values, parts, refers_to, repeat_name};
+use crate::query::{
+    ColumnsOf, HIDDEN, canon_ident, column_name, has_new_values, parts, refers_to, repeat_name,
+};
 use crate::sequence::NEXTVAL_FUNCTION;
 
-/// How many parts of expressions a statement may get this way.
-const MOST: usize = 100_000;
+/// How many parts of expressions a statement may get this way. Planning takes much longer
+/// the deeper aliases read each other: seconds for a chain of about 80.
+const MOST: usize = 10_000;
 
 /// The functions that make a query one of groups.
-const AGGREGATES: [&str; 51] = [
+const AGGREGATES: [&str; 55] = [
     "ANY_VALUE",
     "APPROX_COUNT_DISTINCT",
     "APPROX_PERCENTILE",
@@ -86,6 +89,10 @@ const AGGREGATES: [&str; 51] = [
     "STDDEV_SAMP",
     "SUM",
     "VARIANCE",
+    "VARIANCE_POP",
+    "VARIANCE_SAMP",
+    "VAR_POP",
+    "VAR_SAMP",
 ];
 
 /// Puts the expressions of aliases in `query`, as the engine gets it, where the engine
@@ -454,7 +461,22 @@ impl Replace<'_> {
                     format!("\nInvalid aggregate function in ON clause [{}]", alias.expr),
                 );
             }
+            Clause::On if kind.found > 0 => {
+                return error(
+                    "000993",
+                    format!(
+                        " error line 0 at position -1\n\
+                         SELECT alias '{name}' referring to a subquery cannot be used in the ON clause"
+                    ),
+                );
+            }
             _ => {}
+        }
+        if self.parameters.iter().any(|name| kind.names.contains(name)) {
+            // It would read the parameter instead of the column.
+            return Err(SfError::not_supported(format!(
+                "reading '{name}' in a lambda with a parameter named like one of its columns,"
+            )));
         }
         Ok(Some(&alias.expr))
     }
@@ -480,8 +502,12 @@ impl VisitorMut for Replace<'_> {
                 self.date_parts.extend(part);
             }
             Expr::Lambda(lambda) => {
-                let names = lambda.params.iter().map(|p| p.name.value.clone());
-                self.parameters.extend(names);
+                self.parameters
+                    .extend(lambda.params.iter().map(|parameter| {
+                        let mut name = parameter.name.clone();
+                        canon_ident(&mut name);
+                        name.value
+                    }));
             }
             _ => {}
         }
@@ -542,11 +568,16 @@ impl Visitor for Size {
 /// What the functions of an expression are, without those of queries in it.
 #[derive(Default)]
 struct Kind {
+    /// How many queries deep the visitor is.
     queries: usize,
     /// Whether it takes a value of a sequence.
     next: bool,
+    /// How many queries are in it.
+    found: usize,
     aggregate: bool,
     window: bool,
+    /// The names without a qualifier that it reads.
+    names: BTreeSet<String>,
 }
 
 impl Visitor for Kind {
@@ -554,6 +585,7 @@ impl Visitor for Kind {
 
     fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
         self.queries += 1;
+        self.found += 1;
         ControlFlow::Continue(())
     }
 
@@ -563,6 +595,9 @@ impl Visitor for Kind {
     }
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if let Expr::Identifier(id) = expr {
+            self.names.insert(id.value.clone());
+        }
         if let Expr::Function(function) = expr {
             self.next |= parts(&function.name) == [NEXTVAL_FUNCTION];
             if self.queries == 0 {
@@ -644,9 +679,22 @@ mod tests {
                 "select id as k, filter(x, k -> k > 1) as f from a where k = 2",
                 "select id as k, filter(x, k -> k > 1) as f from a where id = 2",
             ),
+            // Not `filter(x, k -> id > 1)`.
+            (
+                "select id as k, filter(x, k -> k > 1) as f from a",
+                "select filter(x, k -> k > 1) as f, id as k from a",
+            ),
         ] {
             let plain = |sql: &str| rendered(sql).unwrap().replace("\"A\".", "");
-            assert_eq!(plain(sql), plain(same), "{sql}");
+            let items = |sql: &str| {
+                let text = plain(sql);
+                let (list, rest) = text.split_once(" FROM ").unwrap();
+                let list = list.trim_start_matches("SELECT ");
+                let mut list: Vec<_> = list.split(", ").map(str::to_string).collect();
+                list.sort();
+                (list, rest.to_string())
+            };
+            assert_eq!(items(sql), items(same), "{sql}");
         }
     }
 
@@ -681,6 +729,17 @@ mod tests {
                 "002063",
             ),
             ("select random() as r, r as q from a", "SNOWMOCK-0001"),
+            // The item K is one more column K (recorded).
+            ("select id as k, k from a where k = 1", "002028"),
+            ("select var_pop(x) as v from a where v > 1", "000990"),
+            (
+                "select (select max(y) from b) as m from a join b on b.y = m",
+                "000993",
+            ),
+            (
+                "select id as k, filter(x, id -> id > k) as f from a",
+                "SNOWMOCK-0001",
+            ),
         ] {
             assert_eq!(rendered(sql).unwrap_err().code, code, "{sql}");
         }

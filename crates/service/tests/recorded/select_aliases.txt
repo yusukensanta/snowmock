@@ -314,3 +314,38 @@ snowmock: [{"INDEX":"5","L":1},{"INDEX":"6","L":2}]
 
 > SELECT 1 AS a, 2 AS b UNION ALL SELECT id AS a, a + 1 AS b FROM ~s WHERE a = 1 ORDER BY a, b
 [{"A":1,"B":2},{"A":1,"B":2}]
+
+> SELECT id AS k, k FROM ~s WHERE k = 1
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'K'
+
+> SELECT id + 1 AS p, p, p + 1 AS r FROM ~s WHERE id = 1
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'P'
+
+> SELECT id + 1 AS p, (p), p + 1 AS r FROM ~s WHERE id = 1
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'P'
+
+> SELECT id + 1 AS p, p AS p FROM ~s WHERE p = 2
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'P'
+
+> SELECT s.id FROM ~s s JOIN ~s t ON s.id = t.id WHERE EXISTS (SELECT s.x FROM ~r r WHERE r.id = s.id AND x = 10)
+[{"ID":1}]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT VAR_POP(x) AS v FROM ~s WHERE v > 1
+ERR 990 42601 SQL compilation error: error line 1 at position 68
+aggregate function alias 'V' cannot be used in the WHERE clause
+snowmock: ERR 990 42601 SQL compilation error: error line 0 at position -1
+aggregate function alias 'V' cannot be used in the WHERE clause
+
+> SELECT s.id, (SELECT MAX(y) FROM ~r r WHERE r.id = s.id) AS m FROM ~s s JOIN ~r c ON c.y = m ORDER BY 1
+ERR 993 42601 SQL compilation error: error line 1 at position 184
+SELECT alias 'M' referring to a subquery cannot be used in the ON clause
+snowmock: ERR 993 42601 SQL compilation error: error line 0 at position -1
+SELECT alias 'M' referring to a subquery cannot be used in the ON clause
+
+> SELECT s.id, (SELECT MAX(y) FROM ~r r WHERE r.id = s.id) AS m, m + 1 AS n FROM ~s s WHERE m > 1 ORDER BY 1
+[{"ID":1,"M":2,"N":3},{"ID":2,"M":3,"N":4}]
