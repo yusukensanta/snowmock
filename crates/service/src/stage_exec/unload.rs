@@ -1463,21 +1463,22 @@ mod tests {
         let e = f.error("COPY INTO @s/p FROM names PARTITION BY (p)");
         assert!(e.2.contains("stage storage"), "{e:?}");
         assert_eq!(f.list("@s"), ["s/ok_0_0_0.csv"]);
-        // A file and a directory of one name can't both be there (#455).
+        // A file and a directory of one name are both there (#455).
         f.run("COPY INTO @s/x FROM t SINGLE = TRUE");
-        f.error("COPY INTO @s/x/ FROM t");
-        assert_eq!(f.list("@s"), ["s/ok_0_0_0.csv", "s/x"]);
+        f.run("COPY INTO @s/x/ FROM t");
+        let files = ["s/ok_0_0_0.csv", "s/x", "s/x/data_0_0_0.csv"];
+        assert_eq!(f.list("@s"), files);
 
         // A file whose replacement can't be stored stays. The store writes
-        // `<name>#1` first, which is too long for a name of 254 bytes, so the
+        // `%-<name>#1` first, which is too long for a name of 252 bytes, so the
         // file is put there by hand.
-        let long = "y".repeat(254);
+        let long = "y".repeat(252);
         let stage = "named/DB/PUBLIC/S/0";
         for root in ["stages", "stage-meta"] {
             let at = dir.join(root).join(stage);
-            let content = std::fs::read_to_string(at.join("x")).unwrap();
+            let content = std::fs::read_to_string(at.join("%-x")).unwrap();
             let content = content.replace(&format!("{stage}/x\n"), &format!("{stage}/{long}\n"));
-            std::fs::write(at.join(&long), content).unwrap();
+            std::fs::write(at.join(format!("%-{long}")), content).unwrap();
         }
         let before = f.text("@s/yyy");
         f.error(&format!(
