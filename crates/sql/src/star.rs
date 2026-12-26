@@ -12,6 +12,7 @@ use sqlparser::ast::{
     Expr, FromTable, Function, FunctionArg, FunctionArgExpr, FunctionArguments, JoinConstraint,
     JoinOperator, ObjectName, OrderBy, OrderByKind, Query, Select, SelectItem, Statement,
     TableFactor, TableWithJoins, UpdateTableFromKind, Visit, VisitMut, Visitor, VisitorMut,
+    WildcardAdditionalOptions,
 };
 
 /// What the names of the columns start with that snowmock adds to the query of
@@ -232,6 +233,22 @@ pub(crate) fn of_object(function: &mut Function) -> Option<Star<'_>> {
     match list.args.as_mut_slice() {
         [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)] => Some(Star::All),
         [FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(table))] => Some(Star::Of(table)),
+        _ => None,
+    }
+}
+
+/// The options of the `*` or `* EXCLUDE …` that is the only argument of an
+/// `OBJECT_CONSTRUCT`.
+pub(crate) fn of_all(function: &Function) -> Option<WildcardAdditionalOptions> {
+    let name = function.name.to_string().to_ascii_uppercase();
+    if !["OBJECT_CONSTRUCT", "OBJECT_CONSTRUCT_KEEP_NULL"].contains(&name.as_str()) {
+        return None;
+    }
+    match arguments(function) {
+        [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)] => Some(Default::default()),
+        [FunctionArg::Unnamed(FunctionArgExpr::WildcardWithOptions(options))] => {
+            Some(options.clone())
+        }
         _ => None,
     }
 }

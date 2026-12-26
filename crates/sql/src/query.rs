@@ -224,6 +224,14 @@ impl VisitorMut for Normalize<'_> {
                         id.value = id.value.to_ascii_lowercase();
                     }
                 }
+                // Nor the columns in `f(* EXCLUDE …)`.
+                if let FunctionArguments::List(list) = &mut f.args {
+                    for arg in &mut list.args {
+                        if let FunctionArg::Unnamed(FunctionArgExpr::WildcardWithOptions(o)) = arg {
+                            canon_options(o);
+                        }
+                    }
+                }
                 // The visitor doesn't reach the name in `f(t.*)`.
                 if let Some(crate::star::Star::Of(table)) = crate::star::of_object(f) {
                     canon_name(table);
@@ -1360,6 +1368,11 @@ fn canon_wildcard(item: &mut SelectItem) {
         SelectItem::Wildcard(options) => options,
         _ => return,
     };
+    canon_options(options);
+}
+
+/// Normalises the column names in the options of a wildcard.
+fn canon_options(options: &mut WildcardAdditionalOptions) {
     match &mut options.opt_exclude {
         Some(ExcludeSelectItem::Single(name)) => canon_name(name),
         Some(ExcludeSelectItem::Multiple(names)) => names.iter_mut().for_each(canon_name),
