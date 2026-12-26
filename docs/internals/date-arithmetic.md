@@ -1,10 +1,10 @@
 # Date arithmetic
 
-`DATEADD` and `DATEDIFF`, and their other names `TIMEADD`, `TIMESTAMPADD`, `TIMEDIFF` and `TIMESTAMPDIFF`. Recorded on Snowflake 2026-12-26 with about 480 calls (`crates/service/tests/recorded_dates/date_add.txt`).
+`DATEADD` and `DATEDIFF`, and their other names `TIMEADD`, `TIMESTAMPADD`, `TIMEDIFF` and `TIMESTAMPDIFF`, and `+` and `-` with an `INTERVAL`. Recorded on Snowflake 2026-12-26 with about 480 calls (`crates/service/tests/recorded_dates/date_add.txt`), and 131 for intervals (`interval.txt`).
 
 ## How Snowflake does it
 
-References: [DATEADD](https://docs.snowflake.com/en/sql-reference/functions/dateadd), [DATEDIFF](https://docs.snowflake.com/en/sql-reference/functions/datediff).
+References: [DATEADD](https://docs.snowflake.com/en/sql-reference/functions/dateadd), [DATEDIFF](https://docs.snowflake.com/en/sql-reference/functions/datediff), [interval constants](https://docs.snowflake.com/en/sql-reference/data-types-datetime#interval-constants).
 
 **The part** is a string literal or a word, quoted or not, with the spellings that `DATE_TRUNC` takes (`yy`, `qtr`, `mm`, `wk`, `dd`, `hh`, `mi`, `ns`, …). The parts of `DATE_PART` that are no length of time, such as `dayofweek`, `weekiso` and `epoch`, are `002151`. Another expression is `002150`, a day or more with a `TIME` `002152`, and a `NULL` gives an untyped `NULL`.
 
@@ -25,11 +25,26 @@ References: [DATEADD](https://docs.snowflake.com/en/sql-reference/functions/date
 - Beside a `TIMESTAMP_LTZ` or `TIMESTAMP_TZ`, a `DATE` or `TIMESTAMP_NTZ` is a time in the session's zone. A string is read as the type of the other value, and two strings as `TIMESTAMP_NTZ`. Beside a `TIMESTAMP_TZ` it has its own offset, or else the session's zone. A `VARIANT` counts as a string here, and as a number for `DATEADD`'s amount. A `TIME` with anything else is `001044`.
 - The result is `NUMBER(9,0)`, `(18,0)` or `(38,0)`, by the part and the types: see `precision` in `date_add.rs`.
 
+**`x + INTERVAL '1 day, 2 hours'`**, and `-`
+
+- Each part of the text is a `DATEADD`, in the order written: `2024-01-31` plus `1 month, 1 month` is March 29, plus `2 months` March 31. So a `DATE` stays one unless a part is below a day, `0 hours` too.
+- A part is a number, which can have a sign, a fraction and an exponent, and a unit with the names of `DATEADD`. Without a unit it is seconds. A comma goes between two parts, else `001003`. Another unit is `002130`.
+- The interval comes second, and the value has to be a date, time or timestamp; a string isn't read as one (`001044`).
+
+**`x + INTERVAL '1' DAY`**, with the unit outside the text, is a value of a type of its own.
+
+- With `DAY` or less a `DATE` becomes a `TIMESTAMP_NTZ`; with `MONTH` and `YEAR` it stays a `DATE`. A day is 24 hours, so a `TIMESTAMP_LTZ` moves by the instant and not by the wall clock.
+- The number is whole, but for `SECOND` (`260018`). `WEEK` and `QUARTER` are no such units.
+- It can come first in a sum, and doesn't go with a `TIME` (`001044`).
+- It is a value like others: `-INTERVAL '1' HOUR`, comparisons, `CASE` and `* 2` work, and one timestamp minus another gives one. The form with the unit in its text goes only after `+` and `-` (`001044`).
+
 ## How snowmock does it
 
 `date_add.rs` in `snowmock-exec`. The planner checks a call, gives its values the types above with casts, rounds the amount as other integer arguments are (`int_args.rs`), and plans a call of `snowmock_date_add` or `snowmock_date_diff`. These know the session's `TIMEZONE` and `WEEK_START` from the statement's `StatementTime`.
 
 `DATEDIFF` keeps a `DATE` as it is and computes in 128 bits, because a day like `9999-12-31` is no timestamp of nanoseconds.
+
+`snowmock-sql` writes an `INTERVAL` as `snowmock_interval(text, unit)`, except in a window's frame. A planner in `interval.rs` reads the text and plans the additions as `DATEADD` does.
 
 A call with constants is computed while the statement is planned, `CURRENT_DATE()` included. So `d >= DATEADD(day, -7, CURRENT_DATE())` is a comparison with a constant, which skips partitions and rows as any other does.
 
@@ -38,7 +53,9 @@ A call with constants is computed while the statement is planned, `CURRENT_DATE(
 - A timestamp outside the range of nanoseconds (about 1677-09-21 to 2262-04-11), as a value or a result, fails with `SNOWMOCK-0001` (#228), and so does a `DATE` more than 5.8 million years away. `DATEDIFF` takes any `DATE`, such as `9999-12-31`, also beside a timestamp.
 - A `VARIANT` amount with too many digits is `100039` (#530).
 - In `002150` the expression is shown as the engine names it. Messages about the number of arguments name the function alone, and the place in `001044` is line 0.
-- `date + INTERVAL '1 hour'` stays a `DATE` and loses the hour, and intervals with commas aren't read. On Snowflake an interval is added as `DATEADD` does it.
+- An `INTERVAL` that isn't added to or subtracted from a date, time or timestamp fails with `SNOWMOCK-0001`: in a comparison, `CASE`, `COALESCE` or product, beside another one, in a cast (`'1 hour'::INTERVAL`), and on its own. So does one with two units (`'1-2' YEAR TO MONTH`), and adding more than 100 parts to one value, in one text or in several intervals. A table column can't have the type. The messages of `001003` and `260018` are shorter.
+- `'9999-12-31'::DATE - INTERVAL '1' DAY` fails, since its result is a timestamp past 2262 (#228). With `'1 day'` it stays a `DATE` and works. A recursive CTE that adds `INTERVAL '1' DAY` to a `DATE` fails too, as the types of its two parts differ; what Snowflake does there isn't recorded.
+- Without an `INTERVAL`, `date + 1.5` fails, `date - date` is a `NUMBER(38,0)`, a wrong pair of types isn't `001044`, and one timestamp minus another fails (#540).
 
 ## Try it
 

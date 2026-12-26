@@ -10,6 +10,7 @@
 
 use std::sync::Arc;
 
+use arrow::array::timezone::Tz;
 use arrow::array::{Array, ArrayRef, AsArray};
 use arrow::datatypes::{DataType, FieldRef};
 use datafusion::common::DFSchema;
@@ -30,8 +31,14 @@ use crate::session_formats::SessionFormats;
 
 impl Json {
     /// The value with the dates, times, timestamps and bytes in it that have an
-    /// output format in `formats` as strings.
-    pub(super) fn printed(self, formats: &SessionFormats) -> SfResult<Self> {
+    /// output format in `formats` as strings, a `TIMESTAMP_LTZ` in `zone`, the
+    /// time zone of the session that reads it.
+    pub(super) fn printed(mut self, formats: &SessionFormats, zone: Tz) -> SfResult<Self> {
+        self.show_in(zone);
+        self.formatted(formats)
+    }
+
+    fn formatted(self, formats: &SessionFormats) -> SfResult<Self> {
         Ok(match self {
             Self::Typed(Typed::Binary(bytes)) if formats.base64() => {
                 Self::String(to_base64(&bytes))
@@ -44,13 +51,13 @@ impl Json {
             Self::Array(items) => Self::Array(
                 items
                     .into_iter()
-                    .map(|v| v.printed(formats))
+                    .map(|v| v.formatted(formats))
                     .collect::<SfResult<_>>()?,
             ),
             Self::Object(pairs) => Self::Object(
                 pairs
                     .into_iter()
-                    .map(|(key, v)| Ok((key, v.printed(formats)?)))
+                    .map(|(key, v)| Ok((key, v.formatted(formats)?)))
                     .collect::<SfResult<_>>()?,
             ),
             other => other,
@@ -59,26 +66,31 @@ impl Json {
 }
 
 /// `array` with its values [printed](Json::printed), if it is semi-structured.
-pub(crate) fn printed_column(array: &ArrayRef, formats: &SessionFormats) -> SfResult<ArrayRef> {
+pub(crate) fn printed_column(
+    array: &ArrayRef,
+    formats: &SessionFormats,
+    zone: Tz,
+) -> SfResult<ArrayRef> {
     let Some(kind) = Kind::of(array.data_type()).filter(|_| formats.writes()) else {
         return Ok(Arc::clone(array));
     };
     let column = array.as_struct();
     let texts = (0..array.len()).map(|i| {
         text_at(column, i)
-            .map(|text| Ok(json::read(text)?.printed(formats)?.stored()))
+            .map(|text| Ok(json::read(text)?.printed(formats, zone)?.stored()))
             .transpose()
     });
     Ok(kind.column(texts.collect::<SfResult<_>>()?))
 }
 
 /// Has the semi-structured arguments that `call` writes as text printed in
-/// `formats` first, and the dates and times among them `written` in the same.
+/// `formats` first, a `TIMESTAMP_LTZ` in `time_zone`, and the dates and times
+/// among them `written` in the same.
 /// Whether there are any.
 pub(crate) fn print_arguments(
     call: &mut ScalarFunction,
     schema: &DFSchema,
-    formats: &SessionFormats,
+    (formats, time_zone): (&SessionFormats, &str),
     written: impl Fn(&Expr) -> Result<Option<Expr>>,
 ) -> Result<bool> {
     let places: Vec<usize> = match call.func.name() {
@@ -96,6 +108,7 @@ pub(crate) fn print_arguments(
         if Kind::of(&arg.get_type(schema)?).is_some() {
             let printed = ScalarUDF::from(Printed {
                 formats: formats.clone(),
+                time_zone: time_zone.to_string(),
                 signature: Signature::any(1, Volatility::Immutable),
             });
             *arg = Arc::new(printed).call(vec![std::mem::take(arg)]);
@@ -112,6 +125,7 @@ pub(crate) fn print_arguments(
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Printed {
     formats: SessionFormats,
+    time_zone: String,
     signature: Signature,
 }
 
@@ -134,7 +148,8 @@ impl ScalarUDFImpl for Printed {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let array = args.args[0].to_array(args.number_rows)?;
-        printed_column(&array, &self.formats)
+        let zone = crate::ltz::zone(&self.time_zone)?;
+        printed_column(&array, &self.formats, zone)
             .map(ColumnarValue::Array)
             .map_err(functions::sf)
     }

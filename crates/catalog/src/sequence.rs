@@ -23,9 +23,10 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use snowmock_core::{SfError, SfResult, Value};
+use snowmock_core::{SfError, SfResult, Timestamp, Value};
 
 use crate::model::ColumnDef;
+use crate::model::Table;
 use crate::object::{CatalogObject, ObjectKey};
 use crate::show::{ShowColumn, ShowResult, ltz, text};
 use crate::store::MetadataStore;
@@ -313,9 +314,10 @@ pub fn next_values(
 }
 
 /// Hands out `count` values of the `AUTOINCREMENT` / `IDENTITY` column
-/// `column` of `table` (database, schema, name) and moves it past them.
-/// `None` when the table or the column is gone, or the column is no such
-/// column any more.
+/// `column` of the table that was `table` (database, schema, name) and was
+/// created at `created_on`, and moves it past them. `None` when the column is
+/// gone or is no such column any more. When the table is gone the values are
+/// for rows that nothing will hold: any do.
 ///
 /// # Errors
 /// `090151` when the next value after the block doesn't fit a 64-bit
@@ -323,13 +325,16 @@ pub fn next_values(
 pub fn next_identity_values(
     store: &dyn MetadataStore,
     table: (&str, &str, &str),
+    created_on: Timestamp,
     column: &str,
     count: u64,
 ) -> SfResult<Option<Block>> {
     let _one_at_a_time = hold();
-    let (database, schema, name) = table;
-    let Some(mut stored) = store.table(database, schema, name)? else {
-        return Ok(None);
+    let Some(mut stored) = table_now(store, table, created_on)? else {
+        return Ok(Some(Block {
+            first: 0,
+            increment: 0,
+        }));
     };
     let Some(identity) = stored
         .columns
@@ -348,8 +353,30 @@ pub fn next_identity_values(
     }
     identity.next =
         after(block.first, block.increment, count).ok_or_else(|| out_of_range("AUTOINCREMENT"))?;
-    store.update_table(table, stored)?;
+    let [database, schema, name] =
+        [&stored.database, &stored.schema, &stored.name].map(Clone::clone);
+    store.update_table((&database, &schema, &name), stored)?;
     Ok(Some(block))
+}
+
+/// The table that was `table` (database, schema, name) and was created at
+/// `created_on`, by the name that it has now. `None` when it is gone, also when
+/// another one has its name.
+///
+/// # Errors
+/// When the store fails.
+pub fn table_now(
+    store: &dyn MetadataStore,
+    (database, schema, name): (&str, &str, &str),
+    created_on: Timestamp,
+) -> SfResult<Option<Table>> {
+    let same = |now: &Table| now.created_on == created_on;
+    let found = store.table(database, schema, name)?.filter(same);
+    if found.is_some() {
+        return Ok(found);
+    }
+    // It can have been renamed.
+    Ok(store.tables(None, None)?.into_iter().find(same))
 }
 
 /// What Snowflake shows as the default of a column whose sequence is gone.
@@ -489,7 +516,6 @@ pub fn show(objects: &[CatalogObject]) -> SfResult<ShowResult> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use snowmock_core::Timestamp;
 
     use super::*;
     use crate::{CreateMode, Database, MemoryStore, Schema};
@@ -607,7 +633,7 @@ mod tests {
 
     #[test]
     fn an_identity_column_has_a_sequence_of_its_own() {
-        use crate::{ColumnDef, Identity, Table, TableKind};
+        use crate::{Identity, TableKind};
         use snowmock_core::SfType;
 
         let store = store_with("SEQ", &[]);
@@ -631,8 +657,8 @@ mod tests {
             changed: None,
         };
         store.create_table(table, CreateMode::Fail).unwrap();
-        let t = ("DB", "S", "T");
-        let block = |column, count| next_identity_values(&store, t, column, count).unwrap();
+        let (t, at) = (("DB", "S", "T"), Timestamp::from_micros(0));
+        let block = |column, count| next_identity_values(&store, t, at, column, count).unwrap();
         assert_eq!(
             block("ID", 2),
             Some(Block {
@@ -650,8 +676,12 @@ mod tests {
         assert_eq!(block("V", 1), None);
         assert_eq!(block("NONE", 1), None);
         assert_eq!(
-            next_identity_values(&store, ("DB", "S", "X"), "ID", 1).unwrap(),
-            None
+            next_identity_values(&store, t, Timestamp::from_micros(1), "ID", 1).unwrap(),
+            Some(Block {
+                first: 0,
+                increment: 0
+            }),
+            "another table of the name"
         );
         let stored = store.table("DB", "S", "T").unwrap().unwrap();
         assert_eq!(stored.columns[0].identity.unwrap().next, 25);
