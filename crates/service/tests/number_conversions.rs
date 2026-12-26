@@ -112,3 +112,39 @@ fn a_try_cast_of_a_float_guards_as_any_condition_that_cannot_fail() {
         assert_eq!(texts(&svc, &token, &sql), ["1"], "{condition}");
     }
 }
+
+/// A double in a `VARIANT` is rounded from its binary value, a decimal number
+/// from its digits (#762).
+#[test]
+fn a_double_in_a_variant_is_rounded_as_a_float() {
+    let (svc, token) = session();
+    for (value, number) in [
+        ("to_variant(2.675::float)::number(10,2)", "2.67"),
+        ("to_variant(1.005::float)::number(10,2)", "1.00"),
+        (
+            "to_variant(0.1::float)::number(38,20)",
+            "0.10000000000000000555",
+        ),
+        ("parse_json('2.675e0')::number(10,2)", "2.67"),
+        ("parse_json('2.675')::number(10,2)", "2.68"),
+        ("to_number(to_variant(2.675::float), 10, 2)", "2.67"),
+        ("array_construct(2.675::float)[0]::number(10,2)", "2.67"),
+        (
+            "object_construct('a', 2.675::float):a::number(10,2)",
+            "2.67",
+        ),
+        ("to_variant(2.5::float)::int", "3"),
+        ("to_variant(0.49999999999999994::float)::int", "0"),
+        (
+            "to_variant(1e23::float)::number(38,0)",
+            "99999999999999991611392",
+        ),
+        (
+            "parse_json('[1.5e-7]')[0]::number(38,30)",
+            "0.000000149999999999999993212217",
+        ),
+    ] {
+        let sql = format!("select ({value})::varchar");
+        assert_eq!(texts(&svc, &token, &sql), [number], "{value}");
+    }
+}

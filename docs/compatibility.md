@@ -213,7 +213,7 @@ These recorded behaviours are easy to get wrong, so each is listed here with the
   - Too many digits fail with `100046`, or `100039` when the source is a string.
   - `::` binds tighter than unary minus.
   - `TO_NUMBER`, `TO_DECIMAL`, `TO_NUMERIC`, `TO_DOUBLE` and their `TRY_` forms are these casts with Snowflake's checks of types, precision and scale (#650). With a format they read a text by it; forms of a format that aren't recorded, and a precision of 0, are `SNOWMOCK-0001`. `TRUE::NUMBER` as written is `SNOWMOCK-0001`.
-  - A text is read as on Snowflake: `'.'` and `'e3'` are 0 as a `NUMBER`, and a `FLOAT` reads `'0x1A'` and `'1.5f'`. A `FLOAT` is cast to `NUMBER` from its exact binary value (`2.675::FLOAT` gives `2.67`). Up to v0.14.13 these texts failed (NULL with `TRY_CAST`), and that cast gave `2.68`.
+  - A text is read as on Snowflake: `'.'` and `'e3'` are 0 as a `NUMBER`, and a `FLOAT` reads `'0x1A'` and `'1.5f'`. A `FLOAT` is cast to `NUMBER` from its exact binary value (`2.675::FLOAT` gives `2.67`). Up to v0.14.13 these texts failed (NULL with `TRY_CAST`), and that cast gave `2.68`, as it did for a double in a `VARIANT` (#762).
 - **Integer arguments** (#156); see [casts](internals/casts.md):
   - A function that needs an integer rounds any number half away from zero: `SUBSTR('abcd', 2.5)` is `'cd'`.
   - Out of range, `SUBSTR`, `LEFT` and `RIGHT` give an empty or whole string; `LPAD`, `RPAD`, `ROUND` and `TRUNC` fail with `100038` past 64 bits and `100039` past 32; `REPEAT` fails with `100046`, showing the count times the string's length. A `FLOAT` fails with `100046` from 18 digits (9 for the 32-bit functions).

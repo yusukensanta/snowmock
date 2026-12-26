@@ -440,6 +440,16 @@ fn plain(v: f64) -> String {
     format!("{v}")
 }
 
+/// A double with all its digits: `2.675` is a little less than that.
+fn exact(v: f64) -> String {
+    if !v.is_finite() {
+        return plain(v);
+    }
+    // No double has more than 1074 digits after the point.
+    let text = format!("{v:.1100}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 /// `100046`: a number that no `NUMBER` holds.
 pub(super) fn out_of_range(number: Number) -> SfError {
     let shown = match number {
@@ -599,7 +609,9 @@ fn scalar(
         (_, Json::Null) => return Ok(None),
         (_, Json::String(s)) if converts(&s, target) => s,
         ("FIXED", Json::Number(n)) if !fits(n) => return Err(out_of_range(n)),
-        ("FIXED" | "REAL", Json::Number(Number::Double(v))) => plain(v),
+        // Every binary digit, as the value is rounded from them (#762).
+        ("FIXED", Json::Number(Number::Double(v))) => exact(v),
+        ("REAL", Json::Number(Number::Double(v))) => plain(v),
         ("FIXED" | "REAL", Json::Number(n)) => n.text(),
         ("FIXED" | "REAL", Json::Bool(b)) => u8::from(b).to_string(),
         ("BOOLEAN", Json::Bool(b)) => b.to_string(),
