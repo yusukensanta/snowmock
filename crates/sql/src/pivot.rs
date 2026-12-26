@@ -54,21 +54,31 @@ const AGGREGATES: [&str; 23] = [
 ];
 
 /// The other aggregates that Snowflake has, which this can't write.
-const OTHER_AGGREGATES: [&str; 9] = [
-    "ANY_VALUE",
+const OTHER_AGGREGATES: [&str; 6] = [
     "APPROX_COUNT_DISTINCT",
     "APPROX_TOP_K",
-    "COUNT_IF",
     "HASH_AGG",
     "HLL",
-    "LISTAGG",
     "VARIANCE_POP",
     "VARIANCE_SAMP",
 ];
 
+/// Where the column stands in the call that the engine gets.
+#[derive(Clone, Copy)]
+enum Form {
+    /// Its only argument.
+    Plain,
+    /// `LISTAGG`: before the empty delimiter.
+    Listagg,
+    /// `COUNT_IF(c)`, which is `SUM(IFF(c, 1, 0))` by now.
+    CountIf,
+}
+
 /// The parts of the aggregate of a `PIVOT`.
 struct Aggregate {
+    /// The call as the engine gets it, and which one it is.
     function: Function,
+    form: Form,
     /// The column that it reads, as written.
     argument: Expr,
     column: String,
@@ -324,8 +334,44 @@ fn conditional(aggregate: &Aggregate, key: &Expr, value: Expr) -> Expr {
         else_result: None,
     };
     let mut function = aggregate.function.clone();
-    set_arguments(&mut function, vec![case]);
+    match (aggregate.form, first_argument(&mut function)) {
+        (Form::CountIf, Some(Expr::Function(iff))) => {
+            if let Some(condition) = first_argument(iff) {
+                *condition = case;
+            }
+        }
+        (_, Some(argument)) => *argument = case,
+        (_, None) => {}
+    }
     Expr::Function(function)
+}
+
+fn first_argument(function: &mut Function) -> Option<&mut Expr> {
+    match &mut function.args {
+        FunctionArguments::List(list) => match list.args.first_mut() {
+            Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))) => Some(expr),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The arguments of a call that has only expressions.
+fn expressions(function: &Function) -> Option<Vec<&Expr>> {
+    let FunctionArguments::List(list) = &function.args else {
+        return None;
+    };
+    let distinct = list.duplicate_treatment == Some(DuplicateTreatment::Distinct);
+    if distinct || !list.clauses.is_empty() {
+        return None;
+    }
+    list.args
+        .iter()
+        .map(|arg| match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(expr),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The column that `expr` names, without its qualifier.
@@ -337,44 +383,64 @@ fn column_of(expr: &Expr) -> Option<String> {
     }
 }
 
+fn is_text(expr: &Expr, text: &str) -> bool {
+    matches!(expr, Expr::Value(value) if matches!(&value.value, Value::SingleQuotedString(s) if s == text))
+}
+
 /// Reads `<aggregate>(<column>)`, the only form that Snowflake's grammar has.
 fn read_aggregate(expr: &Expr, alias: Option<&Ident>) -> SfResult<Aggregate> {
     let unsupported = || SfError::not_supported("this form of aggregate in a PIVOT");
     let Expr::Function(function) = expr else {
         return Err(unsupported());
     };
-    let mut name = function.name.to_string().to_ascii_uppercase();
-    // How `LISTAGG` is written for the engine (`aggregates.rs`).
-    if name == "SNOWMOCK_LISTAGG" {
-        name = "LISTAGG".to_string();
-    }
-    if !AGGREGATES.contains(&name.as_str()) {
-        let known = is_function(&name.to_ascii_lowercase());
-        if OTHER_AGGREGATES.contains(&name.as_str()) || !known {
-            return Err(SfError::not_supported(format!(
-                "the function {name} in a PIVOT"
-            )));
-        }
-        return Err(SfError::new(
-            "001086",
-            "42601",
-            format!("SQL compilation error:\n'{name}' is not a recognized aggregate function"),
-        ));
-    }
-    let FunctionArguments::List(list) = &function.args else {
-        return Err(unsupported());
-    };
-    let distinct = list.duplicate_treatment == Some(DuplicateTreatment::Distinct);
-    let plain = !distinct
-        && list.clauses.is_empty()
-        && function.over.is_none()
+    let name = function.name.to_string().to_ascii_uppercase();
+    let plain = function.over.is_none()
         && function.filter.is_none()
         && function.within_group.is_empty()
         && function.null_treatment.is_none();
-    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(argument))] = list.args.as_slice() else {
+    let arguments = expressions(function).filter(|_| plain);
+    // `aggregates.rs` has rewritten these two by now.
+    let (form, argument) = match (name.as_str(), arguments.as_deref()) {
+        // With the delimiter and what says how it is ordered, both empty.
+        ("SNOWMOCK_LISTAGG", Some([argument, delimiter, how]))
+            if is_text(delimiter, "") && is_text(how, " ") =>
+        {
+            (Form::Listagg, Some(*argument))
+        }
+        ("SNOWMOCK_LISTAGG", _) => return Err(unsupported()),
+        ("SUM", Some([Expr::Function(iff)]))
+            if iff.name.to_string().eq_ignore_ascii_case("iff") =>
+        {
+            let condition = expressions(iff).and_then(|all| all.first().copied());
+            (Form::CountIf, condition)
+        }
+        (_, arguments) => {
+            if !AGGREGATES.contains(&name.as_str()) {
+                let known = is_function(&name.to_ascii_lowercase());
+                // Snowflake's `PIVOT` takes no `ANY_VALUE` (recorded).
+                if name != "ANY_VALUE" && (OTHER_AGGREGATES.contains(&name.as_str()) || !known) {
+                    return Err(SfError::not_supported(format!(
+                        "the function {name} in a PIVOT"
+                    )));
+                }
+                return Err(SfError::new(
+                    "001086",
+                    "42601",
+                    format!(
+                        "SQL compilation error:\n'{name}' is not a recognized aggregate function"
+                    ),
+                ));
+            }
+            match arguments {
+                Some([argument]) => (Form::Plain, Some(*argument)),
+                _ => return Err(unsupported()),
+            }
+        }
+    };
+    let Some(argument) = argument else {
         return Err(unsupported());
     };
-    let Some(column) = column_of(argument).filter(|_| plain) else {
+    let Some(column) = column_of(argument) else {
         return Err(unsupported());
     };
     let alias = alias.map(|alias| {
@@ -384,6 +450,7 @@ fn read_aggregate(expr: &Expr, alias: Option<&Ident>) -> SfResult<Aggregate> {
     });
     Ok(Aggregate {
         function: function.clone(),
+        form,
         argument: argument.clone(),
         column,
         alias,
