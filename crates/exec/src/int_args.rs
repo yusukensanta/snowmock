@@ -1325,14 +1325,20 @@ mod tests {
         // 300 kB times 8001 rows is more than an array holds (#489). Strings go the
         // same way, but slowly: `byte_funcs.rs` tests their parts.
         let engine = engine();
-        let rows: Vec<_> = (0..8001).map(|i| format!("({})", i % 3 + 1)).collect();
+        let rows: Vec<_> = (0..8001).map(|i| format!("({i}, {})", i % 3 + 1)).collect();
         for (call, total) in [
             ("substr(lpad(x'00', 300000, x'01'), n, 1)", 8_001),
             ("substr(lpad(x'00', 300000, x'01'), -n, 1)", 8_001),
             ("lpad(x'0a', n, lpad(x'00', 300000, x'01'))", 16_002),
+            ("repeat(repeat('a', 300000), 0 * n)", 0),
+            // Not a whole count: half of the constant for one row in 4000.
+            (
+                "repeat(repeat('a', 300000), CASE WHEN i % 4000 = 0 THEN 0.5 ELSE 0 END)",
+                450_000,
+            ),
         ] {
             let sum = format!(
-                "(SELECT SUM(LENGTH({call})) FROM (VALUES {}) AS t(n))",
+                "(SELECT SUM(LENGTH({call})) FROM (VALUES {}) AS t(i, n))",
                 rows.join(", ")
             );
             let want = snowmock_core::Value::Number {

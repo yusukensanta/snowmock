@@ -7,6 +7,8 @@
 //! Recorded on 2026-12-25 (#287,
 //! `crates/service/tests/recorded/binary_functions.txt`).
 //!
+//! `REPEAT` takes no binary value and is here only for what follows.
+//!
 //! For strings, the engine's functions copy a constant once for each row and
 //! panic when a batch needs more than an array holds, so they get the rows in
 //! parts ([`parts`], #489).
@@ -22,8 +24,9 @@ use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, BinaryArray, BinaryBuilder};
 use arrow::datatypes::{DataType, Field, FieldRef, Int64Type};
+use datafusion::common::internal_err;
 use datafusion::error::{DataFusionError, Result};
-use datafusion::functions::unicode;
+use datafusion::functions::{string, unicode};
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::{
     ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
@@ -49,6 +52,7 @@ pub(crate) fn register(ctx: &SessionContext) {
         (unicode::lpad(), Does::Pad { left: true }),
         (unicode::rpad(), Does::Pad { left: false }),
         (unicode::substr(), Does::Substr),
+        (string::repeat(), Does::Repeat),
     ] {
         ctx.register_udf(wrap(inner, does));
     }
@@ -74,8 +78,12 @@ enum Does {
     Left,
     Right,
     Reverse,
-    Pad { left: bool },
+    Pad {
+        left: bool,
+    },
     Substr,
+    /// Not for bytes: [`crate::mixed_bytes`] refuses them.
+    Repeat,
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -190,19 +198,32 @@ impl ByteFunction {
             return self.inner.invoke_with_args(args);
         }
         let constants = args.args.iter().map(constant_bytes).sum();
-        let pads = matches!(self.does, Does::Pad { .. });
+        let grows = matches!(self.does, Does::Pad { .. } | Does::Repeat);
         let counts = match args.args.get(1) {
-            Some(count) if pads && count.data_type() == DataType::Int64 => {
+            Some(count) if grows && count.data_type() == DataType::Int64 => {
                 Some(count.to_array(args.number_rows)?)
             }
             _ => None,
         };
+        // The strings that are repeated, unless it is a constant.
+        let strings = match args.args.first() {
+            Some(ColumnarValue::Array(strings)) if self.does == Does::Repeat => {
+                Some(arrow::compute::cast(strings, &DataType::LargeUtf8)?)
+            }
+            _ => None,
+        };
         let parts = parts(args.number_rows, part, |row| {
-            // A character has up to 4 bytes.
-            let padded = counts.as_ref().map_or(0, |counts| {
-                count(counts.as_primitive::<Int64Type>().value(row)).saturating_mul(4)
+            let times = counts.as_ref().map_or(0, |counts| {
+                count(counts.as_primitive::<Int64Type>().value(row))
             });
-            padded.saturating_add(constants)
+            let one = match self.does {
+                Does::Repeat => strings.as_ref().map_or(constants, |s| {
+                    usize::try_from(s.as_string::<i64>().value_length(row)).unwrap_or_default()
+                }),
+                // A character of padding has up to 4 bytes.
+                _ => 4,
+            };
+            times.saturating_mul(one).saturating_add(constants)
         });
         if parts.len() < 2 {
             return self.inner.invoke_with_args(args);
@@ -269,6 +290,7 @@ impl ByteFunction {
                     let (start, end) = (count(start), count(end).min(value.len()));
                     Cow::from(value.get(start..end).unwrap_or_default())
                 }
+                Does::Repeat => return internal_err!("REPEAT takes no bytes"),
                 Does::Pad { left } => Cow::from(padded(value, count(number(1)), bytes(2), left)?),
             };
             room = room
@@ -428,6 +450,45 @@ mod tests {
             assert_eq!(out, [Some("xya"), None, None, Some("ab")], "{part}");
         }
         assert!(run(1, 4).is_err());
+    }
+
+    #[test]
+    fn a_repeated_string_counts_with_its_length() {
+        use arrow::array::{Int64Array, StringArray};
+        let repeat = ByteFunction {
+            inner: string::repeat(),
+            does: Does::Repeat,
+            aliases: vec![],
+            signature: Signature::user_defined(Volatility::Immutable),
+        };
+        let strings = StringArray::from(vec![Some("ab"), None, Some("é"), Some("abc")]);
+        let field = |t| Arc::new(Field::new("", t, true));
+        let run = |string: ColumnarValue, part, room| {
+            let args = ScalarFunctionArgs {
+                args: vec![
+                    string,
+                    ColumnarValue::Array(Arc::new(Int64Array::from(vec![2, 9, 1, -1]))),
+                ],
+                arg_fields: vec![field(DataType::Utf8), field(DataType::Int64)],
+                number_rows: 4,
+                return_field: field(DataType::Utf8),
+                config_options: Arc::default(),
+            };
+            let out = repeat.text(args, part, room)?.into_array(4)?;
+            let out = out.as_string::<i32>().iter();
+            Ok::<_, DataFusionError>(out.map(|t| t.map(str::to_string)).collect::<Vec<_>>())
+        };
+        let text = |t: &str| Some(t.to_string());
+        let column = || ColumnarValue::Array(Arc::new(strings.clone()));
+        for part in [1, 4, 1000] {
+            let out = run(column(), part, 6).unwrap();
+            assert_eq!(out, [text("abab"), None, text("é"), text("")], "{part}");
+        }
+        assert!(run(column(), 1, 5).is_err());
+        let constant = || ColumnarValue::Scalar(ScalarValue::from("x"));
+        let out = run(constant(), 3, 12).unwrap();
+        assert_eq!(out, [text("xx"), text("xxxxxxxxx"), text("x"), text("")]);
+        assert!(run(constant(), 3, 11).is_err());
     }
 
     #[test]
