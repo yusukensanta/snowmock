@@ -212,6 +212,7 @@ These recorded behaviours are easy to get wrong, so each is listed here with the
   - Each target type has its own code for a string that doesn't parse: `100038` for numbers, `100037` for booleans, `100040` for dates, `100108` for times and `100035` for timestamps.
   - Too many digits fail with `100046`, or `100039` when the source is a string.
   - `::` binds tighter than unary minus.
+  - A comparison of types that Snowflake doesn't compare, such as a date with a number, fails with `001038` (`001010` for a `TIME` and a timestamp, #760). Up to v0.14.13 `d = 1` over a date gave `FALSE`.
   - `TO_NUMBER`, `TO_DECIMAL`, `TO_NUMERIC`, `TO_DOUBLE` and their `TRY_` forms are these casts with Snowflake's checks of types, precision and scale (#650). With a format they read a text by it; forms of a format that aren't recorded, and a precision of 0, are `SNOWMOCK-0001`. `TRUE::NUMBER` as written is `SNOWMOCK-0001`.
   - A text is read as on Snowflake: `'.'` and `'e3'` are 0 as a `NUMBER`, and a `FLOAT` reads `'0x1A'` and `'1.5f'`. A `FLOAT` is cast to `NUMBER` from its exact binary value (`2.675::FLOAT` gives `2.67`). Up to v0.14.13 these texts failed (NULL with `TRY_CAST`), and that cast gave `2.68`.
 - **Integer arguments** (#156); see [casts](internals/casts.md):

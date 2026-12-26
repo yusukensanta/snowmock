@@ -483,11 +483,12 @@ fn uses_that_are_not_emulated_fail() {
     for sql in [
         "select id from u where v",
         "select v.variant from u",
-        "select id from u where a = 1",
         "with recursive r as (select v from u union select v from r) select to_json(v) from r",
     ] {
         assert_eq!(code(&svc, &t, sql), "SNOWMOCK-0001", "{sql}");
     }
+    // Snowflake refuses it too (#760).
+    assert_eq!(code(&svc, &t, "select id from u where a = 1"), "001038");
     assert_eq!(
         code(&svc, &t, "select v from u union all select s from u"),
         "001790"

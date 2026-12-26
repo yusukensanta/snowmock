@@ -84,7 +84,6 @@ References: [POSITION](https://docs.snowflake.com/en/sql-reference/functions/pos
 - `REDUCE` is `SNOWMOCK-0001` for a lambda that gives more decimal places each round (`a * 1.5`), and for a start that would be written or rounded otherwise as the lambda's type (a `FLOAT` start with a string lambda). An aggregate in a lambda is `SNOWMOCK-0001` (Snowflake: `001156`). `001044` for these functions has no place.
 - A Jaro similarity of exactly 0.7 gets nothing for its beginning; what Snowflake does there isn't recorded. The three functions of texts refuse a `TIMESTAMP_LTZ` and a `TIMESTAMP_TZ`.
 - `EQUAL_NULL` of a boolean and a number or a string is `SNOWMOCK-0001`, as `=` of them is; Snowflake compares them.
-- A date, time or timestamp compared with a number or boolean fails with `001038` in `EQUAL_NULL` as on Snowflake, but `=`, `IS NOT DISTINCT FROM` and `DECODE` answer `FALSE` for some of these, where Snowflake fails.
 - `s::INT > 1 AND SQUARE(n) > 1` runs if `n` excludes the rows with a bad `s`. Snowflake converts first and fails with `100038` (recorded 2026-12-26).
 - `ZEROIFNULL(COUNT(x))` is a `NUMBER(38,0)`, on Snowflake a `NUMBER(18,0)`, as everywhere a count is used ([arithmetic](arithmetic.md)). `NULLIFZERO(NULL)` has the type `VARCHAR`, as `NULL` itself.
 - The numbers of `RANDOM` with a seed aren't Snowflake's. `SUM(RANDOM(1))` failed there with an internal error (`000603`) and works here.

@@ -194,7 +194,6 @@ Can not convert parameter ''50'' of type [VARCHAR(2)] into expected type [BINARY
 > SELECT x = 1 r FROM ~m
 ERR 1038 22023 SQL compilation error:
 Can not convert parameter '1' of type [NUMBER(1,0)] into expected type [BINARY(8388608)]
-snowmock: ERR SNOWMOCK-0001
 
 > SELECT EQUAL_NULL(x, '50') r FROM ~m
 ERR 1038 22023 SQL compilation error:

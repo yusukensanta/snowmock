@@ -1,0 +1,288 @@
+//! Which types compare with which (#760).
+//!
+//! In `=`, `<`, `IN`, `BETWEEN`, a join's `ON`, `CASE x WHEN` and
+//! `IS NOT DISTINCT FROM`, Snowflake reads the other value as the type of the
+//! first where it can, and else fails with `001038`, or with `001010` for a
+//! `TIME` and a timestamp (recorded 2026-12-26,
+//! `crates/service/tests/comparison_types.rs`). The engine compares more, such
+//! as a date with a number, and answers. [`check`] refuses what Snowflake
+//! refuses before the engine has added its casts, while the types are still
+//! those of the statement.
+
+use arrow::datatypes::DataType;
+use datafusion::common::DFSchema;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
+use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, Operator};
+use datafusion::sql::sqlparser::ast::BinaryOperator;
+use snowmock_core::SfError;
+
+use crate::ltz::input_schema;
+use crate::mixed_bytes::{type_name, unlike};
+use crate::timestamp_tz::is_timestamp_tz;
+use crate::variant::Kind;
+
+/// The types that compare alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Family {
+    Number,
+    Text,
+    Binary,
+    Boolean,
+    Date,
+    Time,
+    Timestamp,
+    Variant,
+    Object,
+    Array,
+}
+
+fn family(ty: &DataType) -> Option<Family> {
+    Some(match ty {
+        ty if ty.is_integer() || ty.is_floating() => Family::Number,
+        DataType::Decimal128(..) => Family::Number,
+        ty if ty.is_string() => Family::Text,
+        ty if ty.is_binary() => Family::Binary,
+        DataType::Boolean => Family::Boolean,
+        DataType::Date32 => Family::Date,
+        DataType::Time64(_) => Family::Time,
+        DataType::Timestamp(..) => Family::Timestamp,
+        ty if is_timestamp_tz(ty) => Family::Timestamp,
+        ty => match Kind::of(ty)? {
+            Kind::Variant => Family::Variant,
+            Kind::Object => Family::Object,
+            Kind::Array => Family::Array,
+        },
+    })
+}
+
+/// Whether Snowflake compares values of the two.
+fn compare(a: Family, b: Family) -> bool {
+    use Family::{Array, Binary, Boolean, Date, Number, Object, Text, Timestamp, Variant};
+    let pair = |x: Family, y: Family| (a == x && b == y) || (a == y && b == x);
+    a == b
+        || match (a, b) {
+            (Binary, _) | (_, Binary) => false,
+            (Variant, _) | (_, Variant) => true,
+            (Object | Array, _) | (_, Object | Array) => false,
+            (Text, _) | (_, Text) => true,
+            _ => pair(Number, Boolean) || pair(Date, Timestamp),
+        }
+}
+
+/// Whether the engine's type of `expr` is Snowflake's: arithmetic and `CASE`
+/// are typed once more after this.
+fn typed(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column(_)
+        | Expr::OuterReferenceColumn(..)
+        | Expr::Literal(..)
+        | Expr::Cast(_)
+        | Expr::TryCast(_)
+        | Expr::ScalarFunction(_) => true,
+        Expr::Alias(alias) => typed(&alias.expr),
+        _ => false,
+    }
+}
+
+/// The values of a tuple: `(x, v)`.
+fn tuple(expr: &Expr) -> Option<&[Expr]> {
+    match expr {
+        Expr::ScalarFunction(f) if f.func.name() == "struct" => Some(&f.args),
+        _ => None,
+    }
+}
+
+/// Fails if `value` can't be compared with `first`, the value that decides.
+fn pair(first: &Expr, value: &Expr, schema: &DFSchema) -> Result<()> {
+    if let (Some(first), Some(value)) = (tuple(first), tuple(value)) {
+        for (first, value) in first.iter().zip(value) {
+            pair(first, value, schema)?;
+        }
+        return Ok(());
+    }
+    if !(typed(first) && typed(value)) {
+        return Ok(());
+    }
+    let (Some(a), Some(b)) = (
+        family(&first.get_type(schema)?),
+        family(&value.get_type(schema)?),
+    ) else {
+        return Ok(());
+    };
+    // Bytes beside text are [`crate::mixed_bytes`]'s, which knows their lengths.
+    let bytes = matches!(
+        (a, b),
+        (Family::Binary, Family::Text) | (Family::Text, Family::Binary)
+    );
+    if compare(a, b) || bytes {
+        return Ok(());
+    }
+    let time_and_timestamp = matches!(
+        (a, b),
+        (Family::Time, Family::Timestamp) | (Family::Timestamp, Family::Time)
+    );
+    if !time_and_timestamp {
+        return Err(unlike(first, value, schema)?);
+    }
+    let (time, other) = if a == Family::Time {
+        (first, value)
+    } else {
+        (value, first)
+    };
+    let message = format!(
+        "SQL compilation error:\nincompatible types: [{}] and [{}]",
+        type_name(time, schema)?,
+        type_name(other, schema)?
+    );
+    Err(DataFusionError::External(Box::new(SfError::new(
+        "001010", "42846", message,
+    ))))
+}
+
+fn is_comparison(op: Operator) -> bool {
+    matches!(
+        op,
+        Operator::Eq
+            | Operator::NotEq
+            | Operator::Lt
+            | Operator::LtEq
+            | Operator::Gt
+            | Operator::GtEq
+            | Operator::IsDistinctFrom
+            | Operator::IsNotDistinctFrom
+    )
+}
+
+/// Checks `expr` itself, not what is inside it.
+fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
+    match expr {
+        Expr::BinaryExpr(b) if is_comparison(b.op) => pair(&b.left, &b.right, schema),
+        Expr::Between(b) => {
+            pair(&b.expr, &b.low, schema)?;
+            pair(&b.expr, &b.high, schema)
+        }
+        Expr::InList(l) => l
+            .list
+            .iter()
+            .try_for_each(|value| pair(&l.expr, value, schema)),
+        Expr::Case(c) => match &c.expr {
+            Some(value) => c
+                .when_then_expr
+                .iter()
+                .try_for_each(|(when, _)| pair(value, when, schema)),
+            None => Ok(()),
+        },
+        Expr::InSubquery(q) => {
+            let query = &q.subquery.subquery;
+            let column = Expr::Column(query.schema().columns()[0].clone());
+            let types = (
+                family(&q.expr.get_type(schema)?),
+                family(query.schema().field(0).data_type()),
+            );
+            match types {
+                (Some(a), Some(b)) if typed(&q.expr) && !compare(a, b) => {
+                    let mut joined = schema.clone();
+                    joined.merge(query.schema());
+                    pair(&q.expr, &column, &joined)
+                }
+                _ => Ok(()),
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether a type is among those that don't compare with every other.
+fn narrow(ty: &DataType) -> bool {
+    !matches!(
+        family(ty),
+        None | Some(Family::Number | Family::Text | Family::Boolean)
+    )
+}
+
+/// Whether `plan` has such a value anywhere. Most statements don't, and need no
+/// look at their types.
+fn has_narrow(plan: &LogicalPlan) -> Result<bool> {
+    let mut found = false;
+    plan.apply_with_subqueries(|node| {
+        found |= node.schema().fields().iter().any(|f| narrow(f.data_type()))
+            || matches!(node, LogicalPlan::TableScan(scan)
+                if scan.source.schema().fields().iter().any(|f| narrow(f.data_type())));
+        if !found {
+            node.apply_expressions(|expr| {
+                expr.apply(|e| {
+                    found |= match e {
+                        Expr::Literal(value, _) => narrow(&value.data_type()),
+                        Expr::Cast(c) => narrow(c.field.data_type()),
+                        Expr::TryCast(c) => narrow(c.field.data_type()),
+                        Expr::ScalarFunction(_) => {
+                            e.get_type(&DFSchema::empty()).is_ok_and(|t| narrow(&t))
+                        }
+                        _ => false,
+                    };
+                    Ok(if found {
+                        TreeNodeRecursion::Stop
+                    } else {
+                        TreeNodeRecursion::Continue
+                    })
+                })
+            })?;
+        }
+        Ok(if found {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })?;
+    Ok(found)
+}
+
+/// [`check`] for a binary operator while it is planned: the engine gives up on
+/// some pairs there with an error of its own.
+#[derive(Debug)]
+pub(crate) struct Planner;
+
+impl ExprPlanner for Planner {
+    fn plan_binary_op(
+        &self,
+        expr: RawBinaryExpr,
+        schema: &DFSchema,
+    ) -> Result<PlannerResult<RawBinaryExpr>> {
+        use BinaryOperator as B;
+        if matches!(
+            expr.op,
+            B::Eq | B::NotEq | B::Lt | B::LtEq | B::Gt | B::GtEq | B::Spaceship
+        ) {
+            pair(&expr.left, &expr.right, schema)?;
+        }
+        Ok(PlannerResult::Original(expr))
+    }
+}
+
+/// Fails with Snowflake's error for a statement that compares what it can't.
+pub(crate) fn check(plan: &LogicalPlan) -> Result<()> {
+    if !has_narrow(plan)? {
+        return Ok(());
+    }
+    plan.apply_with_subqueries(|node| {
+        let schema = input_schema(node)?;
+        // `EXCEPT` and `INTERSECT` are joins too, of columns that need not match
+        // as a comparison's.
+        if let LogicalPlan::Join(join) = node
+            && join.null_equality == datafusion::common::NullEquality::NullEqualsNothing
+        {
+            for (left, right) in &join.on {
+                pair(left, right, &schema)?;
+            }
+        }
+        node.apply_expressions(|expr| {
+            expr.apply(|e| {
+                check_expr(e, &schema)?;
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })
+    })
+    .map(drop)
+}
