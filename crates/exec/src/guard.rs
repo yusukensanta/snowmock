@@ -1484,7 +1484,9 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         | "snowmock_variant_count_key"
         | "snowmock_variant_greatest"
         | "snowmock_variant_least"
-        | "get" => Class::Plain,
+        | "get"
+        // It has a result for every divisor.
+        | "snowmock_float_div0" => Class::Plain,
         "get_path" if literal(1).is_some() => Class::Plain,
         // The cast of a `VARIANT` to the type that the second argument names.
         "snowmock_variant_scalar" => match literal(1).and_then(|to| to.try_as_str().flatten()) {
@@ -1503,8 +1505,6 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         "split_part" if call.args().get(2).is_some_and(nonzero) => Class::Text,
         "snowmock_divide" | "snowmock_modulo" | "split_part" => Class::Domain,
         "acos" | "asin" => Class::Angle,
-        // It has a result for every divisor.
-        "snowmock_float_div0" => Class::Plain,
         _ if domains::is_one(name) => Class::Domain,
         _ if domains::is_tried(name) => Class::Plain,
         // With digits to spare the result fits.
