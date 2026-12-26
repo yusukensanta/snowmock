@@ -494,11 +494,9 @@ impl Planner {
             return Ok(sized::varchar_cast().call(vec![value, lit(length), lit(false)]));
         };
         let ty = value.get_type(schema)?;
-        // An untyped `NULL` takes no format; a typed one does.
-        let untyped = matches!(value, Expr::Literal(ref v, _) if v.data_type() == DataType::Null);
         let takes_format = ty.is_temporal()
             || ty.is_numeric()
-            || (ty.is_null() && !untyped)
+            || ty.is_null()
             || timestamp_tz::is_timestamp_tz(&ty);
         if got > 2 || !takes_format {
             return Err(arity_error(&name, if takes_format { 2 } else { 1 }, got));

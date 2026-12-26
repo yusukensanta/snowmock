@@ -59,36 +59,56 @@ fn parse(text: &str) -> Result<Option<Written>> {
         return Err(unknown(text));
     }
     let written = Written { format, filled };
-    if !written.recorded() {
+    if !written.recorded() || !spelled(&bare) {
         return Err(unknown(text));
     }
     Ok(Some(written))
+}
+
+/// Whether the marks before and after the digits are as in a recorded format.
+fn placed(before: &[Item], after: &[Item], filled: bool) -> bool {
+    use Item::{Dollar, Minus, Percent, Sign, Spaces, Text};
+    // `:`, `;` and `/` aren't recorded.
+    let literal = |i: &Item| match i {
+        Text(text) => !matches!(text.as_str(), ":" | ";" | "/"),
+        Spaces(_) => !filled,
+        _ => false,
+    };
+    match (before, after) {
+        // A mark that is the number's, on one side only.
+        ([] | [Sign | Dollar | Minus] | [Sign | Minus, Dollar] | [Dollar, Sign], [])
+        | ([], [Dollar | Minus | Sign | Percent]) => true,
+        ([Spaces(_), Dollar], []) => !filled,
+        // Literals and spaces around it.
+        ([], [a]) => literal(a),
+        ([b], []) => literal(b),
+        ([b], [a]) => literal(b) && literal(a),
+        _ => false,
+    }
+}
+
+/// Whether the elements of a format, `bare` of its literals and in capitals,
+/// stand as in a recorded one.
+fn spelled(bare: &str) -> bool {
+    let elements = bare.strip_prefix("FM").unwrap_or(bare);
+    let point = elements.find(['.', 'D']);
+    let (whole, part) = elements.split_at(point.unwrap_or(elements.len()));
+    let doubled = [",,", ",G", "G,", "GG"];
+    // `B` leads, and before the point has only `9`s.
+    let blank = !elements.contains('B')
+        || (elements.starts_with('B') && !elements[1..].contains('B') && !whole.contains('0'));
+    let minimal = !bare.contains("TM") || bare == "TM" || bare == "TM9";
+    blank && minimal && !part.contains([',', 'G']) && !doubled.iter().any(|d| bare.contains(d))
 }
 
 impl Written {
     fn recorded(&self) -> bool {
         let Written { format, filled } = self;
         let (before, after) = (&format.before, &format.after);
-        // The sign of `S` and the `$` move with the digits, so nothing else
-        // may stand between them.
-        let floats = |i: &Item| matches!(i, Item::Sign | Item::Dollar);
-        let first = before.iter().position(floats).unwrap_or(before.len());
-        let spaces = |i: &Item| matches!(i, Item::Spaces(_));
-        if !before[first..].iter().all(floats)
-            || before.contains(&Item::Percent)
-            || (*filled && before.iter().chain(after).any(spaces))
-        {
-            return false;
-        }
         match &format.digits {
-            Digits::Decimal {
-                most,
-                least,
-                exponent,
-                ..
-            } => {
-                let blank = !format.blank || (before.is_empty() && after.is_empty() && *least == 1);
-                *most > 0 && !exponent && blank
+            Digits::Decimal { most, exponent, .. } => {
+                let bare = before.is_empty() && after.is_empty();
+                *most > 0 && !exponent && (!format.blank || bare) && placed(before, after, *filled)
             }
             Digits::Minimal { exponent } => {
                 !exponent && !format.blank && before.is_empty() && after.is_empty()

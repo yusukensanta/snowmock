@@ -88,7 +88,6 @@ fn what_fails() {
         ("to_char(12, 'FM')", "100138"),
         ("to_char(12, 'RN')", "100138"),
         ("to_char(12, NULL)", "001026"),
-        ("to_char(NULL, '999')", "000939"),
         ("to_char('12', '999')", "000939"),
         // Not recorded well enough, or not supported.
         ("to_char(12::float, '999')", "SNOWMOCK-0001"),
@@ -96,11 +95,22 @@ fn what_fails() {
         ("to_char(12, '9.99EEEE')", "SNOWMOCK-0001"),
         ("to_char(12, '99-99')", "SNOWMOCK-0001"),
         ("to_char(12, '.99')", "SNOWMOCK-0001"),
+        ("to_char(12, '999.,')", "SNOWMOCK-0001"),
+        ("to_char(12, 'B990')", "SNOWMOCK-0001"),
+        ("to_char(12, '999B')", "SNOWMOCK-0001"),
+        ("to_char(12, '999:')", "SNOWMOCK-0001"),
+        ("to_char(12, '\"x\"S999')", "SNOWMOCK-0001"),
+        ("to_char(12, '$999%')", "SNOWMOCK-0001"),
+        ("to_char(12, 'FMTM9')", "SNOWMOCK-0001"),
+        ("to_char(12, '999,,999')", "SNOWMOCK-0001"),
     ] {
         let got = texts(&svc, &token, &format!("select {expression}"));
         assert_eq!(got, [code], "{expression}");
     }
     let null = texts(&svc, &token, "select to_char(null::number, '999')");
+    assert_eq!(null, ["NULL"]);
+    // A `NULL` bind or variable has no type.
+    let null = texts(&svc, &token, "select to_char(null, '999')");
     assert_eq!(null, ["NULL"]);
     let column = texts(
         &svc,
