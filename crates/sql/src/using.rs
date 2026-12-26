@@ -2495,7 +2495,7 @@ mod tests {
             ),
             ("select * from a q join a q using (id)", "002027"),
             ("select * from a q join z q using (id)", "002027"),
-            // Only two written aliases are recorded.
+            // `compile` refuses these with `002027` before this is asked.
             ("select * from a join a using (id)", "SNOWMOCK-0001"),
             ("select * from a join z a using (id)", "SNOWMOCK-0001"),
             (

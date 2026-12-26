@@ -145,3 +145,7 @@ ok
 
 > SELECT * FROM ~v5
 [{"A":6}]
+
+> CREATE OR REPLACE VIEW ~v6 AS SELECT 1 a FROM ~l, ~l
+ERR 2027 42601 SQL compilation error:
+duplicate alias 'L'
