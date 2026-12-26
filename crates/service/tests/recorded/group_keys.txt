@@ -205,15 +205,12 @@ snowmock: ERR SNOWMOCK-0001
 
 > SELECT id, MAX(b.id) m, MIN(LENGTH(b.id)) n FROM ~g1 a JOIN ~g2 b USING (id) GROUP BY id ORDER BY 1
 [{"ID":1,"M":1,"N":1},{"ID":2,"M":2,"N":1}]
-snowmock: [{"ID":1,"M":"1","N":1},{"ID":2,"M":"2","N":1}]
 
 > SELECT b.id, a.x, b.y FROM ~g1 a JOIN ~g2 b USING (id) ORDER BY b.y, a.x
 [{"ID":1,"X":10,"Y":1},{"ID":1,"X":10,"Y":2},{"ID":2,"X":20,"Y":3},{"ID":2,"X":30,"Y":3}]
-snowmock: [{"ID":"1","X":10,"Y":1},{"ID":"01","X":10,"Y":2},{"ID":"2","X":20,"Y":3},{"ID":"2","X":30,"Y":3}]
 
 > SELECT LENGTH(b.id) l FROM ~g1 a JOIN ~g2 b USING (id) ORDER BY 1
 [{"L":1},{"L":1},{"L":1},{"L":1}]
-snowmock: [{"L":1},{"L":1},{"L":1},{"L":2}]
 
 > SELECT b.id, (SELECT MAX(a.x) FROM ~g1 a WHERE a.id = b.id) s FROM ~g1 a JOIN ~g3 b USING (id) GROUP BY b.id ORDER BY 1
 [{"ID":1,"S":10},{"ID":2,"S":30}]

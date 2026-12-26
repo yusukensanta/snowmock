@@ -26,10 +26,10 @@ use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     BinaryOperator, ExcludeSelectItem, Expr, Function, FunctionArg, FunctionArgExpr,
     FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, JoinConstraint, JoinOperator,
-    ObjectName, OrderBy, Query, RenameSelectItem, Select, SelectItem,
+    ObjectName, ObjectNamePart, OrderBy, Query, RenameSelectItem, Select, SelectItem,
     SelectItemQualifiedWildcardKind, SetExpr, SetOperator, Statement, TableAlias,
     TableAliasColumnDef, TableFactor, TableWithJoins, Value, Visit, VisitMut, Visitor, VisitorMut,
-    WildcardAdditionalOptions,
+    WildcardAdditionalOptions, visit_expressions,
 };
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;
@@ -470,8 +470,9 @@ struct Rewriter<'a> {
     named: bool,
     /// Whether the wildcards of the current SELECT are written out for their options.
     changed: bool,
-    /// The key columns that the inner joins of the current FROM make equal.
-    equal: Vec<(Part, Part)>,
+    /// The key columns that the inner joins of the current FROM make equal: the
+    /// left side's key and the right side's column.
+    equal: Vec<(Vec<Part>, Part)>,
     /// The columns that keys of full joins became so far, and the others that were named.
     /// When they are too many, nothing more is written, and the rewrite fails.
     budget: &'a Budget,
@@ -676,7 +677,7 @@ impl Rewriter<'_> {
                     self.outputs = Some(outputs);
                     self.visit(order_by)?;
                     if let Some(mut outputs) = self.outputs.take() {
-                        outputs.one_key.put(order_by);
+                        outputs.one_key.put(order_by)?;
                     }
                     self.hide_keys(select, order_by, names);
                 }
@@ -787,30 +788,14 @@ impl Rewriter<'_> {
 
         // With the FROM set aside, this reaches the select list and every clause.
         self.visit(select)?;
+        let mut one_key = self.one_key(&equal);
+        one_key.put(select)?;
         select.from = from;
         let grouped = !matches!(&select.group_by, GroupByExpr::Expressions(by, _) if by.is_empty());
-        let mut one_key = OneKey {
-            keys: if grouped {
-                self.one_key(&equal)
-            } else {
-                Vec::new()
-            },
-            around: 0,
-            inner: Vec::new(),
-        };
-        if one_key.is_hidden(&select.projection)
-            || one_key.is_hidden(&select.having)
-            || one_key.is_hidden(&select.qualify)
-        {
-            one_key.take_grouped(&select.group_by);
-        }
-        one_key.put(&mut select.group_by);
-        one_key.put(&mut select.having);
-        one_key.put(&mut select.qualify);
 
         let names = self.expand(&mut select.projection, merged || changed, read_by, sources)?;
         // With the columns of the wildcards.
-        one_key.put(&mut select.projection);
+        one_key.put(&mut select.projection)?;
         let outputs = Outputs {
             distinct: select.distinct.is_some(),
             grouped,
@@ -1026,34 +1011,37 @@ impl Rewriter<'_> {
         ))))
     }
 
-    /// For each column that an inner join makes equal to others, the one of them that
-    /// stands for all.
-    fn one_key(&self, equal: &[(Part, Part)]) -> Vec<(Vec<String>, Expr)> {
-        /// The column that stands for `part` so far.
-        fn first<'p>(columns: &[(&'p Part, &'p Part)], part: &'p Part) -> &'p Part {
-            let known = columns.iter().find(|(known, _)| *known == part);
-            known.map_or(part, |(_, first)| *first)
-        }
-        let mut columns: Vec<(&Part, &Part)> = Vec::new();
-        for (left, right) in equal {
-            // Either side can be a key of other joins.
-            let (one, other) = (first(&columns, left), first(&columns, right));
-            for (_, first) in &mut columns {
-                if *first == other {
-                    *first = one;
-                }
-            }
-            columns.extend([(left, one), (right, one)]);
-        }
+    /// The columns that the inner joins of `equal` replace, and by what.
+    fn one_key(&self, equal: &[(Vec<Part>, Part)]) -> OneKey {
         let named = |part: &Part| {
             let ids = &self.sources[part.source].qualifier;
             let ids = ids.iter().map(|id| id.value.clone());
             ids.chain([part.column.clone()]).collect::<Vec<_>>()
         };
-        let columns = columns.into_iter().filter_map(|(part, first)| {
-            Some((named(part), self.value(std::slice::from_ref(first))?))
-        });
-        columns.collect()
+        let mut one_key = OneKey::default();
+        for (left, right) in equal {
+            // The left key can be a right column of a join in parentheses.
+            let mut left = left.as_slice();
+            while let [one] = left
+                && let Some((further, _)) = equal.iter().find(|(_, right)| right == one)
+            {
+                left = further;
+            }
+            let Some(value) = self.value(left) else {
+                continue;
+            };
+            one_key.keys.push((named(right), value));
+            let source = &self.sources[right.source];
+            let qualifier = source.qualifier.iter().map(|id| id.value.clone());
+            let columns = source.columns.clone();
+            one_key.tables.push((qualifier.collect(), columns));
+        }
+        one_key
+    }
+
+    /// Puts the left keys in `node`, a part of the FROM being rewritten.
+    fn put_one_key(&self, node: &mut impl VisitMut) -> SfResult<()> {
+        self.one_key(&self.equal).put(node)
     }
 
     /// The first of `parts` that isn't NULL. `None` when one can't be named.
@@ -1257,7 +1245,9 @@ impl Rewriter<'_> {
             } => {
                 self.names = ReadBy::alias(alias_columns(alias.as_ref()).as_ref());
                 let columns = if *lateral || apply {
-                    self.within(prior, |this| this.query(subquery))?
+                    let columns = self.within(prior, |this| this.query(subquery))?;
+                    self.put_one_key(subquery.as_mut())?;
+                    columns
                 } else {
                     // It sees neither its neighbours nor the outer query.
                     let scopes = std::mem::take(&mut self.scopes);
@@ -1301,6 +1291,7 @@ impl Rewriter<'_> {
             }
             other => {
                 self.within(prior, |this| this.visit_as(other, ReadBy::Clause))?;
+                self.put_one_key(other)?;
                 let (alias, columns) = match other {
                     TableFactor::Table { alias, .. }
                     | TableFactor::Function { alias, .. }
@@ -1421,6 +1412,7 @@ impl Rewriter<'_> {
         let Some(written) = written else {
             let mut entries = vec![left, right];
             self.within(&mut entries, |this| this.visit(operator))?;
+            self.put_one_key(operator)?;
             if let Some(only) = only {
                 return Ok(entries.swap_remove(usize::from(only == Keeps::Right)));
             }
@@ -1463,6 +1455,7 @@ impl Rewriter<'_> {
         } = operator
         {
             self.within(&mut entries, |this| this.visit(match_condition))?;
+            self.put_one_key(match_condition)?;
         }
         Ok(entries.pop().unwrap_or_default())
     }
@@ -1537,7 +1530,7 @@ impl Rewriter<'_> {
                 op: BinaryOperator::Eq,
                 right: Box::new(self.value(&r).ok_or_else(|| unknown(key))?),
             });
-            if let ([l], [r], true) = (l.as_slice(), r.as_slice(), inner) {
+            if let ([r], true) = (r.as_slice(), inner) {
                 self.equal.push((l.clone(), r.clone()));
             }
             merged.push(Entry::Column {
@@ -1855,130 +1848,313 @@ impl Visitor for Qualified<'_> {
     }
 }
 
-/// Puts one column in the place of all that an inner `USING` join makes equal. Snowflake
-/// takes them for one in a `GROUP BY` (recorded 2026-12-26, #551).
+/// The name of a source, and its columns when known.
+type Replaced = (Vec<String>, Option<Rc<Vec<String>>>);
+
+/// Puts the left key in the place of the right column of an inner `USING` or
+/// `NATURAL` join. To Snowflake they are one column, with the left one's value and
+/// type, in every clause and subquery (recorded 2026-12-26, #551, #582). Other
+/// joins, and an `ON` that the query writes, keep both.
+#[derive(Default)]
 struct OneKey {
-    /// Each column by its full name, and the one that stands for it.
+    /// Each right column by its full name, and what stands for it.
     keys: Vec<(Vec<String>, Expr)>,
-    /// How many aggregate functions of the query itself are around: what is in them
-    /// needn't be grouped.
-    around: usize,
+    /// The sources of those columns: their names and columns, for `f(t.*)`.
+    tables: Vec<Replaced>,
     /// The names of the tables in each subquery around, which hide those of the keys.
     inner: Vec<BTreeSet<String>>,
+    /// The subqueries' tables given another name so far.
+    renamed: usize,
+    /// The first place where a key couldn't be put.
+    failed: Option<SfError>,
 }
 
-impl OneKey {
-    /// Whether `node` has a place that the columns can't be put in: a subquery with a
-    /// table of the same name, or `OBJECT_CONSTRUCT(t.*)`, which is written out later.
-    fn is_hidden(&self, node: &impl Visit) -> bool {
-        struct Hidden<'k>(&'k OneKey);
-        impl Visitor for Hidden<'_> {
-            type Break = ();
+/// Whether `ids` can name `full`.
+fn ends(full: &[String], ids: &[Ident]) -> bool {
+    full.len() >= ids.len()
+        && full
+            .iter()
+            .rev()
+            .zip(ids.iter().rev())
+            .all(|(n, id)| *n == id.value)
+}
 
-            fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-                let mut names = TableNames(BTreeSet::new());
-                let _ = Visit::visit(query, &mut names);
-                let mut keys = self.0.keys.iter().filter_map(|(_, one)| table_of(one));
-                if keys.any(|table| names.0.contains(table)) {
-                    return ControlFlow::Break(());
-                }
-                ControlFlow::Continue(())
-            }
+/// The key can't be written in a subquery whose tables hide the left side's,
+/// and can't be given another name.
+fn hidden_key() -> SfError {
+    SfError::not_supported(
+        "the right side's key of a USING or NATURAL join in a subquery with a table that is called like one of the join's",
+    )
+}
 
-            fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
-                match expr {
-                    Expr::Function(f)
-                        if parts(&f.name)
-                            .last()
-                            .is_some_and(|name| name.starts_with("object_construct")) =>
-                    {
-                        ControlFlow::Break(())
-                    }
-                    _ => ControlFlow::Continue(()),
-                }
-            }
-        }
-        !self.keys.is_empty() && node.visit(&mut Hidden(self)).is_break()
+/// Gives the table `from` of a subquery the name `to`.
+struct Rename<'n> {
+    from: &'n str,
+    to: &'n str,
+    /// Whether each query around has a table of that name of its own.
+    shadowed: Vec<bool>,
+    /// Whether a longer name reaches the table, which the new one doesn't.
+    longer: bool,
+}
+
+impl Rename<'_> {
+    fn is_off(&self) -> bool {
+        self.shadowed.iter().skip(1).any(|shadowed| *shadowed)
     }
 
-    /// Lets the first of equal columns that `group_by` names stand for the others, so
-    /// that a query with one of them only stays as it is.
-    fn take_grouped(&mut self, group_by: &GroupByExpr) {
-        let mut taken: Vec<Expr> = Vec::new();
-        let _ = sqlparser::ast::visit_expressions(group_by, |expr| {
-            if let Some(at) = self.find(expr)
-                && !taken.contains(&self.keys[at].1)
-            {
-                let one = std::mem::replace(&mut self.keys[at].1, expr.clone());
-                for (_, other) in &mut self.keys {
-                    if *other == one {
-                        *other = expr.clone();
-                    }
-                }
-                taken.push(expr.clone());
-            }
-            ControlFlow::<()>::Continue(())
-        });
-    }
-
-    /// The place of the column `expr` among the keys.
-    fn find(&self, expr: &Expr) -> Option<usize> {
-        let Expr::CompoundIdentifier(ids) = expr else {
-            return None;
-        };
-        self.keys.iter().position(|(name, _)| {
-            name.len() >= ids.len()
-                && name
-                    .iter()
-                    .rev()
-                    .zip(ids.iter().rev())
-                    .all(|(n, id)| *n == id.value)
-        })
-    }
-
-    fn put(&mut self, node: &mut impl VisitMut) {
-        if !self.keys.is_empty() {
-            let _ = node.visit(self);
+    fn name(&self, name: &mut ObjectName) {
+        if let [ObjectNamePart::Identifier(id)] = name.0.as_mut_slice()
+            && id.value == self.from
+        {
+            *id = quoted(self.to);
         }
     }
-
-    fn is_around(expr: &Expr) -> bool {
-        // The argument of `GROUPING` is a key itself.
-        let grouping = |f: &Function| {
-            matches!(parts(&f.name).as_slice(), [name]
-                if name.eq_ignore_ascii_case("grouping") || name.eq_ignore_ascii_case("grouping_id"))
-        };
-        matches!(expr, Expr::Function(f)
-            if f.over.is_none() && crate::aliases::is_aggregate(f) && !grouping(f))
-    }
 }
 
-/// The table that a qualified column names.
-fn table_of(expr: &Expr) -> Option<&str> {
-    match expr {
-        Expr::CompoundIdentifier(ids) => ids.iter().rev().nth(1).map(|id| id.value.as_str()),
-        _ => None,
-    }
-}
-
-/// The names that the tables and subqueries in a query can be called by.
-struct TableNames(BTreeSet<String>);
-
-impl Visitor for TableNames {
+impl VisitorMut for Rename<'_> {
     type Break = ();
 
-    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        let mut names = BTreeSet::new();
+        table_names(&query.body, &mut names);
+        self.shadowed.push(names.contains(self.from));
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+        self.shadowed.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        if self.is_off() {
+            return ControlFlow::Continue(());
+        }
         match factor {
-            TableFactor::Table { alias: Some(a), .. }
-            | TableFactor::Derived { alias: Some(a), .. }
-            | TableFactor::Function { alias: Some(a), .. }
-            | TableFactor::TableFunction { alias: Some(a), .. } => {
-                self.0.insert(a.name.value.clone());
+            TableFactor::Table {
+                alias: Some(alias), ..
             }
-            TableFactor::Table { name, .. } => self.0.extend(parts(name).pop()),
+            | TableFactor::Derived {
+                alias: Some(alias), ..
+            }
+            | TableFactor::Function {
+                alias: Some(alias), ..
+            }
+            | TableFactor::TableFunction {
+                alias: Some(alias), ..
+            } if alias.name.value == self.from => alias.name = quoted(self.to),
+            TableFactor::Table { name, alias, .. }
+                if alias.is_none() && parts(name).last().is_some_and(|n| n == self.from) =>
+            {
+                *alias = Some(new_alias(self.to));
+            }
             _ => {}
         }
         ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+        if !self.is_off() {
+            for item in &mut select.projection {
+                if let SelectItem::QualifiedWildcard(
+                    SelectItemQualifiedWildcardKind::ObjectName(name),
+                    _,
+                ) = item
+                {
+                    self.name(name);
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if self.is_off() {
+            return ControlFlow::Continue(());
+        }
+        match expr {
+            Expr::CompoundIdentifier(ids) if ids.len() >= 2 => {
+                let at = ids.len() - 2;
+                if ids[at].value == self.from {
+                    if at == 0 {
+                        ids[at] = quoted(self.to);
+                    } else {
+                        self.longer = true;
+                    }
+                }
+            }
+            Expr::Function(Function {
+                args: FunctionArguments::List(list),
+                ..
+            }) => {
+                for arg in &mut list.args {
+                    if let FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(name)) = arg {
+                        self.name(name);
+                    }
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+impl OneKey {
+    fn put(&mut self, node: &mut impl VisitMut) -> SfResult<()> {
+        if !self.keys.is_empty() {
+            let _ = node.visit(self);
+        }
+        self.failed.take().map_or(Ok(()), Err)
+    }
+
+    /// Whether `query` reads a column that a left key stands for.
+    fn reads_a_key(&self, query: &Query) -> bool {
+        let read = visit_expressions(query, |expr| match expr {
+            Expr::CompoundIdentifier(ids) if self.keys.iter().any(|(n, _)| ends(n, ids)) => {
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        });
+        read.is_break()
+    }
+
+    /// The names of the tables in what stands for the keys.
+    fn targets(&self) -> BTreeSet<String> {
+        let mut targets = BTreeSet::new();
+        for (_, one) in &self.keys {
+            let _ = visit_expressions(one, |expr| {
+                if let Expr::CompoundIdentifier(ids) = expr {
+                    targets.extend(ids.iter().rev().nth(1).map(|id| id.value.clone()));
+                }
+                ControlFlow::<()>::Continue(())
+            });
+        }
+        targets
+    }
+
+    fn is_inner(&self, name: &str) -> bool {
+        self.inner.iter().any(|inner| inner.contains(name))
+    }
+
+    /// Puts the left key in the place of `expr`, a qualified column.
+    fn column(&mut self, expr: &mut Expr) {
+        let Expr::CompoundIdentifier(ids) = expr else {
+            return;
+        };
+        let Some((_, one)) = self.keys.iter().find(|(name, _)| ends(name, ids)) else {
+            return;
+        };
+        let table = ids.iter().rev().nth(1).map(|id| id.value.as_str());
+        if table.is_some_and(|t| self.is_inner(t)) {
+            // It names the subquery's own table, unless a longer name does.
+            if ids.len() > 2 {
+                self.failed.get_or_insert_with(hidden_key);
+            }
+            return;
+        }
+        let hidden = visit_expressions(one, |expr| match expr {
+            Expr::CompoundIdentifier(ids)
+                if ids
+                    .iter()
+                    .rev()
+                    .nth(1)
+                    .is_some_and(|t| self.is_inner(&t.value)) =>
+            {
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        });
+        if hidden.is_break() {
+            self.failed.get_or_insert_with(hidden_key);
+            return;
+        }
+        *expr = one.clone();
+    }
+
+    /// Writes out `t.*` in the arguments of `function` when `t` has a key that
+    /// stands for another: as names and values in an `OBJECT_CONSTRUCT`.
+    fn star(&mut self, function: &mut Function) {
+        let FunctionArguments::List(list) = &mut function.args else {
+            return;
+        };
+        let object = parts(&function.name)
+            .last()
+            .is_some_and(|name| name.starts_with("object_construct"));
+        let mut args = Vec::with_capacity(list.args.len());
+        let mut written = false;
+        for arg in &list.args {
+            let FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(table)) = arg else {
+                args.push(arg.clone());
+                continue;
+            };
+            let ids: Vec<Ident> = table
+                .0
+                .iter()
+                .filter_map(|p| p.as_ident().cloned())
+                .collect();
+            let found = self.tables.iter().find(|(name, _)| ends(name, &ids));
+            let Some((_, columns)) = found else {
+                args.push(arg.clone());
+                continue;
+            };
+            if ids.last().is_some_and(|t| self.is_inner(&t.value)) {
+                args.push(arg.clone());
+                continue;
+            }
+            let Some(columns) = columns.clone() else {
+                self.failed.get_or_insert_with(|| unknown("*"));
+                return;
+            };
+            written = true;
+            for column in columns.iter() {
+                if object {
+                    let name = Value::SingleQuotedString(column_name(column).to_string());
+                    args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::value(
+                        name,
+                    ))));
+                }
+                let mut path = ids.clone();
+                path.push(quoted(column));
+                let mut value = Expr::CompoundIdentifier(path);
+                self.column(&mut value);
+                args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(value)));
+            }
+        }
+        if written {
+            list.args = args;
+        }
+    }
+}
+
+/// The names that the tables and subqueries in the FROMs of one query can be
+/// called by, without those further in.
+fn table_names(body: &SetExpr, names: &mut BTreeSet<String>) {
+    fn of(tables: &TableWithJoins, names: &mut BTreeSet<String>) {
+        let joined = tables.joins.iter().map(|join| &join.relation);
+        for factor in std::iter::once(&tables.relation).chain(joined) {
+            match factor {
+                TableFactor::Table { alias: Some(a), .. }
+                | TableFactor::Derived { alias: Some(a), .. }
+                | TableFactor::Function { alias: Some(a), .. }
+                | TableFactor::TableFunction { alias: Some(a), .. } => {
+                    names.insert(a.name.value.clone());
+                }
+                TableFactor::Table { name, .. } => names.extend(parts(name).pop()),
+                TableFactor::NestedJoin {
+                    table_with_joins, ..
+                } => of(table_with_joins, names),
+                _ => {}
+            }
+        }
+    }
+    match body {
+        SetExpr::Select(select) => select.from.iter().for_each(|tables| of(tables, names)),
+        SetExpr::SetOperation { left, right, .. } => {
+            table_names(left, names);
+            table_names(right, names);
+        }
+        SetExpr::Query(query) => table_names(&query.body, names),
+        _ => {}
     }
 }
 
@@ -1986,9 +2162,31 @@ impl VisitorMut for OneKey {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
-        let mut names = TableNames(BTreeSet::new());
-        let _ = Visit::visit(&*query, &mut names);
-        self.inner.push(names.0);
+        let mut names = BTreeSet::new();
+        table_names(&query.body, &mut names);
+        let targets = self.targets();
+        if !names.is_disjoint(&targets) && self.reads_a_key(query) {
+            // The subquery's table hides the one the key is read from.
+            for from in targets {
+                if !names.remove(&from) {
+                    continue;
+                }
+                self.renamed += 1;
+                let to = format!("{from}__SNOWMOCK_KEY{}", self.renamed);
+                let mut rename = Rename {
+                    from: &from,
+                    to: &to,
+                    shadowed: Vec::new(),
+                    longer: false,
+                };
+                let _ = VisitMut::visit(query, &mut rename);
+                if rename.longer {
+                    self.failed.get_or_insert_with(hidden_key);
+                }
+                names.insert(to);
+            }
+        }
+        self.inner.push(names);
         ControlFlow::Continue(())
     }
 
@@ -1997,23 +2195,10 @@ impl VisitorMut for OneKey {
         ControlFlow::Continue(())
     }
 
-    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
-        self.around += usize::from(self.inner.is_empty() && Self::is_around(expr));
-        ControlFlow::Continue(())
-    }
-
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
-        self.around -= usize::from(self.inner.is_empty() && Self::is_around(expr));
-        if self.around == 0
-            && let Some(at) = self.find(expr)
-        {
-            let one = &self.keys[at].1;
-            let is_inner = |name: &str| self.inner.iter().any(|inner| inner.contains(name));
-            let hidden =
-                table_of(expr).is_some_and(is_inner) || table_of(one).is_some_and(is_inner);
-            if !hidden {
-                *expr = one.clone();
-            }
+        match expr {
+            Expr::Function(function) => self.star(function),
+            _ => self.column(expr),
         }
         ControlFlow::Continue(())
     }
@@ -2217,7 +2402,7 @@ mod tests {
             ),
             (
                 "select a.*, z.* from a join z using (id)",
-                "SELECT A.ID AS ID, A.X AS X, Z.ID AS ID\u{1f}2, Z.Y AS Y FROM A JOIN Z ON A.ID = Z.ID",
+                "SELECT A.ID AS ID, A.X AS X, A.ID AS ID\u{1f}2, Z.Y AS Y FROM A JOIN Z ON A.ID = Z.ID",
             ),
             (
                 "select * exclude (x) replace (y + 1 as y) rename (id as i) from a join z using (id)",

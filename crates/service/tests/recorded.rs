@@ -308,6 +308,7 @@ recorded! {
     star_arguments
     ungrouped_columns
     union_by_name
+    using_key_types
     unique_keys
     update
     update_casts

@@ -1,0 +1,62 @@
+> CREATE OR REPLACE TABLE ~g1 (id INT, x INT)
+ok
+
+> CREATE OR REPLACE TABLE ~g2 (id VARCHAR, y INT)
+ok
+
+> CREATE OR REPLACE TABLE ~g3 (id NUMBER(10,2), z INT)
+ok
+
+> INSERT INTO ~g1 VALUES (1, 10), (2, 20), (7, 70)
+[{"#rows inserted":3}]
+
+> INSERT INTO ~g2 VALUES ('1', 1), ('01', 2), ('2', 3), ('9', 9)
+[{"#rows inserted":4}]
+
+> INSERT INTO ~g3 VALUES (1, 1), (2, 3)
+[{"#rows inserted":2}]
+
+> SELECT b.id, LENGTH(b.id) l, a.id aid, id i FROM ~g1 a LEFT JOIN ~g2 b USING (id) ORDER BY a.id, b.y
+[{"AID":1,"I":1,"ID":"1","L":1},{"AID":1,"I":1,"ID":"01","L":2},{"AID":2,"I":2,"ID":"2","L":1},{"AID":7,"I":7,"ID":null,"L":null}]
+
+> SELECT b.id bid, a.id aid, LENGTH(b.id) l FROM ~g2 a LEFT JOIN ~g1 b USING (id) ORDER BY a.y
+[{"AID":"1","BID":1,"L":1},{"AID":"01","BID":1,"L":1},{"AID":"2","BID":2,"L":1},{"AID":"9","BID":null,"L":null}]
+
+> SELECT b.* FROM ~g1 a JOIN ~g2 b USING (id) ORDER BY y
+[{"ID":1,"Y":1},{"ID":1,"Y":2},{"ID":2,"Y":3}]
+
+> SELECT b.y, b.id FROM ~g1 a JOIN ~g2 b USING (id) WHERE b.id = '1' OR b.id::VARCHAR = '01' ORDER BY y
+[{"ID":1,"Y":1},{"ID":1,"Y":2}]
+
+> SELECT b.id, LENGTH(b.id) l, b.y FROM ~g1 a JOIN ~g2 b ON a.id = b.id ORDER BY b.y
+[{"ID":"1","L":1,"Y":1},{"ID":"01","L":2,"Y":2},{"ID":"2","L":1,"Y":3}]
+
+> SELECT b.id, LENGTH(b.id) l, b.y FROM ~g1 a LEFT JOIN ~g2 b USING (id) WHERE b.y > 0 ORDER BY b.y
+[{"ID":"1","L":1,"Y":1},{"ID":"01","L":2,"Y":2},{"ID":"2","L":1,"Y":3}]
+
+> SELECT b.id, LENGTH(b.id) l, b.y FROM ~g1 a NATURAL JOIN ~g2 b ORDER BY b.y
+[{"ID":1,"L":1,"Y":1},{"ID":1,"L":1,"Y":2},{"ID":2,"L":1,"Y":3}]
+
+> SELECT b.id::VARCHAR bid, a.id::VARCHAR aid, b.id FROM ~g1 a JOIN ~g3 b USING (id) ORDER BY 1
+[{"AID":"1","BID":"1","ID":1},{"AID":"2","BID":"2","ID":2}]
+
+> SELECT b.y, c.y cy FROM ~g1 a JOIN ~g2 b USING (id) JOIN ~g2 c ON c.id = b.id::VARCHAR ORDER BY 1, 2
+[{"CY":1,"Y":1},{"CY":1,"Y":2},{"CY":3,"Y":3}]
+
+> SELECT b.y, (SELECT SUM(c.y) FROM ~g2 c WHERE c.id = b.id::VARCHAR) s, (SELECT COUNT(*) FROM ~g2 b WHERE b.id = '01') n FROM ~g1 a JOIN ~g2 b USING (id) ORDER BY 1
+[{"N":1,"S":1,"Y":1},{"N":1,"S":1,"Y":2},{"N":1,"S":3,"Y":3}]
+
+> SELECT b.y, (SELECT MAX(a.y) FROM ~g2 a WHERE a.id = b.id::VARCHAR) s FROM ~g1 a JOIN ~g2 b USING (id) ORDER BY 1
+[{"S":1,"Y":1},{"S":1,"Y":2},{"S":3,"Y":3}]
+
+> SELECT b.y, TO_JSON(OBJECT_CONSTRUCT(b.*)) o FROM ~g1 a JOIN ~g2 b USING (id) ORDER BY 1
+[{"O":"{\"ID\":1,\"Y\":1}","Y":1},{"O":"{\"ID\":1,\"Y\":2}","Y":2},{"O":"{\"ID\":2,\"Y\":3}","Y":3}]
+
+> SELECT b.id::VARCHAR bid, c.id::VARCHAR cid, b.y FROM ~g1 a JOIN ~g2 b USING (id) LEFT JOIN ~g2 c USING (id) ORDER BY 3, 2
+[{"BID":"1","CID":"01","Y":1},{"BID":"1","CID":"1","Y":1},{"BID":"1","CID":"01","Y":2},{"BID":"1","CID":"1","Y":2},{"BID":"2","CID":"2","Y":3}]
+
+> SELECT b.id::VARCHAR bid, c.id::VARCHAR cid, id::VARCHAR i, b.y FROM ~g1 a JOIN ~g2 b USING (id) RIGHT JOIN ~g2 c USING (id) ORDER BY 4, 2
+[{"BID":"1","CID":"01","I":"01","Y":1},{"BID":"1","CID":"1","I":"1","Y":1},{"BID":"1","CID":"01","I":"01","Y":2},{"BID":"1","CID":"1","I":"1","Y":2},{"BID":"2","CID":"2","I":"2","Y":3},{"BID":null,"CID":"9","I":"9","Y":null}]
+
+> SELECT a.id::VARCHAR aid, b.id::VARCHAR bid, c.id::VARCHAR cid, c.y FROM ~g1 a FULL JOIN ~g3 b USING (id) JOIN ~g2 c USING (id) ORDER BY c.y
+[{"AID":"1","BID":"1.00","CID":"1.00","Y":1},{"AID":"1","BID":"1.00","CID":"1.00","Y":2},{"AID":"2","BID":"2.00","CID":"2.00","Y":3}]
