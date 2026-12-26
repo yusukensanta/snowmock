@@ -92,7 +92,7 @@ enum Range {
     /// `ROUND` and `TRUNC`'s scale: as [`Range::Int32`], and `100050` at -38
     /// or below.
     Scale,
-    /// `SPLIT_PART`'s index: as [`Range::Int32`], and its result type is
+    /// `SPLIT_PART`'s index: as [`Range::Int32`], 0 is 1, and its result type is
     /// nullable.
     Part,
     /// A regular expression's start position: 64 bits, and `100050` below 1.
@@ -561,7 +561,12 @@ impl IntegerArg {
                             format!("Invalid parameter value: {n}. Reason: Scale too large"),
                         )));
                     }
-                    Ok(n.into())
+                    // `SPLIT_PART` takes part 0 for the first one.
+                    Ok(if self.range == Range::Part && n == 0 {
+                        1
+                    } else {
+                        n.into()
+                    })
                 } else {
                     Err(sf(SfError::new(
                         "100039",

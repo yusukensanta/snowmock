@@ -5,6 +5,10 @@ Functions that share a name with one of the engine's but not its rules. The stat
 ## How Snowflake does it
 
 - **`POSITION(needle, text[, start])`**, also `CHARINDEX` and `POSITION(needle IN text)`, counts characters from 1 and gives 0 for no match. A start of 0 or less is 1. An empty needle is at 1, or nowhere if the start is past the last character.
+- **`REPLACE(text, from[, to])`** without `to` removes `from`.
+- **`INITCAP(text[, delimiters])`** writes the first character of each word in upper case and the rest in lower case. A word starts after a space, a tab, a line feed, a carriage return or one of ``! ? @ " ^ # $ & ~ _ , . : ; + - * % / | \ [ ] ( ) { } < >``, so `o'neil` is one word, and so are `a=b` and `1abc`. With delimiters only those count, none if they are empty. They have to be a constant (`001015`). Recorded 2026-12-26 ([strings.txt](../../crates/service/tests/recorded_calls/strings.txt)).
+- **`SPLIT_PART`** takes part 0 for the first one.
+- **`FACTORIAL`** is a `NUMBER(37,0)`, up to 33.
 - **Text arguments** can be numbers, booleans, dates, times or timestamps, which are read as `::VARCHAR` writes them: `REGEXP_REPLACE(1.5::FLOAT, '1', '2')` is `2.5`. A `VARIANT` is read as text, or as a number where a number belongs (recorded 2026-12-26).
 - **`REGEXP_LIKE`**, `RLIKE` and the operators `RLIKE` and `REGEXP` are true only if the pattern matches the whole text, also with the parameter `m`.
 - **`REGEXP_REPLACE(text, pattern[, replacement[, position[, occurrence[, parameters]]]])`** replaces every match, or the one that a positive `occurrence` names. Without a replacement it removes them. In the replacement `\1` is a group, `\0` the match and `\\` a backslash (each written with two backslashes per backslash in a string constant); `$1` is plain text. A pattern that can match nothing also matches between characters and right after another match (`a*` matches twice in `aaa`, recorded 2026-12-26), but the empty pattern replaces nothing, and `REGEXP_COUNT` and `REGEXP_INSTR` give 0 for it.
@@ -74,7 +78,7 @@ References: [POSITION](https://docs.snowflake.com/en/sql-reference/functions/pos
 - A `VARIANT` in a `BIT…` function counts as a string from a column for the precision, so `BITAND(PARSE_JSON('5'), 1)` is `NUMBER(13,0)` here and `NUMBER(2,0)` for a JSON `null` on Snowflake.
 - A CTE with `UUID_STRING()` that is read twice has other values in each reading; on Snowflake both have the same (recorded).
 - Without a seed, a CTE with `RANDOM()` that is read twice has other numbers in each reading. On Snowflake both have the same.
-- `FACTORIAL` of 21 to 33 fails with `SNOWMOCK-0001` (#384).
+- `INITCAP` of a number, boolean, date or timestamp, and `REPLACE` of a number, fail with `SNOWMOCK-0001`; Snowflake reads them as text.
 - `ACOSH` and `CBRT` can differ in the last digit.
 - The reason in `100048` is the `regex` crate's for errors that aren't recorded.
 - Not recorded, so snowmock's choice: which error comes first if a call has several, and that a single backslash in an open bracket (`[a\`) is the trailing one.
