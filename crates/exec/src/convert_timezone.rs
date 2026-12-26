@@ -254,6 +254,10 @@ fn between(from: &ArrayRef, to: &ArrayRef, values: &ArrayRef) -> Result<ArrayRef
         .enumerate()
         .map(|(row, wall)| {
             let Some(wall) = wall else { return Ok(None) };
+            // A NULL zone beside an unknown one gives NULL (recorded).
+            if names.iter().any(|names| names.is_null(row)) {
+                return Ok(None);
+            }
             let (Some(from), Some(to)) = (from.at(row)?, to.at(row)?) else {
                 return Ok(None);
             };

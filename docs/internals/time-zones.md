@@ -1,6 +1,6 @@
 # Time zones
 
-`CONVERT_TIMEZONE`, and the conversions from a `TIMESTAMP_TZ`, which it gives. Recorded on Snowflake 2026-12-26 with 107 calls (`crates/service/tests/convert_timezone.txt`). How casts use the session's zone is in [casts](casts.md).
+`CONVERT_TIMEZONE`, and the conversions from a `TIMESTAMP_TZ`, which it gives. Recorded on Snowflake 2026-12-26 with 110 calls (`crates/service/tests/convert_timezone.txt`). How casts use the session's zone is in [casts](casts.md).
 
 ## How Snowflake does it
 
@@ -32,6 +32,7 @@ A call with constants is computed while the statement is planned, so a filter wi
 ## Differences
 
 - The zones are those of the tz database 2025b, and later changes are missing (#527): `America/Vancouver` in January 2027 is an hour off.
+- After 2099 summer time is missing, as in the date functions ([weeks](weeks.md)).
 - A `TIMESTAMP_TZ` holds its offset in whole minutes. For the offsets with seconds of before about 1970, its text is off by these seconds.
 - A timestamp outside 1677 to 2262 fails with `SNOWMOCK-0001` (#228).
 - Arguments with names (`source_timezone => …`) are another syntax error than Snowflake's `000945`. A cast of a `TIMESTAMP_TZ` to a number, a boolean or a `BINARY` is `SNOWMOCK-0001`, not `001007`.

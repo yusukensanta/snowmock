@@ -226,3 +226,40 @@ fn text_follows_the_output_format() {
         "select convert_timezone('Asia/Tokyo', '2024-01-01 14:00:00'::timestamp_ltz)::varchar";
     assert_eq!(rows(&svc, &token, sql), ["2024/01/02 07:00 +09:00"]);
 }
+
+/// A cell of a `VALUES` list is no text on its way to the column: no format and no
+/// lost digits change it, and a column refuses it as it does in other statements.
+#[test]
+fn cells_of_a_values_list() {
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create table t (n timestamp_ntz, l timestamp_ltz, d date, tm time, s varchar)",
+        "alter session set timestamp_tz_output_format = 'YYYY TZH:TZM'",
+        "alter session set date_input_format = 'DD/MM/YYYY'",
+    ] {
+        rows(&svc, &token, sql);
+    }
+    let value = "'2024-01-02 23:04:05.123456789 -0530'::timestamp_tz";
+    for column in ["n", "l"] {
+        for value in [
+            value,
+            "null::timestamp_tz",
+            "convert_timezone('UTC', current_timestamp())",
+        ] {
+            for source in [format!("values ({value})"), format!("select {value}")] {
+                let sql = format!("insert into t ({column}) {source}");
+                let error = svc.execute(&token, &sql).err().unwrap().error;
+                assert_eq!(error.code, "002023", "{sql}: {error}");
+            }
+        }
+    }
+    let sql = format!("insert into t (d, tm, s) values ({value}, {value}, {value})");
+    rows(&svc, &token, &sql);
+    let sql = "select to_char(d, 'YYYY-MM-DD') || ' ' || to_char(tm, 'HH24:MI:SS.FF9') || ' ' || s \
+               from t";
+    assert_eq!(
+        rows(&svc, &token, sql),
+        ["2024-01-02 23:04:05.123456789 2024 -05:30"]
+    );
+}

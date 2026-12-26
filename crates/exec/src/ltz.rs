@@ -501,14 +501,17 @@ fn convert_instant(ns: &ArrayRef) -> ArrayRef {
 
 /// Each instant of `array` as text a column of type `to` reads.
 fn cells(array: &ArrayRef, to: &DataType, tz: Tz) -> Result<ArrayRef> {
-    let ns = cast_with_options(
-        array,
-        &ltz_type(),
-        &CastOptions {
-            safe: false,
-            ..CastOptions::default()
-        },
-    )?;
+    let options = CastOptions {
+        safe: false,
+        ..CastOptions::default()
+    };
+    let (ns, tz) = if is_timestamp_tz(array.data_type()) {
+        // Its wall clock, which is that of the same instant in UTC.
+        let wall = DataType::Timestamp(TimeUnit::Nanosecond, None);
+        (from_tz(array, &wall, &options)?, zone("UTC")?)
+    } else {
+        (cast_with_options(array, &ltz_type(), &options)?, tz)
+    };
     Ok(Arc::new(
         ns.as_primitive::<TimestampNanosecondType>()
             .iter()
@@ -1024,7 +1027,9 @@ fn zoned_union(union: Union) -> Result<Transformed<LogicalPlan>> {
 }
 
 /// An `INSERT ... VALUES` casts each cell to text; a `TIMESTAMP_LTZ` one is
-/// written as its column reads it instead.
+/// written as its column reads it instead, and so is a `TIMESTAMP_TZ` one for a
+/// `DATE` or `TIME` column. The other timestamps don't take a `TIMESTAMP_TZ`: this
+/// fails, and the list with its own types then says so with `002023`.
 fn cells_to_text(
     mut values: Values,
     schema: &DFSchema,
@@ -1039,7 +1044,17 @@ fn cells_to_text(
                 cell = alias.expr.as_mut();
             }
             let Expr::Cast(cast) = cell else { continue };
-            if is_text(cast.field.data_type()) && zoned(&cast.expr.get_type(schema)?) {
+            if !is_text(cast.field.data_type()) {
+                continue;
+            }
+            let from = cast.expr.get_type(schema)?;
+            let is_tz = is_timestamp_tz(&from);
+            if is_tz && matches!(to, DataType::Timestamp(..)) {
+                return Err(DataFusionError::External(Box::new(SfError::not_supported(
+                    "a TIMESTAMP_TZ in a column of another timestamp type",
+                ))));
+            }
+            if zoned(&from) || (is_tz && matches!(to, DataType::Date32 | DataType::Time64(_))) {
                 let value = std::mem::take(cast.expr.as_mut())
                     .transform_up(|e| rewrite_expr(e, schema, time_zone))?
                     .data;
