@@ -1,0 +1,9 @@
+version: 2
+sources:
+  - name: raw
+    database: DBT
+    schema: RAW
+    tables:
+      # The test makes it, with days relative to today.
+      - name: events
+        config: {event_time: happened_on}
