@@ -940,7 +940,6 @@ fn context(
         .chain(decode::functions())
         .chain(format_funcs::functions())
         .chain(date_add::functions())
-        .chain(calendar::functions())
         .chain([interval::function()])
         .chain(encodings::functions())
         .chain(text_funcs::functions())
@@ -1077,6 +1076,7 @@ fn register_checked(ctx: &mut SessionContext, time: &StatementTime) -> SfResult<
             .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     }
     for f in domains::functions()
+        .chain(calendar::functions())
         .chain(regexp::functions())
         .chain(zero_funcs::functions())
         .chain([
