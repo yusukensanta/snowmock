@@ -292,6 +292,7 @@ recorded! {
     identity
     insert_by_name
     insert_overwrite_and_truncate
+    lateral_further_in
     lateral_having
     like_escape
     limits
