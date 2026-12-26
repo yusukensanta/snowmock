@@ -82,7 +82,7 @@ How far each Snowflake command and function is supported is tracked in `registry
   - Not supported (`SNOWMOCK-0001`): `ARRAY_AGG(…) WITHIN GROUP (…) OVER (…)`; `VARIANT` bind variables.
   - An exact number of more than about 17 digits is compared with a double digit by digit, where Snowflake compares doubles. JSON can nest 1,000 levels deep. The expression inside some messages (`001007`, `002014`) isn't always Snowflake's text.
 - Not supported yet (`SNOWMOCK-0001`):
-  - in a `MERGE`: a window function or an aggregate in a value, a random value or a sequence in a clause's condition, and with a `WHEN NOT MATCHED` clause a subquery in `ON` that depends on the source ([merge](internals/merge.md));
+  - in a `MERGE`: a window function in a value, an aggregate in the values of an `INSERT`, a random value or a sequence in a clause's condition, and with a `WHEN NOT MATCHED` clause a subquery in `ON` that depends on the source ([merge](internals/merge.md));
   - multi-table `INSERT`;
   - `CLONE` of other objects than tables, schemas and databases, of a schema with anything but tables, views, sequences, file formats, functions, procedures and stages, `CLONE … AT | BEFORE`, and materialized and recursive views;
   - `TIMESTAMP_TZ` columns holding data;
