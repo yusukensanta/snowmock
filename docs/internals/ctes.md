@@ -29,7 +29,7 @@ A `WITH` query is computed once: every place that reads it has the same values o
 
 ## Differences
 
-- A `WITH` query with `RANDOM()`, `RAND()`, `UUID_STRING()`, `ZIPF`, `SEQ1` to `SEQ8` or a sequence that is read more than once, also by a recursive step or by a `WITH` query that nothing reads, is not supported (`SNOWMOCK-0001`). Versions up to v0.14.13 gave other values in each place without an error. A view with such a value that a statement reads twice is not covered; what Snowflake does there isn't recorded.
+- A `WITH` query with `RANDOM()` or `RAND()` without a seed, `UUID_STRING()` without arguments, `ZIPF`, `SEQ1` to `SEQ8` or a sequence that is read more than once, also by a recursive step or by a `WITH` query that nothing reads, is not supported (`SNOWMOCK-0001`). Versions up to v0.14.13 gave other values in each place without an error. A view with such a value that a statement reads twice is not covered; what Snowflake does there isn't recorded.
 - Without the word `RECURSIVE`, a recursion with `UNION` instead of `UNION ALL` is refused (`SNOWMOCK-0001`); Snowflake refuses it with or without the word, and here it runs with it.
 - A recursion that reads itself from a subquery in its recursive part, `UNION ALL SELECT id + 1 FROM (SELECT * FROM a) q`, runs here; Snowflake fails with `001100` (recorded 2026-12-26).
 - A recursive CTE with a quoted name that isn't upper-case runs here; Snowflake fails with `001100`.

@@ -386,29 +386,6 @@ pub(crate) fn is_volatile(tree: &impl Visit) -> bool {
     calls_one_of(tree, &VOLATILE)
 }
 
-/// Whether `tree`, whose sequences are calls already, has other values each
-/// time the engine computes it.
-pub(crate) fn has_new_values_each_time(tree: &impl Visit) -> bool {
-    let new = [
-        "RANDOM",
-        "RAND",
-        "UUID",
-        "UUID_STRING",
-        "ZIPF",
-        "SEQ1",
-        "SEQ2",
-        "SEQ4",
-        "SEQ8",
-        crate::sequence::NEXTVAL_FUNCTION,
-    ];
-    calls_one_of(
-        tree,
-        &new.map(str::to_ascii_uppercase)
-            .each_ref()
-            .map(String::as_str),
-    )
-}
-
 /// Whether another expression of the same `SELECT` list can compute a part of the
 /// statement again: a `SEQn` counts the same rows there, and `UNIFORM`, `RANDSTR` and
 /// `NORMAL` depend only on their seed.

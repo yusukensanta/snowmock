@@ -89,3 +89,15 @@ snowmock: ERR SNOWMOCK-0001
 
 > with c as (select column1 x, random() r from values (1),(2),(3)) select count(*) n from c union all select count(*) from values (1) order by 1
 [{"N":1},{"N":3}]
+
+> with c as (select column1 id, random(42) r from values (1),(2),(3)) select count(*) n from c a join c b on a.id = b.id where a.r = b.r
+[{"N":3}]
+
+> with c as (select uuid_string('fe971b24-9572-4005-b22f-351e9c09274d','x') u) select a.u = b.u same from c a, c b
+[{"SAME":true}]
+
+> with c as (select random() r), u as (select r from c union all select 2) select count(*) n from u
+[{"N":2}]
+
+> with c as (select random() r), n(r, k) as (select r, 1 from c union all select r, k + 1 from n where k < 3) select count(distinct r) d, count(*) n from n
+[{"D":1,"N":3}]
