@@ -425,6 +425,7 @@ fn reads(item: &SelectItem, name: &str) -> bool {
 /// subquery's can't be renamed, nor what a sort key's call reads.
 pub(crate) fn check_sorted(query: &Query) -> SfResult<()> {
     let mut sorted = Sorted {
+        statement: query,
         own: own_query(query),
     };
     match Visit::visit(query, &mut sorted) {
@@ -445,6 +446,7 @@ fn own_query(query: &Query) -> &Query {
 }
 
 struct Sorted<'a> {
+    statement: &'a Query,
     own: &'a Query,
 }
 
@@ -452,20 +454,38 @@ impl Visitor for Sorted<'_> {
     type Break = SfError;
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<SfError> {
-        let SetExpr::Select(select) = query.body.as_ref() else {
-            return ControlFlow::Continue(());
+        // `query`, and what is in parentheses in it, down to its `SELECT`.
+        let mut orders = Vec::new();
+        let mut within = query;
+        let mut kept = false;
+        let mut depth = 0;
+        let select = loop {
+            if let Some(OrderByKind::Expressions(by)) = within.order_by.as_ref().map(|o| &o.kind) {
+                orders.extend(by);
+            }
+            kept |= within.limit_clause.is_some() || within.fetch.is_some();
+            match within.body.as_ref() {
+                SetExpr::Query(inner) => within = inner,
+                SetExpr::Select(select) => break select,
+                _ => return ControlFlow::Continue(()),
+            }
+            depth += 1;
         };
-        let Some(OrderByKind::Expressions(by)) = query.order_by.as_ref().map(|o| &o.kind) else {
-            return ControlFlow::Continue(());
-        };
-        let own = std::ptr::eq(query, self.own);
-        // A subquery's order shows only in which rows it keeps.
-        let kept = query.limit_clause.is_some() || query.fetch.is_some() || select.top.is_some();
-        if !grouped(select) || !(own || kept) {
+        kept |= select.top.is_some();
+        // The statement's own query is renamed (`sort_by_alias`), which
+        // parentheses with an order or a limit of their own stand in the way of.
+        let own = std::ptr::eq(within, self.own);
+        let renamed = own && std::ptr::eq(query, self.own);
+        let statement = std::ptr::eq(query, self.statement);
+        if statement && depth > 0 && std::ptr::eq(within, self.own) {
             return ControlFlow::Continue(());
         }
-        for order in by {
-            if own && plain(&order.expr) {
+        // A subquery's order shows only in which rows it keeps.
+        if !grouped(select) || !(renamed || statement || kept) {
+            return ControlFlow::Continue(());
+        }
+        for order in orders {
+            if renamed && plain(&order.expr) {
                 continue;
             }
             let mut names = Vec::new();
@@ -482,7 +502,7 @@ impl Visitor for Sorted<'_> {
             if names.iter().any(|name| mistaken(&select.projection, name)) {
                 return ControlFlow::Break(SfError::not_supported(
                     "ORDER BY an alias that is also a column which another item casts, \
-                     in a subquery or in a function,",
+                     in a subquery, parentheses or a function,",
                 ));
             }
         }

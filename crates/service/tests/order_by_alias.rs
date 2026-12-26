@@ -160,6 +160,12 @@ fn what_cannot_be_sorted_rightly_is_refused() {
             .into(),
         "select * from (select x::int as k, to_double(k) from q group by 1, 2 order by 1 limit 1)"
             .into(),
+        format!("({cast}) order by 1"),
+        format!("({cast}) order by k limit 1"),
+        format!("select * from (({cast}) order by 1 limit 1)"),
+        format!("({cast} order by 1) limit 1"),
+        format!("select * from (({cast} order by 1) limit 1)"),
+        format!("create table t1 as ({cast}) order by 1 limit 1"),
     ] {
         assert_eq!(run(&sql), refused, "{sql}");
     }
@@ -167,6 +173,7 @@ fn what_cannot_be_sorted_rightly_is_refused() {
     for sql in [
         format!("select * from ({cast} order by 1)"),
         format!("({cast} order by 1 limit 1)"),
+        format!("(({cast} order by 1))"),
         format!("{cast} order by max(k), 1"),
         "select * from (select x::int as k, to_varchar(k) from q group by 1, 2 order by 1 limit 1)"
             .into(),
