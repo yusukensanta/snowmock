@@ -95,16 +95,27 @@ pub fn view_columns(object: &CatalogObject) -> SfResult<Option<Vec<ColumnDef>>> 
 }
 
 /// The views among `objects` whose columns were kept, each as a table with
-/// them, for the lists that show the columns of both.
+/// them, for the lists that show the columns of both. Not one with the name of
+/// one of the `tables`, which is what the name means.
 ///
 /// # Errors
 /// As [`view_columns`].
-pub fn views_as_tables(objects: Vec<CatalogObject>) -> SfResult<Vec<Table>> {
+pub fn views_as_tables(objects: Vec<CatalogObject>, hidden: &[Table]) -> SfResult<Vec<Table>> {
+    let taken = |key: &crate::ObjectKey| {
+        hidden.iter().any(|t| {
+            Some(&t.database) == key.database.as_ref()
+                && Some(&t.schema) == key.schema.as_ref()
+                && t.name == key.name
+        })
+    };
     let mut tables = Vec::new();
     for object in objects {
         let Some(columns) = view_columns(&object)? else {
             continue;
         };
+        if taken(&object.key) {
+            continue;
+        }
         tables.push(Table {
             database: object.key.database.unwrap_or_default(),
             schema: object.key.schema.unwrap_or_default(),

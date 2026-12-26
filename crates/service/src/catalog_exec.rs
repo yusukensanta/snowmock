@@ -802,10 +802,25 @@ impl CatalogExec<'_> {
     fn run_object(&mut self, compiled: Compiled) -> SfResult<Output> {
         match compiled {
             create @ Compiled::CreateObject { .. } => {
+                let view = match &create {
+                    Compiled::CreateObject {
+                        ty,
+                        name,
+                        signature,
+                        ..
+                    } if ty.name == "VIEW" => Some((*ty, name.clone(), signature.clone())),
+                    _ => None,
+                };
                 // An ALTER that has read the object must not write it back over
                 // its replacement.
-                let _alone = sequence::hold();
-                self.create_object(create)
+                let alone = sequence::hold();
+                let out = self.create_object(create)?;
+                drop(alone);
+                if let Some((ty, name, signature)) = view {
+                    let key = self.object_key(ty, &name, signature, "CREATE")?;
+                    self.keep_view_columns(&key)?;
+                }
+                Ok(out)
             }
             Compiled::AlterObject {
                 ty,
@@ -845,20 +860,39 @@ impl CatalogExec<'_> {
         }
     }
 
-    /// Keeps the columns of a view that was just created, for the lists of
-    /// columns. Where its query can't be planned the view has none there.
-    fn keep_view_columns(&self, mut view: CatalogObject) -> SfResult<()> {
-        let key = view.key.clone();
+    /// Keeps the columns of the view `key`, if it doesn't have them, for the
+    /// lists of columns. Where its query can't be planned, or a table has its
+    /// name, the view has none there.
+    ///
+    /// The caller must not hold [`sequence::hold`]: planning can wait for a
+    /// large statement's turn, and such a statement can wait for that.
+    fn keep_view_columns(&self, key: &ObjectKey) -> SfResult<()> {
+        let Some(view) = self.store.object(key)? else {
+            return Ok(());
+        };
         let full = [
             key.database.clone().unwrap_or_default(),
             key.schema.clone().unwrap_or_default(),
             key.name.clone(),
         ];
+        // `SELECT * FROM <name>` would read the table.
+        if typed::view_columns(&view)?.is_some()
+            || self.store.table(&full[0], &full[1], &full[2])?.is_some()
+        {
+            return Ok(());
+        }
         let Ok(columns) = self.view_columns(&view, &full) else {
             return Ok(());
         };
-        typed::keep_view_columns(&mut view.properties, &columns)?;
-        self.store.update_object(&key, view)
+        let _alone = sequence::hold();
+        // Unless the view was replaced or changed meanwhile.
+        match self.store.object(key)? {
+            Some(mut now) if now == view => {
+                typed::keep_view_columns(&mut now.properties, &columns)?;
+                self.store.update_object(key, now)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Creates an object of a generic type. The caller holds [`sequence::hold`].
@@ -909,13 +943,7 @@ impl CatalogExec<'_> {
             key,
         };
         let key = object.key.clone();
-        let view = (key.kind == "VIEW").then(|| object.clone());
         let created = self.store.create_object(object, mode)?;
-        if let Some(view) = view
-            && created != Created::AlreadyExisted
-        {
-            self.keep_view_columns(view)?;
-        }
         if created == Created::Replaced {
             self.reassign_from_role(&key, &self.context.role)?;
         }

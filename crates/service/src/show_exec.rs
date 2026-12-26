@@ -100,8 +100,8 @@ impl CatalogExec<'_> {
                 }
             }
         };
-        let views = typed::views_as_tables(views)?;
         let (mut tables, other) = self.tables_within(within, "SHOW COLUMNS")?;
+        let views = typed::views_as_tables(views, &tables)?;
         if let Some(kind) = other
             && views.is_empty()
         {

@@ -75,6 +75,7 @@ Views:
 - The position in an error about a view's column (`000904`) is one in the text of `CREATE VIEW` on Snowflake; snowmock's is always 0.
 - What a subquery in `FROM` can't do, a view can't either: see the differences for wildcards and repeated names in [micro-partitions](micro-partitions.md) and [joins](joins.md).
 - Where snowmock can't plan a view's query when it is created (a recursive view, one with a policy, a function or a table that is missing), and for a view made by a version before this was kept, its columns aren't listed, and `DESCRIBE` plans the query each time and fails like a `SELECT` from it. The types are those of a CTAS (below). `DESCRIBE VIEW … TYPE = STAGE` isn't supported.
+- A view that has the name of a table, which Snowflake refuses, adds no columns to the lists.
 - The columns that are listed are those of the `CREATE VIEW`; reading the view gives those of its query now.
 - A view created with v0.14.13 or earlier may have lost the quoting of its string literals (`'it''s'` was kept as `'it's'`, `'\\d'` as `'\d'`). Such a definition is not repaired: it fails when it is read, or reads the changed literal, until the view is created again.
 - An error from the engine about a CTE of a view names it `VIEW_CTE_<n>`, not as the view wrote it.
