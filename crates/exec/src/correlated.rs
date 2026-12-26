@@ -1465,10 +1465,9 @@ mod tests {
             (format!("(select x from {pb} where y > po.k)"), 3),
             // A `LATERAL` further in compares its own outer row.
             (
-                format!(
-                    "(select distinct t.x from (values (1, 1), (1, 2), (2, 3)) t(x, y), lateral \
-                     (select u.y from (values (3)) u(y) where u.y > t.y) v where t.x = po.k)"
-                ),
+                "(select distinct t.x from (values (1, 1), (1, 2), (2, 3)) t(x, y), lateral \
+                 (select u.y from (values (3)) u(y) where u.y > t.y) v where t.x = po.k)"
+                    .to_string(),
                 0,
             ),
         ] {
