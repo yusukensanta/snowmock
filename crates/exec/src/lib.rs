@@ -46,6 +46,7 @@ mod in_names;
 mod in_order;
 mod int_args;
 mod join_order;
+mod lateral_having;
 mod lazy;
 mod list_cells;
 mod literal;
