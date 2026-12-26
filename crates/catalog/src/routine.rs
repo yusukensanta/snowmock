@@ -7,6 +7,9 @@
 
 /// The arguments with their names, `(X NUMBER, Y VARCHAR)`.
 pub const ARGUMENTS: &str = "snowmock.arguments";
+/// The argument types as `SHOW FUNCTIONS` lists them, `(NUMBER, DEFAULT VARCHAR)`:
+/// one whose argument has a default is marked.
+pub const TYPES: &str = "snowmock.types";
 /// The return type as `SfType` prints it, or `TABLE (A NUMBER)`.
 pub const RETURNS: &str = "snowmock.returns";
 /// The language; without it SQL.
