@@ -583,11 +583,46 @@ fn a_variant_follows_the_formats_where_it_becomes_text() {
         ("typeof(d)", "DATE"),
         ("typeof(array_construct(d)[0])", "DATE"),
     ]);
-    run(&s, "create table w as select d, a from v");
+    run(&s, "create table w (d variant, a array)");
     run(&s, "insert into w select d, a from v");
+    run(&s, "insert into w select d, a from v");
+    // A column of its own type takes the value and not its text.
     run(
         &s,
-        "alter session unset date_output_format, time_output_format",
+        "create table c (d date, t time, n timestamp_ntz, l timestamp_ltz, x varchar)",
+    );
+    run(&s, "alter session set date_output_format = 'YYYY-DD-MM'");
+    run(&s, "insert into c select d, t, n, l, d::varchar from v");
+    run(&s, "insert into c (d, x) select a[0], 'path' from v");
+    run(&s, "update c set d = v.d from v where x = 'path'");
+    run(&s, "create table p (d date)");
+    run(&s, "insert into p select d from v");
+    run(&s, "alter session set date_output_format = 'YYYY/MM/DD'");
+    for (item, want) in [
+        ("array_size(split(d, '/'))::varchar", "3"),
+        ("array_size(strtok_to_array(d, '/'))::varchar", "3"),
+        (
+            "to_json(object_insert(object_construct(), d, 1))",
+            "{\"2026/04/03\":1}",
+        ),
+        ("array_to_string(array_construct(1, 2), d)", "12026/04/032"),
+    ] {
+        check_rows(&s, &format!("select {item} from p"), &[want]);
+    }
+    run(&s, "alter session set date_output_format = 'YYYYMMDD'");
+    check_rows(&s, "select parse_json(d)::varchar from p", &["20260403"]);
+    run(
+        &s,
+        "alter session unset date_output_format, time_output_format, \
+         timestamp_ntz_output_format, timestamp_ltz_output_format",
+    );
+    check_rows(
+        &s,
+        "select d::varchar, t::varchar, n::varchar, l::varchar, x from c",
+        &[
+            "2026-04-03|06:07:08|2026-04-03 06:07:08.123|2026-04-03 06:07:08.123 -0700|2026-03-04",
+            "2026-04-03|NULL|NULL|NULL|path",
+        ],
     );
     let stored = "2026-04-03|2026-04-03";
     check_rows(

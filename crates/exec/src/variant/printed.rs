@@ -16,8 +16,8 @@ use datafusion::common::DFSchema;
 use datafusion::error::Result;
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::{
-    ColumnarValue, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
-    Signature, Volatility,
+    ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature, Volatility,
 };
 use snowmock_core::SfResult;
 
@@ -67,11 +67,13 @@ pub(crate) fn printed_column(array: &ArrayRef, formats: &SessionFormats) -> SfRe
 }
 
 /// Has the semi-structured arguments that `call` writes as text printed in
-/// `formats` first. Whether there are any.
+/// `formats` first, and the dates and times among them `written` in the same.
+/// Whether there are any.
 pub(crate) fn print_arguments(
     call: &mut ScalarFunction,
     schema: &DFSchema,
     formats: &SessionFormats,
+    written: impl Fn(&Expr) -> Result<Option<Expr>>,
 ) -> Result<bool> {
     let places: Vec<usize> = match call.func.name() {
         // The keys are the first array's.
@@ -91,6 +93,9 @@ pub(crate) fn print_arguments(
                 signature: Signature::any(1, Volatility::Immutable),
             });
             *arg = Arc::new(printed).call(vec![std::mem::take(arg)]);
+            any = true;
+        } else if let Some(text) = written(arg)? {
+            *arg = text;
             any = true;
         }
     }

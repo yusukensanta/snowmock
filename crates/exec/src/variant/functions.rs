@@ -509,7 +509,11 @@ pub(super) fn read_as(
 ) -> SfResult<ArrayRef> {
     let format = temporal(target).and_then(|target| storing.input(target));
     let texts = texts(from, |v| {
-        let v = v.printed(storing.formats())?;
+        // Only a value that becomes text is written in a format.
+        let v = match target {
+            "VARCHAR" => v.printed(storing.formats())?,
+            _ => v,
+        };
         let Some(text) = scalar(v, target, storing.zone(), format)? else {
             return Ok(None);
         };
