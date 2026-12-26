@@ -9,6 +9,8 @@ import decimal
 
 import pandas as pd
 import pytest
+from snowflake.connector import __version__
+from snowflake.connector.errors import OperationalError
 from snowflake.connector.pandas_tools import write_pandas
 
 
@@ -144,3 +146,17 @@ def test_the_temporary_stage_goes_with_the_session(cur, connect):
     with connect(**where) as other:
         assert other.cursor().execute("show stages").fetchall() == []
     assert cur.execute("select id from gone").fetchall() == [(1,)]
+
+
+def test_write_pandas_uploads_all_chunks_at_once(cur):
+    """A connector before 5 sends every chunk to one URL, so it must fail."""
+    cur.execute('create table "bulk" ("a" number)')
+    df = pd.DataFrame({"a": range(5)})
+    options = {"chunk_size": 2, "bulk_upload_chunks": True}
+    if int(__version__.split(".")[0]) < 5:
+        with pytest.raises(OperationalError, match="needs-one-PUT-for-each-file"):
+            write_pandas(cur.connection, df, "bulk", **options)
+        return
+    assert write_pandas(cur.connection, df, "bulk", **options)[0]
+    cur.execute('select count(*) from "bulk"')
+    assert cur.fetchone() == (5,)
