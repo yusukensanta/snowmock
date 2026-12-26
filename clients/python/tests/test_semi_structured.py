@@ -137,6 +137,8 @@ def test_errors(cur, sql, errno):
 @pytest.mark.parametrize(
     "sql",
     [
+        "select array_agg(v) within group (order by v) over () from events",
+        "select id from events where v",
     ],
 )
 def test_what_is_not_emulated_fails(cur, sql):
