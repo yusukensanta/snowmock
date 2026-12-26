@@ -28,13 +28,21 @@ ok
 > select count(distinct n) d from ~w1
 [{"D":3}]
 
-> CREATE VIEW ~w2 AS SELECT q.NEXTVAL n FROM VALUES (1)
+> CREATE TABLE ~m (n INT)
 ok
 
-> select count(*) c from ~w2
-ERR 904 42000 SQL compilation error: error line 1 at position 65
-invalid identifier 'Q.NEXTVAL'
-
-> with c as (select * from ~w) select count(*) k from c a, c b
-[{"K":9}]
+> merge into ~m using ~w s on ~m.n = s.n and exists (select 1 from ~m o where o.n = ~m.n) when not matched then insert (n) values (s.n)
+[]
 snowmock: ERR SNOWMOCK-0001
+
+> CREATE VIEW ~x AS SELECT 7 AS nextval
+ok
+
+> CREATE SEQUENCE ~x_seq
+ok
+
+> CREATE VIEW ~w3 AS SELECT ~x.NEXTVAL n FROM ~x
+ok
+
+> select n from ~w3
+[{"N":7}]

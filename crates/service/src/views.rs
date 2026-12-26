@@ -228,37 +228,6 @@ impl Views<'_> {
         qualified.with_views(&lookup)
     }
 
-    /// `query`, a view's, with its sequences as calls of the engine's function.
-    /// Snowflake reads a sequence in a view only by its full name, and fails
-    /// with `000904` for a shorter one (recorded 2026-12-26), as the engine
-    /// does with what is left as a column.
-    fn with_sequences(&self, query: SqlQuery) -> SfResult<SqlQuery> {
-        let mut sequences = Vec::new();
-        for name in query.sequence_candidates() {
-            let [database, schema, sequence] = name.0.as_slice() else {
-                continue;
-            };
-            let full = [database.clone(), schema.clone(), sequence.clone()];
-            // A column of that name in a table of these three wins.
-            let table = self.store.table(database, schema, sequence)?;
-            if table.is_some_and(|t| t.columns.iter().any(|c| c.name == "NEXTVAL")) {
-                continue;
-            }
-            if self.store.object(&crate::sequences::key(&full))?.is_some() {
-                sequences.push((name, full));
-            }
-        }
-        if sequences.is_empty() {
-            return Ok(query);
-        }
-        let lookup = |name: &ObjName| {
-            let mut all = sequences.iter();
-            let found = all.find(|(written, _)| written == name);
-            found.map(|(_, full)| full.clone())
-        };
-        Ok(query.with_sequences(&lookup, &|_| None))
-    }
-
     /// A view's definition with its own views put in. Its names resolve in
     /// the view's database and schema.
     pub(crate) fn definition(
@@ -289,7 +258,6 @@ impl Views<'_> {
                 other => crate::variables::reference(variables, other, at),
             })?;
         let query = definition.query.with_function_names(&full, self.depth);
-        let query = self.with_sequences(query)?;
         // The search path is the view's too, unlike that of a function.
         let query = self.expand(&query, &full, open)?;
         let query = at_home(self.store, query, [&database, &schema], true)?;

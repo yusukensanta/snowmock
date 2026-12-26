@@ -9,7 +9,7 @@
 //! values from [`CatalogSequences`], which moves the sequence in the catalog.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use snowmock_catalog::{ColumnDef, MetadataStore, ObjectKey, Table, sequence};
@@ -26,7 +26,7 @@ use snowmock_sql::{
 use crate::catalog_exec::CatalogExec;
 use crate::temporary::Sessions;
 
-pub(crate) fn key(name: &SequenceName) -> ObjectKey {
+fn key(name: &SequenceName) -> ObjectKey {
     let [database, schema, name] = name.clone();
     ObjectKey {
         kind: sequence::KIND.to_string(),
@@ -236,50 +236,65 @@ impl CatalogExec<'_> {
         query: &SqlQuery,
         target: Option<&TableInput>,
     ) -> Option<SqlQuery> {
-        let candidates = query.sequence_candidates();
+        // A query as written needs no other thread, so this can't fail.
+        self.with_sequences_on(query, target, 0).ok().flatten()
+    }
+
+    /// [`with_sequences`](Self::with_sequences) for a query whose trees are
+    /// walked on a stack of `depth` bytes: one that views were put into.
+    pub(crate) fn with_sequences_on(
+        &self,
+        query: &SqlQuery,
+        target: Option<&TableInput>,
+        depth: usize,
+    ) -> SfResult<Option<SqlQuery>> {
+        let candidates = on_stack(depth, || query.sequence_candidates())?;
         if candidates.is_empty() {
-            return None;
+            return Ok(None);
         }
+        let has_column = |t: &TableInput| t.columns.iter().any(|c| c.name == "NEXTVAL");
+        let target = target.is_some_and(has_column);
         // A statement can read a table many times.
-        let known: RefCell<BTreeMap<Vec<String>, bool>> = RefCell::default();
-        let has_nextval = |table: &ObjName| {
-            if let ([one], Some(target)) = (table.0.as_slice(), target)
-                && one == snowmock_sql::TARGET
-            {
-                return target.columns.iter().any(|c| c.name == "NEXTVAL");
-            }
-            if let Some(has) = known.borrow().get(&table.0) {
-                return *has;
-            }
-            let has = self
-                .resolve_table(table, "SELECT")
-                .ok()
-                .and_then(|(d, s, t)| self.store.table(&d, &s, &t).ok().flatten())
-                .is_some_and(|t| t.columns.iter().any(|c| c.name == "NEXTVAL"));
-            known.borrow_mut().insert(table.0.clone(), has);
-            has
-        };
-        let relations = query.relations(&has_nextval);
-        let short = candidates
+        let with_nextval: BTreeSet<Vec<String>> = on_stack(depth, || query.tables())?
+            .into_iter()
+            .filter(|table| {
+                if table.0.as_slice() == [snowmock_sql::TARGET] {
+                    return target;
+                }
+                self.resolve_table(table, "SELECT")
+                    .ok()
+                    .and_then(|(d, s, t)| self.store.table(&d, &s, &t).ok().flatten())
+                    .is_some_and(|t| t.columns.iter().any(|c| c.name == "NEXTVAL"))
+            })
+            .map(|table| table.0)
+            .collect();
+        let relations = on_stack(depth, || {
+            query.relations(&|table| with_nextval.contains(&table.0))
+        })?;
+        let short: Vec<(ObjName, String)> = candidates
             .iter()
-            .any(|n| self.short_name(query, n).is_some());
+            .filter_map(|name| Some((name.clone(), self.short_name(query, name)?)))
+            .collect();
         let sequences: Vec<(ObjName, SequenceName)> = candidates
             .into_iter()
             .filter(|name| !self.names_a_column(query, &relations, name))
             .filter_map(|name| self.sequence(&name, None).map(|full| (name, full)))
             .collect();
-        if sequences.is_empty() && !short {
-            return None;
+        if sequences.is_empty() && short.is_empty() {
+            return Ok(None);
         }
-        Some(query.with_sequences(
-            &|name| {
-                sequences
-                    .iter()
-                    .find(|(written, _)| written == name)
-                    .map(|(_, full)| full.clone())
-            },
-            &|name| self.short_name(query, name),
-        ))
+        on_stack(depth, || {
+            Some(query.with_sequences(
+                &|name| {
+                    let found = sequences.iter().find(|(written, _)| written == name);
+                    found.map(|(_, full)| full.clone())
+                },
+                &|name| {
+                    let found = short.iter().find(|(written, _)| written == name);
+                    found.map(|(_, short)| short.clone())
+                },
+            ))
+        })
     }
 
     /// Gives the DEFAULT of a new column its sequence's full name, as
