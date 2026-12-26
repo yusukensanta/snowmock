@@ -26,6 +26,7 @@
 //! [`exact_cells`] keeps the digits that this text leaves out, and writes bytes
 //! as hexadecimal.
 
+use crate::typing::TypeOf as _;
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -42,8 +43,8 @@ use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::{Cast, ScalarFunction, TryCast};
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ExprSchemable, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs,
-    ScalarUDF, ScalarUDFImpl, Signature, Volatility, lit,
+    ColumnarValue, Expr, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature, Volatility, lit,
 };
 use datafusion::optimizer::AnalyzerRule;
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercion;
@@ -279,7 +280,7 @@ impl Rule {
 
     /// `value` as text in the session's format, if it has one for its type.
     fn written(&self, value: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
-        let ty = value.get_type(schema)?;
+        let ty = value.type_of(schema)?;
         if ty.is_binary() && self.formats.base64() {
             return Ok(Some(sized::write_call(value.clone())));
         }
@@ -301,7 +302,7 @@ impl Rule {
         else {
             return Ok(None);
         };
-        if !text.get_type(schema)?.is_string() {
+        if !text.type_of(schema)?.is_string() {
             return Ok(None);
         }
         let read = format_funcs::read_call(text.clone(), target, try_, &self.time_zone, format);
@@ -387,7 +388,7 @@ impl Rule {
                     // Without a format it reads text in the session's.
                     if let ("to_binary" | "try_to_binary", [value], Some(encoding)) =
                         (f.func.name(), &f.args[..], self.formats.binary_input())
-                        && value.get_type(schema)?.is_string()
+                        && value.type_of(schema)?.is_string()
                     {
                         call.args.push(lit(encoding.name()));
                         return Ok(Transformed::yes(Expr::ScalarFunction(call)));
@@ -396,7 +397,7 @@ impl Rule {
                     let first = match f.func.name() {
                         "snowmock_cast_varchar" => self.written(value, schema)?,
                         "snowmock_cast_binary"
-                            if value.get_type(schema)?.is_string() && !variant::reads(value) =>
+                            if value.type_of(schema)?.is_string() && !variant::reads(value) =>
                         {
                             let try_ = f.args.get(2) == Some(&lit(true));
                             let encoding = self.formats.binary_input();
@@ -426,7 +427,7 @@ impl Rule {
         let Some(out) = out else {
             return Ok(Transformed::no(expr));
         };
-        Ok(Transformed::yes(if out.get_type(schema)? == to {
+        Ok(Transformed::yes(if out.type_of(schema)? == to {
             out
         } else {
             Expr::Cast(Cast::new(Box::new(out), to))
@@ -463,7 +464,7 @@ pub(crate) fn byte_lengths(plan: LogicalPlan) -> Result<LogicalPlan> {
                 Expr::ScalarFunction(mut f)
                     if f.func.name() == "character_length"
                         && let [value] = f.args.as_slice()
-                        && value.get_type(&schema).is_ok_and(|t| t.is_binary()) =>
+                        && value.type_of(&schema).is_ok_and(|t| t.is_binary()) =>
                 {
                     f.func = datafusion::functions::string::octet_length();
                     Ok(Transformed::yes(Expr::ScalarFunction(f)))
@@ -534,7 +535,7 @@ fn no_implied_cast(expr: &Expr, schema: &DFSchema) -> Result<()> {
         let (Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field })) = e else {
             return Ok(None);
         };
-        let (from, to) = (expr.get_type(schema)?, field.data_type());
+        let (from, to) = (expr.type_of(schema)?, field.data_type());
         Ok(Some((
             from.is_binary() && to.is_string(),
             from.is_string() && to.is_binary(),
@@ -613,7 +614,7 @@ fn rewrite(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
 /// The precision and scale of a cast of a `FLOAT` to a `NUMBER`.
 fn float_number(value: &Expr, to: &DataType, schema: &DFSchema) -> Result<Option<(u8, i8)>> {
     Ok(match *to {
-        DataType::Decimal128(p, s) if value.get_type(schema)?.is_floating() => Some((p, s)),
+        DataType::Decimal128(p, s) if value.type_of(schema)?.is_floating() => Some((p, s)),
         _ => None,
     })
 }
@@ -625,7 +626,7 @@ fn number_source(value: &mut Box<Expr>, to: &DataType, schema: &DFSchema) -> Res
     if !float && !matches!(to, DataType::Decimal128(..)) {
         return Ok(());
     }
-    let from = value.get_type(schema)?;
+    let from = value.type_of(schema)?;
     if from.is_string() {
         let text = std::mem::take(value.as_mut());
         **value = number_text::cast_of_text(text, float);
@@ -634,11 +635,11 @@ fn number_source(value: &mut Box<Expr>, to: &DataType, schema: &DFSchema) -> Res
 }
 
 fn says_boolean(value: &Expr, to: &DataType, schema: &DFSchema) -> Result<bool> {
-    Ok(*to == DataType::Boolean && value.get_type(schema)?.is_string())
+    Ok(*to == DataType::Boolean && value.type_of(schema)?.is_string())
 }
 
 fn is_ours(value: &Expr, to: &DataType, schema: &DFSchema) -> Result<bool> {
-    Ok(to.is_string() && differs(&value.get_type(schema)?))
+    Ok(to.is_string() && differs(&value.type_of(schema)?))
 }
 
 /// The type of a value, as Snowflake's errors name it: a constant has the
@@ -688,7 +689,7 @@ fn hex_cells(
             Expr::Cast(c) if c.field.data_type().is_string() => (c.expr.as_mut(), true),
             cell => (cell, false),
         };
-        let from = value.get_type(schema)?;
+        let from = value.type_of(schema)?;
         if from.is_null() {
             continue;
         }
@@ -733,6 +734,7 @@ pub(crate) fn exact_cells(
     formats: &SessionFormats,
 ) -> Result<LogicalPlan> {
     let marked = formats.reads_binary();
+    let reads = |to: &DataType| detect::reads(to) || timestamp_tz::is_timestamp_tz(to);
     if columns.is_empty() {
         return Ok(plan);
     }
@@ -755,8 +757,8 @@ pub(crate) fn exact_cells(
                     cell = alias.expr.as_mut();
                 }
                 if let Expr::Cast(c) = cell
-                    && detect::reads(to)
-                    && let from = c.expr.get_type(&schema)?
+                    && reads(to)
+                    && let from = c.expr.type_of(&schema)?
                     && from.is_numeric()
                 {
                     sf_type_of(&from)
@@ -766,10 +768,10 @@ pub(crate) fn exact_cells(
                 if let Expr::Cast(c) = cell
                     && !to.is_string()
                     && c.field.data_type().is_string()
-                    && let from = c.expr.get_type(&schema)?
+                    && let from = c.expr.type_of(&schema)?
                     && differs(&from)
                 {
-                    let moment = from.is_temporal() && detect::reads(to);
+                    let moment = from.is_temporal() && reads(to);
                     *c.expr = call((true, moment), std::mem::take(c.expr.as_mut()));
                     changed = true;
                 }

@@ -61,6 +61,7 @@
 //!
 //! The functions and argument positions are listed in [`integer_args`].
 
+use crate::typing::TypeOf as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -72,8 +73,8 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
-    Cast, ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, Volatility, lit,
+    Cast, ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+    Signature, Volatility, lit,
 };
 use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
 use snowmock_core::SfError;
@@ -212,7 +213,7 @@ impl Planner {
         schema: &DFSchema,
     ) -> Result<(Expr, Expr)> {
         let number = |e: &Expr| -> Result<Expr> {
-            Ok(if is_text(&e.get_type(schema)?) {
+            Ok(if is_text(&e.type_of(schema)?) {
                 self.wrap(vec![e.clone()], &[(0, Range::Any)])?.remove(0)
             } else {
                 e.clone()
@@ -220,7 +221,7 @@ impl Planner {
         };
         // With room for the sum of two of the largest integers.
         let wide = |e: Expr| -> Result<Expr> {
-            let ty = e.get_type(schema)?;
+            let ty = e.type_of(schema)?;
             Ok(if ty.is_integer() || ty.is_null() {
                 let ty = DataType::Decimal128(38, 0);
                 Expr::Cast(datafusion::logical_expr::Cast::new(Box::new(e), ty))
@@ -339,7 +340,7 @@ impl ExprPlanner for Planner {
             let float_scale = matches!(name.as_str(), "round" | "trunc")
                 && raw_scale
                     .as_ref()
-                    .and_then(|s| s.get_type(schema).ok())
+                    .and_then(|s| s.type_of(schema).ok())
                     .is_some_and(|t| t.is_floating());
             expr.args = self.wrap(expr.args, positions)?;
             if matches!(name.as_str(), "round" | "trunc")
@@ -348,7 +349,7 @@ impl ExprPlanner for Planner {
             {
                 // A `FLOAT` scale gives a `FLOAT` (#218).
                 let typed =
-                    if float_scale && matches!(typed.get_type(schema)?, DataType::Decimal128(..)) {
+                    if float_scale && matches!(typed.type_of(schema)?, DataType::Decimal128(..)) {
                         Expr::Cast(datafusion::logical_expr::Cast::new(
                             Box::new(typed),
                             DataType::Float64,
@@ -397,7 +398,7 @@ fn real_places(name: &str, args: &[Expr], schema: &DFSchema) -> Result<Option<Ex
     let [x, places] = args else {
         return Ok(None);
     };
-    let (input, ty) = (x.get_type(schema)?, places.get_type(schema)?);
+    let (input, ty) = (x.type_of(schema)?, places.type_of(schema)?);
     let fraction = matches!(ty, DataType::Decimal128(_, s) if s > 0);
     if !(ty.is_floating() || input.is_floating() && fraction)
         || !(input.is_numeric() || input.is_string())

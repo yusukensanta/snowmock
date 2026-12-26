@@ -10,6 +10,7 @@
 //! - `NULLIFZERO` keeps the type of its argument. A string has to be a number.
 //! - `SQUARE` is a `FLOAT`.
 
+use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, Float64Array, Scalar};
@@ -21,8 +22,8 @@ use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
-    Cast, ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, TypeSignature, Volatility, lit,
+    Cast, ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+    Signature, TypeSignature, Volatility, lit,
 };
 use snowmock_core::SfError;
 
@@ -169,7 +170,7 @@ impl Planner {
 /// Fails with `001044` if one of the arguments of `name` isn't a number or a string.
 fn check_numbers(name: &str, args: &[Expr], schema: &DFSchema) -> Result<()> {
     for arg in args {
-        let ty = arg.get_type(schema)?;
+        let ty = arg.type_of(schema)?;
         if !(ty.is_numeric() || ty.is_null() || is_text(&ty)) {
             return Err(mixed_bytes::no_such_arguments(name, args, schema)?);
         }
@@ -183,7 +184,7 @@ fn as_float(value: Expr) -> Expr {
 
 fn zero_if_null(value: Expr, schema: &DFSchema) -> Result<Expr> {
     check_numbers("ZEROIFNULL", std::slice::from_ref(&value), schema)?;
-    if value.get_type(schema)?.is_null() {
+    if value.type_of(schema)?.is_null() {
         return Ok(lit(ScalarValue::Decimal128(Some(0), 2, 0)));
     }
     let number = arith::operand(&value, schema).and_then(arith::Operand::fixed);
@@ -200,7 +201,7 @@ fn zero_if_null(value: Expr, schema: &DFSchema) -> Result<Expr> {
 }
 
 fn null_if_zero(value: Expr, schema: &DFSchema) -> Result<Expr> {
-    let ty = value.get_type(schema)?;
+    let ty = value.type_of(schema)?;
     if ty.is_null() {
         return Ok(value);
     }

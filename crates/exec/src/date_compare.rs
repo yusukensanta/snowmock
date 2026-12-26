@@ -17,6 +17,7 @@
 //! A function that gives the `DATE` back as a timestamp (`GREATEST`,
 //! `COALESCE`) still can't take such a day (#228).
 
+use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
 use arrow::array::timezone::Tz;
@@ -27,8 +28,8 @@ use datafusion::common::{Column, DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::Between;
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ExprSchemable, LogicalPlan, Operator, Projection, ReturnFieldArgs,
-    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, Volatility, binary_expr,
+    ColumnarValue, Expr, LogicalPlan, Operator, Projection, ReturnFieldArgs, ScalarFunctionArgs,
+    ScalarUDF, ScalarUDFImpl, Signature, Subquery, Volatility, binary_expr,
 };
 
 use crate::date_trunc::{instant, local};
@@ -275,8 +276,8 @@ impl Rewriter<'_> {
             return Ok(false);
         }
         let (a, b) = (
-            Kind::of(&left.get_type(schema)?),
-            Kind::of(&right.get_type(schema)?),
+            Kind::of(&left.type_of(schema)?),
+            Kind::of(&right.type_of(schema)?),
         );
         let (date, op, time, kind) = match (a, b) {
             (Some(Kind::Date), Some(kind)) if kind.is_timestamp() => (left, op, right, kind),
@@ -297,10 +298,10 @@ impl Rewriter<'_> {
     /// them constant: then the timestamp is the side to change, so that the
     /// columns stay bare. Its type, if so.
     fn among_days(value: &Expr, others: &[&Expr], schema: &DFSchema) -> Result<Option<Kind>> {
-        let of = Kind::of(&value.get_type(schema)?).filter(|kind| kind.is_timestamp());
+        let of = Kind::of(&value.type_of(schema)?).filter(|kind| kind.is_timestamp());
         let mut constant = true;
         for other in others {
-            match Kind::of(&other.get_type(schema)?) {
+            match Kind::of(&other.type_of(schema)?) {
                 Some(Kind::Date) => constant &= is_constant(other),
                 Some(Kind::Null) => {}
                 _ => return Ok(None),
@@ -324,7 +325,7 @@ impl Rewriter<'_> {
     /// two comparisons: it becomes a different day for each `DATE`.
     fn between_days(&self, between: &Between, schema: &DFSchema) -> Result<Option<Expr>> {
         let (value, low, high) = (&between.expr, &between.low, &between.high);
-        let kind = |e: &Expr| Ok::<_, DataFusionError>(Kind::of(&e.get_type(schema)?));
+        let kind = |e: &Expr| Ok::<_, DataFusionError>(Kind::of(&e.type_of(schema)?));
         let (of, bounds) = (kind(value)?, [(low, kind(low)?), (high, kind(high)?)]);
         if !of.is_some_and(Kind::is_timestamp)
             || !is_constant(value)
@@ -348,9 +349,9 @@ impl Rewriter<'_> {
     fn list(&self, value: &Expr, others: Vec<(&mut Expr, To)>, schema: &DFSchema) -> Result<bool> {
         let kinds = others
             .iter()
-            .map(|(e, _)| Ok(Kind::of(&e.get_type(schema)?)))
+            .map(|(e, _)| Ok(Kind::of(&e.type_of(schema)?)))
             .collect::<Result<Option<Vec<Kind>>>>()?;
-        let (Some(of), Some(kinds)) = (Kind::of(&value.get_type(schema)?), kinds) else {
+        let (Some(of), Some(kinds)) = (Kind::of(&value.type_of(schema)?), kinds) else {
             // A string, say, is read as the type that the others give.
             return Ok(false);
         };
@@ -382,7 +383,7 @@ impl Rewriter<'_> {
         else {
             return Ok(false);
         };
-        let of = Kind::of(&value.get_type(schema)?);
+        let of = Kind::of(&value.type_of(schema)?);
         let (to, kind) = match (of, Kind::of(field.data_type())) {
             (Some(Kind::Date), Some(kind)) if kind.is_timestamp() => (to, kind),
             (Some(of), Some(Kind::Date)) if of.is_timestamp() => (To::Midnight, of),

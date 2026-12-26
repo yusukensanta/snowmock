@@ -1,5 +1,5 @@
-//! The precision of what counts and places: Snowflake types `COUNT`, the
-//! ranking functions and `LENGTH` as `NUMBER(18,0)`, `CHARINDEX` as
+//! The precision of what counts and places: Snowflake types the ranking
+//! functions and `LENGTH` as `NUMBER(18,0)`, `CHARINDEX` as
 //! `NUMBER(9,0)` and `ASCII` as `NUMBER(4,0)` (recorded 2026-12-26, #724),
 //! where the engine's integers are `NUMBER(38,0)`.
 //!
@@ -16,16 +16,26 @@ use datafusion::common::metadata::FieldMetadata;
 use datafusion::error::Result;
 use datafusion::logical_expr::{Distinct, Expr, LogicalPlan, Projection};
 
+use crate::{sized, stored_paths};
+
 /// Result-field metadata key holding the precision of a whole number.
 pub(crate) const PRECISION: &str = "snowmock.precision";
 
-/// `plan` with the precision on each result column that has one.
+/// `plan` with, on each result column that has one, its precision, or the note
+/// that it is a path into a stored column ([`crate::stored_paths`]).
 pub(crate) fn declare(plan: LogicalPlan) -> Result<LogicalPlan> {
     let fields = plan.schema().fields();
-    let found: Vec<Option<u8>> = fields
+    let found: Vec<Option<(&str, String)>> = fields
         .iter()
         .enumerate()
-        .map(|(at, field)| of_column(&plan, at).filter(|_| field.data_type().is_integer()))
+        .map(|(at, field)| {
+            if field.data_type().is_integer() {
+                of_column(&plan, at).map(|precision| (PRECISION, precision.to_string()))
+            } else {
+                stored_paths::is_cast(&plan, at)
+                    .then(|| (sized::STORED_PATH, sized::STORED_PATH.to_string()))
+            }
+        })
         .collect();
     if found.iter().all(Option::is_none) {
         return Ok(plan);
@@ -35,13 +45,12 @@ pub(crate) fn declare(plan: LogicalPlan) -> Result<LogicalPlan> {
         .columns()
         .into_iter()
         .zip(found)
-        .map(|(column, precision)| {
-            let Some(precision) = precision else {
+        .map(|(column, note)| {
+            let Some((key, value)) = note else {
                 return Expr::Column(column);
             };
             let Column { relation, name, .. } = column.clone();
-            let metadata: FieldMetadata =
-                BTreeMap::from([(PRECISION.to_string(), precision.to_string())]).into();
+            let metadata: FieldMetadata = BTreeMap::from([(key.to_string(), value)]).into();
             Expr::Column(column).alias_qualified_with_metadata(relation, name, Some(metadata))
         })
         .collect();
@@ -97,13 +106,7 @@ fn of(expr: &Expr, input: &LogicalPlan) -> Option<u8> {
     let counted = |name: &str| {
         matches!(
             name,
-            "count"
-                | "approx_distinct"
-                | "grouping"
-                | "row_number"
-                | "rank"
-                | "dense_rank"
-                | "ntile"
+            "approx_distinct" | "grouping" | "row_number" | "rank" | "dense_rank" | "ntile"
         )
         .then_some(18)
     };
@@ -111,7 +114,8 @@ fn of(expr: &Expr, input: &LogicalPlan) -> Option<u8> {
         Expr::Alias(alias) => of(&alias.expr, input),
         Expr::Column(column) => of_column(input, input.schema().maybe_index_of_column(column)?),
         Expr::ScalarFunction(f) => match f.func.name() {
-            "character_length" | "regexp_count" => Some(18),
+            "character_length" | "octet_length" | "regexp_count" => Some(18),
+            "bit_length" => Some(19),
             "strpos" | "position" => Some(9),
             "ascii" => Some(4),
             _ => None,

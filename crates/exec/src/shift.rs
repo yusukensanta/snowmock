@@ -18,6 +18,7 @@
 //! widest length or scale of the value and the default, as it does for a
 //! literal default ([`crate::plan_widths`]).
 
+use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
 use datafusion::common::tree_node::Transformed;
@@ -26,7 +27,7 @@ use datafusion::logical_expr::expr::{
     Alias, Case, NullTreatment, WindowFunction, WindowFunctionParams,
 };
 use datafusion::logical_expr::{
-    Expr, ExprSchemable, LogicalPlan, Projection, Window, WindowFunctionDefinition, col, lit,
+    Expr, LogicalPlan, Projection, Window, WindowFunctionDefinition, col, lit,
 };
 
 use crate::widths::{self, Rule, Width};
@@ -118,7 +119,7 @@ fn window_rewritten(
         exprs.push(with(vec![marker_value, count.clone()]).alias(&marker_name));
         // A string read as a date or time ([`crate::typed_texts`]) takes the
         // value's scale (recorded, #579).
-        let text = matches!(default, Expr::Cast(c) if c.expr.get_type(&input)?.is_string());
+        let text = matches!(default, Expr::Cast(c) if c.expr.type_of(&input)?.is_string());
         let widths = [
             Width::of_expr(value, &input)?,
             Width::of_expr(if text { value } else { default }, &input)?,

@@ -121,3 +121,20 @@ def test_asynchronous_queries(session, emp):
     saved = emp.write.save_as_table("saved", block=False)
     saved.result()
     assert session.table("saved").count() == 4
+
+
+def test_copy_into_table_with_transformations(session, tmp_path):
+    (tmp_path / "a.csv").write_text("1,x\n2,y\n")
+    session.sql("create stage st").collect()
+    session.sql("create table loaded (id int, name string)").collect()
+    session.file.put(str(tmp_path / "a.csv"), "@st", auto_compress=False)
+    schema = StructType([StructField("id", IntegerType()), StructField("name", StringType())])
+    session.read.schema(schema).csv("@st/a.csv").copy_into_table("loaded", transformations=[F.col("$1"), F.col("$2")])
+    assert session.table("loaded").sort("id").collect() == [Row(ID=1, NAME="x"), Row(ID=2, NAME="y")]
+
+
+def test_write_pandas_creates_the_table(session):
+    frame = pd.DataFrame({"A": [1, 2], "B": ["x", None]})
+    session.write_pandas(frame, "made", auto_create_table=True)
+    # Snowpark quotes the name: the table is `"made"`.
+    assert session.table('"made"').sort("A").collect() == [Row(A=1, B="x"), Row(A=2, B=None)]

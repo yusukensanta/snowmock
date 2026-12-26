@@ -1329,6 +1329,11 @@ fn typed_columns<'a>(table: &Table, columns: &[&'a str]) -> SfResult<Vec<(&'a st
         .iter()
         .map(|name| {
             let column = table.columns.iter().find(|c| c.name == *name);
+            if let Some(ty @ SfType::TimestampTz { .. }) = column.map(|c| c.ty) {
+                return Err(SfError::not_supported(format!(
+                    "COPY INTO a table column of type {ty} ({name})"
+                )));
+            }
             column.map(|c| (*name, c.ty)).ok_or_else(|| {
                 SfError::new(
                     "000904",
@@ -1984,6 +1989,43 @@ impl CatalogExec<'_> {
         }
     }
 
+    /// The staged file that an `EXECUTE IMMEDIATE FROM` names: what its errors
+    /// call it, and its bytes.
+    pub(crate) fn script_bytes(
+        &self,
+        stages: &StageStore,
+        location: &StageLocation,
+        user: &str,
+    ) -> SfResult<(String, Vec<u8>)> {
+        let stage = self.stage(location, user, "EXECUTE IMMEDIATE")?;
+        let path = clean_path(&location.path)?;
+        let key = format!("{}/{path}", stage.root);
+        let stage_name = match &location.stage {
+            StageRef::Named(name) => name.last().to_string(),
+            StageRef::User | StageRef::Table(_) => {
+                return Err(SfError::not_supported(
+                    "EXECUTE IMMEDIATE FROM a user or a table stage",
+                ));
+            }
+        };
+        let found = match stages.head(&key)? {
+            Some(_) => stages.read_if_there(&key)?,
+            None => None,
+        };
+        let Some(bytes) = found else {
+            let full = stage.object.as_ref().map(|o| o.key.qualified());
+            return Err(SfError::new(
+                "001501",
+                "02000",
+                format!(
+                    "File '/{path}' not found in stage '{}'.",
+                    full.unwrap_or_default()
+                ),
+            ));
+        };
+        Ok((format!("@{stage_name}/{path}"), bytes))
+    }
+
     fn staged_table(&self, name: &ObjName, action: &str) -> SfResult<(Table, [String; 3])> {
         let (d, s, t) = self.resolve_table(name, action)?;
         let table = self.store.table(&d, &s, &t)?.ok_or_else(|| {
@@ -2181,12 +2223,7 @@ impl CatalogExec<'_> {
         )];
         let stage = self.stage(&location, user, "INFER_SCHEMA")?;
         let format = self.format_of(Some(&OptionValue::Options(format)), &stage)?;
-        let FileFormat::Parquet(ParquetOptions {
-            binary_as_text,
-            logical_types,
-            ..
-        }) = file_format(&format)?
-        else {
+        let FileFormat::Parquet(options) = file_format(&format)? else {
             return Err(SfError::not_supported(
                 "INFER_SCHEMA for files that are not Parquet",
             ));
@@ -2197,21 +2234,20 @@ impl CatalogExec<'_> {
         let count = files.len();
         for (file, bytes) in &mut files {
             let name = stage.path(&file.file);
-            let logical = logical_types == Some(true);
+            let logical = options.logical();
             let schema = parquet_schema(std::mem::take(bytes), logical).ok_or_else(|| {
                 SfError::not_supported(format!(
                     "INFER_SCHEMA from a file that can't be read as Parquet ('{name}')"
                 ))
             })?;
             for (order, field) in schema.fields().iter().enumerate() {
-                let ty =
-                    load::parquet_type(field.data_type(), binary_as_text).ok_or_else(|| {
-                        SfError::not_supported(format!(
-                            "INFER_SCHEMA of the Parquet column '{}' of type {} ('{name}')",
-                            field.name(),
-                            field.data_type(),
-                        ))
-                    })?;
+                let ty = load::parquet_type(field.data_type()).ok_or_else(|| {
+                    SfError::not_supported(format!(
+                        "INFER_SCHEMA of the Parquet column '{}' of type {} ('{name}')",
+                        field.name(),
+                        field.data_type(),
+                    ))
+                })?;
                 match found.iter_mut().find(|c| c.name == *field.name()) {
                     Some(column) if column.ty != ty => {
                         return Err(SfError::not_supported(format!(
@@ -4633,7 +4669,6 @@ pub(crate) mod tests {
 
         for options in [
             "MATCH_BY_COLUMN_NAME = SOMETIMES",
-            "FILE_FORMAT = (TYPE = PARQUET USE_LOGICAL_TYPE = FALSE) MATCH_BY_COLUMN_NAME = CASE_SENSITIVE",
             "FILE_FORMAT = (TYPE = PARQUET COMPRESSION = LZO) MATCH_BY_COLUMN_NAME = CASE_SENSITIVE",
             "FILE_FORMAT = (TYPE = PARQUET SKIP_HEADER = 1) MATCH_BY_COLUMN_NAME = CASE_SENSITIVE",
             "FILE_FORMAT = (TYPE = ORC) MATCH_BY_COLUMN_NAME = CASE_SENSITIVE",
@@ -5178,7 +5213,7 @@ pub(crate) mod tests {
             "alter session set date_input_format = 'YYYY-DD-MM' time_input_format = 'HH24.MI.SS' \
              timestamp_input_format = 'DD.MM.YYYY HH24:MI:SS'",
         );
-        let parquet = "FILE_FORMAT = (TYPE = PARQUET) FORCE = TRUE";
+        let parquet = "FILE_FORMAT = (TYPE = PARQUET USE_LOGICAL_TYPE = TRUE) FORCE = TRUE";
         let sources = [
             format!("@s/d.parquet {parquet} MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE"),
             format!("(SELECT $1:D, $1:T, $1:N, $1:S FROM @s/d.parquet) {parquet}"),

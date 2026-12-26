@@ -7,12 +7,13 @@
 //!
 //! `LIKE` and `ILIKE` read one as `'true'` or `'false'`.
 
+use crate::typing::TypeOf as _;
 use arrow::datatypes::DataType;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::Cast;
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
-use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan};
+use datafusion::logical_expr::{Expr, LogicalPlan};
 use snowmock_core::SfError;
 
 use crate::ltz::input_schema;
@@ -35,7 +36,7 @@ pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
                 if let Expr::Like(like) = &mut e {
                     let mut read = false;
                     for side in [&mut like.expr, &mut like.pattern] {
-                        if side.get_type(&schema)? == DataType::Boolean {
+                        if side.type_of(&schema)? == DataType::Boolean {
                             let text = Cast::new(side.clone(), DataType::Utf8);
                             **side = Expr::Cast(text);
                             read = true;
@@ -54,7 +55,7 @@ pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
                 };
                 let float = to.is_floating();
                 let fixed = matches!(to, DataType::Decimal128(..));
-                if !(float || fixed) || value.get_type(&schema)? != DataType::Boolean {
+                if !(float || fixed) || value.type_of(&schema)? != DataType::Boolean {
                     return Ok(Transformed::no(e));
                 }
                 let written = mixed_bytes::written(value).to_ascii_uppercase();

@@ -1,0 +1,119 @@
+> create table ~n (x number(10,2), g int, s string, d date, c boolean)
+ok
+
+> insert into ~n select 1.5, 1, 'ab', current_date, true
+[{"#rows inserted":1}]
+
+> create table ~k as select count_if(c) a, datediff(day, max(d), max(d)) b, max(array_size(array_construct(1))) e, max(editdistance(s,'a')) f, max(year(d)) g, max(sign(x)) h, max(width_bucket(g,0,10,2)) i, max(octet_length(s)) j, max(unicode(s)) k, max(regexp_instr(s,'a')) l, max(bit_length(s)) m, max(len(s)) n from ~n
+ok
+
+> describe table ~k
+A NUMBER(13,0) null
+B NUMBER(9,0) null
+E NUMBER(9,0) null
+F NUMBER(9,0) null
+G NUMBER(4,0) null
+H NUMBER(2,0) null
+I NUMBER(2,0) null
+J NUMBER(18,0) null
+K NUMBER(18,0) null
+L NUMBER(18,0) null
+M NUMBER(19,0) null
+N NUMBER(18,0) null
+
+> create table ~l as select count(*) + 1 a, count(*) * 100.0 / sum(count(*)) over () b, count(*) * 100 / sum(count(*)) over () c, count(*) + sum(x) d, count(*) - count(g) e, count(*) * 2 f, count(*) / 2 g, -count(*) h, sum(count(*)) over () k, avg(count(*)) over () l, sum(length(s)) m, length(max(s)) + 1 n, count(*) * sum(x) o, coalesce(count(*), 0) p, iff(count(*) > 0, count(*), 0) r, abs(count(*)) t, mod(count(*), 2) u, greatest(count(*), 1) v, max(x) / count(*) w from ~n group by g
+ok
+
+> describe table ~l
+A NUMBER(19,0) null
+B NUMBER(27,6) null
+C NUMBER(27,6) null
+D NUMBER(23,2) null
+E NUMBER(19,0) null
+F NUMBER(19,0) null
+G NUMBER(24,6) null
+H NUMBER(18,0) null
+K NUMBER(30,0) null
+L NUMBER(33,3) null
+M NUMBER(30,0) null
+N NUMBER(19,0) null
+O NUMBER(38,2) null
+P NUMBER(18,0) null
+R NUMBER(18,0) null
+T NUMBER(18,0) null
+U NUMBER(18,0) null
+V NUMBER(18,0) null
+W NUMBER(16,8) null
+snowmock: A NUMBER(19,0) null
+B NUMBER(27,6) null
+C NUMBER(27,6) null
+D NUMBER(23,2) null
+E NUMBER(19,0) null
+F NUMBER(19,0) null
+G NUMBER(24,6) null
+H NUMBER(18,0) null
+K NUMBER(30,0) null
+L NUMBER(33,3) null
+M NUMBER(38,0) null
+N NUMBER(38,0) null
+O NUMBER(38,2) null
+P NUMBER(18,0) null
+R NUMBER(18,0) null
+T NUMBER(18,0) null
+U NUMBER(18,0) null
+V NUMBER(20,0) null
+W NUMBER(16,8) null
+
+> create table ~u as select count(*) a from ~n union all select 1.5
+ok
+
+> describe table ~u
+A NUMBER(19,1) null
+
+> select count(*) c, count(distinct g) d, count(*) over () e from ~n group by g
+[{"C":1,"D":1,"E":1}]
+
+> select len(s) a, len('') b from ~n
+[{"A":2,"B":0}]
+
+> select (select count(*) from ~n m where m.g = o.g + 1) a from ~n o
+[{"A":0}]
+
+> select count(*) a from ~n where g > 5
+[{"A":0}]
+
+> create table ~w as select parse_json('{"type":"view"}') p
+ok
+
+> create table ~ec as select p:type::varchar(2) x from ~w
+ok
+
+> select x, length(x) l from ~ec
+[{"L":4,"X":"view"}]
+
+> create table ~ei (x varchar(2))
+ok
+
+> insert into ~ei select p:type::varchar(2) from ~w
+[{"#rows inserted":1}]
+
+> select x from ~ei
+[{"X":"view"}]
+
+> insert into ~ei select p:type from ~w
+ERR 100078 22000 DML operation to table ~EI failed on column X with error: String 'view' is too long and would be truncated
+
+> insert into ~ei select coalesce(p:nope::varchar(2), 'longer') from ~w
+ERR 100078 22000 DML operation to table ~EI failed on column X with error: String 'longer' is too long and would be truncated
+
+> insert into ~ei select nvl(p:nope::varchar(2), 'longer') from ~w
+ERR 100078 22000 DML operation to table ~EI failed on column X with error: String 'longer' is too long and would be truncated
+
+> insert into ~ei select coalesce(c, 'longer') from (select p:nope::varchar(2) c from ~w)
+ERR 100078 22000 DML operation to table ~EI failed on column X with error: String 'longer' is too long and would be truncated
+
+> insert into ~ei select lag(c, 1, 'longer') over (order by 1) from (select p:type::varchar(2) c from ~w)
+ERR 100078 22000 DML operation to table ~EI failed on column X with error: String 'longer' is too long and would be truncated
+
+> insert into ~ei select c from (select p:type::varchar(2) c from ~w) order by 1 limit 1
+[{"#rows inserted":1}]

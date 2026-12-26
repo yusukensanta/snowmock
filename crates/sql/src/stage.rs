@@ -23,10 +23,13 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::ops::ControlFlow;
 
 use snowmock_core::{Ident, SfError, SfResult};
+use sqlparser::ast::Expr;
 
 use crate::names::ObjName;
+use crate::walk::visit_expressions;
 use crate::{Compiled, limits};
 
 pub(crate) mod source;
@@ -868,14 +871,17 @@ fn copy_field(s: &mut Scanner<'_>) -> Option<CopyField> {
     } else {
         s.pos = at;
     }
-    if s.bump() != Some('$') {
-        return None;
-    }
-    let field: usize = s
-        .take_while(|c| c.is_ascii_digit())
-        .parse()
-        .ok()
-        .filter(|n| *n > 0)?;
+    let field = if let Some(field) = quoted_field(s) {
+        field
+    } else {
+        if s.bump() != Some('$') {
+            return None;
+        }
+        s.take_while(|c| c.is_ascii_digit())
+            .parse()
+            .ok()
+            .filter(|n| *n > 0)?
+    };
     let mut item = CopyField {
         field,
         element: None,
@@ -906,6 +912,44 @@ fn copy_field(s: &mut Scanner<'_>) -> Option<CopyField> {
         }) if from(&text) => Some(item),
         _ => None,
     }
+}
+
+/// `"$<n>"` at the cursor, which is read past: the same field as `$<n>`, as a
+/// staged file has no column of that name (recorded 2026-12-26). Snowpark
+/// quotes it. `None`, with the cursor where it was, for anything else.
+fn quoted_field(s: &mut Scanner<'_>) -> Option<usize> {
+    let digits = s.rest().strip_prefix("\"$")?;
+    let digits = &digits[..digits.find('"')?];
+    let plain = !digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit());
+    let field = digits.parse().ok()?;
+    // Not one half of a doubled quote.
+    let after = s.pos + digits.len() + 3;
+    let doubled = s.text[after..].starts_with('"');
+    (plain && !doubled && field <= MAX_FIELD).then(|| {
+        s.pos = after;
+        field
+    })
+}
+
+/// The fields that `expr` names as columns `"$<n>"`. Only the parsed expression
+/// tells them from an element's name (`$1:"$2"`) and from an alias.
+fn quoted_fields(expr: &Expr) -> BTreeSet<usize> {
+    let mut fields = BTreeSet::new();
+    let _ = visit_expressions(expr, |expr| {
+        let name = match expr {
+            Expr::Identifier(name) => Some(name),
+            Expr::CompoundIdentifier(names) => names.last(),
+            _ => None,
+        };
+        let digits = name
+            .filter(|name| name.quote_style == Some('"'))
+            .and_then(|name| name.value.strip_prefix('$'))
+            .filter(|digits| !digits.starts_with('0'));
+        let field: Option<usize> = digits.and_then(|digits| digits.parse().ok());
+        fields.extend(field.filter(|n| *n <= MAX_FIELD));
+        ControlFlow::<()>::Continue(())
+    });
+    fields
 }
 
 /// The highest `n` of a field `$<n>` (recorded 2026-12-25).
@@ -984,11 +1028,14 @@ fn copy_item(s: &mut Scanner<'_>) -> SfResult<(CopyItem, bool)> {
             };
             if let Some(more) = more {
                 let expr = limits::unnamed_item(&text)?;
-                // `*` would stand for whatever snowmock has read of the files.
-                if limits::parse_expr(&expr).is_ok_and(|e| crate::star::is_in(&e)) {
-                    return Err(SfError::not_supported(
-                        "a * as the argument of a function in a COPY transformation",
-                    ));
+                if let Ok(parsed) = limits::parse_expr(&expr) {
+                    // `*` would stand for whatever snowmock has read of the files.
+                    if crate::star::is_in(&parsed) {
+                        return Err(SfError::not_supported(
+                            "a * as the argument of a function in a COPY transformation",
+                        ));
+                    }
+                    reads.extend(quoted_fields(&parsed));
                 }
                 return Ok((CopyItem { expr, reads, field }, more));
             }
@@ -1447,6 +1494,34 @@ mod tests {
                 )],
             })
         );
+    }
+
+    /// Snowpark quotes the fields: `F.col("$1")`.
+    #[test]
+    fn a_quoted_field_of_a_transformation_is_the_field() {
+        let copy = |items: &str| compiled(&format!("copy into t from (select {items} from @s)"));
+        for (quoted, plain) in [
+            ("\"$1\", \"$2\"", "$1, $2"),
+            ("t.\"$1\", \"$2\"::int as n", "t.$1, $2::int as n"),
+            ("\"$1\":a, upper(\"$2\")", "$1:a, upper($2)"),
+        ] {
+            assert_eq!(copy(quoted), copy(plain), "{quoted}");
+        }
+        // An alias or an element of that name reads no field.
+        for item in [
+            "$1 as \"$3\"",
+            "$1 \"$3\"",
+            "upper($1)as \"$3\"",
+            "$1:\"$3\"",
+            "$1:a.\"$3\"",
+            "upper($1:\"$3\") \"$4\"",
+        ] {
+            let Compiled::CopyInto(copied) = copy(item) else {
+                panic!("not a COPY");
+            };
+            let items = copied.select.unwrap_or_default();
+            assert_eq!(items[0].reads, BTreeSet::from([1]), "{item}");
+        }
     }
 
     #[test]

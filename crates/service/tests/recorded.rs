@@ -278,6 +278,7 @@ macro_rules! recorded {
 }
 
 recorded! {
+    whole_types
     refused_forms
     counting_types trim_syntax variant_path_lengths window_sums
     any_value_variant
@@ -337,6 +338,7 @@ recorded! {
     set_operation_names
     sums
     syntax_refused
+    timestamp_tz_columns
     scalar_subqueries
     star_arguments
     subquery_joins
