@@ -65,12 +65,15 @@ fn live<'e>(entries: &'e mut [Entry], key: &ObjectKey) -> Option<&'e mut Entry> 
 }
 
 impl Temporary {
+    fn locked(&self) -> SfResult<MutexGuard<'_, Vec<Entry>>> {
+        self.entries
+            .lock()
+            .map_err(|_| SfError::internal("temporary objects poisoned"))
+    }
+
     /// The objects, after noting which of them went with their schemas.
     fn entries(&self, inner: &dyn MetadataStore) -> SfResult<MutexGuard<'_, Vec<Entry>>> {
-        let mut entries = self
-            .entries
-            .lock()
-            .map_err(|_| SfError::internal("temporary objects poisoned"))?;
+        let mut entries = self.locked()?;
         for entry in entries.iter_mut().filter(|e| !e.gone) {
             let now = schema_on(inner, &entry.object.key)?;
             entry.gone = now.is_none() || now != entry.schema_on;
@@ -124,6 +127,11 @@ impl Temporary {
         }
         let key = &object.key;
         let schema_on = schema_on(inner, key)?;
+        if let Some(database) = &key.database
+            && inner.database(database)?.is_none()
+        {
+            return Err(does_not_exist("Database", database));
+        }
         if schema_on.is_none() {
             let parts = key.database.iter().chain(&key.schema);
             let name: Vec<&str> = parts.map(String::as_str).collect();
@@ -143,6 +151,7 @@ impl Temporary {
                 CreateMode::Replace => created = Created::Replaced,
             }
             old.dropped_on = Some(object.created_on);
+            old.grants.clear();
         }
         entries.push(Entry {
             object,
@@ -255,16 +264,37 @@ impl Temporary {
         Ok(grants)
     }
 
+    /// The permanent object `key` is gone, or has the name `new` now: a role
+    /// or a user can hold grants on the temporary objects.
+    pub(crate) fn follow(&self, key: &ObjectKey, new: Option<&ObjectKey>) -> SfResult<()> {
+        if !matches!(&*key.kind, grant::ROLE | grant::USER) {
+            return Ok(());
+        }
+        for entry in self.locked()?.iter_mut() {
+            match new {
+                Some(new) => grant::renamed(&mut entry.grants, key, new),
+                None => grant::dropped(&mut entry.grants, key),
+            }
+        }
+        Ok(())
+    }
+
+    /// Everything the role `from` owns gets the owner `to`.
+    pub(crate) fn reassign(&self, from: &str, to: &str) -> SfResult<()> {
+        for entry in self.locked()?.iter_mut() {
+            if entry.object.owner == from {
+                entry.object.owner = to.to_string();
+            }
+        }
+        Ok(())
+    }
+
     /// Forgets them all and removes the files of the stages: the session ends.
     ///
     /// # Errors
     /// The first one, after trying to remove every file.
     pub(crate) fn end(&self, stages: &StageStore) -> SfResult<()> {
-        let mut entries = self
-            .entries
-            .lock()
-            .map_err(|_| SfError::internal("temporary objects poisoned"))?;
-        let entries = std::mem::take(&mut *entries);
+        let entries = std::mem::take(&mut *self.locked()?);
         let mut done = Ok(());
         for entry in entries.iter().filter(|e| e.object.key.kind == "STAGE") {
             let root = crate::stage_exec::named_root(&entry.object.key, entry.object.created_on);
@@ -421,6 +451,33 @@ mod tests {
         f.run("grant ownership on all file formats in schema db.public to role r");
         assert_eq!(f.texts("show grants on stage s"), before);
         assert_eq!(f.texts("show grants on stage u").len(), 1);
+    }
+
+    #[test]
+    fn grants_and_owners_follow_roles() {
+        let f = Fixture::new();
+        f.run("create role r");
+        f.then("create temporary stage ts");
+        f.run("grant read on stage ts to role r");
+        f.run("grant ownership on stage ts to role r copy current grants");
+        f.run("alter role r rename to r2");
+        let grants = f.texts("show grants on stage ts");
+        assert!(
+            grants.iter().all(|row| row.contains(&"R2".to_string())),
+            "{grants:?}"
+        );
+        assert_eq!(grants.len(), 2);
+        f.run("drop role r2");
+        let grants = f.texts("show grants on stage ts");
+        assert_eq!(grants.len(), 1);
+        assert!(!grants[0].contains(&"R2".to_string()), "{grants:?}");
+        // They don't come back with a replaced stage either.
+        f.run("create role r");
+        f.run("grant read on stage ts to role r");
+        f.then("create or replace temporary stage ts");
+        f.then("alter stage ts rename to ts2");
+        f.then("undrop stage ts");
+        assert_eq!(f.texts("show grants on stage ts").len(), 1);
     }
 
     #[test]

@@ -357,7 +357,14 @@ impl MetadataStore for Recording<'_> {
     fn create_object(&self, object: CatalogObject, mode: CreateMode) -> SfResult<Created> {
         match self.temporary.create(self.inner, object, mode)? {
             Ok(created) => Ok(created),
-            Err(permanent) => self.inner.create_object(permanent, mode),
+            Err(permanent) => {
+                let key = permanent.key.clone();
+                let created = self.inner.create_object(permanent, mode)?;
+                if created == Created::Replaced {
+                    self.temporary.follow(&key, None)?;
+                }
+                Ok(created)
+            }
         }
     }
     fn object(&self, key: &ObjectKey) -> SfResult<Option<CatalogObject>> {
@@ -377,7 +384,14 @@ impl MetadataStore for Recording<'_> {
             .among(self.inner, (kind, database, schema), found)
     }
     fn drop_object(&self, key: &ObjectKey, at: Timestamp) -> SfResult<bool> {
-        Ok(self.temporary.drop(self.inner, key, at)? || self.inner.drop_object(key, at)?)
+        if self.temporary.drop(self.inner, key, at)? {
+            return Ok(true);
+        }
+        let dropped = self.inner.drop_object(key, at)?;
+        if dropped {
+            self.temporary.follow(key, None)?;
+        }
+        Ok(dropped)
     }
     fn undrop_object(&self, key: &ObjectKey) -> SfResult<()> {
         if self.temporary.undrop(self.inner, key)? {
@@ -389,7 +403,12 @@ impl MetadataStore for Recording<'_> {
         if self.temporary.update(self.inner, old, &object)? {
             return Ok(());
         }
-        self.inner.update_object(old, object)
+        let new = object.key.clone();
+        self.inner.update_object(old, object)?;
+        if &new != old {
+            self.temporary.follow(old, Some(&new))?;
+        }
+        Ok(())
     }
     fn add_partitions(&self, table: (&str, &str, &str), parts: Vec<PartitionMeta>) -> SfResult<()> {
         self.changing(table, &[], || self.inner.add_partitions(table, parts))
@@ -497,7 +516,8 @@ impl MetadataStore for Recording<'_> {
     }
     fn reassign(&self, from: &str, to: &str) -> SfResult<()> {
         let _writes = Writes::hold()?;
-        self.inner.reassign(from, to)
+        self.inner.reassign(from, to)?;
+        self.temporary.reassign(from, to)
     }
     fn grants(&self) -> SfResult<Vec<snowmock_catalog::Grant>> {
         self.temporary.with_grants(self.inner, self.inner.grants()?)

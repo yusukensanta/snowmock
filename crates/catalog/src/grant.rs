@@ -281,7 +281,7 @@ pub(crate) fn dropped_container(grants: &mut Vec<Grant>, database: &str, schema:
 
 /// An object is gone: so are the grants on it. With a role go the grants to
 /// it, and with a user the roles granted to the user.
-pub(crate) fn dropped(grants: &mut Vec<Grant>, key: &ObjectKey) {
+pub fn dropped(grants: &mut Vec<Grant>, key: &ObjectKey) {
     let grantee = grantee_of(key);
     grants.retain(|g| {
         !(matches!(&g.on, Securable::Object(k) if k == key) || Some(&g.grantee) == grantee.as_ref())
