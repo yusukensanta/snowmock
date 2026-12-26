@@ -34,6 +34,7 @@ All of these were recorded on 2026-12-26 (#652).
 - One accumulator keeps the rows of a group with their keys as bytes that order like them. `MAX_BY` keeps only the best rows, `MODE` one row and a count for each value. Its state is three lists (values, keys, counts), which the engine merges when it has collected parts of a group apart.
 - `ARRAY_UNION_AGG` is in `variant/array_union.rs`, and the two events are window functions of their own in `events.rs`. `snowmock-sql` writes `RATIO_TO_REPORT` as the division.
 - **`GROUP BY` keys that differ only by their casts** (`v::INT, v::FLOAT`) get names of their own: `snowmock-sql` wraps them in `snowmock_named_key`, which the engine names with the casts (`group_keys.rs`, #671).
+- **`ORDER BY` an alias that is also a column** which another item casts (`SELECT x::INT AS k, k::FLOAT … ORDER BY k`) sorts by the alias: that item gets a name of its own too (#784).
 
 ## Differences
 

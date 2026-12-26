@@ -202,7 +202,51 @@ fn alike(expr: &Expr) -> Expr {
     expr
 }
 
-fn select_keys(select: &mut Select, order_by: Option<&mut OrderBy>, columns: &ColumnsOf<'_>) {
+/// The casts in `items` of a column that `order_by` also means by the alias of
+/// another item. The engine takes the alias in an `ORDER BY` for the column, and
+/// then for the item that casts it, whose name it has (#784).
+fn shadowing(items: &[SelectItem], order_by: &OrderBy) -> Vec<Expr> {
+    let OrderByKind::Expressions(by) = &order_by.kind else {
+        return Vec::new();
+    };
+    // The aliases that the `ORDER BY` reads, by name or by position.
+    let mut read: Vec<String> = Vec::new();
+    for order in by {
+        if let Expr::Value(value) = &order.expr
+            && let Value::Number(n, _) = &value.value
+        {
+            let at = n.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+            if let Some(SelectItem::ExprWithAlias { alias, .. }) = at.and_then(|at| items.get(at)) {
+                read.push(alias.value.clone());
+            }
+        }
+        let _ = sqlparser::ast::visit_expressions(&order.expr, |e| {
+            if let Expr::Identifier(id) = e {
+                read.push(id.value.clone());
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    }
+    let casts = items.iter().filter_map(|item| {
+        let SelectItem::ExprWithAlias { expr, alias } = item else {
+            return None;
+        };
+        let column = match uncast(expr) {
+            Expr::Identifier(id) => id.value,
+            Expr::CompoundIdentifier(mut ids) => ids.pop()?.value,
+            _ => return None,
+        };
+        let other_alias = column != alias.value
+            && items.iter().any(|item| {
+                matches!(item, SelectItem::ExprWithAlias { alias, .. } if alias.value == column)
+            });
+        (other_alias && has_cast(expr) && read.contains(&column)).then(|| expr.clone())
+    });
+    casts.collect()
+}
+
+/// The keys of the `GROUP BY` of `select` that need names of their own.
+fn apart_keys(select: &Select, columns: &ColumnsOf<'_>) -> Vec<Expr> {
     let taken = Taken::of(&select.from, columns);
     let items = &select.projection;
     // Each key as the statement writes it, or the item that it stands for, and
@@ -215,24 +259,31 @@ fn select_keys(select: &mut Select, order_by: Option<&mut OrderBy>, columns: &Co
         })
         .collect();
     if written.len() < 2 || !written.iter().any(|(_, key)| has_cast(key)) {
-        return;
+        return Vec::new();
     }
     let names: Vec<Expr> = written.iter().map(|(_, key)| uncast(key)).collect();
-    let apart: Vec<&Expr> = written
+    written
         .iter()
         .zip(&names)
         .filter(|((_, key), name)| {
             let mut others = written.iter().zip(&names);
             has_cast(key) && others.any(|((_, other), n)| n == *name && other != key)
         })
-        .map(|((at, _), _)| *at)
-        .collect();
+        .map(|((at, _), _)| (*at).clone())
+        .collect()
+}
+
+fn select_keys(select: &mut Select, order_by: Option<&mut OrderBy>, columns: &ColumnsOf<'_>) {
+    let mut apart = apart_keys(select, columns);
+    if let Some(order_by) = order_by.as_deref() {
+        apart.extend(shadowing(&select.projection, order_by));
+    }
     if apart.is_empty() {
         return;
     }
     // Every way of writing one key is replaced by the same one.
     let mut keys: Vec<(Expr, Expr)> = Vec::new();
-    for key in apart {
+    for key in &apart {
         let like = alike(key);
         if !keys.iter().any(|(known, _)| *known == like) {
             keys.push((like, key.clone()));
