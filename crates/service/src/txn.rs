@@ -20,8 +20,8 @@ use snowmock_catalog::constraint::Renamed;
 use snowmock_catalog::grant::{self, Securable};
 use snowmock_catalog::sequence;
 use snowmock_catalog::{
-    CatalogObject, CreateMode, Created, Database, LoadedFile, MetadataStore, ObjectKey,
-    PartitionMeta, Schema, Table,
+    CatalogObject, CreateMode, Created, Database, DroppedVersion, LoadedFile, MetadataStore,
+    ObjectKey, PartitionMeta, Schema, Table,
 };
 use snowmock_core::{SfError, SfResult, Timestamp};
 
@@ -61,6 +61,36 @@ impl Change {
                 None => self.removed.push(gone.clone()),
             }
         }
+    }
+
+    /// The table's partitions and load history without this transaction's
+    /// changes. `None` when another session rewrote partitions that it wrote:
+    /// its rows and this transaction's are in one partition now, and no list of
+    /// partitions holds the one without the other.
+    fn reverted(
+        &self,
+        current: &[PartitionMeta],
+        loads: &[LoadedFile],
+    ) -> Option<(Vec<PartitionMeta>, Vec<LoadedFile>)> {
+        if self
+            .added
+            .iter()
+            .any(|path| !current.iter().any(|p| p.path == *path))
+        {
+            return None;
+        }
+        let mut left: Vec<LoadedFile> = loads
+            .iter()
+            .filter(|l| !self.loaded.contains(l))
+            .cloned()
+            .collect();
+        // What it emptied comes back; what others loaded since stays.
+        for file in self.emptied.iter().flatten() {
+            if !left.contains(file) {
+                left.push(file.clone());
+            }
+        }
+        Some((self.undone(current), left))
     }
 
     /// The table's list without this transaction's changes, given the list
@@ -182,7 +212,20 @@ impl Transaction {
             // of its name, is left alone.
             let written = (d.as_str(), s.as_str(), t.as_str());
             let Some(found) = sequence::table_now(store, written, created_on)? else {
-                if hidden(store, created_on)? {
+                // Dropped or replaced meanwhile: `UNDROP` must not bring the
+                // changes back.
+                let mut mixed = false;
+                let dropped =
+                    store.amend_dropped(written, created_on, &mut |version| match change
+                        .reverted(&version.partitions, &version.loads)
+                    {
+                        Some((partitions, loads)) => {
+                            version.partitions = partitions;
+                            version.loads = loads;
+                        }
+                        None => mixed = true,
+                    })?;
+                if mixed || (!dropped && hidden(store, created_on)?) {
                     kept.push(format!("{d}.{s}.{t}"));
                 }
                 continue;
@@ -190,34 +233,17 @@ impl Transaction {
             let (d, s, t) = (found.database, found.schema, found.name);
             let table = (d.as_str(), s.as_str(), t.as_str());
             let current = store.partitions(table)?;
-            // Another session rewrote partitions this transaction wrote: its
-            // rows and this transaction's are in one partition now, and no
-            // list of partitions holds the one without the other.
-            if change
-                .added
-                .iter()
-                .any(|path| !current.iter().any(|p| p.path == *path))
-            {
+            let loads = store.loads(table)?;
+            let Some((partitions, left)) = change.reverted(&current, &loads) else {
                 kept.push(format!("{d}.{s}.{t}"));
                 continue;
-            }
+            };
             let paths: Vec<String> = current.iter().map(|p| p.path.clone()).collect();
-            if !store.replace_partitions(table, Some(&paths), change.undone(&current))? {
+            if !store.replace_partitions(table, Some(&paths), partitions)? {
                 kept.push(format!("{d}.{s}.{t}"));
                 continue;
             }
-            if !change.loaded.is_empty() || change.emptied.is_some() {
-                let mut left: Vec<LoadedFile> = store
-                    .loads(table)?
-                    .into_iter()
-                    .filter(|l| !change.loaded.contains(l))
-                    .collect();
-                // What it emptied comes back; what others loaded since stays.
-                for file in change.emptied.iter().flatten() {
-                    if !left.contains(file) {
-                        left.push(file.clone());
-                    }
-                }
+            if left != loads {
                 store.clear_loads(table)?;
                 store.record_loads(table, left)?;
             }
@@ -407,11 +433,43 @@ impl MetadataStore for Recording<'_> {
             Err(permanent) => self.inner.create_filled_table(permanent, mode, parts),
         }
     }
-    fn drop_table(&self, database: &str, schema: &str, name: &str) -> SfResult<bool> {
+    fn drop_table(
+        &self,
+        database: &str,
+        schema: &str,
+        name: &str,
+        at: Timestamp,
+    ) -> SfResult<bool> {
         let _writes = Writes::hold()?;
         let table = (database, schema, name);
-        Ok(self.temporary.tables.drop(self.inner, table)?
-            || self.inner.drop_table(database, schema, name)?)
+        Ok(self.temporary.tables.drop(self.inner, table, at)?
+            || self.inner.drop_table(database, schema, name, at)?)
+    }
+    fn amend_dropped(
+        &self,
+        table: (&str, &str, &str),
+        created_on: Timestamp,
+        amend: &mut dyn FnMut(&mut DroppedVersion),
+    ) -> SfResult<bool> {
+        let _writes = Writes::hold()?;
+        // Another session can't drop a temporary table of this one.
+        self.inner.amend_dropped(table, created_on, amend)
+    }
+    fn dropped_on(&self, database: &str, schema: &str, name: &str) -> SfResult<Option<Timestamp>> {
+        let table = (database, schema, name);
+        let own = self.temporary.tables.dropped_on(self.inner, table)?;
+        Ok(own.max(self.inner.dropped_on(database, schema, name)?))
+    }
+    fn undrop_table(&self, database: &str, schema: &str, name: &str) -> SfResult<()> {
+        let _writes = Writes::hold()?;
+        let table = (database, schema, name);
+        let own = self.temporary.tables.dropped_on(self.inner, table)?;
+        // The one dropped last: a permanent one when both went at once.
+        if own > self.inner.dropped_on(database, schema, name)? {
+            self.temporary.tables.undrop(table)
+        } else {
+            self.inner.undrop_table(database, schema, name)
+        }
     }
     fn table(&self, database: &str, schema: &str, name: &str) -> SfResult<Option<Table>> {
         self.at((database, schema, name))?

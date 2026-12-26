@@ -8,10 +8,12 @@ use snowmock_core::{SfError, SfResult, Timestamp};
 use crate::constraint::{Renamed, follow};
 use crate::grant::{self, Grant, NewOwner, Revoke};
 use crate::load::LoadedFile;
-use crate::model::{CreateMode, Created, Database, Schema, Table, already_exists, does_not_exist};
+use crate::model::{
+    CreateMode, Created, Database, Schema, Table, already_exists, does_not_exist, not_to_restore,
+};
 use crate::object::{CatalogObject, ObjectKey};
 use crate::partition::PartitionMeta;
-use crate::store::MetadataStore;
+use crate::store::{DroppedVersion, MetadataStore};
 
 #[derive(Debug, Default)]
 struct SchemaEntry {
@@ -21,6 +23,47 @@ struct SchemaEntry {
     partitions: BTreeMap<String, Vec<PartitionMeta>>,
     /// Load history per table name; goes where the table's partitions go.
     loads: BTreeMap<String, Vec<LoadedFile>>,
+    /// The tables that `UNDROP` can restore, in the order they were dropped.
+    dropped: Vec<DroppedTable>,
+}
+
+#[derive(Debug)]
+struct DroppedTable {
+    table: Table,
+    partitions: Vec<PartitionMeta>,
+    loads: Vec<LoadedFile>,
+    grants: Vec<Grant>,
+    at: Timestamp,
+}
+
+impl SchemaEntry {
+    /// Takes the table `name` out, and keeps it for `UNDROP` with `grants`
+    /// unless its retention time is 0.
+    fn set_aside(&mut self, name: &str, grants: Vec<Grant>, at: Timestamp) -> bool {
+        let partitions = self.partitions.remove(name).unwrap_or_default();
+        let loads = self.loads.remove(name).unwrap_or_default();
+        let Some(table) = self.tables.remove(name) else {
+            return false;
+        };
+        if table.settings.retention_days != Some(0) {
+            self.dropped.push(DroppedTable {
+                table,
+                partitions,
+                loads,
+                grants,
+                at,
+            });
+        }
+        true
+    }
+}
+
+fn dropped_tables(
+    dbs: &mut BTreeMap<String, DatabaseEntry>,
+) -> impl Iterator<Item = &mut DroppedTable> {
+    dbs.values_mut()
+        .flat_map(|db| db.schemas.values_mut())
+        .flat_map(|s| &mut s.dropped)
 }
 
 #[derive(Debug)]
@@ -67,6 +110,8 @@ impl MemoryStore {
     /// # Errors
     /// Only on internal failures.
     pub fn follow_grantee(&self, key: &ObjectKey, new: Option<&ObjectKey>) -> SfResult<()> {
+        let mut dbs = self.lock()?;
+        grantee_changed(dropped_tables(&mut dbs).map(|d| &mut d.grants), key, new);
         let mut grants = self.lock_grants()?;
         match new {
             Some(new) => grant::renamed(&mut grants, key, new),
@@ -156,6 +201,7 @@ fn reassign_all(
                 give(&mut info.owner);
             }
             s.tables.values_mut().for_each(|t| give(&mut t.owner));
+            s.dropped.iter_mut().for_each(|d| give(&mut d.table.owner));
         }
     }
     for e in objects {
@@ -165,14 +211,18 @@ fn reassign_all(
 
 /// The role or user `key` is gone, or has the name `new` now: it can hold grants on
 /// dropped objects.
-fn grantee_changed(objects: &mut [ObjectEntry], key: &ObjectKey, new: Option<&ObjectKey>) {
+fn grantee_changed<'a>(
+    kept: impl Iterator<Item = &'a mut Vec<Grant>>,
+    key: &ObjectKey,
+    new: Option<&ObjectKey>,
+) {
     if !matches!(key.kind.as_str(), grant::ROLE | grant::USER) {
         return;
     }
-    for entry in objects {
+    for grants in kept {
         match new {
-            Some(new) => grant::renamed(&mut entry.grants, key, new),
-            None => grant::dropped(&mut entry.grants, key),
+            Some(new) => grant::renamed(grants, key, new),
+            None => grant::dropped(grants, key),
         }
     }
 }
@@ -298,7 +348,8 @@ impl MetadataStore for MemoryStore {
         let key = grant::table_key(&table.database, &table.schema, &table.name);
         let mut grants = self.lock_grants()?;
         if outcome == Some(Created::Replaced) {
-            grant::dropped(&mut grants, &key);
+            let kept = grant::set_aside(&mut grants, &key);
+            schema.set_aside(&table.name, kept, table.created_on);
         }
         grant::created(&mut grants, &key, table.created_on);
         drop(grants);
@@ -308,21 +359,91 @@ impl MetadataStore for MemoryStore {
         Ok(outcome.unwrap_or(Created::New))
     }
 
-    fn drop_table(&self, database: &str, schema: &str, name: &str) -> SfResult<bool> {
+    fn drop_table(
+        &self,
+        database: &str,
+        schema: &str,
+        name: &str,
+        at: Timestamp,
+    ) -> SfResult<bool> {
         let mut dbs = self.lock()?;
-        grant::dropped(
+        let kept = grant::set_aside(
             &mut *self.lock_grants()?,
             &grant::table_key(database, schema, name),
         );
         Ok(dbs
             .get_mut(database)
             .and_then(|db| db.schemas.get_mut(schema))
-            .and_then(|s| {
-                s.partitions.remove(name);
-                s.loads.remove(name);
-                s.tables.remove(name)
-            })
-            .is_some())
+            .is_some_and(|s| s.set_aside(name, kept, at)))
+    }
+
+    fn dropped_on(&self, database: &str, schema: &str, name: &str) -> SfResult<Option<Timestamp>> {
+        Ok(self
+            .lock()?
+            .get(database)
+            .and_then(|db| db.schemas.get(schema))
+            .and_then(|s| s.dropped.iter().rfind(|d| d.table.name == name))
+            .map(|d| d.at))
+    }
+
+    fn amend_dropped(
+        &self,
+        (database, schema, name): (&str, &str, &str),
+        created_on: Timestamp,
+        amend: &mut dyn FnMut(&mut DroppedVersion),
+    ) -> SfResult<bool> {
+        let mut dbs = self.lock()?;
+        let named = |d: &DroppedTable| {
+            d.table.database == database && d.table.schema == schema && d.table.name == name
+        };
+        let mut made: Vec<&mut DroppedTable> = dropped_tables(&mut dbs)
+            .filter(|d| d.table.created_on == created_on)
+            .collect();
+        let at = made
+            .iter()
+            .rposition(|d| named(d))
+            .or(made.len().checked_sub(1));
+        let Some(dropped) = at.map(|at| made.swap_remove(at)) else {
+            return Ok(false);
+        };
+        let mut version = DroppedVersion {
+            table: dropped.table.clone(),
+            partitions: std::mem::take(&mut dropped.partitions),
+            loads: std::mem::take(&mut dropped.loads),
+        };
+        amend(&mut version);
+        dropped.table = version.table;
+        dropped.partitions = version.partitions;
+        dropped.loads = version.loads;
+        Ok(true)
+    }
+
+    fn undrop_table(&self, database: &str, schema: &str, name: &str) -> SfResult<()> {
+        let mut dbs = self.lock()?;
+        let entry = dbs
+            .get_mut(database)
+            .and_then(|db| db.schemas.get_mut(schema))
+            .ok_or_else(|| does_not_exist("Schema", &format!("{database}.{schema}")))?;
+        if entry.tables.contains_key(name) {
+            return Err(already_exists(name));
+        }
+        let at = entry
+            .dropped
+            .iter()
+            .rposition(|d| d.table.name == name)
+            .ok_or_else(|| not_to_restore(name))?;
+        let dropped = entry.dropped.remove(at);
+        grant::restored(
+            &mut *self.lock_grants()?,
+            &grant::table_key(database, schema, name),
+            dropped.grants,
+        );
+        entry
+            .partitions
+            .insert(name.to_string(), dropped.partitions);
+        entry.loads.insert(name.to_string(), dropped.loads);
+        entry.tables.insert(name.to_string(), dropped.table);
+        Ok(())
     }
 
     fn table(&self, database: &str, schema: &str, name: &str) -> SfResult<Option<Table>> {
@@ -350,16 +471,18 @@ impl MetadataStore for MemoryStore {
 
     fn replace_defaults(&self, old: &str, new: &str) -> SfResult<()> {
         let mut dbs = self.lock()?;
-        for column in dbs
-            .values_mut()
+        let replace = |table: &mut Table| {
+            for column in &mut table.columns {
+                if column.default.as_deref() == Some(old) {
+                    column.default = Some(new.to_string());
+                }
+            }
+        };
+        dbs.values_mut()
             .flat_map(|db| db.schemas.values_mut())
             .flat_map(|s| s.tables.values_mut())
-            .flat_map(|t| &mut t.columns)
-        {
-            if column.default.as_deref() == Some(old) {
-                column.default = Some(new.to_string());
-            }
-        }
+            .for_each(replace);
+        dropped_tables(&mut dbs).for_each(|d| replace(&mut d.table));
         Ok(())
     }
 
@@ -450,7 +573,7 @@ impl MetadataStore for MemoryStore {
     }
 
     fn create_object(&self, object: CatalogObject, mode: CreateMode) -> SfResult<Created> {
-        let dbs = self.lock()?;
+        let mut dbs = self.lock()?;
         check_parent(&dbs, &object.key)?;
         let mut objects = self.lock_objects()?;
         let now = object.created_on;
@@ -461,7 +584,14 @@ impl MetadataStore for MemoryStore {
             (Some(Created::Replaced), Some(old)) => {
                 old.dropped_on = Some(now);
                 old.grants = grant::set_aside(&mut *self.lock_grants()?, &object.key);
-                grantee_changed(&mut objects, &object.key, None);
+                grantee_changed(
+                    objects
+                        .iter_mut()
+                        .map(|e| &mut e.grants)
+                        .chain(dropped_tables(&mut dbs).map(|d| &mut d.grants)),
+                    &object.key,
+                    None,
+                );
             }
             _ => {}
         }
@@ -501,13 +631,21 @@ impl MetadataStore for MemoryStore {
     }
 
     fn drop_object(&self, key: &ObjectKey, at: Timestamp) -> SfResult<bool> {
+        let mut dbs = self.lock()?;
         let mut objects = self.lock_objects()?;
         let Some(entry) = live(&mut objects, key) else {
             return Ok(false);
         };
         entry.dropped_on = Some(at);
         entry.grants = grant::set_aside(&mut *self.lock_grants()?, key);
-        grantee_changed(&mut objects, key, None);
+        grantee_changed(
+            objects
+                .iter_mut()
+                .map(|e| &mut e.grants)
+                .chain(dropped_tables(&mut dbs).map(|d| &mut d.grants)),
+            key,
+            None,
+        );
         Ok(true)
     }
 
@@ -528,7 +666,7 @@ impl MetadataStore for MemoryStore {
     }
 
     fn update_object(&self, old: &ObjectKey, object: CatalogObject) -> SfResult<()> {
-        let dbs = self.lock()?;
+        let mut dbs = self.lock()?;
         check_parent(&dbs, &object.key)?;
         let mut objects = self.lock_objects()?;
         if live(&mut objects, old).is_none() {
@@ -539,7 +677,14 @@ impl MetadataStore for MemoryStore {
         }
         if &object.key != old {
             grant::renamed(&mut *self.lock_grants()?, old, &object.key);
-            grantee_changed(&mut objects, old, Some(&object.key));
+            grantee_changed(
+                objects
+                    .iter_mut()
+                    .map(|e| &mut e.grants)
+                    .chain(dropped_tables(&mut dbs).map(|d| &mut d.grants)),
+                old,
+                Some(&object.key),
+            );
         }
         if let Some(entry) = live(&mut objects, old) {
             entry.object = object;

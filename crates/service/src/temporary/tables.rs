@@ -16,7 +16,7 @@ use snowmock_catalog::{
     already_exists, does_not_exist,
     grant::{self, Grant, Securable},
 };
-use snowmock_core::{SfError, SfResult};
+use snowmock_core::{SfError, SfResult, Timestamp};
 use snowmock_storage::stage::StageStore;
 
 /// A table's database, schema and name.
@@ -216,14 +216,34 @@ impl Tables {
     }
 
     /// Drops the temporary table `name`; false if there is none.
-    pub(crate) fn drop(&self, inner: &dyn MetadataStore, name: Name<'_>) -> SfResult<bool> {
+    pub(crate) fn drop(
+        &self,
+        inner: &dyn MetadataStore,
+        name: Name<'_>,
+        at: Timestamp,
+    ) -> SfResult<bool> {
         if self.of(inner, name)?.is_none() {
             return Ok(false);
         }
         if let Some(table) = self.store.table(name.0, name.1, name.2)? {
             self.leave(&table)?;
         }
-        self.store.drop_table(name.0, name.1, name.2)
+        self.store.drop_table(name.0, name.1, name.2, at)
+    }
+
+    /// When the temporary table that `UNDROP` would restore was dropped.
+    pub(crate) fn dropped_on(
+        &self,
+        inner: &dyn MetadataStore,
+        (database, schema, name): Name<'_>,
+    ) -> SfResult<Option<Timestamp>> {
+        // Not one of a schema that is gone.
+        self.forget(inner)?;
+        self.store.dropped_on(database, schema, name)
+    }
+
+    pub(crate) fn undrop(&self, (database, schema, name): Name<'_>) -> SfResult<()> {
+        self.store.undrop_table(database, schema, name)
     }
 
     /// The temporary tables beside the permanent ones (`found`), instead of
@@ -314,8 +334,9 @@ impl Tables {
     pub(crate) fn end(&self, stages: &StageStore) -> SfResult<()> {
         for table in self.store.tables(None, None)? {
             self.leave(&table)?;
+            let name = (&*table.database, &*table.schema, &*table.name);
             self.store
-                .drop_table(&table.database, &table.schema, &table.name)?;
+                .drop_table(name.0, name.1, name.2, table.created_on)?;
         }
         let left = std::mem::take(&mut *self.left.lock().map_err(|_| poisoned())?);
         left.iter()
