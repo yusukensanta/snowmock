@@ -892,6 +892,15 @@ pub enum ExplainFormat {
     Text,
 }
 
+/// The statements that are read from their tokens, not by the parser.
+fn without_parser(sql: &str) -> Option<SfResult<Compiled>> {
+    explain::compile(sql)
+        .or_else(|| transaction::compile(sql).map(Ok))
+        .or_else(|| stage::compile(sql))
+        .or_else(|| generic::compile(sql))
+        .or_else(|| clone::compile(sql))
+}
+
 /// Compiles one SQL statement.
 ///
 /// # Errors
@@ -918,20 +927,8 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
         }
         return Ok(compiled);
     }
-    if let Some(explain) = explain::compile(sql) {
-        return explain;
-    }
-    if let Some(begin) = transaction::compile(sql) {
-        return Ok(begin);
-    }
-    if let Some(staged) = stage::compile(sql) {
-        return staged;
-    }
-    if let Some(generic) = generic::compile(sql) {
-        return generic;
-    }
-    if let Some(cloned) = clone::compile(sql) {
-        return cloned;
+    if let Some(compiled) = without_parser(sql) {
+        return compiled;
     }
     let written = sql;
     // Staged locations in a query are no SQL tokens: names stand for them.

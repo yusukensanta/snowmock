@@ -18,13 +18,13 @@
 
 use std::ops::ControlFlow;
 
+use crate::walk::VisitMut;
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     BinaryOperator, ConnectByKind, Cte, ExcludeSelectItem, Expr, Function, FunctionArg,
     FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, ObjectName, ObjectNamePart,
     OrderByKind, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement,
-    TableAlias, TableFactor, TableWithJoins, Value, VisitMut, VisitorMut,
-    WildcardAdditionalOptions, With,
+    TableAlias, TableFactor, TableWithJoins, Value, VisitorMut, WildcardAdditionalOptions, With,
 };
 
 use crate::limits;
@@ -197,7 +197,7 @@ fn relationships(exprs: &[Expr], table: &str) -> SfResult<Vec<(Ident, Ident)>> {
 /// Whether `expr` names `LEVEL` anywhere.
 fn has_level<T: VisitMut + Clone>(tree: &T) -> bool {
     let mut tree = tree.clone();
-    sqlparser::ast::visit_expressions_mut(&mut tree, |expr| match expr {
+    crate::walk::visit_expressions_mut(&mut tree, |expr| match expr {
         Expr::Identifier(id) if canonical(id) == LEVEL => ControlFlow::Break(()),
         _ => ControlFlow::Continue(()),
     })
@@ -206,7 +206,7 @@ fn has_level<T: VisitMut + Clone>(tree: &T) -> bool {
 
 fn has_hierarchy_function(item: &SelectItem) -> bool {
     let mut item = item.clone();
-    sqlparser::ast::visit_expressions_mut(&mut item, |expr| {
+    crate::walk::visit_expressions_mut(&mut item, |expr| {
         let found = match expr {
             Expr::Prior(_) => true,
             Expr::Function(f) => f
@@ -230,7 +230,7 @@ fn has_hierarchy_function(item: &SelectItem) -> bool {
 /// `COUNT(*)`, which counts rows.
 fn has_wildcard_argument(item: &SelectItem) -> bool {
     let mut item = item.clone();
-    sqlparser::ast::visit_expressions_mut(&mut item, |expr| {
+    crate::walk::visit_expressions_mut(&mut item, |expr| {
         let found = match expr {
             Expr::Function(Function {
                 name,
@@ -263,7 +263,7 @@ fn has_wildcard_argument(item: &SelectItem) -> bool {
 }
 
 fn has_subquery(item: &SelectItem) -> bool {
-    sqlparser::ast::Visit::visit(item, &mut Subqueries).is_break()
+    crate::walk::Visit::visit(item, &mut Subqueries).is_break()
 }
 
 struct Subqueries;
@@ -280,7 +280,7 @@ impl sqlparser::ast::Visitor for Subqueries {
 /// recursion, and `*` leaves out the columns that it added.
 fn item(item: &SelectItem, text: Option<&str>) -> SfResult<SelectItem> {
     let level = |expr: &mut Expr| {
-        let _ = sqlparser::ast::visit_expressions_mut(expr, |e| {
+        let _ = crate::walk::visit_expressions_mut(expr, |e| {
             if matches!(e, Expr::Identifier(id) if canonical(id) == LEVEL) {
                 *e = Expr::Identifier(quoted(LEVEL_COLUMN));
             }
