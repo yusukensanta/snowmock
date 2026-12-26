@@ -220,6 +220,9 @@ pub(crate) fn declared(ty: SfType) -> HashMap<String, String> {
         SfType::Time { scale } => Some(Width::Time(scale)),
         SfType::TimestampLtz { scale } => Some(Width::Ltz(scale)),
         SfType::TimestampNtz { scale } => Some(Width::Ntz(scale)),
+        SfType::TimestampTz { scale } => {
+            return HashMap::from([(now::SCALE.to_string(), scale.to_string())]);
+        }
         _ => None,
     };
     with_width(HashMap::new(), width)

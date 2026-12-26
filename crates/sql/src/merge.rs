@@ -292,6 +292,7 @@ fn source_qualifier(source: &TableFactor) -> SfResult<Ident> {
             _ => Err(SfError::not_supported(format!("name '{name}'"))),
         },
         TableFactor::Derived { alias: None, .. } => Ok(Ident::with_quote('"', USING)),
+        factor if let Some(name) = crate::results::default_name(factor) => Ok(name),
         TableFactor::NestedJoin { .. } => Err(dml_errors::merged_join()),
         other => Err(SfError::not_supported(format!(
             "MERGE with a source that is neither a table, a subquery nor a function with an alias ('{other}')"
@@ -311,7 +312,7 @@ fn source_names(from: &[TableWithJoins], names: &mut Vec<Ident>) {
         | TableFactor::Function { alias: Some(_), .. } => {
             names.extend(source_qualifier(factor));
         }
-        _ => {}
+        factor => names.extend(crate::results::default_name(factor)),
     };
     for table in from {
         add(&table.relation);
@@ -377,8 +378,19 @@ const VOLATILE: [&str; 11] = [
 /// Whether a part of the statement can have another value when it is
 /// computed again.
 pub(crate) fn is_volatile(tree: &impl Visit) -> bool {
-    struct Volatile;
-    impl sqlparser::ast::Visitor for Volatile {
+    calls_one_of(tree, &VOLATILE)
+}
+
+/// Whether another expression of the same `SELECT` list can compute a part of the
+/// statement again: a `SEQn` counts the same rows there, and `UNIFORM`, `RANDSTR` and
+/// `NORMAL` depend only on their seed.
+pub(crate) fn repeats_in_a_row(tree: &impl Visit) -> bool {
+    !calls_one_of(tree, &["RANDOM", "RAND", "UUID", "UUID_STRING", "ZIPF"])
+}
+
+fn calls_one_of(tree: &impl Visit, names: &[&str]) -> bool {
+    struct Volatile<'a>(&'a [&'a str]);
+    impl sqlparser::ast::Visitor for Volatile<'_> {
         type Break = ();
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
             let found = match expr {
@@ -387,7 +399,7 @@ pub(crate) fn is_volatile(tree: &impl Visit) -> bool {
                     .0
                     .last()
                     .and_then(ObjectNamePart::as_ident)
-                    .is_some_and(|name| VOLATILE.contains(&canon(name).as_str())),
+                    .is_some_and(|name| self.0.contains(&canon(name).as_str())),
                 _ => false,
             };
             if found {
@@ -397,7 +409,7 @@ pub(crate) fn is_volatile(tree: &impl Visit) -> bool {
             }
         }
     }
-    tree.visit(&mut Volatile).is_break()
+    tree.visit(&mut Volatile(names)).is_break()
 }
 
 /// Whether `on` has a subquery that depends on the columns of `using`: it

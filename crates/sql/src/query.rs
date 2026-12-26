@@ -174,7 +174,10 @@ impl VisitorMut for Normalize<'_> {
             flatten::joins(table_with_joins);
         }
         name_values_columns(factor, &mut self.values_seen);
-        let (TableFactor::Table { alias, .. } | TableFactor::Derived { alias, .. }) = factor else {
+        let (TableFactor::Table { alias, .. }
+        | TableFactor::Derived { alias, .. }
+        | TableFactor::TableFunction { alias, .. }) = factor
+        else {
             return ControlFlow::Continue(());
         };
         if let Some(alias) = alias {
@@ -1907,7 +1910,7 @@ pub enum BindLiteral {
 }
 
 impl BindLiteral {
-    fn into_expr(self) -> snowmock_core::SfResult<Expr> {
+    pub(crate) fn into_expr(self) -> snowmock_core::SfResult<Expr> {
         use sqlparser::ast::Value as V;
         Ok(Expr::value(match self {
             Self::Null => V::Null,

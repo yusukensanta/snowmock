@@ -113,6 +113,8 @@ pub(crate) struct CatalogExec<'a> {
     pub texts: snowmock_exec::Texts,
     /// The session's variables, for `$name` inside queries.
     pub variables: &'a crate::variables::Variables,
+    /// The statements before it, for `LAST_QUERY_ID` and `RESULT_SCAN`.
+    pub history: crate::results::History<'a>,
     /// The statement's start time, from the service's clock. The engine's
     /// current-time functions return it too.
     pub now: Timestamp,

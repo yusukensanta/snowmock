@@ -243,7 +243,9 @@ impl CatalogExec<'_> {
         }
         let store = self.store;
         // What a view adds to the statement, its text didn't tell.
-        on_stack(stack::STATEMENT, move || {
+        let reader = self.results_reader();
+        let results = &reader;
+        let expanded = on_stack(stack::STATEMENT, move || {
             let full = |written: &ObjName| -> Option<Full> {
                 let known = names.iter().find(|(name, _)| name == written);
                 known.map(|(_, full)| full.clone())
@@ -253,10 +255,13 @@ impl CatalogExec<'_> {
                 target,
                 count: 0,
             };
-            reader
-                .expand(query, &full, &mut Vec::new())
-                .map(|expanded| Some(Expanded::new(expanded, stack::STATEMENT)))
-        })?
+            let expanded = reader.expand(query, &full, &mut Vec::new())?;
+            // Those of the views; the statement's own are in it already.
+            let expanded = expanded.with_results(results)?;
+            Ok(Some(Expanded::new(expanded, stack::STATEMENT)))
+        })?;
+        self.hold_results(reader)?;
+        expanded
     }
 
     /// Resolves every table a query reads; returns them and the engine SQL.
@@ -391,7 +396,7 @@ impl CatalogExec<'_> {
     /// Fills in placeholders from scalar binds.
     fn bound(&self, query: &SqlQuery) -> SfResult<SqlQuery> {
         let query = &self.with_variables(query)?;
-        query.bind(&|pos, placeholder| {
+        let bound = query.bind(&|pos, placeholder| {
             let bind = self
                 .binds
                 .get(&pos)
@@ -402,7 +407,8 @@ impl CatalogExec<'_> {
                 ));
             }
             bind_literal(bind, None)
-        })
+        })?;
+        self.with_results(bound)
     }
 
     /// Fills in an INSERT's placeholders: one row per element when the binds
@@ -424,13 +430,14 @@ impl CatalogExec<'_> {
                 "SQL compilation error:\nArray bind variables must all have the same length.",
             ));
         }
-        source.bind_rows(rows, &|row, pos, placeholder| {
+        let bound = source.bind_rows(rows, &|row, pos, placeholder| {
             let bind = self
                 .binds
                 .get(&pos)
                 .ok_or_else(|| placeholder.missing_bind())?;
             bind_literal(bind, Some(row))
-        })
+        })?;
+        self.with_results(bound)
     }
 
     /// Fills in placeholders for a describe request: the binds that were
@@ -438,10 +445,11 @@ impl CatalogExec<'_> {
     /// shape is wanted, and drivers describe before they have values.
     fn described(&self, query: &SqlQuery) -> SfResult<SqlQuery> {
         let query = &self.with_variables(query)?;
-        query.bind(&|pos, _| match self.binds.get(&pos) {
+        let bound = query.bind(&|pos, _| match self.binds.get(&pos) {
             Some(bind) => bind_literal(bind, bind.array.as_ref().map(|_| 0)),
             None => Ok(BindLiteral::Null),
-        })
+        })?;
+        self.with_results(bound)
     }
 
     /// When and where the statement runs, for the engine's current-time

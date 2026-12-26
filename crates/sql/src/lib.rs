@@ -45,6 +45,7 @@ pub mod names;
 mod placeholder;
 mod print;
 mod query;
+mod results;
 mod select;
 mod sequence;
 mod session;
@@ -88,6 +89,7 @@ pub use query::{
     BindLiteral, CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH, ColumnsOf, LIST_CELL, SqlQuery,
     VariableRef, column_name, engine_expr, string_constant,
 };
+pub use results::Results;
 pub use sequence::{
     NEXTVAL_FUNCTION, Relation, SequenceName, default_reference, engine_expr_with_sequences,
     expr_sequences, nextval_call,
@@ -825,7 +827,8 @@ fn insert_statement(insert: sqlparser::ast::Insert, sql: &str) -> SfResult<Compi
 /// Snowflake doesn't compile.
 pub(crate) fn check_functions(tree: &impl sqlparser::ast::Visit) -> SfResult<()> {
     flatten::check(tree)?;
-    aggregates::check(tree)
+    aggregates::check(tree)?;
+    results::check(tree)
 }
 
 pub(crate) fn not_supported(stmt: &impl std::fmt::Display) -> SfError {
