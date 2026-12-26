@@ -6222,10 +6222,11 @@ mod tests {
             ("select upper(x) from (select u || s x from t)", varchar(75)),
             ("select upper(u) from t union all select 'abc'", varchar(15)),
             ("select upper(u) from t where upper(u) = 'V'", varchar(15)),
-            ("select max(upper(u)) from t", varchar(16_777_216)),
+            ("select max(upper(u)) from t", varchar(15)),
+            ("select max(lower(u)) from t", varchar(16_777_216)),
             (
                 "select upper(u) from t group by rollup(upper(u))",
-                varchar(16_777_216),
+                varchar(15),
             ),
         ] {
             let out = run(&svc, &token, sql);
