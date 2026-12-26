@@ -18,6 +18,9 @@ mod context;
 mod context_query_tests;
 #[cfg(test)]
 mod context_tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod cte_scope_tests;
 mod data_exec;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
