@@ -28,6 +28,7 @@ mod clone;
 mod cluster;
 mod comment;
 mod computed_once;
+mod connect_by;
 mod cte_names;
 mod ctes;
 mod ddl;
@@ -98,6 +99,7 @@ pub use calls::{
     default_calls, function_body, is_query_in_brackets, is_script, with_default_calls,
 };
 pub use cluster::{ClusterKey, KeyColumn, TableOptions};
+pub use connect_by::PATH_FUNCTION;
 pub use ddl::duplicate_column;
 pub use ddl_text::{ddl_default, quoted_comment, view_head_comment, view_tail};
 pub use default_value::EngineExpr;
@@ -970,9 +972,11 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
             ),
         ));
     }
-    let stmt = statements.remove(0);
+    let mut stmt = statements.remove(0);
     // The parser reads most of these, so the tokens are looked at once it has.
     dml_errors::Tokens::check_null_treatment(written)?;
+    // Before the clauses that nothing reads are refused.
+    connect_by::rewrite(&mut stmt, written)?;
     ignored::check(&stmt)?;
     types::check_casts(&stmt)?;
     star::check(&stmt)?;
