@@ -26,7 +26,7 @@ use snowmock_sql::{
 use crate::catalog_exec::CatalogExec;
 use crate::temporary::Sessions;
 
-fn key(name: &SequenceName) -> ObjectKey {
+pub(crate) fn key(name: &SequenceName) -> ObjectKey {
     let [database, schema, name] = name.clone();
     ObjectKey {
         kind: sequence::KIND.to_string(),

@@ -56,6 +56,8 @@ Both forms commit the open transaction first, as every DDL statement does (`stag
 
 `Compiled::CreateTableLike` copies the source table's columns in the catalog (`catalog_exec.rs`): names, types, nullability, defaults, comments, and the keys as constraints of the new table, with `RELY` and without their own comments. A key that no statement named gets a new system name. Column ids start again from 1, and an identity column at its start. No partition is shared or copied.
 
+A view can read a sequence by its full name, `db.schema.seq.NEXTVAL`, and gives new values each time it is read; a shorter name fails with `000904` when the view is read (recorded 2026-12-26, #770; replayed by `crates/service/tests/recorded/view_sequences.txt`).
+
 ## Differences
 
 Compared with a real account on 2026-12-26. The statements and Snowflake's answers are in `crates/service/tests/recorded/create_table_as_and_like.txt`, `views.txt` and `view_forms.txt`, which a test replays; an answer that differs is marked there.
