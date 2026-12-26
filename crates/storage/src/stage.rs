@@ -20,7 +20,8 @@
 use std::sync::Arc;
 
 use arrow::array::RecordBatch;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+use parquet::basic::{LogicalType, TimeUnit};
 
 use futures::TryStreamExt;
 use md5::{Digest, Md5};
@@ -256,6 +257,29 @@ pub fn read_parquet(bytes: Vec<u8>) -> Option<Vec<RecordBatch>> {
         .ok()?
         .collect::<Result<Vec<_>, _>>()
         .ok()
+}
+
+/// The rows of a staged Parquet file for reading them as values: as the file
+/// itself describes them, without the Arrow types that its writer may have
+/// noted beside that. The second part says for each column that holds values,
+/// nested ones included, whether it is a time or timestamp that only readers
+/// of the newer logical types know: one that isn't in UTC, or in nanoseconds.
+/// `None` when the bytes are not a Parquet file.
+#[must_use]
+pub fn read_parquet_values(bytes: Vec<u8>) -> Option<(Vec<RecordBatch>, Vec<bool>)> {
+    let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
+    let bytes = bytes::Bytes::from(bytes);
+    let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(bytes, options).ok()?;
+    let only_logical = |ty: Option<&LogicalType>| {
+        matches!(ty, Some(LogicalType::Time(time) | LogicalType::Timestamp(time))
+            if !time.is_adjusted_to_u_t_c || time.unit == TimeUnit::NANOS)
+    };
+    let columns = reader.parquet_schema().columns().iter();
+    let numbers = columns
+        .map(|c| only_logical(c.logical_type_ref()))
+        .collect();
+    let rows = reader.build().ok()?.collect::<Result<Vec<_>, _>>().ok()?;
+    Some((rows, numbers))
 }
 
 /// The columns of a staged Parquet file, as an Arrow schema. `None` when the

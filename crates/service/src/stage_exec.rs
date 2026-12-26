@@ -10,6 +10,7 @@
 
 mod header;
 mod on_error;
+mod parquet;
 mod query;
 pub(crate) mod unload;
 
@@ -32,6 +33,7 @@ use snowmock_storage::stage::{parquet_schema, read_parquet};
 
 use self::header::Header;
 use self::on_error::{Failure, Job, OnError, Validation};
+use self::parquet::{ParquetOptions, not_parquet};
 pub(crate) use self::query::Staging;
 use crate::catalog_exec::{CatalogExec, Output};
 use crate::txn::Transaction;
@@ -304,10 +306,7 @@ fn compression(key: &str, value: &OptionValue) -> SfResult<Compression> {
 enum FileFormat {
     Csv(CsvFormat),
     Json(JsonFormat),
-    Parquet {
-        /// `BINARY_AS_TEXT`: bytes without a string type are text.
-        binary_as_text: bool,
-    },
+    Parquet(ParquetOptions),
 }
 
 /// The format that file format options describe: by their `TYPE`, CSV when
@@ -359,18 +358,19 @@ fn json_format(options: &Options) -> SfResult<JsonFormat> {
 /// The options of a Parquet file format. A Parquet file says itself how it
 /// is compressed, so `COMPRESSION` changes nothing.
 fn parquet_format(options: &Options) -> SfResult<FileFormat> {
-    let mut binary_as_text = true;
+    let mut read = ParquetOptions {
+        binary_as_text: true,
+        logical_types: None,
+        vectorized: false,
+    };
     for (key, value) in options {
         let key = key.as_str();
         match key {
             "TYPE" => {}
-            // Only how the file is read, not what comes out.
-            "USE_VECTORIZED_SCANNER" => {
-                boolean(key, value)?;
-            }
+            "USE_VECTORIZED_SCANNER" => read.vectorized = boolean(key, value)?,
             "COMPRESSION" => only(key, value, &["AUTO", "SNAPPY", "NONE"])?,
-            "BINARY_AS_TEXT" => binary_as_text = boolean(key, value)?,
-            "USE_LOGICAL_TYPE" => only(key, value, &["TRUE"])?,
+            "BINARY_AS_TEXT" => read.binary_as_text = boolean(key, value)?,
+            "USE_LOGICAL_TYPE" => read.logical_types = Some(boolean(key, value)?),
             "TRIM_SPACE" | "REPLACE_INVALID_CHARACTERS" => only(key, value, &["FALSE"])?,
             other => {
                 return Err(SfError::not_supported(format!(
@@ -379,7 +379,7 @@ fn parquet_format(options: &Options) -> SfResult<FileFormat> {
             }
         }
     }
-    Ok(FileFormat::Parquet { binary_as_text })
+    Ok(FileFormat::Parquet(read))
 }
 
 /// Where the value of a target column comes from in a record.
@@ -467,9 +467,11 @@ fn plan(
                 [(_, ty)] if semi_structured(*ty) => Ok(Plan::Positional),
                 _ => Err(one_column("JSON")),
             },
-            (None, FileFormat::Parquet { .. }) => match columns {
-                [(_, ty)] if semi_structured(*ty) => Err(SfError::not_supported(
-                    "COPY of whole Parquet records into one column",
+            (None, FileFormat::Parquet(_)) => match columns {
+                [(_, SfType::Variant)] => Ok(Plan::Positional),
+                // An internal error on Snowflake (recorded 2026-12-25).
+                [(_, SfType::Object | SfType::Array)] => Err(SfError::not_supported(
+                    "COPY of whole Parquet records into an OBJECT or ARRAY column",
                 )),
                 _ => Err(one_column("PARQUET")),
             },
@@ -486,26 +488,33 @@ fn plan(
             ),
         ));
     }
-    if matches!(format, FileFormat::Json(_)) && items.iter().any(|i| i.reads.last() > Some(&1)) {
-        return Err(one_column("JSON"));
+    let objects = match format {
+        FileFormat::Csv(_) => None,
+        FileFormat::Json(_) => Some("JSON"),
+        FileFormat::Parquet(_) => Some("PARQUET"),
+    };
+    if let Some(objects) = objects
+        && items.iter().any(|i| i.reads.last() > Some(&1))
+    {
+        return Err(one_column(objects));
     }
     items
         .iter()
         .zip(columns)
-        .map(|(item, (name, ty))| source(item, name, *ty, format))
+        .map(|(item, (_, ty))| source(item, *ty, format))
         .collect::<SfResult<_>>()
         .map(Plan::Items)
 }
 
 /// The source that one item of a transformation names, for a column of type `ty`.
-fn source(item: &CopyItem, column: &str, ty: SfType, format: &FileFormat) -> SfResult<Source> {
+fn source(item: &CopyItem, ty: SfType, format: &FileFormat) -> SfResult<Source> {
     // The value is converted when it is inserted into the column, so a cast
     // to the column's own type changes nothing. Any other cast would.
     let other_cast = |field: &CopyField| match &field.cast {
         Some(cast) => snowmock_sql::type_of(cast).map(|t| t != ty),
         None => Ok(false),
     };
-    let expr = || Ok(Source::Expr(item.expr.clone(), item.reads.clone()));
+    let expr = || Source::Expr(item.expr.clone(), item.reads.clone());
     // Text for a semi-structured column is read as JSON, unless a cast makes
     // it a value of that type before (recorded).
     let as_it_is = |field: &CopyField| match &field.cast {
@@ -516,20 +525,13 @@ fn source(item: &CopyItem, column: &str, ty: SfType, format: &FileFormat) -> SfR
         (FileFormat::Csv(_), Some(field)) if field.element.is_none() && as_it_is(field)? => {
             Ok(Source::Field(field.field - 1))
         }
-        (FileFormat::Csv(_) | FileFormat::Json(_), _) => expr(),
-        (FileFormat::Parquet { .. }, Some(field)) => match (&field.element, &field.cast) {
-            (_, Some(cast)) if other_cast(field)? => Err(SfError::not_supported(format!(
-                "a cast to {cast} in a COPY transformation for the column {column} of type {ty}"
-            ))),
-            (Some(element), _) if field.field == 1 => Ok(Source::Element(element.clone())),
-            _ => Err(SfError::not_supported(
-                "a whole Parquet record ($1) as a value; select its columns ($1:name)",
-            )),
-        },
-        (FileFormat::Parquet { .. }, None) => Err(SfError::not_supported(
-            "COPY from Parquet files with a transformation other than their columns ($1:name, \
-             with a cast)",
-        )),
+        (FileFormat::Parquet(_), Some(field)) if field.field == 1 && !other_cast(field)? => {
+            Ok(match &field.element {
+                Some(element) => Source::Element(element.clone()),
+                None => expr(),
+            })
+        }
+        _ => Ok(expr()),
     }
 }
 
@@ -761,43 +763,31 @@ fn push_objects<'r>(
     }
 }
 
-/// Fails when a value of a Parquet file goes to a semi-structured column: it
-/// is read as text, and what it was in the file is gone.
-fn check_parquet(
-    format: &FileFormat,
-    typed: &[(&str, SfType)],
-    cells: &[Vec<Option<String>>],
-) -> SfResult<()> {
-    let parquet = matches!(format, FileFormat::Parquet { .. });
-    for ((name, ty), values) in typed.iter().zip(cells) {
-        if parquet && semi_structured(*ty) && values.iter().any(Option::is_some) {
-            return Err(SfError::not_supported(format!(
-                "a value of a Parquet file for the {ty} column '{name}'"
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Adds the rows of one Parquet file to `cells`, the values of each target
-/// column (`names`), and returns how many there were.
+/// Adds the rows of one Parquet file as text to those target columns whose
+/// index is one of `texts`, and returns how many there were.
 fn parquet_rows(
     file: &str,
     bytes: Vec<u8>,
     binary_as_text: bool,
     plan: &Plan,
-    names: &[&str],
-    cells: &mut [Vec<Option<String>>],
+    into: &mut Loading<'_>,
+    texts: &dyn Fn(usize) -> bool,
 ) -> SfResult<u64> {
-    let batches = read_parquet(bytes).ok_or_else(|| {
-        SfError::new(
-            "100152",
-            "22000",
-            "Error parsing the parquet file: Invalid: Parquet magic bytes not found in footer. \
-             Either the file is corrupted or this is not a parquet file.",
-        )
-    })?;
-    let columns = load::parquet(file, &batches, binary_as_text)?;
+    let names = into.columns;
+    let batches = read_parquet(bytes).ok_or_else(not_parquet)?;
+    // Whether the target column at `index` takes the file's column `n`.
+    let takes = |index: usize, n: &str| match plan {
+        Plan::Items(sources) => matches!(&sources[index], Source::Element(e) if e == n),
+        Plan::ByName {
+            case_sensitive: true,
+        } => n == names[index],
+        Plan::ByName {
+            case_sensitive: false,
+        } => n.eq_ignore_ascii_case(names[index]),
+        Plan::Positional => false,
+    };
+    let wanted = |n: &str| (0..names.len()).any(|i| texts(i) && takes(i, n));
+    let columns = load::parquet(file, &batches, binary_as_text, &wanted)?;
     // The one file column that `matches`; two would make the choice a guess.
     let one = |matches: &dyn Fn(&str) -> bool| -> SfResult<Option<usize>> {
         let mut found = columns.names.iter().enumerate().filter(|(_, n)| matches(n));
@@ -809,22 +799,9 @@ fn parquet_rows(
             (None, Some(_)) => Err(SfError::internal("column search")),
         }
     };
-    for (index, column) in cells.iter_mut().enumerate() {
-        let found = match plan {
-            Plan::Items(sources) => match &sources[index] {
-                Source::Element(element) => one(&|n| n == element)?,
-                Source::Field(_) | Source::Expr(..) => {
-                    return Err(SfError::internal("field of a Parquet record"));
-                }
-            },
-            Plan::ByName {
-                case_sensitive: true,
-            } => one(&|n| n == names[index])?,
-            Plan::ByName {
-                case_sensitive: false,
-            } => one(&|n| n.eq_ignore_ascii_case(names[index]))?,
-            Plan::Positional => return Err(SfError::internal("Parquet without a plan")),
-        };
+    let cells = into.cells.iter_mut().enumerate();
+    for (index, column) in cells.filter(|(index, _)| texts(*index)) {
+        let found = one(&|n| takes(index, n))?;
         match found {
             // A column the file doesn't have is NULL in every row.
             None => column.extend(std::iter::repeat_n(None, columns.rows)),
@@ -1120,8 +1097,10 @@ struct Loading<'a> {
     cells: Vec<Vec<Option<String>>>,
     /// The values of each field `$<n>` that expressions read.
     fields: Vec<(usize, Vec<Option<String>>)>,
-    /// Where each row comes from; empty for Parquet files.
+    /// Where each row comes from; empty for Parquet files that are read as text.
     origins: Vec<Origin>,
+    /// Whether the files are Parquet files.
+    parquet: bool,
 }
 
 /// How an error names a target column: by the table, the column's name, unless
@@ -1181,6 +1160,7 @@ impl Loading<'_> {
             cells: vec![Vec::new(); self.cells.len()],
             fields: self.fields.iter().map(|(n, _)| (*n, Vec::new())).collect(),
             origins: Vec::new(),
+            parquet: self.parquet,
         }
     }
 
@@ -1328,11 +1308,11 @@ fn cast_name(ty: SfType) -> String {
 }
 
 /// What the `INSERT` of a `COPY` selects for each column. `objects`: the
-/// records are objects. `texts`: the items that are text to read as JSON.
+/// records are objects; `parquet`: of a Parquet file. `texts`: the items that are text to read as JSON.
 fn inserted_items(
     plan: &Plan,
     columns: &[(&str, SfType)],
-    objects: bool,
+    (objects, parquet): (bool, bool),
     texts: &[usize],
 ) -> Vec<String> {
     columns
@@ -1347,9 +1327,12 @@ fn inserted_items(
                         format!("PARSE_JSON({expr})::{to}")
                     }
                     Source::Expr(expr, _) => format!("({expr})::{to}"),
+                    Source::Element(_) if semi_structured(*ty) => format!("\"$c{i}\"::{to}"),
                     _ if semi_structured(*ty) => format!("PARSE_JSON(\"$c{i}\")::{to}"),
                     _ => format!("\"$c{i}\""),
                 },
+                // Text, which the column converts.
+                Plan::ByName { .. } if parquet && !semi_structured(*ty) => format!("\"$c{i}\""),
                 Plan::ByName { .. } if objects => format!("\"$c{i}\"::{to}"),
                 Plan::Positional if objects => format!("\"$1\"::{to}"),
                 Plan::Positional | Plan::ByName { .. } if semi_structured(*ty) => {
@@ -1364,7 +1347,7 @@ fn inserted_items(
 /// The `n` of the fields `$<n>` of a record that the expressions of the plan read.
 fn expression_fields(plan: &Plan, format: &FileFormat) -> BTreeSet<usize> {
     match (plan, format) {
-        (Plan::Positional, FileFormat::Json(_)) => BTreeSet::from([1]),
+        (Plan::Positional, FileFormat::Json(_) | FileFormat::Parquet(_)) => BTreeSet::from([1]),
         (Plan::Items(sources), _) => sources
             .iter()
             .filter_map(|source| match source {
@@ -1382,8 +1365,7 @@ fn expression_fields(plan: &Plan, format: &FileFormat) -> BTreeSet<usize> {
 fn as_text(plan: &Plan, format: &FileFormat, columns: &[(&str, SfType)]) -> bool {
     match format {
         FileFormat::Json(_) => false,
-        FileFormat::Parquet { .. } => true,
-        FileFormat::Csv(_) => {
+        FileFormat::Csv(_) | FileFormat::Parquet(_) => {
             let computed = |s: &Source| matches!(s, Source::Expr(..));
             !columns.iter().any(|(_, ty)| semi_structured(*ty))
                 && !matches!(plan, Plan::Items(sources) if sources.iter().any(computed))
@@ -1450,16 +1432,9 @@ fn read_files(
                 FileLoad::Loaded { parsed, loaded }
             }
             FileFormat::Json(json) => json_rows(origin, bytes, *json, job.plan, into)?,
-            FileFormat::Parquet { binary_as_text } => {
-                let cells = &mut into.cells;
-                let rows = parquet_rows(
-                    &file.shown,
-                    bytes,
-                    *binary_as_text,
-                    job.plan,
-                    into.columns,
-                    cells,
-                )?;
+            FileFormat::Parquet(options) => {
+                let rows =
+                    parquet::copy_rows(origin, bytes, *options, (job.plan, job.typed), into)?;
                 FileLoad::Loaded {
                     parsed: rows,
                     loaded: rows,
@@ -1814,7 +1789,8 @@ impl CatalogExec<'_> {
         )];
         let stage = self.stage(&location, user, "INFER_SCHEMA")?;
         let format = self.format_of(Some(&OptionValue::Options(format)), &stage)?;
-        let FileFormat::Parquet { binary_as_text } = file_format(&format)? else {
+        let FileFormat::Parquet(ParquetOptions { binary_as_text, .. }) = file_format(&format)?
+        else {
             return Err(SfError::not_supported(
                 "INFER_SCHEMA for files that are not Parquet",
             ));
@@ -2048,6 +2024,7 @@ impl CatalogExec<'_> {
                 .map(|n| (n, Vec::new()))
                 .collect(),
             origins: Vec::new(),
+            parquet: matches!(format, FileFormat::Parquet(_)),
         };
         if let Some(validation) = options.validation {
             return self.validate(&job, validation, &picked, stages, into);
@@ -2096,7 +2073,6 @@ impl CatalogExec<'_> {
         mut into: Loading<'_>,
     ) -> SfResult<()> {
         let cells = std::mem::take(&mut into.cells);
-        check_parquet(format, typed, &cells)?;
         if as_text(plan, format, typed) {
             let binds: BTreeMap<usize, Bind> = cells
                 .into_iter()
@@ -2110,8 +2086,9 @@ impl CatalogExec<'_> {
         } else {
             self.insert_records(table, copy.alias.as_deref(), plan, typed, &cells, &into)
                 .map_err(|e| {
-                    // An error in a JSON file's value has no place (recorded).
-                    if matches!(format, FileFormat::Json(_)) {
+                    // An error in the value of a record that is an object has no
+                    // place (recorded).
+                    if !matches!(format, FileFormat::Csv(_)) {
                         return too_long(typed, e);
                     }
                     let cells: Vec<_> = cells.iter().map(Vec::as_slice).collect();
@@ -2159,12 +2136,12 @@ impl CatalogExec<'_> {
         cells: &[Vec<Option<String>>],
         read: &Loading<'_>,
     ) -> SfResult<()> {
-        let held = self.held_records(plan, cells, read, false)?;
+        let held = self.held_records((plan, columns), cells, read, false)?;
         let from = records_from(alias);
         let binds = self.binds;
         let insert = self.with_held(binds, vec![held]);
         let texts = insert.text_items(plan, columns, &from)?;
-        let items = inserted_items(plan, columns, read.objects(), &texts);
+        let items = inserted_items(plan, columns, (read.objects(), read.parquet), &texts);
         let sql = format!(
             "INSERT INTO {} ({}) SELECT {} FROM {}",
             table.map(quoted).join("."),
@@ -2183,7 +2160,7 @@ impl CatalogExec<'_> {
     /// a column [`ROW`] that counts them from 0.
     fn held_records(
         &self,
-        plan: &Plan,
+        (plan, columns): (&Plan, &[(&str, SfType)]),
         cells: &[Vec<Option<String>>],
         read: &Loading<'_>,
         numbered: bool,
@@ -2201,9 +2178,16 @@ impl CatalogExec<'_> {
         } else {
             SfType::TEXT
         };
+        // A Parquet file's column is text for a column that isn't semi-structured.
+        let into_texts = read.parquet;
         let mut held: Vec<(ColumnSpec, HeldColumn<'_>)> = Vec::new();
         for (i, values) in cells.iter().enumerate().filter(|(_, v)| !v.is_empty()) {
-            held.push((spec(format!("$c{i}"), given), HeldColumn::Texts(values)));
+            let ty = if into_texts && !semi_structured(columns[i].1) {
+                SfType::TEXT
+            } else {
+                given
+            };
+            held.push((spec(format!("$c{i}"), ty), HeldColumn::Texts(values)));
         }
         for (i, values) in &read.fields {
             held.push((spec(format!("${i}"), given), HeldColumn::Texts(values)));
@@ -2606,6 +2590,7 @@ impl Service {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    mod parquet;
     mod query;
 
     use std::sync::Arc;
@@ -3724,10 +3709,8 @@ mod tests {
         for (select, code) in [
             ("$1:id", "002020"),
             ("$1:id, $1:\"Name\", $1:extra", "002020"),
-            ("$1, $1:\"Name\"", "SNOWMOCK-0001"),
-            ("$2:id, $1:\"Name\"", "SNOWMOCK-0001"),
-            ("$1:id::VARCHAR, $1:\"Name\"", "SNOWMOCK-0001"),
-            ("$1:id::NUMBER(10, 2), $1:\"Name\"", "SNOWMOCK-0001"),
+            ("$1, $1:\"Name\"", "100071"),
+            ("$2:id, $1:\"Name\"", "002019"),
         ] {
             let sql = format!("COPY INTO t FROM (SELECT {select} FROM @s) {parquet} FORCE = TRUE");
             assert_eq!(f.error(&sql).code, code, "{select}");
