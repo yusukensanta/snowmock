@@ -313,6 +313,7 @@ recorded! {
     minus
     order_by_all
     recursive_names
+    recursive_types
     numbers
     object_construct_star
     positional_columns

@@ -93,6 +93,7 @@ mod percentile;
 mod plan_widths;
 mod probe;
 mod random;
+mod recursive_retry;
 mod recursive_types;
 mod regexp;
 mod regexp_syntax;
@@ -1248,10 +1249,18 @@ async fn plan(
         .execution_props()
         .query_execution_start_time;
     let parse = async || {
-        let planned = match ctx.sql(sql).await {
+        let mut planned = match ctx.sql(sql).await {
             Err(e) => variant::plan_again(ctx, sql, e).await,
             planned => planned,
         };
+        // One column only: Snowflake types the columns together, so with two
+        // the types could depend on which one the engine refused first (#750).
+        if let Err(error) = &planned
+            && let Some(next) = recursive_retry::rewritten(sql, error)
+            && let Ok(retried) = ctx.sql(&next).await
+        {
+            planned = Ok(retried);
+        }
         let (state, plan) = planned?.into_parts();
         let (plan, lists) = list_cells::typed(plan, !columns.is_empty())?;
         Ok((state, plan, lists))
