@@ -534,7 +534,7 @@ fn every_column(args: &[Expr], schema: &DFSchema) -> Option<Vec<Expr>> {
     Some(
         schema
             .iter()
-            .filter(|(table, _)| of_table(*table))
+            .filter(|(table, field)| of_table(*table) && !snowmock_sql::is_own_column(field.name()))
             .flat_map(|(table, field)| {
                 let name = snowmock_sql::column_name(field.name()).to_string();
                 [lit(name), Expr::Column(Column::from((table, field)))]
