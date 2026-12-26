@@ -523,6 +523,23 @@ pub struct ContainerClone {
     pub source: ObjName,
 }
 
+/// A `CREATE <type> … CLONE` of an object type that can be copied.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ObjectClone {
+    /// `FILE FORMAT`, `SEQUENCE` or `STAGE`.
+    pub ty: &'static snowmock_catalog::object_types::ObjectType,
+    /// The new object.
+    pub name: ObjName,
+    /// What to do if it exists.
+    pub mode: CreateMode,
+    /// What is cloned.
+    pub source: ObjName,
+    /// `TEMPORARY` and the like, of the new object.
+    pub modifiers: Vec<String>,
+    /// The options written after the source, which win over the source's.
+    pub properties: std::collections::BTreeMap<String, String>,
+}
+
 /// A compiled statement.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Compiled {
@@ -564,6 +581,8 @@ pub enum Compiled {
     },
     /// `CREATE [OR REPLACE] [TRANSIENT] SCHEMA [IF NOT EXISTS] name CLONE source`
     CloneSchema(ContainerClone),
+    /// `CREATE <type> … CLONE`.
+    CloneObject(Box<ObjectClone>),
     /// `CREATE [OR REPLACE] [TRANSIENT] DATABASE [IF NOT EXISTS] name CLONE source`
     CloneDatabase(ContainerClone),
     /// `CREATE [OR REPLACE] [TRANSIENT | TEMPORARY] TABLE [IF NOT EXISTS] name (cols)`

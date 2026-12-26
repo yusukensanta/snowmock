@@ -2927,6 +2927,9 @@ pub(crate) fn transaction(
         // 2026-12-26). Drivers create a stage for large array binds, which may
         // be in the middle of one.
         Compiled::CreateObject { ty, .. } if matches!(ty.name, "STAGE" | "FILE FORMAT") => Ok(None),
+        Compiled::CloneObject(clone) if matches!(clone.ty.name, "STAGE" | "FILE FORMAT") => {
+            Ok(None)
+        }
         // Nor does a column's new name, also when the statement fails.
         Compiled::AlterTable { changes, .. }
             if matches!(changes.as_slice(), [TableChange::RenameColumn { .. }]) =>
@@ -2941,6 +2944,7 @@ pub(crate) fn transaction(
         | Compiled::CreateTableClone { .. }
         | Compiled::CloneSchema(_)
         | Compiled::CloneDatabase(_)
+        | Compiled::CloneObject(_)
         | Compiled::CreateObject { .. }
         | Compiled::AlterTable { .. }
         | Compiled::AlterObject { .. }

@@ -410,6 +410,7 @@ impl StatementKind {
             Compiled::CreateSchema { .. }
             | Compiled::CloneSchema(_)
             | Compiled::CloneDatabase(_)
+            | Compiled::CloneObject(_)
             | Compiled::CreateObject { .. } => Self::CreateOther,
             Compiled::AlterTable { changes, .. }
                 if !changes.is_empty()
