@@ -222,6 +222,16 @@ struct Scanner<'a> {
 }
 
 impl<'a> Scanner<'a> {
+    /// At the start of a statement.
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            pos: 0,
+            stored: false,
+            binds: 0,
+        }
+    }
+
     fn rest(&self) -> &'a str {
         &self.text[self.pos..]
     }
@@ -244,8 +254,9 @@ impl<'a> Scanner<'a> {
                 self.pos += c.len_utf8();
             } else if rest.starts_with("--") || rest.starts_with("//") {
                 self.pos += rest.find('\n').unwrap_or(rest.len());
-            } else if rest.starts_with("/*") {
-                self.pos += rest.find("*/").map_or(rest.len(), |end| end + 2);
+            } else if let Some(comment) = rest.strip_prefix("/*") {
+                // `/*/` opens a comment and doesn't close it.
+                self.pos += comment.find("*/").map_or(rest.len(), |end| end + 4);
             } else {
                 return;
             }
@@ -1109,15 +1120,32 @@ fn infer_schema(s: &mut Scanner<'_>) -> Option<Compiled> {
     }))
 }
 
+/// The words of a statement that is made of nothing else, in upper case and
+/// without comments and the semicolon at the end. `None` for any other one, or
+/// when the first word is not one of `first`.
+pub(crate) fn only_words(sql: &str, first: &[&str]) -> Option<Vec<String>> {
+    let mut s = Scanner::new(sql);
+    let mut words = Vec::new();
+    while !s.done() {
+        let Ok(Some(Tok::Word {
+            text,
+            quoted: false,
+        })) = s.next()
+        else {
+            return None;
+        };
+        words.push(text.to_ascii_uppercase());
+        if !first.contains(&words[0].as_str()) {
+            return None;
+        }
+    }
+    Some(words)
+}
+
 /// Compiles a statement about staged files, or returns `None` when `sql` is
 /// not one.
 pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
-    let mut s = Scanner {
-        text: sql,
-        pos: 0,
-        stored: false,
-        binds: 0,
-    };
+    let mut s = Scanner::new(sql);
     let verb = match s.next() {
         Ok(Some(Tok::Word {
             text,

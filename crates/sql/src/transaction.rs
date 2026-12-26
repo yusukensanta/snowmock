@@ -12,12 +12,8 @@ use crate::Compiled;
 
 /// `Compiled::Begin` when `sql` is one of the forms above, else `None`.
 pub(crate) fn compile(sql: &str) -> Option<Compiled> {
-    let words: Vec<String> = sql
-        .trim()
-        .trim_end_matches(|c: char| c == ';' || c.is_whitespace())
-        .split_whitespace()
-        .map(str::to_ascii_uppercase)
-        .collect();
+    // Comments can stand anywhere, as on Snowflake (recorded 2026-12-26).
+    let words = crate::stage::only_words(sql, &["BEGIN", "START"])?;
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     // In this order: `WORK` and `TRANSACTION` are not names.
     let (["BEGIN", "WORK" | "TRANSACTION", rest @ ..]
@@ -46,6 +42,8 @@ mod tests {
             "BEGIN TRANSACTION NAME load_1;",
             "start transaction",
             "START TRANSACTION NAME t1 ;",
+            "/* a */ begin -- b",
+            "begin /* a */ transaction // b\n name t1 /* c */;",
         ] {
             assert_eq!(compile(sql), Some(Compiled::Begin), "{sql}");
         }
