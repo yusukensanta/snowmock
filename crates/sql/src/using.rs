@@ -1887,11 +1887,34 @@ fn hidden_key() -> SfError {
     )
 }
 
+/// Whether `ids` name the table that is written `table`, by as many parts of its
+/// name as both have.
+fn longer(table: &[String], ids: &[Ident]) -> bool {
+    let pairs = table.iter().rev().zip(ids.iter().rev());
+    pairs.into_iter().all(|(part, id)| *part == id.value)
+}
+
+/// The text of an error without the made-up names that
+/// [`rename_table`] and the keys of a `USING` join give tables.
+#[must_use]
+pub fn written_names(message: &str) -> String {
+    let mut text = message.replace(TABLE_SUFFIX, "");
+    while let Some(at) = text.find(KEY_SUFFIX) {
+        let rest = &text[at + KEY_SUFFIX.len()..];
+        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        text.replace_range(at..at + KEY_SUFFIX.len() + digits, "");
+    }
+    text
+}
+
+const TABLE_SUFFIX: &str = "__SNOWMOCK_TABLE";
+const KEY_SUFFIX: &str = "__SNOWMOCK_KEY";
+
 /// Gives every table of `query` that is called `name` another name, and with it
 /// the columns that name it. Which column is which table's stays, and a column
 /// that is called `name` is out of the way (#567).
 pub(crate) fn rename_table(query: &mut Query, name: &str) {
-    let to = format!("{name}__SNOWMOCK_TABLE");
+    let to = format!("{name}{TABLE_SUFFIX}");
     let mut tables = Unaliased {
         name,
         found: Vec::new(),
@@ -1946,11 +1969,18 @@ impl Rename<'_> {
         !self.everywhere && self.shadowed.iter().skip(1).any(|shadowed| *shadowed)
     }
 
+    /// The name in a `t.*`.
     fn name(&self, name: &mut ObjectName) {
-        if let [ObjectNamePart::Identifier(id)] = name.0.as_mut_slice()
-            && id.value == self.from
+        let ids: Vec<Ident> = name
+            .0
+            .iter()
+            .filter_map(|p| p.as_ident().cloned())
+            .collect();
+        if ids.len() == name.0.len()
+            && ids.last().is_some_and(|id| id.value == self.from)
+            && (ids.len() == 1 || self.tables.iter().any(|table| longer(table, &ids)))
         {
-            *id = quoted(self.to);
+            *name = ObjectName::from(vec![quoted(self.to)]);
         }
     }
 }
@@ -2021,11 +2051,7 @@ impl VisitorMut for Rename<'_> {
                 let at = ids.len() - 2;
                 if ids[at].value == self.from {
                     // A longer name of another table is left as it is.
-                    let longer = |table: &Vec<String>| {
-                        let pairs = table.iter().rev().zip(ids[..=at].iter().rev());
-                        pairs.into_iter().all(|(part, id)| *part == id.value)
-                    };
-                    if at == 0 || self.tables.iter().any(longer) {
+                    if at == 0 || self.tables.iter().any(|table| longer(table, &ids[..=at])) {
                         ids.drain(..at);
                         ids[0] = quoted(self.to);
                     }
@@ -2256,7 +2282,7 @@ impl VisitorMut for OneKey {
                     continue;
                 }
                 self.renamed += 1;
-                let to = format!("{from}__SNOWMOCK_KEY{}", self.renamed);
+                let to = format!("{from}{KEY_SUFFIX}{}", self.renamed);
                 let mut rename = Rename {
                     from: &from,
                     to: &to,

@@ -837,11 +837,15 @@ impl Service {
             turn.is_some() || bound.map(Vec::len).sum::<usize>() > SHORT_BINDS || is_large(sql);
         let turn = turn.or_else(|| is_large.then(|| self.large.enter()));
         let run = || self.statement(session, sql, binds, mode, turn);
-        if is_large {
+        let outcome = if is_large {
             on_own_stack(stack_size(sql), run)?
         } else {
             on_stack(stack_size(sql), run)?
-        }
+        };
+        outcome.map_err(|mut failed| {
+            failed.error.message = snowmock_sql::written_names(&failed.error.message);
+            failed
+        })
     }
 
     /// `SET v = (SELECT …)`.

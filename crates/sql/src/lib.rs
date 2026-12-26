@@ -92,6 +92,7 @@ pub use staged::{Keys, METADATA as STAGED_METADATA, StagedRead, keys_read};
 pub use star::is_own_column;
 pub use types::sf_type as type_of;
 pub use unnamed::{is_hidden_alias, without_hidden};
+pub use using::written_names;
 pub use variable::count_mismatch as variable_count_mismatch;
 pub use views::{ViewDefinition, view_comments, view_definition};
 
