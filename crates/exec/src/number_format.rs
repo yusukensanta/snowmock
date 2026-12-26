@@ -172,8 +172,10 @@ impl Elements<'_> {
         let Some(c) = rest.chars().next() else {
             return Ok(0);
         };
-        let upper = rest.to_ascii_uppercase();
-        let starts = |word: &str| upper.starts_with(word);
+        let starts = |word: &str| {
+            rest.get(..word.len())
+                .is_some_and(|next| next.eq_ignore_ascii_case(word))
+        };
         let numeric = !self.digits.is_empty() || self.minimal.is_some();
         Ok(if starts("FM") {
             2
@@ -246,6 +248,14 @@ fn parse(text: &str, double: bool) -> Result<Format, Refused> {
     while !rest.is_empty() {
         let length = found.read(rest, text)?;
         rest = &rest[length..];
+    }
+    // `TM` beside `EEEE`, and a space in a format that also asks for a mark
+    // before the number (the spaces after that mark are skipped), aren't
+    // recorded.
+    let spaced = found.before.contains(&Item::Spaces);
+    let marked = |i: &Item| matches!(i, Item::Dollar | Item::Sign | Item::Minus);
+    if (found.minimal.is_some() && found.exponent) || (spaced && found.before.iter().any(marked)) {
+        return Err(Refused::Unknown);
     }
     // A `$` before the sign of `S` or `MI` doesn't read what one expects, and
     // isn't recorded well.
@@ -397,6 +407,13 @@ impl Format {
     /// where it isn't recorded whether it does.
     fn read(&self, text: &str, double: bool) -> Result<Option<Read>, Refused> {
         if self.blank && text.trim_matches(' ').is_empty() {
+            // Only `B` among digits is recorded.
+            if !(self.before.is_empty()
+                && self.after.is_empty()
+                && matches!(self.digits, Digits::Decimal { .. }))
+            {
+                return Err(Refused::Unknown);
+            }
             return Ok(Some(Read::Decimal {
                 negative: false,
                 whole: "0".to_string(),
@@ -417,8 +434,13 @@ impl Format {
         }
         // Without `S` or `MI` a sign comes before everything.
         if !signed && let Some(sign) = text.sign() {
-            // Where it goes beside a literal isn't recorded.
-            if self.before.iter().any(|i| matches!(i, Item::Text(_))) {
+            // Where it goes beside a literal or a space isn't recorded, nor a
+            // sign of hexadecimal digits without `S`.
+            let unclear = |i: &Item| matches!(i, Item::Text(_));
+            if self.before.iter().chain(&self.after).any(unclear)
+                || self.before.first() == Some(&Item::Spaces)
+                || matches!(self.digits, Digits::Hex { .. })
+            {
                 return Err(Refused::Unknown);
             }
             negative = sign;
@@ -446,6 +468,13 @@ impl Format {
         text.spaces();
         if !text.0.is_empty() {
             return Ok(None);
+        }
+        // Past 127 bits only 32 `F`s are recorded, which are -1.
+        if let Read::Hex { value, .. } = number
+            && i128::try_from(value).is_err()
+            && (value != u128::MAX || negative)
+        {
+            return Err(Refused::Unknown);
         }
         match &mut number {
             Read::Decimal {
@@ -841,6 +870,28 @@ mod tests {
             ("SXX", "-1A", Some(-260_000)),
         ] {
             assert_eq!(read(format, text), number, "{format} {text}");
+        }
+    }
+
+    #[test]
+    fn what_is_not_recorded_is_refused() {
+        let minus = format!("-{}", "F".repeat(32));
+        let high = format!("F{}", "0".repeat(31));
+        let hex = "X".repeat(32);
+        for (format, text) in [
+            ("TM9EEEE", "12"),
+            ("$ 999", "$ 5"),
+            (" 999", "-12"),
+            ("XX", "-FF"),
+            (&format!("S{hex}"), minus.as_str()),
+            (&hex, high.as_str()),
+            ("B$999S", ""),
+            ("BXX", "  "),
+            ("999-", "-12-"),
+            ("999\"x\"", "-12x"),
+        ] {
+            let got = parse(format, false).and_then(|f| f.read(text, false));
+            assert_eq!(got, Err(Refused::Unknown), "{format} {text}");
         }
     }
 
