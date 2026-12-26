@@ -53,6 +53,9 @@ use crate::default_value::is_default;
 use crate::dml_errors::{self, Tokens};
 use crate::names::{ObjName, canon, obj_name};
 use crate::placeholder::Positions;
+use crate::staged_source::{
+    as_subquery, is_location, name_locations, names_of_locations, reads_location,
+};
 use crate::star::{self, Star};
 use crate::{Compiled, SqlQuery, dml, limits};
 
@@ -129,7 +132,8 @@ pub struct Merge {
     /// The rows, and what happens to each (see the module). With `by_name`,
     /// the rows of the statement's source instead.
     pub source: SqlQuery,
-    /// The values that are string constants (or bind variables), by their
+    /// The values that are string constants (or bind variables), or computed
+    /// from the fields of staged files, by their
     /// place among the value columns: a semi-structured column reads those as
     /// JSON.
     pub constants: Vec<usize>,
@@ -559,7 +563,9 @@ fn set(
 /// Whether a value is a string constant or a bind variable.
 fn is_constant(expr: &Expr) -> bool {
     crate::query::constant_text(expr).is_some()
-        || matches!(expr, Expr::Value(v) if matches!(v.value, AstValue::Placeholder(_)))
+        || matches!(expr, Expr::Value(v) if matches!(&v.value, AstValue::Placeholder(name)
+            // `$1` is a column.
+            if !name.starts_with('$') || name[1..].parse::<usize>().is_err()))
 }
 
 /// `INSERT [(a, …)] VALUES (…)` of a `WHEN NOT MATCHED` clause.
@@ -1052,6 +1058,7 @@ impl Parts {
         let kind = self.statement;
         let statement = kind.name();
         let (name, target) = dml::target(&self.table, statement)?;
+        name_locations(&mut self.sources);
         let mut names = vec![target.clone()];
         source_names(&self.sources, &mut names);
         // They are written into the template's text.
@@ -1078,14 +1085,28 @@ impl Parts {
         for expr in expressions {
             let _ = VisitMut::visit(expr, &mut shorten);
         }
+        let locations = names_of_locations(&self.sources);
         let values = clauses.iter().flat_map(|c| &c.values).enumerate();
         let constants = values
-            .filter(|(_, value)| is_constant(value))
+            .filter(|(_, value)| is_constant(value) || reads_location(value, &locations))
             .map(|(place, _)| place)
             .collect();
         let mut condition_sequences = Vec::new();
         for condition in clauses.iter().filter_map(|c| c.condition.as_ref()) {
             condition_sequences.extend(crate::sequence::candidates(condition));
+        }
+        if kind == MergeStatement::Merge && is_location(self.source()?) {
+            if clauses.iter().any(|c| c.by_name) {
+                return Err(SfError::not_supported(
+                    "MERGE ... ALL BY NAME with a staged location as its source",
+                ));
+            }
+            let alias = source_qualifier(self.source()?)?;
+            let subquery = as_subquery(self.source()?, &alias)?;
+            self.sources = vec![TableWithJoins {
+                relation: subquery,
+                joins: Vec::new(),
+            }];
         }
         let mut by_name = None;
         let query = if self.statement != MergeStatement::Merge {
@@ -1160,17 +1181,19 @@ pub(crate) fn merge(mut statement: Statement, sql: &str) -> SfResult<Compiled> {
             "MERGE with anything but INTO, USING, ON and WHEN clauses",
         ));
     }
-    source_qualifier(&source)?;
+    let mut sources = vec![TableWithJoins {
+        relation: source,
+        joins: Vec::new(),
+    }];
+    name_locations(&mut sources);
+    source_qualifier(&sources[0].relation)?;
     let parts = Parts {
         statement: MergeStatement::Merge,
         table: TableWithJoins {
             relation: table,
             joins: Vec::new(),
         },
-        sources: vec![TableWithJoins {
-            relation: source,
-            joins: Vec::new(),
-        }],
+        sources,
         on: Some(*on),
     };
     let clauses = clauses(parsed, &parts.target()?, sql)?;
