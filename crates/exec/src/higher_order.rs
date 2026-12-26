@@ -23,8 +23,9 @@ use datafusion::logical_expr::{
 };
 use snowmock_core::SfError;
 
+use crate::format_funcs::scale_of;
 use crate::variant::json::Json;
-use crate::variant::{Kind, convert, values};
+use crate::variant::{Kind, convert, values, values_of_scale};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Which {
@@ -229,9 +230,14 @@ impl HigherOrderUDFImpl for Function {
             }
             (_, [ValueOrLambda::Lambda(body)]) => {
                 let of_each = elements.of_each(body)?;
-                match self.which {
-                    Which::Filter => elements.filtered(&of_each)?,
-                    _ => elements.transformed(&of_each)?,
+                if self.which == Which::Filter {
+                    elements.filtered(&of_each)?
+                } else {
+                    let scale = match args.arg_fields.get(1) {
+                        Some(ValueOrLambda::Lambda(made)) => scale_of(made),
+                        _ => 9,
+                    };
+                    elements.transformed(&of_each, scale)?
                 }
             }
             _ => return internal_err!("the arguments of {}", self.name()),
@@ -411,8 +417,8 @@ impl Elements {
         })
     }
 
-    fn transformed(&self, made: &ArrayRef) -> Result<ArrayRef> {
-        let made = values(made).map_err(crate::int_args::sf)?;
+    fn transformed(&self, made: &ArrayRef, scale: u8) -> Result<ArrayRef> {
+        let made = values_of_scale(made, scale).map_err(crate::int_args::sf)?;
         self.arrays(|from, to| {
             let made = made[from..to].iter();
             made.map(|v| v.clone().unwrap_or(Json::Undefined)).collect()

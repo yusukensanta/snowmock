@@ -359,7 +359,15 @@ impl Group {
                     if array.is_null(row) {
                         continue 'rows;
                     }
-                    let value = one_zero(ScalarValue::try_from_array(array, row)?);
+                    let mut value = one_zero(ScalarValue::try_from_array(array, row)?);
+                    if let ScalarValue::Struct(values) = &value
+                        && Semi::of(values.data_type()).is_some()
+                    {
+                        let text = values.column(0).as_string::<i32>().value(0);
+                        let mut json = json::read(text).map_err(crate::int_args::sf)?;
+                        json.drop_scales();
+                        value = ScalarValue::from(json.stored());
+                    }
                     // A value and one that is longer can't share a key.
                     let value = format!("{value:?}");
                     let _ = write!(key, "{}:{value}", value.len());
@@ -609,7 +617,10 @@ fn as_json(value: &ScalarValue) -> Result<((u8, i256, String), Json)> {
         ScalarValue::Struct(values) if Semi::of(values.data_type()).is_some() => {
             let text = values.column(0).as_string::<i32>().value(0).to_string();
             let json = json::read(&text).map_err(crate::int_args::sf)?;
-            ((4, i256::ZERO, text), json)
+            // Counted without the scales, which are no part of a value.
+            let mut same = json.clone();
+            same.drop_scales();
+            ((4, i256::ZERO, same.stored()), json)
         }
         other => {
             let what = format!("APPROX_TOP_K of {}", other.data_type());

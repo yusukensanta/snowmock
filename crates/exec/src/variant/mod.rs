@@ -40,7 +40,7 @@ pub(crate) mod typed;
 mod url;
 
 pub(crate) use arrays::invalid_types;
-pub(crate) use functions::{SCALAR, convert, values};
+pub(crate) use functions::{SCALAR, convert, values, values_of_scale};
 pub(crate) use implicit::VARIANT_TEXT;
 use std::sync::Arc;
 
