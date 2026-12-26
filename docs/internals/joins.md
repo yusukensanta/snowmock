@@ -112,7 +112,18 @@ The engine can't move a correlated condition out through an alias that hides the
 
 An aggregate without `GROUP BY` gives a row for every outer row, so `LATERAL (SELECT COUNT(*) c FROM u WHERE u.id = t.id)` keeps them all, with 0 where nothing matches. A `HAVING` then takes outer rows away, unlike in a scalar subquery ([casts](casts.md)), where the value over no rows takes the place (recorded 2026-12-25, replayed by `crates/service/tests/recorded/lateral_having.txt`). The engine kept those rows with `NULL`s. `lateral_having.rs` in `snowmock-exec` therefore leaves only the aggregate in the `LATERAL`, and moves the `HAVING` and the SELECT list above the join (#475). As on Snowflake, `002031` refuses `IN` or `EXISTS` in the `HAVING`, a subquery that reads the aggregate, and a `HAVING` that reads a query further out.
 
+### Subqueries in `ON`
+
+Recorded on 2026-12-26 (#332), replayed by `crates/service/tests/recorded/subquery_joins.txt`:
+
+- An inner join takes `EXISTS`, `IN` and scalar subqueries in its `ON`, also correlated ones.
+- In an outer join, a subquery condition that reads the side whose rows are kept drops rows of that side: with `a` = 1, 2 and no match for 2, `a LEFT JOIN b ON a.id = b.id AND a.id IN (SELECT 2)` gives only `2, NULL`.
+
+The engine runs `EXISTS`, and a correlated `IN` or scalar subquery over both sides, only in a filter. For an inner join `snowmock-exec` (`on_subqueries.rs`) moves such a condition into one, which keeps the same rows: on the input whose columns it reads, so that it drops rows before the join and the joins can still be reordered, or above the join when it reads both sides.
+
 ## Differences
+
+- **`EXISTS` and correlated subqueries in the `ON` of an outer join** are not supported (`SNOWMOCK-0001`), and neither is `IN` over the side whose rows are kept. Snowflake runs some of these; its rows for the last kind aren't those of the standard, so they aren't copied.
 
 - **Versions up to v0.14.11** let names outside a subquery without an alias read the tables inside it (#362). A correlated condition could compare the inner table with itself and return wrong rows, `SELECT b.y FROM (SELECT * FROM b)` worked, and the same table beside such a subquery failed with `000013`.
 - **A set operation at the top level** whose left side repeats a name, `SELECT * FROM a, b UNION ALL SELECT * FROM a, b`, calls the second one `ID_1`; Snowflake calls both `ID` (recorded 2026-12-25).
