@@ -741,6 +741,14 @@ impl ScalarUDFImpl for Arith {
                 out.append_null();
             } else {
                 let v = compute(self.op, (l.value(i), ls), (r.value(i), rs), result.scale)
+                    .and_then(|v| {
+                        // The average of the largest values can pass its type.
+                        if self.op == Op::DivideCut && !fits(v, precision) {
+                            Err(Failure::Overflow)
+                        } else {
+                            Ok(v)
+                        }
+                    })
                     .map_err(|failure| {
                         sf(result.error(failure, self.op, (l.value(i), ls), (r.value(i), rs)))
                     })?;
@@ -815,6 +823,13 @@ impl Target {
 /// `10^n`.
 fn pow10(n: u8) -> Option<i256> {
     i256::from_i128(10).checked_pow(u32::from(n))
+}
+
+/// Whether `v` has no more than `precision` digits.
+fn fits(v: i128, precision: u8) -> bool {
+    10_u128
+        .checked_pow(precision.into())
+        .is_none_or(|limit| v.unsigned_abs() < limit)
 }
 
 /// `n / d` rounded half away from zero.

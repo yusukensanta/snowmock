@@ -4286,6 +4286,9 @@ mod tests {
             assert_eq!(res.columns[0].ty.to_string(), ty, "{expr}");
             assert_eq!(res.rows[0][0], Value::Number { unscaled, scale }, "{expr}");
         }
+        let sql = "select avg(distinct cast(1.5 as decimal(38,35)))";
+        let err = engine.query(sql, vec![], T0).unwrap_err();
+        assert_eq!(err.code, "100046", "{err:?}");
         let sql = format!("select avg(distinct cast(x as decimal(38,37))) {from}");
         let err = engine.query(&sql, vec![], T0).unwrap_err();
         assert_eq!(err.code, "001814", "{err:?}");
