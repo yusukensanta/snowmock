@@ -102,6 +102,50 @@ fn functions_are_listed_as_recorded() {
     );
 }
 
+/// What stands in an argument's default, or between the arguments, is no
+/// argument, and the type before it is read however it is written.
+#[test]
+fn arguments_are_read_whatever_their_defaults_hold() {
+    let (svc, token) = session();
+    let run = |sql: &str| svc.execute(&token, sql).unwrap();
+    for (arguments, shown, count) in [
+        ("b number(10, 2) default 5", "DEFAULT NUMBER", "1"),
+        ("b varchar  \n default 'x'", "DEFAULT VARCHAR", "1"),
+        ("c double precision default 1", "DEFAULT FLOAT", "1"),
+        ("a int not null", "NUMBER", "1"),
+        (
+            "b varchar default 'a,b', c int",
+            "DEFAULT VARCHAR, NUMBER",
+            "2",
+        ),
+        (
+            "b varchar default ')', c int",
+            "DEFAULT VARCHAR, NUMBER",
+            "2",
+        ),
+        ("/* first */ a int, -- c, d\n b int", "NUMBER, NUMBER", "2"),
+        (
+            "a timestamp with time zone, \"b c\" float",
+            "TIMESTAMP_TZ, FLOAT",
+            "2",
+        ),
+        ("", "", "0"),
+    ] {
+        run(&format!(
+            "create or replace function f ({arguments}) returns int as '1'"
+        ));
+        let row = rows(&run("show user functions")).remove(0);
+        let fields: Vec<&str> = row.split('|').collect();
+        assert_eq!(
+            (fields[5], fields[7]),
+            (count, format!("F({shown}) RETURN NUMBER").as_str()),
+            "{arguments}"
+        );
+        let types = shown.replace("DEFAULT ", "");
+        run(&format!("drop function f ({types})"));
+    }
+}
+
 #[test]
 fn procedures_are_listed_as_recorded() {
     let (svc, token) = session();

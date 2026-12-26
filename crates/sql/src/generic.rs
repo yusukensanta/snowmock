@@ -292,12 +292,13 @@ fn arguments(c: &mut Cursor<'_>, named: bool) -> SfResult<Arguments> {
     if c.peek() != Some(&Token::LParen) {
         return Ok(Arguments::default());
     }
-    let group = c.group_text()?;
-    let inner = &group[1..group.len() - 1];
+    let start = c.idx[c.pos];
+    c.group_text()?;
+    let end = c.idx[c.pos - 1];
     let mut types: Vec<String> = Vec::new();
     let mut with_names = Vec::new();
     let mut marked = Vec::new();
-    for arg in split_top_level(inner) {
+    for (arg, has_default) in split_arguments(&c.all[start + 1..end]) {
         let arg = arg.trim();
         if arg.is_empty() {
             continue;
@@ -307,20 +308,7 @@ fn arguments(c: &mut Cursor<'_>, named: bool) -> SfResult<Arguments> {
         } else {
             ("", arg)
         };
-        let mut default = "";
-        let ty_text =
-            ty_text
-                .split_once(|ch: char| ch.is_whitespace())
-                .map_or(ty_text, |(t, rest)| {
-                    // Keep multi-word types such as `TIMESTAMP WITH TIME ZONE`
-                    // but drop `DEFAULT ...` clauses.
-                    if rest.to_ascii_uppercase().starts_with("DEFAULT") {
-                        default = "DEFAULT ";
-                        t
-                    } else {
-                        ty_text
-                    }
-                });
+        let default = if has_default { "DEFAULT " } else { "" };
         types.push(sf_type(ty_text).map_or_else(
             |_| ty_text.to_ascii_uppercase(),
             |t| {
@@ -438,21 +426,46 @@ fn routine_details(mut c: Cursor<'_>) -> (BTreeMap<String, String>, Option<Strin
     (details, comment)
 }
 
-fn split_top_level(s: &str) -> Vec<&str> {
-    let (mut depth, mut start, mut out) = (0i32, 0usize, Vec::new());
-    for (i, ch) in s.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            ',' if depth == 0 => {
-                out.push(&s[start..i]);
-                start = i + 1;
+/// The arguments between the parentheses of a function, without comments and
+/// each only up to its `DEFAULT` or `NOT NULL`, and whether it has a default.
+fn split_arguments(tokens: &[Token]) -> Vec<(String, bool)> {
+    let mut found = vec![(String::new(), false)];
+    let mut depth = 0_usize;
+    // Behind the type of the last argument.
+    let mut done = false;
+    for token in tokens {
+        match token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            Token::Comma if depth == 0 => {
+                found.push((String::new(), false));
+                done = false;
+                continue;
+            }
+            // The first word is the argument's name.
+            Token::Word(word)
+                if depth == 0
+                    && word.quote_style.is_none()
+                    && found
+                        .last()
+                        .is_some_and(|(text, _)| !text.trim().is_empty()) =>
+            {
+                let is_default = word.value.eq_ignore_ascii_case("DEFAULT");
+                done |= is_default || word.value.eq_ignore_ascii_case("NOT");
+                if let (true, Some(last)) = (is_default, found.last_mut()) {
+                    last.1 = true;
+                }
             }
             _ => {}
         }
+        if let (false, Some((text, _))) = (done, found.last_mut()) {
+            match token {
+                Token::Whitespace(_) => text.push(' '),
+                token => text.push_str(&token_text(token)),
+            }
+        }
     }
-    out.push(&s[start..]);
-    out
+    found
 }
 
 /// A property value: a string literal (unquoted), a number, a `( ... )` group
