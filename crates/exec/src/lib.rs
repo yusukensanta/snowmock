@@ -77,6 +77,7 @@ mod names;
 mod now;
 mod null_args;
 mod number_funcs;
+mod number_text;
 mod outer_refs;
 mod per_row;
 mod percentile;
@@ -105,6 +106,7 @@ mod time_scale;
 mod timestamp_scale;
 mod timestamp_tz;
 mod to_boolean;
+mod to_number;
 mod typed_texts;
 mod tz_compare;
 mod ungrouped;
@@ -843,6 +845,7 @@ fn first_planners(time: &StatementTime, date_part: &ScalarUDF) -> Vec<Arc<dyn Ex
     vec![
         Arc::new(format_funcs::Planner::new(time)),
         Arc::new(to_boolean::Planner),
+        Arc::new(to_number::Planner),
         Arc::new(date_trunc::Planner::new(&time.time_zone, time.week_start)),
         Arc::new(week::Planner),
         Arc::new(date_part::Planner::new(time)),
@@ -979,6 +982,8 @@ fn context(
 fn own_scalars() -> impl Iterator<Item = ScalarUDF> {
     text_match::functions()
         .chain(to_boolean::functions())
+        .chain(to_number::functions())
+        .chain([number_text::function()])
         .chain([uuid_string::function()])
         .chain(bitwise::functions())
         .chain([width_bucket::function()])

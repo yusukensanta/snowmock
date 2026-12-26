@@ -740,6 +740,12 @@ fn tried_call(mut call: ScalarFunction, schema: &DFSchema) -> Result<Transformed
         let text = call.args.remove(0);
         return Ok(Transformed::yes(crate::to_boolean::words(text, true)));
     }
+    if call.func.name() == crate::number_text::FLOAT
+        && let [_, _] = call.args.as_slice()
+    {
+        call.args[1] = datafusion::logical_expr::lit(true);
+        return Ok(Transformed::yes(Expr::ScalarFunction(call)));
+    }
     // The engine takes long to find the types in nested calls.
     if !matches!(
         call.func.name(),
@@ -1548,12 +1554,14 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         "snowmock_div0" => Class::Edge,
         // Of a string, which may be no number.
         "snowmock_null_if_zero" if are(DataType::is_string) => Class::Number,
-        // As the casts of a text that they stand for.
-        "snowmock_to_boolean" => Class::Number,
+        // As the casts of a text or a `FLOAT` that they stand for.
+        "snowmock_to_boolean" | "snowmock_float_to_number" => Class::Number,
         "snowmock_null_if_zero"
         | "snowmock_zero_if_null"
         | "snowmock_square"
-        | "snowmock_try_to_boolean" => Class::Plain,
+        | "snowmock_try_to_boolean"
+        // Rewrites a text, and fails on none.
+        | "snowmock_number_text" => Class::Plain,
         "snowmock_neg" | "snowmock_plus" if numbers => Class::Plain,
         _ if numbers && EDGE.contains(&name) => Class::Edge,
         "to_char"

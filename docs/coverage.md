@@ -2103,8 +2103,8 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`TO_CHAR , TO_VARCHAR`](https://docs.snowflake.com/en/sql-reference/functions/to_char) | Emulated |
 | [`TO_DATE , DATE`](https://docs.snowflake.com/en/sql-reference/functions/to_date) | Emulated |
 | [`TO_DECFLOAT`](https://docs.snowflake.com/en/sql-reference/functions/to_decfloat) | Not supported |
-| [`TO_DECIMAL , TO_NUMBER , TO_NUMERIC`](https://docs.snowflake.com/en/sql-reference/functions/to_decimal) | Not supported |
-| [`TO_DOUBLE`](https://docs.snowflake.com/en/sql-reference/functions/to_double) | Not supported |
+| [`TO_DECIMAL , TO_NUMBER , TO_NUMERIC`](https://docs.snowflake.com/en/sql-reference/functions/to_decimal) | Emulated |
+| [`TO_DOUBLE`](https://docs.snowflake.com/en/sql-reference/functions/to_double) | Emulated |
 | [`TO_FILE`](https://docs.snowflake.com/en/sql-reference/functions/to_file) | Not supported |
 | [`TO_GEOGRAPHY`](https://docs.snowflake.com/en/sql-reference/functions/to_geography) | Not supported |
 | [`TO_GEOMETRY`](https://docs.snowflake.com/en/sql-reference/functions/to_geometry) | Not supported |
@@ -2138,8 +2138,8 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`TRY_TO_BOOLEAN`](https://docs.snowflake.com/en/sql-reference/functions/try_to_boolean) | Emulated |
 | [`TRY_TO_DATE`](https://docs.snowflake.com/en/sql-reference/functions/try_to_date) | Emulated |
 | [`TRY_TO_DECFLOAT`](https://docs.snowflake.com/en/sql-reference/functions/try_to_decfloat) | Not supported |
-| [`TRY_TO_DECIMAL, TRY_TO_NUMBER, TRY_TO_NUMERIC`](https://docs.snowflake.com/en/sql-reference/functions/try_to_decimal) | Not supported |
-| [`TRY_TO_DOUBLE`](https://docs.snowflake.com/en/sql-reference/functions/try_to_double) | Not supported |
+| [`TRY_TO_DECIMAL, TRY_TO_NUMBER, TRY_TO_NUMERIC`](https://docs.snowflake.com/en/sql-reference/functions/try_to_decimal) | Emulated |
+| [`TRY_TO_DOUBLE`](https://docs.snowflake.com/en/sql-reference/functions/try_to_double) | Emulated |
 | [`TRY_TO_FILE`](https://docs.snowflake.com/en/sql-reference/functions/try_to_file) | Not supported |
 | [`TRY_TO_GEOGRAPHY`](https://docs.snowflake.com/en/sql-reference/functions/try_to_geography) | Not supported |
 | [`TRY_TO_GEOMETRY`](https://docs.snowflake.com/en/sql-reference/functions/try_to_geometry) | Not supported |
