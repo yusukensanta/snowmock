@@ -97,6 +97,7 @@ mod sized;
 mod stored;
 mod strict_nulls;
 mod sum;
+mod summaries;
 mod table;
 mod text_funcs;
 mod text_lengths;
@@ -1040,6 +1041,9 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     SessionContext::register_udaf(ctx, sum::function(sum::Use::Total));
     SessionContext::register_udaf(ctx, median::function());
     SessionContext::register_udaf(ctx, percentile::function());
+    for function in summaries::functions() {
+        SessionContext::register_udaf(ctx, function);
+    }
     for function in variance::functions()
         .into_iter()
         .chain(variance::deviations())

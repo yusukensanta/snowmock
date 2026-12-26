@@ -158,6 +158,10 @@ pub(crate) fn refuse_unknown(function: &mut Function) {
             *id = Ident::new(name);
         }
     }
+    // `GROUPING_ID` is another name for `GROUPING` with its arguments.
+    if id.value == "grouping_id" {
+        "grouping".clone_into(&mut id.value);
+    }
     // The engine has aggregates of these names, which Snowflake doesn't.
     let two_numbers = ["bit_and", "bit_or", "bit_xor"].contains(&id.value.as_str());
     let form = match (is_function(&id.value), &function.over) {

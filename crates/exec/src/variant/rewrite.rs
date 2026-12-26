@@ -84,7 +84,8 @@ fn ours(name: &str) -> bool {
 
 /// Whether `name` is an aggregate that makes an array or an object.
 fn collects(name: &str) -> bool {
-    name == ARRAY_AGG || name == OBJECT_AGG || name == array_union::NAME
+    let top = name == "approx_top_k";
+    name == ARRAY_AGG || name == OBJECT_AGG || name == array_union::NAME || top
 }
 
 /// Whether `name` is a function that puts its arguments in a value.
@@ -1109,6 +1110,8 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
                 )?;
             }
             Expr::AggregateFunction(f) if collects(f.func.name()) => {}
+            Expr::AggregateFunction(f) if crate::summaries::takes_values(f.func.name()) => {}
+            Expr::WindowFunction(w) if crate::summaries::takes_values(w.fun.name()) => {}
             Expr::AggregateFunction(f) if collecting::is_ours(f.func.name()) => {}
             Expr::WindowFunction(w) if collects(w.fun.name()) => {}
             Expr::WindowFunction(w)

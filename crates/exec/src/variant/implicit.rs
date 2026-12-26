@@ -310,8 +310,9 @@ fn aggregate_reads(name: &str) -> Option<As> {
     match name {
         "median" | "percentile_cont" => Some(As::Ordered),
         "sum" | "avg" | "stddev" | "stddev_pop" | "stddev_samp" | "var" | "var_pop"
-        | "var_samp" | "corr" | "covar_pop" | "covar_samp" => Some(As::Float),
-        "string_agg" | "listagg" => Some(As::Text),
+        | "var_samp" | "corr" | "covar_pop" | "covar_samp" | "skew" | "kurtosis"
+        | "approx_percentile" => Some(As::Float),
+        "string_agg" | "listagg" | "bitand_agg" | "bitor_agg" | "bitxor_agg" => Some(As::Text),
         _ => None,
     }
 }

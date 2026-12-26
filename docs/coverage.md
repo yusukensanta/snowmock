@@ -869,8 +869,8 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`APPLICATION_SPECIFICATION_STATUS_HISTORY`](https://docs.snowflake.com/en/sql-reference/functions/application_specification_status_history) | Not supported |
 | [`APPROXIMATE_JACCARD_INDEX`](https://docs.snowflake.com/en/sql-reference/functions/approximate_jaccard_index) | Not supported |
 | [`APPROXIMATE_SIMILARITY`](https://docs.snowflake.com/en/sql-reference/functions/approximate_similarity) | Not supported |
-| [`APPROX_COUNT_DISTINCT`](https://docs.snowflake.com/en/sql-reference/functions/approx_count_distinct) | Not supported |
-| [`APPROX_PERCENTILE`](https://docs.snowflake.com/en/sql-reference/functions/approx_percentile) | Not supported |
+| [`APPROX_COUNT_DISTINCT`](https://docs.snowflake.com/en/sql-reference/functions/approx_count_distinct) | Emulated |
+| [`APPROX_PERCENTILE`](https://docs.snowflake.com/en/sql-reference/functions/approx_percentile) | Emulated |
 | [`APPROX_PERCENTILE_ACCUMULATE`](https://docs.snowflake.com/en/sql-reference/functions/approx_percentile_accumulate) | Not supported |
 | [`APPROX_PERCENTILE_COMBINE`](https://docs.snowflake.com/en/sql-reference/functions/approx_percentile_combine) | Not supported |
 | [`APPROX_PERCENTILE_ESTIMATE`](https://docs.snowflake.com/en/sql-reference/functions/approx_percentile_estimate) | Not supported |
@@ -882,7 +882,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`APPROX_QUANTILE_80 (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_approx_quantile_80) | Not supported |
 | [`APPROX_QUANTILE_95 (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_approx_quantile_95) | Not supported |
 | [`APPROX_QUANTILE_99 (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_approx_quantile_99) | Not supported |
-| [`APPROX_TOP_K`](https://docs.snowflake.com/en/sql-reference/functions/approx_top_k) | Not supported |
+| [`APPROX_TOP_K`](https://docs.snowflake.com/en/sql-reference/functions/approx_top_k) | Emulated |
 | [`APPROX_TOP_K_ACCUMULATE`](https://docs.snowflake.com/en/sql-reference/functions/approx_top_k_accumulate) | Not supported |
 | [`APPROX_TOP_K_COMBINE`](https://docs.snowflake.com/en/sql-reference/functions/approx_top_k_combine) | Not supported |
 | [`APPROX_TOP_K_ESTIMATE`](https://docs.snowflake.com/en/sql-reference/functions/approx_top_k_estimate) | Not supported |
@@ -955,7 +955,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`BASE64_ENCODE`](https://docs.snowflake.com/en/sql-reference/functions/base64_encode) | Emulated |
 | [`BIND_VALUES`](https://docs.snowflake.com/en/sql-reference/functions/bind_values) | Not supported |
 | [`BITAND`](https://docs.snowflake.com/en/sql-reference/functions/bitand) | Emulated |
-| [`BITAND_AGG`](https://docs.snowflake.com/en/sql-reference/functions/bitand_agg) | Not supported |
+| [`BITAND_AGG`](https://docs.snowflake.com/en/sql-reference/functions/bitand_agg) | Emulated |
 | [`BITMAP_ABSOLUTE_POSITION`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_absolute_position) | Not supported |
 | [`BITMAP_AND`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_and) | Not supported |
 | [`BITMAP_AND_AGG`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_and_agg) | Not supported |
@@ -968,18 +968,21 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`BITMAP_TO_ARRAY`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_to_array) | Not supported |
 | [`BITNOT`](https://docs.snowflake.com/en/sql-reference/functions/bitnot) | Emulated |
 | [`BITOR`](https://docs.snowflake.com/en/sql-reference/functions/bitor) | Emulated |
-| [`BITOR_AGG`](https://docs.snowflake.com/en/sql-reference/functions/bitor_agg) | Not supported |
+| [`BITOR_AGG`](https://docs.snowflake.com/en/sql-reference/functions/bitor_agg) | Emulated |
 | [`BITSHIFTLEFT`](https://docs.snowflake.com/en/sql-reference/functions/bitshiftleft) | Emulated |
 | [`BITSHIFTRIGHT`](https://docs.snowflake.com/en/sql-reference/functions/bitshiftright) | Emulated |
 | [`BITXOR`](https://docs.snowflake.com/en/sql-reference/functions/bitxor) | Emulated |
-| [`BITXOR_AGG`](https://docs.snowflake.com/en/sql-reference/functions/bitxor_agg) | Not supported |
+| [`BITXOR_AGG`](https://docs.snowflake.com/en/sql-reference/functions/bitxor_agg) | Emulated |
 | [`BIT_AND`](https://docs.snowflake.com/en/sql-reference/functions/bitand) | Emulated |
+| [`BIT_AND_AGG`](https://docs.snowflake.com/en/sql-reference/functions/bitand_agg) | Emulated |
 | [`BIT_LENGTH`](https://docs.snowflake.com/en/sql-reference/functions/bit_length) | Works |
 | [`BIT_NOT`](https://docs.snowflake.com/en/sql-reference/functions/bitnot) | Emulated |
 | [`BIT_OR`](https://docs.snowflake.com/en/sql-reference/functions/bitor) | Emulated |
+| [`BIT_OR_AGG`](https://docs.snowflake.com/en/sql-reference/functions/bitor_agg) | Emulated |
 | [`BIT_SHIFTLEFT`](https://docs.snowflake.com/en/sql-reference/functions/bitshiftleft) | Emulated |
 | [`BIT_SHIFTRIGHT`](https://docs.snowflake.com/en/sql-reference/functions/bitshiftright) | Emulated |
 | [`BIT_XOR`](https://docs.snowflake.com/en/sql-reference/functions/bitxor) | Emulated |
+| [`BIT_XOR_AGG`](https://docs.snowflake.com/en/sql-reference/functions/bitxor_agg) | Emulated |
 | [`BLANK_COUNT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_blank_count) | Not supported |
 | [`BLANK_PERCENT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_blank_percent) | Not supported |
 | [`BOOLAND`](https://docs.snowflake.com/en/sql-reference/functions/booland) | Not supported |
@@ -1190,7 +1193,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`GREATEST`](https://docs.snowflake.com/en/sql-reference/functions/greatest) | Emulated |
 | [`GREATEST_IGNORE_NULLS`](https://docs.snowflake.com/en/sql-reference/functions/greatest_ignore_nulls) | Not supported |
 | [`GROUPING`](https://docs.snowflake.com/en/sql-reference/functions/grouping) | Works |
-| [`GROUPING_ID`](https://docs.snowflake.com/en/sql-reference/functions/grouping_id) | Not supported |
+| [`GROUPING_ID`](https://docs.snowflake.com/en/sql-reference/functions/grouping_id) | Emulated |
 | [`H3_CELL_TO_BOUNDARY`](https://docs.snowflake.com/en/sql-reference/functions/h3_cell_to_boundary) | Not supported |
 | [`H3_CELL_TO_CHILDREN`](https://docs.snowflake.com/en/sql-reference/functions/h3_cell_to_children) | Not supported |
 | [`H3_CELL_TO_CHILDREN_STRING`](https://docs.snowflake.com/en/sql-reference/functions/h3_cell_to_children_string) | Not supported |
@@ -1229,7 +1232,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`HEX_DECODE_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/hex_decode_binary) | Emulated |
 | [`HEX_DECODE_STRING`](https://docs.snowflake.com/en/sql-reference/functions/hex_decode_string) | Emulated |
 | [`HEX_ENCODE`](https://docs.snowflake.com/en/sql-reference/functions/hex_encode) | Emulated |
-| [`HLL`](https://docs.snowflake.com/en/sql-reference/functions/hll) | Not supported |
+| [`HLL`](https://docs.snowflake.com/en/sql-reference/functions/hll) | Emulated |
 | [`HLL_ACCUMULATE`](https://docs.snowflake.com/en/sql-reference/functions/hll_accumulate) | Not supported |
 | [`HLL_COMBINE`](https://docs.snowflake.com/en/sql-reference/functions/hll_combine) | Not supported |
 | [`HLL_ESTIMATE`](https://docs.snowflake.com/en/sql-reference/functions/hll_estimate) | Not supported |
@@ -1359,7 +1362,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`KS_TEST_LAST_FOUR_PERIODS (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_ks_test_last_four_periods) | Not supported |
 | [`KS_TEST_LAST_PERIOD (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_ks_test_last_period) | Not supported |
 | [`KS_TEST_LAST_TWO_PERIODS (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_ks_test_last_two_periods) | Not supported |
-| [`KURTOSIS`](https://docs.snowflake.com/en/sql-reference/functions/kurtosis) | Not supported |
+| [`KURTOSIS`](https://docs.snowflake.com/en/sql-reference/functions/kurtosis) | Emulated |
 | [`KURTOSIS (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_kurtosis) | Not supported |
 | [`LAG`](https://docs.snowflake.com/en/sql-reference/functions/lag) | Works |
 | [`LAST_DAY`](https://docs.snowflake.com/en/sql-reference/functions/last_day) | Not supported |
@@ -1668,7 +1671,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SIGN`](https://docs.snowflake.com/en/sql-reference/functions/sign) | Emulated |
 | [`SIN`](https://docs.snowflake.com/en/sql-reference/functions/sin) | Works |
 | [`SINH`](https://docs.snowflake.com/en/sql-reference/functions/sinh) | Works |
-| [`SKEW`](https://docs.snowflake.com/en/sql-reference/functions/skew) | Not supported |
+| [`SKEW`](https://docs.snowflake.com/en/sql-reference/functions/skew) | Emulated |
 | [`SKEW (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_skew) | Not supported |
 | [`SOUNDEX`](https://docs.snowflake.com/en/sql-reference/functions/soundex) | Emulated |
 | [`SOUNDEX_P123`](https://docs.snowflake.com/en/sql-reference/functions/soundex_p123) | Not supported |
