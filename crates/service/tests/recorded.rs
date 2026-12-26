@@ -246,6 +246,7 @@ recorded! {
     identity
     insert_by_name
     insert_overwrite_and_truncate
+    lateral_having
     merge_by_name
     merge_clauses
     merge_duplicates

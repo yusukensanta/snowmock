@@ -121,6 +121,8 @@ pub(crate) fn literal(v: &Variable) -> SfResult<BindLiteral> {
         text: Some(text),
         ty: ty.to_string(),
     };
+    // No format of the session applies to these.
+    let own = |text: String| format!("{}{text}", snowmock_exec::OWN_TEXT);
     Ok(match &v.value {
         Value::Null => BindLiteral::Null,
         Value::Boolean(b) => BindLiteral::Boolean(*b),
@@ -129,11 +131,11 @@ pub(crate) fn literal(v: &Variable) -> SfResult<BindLiteral> {
         Value::Float(f) if f.is_finite() => cast(format!("{f:?}"), "FLOAT"),
         Value::Float(_) => return Err(SfError::not_supported("a non-finite FLOAT variable")),
         Value::Number { unscaled, scale } => BindLiteral::Number(number_text(*unscaled, *scale)),
-        Value::Date(days) => cast(civil::date_text(*days), "DATE"),
-        Value::Time(nanos) => cast(civil::time_text(*nanos), "TIME(9)"),
-        Value::TimestampNtz(nanos) => cast(civil::timestamp_text(*nanos), "TIMESTAMP_NTZ(9)"),
+        Value::Date(days) => cast(own(civil::date_text(*days)), "DATE"),
+        Value::Time(nanos) => cast(own(civil::time_text(*nanos)), "TIME(9)"),
+        Value::TimestampNtz(nanos) => cast(own(civil::timestamp_text(*nanos)), "TIMESTAMP_NTZ(9)"),
         Value::TimestampLtz(nanos) => cast(
-            format!("{} +0000", civil::timestamp_text(*nanos)),
+            own(format!("{} +0000", civil::timestamp_text(*nanos))),
             "TIMESTAMP_LTZ(9)",
         ),
         Value::TimestampTz {
@@ -144,12 +146,12 @@ pub(crate) fn literal(v: &Variable) -> SfResult<BindLiteral> {
             let sign = if *offset_minutes < 0 { '-' } else { '+' };
             let minutes = offset_minutes.unsigned_abs();
             cast(
-                format!(
+                own(format!(
                     "{} {sign}{:02}:{:02}",
                     civil::timestamp_text(local),
                     minutes / 60,
                     minutes % 60
-                ),
+                )),
                 "TIMESTAMP_TZ(9)",
             )
         }

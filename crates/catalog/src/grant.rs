@@ -279,6 +279,22 @@ pub(crate) fn dropped_container(grants: &mut Vec<Grant>, database: &str, schema:
     grants.retain(|g| !inside(&g.on, database, schema));
 }
 
+/// An object that can come back (`UNDROP`) is dropped: [`dropped`], and the grants that
+/// were on it.
+pub(crate) fn set_aside(grants: &mut Vec<Grant>, key: &ObjectKey) -> Vec<Grant> {
+    let on_it = |g: &&Grant| matches!(&g.on, Securable::Object(k) if k == key);
+    let kept = grants.iter().filter(on_it).cloned().collect();
+    dropped(grants, key);
+    kept
+}
+
+/// An object is back (`UNDROP`), with the grants of [`set_aside`]: they replace what is
+/// on its name, which a `GRANT` could have left while it was dropped.
+pub(crate) fn restored(grants: &mut Vec<Grant>, key: &ObjectKey, kept: Vec<Grant>) {
+    grants.retain(|g| !matches!(&g.on, Securable::Object(k) if k == key));
+    add_all(grants, kept);
+}
+
 /// An object is gone: so are the grants on it. With a role go the grants to
 /// it, and with a user the roles granted to the user.
 pub fn dropped(grants: &mut Vec<Grant>, key: &ObjectKey) {
