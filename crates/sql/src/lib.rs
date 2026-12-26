@@ -86,8 +86,8 @@ use snowmock_core::{SfError, SfResult, SfType, Value};
 use sqlparser::ast::Statement;
 
 pub use calls::{
-    CallValue, Filling, FunctionBody, FunctionCall, PROBE, constant_type_of, default_calls,
-    function_body, is_script, with_default_calls,
+    CallValue, Filling, FunctionBody, FunctionCall, PROBE, TABLE_FUNCTION, constant_type_of,
+    default_calls, function_body, is_query_in_brackets, is_script, with_default_calls,
 };
 pub use cluster::{ClusterKey, KeyColumn, TableOptions};
 pub use ddl::duplicate_column;
@@ -1609,7 +1609,10 @@ mod tests {
         };
         let facts = properties
             .iter()
-            .filter(|(k, _)| *k != snowmock_catalog::routine::PARAMETERS)
+            .filter(|(k, _)| {
+                use snowmock_catalog::routine::{COLUMNS, PARAMETERS};
+                ![COLUMNS, PARAMETERS].contains(&k.as_str())
+            })
             .filter_map(|(k, v)| Some(format!("{}={v}", k.strip_prefix("snowmock.")?)));
         (facts.collect(), comment)
     }

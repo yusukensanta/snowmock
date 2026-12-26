@@ -123,7 +123,7 @@ References: [POSITION](https://docs.snowflake.com/en/sql-reference/functions/pos
 - A `TIMESTAMP_LTZ` or `TIMESTAMP_TZ` as text in `POSITION`, `ASCII`, `STARTSWITH`, `ENDSWITH`, `CONTAINS`, `EDITDISTANCE` and the regular expression functions fails with `SNOWMOCK-0001`; write `::VARCHAR` around a `TIMESTAMP_LTZ`.
 - `FACTORIAL` of a `VARIANT` that is no number names `REAL` in its `100071`, on Snowflake `FIXED`.
 - Errors that quote an argument (`001015`, `002064`) show an expression in the engine's form.
-- A function that Snowflake has and snowmock lacks fails with `002139` too, and is named instead of the unknown one around it. An unknown table function (`TABLE(FOO(1))`) fails with `SNOWMOCK-0001`, on Snowflake with `002142`.
+- A function that Snowflake has and snowmock lacks fails with `002139` too, and is named instead of the unknown one around it. An unknown table function (`TABLE(FOO(1))`) is `002142`, but one of `INFORMATION_SCHEMA` or `SNOWFLAKE` is `SNOWMOCK-0001`.
 
 ## Try it
 

@@ -241,6 +241,7 @@ impl VisitorMut for Normalize<'_> {
         for from in &mut select.from {
             canon_using(from);
             flatten::joins(from);
+            crate::calls::joins(from);
         }
         functions::refuse_row(select);
         ControlFlow::Continue(())
@@ -260,8 +261,12 @@ impl VisitorMut for Normalize<'_> {
         {
             canon_using(table_with_joins);
             flatten::joins(table_with_joins);
+            crate::calls::joins(table_with_joins);
         }
         name_values_columns(factor, &mut self.values_seen);
+        if self.calls {
+            crate::calls::mark_table(factor);
+        }
         self.is_table = matches!(
             factor,
             TableFactor::TableFunction {
@@ -330,6 +335,9 @@ impl VisitorMut for Normalize<'_> {
                     canon_name(table);
                 }
                 let is_table = std::mem::take(&mut self.is_table);
+                if crate::calls::is_marked(f) {
+                    return ControlFlow::Continue(());
+                }
                 if is_table || !self.calls || !crate::calls::mark(f) {
                     functions::refuse_unknown(f);
                 }

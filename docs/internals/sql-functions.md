@@ -1,6 +1,6 @@
 # Functions written in SQL (fidelity L2)
 
-Calls of scalar functions that `CREATE FUNCTION … AS '<expression or query>'` made. The statements behind every rule here were recorded on Snowflake on 2026-12-26 (#659); most of them run again in `crates/service/tests/recorded_functions.rs`.
+Calls of the scalar and table functions that `CREATE FUNCTION … AS '<expression or query>'` made. The statements behind every rule here were recorded on Snowflake on 2026-12-26 (#659); most of them run again in `crates/service/tests/recorded_functions.rs`.
 
 ## How Snowflake does it
 
@@ -31,9 +31,17 @@ Calls of scalar functions that `CREATE FUNCTION … AS '<expression or query>'` 
 
 **A column's `DEFAULT`** gets the body when the table is created: `DEFAULT f(1)` is stored as `1 + 1`, and replacing the function changes nothing. `ALTER TABLE … ADD COLUMN` takes no such default (`002263`).
 
+**Table functions** (`RETURNS TABLE (…)`), called as `TABLE(f(…))` or `LATERAL f(…)`, follow stricter rules:
+
+- **The body's columns are cast to the declared types**, so `SELECT a / 3` in a `NUMBER(5,1)` column is `0.3`, and text that is too long for its column fails (`100078`). They have the declared names; the function's name is the alias when there is none.
+- **An argument isn't converted at all.** It has to be of the parameter's type family and scale: `1` for a `NUMBER(4,1)`, `1.6` for an `INT`, `'2'` for a number and an untyped `NULL` are all `001044`. Names and defaults work as for scalar functions, but not named and positional arguments in one call (`000943`).
+- An argument can read the tables before the call in the `FROM`. `JOIN TABLE(f(t.a))` needs no `ON`.
+- The body has to be a query (`090209`) with as many columns as declared (`090212`), each of the declared family (`090210`). A name can't be declared twice (`090211`).
+- A scalar and a table function can share a name with other argument types. An unknown one is `002142`, or `002143` with a schema in its name; a scalar function in `TABLE(…)` and a table function in an expression are unknown too.
+
 **Wrong calls**: `001044` for argument types that no overload takes and for too few arguments, `000939` for too many, `000944` for names that no overload has, `000942` for a name given twice, `000953` for an argument without a name after one with.
 
-References: [CREATE FUNCTION](https://docs.snowflake.com/en/sql-reference/sql/create-function), [Scalar SQL UDFs](https://docs.snowflake.com/en/developer-guide/udf/sql/udf-sql-scalar-functions), [Overloading](https://docs.snowflake.com/en/developer-guide/udf-stored-procedure-naming-conventions).
+References: [Tabular SQL UDFs](https://docs.snowflake.com/en/developer-guide/udf/sql/udf-sql-tabular-functions), [CREATE FUNCTION](https://docs.snowflake.com/en/sql-reference/sql/create-function), [Scalar SQL UDFs](https://docs.snowflake.com/en/developer-guide/udf/sql/udf-sql-scalar-functions), [Overloading](https://docs.snowflake.com/en/developer-guide/udf-stored-procedure-naming-conventions).
 
 ## How snowmock does it
 
@@ -46,7 +54,8 @@ References: [CREATE FUNCTION](https://docs.snowflake.com/en/sql-reference/sql/cr
    - The overload is picked, the arguments get their casts, and the body takes the place of the call.
    This happens after [views](views-and-ctas.md) were put in, which name functions in their own schema, and before the tables are loaded, so a body's tables are found like the statement's.
 4. **Keep names apart** (`Apart` in `calls.rs`). A body is an expression over its parameters, so without a query it has no other names. In a body with a query, every name gets a suffix, and each table is read through a subquery that renames its columns. So `f(a)` over a table with a column `a` can't be taken for the column `a` of a table in the body, nor can a name of the body be found in the statement around it.
-5. **Defaults of columns** are replaced in the text of the default (`expand_default`), when the table is created.
+5. **Table functions** become a subquery in the `FROM`, with the casts in its SELECT list, or around the body where that has a grouping, an order or the like. It is `LATERAL` if an argument has a column. The engine plans such a one only if the outer columns are in its `WHERE`; for a body without a table, `variant/lateral.rs` computes it on the row beside it.
+6. **Defaults of columns** are replaced in the text of the default (`expand_default`), when the table is created.
 
 ## Differences
 
@@ -55,14 +64,17 @@ References: [CREATE FUNCTION](https://docs.snowflake.com/en/sql-reference/sql/cr
 - **Several arguments and several overloads.** Where one overload takes one argument better and another overload another argument, Snowflake adds up costs that aren't known. Such a call is `SNOWMOCK-0001`; a cast of the arguments helps.
 - **An argument with a new value each time that the body reads twice** (`f(UUID_STRING())` with `a || a`) is `SNOWMOCK-0001`: the engine would compute two values.
 - **Scripts.** Snowflake takes a block of Snowflake Scripting as the body (`BEGIN RETURN a + 1; END`), and then casts arguments and result. Such a function can be created, and its call is `SNOWMOCK-0001` (#660).
-- **A query in a body** can't have a table function other than `FLATTEN` and `SPLIT_TO_TABLE`, `SAMPLE`, a `WINDOW` clause, a wildcard with options or as an argument, or a view of `INFORMATION_SCHEMA` (`SNOWMOCK-0001` when it is called). Sequences, staged files and lambdas aren't supported in any body, nor is a constant argument as the place of an item in an `ORDER BY`.
+- **A query in a body** can't have one of Snowflake's table functions other than `FLATTEN` and `SPLIT_TO_TABLE`, `SAMPLE`, `DUAL`, `DIRECTORY(@stage)`, a wildcard with options or as an argument, or a view of `INFORMATION_SCHEMA` (`SNOWMOCK-0001` when it is called). Sequences, staged files and lambdas aren't supported in any body, nor is a constant argument as the place of an item in an `ORDER BY`.
 - **A `SELECT DISTINCT` in a subquery of a body** is `SNOWMOCK-0001` when an argument is a column: the engine would give rows twice.
 - **A correlated query** that Snowflake refuses (`002031`) can work here, and one that the engine can't plan fails with `SNOWMOCK-0001`.
 - **A column's `DEFAULT`** takes functions with constants as arguments and an expression without calls of other functions as their body. The default is shown as the body is written, where Snowflake adds brackets (`1 + (10 * 2)`).
 - A function that a version up to v0.14.13 stored has no types of its parameters: its call is `SNOWMOCK-0001` until it is created again.
 - `090207` names a query with several columns `ROW` without their types. The place in an error's text is often not Snowflake's.
 - A call inside more than 50 others, a statement with more than 1000 calls, and one that the bodies make larger by more than 20,000 expressions are `SNOWMOCK-0001`. Snowflake's limits aren't recorded.
-- Table functions (`RETURNS TABLE`) can be created and not yet called.
+- **A table function with columns of other tables as arguments** works if its body is one SELECT that uses them in its `WHERE`, or has no table. With them in the SELECT list beside a table, next to a subquery in the `WHERE`, with `GROUP BY`, aggregates, `DISTINCT`, `ORDER BY`, `UNION` or `WITH`, it is `SNOWMOCK-0001`, as it is inside a subquery of an expression. With constants as arguments all of these work.
+- `LEFT JOIN TABLE(f(t.a)) ON TRUE` works here and is `002031` on Snowflake. Two calls of one function without an alias are `SNOWMOCK-0001` instead of `002027`.
+- A body that starts with a bracket and is more than that query (`(SELECT 1) UNION ALL (SELECT 2)`) can be created, and its call fails with a syntax error.
+- A table function that calls itself can be created, and its call fails.
 
 ## Try it
 
