@@ -31,12 +31,14 @@ pub(super) fn is_ours(name: &str) -> bool {
 
 /// The functions to register in every engine session.
 pub(super) fn functions() -> [ScalarUDF; 2] {
-    [false, true].map(|strtok| {
-        ScalarUDF::from(Split {
-            strtok,
-            signature: Signature::any(3, Volatility::Immutable),
-            next: Arc::new(AtomicI64::new(1)),
-        })
+    [SPLIT, STRTOK].map(function)
+}
+
+pub(super) fn function(name: &str) -> ScalarUDF {
+    ScalarUDF::from(Split {
+        strtok: name == STRTOK,
+        signature: Signature::any(3, Volatility::Immutable),
+        next: Arc::new(AtomicI64::new(1)),
     })
 }
 

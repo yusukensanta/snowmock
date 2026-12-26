@@ -55,7 +55,7 @@ use super::functions::{
 };
 use super::implicit::{self, As, comparison, read_variant, sides, with_binary};
 use super::object_agg::OBJECT_AGG;
-use super::{arrays, as_number, extreme, gives_lists, path};
+use super::{arrays, as_number, counting, extreme, gives_lists, path};
 use crate::ltz::{input_schema, map_named};
 use crate::timestamp_tz::is_timestamp_tz;
 use crate::{literal, mixed_bytes, sized};
@@ -513,6 +513,12 @@ fn resolve(mut expr: Expr, schema: &DFSchema, zone: &str) -> Result<Transformed<
             changed |= set_zone(f, zone);
             if takes_values(f.func.name()) {
                 changed |= instants(&mut f.args, schema, zone)?;
+            }
+            let of_seq =
+                |e: &Expr| matches!(e, Expr::Literal(v, _) if v.try_as_str() == Some(Some("SEQ")));
+            if gives_lists(f.func.name()) && f.args.last().is_some_and(of_seq) {
+                f.func = Arc::new(counting(f.func.name()));
+                changed = true;
             }
             if prints(f.func.name()) {
                 changed |= shown_in(&mut f.args, schema, zone)?;

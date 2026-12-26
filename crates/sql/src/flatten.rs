@@ -247,8 +247,8 @@ struct Copied;
 impl sqlparser::ast::Visitor for Copied {
     type Break = ();
 
-    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-        if Which::any_in(&query.to_string()) {
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        if call_of(factor).is_some() {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
@@ -257,6 +257,8 @@ impl sqlparser::ast::Visitor for Copied {
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
         match expr {
+            // A call that is rewritten already.
+            _ if is_column(expr) => ControlFlow::Break(()),
             Expr::Value(value) => match &value.value {
                 Value::Placeholder(name) if name == "?" => ControlFlow::Break(()),
                 _ => ControlFlow::Continue(()),

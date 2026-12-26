@@ -1056,3 +1056,47 @@ fn split_to_table_gives_a_row_for_each_part() {
         assert_eq!(answer(&svc, &t, &sql), want, "{sql}");
     }
 }
+
+/// Recorded 2026-12-26.
+#[test]
+fn seq_numbers_the_input_of_each_call() {
+    check(&[
+        (
+            "create table my_split_to_table (id int, s varchar, v variant)",
+            "Table MY_SPLIT_TO_TABLE successfully created.",
+        ),
+        (
+            "insert into my_split_to_table select column1, column2, split(column2, ',') from values (1, 'a,b'), (2, 'c'), (3, 'd,b')",
+            "Number { unscaled: 3, scale: 0 }",
+        ),
+        (
+            "select a.seq::varchar, b.seq::varchar from table(split_to_table('a,b', ',')) a, table(split_to_table('c', ',')) b",
+            "1|1;1|1",
+        ),
+        (
+            "select a.seq::varchar, b.seq::varchar from table(flatten([1, 2])) a, table(flatten([3])) b",
+            "1|1;1|1",
+        ),
+        (
+            "select t.id::varchar, a.seq::varchar, u.seq::varchar, u.value from my_split_to_table t, lateral split_to_table(t.s, ',') a, lateral split_to_table(a.value, ',') u order by 1, 2, 3",
+            "1|1|1|a;1|1|2|b;2|2|3|c;3|3|4|d;3|3|5|b",
+        ),
+        (
+            "select t.id::varchar, a.seq::varchar, u.seq::varchar from my_split_to_table t, lateral flatten(split(t.s, ',')) a, lateral flatten(array_construct(a.value)) u order by 1, 2, 3",
+            "1|1|1;1|1|2;2|2|3;3|3|4;3|3|5",
+        ),
+        // Only a call can't be in the input of a FLATTEN, not a name like it.
+        (
+            "select f.value::varchar from table(flatten(input => (select v from my_split_to_table where id = 1))) f",
+            "a;b",
+        ),
+        (
+            "select f.value::varchar from table(flatten(input => (select parse_json('[\"flatten\"]')))) f",
+            "flatten",
+        ),
+        (
+            "select id from my_split_to_table t where exists (select 1 from table(split_to_table(t.s, ',')) x where x.value = 'b')",
+            "002031 SQL compilation error:\nUnsupported subquery type cannot be evaluated",
+        ),
+    ]);
+}

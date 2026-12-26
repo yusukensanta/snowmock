@@ -43,6 +43,7 @@ use arrow::array::timezone::Tz;
 use arrow::array::{Array, ArrayRef, AsArray, StringArray, StructArray};
 use arrow::datatypes::{DataType, Field, Fields};
 use datafusion::error::DataFusionError;
+use datafusion::logical_expr::ScalarUDF;
 use datafusion::logical_expr::planner::ExprPlanner;
 use datafusion::prelude::{DataFrame, SessionContext};
 use snowmock_core::{SfError, SfResult, SfType};
@@ -53,6 +54,16 @@ pub(crate) use rewrite::rewrite;
 /// in a `FROM` clause.
 fn gives_lists(name: &str) -> bool {
     name == flatten::FLATTEN || split_to_table::is_ours(name)
+}
+
+/// The function `name`, one of those, with a counter of its own: `SEQ` numbers
+/// the input rows of each call from 1 (recorded 2026-12-26).
+fn counting(name: &str) -> ScalarUDF {
+    if name == flatten::FLATTEN {
+        flatten::function()
+    } else {
+        split_to_table::function(name)
+    }
 }
 
 use json::Json;
