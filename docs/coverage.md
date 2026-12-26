@@ -1006,8 +1006,8 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`COMPRESS`](https://docs.snowflake.com/en/sql-reference/functions/compress) | Not supported |
 | [`CONCAT , \|\|`](https://docs.snowflake.com/en/sql-reference/functions/concat) | Emulated |
 | [`CONCAT_WS`](https://docs.snowflake.com/en/sql-reference/functions/concat_ws) | Emulated |
-| [`CONDITIONAL_CHANGE_EVENT`](https://docs.snowflake.com/en/sql-reference/functions/conditional_change_event) | Not supported |
-| [`CONDITIONAL_TRUE_EVENT`](https://docs.snowflake.com/en/sql-reference/functions/conditional_true_event) | Not supported |
+| [`CONDITIONAL_CHANGE_EVENT`](https://docs.snowflake.com/en/sql-reference/functions/conditional_change_event) | Emulated |
+| [`CONDITIONAL_TRUE_EVENT`](https://docs.snowflake.com/en/sql-reference/functions/conditional_true_event) | Emulated |
 | [`CONTAINS`](https://docs.snowflake.com/en/sql-reference/functions/contains) | Works |
 | [`CONTAINS_SPACES_COUNT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_contains_spaces_count) | Not supported |
 | [`CONTAINS_SPACES_PERCENT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_contains_spaces_percent) | Not supported |
@@ -1577,7 +1577,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`RANDOM`](https://docs.snowflake.com/en/sql-reference/functions/random) | Wrong results |
 | [`RANDSTR`](https://docs.snowflake.com/en/sql-reference/functions/randstr) | Not supported |
 | [`RANK`](https://docs.snowflake.com/en/sql-reference/functions/rank) | Works |
-| [`RATIO_TO_REPORT`](https://docs.snowflake.com/en/sql-reference/functions/ratio_to_report) | Not supported |
+| [`RATIO_TO_REPORT`](https://docs.snowflake.com/en/sql-reference/functions/ratio_to_report) | Emulated |
 | [`REDUCE`](https://docs.snowflake.com/en/sql-reference/functions/reduce) | Not supported |
 | [`REFERENTIAL_INTEGRITY_COUNT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_referential_integrity_count) | Not supported |
 | [`REGEXP_COUNT`](https://docs.snowflake.com/en/sql-reference/functions/regexp_count) | Works |

@@ -347,8 +347,8 @@
 - { id: 'fn.compress', kind: function, name: 'COMPRESS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/compress', level: L0, crate: null }
 - { id: 'fn.concat', kind: function, name: 'CONCAT , `||`', docs: 'https://docs.snowflake.com/en/sql-reference/functions/concat', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.concat_ws', kind: function, name: 'CONCAT_WS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/concat_ws', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
-- { id: 'fn.conditional_change_event', kind: function, name: 'CONDITIONAL_CHANGE_EVENT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/conditional_change_event', level: L0, crate: null }
-- { id: 'fn.conditional_true_event', kind: function, name: 'CONDITIONAL_TRUE_EVENT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/conditional_true_event', level: L0, crate: null }
+- { id: 'fn.conditional_change_event', kind: function, name: 'CONDITIONAL_CHANGE_EVENT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/conditional_change_event', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
+- { id: 'fn.conditional_true_event', kind: function, name: 'CONDITIONAL_TRUE_EVENT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/conditional_true_event', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
 - { id: 'fn.contains', kind: function, name: 'CONTAINS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/contains', level: L0, measured: same, crate: null }
 - { id: 'fn.convert_timezone', kind: function, name: 'CONVERT_TIMEZONE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/convert_timezone', level: L0, crate: null }
 - { id: 'fn.copy_history', kind: function, name: 'COPY_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/copy_history', level: L0, crate: null }
@@ -1028,7 +1028,7 @@
 - { id: 'fn.random', kind: function, name: 'RANDOM', docs: 'https://docs.snowflake.com/en/sql-reference/functions/random', level: L0, measured: differs, crate: null }
 - { id: 'fn.randstr', kind: function, name: 'RANDSTR', docs: 'https://docs.snowflake.com/en/sql-reference/functions/randstr', level: L0, crate: null }
 - { id: 'fn.rank', kind: function, name: 'RANK', docs: 'https://docs.snowflake.com/en/sql-reference/functions/rank', level: L0, measured: same, crate: null }
-- { id: 'fn.ratio_to_report', kind: function, name: 'RATIO_TO_REPORT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/ratio_to_report', level: L0, crate: null }
+- { id: 'fn.ratio_to_report', kind: function, name: 'RATIO_TO_REPORT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/ratio_to_report', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
 - { id: 'fn.reduce', kind: function, name: 'REDUCE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/reduce', level: L0, crate: null }
 - { id: 'fn.regexp', kind: function, name: '[ NOT ] REGEXP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/regexp', level: L0, crate: null }
 - { id: 'fn.regexp_count', kind: function, name: 'REGEXP_COUNT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/regexp_count', level: L0, measured: same, crate: null }

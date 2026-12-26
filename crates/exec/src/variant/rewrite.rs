@@ -58,7 +58,7 @@ use super::object_agg::OBJECT_AGG;
 use super::{array_union, arrays, as_number, counting, extreme, gives_lists, path};
 use crate::ltz::{input_schema, map_named};
 use crate::timestamp_tz::is_timestamp_tz;
-use crate::{collecting, literal, mixed_bytes, sized};
+use crate::{collecting, events, literal, mixed_bytes, sized};
 
 /// Engine functions that hand a value on as it is: the INSERT's wrapper of a
 /// cell, and the marks of a length, a scale or nullability on a conditional.
@@ -1108,7 +1108,8 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
             Expr::AggregateFunction(f) if collects(f.func.name()) => {}
             Expr::AggregateFunction(f) if collecting::is_ours(f.func.name()) => {}
             Expr::WindowFunction(w) if collects(w.fun.name()) => {}
-            Expr::WindowFunction(w) if collecting::is_ours(w.fun.name()) => {}
+            Expr::WindowFunction(w)
+                if collecting::is_ours(w.fun.name()) || events::is_ours(w.fun.name()) => {}
             Expr::Case(case) => {
                 if let Some(operand) = &case.expr
                     && kind(operand, schema)?.is_some()

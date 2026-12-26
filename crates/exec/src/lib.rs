@@ -34,6 +34,7 @@ mod date_trunc;
 mod decimal_step;
 mod decode;
 mod detect;
+mod events;
 mod exact_statistics;
 mod format_funcs;
 mod formats;
@@ -902,6 +903,9 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     SessionContext::register_udaf(ctx, average::function());
     SessionContext::register_udaf(ctx, sum::function(sum::Use::Total));
     SessionContext::register_udaf(ctx, median::function());
+    for function in events::functions() {
+        SessionContext::register_udwf(ctx, function);
+    }
     for function in collecting::functions() {
         SessionContext::register_udaf(ctx, function);
     }

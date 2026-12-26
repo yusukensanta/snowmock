@@ -40,7 +40,7 @@ use snowmock_core::SfError;
 use crate::ltz::{input_schema, map_named};
 use crate::timestamp_tz::is_timestamp_tz;
 use crate::variant::{self, Kind};
-use crate::{mixed_bytes, sized};
+use crate::{events, mixed_bytes, sized};
 
 const LISTAGG: &str = "snowmock_listagg";
 const PERCENTILE_DISC: &str = "snowmock_percentile_disc";
@@ -149,6 +149,10 @@ pub(crate) fn prepare(plan: LogicalPlan) -> Result<LogicalPlan> {
                 if name == variant::ARRAY_UNION_AGG {
                     variant::check_array_union(args, &schema)?;
                 }
+                if name == events::TRUE {
+                    let changed = condition(&mut args[0], &schema)?;
+                    return Ok(Transformed::new_transformed(expr, changed));
+                }
                 let Some(which) = Which::of(&name) else {
                     return Ok(Transformed::no(expr));
                 };
@@ -250,22 +254,24 @@ fn arguments(which: Which, args: &mut [Expr], schema: &DFSchema) -> Result<bool>
             _ => Ok(false),
         },
         Which::PercentileDisc => percentile_arguments(args, &ty, schema),
-        Which::And | Which::Or | Which::Xor => {
-            if ty.is_floating() || ty.is_temporal() || is_timestamp_tz(&ty) || container {
-                let shown = mixed_bytes::written(first);
-                return Err(compile(
-                    "001007",
-                    "22023",
-                    &format!("invalid type [TO_BOOLEAN({shown})] for parameter 'TO_BOOLEAN'"),
-                ));
-            }
-            if ty == DataType::Boolean {
-                return Ok(false);
-            }
-            read_as(&mut args[0], DataType::Boolean);
-            Ok(true)
-        }
+        Which::And | Which::Or | Which::Xor => condition(&mut args[0], schema),
     }
+}
+
+/// Reads `value` as `TO_BOOLEAN` does. Whether that changed it.
+fn condition(value: &mut Expr, schema: &DFSchema) -> Result<bool> {
+    let ty = value.get_type(schema)?;
+    let container = matches!(Kind::of(&ty), Some(Kind::Array | Kind::Object));
+    if ty.is_floating() || ty.is_temporal() || is_timestamp_tz(&ty) || container {
+        let shown = mixed_bytes::written(value);
+        let what = format!("invalid type [TO_BOOLEAN({shown})] for parameter 'TO_BOOLEAN'");
+        return Err(compile("001007", "22023", &what));
+    }
+    if ty == DataType::Boolean {
+        return Ok(false);
+    }
+    read_as(value, DataType::Boolean);
+    Ok(true)
 }
 
 /// `001015` unless the argument at `place` reads no row.

@@ -602,3 +602,113 @@ fn they_work_where_other_aggregates_do() {
         ),
     ]);
 }
+
+#[test]
+fn ratio_to_report_is_a_share_of_the_sum() {
+    const NUMBERS: &str = "from (select g, n, ratio_to_report(n) over () x, ratio_to_report(n) over (partition by g) y, ratio_to_report(d) over () z from ag) order by g, n";
+    let (svc, token) = session();
+    let sql = format!("select g, n, x::varchar, y::varchar, z::varchar {NUMBERS}");
+    assert_eq!(
+        answer(&svc, &token, &sql),
+        "1|1|0.062500|0.166667|0.12676056;1|2|0.125000|0.333333|0.08450704;1|3|0.187500|0.500000|-;2|-|-|-|-;3|5|0.312500|0.500000|0.39436620;3|5|0.312500|0.500000|0.39436620"
+    );
+    let sql = "select ratio_to_report(n) over () a, ratio_to_report(d) over () b, ratio_to_report(f) over () c, ratio_to_report(1::number(38,0)) over () d from ag";
+    let out = svc.execute(&token, sql).unwrap();
+    let types: Vec<String> = out.columns.iter().map(|c| c.ty.to_string()).collect();
+    assert_eq!(
+        types.join("|"),
+        "NUMBER(38,6)|NUMBER(11,8)|FLOAT|NUMBER(38,6)"
+    );
+    check(&[
+        (
+            "select ratio_to_report(column1) over () x from values (0), (0)",
+            "-;-",
+        ),
+        (
+            "select ratio_to_report(column1) over () x from values (-1), (1)",
+            "-;-",
+        ),
+        (
+            "select ratio_to_report(n) over (order by n) = ratio_to_report(n) over () x from ag where g = 1",
+            "T;T;T",
+        ),
+        (
+            "select g, (ratio_to_report(sum(n)) over ())::varchar x from ag group by g order by g",
+            "1|0.375000;2|-;3|0.625000",
+        ),
+        (
+            "select ratio_to_report(parse_json(column1)) over () x from values ('1'), ('3')",
+            "Float(0.25);Float(0.75)",
+        ),
+        (
+            "select ratio_to_report(n) x from ag",
+            "002064 SQL compilation error:\nMissing window specification for function [RATIO_TO_REPORT(N)].",
+        ),
+        (
+            "select ratio_to_report() over () x from ag",
+            "000938 SQL compilation error: error line 1 at position 7\nnot enough arguments for function [SUM()], expected 1, got 0",
+        ),
+    ]);
+}
+
+#[test]
+fn conditional_events_count_rows_in_order() {
+    check(&[
+        (
+            "select g, n, conditional_true_event(n > 1) over (order by g, n) x from ag order by g, n, x",
+            "1|1|0;1|2|1;1|3|2;2|-|2;3|5|3;3|5|4",
+        ),
+        (
+            "select g, n, conditional_true_event(b) over (partition by g order by n) x from ag order by g, n, x",
+            "1|1|0;1|2|1;1|3|1;2|-|0;3|5|1;3|5|2",
+        ),
+        (
+            "select column1 c, conditional_true_event(column2) over (order by column1) x from values (1, true), (2, false), (3, true), (4, null), (5, true) order by 1",
+            "1|1;2|1;3|2;4|2;5|3",
+        ),
+        (
+            "select max(x), min(x) from (select conditional_true_event(n) over (order by g, n) x from ag)",
+            "5|1",
+        ),
+        (
+            "select max(x), min(x) from (select conditional_true_event('true') over (order by g, n) x from ag)",
+            "6|1",
+        ),
+        (
+            "select max(x), min(x) from (select conditional_true_event(null) over (order by g, n) x from ag)",
+            "0|0",
+        ),
+        (
+            "select column1 c, column2 v, conditional_change_event(column2) over (order by column1) x from values (1, 1), (2, 1), (3, null), (4, 1), (5, 2), (6, null), (7, null), (8, 2), (9, 1) order by 1",
+            "1|1|0;2|1|0;3|-|0;4|1|0;5|2|1;6|-|1;7|-|1;8|2|1;9|1|2",
+        ),
+        (
+            "select column1 c, conditional_change_event(parse_json(column2)) over (order by column1) x from values (1, '1'), (2, '1.0'), (3, '\"a\"'), (4, 'null'), (5, null), (6, '\"a\"') order by 1",
+            "1|0;2|0;3|1;4|2;5|2;6|2",
+        ),
+        (
+            "select conditional_true_event(b) over () x from ag",
+            "002061 SQL compilation error:\nWindow function type [CONDITIONAL_TRUE_EVENT] requires ORDER BY in window specification.",
+        ),
+        (
+            "select conditional_change_event(s) over (partition by g) x from ag",
+            "002061 SQL compilation error:\nWindow function type [LAG] requires ORDER BY in window specification.",
+        ),
+        (
+            "select conditional_change_event(s) x from ag",
+            "002064 SQL compilation error:\nMissing window specification for function [CONDITIONAL_CHANGE_EVENT(S)].",
+        ),
+        (
+            "select conditional_true_event(b) over (order by g rows between unbounded preceding and current row) x from ag",
+            "002303 SQL compilation error: error line 1 at position 7\nCumulative window frame unsupported for function CONDITIONAL_TRUE_EVENT",
+        ),
+        (
+            "select conditional_true_event(b) over (order by g rows between 1 preceding and current row) x from ag",
+            "002303 SQL compilation error: error line 1 at position 7\nSliding window frame unsupported for function CONDITIONAL_TRUE_EVENT",
+        ),
+        (
+            "select conditional_true_event(s) over (order by g, n) x from ag",
+            "100037 Boolean value 'a' is not recognized",
+        ),
+    ]);
+}

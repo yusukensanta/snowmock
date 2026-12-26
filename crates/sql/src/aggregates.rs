@@ -6,9 +6,10 @@ use std::ops::ControlFlow;
 
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
-    DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause,
-    FunctionArguments, Ident, ObjectName, ObjectNamePart, OrderByExpr, OrderBySort, Statement,
-    Value, WindowFrameBound, WindowSpec, WindowType, visit_expressions, visit_expressions_mut,
+    BinaryOperator, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
+    FunctionArgumentClause, FunctionArguments, Ident, ObjectName, ObjectNamePart, OrderByExpr,
+    OrderBySort, Statement, Value, WindowFrameBound, WindowSpec, WindowType, visit_expressions,
+    visit_expressions_mut,
 };
 use sqlparser::tokenizer::Location;
 
@@ -22,6 +23,11 @@ struct Rules {
     distinct: bool,
     /// Whether a window can grow or slide.
     frames: bool,
+    /// The function that Snowflake's message about a missing `ORDER BY` names, for
+    /// one that needs an `OVER` with it.
+    ordered: Option<&'static str>,
+    /// Whether it needs an `OVER`.
+    window: bool,
 }
 
 const fn rules(name: &'static str, least: usize, most: usize) -> Rules {
@@ -31,6 +37,8 @@ const fn rules(name: &'static str, least: usize, most: usize) -> Rules {
         most,
         distinct: true,
         frames: false,
+        ordered: None,
+        window: false,
     }
 }
 
@@ -41,7 +49,22 @@ const fn without_distinct(name: &'static str) -> Rules {
     }
 }
 
-const ALL: [Rules; 10] = [
+const fn event(name: &'static str, named: &'static str) -> Rules {
+    Rules {
+        ordered: Some(named),
+        window: true,
+        ..rules(name, 1, 1)
+    }
+}
+
+const ALL: [Rules; 13] = [
+    event("CONDITIONAL_TRUE_EVENT", "CONDITIONAL_TRUE_EVENT"),
+    event("CONDITIONAL_CHANGE_EVENT", "LAG"),
+    Rules {
+        frames: true,
+        window: true,
+        ..rules("RATIO_TO_REPORT", 1, 1)
+    },
     rules("LISTAGG", 1, 2),
     rules("MAX_BY", 2, 3),
     rules("MIN_BY", 2, 3),
@@ -110,17 +133,23 @@ fn check_call(f: &Function) -> SfResult<()> {
     let (got, args) = (args.len(), args.join(", "));
     let start = name.span.start;
     let shown = rules.name;
+    // It is a division by a `SUM` on Snowflake too.
+    let counted = if shown == "RATIO_TO_REPORT" {
+        "SUM"
+    } else {
+        shown
+    };
     if got < rules.least {
         let expected = rules.least;
         let what = format!(
-            "not enough arguments for function [{shown}({args})], expected {expected}, got {got}"
+            "not enough arguments for function [{counted}({args})], expected {expected}, got {got}"
         );
         return Err(at("000938", "22023", start, &what));
     }
     if got > rules.most {
         let expected = rules.most;
         let what = format!(
-            "too many arguments for function [{shown}({args})] expected {expected}, got {got}"
+            "too many arguments for function [{counted}({args})] expected {expected}, got {got}"
         );
         return Err(at("000939", "22023", start, &what));
     }
@@ -156,9 +185,34 @@ fn check_call(f: &Function) -> SfResult<()> {
             ),
         ));
     }
+    if rules.window && f.over.is_none() {
+        return Err(SfError::new(
+            "002064",
+            "42601",
+            format!(
+                "SQL compilation error:\nMissing window specification for function [{shown}({})].",
+                args.to_uppercase()
+            ),
+        ));
+    }
+    if let (Some(named), Some(WindowType::WindowSpec(window))) = (rules.ordered, &f.over) {
+        if window.order_by.is_empty() {
+            return Err(SfError::new(
+                "002061",
+                "42601",
+                format!(
+                    "SQL compilation error:\nWindow function type [{named}] requires ORDER BY in window specification."
+                ),
+            ));
+        }
+        if distinct {
+            let what = "distinct cannot be used with a window frame or an order.";
+            return Err(at("002336", "42601", start, what));
+        }
+    }
     if !rules.frames
         && let Some(WindowType::WindowSpec(window)) = &f.over
-        && let Some(kind) = part_of(window)
+        && let Some(kind) = part_of(window, rules.ordered.is_some())
     {
         let what = format!("{kind} window frame unsupported for function {shown}");
         return Err(at("002303", "0A000", start, &what));
@@ -182,11 +236,12 @@ fn derived(key: &Expr, value: &Expr) -> bool {
     .is_continue()
 }
 
-/// What Snowflake calls a window that isn't always the whole partition.
-fn part_of(window: &WindowSpec) -> Option<&'static str> {
+/// What Snowflake calls a window that isn't always the whole partition. A function
+/// that needs an order (`needs_order`) can have that without a frame.
+fn part_of(window: &WindowSpec, needs_order: bool) -> Option<&'static str> {
     use WindowFrameBound::{Following, Preceding};
     let Some(frame) = &window.window_frame else {
-        return (!window.order_by.is_empty()).then_some("Cumulative");
+        return (!needs_order && !window.order_by.is_empty()).then_some("Cumulative");
     };
     let first = matches!(frame.start_bound, Preceding(None));
     let last = matches!(frame.end_bound, Some(Following(None)));
@@ -207,6 +262,8 @@ fn part_of(window: &WindowSpec) -> Option<&'static str> {
 ///   how the arguments after it order the rows: `D` before anything else for a
 ///   `DISTINCT`, then for each key whether it ascends or descends, and has NULLs
 ///   first or last. As arguments the keys work in a window too.
+/// - `RATIO_TO_REPORT(x) OVER (…)` is `x / NULLIF(SUM(x) OVER (…), 0)`, without the
+///   order of the window, which Snowflake ignores.
 /// - A `DISTINCT` in `MAX_BY`, `MIN_BY` and `ARRAY_UNION_AGG` changes nothing.
 pub(crate) fn rewrite(expr: &mut Expr) {
     let Expr::Function(f) = expr else {
@@ -222,6 +279,27 @@ pub(crate) fn rewrite(expr: &mut Expr) {
         return;
     }
     match name.as_str() {
+        "ratio_to_report" => {
+            let [FunctionArg::Unnamed(FunctionArgExpr::Expr(value))] = list.args.as_slice() else {
+                return;
+            };
+            let value = value.clone();
+            if let Some(WindowType::WindowSpec(window)) = &mut f.over {
+                window.order_by.clear();
+                window.window_frame = None;
+            }
+            f.name = ObjectName::from(vec![Ident::new("sum")]);
+            let sum = std::mem::replace(expr, Expr::value(Value::Null));
+            let sum = call(
+                "nullif",
+                vec![sum, Expr::value(Value::Number("0".into(), false))],
+            );
+            *expr = Expr::Nested(Box::new(Expr::BinaryOp {
+                left: Box::new(Expr::Nested(Box::new(value))),
+                op: BinaryOperator::Divide,
+                right: Box::new(sum),
+            }));
+        }
         "max_by" | "min_by" | "array_union_agg" => {
             list.duplicate_treatment = None;
         }
