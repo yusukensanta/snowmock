@@ -515,6 +515,8 @@ impl CatalogExec<'_> {
                 comment,
             } => self.create_database(name.last(), mode, transient, comment),
             Compiled::CreateSchema { name, mode } => self.create_schema(&name, mode),
+            Compiled::CloneSchema(clone) => self.clone_schema(clone),
+            Compiled::CloneDatabase(clone) => self.clone_database(clone),
             table @ (Compiled::CreateTable { .. }
             | Compiled::CreateTableAs { .. }
             | Compiled::CreateTableLike { .. }
