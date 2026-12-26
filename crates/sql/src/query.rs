@@ -1397,7 +1397,8 @@ fn minus_as_except(body: &mut SetExpr) {
 
 /// `ORDER BY ALL` sorts by every column, in the order selected. The engine's
 /// parser reads `ALL` there as a name, so the columns are numbered here. With a
-/// `*` their number isn't known yet: the clause stays, and the engine fails.
+/// `*` their number isn't known yet: the clause stays, for `order_by_all.rs` in
+/// `snowmock-exec`.
 fn order_by_all(query: &mut Query) {
     let Some(order_by) = &mut query.order_by else {
         return;

@@ -62,7 +62,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 - `EXCEPT ALL` and `INTERSECT ALL` fail with `000002`, as on Snowflake (recorded 2026-12-26). Up to v0.14.13 they ran and returned wrong rows.
 - `MINUS` is `EXCEPT` (recorded 2026-12-26, #718).
 - `[OFFSET m [ROWS]] FETCH [FIRST | NEXT] n [ROW | ROWS] [ONLY]` is `LIMIT n OFFSET m`, and `FETCH NULL` is no limit (recorded 2026-12-26, #717). `FETCH` without a count and `FETCH` in a recursive CTE fail with `SNOWMOCK-0001`; `FETCH n OFFSET m`, a syntax error on Snowflake, runs.
-- `ORDER BY ALL` sorts by every column (recorded 2026-12-26, #719), but with a `*`, `VALUES` or parentheses in the first `SELECT`, and after `UNION BY NAME`, it fails with `000904`.
+- `ORDER BY ALL` sorts by every column (recorded 2026-12-26, #719), also over a `*`, `VALUES` and `UNION BY NAME`. Beside other items (`ORDER BY a, ALL`, a syntax error on Snowflake) it fails with `000904`.
 - `ORDER BY` or `LIMIT` after the rows of an `INSERT … VALUES` is `001003`, as on Snowflake (recorded 2026-12-26, #764), and so are `OFFSET` and `FETCH` (not recorded). Up to v0.14.13 they were dropped and every row was inserted.
 - `IS [NOT] NULL` of an expression that can fail fails with its error; up to v0.14.13 it answered without computing it over NOT NULL columns (#599).
 - `FILTER`, `TRANSFORM` and `REDUCE` work with lambdas ([functions](internals/functions.md)); an aggregate inside a lambda is refused with another code than Snowflake's.
