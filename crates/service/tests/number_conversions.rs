@@ -227,6 +227,22 @@ fn casts_of_variants_and_booleans() {
         let error = svc.execute(&token, &sql).err().map(|e| e.error.code);
         assert_eq!(error.as_deref(), Some(code), "{value}");
     }
+    // The cases of #530.
+    for (cast, value) in [
+        ("to_variant(1000000000)::number(9,0)", "value 1000000000"),
+        (
+            "to_number(parse_json('1000000000'), 9, 0)",
+            "value 1000000000",
+        ),
+        ("parse_json('123.456')::number(4,2)", "value 123.46"),
+        ("to_variant(1e10::float)::number(9,0)", "value 10000000000"),
+    ] {
+        let sql = format!("select {cast}");
+        let error = svc.execute(&token, &sql).err().map(|e| e.error);
+        let (code, message) = error.map(|e| (e.code, e.message)).unwrap_or_default();
+        assert_eq!(code.to_string(), "100046", "{cast}");
+        assert!(message.ends_with(value), "{cast}: {message}");
+    }
     // Many digits and an exponent: the exponent is not cut off.
     let long = "parse_json('\"1234.000000000000000000000000000000000000e-3\"')::number(3,0)";
     let sql = format!("select ({long})::varchar");
