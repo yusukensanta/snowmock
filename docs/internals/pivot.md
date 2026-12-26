@@ -10,7 +10,7 @@ Recorded on Snowflake 2026-12-26 (#654).
 - The grammar has one aggregate of one column (`SUM(amount)`): `SUM(amount + 1)`, `SUM(amount) + 1`, `COUNT(*)`, `COUNT(DISTINCT x)` and two aggregates are syntax errors. So is `FOR (a, b)`.
 - A value matches the rows as `IS NOT DISTINCT FROM` does: `NULL` takes the rows without a value.
 - Without an alias a column is named as the value is written: `'JAN'` with its quotes (a quote inside doubled), `NULL`, `TRUE`, and a number in its shortest form (`1.50` is `1.5`, `1e2` is `100`, `-0` is `0`). With an alias it has the alias. An alias of the aggregate is added after `_`, inside the quotes of a string: `'JAN_TOTAL'`, `J_TOTAL`.
-- Two values that give one name fail with `001085`.
+- Two values that give one name fail with `001085`. A value can be named like a grouped column: the result then has the name twice.
 - A source column whose name has a quote is shown in double quotes (`"'JAN'"`), as after two pivots.
 - `DEFAULT ON NULL (x)` is used where the aggregate is `NULL`; `x` can't read a column (`001144`).
 - An alias after the clause can list new names for the first columns (`AS p (e, j)`); more names than columns is `001087`.
@@ -28,6 +28,7 @@ Recorded on Snowflake 2026-12-26 (#654).
   - `ANY_VALUE`, `HASH_AGG`, `LISTAGG`, `COUNT_IF` and other aggregates that would see the rows of other values, or that take more than one argument;
   - a value that reads a column, and a value without an alias that isn't a string without a backslash, a number, `TRUE`, `FALSE` or `NULL` (Snowflake writes `1+3` as `1 + 3`);
   - several aggregates, `FOR (a, b)` and other forms that are syntax errors on Snowflake.
+- A `BOOLEAN` column can't be matched with strings (`IN ('true')`), which fails: the engine doesn't compare them, in a `WHERE` neither.
 - `COUNT` gives `NUMBER(38,0)`, as elsewhere here (Snowflake: `NUMBER(18,0)`).
 - `DEFAULT ON NULL` over a `SUM` can have less precision than Snowflake's (`NUMBER(21,3)` for `NUMBER(23,3)`), as `COALESCE` over it has.
 

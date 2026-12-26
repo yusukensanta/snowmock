@@ -5,7 +5,7 @@
 //! reaches a `PIVOT`. The names of the result's columns and the errors are those
 //! of Snowflake (recorded 2026-12-26).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
 use snowmock_core::{SfError, SfResult};
@@ -21,7 +21,7 @@ use sqlparser::parser::Parser;
 
 use crate::functions::is_function;
 use crate::merge::is_volatile;
-use crate::query::canon_ident;
+use crate::query::{canon_ident, column_name, repeat_name};
 use crate::using::quoted;
 
 /// The aggregates of one argument that skip NULL, so that the rows of another
@@ -120,13 +120,9 @@ pub(crate) fn rewrite(factor: &mut TableFactor, columns: &[String]) -> SfResult<
     let mut group = columns.to_vec();
     group.retain(|column| *column != key_column && *column != aggregate.column);
     let mut output = group_names(&group)?;
-    let mut names: BTreeSet<String> = output.iter().cloned().collect();
-    if names.len() != output.len() {
-        return Err(SfError::not_supported(
-            "PIVOT over a source that repeats a column name",
-        ));
-    }
     let mut values = Vec::new();
+    // A value can be named like a grouped column, but not like another value.
+    let mut names = BTreeSet::new();
     for item in list.iter() {
         let value = read_value(&item.expr, item.alias.as_ref(), aggregate.alias.as_ref())?;
         if !names.insert(value.name.clone()) {
@@ -148,6 +144,7 @@ pub(crate) fn rewrite(factor: &mut TableFactor, columns: &[String]) -> SfResult<
     if let Some(alias) = &mut alias {
         rename(alias, &mut output)?;
     }
+    number_outputs(&mut output);
 
     let mut items = Vec::with_capacity(output.len());
     let mut outputs = output.iter();
@@ -204,6 +201,18 @@ fn group_names(group: &[String]) -> SfResult<Vec<String>> {
         .collect()
 }
 
+/// Gives the repeats of a name other names for the engine, which [`column_name`]
+/// turns back.
+fn number_outputs(output: &mut [String]) {
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for name in output {
+        let shown = column_name(name).to_string();
+        let count = seen.entry(shown.clone()).or_insert(0);
+        *count += 1;
+        *name = repeat_name(shown, *count);
+    }
+}
+
 /// Gives the first columns the names that `alias` lists, and takes them off it.
 fn rename(alias: &mut TableAlias, output: &mut [String]) -> SfResult<()> {
     canon_ident(&mut alias.name);
@@ -222,11 +231,6 @@ fn rename(alias: &mut TableAlias, output: &mut [String]) -> SfResult<()> {
     for (name, mut column) in output.iter_mut().zip(listed) {
         canon_ident(&mut column.name);
         *name = column.name.value;
-    }
-    if output.iter().collect::<BTreeSet<_>>().len() != output.len() {
-        return Err(SfError::not_supported(
-            "PIVOT with an alias that repeats a column name",
-        ));
     }
     Ok(())
 }

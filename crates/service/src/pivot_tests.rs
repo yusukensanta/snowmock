@@ -315,6 +315,29 @@ fn pivot_takes_part_in_the_query_around_it() {
 }
 
 #[test]
+fn a_value_can_be_named_like_a_grouped_column() {
+    let s = session(&[]);
+    let from = "(select 1 as g, true as b, 2 as x)";
+    check(
+        &s,
+        &format!("select * from {from} pivot (sum(x) for b in (true as g))"),
+        "G|G",
+        &["1 2"],
+    );
+    check(
+        &s,
+        &format!("select * from {from} pivot (sum(x) for b in (true, false))"),
+        "G|TRUE|FALSE",
+        &["1 2 -"],
+    );
+    let ambiguous = format!("select g from {from} pivot (sum(x) for b in (true as g))");
+    errors(
+        &s,
+        &[(&ambiguous, "002028", "42601", "ambiguous column name 'G'")],
+    );
+}
+
+#[test]
 fn pivot_fails_as_on_snowflake() {
     let s = session(&SALES);
     let from = "select * from (select emp, month, amount from s) pivot";
