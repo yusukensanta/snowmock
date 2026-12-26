@@ -102,3 +102,18 @@ ok
 
 > insert into ~ei select p:type from ~w
 ERR 100078 22000 DML operation to table ~EI failed on column X with error: String 'view' is too long and would be truncated
+
+> insert into ~ei select coalesce(p:nope::varchar(2), 'longer') from ~w
+ERR 100078 22000 DML operation to table ~EI failed on column X with error: String 'longer' is too long and would be truncated
+
+> insert into ~ei select nvl(p:nope::varchar(2), 'longer') from ~w
+ERR 100078 22000 DML operation to table ~EI failed on column X with error: String 'longer' is too long and would be truncated
+
+> insert into ~ei select coalesce(c, 'longer') from (select p:nope::varchar(2) c from ~w)
+ERR 100078 22000 DML operation to table ~EI failed on column X with error: String 'longer' is too long and would be truncated
+
+> insert into ~ei select lag(c, 1, 'longer') over (order by 1) from (select p:type::varchar(2) c from ~w)
+ERR 100078 22000 DML operation to table ~EI failed on column X with error: String 'longer' is too long and would be truncated
+
+> insert into ~ei select c from (select p:type::varchar(2) c from ~w) order by 1 limit 1
+[{"#rows inserted":1}]
