@@ -164,14 +164,14 @@ impl VisitorMut for Hide<'_> {
                 columns: self.output(&query.body),
             };
             self.given.insert(id, given);
-        } else if matches!(*query.body, SetExpr::SetOperation { .. })
-            || self.numbers_twice(&query.body)
-        {
-            // The engine calls the second `id` of a wildcard in a set operation
-            // `id_1` (#391).
+        } else if self.numbers_twice(&query.body) {
             self.write_out(&mut query.body);
         }
         let planned = self.planned.pop().unwrap_or_default();
+        // The outermost query's: its columns name the statement's.
+        if self.planned.is_empty() {
+            self.name_set_operation(&mut query.body);
+        }
         self.budget.plans(planned);
         if let Err(error) = self.budget.check() {
             return ControlFlow::Break(error);
@@ -258,6 +258,27 @@ impl Hide<'_> {
             }
             SetExpr::Query(query) => {
                 self.targets.insert(std::ptr::from_ref(&**query));
+            }
+            _ => {}
+        }
+    }
+
+    /// The engine calls the second `id` of a wildcard in a set operation `id_1`
+    /// (#391). The names are those of its leftmost SELECT, so that one is
+    /// written out. A wildcard with options stays, as the engine checks them.
+    fn name_set_operation(&mut self, body: &mut SetExpr) {
+        if let SetExpr::SetOperation { left, .. } = body {
+            self.name_leftmost(left);
+        }
+    }
+
+    fn name_leftmost(&mut self, body: &mut SetExpr) {
+        match body {
+            SetExpr::SetOperation { left, .. } => self.name_leftmost(left),
+            // In parentheses.
+            SetExpr::Query(query) if query.with.is_none() => self.name_leftmost(&mut query.body),
+            SetExpr::Select(select) if !select.projection.iter().any(has_options) => {
+                self.write_out(body);
             }
             _ => {}
         }
@@ -523,6 +544,14 @@ fn is_wildcard(item: &SelectItem) -> bool {
     matches!(
         item,
         SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+    )
+}
+
+fn has_options(item: &SelectItem) -> bool {
+    matches!(
+        item,
+        SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options)
+            if *options != WildcardAdditionalOptions::default()
     )
 }
 
