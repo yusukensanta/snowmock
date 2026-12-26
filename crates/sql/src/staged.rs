@@ -19,7 +19,8 @@ use sqlparser::ast::{
     ExcludeSelectItem, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident,
     JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, OrderBy, Query, Select, SelectItem,
     SelectItemQualifiedWildcardKind, SetExpr, TableAlias, TableFactor, TableWithJoins, Value,
-    Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions, visit_relations,
+    Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions, visit_expressions,
+    visit_relations,
 };
 use sqlparser::tokenizer::Span;
 
@@ -179,6 +180,34 @@ pub(crate) fn reads(query: &Query) -> bool {
     .is_break()
 }
 
+/// Whether `query` names a column by its place (`$1`) before it is normalised.
+pub(crate) fn has_places(query: &Query) -> bool {
+    visit_expressions(query, |expr| match expr {
+        Expr::Value(value) if matches!(&value.value, Value::Placeholder(name) if number(name).is_some()) => {
+            ControlFlow::Break(())
+        }
+        _ => ControlFlow::Continue(()),
+    })
+    .is_break()
+}
+
+/// Whether a normalised `query` does.
+fn names_places(query: &Query) -> bool {
+    visit_expressions(query, |expr| {
+        let name = match expr {
+            Expr::Identifier(id) => Some(id),
+            Expr::CompoundIdentifier(ids) => ids.last(),
+            _ => None,
+        };
+        if name.is_some_and(|id| number(&id.value).is_some()) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
+}
+
 /// The `n` of a name `$n`.
 pub(crate) fn number(name: &str) -> Option<usize> {
     let digits = name.strip_prefix('$')?;
@@ -316,13 +345,13 @@ impl Source {
 
     /// The same for a name without a qualifier. Such a `$n` isn't that of a
     /// column which `y(a, b)` names: Snowflake looks for it in the other sources
-    /// (recorded 2026-12-26), and here it is refused.
+    /// (recorded 2026-12-26).
     fn has_bare(&self, name: &str) -> Has {
         match (&self.columns, self.has(name)) {
             (Columns::Known(names), Has::Yes)
                 if self.renamed && !names.iter().any(|c| c == name) =>
             {
-                Has::Maybe
+                Has::No
             }
             (_, has) => has,
         }
@@ -341,6 +370,8 @@ struct Frame {
     results: Option<Vec<String>>,
     /// Whether a name that isn't found here is not looked for further out.
     closed: bool,
+    /// Whether a `USING` or `NATURAL` join makes columns of the sources one.
+    merged: bool,
 }
 
 impl Frame {
@@ -642,7 +673,9 @@ impl Resolver<'_> {
                 _ => width,
             };
             columns = renamed(alias, count).map_or(Columns::Unknown, Columns::Known);
-            is_renamed = true;
+            // A view's names and those of `VALUES` are snowmock's, with no place in
+            // the statement: they hide nothing.
+            is_renamed |= alias.columns.iter().any(|c| c.name.span != Span::empty());
         }
         let name = alias.map(|a| a.name).or_else(|| {
             let last = table.as_ref()?.0.last()?.as_ident()?;
@@ -678,6 +711,10 @@ impl Resolver<'_> {
                 ..
             } => return names_of_both(*set_quantifier, self.listed(left)?, || self.listed(right)),
             SetExpr::Query(query) => return self.listed_query(query),
+            SetExpr::Values(values) => {
+                let width = values.rows.first()?.content.len();
+                return Some((1..=width).map(|n| format!("COLUMN{n}")).collect());
+            }
             _ => return None,
         };
         let mut names = Vec::new();
@@ -841,6 +878,7 @@ impl Resolver<'_> {
             limits: Vec::new(),
             results: None,
             closed: false,
+            merged: merged.using || merged.natural,
         });
         self.check_items(select)
     }
@@ -905,6 +943,14 @@ impl Resolver<'_> {
             }
             let sources = frame.visible();
             any |= !sources.is_empty();
+            // The places are those of the columns that `*` shows (recorded
+            // 2026-12-26).
+            if frame.merged && qualifier.is_none() && field.is_some() {
+                return Err(SfError::not_supported(format!(
+                    "'{}' over a join with USING or NATURAL",
+                    name.value
+                )));
+            }
             let source = if let Some(q) = qualifier {
                 let Some(source) = sources.iter().find(|s| s.is(&q.value)) else {
                     continue;
@@ -1254,6 +1300,7 @@ impl VisitorMut for Resolver<'_> {
                 limits: Vec::new(),
                 results: Some(names.clone()),
                 closed: true,
+                merged: false,
             });
         }
         ControlFlow::Continue(())
@@ -1312,10 +1359,11 @@ impl VisitorMut for Resolver<'_> {
 }
 
 impl SqlQuery {
-    /// Whether the query reads staged files.
+    /// Whether the query reads staged files, or names a column by its place,
+    /// which [`with_staged`](Self::with_staged) has to find.
     #[must_use]
     pub fn reads_staged(&self) -> bool {
-        reads(&self.query)
+        reads(&self.query) || names_places(&self.query)
     }
 
     /// The query with every column of staged files named and qualified, and
