@@ -23,6 +23,7 @@ mod as_text;
 mod assign;
 mod average;
 mod bitwise;
+mod bool_funcs;
 mod branches;
 mod by_row;
 mod byte_funcs;
@@ -32,9 +33,11 @@ mod cast_names;
 mod chains;
 mod coerce;
 mod collecting;
+mod comparisons;
 mod concat;
 mod convert_timezone;
 mod correlated;
+mod count_tuples;
 mod date_add;
 mod date_compare;
 mod date_part;
@@ -51,10 +54,12 @@ mod format_funcs;
 mod formats;
 mod generator;
 mod grand_totals;
+mod group_keys;
 mod guard;
 mod guarded_filter;
 mod held;
 mod hidden_aliases;
+mod higher_order;
 mod iff;
 mod in_names;
 mod in_order;
@@ -73,6 +78,7 @@ mod literal;
 pub mod load;
 mod long;
 mod ltz;
+mod measures;
 mod median;
 mod merge;
 mod missing_sorts;
@@ -90,6 +96,7 @@ mod percentile;
 mod plan_widths;
 mod probe;
 mod random;
+mod recursive_retry;
 mod recursive_types;
 mod regexp;
 mod regexp_syntax;
@@ -900,6 +907,8 @@ fn first_planners(time: &StatementTime, date_part: &ScalarUDF) -> Vec<Arc<dyn Ex
     vec![
         Arc::new(format_funcs::Planner::new(time)),
         Arc::new(to_boolean::Planner),
+        Arc::new(bool_funcs::Planner),
+        Arc::new(comparisons::Planner),
         Arc::new(to_number::Planner),
         Arc::new(date_trunc::Planner::new(&time.time_zone, time.week_start)),
         Arc::new(week::Planner),
@@ -1038,11 +1047,13 @@ fn context(
 fn own_scalars() -> impl Iterator<Item = ScalarUDF> {
     text_match::functions()
         .chain(to_boolean::functions())
+        .chain(bool_funcs::functions())
         .chain(to_number::functions())
         .chain([number_text::function()])
         .chain([uuid_string::function()])
         .chain(bitwise::functions())
         .chain([width_bucket::function(), unpivot::function()])
+        .chain(measures::functions())
 }
 
 /// Makes a table known to `ctx` under its three-part name.
@@ -1099,6 +1110,7 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     // After the planners that look at an argument as it was written.
     ctx.register_expr_planner(Arc::new(cast_names::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    SessionContext::register_udf(ctx, group_keys::function());
     SessionContext::register_udaf(ctx, average::function());
     SessionContext::register_udaf(ctx, sum::function(sum::Use::Total));
     SessionContext::register_udaf(ctx, median::function());
@@ -1242,10 +1254,18 @@ async fn plan(
         .execution_props()
         .query_execution_start_time;
     let parse = async || {
-        let planned = match ctx.sql(sql).await {
+        let mut planned = match ctx.sql(sql).await {
             Err(e) => variant::plan_again(ctx, sql, e).await,
             planned => planned,
         };
+        // One column only: Snowflake types the columns together, so with two
+        // the types could depend on which one the engine refused first (#750).
+        if let Err(error) = &planned
+            && let Some(next) = recursive_retry::rewritten(sql, error)
+            && let Ok(retried) = ctx.sql(&next).await
+        {
+            planned = Ok(retried);
+        }
         let (state, plan) = planned?.into_parts();
         let (plan, lists) = list_cells::typed(plan, !columns.is_empty())?;
         Ok((state, plan, lists))
@@ -1261,6 +1281,7 @@ async fn plan(
         .and_then(concat::joined)
         .and_then(collecting::prepare)
         .and_then(|p| variant::rewrite(p, &time.time_zone))
+        .and_then(count_tuples::rewrite)
         .and_then(typed_texts::rewrite)
         .and_then(shift::rewrite)
         .and_then(format_funcs::from_numbers)
@@ -1273,6 +1294,7 @@ async fn plan(
         .and_then(as_text::byte_lengths)
         .and_then(|p| {
             // Before the next step, which can add the engine's implied casts.
+            comparisons::check(&p)?;
             if mixed_bytes::has_bytes(&p)? {
                 mixed_bytes::check(&p)?;
                 as_text::no_characters_as_bytes(&p)?;
@@ -4092,7 +4114,7 @@ mod tests {
                 ("coalesce(avg(y), 0)", "NUMBER(22,6)", "2022.666667"),
                 ("iff(true, avg(y), 0)", "NUMBER(22,6)", "2022.666667"),
                 ("abs(avg(y))", "NUMBER(22,6)", "2022.666667"),
-                ("avg(distinct y) - 1", "NUMBER(23,6)", "2021.500000"),
+                ("avg(distinct y) - 1", "NUMBER(20,3)", "2021.500"),
             ],
         );
     }
@@ -4469,6 +4491,36 @@ mod tests {
             .query("select round(1.234, cast(null as double))", vec![], T0)
             .unwrap();
         assert_eq!(res.rows[0][0], Value::Null);
+    }
+
+    /// `AVG(DISTINCT x)` has the type of a window `AVG`, cut (recorded
+    /// 2026-12-25 and 2026-12-26, #484).
+    #[test]
+    fn avg_distinct_has_three_more_places_cut() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let from = "from (select 0 x union all select 2 union all select 3 union all select 3)";
+        for (expr, ty, unscaled, scale) in [
+            ("avg(distinct x)", "NUMBER(38,3)", 1_666, 3),
+            ("avg(distinct -x)", "NUMBER(38,3)", -1_666, 3),
+            (
+                "avg(distinct cast(x as decimal(10,2)))",
+                "NUMBER(25,5)",
+                166_666,
+                5,
+            ),
+        ] {
+            let res = engine
+                .query(&format!("select {expr} {from}"), vec![], T0)
+                .unwrap_or_else(|e| panic!("{expr}: {e:?}"));
+            assert_eq!(res.columns[0].ty.to_string(), ty, "{expr}");
+            assert_eq!(res.rows[0][0], Value::Number { unscaled, scale }, "{expr}");
+        }
+        let sql = "select avg(distinct cast(1.5 as decimal(38,35)))";
+        let err = engine.query(sql, vec![], T0).unwrap_err();
+        assert_eq!(err.code, "100046", "{err:?}");
+        let sql = format!("select avg(distinct cast(x as decimal(38,37))) {from}");
+        let err = engine.query(&sql, vec![], T0).unwrap_err();
+        assert_eq!(err.code, "001814", "{err:?}");
     }
 
     /// `MEDIAN` reads every value, or fails as Snowflake does (recorded

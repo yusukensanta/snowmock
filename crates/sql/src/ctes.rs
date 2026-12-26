@@ -57,11 +57,24 @@ impl<T> Ctes<T> {
         Some(&mut frame.ctes[at])
     }
 
+    /// What is known about the CTE that `query` defines, if it does.
+    pub(crate) fn defined(&mut self, query: &Query) -> Option<&T> {
+        let (frame, at) = self.defined_by(query)?;
+        Some(&frame.ctes[at].known)
+    }
+
     fn defined_by(&mut self, query: &Query) -> Option<(&mut Frame<T>, usize)> {
         let frame = self.0.last_mut()?;
         let mut ctes = frame.ctes.iter();
         let at = ctes.position(|cte| std::ptr::eq(cte.query, query))?;
         Some((frame, at))
+    }
+
+    /// Those that can be read here, outermost first.
+    pub(crate) fn visible(&self) -> impl Iterator<Item = &Entry<T>> {
+        self.0
+            .iter()
+            .flat_map(|frame| frame.ctes[..frame.seen].iter())
     }
 
     pub(crate) fn get(&self, name: &str) -> Option<&T> {

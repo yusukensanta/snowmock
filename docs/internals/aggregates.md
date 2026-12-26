@@ -13,7 +13,7 @@ Everything here was recorded on 2026-12-26. Documentation: [aggregate functions]
 - **`MODE(x)`** gives the most frequent value that isn't NULL. Of values that are there as often, it gave the one that came first.
 - **`PERCENTILE_DISC(p) WITHIN GROUP (ORDER BY x)`** gives a value that is there: the first, in order, up to which there are at least the share `p` of the values. `x` is a number, or a string that is read as one. `p` is a number literal (`001015`) from 0 to 1 (`100050`).
 - **`ARRAY_UNION_AGG(a)`** gives an array with each value as often as the array has it that has it most often. NULLs are left out, JSON `null` too. No arrays give an empty one.
-- **In a correlated subquery**, an outer row without a match has NULL for all of them, for `LISTAGG` too. Beside a `LATERAL` it has the value over no rows, an empty string for `LISTAGG`.
+- **In a correlated subquery**, an outer row without a match has NULL for all of them, for `LISTAGG` too. Beside a `LATERAL` it has the value over no rows: an empty string for `LISTAGG`, `[]` for `ARRAY_AGG` and `{}` for `OBJECT_AGG`. Snowflake also has those in the correlated subquery if the inner table has a single row (recorded 2026-12-26); snowmock has NULL there too.
 - **In a window** they work over whole partitions only. An `ORDER BY` in the `OVER`, or a frame that ends at a row, fails with `002303`; `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` is allowed. `COUNT_IF`, a sum, can also be cumulative.
 - **`RATIO_TO_REPORT(x) OVER (…)`** is `x / SUM(x) OVER (…)`, with the type of that division. It is NULL where the sum is 0. An `ORDER BY` in the window changes nothing.
 - **`CONDITIONAL_TRUE_EVENT(c)`** counts the rows up to this one, in the window's order, where `c` is true. **`CONDITIONAL_CHANGE_EVENT(v)`** counts those where `v` differs from the row before; where either is NULL, nothing has changed. Both are `NUMBER(18,0)`, and need an `ORDER BY` (`002061`) without a frame (`002303`).
@@ -33,9 +33,11 @@ All of these were recorded on 2026-12-26 (#652).
 - `snowmock-exec` (`collecting.rs`) checks and converts the arguments once their types are known (`prepare`), before the pass for semi-structured values.
 - One accumulator keeps the rows of a group with their keys as bytes that order like them. `MAX_BY` keeps only the best rows, `MODE` one row and a count for each value. Its state is three lists (values, keys, counts), which the engine merges when it has collected parts of a group apart.
 - `ARRAY_UNION_AGG` is in `variant/array_union.rs`, and the two events are window functions of their own in `events.rs`. `snowmock-sql` writes `RATIO_TO_REPORT` as the division.
+- **`GROUP BY` keys that differ only by their casts** (`v::INT, v::FLOAT`) get names of their own: `snowmock-sql` wraps them in `snowmock_named_key`, which the engine names with the casts (`group_keys.rs`, #671).
 
 ## Differences
 
+- Two keys that are one value written two ways (`i::INT, i::NUMBER(38,0)`) fail (`000904`); Snowflake groups by it once.
 - The `APPROX_…` functions and `HLL` are exact. Snowflake estimates for many values, and gives values that occur equally often in an order of its own.
 - `SKEW` and `KURTOSIS` can differ from Snowflake from the 12th digit on.
 - A `VARIANT` in `BITAND_AGG` and its like counts as a string from a column for the digits, so the result is a `NUMBER(13,0)`, on Snowflake `NUMBER(2,0)`.

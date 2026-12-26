@@ -123,11 +123,8 @@ DATEDIFF(ns, '2024-02-28'::timestamp_ntz, '2024-02-28'::timestamp_ntz + INTERVAL
 DATEDIFF(ns, '2024-02-28'::timestamp_ntz, '2024-02-28'::timestamp_ntz + INTERVAL '9007199254740993 ns') => 9007199254740992 NUMBER(38,0)[SB16]
 ('2024-03-01 10:00:00'::timestamp_ntz - '2024-02-28 10:00:00'::timestamp_ntz) >= INTERVAL '48 hours' => ERR 1044 42P13 SQL compilation error: error line 1 at position 95\nInvalid argument types for function '>=': (INTERVAL DAY(9) TO SECOND(9), INTERVAL)
 ('2024-03-01 10:00:00'::timestamp_ntz - '2024-02-28 10:00:00'::timestamp_ntz) >= INTERVAL '48' hour => true BOOLEAN[ROWINDEX]
-snowmock: ERR SNOWMOCK-0001
 ('2024-03-01 10:00:00'::timestamp_ntz - '2024-02-28 10:00:00'::timestamp_ntz) > INTERVAL '1' day => true BOOLEAN[ROWINDEX]
-snowmock: ERR SNOWMOCK-0001
 ('2024-03-01 10:00:00'::timestamp_ntz - '2024-02-28 10:00:00'::timestamp_ntz) between INTERVAL '1' day and INTERVAL '3' day => true BOOLEAN[ROWINDEX]
-snowmock: ERR SNOWMOCK-0001
 INTERVAL '1' day = INTERVAL '24' hour => true BOOLEAN[ROWINDEX]
 snowmock: ERR SNOWMOCK-0001
 INTERVAL '1 day' = INTERVAL '24 hours' => ERR 1044 42P13 SQL compilation error: error line 1 at position 34\nInvalid argument types for function '=': (INTERVAL, INTERVAL)
@@ -183,3 +180,15 @@ NULL + '2024-02-27'::date => ERR 1044 42P13 SQL compilation error: error line 1 
 '2024-02-28 10:00:00'::timestamp_ntz + ('2024-02-29 12:00:00'::timestamp_ntz - '2024-02-28 10:00:00'::timestamp_ntz) => 2024-02-29 12:00:00.000 TIMESTAMP_NTZ(9)[SB16]
 ('2024-02-29 12:00:00'::timestamp_ntz - '2024-02-28 10:00:00'::timestamp_ntz) + '2024-02-28 10:00:00'::timestamp_ntz => 2024-02-29 12:00:00.000 TIMESTAMP_NTZ(9)[SB16]
 '2024-02-29 12:00:00'::timestamp_ntz - ('2024-02-29 12:00:00'::timestamp_ntz - '2024-02-28 10:00:00'::timestamp_ntz) => 2024-02-28 10:00:00.000 TIMESTAMP_NTZ(9)[SB16]
+('2024-03-01 10:00:00'::timestamp_ntz - '2024-02-28 10:00:00'::timestamp_ntz) = INTERVAL '2' day => true BOOLEAN[SB1]
+('2024-03-01 10:00:00'::timestamp_ntz - '2024-02-28 10:00:00'::timestamp_ntz) < INTERVAL '3' day => true BOOLEAN[SB1]
+('2024-03-01 10:00:00'::timestamp_ntz - '2024-02-28 10:00:00'::timestamp_ntz) != INTERVAL '-2' day => true BOOLEAN[SB1]
+INTERVAL '1' day < ('2024-03-01 10:00:00'::timestamp_ntz - '2024-02-28 10:00:00'::timestamp_ntz) => true BOOLEAN[SB1]
+('2024-03-01 10:00:00'::timestamp_ntz - '2024-02-28 10:00:00'::timestamp_ntz) > INTERVAL '90' minute => true BOOLEAN[SB1]
+('2024-03-01 10:00:00'::timestamp_ntz - '2024-02-28 10:00:00'::timestamp_ntz) > INTERVAL '90000' second => true BOOLEAN[SB1]
+('2024-03-01 10:00:00'::timestamp_ntz - '2024-02-28 10:00:00'::timestamp_ntz) > INTERVAL '1.5' second => true BOOLEAN[SB1]
+('2024-03-01 10:00:00'::timestamp_ntz - '2024-02-28 10:00:00'::timestamp_ntz) not between INTERVAL '3' day and INTERVAL '4' day => true BOOLEAN[SB1]
+('2024-03-11 10:00:00'::timestamp_ltz - '2024-03-09 10:00:00'::timestamp_ltz) = INTERVAL '47' hour => true BOOLEAN[SB1]
+(NULL::timestamp_ntz - '2024-02-28 10:00:00'::timestamp_ntz) > INTERVAL '1' day => - BOOLEAN[SB1]
+('2024-03-01 10:00:00'::timestamp_ntz - '2024-02-28 10:00:00'::timestamp_ntz) > INTERVAL '1' month => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'CAST('1' AS INTERVAL MONTH(9))' of type [INTERVAL MONTH(9)] into expected type [INTERVAL DAY(9) TO SECOND(9)]
+('2024-03-01 10:00:00'::timestamp_ntz - '2024-02-28 10:00:00'::timestamp_ntz) > INTERVAL '1' year => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'CAST('1' AS INTERVAL YEAR(9))' of type [INTERVAL YEAR(9)] into expected type [INTERVAL DAY(9) TO SECOND(9)]

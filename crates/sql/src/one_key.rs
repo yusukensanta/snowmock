@@ -19,7 +19,7 @@ use sqlparser::ast::{
     TableWithJoins, Value, Visit, VisitMut, Visitor, VisitorMut, visit_expressions,
 };
 
-use crate::merge::TARGET;
+use crate::merge::{TARGET, is_added};
 use crate::names::ObjName;
 use crate::query::{SqlQuery, column_name, parts};
 use crate::using::{new_alias, quoted, unknown};
@@ -143,23 +143,15 @@ struct Naming<'a> {
 
 impl Naming<'_> {
     fn table(&self, factor: &TableFactor) -> Option<Table> {
-        // The aliases that a `MERGE` gives its source stand for its full name.
-        let shortened = |a: &Ident| {
-            let names = self.sql.short_names().iter();
-            names.map(|(_, alias)| alias).any(|alias| *alias == a.value)
-        };
         match factor {
             TableFactor::Table {
                 alias: Some(a),
                 name,
                 ..
-            } if parts(name)
-                .last()
-                .is_some_and(|n| n == TARGET || (n == &a.name.value && shortened(&a.name))) =>
-            {
+            } if parts(name).last().is_some_and(|n| n == TARGET) || is_added(&a.name) => {
                 Some(Table::Target(a.name.value.clone()))
             }
-            TableFactor::Derived { alias: Some(a), .. } if shortened(&a.name) => {
+            TableFactor::Derived { alias: Some(a), .. } if is_added(&a.name) => {
                 Some(Table::Target(a.name.value.clone()))
             }
             TableFactor::Table { alias: Some(a), .. }

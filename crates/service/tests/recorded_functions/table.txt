@@ -1,0 +1,285 @@
+create table t (a number(1,0), s varchar(3))
+=> ok
+insert into t values (1, 'one'), (2, 'two'), (3, null)
+=> [[3]] NUMBER(19,0)
+create table u (a int, b int)
+=> ok
+insert into u values (1, 10), (2, 20)
+=> [[2]] NUMBER(19,0)
+create function tf(n int) returns table (x int, y varchar) as 'select a, s from t where a <= n'
+=> ok
+select * from table(tf(2)) order by 1
+=> [[1,"one"],[2,"two"]] NUMBER(38,0), VARCHAR(134217728)
+select z.x, z.y from table(tf(2)) z order by 1
+=> [[1,"one"],[2,"two"]] NUMBER(38,0), VARCHAR(134217728)
+select tf.x from table(tf(2)) order by 1
+=> [[1],[2]] NUMBER(38,0)
+select tf.* from table(tf(1))
+=> [[1,"one"]] NUMBER(38,0), VARCHAR(134217728)
+select * from table(tf(2)) as q(m, n) order by 1
+=> [[1,"one"],[2,"two"]] NUMBER(38,0), VARCHAR(134217728)
+select * from table(public.tf(1))
+=> [[1,"one"]] NUMBER(38,0), VARCHAR(134217728)
+select * from table(tf(n => 1))
+=> [[1,"one"]] NUMBER(38,0), VARCHAR(134217728)
+
+-- No conversion of an argument.
+select * from table(tf('2')) order by 1
+=> ERR 1044 42P13 SQL compilation error: error line 1 at position 20\nInvalid argument types for function 'TF': (VARCHAR(1))
+select * from table(tf(true))
+=> ERR 1044 42P13 SQL compilation error: error line 1 at position 20\nInvalid argument types for function 'TF': (BOOLEAN)
+select * from table(tf(null))
+=> ERR 1044 42P13 SQL compilation error: error line 1 at position 20\nInvalid argument types for function 'TF': (NULL)
+select * from table(tf())
+=> ERR 1044 42P13 SQL compilation error: error line 1 at position 20\nInvalid argument types for function 'TF': ()
+select * from table(tf(1, 2))
+=> ERR 1044 42P13 SQL compilation error: error line 1 at position 20\nInvalid argument types for function 'TF': (NUMBER(1,0), NUMBER(1,0))
+create function ta(a number(4,1)) returns table (x varchar) as 'select a::varchar'
+=> ok
+select * from table(ta(1))
+=> ERR 1044 42P13 SQL compilation error: error line 1 at position 20\nInvalid argument types for function 'TA': (NUMBER(1,0))
+select * from table(ta(123456.7))
+=> [["123456.7"]] VARCHAR(134217728)
+create function tb(a varchar(3)) returns table (x varchar) as 'select a'
+=> ok
+select * from table(tb('abcdef'))
+=> [["abcdef"]] VARCHAR(134217728)
+create function tci(a int) returns table (x int) as 'select a + 1'
+=> ok
+select * from table(tci(1.6))
+=> ERR 1044 42P13 SQL compilation error: error line 1 at position 20\nInvalid argument types for function 'TCI': (NUMBER(2,1))
+create function td(a timestamp_ntz(3)) returns table (x varchar) as 'select to_char(a, \'FF9\')'
+=> ok
+select * from table(td('2024-01-02 03:04:05.123456'::timestamp_ntz))
+=> ERR 1044 42P13 SQL compilation error: error line 1 at position 20\nInvalid argument types for function 'TD': (TIMESTAMP_NTZ(9))
+
+-- The columns are cast to the declared types.
+create function tf_types(a int) returns table (x number(5,2), y varchar(2), z float) as 'select a, \'abcdef\', 1::float'
+=> ok
+select * from table(tf_types(1))
+=> ERR 100078 22000 String 'abcdef' is too long and would be truncated
+create function te(a int) returns table (x number(5,1)) as 'select a / 3'
+=> ok
+select * from table(te(1))
+=> [[0.3]] NUMBER(5,1)
+select * from table(te(1000000))
+=> ERR 100046 22003 Number out of representable range: type FIXED[SB4](5,1){nullable}, value 333333.333333
+snowmock: ERR 100046 22003 Number out of representable range: type FIXED[SB4](5,1){not null}, value 333333.3
+create function tm(a int) returns table ("lower" int, y int) as 'select a, a'
+=> ok
+select "lower", y from table(tm(1))
+=> [[1,1]] NUMBER(38,0), NUMBER(38,0)
+
+-- Beside other tables.
+select t.a, f.x from t, table(tf(t.a)) f order by 1, 2
+=> [[1,1],[2,1],[2,2],[3,1],[3,2],[3,3]] NUMBER(1,0), NUMBER(38,0)
+select t.a, f.x from t, lateral tf(t.a) f order by 1, 2
+=> [[1,1],[2,1],[2,2],[3,1],[3,2],[3,3]] NUMBER(1,0), NUMBER(38,0)
+select t.a, f.x from t join table(tf(t.a)) f order by 1, 2
+=> [[1,1],[2,1],[2,2],[3,1],[3,2],[3,3]] NUMBER(1,0), NUMBER(38,0)
+select t.a, f.x from t cross join table(tf(t.a)) f order by 1, 2
+=> [[1,1],[2,1],[2,2],[3,1],[3,2],[3,3]] NUMBER(1,0), NUMBER(38,0)
+select t.a, f.x from t left join table(tf(t.a)) f on true order by 1, 2
+=> ERR 2031 42601 SQL compilation error:\nUnsupported subquery type cannot be evaluated
+snowmock: [[1,1],[2,1],[2,2],[3,1],[3,2],[3,3]] NUMBER(1,0), NUMBER(38,0)
+select u.a, x from u inner join table(tf(u.a)) on x = u.a order by 1
+=> [[1,1],[2,2]] NUMBER(38,0), NUMBER(38,0)
+select a, x from u, table(tf(b)) order by 1, 2
+=> [[1,1],[1,2],[1,3],[2,1],[2,2],[2,3]] NUMBER(38,0), NUMBER(38,0)
+select * from u, table(tf(u.a)) order by 1, 2, 3
+=> [[1,10,1,"one"],[2,20,1,"one"],[2,20,2,"two"]] NUMBER(38,0), NUMBER(38,0), NUMBER(38,0), VARCHAR(134217728)
+select u.a, sum(x) from u, table(tf(u.a)) group by u.a order by 1
+=> [[1,1],[2,3]] NUMBER(38,0), NUMBER(38,0)
+select count(*) from table(tf(2)) p join table(tf(3)) q on p.x = q.x
+=> [[2]] NUMBER(18,0)
+snowmock: [[2]] NUMBER(38,0)
+select * from table(tf((select max(a) from u))) order by 1
+=> [[1,"one"],[2,"two"]] NUMBER(38,0), VARCHAR(134217728)
+select (select max(x) from table(tf(2)))
+=> [[2]] NUMBER(38,0)
+select t.a, (select max(x) from table(tf(t.a))) from t order by 1
+=> [[1,1],[2,2],[3,3]] NUMBER(1,0), NUMBER(38,0)
+snowmock: ERR SNOWMOCK-0001 0A000 
+select * from table(tf(1)), table(tf(2))
+=> ERR 2027 42601 SQL compilation error:\nduplicate alias 'TF'
+snowmock: ERR SNOWMOCK-0001 0A000 
+create function tk() returns table (a int, b int) as 'select a, b from u'
+=> ok
+select u.a, k.b from u left join table(tk()) k on k.a = u.a + 1 order by 1
+=> [[1,20],[2,null]] NUMBER(38,0), NUMBER(38,0)
+create function tl(n int) returns table (x int) as 'select a from u where a = n'
+=> ok
+select u.a, l.x from u, lateral (select * from table(tl(u.a))) l order by 1
+=> [[1,1],[2,2]] NUMBER(38,0), NUMBER(38,0)
+snowmock: ERR SNOWMOCK-0001 0A000 
+
+-- Bodies.
+create function tf_union() returns table (x int) as 'select 1 union all select 2'
+=> ok
+select * from table(tf_union()) order by 1
+=> [[1],[2]] NUMBER(38,0)
+create function tf_order() returns table (x int) as 'select a from t order by a desc limit 2'
+=> ok
+select * from table(tf_order())
+=> [[3],[2]] NUMBER(38,0)
+select t.a, x from t, table(tf_order()) order by 1, 2
+=> [[1,2],[1,3],[2,2],[2,3],[3,2],[3,3]] NUMBER(1,0), NUMBER(38,0)
+create function tf_star() returns table (p int, q int) as 'select * from u'
+=> ok
+select * from table(tf_star()) order by 1
+=> [[1,10],[2,20]] NUMBER(38,0), NUMBER(38,0)
+create function tf_nest(a int) returns table (x int) as 'select x + 1 from table(tf(a))'
+=> ok
+select * from table(tf_nest(2)) order by 1
+=> [[2],[3]] NUMBER(38,0)
+create function tf_param(x int) returns table (x int) as 'select x'
+=> ok
+select * from table(tf_param(3))
+=> [[3]] NUMBER(38,0)
+create function tf_col(a int) returns table (x int) as 'select a from t'
+=> ok
+select * from table(tf_col(7))
+=> [[7],[7],[7]] NUMBER(38,0)
+create function tf_with(a int) returns table (x int) as 'with q as (select a as z) select z from q'
+=> ok
+select * from table(tf_with(4))
+=> [[4]] NUMBER(38,0)
+select t.a, x from t, table(tf_with(t.a)) order by 1
+=> [[1,1],[2,2],[3,3]] NUMBER(1,0), NUMBER(38,0)
+snowmock: ERR SNOWMOCK-0001 0A000 
+create view vtf as select * from table(tf(2))
+=> ok
+select * from vtf order by 1
+=> [[1,"one"],[2,"two"]] NUMBER(38,0), VARCHAR(134217728)
+
+-- Defaults, names, overloads.
+create function tf_def(a int, b int default 5) returns table (x int) as 'select a + b'
+=> ok
+select * from table(tf_def(1))
+=> [[6]] NUMBER(38,0)
+select * from table(tf_def(1, b => 2))
+=> ERR 943 42601 SQL compilation error: error line 1 at position 20\nillegal mixing of named and positional arguments for function TF_DEF
+create function tj(a int, b int) returns table (x int) as 'select a * 10 + b'
+=> ok
+select * from table(tj(b => 1, a => 2))
+=> [[21]] NUMBER(38,0)
+select * from table(tj(c => 1, a => 2))
+=> ERR 944 42601 SQL compilation error: error line 1 at position 20\nnamed arguments [A, C] do not match any signature for function TJ
+select * from table(tj(a => 1, a => 2))
+=> ERR 942 42601 SQL compilation error: error line 1 at position 20\nduplicate named argument A for function TJ
+select * from table(tj(a => 1))
+=> ERR 944 42601 SQL compilation error: error line 1 at position 20\nnamed arguments [A] do not match any signature for function TJ
+select u.a, x from u, table(tj(u.a, u.b)) where x > 11 order by 1
+=> [[1,20],[2,40]] NUMBER(38,0), NUMBER(38,0)
+create function ti(a number, b varchar) returns table (x int) as 'select 1'
+=> ok
+create function ti(a varchar, b varchar) returns table (x int) as 'select 2'
+=> ok
+select * from table(ti(1, 'a'))
+=> [[1]] NUMBER(38,0)
+create function tf_mix(a int) returns table (x int) as 'select 1'
+=> ok
+create function tf_mix(a varchar) returns int as '1'
+=> ok
+select tf_mix('a')
+=> [[1]] NUMBER(1,0)
+select * from table(tf_mix(1))
+=> [[1]] NUMBER(38,0)
+select tf_mix(1)
+=> [[1]] NUMBER(1,0)
+create function tf_same(a int) returns table (x int) as 'select 1'
+=> ok
+create function tf_same(a int) returns int as '1'
+=> ERR 2002 42710 SQL compilation error:\nObject 'TF_SAME' already exists.
+snowmock: ERR 2002 42710 SQL compilation error:\nObject 'D.PUBLIC.TF_SAME(NUMBER)' already exists.
+
+-- Errors.
+create function f_inc(a int) returns int as 'a + 1'
+=> ok
+select * from table(f_inc(1))
+=> ERR 2142 42601 SQL compilation error:\nUnknown table function F_INC
+select * from table(nosuch(1))
+=> ERR 2142 42601 SQL compilation error:\nUnknown table function NOSUCH
+select * from table(public.nosuch())
+=> ERR 2143 42601 SQL compilation error:\nUnknown user-defined table function PUBLIC.NOSUCH
+select tk()
+=> ERR 2139 02000 SQL compilation error:\nUnknown function TK.
+create function tf_bad(a int) returns table (x varchar) as 'select a'
+=> ERR 90210 42601 Declared return type 'VARCHAR(134217728)' for column 'X' is incompatible with actual return type 'NUMBER(38,0)'
+create function tf_bad2(a int) returns table (x int, y int) as 'select a'
+=> ERR 90212 42601 Mismatch between declared return signature column count (2) and actual column count (1)
+create function tf_bad3(a int) returns table (x int) as 'select nosuch from t'
+=> ERR 904 42000 SQL compilation error: error line 1 at position 8\ninvalid identifier 'NOSUCH'
+create function tf_bad4(a int) returns table (x int) as 'a + 1'
+=> ERR 90209 42601 Table function definition expected a subquery, found 'a + 1'.
+create function tf_alias(a int) returns table (x int, x int) as 'select 1, 2'
+=> ERR 90211 42601 Return signature contains a duplicate column name 'X'.
+create function th(a date) returns table (x float) as 'select 2'
+=> ERR 90210 42601 Declared return type 'FLOAT' for column 'X' is incompatible with actual return type 'NUMBER(1,0)'
+snowmock: ERR 90210 42601 Declared return type 'FLOAT' for column 'X' is incompatible with actual return type 'NUMBER(38,0)'
+create function tf_js(a float) returns table (x float) language javascript as '{processRow: function(r, w, c) {w.writeRow({X: r.A})}}'
+=> ok
+select * from table(tf_js(1::float))
+=> [[1]] FLOAT
+snowmock: ERR SNOWMOCK-0001 0A000 
+create function tg(a varchar) returns table (x varchar) as 'select a || \'/\' || a'
+=> ok
+select split_part(x, '/', 1) = split_part(x, '/', 2) from table(tg(uuid_string()))
+=> [[true]] BOOLEAN
+snowmock: ERR SNOWMOCK-0001 0A000 
+
+-- The declared names don't take the place of the columns in the arguments.
+create function w_f2(n int) returns table (a int) as 'select b from u where a = n'
+=> ok
+select t.a, f.a from t, table(w_f2(a)) f order by 1
+=> [[1,10],[2,20]] NUMBER(1,0), NUMBER(38,0)
+create function w_f1(n int) returns table (a int, b int) as 'select n + 1, n * 2'
+=> ok
+select f.a, f.b from t, table(w_f1(a)) f order by 1
+=> [[2,2],[3,4],[4,6]] NUMBER(38,0), NUMBER(38,0)
+select t.a, l.* from t, lateral (select a + 1 as a, a * 2 as b) l order by 1
+=> [[1,2,4],[2,3,6],[3,4,8]] NUMBER(1,0), NUMBER(2,0), NUMBER(3,0)
+create function w_n() returns table (x int, y int) as 'select 1, null'
+=> ok
+select * from table(w_n())
+=> [[1,null]] NUMBER(38,0), NUMBER(38,0)
+create function w_p() returns table (x int) as '(select 1)'
+=> ok
+select * from table(w_p())
+=> [[1]] NUMBER(38,0)
+create function w_u() returns table (x int) as '(select 1) union all (select 2)'
+=> ok
+create function w_v() returns table (x int) as 'values (1), (2)'
+=> ERR 90203 42601 Compilation of SQL UDF failed: SQL compilation error:\nsyntax error line 1 at position 1 unexpected 'values'.\nsyntax error line 1 at position 9 unexpected '1'.
+
+-- An aggregate over no rows, for a row without a match.
+create table re (a int, b int)
+=> ok
+insert into re values (1, 100)
+=> [[1]] NUMBER(19,0)
+create function r1(k int) returns table (x int) as 'select array_size(c) from (select array_agg(b) c from re where a = k)'
+=> ok
+select t.a, x from t, table(r1(t.a)) order by 1
+=> [[1,1],[2,0],[3,0]] NUMBER(1,0), NUMBER(38,0)
+select x from table(r1(3))
+=> [[0]] NUMBER(38,0)
+
+-- Bodies that only the call can fail for.
+create function r2() returns table (a int) as 'select a from identifier(\'t\')'
+=> ok
+select * from table(r2()) order by 1
+=> [[1],[2],[3]] NUMBER(38,0)
+create function r5() returns table (a int) as 'select 1 x from dual'
+=> ok
+create stage st directory = (enable = true)
+=> ok
+create function r7() returns table (p varchar) as 'select relative_path from directory(@st)'
+=> ok
+create function r3() returns table (a int, s int) as 'select a, sum(b) over w from t window w as (partition by a)'
+=> ERR 90203 42601 Compilation of SQL UDF failed: SQL compilation error:\nsyntax error line 1 at position 1 unexpected 'select'.
+create function r4() returns table (a int) as 'select a from t -- all rows'
+=> ERR 90203 42601 Compilation of SQL UDF failed: SQL compilation error:\nsyntax error line 1 at position 1 unexpected 'select'.
+create function s4() returns int as '1 + 1 -- two'
+=> ERR 90203 42601 Compilation of SQL UDF failed: SQL compilation error:\nsyntax error line 1 at position 14 unexpected '<EOF>'.
+create function s6() returns int as '1 + 1;'
+=> ERR 90203 42601 Compilation of SQL UDF failed: SQL compilation error:\nsyntax error line 1 at position 6 unexpected ';'.

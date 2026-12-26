@@ -55,7 +55,7 @@ use super::functions::{
 };
 use super::implicit::{self, As, comparison, read_variant, sides, with_binary};
 use super::object_agg::OBJECT_AGG;
-use super::{array_union, arrays, as_number, counting, extreme, gives_lists, path};
+use super::{array_union, arrays, as_number, counting, extreme, gives_lists, path, url};
 use crate::ltz::{input_schema, map_named};
 use crate::timestamp_tz::is_timestamp_tz;
 use crate::{collecting, events, literal, mixed_bytes, sized};
@@ -82,6 +82,7 @@ fn ours(name: &str) -> bool {
         || construct::is_ours(name)
         || arrays::is_ours(name)
         || as_number::is_ours(name)
+        || name == url::NAME
         || gives_lists(name)
         || crate::regexp::gives_array(name)
         || matches!(name, compare::KEY | compare::COUNT_KEY)
@@ -195,6 +196,8 @@ pub(super) fn kind(expr: &Expr, schema: &DFSchema) -> Result<Option<Kind>> {
         | Expr::OuterReferenceColumn(..)
         | Expr::Alias(_)
         | Expr::ScalarFunction(_)
+        | Expr::HigherOrderFunction(_)
+        | Expr::LambdaVariable(_)
         | Expr::Case(_)
         | Expr::ScalarSubquery(_)
         | Expr::Literal(ScalarValue::Struct(_), _)
@@ -443,6 +446,25 @@ fn keyed(expr: &mut Expr, schema: &DFSchema) -> Result<bool> {
     Ok(true)
 }
 
+/// `COUNT` leaves JSON `null` out, as it does SQL NULL, and `COUNT(DISTINCT …)`
+/// counts one value once: it counts the keys, which JSON `null` has none of.
+fn counted(args: &mut [Expr], distinct: bool, schema: &DFSchema) -> Result<bool> {
+    let mut changed = false;
+    for arg in args {
+        // Only a `VARIANT` holds JSON `null`.
+        let keyed = match kind(arg, schema)? {
+            Some(Kind::Variant) => true,
+            Some(_) => distinct,
+            None => false,
+        };
+        if keyed {
+            *arg = count_key_call(std::mem::take(arg));
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
 /// `002016`: an aggregate that takes a `VARIANT` but not the other two.
 fn unsupported(name: &str, kind: Kind) -> DataFusionError {
     DataFusionError::External(Box::new(SfError::new(
@@ -482,10 +504,8 @@ fn window(w: &mut WindowFunction, schema: &DFSchema, zone: &str) -> Result<bool>
         let max = w.fun.name() == "max";
         w.fun = WindowFunctionDefinition::AggregateUDF(Arc::new(extreme::function(max)));
         changed = true;
-    } else if of.is_some() && w.fun.name() == "count" && w.params.distinct {
-        let value = std::mem::take(&mut w.params.args[0]);
-        w.params.args[0] = count_key_call(value);
-        changed = true;
+    } else if w.fun.name() == "count" {
+        changed |= counted(&mut w.params.args, w.params.distinct, schema)?;
     }
     Ok(changed)
 }
@@ -561,19 +581,17 @@ fn resolve(mut expr: Expr, schema: &DFSchema, zone: &str) -> Result<Transformed<
                 .args
                 .first()
                 .map_or(Ok(None), |e| kind(e, schema))?;
-            if let Some(of) = of {
-                if implicit::is_extreme(f) {
-                    if of != Kind::Variant {
-                        return Err(unsupported(f.func.name(), of));
-                    }
-                    f.func = Arc::new(extreme::function(f.func.name() == "max"));
-                    changed = true;
-                } else if f.func.name() == "count" && f.params.distinct && f.params.args.len() == 1
-                {
-                    let value = std::mem::take(&mut f.params.args[0]);
-                    f.params.args[0] = count_key_call(value);
-                    changed = true;
+            if let Some(of) = of
+                && implicit::is_extreme(f)
+            {
+                if of != Kind::Variant {
+                    return Err(unsupported(f.func.name(), of));
                 }
+                f.func = Arc::new(extreme::function(f.func.name() == "max"));
+                changed = true;
+            }
+            if f.func.name() == "count" {
+                changed |= counted(&mut f.params.args, f.params.distinct, schema)?;
             }
             return Ok(Transformed::new_transformed(expr, changed));
         }
@@ -1084,7 +1102,16 @@ fn one_kind(types: impl IntoIterator<Item = DataType>, what: &str) -> Result<()>
 fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
     expr.apply(|e| {
         match e {
-            Expr::Alias(_) | Expr::IsNull(_) | Expr::IsNotNull(_) => {}
+            Expr::Alias(_)
+            | Expr::IsNull(_)
+            | Expr::IsNotNull(_)
+            | Expr::Lambda(_)
+            | Expr::LambdaVariable(_) => {}
+            // `FILTER`, `TRANSFORM` and `REDUCE` know these values; what is in a
+            // lambda's body is looked at as any expression is.
+            Expr::HigherOrderFunction(f) => {
+                crate::higher_order::check(f.func.name(), &f.args, schema)?;
+            }
             Expr::Literal(value, _) if value.is_null() => {}
             // The columns of a FLATTEN or a split each evaluate its input: they
             // must all see the same value.
@@ -1099,12 +1126,19 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
             Expr::AggregateFunction(f)
                 if matches!(
                     f.func.name(),
-                    "count" | "min" | "max" | "first_value" | "last_value"
+                    "count" | "min" | "max" | "first_value" | "last_value" | "any_value"
                 ) && f.params.order_by.is_empty() => {}
             Expr::WindowFunction(w)
                 if matches!(
                     w.fun.name(),
-                    "count" | "min" | "max" | "first_value" | "last_value" | "lag" | "lead"
+                    "count"
+                        | "min"
+                        | "max"
+                        | "first_value"
+                        | "last_value"
+                        | "any_value"
+                        | "lag"
+                        | "lead"
                 ) => {}
             Expr::ScalarFunction(f) if MIXED.contains(&f.func.name()) => {
                 let results = usize::from(f.func.name() == "nvl2");
@@ -1366,10 +1400,11 @@ fn rewrite_node(
 /// as Snowflake makes them, or the error for a use of one that snowmock can't
 /// answer yet. `zone` is the session's time zone.
 pub(crate) fn rewrite(plan: LogicalPlan, zone: &str) -> Result<LogicalPlan> {
+    // Also a subquery without such values can read the row beside it.
+    let plan = super::lateral::decorrelate(plan)?;
     if !mentions(&plan)? {
         return Ok(plan);
     }
-    let plan = super::lateral::decorrelate(plan)?;
     // Once a set operation has made a number column a `VARIANT`, the nodes above
     // it have to learn that, though nothing in them changes.
     let mut retyped = Retyped::new();

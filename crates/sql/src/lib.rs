@@ -27,18 +27,24 @@ mod calls;
 mod clone;
 mod cluster;
 mod comment;
+mod computed_once;
 mod cte_names;
 mod ctes;
 mod ddl;
+mod ddl_text;
 mod default_value;
 mod dml;
 mod dml_errors;
 mod double_dot;
+mod dynamic;
+mod execute_immediate;
+mod explain;
 mod flatten;
 mod functions;
 mod generic;
 mod getnextval;
 pub mod grant;
+mod group_keys;
 mod identifier_fn;
 mod ignored;
 mod insert_multi;
@@ -54,7 +60,11 @@ mod pivot;
 mod placeholder;
 mod print;
 mod query;
+mod recursion_types;
 mod results;
+mod sample;
+mod schema_options;
+pub mod script;
 mod select;
 mod sequence;
 mod session;
@@ -79,21 +89,25 @@ use std::collections::BTreeMap;
 use snowmock_catalog::object_types::ObjectType;
 use snowmock_catalog::{ColumnDef, CreateMode, TableKind};
 use snowmock_core::{SfError, SfResult, SfType, Value};
-use sqlparser::ast::Statement;
+use sqlparser::ast::{SetExpr, Statement};
 
 pub use calls::{
-    CallValue, Filling, FunctionBody, FunctionCall, PROBE, constant_type_of, default_calls,
-    function_body, is_script, with_default_calls,
+    CallValue, Filling, FunctionBody, FunctionCall, PROBE, TABLE_FUNCTION, constant_type_of,
+    default_calls, function_body, is_query_in_brackets, is_script, with_default_calls,
 };
 pub use cluster::{ClusterKey, KeyColumn, TableOptions};
 pub use ddl::duplicate_column;
+pub use ddl_text::{ddl_default, quoted_comment, view_head_comment, view_tail};
 pub use default_value::EngineExpr;
+pub use dynamic::{PivotValues, pivot_columns_error};
+pub use execute_immediate::{StatementText, execute_immediate};
 pub use functions::{
     CALL, ITEM, LIKE_ESCAPE, LIKE_PATTERN, NO_WINDOW, UNKNOWN, UNPIVOT, WINDOW, WINDOW_ONLY,
     is_function, unknown_function,
 };
 pub use generic::ObjectAlter;
 pub use getnextval::PER_ROW;
+pub use group_keys::NAMED_KEY;
 pub use identifier_fn::{Given, Named, resolve_identifiers};
 pub use insert_multi::{IntoRows, MultiInsert, MultiInto, MultiRows, SOURCE_ROWS};
 pub use key_options::KeyOptions;
@@ -107,6 +121,7 @@ pub use query::{
     BindLiteral, CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH, ColumnsOf, LIST_CELL, SqlQuery,
     VariableRef, column_name, engine_expr, string_constant,
 };
+pub use recursion_types::retype_recursion;
 pub use results::Results;
 pub use sequence::{
     NEXTVAL_FUNCTION, Relation, SequenceName, default_reference, engine_expr_with_sequences,
@@ -114,6 +129,7 @@ pub use sequence::{
 };
 pub use session::{SessionChange, SessionValue};
 pub use session_functions::{SessionCalls, default_session_calls, default_with_session};
+pub use stage::first_word;
 pub use staged::{Keys, METADATA as STAGED_METADATA, StagedRead, keys_read};
 pub use star::is_own_column;
 pub use types::sf_type as type_of;
@@ -228,6 +244,22 @@ pub enum ConstExpr {
     },
     /// A value from the session context.
     Context(ContextFunction),
+    /// `GET_DDL('type', 'name'[, full])`.
+    GetDdl {
+        /// The type of the object, as written.
+        object_type: String,
+        /// Its name; `None` for NULL.
+        name: Option<String>,
+        /// Whether the text names the object in full.
+        full: bool,
+    },
+    /// What the service has computed already, a text.
+    Computed {
+        /// The text, or NULL.
+        value: Value,
+        /// Whether the column is nullable.
+        nullable: bool,
+    },
     /// `IS_ROLE_IN_SESSION('name')`.
     RoleInSession(String),
     /// A bind variable, supplied with the request.
@@ -292,6 +324,16 @@ pub enum TableChange {
     RenameTo(ObjName),
     /// `ADD [CONSTRAINT <name>] { PRIMARY KEY | UNIQUE | FOREIGN KEY } (…)`
     AddConstraint(NewConstraint),
+    /// `RENAME COLUMN [IF EXISTS] <column> TO <name>`
+    RenameColumn {
+        /// The column as written: its name, behind the table's if the
+        /// statement has that.
+        column: ObjName,
+        /// Its new name.
+        to: String,
+        /// Skip silently if the column is missing.
+        if_exists: bool,
+    },
     /// `RENAME CONSTRAINT <old> TO <new>`
     RenameConstraint {
         /// The name it has.
@@ -478,6 +520,13 @@ pub struct ContainerClone {
 /// A compiled statement.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Compiled {
+    /// `EXPLAIN [USING <format>] <statement>`: the statement is not run.
+    Explain {
+        /// The form of the answer.
+        format: ExplainFormat,
+        /// The statement it is about.
+        statement: Box<Compiled>,
+    },
     /// A `CREATE ... COPY GRANTS`: the statement inside, whose object keeps
     /// the grants of the one it replaces, or takes those of its source.
     CopyGrants(Box<Compiled>),
@@ -502,6 +551,10 @@ pub enum Compiled {
         name: ObjName,
         /// What to do if it exists.
         mode: CreateMode,
+        /// `CREATE TRANSIENT SCHEMA`.
+        transient: bool,
+        /// `COMMENT`
+        comment: Option<String>,
     },
     /// `CREATE [OR REPLACE] [TRANSIENT] SCHEMA [IF NOT EXISTS] name CLONE source`
     CloneSchema(ContainerClone),
@@ -824,10 +877,22 @@ impl Compiled {
     }
 }
 
+/// The form of an `EXPLAIN`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExplainFormat {
+    /// One row for each operator.
+    Tabular,
+    /// One row with a JSON document.
+    Json,
+    /// One row with a text.
+    Text,
+}
+
 /// Compiles one SQL statement.
 ///
 /// # Errors
 /// - `001003` / `42000` when the text does not parse.
+/// - `000900` / `42601` for a text without a statement.
 /// - `001796` / `42601` for too many conditions in `AND`s and `OR`s.
 /// - `000002` / `0A000` for `FOR UPDATE`.
 /// - `001003` / `42000` for an unclosed `/*`, or `#`.
@@ -838,6 +903,19 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     // `database..name` for every reader that follows.
     let written = double_dot::written_out(sql);
     let sql = written.as_deref().unwrap_or(sql);
+    if let Some(options) = schema_options::take(sql) {
+        let mut compiled = compile(&options.rest)?;
+        if let Compiled::CreateSchema {
+            transient, comment, ..
+        } = &mut compiled
+        {
+            (*transient, *comment) = (options.transient, options.comment);
+        }
+        return Ok(compiled);
+    }
+    if let Some(explain) = explain::compile(sql) {
+        return explain;
+    }
     if let Some(begin) = transaction::compile(sql) {
         return Ok(begin);
     }
@@ -850,6 +928,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     if let Some(cloned) = clone::compile(sql) {
         return cloned;
     }
+    let written = sql;
     // Staged locations in a query are no SQL tokens: names stand for them.
     let marked = stage::source::mark(sql)?;
     // The list of names in `CREATE TABLE t (a, b) AS ...` is read here.
@@ -865,8 +944,19 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     ddl::check_clone(sql)?;
     let (mut statements, keys) = match limits::parse_with_keys(sql) {
         Ok(parsed) => parsed,
-        Err(e) => return merge::unparsed(sql, e),
+        Err(e) => {
+            // Also where a comma follows the clause, which the parser doesn't read.
+            dml_errors::Tokens::check_null_treatment(written)?;
+            return merge::unparsed(sql, e);
+        }
     };
+    if statements.is_empty() {
+        return Err(SfError::new(
+            "000900",
+            "42601",
+            "SQL compilation error:\nEmpty SQL statement.",
+        ));
+    }
     if statements.len() != 1 {
         return Err(SfError::new(
             "000008",
@@ -878,6 +968,8 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
         ));
     }
     let stmt = statements.remove(0);
+    // The parser reads most of these, so the tokens are looked at once it has.
+    dml_errors::Tokens::check_null_treatment(written)?;
     ignored::check(&stmt)?;
     types::check_casts(&stmt)?;
     star::check(&stmt)?;
@@ -938,6 +1030,13 @@ fn insert_statement(insert: sqlparser::ast::Insert, sql: &str) -> SfResult<Compi
         return Err(SfError::not_supported("INSERT without VALUES or SELECT"));
     };
     let mut source = *source;
+    // Nothing follows the rows of a `VALUES`: the insert took only those, and
+    // dropped a `LIMIT` or an `ORDER BY` after them.
+    if matches!(source.body.as_ref(), SetExpr::Values(_))
+        && (source.order_by.is_some() || source.limit_clause.is_some() || source.fetch.is_some())
+    {
+        return Err(dml_errors::Tokens::of(sql).after_values());
+    }
     default_value::mark_values(&mut source);
     let source = SqlQuery::new(source, sql);
     let columns = insert
@@ -1545,7 +1644,10 @@ mod tests {
         };
         let facts = properties
             .iter()
-            .filter(|(k, _)| *k != snowmock_catalog::routine::PARAMETERS)
+            .filter(|(k, _)| {
+                use snowmock_catalog::routine::{COLUMNS, PARAMETERS};
+                ![COLUMNS, PARAMETERS].contains(&k.as_str())
+            })
             .filter_map(|(k, v)| Some(format!("{}={v}", k.strip_prefix("snowmock.")?)));
         (facts.collect(), comment)
     }

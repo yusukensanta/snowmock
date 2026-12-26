@@ -553,7 +553,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`EXECUTE DBT PROJECT`](https://docs.snowflake.com/en/sql-reference/sql/execute-dbt-project) | Not supported |
 | [`EXECUTE DCM`](https://docs.snowflake.com/en/sql-reference/sql/execute-dcm) | Not supported |
 | [`EXECUTE DCM PROJECT`](https://docs.snowflake.com/en/sql-reference/sql/execute-dcm-project) | Not supported |
-| [`EXECUTE IMMEDIATE`](https://docs.snowflake.com/en/sql-reference/sql/execute-immediate) | Not supported |
+| [`EXECUTE IMMEDIATE`](https://docs.snowflake.com/en/sql-reference/sql/execute-immediate) | Emulated |
 | [`EXECUTE IMMEDIATE FROM`](https://docs.snowflake.com/en/sql-reference/sql/execute-immediate-from) | Not supported |
 | [`EXECUTE INFERENCE JOB SERVICE`](https://docs.snowflake.com/en/sql-reference/sql/execute-inference-job-service) | Not supported |
 | [`EXECUTE JOB SERVICE`](https://docs.snowflake.com/en/sql-reference/sql/execute-job-service) | Not supported |
@@ -562,7 +562,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`EXECUTE TASK`](https://docs.snowflake.com/en/sql-reference/sql/execute-task) | Not supported |
 | [`EXECUTE TASK GRAPH`](https://docs.snowflake.com/en/sql-reference/sql/execute-task-graph) | Not supported |
 | [`EXPERIMENT (CREATE / EXECUTE / SHOW / DROP)`](https://docs.snowflake.com/en/sql-reference/sql/experiment) | Not supported |
-| [`EXPLAIN`](https://docs.snowflake.com/en/sql-reference/sql/explain) | Not supported |
+| [`EXPLAIN`](https://docs.snowflake.com/en/sql-reference/sql/explain) | Emulated |
 | [`GET`](https://docs.snowflake.com/en/sql-reference/sql/get) | Emulated |
 | [`GRANT <privilege> ... TO SHARE`](https://docs.snowflake.com/en/sql-reference/sql/grant-privilege-share) | Not supported |
 | [`GRANT <privileges> ... TO APPLICATION`](https://docs.snowflake.com/en/sql-reference/sql/grant-privilege-application) | Not supported |
@@ -597,6 +597,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`REVOKE ROLE`](https://docs.snowflake.com/en/sql-reference/sql/revoke-role) | Emulated |
 | [`REVOKE SERVICE ROLE`](https://docs.snowflake.com/en/sql-reference/sql/revoke-service-role) | Not supported |
 | [`ROLLBACK`](https://docs.snowflake.com/en/sql-reference/sql/rollback) | Emulated |
+| [`SAMPLE \| TABLESAMPLE`](https://docs.snowflake.com/en/sql-reference/constructs/sample) | Emulated |
 | [`SELECT`](https://docs.snowflake.com/en/sql-reference/sql/select) | Emulated |
 | [`SET`](https://docs.snowflake.com/en/sql-reference/sql/set) | Emulated |
 | [`SHOW <objects>`](https://docs.snowflake.com/en/sql-reference/sql/show) | Not supported |
@@ -987,12 +988,12 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`BIT_XOR_AGG`](https://docs.snowflake.com/en/sql-reference/functions/bitxor_agg) | Emulated |
 | [`BLANK_COUNT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_blank_count) | Not supported |
 | [`BLANK_PERCENT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_blank_percent) | Not supported |
-| [`BOOLAND`](https://docs.snowflake.com/en/sql-reference/functions/booland) | Not supported |
+| [`BOOLAND`](https://docs.snowflake.com/en/sql-reference/functions/booland) | Emulated |
 | [`BOOLAND_AGG`](https://docs.snowflake.com/en/sql-reference/functions/booland_agg) | Emulated |
-| [`BOOLNOT`](https://docs.snowflake.com/en/sql-reference/functions/boolnot) | Not supported |
-| [`BOOLOR`](https://docs.snowflake.com/en/sql-reference/functions/boolor) | Not supported |
+| [`BOOLNOT`](https://docs.snowflake.com/en/sql-reference/functions/boolnot) | Emulated |
+| [`BOOLOR`](https://docs.snowflake.com/en/sql-reference/functions/boolor) | Emulated |
 | [`BOOLOR_AGG`](https://docs.snowflake.com/en/sql-reference/functions/boolor_agg) | Emulated |
-| [`BOOLXOR`](https://docs.snowflake.com/en/sql-reference/functions/boolxor) | Not supported |
+| [`BOOLXOR`](https://docs.snowflake.com/en/sql-reference/functions/boolxor) | Emulated |
 | [`BOOLXOR_AGG`](https://docs.snowflake.com/en/sql-reference/functions/boolxor_agg) | Emulated |
 | [`BUILD_SCOPED_FILE_URL`](https://docs.snowflake.com/en/sql-reference/functions/build_scoped_file_url) | Not supported |
 | [`BUILD_STAGE_FILE_URL`](https://docs.snowflake.com/en/sql-reference/functions/build_stage_file_url) | Not supported |
@@ -1133,7 +1134,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`FACTORIAL`](https://docs.snowflake.com/en/sql-reference/functions/factorial) | Emulated |
 | [`FALSE_COUNT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_false_count) | Not supported |
 | [`FALSE_PERCENT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_false_percent) | Not supported |
-| [`FILTER`](https://docs.snowflake.com/en/sql-reference/functions/filter) | Not supported |
+| [`FILTER`](https://docs.snowflake.com/en/sql-reference/functions/filter) | Emulated |
 | [`FINETUNE ('CANCEL') (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/finetune-cancel) | Not supported |
 | [`FINETUNE ('CREATE') (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/finetune-create) | Not supported |
 | [`FINETUNE ('DESCRIBE') (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/finetune-describe) | Not supported |
@@ -1178,7 +1179,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`GET_CONDITION_QUERY_UUID`](https://docs.snowflake.com/en/sql-reference/functions/get_condition_query_uuid) | Not supported |
 | [`GET_CONFIGURATION_VALUE (SYS_CONTEXT function)`](https://docs.snowflake.com/en/sql-reference/functions/get_configuration_value) | Not supported |
 | [`GET_CONTACTS`](https://docs.snowflake.com/en/sql-reference/functions/get_contacts) | Not supported |
-| [`GET_DDL`](https://docs.snowflake.com/en/sql-reference/functions/get_ddl) | Not supported |
+| [`GET_DDL`](https://docs.snowflake.com/en/sql-reference/functions/get_ddl) | Emulated |
 | [`GET_IGNORE_CASE`](https://docs.snowflake.com/en/sql-reference/functions/get_ignore_case) | Emulated |
 | [`GET_JOB_HISTORY`](https://docs.snowflake.com/en/sql-reference/functions/get_job_history) | Not supported |
 | [`GET_LINEAGE (SNOWFLAKE.CORE)`](https://docs.snowflake.com/en/sql-reference/functions/get_lineage-snowflake-core) | Not supported |
@@ -1193,7 +1194,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`GET_TABLE_VERSIONS`](https://docs.snowflake.com/en/sql-reference/functions/get_table_versions) | Not supported |
 | [`GET_TABLE_VERSION_REFS`](https://docs.snowflake.com/en/sql-reference/functions/get_table_version_refs) | Not supported |
 | [`GREATEST`](https://docs.snowflake.com/en/sql-reference/functions/greatest) | Emulated |
-| [`GREATEST_IGNORE_NULLS`](https://docs.snowflake.com/en/sql-reference/functions/greatest_ignore_nulls) | Not supported |
+| [`GREATEST_IGNORE_NULLS`](https://docs.snowflake.com/en/sql-reference/functions/greatest_ignore_nulls) | Emulated |
 | [`GROUPING`](https://docs.snowflake.com/en/sql-reference/functions/grouping) | Works |
 | [`GROUPING_ID`](https://docs.snowflake.com/en/sql-reference/functions/grouping_id) | Emulated |
 | [`H3_CELL_TO_BOUNDARY`](https://docs.snowflake.com/en/sql-reference/functions/h3_cell_to_boundary) | Not supported |
@@ -1230,7 +1231,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`HARMONIC_MEAN (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_harmonic_mean) | Not supported |
 | [`HASH`](https://docs.snowflake.com/en/sql-reference/functions/hash) | Not supported |
 | [`HASH_AGG`](https://docs.snowflake.com/en/sql-reference/functions/hash_agg) | Not supported |
-| [`HAVERSINE`](https://docs.snowflake.com/en/sql-reference/functions/haversine) | Not supported |
+| [`HAVERSINE`](https://docs.snowflake.com/en/sql-reference/functions/haversine) | Emulated |
 | [`HEX_DECODE_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/hex_decode_binary) | Emulated |
 | [`HEX_DECODE_STRING`](https://docs.snowflake.com/en/sql-reference/functions/hex_decode_string) | Emulated |
 | [`HEX_ENCODE`](https://docs.snowflake.com/en/sql-reference/functions/hex_encode) | Emulated |
@@ -1248,7 +1249,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`IFNULL`](https://docs.snowflake.com/en/sql-reference/functions/ifnull) | Emulated |
 | [`ILIKE ANY`](https://docs.snowflake.com/en/sql-reference/functions/ilike_any) | Emulated |
 | [`INFER_SCHEMA`](https://docs.snowflake.com/en/sql-reference/functions/infer_schema) | Emulated |
-| [`INITCAP`](https://docs.snowflake.com/en/sql-reference/functions/initcap) | Partly works |
+| [`INITCAP`](https://docs.snowflake.com/en/sql-reference/functions/initcap) | Emulated |
 | [`INSERT`](https://docs.snowflake.com/en/sql-reference/functions/insert) | Emulated |
 | [`INTEGRATION`](https://docs.snowflake.com/en/sql-reference/functions/integration) | Not supported |
 | [`INTERPOLATE_BFILL, INTERPOLATE_FFILL, INTERPOLATE_LINEAR`](https://docs.snowflake.com/en/sql-reference/functions/interpolate_bfill) | Not supported |
@@ -1354,7 +1355,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`IS_TIME`](https://docs.snowflake.com/en/sql-reference/functions/is_time) | Emulated |
 | [`IS_TIMESTAMP_`](https://docs.snowflake.com/en/sql-reference/functions/is_timestamp) | Emulated |
 | [`IS_USER_IMPORTED (SYS_CONTEXT function)`](https://docs.snowflake.com/en/sql-reference/functions/is_user_imported) | Not supported |
-| [`JAROWINKLER_SIMILARITY`](https://docs.snowflake.com/en/sql-reference/functions/jarowinkler_similarity) | Not supported |
+| [`JAROWINKLER_SIMILARITY`](https://docs.snowflake.com/en/sql-reference/functions/jarowinkler_similarity) | Emulated |
 | [`JSON_EXTRACT_PATH_TEXT`](https://docs.snowflake.com/en/sql-reference/functions/json_extract_path_text) | Emulated |
 | [`JS_DIVERGENCE_LAST_EIGHT_PERIODS (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_js_divergence_last_eight_periods) | Not supported |
 | [`JS_DIVERGENCE_LAST_FOUR_PERIODS (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_js_divergence_last_four_periods) | Not supported |
@@ -1374,7 +1375,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`LAST_VALUE`](https://docs.snowflake.com/en/sql-reference/functions/last_value) | Emulated |
 | [`LEAD`](https://docs.snowflake.com/en/sql-reference/functions/lead) | Works |
 | [`LEAST`](https://docs.snowflake.com/en/sql-reference/functions/least) | Emulated |
-| [`LEAST_IGNORE_NULLS`](https://docs.snowflake.com/en/sql-reference/functions/least_ignore_nulls) | Not supported |
+| [`LEAST_IGNORE_NULLS`](https://docs.snowflake.com/en/sql-reference/functions/least_ignore_nulls) | Emulated |
 | [`LEFT`](https://docs.snowflake.com/en/sql-reference/functions/left) | Emulated |
 | [`LENGTH, LEN`](https://docs.snowflake.com/en/sql-reference/functions/length) | Partly works |
 | [`LIKE ALL`](https://docs.snowflake.com/en/sql-reference/functions/like_all) | Emulated |
@@ -1551,7 +1552,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`PARSE_DOCUMENT (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/parse_document-snowflake-cortex) | Not supported |
 | [`PARSE_IP`](https://docs.snowflake.com/en/sql-reference/functions/parse_ip) | Not supported |
 | [`PARSE_JSON`](https://docs.snowflake.com/en/sql-reference/functions/parse_json) | Emulated |
-| [`PARSE_URL`](https://docs.snowflake.com/en/sql-reference/functions/parse_url) | Not supported |
+| [`PARSE_URL`](https://docs.snowflake.com/en/sql-reference/functions/parse_url) | Emulated |
 | [`PARSE_XML`](https://docs.snowflake.com/en/sql-reference/functions/parse_xml) | Not supported |
 | [`PERCENTILE_CONT`](https://docs.snowflake.com/en/sql-reference/functions/percentile_cont) | Emulated |
 | [`PERCENTILE_DISC`](https://docs.snowflake.com/en/sql-reference/functions/percentile_disc) | Emulated |
@@ -1589,7 +1590,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`RANDSTR`](https://docs.snowflake.com/en/sql-reference/functions/randstr) | Emulated |
 | [`RANK`](https://docs.snowflake.com/en/sql-reference/functions/rank) | Works |
 | [`RATIO_TO_REPORT`](https://docs.snowflake.com/en/sql-reference/functions/ratio_to_report) | Emulated |
-| [`REDUCE`](https://docs.snowflake.com/en/sql-reference/functions/reduce) | Not supported |
+| [`REDUCE`](https://docs.snowflake.com/en/sql-reference/functions/reduce) | Emulated |
 | [`REFERENTIAL_INTEGRITY_COUNT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_referential_integrity_count) | Not supported |
 | [`REGEXP_COUNT`](https://docs.snowflake.com/en/sql-reference/functions/regexp_count) | Emulated |
 | [`REGEXP_EXTRACT_ALL`](https://docs.snowflake.com/en/sql-reference/functions/regexp_substr_all) | Emulated |
@@ -1610,7 +1611,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`REGR_VALX`](https://docs.snowflake.com/en/sql-reference/functions/regr_valx) | Not supported |
 | [`REGR_VALY`](https://docs.snowflake.com/en/sql-reference/functions/regr_valy) | Not supported |
 | [`REPEAT`](https://docs.snowflake.com/en/sql-reference/functions/repeat) | Emulated |
-| [`REPLACE`](https://docs.snowflake.com/en/sql-reference/functions/replace) | Partly works |
+| [`REPLACE`](https://docs.snowflake.com/en/sql-reference/functions/replace) | Emulated |
 | [`REPLICATION_GROUP_DANGLING_REFERENCES`](https://docs.snowflake.com/en/sql-reference/functions/replication_group_dangling_references) | Not supported |
 | [`REPLICATION_GROUP_LAG_HISTORY`](https://docs.snowflake.com/en/sql-reference/functions/replication_group_lag_history) | Not supported |
 | [`REPLICATION_GROUP_REFRESH_HISTORY, REPLICATION_GROUP_REFRESH_HISTORY_ALL`](https://docs.snowflake.com/en/sql-reference/functions/replication_group_refresh_history) | Not supported |
@@ -1646,7 +1647,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`ROW_NUMBER`](https://docs.snowflake.com/en/sql-reference/functions/row_number) | Works |
 | [`RPAD`](https://docs.snowflake.com/en/sql-reference/functions/rpad) | Emulated |
 | [`RTRIM`](https://docs.snowflake.com/en/sql-reference/functions/rtrim) | Works |
-| [`RTRIMMED_LENGTH`](https://docs.snowflake.com/en/sql-reference/functions/rtrimmed_length) | Not supported |
+| [`RTRIMMED_LENGTH`](https://docs.snowflake.com/en/sql-reference/functions/rtrimmed_length) | Emulated |
 | [`R_SQUARED (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_r_squared) | Not supported |
 | [`SANITIZE_WEBHOOK_CONTENT`](https://docs.snowflake.com/en/sql-reference/functions/sanitize_webhook_content) | Not supported |
 | [`SCHEDULED_TIME`](https://docs.snowflake.com/en/sql-reference/functions/scheduled_time) | Not supported |
@@ -1682,7 +1683,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SPECIAL_CHARACTER_COUNT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_special_character_count) | Not supported |
 | [`SPECIAL_CHARACTER_PERCENT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_special_character_percent) | Not supported |
 | [`SPLIT`](https://docs.snowflake.com/en/sql-reference/functions/split) | Emulated |
-| [`SPLIT_PART`](https://docs.snowflake.com/en/sql-reference/functions/split_part) | Partly works |
+| [`SPLIT_PART`](https://docs.snowflake.com/en/sql-reference/functions/split_part) | Emulated |
 | [`SPLIT_TEXT_MARKDOWN_HEADER (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/split_text_markdown_header-snowflake-cortex) | Not supported |
 | [`SPLIT_TEXT_RECURSIVE_CHARACTER (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/split_text_recursive_character-snowflake-cortex) | Not supported |
 | [`SPLIT_TO_TABLE`](https://docs.snowflake.com/en/sql-reference/functions/split_to_table) | Emulated |
@@ -2122,7 +2123,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`TO_UUID`](https://docs.snowflake.com/en/sql-reference/functions/to_uuid) | Not supported |
 | [`TO_VARIANT`](https://docs.snowflake.com/en/sql-reference/functions/to_variant) | Emulated |
 | [`TO_XML`](https://docs.snowflake.com/en/sql-reference/functions/to_xml) | Not supported |
-| [`TRANSFORM`](https://docs.snowflake.com/en/sql-reference/functions/transform) | Not supported |
+| [`TRANSFORM`](https://docs.snowflake.com/en/sql-reference/functions/transform) | Emulated |
 | [`TRANSLATE`](https://docs.snowflake.com/en/sql-reference/functions/translate) | Works |
 | [`TRANSLATE (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/translate-snowflake-cortex) | Not supported |
 | [`TRIM`](https://docs.snowflake.com/en/sql-reference/functions/trim) | Works |
@@ -2153,7 +2154,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`TRY_TO_TIMESTAMP / TRY_TO_TIMESTAMP_`](https://docs.snowflake.com/en/sql-reference/functions/try_to_timestamp) | Emulated |
 | [`TRY_TO_UUID`](https://docs.snowflake.com/en/sql-reference/functions/try_to_uuid) | Not supported |
 | [`TYPEOF`](https://docs.snowflake.com/en/sql-reference/functions/typeof) | Emulated |
-| [`UNICODE`](https://docs.snowflake.com/en/sql-reference/functions/unicode) | Not supported |
+| [`UNICODE`](https://docs.snowflake.com/en/sql-reference/functions/unicode) | Emulated |
 | [`UNIFORM`](https://docs.snowflake.com/en/sql-reference/functions/uniform) | Emulated |
 | [`UNIQUE_COUNT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_unique_count) | Not supported |
 | [`UNIQUE_COUNT_CHANGE_LAST_EIGHT_PERIODS (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_unique_count_change_last_eight_periods) | Not supported |
@@ -2214,7 +2215,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`ZERO_PERCENT_CHANGE_PERCENT_LAST_TWO_PERIODS (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_zero_percent_change_percent_last_two_periods) | Not supported |
 | [`ZIPF`](https://docs.snowflake.com/en/sql-reference/functions/zipf) | Not supported |
 | [`[ NOT ] BETWEEN`](https://docs.snowflake.com/en/sql-reference/functions/between) | Works |
-| [`[ NOT ] EQUAL_NULL`](https://docs.snowflake.com/en/sql-reference/functions/equal_null) | Not supported |
+| [`[ NOT ] EQUAL_NULL`](https://docs.snowflake.com/en/sql-reference/functions/equal_null) | Emulated |
 | [`[ NOT ] ILIKE`](https://docs.snowflake.com/en/sql-reference/functions/ilike) | Works |
 | [`[ NOT ] IN`](https://docs.snowflake.com/en/sql-reference/functions/in) | Works |
 | [`[ NOT ] LIKE`](https://docs.snowflake.com/en/sql-reference/functions/like) | Partly works |

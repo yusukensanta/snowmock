@@ -17,7 +17,7 @@ use snowmock_catalog::{
     PartitionMeta, Schema, Table, TableKind, TableSettings, already_exists, model::does_not_exist,
 };
 use snowmock_catalog::{sequence, typed};
-use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
+use snowmock_core::{Ident, SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_exec::ScanStats;
 use snowmock_sql::{
     ClusterKey, ColumnComment, Compiled, DropKind, NewConstraint, NewKey, ObjName, ObjectAlter,
@@ -159,8 +159,16 @@ fn found_type(found: &str, named: &str) -> SfError {
 /// The error of an `ALTER TABLE` that names a view, by its first change
 /// (recorded 2026-12-26). `None` for a change whose error isn't modelled:
 /// Snowflake renames the view.
-fn of_a_view(change: &TableChange) -> Option<SfError> {
+fn of_a_view(change: &TableChange, view: &str) -> Option<SfError> {
     match change {
+        TableChange::RenameColumn { .. } => Some(SfError::new(
+            "001757",
+            "42601",
+            format!(
+                "SQL compilation error:\nTable '{}' does not exist",
+                shown(view)
+            ),
+        )),
         TableChange::AddColumn { .. }
         | TableChange::DropColumns { .. }
         | TableChange::SetComment(_) => Some(found_type("VIEW", "TABLE")),
@@ -183,6 +191,81 @@ fn of_a_view(change: &TableChange) -> Option<SfError> {
         | TableChange::Recluster { .. }
         | TableChange::SetRetention(_) => None,
     }
+}
+
+/// A canonical name as an error message writes it.
+fn shown(name: &str) -> String {
+    Ident::normalize(&format!("\"{}\"", name.replace('"', "\"\""))).to_string()
+}
+
+/// `ALTER TABLE … RENAME COLUMN` (recorded 2026-12-26). Returns the old name and
+/// the new one, or `None` when `IF EXISTS` skips it.
+fn rename_column(
+    table: &mut Table,
+    column: &ObjName,
+    to: String,
+    if_exists: bool,
+) -> SfResult<Option<(String, String)>> {
+    // A name before the column's must be the table's.
+    let full = [&table.database, &table.schema, &table.name];
+    let found = column.0.split_last().and_then(|(name, of)| {
+        let ours = of.len() <= full.len() && full[full.len() - of.len()..].iter().copied().eq(of);
+        table.columns.iter().position(|c| ours && c.name == *name)
+    });
+    let old = found.map(|at| table.columns[at].name.clone());
+    if let Some(old) = &old
+        && table.settings.cluster_columns.contains(old)
+    {
+        return Err(SfError::new(
+            "003320",
+            "42601",
+            format!("Cannot rename column '{old}' which belongs to a clustering key\n"),
+        ));
+    }
+    if old.is_none() && !if_exists {
+        let written: Vec<String> = column.0.iter().map(|p| shown(p)).collect();
+        return Err(SfError::new(
+            "002001",
+            "02000",
+            format!(
+                "SQL compilation error:\nObject '{}' does not exist or not authorized.",
+                written.join(".")
+            ),
+        ));
+    }
+    // Also with `IF EXISTS` and no such column, and the column's own name.
+    if table.columns.iter().any(|c| c.name == to) {
+        return Err(already_exists(&format!(
+            "{}.{}",
+            shown(&table.name),
+            shown(&to)
+        )));
+    }
+    let (Some(at), Some(old)) = (found, old) else {
+        return Ok(None);
+    };
+    table.columns[at].name.clone_from(&to);
+    for constraint in &mut table.constraints {
+        for name in constraint.columns.iter_mut().filter(|c| **c == old) {
+            name.clone_from(&to);
+        }
+    }
+    Ok(Some((old, to)))
+}
+
+/// A file from before column ids has its columns by name alone, so such a
+/// column can't get another one.
+fn check_stored_by_id(
+    partitions: &[PartitionMeta],
+    renamed: Option<&(String, String)>,
+) -> SfResult<()> {
+    let mut stored = partitions.iter().flat_map(|p| &p.columns);
+    if renamed.is_some_and(|(old, _)| stored.any(|c| c.id == 0 && c.name == *old)) {
+        return Err(SfError::not_supported(
+            "RENAME COLUMN of a table with data written before columns had ids",
+        ));
+    }
+    Ok(())
 }
 
 /// `ALTER TABLE … DROP COLUMN`. A key goes with any of its columns (recorded
@@ -503,12 +586,14 @@ impl CatalogExec<'_> {
         })
     }
 
+    #[allow(clippy::too_many_lines)] // one arm for each statement
     pub(crate) fn run(&mut self, compiled: Compiled) -> SfResult<Output> {
         if std::mem::take(&mut self.copy_grants) {
             return self.create_copying_grants(compiled);
         }
         match compiled {
             Compiled::ConstSelect(_) => Err(SfError::internal("constant SELECT sent to catalog")),
+            Compiled::Explain { .. } => Err(SfError::internal("EXPLAIN sent to catalog")),
             Compiled::SetVariables(_)
             | Compiled::SetVariablesFromQuery { .. }
             | Compiled::UnsetVariables(_)
@@ -535,7 +620,12 @@ impl CatalogExec<'_> {
                 transient,
                 comment,
             } => self.create_database(name.last(), mode, transient, comment),
-            Compiled::CreateSchema { name, mode } => self.create_schema(&name, mode),
+            Compiled::CreateSchema {
+                name,
+                mode,
+                transient,
+                comment,
+            } => self.create_schema(&name, mode, transient, comment),
             Compiled::CloneSchema(clone) => self.clone_schema(clone),
             Compiled::CloneDatabase(clone) => self.clone_database(clone),
             table @ (Compiled::CreateTable { .. }
@@ -1680,7 +1770,13 @@ impl CatalogExec<'_> {
         }
     }
 
-    fn create_schema(&mut self, name: &ObjName, mode: CreateMode) -> SfResult<Output> {
+    fn create_schema(
+        &mut self,
+        name: &ObjName,
+        mode: CreateMode,
+        transient: bool,
+        comment: Option<String>,
+    ) -> SfResult<Output> {
         // A replacement drops what is in the old one: as in `drop`.
         let _alone = sequence::hold();
         let (database, schema) = self.resolve_schema(name, "CREATE SCHEMA")?;
@@ -1688,7 +1784,8 @@ impl CatalogExec<'_> {
             .store
             .database(&database)?
             .ok_or_else(|| does_not_exist("Database", &database))?
-            .transient;
+            .transient
+            || transient;
         if self.is_information_schema(&database, &schema)? {
             return crate::info_schema::create_refused(&database, mode);
         }
@@ -1698,7 +1795,7 @@ impl CatalogExec<'_> {
                 name: schema.clone(),
                 created_on: self.now,
                 owner: self.context.role.clone(),
-                comment: None,
+                comment,
                 transient,
             },
             mode,
@@ -1883,6 +1980,27 @@ impl CatalogExec<'_> {
         Ok(())
     }
 
+    /// Writes back the table that was `old` before an `ALTER TABLE`, and has
+    /// what refers to it follow. `names` are a key's and a column's, each the
+    /// old one and the new one.
+    fn store_altered(
+        &mut self,
+        [d, s, t]: [String; 3],
+        mut table: Table,
+        [key, column]: [Option<(String, String)>; 2],
+        replaced: Option<Renamed>,
+    ) -> SfResult<()> {
+        table.changed = Some(self.changed());
+        let mut renamed = Renamed::new([d.clone(), s.clone(), t.clone()], &table, key);
+        renamed.column = column;
+        self.store.update_table((&d, &s, &t), table)?;
+        let moved = renamed.new != renamed.old || renamed.key.is_some() || renamed.column.is_some();
+        for renamed in moved.then_some(renamed).into_iter().chain(replaced) {
+            self.store.follow_renamed(&renamed)?;
+        }
+        Ok(())
+    }
+
     fn alter_table(
         &mut self,
         name: &ObjName,
@@ -1901,7 +2019,7 @@ impl CatalogExec<'_> {
             self.require_database(&d)?;
             self.require_schema(&d, &s)?;
             if self.is_view(name, "ALTER TABLE")?
-                && let Some(e) = changes.first().and_then(of_a_view)
+                && let Some(e) = changes.first().and_then(|c| of_a_view(c, &t))
             {
                 return Err(e);
             }
@@ -1915,6 +2033,8 @@ impl CatalogExec<'_> {
         let partitions = self.store.partitions((&d, &s, &t))?;
         // A constraint's old name and its new one.
         let mut renamed: Option<(String, String)> = None;
+        // A column's old name and its new one.
+        let mut renamed_column = None;
         // A unique key that a primary key took the place of.
         let mut replaced = None;
         for change in changes {
@@ -1945,6 +2065,14 @@ impl CatalogExec<'_> {
                 }
                 TableChange::AlterConstraint { key, rely } => {
                     Self::alter_constraint(&mut table, &key, rely)?;
+                }
+                TableChange::RenameColumn {
+                    column,
+                    to,
+                    if_exists,
+                } => {
+                    renamed_column = rename_column(&mut table, &column, to, if_exists)?;
+                    check_stored_by_id(&partitions, renamed_column.as_ref())?;
                 }
                 TableChange::RenameConstraint { old, new } => {
                     constraint::rename(&mut table, &old, &new)?;
@@ -1983,13 +2111,8 @@ impl CatalogExec<'_> {
                 "SQL compilation error:\ncannot drop all the columns of a table",
             ));
         }
-        table.changed = Some(self.changed());
-        let renamed = Renamed::new([d.clone(), s.clone(), t.clone()], &table, renamed);
-        self.store.update_table((&d, &s, &t), table)?;
-        let moved = renamed.new != renamed.old || renamed.key.is_some();
-        for renamed in moved.then_some(renamed).into_iter().chain(replaced) {
-            self.store.follow_renamed(&renamed)?;
-        }
+        let names = [renamed, renamed_column];
+        self.store_altered([d, s, t], table, names, replaced)?;
         Ok(Output::status(SUCCESS))
     }
 
