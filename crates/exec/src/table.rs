@@ -33,13 +33,16 @@ use arrow::compute::{CastOptions, cast_with_options};
 use arrow::datatypes::{DataType, SchemaRef};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::pruning::PruningStatistics;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, ScalarValue};
 use datafusion::datasource::MemTable;
 use datafusion::error::{DataFusionError, Result as DfResult};
 use datafusion::logical_expr::{
     Expr, ExprSchemable, Operator, TableProviderFilterPushDown, TableType,
 };
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, InListExpr, LikeExpr, lit};
+use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
 use datafusion::physical_plan::ExecutionPlan;
 use snowmock_catalog::{ColumnStats, PartitionMeta};
@@ -123,6 +126,9 @@ impl SnowTable {
             let predicate = null_tests_of_columns(predicate, &df_schema)?;
             state.create_physical_expr(predicate, &df_schema)
         }) else {
+            return all;
+        };
+        let Ok(expr) = without_compared_cases(expr) else {
             return all;
         };
         // `None` when the filter says nothing about any column's range.
@@ -238,6 +244,58 @@ fn null_tests_of_columns(filter: Expr, schema: &DFSchema) -> DfResult<Expr> {
             })
         })
         .data()
+}
+
+/// Whether the pruner reads `op` as a comparison.
+fn is_comparison(op: Operator) -> bool {
+    matches!(
+        op,
+        Operator::Eq
+            | Operator::NotEq
+            | Operator::Lt
+            | Operator::LtEq
+            | Operator::Gt
+            | Operator::GtEq
+            | Operator::IsDistinctFrom
+            | Operator::IsNotDistinctFrom
+            | Operator::LikeMatch
+            | Operator::NotLikeMatch
+            | Operator::ILikeMatch
+            | Operator::NotILikeMatch
+    )
+}
+
+/// `expr` with `true` for each comparison of a `CASE` that reads a column, which is
+/// what the pruner makes of one: it can't bound it. To say so it writes the `CASE`
+/// out, and the engine writes a `CASE` with the branches in it twice, so that nested
+/// ones took twice as long and twice the memory for each level (#379).
+fn without_compared_cases(expr: Arc<dyn PhysicalExpr>) -> DfResult<Arc<dyn PhysicalExpr>> {
+    let has_case = |e: &Arc<dyn PhysicalExpr>| {
+        e.exists(|e| Ok(e.is::<CaseExpr>() && !collect_columns(e).is_empty()))
+    };
+    // From the outside in: a comparison of `true` with a column, as `b = (x > 1)`
+    // would become, the pruner would take for a bound on `b`.
+    expr.transform_down(|e| {
+        let compared = if let Some(binary) = e.downcast_ref::<BinaryExpr>() {
+            is_comparison(*binary.op()) && (has_case(binary.left())? || has_case(binary.right())?)
+        } else if let Some(like) = e.downcast_ref::<LikeExpr>() {
+            has_case(like.expr())? || has_case(like.pattern())?
+        } else if let Some(list) = e.downcast_ref::<InListExpr>() {
+            let mut compared = has_case(list.expr())?;
+            for item in list.list() {
+                compared = compared || has_case(item)?;
+            }
+            compared
+        } else {
+            false
+        };
+        Ok(if compared {
+            Transformed::new(lit(true), true, TreeNodeRecursion::Jump)
+        } else {
+            Transformed::no(e)
+        })
+    })
+    .data()
 }
 
 #[async_trait::async_trait]
@@ -382,5 +440,66 @@ impl PruningStatistics for PartitionStatistics<'_> {
     #[allow(clippy::mutable_key_type)] // the trait's signature
     fn contained(&self, _column: &Column, _values: &HashSet<ScalarValue>) -> Option<BooleanArray> {
         None // no per-value structures (like Bloom filters) yet
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use arrow::datatypes::{Field, Schema};
+    use datafusion::physical_expr::expressions::{binary, case, col, in_list};
+
+    use super::*;
+
+    /// How many nodes `expr` has.
+    fn size(expr: &Arc<dyn PhysicalExpr>) -> usize {
+        let children = expr.children().into_iter().map(size);
+        1 + children.sum::<usize>()
+    }
+
+    /// The pruner would write the `CASE` out to say that it can't bound it.
+    #[test]
+    fn a_compared_case_is_true_to_the_pruner() {
+        let schema = Schema::new(vec![Field::new("Q", DataType::Int64, true)]);
+        let q = col("Q", &schema).unwrap();
+        let compare =
+            |left: Arc<dyn PhysicalExpr>| binary(left, Operator::Gt, lit(1_i64), &schema).unwrap();
+        let nested = (0..40).fold(Arc::clone(&q), |inner, _| {
+            case(
+                None,
+                vec![(compare(Arc::clone(&q)), Arc::clone(&q))],
+                Some(inner),
+            )
+            .unwrap()
+        });
+        let expr = without_compared_cases(compare(nested)).unwrap();
+        assert_eq!(expr.to_string(), "true");
+
+        // Also where the comparison is compared, or is in a list, so that nothing is
+        // left of which a column's bounds could say something.
+        let flag = col("Q", &schema).unwrap();
+        let inner = case(None, vec![(compare(Arc::clone(&q)), Arc::clone(&q))], None).unwrap();
+        let outer = binary(
+            binary(flag, Operator::Eq, lit(1_i64), &schema).unwrap(),
+            Operator::Eq,
+            compare(Arc::clone(&inner)),
+            &schema,
+        )
+        .unwrap();
+        assert_eq!(without_compared_cases(outer).unwrap().to_string(), "true");
+        let list = in_list(lit(1_i64), vec![inner, lit(2_i64)], &false, &schema).unwrap();
+        assert_eq!(without_compared_cases(list).unwrap().to_string(), "true");
+
+        // A Boolean `CASE` is a condition, which the pruner reads branch by branch.
+        let condition = case(
+            None,
+            vec![(compare(Arc::clone(&q)), compare(Arc::clone(&q)))],
+            Some(compare(Arc::clone(&q))),
+        )
+        .unwrap();
+        let expr = without_compared_cases(Arc::clone(&condition)).unwrap();
+        assert_eq!(size(&expr), size(&condition));
+        assert_eq!(expr.to_string(), condition.to_string());
     }
 }
