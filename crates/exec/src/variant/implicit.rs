@@ -390,6 +390,29 @@ fn extremes(args: &mut [Expr], schema: &DFSchema) -> Result<()> {
             }
         }
     }
+    // What stands before the string that makes all of it text is a `VARIANT`
+    // by then, if one of them is.
+    let mut text = None;
+    for (i, result) in results.iter().enumerate() {
+        if is_text(&result.get_type(schema)?) {
+            text = Some(i);
+            break;
+        }
+    }
+    let variant = results
+        .iter()
+        .position(|e| semi(e, schema) == Some(Kind::Variant));
+    if let (Some(variant), Some(text)) = (variant, text)
+        && variant < text
+    {
+        for result in &mut results[..text] {
+            let ty = result.get_type(schema)?;
+            if !ty.is_null() && json_type(&ty) && Kind::of(&ty) != Some(Kind::Variant) {
+                let inner = std::mem::replace(*result, lit(ScalarValue::Null));
+                **result = to_variant_call(inner);
+            }
+        }
+    }
     one_type(&mut results, schema)
 }
 

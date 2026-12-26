@@ -750,6 +750,10 @@ fn an_array_or_object_first_decides_about_a_conditional() {
     for (exprs, want) in [
         ("coalesce(a, v), nvl(a, v)", "[1]|[1]"),
         (
+            "greatest(v, a, 'x'), greatest(1, v, a, 'x'), least(v, a, 'x')",
+            "x|x|5",
+        ),
+        (
             "case when 1 = 1 then a else o end",
             "001038 SQL compilation error:\nCan not convert parameter 'O' of type [OBJECT] into expected type [ARRAY]",
         ),
