@@ -86,6 +86,7 @@ mod merge;
 mod missing_sorts;
 mod mixed_bytes;
 mod names;
+mod nan;
 mod now;
 mod null_args;
 mod number_format;
@@ -915,6 +916,7 @@ fn analyzer_rules(builder: SessionStateBuilder, time: &StatementTime) -> Session
     builder
         .with_analyzer_rule(Arc::new(as_text::Rule::new(time)))
         .with_analyzer_rule(Arc::new(on_subqueries::Rule))
+        .with_analyzer_rule(Arc::new(nan::Rule::new()))
 }
 
 /// The engine's logical rules, with snowmock's.
