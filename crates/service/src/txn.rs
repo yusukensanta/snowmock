@@ -23,6 +23,8 @@ use snowmock_catalog::{
 };
 use snowmock_core::{SfError, SfResult, Timestamp};
 
+use crate::temporary::Temporary;
+
 /// What a transaction did to one table.
 #[derive(Debug)]
 struct Change {
@@ -226,11 +228,20 @@ impl Transaction {
 pub(crate) struct Recording<'a> {
     inner: &'a dyn MetadataStore,
     txn: &'a Transaction,
+    temporary: &'a Temporary,
 }
 
 impl<'a> Recording<'a> {
-    pub(crate) fn new(inner: &'a dyn MetadataStore, txn: &'a Transaction) -> Self {
-        Self { inner, txn }
+    pub(crate) fn new(
+        inner: &'a dyn MetadataStore,
+        txn: &'a Transaction,
+        temporary: &'a Temporary,
+    ) -> Self {
+        Self {
+            inner,
+            txn,
+            temporary,
+        }
     }
 
     /// Runs `change`, which changes the partitions of `table`, and remembers
@@ -343,10 +354,16 @@ impl MetadataStore for Recording<'_> {
         self.inner.touch_table(table, at)
     }
     fn create_object(&self, object: CatalogObject, mode: CreateMode) -> SfResult<Created> {
-        self.inner.create_object(object, mode)
+        match self.temporary.create(self.inner, object, mode)? {
+            Ok(created) => Ok(created),
+            Err(permanent) => self.inner.create_object(permanent, mode),
+        }
     }
     fn object(&self, key: &ObjectKey) -> SfResult<Option<CatalogObject>> {
-        self.inner.object(key)
+        match self.temporary.object(self.inner, key)? {
+            None => self.inner.object(key),
+            found => Ok(found),
+        }
     }
     fn objects(
         &self,
@@ -354,15 +371,23 @@ impl MetadataStore for Recording<'_> {
         database: Option<&str>,
         schema: Option<&str>,
     ) -> SfResult<Vec<CatalogObject>> {
-        self.inner.objects(kind, database, schema)
+        let found = self.inner.objects(kind, database, schema)?;
+        self.temporary
+            .among(self.inner, (kind, database, schema), found)
     }
     fn drop_object(&self, key: &ObjectKey, at: Timestamp) -> SfResult<bool> {
-        self.inner.drop_object(key, at)
+        Ok(self.temporary.drop(self.inner, key, at)? || self.inner.drop_object(key, at)?)
     }
     fn undrop_object(&self, key: &ObjectKey) -> SfResult<()> {
+        if self.temporary.undrop(self.inner, key)? {
+            return Ok(());
+        }
         self.inner.undrop_object(key)
     }
     fn update_object(&self, old: &ObjectKey, object: CatalogObject) -> SfResult<()> {
+        if self.temporary.update(self.inner, old, &object)? {
+            return Ok(());
+        }
         self.inner.update_object(old, object)
     }
     fn add_partitions(&self, table: (&str, &str, &str), parts: Vec<PartitionMeta>) -> SfResult<()> {

@@ -111,6 +111,17 @@ struct Stage {
     object: Option<CatalogObject>,
 }
 
+/// The key prefix of the files of a named stage.
+pub(crate) fn named_root(key: &ObjectKey, created_on: Timestamp) -> String {
+    format!(
+        "named/{}/{}/{}/{}",
+        segment(key.database.as_deref().unwrap_or_default()),
+        segment(key.schema.as_deref().unwrap_or_default()),
+        segment(&key.name),
+        created_on.as_micros()
+    )
+}
+
 impl Stage {
     /// What tells this stage from others: the last part of its key.
     fn id(&self) -> &str {
@@ -1593,13 +1604,7 @@ impl CatalogExec<'_> {
                     )));
                 }
                 Ok(Stage {
-                    root: format!(
-                        "named/{}/{}/{}/{}",
-                        segment(key.database.as_deref().unwrap_or_default()),
-                        segment(key.schema.as_deref().unwrap_or_default()),
-                        segment(&key.name),
-                        object.created_on.as_micros()
-                    ),
+                    root: named_root(&key, object.created_on),
                     shown: format!("{}/", key.name.to_lowercase()),
                     object: Some(object),
                 })
@@ -2521,8 +2526,16 @@ pub(crate) fn run(
             // The files go with the stage, or with the table whose stage it is.
             Some((before, new)) => {
                 let out = exec.run(other)?;
-                let after = exec.stage(&new, user, "ALTER")?;
-                stages.rename(&before.root, &after.root)?;
+                let after = match (&new.stage, &before.object) {
+                    // By its name it could be a temporary one that hides it.
+                    (StageRef::Named(name), Some(object)) => {
+                        let ty = CatalogExec::object_type(&["STAGE"])?;
+                        let key = exec.object_key(ty, name, String::new(), "ALTER")?;
+                        named_root(&key, object.created_on)
+                    }
+                    _ => exec.stage(&new, user, "ALTER")?.root,
+                };
+                stages.rename(&before.root, &after)?;
                 out
             }
         },
