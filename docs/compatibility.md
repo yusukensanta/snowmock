@@ -139,6 +139,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 
 ### Catalog and objects
 
+- `database..name` is the `PUBLIC` schema, as on Snowflake; `PUBLIC` then shows in a view's stored text and in computed column names ([catalog](internals/catalog.md#differences)).
 - There is no RBAC: owners are the current role, system roles aren't listed, and `USE ROLE` / `USE WAREHOUSE` accept any name.
 - Secondary roles are bookkeeping too: `USE SECONDARY ROLES` changes what `CURRENT_SECONDARY_ROLES()` returns, and a list of roles is refused ([warehouses, roles and users](internals/warehouses-roles-users.md)).
 - Grants are bookkeeping ([grants](internals/grants.md)). `GRANT` and `REVOKE` change what `SHOW GRANTS` and the role views of `INFORMATION_SCHEMA` show and nothing else: any role can do anything.
