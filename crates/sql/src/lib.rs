@@ -1060,6 +1060,19 @@ fn insert_statement(insert: sqlparser::ast::Insert, sql: &str) -> SfResult<Compi
     let sqlparser::ast::TableObject::TableName(table) = &insert.table else {
         return Err(SfError::not_supported("INSERT INTO TABLE(<function>)"));
     };
+    // Clauses of other databases, which would be left out: in the order
+    // they are written in, so that the first one is reported.
+    let foreign: [(bool, &[&str]); 6] = [
+        (insert.or.is_some(), &["OR", "REPLACE"]),
+        (insert.partitioned.is_some(), &["PARTITION"]),
+        (insert.overriding.is_some(), &["OVERRIDING"]),
+        (insert.output.is_some(), &["OUTPUT"]),
+        (insert.on.is_some(), &["ON"]),
+        (insert.returning.is_some(), &["RETURNING"]),
+    ];
+    if let Some((_, words)) = foreign.into_iter().find(|(written, _)| *written) {
+        return Err(dml_errors::Tokens::of(sql).clause(words));
+    }
     // Only `INSERT [OVERWRITE] INTO <table>`, without the word TABLE.
     if !insert.into || insert.has_table_keyword {
         return Err(dml_errors::Tokens::of(sql).insert_target());
