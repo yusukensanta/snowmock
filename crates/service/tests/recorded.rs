@@ -309,6 +309,7 @@ recorded! {
     merge_errors
     merge_results
     merge_sources_and_casts
+    minus
     recursive_names
     numbers
     object_construct_star

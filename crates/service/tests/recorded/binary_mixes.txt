@@ -241,7 +241,6 @@ inconsistent data type for result columns for set operator input branches, expec
 > SELECT x r FROM ~m MINUS SELECT '50'
 ERR 1790 42601 SQL compilation error:
 inconsistent data type for result columns for set operator input branches, expected VARCHAR(2), got BINARY(8388608)
-snowmock: ERR SNOWMOCK-0001
 
 > SELECT LPAD(x, 3, '0') r FROM ~m
 ERR 1044 42P13 SQL compilation error: error line 1 at position 7

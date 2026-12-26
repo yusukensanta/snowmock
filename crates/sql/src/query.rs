@@ -34,7 +34,7 @@ use sqlparser::ast::{
     Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
     JoinConstraint, JoinOperator, LambdaFunction, LimitClause, ObjectName, ObjectNamePart,
     OneOrManyWithParens, Query, RenameSelectItem, Select, SelectItem,
-    SelectItemQualifiedWildcardKind, SetExpr, SetQuantifier, TableAlias, TableAliasColumnDef,
+    SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, TableAlias, TableAliasColumnDef,
     TableFactor, TableWithJoins, TimezoneInfo, Top, TopQuantity, Values, Visit, VisitMut, Visitor,
     VisitorMut, WildcardAdditionalOptions, WindowFrameBound, WindowSpec, WindowType,
     visit_relations,
@@ -232,6 +232,7 @@ impl VisitorMut for Normalize<'_> {
         }
         top_as_limit(query);
         drop_plus_in_limits(query);
+        minus_as_except(&mut query.body);
         alias_projection(&mut query.body, self.source.as_ref());
         ControlFlow::Continue(())
     }
@@ -1334,6 +1335,20 @@ fn no_rows() -> Values {
         explicit_row: false,
         value_keyword: false,
         rows: Vec::new(),
+    }
+}
+
+/// Writes `MINUS` as `EXCEPT`, which is what it is, for the engine.
+fn minus_as_except(body: &mut SetExpr) {
+    if let SetExpr::SetOperation {
+        op, left, right, ..
+    } = body
+    {
+        if *op == SetOperator::Minus {
+            *op = SetOperator::Except;
+        }
+        minus_as_except(left);
+        minus_as_except(right);
     }
 }
 
