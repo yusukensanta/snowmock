@@ -407,6 +407,8 @@ impl ExprPlanner for Planner {
             ast::BinaryOperator::LtEq => Operator::LtEq,
             ast::BinaryOperator::Gt => Operator::Gt,
             ast::BinaryOperator::GtEq => Operator::GtEq,
+            // `EQUAL_NULL`, which `snowmock-sql` writes so.
+            ast::BinaryOperator::Spaceship => Operator::IsNotDistinctFrom,
             _ => return Ok(PlannerResult::Original(expr)),
         };
         if !instants(&mut [&mut expr.left, &mut expr.right], schema) {

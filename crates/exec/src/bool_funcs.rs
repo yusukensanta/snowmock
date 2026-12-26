@@ -118,7 +118,8 @@ impl ExprPlanner for Planner {
             return internal_err!("{called} takes a value");
         };
         if name == "equal_null" {
-            return internal_err!("{called} is written as `IS NOT DISTINCT FROM`");
+            // With `OVER` or `DISTINCT`, which `snowmock-sql` leaves as they are.
+            return Err(sf(SfError::not_supported(format!("{called} in this form"))));
         }
         check_numbers(&called, std::iter::once(&first).chain(&second), schema)?;
         let zero = Expr::Literal(ScalarValue::Decimal128(Some(0), 18, 0), None);
