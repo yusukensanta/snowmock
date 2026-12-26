@@ -59,6 +59,20 @@ impl MemoryStore {
             .map_err(|_| SfError::internal("metadata store poisoned"))
     }
 
+    /// The role or user `key`, which this store doesn't have, is gone or has
+    /// the name `new` now: grants to it go or follow.
+    ///
+    /// # Errors
+    /// Only on internal failures.
+    pub fn follow_grantee(&self, key: &ObjectKey, new: Option<&ObjectKey>) -> SfResult<()> {
+        let mut grants = self.lock_grants()?;
+        match new {
+            Some(new) => grant::renamed(&mut grants, key, new),
+            None => grant::dropped(&mut grants, key),
+        }
+        Ok(())
+    }
+
     fn lock_objects(&self) -> SfResult<std::sync::MutexGuard<'_, Vec<ObjectEntry>>> {
         self.objects
             .lock()

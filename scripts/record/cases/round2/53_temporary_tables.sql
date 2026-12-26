@@ -1,0 +1,71 @@
+-- TEMPORARY tables beside permanent tables and views of their name.
+-- What snowmock answers is in docs/internals/catalog.md.
+
+-- case: temporary_tables.names
+CREATE TABLE tt (a INT);
+INSERT INTO tt VALUES (1);
+CREATE TEMPORARY TABLE tt (b INT, c INT);
+SELECT * FROM tt;
+SHOW TABLES;
+SHOW TERSE TABLES;
+SHOW TERSE OBJECTS;
+SELECT table_name, table_type, is_transient FROM information_schema.tables WHERE table_schema = CURRENT_SCHEMA() ORDER BY table_type;
+SELECT column_name FROM information_schema.columns WHERE table_schema = CURRENT_SCHEMA() ORDER BY column_name;
+CREATE TEMPORARY TABLE tt (z INT);
+CREATE TABLE tt (z INT);
+CREATE TABLE IF NOT EXISTS tt (z INT);
+CREATE OR REPLACE TABLE tt (p INT);
+DESCRIBE TABLE tt;
+DROP TABLE tt;
+DESCRIBE TABLE tt;
+DROP TABLE tt;
+DROP TABLE tt;
+
+-- case: temporary_tables.other_statements
+CREATE TEMPORARY TABLE a (x INT);
+CREATE TABLE b (x INT);
+ALTER TABLE a RENAME TO b;
+ALTER TABLE b RENAME TO a;
+SHOW TABLES;
+DROP TABLE a;
+UNDROP TABLE a;
+DROP TABLE a;
+CREATE TEMPORARY TABLE v (x INT);
+CREATE VIEW v AS SELECT 1 y;
+SELECT * FROM v;
+DROP VIEW v;
+DROP TABLE v;
+SELECT * FROM v;
+CREATE TEMPORARY TABLE p (id INT PRIMARY KEY);
+CREATE TABLE c (r INT REFERENCES p (id));
+
+-- case: temporary_tables.transactions
+CREATE TABLE t (a INT);
+BEGIN;
+INSERT INTO t VALUES (1);
+CREATE TEMPORARY TABLE tt (a INT);
+ROLLBACK;
+SELECT a FROM t;
+BEGIN;
+INSERT INTO tt VALUES (1);
+ROLLBACK;
+SELECT a FROM tt;
+BEGIN;
+INSERT INTO tt VALUES (2);
+DROP TABLE tt;
+ROLLBACK;
+SELECT a FROM tt;
+
+-- case: temporary_tables.like_clone_ctas
+CREATE TEMPORARY TABLE tt (c INT);
+INSERT INTO tt VALUES (5);
+CREATE TEMPORARY TABLE t1 AS SELECT * FROM tt;
+CREATE TEMPORARY TABLE t2 LIKE tt;
+CREATE TEMPORARY TABLE t3 CLONE tt;
+CREATE TABLE t4 CLONE tt;
+CREATE TRANSIENT TABLE t5 CLONE tt;
+CREATE TABLE t6 LIKE tt;
+CREATE TABLE tt AS SELECT 9 k;
+CREATE OR REPLACE TABLE tt AS SELECT 9 k;
+SELECT * FROM tt;
+SHOW TABLES;
