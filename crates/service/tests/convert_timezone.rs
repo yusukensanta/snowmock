@@ -406,6 +406,11 @@ fn a_timestamp_tz_counts_once_by_its_instant() {
             "2",
         ),
         (
+            // Without an order, as the values came.
+            "select listagg(distinct t, ';') from v where id < 3".into(),
+            "2020-01-01 10:00:00.000 Z;2020-01-01 09:00:00.000 Z",
+        ),
+        (
             "select listagg(id, ',') within group (order by t, id) from v".into(),
             "2,4,1,3,5",
         ),

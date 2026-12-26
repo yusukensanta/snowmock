@@ -280,7 +280,9 @@ fn distinct_tz(args: &mut [Expr], schema: &DFSchema) -> Result<Option<Expr>> {
     let Some(distinct) = distinct else {
         return Ok(None);
     };
-    if !is_timestamp_tz(&value.get_type(schema)?) {
+    // A second copy of a volatile one, a sequence's number say, would be
+    // another value: that one goes by its text.
+    if value.is_volatile() || !is_timestamp_tz(&value.get_type(schema)?) {
         return Ok(None);
     }
     let text = format!("{SAME}{distinct}");
@@ -660,16 +662,22 @@ struct Group {
     places: HashMap<Vec<u8>, usize>,
 }
 
-/// The bytes that [`Group::same`] put at the end of `key`.
-fn identity(key: &[u8]) -> &[u8] {
-    let Some((rest, length)) = key.split_last_chunk::<8>() else {
-        return key;
-    };
-    let length = usize::try_from(u64::from_be_bytes(*length)).unwrap_or(0);
-    &rest[rest.len().saturating_sub(length)..]
-}
-
 impl Group {
+    /// `key` as the bytes of the order and those that [`Group::same`] put at
+    /// its end.
+    fn parts<'a>(&self, key: &'a [u8]) -> (&'a [u8], &'a [u8]) {
+        let plain = (key, &[][..]);
+        if self.same.is_none() {
+            return plain;
+        }
+        let Some((rest, length)) = key.split_last_chunk::<8>() else {
+            return plain;
+        };
+        let length = usize::try_from(u64::from_be_bytes(*length)).unwrap_or(0);
+        rest.split_at_checked(rest.len().wrapping_sub(length))
+            .unwrap_or(plain)
+    }
+
     fn add(&mut self, row: Row) {
         match self.job {
             Job::Mode => {
@@ -694,7 +702,8 @@ impl Group {
 
     fn text(&self, between: &str) -> Result<ScalarValue> {
         let mut rows: Vec<&Row> = self.rows.iter().collect();
-        rows.sort_by(|a, b| a.key.cmp(&b.key));
+        // By the keys of the order alone, so equal ones stay as they came.
+        rows.sort_by(|a, b| self.parts(&a.key).0.cmp(self.parts(&b.key).0));
         let mut seen = BTreeSet::new();
         let mut out = String::new();
         let mut first = true;
@@ -703,7 +712,7 @@ impl Group {
         for row in rows {
             let text = row.value.try_as_str().flatten().unwrap_or_default();
             let identity = match self.same {
-                Some(_) => identity(&row.key),
+                Some(_) => self.parts(&row.key).1,
                 None => text.as_bytes(),
             };
             if self.distinct && !seen.insert(identity) {
@@ -769,7 +778,6 @@ impl Accumulator for Group {
                 .as_ref()
                 .map_or_else(Vec::new, |k| k.row(i).as_ref().to_vec());
             if let Some(same) = &same {
-                // Row keys are prefix-free, so these order only equal keys.
                 let bytes = same.as_binary::<i32>().value(i);
                 key.extend_from_slice(bytes);
                 key.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
