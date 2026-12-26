@@ -19,6 +19,7 @@
 //! `VALUES` list passes its cells as text, so a `TIMESTAMP_LTZ` cell is written
 //! there as the column reads it.
 
+use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -40,9 +41,9 @@ use datafusion::execution::context::QueryPlanner;
 use datafusion::logical_expr::expr::{Case, Cast, ScalarFunction};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ExprSchemable, GroupingSet, LogicalPlan, Operator, Projection,
-    ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, Union,
-    Values, Volatility, binary_expr, lit,
+    ColumnarValue, Expr, GroupingSet, LogicalPlan, Operator, Projection, ReturnFieldArgs,
+    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, Union, Values, Volatility,
+    binary_expr, lit,
 };
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercion;
 use datafusion::optimizer::{AnalyzerRule, ApplyOrder, OptimizerConfig, OptimizerRule};
@@ -535,7 +536,7 @@ fn mentions_zoned(plan: &LogicalPlan) -> Result<bool> {
         let schema = input_schema(node)?;
         node.apply_expressions(|expr| {
             expr.apply(|e| {
-                found |= e.get_type(&schema).is_ok_and(|t| zoned(&t));
+                found |= e.type_of(&schema).is_ok_and(|t| zoned(&t));
                 Ok(TreeNodeRecursion::Continue)
             })
         })?;
@@ -772,7 +773,7 @@ fn read_texts(
         if read
             || !detect::reads(to)
             || (constants && (arg.any_column_refs() || arg.contains_outer()))
-            || !is_text(&arg.get_type(&schema)?)
+            || !is_text(&arg.type_of(&schema)?)
         {
             return Ok(false);
         }
@@ -849,7 +850,7 @@ fn zoneless(ty: &DataType) -> bool {
 fn zoneless_to_ltz(values: &mut [&mut Expr], schema: &DFSchema) -> Result<bool> {
     let types = values
         .iter()
-        .map(|v| v.get_type(schema))
+        .map(|v| v.type_of(schema))
         .collect::<Result<Vec<_>>>()?;
     let mut changed = false;
     if types.iter().any(zoned) {
@@ -875,7 +876,7 @@ fn subquery_to_ltz(value: &mut Expr, subquery: &mut Subquery, schema: &DFSchema)
     let (Some((qualifier, field)), None) = (columns.next(), columns.next()) else {
         return Ok(false);
     };
-    let ty = value.get_type(schema)?;
+    let ty = value.type_of(schema)?;
     if zoned(&ty) && zoneless(field.data_type()) {
         let mut column = Expr::Column(Column::new(qualifier.cloned(), field.name()));
         cast_to(&mut column, ltz_type());
@@ -953,7 +954,7 @@ fn nullif(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let [first, second] = f.args.as_mut_slice() else {
         return Ok(Transformed::no(expr));
     };
-    let (a, b) = (first.get_type(schema)?, second.get_type(schema)?);
+    let (a, b) = (first.type_of(schema)?, second.type_of(schema)?);
     if zoned(&a) && zoneless(&b) {
         cast_to(second, ltz_type());
         Ok(Transformed::yes(expr))
@@ -1056,7 +1057,7 @@ fn cells_to_text(
             if !is_text(cast.field.data_type()) {
                 continue;
             }
-            let from = cast.expr.get_type(schema)?;
+            let from = cast.expr.type_of(schema)?;
             let is_tz = is_timestamp_tz(&from);
             if is_tz && matches!(to, DataType::Timestamp(..)) {
                 return Err(DataFusionError::External(Box::new(SfError::not_supported(
@@ -1091,9 +1092,8 @@ fn rewrite_expr(expr: Expr, schema: &DFSchema, time_zone: &str) -> Result<Transf
             vec![arg],
         ))
     };
-    let applies = |from: &Expr, to: &DataType| -> Result<bool> {
-        Ok(needs_zone(&from.get_type(schema)?, to))
-    };
+    let applies =
+        |from: &Expr, to: &DataType| -> Result<bool> { Ok(needs_zone(&from.type_of(schema)?, to)) };
     Ok(match expr {
         Expr::Cast(cast) if applies(&cast.expr, cast.field.data_type())? => {
             Transformed::yes(call(cast.field.data_type().clone(), false, *cast.expr))
@@ -1107,7 +1107,7 @@ fn rewrite_expr(expr: Expr, schema: &DFSchema, time_zone: &str) -> Result<Transf
             if f.func.name() == "snowmock_cast_varchar"
                 && f.args
                     .first()
-                    .map(|a| a.get_type(schema))
+                    .map(|a| a.type_of(schema))
                     .transpose()?
                     .is_some_and(|t| zoned(&t) || is_timestamp_tz(&t)) =>
         {
@@ -1121,7 +1121,7 @@ fn rewrite_expr(expr: Expr, schema: &DFSchema, time_zone: &str) -> Result<Transf
             if matches!(f.func.name(), "to_date" | "to_time")
                 && f.args.len() == 1
                 && f.args[0]
-                    .get_type(schema)
+                    .type_of(schema)
                     .map(|t| zoned(&t) || is_timestamp_tz(&t))? =>
         {
             let value = f.args.remove(0);

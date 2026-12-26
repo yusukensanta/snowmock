@@ -14,6 +14,7 @@
 //! - The slices of `TIME_SLICE` are counted from 1970-01-01, those of weeks
 //!   from the first day of its week.
 
+use crate::typing::TypeOf as _;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -31,8 +32,8 @@ use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
-    Cast, ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, TypeSignature, Volatility, lit,
+    Cast, ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+    Signature, TypeSignature, Volatility, lit,
 };
 use snowmock_core::SfError;
 
@@ -168,7 +169,7 @@ enum Kind {
 }
 
 fn kind(expr: &Expr, schema: &DFSchema) -> Result<Kind> {
-    Ok(match expr.get_type(schema)? {
+    Ok(match expr.type_of(schema)? {
         DataType::Date32 => Kind::Date,
         DataType::Time64(_) => Kind::Time,
         DataType::Timestamp(_, None) => Kind::Timestamp(Zone::Ntz),
@@ -243,7 +244,7 @@ impl Planner {
 
     /// `value` rounded to a whole number of 32 bits.
     fn whole(&self, value: &Expr, function: &str, schema: &DFSchema) -> Result<Expr> {
-        if value.get_type(schema)? == DataType::Boolean {
+        if value.type_of(schema)? == DataType::Boolean {
             return Err(refused(function, std::slice::from_ref(value), schema)?);
         }
         // A `VARIANT` is read as a number first.
@@ -353,7 +354,7 @@ impl Planner {
             Kind::Date => "DATE_ADDMONTHSEOMTODATE",
             _ => "DATE_ADDMONTHSEOMTOTIMESTAMP",
         };
-        if amount.get_type(schema)? == DataType::Boolean {
+        if amount.type_of(schema)? == DataType::Boolean {
             let both = [amount.clone(), value.clone()];
             return Err(refused(internal, &both, schema)?);
         }
@@ -434,7 +435,7 @@ impl Planner {
     /// Each of `args` as a whole number; `001044` for a `BOOLEAN`.
     fn parts(&self, args: &[Expr], function: &str, schema: &DFSchema) -> Result<Vec<Expr>> {
         for value in args {
-            if value.get_type(schema)? == DataType::Boolean {
+            if value.type_of(schema)? == DataType::Boolean {
                 return Err(refused(function, args, schema)?);
             }
         }

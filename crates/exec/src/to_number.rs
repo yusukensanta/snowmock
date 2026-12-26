@@ -7,13 +7,14 @@
 //! and the checks of its precision and scale (recorded on Snowflake
 //! 2026-12-26, `recorded_calls/conversions.txt`).
 
+use crate::typing::TypeOf as _;
 use arrow::datatypes::DataType;
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
-    Cast, ColumnarValue, Expr, ExprSchemable, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
-    Signature, TryCast, TypeSignature, Volatility,
+    Cast, ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TryCast,
+    TypeSignature, Volatility,
 };
 use snowmock_core::SfError;
 
@@ -109,7 +110,7 @@ impl Call {
             return Err(sf(args::arity(&self.written, 1, 0)));
         }
         // A string as the second argument is a format.
-        let format = got > 1 && args[1].get_type(schema)?.is_string();
+        let format = got > 1 && args[1].type_of(schema)?.is_string();
         let most = match (self.double, format) {
             (true, _) => 2,
             (false, true) => 4,
@@ -136,7 +137,7 @@ impl Call {
     fn formatted(&self, mut args: Vec<Expr>, schema: &DFSchema) -> Result<Expr> {
         let value = args.remove(0);
         let format = args.remove(0);
-        let ty = value.get_type(schema)?;
+        let ty = value.type_of(schema)?;
         if !ty.is_string() {
             // `TO_DOUBLE` of a number takes no format.
             if self.double && ty.is_floating() {
@@ -149,7 +150,7 @@ impl Call {
             let message = format!("argument needs to be a string: '{shown}'");
             return Err(sf(compilation("001045", &message)));
         }
-        let format_type = format.get_type(schema)?;
+        let format_type = format.type_of(schema)?;
         if !(format_type.is_string() || format_type == DataType::Null) {
             let message = "argument 2 to function TO_DOUBLE needs to be a string";
             return Err(sf(SfError::not_supported(message)));
@@ -231,7 +232,7 @@ impl Call {
         }
         let found = match value.try_as_str() {
             Some(Some(text)) => format!("''{text}''"),
-            _ if value.is_null() || arg.get_type(schema)? == DataType::Null => "'null'".to_string(),
+            _ if value.is_null() || arg.type_of(schema)? == DataType::Null => "'null'".to_string(),
             _ => format!("'{}'", mixed_bytes::written(arg).to_ascii_lowercase()),
         };
         let message = format!("{argument} an integer, found: {found}");
@@ -240,7 +241,7 @@ impl Call {
 
     /// The cast of `value` to `to` that the call is.
     fn convert(&self, value: Expr, to: DataType, schema: &DFSchema) -> Result<Expr> {
-        let from = value.get_type(schema)?;
+        let from = value.type_of(schema)?;
         let number =
             from.is_integer() || from.is_floating() || matches!(from, DataType::Decimal128(..));
         // A value in a struct is a `VARIANT`, `OBJECT` or `ARRAY`.

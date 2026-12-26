@@ -39,6 +39,7 @@ mod split_to_table;
 pub(crate) mod typed;
 mod url;
 
+use crate::typing::TypeOf as _;
 pub(crate) use arrays::invalid_types;
 pub(crate) use functions::{SCALAR, convert, values, values_of_scale};
 pub(crate) use implicit::VARIANT_TEXT;
@@ -51,7 +52,7 @@ use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::AggregateUDF;
 use datafusion::logical_expr::planner::ExprPlanner;
-use datafusion::logical_expr::{Expr, ExprSchemable, ScalarUDF};
+use datafusion::logical_expr::{Expr, ScalarUDF};
 use datafusion::prelude::{DataFrame, SessionContext};
 use snowmock_core::{SfError, SfResult, SfType};
 
@@ -289,7 +290,7 @@ pub(crate) fn text_of(value: Expr) -> Expr {
 /// `001044` for an `ARRAY_UNION_AGG` of `args` if they aren't arrays.
 pub(crate) fn check_array_union(args: &[Expr], schema: &DFSchema) -> Result<(), DataFusionError> {
     for arg in args {
-        let ty = arg.get_type(schema)?;
+        let ty = arg.type_of(schema)?;
         if !ty.is_null() && !matches!(Kind::of(&ty), Some(Kind::Array | Kind::Variant)) {
             let name = "ARRAY_UNION_AGG";
             return Err(crate::mixed_bytes::no_such_arguments(name, args, schema)?);

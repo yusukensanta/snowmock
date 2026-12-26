@@ -15,6 +15,7 @@
 //! `snowmock_case(…)`, which [`Planner`] replaces in the same way. Planning
 //! goes from the inside out, so a nested call sees its arguments' widths.
 
+use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
 use crate::coerce;
@@ -118,7 +119,7 @@ fn number_type(branches: &[Expr], schema: &DFSchema) -> Result<Option<Fixed>> {
 fn float_type(branches: &[Expr], schema: &DFSchema) -> Result<Option<DataType>> {
     let types = branches
         .iter()
-        .map(|b| b.get_type(schema))
+        .map(|b| b.type_of(schema))
         .collect::<Result<Vec<_>>>()?;
     Ok(coerce::float_meets_number(&types).then_some(DataType::Float64))
 }

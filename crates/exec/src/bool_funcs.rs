@@ -8,13 +8,14 @@
 //! whether they are zero (recorded on Snowflake 2026-12-26,
 //! `recorded_calls/booleans.txt`). Each is planned as that expression.
 
+use crate::typing::TypeOf as _;
 use arrow::datatypes::DataType;
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
-    Cast, ColumnarValue, Expr, ExprSchemable, Operator, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, TypeSignature, Volatility, binary_expr,
+    Cast, ColumnarValue, Expr, Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    TypeSignature, Volatility, binary_expr,
 };
 use snowmock_core::SfError;
 
@@ -121,7 +122,7 @@ fn check_numbers<'a>(
     schema: &DFSchema,
 ) -> Result<()> {
     for value in values.clone() {
-        let ty = value.get_type(schema)?;
+        let ty = value.type_of(schema)?;
         let takes = ty.is_string()
             || ty == DataType::Null
             || ty.is_integer()

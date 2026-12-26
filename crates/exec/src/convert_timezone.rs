@@ -8,6 +8,7 @@
 //! - A zone is a name of the tz database, in its case. Another one is `100094`, but
 //!   only where a row has a timestamp.
 
+use crate::typing::TypeOf as _;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -19,8 +20,8 @@ use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
-    Cast, ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, TypeSignature, Volatility,
+    Cast, ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+    Signature, TypeSignature, Volatility,
 };
 use snowmock_core::SfError;
 
@@ -84,7 +85,7 @@ impl ExprPlanner for Planner {
         let Some(value) = args.pop() else {
             return internal_err!("{NAME} without arguments");
         };
-        let from = value.get_type(schema)?;
+        let from = value.type_of(schema)?;
         let ntz = DataType::Timestamp(TimeUnit::Nanosecond, None);
         let (to, name) = if between {
             (ntz, "TIMESTAMP_NTZ(9)")
@@ -113,7 +114,7 @@ impl ExprPlanner for Planner {
         let mut args = args
             .into_iter()
             .map(|zone| {
-                Ok(if zone.get_type(schema)?.is_string() {
+                Ok(if zone.type_of(schema)?.is_string() {
                     zone
                 } else {
                     Expr::Cast(Cast::new(Box::new(zone), DataType::Utf8))

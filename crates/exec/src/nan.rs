@@ -6,6 +6,7 @@
 //! than every number. [`Rule`] gives what float arithmetic computes the one
 //! without the sign.
 
+use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray};
@@ -17,8 +18,8 @@ use datafusion::error::Result;
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::utils::merge_schema;
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ExprSchemable, GroupingSet, LogicalPlan, Operator, ReturnFieldArgs,
-    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, Expr, GroupingSet, LogicalPlan, Operator, ReturnFieldArgs, ScalarFunctionArgs,
+    ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion::optimizer::AnalyzerRule;
 
@@ -54,7 +55,7 @@ impl Rule {
                 _ => false,
             };
             let float = computes
-                && e.get_type(schema)
+                && e.type_of(schema)
                     .is_ok_and(|t| matches!(t, DataType::Float32 | DataType::Float64));
             Ok(if float {
                 Transformed::yes(self.one.call(vec![e]))

@@ -129,6 +129,7 @@ mod timestamp_tz;
 mod to_boolean;
 mod to_number;
 mod typed_texts;
+mod typing;
 mod tz_compare;
 mod ungrouped;
 mod unions;
