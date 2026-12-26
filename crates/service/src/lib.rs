@@ -3666,6 +3666,30 @@ mod tests {
     }
 
     #[test]
+    fn a_length_can_be_above_255() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        let run = |sql: &str| svc.execute(&token, sql);
+        run("create database d").unwrap();
+        run("create table t (s varchar(256), c char(1000), b binary(300))").unwrap();
+        run("insert into t select repeat('x', 256), 'c', '41'").unwrap();
+        let e = run("insert into t (s) select repeat('x', 257)").unwrap_err();
+        assert_eq!(e.error.code, "100078");
+        let out = run("select s, c, b, s::varchar(256), b::binary(8388608) from t").unwrap();
+        let types: Vec<String> = out.columns.iter().map(|c| c.ty.to_string()).collect();
+        assert_eq!(
+            types,
+            [
+                "VARCHAR(256)",
+                "VARCHAR(1000)",
+                "BINARY(300)",
+                "VARCHAR(256)",
+                "BINARY(8388608)"
+            ]
+        );
+    }
+
+    #[test]
     fn string_and_binary_casts_keep_their_length() {
         // Recorded on Snowflake (#109).
         let svc = service();
