@@ -323,6 +323,34 @@ mod tests {
         assert_eq!(s.show("show unique keys in table t", KEYS).len(), 2);
     }
 
+    /// Recorded 2026-12-26.
+    #[test]
+    fn a_list_of_columns_is_added_or_dropped_as_one() {
+        let s = Session::new();
+        let columns = |s: &Session| s.show("describe table t", "name").join(" ");
+        s.run("create table t (a int, d int, e int)");
+        // `IF [NOT] EXISTS` is that of its own column.
+        s.run("alter table t add column if not exists a int, b int, if not exists d int");
+        assert_eq!(columns(&s), "A D E B");
+        assert_eq!(s.code("alter table t add f int, a int"), "001430");
+        assert_eq!(
+            s.code("alter table t add if not exists f int, a int"),
+            "001430"
+        );
+        assert_eq!(s.code("alter table t drop column a, nosuch"), "001431");
+        assert_eq!(
+            s.code("alter table t drop column if exists a, nosuch"),
+            "001431"
+        );
+        assert_eq!(s.code("alter table t drop a, d, e, b"), "001432");
+        assert_eq!(s.code("alter table t drop a, d, e, b, nosuch"), "001431");
+        assert_eq!(columns(&s), "A D E B");
+        s.run("alter table t drop column a, a, if exists nosuch");
+        assert_eq!(columns(&s), "D E B");
+        s.run("alter table t drop column if exists nosuch, d");
+        assert_eq!(columns(&s), "E B");
+    }
+
     #[test]
     fn a_foreign_key_that_is_gone_leaves_its_name() {
         let s = Session::new();

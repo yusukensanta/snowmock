@@ -180,15 +180,12 @@ fn drop_columns(table: &mut Table, names: Vec<String>, if_exists: bool) -> SfRes
         table.columns.retain(|c| c.name != col);
         if table.columns.len() == before && !if_exists {
             return Err(SfError::new(
-                "000904",
-                "42000",
-                format!("SQL compilation error:\ninvalid identifier '{col}'"),
+                "001431",
+                "42601",
+                format!("SQL compilation error:\ncolumn '{col}' does not exist"),
             ));
         }
         constraint::remove(table, |c| c.columns.contains(&col));
-    }
-    if table.columns.is_empty() {
-        return Err(SfError::not_supported("dropping every column of a table"));
     }
     Ok(())
 }
@@ -1379,6 +1376,15 @@ impl CatalogExec<'_> {
                     table.name = new_name;
                 }
             }
+        }
+        // After all of them: a column that doesn't exist is the earlier error
+        // (recorded).
+        if table.columns.is_empty() {
+            return Err(SfError::new(
+                "001432",
+                "42601",
+                "SQL compilation error:\ncannot drop all the columns of a table",
+            ));
         }
         table.changed = Some(self.changed());
         let renamed = Renamed::new([d.clone(), s.clone(), t.clone()], &table, renamed);
