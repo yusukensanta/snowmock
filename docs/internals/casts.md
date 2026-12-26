@@ -245,6 +245,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 - A `DATE` more than 90,000,000 days from 1970, in about the year 248400 or -244400, fails with `SNOWMOCK-0001`. Snowflake reads years of up to seven digits, and wraps around for the largest (`9999999-12-31` is in the year -1759222).
 - A `DATE` with a year above 9999 or below 0 is written as `+12026-01-05` and `-0001-01-01`, where Snowflake writes `12026-01-05` and `-1-01-01` (recorded 2026-12-25), and the first can't be read back.
 - A `VALUES` list that a query reads fails (`SNOWMOCK-0001`) for a timestamp beside a string (`('…'::TIMESTAMP_NTZ), ('2024-05-19')`), which Snowflake reads as a timestamp. `INSERT … VALUES` takes it. For a `TIMESTAMP_NTZ` beside a `TIMESTAMP_LTZ` in one column, Snowflake read the first one's clock as UTC (recorded once); snowmock takes the session's zone, as a `UNION` does.
+- A column of literals only in a `VALUES` list has no length: `VALUES ('a'), ('abc')` is `VARCHAR(16777216)`, where Snowflake gives `VARCHAR(3)`, and `(x'ab'), (x'abcd')` is `BINARY(8388608)` and not `BINARY(2)` (recorded 2026-12-26). `002023` for a `TIMESTAMP_LTZ` beside a cell of another type in an `INSERT` into a `VARIANT` column names scale 9.
 - Of the functions with a format string (#355):
   - A `%` in a format to write fails with `SNOWMOCK-0001`. Snowflake writes `%-y` for `%Y` and `%-y-03` for `%Y-%m`.
   - Snowflake leaves `FF9` empty for `1969-12-31 23:59:59.999999999`, though not `FF3` (recorded once); snowmock writes the digits.
