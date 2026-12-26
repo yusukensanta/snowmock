@@ -25,11 +25,16 @@ use crate::query::{
     repeat_name,
 };
 
-/// `002028` when `query` names a column that a subquery, a CTE or its own
+/// Returns the names of tables that a qualified column in a subquery reaches past
+/// a column of that name, which the engine would read a field of instead (#567).
+///
+/// Fails with `002028` when `query` names a column that a subquery, a CTE or its own
 /// SELECT list repeats. Runs on the query as the engine gets it, so that
 /// repeats made by wildcards count.
-pub(crate) fn check(query: &Query, columns: &ColumnsOf<'_>) -> SfResult<()> {
-    Check::new(columns).query(query, None).map(drop)
+pub(crate) fn check(query: &Query, columns: &ColumnsOf<'_>) -> SfResult<BTreeSet<String>> {
+    let mut check = Check::new(columns);
+    check.query(query, None)?;
+    Ok(check.hidden)
 }
 
 pub(crate) fn fail(name: &str) -> SfError {
@@ -327,6 +332,8 @@ pub(crate) struct Check<'a> {
     scopes: Vec<Scope>,
     /// The sources of the current FROM so far, for a LATERAL.
     before: Vec<Source>,
+    /// The table names that a column of the same name stands in the way of.
+    hidden: BTreeSet<String>,
 }
 
 impl<'a> Check<'a> {
@@ -336,6 +343,7 @@ impl<'a> Check<'a> {
             ctes: Vec::new(),
             scopes: Vec::new(),
             before: Vec::new(),
+            hidden: BTreeSet::new(),
         }
     }
 }
@@ -566,16 +574,26 @@ impl Check<'_> {
         Ok(self.scopes.pop().unwrap_or_else(Scope::unknown))
     }
 
-    fn reference(&self, qualifier: &[String], name: &str) -> SfResult<()> {
-        let mut found = self
-            .scopes
-            .iter()
-            .rev()
-            .map(|scope| scope.find(qualifier, name));
-        match found.find(|found| *found != Found::No) {
-            Some(Found::Repeated) => Err(fail(name)),
-            _ => Ok(()),
+    fn reference(&mut self, qualifier: &[String], name: &str) -> SfResult<()> {
+        let mut passed = false;
+        for scope in self.scopes.iter().rev() {
+            match scope.find(qualifier, name) {
+                Found::No => {
+                    if let [table] = qualifier {
+                        let mut sources = scope.sources.iter();
+                        passed |= sources.any(|source| source.find(table) == Found::One);
+                    }
+                }
+                Found::Repeated => return Err(fail(name)),
+                _ => {
+                    if let (true, [table]) = (passed, qualifier) {
+                        self.hidden.insert(table.clone());
+                    }
+                    break;
+                }
+            }
         }
+        Ok(())
     }
 }
 

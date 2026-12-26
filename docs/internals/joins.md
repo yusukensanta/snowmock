@@ -29,6 +29,7 @@ A subquery in `FROM` needs no alias, and nothing outside it sees its tables (rec
 Where a name is looked up (recorded 2026-12-24, #362), with `q` for `(SELECT * FROM a, b) q`:
 
 - `ORDER BY id` first looks at the output. A name that it has exactly once is that column, also when a wildcard gives it: `SELECT a.* FROM a, q ORDER BY id` and `SELECT x AS id FROM q ORDER BY id` work. A name that it has twice fails with `002028`, as in `SELECT a.*, b.* FROM a, b ORDER BY id`.
+- After an inner `USING` or `NATURAL` join, the right table's own column of a key **is** the left one, with its value and type, in every clause and subquery, in `b.*`, `OBJECT_CONSTRUCT(b.*)` and a later `ON`. Over `INT` and `VARCHAR` keys, `b.id` is the number 1 where `b` stores `'01'` (recorded 2026-12-26, #551, #582; `crates/service/tests/recorded/using_key_types.txt` and `group_keys.txt`). So `SELECT b.id, COUNT(*) FROM a JOIN b USING (id) GROUP BY id` runs. A plain `ON`, a `LEFT`, `RIGHT`, `FULL` or `ASOF` join keep each side's own value. `using.rs` puts the left key in the place of the right column. In a subquery with a table that would take the left key's name, it first gives that table another name (`one_key.rs`). `ROLLUP(a.id, b.id)` over such a key fails with `SNOWMOCK-0001`, where Snowflake has each row twice.
 - `WHERE`, `GROUP BY` and `HAVING` look at `FROM` first: `SELECT a.* FROM a, q GROUP BY id, x` and `SELECT x AS id FROM q WHERE id = 1` fail with `002028`.
 - A CTE is known by its name in the query that defines it and in those inside it. Two subqueries can each have a `w` of their own.
 - A date part without quotes is no name: `DATE_TRUNC(year, d1)`, `DATE_PART(year, d1)`, `DATEADD(day, 1, d1)`, `DATEDIFF(day, d1, d1)`, `LAST_DAY(d1, year)` and `EXTRACT(year FROM d1)` work over a subquery that repeats `year` and `day`. In `TRUNC(d1, year)`, `TIME_SLICE(d1, 1, day)` and `NEXT_DAY(d1, day)` it is one: these fail with `002028` there (recorded 2026-12-25). snowmock doesn't have `DATEADD`, `DATEDIFF` and `LAST_DAY` yet (`002139`).
@@ -146,6 +147,9 @@ An aggregate without `GROUP BY` gives a row for every outer row, so `LATERAL (SE
   In the first two, giving the output another name (`a.id AS k … ORDER BY ABS(k)`) works.
 - **An alias on a join in parentheses** fails with `000989` only in a FROM with a `USING` or `NATURAL` join. Elsewhere it is accepted, but its columns aren't found.
 - **`HAVING` over an alias named like the key.** `SELECT MAX(x) AS id FROM a JOIN b USING (id) HAVING id > 1` fails with `000979` as on Snowflake, but names the key `A.ID`, where Snowflake has `SYS_VW.ID` (recorded 2026-12-26). In `WHERE`, `GROUP BY`, `HAVING` and `QUALIFY` snowmock takes the key before such an alias, and in `ORDER BY` the alias; other statements of this kind aren't recorded.
+
+- **A right key in a subquery** that has a table which could take the left one's name gives that table an alias of its own. Which table a column is of is worked out as Snowflake scopes names (`one_key.rs`). `f(b.*)` over a `b` whose columns aren't known fails with `SNOWMOCK-0001`.
+- **A right key in a subquery in the `FROM` of a `LATERAL`** fails with `000904` where the engine can't reach the left table from there, as when that subquery has a table of the left one's alias.
 
 ## Try it
 

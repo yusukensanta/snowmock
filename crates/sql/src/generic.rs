@@ -370,6 +370,7 @@ fn arguments(c: &mut Cursor<'_>, named: bool) -> SfResult<Arguments> {
             ("", arg)
         };
         let default = if has_default { "DEFAULT " } else { "" };
+        let ty_text = &with_one_blank(ty_text);
         types.push(sf_type(ty_text).map_or_else(
             |_| ty_text.to_ascii_uppercase(),
             |t| {
@@ -393,6 +394,34 @@ fn arguments(c: &mut Cursor<'_>, named: bool) -> SfResult<Arguments> {
         named: list(&with_names),
         marked: list(&marked),
     })
+}
+
+/// A type that snowmock doesn't model, as Snowflake shows it in a signature,
+/// whatever blanks it was written with: `VECTOR(FLOAT, 3)`.
+fn with_one_blank(written: &str) -> String {
+    let parts = written.split('"').enumerate().map(|(i, part)| {
+        // What is in quotes is a name, and stays.
+        if i % 2 == 1 {
+            return part.to_string();
+        }
+        let mut out = String::new();
+        for c in part.chars() {
+            let c = if c.is_whitespace() { ' ' } else { c };
+            // No blank beside another, after `(`, or before `(`, `)` and `,`.
+            if c == ' ' && out.ends_with([' ', '(']) {
+                continue;
+            }
+            if matches!(c, '(' | ')' | ',') && out.ends_with(' ') {
+                out.pop();
+            }
+            if out.ends_with(',') && c != ' ' {
+                out.push(' ');
+            }
+            out.push(c);
+        }
+        out
+    });
+    parts.collect::<Vec<_>>().join("\"")
 }
 
 /// A return type as Snowflake shows it: `INT` is `NUMBER(38,0)`, and a string
@@ -496,8 +525,9 @@ fn split_arguments(tokens: &[Token]) -> Vec<(String, bool)> {
     let mut done = false;
     for token in tokens {
         match token {
-            Token::LParen => depth += 1,
-            Token::RParen => depth = depth.saturating_sub(1),
+            // A default can be an array or an object.
+            Token::LParen | Token::LBracket | Token::LBrace => depth += 1,
+            Token::RParen | Token::RBracket | Token::RBrace => depth = depth.saturating_sub(1),
             Token::Comma if depth == 0 => {
                 found.push((String::new(), false));
                 done = false;
@@ -875,6 +905,19 @@ fn is_session(c: &Cursor<'_>) -> bool {
     c.word_at(0).as_deref() == Some("SESSION") && c.word_at(1).as_deref() != Some("POLICY")
 }
 
+/// Snowflake takes no `IF EXISTS` where a view is made secure or not
+/// (recorded 2026-12-26).
+fn no_if_exists(ty: &ObjectType, if_exists: bool) -> SfResult<()> {
+    if ty.name == "VIEW" && if_exists {
+        return Err(SfError::new(
+            "000002",
+            "0A000",
+            "Unsupported feature 'IF EXISTS in ALTER VIEW SET/UNSET SECURE'.",
+        ));
+    }
+    Ok(())
+}
+
 /// The types that `ALTER ... SET SECURE` is for.
 const SECURABLE: &[&str] = &[
     "VIEW",
@@ -976,7 +1019,7 @@ fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     if let Some(altered) = crate::cluster::alter_table(c) {
         return Some(Ok(altered));
     }
-    if let Some(commented) = comment::alter_table(c) {
+    if let Some(commented) = comment::alter_table(c).or_else(|| comment::alter_view_columns(c)) {
         return Some(Ok(commented));
     }
     let ty = match type_after(c, Verb::Alter)? {
@@ -1004,9 +1047,11 @@ fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             ObjectAlter::Set(props)
         } else if SECURABLE.contains(&ty.name) && c.eat(&["SET", "SECURE"]) {
             end(c)?;
+            no_if_exists(ty, if_exists)?;
             ObjectAlter::Secure(true)
         } else if SECURABLE.contains(&ty.name) && c.eat(&["UNSET", "SECURE"]) {
             end(c)?;
+            no_if_exists(ty, if_exists)?;
             ObjectAlter::Secure(false)
         } else if c.word_at(0).as_deref() == Some("SET") && matches!(c.peek_at(2), Some(Token::Eq))
         {

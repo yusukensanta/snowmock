@@ -25,6 +25,7 @@ mod function_tests;
 mod gate;
 mod grant_exec;
 mod info_schema;
+mod results;
 mod sequences;
 #[cfg(test)]
 mod session_format_tests;
@@ -116,6 +117,8 @@ struct Session {
     parameters: BTreeMap<String, String>,
     /// Variables made with `SET`, by canonical name.
     variables: variables::Variables,
+    /// The ids of its statements, for `LAST_QUERY_ID`.
+    queries: Vec<uuid::Uuid>,
     /// The session's transaction, open or not.
     txn: txn::Transaction,
     /// Whether it was closed. A statement that waited for the session then
@@ -554,6 +557,8 @@ pub struct Service {
     stages: snowmock_storage::stage::StageStore,
     sessions: RwLock<HashMap<String, Arc<OpenSession>>>,
     next_session_id: AtomicU64,
+    /// The results of the last statements, for `RESULT_SCAN`.
+    results: results::Kept,
     large: Lane,
 }
 
@@ -595,6 +600,7 @@ impl Service {
             catalog,
             sessions: RwLock::new(HashMap::new()),
             next_session_id: AtomicU64::new(1),
+            results: results::Kept::default(),
             large: Lane::default(),
         }
     }
@@ -664,6 +670,7 @@ impl Service {
                     .map(|(name, value)| (name, value)),
             )?,
             variables: variables::Variables::new(),
+            queries: Vec::new(),
             txn: txn::Transaction::default(),
             closed: false,
             temporary: temporary::Temporary::new(&self.temporary),
@@ -819,17 +826,14 @@ impl Service {
         // The session first: a statement that waits for the one before it in its session
         // must not take a turn that others could use.
         let turn = staged_at.map(|_| self.large.enter());
-        let staged = staged_at.map(|location| {
-            self.staged_binds(session, location)
-                .map_err(|error| QueryError {
-                    error,
-                    query_id: Some(new_query_id()),
-                })
-        });
-        let staged = staged.transpose()?;
+        let staged = staged_at
+            .map(|location| self.staged_binds(session, location))
+            .transpose()
+            .map_err(|error| self.failed_early(session, error, mode))?;
         let binds = staged.as_ref().unwrap_or(binds);
         // `IDENTIFIER(?)` is a name before the statement is anything else.
-        let named = stage_exec::named(sql, binds, &session.variables)?;
+        let named = stage_exec::named(sql, binds, &session.variables)
+            .map_err(|error| self.failed_early(session, error, mode))?;
         let (sql, binds) = match &named {
             Some((sql, binds)) => (sql.as_str(), binds),
             None => (sql, binds),
@@ -838,12 +842,37 @@ impl Service {
         let is_large =
             turn.is_some() || bound.map(Vec::len).sum::<usize>() > SHORT_BINDS || is_large(sql);
         let turn = turn.or_else(|| is_large.then(|| self.large.enter()));
-        let run = || self.statement(session, sql, binds, mode, turn);
+        let run = || {
+            let done = self
+                .statement(session, sql, binds, mode, turn)
+                .map_err(|mut failed| {
+                    failed.error.message = snowmock_sql::written_names(&failed.error.message);
+                    failed
+                });
+            if mode == Mode::Execute {
+                self.results.keep(session, &done, self.clock.now());
+            }
+            done
+        };
         if is_large {
             on_own_stack(stack_size(sql), run)?
         } else {
             on_stack(stack_size(sql), run)?
         }
+    }
+
+    /// The failure of a statement before it is compiled. It counts as one of the
+    /// session.
+    fn failed_early(&self, session: &mut Session, error: SfError, mode: Mode) -> QueryError {
+        let failed = QueryError {
+            error,
+            query_id: Some(new_query_id()),
+        };
+        if mode == Mode::Execute {
+            let failed = Err(failed.clone());
+            self.results.keep(session, &failed, self.clock.now());
+        }
+        failed
     }
 
     /// `SET v = (SELECT …)`.
@@ -866,6 +895,7 @@ impl Service {
             session_parameters: &session.parameters,
             texts: snowmock_exec::Texts::Session,
             variables: &session.variables,
+            history: history(&self.results, &session.queries, &session.user),
             now,
             large: &self.large,
             turn: Cell::new(turn),
@@ -949,6 +979,7 @@ impl Service {
                     session_parameters: &session.parameters,
                     texts: snowmock_exec::Texts::Session,
                     variables: &session.variables,
+                    history: history(&self.results, &session.queries, &session.user),
                     now: self.clock.now(),
                     large: &self.large,
                     turn: Cell::new(turn),
@@ -983,6 +1014,18 @@ impl Service {
             autocommit: s.autocommit(),
             transfer,
         })
+    }
+}
+
+fn history<'a>(
+    results: &'a results::Kept,
+    queries: &'a [uuid::Uuid],
+    user: &'a str,
+) -> results::History<'a> {
+    results::History {
+        results,
+        queries,
+        user,
     }
 }
 

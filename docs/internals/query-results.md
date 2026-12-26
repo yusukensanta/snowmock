@@ -1,0 +1,36 @@
+# `LAST_QUERY_ID` and `RESULT_SCAN` (fidelity L2)
+
+## How Snowflake does it
+
+Everything here was recorded on 2026-12-26, unless a point says otherwise. Documentation: [`LAST_QUERY_ID`](https://docs.snowflake.com/en/sql-reference/functions/last_query_id), [`RESULT_SCAN`](https://docs.snowflake.com/en/sql-reference/functions/result_scan).
+
+- **A result outlives its statement.** Snowflake writes it to its storage under the query's id, where the client fetches it, and keeps it for 24 hours (documented). `TABLE(RESULT_SCAN(id))` reads it as a table. So it stays as it was when the table that it came from changes.
+- **Every statement has one**: `SHOW` and `DESCRIBE`, whose lists can be filtered this way, a `CREATE TABLE` (a column `"status"`), an `INSERT` (`"number of rows inserted"`). A query that failed is `000711`, an id that doesn't exist `000709`.
+- **Columns** keep their names, types and order, and can all be NULL. A name that an earlier column has gets a number: `A`, `A`, `A` are `A`, `A_1`, `A_2`. A `VARIANT` is read back from its JSON, so a `DATE` inside one is a string afterwards.
+- **`LAST_QUERY_ID(n)`** counts the session's statements, those that failed too: `-1`, the default, is the last one, `1` the first. There is NULL where there is none, and for 0 and NULL.
+- **The argument of `RESULT_SCAN`** is a constant: a string, a bind, a `$variable`, a call of `LAST_QUERY_ID`, or a number, which counts like that function's. Without one it is the last statement. A second one is ignored. Anything else, such as a cast or `GETVARIABLE`, is `001015`, whose message has its place in the statement for a function's number; a NULL is `001045`. An id in capitals or without its hyphens isn't found.
+- **As a table** it is called `RESULT_SCAN` if it has no alias, so two without one are a duplicate alias (`002027`). Column names in the alias don't work: more than one is `001087`, and one is ignored.
+- **In a view** both are worked out when the view is read, in the reader's session.
+
+## How snowmock does it
+
+- `snowmock-service` (`results.rs`) notes the id of each statement in its session, and keeps a copy of its result in memory, with the user and the time. When all are over 256 MiB, the oldest go.
+- Once a query's binds and variables are filled in, `snowmock-sql` (`results.rs`) replaces a call of `LAST_QUERY_ID` by the id and a `TABLE(RESULT_SCAN(…))` by the name of a table. The service makes that table from the copy, as it does for a view of the [information schema](information-schema.md), and it lives until the statement ends.
+
+## Differences
+
+- **Results over 64 MiB**, and older ones when all are over 256 MiB, can't be read (`SNOWMOCK-0001`). They are lost when the server stops.
+- **The result of a `PUT` or a `GET`** can't be read: the driver makes it, and doesn't send it.
+- **Another user's query** is `000709` here. What Snowflake answers wasn't recorded.
+- **`$1`** for the first column doesn't work, as for any other table in snowmock.
+- **`LAST_QUERY_ID`** can be NULL in a new session, so its column can be NULL. Snowflake says that it can't, and returns NULL.
+- **`RESULT_SCAN(LAST_QUERY_ID(1 - 3))`** is `001015`, as `LAST_QUERY_ID(1 - 3)` alone is on Snowflake too. Inside `RESULT_SCAN` Snowflake fails with an internal error. `LAST_QUERY_ID(TRUE)` is `001015` instead of `001044`.
+- **`DEFAULT LAST_QUERY_ID()`** of a column fails when a row is written.
+- **Describing** `RESULT_SCAN(?)` without the bind fails with `001045`. What Snowflake answers wasn't recorded.
+
+## Try it
+
+```sql
+show tables;
+select "name", "rows" from table(result_scan(last_query_id())) where "rows" > 0;
+```

@@ -9,7 +9,8 @@
 //! - an item sees only the aliases before it, `WHERE` and `ON` see all of them;
 //! - a query inside doesn't see them, and its own come before the columns further out;
 //! - an alias of `RANDOM()` has one value for a row, which an expression written twice
-//!   hasn't, so that is refused.
+//!   hasn't, so that is refused. A `SEQ4()` counts the same rows in every item without a
+//!   window or an aggregate function, so those can read one.
 //!
 //! Where the columns of the `FROM` aren't known, nothing is replaced: a name that is no
 //! column fails in the engine.
@@ -26,7 +27,7 @@ use sqlparser::ast::{
 
 use crate::ambiguous::{Check, Columns, Found, Source, date_part, fail, output, together, written};
 use crate::limits;
-use crate::merge::is_volatile;
+use crate::merge::{is_volatile, repeats_in_a_row};
 use crate::query::{
     ColumnsOf, HIDDEN, canon_ident, column_name, has_new_values, parts, refers_to, repeat_name,
 };
@@ -157,6 +158,9 @@ struct Alias {
 #[derive(Clone, Copy, PartialEq)]
 enum Clause {
     Item,
+    /// An item with a window or an aggregate function, which is computed from other rows
+    /// than the items around it, or before they are ordered.
+    Rows,
     Where,
     On,
 }
@@ -238,7 +242,14 @@ impl Aliases<'_> {
                 (Expr::Identifier(id), None) => Some(id.clone()),
                 _ => None,
             };
-            let changed = self.replace(expr, &aliases, &sources, Clause::Item)?;
+            let mut kind = Kind::default();
+            let _ = Visit::visit(&*expr, &mut kind);
+            let clause = if kind.window || kind.aggregate {
+                Clause::Rows
+            } else {
+                Clause::Item
+            };
+            let changed = self.replace(expr, &aliases, &sources, clause)?;
             if let Some(name) = name {
                 let shown = column_name(name).to_string();
                 if *name != repeat_name(shown.clone(), HIDDEN) {
@@ -299,6 +310,10 @@ impl Aliases<'_> {
                 let name = parts(name);
                 let columns = self.check.table(&name);
                 (name, alias, columns)
+            }
+            // It has no column.
+            generator if crate::aggregates::is_generator(generator) => {
+                (Vec::new(), &mut None, Rc::new(Columns::default()))
             }
             other => {
                 self.inside(other)?;
@@ -427,7 +442,11 @@ impl Replace<'_> {
         }
         let mut kind = Kind::default();
         let _ = Visit::visit(&alias.expr, &mut kind);
-        if kind.next || is_volatile(&alias.expr) || has_new_values(&alias.expr) {
+        let repeats = self.clause == Clause::Item
+            && repeats_in_a_row(&alias.expr)
+            && crate::sequence::candidates(&alias.expr).is_empty();
+        let changes = is_volatile(&alias.expr) || has_new_values(&alias.expr);
+        if kind.next || (changes && !repeats) {
             return Err(SfError::not_supported(format!(
                 "reading '{name}', an alias of a function that gives another value each time,"
             )));
@@ -440,7 +459,7 @@ impl Replace<'_> {
             ))
         };
         match self.clause {
-            Clause::Item => {}
+            Clause::Item | Clause::Rows => {}
             _ if kind.window => {
                 return error(
                     "002063",
@@ -618,7 +637,7 @@ impl Visitor for Kind {
     }
 }
 
-fn is_aggregate(function: &Function) -> bool {
+pub(crate) fn is_aggregate(function: &Function) -> bool {
     let name = parts(&function.name);
     matches!(name.as_slice(), [name] if AGGREGATES.contains(&name.to_ascii_uppercase().as_str()))
 }

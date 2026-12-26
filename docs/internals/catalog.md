@@ -76,9 +76,10 @@ References: [CREATE DATABASE](https://docs.snowflake.com/en/sql-reference/sql/cr
 - `AUTOINCREMENT` / `IDENTITY` columns are described in [sequences](sequences.md). `DESCRIBE TABLE` shows `IDENTITY START n INCREMENT n ORDER|NOORDER` as their default, as Snowflake does.
 - `SHOW ... HISTORY`, `CLONE`, check constraints, and most `ALTER TABLE` actions other than add column, drop column, rename, set or unset a comment, and add, rename, drop and alter constraint are not supported (`SNOWMOCK-0001`).
 - `COMMENT ON DATABASE` and `COMMENT ON SCHEMA` are not supported (`SNOWMOCK-0001`); they work on Snowflake.
-- `ALTER VIEW … ALTER COLUMN … COMMENT` is accepted and does nothing, for a column that doesn't exist too, which is `000904` on Snowflake. There it also changes a table that is named as a view.
+- `ALTER VIEW … ALTER | MODIFY … COMMENT` changes the comments that `DESCRIBE`, `SHOW COLUMNS` and `INFORMATION_SCHEMA.COLUMNS` show, on a view or a table, with `000904` for an unknown column, and `ALTER TABLE <view> RENAME TO` renames the view, both as recorded 2026-12-26 (#565). The view's definition keeps the comments it was written with. For a view whose query snowmock can't plan the statement is `SNOWMOCK-0001`.
 - **Syntax errors of a list in `ALTER TABLE`.** Snowflake can report two places; snowmock reports the first. For a second `ADD`, `ADD (…)` behind `COLUMN` and `DROP (…)` the code is `001003`, but the message is the parser's and has no place.
-- `ALTER TABLE` of a view: `RENAME TO` renames the view on Snowflake. Here there is no such table, so that with `IF EXISTS` it succeeds and does nothing. The other changes have the recorded errors (`002203`, `001434`, `001450`).
+- `ALTER TABLE` of a view: the other changes have the recorded errors (`002203`, `001434`, `001450`).
+- `COMMENT ON ROLE ACCOUNTADMIN` and `COMMENT ON USER` of the session's user are `002003`, because neither is a stored object here; Snowflake's answer isn't recorded.
 - An unqualified target of `ALTER TABLE ... RENAME TO` stays in the table's own schema.
 - `ADD COLUMN` follows the recorded rules (#153). See [micro-partitions](micro-partitions.md) for how existing rows read the new column.
   - Its DEFAULT must be a literal, possibly in parentheses or with a minus sign (`002263` otherwise).

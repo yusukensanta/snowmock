@@ -74,6 +74,13 @@ fn is_nested(expr: &Expr) -> bool {
     depth.found
 }
 
+/// Whether the engine's two copies of the operand `expr` cost too much, or can have two
+/// values, as those of a `RANDOM()`. On Snowflake a range in the select list has one, and
+/// one that is a condition of a `WHERE` has two (recorded 2026-12-26).
+fn is_repeated_badly(expr: &Expr) -> bool {
+    is_nested(expr) || expr.is_volatile()
+}
+
 /// Whether `operand`, of a call that was kept, must still not be repeated. If the engine
 /// has moved the nested part of it to a column of its own, it is short, but with the
 /// engine's form of the call a filter would no longer be the same as the copy of it that
@@ -81,7 +88,7 @@ fn is_nested(expr: &Expr) -> bool {
 fn stays_once(operand: &Expr) -> bool {
     let factored = |e: &Expr| matches!(e, Expr::Column(c) if c.name.starts_with(FACTORED));
     // The closure never fails.
-    is_nested(operand) || operand.exists(|e| Ok(factored(e))).unwrap_or(true)
+    is_repeated_badly(operand) || operand.exists(|e| Ok(factored(e))).unwrap_or(true)
 }
 
 /// Counts the conditionals around the node that it visits.
@@ -314,7 +321,7 @@ pub(crate) fn hide_conditions(case: Case, schema: &DFSchema) -> Result<Case> {
     Ok(case)
 }
 
-/// Makes a `BETWEEN` over a nested operand a call, before the engine writes the operand
+/// Makes a `BETWEEN` over a nested or a random operand a call, before the engine writes the operand
 /// twice.
 #[derive(Debug)]
 pub(crate) struct KeepBetween;
@@ -336,7 +343,7 @@ impl OptimizerRule for KeepBetween {
         // Most plans have none, and looking takes less of the stack than rewriting does.
         let mut any = false;
         plan.apply_expressions(|e| {
-            any |= e.exists(|e| Ok(matches!(e, Expr::Between(b) if is_nested(&b.expr))))?;
+            any |= e.exists(|e| Ok(matches!(e, Expr::Between(b) if is_repeated_badly(&b.expr))))?;
             Ok(TreeNodeRecursion::Continue)
         })?;
         if !any {

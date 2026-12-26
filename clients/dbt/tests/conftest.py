@@ -5,6 +5,7 @@ The binary is taken from SNOWMOCK_BIN, or target/debug/snowmock at the repo
 root (build it first with `cargo build -p snowmock-server`).
 """
 
+import datetime
 import os
 import shutil
 import socket
@@ -25,6 +26,14 @@ def _free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+def day(days_ago: int) -> datetime.date:
+    """The UTC date as it was when the tests started, less `days_ago` days."""
+    return TODAY - datetime.timedelta(days=days_ago)
+
+
+TODAY = datetime.datetime.now(datetime.timezone.utc).date()
 
 
 def _wait_for_health(url: str, proc: subprocess.Popen, timeout: float = 15.0) -> None:
@@ -75,6 +84,12 @@ def cursor(port):
         # What dbt expects to be there.
         cur.execute("create database DBT")
         cur.execute("create role READER")
+        # The source of the microbatch model: two rows on the first day, none
+        # on the next, one yesterday and one today.
+        cur.execute("create schema DBT.RAW")
+        cur.execute("create table DBT.RAW.EVENTS (id int, happened_on date)")
+        for row, days_ago in [(1, 3), (2, 3), (3, 1), (4, 0)]:
+            cur.execute(f"insert into DBT.RAW.EVENTS values ({row}, '{day(days_ago)}')")
         yield cur
 
 
@@ -88,6 +103,7 @@ def dbt(port, cursor, tmp_path_factory):
         "DBT_PROFILES_DIR": str(project),
         "DO_NOT_TRACK": "1",
         "SNOWMOCK_PORT": str(port),
+        "SNOWMOCK_MICRO_BEGIN": str(day(3)),
     }
     executable = Path(sys.executable).with_name("dbt")
 
