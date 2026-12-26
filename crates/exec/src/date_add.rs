@@ -40,6 +40,7 @@ use snowmock_core::SfError;
 
 use crate::StatementTime;
 use crate::date_trunc::{Part, civil_from_days, cut_day, days_from_civil, instant, local};
+use crate::detect;
 use crate::int_args;
 use crate::ltz::{ltz_type, zone};
 use crate::mixed_bytes::{invalid_arguments, type_name, type_names};
@@ -135,11 +136,9 @@ impl Kind {
             Self::Date => DataType::Date32,
             Self::Ntz => DataType::Timestamp(TimeUnit::Nanosecond, None),
             Self::Ltz => ltz_type(),
-            Self::Tz => {
-                let function = Arc::new(timestamp_tz::function());
-                return Ok(function.call(vec![value, lit(9_i64), lit(false)]));
+            Self::Time | Self::Tz | Self::Text => {
+                return internal_err!("nothing is read as {self:?}");
             }
-            Self::Time | Self::Text => return internal_err!("nothing is read as {self:?}"),
         };
         Ok(Expr::Cast(Cast::new(Box::new(value), ty)))
     }
@@ -213,9 +212,8 @@ impl Planner {
             _ => value.clone(),
         };
         let ty = amount.get_type(schema)?;
-        let is_number = ty.is_numeric()
-            || ty.is_string()
-            || variant::Kind::of(&ty) == Some(variant::Kind::Variant);
+        let is_variant = variant::Kind::of(&ty) == Some(variant::Kind::Variant);
+        let is_number = ty.is_numeric() || ty.is_string() || is_variant;
         if kind.is_none() || !is_number {
             let to = match Kind::of(&value.get_type(schema)?) {
                 Some(Kind::Date) => "DATE",
@@ -227,7 +225,12 @@ impl Planner {
             return Err(invalid_arguments(&function, &types));
         }
         let wide = part.step().is_some_and(|step| step < 3_600_000_000_000);
-        let amount = self.int_args.whole(amount.clone(), wide)?;
+        let amount = if is_variant {
+            Expr::Cast(Cast::new(Box::new(amount.clone()), DataType::Float64))
+        } else {
+            amount.clone()
+        };
+        let amount = self.int_args.whole(amount, wide)?;
         Ok(self.add.call(vec![value, amount, lit(part.canonical())]))
     }
 
@@ -270,11 +273,14 @@ impl Planner {
         let read = |value: &Expr, kind: Kind, other: Kind| -> Result<Expr> {
             Ok(match (kind, other) {
                 (Kind::Text, Kind::Text) => Kind::Ntz.read(value.clone())?,
-                (Kind::Text, other) => other.read(value.clone())?,
-                (Kind::Date | Kind::Ntz, other) if other.is_zoned() => {
-                    Kind::Ltz.read(value.clone())?
+                // Read by the function, as text with or without an offset.
+                (Kind::Text, Kind::Tz) => {
+                    Expr::Cast(Cast::new(Box::new(value.clone()), DataType::Utf8))
                 }
-                (Kind::Date, Kind::Ntz) => Kind::Ntz.read(value.clone())?,
+                (Kind::Text, other) => other.read(value.clone())?,
+                (Kind::Ntz, other) if other.is_zoned() => Kind::Ltz.read(value.clone())?,
+                // A `DATE` stays one: a day such as 9999-12-31 is no timestamp of
+                // nanoseconds.
                 _ => value.clone(),
             })
         };
@@ -361,11 +367,13 @@ struct DateMath {
     week_start: u8,
 }
 
-/// The digits of the `NUMBER(p,0)` that `DATEDIFF` gives for two values, the
-/// first of type `ty`.
-fn precision(ty: &DataType, part: Part) -> u8 {
+/// The digits of the `NUMBER(p,0)` that `DATEDIFF` gives for two values of the
+/// types `a` and `b`.
+fn precision(a: &DataType, b: &DataType, part: Part) -> u8 {
     use Part::{Hour, Microsecond, Millisecond, Minute, Nanosecond, Second};
-    match (Kind::of(ty), part) {
+    // A `DATE` counts as one only beside another.
+    let kind = Kind::of(a).filter(|kind| Kind::of(b) == Some(*kind));
+    match (kind, part) {
         (Some(Kind::Time), Hour | Minute | Second | Millisecond) => 9,
         (Some(Kind::Time), _)
         | (Some(Kind::Date), Hour | Minute | Second | Millisecond)
@@ -404,7 +412,7 @@ impl ScalarUDFImpl for DateMath {
         };
         let nullable = a.is_nullable() || b.is_nullable();
         if self.diff {
-            let precision = precision(a.data_type(), part_of(*part)?);
+            let precision = precision(a.data_type(), b.data_type(), part_of(*part)?);
             let ty = DataType::Decimal128(precision, 0);
             return Ok(Arc::new(Field::new(self.name(), ty, nullable)));
         }
@@ -556,7 +564,7 @@ impl DateMath {
                 Arc::new(out.with_timezone_opt(name.clone()))
             }
             ty if is_timestamp_tz(ty) => {
-                let moments = self.moments(values)?;
+                let moments = self.moments(values, false)?;
                 let amounts = amounts.as_primitive::<Int64Type>();
                 let mut instants = Vec::with_capacity(moments.len());
                 let mut offsets = Vec::with_capacity(moments.len());
@@ -577,15 +585,23 @@ impl DateMath {
         })
     }
 
-    /// Where the values are in time; `None` for a NULL.
-    fn moments(&self, values: &ArrayRef) -> Result<Vec<Option<Moment>>> {
+    /// Where the values are in time; `None` for a NULL. With `zoned`, a `DATE` is
+    /// midnight in the session's zone. A string is one beside a `TIMESTAMP_TZ`: a
+    /// wall clock in the session's zone unless it has an offset.
+    fn moments(&self, values: &ArrayRef, zoned: bool) -> Result<Vec<Option<Moment>>> {
         let plain = |wall: i128| (wall, wall);
         Ok(match values.data_type() {
-            DataType::Date32 => values
-                .as_primitive::<Date32Type>()
-                .iter()
-                .map(|v| v.map(|day| plain(i128::from(day) * DAY)))
-                .collect(),
+            DataType::Date32 => {
+                let tz = zoned.then(|| zone(&self.time_zone)).transpose()?;
+                let moment = |day: i32| {
+                    let wall = i128::from(day) * DAY;
+                    let at = instant(wall, tz.as_ref()).ok_or_else(out_of_range)?;
+                    Ok((wall, at))
+                };
+                let days = values.as_primitive::<Date32Type>().iter();
+                days.map(|v| v.map(moment).transpose())
+                    .collect::<Result<_>>()?
+            }
             DataType::Time64(TimeUnit::Nanosecond) => values
                 .as_primitive::<Time64NanosecondType>()
                 .iter()
@@ -623,6 +639,29 @@ impl DateMath {
                     })
                     .collect()
             }
+            DataType::Utf8 => {
+                let tz = zone(&self.time_zone)?;
+                let moment = |text: &str| {
+                    let read = detect::timestamp(text).and_then(|(wall, offset)| {
+                        let at = match offset {
+                            Some(minutes) => wall - i128::from(minutes) * 60_000_000_000,
+                            None => instant(wall, Some(&tz))?,
+                        };
+                        Some((wall, at))
+                    });
+                    read.ok_or_else(|| {
+                        sf(SfError::new(
+                            "100035",
+                            "22007",
+                            format!("Timestamp '{text}' is not recognized"),
+                        ))
+                    })
+                };
+                let texts = values.as_string::<i32>().iter();
+                texts
+                    .map(|v| v.map(moment).transpose())
+                    .collect::<Result<_>>()?
+            }
             other => return internal_err!("{other} is no date or time"),
         })
     }
@@ -632,7 +671,10 @@ impl DateMath {
             return internal_err!("DATEDIFF gives a number, not {ty}");
         };
         let mut out = Decimal128Builder::new().with_precision_and_scale(*precision, *scale)?;
-        for (from, to) in self.moments(from)?.into_iter().zip(self.moments(to)?) {
+        let is_zoned = |v: &ArrayRef| Kind::of(v.data_type()).is_some_and(Kind::is_zoned);
+        let zoned = is_zoned(from) || is_zoned(to);
+        let (from, to) = (self.moments(from, zoned)?, self.moments(to, zoned)?);
+        for (from, to) in from.into_iter().zip(to) {
             out.append_option(from.zip(to).map(|(from, to)| self.between(from, to, part)));
         }
         Ok(Arc::new(out.finish()))

@@ -1,6 +1,6 @@
 # Date arithmetic
 
-`DATEADD` and `DATEDIFF`, and their other names `TIMEADD`, `TIMESTAMPADD`, `TIMEDIFF` and `TIMESTAMPDIFF`. Recorded on Snowflake 2026-12-26 with 432 calls (`crates/service/tests/recorded_dates/date_add.txt`).
+`DATEADD` and `DATEDIFF`, and their other names `TIMEADD`, `TIMESTAMPADD`, `TIMEDIFF` and `TIMESTAMPDIFF`. Recorded on Snowflake 2026-12-26 with 450 calls (`crates/service/tests/recorded_dates/date_add.txt`).
 
 ## How Snowflake does it
 
@@ -22,19 +22,20 @@ References: [DATEADD](https://docs.snowflake.com/en/sql-reference/functions/date
 - It counts how often the part starts between the two: `2023-12-31` to `2024-01-01` is a year. It is negative when `to` is earlier.
 - A week starts on the day that `WEEK_START` names, and `WEEK_OF_YEAR_POLICY` doesn't matter: weeks aren't cut at New Year.
 - For a day and more, each value counts by its own wall clock. Below that, both count by the offset of the first: `04:50 +0000` to `10:40 +0530` crosses an hour, `10:20 +0530` to `05:10 +0000`, the same two instants, doesn't.
-- Beside a `TIMESTAMP_LTZ` or `TIMESTAMP_TZ`, a `DATE` or `TIMESTAMP_NTZ` is a time in the session's zone. A string is read as the type of the other value, and two strings as `TIMESTAMP_NTZ`. A `TIME` with anything else is `001044`.
+- Beside a `TIMESTAMP_LTZ` or `TIMESTAMP_TZ`, a `DATE` or `TIMESTAMP_NTZ` is a time in the session's zone. A string is read as the type of the other value, and two strings as `TIMESTAMP_NTZ`. Beside a `TIMESTAMP_TZ` it has its own offset, or else the session's zone. A `VARIANT` counts as a string here, and as a number for `DATEADD`'s amount. A `TIME` with anything else is `001044`.
 - The result is `NUMBER(9,0)`, `(18,0)` or `(38,0)`, by the part and the types: see `precision` in `date_add.rs`.
 
 ## How snowmock does it
 
 `date_add.rs` in `snowmock-exec`. The planner checks a call, gives its values the types above with casts, rounds the amount as other integer arguments are (`int_args.rs`), and plans a call of `snowmock_date_add` or `snowmock_date_diff`. These know the session's `TIMEZONE` and `WEEK_START` from the statement's `StatementTime`.
 
+`DATEDIFF` keeps a `DATE` as it is and computes in 128 bits, because a day like `9999-12-31` is no timestamp of nanoseconds.
+
 A call with constants is computed while the statement is planned, `CURRENT_DATE()` included. So `d >= DATEADD(day, -7, CURRENT_DATE())` is a comparison with a constant, which skips partitions and rows as any other does.
 
 ## Differences
 
-- A timestamp outside the range of nanoseconds (about 1677-09-21 to 2262-04-11), as a value or a result, fails with `SNOWMOCK-0001` (#228), and so does a `DATE` more than 5.8 million years away.
-- A string beside a `TIMESTAMP_TZ` in `DATEDIFF` is read as a `TIMESTAMP_TZ`. What Snowflake does isn't recorded.
+- A timestamp outside the range of nanoseconds (about 1677-09-21 to 2262-04-11), as a value or a result, fails with `SNOWMOCK-0001` (#228), and so does a `DATE` more than 5.8 million years away. `DATEDIFF` takes any `DATE`, such as `9999-12-31`, also beside a timestamp.
 - In `002150` the expression is shown as the engine names it. Messages about the number of arguments name the function alone, and the place in `001044` is line 0.
 - `date + INTERVAL '1 hour'` stays a `DATE` and loses the hour, and intervals with commas aren't read. On Snowflake an interval is added as `DATEADD` does it.
 

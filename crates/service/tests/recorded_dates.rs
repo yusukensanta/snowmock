@@ -223,6 +223,12 @@ fn over_columns() {
         "datediff(month, '2024-01-01'::date, d)",
         ["0", "2", "4", "-"],
     );
+    // The end of a row that is still valid, in a dbt snapshot.
+    let end = "coalesce(iff(id = 1, null, d), '9999-12-31'::date)";
+    check(
+        &format!("datediff(day, l, {end})"),
+        ["2913105", "20", "0", "-"],
+    );
     let sql = "select max(id) from t group by dateadd(day, 7 * n, d) \
                having dateadd(day, 7 * n, d) > dateadd(year, -1, current_date()) \
                order by dateadd(day, 7 * n, d)";
