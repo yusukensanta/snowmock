@@ -149,7 +149,7 @@ impl ScalarUDFImpl for Pick {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let kind = Kind::of(args.return_field.data_type()).unwrap_or(Kind::Variant);
         let columns = ColumnarValue::values_to_arrays(&args.args)?;
-        let rows = columns.first().map_or(0, |c| c.len());
+        let rows = columns.first().map_or(0, Array::len);
         let mut out = Vec::with_capacity(rows);
         for row in 0..rows {
             let mut best: Option<(Vec<u8>, &str)> = None;

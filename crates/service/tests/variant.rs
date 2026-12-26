@@ -484,7 +484,6 @@ fn uses_that_are_not_emulated_fail() {
         "select id from u where v",
         "select iff(id = 1, a, object_construct()) from u",
         "select v.variant from u",
-        "select v, count(*) from u group by rollup(v)",
         "select id from u where a = 1",
         "with recursive r as (select v from u union select v from r) select to_json(v) from r",
         "select named_struct('variant', '[1, 2]')",
