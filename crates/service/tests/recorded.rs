@@ -255,6 +255,7 @@ recorded! {
     select_star
     sums
     scalar_subqueries
+    star_arguments
     unique_keys
     update
     update_casts

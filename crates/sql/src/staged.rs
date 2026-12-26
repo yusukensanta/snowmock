@@ -16,8 +16,8 @@ use std::ops::ControlFlow;
 
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
-    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, JoinConstraint, JoinOperator,
-    ObjectName, ObjectNamePart, OrderBy, Query, Select, SelectItem,
+    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, JoinConstraint,
+    JoinOperator, ObjectName, ObjectNamePart, OrderBy, Query, Select, SelectItem,
     SelectItemQualifiedWildcardKind, SetExpr, TableAlias, TableFactor, TableWithJoins, Value,
     Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions, visit_relations,
 };
@@ -30,6 +30,7 @@ use crate::query::{
 };
 use crate::stage::MAX_FIELD;
 use crate::stage::source::{StagedSource, is_staged, staged_source};
+use crate::star;
 use crate::unnamed::HIDDEN;
 
 /// The columns of a staged file besides its fields.
@@ -699,7 +700,49 @@ impl Resolver<'_> {
         Ok(None)
     }
 
+    /// Leaves staged files out of what the `*` in `OBJECT_CONSTRUCT(*)` stands
+    /// for: it shows nothing of a location (recorded 2026-12-26).
+    fn star(&self, function: &mut Function) -> SfResult<()> {
+        let Some(table) = star::of_object(function) else {
+            return Ok(());
+        };
+        let table = table.map(|name| parts(name).pop().unwrap_or_default());
+        let Some(frame) = self.frames.last() else {
+            return Ok(());
+        };
+        let sources = frame.visible();
+        if let Some(table) = table {
+            if sources.iter().any(|s| s.is(&table) && s.staged().is_some()) {
+                star::set_star(function, None);
+            }
+            return Ok(());
+        }
+        let mut others = sources.iter().filter(|s| s.staged().is_none());
+        match (others.next(), others.next()) {
+            // No location, so nothing to leave out.
+            _ if sources.iter().all(|s| s.staged().is_none()) => {}
+            (None, _) => star::set_star(function, None),
+            (Some(only), None) => {
+                let name = only.name.clone().ok_or_else(|| {
+                    SfError::not_supported(
+                        "OBJECT_CONSTRUCT(*) over a staged location and a source without a name",
+                    )
+                })?;
+                star::set_star(function, Some(ObjectName::from(vec![name])));
+            }
+            _ => {
+                return Err(SfError::not_supported(
+                    "OBJECT_CONSTRUCT(*) over a staged location and several other sources",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn expr(&mut self, expr: &mut Expr) -> SfResult<()> {
+        if let Expr::Function(function) = expr {
+            self.star(function)?;
+        }
         if let Some((value, key)) = step(expr) {
             self.path = Some((std::ptr::from_ref(value), key.to_string()));
             return Ok(());
