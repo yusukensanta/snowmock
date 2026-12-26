@@ -232,3 +232,27 @@ ERR 100038 22018 Numeric value 'x' is not recognized
 
 > select x, iff(x, i, s) a from (select false x, 1 i, '2.5' s)
 [{"A":2.5,"X":false}]
+
+> select coalesce(s, n) a from (select '3.1234567'::varchar s, null::number(10,7) n)
+[{"A":3.1234567}]
+
+> select coalesce(s, n) a, iff(true, s, 1) b from (select '3.123456789012'::varchar s, null::number(38,12) n)
+[{"A":3.123456789012,"B":3.12346}]
+
+> select coalesce(s, i)::varchar a from (select '12345678901234567890'::varchar s, null::int i)
+[{"A":"12345678901234567890.00000"}]
+
+> select coalesce(s, n)::varchar a from (select '12345678901234567890.1234567'::varchar s, null::number(30,2) n)
+[{"A":"12345678901234567890.12346"}]
+
+> select nullif(s, 1) a from (select '1.000001'::varchar s)
+[{"A":null}]
+
+> select greatest(s, d, ts) g, least(s, d, ts) l, coalesce(s, d, ts) c from (select '2024-03-05 10:11:12'::varchar s, '2024-03-05'::date d, '2024-03-05 09:00:00'::timestamp_ntz ts)
+[{"C":"2024-03-05 10:11:12.000","G":"2024-03-05 10:11:12.000","L":"2024-03-05 00:00:00.000"}]
+
+> select coalesce(s, ntz, ltz)::varchar a, coalesce(s, ltz, ntz)::varchar b from (select '2024-03-05 10:00:00 +0000'::varchar s, null::timestamp_ntz ntz, null::timestamp_ltz ltz)
+[{"A":"2024-03-05 02:00:00.000 -0800","B":"2024-03-05 02:00:00.000 -0800"}]
+
+> select iff(true, f, 'n/a') a, nvl(f, '') b, iff(true, true, 'x') c from (select 1.5::float f)
+[{"A":1.500000000000000e+00,"B":1.500000000000000e+00,"C":true}]

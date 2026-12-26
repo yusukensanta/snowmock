@@ -23,8 +23,8 @@ Recorded on a trial account (#150, 2026-12-15), with `cursor.describe` for table
 - Mixed branches convert: a string and a number give a `NUMBER` (`IFF(c, 1, 'x')` is `NUMBER(18,5)`, and fails with `100038` when `'x'` is taken), a number and a boolean give `BOOLEAN`.
 - A string beside another type, recorded in #863 for `IFF`, `CASE`, `DECODE`, `COALESCE`, `NVL`, `IFNULL`, `NVL2`, `GREATEST`, `LEAST` and `NULLIF`:
   - beside a `FLOAT` it is a `FLOAT`;
-  - beside fixed-point numbers a column or expression counts as `NUMBER(18,5)`, and the result is the numbers' common type with that (`INT` gives `NUMBER(38,5)`). A literal counts with its own digits (`'7.125'` beside `NUMBER(10,2)` gives `NUMBER(11,3)`);
-  - beside a date or timestamp it is read as one, in either order;
+  - beside fixed-point numbers a column or expression counts as `NUMBER(18,5)`, and the result is the numbers' common type with that (`INT` gives `NUMBER(38,5)`). A literal counts with its own digits (`'7.125'` beside `NUMBER(10,2)` gives `NUMBER(11,3)`). The string is converted to the result type, not to `NUMBER(18,5)` first, so it keeps 7 decimals beside `NUMBER(10,7)`;
+  - beside a date or timestamp it is read as one, in either order. `TIMESTAMP_LTZ` wins over `TIMESTAMP_NTZ`, which wins over `DATE`;
   - beside a boolean, the first branch that isn't `NULL` picks the type;
   - `ZEROIFNULL` of a string is a `FLOAT`, `NULLIFZERO` a `VARCHAR`;
   - `NULLIF(<string>, x)` keeps the string, and is `NULL` when it reads as `x`.
@@ -57,6 +57,7 @@ That `CASE` writes `expr` once for each search value, so a `DECODE` nested in it
 
 - A number with a boolean fails with `SNOWMOCK-0001` (Snowflake gives `BOOLEAN`).
 - Strings beside `TIME`, `BINARY` or semi-structured values, beside two of numbers, booleans and dates at once, or as a `LAG`/`LEAD` default, follow the engine.
+- A string with too many digits for the result fails with `100039` (Snowflake: `400109`).
 - A literal written with an exponent counts as `NUMBER(18,5)`: `IFF(c, i, '1e2')` is `NUMBER(38,5)` (Snowflake: `NUMBER(38,0)`).
 - A branch cast that overflows the result type at planning time, such as `IFF(c, 99999999999999999999999999999999999999, 0.5)` (`NUMBER(38,1)`), fails with `100046` as Snowflake does, but whichever branch is taken: Snowflake fails only when that branch is taken (#176). A plain overflowing cast (`99999999999999999999999999999999999999::NUMBER(38,1)`) fails the same way.
 - Error messages show `[IFF]` where Snowflake echoes the call as written.

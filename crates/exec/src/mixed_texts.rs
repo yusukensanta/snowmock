@@ -3,9 +3,9 @@
 //! in order:
 //!
 //! - beside a `FLOAT` every branch is a `FLOAT`;
-//! - beside fixed-point numbers a text is a `NUMBER(18,5)`, and the result has
-//!   the numbers' common type with that;
-//! - beside a date or a timestamp it is one;
+//! - beside fixed-point numbers a text counts as a `NUMBER(18,5)`, the result
+//!   has the numbers' common type with that, and the text is converted to it;
+//! - beside a date or a timestamp it is one, of the type that wins among them;
 //! - with booleans the first branch that isn't `NULL` decides: a boolean reads
 //!   the texts, and a text writes the booleans.
 //!
@@ -19,9 +19,9 @@ use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::Result;
 use datafusion::logical_expr::{Expr, ExprSchemable, ScalarUDF, cast, lit, when};
 
-use crate::arith::MAX_PRECISION;
+use crate::arith::{Fixed, MAX_PRECISION, Operand, operand};
 use crate::widths::{self, Rule, Width};
-use crate::{format_funcs, per_row, sized};
+use crate::{format_funcs, iff, per_row, sized};
 
 /// What one branch is.
 #[derive(Debug, Clone, PartialEq)]
@@ -65,10 +65,18 @@ fn target(kinds: &[Kind]) -> Option<DataType> {
         return None;
     }
     let numbers = has(&Kind::Fixed) || has(&Kind::Float);
-    let temporal = kinds.iter().find_map(|k| match k {
-        Kind::Temporal(t) => Some(t),
-        _ => None,
-    });
+    // `TIMESTAMP_LTZ` before `TIMESTAMP_NTZ` before `DATE`, in any order.
+    let temporal = kinds
+        .iter()
+        .filter_map(|k| match k {
+            Kind::Temporal(t) => Some(t),
+            _ => None,
+        })
+        .max_by_key(|t| match t {
+            DataType::Timestamp(_, Some(_)) => 2,
+            DataType::Timestamp(..) => 1,
+            _ => 0,
+        });
     match (numbers, has(&Kind::Boolean), temporal) {
         (true, false, None) if has(&Kind::Float) => Some(DataType::Float64),
         (true, false, None) => Some(DataType::Decimal128(18, 5)),
@@ -83,7 +91,7 @@ fn target(kinds: &[Kind]) -> Option<DataType> {
 
 /// `NUMBER(p,s)` of a string literal that writes a number, without the zeros
 /// that say nothing.
-fn digits(literal: &Expr) -> Option<DataType> {
+fn digits(literal: &Expr) -> Option<Fixed> {
     let Expr::Literal(ScalarValue::Utf8(Some(text)), _) = literal else {
         return None;
     };
@@ -97,8 +105,27 @@ fn digits(literal: &Expr) -> Option<DataType> {
     let whole = whole.trim_start_matches('0').len();
     let scale = fraction.trim_end_matches('0').len();
     let precision = u8::try_from(whole + scale).ok()?.max(1);
-    let scale = i8::try_from(scale).ok()?;
-    (precision <= MAX_PRECISION).then_some(DataType::Decimal128(precision, scale))
+    let scale = u8::try_from(scale).ok()?;
+    (precision <= MAX_PRECISION).then_some((precision, scale))
+}
+
+/// The type of a conditional of numbers and texts. A text is converted to it,
+/// and not to the `NUMBER(18,5)` that it counts as.
+fn number_type(branches: &[&mut Expr], kinds: &[Kind], schema: &DFSchema) -> DataType {
+    let fixed = branches
+        .iter()
+        .zip(kinds)
+        .filter_map(|(branch, kind)| match kind {
+            Kind::Text => Some(TEXT_NUMBER),
+            Kind::Literal => Some(digits(branch).unwrap_or(TEXT_NUMBER)),
+            Kind::Fixed => match operand(branch, schema) {
+                Some(Operand::Number(f)) => Some(f),
+                _ => None,
+            },
+            _ => None,
+        });
+    let (precision, scale) = fixed.reduce(iff::common).unwrap_or(TEXT_NUMBER);
+    DataType::Decimal128(precision, i8::try_from(scale).unwrap_or(0))
 }
 
 /// `NULLIF(<text>, <number, boolean, date or timestamp>)`: the text itself,
@@ -126,6 +153,9 @@ pub(crate) fn nullif_text(args: &[Expr], schema: &DFSchema) -> Result<Option<Exp
     ])))
 }
 
+/// What a text counts as beside fixed-point numbers.
+const TEXT_NUMBER: Fixed = (18, 5);
+
 /// The length of the text that `NULLIF` keeps.
 const TEXT_LENGTH: i64 = 16_777_216;
 
@@ -140,9 +170,12 @@ pub(crate) fn convert(
         .iter()
         .map(|b| kind(b, schema))
         .collect::<Result<Vec<_>>>()?;
-    let Some(to) = target(&kinds) else {
+    let Some(mut to) = target(&kinds) else {
         return Ok(());
     };
+    if matches!(to, DataType::Decimal128(..)) {
+        to = number_type(branches, &kinds, schema);
+    }
     // The scale of the dates and timestamps, which a text read as one takes.
     let mut scales = Vec::new();
     for (branch, kind) in branches.iter().zip(&kinds) {
@@ -152,18 +185,18 @@ pub(crate) fn convert(
     }
     let scale = widths::widest(&scales, Rule::Conditional);
     for (branch, kind) in branches.iter_mut().zip(kinds) {
+        // A literal that may not convert fails when its branch is taken, and
+        // not while the engine computes the constants.
+        let may_fail = match to {
+            DataType::Decimal128(..) => digits(branch).is_none(),
+            DataType::Float64 | DataType::Boolean => true,
+            _ => false,
+        };
+        if kind == Kind::Literal && may_fail {
+            let held = per_row::function().call(vec![std::mem::take(*branch)]);
+            **branch = held;
+        }
         let to = match kind {
-            Kind::Literal if matches!(to, DataType::Decimal128(..)) => {
-                if let Some(own) = digits(branch) {
-                    own
-                } else {
-                    // It fails when its branch is taken, and not while the
-                    // engine computes the constants.
-                    let held = per_row::function().call(vec![std::mem::take(*branch)]);
-                    **branch = held;
-                    to.clone()
-                }
-            }
             Kind::Text | Kind::Literal if to != DataType::Utf8 => to.clone(),
             Kind::Boolean if to == DataType::Utf8 => DataType::Utf8,
             // Fixed-point numbers beside a `FLOAT` are converted elsewhere.
