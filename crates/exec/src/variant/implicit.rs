@@ -173,6 +173,7 @@ const TEXT: &[(&str, &[usize])] = &[
     ("translate", &[]),
     ("trim", &[]),
     ("upper", &[]),
+    ("uuid_string", &[]),
 ];
 
 /// Functions of numbers.

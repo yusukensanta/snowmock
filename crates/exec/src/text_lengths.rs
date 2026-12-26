@@ -253,6 +253,7 @@ fn length_of(expr: &Expr, schema: &DFSchema) -> Result<Option<u32>> {
         "concat_ws" => concat_ws_length(&args, |a| text_length(a, schema))?,
         "chr" => 1,
         "soundex" => 7,
+        "uuid_string" => 36,
         // Snowflake counts the string for each of its two parts.
         "insert" => {
             let new = args

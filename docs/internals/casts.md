@@ -279,7 +279,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - The call in the messages of `001007` is as the engine prints it.
 - A `TIMESTAMP_TZ` can't be cast to text yet. Snowflake writes `2026-01-01 10:00:00.123 +0900` (recorded 2026-12-25), as for a `TIMESTAMP_LTZ`.
 - `COPY INTO` writes a `FLOAT`, a time or a timestamp of a Parquet file into a `VARCHAR` column with every digit (`load.rs`). What Snowflake stores there is not recorded.
-- `TO_NUMBER`, `TO_BOOLEAN` and `TO_DOUBLE` are not implemented.
+- `TO_NUMBER` and `TO_DOUBLE` are not implemented. `TO_BOOLEAN` and `TRY_TO_BOOLEAN` are ([functions](functions.md)).
 
 ## Try it
 
