@@ -1342,7 +1342,8 @@ mod tests {
                 "body=begin return 1 end",
                 "language=SQL",
                 "null_call=FALSE",
-                "returns=FLOAT"
+                "returns=FLOAT",
+                "types=()"
             ]
         );
         assert_eq!(
