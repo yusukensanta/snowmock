@@ -1,4 +1,4 @@
-//! The dates, times and timestamps in a `VARIANT` as text in the session's
+//! The dates, times, timestamps and bytes in a `VARIANT` as text in the session's
 //! output formats.
 //!
 //! Such a value keeps its type until it becomes text: in a cast to `VARCHAR`,
@@ -23,14 +23,16 @@ use datafusion::logical_expr::{
 use snowmock_core::SfResult;
 
 use super::json::{self, Json};
+use super::typed::Typed;
 use super::{Kind, arrays, functions, text_at};
+use crate::encodings::to_base64;
 use crate::format_funcs;
 use crate::session_formats::SessionFormats;
 
 impl Json {
-    /// The value with the dates, times and timestamps in it that have an output
-    /// format in `formats` as strings, a `TIMESTAMP_LTZ` in `zone`, the time zone
-    /// of the session that reads it.
+    /// The value with the dates, times, timestamps and bytes in it that have an
+    /// output format in `formats` as strings, a `TIMESTAMP_LTZ` in `zone`, the
+    /// time zone of the session that reads it.
     pub(super) fn printed(mut self, formats: &SessionFormats, zone: Tz) -> SfResult<Self> {
         self.show_in(zone);
         self.formatted(formats)
@@ -38,8 +40,12 @@ impl Json {
 
     fn formatted(self, formats: &SessionFormats) -> SfResult<Self> {
         Ok(match self {
+            Self::Typed(Typed::Binary(bytes)) if formats.base64() => {
+                Self::String(to_base64(&bytes))
+            }
             Self::Typed(value) => match formats.output_typed(&value) {
-                Some(format) => Self::String(format_funcs::write_typed(&value, format)?),
+                // The scale of the type that it came from isn't kept.
+                Some(format) => Self::String(format_funcs::write_typed(&value, format, 9)?),
                 None => Self::Typed(value),
             },
             Self::Array(items) => Self::Array(

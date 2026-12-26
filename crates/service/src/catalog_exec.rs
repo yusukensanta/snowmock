@@ -8,7 +8,7 @@
 
 use std::cell::{Cell, RefCell};
 
-use snowmock_catalog::constraint::{self, ConstraintKind, Renamed};
+use snowmock_catalog::constraint::{self, Constraint, ConstraintKind, Renamed};
 use snowmock_catalog::object_types::{ObjectType, Scope};
 use snowmock_catalog::parameters::{self, ParamLevel};
 use snowmock_catalog::show::{self, Current, ShowColumn, ShowFilter, ShowResult};
@@ -20,12 +20,13 @@ use snowmock_catalog::{sequence, typed};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_exec::ScanStats;
 use snowmock_sql::{
-    Compiled, DropKind, NewConstraint, NewKey, ObjName, ObjectAlter, ParamScope, SecondaryRoles,
-    ShowScope, TableChange, UseTarget,
+    ColumnComment, Compiled, DropKind, NewConstraint, NewKey, ObjName, ObjectAlter, ParamScope,
+    SecondaryRoles, ShowScope, TableChange, UseTarget,
 };
 
+use crate::data_exec::no_such_table;
 use crate::gate::{Lane, Turn};
-use crate::info_schema::no_privileges;
+use crate::info_schema::{missing, no_privileges};
 use crate::{Column, SessionContext};
 
 /// Every database gets this schema when it is created.
@@ -108,6 +109,8 @@ pub(crate) struct CatalogExec<'a> {
     /// Session-level parameter values (sent at login or set by `ALTER
     /// SESSION`), by upper-case name.
     pub session_parameters: &'a std::collections::BTreeMap<String, String>,
+    /// What the texts are that it stores, for the `INSERT` of a `COPY`.
+    pub texts: snowmock_exec::Texts,
     /// The session's variables, for `$name` inside queries.
     pub variables: &'a crate::variables::Variables,
     /// The statement's start time, from the service's clock. The engine's
@@ -130,6 +133,60 @@ pub(crate) struct CatalogExec<'a> {
 fn is_own_role(key: &ObjectKey) -> bool {
     key.kind == snowmock_catalog::grant::ROLE
         && !snowmock_governance::roles::SYSTEM_ROLES.contains(&key.name.as_str())
+}
+
+/// `002203`: the name belongs to an object of another type.
+fn found_type(found: &str, named: &str) -> SfError {
+    SfError::new(
+        "002203",
+        "02000",
+        format!(
+            "SQL compilation error: Object found is of type '{found}', not specified type '{named}'."
+        ),
+    )
+}
+
+/// The error of an `ALTER TABLE` that names a view, by its first change
+/// (recorded 2026-12-26). `None` for a change whose error isn't modelled:
+/// Snowflake renames the view.
+fn of_a_view(change: &TableChange) -> Option<SfError> {
+    match change {
+        TableChange::AddColumn { .. }
+        | TableChange::DropColumns { .. }
+        | TableChange::SetComment(_) => Some(found_type("VIEW", "TABLE")),
+        TableChange::CommentColumns(columns) if columns.iter().all(|c| c.at.is_none()) => {
+            Some(found_type("VIEW", "TABLE"))
+        }
+        TableChange::CommentColumns(_)
+        | TableChange::AddConstraint(_)
+        | TableChange::DropConstraint(_) => Some(SfError::new(
+            "001434",
+            "42601",
+            "SQL compilation error:\ncannot use ALTER TABLE on a view; use ALTER VIEW instead",
+        )),
+        TableChange::RenameConstraint { old, .. } => Some(constraint::no_constraint(old)),
+        TableChange::RenameTo(_) => None,
+    }
+}
+
+/// The error of a comment for a column that the table doesn't have.
+fn no_column_to_comment(new: &ColumnComment) -> SfError {
+    let column = &new.column;
+    match new.at {
+        Some((line, position)) => SfError::new(
+            "000904",
+            "42000",
+            format!(
+                "SQL compilation error: error line {line} at position {position}\ninvalid \
+                 identifier '{column}'"
+            ),
+        ),
+        None => SfError::new(
+            "002001",
+            "02000",
+            format!("SQL compilation error:\nObject '{column}' does not exist or not authorized."),
+        ),
+    }
 }
 
 impl CatalogExec<'_> {
@@ -198,7 +255,7 @@ impl CatalogExec<'_> {
         }
     }
 
-    fn created(created: Created, kind: &str, name: &str) -> Output {
+    pub(crate) fn created(created: Created, kind: &str, name: &str) -> Output {
         match created {
             Created::New | Created::Replaced => {
                 Output::status(format!("{kind} {name} successfully created."))
@@ -272,14 +329,9 @@ impl CatalogExec<'_> {
                 comment,
             } => self.create_database(name.last(), mode, transient, comment),
             Compiled::CreateSchema { name, mode } => self.create_schema(&name, mode),
-            Compiled::CreateTable {
-                name,
-                mode,
-                kind,
-                columns,
-                constraints,
-                comment,
-            } => self.create_table(&name, mode, kind, (columns, constraints), comment),
+            table @ (Compiled::CreateTable { .. }
+            | Compiled::CreateTableAs { .. }
+            | Compiled::CreateTableLike { .. }) => self.run_create_table(table),
             Compiled::Drop {
                 kind,
                 name,
@@ -339,8 +391,38 @@ impl CatalogExec<'_> {
         }
     }
 
+    /// `CREATE TABLE` in its three forms.
+    fn run_create_table(&mut self, compiled: Compiled) -> SfResult<Output> {
+        match compiled {
+            Compiled::CreateTable {
+                name,
+                mode,
+                kind,
+                columns,
+                constraints,
+                comment,
+            } => self.create_table(&name, mode, kind, (columns, constraints), comment),
+            Compiled::CreateTableAs {
+                name,
+                mode,
+                kind,
+                columns,
+                comment,
+                query,
+            } => self.create_table_as(&name, mode, kind, &columns, comment, query),
+            Compiled::CreateTableLike {
+                name,
+                mode,
+                kind,
+                comment,
+                source,
+            } => self.create_table_like(&name, mode, kind, comment, &source),
+            _ => Err(SfError::internal("not a CREATE TABLE")),
+        }
+    }
+
     /// What a statement that creates or alters a table leaves on it.
-    fn changed(&self) -> Changed {
+    pub(crate) fn changed(&self) -> Changed {
         Changed {
             altered_on: self.now,
             ddl_on: self.now,
@@ -350,7 +432,7 @@ impl CatalogExec<'_> {
 
     /// Whether there is a table `name` that a new one of `kind` can't be made
     /// beside: a temporary and a permanent one can have the same name.
-    fn has_table_of(&self, kind: TableKind, name: (&str, &str, &str)) -> SfResult<bool> {
+    pub(crate) fn has_table_of(&self, kind: TableKind, name: (&str, &str, &str)) -> SfResult<bool> {
         let (database, schema, table) = name;
         let found = self.store.table(database, schema, table)?.is_some();
         let temporary = found && self.temporary.session(name)?.is_some();
@@ -404,6 +486,76 @@ impl CatalogExec<'_> {
                 self.add_constraint(&mut table, new)?;
             }
         }
+        let name = table.name.clone();
+        let created = self.store.create_table(table, mode)?;
+        Ok(Self::created(created, "Table", &name))
+    }
+
+    /// `CREATE TABLE ... LIKE source`: the source's columns with their
+    /// defaults, nullability, keys and comments, and no rows (recorded
+    /// 2026-12-26). An identity column begins again at its start. The table's
+    /// own comment is not copied.
+    fn create_table_like(
+        &mut self,
+        name: &ObjName,
+        mode: CreateMode,
+        kind: TableKind,
+        comment: Option<String>,
+        source: &ObjName,
+    ) -> SfResult<Output> {
+        let (database, schema, name) = self.resolve_table(name, "CREATE TABLE")?;
+        if self.is_information_schema(&database, &schema)? {
+            return Err(no_privileges("schema", &schema));
+        }
+        // As in `create_table`; the source must not change meanwhile either.
+        let _alone = sequence::hold();
+        self.require_database(&database)?;
+        self.require_stored_schema(&database, &schema)?;
+        // `IF NOT EXISTS` wants a source all the same, a plain CREATE doesn't.
+        if mode == CreateMode::Fail && self.has_table_of(kind, (&database, &schema, &name))? {
+            return Err(already_exists(&name));
+        }
+        if let Some(view) = self.own_view(source, "CREATE TABLE")? {
+            return Err(no_privileges("view", view.name));
+        }
+        let (d, s, t) = self.resolve_table(source, "CREATE TABLE")?;
+        let mut like = self
+            .store
+            .table(&d, &s, &t)?
+            .ok_or_else(|| missing(source))?;
+        constraint::drop_dead(self.store, &mut like)?;
+        let mut columns = like.columns;
+        for column in &mut columns {
+            // The new table numbers its own columns.
+            column.id = 0;
+            if let Some(identity) = &mut column.identity {
+                identity.next = identity.start;
+            }
+        }
+        let constraints = like
+            .constraints
+            .into_iter()
+            .map(|c| {
+                let name = if c.name.starts_with(constraint::SYSTEM_NAME) {
+                    constraint::system_name(&crate::new_query_id())
+                } else {
+                    c.name
+                };
+                Constraint::new(name, c.kind, c.columns, self.now)
+            })
+            .collect();
+        let table = Table {
+            database,
+            schema,
+            name,
+            kind,
+            created_on: self.now,
+            owner: self.context.role.clone(),
+            comment,
+            columns,
+            constraints,
+            changed: Some(self.changed()),
+        };
         let name = table.name.clone();
         let created = self.store.create_table(table, mode)?;
         Ok(Self::created(created, "Table", &name))
@@ -724,6 +876,35 @@ impl CatalogExec<'_> {
         Ok(())
     }
 
+    /// What an `ALTER` answers when there is no such object. For a view the
+    /// answers are the ones recorded on 2026-12-26.
+    fn nothing_to_alter(
+        &self,
+        ty: &ObjectType,
+        key: &ObjectKey,
+        action: &ObjectAlter,
+        if_exists: bool,
+    ) -> SfResult<Output> {
+        let is_view = key.kind == "VIEW";
+        if is_view && let (Some(d), Some(s)) = (&key.database, &key.schema) {
+            self.require_schema(d, s)?;
+            if matches!(action, ObjectAlter::Set(_) | ObjectAlter::Unset(_))
+                && self.store.table(d, s, &key.name)?.is_some()
+            {
+                return Err(found_type("TABLE", "VIEW"));
+            }
+        }
+        if if_exists {
+            return Ok(Output::status(SUCCESS));
+        }
+        let missing = does_not_exist(&ty.display_name(), &key.qualified());
+        Err(if is_view {
+            SfError::new(&missing.code, "42S02", missing.message)
+        } else {
+            missing
+        })
+    }
+
     fn alter_object(
         &mut self,
         ty: &'static ObjectType,
@@ -750,11 +931,7 @@ impl CatalogExec<'_> {
                     definition: None,
                 });
             }
-            return if if_exists {
-                Ok(Output::status(SUCCESS))
-            } else {
-                Err(does_not_exist(&ty.display_name(), &key.qualified()))
-            };
+            return self.nothing_to_alter(ty, &key, &action, if_exists);
         };
         match action {
             ObjectAlter::RenameTo(new) => {
@@ -1000,11 +1177,7 @@ impl CatalogExec<'_> {
             }
         };
         if kind == DropKind::Table && !existed && self.is_view(name, "DROP TABLE")? {
-            return Err(SfError::new(
-                "002203",
-                "02000",
-                "SQL compilation error: Object found is of type 'VIEW', not specified type 'TABLE'.",
-            ));
+            return Err(found_type("VIEW", "TABLE"));
         }
         let last = name.last();
         match (existed, if_exists) {
@@ -1102,10 +1275,16 @@ impl CatalogExec<'_> {
         // an identity column's sequence in between would have its move undone.
         let _no_values_meanwhile = sequence::hold();
         let Some(mut table) = self.store.table(&d, &s, &t)? else {
+            self.require_schema(&d, &s)?;
+            if self.is_view(name, "ALTER TABLE")?
+                && let Some(e) = changes.first().and_then(of_a_view)
+            {
+                return Err(e);
+            }
             return if if_exists {
                 Ok(Output::status(SUCCESS))
             } else {
-                Err(does_not_exist("Table", &name.to_string()))
+                Err(no_such_table(&ObjName(vec![d, s, t])))
             };
         };
         constraint::drop_dead(self.store, &mut table)?;
@@ -1159,6 +1338,16 @@ impl CatalogExec<'_> {
                     if !found {
                         let name = name.as_deref().unwrap_or("primary key");
                         return Err(constraint::no_constraint(name));
+                    }
+                }
+                TableChange::SetComment(comment) => table.comment = comment,
+                TableChange::CommentColumns(comments) => {
+                    for new in comments {
+                        match table.columns.iter_mut().find(|c| c.name == new.column) {
+                            Some(column) => column.comment = new.comment,
+                            None if new.at.is_none() && if_exists => {}
+                            None => return Err(no_column_to_comment(&new)),
+                        }
                     }
                 }
                 TableChange::RenameTo(new) => {

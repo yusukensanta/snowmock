@@ -27,7 +27,7 @@ use sqlparser::ast::{
     BinaryOperator, ExcludeSelectItem, Expr, Function, FunctionArg, FunctionArgExpr,
     FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, JoinConstraint, JoinOperator,
     ObjectName, OrderBy, Query, RenameSelectItem, Select, SelectItem,
-    SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, Statement, TableAlias,
+    SelectItemQualifiedWildcardKind, SetExpr, SetOperator, Statement, TableAlias,
     TableAliasColumnDef, TableFactor, TableWithJoins, Value, Visit, VisitMut, Visitor, VisitorMut,
     WildcardAdditionalOptions,
 };
@@ -38,8 +38,8 @@ use crate::ambiguous::own_alias;
 use crate::limits::{self, Budget};
 use crate::names::ObjName;
 use crate::query::{
-    ColumnsOf, HIDDEN, SqlQuery, canon_ident, column_name, number_repeats, parts, refers_to,
-    repeat_name,
+    ColumnsOf, HIDDEN, SqlQuery, canon_ident, column_name, is_by_name, names_of_both,
+    number_repeats, parts, refers_to, repeat_name,
 };
 use crate::unnamed::made_up_alias;
 
@@ -683,26 +683,28 @@ impl Rewriter<'_> {
                 right,
                 set_quantifier,
             } => {
-                let by_place = !matches!(
-                    set_quantifier,
-                    SetQuantifier::ByName
-                        | SetQuantifier::AllByName
-                        | SetQuantifier::DistinctByName
-                );
+                let by_place = !is_by_name(*set_quantifier);
                 let unread = match op {
                     SetOperator::Union => ReadBy::Nobody,
                     _ => ReadBy::Engine,
                 };
-                // The result has the names of the left side.
+                // The result has the names of the left side, and `BY NAME` those that
+                // only the right side has too.
                 let (left_names, right_names) = match (by_place, order_by) {
                     (false, _) => (ReadBy::Clause, ReadBy::Clause),
                     (true, Some(_)) => (ReadBy::Clause, unread),
                     (true, None) if names == ReadBy::Nobody => (unread, unread),
                     (true, None) => (names, unread),
                 };
-                let columns = self.body(left, None, left_names)?;
-                self.body(right, None, right_names)?;
-                Ok(columns)
+                let left = self.body(left, None, left_names)?;
+                let right = self.body(right, None, right_names)?;
+                if by_place {
+                    return Ok(left);
+                }
+                let both = left.and_then(|left| {
+                    names_of_both(*set_quantifier, left.to_vec(), || Some(right?.to_vec()))
+                });
+                Ok(both.map(Rc::new))
             }
             SetExpr::Query(query) => {
                 if names == ReadBy::Clause || order_by.is_some() {
@@ -1840,8 +1842,7 @@ impl Names<'_, '_> {
     /// the same.
     fn keep_date_part(&self, function: &mut Function) {
         let name = parts(&function.name);
-        if !matches!(name.as_slice(), [n] if matches!(n.as_str(), "date_trunc" | "date_part" | "datepart"))
-        {
+        if !matches!(name.as_slice(), [n] if matches!(n.as_str(), "date_trunc" | "date_part")) {
             return;
         }
         if let FunctionArguments::List(list) = &mut function.args

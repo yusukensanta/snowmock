@@ -32,6 +32,7 @@ use snowmock_core::{SfError, SfResult, SfType, Value};
 use crate::detect;
 use crate::format_funcs::{self, Target};
 use crate::session_formats::{OWN_TEXT, Storing};
+use crate::sized::{self, Encoding};
 use crate::timestamp_tz::is_timestamp_tz;
 
 use super::arrays::invalid_types;
@@ -156,16 +157,27 @@ pub(super) fn set_zone(f: &mut ScalarFunction, zone: &str) -> bool {
 pub(crate) fn set_format(
     f: &mut ScalarFunction,
     input: impl FnOnce(Target) -> Option<String>,
+    binary: Option<Encoding>,
 ) -> bool {
     if f.func.name() != SCALAR || f.args.len() != 3 {
         return false;
     }
-    let target = constant_text(f.args.get(1).and_then(Expr::as_literal)).and_then(temporal);
-    let Some(format) = target.and_then(input) else {
+    let target = constant_text(f.args.get(1).and_then(Expr::as_literal));
+    let format = match target {
+        Some("BINARY") => binary.map(|encoding| encoding.name().to_string()),
+        target => target.and_then(temporal).and_then(input),
+    };
+    let Some(format) = format else {
         return false;
     };
     f.args.push(lit(format));
     true
+}
+
+/// Whether `value` is what a `VARIANT` is read as for a cast, in the session's
+/// format already.
+pub(crate) fn reads(value: &Expr) -> bool {
+    matches!(value, Expr::ScalarFunction(f) if f.func.name() == SCALAR)
 }
 
 /// Whether the function `name` writes its first argument as text.
@@ -505,7 +517,10 @@ pub(super) fn read_as(
     ty: SfType,
     storing: &Storing,
 ) -> SfResult<ArrayRef> {
-    let format = temporal(target).and_then(|target| storing.input(target));
+    let format = match target {
+        "BINARY" => storing.formats().binary_input().map(Encoding::name),
+        target => temporal(target).and_then(|target| storing.input(target)),
+    };
     let texts = texts(from, |v| {
         // Only a value that becomes text is written in a format.
         let v = match target {
@@ -552,7 +567,19 @@ fn scalar(
         let read = format_funcs::own_text(target_kind, text, format);
         return read.map(Some).ok_or_else(|| failed_cast(&value, target));
     }
-    if format.is_some() && matches!(value, Json::Typed(_) | Json::Number(_)) {
+    if let (Json::String(text), "BINARY", Some(format)) = (&value, target, format) {
+        let encoding = if format == Encoding::Utf8.name() {
+            Encoding::Utf8
+        } else {
+            Encoding::Base64
+        };
+        // Hexadecimal text, as without a format.
+        let bytes = encoding.bytes(text);
+        return bytes
+            .map(|bytes| Some(sized::to_hex(&bytes)))
+            .ok_or_else(|| failed_cast(&value, target));
+    }
+    if format.is_some() && target != "BINARY" && matches!(value, Json::Typed(_) | Json::Number(_)) {
         // The format is for strings.
         let text = scalar(value, target, zone, None)?;
         return Ok(text.map(|text| format!("{OWN_TEXT}{text}")));
