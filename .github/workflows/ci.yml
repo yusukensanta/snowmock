@@ -286,7 +286,8 @@ jobs:
           SNOWMOCK_BIN: ${{ github.workspace }}/bin/snowmock
 
   # The official JDBC driver, unmodified, against snowmock (#480). The runner
-  # image has the JDK. run.sh downloads the driver from Maven Central (100 MB).
+  # image has the JDK. run.sh downloads the driver from Maven Central (100 MB)
+  # unless main has it in its cache.
   e2e-jdbc:
     needs: [changes, build]
     if: >-
@@ -299,10 +300,21 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: { name: snowmock-bin, path: bin }
       - run: chmod +x bin/snowmock  # artifacts don't keep the executable bit
+      # Maven Central limits how often runners may download the driver.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: driver
+        with:
+          path: clients/jdbc/target
+          key: jdbc-driver-${{ hashFiles('clients/jdbc/pom.xml') }}
       - run: ./run.sh
         working-directory: clients/jdbc
         env:
           SNOWMOCK_BIN: ${{ github.workspace }}/bin/snowmock
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/main' && steps.driver.outputs.cache-hit != 'true'
+        with:
+          path: clients/jdbc/target
+          key: ${{ steps.driver.outputs.cache-primary-key }}
 
   docker-slim:
     needs: changes

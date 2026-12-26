@@ -13,7 +13,9 @@ VERSION="${JDBC_VERSION:-$PINNED}"
 JAR="target/snowflake-jdbc-$VERSION.jar"
 if [ ! -f "$JAR" ]; then
   mkdir -p target
-  curl -fsSL --retry 3 -o "$JAR.part" \
+  # Waits longer each time, 2 minutes in all: Maven Central answers 429 to many
+  # downloads from one network.
+  curl -fsSL --retry 7 -o "$JAR.part" \
     "https://repo1.maven.org/maven2/net/snowflake/snowflake-jdbc/$VERSION/snowflake-jdbc-$VERSION.jar"
   mv "$JAR.part" "$JAR"
 fi
