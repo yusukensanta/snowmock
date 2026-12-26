@@ -332,6 +332,19 @@ impl CatalogExec<'_> {
             None
         };
         let query = brought.as_ref().unwrap_or(query);
+        // Sequences that views and functions read, by the session's names.
+        let brought_calls = if expanded.is_some() || called.is_some() {
+            self.with_sequences_on(query, target, depth)?
+        } else {
+            None
+        };
+        // A MERGE that inserts can read its source twice (`snowmock_sql`).
+        if brought_calls.is_some() && action == "MERGE" {
+            return Err(SfError::not_supported(
+                "a MERGE with a sequence read by a view or a function",
+            ));
+        }
+        let query = brought_calls.as_ref().unwrap_or(query);
         let mut names: Vec<(ObjName, [String; 3])> = Vec::new();
         let mut inputs: Vec<TableInput> = Vec::new();
         for name in Self::catalog_tables(query) {
