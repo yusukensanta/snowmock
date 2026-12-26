@@ -318,7 +318,10 @@ fn a_body_names_the_part_of_a_time_slice() {
         "create function quarter_end(x date) returns date as 'last_day(x, quarter)'",
     ]);
     s.check(&[
-        ("select slot('2024-05-06 07:44:59')::varchar", &["2024-05-06 07:30:00.000"]),
+        (
+            "select slot('2024-05-06 07:44:59')::varchar",
+            &["2024-05-06 07:30:00.000"],
+        ),
         ("select quarter_end('2024-05-06')::varchar", &["2024-06-30"]),
     ]);
 }
@@ -339,7 +342,10 @@ fn a_body_calls_context_functions() {
     s.check(&[
         ("select home.place(), current_schema()", &["HOME|PUBLIC"]),
         ("select home.path() = current_schemas()", &["true"]),
-        ("select home.who(current_role()), home.who('x')", &["true|false"]),
+        (
+            "select home.who(current_role()), home.who('x')",
+            &["true|false"],
+        ),
         ("select * from elsewhere.v", &["HOME|ELSEWHERE"]),
     ]);
 }
