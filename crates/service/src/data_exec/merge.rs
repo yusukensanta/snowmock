@@ -22,7 +22,10 @@ use crate::catalog_exec::{CatalogExec, Output};
 /// # Errors
 /// `000904` for a column the table does not have, `002025` for one named
 /// twice, `002020` for an `INSERT` with another number of values than columns.
-fn actions(target: &Table, clauses: &[MergeClause]) -> SfResult<(Vec<MergeAction>, Vec<usize>)> {
+pub(crate) fn actions(
+    target: &Table,
+    clauses: &[MergeClause],
+) -> SfResult<(Vec<MergeAction>, Vec<usize>)> {
     let first = first_value(target);
     let values: usize = clauses
         .iter()
@@ -196,7 +199,7 @@ impl CatalogExec<'_> {
 
     /// The statement with the columns of `ALL BY NAME` written out, if it has
     /// that: they are those of `target` and of the source.
-    fn named<'m>(
+    pub(crate) fn named<'m>(
         &self,
         merge: &'m Merge,
         (target, input): &(Table, TableInput),
@@ -234,7 +237,12 @@ impl CatalogExec<'_> {
     /// of `target` that have a DEFAULT or number their rows. Every joined row
     /// of the source takes a value of a sequence, also one that is not
     /// inserted, as on Snowflake; a row of the target alone takes none.
-    fn with_left_out(&self, sql: String, target: &Table, defaults: &[usize]) -> SfResult<String> {
+    pub(crate) fn with_left_out(
+        &self,
+        sql: String,
+        target: &Table,
+        defaults: &[usize],
+    ) -> SfResult<String> {
         if defaults.is_empty() {
             return Ok(sql);
         }

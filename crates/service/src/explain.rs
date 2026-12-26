@@ -7,10 +7,13 @@ use std::fmt::Write as _;
 
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use snowmock_exec::TableInput;
-use snowmock_sql::{Compiled, ConstExpr, ExplainFormat, SqlQuery};
+use snowmock_sql::{
+    Compiled, ConstExpr, ConstItem, ExplainFormat, Merge, MergeStatement, ObjName, SqlQuery,
+};
 
 use crate::Column;
 use crate::catalog_exec::{CatalogExec, Output};
+use crate::data_exec::column_positions;
 
 /// The partitions of what an operator reads, and their size.
 #[derive(Debug, Clone, Copy, Default)]
@@ -55,31 +58,94 @@ fn scan(table: &TableInput, parent: i64) -> Operator {
 }
 
 impl CatalogExec<'_> {
-    /// The plan of `statement` in `format`; no row for a describe request.
+    /// The plan of `statement` in `format`; no row for a describe request,
+    /// which checks the statement all the same.
     pub(crate) fn explain(
         &mut self,
         format: ExplainFormat,
         statement: Compiled,
         describe: bool,
     ) -> SfResult<Output> {
-        let mut out = if describe {
+        let plan = self.plan_of(statement, describe)?;
+        Ok(if describe {
             shape(format)
         } else {
-            let plan = self.plan_of(statement)?;
             written(format, &plan)
-        };
-        out.scan = None;
-        Ok(out)
+        })
     }
 
-    /// The tables a query reads, after the checks that planning it does.
-    fn tables_read(&self, query: &SqlQuery) -> SfResult<Vec<TableInput>> {
-        Ok(self.described_with_tables(query)?.1)
+    /// A constant `SELECT`: what reading its values would fail on.
+    fn check_constants(&mut self, items: &[ConstItem], describe: bool) -> SfResult<()> {
+        for item in items {
+            match &item.expr {
+                ConstExpr::Variable { name, at } if self.variables.get(name).is_none() => {
+                    return Err(at.missing_variable(name));
+                }
+                ConstExpr::Bind {
+                    position,
+                    placeholder,
+                } if !describe && !self.binds.contains_key(position) => {
+                    return Err(placeholder.missing_bind());
+                }
+                ConstExpr::GetDdl {
+                    object_type,
+                    name: Some(name),
+                    full,
+                } => {
+                    self.get_ddl(object_type, name, *full)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
-    fn plan_of(&mut self, statement: Compiled) -> SfResult<Vec<Operator>> {
+    /// Plans a `MERGE`, an `UPDATE` or a `DELETE` as running it would, up to
+    /// the engine's plan of what it reads.
+    fn check_merge(&self, merge: &Merge) -> SfResult<TableInput> {
+        self.describe_merge(merge)?;
+        let (target, input) = self.insert_target(&merge.table)?;
+        let found = (target, input);
+        let merge = self.named(merge, &found)?;
+        let (target, input) = found;
+        let (_, defaults) = crate::data_exec::actions(&target, &merge.clauses)?;
+        let bound = self.described(&merge.source)?;
+        let (sql, tables) = self.prepare(&bound, merge.statement.name(), Some(&input))?;
+        let sql = self.with_left_out(sql, &target, &defaults)?;
+        self.planned(&sql, tables)?;
+        Ok(input)
+    }
+
+    /// The tables an `INSERT`'s source reads, after the checks of compiling it.
+    fn check_insert(
+        &self,
+        table: &ObjName,
+        columns: &[String],
+        source: &SqlQuery,
+    ) -> SfResult<(TableInput, Vec<TableInput>)> {
+        self.describe_insert(table, columns)?;
+        let (target, input) = self.insert_target(table)?;
+        let positions = column_positions(&target, columns)?;
+        let filled = self.with_defaults(source, &target, &positions)?;
+        let (values, tables) = self.described_with_tables(filled.as_ref().unwrap_or(source))?;
+        if values.len() != positions.len() {
+            return Err(SfError::new(
+                "002020",
+                "21S01",
+                format!(
+                    "SQL compilation error:\nInsert value list does not match column list expecting {} but got {}",
+                    positions.len(),
+                    values.len()
+                ),
+            ));
+        }
+        Ok((input, tables))
+    }
+
+    fn plan_of(&mut self, statement: Compiled, describe: bool) -> SfResult<Vec<Operator>> {
         Ok(match statement {
             Compiled::ConstSelect(items) => {
+                self.check_constants(&items, describe)?;
                 let values: Vec<String> = items
                     .iter()
                     .map(|item| match &item.expr {
@@ -94,7 +160,7 @@ impl CatalogExec<'_> {
                     ..Operator::new("Generator", Some(-1))
                 }]
             }
-            Compiled::Query(query) => match self.tables_read(&query)?.as_slice() {
+            Compiled::Query(query) => match self.described_with_tables(&query)?.1.as_slice() {
                 [] => vec![Operator::new("Generator", Some(-1))],
                 [table] => vec![scan(table, -1)],
                 tables => std::iter::once(Operator::new("Result", Some(-1)))
@@ -111,9 +177,7 @@ impl CatalogExec<'_> {
                 columns,
                 source,
             } => {
-                self.describe_insert(&table, &columns)?;
-                let tables = self.tables_read(&source)?;
-                let (_, target) = self.insert_target(&table)?;
+                let (target, tables) = self.check_insert(&table, &columns, &source)?;
                 let mut plan = writing("Insert", &target, Some("number of rows inserted"));
                 if tables.is_empty() {
                     plan.push(Operator::new("Generator", Some(1)));
@@ -122,25 +186,25 @@ impl CatalogExec<'_> {
                 plan
             }
             Compiled::Merge(merge) => {
-                self.describe_merge(&merge)?;
+                let target = self.check_merge(&merge)?;
                 let (operation, rows) = match merge.statement {
-                    snowmock_sql::MergeStatement::Delete => {
-                        ("Delete", Some("number of rows deleted"))
-                    }
-                    snowmock_sql::MergeStatement::Update => (
+                    MergeStatement::Delete => ("Delete", Some("number of rows deleted")),
+                    MergeStatement::Update => (
                         "Update",
                         Some("number of rows updated, number of multi-joined rows updated"),
                     ),
-                    snowmock_sql::MergeStatement::Merge => ("Merge", None),
+                    MergeStatement::Merge => ("Merge", None),
                 };
-                let (_, target) = self.insert_target(&merge.table)?;
                 writing(operation, &target, rows)
             }
-            Compiled::CreateTable { .. }
-            | Compiled::ShowDatabases(_)
+            show @ (Compiled::ShowDatabases(_)
             | Compiled::ShowSchemas { .. }
             | Compiled::ShowTables { .. }
-            | Compiled::ShowObjects { .. } => vec![Operator::new("Result", None)],
+            | Compiled::ShowObjects { .. }) => {
+                // Listing changes nothing, and fails as the statement does.
+                self.describe(show)?;
+                vec![Operator::new("Result", None)]
+            }
             _ => return Err(SfError::not_supported("EXPLAIN of this statement")),
         })
     }

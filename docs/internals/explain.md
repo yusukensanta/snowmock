@@ -6,19 +6,20 @@
 
 ## How snowmock does it
 
-`snowmock-sql` (`explain.rs`) takes off the words and compiles the statement; `snowmock-service` (`explain.rs`) checks it as a describe does and writes a plan. Nothing runs, and no transaction begins or ends. The column names and types and the three forms are recorded (2026-12-26); the plan is snowmock's own:
+`snowmock-sql` (`explain.rs`) takes off the words and compiles the statement; `snowmock-service` (`explain.rs`) plans what it reads with the engine, so that it fails on what the statement would fail to compile on, and writes a plan. Nothing runs, no sequence value is taken, and no transaction begins or ends. The column names and types and the three forms are recorded (2026-12-26); the plan is snowmock's own:
 
 - `GlobalStats` adds up the tables that are read.
 - A query over one table is a `TableScan`; over several it is a `Result` with a `TableScan` of each; without a table a `Generator`. A view's tables are listed, not the view.
 - `INSERT`, `UPDATE`, `DELETE` and `MERGE` are a `Result` over the write; an `INSERT` has its source's tables below.
-- `CREATE TABLE` and `SHOW` are a `Result`.
+- `SHOW` is a `Result`.
 
 ## Differences
 
 - There are no filter, join, aggregate or sort operators, no `alias`, and a scan lists no columns. `UPDATE`, `DELETE` and `MERGE` show no scan, and `MERGE` no count of rows.
 - `partitionsAssigned` is every partition: snowmock prunes while a statement runs, not while it compiles.
 - `bytesAssigned` is the size of snowmock's Parquet files.
-- Other statements are refused (`SNOWMOCK-0001`).
+- A table that a query reads twice is one `TableScan`, counted once.
+- `CREATE TABLE`, which Snowflake explains, and other statements are refused (`SNOWMOCK-0001`).
 
 ## Try it
 

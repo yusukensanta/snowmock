@@ -140,8 +140,7 @@ fn statements_that_change_rows_are_not_run() {
         run(&s, sql);
         assert_eq!(count(&s, "e"), "2", "{sql}");
     }
-    run(&s, "explain create table g (a int)");
-    assert!(s.0.execute(&s.1, "select * from g").is_err());
+    assert_eq!(plan(&s, "explain show tables")[1], "1|0|-|Result|-|-|-|-|-");
 }
 
 #[test]
@@ -174,6 +173,34 @@ fn as_text_and_as_json() {
 }
 
 #[test]
+fn explaining_takes_no_sequence_value() {
+    let s = session();
+    run(&s, "create sequence q");
+    run(&s, "create table n (id int default q.nextval, a int)");
+    for sql in [
+        "explain select q.nextval",
+        "explain insert into n (a) values (1)",
+        "explain insert into n values (default, 1)",
+        "explain update n set id = q.nextval",
+        "explain merge into n using e on n.a = e.a when not matched then insert (a) values (e.a)",
+    ] {
+        run(&s, sql);
+    }
+    assert_eq!(shown(&run(&s, "select q.nextval").rows[0][0]), "1");
+}
+
+#[test]
+fn a_describe_request_checks_too() {
+    let (service, token) = session();
+    let none = std::collections::BTreeMap::new();
+    let describe = |sql: &str| service.describe(&token, sql, &none);
+    assert!(describe("explain select nothing from e").is_err());
+    let out = describe("explain select a from e").unwrap();
+    assert_eq!(out.rows.len(), 0);
+    assert_eq!(out.columns.len(), 10);
+}
+
+#[test]
 fn what_would_fail_fails() {
     let s = session();
     for sql in [
@@ -186,6 +213,18 @@ fn what_would_fail_fails() {
         "explain explain select 1",
         "explain drop table e",
         "explain use schema d.public",
+        "explain delete from e where nothing = 1",
+        "explain update e set a = nothing",
+        "explain update e set a = nofn(1)",
+        "explain delete from e using nothing where 1 = 1",
+        "explain merge into e using nothing n on e.a = n.a when matched then delete",
+        "explain merge into e using (select 1 x) n on e.zz = n.x when matched then delete",
+        "explain insert into e values (1)",
+        "explain insert into e select 1",
+        "explain create table e (a int)",
+        "explain show tables in database nothing",
+        "explain select $nope",
+        "explain select get_ddl('table', 'nothing')",
     ] {
         assert!(s.0.execute(&s.1, sql).is_err(), "{sql}");
     }
