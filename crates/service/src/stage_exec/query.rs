@@ -122,6 +122,10 @@ impl CatalogExec<'_> {
             match &read.source.format {
                 // The name is shown as it is written (recorded 2026-12-25).
                 Some(name) if e.code == "002003" => super::not_found("File format", name),
+                // Text that is no name is taken for a quoted one (recorded 2026-12-26).
+                Some(name) if e.code == "001003" => {
+                    super::not_found("File format", &format!("\"{}\"", name.to_uppercase()))
+                }
                 _ => e,
             }
         })?;

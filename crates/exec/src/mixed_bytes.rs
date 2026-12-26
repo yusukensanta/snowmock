@@ -192,6 +192,50 @@ fn mismatch(value: &str, got: &str, expected: &str) -> DataFusionError {
     )
 }
 
+/// `001038`: `value` is not of the type of `first`, the value that decides.
+pub(crate) fn unlike(first: &Expr, value: &Expr, schema: &DFSchema) -> Result<DataFusionError> {
+    Ok(mismatch(
+        &written(value),
+        &type_name(value, schema)?,
+        &type_name(first, schema)?,
+    ))
+}
+
+/// [`unlike`] for `x IN (query)`.
+pub(crate) fn unlike_query(
+    x: &Expr,
+    schema: &DFSchema,
+    query: &LogicalPlan,
+) -> Result<DataFusionError> {
+    let column = Expr::Column(query.schema().columns()[0].clone());
+    Ok(mismatch(
+        "ANY(SELECT ...)",
+        &type_name(&column, query.schema())?,
+        &type_name(x, schema)?,
+    ))
+}
+
+/// `001044` for `function`, which doesn't take values of the types of `args`
+/// together.
+pub(crate) fn no_such_arguments(
+    function: &str,
+    args: &[Expr],
+    schema: &DFSchema,
+) -> Result<DataFusionError> {
+    Ok(invalid_arguments(function, &type_names(args, schema)?))
+}
+
+/// `001790` for `later`, a column of a set operation, after `before`.
+pub(crate) fn unlike_columns(
+    before: (&Expr, &DFSchema),
+    later: (&Expr, &DFSchema),
+) -> Result<DataFusionError> {
+    Ok(inconsistent(
+        &type_name(later.0, later.1)?,
+        &type_name(before.0, before.1)?,
+    ))
+}
+
 /// `001044` when bytes and text are both among the arguments of `function`.
 fn no_mix(function: &str, args: &[&Expr], schema: &DFSchema) -> Result<()> {
     let kinds = args

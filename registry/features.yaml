@@ -273,16 +273,16 @@
 - { id: 'fn.arrays_zip', kind: function, name: 'ARRAYS_ZIP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/arrays_zip', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.as', kind: function, name: 'AS_<object_type>', docs: 'https://docs.snowflake.com/en/sql-reference/functions/as', level: L0, crate: null }
 - { id: 'fn.as_array', kind: function, name: 'AS_ARRAY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/as_array', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
-- { id: 'fn.as_binary', kind: function, name: 'AS_BINARY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/as_binary', level: L0, crate: null }
+- { id: 'fn.as_binary', kind: function, name: 'AS_BINARY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/as_binary', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.as_boolean', kind: function, name: 'AS_BOOLEAN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/as_boolean', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.as_char_varchar', kind: function, name: 'AS_CHAR , AS_VARCHAR', docs: 'https://docs.snowflake.com/en/sql-reference/functions/as_char-varchar', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
-- { id: 'fn.as_date', kind: function, name: 'AS_DATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/as_date', level: L0, crate: null }
+- { id: 'fn.as_date', kind: function, name: 'AS_DATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/as_date', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.as_decimal_number', kind: function, name: 'AS_DECIMAL , AS_NUMBER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/as_decimal-number', level: L0, crate: null }
 - { id: 'fn.as_double_real', kind: function, name: 'AS_DOUBLE , AS_REAL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/as_double-real', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.as_integer', kind: function, name: 'AS_INTEGER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/as_integer', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.as_object', kind: function, name: 'AS_OBJECT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/as_object', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
-- { id: 'fn.as_time', kind: function, name: 'AS_TIME', docs: 'https://docs.snowflake.com/en/sql-reference/functions/as_time', level: L0, crate: null }
-- { id: 'fn.as_timestamp', kind: function, name: 'AS_TIMESTAMP_', docs: 'https://docs.snowflake.com/en/sql-reference/functions/as_timestamp', level: L0, crate: null }
+- { id: 'fn.as_time', kind: function, name: 'AS_TIME', docs: 'https://docs.snowflake.com/en/sql-reference/functions/as_time', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
+- { id: 'fn.as_timestamp', kind: function, name: 'AS_TIMESTAMP_', docs: 'https://docs.snowflake.com/en/sql-reference/functions/as_timestamp', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.ascii', kind: function, name: 'ASCII', docs: 'https://docs.snowflake.com/en/sql-reference/functions/ascii', level: L0, measured: differs, crate: null }
 - { id: 'fn.asin', kind: function, name: 'ASIN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/asin', level: L0, measured: differs, crate: null }
 - { id: 'fn.asinh', kind: function, name: 'ASINH', docs: 'https://docs.snowflake.com/en/sql-reference/functions/asinh', level: L0, measured: same, crate: null }
@@ -889,13 +889,13 @@
 - { id: 'fn.is_application_role_activated', kind: function, name: 'IS_APPLICATION_ROLE_ACTIVATED (SYS_CONTEXT function)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_application_role_activated', level: L0, crate: null }
 - { id: 'fn.is_application_role_in_session', kind: function, name: 'IS_APPLICATION_ROLE_IN_SESSION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_application_role_in_session', level: L0, crate: null }
 - { id: 'fn.is_array', kind: function, name: 'IS_ARRAY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_array', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
-- { id: 'fn.is_binary', kind: function, name: 'IS_BINARY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_binary', level: L0, crate: null }
+- { id: 'fn.is_binary', kind: function, name: 'IS_BINARY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_binary', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.is_boolean', kind: function, name: 'IS_BOOLEAN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_boolean', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.is_char_varchar', kind: function, name: 'IS_CHAR , IS_VARCHAR', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_char-varchar', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.is_configuration_set', kind: function, name: 'IS_CONFIGURATION_SET (SYS_CONTEXT function)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_configuration_set', level: L0, crate: null }
 - { id: 'fn.is_database_role_activated', kind: function, name: 'IS_DATABASE_ROLE_ACTIVATED (SYS_CONTEXT function)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_database_role_activated', level: L0, crate: null }
 - { id: 'fn.is_database_role_in_session', kind: function, name: 'IS_DATABASE_ROLE_IN_SESSION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_database_role_in_session', level: L0, crate: null }
-- { id: 'fn.is_date_value', kind: function, name: 'IS_DATE , IS_DATE_VALUE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_date-value', level: L0, crate: null }
+- { id: 'fn.is_date_value', kind: function, name: 'IS_DATE , IS_DATE_VALUE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_date-value', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.is_decimal', kind: function, name: 'IS_DECIMAL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_decimal', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.is_distinct_from', kind: function, name: 'IS [ NOT ] DISTINCT FROM', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is-distinct-from', level: L0, measured: same, crate: null }
 - { id: 'fn.is_double_real', kind: function, name: 'IS_DOUBLE , IS_REAL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_double-real', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
@@ -912,8 +912,8 @@
 - { id: 'fn.is_organization_user_group_in_session', kind: function, name: 'IS_ORGANIZATION_USER_GROUP_IN_SESSION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_organization_user_group_in_session', level: L0, crate: null }
 - { id: 'fn.is_role_activated', kind: function, name: 'IS_ROLE_ACTIVATED (SYS_CONTEXT function)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_role_activated', level: L0, crate: null }
 - { id: 'fn.is_role_in_session', kind: function, name: 'IS_ROLE_IN_SESSION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_role_in_session', level: L0, crate: null }
-- { id: 'fn.is_time', kind: function, name: 'IS_TIME', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_time', level: L0, crate: null }
-- { id: 'fn.is_timestamp', kind: function, name: 'IS_TIMESTAMP_', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_timestamp', level: L0, crate: null }
+- { id: 'fn.is_time', kind: function, name: 'IS_TIME', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_time', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
+- { id: 'fn.is_timestamp', kind: function, name: 'IS_TIMESTAMP_', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_timestamp', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.is_user_imported', kind: function, name: 'IS_USER_IMPORTED (SYS_CONTEXT function)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/is_user_imported', level: L0, crate: null }
 - { id: 'fn.jarowinkler_similarity', kind: function, name: 'JAROWINKLER_SIMILARITY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/jarowinkler_similarity', level: L0, crate: null }
 - { id: 'fn.json_extract_path_text', kind: function, name: 'JSON_EXTRACT_PATH_TEXT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/json_extract_path_text', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
