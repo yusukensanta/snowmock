@@ -55,10 +55,10 @@ use super::functions::{
 };
 use super::implicit::{self, As, comparison, read_variant, sides, with_binary};
 use super::object_agg::OBJECT_AGG;
-use super::{arrays, as_number, counting, extreme, gives_lists, path};
+use super::{array_union, arrays, as_number, counting, extreme, gives_lists, path};
 use crate::ltz::{input_schema, map_named};
 use crate::timestamp_tz::is_timestamp_tz;
-use crate::{literal, mixed_bytes, sized};
+use crate::{collecting, events, literal, mixed_bytes, sized};
 
 /// Engine functions that hand a value on as it is: the INSERT's wrapper of a
 /// cell, and the marks of a length, a scale or nullability on a conditional.
@@ -75,6 +75,7 @@ fn ours(name: &str) -> bool {
         || arrays::is_ours(name)
         || as_number::is_ours(name)
         || gives_lists(name)
+        || crate::regexp::gives_array(name)
         || matches!(name, compare::KEY | compare::COUNT_KEY)
         || matches!(name, extreme::GREATEST | extreme::LEAST)
         || implicit::is_marker(name)
@@ -82,7 +83,7 @@ fn ours(name: &str) -> bool {
 
 /// Whether `name` is an aggregate that makes an array or an object.
 fn collects(name: &str) -> bool {
-    name == ARRAY_AGG || name == OBJECT_AGG
+    name == ARRAY_AGG || name == OBJECT_AGG || name == array_union::NAME
 }
 
 /// Whether `name` is a function that puts its arguments in a value.
@@ -96,7 +97,8 @@ fn takes_values(name: &str) -> bool {
         extreme::GREATEST,
         extreme::LEAST,
     ];
-    ours(name) && !implicit::is_marker(name) && !others.contains(&name)
+    let text = crate::regexp::gives_array(name);
+    ours(name) && !text && !implicit::is_marker(name) && !others.contains(&name)
 }
 
 /// Gives each `TIMESTAMP_LTZ` among `args` the time zone it is printed in. A
@@ -1106,7 +1108,10 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
                 )?;
             }
             Expr::AggregateFunction(f) if collects(f.func.name()) => {}
+            Expr::AggregateFunction(f) if collecting::is_ours(f.func.name()) => {}
             Expr::WindowFunction(w) if collects(w.fun.name()) => {}
+            Expr::WindowFunction(w)
+                if collecting::is_ours(w.fun.name()) || events::is_ours(w.fun.name()) => {}
             Expr::Case(case) => {
                 if let Some(operand) = &case.expr
                     && kind(operand, schema)?.is_some()

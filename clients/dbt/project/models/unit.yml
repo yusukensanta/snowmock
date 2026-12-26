@@ -1,0 +1,9 @@
+version: 2
+unit_tests:
+  - name: tot
+    model: totals
+    given:
+      - input: ref('stg_orders')
+        rows: [{customer: ann, amount: 1, id: 1}, {customer: ann, amount: 2, id: 2}]
+    expect:
+      rows: [{customer: ann, orders: 2}]

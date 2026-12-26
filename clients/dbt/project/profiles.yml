@@ -1,0 +1,17 @@
+shop:
+  target: dev
+  outputs:
+    dev:
+      type: snowflake
+      account: snowmock
+      user: tester
+      # snowmock accepts any password.
+      password: snowmock
+      host: 127.0.0.1
+      port: "{{ env_var('SNOWMOCK_PORT') | as_number }}"
+      protocol: http
+      role: PUBLIC
+      warehouse: WH
+      database: DBT
+      schema: DEV
+      threads: 1

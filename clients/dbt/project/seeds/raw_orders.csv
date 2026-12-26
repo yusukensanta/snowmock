@@ -1,0 +1,4 @@
+id,customer,amount,ordered_at
+1,ann,12.50,2024-01-01
+2,bob,7.00,2024-01-02
+3,ann,1.25,2024-01-03
