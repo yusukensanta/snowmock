@@ -312,7 +312,7 @@ pub fn is_refused(text: &str) -> bool {
 fn float_nanos(text: &str) -> Option<i128> {
     let seconds: f64 = text.parse().ok()?;
     // Also NaN and the infinities. Any other value this small fits.
-    if !(seconds.abs() < 1e12) {
+    if !seconds.is_finite() || seconds.abs() >= 1e12 {
         return None;
     }
     #[allow(clippy::cast_possible_truncation)]
