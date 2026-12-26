@@ -1,0 +1,24 @@
+version: 2
+seeds:
+  - name: raw_orders
+    config:
+      column_types: {id: integer, customer: varchar(20), amount: "number(10,2)", ordered_at: date}
+models:
+  - name: stg_orders
+    description: One row for each order
+    config: {persist_docs: {relation: true, columns: true}}
+    columns:
+      - name: id
+        description: the order's number
+        data_tests: [unique, not_null]
+      - name: customer
+        data_tests:
+          - accepted_values: {arguments: {values: [ann, bob, cy]}}
+  - name: totals
+    description: "It's a total"
+    config: {persist_docs: {relation: true, columns: true}, grants: {select: [reader]}}
+    columns:
+      - name: customer
+        description: who
+        data_tests:
+          - relationships: {arguments: {to: ref('stg_orders'), field: customer}}

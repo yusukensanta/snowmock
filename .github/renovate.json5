@@ -56,6 +56,8 @@
         'net.snowflake:snowflake-jdbc',
         'github.com/snowflakedb/gosnowflake/v2',
         'snowflakedb/snowflake',
+        'dbt-core',
+        'dbt-snowflake',
       ],
       labels: ['dependencies', 'area:clients', 'run-conformance'],
       schedule: ['at any time'],

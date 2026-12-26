@@ -954,7 +954,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`BASE64_DECODE_STRING`](https://docs.snowflake.com/en/sql-reference/functions/base64_decode_string) | Emulated |
 | [`BASE64_ENCODE`](https://docs.snowflake.com/en/sql-reference/functions/base64_encode) | Emulated |
 | [`BIND_VALUES`](https://docs.snowflake.com/en/sql-reference/functions/bind_values) | Not supported |
-| [`BITAND`](https://docs.snowflake.com/en/sql-reference/functions/bitand) | Not supported |
+| [`BITAND`](https://docs.snowflake.com/en/sql-reference/functions/bitand) | Emulated |
 | [`BITAND_AGG`](https://docs.snowflake.com/en/sql-reference/functions/bitand_agg) | Not supported |
 | [`BITMAP_ABSOLUTE_POSITION`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_absolute_position) | Not supported |
 | [`BITMAP_AND`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_and) | Not supported |
@@ -966,14 +966,20 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`BITMAP_OR`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_or) | Not supported |
 | [`BITMAP_OR_AGG`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_or_agg) | Not supported |
 | [`BITMAP_TO_ARRAY`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_to_array) | Not supported |
-| [`BITNOT`](https://docs.snowflake.com/en/sql-reference/functions/bitnot) | Not supported |
-| [`BITOR`](https://docs.snowflake.com/en/sql-reference/functions/bitor) | Not supported |
+| [`BITNOT`](https://docs.snowflake.com/en/sql-reference/functions/bitnot) | Emulated |
+| [`BITOR`](https://docs.snowflake.com/en/sql-reference/functions/bitor) | Emulated |
 | [`BITOR_AGG`](https://docs.snowflake.com/en/sql-reference/functions/bitor_agg) | Not supported |
-| [`BITSHIFTLEFT`](https://docs.snowflake.com/en/sql-reference/functions/bitshiftleft) | Not supported |
-| [`BITSHIFTRIGHT`](https://docs.snowflake.com/en/sql-reference/functions/bitshiftright) | Not supported |
-| [`BITXOR`](https://docs.snowflake.com/en/sql-reference/functions/bitxor) | Not supported |
+| [`BITSHIFTLEFT`](https://docs.snowflake.com/en/sql-reference/functions/bitshiftleft) | Emulated |
+| [`BITSHIFTRIGHT`](https://docs.snowflake.com/en/sql-reference/functions/bitshiftright) | Emulated |
+| [`BITXOR`](https://docs.snowflake.com/en/sql-reference/functions/bitxor) | Emulated |
 | [`BITXOR_AGG`](https://docs.snowflake.com/en/sql-reference/functions/bitxor_agg) | Not supported |
+| [`BIT_AND`](https://docs.snowflake.com/en/sql-reference/functions/bitand) | Emulated |
 | [`BIT_LENGTH`](https://docs.snowflake.com/en/sql-reference/functions/bit_length) | Works |
+| [`BIT_NOT`](https://docs.snowflake.com/en/sql-reference/functions/bitnot) | Emulated |
+| [`BIT_OR`](https://docs.snowflake.com/en/sql-reference/functions/bitor) | Emulated |
+| [`BIT_SHIFTLEFT`](https://docs.snowflake.com/en/sql-reference/functions/bitshiftleft) | Emulated |
+| [`BIT_SHIFTRIGHT`](https://docs.snowflake.com/en/sql-reference/functions/bitshiftright) | Emulated |
+| [`BIT_XOR`](https://docs.snowflake.com/en/sql-reference/functions/bitxor) | Emulated |
 | [`BLANK_COUNT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_blank_count) | Not supported |
 | [`BLANK_PERCENT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_blank_percent) | Not supported |
 | [`BOOLAND`](https://docs.snowflake.com/en/sql-reference/functions/booland) | Not supported |
@@ -2093,7 +2099,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`TIME_SLICE`](https://docs.snowflake.com/en/sql-reference/functions/time_slice) | Not supported |
 | [`TO_ARRAY`](https://docs.snowflake.com/en/sql-reference/functions/to_array) | Emulated |
 | [`TO_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/to_binary) | Emulated |
-| [`TO_BOOLEAN`](https://docs.snowflake.com/en/sql-reference/functions/to_boolean) | Not supported |
+| [`TO_BOOLEAN`](https://docs.snowflake.com/en/sql-reference/functions/to_boolean) | Emulated |
 | [`TO_CHAR , TO_VARCHAR`](https://docs.snowflake.com/en/sql-reference/functions/to_char) | Emulated |
 | [`TO_DATE , DATE`](https://docs.snowflake.com/en/sql-reference/functions/to_date) | Emulated |
 | [`TO_DECFLOAT`](https://docs.snowflake.com/en/sql-reference/functions/to_decfloat) | Not supported |
@@ -2129,7 +2135,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`TRY_HEX_DECODE_STRING`](https://docs.snowflake.com/en/sql-reference/functions/try_hex_decode_string) | Emulated |
 | [`TRY_PARSE_JSON`](https://docs.snowflake.com/en/sql-reference/functions/try_parse_json) | Emulated |
 | [`TRY_TO_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/try_to_binary) | Emulated |
-| [`TRY_TO_BOOLEAN`](https://docs.snowflake.com/en/sql-reference/functions/try_to_boolean) | Not supported |
+| [`TRY_TO_BOOLEAN`](https://docs.snowflake.com/en/sql-reference/functions/try_to_boolean) | Emulated |
 | [`TRY_TO_DATE`](https://docs.snowflake.com/en/sql-reference/functions/try_to_date) | Emulated |
 | [`TRY_TO_DECFLOAT`](https://docs.snowflake.com/en/sql-reference/functions/try_to_decfloat) | Not supported |
 | [`TRY_TO_DECIMAL, TRY_TO_NUMBER, TRY_TO_NUMERIC`](https://docs.snowflake.com/en/sql-reference/functions/try_to_decimal) | Not supported |
@@ -2159,7 +2165,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`UNTRIMMED_STRING_COUNT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_untrimmed_string_count) | Not supported |
 | [`UNTRIMMED_STRING_PERCENT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_untrimmed_string_percent) | Not supported |
 | [`UPPER`](https://docs.snowflake.com/en/sql-reference/functions/upper) | Emulated |
-| [`UUID_STRING`](https://docs.snowflake.com/en/sql-reference/functions/uuid_string) | Not supported |
+| [`UUID_STRING`](https://docs.snowflake.com/en/sql-reference/functions/uuid_string) | Emulated |
 | [`VALIDATE`](https://docs.snowflake.com/en/sql-reference/functions/validate) | Not supported |
 | [`VALIDATE_PIPE_LOAD`](https://docs.snowflake.com/en/sql-reference/functions/validate_pipe_load) | Not supported |
 | [`VARIANCE (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_variance) | Not supported |
@@ -2179,7 +2185,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`VECTOR_TRUNCATE`](https://docs.snowflake.com/en/sql-reference/functions/vector_truncate) | Not supported |
 | [`WAREHOUSE_LOAD_HISTORY`](https://docs.snowflake.com/en/sql-reference/functions/warehouse_load_history) | Not supported |
 | [`WAREHOUSE_METERING_HISTORY`](https://docs.snowflake.com/en/sql-reference/functions/warehouse_metering_history) | Not supported |
-| [`WIDTH_BUCKET`](https://docs.snowflake.com/en/sql-reference/functions/width_bucket) | Not supported |
+| [`WIDTH_BUCKET`](https://docs.snowflake.com/en/sql-reference/functions/width_bucket) | Emulated |
 | [`XMLGET`](https://docs.snowflake.com/en/sql-reference/functions/xmlget) | Not supported |
 | [`YEAR / DAY / WEEK / MONTH / QUARTER`](https://docs.snowflake.com/en/sql-reference/functions/year) | Emulated |
 | [`ZEROIFNULL`](https://docs.snowflake.com/en/sql-reference/functions/zeroifnull) | Emulated |

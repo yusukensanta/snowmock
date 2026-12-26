@@ -3137,6 +3137,7 @@ dependencies = [
  "snowmock-sql",
  "snowmock-storage",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

@@ -663,7 +663,17 @@ fn table_row(t: &Table, parts: &[PartitionMeta]) -> Row {
         .count("ROW_COUNT", sum(|p| p.row_count))
         .count("BYTES", sum(|p| p.bytes))
         // Recorded: 0 for a temporary table, where SHOW TABLES says 1.
-        .count("RETENTION_TIME", if temporary { 0 } else { RETENTION })
+        .count(
+            "RETENTION_TIME",
+            t.settings
+                .retention_days
+                .map_or(if temporary { 0 } else { RETENTION }, i128::from),
+        )
+        .optional("CLUSTERING_KEY", t.settings.cluster_by.as_deref())
+        .yes_no(
+            "AUTO_CLUSTERING_ON",
+            t.settings.cluster_by.is_some() && !t.settings.recluster_suspended,
+        )
         .at("CREATED", t.created_on)
         .at(
             "LAST_ALTERED",
@@ -839,6 +849,10 @@ fn columns(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
     // Tables come ordered by schema and name; the schema's own views are put
     // where they belong.
     let mut tables = all_tables(store, database)?;
+    let views = store.objects("VIEW", Some(database), None)?;
+    let views = crate::typed::views_as_tables(views, &tables)?;
+    tables.extend(views);
+    tables.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));
     let after = tables.split_off(tables.partition_point(|t| t.schema.as_str() < SCHEMA));
     let mut rows = Vec::new();
     for table in tables {

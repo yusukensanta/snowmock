@@ -299,8 +299,14 @@
 - { id: 'fn.base64_encode', kind: function, name: 'BASE64_ENCODE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/base64_encode', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.between', kind: function, name: '[ NOT ] BETWEEN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/between', level: L0, measured: same, crate: null }
 - { id: 'fn.bind_values', kind: function, name: 'BIND_VALUES', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bind_values', level: L0, crate: null }
+- { id: 'fn.bit_and', kind: function, name: 'BIT_AND', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitand', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
+- { id: 'fn.bit_or', kind: function, name: 'BIT_OR', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitor', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
+- { id: 'fn.bit_xor', kind: function, name: 'BIT_XOR', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitxor', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
+- { id: 'fn.bit_not', kind: function, name: 'BIT_NOT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitnot', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
+- { id: 'fn.bit_shiftleft', kind: function, name: 'BIT_SHIFTLEFT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitshiftleft', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
+- { id: 'fn.bit_shiftright', kind: function, name: 'BIT_SHIFTRIGHT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitshiftright', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.bit_length', kind: function, name: 'BIT_LENGTH', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bit_length', level: L0, measured: same, crate: null }
-- { id: 'fn.bitand', kind: function, name: 'BITAND', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitand', level: L0, crate: null }
+- { id: 'fn.bitand', kind: function, name: 'BITAND', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitand', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.bitand_agg', kind: function, name: 'BITAND_AGG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitand_agg', level: L0, crate: null }
 - { id: 'fn.bitmap_absolute_position', kind: function, name: 'BITMAP_ABSOLUTE_POSITION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitmap_absolute_position', level: L0, crate: null }
 - { id: 'fn.bitmap_and', kind: function, name: 'BITMAP_AND', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitmap_and', level: L0, crate: null }
@@ -312,12 +318,12 @@
 - { id: 'fn.bitmap_or', kind: function, name: 'BITMAP_OR', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitmap_or', level: L0, crate: null }
 - { id: 'fn.bitmap_or_agg', kind: function, name: 'BITMAP_OR_AGG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitmap_or_agg', level: L0, crate: null }
 - { id: 'fn.bitmap_to_array', kind: function, name: 'BITMAP_TO_ARRAY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitmap_to_array', level: L0, crate: null }
-- { id: 'fn.bitnot', kind: function, name: 'BITNOT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitnot', level: L0, crate: null }
-- { id: 'fn.bitor', kind: function, name: 'BITOR', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitor', level: L0, crate: null }
+- { id: 'fn.bitnot', kind: function, name: 'BITNOT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitnot', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
+- { id: 'fn.bitor', kind: function, name: 'BITOR', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitor', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.bitor_agg', kind: function, name: 'BITOR_AGG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitor_agg', level: L0, crate: null }
-- { id: 'fn.bitshiftleft', kind: function, name: 'BITSHIFTLEFT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitshiftleft', level: L0, crate: null }
-- { id: 'fn.bitshiftright', kind: function, name: 'BITSHIFTRIGHT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitshiftright', level: L0, crate: null }
-- { id: 'fn.bitxor', kind: function, name: 'BITXOR', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitxor', level: L0, crate: null }
+- { id: 'fn.bitshiftleft', kind: function, name: 'BITSHIFTLEFT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitshiftleft', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
+- { id: 'fn.bitshiftright', kind: function, name: 'BITSHIFTRIGHT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitshiftright', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
+- { id: 'fn.bitxor', kind: function, name: 'BITXOR', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitxor', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.bitxor_agg', kind: function, name: 'BITXOR_AGG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitxor_agg', level: L0, crate: null }
 - { id: 'fn.booland', kind: function, name: 'BOOLAND', docs: 'https://docs.snowflake.com/en/sql-reference/functions/booland', level: L0, crate: null }
 - { id: 'fn.booland_agg', kind: function, name: 'BOOLAND_AGG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/booland_agg', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
@@ -1496,7 +1502,7 @@
 - { id: 'fn.timestampdiff', kind: function, name: 'TIMESTAMPDIFF', docs: 'https://docs.snowflake.com/en/sql-reference/functions/timestampdiff', level: L2, crate: snowmock-exec, internals_note: docs/internals/date-arithmetic.md }
 - { id: 'fn.to_array', kind: function, name: 'TO_ARRAY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_array', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.to_binary', kind: function, name: 'TO_BINARY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_binary', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
-- { id: 'fn.to_boolean', kind: function, name: 'TO_BOOLEAN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_boolean', level: L0, crate: null }
+- { id: 'fn.to_boolean', kind: function, name: 'TO_BOOLEAN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_boolean', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.to_char', kind: function, name: 'TO_CHAR , TO_VARCHAR', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_char', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.to_date', kind: function, name: 'TO_DATE , DATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_date', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.to_decfloat', kind: function, name: 'TO_DECFLOAT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_decfloat', level: L0, crate: null }
@@ -1530,7 +1536,7 @@
 - { id: 'fn.try_hex_decode_string', kind: function, name: 'TRY_HEX_DECODE_STRING', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_hex_decode_string', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.try_parse_json', kind: function, name: 'TRY_PARSE_JSON', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_parse_json', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.try_to_binary', kind: function, name: 'TRY_TO_BINARY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_to_binary', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
-- { id: 'fn.try_to_boolean', kind: function, name: 'TRY_TO_BOOLEAN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_to_boolean', level: L0, crate: null }
+- { id: 'fn.try_to_boolean', kind: function, name: 'TRY_TO_BOOLEAN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_to_boolean', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.try_to_date', kind: function, name: 'TRY_TO_DATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_to_date', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.try_to_decfloat', kind: function, name: 'TRY_TO_DECFLOAT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_to_decfloat', level: L0, crate: null }
 - { id: 'fn.try_to_decimal', kind: function, name: 'TRY_TO_DECIMAL, TRY_TO_NUMBER, TRY_TO_NUMERIC', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_to_decimal', level: L0, crate: null }
@@ -1546,7 +1552,7 @@
 - { id: 'fn.unicode', kind: function, name: 'UNICODE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/unicode', level: L0, crate: null }
 - { id: 'fn.uniform', kind: function, name: 'UNIFORM', docs: 'https://docs.snowflake.com/en/sql-reference/functions/uniform', level: L2, crate: snowmock-exec, internals_note: docs/internals/generated-data.md }
 - { id: 'fn.upper', kind: function, name: 'UPPER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/upper', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
-- { id: 'fn.uuid_string', kind: function, name: 'UUID_STRING', docs: 'https://docs.snowflake.com/en/sql-reference/functions/uuid_string', level: L0, crate: null }
+- { id: 'fn.uuid_string', kind: function, name: 'UUID_STRING', docs: 'https://docs.snowflake.com/en/sql-reference/functions/uuid_string', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.validate', kind: function, name: 'VALIDATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/validate', level: L0, crate: null }
 - { id: 'fn.validate_pipe_load', kind: function, name: 'VALIDATE_PIPE_LOAD', docs: 'https://docs.snowflake.com/en/sql-reference/functions/validate_pipe_load', level: L0, crate: null }
 - { id: 'fn.var_pop', kind: function, name: 'VAR_POP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/var_pop', level: L0, measured: differs, crate: null }
@@ -1565,7 +1571,7 @@
 - { id: 'fn.vector_truncate', kind: function, name: 'VECTOR_TRUNCATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/vector_truncate', level: L0, crate: null }
 - { id: 'fn.warehouse_load_history', kind: function, name: 'WAREHOUSE_LOAD_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/warehouse_load_history', level: L0, crate: null }
 - { id: 'fn.warehouse_metering_history', kind: function, name: 'WAREHOUSE_METERING_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/warehouse_metering_history', level: L0, crate: null }
-- { id: 'fn.width_bucket', kind: function, name: 'WIDTH_BUCKET', docs: 'https://docs.snowflake.com/en/sql-reference/functions/width_bucket', level: L0, crate: null }
+- { id: 'fn.width_bucket', kind: function, name: 'WIDTH_BUCKET', docs: 'https://docs.snowflake.com/en/sql-reference/functions/width_bucket', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.xmlget', kind: function, name: 'XMLGET', docs: 'https://docs.snowflake.com/en/sql-reference/functions/xmlget', level: L0, crate: null }
 - { id: 'fn.year', kind: function, name: 'YEAR / DAY / WEEK / MONTH / QUARTER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/year', level: L2, crate: snowmock-exec, internals_note: docs/internals/weeks.md }
 - { id: 'fn.zeroifnull', kind: function, name: 'ZEROIFNULL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/zeroifnull', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
