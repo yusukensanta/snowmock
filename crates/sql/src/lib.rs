@@ -27,6 +27,7 @@ mod calls;
 mod clone;
 mod cluster;
 mod comment;
+mod computed_once;
 mod cte_names;
 mod ctes;
 mod ddl;
@@ -43,6 +44,7 @@ mod functions;
 mod generic;
 mod getnextval;
 pub mod grant;
+mod group_keys;
 mod identifier_fn;
 mod ignored;
 mod insert_multi;
@@ -57,10 +59,13 @@ mod one_key;
 mod pivot;
 mod placeholder;
 mod print;
+mod qualify;
 mod query;
+mod recursion_types;
 mod results;
 mod sample;
 mod schema_options;
+pub mod script;
 mod select;
 mod sequence;
 mod session;
@@ -85,7 +90,7 @@ use std::collections::BTreeMap;
 use snowmock_catalog::object_types::ObjectType;
 use snowmock_catalog::{ColumnDef, CreateMode, TableKind};
 use snowmock_core::{SfError, SfResult, SfType, Value};
-use sqlparser::ast::Statement;
+use sqlparser::ast::{SetExpr, Statement};
 
 pub use calls::{
     CallValue, Filling, FunctionBody, FunctionCall, PROBE, TABLE_FUNCTION, constant_type_of,
@@ -103,6 +108,7 @@ pub use functions::{
 };
 pub use generic::ObjectAlter;
 pub use getnextval::PER_ROW;
+pub use group_keys::NAMED_KEY;
 pub use identifier_fn::{Given, Named, resolve_identifiers};
 pub use insert_multi::{IntoRows, MultiInsert, MultiInto, MultiRows, SOURCE_ROWS};
 pub use key_options::KeyOptions;
@@ -116,6 +122,7 @@ pub use query::{
     BindLiteral, CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH, ColumnsOf, LIST_CELL, SqlQuery,
     VariableRef, column_name, engine_expr, string_constant,
 };
+pub use recursion_types::retype_recursion;
 pub use results::Results;
 pub use sequence::{
     NEXTVAL_FUNCTION, Relation, SequenceName, default_reference, engine_expr_with_sequences,
@@ -318,6 +325,16 @@ pub enum TableChange {
     RenameTo(ObjName),
     /// `ADD [CONSTRAINT <name>] { PRIMARY KEY | UNIQUE | FOREIGN KEY } (…)`
     AddConstraint(NewConstraint),
+    /// `RENAME COLUMN [IF EXISTS] <column> TO <name>`
+    RenameColumn {
+        /// The column as written: its name, behind the table's if the
+        /// statement has that.
+        column: ObjName,
+        /// Its new name.
+        to: String,
+        /// Skip silently if the column is missing.
+        if_exists: bool,
+    },
     /// `RENAME CONSTRAINT <old> TO <new>`
     RenameConstraint {
         /// The name it has.
@@ -884,6 +901,7 @@ pub enum ExplainFormat {
 pub fn compile(sql: &str) -> SfResult<Compiled> {
     // Before anything reads the text: none of it runs when this refuses it.
     lexical::check(sql)?;
+    let typed = sql;
     // `database..name` for every reader that follows.
     let written = double_dot::written_out(sql);
     let sql = written.as_deref().unwrap_or(sql);
@@ -957,6 +975,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     ignored::check(&stmt)?;
     types::check_casts(&stmt)?;
     star::check(&stmt)?;
+    qualify::check(&stmt, typed)?;
     check_functions(&stmt)?;
     cte_names::check(&stmt)?;
     match stmt {
@@ -1014,6 +1033,13 @@ fn insert_statement(insert: sqlparser::ast::Insert, sql: &str) -> SfResult<Compi
         return Err(SfError::not_supported("INSERT without VALUES or SELECT"));
     };
     let mut source = *source;
+    // Nothing follows the rows of a `VALUES`: the insert took only those, and
+    // dropped a `LIMIT` or an `ORDER BY` after them.
+    if matches!(source.body.as_ref(), SetExpr::Values(_))
+        && (source.order_by.is_some() || source.limit_clause.is_some() || source.fetch.is_some())
+    {
+        return Err(dml_errors::Tokens::of(sql).after_values());
+    }
     default_value::mark_values(&mut source);
     let source = SqlQuery::new(source, sql);
     let columns = insert

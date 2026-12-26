@@ -103,6 +103,9 @@ pub struct Record {
     pub fields: Vec<Option<String>>,
     /// Where each field starts: the line and the position in it.
     pub starts: Vec<(u64, usize)>,
+    /// Where an error in each field's value is told: as `starts`, but behind
+    /// the quote of a value that has one.
+    pub values: Vec<(u64, usize)>,
     /// The places right after the delimiters: before the spaces that
     /// `TRIM_SPACE` leaves out.
     pub begins: Vec<(u64, usize)>,
@@ -314,21 +317,34 @@ impl Reader<'_> {
                 Some(c) => text.push(c),
             }
         }
-        self.skip_space();
+        // Spaces and tabs behind the enclosure don't count, whatever
+        // `TRIM_SPACE` is (recorded 2026-12-26).
         let delimiter = self.format.field_delimiter;
+        while self
+            .chars
+            .peek()
+            .is_some_and(|&c| matches!(c, ' ' | '\t') && c != delimiter)
+        {
+            self.next();
+        }
         match self.chars.peek().copied() {
             None => {}
             Some(c) if c == delimiter => {}
             Some(_) if self.at_record_end() => {}
             // In the last column only a record can end.
             Some(found) if field + 1 == self.columns => {
-                let message =
-                    format!("Found character '{found}' instead of record delimiter '\\n'");
+                let message = format!(
+                    "Found character '{}' instead of record delimiter '\\n'",
+                    written(found)
+                );
                 return Err(self.problem("100066", message, (self.line, self.character), field));
             }
             Some(found) => {
-                let message =
-                    format!("Found character '{found}' instead of field delimiter '{delimiter}'");
+                let message = format!(
+                    "Found character '{}' instead of field delimiter '{}'",
+                    written(found),
+                    written(delimiter)
+                );
                 return Err(self.problem("100065", message, (self.line, self.character), field));
             }
         }
@@ -350,7 +366,20 @@ impl Reader<'_> {
                 break;
             }
             self.next();
+            // A carriage return that ends the file is a line end of its own.
+            if c == '\r' && self.chars.peek().is_none() {
+                break;
+            }
             if Some(c) == self.format.escape_unenclosed
+                && self.chars.peek() == Some(&'\r')
+                && self.at_record_end()
+            {
+                // Both characters of the line end belong to the value.
+                self.next();
+                self.next();
+                text.push_str("\r\n");
+                kept = text.len();
+            } else if Some(c) == self.format.escape_unenclosed
                 && let Some(&escaped) = self.chars.peek()
                 && (escaped == delimiter || escaped == c || escaped == '\n')
             {
@@ -420,17 +449,26 @@ impl Reader<'_> {
         let line = self.line;
         self.record_line = line;
         let (mut fields, mut starts, mut begins) = (Vec::new(), Vec::new(), Vec::new());
+        let mut values = Vec::new();
         loop {
             begins.push((self.line, self.character));
             self.skip_space();
-            starts.push((self.line, self.character));
+            let mut place = (self.line, self.character);
+            starts.push(place);
             let field = match self.format.enclosed_by {
                 Some(quote) if self.chars.peek() == Some(&quote) => {
-                    self.enclosed(quote, fields.len())?
+                    let value = self.enclosed(quote, fields.len())?;
+                    // Snowflake places a value behind its quote, and one that
+                    // had a doubled quote nowhere (recorded 2026-12-26).
+                    if let Some(text) = value.as_ref().filter(|t| !t.is_empty()) {
+                        place.1 = if text.contains(quote) { 0 } else { place.1 + 1 };
+                    }
+                    value
                 }
                 _ => self.unenclosed(),
             };
             fields.push(field);
+            values.push(place);
             if self.chars.peek() == Some(&self.format.field_delimiter) {
                 self.next();
                 continue;
@@ -444,11 +482,23 @@ impl Reader<'_> {
                 row: self.row,
                 fields,
                 starts,
+                values,
                 begins,
                 end,
                 last: self.chars.peek().is_none(),
             });
         }
+    }
+}
+
+/// A character as Snowflake writes it in a message.
+#[must_use]
+pub fn written(c: char) -> String {
+    match c {
+        '\n' => "\\n".to_string(),
+        '\r' => "\\r".to_string(),
+        '\t' => "\\t".to_string(),
+        c => c.to_string(),
     }
 }
 
@@ -1231,6 +1281,56 @@ mod tests {
                 3,
                 1
             )
+        );
+    }
+
+    #[test]
+    fn spaces_after_an_enclosure_are_ignored() {
+        // Recorded on Snowflake, also without TRIM_SPACE.
+        let f = CsvFormat {
+            enclosed_by: Some('"'),
+            ..CsvFormat::default()
+        };
+        assert_eq!(
+            fields("\"g\" ,h, \"i\" ,\"j\"  ,\"k\"\t\n", &f),
+            vec![row(&[
+                Some("g"),
+                Some("h"),
+                Some(" \"i\" "),
+                Some("j"),
+                Some("k")
+            ])]
+        );
+        let tabs = CsvFormat {
+            field_delimiter: '\t',
+            ..f
+        };
+        assert_eq!(
+            fields("\"a\" \t\"b\" \r\n", &tabs),
+            vec![row(&[Some("a"), Some("b")])]
+        );
+        let bad = problem("\"c\"  x\t\"d\"\n", &tabs, 2);
+        assert_eq!(
+            (bad.message.as_str(), bad.character),
+            ("Found character 'x' instead of field delimiter '\\t'", 6)
+        );
+    }
+
+    #[test]
+    fn carriage_returns_outside_a_line_end() {
+        // Recorded on Snowflake: the escape takes `\r\n` whole, and one `\r`
+        // that ends the file is dropped.
+        let f = CsvFormat::default();
+        assert_eq!(
+            fields("a,b\\\r\nc\ne,f\r", &f),
+            vec![
+                row(&[Some("a"), Some("b\r\nc")]),
+                row(&[Some("e"), Some("f")])
+            ]
+        );
+        assert_eq!(
+            fields("c,d\r\r\n", &f),
+            vec![row(&[Some("c"), Some("d\r")])]
         );
     }
 

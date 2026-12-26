@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use snowmock_core::stack::on_stack;
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_exec::load;
-use snowmock_exec::{ColumnSpec, HeldColumn, TableInput, Texts};
+use snowmock_exec::{ColumnSpec, HeldColumn, SessionFormats, TableInput, Texts};
 use snowmock_sql::stage::{OptionValue, is_staged};
 use snowmock_sql::{ObjName, STAGED_METADATA, SqlQuery, StagedRead};
 use snowmock_storage::stage::StageStore;
@@ -194,6 +194,8 @@ impl CatalogExec<'_> {
             settings: snowmock_catalog::TableSettings::default(),
             constraints: Vec::new(),
         };
+        // No target columns, so no format counts here.
+        let formats = SessionFormats::default();
         let zone = crate::time_zone(self.session_parameters);
         let mut into = Loading {
             table: &table,
@@ -217,7 +219,9 @@ impl CatalogExec<'_> {
                 FileFormat::Csv(csv) => {
                     let failed = &mut |f: Failure| Err(f.into_error(true));
                     load::text(path, bytes, csv.compression)
-                        .and_then(|text| csv_rows(origin, &text, csv, &plan, &mut into, failed))
+                        .and_then(|text| {
+                            csv_rows(origin, &text, csv, (&plan, &formats), &mut into, failed)
+                        })
                         .map(drop)
                 }
                 FileFormat::Json(json) => {

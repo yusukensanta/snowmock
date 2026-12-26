@@ -132,6 +132,9 @@ pub(super) struct Failure {
     /// The column, as [`column_text`] names it; empty for the value of an
     /// object, for which Snowflake gives no place.
     pub(super) column: String,
+    /// 0 for a record that can't be read, and the number of the target column
+    /// for a value: the order of `RETURN_ERRORS`.
+    pub(super) order: usize,
     /// For a JSON value that can't be read: the bytes of the file up to
     /// where reading goes on.
     pub(super) end: Option<usize>,
@@ -330,7 +333,8 @@ fn null_error() -> SfError {
 }
 
 /// The failure of the value of a row for the target column at `index`.
-fn failure(read: &Loading<'_>, (row, index): (usize, usize), error: SfError) -> Failure {
+fn failure(read: &Loading<'_>, (row, index): (usize, usize), mut error: SfError) -> Failure {
+    error.message = error.message.replace(super::PADDED, "");
     let origin: &Origin = &read.origins[row];
     if origin.line == 0 {
         // Snowflake gives the record's number as the line, and nothing else.
@@ -343,6 +347,7 @@ fn failure(read: &Loading<'_>, (row, index): (usize, usize), error: SfError) -> 
             row_line: origin.row,
             next: origin.next,
             column: String::new(),
+            order: index + 1,
             end: None,
         };
     }
@@ -358,6 +363,7 @@ fn failure(read: &Loading<'_>, (row, index): (usize, usize), error: SfError) -> 
         row_line: origin.line,
         next: origin.next,
         column: column_text(read.column(index)),
+        order: index + 1,
         end: None,
     }
 }
@@ -400,6 +406,7 @@ fn broken_object(job: &Job<'_>, path: &str, found: &load::BrokenFile) -> Failure
         row_line: found.start,
         next: FILE_END,
         column: super::broken_column(job.plan, &columns).to_string(),
+        order: 0,
         end: Some(found.end),
     }
 }
@@ -464,6 +471,7 @@ impl CatalogExec<'_> {
     }
 
     /// Reads `file` into `into`, which is empty, and looks for its errors.
+    #[allow(clippy::too_many_lines)] // One arm for each file type, and then what is common.
     fn check_file(
         &mut self,
         job: &Job<'_>,
@@ -484,10 +492,17 @@ impl CatalogExec<'_> {
         let parsed = match job.format {
             FileFormat::Csv(csv) => {
                 content = load::text(path, bytes, csv.compression)?;
-                csv_rows(origin, &content, csv, job.plan, into, &mut |failure| {
-                    failures.push(failure);
-                    Ok(())
-                })?
+                csv_rows(
+                    origin,
+                    &content,
+                    csv,
+                    (job.plan, &job.formats),
+                    into,
+                    &mut |failure| {
+                        failures.push(failure);
+                        Ok(())
+                    },
+                )?
             }
             FileFormat::Json(json) => {
                 let text = load::text(path, bytes, json.compression)?;
@@ -538,7 +553,7 @@ impl CatalogExec<'_> {
                 // A field that is no JSON is told as without a transformation.
                 if refused.error.code == "100069"
                     && let Plan::Items(sources) = job.plan
-                    && let Source::Field(_) = sources[index]
+                    && let Source::Field(..) = sources[index]
                     && let Some(value) = &into.cells[index][refused.row]
                 {
                     refused.error.message = format!("Error parsing JSON: {value}");
@@ -812,7 +827,11 @@ impl CatalogExec<'_> {
                 f
             });
             if every {
-                rows.extend(failures.map(|f| error_row(&checked.content, f)));
+                // A file's records that can't be read come first, then its
+                // bad values column by column (recorded 2026-12-26).
+                let mut failures: Vec<Failure> = failures.collect();
+                failures.sort_by_key(|f| f.order);
+                rows.extend(failures.into_iter().map(|f| error_row(&checked.content, f)));
                 continue;
             }
             // The rows that are asked for must be good, whatever comes after.
@@ -954,8 +973,17 @@ fn error_row(content: &Content, failure: Failure) -> Vec<Value> {
     } else {
         let start = content.offset((failure.row_line, 1));
         let end = content.offset(failure.next).max(start);
-        let offset = content.offset((failure.line, failure.character));
-        (number(count(offset)), text(&content.text[start..end]))
+        let offset = match failure.character {
+            0 => 0,
+            character => content.offset((failure.line, character)),
+        };
+        let mut record = &content.text[start..end];
+        // The file's last line is shown without its end.
+        if end == content.text.len() {
+            let line = record.strip_suffix('\n');
+            record = line.map_or(record, |line| line.strip_suffix('\r').unwrap_or(line));
+        }
+        (number(count(offset)), text(record))
     };
     vec![
         text(failure.error.message),
@@ -1706,8 +1734,8 @@ mod tests {
         assert_eq!(
             shown(&validate("'two.csv'", "RETURN_ERRORS")),
             [
-                "f/two.csv|1|1|0|conversion|100038|22018|\"LT\"[\"A\":1]|1|1|x,toolongvalue,notadate\n",
-                "f/two.csv|1|16|15|conversion|100040|22007|\"LT\"[\"C\":3]|1|1|x,toolongvalue,notadate\n",
+                "f/two.csv|1|1|0|conversion|100038|22018|\"LT\"[\"A\":1]|1|1|x,toolongvalue,notadate",
+                "f/two.csv|1|16|15|conversion|100040|22007|\"LT\"[\"C\":3]|1|1|x,toolongvalue,notadate",
             ]
         );
         assert_eq!(
@@ -1752,6 +1780,117 @@ mod tests {
         copied(&f, "FILES = ('bad.csv') ON_ERROR = CONTINUE");
         assert_eq!(shown(&validate("'bad.csv'", "RETURN_ERRORS")).len(), 0);
         assert_eq!(shown(&validate("'bad.csv'", "RETURN_ALL_ERRORS")), bad);
+    }
+
+    #[test]
+    fn padded_dates_and_error_rows_are_as_recorded() {
+        let f = Fixture::new();
+        f.run("create table w (d date, l timestamp_ltz, z timestamp_ntz, t time)");
+        // Recorded on Snowflake 2026-12-26.
+        let content = "100 , 2026-01-02 03:04:05, 2026-01-02 03:04:05, \n\
+             \x20100,100 ,2026-01-02 03:04:05 , 100\n\
+             \r2026-01-02,\n2026-01-02,\n2026-01-02\n,03:04:05 ,1 \t,x\n";
+        f.put("PUT file:///x @s/w", "w.csv", content);
+        let copy = "COPY INTO w FROM @s/w/ \
+                    FILE_FORMAT = (TYPE = CSV ERROR_ON_COLUMN_COUNT_MISMATCH = FALSE)";
+        let shown: Vec<String> = f
+            .texts(&format!("{copy} VALIDATION_MODE = RETURN_ERRORS"))
+            .iter()
+            .map(|r| {
+                [&r[0], &r[2], &r[3], &r[4], &r[8]]
+                    .map(String::as_str)
+                    .join("|")
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "Date '100 ' is not recognized|1|1|0|\"W\"[\"D\":1]",
+                "Date ' 100' is not recognized|2|1|49|\"W\"[\"D\":1]",
+                "Date '\r2026-01-02' is not recognized|3|1|85|\"W\"[\"D\":1]",
+                "Timestamp ' 2026-01-02 03:04:05' is not recognized|1|6|5|\"W\"[\"L\":2]",
+                "Timestamp '100 ' is not recognized|2|6|54|\"W\"[\"L\":2]",
+                "Timestamp '03:04:05 ' is not recognized|6|2|122|\"W\"[\"L\":2]",
+                "Timestamp ' 2026-01-02 03:04:05' is not recognized|1|27|26|\"W\"[\"Z\":3]",
+                "Timestamp '1 \t' is not recognized|6|12|132|\"W\"[\"Z\":3]",
+                "Time ' ' is not recognized|1|48|47|\"W\"[\"T\":4]",
+                "Time ' 100' is not recognized|2|32|80|\"W\"[\"T\":4]",
+                "Time 'x' is not recognized|6|16|136|\"W\"[\"T\":4]",
+            ]
+        );
+        // Without a mode, and with a transformation that only picks fields.
+        let e = f.error(copy);
+        assert_eq!(e.code, "100040");
+        assert!(
+            e.message.starts_with("Date '100 ' is not recognized\n"),
+            "{}",
+            e.message
+        );
+        f.put("PUT file:///x @s/p", "p.csv", " 2026-01-02\n");
+        let e = f.error("COPY INTO w (d) FROM (SELECT $1 FROM @s/p/)");
+        assert!(
+            e.message
+                .starts_with("Date ' 2026-01-02' is not recognized\n"),
+            "{}",
+            e.message
+        );
+        // A cast that is written takes the spaces away.
+        f.run("COPY INTO w (d) FROM (SELECT $1::DATE FROM @s/p/)");
+        // So does a format of the session's, as before.
+        f.run("alter session set date_input_format = 'DD.MM.YYYY'");
+        f.put("PUT file:///x @s/q", "q.csv", " 02.01.2026\n");
+        f.run("COPY INTO w (d) FROM @s/q/");
+    }
+
+    #[test]
+    fn enclosed_values_and_later_records_are_placed_as_recorded() {
+        let f = Fixture::new();
+        f.run("create table nn (a number, b number)");
+        f.put(
+            "PUT file:///x @s/n",
+            "p.csv",
+            "\"a\",x\n1,\"abc\"\n2,\"\"\n\"\",\"\"\n3,\"a\"\"b\"\n",
+        );
+        let shown = |sql: &str, columns: &[usize]| -> Vec<String> {
+            f.texts(sql)
+                .iter()
+                .map(|r| {
+                    let picked: Vec<&str> = columns.iter().map(|i| r[*i].as_str()).collect();
+                    picked.join("|")
+                })
+                .collect()
+        };
+        let csv = "FILE_FORMAT = (TYPE = CSV FIELD_OPTIONALLY_ENCLOSED_BY = '\"') \
+                   VALIDATION_MODE = RETURN_ERRORS";
+        assert_eq!(
+            shown(&format!("COPY INTO nn FROM @s/n/ {csv}"), &[2, 3, 4, 11]),
+            [
+                "1|2|1|\"a\",x\n",
+                "4|1|19|\"\",\"\"\n",
+                "1|5|4|\"a\",x\n",
+                "2|4|9|1,\"abc\"\n",
+                "3|3|16|2,\"\"\n",
+                "4|4|22|\"\",\"\"\n",
+                // A doubled quote has no place, a last line no line end.
+                "5|0|0|3,\"a\"\"b\"",
+            ]
+        );
+        // Recorded: 100080 only until a record has the right number.
+        f.put(
+            "PUT file:///x @s/m",
+            "r.csv",
+            "a,a,a\nb\nc,c,c,c\n1,1\ne,e,e\nf\n",
+        );
+        assert_eq!(
+            shown(&format!("COPY INTO nn FROM @s/m/ {csv}"), &[6, 8, 9]),
+            [
+                "100080|\"NN\"[3]|1",
+                "100080|\"NN\"[\"A\":1]|2",
+                "100080|\"NN\"[4]|3",
+                "100016|\"NN\"[\"B\":2]|5",
+                "100068|\"NN\"[\"B\":2]|6",
+            ]
+        );
     }
 
     #[test]

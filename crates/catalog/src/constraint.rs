@@ -177,6 +177,7 @@ pub fn add(table: &mut Table, constraint: Constraint) -> SfResult<Option<Renamed
             old: at.clone(),
             new: at,
             key: Some((name, constraint.name.clone())),
+            column: None,
             made: vec![made],
             remade: Some(constraint.created_on),
         }
@@ -247,7 +248,7 @@ pub fn drop_dead(store: &dyn MetadataStore, table: &mut Table) -> SfResult<()> {
     Ok(())
 }
 
-/// A table, or a key of it, that got another name.
+/// A table, or a key or a column of it, that got another name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Renamed {
     /// The table's name before.
@@ -256,6 +257,8 @@ pub struct Renamed {
     pub new: TableName,
     /// A key's name before and now.
     pub key: Option<(String, String)>,
+    /// A column's name before and now.
+    pub column: Option<(String, String)>,
     /// When its keys were made, in microseconds: a temporary table can have
     /// the name of a permanent one, whose foreign keys are not for it.
     pub made: Vec<i64>,
@@ -273,6 +276,7 @@ impl Renamed {
             old,
             new: [&table.database, &table.schema, &table.name].map(Clone::clone),
             key,
+            column: None,
             made: keys.map(|c| c.created_on).collect(),
             remade: None,
         }
@@ -286,7 +290,10 @@ pub(crate) fn follow(constraints: &mut [Constraint], renamed: &Renamed) -> bool 
     let mut changed = false;
     for constraint in constraints {
         if let ConstraintKind::ForeignKey {
-            table, key, made, ..
+            table,
+            key,
+            columns,
+            made,
         } = &mut constraint.kind
             && *table == renamed.old
             && renamed.made.contains(made)
@@ -295,6 +302,11 @@ pub(crate) fn follow(constraints: &mut [Constraint], renamed: &Renamed) -> bool 
             if let Some((_, now)) = renamed.key.as_ref().filter(|(before, _)| before == key) {
                 key.clone_from(now);
                 *made = renamed.remade.unwrap_or(*made);
+            }
+            if let Some((before, now)) = &renamed.column {
+                for name in columns.iter_mut().filter(|c| *c == before) {
+                    name.clone_from(now);
+                }
             }
             changed = true;
         }

@@ -188,7 +188,9 @@ fn comparable(answer: &str) -> String {
     let answer = answer
         .split(" Your primary role")
         .next()
-        .unwrap_or_default();
+        .unwrap_or_default()
+        // A message can end in a line break (`003320`), which a script can't.
+        .trim_end();
     if let Some(rest) = answer.strip_prefix("ERR 904 42000 ")
         && let Some((_, name)) = rest.split_once('\n')
     {
@@ -276,12 +278,16 @@ macro_rules! recorded {
 }
 
 recorded! {
+    any_value_variant
     array_compact
     binary
     binary_functions
     binary_mixes
     binary_variant
     comments
+    computed_once
+    count_distinct_columns
+    count_distinct_star
     create_table_as_and_like
     ctes
     ctas_typed
@@ -298,6 +304,7 @@ recorded! {
     insert_by_name
     insert_multi
     insert_overwrite_and_truncate
+    insert_values
     json_null
     lateral_further_in
     lateral_having
@@ -313,10 +320,12 @@ recorded! {
     minus
     order_by_all
     recursive_names
+    recursive_types
     numbers
     object_construct_star
     positional_columns
     qualified_in_subquery
+    rename_column
     select_aliases
     select_star
     set_all
@@ -337,6 +346,7 @@ recorded! {
     update_casts
     update_from
     view_aliases
+    view_sequences
     views
     windows_subqueries_and_joins
 }

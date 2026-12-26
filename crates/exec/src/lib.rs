@@ -33,9 +33,11 @@ mod cast_names;
 mod chains;
 mod coerce;
 mod collecting;
+mod comparisons;
 mod concat;
 mod convert_timezone;
 mod correlated;
+mod count_tuples;
 mod date_add;
 mod date_compare;
 mod date_part;
@@ -52,6 +54,7 @@ mod format_funcs;
 mod formats;
 mod generator;
 mod grand_totals;
+mod group_keys;
 mod guard;
 mod guarded_filter;
 mod held;
@@ -93,6 +96,7 @@ mod percentile;
 mod plan_widths;
 mod probe;
 mod random;
+mod recursive_retry;
 mod recursive_types;
 mod regexp;
 mod regexp_syntax;
@@ -904,6 +908,7 @@ fn first_planners(time: &StatementTime, date_part: &ScalarUDF) -> Vec<Arc<dyn Ex
         Arc::new(format_funcs::Planner::new(time)),
         Arc::new(to_boolean::Planner),
         Arc::new(bool_funcs::Planner),
+        Arc::new(comparisons::Planner),
         Arc::new(to_number::Planner),
         Arc::new(date_trunc::Planner::new(&time.time_zone, time.week_start)),
         Arc::new(week::Planner),
@@ -1105,6 +1110,7 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     // After the planners that look at an argument as it was written.
     ctx.register_expr_planner(Arc::new(cast_names::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    SessionContext::register_udf(ctx, group_keys::function());
     SessionContext::register_udaf(ctx, average::function());
     SessionContext::register_udaf(ctx, sum::function(sum::Use::Total));
     SessionContext::register_udaf(ctx, median::function());
@@ -1248,10 +1254,18 @@ async fn plan(
         .execution_props()
         .query_execution_start_time;
     let parse = async || {
-        let planned = match ctx.sql(sql).await {
+        let mut planned = match ctx.sql(sql).await {
             Err(e) => variant::plan_again(ctx, sql, e).await,
             planned => planned,
         };
+        // One column only: Snowflake types the columns together, so with two
+        // the types could depend on which one the engine refused first (#750).
+        if let Err(error) = &planned
+            && let Some(next) = recursive_retry::rewritten(sql, error)
+            && let Ok(retried) = ctx.sql(&next).await
+        {
+            planned = Ok(retried);
+        }
         let (state, plan) = planned?.into_parts();
         let (plan, lists) = list_cells::typed(plan, !columns.is_empty())?;
         Ok((state, plan, lists))
@@ -1267,6 +1281,7 @@ async fn plan(
         .and_then(concat::joined)
         .and_then(collecting::prepare)
         .and_then(|p| variant::rewrite(p, &time.time_zone))
+        .and_then(count_tuples::rewrite)
         .and_then(typed_texts::rewrite)
         .and_then(shift::rewrite)
         .and_then(format_funcs::from_numbers)
@@ -1279,6 +1294,7 @@ async fn plan(
         .and_then(as_text::byte_lengths)
         .and_then(|p| {
             // Before the next step, which can add the engine's implied casts.
+            comparisons::check(&p)?;
             if mixed_bytes::has_bytes(&p)? {
                 mixed_bytes::check(&p)?;
                 as_text::no_characters_as_bytes(&p)?;

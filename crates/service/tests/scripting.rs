@@ -1,0 +1,454 @@
+//! Blocks of Snowflake Scripting: what the recordings in `recorded_scripting` don't
+//! have.
+
+#![allow(clippy::unwrap_used)]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use snowmock_core::{SfError, Timestamp, Value, VirtualClock};
+use snowmock_service::{Bind, Credentials, RequestedContext, Service};
+
+fn session() -> (Service, String) {
+    let clock = Arc::new(VirtualClock::starting_at(Timestamp::from_micros(0)));
+    let svc = Service::new(clock);
+    let credentials = Credentials {
+        account: Some("acme".into()),
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    svc.execute(&token, "create database d").unwrap();
+    (svc, token)
+}
+
+fn run(svc: &Service, token: &str, sql: &str) -> Vec<Vec<Value>> {
+    svc.execute(token, sql)
+        .unwrap_or_else(|e| panic!("{sql}: {}", e.error))
+        .rows
+}
+
+fn fails(svc: &Service, token: &str, sql: &str) -> SfError {
+    match svc.execute(token, sql) {
+        Ok(out) => panic!("{sql}: {:?}", out.rows),
+        Err(failed) => failed.error,
+    }
+}
+
+fn number(n: i128) -> Value {
+    Value::Number {
+        unscaled: n,
+        scale: 0,
+    }
+}
+
+/// In a statement a variable has its own type, whatever its value looks like.
+#[test]
+fn a_variable_has_its_type_in_a_statement() {
+    let (svc, token) = session();
+    let block = "declare
+          i int := 1; n number(5,2) := 1.5; f float := 1.5; d date := '2024-01-02';
+          b boolean := true; t timestamp_ntz(3) := '2024-01-02 03:04:05.678'; e int;
+          v variant := 1; a array := [1]; x := 7; y := 1.25;
+        begin
+          create or replace table types as select :i as i, :n as n, :f as f, :d as d, :b as b,
+            :t as t, :e as e, :v as v, :a as a, :x as x, :y as y;
+          create or replace table more (i int, n number(5,2), d date, t timestamp_ntz, v variant);
+          insert into more select :i, :n, :d, :t, :v;
+          insert into more values (:i, :n, :d, :t, null);
+        end";
+    run(&svc, &token, block);
+    let out = svc.execute(&token, "select * from types").unwrap();
+    let types: Vec<String> = out.columns.iter().map(|c| c.ty.to_string()).collect();
+    assert_eq!(
+        types,
+        [
+            "NUMBER(38,0)",
+            "NUMBER(5,2)",
+            "FLOAT",
+            "DATE",
+            "BOOLEAN",
+            "TIMESTAMP_NTZ(3)",
+            "NUMBER(38,0)",
+            "VARIANT",
+            "ARRAY",
+            "NUMBER(38,0)",
+            "FLOAT"
+        ]
+    );
+    let same = "select count(*) from more m, types t where m.i = t.i and m.n = t.n and m.d = t.d and m.t = t.t";
+    assert_eq!(run(&svc, &token, same), [[number(2)]]);
+}
+
+/// Texts are values, whatever is in them.
+#[test]
+fn a_text_changes_no_statement() {
+    let (svc, token) = session();
+    for text in [
+        "it''s",
+        "a\\\\b",
+        "$$x$$",
+        "'' or 1=1 --",
+        "?",
+        ":x",
+        "日本",
+    ] {
+        let plain = run(&svc, &token, &format!("select '{text}'"));
+        for how in [
+            "let r varchar; select :x into :r; return r;",
+            "return x || '';",
+            "create or replace table o as select :x as v; let r varchar; select v into :r from o; return r;",
+            "let r varchar; execute immediate 'create or replace table o as select ? as v' using (x); select v into :r from o; return r;",
+        ] {
+            let sql = format!("begin let x varchar := '{text}'; {how} end");
+            assert_eq!(run(&svc, &token, &sql), plain, "{sql}");
+        }
+        let sql = format!(
+            "begin let x varchar := '{text}'; create or replace table c (a int) comment = :x; end"
+        );
+        run(&svc, &token, &sql);
+    }
+}
+
+#[test]
+fn statements_of_a_block_are_the_sessions() {
+    let (svc, token) = session();
+    run(&svc, &token, "create table t (a int)");
+    run(
+        &svc,
+        &token,
+        "begin create schema other; use schema public; insert into t values (1), (2); select a + 1 as b from t order by a; end",
+    );
+    // The block's own answer comes after those of its statements.
+    let last = "select * from table(result_scan(last_query_id()))";
+    assert_eq!(run(&svc, &token, last), [[Value::Null]]);
+    run(
+        &svc,
+        &token,
+        "begin select a + 1 as b from t order by a; end",
+    );
+    let inner = "select b from table(result_scan(last_query_id(-2)))";
+    assert_eq!(run(&svc, &token, inner), [[number(2)], [number(3)]]);
+}
+
+#[test]
+fn a_transaction_belongs_to_one_block() {
+    let (svc, token) = session();
+    run(&svc, &token, "create table t (a int)");
+    let count = |n: i128| assert_eq!(run(&svc, &token, "select count(*) from t"), [[number(n)]]);
+    let open = fails(
+        &svc,
+        &token,
+        "begin begin transaction; insert into t values (1); end",
+    );
+    assert_eq!(open.code, "090232");
+    count(0);
+    // A failure rolls back too, and one of snowmock's own is told.
+    let sql = "begin begin transaction; insert into t values (1); select nosuch; end";
+    assert_eq!(fails(&svc, &token, sql).code, "090232");
+    count(0);
+    // One in the client's transaction writes in it, and can't end it.
+    run(&svc, &token, "begin");
+    run(&svc, &token, "begin insert into t values (1); end");
+    for sql in [
+        "begin commit; end",
+        "begin rollback; end",
+        "begin execute immediate 'commit'; end",
+    ] {
+        assert_eq!(fails(&svc, &token, sql).code, "090232", "{sql}");
+    }
+    count(1);
+    run(&svc, &token, "rollback");
+    count(0);
+}
+
+#[test]
+fn nothing_runs_when_a_block_has_an_error_that_can_be_told() {
+    let (svc, token) = session();
+    for (rest, code) in [
+        ("return nosuch;", "000904"),
+        ("select :nosuch;", "000904"),
+        ("nosuch 1;", "001003"),
+        ("let x := 1; let x := 2;", "092210"),
+        ("let x int; select 1, 2 into :x;", "092216"),
+        ("for r in c do null; end for;", "000904"),
+        ("call p();", "SNOWMOCK-0001"),
+        ("let r resultset := (call p());", "SNOWMOCK-0001"),
+        ("let r resultset := (selec 1);", "001003"),
+        ("let c cursor for selec 1;", "001003"),
+        ("open nosuch;", "000904"),
+        ("break;", "092208"),
+        ("for i in 1 to 3 do i := 2; end for;", "092237"),
+        ("loop null; end while;", "001003"),
+        ("raise nosuch;", "000904"),
+        ("raise;", "092204"),
+        (
+            "begin null; exception when nosuch then null; end;",
+            "000904",
+        ),
+        (
+            "begin null; exception when other then nosuch 1; end;",
+            "001003",
+        ),
+        ("return r.a;", "000904"),
+        ("return ?;", "092240"),
+        (
+            "let x int := 1; create table t (a int default :x);",
+            "SNOWMOCK-0001",
+        ),
+        ("return $nosuch;", "002211"),
+        ("grant nosuch;", "001003"),
+        ("return 1 end; return 2;", "001003"),
+        ("if (1 = 1) then end if;", "001003"),
+    ] {
+        let sql = format!("begin create table made (a int); {rest} end");
+        assert_eq!(fails(&svc, &token, &sql).code, code, "{sql}");
+        assert_eq!(
+            fails(&svc, &token, "select * from made").code,
+            "002003",
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn describing_a_block_runs_nothing() {
+    let (svc, token) = session();
+    let sql = "begin create table made (a int); return 1; end";
+    let out = svc.describe(&token, sql, &BTreeMap::new()).unwrap();
+    assert_eq!((out.columns.len(), out.rows.len()), (1, 0));
+    assert_eq!(fails(&svc, &token, "select * from made").code, "002003");
+}
+
+#[test]
+fn blocks_end() {
+    let (svc, token) = session();
+    run(&svc, &token, "set q = 'begin execute immediate $q; end'");
+    assert_eq!(
+        fails(&svc, &token, "execute immediate $q").code,
+        "SNOWMOCK-0001"
+    );
+    let deep = |n: usize| format!("{}return 1;{}", "begin ".repeat(n), " end;".repeat(n));
+    assert_eq!(run(&svc, &token, &deep(50)), [[number(1)]]);
+    assert_eq!(fails(&svc, &token, &deep(5000)).code, "SNOWMOCK-0001");
+}
+
+/// The session's formats are for what a user writes.
+#[test]
+fn a_date_in_a_statement_is_the_variables() {
+    let (svc, token) = session();
+    for (parameter, format) in [
+        ("date_input_format", "YYYY-DD-MM"),
+        ("timestamp_input_format", "YYYY-DD-MM HH24:MI:SS.FF"),
+        ("time_input_format", "HH24.MI"),
+    ] {
+        run(
+            &svc,
+            &token,
+            &format!("alter session set {parameter} = '{format}'"),
+        );
+    }
+    let sql = "begin
+          let d date := to_date('2024-03-04', 'YYYY-MM-DD');
+          let n timestamp_ntz := to_timestamp_ntz('2024-03-04 05:06:07', 'YYYY-MM-DD HH24:MI:SS');
+          let t time := to_time('05:06:07', 'HH24:MI:SS');
+          create or replace table made as select :d as d, :n as n, :t as t;
+          let r varchar;
+          select to_char(d, 'MM/DD') || to_char(n, 'MM/DD HH24:MI') || to_char(t, 'HH24:MI:SS')
+            into :r from made;
+          return r;
+        end";
+    let text = Value::text("03/0403/04 05:0605:06:07");
+    assert_eq!(run(&svc, &token, sql), [[text]]);
+}
+
+#[test]
+fn a_case_computes_its_operand_once() {
+    let (svc, token) = session();
+    run(&svc, &token, "create sequence s");
+    let sql = "begin case ((select s.nextval)) when 5 then return 5; when 2 then return 2; else return 0; end; end";
+    assert_eq!(run(&svc, &token, sql), [[number(0)]]);
+}
+
+#[test]
+fn a_colon_behind_a_value_opens_a_path() {
+    let (svc, token) = session();
+    for sql in [
+        "create stage s1 file_format = (type = json)",
+        "copy into @s1 from (select object_construct('a', 5))",
+        "create table t (a int)",
+        "begin copy into t from (select $1:a::int from @s1); end",
+        "begin let a int := 9; copy into t from (select $1:a::int from @s1) force = true; end",
+    ] {
+        run(&svc, &token, sql);
+    }
+    assert_eq!(
+        run(&svc, &token, "select a from t"),
+        [[number(5)], [number(5)]]
+    );
+}
+
+/// Snowflake's answer isn't recorded, so a bind of the client isn't taken for one.
+#[test]
+fn a_block_takes_no_binds() {
+    let (svc, token) = session();
+    let binds = BTreeMap::from([(1, Bind::new("TEXT", Some("a")))]);
+    let failed = svc.execute_with_binds(&token, "begin return :1; end", &binds);
+    assert!(failed.is_err());
+}
+
+/// `;` and the words of the language in strings, comments, names and `CASE`.
+#[test]
+fn a_block_is_cut_where_it_should_be() {
+    let (svc, token) = session();
+    run(&svc, &token, "create table t (a int, \"end\" int)");
+    let sql = "DECLARE -- begin
+          \"End\" int := 1; /* ; end */
+        BEGIN
+          INSERT INTO t (a, \"end\") SELECT CASE WHEN 1 = 1 THEN 5 END, CASE 1 WHEN 1 THEN 6 ELSE 7 END;
+          IF ((SELECT COUNT(*) FROM t WHERE a = 5) = 1 AND NOT (1 = 2)) THEN
+            LET s := 'end; begin';
+            RETURN s || ';' || \"End\" || $$;end;$$;
+          END IF;
+        END;";
+    let text = Value::text("end; begin;1;end;");
+    assert_eq!(run(&svc, &token, sql), [[text]]);
+}
+
+/// Else the block would go on as if Snowflake had failed.
+#[test]
+fn what_snowmock_lacks_is_not_caught() {
+    let (svc, token) = session();
+    for how in ["", "continue"] {
+        for lacks in [
+            "execute immediate 'call p()'",
+            "execute immediate 'begin call p(); end'",
+            "select zipf(1, 10, 1)",
+            "let d := zipf(1, 10, 1)",
+        ] {
+            let sql = format!(
+                "begin {lacks}; return 1; exception when statement_error or expression_error {how} then return 2; when other {how} then return 3; end"
+            );
+            let code = fails(&svc, &token, &sql).code;
+            let expected = if lacks.contains("zipf") {
+                "002139"
+            } else {
+                "SNOWMOCK-0001"
+            };
+            assert_eq!(code, expected, "{sql}");
+        }
+    }
+}
+
+#[test]
+fn ddl_that_fails_has_ended_the_transaction() {
+    let (svc, token) = session();
+    run(&svc, &token, "create table tt (a int)");
+    run(&svc, &token, "alter session set autocommit = false");
+    let sql = "begin begin transaction; create table tt (a int); return 1;
+         exception when other then insert into tt values (5); return 'ok'; end";
+    assert_eq!(run(&svc, &token, sql), [[Value::text("ok")]]);
+    assert_eq!(run(&svc, &token, "select a from tt"), [[number(5)]]);
+}
+
+#[test]
+fn a_loop_without_an_end_is_stopped() {
+    let (svc, token) = session();
+    for sql in [
+        "begin loop null; end loop; end",
+        "begin loop loop break; end loop; end loop; end",
+        "begin for i in 1 to 999999999 do null; end for; end",
+        "begin loop null; end loop; exception when other then return 1; end",
+    ] {
+        assert_eq!(fails(&svc, &token, sql).code, "SNOWMOCK-0001", "{sql}");
+    }
+    assert_eq!(run(&svc, &token, "begin return 1; end"), [[number(1)]]);
+}
+
+#[test]
+fn a_handler_does_not_leave_the_loop_around_it() {
+    let (svc, token) = session();
+    for (leave, code) in [
+        ("break", "SNOWMOCK-0001"),
+        ("continue", "SNOWMOCK-0001"),
+        ("break l", "SNOWMOCK-0001"),
+        ("loop break l; end loop", "SNOWMOCK-0001"),
+        ("break k", "092209"),
+    ] {
+        let sql = format!(
+            "begin for i in 1 to 2 do
+               begin for j in 1 to 3 do select 1/0; end for l;
+               exception when other continue then {leave}; end;
+             end for l; end"
+        );
+        assert_eq!(fails(&svc, &token, &sql).code, code, "{sql}");
+    }
+    let sql = "declare s varchar := ''; begin
+         begin select 1/0; s := s || 'n';
+         exception when other continue then for i in 1 to 3 do s := s || i; break; end for; end;
+         return s; end";
+    assert_eq!(run(&svc, &token, sql), [[Value::text("1n")]]);
+}
+
+#[test]
+fn loops_run_statements_with_their_variables() {
+    let (svc, token) = session();
+    run(&svc, &token, "create table t (i int, j int)");
+    let sql = "declare total int := 0; begin
+          for i in 1 to 20 do
+            for j in reverse 1 to 3 do
+              if (j = 2) then continue; end if;
+              insert into t values (:i, :j);
+            end for;
+            exit when_ten;
+          end for when_ten;
+          select count(*) into :total from t;
+          return total;
+        end";
+    assert_eq!(run(&svc, &token, sql), [[number(2)]]);
+}
+
+/// The columns and types of the statement are those of the block.
+#[test]
+fn a_block_returns_a_table() {
+    let (svc, token) = session();
+    run(
+        &svc,
+        &token,
+        "create table t (a int, b varchar(5), c number(5,2))",
+    );
+    run(
+        &svc,
+        &token,
+        "insert into t values (1, 'x', 1.5), (2, null, 2.25)",
+    );
+    let plain = svc.execute(&token, "select * from t order by a").unwrap();
+    for sql in [
+        "begin let r resultset := (select * from t order by a); return table(r); end",
+        "declare c cursor for select * from t order by a; begin open c; return table(resultset_from_cursor(c)); end",
+        "begin let r resultset := (execute immediate 'select * from t order by a'); let s int := 0; for x in r do s := s + x.a; end for; return table(r); end",
+    ] {
+        let out = svc.execute(&token, sql).unwrap();
+        assert_eq!(
+            (&out.columns, &out.rows),
+            (&plain.columns, &plain.rows),
+            "{sql}"
+        );
+        let kept = svc.execute(&token, "select * from table(result_scan(last_query_id()))");
+        assert_eq!(kept.unwrap().rows, plain.rows, "{sql}");
+    }
+}
+
+#[test]
+fn a_statement_of_a_result_set_runs_once() {
+    let (svc, token) = session();
+    run(&svc, &token, "create table t (a int)");
+    let sql = "declare r resultset; n int := 1; begin
+          r := (insert into t values (:n));
+          for i in 1 to 2 do r := (insert into t select max(a) + 1 from t); end for;
+          let s int := 0;
+          for x in r do s := s + x.\"number of rows inserted\"; end for;
+          return s || ',' || (select count(*) from t);
+        end";
+    assert_eq!(run(&svc, &token, sql), [[Value::text("1,3")]]);
+}

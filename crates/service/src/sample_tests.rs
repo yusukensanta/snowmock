@@ -218,3 +218,20 @@ fn a_merge_that_reads_its_source_twice_takes_no_sample() {
         )],
     );
 }
+
+/// Snowflake samples a `WITH` query once: both places have the same ten rows
+/// (recorded 2026-12-26). The engine would choose others in each.
+#[test]
+fn a_sample_in_a_with_query_is_read_once() {
+    let s = thousand();
+    let twice = "with c as (select i from n sample (10 rows)) \
+                 select count(*) from c a full join c b on a.i = b.i";
+    let end = "is not supported by snowmock yet";
+    errors(&s, &[(twice, "SNOWMOCK-0001", "0A000", end)]);
+    let once = "with c as (select i from n sample (10 rows)) select count(*) k from c";
+    check(&s, once, "K", &["10"]);
+    let seeded = "with c as (select i from n sample (10) seed (7)) \
+                  select count(a.i) = count(b.i) and count(*) = count(a.i) k \
+                  from c a full join c b on a.i = b.i";
+    check(&s, seeded, "K", &["true"]);
+}
