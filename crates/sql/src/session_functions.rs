@@ -199,10 +199,6 @@ fn replace<T: VisitMut>(
 /// Whether `name`, read as an identifier, is one of `roles`: in double quotes
 /// as written, in any case otherwise. NULL for NULL.
 fn role_test(name: Expr, roles: &[String]) -> snowmock_core::SfResult<Expr> {
-    let plain = |role: &&String| {
-        role.chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_' || c == '$')
-    };
     let quoted = roles
         .iter()
         .map(|r| format!("\"{}\"", r.replace('"', "\"\"")));
@@ -219,7 +215,7 @@ fn role_test(name: Expr, roles: &[String]) -> snowmock_core::SfResult<Expr> {
         negated: false,
         global: false,
     };
-    // Upper-casing a quoted name leaves its quotes, which no plain name has.
+    // A name without quotes finds the roles that are all upper case.
     let mut upper = parsed("upper(x)")
         .ok_or_else(|| SfError::internal("IS_ROLE_IN_SESSION could not be rewritten"))?;
     if let Expr::Function(f) = &mut upper
@@ -227,7 +223,8 @@ fn role_test(name: Expr, roles: &[String]) -> snowmock_core::SfResult<Expr> {
     {
         list.args = vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(name.clone()))];
     }
-    let unquoted = roles.iter().filter(plain).cloned().collect();
+    let upper_case = |role: &&String| **role == role.to_uppercase();
+    let unquoted = roles.iter().filter(upper_case).cloned().collect();
     Ok(Expr::Nested(Box::new(Expr::BinaryOp {
         left: Box::new(test(name, written(quoted.collect()))),
         op: sqlparser::ast::BinaryOperator::Or,

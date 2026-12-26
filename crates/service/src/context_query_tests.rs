@@ -247,6 +247,32 @@ fn roles_over_a_column() {
 }
 
 #[test]
+fn a_role_and_a_database_whose_names_need_quotes() {
+    let s = session();
+    run(&s, "create role \"DATA-ENG\"");
+    run(&s, "use role \"DATA-ENG\"");
+    assert_eq!(
+        rows(
+            &s,
+            "select is_role_in_session('data-eng'), is_role_in_session(current_role())"
+        ),
+        "true|true"
+    );
+    run(&s, "create table r (name varchar)");
+    run(&s, "insert into r values ('data-eng'), ('\"DATA-ENG\"')");
+    assert_eq!(
+        rows(&s, "select is_role_in_session(name) from r"),
+        "true,true"
+    );
+    run(&s, "create database \"my_db\"");
+    run(
+        &s,
+        "create view \"my_db\".public.v as select current_user() u, current_database() d",
+    );
+    assert_eq!(rows(&s, "select * from \"my_db\".public.v"), "ALICE|my_db");
+}
+
+#[test]
 fn the_transaction_and_the_statement() {
     let s = session();
     run(&s, "begin");

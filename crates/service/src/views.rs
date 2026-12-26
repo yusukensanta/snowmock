@@ -206,7 +206,7 @@ impl Views<'_> {
         // view's (recorded 2026-12-26); the rest is answered for the session
         // that reads it.
         let mut query = self.expand(&definition.query, &within, open)?;
-        if query.session_calls().is_some() {
+        if let Some(calls) = query.session_calls() {
             let home = crate::SessionContext {
                 user: String::new(),
                 role: String::new(),
@@ -215,7 +215,12 @@ impl Views<'_> {
                 database: Some(database.clone()),
                 schema: Some(schema.clone()),
             };
-            let path = crate::context::search_path(&home, self.store)?;
+            // Only when asked: some names have no search path to write.
+            let path = if calls.functions.contains(&ContextFunction::Schemas) {
+                crate::context::search_path(&home, self.store)?
+            } else {
+                String::new()
+            };
             let text = |value: String| BindLiteral::Cast {
                 text: Some(value),
                 ty: "VARCHAR(134217728)".to_string(),
