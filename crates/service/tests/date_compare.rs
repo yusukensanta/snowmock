@@ -223,6 +223,8 @@ fn days_and_casts_agree() {
             "D is distinct from T",
             "T is not distinct from D",
             "T between D and D",
+            "T not between D and D",
+            "T in (D, D, null)",
             "D between T and T",
             "D not between T and T",
             "D >= T and T >= D",
@@ -333,6 +335,15 @@ fn partitions_are_skipped() {
             "d between '2020-01-01'::timestamp_ntz and '2020-12-31'::timestamp_ntz",
             "b",
         ),
+        // The timestamp is tested against the days of each row.
+        (
+            "'2020-06-01'::timestamp_ntz between d and '9999-12-31'::date",
+            "ab",
+        ),
+        ("'2020-06-01'::timestamp_ltz between d and d", ""),
+        ("current_timestamp() not between d and d", "abcd"),
+        ("'2020-01-01'::timestamp_ntz in (d, null)", "b"),
+        ("'2020-01-01'::timestamp_ltz in (d)", "b"),
         ("n < '9999-12-31'::date", "bc"),
         ("n > '2021-01-01'::date", "c"),
         ("l > '2021-01-01'::date", "c"),
@@ -351,4 +362,36 @@ fn partitions_are_skipped() {
     let (mut ids, _) = rows(&svc, &token, "select id from t");
     ids.sort();
     assert_eq!(ids, ["a", "x", "x", "y"]);
+}
+
+/// `GROUPING` finds its key, which is rewritten too.
+#[test]
+fn grouping_finds_a_comparison() {
+    let (svc, token) = session("Asia/Tokyo");
+    for sql in [
+        "create table t (d date, n timestamp_ntz, l timestamp_ltz)",
+        "insert into t values ('2020-01-01', '2020-01-01', '2020-01-01'), \
+         ('9999-12-31', '2020-01-01', '2020-01-01')",
+    ] {
+        rows(&svc, &token, sql);
+    }
+    for time in ["n", "l", "current_timestamp()"] {
+        for key in [
+            format!("d > {time}"),
+            format!("nullif(d, {time})"),
+            format!("iff(d <= {time}, 'old', 'new')"),
+        ] {
+            let (plain, _) = rows(
+                &svc,
+                &token,
+                &format!("select grouping({key})::varchar from t group by {key}"),
+            );
+            assert!(plain.iter().all(|g| g == "0"), "{key}: {plain:?}");
+            let sql = format!(
+                "select count(*)::varchar from t group by rollup({key}) \
+                 having grouping({key}) = 1"
+            );
+            assert_eq!(rows(&svc, &token, &sql).0, ["2"], "{key}");
+        }
+    }
 }

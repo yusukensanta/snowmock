@@ -9,7 +9,9 @@
 //! it and a join has its keys.
 //!
 //! A constant `DATE` is cast instead, to the nearest end of the range when it lies
-//! outside, so that the timestamp column stays bare.
+//! outside, so that the timestamp column stays bare. So is one in a `BETWEEN` or
+//! a list beside a timestamp that isn't constant or beside other timestamps. Only
+//! a timestamp at the very last nanosecond of the range would compare wrongly.
 //!
 //! A function that gives the `DATE` back as a timestamp (`GREATEST`,
 //! `COALESCE`) still can't take such a day (#228).
@@ -22,13 +24,14 @@ use arrow::datatypes::{DataType, Date32Type, Field, FieldRef, TimeUnit, Timestam
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, DFSchema, ScalarValue, internal_err};
 use datafusion::error::Result;
+use datafusion::logical_expr::expr::Between;
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ExprSchemable, LogicalPlan, Operator, Projection, ReturnFieldArgs,
-    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, Volatility,
+    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, Volatility, binary_expr,
 };
 
 use crate::date_trunc::{instant, local};
-use crate::ltz::{input_schema, ltz_type, map_named, zone};
+use crate::ltz::{input_schema, keys_as_positions, ltz_type, map_named, positions_as_keys, zone};
 use crate::outer_refs;
 
 const DAY: i128 = 86_400_000_000_000;
@@ -289,6 +292,49 @@ impl Rewriter<'_> {
         Ok(true)
     }
 
+    /// Whether `value` is a timestamp and each of `others` a `DATE`, not all of
+    /// them constant: then the timestamp is the side to change, so that the
+    /// columns stay bare. Its type, if so.
+    fn among_days(value: &Expr, others: &[&Expr], schema: &DFSchema) -> Result<Option<Kind>> {
+        let of = Kind::of(&value.get_type(schema)?).filter(|kind| kind.is_timestamp());
+        let mut constant = true;
+        for other in others {
+            match Kind::of(&other.get_type(schema)?) {
+                Some(Kind::Date) => constant &= is_constant(other),
+                Some(Kind::Null) => {}
+                _ => return Ok(None),
+            }
+        }
+        Ok(of.filter(|_| !constant))
+    }
+
+    /// `value` equal to one of `others`.
+    fn equal(&self, value: &mut Expr, others: Vec<&mut Expr>, schema: &DFSchema) -> Result<bool> {
+        let days: Vec<&Expr> = others.iter().map(|e| &**e).collect();
+        if let Some(kind) = Self::among_days(value, &days, schema)? {
+            self.wrap(value, To::Same, kind);
+            return Ok(true);
+        }
+        let others = others.into_iter().map(|e| (e, To::Same)).collect();
+        self.list(value, others, schema)
+    }
+
+    /// A constant timestamp between two `DATE`s, as two comparisons: it becomes
+    /// a different day for each.
+    fn between_days(&self, between: &Between, schema: &DFSchema) -> Result<Option<Expr>> {
+        let (value, low, high) = (&between.expr, &between.low, &between.high);
+        if !is_constant(value) || Self::among_days(value, &[low, high], schema)?.is_none() {
+            return Ok(None);
+        }
+        let side = |op: Operator, bound: &Expr| -> Result<Expr> {
+            let (mut left, mut right) = (value.as_ref().clone(), bound.clone());
+            self.pair(&mut left, op, &mut right, schema)?;
+            Ok(binary_expr(left, op, right))
+        };
+        let both = side(Operator::GtEq, low)?.and(side(Operator::LtEq, high)?);
+        Ok(Some(if between.negated { !both } else { both }))
+    }
+
     /// `value` compared with each of `others` by its operator.
     fn list(&self, value: &Expr, others: Vec<(&mut Expr, To)>, schema: &DFSchema) -> Result<bool> {
         let kinds = others
@@ -355,6 +401,11 @@ impl Rewriter<'_> {
                 return Ok(Transformed::yes(value.eq(time)));
             }
         }
+        if let Expr::Between(b) = &expr
+            && let Some(both) = self.between_days(b, schema)?
+        {
+            return Ok(Transformed::yes(both));
+        }
         let changed = match &mut expr {
             Expr::BinaryExpr(b) if b.op == Operator::And => {
                 let Some(same) = same_day(&b.left, &b.right) else {
@@ -369,14 +420,16 @@ impl Rewriter<'_> {
                 self.list(&b.expr, bounds, schema)?
             }
             Expr::InList(list) => {
-                let items = list.list.iter_mut().map(|e| (e, To::Same)).collect();
-                self.list(&list.expr, items, schema)?
+                self.equal(&mut list.expr, list.list.iter_mut().collect(), schema)?
             }
-            Expr::Case(case) => match &case.expr {
+            Expr::Case(case) => match &mut case.expr {
                 Some(operand) => {
                     let whens = case.when_then_expr.iter_mut();
-                    let whens = whens.map(|(when, _)| (when.as_mut(), To::Same)).collect();
-                    self.list(operand, whens, schema)?
+                    self.equal(
+                        operand,
+                        whens.map(|(when, _)| when.as_mut()).collect(),
+                        schema,
+                    )?
                 }
                 None => false,
             },
@@ -407,10 +460,17 @@ impl Rewriter<'_> {
 /// `plan` with each comparison of a `DATE` and a timestamp made by day.
 pub(crate) fn rewrite(plan: LogicalPlan, time_zone: &str) -> Result<LogicalPlan> {
     let rewriter = Rewriter { time_zone };
-    let rewritten = outer_refs::transform_up(plan.clone(), |node| rewriter.node(node))?;
+    // `GROUPING` has to find its key again after both are rewritten.
+    let Some(marked) = keys_as_positions(plan.clone())? else {
+        return Ok(plan);
+    };
+    let rewritten = outer_refs::transform_up(marked, |node| rewriter.node(node))?;
     if !rewritten.transformed {
         return Ok(plan);
     }
+    let rewritten = rewritten
+        .data
+        .transform_up_with_subqueries(positions_as_keys)?;
     // The walk worked the schemas out again, so give the columns their widths.
     crate::plan_widths::widest(rewritten.data)
 }
