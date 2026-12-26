@@ -1,0 +1,145 @@
+//! `GROUP BY` of keys that the engine gives one name (#671), as recorded on
+//! Snowflake 2026-12-26.
+
+#![allow(clippy::unwrap_used)]
+
+use std::sync::Arc;
+
+use snowmock_core::{Timestamp, Value, VirtualClock};
+use snowmock_service::{Credentials, RequestedContext, Service};
+
+fn session() -> (Service, String) {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: Some("acme".into()),
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    for sql in [
+        "create database d",
+        "use schema d.public",
+        "create table t (v variant, a varchar, i int)",
+        "insert into t select parse_json(column1), column2, column3 from values ('1.4','x',1), \
+         ('1.6','x',2), ('2','y',2)",
+        "create function f(x varchar) returns int as 'x::float::int'",
+        "create function g(x int) returns int as 'x'",
+        "create function w(x float) returns float as 'x'",
+        "create table n (i varchar)",
+        "insert into n values ('1'), ('1'), ('2')",
+    ] {
+        assert!(svc.execute(&token, sql).is_ok(), "{sql}");
+    }
+    (svc, token)
+}
+
+/// The rows, their cells with `, ` between and `; ` between rows, or the error.
+fn answer(svc: &Service, token: &str, sql: &str) -> String {
+    match svc.execute(token, sql) {
+        Ok(out) => {
+            let cell = |v: &Value| match v {
+                Value::Null => "NULL".into(),
+                Value::Float(f) => f.to_string(),
+                Value::Text(text) => text.clone(),
+                Value::Number { unscaled, scale: 0 } => unscaled.to_string(),
+                Value::Number { unscaled, scale } => format!("{unscaled}e-{scale}"),
+                other => format!("{other:?}"),
+            };
+            let row = |r: &Vec<Value>| r.iter().map(cell).collect::<Vec<_>>().join(", ");
+            out.rows.iter().map(row).collect::<Vec<_>>().join("; ")
+        }
+        Err(e) => format!("ERR {} {}", e.error.code, e.error.message),
+    }
+}
+
+fn check(cases: &[(&str, &str)]) {
+    let (svc, token) = session();
+    let mut wrong = String::new();
+    for (sql, expected) in cases {
+        let got = answer(&svc, &token, sql);
+        if got != *expected {
+            wrong = format!("{wrong}\n{sql}\n  expected {expected}\n  got      {got}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+#[test]
+fn keys_that_differ_by_a_cast() {
+    check(&[
+        (
+            "select v::int, v::float, count(*) from t group by 1, 2 order by 1, 2",
+            "1, 1.4, 1; 2, 1.6, 1; 2, 2, 1",
+        ),
+        (
+            "select v::int, v::float, count(*) from t group by v::int, v::float order by 1, 2",
+            "1, 1.4, 1; 2, 1.6, 1; 2, 2, 1",
+        ),
+        (
+            "select v::int x, v::float y, count(*) from t group by x, y order by x, y",
+            "1, 1.4, 1; 2, 1.6, 1; 2, 2, 1",
+        ),
+        (
+            "select v::int, v::float, count(*) from t group by v::int, v::float order by v::int, v::float",
+            "1, 1.4, 1; 2, 1.6, 1; 2, 2, 1",
+        ),
+        (
+            "select v::int, v::float, count(*) from t group by v::int, v::float having v::float > 1.5 order by 2",
+            "2, 1.6, 1; 2, 2, 1",
+        ),
+        (
+            "select v::int + 1, v::float + 1, count(*) from t group by v::int, v::float order by 1, 2",
+            "2, 2.4, 1; 3, 2.6, 1; 3, 3, 1",
+        ),
+        (
+            "select v::int, v::float, count(*) from t group by rollup(v::int, v::float) order by 1, 2, 3",
+            "1, 1.4, 1; 1, NULL, 1; 2, 1.6, 1; 2, 2, 1; 2, NULL, 2; NULL, NULL, 3",
+        ),
+        (
+            "select v::int, v::float, grouping(v::int), grouping(v::float) from t group by cube(v::int, v::float) order by 1, 2, 3, 4",
+            "1, 1.4, 0, 0; 1, NULL, 0, 1; 2, 1.6, 0, 0; 2, 2, 0, 0; 2, NULL, 0, 1; NULL, 1.4, 1, 0; NULL, 1.6, 1, 0; NULL, 2, 1, 0; NULL, NULL, 1, 1",
+        ),
+        (
+            "select i::float, i::number(10,2), count(*) from t group by 1, 2 order by 1",
+            "1, 100e-2, 1; 2, 200e-2, 2",
+        ),
+        (
+            "select f(i) z, count(*) from n group by z, g(z) order by 1",
+            "1, 2; 2, 1",
+        ),
+        (
+            "select f(i) z, count(*) from n group by z, w(z) order by 1",
+            "1, 2; 2, 1",
+        ),
+        (
+            "select f(i), g(f(i)), count(*) from n group by 1, 2 order by 1",
+            "1, 1, 2; 2, 2, 1",
+        ),
+        (
+            "select i::int, i::int, count(*) from t group by 1, 2 order by 1",
+            "1, 1, 1; 2, 2, 2",
+        ),
+    ]);
+}
+
+#[test]
+fn a_column_comes_before_an_alias_of_its_name() {
+    check(&[
+        (
+            "select i::int as a, cast(a as varchar), count(*) from t group by i::int, a::varchar \
+             order by 1, 2",
+            "1, x, 1; 2, x, 1; 2, y, 1",
+        ),
+        (
+            "select i::int, count(*) from t group by i::int, cast(i as integer) order by 1",
+            "1, 1; 2, 2",
+        ),
+        (
+            "select i::float, i::number(10,2), count(*) from t group by cast(i as float), \
+             (i::number(10,2)) order by 1",
+            "1, 100e-2, 1; 2, 200e-2, 2",
+        ),
+    ]);
+}
