@@ -146,11 +146,9 @@ impl CatalogExec<'_> {
     fn enabled_roles(&self) -> SfResult<Vec<Vec<Value>>> {
         let grants = self.store.grants()?;
         let edges = role_grants(&grants);
-        let mut names = BTreeSet::new();
-        for start in [self.context.role.as_str(), PUBLIC_ROLE] {
-            names.insert(start);
-            names.extend(roles::reached(&edges, start).iter().map(|(role, _)| *role));
-        }
+        let mut names = BTreeSet::from([self.context.role.as_str(), PUBLIC_ROLE]);
+        let below = roles::reached(&edges, &names);
+        names.extend(below.into_iter().map(|(role, _)| role));
         let row = |role: &str| Ok(vec![Value::text(role), self.role_owner(role)?]);
         names.into_iter().map(row).collect()
     }
@@ -164,12 +162,8 @@ impl CatalogExec<'_> {
         let own = roles_of(self.store, user)?;
         let mut starts: BTreeSet<&str> = own.iter().map(String::as_str).collect();
         starts.insert(PUBLIC_ROLE);
-        let mut found: BTreeSet<(&str, &str)> = BTreeSet::new();
-        for role in &starts {
-            found.extend(roles::reached(&edges, role));
-        }
         let to_user = starts.iter().map(|role| (*role, user));
-        let to_roles = found.into_iter();
+        let to_roles = roles::reached(&edges, &starts);
         to_user
             .chain(to_roles)
             .map(|(role, grantee)| {
