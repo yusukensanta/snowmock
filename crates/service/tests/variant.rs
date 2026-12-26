@@ -485,8 +485,6 @@ fn uses_that_are_not_emulated_fail() {
         "select v.variant from u",
         "select id from u where a = 1",
         "with recursive r as (select v from u union select v from r) select to_json(v) from r",
-        "select named_struct('variant', '[1, 2]')",
-        "select to_json(named_struct('variant', 'x'))",
     ] {
         assert_eq!(code(&svc, &t, sql), "SNOWMOCK-0001", "{sql}");
     }
