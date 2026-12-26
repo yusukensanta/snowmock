@@ -134,7 +134,8 @@ Done when a query profile shows pruned partitions.
 - ✅ Identifiers, `::`, `IFF`, `QUALIFY`, conditional functions, number types and arithmetic
 - 🟡 Functions: many string, numeric and window functions work, and a few have other result types or lack argument forms (#384)
 - 🟡 Snowflake's error codes
-- ⬜ `DATEADD`, `DATEDIFF`, `TO_NUMBER`, `LISTAGG` and many other common functions
+- ✅ `DATEADD` and `DATEDIFF` ([date arithmetic](internals/date-arithmetic.md))
+- ⬜ `TO_NUMBER`, `LISTAGG` and many other common functions
 - ✅ Format strings in `TO_CHAR`, `TO_DATE` and `TO_TIMESTAMP` (#355)
 - 🟡 `VARIANT`, `OBJECT` and `ARRAY` columns, `PARSE_JSON`, casts, path access, the constructors, `ARRAY_AGG` and `FLATTEN` ([semi-structured](internals/semi-structured.md), [ADR 0012](adr/0012-semi-structured-values-as-json-text.md)); compared, ordered and grouped as recorded on Snowflake (#425), with about 50 array and object functions; dates, times, timestamps and binary keep their type in a value (#426)
 - ⬜ `TABLE(…)` functions, `PIVOT`, `TOP`, `LIKE ANY`
@@ -195,7 +196,7 @@ Done when the criteria below are met.
 Milestones describe areas, not a strict order. Decided on 2026-12-24:
 
 1. **Wrong answers:** functions marked `differs` in the registry (#384), and every other open issue about a silently wrong result.
-2. **Basic SQL:** common functions, starting with `DATEADD` and `DATEDIFF`. Views and `CREATE TABLE … AS` are done.
+2. **Basic SQL:** common functions, starting with those of dates. Views and `CREATE TABLE … AS` are done.
 3. **The rest of M2,** then `VARIANT` and `FLATTEN`, then transactions and Time Travel.
 4. **M5 to M8.**
 

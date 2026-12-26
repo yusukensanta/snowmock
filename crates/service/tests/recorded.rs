@@ -282,8 +282,10 @@ recorded! {
     binary_variant
     comments
     create_table_as_and_like
+    ctas_typed
     defaults_and_conditions
     delete
+    describe_views
     delete_using
     dml_errors
     identity
@@ -298,15 +300,18 @@ recorded! {
     merge_results
     merge_sources_and_casts
     numbers
+    select_aliases
     select_star
     sums
     scalar_subqueries
     star_arguments
     ungrouped_columns
+    union_by_name
     unique_keys
     update
     update_casts
     update_from
+    view_aliases
     views
     windows_subqueries_and_joins
 }

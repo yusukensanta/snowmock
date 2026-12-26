@@ -339,9 +339,12 @@ impl Rule {
                         return Ok(Transformed::yes(Expr::ScalarFunction(call)));
                     }
                     if self.formats.writes()
-                        && variant::print_arguments(&mut call, schema, &self.formats, |value| {
-                            self.written(value, schema)
-                        })?
+                        && variant::print_arguments(
+                            &mut call,
+                            schema,
+                            (&self.formats, &self.time_zone),
+                            |value| self.written(value, schema),
+                        )?
                     {
                         return Ok(Transformed::yes(Expr::ScalarFunction(call)));
                     }

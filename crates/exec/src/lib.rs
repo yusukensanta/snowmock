@@ -29,7 +29,9 @@ mod cast;
 mod chains;
 mod coerce;
 mod concat;
+mod convert_timezone;
 mod correlated;
+mod date_add;
 mod date_compare;
 mod date_part;
 mod date_trunc;
@@ -51,6 +53,7 @@ mod in_names;
 mod in_order;
 mod inside;
 mod int_args;
+mod interval;
 mod join_order;
 mod lateral_having;
 mod lazy;
@@ -81,6 +84,7 @@ mod session_formats;
 mod set_numbers;
 mod shift;
 mod sized;
+mod stored;
 mod strict_nulls;
 mod sum;
 mod table;
@@ -99,12 +103,14 @@ pub mod variant;
 mod week;
 mod widen;
 mod widths;
+mod zero_funcs;
 
 use std::panic::AssertUnwindSafe;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use arrow::array::timezone::Tz;
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, RecordBatchOptions, new_null_array};
 use arrow::compute::concat_batches;
 use arrow::datatypes::{
@@ -427,14 +433,15 @@ impl Engine {
             let ctx = context(&storage, &tables, &counter, &time)?;
             sequence::register(&ctx, sequences);
             let plan = Plan::new(&ctx, &sql, &time, &[]).await?;
-            Ok((plan, tables, counter, time.formats))
+            let zone = ltz::zone(&time.time_zone).map_err(|e| engine_error(&e))?;
+            Ok((plan, tables, counter, (time.formats, zone)))
         };
         self.run(
             planning,
             plan,
-            |(plan, tables, counter, formats)| async move {
+            |(plan, tables, counter, (formats, zone))| async move {
                 let (schema, batches) = plan.collect().await?;
-                let mut res = result(&schema, &batches, &tables, &formats)?;
+                let mut res = result(&schema, &batches, &tables, (&formats, zone))?;
                 res.scan = counter.stats();
                 Ok(res)
             },
@@ -475,6 +482,36 @@ impl Engine {
             sequence::register(&ctx, sequences);
             let df = plan(&ctx, &sql, &time, &[]).await?;
             columns(df.schema().as_arrow(), &tables)
+        };
+        self.run(planning, plan, |columns| std::future::ready(Ok(columns)))
+    }
+
+    /// The columns that a view of the query `sql` has: as [`Self::describe_as`],
+    /// but only a table's own `NOT NULL` column is `NOT NULL`.
+    ///
+    /// # Errors
+    /// As [`Self::describe`].
+    pub fn describe_view(
+        &self,
+        sql: &str,
+        tables: Vec<TableInput>,
+        time: impl Into<StatementTime>,
+        planning: Planning<impl FnOnce()>,
+    ) -> SfResult<Vec<ResultColumn>> {
+        let (storage, sql, time) = (self.storage.clone(), sql.to_string(), time.into());
+        let sequences = self.sequences.clone();
+        let plan = async move {
+            let counter = Arc::new(ScanCounter::default());
+            let ctx = context(&storage, &tables, &counter, &time)?;
+            sequence::register(&ctx, sequences);
+            let df = plan(&ctx, &sql, &time, &[]).await?;
+            let schema = df.schema().as_arrow();
+            let mut described = columns(schema, &tables)?;
+            for (i, (column, field)) in described.iter_mut().zip(schema.fields()).enumerate() {
+                column.nullable =
+                    field.is_nullable() || !stored::is_table_column(df.logical_plan(), i);
+            }
+            Ok(described)
         };
         self.run(planning, plan, |columns| std::future::ready(Ok(columns)))
     }
@@ -541,12 +578,15 @@ impl Engine {
                     ),
                 ));
             }
-            assign::check_types(
-                positions
-                    .iter()
-                    .filter_map(|&i| target.columns.get(i))
-                    .zip(schema.fields().iter().map(AsRef::as_ref)),
-            )?;
+            let pairs = positions
+                .iter()
+                .filter_map(|&i| target.columns.get(i))
+                .zip(schema.fields().iter().map(AsRef::as_ref));
+            if target.defines {
+                assign::check_defined(pairs)?;
+            } else {
+                assign::check_types(pairs)?;
+            }
             let (schema, batches) = plan.collect().await?;
             let source = concat_batches(&schema, &batches)
                 .map_err(|e| SfError::internal(format!("concat: {e}")))?;
@@ -808,6 +848,7 @@ fn context(
     let (variant_planner, arguments) = variant::planner();
     let mut planners = first_planners(time, &date_part);
     planners.insert(0, variant_planner);
+    planners.insert(0, Arc::new(interval::Planner::new(time)));
     let state = SessionStateBuilder::new()
         .with_config(parser_config().with_extension(arguments))
         .with_expr_planners(planners)
@@ -836,6 +877,10 @@ fn context(
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(branches::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    ctx.register_expr_planner(Arc::new(convert_timezone::Planner::new()))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    ctx.register_expr_planner(Arc::new(date_add::Planner::new(time)))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(encodings::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(text_funcs::Planner::new()))
@@ -855,11 +900,14 @@ fn context(
             time_scale::function(),
             timestamp_scale::function(),
             timestamp_tz::function(),
+            convert_timezone::function(),
             list_cells::function(),
             date_part,
         ])
         .chain(branches::functions())
         .chain(format_funcs::functions())
+        .chain(date_add::functions())
+        .chain([interval::function()])
         .chain(encodings::functions())
         .chain(text_funcs::functions())
         .chain(ltz::functions(&time.time_zone))
@@ -947,22 +995,27 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
 
 /// Functions in place of the engine's that share their names and not their rules.
 fn register_checked(ctx: &mut SessionContext) -> SfResult<()> {
-    let planners: [Arc<dyn ExprPlanner>; 4] = [
+    let planners: [Arc<dyn ExprPlanner>; 5] = [
         Arc::new(names::Planner),
         Arc::new(domains::Planner),
         Arc::new(random::Planner),
         Arc::new(value_windows::Planner),
+        Arc::new(zero_funcs::Planner::new()),
     ];
     for planner in planners {
         ctx.register_expr_planner(planner)
             .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     }
-    for f in domains::functions().chain(regexp::functions()).chain([
-        text_search::ascii(),
-        random::function(),
-        names::function(),
-        concat::like_pattern_function(),
-    ]) {
+    for f in domains::functions()
+        .chain(regexp::functions())
+        .chain(zero_funcs::functions())
+        .chain([
+            text_search::ascii(),
+            random::function(),
+            names::function(),
+            concat::like_pattern_function(),
+        ])
+    {
         SessionContext::register_udf(ctx, f);
     }
     Ok(())
@@ -1257,20 +1310,20 @@ fn result(
     schema: &SchemaRef,
     batches: &[RecordBatch],
     tables: &[TableInput],
-    formats: &SessionFormats,
+    (formats, zone): (&SessionFormats, Tz),
 ) -> SfResult<QueryResult> {
     let columns = columns(schema, tables)?;
     let mut rows = Vec::new();
     for b in batches {
         let values = b.columns().iter();
         let values: Vec<_> = values
-            .map(|column| variant::printed_column(column, formats))
+            .map(|column| variant::printed_column(column, formats, zone))
             .collect::<SfResult<_>>()?;
         for i in 0..b.num_rows() {
             rows.push(
                 values
                     .iter()
-                    .map(|col| value_at(col, i))
+                    .map(|col| value_at(col, i, zone))
                     .collect::<SfResult<Vec<_>>>()?,
             );
         }
@@ -1377,8 +1430,8 @@ fn nanos(unit: TimeUnit, v: i64) -> i128 {
     }
 }
 
-/// One cell as a snowmock value.
-fn value_at(col: &ArrayRef, i: usize) -> SfResult<Value> {
+/// One cell as a snowmock value, for a session with the time zone `zone`.
+fn value_at(col: &ArrayRef, i: usize, zone: Tz) -> SfResult<Value> {
     if col.is_null(i) {
         return Ok(Value::Null);
     }
@@ -1426,7 +1479,7 @@ fn value_at(col: &ArrayRef, i: usize) -> SfResult<Value> {
         }
         DataType::Null => Value::Null,
         t if variant::Kind::of(t).is_some() => {
-            variant::display_at(col, i)?.map_or(Value::Null, Value::Text)
+            variant::display_at(col, i, Some(zone))?.map_or(Value::Null, Value::Text)
         }
         t if timestamp_tz::is_timestamp_tz(t) => {
             let s = col.as_struct();

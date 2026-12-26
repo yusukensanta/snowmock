@@ -1,0 +1,240 @@
+> create or replace table dt(id int not null primary key comment 'key', v varchar(20) default 'x', n number(10,2), b boolean, d date, ts timestamp_ntz(3), va variant, bi binary(10), f float, t time)
+ok
+
+> create or replace view dv as select * from dt
+ok
+
+> create or replace view dv2(a comment 'ca', b) as select id + 1, v || 'x' from dt
+ok
+
+> create or replace view dv3 as select 1 one, 'abc' txt, null nul, id, count(*) over () c, upper(v) u, current_timestamp() now, '' empty from dt
+ok
+
+> describe table dv
+ID NUMBER(38,0) not null
+V VARCHAR(20) null
+N NUMBER(10,2) null
+B BOOLEAN null
+D DATE null
+TS TIMESTAMP_NTZ(3) null
+VA VARIANT null
+BI BINARY(10) null
+F FLOAT null
+T TIME(9) null
+
+> describe view dv
+ID NUMBER(38,0) not null
+V VARCHAR(20) null
+N NUMBER(10,2) null
+B BOOLEAN null
+D DATE null
+TS TIMESTAMP_NTZ(3) null
+VA VARIANT null
+BI BINARY(10) null
+F FLOAT null
+T TIME(9) null
+
+> desc table dv2
+[{"check":null,"comment":"ca","default":null,"expression":null,"kind":"COLUMN","name":"A","null?":"Y","policy name":null,"primary key":"N","privacy domain":null,"type":"NUMBER(38,0)","unique key":"N","write default":null},{"check":null,"comment":null,"default":null,"expression":null,"kind":"COLUMN","name":"B","null?":"Y","policy name":null,"primary key":"N","privacy domain":null,"type":"VARCHAR(21)","unique key":"N","write default":null}]
+
+> desc view dv2
+[{"check":null,"comment":"ca","default":null,"expression":null,"kind":"COLUMN","name":"A","null?":"Y","policy name":null,"primary key":"N","privacy domain":null,"type":"NUMBER(38,0)","unique key":"N","write default":null},{"check":null,"comment":null,"default":null,"expression":null,"kind":"COLUMN","name":"B","null?":"Y","policy name":null,"primary key":"N","privacy domain":null,"type":"VARCHAR(21)","unique key":"N","write default":null}]
+
+> describe table dv3
+ONE NUMBER(1,0) null
+TXT VARCHAR(3) null
+NUL VARCHAR(16777216) null
+ID NUMBER(38,0) not null
+C NUMBER(18,0) null
+U VARCHAR(60) null
+NOW TIMESTAMP_LTZ(9) null
+EMPTY VARCHAR(1) null
+snowmock: ONE NUMBER(38,0) null
+TXT VARCHAR(3) null
+NUL VARCHAR(16777216) null
+ID NUMBER(38,0) not null
+C NUMBER(38,0) null
+U VARCHAR(60) null
+NOW TIMESTAMP_LTZ(9) null
+EMPTY VARCHAR(1) null
+
+> describe table dt
+ID NUMBER(38,0) not null comment key primary key
+V VARCHAR(20) null default 'x'
+N NUMBER(10,2) null
+B BOOLEAN null
+D DATE null
+TS TIMESTAMP_NTZ(3) null
+VA VARIANT null
+BI BINARY(10) null
+F FLOAT null
+T TIME(9) null
+
+> describe view dt
+ID NUMBER(38,0) not null comment key primary key
+V VARCHAR(20) null default 'x'
+N NUMBER(10,2) null
+B BOOLEAN null
+D DATE null
+TS TIMESTAMP_NTZ(3) null
+VA VARIANT null
+BI BINARY(10) null
+F FLOAT null
+T TIME(9) null
+
+> describe table nosuch
+ERR 2003 42S02 SQL compilation error:
+Table 'NOSUCH' does not exist or not authorized.
+
+> describe view nosuch
+ERR 2003 42S02 SQL compilation error:
+View 'NOSUCH' does not exist or not authorized.
+
+> create or replace temporary view dtv as select id from dt
+ok
+
+> describe table dtv
+ID NUMBER(38,0) not null
+
+> alter table dt drop column f
+[{"status":"Statement executed successfully."}]
+
+> describe table dv
+ID NUMBER(38,0) not null
+V VARCHAR(20) null
+N NUMBER(10,2) null
+B BOOLEAN null
+D DATE null
+TS TIMESTAMP_NTZ(3) null
+VA VARIANT null
+BI BINARY(10) null
+F FLOAT null
+T TIME(9) null
+snowmock: ID NUMBER(38,0) not null
+V VARCHAR(20) null
+N NUMBER(10,2) null
+B BOOLEAN null
+D DATE null
+TS TIMESTAMP_NTZ(3) null
+VA VARIANT null
+BI BINARY(10) null
+T TIME(9) null
+
+> drop table dt
+[{"status":"DT successfully dropped."}]
+
+> describe table dv2
+A NUMBER(38,0) null comment ca
+B VARCHAR(21) null
+snowmock: ERR 2037 42601 SQL compilation error:
+Failure during expansion of view 'DV2': SQL compilation error:
+Object '~DT' does not exist or not authorized.
+
+> create or replace table nn(id int not null, k int not null, b boolean not null)
+ok
+
+> create or replace table o(id int not null)
+ok
+
+> create or replace view nv1 as select nn.id, o.id oid, nn.b, not nn.b nb, cast(nn.id as int) ci, cast(nn.id as varchar) cv from nn left join o on nn.id = o.id
+ok
+
+> describe view nv1
+ID NUMBER(38,0) not null
+OID NUMBER(38,0) null
+B BOOLEAN not null
+NB BOOLEAN null
+CI NUMBER(38,0) null
+CV VARCHAR(16777216) null
+
+> create or replace view nv2 as select k, count(*) c, max(id) m from nn group by k
+ok
+
+> describe view nv2
+K NUMBER(38,0) not null
+C NUMBER(18,0) null
+M NUMBER(38,0) null
+snowmock: K NUMBER(38,0) not null
+C NUMBER(38,0) null
+M NUMBER(38,0) null
+
+> create or replace view nv3 as select id from nn union all select id from o
+ok
+
+> describe view nv3
+ID NUMBER(38,0) null
+
+> create or replace view nv4 as with x as (select distinct id, k from nn) select id as a, k from x where k > 1 order by a limit 3
+ok
+
+> describe view nv4
+A NUMBER(38,0) not null
+K NUMBER(38,0) not null
+
+> create or replace view nv5 as select a from nv4
+ok
+
+> describe view nv5
+A NUMBER(38,0) not null
+
+> create or replace view nv7 as select id, row_number() over (order by id) r, coalesce(id, 1) co, id + 1 p from nn qualify r = 1
+ok
+
+> describe view nv7
+ID NUMBER(38,0) not null
+R NUMBER(18,0) null
+CO NUMBER(38,0) null
+P NUMBER(38,0) null
+snowmock: ID NUMBER(38,0) not null
+R NUMBER(38,0) null
+CO NUMBER(38,0) null
+P NUMBER(38,0) null
+
+> create or replace view nv8 as select (select max(id) from o) s, x.id from (select id from nn) x
+ok
+
+> describe view nv8
+S NUMBER(38,0) null
+ID NUMBER(38,0) not null
+
+> describe table nosch.x
+ERR 2003 02000 SQL compilation error:
+Schema 'SNOWMOCK_CLAUDE_DB.NOSCH' does not exist or not authorized.
+
+> create or replace table fl(id int not null, j variant, k int)
+ok
+
+> create or replace view fv1 as select t.id, t.k, f.value, f.index, f.seq from fl t, lateral flatten(input => t.j) f
+ok
+
+> describe view fv1
+ID NUMBER(38,0) not null
+K NUMBER(38,0) null
+VALUE VARIANT null
+INDEX NUMBER(38,0) null
+SEQ NUMBER(38,0) null
+
+> create or replace view fv2 as select t.id, f.value from fl t, lateral flatten(input => t.j, outer => true) f
+ok
+
+> describe view fv2
+ID NUMBER(38,0) not null
+VALUE VARIANT null
+
+> create or replace view fv3 as select id from nn intersect select id from o
+ok
+
+> describe view fv3
+ID NUMBER(38,0) null
+
+> create or replace view fv4 as select id from nn except select id from o
+ok
+
+> describe view fv4
+ID NUMBER(38,0) null
+
+> create or replace view fv5 as select id from nn union select id from o
+ok
+
+> describe view fv5
+ID NUMBER(38,0) null
