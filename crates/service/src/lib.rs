@@ -46,6 +46,7 @@ mod results;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod sample_tests;
+mod scripting;
 mod sequences;
 #[cfg(test)]
 mod session_format_tests;
@@ -148,6 +149,8 @@ struct Session {
     variables: variables::Variables,
     /// The ids of its statements, for `LAST_QUERY_ID`.
     queries: Vec<uuid::Uuid>,
+    /// How many blocks run inside each other.
+    blocks: usize,
     /// The session's transaction, open or not.
     txn: txn::Transaction,
     /// Whether it was closed. A statement that waited for the session then
@@ -334,6 +337,8 @@ pub enum StatementKind {
     CopyInto,
     /// `COPY INTO <location>`.
     Unload,
+    /// A block of Snowflake Scripting.
+    Script,
     /// `GRANT`.
     Grant,
     /// `REVOKE`.
@@ -485,7 +490,7 @@ impl From<SfError> for QueryError {
 /// A bind variable as clients send it: a Snowflake bind type and the value as
 /// text (`None` for NULL), or, for array binding (bulk INSERT), one value per
 /// row.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Bind {
     /// `FIXED`, `REAL`, `TEXT`, `BOOLEAN`, ...
     pub bind_type: String,
@@ -493,6 +498,8 @@ pub struct Bind {
     pub value: Option<String>,
     /// For array binding: the values, one per row.
     pub array: Option<Vec<Option<String>>>,
+    /// For a variable of a block: its value and type, which are used instead.
+    pub(crate) typed: Option<(SfType, Value)>,
 }
 
 impl Bind {
@@ -502,6 +509,7 @@ impl Bind {
             bind_type: bind_type.into(),
             value: value.map(str::to_string),
             array: None,
+            typed: None,
         }
     }
 
@@ -511,11 +519,37 @@ impl Bind {
             bind_type: bind_type.into(),
             value: None,
             array: Some(values),
+            typed: None,
+        }
+    }
+
+    /// The variable of a block with this type and value.
+    pub(crate) fn typed(ty: SfType, value: Value) -> Self {
+        let text = match (&value, ty) {
+            // `IDENTIFIER(:x)` reads it.
+            (Value::Text(text), SfType::Varchar { .. }) => Some(text.clone()),
+            _ => None,
+        };
+        let kind = if matches!(ty, SfType::Varchar { .. }) {
+            "TEXT".to_string()
+        } else {
+            ty.to_string()
+        };
+        Self {
+            typed: Some((ty, value)),
+            ..Self::new(kind, text.as_deref())
         }
     }
 
     /// The column type and value this (scalar) bind stands for.
     fn to_value(&self) -> SfResult<(SfType, Value)> {
+        if let Some((ty, value)) = &self.typed {
+            let own = match value {
+                Value::Text(_) if matches!(ty, SfType::Varchar { .. }) => value.literal_type(),
+                _ => None,
+            };
+            return Ok((own.unwrap_or(*ty), value.clone()));
+        }
         if self.array.is_some() {
             return Err(SfError::not_supported(
                 "array binding outside INSERT ... VALUES",
@@ -716,6 +750,7 @@ impl Service {
             )?,
             variables: variables::Variables::new(),
             queries: Vec::new(),
+            blocks: 0,
             txn: txn::Transaction::default(),
             closed: false,
             temporary: temporary::Temporary::new(&self.temporary),
@@ -867,6 +902,18 @@ impl Service {
         if session.closed {
             return Err(gone_session().into());
         }
+        self.run_in(session, sql, binds, staged_at, mode)
+    }
+
+    /// Runs one statement, of a client or of a block, in a session that is locked.
+    fn run_in(
+        &self,
+        session: &mut Session,
+        sql: &str,
+        binds: &BTreeMap<usize, Bind>,
+        staged_at: Option<&str>,
+        mode: Mode,
+    ) -> Result<QueryOutcome, QueryError> {
         // Staged binds are many, so reading them is part of a large statement.
         // The session first: a statement that waits for the one before it in its session
         // must not take a turn that others could use.
@@ -879,6 +926,9 @@ impl Service {
         let text = immediate::text(sql, binds, &session.variables)
             .map_err(|error| self.failed_early(session, error, mode))?;
         let sql = text.as_deref().unwrap_or(sql);
+        if snowmock_sql::script::is_block(sql) {
+            return self.block(session, sql, mode);
+        }
         // `IDENTIFIER(?)` is a name before the statement is anything else.
         let named = stage_exec::named(sql, binds, &session.variables)
             .map_err(|error| self.failed_early(session, error, mode))?;

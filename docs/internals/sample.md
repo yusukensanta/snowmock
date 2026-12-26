@@ -26,7 +26,7 @@ Recorded on Snowflake 2026-12-26 (#655).
 - A `PIVOT` over `ANY` or a subquery of sampled rows is not supported.
 - A `MERGE` that inserts, with a subquery in `ON`, takes no sample in its source.
 - The size can't come from `GETVARIABLE`, and the seed from no variable.
-- A `WITH` query with a sample that is read twice may be sampled twice.
+- A `WITH` query with a sample without a seed that is read more than once is `SNOWMOCK-0001`; Snowflake samples it once (recorded 2026-12-26).
 
 ## Try it
 

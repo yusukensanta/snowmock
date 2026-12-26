@@ -12,8 +12,8 @@ use std::ops::ControlFlow;
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, JoinConstraint, JoinOperator,
-    Query, Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins,
-    UpdateTableFromKind, Visit, VisitMut, Visitor,
+    Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins, UpdateTableFromKind,
+    Visit, VisitMut, Visitor,
 };
 use sqlparser::tokenizer::Location;
 
@@ -116,42 +116,6 @@ fn calls(tables: &TableWithJoins) -> bool {
     is(&tables.relation) || tables.joins.iter().any(|join| is(&join.relation))
 }
 
-/// Whether `node` has the function anywhere.
-fn has_call(node: &impl Visit) -> bool {
-    struct Find;
-    impl Visitor for Find {
-        type Break = ();
-        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
-            match call_of(factor) {
-                Some(_) => ControlFlow::Break(()),
-                None => ControlFlow::Continue(()),
-            }
-        }
-    }
-    node.visit(&mut Find).is_break()
-}
-
-/// Whether a `WITH` query of `query` is read twice while one of them has the
-/// function: the engine runs such a query for each place, which gives other
-/// values, where Snowflake runs it once (recorded 2026-12-26).
-fn shares_a_query(query: &Query) -> bool {
-    let Some(with) = &query.with else {
-        return false;
-    };
-    if !with.cte_tables.iter().any(|cte| has_call(&*cte.query)) {
-        return false;
-    }
-    let mut reads = vec![0_usize; with.cte_tables.len()];
-    let _ = sqlparser::ast::visit_relations(query, |name| {
-        let name = name.to_string();
-        for (cte, count) in with.cte_tables.iter().zip(&mut reads) {
-            *count += usize::from(cte.alias.name.value.eq_ignore_ascii_case(&name));
-        }
-        ControlFlow::<()>::Continue(())
-    });
-    reads.iter().any(|&count| count > 1)
-}
-
 impl Visitor for Check {
     type Break = SfError;
 
@@ -171,15 +135,6 @@ impl Visitor for Check {
         if found {
             return ControlFlow::Break(SfError::not_supported(
                 "TABLE(GETNEXTVAL(…)) as a source of UPDATE, DELETE or MERGE",
-            ));
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<SfError> {
-        if shares_a_query(query) {
-            return ControlFlow::Break(SfError::not_supported(
-                "TABLE(GETNEXTVAL(…)) in a WITH query of which one is read twice",
             ));
         }
         ControlFlow::Continue(())

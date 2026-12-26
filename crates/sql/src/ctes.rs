@@ -57,6 +57,12 @@ impl<T> Ctes<T> {
         Some(&mut frame.ctes[at])
     }
 
+    /// What is known about the CTE that `query` defines, if it does.
+    pub(crate) fn defined(&mut self, query: &Query) -> Option<&T> {
+        let (frame, at) = self.defined_by(query)?;
+        Some(&frame.ctes[at].known)
+    }
+
     fn defined_by(&mut self, query: &Query) -> Option<(&mut Frame<T>, usize)> {
         let frame = self.0.last_mut()?;
         let mut ctes = frame.ctes.iter();

@@ -276,12 +276,14 @@ macro_rules! recorded {
 }
 
 recorded! {
+    any_value_variant
     array_compact
     binary
     binary_functions
     binary_mixes
     binary_variant
     comments
+    computed_once
     create_table_as_and_like
     ctes
     ctas_typed
@@ -298,6 +300,7 @@ recorded! {
     insert_by_name
     insert_multi
     insert_overwrite_and_truncate
+    insert_values
     json_null
     lateral_further_in
     lateral_having

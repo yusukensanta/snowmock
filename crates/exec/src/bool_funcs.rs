@@ -1,10 +1,8 @@
 //! `EQUAL_NULL`, `BOOLAND`, `BOOLOR`, `BOOLXOR` and `BOOLNOT`.
 //!
 //! `EQUAL_NULL(a, b)` is `a IS NOT DISTINCT FROM b`: `snowmock-sql` writes it as
-//! `a <=> b`, so that it compares values as that does. The planner here counts
-//! the arguments of a call, and refuses a date, time or timestamp beside a
-//! number or a boolean in a `<=>`, where the engine would find no two equal.
-//! The `BOOL…` functions take
+//! `a <=> b`, so that it compares values as that does, and the planner here
+//! counts the arguments of a call. The `BOOL…` functions take
 //! numbers only, no booleans: each argument is the cast to `NUMBER(18,0)`, so
 //! `0.3` is false, and the result is that of `AND`, `OR`, `!=` or `NOT` of
 //! whether they are zero (recorded on Snowflake 2026-12-26,
@@ -13,16 +11,15 @@
 use arrow::datatypes::DataType;
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
-use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr, RawScalarExpr};
+use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
     Cast, ColumnarValue, Expr, ExprSchemable, Operator, ScalarFunctionArgs, ScalarUDF,
     ScalarUDFImpl, Signature, TypeSignature, Volatility, binary_expr,
 };
-use datafusion::sql::sqlparser::ast::BinaryOperator;
 use snowmock_core::SfError;
 
 use crate::variant::Kind;
-use crate::{args, iff, mixed_bytes};
+use crate::{args, iff};
 
 /// The names and how many arguments each takes.
 const NAMES: [(&str, usize); 5] = [
@@ -75,30 +72,6 @@ impl ScalarUDFImpl for Named {
 pub(crate) struct Planner;
 
 impl ExprPlanner for Planner {
-    /// `a <=> b`, which `EQUAL_NULL` is written as.
-    fn plan_binary_op(
-        &self,
-        expr: RawBinaryExpr,
-        schema: &DFSchema,
-    ) -> Result<PlannerResult<RawBinaryExpr>> {
-        if expr.op == BinaryOperator::Spaceship {
-            // A type that can't be told yet is left to the engine.
-            let ty = |e: &Expr| e.get_type(schema).unwrap_or(DataType::Null);
-            let temporal = |t: &DataType| {
-                matches!(
-                    t,
-                    DataType::Date32 | DataType::Time64(_) | DataType::Timestamp(..)
-                )
-            };
-            let plain = |t: &DataType| t.is_numeric() || *t == DataType::Boolean;
-            let (left, right) = (ty(&expr.left), ty(&expr.right));
-            if (temporal(&left) && plain(&right)) || (plain(&left) && temporal(&right)) {
-                return Err(mixed_bytes::unlike(&expr.left, &expr.right, schema)?);
-            }
-        }
-        Ok(PlannerResult::Original(expr))
-    }
-
     fn plan_scalar(
         &self,
         expr: RawScalarExpr,

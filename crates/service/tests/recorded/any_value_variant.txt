@@ -1,0 +1,8 @@
+> SELECT TYPEOF(ANY_VALUE(v)) a, TO_JSON(ANY_VALUE(v:a)) b, TO_JSON(ANY_VALUE(o)) c, TO_JSON(ANY_VALUE(arr)) d, ANY_VALUE(v:a)::INT e FROM (SELECT PARSE_JSON('{"a":1}') v, OBJECT_CONSTRUCT('k',1) o, ARRAY_CONSTRUCT(1) arr UNION ALL SELECT PARSE_JSON('{"a":1}'), OBJECT_CONSTRUCT('k',1), ARRAY_CONSTRUCT(1))
+[{"A":"OBJECT","B":"1","C":"{\"k\":1}","D":"[1]","E":1}]
+
+> SELECT g, TO_JSON(ANY_VALUE(v)) a FROM (SELECT column1 g, PARSE_JSON(column2) v FROM VALUES (1,'null'),(2,NULL),(3,'"x"')) GROUP BY g, v ORDER BY g
+[{"A":"null","G":1},{"A":null,"G":2},{"A":"\"x\"","G":3}]
+
+> SELECT g, TO_JSON(ANY_VALUE(v) OVER (PARTITION BY g)) w FROM (SELECT column1 g, PARSE_JSON(column2) v FROM VALUES (1,'null'),(2,NULL),(3,'"x"')) ORDER BY g
+[{"G":1,"W":"null"},{"G":2,"W":null},{"G":3,"W":"\"x\""}]
