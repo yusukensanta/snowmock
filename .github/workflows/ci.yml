@@ -38,6 +38,7 @@ jobs:
       dbt: ${{ steps.filter.outputs.dbt }}
       jdbc: ${{ steps.filter.outputs.jdbc }}
       go: ${{ steps.filter.outputs.go }}
+      snowcli: ${{ steps.filter.outputs.snowcli }}
       docker-tools: ${{ steps.filter.outputs.docker-tools }}
       release-watch: ${{ steps.filter.outputs.release-watch }}
       # A release-please PR only bumps versions and the changelog: its code is
@@ -71,6 +72,9 @@ jobs:
             python:
               - '.github/workflows/ci.yml'
               - 'clients/python/**'
+            snowcli:
+              - '.github/workflows/ci.yml'
+              - 'clients/snowcli/**'
             dbt:
               - '.github/workflows/ci.yml'
               - 'clients/dbt/**'
@@ -204,7 +208,7 @@ jobs:
       && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.node == 'true'
       || needs.changes.outputs.terraform == 'true' || needs.changes.outputs.python == 'true'
       || needs.changes.outputs.jdbc == 'true' || needs.changes.outputs.go == 'true'
-      || needs.changes.outputs.dbt == 'true'))
+      || needs.changes.outputs.dbt == 'true' || needs.changes.outputs.snowcli == 'true'))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -266,6 +270,29 @@ jobs:
           terraform_wrapper: false
       - run: ./run.sh
         working-directory: clients/terraform
+        env:
+          SNOWMOCK_BIN: ${{ github.workspace }}/bin/snowmock
+
+  # The Snowflake CLI (`snow`), unmodified, against snowmock (#878).
+  e2e-snowcli:
+    needs: [changes, build]
+    if: >-
+      github.event_name == 'workflow_dispatch' || (needs.changes.outputs.release != 'true'
+      && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.snowcli == 'true'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: snowmock-bin, path: bin }
+      - run: chmod +x bin/snowmock  # artifacts don't keep the executable bit
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          working-directory: clients/snowcli
+      - run: uv sync --locked
+        working-directory: clients/snowcli
+      - run: uv run pytest
+        working-directory: clients/snowcli
         env:
           SNOWMOCK_BIN: ${{ github.workspace }}/bin/snowmock
 

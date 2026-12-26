@@ -1328,6 +1328,22 @@ fn undrop(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
 }
 
 fn describe(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
+    // `DESCRIBE DATABASE ROLE r` is about a database role.
+    let role = c.word_at(1).as_deref() == Some("ROLE") && c.word_at(2).is_some();
+    let container = if c.eat(&["SCHEMA"]) {
+        Some(true)
+    } else if !role && c.eat(&["DATABASE"]) {
+        Some(false)
+    } else {
+        None
+    };
+    if let Some(schema) = container {
+        return Some((|| {
+            let name = name(c, if schema { 2 } else { 1 })?;
+            end(c)?;
+            Ok(Compiled::DescribeContainer { schema, name })
+        })());
+    }
     let ty = match type_after(c, Verb::Describe)? {
         Ok(ty) => ty,
         Err(e) => return Some(Err(e)),
