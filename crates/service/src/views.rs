@@ -841,12 +841,12 @@ mod tests {
             rows(&svc, &token, "select * from lit"),
             ["a' , note from orders --"; 2]
         );
-        // DESCRIBE shows the text, as written.
-        let described = run(&svc, &token, "describe view quote");
+        // SHOW VIEWS has the text, as written.
+        let described = run(&svc, &token, "show views like 'quote'");
         assert!(
             described.rows.iter().any(|row| row
                 .iter()
-                .any(|value| cell(value) == "as select 'it''s' as a")),
+                .any(|value| cell(value).ends_with("as select 'it''s' as a"))),
             "{:?}",
             described.rows
         );

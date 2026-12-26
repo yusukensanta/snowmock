@@ -710,6 +710,9 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     })())
 }
 
+/// A name in a view's column list, and its comment.
+type ListedColumn = (String, Option<String>);
+
 /// The column names, with their comments, and the query text of a view, from the definition that
 /// `CREATE VIEW` kept: `[(<column> [COMMENT '<text>'], ...)] [COMMENT = '<text>']
 /// [COPY GRANTS] AS <query>`. `COPY GRANTS` changes nothing where there are
@@ -718,7 +721,7 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
 /// # Errors
 /// `SNOWMOCK-0001` for any other clause (a policy, a tag), `001003` when
 /// there is no query.
-pub(crate) fn view_parts(definition: &str) -> SfResult<(Vec<(String, Option<String>)>, String)> {
+pub(crate) fn view_parts(definition: &str) -> SfResult<(Vec<ListedColumn>, String)> {
     let (tokens, spans): (Vec<Token>, Vec<Span>) = Tokenizer::new(&SnowflakeDialect {}, definition)
         .tokenize_with_location()
         .map_err(|e| syntax(&e.to_string()))?

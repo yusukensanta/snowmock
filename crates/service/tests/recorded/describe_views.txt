@@ -196,3 +196,7 @@ ok
 > describe view nv8
 S NUMBER(38,0) null
 ID NUMBER(38,0) not null
+
+> describe table nosch.x
+ERR 2003 02000 SQL compilation error:
+Schema 'SNOWMOCK_CLAUDE_DB.NOSCH' does not exist or not authorized.

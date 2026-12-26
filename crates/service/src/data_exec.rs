@@ -492,6 +492,7 @@ impl CatalogExec<'_> {
         }
         let full = [d, s, t];
         let Some(view) = views::object(self.store, &full)? else {
+            self.require_schema(&full[0], &full[1])?;
             return Err(SfError::new(
                 "002003",
                 "42S02",
