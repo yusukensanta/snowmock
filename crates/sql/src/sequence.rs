@@ -159,7 +159,12 @@ fn renamed(has: bool, alias: Option<&TableAlias>) -> bool {
 
 /// The table functions that are known to have no column `NEXTVAL`. Another
 /// one, such as `RESULT_SCAN`, can have it.
-const WITHOUT_NEXTVAL: &[&str] = &["GENERATOR", "FLATTEN", "SPLIT_TO_TABLE"];
+const WITHOUT_NEXTVAL: &[&str] = &[
+    "GENERATOR",
+    "FLATTEN",
+    "SPLIT_TO_TABLE",
+    "STRTOK_SPLIT_TO_TABLE",
+];
 
 /// The canonical text of an identifier.
 fn canonical(id: &Ident) -> String {

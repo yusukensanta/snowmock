@@ -37,7 +37,7 @@ use crate::timestamp_tz::is_timestamp_tz;
 
 use super::arrays::invalid_types;
 use super::json::{self, Duplicates, Json, Number};
-use super::typed::{self, Typed};
+use super::typed::Typed;
 use super::{Kind, failed_cast, text_at};
 
 pub(super) const PARSE_JSON: &str = "parse_json";
@@ -122,7 +122,8 @@ pub(super) fn scalar_call(value: Expr, target: &str) -> Expr {
     call(Which::Scalar, vec![value, lit(target), lit(DEFAULT_ZONE)])
 }
 
-/// `value`, a `TIMESTAMP_LTZ`, as a `VARIANT` that is printed in `zone`.
+/// `value`, a `TIMESTAMP_LTZ`, as a `VARIANT` that is printed in `zone`; of a
+/// semi-structured value, every `TIMESTAMP_LTZ` in it.
 pub(super) fn ltz_call(value: Expr, zone: &str) -> Expr {
     call(Which::Ltz, vec![value, lit(zone)])
 }
@@ -138,13 +139,10 @@ pub(super) fn to_variant_call(value: Expr) -> Expr {
 }
 
 /// Gives a call of `snowmock_variant_scalar` the session's time zone, which a
-/// number read as a timestamp needs. Whether that changed it.
+/// number read as a timestamp and the text of a `TIMESTAMP_LTZ` need. Whether
+/// that changed it.
 pub(super) fn set_zone(f: &mut ScalarFunction, zone: &str) -> bool {
-    let timestamp = matches!(
-        constant_text(f.args.get(1).and_then(Expr::as_literal)),
-        Some("TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" | "TIMESTAMP_TZ")
-    );
-    if f.func.name() != SCALAR || !timestamp || f.args.len() != 3 {
+    if f.func.name() != SCALAR || f.args.len() != 3 {
         return false;
     }
     let zone = lit(zone);
@@ -437,7 +435,7 @@ fn plain(v: f64) -> String {
 }
 
 /// `100046`: a number that no `NUMBER` holds.
-fn out_of_range(number: Number) -> SfError {
+pub(super) fn out_of_range(number: Number) -> SfError {
     let shown = match number {
         Number::Double(v) => crate::as_text::float(v),
         fixed @ Number::Fixed { .. } => fixed.text(),
@@ -526,7 +524,7 @@ pub(super) fn read_as(
     let texts = texts(from, |v| {
         // Only a value that becomes text is written in a format.
         let v = match target {
-            "VARCHAR" => v.printed(storing.formats())?,
+            "VARCHAR" => v.printed(storing.formats(), storing.zone())?,
             _ => v,
         };
         let Some(text) = scalar(v, target, storing.zone(), format)? else {
@@ -556,7 +554,13 @@ pub(super) fn read_as(
 
 /// The text of `value` for a cast to `target` (`None`: SQL NULL). A date or
 /// time is read in the session's `format`, if it has one.
-fn scalar(value: Json, target: &str, zone: Tz, format: Option<&str>) -> SfResult<Option<String>> {
+fn scalar(
+    mut value: Json,
+    target: &str,
+    zone: Tz,
+    format: Option<&str>,
+) -> SfResult<Option<String>> {
+    value.show_in(zone);
     if let (Json::String(text), Some(target_kind), Some(format)) =
         (&value, temporal(target), format)
     {
@@ -704,12 +708,22 @@ impl ScalarUDFImpl for Function {
             duplicates(args.scalar_arguments.get(1).copied().flatten())?;
         }
         let ty = match self.which {
-            Which::ParseJson | Which::Cell | Which::Ltz => Kind::Variant.data_type(),
+            Which::Ltz => {
+                let own = args
+                    .arg_fields
+                    .first()
+                    .and_then(|f| Kind::of(f.data_type()));
+                own.unwrap_or(Kind::Variant).data_type()
+            }
+            Which::ParseJson | Which::Cell => Kind::Variant.data_type(),
             Which::To(kind) => kind.data_type(),
             Which::ToJson | Which::Scalar => DataType::Utf8,
         };
         // A cast to an OBJECT or ARRAY and PARSE_JSON can make a NULL.
-        let keeps = matches!(self.which, Which::To(Kind::Variant) | Which::ToJson);
+        let keeps = matches!(
+            self.which,
+            Which::To(Kind::Variant) | Which::ToJson | Which::Ltz
+        );
         let nullable = !keeps || args.arg_fields.iter().any(|f| f.is_nullable());
         Ok(Arc::new(Field::new(self.name(), ty, nullable)))
     }
@@ -755,16 +769,17 @@ impl ScalarUDFImpl for Function {
                         .collect::<StringArray>(),
                 ) as ArrayRef
             }
+            Which::Ltz if no_ltz(&array) => array,
             Which::Ltz => {
                 let zone = crate::ltz::zone(constant_text(option.as_ref()).unwrap_or("UTC"))?;
-                let rows = values(&array).map_err(sf)?.into_iter().map(|v| match v {
-                    Some(Json::Typed(Typed::Ltz(at, _))) => {
-                        let offset = typed::offset(at, zone).unwrap_or_default();
-                        Some(Json::Typed(Typed::Ltz(at, offset)))
-                    }
-                    v => v,
+                let rows = values(&array).map_err(sf)?.into_iter().map(|v| {
+                    v.map(|mut v| {
+                        v.show_in(zone);
+                        v.stored()
+                    })
                 });
-                Kind::Variant.column(rows.map(|v| v.map(|v| v.stored())).collect())
+                let kind = Kind::of(array.data_type()).unwrap_or(Kind::Variant);
+                kind.column(rows.collect())
             }
             Which::Scalar => {
                 let zone = match args.args.get(2) {
@@ -783,6 +798,15 @@ impl ScalarUDFImpl for Function {
             }
         };
         Ok(ColumnarValue::Array(out))
+    }
+}
+
+/// Whether no value of a semi-structured column has a `TIMESTAMP_LTZ`, known
+/// without reading the values: `@l` starts one in the stored text.
+fn no_ltz(array: &ArrayRef) -> bool {
+    Kind::of(array.data_type()).is_some() && {
+        let texts = array.as_struct().column(0).as_string::<i32>();
+        !texts.iter().flatten().any(|text| text.contains("@l"))
     }
 }
 

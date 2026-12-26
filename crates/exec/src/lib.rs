@@ -107,6 +107,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use arrow::array::timezone::Tz;
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, RecordBatchOptions, new_null_array};
 use arrow::compute::concat_batches;
 use arrow::datatypes::{
@@ -429,14 +430,15 @@ impl Engine {
             let ctx = context(&storage, &tables, &counter, &time)?;
             sequence::register(&ctx, sequences);
             let plan = Plan::new(&ctx, &sql, &time, &[]).await?;
-            Ok((plan, tables, counter, time.formats))
+            let zone = ltz::zone(&time.time_zone).map_err(|e| engine_error(&e))?;
+            Ok((plan, tables, counter, (time.formats, zone)))
         };
         self.run(
             planning,
             plan,
-            |(plan, tables, counter, formats)| async move {
+            |(plan, tables, counter, (formats, zone))| async move {
                 let (schema, batches) = plan.collect().await?;
-                let mut res = result(&schema, &batches, &tables, &formats)?;
+                let mut res = result(&schema, &batches, &tables, (&formats, zone))?;
                 res.scan = counter.stats();
                 Ok(res)
             },
@@ -1262,20 +1264,20 @@ fn result(
     schema: &SchemaRef,
     batches: &[RecordBatch],
     tables: &[TableInput],
-    formats: &SessionFormats,
+    (formats, zone): (&SessionFormats, Tz),
 ) -> SfResult<QueryResult> {
     let columns = columns(schema, tables)?;
     let mut rows = Vec::new();
     for b in batches {
         let values = b.columns().iter();
         let values: Vec<_> = values
-            .map(|column| variant::printed_column(column, formats))
+            .map(|column| variant::printed_column(column, formats, zone))
             .collect::<SfResult<_>>()?;
         for i in 0..b.num_rows() {
             rows.push(
                 values
                     .iter()
-                    .map(|col| value_at(col, i))
+                    .map(|col| value_at(col, i, zone))
                     .collect::<SfResult<Vec<_>>>()?,
             );
         }
@@ -1382,8 +1384,8 @@ fn nanos(unit: TimeUnit, v: i64) -> i128 {
     }
 }
 
-/// One cell as a snowmock value.
-fn value_at(col: &ArrayRef, i: usize) -> SfResult<Value> {
+/// One cell as a snowmock value, for a session with the time zone `zone`.
+fn value_at(col: &ArrayRef, i: usize, zone: Tz) -> SfResult<Value> {
     if col.is_null(i) {
         return Ok(Value::Null);
     }
@@ -1431,7 +1433,7 @@ fn value_at(col: &ArrayRef, i: usize) -> SfResult<Value> {
         }
         DataType::Null => Value::Null,
         t if variant::Kind::of(t).is_some() => {
-            variant::display_at(col, i)?.map_or(Value::Null, Value::Text)
+            variant::display_at(col, i, Some(zone))?.map_or(Value::Null, Value::Text)
         }
         t if timestamp_tz::is_timestamp_tz(t) => {
             let s = col.as_struct();
