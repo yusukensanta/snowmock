@@ -14,7 +14,7 @@ use std::io::Write as _;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float64Array,
+    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array,
     RecordBatch, StringArray, Time32MillisecondArray, TimestampMillisecondArray,
 };
 use arrow::datatypes::{Field, Schema};
@@ -489,16 +489,19 @@ fn rescaled(unscaled: i128, from: u8, to: u8) -> SfResult<i128> {
         .ok_or_else(|| write_error(format!("NUMBER of scale {from} in a column of scale {to}")))
 }
 
-/// One column of a Parquet file. Times and timestamps have milliseconds, as
-/// Snowflake writes them whatever their scale is; semi-structured values are
-/// text.
+/// One column of a Parquet file. Snowflake writes a `FLOAT` as a 32-bit one,
+/// and times and timestamps with milliseconds whatever their scale is, cut
+/// towards 1970 (recorded 2026-12-26). Semi-structured values are text.
 fn parquet_column<'a>(
     values: impl Iterator<Item = &'a Value>,
     ty: SfType,
     time_zone: &str,
 ) -> SfResult<ArrayRef> {
     let wrong = |v: &Value| write_error(format!("{v:?} in a column of type {ty}"));
-    let millis = |nanos: i128| i64::try_from(nanos.div_euclid(1_000_000)).map_err(write_error);
+    let millis = |nanos: i128| i64::try_from(nanos / 1_000_000).map_err(write_error);
+    // The nearest one; out of range is infinite.
+    #[allow(clippy::cast_possible_truncation)]
+    let single = |f: f64| f as f32;
     // One arm for each kind of column; NULL is the same in all of them.
     macro_rules! array {
         ($array:ty, $($pattern:pat => $value:expr),+ $(,)?) => {
@@ -517,7 +520,7 @@ fn parquet_column<'a>(
                 .with_precision_and_scale(precision, i8::try_from(scale).map_err(write_error)?)
                 .map_err(write_error)?,
         ),
-        SfType::Float => Arc::new(array!(Float64Array, Value::Float(f) => Ok(*f))),
+        SfType::Float => Arc::new(array!(Float32Array, Value::Float(f) => Ok(single(*f)))),
         SfType::Boolean => Arc::new(array!(BooleanArray, Value::Boolean(b) => Ok(*b))),
         SfType::Date => Arc::new(array!(Date32Array, Value::Date(days) => Ok(*days))),
         SfType::Time { .. } => Arc::new(array!(
@@ -573,6 +576,9 @@ mod tests {
     use super::*;
 
     const UTC: &str = "UTC";
+
+    use arrow::array::AsArray;
+    use arrow::datatypes::{Float32Type, TimestampMillisecondType};
 
     fn csv() -> CsvFormat {
         CsvFormat {
@@ -834,6 +840,39 @@ mod tests {
             let e = files(&columns, &[], &json, false, 1000).unwrap_err();
             assert_eq!(e.code, "000002");
         }
+    }
+
+    /// Recorded on Snowflake on 2026-12-26: a `FLOAT` is a 32-bit one in a
+    /// Parquet file, and a timestamp is cut to milliseconds towards 1970.
+    #[test]
+    fn parquet_loses_what_snowflake_loses() {
+        let parquet = FileType::Parquet { snappy: true };
+        let columns = [
+            ("F", SfType::Float),
+            ("BIG", SfType::Float),
+            ("TS", SfType::TimestampNtz { scale: 9 }),
+        ];
+        let rows = [
+            vec![
+                Value::Float(0.1),
+                Value::Float(1e300),
+                Value::TimestampNtz(-1),
+            ],
+            vec![
+                Value::Float(123_456_789.123_456_79),
+                Value::Float(-1e39),
+                Value::TimestampNtz(1_999_999),
+            ],
+        ];
+        let written = files(&columns, &rows, &parquet, true, u64::MAX).unwrap();
+        let batches =
+            snowmock_storage::stage::read_parquet(written[0].bytes.clone(), false).unwrap();
+        let floats = |at: usize| batches[0].column(at).as_primitive::<Float32Type>().values();
+        assert_eq!(floats(0), &[0.1_f32, 123_456_792.0]);
+        assert_eq!(floats(1), &[f32::INFINITY, f32::NEG_INFINITY]);
+        let ts = batches[0].column(2);
+        let ts = ts.as_primitive::<TimestampMillisecondType>();
+        assert_eq!(ts.values(), &[0, 1]);
     }
 
     #[test]

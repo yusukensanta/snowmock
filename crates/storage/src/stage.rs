@@ -21,9 +21,10 @@
 
 use std::sync::Arc;
 
-use arrow::array::RecordBatch;
+use arrow::array::{RecordBatch, RecordBatchOptions};
+use arrow::datatypes::{DataType, Schema, SchemaRef};
 use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
-use parquet::basic::{LogicalType, TimeUnit};
+use parquet::basic::{ConvertedType, LogicalType, TimeUnit};
 
 use futures::TryStreamExt;
 use md5::{Digest, Md5};
@@ -344,16 +345,56 @@ impl StageStore {
     }
 }
 
-/// The rows of a staged Parquet file, as Arrow record batches. `None` when
-/// the bytes are not a Parquet file.
+/// The rows of a staged Parquet file, as Arrow record batches. Without
+/// `logical_types` (`USE_LOGICAL_TYPE`), a timestamp that has only the older
+/// annotation, as Snowflake writes it, is the wall clock that it holds and not
+/// an instant (recorded 2026-12-26). `None` when the bytes are not a Parquet
+/// file.
 #[must_use]
-pub fn read_parquet(bytes: Vec<u8>) -> Option<Vec<RecordBatch>> {
-    ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes))
-        .ok()?
-        .build()
-        .ok()?
+pub fn read_parquet(bytes: Vec<u8>, logical_types: bool) -> Option<Vec<RecordBatch>> {
+    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).ok()?;
+    let schema = typed_schema(&builder, logical_types);
+    let batches = builder.build().ok()?.collect::<Result<Vec<_>, _>>().ok()?;
+    batches
+        .into_iter()
+        .map(|batch| {
+            let columns = batch.columns().iter().zip(schema.fields());
+            let columns = columns
+                .map(|(column, field)| arrow::compute::cast(column, field.data_type()))
+                .collect::<Result<Vec<_>, _>>()?;
+            // Also for a file without columns, which has rows all the same.
+            let rows = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+            RecordBatch::try_new_with_options(schema.clone(), columns, &rows)
+        })
         .collect::<Result<Vec<_>, _>>()
         .ok()
+}
+
+/// The Arrow schema of the file of `builder` as [`read_parquet`] reads it.
+fn typed_schema(
+    builder: &ParquetRecordBatchReaderBuilder<bytes::Bytes>,
+    logical_types: bool,
+) -> SchemaRef {
+    let schema = builder.schema();
+    let written = builder.parquet_schema().root_schema().get_fields();
+    let fields = schema.fields().iter().zip(written).map(|(field, written)| {
+        let older = written.is_primitive()
+            && written.get_basic_info().logical_type_ref().is_none()
+            && matches!(
+                written.get_basic_info().converted_type(),
+                ConvertedType::TIMESTAMP_MILLIS | ConvertedType::TIMESTAMP_MICROS
+            );
+        match field.data_type() {
+            DataType::Timestamp(unit, Some(_)) if older && !logical_types => Arc::new(
+                field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(DataType::Timestamp(*unit, None)),
+            ),
+            _ => field.clone(),
+        }
+    });
+    Arc::new(Schema::new(fields.collect::<Vec<_>>()))
 }
 
 /// The rows of a staged Parquet file for reading them as values: as the file
@@ -379,12 +420,13 @@ pub fn read_parquet_values(bytes: Vec<u8>) -> Option<(Vec<RecordBatch>, Vec<bool
     Some((rows, numbers))
 }
 
-/// The columns of a staged Parquet file, as an Arrow schema. `None` when the
-/// bytes are not a Parquet file.
+/// The columns of a staged Parquet file, as an Arrow schema, with the types
+/// that [`read_parquet`] reads them as. `None` when the bytes are not a Parquet
+/// file.
 #[must_use]
-pub fn parquet_schema(bytes: Vec<u8>) -> Option<arrow::datatypes::SchemaRef> {
-    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).ok()?;
-    Some(reader.schema().clone())
+pub fn parquet_schema(bytes: Vec<u8>, logical_types: bool) -> Option<SchemaRef> {
+    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).ok()?;
+    Some(typed_schema(&builder, logical_types))
 }
 
 /// `batch` as the bytes of a Parquet file.
@@ -628,14 +670,14 @@ mod tests {
         ];
         let batch = RecordBatch::try_from_iter(columns).unwrap();
         let bytes = write_parquet(&batch).unwrap();
-        assert_eq!(read_parquet(bytes).unwrap(), vec![batch.clone()]);
+        assert_eq!(read_parquet(bytes, false).unwrap(), vec![batch.clone()]);
         assert_eq!(
-            parquet_schema(write_parquet(&batch).unwrap()),
+            parquet_schema(write_parquet(&batch).unwrap(), false),
             Some(batch.schema())
         );
-        assert_eq!(parquet_schema(b"1,2\n".to_vec()), None);
-        assert_eq!(read_parquet(b"1,2\n".to_vec()), None);
-        assert_eq!(read_parquet(Vec::new()), None);
+        assert_eq!(parquet_schema(b"1,2\n".to_vec(), false), None);
+        assert_eq!(read_parquet(b"1,2\n".to_vec(), false), None);
+        assert_eq!(read_parquet(Vec::new(), false), None);
     }
 
     #[test]

@@ -33,3 +33,14 @@ def test_fractions_of_a_second_before_1970(conn):
     assert tz == want.replace(tzinfo=dt.timezone(dt.timedelta(hours=1)))
     assert ltz == want.replace(tzinfo=dt.timezone.utc)
     assert last == dt.datetime(1969, 12, 31, 23, 59, 59, 500000)
+
+
+def test_a_statement_has_parameters_of_its_own(conn):
+    cur = conn.cursor()
+    cur.execute("alter session set timezone = 'UTC'")
+    sql = "select '2024-05-17 23:30:00 +0000'::timestamp_tz::timestamp_ltz::varchar"
+    cur.execute(sql, statement_parameters={"TIMEZONE": "Asia/Tokyo"})
+    assert cur.fetchone() == ("2024-05-18 08:30:00.000 +0900",)
+    cur.execute(sql)
+    assert cur.fetchone() == ("2024-05-17 23:30:00.000 Z",)
+    cur.execute("alter session unset timezone")

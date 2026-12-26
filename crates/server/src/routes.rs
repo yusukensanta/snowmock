@@ -155,14 +155,24 @@ pub(crate) async fn query(
     // describeOnly: drivers preparing a statement (executemany, prepared
     // statements) want its result shape and arrayBindSupported, not a run.
     let describe_only = req.describe_only;
+    let sent: Vec<_> = req.parameters.into_iter().collect();
+    let parameters = wire::parameter_texts(&sent);
     let outcome = tokio::task::spawn_blocking(move || {
-        if describe_only {
-            service.describe(&token, &sql, &binds)
-        } else if let Some(location) = req.bind_stage {
-            service.execute_with_staged_binds(&token, &sql, &location)
+        // A describe-only request has no use for staged binds.
+        let staged = req.bind_stage.filter(|_| !describe_only);
+        let binds = if staged.is_some() {
+            std::collections::BTreeMap::new()
         } else {
-            service.execute_with_binds(&token, &sql, &binds)
-        }
+            binds
+        };
+        service.execute_request(
+            &token,
+            &sql,
+            &binds,
+            staged.as_deref(),
+            describe_only,
+            &parameters,
+        )
     })
     .await;
     let outcome = match outcome {

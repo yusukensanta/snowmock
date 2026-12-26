@@ -1,0 +1,109 @@
+> create table ~t (a int)
+ok
+
+> insert into ~t values (1),(2),(3)
+[{"#rows inserted":3}]
+
+> select 1 except distinct select 2
+ERR 1003 42000 SQL compilation error:
+syntax error unexpected 'DISTINCT'.
+
+> select 1 intersect distinct select 2
+ERR 1003 42000 SQL compilation error:
+syntax error unexpected 'DISTINCT'.
+
+> select 1 minus distinct select 2
+ERR 1003 42000 SQL compilation error:
+syntax error unexpected 'DISTINCT'.
+
+> select 1 minus by name select 2
+ERR 1003 42000 SQL compilation error:
+syntax error unexpected 'BY'.
+
+> select 1 union distinct select 2 order by 1
+[{"1":1},{"1":2}]
+
+> insert into ~t values (1) limit all
+ERR 1003 42000 SQL compilation error:
+syntax error: limit
+
+> select a from ~t limit all
+ERR 1003 42000 SQL compilation error:
+syntax error: all
+
+> select a from ~t order by a offset 1 limit 1
+ERR 1003 42000 SQL compilation error:
+syntax error: limit
+
+> select a from ~t order by a offset 1
+ERR 1003 42000 SQL compilation error:
+syntax error unexpected '<EOF>'.
+
+> select a from ~t order by a offset 1 rows
+ERR 1003 42000 SQL compilation error:
+syntax error unexpected '<EOF>'.
+
+> select * from (select a from ~t order by a offset 1)
+ERR 1003 42000 SQL compilation error:
+syntax error unexpected '<EOF>'.
+
+> with c as (select a from ~t offset 1) select * from c
+ERR 1003 42000 SQL compilation error:
+syntax error unexpected '<EOF>'.
+
+> delete from ~t where a in (select 1 offset 1)
+ERR 1003 42000 SQL compilation error:
+syntax error unexpected '<EOF>'.
+
+> select a from ~t order by a limit 2 offset 1 rows
+ERR 1003 42000 SQL compilation error:
+syntax error unexpected 'rows'.
+
+> select a from ~t order by a fetch 2 offset 1
+ERR 1003 42000 SQL compilation error:
+syntax error: offset
+
+> select a from ~t order by a fetch first 2 rows only offset 1
+ERR 1003 42000 SQL compilation error:
+syntax error: offset
+
+> select a from ~t order by a limit null offset 1
+[{"A":2},{"A":3}]
+
+> select a from ~t order by a offset 1 rows fetch next 1 rows only
+[{"A":2}]
+
+> select trim(from '  z  ')
+ERR 1003 42000 SQL compilation error:
+syntax error: from
+
+> select trim(from x) from (select '  z  ' x)
+ERR 1003 42000 SQL compilation error:
+syntax error: from
+
+> select a from ~t order by a fetch ''
+[{"A":1},{"A":2},{"A":3}]
+
+> select a from ~t order by a fetch $$$$
+[{"A":1},{"A":2},{"A":3}]
+
+> select a from ~t order by a offset '' fetch ''
+[{"A":1},{"A":2},{"A":3}]
+
+> select a from ~t order by a fetch 1.5
+[{"A":1}]
+
+> select a from ~t order by a offset 1.5 fetch 1
+[{"A":2}]
+
+> select a from ~t order by a fetch 0.9
+[]
+
+> select a from ~t order by a fetch 2.9
+[{"A":1},{"A":2}]
+
+> select a from ~t order by a limit 1.9
+[{"A":1}]
+
+> select a from ~t order by a limit ''
+[{"A":1},{"A":2},{"A":3}]

@@ -25,6 +25,8 @@ mod average;
 mod bitwise;
 mod block_function;
 mod bool_funcs;
+mod boolean_casts;
+mod boolean_text;
 mod branches;
 mod by_row;
 mod byte_funcs;
@@ -92,6 +94,7 @@ mod null_args;
 mod number_format;
 mod number_funcs;
 mod number_text;
+mod number_write;
 mod on_subqueries;
 mod order_by_all;
 mod outer_refs;
@@ -1337,6 +1340,8 @@ async fn plan(
         .and_then(plan_widths::widest)
         .and_then(coerce::rewrite)
         .and_then(as_text::byte_lengths)
+        .and_then(boolean_casts::rewrite)
+        .and_then(boolean_text::rewrite)
         .and_then(|p| {
             // Before the next step, which can add the engine's implied casts.
             comparisons::check(&p)?;
