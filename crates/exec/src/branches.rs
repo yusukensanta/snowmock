@@ -37,6 +37,13 @@ use crate::widths::{self, Rule, Width};
 /// The name of the function the query rewrite wraps each `CASE` in.
 pub(crate) const CASE: &str = "snowmock_case";
 
+/// [`CASE`], for a planner that makes a `CASE` of its own.
+pub(crate) fn marker() -> ScalarUDF {
+    ScalarUDF::from(CaseMarker {
+        signature: Signature::any(1, Volatility::Immutable),
+    })
+}
+
 /// The functions to register in every engine session.
 pub(crate) fn functions() -> Vec<ScalarUDF> {
     vec![
