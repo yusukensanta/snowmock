@@ -377,8 +377,8 @@ pub(crate) fn mark(sql: &str) -> SfResult<Cow<'_, str>> {
     Ok(Cow::Owned(out))
 }
 
-/// Whether `sql`, without locations, has a bind like `:1`, which the ends of
-/// `a::1` and `[1:2]` are not.
+/// Whether `sql`, without locations, has a bind like `:1`, which `a::1` is not.
+/// Any other colon before a digit counts, so that no bind is missed.
 fn has_numbered_binds(sql: &str) -> bool {
     let mut s = Scanner {
         text: sql,
@@ -386,21 +386,15 @@ fn has_numbered_binds(sql: &str) -> bool {
         stored: false,
         binds: 0,
     };
-    loop {
-        s.skip();
-        let before = sql[..s.pos].chars().next_back();
-        match s.next() {
-            Ok(Some(Tok::Other(':'))) => {
-                let operand = |c: char| c.is_alphanumeric() || "_$)]'\":".contains(c);
-                if !before.is_some_and(operand) && s.peek_char().is_some_and(|c| c.is_ascii_digit())
-                {
-                    return true;
-                }
-            }
-            Ok(Some(_)) => {}
-            _ => return false,
+    let mut before = None;
+    while let Ok(Some(tok)) = s.next() {
+        let colon = tok == Tok::Other(':') && before != Some(Tok::Other(':'));
+        if colon && s.peek_char().is_some_and(|c| c.is_ascii_digit()) {
+            return true;
         }
+        before = Some(tok);
     }
+    false
 }
 
 /// Puts the values of binds and session variables into the arguments of staged
@@ -724,12 +718,17 @@ mod tests {
             e.message,
             "Invalid bind value {0} for Stage option PATTERN\n"
         );
-        let e = resolved("select $1 from @s (pattern => ?) where a = :2").unwrap_err();
-        assert_eq!(e.code, "SNOWMOCK-0001");
+        for sql in [
+            "select $1 from @s (pattern => ?) where a = :2",
+            "select:1, $1 from @s (pattern => ?)",
+            "select $1 from @s (pattern => ?) where $1 like:2",
+        ] {
+            assert_eq!(resolved(sql).unwrap_err().code, "SNOWMOCK-0001", "{sql}");
+        }
         // These have no numbered bind.
         for sql in [
             "select $1 from @s/2026-12-26T10:00:00/ (pattern => ?)",
-            "select $1, [1, 2, 3][1:2], $1::int, ':1' from @s (pattern => ?)",
+            "select $1, $1::int, ':1' from @s (pattern => ?)",
         ] {
             assert_eq!(resolved(sql).unwrap().unwrap().binds, [1], "{sql}");
         }
