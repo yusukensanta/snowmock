@@ -1386,7 +1386,7 @@ pub(crate) fn own_class(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class
         };
         match binary.op() {
             Divide | Modulo | Plus | Minus | Multiply => match binary.data_type(schema) {
-                // By zero too: that gives infinity or NaN.
+                // A division by anything but a constant is one of `domains`.
                 Ok(ty) if ty.is_floating() => Class::Plain,
                 _ if matches!(binary.op(), Divide | Modulo) && !nonzero(binary.right()) => {
                     Class::Domain
@@ -2510,8 +2510,7 @@ mod tests {
             // Functions with no value for some numbers.
             ("select id from y where q > 0 and sqrt(q - 1) >= 1".into(), &[1, 2, 4]),
             ("select id from y where q > 0 and power(q, -1) > 0.4".into(), &[1, 4, 5]),
-            // A zero divisor of a FLOAT gives infinity or NaN.
-            ("select id from y where q > 0 and 1 / q::float > 0.4 and 1::float / (q - q) > 1".into(), &[1, 4, 5]),
+            ("select id from y where q > 0 and 1 / q::float > 0.4".into(), &[1, 4, 5]),
             ("select id from y where r > 1 and split_part(s, '-', r - 1) = '2024'".into(), &[2]),
             // The condition of an outer join that only the join can evaluate.
             (
@@ -2603,16 +2602,16 @@ mod tests {
             ("+q > 1", Plain),
             ("f * 2 > 1", Plain),
             ("f / 2 > 1", Plain),
-            ("f / 0 > 1", Plain),
+            ("f / 0 > 1", Domain),
             ("q / 2 > 1", Edge),
             ("q / r > 1", Domain),
             ("q % 2 = 1", Edge),
             ("q % r = 1", Domain),
-            ("q / f > 1", Plain),
-            ("f / q > 1", Plain),
-            ("p % f > 1", Plain),
-            ("f % q > 1", Plain),
-            ("s / f > 1", Number),
+            ("q / f > 1", Domain),
+            ("f / q > 1", Domain),
+            ("p % f > 1", Domain),
+            ("f % q > 1", Domain),
+            ("s / f > 1", Domain),
             ("ceil(p) > 1", Plain),
             ("floor(p, 1) > 1", Edge),
             ("round(p) > 1", Edge),
@@ -2878,7 +2877,7 @@ mod tests {
             ),
             ("y.s::date is not null", "TRY_CAST", true),
             ("y.s::date::varchar like '2024%'", "TRY_CAST", true),
-            ("y.q::float / y.q > 0.5", " / ", false),
+            ("y.q::float / y.q > 0.5", "snowmock_try_float_divide(", true),
             ("y.q::varchar = '2'", "snowmock_cast_varchar", false),
             ("y.q * y.id > 0.5", "snowmock_multiply", false),
             ("y.q::float / 2 > 0.5", " / 2", false),

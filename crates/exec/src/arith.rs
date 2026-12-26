@@ -35,6 +35,7 @@ use std::cmp::{max, min};
 use std::sync::Arc;
 
 use crate::cast::numeric_not_recognized;
+use crate::domains;
 use arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, Decimal128Builder};
 use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, i256};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
@@ -225,9 +226,21 @@ impl ExprPlanner for Planner {
         };
         let (left, right) = read_string_columns(expr.left, expr.right, schema);
         let (left, right, tweak) = match convert_strings(op, left, right, schema)? {
-            Converted::Planned(planned) => return Ok(PlannerResult::Planned(planned)),
+            Converted::Planned(planned) => {
+                let planned = match planned {
+                    Expr::BinaryExpr(b) if can_divide_by_zero(op, &b.left, &b.right, schema) => {
+                        domains::float_division(op == Op::Modulo, *b.left, *b.right)
+                    }
+                    planned => planned,
+                };
+                return Ok(PlannerResult::Planned(planned));
+            }
             Converted::Operands(l, r, tweak) => (l, r, tweak),
         };
+        if can_divide_by_zero(op, &left, &right, schema) {
+            let planned = domains::float_division(op == Op::Modulo, left, right);
+            return Ok(PlannerResult::Planned(planned));
+        }
         let expr = RawBinaryExpr {
             op: expr.op,
             left,
@@ -256,6 +269,27 @@ impl ExprPlanner for Planner {
             ),
         )))
     }
+}
+
+/// Whether `left op right` is a division with a `FLOAT` whose divisor can be zero, for which the
+/// engine gives infinity or `NaN`: any but a constant that isn't.
+fn can_divide_by_zero(op: Op, left: &Expr, right: &Expr, schema: &DFSchema) -> bool {
+    let ty = |e: &Expr| e.get_type(schema).ok();
+    let is_float = |e: &Expr| ty(e).is_some_and(|t| t.is_floating());
+    let is_number = |e: &Expr| ty(e).is_some_and(|t| t.is_numeric() || t.is_null());
+    let is_safe = match right {
+        Expr::Literal(value, _) => !value.is_null() && !literal_is_zero(value) && is_finite(value),
+        _ => false,
+    };
+    matches!(op, Op::Divide | Op::Modulo)
+        && (is_float(left) || is_float(right))
+        && is_number(left)
+        && is_number(right)
+        && !is_safe
+}
+
+fn is_finite(value: &ScalarValue) -> bool {
+    !matches!(value, ScalarValue::Float64(Some(v)) if !v.is_finite())
 }
 
 /// A `DATE` plus or minus a number of scale 0 is that many days later or
