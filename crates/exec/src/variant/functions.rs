@@ -559,6 +559,29 @@ fn too_many_digits(text: &str, precision: u8, scale: u8) -> Option<SfError> {
     })
 }
 
+/// `100046` for a number and `100071` for a string that has too many digits
+/// for `NUMBER(precision, scale)`.
+fn fits_number(value: &Json, precision: u8, scale: u8) -> SfResult<()> {
+    let (text, string) = match value {
+        Json::Number(Number::Double(v)) if v.is_nan() || v.abs() >= 1e38 => {
+            return Err(out_of_range(Number::Double(*v)));
+        }
+        Json::Number(Number::Double(v)) => (exact(*v), false),
+        Json::Number(n) => (n.text(), false),
+        Json::String(s) => (s.trim().to_string(), true),
+        _ => return Ok(()),
+    };
+    match too_many_digits(&text, precision, scale) {
+        Some(_) if string => Err(failed_cast(value, "FIXED")),
+        // A double is shown as it is, a decimal number as it is rounded.
+        Some(error) => Err(match value {
+            Json::Number(n @ Number::Double(_)) => out_of_range(*n),
+            _ => error,
+        }),
+        None => Ok(()),
+    }
+}
+
 /// The values of a `VARIANT` column as text for a column of the type `ty`.
 pub(super) fn read_as(
     from: &ArrayRef,
@@ -628,7 +651,10 @@ fn scalar(
             .map(|bytes| Some(sized::to_hex(&bytes)))
             .ok_or_else(|| failed_cast(&value, target));
     }
-    if format.is_some() && target != "BINARY" && matches!(value, Json::Typed(_) | Json::Number(_)) {
+    if format.is_some()
+        && !matches!(target, "BINARY" | "FIXED")
+        && matches!(value, Json::Typed(_) | Json::Number(_))
+    {
         // The format is for strings.
         let text = scalar(value, target, zone, None)?;
         return Ok(text.map(|text| format!("{OWN_TEXT}{text}")));
@@ -637,6 +663,13 @@ fn scalar(
         Number::Fixed { unscaled, .. } => unscaled.unsigned_abs() < 10u128.pow(38),
         Number::Double(v) => v.abs() < 1e38,
     };
+    // For `FIXED`, the fourth argument is the precision and scale of a cast.
+    if target == "FIXED"
+        && let Some((precision, scale)) = format.and_then(|f| f.split_once(','))
+        && let (Ok(precision), Ok(scale)) = (precision.parse(), scale.parse())
+    {
+        fits_number(&value, precision, scale)?;
+    }
     Ok(Some(match (target, value) {
         ("VARCHAR", v) => return Ok(v.varchar()),
         (_, Json::Null) => return Ok(None),

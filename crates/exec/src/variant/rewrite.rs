@@ -516,6 +516,12 @@ fn resolve(mut expr: Expr, schema: &DFSchema, zone: &str) -> Result<Transformed<
         Expr::Cast(c) => match kind(&c.expr, schema)? {
             Some(k) => {
                 as_text(&mut c.expr, k, target(c.field.data_type()))?;
+                // A `VARIANT` that doesn't fit a `NUMBER` has errors of its own.
+                if let (DataType::Decimal128(p, s), Expr::ScalarFunction(f)) =
+                    (c.field.data_type(), c.expr.as_mut())
+                {
+                    f.args.push(lit(format!("{p},{s}")));
+                }
                 if let Expr::ScalarFunction(f) = c.expr.as_mut() {
                     set_zone(f, zone);
                 }

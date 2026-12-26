@@ -162,3 +162,69 @@ fn a_double_in_a_variant_that_does_not_fit_a_column() {
         assert_eq!(error.as_deref(), Some("100046"), "{value}");
     }
 }
+
+/// What doesn't fit, and booleans (#762), with the codes and values that were
+/// recorded.
+#[test]
+fn casts_of_variants_and_booleans() {
+    let (svc, token) = session();
+    let range =
+        |value: &str| format!("Number out of representable range: type FIXED, value {value}");
+    let string = |value: &str| format!("Failed to cast variant value \"{value}\" to FIXED");
+    for (cast, code, message) in [
+        ("parse_json('1234')::number(3,0)", "100046", range("1234")),
+        (
+            "parse_json('999.999')::number(5,2)",
+            "100046",
+            range("1000.00"),
+        ),
+        (
+            "parse_json('1234.5e0')::number(3,0)",
+            "100046",
+            range("1234.5"),
+        ),
+        ("to_number(parse_json('1234'), 3)", "100046", range("1234")),
+        ("parse_json('1e40')::number(38,0)", "100046", range("1e+40")),
+        (
+            "parse_json('\"1234\"')::number(3,0)",
+            "100071",
+            string("1234"),
+        ),
+        (
+            "parse_json('\"999.999\"')::number(5,2)",
+            "100071",
+            string("999.999"),
+        ),
+    ] {
+        let error = svc
+            .execute(&token, &format!("select {cast}"))
+            .err()
+            .unwrap()
+            .error;
+        assert_eq!(
+            (error.code, error.message),
+            (code.to_string(), message),
+            "{cast}"
+        );
+    }
+    for (value, number) in [
+        ("true::number", "1"),
+        ("false::number(5,2)", "0.00"),
+        ("true::int", "1"),
+        ("cast(true as number(3,1))", "1.0"),
+    ] {
+        let sql = format!("select ({value})::varchar");
+        assert_eq!(texts(&svc, &token, &sql), [number], "{value}");
+    }
+    for (value, code) in [
+        ("true::number(1,1)", "100046"),
+        ("try_cast(true as number)", "001065"),
+        ("true::float", "001007"),
+        ("try_cast(true as double)", "001007"),
+        ("ok::float", "001007"),
+    ] {
+        let sql = format!("select {value} from d.public.s");
+        let error = svc.execute(&token, &sql).err().map(|e| e.error.code);
+        assert_eq!(error.as_deref(), Some(code), "{value}");
+    }
+}

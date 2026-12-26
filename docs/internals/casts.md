@@ -105,7 +105,9 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - A session variable keeps its value whatever the formats are, and `GETVARIABLE` writes it as ever.
 - `TO_NUMBER` (`TO_DECIMAL`, `TO_NUMERIC`), `TO_DOUBLE` and their `TRY_` forms without a format are the casts to `NUMBER(p,s)` and `FLOAT` (recorded 2026-12-26, #650; `crates/service/tests/recorded_calls/conversions.txt`).
   - Precision and scale are 38 and 0, or constants: a whole number (`3.0` counts) from 1 to 38 and from 0 to the smaller of the precision and 37 (`001015`, `001016`, `001854`, `001855`). A precision of 0 is taken too, and only 0 fits it.
-  - `TO_NUMBER` takes a string, a number, a boolean, a `VARIANT` and `NULL`; `TO_DOUBLE` takes no boolean, though one in a `VARIANT`. Anything else is `001007`.
+  - `TRUE::NUMBER(p,s)` is 1 and `FALSE` 0 (`100046` if it doesn't fit), `TRY_CAST` of a boolean to `NUMBER` is `001065`, and a boolean cast to `FLOAT` fails with `001007` (recorded 2026-12-26, #762).
+- A `VARIANT` that doesn't fit `NUMBER(p,s)` fails with `100046` (`type FIXED`) if it holds a number and `100071` if it holds a string.
+- `TO_NUMBER` takes a string, a number, a boolean, a `VARIANT` and `NULL`; `TO_DOUBLE` takes no boolean, though one in a `VARIANT`. Anything else is `001007`.
   - `TRY_TO_…` takes a string, or a value that already has the target type: `TRY_TO_NUMBER(n)` of a `NUMBER(38,0)` and `TRY_TO_DOUBLE(f)` of a `FLOAT` are the value. Another type is `001065`, which names `TRY_CAST`, a literal `NULL` included. `TRY_CAST` follows the same rule.
 - A second argument that is a string is a number format, and the value has to be a string then (`001045`); the precision and scale follow it (recorded 2026-12-26, #650; `crates/service/tests/recorded/number_formats.lst`).
   - `9` is a digit and `0` one from which on every digit is required: `'0999'` takes `0012` and not `012`. At least one digit stands before the point. After the point, digits are required up to the last `0` (`'999.00'` takes `1.20`, not `1.2`), and the point may be missing if none is.
@@ -309,9 +311,8 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 - `COPY INTO` writes a `FLOAT`, a time or a timestamp of a Parquet file into a `VARCHAR` column with every digit (`load.rs`). What Snowflake stores there is not recorded.
 - Of the number formats, what isn't recorded is `SNOWMOCK-0001`: text or punctuation between the digits (`'99-99'`, `'9 9'`), `$` before `S` or `MI`, a sign beside a literal, a literal in another case than the text's, a separator first or after the point, and other punctuation. `TO_CHAR` takes no number format yet.
 - Of `TO_NUMBER`, `TO_DOUBLE` and the `TRY_` forms (#650): a precision of 0 is `SNOWMOCK-0001`. The messages of `001007`, `001015` and `001016` show an expression as the engine prints it.
-- A boolean cast to `NUMBER` as written (`TRUE::NUMBER`, `TRY_CAST(TRUE AS NUMBER)`) is `SNOWMOCK-0001`; Snowflake gives 1, and `001065` for `TRY_CAST`. `TO_NUMBER(TRUE)` works.
 - A filter on a `FLOAT` column cast to `NUMBER` reads every micro-partition: the statistics would be rounded as the engine rounds, which isn't Snowflake's way.
-- `'1e40'::NUMBER` is `100039`, where Snowflake has `100038`. A `VARIANT` that doesn't fit `NUMBER(p,s)`, or holds a string that doesn't, fails with `100039`; Snowflake has `100046` (`type FIXED`) for a number and `100071` for a string.
+- `'1e40'::NUMBER` is `100039`, where Snowflake has `100038`.
 - `TRY_CAST` of a number to another numeric type works, where Snowflake fails with `001065` (`TRY_TO_NUMBER` fails as there).
 
 ## Try it
