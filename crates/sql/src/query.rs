@@ -517,7 +517,13 @@ fn read_texts_of_values(factor: &mut TableFactor) {
             Expr::Value(value) => matches!(value.value, Value::SingleQuotedString(_) | Value::Null),
             _ => false,
         };
-        if !temporal || !values.rows.iter().filter_map(|row| row.get(at)).all(read_by_it) {
+        if !temporal
+            || !values
+                .rows
+                .iter()
+                .filter_map(|row| row.get(at))
+                .all(read_by_it)
+        {
             continue;
         }
         let data_type = first.clone();
