@@ -908,8 +908,8 @@ fn on_clock(nanos: i128, offset: i32, scale: u8) -> Written {
     }
 }
 
-/// A value in a `VARIANT` in `format`. `FF` has nine digits, as such a value
-/// has no scale (recorded 2026-12-26).
+/// A value in a `VARIANT` in `format`. `FF` has nine digits, as the value
+/// doesn't have the scale of the type that it came from.
 pub(crate) fn write_typed(value: &Typed, format: &str) -> SfResult<String> {
     if format.contains('%') {
         return Err(percent(format));
