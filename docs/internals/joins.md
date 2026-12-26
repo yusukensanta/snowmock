@@ -148,7 +148,7 @@ An aggregate without `GROUP BY` gives a row for every outer row, so `LATERAL (SE
 - **An alias on a join in parentheses** fails with `000989` only in a FROM with a `USING` or `NATURAL` join. Elsewhere it is accepted, but its columns aren't found.
 - **`HAVING` over an alias named like the key.** `SELECT MAX(x) AS id FROM a JOIN b USING (id) HAVING id > 1` fails with `000979` as on Snowflake, but names the key `A.ID`, where Snowflake has `SYS_VW.ID` (recorded 2026-12-26). In `WHERE`, `GROUP BY`, `HAVING` and `QUALIFY` snowmock takes the key before such an alias, and in `ORDER BY` the alias; other statements of this kind aren't recorded.
 
-- **A right key in a subquery** that has a table called like the left one, where the subquery also reads that table by a longer name (`db.schema.a.x`), fails with `SNOWMOCK-0001`. So does `f(b.*)` when the columns of `b` aren't known.
+- **A right key in a subquery** that has a table called like the left one gives that table an alias ending in `__SNOWMOCK_KEY1`, which an error message can show. Where the subquery can't be given another name, as when another branch of a `UNION` reads the outer table, the statement fails. `f(b.*)` over a `b` whose columns aren't known fails with `SNOWMOCK-0001`.
 
 ## Try it
 

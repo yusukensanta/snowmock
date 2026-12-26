@@ -1893,8 +1893,9 @@ struct Rename<'n> {
     to: &'n str,
     /// Whether each query around has a table of that name of its own.
     shadowed: Vec<bool>,
-    /// Whether a longer name reaches the table, which the new one doesn't.
-    longer: bool,
+    /// The names of the tables that get an alias here, whose longer names are
+    /// written with it.
+    tables: Vec<Vec<String>>,
 }
 
 impl Rename<'_> {
@@ -1976,10 +1977,14 @@ impl VisitorMut for Rename<'_> {
             Expr::CompoundIdentifier(ids) if ids.len() >= 2 => {
                 let at = ids.len() - 2;
                 if ids[at].value == self.from {
-                    if at == 0 {
-                        ids[at] = quoted(self.to);
-                    } else {
-                        self.longer = true;
+                    // A longer name of another table is left as it is.
+                    let longer = |table: &Vec<String>| {
+                        let pairs = table.iter().rev().zip(ids[..=at].iter().rev());
+                        pairs.into_iter().all(|(part, id)| *part == id.value)
+                    };
+                    if at == 0 || self.tables.iter().any(longer) {
+                        ids.drain(..at);
+                        ids[0] = quoted(self.to);
                     }
                 }
             }
@@ -2126,6 +2131,42 @@ impl OneKey {
     }
 }
 
+/// The names of the tables in the FROMs of one query that have no alias and
+/// are called `name`.
+fn unaliased(body: &SetExpr, name: &str) -> Vec<Vec<String>> {
+    fn of(tables: &TableWithJoins, name: &str, found: &mut Vec<Vec<String>>) {
+        let joined = tables.joins.iter().map(|join| &join.relation);
+        for factor in std::iter::once(&tables.relation).chain(joined) {
+            match factor {
+                TableFactor::Table {
+                    name: table,
+                    alias: None,
+                    ..
+                } if parts(table).last().is_some_and(|n| n == name) => found.push(parts(table)),
+                TableFactor::NestedJoin {
+                    table_with_joins, ..
+                } => of(table_with_joins, name, found),
+                _ => {}
+            }
+        }
+    }
+    let mut found = Vec::new();
+    match body {
+        SetExpr::Select(select) => {
+            for tables in &select.from {
+                of(tables, name, &mut found);
+            }
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            found = unaliased(left, name);
+            found.extend(unaliased(right, name));
+        }
+        SetExpr::Query(query) => found = unaliased(&query.body, name),
+        _ => {}
+    }
+    found
+}
+
 /// The names that the tables and subqueries in the FROMs of one query can be
 /// called by, without those further in.
 fn table_names(body: &SetExpr, names: &mut BTreeSet<String>) {
@@ -2177,12 +2218,9 @@ impl VisitorMut for OneKey {
                     from: &from,
                     to: &to,
                     shadowed: Vec::new(),
-                    longer: false,
+                    tables: unaliased(&query.body, &from),
                 };
                 let _ = VisitMut::visit(query, &mut rename);
-                if rename.longer {
-                    self.failed.get_or_insert_with(hidden_key);
-                }
                 names.insert(to);
             }
         }

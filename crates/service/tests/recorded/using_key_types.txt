@@ -60,3 +60,9 @@ ok
 
 > SELECT a.id::VARCHAR aid, b.id::VARCHAR bid, c.id::VARCHAR cid, c.y FROM ~g1 a FULL JOIN ~g3 b USING (id) JOIN ~g2 c USING (id) ORDER BY c.y
 [{"AID":"1","BID":"1.00","CID":"1.00","Y":1},{"AID":"1","BID":"1.00","CID":"1.00","Y":2},{"AID":"2","BID":"2.00","CID":"2.00","Y":3}]
+
+> SELECT b.y, (SELECT MAX(~g1.x) FROM ~g1 WHERE ~g1.id = b.id) s FROM ~g1 JOIN ~g2 b USING (id) ORDER BY 1
+[{"S":10,"Y":1},{"S":10,"Y":2},{"S":20,"Y":3}]
+
+> SELECT b.y, (SELECT COUNT(*) FROM ~g1 WHERE ~g1.x > 0) n, (SELECT MAX(x) FROM ~g1 WHERE ~g1.id = b.id) m FROM ~g1 JOIN ~g2 b USING (id) ORDER BY 1
+[{"M":10,"N":3,"Y":1},{"M":10,"N":3,"Y":2},{"M":20,"N":3,"Y":3}]
