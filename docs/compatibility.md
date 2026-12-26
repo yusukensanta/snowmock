@@ -60,8 +60,8 @@ How far each Snowflake command and function is supported is tracked in `registry
 
 - `SELECT TOP n` is `LIMIT n` (recorded 2026-12-26, #716). `TOP` beside a `LIMIT` fails with `SNOWMOCK-0001`, on Snowflake with a compilation error, and so do `TOP (n)`, on Snowflake with `002139`, and a `TOP` in a recursive CTE.
 - `EXCEPT ALL` and `INTERSECT ALL` fail with `000002`, as on Snowflake (recorded 2026-12-26). Up to v0.14.13 they ran and returned wrong rows.
-- `MINUS` is `EXCEPT` (recorded 2026-12-26, #718).
-- `[OFFSET m [ROWS]] FETCH [FIRST | NEXT] n [ROW | ROWS] [ONLY]` is `LIMIT n OFFSET m`, and `FETCH NULL` is no limit (recorded 2026-12-26, #717). `FETCH` without a count and `FETCH` in a recursive CTE fail with `SNOWMOCK-0001`; `FETCH n OFFSET m`, a syntax error on Snowflake, runs.
+- `MINUS` is `EXCEPT` (recorded 2026-12-26, #718). `DISTINCT` or `BY NAME` behind anything but `UNION` is a syntax error, as on Snowflake (#808).
+- `[OFFSET m [ROWS]] FETCH [FIRST | NEXT] n [ROW | ROWS] [ONLY]` is `LIMIT n OFFSET m`, and `FETCH NULL` is no limit (recorded 2026-12-26, #717). An empty text is no count either, and a fraction is cut off (#808). `FETCH` without a count and `FETCH` in a recursive CTE fail with `SNOWMOCK-0001`. `OFFSET` before `LIMIT` or behind `FETCH`, `OFFSET … ROWS` behind a `LIMIT`, and `LIMIT ALL` are syntax errors, as on Snowflake (#795); up to v0.14.13 they ran.
 - `ORDER BY ALL` sorts by every column (recorded 2026-12-26, #719), also over a `*`, `VALUES` and `UNION BY NAME`. Beside other items (`ORDER BY a, ALL`, a syntax error on Snowflake) it fails with `000904`.
 - `ORDER BY` or `LIMIT` after the rows of an `INSERT … VALUES` is `001003`, as on Snowflake (recorded 2026-12-26, #764), and so are `OFFSET` and `FETCH` (not recorded). Up to v0.14.13 they were dropped and every row was inserted.
 - `COUNT(DISTINCT a, b)` counts the combinations without a NULL (recorded 2026-12-26, #720). With a `TIMESTAMP_TZ` or a random value among them it fails with `SNOWMOCK-0001`. Up to v0.14.13 `COUNT(DISTINCT x)` of a `FLOAT` counted `0` and `-0` as two, and both kinds of NaN.
