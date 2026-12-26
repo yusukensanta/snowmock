@@ -5,7 +5,7 @@
 //! has (recorded on Snowflake 2026-12-26,
 //! `crates/service/tests/number_conversions.rs`).
 //!
-//! `LIKE`, `ILIKE` and `SIMILAR TO` read one as `'true'` or `'false'`.
+//! `LIKE` and `ILIKE` read one as `'true'` or `'false'`.
 
 use arrow::datatypes::DataType;
 use datafusion::common::tree_node::{Transformed, TreeNode};
@@ -32,7 +32,7 @@ pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
         let node = node.map_expressions(|expr| {
             let name = names.save(&expr);
             let done = expr.transform_up(|mut e| {
-                if let Expr::Like(like) | Expr::SimilarTo(like) = &mut e {
+                if let Expr::Like(like) = &mut e {
                     let mut read = false;
                     for side in [&mut like.expr, &mut like.pattern] {
                         if side.get_type(&schema)? == DataType::Boolean {
