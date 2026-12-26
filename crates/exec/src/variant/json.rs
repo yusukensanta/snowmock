@@ -616,8 +616,8 @@ pub struct BrokenFile {
     pub broken: Broken,
     /// How many values the file has before it.
     pub row: u64,
-    /// The line on which the value before it ended, where Snowflake says that
-    /// the broken one starts.
+    /// The line on which the value before it ended, or the comma behind that,
+    /// where Snowflake says that the broken one starts.
     pub start: u64,
 }
 
@@ -755,7 +755,12 @@ fn behind_broken(text: &str, from: usize, at: usize, opens: bool) -> usize {
                 open.push('{');
                 pos + 1
             }
-            '0'..='9' | '.' | '+' | '-' => run(|c| is_word(c) || matches!(c, '.' | '+' | '-')),
+            '0'..='9' | '.' | '+' | '-' => {
+                let end = run(|c| is_word(c) || matches!(c, '.' | '+' | '-'));
+                // Nor does a sign without a number.
+                token = !text[pos..end].bytes().all(|b| matches!(b, b'+' | b'-'));
+                end
+            }
             c if is_word(c) => run(is_word),
             c => {
                 token = false;

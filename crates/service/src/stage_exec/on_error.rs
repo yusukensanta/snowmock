@@ -499,6 +499,7 @@ impl CatalogExec<'_> {
                     columns,
                     cells,
                 )?;
+                super::check_parquet(job.format, job.typed, cells)?;
                 let name: std::rc::Rc<str> = path.into();
                 let origins = (1..=rows).map(|row| Origin::of_object(&name, origin.1, row));
                 into.origins.extend(origins);
@@ -1349,6 +1350,10 @@ mod tests {
             f.texts("select a, c from n order by a"),
             [["12", "27"], ["15", "34"], ["16", "36"]]
         );
+        // A cast that finds a string too long isn't the column.
+        f.run("truncate table n");
+        let row = bad("n", "1, $2::VARCHAR(1), 1", "CONTINUE");
+        assert!(row.contains("|String '"), "{row}");
         // An aggregate has no rows to leave out.
         let sql =
             format!("COPY INTO lt (a) FROM (SELECT MAX($1) FROM @s/f/) {CSV} ON_ERROR = CONTINUE");
@@ -1517,6 +1522,13 @@ mod tests {
             );
         }
         assert_eq!(f.texts("select a from q order by a"), [["1"], ["5"]]);
+        f.run("create or replace table qv (a variant, z array)");
+        for on_error in ["CONTINUE", "ABORT_STATEMENT"] {
+            let e = f.error(&format!(
+                "COPY INTO qv FROM {by_name} ON_ERROR = {on_error}"
+            ));
+            assert_eq!(e.code, "SNOWMOCK-0001", "{on_error}");
+        }
         f.put("PUT file:///x @s/no", "x.csv", "1,a\n");
         let from = by_name.replace("@s", "@s/no");
         let rows = f.texts(&format!("COPY INTO q FROM {from} ON_ERROR = CONTINUE"));
