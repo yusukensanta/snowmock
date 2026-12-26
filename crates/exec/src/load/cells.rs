@@ -87,7 +87,7 @@ impl Columns {
     /// # Errors
     /// `SNOWMOCK-0001` for a value that an output format can't write, and for
     /// a number that isn't seconds as a timestamp for certain: a large one, or
-    /// one with a fraction.
+    /// one that is no number.
     pub fn cells(
         &self,
         at: usize,
@@ -137,9 +137,12 @@ impl Columns {
             SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. }
         );
         // Also decimals: whole numbers of a file that Snowflake wrote are those.
-        if timestamp && (from.is_integer() || from.is_decimal()) {
+        if timestamp && (from.is_integer() || from.is_floating() || from.is_decimal()) {
             let texts = self.seconds(at, values, to, zone)?;
             return Ok(own_texts(texts, formats.reads()));
+        }
+        if matches!(to, SfType::TimestampTz { .. }) && matches!(from, DataType::Timestamp(_, _)) {
+            return self.zoned(at, zone);
         }
         if self.bytes[at] && matches!(to, SfType::Binary { .. }) && formats.reads_binary() {
             return Ok(values.iter().map(|v| v.as_ref().map(own)).collect());
@@ -179,6 +182,21 @@ impl Columns {
             return Ok(own_texts(values.clone(), reads));
         }
         self.written(at, &typed, local.then_some(zone), (in_utc, values, formats))
+    }
+
+    /// The timestamps at `at` for a `TIMESTAMP_TZ` column (recorded 2026-12-26). One that
+    /// is an instant keeps it and another its wall clock, both with the offset of the
+    /// session's zone.
+    fn zoned(&self, at: usize, zone: &str) -> SfResult<Vec<Option<String>>> {
+        let zone = ltz::zone(zone).map_err(|e| crate::engine_error(&e))?;
+        let mut texts = Vec::with_capacity(self.values[at].len());
+        for array in &self.moments[at] {
+            let (typed, _) = one_type("", &self.names[at], array)?;
+            let written = ltz::tz_texts(&typed, zone).map_err(|e| crate::engine_error(&e))?;
+            let written = written.as_string::<i32>().iter();
+            texts.extend(written.map(|text| text.map(str::to_string)));
+        }
+        Ok(texts)
     }
 
     /// The values of the dates, times or timestamps at `at` as text for a
@@ -252,8 +270,9 @@ impl Columns {
         Ok(walls)
     }
 
-    /// Whole numbers as timestamps of type `to`: seconds since 1970, which a
-    /// `TIMESTAMP_NTZ` shows in the session's zone (recorded 2026-12-26).
+    /// Numbers as timestamps of type `to`: seconds since 1970 with their
+    /// fraction, which a `TIMESTAMP_NTZ` shows in the session's zone (recorded
+    /// 2026-12-26). A `TIMESTAMP_TZ` has the offset of that zone.
     fn seconds(
         &self,
         at: usize,
@@ -261,19 +280,27 @@ impl Columns {
         to: SfType,
         zone: &str,
     ) -> SfResult<Vec<Option<String>>> {
+        let float = self.types[at].is_floating();
         let written = |value: &String| {
-            let seconds: Option<i128> = value.parse().ok().filter(|s: &i128| s.abs() < SECONDS);
-            let Some(seconds) = seconds else {
+            let nanos = if float {
+                float_nanos(value)
+            } else {
+                decimal_nanos(value)
+            };
+            let Some(nanos) = nanos.filter(|n| n.abs() < SECONDS * 1_000_000_000) else {
                 return Err(SfError::not_supported(format!(
                     "COPY of the number {value} of the Parquet column '{}' into a timestamp \
                      column, as seconds since 1970",
                     self.names[at]
                 )));
             };
-            let nanos = seconds * 1_000_000_000;
             if matches!(to, SfType::TimestampNtz { .. }) {
                 let offset = ltz::offset_at(nanos, zone)?;
                 return Ok(civil::timestamp_text(nanos + offset));
+            }
+            if matches!(to, SfType::TimestampTz { .. }) {
+                let offset = ltz::offset_at(nanos, zone)?;
+                return Ok(with_offset(nanos + offset, offset));
             }
             Ok(format!("{} +00:00", civil::timestamp_text(nanos)))
         };
@@ -301,6 +328,34 @@ fn own_texts(texts: Vec<Option<String>>, formats: bool) -> Vec<Option<String>> {
 #[must_use]
 pub fn is_refused(text: &str) -> bool {
     text.starts_with(REFUSED)
+}
+
+/// The nanoseconds of seconds that a float holds, rounded.
+fn float_nanos(text: &str) -> Option<i128> {
+    let seconds: f64 = text.parse().ok()?;
+    // Also NaN and the infinities. Any other value this small fits.
+    if !seconds.is_finite() || seconds.abs() >= 1e12 {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let (whole, part) = (
+        seconds.trunc() as i128,
+        (seconds.fract() * 1e9).round() as i128,
+    );
+    Some(whole * 1_000_000_000 + part)
+}
+
+/// The nanoseconds of seconds that an integer or a decimal holds; `None` for
+/// one with more than nine digits after the point.
+fn decimal_nanos(text: &str) -> Option<i128> {
+    let (whole, part) = text.split_once('.').unwrap_or((text, ""));
+    if part.len() > 9 {
+        return None;
+    }
+    let seconds: i128 = whole.parse().ok()?;
+    let part: i128 = format!("{part:0<9}").parse().ok()?;
+    let sign = if text.starts_with('-') { -1 } else { 1 };
+    seconds.checked_mul(1_000_000_000)?.checked_add(sign * part)
 }
 
 /// The texts of values of the type `from` that a column of the type `target`

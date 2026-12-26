@@ -34,7 +34,7 @@ impl Json {
     /// The value with the dates, times, timestamps and bytes in it that have an
     /// output format in `formats` as strings, a `TIMESTAMP_LTZ` in `zone`, the
     /// time zone of the session that reads it.
-    pub(super) fn printed(mut self, formats: &SessionFormats, zone: Tz) -> SfResult<Self> {
+    pub(crate) fn printed(mut self, formats: &SessionFormats, zone: Tz) -> SfResult<Self> {
         self.show_in(zone);
         self.formatted(formats)
     }

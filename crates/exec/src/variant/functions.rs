@@ -446,6 +446,14 @@ fn convert_of_scale(kind: Kind, from: &ArrayRef, scale: u8) -> SfResult<ArrayRef
             (_, None) | (Kind::Object | Kind::Array, Some(Json::Null)) => None,
             (Kind::Variant, Some(v)) => Some(v),
             (Kind::Object, Some(v)) if matches!(v, Json::Object(_)) => Some(v),
+            // A string is read as JSON, which has to be an object (recorded
+            // 2026-12-26).
+            (Kind::Object, Some(Json::String(text))) => {
+                match json::parse(&text, Duplicates::Reject) {
+                    Ok(Some(object @ Json::Object(_))) => Some(object),
+                    _ => return Err(failed_cast(&Json::String(text), "OBJECT")),
+                }
+            }
             (Kind::Object, Some(v)) => return Err(failed_cast(&v, "OBJECT")),
             (Kind::Array, Some(v)) if matches!(v, Json::Array(_)) => Some(v),
             (Kind::Array, Some(v)) if v.depth() >= json::MAX_DEPTH => {

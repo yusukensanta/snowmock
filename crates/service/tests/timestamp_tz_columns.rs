@@ -289,19 +289,114 @@ fn a_rollback_restores_the_values() {
     s.check(&[(shown, "2024-01-01 00:00:00.000 +0545")]);
 }
 
+/// Beside a date, another timestamp or a string, each value becomes a `TIMESTAMP_TZ` as
+/// a cast makes it. Recorded on Snowflake 10.44 on 2026-12-26: the scale is what
+/// `SYSTEM$TYPEOF` said.
 #[test]
-fn what_is_missing_fails() {
+fn conditionals_make_other_values_a_timestamp_tz() {
     let s = Session::new(&[
-        "create table t (id int, tz timestamp_tz)",
-        "create stage st",
+        "create table mx (id int, tz timestamp_tz, tz3 timestamp_tz(3), \
+         l timestamp_ltz, n timestamp_ntz, d date, s string) as \
+         select 1, '2024-07-01 10:00:00.123456789 +09:00'::timestamp_tz, null::timestamp_tz(3), \
+         '2024-07-01 02:00:00'::timestamp_ltz, '2024-03-10 02:30:00'::timestamp_ntz, \
+         '2024-07-01'::date, '2024-07-01 10:00:00 +02:00' union all \
+         select 2, null, '2024-01-01 00:00:00.5 Z'::timestamp_tz(3), \
+         '2024-01-01 02:00:00'::timestamp_ltz, '2024-01-01 03:00:00'::timestamp_ntz, \
+         '2024-01-01'::date, '2024-01-01 10:00:00'",
     ]);
-    let failed = |sql: &str| match s.svc.execute(&s.token, sql) {
-        Ok(_) => panic!("{sql} runs"),
-        Err(e) => e.error,
-    };
-    let error = failed("copy into t from @st file_format = (type = csv)");
-    assert_eq!(error.code, "SNOWMOCK-0001", "{error}");
-    assert!(error.message.contains("TIMESTAMP_TZ(9) (TZ)"), "{error}");
+    let tokyo = "2024-07-01 10:00:00.123456789 +0900";
+    let z = "2024-01-01 00:00:00.500000000 Z";
+    let mut wrong = String::new();
+    for (expr, scale, first, second) in [
+        (
+            "coalesce(tz, l)",
+            9,
+            tokyo,
+            "2024-01-01 02:00:00.000000000 -0800",
+        ),
+        (
+            "coalesce(tz, n)",
+            9,
+            tokyo,
+            "2024-01-01 03:00:00.000000000 -0800",
+        ),
+        (
+            "coalesce(tz, d)",
+            9,
+            tokyo,
+            "2024-01-01 00:00:00.000000000 -0800",
+        ),
+        (
+            "coalesce(tz, s)",
+            9,
+            tokyo,
+            "2024-01-01 10:00:00.000000000 -0800",
+        ),
+        (
+            "iff(id = 1, l, tz3)",
+            9,
+            "2024-07-01 02:00:00.000000000 -0700",
+            z,
+        ),
+        // The clock skips 02:30 that day.
+        (
+            "case when id = 1 then n else tz3 end",
+            9,
+            "2024-03-10 03:30:00.000000000 -0700",
+            z,
+        ),
+        (
+            "iff(id = 1, s, tz3)",
+            3,
+            "2024-07-01 10:00:00.000000000 +0200",
+            z,
+        ),
+        ("nvl(tz3, l)", 9, "2024-07-01 02:00:00.000000000 -0700", z),
+        (
+            "greatest(coalesce(tz, tz3), l)",
+            9,
+            "2024-07-01 02:00:00.000000000 -0700",
+            "2024-01-01 02:00:00.000000000 -0800",
+        ),
+        (
+            "least(coalesce(tz, tz3), n)",
+            9,
+            "2024-03-10 03:30:00.000000000 -0700",
+            z,
+        ),
+        (
+            "greatest(coalesce(tz, tz3), d)",
+            9,
+            "2024-07-01 00:00:00.000000000 -0700",
+            "2024-01-01 00:00:00.000000000 -0800",
+        ),
+        (
+            "greatest(coalesce(tz, tz3), s)",
+            9,
+            "2024-07-01 10:00:00.000000000 +0200",
+            "2024-01-01 10:00:00.000000000 -0800",
+        ),
+        // The value is cut to the scale, which isn't recorded for a string.
+        ("nvl2(id, tz3, '2024-01-01'::timestamp_ltz(0))", 3, "-", z),
+    ] {
+        let ty = s.run(&format!("select {expr} from mx")).columns[0].ty;
+        if ty != (SfType::TimestampTz { scale }) {
+            writeln!(wrong, "{expr}: {ty}, not {scale}").unwrap();
+        }
+        let shown = format!(
+            "select to_varchar({expr}, 'YYYY-MM-DD HH24:MI:SS.FF9 TZHTZM') from mx order by id"
+        );
+        let got = s.rows(&shown);
+        if got != format!("{first}; {second}") {
+            writeln!(wrong, "{expr}: {got}").unwrap();
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+    // A number or a time has no common type with one.
+    for expr in ["coalesce(tz, 1)", "iff(true, tz, '10:00:00'::time)"] {
+        let sql = format!("select {expr} from mx");
+        assert!(s.svc.execute(&s.token, &sql).is_err(), "{expr}");
+    }
 }
 
 /// Beside a date, another timestamp or a string, each value becomes a `TIMESTAMP_TZ` as
