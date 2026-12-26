@@ -17,6 +17,9 @@
 //! `FLATTEN` and the row it reads, [`rotated`] first takes them in another
 //! order.
 //!
+//! A subquery that computes one row from the row beside it, without a table
+//! (`LATERAL (SELECT t.a + 1 AS x)`), is the same chain without the unnest.
+//!
 //! In a subquery of an expression, `(SELECT COUNT(*) FROM TABLE(FLATTEN(t.v)))`,
 //! a `FLATTEN` can't read the outer row of a table on Snowflake either
 //! (`002031`, recorded 2026-12-25).
@@ -79,13 +82,25 @@ fn subquery_of(side: &LogicalPlan) -> Option<(Option<TableReference>, &Subquery)
     }
 }
 
+/// Whether `plan` only computes values, for one row: `LATERAL (SELECT t.a + 1)`. The
+/// call of a table function whose body reads no table is one.
+fn is_row(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::EmptyRelation(empty) => empty.produce_one_row,
+        LogicalPlan::Projection(projection) => is_row(&projection.input),
+        _ => false,
+    }
+}
+
 /// The subquery of a `FLATTEN` that is the right side of a join, and the name
 /// it has there.
 fn flatten_side(right: &LogicalPlan) -> Result<Option<(Option<TableReference>, &LogicalPlan)>> {
     let Some((alias, subquery)) = subquery_of(right) else {
         return Ok(None);
     };
-    if subquery.outer_ref_columns.is_empty() || !flattens(&subquery.subquery)? {
+    if subquery.outer_ref_columns.is_empty()
+        || !(is_row(&subquery.subquery) || flattens(&subquery.subquery)?)
+    {
         return Ok(None);
     }
     Ok(Some((alias, subquery.subquery.as_ref())))
@@ -222,6 +237,20 @@ fn rewrite(join: Join) -> Result<Transformed<LogicalPlan>> {
     let Some((name, chain)) = flatten_side(&join.right)? else {
         return Ok(Transformed::no(LogicalPlan::Join(join)));
     };
+    if is_row(chain) {
+        let beside = subquery_of(&join.right).is_some_and(|(_, s)| reads_only(s, &join.left));
+        let is_plan = matches!(chain, LogicalPlan::Projection(_));
+        if join.join_type != JoinType::Inner || !join.on.is_empty() || !beside || !is_plan {
+            // The engine refuses it.
+            return Ok(Transformed::no(LogicalPlan::Join(join)));
+        }
+        let passed = join.left.schema().columns();
+        let plan = over(chain, &join.left, &passed, name.as_ref())?;
+        return Ok(Transformed::yes(match join.filter {
+            Some(filter) => LogicalPlanBuilder::from(plan).filter(filter)?.build()?,
+            None => plan,
+        }));
+    }
     if join.join_type != JoinType::Inner || !join.on.is_empty() || join.filter.is_some() {
         return Err(DataFusionError::External(Box::new(SfError::new(
             "000002",
@@ -278,12 +307,27 @@ pub(super) fn decorrelate(plan: LogicalPlan) -> Result<LogicalPlan> {
     Ok(plan)
 }
 
+/// Whether an expression of `node` itself calls one of the functions.
+fn node_flattens(node: &LogicalPlan) -> Result<bool> {
+    let mut found = false;
+    node.apply_expressions(|expr| {
+        expr.apply(|e| {
+            found |= matches!(e, Expr::ScalarFunction(f) if gives_lists(f.func.name()));
+            Ok(TreeNodeRecursion::Continue)
+        })
+    })?;
+    Ok(found)
+}
+
 fn flattens_anywhere(plan: &LogicalPlan) -> Result<bool> {
     let mut found = false;
     plan.apply_with_subqueries(|node| {
         found |= match node {
-            LogicalPlan::Subquery(subquery) => flattens(&subquery.subquery)?,
-            other => flattens(other)?,
+            LogicalPlan::Subquery(subquery) => {
+                !subquery.outer_ref_columns.is_empty() && is_row(&subquery.subquery)
+            }
+            // The nodes below are looked at too.
+            other => node_flattens(other)?,
         };
         Ok(if found {
             TreeNodeRecursion::Stop

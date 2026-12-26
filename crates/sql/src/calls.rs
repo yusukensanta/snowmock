@@ -23,10 +23,12 @@ use snowmock_core::{SfError, SfResult, SfType};
 use sqlparser::ast::{
     Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident,
     JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, OrderBy, OrderByKind, Query, Select,
-    SelectItem, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins, UnaryOperator, Value,
-    Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions, With, visit_expressions,
-    visit_expressions_mut,
+    SelectItem, SetExpr, Statement, TableAlias, TableAliasColumnDef, TableFactor, TableWithJoins,
+    UnaryOperator, Value, Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions, With,
+    visit_expressions, visit_expressions_mut,
 };
+use sqlparser::dialect::SnowflakeDialect;
+use sqlparser::tokenizer::{Token, Tokenizer};
 
 use crate::functions::{self, is_function};
 use crate::names::{ObjName, canon};
@@ -40,6 +42,9 @@ pub const PROBE: &str = "snowmock_probe";
 /// The first part of the name of a marked call. The others are what [`Name`] has.
 const MARKER: &str = "snowmock_call";
 
+/// The same for the call of a table function, `TABLE(f(…))` or `LATERAL f(…)`.
+const TABLE_MARKER: &str = "snowmock_table_call";
+
 /// The names of parameters in a body, with their number behind.
 const ARGUMENT: &str = "\u{1e}__SNOWMOCK_ARGUMENT";
 
@@ -49,6 +54,8 @@ pub(crate) const BODY_SUFFIX: &str = "\u{1e}__SNOWMOCK_BODY";
 /// The function that a marked call names.
 #[derive(Debug, Clone, PartialEq)]
 struct Name {
+    /// Whether it is a table function.
+    is_table: bool,
     /// As written, each part canonical.
     written: Vec<String>,
     /// How many bodies the call is in.
@@ -62,8 +69,16 @@ struct Name {
 }
 
 impl Name {
+    /// What a body's `columns` are asked for the columns of a table function.
+    fn table_key(&self) -> Vec<String> {
+        let full = self.full.iter().flatten().cloned();
+        std::iter::once(TABLE_FUNCTION.to_string())
+            .chain(full)
+            .collect()
+    }
+
     fn encode(&self, at: sqlparser::tokenizer::Span) -> ObjectName {
-        let mut marker = Ident::new(MARKER);
+        let mut marker = Ident::new(if self.is_table { TABLE_MARKER } else { MARKER });
         marker.span = at;
         let words = [
             self.depth.to_string(),
@@ -82,7 +97,8 @@ impl Name {
         let [marker, depth, unit, count, rest @ ..] = all.as_slice() else {
             return None;
         };
-        if marker != MARKER {
+        let is_table = marker == TABLE_MARKER;
+        if marker != MARKER && !is_table {
             return None;
         }
         let (written, rest) = rest.split_at_checked(count.parse().ok()?)?;
@@ -95,6 +111,7 @@ impl Name {
             _ => (None, None),
         };
         Some(Self {
+            is_table,
             written: written.to_vec(),
             depth: depth.parse().ok()?,
             unit: unit.parse().ok()?,
@@ -118,6 +135,81 @@ fn plain(name: &str) -> bool {
 /// name of `function` is in lower case unless it is quoted. Returns whether it is
 /// marked.
 pub(crate) fn mark(function: &mut Function) -> bool {
+    mark_as(function, false)
+}
+
+/// Whether `function` is marked already.
+pub(crate) fn is_marked(function: &Function) -> bool {
+    Name::decode(&function.name).is_some()
+}
+
+/// Marks the call of `factor`, `TABLE(f(…))` or `LATERAL f(…)`, if it can be a
+/// table function that the user made. Both become the first form.
+pub(crate) fn mark_table(factor: &mut TableFactor) {
+    let mut function = match factor {
+        TableFactor::TableFunction {
+            expr: Expr::Function(function),
+            ..
+        } => function.clone(),
+        TableFactor::Function {
+            lateral: true,
+            name,
+            args,
+            with_ordinality: false,
+            ..
+        } => {
+            let Expr::Function(mut function) = query::call("", Vec::new()) else {
+                return;
+            };
+            function.name = name.clone();
+            if let FunctionArguments::List(list) = &mut function.args {
+                list.args.clone_from(args);
+            }
+            function
+        }
+        _ => return,
+    };
+    if !mark_as(&mut function, true) {
+        return;
+    }
+    let (TableFactor::TableFunction { alias, .. } | TableFactor::Function { alias, .. }) = factor
+    else {
+        return;
+    };
+    *factor = TableFactor::TableFunction {
+        expr: Expr::Function(function),
+        alias: alias.take(),
+    };
+}
+
+/// `t JOIN TABLE(f(…))` without a condition as the `CROSS JOIN` that it is.
+pub(crate) fn joins(tables: &mut TableWithJoins) {
+    for join in &mut tables.joins {
+        let called = match &join.relation {
+            TableFactor::TableFunction {
+                expr: Expr::Function(function),
+                ..
+            } => mark_as(&mut function.clone(), true),
+            TableFactor::Function {
+                lateral: true,
+                name,
+                ..
+            } => !matches!(parts(name).as_slice(), [one] if is_function(&one.to_ascii_lowercase())),
+            _ => false,
+        };
+        if called
+            && matches!(
+                &join.join_operator,
+                JoinOperator::Join(JoinConstraint::None)
+                    | JoinOperator::Inner(JoinConstraint::None)
+            )
+        {
+            join.join_operator = JoinOperator::CrossJoin(JoinConstraint::None);
+        }
+    }
+}
+
+fn mark_as(function: &mut Function, is_table: bool) -> bool {
     let ids = function.name.0.iter().map(ObjectNamePart::as_ident);
     let Some(ids) = ids.collect::<Option<Vec<_>>>() else {
         return false;
@@ -133,6 +225,7 @@ pub(crate) fn mark(function: &mut Function) -> bool {
         .first()
         .map_or_else(sqlparser::tokenizer::Span::empty, |id| id.span);
     let name = Name {
+        is_table,
         written: ids.into_iter().map(canon).collect(),
         depth: 0,
         unit: 0,
@@ -245,6 +338,12 @@ impl FunctionCall {
         self.name.signature.as_deref()
     }
 
+    /// Whether the call is one of a table function in a `FROM`.
+    #[must_use]
+    pub fn is_table(&self) -> bool {
+        self.name.is_table
+    }
+
     /// How many bodies the call is in.
     #[must_use]
     pub fn depth(&self) -> usize {
@@ -320,12 +419,154 @@ impl FunctionCall {
     /// The call of [`PROBE`] with the arguments, as number `number`.
     #[must_use]
     pub fn probe(&self, number: usize) -> CallValue {
+        CallValue::Expr(Box::new(self.probe_call(number)))
+    }
+
+    fn probe_call(&self, number: usize) -> Expr {
         let id = Expr::value(Value::SingleQuotedString(number.to_string()));
         let args = self.args.iter().map(|(_, e)| e.clone());
-        CallValue(query::call(
-            PROBE,
-            std::iter::once(id).chain(args).collect(),
-        ))
+        query::call(PROBE, std::iter::once(id).chain(args).collect())
+    }
+
+    /// The same for a table function: a subquery with these columns, each a name
+    /// and a type, that has the call of [`PROBE`] as its condition.
+    ///
+    /// # Errors
+    /// `SNOWMOCK-0001` for a type that snowmock doesn't have.
+    pub fn table_probe(&self, number: usize, columns: &[(String, String)]) -> SfResult<CallValue> {
+        let null = Expr::value(Value::Null);
+        let items = columns
+            .iter()
+            .map(|(name, ty)| Ok((name.clone(), cast_over(&null, ty)?)))
+            .collect::<SfResult<_>>()?;
+        let mut query = select_of(items)?;
+        if let SetExpr::Select(select) = query.body.as_mut() {
+            let mut probe = self.probe_call(number);
+            unwritten(&mut probe);
+            select.selection = Some(Expr::IsNotNull(Box::new(probe)));
+        }
+        Ok(CallValue::Table {
+            query: Box::new(query),
+            lateral: self.is_correlated(),
+        })
+    }
+
+    /// Whether an argument has a name outside a query of its own, which can only be
+    /// one of the relations before the call. The part of a date is none.
+    fn is_correlated(&self) -> bool {
+        struct Outside(usize);
+        impl Visitor for Outside {
+            type Break = ();
+            fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+                self.0 += 1;
+                ControlFlow::Continue(())
+            }
+            fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+                self.0 -= 1;
+                ControlFlow::Continue(())
+            }
+            fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+                match e {
+                    Expr::Identifier(_) | Expr::CompoundIdentifier(_) if self.0 == 0 => {
+                        ControlFlow::Break(())
+                    }
+                    _ => ControlFlow::Continue(()),
+                }
+            }
+        }
+        self.args.iter().any(|(_, arg)| {
+            let mut arg = arg.clone();
+            let _ = VisitMut::visit(&mut arg, &mut DateParts(&[], &mut None));
+            Visit::visit(&arg, &mut Outside(0)).is_break()
+        })
+    }
+
+    /// `body`, a query, in place of the call of a table function. It has the
+    /// `columns` of the function, each a name and a type, whose values are cast to
+    /// that type; without them it stays as it is, to see what types it has. The
+    /// rest is as for [`Self::expanded`].
+    ///
+    /// # Errors
+    /// Those of [`Self::expanded`].
+    pub fn expanded_table(
+        &self,
+        body: &FunctionBody,
+        columns: Option<&[(String, String)]>,
+        tables: &ColumnsOf<'_>,
+        number: usize,
+    ) -> SfResult<CallValue> {
+        let mut call = self.clone();
+        for (_, arg) in &mut call.args {
+            unwritten(arg);
+        }
+        let CallValue::Expr(expr) = call.expanded(body, &[], tables, number)? else {
+            return Err(SfError::internal("a body that is a table"));
+        };
+        let mut expr = *expr;
+        while let Expr::Nested(inner) = expr {
+            expr = *inner;
+        }
+        let Expr::Subquery(subquery) = expr else {
+            return Err(SfError::internal("a table function without a query"));
+        };
+        let lateral = self.is_correlated();
+        let Some(columns) = columns else {
+            return Ok(CallValue::Table {
+                query: subquery,
+                lateral,
+            });
+        };
+        let mut subquery = subquery;
+        if cast_in_place(&mut subquery, columns, lateral)? {
+            return Ok(CallValue::Table {
+                query: subquery,
+                lateral,
+            });
+        }
+        // The engine can't tell the columns of the relations before it any more.
+        if lateral {
+            return Err(SfError::not_supported(format!(
+                "the table function '{}' with columns of other tables as arguments, as its body is \
+                 more than a SELECT with a WHERE",
+                self.written()
+            )));
+        }
+        let inner = |at: usize| format!("COLUMN{at}{BODY_SUFFIX}{number}");
+        let quoted = |name: &str| Ident::with_quote('"', name);
+        let items = columns
+            .iter()
+            .enumerate()
+            .map(|(at, (name, ty))| {
+                let column = Expr::Identifier(quoted(&inner(at)));
+                Ok((name.clone(), cast_over(&column, ty)?))
+            })
+            .collect::<SfResult<_>>()?;
+        let mut query = select_of(items)?;
+        if let SetExpr::Select(select) = query.body.as_mut() {
+            select.from = vec![TableWithJoins {
+                relation: TableFactor::Derived {
+                    lateral: false,
+                    subquery,
+                    alias: Some(TableAlias {
+                        explicit: true,
+                        name: quoted(&format!("BODY{BODY_SUFFIX}{number}")),
+                        columns: (0..columns.len())
+                            .map(|at| TableAliasColumnDef {
+                                name: quoted(&inner(at)),
+                                data_type: None,
+                            })
+                            .collect(),
+                        at: None,
+                    }),
+                    sample: None,
+                },
+                joins: Vec::new(),
+            }];
+        }
+        Ok(CallValue::Table {
+            query: Box::new(query),
+            lateral,
+        })
     }
 
     /// The call with an argument for every parameter, in order, of the overload
@@ -356,7 +597,7 @@ impl FunctionCall {
             ..self.name.clone()
         }
         .encode(at.map_or_else(sqlparser::tokenizer::Span::empty, |id| id.span));
-        Ok(CallValue(Expr::Function(function)))
+        Ok(CallValue::Expr(Box::new(Expr::Function(function))))
     }
 
     /// `body` with the arguments of the call, each cast to the type that `casts`
@@ -428,7 +669,9 @@ impl FunctionCall {
             }
             ControlFlow::<()>::Continue(())
         });
-        Ok(CallValue(Expr::Nested(Box::new(no_ordinal(expr)?))))
+        Ok(CallValue::Expr(Box::new(Expr::Nested(Box::new(
+            no_ordinal(expr)?,
+        )))))
     }
 }
 
@@ -475,7 +718,128 @@ pub enum Filling<'a> {
 
 /// What is put in place of a [`FunctionCall`].
 #[derive(Debug, Clone)]
-pub struct CallValue(Expr);
+pub enum CallValue {
+    /// The value of the call.
+    Expr(Box<Expr>),
+    /// The rows of the call of a table function.
+    Table {
+        /// The rows.
+        query: Box<Query>,
+        /// Whether it reads the relations before it.
+        lateral: bool,
+    },
+}
+
+/// Takes the places of the names in `arg` away, so that none is taken for an item
+/// of the SELECT list that it is put beside: those have the declared names of the
+/// function's columns. A name with a place is one that a user wrote there.
+fn unwritten(arg: &mut Expr) {
+    let _ = visit_expressions_mut(arg, |e| {
+        let ids = match e {
+            Expr::Identifier(id) => std::slice::from_mut(id),
+            Expr::CompoundIdentifier(ids) => ids.as_mut_slice(),
+            _ => &mut [],
+        };
+        for id in ids {
+            id.span = sqlparser::tokenizer::Span::empty();
+        }
+        ControlFlow::<()>::Continue(())
+    });
+}
+
+/// Gives the items of `query` the names and types of `columns`, if it is a plain
+/// SELECT that names each: no grouping, order or limit, which can mean an item.
+/// Returns whether it is one.
+///
+/// The engine plans a query with columns of the relations before it (`lateral`) only
+/// if they are in its WHERE, or if it has no table and no WHERE.
+fn cast_in_place(query: &mut Query, columns: &[(String, String)], lateral: bool) -> SfResult<bool> {
+    let plain = query.with.is_none()
+        && query.order_by.is_none()
+        && query.limit_clause.is_none()
+        && query.fetch.is_none();
+    let SetExpr::Select(select) = query.body.as_mut() else {
+        return Ok(false);
+    };
+    let grouped = |item: &SelectItem| {
+        visit_expressions(item, |e| match e {
+            Expr::Function(f) if f.over.is_some() || crate::aliases::is_aggregate(f) => {
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        })
+        .is_break()
+    };
+    let is_plain = plain
+        && select.distinct.is_none()
+        && select.top.is_none()
+        && select.having.is_none()
+        && select.qualify.is_none()
+        && matches!(&select.group_by, GroupByExpr::Expressions(e, m) if e.is_empty() && m.is_empty())
+        && select.projection.len() == columns.len()
+        && !select.projection.iter().any(|item| {
+            grouped(item)
+                || !matches!(
+                    item,
+                    SelectItem::ExprWithAlias { .. } | SelectItem::UnnamedExpr(_)
+                )
+        });
+    let without_table = select.from.is_empty();
+    let condition = select.selection.as_ref();
+    if !is_plain || lateral && condition.is_some_and(|e| without_table || reads(e)) {
+        return Ok(false);
+    }
+    // An alias of the body can be read in it, so its name has to stay for that.
+    let read = select.projection.iter().any(|item| {
+        let SelectItem::ExprWithAlias { alias, .. } = item else {
+            return false;
+        };
+        let reads = |e: &Expr| match e {
+            Expr::Identifier(id) if id == alias => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        };
+        // `x AS x` names the column itself.
+        let in_items = select.projection.iter().any(|other| {
+            !matches!(other, SelectItem::ExprWithAlias { expr, .. } if matches!(expr, Expr::Identifier(id) if id == alias))
+                && visit_expressions(other, reads).is_break()
+        });
+        let in_where = select.selection.as_ref().is_some_and(|e| visit_expressions(e, reads).is_break());
+        let is_own = matches!(item, SelectItem::ExprWithAlias { expr, .. } if matches!(expr, Expr::Identifier(id) if id == alias));
+        (in_items || in_where) && !is_own
+    });
+    if read {
+        return Ok(false);
+    }
+    for (item, (name, ty)) in select.projection.iter_mut().zip(columns) {
+        let (SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr)) = item else {
+            continue;
+        };
+        let value = cast_over(expr, ty)?;
+        *item = SelectItem::ExprWithAlias {
+            expr: value,
+            alias: Ident::with_quote('"', name),
+        };
+    }
+    Ok(true)
+}
+
+/// `SELECT <expression> AS <name>, …` for the engine.
+fn select_of(items: Vec<(String, Expr)>) -> SfResult<Query> {
+    let mut statements = limits::parse("SELECT 1")?;
+    let Some(Statement::Query(mut query)) = statements.pop() else {
+        return Err(SfError::internal("a query that is none"));
+    };
+    if let SetExpr::Select(select) = query.body.as_mut() {
+        select.projection = items
+            .into_iter()
+            .map(|(name, expr)| SelectItem::ExprWithAlias {
+                expr,
+                alias: Ident::with_quote('"', name),
+            })
+            .collect();
+    }
+    Ok(*query)
+}
 
 /// The number of the parameter that `e` stands for in a body.
 fn argument(e: &Expr) -> Option<usize> {
@@ -556,6 +920,37 @@ impl FunctionBody {
             expr = Some(*inner);
         }
         matches!(expr, Some(Expr::Value(v)) if v.value == Value::Null)
+    }
+
+    /// Whether the body is a query, as a table function needs one.
+    #[must_use]
+    pub fn is_query(&self) -> bool {
+        let mut expr = self.expr().ok();
+        while let Some(Expr::Nested(inner)) = expr {
+            expr = Some(*inner);
+        }
+        matches!(expr, Some(Expr::Subquery(_)))
+    }
+
+    /// Which columns of the body, a query, are the constant `NULL`, as far as it
+    /// names them.
+    #[must_use]
+    pub fn null_columns(&self) -> Vec<bool> {
+        let mut expr = self.expr().ok();
+        while let Some(Expr::Nested(inner)) = expr {
+            expr = Some(*inner);
+        }
+        let Some(Expr::Subquery(query)) = expr else {
+            return Vec::new();
+        };
+        let SetExpr::Select(select) = *query.body else {
+            return Vec::new();
+        };
+        let is_null = |item: &SelectItem| {
+            matches!(item, SelectItem::ExprWithAlias { expr: Expr::Value(v), .. }
+                | SelectItem::UnnamedExpr(Expr::Value(v)) if v.value == Value::Null)
+        };
+        select.projection.iter().map(is_null).collect()
     }
 
     /// How many columns the query has that is the body, if that can be told.
@@ -664,18 +1059,50 @@ fn without_select(query: &mut Query) {
     }
 }
 
+/// Whether `text` reads the directory table of a stage, which the parser takes for a
+/// function of a bind variable.
+fn reads_directory(text: &str) -> bool {
+    let Ok(tokens) = Tokenizer::new(&SnowflakeDialect {}, text).tokenize() else {
+        return false;
+    };
+    let tokens: Vec<_> = tokens
+        .iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
+        .collect();
+    tokens.windows(3).any(|t| {
+        matches!(t[0], Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("DIRECTORY"))
+            && *t[1] == Token::LParen
+            && t[2].to_string().starts_with('@')
+    })
+}
+
+/// Whether `text`, a body in brackets, is a query that is right by itself, such as
+/// `(SELECT 1) UNION ALL (SELECT 2)`, which the parser doesn't read in the brackets
+/// around a body.
+#[must_use]
+pub fn is_query_in_brackets(text: &str) -> bool {
+    text.trim_start().starts_with('(')
+        && limits::parse(text)
+            .is_ok_and(|parsed| matches!(parsed.as_slice(), [Statement::Query(_)]))
+}
+
 /// Reads `text`, the body of a function with these parameters, which are in upper
 /// case: that is how a body finds them, however they were written (recorded
 /// 2026-12-26). As on Snowflake the body is read in parentheses, so that a query
-/// is a scalar subquery.
+/// is a scalar subquery; for a table function (`is_table`) it stays a query.
 ///
 /// # Errors
 /// `001003` / `42000` when `text` is no expression and no query, `002210` for a
 /// bind variable, `000008` for more than one statement, `SNOWMOCK-0001` for what
 /// snowmock doesn't have.
-pub fn function_body(text: &str, parameters: &[String]) -> SfResult<FunctionBody> {
+pub fn function_body(text: &str, parameters: &[String], is_table: bool) -> SfResult<FunctionBody> {
     if matches!(stage::source::mark(text)?, Cow::Owned(_)) {
         return Err(SfError::not_supported("a function that reads staged files"));
+    }
+    if reads_directory(text) {
+        return Err(SfError::not_supported(
+            "a function that reads DIRECTORY(@<stage>)",
+        ));
     }
     let sql = format!("SELECT ({text})");
     let mut statements = limits::parse(&sql)?;
@@ -727,7 +1154,9 @@ pub fn function_body(text: &str, parameters: &[String]) -> SfResult<FunctionBody
         ));
     }
     let mut query = query;
-    without_select(&mut query);
+    if !is_table {
+        without_select(&mut query);
+    }
     let mut query = SqlQuery::new(*query, &sql);
     if !query.sequence_candidates().is_empty() || !query.required_sequences().is_empty() {
         return Err(SfError::not_supported("a function that reads a sequence"));
@@ -742,6 +1171,10 @@ pub fn function_body(text: &str, parameters: &[String]) -> SfResult<FunctionBody
         None => Ok(FunctionBody { query }),
     }
 }
+
+/// The parts of a name that asks a body's `columns` for those of the table function
+/// that follows.
+pub const TABLE_FUNCTION: &str = TABLE_MARKER;
 
 /// The place of the argument that is the name of a date part, in the functions
 /// that take one without quotes. That of `TRUNC` can be a column too.
@@ -1091,6 +1524,7 @@ impl VisitorMut for Apart<'_> {
         ControlFlow::Continue(())
     }
 
+    #[allow(clippy::too_many_lines)] // one arm for each kind of relation
     // After what is in the factor: the subquery that is put in has its names.
     fn post_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
         match factor {
@@ -1170,7 +1604,37 @@ impl VisitorMut for Apart<'_> {
                     sample: None,
                 };
             }
-            _ => return self.refuse("a table function, SAMPLE or AT"),
+            TableFactor::TableFunction {
+                expr: Expr::Function(function),
+                alias,
+            } => {
+                let Some(name) = Name::decode(&function.name) else {
+                    return self.refuse("such a table function");
+                };
+                // As it is a call still, its columns are those of the function.
+                let Some(columns) = (self.columns)(&name.table_key()) else {
+                    return self.refuse("such a table function");
+                };
+                let last = name.written.last().map_or("", |name| name);
+                let mut own = alias.take().unwrap_or_else(|| TableAlias {
+                    explicit: true,
+                    name: Ident::with_quote('"', last),
+                    columns: Vec::new(),
+                    at: None,
+                });
+                if own.columns.is_empty() {
+                    own.columns = columns
+                        .iter()
+                        .map(|name| TableAliasColumnDef {
+                            name: Ident::with_quote('"', name),
+                            data_type: None,
+                        })
+                        .collect();
+                }
+                self.rename_alias(&mut own);
+                *alias = Some(own);
+            }
+            _ => return self.refuse("such a table function, SAMPLE or AT"),
         }
         ControlFlow::Continue(())
     }
@@ -1255,6 +1719,16 @@ fn names_in(body: &Expr, columns: &ColumnsOf<'_>) -> BTreeSet<String> {
         fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
             if let TableFactor::Table { name, .. } = factor {
                 self.0.extend((self.1)(&parts(name)).into_iter().flatten());
+            }
+            if let TableFactor::TableFunction {
+                expr: Expr::Function(function),
+                alias,
+            } = factor
+                && let Some(name) = Name::decode(&function.name)
+            {
+                self.0
+                    .extend((self.1)(&name.table_key()).into_iter().flatten());
+                self.aliases(alias.as_ref());
             }
             if let TableFactor::Table { alias, .. } | TableFactor::Derived { alias, .. } = factor {
                 self.aliases(alias.as_ref());
@@ -1521,26 +1995,67 @@ impl SqlQuery {
             type Break = ();
             fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
                 if let Expr::Function(function) = e
-                    && let Some(at) = self
-                        .values
-                        .iter()
-                        .position(|(c, _)| c.function == *function)
+                    && let Some(at) = self.at(function)?
+                    && let CallValue::Expr(value) = &self.values[at].1
                 {
-                    let Some(left) = self.left.checked_sub(self.sizes[at]) else {
-                        return ControlFlow::Break(());
+                    *e = Expr::clone(value);
+                }
+                ControlFlow::Continue(())
+            }
+
+            fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+                if let TableFactor::TableFunction {
+                    expr: Expr::Function(function),
+                    alias,
+                } = factor
+                    && let Some(name) = Name::decode(&function.name)
+                    && let Some((_, CallValue::Table { query, lateral })) =
+                        self.values.iter().find(|(c, _)| c.function == *function)
+                {
+                    self.at(function)?;
+                    // Without an alias the function's name is one.
+                    let own = || TableAlias {
+                        explicit: true,
+                        name: Ident::with_quote('"', name.written.last().map_or("", |n| n)),
+                        columns: Vec::new(),
+                        at: None,
                     };
-                    *self.left = left;
-                    *e = self.values[at].1.0.clone();
+                    *factor = TableFactor::Derived {
+                        lateral: *lateral,
+                        subquery: query.clone(),
+                        alias: Some(alias.take().unwrap_or_else(own)),
+                        sample: None,
+                    };
                 }
                 ControlFlow::Continue(())
             }
         }
+        impl PutIn<'_> {
+            /// The place of the value for `function`, if what is left has room for it.
+            fn at(&mut self, function: &Function) -> ControlFlow<(), Option<usize>> {
+                let mut values = self.values.iter();
+                let Some(at) = values.position(|(c, _)| c.function == *function) else {
+                    return ControlFlow::Continue(None);
+                };
+                match self.left.checked_sub(self.sizes[at]) {
+                    Some(left) => {
+                        *self.left = left;
+                        ControlFlow::Continue(Some(at))
+                    }
+                    None => ControlFlow::Break(()),
+                }
+            }
+        }
         let size = |value: &CallValue| {
             let mut size = 0;
-            let _ = visit_expressions(&value.0, |_| {
+            let mut count = |_: &Expr| {
                 size += 1;
                 ControlFlow::<()>::Continue(())
-            });
+            };
+            let _ = match value {
+                CallValue::Expr(expr) => visit_expressions(&**expr, &mut count),
+                CallValue::Table { query, .. } => visit_expressions(&**query, &mut count),
+            };
             size
         };
         let mut out = self.clone();
@@ -1618,9 +2133,10 @@ pub fn with_default_calls(text: &str, values: &[(FunctionCall, CallValue)]) -> S
     let mut expr = marked_default(text)?;
     let _ = visit_expressions_mut(&mut expr, |e| {
         if let Expr::Function(function) = e
-            && let Some((_, value)) = values.iter().find(|(c, _)| c.function == *function)
+            && let Some((_, CallValue::Expr(value))) =
+                values.iter().find(|(c, _)| c.function == *function)
         {
-            *e = value.0.clone();
+            *e = Expr::clone(value);
         }
         ControlFlow::<()>::Continue(())
     });
@@ -1757,6 +2273,6 @@ impl FunctionCall {
                  each time more than once",
             ));
         }
-        Ok(CallValue(body))
+        Ok(CallValue::Expr(Box::new(body)))
     }
 }

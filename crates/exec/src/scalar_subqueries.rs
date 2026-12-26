@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{Column, DFSchemaRef, not_impl_err, plan_err};
+use datafusion::common::{Column, DFSchemaRef, ScalarValue, not_impl_err, plan_err};
 use datafusion::error::Result;
 use datafusion::functions_aggregate::expr_fn::count;
 use datafusion::logical_expr::expr::{Alias, Exists, InList, InSubquery, SetComparison};
@@ -251,6 +251,9 @@ struct Counted {
     plan: LogicalPlan,
     /// What each of its other columns is over no rows.
     empty: Vec<Expr>,
+    /// The same below a condition, where only a count isn't NULL: `LISTAGG` and the
+    /// aggregates that make arrays and objects are (recorded 2026-12-26).
+    refused: Vec<Expr>,
     /// Whether a condition was moved into the values.
     changed: bool,
     /// Whether a condition above the aggregate reads the outer query.
@@ -260,10 +263,10 @@ struct Counted {
 }
 
 impl Counted {
-    /// `expr` over no rows.
-    fn over_nothing(&self, expr: &Expr) -> Result<Expr> {
+    /// `expr` over no rows, where the columns are `values`: `empty` or `refused`.
+    fn over_nothing(&self, expr: &Expr, values: &[Expr]) -> Result<Expr> {
         let columns = self.plan.schema().columns();
-        let values: HashMap<_, _> = columns.iter().zip(&self.empty).collect();
+        let values: HashMap<_, _> = columns.iter().zip(values).collect();
         let value = expr.clone().transform_up(|expr| {
             Ok(match &expr {
                 Expr::Column(column) => match values.get(column) {
@@ -290,6 +293,7 @@ fn counted(plan: &LogicalPlan) -> Result<Option<Counted>> {
         LogicalPlan::Aggregate(aggregate) if aggregate.group_expr.is_empty() => {
             let mut functions = aggregate.aggr_expr.clone();
             let mut empty = Vec::with_capacity(functions.len());
+            let mut refused = Vec::with_capacity(functions.len());
             for function in &functions {
                 let value = function.clone().transform_up(|expr| {
                     Ok(match &expr {
@@ -300,7 +304,15 @@ fn counted(plan: &LogicalPlan) -> Result<Option<Counted>> {
                         _ => Transformed::no(expr),
                     })
                 })?;
-                empty.push(value.data.unalias());
+                let value = value.data.unalias();
+                refused.push(match &value {
+                    Expr::Literal(empty, metadata) if !empty.data_type().is_numeric() => {
+                        let null = ScalarValue::try_from(&empty.data_type())?;
+                        Expr::Literal(null, metadata.clone())
+                    }
+                    other => other.clone(),
+                });
+                empty.push(value);
             }
             functions.push(count(lit(1_i64)).alias(ROWS));
             let correlated = !outer_columns(&aggregate.input)?.is_empty();
@@ -308,6 +320,7 @@ fn counted(plan: &LogicalPlan) -> Result<Option<Counted>> {
             Ok(Some(Counted {
                 plan: LogicalPlan::Aggregate(aggregate),
                 empty,
+                refused,
                 changed: false,
                 reads_outer: false,
                 correlated,
@@ -363,9 +376,13 @@ fn project(projection: &Projection) -> Result<Option<Counted>> {
         None => None,
     };
     let schema = projection.input.schema();
-    let (mut values, mut empty) = (Vec::new(), Vec::new());
+    let (mut values, mut empty, mut refused) = (Vec::new(), Vec::new(), Vec::new());
     for expr in &projection.expr {
-        let nothing = inner.over_nothing(expr)?;
+        let below = inner.over_nothing(expr, &inner.refused)?;
+        let nothing = match &condition {
+            None => inner.over_nothing(expr, &inner.empty)?,
+            Some(_) => below.clone(),
+        };
         let value = match &condition {
             None => expr.clone(),
             Some(condition) => {
@@ -380,6 +397,7 @@ fn project(projection: &Projection) -> Result<Option<Counted>> {
         };
         values.push(value);
         empty.push(nothing);
+        refused.push(below);
     }
     values.push(inner.count().alias(ROWS));
     let reads_outer = inner.reads_outer || !outer.is_empty();
@@ -392,6 +410,7 @@ fn project(projection: &Projection) -> Result<Option<Counted>> {
     Ok(Some(Counted {
         plan: LogicalPlan::Projection(Projection::try_new(values, below)?),
         empty,
+        refused,
         changed,
         reads_outer,
         correlated,

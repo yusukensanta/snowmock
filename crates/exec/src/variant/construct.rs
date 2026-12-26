@@ -532,6 +532,17 @@ impl AggregateUDFImpl for ArrayAgg {
         }))
     }
 
+    /// The value over no rows, which an outer row without a match has beside a
+    /// `LATERAL`.
+    fn default_value(&self, _data_type: &DataType) -> Result<ScalarValue> {
+        Collected {
+            items: Vec::new(),
+            keys: None,
+            distinct: false,
+        }
+        .evaluate()
+    }
+
     fn state_fields(&self, _args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
         Ok(vec![Arc::new(Field::new("items", DataType::Utf8, true))])
     }

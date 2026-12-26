@@ -107,6 +107,33 @@ fn rank(from: Option<SfType>, to: SfType) -> Option<usize> {
     taken_for(from).iter().position(|f| *f == family(to))
 }
 
+/// Whether an argument of the type `from` is taken for a parameter of a table
+/// function: there are no conversions, not even to another scale (recorded
+/// 2026-12-26).
+fn as_declared(from: Option<SfType>, to: SfType) -> bool {
+    from.is_some_and(|from| same_type(from, to) && scale(from) == scale(to))
+}
+
+/// The digits of a type after the point.
+fn scale(ty: SfType) -> Option<u8> {
+    match ty {
+        SfType::Number { scale, .. }
+        | SfType::Time { scale }
+        | SfType::TimestampNtz { scale }
+        | SfType::TimestampLtz { scale }
+        | SfType::TimestampTz { scale } => Some(scale),
+        _ => None,
+    }
+}
+
+/// Whether a body of the type `actual` can be one of a function that declares the
+/// type `declared`. The scale of a time is part of its type here, that of a number
+/// isn't.
+fn same_type(actual: SfType, declared: SfType) -> bool {
+    family(actual) == family(declared)
+        && (matches!(actual, SfType::Number { .. }) || scale(actual) == scale(declared))
+}
+
 /// The type that an argument is cast to for a parameter of the type `to`, `None`
 /// when it stays as it is. An argument of the parameter's own type keeps its
 /// length and its precision, also where they are larger than the parameter's, and
@@ -169,22 +196,26 @@ struct Overload {
     body: Option<String>,
     /// Whether a version before this stored it, without the types of its parameters.
     is_old: bool,
+    /// The columns of a table function, each with its type.
+    table: Option<Vec<(String, String)>>,
     /// Whether the statement is the one that creates it.
     is_new: bool,
 }
 
 impl Overload {
-    /// `None` for a table function, which is none in an expression.
-    fn of(object: &CatalogObject, is_new: bool) -> Option<Self> {
+    fn of(object: &CatalogObject, is_new: bool) -> Self {
         let fact = |key: &str| object.properties.get(key).cloned();
         let returns = fact(routine::RETURNS).unwrap_or_default();
-        if returns.starts_with("TABLE ") {
-            return None;
-        }
+        let table = returns.starts_with("TABLE ").then(|| {
+            let columns = fact(routine::COLUMNS).unwrap_or_default();
+            let columns = routine::parameters(&columns).into_iter();
+            columns.map(|c| (c.name, column_type(&c.ty))).collect()
+        });
         let parameters = fact(routine::PARAMETERS).map(|text| routine::parameters(&text));
-        Some(Self {
+        Self {
             key: object.key.clone(),
             returns,
+            table,
             // An external function or a data metric function has a text of its own.
             language: (object.subtype.clone())
                 .or_else(|| fact(routine::LANGUAGE))
@@ -201,7 +232,12 @@ impl Overload {
                 })
                 .collect(),
             is_new,
-        })
+        }
+    }
+
+    /// The type of what a call gives, as far as the declaration tells it.
+    fn returned(&self) -> SfType {
+        snowmock_sql::type_of(&self.returns).unwrap_or(SfType::TEXT)
     }
 
     fn required(&self) -> usize {
@@ -240,6 +276,16 @@ impl Overload {
 
     fn home(&self) -> [&str; 2] {
         [&self.key.database, &self.key.schema].map(|part| part.as_deref().unwrap_or_default())
+    }
+}
+
+/// The type that a column of a table function is cast to. Text without a length can
+/// have as much as Snowflake shows for it (recorded 2026-12-26).
+fn column_type(written: &str) -> String {
+    match snowmock_sql::type_of(written) {
+        Ok(SfType::Varchar { .. }) if !written.contains('(') => "VARCHAR(134217728)".to_string(),
+        Ok(ty) => ty.to_string(),
+        Err(_) => written.to_string(),
     }
 }
 
@@ -286,6 +332,7 @@ fn invalid_types(call: &FunctionCall, types: &[Option<SfType>]) -> SfError {
 /// `000953` for an argument without a name after one with, `000942` for a name
 /// given twice, `000944` when no overload has the names, `000939` for too many
 /// arguments, `001044` for none where one is needed.
+#[allow(clippy::too_many_lines)] // one step after the other
 fn fitting(call: &FunctionCall, overloads: &[Overload]) -> SfResult<Vec<(usize, Slots)>> {
     let written = call.written();
     let function = written.last();
@@ -309,6 +356,14 @@ fn fitting(call: &FunctionCall, overloads: &[Overload]) -> SfResult<Vec<(usize, 
     }
     let mut given: Vec<&str> = names.iter().copied().flatten().collect();
     let positional = names.iter().take_while(|name| name.is_none()).count();
+    if call.is_table() && positional > 0 && !given.is_empty() {
+        return Err(at_call(
+            call,
+            "000943",
+            "42601",
+            &format!("illegal mixing of named and positional arguments for function {function}"),
+        ));
+    }
     if names.iter().skip(positional).any(Option::is_none) {
         return Err(at_call(
             call,
@@ -368,7 +423,8 @@ fn fitting(call: &FunctionCall, overloads: &[Overload]) -> SfResult<Vec<(usize, 
     }
     let most = overloads.iter().map(|o| o.parameters.len()).max();
     let most = most.unwrap_or_default();
-    if names.len() > most {
+    // Those of a table function fail for their types.
+    if names.len() > most && !call.is_table() {
         return Err(at_call(
             call,
             "000939",
@@ -407,7 +463,12 @@ fn pick(
             let Some(argument) = *slot else { continue };
             let to = parameter.ty.clone()?;
             let from = types.get(argument).copied().flatten();
-            match rank(from, to) {
+            let rank = if call.is_table() {
+                as_declared(from, to).then_some(0)
+            } else {
+                rank(from, to)
+            };
+            match rank {
                 Some(rank) => ranks[argument] = rank,
                 None => takes = false,
             }
@@ -449,7 +510,18 @@ fn read_body(
     names: &[String],
     depth: usize,
 ) -> SfResult<FunctionBody> {
-    let mut body = function_body(text, names)?;
+    // `IDENTIFIER('t')` is a name before the body is anything else.
+    let replaced =
+        crate::stage_exec::named(text, &BTreeMap::new(), variables).map_err(|e| {
+            match e.code.as_str() {
+                "001003" | "002049" => {
+                    SfError::not_supported("IDENTIFIER in a function of something else than a name")
+                }
+                _ => e,
+            }
+        })?;
+    let text = replaced.as_ref().map_or(text, |(sql, _)| sql.as_str());
+    let mut body = function_body(text, names, overload.table.is_some())?;
     let query = body
         .query
         .with_variables(&|reference, at| match reference {
@@ -472,6 +544,23 @@ fn read_body(
 
 /// The columns of the table with this full name, for a body that reads it.
 fn columns_of(store: &dyn MetadataStore, full: &[String]) -> Option<Vec<String>> {
+    if let [marker, database, schema, function] = full
+        && marker == snowmock_sql::TABLE_FUNCTION
+    {
+        let stored = store
+            .objects("FUNCTION", Some(database), Some(schema))
+            .ok()?;
+        let mut all = stored
+            .iter()
+            .filter(|o| o.key.name == *function)
+            .filter_map(|o| Overload::of(o, false).table)
+            .map(|columns| columns.into_iter().map(|(name, _)| name).collect());
+        let first = all.next()?;
+        // Overloads can have other columns.
+        return all
+            .all(|other: Vec<String>| other == first)
+            .then_some(first);
+    }
     let [database, schema, table] = full else {
         return None;
     };
@@ -493,12 +582,14 @@ struct Known<'a> {
     store: &'a dyn MetadataStore,
     /// The function that the statement creates, which isn't stored yet.
     creates: Option<&'a CatalogObject>,
-    found: BTreeMap<Full, Vec<Overload>>,
+    found: BTreeMap<(Full, bool), Vec<Overload>>,
 }
 
 impl Known<'_> {
-    fn overloads(&mut self, full: &Full) -> SfResult<&[Overload]> {
-        if !self.found.contains_key(full) {
+    /// The scalar functions of a name, or the table functions of it.
+    fn overloads(&mut self, full: &Full, is_table: bool) -> SfResult<&[Overload]> {
+        let key = (full.clone(), is_table);
+        if !self.found.contains_key(&key) {
             let [database, schema, name] = full;
             let named = |key: &ObjectKey| key.name == *name;
             let creates = self.creates.filter(|o| {
@@ -512,11 +603,31 @@ impl Known<'_> {
             let overloads = stored
                 .iter()
                 .filter(|o| named(&o.key) && creates.is_none_or(|new| new.key != o.key))
-                .filter_map(|o| Overload::of(o, false))
-                .chain(creates.and_then(|o| Overload::of(o, true)));
-            self.found.insert(full.clone(), overloads.collect());
+                .map(|o| Overload::of(o, false))
+                .chain(creates.map(|o| Overload::of(o, true)))
+                .filter(|o| o.table.is_some() == is_table);
+            self.found.insert(key.clone(), overloads.collect());
         }
-        Ok(self.found.get(full).map_or(&[], Vec::as_slice))
+        Ok(self.found.get(&key).map_or(&[], Vec::as_slice))
+    }
+}
+
+/// `002142` or `002143` for the table function that `call` names. None for one of
+/// Snowflake's own schemas, which are more than snowmock knows.
+fn unknown_table_function(call: &FunctionCall) -> Option<SfError> {
+    let name = call.written();
+    let error = |code: &str, kind: &str| {
+        SfError::new(
+            code,
+            "42601",
+            format!("SQL compilation error:\nUnknown {kind} {name}"),
+        )
+    };
+    match name.0.as_slice() {
+        [_] => Some(error("002142", "table function")),
+        [schema, _] | [_, schema, _] if schema == "INFORMATION_SCHEMA" => None,
+        [database, _, _] if database == "SNOWFLAKE" => None,
+        _ => Some(error("002143", "user-defined table function")),
     }
 }
 
@@ -540,6 +651,7 @@ impl CatalogExec<'_> {
         self.with_new_function(query, depth, (action, target), None)
     }
 
+    #[allow(clippy::too_many_lines)] // one step after the other
     fn with_new_function(
         &self,
         query: &SqlQuery,
@@ -549,12 +661,20 @@ impl CatalogExec<'_> {
     ) -> SfResult<Option<Expanded>> {
         let calls = on_stack(depth, || query.function_calls())?;
         let mut names: Vec<(ObjName, Full)> = Vec::new();
-        for call in calls.iter().filter(|call| call.full().is_none()) {
+        let mut all: Vec<(&FunctionCall, Option<Full>)> = Vec::new();
+        for call in &calls {
+            if let Some(full) = call.full() {
+                all.push((call, Some(full.clone())));
+                continue;
+            }
             let written = call.written();
             // Without a schema there is no such function.
-            if let Ok((d, s, f)) = self.resolve_table(&written, action) {
-                names.push((written, [d, s, f]));
+            let full = self.resolve_table(&written, action).ok();
+            let full = full.map(|(d, s, f)| [d, s, f]);
+            if let Some(full) = &full {
+                names.push((written, full.clone()));
             }
+            all.push((call, full));
         }
         let mut known = Known {
             store: self.store,
@@ -562,9 +682,18 @@ impl CatalogExec<'_> {
             found: BTreeMap::new(),
         };
         let mut any = false;
-        let full = calls.iter().filter_map(FunctionCall::full);
-        for name in full.chain(names.iter().map(|(_, full)| full)) {
-            any |= !known.overloads(name)?.is_empty();
+        for (call, full) in all {
+            let found = match &full {
+                Some(full) => !known.overloads(full, call.is_table())?.is_empty(),
+                None => false,
+            };
+            if call.is_table()
+                && !found
+                && let Some(error) = unknown_table_function(call)
+            {
+                return Err(error);
+            }
+            any |= found;
         }
         if !any {
             return Ok(None);
@@ -596,9 +725,15 @@ impl CatalogExec<'_> {
                 .ok_or_else(|| SfError::internal("a query that is gone"))?;
             for call in on_stack(stack::STATEMENT, || query.function_calls())? {
                 let overloads = match call.full() {
-                    Some(full) => known.overloads(full)?,
+                    Some(full) => known.overloads(full, call.is_table())?,
                     None => &[],
                 };
+                if call.is_table()
+                    && overloads.is_empty()
+                    && let Some(error) = unknown_table_function(&call)
+                {
+                    return Err(error);
+                }
                 if !overloads.is_empty() {
                     let overloads = overloads.to_vec();
                     calls.push((call, overloads));
@@ -638,6 +773,7 @@ impl CatalogExec<'_> {
     /// Only the calls of the first part of the statement get one that depends on
     /// types: in the others, a column can be what a call computes, whose type isn't
     /// known before its body is there.
+    #[allow(clippy::too_many_lines)] // one step after the other
     fn call_values(
         &self,
         query: &SqlQuery,
@@ -679,14 +815,22 @@ impl CatalogExec<'_> {
         let probes: Vec<_> = calls
             .iter()
             .enumerate()
-            .map(|(number, (call, _))| (call.clone(), call.probe(number)))
-            .collect();
+            .zip(&fits)
+            .map(|((number, (call, overloads)), fits)| {
+                let at = fits.first().map_or(0, |(at, _)| *at);
+                let value = match &overloads[at].table {
+                    Some(columns) => call.table_probe(number, columns)?,
+                    None => call.probe(number),
+                };
+                Ok((call.clone(), value))
+            })
+            .collect::<SfResult<_>>()?;
         let returns: Vec<SfType> = calls
             .iter()
             .zip(&fits)
             .map(|((_, overloads), fits)| {
                 let at = fits.first().map_or(0, |(at, _)| *at);
-                snowmock_sql::type_of(&overloads[at].returns).unwrap_or(SfType::TEXT)
+                overloads[at].returned()
             })
             .collect();
         let asked = on_stack(stack::STATEMENT, || {
@@ -798,7 +942,13 @@ impl CatalogExec<'_> {
         let depth = call.depth() + 1;
         on_stack(stack::STATEMENT, move || {
             let body = read_body(store, variables, overload, text, &overload.names(), depth)?;
-            call.expanded(&body, casts, &|full| columns_of(store, full), number)
+            let tables = |full: &[String]| columns_of(store, full);
+            match &overload.table {
+                // Its own types are wanted, to compare them with the declared ones.
+                Some(_) if overload.is_new => call.expanded_table(&body, None, &tables, number),
+                Some(columns) => call.expanded_table(&body, Some(columns), &tables, number),
+                None => call.expanded(&body, casts, &tables, number),
+            }
         })?
     }
 }
@@ -835,9 +985,7 @@ impl CatalogExec<'_> {
         if mode == CreateMode::IfNotExists && self.store.object(&new.key)?.is_some() {
             return Ok(());
         }
-        let Some(overload) = Overload::of(new, true) else {
-            return Ok(());
-        };
+        let overload = Overload::of(new, true);
         let wrong = |code: &str, detail: String| {
             Err(SfError::new(
                 code,
@@ -868,7 +1016,7 @@ impl CatalogExec<'_> {
         };
         if let (Some(database), Some(schema)) = (&new.key.database, &new.key.schema) {
             let full = [database.clone(), schema.clone(), new.key.name.clone()];
-            let mut others = known.overloads(&full)?.iter();
+            let mut others = known.overloads(&full, overload.table.is_some())?.iter();
             if others.any(|other| !other.is_old && other.key != new.key && clash(&overload, other))
             {
                 return Err(SfError::new(
@@ -897,6 +1045,19 @@ impl CatalogExec<'_> {
                 format!("Argument '{twice}' repeats in the function signature."),
             ));
         }
+        if let Some(columns) = &overload.table {
+            let names = || columns.iter().map(|(name, _)| name);
+            if let Some((_, twice)) = names()
+                .enumerate()
+                .find(|(i, name)| names().take(*i).any(|before| before == *name))
+            {
+                return Err(SfError::new(
+                    "090211",
+                    "42601",
+                    format!("Return signature contains a duplicate column name '{twice}'."),
+                ));
+            }
+        }
         self.check_body(new, &overload)
     }
 
@@ -910,27 +1071,37 @@ impl CatalogExec<'_> {
             return Ok(());
         }
         let (store, variables) = (self.store, self.variables);
-        let read = on_stack(stack::STATEMENT, || -> SfResult<(bool, Option<usize>)> {
-            for parameter in &overload.parameters {
-                if let Some(text) = &parameter.default {
-                    let default = read_body(store, variables, overload, text, &[], 1)?;
-                    default.check_names()?;
-                    if default.reads() {
-                        return Err(SfError::new(
-                            "000947",
-                            "42601",
-                            format!(
-                                "SQL compilation error: error line 0 at position 0\n\
+        let read = on_stack(
+            stack::STATEMENT,
+            || -> SfResult<(bool, Option<usize>, Vec<bool>)> {
+                for parameter in &overload.parameters {
+                    if let Some(text) = &parameter.default {
+                        let default = read_body(store, variables, overload, text, &[], 1)?;
+                        default.check_names()?;
+                        if default.reads() {
+                            return Err(SfError::new(
+                                "000947",
+                                "42601",
+                                format!(
+                                    "SQL compilation error: error line 0 at position 0\n\
                                  invalid default argument expression {text}"
-                            ),
-                        ));
+                                ),
+                            ));
+                        }
                     }
                 }
-            }
-            let body = read_body(store, variables, overload, text, &overload.names(), 1)?;
-            Ok((body.is_null(), body.columns()))
-        })?;
-        let (is_null, columns) = match read {
+                let body = read_body(store, variables, overload, text, &overload.names(), 1)?;
+                if overload.table.is_some() && !body.is_query() {
+                    return Err(SfError::new(
+                        "090209",
+                        "42601",
+                        format!("Table function definition expected a subquery, found '{text}'."),
+                    ));
+                }
+                Ok((body.is_null(), body.columns(), body.null_columns()))
+            },
+        )?;
+        let (is_null, columns, nulls) = match read {
             Ok(read) => read,
             Err(error) => return self.known_failure(error, overload),
         };
@@ -945,12 +1116,12 @@ impl CatalogExec<'_> {
                 ),
             ))
         };
-        if columns.is_some_and(|n| n != 1) {
+        if overload.table.is_none() && columns.is_some_and(|n| n != 1) {
             return mismatch("ROW");
         }
         let types: SfResult<Vec<SfType>> =
             overload.parameters.iter().map(|p| p.ty.clone()).collect();
-        let (Ok(types), Ok(declared)) = (types, snowmock_sql::type_of(returns)) else {
+        let Ok(types) = types else {
             return Ok(());
         };
         let quoted = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
@@ -962,35 +1133,32 @@ impl CatalogExec<'_> {
         .map(quoted);
         let args = types.iter().map(|ty| format!("CAST(NULL AS {ty})"));
         let call = format!(
-            "SELECT {}({})",
+            "{}({})",
             name.join("."),
             args.collect::<Vec<_>>().join(", ")
         );
-        let planned = self.type_of_call(&call, new);
-        let actual = match planned {
-            Ok(actual) => actual,
+        if let Some(columns) = &overload.table {
+            let planned = self.types_of(&format!("SELECT * FROM TABLE({call})"), new);
+            return match planned {
+                Ok(actual) => check_columns(columns, &actual, &nulls),
+                Err(error) => self.known_failure(error, overload),
+            };
+        }
+        let Ok(declared) = snowmock_sql::type_of(returns) else {
+            return Ok(());
+        };
+        let actual = match self.types_of(&format!("SELECT {call}"), new) {
+            Ok(actual) => actual.first().copied().unwrap_or(declared),
             Err(error) => return self.known_failure(error, overload),
         };
-        // The scale of a time is part of its type here, that of a number isn't.
-        let same = family(actual) == family(declared)
-            && match (actual, declared) {
-                (SfType::Time { scale: a }, SfType::Time { scale: b })
-                | (SfType::TimestampNtz { scale: a }, SfType::TimestampNtz { scale: b })
-                | (SfType::TimestampLtz { scale: a }, SfType::TimestampLtz { scale: b })
-                | (SfType::TimestampTz { scale: a }, SfType::TimestampTz { scale: b }) => a == b,
-                _ => true,
-            };
-        if is_null || same {
+        if is_null || same_type(actual, declared) {
             return Ok(());
         }
-        mismatch(&match actual {
-            SfType::Varchar { .. } => "VARCHAR(134217728)".to_string(),
-            other => other.to_string(),
-        })
+        mismatch(&shown(actual))
     }
 
-    /// The type of the one column of `sql`, which calls the function `new`.
-    fn type_of_call(&self, sql: &str, new: &CatalogObject) -> SfResult<SfType> {
+    /// The types of the columns of `sql`, which calls the function `new`.
+    fn types_of(&self, sql: &str, new: &CatalogObject) -> SfResult<Vec<SfType>> {
         let snowmock_sql::Compiled::Query(query) = snowmock_sql::compile(sql)? else {
             return Err(SfError::internal("a call that is no query"));
         };
@@ -1000,9 +1168,57 @@ impl CatalogExec<'_> {
         let planning = self.planning(stack_for(&sql, &tables));
         let time = self.statement_time();
         let columns = self.engine.describe_as(&sql, tables, time, planning)?;
-        let one = columns.first().map(|c| c.ty);
-        one.ok_or_else(|| SfError::internal("a call without a result"))
+        Ok(columns.into_iter().map(|c| c.ty).collect())
     }
+}
+
+/// A type as the errors of a function's body show it.
+fn shown(ty: SfType) -> String {
+    match ty {
+        SfType::Varchar { .. } => "VARCHAR(134217728)".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Fails when the columns of a table function's body aren't those that it declares.
+/// `nulls` tells which are `NULL` alone, which has any type.
+///
+/// # Errors
+/// `090212` for another number of them, `090210` for one of another type.
+fn check_columns(declared: &[(String, String)], actual: &[SfType], nulls: &[bool]) -> SfResult<()> {
+    if declared.len() != actual.len() {
+        return Err(SfError::new(
+            "090212",
+            "42601",
+            format!(
+                "Mismatch between declared return signature column count ({}) and actual column \
+                 count ({})",
+                declared.len(),
+                actual.len()
+            ),
+        ));
+    }
+    let nulls = nulls.iter().copied().chain(std::iter::repeat(false));
+    for (((name, ty), actual), is_null) in declared.iter().zip(actual).zip(nulls) {
+        if is_null {
+            continue;
+        }
+        let Ok(wanted) = snowmock_sql::type_of(ty) else {
+            continue;
+        };
+        if !same_type(*actual, wanted) {
+            return Err(SfError::new(
+                "090210",
+                "42601",
+                format!(
+                    "Declared return type '{ty}' for column '{name}' is incompatible with actual \
+                     return type '{}'",
+                    shown(*actual)
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl CatalogExec<'_> {
@@ -1050,7 +1266,7 @@ impl CatalogExec<'_> {
         for call in &calls {
             let written = call.written();
             let overloads = match self.resolve_table(&written, "CREATE TABLE") {
-                Ok((d, s, f)) => known.overloads(&[d, s, f])?,
+                Ok((d, s, f)) => known.overloads(&[d, s, f], false)?,
                 Err(_) => &[],
             };
             if overloads.is_empty() {
@@ -1110,7 +1326,10 @@ impl CatalogExec<'_> {
     /// What the body of `overload` fails with on Snowflake too. Any other error can
     /// be one that only snowmock has, and is left for the call.
     fn known_failure(&self, error: SfError, overload: &Overload) -> SfResult<()> {
+        let text = overload.body.as_deref().unwrap_or_default();
         match error.code.as_str() {
+            // Snowflake reads it.
+            "001003" if snowmock_sql::is_query_in_brackets(text) => Ok(()),
             "001003" => Err(SfError::new(
                 "090203",
                 "42601",
@@ -1120,8 +1339,10 @@ impl CatalogExec<'_> {
             "002139" | "002141" if !self.calls_unknown(overload) => Ok(()),
             // Its own databases aren't here.
             "002003" if error.message.contains("'SNOWFLAKE.") => Ok(()),
+            // Snowflake has a table of this name everywhere.
+            "002003" if error.message.contains(".DUAL'") => Ok(()),
             "000008" | "000904" | "000947" | "002003" | "002139" | "002141" | "002150"
-            | "002210" | "090206" => Err(error),
+            | "002142" | "002143" | "002210" | "090206" | "090209" => Err(error),
             _ => Ok(()),
         }
     }
@@ -1144,10 +1365,15 @@ impl CatalogExec<'_> {
             creates: None,
             found: BTreeMap::new(),
         };
-        calls.iter().filter_map(FunctionCall::full).any(|full| {
+        calls.iter().any(|call| {
+            let Some(full) = call.full() else {
+                return false;
+            };
             full[0] != "SNOWFLAKE"
                 && full[1] != "INFORMATION_SCHEMA"
-                && known.overloads(full).is_ok_and(<[_]>::is_empty)
+                && known
+                    .overloads(full, call.is_table())
+                    .is_ok_and(<[_]>::is_empty)
         })
     }
 }

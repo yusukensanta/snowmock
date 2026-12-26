@@ -70,6 +70,12 @@ impl AggregateUDFImpl for ObjectAgg {
         Ok(Box::new(Pairs(Vec::new())))
     }
 
+    /// The value over no rows, which an outer row without a match has beside a
+    /// `LATERAL`.
+    fn default_value(&self, _data_type: &DataType) -> Result<ScalarValue> {
+        Pairs(Vec::new()).evaluate()
+    }
+
     fn state_fields(&self, _args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
         Ok(vec![Arc::new(Field::new("pairs", DataType::Utf8, true))])
     }
