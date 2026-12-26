@@ -50,6 +50,10 @@ fn a_lateral_takes_a_named_subquery() {
     let (svc, token) = session();
     for (from, expected) in [
         (
+            r#"lateral (select "a""b".k from (select y k from b where y > 60) "a""b") d"#,
+            "1/100, 2/100",
+        ),
+        (
             "lateral (select k from (select max(y) k from b where b.id = a.id) q) d",
             "1/100, 2/",
         ),

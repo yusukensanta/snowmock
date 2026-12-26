@@ -430,7 +430,8 @@ fn unname_sources(query: &mut Query) {
         let name = alias.name.value.to_lowercase();
         alias.columns.is_empty()
             && !text.contains(&format!("{name}."))
-            && !text.contains(&format!("{name}\"."))
+            // As a quoted name is printed.
+            && !text.contains(&format!("{}\".", name.replace('"', "\"\"")))
     });
     if unused {
         *alias = None;
