@@ -50,7 +50,7 @@ pub(crate) const INSTANT: &str = "instant";
 /// The struct field holding the offset from UTC, in minutes.
 pub(crate) const OFFSET: &str = "offset_minutes";
 
-const NAME: &str = "snowmock_timestamp_tz";
+pub(crate) const NAME: &str = "snowmock_timestamp_tz";
 
 /// The function to register in every engine session.
 pub(crate) fn function() -> ScalarUDF {

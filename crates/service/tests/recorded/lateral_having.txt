@@ -1,0 +1,146 @@
+> CREATE OR REPLACE TABLE ~t (id INT, n NUMBER(4,1))
+ok
+
+> CREATE OR REPLACE TABLE ~u (id INT, v INT)
+ok
+
+> CREATE OR REPLACE TABLE ~w (id INT)
+ok
+
+> INSERT INTO ~t VALUES (1, 1), (2, 2), (2, 2), (3, 3), (4, 4), (NULL, NULL)
+[{"#rows inserted":6}]
+
+> INSERT INTO ~u VALUES (1, 10), (3, 30), (3, 31)
+[{"#rows inserted":3}]
+
+> INSERT INTO ~w VALUES (1), (2), (3), (3), (5)
+[{"#rows inserted":5}]
+
+> SELECT q.id, x.c FROM ~t q, LATERAL (SELECT COUNT(*) c FROM ~u u WHERE u.id = q.id) x ORDER BY 1
+[{"C":1,"ID":1},{"C":0,"ID":2},{"C":0,"ID":2},{"C":2,"ID":3},{"C":0,"ID":4},{"C":0,"ID":null}]
+
+> SELECT q.id, x.c FROM ~t q, LATERAL (SELECT COUNT(*) c FROM ~u u WHERE u.id = q.id HAVING COUNT(*) > 1) x ORDER BY 1
+[{"C":2,"ID":3}]
+
+> SELECT q.id, x.c FROM ~t q, LATERAL (SELECT COUNT(*) c FROM ~u u WHERE u.id = q.id HAVING COUNT(*) = 0) x ORDER BY 1
+[{"C":0,"ID":2},{"C":0,"ID":2},{"C":0,"ID":4},{"C":0,"ID":null}]
+
+> SELECT q.id, x.c FROM ~t q, LATERAL (SELECT COUNT(*) c FROM ~u u WHERE u.id = q.id HAVING COUNT(*) < 2) x ORDER BY 1
+[{"C":1,"ID":1},{"C":0,"ID":2},{"C":0,"ID":2},{"C":0,"ID":4},{"C":0,"ID":null}]
+
+> SELECT q.id, x.m FROM ~t q, LATERAL (SELECT MAX(v) m FROM ~u u WHERE u.id = q.id) x ORDER BY 1
+[{"ID":1,"M":10},{"ID":2,"M":null},{"ID":2,"M":null},{"ID":3,"M":31},{"ID":4,"M":null},{"ID":null,"M":null}]
+
+> SELECT q.id, x.m FROM ~t q, LATERAL (SELECT MAX(v) m FROM ~u u WHERE u.id = q.id HAVING COUNT(*) = 1) x ORDER BY 1
+[{"ID":1,"M":10}]
+
+> SELECT q.id, x.m FROM ~t q, LATERAL (SELECT MAX(v) m FROM ~u u WHERE u.id = q.id HAVING MAX(v) IS NULL) x ORDER BY 1
+[{"ID":2,"M":null},{"ID":2,"M":null},{"ID":4,"M":null},{"ID":null,"M":null}]
+
+> SELECT q.id, x.m, x.c FROM ~t q, LATERAL (SELECT MAX(v) m, COUNT(*) c FROM ~u u WHERE u.id = q.id HAVING COUNT(*) <> 1) x ORDER BY 1
+[{"C":0,"ID":2,"M":null},{"C":0,"ID":2,"M":null},{"C":2,"ID":3,"M":31},{"C":0,"ID":4,"M":null},{"C":0,"ID":null,"M":null}]
+
+> SELECT q.id, x.c FROM ~t q, LATERAL (SELECT COUNT(*) c FROM ~u u WHERE u.id = q.id HAVING q.id > 2) x ORDER BY 1
+[{"C":2,"ID":3},{"C":0,"ID":4}]
+
+> SELECT q.id, x.c FROM ~t q, LATERAL (SELECT COUNT(*) c FROM ~u u WHERE u.id = q.id HAVING COUNT(*) >= q.n - 1) x ORDER BY 1
+[{"C":1,"ID":1},{"C":2,"ID":3}]
+
+> SELECT q.id, x.c FROM ~t q, LATERAL (SELECT COUNT(*) c FROM ~u u WHERE u.id = q.id HAVING FALSE) x ORDER BY 1
+[]
+
+> SELECT q.id, x.c FROM ~t q, LATERAL (SELECT COUNT(*) c FROM ~u u WHERE u.id = q.id HAVING TRUE) x ORDER BY 1
+[{"C":1,"ID":1},{"C":0,"ID":2},{"C":0,"ID":2},{"C":2,"ID":3},{"C":0,"ID":4},{"C":0,"ID":null}]
+
+> SELECT q.id, x.c FROM ~t q LEFT JOIN LATERAL (SELECT COUNT(*) c FROM ~u u WHERE u.id = q.id HAVING COUNT(*) > 1) x ORDER BY 1
+[{"C":2,"ID":3}]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT q.id, x.c FROM ~t q INNER JOIN LATERAL (SELECT COUNT(*) c FROM ~u u WHERE u.id = q.id HAVING COUNT(*) > 1) x ORDER BY 1
+[{"C":2,"ID":3}]
+
+> SELECT q.id, x.c FROM ~t q, LATERAL (SELECT * FROM (SELECT COUNT(*) c FROM ~u u WHERE u.id = q.id) y WHERE c > 1) x ORDER BY 1
+[{"C":2,"ID":3}]
+
+> SELECT q.id, x.c FROM ~t q, LATERAL (SELECT COUNT(*) c FROM ~u u WHERE u.id = q.id) x WHERE x.c > 1 ORDER BY 1
+[{"C":2,"ID":3}]
+
+> SELECT q.id, x.c FROM ~t q, LATERAL (SELECT COUNT(*) c FROM ~u u, ~w w WHERE u.id = q.id AND w.id = u.id HAVING COUNT(*) > 1) x ORDER BY 1
+[{"C":4,"ID":3}]
+
+> SELECT q.id, x.c FROM ~t q, LATERAL (SELECT COUNT(*) c FROM ~u u HAVING COUNT(*) > q.id) x ORDER BY 1
+[{"C":3,"ID":1},{"C":3,"ID":2},{"C":3,"ID":2}]
+
+> SELECT q.id, x.s FROM ~t q, LATERAL (SELECT SUM(v) / (COUNT(*) - 1) s FROM ~u u WHERE u.id = q.id HAVING COUNT(*) > 1) x ORDER BY 1
+[{"ID":3,"S":61}]
+
+> SELECT q.id, x.c FROM ~t q, LATERAL (SELECT 7 c FROM ~u u WHERE u.id = q.id HAVING COUNT(*) > 1) x ORDER BY 1
+[{"C":7,"ID":3}]
+
+> SELECT q.id, x.c FROM ~t q, LATERAL (SELECT COUNT(*) c FROM ~u u WHERE u.id > q.id HAVING COUNT(*) > 1) x ORDER BY 1
+[{"C":2,"ID":1},{"C":2,"ID":2},{"C":2,"ID":2}]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT q.id, x.c FROM ~t q LEFT JOIN LATERAL (SELECT COUNT(*) c FROM ~u u WHERE u.id = q.id HAVING COUNT(*) > 1) x ON TRUE ORDER BY 1
+ERR 603 XX000 SQL execution internal error:
+Processing aborted due to error 300010:3299306642; incident 8686139.
+snowmock: [{"C":null,"ID":1},{"C":null,"ID":2},{"C":null,"ID":2},{"C":2,"ID":3},{"C":null,"ID":4},{"C":null,"ID":null}]
+
+> SELECT q.id, x.c FROM ~t q INNER JOIN LATERAL (SELECT COUNT(*) c FROM ~u u WHERE u.id = q.id HAVING COUNT(*) < 2) x ON x.c = 0 ORDER BY 1
+[{"C":0,"ID":2},{"C":0,"ID":2},{"C":0,"ID":4},{"C":0,"ID":null}]
+
+> SELECT q.id, x.c, y.m FROM ~t q, LATERAL (SELECT COUNT(*) c FROM ~u u WHERE u.id = q.id HAVING COUNT(*) > 0) x, LATERAL (SELECT MAX(w.id) m FROM ~w w WHERE w.id = x.c HAVING COUNT(*) > 0) y ORDER BY 1
+[{"C":1,"ID":1,"M":1},{"C":2,"ID":3,"M":2}]
+
+> SELECT * FROM ~t q, LATERAL (SELECT COUNT(*) c, MAX(v) FROM ~u u WHERE u.id = q.id HAVING COUNT(*) > 1) ORDER BY 1
+[{"C":2,"ID":3,"MAX(V)":31,"N":3}]
+
+> SELECT q.id FROM ~t q WHERE EXISTS (SELECT 1 FROM ~w w, LATERAL (SELECT COUNT(*) c FROM ~u u WHERE u.id = w.id HAVING COUNT(*) > 1) x WHERE w.id = q.id) ORDER BY 1
+[{"ID":3}]
+
+> SELECT q.id, x.c FROM ~t q, LATERAL (SELECT COUNT(*) c FROM ~u u WHERE u.id = q.id HAVING COUNT(*) IN (SELECT id FROM ~w)) x ORDER BY 1
+ERR 2031 42601 SQL compilation error:
+Unsupported subquery type cannot be evaluated
+
+> SELECT q.id, x.s FROM ~t q, LATERAL (SELECT SUM(v) s FROM ~u u WHERE u.id = q.id HAVING COUNT(*) > 1 AND SUM(v) / (COUNT(*) - 1) > q.n) x ORDER BY 1
+[{"ID":3,"S":61}]
+
+> SELECT q.id, x.c FROM ~t q, LATERAL (SELECT DISTINCT COUNT(*) c FROM ~u u WHERE u.id = q.id HAVING COUNT(*) > 1) x ORDER BY 1
+[{"C":2,"ID":3}]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT q.id, x.c FROM ~t q, LATERAL (SELECT c + 1 c FROM (SELECT COUNT(*) c FROM ~u u WHERE u.id = q.id HAVING COUNT(*) > 0) y WHERE c < 2) x ORDER BY 1
+[{"C":2,"ID":1}]
+
+> SELECT q.id, x.c FROM ~t q, LATERAL (SELECT c FROM (SELECT COUNT(*) c FROM ~u u WHERE u.id = q.id HAVING COUNT(*) > 1)) x ORDER BY 1
+[{"C":2,"ID":3}]
+
+> SELECT q.id, x.c FROM ~t q, LATERAL (SELECT c FROM (SELECT COUNT(*) c FROM ~u u WHERE u.id = q.id HAVING COUNT(*) > 1) y) x ORDER BY 1
+[{"C":2,"ID":3}]
+
+> SELECT q.id, x.c FROM ~t q, LATERAL (SELECT c FROM (SELECT COUNT(*) c FROM ~u u WHERE u.id = q.id HAVING COUNT(*) = 0)) x ORDER BY 1
+[{"C":0,"ID":2},{"C":0,"ID":2},{"C":0,"ID":4},{"C":0,"ID":null}]
+
+> SELECT q.id, x.c FROM ~t q, LATERAL (SELECT COUNT(*) FROM ~u u WHERE u.id = q.id HAVING COUNT(*) > 1) x (c) ORDER BY 1
+[{"C":2,"ID":3}]
+
+> SELECT q.id, x.c FROM ~t q, LATERAL (SELECT c FROM (SELECT COUNT(*) c FROM ~u u WHERE u.id = q.id) WHERE EXISTS (SELECT 1 FROM ~w w WHERE w.id = c)) x ORDER BY 1
+ERR 2031 42601 SQL compilation error:
+Unsupported subquery type cannot be evaluated
+
+> SELECT q.id, x.m FROM ~t q, LATERAL (SELECT (SELECT MAX(w.id) FROM ~w w WHERE w.id = c) m FROM (SELECT COUNT(*) c FROM ~u u WHERE u.id = q.id) WHERE c > 0) x ORDER BY 1
+ERR 2031 42601 SQL compilation error:
+Unsupported subquery type cannot be evaluated
+
+> SELECT q.id FROM ~t q WHERE EXISTS (SELECT 1 FROM ~w w, LATERAL (SELECT COUNT(*) c FROM ~u u WHERE u.id = w.id HAVING COUNT(*) < q.id) x WHERE w.id = q.id) ORDER BY 1
+ERR 2031 42601 SQL compilation error:
+Unsupported subquery type cannot be evaluated at line 1, position 59
+
+> SELECT q.id, x.c FROM ~t q, LATERAL (SELECT COUNT(*) + q.id c FROM ~u u WHERE u.id = q.id HAVING COUNT(*) > 0) x ORDER BY 1
+[{"C":2,"ID":1},{"C":5,"ID":3}]
+
+> SELECT q."COUNT(*)" l, x.c FROM (SELECT id, 9 AS "COUNT(*)" FROM ~t) q, LATERAL (SELECT COUNT(*) c FROM ~u u WHERE u.id = q.id HAVING COUNT(*) > 1) x ORDER BY 1
+[{"C":2,"L":9}]
+
+> SELECT q.c l, x.c FROM (SELECT id, 9 AS c FROM ~t) q, LATERAL (SELECT COUNT(*) c FROM ~u u WHERE u.id = q.id HAVING COUNT(*) > 1) x ORDER BY 1
+[{"C":2,"L":9}]

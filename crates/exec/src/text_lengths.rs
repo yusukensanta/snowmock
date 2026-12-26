@@ -11,6 +11,9 @@
 //! | `\|\|`, `CONCAT` | the sum of the arguments' |
 //! | `CONCAT_WS` | the values' sum, plus the separator's between each two |
 //! | `CHR` | 1 |
+//! | `SOUNDEX` | 7 |
+//! | `INSERT` | 2 times `n`, plus the new string's |
+//! | hashes and encodings | [`crate::encodings::length`] |
 //! | `TO_CHAR` | 134217728 |
 //! | `GREATEST`, `LEAST` | the longest argument's, as a `COALESCE` ([`crate::branches`]) |
 //! | `NULLIF` | the same, but `VARCHAR(0)` for a `NULL` first argument |
@@ -31,8 +34,8 @@
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
-use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::Result;
 use datafusion::logical_expr::expr::Alias;
 use datafusion::logical_expr::{
@@ -165,6 +168,14 @@ pub(crate) fn binary_length_of(expr: &Expr, schema: &DFSchema) -> Result<Option<
             .map(|a| binary_length(a, schema).map(Width::Binary))
             .transpose()?,
         "lpad" | "rpad" => Some(Width::Binary(UNBOUNDED_BINARY)),
+        "insert" => {
+            let of = |i: usize| {
+                args.get(i)
+                    .map_or(Ok(UNBOUNDED_BINARY), |a| binary_length(a, schema))
+            };
+            let sum = of(0)?.saturating_mul(2).saturating_add(of(3)?);
+            Some(Width::Binary(sum.min(UNBOUNDED_BINARY)))
+        }
         // `NULLIF(NULL, b)` is left as the engine types it: Snowflake's
         // `VARCHAR(0)` isn't a length of bytes.
         "greatest" | "least" | "nullif"
@@ -172,8 +183,31 @@ pub(crate) fn binary_length_of(expr: &Expr, schema: &DFSchema) -> Result<Option<
         {
             widths::widest(&branch_widths(&args, schema)?, Rule::Conditional)
         }
-        _ => None,
+        _ => encoding_length(name, &args, schema)?
+            .map(|length| Width::Binary(length.min(UNBOUNDED_BINARY))),
     })
+}
+
+/// The length of the result of a hash or an encoding ([`crate::encodings`]).
+fn encoding_length(name: &str, args: &[&Expr], schema: &DFSchema) -> Result<Option<u32>> {
+    let Some(value) = args.first() else {
+        return Ok(None);
+    };
+    // A character has up to 4 bytes.
+    let (bytes, characters) = if value.get_type(schema)?.is_binary() {
+        (u64::from(binary_length(value, schema)?), 0)
+    } else {
+        let characters = u64::from(text_length(value, schema)?);
+        (characters * 4, characters)
+    };
+    let line = match args.get(1) {
+        Some(Expr::Literal(ScalarValue::Int64(line), _)) => {
+            u64::try_from(line.unwrap_or(1)).ok().filter(|n| *n > 0)
+        }
+        _ => None,
+    };
+    let length = crate::encodings::length(name, bytes, characters, line);
+    Ok(length.map(|n| u32::try_from(n).unwrap_or(u32::MAX)))
 }
 
 /// The length `expr` counts for as an argument of a binary result: the longest
@@ -211,6 +245,14 @@ fn length_of(expr: &Expr, schema: &DFSchema) -> Result<Option<u32>> {
         })?,
         "concat_ws" => concat_ws_length(&args, |a| text_length(a, schema))?,
         "chr" => 1,
+        "soundex" => 7,
+        // Snowflake counts the string for each of its two parts.
+        "insert" => {
+            let new = args
+                .get(3)
+                .map_or(Ok(UNBOUNDED), |a| text_length(a, schema))?;
+            first()?.saturating_mul(2).saturating_add(new)
+        }
         // The engine's `to_char` takes a date or time and a format.
         "lpad" | "rpad" | "repeat" | "replace" | "regexp_replace" | "translate" | "to_char" => {
             UNBOUNDED
@@ -225,7 +267,10 @@ fn length_of(expr: &Expr, schema: &DFSchema) -> Result<Option<u32>> {
                 _ => return Ok(None),
             }
         }
-        _ => return Ok(None),
+        _ => match encoding_length(name, &args, schema)? {
+            Some(length) => length,
+            None => return Ok(None),
+        },
     };
     Ok(Some(length.min(UNBOUNDED)))
 }
@@ -286,7 +331,6 @@ fn text_length(expr: &Expr, schema: &DFSchema) -> Result<u32> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use datafusion::common::ScalarValue;
     use snowmock_core::{SfType, Timestamp};
     use snowmock_storage::PartitionStore;
 

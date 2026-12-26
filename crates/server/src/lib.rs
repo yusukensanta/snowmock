@@ -386,11 +386,15 @@ mod tests {
 
     /// The `TIMEZONE` a response's `parameters` list reports.
     fn reported_time_zone(res: &Value) -> Value {
+        reported(res, "TIMEZONE")
+    }
+
+    fn reported(res: &Value, name: &str) -> Value {
         res["data"]["parameters"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|p| p["name"] == "TIMEZONE")
+            .find(|p| p["name"] == name)
             .map_or(Value::Null, |p| p["value"].clone())
     }
 
@@ -432,6 +436,15 @@ mod tests {
             assert_eq!(reported_time_zone(&res), "Asia/Kolkata", "{res}");
             let res = sql(&app, &token, "alter session unset timezone").await;
             assert_eq!(reported_time_zone(&res), "America/Los_Angeles", "{res}");
+            assert_eq!(reported(&res, "DATE_OUTPUT_FORMAT"), "YYYY-MM-DD");
+            assert_eq!(reported(&res, "TIMESTAMP_LTZ_OUTPUT_FORMAT"), "");
+            let res = sql(
+                &app,
+                &token,
+                "alter session set date_output_format = 'DD/MM'",
+            )
+            .await;
+            assert_eq!(reported(&res, "DATE_OUTPUT_FORMAT"), "DD/MM");
         }
     }
 
