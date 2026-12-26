@@ -287,20 +287,16 @@ mod tests {
             "SNOWMOCK-0001"
         );
         // A block or a procedure could get around what it may not do itself.
-        for sql in [
+        let e = f.error(
             "execute immediate $$ begin execute immediate 'execute immediate from @s/y/set.sql'; \
              end $$",
-        ] {
-            let e = f.error(sql);
-            assert!(
-                e.message
-                    .contains("EXECUTE IMMEDIATE FROM in a script file")
-                    || e.code == "SNOWMOCK-0001",
-                "{}: {}",
-                e.code,
-                e.message
-            );
-        }
+        );
+        assert!(
+            e.message
+                .contains("EXECUTE IMMEDIATE FROM in a script file, a block or a procedure"),
+            "{}",
+            e.message
+        );
         assert_eq!(f.error("select $made").code, "002211");
         f.run("execute immediate from @s/y/name.sql");
         f.run("select * from named");
