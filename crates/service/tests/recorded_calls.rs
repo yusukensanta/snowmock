@@ -255,3 +255,9 @@ fn a_random_uuid_is_new_each_time() {
         );
     }
 }
+
+/// The `BIT…` functions and `WIDTH_BUCKET` (#569).
+#[test]
+fn bits() {
+    replay("bits", include_str!("recorded_calls/bits.txt"));
+}

@@ -167,7 +167,9 @@ pub(crate) fn binary_length_of(expr: &Expr, schema: &DFSchema) -> Result<Option<
             .first()
             .map(|a| binary_length(a, schema).map(Width::Binary))
             .transpose()?,
-        "lpad" | "rpad" => Some(Width::Binary(UNBOUNDED_BINARY)),
+        "lpad" | "rpad" | "bitand" | "bitor" | "bitxor" | "bitnot" | "bitshiftleft"
+        | "bitshiftright" | "bit_and" | "bit_or" | "bit_xor" | "bit_not" | "bit_shiftleft"
+        | "bit_shiftright" => Some(Width::Binary(UNBOUNDED_BINARY)),
         "insert" => {
             let of = |i: usize| {
                 args.get(i)

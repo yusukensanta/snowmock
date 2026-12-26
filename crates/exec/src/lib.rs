@@ -22,6 +22,7 @@ mod arith;
 mod as_text;
 mod assign;
 mod average;
+mod bitwise;
 mod branches;
 mod by_row;
 mod byte_funcs;
@@ -102,6 +103,7 @@ mod value_windows;
 pub mod variant;
 mod week;
 mod widen;
+mod width_bucket;
 mod widths;
 
 use std::panic::AssertUnwindSafe;
@@ -872,6 +874,8 @@ fn context(
         .chain(text_match::functions())
         .chain(to_boolean::functions())
         .chain([uuid_string::function()])
+        .chain(bitwise::functions())
+        .chain([width_bucket::function()])
         .chain(ltz::functions(&time.time_zone))
         .chain(week::functions(time))
     {
