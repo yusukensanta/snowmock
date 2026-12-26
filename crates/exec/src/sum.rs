@@ -287,9 +287,12 @@ impl Accumulator for Total {
         let Some(seen) = &self.seen else {
             return Ok(vec![scalar(self.sum, &self.result)?]);
         };
-        let values = seen
-            .keys()
-            .map(|value| scalar(Some(*value), &self.result))
+        // In one order each time: it decides whether adding them passes 128 bits.
+        let mut values: Vec<_> = seen.keys().copied().collect();
+        values.sort_unstable();
+        let values = values
+            .into_iter()
+            .map(|value| scalar(Some(value), &self.result))
             .collect::<Result<Vec<_>>>()?;
         Ok(vec![ScalarValue::List(ScalarValue::new_list(
             &values,
