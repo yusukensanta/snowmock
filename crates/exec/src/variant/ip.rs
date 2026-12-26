@@ -171,11 +171,7 @@ fn parts(text: &str, ip_type: &str) -> std::result::Result<Json, Refused> {
     if host.is_empty() {
         return Err(Refused::Unknown);
     }
-    let address = if version == 6 {
-        ipv6(host)
-    } else {
-        ipv4(host)
-    };
+    let address = if version == 6 { ipv6(host) } else { ipv4(host) };
     // A `/` with nothing behind it is no prefix.
     let prefix = prefix.filter(|p| !p.is_empty()).map(decimal).transpose();
     let prefix = prefix.and_then(|prefix| {
