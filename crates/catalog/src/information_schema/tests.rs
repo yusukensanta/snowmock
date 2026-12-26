@@ -26,6 +26,7 @@ fn table(schema: &str, name: &str, kind: TableKind, columns: Vec<ColumnDef>) -> 
             ddl_on: DDL,
             ddl_by: Some("ALICE".into()),
         }),
+        settings: crate::TableSettings::default(),
     }
 }
 

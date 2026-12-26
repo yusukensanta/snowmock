@@ -663,7 +663,17 @@ fn table_row(t: &Table, parts: &[PartitionMeta]) -> Row {
         .count("ROW_COUNT", sum(|p| p.row_count))
         .count("BYTES", sum(|p| p.bytes))
         // Recorded: 0 for a temporary table, where SHOW TABLES says 1.
-        .count("RETENTION_TIME", if temporary { 0 } else { RETENTION })
+        .count(
+            "RETENTION_TIME",
+            t.settings
+                .retention_days
+                .map_or(if temporary { 0 } else { RETENTION }, i128::from),
+        )
+        .optional("CLUSTERING_KEY", t.settings.cluster_by.as_deref())
+        .yes_no(
+            "AUTO_CLUSTERING_ON",
+            t.settings.cluster_by.is_some() && !t.settings.recluster_suspended,
+        )
         .at("CREATED", t.created_on)
         .at(
             "LAST_ALTERED",

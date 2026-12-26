@@ -143,6 +143,9 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     /// not exist.
     fn clear_loads(&self, table: (&str, &str, &str)) -> SfResult<()>;
 
+    /// Puts `grants`, which are all on `key`, in the place of those on it
+    /// (`COPY GRANTS`).
+    fn set_grants_on(&self, key: &ObjectKey, grants: Vec<Grant>) -> SfResult<()>;
     /// Stores the grants of one statement, all of them or none. The same
     /// privilege on the same thing to the same grantee by the same role is one
     /// grant: granting it again keeps the first and adds the grant option when

@@ -319,6 +319,7 @@ impl StatementKind {
                 MergeStatement::Delete => Self::Delete,
             },
             Compiled::Truncate { .. } => Self::Truncate,
+            Compiled::CopyGrants(create) | Compiled::WithOptions(create, _) => Self::of(create),
             Compiled::CreateDatabase { .. } => Self::CreateDatabase,
             Compiled::CreateTable { .. }
             | Compiled::CreateTableAs { .. }
@@ -869,6 +870,8 @@ impl Service {
             turn: Cell::new(turn),
             held: RefCell::default(),
             staging: Some(Staging::new(&session.user, &self.stages, mode)),
+            copy_grants: false,
+            table_options: snowmock_sql::TableOptions::default(),
         };
         let evaluated = exec.set_values(query, names.len(), mode)?;
         drop(exec);
@@ -897,6 +900,14 @@ impl Service {
             query_id: Some(query_id.clone()),
         };
         let compiled = snowmock_sql::compile(sql).map_err(with_id)?;
+        let (compiled, copy_grants) = match compiled {
+            Compiled::CopyGrants(create) => (*create, true),
+            other => (other, false),
+        };
+        let (compiled, table_options) = match compiled {
+            Compiled::WithOptions(create, options) => (*create, options),
+            other => (other, snowmock_sql::TableOptions::default()),
+        };
         let array_bind_supported = compiled.supports_array_binding();
         // Parses the text once more, so while a large statement has its turn.
         let bind_count = snowmock_sql::bind_count(sql);
@@ -942,6 +953,8 @@ impl Service {
                     turn: Cell::new(turn),
                     held: RefCell::default(),
                     staging: Some(Staging::new(&session.user, &self.stages, mode)),
+                    copy_grants,
+                    table_options,
                 };
                 let around = (session.user.as_str(), &self.stages, &session.txn);
                 let (out, asked) = if matches!(other, Compiled::Unload(_)) {
