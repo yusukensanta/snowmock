@@ -882,8 +882,6 @@ fn context(
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(branches::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
-    ctx.register_relation_planner(Arc::new(generator::Planner))
-        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(convert_timezone::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(date_add::Planner::new(time)))
@@ -892,8 +890,7 @@ fn context(
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(text_funcs::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
-    ctx.register_relation_planner(Arc::new(unique_keys::Planner))
-        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    register_relations(&ctx)?;
     register_aggregates(&mut ctx)?;
     register_checked(&mut ctx)?;
     for f in now::functions(&time.time_zone)
@@ -990,6 +987,15 @@ fn register(
         .register_table(name.clone(), Arc::new(table))
         .map_err(|e| SfError::internal(format!("register table: {e}")))?;
     Ok(())
+}
+
+/// The planners of relations that the engine doesn't have.
+fn register_relations(ctx: &SessionContext) -> SfResult<()> {
+    let failed = |e| SfError::internal(format!("register planner: {e}"));
+    ctx.register_relation_planner(Arc::new(generator::Planner))
+        .map_err(failed)?;
+    ctx.register_relation_planner(Arc::new(unique_keys::Planner))
+        .map_err(failed)
 }
 
 /// Snowflake's `AVG` and `MEDIAN`, in place of the engine's.
