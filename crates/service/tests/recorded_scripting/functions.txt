@@ -87,7 +87,7 @@ select fh2(3)
 => ERR 2139 02000 SQL compilation error:\nUnknown function FH2.
 create or replace table ht (a int, d int default fh1(2))
 => ERR 2263 22000 SQL compilation error:\nInvalid column default expression [TO_NUMBER(FH1(A))]
-snowmock: ERR 2263 22000 SQL compilation error:\nInvalid column default expression [fh1(2)]
+snowmock: ERR 2263 22000 SQL compilation error:\nInvalid column default expression [FH1(2)]
 create or replace table ht (a int, d int)
 => ok
 insert into ht select a, fh1(a) from rt where a < 3
