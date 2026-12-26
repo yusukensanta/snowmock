@@ -174,6 +174,14 @@ impl VisitorMut for Normalize<'_> {
             flatten::joins(table_with_joins);
         }
         name_values_columns(factor, &mut self.values_seen);
+        if let TableFactor::Derived {
+            lateral: true,
+            subquery,
+            ..
+        } = factor
+        {
+            unname_sources(subquery);
+        }
         let (TableFactor::Table { alias, .. } | TableFactor::Derived { alias, .. }) = factor else {
             return ControlFlow::Continue(());
         };
@@ -388,6 +396,44 @@ fn text_of(value: &sqlparser::ast::Value) -> &str {
         Value::SingleQuotedString(text) => text,
         Value::DollarQuotedString(dollar) => &dollar.value,
         _ => "",
+    }
+}
+
+/// Takes the alias of a subquery that is all of the `FROM` of `query`, at any depth,
+/// if no column is named with it. Below an alias in a `LATERAL` the engine loses the
+/// columns that its correlated conditions read (#387), and the alias says nothing.
+fn unname_sources(query: &mut Query) {
+    let text = query.to_string().to_lowercase();
+    let SetExpr::Select(select) = query.body.as_mut() else {
+        return;
+    };
+    let [from] = select.from.as_mut_slice() else {
+        return;
+    };
+    if !from.joins.is_empty() {
+        return;
+    }
+    let TableFactor::Derived {
+        lateral: false,
+        subquery,
+        alias,
+        ..
+    } = &mut from.relation
+    else {
+        return;
+    };
+    if !matches!(subquery.body.as_ref(), SetExpr::Select(_)) {
+        return;
+    }
+    unname_sources(subquery);
+    let unused = alias.as_ref().is_some_and(|alias| {
+        let name = alias.name.value.to_lowercase();
+        alias.columns.is_empty()
+            && !text.contains(&format!("{name}."))
+            && !text.contains(&format!("{name}\"."))
+    });
+    if unused {
+        *alias = None;
     }
 }
 
