@@ -760,7 +760,7 @@ fn a_number_with_a_fraction_is_seconds_as_a_timestamp() {
     f.run("create stage p file_format = (type = parquet)");
     let floats = Float64Array::from(vec![-1.5]);
     let exact = Float64Array::from(vec![1_766_642_828.123_456_7]);
-    let decimals = Decimal128Array::from(vec![1_766_642_828.123_456_7]);
+    let decimals = Decimal128Array::from(vec![1_766_642_828_123_456_789]);
     let tiny = Decimal128Array::from(vec![1]);
     let nan = Float64Array::from(vec![f64::NAN]);
     let columns: Vec<(&str, ArrayRef)> = vec![
