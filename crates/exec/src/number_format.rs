@@ -25,7 +25,7 @@ pub(crate) const NAME: &str = "snowmock_parse_number";
 
 /// Why a format or a text is no good.
 #[derive(Debug, Clone, PartialEq)]
-enum Refused {
+pub(crate) enum Refused {
     /// `100137`, with the reason.
     Model(String),
     /// A form that isn't recorded.
@@ -34,7 +34,7 @@ enum Refused {
 
 /// A sign or mark before or after the digits.
 #[derive(Debug, Clone, PartialEq)]
-enum Item {
+pub(crate) enum Item {
     Dollar,
     /// `S`: a sign has to be there.
     Sign,
@@ -43,12 +43,12 @@ enum Item {
     Percent,
     /// Text that has to be there.
     Text(String),
-    /// Any number of spaces, at least one.
-    Spaces,
+    /// Spaces; a text that is read has any number of them, at least one.
+    Spaces(usize),
 }
 
 #[derive(Debug, PartialEq)]
-enum Digits {
+pub(crate) enum Digits {
     Decimal {
         /// How many digits there can be and have to be before the point.
         most: usize,
@@ -71,12 +71,12 @@ enum Digits {
 }
 
 #[derive(Debug, PartialEq)]
-struct Format {
-    before: Vec<Item>,
-    digits: Digits,
-    after: Vec<Item>,
+pub(crate) struct Format {
+    pub(crate) before: Vec<Item>,
+    pub(crate) digits: Digits,
+    pub(crate) after: Vec<Item>,
     /// `B`: a blank text is zero.
-    blank: bool,
+    pub(crate) blank: bool,
 }
 
 /// The digits of a text, `-12.5e3`.
@@ -220,8 +220,9 @@ impl Elements<'_> {
             self.item(Item::Text(rest[1..=end].to_string()));
             end + 2
         } else if c == ' ' {
-            self.item(Item::Spaces);
-            rest.len() - rest.trim_start_matches(' ').len()
+            let spaces = rest.len() - rest.trim_start_matches(' ').len();
+            self.item(Item::Spaces(spaces));
+            spaces
         } else if matches!(c, '-' | ':' | ';' | '/' | '(' | ')') {
             self.item(Item::Text(c.to_string()));
             1
@@ -242,7 +243,9 @@ fn mixed_minimal(text: &str) -> Refused {
 }
 
 /// The elements of `text`, a format.
-fn parse(text: &str, double: bool) -> Result<Format, Refused> {
+///
+/// With `writing`, the format is for a number to be written.
+pub(crate) fn parse(text: &str, double: bool, writing: bool) -> Result<Format, Refused> {
     let mut found = Elements::default();
     let mut rest = text;
     while !rest.is_empty() {
@@ -252,15 +255,18 @@ fn parse(text: &str, double: bool) -> Result<Format, Refused> {
     // `TM` beside `EEEE`, and a space in a format that also asks for a mark
     // before the number (the spaces after that mark are skipped), aren't
     // recorded.
-    let spaced = found.before.contains(&Item::Spaces);
+    let spaced = found.before.iter().any(|i| matches!(i, Item::Spaces(_)));
     let marked = |i: &Item| matches!(i, Item::Dollar | Item::Sign | Item::Minus);
-    if (found.minimal.is_some() && found.exponent) || (spaced && found.before.iter().any(marked)) {
+    if (found.minimal.is_some() && found.exponent)
+        || (!writing && spaced && found.before.iter().any(marked))
+    {
         return Err(Refused::Unknown);
     }
     // A `$` before the sign of `S` or `MI` doesn't read what one expects, and
     // isn't recorded well.
     let at = |wanted: &[Item]| found.before.iter().position(|i| wanted.contains(i));
     if let (Some(dollar), Some(sign)) = (at(&[Item::Dollar]), at(&[Item::Sign, Item::Minus]))
+        && !writing
         && dollar < sign
     {
         return Err(Refused::Unknown);
@@ -397,7 +403,7 @@ impl Marks {
             }
             Item::Dollar => text.take('$'),
             Item::Text(wanted) => literal(text, wanted)?,
-            Item::Spaces => text.spaces(),
+            Item::Spaces(_) => text.spaces(),
         })
     }
 }
@@ -429,7 +435,7 @@ impl Format {
             .iter()
             .chain(&self.after)
             .any(|i| matches!(i, Item::Sign | Item::Minus));
-        if self.before.first() != Some(&Item::Spaces) {
+        if !matches!(self.before.first(), Some(Item::Spaces(_))) {
             text.spaces();
         }
         // Without `S` or `MI` a sign comes before everything.
@@ -438,7 +444,7 @@ impl Format {
             // sign of hexadecimal digits without `S`.
             let unclear = |i: &Item| matches!(i, Item::Text(_));
             if self.before.iter().chain(&self.after).any(unclear)
-                || self.before.first() == Some(&Item::Spaces)
+                || matches!(self.before.first(), Some(Item::Spaces(_)))
                 || matches!(self.digits, Digits::Hex { .. })
             {
                 return Err(Refused::Unknown);
@@ -793,7 +799,7 @@ impl ScalarUDFImpl for ParseNumber {
                 let mut float_value = None;
                 if let (Some(text), Some(format)) = (text.get(row), format.get(row)) {
                     if parsed.as_ref().is_none_or(|(f, _)| f != format) {
-                        parsed = Some((format.to_string(), parse(format, double)));
+                        parsed = Some((format.to_string(), parse(format, double, false)));
                     }
                     let Some((_, found)) = &parsed else {
                         continue;
@@ -849,7 +855,10 @@ mod tests {
     use super::{Refused, fixed, parse};
 
     fn read(format: &str, text: &str) -> Option<i128> {
-        let read = parse(format, false).unwrap().read(text, false).unwrap()?;
+        let read = parse(format, false, false)
+            .unwrap()
+            .read(text, false)
+            .unwrap()?;
         fixed(&read, 4)
     }
 
@@ -890,7 +899,7 @@ mod tests {
             ("999-", "-12-"),
             ("999\"x\"", "-12x"),
         ] {
-            let got = parse(format, false).and_then(|f| f.read(text, false));
+            let got = parse(format, false, false).and_then(|f| f.read(text, false));
             assert_eq!(got, Err(Refused::Unknown), "{format} {text}");
         }
     }
@@ -903,7 +912,7 @@ mod tests {
             ("$", "no digit format elements in a numeric format: '$'"),
             ("", "missing required input format element(s)"),
         ] {
-            let refused = parse(format, false).err();
+            let refused = parse(format, false, false).err();
             assert_eq!(refused, Some(Refused::Model(reason.into())), "{format}");
         }
     }

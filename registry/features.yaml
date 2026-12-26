@@ -1951,7 +1951,7 @@
 - { id: 'sql.desc_cortex_search', kind: command, name: 'DESCRIBE CORTEX SEARCH SERVICE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-cortex-search', level: L1, crate: snowmock-catalog }
 - { id: 'sql.desc_data_movement_policy', kind: command, name: 'DESCRIBE DATA MOVEMENT POLICY', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-data-movement-policy', level: L1, crate: snowmock-catalog }
 - { id: 'sql.desc_data_movement_rule', kind: command, name: 'DESCRIBE DATA MOVEMENT RULE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-data-movement-rule', level: L1, crate: snowmock-catalog }
-- { id: 'sql.desc_database', kind: command, name: 'DESCRIBE DATABASE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-database', level: L0, crate: null }
+- { id: 'sql.desc_database', kind: command, name: 'DESCRIBE DATABASE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-database', level: L2, crate: snowmock-service, internals_note: docs/internals/catalog.md }
 - { id: 'sql.desc_dbt_project', kind: command, name: 'DESCRIBE DBT PROJECT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-dbt-project', level: L1, crate: snowmock-catalog }
 - { id: 'sql.desc_dcm_project', kind: command, name: 'DESCRIBE DCM PROJECT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-dcm-project', level: L1, crate: snowmock-catalog }
 - { id: 'sql.desc_dynamic_table', kind: command, name: 'DESCRIBE DYNAMIC TABLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-dynamic-table', level: L1, crate: snowmock-catalog }
@@ -1999,7 +1999,7 @@
 - { id: 'sql.desc_restricted_session_scope', kind: command, name: 'DESCRIBE RESTRICTED SESSION SCOPE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-restricted-session-scope', level: L1, crate: snowmock-catalog }
 - { id: 'sql.desc_result', kind: command, name: 'DESCRIBE RESULT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-result', level: L0, crate: null }
 - { id: 'sql.desc_row_access_policy', kind: command, name: 'DESCRIBE ROW ACCESS POLICY', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-row-access-policy', level: L1, crate: snowmock-catalog }
-- { id: 'sql.desc_schema', kind: command, name: 'DESCRIBE SCHEMA', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-schema', level: L0, crate: null }
+- { id: 'sql.desc_schema', kind: command, name: 'DESCRIBE SCHEMA', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-schema', level: L2, crate: snowmock-service, internals_note: docs/internals/catalog.md }
 - { id: 'sql.desc_search_optimization', kind: command, name: 'DESCRIBE SEARCH OPTIMIZATION', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-search-optimization', level: L0, crate: null }
 - { id: 'sql.desc_secret', kind: command, name: 'DESCRIBE SECRET', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-secret', level: L1, crate: snowmock-catalog }
 - { id: 'sql.desc_semantic_view', kind: command, name: 'DESCRIBE SEMANTIC VIEW', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-semantic-view', level: L1, crate: snowmock-catalog }

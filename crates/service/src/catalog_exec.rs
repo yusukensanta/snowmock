@@ -578,6 +578,7 @@ impl CatalogExec<'_> {
             | Compiled::ShowParameters { .. }
             | Compiled::ShowObjects { .. }
             | Compiled::DescribeTable(_)
+            | Compiled::DescribeContainer { .. }
             | Compiled::DescribeObject { .. }) => self.run(read)?,
             _ => Output::status(String::new()),
         };
@@ -687,6 +688,7 @@ impl CatalogExec<'_> {
                 if_exists,
                 comment,
             } => self.comment_container(&name, schema, if_exists, &comment),
+            Compiled::CloneObject(clone) => self.clone_object(*clone),
             generic @ (Compiled::CreateObject { .. }
             | Compiled::AlterObject { .. }
             | Compiled::DropObject { .. }
@@ -694,6 +696,7 @@ impl CatalogExec<'_> {
             | Compiled::DescribeObject { .. }
             | Compiled::ShowObjects { .. }) => self.run_object(generic),
             Compiled::DescribeTable(name) => self.describe_relation(&name, "Table"),
+            Compiled::DescribeContainer { schema, name } => self.describe_container(schema, name),
         }
     }
 
@@ -1181,7 +1184,7 @@ impl CatalogExec<'_> {
     }
 
     /// Creates an object of a generic type. The caller holds [`sequence::hold`].
-    fn create_object(&self, create: Compiled) -> SfResult<Output> {
+    pub(crate) fn create_object(&self, create: Compiled) -> SfResult<Output> {
         let Compiled::CreateObject {
             ty,
             name,

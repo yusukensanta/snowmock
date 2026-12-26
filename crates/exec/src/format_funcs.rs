@@ -504,9 +504,7 @@ impl Planner {
         // Snowflake names `TO_CHAR` for both.
         let format = format_argument("TO_CHAR", format, schema)?;
         if ty.is_numeric() {
-            return Err(sf(SfError::not_supported(
-                "TO_CHAR of a number with a format",
-            )));
+            return crate::number_write::call(value, &ty, format);
         }
         if ty.is_null() {
             return Ok(null(DataType::Utf8));
