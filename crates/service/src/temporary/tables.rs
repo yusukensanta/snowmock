@@ -323,3 +323,249 @@ impl Tables {
             .fold(Ok(()), Result::and)
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use crate::stage_exec::tests::Fixture;
+
+    fn code(f: &Fixture, sql: &str) -> String {
+        f.error(sql).code
+    }
+
+    /// Recorded 2026-12-26, like all that follows.
+    #[test]
+    fn a_temporary_table_hides_a_permanent_one() {
+        let f = Fixture::new();
+        f.then("create table tt (a int)");
+        f.then("insert into tt values (1)");
+        f.then("create temporary table tt (b int, c int)");
+        assert_eq!(f.texts("select * from tt").len(), 0);
+        f.then("insert into tt values (7, 8)");
+        assert_eq!(f.texts("select * from tt"), [["7", "8"]]);
+        f.then("update tt set b = b + 1");
+        f.then("alter table tt add column d int");
+        assert_eq!(f.texts("select b, d from tt"), [["8", "NULL"]]);
+        assert_eq!(f.texts("describe table tt").len(), 3);
+        for sql in [
+            "create temporary table tt (z int)",
+            "create table tt (z int)",
+        ] {
+            assert_eq!(code(&f, sql), "002002");
+        }
+        f.then("create table if not exists tt (z int)");
+        f.then("create temporary table if not exists tt (z int)");
+        // This replaces the permanent one behind it.
+        f.then("create or replace table tt (p int)");
+        f.then("delete from tt");
+        assert_eq!(f.texts("describe table tt").len(), 3);
+        f.then("drop table tt");
+        assert_eq!(f.texts("describe table tt")[0][0], "P");
+        f.then("drop table tt");
+        assert_eq!(code(&f, "drop table tt"), "002003");
+        // And the other way round.
+        f.then("create temporary table tu (a int)");
+        f.then("create table if not exists tu (z int)");
+        f.then("create or replace temporary table tu (y int)");
+        f.then("drop table tu");
+        assert_eq!(f.texts("describe table tu")[0][0], "Z");
+    }
+
+    #[test]
+    fn lists_show_what_the_session_sees() {
+        let f = Fixture::new();
+        f.then("create table tt (a int primary key)");
+        f.then("create temporary table tt (b int, c int)");
+        let other = f.other_session();
+        let kinds = |f: &Fixture| {
+            let rows = f.texts("show terse objects like 'tt'");
+            rows.into_iter().map(|r| r[2].clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(&f), ["TEMPORARY"]);
+        assert_eq!(kinds(&other), ["TABLE"]);
+        assert_eq!(f.texts("show terse tables like 'tt'")[0][2], "TABLE");
+        let tables = "select table_type, is_transient from information_schema.tables \
+                      where table_name = 'TT' order by 1";
+        assert_eq!(
+            f.texts(tables),
+            [["BASE TABLE", "NO"], ["LOCAL TEMPORARY", "NULL"]]
+        );
+        assert_eq!(other.texts(tables), [["BASE TABLE", "NO"]]);
+        let columns = "select column_name from information_schema.columns \
+                       where table_name = 'TT' order by 1";
+        assert_eq!(f.texts(columns), [["A"], ["B"], ["C"]]);
+        assert_eq!(other.texts(columns), [["A"]]);
+        let keys = "select count(*) from information_schema.table_constraints";
+        assert_eq!(f.texts(keys), [["1"]]);
+        f.then("create temporary table own (a int)");
+        assert_eq!(code(&other, "select * from own"), "002003");
+        assert_eq!(code(&other, "describe table own"), "002003");
+        assert_eq!(other.texts("show tables like 'own'").len(), 0);
+    }
+
+    #[test]
+    fn a_temporary_table_is_renamed_beside_permanent_ones() {
+        let f = Fixture::new();
+        f.then("create temporary table a (x int)");
+        f.then("insert into a values (1)");
+        f.put("PUT file:///x @%a", "temporary.csv", "1\n");
+        f.then("create table b (x int)");
+        f.put("PUT file:///x @%b", "permanent.csv", "1\n");
+        assert_eq!(code(&f, "alter table a rename to b"), "002002");
+        f.then("alter table b rename to a");
+        assert_eq!(f.texts("select x from a"), [["1"]]);
+        assert!(f.texts("list @%a")[0][0].contains("temporary"));
+        // Into another schema, unlike a stage.
+        f.then("create schema sc");
+        f.then("use schema public");
+        f.then("alter table a rename to sc.a");
+        assert_eq!(f.texts("select x from sc.a"), [["1"]]);
+        assert!(f.texts("list @%sc.a")[0][0].contains("temporary"));
+        assert!(f.texts("list @%a")[0][0].contains("permanent"));
+        // It goes with the schema.
+        f.then("drop schema sc");
+        f.then("create schema sc");
+        assert_eq!(code(&f, "select * from sc.a"), "002003");
+        f.then("create temporary table sc.a (y int)");
+        assert_eq!(f.texts("select * from sc.a").len(), 0);
+        assert_eq!(
+            code(&f, "create temporary table nodb.s.t (a int)"),
+            "002003"
+        );
+    }
+
+    #[test]
+    fn numbers_and_loaded_files_of_two_tables_do_not_mix() {
+        let f = Fixture::new();
+        let define = "table n (id int autoincrement, x int)";
+        f.then(&format!("create {define}"));
+        f.then("insert into n (x) values (1), (2)");
+        f.then(&format!("create temporary {define}"));
+        f.then("insert into n (x) values (3)");
+        f.then("insert into n (x) select x + 1 from n");
+        assert_eq!(
+            f.texts("select id, x from n order by id"),
+            [["1", "3"], ["2", "4"]]
+        );
+        let other = f.other_session();
+        other.then(&format!("create temporary {define}"));
+        other.then("insert into n (x) values (9)");
+        assert_eq!(other.texts("select id, x from n"), [["1", "9"]]);
+        f.then("drop table n");
+        f.then("insert into n (x) values (5)");
+        assert_eq!(f.texts("select max(id) from n"), [["3"]]);
+
+        f.put("PUT file:///x @s", "x.csv", "1,a\n");
+        let copy = "copy into t from @s file_format = (type = csv)";
+        let loaded = |f: &Fixture| f.texts(copy)[0].len() > 1;
+        assert!(loaded(&f));
+        f.then("create temporary table t (id number, name varchar)");
+        assert!(loaded(&f));
+        assert!(!loaded(&f));
+        f.then("truncate table t");
+        assert!(loaded(&f));
+        f.then("drop table t");
+        assert!(!loaded(&f));
+    }
+
+    #[test]
+    fn a_transaction_undoes_what_it_wrote() {
+        let f = Fixture::new();
+        // DDL commits, for a temporary table too.
+        f.then("begin");
+        f.then("insert into t values (4, 'kept')");
+        f.then("create temporary table tt (a int)");
+        f.then("rollback");
+        assert_eq!(f.texts("select id from t"), [["4"]]);
+        f.then("insert into tt values (1)");
+        f.then("begin");
+        f.then("insert into tt values (2)");
+        f.then("delete from tt where a = 1");
+        f.then("insert into t values (5, 'undone')");
+        f.then("rollback");
+        assert_eq!(f.texts("select a from tt"), [["1"]]);
+        assert_eq!(f.texts("select id from t"), [["4"]]);
+        f.then("begin");
+        f.then("insert into tt values (3)");
+        f.then("drop table tt");
+        f.then("rollback");
+        assert_eq!(code(&f, "select a from tt"), "002003");
+        // One that hides a table which the same session changes.
+        f.then("create temporary table t (id number, name varchar)");
+        f.then("begin");
+        f.then("insert into t values (9, 'undone')");
+        f.then("rollback");
+        assert_eq!(f.texts("select count(*) from t"), [["0"]]);
+    }
+
+    /// Queries over views aren't supported, so only the names count.
+    #[test]
+    fn a_temporary_table_hides_a_view() {
+        let f = Fixture::new();
+        f.then("create view v as select 1 a");
+        f.then("create temporary table v (x int)");
+        assert_eq!(f.texts("select * from v").len(), 0);
+        f.then("insert into v values (3)");
+        assert_eq!(f.texts("select x from v"), [["3"]]);
+        f.then("truncate table v");
+        assert_eq!(f.texts("show views like 'v'").len(), 1);
+        assert_eq!(code(&f, "drop view v"), "002203");
+        f.then("drop table v");
+        assert_eq!(code(&f, "truncate table v"), "002203");
+        f.then("drop view v");
+    }
+
+    #[test]
+    fn keys_grants_and_sequences_follow() {
+        let f = Fixture::new();
+        f.run("create role r");
+        f.then("create table p (id int primary key)");
+        f.run("grant select on table p to role r");
+        let before = f.texts("show grants on table p");
+        f.then("create sequence q");
+        f.then("create temporary table p (id int default q.nextval primary key)");
+        assert_eq!(f.texts("show grants on table p").len(), 1);
+        f.run("grant insert on table p to role r");
+        f.run("grant ownership on table p to role r copy current grants");
+        f.run("alter role r rename to r2");
+        let grants = f.texts("show grants on table p");
+        assert_eq!(grants.len(), 2);
+        assert!(
+            grants.iter().all(|row| row.contains(&"R2".to_string())),
+            "{grants:?}"
+        );
+        f.then("alter sequence q rename to q2");
+        f.then("insert into p values (default)");
+        assert_eq!(f.texts("select id from p"), [["1"]]);
+        f.then("create temporary table c (r int references p (id))");
+        f.then("alter table p rename to p2");
+        assert!(f.texts("show imported keys in table c")[0].contains(&"P2".to_string()));
+        assert_eq!(f.texts("show grants on table p").len(), before.len());
+    }
+
+    #[test]
+    fn a_session_that_ends_leaves_no_table() {
+        let f = Fixture::new();
+        let other = f.other_session();
+        other.then("create temporary table gone (a int)");
+        other.put("PUT file:///x @%gone", "x.csv", "1\n");
+        // It ends while its statement runs.
+        std::thread::scope(|threads| {
+            let run = threads.spawn(|| {
+                for i in 0..200 {
+                    let sql = format!("insert into gone values ({i})");
+                    if other.try_run(&sql).is_err() {
+                        return;
+                    }
+                }
+            });
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            other.close();
+            run.join().unwrap();
+        });
+        assert_eq!(code(&f, "select * from gone"), "002003");
+        assert_eq!(f.stage_files("table"), 0);
+        f.then("create table gone (b int)");
+        assert_eq!(f.texts("select * from gone").len(), 0);
+    }
+}

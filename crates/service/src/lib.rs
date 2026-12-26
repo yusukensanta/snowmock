@@ -754,6 +754,42 @@ impl Service {
         }
     }
 
+    /// `SET v = (SELECT …)`.
+    fn set_from_query<'a>(
+        &'a self,
+        s: &mut Session,
+        (names, query): (Vec<String>, snowmock_sql::SqlQuery),
+        binds: &BTreeMap<usize, Bind>,
+        mode: Mode,
+        turn: Option<Turn<'a>>,
+    ) -> SfResult<StatementOutput> {
+        let (session, now) = (s, self.clock.now());
+        let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary);
+        let exec = catalog_exec::CatalogExec {
+            store: &store,
+            temporary: &session.temporary.tables,
+            engine: &self.engine,
+            binds,
+            context: &mut session.context,
+            session_parameters: &session.parameters,
+            variables: &session.variables,
+            now,
+            large: &self.large,
+            turn: Cell::new(turn),
+            held: RefCell::default(),
+            staging: Some(Staging::new(&session.user, &self.stages, mode)),
+        };
+        let evaluated = exec.set_values(query, names.len(), mode)?;
+        drop(exec);
+        if let Some(values) = evaluated {
+            for (name, (value, ty)) in names.into_iter().zip(values) {
+                variables::set(&mut session.variables, name, value, ty, now);
+            }
+        }
+        let out = catalog_exec::Output::status("Statement executed successfully.");
+        Ok((out.columns, out.rows, None))
+    }
+
     /// Runs a statement, a large one in its `turn`, which ends with the statement, or when
     /// the engine has evaluated its plan for a while.
     fn statement(
@@ -792,33 +828,9 @@ impl Service {
                 .map_err(with_id)?;
                 (out.0, out.1, None)
             }
-            Compiled::SetVariablesFromQuery { names, query } => {
-                let (session, now) = (&mut *s, self.clock.now());
-                let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary);
-                let exec = catalog_exec::CatalogExec {
-                    store: &store,
-                    temporary: &session.temporary.tables,
-                    engine: &self.engine,
-                    binds,
-                    context: &mut session.context,
-                    session_parameters: &session.parameters,
-                    variables: &session.variables,
-                    now,
-                    large: &self.large,
-                    turn: Cell::new(turn),
-                    held: RefCell::default(),
-                    staging: Some(Staging::new(&session.user, &self.stages, mode)),
-                };
-                let evaluated = exec.set_values(query, names.len(), mode).map_err(with_id)?;
-                drop(exec);
-                if let Some(values) = evaluated {
-                    for (name, (value, ty)) in names.into_iter().zip(values) {
-                        variables::set(&mut session.variables, name, value, ty, now);
-                    }
-                }
-                let out = catalog_exec::Output::status("Statement executed successfully.");
-                (out.columns, out.rows, None)
-            }
+            Compiled::SetVariablesFromQuery { names, query } => self
+                .set_from_query(s, (names, query), binds, mode, turn)
+                .map_err(with_id)?,
             Compiled::UnsetVariables(names) => unset_variables(s, &names, mode),
             Compiled::AlterSession(c) => alter_session(s, c, mode).map_err(with_id)?,
             Compiled::ShowVariables(filter) => {

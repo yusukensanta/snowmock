@@ -415,7 +415,7 @@ mod tests {
         f.run("copy into t from @ts file_format = (format_name = pipes)");
         assert_eq!(f.texts("select id, name from t"), [["1", "a"]]);
         assert_eq!(names(&f, "show file formats"), ["PIPES"]);
-        assert!(f.has_files());
+        assert_eq!(f.stage_files("named"), 1);
 
         // Another session neither sees them nor loses its own.
         let other = f.other_session();
@@ -425,7 +425,7 @@ mod tests {
         assert_eq!(names(&other, "show file formats"), Vec::<String>::new());
 
         f.close();
-        assert!(!f.has_files());
+        assert_eq!(f.stage_files("named"), 0);
         assert_eq!(names(&other, "show stages"), ["S", "TS"]);
     }
 

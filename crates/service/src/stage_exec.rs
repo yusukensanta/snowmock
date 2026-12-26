@@ -2704,9 +2704,14 @@ pub(crate) mod tests {
             self.run(sql)
         }
 
-        /// Whether any named stage has files.
-        pub(crate) fn has_files(&self) -> bool {
-            !self.svc.stages.list("named").unwrap().is_empty()
+        /// How many files are staged in named stages (`named`) or those of
+        /// tables (`table`).
+        pub(crate) fn stage_files(&self, kind: &str) -> usize {
+            self.svc.stages.list(kind).unwrap().len()
+        }
+
+        pub(crate) fn try_run(&self, sql: &str) -> Result<QueryOutcome, SfError> {
+            self.svc.execute(&self.token, sql).map_err(|e| e.error)
         }
 
         pub(crate) fn run(&self, sql: &str) -> QueryOutcome {
