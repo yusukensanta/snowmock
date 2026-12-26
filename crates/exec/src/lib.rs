@@ -119,6 +119,7 @@ mod timestamp_scale;
 mod timestamp_tz;
 mod to_boolean;
 mod to_number;
+mod tuple_in;
 mod typed_texts;
 mod tz_compare;
 mod ungrouped;
@@ -1270,6 +1271,7 @@ async fn plan(
         .and_then(collecting::prepare)
         .and_then(|p| variant::rewrite(p, &time.time_zone))
         .and_then(typed_texts::rewrite)
+        .and_then(tuple_in::rewrite)
         .and_then(shift::rewrite)
         .and_then(format_funcs::from_numbers)
         .and_then(format_funcs::with_scales)
@@ -4508,6 +4510,38 @@ mod tests {
         let sql = format!("select avg(distinct cast(x as decimal(38,37))) {from}");
         let err = engine.query(&sql, vec![], T0).unwrap_err();
         assert_eq!(err.code, "001814", "{err:?}");
+    }
+
+    /// A tuple `IN` compares part by part, as Snowflake does (recorded
+    /// 2026-12-26, #303).
+    #[test]
+    fn a_tuple_in_list_compares_part_by_part() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let from = "from (select cast('2024-01-02 00:00:00' as timestamp) n, \
+                    cast('2024-01-02' as date) d, 3 id, cast(null as int) z)";
+        let (yes, no, null) = (Value::Boolean(true), Value::Boolean(false), Value::Null);
+        for (expr, want) in [
+            ("(n, id) in (struct(d, 3))", &yes),
+            ("(d, id) in (struct(n, 3))", &yes),
+            ("(id, 1) in (struct(3, z))", &null),
+            ("(id, 1) not in (struct(3, z))", &null),
+            ("(id, 1) in (struct(4, z))", &no),
+            ("(id, 1) not in (struct(4, z), struct(3, 2))", &yes),
+            ("(id, 1) in (struct(3, z), struct(3, 1))", &yes),
+            ("(id, z) in (struct(3, 1))", &null),
+        ] {
+            let sql = format!(
+                "select {} {from}",
+                expr.replace("(n, id)", "struct(n, id)")
+                    .replace("(d, id)", "struct(d, id)")
+                    .replace("(id, 1)", "struct(id, 1)")
+                    .replace("(id, z)", "struct(id, z)")
+            );
+            let res = engine
+                .query(&sql, vec![], T0)
+                .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+            assert_eq!(&res.rows[0][0], want, "{expr}");
+        }
     }
 
     /// `MEDIAN` reads every value, or fails as Snowflake does (recorded
