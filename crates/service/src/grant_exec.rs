@@ -14,7 +14,9 @@ use snowmock_catalog::grant::{
 use snowmock_catalog::model::does_not_exist;
 use snowmock_catalog::object_types::{OBJECT_TYPES, ObjectType, Scope};
 use snowmock_catalog::show::ShowResult;
-use snowmock_catalog::{CurrentGrants, Grant, Grantee, NewOwner, ObjectKey, Revoke, Securable};
+use snowmock_catalog::{
+    CurrentGrants, Grant, Grantee, MetadataStore, NewOwner, ObjectKey, Revoke, Securable,
+};
 use snowmock_core::{Ident, SfError, SfResult, Timestamp, Value};
 use snowmock_governance::privileges::{self, Fit};
 use snowmock_governance::roles;
@@ -270,7 +272,7 @@ impl Resolved {
 }
 
 impl CatalogExec<'_> {
-    fn role_exists(&self, name: &str) -> SfResult<bool> {
+    pub(crate) fn role_exists(&self, name: &str) -> SfResult<bool> {
         Ok(roles::SYSTEM_ROLES.contains(&name)
             || self
                 .store
@@ -369,6 +371,10 @@ impl CatalogExec<'_> {
             Target::All { .. } => true,
             Target::Object { .. } => false,
         };
+        // An object is written back whole by an ALTER, and a sequence when it
+        // hands out a value: its owner must not change in between. The new owner
+        // must not be renamed or dropped after the check either.
+        let _alone = snowmock_catalog::sequence::hold();
         let targets = self.securables(on)?;
         self.grantee(&statement.who, who)?;
         if statement.revoke {
@@ -393,9 +399,6 @@ impl CatalogExec<'_> {
         let sql::Who::Role(new_owner) = &statement.who else {
             return Err(SfError::internal("ownership for a user"));
         };
-        // A sequence is written back whole when it hands out a value: its owner
-        // must not change in between.
-        let _no_values_meanwhile = snowmock_catalog::sequence::hold();
         let grants = self.store.grants()?;
         let mut transfers = Vec::with_capacity(targets.len());
         for target in targets {
@@ -1058,6 +1061,18 @@ fn ownership_row(
     row
 }
 
+/// The roles granted to a user, by name.
+pub(crate) fn roles_of(store: &dyn MetadataStore, user: &str) -> SfResult<Vec<String>> {
+    let to = Grantee::User(user.to_string());
+    let grants = store.grants()?;
+    let names: BTreeSet<&str> = grants
+        .iter()
+        .filter(|g| g.grantee == to)
+        .filter_map(granted_role)
+        .collect();
+    Ok(names.into_iter().map(ToString::to_string).collect())
+}
+
 /// The role a grant grants, if it grants one.
 fn granted_role(g: &Grant) -> Option<&str> {
     match &g.on {
@@ -1198,6 +1213,16 @@ mod tests {
                 fixture.run(sql);
             }
             fixture
+        }
+
+        /// The token of a second session, of user `OTHER`.
+        fn other_session(&self) -> String {
+            let credentials = Credentials {
+                account: Some("acme".into()),
+                user: Some("other".into()),
+            };
+            let login = self.svc.login(&credentials, &RequestedContext::default());
+            login.unwrap().session_token
         }
 
         fn run(&self, sql: &str) -> crate::QueryOutcome {
@@ -1712,14 +1737,7 @@ mod tests {
     #[test]
     fn an_alter_in_another_session_does_not_undo_a_transfer() {
         let f = Fixture::new();
-        let login = f.svc.login(
-            &Credentials {
-                account: Some("acme".into()),
-                user: Some("other".into()),
-            },
-            &RequestedContext::default(),
-        );
-        let other = login.unwrap().session_token;
+        let other = f.other_session();
         let done = std::sync::atomic::AtomicBool::new(false);
         let wrong = std::thread::scope(|threads| {
             threads.spawn(|| {
@@ -1729,7 +1747,9 @@ mod tests {
                         break;
                     }
                     let alter = "alter view db.public.v set comment = 'x'";
-                    assert!(f.svc.execute(&other, alter).is_ok());
+                    if let Err(e) = f.svc.execute(&other, alter) {
+                        panic!("{alter}: {}", e.error);
+                    }
                 }
             });
             let wrong = (0..300).find(|i| {
@@ -1742,6 +1762,110 @@ mod tests {
             wrong
         });
         assert_eq!(wrong, None, "the transfer that was undone");
+    }
+
+    /// `CREATE OR REPLACE` doesn't come between the reading and the writing of
+    /// an `ALTER`, which would put the old object back.
+    #[test]
+    fn an_alter_in_another_session_does_not_undo_a_replacement() {
+        let f = Fixture::new();
+        let other = f.other_session();
+        for (alter, show) in [
+            ("alter view db.public.v set comment = 'x'", "show views"),
+            (
+                "alter table db.public.t add column if not exists id number",
+                "show tables",
+            ),
+        ] {
+            let done = std::sync::atomic::AtomicBool::new(false);
+            let wrong = std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    // An end, should the other side panic.
+                    for _ in 0..100_000 {
+                        if done.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        if let Err(e) = f.svc.execute(&other, alter) {
+                            panic!("{alter}: {}", e.error);
+                        }
+                    }
+                });
+                let wrong = (0..300).find(|i| {
+                    let role = if i % 2 == 0 { "R" } else { "R2" };
+                    f.run(&format!("use role {role}"));
+                    f.run(match show {
+                        "show views" => "create or replace view v as select 1 as n",
+                        _ => "create or replace table t (id number)",
+                    });
+                    std::thread::yield_now();
+                    f.rows(&format!("{show} in schema db.public"), &["name", "owner"])
+                        .iter()
+                        .all(|row| !row.ends_with(&format!("|{role}")))
+                });
+                done.store(true, std::sync::atomic::Ordering::Relaxed);
+                wrong
+            });
+            assert_eq!(wrong, None, "the replacement that {alter} undid");
+        }
+    }
+
+    /// The new owner is looked up, and gets the object, in one go.
+    #[test]
+    fn a_role_renamed_in_another_session_owns_what_it_gets() {
+        let f = Fixture::new();
+        let other = f.other_session();
+        for i in 0..200 {
+            let (old, new) = if i % 2 == 0 { ("R", "C") } else { ("C", "R") };
+            std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    let rename = format!("alter role {old} rename to {new}");
+                    if let Err(e) = f.svc.execute(&other, &rename) {
+                        panic!("{rename}: {}", e.error);
+                    }
+                });
+                let grant = format!("grant ownership on view v to role {old}");
+                if let Err(e) = f.svc.execute(&f.token, &grant) {
+                    // The role has its new name already.
+                    assert_eq!(e.error.code, "002003", "{}", e.error);
+                }
+            });
+            let owner = f.rows("show grants on view v", &["grantee_name"]);
+            assert!(owner == ["SYSADMIN"] || owner == [new], "{i}: {owner:?}");
+        }
+        let owner = f.rows("show grants on view v", &["grantee_name"]);
+        assert_ne!(owner, ["SYSADMIN"], "no transfer succeeded");
+    }
+
+    /// A default is looked up, and the table stored, in one go.
+    #[test]
+    fn a_sequence_renamed_in_another_session_stays_a_default() {
+        let f = Fixture::new();
+        let other = f.other_session();
+        f.run("create sequence s0");
+        let mut created = 0;
+        for i in 0..200 {
+            let (old, new) = if i % 2 == 0 {
+                ("s0", "s1")
+            } else {
+                ("s1", "s0")
+            };
+            f.run("drop table if exists d");
+            let made = std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    let rename = format!("alter sequence db.public.{old} rename to {new}");
+                    if let Err(e) = f.svc.execute(&other, &rename) {
+                        panic!("{rename}: {}", e.error);
+                    }
+                });
+                let table = format!("create table d (id number default {old}.nextval, n number)");
+                f.svc.execute(&f.token, &table).is_ok()
+            });
+            if made {
+                created += 1;
+                f.run("insert into d (n) values (1)");
+            }
+        }
+        assert_ne!(created, 0, "no table was created");
     }
 
     #[test]
@@ -1971,6 +2095,66 @@ mod tests {
         f.run("rollback");
         assert_eq!(f.run("select id from t").rows.len(), 1);
         assert_eq!(f.rows("show grants on t", &["grantee_name"]), ["R"]);
+    }
+
+    #[test]
+    fn secondary_roles_of_the_session() {
+        let f = Fixture::new();
+        let current = |f: &Fixture| f.status("select current_secondary_roles()");
+        // All roles of the user, whenever the function runs.
+        assert_eq!(current(&f), r#"{"roles":"","value":"ALL"}"#);
+        f.run("grant role r2 to user tester");
+        f.run("grant role r to user tester");
+        f.run("grant role sysadmin to role r");
+        assert_eq!(current(&f), r#"{"roles":"R,R2","value":"ALL"}"#);
+        assert_eq!(f.status("use secondary roles none"), SUCCESS);
+        assert_eq!(current(&f), r#"{"roles":"","value":""}"#);
+        // A statement that fails, or is only described, changes nothing.
+        let err = f.fails("use secondary roles r, nobody");
+        assert_eq!(
+            (err.code.as_str(), err.sqlstate.as_str()),
+            ("002043", "02000")
+        );
+        // What the function returns for a list isn't recorded.
+        assert_eq!(f.fails("use secondary roles r").code, "SNOWMOCK-0001");
+        let binds = std::collections::BTreeMap::new();
+        f.svc
+            .describe(&f.token, "use secondary roles all", &binds)
+            .unwrap();
+        assert_eq!(current(&f), r#"{"roles":"","value":""}"#);
+        f.run("use secondary roles all");
+        f.fails("use secondary roles r");
+        assert_eq!(current(&f), r#"{"roles":"R,R2","value":"ALL"}"#);
+        f.run("set mine = current_secondary_roles()");
+        assert_eq!(
+            f.status("select $mine"),
+            r#"{"roles":"R,R2","value":"ALL"}"#
+        );
+    }
+
+    /// `DEFAULT_SECONDARY_ROLES` of a stored user is what a login starts with.
+    #[test]
+    fn a_users_default_secondary_roles() {
+        let mut f = Fixture::new();
+        for (default, value) in [("('ALL')", "ALL"), ("()", "")] {
+            f.run(&format!(
+                "create or replace user bob default_secondary_roles = {default}"
+            ));
+            let login = f.svc.login(
+                &Credentials {
+                    account: Some("acme".into()),
+                    user: Some("bob".into()),
+                },
+                &RequestedContext::default(),
+            );
+            let admin = std::mem::replace(&mut f.token, login.unwrap().session_token);
+            assert_eq!(
+                f.status("select current_secondary_roles()"),
+                format!(r#"{{"roles":"","value":"{value}"}}"#),
+                "{default}"
+            );
+            f.token = admin;
+        }
     }
 
     /// `TESTER` can hold a role before a user of that name is stored.

@@ -123,7 +123,7 @@ Done when the Node.js suite passes and 50% of commands are at L1 or higher. Both
 - ✅ `INSERT OVERWRITE`
 - ✅ Sequences and `AUTOINCREMENT` / `IDENTITY` columns ([sequences](internals/sequences.md))
 - 🟡 Views, `CREATE TABLE … AS` and `LIKE`: at most their definition is stored
-- 🟡 `PUT`, `GET`, `LIST`, `REMOVE`, `COPY INTO <table>` and `COPY INTO <location>` for CSV, JSON and Parquet files in internal stages, with `write_pandas` ([stages](internals/stages.md)); queries over staged files are missing
+- 🟡 `PUT`, `GET`, `LIST`, `REMOVE`, `COPY INTO <table>` and `COPY INTO <location>` for CSV, JSON and Parquet files in internal stages, with `write_pandas`, and queries over staged CSV and JSON files ([stages](internals/stages.md)); queries over Parquet files are missing
 - ⬜ Answers from metadata alone, `EXPLAIN`, `GET_QUERY_OPERATOR_STATS`
 
 Done when a query profile shows pruned partitions.
@@ -160,7 +160,7 @@ Done when the storage model tests and the Python and Go suites pass.
 ### M5 Governance and Terraform (#24) 🟡
 
 - 🟡 Roles, policies and tags are stored, and have no effect
-- 🟡 Terraform works for warehouses, account roles and users
+- 🟡 Terraform works for warehouses, account roles, users, and grants of roles, privileges and ownership
 - 🟡 Grants are stored and shown (`GRANT`, `REVOKE`, `GRANT OWNERSHIP`, `SHOW GRANTS`), and nothing is checked ([grants](internals/grants.md))
 - ⬜ Privilege checks, masking, row access, tag-based policies, access history
 
@@ -193,7 +193,7 @@ Done when the criteria below are met.
 
 Milestones describe areas, not a strict order. Decided on 2026-12-24:
 
-1. **Wrong answers:** functions marked `differs` in the registry (#384), and every other open issue about a silently wrong result (#287, #301, #317, #336, #345, #346, #362).
+1. **Wrong answers:** functions marked `differs` in the registry (#384), and every other open issue about a silently wrong result (#317, #345, #346, #362).
 2. **Basic SQL:** views and `CREATE TABLE … AS`; common functions, starting with `DATEADD` and `DATEDIFF`.
 3. **The rest of M2,** then `VARIANT` and `FLATTEN`, then transactions and Time Travel.
 4. **M5 to M8.**

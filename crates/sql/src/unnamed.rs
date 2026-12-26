@@ -24,7 +24,7 @@ use crate::using::merges;
 
 /// Starts a made-up alias; a number follows. A column's repeat has the number
 /// right after U+001F ([`crate::column_name`]).
-const HIDDEN: &str = "\u{1f}q";
+pub(crate) const HIDDEN: &str = "\u{1f}q";
 
 /// The `n`th alias that `using.rs` makes up, which none here is.
 pub(crate) fn made_up_alias(n: usize) -> String {

@@ -32,6 +32,41 @@ def put(cur, path, location="@s", options=""):
     return [dict(zip(names, row)) for row in cur.fetchall()]
 
 
+def test_copy_goes_on_after_errors(cur, tmp_path):
+    src = tmp_path / "people.csv"
+    src.write_text("1,Ada,1815-12-10\nx,Grace,1906-12-09\n3,Edsger,someday\n")
+    put(cur, src)
+
+    def rows(options):
+        cur.execute(f"COPY INTO t FROM @s FILE_FORMAT = (TYPE = CSV) {options}")
+        names = [d[0] for d in cur.description]
+        return [dict(zip(names, row)) for row in cur.fetchall()]
+
+    errors = rows("VALIDATION_MODE = RETURN_ERRORS")
+    assert [(e["LINE"], e["CODE"], e["REJECTED_RECORD"]) for e in errors] == [
+        (2, 100038, "x,Grace,1906-12-09\n"),
+        (3, 100040, "3,Edsger,someday\n"),
+    ]
+    (skipped,) = rows("ON_ERROR = SKIP_FILE")
+    assert (skipped["status"], skipped["rows_loaded"], skipped["errors_seen"]) == ("LOAD_FAILED", 0, 2)
+    (loaded,) = rows("ON_ERROR = CONTINUE")
+    assert (loaded["status"], loaded["rows_loaded"], loaded["error_limit"]) == ("PARTIALLY_LOADED", 1, 3)
+    assert loaded["first_error"] == "Numeric value 'x' is not recognized"
+    assert cur.execute("select id from t").fetchall() == [(1,)]
+
+
+def test_copy_matches_the_names_of_a_csv_header(cur, tmp_path):
+    src = tmp_path / "people.csv"
+    src.write_text("born, Name ,id\n1815-12-10, Ada ,1\n1906-12-09,Grace,2\n")
+    put(cur, src)
+    cur.execute(
+        "COPY INTO t FROM @s FILE_FORMAT = (TYPE = CSV PARSE_HEADER = TRUE TRIM_SPACE = TRUE) "
+        "MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE"
+    )
+    rows = cur.execute("select id, name, born::varchar from t order by id").fetchall()
+    assert rows == [(1, "Ada", "1815-12-10"), (2, "Grace", "1906-12-09")]
+
+
 def test_put_list_copy_csv(cur, tmp_path):
     src = tmp_path / "people.csv"
     src.write_text("1,Ada,1815-12-10\n2,Grace,1906-12-09\n3,,\n")
@@ -294,3 +329,53 @@ def test_json_files(cur, tmp_path):
         cur.execute("COPY INTO raw FROM @s/broken/ FILE_FORMAT = (TYPE = JSON)")
     assert (e.value.errno, e.value.sqlstate) == (100069, "22P02")
     assert "line 1, character 8\n  Row 0, column $1" in e.value.msg
+
+
+def test_select_from_staged_files(cur, tmp_path):
+    (tmp_path / "a.csv").write_text("id,name\n1,Ada\n2,Grace\n")
+    (tmp_path / "x.json").write_text('{"id": 1, "tags": ["a", "b"]}\n{"id": 2, "tags": []}\n')
+    put(cur, tmp_path / "a.csv", "@s/csv")
+    put(cur, tmp_path / "x.json", "@s/json")
+    cur.execute("create file format with_header type = csv skip_header = 1")
+    cur.execute("create file format js type = json")
+
+    cur.execute(
+        "select $1, t.$2, upper($2), $3, metadata$filename, metadata$file_row_number "
+        "from @s/csv (file_format => 'with_header') t order by $1"
+    )
+    assert [d[0] for d in cur.description] == [
+        "$1",
+        "$2",
+        "UPPER($2)",
+        "$3",
+        "METADATA$FILENAME",
+        "METADATA$FILE_ROW_NUMBER",
+    ]
+    assert cur.fetchall() == [
+        ("1", "Ada", "ADA", None, "csv/a.csv.gz", 1),
+        ("2", "Grace", "GRACE", None, "csv/a.csv.gz", 2),
+    ]
+
+    cur.execute(
+        "select c.$2, f.value::varchar "
+        "from @s/csv (file_format => with_header) c "
+        "join @s/json (file_format => js, pattern => '.*[.]json[.]gz') j on j.$1:id = c.$1, "
+        "lateral flatten(input => j.$1:tags) f where c.$2 = %s order by f.index",
+        ("Ada",),
+    )
+    assert cur.fetchall() == [("Ada", "a"), ("Ada", "b")]
+
+    cur.execute("insert into t (id, name) select $1, $2 from @s/csv (file_format => 'with_header')")
+    cur.execute("select id, name from t order by id")
+    assert cur.fetchall() == [(1, "Ada"), (2, "Grace")]
+
+    with pytest.raises(ProgrammingError) as e:
+        cur.execute("select * from @s")
+    assert (e.value.errno, e.value.sqlstate) == (1080, "42601")
+
+
+def test_describe_a_query_over_staged_files(cur, tmp_path):
+    (tmp_path / "a.csv").write_text("1,Ada\n")
+    put(cur, tmp_path / "a.csv")
+    described = cur.describe("select $1, metadata$file_row_number n from @s")
+    assert [d.name for d in described] == ["$1", "N"]

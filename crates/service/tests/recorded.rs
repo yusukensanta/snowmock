@@ -1,4 +1,4 @@
-//! DML as Snowflake answered it: every statement of `tests/recorded/*.txt`
+//! DML and queries as Snowflake answered them: every statement of `tests/recorded/*.txt`
 //! runs again here, and the answer has to be the recorded one.
 //!
 //! A file is a script. `> ` starts a statement (its other lines are indented
@@ -6,8 +6,8 @@
 //! `ok` for a `CREATE`, or `ERR <code> <SQLSTATE> <message>`. `~` stands for
 //! the schema the script ran in, and `#` for `number of ` in a column's name.
 //! Where snowmock answers something else, `snowmock: ` and its answer follow:
-//! these are the known differences, described in `docs/internals/merge.md`
-//! and `micro-partitions.md`.
+//! these are the known differences, described in `docs/internals/merge.md`,
+//! `micro-partitions.md` and `joins.md`.
 //!
 //! Recorded on 2026-12-25 against Snowflake 10.44, each file in one session.
 //! `SNOWMOCK_RECORDED=print` prints every difference instead of failing.
@@ -230,6 +230,9 @@ macro_rules! recorded {
 
 recorded! {
     binary
+    binary_functions
+    binary_mixes
+    binary_variant
     defaults_and_conditions
     delete
     delete_using
@@ -245,6 +248,7 @@ recorded! {
     merge_sources_and_casts
     numbers
     select_star
+    unique_keys
     update
     update_casts
     update_from

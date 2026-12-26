@@ -22,6 +22,7 @@ mod as_text;
 mod assign;
 mod average;
 mod branches;
+mod byte_funcs;
 mod cast;
 mod coerce;
 mod concat;
@@ -45,6 +46,7 @@ mod in_order;
 mod int_args;
 mod join_order;
 mod lazy;
+mod list_cells;
 mod literal;
 pub mod load;
 mod long;
@@ -52,6 +54,7 @@ mod ltz;
 mod median;
 mod merge;
 mod missing_sorts;
+mod mixed_bytes;
 mod now;
 mod null_args;
 mod number_funcs;
@@ -70,6 +73,7 @@ mod time_scale;
 mod timestamp_scale;
 mod timestamp_tz;
 mod unions;
+mod unique_keys;
 pub mod unload;
 pub mod variant;
 mod week;
@@ -109,7 +113,7 @@ use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_storage::{PartitionInfo, PartitionStore};
 use tokio::runtime::Handle;
 
-pub use assign::Target;
+pub use assign::{Refused, Target, refused};
 pub use held::{HeldColumn, HeldTable};
 pub use merge::{Merge, MergeAction, Merged};
 pub use sequence::Sequences;
@@ -493,7 +497,7 @@ impl Engine {
                 .iter()
                 .map(|&i| target.columns[i].clone())
                 .collect();
-            let plan = Plan::writing(&ctx, &sql, &time.time_zone, &written, &target).await?;
+            let plan = Plan::new(&ctx, &sql, &time.time_zone, &written).await?;
             Ok((plan, target, positions, time, counter))
         };
         self.run(planning, plan, |(plan, target, positions, time, counter)| async move {
@@ -637,7 +641,7 @@ fn optimizer_rules(time_zone: &str) -> Vec<Arc<dyn OptimizerRule + Send + Sync>>
         correlated::optimizer_rules(),
     )));
     // Last, since `guard` replaces `push_down_filter` and would drop this one's wrapper.
-    let mut rules = grand_totals::optimizer_rules(rules);
+    let mut rules = unique_keys::optimizer_rules(grand_totals::optimizer_rules(rules));
     // Before the engine takes a `BETWEEN` apart.
     rules.insert(0, Arc::new(lazy::KeepBetween));
     // Each time before the engine computes constants, or `long` does.
@@ -717,6 +721,8 @@ fn context(
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(branches::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    ctx.register_relation_planner(Arc::new(unique_keys::Planner))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     register_aggregates(&mut ctx)?;
     for f in now::functions(&time.time_zone)
         .into_iter()
@@ -729,6 +735,7 @@ fn context(
             time_scale::function(),
             timestamp_scale::function(),
             timestamp_tz::function(),
+            list_cells::function(),
             date_part,
         ])
         .chain(branches::functions())
@@ -751,6 +758,7 @@ fn context(
     ctx.deregister_udf("date_trunc");
     ctx.register_udf(date_trunc::date_trunc_function());
     strict_nulls::wrap_all(&ctx);
+    byte_funcs::register(&ctx);
     null_args::wrap_all(&ctx);
     variant::register(&ctx);
     for table in tables {
@@ -885,19 +893,6 @@ async fn plan(
     time_zone: &str,
     columns: &[ColumnSpec],
 ) -> SfResult<DataFrame> {
-    planned(ctx, sql, time_zone, columns, false).await
-}
-
-/// [`plan`]; with `writes_bytes` for a statement that writes to a table with a
-/// `BINARY` column, which is refused where [`as_text::no_characters_as_bytes`]
-/// says so.
-async fn planned(
-    ctx: &SessionContext,
-    sql: &str,
-    time_zone: &str,
-    columns: &[ColumnSpec],
-    writes_bytes: bool,
-) -> SfResult<DataFrame> {
     let types = columns
         .iter()
         .map(|column| arrow_type(column.ty))
@@ -907,14 +902,25 @@ async fn planned(
         .read()
         .execution_props()
         .query_execution_start_time;
-    let planned = match ctx.sql(sql).await {
-        Err(e) => variant::plan_again(ctx, sql, e).await,
-        planned => planned,
+    let parse = async || {
+        let planned = match ctx.sql(sql).await {
+            Err(e) => variant::plan_again(ctx, sql, e).await,
+            planned => planned,
+        };
+        let (state, plan) = planned?.into_parts();
+        let (plan, lists) = list_cells::typed(plan, !columns.is_empty())?;
+        Ok((state, plan, lists))
     };
-    let (mut state, plan) = planned.map_err(|e| engine_error(&e))?.into_parts();
+    let (mut state, mut plan, lists) = parse().await.map_err(|e| engine_error(&e))?;
+    if !lists.is_empty() {
+        // Again, with the types of the columns of its `VALUES` lists.
+        list_cells::set(ctx, lists).map_err(|e| engine_error(&e))?;
+        (state, plan, _) = parse().await.map_err(|e| engine_error(&e))?;
+    }
     state.execution_props_mut().query_execution_start_time = start;
     let plan = variant::rewrite(plan, time_zone)
         .and_then(shift::rewrite)
+        .and_then(format_funcs::from_numbers)
         .and_then(format_funcs::with_scales)
         .and_then(literal::with_lengths)
         .and_then(text_lengths::with_lengths)
@@ -924,7 +930,8 @@ async fn planned(
         .and_then(as_text::byte_lengths)
         .and_then(|p| {
             // Before the next step, which can add the engine's implied casts.
-            if writes_bytes {
+            if mixed_bytes::has_bytes(&p)? {
+                mixed_bytes::check(&p)?;
                 as_text::no_characters_as_bytes(&p)?;
             }
             Ok(p)
@@ -951,17 +958,6 @@ impl Plan {
         columns: &[ColumnSpec],
     ) -> SfResult<Self> {
         Self::of(plan(ctx, sql, time_zone, columns).await?).await
-    }
-
-    /// The plan of a statement that writes to `target`.
-    async fn writing(
-        ctx: &SessionContext,
-        sql: &str,
-        time_zone: &str,
-        columns: &[ColumnSpec],
-        target: &Target,
-    ) -> SfResult<Self> {
-        Self::of(planned(ctx, sql, time_zone, columns, target.has_binary()).await?).await
     }
 
     async fn of(df: DataFrame) -> SfResult<Self> {
@@ -3861,21 +3857,17 @@ mod tests {
         }
     }
 
-    /// Snowflake rejects `TRY_CAST` of a number (recorded 2026-12-23), so it
-    /// does what it did up to v0.13.1: the number counts nanoseconds, and one
-    /// too large is NULL.
+    /// Recorded on Snowflake 2026-12-25 (#301).
     #[test]
-    fn try_cast_of_a_number_to_a_timestamp_counts_nanoseconds() {
+    fn a_number_has_no_try_cast_to_a_timestamp() {
         let engine = Engine::new(PartitionStore::in_memory());
-        let huge = "cast('99999999999999999999' as decimal(38,0))";
-        for (x, epoch) in [("cast(5 as decimal(5,0))", "0"), ("5", "0"), (huge, "NULL")] {
+        for x in ["cast(5 as decimal(5,0))", "5", "cast(5 as double)"] {
             for cast in [
                 format!("try_cast({x} as timestamp)"),
                 format!("snowmock_timestamp_scale(snowmock_try_to_ltz({x}), 9, true)"),
             ] {
-                let expr = format!("extract(epoch_second from {cast})");
-                let got = typed(&engine, "", &[&expr]);
-                assert_eq!(got[0].1, epoch, "{expr}");
+                let error = engine.query(&format!("select {cast}"), vec![], T0);
+                assert_eq!(error.unwrap_err().code, "001065", "{cast}");
             }
         }
     }

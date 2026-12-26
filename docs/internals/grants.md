@@ -14,6 +14,7 @@
 - **`SHOW GRANTS`** has several forms with different columns: `ON` an object or the account, `TO ROLE`, `TO USER`, `OF ROLE`, and `SHOW FUTURE GRANTS IN SCHEMA | DATABASE`. Without a clause it lists the roles of the current user. The rows are sorted, not in the order granted.
 - **Transactions.** `GRANT` and `REVOKE` stand outside an open transaction: unlike DDL they don't commit it, and a `ROLLBACK` doesn't undo them.
 - **dbt** reads `show grants on <relation>` and then sends one `grant <privilege> on <relation> to <role>` or `revoke … from <role>` per privilege and grantee, without the words `TABLE` and `ROLE`. It reads the columns `privilege`, `granted_to` and `grantee_name`, and skips `OWNERSHIP`.
+- **Terraform** (provider 2.25) sends one statement for each grant resource, with quoted names and the words `TABLE` and `ROLE`. It reads back with `SHOW GRANTS ON` the object, `SHOW GRANTS OF ROLE` and `SHOW FUTURE GRANTS IN SCHEMA`. To destroy `snowflake_grant_ownership` it gives the object back to its own role. `clients/terraform` runs all of this in CI.
 
 References: [GRANT OWNERSHIP](https://docs.snowflake.com/en/sql-reference/sql/grant-ownership), [GRANT privileges](https://docs.snowflake.com/en/sql-reference/sql/grant-privilege), [REVOKE privileges](https://docs.snowflake.com/en/sql-reference/sql/revoke-privilege), [GRANT ROLE](https://docs.snowflake.com/en/sql-reference/sql/grant-role), [REVOKE ROLE](https://docs.snowflake.com/en/sql-reference/sql/revoke-role), [SHOW GRANTS](https://docs.snowflake.com/en/sql-reference/sql/show-grants), [Access control privileges](https://docs.snowflake.com/en/user-guide/security-access-control-privileges), [dbt grants](https://docs.getdbt.com/reference/resource-configs/grants).
 
@@ -66,7 +67,7 @@ Both statements report the `statementTypeId` recorded for `GRANT ROLE` and `REVO
 - `CREATE OR REPLACE TABLE … COPY GRANTS` is not supported (`SNOWMOCK-0001`), so a replaced table never loses its grants silently. `CREATE OR REPLACE VIEW … COPY GRANTS` is still accepted, and the view's grants are dropped (#431).
 - `GRANT OWNERSHIP ON FUTURE …`, and of a system role, is refused (`SNOWMOCK-0001`).
 - Another session that uses a role goes on with the old name when the role is renamed, and what it creates then belongs to a role that doesn't exist.
-- Two sessions that change the same grants or object at the same moment can both succeed where Snowflake would let one fail: the checks and the change are two steps. So are the change of a role and that of the owner of its objects. A grant to or of a role made while another session drops the role is stored, and a later role of that name has it.
+- Two sessions that grant or revoke privileges or roles on the same object at the same moment can both succeed where Snowflake would let one fail: the checks and the change are two steps. `GRANT OWNERSHIP`, and the rename, replacement or drop of a role with the change of owner of its objects, exclude each other and other DDL, but not a `GRANT` or `REVOKE` of privileges or a `SHOW`. A grant to or of a role made while another session drops the role is stored, and a later role of that name has it.
 - No conformance cases exist yet, so these commands are L2.
 
 ## Recorded on Snowflake

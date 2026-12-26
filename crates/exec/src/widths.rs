@@ -97,6 +97,9 @@ impl Width {
         if let Some(width) = crate::format_funcs::waiting(expr) {
             return Ok(width);
         }
+        if let Some(width) = crate::format_funcs::number_width(expr, schema)? {
+            return Ok(width);
+        }
         if let Expr::Literal(value, None) = expr {
             if value.is_null() && value.data_type().is_null() {
                 return Ok(Self::Null);
@@ -168,11 +171,16 @@ fn entry(width: Width) -> Option<(&'static str, String)> {
     }
 }
 
-/// Whether `field` records a length or a scale.
+/// Whether `field` records the length or scale that its type has. A cast can
+/// leave the entry of the type before it.
 pub(crate) fn recorded(field: &Field) -> bool {
-    [sized::LENGTH, now::SCALE]
-        .iter()
-        .any(|key| field.metadata().contains_key(key))
+    let key = match field.data_type() {
+        DataType::Timestamp(_, None) => now::NTZ_SCALE,
+        DataType::Timestamp(_, Some(_)) | DataType::Time32(_) | DataType::Time64(_) => now::SCALE,
+        ty if ty.is_string() || ty.is_binary() => sized::LENGTH,
+        _ => return false,
+    };
+    field.metadata().contains_key(key)
 }
 
 /// `metadata` without a length or scale, then with `width`'s.
@@ -227,6 +235,14 @@ pub(crate) fn tag(udf: &Arc<ScalarUDF>, expr: Expr, width: Option<Width>) -> Exp
         .and_then(entry)
         .and_then(|(_, v)| v.parse::<i64>().ok());
     udf.call(vec![expr, lit(ScalarValue::Int64(value))])
+}
+
+/// `expr` without the [`tag`] around it.
+pub(crate) fn untagged(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::ScalarFunction(f) if f.func.name() == TAG => f.args.first().unwrap_or(expr),
+        _ => expr,
+    }
 }
 
 /// The engine function behind [`tag`].
