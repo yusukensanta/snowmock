@@ -14,14 +14,14 @@ use snowmock_catalog::parameters::{self, ParamLevel};
 use snowmock_catalog::show::{self, Current, ShowColumn, ShowFilter, ShowResult};
 use snowmock_catalog::{
     CatalogObject, Changed, ColumnDef, CreateMode, Created, Database, MetadataStore, ObjectKey,
-    PartitionMeta, Schema, Table, TableKind, already_exists, model::does_not_exist,
+    PartitionMeta, Schema, Table, TableKind, TableSettings, already_exists, model::does_not_exist,
 };
 use snowmock_catalog::{sequence, typed};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_exec::ScanStats;
 use snowmock_sql::{
-    ColumnComment, Compiled, DropKind, NewConstraint, NewKey, ObjName, ObjectAlter, ParamScope,
-    SecondaryRoles, ShowScope, TableChange, UseTarget,
+    ClusterKey, ColumnComment, Compiled, DropKind, NewConstraint, NewKey, ObjName, ObjectAlter,
+    ParamScope, SecondaryRoles, ShowScope, TableChange, TableOptions, UseTarget,
 };
 
 use crate::data_exec::{Rows, no_such_table};
@@ -127,6 +127,8 @@ pub(crate) struct CatalogExec<'a> {
     pub staging: Option<crate::stage_exec::Staging<'a>>,
     /// Whether the statement's `CREATE` has `COPY GRANTS`.
     pub copy_grants: bool,
+    /// The settings that the statement's `CREATE TABLE` gives.
+    pub table_options: TableOptions,
 }
 
 /// Whether an object is a role that can own things. A stored role with a system
@@ -168,13 +170,25 @@ fn of_a_view(change: &TableChange) -> Option<SfError> {
             "SQL compilation error:\ncannot use ALTER TABLE on a view; use ALTER VIEW instead",
         )),
         TableChange::RenameConstraint { old, .. } => Some(constraint::no_constraint(old)),
-        TableChange::RenameTo(_) => None,
+        TableChange::RenameTo(_)
+        | TableChange::ClusterBy(_)
+        | TableChange::DropClusteringKey
+        | TableChange::Recluster { .. }
+        | TableChange::SetRetention(_) => None,
     }
 }
 
 /// `ALTER TABLE … DROP COLUMN`. A key goes with any of its columns (recorded
 /// 2026-12-25).
 fn drop_columns(table: &mut Table, names: Vec<String>, if_exists: bool) -> SfResult<()> {
+    let keyed = &table.settings.cluster_columns;
+    if let Some(name) = names.iter().find(|n| keyed.contains(n)) {
+        return Err(SfError::new(
+            "003203",
+            "42601",
+            format!("Cannot drop column '{name}' which belongs to a clustering key"),
+        ));
+    }
     for col in names {
         let before = table.columns.len();
         table.columns.retain(|c| c.name != col);
@@ -189,6 +203,114 @@ fn drop_columns(table: &mut Table, names: Vec<String>, if_exists: bool) -> SfRes
     }
     if table.columns.is_empty() {
         return Err(SfError::not_supported("dropping every column of a table"));
+    }
+    Ok(())
+}
+
+/// An `ALTER TABLE` of a setting that is only shown.
+fn change_setting(table: &mut Table, change: TableChange) -> SfResult<()> {
+    match change {
+        TableChange::ClusterBy(key) => cluster_by(table, &key)?,
+        TableChange::DropClusteringKey => {
+            table.settings.cluster_by = None;
+            table.settings.cluster_columns.clear();
+            table.settings.recluster_suspended = false;
+        }
+        TableChange::Recluster { suspend } => {
+            if table.settings.cluster_by.is_none() {
+                return Err(not_clustered(&table.name));
+            }
+            table.settings.recluster_suspended = suspend;
+        }
+        TableChange::SetRetention(days) => {
+            if let Some(days) = days {
+                check_retention(table.kind, days)?;
+            }
+            table.settings.retention_days = days;
+        }
+        _ => return Err(SfError::internal("not a change of a setting")),
+    }
+    Ok(())
+}
+
+/// Makes `key` the clustering key of `table`, if it can be one.
+fn cluster_by(table: &mut Table, key: &ClusterKey) -> SfResult<()> {
+    let column = |name: &str| table.columns.iter().find(|c| c.name == name);
+    for snowmock_sql::KeyColumn {
+        name,
+        line,
+        position,
+        part,
+    } in &key.columns
+    {
+        if column(name).is_none() && !part {
+            return Err(SfError::new(
+                "000904",
+                "42000",
+                format!(
+                    "SQL compilation error: error line {line} at position {position}\ninvalid \
+                     identifier '{name}'"
+                ),
+            ));
+        }
+    }
+    if let Some(expr) = &key.invalid {
+        return Err(SfError::new(
+            "003215",
+            "42601",
+            format!("Invalid clustering key {expr}"),
+        ));
+    }
+    for name in &key.plain {
+        let ty = column(name).map(|c| c.ty.to_string()).unwrap_or_default();
+        let ty = ty.split('(').next().unwrap_or_default();
+        if ["VARIANT", "OBJECT", "ARRAY"].contains(&ty) {
+            return Err(SfError::new(
+                "003300",
+                "42601",
+                format!("Unsupported type '{ty}' for clustering keys"),
+            ));
+        }
+    }
+    table.settings.cluster_by = Some(key.text.clone());
+    let read: Vec<String> = key
+        .columns
+        .iter()
+        .filter(|c| column(&c.name).is_some())
+        .map(|c| c.name.clone())
+        .collect();
+    table.settings.cluster_columns = read;
+    table.settings.recluster_suspended = false;
+    Ok(())
+}
+
+fn not_clustered(table: &str) -> SfError {
+    SfError::new(
+        "003205",
+        "42601",
+        format!("Table '{table}' is not clustered"),
+    )
+}
+
+/// A transient or temporary table keeps at most one day, a permanent one at
+/// most 90 (recorded 2026-12-26).
+fn check_retention(kind: TableKind, days: u64) -> SfResult<()> {
+    if kind != TableKind::Permanent && days > 1 {
+        return Err(SfError::new(
+            "001008",
+            "22023",
+            format!(
+                "SQL compilation error:\ninvalid value [{days}] for parameter \
+                 'DATA_RETENTION_TIME_IN_DAYS'"
+            ),
+        ));
+    }
+    if days > 90 {
+        return Err(SfError::new(
+            "001048",
+            "22023",
+            "SQL compilation error:\nExceeds maximum allowable retention time (90 day(s)).",
+        ));
     }
     Ok(())
 }
@@ -346,6 +468,7 @@ impl CatalogExec<'_> {
             | Compiled::CopyInto(_)
             | Compiled::Unload(_)
             | Compiled::InferSchema(_) => Err(SfError::internal("stage statement sent to catalog")),
+            Compiled::WithOptions(..) => Err(SfError::internal("options not taken off")),
             // Taken off where statements are compiled.
             Compiled::CopyGrants(_) => Err(SfError::internal("COPY GRANTS not taken off")),
             Compiled::Grant(_) | Compiled::ShowGrants(_) => {
@@ -489,9 +612,11 @@ impl CatalogExec<'_> {
             columns,
             constraints: Vec::new(),
             changed: Some(self.changed()),
+            settings: snowmock_catalog::TableSettings::default(),
         };
         if !kept {
             self.define(&mut table, constraints)?;
+            self.set_options(&mut table)?;
         }
         let name = table.name.clone();
         let created = self.store.create_table(table, mode)?;
@@ -513,6 +638,18 @@ impl CatalogExec<'_> {
         constraints.sort_by_key(|new| matches!(new.kind, NewKey::Foreign { .. }));
         for new in constraints {
             self.add_constraint(table, new)?;
+        }
+        Ok(())
+    }
+
+    /// Gives a new table the settings of its statement, checked.
+    pub(crate) fn set_options(&self, table: &mut Table) -> SfResult<()> {
+        if let Some(days) = self.table_options.retention_days {
+            check_retention(table.kind, days)?;
+            table.settings.retention_days = Some(days);
+        }
+        if let Some(key) = &self.table_options.cluster_by {
+            cluster_by(table, key)?;
         }
         Ok(())
     }
@@ -571,7 +708,7 @@ impl CatalogExec<'_> {
                 Constraint::new(name, c.kind, c.columns, self.now).described(c.rely, None)
             })
             .collect();
-        let table = Table {
+        let mut table = Table {
             database,
             schema,
             name,
@@ -582,7 +719,15 @@ impl CatalogExec<'_> {
             columns,
             constraints,
             changed: Some(self.changed()),
+            // The key, with its clustering resumed; not the retention
+            // (recorded 2026-12-26).
+            settings: TableSettings {
+                cluster_by: like.settings.cluster_by,
+                cluster_columns: like.settings.cluster_columns,
+                ..TableSettings::default()
+            },
         };
+        self.set_options(&mut table)?;
         let name = table.name.clone();
         let created = self.store.create_table(table, mode)?;
         Ok(Self::created(created, "Table", &name))
@@ -1332,6 +1477,10 @@ impl CatalogExec<'_> {
                         self.add_constraint(&mut table, key)?;
                     }
                 }
+                setting @ (TableChange::ClusterBy(_)
+                | TableChange::DropClusteringKey
+                | TableChange::Recluster { .. }
+                | TableChange::SetRetention(_)) => change_setting(&mut table, setting)?,
                 TableChange::DropColumns { names, if_exists } => {
                     drop_columns(&mut table, names, if_exists)?;
                 }

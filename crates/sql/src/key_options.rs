@@ -423,7 +423,11 @@ mod tests {
     use crate::{Compiled, NewConstraint, TableChange, compile};
 
     fn keys(sql: &str) -> Vec<NewConstraint> {
-        match compile(sql).unwrap() {
+        let compiled = match compile(sql).unwrap() {
+            Compiled::WithOptions(create, _) => *create,
+            other => other,
+        };
+        match compiled {
             Compiled::CreateTable { constraints, .. } => constraints,
             Compiled::AlterTable { changes, .. } => changes
                 .into_iter()

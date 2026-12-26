@@ -895,11 +895,12 @@ mod tests {
                 "{sql}"
             );
         }
+        // The clustering key is checked against the new columns.
         for sql in [
-            "create table t6 cluster by (a) as select 1 a",
-            "create table t6 (a) cluster by (a) as select 1",
+            "create or replace table t6 cluster by (a) as select 1 a",
+            "create or replace table t6 (a) cluster by (a) as select 1",
         ] {
-            assert_eq!(fails(&svc, &token, sql).code, "SNOWMOCK-0001", "{sql}");
+            run(&svc, &token, sql);
         }
     }
 

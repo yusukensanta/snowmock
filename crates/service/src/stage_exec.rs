@@ -2503,6 +2503,7 @@ impl CatalogExec<'_> {
             held: std::cell::RefCell::new(held),
             staging: self.staging,
             copy_grants: self.copy_grants,
+            table_options: self.table_options.clone(),
         }
     }
 
