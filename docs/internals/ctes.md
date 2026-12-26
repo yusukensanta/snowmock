@@ -17,6 +17,7 @@ A recursive CTE ([WITH](https://docs.snowflake.com/en/sql-reference/constructs/w
 ## Differences
 
 - A recursive CTE with a quoted name that isn't upper-case runs here; Snowflake fails with `001100`.
+- A recursive part that reads a table of the CTE's name by its full name, such as `db.s.r` beside `r`, fails on Snowflake as a second self-reference (recorded 2026-12-26). snowmock refuses it without an alias (`SNOWMOCK-0001`), where the engine would return other rows, and runs it with one.
 - A wildcard beside a column of the same name over a recursive CTE, `SELECT r.id, r.* FROM r`, fails with `SNOWMOCK-0001`.
 
 ## Try it

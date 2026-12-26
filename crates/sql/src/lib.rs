@@ -746,6 +746,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     types::check_casts(&stmt)?;
     star::check(&stmt)?;
     check_functions(&stmt)?;
+    query::check_recursions(&stmt)?;
     match stmt {
         // Engine-free SELECT statements (constants, context functions, binds) first;
         // anything else is a query for the engine.

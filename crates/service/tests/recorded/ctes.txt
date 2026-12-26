@@ -25,3 +25,9 @@
 > with recursive r(id) as (select 1 union all select r.id+1 from r q where q.id<3) select * from r
 ERR 904 42000 SQL compilation error: error line 1 at position 51
 invalid identifier 'R.ID'
+
+> CREATE TABLE ~r (id INT, v INT)
+ok
+
+> with recursive r(id) as (select 1 union all select ~r.id+1 from r join ~r on ~r.id = r.id where r.id<3) select * from r order by 1
+ERR SNOWMOCK-0001
