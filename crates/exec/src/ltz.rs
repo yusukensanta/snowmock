@@ -716,6 +716,9 @@ impl QueryPlanner for ReadZulu {
         })?;
         let counted = random::count_apart(read.data)?;
         let bound = lazy::bind(counted, session.execution_props())?;
+        let bound = bound
+            .transform_up_with_subqueries(crate::long::hold_lists)?
+            .data;
         DefaultPhysicalPlanner::default()
             .create_physical_plan(&bound, session)
             .await

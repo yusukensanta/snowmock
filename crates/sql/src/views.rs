@@ -78,6 +78,7 @@ pub fn view_definition(definition: &str) -> SfResult<ViewDefinition> {
     };
     // A clause that the engine would drop is refused in a view's query too (#354).
     crate::ignored::check(&query)?;
+    crate::qualify::check(&query, &text)?;
     crate::check_functions(&query)?;
     select::reject_sign_stacks(&query)?;
     Ok(ViewDefinition {
@@ -439,6 +440,8 @@ struct Expand<'a, 'v> {
     view: &'a dyn Fn(&ObjName) -> Option<&'v ViewDefinition>,
     /// The CTE names of the views that were put in: the new names they got.
     ctes: Vec<String>,
+    /// A view that was put in has `$n`.
+    places: bool,
     /// The views that get their whole name as an alias ([`Qualifiers`]).
     renamed: &'a BTreeSet<Vec<String>>,
     /// How many names were made up for them.
@@ -493,12 +496,11 @@ impl VisitorMut for Expand<'_, '_> {
             && !*with_ordinality
             && partitions.is_empty()
             && json_path.is_none()
-            && sample.is_none()
             && index_directives.is_empty()
             && inheritance.is_none();
         if !plain {
             self.failure = Some(SfError::not_supported(format!(
-                "view '{name}' with SAMPLE, AT, BEFORE or arguments"
+                "view '{name}' with AT, BEFORE or arguments"
             )));
             return ControlFlow::Break(());
         }
@@ -527,6 +529,7 @@ impl VisitorMut for Expand<'_, '_> {
         // The engine has one namespace for the `WITH` names of a statement
         // and of its subqueries, and a view's are its own: each gets a new
         // name for each place where the view is read.
+        self.places |= view.query.places;
         let mut subquery = view.query.query.clone();
         if !view.query.ctes.is_empty() {
             let names: BTreeMap<String, String> = view
@@ -538,11 +541,13 @@ impl VisitorMut for Expand<'_, '_> {
             let _ = VisitMut::visit(&mut *subquery, &mut RenameCtes { names: &names });
             self.ctes.extend(names.into_values());
         }
+        // A sample of the view is one of its query (`sample.rs`).
+        let sample = sample.take();
         *factor = TableFactor::Derived {
             lateral: false,
             subquery,
             alias: Some(alias),
-            sample: None,
+            sample,
         };
         ControlFlow::Continue(())
     }
@@ -606,6 +611,7 @@ impl SqlQuery {
             view,
             renamed: &renamed,
             ctes: Vec::new(),
+            places: false,
             made: 0,
             failure: None,
         };
@@ -614,6 +620,7 @@ impl SqlQuery {
             return Err(failure);
         }
         out.ctes.extend(expand.ctes);
+        out.places |= expand.places;
         limits::check(&mut out.query)?;
         Ok(out)
     }
@@ -699,7 +706,6 @@ mod tests {
             ("with tag (t = 'x') as select 1 a", "SNOWMOCK-0001"),
             ("as select $1 a from @s/f", "SNOWMOCK-0001"),
             // Clauses that the engine would drop (#354).
-            ("as select a from t sample (10)", "SNOWMOCK-0001"),
             ("as select a from t at(offset => -60)", "SNOWMOCK-0001"),
             ("as select a from t for update", "000002"),
         ] {
@@ -805,13 +811,5 @@ mod tests {
                 inner("VIEW_CTE_4", "VIEW_CTE_5")
             )
         );
-    }
-
-    #[test]
-    fn a_view_cannot_be_sampled() {
-        // `compile` refuses the clause for a table or a view alike (#354), before the
-        // view is looked up.
-        let err = compile("select a from v sample (10)").unwrap_err();
-        assert_eq!(err.code, "SNOWMOCK-0001", "{err}");
     }
 }

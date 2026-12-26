@@ -1,4 +1,4 @@
-//! `SPACE`, `INSERT` and `SOUNDEX`, and the number of `CHR`'s arguments. Recorded on Snowflake 2026-12-26 (#260):
+//! `SPACE`, `INSERT`, `SOUNDEX` and `INITCAP`, and the number of `CHR`'s arguments. Recorded on Snowflake 2026-12-26 (#260):
 //!
 //! - `SPACE(n)` is `LPAD('', n, ' ')`, whose errors it has.
 //! - `INSERT(s, position, length, new)` is `LEFT(s, position - 1) || new ||
@@ -8,11 +8,13 @@
 //! - `SOUNDEX` keeps the first character as it is, whatever it is, and adds the
 //!   digits of the three next consonants. Two of one digit count once unless a
 //!   vowel or `y` is between them; every other character is passed over.
+//! - `INITCAP` starts a word after one of [`DELIMITERS`] only, or after one of
+//!   the characters of its second argument, which has to be a constant.
 
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
-use datafusion::common::{DFSchema, internal_err};
+use datafusion::common::{DFSchema, internal_err, plan_err};
 use datafusion::error::Result;
 use datafusion::logical_expr::ColumnarValue;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
@@ -24,17 +26,22 @@ use snowmock_core::SfError;
 
 use crate::encodings::{Args, Out, Value, too_long};
 use crate::int_args::{self, MAX_STRING};
-use crate::mixed_bytes::{invalid_arguments, type_name, type_names};
+use crate::mixed_bytes::{self, invalid_arguments, type_name, type_names};
 use crate::variant::Kind;
 use crate::week::{arity_error, sf};
 
 const SPACE: &str = "space";
 const INSERT: &str = "insert";
 const SOUNDEX: &str = "soundex";
+const INITCAP: &str = "initcap";
+
+/// What ends a word for `INITCAP` without delimiters of its own. An apostrophe,
+/// `=`, a backquote, a digit and other spaces than these don't.
+const DELIMITERS: &str = " \t\n\r!?@\"^#$&~_,.:;+-*%/|\\[](){}<>";
 
 /// The functions to register in every engine session.
-pub(crate) fn functions() -> [ScalarUDF; 3] {
-    [SPACE, INSERT, SOUNDEX].map(|name| {
+pub(crate) fn functions() -> [ScalarUDF; 4] {
+    [SPACE, INSERT, SOUNDEX, INITCAP].map(|name| {
         ScalarUDF::from(TextFunction {
             name,
             signature: Signature::user_defined(Volatility::Immutable),
@@ -87,6 +94,10 @@ impl ExprPlanner for Planner {
             // `CHAR` too. The engine has that function itself.
             name @ (SPACE | SOUNDEX | "chr") => (name.to_ascii_uppercase(), 1),
             name @ INSERT => (name.to_ascii_uppercase(), 4),
+            INITCAP => {
+                check_initcap(&expr.args, schema)?;
+                return Ok(PlannerResult::Original(expr));
+            }
             _ => return Ok(PlannerResult::Original(expr)),
         };
         if expr.args.len() != expected {
@@ -129,6 +140,47 @@ impl ExprPlanner for Planner {
     }
 }
 
+/// `INITCAP` takes a text and, if it likes, a constant with the delimiters.
+fn check_initcap(args: &[Expr], schema: &DFSchema) -> Result<()> {
+    let (text, delimiters) = match args {
+        [text] => (text, None),
+        [text, delimiters] => (text, Some(delimiters)),
+        [] => return Err(arity_error("INITCAP", 1, 0)),
+        _ => return Err(arity_error("INITCAP", 2, args.len())),
+    };
+    if is_nested(text, schema)? {
+        return Err(invalid_arguments("INITCAP", &type_names(args, schema)?));
+    }
+    match delimiters {
+        Some(e) if int_args::constant_value(e).is_none() => Err(sf(SfError::new(
+            "001015",
+            "22023",
+            format!(
+                "SQL compilation error:\nargument 1 to function INITCAP needs to be constant, \
+                 found '{}'",
+                mixed_bytes::written(e)
+            ),
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// `text` in lower case, but for the first character and each one after a
+/// delimiter, which are in upper case.
+fn initcap(text: &str, delimiters: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut starts = true;
+    for c in text.chars() {
+        if starts {
+            out.extend(c.to_uppercase());
+        } else {
+            out.extend(c.to_lowercase());
+        }
+        starts = delimiters.contains(c);
+    }
+    out
+}
+
 /// Whether `expr` is an `OBJECT` or an `ARRAY`.
 fn is_nested(expr: &Expr, schema: &DFSchema) -> Result<bool> {
     let kind = Kind::of(&expr.get_type(schema)?);
@@ -151,6 +203,13 @@ impl ScalarUDFImpl for TextFunction {
     }
 
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        let is_text = |ty: &DataType| ty.is_string() || ty.is_null();
+        if self.name == INITCAP {
+            if !types.iter().all(is_text) {
+                return plan_err!("INITCAP of {types:?}");
+            }
+            return Ok(vec![DataType::Utf8; types.len()]);
+        }
         let value = if self.name == INSERT && types.iter().any(DataType::is_binary) {
             DataType::Binary
         } else {
@@ -180,8 +239,17 @@ impl ScalarUDFImpl for TextFunction {
                 out.push_null();
                 continue;
             }
-            let (before, after) = (args.number(1, row), args.number(2, row));
+            // `INITCAP`'s second argument is a text.
+            let (before, after) = if self.name == INITCAP {
+                (None, None)
+            } else {
+                (args.number(1, row), args.number(2, row))
+            };
             let value = match (self.name, args.text(0, row), before, after) {
+                (INITCAP, Some(text), ..) => {
+                    let delimiters = args.text(1, row).unwrap_or(DELIMITERS);
+                    Value::Text(initcap(text, delimiters))
+                }
                 (SOUNDEX, Some(text), ..) => Value::Text(soundex(text)),
                 (INSERT, Some(text), Some(before), Some(after)) => {
                     let length = if text.is_ascii() {

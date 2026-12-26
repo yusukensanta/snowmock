@@ -84,6 +84,8 @@ Joins and set operations, measured on a debug and a release build with 4 GB of a
 | Subqueries in `FROM` that each join | 22 levels | not at 20 |
 | `UNION ALL` of queries that each join | 970 queries, 12 s (22 s in debug) | between 300 and 600 |
 
+An `IN` list of 1,000 values or more tests its column through a call that gives the value back (`long.rs`). For a filter over a bare column the engine counts the different values of the list, each against all others, so the time to plan grew with the square of its length: 40,000 values took 40 seconds (#368). Partition pruning still gets the column.
+
 ## Differences
 
 - The limit on conditions is about 12,000. Snowflake's is somewhere between 10,000 and 50,000.

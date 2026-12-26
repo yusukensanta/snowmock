@@ -1,0 +1,102 @@
+UNICODE('a') => ["97","97","97"] NUMBER(18,0)[SB8]
+UNICODE('é') => ["233","233","233"] NUMBER(18,0)[SB8]
+UNICODE('😀x') => ["128512","128512","128512"] NUMBER(18,0)[SB8]
+UNICODE('') => ["0","0","0"] NUMBER(18,0)[SB8]
+UNICODE(NULL) => ["-","-","-"] NUMBER(18,0)[SB1]
+UNICODE(u) => ["97","-","0"] NUMBER(18,0)[SB8]
+UNICODE(n) => ["50","-","50"] NUMBER(18,0)[SB8]
+UNICODE(d) => ["50","-","49"] NUMBER(18,0)[SB8]
+UNICODE(f) => ["49","-","48"] NUMBER(18,0)[SB8]
+UNICODE(o) => ["116","-","102"] NUMBER(18,0)[SB8]
+UNICODE(b) => ERR 1044 42P13 SQL compilation error: error line 1 at position 137\nInvalid argument types for function 'UNICODE': (BINARY(8))
+snowmock: ERR 1044 42P13 SQL compilation error: error line\nInvalid argument types for function 'UNICODE': (BINARY(8388608))
+UNICODE(v) => ["123","-","97"] NUMBER(18,0)[SB8]
+UNICODE() => ERR 938 22023 SQL compilation error: error line 1 at position 137\nnot enough arguments for function [UNICODE()], expected 1, got 0
+UNICODE('a','b') => ERR 939 22023 SQL compilation error: error line 1 at position 137\ntoo many arguments for function [UNICODE('a', 'b')] expected 1, got 2
+UNICODE(1.50) => ["49","49","49"] NUMBER(18,0)[SB8]
+UNICODE(' a') => ["32","32","32"] NUMBER(18,0)[SB8]
+RTRIMMED_LENGTH('ab   ') => ["2","2","2"] NUMBER(18,0)[SB8]
+RTRIMMED_LENGTH('  ab  ') => ["4","4","4"] NUMBER(18,0)[SB8]
+RTRIMMED_LENGTH('ab\t\n') => ["4","4","4"] NUMBER(18,0)[SB8]
+RTRIMMED_LENGTH('ab　') => ["3","3","3"] NUMBER(18,0)[SB8]
+RTRIMMED_LENGTH('') => ["0","0","0"] NUMBER(18,0)[SB8]
+RTRIMMED_LENGTH('   ') => ["0","0","0"] NUMBER(18,0)[SB8]
+RTRIMMED_LENGTH(NULL) => ["-","-","-"] NUMBER(18,0)[SB1]
+RTRIMMED_LENGTH(u) => ["2","-","0"] NUMBER(18,0)[SB8]
+RTRIMMED_LENGTH(n) => ["3","-","3"] NUMBER(18,0)[SB8]
+RTRIMMED_LENGTH(d) => ["10","-","10"] NUMBER(18,0)[SB8]
+RTRIMMED_LENGTH(f) => ["3","-","1"] NUMBER(18,0)[SB8]
+RTRIMMED_LENGTH(o) => ["4","-","5"] NUMBER(18,0)[SB8]
+RTRIMMED_LENGTH(b) => ERR 1044 42P13 SQL compilation error: error line 1 at position 137\nInvalid argument types for function 'RTRIM': (BINARY(8))
+snowmock: ERR 1044 42P13 SQL compilation error: error line\nInvalid argument types for function 'RTRIM': (BINARY(8388608))
+RTRIMMED_LENGTH(v) => ["7","-","2"] NUMBER(18,0)[SB8]
+RTRIMMED_LENGTH() => ERR 938 22023 SQL compilation error: error line 1 at position 137\nnot enough arguments for function [RTRIMMED_LENGTH()], expected 1, got 0
+JAROWINKLER_SIMILARITY(n, 256) => ["100","-","55"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY(d, '2024') => ["88","-","45"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY(o, 'true') => ["100","-","48"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('a') => ERR 938 22023 SQL compilation error: error line 1 at position 137\nnot enough arguments for function [JAROWINKLER_SIMILARITY('a')], expected 2, got 1
+JAROWINKLER_SIMILARITY(NULL, 'a') => ["-","-","-"] NUMBER(4,0)[SB1]
+HAVERSINE(0, 0, 0, 1) => ["111.19492664455873","111.19492664455873","111.19492664455873"] FLOAT[DOUBLE]
+snowmock: ["111.194926645","111.194926645","111.194926645"] FLOAT
+HAVERSINE(40.7127, -74.0059, 34.05, -118.25) => ["3936.3850963892937","3936.3850963892937","3936.3850963892937"] FLOAT[DOUBLE]
+snowmock: ["3936.385096389","3936.385096389","3936.385096389"] FLOAT
+HAVERSINE(0, 0, 0, 180) => ["20015.086796020572","20015.086796020572","20015.086796020572"] FLOAT[DOUBLE]
+snowmock: ["20015.086796021","20015.086796021","20015.086796021"] FLOAT
+HAVERSINE(91, 0, -91, 400) => ["19806.109933180938","19806.109933180938","19806.109933180938"] FLOAT[DOUBLE]
+snowmock: ["19806.109933181","19806.109933181","19806.109933181"] FLOAT
+HAVERSINE(NULL, 0, 0, 0) => ["-","-","-"] FLOAT[DOUBLE]
+HAVERSINE('1', '2', '3', '4') => ["314.40295102362489","314.40295102362489","314.40295102362489"] FLOAT[DOUBLE]
+snowmock: ["314.402951024","314.402951024","314.402951024"] FLOAT
+HAVERSINE(n, f, 0, 0) => ["11563.72804827833","-","15122.51002365999"] FLOAT[DOUBLE]
+snowmock: ["11563.728048278","-","15122.51002366"] FLOAT
+HAVERSINE(d, 0, 0, 0) => ERR 1044 42P13 SQL compilation error: error line 1 at position 137\nInvalid argument types for function 'HAVERSINE': (DATE, NUMBER(1,0), NUMBER(1,0), NUMBER(1,0))
+HAVERSINE(o, 0, 0, 0) => ERR 1044 42P13 SQL compilation error: error line 1 at position 137\nInvalid argument types for function 'HAVERSINE': (BOOLEAN, NUMBER(1,0), NUMBER(1,0), NUMBER(1,0))
+HAVERSINE(1, 2, 3) => ERR 938 22023 SQL compilation error: error line 1 at position 137\nnot enough arguments for function [HAVERSINE(1, 2, 3)], expected 4, got 3
+HAVERSINE(10, 20, 30, 40) => ["3040.6028180682006","3040.6028180682006","3040.6028180682006"] FLOAT[DOUBLE]
+snowmock: ["3040.602818068","3040.602818068","3040.602818068"] FLOAT
+HAVERSINE(-33.9, 151.2, 51.5, -0.1) => ["16994.717998752098","16994.717998752098","16994.717998752098"] FLOAT[DOUBLE]
+snowmock: ["16994.717998752","16994.717998752","16994.717998752"] FLOAT
+HAVERSINE(1e0, 1, 1, 1) => ["0","0","0"] FLOAT[DOUBLE]
+HAVERSINE(0.001, 0, 0, 0.001) => ["0.15725337332382458","0.15725337332382458","0.15725337332382458"] FLOAT[DOUBLE]
+snowmock: ["0.1572533733","0.1572533733","0.1572533733"] FLOAT
+HAVERSINE(90, 0, -90, 0) => ["20015.086796020572","20015.086796020572","20015.086796020572"] FLOAT[DOUBLE]
+snowmock: ["20015.086796021","20015.086796021","20015.086796021"] FLOAT
+HAVERSINE(45.5, -122.6, 47.6, -122.3) => ["234.63303903334261","234.63303903334261","234.63303903334261"] FLOAT[DOUBLE]
+snowmock: ["234.633039033","234.633039033","234.633039033"] FLOAT
+JAROWINKLER_SIMILARITY('martha', 'marhta') => ["96","96","96"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('abc', 'abc') => ["100","100","100"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('abc', 'xyz') => ["0","0","0"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('ABC', 'abc') => ["100","100","100"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('', '') => ["0","0","0"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('', 'a') => ["0","0","0"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('dixon', 'dicksonx') => ["81","81","81"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('jellyfish', 'smellyfish') => ["89","89","89"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('abcdefgh', 'abcdefgx') => ["95","95","95"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('ab', 'ba') => ["0","0","0"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('a', 'a') => ["100","100","100"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('aaaaab', 'aaaaac') => ["93","93","93"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('ÉCOLE', 'école') => ["100","100","100"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('abcXXXXXXX', 'abcYYYYYYY') => ["53","53","53"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('abXXXXXXXX', 'abYYYYYYYY') => ["46","46","46"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('abcdXXXXXX', 'abcdYYYYYY') => ["60","60","60"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('abcde', 'abcdf') => ["92","92","92"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('abcdefghij', 'abcdefghik') => ["96","96","96"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('aaaaaaaaaa', 'aaaaaaaaab') => ["96","96","96"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('abcdefghijklmnopqrst', 'abcdefghijklmnopqrsx') => ["98","98","98"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('crate', 'trace') => ["73","73","73"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('dwayne', 'duane') => ["84","84","84"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('a b', 'ab') => ["61","61","61"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('abc', 'ab') => ["91","91","91"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('ab', 'abc') => ["91","91","91"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('prefix', 'preface') => ["84","84","84"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('aab', 'aba') => ["55","55","55"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('abcabc', 'cbacba') => ["88","88","88"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('0123456789012345', '0123456789012354') => ["98","98","98"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('xabc', 'yabc') => ["83","83","83"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('ab   ', 'ab') => ["84","84","84"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('ß', 'SS') => ["0","0","0"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('aaaa', 'aa') => ["86","86","86"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('abcd', 'abdc') => ["93","93","93"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('abcde', 'abced') => ["95","95","95"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('international', 'intrenational') => ["98","98","98"] NUMBER(4,0)[SB2]
+JAROWINKLER_SIMILARITY('arnab', 'aranb') => ["94","94","94"] NUMBER(4,0)[SB2]

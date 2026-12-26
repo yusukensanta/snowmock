@@ -1,0 +1,665 @@
+//! `GET_DDL`: the statement that makes an object, in Snowflake's form as
+//! recorded on 2026-12-26. What snowmock can't write in full it refuses: a
+//! part left out would be a wrong answer.
+
+use std::fmt::Write as _;
+
+use snowmock_catalog::constraint::{Constraint, ConstraintKind, SYSTEM_NAME};
+use snowmock_catalog::model::does_not_exist;
+use snowmock_catalog::object_types::{OBJECT_TYPES, Scope};
+use snowmock_catalog::{CatalogObject, ColumnDef, ObjectKey, Table, TableKind, typed};
+use snowmock_core::{SfError, SfResult};
+use snowmock_sql::{ddl_default, quoted_comment, view_tail};
+
+use crate::catalog_exec::CatalogExec;
+
+/// The words that are quoted as names, as recorded.
+const RESERVED: &[&str] = &[
+    "ALL",
+    "ALTER",
+    "AND",
+    "ANY",
+    "AS",
+    "BETWEEN",
+    "BY",
+    "CHECK",
+    "COLUMN",
+    "CONNECT",
+    "CONSTRAINT",
+    "CREATE",
+    "CURRENT",
+    "DELETE",
+    "DISTINCT",
+    "DROP",
+    "ELSE",
+    "EXISTS",
+    "FOLLOWING",
+    "FOR",
+    "FOREIGN",
+    "FROM",
+    "GRANT",
+    "GROUP",
+    "HAVING",
+    "ILIKE",
+    "IN",
+    "INCREMENT",
+    "INSERT",
+    "INTERSECT",
+    "INTO",
+    "IS",
+    "LIKE",
+    "MINUS",
+    "NOT",
+    "NULL",
+    "OF",
+    "ON",
+    "OR",
+    "ORDER",
+    "PRIMARY",
+    "QUALIFY",
+    "REGEXP",
+    "REVOKE",
+    "RLIKE",
+    "ROW",
+    "ROWS",
+    "SAMPLE",
+    "SELECT",
+    "SET",
+    "SOME",
+    "START",
+    "TABLE",
+    "TABLESAMPLE",
+    "THEN",
+    "TO",
+    "TRIGGER",
+    "UNION",
+    "UNIQUE",
+    "UPDATE",
+    "VALUES",
+    "WHENEVER",
+    "WHERE",
+    "WITH",
+];
+
+/// A name as a statement writes it.
+fn ident(name: &str) -> String {
+    let mut chars = name.chars();
+    let plain = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_uppercase() || c == '_')
+        && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_' || c == '$');
+    if plain && !RESERVED.contains(&name) {
+        name.to_string()
+    } else {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    }
+}
+
+fn names(parts: &[&str]) -> String {
+    let parts: Vec<String> = parts.iter().map(|p| ident(p)).collect();
+    parts.join(".")
+}
+
+/// The parts of a name given as a string: unquoted ones in upper case.
+fn parse_name(name: &str) -> Option<Vec<String>> {
+    let mut parts = Vec::new();
+    let mut chars = name.chars().peekable();
+    loop {
+        let mut part = String::new();
+        if chars.next_if_eq(&'"').is_some() {
+            loop {
+                match chars.next()? {
+                    '"' if chars.next_if_eq(&'"').is_some() => part.push('"'),
+                    '"' => break,
+                    c => part.push(c),
+                }
+            }
+        } else {
+            while let Some(c) = chars.next_if(|c| *c != '.') {
+                part.extend(c.to_uppercase());
+            }
+        }
+        if part.is_empty() {
+            return None;
+        }
+        parts.push(part);
+        match chars.next() {
+            None => return Some(parts),
+            Some('.') => {}
+            Some(_) => return None,
+        }
+    }
+}
+
+/// The types of object that a schema's text has, tables aside.
+const WRITTEN: [&str; 3] = ["SEQUENCE", "VIEW", "FILE FORMAT"];
+
+/// Snowflake's types of object that `GET_DDL` knows and snowmock can't write.
+const UNSUPPORTED: &[&str] = &[
+    "ALERT",
+    "DATA_METRIC_FUNCTION",
+    "DBT PROJECT",
+    "DYNAMIC_TABLE",
+    "EVENT_TABLE",
+    "FUNCTION",
+    "INTEGRATION",
+    "PIPE",
+    "POLICY",
+    "PROCEDURE",
+    "SEMANTIC_VIEW",
+    "STREAM",
+    "STREAMLIT",
+    "TAG",
+    "TASK",
+    "WAREHOUSE",
+];
+
+impl CatalogExec<'_> {
+    /// `GET_DDL('<kind>', '<name>' [, <full names>])`.
+    pub(crate) fn get_ddl(&mut self, kind: &str, name: &str, full: bool) -> SfResult<String> {
+        let kind = kind.to_ascii_uppercase();
+        if UNSUPPORTED.contains(&kind.as_str()) {
+            return Err(SfError::not_supported(format!("GET_DDL of a {kind}")));
+        }
+        if !matches!(
+            kind.as_str(),
+            "TABLE" | "VIEW" | "SCHEMA" | "DATABASE" | "SEQUENCE" | "FILE_FORMAT"
+        ) {
+            return Err(SfError::new(
+                "001044",
+                "42P13",
+                format!("SQL compilation error:\nInvalid object type: '{kind}'"),
+            ));
+        }
+        let parts = parse_name(name).unwrap_or_default();
+        let missing = |what: &str| does_not_exist(what, name);
+        match kind.as_str() {
+            "DATABASE" => match parts.as_slice() {
+                [database] => self.database_ddl(database, full),
+                _ => Err(missing("Database")),
+            },
+            "SCHEMA" => {
+                let (database, schema) = match parts.as_slice() {
+                    [s] => (self.current_database("GET_DDL")?, s.clone()),
+                    [d, s] => (d.clone(), s.clone()),
+                    _ => return Err(missing("Schema")),
+                };
+                self.schema_ddl(&database, &schema, full)
+            }
+            _ => {
+                if parts.is_empty() || parts.len() > 3 {
+                    return Err(missing("Object"));
+                }
+                let (d, s, n) =
+                    self.resolve_table(&snowmock_sql::ObjName(parts.clone()), "GET_DDL")?;
+                let at = (d.as_str(), s.as_str(), n.as_str());
+                let shown = format!("{d}.{s}.{n}");
+                match kind.as_str() {
+                    "SEQUENCE" => match self.object_of("SEQUENCE", at)? {
+                        Some(o) => Ok(sequence_ddl(&o, full)),
+                        None => Err(does_not_exist("Sequence", &shown)),
+                    },
+                    "FILE_FORMAT" => match self.object_of("FILE FORMAT", at)? {
+                        Some(o) => file_format_ddl(&o, full),
+                        None => Err(does_not_exist("File format", &shown)),
+                    },
+                    // Either word finds a table or a view.
+                    other => {
+                        if let Some(table) = self.store.table(&d, &s, &n)? {
+                            self.table_ddl(&table, full)
+                        } else if let Some(view) = self.object_of("VIEW", at)? {
+                            self.view_ddl(&view, full)
+                        } else if other == "VIEW" {
+                            Err(does_not_exist("View", &shown))
+                        } else {
+                            Err(does_not_exist("Table", &shown))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn object_of(
+        &self,
+        kind: &str,
+        (database, schema, name): (&str, &str, &str),
+    ) -> SfResult<Option<CatalogObject>> {
+        self.store.object(&ObjectKey {
+            kind: kind.to_string(),
+            database: Some(database.to_string()),
+            schema: Some(schema.to_string()),
+            name: name.to_string(),
+            signature: String::new(),
+        })
+    }
+
+    fn database_ddl(&mut self, name: &str, full: bool) -> SfResult<String> {
+        let Some(database) = self.store.database(name)? else {
+            return Err(does_not_exist("Database", name));
+        };
+        for ty in OBJECT_TYPES.iter().filter(|t| t.scope == Scope::Database) {
+            if !self
+                .store
+                .objects(ty.storage_name(), Some(name), None)?
+                .is_empty()
+            {
+                return Err(SfError::not_supported(format!(
+                    "GET_DDL of a database with a {}",
+                    ty.name
+                )));
+            }
+        }
+        let transient = if database.transient { "transient " } else { "" };
+        let comment = comment_after(database.comment.as_deref(), " ");
+        let header = format!(
+            "create or replace {transient}database {}{comment};\n\n",
+            ident(name)
+        );
+        let mut schemas = Vec::new();
+        for schema in self.store.schemas(Some(name))? {
+            schemas.push(self.schema_ddl(name, &schema.name, full)?);
+        }
+        Ok(header + &schemas.join("\n"))
+    }
+
+    /// Its sequences, tables, views and file formats, each by name, the
+    /// temporary tables before the others. A stage is no part of it.
+    fn schema_ddl(&mut self, database: &str, name: &str, full: bool) -> SfResult<String> {
+        let shown = format!("{database}.{name}");
+        let Some(schema) = self.store.schema(database, name)? else {
+            return Err(does_not_exist("Schema", &shown));
+        };
+        for ty in OBJECT_TYPES.iter().filter(|t| t.scope == Scope::Schema) {
+            let stored = ty.storage_name();
+            if WRITTEN.contains(&stored) || stored == "STAGE" {
+                continue;
+            }
+            let found = self.store.objects(stored, Some(database), Some(name))?;
+            if !found.is_empty() {
+                return Err(SfError::not_supported(format!(
+                    "GET_DDL of a schema with a {}",
+                    ty.name
+                )));
+            }
+        }
+        let transient = if schema.transient { "transient " } else { "" };
+        let comment = comment_after(schema.comment.as_deref(), " ");
+        let written = if full {
+            names(&[database, name])
+        } else {
+            ident(name)
+        };
+        let mut out = format!("create or replace {transient}schema {written}{comment};\n");
+        let mut sequences = self.store.objects("SEQUENCE", Some(database), Some(name))?;
+        sequences.sort_by(|a, b| a.key.name.cmp(&b.key.name));
+        for sequence in &sequences {
+            out.push('\n');
+            out.push_str(&sequence_ddl(sequence, full));
+        }
+        let mut tables = self.store.tables(Some(database), Some(name))?;
+        tables.sort_by(|a, b| {
+            let key = |t: &Table| (t.kind != TableKind::Temporary, t.name.clone());
+            key(a).cmp(&key(b))
+        });
+        for table in &tables {
+            out.push('\n');
+            out.push_str(&self.table_ddl(table, full)?);
+        }
+        let mut views = self.store.objects("VIEW", Some(database), Some(name))?;
+        views.sort_by(|a, b| a.key.name.cmp(&b.key.name));
+        for view in &views {
+            out.push('\n');
+            out.push_str(&self.view_ddl(view, full)?);
+        }
+        let mut formats = self
+            .store
+            .objects("FILE FORMAT", Some(database), Some(name))?;
+        formats.sort_by(|a, b| a.key.name.cmp(&b.key.name));
+        for format in &formats {
+            out.push('\n');
+            out.push_str(&file_format_ddl(format, full)?);
+        }
+        Ok(out)
+    }
+
+    fn table_ddl(&self, table: &Table, full: bool) -> SfResult<String> {
+        // A permanent table of a transient schema is transient on Snowflake.
+        let transient = table.kind == TableKind::Permanent
+            && self
+                .store
+                .schema(&table.database, &table.schema)?
+                .is_some_and(|s| s.transient);
+        let kind = match table.kind {
+            _ if transient => "TRANSIENT ",
+            TableKind::Permanent => "",
+            TableKind::Transient => "TRANSIENT ",
+            TableKind::Temporary => "TEMPORARY ",
+        };
+        let name = if full {
+            names(&[&table.database, &table.schema, &table.name])
+        } else {
+            ident(&table.name)
+        };
+        let cluster = table.settings.cluster_by.as_deref().map(|key| {
+            let listed = key.get(..6).filter(|w| w.eq_ignore_ascii_case("LINEAR"));
+            format!(" cluster by {}", &key[listed.map_or(0, str::len)..])
+        });
+        let mut lines: Vec<String> = table.columns.iter().map(column_ddl).collect();
+        let keys = &table.constraints;
+        for kind in [0, 1, 2] {
+            for key in keys {
+                if rank(key) == kind {
+                    lines.push(key_ddl(key));
+                }
+            }
+        }
+        let comment = table
+            .comment
+            .as_deref()
+            .filter(|c| !c.is_empty())
+            .map(|c| format!("COMMENT={}\n", quoted_comment(c)));
+        let cluster = cluster.unwrap_or_else(|| " ".to_string());
+        Ok(format!(
+            "create or replace {kind}TABLE {name}{cluster}(\n\t{}\n){};",
+            lines.join(",\n\t"),
+            comment.unwrap_or_default()
+        ))
+    }
+
+    fn view_ddl(&mut self, view: &CatalogObject, full: bool) -> SfResult<String> {
+        let (Some(database), Some(schema)) = (&view.key.database, &view.key.schema) else {
+            return Err(SfError::internal("view without a schema"));
+        };
+        let modifiers = view.properties.get("MODIFIERS").map_or("", String::as_str);
+        let secure = match modifiers {
+            "" => "",
+            "SECURE" => "secure ",
+            other => {
+                return Err(SfError::not_supported(format!("GET_DDL of a {other} view")));
+            }
+        };
+        let tail = view
+            .properties
+            .get(typed::TEXT)
+            .and_then(|text| view_tail(text))
+            .ok_or_else(|| SfError::not_supported("GET_DDL of this view"))?;
+        let definition = view.definition.as_deref().unwrap_or_default();
+        // `ALTER VIEW` keeps the columns' comments apart from the definition.
+        let comments = match typed::view_columns(view)? {
+            Some(kept) => kept.into_iter().map(|c| c.comment).collect(),
+            None => snowmock_sql::view_comments(definition)?,
+        };
+        let mut columns = snowmock_sql::view_definition(definition)?.columns;
+        if columns.is_empty() {
+            let query = format!(
+                "select * from {}",
+                quoted(&[database, schema, &view.key.name])
+            );
+            let described = self.describe(snowmock_sql::compile(&query)?)?;
+            columns = described.columns.into_iter().map(|c| c.name).collect();
+        }
+        let columns: Vec<String> = columns
+            .iter()
+            .enumerate()
+            .map(|(i, column)| {
+                let comment = comments.get(i).and_then(Option::as_deref);
+                match comment.filter(|c| !c.is_empty()) {
+                    Some(c) => format!("{} COMMENT {}", ident(column), quoted_comment(c)),
+                    None => ident(column),
+                }
+            })
+            .collect();
+        let name = if full {
+            names(&[database, schema, &view.key.name])
+        } else {
+            ident(&view.key.name)
+        };
+        let comment = view
+            .comment
+            .clone()
+            .or_else(|| snowmock_sql::view_head_comment(definition));
+        let comment = comment
+            .filter(|c| !c.is_empty())
+            .map(|c| format!(" COMMENT={}\n", quoted_comment(&c)))
+            .unwrap_or_default();
+        Ok(format!(
+            "create or replace {secure}view {name}(\n\t{}\n){comment} as{tail}",
+            columns.join(",\n\t")
+        ))
+    }
+}
+
+/// A full name with every part in quotes.
+fn quoted(parts: &[&str]) -> String {
+    let parts: Vec<String> = parts
+        .iter()
+        .map(|p| format!("\"{}\"", p.replace('"', "\"\"")))
+        .collect();
+    parts.join(".")
+}
+
+fn comment_after(comment: Option<&str>, before: &str) -> String {
+    comment
+        .filter(|c| !c.is_empty())
+        .map(|c| format!("{before}COMMENT={}", quoted_comment(c)))
+        .unwrap_or_default()
+}
+
+fn column_ddl(column: &ColumnDef) -> String {
+    let mut out = format!("{} {}", ident(&column.name), column.ty);
+    if !column.nullable {
+        out.push_str(" NOT NULL");
+    }
+    if let Some(identity) = &column.identity {
+        let order = if identity.order == Some(true) {
+            "order"
+        } else {
+            "noorder"
+        };
+        let _ = write!(
+            out,
+            " autoincrement start {} increment {} {order}",
+            identity.start, identity.increment
+        );
+    } else if let Some(default) = &column.default {
+        let default = ddl_default(default);
+        if !default.eq_ignore_ascii_case("NULL") {
+            let _ = write!(out, " DEFAULT {default}");
+        }
+    }
+    if let Some(comment) = column.comment.as_deref().filter(|c| !c.is_empty()) {
+        let _ = write!(out, " COMMENT {}", quoted_comment(comment));
+    }
+    out
+}
+
+/// Unique keys come first, then the primary key, then foreign keys.
+fn rank(key: &Constraint) -> u8 {
+    match key.kind {
+        ConstraintKind::Unique => 0,
+        ConstraintKind::PrimaryKey => 1,
+        ConstraintKind::ForeignKey { .. } => 2,
+    }
+}
+
+fn key_ddl(key: &Constraint) -> String {
+    let list = |columns: &[String], between: &str| {
+        let columns: Vec<String> = columns.iter().map(|c| ident(c)).collect();
+        columns.join(between)
+    };
+    let mut out = String::new();
+    if !key.name.starts_with(SYSTEM_NAME) {
+        let _ = write!(out, "constraint {} ", ident(&key.name));
+    }
+    let own = list(&key.columns, ", ");
+    match &key.kind {
+        ConstraintKind::Unique => {
+            let _ = write!(out, "unique ({own})");
+        }
+        ConstraintKind::PrimaryKey => {
+            let _ = write!(out, "primary key ({own})");
+        }
+        ConstraintKind::ForeignKey { table, columns, .. } => {
+            let [d, s, t] = table;
+            let _ = write!(
+                out,
+                "foreign key ({own}) references {}({})",
+                names(&[d, s, t]),
+                list(columns, ",")
+            );
+        }
+    }
+    if key.rely {
+        out.push_str(" rely ");
+    }
+    out
+}
+
+fn sequence_ddl(sequence: &CatalogObject, full: bool) -> String {
+    let key = &sequence.key;
+    let name = match (full, &key.database, &key.schema) {
+        (true, Some(d), Some(s)) => names(&[d, s, &key.name]),
+        _ => ident(&key.name),
+    };
+    let property = |name: &str, unset: &str| {
+        sequence
+            .properties
+            .get(name)
+            .map_or_else(|| unset.to_string(), Clone::clone)
+    };
+    let order = if property("ORDER", "FALSE") == "TRUE" {
+        "order"
+    } else {
+        "noorder"
+    };
+    format!(
+        "create or replace sequence {name} start with {} increment by {} {order};",
+        property("START", "1"),
+        property("INCREMENT", "1")
+    )
+}
+
+/// How the value of an option of a file format is written.
+#[derive(Clone, Copy)]
+enum Written {
+    Text,
+    Word,
+    List,
+}
+
+/// The options of a `CSV` file format in the order Snowflake writes them,
+/// each with the value that is left out.
+const CSV: &[(&str, Written, &str)] = &[
+    ("RECORD_DELIMITER", Written::Text, "\n"),
+    ("FIELD_DELIMITER", Written::Text, ","),
+    ("FILE_EXTENSION", Written::Text, ""),
+    ("SKIP_HEADER", Written::Word, "0"),
+    ("PARSE_HEADER", Written::Word, "FALSE"),
+    ("DATE_FORMAT", Written::Text, "AUTO"),
+    ("TIME_FORMAT", Written::Text, "AUTO"),
+    ("TIMESTAMP_FORMAT", Written::Text, "AUTO"),
+    ("BINARY_FORMAT", Written::Text, "HEX"),
+    ("ESCAPE", Written::Text, "NONE"),
+    ("ESCAPE_UNENCLOSED_FIELD", Written::Text, "\\"),
+    ("TRIM_SPACE", Written::Word, "FALSE"),
+    ("FIELD_OPTIONALLY_ENCLOSED_BY", Written::Text, "NONE"),
+    ("NULL_IF", Written::List, "('\\\\N')"),
+    ("COMPRESSION", Written::Word, "AUTO"),
+    ("ERROR_ON_COLUMN_COUNT_MISMATCH", Written::Word, "TRUE"),
+    ("SKIP_BLANK_LINES", Written::Word, "FALSE"),
+    ("REPLACE_INVALID_CHARACTERS", Written::Word, "FALSE"),
+    ("EMPTY_FIELD_AS_NULL", Written::Word, "TRUE"),
+    ("SKIP_BYTE_ORDER_MARK", Written::Word, "TRUE"),
+    ("ENCODING", Written::Text, "UTF8"),
+];
+
+/// Those of `JSON` that are recorded.
+const JSON: &[(&str, Written, &str)] = &[
+    ("COMPRESSION", Written::Word, "AUTO"),
+    ("STRIP_OUTER_ARRAY", Written::Word, "FALSE"),
+];
+
+/// A list of strings as the catalog keeps it, `('a', 'b')`, with the strings
+/// as `GET_DDL` writes them. `None` when a quote inside one makes it unclear.
+fn list(stored: &str) -> Option<String> {
+    let mut rest = stored.trim().strip_prefix('(')?.trim_start();
+    let mut items = Vec::new();
+    while rest != ")" {
+        let (item, after) = rest.strip_prefix('\'')?.split_once('\'')?;
+        items.push(quoted_comment(item));
+        rest = after.trim_start();
+        match rest.strip_prefix(',') {
+            Some(next) => rest = next.trim_start(),
+            None if rest == ")" => {}
+            None => return None,
+        }
+    }
+    Some(format!("({})", items.join(", ")))
+}
+
+fn file_format_ddl(format: &CatalogObject, full: bool) -> SfResult<String> {
+    let key = &format.key;
+    let name = match (full, &key.database, &key.schema) {
+        (true, Some(d), Some(s)) => names(&[d, s, &key.name]),
+        _ => ident(&key.name),
+    };
+    let refused = |what: &str| {
+        Err(SfError::not_supported(format!(
+            "GET_DDL of a file format with {what}"
+        )))
+    };
+    if format.properties.contains_key("MODIFIERS") {
+        return refused("TEMPORARY");
+    }
+    let kind = format
+        .properties
+        .get("TYPE")
+        .map_or_else(|| "CSV".to_string(), |t| t.to_ascii_uppercase());
+    let mut out = format!("CREATE OR REPLACE FILE FORMAT {name}\n");
+    let options = match kind.as_str() {
+        "CSV" => CSV,
+        "JSON" => {
+            out.push_str("\tTYPE = JSON\n\tNULL_IF = ()\n");
+            JSON
+        }
+        other => return refused(&format!("TYPE = {other}")),
+    };
+    let unknown = format.properties.keys().find(|k| {
+        // The empty list is what is written for `JSON`, whatever it is made with.
+        let empty = kind == "JSON" && *k == "NULL_IF" && format.properties[*k] == "()";
+        *k != "TYPE"
+            && !empty
+            && !k.starts_with("snowmock.")
+            && !options.iter().any(|(n, ..)| n == k)
+    });
+    if let Some(unknown) = unknown {
+        return refused(unknown);
+    }
+    for (option, written, unset) in options {
+        let Some(value) = format.properties.get(*option) else {
+            continue;
+        };
+        let value = match written {
+            Written::Text => value.clone(),
+            Written::Word => value.to_ascii_uppercase(),
+            Written::List => list(value).unwrap_or_else(|| value.clone()),
+        };
+        if value.eq_ignore_ascii_case(unset) {
+            continue;
+        }
+        let value = match written {
+            Written::Text => quoted_comment(&value).replace('"', "\\\""),
+            Written::List if list(&value).is_none() => {
+                return refused(&format!("a quote in {option}"));
+            }
+            Written::Word | Written::List => value,
+        };
+        let _ = writeln!(out, "\t{option} = {value}");
+    }
+    if let Some(comment) = format.comment.as_deref().filter(|c| !c.is_empty()) {
+        let _ = writeln!(out, "COMMENT={}", quoted_comment(comment));
+    }
+    out.push(';');
+    Ok(out)
+}

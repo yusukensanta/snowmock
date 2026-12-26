@@ -571,3 +571,264 @@ fn unpivot_fails_as_on_snowflake() {
         .collect();
     errors(&s, &cases);
 }
+
+#[test]
+fn pivot_reads_its_values_from_the_data() {
+    let s = session(&SALES);
+    let from = "(select month, amount from s)";
+    let pivot =
+        |values: &str| format!("select * from {from} pivot (sum(amount) for month in ({values}))");
+    check(
+        &s,
+        &pivot("any"),
+        "'FEB'|'JAN'|'MAR'|NULL",
+        &["20.00 16.50 - 7.00"],
+    );
+    check(
+        &s,
+        &pivot("any order by month desc nulls first"),
+        "NULL|'MAR'|'JAN'|'FEB'",
+        &["7.00 - 16.50 20.00"],
+    );
+    check(
+        &s,
+        &pivot("select distinct month from s where month <> 'MAR' order by month desc"),
+        "'JAN'|'FEB'",
+        &["16.50 20.00"],
+    );
+    check(
+        &s,
+        &pivot("select month from s"),
+        "'FEB'|'JAN'|'MAR'|NULL",
+        &["20.00 16.50 - 7.00"],
+    );
+    check(
+        &s,
+        &format!(
+            "with c as {from}, d as (select 'JAN' m) \
+                  select * from c pivot (sum(amount) as t for month in (select m from d))"
+        ),
+        "'JAN_T'",
+        &["16.50"],
+    );
+    check(
+        &s,
+        "select * from (select emp, month, amount from s where false) \
+         pivot (sum(amount) for month in (any))",
+        "EMP",
+        &[],
+    );
+    // Numbers, booleans, dates and strings with quotes are written as literals are.
+    check(
+        &s,
+        "select * from (select column1 k, column2 a from values (-1.50, 1), (0, 2), (100, 3)) \
+         pivot (sum(a) for k in (any))",
+        "-1.5|0|100",
+        &["1 2 3"],
+    );
+    check(
+        &s,
+        "select * from (select column1 k, column2 a from values (true, 1), (false, 2)) \
+         pivot (sum(a) for k in (any))",
+        "FALSE|TRUE",
+        &["2 1"],
+    );
+    check(
+        &s,
+        "select * from (select column1::date k, column2 a from values ('2024-02-01', 1), \
+         ('2024-01-01', 2)) pivot (sum(a) for k in (any order by k))",
+        "'2024-01-01'|'2024-02-01'",
+        &["2 1"],
+    );
+    check(
+        &s,
+        "select * from (select column1 k, column2 a from values ('a''b', 1), ('c\\\\d', 2), ('', 3)) \
+         pivot (sum(a) for k in (any order by k))",
+        "''|'a''b'|'c\\\\d'",
+        &["3 1 2"],
+    );
+    // The values are those of each run.
+    s.0.execute(&s.1, &format!("create view pv as {}", pivot("any")))
+        .unwrap();
+    s.0.execute(&s.1, "insert into s values (4, 'd', 'APR', 9, 1)")
+        .unwrap();
+    assert_eq!(
+        table(&s, "select * from pv").0,
+        "'APR'|'FEB'|'JAN'|'MAR'|NULL"
+    );
+}
+
+#[test]
+fn pivot_over_data_fails_as_on_snowflake() {
+    let s = session(&SALES);
+    let sql = |values: &str| {
+        format!(
+            "select * from (select month, amount from s) pivot (sum(amount) for month in ({values}))"
+        )
+    };
+    let cases = [
+        (
+            sql("select month from s order by month"),
+            "001150",
+            "42601",
+            "'SELECT \"MONTH\" FROM s ORDER BY \"MONTH\"'",
+        ),
+        (
+            sql("select 'a', 1"),
+            "001145",
+            "42601",
+            "but selected 2 instead.",
+        ),
+        (
+            sql("any order by 1"),
+            "001149",
+            "42601",
+            "must be column name in 'order by 1'",
+        ),
+        (
+            "select * from (select month, amount from s where false) \
+             pivot (sum(amount) for month in (any))"
+                .to_string(),
+            "001146",
+            "42601",
+            "with no GROUP BY columns specified.",
+        ),
+    ];
+    let mut cases: Vec<_> = cases
+        .iter()
+        .map(|(sql, code, state, end)| (sql.as_str(), *code, *state, *end))
+        .collect();
+    cases[0].3 = "'";
+    errors(&s, &cases);
+    for values in [
+        "select parse_json('1')",
+        "select 1.5::float",
+        "select current_timestamp",
+    ] {
+        let pivot = sql(values);
+        errors(
+            &s,
+            &[(
+                &pivot,
+                "SNOWMOCK-0001",
+                "0A000",
+                "is not supported by snowmock yet",
+            )],
+        );
+    }
+}
+
+/// A function written in SQL in the source, and over a column that a value made.
+#[test]
+fn functions_beside_any() {
+    let s = session(&[
+        "create table f (id int, region varchar, amt int)",
+        "insert into f values (1, 'east', 10), (2, 'west', 20), (1, 'west', 5)",
+        "create function dbl(x int) returns int as 'x * 2'",
+    ]);
+    check(
+        &s,
+        "select id, dbl(\"'west'\") d from (select dbl(id) id, region, amt from f) \
+         pivot (sum(amt) for region in (any)) order by id",
+        "ID|D",
+        &["2 10", "4 40"],
+    );
+}
+
+const FLAGS: [&str; 2] = [
+    "create table f (emp int, month varchar(5), amount number(10,2), flag boolean)",
+    "insert into f values (1,'JAN',10,true),(1,'JAN',1,false),(1,'FEB',20,null),\
+     (2,'JAN',5,true),(2,null,7,false),(3,'MAR',null,null)",
+];
+
+#[test]
+fn pivot_takes_listagg_and_count_if() {
+    let s = session(&FLAGS);
+    // Nothing to join gives an empty string, not NULL.
+    check(
+        &s,
+        "select * from (select emp, month, amount from f where emp > 1) \
+         pivot (listagg(amount) for month in ('JAN','FEB','APR')) order by 1",
+        "EMP|'JAN'|'FEB'|'APR'",
+        &["2 5.00  ", "3   "],
+    );
+    let listed = "(select month, amount from f) pivot (listagg(amount) for month in ('FEB'))";
+    check(&s, &format!("select * from {listed}"), "'FEB'", &["20.00"]);
+    assert_eq!(
+        types(&s, &format!("select * from {listed}")),
+        [(
+            SfType::Varchar {
+                length: 134_217_728
+            },
+            false
+        )]
+    );
+    for none in ["", " default on null ('x')"] {
+        let sql = format!(
+            "select * from (select month, amount from f where false) \
+             pivot (listagg(amount) for month in ('JAN'){none})"
+        );
+        check(&s, &sql, "'JAN'", &[""]);
+    }
+    check(
+        &s,
+        "select * from (select emp, month, flag from f) \
+         pivot (count_if(flag) for month in ('JAN','FEB','APR')) order by 1",
+        "EMP|'JAN'|'FEB'|'APR'",
+        &["1 1 0 0", "2 1 0 0", "3 0 0 0"],
+    );
+    check(
+        &s,
+        "select * from (select month, flag from f where false) \
+         pivot (count_if(flag) for month in ('JAN'))",
+        "'JAN'",
+        &["-"],
+    );
+    check(
+        &s,
+        "select * from (select month, flag from f) \
+         pivot (count_if(flag) as c for month in ('APR') default on null (9))",
+        "'APR_C'",
+        &["0"],
+    );
+}
+
+#[test]
+fn pivot_refuses_the_aggregates_that_snowflake_refuses() {
+    let s = session(&FLAGS);
+    let pivot = |aggregate: &str| {
+        format!(
+            "select * from (select month, amount from f) pivot ({aggregate} for month in ('JAN'))"
+        )
+    };
+    let any = pivot("any_value(amount)");
+    errors(
+        &s,
+        &[(
+            &any,
+            "001086",
+            "42601",
+            "'ANY_VALUE' is not a recognized aggregate function",
+        )],
+    );
+    // Syntax errors on Snowflake, not supported here.
+    for aggregate in [
+        "listagg(amount, ',')",
+        "listagg(distinct amount)",
+        "listagg(amount) within group (order by amount)",
+        "count_if(amount > 1)",
+        "sum(iff(flag, 100, 5))",
+        "sum(iff(flag, amount, 0))",
+    ] {
+        let sql = pivot(aggregate);
+        errors(
+            &s,
+            &[(
+                &sql,
+                "SNOWMOCK-0001",
+                "0A000",
+                "is not supported by snowmock yet",
+            )],
+        );
+    }
+}

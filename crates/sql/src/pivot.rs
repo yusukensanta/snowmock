@@ -12,10 +12,10 @@ use std::ops::ControlFlow;
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
-    CaseWhen, CastKind, DataType, DuplicateTreatment, ExactNumberInfo, Expr, Function, FunctionArg,
-    FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, ObjectName, PivotValueSource, Query,
-    SelectItem, SetExpr, TableAlias, TableFactor, TableWithJoins, UnaryOperator, Value, Visit,
-    Visitor,
+    CaseWhen, CastKind, DataType, DuplicateTreatment, ExactNumberInfo, Expr, ExprWithAlias,
+    Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, ObjectName,
+    PivotValueSource, Query, SelectItem, SetExpr, TableAlias, TableFactor, TableWithJoins,
+    UnaryOperator, Value, Visit, Visitor,
 };
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;
@@ -54,21 +54,31 @@ const AGGREGATES: [&str; 23] = [
 ];
 
 /// The other aggregates that Snowflake has, which this can't write.
-const OTHER_AGGREGATES: [&str; 9] = [
-    "ANY_VALUE",
+const OTHER_AGGREGATES: [&str; 6] = [
     "APPROX_COUNT_DISTINCT",
     "APPROX_TOP_K",
-    "COUNT_IF",
     "HASH_AGG",
     "HLL",
-    "LISTAGG",
     "VARIANCE_POP",
     "VARIANCE_SAMP",
 ];
 
+/// Where the column stands in the call that the engine gets.
+#[derive(Clone, Copy)]
+enum Form {
+    /// Its only argument.
+    Plain,
+    /// `LISTAGG`: before the empty delimiter.
+    Listagg,
+    /// `COUNT_IF(c)`, which is `SUM(IFF(c, 1, 0))` by now.
+    CountIf,
+}
+
 /// The parts of the aggregate of a `PIVOT`.
 struct Aggregate {
+    /// The call as the engine gets it, and which one it is.
     function: Function,
+    form: Form,
     /// The column that it reads, as written.
     argument: Expr,
     column: String,
@@ -103,8 +113,9 @@ pub(crate) fn rewrite(factor: &mut TableFactor, columns: &[String]) -> SfResult<
     else {
         return Err(SfError::internal("no PIVOT"));
     };
+    // The service puts the values in the place of `ANY` and of a subquery.
     let PivotValueSource::List(list) = value_source else {
-        return Err(SfError::not_supported("PIVOT over ANY or a subquery"));
+        return Err(SfError::not_supported("PIVOT over ANY or a subquery here"));
     };
     let [aggregate] = aggregate_functions.as_slice() else {
         return Err(SfError::not_supported("PIVOT with several aggregates"));
@@ -118,28 +129,20 @@ pub(crate) fn rewrite(factor: &mut TableFactor, columns: &[String]) -> SfResult<
     };
     let default = default_on_null.as_ref().map(constant_default).transpose()?;
 
+    let empty = list.is_empty();
     let mut group = columns.to_vec();
     group.retain(|column| *column != key_column && *column != aggregate.column);
-    let mut output = group_names(&group)?;
-    let mut values = Vec::new();
-    // A value can be named like a grouped column, but not like another value.
-    let mut names = BTreeSet::new();
-    for item in list.iter() {
-        let value = read_value(&item.expr, item.alias.as_ref(), aggregate.alias.as_ref())?;
-        if !names.insert(value.name.clone()) {
-            return Err(SfError::new(
-                "001085",
-                "42601",
-                format!(
-                    "SQL compilation error:\nThe column '{}' was specified multiple times for \
-                     'from'",
-                    value.name
-                ),
-            ));
-        }
-        values.push(value);
+    // Only `ANY` and a subquery can give no values.
+    if empty && group.is_empty() {
+        return Err(SfError::new(
+            "001146",
+            "42601",
+            "SQL compilation error: Invalid pivot subquery returns empty results with no GROUP BY \
+             columns specified.",
+        ));
     }
-
+    let mut output = group_names(&group)?;
+    let values = read_values(list, aggregate.alias.as_ref())?;
     output.extend(values.iter().map(|value| value.name.clone()));
     let mut alias = alias.clone().or_else(|| source_alias(table));
     if let Some(alias) = &mut alias {
@@ -212,6 +215,29 @@ fn group_names(group: &[String]) -> SfResult<Vec<String>> {
             })
         })
         .collect()
+}
+
+/// The values of the list, each with the name of its column.
+fn read_values(list: &[ExprWithAlias], suffix: Option<&Ident>) -> SfResult<Vec<PivotValue>> {
+    let mut values = Vec::new();
+    // A value can be named like a grouped column, but not like another value.
+    let mut names = BTreeSet::new();
+    for item in list {
+        let value = read_value(&item.expr, item.alias.as_ref(), suffix)?;
+        if !names.insert(value.name.clone()) {
+            return Err(SfError::new(
+                "001085",
+                "42601",
+                format!(
+                    "SQL compilation error:\nThe column '{}' was specified multiple times for \
+                     'from'",
+                    value.name
+                ),
+            ));
+        }
+        values.push(value);
+    }
+    Ok(values)
 }
 
 /// Gives the repeats of a name other names for the engine, which [`column_name`]
@@ -308,8 +334,44 @@ fn conditional(aggregate: &Aggregate, key: &Expr, value: Expr) -> Expr {
         else_result: None,
     };
     let mut function = aggregate.function.clone();
-    set_arguments(&mut function, vec![case]);
+    match (aggregate.form, first_argument(&mut function)) {
+        (Form::CountIf, Some(Expr::Function(iff))) => {
+            if let Some(condition) = first_argument(iff) {
+                *condition = case;
+            }
+        }
+        (_, Some(argument)) => *argument = case,
+        (_, None) => {}
+    }
     Expr::Function(function)
+}
+
+fn first_argument(function: &mut Function) -> Option<&mut Expr> {
+    match &mut function.args {
+        FunctionArguments::List(list) => match list.args.first_mut() {
+            Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))) => Some(expr),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The arguments of a call that has only expressions.
+fn expressions(function: &Function) -> Option<Vec<&Expr>> {
+    let FunctionArguments::List(list) = &function.args else {
+        return None;
+    };
+    let distinct = list.duplicate_treatment == Some(DuplicateTreatment::Distinct);
+    if distinct || !list.clauses.is_empty() {
+        return None;
+    }
+    list.args
+        .iter()
+        .map(|arg| match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(expr),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The column that `expr` names, without its qualifier.
@@ -321,44 +383,74 @@ fn column_of(expr: &Expr) -> Option<String> {
     }
 }
 
+/// Whether `iff` is `IFF(c, 1, 0)`, as `COUNT_IF(c)` is written.
+fn counts(iff: &Function) -> bool {
+    let number = |expr: &Expr, digit: &str| matches!(expr, Expr::Value(value) if matches!(&value.value, Value::Number(n, _) if n == digit));
+    iff.name.to_string().eq_ignore_ascii_case("iff")
+        && matches!(
+            expressions(iff).as_deref(),
+            Some([_, one, zero]) if number(one, "1") && number(zero, "0")
+        )
+}
+
+fn is_text(expr: &Expr, text: &str) -> bool {
+    matches!(expr, Expr::Value(value) if matches!(&value.value, Value::SingleQuotedString(s) if s == text))
+}
+
 /// Reads `<aggregate>(<column>)`, the only form that Snowflake's grammar has.
 fn read_aggregate(expr: &Expr, alias: Option<&Ident>) -> SfResult<Aggregate> {
     let unsupported = || SfError::not_supported("this form of aggregate in a PIVOT");
     let Expr::Function(function) = expr else {
         return Err(unsupported());
     };
-    let mut name = function.name.to_string().to_ascii_uppercase();
-    // How `LISTAGG` is written for the engine (`aggregates.rs`).
-    if name == "SNOWMOCK_LISTAGG" {
-        name = "LISTAGG".to_string();
-    }
-    if !AGGREGATES.contains(&name.as_str()) {
-        let known = is_function(&name.to_ascii_lowercase());
-        if OTHER_AGGREGATES.contains(&name.as_str()) || !known {
-            return Err(SfError::not_supported(format!(
-                "the function {name} in a PIVOT"
-            )));
-        }
-        return Err(SfError::new(
-            "001086",
-            "42601",
-            format!("SQL compilation error:\n'{name}' is not a recognized aggregate function"),
-        ));
-    }
-    let FunctionArguments::List(list) = &function.args else {
-        return Err(unsupported());
-    };
-    let distinct = list.duplicate_treatment == Some(DuplicateTreatment::Distinct);
-    let plain = !distinct
-        && list.clauses.is_empty()
-        && function.over.is_none()
+    let name = function.name.to_string().to_ascii_uppercase();
+    let plain = function.over.is_none()
         && function.filter.is_none()
         && function.within_group.is_empty()
         && function.null_treatment.is_none();
-    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(argument))] = list.args.as_slice() else {
+    let arguments = expressions(function).filter(|_| plain);
+    // `aggregates.rs` has rewritten these two by now.
+    let (form, argument) = match (name.as_str(), arguments.as_deref()) {
+        // With the delimiter and what says how it is ordered, both empty.
+        ("SNOWMOCK_LISTAGG", Some([argument, delimiter, how]))
+            if is_text(delimiter, "") && is_text(how, " ") =>
+        {
+            (Form::Listagg, Some(*argument))
+        }
+        ("SNOWMOCK_LISTAGG", _) => return Err(unsupported()),
+        // Only that form: a `SUM(IFF(c, x, y))` of the statement's own is a
+        // syntax error on Snowflake.
+        ("SUM", Some([Expr::Function(iff)])) if counts(iff) => {
+            let condition = expressions(iff).and_then(|all| all.first().copied());
+            (Form::CountIf, condition)
+        }
+        (_, arguments) => {
+            if !AGGREGATES.contains(&name.as_str()) {
+                let known = is_function(&name.to_ascii_lowercase());
+                // Snowflake's `PIVOT` takes no `ANY_VALUE` (recorded).
+                if name != "ANY_VALUE" && (OTHER_AGGREGATES.contains(&name.as_str()) || !known) {
+                    return Err(SfError::not_supported(format!(
+                        "the function {name} in a PIVOT"
+                    )));
+                }
+                return Err(SfError::new(
+                    "001086",
+                    "42601",
+                    format!(
+                        "SQL compilation error:\n'{name}' is not a recognized aggregate function"
+                    ),
+                ));
+            }
+            match arguments {
+                Some([argument]) => (Form::Plain, Some(*argument)),
+                _ => return Err(unsupported()),
+            }
+        }
+    };
+    let Some(argument) = argument else {
         return Err(unsupported());
     };
-    let Some(column) = column_of(argument).filter(|_| plain) else {
+    let Some(column) = column_of(argument) else {
         return Err(unsupported());
     };
     let alias = alias.map(|alias| {
@@ -368,6 +460,7 @@ fn read_aggregate(expr: &Expr, alias: Option<&Ident>) -> SfResult<Aggregate> {
     });
     Ok(Aggregate {
         function: function.clone(),
+        form,
         argument: argument.clone(),
         column,
         alias,
@@ -433,6 +526,9 @@ fn read_value(expr: &Expr, alias: Option<&Ident>, suffix: Option<&Ident>) -> SfR
             "a value of a PIVOT that isn't a constant",
         ));
     }
+    // A value that was read from the data comes with how it is written.
+    let written_already = alias.filter(|alias| alias.quote_style == Some(crate::dynamic::WRITTEN));
+    let alias = alias.filter(|_| written_already.is_none());
     let name = if let Some(alias) = alias {
         let mut alias = alias.clone();
         canon_ident(&mut alias);
@@ -442,7 +538,8 @@ fn read_value(expr: &Expr, alias: Option<&Ident>, suffix: Option<&Ident>) -> SfR
         }
         name
     } else {
-        let Some(mut name) = written(expr) else {
+        let written = written_already.map(|alias| alias.value.clone());
+        let Some(mut name) = written.or_else(|| self::written(expr)) else {
             return Err(SfError::not_supported(
                 "a PIVOT value without an alias that isn't a string, a number, TRUE, FALSE or NULL",
             ));
@@ -469,10 +566,9 @@ fn read_value(expr: &Expr, alias: Option<&Ident>, suffix: Option<&Ident>) -> SfR
 fn written(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Value(value) => match &value.value {
-            // Snowflake's writing of a backslash isn't known.
             Value::SingleQuotedString(s)
             | Value::DollarQuotedString(sqlparser::ast::DollarQuotedString { value: s, .. }) => {
-                (!s.contains('\\')).then(|| format!("'{}'", s.replace('\'', "''")))
+                Some(string_name(s))
             }
             Value::Number(digits, _) => number(digits),
             Value::Boolean(b) => Some(if *b { "TRUE" } else { "FALSE" }.to_string()),
@@ -502,8 +598,13 @@ fn written(expr: &Expr) -> Option<String> {
     }
 }
 
+/// A string as Snowflake writes it.
+pub(crate) fn string_name(text: &str) -> String {
+    format!("'{}'", text.replace('\\', "\\\\").replace('\'', "''"))
+}
+
 /// A number as Snowflake writes it: `1.50` is `1.5`, `1e2` is `100`.
-fn number(digits: &str) -> Option<String> {
+pub(crate) fn number(digits: &str) -> Option<String> {
     let (mantissa, exponent) = match digits.split_once(['e', 'E']) {
         Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().ok()?),
         None => (digits, 0),

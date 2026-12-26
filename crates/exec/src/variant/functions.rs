@@ -262,7 +262,7 @@ pub(super) fn duplicates(mode: Option<&ScalarValue>) -> Result<Duplicates> {
 
 /// A value of an engine type as the semi-structured value `TO_VARIANT` makes
 /// of it, row by row.
-pub(super) fn values(array: &ArrayRef) -> SfResult<Vec<Option<Json>>> {
+pub(crate) fn values(array: &ArrayRef) -> SfResult<Vec<Option<Json>>> {
     let n = array.len();
     let each = |f: &dyn Fn(usize) -> SfResult<Json>| -> SfResult<Vec<Option<Json>>> {
         (0..n)
@@ -396,7 +396,7 @@ pub(super) fn json_type(t: &DataType) -> bool {
 }
 
 /// `from` as a column of `kind`: `TO_VARIANT`, `TO_OBJECT` or `TO_ARRAY`.
-pub(super) fn convert(kind: Kind, from: &ArrayRef) -> SfResult<ArrayRef> {
+pub(crate) fn convert(kind: Kind, from: &ArrayRef) -> SfResult<ArrayRef> {
     let source = Kind::of(from.data_type());
     if source == Some(kind) {
         return Ok(Arc::clone(from));
@@ -438,6 +438,24 @@ pub(super) fn convert(kind: Kind, from: &ArrayRef) -> SfResult<ArrayRef> {
 /// reads.
 fn plain(v: f64) -> String {
     format!("{v}")
+}
+
+/// A double with all its digits: `2.675` is a little less than that.
+fn exact(v: f64) -> String {
+    if !v.is_finite() {
+        return plain(v);
+    }
+    // No double has more than 1074 digits after the point.
+    let text = format!("{v:.1100}");
+    // Rounding looks at the first digit that is dropped only, and no scale
+    // keeps more than 37.
+    let end = text
+        .find('.')
+        .map_or(text.len(), |at| text.len().min(at + 39));
+    text[..end]
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_string()
 }
 
 /// `100046`: a number that no `NUMBER` holds.
@@ -498,6 +516,15 @@ fn nanos(number: Number) -> Option<i64> {
 /// `100046`: whether `text`, rounded to `NUMBER(precision, scale)`, has too
 /// many digits.
 fn too_many_digits(text: &str, precision: u8, scale: u8) -> Option<SfError> {
+    // A double has more digits than a number literal can; rounding needs only
+    // the first one dropped.
+    let text = match text.split_once('.') {
+        Some((whole, fraction)) if whole.len() + fraction.len() > 38 => {
+            let keep = fraction.len().min(usize::from(scale) + 1);
+            &text[..whole.len() + 1 + keep]
+        }
+        _ => text,
+    };
     let Value::Number { unscaled, scale: s } = Value::numeric_literal(text)? else {
         return None;
     };
@@ -599,7 +626,9 @@ fn scalar(
         (_, Json::Null) => return Ok(None),
         (_, Json::String(s)) if converts(&s, target) => s,
         ("FIXED", Json::Number(n)) if !fits(n) => return Err(out_of_range(n)),
-        ("FIXED" | "REAL", Json::Number(Number::Double(v))) => plain(v),
+        // Every binary digit, as the value is rounded from them (#762).
+        ("FIXED", Json::Number(Number::Double(v))) => exact(v),
+        ("REAL", Json::Number(Number::Double(v))) => plain(v),
         ("FIXED" | "REAL", Json::Number(n)) => n.text(),
         ("FIXED" | "REAL", Json::Bool(b)) => u8::from(b).to_string(),
         ("BOOLEAN", Json::Bool(b)) => b.to_string(),

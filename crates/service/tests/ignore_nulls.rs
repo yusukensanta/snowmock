@@ -1,6 +1,6 @@
 //! `IGNORE NULLS` written inside the parentheses, after an argument that is a
-//! call (#581). The expected rows are Snowflake's (recorded 2026-12-26), except
-//! for `LAG` and `LEAD`, which it takes only with the clause after them.
+//! call (#581). The expected rows are Snowflake's (recorded 2026-12-26). `LAG`
+//! and `LEAD` take the clause only after their parentheses (#622).
 
 #![allow(clippy::unwrap_used)]
 
@@ -75,8 +75,8 @@ fn the_clause_belongs_to_the_window_function() {
             "A,A,C,C",
         ),
         ("lag(upper(s), 1, 'none') ignore nulls", up, "none,A,A,C"),
-        ("lag(upper(s) ignore nulls)", up, "-,A,A,C"),
-        ("lead(upper(s) ignore nulls, 1)", up, "C,C,-,-"),
+        ("lag(upper(s)) ignore nulls", up, "-,A,A,C"),
+        ("lead(upper(s), 1) ignore nulls", up, "C,C,-,-"),
         ("last_value(upper(s) respect nulls)", up, "-,-,-,-"),
     ] {
         assert_eq!(
@@ -84,6 +84,19 @@ fn the_clause_belongs_to_the_window_function() {
             expected,
             "{call}"
         );
+    }
+}
+
+#[test]
+fn lag_and_lead_refuse_the_clause_inside() {
+    let (svc, token) = session();
+    for call in [
+        "lag(upper(s) ignore nulls)",
+        "lead(upper(s) ignore nulls, 1)",
+    ] {
+        let sql = format!("select {call} over (order by id) from t");
+        let error = svc.execute(&token, &sql).err().unwrap().error;
+        assert_eq!(error.code, "001003", "{error}");
     }
 }
 

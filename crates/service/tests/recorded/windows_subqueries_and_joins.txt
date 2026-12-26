@@ -108,7 +108,6 @@ duplicate alias 'W2'
 
 > UPDATE ~w1 SET n = 35 FROM ~w2 a, LATERAL (SELECT a.id + 0 AS k) b WHERE w1.id = b.k
 [{"#multi-joined rows updated":0,"#rows updated":1}]
-snowmock: ERR SNOWMOCK-0001
 
 > UPDATE ~w1 SET n = 36 FROM ~w2 a, LATERAL FLATTEN(ARRAY_CONSTRUCT(a.id)) b WHERE w1.id = b.value
 [{"#multi-joined rows updated":0,"#rows updated":1}]

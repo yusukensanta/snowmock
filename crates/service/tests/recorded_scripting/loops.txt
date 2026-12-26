@@ -1,0 +1,140 @@
+-- Loops, recorded as the blocks are.
+create or replace table rt (a int, b int)
+=> ok
+insert into rt values (1,10),(2,20),(3,30)
+=> [[3]] NUMBER(19,0)
+create or replace table rq (a int, b varchar)
+=> ok
+insert into rq values (2,'y')
+=> [[1]] NUMBER(19,0)
+
+declare s int := 0; begin for i in 1 to 4 do s := s + i; end for; return s; end
+=> [[10]] NUMBER(38,0)
+declare s varchar := ''; begin for i in reverse 1 to 4 do s := s || i; end for; return s; end
+=> [["4321"]] VARCHAR(134217728)
+declare s varchar := ''; begin for i in 4 to 1 do s := s || i; end for; return s || '.'; end
+=> [["."]] VARCHAR(134217728)
+declare s varchar := ''; begin for i in 1 to 1 do s := s || i; end for; return s || '.'; end
+=> [["1."]] VARCHAR(134217728)
+declare s varchar := ''; n int := 3; begin for i in 1 to n do s := s || i; n := 1; end for; return s; end
+=> [["123"]] VARCHAR(134217728)
+declare s varchar := ''; begin for i in 1 to 3 do s := s || i; i := i + 1; end for; return s; end
+=> ERR 92237 P0000 SQL compilation error: error line 1 at position 65\n Assignment to variable 'I' is not permitted.
+declare s varchar := ''; begin for i in 1.4 to 3.6 do s := s || i || ','; end for; return s; end
+=> [["1,2,3,"]] VARCHAR(134217728)
+declare s varchar := ''; begin for i in '1' to '3' do s := s || i || ','; end for; return s; end
+=> [["1,2,3,"]] VARCHAR(134217728)
+declare s varchar := ''; begin for i in 1 to null do s := s || i || ','; end for; return s || '.'; end
+=> ERR 92235 P0000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 31 : Expressions in range for loop do not evaluate to numbers
+declare s varchar := ''; begin for i in 1 to 'x' do s := s || i || ','; end for; return s || '.'; end
+=> ERR 92235 P0000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 31 : Expressions in range for loop do not evaluate to numbers
+declare s varchar := ''; begin for i in 1+1 to 2*2 do s := s || i || ','; end for; return s || '.'; end
+=> [["2,3,4,."]] VARCHAR(134217728)
+declare i int := 9; begin for i in 1 to 2 do null; end for; return i; end
+=> [[9]] NUMBER(38,0)
+begin for i in 1 to 2 do null; end for; return i; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 47\ninvalid identifier 'I'
+begin for i in 1 to 2 do let x := i; end for; return x; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 53\ninvalid identifier 'X'
+declare s varchar := ''; begin for i in 1 to 5 do if (i = 2) then continue; end if; if (i = 4) then break; end if; s := s || i; end for; return s; end
+=> [["13"]] VARCHAR(134217728)
+declare s varchar := ''; begin for i in 1 to 5 do if (i = 2) then iterate; end if; if (i = 4) then exit; end if; s := s || i; end for; return s; end
+=> [["13"]] VARCHAR(134217728)
+declare s varchar := ''; begin for i in 1 to 3 do for j in 1 to 3 do if (j = 2) then break outer_l; end if; s := s || i || j || ' '; end for inner_l; end for outer_l; return s; end
+=> [["11 "]] VARCHAR(134217728)
+declare s varchar := ''; begin for i in 1 to 3 do for j in 1 to 3 do if (j = 2) then continue outer_l; end if; s := s || i || j || ' '; end for; end for outer_l; return s; end
+=> [["11 21 31 "]] VARCHAR(134217728)
+begin for i in 1 to 3 do break nosuch; end for; return 1; end
+=> ERR 92209 P0000 SQL compilation error: error line 1 at position 25\n Label 'NOSUCH' not found
+begin break; return 1; end
+=> ERR 92208 P0000 SQL compilation error: error line 1 at position 6\n Break used outside of loop
+begin continue; return 1; end
+=> ERR 92208 P0000 SQL compilation error: error line 1 at position 6\n Break used outside of loop
+declare n int := 0; begin while (n < 3) do n := n + 1; end while; return n; end
+=> [[3]] NUMBER(38,0)
+declare n int := 0; begin while (n < 3) loop n := n + 1; end loop; return n; end
+=> [[3]] NUMBER(38,0)
+declare n int := 0; begin while (null) do n := n + 1; end while; return n; end
+=> [[0]] NUMBER(38,0)
+declare n int := 0; begin while n < 3 do n := n + 1; end while; return n; end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 32 unexpected 'n'.\nsyntax error line 1 at position 38 unexpected 'do'.
+snowmock: ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 32 unexpected 'n'.
+declare n int := 0; begin repeat n := n + 1; until (n >= 3) end repeat; return n; end
+=> [[3]] NUMBER(38,0)
+declare n int := 5; begin repeat n := n + 1; until (n >= 3) end repeat; return n; end
+=> [[6]] NUMBER(38,0)
+declare n int := 0; begin repeat n := n + 1; if (n > 5) then break; end if; until (null) end repeat; return n; end
+=> [[6]] NUMBER(38,0)
+declare n int := 0; begin loop n := n + 1; if (n = 4) then break; end if; end loop; return n; end
+=> [[4]] NUMBER(38,0)
+declare n int := 0; begin loop n := n + 1; if (n = 4) then return 'r' || n; end if; end loop; end
+=> [["r4"]] VARCHAR(134217728)
+declare s varchar := ''; begin for i in 1 to 2 loop s := s || i; end loop; return s; end
+=> [["12"]] VARCHAR(134217728)
+declare s varchar := ''; begin for i in 1 to 2 do s := s || i; end loop; return s; end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 67 unexpected 'loop'.
+declare n int := 0; begin while (n < 3) do n := n + 1; if (n = 1) then continue w; end if; end while w; return n; end
+=> [[3]] NUMBER(38,0)
+declare n int := 0; begin repeat n := n + 1; if (n < 3) then continue; end if; until (n >= 3) end repeat; return n; end
+=> ERR 603 XX000 SQL execution internal error:\nProcessing aborted due to error 300010:3443530546; incident 7520459.
+snowmock: [[3]] NUMBER(38,0)
+declare n int := 0; begin for i in 1 to 3 do let x := i; n := n + x; end for; return n; end
+=> [[6]] NUMBER(38,0)
+declare s varchar := ''; begin for i in 1 to 3 do begin if (i = 2) then select 1/0; end if; s := s || i; exception when other then s := s || 'E'; end; end for; return s; end
+=> [["1E3"]] VARCHAR(134217728)
+declare s varchar := ''; begin for i in 1 to 3 do if (i = 2) then select 1/0; end if; s := s || i; end for; return s; exception when other continue then s := s || 'E'; end
+=> [["1E23"]] VARCHAR(134217728)
+begin for i in 1 to 2 do end for; return 1; end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 25 unexpected 'end'.
+declare s varchar := ''; begin for i in 9999999999 to 10000000001 do s := s || i || ','; end for; return s; end
+=> ERR 100046 22003 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 40 : Number out of representable range: type FIXED[SB8](9,0){not null}, value 9999999999
+snowmock: ERR 100046 22003 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 40 : Number out of representable range: type NUMBER(9,0), value 9999999999
+begin for i in 1 to 1 do return i; end for; end
+=> [["1"]] VARCHAR(134217728)
+begin for i in -2 to 0 do return i; end for; end
+=> [["-2"]] VARCHAR(134217728)
+declare s varchar := ''; begin for i in (select 1) to 2 do s := s || i; end for; return s; end
+=> [["12"]] VARCHAR(134217728)
+
+declare r varchar := ''; n int := 0; begin while (n < 2 and 1/(n - 1) < 5) do n := n + 1; r := r || n; end while; r := r || 'after'; return r; exception when other continue then r := r || 'E'; n := n + 1; end
+=> [["1Eafter"]] VARCHAR(134217728)
+declare r varchar := ''; begin for i in 1/0 to 2 do r := r || i; end for; r := r || 'after'; return r; exception when other continue then r := r || 'E'; end
+=> ERR 92235 P0000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 31 : Expressions in range for loop do not evaluate to numbers
+declare r varchar := ''; begin for i in 1 to 'x' do r := r || i; end for; r := r || 'after'; return r; exception when other continue then r := r || 'E'; end
+=> ERR 92235 P0000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 31 : Expressions in range for loop do not evaluate to numbers
+declare r varchar := ''; begin for i in 1 to 3 do select 1/0; end for; return r; exception when other continue then r := r || 'E'; break; end
+=> ERR 92208 P0000 SQL compilation error: error line 1 at position 131\n Break used outside of loop
+declare r varchar := ''; begin for i in -1.5 to 1.5 do r := r || i || ','; end for; return r; end
+=> [["-2,-1,0,1,"]] VARCHAR(134217728)
+declare r varchar := ''; begin for i in '1.6' to '3.6' do r := r || i || ','; end for; return r; end
+=> [["2,3,"]] VARCHAR(134217728)
+declare r varchar := ''; begin for i in 1.6::float to 3.6::float do r := r || i || ','; end for; return r; end
+=> [["2,3,"]] VARCHAR(134217728)
+declare r varchar := ''; begin for i in 1 to true do r := r || i || ','; end for; return r; end
+=> ERR 92235 P0000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 31 : Expressions in range for loop do not evaluate to numbers
+declare r varchar := ''; begin for i in 1 to '2024-01-01'::date do r := r || i || ','; end for; return r; end
+=> ERR 92235 P0000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 31 : Expressions in range for loop do not evaluate to numbers
+declare r varchar := ''; n int; begin for i in 1 to 3 do select max(a) into :i from rt; end for; return r; end
+=> [[""]] VARCHAR(134217728)
+declare r varchar := ''; begin for i in 1 to 2 do let i := 5; r := r || i; end for; return r; end
+=> [["55"]] VARCHAR(134217728)
+declare r varchar := ''; begin for i in 1 to 2 do for i in 5 to 6 do r := r || i; end for; r := r || i; end for; return r; end
+=> [["561562"]] VARCHAR(134217728)
+declare r varchar := ''; begin for i in 1 to 2 do r := r || i; end for l; for j in 1 to 2 do break l; end for; return r; end
+=> ERR 92209 P0000 SQL compilation error: error line 1 at position 93\n Label 'L' not found
+declare r varchar := ''; begin for i in 1 to 2 do begin break; end; r := r || i; end for; return r || '.'; end
+=> [["."]] VARCHAR(134217728)
+declare r varchar := ''; begin for i in 1 to 2 do begin select 1/0; exception when other then continue; end; r := r || i; end for; return r || '.'; end
+=> [["."]] VARCHAR(134217728)
+declare r varchar := ''; begin loop r := r || 'a'; loop break; end loop; if (length(r) > 2) then exit; end if; end loop; return r; end
+=> [["aaa"]] VARCHAR(134217728)
+declare r varchar := ''; n int := 0; begin while (n < 2) do n := n + 1; let x int; r := r || nvl(x::varchar, 'null'); x := n; end while; return r; end
+=> [["nullnull"]] VARCHAR(134217728)
+declare r varchar := ''; begin for i in 1 to 2 do let x := i; r := r || x; x := x + 1; end for; return r; end
+=> [["12"]] VARCHAR(134217728)
+begin let x int := 0; for i in 1 to 3 do x := i; return x + i; end for; end
+=> [[2]] NUMBER(38,0)
+begin for i in 1 to 2 do let x := i / 2; return x; end for; end
+=> [[0.5]] NUMBER(15,6)
+begin for i in 1 to 3 do insert into rq values (:i, 'loop'); end for; let n int := sqlrowcount; delete from rq where b = 'loop'; return n || ',' || sqlrowcount; end
+=> [["1,3"]] VARCHAR(134217728)

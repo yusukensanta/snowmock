@@ -943,7 +943,9 @@ impl ScalarUDFImpl for Matcher {
         Ok(match self.kind {
             Kind::Like => DataType::Boolean,
             Kind::Replace | Kind::Substr => DataType::Utf8,
-            Kind::Count | Kind::Instr => DataType::Int64,
+            Kind::Count => DataType::Int64,
+            // A `NUMBER(18,0)`, recorded on Snowflake 2026-12-26.
+            Kind::Instr => DataType::Decimal128(18, 0),
             Kind::SubstrAll => Semi::Array.data_type(),
         })
     }
@@ -1026,7 +1028,10 @@ impl ScalarUDFImpl for Matcher {
                     });
                     Arc::new(counts.collect::<Result<Int64Array>>()?)
                 }
-                Kind::Instr => self.places(rows, &call, &text, &mut patterns)?,
+                Kind::Instr => {
+                    let places = self.places(rows, &call, &text, &mut patterns)?;
+                    arrow::compute::cast(&places, &DataType::Decimal128(18, 0))?
+                }
                 Kind::Substr | Kind::SubstrAll => {
                     self.substrings(rows, &call, &text, &mut patterns)?
                 }
@@ -1173,5 +1178,20 @@ mod tests {
         replaced.push(&half).unwrap();
         let error = replaced.push("a").unwrap_err().to_string();
         assert!(error.contains("too long"), "{error}");
+    }
+
+    #[test]
+    fn regexp_instr_is_a_number_of_18_digits() {
+        let engine = crate::Engine::new(snowmock_storage::PartitionStore::in_memory());
+        let columns = engine
+            .describe(
+                "select regexp_instr('abc', 'b'), regexp_instr(null, 'b')",
+                vec![],
+                snowmock_core::Timestamp::from_micros(0),
+            )
+            .unwrap();
+        for column in columns {
+            assert_eq!(column.ty.to_string(), "NUMBER(18,0)", "{}", column.name);
+        }
     }
 }

@@ -1,0 +1,94 @@
+# Snowflake Scripting (fidelity L2 for `EXECUTE IMMEDIATE`)
+
+The design is [ADR 0015](../adr/0015-snowflake-scripting.md), which lands in steps (#660). So far: `EXECUTE IMMEDIATE`, and blocks. The answers behind every rule here were recorded on Snowflake on 2026-12-26; most run again in `crates/service/tests/recorded_scripting.rs`.
+
+## How Snowflake does it
+
+### `EXECUTE IMMEDIATE`
+
+**It runs a text as if it had been sent.** The answer has the rows, columns and error of the inner statement, and an error's place is one in the inner text. The history gets one entry, not two, also when the text is another `EXECUTE IMMEDIATE`. What the statement changes in the session (`SET`, `USE`, `BEGIN`) stays.
+
+**The text is a string, a session variable or a bind, and no expression.** `'select ' || '1'`, a function's result or a number is a syntax error (`001003`), whose place is always line 1, position 0. Outside a script that leaves these forms:
+
+- `'…'` and `$$…$$`, also in brackets;
+- `$name`. A variable that is NULL is said not to exist (`002211`);
+- `(SELECT …)`: the query itself, not a text that it computes. `(SELECT 'select 8')` gives the text `select 8`.
+
+**In a block** the text is any expression, `USING (a, b)` gives the values of variables for each `?`, and NULL or an empty text is `092238`. The values arrive as texts: `SELECT ?` with an `INT` is a `VARCHAR`. Outside a block, names after `USING` are `002041`, and constants and session variables a syntax error.
+
+**Binds** are those of the request, in every text: `?` is number 1 again in the inner one.
+
+An empty text, or one of comments only, is `000900`. A variable that runs itself is `001796`.
+
+### Blocks
+
+`[DECLARE …] BEGIN … END` gives one row with one column, `anonymous block`. A `SELECT` in it returns nothing to the client. Without a `RETURN` the value is a `VARCHAR` NULL.
+
+- **Checked before anything runs**: the syntax of all of it (`001003`), names in expressions and after a colon (`000904`), session variables in expressions (`002211`), a name declared twice in one scope (`092210`), and the number of variables after `INTO` (`092216`). Tables, columns and values aren't. The branches of an `IF` or `CASE` have scopes of their own.
+- **Types.** An assignment converts to the variable's type: `'7'` to `7` for an `INT`, `1.26` to `1.3` for a `NUMBER(3,1)`. A text that is too long is `100078`, not cut.
+- **`LET x := …` without a type** takes it from the value: a whole number is a `NUMBER(38,0)`, one with decimals a `FLOAT`, and a text a `VARCHAR` without a limit. A query, NULL and a `VARIANT` tell no type (`092228`). `RETURN x` gives the first value with its own type though: `1.55` is a `NUMBER(3,2)`.
+- **Names.** In an expression of the block a bare name is a variable. In a statement, and in a query within an expression, a variable is `:x`, and a bare name a column.
+- **A condition is true if its value is written `true` or `1`.** `2`, `'yes'`, `'t'`, a date and NULL are false, without an error.
+- **Loops.** `FOR i IN [REVERSE] a TO b` computes both bounds once. It starts at `a`, rounded, and runs while the number isn't above `b`; bounds that are no numbers are `092235`, which no handler takes. `i` is a `NUMBER(9,0)` of the loop alone, can't be assigned to (`092237`), and `RETURN i` gives a text. `WHILE (…)`, `REPEAT … UNTIL (…)` and `LOOP` are as elsewhere. `DO … END FOR` can be `LOOP … END LOOP`. `BREAK` (`EXIT`) and `CONTINUE` (`ITERATE`) take the label behind the end of a loop around them; without a loop they are `092208`, with an unknown label `092209`.
+- **`RESULTSET`s** hold the answer of a statement, which runs when it is assigned: `r := (SELECT …)`, or DML, DDL, `SHOW` and `EXECUTE IMMEDIATE`. `RETURN TABLE(r)` gives its rows and columns to the client; `RETURN r` is `092227`, and one without a value `092212`.
+- **Cursors** run their query at `OPEN`, with the variables after `USING` as texts for each `?`; a variable in the query itself has no value there (`002049`). `FETCH` gives the next row, and NULLs after the last. One that isn't open is `092201`, one that is open already `092215`.
+- **Each has one place for its rows.** `FOR r IN c` goes on from it, opens a cursor that is closed, and leaves it open behind the last row, so a second loop over the same `RESULTSET` finds nothing. A cursor for a `RESULTSET` shares its place. `r.a` is a value of the row that the cursor is at, in expressions only: `:r.a` is a syntax error. An unknown column is `100183`, when it is read.
+- **`SELECT … INTO`** takes one row; more are `092219`, and none makes the variables NULL.
+- **`SQLROWCOUNT`, `SQLFOUND`, `SQLNOTFOUND`** tell what the last `INSERT`, `UPDATE`, `DELETE`, `MERGE` or `COPY INTO` did. Any other statement makes them NULL; an assignment doesn't. They are texts: `LET x := SQLROWCOUNT` is a `VARCHAR`.
+- **Errors** say where they were, and keep code and SQLSTATE: `Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 6 : Division by zero`. One in an expression, or in the conversion to a variable, is an `EXPRESSION_ERROR`.
+- **Exceptions.** `e EXCEPTION (-20001, 'text')` declares one, with a number from -20998 to -20001 (else `092207`) and the SQLSTATE `P0001`; without the brackets it is -20000 and has no text. It is another one than an `e` of a block around it. `RAISE e` raises it, and `RAISE;` in a handler the error that the handler has, with its first place.
+- **Handlers** are tried in order; `OTHER` has to be the last (`092203`). An error that none takes, one in the `DECLARE` part, and one in a handler go to the block around. In a handler `SQLCODE`, `SQLERRM` and `SQLSTATE` tell about the error; outside one `SQLCODE` is NULL and the others are unknown.
+- **`WHEN … CONTINUE THEN`** goes on after the innermost statement that failed, also if that is in a block inside, and after the whole `IF`, `CASE` or loop if a condition of it failed.
+- **A handler can't read a variable that a `LET` made** in its block: Snowflake fails with an internal error (`000603`).
+- **Transactions.** With autocommit the statements before a failure stay. A transaction has to end in the block that opened it: else it is rolled back, and `090232` replaces any other error. Only `BEGIN TRANSACTION` and `START TRANSACTION` open one in a block. A block that runs in the transaction of another writes in it, and can't end it (`090232`).
+
+References: [EXECUTE IMMEDIATE](https://docs.snowflake.com/en/sql-reference/sql/execute-immediate), [Snowflake Scripting](https://docs.snowflake.com/en/developer-guide/snowflake-scripting/index).
+
+## How snowmock does it
+
+1. **A text takes the place of its statement** in `Service::run_in`, before anything else looks at it (`service/src/immediate.rs`; the forms are read by `sql/src/execute_immediate.rs`). So the length that decides about a [turn for large statements](statement-limits.md), `IDENTIFIER(?)`, the kind of the statement and the query id are those of the inner statement.
+2. **The block is read into a tree** (`sql/src/script.rs`) from its tokens. A statement or expression in it stays a text, with a `?` and blanks for each variable, so that places stay right. Each is parsed once to check its syntax.
+3. **The tree is checked, then walked** (`service/src/scripting.rs`). A statement goes through `Service::run_in`, as one of the client does, so it has its own query id and place in the history. An expression is run as a `SELECT` that isn't kept. One of variables, whole numbers, strings, comparisons, `AND`, `OR`, `NOT`, `IS NULL`, `+`, `-`, `*` and `||` is computed in place if its variables have types that this knows (`scripting/simple.rs`); a test compares that with the engine.
+4. **An error is raised** as a value with its kind, place, code and text, and becomes a client's error only when no handler took it.
+5. **Variables are binds with a type** (`Bind::typed`): the value is put into the parsed statement as a literal with a cast. DDL and `SHOW` take no binds, so there the value is written into the text, quoted.
+
+## Differences
+
+- **Missing, `SNOWMOCK-0001` before anything runs**: `FOR` over an array or object, a row as a value (`x || r`), `CALL`, `ASYNC`, `AWAIT`, and `EXECUTE IMMEDIATE FROM`.
+- **No handler takes a `SNOWMOCK-…` error**, not even `OTHER`: the block would otherwise go on as if Snowflake had failed.
+- Reading a `LET` variable in a handler of its block is `SNOWMOCK-0001`, before the block runs.
+- A statement in a block that snowmock doesn't have fails the block before it runs, also in a branch that wouldn't be taken.
+- **A transaction inside another one's block** (`BEGIN TRANSACTION` in a block that runs in an open transaction) is independent on Snowflake and `SNOWMOCK-0001` here.
+- **Unknown functions in an expression** fail when it runs, not before.
+- `SQLROWCOUNT` after an `INSERT OVERWRITE` is `SNOWMOCK-0001`; Snowflake counts the rows that were replaced too.
+- `USING` with a timestamp with a time zone, and in DDL a variable of the types `BINARY`, `TIMESTAMP_LTZ` and `TIMESTAMP_TZ`, or any date or time outside a query, are `SNOWMOCK-0001`.
+- **A variable as the `DEFAULT` of a column** is `SNOWMOCK-0001`. Snowflake makes the table, and each `INSERT` that needs the default fails (`002049`).
+- `CURRENT_DATE` and `CURRENT_TIMESTAMP` without brackets work in an expression; on Snowflake they are taken for variables (`000904`).
+- `FROM TABLE(:name)` is `SNOWMOCK-0001`; `IDENTIFIER(:name)` works.
+- The value of a `VARIANT` variable is its JSON, so a date in it is a string.
+- **`PUT` and `GET` in a text** are `SNOWMOCK-0001`. A driver transfers the files itself when it sees such a statement, and it doesn't see this one. What Snowflake answers outside a block isn't recorded; in one it is `090236`, as here.
+- `CONTINUE` in a `REPEAT` whose condition isn't met is an internal error on Snowflake (`000603`) and works here.
+- **A variable without a type that starts with a row's value**: `LET y := r.a + 1` is a `NUMBER(38,0)` whatever `r.a` is, as on Snowflake. A first value that has the type of the column itself (`COALESCE(r.a, 0)`, `CASE … THEN r.a END`) is `SNOWMOCK-0001`; Snowflake infers a type for some of them and has an error for others (`092228`). With a date in `r.a` the variable is a date here; on Snowflake it can only be returned, and fails elsewhere (`100038`).
+- `RESULTSET`s and cursors that a `LET` made can't be read in a handler of their block either.
+- **`BREAK` or `CONTINUE` in a handler with `CONTINUE`** that leaves a loop around the handler is an internal error on Snowflake (`000603`) and `SNOWMOCK-0001` here, before the block runs.
+- `FOR … IN REVERSE` with a bound that isn't whole is `SNOWMOCK-0001`; it isn't recorded.
+- **Limits**: a block stops after 1,000,000 steps with `SNOWMOCK-0001`, where Snowflake has a time (`STATEMENT_TIMEOUT_IN_SECONDS`, two days if nothing is set); texts inside each other end after 100 with Snowflake's `001796`; blocks that run each other after 16, and blocks and branches in each other after 100, with `SNOWMOCK-0001`. Snowflake's limits aren't recorded.
+- Syntax errors name one place, where Snowflake can name several, and those of a statement in a block are snowmock's own, as everywhere.
+- **Not recorded**, because the SQL API doesn't show it: the `statementTypeId` (snowmock sends the inner statement's for a text and a `SELECT`'s for a block), `describe` (the inner statement's columns; one `VARCHAR` for a block), a driver's bind that is NULL as a text (snowmock: `092238`), and a driver's binds for a block (`092240` here, as for a `?` that has none).
+
+## Try it
+
+```sql
+create table t (a int);
+begin
+  let n int := 2;
+  insert into t values (:n), (:n + 1);
+  if (sqlrowcount = 2) then
+    select sum(a) into :n from t;
+  end if;
+  return n * 10;
+exception
+  when statement_error then
+    return 'failed: ' || sqlerrm;
+end;
+```

@@ -19,7 +19,7 @@ Everything here was recorded on 2026-12-26. Documentation: [`GENERATOR`](https:/
 
 ## Differences
 
-- **`GENERATOR(TIMELIMIT => s)`** without a `ROWCOUNT` gives no row. Snowflake generates rows for that many seconds.
+- **`GENERATOR(TIMELIMIT => s)`** without a `ROWCOUNT` is `SNOWMOCK-0001`. Snowflake generates rows for that many seconds; up to v0.14.13 snowmock gave none.
 - **A `SEQn` in a branch** of a `CASE`, `IFF` or `COALESCE`, or in a side of an `AND` or `OR` after the first, is refused (`SNOWMOCK-0001`). Snowflake counts every row there, also those that another branch or side decides. So are a `SEQn BETWEEN …` as a condition of a `WHERE`, and a `SEQn` in the `INSERT` of a `MERGE`. In a subquery below the conditional it works.
 - **`QUALIFY`** with a window function over the alias of a `SEQn` or a `RANDOM()` is refused. The window function in the `SELECT` list or a subquery works.
 - **A `RANDSTR`** with more than 2 GiB for one batch of rows is refused.
