@@ -1081,18 +1081,9 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
         Statement::Rollback {
             savepoint: None, ..
         } => return Ok(Compiled::EndTransaction { commit: false }),
-        // Snowflake has no savepoints (recorded 2026-12-26).
-        Statement::Savepoint { .. } | Statement::ReleaseSavepoint { .. } => {
-            return Err(dml_errors::Tokens::of(sql).unexpected(&[0]));
-        }
-        // `ROLLBACK [WORK] TO …`: the second word is the first that is wrong.
-        Statement::Rollback {
-            savepoint: Some(_), ..
-        } => {
-            let tokens = dml_errors::Tokens::of(sql);
-            let at = tokens.find("TO").unwrap_or(1);
-            return Err(tokens.unexpected(&[at]));
-        }
+        Statement::Savepoint { .. }
+        | Statement::ReleaseSavepoint { .. }
+        | Statement::Rollback { .. } => return Err(dml_errors::Tokens::of(sql).savepoint()),
         _ => {}
     }
     let mut compiled = ddl::compile(&stmt, sql, ctas_names, &keys)

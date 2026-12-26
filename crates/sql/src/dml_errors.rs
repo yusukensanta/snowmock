@@ -125,6 +125,18 @@ impl Tokens {
         }
     }
 
+    /// `001003` for `SAVEPOINT`, `RELEASE` and `ROLLBACK [WORK] TO`, at the
+    /// first word that is wrong: Snowflake has no savepoints (recorded
+    /// 2026-12-26).
+    pub(crate) fn savepoint(&self) -> SfError {
+        let at = if self.is(0, "ROLLBACK") {
+            self.find("TO").unwrap_or(1)
+        } else {
+            0
+        };
+        self.unexpected(&[at])
+    }
+
     /// `001003` for a clause that Snowflake doesn't have, at the first of the
     /// `words` it can begin with. `OR` and `REPLACE` come right after `INSERT`,
     /// `ON` before what it is about, and the others are looked for from the end,
