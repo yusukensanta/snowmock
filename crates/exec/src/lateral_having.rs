@@ -18,10 +18,10 @@
 
 use std::sync::Arc;
 
-use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::common::{Column, DFSchemaRef, TableReference};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{Column, DFSchemaRef, TableReference, plan_err};
 use datafusion::error::Result;
-use datafusion::logical_expr::expr_rewriter::strip_outer_reference;
+use datafusion::logical_expr::expr::{Exists, InSubquery, SetComparison};
 use datafusion::logical_expr::utils::conjunction;
 use datafusion::logical_expr::{
     Distinct, Expr, Filter, Join, JoinType, LogicalPlan, Projection, Subquery, SubqueryAlias,
@@ -38,7 +38,7 @@ impl OptimizerRule for LiftConditions {
         "snowmock_lift_lateral_conditions"
     }
 
-    // A condition further down comes up when the rule reaches the new join.
+    // One SELECT at a time: the rule reaches the next one on the new join.
     fn apply_order(&self) -> Option<ApplyOrder> {
         Some(ApplyOrder::TopDown)
     }
@@ -100,7 +100,9 @@ fn parts(mut plan: &Arc<LogicalPlan>) -> Option<Parts<'_>> {
         conditions.insert(0, &filter.predicate);
         source = &filter.input;
     }
-    (!conditions.is_empty() && has_one_row(source)).then_some(Parts {
+    // Without a condition in it the engine's own rule does.
+    let conditional = !conditions.is_empty() || has_condition(source);
+    (conditional && has_one_row(source)).then_some(Parts {
         list: &projection.expr,
         conditions,
         source,
@@ -118,6 +120,44 @@ fn has_one_row(plan: &LogicalPlan) -> bool {
         LogicalPlan::Distinct(Distinct::All(input)) => has_one_row(input),
         _ => false,
     }
+}
+
+/// Whether there is a condition above the aggregate that [`has_one_row`] ends at.
+fn has_condition(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Filter(_) => true,
+        LogicalPlan::Projection(p) => has_condition(&p.input),
+        LogicalPlan::SubqueryAlias(a) => has_condition(&a.input),
+        LogicalPlan::Distinct(Distinct::All(input)) => has_condition(input),
+        _ => false,
+    }
+}
+
+/// Snowflake's `002031` for what it can't join (recorded 2026-12-25).
+fn refused<T>() -> Result<T> {
+    plan_err!("Correlated scalar subquery must be aggregated")
+}
+
+/// Fails on a subquery in `expr` that Snowflake refuses there: one that reads the row of
+/// the aggregate, whose columns are `below`, and in a condition any that isn't scalar.
+fn check(expr: &Expr, below: &DFSchemaRef, condition: bool) -> Result<()> {
+    expr.apply(|expr| {
+        let (subquery, set) = match expr {
+            Expr::ScalarSubquery(subquery) => (subquery, false),
+            Expr::Exists(Exists { subquery, .. })
+            | Expr::InSubquery(InSubquery { subquery, .. })
+            | Expr::SetComparison(SetComparison { subquery, .. }) => (subquery, true),
+            _ => return Ok(TreeNodeRecursion::Continue),
+        };
+        let reads_row = subquery.outer_ref_columns.iter().any(|outer| {
+            matches!(outer, Expr::OuterReferenceColumn(_, column) if below.has_column(column))
+        });
+        if reads_row || (condition && set) {
+            return refused();
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(())
 }
 
 fn lifted(
@@ -155,7 +195,14 @@ fn lifted(
         join.null_aware,
     )?;
 
-    let above = |expr: &Expr| above(expr.clone(), parts.source.schema(), name);
+    let below = parts.source.schema();
+    for condition in &parts.conditions {
+        check(condition, below, true)?;
+    }
+    for expr in parts.list {
+        check(expr, below, false)?;
+    }
+    let above = |expr: &Expr| above(expr.clone(), below, join.left.schema(), name);
     let conditions = parts.conditions.iter().map(|condition| above(condition));
     let conditions = conjunction(conditions.collect::<Result<Vec<_>>>()?);
     let mut plan = Arc::new(LogicalPlan::Join(joined));
@@ -187,16 +234,28 @@ fn lifted(
 }
 
 /// `expr`, from above a plan with the columns `below`, as one above the join: the outer
-/// row's columns are at hand there, and those of the plan have the table `name`.
-fn above(expr: Expr, below: &DFSchemaRef, name: &TableReference) -> Result<Expr> {
-    let renamed = expr.transform_up(|expr| {
+/// row's columns are those of `left` there, and those of the plan have the table `name`.
+///
+/// # Errors
+/// `002031` for a column of a query further out.
+fn above(
+    expr: Expr,
+    below: &DFSchemaRef,
+    left: &DFSchemaRef,
+    name: &TableReference,
+) -> Result<Expr> {
+    let moved = expr.transform_up(|expr| {
         Ok(match &expr {
             Expr::Column(column) if below.has_column(column) => {
                 let column = Column::new(Some(name.clone()), column.name.clone());
                 Transformed::yes(Expr::Column(column))
             }
+            Expr::OuterReferenceColumn(_, column) if left.has_column(column) => {
+                Transformed::yes(Expr::Column(column.clone()))
+            }
+            Expr::OuterReferenceColumn(..) => return refused(),
             _ => Transformed::no(expr),
         })
     })?;
-    Ok(strip_outer_reference(renamed.data))
+    Ok(moved.data)
 }
