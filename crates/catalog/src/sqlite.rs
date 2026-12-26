@@ -1345,6 +1345,13 @@ impl MetadataStore for SqliteStore {
         .map_err(|e| sql_err(&e))
     }
 
+    fn set_grants_on(&self, key: &ObjectKey, grants: Vec<Grant>) -> SfResult<()> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        change_grants(&tx, |g| grant::set_on(g, key, grants))?;
+        tx.commit().map_err(|e| sql_err(&e))
+    }
+
     fn grant(&self, grants: Vec<Grant>) -> SfResult<()> {
         let mut conn = self.conn()?;
         let tx = conn.transaction().map_err(|e| sql_err(&e))?;

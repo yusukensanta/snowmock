@@ -6,6 +6,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use snowmock_core::Value;
 
+use crate::data_exec::CHANGE_ATTEMPTS;
 use crate::stage_exec::tests::Fixture;
 
 type Change = Box<dyn FnOnce() + Send>;
@@ -491,4 +492,136 @@ fn a_rollback_finds_a_table_that_was_renamed_away_and_back() {
     other.then("alter table race_old rename to race_away_and_back");
     f.then("rollback");
     assert_eq!(ids(&f, "RACE_AWAY_AND_BACK"), [["1"], ["2"]]);
+}
+
+/// What another session's `COPY` has loaded meanwhile is not loaded again
+/// (#558). The second statement answers as if it had run after the first
+/// (recorded 2026-12-26).
+#[test]
+fn a_copy_does_not_load_what_another_one_loaded_meanwhile() {
+    let done = Value::text("Copy executed with 0 files processed.");
+    for (options, from, looks) in [
+        ("", "@s", 0),
+        ("", "@s", 1),
+        ("", "(select $1 + 0 from @s)", 1),
+        ("purge = true", "@s", 1),
+        ("on_error = continue", "@s", 0),
+        ("on_error = continue", "@s", 1),
+    ] {
+        let f = fixture("RACE_TWICE");
+        f.put("put file:///tmp/r.csv @s", "r.csv", "5\n6\n");
+        let copy = format!("copy into race_twice from {from} {options}");
+        let row = race(&f, "RACE_TWICE", looks, &[&copy], &copy);
+        assert_eq!(row, std::slice::from_ref(&done), "{copy} {looks}");
+        let rows = [["1"], ["2"], ["5"], ["6"]];
+        assert_eq!(ids(&f, "RACE_TWICE"), rows, "{copy} {looks}");
+    }
+}
+
+/// The first statement removed the file before the second one read it.
+#[test]
+fn a_copy_finds_that_another_one_purged_its_file() {
+    for options in ["", "on_error = continue"] {
+        let f = fixture("RACE_PURGED");
+        f.put("put file:///tmp/r.csv @s", "r.csv", "5\n6\n");
+        let other = format!("copy into race_purged from @s purge = true {options}");
+        let copy = format!("copy into race_purged from @s {options}");
+        let row = race(&f, "RACE_PURGED:picked", 0, &[&other], &copy);
+        let done = Value::text("Copy executed with 0 files processed.");
+        assert_eq!(row, [done], "{options}");
+        let rows = [["1"], ["2"], ["5"], ["6"]];
+        assert_eq!(ids(&f, "RACE_PURGED"), rows, "{options}");
+    }
+}
+
+/// With `FILES`, the second statement says that it skipped the file, and it
+/// still loads the files that the other one did not.
+#[test]
+fn a_copy_starts_again_with_the_files_that_are_left() {
+    for options in ["", "on_error = continue"] {
+        let f = fixture("RACE_LEFT");
+        f.put("put file:///tmp/a.csv @s", "a.csv", "5\n");
+        f.put("put file:///tmp/b.csv @s", "b.csv", "6\n");
+        let other = format!("copy into race_left from @s files = ('a.csv') {options}");
+        let copy = format!("copy into race_left from @s files = ('a.csv', 'b.csv') {options}");
+        wait(&f, "RACE_LEFT", 1, &[&other]);
+        let rows = f.then(&copy).rows;
+        let status: Vec<_> = rows.iter().map(|r| r[1].clone()).collect();
+        let expected = [Value::text("LOADED"), Value::text("LOAD_SKIPPED")];
+        assert_eq!(status, expected, "{options}");
+        let all = [["1"], ["2"], ["5"], ["6"]];
+        assert_eq!(ids(&f, "RACE_LEFT"), all, "{options}");
+    }
+}
+
+#[test]
+fn a_forced_copy_loads_what_another_one_loaded_meanwhile() {
+    let f = fixture("RACE_FORCED");
+    f.put("put file:///tmp/r.csv @s", "r.csv", "5\n");
+    let copy = "copy into race_forced from @s force = true";
+    race(&f, "RACE_FORCED", 1, &[copy], copy);
+    assert_eq!(ids(&f, "RACE_FORCED"), [["1"], ["2"], ["5"], ["5"]]);
+}
+
+/// `RETURN_<n>_ROWS` reads files that were loaded before, too: its error is
+/// not a sign that another statement loaded one meanwhile.
+#[test]
+fn a_validation_keeps_its_error_for_a_file_that_was_loaded() {
+    let f = fixture("RACE_CHECKED");
+    f.put("put file:///tmp/r.csv @s", "r.csv", "5\nx\n");
+    f.then("copy into race_checked from @s on_error = continue");
+    let error = f.error("copy into race_checked from @s validation_mode = return_2_rows");
+    assert_eq!(error.code, "100038");
+}
+
+/// The history is that of the table the statement writes to, whatever has its
+/// old name by now.
+#[test]
+fn a_copy_starts_again_when_its_table_was_renamed() {
+    let f = fixture("RACE_MOVING");
+    f.put("put file:///tmp/r.csv @s", "r.csv", "5\n");
+    let change = [
+        "copy into race_moving from @s",
+        "alter table race_moving rename to race_moved_on",
+        "create table race_moving (id number)",
+    ];
+    let copy = "copy into race_moving from @s";
+    let row = race(&f, "RACE_MOVING", 1, &change, copy);
+    let done = Value::text("Copy executed with 0 files processed.");
+    assert_eq!(row, [done]);
+    assert_eq!(ids(&f, "RACE_MOVED_ON"), [["1"], ["2"], ["5"]]);
+    assert_eq!(ids(&f, "RACE_MOVING"), Vec::<Vec<String>>::new());
+}
+
+/// Other statements can load one file after another while a `COPY` of all of
+/// them reads.
+#[test]
+fn a_copy_starts_again_as_often_as_files_are_taken_from_it() {
+    const FILES: usize = CHANGE_ATTEMPTS + 4;
+    let f = fixture("RACE_MANY");
+    for n in 0..FILES {
+        let put = "put file:///tmp/x.csv @s";
+        f.put(put, &format!("f{n:02}.csv"), &format!("{n}\n"));
+    }
+    take_one_each_time(&f, 0, FILES - 1);
+    f.then("copy into race_many from @s");
+    waiting_changes().remove("RACE_MANY:picked");
+    let count = f.texts("select count(*)::varchar from race_many");
+    assert_eq!(count, [[(FILES + 2).to_string()]]);
+}
+
+/// Has another session load file `n` while the next attempt reads, and so on
+/// up to `last`.
+fn take_one_each_time(f: &Fixture, n: usize, last: usize) {
+    let (other, next) = (f.other_session(), f.other_session());
+    let change = move || {
+        other.then(&format!(
+            "copy into race_many from @s files = ('f{n:02}.csv')"
+        ));
+        // The other statement has looked for itself by now.
+        if n + 1 < last {
+            take_one_each_time(&next, n + 1, last);
+        }
+    };
+    waiting_changes().insert("RACE_MANY:picked".into(), (0, Box::new(change)));
 }

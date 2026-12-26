@@ -832,6 +832,19 @@ mod conformance {
                 "GR",
             )])
             .unwrap();
+        // `COPY GRANTS` puts grants in the place of those on one object.
+        let key = crate::grant::table_key("GDB", "S", "T2");
+        let on = Securable::Object(key.clone());
+        store
+            .grant(vec![granted("SELECT", on.clone(), "GR")])
+            .unwrap();
+        store
+            .set_grants_on(&key, vec![granted("INSERT", on, "GR")])
+            .unwrap();
+        assert_eq!(
+            held(store, "GR"),
+            ["USAGE on ACCOUNT", "INSERT on TABLE GDB.S.T2"]
+        );
         store.drop_table("GDB", "S", "T2").unwrap();
         assert_eq!(held(store, "GR"), ["USAGE on ACCOUNT"]);
     }

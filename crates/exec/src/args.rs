@@ -5,6 +5,7 @@ use arrow::datatypes::{DataType, Int64Type};
 use datafusion::common::ScalarValue;
 use datafusion::error::Result;
 use datafusion::logical_expr::ColumnarValue;
+use snowmock_core::SfError;
 
 /// The type in which a function that takes a string reads an argument of type
 /// `ty`. The engine casts the others to it, and [`crate::as_text`] gives those casts
@@ -20,6 +21,22 @@ pub(crate) fn text_type(ty: &DataType) -> Option<DataType> {
         ty if ty.is_integer() || ty.is_floating() => Some(DataType::Utf8),
         _ => None,
     }
+}
+
+/// `000938` or `000939`: a call of `name` with `got` arguments, where the fewest or
+/// most that it takes are `expected`.
+pub(crate) fn arity(name: &str, expected: usize, got: usize) -> SfError {
+    let (code, message) = if got < expected {
+        let what = format!("not enough arguments for function [{name}], expected");
+        ("000938", what)
+    } else {
+        let what = format!("too many arguments for function [{name}] expected");
+        ("000939", what)
+    };
+    let message = format!(
+        "SQL compilation error: error line 0 at position 0\n{message} {expected}, got {got}"
+    );
+    SfError::new(code, "22023", message)
 }
 
 /// A string argument.

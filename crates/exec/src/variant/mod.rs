@@ -38,6 +38,7 @@ mod rewrite;
 mod split_to_table;
 pub(crate) mod typed;
 
+pub(crate) use arrays::invalid_types;
 pub(crate) use functions::SCALAR;
 use std::sync::Arc;
 
