@@ -426,6 +426,11 @@ mod tests {
         f.then("drop schema sc");
         f.then("create schema sc");
         assert_eq!(code(&f, "select * from sc.a"), "002003");
+        f.then("create temporary table sc.b (y int)");
+        f.then("drop schema sc");
+        f.then("create schema sc");
+        f.then("create view sc.b as select 1 a");
+        assert_eq!(code(&f, "truncate table sc.b"), "002203");
         f.then("create temporary table sc.a (y int)");
         assert_eq!(f.texts("select * from sc.a").len(), 0);
         assert_eq!(
