@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use snowmock_catalog::constraint::Renamed;
 use snowmock_catalog::grant::{self, Securable};
+use snowmock_catalog::sequence;
 use snowmock_catalog::{
     CatalogObject, CreateMode, Created, Database, LoadedFile, MetadataStore, ObjectKey,
     PartitionMeta, Schema, Table,
@@ -93,7 +94,8 @@ impl Change {
 }
 
 /// A table's name, and when it was created: a table of the same name that was
-/// made later is another table.
+/// made later is another table. A table that is renamed keeps its time, and
+/// there is one entry for it, under the name it had at the last change.
 type TableKey = ([String; 3], Timestamp);
 
 fn table_key((database, schema, name): (&str, &str, &str), created_on: Timestamp) -> TableKey {
@@ -176,11 +178,17 @@ impl Transaction {
         let _writes = Writes::hold()?;
         let mut kept = Vec::new();
         for (([d, s, t], created_on), change) in changes {
-            let table = (d.as_str(), s.as_str(), t.as_str());
-            // A table that is gone, or another one of its name, is left alone.
-            if store.table(&d, &s, &t)?.map(|found| found.created_on) != Some(created_on) {
+            // It can have been renamed. A table that is gone, or another one
+            // of its name, is left alone.
+            let written = (d.as_str(), s.as_str(), t.as_str());
+            let Some(found) = sequence::table_now(store, written, created_on)? else {
+                if hidden(store, created_on)? {
+                    kept.push(format!("{d}.{s}.{t}"));
+                }
                 continue;
-            }
+            };
+            let (d, s, t) = (found.database, found.schema, found.name);
+            let table = (d.as_str(), s.as_str(), t.as_str());
             let current = store.partitions(table)?;
             // Another session rewrote partitions this transaction wrote: its
             // rows and this transaction's are in one partition now, and no
@@ -214,15 +222,30 @@ impl Transaction {
                 store.record_loads(table, left)?;
             }
         }
+        // Where a table had two entries, both are under its present name.
+        kept.dedup();
         if kept.is_empty() {
             return Ok(());
         }
         Err(SfError::not_supported(format!(
-            "ROLLBACK of changes to {} after another session changed the same rows; \
-             the transaction has ended and these changes are kept",
+            "ROLLBACK of changes to {} after another session changed the same rows \
+             or hid the table behind a temporary one; the transaction has ended and \
+             these changes are kept",
             kept.join(", ")
         )))
     }
+}
+
+/// Whether a temporary table of the session hides the table made at
+/// `created_on`.
+fn hidden(store: &dyn MetadataStore, created_on: Timestamp) -> SfResult<bool> {
+    for database in store.databases()? {
+        let hidden = store.hidden_tables(&database.name)?;
+        if hidden.iter().any(|(t, _)| t.created_on == created_on) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The metadata store as a session's statements see it: every call goes to
@@ -267,6 +290,25 @@ impl<'a> Recording<'a> {
         Ok(self.temporary.tables.of(self.inner, table)?.is_some())
     }
 
+    /// Moves the changes of the table of `key` to that name, if they are under
+    /// one that it had before it was renamed.
+    fn follow(&self, changes: &mut BTreeMap<TableKey, Change>, key: &TableKey) -> SfResult<()> {
+        let made = |(_, created_on): &&TableKey| *created_on == key.1;
+        let same: Vec<TableKey> = changes.keys().filter(made).cloned().collect();
+        for old in same {
+            let [d, s, t] = &old.0;
+            // Still at its name: another table that was made at the same time.
+            if self.table(d, s, t)?.map(|found| found.created_on) == Some(old.1) {
+                continue;
+            }
+            if let Some(change) = changes.remove(&old) {
+                changes.insert(key.clone(), change);
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Runs `change`, which changes the partitions of `table`, and remembers
     /// the table's lists around it. `loaded` are files it records as loaded.
     fn changing<T>(
@@ -293,15 +335,17 @@ impl<'a> Recording<'a> {
         let after = store.partitions(table)?;
         let mut changes = self.txn.changes.lock().map_err(|_| poisoned())?;
         if let Some(changes) = changes.as_mut() {
-            let entry = changes
-                .entry(table_key(table, created_on))
-                .or_insert_with(|| Change {
-                    before: before.clone(),
-                    added: Vec::new(),
-                    removed: Vec::new(),
-                    loaded: Vec::new(),
-                    emptied: None,
-                });
+            let key = table_key(table, created_on);
+            if !changes.contains_key(&key) {
+                self.follow(changes, &key)?;
+            }
+            let entry = changes.entry(key).or_insert_with(|| Change {
+                before: before.clone(),
+                added: Vec::new(),
+                removed: Vec::new(),
+                loaded: Vec::new(),
+                emptied: None,
+            });
             entry.add(&before, &after);
             entry.loaded.extend_from_slice(loaded);
         }
@@ -845,6 +889,100 @@ mod tests {
         f.run_as(&other, "insert into t values (9, 'new')");
         f.run("rollback");
         assert_eq!(f.ids(), ["9"]);
+    }
+
+    /// All that a transaction did to a table is undone together, whatever
+    /// names the table has had meanwhile (#574).
+    #[test]
+    fn rollback_follows_a_table_that_is_renamed() {
+        let f = Fixture::new();
+        let other = Fixture::login(&f.svc);
+        // A clock that stands still gives every table the same time.
+        f.clock.advance_micros(1);
+        f.run("create table a (id number)");
+        f.run("insert into a values (1), (2)");
+        let ids = |f: &Fixture, t: &str| f.run(&format!("select id from {t} order by id"));
+        // Renamed once, with and without a change under the new name, and
+        // there and back.
+        for (renames, last) in [
+            (&["a to b"][..], Some("insert into b values (4)")),
+            (&["a to b"], None),
+            (&["a to b", "b to a"], None),
+            (&["a to b", "b to c"], Some("delete from c where id = 1")),
+        ] {
+            f.run("begin");
+            f.run("insert into a values (3)");
+            f.run("delete from a where id = 2");
+            let change = |rename: &'static str| {
+                let (from, to) = rename.split_once(" to ").unwrap();
+                f.run_as(&other, &format!("alter table {from} rename to {to}"));
+                to
+            };
+            let mut name = change(renames[0]);
+            if let Some(sql) = last.filter(|_| renames.len() == 1) {
+                f.run(sql);
+            }
+            if let Some(rename) = renames.get(1) {
+                if name == "b" {
+                    f.run("insert into b values (5)");
+                }
+                name = change(rename);
+                if let Some(sql) = last {
+                    f.run(sql);
+                }
+            }
+            f.run("rollback");
+            assert_eq!(ids(&f, name), [["1"], ["2"]], "{renames:?} {last:?}");
+            if name != "a" {
+                f.run_as(&other, &format!("alter table {name} rename to a"));
+            }
+        }
+        // Another table that has the old name is left alone.
+        f.run("begin");
+        f.run("insert into a values (3)");
+        f.run_as(&other, "alter table a rename to b");
+        f.clock.advance_micros(1);
+        f.run_as(&other, "create table a (id number)");
+        f.run("insert into a values (9)");
+        f.run("rollback");
+        assert_eq!(ids(&f, "b"), [["1"], ["2"]]);
+        assert_eq!(ids(&f, "a"), Vec::<Vec<String>>::new());
+    }
+
+    /// A table that a temporary one hides can't be reached: that is an error,
+    /// not a change left behind without one.
+    #[test]
+    fn rollback_says_that_a_hidden_table_keeps_its_changes() {
+        let f = Fixture::new();
+        let other = Fixture::login(&f.svc);
+        f.clock.advance_micros(1);
+        f.run("create table a (id number)");
+        f.run("begin");
+        f.run("insert into a values (3)");
+        f.clock.advance_micros(1);
+        f.run("create temporary table b (id number)");
+        // Creating the table committed; a new transaction.
+        f.run("begin");
+        f.run("insert into a values (4)");
+        f.run_as(&other, "alter table a rename to b");
+        assert_eq!(f.error("rollback").code, "SNOWMOCK-0001");
+    }
+
+    /// The files a transaction loaded leave the history of the renamed table.
+    #[test]
+    fn rollback_forgets_the_loads_of_a_renamed_table() {
+        let f = crate::stage_exec::tests::Fixture::new();
+        let other = f.other_session();
+        f.put("put file:///tmp/a.csv @s", "a.csv", "1,a\n");
+        f.put("put file:///tmp/b.csv @s", "b.csv", "2,b\n");
+        f.then("begin");
+        f.then("copy into t from @s files = ('a.csv')");
+        other.then("alter table t rename to u");
+        f.then("copy into u from @s files = ('b.csv')");
+        other.then("alter table u rename to v");
+        f.then("rollback");
+        let rows = f.then("copy into v from @s").rows;
+        assert_eq!(rows.len(), 2, "both files load again");
     }
 
     #[test]
