@@ -185,6 +185,12 @@ fn rewritten(agg: Aggregate) -> Result<LogicalPlan> {
     if !changed {
         return Ok(LogicalPlan::Aggregate(agg));
     }
+    restored(agg, calls, &outs)
+}
+
+/// `agg` with `calls` for its aggregates, under a projection that gives its
+/// columns back as `outs` says.
+fn restored(agg: Aggregate, calls: Vec<Expr>, outs: &[Out]) -> Result<LogicalPlan> {
     let old = agg.schema.clone();
     let groups = old.fields().len() - agg.aggr_expr.len();
     let new = Aggregate::try_new(agg.input, agg.group_expr, calls)?;
