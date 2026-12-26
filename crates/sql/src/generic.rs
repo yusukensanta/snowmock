@@ -221,7 +221,7 @@ impl<'a> Cursor<'a> {
     /// The text from the current token to the last one, exactly as written:
     /// cut from the statement, never written out again from the tokens, which
     /// have lost the quoting and the escapes of every string literal.
-    fn written_text(&self) -> String {
+    pub(crate) fn written_text(&self) -> String {
         let (Some(first), Some(last)) = (
             self.idx.get(self.pos).and_then(|&i| self.spans.get(i)),
             self.idx.last().and_then(|&i| self.spans.get(i)),
@@ -734,6 +734,14 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             Arguments::default()
         };
         let signature = arguments.types;
+        let copy_grants = ty.name != "SEQUENCE" && has_copy_grants(c.clone());
+        if copy_grants && !or_replace {
+            return Err(crate::ddl::no_grants_source(if ty.signature {
+                " Please use OR REPLACE"
+            } else {
+                ""
+            }));
+        }
         let mut properties = if ty.name == "SEQUENCE" {
             sequence_options(c, false)?
         } else {
@@ -758,7 +766,7 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
                 c.rest_text()
             }
         });
-        Ok(Compiled::CreateObject {
+        let create = Compiled::CreateObject {
             ty,
             name: obj,
             signature,
@@ -766,8 +774,35 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             comment,
             properties,
             definition,
+        };
+        Ok(if copy_grants {
+            Compiled::CopyGrants(Box::new(create))
+        } else {
+            create
         })
     })())
+}
+
+/// Whether the words `COPY GRANTS` stand among a definition's clauses: outside
+/// brackets and before its `AS`.
+fn has_copy_grants(mut c: Cursor<'_>) -> bool {
+    let mut depth = 0_usize;
+    loop {
+        if depth == 0 {
+            match c.word_at(0).as_deref() {
+                Some("COPY") if c.word_at(1).as_deref() == Some("GRANTS") => return true,
+                // An alert has no `AS`: its action follows `THEN`.
+                Some("AS" | "THEN") => return false,
+                _ => {}
+            }
+        }
+        match c.next() {
+            Some(Token::LParen) => depth += 1,
+            Some(Token::RParen) => depth = depth.saturating_sub(1),
+            Some(_) => {}
+            None => return false,
+        }
+    }
 }
 
 /// A name in a view's column list, and its comment.
@@ -937,6 +972,9 @@ fn alter_constraint(c: &Cursor<'_>) -> Option<SfResult<Compiled>> {
 fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     if let Some(altered) = rename_constraint(c).or_else(|| alter_constraint(c)) {
         return Some(altered);
+    }
+    if let Some(altered) = crate::cluster::alter_table(c) {
+        return Some(Ok(altered));
     }
     if let Some(commented) = comment::alter_table(c) {
         return Some(Ok(commented));
@@ -1374,7 +1412,11 @@ fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
 /// generic object type.
 /// `compiled` with the statement's text, when it creates a view.
 fn with_text(mut compiled: Compiled, sql: &str) -> Compiled {
-    if let Compiled::CreateObject { ty, properties, .. } = &mut compiled
+    let create = match &mut compiled {
+        Compiled::CopyGrants(inner) => inner.as_mut(),
+        other => other,
+    };
+    if let Compiled::CreateObject { ty, properties, .. } = create
         && ty.name == "VIEW"
     {
         properties.insert(typed::TEXT.to_string(), sql.trim().to_string());

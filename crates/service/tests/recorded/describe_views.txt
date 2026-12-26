@@ -110,15 +110,6 @@ VA VARIANT null
 BI BINARY(10) null
 F FLOAT null
 T TIME(9) null
-snowmock: ID NUMBER(38,0) not null
-V VARCHAR(20) null
-N NUMBER(10,2) null
-B BOOLEAN null
-D DATE null
-TS TIMESTAMP_NTZ(3) null
-VA VARIANT null
-BI BINARY(10) null
-T TIME(9) null
 
 > drop table dt
 [{"status":"DT successfully dropped."}]
@@ -126,9 +117,6 @@ T TIME(9) null
 > describe table dv2
 A NUMBER(38,0) null comment ca
 B VARCHAR(21) null
-snowmock: ERR 2037 42601 SQL compilation error:
-Failure during expansion of view 'DV2': SQL compilation error:
-Object '~DT' does not exist or not authorized.
 
 > create or replace table nn(id int not null, k int not null, b boolean not null)
 ok

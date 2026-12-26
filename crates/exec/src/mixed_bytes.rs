@@ -341,7 +341,7 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
                 "coalesce" | "nvl" | "nullif" | "greatest" | "least" => same_kind(args, schema),
                 // The first argument is only looked at for being NULL.
                 "nvl2" => same_kind(args.iter().skip(1), schema),
-                name @ ("concat" | "concat_ws") => {
+                name @ ("concat" | "concat_ws" | "startswith" | "endswith" | "contains") => {
                     let args: Vec<_> = args.iter().collect();
                     no_mix(&name.to_uppercase(), &args, schema)
                 }
