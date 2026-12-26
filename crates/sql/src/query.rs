@@ -729,10 +729,10 @@ fn read_texts_of_values(factor: &mut TableFactor) {
 /// Whether `cell` is a call of `CURRENT_DATE` or `TO_DATE`, which give a `DATE`
 /// whatever their arguments are.
 fn is_date_call(cell: &Expr) -> bool {
-    let Expr::Function(call) = cell else {
+    let Expr::Function(function) = cell else {
         return false;
     };
-    let [part] = call.name.0.as_slice() else {
+    let [part] = function.name.0.as_slice() else {
         return false;
     };
     part.as_ident().is_some_and(|name| {
