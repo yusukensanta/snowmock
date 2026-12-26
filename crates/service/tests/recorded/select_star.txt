@@ -269,3 +269,15 @@ snowmock: ERR SNOWMOCK-0001
 
 > SELECT * EXCLUDE x FROM ~a1 a, LATERAL (SELECT * FROM (SELECT MAX(id) k FROM ~a2 b WHERE b.id = a.id)) ORDER BY 1
 [{"ID":1,"K":1},{"ID":2,"K":null}]
+
+> SELECT * EXCLUDE (nope) FROM ~a1 JOIN ~a2 USING (id)
+ERR 1431 42601 SQL compilation error:
+column 'NOPE' does not exist
+
+> SELECT * EXCLUDE (nope) FROM ~a1 a NATURAL JOIN ~a2 b
+ERR 1431 42601 SQL compilation error:
+column 'NOPE' does not exist
+
+> SELECT * REPLACE (1 AS nope) FROM ~a1 JOIN ~a2 USING (id)
+ERR 1431 42601 SQL compilation error:
+column 'NOPE' does not exist
