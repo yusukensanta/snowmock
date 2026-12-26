@@ -2691,12 +2691,17 @@ pub(crate) fn transaction(
         | Compiled::CreateTableAs { .. }
         | Compiled::CreateTableLike { .. }
         | Compiled::CreateTableClone { .. }
+        | Compiled::CloneSchema(_)
+        | Compiled::CloneDatabase(_)
         | Compiled::CreateObject { .. }
         | Compiled::AlterTable { .. }
         | Compiled::AlterObject { .. }
         | Compiled::Drop { .. }
         | Compiled::DropObject { .. }
         | Compiled::UndropObject { .. }
+        | Compiled::UndropTable(_)
+        | Compiled::UndropSchema(_)
+        | Compiled::UndropDatabase(_)
         | Compiled::Truncate { .. } => {
             txn.commit()?;
             Ok(None)

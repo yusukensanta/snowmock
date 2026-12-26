@@ -93,6 +93,12 @@ impl AggregateUDFImpl for Median {
         {
             return Ok(vec![DataType::Utf8]);
         }
+        // The engine's median of integers is a `FLOAT`, Snowflake's a `NUMBER` (#644).
+        if let [ty] = types
+            && ty.is_integer()
+        {
+            return Ok(vec![DataType::Decimal128(MAX_PRECISION, 0)]);
+        }
         coerced(&self.engine, types)
     }
 

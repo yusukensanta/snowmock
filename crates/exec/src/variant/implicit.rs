@@ -606,7 +606,7 @@ fn of_one_kind(args: &[Expr], schema: &DFSchema) -> Result<bool> {
 
 /// A `CASE` over semi-structured values: its results of one type, and
 /// `CASE v WHEN x` as `CASE WHEN v = x`.
-fn case(mut case: Case, schema: &DFSchema) -> Result<Case> {
+pub(crate) fn case(mut case: Case, schema: &DFSchema) -> Result<Case> {
     let compared = case.expr.as_deref().is_some_and(|operand| {
         semi(operand, schema).is_some()
             || case

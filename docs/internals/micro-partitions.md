@@ -71,7 +71,7 @@ This holds for `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE`, `COPY`
 
 ## Differences
 
-- What a statement writes to a table that was dropped or replaced meanwhile is lost. On Snowflake it is in the dropped table, and `UNDROP` shows it; snowmock has no `UNDROP TABLE`.
+- What a statement writes to a table that was dropped or replaced meanwhile is lost. On Snowflake it is in the dropped table, and `UNDROP TABLE` shows it; here `UNDROP TABLE` brings the table back without it.
 - A statement fails with `SNOWMOCK-0001` and writes nothing when its table was renamed meanwhile to the name of a temporary table of the session.
 - An `INSERT OVERWRITE` that reads its table through a view can lose a row in a rare case: another session changes and renames the table and replaces the view by one that reads the new name, so that the statement starts again, and then a row is added while it runs the second time.
 - **While it waits**, a large statement keeps what it compiled, beside the three whose turn it is ([statement limits](statement-limits.md)). Under a stream of inserts a statement computes 16 times, and takes identity values each time.
