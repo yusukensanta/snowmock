@@ -107,6 +107,13 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - Precision and scale are 38 and 0, or constants: a whole number (`3.0` counts) from 1 to 38 and from 0 to the smaller of the precision and 37 (`001015`, `001016`, `001854`, `001855`). A precision of 0 is taken too, and only 0 fits it.
   - `TO_NUMBER` takes a string, a number, a boolean, a `VARIANT` and `NULL`; `TO_DOUBLE` takes no boolean, though one in a `VARIANT`. Anything else is `001007`.
   - `TRY_TO_…` takes a string, or a value that already has the target type: `TRY_TO_NUMBER(n)` of a `NUMBER(38,0)` and `TRY_TO_DOUBLE(f)` of a `FLOAT` are the value. Another type is `001065`, which names `TRY_CAST`, a literal `NULL` included. `TRY_CAST` follows the same rule.
+- A second argument that is a string is a number format, and the value has to be a string then (`001045`); the precision and scale follow it (recorded 2026-12-26, #650; `crates/service/tests/recorded/number_formats.lst`).
+  - `9` is a digit and `0` one from which on every digit is required: `'0999'` takes `0012` and not `012`. At least one digit stands before the point. After the point, digits are required up to the last `0` (`'999.00'` takes `1.20`, not `1.2`), and the point may be missing if none is.
+  - `,` or `G` may be left out, but stands where the format has it, counted from the point. `.` or `D` is the point.
+  - `$` has to be there. Without `S` or `MI`, a sign comes before everything (`-$5`). `S` requires a sign and `MI` allows a minus, where they are written. Spaces around the number, and after a sign or `$` before it, are skipped; a space in the format asks for one in the text.
+  - `%` divides by 100. `B` reads a blank text as 0. `FM` has no effect on reading. `"text"` and `- : ; / ( )` stand for themselves.
+  - `TM9` reads a plain number of any length and `TME` one with an exponent, as `EEEE` asks for in a digit format. `X` and `0` are hexadecimal digits, not for `FLOAT`; 32 `F`s are -1.
+  - A text that doesn't fit the format is `100140`, a bad format `100137`; `TRY_` gives NULL for both. A number with more digits than the precision is `100039`, but `100140` if it doesn't fit the bytes that the precision is stored in (`1000` at precision 2).
 - Some texts are numbers that look like none (recorded 2026-12-26). As a `NUMBER`, a text without a digit before the exponent is 0 (`'.'`, `'-.'`, `'e3'`, `'.e5'`), and an exponent may lack its digits (`'1e'` and `'1e+'` are 1, `'1e-'` and `'e+'` are none). A `FLOAT` also reads hexadecimal (`'0x1A'`, `'-0X1a.8'`, `'0x1p3'`; no `+` before `0x`) and one `d` or `f` after the digits (`'1.5f'`). A value that `INSERT` or `COPY` stores in a `FLOAT` column can be hexadecimal but has no suffix.
 - A `FLOAT` is cast to `NUMBER` from its exact binary value, half away from zero: `2.675::FLOAT` is a little less than it looks and gives `2.67`, `0.1::FLOAT::NUMBER(38,20)` is `0.10000000000000000555`.
 - `TIMESTAMP_TZ` keeps the offset it is written with (recorded 2026-12-19, #214). `'2024-01-02 03:04:05 +01:00'::TIMESTAMP_TZ` is that wall time at `+01:00`, and drivers see it with that offset. A string without an offset, a date and a `TIMESTAMP_NTZ` are a wall clock in the session's zone and take its offset at that time, and a `TIMESTAMP_LTZ` keeps its instant and takes the offset then (recorded 2026-12-26, #575). A time that the clocks skip keeps its wall clock in a string (`2024-03-10 02:30:00 -0700` in Los Angeles) and moves on an hour from a `TIMESTAMP_NTZ` (`03:30:00 -0700`); a repeated one is the earlier. Comparisons, joins, `ORDER BY`, `GROUP BY`, `DISTINCT` and `PARTITION BY` go by the instant, whatever the offsets are, and a value without an offset beside one is in the session's zone (a `DATE` is its midnight). A `TIMESTAMP_TZ` cast on to `TIMESTAMP_TZ(n)` keeps its offset; to `TIMESTAMP_NTZ` it keeps the wall time, to `TIMESTAMP_LTZ` the instant. `TRY_CAST('x' AS TIMESTAMP_TZ)` is NULL.
@@ -197,6 +204,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 - A cast to `TIMESTAMP_TZ(n)` becomes `snowmock_timestamp_tz(x, n, try)` (`snowmock-sql`, `timestamp_tz_cast`; `snowmock-exec`, `timestamp_tz.rs`), because the engine's cast to a timestamp drops an offset. The function reads the string, date or timestamp itself and returns a struct of the UTC instant and the offset in minutes, which the result conversion reads as `Value::TimestampTz` and `TIMESTAMP_TZ(n)`. The wire form is the instant, a space, and the offset plus 1440 (`snowmock-protocol`, `encode.rs`).
 - `TO_NUMBER`, `TO_DOUBLE` and the `TRY_` forms (`to_number.rs`) check their arguments while the query is planned and become the cast or `TryCast`, so everything below holds for them.
 - The engine's cast reads fewer texts and rounds a `FLOAT` after multiplying it. After the implied casts are added, `as_text.rs` puts `snowmock_number_text` inside each cast of a string to a number, which writes such a text as the engine reads it, and replaces each cast of a `FLOAT` to `NUMBER` with `snowmock_float_to_number` (`number_text.rs`). `INSERT`, `UPDATE`, `MERGE` and `COPY` do the same to the values they store (`ltz.rs`, `convert`).
+- With a format, the call is `snowmock_parse_number` (`number_format.rs`), which reads the format of each row.
 - `snowmock-exec` (`cast.rs`) reads a failed cast's Arrow error text back into Snowflake's code, SQLSTATE and message.
 
 ## Differences
@@ -284,7 +292,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 - Of the functions with a format string (#355):
   - A `%` in a format to write fails with `SNOWMOCK-0001`. Snowflake writes `%-y` for `%Y` and `%-y-03` for `%Y-%m`.
   - Snowflake leaves `FF9` empty for `1969-12-31 23:59:59.999999999`, though not `FF3` (recorded once); snowmock writes the digits.
-  - Number formats (`TO_CHAR(12.5, '999.99')`), `TO_TIMESTAMP(1.5, 3)` and `TO_TIMESTAMP_TZ` of a number fail with `SNOWMOCK-0001`.
+  - Writing with a number format (`TO_CHAR(12.5, '999.99')`), `TO_TIMESTAMP(1.5, 3)` and `TO_TIMESTAMP_TZ` of a number fail with `SNOWMOCK-0001`.
   - `TRY_TO_DATE(NULL)` is `NULL`; Snowflake rejects the literal (`001065`).
   - `TWO_DIGIT_CENTURY_START` has no effect.
   - In a `VALUES` list with one row, `TO_TIMESTAMP(5)` and `5.5::TIMESTAMP_NTZ` have scale 9, where Snowflake gives 0 and 1 (recorded). `002023` names scale 9 for such a cell, too.
@@ -293,7 +301,8 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - An offset of a day or more, such as `+99`, is kept as on Snowflake, but the Python connector can't show it.
   - The call in the messages of `001007` is as the engine prints it.
 - `COPY INTO` writes a `FLOAT`, a time or a timestamp of a Parquet file into a `VARCHAR` column with every digit (`load.rs`). What Snowflake stores there is not recorded.
-- Of `TO_NUMBER`, `TO_DOUBLE` and the `TRY_` forms (#650): a format, and a precision of 0, are `SNOWMOCK-0001`. The messages of `001007`, `001015` and `001016` show an expression as the engine prints it.
+- Of the number formats, what isn't recorded is `SNOWMOCK-0001`: text or punctuation between the digits (`'99-99'`, `'9 9'`), `$` before `S` or `MI`, a sign beside a literal, a literal in another case than the text's, a separator first or after the point, and other punctuation. `TO_CHAR` takes no number format yet.
+- Of `TO_NUMBER`, `TO_DOUBLE` and the `TRY_` forms (#650): a precision of 0 is `SNOWMOCK-0001`. The messages of `001007`, `001015` and `001016` show an expression as the engine prints it.
 - A boolean cast to `NUMBER` as written (`TRUE::NUMBER`, `TRY_CAST(TRUE AS NUMBER)`) is `SNOWMOCK-0001`; Snowflake gives 1, and `001065` for `TRY_CAST`. `TO_NUMBER(TRUE)` works.
 - A filter on a `FLOAT` column cast to `NUMBER` reads every micro-partition: the statistics would be rounded as the engine rounds, which isn't Snowflake's way. A `FLOAT` in a `VARIANT` is still rounded from its decimal text.
 - `'1e40'::NUMBER` is `100039`, where Snowflake has `100038`. A `VARIANT` that doesn't fit `NUMBER(p,s)`, or holds a string that doesn't, fails with `100039`; Snowflake has `100046` (`type FIXED`) for a number and `100071` for a string.

@@ -763,9 +763,9 @@ fn tried_call(mut call: ScalarFunction, schema: &DFSchema) -> Result<Transformed
         let text = call.args.remove(0);
         return Ok(Transformed::yes(crate::to_boolean::words(text, true)));
     }
-    // Its second argument says whether it is `TRY_CAST`, which is tried already.
-    if call.func.name() == crate::number_text::FLOAT
-        && let [_, try_] = call.args.as_mut_slice()
+    // Their last argument says whether they are tried already, as `TRY_CAST` is.
+    if [crate::number_text::FLOAT, crate::number_format::NAME].contains(&call.func.name())
+        && let Some(try_) = call.args.last_mut()
         && *try_ == datafusion::logical_expr::lit(false)
     {
         *try_ = datafusion::logical_expr::lit(true);
@@ -855,7 +855,8 @@ fn is_strict(name: &str) -> bool {
         || FUNCTIONS.iter().any(|f| f.0 == name)
 }
 
-const STRICT: [&str; 34] = [
+const STRICT: [&str; 35] = [
+    crate::number_format::NAME,
     crate::number_text::FLOAT,
     float_step::CEIL,
     float_step::FLOOR,
@@ -1586,6 +1587,10 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         // As the casts of a text or a `FLOAT` that they stand for.
         "snowmock_to_boolean" => Class::Number,
         "snowmock_float_to_number" => match literal(1) {
+            Some(ScalarValue::Boolean(Some(true))) => Class::Plain,
+            _ => Class::Number,
+        },
+        "snowmock_parse_number" => match literal(2) {
             Some(ScalarValue::Boolean(Some(true))) => Class::Plain,
             _ => Class::Number,
         },
