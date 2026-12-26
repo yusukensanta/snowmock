@@ -1026,6 +1026,10 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
         return compile(&rest?);
     }
     if let Some(compiled) = without_parser(sql) {
+        // The query of an unload is read apart from the others (#790).
+        if matches!(compiled, Ok(Compiled::Unload(_))) {
+            dml_errors::Tokens::check_null_treatment(sql)?;
+        }
         return compiled;
     }
     let written = sql;

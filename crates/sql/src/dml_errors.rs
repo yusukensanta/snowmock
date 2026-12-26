@@ -512,6 +512,14 @@ mod tests {
                 "line 1 at position 17",
                 "line 1 at position 29",
             ),
+            // The query of an unload, whose places count from the `COPY`
+            // (recorded, #790).
+            (
+                "COPY INTO @s/a FROM (SELECT LAG(x IGNORE NULLS) OVER (ORDER BY x) FROM t)",
+                "IGNORE",
+                "line 1 at position 34",
+                "line 1 at position 46",
+            ),
             (
                 "SELECT\n  lag(x   ignore nulls) OVER (ORDER BY x)\nFROM t",
                 "ignore",
