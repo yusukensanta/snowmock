@@ -286,7 +286,7 @@ jobs:
           SNOWMOCK_BIN: ${{ github.workspace }}/bin/snowmock
 
   # The official JDBC driver, unmodified, against snowmock (#480). The runner
-  # image has the JDK. The driver is 100 MB and only changes with pom.xml.
+  # image has the JDK. run.sh downloads the driver from Maven Central (100 MB).
   e2e-jdbc:
     needs: [changes, build]
     if: >-

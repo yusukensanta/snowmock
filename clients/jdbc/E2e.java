@@ -1,4 +1,5 @@
 import java.io.ByteArrayInputStream;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -12,6 +13,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
 import java.util.zip.GZIPInputStream;
+import net.snowflake.client.api.connection.DownloadStreamConfig;
+import net.snowflake.client.api.connection.SnowflakeConnection;
+import net.snowflake.client.api.connection.UploadStreamConfig;
 
 /** What an application does with the JDBC driver. Started by run.sh. */
 public class E2e {
@@ -40,6 +44,7 @@ public class E2e {
       check("PUT, LIST, COPY and GET", E2e::transfers);
       check("PUT of a pattern", E2e::pattern);
       check("PUT of a file that is staged", E2e::staged);
+      check("uploadStream and downloadStream", () -> streams(connection));
       check("error codes", E2e::errors);
     }
     Properties off = new Properties();
@@ -121,6 +126,22 @@ public class E2e {
     rows(put + " OVERWRITE = TRUE");
     statement.execute("COPY INTO t FROM @s");
     same(List.of("1|first", "2|second"), rows("select * from t order by id"));
+  }
+
+  private static void streams(Connection connection) throws Exception {
+    fresh("streams");
+    SnowflakeConnection snowflake = connection.unwrap(SnowflakeConnection.class);
+    UploadStreamConfig plain = UploadStreamConfig.builder().setCompressData(false).build();
+    // One name in two directories: neither upload may replace the other.
+    for (String name : List.of("a/x.csv", "b/x.csv")) {
+      var content = new ByteArrayInputStream(name.getBytes(StandardCharsets.UTF_8));
+      snowflake.uploadStream("@s", name, content, plain);
+    }
+    same(List.of("s/a/x.csv", "s/b/x.csv"), first(rows("LIST @s")));
+    DownloadStreamConfig asItIs = DownloadStreamConfig.builder().setDecompress(false).build();
+    try (InputStream content = snowflake.downloadStream("@s", "a/x.csv", asItIs)) {
+      same("a/x.csv", new String(content.readAllBytes(), StandardCharsets.UTF_8));
+    }
   }
 
   private static void errors() throws SQLException {

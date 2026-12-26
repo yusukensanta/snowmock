@@ -3,7 +3,7 @@
 #
 # Needs: java 17 or later, curl, python3, a built snowmock binary
 # (SNOWMOCK_BIN, default target/debug/snowmock). The driver is downloaded from
-# Maven Central once (100 MB); JDBC_VERSION tries another version.
+# Maven Central once (100 MB); JDBC_VERSION tries another 4.x.
 set -euo pipefail
 cd "$(dirname "$0")"
 

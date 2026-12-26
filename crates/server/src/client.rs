@@ -1,6 +1,6 @@
 //! Which client sent a request, for the few answers that depend on it.
 //!
-//! Every client gets the same answers, with two exceptions for drivers that
+//! Every client gets the same answers, with these exceptions for drivers that
 //! can't use what the others can:
 //!
 //! - **File transfers.** The Python connector before 5 (#480) and the JDBC
@@ -10,6 +10,11 @@
 //! - **Error codes.** A code that isn't a number makes the Python connector
 //!   before 5 raise `ValueError` and the Go driver return the error of its
 //!   conversion, so the message is lost. The JDBC driver shows it as 0.
+//!
+//! - **`AUTOCOMMIT`.** The JDBC driver can't log in without it among the
+//!   parameters of the answer. The others don't get it: with it, the Python
+//!   connector no longer commits an open transaction at the end of a `with`
+//!   block, and whether that is what happens on Snowflake isn't recorded.
 //!
 //! Drivers name themselves in the `User-Agent` of every request, so nothing
 //! has to be remembered from the login.
@@ -33,6 +38,10 @@ pub(crate) struct Client {
     pub(crate) presigned_urls: bool,
     /// Reads error codes as numbers.
     numeric_codes: bool,
+    /// The JDBC driver: reads the session's `AUTOCOMMIT` from the answers, and
+    /// asks for each upload with the file's whole name in the stage, which
+    /// can have directories (`uploadStream`).
+    pub(crate) jdbc: bool,
 }
 
 impl Client {
@@ -48,6 +57,7 @@ impl Client {
         Self {
             presigned_urls,
             numeric_codes,
+            jdbc: name == "JDBC",
         }
     }
 
@@ -101,6 +111,7 @@ mod tests {
             let expected = Client {
                 presigned_urls,
                 numeric_codes,
+                jdbc: user_agent.starts_with("JDBC"),
             };
             assert_eq!(
                 Client::from_user_agent(user_agent),

@@ -23,19 +23,25 @@ use snowmock_service::{
 const STAGE_ARRAY_BINDING_THRESHOLD: i32 = i32::MAX;
 
 /// Session parameters reported to clients. Drivers use `TIMEZONE`, the
-/// session's effective time zone, to render `TIMESTAMP_LTZ` values. The JDBC
-/// driver can't log in without `AUTOCOMMIT`.
-pub(crate) fn session_parameters(time_zone: &str, autocommit: bool) -> Vec<NameValue> {
-    vec![
+/// session's effective time zone, to render `TIMESTAMP_LTZ` values.
+pub(crate) fn session_parameters(
+    time_zone: &str,
+    autocommit: bool,
+    client: Client,
+) -> Vec<NameValue> {
+    let mut parameters = vec![
         NameValue::new("TIMEZONE", time_zone),
-        NameValue::new("AUTOCOMMIT", autocommit),
         NameValue::new("CLIENT_SESSION_KEEP_ALIVE", false),
         NameValue::new("CLIENT_SESSION_KEEP_ALIVE_HEARTBEAT_FREQUENCY", 3600),
         NameValue::new(
             "CLIENT_STAGE_ARRAY_BINDING_THRESHOLD",
             STAGE_ARRAY_BINDING_THRESHOLD,
         ),
-    ]
+    ];
+    if client.jdbc {
+        parameters.push(NameValue::new("AUTOCOMMIT", autocommit));
+    }
+    parameters
 }
 
 /// Session parameters sent at login as text, the form the service checks them
@@ -187,7 +193,7 @@ fn statement_type_id(kind: StatementKind) -> u32 {
 }
 
 /// Builds the JSON result for a finished (or described) statement.
-pub(crate) fn query_response(out: &QueryOutcome) -> QueryResponseData {
+pub(crate) fn query_response(out: &QueryOutcome, client: Client) -> QueryResponseData {
     let statement_type_id = statement_type_id(out.kind);
     let mut data = QueryResponseData::json(
         out.query_id.clone(),
@@ -205,7 +211,7 @@ pub(crate) fn query_response(out: &QueryOutcome) -> QueryResponseData {
         session_info(&out.context),
         out.finished_at.as_micros() / 1000,
     );
-    data.parameters = session_parameters(&out.time_zone, out.autocommit);
+    data.parameters = session_parameters(&out.time_zone, out.autocommit, client);
     data.number_of_binds = u32::try_from(out.bind_count).unwrap_or(u32::MAX);
     data.array_bind_supported = out.array_bind_supported;
     data
@@ -223,7 +229,9 @@ pub(crate) fn upload_response(
     client: Client,
 ) -> UploadResponseData {
     let session = session_info(&out.context);
-    let presigned_url = client.presigned_urls.then(|| upload_url(upload, base));
+    let presigned_url = client
+        .presigned_urls
+        .then(|| upload_url(upload, base, client));
     UploadResponseData {
         command: "UPLOAD".to_string(),
         src_locations: vec![upload.source.clone()],
@@ -237,7 +245,7 @@ pub(crate) fn upload_response(
         },
         query_id: out.query_id.clone(),
         statement_type_id: statement_type_id(out.kind),
-        parameters: session_parameters(&out.time_zone, out.autocommit),
+        parameters: session_parameters(&out.time_zone, out.autocommit, client),
         final_database_name: session.database_name,
         final_schema_name: session.schema_name,
         final_warehouse_name: session.warehouse_name,
@@ -270,11 +278,15 @@ fn file_url(base: &str, location: &str, name: &str) -> String {
 /// For a pattern that would leave one file of many, so it gets a URL that is
 /// not found and says why. `[` is also taken for a file's own name when there
 /// is no directory, since `a[1].csv` is a common one.
-fn upload_url(upload: &Upload, base: &str) -> String {
-    let (dir, name) = upload
-        .source
-        .rsplit_once(['/', '\\'])
-        .unwrap_or(("", &upload.source));
+fn upload_url(upload: &Upload, base: &str, client: Client) -> String {
+    let source = upload.source.as_str();
+    let drive = source.as_bytes().get(1) == Some(&b':');
+    let local = drive || source.starts_with('/') || source.contains('\\');
+    let (dir, name) = if client.jdbc && !local {
+        ("", source)
+    } else {
+        source.rsplit_once(['/', '\\']).unwrap_or(("", source))
+    };
     if name.contains(['*', '?']) || (!dir.is_empty() && name.contains('[')) {
         return format!("{base}/snowmock-needs-one-PUT-for-each-file-from-this-connector");
     }
@@ -326,7 +338,7 @@ pub(crate) fn download_response(
         }),
         query_id: out.query_id.clone(),
         statement_type_id: statement_type_id(out.kind),
-        parameters: session_parameters(&out.time_zone, out.autocommit),
+        parameters: session_parameters(&out.time_zone, out.autocommit, client),
         final_database_name: session.database_name,
         final_schema_name: session.schema_name,
         final_warehouse_name: session.warehouse_name,
