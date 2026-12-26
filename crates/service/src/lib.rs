@@ -8821,6 +8821,10 @@ mod tests {
                  select * ilike '%' from r where n > 3) select * from r",
                 &["1 11"],
             ),
+            (
+                "select y, id from (select * ilike '%' rename (x as y) from (select * from a) q)",
+                &["11 1", "12 2", "13 3"],
+            ),
             // The same rule elsewhere.
             (
                 "select id from a where id in (select k from (select id + 1 k from a) where k = a.id)",
