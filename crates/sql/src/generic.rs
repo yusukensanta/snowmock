@@ -1453,6 +1453,70 @@ fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     })())
 }
 
+/// Where a `CREATE VIEW` statement has the view's name, and its `COMMENT`
+/// clause with one blank behind it, in bytes.
+type ViewSpans = (Option<Bytes>, Option<(Bytes, String)>);
+
+/// Where something starts and ends.
+type Bytes = (usize, usize);
+
+fn view_spans(sql: &str) -> ViewSpans {
+    let Ok(tokens) = Tokenizer::new(&SnowflakeDialect {}, sql).tokenize_with_location() else {
+        return (None, None);
+    };
+    let mut rest = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+        .peekable();
+    let is = |token: &Token, word: &str| matches!(token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word));
+    if !rest.by_ref().any(|t| is(&t.token, "VIEW")) {
+        return (None, None);
+    }
+    // All three words, as a view can be called `if`.
+    let mut ahead = rest.clone();
+    if ["IF", "NOT", "EXISTS"]
+        .iter()
+        .all(|word| ahead.next().is_some_and(|t| is(&t.token, word)))
+    {
+        rest = ahead;
+    }
+    let mut name = None;
+    while let Some(part) = rest.next_if(|t| matches!(t.token, Token::Word(_))) {
+        let start = name.map_or_else(|| offset(sql, part.span.start), |(start, _)| start);
+        name = Some((start, offset(sql, part.span.end)));
+        if rest.next_if(|t| t.token == Token::Period).is_none() {
+            break;
+        }
+    }
+    let (mut depth, mut comment) = (0usize, None);
+    while let Some(token) = rest.next() {
+        match &token.token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            word if depth == 0 && is(word, "AS") => break,
+            word if depth == 0 && is(word, "COMMENT") => {
+                if rest.next_if(|t| t.token == Token::Eq).is_some()
+                    && let Some(value) = rest.next()
+                {
+                    let mut end = offset(sql, value.span.end);
+                    if sql[end..].starts_with(' ') {
+                        end += 1;
+                    }
+                    // Of another value there is no comment to write back.
+                    let text = match &value.token {
+                        Token::SingleQuotedString(text) => text.clone(),
+                        Token::DollarQuotedString(text) => text.value.clone(),
+                        _ => continue,
+                    };
+                    comment = Some(((offset(sql, token.span.start), end), text));
+                }
+            }
+            _ => {}
+        }
+    }
+    (name, comment)
+}
+
 /// Compiles generic-object DDL, or returns `None` when `sql` is not about a
 /// generic object type.
 /// `compiled` with the statement's text, when it creates a view.
@@ -1461,10 +1525,27 @@ fn with_text(mut compiled: Compiled, sql: &str) -> Compiled {
         Compiled::CopyGrants(inner) => inner.as_mut(),
         other => other,
     };
-    if let Compiled::CreateObject { ty, properties, .. } = create
+    if let Compiled::CreateObject {
+        ty,
+        properties,
+        comment,
+        ..
+    } = create
         && ty.name == "VIEW"
     {
-        properties.insert(typed::TEXT.to_string(), sql.trim().to_string());
+        let text = sql.trim();
+        let (name, clause) = view_spans(text);
+        // Also a clause behind the list of columns gives the view its comment.
+        if comment.is_none() {
+            *comment = clause.as_ref().map(|(_, value)| value.clone());
+        }
+        let clause = clause.map(|(span, _)| span);
+        for (key, span) in [(typed::TEXT_NAME, name), (typed::TEXT_COMMENT, clause)] {
+            if let Some((start, end)) = span {
+                properties.insert(key.to_string(), format!("{start}:{end}"));
+            }
+        }
+        properties.insert(typed::TEXT.to_string(), text.to_string());
     }
     compiled
 }

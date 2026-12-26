@@ -143,7 +143,6 @@ How far each Snowflake command and function is supported is tracked in `registry
 - `INFORMATION_SCHEMA` has fifteen views: `APPLICABLE_ROLES`, `ENABLED_ROLES`, `TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS`, `FUNCTIONS`, `PROCEDURES`, `TABLE_CONSTRAINTS`, `REFERENTIAL_CONSTRAINTS` and `INFORMATION_SCHEMA_CATALOG_NAME`. Any other view of Snowflake's fails with `SNOWMOCK-0001`, and so do the schema's table functions ([information-schema](internals/information-schema.md)).
   - `ENABLED_ROLES` has the session's role even if the user was never granted it, and leaves out secondary roles.
   - Of the schema's own views only these are listed, without a comment.
-  - `VIEW_DEFINITION` keeps a view's `COMMENT` clause and its first name, which Snowflake takes out or replaces.
   - Every object is shown whatever the role, and a result has no size limit.
 
 ### Storage and execution

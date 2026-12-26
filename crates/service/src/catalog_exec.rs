@@ -1205,6 +1205,7 @@ impl CatalogExec<'_> {
                 if object.key == key {
                     return Err(already_exists(&key.qualified()));
                 }
+                typed::rename_view_text(&mut object.properties, &object.key.name);
             }
             ObjectAlter::Set(props) if key.kind == sequence::KIND => {
                 sequence::alter(&mut object, props)?;
