@@ -19,6 +19,7 @@
 //! `VALUES` list passes its cells as text, so a `TIMESTAMP_LTZ` cell is written
 //! there as the column reads it.
 
+use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -57,8 +58,9 @@ use crate::lazy;
 use crate::number_text;
 use crate::plan_widths;
 use crate::session_formats::OWN_TEXT;
-use crate::timestamp_tz::is_timestamp_tz;
+use crate::timestamp_tz::{self, is_timestamp_tz};
 use crate::widths::{self, Width};
+use crate::{format_funcs, now};
 use crate::{outer_refs, random};
 
 const DAY: i128 = 86_400_000_000_000;
@@ -130,6 +132,15 @@ fn overflow() -> DataFusionError {
 /// value that doesn't convert NULL, as `TRY_CAST` does. Casts that don't
 /// depend on the zone are the engine's.
 pub(crate) fn convert(array: &ArrayRef, to: &DataType, tz: Tz, safe: bool) -> Result<ArrayRef> {
+    if is_timestamp_tz(to) {
+        timestamp_tz::from_array(array, tz, safe)
+    } else {
+        convert_plain(array, to, tz, safe)
+    }
+}
+
+/// [`convert`] to a type that the engine has.
+fn convert_plain(array: &ArrayRef, to: &DataType, tz: Tz, safe: bool) -> Result<ArrayRef> {
     let options = CastOptions {
         safe,
         ..CastOptions::default()
@@ -318,14 +329,12 @@ pub(crate) fn format_ltz(wall: i128, offset: i128) -> String {
     format!("{} {offset}", as_text::timestamp(wall))
 }
 
-/// The instant `ns` as text a column of type `to` reads.
-fn cell_text(ns: i64, to: &DataType, tz: Tz) -> Result<String> {
-    let wall = local(ns, Some(&tz)).ok_or_else(overflow)?;
+/// The date, and the time with nine fraction digits, of a wall clock.
+fn date_and_time(wall: i128) -> Result<(String, String)> {
     let days = i64::try_from(wall.div_euclid(DAY)).map_err(|_| overflow())?;
     let (year, month, day) = civil_from_days(days);
     let date = format!("{year:04}-{month:02}-{day:02}");
     let nanos = wall.rem_euclid(DAY);
-    // `HH:MM:SS` and nine fraction digits of the wall clock.
     let time = format!(
         "{:02}:{:02}:{:02}.{:09}",
         nanos / (3_600 * SECOND),
@@ -333,6 +342,13 @@ fn cell_text(ns: i64, to: &DataType, tz: Tz) -> Result<String> {
         nanos / SECOND % 60,
         nanos % SECOND
     );
+    Ok((date, time))
+}
+
+/// The instant `ns` as text a column of type `to` reads.
+fn cell_text(ns: i64, to: &DataType, tz: Tz) -> Result<String> {
+    let wall = local(ns, Some(&tz)).ok_or_else(overflow)?;
+    let (date, time) = date_and_time(wall)?;
     Ok(match to {
         DataType::Date32 => format!("{OWN_TEXT}{date}"),
         DataType::Time64(_) => format!("{OWN_TEXT}{time}"),
@@ -511,6 +527,9 @@ fn cells(array: &ArrayRef, to: &DataType, tz: Tz) -> Result<ArrayRef> {
         safe: false,
         ..CastOptions::default()
     };
+    if is_timestamp_tz(to) {
+        return tz_cells(&timestamp_tz::from_array(array, tz, false)?);
+    }
     let (ns, tz) = if is_timestamp_tz(array.data_type()) {
         // Its wall clock, which is that of the same instant in UTC.
         let wall = DataType::Timestamp(TimeUnit::Nanosecond, None);
@@ -526,6 +545,29 @@ fn cells(array: &ArrayRef, to: &DataType, tz: Tz) -> Result<ArrayRef> {
     ))
 }
 
+/// Each value of a `TIMESTAMP_TZ` column as text that such a column reads.
+fn tz_cells(array: &ArrayRef) -> Result<ArrayRef> {
+    let (instants, offsets) = timestamp_tz::parts(array.as_struct());
+    Ok(Arc::new(
+        instants
+            .iter()
+            .zip(&offsets)
+            .map(|value| {
+                let (Some(at), Some(offset)) = value else {
+                    return Ok(None);
+                };
+                let wall = i128::from(at) + i128::from(offset) * 60 * SECOND;
+                let (date, time) = date_and_time(wall)?;
+                let sign = if offset < 0 { '-' } else { '+' };
+                let (hours, minutes) = (offset.abs() / 60, offset.abs() % 60);
+                Ok(Some(format!(
+                    "{OWN_TEXT}{date} {time} {sign}{hours:02}:{minutes:02}"
+                )))
+            })
+            .collect::<Result<StringArray>>()?,
+    ))
+}
+
 /// Whether any column or expression of `plan` is a timestamp with a zone.
 fn mentions_zoned(plan: &LogicalPlan) -> Result<bool> {
     let zoned = |ty: &DataType| zoned(ty) || is_timestamp_tz(ty);
@@ -535,7 +577,7 @@ fn mentions_zoned(plan: &LogicalPlan) -> Result<bool> {
         let schema = input_schema(node)?;
         node.apply_expressions(|expr| {
             expr.apply(|e| {
-                found |= e.get_type(&schema).is_ok_and(|t| zoned(&t));
+                found |= e.type_of(&schema).is_ok_and(|t| zoned(&t));
                 Ok(TreeNodeRecursion::Continue)
             })
         })?;
@@ -546,6 +588,24 @@ fn mentions_zoned(plan: &LogicalPlan) -> Result<bool> {
         })
     })?;
     Ok(found)
+}
+
+/// The column whose instant `expr` is: a conversion of nothing but a column to a
+/// `TIMESTAMP_LTZ`, as a comparison of a `TIMESTAMP_TZ` has it
+/// ([`crate::tz_compare`]).
+pub(crate) fn instant_of(expr: &Expr) -> Option<&Column> {
+    let value = match expr {
+        Expr::Cast(cast) if *cast.field.data_type() == ltz_type() => cast.expr.as_ref(),
+        Expr::ScalarFunction(f) => match (&f.func.inner().downcast_ref::<Ltz>()?.op, &f.args[..]) {
+            (Op::Cast(to, _), [value]) if *to == ltz_type() => value,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    match value {
+        Expr::Column(column) => Some(column),
+        _ => None,
+    }
 }
 
 /// The columns `node`'s expressions read.
@@ -570,8 +630,8 @@ pub(crate) fn rewrite(
     columns: &[DataType],
 ) -> Result<LogicalPlan> {
     let time_zone = session.time_zone();
-    // A statement without a `TIMESTAMP_LTZ` is left as it is.
-    if !mentions_zoned(&plan)? {
+    // A statement without a timestamp with a zone is left as it is.
+    if !columns.iter().any(is_timestamp_tz) && !mentions_zoned(&plan)? {
         return Ok(plan);
     }
     let Some(marked) = keys_as_positions(plan.clone())? else {
@@ -772,7 +832,7 @@ fn read_texts(
         if read
             || !detect::reads(to)
             || (constants && (arg.any_column_refs() || arg.contains_outer()))
-            || !is_text(&arg.get_type(&schema)?)
+            || !is_text(&arg.type_of(&schema)?)
         {
             return Ok(false);
         }
@@ -849,7 +909,7 @@ fn zoneless(ty: &DataType) -> bool {
 fn zoneless_to_ltz(values: &mut [&mut Expr], schema: &DFSchema) -> Result<bool> {
     let types = values
         .iter()
-        .map(|v| v.get_type(schema))
+        .map(|v| v.type_of(schema))
         .collect::<Result<Vec<_>>>()?;
     let mut changed = false;
     if types.iter().any(zoned) {
@@ -875,7 +935,7 @@ fn subquery_to_ltz(value: &mut Expr, subquery: &mut Subquery, schema: &DFSchema)
     let (Some((qualifier, field)), None) = (columns.next(), columns.next()) else {
         return Ok(false);
     };
-    let ty = value.get_type(schema)?;
+    let ty = value.type_of(schema)?;
     if zoned(&ty) && zoneless(field.data_type()) {
         let mut column = Expr::Column(Column::new(qualifier.cloned(), field.name()));
         cast_to(&mut column, ltz_type());
@@ -953,7 +1013,7 @@ fn nullif(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let [first, second] = f.args.as_mut_slice() else {
         return Ok(Transformed::no(expr));
     };
-    let (a, b) = (first.get_type(schema)?, second.get_type(schema)?);
+    let (a, b) = (first.type_of(schema)?, second.type_of(schema)?);
     if zoned(&a) && zoneless(&b) {
         cast_to(second, ltz_type());
         Ok(Transformed::yes(expr))
@@ -1035,10 +1095,120 @@ fn zoned_union(union: Union) -> Result<Transformed<LogicalPlan>> {
     Union::try_new_with_loose_types(inputs).map(|u| Transformed::yes(LogicalPlan::Union(u)))
 }
 
+/// `cell` without the name that a rewrite before this one gave it.
+fn unnamed(mut cell: &mut Expr) -> &mut Expr {
+    while let Expr::Alias(alias) = cell {
+        cell = alias.expr.as_mut();
+    }
+    cell
+}
+
+/// The value in a cell of a `VALUES` list, below the cast that gives it as text.
+fn cell_value(cell: &mut Expr) -> &mut Expr {
+    let cell = unnamed(cell);
+    if !matches!(cell, Expr::Cast(cast) if is_text(cast.field.data_type())) {
+        return cell;
+    }
+    match cell {
+        Expr::Cast(cast) => cast.expr.as_mut(),
+        cell => cell,
+    }
+}
+
+/// Snowflake gives a column of a `VALUES` list one type before a `TIMESTAMP_TZ`
+/// column takes its values: a string beside a `DATE`, a `TIMESTAMP_NTZ` or a
+/// `TIMESTAMP_LTZ` is read as that, so its offset doesn't stay (recorded
+/// 2026-12-26). This casts the strings in the cells at `index` so.
+///
+/// # Errors
+/// `002013` for a `TIMESTAMP_TZ` after a `TIMESTAMP_NTZ`, and for a `TIME` beside
+/// any of the types. `SNOWMOCK-0001` for other mixes of timestamps, which Snowflake
+/// doesn't take as an `INSERT` of each value would, and for a string beside values of a scale below 9.
+fn read_as_the_others(rows: &mut [Vec<Expr>], index: usize, schema: &DFSchema) -> Result<bool> {
+    let error = |e: SfError| DataFusionError::External(Box::new(e));
+    let dated = |ty: &DataType| !matches!(ty, DataType::Time64(_));
+    let mut common: Option<DataType> = None;
+    let mut scale = None;
+    let mut strings = false;
+    // The type of the list's texts.
+    let mut text = DataType::Utf8;
+    for cell in rows.iter_mut().filter_map(|row| row.get_mut(index)) {
+        let own = unnamed(cell).type_of(schema)?;
+        if is_text(&own) {
+            text = own;
+        }
+        let value = cell_value(cell);
+        let (_, field) = value.to_field(schema)?;
+        let ty = field.data_type().clone();
+        strings |= is_text(&ty);
+        let time = matches!(ty, DataType::Time64(_));
+        if !time
+            && !is_timestamp_tz(&ty)
+            && !matches!(ty, DataType::Date32 | DataType::Timestamp(..))
+        {
+            continue;
+        }
+        if !time && ty != DataType::Date32 {
+            scale = scale.max(Some(format_funcs::scale_of(&field)));
+        }
+        common = Some(match common {
+            None => ty,
+            Some(before) if before == ty => before,
+            Some(before) if !time && ty == DataType::Date32 && dated(&before) => before,
+            Some(DataType::Date32) if !time => ty,
+            Some(before)
+                if !time
+                    && dated(&before)
+                    && (zoned(&before) || zoned(&ty) || is_timestamp_tz(&before)) =>
+            {
+                return Err(error(SfError::not_supported(
+                    "timestamps of several types in one column of a VALUES list for \
+                     a TIMESTAMP_TZ column",
+                )));
+            }
+            Some(_) => {
+                let ty = crate::sf_type_of(&ty).map(|ty| now::with_scale(ty, &field));
+                let ty = ty.map_err(error)?;
+                return Err(error(SfError::new(
+                    "002013",
+                    "22000",
+                    format!("SQL compilation error:\nInvalid data type [{ty}] in VALUES clause"),
+                )));
+            }
+        });
+    }
+    let Some(common) = common.filter(|_| strings) else {
+        return Ok(false);
+    };
+    if scale.is_some_and(|scale| scale < 9) {
+        return Err(error(SfError::not_supported(
+            "a string beside a timestamp of a scale below 9 in one column of a VALUES list for a \
+             TIMESTAMP_TZ column",
+        )));
+    }
+    // Strings are read as a `TIMESTAMP_TZ` by the column itself, which takes no `TIME`.
+    if is_timestamp_tz(&common) || !dated(&common) {
+        return Ok(false);
+    }
+    for cell in rows.iter_mut().filter_map(|row| row.get_mut(index)) {
+        let value = cell_value(cell);
+        if is_text(&value.type_of(schema)?) {
+            let string = std::mem::take(value);
+            let read = Expr::Cast(Cast::new(Box::new(string), common.clone()));
+            // As text, like the list's other cells.
+            *unnamed(cell) = Expr::Cast(Cast::new(Box::new(read), text.clone()));
+        }
+    }
+    Ok(true)
+}
+
 /// An `INSERT ... VALUES` casts each cell to text; a `TIMESTAMP_LTZ` one is
 /// written as its column reads it instead, and so is a `TIMESTAMP_TZ` one for a
 /// `DATE` or `TIME` column. The other timestamps don't take a `TIMESTAMP_TZ`: this
-/// fails, and the list with its own types then says so with `002023`.
+/// fails, and the list with its own types then says so with `002023`. For a
+/// `TIMESTAMP_TZ` column each date and timestamp is made one first, as its cast
+/// does: as text it would lose digits, and an hour that the clock skips is
+/// another instant when it is read from text.
 fn cells_to_text(
     mut values: Values,
     schema: &DFSchema,
@@ -1046,6 +1216,11 @@ fn cells_to_text(
     columns: &[DataType],
 ) -> Result<Transformed<LogicalPlan>> {
     let mut changed = false;
+    for (index, to) in columns.iter().enumerate() {
+        if is_timestamp_tz(to) {
+            changed |= read_as_the_others(&mut values.values, index, schema)?;
+        }
+    }
     for row in &mut values.values {
         for (mut cell, to) in row.iter_mut().zip(columns) {
             // A cell that a rewrite before this one changed keeps its name.
@@ -1056,14 +1231,19 @@ fn cells_to_text(
             if !is_text(cast.field.data_type()) {
                 continue;
             }
-            let from = cast.expr.get_type(schema)?;
+            let from = cast.expr.type_of(schema)?;
             let is_tz = is_timestamp_tz(&from);
             if is_tz && matches!(to, DataType::Timestamp(..)) {
                 return Err(DataFusionError::External(Box::new(SfError::not_supported(
                     "a TIMESTAMP_TZ in a column of another timestamp type",
                 ))));
             }
-            if zoned(&from) || (is_tz && matches!(to, DataType::Date32 | DataType::Time64(_))) {
+            let dated = is_tz || zoned(&from) || from == DataType::Date32;
+            let dated = dated || matches!(from, DataType::Timestamp(..));
+            if zoned(&from)
+                || (is_tz && matches!(to, DataType::Date32 | DataType::Time64(_)))
+                || (dated && is_timestamp_tz(to))
+            {
                 let value = std::mem::take(cast.expr.as_mut())
                     .transform_up(|e| rewrite_expr(e, schema, time_zone))?
                     .data;
@@ -1091,9 +1271,8 @@ fn rewrite_expr(expr: Expr, schema: &DFSchema, time_zone: &str) -> Result<Transf
             vec![arg],
         ))
     };
-    let applies = |from: &Expr, to: &DataType| -> Result<bool> {
-        Ok(needs_zone(&from.get_type(schema)?, to))
-    };
+    let applies =
+        |from: &Expr, to: &DataType| -> Result<bool> { Ok(needs_zone(&from.type_of(schema)?, to)) };
     Ok(match expr {
         Expr::Cast(cast) if applies(&cast.expr, cast.field.data_type())? => {
             Transformed::yes(call(cast.field.data_type().clone(), false, *cast.expr))
@@ -1107,7 +1286,7 @@ fn rewrite_expr(expr: Expr, schema: &DFSchema, time_zone: &str) -> Result<Transf
             if f.func.name() == "snowmock_cast_varchar"
                 && f.args
                     .first()
-                    .map(|a| a.get_type(schema))
+                    .map(|a| a.type_of(schema))
                     .transpose()?
                     .is_some_and(|t| zoned(&t) || is_timestamp_tz(&t)) =>
         {
@@ -1121,7 +1300,7 @@ fn rewrite_expr(expr: Expr, schema: &DFSchema, time_zone: &str) -> Result<Transf
             if matches!(f.func.name(), "to_date" | "to_time")
                 && f.args.len() == 1
                 && f.args[0]
-                    .get_type(schema)
+                    .type_of(schema)
                     .map(|t| zoned(&t) || is_timestamp_tz(&t))? =>
         {
             let value = f.args.remove(0);

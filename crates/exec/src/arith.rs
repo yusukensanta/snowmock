@@ -31,7 +31,9 @@
 //! Dividing by zero fails with `100051`; a result too large for the engine's
 //! 128-bit decimals with `100046`.
 
+use crate::typing::TypeOf as _;
 use std::cmp::{max, min};
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use crate::cast::numeric_not_recognized;
@@ -43,8 +45,8 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
 use datafusion::logical_expr::{
-    BinaryExpr, Cast, ColumnarValue, Expr, ExprSchemable, Operator, ReturnFieldArgs,
-    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility, binary_expr, lit,
+    BinaryExpr, Cast, ColumnarValue, Expr, Operator, ReturnFieldArgs, ScalarFunctionArgs,
+    ScalarUDF, ScalarUDFImpl, Signature, TryCast, Volatility, binary_expr, lit,
 };
 use datafusion::sql::sqlparser::ast::BinaryOperator;
 use snowmock_core::SfError;
@@ -199,7 +201,7 @@ pub(crate) fn operand(expr: &Expr, schema: &DFSchema) -> Option<Operand> {
         Expr::Negative(inner) => return operand(inner, schema),
         _ => {}
     }
-    match expr.get_type(schema).ok()? {
+    match expr.type_of(schema).ok()? {
         DataType::Decimal128(p, s) => Some(Operand::Number((p, u8::try_from(s).ok()?))),
         DataType::Int8
         | DataType::Int16
@@ -318,7 +320,7 @@ impl ExprPlanner for Planner {
 /// Whether `left op right` is a division with a `FLOAT` whose divisor can be zero, for which the
 /// engine gives infinity or `NaN`: any but a constant that isn't.
 fn can_divide_by_zero(op: Op, left: &Expr, right: &Expr, schema: &DFSchema) -> bool {
-    let ty = |e: &Expr| e.get_type(schema).ok();
+    let ty = |e: &Expr| e.type_of(schema).ok();
     let is_float = |e: &Expr| ty(e).is_some_and(|t| t.is_floating());
     let is_number = |e: &Expr| ty(e).is_some_and(|t| t.is_numeric() || t.is_null());
     let is_safe = match right {
@@ -368,7 +370,7 @@ fn check_dates(op: Op, left: &Expr, right: &Expr, schema: &DFSchema) -> Result<(
     if op == Op::Div0 {
         return Ok(());
     }
-    let (Ok(l), Ok(r)) = (left.get_type(schema), right.get_type(schema)) else {
+    let (Ok(l), Ok(r)) = (left.type_of(schema), right.type_of(schema)) else {
         return Ok(());
     };
     // The difference of two timestamps goes back onto one, as the engine does
@@ -410,7 +412,7 @@ fn date_and_days(op: Op, left: &Expr, right: &Expr, schema: &DFSchema) -> Result
         Op::Subtract => Operator::Minus,
         _ => return Ok(None),
     };
-    let ty = |e: &Expr| e.get_type(schema).ok();
+    let ty = |e: &Expr| e.type_of(schema).ok();
     let date = |e: &Expr| ty(e) == Some(DataType::Date32);
     let number = |e: &Expr| ty(e).is_some_and(|t| is_days(&t));
     let days = |e: &Expr| -> Result<Expr> {
@@ -440,7 +442,7 @@ fn read_string_columns(left: Expr, right: Expr, schema: &DFSchema) -> (Expr, Exp
     let text = |e: &Expr| {
         !matches!(e, Expr::Literal(..))
             && matches!(
-                e.get_type(schema),
+                e.type_of(schema),
                 Ok(DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
             )
     };
@@ -448,7 +450,7 @@ fn read_string_columns(left: Expr, right: Expr, schema: &DFSchema) -> (Expr, Exp
     if !lt && !rt {
         return (left, right);
     }
-    let float = |e: &Expr| e.get_type(schema).is_ok_and(|t| t.is_floating());
+    let float = |e: &Expr| e.type_of(schema).is_ok_and(|t| t.is_floating());
     let to_float = |this_text: bool, other: &Expr, other_text: bool| {
         this_text && (other_text || string_literal(other).is_some() || float(other))
     };
@@ -577,7 +579,7 @@ fn type_name(operand: Operand) -> String {
 /// - Any other string fails with `100038`, and a boolean beside a number
 ///   with `001044`.
 fn convert_strings(op: Op, left: Expr, right: Expr, schema: &DFSchema) -> Result<Converted> {
-    let boolean = |e: &Expr| e.get_type(schema).is_ok_and(|t| t == DataType::Boolean);
+    let boolean = |e: &Expr| e.type_of(schema).is_ok_and(|t| t == DataType::Boolean);
     if boolean(&left) || boolean(&right) {
         if let (Some(l), Some(r)) = (
             if boolean(&left) {
@@ -612,7 +614,7 @@ fn convert_strings(op: Op, left: Expr, right: Expr, schema: &DFSchema) -> Result
         Parsed::Float(v) => *v,
         Parsed::Decimal(.., f) => *f,
     };
-    let is_float = |e: &Expr| e.get_type(schema).is_ok_and(|t| t.is_floating());
+    let is_float = |e: &Expr| e.type_of(schema).is_ok_and(|t| t.is_floating());
     let usable =
         |p: &Option<Parsed>, e: &Expr| p.is_some() || operand(e, schema).is_some() || is_float(e);
     if !usable(&pl, &left) || !usable(&pr, &right) {
@@ -700,6 +702,15 @@ impl ScalarUDFImpl for Arith {
         &self.signature
     }
 
+    /// The engine's own name, written in one pass. Its default writes the name
+    /// of each call into the next one's, so a chain of `+` copied its names
+    /// again at every level (#868).
+    fn schema_name(&self, args: &[Expr]) -> Result<String> {
+        let mut name = String::new();
+        write_call(&mut name, self.name(), args)?;
+        Ok(name)
+    }
+
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
         internal_err!("return_field_from_args is used instead")
     }
@@ -762,6 +773,45 @@ impl ScalarUDFImpl for Arith {
             ColumnarValue::Array(out)
         })
     }
+}
+
+/// The type of `expr`, if it is a call of fixed-point arithmetic: its last two
+/// arguments are its precision and scale.
+pub(crate) fn fixed_type(expr: &Expr) -> Option<DataType> {
+    let Expr::ScalarFunction(call) = expr else {
+        return None;
+    };
+    let [_, _, Expr::Literal(precision, _), Expr::Literal(scale, _)] = call.args.as_slice() else {
+        return None;
+    };
+    if !call.func.inner().is::<Arith>() {
+        return None;
+    }
+    let (p, s) = result_args(Some(precision), Some(scale)).ok()?;
+    Some(DataType::Decimal128(p, i8::try_from(s).ok()?))
+}
+
+/// Appends `name(a,b,…)`, with arithmetic among the arguments appended in
+/// place. A cast has its value's name.
+fn write_call(out: &mut String, name: &str, args: &[Expr]) -> Result<()> {
+    write!(out, "{name}(")?;
+    for (i, arg) in args.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let mut inner = arg;
+        while let Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) = inner {
+            inner = expr;
+        }
+        match inner {
+            Expr::ScalarFunction(call) if call.func.inner().is::<Arith>() => {
+                write_call(out, call.func.name(), &call.args)?;
+            }
+            _ => write!(out, "{}", inner.schema_name())?,
+        }
+    }
+    out.push(')');
+    Ok(())
 }
 
 /// An operand as decimals and their scale. Integers and `NULL` are scale 0.

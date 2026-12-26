@@ -25,10 +25,11 @@
 //! planned by `int_args.rs`; a literal such as `1.6e0` is a number and takes
 //! the path of a non-constant scale.
 
+use crate::typing::TypeOf as _;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::logical_expr::expr::ScalarFunction;
-use datafusion::logical_expr::{Cast, Expr, ExprSchemable, ScalarUDF};
+use datafusion::logical_expr::{Cast, Expr, ScalarUDF};
 use std::sync::Arc;
 
 use datafusion::error::{DataFusionError, Result};
@@ -136,7 +137,7 @@ pub(crate) fn plan(
     // `NUMBER(18,5)` (a `FLOAT` without a scale), recorded in #218.
     if !matches!(args[0], Expr::Literal(..))
         && matches!(
-            args[0].get_type(schema)?,
+            args[0].type_of(schema)?,
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
         )
     {
@@ -163,7 +164,7 @@ pub(crate) fn plan(
         },
     };
     let (p, s) = result_type(input, scale);
-    if !matches!(args[0].get_type(schema)?, DataType::Decimal128(..)) {
+    if !matches!(args[0].type_of(schema)?, DataType::Decimal128(..)) {
         // An integer is a `NUMBER`; the engine rounds it to a `FLOAT`.
         args[0] = Expr::Cast(Cast::new(
             Box::new(args[0].clone()),

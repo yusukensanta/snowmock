@@ -33,6 +33,7 @@
 //!
 //! `REPLACE` has the same limit, and its error quotes no text (recorded, #384).
 
+use crate::typing::TypeOf as _;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -45,8 +46,8 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr, RawScalarExpr};
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ExprSchemable, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
-    Signature, Volatility,
+    ColumnarValue, Expr, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    Volatility,
 };
 use datafusion::prelude::lit;
 use datafusion::sql::sqlparser::ast::BinaryOperator;
@@ -97,7 +98,7 @@ impl ExprPlanner for OperatorPlanner {
         if expr.op != BinaryOperator::StringConcat {
             return Ok(PlannerResult::Original(expr));
         }
-        let text = |e: &Expr| e.get_type(schema).is_ok_and(|ty| is_text(&ty));
+        let text = |e: &Expr| e.type_of(schema).is_ok_and(|ty| is_text(&ty));
         let RawBinaryExpr { op, left, right } = expr;
         // A chain before this one gives a string. Asking for its type takes time
         // for all of it.
@@ -195,7 +196,7 @@ fn like_pattern(
     let (Some(pattern), true) = (expr.args.pop(), expr.args.is_empty()) else {
         return internal_err!("{} takes one argument", snowmock_sql::LIKE_PATTERN);
     };
-    let is_other = pattern.get_type(schema).is_ok_and(|ty| !is_text(&ty));
+    let is_other = pattern.type_of(schema).is_ok_and(|ty| !is_text(&ty));
     if is_other {
         return Ok(PlannerResult::Planned(pattern));
     }

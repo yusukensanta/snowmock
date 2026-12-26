@@ -40,6 +40,36 @@ pub(crate) fn mark(plan: LogicalPlan) -> Result<LogicalPlan> {
     .map(|t| t.data)
 }
 
+/// Whether the column at `at` of `plan` is a marked cast and nothing else, also
+/// through aliases, subqueries, filters and sorts. Anything computed from one,
+/// as `COALESCE` with a default, is another value.
+pub(crate) fn is_cast(plan: &LogicalPlan, at: usize) -> bool {
+    match plan {
+        LogicalPlan::Projection(projection) => {
+            projection
+                .expr
+                .get(at)
+                .is_some_and(|expr| match expr.clone().unalias() {
+                    Expr::Column(column) => projection
+                        .input
+                        .schema()
+                        .maybe_index_of_column(&column)
+                        .is_some_and(|at| is_cast(&projection.input, at)),
+                    Expr::ScalarFunction(f) => {
+                        f.func.name() == "snowmock_cast_varchar"
+                            && f.args.get(2) == Some(&lit(sized::STORED_PATH))
+                    }
+                    _ => false,
+                })
+        }
+        LogicalPlan::SubqueryAlias(alias) => is_cast(&alias.input, at),
+        LogicalPlan::Filter(filter) => is_cast(&filter.input, at),
+        LogicalPlan::Sort(sort) => is_cast(&sort.input, at),
+        LogicalPlan::Limit(limit) => is_cast(&limit.input, at),
+        _ => false,
+    }
+}
+
 /// `expr`, with the mark if it is a sized cast of a path into a stored column.
 fn marked(expr: Expr, stored: &dyn Fn(&Column) -> bool) -> Transformed<Expr> {
     match expr {

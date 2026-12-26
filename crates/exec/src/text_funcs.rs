@@ -11,6 +11,7 @@
 //! - `INITCAP` starts a word after one of [`DELIMITERS`] only, or after one of
 //!   the characters of its second argument, which has to be a constant.
 
+use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
@@ -19,7 +20,7 @@ use datafusion::error::Result;
 use datafusion::logical_expr::ColumnarValue;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
-    Expr, ExprSchemable, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility, lit,
+    Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility, lit,
 };
 
 use snowmock_core::SfError;
@@ -67,7 +68,7 @@ impl Planner {
 
     /// `LPAD('', count, ' ')`.
     fn space(&self, count: Expr, schema: &DFSchema) -> Result<PlannerResult<RawScalarExpr>> {
-        let ty = count.get_type(schema)?;
+        let ty = count.type_of(schema)?;
         if !(ty.is_numeric() || ty.is_string() || ty.is_null()) {
             let ty = type_name(&count, schema)?;
             let types = format!("VARCHAR(1), {ty}, VARCHAR(1)");
@@ -108,20 +109,20 @@ impl ExprPlanner for Planner {
             "SOUNDEX" if is_nested(&expr.args[0], schema)? => {
                 return Err(invalid_arguments(&name, &type_names(&expr.args, schema)?));
             }
-            "SOUNDEX" if expr.args[0].get_type(schema)?.is_binary() => {
+            "SOUNDEX" if expr.args[0].type_of(schema)?.is_binary() => {
                 return Err(invalid_arguments(&name, &type_names(&expr.args, schema)?));
             }
             "INSERT" => {
                 let [value, position, length, new] = expr.args.as_slice() else {
                     return internal_err!("INSERT takes four arguments");
                 };
-                let (of, with) = (value.get_type(schema)?, new.get_type(schema)?);
+                let (of, with) = (value.type_of(schema)?, new.type_of(schema)?);
                 if of.is_binary() != with.is_binary() && !of.is_null() && !with.is_null() {
                     let types = type_names([value, new, value], schema)?;
                     return Err(invalid_arguments("||", &types));
                 }
                 for place in [position, length] {
-                    let ty = place.get_type(schema)?;
+                    let ty = place.type_of(schema)?;
                     if !(ty.is_numeric() || ty.is_string() || ty.is_null()) {
                         let types = type_names([value, place], schema)?;
                         return Err(invalid_arguments("SUBSTR", &types));
@@ -183,7 +184,7 @@ fn initcap(text: &str, delimiters: &str) -> String {
 
 /// Whether `expr` is an `OBJECT` or an `ARRAY`.
 fn is_nested(expr: &Expr, schema: &DFSchema) -> Result<bool> {
-    let kind = Kind::of(&expr.get_type(schema)?);
+    let kind = Kind::of(&expr.type_of(schema)?);
     Ok(matches!(kind, Some(Kind::Object | Kind::Array)))
 }
 

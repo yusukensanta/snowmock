@@ -8,6 +8,7 @@
 //!   Snowflake 2026-12-23). The engine would take both to `DECIMAL(30,15)`,
 //!   which fails for a large `FLOAT`.
 
+use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
@@ -15,7 +16,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, DFSchema};
 use datafusion::error::Result;
 use datafusion::logical_expr::expr::Cast;
-use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, Operator, Projection, Subquery};
+use datafusion::logical_expr::{Expr, LogicalPlan, Operator, Projection, Subquery};
 
 use crate::ltz::{input_schema, map_named};
 
@@ -31,7 +32,7 @@ pub(crate) fn float_meets_number(types: &[DataType]) -> bool {
 pub(crate) fn to_floats(values: &mut [&mut Expr], schema: &DFSchema) -> Result<bool> {
     let types = values
         .iter()
-        .map(|v| v.get_type(schema))
+        .map(|v| v.type_of(schema))
         .collect::<Result<Vec<_>>>()?;
     if !float_meets_number(&types) {
         return Ok(false);
@@ -76,7 +77,7 @@ fn subquery_to_floats(
     let (Some((qualifier, field)), None) = (columns.next(), columns.next()) else {
         return Ok(false);
     };
-    let ty = value.get_type(schema)?;
+    let ty = value.type_of(schema)?;
     if !float_meets_number(&[ty.clone(), field.data_type().clone()]) {
         return Ok(false);
     }
@@ -97,7 +98,7 @@ fn subquery_to_floats(
 
 fn coerce(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let through_float = |to: &DataType, from: &mut Expr| -> Result<bool> {
-        let decimal = matches!(from.get_type(schema)?, DataType::Decimal128(..));
+        let decimal = matches!(from.type_of(schema)?, DataType::Decimal128(..));
         if !decimal || *to != DataType::Boolean {
             return Ok(false);
         }

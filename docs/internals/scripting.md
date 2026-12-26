@@ -20,6 +20,17 @@ The design is [ADR 0015](../adr/0015-snowflake-scripting.md), which lands in ste
 
 An empty text, or one of comments only, is `000900`. A variable that runs itself is `001796`.
 
+### `EXECUTE IMMEDIATE FROM`
+
+**It runs the statements of a staged file** in the session, one after another, and answers with the result of the last one. Recorded on 2026-12-26:
+
+- All of the file is parsed first: with a syntax error no statement runs.
+- `SET`, `USE` and temporary tables of the file stay in the session. A statement that fails ends the file, and those before it stay done.
+- An error keeps its code and SQLSTATE and reads `Uncaught exception of type 'STATEMENT_ERROR' in file @S/dir/a.sql on line 2 at position 0: ` and then the message, where `S` is the stage's name. A syntax error and an empty file (`000900`) have no line.
+- A file that isn't staged is `001501` (`02000`), a relative path at the top level `001503` (`42601`), a stage that doesn't exist `002003`.
+
+Missing, `SNOWMOCK-0001`: `USING` and `DRY_RUN` (Snowflake renders such a file as a Jinja template), a block in the file, a file that runs another file, a user's or a table's stage, and a describe-only request. A syntax error has snowmock's wording, as for the statement sent by itself.
+
 ### Blocks
 
 `[DECLARE …] BEGIN … END` gives one row with one column, `anonymous block`. A `SELECT` in it returns nothing to the client. Without a `RETURN` the value is a `VARCHAR` NULL.
@@ -82,7 +93,7 @@ References: [CALL](https://docs.snowflake.com/en/sql-reference/sql/call), [Store
 ## Differences
 
 - **In a function**, wrong names fail when it is called, also a parameter that `DECLARE` has again; Snowflake refuses that one when it is created. A session variable in its block is `SNOWMOCK-0001`, and so are the functions that read the session's roles or its transaction (`CURRENT_AVAILABLE_ROLES`, `CURRENT_TRANSACTION`). The texts of `602000` and `602003` show the statement or expression as it is written. An expression that needs the engine costs milliseconds for each row. A value in a `VARIANT` argument is written in the session's output format; what Snowflake does with another than the default isn't recorded. A call with `RANDOM()` in its block, or another function of that kind, is `SNOWMOCK-0001` where it would be computed twice. Returning a `TIMESTAMP_TZ` is `SNOWMOCK-0001`.
-- **Missing, `SNOWMOCK-0001` before anything runs**: `FOR` over an array or object, a row as a value (`x || r`), `ASYNC`, `AWAIT`, and `EXECUTE IMMEDIATE FROM`.
+- **Missing, `SNOWMOCK-0001` before anything runs**: `FOR` over an array or object, a row as a value (`x || r`), `ASYNC`, `AWAIT`, and `EXECUTE IMMEDIATE FROM` inside a block.
 - **Procedures in Python, Java, JavaScript and Scala**, Snowflake's own (`CALL SYSTEM$…`), and `WITH … AS PROCEDURE … CALL` are `SNOWMOCK-0001` or a syntax error. So is `TABLE(p(…))` with a variable or bind as an argument.
 - **`CREATE PROCEDURE` checks only the shape of the body**: its blocks, branches and loops. Snowflake checks its statements and expressions too. Here a statement that snowmock can't read may be one that Snowflake can, so the call fails instead.
 - **What only the call refuses**, with `SNOWMOCK-0001`: `EXECUTE AS RESTRICTED CALLER`, a return type that snowmock doesn't have (`GEOGRAPHY`, `VECTOR`, `ARRAY(INT)`), a procedure declared in a block, `CALL db..p()` and `CALL IDENTIFIER(…)()`.

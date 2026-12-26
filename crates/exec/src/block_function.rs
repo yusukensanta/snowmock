@@ -25,7 +25,7 @@ use snowmock_core::{SfError, SfResult, SfType, Value};
 use snowmock_sql::{BLOCK_FUNCTION, CHANGING_BLOCK_FUNCTION};
 
 use crate::variant::printed_column;
-use crate::{ColumnSpec, SessionFormats, StatementTime, column_type, held, ltz, value_at};
+use crate::{ColumnSpec, SessionFormats, StatementTime, arrow_type, held, ltz, value_at};
 
 /// Runs functions whose body is a block.
 pub trait BlockFunctions: Send + Sync + std::fmt::Debug {
@@ -111,7 +111,7 @@ impl ScalarUDFImpl for BlockFunction {
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let ty = returned(args.scalar_arguments.get(1).copied().flatten())?;
-        let ty = column_type(ty).map_err(failed)?;
+        let ty = arrow_type(ty).map_err(failed)?;
         Ok(Arc::new(Field::new(BLOCK_FUNCTION, ty, true)))
     }
 

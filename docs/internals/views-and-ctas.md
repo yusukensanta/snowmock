@@ -80,7 +80,7 @@ Views:
 
 `CREATE TABLE … AS SELECT` and `LIKE`:
 
-- A CTAS column has the type that the `SELECT` reports here, so it differs from Snowflake wherever a result type does (see [arithmetic](arithmetic.md) and [casts](casts.md)). Beside a table's columns, a whole number written in the query is `NUMBER(38,0)`, where Snowflake counts its digits (`NUMBER(1,0)` for `1`). These columns take more values than Snowflake's, not fewer. `TIMESTAMP_TZ` values can't be stored yet.
+- A CTAS column has the type that the `SELECT` reports here, so it differs from Snowflake wherever a result type does (see [arithmetic](arithmetic.md) and [casts](casts.md)). Beside a table's columns, a whole number written in the query is `NUMBER(38,0)`, where Snowflake counts its digits (`NUMBER(1,0)` for `1`). These columns take more values than Snowflake's, not fewer.
 - A value that a conversion in the query refuses is reported without the table and the column (`Numeric value 'x' is not recognized`); Snowflake puts `DML operation to table … failed on column N with error:` in front, also for a view's column.
 - A column list that mixes names with and without types, or has a comment for a name without one, is `001003`; Snowflake takes both. Policies (a storage lifecycle policy too), tags, `CHANGE_TRACKING`, `MAX_DATA_EXTENSION_TIME_IN_DAYS`, `DEFAULT_DDL_COLLATION`, `ENABLE_SCHEMA_EVOLUTION`, `VOLATILE` and any table option but `COMMENT` on a CTAS or `LIKE`, and `LIKE … INCLUDING | EXCLUDING DEFAULTS` are rejected (`SNOWMOCK-0001`, or `001003` where the parser stops first).
 - A constant string for a `VARIANT`, `OBJECT` or `ARRAY` column of a list with types is `001010`; Snowflake reads it as JSON (`'[1]'`), and refuses only a string that isn't constant.

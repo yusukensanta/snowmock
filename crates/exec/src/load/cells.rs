@@ -112,6 +112,12 @@ impl Columns {
             &self.values[at]
         };
         let own = |text: &String| format!("{OWN_TEXT}{text}");
+        // A boolean is 1 or 0 as a number.
+        if matches!(from, DataType::Boolean) && matches!(to, SfType::Number { .. } | SfType::Float)
+        {
+            let number = |v: &String| u8::from(v == "true").to_string();
+            return Ok(values.iter().map(|v| v.as_ref().map(number)).collect());
+        }
         if never_converts(from, to)
             && let Some(target) = variant_target(to)
         {
