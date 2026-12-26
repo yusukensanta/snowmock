@@ -190,7 +190,12 @@ impl ExprPlanner for Planner {
                         expr.args.len()
                     };
                     let width = width_of(&expr.args[..counted.min(expr.args.len())], schema)?;
-                    if width.is_some() {
+                    // The first argument of `NULLIF` can be a string or a
+                    // `NULL`, whose length is no scale.
+                    if matches!(
+                        width,
+                        Some(Width::Time(_) | Width::Ltz(_) | Width::Ntz(_) | Width::Mixed(_))
+                    ) {
                         let call = ScalarFunction::new_udf(expr.func, expr.args);
                         return Ok(PlannerResult::Planned(format_funcs::tag(
                             &self.width,
