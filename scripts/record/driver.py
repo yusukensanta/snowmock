@@ -6,8 +6,8 @@
 # dependencies = ["snowflake-connector-python>=4,<5"]
 # ///
 """Records what record.py can't: PUT and GET, which only a driver can run,
-values bound with a type of their own, and grants between roles, which need
-roles (#407).
+values bound with a type of their own, the parameters that the server sends to a
+driver, and grants between roles, which need roles (#407).
 
 Prints one JSON line per statement. Everything it creates has a random name and
 is dropped at the end. See README.md in this directory.
@@ -29,6 +29,7 @@ from typing import Any
 
 import snowflake.connector
 from record import Interrupted, check_warehouse, connect, scalar
+from snowflake.connector.network import SnowflakeRestful
 
 # The strings of a PUT or GET answer that say how Snowflake works and nothing
 # about the account. An answer holds credentials and keys in more than one
@@ -50,6 +51,35 @@ def masked(value: Any, key: str = "") -> Any:
         return f"<text of {len(value)}>"
     # `smkId`, a number, names a key.
     return "<number>" if key == "smkId" else value
+
+
+def parameters(sent: dict[str, Any]) -> dict[str, Any]:
+    """Session parameters: a text could be the account's own, so only formats and usual time zones keep theirs."""
+    zones = ("America/Los_Angeles", "UTC")
+    return {k: v if k.endswith("_FORMAT") or v in zones else masked(v) for k, v in sorted(sent.items())}
+
+
+def by_name(data: dict[str, Any]) -> dict[str, Any]:
+    return {p["name"]: p["value"] for p in data.get("parameters") or []}
+
+
+def connect_and_listen(args: argparse.Namespace, **limits: Any) -> tuple[Any, dict[str, Any]]:
+    """A connection, and the data of the answer that logged it in."""
+    logins: list[dict[str, Any]] = []
+    post = SnowflakeRestful._post_request
+
+    def listen(self: Any, url: str, *rest: Any, **kwargs: Any) -> Any:
+        answer = post(self, url, *rest, **kwargs)
+        if "login-request" in url and isinstance(answer, dict) and answer.get("success"):
+            logins.append(answer.get("data") or {})
+        return answer
+
+    SnowflakeRestful._post_request = listen
+    try:
+        conn = connect(args, **limits)
+    finally:
+        SnowflakeRestful._post_request = post
+    return conn, logins[-1] if logins else {}
 
 
 # Roles that every account has.
@@ -185,6 +215,8 @@ def stages(rec: Recorder, tmp: Path) -> None:
     for option in ("PARALLEL = 0", "PARALLEL = 100", "OVERWRITE = maybe", "SOURCE_COMPRESSION = rar", "COLOR = red"):
         run(f"PUT file://{one} @s {option}")
     run(f"PUT file://{tmp}/nothing*.csv @s")
+    # Whose backslashes are these? No such file exists, the server answers first.
+    run("PUT 'file://C:\\\\temp\\\\x.csv' @s")
     run("LIST @s")
     get("GET @s OUT")
     get("GET @s/dir OUT")
@@ -194,6 +226,8 @@ def stages(rec: Recorder, tmp: Path) -> None:
     get("GET @s/dir OUT PATTERN = 'b.*'")
     get("GET @s OUT PARALLEL = 0")
     get("GET @s OUT PARALLEL = 100")
+    # Here, because no GET may find two files of one name.
+    run(f"PUT 'file://{one}' ?", binds=[("TEXT", "@s/bound/")])
     run("COPY INTO t FROM @s/dir/", describe=True)
     run("SELECT COUNT(*) FROM t")
     run("COPY INTO t FROM @s/dir/")
@@ -203,6 +237,27 @@ def stages(rec: Recorder, tmp: Path) -> None:
     run("COPY INTO @s/unload/ FROM t")
     run("REMOVE @s/other/")
     run("SHOW TERSE STAGES")
+
+
+def session(rec: Recorder, db: str, login: dict[str, Any], again: Callable[[], Any]) -> None:
+    """What the server tells a driver about its session, and what the driver does with it."""
+    rec.write("session", {"login": sorted(login), "parameters": parameters(by_name(login))})
+    rec.run("session", "CREATE TABLE c (id INT)")
+    for value in ("FALSE", "TRUE"):
+        sql = f"ALTER SESSION SET AUTOCOMMIT = {value}"
+        rec.run("session", sql)
+        data = (rec.raw or {}).get("data") or {}
+        rec.write("session", {"parameters_after": sql, "parameters": parameters(by_name(data))})
+    # Does the end of a `with` block commit a transaction that is still open?
+    line: dict[str, Any] = {"with_block": ["BEGIN", "INSERT INTO c VALUES (1)"]}
+    try:
+        with again() as conn:
+            scalar(conn, "BEGIN")
+            scalar(conn, f"INSERT INTO {db}.PUBLIC.c VALUES (1)")
+    except Exception as e:  # noqa: BLE001  the other parts must go on
+        line["driver_error"] = {"kind": type(e).__name__, "errno": getattr(e, "errno", None)}
+    rec.write("session", line)
+    rec.run("session", "SELECT COUNT(*) FROM c")
 
 
 def binds(rec: Recorder) -> None:
@@ -310,7 +365,7 @@ def grants(rec: Recorder, db: str, first: str) -> None:
     )
 
 
-PARTS = ("stages", "binds", "grants")
+PARTS = ("stages", "session", "binds", "grants")
 
 
 def main() -> int:
@@ -341,7 +396,7 @@ def main() -> int:
     # well above what any of them takes with a warehouse that has to resume.
     limits = {"network_timeout": 120}
     snowflake.connector.paramstyle = "qmark"
-    conn = connect(args, **limits)
+    conn, login = connect_and_listen(args, **limits)
     if not args.host:
         check_warehouse(conn, args.any_warehouse_size)
     scalar(conn, "ALTER SESSION SET TIMEZONE = 'UTC'")
@@ -381,6 +436,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp, path.open("x", encoding="utf-8") as out:
         parts: dict[str, Callable[[Recorder], None]] = {
             "stages": lambda rec: stages(rec, Path(tmp).resolve()),
+            "session": lambda rec: session(rec, db, login, lambda: connect(args, **limits)),
             "binds": binds,
             "grants": lambda rec: grants(rec, db, quoted(first)),
         }
