@@ -22,6 +22,7 @@ mod format_tests;
 mod gate;
 mod grant_exec;
 mod info_schema;
+mod results;
 mod sequences;
 mod show_exec;
 mod stage_exec;
@@ -109,6 +110,8 @@ struct Session {
     parameters: BTreeMap<String, String>,
     /// Variables made with `SET`, by canonical name.
     variables: variables::Variables,
+    /// The ids of its statements, for `LAST_QUERY_ID`.
+    queries: Vec<uuid::Uuid>,
     /// The session's transaction, open or not.
     txn: txn::Transaction,
     /// Whether it was closed. A statement that waited for the session then
@@ -514,6 +517,8 @@ pub struct Service {
     stages: snowmock_storage::stage::StageStore,
     sessions: RwLock<HashMap<String, Arc<OpenSession>>>,
     next_session_id: AtomicU64,
+    /// The results of the last statements, for `RESULT_SCAN`.
+    results: results::Kept,
     large: Lane,
 }
 
@@ -555,6 +560,7 @@ impl Service {
             catalog,
             sessions: RwLock::new(HashMap::new()),
             next_session_id: AtomicU64::new(1),
+            results: results::Kept::default(),
             large: Lane::default(),
         }
     }
@@ -624,6 +630,7 @@ impl Service {
                     .map(|(name, value)| (name, value)),
             )?,
             variables: variables::Variables::new(),
+            queries: Vec::new(),
             txn: txn::Transaction::default(),
             closed: false,
             temporary: temporary::Temporary::new(&self.temporary),
@@ -770,7 +777,13 @@ impl Service {
         let bound = binds.values().filter_map(|b| b.array.as_ref());
         let is_large = bound.map(Vec::len).sum::<usize>() > SHORT_BINDS || is_large(sql);
         let turn = is_large.then(|| self.large.enter());
-        let run = || self.statement(session, sql, binds, mode, turn);
+        let run = || {
+            let done = self.statement(session, sql, binds, mode, turn);
+            if mode == Mode::Execute {
+                self.results.keep(session, &done, self.clock.now());
+            }
+            done
+        };
         if is_large {
             on_own_stack(stack_size(sql), run)?
         } else {
@@ -797,6 +810,7 @@ impl Service {
             context: &mut session.context,
             session_parameters: &session.parameters,
             variables: &session.variables,
+            history: history(&self.results, &session.queries, &session.user),
             now,
             large: &self.large,
             turn: Cell::new(turn),
@@ -869,6 +883,7 @@ impl Service {
                     context: &mut session.context,
                     session_parameters: &session.parameters,
                     variables: &session.variables,
+                    history: history(&self.results, &session.queries, &session.user),
                     now: self.clock.now(),
                     large: &self.large,
                     turn: Cell::new(turn),
@@ -900,6 +915,18 @@ impl Service {
             autocommit: s.autocommit(),
             transfer,
         })
+    }
+}
+
+fn history<'a>(
+    results: &'a results::Kept,
+    queries: &'a [uuid::Uuid],
+    user: &'a str,
+) -> results::History<'a> {
+    results::History {
+        results,
+        queries,
+        user,
     }
 }
 

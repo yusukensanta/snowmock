@@ -1357,7 +1357,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`KURTOSIS (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_kurtosis) | Not supported |
 | [`LAG`](https://docs.snowflake.com/en/sql-reference/functions/lag) | Works |
 | [`LAST_DAY`](https://docs.snowflake.com/en/sql-reference/functions/last_day) | Not supported |
-| [`LAST_QUERY_ID`](https://docs.snowflake.com/en/sql-reference/functions/last_query_id) | Not supported |
+| [`LAST_QUERY_ID`](https://docs.snowflake.com/en/sql-reference/functions/last_query_id) | Emulated |
 | [`LAST_SUCCESSFUL_SCHEDULED_TIME`](https://docs.snowflake.com/en/sql-reference/functions/last_successful_scheduled_time) | Not supported |
 | [`LAST_TRANSACTION`](https://docs.snowflake.com/en/sql-reference/functions/last_transaction) | Not supported |
 | [`LAST_VALUE`](https://docs.snowflake.com/en/sql-reference/functions/last_value) | Wrong results |
@@ -1606,7 +1606,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`REPLICATION_GROUP_USAGE_HISTORY`](https://docs.snowflake.com/en/sql-reference/functions/replication_group_usage_history) | Not supported |
 | [`REPLICATION_USAGE_HISTORY`](https://docs.snowflake.com/en/sql-reference/functions/replication_usage_history) | Not supported |
 | [`REST_EVENT_HISTORY`](https://docs.snowflake.com/en/sql-reference/functions/rest_event_history) | Not supported |
-| [`RESULT_SCAN`](https://docs.snowflake.com/en/sql-reference/functions/result_scan) | Not supported |
+| [`RESULT_SCAN`](https://docs.snowflake.com/en/sql-reference/functions/result_scan) | Emulated |
 | [`REVERSE`](https://docs.snowflake.com/en/sql-reference/functions/reverse) | Wrong results |
 | [`RIGHT`](https://docs.snowflake.com/en/sql-reference/functions/right) | Emulated |
 | [`RMSE (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_rmse) | Not supported |

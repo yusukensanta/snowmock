@@ -2343,6 +2343,7 @@ impl CatalogExec<'_> {
             context: &mut *self.context,
             session_parameters: self.session_parameters,
             variables: self.variables,
+            history: self.history,
             now: self.now,
             large: self.large,
             // The INSERT takes a turn of its own if it is large, so this
