@@ -910,7 +910,7 @@ fn push_objects<'r>(
 fn parquet_rows(
     file: &str,
     bytes: Vec<u8>,
-    binary_as_text: bool,
+    (binary_as_text, logical_types): (bool, bool),
     (plan, targets, formats): (&Plan, &[(&str, SfType)], &SessionFormats),
     into: &mut Loading<'_>,
     texts: &dyn Fn(usize) -> bool,
@@ -947,7 +947,14 @@ fn parquet_rows(
         match found {
             // A column the file doesn't have is NULL in every row.
             None => column.extend(std::iter::repeat_n(None, columns.rows)),
-            Some(at) => column.extend(columns.cells(at, targets[index].1, formats)?),
+            Some(at) => {
+                let format = load::CellFormat {
+                    formats,
+                    zone: into.zone,
+                    logical_types,
+                };
+                column.extend(columns.cells(at, targets[index].1, format)?);
+            }
         }
     }
     Ok(u64::try_from(columns.rows).unwrap_or(u64::MAX))
@@ -2513,7 +2520,7 @@ impl CatalogExec<'_> {
             let loads = std::mem::take(&mut into.loads);
             self.insert_text(&into, &binds, loads).map_err(|e| {
                 let cells: Vec<_> = binds.values().filter_map(|b| b.array.as_deref()).collect();
-                too_long(typed, into.located(&cells, e))
+                load::refused_cell(too_long(typed, into.located(&cells, e)))
             })?;
         } else {
             self.insert_records(table, copy.alias.as_deref(), plan, typed, &cells, &into)
@@ -2521,7 +2528,7 @@ impl CatalogExec<'_> {
                     // An error in the value of a record that is an object has no
                     // place (recorded).
                     if !matches!(format, FileFormat::Csv(_)) {
-                        return too_long(typed, e);
+                        return load::refused_cell(too_long(typed, e));
                     }
                     let cells: Vec<_> = cells.iter().map(Vec::as_slice).collect();
                     too_long(typed, into.located(&cells, e))
