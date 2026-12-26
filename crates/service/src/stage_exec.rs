@@ -1930,12 +1930,14 @@ impl CatalogExec<'_> {
         };
         let mut found: Vec<Inferred> = Vec::new();
         let files = select(stages, &stage, &location.path, None)?;
+        let mut read = 0;
         for file in &files {
             let name = stage.path(&file.file);
             // Removed since it was listed: as if it had not been.
             let Some(bytes) = stages.read_if_there(&file.file.key)? else {
                 continue;
             };
+            read += 1;
             let schema = parquet_schema(bytes).ok_or_else(|| {
                 SfError::not_supported(format!(
                     "INFER_SCHEMA from a file that can't be read as Parquet ('{name}')"
@@ -1978,7 +1980,7 @@ impl CatalogExec<'_> {
                     text(c.name.clone()),
                     text(c.ty.clone()),
                     // A column that some file lacks can be NULL (recorded).
-                    Value::Boolean(c.nullable || c.files.len() < files.len()),
+                    Value::Boolean(c.nullable || c.files.len() < read),
                     // As recorded, the name is not quoted, whatever is in it.
                     text(format!("$1:{}::{}", c.name, c.ty)),
                     text(c.files.join(", ")),
