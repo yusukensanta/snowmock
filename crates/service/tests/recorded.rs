@@ -285,6 +285,7 @@ recorded! {
     create_table_as_and_like
     ctes
     ctas_typed
+    default_text
     defaults_and_conditions
     delete
     describe_views

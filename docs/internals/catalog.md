@@ -160,6 +160,7 @@ A retention time of 0 on a schema or database is not modelled: they can always b
   - Its DEFAULT must be a literal, possibly in parentheses or with a minus sign (`002263` otherwise).
   - The literal's type must fit the column (`002023`): numbers fit `NUMBER` and `FLOAT`, strings fit `VARCHAR` of any length and `VARIANT`, booleans fit `BOOLEAN`, and NULL fits everything. A BINARY column takes no default (`002260`).
   - A `NOT NULL` column without a non-NULL default can't be added to a table with rows (`002200`).
+  - A default is stored as Snowflake writes it for the recorded forms (`TRUE`, `CURRENT_TIMESTAMP()`, `CAST(… AS DATE)`, brackets around inner operations; `default_text.txt`), so `DESCRIBE`, `SHOW COLUMNS` and `INFORMATION_SCHEMA` show it like `GET_DDL`. `1.50` stays where Snowflake shows `1.5`, `DEFAULT NULL` shows `null` where Snowflake shows none, and functions that Snowflake writes as others (`SYSDATE()`, `TO_NUMBER`) stay (#798).
   - The `002263` message shows the expression as written. Snowflake shows its own rendering (`UPPER('x')`, `UNARY PLUS(3)`, `CAST('2024-01-01' AS DATE)`), and reports `- -1` as `001005`.
 - Tables changed before column ids existed, that already had a column dropped and added again, can still read the dropped column's old data ([ADR 0009](../adr/0009-column-ids-in-partitions.md)).
 - Dropping the session's current database leaves the session context unchanged. Later statements fail with "does not exist".

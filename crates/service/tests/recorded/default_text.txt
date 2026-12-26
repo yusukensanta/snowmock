@@ -1,0 +1,26 @@
+> CREATE OR REPLACE TABLE ~df (a BOOLEAN DEFAULT false, b TIMESTAMP_NTZ DEFAULT current_timestamp, c DATE DEFAULT Current_Date, d VARCHAR DEFAULT 'a''b'::varchar, f INT DEFAULT (1), g VARCHAR DEFAULT current_user, k DATE DEFAULT '2024-01-01'::DATE, l TIMESTAMP_NTZ DEFAULT '2024-01-01 00:00:00'::timestamp_ntz, m BOOLEAN DEFAULT (TRUE), p FLOAT DEFAULT 1e3, q INT DEFAULT -1, t VARCHAR DEFAULT CAST('z' AS string), u TIMESTAMP DEFAULT current_timestamp(), v INT DEFAULT 1 + 2 * 3, w VARCHAR DEFAULT upper('x') || 'y', x VARCHAR DEFAULT current_timestamp::varchar, y BOOLEAN DEFAULT not true)
+ok
+
+> SELECT column_name, column_default FROM SNOWMOCK_CLAUDE_DB.INFORMATION_SCHEMA.COLUMNS WHERE table_schema = 'VERIFY_MERGE' AND table_name = 'DF' ORDER BY ordinal_position
+[{"COLUMN_DEFAULT":"FALSE","COLUMN_NAME":"A"},{"COLUMN_DEFAULT":"CURRENT_TIMESTAMP()","COLUMN_NAME":"B"},{"COLUMN_DEFAULT":"CURRENT_DATE()","COLUMN_NAME":"C"},{"COLUMN_DEFAULT":"'a''b'","COLUMN_NAME":"D"},{"COLUMN_DEFAULT":"1","COLUMN_NAME":"F"},{"COLUMN_DEFAULT":"CURRENT_USER()","COLUMN_NAME":"G"},{"COLUMN_DEFAULT":"CAST('2024-01-01' AS DATE)","COLUMN_NAME":"K"},{"COLUMN_DEFAULT":"CAST('2024-01-01 00:00:00' AS TIMESTAMP_NTZ(9))","COLUMN_NAME":"L"},{"COLUMN_DEFAULT":"TRUE","COLUMN_NAME":"M"},{"COLUMN_DEFAULT":"1000","COLUMN_NAME":"P"},{"COLUMN_DEFAULT":"-1","COLUMN_NAME":"Q"},{"COLUMN_DEFAULT":"'z'","COLUMN_NAME":"T"},{"COLUMN_DEFAULT":"CURRENT_TIMESTAMP()","COLUMN_NAME":"U"},{"COLUMN_DEFAULT":"1 + (2 * 3)","COLUMN_NAME":"V"},{"COLUMN_DEFAULT":"(UPPER('x')) || 'y'","COLUMN_NAME":"W"},{"COLUMN_DEFAULT":"CAST(CURRENT_TIMESTAMP() AS VARCHAR)","COLUMN_NAME":"X"},{"COLUMN_DEFAULT":"NOT(TRUE)","COLUMN_NAME":"Y"}]
+
+> INSERT INTO ~df (q) VALUES (5)
+[{"#rows inserted":1}]
+
+> SELECT a, d, f, k, m, p, t, v, w, y FROM ~df
+[{"A":false,"D":"a'b","F":1,"K":"2024-01-01","M":true,"P":1.000000000000000e+03,"T":"z","V":7,"W":"Xy","Y":false}]
+
+> CREATE OR REPLACE TABLE ~df2 (a INT DEFAULT 1 + 2 + 3, b VARCHAR DEFAULT 'a' || 'b' || 'c', c INT DEFAULT 2 * 3 + 1, d BOOLEAN DEFAULT 1 = 1 AND 2 > 1, e VARCHAR DEFAULT 'z'::text, f VARCHAR DEFAULT 5::string)
+ok
+
+> SELECT column_name, column_default FROM SNOWMOCK_CLAUDE_DB.INFORMATION_SCHEMA.COLUMNS WHERE table_schema = 'VERIFY_MERGE' AND table_name = 'DF2' ORDER BY ordinal_position
+[{"COLUMN_DEFAULT":"(1 + 2) + 3","COLUMN_NAME":"A"},{"COLUMN_DEFAULT":"'a' || 'b' || 'c'","COLUMN_NAME":"B"},{"COLUMN_DEFAULT":"(2 * 3) + 1","COLUMN_NAME":"C"},{"COLUMN_DEFAULT":"(1 = 1) AND (2 > 1)","COLUMN_NAME":"D"},{"COLUMN_DEFAULT":"'z'","COLUMN_NAME":"E"},{"COLUMN_DEFAULT":"CAST(5 AS VARCHAR)","COLUMN_NAME":"F"}]
+
+> CREATE OR REPLACE TABLE ~df3 (k INT, a INT DEFAULT 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1)
+ok
+
+> INSERT INTO ~df3 (k) VALUES (1)
+[{"#rows inserted":1}]
+
+> SELECT a FROM ~df3
+[{"A":60}]
