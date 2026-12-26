@@ -89,6 +89,7 @@ How far each Snowflake command and function is supported is tracked in `registry
   - `TIMESTAMP_TZ` columns holding data;
   - most `ALTER TABLE` actions, and `COMMENT ON DATABASE` or `SCHEMA` ([catalog](internals/catalog.md));
   - clauses after a table that the engine doesn't apply: Time Travel (`AT`, `BEFORE`), `CHANGES`, `SAMPLE` and `TABLESAMPLE`; and `CONNECT BY`. Until v0.14.13 they were ignored and the query read the whole current table (#354).
+- `PIVOT` over a list of values gives Snowflake's columns and names ([pivot](internals/pivot.md), recorded 2026-12-26). `IN (ANY …)`, `IN (<subquery>)`, a few aggregates and values without an alias other than constants written as one literal are `SNOWMOCK-0001`. `DEFAULT ON NULL` over a `SUM` can have less precision.
 - `COUNT(x.*)` is `SNOWMOCK-0001`. Snowflake counts the rows without a NULL in any column (recorded 2026-12-26); versions up to v0.14.13 counted all rows when `x` was a subquery.
 - `FOR UPDATE` fails with `000002` (`0A000`), as recorded on Snowflake. For the Time Travel clauses Snowflake has errors of its own, recorded for a table without history (`000707`, `000709`) and without change tracking (`091930`); snowmock answers `SNOWMOCK-0001` in every case.
 - A query reads a view as the view's query in its place, also in joins, subqueries, CTEs and other views, with the view's tables resolved in the view's own schema. Compared with a real account on 2026-12-26 ([views-and-ctas](internals/views-and-ctas.md)), what differs is:

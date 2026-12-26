@@ -34,6 +34,14 @@
   crate: snowmock-service
   internals_note: docs/internals/catalog.md
 
+- id: sql.pivot
+  kind: command
+  name: PIVOT
+  docs: https://docs.snowflake.com/en/sql-reference/constructs/pivot
+  level: L2
+  crate: snowmock-sql
+  internals_note: docs/internals/pivot.md
+
 - id: sql.drop_database
   kind: command
   docs: https://docs.snowflake.com/en/sql-reference/sql/drop-database

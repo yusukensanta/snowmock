@@ -26,6 +26,9 @@ mod function_tests;
 mod gate;
 mod grant_exec;
 mod info_schema;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod pivot_tests;
 mod results;
 mod sequences;
 #[cfg(test)]
