@@ -26,7 +26,7 @@ mod construct;
 mod extreme;
 mod flatten;
 mod functions;
-mod implicit;
+pub(crate) mod implicit;
 pub mod json;
 #[cfg(test)]
 mod json_recorded;
@@ -81,6 +81,8 @@ use json::Json;
 /// derive a result's nullability from the arguments: `PARSE_JSON('')` is NULL
 /// though its argument is not.
 pub(crate) fn register(ctx: &SessionContext) {
+    // The functions that take a lambda over an array.
+    crate::higher_order::register(ctx);
     let scalars = functions::functions()
         .into_iter()
         .chain(path::functions())

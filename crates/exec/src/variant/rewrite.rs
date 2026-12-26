@@ -62,7 +62,14 @@ use crate::{collecting, events, literal, mixed_bytes, sized};
 
 /// Engine functions that hand a value on as it is: the INSERT's wrapper of a
 /// cell, and the marks of a length, a scale or nullability on a conditional.
-const PASS: [&str; 3] = [CELL, "snowmock_width", "snowmock_nullable"];
+const PASS: [&str; 5] = [
+    CELL,
+    "snowmock_width",
+    "snowmock_nullable",
+    // A `DECODE` whose first argument is evaluated once, and what stands for it.
+    crate::decode::LET,
+    crate::decode::SUBJECT,
+];
 
 /// Functions whose result is one of their arguments.
 const MIXED: [&str; 3] = ["coalesce", "nvl", "nvl2"];
@@ -1086,7 +1093,7 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
             // `FILTER`, `TRANSFORM` and `REDUCE` know these values; what is in a
             // lambda's body is looked at as any expression is.
             Expr::HigherOrderFunction(f) => {
-                crate::higher_order::check(f.func.name(), &f.args, schema)?
+                crate::higher_order::check(f.func.name(), &f.args, schema)?;
             }
             Expr::Literal(value, _) if value.is_null() => {}
             // The columns of a FLATTEN or a split each evaluate its input: they
