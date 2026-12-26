@@ -823,7 +823,7 @@ fn is_strict(name: &str) -> bool {
         || FUNCTIONS.iter().any(|f| f.0 == name)
 }
 
-const STRICT: [&str; 28] = [
+const STRICT: [&str; 29] = [
     "snowmock_compared_day",
     "snowmock_midnight",
     "snowmock_div0",
@@ -836,6 +836,7 @@ const STRICT: [&str; 28] = [
     "snowmock_ltz_cast",
     "snowmock_width",
     "snowmock_nullable",
+    "snowmock_kept",
     "snowmock_neg",
     "snowmock_plus",
     "snowmock_add",
