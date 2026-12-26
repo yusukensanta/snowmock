@@ -64,10 +64,12 @@ use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr, create_physica
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::utils::JoinFilter;
 use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec};
-use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+use datafusion::physical_plan::recursive_query::RecursiveQueryExec;
 use snowmock_sql::{CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH};
 
 use crate::chains;
@@ -1754,6 +1756,7 @@ impl PhysicalOptimizerRule for PinProjections {
         plan: Arc<dyn ExecutionPlan>,
         _config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        let plan = plan.transform_down(under_recursion).data()?;
         plan.transform_up(|plan| {
             if let Some(join) = guarded_join(&plan)? {
                 return Ok(Transformed::yes(join));
@@ -1762,13 +1765,7 @@ impl PhysicalOptimizerRule for PinProjections {
                 return Ok(Transformed::no(plan));
             };
             let input = projection.input();
-            let schema = input.schema();
-            if input.children().is_empty()
-                || !projection
-                    .expr()
-                    .iter()
-                    .any(|e| classify(&e.expr, &schema).0.can_fail())
-            {
+            if !pins(projection) {
                 return Ok(Transformed::no(plan));
             }
             let pin = HashMap::from([(PIN.to_string(), String::new())]);
@@ -1782,6 +1779,80 @@ impl PhysicalOptimizerRule for PinProjections {
         })
         .data()
     }
+}
+
+/// Whether `projection` is one to pin.
+fn pins(projection: &ProjectionExec) -> bool {
+    let input = projection.input();
+    let schema = input.schema();
+    !input.children().is_empty()
+        && projection
+            .expr()
+            .iter()
+            .any(|e| classify(&e.expr, &schema).0.can_fail())
+}
+
+/// The engine's recursive operator takes no input whose schema has metadata of
+/// its own, such as a pin's. So a projection to pin that would be such an input
+/// gets names of its own, with a projection above that gives the names back
+/// (#483).
+fn under_recursion(plan: Arc<dyn ExecutionPlan>) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    let Some(recursion) = plan.downcast_ref::<RecursiveQueryExec>() else {
+        return Ok(Transformed::no(plan));
+    };
+    let terms = [recursion.static_term(), recursion.recursive_term()];
+    let apart = [set_apart(terms[0])?, set_apart(terms[1])?];
+    if apart.iter().all(Option::is_none) {
+        return Ok(Transformed::no(plan));
+    }
+    let children = terms
+        .into_iter()
+        .zip(apart)
+        .map(|(term, apart)| apart.unwrap_or_else(|| Arc::clone(term)))
+        .collect();
+    replace_children_if_necessary(plan, children).map(Transformed::yes)
+}
+
+/// `plan` with the projection to pin that gives it its schema set apart, if
+/// there is one.
+fn set_apart(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    let Some(projection) = plan.downcast_ref::<ProjectionExec>() else {
+        // An operator that passes its input's schema on passes the pin on too.
+        return match plan.children().as_slice() {
+            [child] if child.schema() == plan.schema() => match set_apart(child)? {
+                Some(child) => {
+                    replace_children_if_necessary(Arc::clone(plan), vec![child]).map(Some)
+                }
+                None => Ok(None),
+            },
+            _ => Ok(None),
+        };
+    };
+    if !pins(projection) {
+        return Ok(None);
+    }
+    let inner: Vec<ProjectionExpr> = projection
+        .expr()
+        .iter()
+        .enumerate()
+        .map(|(i, e)| ProjectionExpr::new(Arc::clone(&e.expr), format!("\u{1f}p{i}")))
+        .collect();
+    let inner: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
+        inner,
+        Arc::clone(projection.input()),
+    )?);
+    let schema = inner.schema();
+    let back: Vec<ProjectionExpr> = plan
+        .schema()
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(i, field)| {
+            let column = Column::new(schema.field(i).name(), i);
+            ProjectionExpr::new(Arc::new(column), field.name().clone())
+        })
+        .collect();
+    Ok(Some(Arc::new(ProjectionExec::try_new(back, inner)?)))
 }
 
 /// Evaluates each condition of a filter that can fail only on the rows that those
