@@ -719,6 +719,7 @@ fn date_part_at(function: &str) -> Option<usize> {
         "dateadd" | "timeadd" | "timestampadd" | "datediff" | "timediff" | "timestampdiff"
         | "date_trunc" | "date_part" | "datetrunc" => Some(0),
         "last_day" | "trunc" | "truncate" => Some(1),
+        "time_slice" => Some(2),
         _ => None,
     }
 }

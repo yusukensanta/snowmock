@@ -4,7 +4,7 @@
 
 use snowmock_catalog::{PartitionMeta, Table};
 use snowmock_core::{SfError, SfResult, Value};
-use snowmock_exec::{IntoTarget, TableInput, stack_for};
+use snowmock_exec::{ColumnSpec, IntoTarget, ResultColumn, TableInput, stack_for};
 use snowmock_sql::{MultiInsert, MultiRows, SqlQuery};
 
 use super::{CHANGE_ATTEMPTS, COUNT, column_positions, partition_paths, spec, written_table};
@@ -60,6 +60,35 @@ fn multi_rows(
     Ok((rows, values))
 }
 
+/// The query of a statement.
+struct Source {
+    names: Vec<String>,
+    columns: Vec<ResultColumn>,
+    sql: String,
+    tables: Vec<TableInput>,
+}
+
+/// The rows of the statement's query as a table without partitions: what the
+/// types of a function's arguments are told from before the rows are there
+/// (`function_calls.rs`).
+fn source_input(names: &[String], columns: &[ResultColumn]) -> TableInput {
+    let columns = names.iter().zip(columns).zip(0..);
+    TableInput {
+        // Where the engine looks for a name without a schema.
+        name: ["datafusion", "public", snowmock_sql::SOURCE_ROWS].map(str::to_string),
+        columns: columns
+            .map(|((name, column), id)| ColumnSpec {
+                id,
+                name: name.clone(),
+                ty: column.ty,
+                nullable: column.nullable,
+                fill: None,
+            })
+            .collect(),
+        partitions: Vec::new(),
+    }
+}
+
 /// One column for each table, in the order the statement first names them.
 fn result_columns(tables: &[Written]) -> Vec<Column> {
     tables
@@ -100,17 +129,21 @@ impl CatalogExec<'_> {
         Ok(Targets { tables, clauses })
     }
 
-    /// The names of the columns of the statement's query, and the query for
-    /// the engine.
-    fn multi_source(&self, source: &SqlQuery) -> SfResult<(Vec<String>, String, Vec<TableInput>)> {
+    /// The columns of the statement's query, and the query for the engine.
+    fn multi_source(&self, source: &SqlQuery) -> SfResult<Source> {
         let (sql, tables) = self.prepare(source, "SELECT", None)?;
         let planning = self.planning(stack_for(&sql, &tables));
         let time = self.statement_time();
         let columns = self
             .engine
             .describe_as(&sql, tables.clone(), time, planning)?;
-        let names = columns.into_iter().map(|c| c.name).collect();
-        Ok((names, sql, tables))
+        let names = columns.iter().map(|c| c.name.clone()).collect();
+        Ok(Source {
+            names,
+            columns,
+            sql,
+            tables,
+        })
     }
 
     /// The result shape of an `INSERT ALL` or `FIRST`, after the checks that
@@ -118,8 +151,8 @@ impl CatalogExec<'_> {
     pub(crate) fn describe_multi_insert(&self, insert: &MultiInsert) -> SfResult<Output> {
         let targets = self.multi_targets(insert)?;
         let source = self.described(&insert.source)?;
-        let (names, ..) = self.multi_source(&source)?;
-        multi_rows(insert, &targets, &names)?;
+        let source = self.multi_source(&source)?;
+        multi_rows(insert, &targets, &source.names)?;
         Ok(Output {
             columns: result_columns(&targets.tables),
             rows: Vec::new(),
@@ -174,10 +207,16 @@ impl CatalogExec<'_> {
         targets: &Targets,
         last: bool,
     ) -> SfResult<Option<Output>> {
-        let (names, source_sql, source_tables) = self.multi_source(source)?;
+        let Source {
+            names,
+            columns,
+            sql: source_sql,
+            tables: source_tables,
+        } = self.multi_source(source)?;
         let (rows, values) = multi_rows(insert, targets, &names)?;
         let bound = self.bound(&rows.query)?;
-        let (mut sql, mut tables) = self.prepare(&bound, "INSERT", None)?;
+        let source_rows = source_input(&rows.names, &columns);
+        let (mut sql, mut tables) = self.prepare(&bound, "INSERT", Some(&source_rows))?;
         // The values of the columns that a clause gives none: `DEFAULT`, or
         // left out of its list.
         let mut extra: Vec<String> = Vec::new();

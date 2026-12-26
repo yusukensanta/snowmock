@@ -288,3 +288,37 @@ fn a_body_that_snowmock_lacks_fails_when_it_is_called() {
     ]);
     assert_eq!(s.fails("select next()").code, "SNOWMOCK-0001");
 }
+
+/// The conditions and values of an `INSERT ALL` read rows that are no table of the
+/// catalog (recorded 2026-12-26).
+#[test]
+fn an_insert_all_calls_functions() {
+    let s = Session::new(&[
+        "create table src(id int, amt number(10,2), nm varchar)",
+        "insert into src values (1, 10.55, 'a'), (2, 20.45, 'b'), (3, null, null)",
+        "create table o1(id int, v varchar)",
+        "create table o2(id int, v number(10,2))",
+        "create function gross(a number(10,2), r number(4,3) default 0.1) returns number(12,2) as 'round(a * (1 + r), 1)'",
+        "insert all when gross(amt) > 20 then into o1 values (id, nm) \
+         else into o2 values (id, gross(amt)) select * from src",
+    ]);
+    s.check(&[
+        ("select * from o1", &["2|b"]),
+        (
+            "select id, v::varchar from o2 order by id",
+            &["1|11.60", "3|-"],
+        ),
+    ]);
+}
+
+#[test]
+fn a_body_names_the_part_of_a_time_slice() {
+    let s = Session::new(&[
+        "create function slot(x timestamp_ntz) returns timestamp_ntz as 'time_slice(x, 15, minute)'",
+        "create function quarter_end(x date) returns date as 'last_day(x, quarter)'",
+    ]);
+    s.check(&[
+        ("select slot('2024-05-06 07:44:59')::varchar", &["2024-05-06 07:30:00.000"]),
+        ("select quarter_end('2024-05-06')::varchar", &["2024-06-30"]),
+    ]);
+}

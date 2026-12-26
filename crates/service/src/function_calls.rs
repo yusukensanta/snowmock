@@ -699,7 +699,10 @@ impl CatalogExec<'_> {
         let asked = asked
             .query()
             .ok_or_else(|| SfError::internal("a query that is gone"))?;
-        let (sql, tables) = self.prepare(asked, action, target)?;
+        let (sql, mut tables) = self.prepare(asked, action, target)?;
+        // The rows that an `INSERT ALL` holds are no table of the catalog.
+        let held = target.filter(|t| t.name[2] == snowmock_sql::SOURCE_ROWS);
+        tables.extend(held.cloned());
         let planning = self.planning(stack_for(&sql, &tables));
         let time = self.statement_time();
         let (types, failed) = self
