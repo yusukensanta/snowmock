@@ -283,9 +283,32 @@ pub fn session_changes(
     for ((param, _), (_, value)) in changes.iter().zip(&out) {
         if let Some(value) = value {
             check(param, value)?;
+            check_in_session(param, value)?;
         }
     }
     Ok(out)
+}
+
+/// Refuses a value that a session would take and then not follow. A user
+/// object may still hold it: no session reads it from there.
+///
+/// # Errors
+/// `SNOWMOCK-0001` for `TIMESTAMP_TYPE_MAPPING` of `TIMESTAMP_LTZ` or
+/// `TIMESTAMP_TZ` (#814), `001008` for another word, as on Snowflake.
+fn check_in_session(param: &Parameter, value: &str) -> SfResult<()> {
+    if param.name != "TIMESTAMP_TYPE_MAPPING" || value.eq_ignore_ascii_case("TIMESTAMP_NTZ") {
+        return Ok(());
+    }
+    if ["TIMESTAMP_LTZ", "TIMESTAMP_TZ"]
+        .iter()
+        .any(|other| value.eq_ignore_ascii_case(other))
+    {
+        // TIMESTAMP is TIMESTAMP_NTZ wherever a statement is read.
+        return Err(SfError::not_supported(
+            "a TIMESTAMP_TYPE_MAPPING other than TIMESTAMP_NTZ",
+        ));
+    }
+    Err(invalid_value(param.name, value))
 }
 
 /// `literal` as `param`'s value, when it is written as the parameter's type.
@@ -582,7 +605,9 @@ where
         .collect();
     for (name, value) in &values {
         if let Some(param) = find(name) {
-            check(param, value).map_err(|e| SfError::new(e.code, "08001", e.message))?;
+            check(param, value)
+                .and_then(|()| check_in_session(param, value))
+                .map_err(|e| SfError::new(e.code, "08001", e.message))?;
         }
     }
     Ok(values)
