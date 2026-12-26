@@ -414,6 +414,10 @@ pub enum Compiled {
         kind: TableKind,
         /// Column names, canonical; empty means the query's.
         columns: Vec<String>,
+        /// The columns with their types, when the list has types; else empty.
+        definitions: Vec<ColumnDef>,
+        /// The keys that such a list has.
+        constraints: Vec<NewConstraint>,
         /// Comment.
         comment: Option<String>,
         /// What gives the table its column types and its rows.
@@ -1796,6 +1800,7 @@ mod tests {
             columns,
             comment,
             query,
+            ..
         } = compiled(
             "create or replace transient table raw.t comment = 'c' as select a, b + 1 as c from u",
         )
@@ -1860,6 +1865,46 @@ mod tests {
             (err.code.as_str(), err.sqlstate.as_str()),
             ("002025", "42S21")
         );
+    }
+
+    #[test]
+    fn create_table_as_select_with_types_defines_the_columns() {
+        // As dbt writes a model with a contract.
+        let Compiled::CreateTableAs {
+            columns,
+            definitions,
+            constraints,
+            query,
+            ..
+        } = compiled(
+            "create or replace transient table db.s.t (id integer not null, \"n\" varchar(5), \
+             primary key (id)) as (select id, n from (select 1 as id, 'a' as n) as model_subq)",
+        )
+        else {
+            panic!("not a CTAS")
+        };
+        assert_eq!(columns, ["ID", "n"]);
+        assert_eq!(definitions[0].ty, SfType::INTEGER);
+        assert!(definitions[0].primary_key && !definitions[0].nullable);
+        assert_eq!(definitions[1].ty, SfType::Varchar { length: 5 });
+        assert_eq!(constraints.len(), 1);
+        assert!(query.render(&|n| n.clone()).contains("SELECT \"ID\""));
+        // The list names the columns, so the query needn't.
+        let Compiled::CreateTableAs { definitions, .. } =
+            compiled("create table t (a int) as select b + 1 from u")
+        else {
+            panic!("not a CTAS")
+        };
+        assert_eq!(definitions.len(), 1);
+        for (sql, code) in [
+            ("create table t (a int, a int) as select 1, 2", "002025"),
+            (
+                "create table t (a int, primary key (b)) as select 1",
+                "000904",
+            ),
+        ] {
+            assert_eq!(compile(sql).unwrap_err().code, code, "{sql}");
+        }
     }
 
     /// The query of a CTAS, written out for the engine.
@@ -2007,7 +2052,8 @@ mod tests {
     fn create_table_forms_snowmock_cannot_run_are_rejected() {
         for sql in [
             "create table t clone u",
-            "create table t (a int, b varchar) as select 1, 'x'",
+            "create table t (a int) cluster by (a) as select 1",
+            "create or replace table t (a int) copy grants as select 1",
             "create table t like u cluster by (a)",
             "create table t (a int) like u",
             "create table t with tag (x = 'y') as select 1 as a",

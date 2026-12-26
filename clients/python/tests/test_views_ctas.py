@@ -234,7 +234,7 @@ def test_create_table_like_copies_columns_defaults_and_nullability(cur):
 def test_forms_that_are_not_supported_say_so(cur):
     for sql in [
         "create table cloned clone orders",
-        "create table typed (a int) as select id from orders",
+        "create table typed (a int) cluster by (a) as select id from orders",
         "create table shaped3 (a int) like orders",
     ]:
         with pytest.raises(DatabaseError) as err:
@@ -318,3 +318,23 @@ def test_describe_of_a_view(cur):
         assert [(r[0], r[1], r[3], r[9]) for r in rows] == expected
         assert [c.name for c in cur.description][:4] == ["name", "type", "kind", "null?"]
     assert cur.execute("select count(*) from described__tmp").fetchall() == [(0,)]
+
+
+def test_a_model_with_a_contract(cur):
+    """dbt gives the columns of a model with a contract types and keys."""
+    cur.execute("create or replace table raw_people (id int, name varchar)")
+    cur.execute("insert into raw_people values (1, 'ann'), (2, null)")
+    cur.execute(
+        "create or replace transient table people (id integer not null, name varchar(10), primary key (id)) "
+        "as (select id, name from (select id, name from raw_people) as model_subq)"
+    )
+    rows = cur.execute("describe table people").fetchall()
+    assert [(r[0], r[1], r[3], r[5]) for r in rows] == [
+        ("ID", "NUMBER(38,0)", "N", "Y"),
+        ("NAME", "VARCHAR(10)", "Y", "N"),
+    ]
+    assert cur.execute("select * from people order by id").fetchall() == [(1, "ann"), (2, None)]
+    with pytest.raises(DatabaseError) as err:
+        cur.execute("create or replace table people (id int, name varchar not null) as select * from raw_people")
+    assert (err.value.errno, err.value.sqlstate) == (100072, "22000")
+    assert cur.execute("select count(*) from people").fetchone() == (2,)

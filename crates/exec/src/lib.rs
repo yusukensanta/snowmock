@@ -577,12 +577,15 @@ impl Engine {
                     ),
                 ));
             }
-            assign::check_types(
-                positions
-                    .iter()
-                    .filter_map(|&i| target.columns.get(i))
-                    .zip(schema.fields().iter().map(AsRef::as_ref)),
-            )?;
+            let pairs = positions
+                .iter()
+                .filter_map(|&i| target.columns.get(i))
+                .zip(schema.fields().iter().map(AsRef::as_ref));
+            if target.defines {
+                assign::check_defined(pairs)?;
+            } else {
+                assign::check_types(pairs)?;
+            }
             let (schema, batches) = plan.collect().await?;
             let source = concat_batches(&schema, &batches)
                 .map_err(|e| SfError::internal(format!("concat: {e}")))?;

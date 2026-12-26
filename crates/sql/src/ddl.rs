@@ -175,7 +175,7 @@ fn reject_table_clauses(ct: &CreateTable, form: &str) -> SfResult<()> {
         "AGGREGATION POLICY"
     } else if ct.with_tags.is_some() {
         "TAG"
-    } else if !ct.constraints.is_empty() {
+    } else if ct.columns.is_empty() && !ct.constraints.is_empty() {
         "a table constraint"
     } else if ct.with_storage_lifecycle_policy.is_some() {
         "STORAGE LIFECYCLE POLICY"
@@ -344,21 +344,63 @@ pub(crate) fn without_ctas_names(sql: &str) -> Option<(String, Vec<String>)> {
     Some((format!("{}{blanks}{}", &sql[..from], &sql[to..]), names))
 }
 
-/// `CREATE TABLE name [(a, b)] AS <query>`. The column list may only rename
-/// (`names`, see [`without_ctas_names`]): a list with types would convert the
-/// query's columns.
+/// The columns of a `CREATE TABLE` with their types, and its keys with the
+/// options that are `written` in it.
+fn columns_and_keys(
+    ct: &CreateTable,
+    keys: &Written,
+) -> SfResult<(Vec<ColumnDef>, Vec<NewConstraint>)> {
+    let mut columns = ct
+        .columns
+        .iter()
+        .map(column)
+        .collect::<SfResult<Vec<_>>>()?;
+    let mut constraints: Vec<NewConstraint> = Vec::new();
+    for (def, column) in ct.columns.iter().zip(&columns) {
+        constraints.extend(inline_constraints(def, &column.name, keys)?);
+    }
+    for constraint in &ct.constraints {
+        constraints.push(table_constraint(constraint, keys)?);
+    }
+    for constraint in &constraints {
+        for name in &constraint.columns {
+            let column = columns.iter_mut().find(|c| c.name == *name).ok_or_else(|| {
+                SfError::new(
+                    "000904",
+                    "42000",
+                    format!("SQL compilation error: error line 0 at position 0\ninvalid identifier '{name}'"),
+                )
+            })?;
+            match constraint.kind {
+                NewKey::Primary => {
+                    column.primary_key |= constraint.options.kept;
+                    column.nullable = false;
+                }
+                NewKey::Unique => column.unique |= constraint.options.kept,
+                NewKey::Foreign { .. } => {}
+            }
+        }
+    }
+    Ok((columns, constraints))
+}
+
+/// `CREATE TABLE name [(a, b)] AS <query>`. A column list without types gives
+/// names (`names`, see [`without_ctas_names`]); one with types defines the
+/// columns, which the query's values are converted to.
 fn create_table_as(
     ct: &CreateTable,
     query: &Query,
     sql: &str,
     names: &[String],
+    keys: &Written,
 ) -> SfResult<Compiled> {
     reject_table_clauses(ct, "AS SELECT")?;
-    if !ct.columns.is_empty() {
-        return Err(SfError::not_supported(
-            "CREATE TABLE ... AS SELECT with column types or options",
-        ));
-    }
+    let (definitions, constraints) = columns_and_keys(ct, keys)?;
+    let names: Vec<String> = if definitions.is_empty() {
+        names.to_vec()
+    } else {
+        definitions.iter().map(|c| c.name.clone()).collect()
+    };
     for (i, name) in names.iter().enumerate() {
         if names[..i].contains(name) {
             return Err(duplicate_column(name));
@@ -377,7 +419,9 @@ fn create_table_as(
         name: obj_name(&ct.name, 3)?,
         mode: mode(ct.or_replace, ct.if_not_exists)?,
         kind: table_kind(ct),
-        columns: names.to_vec(),
+        columns: names,
+        definitions,
+        constraints,
         comment: table_comment(ct),
         query: SqlQuery::new(query.clone(), sql),
     })
@@ -582,7 +626,7 @@ fn create_table(
                 "CREATE TABLE ... LIKE ... AS SELECT",
             ));
         }
-        return create_table_as(ct, query, sql, names);
+        return create_table_as(ct, query, sql, names, keys);
     }
     if let Some(like) = &ct.like {
         let CreateTableLikeKind::Plain(like) = like else {
@@ -609,37 +653,7 @@ fn create_table(
     if ct.copy_grants {
         return Err(SfError::not_supported("CREATE TABLE ... COPY GRANTS"));
     }
-    let mut columns = ct
-        .columns
-        .iter()
-        .map(column)
-        .collect::<SfResult<Vec<_>>>()?;
-    let mut constraints: Vec<NewConstraint> = Vec::new();
-    for (def, column) in ct.columns.iter().zip(&columns) {
-        constraints.extend(inline_constraints(def, &column.name, keys)?);
-    }
-    for constraint in &ct.constraints {
-        constraints.push(table_constraint(constraint, keys)?);
-    }
-    for constraint in &constraints {
-        for name in &constraint.columns {
-            let column = columns.iter_mut().find(|c| c.name == *name).ok_or_else(|| {
-                SfError::new(
-                    "000904",
-                    "42000",
-                    format!("SQL compilation error: error line 0 at position 0\ninvalid identifier '{name}'"),
-                )
-            })?;
-            match constraint.kind {
-                NewKey::Primary => {
-                    column.primary_key |= constraint.options.kept;
-                    column.nullable = false;
-                }
-                NewKey::Unique => column.unique |= constraint.options.kept,
-                NewKey::Foreign { .. } => {}
-            }
-        }
-    }
+    let (columns, constraints) = columns_and_keys(ct, keys)?;
     Ok(Compiled::CreateTable {
         name: obj_name(&ct.name, 3)?,
         mode: mode(ct.or_replace, ct.if_not_exists)?,
