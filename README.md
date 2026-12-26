@@ -112,7 +112,7 @@ Warehouses, account roles, users, and grants of roles, privileges and ownership 
 | JDBC driver (4.4.2) | Tested in CI with queries, transactions and file transfers |
 | Terraform provider | Tested in CI with warehouses, account roles, users and grants |
 | Go driver (2.4.1) | Tested in CI with queries, errors and file transfers |
-| dbt (dbt-core 1.12.8, dbt-snowflake 1.12.6) | Tested in CI with seeds, views, tables, incremental models, snapshots, data and unit tests and `docs generate`; microbatch models are not tested (#575) |
+| dbt (dbt-core 1.12.8, dbt-snowflake 1.12.6) | Tested in CI with seeds, views, tables, incremental models, snapshots, data and unit tests, `docs generate` and `clone`; microbatch models are not tested (#575) |
 | Snowflake CLI, other clients | Not tested |
 | Databases, schemas and tables, `SHOW`, `DESCRIBE` | Works, with gaps |
 | Sequences (`seq.NEXTVAL`) and `AUTOINCREMENT` / `IDENTITY` columns | Works; values are contiguous, which Snowflake doesn't promise; see the [sequences note](docs/internals/sequences.md) |
