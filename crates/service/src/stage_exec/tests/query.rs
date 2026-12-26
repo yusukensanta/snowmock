@@ -551,6 +551,39 @@ fn arguments_and_objects_that_do_not_exist_fail() {
 }
 
 #[test]
+fn a_header_is_not_for_queries_and_spaces_are_trimmed() {
+    let f = recorded();
+    f.run("create file format h type = csv parse_header = true");
+    f.run("create file format tq type = csv trim_space = true field_optionally_enclosed_by = '\"'");
+    f.run("create file format tb type = csv trim_space = true skip_blank_lines = true");
+    let content = "a, b \n 1 , x y \n   \n\" q \",z\n";
+    f.put("PUT file:///s.csv @c/s", "s.csv", content);
+    let refused = "Invalid file format \"PARSE_HEADER\" is only allowed for CSV INFER_SCHEMA and \
+                   MATCH_BY_COLUMN_NAME";
+    for select in [
+        "select $1 from @c/s",
+        "select $1 from @c/nofile",
+        "select count(*) from @c/s",
+    ] {
+        let sql = format!("{select} (file_format => h)");
+        check_errors(&f, &[(&sql, "002005", "42601", refused)]);
+    }
+    check(
+        &f,
+        &[
+            (
+                "select $1, $2, metadata$file_row_number n from @c/s (file_format => tq) order by n",
+                "a|b|1 1|x y|2 NULL|NULL|3  q |z|4",
+            ),
+            (
+                "select $1, $2, metadata$file_row_number n from @c/s (file_format => tb) order by n",
+                "a|b|1 1|x y|2 \" q \"|z|4",
+            ),
+        ],
+    );
+}
+
+#[test]
 fn a_file_that_cannot_be_read_names_the_place() {
     let f = recorded();
     f.put("PUT file:///q.csv @c/bad", "q.csv", "\"a\"x,b\nc,d\n");

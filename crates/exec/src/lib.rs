@@ -70,6 +70,7 @@ mod time_scale;
 mod timestamp_scale;
 mod timestamp_tz;
 mod unions;
+mod unique_keys;
 pub mod unload;
 pub mod variant;
 mod week;
@@ -109,7 +110,7 @@ use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_storage::{PartitionInfo, PartitionStore};
 use tokio::runtime::Handle;
 
-pub use assign::Target;
+pub use assign::{Refused, Target, refused};
 pub use held::{HeldColumn, HeldTable};
 pub use merge::{Merge, MergeAction, Merged};
 pub use sequence::Sequences;
@@ -637,7 +638,7 @@ fn optimizer_rules(time_zone: &str) -> Vec<Arc<dyn OptimizerRule + Send + Sync>>
         correlated::optimizer_rules(),
     )));
     // Last, since `guard` replaces `push_down_filter` and would drop this one's wrapper.
-    let mut rules = grand_totals::optimizer_rules(rules);
+    let mut rules = unique_keys::optimizer_rules(grand_totals::optimizer_rules(rules));
     // Before the engine takes a `BETWEEN` apart.
     rules.insert(0, Arc::new(lazy::KeepBetween));
     // Each time before the engine computes constants, or `long` does.
@@ -716,6 +717,8 @@ fn context(
     ctx.register_expr_planner(Arc::new(iff::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(branches::Planner::new()))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    ctx.register_relation_planner(Arc::new(unique_keys::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     register_aggregates(&mut ctx)?;
     for f in now::functions(&time.time_zone)

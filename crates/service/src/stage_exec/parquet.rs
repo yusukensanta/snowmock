@@ -165,6 +165,7 @@ pub(super) fn value_rows(
             modified,
             line: 0,
             row,
+            next: super::on_error::FILE_END,
             starts: Vec::new(),
         }));
     Ok(u64::try_from(rows.rows()).unwrap_or(u64::MAX))
