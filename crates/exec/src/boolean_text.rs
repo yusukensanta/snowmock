@@ -6,6 +6,7 @@
 //! none), and after a string, a `BOOLEAN` is its text, so `'abc' = b` is FALSE.
 //! The engine compares neither pair.
 
+use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
@@ -14,7 +15,7 @@ use datafusion::common::{DFSchema, NullEquality};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::{Cast, InSubquery, SetComparison};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
-use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Subquery};
+use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Subquery};
 
 use crate::comparisons::{is_comparison, typed};
 use crate::ltz::input_schema;
@@ -46,7 +47,7 @@ pub(crate) fn pair(first: &Expr, value: &mut Expr, schema: &DFSchema) -> Result<
     if !(typed(first) && typed(value)) {
         return Ok(false);
     }
-    let read = read_as(&first.get_type(schema)?, value, &value.get_type(schema)?);
+    let read = read_as(&first.type_of(schema)?, value, &value.type_of(schema)?);
     Ok(read.map(|read| *value = read).is_some())
 }
 
@@ -56,7 +57,7 @@ fn column(first: &Expr, query: &Subquery, schema: &DFSchema) -> Result<Option<Su
     let plan = query.subquery.as_ref();
     let only = Expr::Column(plan.schema().columns()[0].clone());
     let to = plan.schema().field(0).data_type();
-    let Some(read) = read_as(&first.get_type(schema)?, &only, to) else {
+    let Some(read) = read_as(&first.type_of(schema)?, &only, to) else {
         return Ok(None);
     };
     let name = plan.schema().field(0).name().clone();

@@ -36,6 +36,7 @@
 //! `FLOOR(x)` into `snowmock_floor(x)`. These and `sign` are registered only
 //! so the planner finds them, and it replaces each call.
 
+use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
@@ -44,8 +45,8 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
-    Cast, ColumnarValue, Expr, ExprSchemable, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
-    Signature, Volatility, lit,
+    Cast, ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    lit,
 };
 use snowmock_core::SfError;
 
@@ -153,7 +154,7 @@ impl ExprPlanner for Planner {
         if let (true, [arg, scale]) = (rounding, expr.args.as_slice()) {
             // A literal place below -38 fails to compile, except over a FLOAT,
             // which takes any place (`ceil(5.5::float, -40)` is 1e40, #280).
-            if !arg.get_type(schema)?.is_floating() {
+            if !arg.type_of(schema)?.is_floating() {
                 crate::int_args::check_scale(Some(scale))?;
             }
             // A NULL, FLOAT or string scale is `ROUND`'s `None`; `CEIL` and
@@ -161,7 +162,7 @@ impl ExprPlanner for Planner {
             let kind = if let Some(kind) = scale_of(scale) {
                 kind
             } else {
-                let ty = scale.get_type(schema)?;
+                let ty = scale.type_of(schema)?;
                 if !(ty.is_floating() || is_text(&ty) || ty == DataType::Null) {
                     return Ok(PlannerResult::Original(expr));
                 }
@@ -213,8 +214,8 @@ impl Planner {
         schema: &DFSchema,
         expr: RawScalarExpr,
     ) -> Result<PlannerResult<RawScalarExpr>> {
-        let arg_type = arg.get_type(schema)?;
-        let scale_type = written.get_type(schema)?;
+        let arg_type = arg.type_of(schema)?;
+        let scale_type = written.type_of(schema)?;
         // A FLOAT on either side, or a string beside a string (a bare NULL
         // counts as one), is a FLOAT with a real exponent (#278).
         if arg_type.is_floating()
@@ -305,7 +306,7 @@ fn with_float_scale(
 fn string_as_number(arg: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
     // A typed `NULL` string (`CAST(NULL AS VARCHAR)`) is the number `NULL`,
     // `NUMBER(18,0)` as an untyped one is (#278).
-    if is_null_literal(arg) && is_text(&arg.get_type(schema)?) {
+    if is_null_literal(arg) && is_text(&arg.type_of(schema)?) {
         return Ok(Some(lit(ScalarValue::Null)));
     }
     if let Some(text) = string_literal(arg) {
@@ -321,7 +322,7 @@ fn string_as_number(arg: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
         }));
     }
     let text = matches!(
-        arg.get_type(schema)?,
+        arg.type_of(schema)?,
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
     );
     Ok(text.then(|| {
@@ -397,7 +398,7 @@ fn negate(expr: RawScalarExpr, schema: &DFSchema) -> Result<PlannerResult<RawSca
         return Ok(PlannerResult::Original(expr));
     };
     let text = matches!(
-        arg.get_type(schema)?,
+        arg.type_of(schema)?,
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
     );
     let arg = if text {
@@ -416,7 +417,7 @@ fn other(
     expr: RawScalarExpr,
     schema: &DFSchema,
 ) -> Result<PlannerResult<RawScalarExpr>> {
-    let ty = expr.args[0].get_type(schema)?;
+    let ty = expr.args[0].type_of(schema)?;
     let text = matches!(
         ty,
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View

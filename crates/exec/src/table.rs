@@ -21,6 +21,7 @@
 //! DEFAULT it was added with, or NULL. Matching by id means a dropped column's
 //! data never shows through a later column of the same name.
 
+use crate::typing::TypeOf as _;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,9 +38,7 @@ use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, Tr
 use datafusion::common::{Column, DFSchema, ScalarValue};
 use datafusion::datasource::MemTable;
 use datafusion::error::{DataFusionError, Result as DfResult};
-use datafusion::logical_expr::{
-    Expr, ExprSchemable, Operator, TableProviderFilterPushDown, TableType,
-};
+use datafusion::logical_expr::{Expr, Operator, TableProviderFilterPushDown, TableType};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, InListExpr, LikeExpr, lit};
 use datafusion::physical_expr::utils::collect_columns;
@@ -229,7 +228,7 @@ fn widens(from: &DataType, to: &DataType) -> bool {
 fn null_tests_of_columns(filter: Expr, schema: &DFSchema) -> DfResult<Expr> {
     let uncast = |mut tested: Box<Expr>| -> DfResult<Box<Expr>> {
         while let Expr::Cast(cast) = tested.as_ref()
-            && widens(&cast.expr.get_type(schema)?, cast.field.data_type())
+            && widens(&cast.expr.type_of(schema)?, cast.field.data_type())
         {
             tested = cast.expr.clone();
         }

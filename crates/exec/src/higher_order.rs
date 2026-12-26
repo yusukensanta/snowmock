@@ -7,6 +7,7 @@
 //! `VARIANT` that is no array counts as an array of itself, and a JSON null as
 //! no array.
 
+use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, StringArray, UInt32Array};
@@ -17,9 +18,9 @@ use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::context::SessionContext;
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ExprSchemable, HigherOrderFunctionArgs, HigherOrderReturnFieldArgs,
-    HigherOrderSignature, HigherOrderUDF, HigherOrderUDFImpl, LambdaArgument,
-    LambdaParametersProgress, ValueOrLambda, Volatility,
+    ColumnarValue, Expr, HigherOrderFunctionArgs, HigherOrderReturnFieldArgs, HigherOrderSignature,
+    HigherOrderUDF, HigherOrderUDFImpl, LambdaArgument, LambdaParametersProgress, ValueOrLambda,
+    Volatility,
 };
 use snowmock_core::SfError;
 
@@ -275,7 +276,7 @@ pub(crate) fn check(name: &str, args: &[Expr], schema: &DFSchema) -> Result<()> 
         Ok(TreeNodeRecursion::Continue)
     })?;
     if let Some(DataType::Decimal128(_, read)) = read
-        && let DataType::Decimal128(_, made) = lambda.body.get_type(schema)?
+        && let DataType::Decimal128(_, made) = lambda.body.type_of(schema)?
         && made > read
     {
         let what = "REDUCE with a lambda that gives more decimal places each time";

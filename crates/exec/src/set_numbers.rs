@@ -32,6 +32,7 @@
 //! makes a `FLOAT` but the `NUMBER` it becomes here a `DECIMAL(30,15)`. [`union`]
 //! settles such a column, so that nothing above it was typed for another one.
 
+use crate::typing::TypeOf as _;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -180,7 +181,7 @@ fn target(branches: &[&LogicalPlan], i: usize) -> Result<Option<Target>> {
 fn branch<'a>(expr: &'a Expr, schema: &DFSchema) -> Branch<'a> {
     let null = |e: &Expr| matches!(e, Expr::Literal(value, _) if value.is_null());
     if null(expr) || matches!(expr, Expr::Cast(c) if null(&c.expr)) {
-        return match expr.get_type(schema) {
+        return match expr.type_of(schema) {
             Ok(ty) if ty == DataType::Null || ty.is_string() => Branch::Null,
             _ => match operand(expr, schema) {
                 Some(Operand::Number(f)) => Branch::Number(f),
@@ -194,7 +195,7 @@ fn branch<'a>(expr: &'a Expr, schema: &DFSchema) -> Branch<'a> {
     match operand(expr, schema) {
         Some(Operand::Null) => Branch::Null,
         Some(Operand::Number(f)) => Branch::Number(f),
-        None => match expr.get_type(schema) {
+        None => match expr.type_of(schema) {
             Ok(ty) if ty.is_string() => Branch::Text,
             Ok(ty) if ty.is_floating() => Branch::Float,
             _ => Branch::Other,
@@ -356,7 +357,7 @@ fn gives_an_argument(name: &str) -> bool {
 
 /// Whether `expr` is a number that no column of [`WAS_TEXT`] gave.
 fn other_number(expr: &Expr, schema: &DFSchema) -> bool {
-    !retyped(expr, schema) && expr.get_type(schema).is_ok_and(|t| t.is_numeric())
+    !retyped(expr, schema) && expr.type_of(schema).is_ok_and(|t| t.is_numeric())
 }
 
 fn read_as_text(exprs: &mut [Expr], schema: &DFSchema) -> bool {

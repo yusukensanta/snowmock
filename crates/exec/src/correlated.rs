@@ -32,6 +32,7 @@
 //! They are plain columns there, not a [`Key`], so the engine moves conditions on
 //! them as before (#338).
 
+use crate::typing::TypeOf as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -44,9 +45,9 @@ use datafusion::error::Result;
 use datafusion::logical_expr::expr::{GroupingSet, ScalarFunction};
 use datafusion::logical_expr::utils::{conjunction, split_conjunction, split_conjunction_owned};
 use datafusion::logical_expr::{
-    Aggregate, BinaryExpr, ColumnarValue, Expr, ExprSchemable, Filter, LogicalPlan, Operator,
-    Projection, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery,
-    Volatility, Window, check_subquery_expr,
+    Aggregate, BinaryExpr, ColumnarValue, Expr, Filter, LogicalPlan, Operator, Projection,
+    ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, Volatility,
+    Window, check_subquery_expr,
 };
 use datafusion::optimizer::decorrelate::PullUpCorrelatedExpr;
 use datafusion::optimizer::optimizer::{ApplyOrder, Optimizer};
@@ -540,7 +541,7 @@ impl Scope<'_> {
             Expr::Cast(cast)
                 if self.taken && !self.one_group && matches!(*cast.expr, Expr::Column(_)) =>
             {
-                keeps_apart(&cast.expr.get_type(schema)?, cast.field.data_type())
+                keeps_apart(&cast.expr.type_of(schema)?, cast.field.data_type())
             }
             _ => false,
         })
