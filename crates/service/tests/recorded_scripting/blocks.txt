@@ -628,10 +628,13 @@ begin return current_role is not null; end
 => ERR 904 42000 SQL compilation error: error line 1 at position 13\ninvalid identifier 'CURRENT_ROLE'
 begin let a varchar := 'zz'; let r varchar; select max($1:a::varchar) into :r from (select parse_json('{"a": "path"}')); return r; end
 => [["path"]] VARCHAR(134217728)
+snowmock: ERR SNOWMOCK-0001 0A000 bind placeholder $1 is not supported by snowmock yet
 begin let r varchar; select max($1:a::varchar) into :r from (select parse_json('{"a": "path"}')); return r; end
 => [["path"]] VARCHAR(134217728)
+snowmock: ERR SNOWMOCK-0001 0A000 bind placeholder $1 is not supported by snowmock yet
 begin let r varchar; select max(t.$1:a::varchar) into :r from (select parse_json('{"a": "path"}')) t; return r; end
 => [["path"]] VARCHAR(134217728)
+snowmock: ERR 904 42000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 21 : SQL compilation error: error line 0 at position 0\ninvalid identifier 'T.$1'
 begin let n int := 3; case (n) when 1 then return 1; when '3' then return 'three'; end; end
 => [["three"]] VARCHAR(134217728)
 begin let c int := 0; case (uniform(1, 1000000, random())) when 1 then return 'x'; when null then return 'n'; else return 'e'; end; end
