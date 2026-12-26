@@ -7,7 +7,7 @@
 snowmock is a local emulator of [Snowflake](https://www.snowflake.com), written in Rust. It speaks the Snowflake driver protocol, so the official drivers connect to it without changes. You need no account and spend no credits.
 
 > [!WARNING]
-> **snowmock is an early release (0.x) and covers a small part of Snowflake.** Tables, views, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, semi-structured data and many `SELECT` queries work. Time Travel and cloning don't work yet, and transactions are not isolated from other sessions. Check [what works](#what-works) before you build on it.
+> **snowmock is an early release (0.x) and covers a small part of Snowflake.** Tables, views, DML, stages and loading, semi-structured data, scripting and many `SELECT` queries work. Time Travel doesn't work yet, and transactions are not isolated from other sessions. Check [what works](#what-works) before you build on it.
 
 snowmock is an independent project. It is not affiliated with or endorsed by Snowflake Inc.
 
@@ -104,6 +104,16 @@ Warehouses, account roles, users, and grants of roles, privileges and ownership 
 
 </details>
 
+## Load a file
+
+[`clients/python/examples`](clients/python/examples) loads a [CSV](clients/python/examples/load_csv.py), a [JSON](clients/python/examples/load_json.py) and a [Parquet](clients/python/examples/load_parquet.py) file with `PUT`, `COPY INTO` and `SELECT`. CI runs all three. With the server running, from a clone of this repository:
+
+```sh
+pip install "snowflake-connector-python[pandas]"
+python clients/python/examples/load_csv.py
+# [('Ada', Decimal('24.99')), ('Lin', Decimal('42.50'))]
+```
+
 ## What works
 
 | Area | State |
@@ -114,32 +124,26 @@ Warehouses, account roles, users, and grants of roles, privileges and ownership 
 | Go driver (2.4.1) | Tested in CI with queries, errors and file transfers |
 | dbt (dbt-core 1.12.8, dbt-snowflake 1.12.6) | Tested in CI with seeds, views, tables, incremental models (microbatch too), snapshots, data and unit tests, `docs generate` and `clone` |
 | Snowflake CLI, other clients | Not tested |
-| Databases, schemas and tables, `SHOW`, `DESCRIBE` | Works, with gaps |
-| Sequences (`seq.NEXTVAL`) and `AUTOINCREMENT` / `IDENTITY` columns | Works; values are contiguous, which Snowflake doesn't promise; see the [sequences note](docs/internals/sequences.md) |
-| `INFORMATION_SCHEMA.TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS`, `FUNCTIONS`, `PROCEDURES`, `TABLE_CONSTRAINTS`, `REFERENTIAL_CONSTRAINTS`, `APPLICABLE_ROLES`, `ENABLED_ROLES` and `INFORMATION_SCHEMA_CATALOG_NAME` | Can be queried in every database; other views are not yet there; see the [information schema note](docs/internals/information-schema.md) |
-| `INSERT` and `SELECT`: joins, CTEs, window functions, `QUALIFY` | Works, with gaps |
-| Number types, casts and arithmetic | Compared with a real Snowflake account; [known differences](docs/compatibility.md) are listed |
-| Warehouses, roles and users | Stored, but nothing runs on a warehouse and permissions are not checked |
-| `GRANT`, `REVOKE`, `GRANT OWNERSHIP` and `SHOW GRANTS` | Stored and shown for roles, but nothing is checked: any role can do anything; see the [grants note](docs/internals/grants.md) |
-| `PUT`, `GET`, `LIST`, `REMOVE`, `COPY INTO <table>` and `COPY INTO <location>` with the Python connector; `PUT` and `GET` also with the JDBC, Go and Node.js drivers | Works for CSV, JSON and Parquet files in internal stages, and for `write_pandas`; staged files can also be queried (`SELECT $1 FROM @s`); see the [stages note](docs/internals/stages.md) |
-| Views, `CREATE TABLE … AS SELECT`, `CREATE TABLE … LIKE` | Works, with gaps: a view's query is checked when it is read; see the [views note](docs/internals/views-and-ctas.md) |
-| Streams, tasks, functions, procedures and policies | `CREATE` succeeds, but they have no effect and can't be queried or run |
-| `UPDATE`, `DELETE` and `TRUNCATE TABLE` | Works, also `UPDATE … FROM` and `DELETE … USING` with several tables or subqueries; see the [merge note](docs/internals/merge.md) |
-| `MERGE` with `UPDATE`, `DELETE` and `INSERT` clauses | Works, also with `ALL BY NAME` and for dbt's incremental models; see the [merge note](docs/internals/merge.md) |
-| Transactions | `BEGIN`, `COMMIT` and `ROLLBACK` work for one session; other sessions see uncommitted changes |
-| Time Travel, cloning | Not yet |
-| `VARIANT`, `OBJECT`, `ARRAY`, `FLATTEN` | Works, with gaps: no `SPLIT_TO_TABLE` and no `VARIANT` bind variables; see the [semi-structured note](docs/internals/semi-structured.md) |
-| Many functions, including `DATEADD`, `DATEDIFF` and `LISTAGG` | Not yet |
+| Databases, schemas, tables, views, `CREATE TABLE … AS SELECT`, `LIKE` and `CLONE`, `SHOW`, `DESCRIBE`, `INFORMATION_SCHEMA` | Works, with gaps ([views](docs/internals/views-and-ctas.md), [information schema](docs/internals/information-schema.md)) |
+| Queries (joins, CTEs, window functions, `QUALIFY`, `PIVOT`), `INSERT`, `UPDATE`, `DELETE`, `MERGE` | Works, with gaps ([merge](docs/internals/merge.md), [joins](docs/internals/joins.md)) |
+| Number types, casts, arithmetic, sequences, `AUTOINCREMENT` | Compared with a real account; [differences](docs/compatibility.md) are listed |
+| `VARIANT`, `OBJECT`, `ARRAY`, `FLATTEN`, `SPLIT_TO_TABLE` | Works, with gaps; bind JSON as text, `PARSE_JSON(?)` ([note](docs/internals/semi-structured.md)) |
+| Internal stages: `PUT`, `GET`, `COPY INTO` in both directions, `write_pandas` | CSV, JSON and Parquet ([note](docs/internals/stages.md)) |
+| SQL functions and procedures, Snowflake Scripting blocks | Work ([scripting](docs/internals/scripting.md)); JavaScript, Python and other languages are stored and can't be called |
+| Transactions | `BEGIN`, `COMMIT`, `ROLLBACK` for one session; other sessions see uncommitted changes |
+| Warehouses, roles, users, grants | Stored and shown; nothing runs on a warehouse and no permission is checked |
+| Streams, tasks, dynamic tables, materialized views, policies | `CREATE` succeeds, but they have no effect and can't be read or run |
+| Time Travel, external stages, geospatial functions | Not yet |
 
-Most unsupported statements and functions fail with an error. Some SQL is accepted but behaves differently from Snowflake:
+### When something isn't supported
 
-- A transaction is not isolated: other sessions see its changes before it commits.
+Most of what snowmock lacks fails with an error instead of answering wrongly. A driver shows its own SQL error: error number `000013` (SQLSTATE `0A000`) with a message that ends in `is not supported by snowmock yet`; the notes and the server's sources call this `SNOWMOCK-0001`. A function that snowmock doesn't have can also be `Unknown function` (`002139`), and an object of a stored-only type `does not exist` (`002003`). Please [report](https://github.com/yusukensanta/snowmock/issues/new/choose) what you needed, with the statement.
 
 [docs/coverage.md](docs/coverage.md) lists the state of every command and function, and [docs/compatibility.md](docs/compatibility.md) has more known differences. If you find one that isn't listed, please [open an issue](https://github.com/yusukensanta/snowmock/issues/new/choose).
 
 ## Install
 
-**Container image.** `ghcr.io/yusukensanta/snowmock` is published for x86-64 and ARM64. Use a version tag such as `0.14.10` in CI, so a new release can't change your results.
+**Container image.** `ghcr.io/yusukensanta/snowmock` is published for x86-64 and ARM64. In CI, use a version tag from the [releases page](https://github.com/yusukensanta/snowmock/releases) without its `v`, so a new release can't change your results.
 
 | Tag | Contents |
 | --- | --- |
@@ -169,6 +173,7 @@ Each option can be a flag or an environment variable.
 | `--data-dir` | `SNOWMOCK_DATA_DIR` | none | Where to keep data; without it, everything is in memory and lost on exit |
 | `--log` | `SNOWMOCK_LOG` | `info` | Log filter, such as `info,snowmock_sql=debug` |
 | `--log-format` | `SNOWMOCK_LOG_FORMAT` | `json` | `json` or `pretty` |
+| `--healthcheck` | | | Asks a running server's `/healthz` on `--port` and exits, for container health checks |
 
 To keep data between container runs, mount a directory that your user can write to:
 

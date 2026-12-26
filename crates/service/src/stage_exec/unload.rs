@@ -273,6 +273,7 @@ fn not_of_type(option: &str, ty: &str) -> SfError {
 }
 
 /// How files are written, and the end of their names.
+#[allow(clippy::too_many_lines)] // One arm for each file type.
 fn file_type(options: &Options) -> SfResult<(FileType, String)> {
     let written = options
         .iter()
@@ -355,9 +356,15 @@ fn file_type(options: &Options) -> SfResult<(FileType, String)> {
         }
         _ => {
             let read = csv_format(&shared)?;
+            let mut delimiter = read.field_delimiter.chars();
+            let (Some(field_delimiter), None) = (delimiter.next(), delimiter.next()) else {
+                return Err(SfError::not_supported(
+                    "COPY INTO <location> with a FIELD_DELIMITER of several characters",
+                ));
+            };
             FileType::Csv {
                 format: CsvFormat {
-                    field_delimiter: read.field_delimiter,
+                    field_delimiter,
                     enclosed_by: read.enclosed_by,
                     escape,
                     escape_unenclosed,
