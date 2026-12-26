@@ -55,6 +55,17 @@ fn a_string_beside_a_date_or_timestamp() {
             "('2024-05-06 01:00:00'), ('2024-05-07 01:02:03'::timestamp_ltz)",
             "2024-05-06 01:00:00.000 -0700 ; 2024-05-07 01:02:03.000 -0700",
         ),
+        // Snowflake cuts the time off here too.
+        (
+            "('2024-05-06 12:00:00'), ('2024-05-07'::date)",
+            "2024-05-06 ; 2024-05-07",
+        ),
+        // Snowflake makes this column a TIMESTAMP_NTZ(9) and keeps 12:00;
+        // snowmock refuses the list.
+        (
+            "('2024-05-06 12:00:00'), ('2024-05-07'::date), (to_timestamp_ntz('2024-05-07 01:02:03'))",
+            "SNOWMOCK-0001",
+        ),
         ("('abc'), ('2024-05-07 01:02:03'::timestamp_ntz)", "100035"),
         ("('2024-05-07 01:02:03'::timestamp_ntz), ('abc')", "100035"),
     ] {

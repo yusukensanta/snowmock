@@ -509,8 +509,15 @@ fn read_texts_of_values(factor: &mut TableFactor) {
         // By its name: the parser has several variants for one type.
         let name = first.to_string().to_ascii_uppercase();
         let temporal = name.starts_with("DATE") || name.starts_with("TIME");
-        // Which of two types would read the strings isn't recorded.
-        if !temporal || types.any(|other| other != first) {
+        // Snowflake takes the column's type from all its cells, so another cell,
+        // such as a function call, could make it wider than the cast: a string
+        // read as the cast's type would lose its time (recorded, #584).
+        let read_by_it = |cell: &Expr| match cell {
+            Expr::Cast { data_type, .. } => data_type == first,
+            Expr::Value(value) => matches!(value.value, Value::SingleQuotedString(_) | Value::Null),
+            _ => false,
+        };
+        if !temporal || !values.rows.iter().filter_map(|row| row.get(at)).all(read_by_it) {
             continue;
         }
         let data_type = first.clone();
