@@ -2446,3 +2446,46 @@ fn a_float_divided_by_zero_fails() {
     ];
     errors(&session, "", &cases);
 }
+
+/// Recorded on 2026-12-26, but the last three of `cases` and the one of `bad`.
+#[test]
+fn functions_about_zero_are_guarded() {
+    let session = with_bad_rows();
+    for sql in [
+        "create table zt (id int, n number(38,0), f float, s varchar)",
+        "insert into zt values (1, 5, 1.5, '7'), (2, 0, 0, 'bad'), (3, null, null, null), \
+         (4, 3, 2, '8')",
+    ] {
+        column(&session, sql).unwrap();
+    }
+    for (condition, want) in [
+        ("div0(10, f) > 1", "1, 4"),
+        ("div0(10, n) > 1", "1, 4"),
+        ("div0null(10, n) > 1", "1, 4"),
+        ("zeroifnull(n) > 1", "1, 4"),
+        ("nullifzero(n) > 1", "1, 4"),
+        ("10 / nullifzero(n) > 1", "100038"),
+        ("mod(10, nullifzero(n)) >= 0", "100038"),
+    ] {
+        let sql = format!("select id from zt where s::int > 1 and {condition} order by id");
+        let got = column(&session, &sql).unwrap_or_else(|e| e.code);
+        assert_eq!(got, want, "{condition}");
+    }
+    let cases = [
+        ("nullifzero(parse_json('\"0\"')) is null", "false"),
+        ("id from t where nullifzero(s) = 7 and id > 3", ""),
+        ("sum(iff(n <> 0 and mod(5, n) = 0, 1, 0)) from t", "1"),
+        (
+            "count(*) from t a join t b on a.id = b.id where div0(a.n, b.n) = 1",
+            "1",
+        ),
+    ];
+    values(&session, "", &cases);
+    let bad = [(
+        "sum(iff(mod(5, n) = 0 and n <> 0, 1, 0)) from t",
+        "100051",
+        "22012",
+        "",
+    )];
+    errors(&session, "", &bad);
+}

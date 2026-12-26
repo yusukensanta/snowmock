@@ -23,8 +23,8 @@ use datafusion::logical_expr::{
 };
 use snowmock_core::SfError;
 
-use crate::args;
 use crate::int_args::{format_g, sf};
+use crate::{args, arith};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Op {
@@ -39,11 +39,13 @@ enum Op {
     Factorial,
     /// `/` and `%` of a `FLOAT`, which [`crate::arith`] plans.
     Divide,
+    /// `DIV0` of a `FLOAT`: 0 for a divisor of 0.
+    Div0,
     Modulo,
 }
 
 /// Each function, its engine name and that of its [`tried`] form.
-const NAMES: [(Op, &str, &str); 11] = [
+const NAMES: [(Op, &str, &str); 12] = [
     (Op::Ln, "ln", "snowmock_try_ln"),
     (Op::Log, "log", "snowmock_try_log"),
     (Op::Acos, "acos", "snowmock_try_acos"),
@@ -58,6 +60,7 @@ const NAMES: [(Op, &str, &str); 11] = [
         "snowmock_float_divide",
         "snowmock_try_float_divide",
     ),
+    (Op::Div0, "snowmock_float_div0", "snowmock_try_float_div0"),
     (
         Op::Modulo,
         "snowmock_float_modulo",
@@ -65,10 +68,14 @@ const NAMES: [(Op, &str, &str); 11] = [
     ),
 ];
 
-/// `left / right` or, if `modulo`, `left % right` of numbers as a `FLOAT`, which fails for a
-/// zero divisor.
-pub(crate) fn float_division(modulo: bool, left: Expr, right: Expr) -> Expr {
-    let op = if modulo { Op::Modulo } else { Op::Divide };
+/// The division `left op right` of numbers as a `FLOAT`. That of `/` and `%` fails for a zero
+/// divisor.
+pub(crate) fn float_division(op: arith::Op, left: Expr, right: Expr) -> Expr {
+    let op = match op {
+        arith::Op::Modulo => Op::Modulo,
+        arith::Op::Div0 => Op::Div0,
+        _ => Op::Divide,
+    };
     let read = |e: Expr| Expr::Cast(Cast::new(Box::new(e), DataType::Float64));
     ScalarUDF::from(Checked::new(op, false)).call(vec![read(left), read(right)])
 }
@@ -243,7 +250,10 @@ impl ScalarUDFImpl for Checked {
     }
 
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
-        let arity = if matches!(self.op, Op::Log | Op::Power | Op::Divide | Op::Modulo) {
+        let arity = if matches!(
+            self.op,
+            Op::Log | Op::Power | Op::Divide | Op::Div0 | Op::Modulo
+        ) {
             2
         } else {
             1
@@ -285,6 +295,10 @@ impl ScalarUDFImpl for Checked {
                 Op::Power => self.binary(&first, &call.args[1].to_array(rows)?, power),
                 Op::Divide => {
                     let divide = |l, r| divided(r, l / r);
+                    self.binary(&first, &call.args[1].to_array(rows)?, divide)
+                }
+                Op::Div0 => {
+                    let divide = |l, r| Ok(if r == 0.0 { 0.0 } else { l / r });
                     self.binary(&first, &call.args[1].to_array(rows)?, divide)
                 }
                 Op::Modulo => self.binary(&first, &call.args[1].to_array(rows)?, modulo),

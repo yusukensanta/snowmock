@@ -817,9 +817,10 @@ fn is_strict(name: &str) -> bool {
         || FUNCTIONS.iter().any(|f| f.0 == name)
 }
 
-const STRICT: [&str; 27] = [
+const STRICT: [&str; 28] = [
     "snowmock_compared_day",
     "snowmock_midnight",
+    "snowmock_div0",
     "snowmock_zulu",
     "snowmock_text",
     "split_part",
@@ -1483,7 +1484,9 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         | "snowmock_variant_count_key"
         | "snowmock_variant_greatest"
         | "snowmock_variant_least"
-        | "get" => Class::Plain,
+        | "get"
+        // It has a result for every divisor.
+        | "snowmock_float_div0" => Class::Plain,
         "get_path" if literal(1).is_some() => Class::Plain,
         // The cast of a `VARIANT` to the type that the second argument names.
         "snowmock_variant_scalar" => match literal(1).and_then(|to| to.try_as_str().flatten()) {
@@ -1524,6 +1527,10 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         }
         _ if regexp::is_tried(name) => Class::Text,
         _ if FUNCTIONS.iter().any(|f| f.0 == name) => Class::Edge,
+        "snowmock_div0" => Class::Edge,
+        // Of a string, which may be no number.
+        "snowmock_null_if_zero" if are(DataType::is_string) => Class::Number,
+        "snowmock_null_if_zero" | "snowmock_zero_if_null" | "snowmock_square" => Class::Plain,
         "snowmock_neg" | "snowmock_plus" if numbers => Class::Plain,
         _ if numbers && EDGE.contains(&name) => Class::Edge,
         "to_char"
