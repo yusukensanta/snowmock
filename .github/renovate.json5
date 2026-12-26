@@ -53,6 +53,7 @@
         'snowflake-sdk',
         'snowflake-connector-python',
         'snowflake-cli',
+        'net.snowflake:snowflake-jdbc',
         'github.com/snowflakedb/gosnowflake',
         'snowflakedb/snowflake',
       ],
