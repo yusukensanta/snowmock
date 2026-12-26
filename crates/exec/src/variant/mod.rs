@@ -155,7 +155,7 @@ pub(crate) async fn plan_again(
     };
     arguments.set(true);
     let text = implicit::second_text(sql);
-    let planned = ctx.sql(text.as_deref().unwrap_or(sql)).await;
+    let planned = crate::order_by_all::sql(ctx, text.as_deref().unwrap_or(sql)).await;
     arguments.set(false);
     // What is still about a struct says less than the first error.
     planned.map_err(|e| if about_value(&e) { error } else { e })

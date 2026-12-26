@@ -430,8 +430,9 @@ fn parquet_format(options: &Options) -> SfResult<FileFormat> {
 /// Where the value of a target column comes from in a record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Source {
-    /// The field at this index of a CSV record.
-    Field(usize),
+    /// The field at this index of a CSV record, and whether a cast to the
+    /// column's type is written around it.
+    Field(usize, bool),
     /// The element of this name of a Parquet record.
     Element(String),
     /// The value of this expression over the record's fields, and which of
@@ -575,7 +576,7 @@ fn source(
     };
     match (format, &item.field) {
         (FileFormat::Csv(_), Some(field)) if field.element.is_none() && as_it_is(field)? => {
-            Ok(Source::Field(field.field - 1))
+            Ok(Source::Field(field.field - 1, field.cast.is_some()))
         }
         (FileFormat::Parquet(_), Some(field)) if field.field == 1 && !other_cast(field)? => {
             Ok(match &field.element {
@@ -594,7 +595,7 @@ fn csv_rows(
     (file, modified): (&str, Timestamp),
     content: &str,
     format: &CsvFormat,
-    plan: &Plan,
+    (plan, formats): (&Plan, &SessionFormats),
     into: &mut Loading<'_>,
     failed: &mut dyn FnMut(Failure) -> SfResult<()>,
 ) -> SfResult<u64> {
@@ -602,7 +603,7 @@ fn csv_rows(
     let selected = match plan {
         Plan::Items(sources) => {
             let last = sources.iter().filter_map(|s| match s {
-                Source::Field(index) => Some(index + 1),
+                Source::Field(index, _) => Some(index + 1),
                 Source::Expr(_, reads) => reads.last().copied(),
                 Source::Element(_) => None,
             });
@@ -634,24 +635,24 @@ fn csv_rows(
     for record in unread {
         failed(unreadable(into, file, by_number, record))?;
     }
-    // Whether the first record has the right number of fields decides how
-    // Snowflake reports others that don't (recorded 2026-12-25).
-    let first = read.records.first().map(|r| r.fields.len());
-    let first_fits = first.is_none_or(|fields| fields == into.cells.len());
+    // Snowflake reports a wrong number of fields in one way until a record
+    // has had the right one, and in another after it (recorded 2026-12-26).
+    let mut fitted = false;
+    let from = into.origins.len();
     let strict = format.error_on_column_count_mismatch;
     let name: std::rc::Rc<str> = file.into();
     for record in read.records {
         let next = after(&record);
-        let mut starts = record.starts.clone();
+        let mut starts = record.values.clone();
         if let Plan::Items(sources) = plan {
             // A field the record doesn't have is NULL.
             starts.clear();
             for (column, source) in into.cells.iter_mut().zip(sources) {
                 let index = match source {
-                    Source::Field(index) => index,
+                    Source::Field(index, _) => index,
                     Source::Expr(_, reads) => {
                         // An error in it is shown at the first field it reads.
-                        let first = reads.first().and_then(|n| record.starts.get(n - 1));
+                        let first = reads.first().and_then(|n| record.values.get(n - 1));
                         starts.push(first.copied().unwrap_or((record.line, 1)));
                         continue;
                     }
@@ -662,7 +663,7 @@ fn csv_rows(
                 column.push(record.fields.get(*index).cloned().flatten());
                 starts.push(
                     record
-                        .starts
+                        .values
                         .get(*index)
                         .copied()
                         .unwrap_or((record.line, 1)),
@@ -682,8 +683,10 @@ fn csv_rows(
             // With a column list nothing is wrong with another number, as with
             // a transformation (recorded 2026-12-25).
             let right = into.cells.len();
+            let before = fitted;
+            fitted |= record.fields.len() == right;
             if strict && !into.listed && record.fields.len() != right {
-                failed(into.column_count(file, &record, (right, first_fits), format))?;
+                failed(into.column_count(file, &record, (right, before), format))?;
                 continue;
             }
             // Without the check, fields that are missing are NULL and fields
@@ -702,7 +705,70 @@ fn csv_rows(
             starts,
         });
     }
+    mark_padded(into, plan, formats, from);
+    if into.truncate {
+        truncate(into, from);
+    }
     Ok(read.parsed)
+}
+
+/// Put before a field that a `COPY` doesn't read as a date or a time, though a
+/// cast of it would: no cast reads it then, and messages are told without it.
+const PADDED: char = '\u{2}';
+
+/// Marks those of the rows from `from` on whose padding Snowflake's `COPY`
+/// refuses (recorded 2026-12-26): white space before a date or a timestamp,
+/// and white space around a number that stands for a date or a time.
+fn mark_padded(into: &mut Loading<'_>, plan: &Plan, formats: &SessionFormats, from: usize) {
+    for (index, (column, values)) in into.columns.iter().zip(&mut into.cells).enumerate() {
+        // A cast that is written reads the field as any cast does.
+        if let Plan::Items(sources) = plan
+            && matches!(sources.get(index), Some(Source::Field(_, true)))
+        {
+            continue;
+        }
+        let ty = into.table.columns.iter().find(|c| c.name == *column);
+        // How a format of the session takes padding isn't recorded.
+        if ty.is_some_and(|c| !formats.reads_auto(c.ty)) {
+            continue;
+        }
+        let leading = match ty.map(|c| c.ty) {
+            Some(
+                SfType::Date
+                | SfType::TimestampNtz { .. }
+                | SfType::TimestampLtz { .. }
+                | SfType::TimestampTz { .. },
+            ) => true,
+            Some(SfType::Time { .. }) => false,
+            _ => continue,
+        };
+        for value in values.iter_mut().skip(from).flatten() {
+            let trimmed = value.trim_matches(|c: char| c.is_ascii_whitespace());
+            let number = !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit());
+            let refused = number && trimmed.len() < value.len()
+                || leading && value.starts_with(|c: char| c.is_ascii_whitespace());
+            if refused {
+                value.insert(0, PADDED);
+            }
+        }
+    }
+}
+
+/// Cuts the strings of the rows from `from` on that are too long for their
+/// columns: by characters.
+fn truncate(into: &mut Loading<'_>, from: usize) {
+    for (column, values) in into.columns.iter().zip(&mut into.cells) {
+        let target = into.table.columns.iter().find(|c| c.name == *column);
+        let Some(SfType::Varchar { length }) = target.map(|c| c.ty) else {
+            continue;
+        };
+        let length = usize::try_from(length).unwrap_or(usize::MAX);
+        for value in values.iter_mut().skip(from).flatten() {
+            if let Some((end, _)) = value.char_indices().nth(length) {
+                value.truncate(end);
+            }
+        }
+    }
 }
 
 /// The failure of a record that can't be read. `fields`: how many the
@@ -730,6 +796,7 @@ fn unreadable(
         row_line: p.record_line,
         next,
         column: column_text(column),
+        order: 0,
         end: None,
     }
 }
@@ -1016,6 +1083,9 @@ struct CopyOptions<'a> {
     purge: bool,
     on_error: OnError,
     validation: Option<Validation>,
+    /// `TRUNCATECOLUMNS`, or `ENFORCE_LENGTH = FALSE`: a string that is too
+    /// long for its column is cut to its length.
+    truncate: bool,
     /// `MATCH_BY_COLUMN_NAME`: whether the case of the names counts; `None`
     /// when columns are not matched by name.
     match_by: Option<bool>,
@@ -1032,6 +1102,7 @@ impl<'a> CopyOptions<'a> {
             purge: false,
             on_error: OnError::Abort,
             validation: None,
+            truncate: false,
             match_by: None,
         };
         for (key, value) in options {
@@ -1045,6 +1116,8 @@ impl<'a> CopyOptions<'a> {
                 "FILE_FORMAT" => read.format = Some(value),
                 "FORCE" => read.force = boolean(key, value)?,
                 "PURGE" => read.purge = boolean(key, value)?,
+                "TRUNCATECOLUMNS" => read.truncate |= boolean(key, value)?,
+                "ENFORCE_LENGTH" => read.truncate |= !boolean(key, value)?,
                 "ON_ERROR" => read.on_error = OnError::read(key, value)?,
                 "VALIDATION_MODE" => read.validation = Some(Validation::read(key, value)?),
                 "MATCH_BY_COLUMN_NAME" => {
@@ -1073,6 +1146,71 @@ fn remote_file_not_found(shown: &str) -> SfError {
              into two different tables concurrently with auto purge option."
         ),
     )
+}
+
+/// The formats for dates and times that the file format of a `COPY` from CSV
+/// or JSON files names, taken out of `options`, as the session parameters that
+/// say the same. `AUTO` stays, and counts as no format.
+fn take_date_formats(options: &mut Options) -> Vec<(String, String)> {
+    let parquet = options
+        .iter()
+        .any(|(key, value)| key == "TYPE" && word("TYPE", value).is_ok_and(|ty| ty == "PARQUET"));
+    let mut taken = Vec::new();
+    options.retain(|(key, value)| {
+        let parameter = match key.as_str() {
+            "DATE_FORMAT" => "DATE_INPUT_FORMAT",
+            "TIME_FORMAT" => "TIME_INPUT_FORMAT",
+            "TIMESTAMP_FORMAT" => "TIMESTAMP_INPUT_FORMAT",
+            _ => return true,
+        };
+        match value {
+            OptionValue::Text(format) | OptionValue::Word(format)
+                if !parquet && !format.eq_ignore_ascii_case("AUTO") =>
+            {
+                taken.push((parameter.to_string(), format.clone()));
+                false
+            }
+            _ => true,
+        }
+    });
+    taken
+}
+
+/// Refuses a `COPY` with formats of its file format that has to compute a
+/// DEFAULT which reads a text as a date or a time: Snowflake reads that one by
+/// the session's format.
+fn check_defaults(table: &Table, columns: &[&str]) -> SfResult<()> {
+    let reads = table.columns.iter().find(|c| {
+        !columns.contains(&c.name.as_str())
+            && c.default.as_ref().is_some_and(|default| {
+                let default = default.to_ascii_uppercase();
+                let temporal = matches!(
+                    c.ty,
+                    SfType::Date
+                        | SfType::Time { .. }
+                        | SfType::TimestampNtz { .. }
+                        | SfType::TimestampLtz { .. }
+                        | SfType::TimestampTz { .. }
+                );
+                default.contains('\'')
+                    && (temporal || default.contains("DATE") || default.contains("TIME"))
+            })
+    });
+    match reads {
+        Some(column) => Err(SfError::not_supported(format!(
+            "the DEFAULT of column {} beside a DATE_FORMAT, TIME_FORMAT or TIMESTAMP_FORMAT of \
+             the file format",
+            column.name
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Whether a transformation computes a value or writes a cast.
+fn computes(plan: &Plan) -> bool {
+    matches!(plan, Plan::Items(sources) if sources
+        .iter()
+        .any(|s| matches!(s, Source::Expr(..) | Source::Field(_, true))))
 }
 
 /// The target columns of a `COPY` with their types.
@@ -1194,6 +1332,8 @@ struct Loading<'a> {
     unseen: Option<&'a Unseen>,
     /// The time zone of the session.
     zone: &'a str,
+    /// Whether strings that are too long are cut to their column's length.
+    truncate: bool,
 }
 
 /// How an error names a target column: by the table, the column's name, unless
@@ -1213,7 +1353,7 @@ fn load_error(
     column: &str,
 ) -> SfError {
     Failure {
-        error: SfError::new(code, sqlstate, message),
+        error: SfError::new(code, sqlstate, message.replace(PADDED, "")),
         file: file.to_string(),
         line,
         character,
@@ -1221,6 +1361,7 @@ fn load_error(
         row_line,
         next: on_error::FILE_END,
         column: column.to_string(),
+        order: 0,
         end: None,
     }
     .into_error(true)
@@ -1267,16 +1408,17 @@ impl Loading<'_> {
             loads: Vec::new(),
             unseen: self.unseen,
             zone: self.zone,
+            truncate: self.truncate,
         }
     }
 
     /// The error for a record with more or fewer fields than target columns.
-    /// `columns`: the right number, and whether the file's first record has it.
+    /// `columns`: the right number, and whether an earlier record had it.
     fn column_count(
         &self,
         file: &str,
         record: &load::Record,
-        (columns, first_fits): (usize, bool),
+        (columns, fitted): (usize, bool),
         format: &CsvFormat,
     ) -> Failure {
         let fields = record.fields.len();
@@ -1289,9 +1431,10 @@ impl Loading<'_> {
             row_line: record.line,
             next: after(record),
             column: column_text(column),
+            order: 0,
             end: None,
         };
-        if first_fits && fields < columns {
+        if fitted && fields < columns {
             let column = self.column(fields);
             let message = format!(
                 "End of record reached while expected to parse column '{}'",
@@ -1299,12 +1442,12 @@ impl Loading<'_> {
             );
             return failure("100068", message, record.end, column);
         }
-        if first_fits {
+        if fitted {
             // At the delimiter before the first field that is too many.
             let (line, character) = record.begins[columns];
             let message = format!(
                 "Field delimiter '{}' found while expecting record delimiter '\\n'",
-                format.field_delimiter
+                load::written(format.field_delimiter)
             );
             let place = (line, character.saturating_sub(1));
             let column = self.column(columns.saturating_sub(1));
@@ -1319,7 +1462,7 @@ impl Loading<'_> {
         let column = if fields < columns {
             self.column(fields.saturating_sub(1))
         } else {
-            (self.table.name.as_str(), None, columns + 1)
+            (self.table.name.as_str(), None, fields)
         };
         failure("100080", message, place, column)
     }
@@ -1551,9 +1694,14 @@ fn read_files(
             FileFormat::Csv(csv) => {
                 let content = load::text(origin.0, bytes, csv.compression)?;
                 let before = into.origins.len();
-                let parsed = csv_rows(origin, &content, csv, job.plan, into, &mut |failure| {
-                    Err(failure.into_error(true))
-                })?;
+                let parsed = csv_rows(
+                    origin,
+                    &content,
+                    csv,
+                    (job.plan, &job.formats),
+                    into,
+                    &mut |failure| Err(failure.into_error(true)),
+                )?;
                 let loaded = u64::try_from(into.origins.len() - before).unwrap_or(u64::MAX);
                 FileLoad::Loaded { parsed, loaded }
             }
@@ -2104,7 +2252,15 @@ impl CatalogExec<'_> {
         Ok(picked)
     }
 
-    fn copy(&mut self, copy: &CopyInto, user: &str, stages: &StageStore) -> SfResult<Output> {
+    /// `COPY INTO <table>`. `in_formats`: the session's formats are already
+    /// those of the file format.
+    fn copy(
+        &mut self,
+        copy: &CopyInto,
+        user: &str,
+        stages: &StageStore,
+        in_formats: bool,
+    ) -> SfResult<Output> {
         let (d, s, t) = self.resolve_table(&copy.table, "COPY INTO")?;
         let table = self.store.table(&d, &s, &t)?.ok_or_else(|| {
             SfError::new(
@@ -2121,7 +2277,17 @@ impl CatalogExec<'_> {
                 "COPY from a stage that has COPY_OPTIONS",
             ));
         }
-        let format = file_format(&self.format_of(options.format, &stage)?)?;
+        let mut format_options = self.format_of(options.format, &stage)?;
+        let date_formats = take_date_formats(&mut format_options);
+        if !in_formats && !date_formats.is_empty() {
+            // Values are read as in a session that has these formats.
+            let mut parameters = self.session_parameters.clone();
+            parameters.extend(date_formats);
+            let mut exec = self.with_held(self.binds, Vec::new(), self.texts);
+            exec.session_parameters = &parameters;
+            return exec.copy(copy, user, stages, true);
+        }
+        let format = file_format(&format_options)?;
         check_match_by(copy, &options, &format)?;
         header::check(&format, options.match_by.is_some() && copy.select.is_none())?;
         let columns: Vec<&str> = if copy.columns.is_empty() {
@@ -2130,8 +2296,25 @@ impl CatalogExec<'_> {
             copy.columns.iter().map(String::as_str).collect()
         };
         let typed = typed_columns(&table, &columns)?;
+        if in_formats {
+            check_defaults(&table, &columns)?;
+        }
         let formats = crate::formats(self.session_parameters);
         let plan = plan(copy, &options, &format, (&typed, &formats))?;
+        // Snowflake reads what a transformation casts by the session's formats,
+        // not the file format's, which one statement can't do here.
+        if in_formats && computes(&plan) {
+            return Err(SfError::not_supported(
+                "a transformation with expressions or casts beside a DATE_FORMAT, TIME_FORMAT or \
+                 TIMESTAMP_FORMAT of the file format",
+            ));
+        }
+        if options.truncate && (!matches!(format, FileFormat::Csv(_)) || computes(&plan)) {
+            return Err(SfError::not_supported(
+                "TRUNCATECOLUMNS for files other than CSV, or with expressions in the \
+                 transformation",
+            ));
+        }
         let job = Job {
             copy,
             format: &format,
@@ -2228,6 +2411,7 @@ impl CatalogExec<'_> {
             loads: Vec::new(),
             unseen: Some(unseen),
             zone: &zone,
+            truncate: options.truncate,
         };
         if let Some(validation) = options.validation {
             let rows = self.validate(job, validation, &picked, stages, into)?;
@@ -2699,6 +2883,12 @@ pub(crate) fn transaction(
         // 2026-12-26). Drivers create a stage for large array binds, which may
         // be in the middle of one.
         Compiled::CreateObject { ty, .. } if matches!(ty.name, "STAGE" | "FILE FORMAT") => Ok(None),
+        // Nor does a column's new name, also when the statement fails.
+        Compiled::AlterTable { changes, .. }
+            if matches!(changes.as_slice(), [TableChange::RenameColumn { .. }]) =>
+        {
+            Ok(None)
+        }
         Compiled::CreateDatabase { .. }
         | Compiled::CreateSchema { .. }
         | Compiled::CreateTable { .. }
@@ -2797,7 +2987,7 @@ pub(crate) fn run(
         }
         (Compiled::CopyInto(mut copy), Mode::Execute) => {
             copy.options = bound(std::mem::take(&mut copy.options), exec.binds)?;
-            exec.copy(&copy, user, stages)?
+            exec.copy(&copy, user, stages, false)?
         }
         // Describing a COPY must not load anything, and its columns depend
         // on whether it finds files.
@@ -4105,7 +4295,6 @@ pub(crate) mod tests {
             "FILE_FORMAT = (FIELD_DELIMITER = '||')",
             "FILE_FORMAT = (RECORD_DELIMITER = ';')",
             "FILE_FORMAT = (ESCAPE = '\\\\')",
-            "FILE_FORMAT = (DATE_FORMAT = 'DD/MM/YYYY')",
             "FILE_FORMAT = (ENCODING = 'SJIS')",
         ] {
             assert_eq!(
@@ -4937,6 +5126,111 @@ pub(crate) mod tests {
             assert_eq!(row, ["03/04/26", "06-07", "26", "2026-04-03"]);
         }
         assert_eq!(f.texts("select count(*) from y where d is null"), [["2"]]);
+    }
+
+    #[test]
+    fn copy_reads_dates_in_the_file_formats_formats() {
+        // Recorded on Snowflake 2026-12-26.
+        let f = Fixture::new();
+        f.run("create table x (d date, t time, n timestamp_ntz)");
+        f.put(
+            "PUT file:///g.csv @s/c",
+            "g.csv",
+            "25/12/2026,06.07,25/12/2026 06:07\n2026-12-25,06:07,2026-12-25 06:07\n \
+             25/12/2026,06.07 ,1767323045\n",
+        );
+        let formats = "DATE_FORMAT = 'DD/MM/YYYY' TIME_FORMAT = 'HH24.MI' \
+                       TIMESTAMP_FORMAT = 'DD/MM/YYYY HH24:MI'";
+        let csv = format!("FILE_FORMAT = (TYPE = CSV {formats}) FORCE = TRUE");
+        let errors: Vec<String> = f
+            .texts(&format!(
+                "COPY INTO x FROM @s/c/ {csv} VALIDATION_MODE = RETURN_ERRORS"
+            ))
+            .iter()
+            .map(|row| format!("{}|{}", row[0], row[2]))
+            .collect();
+        assert_eq!(
+            errors,
+            [
+                "Date '2026-12-25' is not recognized|2",
+                "Time '06:07' is not recognized|2",
+                "Timestamp '2026-12-25 06:07' is not recognized|2",
+                "Timestamp '1767323045' is not recognized|3",
+            ]
+        );
+        for source in ["@s/c/", "(SELECT $1, $2, $3 FROM @s/c/)"] {
+            f.run(&format!(
+                "COPY INTO x FROM {source} {csv} ON_ERROR = CONTINUE"
+            ));
+        }
+        f.put(
+            "PUT file:///g.json @s/j",
+            "g.json",
+            "{\"d\":\"25/12/2026\",\"t\":\"06.07\",\"n\":\"25/12/2026 06:07\"}",
+        );
+        f.run(&format!(
+            "COPY INTO x FROM @s/j/ FILE_FORMAT = (TYPE = JSON {formats}) \
+             MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE"
+        ));
+        let rows = f.texts("select d::varchar, t::varchar, n::varchar from x");
+        assert_eq!(rows.len(), 3);
+        for row in rows {
+            assert_eq!(row, ["2026-12-25", "06:07:00", "2026-12-25 06:07:00.000"]);
+        }
+        // A DEFAULT is read by the session's format on Snowflake (recorded),
+        // which one statement can't do beside the file format's.
+        f.run("create table dd (a date, e date default to_date('01/02/2026'), c timestamp default current_timestamp())");
+        let sql = format!("COPY INTO dd (a) FROM (SELECT $1 FROM @s/c/) {csv} ON_ERROR = CONTINUE");
+        assert_eq!(f.error(&sql).code, "SNOWMOCK-0001");
+        f.run(&format!(
+            "COPY INTO dd (a, e) FROM (SELECT $1, $1 FROM @s/c/) {csv} ON_ERROR = CONTINUE"
+        ));
+        // The session's own formats are as before.
+        assert_eq!(f.error("select '25/12/2026'::date").code, "100040");
+        // A cast that a transformation writes reads by the session's format on
+        // Snowflake, which snowmock can't do beside the file format's.
+        for items in ["$1::DATE, $2, $3", "TRIM($1), $2, $3"] {
+            let sql = format!("COPY INTO x FROM (SELECT {items} FROM @s/c/) {csv}");
+            assert_eq!(f.error(&sql).code, "SNOWMOCK-0001", "{sql}");
+        }
+    }
+
+    #[test]
+    fn copy_truncates_strings_that_are_too_long() {
+        // Recorded on Snowflake 2026-12-26.
+        let f = Fixture::new();
+        f.run("create table tr (s varchar(3), bi binary(2), v variant)");
+        f.put(
+            "PUT file:///t.csv @s/t",
+            "t.csv",
+            "é€😀x,41,[1]\nabcd,414243,\"x\"\nab   ,41,1\n",
+        );
+        for (n, option) in ["TRUNCATECOLUMNS = TRUE", "ENFORCE_LENGTH = FALSE"]
+            .iter()
+            .enumerate()
+        {
+            let row = &f.texts(&format!(
+                "COPY INTO tr FROM @s/t/ {option} ON_ERROR = CONTINUE FORCE = TRUE"
+            ))[0];
+            assert_eq!(
+                [&row[1], &row[3], &row[5], &row[6]],
+                [
+                    "PARTIALLY_LOADED",
+                    "2",
+                    "1",
+                    "Binary value '414243' is too long and would be truncated"
+                ],
+                "{n}"
+            );
+        }
+        assert_eq!(
+            f.texts("select s from tr order by s").concat(),
+            ["ab ", "ab ", "é€😀", "é€😀"]
+        );
+        // Without an error to go on after, too.
+        f.put("PUT file:///u.csv @s/u", "u.csv", "abcdef,41,1\n");
+        f.run("COPY INTO tr FROM @s/u/ TRUNCATECOLUMNS = TRUE");
+        assert_eq!(f.texts("select s from tr where s = 'abc'").len(), 1);
     }
 
     #[test]

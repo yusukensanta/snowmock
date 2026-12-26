@@ -41,11 +41,11 @@ use std::sync::Arc;
 use arrow::datatypes::DataType;
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::{DataFusionError, Result};
-use datafusion::logical_expr::expr::{Case, ScalarFunction};
+use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
-    Cast, ColumnarValue, Expr, ExprSchemable, Operator, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, Volatility, lit,
+    Cast, ColumnarValue, Expr, ExprSchemable, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+    Signature, Volatility, lit,
 };
 use snowmock_core::SfError;
 
@@ -185,9 +185,7 @@ impl ExprPlanner for Planner {
                     "sign" => (2, 0),
                     _ => round_type(input, Scale::Constant(0)),
                 };
-                Ok(PlannerResult::Planned(typed(
-                    &name, &func, arg, input, out, schema,
-                )?))
+                Ok(PlannerResult::Planned(typed(&name, &func, arg, input, out)))
             }
             Some(Operand::Null) => {
                 let out = if rounding { (18, 0) } else { (2, 0) };
@@ -375,47 +373,21 @@ fn decimal((p, s): Fixed) -> DataType {
 }
 
 /// The call over a number `input`, as `NUMBER(out)`.
-fn typed(
-    name: &str,
-    func: &Arc<ScalarUDF>,
-    arg: &Expr,
-    input: Fixed,
-    out: Fixed,
-    schema: &DFSchema,
-) -> Result<Expr> {
+fn typed(name: &str, func: &Arc<ScalarUDF>, arg: &Expr, input: Fixed, out: Fixed) -> Expr {
     // Wide enough that the engine's own result doesn't overflow.
     let wide = (input.0.max(out.0).min(MAX_PRECISION), input.1);
     let arg = Expr::Cast(Cast::new(Box::new(arg.clone()), decimal(wide)));
     let result = match name {
         PLUS => arg,
-        "sign" => sign(&arg, schema)?,
+        "sign" => signed(arg),
         _ => Expr::ScalarFunction(ScalarFunction::new_udf(func.clone(), vec![arg])),
     };
-    Ok(Expr::Cast(Cast::new(Box::new(result), decimal(out))))
+    Expr::Cast(Cast::new(Box::new(result), decimal(out)))
 }
 
-/// `-1`, `0` or `1` by the sign of `x`, NULL for NULL. The result is NOT NULL
-/// when `x` is: the last comparison then becomes the `ELSE`.
-fn sign(x: &Expr, schema: &DFSchema) -> Result<Expr> {
-    let zero = Expr::Cast(Cast::new(Box::new(lit(0_i64)), x.get_type(schema)?));
-    let compare = |op| {
-        Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr::new(
-            Box::new(x.clone()),
-            op,
-            Box::new(zero.clone()),
-        ))
-    };
-    let mut arms = vec![
-        (Box::new(compare(Operator::Gt)), Box::new(lit(1_i64))),
-        (Box::new(compare(Operator::Lt)), Box::new(lit(-1_i64))),
-    ];
-    let otherwise = if x.nullable(schema)? {
-        arms.push((Box::new(compare(Operator::Eq)), Box::new(lit(0_i64))));
-        None
-    } else {
-        Some(Box::new(lit(0_i64)))
-    };
-    Ok(Expr::Case(Case::new(None, arms, otherwise)))
+/// `-1`, `0` or `1` by the sign of `x`, NULL for NULL ([`crate::sign`]).
+fn signed(x: Expr) -> Expr {
+    Expr::ScalarFunction(ScalarFunction::new_udf(crate::sign::function(), vec![x]))
 }
 
 /// `-x`: a string is read as a `FLOAT` (recorded 2026-12-20, #268); anything
@@ -476,9 +448,6 @@ fn other(
     Ok(PlannerResult::Planned(if name == PLUS {
         float
     } else {
-        Expr::Cast(Cast::new(
-            Box::new(sign(&float, schema)?),
-            DataType::Float64,
-        ))
+        Expr::Cast(Cast::new(Box::new(signed(float)), DataType::Float64))
     }))
 }

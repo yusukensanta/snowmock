@@ -45,6 +45,7 @@ mod functions;
 mod generic;
 mod getnextval;
 pub mod grant;
+mod group_keys;
 mod identifier_fn;
 mod ignored;
 mod insert_multi;
@@ -59,7 +60,9 @@ mod one_key;
 mod pivot;
 mod placeholder;
 mod print;
+mod qualify;
 mod query;
+mod recursion_types;
 mod results;
 mod sample;
 mod schema_options;
@@ -70,6 +73,7 @@ mod session;
 mod session_functions;
 mod show;
 mod source;
+mod source_names;
 pub mod stage;
 mod staged;
 mod staged_source;
@@ -81,6 +85,7 @@ mod unpivot;
 mod using;
 mod variable;
 mod views;
+mod walk;
 
 use snowmock_catalog::show::ShowFilter;
 use std::collections::BTreeMap;
@@ -91,8 +96,9 @@ use snowmock_core::{SfError, SfResult, SfType, Value};
 use sqlparser::ast::{SetExpr, Statement};
 
 pub use calls::{
-    CallValue, Filling, FunctionBody, FunctionCall, PROBE, TABLE_FUNCTION, constant_type_of,
-    default_calls, function_body, is_query_in_brackets, is_script, with_default_calls,
+    BLOCK_FUNCTION, CHANGING_BLOCK_FUNCTION, CallValue, Filling, FunctionBody, FunctionCall, PROBE,
+    TABLE_FUNCTION, constant_type_of, default_calls, function_body, function_of_block,
+    is_query_in_brackets, is_script, with_default_calls,
 };
 pub use cluster::{ClusterKey, KeyColumn, TableOptions};
 pub use connect_by::PATH_FUNCTION;
@@ -107,6 +113,7 @@ pub use functions::{
 };
 pub use generic::ObjectAlter;
 pub use getnextval::PER_ROW;
+pub use group_keys::NAMED_KEY;
 pub use identifier_fn::{Given, Named, resolve_identifiers};
 pub use insert_multi::{IntoRows, MultiInsert, MultiInto, MultiRows, SOURCE_ROWS};
 pub use key_options::KeyOptions;
@@ -120,6 +127,7 @@ pub use query::{
     BindLiteral, CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH, ColumnsOf, LIST_CELL, SqlQuery,
     VariableRef, column_name, engine_expr, string_constant,
 };
+pub use recursion_types::retype_recursion;
 pub use results::Results;
 pub use sequence::{
     NEXTVAL_FUNCTION, Relation, SequenceName, default_reference, engine_expr_with_sequences,
@@ -322,6 +330,16 @@ pub enum TableChange {
     RenameTo(ObjName),
     /// `ADD [CONSTRAINT <name>] { PRIMARY KEY | UNIQUE | FOREIGN KEY } (…)`
     AddConstraint(NewConstraint),
+    /// `RENAME COLUMN [IF EXISTS] <column> TO <name>`
+    RenameColumn {
+        /// The column as written: its name, behind the table's if the
+        /// statement has that.
+        column: ObjName,
+        /// Its new name.
+        to: String,
+        /// Skip silently if the column is missing.
+        if_exists: bool,
+    },
     /// `RENAME CONSTRAINT <old> TO <new>`
     RenameConstraint {
         /// The name it has.
@@ -876,6 +894,15 @@ pub enum ExplainFormat {
     Text,
 }
 
+/// The statements that are read from their tokens, not by the parser.
+fn without_parser(sql: &str) -> Option<SfResult<Compiled>> {
+    explain::compile(sql)
+        .or_else(|| transaction::compile(sql).map(Ok))
+        .or_else(|| stage::compile(sql))
+        .or_else(|| generic::compile(sql))
+        .or_else(|| clone::compile(sql))
+}
+
 /// Compiles one SQL statement.
 ///
 /// # Errors
@@ -888,6 +915,7 @@ pub enum ExplainFormat {
 pub fn compile(sql: &str) -> SfResult<Compiled> {
     // Before anything reads the text: none of it runs when this refuses it.
     lexical::check(sql)?;
+    let typed = sql;
     // `database..name` for every reader that follows.
     let written = double_dot::written_out(sql);
     let sql = written.as_deref().unwrap_or(sql);
@@ -901,20 +929,8 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
         }
         return Ok(compiled);
     }
-    if let Some(explain) = explain::compile(sql) {
-        return explain;
-    }
-    if let Some(begin) = transaction::compile(sql) {
-        return Ok(begin);
-    }
-    if let Some(staged) = stage::compile(sql) {
-        return staged;
-    }
-    if let Some(generic) = generic::compile(sql) {
-        return generic;
-    }
-    if let Some(cloned) = clone::compile(sql) {
-        return cloned;
+    if let Some(compiled) = without_parser(sql) {
+        return compiled;
     }
     let written = sql;
     // Staged locations in a query are no SQL tokens: names stand for them.
@@ -963,6 +979,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     ignored::check(&stmt)?;
     types::check_casts(&stmt)?;
     star::check(&stmt)?;
+    qualify::check(&stmt, typed)?;
     check_functions(&stmt)?;
     cte_names::check(&stmt)?;
     match stmt {
@@ -1052,11 +1069,13 @@ fn insert_statement(insert: sqlparser::ast::Insert, sql: &str) -> SfResult<Compi
 
 /// Fails a statement, or a query that is in one as text, with a call that
 /// Snowflake doesn't compile.
-pub(crate) fn check_functions(tree: &impl sqlparser::ast::Visit) -> SfResult<()> {
+pub(crate) fn check_functions(tree: &impl crate::walk::Visit) -> SfResult<()> {
     flatten::check(tree)?;
     getnextval::check(tree)?;
     aggregates::check(tree)?;
-    results::check(tree)
+    results::check(tree)?;
+    // After the results, which have their own name in this.
+    source_names::check(tree)
 }
 
 pub(crate) fn not_supported(stmt: &impl std::fmt::Display) -> SfError {
@@ -1722,12 +1741,13 @@ mod tests {
         assert_eq!(
             facts(
                 "create procedure p() returns double precision language sql strict \
-                 execute as caller as begin return 1 end"
+                 execute as caller as begin return 1; end"
             )
             .0,
             [
                 "arguments=()",
-                "body=begin return 1 end",
+                "body=begin return 1; end",
+                "execute_as=CALLER",
                 "language=SQL",
                 "null_call=FALSE",
                 "returns=FLOAT",

@@ -168,6 +168,16 @@ impl<'a> Cursor<'a> {
         at.map_or((1, 0), |l| (l.line, l.column.saturating_sub(1)))
     }
 
+    /// `001003` at the next token.
+    fn unexpected(&self) -> SfError {
+        let at = self.idx.get(self.pos).and_then(|&i| self.spans.get(i));
+        let tokens = crate::dml_errors::Tokens::of(self.text);
+        at.map_or_else(
+            || syntax("unexpected end"),
+            |span| tokens.unexpected_from(span.start),
+        )
+    }
+
     /// Goes behind `token`, if it is here.
     fn eat_token(&mut self, token: &Token) -> bool {
         let found = self
@@ -448,6 +458,15 @@ fn returned_type(written: &str) -> String {
     }
 }
 
+/// Whose rights `AS OWNER`, `AS CALLER` or `AS RESTRICTED CALLER` after an `EXECUTE` says.
+fn rights(c: &mut Cursor<'_>) -> Option<&'static str> {
+    let all = ["OWNER", "CALLER", "RESTRICTED CALLER"];
+    all.into_iter().find(|rights| {
+        let words: Vec<&str> = ["AS"].into_iter().chain(rights.split(' ')).collect();
+        c.eat(&words)
+    })
+}
+
 /// What the text of a function or procedure after its arguments says about
 /// it, for `INFORMATION_SCHEMA`: the properties that
 /// [`snowmock_catalog::routine`] names, and the comment. Nothing is checked:
@@ -522,7 +541,11 @@ fn routine_details(mut c: Cursor<'_>) -> (BTreeMap<String, String>, Option<Strin
                 }
             }
             // `NOT NULL`, `CALLED ON NULL INPUT`, `EXECUTE AS CALLER`, ...
-            "EXECUTE" => c.pos += 2,
+            "EXECUTE" => {
+                if let Some(rights) = rights(&mut c) {
+                    put(routine::EXECUTE_AS, rights.into());
+                }
+            }
             _ => {}
         }
     }
@@ -805,6 +828,13 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         let mut comment = properties.remove("COMMENT");
         if ty.signature {
             let (details, written) = routine_details(c.clone());
+            let is_sql = (details.get(routine::LANGUAGE)).is_none_or(|language| language == "SQL");
+            if ty.name == "PROCEDURE"
+                && is_sql
+                && let Some(body) = details.get(routine::BODY)
+            {
+                crate::script::check_body(body)?;
+            }
             properties.extend(details);
             properties.insert(routine::ARGUMENTS.to_string(), arguments.named);
             properties.insert(routine::TYPES.to_string(), arguments.marked);
@@ -977,6 +1007,116 @@ fn rename_constraint(c: &Cursor<'_>) -> Option<SfResult<Compiled>> {
     })())
 }
 
+/// The words that can't be the new name of a column unless quoted: of the words
+/// tried on 2026-12-26, those that Snowflake refused.
+const RESERVED_WORDS: &[&str] = &[
+    "ALL",
+    "ALTER",
+    "AND",
+    "ANY",
+    "AS",
+    "BETWEEN",
+    "BY",
+    "CHECK",
+    "COLUMN",
+    "CONNECT",
+    "CREATE",
+    "CURRENT",
+    "DELETE",
+    "DISTINCT",
+    "DROP",
+    "ELSE",
+    "EXISTS",
+    "FOLLOWING",
+    "FOR",
+    "FROM",
+    "GRANT",
+    "GROUP",
+    "HAVING",
+    "ILIKE",
+    "IN",
+    "INCREMENT",
+    "INSERT",
+    "INTERSECT",
+    "INTO",
+    "IS",
+    "LIKE",
+    "MINUS",
+    "NOT",
+    "NULL",
+    "OF",
+    "ON",
+    "OR",
+    "ORDER",
+    "QUALIFY",
+    "REGEXP",
+    "REVOKE",
+    "RLIKE",
+    "ROW",
+    "ROWS",
+    "SAMPLE",
+    "SELECT",
+    "SET",
+    "SOME",
+    "START",
+    "TABLE",
+    "TABLESAMPLE",
+    "THEN",
+    "TO",
+    "TRIGGER",
+    "UNION",
+    "UNIQUE",
+    "UPDATE",
+    "VALUES",
+    "WHENEVER",
+    "WHERE",
+    "WITH",
+];
+
+/// `ALTER TABLE [IF EXISTS] <t> RENAME COLUMN [IF EXISTS] <c> TO <new>`, after
+/// `ALTER` (recorded 2026-12-26). `None` for any other statement; `001003` at
+/// `RENAME` for every other `RENAME` than these three.
+fn rename_column(c: &Cursor<'_>) -> Option<SfResult<Compiled>> {
+    let mut c = c.clone();
+    if !c.eat(&["TABLE"]) {
+        return None;
+    }
+    let if_exists = c.eat(&["IF", "EXISTS"]);
+    let table = name(&mut c, 3).ok()?;
+    if c.word_at(0).as_deref() != Some("RENAME")
+        || matches!(c.word_at(1).as_deref(), Some("TO" | "CONSTRAINT"))
+    {
+        return None;
+    }
+    let wrong = c.unexpected();
+    c.next();
+    let read = move || {
+        if !c.eat(&["COLUMN"]) {
+            return None;
+        }
+        let skip = c.eat(&["IF", "EXISTS"]);
+        let column = name(&mut c, 4).ok()?;
+        if !c.eat(&["TO"]) {
+            return None;
+        }
+        let reserved = c
+            .word_at(0)
+            .is_some_and(|w| RESERVED_WORDS.contains(&w.as_str()));
+        let new = name(&mut c, 4).ok()?.last().to_string();
+        end(&c).ok()?;
+        (!reserved).then(|| Compiled::AlterTable {
+            name: table,
+            if_exists,
+            changes: vec![TableChange::RenameColumn {
+                column,
+                to: new,
+                if_exists: skip,
+            }],
+        })
+    };
+    Some(read().ok_or(wrong))
+}
+
 /// `ALTER TABLE [IF EXISTS] <t> {ALTER | MODIFY} {CONSTRAINT <name> | PRIMARY
 /// KEY | UNIQUE (…) | FOREIGN KEY (…)} [NO]RELY`, after `ALTER` (recorded
 /// 2026-12-26). `None` for any other statement.
@@ -1036,7 +1176,10 @@ fn alter_constraint(c: &Cursor<'_>) -> Option<SfResult<Compiled>> {
 }
 
 fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
-    if let Some(altered) = rename_constraint(c).or_else(|| alter_constraint(c)) {
+    if let Some(altered) = rename_constraint(c)
+        .or_else(|| rename_column(c))
+        .or_else(|| alter_constraint(c))
+    {
         return Some(altered);
     }
     if let Some(altered) = crate::cluster::alter_table(c) {
@@ -1082,6 +1225,13 @@ fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             let props = properties(c)?;
             end(c)?;
             ObjectAlter::Set(props)
+        } else if ty.name == "PROCEDURE" && c.eat(&["EXECUTE"]) {
+            let rights = rights(c).ok_or_else(|| syntax("expected AS OWNER or AS CALLER"))?;
+            end(c)?;
+            ObjectAlter::Set(BTreeMap::from([(
+                routine::EXECUTE_AS.to_string(),
+                rights.to_string(),
+            )]))
         } else if c.eat(&["UNSET"]) {
             let mut keys = Vec::new();
             while let Some(k) = c.word_at(0) {
@@ -1596,6 +1746,28 @@ fn with_text(mut compiled: Compiled, sql: &str) -> Compiled {
     compiled
 }
 
+/// Whether `tokens` are one `CREATE` of a function or procedure whose body is a block
+/// without quotes: `… AS BEGIN …; END`.
+fn has_script(tokens: &[Token]) -> bool {
+    let words = |tokens: &[Token]| -> Vec<String> {
+        let first = tokens.iter().take_while(|t| **t != Token::SemiColon);
+        first
+            .filter_map(|t| match t {
+                Token::Word(w) if w.quote_style.is_none() => Some(w.value.to_uppercase()),
+                _ => None,
+            })
+            .collect()
+    };
+    let head = words(tokens);
+    let creates = head.first().is_some_and(|word| word == "CREATE")
+        && (head.iter().take(6)).any(|word| word == "PROCEDURE" || word == "FUNCTION");
+    let ends = matches!(tokens.last(), Some(Token::Word(w)) if w.value.eq_ignore_ascii_case("END"));
+    creates
+        && ends
+        && (head.windows(2))
+            .any(|pair| pair[0] == "AS" && ["BEGIN", "DECLARE"].contains(&pair[1].as_str()))
+}
+
 pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
     let (mut tokens, mut spans): (Vec<Token>, Vec<Span>) =
         Tokenizer::new(&SnowflakeDialect {}, sql)
@@ -1610,7 +1782,7 @@ pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
         spans.pop();
     }
     // Several statements: let the main path report the count error.
-    if tokens.contains(&Token::SemiColon) {
+    if tokens.contains(&Token::SemiColon) && !has_script(&tokens) {
         return None;
     }
     let mut c = Cursor::new(&tokens, &spans, sql);

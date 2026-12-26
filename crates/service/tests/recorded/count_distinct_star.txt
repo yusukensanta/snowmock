@@ -1,0 +1,5 @@
+> SELECT COUNT(DISTINCT *) a FROM (SELECT column1 x, column2 y FROM VALUES (1,'a'),(1,'a'),(2,'b'))
+ERR 2 0A000 Unsupported feature 'TOK_STAR'.
+
+> SELECT "COUNT"(DISTINCT *) OVER () a FROM (SELECT column1 x FROM VALUES (1),(2))
+ERR 2 0A000 Unsupported feature 'TOK_STAR'.

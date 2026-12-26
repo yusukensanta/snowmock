@@ -23,6 +23,7 @@ mod as_text;
 mod assign;
 mod average;
 mod bitwise;
+mod block_function;
 mod bool_funcs;
 mod branches;
 mod by_row;
@@ -38,6 +39,7 @@ mod concat;
 mod connect_path;
 mod convert_timezone;
 mod correlated;
+mod count_tuples;
 mod date_add;
 mod date_compare;
 mod date_part;
@@ -54,6 +56,7 @@ mod format_funcs;
 mod formats;
 mod generator;
 mod grand_totals;
+mod group_keys;
 mod guard;
 mod guarded_filter;
 mod held;
@@ -89,12 +92,14 @@ mod number_format;
 mod number_funcs;
 mod number_text;
 mod on_subqueries;
+mod order_by_all;
 mod outer_refs;
 mod per_row;
 mod percentile;
 mod plan_widths;
 mod probe;
 mod random;
+mod recursive_retry;
 mod recursive_types;
 mod regexp;
 mod regexp_syntax;
@@ -105,6 +110,7 @@ mod sequence;
 mod session_formats;
 mod set_numbers;
 mod shift;
+mod sign;
 mod sized;
 mod stored;
 mod strict_nulls;
@@ -173,6 +179,7 @@ use snowmock_storage::{PartitionInfo, PartitionStore};
 use tokio::runtime::Handle;
 
 pub use assign::{Refused, Target, refused};
+pub use block_function::BlockFunctions;
 pub use held::{HeldColumn, HeldTable};
 pub use insert_multi::{HeldRows, IntoTarget, IntoWritten};
 pub use merge::{Merge, MergeAction, Merged};
@@ -305,6 +312,22 @@ impl From<Timestamp> for StatementTime {
     }
 }
 
+/// What the engine gets values from that only the service has.
+struct Sources {
+    sequences: Option<Arc<dyn Sequences>>,
+    blocks: Option<Arc<dyn BlockFunctions>>,
+}
+
+impl Sources {
+    fn register(self, ctx: &SessionContext, time: &StatementTime) -> SfResult<()> {
+        sequence::register(ctx, self.sequences);
+        match self.blocks {
+            Some(blocks) => block_function::register(ctx, &blocks, time),
+            None => Ok(()),
+        }
+    }
+}
+
 /// The execution engine (see the crate docs).
 pub struct Engine {
     /// Started on first use, so creating an engine cannot fail.
@@ -312,6 +335,8 @@ pub struct Engine {
     storage: PartitionStore,
     /// Where `<sequence>.NEXTVAL` gets its values, if anywhere.
     sequences: Option<Arc<dyn Sequences>>,
+    /// What runs the functions whose body is a block, if anything.
+    blocks: Option<Arc<dyn BlockFunctions>>,
     planned_on: Arc<Mutex<Option<String>>>,
 }
 
@@ -341,6 +366,7 @@ impl Engine {
             runtime: Mutex::new(None),
             storage,
             sequences: None,
+            blocks: None,
             planned_on: Arc::default(),
         }
     }
@@ -351,6 +377,22 @@ impl Engine {
     pub fn with_sequences(mut self, sequences: Arc<dyn Sequences>) -> Self {
         self.sequences = Some(sequences);
         self
+    }
+
+    /// This engine with `blocks` to run the functions whose body is a block
+    /// (`block_function.rs`). Without it, no statement can call one.
+    #[must_use]
+    pub fn with_blocks(mut self, blocks: Arc<dyn BlockFunctions>) -> Self {
+        self.blocks = Some(blocks);
+        self
+    }
+
+    /// What the functions need that ask the service for their values.
+    fn sources(&self) -> Sources {
+        Sources {
+            sequences: self.sequences.clone(),
+            blocks: self.blocks.clone(),
+        }
     }
 
     /// The name of the thread that planned the last statement, for tests. Only a debug build
@@ -462,11 +504,11 @@ impl Engine {
         planning: Planning<impl FnOnce()>,
     ) -> SfResult<QueryResult> {
         let (storage, sql, time) = (self.storage.clone(), sql.to_string(), time.into());
-        let sequences = self.sequences.clone();
+        let sources = self.sources();
         let plan = async move {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&storage, &tables, &counter, &time)?;
-            sequence::register(&ctx, sequences);
+            sources.register(&ctx, &time)?;
             let plan = Plan::new(&ctx, &sql, &time, &[]).await?;
             let zone = ltz::zone(&time.time_zone).map_err(|e| engine_error(&e))?;
             Ok((plan, tables, counter, (time.formats, zone)))
@@ -510,11 +552,11 @@ impl Engine {
         planning: Planning<impl FnOnce()>,
     ) -> SfResult<Vec<ResultColumn>> {
         let (storage, sql, time) = (self.storage.clone(), sql.to_string(), time.into());
-        let sequences = self.sequences.clone();
+        let sources = self.sources();
         let plan = async move {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&storage, &tables, &counter, &time)?;
-            sequence::register(&ctx, sequences);
+            sources.register(&ctx, &time)?;
             let df = plan(&ctx, &sql, &time, &[]).await?;
             columns(df.schema().as_arrow(), &tables)
         };
@@ -538,7 +580,7 @@ impl Engine {
         planning: Planning<impl FnOnce()>,
     ) -> SfResult<(BTreeMap<usize, Vec<ArgumentTypes>>, Option<SfError>)> {
         let (storage, sql, time) = (self.storage.clone(), sql.to_string(), time.into());
-        let sequences = self.sequences.clone();
+        let sources = self.sources();
         let returns = returns
             .iter()
             .map(|ty| arrow_type(*ty))
@@ -546,7 +588,7 @@ impl Engine {
         let plan = async move {
             let counter = Arc::new(ScanCounter::default());
             let mut ctx = context(&storage, &tables, &counter, &time)?;
-            sequence::register(&ctx, sequences);
+            sources.register(&ctx, &time)?;
             let (probes, function, planner) = probe::Probes::new(returns);
             ctx.register_udf(function);
             ctx.register_expr_planner(planner)
@@ -570,11 +612,11 @@ impl Engine {
         planning: Planning<impl FnOnce()>,
     ) -> SfResult<Vec<ResultColumn>> {
         let (storage, sql, time) = (self.storage.clone(), sql.to_string(), time.into());
-        let sequences = self.sequences.clone();
+        let sources = self.sources();
         let plan = async move {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&storage, &tables, &counter, &time)?;
-            sequence::register(&ctx, sequences);
+            sources.register(&ctx, &time)?;
             let df = plan(&ctx, &sql, &time, &[]).await?;
             let schema = df.schema().as_arrow();
             let mut described = columns(schema, &tables)?;
@@ -624,11 +666,11 @@ impl Engine {
         let (sql, time) = (source_sql.to_string(), time.into());
         let (read, storage) = (self.storage.clone(), self.storage.clone());
         let target: Target = target.into();
-        let sequences = self.sequences.clone();
+        let sources = self.sources();
         let plan = async move {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&read, &tables, &counter, &time)?;
-            sequence::register(&ctx, sequences);
+            sources.register(&ctx, &time)?;
             let written: Vec<ColumnSpec> = positions
                 .iter()
                 .map(|&i| target.columns[i].clone())
@@ -699,11 +741,11 @@ impl Engine {
         let (sql, time) = (source_sql.to_string(), time.into());
         let read = self.storage.clone();
         let target: Target = target.into();
-        let sequences = self.sequences.clone();
+        let sources = self.sources();
         let plan = async move {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&read, &tables, &counter, &time)?;
-            sequence::register(&ctx, sequences);
+            sources.register(&ctx, &time)?;
             let written: Vec<ColumnSpec> = positions
                 .iter()
                 .map(|&i| target.columns[i].clone())
@@ -1108,6 +1150,7 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     // After the planners that look at an argument as it was written.
     ctx.register_expr_planner(Arc::new(cast_names::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    SessionContext::register_udf(ctx, group_keys::function());
     SessionContext::register_udaf(ctx, average::function());
     SessionContext::register_udaf(ctx, sum::function(sum::Use::Total));
     SessionContext::register_udaf(ctx, median::function());
@@ -1251,10 +1294,18 @@ async fn plan(
         .execution_props()
         .query_execution_start_time;
     let parse = async || {
-        let planned = match ctx.sql(sql).await {
+        let mut planned = match order_by_all::sql(ctx, sql).await {
             Err(e) => variant::plan_again(ctx, sql, e).await,
             planned => planned,
         };
+        // One column only: Snowflake types the columns together, so with two
+        // the types could depend on which one the engine refused first (#750).
+        if let Err(error) = &planned
+            && let Some(next) = recursive_retry::rewritten(sql, error)
+            && let Ok(retried) = ctx.sql(&next).await
+        {
+            planned = Ok(retried);
+        }
         let (state, plan) = planned?.into_parts();
         let (plan, lists) = list_cells::typed(plan, !columns.is_empty())?;
         Ok((state, plan, lists))
@@ -1270,6 +1321,7 @@ async fn plan(
         .and_then(concat::joined)
         .and_then(collecting::prepare)
         .and_then(|p| variant::rewrite(p, &time.time_zone))
+        .and_then(count_tuples::rewrite)
         .and_then(typed_texts::rewrite)
         .and_then(shift::rewrite)
         .and_then(format_funcs::from_numbers)

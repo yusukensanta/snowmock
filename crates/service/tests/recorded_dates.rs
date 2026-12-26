@@ -5,7 +5,8 @@
 //! A line is `<call> => <answer>`: the value as text (`-` for NULL) and what
 //! `SYSTEM$TYPEOF` says of its type, where that was asked; or `ERR <code> <SQLSTATE>
 //! <message>`, or only the code. The place of an error and the arguments in the
-//! brackets of a message about their number are not compared. A line that starts with
+//! brackets of a message about their number are not compared, nor is a line break
+//! after `compilation error:`. A line that starts with
 //! `!` is a statement for the session. Where snowmock answers something else,
 //! `snowmock: ` and its answer are on the next line: these are the known differences.
 //!
@@ -34,6 +35,8 @@ fn compared(recorded: &str) -> String {
         }
         return text;
     }
+    // Snowflake breaks the line after these words, snowmock not everywhere.
+    text = text.replace("compilation error:\\n", "compilation error: ");
     if let Some(at) = text.find("error line ") {
         let end = text[at..].find("\\n").unwrap_or(text.len() - at);
         text.replace_range(at..at + end, "error line");
@@ -83,23 +86,34 @@ fn answer(svc: &Service, token: &str, call: &str) -> String {
     }
 }
 
-/// `2024-02-29 10:00:00.000 +0530`, for a day of 2024.
+/// `2024-02-29 10:00:00.000 +0530`.
 fn with_offset(instant: i128, minutes: i128) -> String {
     let millis = instant / 1_000_000 + minutes * 60_000;
-    // 2024-01-01 is day 19723.
-    let mut day = millis.div_euclid(86_400_000) - 19_723 + 1;
+    let mut day = millis.div_euclid(86_400_000);
+    let leap = |y: i128| y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let mut year = 1970;
+    while day < 0 {
+        year -= 1;
+        day += if leap(year) { 366 } else { 365 };
+    }
+    while day >= if leap(year) { 366 } else { 365 } {
+        day -= if leap(year) { 366 } else { 365 };
+        year += 1;
+    }
+    let february = if leap(year) { 29 } else { 28 };
     let mut month = 1;
-    for length in [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] {
-        if day <= length {
+    for length in [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] {
+        if day < length {
             break;
         }
         day -= length;
         month += 1;
     }
+    day += 1;
     let of_day = millis.rem_euclid(86_400_000);
     let sign = if minutes < 0 { '-' } else { '+' };
     format!(
-        "2024-{month:02}-{day:02} {:02}:{:02}:{:02}.{:03} {sign}{:02}{:02}",
+        "{year}-{month:02}-{day:02} {:02}:{:02}:{:02}.{:03} {sign}{:02}{:02}",
         of_day / 3_600_000,
         of_day / 60_000 % 60,
         of_day / 1000 % 60,
@@ -165,6 +179,12 @@ fn calendar() {
 #[test]
 fn interval() {
     replay("interval", include_str!("recorded_dates/interval.txt"));
+}
+
+/// `DATE_PART`, `EXTRACT` and `DATE_TRUNC`: what they refuse, and a `TIMESTAMP_TZ`.
+#[test]
+fn date_part() {
+    replay("date_part", include_str!("recorded_dates/date_part.txt"));
 }
 
 /// The first column of `sql`'s rows, `-` for NULL.
@@ -551,6 +571,21 @@ fn time_slice_weeks() {
             assert_eq!(column(&svc, &token, &sql), [want], "{sql}");
         }
     }
+}
+
+/// A date past 9999 goes through a `VALUES` list into a `DATE` column.
+#[test]
+fn a_far_date_in_values() {
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create table t (d date)",
+        "insert into t (d) values (date_from_parts(12345, 1, 1)), ('2024-01-01')",
+    ] {
+        column(&svc, &token, sql);
+    }
+    let sql = "select d::varchar from t order by d";
+    assert_eq!(column(&svc, &token, sql), ["2024-01-01", "12345-01-01"]);
 }
 
 /// A difference of two columns compared with an `INTERVAL`, as a filter.

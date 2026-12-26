@@ -95,8 +95,13 @@ impl CatalogExec<'_> {
         {
             return Ok(());
         }
-        let Ok(parsed) = snowmock_sql::view_definition(definition) else {
-            return Ok(());
+        let parsed = match snowmock_sql::view_definition(definition) {
+            Ok(parsed) => parsed,
+            // Two sources of one name, which no later read gets past.
+            Err(e) if e.code == "002027" => return Err(e),
+            // Snowflake fails the CREATE, as for a query (#761).
+            Err(error) if error.code == "000992" => return Err(error),
+            Err(_) => return Ok(()),
         };
         if parsed.has_binds {
             return Err(SfError::new(

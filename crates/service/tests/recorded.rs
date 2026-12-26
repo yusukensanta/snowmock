@@ -188,7 +188,9 @@ fn comparable(answer: &str) -> String {
     let answer = answer
         .split(" Your primary role")
         .next()
-        .unwrap_or_default();
+        .unwrap_or_default()
+        // A message can end in a line break (`003320`), which a script can't.
+        .trim_end();
     if let Some(rest) = answer.strip_prefix("ERR 904 42000 ")
         && let Some((_, name)) = rest.split_once('\n')
     {
@@ -285,9 +287,12 @@ recorded! {
     comments
     computed_once
     connect_by
+    count_distinct_columns
+    count_distinct_star
     create_table_as_and_like
     ctes
     ctas_typed
+    default_text
     defaults_and_conditions
     delete
     describe_views
@@ -317,10 +322,12 @@ recorded! {
     minus
     order_by_all
     recursive_names
+    recursive_types
     numbers
     object_construct_star
     positional_columns
     qualified_in_subquery
+    rename_column
     select_aliases
     select_star
     set_all
@@ -334,6 +341,7 @@ recorded! {
     ungrouped_columns
     union_by_name
     using_key_types
+    using_shared_columns
     using_shadowed_names
     view_forms
     unique_keys
@@ -341,6 +349,7 @@ recorded! {
     update_casts
     update_from
     view_aliases
+    view_sequences
     views
     windows_subqueries_and_joins
 }
@@ -367,8 +376,7 @@ fn a_fetch_in_a_recursive_term_is_refused() {
     }
 }
 
-/// Two tables of one name in a subquery, each of its own schema. Snowflake wasn't
-/// asked: the recordings have one schema.
+/// Two tables of one name, of two schemas, in one `FROM` (recorded 2026-12-26).
 #[test]
 fn two_tables_of_one_name_in_a_subquery() {
     let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
@@ -394,14 +402,14 @@ fn two_tables_of_one_name_in_a_subquery() {
     ] {
         run(sql).unwrap();
     }
-    let out = run(
+    let error = run(
         "select d.one.g1.x, (select count(*) from d.one.g1 join d.oth.g1 using (id) \
                    where d.one.g1.id = d.one.g2.id) n \
                    from d.one.g1 join d.one.g2 using (id) order by 1",
     )
-    .unwrap();
-    let counts: Vec<String> = out.rows.iter().map(|row| json(&row[1])).collect();
-    assert_eq!(counts, ["1", "1", "2", "2"]);
+    .unwrap_err();
+    // Recorded on 2026-12-26.
+    assert_eq!(error, "SQL compilation error:\nduplicate alias 'G1'");
 }
 
 /// Snowflake has no `LIMIT` in a recursive term, so a `TOP` there limits nothing:

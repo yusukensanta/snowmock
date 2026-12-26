@@ -23,13 +23,14 @@ use sqlparser::ast::{
     BinaryOperator, ConnectByKind, Cte, ExcludeSelectItem, Expr, Function, FunctionArg,
     FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, InTarget, ObjectName, ObjectNamePart,
     OrderByKind, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator,
-    SetQuantifier, Statement, TableAlias, TableFactor, TableWithJoins, Value, VisitMut, VisitorMut,
+    SetQuantifier, Statement, TableAlias, TableFactor, TableWithJoins, Value, VisitorMut,
     WildcardAdditionalOptions, With,
 };
 
 use crate::limits;
 use crate::query::{call, canon_ident};
 use crate::source::{Source, computed_name};
+use crate::walk::VisitMut;
 
 /// The engine function that adds the values of a row to its path, and fails
 /// when they are on it already. Its arguments are the path and the values.
@@ -281,7 +282,7 @@ impl Carried {
     /// and `SYS_CONNECT_BY_PATH` in `expr`.
     fn replace(&mut self, expr: &mut Expr, table: &str) -> SfResult<()> {
         let mut failed = None;
-        let _ = sqlparser::ast::visit_expressions_mut(expr, |e| {
+        let _ = crate::walk::visit_expressions_mut(expr, |e| {
             match self.replacement(e, table) {
                 Ok(Some(column)) => *e = Expr::Identifier(quoted(&column)),
                 Ok(None) => {}
@@ -345,7 +346,7 @@ fn path_arguments(function: &Function) -> Option<(Expr, Expr)> {
 /// Whether `expr` names `LEVEL` anywhere.
 fn has_level<T: VisitMut + Clone>(tree: &T) -> bool {
     let mut tree = tree.clone();
-    sqlparser::ast::visit_expressions_mut(&mut tree, |expr| match expr {
+    crate::walk::visit_expressions_mut(&mut tree, |expr| match expr {
         Expr::Identifier(id) if canonical(id) == LEVEL => ControlFlow::Break(()),
         _ => ControlFlow::Continue(()),
     })
@@ -356,7 +357,7 @@ fn has_level<T: VisitMut + Clone>(tree: &T) -> bool {
 /// `COUNT(*)`, which counts rows.
 fn has_wildcard_argument(item: &SelectItem) -> bool {
     let mut item = item.clone();
-    sqlparser::ast::visit_expressions_mut(&mut item, |expr| {
+    crate::walk::visit_expressions_mut(&mut item, |expr| {
         let found = match expr {
             Expr::Function(Function {
                 name,
@@ -389,7 +390,7 @@ fn has_wildcard_argument(item: &SelectItem) -> bool {
 }
 
 fn has_subquery(item: &SelectItem) -> bool {
-    sqlparser::ast::Visit::visit(item, &mut Subqueries).is_break()
+    crate::walk::Visit::visit(item, &mut Subqueries).is_break()
 }
 
 struct Subqueries;
@@ -405,7 +406,7 @@ impl sqlparser::ast::Visitor for Subqueries {
 /// Whether `item` has something that [`Carried::replace`] replaces.
 fn reads_hierarchy<T: VisitMut + Clone>(tree: &T) -> bool {
     let mut tree = tree.clone();
-    sqlparser::ast::visit_expressions_mut(&mut tree, |expr| {
+    crate::walk::visit_expressions_mut(&mut tree, |expr| {
         let found = match expr {
             Expr::Identifier(id) => canonical(id) == LEVEL,
             Expr::Prefixed { prefix, .. } => prefix.value.eq_ignore_ascii_case("CONNECT_BY_ROOT"),
@@ -424,7 +425,7 @@ fn reads_hierarchy<T: VisitMut + Clone>(tree: &T) -> bool {
 /// Whether `item` has `PRIOR`, which Snowflake has in no SELECT list.
 fn has_prior(item: &SelectItem) -> bool {
     let mut item = item.clone();
-    sqlparser::ast::visit_expressions_mut(&mut item, |expr| match expr {
+    crate::walk::visit_expressions_mut(&mut item, |expr| match expr {
         Expr::Prior(_) => ControlFlow::Break(()),
         _ => ControlFlow::Continue(()),
     })

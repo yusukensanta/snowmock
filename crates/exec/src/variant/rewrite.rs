@@ -58,7 +58,7 @@ use super::object_agg::OBJECT_AGG;
 use super::{array_union, arrays, as_number, counting, extreme, gives_lists, path, url};
 use crate::ltz::{input_schema, map_named};
 use crate::timestamp_tz::is_timestamp_tz;
-use crate::{collecting, events, literal, mixed_bytes, sized};
+use crate::{block_function, collecting, events, literal, mixed_bytes, sized};
 
 /// Engine functions that hand a value on as it is: the INSERT's wrapper of a
 /// cell, and the marks of a length, a scale or nullability on a conditional.
@@ -449,13 +449,12 @@ fn keyed(expr: &mut Expr, schema: &DFSchema) -> Result<bool> {
 /// `COUNT` leaves JSON `null` out, as it does SQL NULL, and `COUNT(DISTINCT …)`
 /// counts one value once: it counts the keys, which JSON `null` has none of.
 fn counted(args: &mut [Expr], distinct: bool, schema: &DFSchema) -> Result<bool> {
-    let single = distinct && args.len() == 1;
     let mut changed = false;
     for arg in args {
         // Only a `VARIANT` holds JSON `null`.
         let keyed = match kind(arg, schema)? {
             Some(Kind::Variant) => true,
-            Some(_) => single,
+            Some(_) => distinct,
             None => false,
         };
         if keyed {
@@ -1123,6 +1122,8 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
                     "FLATTEN or SPLIT_TO_TABLE of a value that changes each time it is read",
                 ));
             }
+            // Its arguments go to a block as a client gets them.
+            Expr::ScalarFunction(f) if block_function::is_ours(f.func.name()) => {}
             Expr::ScalarFunction(f) if ours(f.func.name()) || PASS.contains(&f.func.name()) => {}
             Expr::AggregateFunction(f)
                 if matches!(

@@ -16,12 +16,12 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
+use crate::walk::{VisitMut, visit_expressions, visit_relations_mut};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName, ObjectNamePart,
     Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableAlias,
-    TableAliasColumnDef, TableFactor, TableWithJoins, Value, VisitMut, VisitorMut,
-    visit_expressions, visit_relations_mut,
+    TableAliasColumnDef, TableFactor, TableWithJoins, Value, VisitorMut,
 };
 
 use crate::names::ObjName;
@@ -78,6 +78,7 @@ pub fn view_definition(definition: &str) -> SfResult<ViewDefinition> {
     };
     // A clause that the engine would drop is refused in a view's query too (#354).
     crate::ignored::check(&query)?;
+    crate::qualify::check(&query, &text)?;
     crate::check_functions(&query)?;
     select::reject_sign_stacks(&query)?;
     Ok(ViewDefinition {

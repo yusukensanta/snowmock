@@ -1,11 +1,12 @@
 //! Engine-free `SELECT`: literals and context functions, no `FROM`.
 
 use crate::placeholder::{Placeholder, Positions};
+use crate::walk::Visit;
 use snowmock_core::types::MAX_NUMBER_PRECISION;
 use snowmock_core::{Ident, SfError, SfResult, SfType, Value};
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, ObjectNamePart, Query,
-    Select, SelectItem, SetExpr, UnaryOperator, Value as AstValue, Visit, Visitor,
+    Select, SelectItem, SetExpr, UnaryOperator, Value as AstValue, Visitor,
 };
 use sqlparser::tokenizer::Location;
 use std::ops::ControlFlow;

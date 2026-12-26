@@ -11,17 +11,15 @@
 //!   the past (`NUMBER(18,0)` in seconds, `NUMBER(38,0)` below). The offset
 //!   parts are `NUMBER(9,0)`, 0 for a `TIMESTAMP_NTZ`.
 //! - A `NULL` part or an untyped `NULL` value gives a `NULL` `VARCHAR`. An
-//!   unknown part, or one the value doesn't have, fails with `001008`.
+//!   unknown part, or one the value doesn't have, fails with `001008`, and so
+//!   does a number as the part. A value that is no date, time or timestamp
+//!   fails with `002016`. All are compile errors.
+//! - A `TIMESTAMP_TZ` is read by the wall clock of its own offset.
 //!
-//! The engine's function stays for what Snowflake rejects and it answers:
-//! names such as `MILLISECOND` or `ISODOW`, the hour of a `DATE`, strings,
-//! intervals. There too a `TIMESTAMP_LTZ` is read in the session zone. Its
-//! failures for unknown and missing parts come when rows are read, so those
-//! become `001008` there; a part written as a word fails when planned.
+//! `DATEPART` is no function of Snowflake's.
 
 use std::sync::Arc;
 
-use arrow::compute::cast;
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::Result;
@@ -29,11 +27,13 @@ use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, lit,
+    ScalarUDFImpl, Signature, Volatility, lit,
 };
+use snowmock_core::SfError;
 
 use crate::StatementTime;
-use crate::week::{Calendar, FUNCTIONS, ISO, Measure, part_error, type_error};
+use crate::timestamp_tz::is_timestamp_tz;
+use crate::week::{Calendar, FUNCTIONS, ISO, Measure, part_error, sf, type_error};
 
 const NAME: &str = "date_part";
 
@@ -71,15 +71,6 @@ fn parse(name: &str) -> Option<(Measure, bool)> {
     Some((measure, false))
 }
 
-/// The name without a pair of quotes around it, which the engine also drops
-/// (`EXTRACT("year" FROM d)` reaches it with them).
-fn unquoted(name: &str) -> &str {
-    let quote = ['\'', '"'];
-    name.strip_prefix(quote)
-        .and_then(|s| s.strip_suffix(quote))
-        .unwrap_or(name)
-}
-
 /// The text of a string literal.
 fn text(value: &ScalarValue) -> Option<&str> {
     value.try_as_str().flatten()
@@ -88,10 +79,8 @@ fn text(value: &ScalarValue) -> Option<&str> {
 /// The `date_part` of a session whose zone is `time_zone` and whose week
 /// parameters are `week_start` and `policy`. `EXTRACT` plans to it too.
 pub(crate) fn function(time_zone: &str, week_start: u8, policy: u8) -> ScalarUDF {
-    let engine = datafusion::functions::datetime::date_part();
     ScalarUDF::from(DatePart {
-        aliases: engine.aliases().to_vec(),
-        engine,
+        signature: Signature::any(2, Volatility::Immutable),
         time_zone: time_zone.to_string(),
         calendar: Calendar { week_start, policy },
     })
@@ -159,17 +148,14 @@ impl ExprPlanner for Planner {
             _ => None,
         };
         let ty = value.get_type(schema)?;
-        // Types neither Snowflake nor the engine takes.
-        if ty.is_numeric()
-            || matches!(
-                ty,
-                DataType::Boolean | DataType::Binary | DataType::Struct(_)
-            )
-        {
+        // An interval has parts on Snowflake, whose results aren't recorded.
+        if matches!(ty, DataType::Interval(_) | DataType::Duration(_)) {
+            return Err(sf(SfError::not_supported("DATE_PART over an interval")));
+        }
+        if !(ty == DataType::Null || has_parts(&ty)) {
             return Err(type_error("EXTRACT", value, schema));
         }
         if let Some(word) = word {
-            // Such a call never reached the engine, so it can fail here.
             let known = parse(&word).is_some_and(|(m, _)| ty == DataType::Null || m.is_of(&ty));
             if !known && ty != DataType::Null {
                 return Err(part_error("DATE_PART", &word));
@@ -177,7 +163,10 @@ impl ExprPlanner for Planner {
             expr.args[0] = lit(word);
         }
         let part = match &expr.args[0] {
-            Expr::Literal(part, _) => text(part).and_then(|part| parse(unquoted(part))),
+            Expr::Literal(part, _) if part.data_type().is_numeric() => {
+                return Err(part_error("DATE_PART", "null"));
+            }
+            Expr::Literal(part, _) => text(part).and_then(parse),
             _ => None,
         };
         if let Some((measure, iso)) = part.filter(|(measure, _)| measure.is_of(&ty))
@@ -191,40 +180,26 @@ impl ExprPlanner for Planner {
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct DatePart {
-    engine: Arc<ScalarUDF>,
-    aliases: Vec<String>,
+    signature: Signature,
     time_zone: String,
     calendar: Calendar,
 }
 
-impl DatePart {
-    /// The field of a value of type `ty` that snowmock reads itself.
-    fn own(&self, part: &str, ty: &DataType) -> Option<(Measure, Calendar)> {
-        let (measure, iso) = parse(unquoted(part))?;
-        measure
-            .is_of(ty)
-            .then_some((measure, if iso { ISO } else { self.calendar }))
-    }
+/// Whether a value of type `ty` has any part.
+fn has_parts(ty: &DataType) -> bool {
+    matches!(
+        ty,
+        DataType::Date32 | DataType::Time64(_) | DataType::Timestamp(..)
+    ) || is_timestamp_tz(ty)
+}
 
-    /// The engine's answer, with a `TIMESTAMP_LTZ` in the session zone.
-    fn engine(&self, part: &str, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let ty = args.args[1].data_type();
-        if let DataType::Timestamp(unit, Some(_)) = ty {
-            let zoned = DataType::Timestamp(unit, Some(self.time_zone.as_str().into()));
-            args.args[1] = match &args.args[1] {
-                ColumnarValue::Array(a) => ColumnarValue::Array(cast(a, &zoned)?),
-                ColumnarValue::Scalar(s) => ColumnarValue::Scalar(s.cast_to(&zoned)?),
-            };
-        }
-        let time = matches!(ty, DataType::Time32(_) | DataType::Time64(_));
-        self.engine.invoke_with_args(args).map_err(|e| {
-            let name = unquoted(part);
-            if time || parse(name).is_some() || e.to_string().contains("' not supported") {
-                part_error("DATE_PART", part)
-            } else {
-                e
-            }
-        })
+impl DatePart {
+    /// The field `part` names of a value of type `ty`.
+    fn field(&self, part: &str, ty: &DataType) -> Result<(Measure, Calendar)> {
+        parse(part)
+            .filter(|(measure, _)| measure.is_of(ty))
+            .map(|(measure, iso)| (measure, if iso { ISO } else { self.calendar }))
+            .ok_or_else(|| part_error("DATE_PART", part))
     }
 }
 
@@ -233,12 +208,8 @@ impl ScalarUDFImpl for DatePart {
         NAME
     }
 
-    fn aliases(&self) -> &[String] {
-        &self.aliases
-    }
-
     fn signature(&self) -> &Signature {
-        self.engine.signature()
+        &self.signature
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
@@ -252,18 +223,17 @@ impl ScalarUDFImpl for DatePart {
         if value.data_type() == &DataType::Null || part.is_some_and(ScalarValue::is_null) {
             return Ok(Arc::new(Field::new(NAME, DataType::Utf8, true)));
         }
-        match part.and_then(text) {
-            Some("") => Err(part_error("DATE_PART", "")),
-            Some(name) => match self.own(name, value.data_type()) {
-                Some((measure, _)) => Ok(Arc::new(Field::new(
-                    NAME,
-                    DataType::Decimal128(measure.precision(), 0),
-                    value.is_nullable(),
-                ))),
-                None => self.engine.inner().return_field_from_args(args),
-            },
-            None => self.engine.inner().return_field_from_args(args),
-        }
+        let Some(part) = part.and_then(text) else {
+            return Err(sf(SfError::not_supported(
+                "a DATE_PART part that isn't a constant",
+            )));
+        };
+        let (measure, _) = self.field(part, value.data_type())?;
+        Ok(Arc::new(Field::new(
+            NAME,
+            DataType::Decimal128(measure.precision(), 0),
+            value.is_nullable(),
+        )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -271,15 +241,13 @@ impl ScalarUDFImpl for DatePart {
             return internal_err!("{NAME} takes two arguments");
         };
         let part = match part {
-            ColumnarValue::Scalar(part) => text(part).map(str::to_string),
+            ColumnarValue::Scalar(part) => text(part),
             ColumnarValue::Array(_) => None,
         };
         let (Some(part), false) = (part, value.data_type() == DataType::Null) else {
             return Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None)));
         };
-        let Some((measure, calendar)) = self.own(&part, &value.data_type()) else {
-            return self.engine(&part, args);
-        };
+        let (measure, calendar) = self.field(part, &value.data_type())?;
         let array = value.to_array(args.number_rows)?;
         let out = calendar.read_array(measure, array.as_ref(), &self.time_zone)?;
         Ok(match value {
@@ -439,9 +407,9 @@ mod tests {
             for name in names.split(' ') {
                 // As a string, a word, a quoted word and in `EXTRACT`.
                 let sql = format!(
-                    r#"SELECT date_part('{name}', {NTZ}) AS "A", date_part({name}, {NTZ}) AS "B", date_part("{name}", {NTZ}) AS "C", datepart('{name}', {NTZ}) AS "D", extract({name} FROM {NTZ}) AS "E""#
+                    r#"SELECT date_part('{name}', {NTZ}) AS "A", date_part({name}, {NTZ}) AS "B", date_part("{name}", {NTZ}) AS "C", extract({name} FROM {NTZ}) AS "D""#
                 );
-                assert_eq!(row(&sql), [want; 5], "{name}");
+                assert_eq!(row(&sql), [want; 4], "{name}");
             }
         }
     }
@@ -502,11 +470,26 @@ mod tests {
             );
             assert_eq!(row_at(&sql, time(zone, 0, 0)).join(" "), want, "{zone}");
         }
-        // The names Snowflake rejects, which the engine answers, too.
+    }
+
+    #[test]
+    fn a_timestamp_tz_is_read_by_its_own_offset() {
+        // 2023-12-31 23:30:00 at -05:30, which is 2024-01-01 in UTC.
+        let tz = "snowmock_timestamp_tz('2023-12-31 23:30:00 -05:30', 9, false)";
         assert_eq!(
-            parts(&["millisecond", "isodow", "isoyear", "timezone"], LTZ),
-            "56123 1 2024 19800"
+            parts(&["year", "day", "hour", "tzh", "tzm", "epoch_second"], tz),
+            "2023 31 23 -5 -30 1704085200"
         );
+        // A NULL among the rows.
+        let value = format!(r#"iff("N" = 1, {tz}, NULL)"#);
+        let res = query(
+            &format!(
+                r#"SELECT week({value}), date_part('dow', {value}) FROM (VALUES (1), (2)) AS v("N")"#
+            ),
+            time("Asia/Kolkata", 0, 0),
+        )
+        .unwrap();
+        assert_eq!(res.rows[1], [Value::Null, Value::Null]);
     }
 
     #[test]
@@ -582,36 +565,13 @@ mod tests {
     }
 
     #[test]
-    fn what_ran_on_the_engine_still_runs() {
-        for (expr, want) in [
-            (format!("date_part('hour', {DATE})"), "0"),
-            (format!("extract(minute FROM {DATE})"), "0"),
-            ("date_part('year', '2024-01-01')".to_string(), "2024"),
-            (format!("extract('year' FROM {DATE})"), "2023"),
-            (format!(r#"extract("year" FROM {DATE})"#), "2023"),
-            (format!("date_part('millisecond', {NTZ})"), "56123"),
-            (format!("date_part('us', {NTZ})"), "56123456"),
-        ] {
-            assert_eq!(row(&format!("SELECT {expr}")), [want], "{expr}");
-        }
-        // Grouped by another spelling of the same expression.
+    fn one_expression_under_two_spellings_groups() {
         assert_eq!(
             row(&format!(
                 r#"SELECT date_part('yy', "D") FROM (SELECT {DATE} AS "D") AS t GROUP BY year("D")"#
             )),
             ["2023"]
         );
-        // Without a row the engine never looked at the part.
-        for expr in [
-            format!("date_part('bogus', {DATE})"),
-            format!("date_part('year', {TIME})"),
-        ] {
-            let sql = format!(r#"SELECT {expr} FROM (VALUES (1)) AS t("A") WHERE "A" > 1"#);
-            assert!(
-                query(&sql, time("UTC", 0, 0)).unwrap().rows.is_empty(),
-                "{expr}"
-            );
-        }
     }
 
     #[test]
