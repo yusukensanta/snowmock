@@ -16,8 +16,9 @@ use snowmock_core::SfError;
 
 use super::Kind;
 use super::arrays::duplicate_key;
-use super::functions::{convertible, values};
+use super::functions::{json_type, values};
 use super::json::{self, Json};
+use crate::sf_type_of;
 
 pub(super) const OBJECT_AGG: &str = "object_agg";
 
@@ -47,12 +48,19 @@ impl AggregateUDFImpl for ObjectAgg {
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        match arg_types.iter().find(|t| !convertible(t)) {
-            Some(t) => Err(sf(SfError::not_supported(format!(
-                "OBJECT_AGG of a value of the engine type {t}"
-            )))),
-            None => Ok(Kind::Object.data_type()),
+        if arg_types.iter().all(json_type) {
+            return Ok(Kind::Object.data_type());
         }
+        let name = |t: &DataType| sf_type_of(t).map_or_else(|_| t.to_string(), |t| t.to_string());
+        let types: Vec<String> = arg_types.iter().map(name).collect();
+        Err(sf(SfError::new(
+            "001044",
+            "42P13",
+            format!(
+                "SQL compilation error: error line 0 at position 0\nInvalid argument types for function 'OBJECT_AGG': ({})",
+                types.join(", ")
+            ),
+        )))
     }
 
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
