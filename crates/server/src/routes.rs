@@ -148,6 +148,8 @@ pub(crate) async fn query(
     let outcome = tokio::task::spawn_blocking(move || {
         if describe_only {
             service.describe(&token, &sql, &binds)
+        } else if let Some(location) = req.bind_stage {
+            service.execute_with_staged_binds(&token, &sql, &location)
         } else {
             service.execute_with_binds(&token, &sql, &binds)
         }

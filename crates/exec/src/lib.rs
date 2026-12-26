@@ -85,6 +85,7 @@ mod session_formats;
 mod set_numbers;
 mod shift;
 mod sized;
+mod stored;
 mod strict_nulls;
 mod sum;
 mod table;
@@ -103,6 +104,7 @@ pub mod variant;
 mod week;
 mod widen;
 mod widths;
+mod zero_funcs;
 
 use std::panic::AssertUnwindSafe;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -485,6 +487,36 @@ impl Engine {
         self.run(planning, plan, |columns| std::future::ready(Ok(columns)))
     }
 
+    /// The columns that a view of the query `sql` has: as [`Self::describe_as`],
+    /// but only a table's own `NOT NULL` column is `NOT NULL`.
+    ///
+    /// # Errors
+    /// As [`Self::describe`].
+    pub fn describe_view(
+        &self,
+        sql: &str,
+        tables: Vec<TableInput>,
+        time: impl Into<StatementTime>,
+        planning: Planning<impl FnOnce()>,
+    ) -> SfResult<Vec<ResultColumn>> {
+        let (storage, sql, time) = (self.storage.clone(), sql.to_string(), time.into());
+        let sequences = self.sequences.clone();
+        let plan = async move {
+            let counter = Arc::new(ScanCounter::default());
+            let ctx = context(&storage, &tables, &counter, &time)?;
+            sequence::register(&ctx, sequences);
+            let df = plan(&ctx, &sql, &time, &[]).await?;
+            let schema = df.schema().as_arrow();
+            let mut described = columns(schema, &tables)?;
+            for (i, (column, field)) in described.iter_mut().zip(schema.fields()).enumerate() {
+                column.nullable =
+                    field.is_nullable() || !stored::is_table_column(df.logical_plan(), i);
+            }
+            Ok(described)
+        };
+        self.run(planning, plan, |columns| std::future::ready(Ok(columns)))
+    }
+
     /// Runs `source_sql` and writes its rows into new partitions shaped like
     /// `target` (the table's columns, in order). `positions[i]` is the target
     /// column index for source column `i`; target columns no source column
@@ -547,12 +579,15 @@ impl Engine {
                     ),
                 ));
             }
-            assign::check_types(
-                positions
-                    .iter()
-                    .filter_map(|&i| target.columns.get(i))
-                    .zip(schema.fields().iter().map(AsRef::as_ref)),
-            )?;
+            let pairs = positions
+                .iter()
+                .filter_map(|&i| target.columns.get(i))
+                .zip(schema.fields().iter().map(AsRef::as_ref));
+            if target.defines {
+                assign::check_defined(pairs)?;
+            } else {
+                assign::check_types(pairs)?;
+            }
             let (schema, batches) = plan.collect().await?;
             let source = concat_batches(&schema, &batches)
                 .map_err(|e| SfError::internal(format!("concat: {e}")))?;
@@ -963,22 +998,27 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
 
 /// Functions in place of the engine's that share their names and not their rules.
 fn register_checked(ctx: &mut SessionContext) -> SfResult<()> {
-    let planners: [Arc<dyn ExprPlanner>; 4] = [
+    let planners: [Arc<dyn ExprPlanner>; 5] = [
         Arc::new(names::Planner),
         Arc::new(domains::Planner),
         Arc::new(random::Planner),
         Arc::new(value_windows::Planner),
+        Arc::new(zero_funcs::Planner::new()),
     ];
     for planner in planners {
         ctx.register_expr_planner(planner)
             .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     }
-    for f in domains::functions().chain(regexp::functions()).chain([
-        text_search::ascii(),
-        random::function(),
-        names::function(),
-        concat::like_pattern_function(),
-    ]) {
+    for f in domains::functions()
+        .chain(regexp::functions())
+        .chain(zero_funcs::functions())
+        .chain([
+            text_search::ascii(),
+            random::function(),
+            names::function(),
+            concat::like_pattern_function(),
+        ])
+    {
         SessionContext::register_udf(ctx, f);
     }
     Ok(())

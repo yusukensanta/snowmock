@@ -282,8 +282,10 @@ recorded! {
     binary_variant
     comments
     create_table_as_and_like
+    ctas_typed
     defaults_and_conditions
     delete
+    describe_views
     delete_using
     dml_errors
     identity

@@ -18,12 +18,12 @@ A table version is a list of partitions ([micro-partitions](micro-partitions.md)
 2. **`snowmock-service`** keeps a `Transaction` in each session (`txn.rs`). Before a statement runs, the dispatcher decides what it means for the transaction:
    - `BEGIN` opens one; in an open one it changes nothing.
    - `COMMIT` and `ROLLBACK` end it; without one they succeed and do nothing.
-   - `CREATE`, `ALTER`, `DROP`, `UNDROP` and `TRUNCATE TABLE` commit an open transaction first.
+   - `CREATE`, `ALTER`, `DROP`, `UNDROP` and `TRUNCATE TABLE` commit an open transaction first, except `CREATE STAGE` and `CREATE FILE FORMAT`, which do nothing to it. Drivers create a stage for [large array binds](sessions.md), maybe inside a transaction.
    - `GRANT` and `REVOKE` do nothing to it, and are not undone with it ([grants](grants.md)).
    - With `AUTOCOMMIT` off, any other statement that reads or changes tables or the catalog opens one. `SET`, `USE`, `ALTER SESSION` and a `SELECT` of constants don't.
    - `ALTER SESSION SET AUTOCOMMIT = TRUE` (or `UNSET AUTOCOMMIT`) commits an open transaction, as a driver expects when autocommit is turned back on.
 3. A session's statements write through `Recording`, a wrapper around the metadata store. While a transaction is open, it remembers for each table whose partitions change: the partitions each change added and removed, and the files recorded in the load history ([stages](stages.md)). So `INSERT`, `UPDATE`, `DELETE` and `COPY INTO` are all covered without knowing about transactions, and so is any statement added later that changes a table through the store.
-4. **`ROLLBACK`** goes through the remembered tables. From a table's current list it removes the partitions the transaction added, and it appends the ones the transaction removed. Partitions that other sessions added meanwhile stay; a table that nobody else touched gets its old list back, in its old order. The files the transaction loaded leave the load history, so a `COPY` can load them again, and a history that an `INSERT OVERWRITE` emptied comes back. A table that was dropped, replaced or renamed meanwhile is skipped.
+4. **`ROLLBACK`** goes through the remembered tables. From a table's current list it removes the partitions the transaction added, and it appends the ones the transaction removed. Partitions that other sessions added meanwhile stay; a table that nobody else touched gets its old list back, in its old order. The files the transaction loaded leave the load history, so a `COPY` can load them again, and a history that an `INSERT OVERWRITE` emptied comes back. A table that was dropped, replaced or renamed meanwhile is skipped; what the transaction wrote to a new table of its name is undone there.
 5. Changes of a table's partition list are made one at a time over all sessions (a lock in `txn.rs`), so that a transaction learns exactly what its own change added and removed.
 6. Closing a session rolls back its open transaction. Changes that can't be undone exactly stay, without an error.
 
@@ -36,6 +36,7 @@ A table version is a list of partitions ([micro-partitions](micro-partitions.md)
 - **A `TRUNCATE` or an `INSERT OVERWRITE` by another session** of a table from which the transaction only deleted rows is undone in part by the `ROLLBACK`: the rows the transaction deleted come back.
 - **A table that another session renames** keeps the transaction's changes at a `ROLLBACK`: the transaction knows it by its name.
 - `TRUNCATE TABLE` commits like DDL and is not undone, as on Snowflake (recorded 2026-12-25).
+- **DDL that doesn't commit.** On Snowflake (recorded 2026-12-26, with the statements of `scripts/record/cases/round2/53_staged_binds.sql` and more) `CREATE STAGE`, temporary or not, `CREATE FILE FORMAT`, `CREATE SEQUENCE` and `ALTER STAGE … SET` leave an open transaction as it is. `CREATE TABLE`, also a temporary one, and `DROP STAGE` commit it. Here `CREATE SEQUENCE` and `ALTER STAGE` commit it too. Other types aren't recorded.
 - Not supported: `SHOW TRANSACTIONS`, `CURRENT_TRANSACTION()`, `TRANSACTION_ABORT_ON_ERROR`, `SYSTEM$ABORT_TRANSACTION`, transactions in stored procedures, and `BEGIN … END` scripting blocks.
 - The statement type id of `BEGIN` (`0x5400`) is recorded ([catalog](catalog.md)); those of `COMMIT` and `ROLLBACK` are too.
 

@@ -96,6 +96,9 @@ impl Drop for Expanded {
 /// Puts views into queries.
 pub(crate) struct Views<'a> {
     pub store: &'a dyn MetadataStore,
+    /// The table that the statement changes. It is loaded already, so it stays
+    /// a table also when it has another name in the catalog by now.
+    pub target: Option<&'a Full>,
     /// How many views were read so far: one for each view a query names,
     /// for each query worked through.
     pub count: usize,
@@ -129,7 +132,7 @@ impl Views<'_> {
                 continue;
             }
             // A table and a view can have one name here; the table is read.
-            if self.store.table(database, schema, table)?.is_some() {
+            if self.target == Some(&name) || self.store.table(database, schema, table)?.is_some() {
                 continue;
             }
             let Some(view) = object(self.store, &name)? else {
@@ -526,7 +529,9 @@ mod tests {
         );
         let shown = run(&svc, &token, "show views like 'v'");
         assert_eq!(shown.rows.len(), 1);
-        assert_ne!(run(&svc, &token, "describe view v").rows.len(), 0);
+        let described = run(&svc, &token, "describe view v");
+        assert_eq!(described.columns[0].name, "name");
+        assert_eq!(cell(&described.rows[0][0]), "ID");
         assert_eq!(
             status(&svc, &token, "drop view v"),
             "V successfully dropped."
@@ -840,12 +845,12 @@ mod tests {
             rows(&svc, &token, "select * from lit"),
             ["a' , note from orders --"; 2]
         );
-        // DESCRIBE shows the text, as written.
-        let described = run(&svc, &token, "describe view quote");
+        // SHOW VIEWS has the text, as written.
+        let described = run(&svc, &token, "show views like 'quote'");
         assert!(
             described.rows.iter().any(|row| row
                 .iter()
-                .any(|value| cell(value) == "as select 'it''s' as a")),
+                .any(|value| cell(value).ends_with("as select 'it''s' as a"))),
             "{:?}",
             described.rows
         );
@@ -984,6 +989,13 @@ mod tests {
             &token,
             &format!("create view deep as select {nested} as a"),
         );
+        let joins = 3000;
+        let joined = format!(
+            "select 1 as a from orders{}{}",
+            " join orders".repeat(joins),
+            " on true".repeat(joins)
+        );
+        run(&svc, &token, &format!("create view joined as {joined}"));
         // A definition longer than the statement that reads it, but fine.
         let items: Vec<String> = (0..300).map(|i| format!("id + {i} as c{i}")).collect();
         let wide = format!(
@@ -991,9 +1003,13 @@ mod tests {
             items.join(", ")
         );
         run(&svc, &token, &wide);
-        for view in ["long", "deep"] {
-            let err = fails(&svc, &token, &format!("select * from {view}"));
-            assert_eq!(err.code, "SNOWMOCK-0001", "{view}: {err}");
+        for view in ["joined", "long", "deep"] {
+            for sql in ["select * from", "describe view", "describe table"] {
+                let err = fails(&svc, &token, &format!("{sql} {view}"));
+                assert_eq!(err.code, "SNOWMOCK-0001", "{sql} {view}: {err}");
+                let named = format!("In view '{}': ", view.to_uppercase());
+                assert!(err.message.starts_with(&named), "{sql} {view}: {err}");
+            }
             assert_eq!(
                 rows(&svc, &token, "select c299 from wide order by 1"),
                 ["300", "301", "302"]

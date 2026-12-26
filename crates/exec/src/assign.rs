@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, AsArray, StringArray};
+use arrow::array::{Array, ArrayRef, AsArray, StringArray, new_null_array};
 use arrow::datatypes::{
     DataType, Decimal128Type, Field, Float64Type, Time64NanosecondType, TimeUnit,
     TimestampNanosecondType,
@@ -25,6 +25,10 @@ pub struct Target {
     pub table: String,
     /// Its columns, in order.
     pub columns: Vec<ColumnSpec>,
+    /// Whether the statement is a `CREATE TABLE` that defines these columns.
+    /// It has another error for a type that a column doesn't take, and takes
+    /// any expression that is NULL in every row (recorded 2026-12-26).
+    pub defines: bool,
 }
 
 impl From<Vec<ColumnSpec>> for Target {
@@ -32,13 +36,13 @@ impl From<Vec<ColumnSpec>> for Target {
         Self {
             table: String::new(),
             columns,
+            defines: false,
         }
     }
 }
 
-/// Whether a column of type `to` takes values of type `from`: `Err` with
-/// Snowflake's error if not.
-pub(crate) fn check_type(column: &ColumnSpec, from: SfType) -> SfResult<()> {
+/// Whether a column of type `to` takes values of type `from`.
+pub(crate) fn takes(to: SfType, from: SfType) -> bool {
     let is_timestamp = matches!(
         from,
         SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. }
@@ -46,10 +50,10 @@ pub(crate) fn check_type(column: &ColumnSpec, from: SfType) -> SfResult<()> {
     let is_number = matches!(from, SfType::Number { .. } | SfType::Float);
     let is_text = matches!(from, SfType::Varchar { .. });
     // It depends on the value inside ([`variant::read_as`]).
-    if from == SfType::Variant && !matches!(column.ty, SfType::Binary { .. }) {
-        return Ok(());
+    if from == SfType::Variant && !matches!(to, SfType::Binary { .. }) {
+        return true;
     }
-    let takes = match column.ty {
+    match to {
         SfType::Number { .. } | SfType::Float => is_number || is_text,
         SfType::Varchar { .. } => {
             !matches!(from, SfType::Binary { .. } | SfType::Array | SfType::Object)
@@ -58,16 +62,6 @@ pub(crate) fn check_type(column: &ColumnSpec, from: SfType) -> SfResult<()> {
         SfType::Date => is_timestamp || is_text || from == SfType::Date,
         SfType::Time { .. } => is_timestamp || is_text || matches!(from, SfType::Time { .. }),
         SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } => {
-            if matches!(from, SfType::Time { .. }) {
-                return Err(SfError::new(
-                    "001010",
-                    "42846",
-                    format!(
-                        "SQL compilation error:\nincompatible types: [{from}] and [{}]",
-                        column.ty
-                    ),
-                ));
-            }
             is_text
                 || from == SfType::Date
                 || (is_timestamp && !matches!(from, SfType::TimestampTz { .. }))
@@ -82,11 +76,33 @@ pub(crate) fn check_type(column: &ColumnSpec, from: SfType) -> SfResult<()> {
                 | SfType::Float
                 | SfType::Boolean
         ),
-        SfType::Object | SfType::Array => from == column.ty || from == SfType::Variant,
+        SfType::Object | SfType::Array => from == to || from == SfType::Variant,
         SfType::TimestampTz { .. } => true,
-    };
-    if takes {
+    }
+}
+
+/// `001010`: a `CREATE TABLE … AS SELECT` has it for every column that doesn't
+/// take the query's type, the other statements for a time in a timestamp.
+fn incompatible(to: SfType, from: SfType) -> SfError {
+    SfError::new(
+        "001010",
+        "42846",
+        format!("SQL compilation error:\nincompatible types: [{from}] and [{to}]"),
+    )
+}
+
+/// Whether `column` takes values of type `from`: `Err` with Snowflake's error
+/// if not.
+pub(crate) fn check_type(column: &ColumnSpec, from: SfType) -> SfResult<()> {
+    if takes(column.ty, from) {
         return Ok(());
+    }
+    if matches!(
+        column.ty,
+        SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. }
+    ) && matches!(from, SfType::Time { .. })
+    {
+        return Err(incompatible(column.ty, from));
     }
     Err(variant::mismatch(
         &column.name,
@@ -120,6 +136,24 @@ pub(crate) fn check_types<'a>(
             column,
             sized::with_length(now::with_scale(ty, field), field),
         )?;
+    }
+    Ok(())
+}
+
+/// [`check_types`] for a [`Target`] that a `CREATE TABLE` defines.
+pub(crate) fn check_defined<'a>(
+    pairs: impl IntoIterator<Item = (&'a ColumnSpec, &'a Field)>,
+) -> SfResult<()> {
+    for (column, field) in pairs {
+        let Ok(ty) = sf_type_of(field.data_type()) else {
+            continue;
+        };
+        let ty = sized::with_length(now::with_scale(ty, field), field);
+        // Only NULLs have the length 0.
+        let only_null = field.data_type().is_null() || ty == SfType::Varchar { length: 0 };
+        if !only_null && !takes(column.ty, ty) {
+            return Err(incompatible(column.ty, ty));
+        }
     }
     Ok(())
 }
@@ -338,6 +372,9 @@ impl Target {
             .get(at)
             .ok_or_else(|| SfError::internal("no such column"))?;
         if let Some(kind) = variant::Kind::of_sf(column.ty) {
+            if self.defines && from.null_count() == from.len() {
+                return Ok(new_null_array(to, from.len()));
+            }
             let stored =
                 variant::store(kind, from, constant).map_err(|e| self.failed(column, e))?;
             return stored.ok_or_else(|| mismatch(column, field));
@@ -712,6 +749,7 @@ mod tests {
         let target = Target {
             table: "T".into(),
             columns: cells.iter().map(|(ty, _, _)| column(*ty)).collect(),
+            defines: false,
         };
         let values: Vec<ArrayRef> = cells.iter().map(|(_, v, _)| Arc::clone(v)).collect();
         let texts: Vec<&str> = cells.iter().map(|(_, _, text)| *text).collect();

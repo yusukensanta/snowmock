@@ -8,6 +8,7 @@
 //! driver where to upload to or download from, and the transfer goes over
 //! HTTP through [`Service::stage_put`] and [`Service::stage_read`].
 
+mod binds;
 mod format_name;
 mod header;
 mod on_error;
@@ -1140,6 +1141,8 @@ struct Loading<'a> {
     origins: Vec<Origin>,
     /// Whether the files are Parquet files.
     parquet: bool,
+    /// The files that the table has to remember with the rows.
+    loads: Vec<LoadedFile>,
     /// The time zone of the session.
     zone: &'a str,
 }
@@ -1211,6 +1214,7 @@ impl Loading<'_> {
             fields: self.fields.iter().map(|(n, _)| (*n, Vec::new())).collect(),
             origins: Vec::new(),
             parquet: self.parquet,
+            loads: Vec::new(),
             zone: self.zone,
         }
     }
@@ -2087,6 +2091,7 @@ impl CatalogExec<'_> {
                 .collect(),
             origins: Vec::new(),
             parquet: matches!(format, FileFormat::Parquet(_)),
+            loads: Vec::new(),
             zone: &zone,
         };
         if let Some(validation) = options.validation {
@@ -2097,12 +2102,6 @@ impl CatalogExec<'_> {
         }
         let done = read_files(&job, picked.files, stages, &mut into)?;
 
-        if done
-            .iter()
-            .any(|(_, load)| matches!(load, FileLoad::Loaded { loaded, .. } if *loaded > 0))
-        {
-            self.insert_loaded(&[&d, &s, &t], copy, (&plan, &format, &typed), into)?;
-        }
         let loaded = done.iter().filter_map(|(file, load)| match load {
             FileLoad::Loaded { loaded, .. } => {
                 let (name, version) = stage.loaded_as(&file.file);
@@ -2115,7 +2114,9 @@ impl CatalogExec<'_> {
             }
             FileLoad::Checked(_) | FileLoad::Repeated => None,
         });
-        self.store.record_loads((&d, &s, &t), loaded.collect())?;
+        into.loads = loaded.collect();
+        let rows = into.loads.iter().any(|file| file.rows > 0);
+        self.insert_loaded(rows, copy, (&plan, &format, &typed), into)?;
         if options.purge {
             for (file, _) in &done {
                 stages.remove(&file.file.key)?;
@@ -2127,14 +2128,20 @@ impl CatalogExec<'_> {
         Ok(copy_output(rows))
     }
 
-    /// Inserts what a `COPY` has read into `table`.
+    /// Inserts what a `COPY` has read into its table, if it has `rows`, and has
+    /// the table remember the files.
     fn insert_loaded(
         &mut self,
-        table: &[&str; 3],
+        rows: bool,
         copy: &CopyInto,
         (plan, format, typed): (&Plan, &FileFormat, &[(&str, SfType)]),
         mut into: Loading<'_>,
     ) -> SfResult<()> {
+        let table = into.table;
+        if !rows {
+            self.if_still_there(table, |name| self.store.record_loads(name, into.loads))?;
+            return Ok(());
+        }
         let cells = std::mem::take(&mut into.cells);
         if as_text(plan, format, typed) {
             let binds: BTreeMap<usize, Bind> = cells
@@ -2142,7 +2149,8 @@ impl CatalogExec<'_> {
                 .enumerate()
                 .map(|(i, values)| (i + 1, Bind::array("TEXT", values)))
                 .collect();
-            self.insert_text(table, &into, &binds).map_err(|e| {
+            let loads = std::mem::take(&mut into.loads);
+            self.insert_text(&into, &binds, loads).map_err(|e| {
                 let cells: Vec<_> = binds.values().filter_map(|b| b.array.as_deref()).collect();
                 too_long(typed, into.located(&cells, e))
             })?;
@@ -2167,13 +2175,13 @@ impl CatalogExec<'_> {
     /// column that is not named gets its default.
     fn insert_text(
         &mut self,
-        table: &[&str; 3],
         into: &Loading<'_>,
         binds: &BTreeMap<usize, Bind>,
+        loads: Vec<LoadedFile>,
     ) -> SfResult<()> {
         let sql = format!(
             "INSERT INTO {} ({}) VALUES ({})",
-            table.map(quoted).join("."),
+            full_name(into.table),
             into.columns
                 .iter()
                 .map(|c| quoted(c))
@@ -2182,7 +2190,7 @@ impl CatalogExec<'_> {
             vec!["?"; into.columns.len()].join(", ")
         );
         self.with_held(binds, Vec::new(), into.texts())
-            .run_insert_text(&sql)
+            .run_insert_text(into.table, &sql, loads)
     }
 
     /// Inserts the records that a `COPY` has read by a query over them, as an
@@ -2193,7 +2201,7 @@ impl CatalogExec<'_> {
     /// the value of target column `i`, where that is known already.
     fn insert_records(
         &mut self,
-        table: &[&str; 3],
+        table: &Table,
         alias: Option<&str>,
         plan: &Plan,
         columns: &[(&str, SfType)],
@@ -2208,7 +2216,7 @@ impl CatalogExec<'_> {
         let items = inserted_items(plan, columns, (read.objects(), read.parquet), &texts);
         let sql = format!(
             "INSERT INTO {} ({}) SELECT {} FROM {}",
-            table.map(quoted).join("."),
+            full_name(table),
             columns
                 .iter()
                 .map(|(c, _)| quoted(c))
@@ -2217,7 +2225,7 @@ impl CatalogExec<'_> {
             items.join(", "),
             from
         );
-        insert.run_insert_text(&sql)
+        insert.run_insert_text(table, &sql, read.loads.clone())
     }
 
     /// The records that were read as a table for the engine. `numbered`: with
@@ -2383,17 +2391,15 @@ impl CatalogExec<'_> {
         }
     }
 
-    fn run_insert_text(self, sql: &str) -> SfResult<()> {
+    /// Runs the `INSERT` into `table` that a `COPY` consists of.
+    fn run_insert_text(self, table: &Table, sql: &str, loads: Vec<LoadedFile>) -> SfResult<()> {
         let Compiled::Insert {
-            table,
-            columns,
-            source,
+            columns, source, ..
         } = snowmock_sql::compile(sql)?
         else {
             return Err(SfError::internal("COPY did not compile to an INSERT"));
         };
-        self.run_insert(&table, &columns, source)
-            .map(drop)
+        self.insert_copied(table, &columns, source, loads)
             .map_err(|mut e| {
                 // A COPY names the file and the column at the end instead (recorded).
                 if e.message.starts_with("DML operation to table ")
@@ -2404,6 +2410,13 @@ impl CatalogExec<'_> {
                 e
             })
     }
+}
+
+/// The full name of `table`, as a statement writes it.
+fn full_name(table: &Table) -> String {
+    [&table.database, &table.schema, &table.name]
+        .map(|n| quoted(n))
+        .join(".")
 }
 
 /// The statement with its `IDENTIFIER(...)` calls replaced by the names, and
@@ -2528,6 +2541,10 @@ pub(crate) fn transaction(
             txn.rollback(exec.store)?;
             done()
         }
+        // Unlike other DDL these don't end a transaction (recorded
+        // 2026-12-26). Drivers create a stage for large array binds, which may
+        // be in the middle of one.
+        Compiled::CreateObject { ty, .. } if matches!(ty.name, "STAGE" | "FILE FORMAT") => Ok(None),
         Compiled::CreateDatabase { .. }
         | Compiled::CreateSchema { .. }
         | Compiled::CreateTable { .. }
@@ -2709,6 +2726,7 @@ impl Service {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 pub(crate) mod tests {
+    mod binds;
     mod parquet;
     mod query;
 
