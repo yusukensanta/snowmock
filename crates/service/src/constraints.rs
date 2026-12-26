@@ -473,5 +473,18 @@ mod tests {
             s.code("create table m (a int, unique (nope) enable)"),
             "000904"
         );
+        s.run("create table m (a int primary key enable, b int unique deferrable)");
+        s.run("alter table m add column c int unique enable");
+        let marks = |s: &Session| {
+            let out = s.svc.execute(&s.token, "describe table m").unwrap();
+            let at = |name: &str| out.columns.iter().position(|c| c.name == name).unwrap();
+            let marked = [at("primary key"), at("unique key")];
+            let rows = out.rows.iter();
+            rows.filter(|r| marked.iter().any(|&i| r[i] == Value::text("Y")))
+                .count()
+        };
+        assert_eq!(marks(&s), 0);
+        s.run("alter table m add column d int unique rely");
+        assert_eq!(marks(&s), 1);
     }
 }

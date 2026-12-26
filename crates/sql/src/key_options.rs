@@ -106,11 +106,13 @@ impl Reader<'_> {
         }
     }
 
+    /// Goes behind `<name>[.<name>…]`, but not behind the end.
     fn skip_name(&mut self) {
         self.pos += 1;
         while matches!(self.token(0), Some(Token::Period)) {
             self.pos += 2;
         }
+        self.pos = self.pos.min(self.places.len());
     }
 
     /// Goes behind `<table> [(<columns>)]`.
@@ -233,6 +235,7 @@ pub(crate) fn take(tokens: &mut Vec<TokenWithSpan>) -> SfResult<Written> {
     let mut written = Written::default();
     // Places among the meaningful tokens, from and to.
     let mut out: Vec<(usize, usize)> = Vec::new();
+    let alters = reader.at(&["ALTER"]);
     if !find_elements(&mut reader) {
         return Ok(written);
     }
@@ -242,7 +245,9 @@ pub(crate) fn take(tokens: &mut Vec<TokenWithSpan>) -> SfResult<Written> {
             break;
         }
         reader.pos += 1;
-        skip_add(&mut reader);
+        if alters {
+            skip_add(&mut reader);
+        }
     }
     let gone: Vec<usize> = out
         .iter()
@@ -262,7 +267,16 @@ fn find_elements(reader: &mut Reader<'_>) -> bool {
     if reader.eat(&["ALTER", "TABLE"]) {
         reader.eat(&["IF", "EXISTS"]);
         reader.skip_name();
-        return reader.is(0, "ADD") && skip_add(reader);
+        // The first change can be another one, `DROP CONSTRAINT k, ADD …`.
+        while !reader.is(0, "ADD") {
+            match reader.token(0) {
+                None => return false,
+                Some(Token::LParen) => reader.skip_brackets(),
+                Some(_) => reader.pos += 1,
+            }
+        }
+        skip_add(reader);
+        return true;
     }
     if !reader.eat(&["CREATE"]) {
         return false;
@@ -283,12 +297,11 @@ fn find_elements(reader: &mut Reader<'_>) -> bool {
 }
 
 /// Goes behind `ADD [COLUMN] [IF NOT EXISTS]`.
-fn skip_add(reader: &mut Reader<'_>) -> bool {
+fn skip_add(reader: &mut Reader<'_>) {
     if reader.eat(&["ADD"]) {
         reader.eat(&["COLUMN"]);
         reader.eat(&["IF", "NOT", "EXISTS"]);
     }
-    true
 }
 
 /// Reads a column or a key, up to the comma or the bracket behind it.
@@ -446,6 +459,30 @@ mod tests {
             ] {
                 assert_eq!(keys(&sql)[0].options.kept, kept, "{sql}");
             }
+        }
+    }
+
+    #[test]
+    fn options_are_found_wherever_the_key_is() {
+        let sql = "alter table t drop constraint k, add foreign key (a) references p (id) \
+                   on delete cascade, add b int unique rely";
+        assert_eq!(options(sql), "-A:: B:RELY:");
+        let sql = "create table t (x int, add int primary key rely, column int unique enable)";
+        assert_eq!(options(sql), "ADD:RELY: -COLUMN::");
+        for sql in [
+            "alter table t add a int references",
+            "alter table t add foreign key (a) references",
+            "create table t (a int references",
+            "create table t (a int references s.",
+            "create table t (a int unique",
+            "create table t (constraint",
+            "create table",
+            "alter table",
+            "alter table t add",
+            "alter table t drop column",
+            "create table t (a number(1",
+        ] {
+            assert_eq!(compile(sql).unwrap_err().code, "001003", "{sql}");
         }
     }
 

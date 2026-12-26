@@ -110,18 +110,13 @@ fn column(def: &sqlparser::ast::ColumnDef) -> SfResult<ColumnDef> {
     for opt in &def.options {
         match &opt.option {
             ColumnOption::Null => col.nullable = true,
-            ColumnOption::NotNull => col.nullable = false,
+            // Keys of the table are read by `inline_constraints`.
+            ColumnOption::NotNull | ColumnOption::PrimaryKey(_) => col.nullable = false,
             ColumnOption::Default(_) if col.default.is_some() || col.identity.is_some() => {
                 return Err(two_defaults(&col));
             }
             ColumnOption::Default(expr) => col.default = Some(sql_text(expr.clone())),
-            ColumnOption::PrimaryKey(_) => {
-                col.primary_key = true;
-                col.nullable = false;
-            }
-            ColumnOption::Unique(_) => col.unique = true,
-            // A key of the table (`inline_constraints`).
-            ColumnOption::ForeignKey(_) => {}
+            ColumnOption::Unique(_) | ColumnOption::ForeignKey(_) => {}
             ColumnOption::Comment(c) => col.comment = Some(c.clone()),
             ColumnOption::Identity(kind) => {
                 if col.default.is_some() || col.identity.is_some() {

@@ -163,7 +163,6 @@ impl<'a> Cursor<'a> {
         at.map_or((1, 0), |l| (l.line, l.column.saturating_sub(1)))
     }
 
-    /// Consumes `words` if they come next.
     /// Goes behind `token`, if it is here.
     fn eat_token(&mut self, token: &Token) -> bool {
         let found = self
@@ -174,6 +173,7 @@ impl<'a> Cursor<'a> {
         found
     }
 
+    /// Consumes `words` if they come next.
     pub(crate) fn eat(&mut self, words: &[&str]) -> bool {
         let matches = words
             .iter()
