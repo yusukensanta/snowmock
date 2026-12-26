@@ -503,7 +503,7 @@ def test_using_and_natural_joins_merge_the_key(cur):
             "42601",
             "[TOK_JOIN] is not a valid FROM item",
         ),
-        ("select * exclude (nope) from a1 join z1 using (id)", 904, "42000", "invalid identifier 'NOPE'"),
+        ("select * exclude (nope) from a1 join z1 using (id)", 1431, "42601", "column 'NOPE' does not exist"),
         (
             "select * from a1 join z1 on a1.id = z1.id join k1 using (id)",
             2028,

@@ -289,6 +289,7 @@ recorded! {
     merge_results
     merge_sources_and_casts
     numbers
+    select_star
     scalar_subqueries
     unique_keys
     update

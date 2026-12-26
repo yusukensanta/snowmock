@@ -1,0 +1,283 @@
+> CREATE OR REPLACE TABLE ~a1 (id INT, x INT)
+ok
+
+> CREATE OR REPLACE TABLE ~a2 (id INT, "low" INT, name VARCHAR, x_id INT)
+ok
+
+> INSERT INTO ~a1 VALUES (1, 11), (2, 12)
+[{"#rows inserted":2}]
+
+> INSERT INTO ~a2 VALUES (1, 2, 'n', 4)
+[{"#rows inserted":1}]
+
+> SELECT * REPLACE (id + 1 AS id) FROM ~a1 ORDER BY x
+[{"ID":2,"X":11},{"ID":3,"X":12}]
+
+> SELECT * REPLACE (id + 1 AS ID) FROM ~a1 ORDER BY x
+[{"ID":2,"X":11},{"ID":3,"X":12}]
+
+> SELECT * REPLACE (id + 1 AS "id") FROM ~a1 ORDER BY x
+ERR 1431 42601 SQL compilation error:
+column 'id' does not exist
+
+> SELECT * REPLACE (id + 1 AS "ID") FROM ~a1 ORDER BY x
+[{"ID":2,"X":11},{"ID":3,"X":12}]
+
+> SELECT * REPLACE (7 AS low) FROM ~a2
+ERR 1431 42601 SQL compilation error:
+column 'LOW' does not exist
+
+> SELECT * REPLACE (7 AS "low") FROM ~a2
+[{"ID":1,"NAME":"n","X_ID":4,"low":7}]
+
+> SELECT * REPLACE (7 AS nope) FROM ~a1
+ERR 1431 42601 SQL compilation error:
+column 'NOPE' does not exist
+
+> SELECT * REPLACE (7 AS id, 8 AS x) FROM ~a1
+[{"ID":7,"X":8},{"ID":7,"X":8}]
+
+> SELECT * REPLACE (7 AS id, 8 AS id) FROM ~a1
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> SELECT * REPLACE 7 AS id FROM ~a1
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 17 unexpected '7'.
+syntax error line 1 at position 25 unexpected 'FROM'.
+
+> SELECT * REPLACE (x AS id, id AS x) FROM ~a1 ORDER BY 1
+[{"ID":11,"X":1},{"ID":12,"X":2}]
+
+> SELECT a.* REPLACE (7 AS id) FROM ~a1 a ORDER BY x
+[{"ID":7,"X":11},{"ID":7,"X":12}]
+
+> SELECT * EXCLUDE x REPLACE (7 AS id) FROM ~a1
+[{"ID":7},{"ID":7}]
+
+> SELECT * EXCLUDE id REPLACE (7 AS id) FROM ~a1
+ERR 1431 42601 SQL compilation error:
+column 'ID' does not exist
+
+> SELECT * REPLACE (7 AS id) RENAME (id AS z) FROM ~a1 ORDER BY x
+[{"X":11,"Z":7},{"X":12,"Z":7}]
+
+> SELECT * REPLACE (MAX(id) AS id) FROM ~a1
+ERR 979 42601 SQL compilation error:
+[A1.X] is not a valid group by expression
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT * ILIKE '%i%' FROM ~a1 ORDER BY id
+[{"ID":1},{"ID":2}]
+
+> SELECT * ILIKE '%X' FROM ~a1 ORDER BY id
+[{"X":11},{"X":12}]
+
+> SELECT * ILIKE '%id%' FROM ~a2
+[{"ID":1,"X_ID":4}]
+
+> SELECT * ILIKE 'LOW' FROM ~a2
+[{"low":2}]
+
+> SELECT * ILIKE '%zz%' FROM ~a1
+ERR 1080 42601 SQL compilation error: error line 1 at position 0
+SELECT with no columns
+
+> SELECT * ILIKE 'x_id' FROM ~a2
+[{"X_ID":4}]
+
+> SELECT * ILIKE '_' FROM ~a1 ORDER BY x
+[{"X":11},{"X":12}]
+
+> SELECT * ILIKE 'x\\_id' FROM ~a2
+[{"X_ID":4}]
+
+> SELECT * ILIKE '' FROM ~a1
+ERR 1080 42601 SQL compilation error: error line 1 at position 0
+SELECT with no columns
+
+> SELECT * ILIKE '%' FROM ~a1 ORDER BY x
+[{"ID":1,"X":11},{"ID":2,"X":12}]
+
+> SELECT * ILIKE '%id%' REPLACE (7 AS id) FROM ~a2
+[{"ID":7,"X_ID":4}]
+
+> SELECT * ILIKE '%id%' REPLACE (7 AS name) FROM ~a2
+ERR 1431 42601 SQL compilation error:
+column 'NAME' does not exist
+
+> SELECT * ILIKE '%id%' RENAME (id AS z) FROM ~a2
+[{"X_ID":4,"Z":1}]
+
+> SELECT * ILIKE '%id%' EXCLUDE id FROM ~a2
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 22 unexpected 'EXCLUDE'.
+
+> SELECT * EXCLUDE id ILIKE '%id%' FROM ~a2
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 20 unexpected 'ILIKE'.
+
+> SELECT a.* ILIKE '%id%' FROM ~a2 a
+[{"ID":1,"X_ID":4}]
+
+> SELECT a.* ILIKE '%x%', b.* ILIKE '%name%' FROM ~a1 a, ~a2 b ORDER BY 1
+[{"NAME":"n","X":11},{"NAME":"n","X":12}]
+
+> SELECT COUNT(* ILIKE '%id%') c FROM ~a2
+[{"C":1}]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT * ILIKE id FROM ~a1
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 15 unexpected 'id'.
+
+> SELECT * REPLACE (-id AS id) FROM ~a1 ORDER BY id
+[{"ID":-2,"X":12},{"ID":-1,"X":11}]
+
+> SELECT * REPLACE (-id AS id) FROM ~a1 WHERE id = 2
+[{"ID":-2,"X":12}]
+
+> SELECT * ILIKE '%zz%', 1 AS one FROM ~a1
+[{"ONE":1},{"ONE":1}]
+
+> SELECT * ILIKE '%zz%' RENAME (id AS z), 1 AS one FROM ~a1
+ERR 1431 42601 SQL compilation error:
+column 'ID' does not exist
+
+> SELECT * ILIKE '%x%' RENAME (id AS z) FROM ~a1
+ERR 1431 42601 SQL compilation error:
+column 'ID' does not exist
+
+> SELECT * RENAME (id AS z) REPLACE (7 AS id) FROM ~a1
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 26 unexpected 'REPLACE'.
+
+> SELECT * REPLACE (7 AS id) FROM ~a1 a, ~a2 b
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'ID'
+
+> SELECT * ILIKE 'x%' FROM ~a1 a, ~a2 b ORDER BY 1
+[{"X":11,"X_ID":4},{"X":12,"X_ID":4}]
+
+> SELECT x, k FROM (SELECT * ILIKE '%id%' REPLACE (x AS x_id), x, 1 AS k FROM ~a2 b, (SELECT x FROM ~a1) c) q ORDER BY x
+[{"K":1,"X":11},{"K":1,"X":12}]
+
+> SELECT id FROM (SELECT * ILIKE '%id%' FROM ~a1 a, ~a2 b) q
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'ID'
+
+> SELECT id FROM (SELECT * REPLACE (0 AS x) FROM ~a1 a, ~a2 b) q
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'ID'
+
+> SELECT x FROM (SELECT * REPLACE (0 AS x) FROM ~a1 a, ~a2 b) q
+[{"X":0},{"X":0}]
+
+> SELECT * ILIKE '%x%' FROM (SELECT * FROM ~a1) ORDER BY 1
+[{"X":11},{"X":12}]
+
+> SELECT * REPLACE (x + 1 AS x) FROM (SELECT * FROM ~a1) ORDER BY 1
+[{"ID":1,"X":12},{"ID":2,"X":13}]
+
+> WITH q AS (SELECT * FROM ~a1) SELECT * REPLACE (x + 1 AS x) FROM q ORDER BY 1
+[{"ID":1,"X":12},{"ID":2,"X":13}]
+
+> WITH q AS (SELECT * FROM ~a1) SELECT q.* ILIKE '%x%' FROM q ORDER BY 1
+[{"X":11},{"X":12}]
+
+> SELECT * ILIKE '%i%' FROM ~a1 JOIN ~a2 USING (id)
+[{"ID":1,"X_ID":4}]
+
+> SELECT * REPLACE (5 AS id) FROM ~a1 JOIN ~a2 USING (id)
+[{"ID":5,"NAME":"n","X":11,"X_ID":4,"low":2}]
+
+> SELECT * EXCLUDE (id, x) FROM ~a1
+ERR 1080 42601 SQL compilation error: error line 1 at position 0
+SELECT with no columns
+
+> SELECT * EXCLUDE (id, x), 1 AS one FROM ~a1
+[{"ONE":1},{"ONE":1}]
+
+> SELECT * EXCLUDE (id, x) REPLACE (1 AS id) FROM ~a1
+ERR 1431 42601 SQL compilation error:
+column 'ID' does not exist
+
+> SELECT * EXCLUDE nope FROM ~a1
+ERR 1431 42601 SQL compilation error:
+column 'NOPE' does not exist
+
+> SELECT DISTINCT * REPLACE (1 AS id, 2 AS x) FROM ~a1
+[{"ID":1,"X":2}]
+
+> SELECT * REPLACE ('a' || id AS id) FROM ~a1 ORDER BY 1
+[{"ID":"a1","X":11},{"ID":"a2","X":12}]
+
+> SELECT * REPLACE (id AS id) FROM ~a1 ORDER BY 1
+[{"ID":1,"X":11},{"ID":2,"X":12}]
+
+> SELECT * REPLACE (ROW_NUMBER() OVER (ORDER BY id DESC) AS x) FROM ~a1 ORDER BY 1
+[{"ID":1,"X":2},{"ID":2,"X":1}]
+
+> SELECT * REPLACE (nope AS x) FROM ~a1
+ERR 904 42000 SQL compilation error: error line 1 at position 18
+invalid identifier 'NOPE'
+
+> SELECT * ILIKE '%i%' FROM (VALUES (1, 2)) v (id, x)
+[{"ID":1}]
+
+> SELECT * ILIKE 'column1' FROM VALUES (1, 2)
+[{"COLUMN1":1}]
+
+> SELECT COUNT(* ILIKE '%zz%') c FROM ~a2
+ERR 938 22023 SQL compilation error: error line 1 at position 7
+not enough arguments for function [COUNT()], expected 1, got 0
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT COUNT(* EXCLUDE id) c FROM ~a2
+[{"C":1}]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT * ILIKE '%x%' FROM ~a1 UNION ALL SELECT * ILIKE '%x' FROM ~a1 ORDER BY 1
+[{"X":11},{"X":11},{"X":12},{"X":12}]
+
+> SELECT * ILIKE '%x' FROM ~a1 WHERE EXISTS (SELECT * ILIKE '%id' FROM ~a2 WHERE a2.id = a1.id)
+[{"X":11}]
+
+> SELECT * EXCLUDE id RENAME (x AS y) FROM ~a1 ORDER BY 1
+[{"Y":11},{"Y":12}]
+
+> SELECT * REPLACE (1 AS id) FROM ~a1 GROUP BY id, x ORDER BY x
+[{"ID":1,"X":11},{"ID":1,"X":12}]
+
+> SELECT * REPLACE (1 AS id, 2 AS nope) FROM ~a1
+ERR 1431 42601 SQL compilation error:
+column 'NOPE' does not exist
+
+> SELECT * REPLACE (-id AS id) FROM ~a1 a ORDER BY a.id
+[{"ID":-1,"X":11},{"ID":-2,"X":12}]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT * REPLACE (-id AS id) FROM ~a1 QUALIFY ROW_NUMBER() OVER (ORDER BY id) = 1
+[{"ID":-1,"X":11}]
+
+> SELECT -id AS id, x FROM ~a1 QUALIFY ROW_NUMBER() OVER (ORDER BY id) = 1
+[{"ID":-1,"X":11}]
+
+> WITH RECURSIVE r(n, m) AS (SELECT 1, 5 UNION ALL SELECT * REPLACE (n + 1 AS n) FROM r WHERE n < 3) SELECT * FROM r ORDER BY n
+[{"M":5,"N":1},{"M":5,"N":2},{"M":5,"N":3}]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT * EXCLUDE x FROM ~a1 a, LATERAL (SELECT * FROM (SELECT MAX(id) k FROM ~a2 b WHERE b.id = a.id)) ORDER BY 1
+[{"ID":1,"K":1},{"ID":2,"K":null}]
+
+> SELECT * EXCLUDE (nope) FROM ~a1 JOIN ~a2 USING (id)
+ERR 1431 42601 SQL compilation error:
+column 'NOPE' does not exist
+
+> SELECT * EXCLUDE (nope) FROM ~a1 a NATURAL JOIN ~a2 b
+ERR 1431 42601 SQL compilation error:
+column 'NOPE' does not exist
+
+> SELECT * REPLACE (1 AS nope) FROM ~a1 JOIN ~a2 USING (id)
+ERR 1431 42601 SQL compilation error:
+column 'NOPE' does not exist
