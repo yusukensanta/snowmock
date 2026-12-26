@@ -553,7 +553,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`EXECUTE DBT PROJECT`](https://docs.snowflake.com/en/sql-reference/sql/execute-dbt-project) | Not supported |
 | [`EXECUTE DCM`](https://docs.snowflake.com/en/sql-reference/sql/execute-dcm) | Not supported |
 | [`EXECUTE DCM PROJECT`](https://docs.snowflake.com/en/sql-reference/sql/execute-dcm-project) | Not supported |
-| [`EXECUTE IMMEDIATE`](https://docs.snowflake.com/en/sql-reference/sql/execute-immediate) | Not supported |
+| [`EXECUTE IMMEDIATE`](https://docs.snowflake.com/en/sql-reference/sql/execute-immediate) | Emulated |
 | [`EXECUTE IMMEDIATE FROM`](https://docs.snowflake.com/en/sql-reference/sql/execute-immediate-from) | Not supported |
 | [`EXECUTE INFERENCE JOB SERVICE`](https://docs.snowflake.com/en/sql-reference/sql/execute-inference-job-service) | Not supported |
 | [`EXECUTE JOB SERVICE`](https://docs.snowflake.com/en/sql-reference/sql/execute-job-service) | Not supported |
@@ -597,6 +597,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`REVOKE ROLE`](https://docs.snowflake.com/en/sql-reference/sql/revoke-role) | Emulated |
 | [`REVOKE SERVICE ROLE`](https://docs.snowflake.com/en/sql-reference/sql/revoke-service-role) | Not supported |
 | [`ROLLBACK`](https://docs.snowflake.com/en/sql-reference/sql/rollback) | Emulated |
+| [`SAMPLE \| TABLESAMPLE`](https://docs.snowflake.com/en/sql-reference/constructs/sample) | Emulated |
 | [`SELECT`](https://docs.snowflake.com/en/sql-reference/sql/select) | Emulated |
 | [`SET`](https://docs.snowflake.com/en/sql-reference/sql/set) | Emulated |
 | [`SHOW <objects>`](https://docs.snowflake.com/en/sql-reference/sql/show) | Not supported |
@@ -1193,7 +1194,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`GET_TABLE_VERSIONS`](https://docs.snowflake.com/en/sql-reference/functions/get_table_versions) | Not supported |
 | [`GET_TABLE_VERSION_REFS`](https://docs.snowflake.com/en/sql-reference/functions/get_table_version_refs) | Not supported |
 | [`GREATEST`](https://docs.snowflake.com/en/sql-reference/functions/greatest) | Emulated |
-| [`GREATEST_IGNORE_NULLS`](https://docs.snowflake.com/en/sql-reference/functions/greatest_ignore_nulls) | Not supported |
+| [`GREATEST_IGNORE_NULLS`](https://docs.snowflake.com/en/sql-reference/functions/greatest_ignore_nulls) | Emulated |
 | [`GROUPING`](https://docs.snowflake.com/en/sql-reference/functions/grouping) | Works |
 | [`GROUPING_ID`](https://docs.snowflake.com/en/sql-reference/functions/grouping_id) | Emulated |
 | [`H3_CELL_TO_BOUNDARY`](https://docs.snowflake.com/en/sql-reference/functions/h3_cell_to_boundary) | Not supported |
@@ -1374,7 +1375,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`LAST_VALUE`](https://docs.snowflake.com/en/sql-reference/functions/last_value) | Emulated |
 | [`LEAD`](https://docs.snowflake.com/en/sql-reference/functions/lead) | Works |
 | [`LEAST`](https://docs.snowflake.com/en/sql-reference/functions/least) | Emulated |
-| [`LEAST_IGNORE_NULLS`](https://docs.snowflake.com/en/sql-reference/functions/least_ignore_nulls) | Not supported |
+| [`LEAST_IGNORE_NULLS`](https://docs.snowflake.com/en/sql-reference/functions/least_ignore_nulls) | Emulated |
 | [`LEFT`](https://docs.snowflake.com/en/sql-reference/functions/left) | Emulated |
 | [`LENGTH, LEN`](https://docs.snowflake.com/en/sql-reference/functions/length) | Partly works |
 | [`LIKE ALL`](https://docs.snowflake.com/en/sql-reference/functions/like_all) | Emulated |

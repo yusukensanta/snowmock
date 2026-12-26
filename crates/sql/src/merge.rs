@@ -1049,6 +1049,7 @@ fn check_repeated(
     // Then the source is read twice (see `merged`).
     if has_query(on) && clauses.iter().any(|c| !c.matched) {
         if is_volatile(source)
+            || crate::sample::is_in(source)
             || is_volatile(on)
             || !crate::sequence::candidates(source).is_empty()
             || !crate::sequence::candidates(on).is_empty()

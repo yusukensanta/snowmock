@@ -36,6 +36,7 @@ mod dml;
 mod dml_errors;
 mod double_dot;
 mod dynamic;
+mod execute_immediate;
 mod explain;
 mod flatten;
 mod functions;
@@ -58,6 +59,7 @@ mod placeholder;
 mod print;
 mod query;
 mod results;
+mod sample;
 mod schema_options;
 mod select;
 mod sequence;
@@ -94,6 +96,7 @@ pub use ddl::duplicate_column;
 pub use ddl_text::{ddl_default, quoted_comment, view_head_comment, view_tail};
 pub use default_value::EngineExpr;
 pub use dynamic::{PivotValues, pivot_columns_error};
+pub use execute_immediate::{StatementText, execute_immediate};
 pub use functions::{
     CALL, ITEM, LIKE_ESCAPE, LIKE_PATTERN, NO_WINDOW, UNKNOWN, UNPIVOT, WINDOW, WINDOW_ONLY,
     is_function, unknown_function,
@@ -120,6 +123,7 @@ pub use sequence::{
 };
 pub use session::{SessionChange, SessionValue};
 pub use session_functions::{SessionCalls, default_session_calls, default_with_session};
+pub use stage::first_word;
 pub use staged::{Keys, METADATA as STAGED_METADATA, StagedRead, keys_read};
 pub use star::is_own_column;
 pub use types::sf_type as type_of;
@@ -872,6 +876,7 @@ pub enum ExplainFormat {
 ///
 /// # Errors
 /// - `001003` / `42000` when the text does not parse.
+/// - `000900` / `42601` for a text without a statement.
 /// - `001796` / `42601` for too many conditions in `AND`s and `OR`s.
 /// - `000002` / `0A000` for `FOR UPDATE`.
 /// - `001003` / `42000` for an unclosed `/*`, or `#`.
@@ -929,6 +934,13 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
             return merge::unparsed(sql, e);
         }
     };
+    if statements.is_empty() {
+        return Err(SfError::new(
+            "000900",
+            "42601",
+            "SQL compilation error:\nEmpty SQL statement.",
+        ));
+    }
     if statements.len() != 1 {
         return Err(SfError::new(
             "000008",

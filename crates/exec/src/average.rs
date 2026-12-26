@@ -27,7 +27,9 @@ use datafusion::common::{ScalarValue, internal_err, not_impl_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::functions_aggregate::average::avg_udaf;
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
-use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawWindowExpr};
+use datafusion::logical_expr::planner::{
+    ExprPlanner, PlannerResult, RawAggregateExpr, RawWindowExpr,
+};
 use datafusion::logical_expr::{
     Accumulator, AggregateUDF, AggregateUDFImpl, GroupsAccumulator, Signature, Volatility,
     WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition,
@@ -43,11 +45,11 @@ pub(crate) fn function() -> AggregateUDF {
     AggregateUDF::from(Average::new(false))
 }
 
-/// The type over a whole partition or a `ROWS` frame.
+/// The type over a whole partition or a `ROWS` frame, and of `AVG(DISTINCT x)`.
 ///
 /// # Errors
 /// `001814` when the scale passes 38. The 41 digits in it are recorded for 37 and 38.
-fn window_type(p: u8, s: i8) -> Result<(u8, i8)> {
+pub(crate) fn window_type(p: u8, s: i8) -> Result<(u8, i8)> {
     let scale = s.saturating_add(3);
     if u8::try_from(scale).is_ok_and(|scale| scale > MAX_PRECISION) {
         return Err(DataFusionError::External(Box::new(SfError::new(
@@ -334,6 +336,16 @@ impl Planner {
 }
 
 impl ExprPlanner for Planner {
+    fn plan_aggregate(
+        &self,
+        mut expr: RawAggregateExpr,
+    ) -> Result<PlannerResult<RawAggregateExpr>> {
+        if expr.distinct && expr.func.name() == "avg" {
+            expr.func = Arc::clone(&self.window);
+        }
+        Ok(PlannerResult::Original(expr))
+    }
+
     fn plan_window(&self, mut expr: RawWindowExpr) -> Result<PlannerResult<RawWindowExpr>> {
         let is = |name: &str| {
             matches!(

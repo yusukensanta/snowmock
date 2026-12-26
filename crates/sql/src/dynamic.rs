@@ -309,9 +309,9 @@ impl SqlQuery {
             query.with = Some(with);
         }
         // The values are read apart from the rows, so both have to be the same.
-        if is_volatile(&query) {
+        if is_volatile(&query) || crate::sample::is_in(&query) {
             return Err(SfError::not_supported(
-                "PIVOT over ANY or a subquery with random values or sequences",
+                "PIVOT over ANY or a subquery with random values, samples or sequences",
             ));
         }
         let probes = visit_expressions(&query, |e| match e {

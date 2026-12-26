@@ -140,7 +140,7 @@ Done when a query profile shows pruned partitions.
 - 🟡 `VARIANT`, `OBJECT` and `ARRAY` columns, `PARSE_JSON`, casts, path access, the constructors, `ARRAY_AGG` and `FLATTEN` ([semi-structured](internals/semi-structured.md), [ADR 0012](adr/0012-semi-structured-values-as-json-text.md)); compared, ordered and grouped as recorded on Snowflake (#425), with about 50 array and object functions; dates, times, timestamps and binary keep their type in a value (#426)
 - ⬜ `TABLE(…)` functions, `PIVOT`, `TOP`, `LIKE ANY`
 - 🟡 Functions written in SQL can be called ([SQL functions](internals/sql-functions.md)). Procedures and functions in other languages are stored, and can't be called
-- ⬜ Snowflake Scripting: `EXECUTE IMMEDIATE`, blocks and `CALL` ([ADR 0015](adr/0015-snowflake-scripting.md), accepted)
+- 🟡 `EXECUTE IMMEDIATE` of one statement ([scripting](internals/scripting.md)); blocks, `CALL` and `EXECUTE IMMEDIATE FROM` are missing ([ADR 0015](adr/0015-snowflake-scripting.md))
 - ⬜ Conformance runner and cases
 
 Done when 60% of the core conformance cases pass.

@@ -37,11 +37,15 @@ mod get_ddl;
 #[cfg(test)]
 mod get_ddl_tests;
 mod grant_exec;
+mod immediate;
 mod info_schema;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod pivot_tests;
 mod results;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod sample_tests;
 mod sequences;
 #[cfg(test)]
 mod session_format_tests;
@@ -872,6 +876,9 @@ impl Service {
             .transpose()
             .map_err(|error| self.failed_early(session, error, mode))?;
         let binds = staged.as_ref().unwrap_or(binds);
+        let text = immediate::text(sql, binds, &session.variables)
+            .map_err(|error| self.failed_early(session, error, mode))?;
+        let sql = text.as_deref().unwrap_or(sql);
         // `IDENTIFIER(?)` is a name before the statement is anything else.
         let named = stage_exec::named(sql, binds, &session.variables)
             .map_err(|error| self.failed_early(session, error, mode))?;

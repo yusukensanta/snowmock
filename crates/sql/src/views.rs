@@ -495,12 +495,11 @@ impl VisitorMut for Expand<'_, '_> {
             && !*with_ordinality
             && partitions.is_empty()
             && json_path.is_none()
-            && sample.is_none()
             && index_directives.is_empty()
             && inheritance.is_none();
         if !plain {
             self.failure = Some(SfError::not_supported(format!(
-                "view '{name}' with SAMPLE, AT, BEFORE or arguments"
+                "view '{name}' with AT, BEFORE or arguments"
             )));
             return ControlFlow::Break(());
         }
@@ -541,11 +540,13 @@ impl VisitorMut for Expand<'_, '_> {
             let _ = VisitMut::visit(&mut *subquery, &mut RenameCtes { names: &names });
             self.ctes.extend(names.into_values());
         }
+        // A sample of the view is one of its query (`sample.rs`).
+        let sample = sample.take();
         *factor = TableFactor::Derived {
             lateral: false,
             subquery,
             alias: Some(alias),
-            sample: None,
+            sample,
         };
         ControlFlow::Continue(())
     }
@@ -704,7 +705,6 @@ mod tests {
             ("with tag (t = 'x') as select 1 a", "SNOWMOCK-0001"),
             ("as select $1 a from @s/f", "SNOWMOCK-0001"),
             // Clauses that the engine would drop (#354).
-            ("as select a from t sample (10)", "SNOWMOCK-0001"),
             ("as select a from t at(offset => -60)", "SNOWMOCK-0001"),
             ("as select a from t for update", "000002"),
         ] {
@@ -810,13 +810,5 @@ mod tests {
                 inner("VIEW_CTE_4", "VIEW_CTE_5")
             )
         );
-    }
-
-    #[test]
-    fn a_view_cannot_be_sampled() {
-        // `compile` refuses the clause for a table or a view alike (#354), before the
-        // view is looked up.
-        let err = compile("select a from v sample (10)").unwrap_err();
-        assert_eq!(err.code, "SNOWMOCK-0001", "{err}");
     }
 }

@@ -15,9 +15,12 @@ use std::ops::ControlFlow;
 
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
-    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Join, LockType, Query, Select, SetExpr,
-    SetOperator, SetQuantifier, TableFactor, TableVersion, Visit, Visitor,
+    Expr, FromTable, FunctionArg, FunctionArgExpr, FunctionArguments, Join, LockType, Query,
+    Select, SetExpr, SetOperator, SetQuantifier, Statement, TableFactor, TableVersion, Visit,
+    Visitor,
 };
+
+use crate::query::{canon_ident, refers_to};
 
 /// Fails if `tree`, a statement or a query, holds a clause at any depth that the engine
 /// would drop.
@@ -70,6 +73,18 @@ fn set_all(body: &SetExpr) -> ControlFlow<SfError> {
     ))
 }
 
+/// Whether `query` or a branch of its set operations has a `FETCH`.
+fn fetches(query: &Query) -> bool {
+    fn branches(body: &SetExpr) -> bool {
+        match body {
+            SetExpr::SetOperation { left, right, .. } => branches(left) || branches(right),
+            SetExpr::Query(query) => fetches(query),
+            _ => false,
+        }
+    }
+    query.fetch.is_some() || branches(&query.body)
+}
+
 /// Refuses a `GLOBAL` before one of `joins`, which the engine doesn't read.
 fn global_join(joins: &[Join]) -> ControlFlow<SfError> {
     for join in joins {
@@ -85,12 +100,39 @@ fn global_join(joins: &[Join]) -> ControlFlow<SfError> {
     ControlFlow::Continue(())
 }
 
+/// Fails for a `SAMPLE` of the table that a statement changes, which would
+/// change all rows. Snowflake's grammar has none there.
+fn sampled_target(target: &TableFactor) -> ControlFlow<SfError> {
+    if crate::sample::is_in(target) {
+        return ControlFlow::Break(SfError::new(
+            "001003",
+            "42000",
+            "SQL compilation error:\nsyntax error unexpected 'sample'.",
+        ));
+    }
+    ControlFlow::Continue(())
+}
+
 impl Visitor for Ignored {
     type Break = SfError;
 
+    fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<SfError> {
+        match statement {
+            Statement::Update(update) => sampled_target(&update.table.relation),
+            Statement::Delete(delete) => {
+                let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) =
+                    &delete.from;
+                from.iter()
+                    .try_for_each(|table| sampled_target(&table.relation))
+            }
+            Statement::Merge(merge) => sampled_target(&merge.table),
+            _ => ControlFlow::Continue(()),
+        }
+    }
+
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<SfError> {
         let Query {
-            with: _,
+            with,
             body,
             order_by: _,
             limit_clause: _,
@@ -103,6 +145,15 @@ impl Visitor for Ignored {
             pipe_operators: _,
         } = query;
         set_all(body)?;
+        // The engine drops the `FETCH` of a recursive CTE, and Snowflake has no
+        // limit in a recursive term.
+        for cte in with.iter().flat_map(|with| &with.cte_tables) {
+            let mut name = cte.alias.name.clone();
+            canon_ident(&mut name);
+            if refers_to(&cte.query, &name) && fetches(&cte.query) {
+                return refuse("FETCH in a recursive CTE");
+            }
+        }
         if let Some(lock) = locks.first() {
             return match lock.lock_type {
                 LockType::Update => ControlFlow::Break(SfError::new(
@@ -221,7 +272,7 @@ impl Visitor for Ignored {
                 with_ordinality,
                 partitions,
                 json_path,
-                sample,
+                sample: _,
                 index_directives,
                 inheritance,
             } => {
@@ -233,9 +284,6 @@ impl Visitor for Ignored {
                         | TableVersion::TimestampAsOf(_)
                         | TableVersion::VersionAsOf(_) => "reading a table AS OF a version",
                     });
-                }
-                if sample.is_some() {
-                    return refuse("SAMPLE and TABLESAMPLE");
                 }
                 if !with_hints.is_empty() {
                     return refuse("WITH (<hint>) after a table");
@@ -256,16 +304,6 @@ impl Visitor for Ignored {
                     return refuse("ONLY before a table and * after it");
                 }
             }
-            TableFactor::Derived {
-                lateral: _,
-                subquery: _,
-                alias: _,
-                sample,
-            } => {
-                if sample.is_some() {
-                    return refuse("SAMPLE and TABLESAMPLE");
-                }
-            }
             TableFactor::Function {
                 // The engine reads its arguments against the outer query either way.
                 lateral: _,
@@ -282,8 +320,15 @@ impl Visitor for Ignored {
                 table_with_joins,
                 alias: _,
             } => global_join(&table_with_joins.joins)?,
-            // The engine plans every field of these, or refuses the whole factor.
-            TableFactor::TableFunction { .. }
+            // `sample.rs` writes the `SAMPLE` of a subquery into the query. The engine
+            // plans every field of the others, or refuses the whole factor.
+            TableFactor::Derived {
+                lateral: _,
+                subquery: _,
+                alias: _,
+                sample: _,
+            }
+            | TableFactor::TableFunction { .. }
             | TableFactor::UNNEST { .. }
             | TableFactor::JsonTable { .. }
             | TableFactor::OpenJsonTable { .. }
@@ -351,19 +396,6 @@ mod tests {
                 "select count(*) from t changes(information => default) at(offset => -1)",
                 "CHANGES",
             ),
-            ("select count(*) from t sample (0)", "SAMPLE"),
-            ("select count(*) from t tablesample (0)", "SAMPLE"),
-            ("select count(*) from t sample bernoulli (0)", "SAMPLE"),
-            ("select count(*) from t sample (1 rows)", "SAMPLE"),
-            ("select count(*) from t as x sample (0)", "SAMPLE"),
-            (
-                "select count(*) from (select * from t) sample (0)",
-                "SAMPLE",
-            ),
-            (
-                "select count(*) from t join u sample (0) on t.id = u.id",
-                "SAMPLE",
-            ),
             (
                 "select id from t start with id = 1 connect by id = prior id + 1",
                 "CONNECT BY",
@@ -380,23 +412,10 @@ mod tests {
             ("select id into x from t", "INTO"),
             ("select id from t with (nolock)", "hint"),
             ("select id from t for json auto", "FOR JSON"),
-            ("select count(*) from t natural join u sample (0)", "SAMPLE"),
-            ("select count(*) from (t sample (0))", "SAMPLE"),
-            // The query of a SET.
-            ("set n = (select count(*) from t sample (0))", "SAMPLE"),
             // In the source of an INSERT and below other statements too.
-            ("insert into u select id from t sample (0)", "SAMPLE"),
             (
                 "insert into u select id from t at(offset => -1)",
                 "Time Travel",
-            ),
-            (
-                "select 1 where exists (select 1 from t sample (0))",
-                "SAMPLE",
-            ),
-            (
-                "select id from t union all select id from u sample (0)",
-                "SAMPLE",
             ),
         ] {
             let (code, state, message) = error(sql);
@@ -406,6 +425,17 @@ mod tests {
                 "{sql}: {message}"
             );
             assert!(message.contains(clause), "{sql}: {message}");
+        }
+    }
+
+    #[test]
+    fn a_statement_cannot_sample_the_table_it_changes() {
+        for sql in [
+            "delete from t sample (0)",
+            "update t sample (0) set id = 1",
+            "merge into t sample (0) using u on t.id = u.id when matched then delete",
+        ] {
+            assert_eq!(error(sql).0, "001003", "{sql}");
         }
     }
 
