@@ -302,6 +302,24 @@ fn copy_leaves_a_table_that_took_the_name_alone() {
 }
 
 #[test]
+fn copy_writes_its_rows_and_its_load_history_in_one_step() {
+    for options in ["", "on_error = continue"] {
+        let f = fixture("RACE_ONE_STEP");
+        f.put("put file:///tmp/r.csv @s", "r.csv", "5\n6\n");
+        // It looks at the table when it reads it again and when it writes, and
+        // a change after that would come between the rows and the history.
+        wait(&f, "RACE_ONE_STEP", 2, &["truncate table race_one_step"]);
+        let copy = format!("copy into race_one_step from @s {options}");
+        f.then(&copy);
+        let left = waiting_changes().remove("RACE_ONE_STEP");
+        assert!(matches!(left, Some((0, _))), "{options}");
+        f.then(&copy);
+        let rows = [["1"], ["2"], ["5"], ["6"]];
+        assert_eq!(ids(&f, "RACE_ONE_STEP"), rows, "{options}");
+    }
+}
+
+#[test]
 fn a_new_schema_of_the_name_is_not_written() {
     let f = fixture("RACE_OUTSIDE");
     f.then("create schema other");
