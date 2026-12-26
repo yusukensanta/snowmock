@@ -24,8 +24,8 @@ use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value, civil};
 use snowmock_exec::load::{self, Compression, CsvFormat, JsonFormat};
 use snowmock_exec::{ColumnSpec, HeldColumn, HeldTable};
 use snowmock_sql::stage::{
-    CopyField, CopyInto, CopyItem, Get, InferSchema, List, OptionValue, Options, Put, Remove,
-    StageLocation, StageRef, format_options, list_items, object_name,
+    CopyField, CopyInto, CopyItem, Get, InferSchema, List, OptionValue, Options, Put, PutLocation,
+    Remove, StageLocation, StageRef, format_options, list_items, object_name,
 };
 use snowmock_sql::{Compiled, ObjName, ObjectAlter, TableChange};
 use snowmock_storage::stage::{StageStore, StagedFile};
@@ -597,8 +597,10 @@ fn csv_rows(
             for (column, source) in into.cells.iter_mut().zip(sources) {
                 let index = match source {
                     Source::Field(index) => index,
-                    Source::Expr(..) => {
-                        starts.push((record.line, 1));
+                    Source::Expr(_, reads) => {
+                        // An error in it is shown at the first field it reads.
+                        let first = reads.first().and_then(|n| record.starts.get(n - 1));
+                        starts.push(first.copied().unwrap_or((record.line, 1)));
                         continue;
                     }
                     Source::Element(_) => {
@@ -717,12 +719,37 @@ fn json_rows(
             ),
             (file, broken.line, broken.character),
             (e.row, e.start),
-            "$1",
+            broken_column(plan, into.columns),
         )
     })?;
     let count = u64::try_from(records.len()).unwrap_or(u64::MAX);
+    let records = (1..).zip(&records);
+    push_objects((file, modified), records, plan, into);
+    Ok(FileLoad::Loaded {
+        parsed: count,
+        loaded: count,
+    })
+}
+
+/// What an error calls the place of a JSON value that can't be read: the
+/// column that would get it, or `$1` with a transformation (recorded
+/// 2026-12-25).
+fn broken_column<'c>(plan: &Plan, columns: &[&'c str]) -> &'c str {
+    match (plan, columns) {
+        (Plan::Positional, [column]) => column,
+        _ => "$1",
+    }
+}
+
+/// Adds the records of a JSON file with their numbers in it.
+fn push_objects<'r>(
+    (file, modified): (&str, Timestamp),
+    records: impl Iterator<Item = (u64, &'r load::JsonRecord)>,
+    plan: &Plan,
+    into: &mut Loading<'_>,
+) {
     let name: std::rc::Rc<str> = file.into();
-    for (row, record) in (1..).zip(&records) {
+    for (row, record) in records {
         if let Plan::ByName { case_sensitive } = plan {
             for (column, name) in into.cells.iter_mut().zip(into.columns) {
                 column.push(record.attribute(name, *case_sensitive));
@@ -732,19 +759,8 @@ fn json_rows(
                 field.push(record.stored());
             }
         }
-        into.origins.push(Origin {
-            file: name.clone(),
-            modified,
-            line: 0,
-            row,
-            next: on_error::FILE_END,
-            starts: Vec::new(),
-        });
+        into.origins.push(Origin::of_object(&name, modified, row));
     }
-    Ok(FileLoad::Loaded {
-        parsed: count,
-        loaded: count,
-    })
 }
 
 /// Adds the rows of one Parquet file as text to those target columns whose
@@ -1045,7 +1061,7 @@ struct Origin {
     file: std::rc::Rc<str>,
     /// When the file was staged.
     modified: Timestamp,
-    /// The line the record starts on.
+    /// The line the record starts on; 0 for a record that is an object.
     line: u64,
     /// The record's number in the file.
     row: u64,
@@ -1053,6 +1069,20 @@ struct Origin {
     next: (u64, usize),
     /// Where each value starts: the line and the position in it.
     starts: Vec<(u64, usize)>,
+}
+
+impl Origin {
+    /// A record that is an object: its place in the file isn't known.
+    fn of_object(file: &std::rc::Rc<str>, modified: Timestamp, row: u64) -> Self {
+        Self {
+            file: file.clone(),
+            modified,
+            line: 0,
+            row,
+            next: on_error::FILE_END,
+            starts: Vec::new(),
+        }
+    }
 }
 
 /// The rows that a `COPY` has read so far, for the target columns.
@@ -1114,6 +1144,11 @@ impl Loading<'_> {
             Some((name, ordinal)) => (&self.table.name, Some(name), ordinal),
             None => (&self.table.name, None, index + 1),
         }
+    }
+
+    /// Whether the records are objects, as in a JSON file.
+    fn objects(&self) -> bool {
+        self.origins.first().is_some_and(|o| o.line == 0)
     }
 
     /// The same loading without any rows.
@@ -1246,6 +1281,18 @@ impl Loading<'_> {
 
 /// The name under which the `INSERT` of a `COPY` reads the staged records.
 const RECORDS: [&str; 3] = ["SNOWMOCK", "STAGED", "RECORDS"];
+
+/// The column of these records with their numbers.
+const ROW: &str = "$row";
+
+/// How a query over these records names them.
+fn records_from(alias: Option<&str>) -> String {
+    format!(
+        "{}{}",
+        RECORDS.map(quoted).join("."),
+        alias.map_or_else(String::new, |a| format!(" AS {}", quoted(a)))
+    )
+}
 
 fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
@@ -1568,8 +1615,18 @@ impl CatalogExec<'_> {
     }
 
     fn put(&self, put: &Put, user: &str) -> SfResult<Upload> {
-        let stage = self.stage(&put.location, user, "PUT")?;
-        let path = clean_path(&put.location.path)?;
+        let location = match &put.location {
+            PutLocation::Written(location) => location.clone(),
+            PutLocation::Bind(position) => {
+                let bind = ("LOCATION".to_string(), OptionValue::Bind(*position));
+                match bound(vec![bind], self.binds)?.pop() {
+                    Some((_, OptionValue::Text(text))) => snowmock_sql::stage::location(&text)?,
+                    _ => return Err(SfError::internal("the bind of a PUT")),
+                }
+            }
+        };
+        let stage = self.stage(&location, user, "PUT")?;
+        let path = clean_path(&location.path)?;
         let mut upload = Upload {
             source: put
                 .source
@@ -2089,6 +2146,35 @@ impl CatalogExec<'_> {
         cells: &[Vec<Option<String>>],
         read: &Loading<'_>,
     ) -> SfResult<()> {
+        let held = self.held_records((plan, columns), cells, read, false)?;
+        let from = records_from(alias);
+        let binds = self.binds;
+        let insert = self.with_held(binds, vec![held]);
+        let texts = insert.text_items(plan, columns, &from)?;
+        let items = inserted_items(plan, columns, (read.objects(), read.parquet), &texts);
+        let sql = format!(
+            "INSERT INTO {} ({}) SELECT {} FROM {}",
+            table.map(quoted).join("."),
+            columns
+                .iter()
+                .map(|(c, _)| quoted(c))
+                .collect::<Vec<_>>()
+                .join(", "),
+            items.join(", "),
+            from
+        );
+        insert.run_insert_text(&sql)
+    }
+
+    /// The records that were read as a table for the engine. `numbered`: with
+    /// a column [`ROW`] that counts them from 0.
+    fn held_records(
+        &self,
+        (plan, columns): (&Plan, &[(&str, SfType)]),
+        cells: &[Vec<Option<String>>],
+        read: &Loading<'_>,
+        numbered: bool,
+    ) -> SfResult<HeldTable> {
         let spec = |name: String, ty: SfType| ColumnSpec {
             id: 0,
             name,
@@ -2097,8 +2183,7 @@ impl CatalogExec<'_> {
             fill: None,
         };
         // JSON gives values that are semi-structured, CSV gives text.
-        let objects = read.origins.first().is_some_and(|o| o.line == 0);
-        let given = if objects {
+        let given = if read.objects() {
             SfType::Variant
         } else {
             SfType::TEXT
@@ -2161,31 +2246,20 @@ impl CatalogExec<'_> {
             // Only constants: the rows still count.
             held.push((spec("$".into(), SfType::TEXT), HeldColumn::Texts(&nothing)));
         }
+        if numbered {
+            let numbers = SfType::Number {
+                precision: 18,
+                scale: 0,
+            };
+            let rows = (0..origins.len()).map(|at| number(u64::try_from(at).unwrap_or(0)));
+            held.push((
+                spec(ROW.into(), numbers),
+                HeldColumn::Values(rows.collect()),
+            ));
+        }
         let name = RECORDS.map(str::to_string);
-        let held = self
-            .engine
-            .hold_columns(name, held, origins.len(), self.now)?;
-        let from = format!(
-            "{}{}",
-            RECORDS.map(quoted).join("."),
-            alias.map_or_else(String::new, |a| format!(" AS {}", quoted(a)))
-        );
-        let binds = self.binds;
-        let insert = self.with_held(binds, vec![held]);
-        let texts = insert.text_items(plan, columns, &from)?;
-        let items = inserted_items(plan, columns, (objects, read.parquet), &texts);
-        let sql = format!(
-            "INSERT INTO {} ({}) SELECT {} FROM {}",
-            table.map(quoted).join("."),
-            columns
-                .iter()
-                .map(|(c, _)| quoted(c))
-                .collect::<Vec<_>>()
-                .join(", "),
-            items.join(", "),
-            from
-        );
-        insert.run_insert_text(&sql)
+        self.engine
+            .hold_columns(name, held, origins.len(), self.now)
     }
 
     /// Which items of a transformation are text for a semi-structured column.
@@ -2430,6 +2504,7 @@ pub(crate) fn run(
             ..exec.list(&list, user, stages)?
         },
         (Compiled::InferSchema(infer), mode) => {
+            let names_and_types = infer.names_and_types;
             let both = vec![
                 ("LOCATION".to_string(), infer.location),
                 ("FILE_FORMAT".to_string(), infer.format),
@@ -2438,8 +2513,16 @@ pub(crate) fn run(
             let (Some(location), Some(format)) = (both.next(), both.next()) else {
                 return Err(SfError::internal("INFER_SCHEMA arguments"));
             };
-            let infer = InferSchema { location, format };
-            let out = exec.infer_schema(&infer, user, stages)?;
+            let infer = InferSchema {
+                location,
+                format,
+                names_and_types,
+            };
+            let mut out = exec.infer_schema(&infer, user, stages)?;
+            if names_and_types {
+                out.columns.truncate(2);
+                out.rows.iter_mut().for_each(|row| row.truncate(2));
+            }
             match mode {
                 Mode::Execute => out,
                 Mode::Describe => Output {
@@ -2629,6 +2712,23 @@ mod tests {
                 })
                 .collect()
         }
+    }
+
+    #[test]
+    fn put_takes_its_location_from_a_bind() {
+        // What the Python connector 4.x sends for `write_pandas`.
+        let f = Fixture::new();
+        let sql = "PUT 'file:///tmp/file0.txt' ? parallel=4";
+        let out = f.run_bound(sql, &["@\"S\"/in"]).unwrap();
+        let written = f.upload("PUT 'file:///tmp/file0.txt' @s/in parallel=4");
+        assert_eq!(out.transfer, Some(Transfer::Upload(written)));
+        // Without the `@` it is read as the URL of an external location, as
+        // a string in the statement is.
+        let no_stage = f.run_bound(sql, &["s"]).unwrap_err();
+        assert_eq!(no_stage, f.error("PUT 'file:///tmp/file0.txt' 's'"));
+        assert_eq!(no_stage.code, "SNOWMOCK-0001");
+        assert_eq!(f.run_bound(sql, &["@nope"]).unwrap_err().code, "002003");
+        assert_eq!(f.run_bound(sql, &[]).unwrap_err().code, "002049");
     }
 
     #[test]
@@ -3656,16 +3756,13 @@ mod tests {
             bound(&format!("COPY INTO t FROM @s {parquet} ON_ERROR=?"), &[]),
             "002049"
         );
-        assert_eq!(
-            bound(
-                &format!(
-                    "COPY INTO t FROM (SELECT $1:id, $1:\"Name\" FROM @s) {parquet} ON_ERROR=?"
-                ),
-                &["continue"]
-            ),
-            "SNOWMOCK-0001"
+        let sql = format!(
+            "COPY INTO t FROM (SELECT $1:id, $1:\"Name\" FROM @s) {parquet} FORCE = TRUE \
+             ON_ERROR=?"
         );
-        assert_eq!(f.texts("select count(*) from t"), [["4"]]);
+        let out = f.run_bound(&sql, &["continue"]).unwrap();
+        assert_eq!(out.rows[0][1], Value::text("LOADED"));
+        assert_eq!(f.texts("select count(*) from t"), [["6"]]);
     }
 
     /// Recorded on Snowflake, 2026-12-25.
@@ -3855,6 +3952,9 @@ mod tests {
                 "ORDER_ID"
             ]
         );
+        let two = infer("@db.public.s/in/", "db.public.pq").replace('*', "COLUMN_NAME, TYPE");
+        assert_eq!(f.run(&two).columns, out.columns[..2]);
+        assert!(f.run(&two).rows.iter().all(|row| row.len() == 2));
         let files = "in/p.parquet, in/q.parquet";
         assert_eq!(
             f.texts(&infer("@db.public.s/in/", "db.public.pq")),
@@ -3979,7 +4079,7 @@ mod tests {
         assert!(
             bad.message.starts_with(
                 "Error parsing JSON: misplaced }\n  File 'bad.json', line 2, character 8\n  \
-                 Row 1 starts at line 1, column $1\n  If you would like to continue"
+                 Row 1 starts at line 1, column V\n  If you would like to continue"
             ),
             "{}",
             bad.message

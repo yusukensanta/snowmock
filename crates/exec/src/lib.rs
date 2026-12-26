@@ -22,6 +22,7 @@ mod as_text;
 mod assign;
 mod average;
 mod branches;
+mod by_row;
 mod byte_funcs;
 mod cast;
 mod coerce;
@@ -532,6 +533,91 @@ impl Engine {
                 scan: counter.stats(),
             })
         })
+    }
+}
+
+impl Engine {
+    /// The values of `source_sql` that an insert of it into the columns
+    /// `positions` of `target` would fail on, each with its place among
+    /// `positions`: what a `COPY` that goes on after an error leaves out.
+    /// Nothing is written. `source_sql` has one more column, the last, with
+    /// the numbers of the rows, which the result has too.
+    ///
+    /// The statement is planned once. Its expressions are then computed for
+    /// halves of the rows, down to those that fail.
+    ///
+    /// # Errors
+    /// As [`Self::insert`], but for errors of single rows; `SNOWMOCK-0001`
+    /// when the rows aren't computed one by one, as with an aggregate.
+    pub fn refused_values(
+        &self,
+        target: impl Into<Target>,
+        positions: Vec<usize>,
+        source_sql: &str,
+        tables: Vec<TableInput>,
+        time: impl Into<StatementTime>,
+        planning: Planning<impl FnOnce()>,
+    ) -> SfResult<Vec<(usize, Refused)>> {
+        let (sql, time) = (source_sql.to_string(), time.into());
+        let read = self.storage.clone();
+        let target: Target = target.into();
+        let sequences = self.sequences.clone();
+        let plan = async move {
+            let counter = Arc::new(ScanCounter::default());
+            let ctx = context(&read, &tables, &counter, &time)?;
+            sequence::register(&ctx, sequences);
+            let written: Vec<ColumnSpec> = positions
+                .iter()
+                .map(|&i| target.columns[i].clone())
+                .collect();
+            let plan = Plan::new(&ctx, &sql, &time.time_zone, &written).await?;
+            Ok((plan, target, positions, time))
+        };
+        self.run(
+            planning,
+            plan,
+            |(plan, target, positions, time)| async move {
+                let fields = plan.schema.fields().clone();
+                let columns: Vec<&ColumnSpec> =
+                    positions.iter().map(|&i| &target.columns[i]).collect();
+                assign::check_types(
+                    columns
+                        .iter()
+                        .copied()
+                        .zip(fields.iter().map(AsRef::as_ref)),
+                )?;
+                let by_row = by_row::ByRow::of(&plan.root).ok_or_else(|| {
+                    SfError::not_supported("ON_ERROR with a transformation that isn't row by row")
+                })?;
+                let schema = by_row.input.schema();
+                let input = Arc::clone(&by_row.input);
+                let batches = datafusion::physical_plan::collect(input, plan.context)
+                    .await
+                    .map_err(|e| engine_error(&e))?;
+                let batch = concat_batches(&schema, &batches)
+                    .map_err(|e| SfError::internal(format!("concat: {e}")))?;
+                let zone = ltz::zone(&time.time_zone).map_err(|e| engine_error(&e))?;
+                let value = |i: usize, start: usize, len: usize| {
+                    let value = by_row.column(i, &batch.slice(start, len));
+                    value.map_err(|e| engine_error(&e))
+                };
+                let numbers = value(columns.len(), 0, batch.num_rows())?;
+                let numbers = arrow::compute::cast(&numbers, &DataType::Int64)
+                    .map_err(|e| SfError::internal(format!("row numbers: {e}")))?;
+                let numbers = numbers.as_primitive::<arrow::datatypes::Int64Type>();
+                let mut found = Vec::new();
+                for (i, column) in columns.into_iter().enumerate() {
+                    let part = |start, len| value(i, start, len);
+                    let rows = batch.num_rows();
+                    let refused = assign::refused_parts(column, &fields[i], rows, zone, &part)?;
+                    found.extend(refused.into_iter().map(|mut r| {
+                        r.row = usize::try_from(numbers.value(r.row)).unwrap_or(usize::MAX);
+                        (i, r)
+                    }));
+                }
+                Ok(found)
+            },
+        )
     }
 }
 

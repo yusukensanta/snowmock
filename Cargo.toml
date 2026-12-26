@@ -35,6 +35,7 @@ jiff-tzdb = "0.1"
 # runtime and server
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net"] }
 axum = "0.8"
+percent-encoding = "2"
 tower-http = { version = "0.7", features = ["trace", "compression-gzip", "decompression-gzip", "timeout"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

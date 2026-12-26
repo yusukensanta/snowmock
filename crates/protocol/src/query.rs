@@ -238,8 +238,14 @@ pub struct StageInfo {
     pub region: String,
     /// The URL that the upload goes to, in place of Google's.
     pub end_point: String,
-    /// `GCS_ACCESS_TOKEN`: sent as the bearer token of the upload.
+    /// `GCS_ACCESS_TOKEN`: sent as the bearer token of the upload. Empty for
+    /// a driver that is to use `presigned_url`.
     pub creds: BTreeMap<String, String>,
+    /// The URL of one upload, complete, for drivers that can't use
+    /// `end_point`. They send the `PUT` again for each file, with the name it
+    /// is to have in the stage, and upload the file to the URL of that answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presigned_url: Option<String>,
     /// Always false: the files are stored as they are sent.
     pub is_client_side_encrypted: bool,
 }
@@ -297,6 +303,10 @@ pub struct DownloadResponseData {
     pub parallel: u32,
     /// Where the files are.
     pub stage_info: StageInfo,
+    /// The URL of each of `src_locations`, for drivers that can't use the
+    /// `end_point` of `stage_info`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presigned_urls: Option<Vec<String>>,
     /// Id of the `GET`.
     pub query_id: String,
     /// See [`statement_type`].
