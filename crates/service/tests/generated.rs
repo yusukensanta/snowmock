@@ -467,3 +467,41 @@ fn a_range_has_one_value_and_conditions_count_every_row() {
         ),
     ]);
 }
+
+/// Recorded 2026-12-26, but for what is refused.
+#[test]
+fn a_later_item_reads_the_alias_of_a_counter() {
+    let refused = |name: &str| {
+        format!(
+            "SNOWMOCK-0001 reading '{name}', an alias of a function that gives another value each time, is not supported by snowmock yet"
+        )
+    };
+    check(&[
+        (
+            "select seq4() a, a + 1 b from table(generator(rowcount => 4))",
+            "0|1;1|2;2|3;3|4",
+        ),
+        (
+            "select seq4() a, a + 1 b from ag where g = 1",
+            "0|1;1|2;2|3",
+        ),
+        (
+            "select count_if(a = b) x from (select uniform(1, 1000000, seq4()) a, a b from table(generator(rowcount => 100)))",
+            "100",
+        ),
+        // The condition would count other rows than the item does.
+        (
+            "select seq4() a from table(generator(rowcount => 4)) where a > 1",
+            &refused("A"),
+        ),
+        ("select seq4() a from ag where a > 1", &refused("A")),
+        (
+            "select random() a, a b from table(generator(rowcount => 4))",
+            &refused("A"),
+        ),
+        (
+            "select a from (select seq4() a from table(generator(rowcount => 4))) where a > 1",
+            "2;3",
+        ),
+    ]);
+}

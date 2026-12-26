@@ -9,7 +9,8 @@
 //! - an item sees only the aliases before it, `WHERE` and `ON` see all of them;
 //! - a query inside doesn't see them, and its own come before the columns further out;
 //! - an alias of `RANDOM()` has one value for a row, which an expression written twice
-//!   hasn't, so that is refused.
+//!   hasn't, so that is refused. A `SEQ4()` counts the same rows in every item, so only
+//!   the conditions can't read one.
 //!
 //! Where the columns of the `FROM` aren't known, nothing is replaced: a name that is no
 //! column fails in the engine.
@@ -26,7 +27,7 @@ use sqlparser::ast::{
 
 use crate::ambiguous::{Check, Columns, Found, Source, date_part, fail, output, together, written};
 use crate::limits;
-use crate::merge::is_volatile;
+use crate::merge::{is_volatile, repeats_in_a_row};
 use crate::query::{
     ColumnsOf, HIDDEN, canon_ident, column_name, has_new_values, parts, refers_to, repeat_name,
 };
@@ -300,6 +301,10 @@ impl Aliases<'_> {
                 let columns = self.check.table(&name);
                 (name, alias, columns)
             }
+            // It has no column.
+            generator if crate::aggregates::is_generator(generator) => {
+                (Vec::new(), &mut None, Rc::new(Columns::default()))
+            }
             other => {
                 self.inside(other)?;
                 let columns = Rc::new(Columns::unknown());
@@ -427,7 +432,11 @@ impl Replace<'_> {
         }
         let mut kind = Kind::default();
         let _ = Visit::visit(&alias.expr, &mut kind);
-        if kind.next || is_volatile(&alias.expr) || has_new_values(&alias.expr) {
+        let repeats = self.clause == Clause::Item
+            && repeats_in_a_row(&alias.expr)
+            && crate::sequence::candidates(&alias.expr).is_empty();
+        let changes = is_volatile(&alias.expr) || has_new_values(&alias.expr);
+        if kind.next || (changes && !repeats) {
             return Err(SfError::not_supported(format!(
                 "reading '{name}', an alias of a function that gives another value each time,"
             )));

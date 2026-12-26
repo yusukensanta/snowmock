@@ -172,7 +172,7 @@ impl Visitor for Check {
 }
 
 /// Whether `factor` is a `TABLE(GENERATOR(…))`, which has no column.
-fn is_generator(factor: &TableFactor) -> bool {
+pub(crate) fn is_generator(factor: &TableFactor) -> bool {
     matches!(factor, TableFactor::TableFunction { expr: Expr::Function(f), .. }
         if name_of(f).is_some_and(|name| name.value.eq_ignore_ascii_case("generator")))
 }
