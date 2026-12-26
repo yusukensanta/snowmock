@@ -1,5 +1,7 @@
-//! `MIN` and `MAX` of `VARIANT`s, in Snowflake's order ([`super::compare`]).
-//! JSON `null` is the greatest value; SQL NULL doesn't count.
+//! `MIN` and `MAX` of `VARIANT`s, and `LEAST` and `GREATEST` of semi-structured
+//! values, in Snowflake's order ([`super::compare`]). JSON `null` is the
+//! greatest value. SQL NULL doesn't count in `MIN` and `MAX`, and makes a
+//! `LEAST` or `GREATEST` NULL.
 
 use std::sync::Arc;
 
@@ -9,7 +11,8 @@ use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{
-    Accumulator, AggregateUDF, AggregateUDFImpl, Signature, Volatility,
+    Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, Expr, ScalarFunctionArgs,
+    ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
 
 use super::compare::key;
@@ -107,5 +110,73 @@ impl Accumulator for Best {
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
         self.update_batch(states)
+    }
+}
+
+pub(super) const GREATEST: &str = "snowmock_variant_greatest";
+pub(super) const LEAST: &str = "snowmock_variant_least";
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Pick {
+    greatest: bool,
+    signature: Signature,
+}
+
+/// `GREATEST` (or `LEAST`) of `args`, which are values of one [`Kind`] or
+/// NULLs. The first of equal ones is the result (recorded 2026-12-26).
+pub(super) fn pick_call(greatest: bool, args: Vec<Expr>) -> Expr {
+    let pick = ScalarUDF::from(Pick {
+        greatest,
+        signature: Signature::variadic_any(Volatility::Immutable),
+    });
+    Arc::new(pick).call(args)
+}
+
+impl ScalarUDFImpl for Pick {
+    fn name(&self) -> &'static str {
+        if self.greatest { GREATEST } else { LEAST }
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        let kind = arg_types.iter().find_map(Kind::of);
+        Ok(kind.unwrap_or(Kind::Variant).data_type())
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let kind = Kind::of(args.return_field.data_type()).unwrap_or(Kind::Variant);
+        let columns = ColumnarValue::values_to_arrays(&args.args)?;
+        let rows = columns.first().map_or(0, |c| c.len());
+        let mut out = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let mut best: Option<(Vec<u8>, &str)> = None;
+            for column in &columns {
+                let text = match column.data_type() {
+                    DataType::Null => None,
+                    _ => text_at(column.as_struct(), row),
+                };
+                let Some(text) = text else {
+                    best = None;
+                    break;
+                };
+                let value = json::read(text).map_err(|e| DataFusionError::External(Box::new(e)))?;
+                let new = key(&value);
+                let better = best.as_ref().is_none_or(|(old, _)| {
+                    if self.greatest {
+                        new > *old
+                    } else {
+                        new < *old
+                    }
+                });
+                if better {
+                    best = Some((new, text));
+                }
+            }
+            out.push(best.map(|(_, text)| text));
+        }
+        Ok(ColumnarValue::Array(kind.column(StringArray::from(out))))
     }
 }

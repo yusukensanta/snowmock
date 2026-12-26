@@ -641,3 +641,144 @@ fn set_operations_of_set_operations_see_their_variant() {
         assert_eq!(answer(&svc, &t, &sql), want, "{sql}");
     }
 }
+
+/// Recorded 2026-12-26.
+#[test]
+fn greatest_and_least_order_as_order_by() {
+    check(&[
+        (
+            "select greatest(parse_json('1'), parse_json('\"a\"'), parse_json('true'))",
+            "\"a\"",
+        ),
+        (
+            "select least(parse_json('1'), parse_json('\"a\"'), parse_json('true'))",
+            "true",
+        ),
+        (
+            "select greatest(parse_json('null'), parse_json('5')), greatest(parse_json('5'), null)",
+            "null|-",
+        ),
+        (
+            "select greatest(parse_json('1.0'), parse_json('1e0')), least(parse_json('9'), 10, 3.5)",
+            "1|3.5",
+        ),
+        (
+            "select typeof(greatest(parse_json('1'), 2)), greatest(parse_json('1'))",
+            "INTEGER|1",
+        ),
+        (
+            "select greatest(parse_json('5'), 'a'), least(parse_json('5'), 'a')",
+            "a|5",
+        ),
+        (
+            "select greatest(d, '2024-03-01'::date)::varchar from td",
+            "2024-03-01",
+        ),
+        (
+            "select greatest([1, 2], [3]), greatest({'a':1}, {'b':1})",
+            "[3]|{\"a\": 1}",
+        ),
+        ("select greatest(parse_json('1'), [1])", "[1]"),
+        (
+            "select greatest([1], o) from (select object_construct() o)",
+            "001038 SQL compilation error:\nCan not convert parameter 'O' of type [OBJECT] into expected type [ARRAY]",
+        ),
+        (
+            "select greatest(b, x'01') from td",
+            "001038 SQL compilation error:\nCan not convert parameter 'X'01'' of type [BINARY(1)] into expected type [VARIANT]",
+        ),
+    ]);
+}
+
+/// Recorded 2026-12-26.
+#[test]
+fn rollup_cube_and_grouping_sets_take_variants() {
+    check(&[
+        (
+            "create table g (v variant, k varchar, n int)",
+            "Table G successfully created.",
+        ),
+        (
+            "insert into g select parse_json(column1), column2, column3 from values ('1', 'a', 1), ('1.0', 'b', 2), ('null', 'a', 4), (null, 'a', 8), ('\"x\"', 'b', 16)",
+            "Number { unscaled: 5, scale: 0 }",
+        ),
+        (
+            "select v is null, typeof(v), sum(n)::varchar, grouping(v)::varchar from g group by rollup(v) order by 4, 1, 2",
+            "F|INTEGER|3|0;F|NULL_VALUE|4|0;F|VARCHAR|16|0;T|-|8|0;T|-|31|1",
+        ),
+        (
+            "select typeof(v), k, sum(n)::varchar s, grouping(v)::varchar gv, grouping(k)::varchar gk from g group by cube(v, k) order by gv, gk, s, k",
+            "INTEGER|a|1|0|0;VARCHAR|b|16|0|0;INTEGER|b|2|0|0;NULL_VALUE|a|4|0|0;-|a|8|0|0;VARCHAR|-|16|0|1;INTEGER|-|3|0|1;NULL_VALUE|-|4|0|1;-|-|8|0|1;-|a|13|1|0;-|b|18|1|0;-|-|31|1|1",
+        ),
+        (
+            "select v:a, k, count(*)::varchar from g group by grouping sets ((v:a), (k), ()) order by 3, 2",
+            "-|b|2;-|a|3;-|-|5;-|-|5",
+        ),
+        (
+            "select sum(n)::varchar from g group by rollup(v) having grouping(v) = 1",
+            "31",
+        ),
+        (
+            "select max(v), k from g group by rollup(k) order by k",
+            "null|a;\"x\"|b;null|-",
+        ),
+        (
+            "select x.v v2, count(*)::varchar c from g x group by grouping sets ((x.v), ()) order by c, v2",
+            "\"x\"|1;null|1;-|1;1|2;-|5",
+        ),
+        (
+            "select v:a::int, sum(n) from g group by rollup(v:a::int) having grouping(v:a::int) = 1",
+            "-|Number { unscaled: 31, scale: 0 }",
+        ),
+        (
+            "select grouping(v)::varchar, max(k), grouping(k, v)::varchar from g where v = 'x' group by v, k",
+            "0|b|0",
+        ),
+        (
+            "select avg(n)::varchar, grouping(k)::varchar from g group by rollup(k) order by 2, 1",
+            "4.333333|0;9.000000|0;6.200000|1",
+        ),
+    ]);
+}
+
+/// Recorded 2026-12-26.
+#[test]
+fn an_array_or_object_first_decides_about_a_conditional() {
+    const FROM: &str =
+        "from (select [1] a, {'a':1} o, null n, parse_json('5') v, parse_json('{\"b\":5}') w)";
+    let (svc, t) = session();
+    for (exprs, want) in [
+        ("coalesce(a, v), nvl(a, v)", "[1]|[1]"),
+        (
+            "iff(false, a, v), case when false then a else v end, decode(1, 2, a, v)",
+            "[5]|[5]|[5]",
+        ),
+        (
+            "coalesce(n, v, a), iff(false, a, n), coalesce(n, a, v)",
+            "5|-|[1]",
+        ),
+        (
+            "coalesce(o, w), nvl2(1, o, w), greatest(w, o), least(10, w, a)",
+            "{\"a\": 1}|{\"a\": 1}|{\"a\": 1}|10",
+        ),
+        (
+            "greatest(a, v), greatest(a, w, a), greatest(v, o, a)",
+            "[5]|[{\"b\": 5}]|[1]",
+        ),
+        (
+            "iff(false, o, v)",
+            "100071 Failed to cast variant value 5 to OBJECT",
+        ),
+        (
+            "greatest(10, a)",
+            "001038 SQL compilation error:\nCan not convert parameter 'A' of type [ARRAY] into expected type [NUMBER(2,0)]",
+        ),
+        (
+            "greatest(v, 'a', o)",
+            "001038 SQL compilation error:\nCan not convert parameter 'O' of type [OBJECT] into expected type [VARCHAR(16777216)]",
+        ),
+    ] {
+        let sql = format!("select {exprs} {FROM}");
+        assert_eq!(answer(&svc, &t, &sql).replace("{  ", "{"), want, "{exprs}");
+    }
+}

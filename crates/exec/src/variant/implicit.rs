@@ -41,10 +41,10 @@ use datafusion::logical_expr::{
 use datafusion::prelude::lit;
 use datafusion::sql::sqlparser::ast::BinaryOperator;
 
-use super::Kind;
 use super::compare::key_call;
-use super::functions::{is_binary, json_type, scalar_call, to_variant_call};
+use super::functions::{is_binary, json_type, scalar_call, to_kind_call, to_variant_call};
 use super::rewrite::{kind, target};
+use super::{Kind, extreme};
 use crate::mixed_bytes;
 use crate::timestamp_tz::{self, is_timestamp_tz};
 
@@ -336,6 +336,20 @@ pub(super) fn one_type(results: &mut [&mut Expr], schema: &DFSchema) -> Result<(
     if let (Some(first), Some(other)) = (first, other) {
         return Err(mixed_bytes::unlike(results[first], results[other], schema)?);
     }
+    // After an `ARRAY` or an `OBJECT`, a `VARIANT` is cast to that (recorded
+    // 2026-12-26).
+    let first = types.iter().find(|t| !t.is_null()).and_then(Kind::of);
+    if let Some(to @ (Kind::Array | Kind::Object)) = first {
+        for (result, _) in results
+            .iter_mut()
+            .zip(&kinds)
+            .filter(|(_, kind)| **kind == Some(Kind::Variant))
+        {
+            let inner = std::mem::replace(*result, lit(ScalarValue::Null));
+            **result = to_kind_call(inner, to);
+        }
+        return Ok(());
+    }
     let scalar = types
         .iter()
         .find(|t| is_text(t))
@@ -354,6 +368,28 @@ pub(super) fn one_type(results: &mut [&mut Expr], schema: &DFSchema) -> Result<(
         };
     }
     Ok(())
+}
+
+/// Whether `args`, of which some can be NULL, are semi-structured values of one
+/// kind. `001038` for an `OBJECT` with an `ARRAY`, or either with a scalar.
+fn of_one_kind(args: &[Expr], schema: &DFSchema) -> Result<bool> {
+    let mut typed = Vec::new();
+    for arg in args {
+        let ty = arg.get_type(schema)?;
+        if !ty.is_null() {
+            typed.push((arg, Kind::of(&ty)));
+        }
+    }
+    let Some((first, kind)) = typed.first().copied() else {
+        return Ok(false);
+    };
+    let other = typed.iter().find(|(_, k)| *k != kind);
+    if let Some((other, _)) = other
+        && typed.iter().any(|(_, k)| k.is_some())
+    {
+        return Err(mixed_bytes::unlike(first, other, schema)?);
+    }
+    Ok(kind.is_some())
 }
 
 /// A `CASE` over semi-structured values: its results of one type, and
@@ -516,8 +552,15 @@ impl ExprPlanner for Planner {
                     *c = case(c.clone(), schema)?;
                 }
             }
-            ("coalesce" | "nvl" | "ifnull" | "greatest" | "least", args) => {
+            ("coalesce" | "nvl" | "ifnull", args) => {
                 one_type(&mut args.iter_mut().collect::<Vec<_>>(), schema)?;
+            }
+            ("greatest" | "least", args) => {
+                one_type(&mut args.iter_mut().collect::<Vec<_>>(), schema)?;
+                if of_one_kind(args, schema)? {
+                    let pick = extreme::pick_call(name == "greatest", args.to_vec());
+                    return Ok(PlannerResult::Planned(pick));
+                }
             }
             (crate::iff::NAME | "nvl2", [_, results @ ..]) => {
                 one_type(&mut results.iter_mut().collect::<Vec<_>>(), schema)?;
