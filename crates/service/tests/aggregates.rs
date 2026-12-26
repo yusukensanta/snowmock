@@ -782,3 +782,40 @@ fn ways_to_write_one_column_are_equal() {
         assert!(got.starts_with("001015 "), "{n}: {got}");
     }
 }
+
+/// Recorded 2026-12-26.
+#[test]
+fn a_column_beside_an_aggregate_needs_a_group() {
+    let ungrouped = |column: &str| {
+        format!("000979 SQL compilation error:\n[AG.{column}] is not a valid group by expression")
+    };
+    let (svc, token) = session();
+    for (sql, column) in [
+        ("select s, listagg(n) x from ag", "S"),
+        ("select s, max_by(n, n) x from ag", "S"),
+        ("select s, mode(n) x from ag", "S"),
+        ("select g from ag having listagg(s) = 'a'", "G"),
+    ] {
+        assert_eq!(answer(&svc, &token, sql), ungrouped(column), "{sql}");
+    }
+}
+
+#[test]
+fn calls_are_checked_in_views_variables_and_unloads() {
+    let (svc, token) = session();
+    let place = "not enough arguments for function [MAX_BY(s)], expected 2, got 1";
+    for sql in [
+        "set x = (select max_by(s) from ag)",
+        "copy into @~/a from (select max_by(s) from ag)",
+    ] {
+        let got = answer(&svc, &token, sql);
+        assert!(
+            got.starts_with("000938") && got.ends_with(place),
+            "{sql}: {got}"
+        );
+    }
+    svc.execute(&token, "create view v as select max_by(s) x from ag")
+        .unwrap();
+    let got = answer(&svc, &token, "select * from v");
+    assert!(got.ends_with(place), "{got}");
+}

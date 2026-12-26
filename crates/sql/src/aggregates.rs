@@ -8,7 +8,7 @@ use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     BinaryOperator, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
     FunctionArgumentClause, FunctionArguments, Ident, ObjectName, ObjectNamePart, OrderByExpr,
-    OrderBySort, Statement, Value, WindowFrameBound, WindowSpec, WindowType, visit_expressions,
+    OrderBySort, Value, Visit, WindowFrameBound, WindowSpec, WindowType, visit_expressions,
     visit_expressions_mut,
 };
 use sqlparser::tokenizer::Location;
@@ -96,7 +96,7 @@ fn name_of(f: &Function) -> Option<&Ident> {
 /// - `002303` for a window that isn't the whole partition;
 /// - `002074` for a `PERCENTILE_DISC` without one `ORDER BY` element;
 /// - `002024` for a `LISTAGG(DISTINCT …)` ordered by something else.
-pub(crate) fn check(statement: &Statement) -> SfResult<()> {
+pub(crate) fn check(statement: &impl Visit) -> SfResult<()> {
     let found = visit_expressions(statement, |expr| match expr {
         Expr::Function(f) => match check_call(f) {
             Ok(()) => ControlFlow::Continue(()),
