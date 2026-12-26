@@ -26,6 +26,7 @@ mod default_value;
 mod dml;
 mod dml_errors;
 mod flatten;
+mod functions;
 mod generic;
 pub mod grant;
 mod identifier_fn;
@@ -63,6 +64,10 @@ use sqlparser::ast::Statement;
 
 pub use ddl::duplicate_column;
 pub use default_value::EngineExpr;
+pub use functions::{
+    CALL, ITEM, LIKE_PATTERN, NO_WINDOW, UNKNOWN, WINDOW, WINDOW_ONLY, is_function,
+    unknown_function,
+};
 pub use generic::ObjectAlter;
 pub use identifier_fn::{Given, Named, resolve_identifiers};
 pub use limits::{is_large, stack_size};

@@ -133,9 +133,6 @@ Warehouses, account roles, users, and grants of roles, privileges and ownership 
 Most unsupported statements and functions fail with an error. Some SQL is accepted but behaves differently from Snowflake:
 
 - A transaction is not isolated: other sessions see its changes before it commits.
-- `REGEXP_LIKE` matches part of a string, where Snowflake needs the whole string to match.
-- `REGEXP_REPLACE` replaces only the first match.
-- `POSITION(a, b)` takes its arguments in the opposite order.
 
 [docs/coverage.md](docs/coverage.md) lists the state of every command and function, and [docs/compatibility.md](docs/compatibility.md) has more known differences. If you find one that isn't listed, please [open an issue](https://github.com/yusukensanta/snowmock/issues/new/choose).
 

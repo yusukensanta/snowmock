@@ -19,6 +19,9 @@ mod detect_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod format_tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod function_tests;
 mod gate;
 mod grant_exec;
 mod info_schema;
@@ -2236,6 +2239,7 @@ mod tests {
             ("set a = 'a\\\\'", "a\\"),
             ("set a = 'a\\\\''b'", "a\\'b"),
             ("set a = 'a\\\\$$b'", "a\\$$b"),
+            ("set a = 'a\\\\$'", "a\\$"),
         ] {
             run(&svc, &token, set);
             let out = run(&svc, &token, "select getvariable('A') || 'z', $a || 'z'");
@@ -4756,12 +4760,11 @@ mod tests {
         let out = run(
             &svc,
             &token,
-            "select current_timestamp(), now(), sysdate(), current_date()",
+            "select current_timestamp(), sysdate(), current_date()",
         );
         assert_eq!(
             out.rows,
             [vec![
-                ltz(later),
                 ltz(later),
                 Value::TimestampNtz(i128::from(later.as_micros()) * 1000),
                 day(later),
@@ -5882,7 +5885,7 @@ mod tests {
             ("split_part(u, ',', 1)", varchar(5)),
             ("split_part(s, ',', 2)", varchar(20)),
             ("regexp_replace(u, 'a', 'bb')", any),
-            ("regexp_replace(s, 'a', 'b', 'i')", any),
+            ("regexp_replace(s, 'a', 'b', 1, 0, 'i')", any),
             ("translate(u, 'a', 'b')", any),
             ("upper(reverse(u))", varchar(15)),
         ] {
@@ -8712,6 +8715,28 @@ mod tests {
             }
         );
         assert_eq!(scan("select count(*) from t").partitions_scanned, 3);
+        for (filter, scanned) in [
+            ("regexp_like(note, 'n[56]')", 3),
+            ("regexp_like(note, 'n5.*')", 1),
+            ("note rlike 'n1' or note = 'n6'", 2),
+            ("not regexp_like(note, 'n5')", 3),
+            ("ln(id) > 1 and id >= 5", 1),
+            ("position('n', note) = 1 and id < 3", 1),
+        ] {
+            let sql = format!("select id from t where {filter}");
+            assert_eq!(scan(&sql).partitions_scanned, scanned, "{filter}");
+        }
+        // A condition from a select list, also below a `NOT`.
+        for sql in [
+            "select id from (select id, id >= 5 and ln(id) > 1 b from t) where b",
+            "select id from (select id, id < 5 or ln(id) < 1 b from t) where not b",
+        ] {
+            assert_eq!(scan(sql).partitions_scanned, 1, "{sql}");
+        }
+        // A pattern that isn't valid fails, although no text starts like it.
+        let sql = "select id from t where regexp_like(note, 'qqq(')";
+        let failure = svc.execute(&token, sql).unwrap_err();
+        assert_eq!(failure.error.code, "100048");
         status(&svc, &token, "create table u (id int)");
         assert_eq!(
             scan("insert into u select id from t where id between 3 and 4").partitions_scanned,
@@ -9369,7 +9394,7 @@ mod tests {
                 assert_eq!(sorted(&svc, &token, &sql), [want], "{sql}");
             }
             let sql = format!("select dateadd(day, 1, d1) {from}");
-            assert_eq!(failure(&svc, &token, &sql).0, "002140", "{sql}");
+            assert_eq!(failure(&svc, &token, &sql).0, "002139", "{sql}");
         }
     }
 

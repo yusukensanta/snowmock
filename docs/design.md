@@ -132,7 +132,7 @@ Done when a query profile shows pruned partitions.
 ### M3 SQL breadth (#22) 🟡
 
 - ✅ Identifiers, `::`, `IFF`, `QUALIFY`, conditional functions, number types and arithmetic
-- 🟡 Functions: many string, numeric and window functions work, and some return wrong results (#384)
+- 🟡 Functions: many string, numeric and window functions work, and a few have other result types or lack argument forms (#384)
 - 🟡 Snowflake's error codes
 - ⬜ `DATEADD`, `DATEDIFF`, `TO_NUMBER`, `LISTAGG` and many other common functions
 - ✅ Format strings in `TO_CHAR`, `TO_DATE` and `TO_TIMESTAMP` (#355)

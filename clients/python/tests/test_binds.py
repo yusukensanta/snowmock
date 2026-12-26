@@ -124,3 +124,16 @@ def test_pyformat_values_stay_values(connect, setup, value):
         assert err.value.sqlstate == "0A000"
         cur.execute("insert into quotes values (3, %s)", (value,))
         assert cur.execute("select id, v from quotes where v = %s", (value,)).fetchall() == [(3, value)]
+        # A backslash in a pattern is plain text.
+        assert cur.execute("select id from quotes where v like %s", (value,)).fetchall() == [(3,)]
+
+
+@pytest.mark.parametrize("server_side", ["qmark"], indirect=True)
+def test_a_backslash_in_a_bound_pattern_is_text(server_side):
+    cur = server_side
+    for value, pattern, want in [
+        ("a\\b", "a\\b", True),
+        ("a%b", "a\\%b", False),
+        ("a\\xb", "a\\%b", True),
+    ]:
+        assert cur.execute("select ? like ?", (value, pattern)).fetchall() == [(want,)]
