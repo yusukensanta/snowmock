@@ -834,8 +834,18 @@ impl CatalogExec<'_> {
         if had_turn {
             self.take_turn();
         }
+        // It can also have changed between the read and now.
+        let name = &found.0;
+        let current = self
+            .store
+            .partitions((&name.database, &name.schema, &name.name))?;
+        let stale = waited
+            || !current
+                .iter()
+                .map(|p| &p.path)
+                .eq(found.1.partitions.iter().map(|p| &p.path));
         // One that is gone by now is written to nowhere.
-        let now = if waited {
+        let now = if stale {
             self.read_again(&found.0, &found.1.name, read)?
         } else {
             None
@@ -997,6 +1007,9 @@ impl CatalogExec<'_> {
             match how {
                 Rows::Replace => {
                     let read = read.as_deref();
+                    // Rows that are kept can be a COPY's, and the history that
+                    // names its files is emptied below.
+                    let last = last && self.store.loads(name)?.is_empty();
                     if !self.replace_read(name, read, parts, last)? {
                         return Ok(false);
                     }

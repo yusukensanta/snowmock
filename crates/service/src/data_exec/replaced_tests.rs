@@ -627,18 +627,18 @@ fn take_one_each_time(f: &Fixture, n: usize, last: usize) {
 }
 
 /// Has another session add a row every time a statement is about to write to
-/// `RACE_BUSY`, as often as `left` says.
-fn add_at_each_write(f: &Fixture, left: usize) {
+/// `table`, as often as `left` says.
+fn add_at_each_write(f: &Fixture, table: &'static str, left: usize) {
     let (other, next) = (f.other_session(), f.other_session());
     let change = move || {
-        other.then("insert into race_busy values (100)");
+        other.then(&format!("insert into {table} values (100)"));
         // The statement reads the table again before its next write.
         if left > 1 {
-            let again = move || add_at_each_write(&next, left - 1);
-            waiting_changes().insert("RACE_BUSY".into(), (0, Box::new(again)));
+            let again = move || add_at_each_write(&next, table, left - 1);
+            waiting_changes().insert(table.into(), (0, Box::new(again)));
         }
     };
-    waiting_changes().insert("RACE_BUSY".into(), (0, Box::new(change)));
+    waiting_changes().insert(table.into(), (0, Box::new(change)));
 }
 
 /// Rows that are added again and again don't make a statement fail (#573). It
@@ -654,7 +654,7 @@ fn a_statement_finishes_while_rows_are_added() {
         ),
     ] {
         let f = fixture("RACE_BUSY");
-        add_at_each_write(&f, 4 * CHANGE_ATTEMPTS);
+        add_at_each_write(&f, "RACE_BUSY", 4 * CHANGE_ATTEMPTS);
         f.then(sql);
         waiting_changes().remove("RACE_BUSY");
         let rows = ids(&f, "RACE_BUSY");
@@ -693,4 +693,19 @@ fn statements_that_change_one_table_wait_for_each_other() {
     let added = SESSIONS * TIMES;
     let expected = [1 + added, 2 + added].map(|id| vec![id.to_string()]);
     assert_eq!(ids(&f, "RACE_QUEUE"), expected);
+}
+
+/// An overwrite empties the load history, so it must not keep rows that a
+/// `COPY` added meanwhile: their file would be loaded a second time.
+#[test]
+fn an_overwrite_keeps_no_rows_whose_load_it_would_forget() {
+    let f = fixture("RACE_FORGET");
+    f.put("put file:///tmp/r.csv @s", "r.csv", "5\n");
+    f.then("copy into race_forget from @s");
+    add_at_each_write(&f, "RACE_FORGET", 4 * CHANGE_ATTEMPTS);
+    let sql = "insert overwrite into race_forget select id from race_forget where id < 100";
+    assert_eq!(f.error(sql).code, "SNOWMOCK-0500");
+    waiting_changes().remove("RACE_FORGET");
+    let done = Value::text("Copy executed with 0 files processed.");
+    assert_eq!(f.then("copy into race_forget from @s").rows, [[done]]);
 }
