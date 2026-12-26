@@ -1244,6 +1244,32 @@ impl CatalogExec<'_> {
         Ok(Output::status(SUCCESS))
     }
 
+    /// What an `ALTER TABLE` of a name that is no table does to a view as
+    /// Snowflake does it; `None` for anything else.
+    fn alter_view_as_table(
+        &mut self,
+        name: &ObjName,
+        [database, schema, table]: [&str; 3],
+        if_exists: bool,
+        changes: &[TableChange],
+    ) -> SfResult<Option<Output>> {
+        match changes {
+            [TableChange::ViewColumnComments(comments)] => {
+                let full = [database, schema, table].map(str::to_string);
+                self.comment_view_columns(full, if_exists, comments)
+                    .map(Some)
+            }
+            [TableChange::RenameTo(new)] if self.is_view(name, "ALTER TABLE")? => {
+                let (view, _) = object_types::by_name(&["VIEW"])
+                    .ok_or_else(|| SfError::internal("no type VIEW"))?;
+                let action = ObjectAlter::RenameTo(new.clone());
+                self.alter_object(view, name, String::new(), if_exists, action)
+                    .map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// `ALTER VIEW <v> ALTER COLUMN <c> COMMENT`, on the columns the view was
     /// created with.
     fn comment_view_columns(
@@ -1543,21 +1569,11 @@ impl CatalogExec<'_> {
         changes: Vec<TableChange>,
     ) -> SfResult<Output> {
         let (d, s, t) = self.resolve_table(name, "ALTER TABLE")?;
-        // What Snowflake also does to a view. Before the lock below, which
-        // those statements take themselves.
-        if self.store.table(&d, &s, &t)?.is_none() {
-            match changes.as_slice() {
-                [TableChange::ViewColumnComments(comments)] => {
-                    return self.comment_view_columns([d, s, t], if_exists, comments);
-                }
-                [TableChange::RenameTo(new)] if self.is_view(name, "ALTER TABLE")? => {
-                    let (view, _) = object_types::by_name(&["VIEW"])
-                        .ok_or_else(|| SfError::internal("no type VIEW"))?;
-                    let action = ObjectAlter::RenameTo(new.clone());
-                    return self.alter_object(view, name, String::new(), if_exists, action);
-                }
-                _ => {}
-            }
+        // Before the lock below, which these take themselves.
+        if self.store.table(&d, &s, &t)?.is_none()
+            && let Some(done) = self.alter_view_as_table(name, [&d, &s, &t], if_exists, &changes)?
+        {
+            return Ok(done);
         }
         // The table is read here and written back below. An INSERT that moved
         // an identity column's sequence in between would have its move undone.
