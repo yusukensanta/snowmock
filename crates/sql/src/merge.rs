@@ -48,6 +48,7 @@ use sqlparser::ast::{
     TableAlias, TableFactor, TableWithJoins, Value as AstValue, Visit, VisitMut, Visitor,
     VisitorMut, visit_expressions, visit_expressions_mut,
 };
+use sqlparser::tokenizer::{Location, Span};
 
 use crate::default_value::is_default;
 use crate::dml_errors::{self, Tokens};
@@ -892,6 +893,66 @@ fn changed(
     Ok(query)
 }
 
+/// Where an alias that snowmock added stands in the statement: nowhere.
+const ADDED: Span = Span {
+    start: Location {
+        line: u64::MAX,
+        column: 0,
+    },
+    end: Location {
+        line: u64::MAX,
+        column: 0,
+    },
+};
+
+/// `alias`, marked as one that snowmock gave a table, so that it stands for the
+/// table's full name too. A user's alias of the same name doesn't (#627).
+fn stands_for_table(alias: &Ident) -> Ident {
+    let mut alias = alias.clone();
+    alias.span = ADDED;
+    alias
+}
+
+/// Whether snowmock added `alias` ([`stands_for_table`]).
+pub(crate) fn is_added(alias: &Ident) -> bool {
+    alias.span == ADDED
+}
+
+/// Marks the aliases of the template that are the source's.
+struct StandsFor<'a>(&'a Ident);
+
+impl VisitorMut for StandsFor<'_> {
+    type Break = ();
+
+    fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        if let TableFactor::Table { alias: Some(a), .. }
+        | TableFactor::Derived { alias: Some(a), .. } = factor
+            && canon(&a.name) == canon(self.0)
+        {
+            a.name = stands_for_table(&a.name);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// The source of a `MERGE` with the alias `using`, and whether it is snowmock
+/// that added it.
+fn with_alias(source: &TableFactor, using: &Ident) -> (TableFactor, bool) {
+    let mut source = source.clone();
+    if let TableFactor::Table { alias, .. } | TableFactor::Derived { alias, .. } = &mut source
+        && alias.is_none()
+    {
+        *alias = Some(TableAlias {
+            explicit: true,
+            name: stands_for_table(using),
+            columns: Vec::new(),
+            at: None,
+        });
+        return (source, true);
+    }
+    (source, false)
+}
+
 /// The source query of a `MERGE`.
 fn merged(
     target: &Ident,
@@ -899,6 +960,7 @@ fn merged(
     source: &TableFactor,
     on: &Expr,
     clauses: &[Clause],
+    stands_for_source: bool,
 ) -> SfResult<Query> {
     let mut slots = Slots::default();
     let inserts = clauses.iter().any(|c| !c.matched);
@@ -980,6 +1042,10 @@ fn merged(
          FROM {target_table} {join} JOIN (SELECT *{inner} FROM ({found}) AS {using}) AS {using} \
          ON {target}.\"{ROW_NUMBER}\" = {using}.\"__SNOWMOCK_MATCH\""
     ))?;
+    // Before the statement's own parts go in: these aliases are all the template's.
+    if stands_for_source {
+        let _ = VisitMut::visit(&mut query, &mut StandsFor(using));
+    }
     let _ = VisitMut::visit(&mut query, &mut slots);
     let _ = VisitMut::visit(
         &mut query,
@@ -1272,21 +1338,10 @@ impl Parts {
             query
         } else {
             let using = source_qualifier(self.source()?)?;
-            let mut source = self.source()?.clone();
-            if let TableFactor::Table { alias, .. } | TableFactor::Derived { alias, .. } =
-                &mut source
-                && alias.is_none()
-            {
-                *alias = Some(TableAlias {
-                    explicit: true,
-                    name: using.clone(),
-                    columns: Vec::new(),
-                    at: None,
-                });
-            }
+            let (source, added) = with_alias(self.source()?, &using);
             let on = self.on.ok_or_else(broken)?;
             check_repeated(&clauses, &on, &source, &using)?;
-            merged(&target, &using, &source, &on, &clauses)?
+            merged(&target, &using, &source, &on, &clauses, added)?
         };
         Ok(Compiled::Merge(Box::new(Merge {
             statement: kind,
