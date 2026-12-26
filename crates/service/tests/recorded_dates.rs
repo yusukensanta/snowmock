@@ -552,3 +552,56 @@ fn time_slice_weeks() {
         }
     }
 }
+
+/// A difference of two columns compared with an `INTERVAL`, as a filter.
+#[test]
+fn differences_compared_with_an_interval() {
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create table t (id int, a timestamp_ntz, b timestamp_ntz)",
+        "insert into t values (1, '2024-03-01 10:00:00', '2024-02-28 10:00:00'), \
+         (2, '2024-02-28 11:00:00', '2024-02-28 10:00:00'), (3, null, '2024-02-28 10:00:00')",
+    ] {
+        column(&svc, &token, sql);
+    }
+    for (filter, want) in [
+        ("a - b > interval '47' hour", vec!["1"]),
+        ("a - b > interval '48' hour", vec![]),
+        ("a - b <= interval '1' hour", vec!["2"]),
+        ("interval '1' day < a - b", vec!["1"]),
+        (
+            "a - b between interval '1' hour and interval '1' day",
+            vec!["2"],
+        ),
+        (
+            "a - b not between interval '1' hour and interval '1' day",
+            vec!["1"],
+        ),
+    ] {
+        let sql = format!("select id::varchar from t where {filter} order by id");
+        assert_eq!(column(&svc, &token, &sql), want, "{filter}");
+    }
+}
+
+/// What the comparison doesn't take: a sum of differences, which could wrap, and
+/// a value that changes each time it is read.
+#[test]
+fn differences_that_are_not_compared() {
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create sequence s",
+        "create table t (a timestamp_ntz)",
+    ] {
+        column(&svc, &token, sql);
+    }
+    for sql in [
+        "select sum(a - a) > interval '0' day from t",
+        "select d > interval '1' day from (select a - a d from t)",
+        "select dateadd(day, s.nextval, a) - a between interval '1' day and interval '2' day from t",
+    ] {
+        let error = svc.execute(&token, sql).err().unwrap().error;
+        assert_eq!(error.code, "SNOWMOCK-0001", "{sql}: {error}");
+    }
+}
