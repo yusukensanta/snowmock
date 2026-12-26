@@ -1,0 +1,219 @@
+> CREATE OR REPLACE TABLE ~d (id INT, d DATE, x INT)
+ok
+
+> INSERT INTO ~d VALUES (1, '2024-01-05', 1), (2, '2024-07-01', 2), (3, '2023-03-01', 3)
+[{"#rows inserted":3}]
+
+> SELECT EXTRACT(YEAR FROM d) y, COUNT(*) c FROM ~d GROUP BY YEAR(d) ORDER BY 1
+[{"C":1,"Y":2023},{"C":2,"Y":2024}]
+
+> SELECT YEAR(d) y, COUNT(*) c FROM ~d GROUP BY EXTRACT(YEAR FROM d) ORDER BY 1
+[{"C":1,"Y":2023},{"C":2,"Y":2024}]
+
+> SELECT DATE_PART(year, d) y, COUNT(*) c FROM ~d GROUP BY YEAR(d) ORDER BY 1
+[{"C":1,"Y":2023},{"C":2,"Y":2024}]
+
+> SELECT x + 1 y, COUNT(*) c FROM ~d GROUP BY 1 + x ORDER BY 1
+ERR 1104 42601 SQL compilation error: error line 1 at position 7
+'D.X' in select clause is neither an aggregate nor in the group by clause.
+
+> SELECT x::VARCHAR y, COUNT(*) c FROM ~d GROUP BY TO_VARCHAR(x) ORDER BY 1
+[{"C":1,"Y":"1"},{"C":1,"Y":"2"},{"C":1,"Y":"3"}]
+
+> SELECT NVL(x, 0) y, COUNT(*) c FROM ~d GROUP BY IFNULL(x, 0) ORDER BY 1
+ERR 1104 42601 SQL compilation error: error line 1 at position 11
+'D.X' in select clause is neither an aggregate nor in the group by clause.
+snowmock: [{"C":1,"Y":1},{"C":1,"Y":2},{"C":1,"Y":3}]
+
+> CREATE OR REPLACE TABLE ~g1 (id INT, x INT, d DATE, ts TIMESTAMP_NTZ)
+ok
+
+> INSERT INTO ~g1 VALUES (1, 10, '2024-01-05', '2024-01-05 10:20:30'), (2, 20, '2024-07-01', '2024-07-01 11:00:00'), (2, 30, '2023-03-01', '2023-03-01 00:00:00'), (NULL, 40, NULL, NULL)
+[{"#rows inserted":4}]
+
+> CREATE OR REPLACE TABLE ~g2 (id VARCHAR, y INT)
+ok
+
+> INSERT INTO ~g2 VALUES ('1', 1), ('01', 2), ('2', 3), (NULL, 4)
+[{"#rows inserted":4}]
+
+> CREATE OR REPLACE TABLE ~g3 (id INT, z INT)
+ok
+
+> INSERT INTO ~g3 VALUES (1, 1), (1, 2), (2, 3), (5, 5), (NULL, 6)
+[{"#rows inserted":5}]
+
+> SELECT b.id, COUNT(*) c FROM ~g1 a JOIN ~g2 b USING (id) GROUP BY id ORDER BY 1
+[{"C":2,"ID":1},{"C":2,"ID":2}]
+
+> SELECT a.id, b.id AS bid, COUNT(*) c FROM ~g1 a JOIN ~g2 b USING (id) GROUP BY id ORDER BY 1
+[{"BID":1,"C":2,"ID":1},{"BID":2,"C":2,"ID":2}]
+
+> SELECT id, COUNT(*) c FROM ~g1 a JOIN ~g2 b USING (id) GROUP BY b.id ORDER BY 1
+[{"C":2,"ID":1},{"C":2,"ID":2}]
+
+> SELECT a.id, COUNT(*) c FROM ~g1 a JOIN ~g2 b USING (id) GROUP BY b.id ORDER BY 1
+[{"C":2,"ID":1},{"C":2,"ID":2}]
+
+> SELECT b.id, COUNT(*) c FROM ~g1 a JOIN ~g3 b USING (id) GROUP BY a.id ORDER BY 1
+[{"C":2,"ID":1},{"C":2,"ID":2}]
+
+> SELECT b.id + 1 AS n, COUNT(*) c FROM ~g1 a JOIN ~g3 b USING (id) GROUP BY id ORDER BY 1
+[{"C":2,"N":2},{"C":2,"N":3}]
+
+> SELECT id, COUNT(*) c FROM ~g1 a JOIN ~g3 b USING (id) GROUP BY id HAVING b.id > 1 ORDER BY b.id
+[{"C":2,"ID":2}]
+
+> SELECT a.id, COUNT(*) c FROM ~g1 a LEFT JOIN ~g3 b USING (id) GROUP BY id ORDER BY 1
+[{"C":2,"ID":1},{"C":2,"ID":2},{"C":1,"ID":null}]
+
+> SELECT b.id, COUNT(*) c FROM ~g1 a RIGHT JOIN ~g3 b USING (id) GROUP BY id ORDER BY 1
+[{"C":2,"ID":1},{"C":2,"ID":2},{"C":1,"ID":5},{"C":1,"ID":null}]
+
+> SELECT a.id, COUNT(*) c FROM ~g1 a RIGHT JOIN ~g3 b USING (id) GROUP BY id ORDER BY 1
+ERR 1104 42601 SQL compilation error: error line 1 at position 7
+'SYS_VW.ID_0' in select clause is neither an aggregate nor in the group by clause.
+snowmock: ERR 1104 42601 SQL compilation error: error line 0 at position -1
+'A.ID' in select clause is neither an aggregate nor in the group by clause.
+
+> SELECT a.id, COUNT(*) c FROM ~g1 a FULL JOIN ~g3 b USING (id) GROUP BY id ORDER BY 1
+ERR 1104 42601 SQL compilation error: error line 1 at position 7
+'SYS_VW.ID_0' in select clause is neither an aggregate nor in the group by clause.
+snowmock: ERR 1104 42601 SQL compilation error: error line 0 at position -1
+'A.ID' in select clause is neither an aggregate nor in the group by clause.
+
+> SELECT b.id, COUNT(*) c FROM ~g1 a NATURAL JOIN ~g3 b GROUP BY id ORDER BY 1
+[{"C":2,"ID":1},{"C":2,"ID":2}]
+
+> SELECT c.id, COUNT(*) c FROM ~g1 a JOIN ~g3 b USING (id) JOIN ~g2 c USING (id) GROUP BY id ORDER BY 1
+[{"C":4,"ID":1},{"C":2,"ID":2}]
+
+> SELECT b.id, SUM(x) OVER (PARTITION BY id) s FROM ~g1 a JOIN ~g3 b USING (id) ORDER BY 1, 2
+[{"ID":1,"S":20},{"ID":1,"S":20},{"ID":2,"S":50},{"ID":2,"S":50}]
+
+> SELECT EXTRACT(YEAR FROM d) y, COUNT(*) c FROM ~g1 GROUP BY YEAR(d) ORDER BY 1
+[{"C":1,"Y":2023},{"C":2,"Y":2024},{"C":1,"Y":null}]
+
+> SELECT YEAR(d) y, COUNT(*) c FROM ~g1 GROUP BY DATE_PART('year', d) ORDER BY 1
+[{"C":1,"Y":2023},{"C":2,"Y":2024},{"C":1,"Y":null}]
+
+> SELECT DATE_PART(yy, d) y, COUNT(*) c FROM ~g1 GROUP BY DATE_PART(year, d) ORDER BY 1
+[{"C":1,"Y":2023},{"C":2,"Y":2024},{"C":1,"Y":null}]
+
+> SELECT MONTH(d) y, COUNT(*) c FROM ~g1 GROUP BY EXTRACT(month FROM d) ORDER BY 1
+[{"C":1,"Y":1},{"C":1,"Y":3},{"C":1,"Y":7},{"C":1,"Y":null}]
+
+> SELECT DAY(d) y, COUNT(*) c FROM ~g1 GROUP BY DAYOFMONTH(d) ORDER BY 1
+[{"C":2,"Y":1},{"C":1,"Y":5},{"C":1,"Y":null}]
+
+> SELECT DAY(d) y, COUNT(*) c FROM ~g1 GROUP BY EXTRACT(day FROM d) ORDER BY 1
+[{"C":2,"Y":1},{"C":1,"Y":5},{"C":1,"Y":null}]
+
+> SELECT HOUR(ts) y, COUNT(*) c FROM ~g1 GROUP BY EXTRACT(hour FROM ts) ORDER BY 1
+[{"C":1,"Y":0},{"C":1,"Y":10},{"C":1,"Y":11},{"C":1,"Y":null}]
+
+> SELECT MINUTE(ts) y, COUNT(*) c FROM ~g1 GROUP BY DATE_PART(minute, ts) ORDER BY 1
+[{"C":2,"Y":0},{"C":1,"Y":20},{"C":1,"Y":null}]
+
+> SELECT QUARTER(d) y, COUNT(*) c FROM ~g1 GROUP BY DATE_PART(quarter, d) ORDER BY 1
+[{"C":2,"Y":1},{"C":1,"Y":3},{"C":1,"Y":null}]
+
+> SELECT DAYOFWEEK(d) y, COUNT(*) c FROM ~g1 GROUP BY DATE_PART(dayofweek, d) ORDER BY 1
+[{"C":1,"Y":1},{"C":1,"Y":3},{"C":1,"Y":5},{"C":1,"Y":null}]
+
+> SELECT DAYOFYEAR(d) y, COUNT(*) c FROM ~g1 GROUP BY DATE_PART(dayofyear, d) ORDER BY 1
+[{"C":1,"Y":5},{"C":1,"Y":60},{"C":1,"Y":183},{"C":1,"Y":null}]
+
+> SELECT WEEKISO(d) y, COUNT(*) c FROM ~g1 GROUP BY DATE_PART(weekiso, d) ORDER BY 1
+[{"C":1,"Y":1},{"C":1,"Y":9},{"C":1,"Y":27},{"C":1,"Y":null}]
+
+> SELECT DATE_TRUNC('month', d) y, COUNT(*) c FROM ~g1 GROUP BY DATE_TRUNC(month, d) ORDER BY 1
+[{"C":1,"Y":"2023-03-01"},{"C":1,"Y":"2024-01-01"},{"C":1,"Y":"2024-07-01"},{"C":1,"Y":null}]
+
+> SELECT DATE_TRUNC('month', d) y, COUNT(*) c FROM ~g1 GROUP BY TRUNC(d, 'month') ORDER BY 1
+[{"C":1,"Y":"2023-03-01"},{"C":1,"Y":"2024-01-01"},{"C":1,"Y":"2024-07-01"},{"C":1,"Y":null}]
+
+> SELECT TO_DATE(ts) y, COUNT(*) c FROM ~g1 GROUP BY ts::DATE ORDER BY 1
+[{"C":1,"Y":"2023-03-01"},{"C":1,"Y":"2024-01-05"},{"C":1,"Y":"2024-07-01"},{"C":1,"Y":null}]
+
+> SELECT DATE(ts) y, COUNT(*) c FROM ~g1 GROUP BY CAST(ts AS DATE) ORDER BY 1
+[{"C":1,"Y":"2023-03-01"},{"C":1,"Y":"2024-01-05"},{"C":1,"Y":"2024-07-01"},{"C":1,"Y":null}]
+
+> SELECT TO_CHAR(x) y, COUNT(*) c FROM ~g1 GROUP BY x::VARCHAR ORDER BY 1
+[{"C":1,"Y":"10"},{"C":1,"Y":"20"},{"C":1,"Y":"30"},{"C":1,"Y":"40"}]
+
+> SELECT YEAR(d) + 1 y, COUNT(*) c FROM ~g1 GROUP BY EXTRACT(YEAR FROM d) ORDER BY 1
+[{"C":1,"Y":2024},{"C":2,"Y":2025},{"C":1,"Y":null}]
+
+> SELECT YEAR(d) y, COUNT(*) c FROM ~g1 GROUP BY YEAR(d) HAVING EXTRACT(YEAR FROM d) > 2023 ORDER BY DATE_PART(year, d)
+[{"C":2,"Y":2024}]
+
+> SELECT YEAR(d) y, COUNT(*) c FROM ~g1 GROUP BY YEAR(ts) ORDER BY 1
+ERR 1104 42601 SQL compilation error: error line 1 at position 12
+'G1.D' in select clause is neither an aggregate nor in the group by clause.
+
+> SELECT NVL(x, 0) y, COUNT(*) c FROM ~g1 GROUP BY COALESCE(x, 0) ORDER BY 1
+ERR 1104 42601 SQL compilation error: error line 1 at position 11
+'G1.X' in select clause is neither an aggregate nor in the group by clause.
+
+> SELECT CEIL(x) y, COUNT(*) c FROM ~g1 GROUP BY CEIL(x, 0) ORDER BY 1
+ERR 1104 42601 SQL compilation error: error line 1 at position 12
+'G1.X' in select clause is neither an aggregate nor in the group by clause.
+
+> SELECT SUBSTR('abc' || x, 1, 2) y, COUNT(*) c FROM ~g1 GROUP BY SUBSTRING('abc' || x, 1, 2) ORDER BY 1
+ERR 1104 42601 SQL compilation error: error line 1 at position 23
+'G1.X' in select clause is neither an aggregate nor in the group by clause.
+snowmock: [{"C":4,"Y":"ab"}]
+
+> SELECT CONCAT('a', x) y, COUNT(*) c FROM ~g1 GROUP BY 'a' || x ORDER BY 1
+ERR 1104 42601 SQL compilation error: error line 1 at position 19
+'G1.X' in select clause is neither an aggregate nor in the group by clause.
+
+> SELECT b.*, COUNT(*) c FROM ~g1 a JOIN ~g3 b USING (id) GROUP BY b.id, b.z ORDER BY z
+[{"C":1,"ID":1,"Z":1},{"C":1,"ID":1,"Z":2},{"C":2,"ID":2,"Z":3}]
+
+> SELECT b.id, GROUPING(b.id) g, COUNT(*) c FROM ~g1 a JOIN ~g3 b USING (id) GROUP BY ROLLUP(b.id) ORDER BY 1
+[{"C":2,"G":0,"ID":1},{"C":2,"G":0,"ID":2},{"C":4,"G":1,"ID":null}]
+
+> SELECT b.id, (SELECT MAX(m.y) FROM ~g2 m WHERE m.id = b.id) s, COUNT(*) c FROM ~g1 a JOIN ~g3 b USING (id) GROUP BY b.id ORDER BY 1
+[{"C":2,"ID":1,"S":2},{"C":2,"ID":2,"S":3}]
+
+> SELECT b.id, COUNT(*) c FROM ~g2 a JOIN ~g1 b USING (id) GROUP BY b.id ORDER BY 1
+[{"C":1,"ID":"01"},{"C":1,"ID":"1"},{"C":2,"ID":"2"}]
+
+> SELECT a.id, COUNT(*) c FROM ~g2 a JOIN ~g1 b USING (id) GROUP BY a.id ORDER BY 1
+[{"C":1,"ID":"01"},{"C":1,"ID":"1"},{"C":2,"ID":"2"}]
+
+> SELECT id, COUNT(*) c FROM ~g2 a JOIN ~g1 b USING (id) GROUP BY id ORDER BY 1
+[{"C":1,"ID":"01"},{"C":1,"ID":"1"},{"C":2,"ID":"2"}]
+
+> SELECT a.id, b.id bid, COUNT(*) c FROM ~g1 a JOIN ~g3 b USING (id) GROUP BY ROLLUP(a.id, b.id) ORDER BY 1, 2, 3
+[{"BID":1,"C":2,"ID":1},{"BID":1,"C":2,"ID":1},{"BID":2,"C":2,"ID":2},{"BID":2,"C":2,"ID":2},{"BID":null,"C":4,"ID":null}]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT a.id, b.id bid, COUNT(*) c FROM ~g1 a JOIN ~g3 b USING (id) GROUP BY GROUPING SETS ((a.id), (b.id)) ORDER BY 1, 2, 3
+[{"BID":1,"C":2,"ID":1},{"BID":1,"C":2,"ID":1},{"BID":2,"C":2,"ID":2},{"BID":2,"C":2,"ID":2}]
+
+> SELECT c.id, COUNT(*) n FROM ~g1 a JOIN (~g3 b JOIN ~g2 c USING (id)) USING (id) GROUP BY id ORDER BY 1
+[{"ID":1,"N":4},{"ID":2,"N":2}]
+
+> SELECT LENGTH(b.id) l, COUNT(*) c FROM ~g1 a JOIN ~g2 b USING (id) GROUP BY LENGTH(b.id) ORDER BY 1
+[{"C":4,"L":1}]
+
+> SELECT b.id, COUNT(*) c FROM ~g1 a JOIN ~g2 b USING (id) GROUP BY b.id ORDER BY 1
+[{"C":2,"ID":1},{"C":2,"ID":2}]
+
+> SELECT id, MAX(b.id) m, MIN(LENGTH(b.id)) n FROM ~g1 a JOIN ~g2 b USING (id) GROUP BY id ORDER BY 1
+[{"ID":1,"M":1,"N":1},{"ID":2,"M":2,"N":1}]
+
+> SELECT b.id, a.x, b.y FROM ~g1 a JOIN ~g2 b USING (id) ORDER BY b.y, a.x
+[{"ID":1,"X":10,"Y":1},{"ID":1,"X":10,"Y":2},{"ID":2,"X":20,"Y":3},{"ID":2,"X":30,"Y":3}]
+
+> SELECT LENGTH(b.id) l FROM ~g1 a JOIN ~g2 b USING (id) ORDER BY 1
+[{"L":1},{"L":1},{"L":1},{"L":1}]
+
+> SELECT b.id, (SELECT MAX(a.x) FROM ~g1 a WHERE a.id = b.id) s FROM ~g1 a JOIN ~g3 b USING (id) GROUP BY b.id ORDER BY 1
+[{"ID":1,"S":10},{"ID":2,"S":30}]
+
+> SELECT b.id, (SELECT MAX(IFF(m.x > 10, m.x, 0)) FROM ~g1 m WHERE m.id = b.id) s FROM ~g1 a JOIN ~g3 b USING (id) GROUP BY id ORDER BY 1
+[{"ID":1,"S":0},{"ID":2,"S":30}]

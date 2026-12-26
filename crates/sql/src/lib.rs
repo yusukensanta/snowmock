@@ -21,6 +21,7 @@
 
 mod aggregates;
 mod aliases;
+mod alter_actions;
 mod ambiguous;
 mod cluster;
 mod comment;
@@ -42,9 +43,11 @@ mod limits;
 mod marked;
 mod merge;
 pub mod names;
+mod one_key;
 mod placeholder;
 mod print;
 mod query;
+mod results;
 mod select;
 mod sequence;
 mod session;
@@ -73,7 +76,7 @@ pub use cluster::{ClusterKey, KeyColumn, TableOptions};
 pub use ddl::duplicate_column;
 pub use default_value::EngineExpr;
 pub use functions::{
-    CALL, ITEM, LIKE_PATTERN, NO_WINDOW, UNKNOWN, WINDOW, WINDOW_ONLY, is_function,
+    CALL, ITEM, LIKE_ESCAPE, LIKE_PATTERN, NO_WINDOW, UNKNOWN, WINDOW, WINDOW_ONLY, is_function,
     unknown_function,
 };
 pub use generic::ObjectAlter;
@@ -84,11 +87,13 @@ pub use limits::{is_large, stack_size};
 pub use marked::mark_arguments;
 pub use merge::{ByName, Merge, MergeClause, MergeStatement, ROW_NUMBER, TARGET};
 pub use names::ObjName;
+pub use one_key::written_names;
 pub use placeholder::Placeholder;
 pub use query::{
     BindLiteral, CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH, ColumnsOf, LIST_CELL, SqlQuery,
     VariableRef, column_name, engine_expr, string_constant,
 };
+pub use results::Results;
 pub use sequence::{
     NEXTVAL_FUNCTION, Relation, SequenceName, default_reference, engine_expr_with_sequences,
     expr_sequences, nextval_call,
@@ -238,6 +243,8 @@ pub enum TableChange {
     SetComment(Option<String>),
     /// `ALTER [COLUMN] <c> COMMENT '…' [, …]`, or `COMMENT ON COLUMN`.
     CommentColumns(Vec<ColumnComment>),
+    /// The same as `ALTER VIEW` has it, which changes a view or a table.
+    ViewColumnComments(Vec<ColumnComment>),
     /// `CLUSTER BY (...)`.
     ClusterBy(ClusterKey),
     /// `DROP CLUSTERING KEY`.
@@ -827,7 +834,8 @@ fn insert_statement(insert: sqlparser::ast::Insert, sql: &str) -> SfResult<Compi
 pub(crate) fn check_functions(tree: &impl sqlparser::ast::Visit) -> SfResult<()> {
     flatten::check(tree)?;
     getnextval::check(tree)?;
-    aggregates::check(tree)
+    aggregates::check(tree)?;
+    results::check(tree)
 }
 
 pub(crate) fn not_supported(stmt: &impl std::fmt::Display) -> SfError {
@@ -1490,10 +1498,7 @@ mod tests {
     fn secure_is_set_and_unset() {
         for (sql, action) in [
             ("alter view v set secure", ObjectAlter::Secure(true)),
-            (
-                "alter view if exists v unset secure",
-                ObjectAlter::Secure(false),
-            ),
+            ("alter view v unset secure", ObjectAlter::Secure(false)),
             (
                 "alter function f(int) set secure",
                 ObjectAlter::Secure(true),

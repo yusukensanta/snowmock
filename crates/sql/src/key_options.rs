@@ -42,9 +42,14 @@ pub(crate) enum Kind {
     Foreign,
 }
 
-/// The options of the keys of a statement, by kind and place.
+/// The options of the keys of a statement, by kind and place, and what else of
+/// its text the parser doesn't keep.
 #[derive(Debug, Default)]
-pub(crate) struct Written(Vec<(Kind, Location, KeyOptions)>);
+pub(crate) struct Written {
+    keys: Vec<(Kind, Location, KeyOptions)>,
+    /// Where the dropped columns are that have an `IF EXISTS` of their own.
+    pub(crate) optional: Vec<Location>,
+}
 
 impl Written {
     /// Those of the key of `kind` whose first column is `column`. A column can
@@ -52,7 +57,7 @@ impl Written {
     pub(crate) fn of(&self, kind: Kind, column: Option<&Ident>, before: usize) -> KeyOptions {
         let at = column.map(|c| c.span.start);
         let here = |(k, l, _): &&(Kind, Location, KeyOptions)| *k == kind && Some(*l) == at;
-        let found = self.0.iter().filter(here).nth(before);
+        let found = self.keys.iter().filter(here).nth(before);
         found.map(|(_, _, o)| o.clone()).unwrap_or_default()
     }
 }
@@ -273,16 +278,8 @@ fn find_elements(reader: &mut Reader<'_>) -> bool {
     if reader.eat(&["ALTER", "TABLE"]) {
         reader.eat(&["IF", "EXISTS"]);
         reader.skip_name();
-        // The first change can be another one, `DROP CONSTRAINT k, ADD …`.
-        while !reader.is(0, "ADD") {
-            while !matches!(reader.token(0), Some(Token::Comma)) {
-                match reader.token(0) {
-                    None => return false,
-                    Some(Token::LParen) => reader.skip_brackets(),
-                    Some(_) => reader.pos += 1,
-                }
-            }
-            reader.pos += 1;
+        if !reader.is(0, "ADD") {
+            return false;
         }
         skip_add(reader);
         return true;
@@ -376,7 +373,9 @@ fn element(
         let from = reader.pos;
         let options = reader.options(*kind, true)?;
         out.push((from, reader.pos));
-        written.0.extend(place.map(|place| (*kind, place, options)));
+        written
+            .keys
+            .extend(place.map(|place| (*kind, place, options)));
         return Ok(());
     }
     // A column: its name, its type and what is behind them.
@@ -411,7 +410,9 @@ fn element(
         let from = reader.pos;
         let options = reader.options(kind, false)?;
         out.push((from, reader.pos));
-        written.0.extend(place.map(|place| (kind, place, options)));
+        written
+            .keys
+            .extend(place.map(|place| (kind, place, options)));
     }
     Ok(())
 }
@@ -488,7 +489,7 @@ mod tests {
                 format!("create table t (a int, unique (a) {written})"),
                 format!("create table t (a int primary key {written})"),
                 format!("alter table t add constraint k unique (a) {written}"),
-                format!("alter table s.t add column a int unique {written}, add column b int"),
+                format!("alter table s.t add column a int unique {written}, b int"),
             ] {
                 assert_eq!(keys(&sql)[0].options.kept, kept, "{sql}");
             }
@@ -514,11 +515,10 @@ mod tests {
         // Recorded 2026-12-26.
         let sql = "create table t (a int, unique (a) comment $$it's$$ rely)";
         assert_eq!(options(sql), "A:RELY:it's");
-        let sql = "alter table t drop constraint k, add foreign key (a) references p (id) \
-                   on delete cascade, add b int unique rely";
-        assert_eq!(options(sql), "-A:: B:RELY:");
-        let sql = "alter table t drop constraint add, add b int unique enable";
-        assert_eq!(options(sql), "-B::");
+        let sql = "alter table t add foreign key (a) references p (id) on delete cascade";
+        assert_eq!(options(sql), "-A::");
+        let sql = "alter table t add b int unique rely, c int unique enable";
+        assert_eq!(options(sql), "B:RELY: -C::");
         let sql = "create table t (x int, add int primary key rely, column int unique enable)";
         assert_eq!(options(sql), "ADD:RELY: -COLUMN::");
         for sql in [

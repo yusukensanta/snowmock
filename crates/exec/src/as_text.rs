@@ -54,7 +54,7 @@ use crate::ltz::{self, input_schema, map_named};
 use crate::session_formats::{OWN_TEXT, SessionFormats};
 use crate::{
     ColumnSpec, StatementTime, assign, detect, plan_widths, sf_type_of, sized, timestamp_tz,
-    variant,
+    to_boolean, variant,
 };
 
 const DAY: i128 = 86_400_000_000_000;
@@ -529,6 +529,16 @@ fn no_implied_cast(expr: &Expr, schema: &DFSchema) -> Result<()> {
 /// `expr` with its casts to text replaced.
 fn rewrite(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     expr.transform_up(|e| {
+        // The engine's cast of a text to a boolean takes a part of a word too.
+        let e = match e {
+            Expr::Cast(c) if says_boolean(&c.expr, c.field.data_type(), schema)? => {
+                return Ok(Transformed::yes(to_boolean::cast_words(*c.expr, false)?));
+            }
+            Expr::TryCast(c) if says_boolean(&c.expr, c.field.data_type(), schema)? => {
+                return Ok(Transformed::yes(to_boolean::cast_words(*c.expr, true)?));
+            }
+            e => e,
+        };
         let (value, to) = match e {
             Expr::Cast(c) if is_ours(&c.expr, c.field.data_type(), schema)? => (c.expr, c.field),
             Expr::TryCast(c) if is_ours(&c.expr, c.field.data_type(), schema)? => (c.expr, c.field),
@@ -541,6 +551,10 @@ fn rewrite(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
             Expr::Cast(Cast::new(Box::new(text), to.data_type().clone()))
         }))
     })
+}
+
+fn says_boolean(value: &Expr, to: &DataType, schema: &DFSchema) -> Result<bool> {
+    Ok(*to == DataType::Boolean && value.get_type(schema)?.is_string())
 }
 
 fn is_ours(value: &Expr, to: &DataType, schema: &DFSchema) -> Result<bool> {

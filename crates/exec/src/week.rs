@@ -552,7 +552,7 @@ mod tests {
                     let d = format!("CAST('{d}' AS DATE)");
                     let sql = format!(
                         "SELECT dayofweek({d}), week({d}), yearofweek({d}), \
-                         date_trunc('week', {d})::VARCHAR AS \"T\", weekofyear({d}), trunc({d}, 'week')::VARCHAR AS \"U\""
+                         date_trunc('week', {d})::VARCHAR AS \"T\", weekofyear({d}) AS b, trunc({d}, 'week')::VARCHAR AS \"U\""
                     );
                     let (r, _) = row(&sql, time(week_start, policy));
                     assert_eq!(r[4], r[1], "WEEKOFYEAR is WEEK");

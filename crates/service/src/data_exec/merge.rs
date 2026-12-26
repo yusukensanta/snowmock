@@ -266,8 +266,10 @@ impl CatalogExec<'_> {
             });
         // Another statement can change the table while this one computes its
         // next version from the one it read. Then this one starts again.
-        let mut found = self.changed_table(merge)?;
-        for _ in 0..CHANGE_ATTEMPTS {
+        let found = self.changed_table(merge)?;
+        let again = |name: &_| self.table_input(name, action);
+        let (mut found, _held) = self.hold_table(found, again)?;
+        for attempt in 1..=CHANGE_ATTEMPTS {
             let (target, input) = &found;
             let merge = self.named(merge, &found)?;
             let first = first_value(target);
@@ -293,8 +295,9 @@ impl CatalogExec<'_> {
             )?;
             let parts = self.catalog_partitions(merged.partitions.clone());
             let replaced = self.if_still_there(target, |name| {
-                let replaced = merged.changed() == 0
-                    || self.store.replace_partitions(name, Some(&read), parts)?;
+                let last = attempt == CHANGE_ATTEMPTS;
+                let replaced =
+                    merged.changed() == 0 || self.replace_read(name, Some(&read), parts, last)?;
                 if replaced {
                     self.store.touch_table(name, self.now)?;
                 }

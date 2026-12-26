@@ -6,9 +6,9 @@ use std::sync::LazyLock;
 
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
-    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectNamePart, Select,
-    SelectItem, UnaryOperator, Value, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowType,
-    visit_expressions,
+    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, Ident,
+    NullTreatment, ObjectNamePart, Select, SelectItem, UnaryOperator, Value, WindowFrame,
+    WindowFrameBound, WindowFrameUnits, WindowType, visit_expressions,
 };
 
 /// The function that a call becomes that Snowflake refuses for its name. The first
@@ -40,6 +40,11 @@ pub const WINDOW_ONLY: [&str; 8] = [
 /// The pattern of a `LIKE` that isn't a constant. The engine crate makes a call of
 /// `REPLACE` of it that doubles its backslashes, if it is a string.
 pub const LIKE_PATTERN: &str = "snowmock_like_pattern";
+
+/// The pattern of a `LIKE` with an escape character other than the backslash,
+/// and that character. The engine crate writes the pattern with the backslash,
+/// which is the engine's only escape character.
+pub const LIKE_ESCAPE: &str = "snowmock_like_escape";
 
 /// The list of Snowflake's functions.
 const REGISTRY: &str = include_str!("../../../registry/features.yaml");
@@ -238,6 +243,38 @@ pub(crate) fn regexp_operator(expr: &mut Expr) {
     };
 }
 
+/// Writes the `pattern` of a `LIKE` for the engine, and takes its `ESCAPE` away
+/// where the engine can't have it.
+pub(crate) fn like_pattern(pattern: &mut Expr, escape_char: &mut Option<Box<Expr>>) {
+    let Some(escape) = escape_char else {
+        plain_backslashes(pattern);
+        return;
+    };
+    // Snowflake takes a constant only; a column is left for the engine to refuse.
+    let Expr::Value(value) = escape.as_ref() else {
+        return;
+    };
+    if matches!(&value.value, Value::SingleQuotedString(c) if c == r"\") {
+        return;
+    }
+    escaped_pattern(pattern, escape);
+    *escape_char = None;
+}
+
+/// Makes `pattern`, or each pattern of a `LIKE ANY`, a call of [`LIKE_ESCAPE`].
+fn escaped_pattern(pattern: &mut Expr, escape: &Expr) {
+    match pattern {
+        Expr::Nested(inner) => escaped_pattern(inner, escape),
+        Expr::Tuple(patterns) => patterns
+            .iter_mut()
+            .for_each(|pattern| escaped_pattern(pattern, escape)),
+        _ => {
+            let source = std::mem::replace(pattern, Expr::value(Value::Null));
+            *pattern = crate::query::call(LIKE_ESCAPE, vec![source, escape.clone()]);
+        }
+    }
+}
+
 /// Escapes the backslashes of the `pattern` of a `LIKE` without `ESCAPE`: they
 /// are plain text on Snowflake (recorded for constants and columns, #384) and escapes
 /// in the engine.
@@ -282,6 +319,55 @@ pub(crate) fn default_frame(function: &mut Function) {
             end_bound: Some(WindowFrameBound::Following(None)),
         });
     }
+}
+
+/// The clause that a call took which `expr` ends with: only there can the
+/// window function's own be. Elsewhere in it, one is followed by `)` or `,`.
+fn swallowed(expr: &mut Expr) -> Option<NullTreatment> {
+    match expr {
+        // A function with an `OVER` of its own keeps its clause.
+        Expr::Function(f) if f.over.is_none() => f.null_treatment.take(),
+        Expr::BinaryOp { right: last, .. }
+        | Expr::UnaryOp { expr: last, .. }
+        | Expr::IsDistinctFrom(_, last)
+        | Expr::IsNotDistinctFrom(_, last)
+        | Expr::Between { high: last, .. }
+        | Expr::Like { pattern: last, .. }
+        | Expr::ILike { pattern: last, .. }
+        | Expr::RLike { pattern: last, .. } => swallowed(last),
+        _ => None,
+    }
+}
+
+/// Writes a window function's `IGNORE NULLS` or `RESPECT NULLS` after its
+/// parentheses. Inside them, after a call (`f(g(x) IGNORE NULLS)`), the parser
+/// takes it for `g`'s, which would be dropped (#581). So does the engine's when
+/// it reads the statement again, for a cast that became a call.
+///
+/// It runs before the arguments are rewritten: they still are as written.
+pub(crate) fn outer_null_treatment(function: &mut Function) {
+    if function.over.is_none() || function.null_treatment.is_some() {
+        return;
+    }
+    let FunctionArguments::List(list) = &mut function.args else {
+        return;
+    };
+    let mut found = None;
+    list.clauses.retain(|clause| match clause {
+        FunctionArgumentClause::IgnoreOrRespectNulls(treatment) => {
+            found = Some(*treatment);
+            false
+        }
+        _ => true,
+    });
+    for arg in &mut list.args {
+        if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg
+            && found.is_none()
+        {
+            found = swallowed(expr);
+        }
+    }
+    function.null_treatment = found;
 }
 
 #[cfg(test)]

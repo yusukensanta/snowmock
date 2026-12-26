@@ -1,5 +1,7 @@
 //! CREATE, DROP and ALTER for databases, schemas and tables.
 
+use std::collections::BTreeSet;
+
 use snowmock_catalog::{ColumnDef, CreateMode, Identity, TableKind, sequence};
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use sqlparser::ast::{
@@ -422,6 +424,7 @@ fn columns_and_keys(
     for constraint in &ct.constraints {
         constraints.push(table_constraint(constraint, keys)?);
     }
+    drop_unique_of_primary(&mut constraints);
     for constraint in &constraints {
         for name in &constraint.columns {
             let column = columns.iter_mut().find(|c| c.name == *name).ok_or_else(|| {
@@ -442,6 +445,18 @@ fn columns_and_keys(
         }
     }
     Ok((columns, constraints))
+}
+
+/// Takes out the unique keys over the columns of a primary key of the same
+/// statement: Snowflake has only the primary key, also when it doesn't keep
+/// that one (recorded 2026-12-26).
+fn drop_unique_of_primary(keys: &mut Vec<NewConstraint>) {
+    let primary: Vec<Vec<String>> = keys
+        .iter()
+        .filter(|k| k.kind == NewKey::Primary)
+        .map(|k| k.columns.clone())
+        .collect();
+    keys.retain(|k| k.kind != NewKey::Unique || !primary.contains(&k.columns));
 }
 
 /// `CREATE TABLE name [(a, b)] AS <query>`. A column list without types gives
@@ -736,19 +751,6 @@ fn single(names: &[ObjectName], max_parts: usize) -> SfResult<ObjName> {
     }
 }
 
-/// `RENAME TO` stands alone in a statement (recorded on Snowflake).
-fn check_rename_alone(changes: &[TableChange]) -> SfResult<()> {
-    let renames = |c: &TableChange| matches!(c, TableChange::RenameTo(_));
-    if changes.len() > 1 && changes.iter().any(renames) {
-        return Err(SfError::new(
-            "001003",
-            "42000",
-            "SQL compilation error:\nsyntax error unexpected 'RENAME'.",
-        ));
-    }
-    Ok(())
-}
-
 /// The column of `ALTER TABLE ... ADD COLUMN`, checked.
 fn added_column(def: &sqlparser::ast::ColumnDef) -> SfResult<ColumnDef> {
     let column = column(def)?;
@@ -764,18 +766,39 @@ fn added_column(def: &sqlparser::ast::ColumnDef) -> SfResult<ColumnDef> {
     Ok(column)
 }
 
-/// `ALTER TABLE` with one change or more.
+/// `ALTER TABLE` with one action, which can name several columns.
 fn alter_table(alter: &AlterTable, written: &Written) -> SfResult<Compiled> {
     let mut changes = Vec::new();
+    let mut dropped = BTreeSet::new();
     for op in &alter.operations {
         changes.push(match op {
+            AlterTableOperation::DropColumn {
+                column_names,
+                if_exists,
+                ..
+            } => {
+                for (i, name) in column_names.iter().enumerate() {
+                    // A column that is named twice is dropped once, and each
+                    // name has its own `IF EXISTS` (recorded).
+                    let column = canon(name);
+                    if dropped.insert(column.clone()) {
+                        let own = written.optional.contains(&name.span.start);
+                        changes.push(TableChange::DropColumns {
+                            names: vec![column],
+                            if_exists: own || i == 0 && *if_exists,
+                        });
+                    }
+                }
+                continue;
+            }
             AlterTableOperation::AddColumn {
                 column_def,
                 if_not_exists,
                 ..
             } => {
                 let column = added_column(column_def)?;
-                let keys = inline_constraints(column_def, &column.name, written)?;
+                let mut keys = inline_constraints(column_def, &column.name, written)?;
+                drop_unique_of_primary(&mut keys);
                 TableChange::AddColumn {
                     column,
                     keys,
@@ -792,14 +815,6 @@ fn alter_table(alter: &AlterTable, written: &Written) -> SfResult<Compiled> {
                 ..
             } => TableChange::DropConstraint(Some(canon(name))),
             AlterTableOperation::DropPrimaryKey { .. } => TableChange::DropConstraint(None),
-            AlterTableOperation::DropColumn {
-                column_names,
-                if_exists,
-                ..
-            } => TableChange::DropColumns {
-                names: column_names.iter().map(canon).collect(),
-                if_exists: *if_exists,
-            },
             AlterTableOperation::RenameTable { table_name } => {
                 let (RenameTableNameKind::To(n) | RenameTableNameKind::As(n)) = table_name;
                 TableChange::RenameTo(obj_name(n, 3)?)
@@ -812,7 +827,20 @@ fn alter_table(alter: &AlterTable, written: &Written) -> SfResult<Compiled> {
             }
         });
     }
-    check_rename_alone(&changes)?;
+    // Only lists of columns come in several changes (`alter_actions.rs`).
+    let listed = |c: &TableChange| {
+        matches!(
+            c,
+            TableChange::AddColumn { .. } | TableChange::DropColumns { .. }
+        )
+    };
+    if changes.len() > 1 && !changes.iter().all(listed) {
+        return Err(SfError::new(
+            "001003",
+            "42000",
+            "SQL compilation error:\nsyntax error unexpected ','.",
+        ));
+    }
     Ok(Compiled::AlterTable {
         name: obj_name(&alter.name, 3)?,
         if_exists: alter.if_exists,

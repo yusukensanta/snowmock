@@ -121,11 +121,17 @@ pub fn none_to_alter(name: &str) -> SfError {
     )
 }
 
-/// Adds `constraint` to `table`, whose columns it names.
+/// Adds `constraint` to `table`, whose columns it names. A primary key takes
+/// the place of a unique key over the same columns, and the foreign keys that
+/// referred to that one refer to it (recorded 2026-12-26). Returns what the
+/// caller then has to tell the other tables
+/// ([`MetadataStore::follow_renamed`]).
 ///
 /// # Errors
-/// `001451` for a second primary key, `001452` for a name that is taken.
-pub fn add(table: &mut Table, constraint: Constraint) -> SfResult<()> {
+/// `001451` for a second primary key, `001452` for a name that is taken,
+/// `001455` for a second unique key over the same columns and `001459` for
+/// one over those of the primary key. The order of the columns counts.
+pub fn add(table: &mut Table, constraint: Constraint) -> SfResult<Option<Renamed>> {
     if constraint.kind == ConstraintKind::PrimaryKey
         && table
             .constraints
@@ -140,9 +146,47 @@ pub fn add(table: &mut Table, constraint: Constraint) -> SfResult<()> {
     if table.constraints.iter().any(|c| c.name == constraint.name) {
         return Err(name_taken(table, &constraint.name));
     }
+    let same = |c: &&Constraint| c.is_key() && c.columns == constraint.columns;
+    let other = table.constraints.iter().find(same);
+    let mut replaced = None;
+    match (&constraint.kind, other.map(|c| &c.kind)) {
+        (ConstraintKind::Unique, Some(ConstraintKind::PrimaryKey)) => {
+            return Err(error(
+                "001459",
+                "Primary Key with the signature already exists on the table",
+            ));
+        }
+        (ConstraintKind::Unique, Some(_)) => {
+            return Err(error(
+                "001455",
+                &format!(
+                    "constraint with the same signature already exists on table '{}'",
+                    table.name
+                ),
+            ));
+        }
+        (ConstraintKind::PrimaryKey, Some(_)) => {
+            replaced = other.map(|unique| (unique.name.clone(), unique.created_on));
+        }
+        _ => {}
+    }
+    let replaced = replaced.map(|(name, made)| {
+        table.constraints.retain(|c| c.name != name);
+        let at = [&table.database, &table.schema, &table.name].map(Clone::clone);
+        Renamed {
+            old: at.clone(),
+            new: at,
+            key: Some((name, constraint.name.clone())),
+            made: vec![made],
+            remade: Some(constraint.created_on),
+        }
+    });
     table.constraints.push(constraint);
+    if let Some(replaced) = &replaced {
+        follow(&mut table.constraints, replaced);
+    }
     mark_keys(table);
-    Ok(())
+    Ok(replaced)
 }
 
 fn name_taken(table: &Table, name: &str) -> SfError {
@@ -207,6 +251,9 @@ pub struct Renamed {
     /// When its keys were made, in microseconds: a temporary table can have
     /// the name of a permanent one, whose foreign keys are not for it.
     pub made: Vec<i64>,
+    /// When the key that the foreign keys refer to from now on was made, if it
+    /// is another one than before.
+    pub remade: Option<i64>,
 }
 
 impl Renamed {
@@ -219,6 +266,7 @@ impl Renamed {
             new: [&table.database, &table.schema, &table.name].map(Clone::clone),
             key,
             made: keys.map(|c| c.created_on).collect(),
+            remade: None,
         }
     }
 }
@@ -238,6 +286,7 @@ pub(crate) fn follow(constraints: &mut [Constraint], renamed: &Renamed) -> bool 
             table.clone_from(&renamed.new);
             if let Some((_, now)) = renamed.key.as_ref().filter(|(before, _)| before == key) {
                 key.clone_from(now);
+                *made = renamed.remade.unwrap_or(*made);
             }
             changed = true;
         }

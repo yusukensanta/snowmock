@@ -30,12 +30,13 @@ use snowmock_core::Ident as SfIdent;
 use snowmock_core::SfType;
 use snowmock_core::types::MAX_NUMBER_PRECISION;
 use sqlparser::ast::{
-    CaseWhen, CastKind, DataType, ExactNumberInfo, ExcludeSelectItem, Expr, Function, FunctionArg,
-    FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, JoinConstraint, JoinOperator,
-    ObjectName, ObjectNamePart, Query, RenameSelectItem, Select, SelectItem,
-    SelectItemQualifiedWildcardKind, SetExpr, SetQuantifier, TableAlias, TableAliasColumnDef,
-    TableFactor, TableWithJoins, TimezoneInfo, Visit, VisitMut, Visitor, VisitorMut,
-    WildcardAdditionalOptions, WindowFrameBound, WindowSpec, WindowType, visit_relations,
+    CaseWhen, CastKind, DataType, DateTimeField, ExactNumberInfo, ExcludeSelectItem, Expr,
+    Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
+    JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, Query, RenameSelectItem, Select,
+    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetQuantifier, TableAlias,
+    TableAliasColumnDef, TableFactor, TableWithJoins, TimezoneInfo, Visit, VisitMut, Visitor,
+    VisitorMut, WildcardAdditionalOptions, WindowFrameBound, WindowSpec, WindowType,
+    visit_relations,
 };
 
 use crate::names::ObjName;
@@ -177,7 +178,10 @@ impl VisitorMut for Normalize<'_> {
             flatten::joins(table_with_joins);
         }
         name_values_columns(factor, &mut self.values_seen);
-        let (TableFactor::Table { alias, .. } | TableFactor::Derived { alias, .. }) = factor else {
+        let (TableFactor::Table { alias, .. }
+        | TableFactor::Derived { alias, .. }
+        | TableFactor::TableFunction { alias, .. }) = factor
+        else {
             return ControlFlow::Continue(());
         };
         if let Some(alias) = alias {
@@ -217,17 +221,18 @@ impl VisitorMut for Normalize<'_> {
                 }
                 functions::refuse_unknown(f);
                 functions::default_frame(f);
+                functions::outer_null_treatment(f);
             }
             Expr::Like {
-                escape_char: None,
+                escape_char,
                 pattern,
                 ..
             }
             | Expr::ILike {
-                escape_char: None,
+                escape_char,
                 pattern,
                 ..
-            } => functions::plain_backslashes(pattern),
+            } => functions::like_pattern(pattern, escape_char),
             Expr::Cast {
                 kind,
                 expr: inner,
@@ -261,6 +266,7 @@ impl VisitorMut for Normalize<'_> {
         decode_case(expr);
         case_marker(expr);
         functions::regexp_operator(expr);
+        extract(expr);
         ControlFlow::Continue(())
     }
 }
@@ -1103,6 +1109,23 @@ pub(crate) fn call(name: &str, args: Vec<Expr>) -> Expr {
     })
 }
 
+/// `EXTRACT(YEAR FROM d)` as `DATE_PART('YEAR', d)`, which it is: the engine plans the two
+/// apart, and a `GROUP BY` would take them for two expressions (#551).
+fn extract(expr: &mut Expr) {
+    if let Expr::Extract {
+        field, expr: value, ..
+    } = expr
+    {
+        let part = match field {
+            DateTimeField::Custom(name) => name.value.clone(),
+            field => field.to_string(),
+        };
+        let value = std::mem::replace(value.as_mut(), Expr::value(sqlparser::ast::Value::Null));
+        let part = Expr::value(sqlparser::ast::Value::SingleQuotedString(part));
+        *expr = call("date_part", vec![part, value]);
+    }
+}
+
 /// Functions that give another value each time they are called.
 const NEW_VALUES: &[&str] = &[
     "NORMAL",
@@ -1909,7 +1932,7 @@ pub enum BindLiteral {
 }
 
 impl BindLiteral {
-    fn into_expr(self) -> snowmock_core::SfResult<Expr> {
+    pub(crate) fn into_expr(self) -> snowmock_core::SfResult<Expr> {
         use sqlparser::ast::Value as V;
         Ok(Expr::value(match self {
             Self::Null => V::Null,
@@ -2287,7 +2310,9 @@ impl SqlQuery {
         budget.check()?;
         crate::unnamed::hide_inner_names(&mut query, columns, budget)?;
         crate::aliases::expand(&mut query, columns)?;
-        crate::ambiguous::check(&query, columns)?;
+        for name in crate::ambiguous::check(&query, columns)? {
+            crate::one_key::rename_table(&mut query, &name);
+        }
         Ok(sql_text(query))
     }
 

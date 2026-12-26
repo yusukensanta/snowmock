@@ -164,3 +164,36 @@ fn procedures_are_listed_as_recorded() {
     );
     assert_eq!(rows(&run("show procedures")).len(), 1);
 }
+
+/// Commas in the brackets of a default don't end an argument, and the blanks of
+/// a type don't count (issue #564, recorded 2026-12-26).
+#[test]
+fn brackets_in_a_default_and_blanks_in_a_type() {
+    let (svc, token) = session();
+    let run = |sql: &str| {
+        svc.execute(&token, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.error))
+    };
+    run(
+        "create function d.s.g(a vector( float ,  3 ), b array default [1, 2], \
+         c object default {'a': 1, 'b': 2}) returns int as '1'",
+    );
+    let shown = rows(&run("show user functions like 'g' in schema d.s"));
+    assert!(
+        shown[0].contains("|G(VECTOR(FLOAT, 3), DEFAULT ARRAY, DEFAULT OBJECT) RETURN NUMBER|"),
+        "{shown:?}"
+    );
+    assert!(shown[0].starts_with("G|S|N|N|N|3|3|"), "{shown:?}");
+    run("drop function d.s.g(vector(float,3), array, object)");
+    run("create function d.s.h(a vector(float,3)) returns int as '1'");
+    run("drop function d.s.h(VECTOR(FLOAT, 3))");
+    run(
+        "create function d.s.i(a double   precision, b object(\"a,  b\" int ,c int)) returns int as '1'",
+    );
+    let shown = rows(&run("show user functions like 'i' in schema d.s"));
+    assert!(
+        shown[0].contains("|I(FLOAT, OBJECT(\"A,  B\" "),
+        "{shown:?}"
+    );
+    run("drop function d.s.i(double precision, object(\"a,  b\" int, c int))");
+}

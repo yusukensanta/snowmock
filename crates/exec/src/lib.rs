@@ -46,6 +46,7 @@ mod events;
 mod exact_statistics;
 mod format_funcs;
 mod formats;
+mod generator;
 mod grand_totals;
 mod guard;
 mod guarded_filter;
@@ -60,6 +61,7 @@ mod interval;
 mod join_order;
 mod lateral_having;
 mod lazy;
+mod like_escape;
 mod limits;
 mod list_cells;
 mod literal;
@@ -76,6 +78,7 @@ mod null_args;
 mod number_funcs;
 mod outer_refs;
 mod per_row;
+mod percentile;
 mod plan_widths;
 mod random;
 mod recursive_types;
@@ -83,6 +86,7 @@ mod regexp;
 mod regexp_syntax;
 mod round_types;
 mod scalar_subqueries;
+mod seeded;
 mod sequence;
 mod session_formats;
 mod set_numbers;
@@ -107,6 +111,7 @@ mod unique_keys;
 pub mod unload;
 mod uuid_string;
 mod value_windows;
+mod variance;
 pub mod variant;
 mod week;
 mod widen;
@@ -752,12 +757,21 @@ pub fn arrow_type(ty: SfType) -> SfResult<DataType> {
     })
 }
 
+/// As [`arrow_type`], and for a `TIMESTAMP_TZ`, which only a held table has: no
+/// partition is written with one.
+fn column_type(ty: SfType) -> SfResult<DataType> {
+    match ty {
+        SfType::TimestampTz { .. } => Ok(timestamp_tz::struct_type()),
+        ty => arrow_type(ty),
+    }
+}
+
 fn table_schema(columns: &[ColumnSpec]) -> SfResult<SchemaRef> {
     Ok(Arc::new(Schema::new(
         columns
             .iter()
             .map(|c| {
-                Ok(Field::new(&c.name, arrow_type(c.ty)?, c.nullable)
+                Ok(Field::new(&c.name, column_type(c.ty)?, c.nullable)
                     .with_metadata(widths::declared(c.ty)))
             })
             .collect::<SfResult<Vec<_>>>()?,
@@ -829,7 +843,7 @@ fn first_planners(time: &StatementTime, date_part: &ScalarUDF) -> Vec<Arc<dyn Ex
         Arc::new(to_boolean::Planner),
         Arc::new(date_trunc::Planner::new(&time.time_zone, time.week_start)),
         Arc::new(week::Planner),
-        Arc::new(date_part::Planner),
+        Arc::new(date_part::Planner::new(time)),
         Arc::new(int_args::Planner::new()),
         Arc::new(null_args::Planner::new(date_part.clone())),
         Arc::new(number_funcs::Planner::new()),
@@ -898,8 +912,7 @@ fn context(
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(text_funcs::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
-    ctx.register_relation_planner(Arc::new(unique_keys::Planner))
-        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    register_relations(&ctx)?;
     register_aggregates(&mut ctx)?;
     register_checked(&mut ctx)?;
     for f in now::functions(&time.time_zone)
@@ -907,6 +920,7 @@ fn context(
         .chain(iff::functions())
         .chain(lazy::functions())
         .chain(number_funcs::functions())
+        .chain(seeded::functions())
         .chain(sized::functions())
         .chain(widen::functions())
         .chain([
@@ -1006,6 +1020,15 @@ fn register(
     Ok(())
 }
 
+/// The planners of relations that the engine doesn't have.
+fn register_relations(ctx: &SessionContext) -> SfResult<()> {
+    let failed = |e| SfError::internal(format!("register planner: {e}"));
+    ctx.register_relation_planner(Arc::new(generator::Planner))
+        .map_err(failed)?;
+    ctx.register_relation_planner(Arc::new(unique_keys::Planner))
+        .map_err(failed)
+}
+
 /// Snowflake's `AVG` and `MEDIAN`, in place of the engine's.
 fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     ctx.register_expr_planner(Arc::new(average::Planner::new()))
@@ -1013,6 +1036,10 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     SessionContext::register_udaf(ctx, average::function());
     SessionContext::register_udaf(ctx, sum::function(sum::Use::Total));
     SessionContext::register_udaf(ctx, median::function());
+    SessionContext::register_udaf(ctx, percentile::function());
+    for function in variance::functions() {
+        SessionContext::register_udaf(ctx, function);
+    }
     for function in events::functions() {
         SessionContext::register_udwf(ctx, function);
     }
@@ -1043,6 +1070,7 @@ fn register_checked(ctx: &mut SessionContext) -> SfResult<()> {
             random::function(),
             names::function(),
             concat::like_pattern_function(),
+            like_escape::function(),
         ])
     {
         SessionContext::register_udf(ctx, f);
@@ -1097,6 +1125,7 @@ fn fill(ctx: &SessionContext, column: &ColumnSpec) -> Result<Option<ScalarValue>
     );
     let expr = ctx
         .parse_sql_expr(&sql, &schema)
+        .and_then(|e| Ok(seeded::prepared(e, &schema, false)?.data))
         .and_then(|e| simplifier.coerce(e, &schema))
         .and_then(|e| simplifier.simplify(e))
         .and_then(|e| ctx.create_physical_expr(e, &schema))
@@ -1182,7 +1211,9 @@ async fn plan(
         .and_then(|p| as_text::exact_cells(p, columns, &types, &time.formats))
         .and_then(|p| as_text::Rule::new(time).write_texts(p))
         .map_err(|e| engine_error(&e))?;
-    if sql.contains("random(") && random::is_seeded(&plan).map_err(|e| engine_error(&e))? {
+    if seeded::counts_in(sql)
+        || (sql.contains("random(") && random::is_seeded(&plan).map_err(|e| engine_error(&e))?)
+    {
         let options = state.config_mut().options_mut();
         options.execution.target_partitions = 1;
     }
@@ -1389,7 +1420,7 @@ fn columns(schema: &Schema, tables: &[TableInput]) -> SfResult<Vec<ResultColumn>
                 .iter()
                 .flat_map(|t| &t.columns)
                 .filter(|_| !has_width(f.data_type()))
-                .find(|c| c.name == name && arrow_type(c.ty).is_ok_and(|a| a == *f.data_type()))
+                .find(|c| c.name == name && column_type(c.ty).is_ok_and(|a| a == *f.data_type()))
                 .map(|c| c.ty);
             let ty = declared.map_or_else(
                 || sf_type_of(f.data_type()).map(|t| sized::with_length(now::with_scale(t, f), f)),
