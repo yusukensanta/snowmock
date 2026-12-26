@@ -25,7 +25,7 @@ use std::fmt::Write;
 use snowmock_catalog::object_types::{self, ObjectType};
 use snowmock_catalog::{CatalogObject, LoadedFile, MetadataStore, ObjectKey, Table};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value, civil};
-use snowmock_exec::load::{self, Compression, CsvFormat, JsonFormat};
+use snowmock_exec::load::{self, Compression, CsvFormat, JsonFormat, ParquetFormat, ParquetRows};
 use snowmock_exec::{ColumnSpec, HeldColumn, HeldTable, SessionFormats, Texts};
 use snowmock_sql::stage::resolve_staged_arguments;
 use snowmock_sql::stage::{
@@ -36,7 +36,7 @@ use snowmock_sql::{
     Compiled, Given, Named, ObjName, ObjectAlter, TableChange, resolve_identifiers,
 };
 use snowmock_storage::stage::{StageStore, StagedFile};
-use snowmock_storage::stage::{parquet_schema, read_parquet};
+use snowmock_storage::stage::{parquet_schema, read_parquet, read_parquet_values};
 
 use self::header::Header;
 use self::on_error::{Failure, Job, OnError, Validation};
@@ -980,17 +980,18 @@ fn push_objects<'r>(
 }
 
 /// Adds the rows of one Parquet file as text to those target columns whose
-/// index is one of `texts`, and returns how many there were.
+/// index is one of `texts`, and returns how many there were. A list, struct or
+/// map that goes to a `VARCHAR` column is read as `nested` says.
 fn parquet_rows(
     file: &str,
     bytes: Vec<u8>,
-    (binary_as_text, logical_types): (bool, bool),
+    (binary_as_text, logical_types, nested): (bool, bool, ParquetFormat),
     (plan, targets, formats): (&Plan, &[(&str, SfType)], &SessionFormats),
     into: &mut Loading<'_>,
     texts: &dyn Fn(usize) -> bool,
 ) -> SfResult<u64> {
     let names = into.columns;
-    let batches = read_parquet(bytes, logical_types).ok_or_else(not_parquet)?;
+    let batches = read_parquet(bytes.clone(), logical_types).ok_or_else(not_parquet)?;
     // Whether the target column at `index` takes the file's column `n`.
     let takes = |index: usize, n: &str| match plan {
         Plan::Items(sources) => matches!(&sources[index], Source::Element(e) if e == n),
@@ -1002,8 +1003,34 @@ fn parquet_rows(
         } => n.eq_ignore_ascii_case(names[index]),
         Plan::Positional => false,
     };
-    let wanted = |n: &str| (0..names.len()).any(|i| texts(i) && takes(i, n));
+    let is_nested = |n: &str| {
+        batches.first().is_some_and(|batch| {
+            let schema = batch.schema();
+            let field = schema.column_with_name(n);
+            field.is_some_and(|(_, f)| f.data_type().is_nested())
+        })
+    };
+    let into_text = |i: usize| matches!(targets[i].1, SfType::Varchar { .. });
+    // Such a column is JSON in a VARCHAR column, not the text of its values.
+    let as_json =
+        |n: &str| is_nested(n) && (0..names.len()).any(|i| texts(i) && takes(i, n) && into_text(i));
+    let elsewhere = |n: &str| (0..names.len()).any(|i| texts(i) && takes(i, n) && !into_text(i));
+    let wanted = |n: &str| {
+        (0..names.len()).any(|i| texts(i) && takes(i, n)) && (!as_json(n) || elsewhere(n))
+    };
     let columns = load::parquet(file, &batches, binary_as_text, &wanted)?;
+    let json = if columns.names.iter().any(|n| as_json(n)) {
+        let (batches, numbers) = read_parquet_values(bytes).ok_or_else(not_parquet)?;
+        let rows = ParquetRows {
+            file,
+            batches: &batches,
+            numbers: &numbers,
+            zone: into.zone,
+        };
+        rows.compact_columns((nested, formats), &as_json)?
+    } else {
+        Vec::new()
+    };
     // The one file column that `matches`; two would make the choice a guess.
     let one = |matches: &dyn Fn(&str) -> bool| -> SfResult<Option<usize>> {
         let mut found = columns.names.iter().enumerate().filter(|(_, n)| matches(n));
@@ -1021,6 +1048,13 @@ fn parquet_rows(
         match found {
             // A column the file doesn't have is NULL in every row.
             None => column.extend(std::iter::repeat_n(None, columns.rows)),
+            Some(at) if into_text(index) && as_json(&columns.names[at]) => {
+                let found = json.iter().find(|(n, _)| *n == columns.names[at]);
+                let Some((_, values)) = found else {
+                    return Err(SfError::internal("a nested Parquet column"));
+                };
+                column.extend(values.iter().cloned());
+            }
             Some(at) => {
                 let format = load::CellFormat {
                     formats,
