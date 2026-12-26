@@ -28,6 +28,7 @@ mod byte_funcs;
 mod cast;
 mod chains;
 mod coerce;
+mod collecting;
 mod concat;
 mod convert_timezone;
 mod correlated;
@@ -40,6 +41,7 @@ mod decode;
 mod detect;
 mod domains;
 mod encodings;
+mod events;
 mod exact_statistics;
 mod format_funcs;
 mod formats;
@@ -992,6 +994,12 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     SessionContext::register_udaf(ctx, average::function());
     SessionContext::register_udaf(ctx, sum::function(sum::Use::Total));
     SessionContext::register_udaf(ctx, median::function());
+    for function in events::functions() {
+        SessionContext::register_udwf(ctx, function);
+    }
+    for function in collecting::functions() {
+        SessionContext::register_udaf(ctx, function);
+    }
     Ok(())
 }
 
@@ -1129,6 +1137,7 @@ async fn plan(
     state.execution_props_mut().query_execution_start_time = start;
     let plan = scalar_subqueries::check(plan)
         .and_then(concat::joined)
+        .and_then(collecting::prepare)
         .and_then(|p| variant::rewrite(p, &time.time_zone))
         .and_then(shift::rewrite)
         .and_then(format_funcs::from_numbers)
