@@ -349,3 +349,30 @@ SELECT alias 'M' referring to a subquery cannot be used in the ON clause
 
 > SELECT s.id, (SELECT MAX(y) FROM ~r r WHERE r.id = s.id) AS m, m + 1 AS n FROM ~s s WHERE m > 1 ORDER BY 1
 [{"ID":1,"M":2,"N":3},{"ID":2,"M":3,"N":4}]
+
+> SELECT s.id, (SELECT MAX(y) FROM ~r r) + 1 AS m FROM ~s s JOIN ~r c ON c.y = m - 1 ORDER BY 1
+ERR 993 42601 SQL compilation error: error line 1 at position 170
+SELECT alias 'M' referring to a subquery cannot be used in the ON clause
+snowmock: ERR 993 42601 SQL compilation error: error line 0 at position -1
+SELECT alias 'M' referring to a subquery cannot be used in the ON clause
+
+> SELECT s.id, IFF(s.x > (SELECT MAX(y) FROM ~r r), 1, 2) AS m FROM ~s s JOIN ~r c ON c.id = m ORDER BY 1
+ERR 993 42601 SQL compilation error: error line 1 at position 184
+SELECT alias 'M' referring to a subquery cannot be used in the ON clause
+snowmock: ERR 993 42601 SQL compilation error: error line 0 at position -1
+SELECT alias 'M' referring to a subquery cannot be used in the ON clause
+
+> SELECT s.id, (SELECT MAX(y) FROM ~r r) AS m, m + 1 AS n FROM ~s s JOIN ~r c ON c.y = n ORDER BY 1
+ERR 993 42601 SQL compilation error: error line 1 at position 178
+SELECT alias 'N' referring to a subquery cannot be used in the ON clause
+snowmock: ERR 993 42601 SQL compilation error: error line 0 at position -1
+SELECT alias 'N' referring to a subquery cannot be used in the ON clause
+
+> SELECT s.id, s.id IN (SELECT id FROM ~r) AS m FROM ~s s JOIN ~r c ON m AND c.id = s.id ORDER BY 1
+ERR 993 42601 SQL compilation error: error line 1 at position 162
+SELECT alias 'M' referring to a subquery cannot be used in the ON clause
+snowmock: ERR 993 42601 SQL compilation error: error line 0 at position -1
+SELECT alias 'M' referring to a subquery cannot be used in the ON clause
+
+> SELECT s.id FROM ~s s JOIN ~r c ON c.y = (SELECT MAX(y) FROM ~r r) ORDER BY 1
+[{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
