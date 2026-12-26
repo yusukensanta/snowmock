@@ -350,7 +350,7 @@
 - { id: 'fn.conditional_change_event', kind: function, name: 'CONDITIONAL_CHANGE_EVENT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/conditional_change_event', level: L0, crate: null }
 - { id: 'fn.conditional_true_event', kind: function, name: 'CONDITIONAL_TRUE_EVENT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/conditional_true_event', level: L0, crate: null }
 - { id: 'fn.contains', kind: function, name: 'CONTAINS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/contains', level: L0, measured: same, crate: null }
-- { id: 'fn.convert_timezone', kind: function, name: 'CONVERT_TIMEZONE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/convert_timezone', level: L0, crate: null }
+- { id: 'fn.convert_timezone', kind: function, name: 'CONVERT_TIMEZONE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/convert_timezone', level: L2, crate: snowmock-exec, internals_note: docs/internals/time-zones.md }
 - { id: 'fn.copy_history', kind: function, name: 'COPY_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/copy_history', level: L0, crate: null }
 - { id: 'fn.corr', kind: function, name: 'CORR', docs: 'https://docs.snowflake.com/en/sql-reference/functions/corr', level: L0, measured: same, crate: null }
 - { id: 'fn.cortex_search_batch', kind: function, name: 'CORTEX_SEARCH_BATCH', docs: 'https://docs.snowflake.com/en/sql-reference/functions/cortex_search_batch', level: L0, crate: null }
