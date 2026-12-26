@@ -56,3 +56,120 @@ ok
 > SELECT ~k.x FROM ~k k
 ERR 904 42000 SQL compilation error: error line 1 at position 7
 invalid identifier '~K.X'
+
+> CREATE OR REPLACE TABLE ~k (id INT, x INT)
+ok
+
+> INSERT INTO ~k VALUES (1, 1), (2, 2), (3, 1)
+[{"#rows inserted":3}]
+
+> CREATE OR REPLACE VIEW ~vk AS SELECT * FROM ~k
+ok
+
+> CREATE OR REPLACE TABLE ~g2 (id INT, y INT)
+ok
+
+> INSERT INTO ~g2 VALUES (1, 1), (1, 2), (2, 3), (9, 9)
+[{"#rows inserted":4}]
+
+> DELETE FROM ~g2 WHERE EXISTS (SELECT 1 FROM (SELECT * FROM ~k) g2 WHERE g2.id = ~g2.id AND g2.x = 2)
+[{"#rows deleted":1}]
+
+> SELECT id, y FROM ~g2 ORDER BY id, y
+[{"ID":1,"Y":1},{"ID":1,"Y":2},{"ID":9,"Y":9}]
+
+> CREATE OR REPLACE TABLE ~g2 (id INT, y INT)
+ok
+
+> INSERT INTO ~g2 VALUES (1, 1), (1, 2), (2, 3), (9, 9)
+[{"#rows inserted":4}]
+
+> DELETE FROM ~g2 WHERE EXISTS (SELECT 1 FROM ~vk g2 WHERE g2.id = ~g2.id AND g2.x = 2)
+[{"#rows deleted":1}]
+
+> SELECT id, y FROM ~g2 ORDER BY id, y
+[{"ID":1,"Y":1},{"ID":1,"Y":2},{"ID":9,"Y":9}]
+
+> CREATE OR REPLACE TABLE ~g2 (id INT, y INT)
+ok
+
+> INSERT INTO ~g2 VALUES (1, 1), (1, 2), (2, 3), (9, 9)
+[{"#rows inserted":4}]
+
+> DELETE FROM ~g2 WHERE EXISTS (SELECT 1 FROM (VALUES (2, 2)) g2(id, x) WHERE g2.id = ~g2.id AND g2.x = 2)
+[{"#rows deleted":1}]
+
+> SELECT id, y FROM ~g2 ORDER BY id, y
+[{"ID":1,"Y":1},{"ID":1,"Y":2},{"ID":9,"Y":9}]
+
+> CREATE OR REPLACE TABLE ~g2 (id INT, y INT)
+ok
+
+> INSERT INTO ~g2 VALUES (1, 1), (1, 2), (2, 3), (9, 9)
+[{"#rows inserted":4}]
+
+> DELETE FROM ~g2 WHERE EXISTS (SELECT 1 FROM ~g2 g2 WHERE g2.id = ~g2.id AND g2.y = 3)
+[{"#rows deleted":1}]
+
+> SELECT id, y FROM ~g2 ORDER BY id, y
+[{"ID":1,"Y":1},{"ID":1,"Y":2},{"ID":9,"Y":9}]
+
+> CREATE OR REPLACE TABLE ~g2 (id INT, y INT)
+ok
+
+> INSERT INTO ~g2 VALUES (1, 1), (1, 2), (2, 3), (9, 9)
+[{"#rows inserted":4}]
+
+> UPDATE ~g2 SET y = 0 WHERE EXISTS (SELECT 1 FROM (SELECT * FROM ~k) g2 WHERE g2.id = ~g2.id AND g2.x = 2)
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT id, y FROM ~g2 ORDER BY id, y
+[{"ID":1,"Y":1},{"ID":1,"Y":2},{"ID":2,"Y":0},{"ID":9,"Y":9}]
+
+> CREATE OR REPLACE TABLE ~g2 (id INT, y INT)
+ok
+
+> INSERT INTO ~g2 VALUES (1, 1), (1, 2), (2, 3), (9, 9)
+[{"#rows inserted":4}]
+
+> MERGE INTO ~g2 USING ~k ON g2.id = k.id WHEN MATCHED AND EXISTS (SELECT 1 FROM (SELECT * FROM ~k) g2 WHERE g2.id = ~g2.id AND g2.x = 2) THEN DELETE
+[{"#rows deleted":1}]
+
+> SELECT id, y FROM ~g2 ORDER BY id, y
+[{"ID":1,"Y":1},{"ID":1,"Y":2},{"ID":9,"Y":9}]
+
+> CREATE OR REPLACE TABLE ~g2 (id INT, y INT)
+ok
+
+> INSERT INTO ~g2 VALUES (1, 1), (1, 2), (2, 3), (9, 9)
+[{"#rows inserted":4}]
+
+> MERGE INTO ~g2 USING ~k ON g2.id = k.id WHEN MATCHED AND EXISTS (SELECT 1 FROM ~k k WHERE k.id = ~k.id AND k.x = 2) THEN DELETE
+[{"#rows deleted":1}]
+
+> SELECT id, y FROM ~g2 ORDER BY id, y
+[{"ID":1,"Y":1},{"ID":1,"Y":2},{"ID":9,"Y":9}]
+
+> CREATE OR REPLACE TABLE ~g2 (id INT, y INT)
+ok
+
+> INSERT INTO ~g2 VALUES (1, 1), (1, 2), (2, 3), (9, 9)
+[{"#rows inserted":4}]
+
+> MERGE INTO ~g2 USING ~k ON g2.id = k.id WHEN MATCHED AND EXISTS (SELECT 1 FROM (SELECT 2 id) k WHERE k.id = ~k.id) THEN DELETE
+[{"#rows deleted":1}]
+
+> SELECT id, y FROM ~g2 ORDER BY id, y
+[{"ID":1,"Y":1},{"ID":1,"Y":2},{"ID":9,"Y":9}]
+
+> CREATE OR REPLACE TABLE ~g2 (id INT, y INT)
+ok
+
+> INSERT INTO ~g2 VALUES (1, 1), (1, 2), (2, 3), (9, 9)
+[{"#rows inserted":4}]
+
+> DELETE FROM ~g2 USING ~k WHERE g2.id = k.id AND EXISTS (SELECT 1 FROM (SELECT 2 id) k WHERE k.id = ~k.id)
+[{"#rows deleted":1}]
+
+> SELECT id, y FROM ~g2 ORDER BY id, y
+[{"ID":1,"Y":1},{"ID":1,"Y":2},{"ID":9,"Y":9}]
