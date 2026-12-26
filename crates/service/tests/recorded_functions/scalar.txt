@@ -558,7 +558,6 @@ create table dd7 (a int)
 => ok
 alter table dd7 add column b int default f_inc(1)
 => ERR 2263 22000 SQL compilation error:\nInvalid column default expression [F_INC(1)]
-snowmock: ERR 2263 22000 SQL compilation error:\nInvalid column default expression [f_inc(1)]
 create or replace function f_inc(a int) returns int as 'a + 100'
 => ok
 insert into dd(a) values (5)

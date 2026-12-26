@@ -7,8 +7,9 @@
 
 use std::ops::ControlFlow;
 
+use crate::walk::Visit;
 use snowmock_core::SfError;
-use sqlparser::ast::{Expr, Query, Select, SetExpr, Spanned, Visit, Visitor};
+use sqlparser::ast::{Expr, Query, Select, SetExpr, Spanned, Visitor};
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer, Word};

@@ -1,7 +1,8 @@
 //! Pieces of the text that `GET_DDL` writes, from what a statement stored.
 
 use sqlparser::ast::{
-    CastKind, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, UnaryOperator, Value,
+    BinaryOperator, CastKind, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
+    UnaryOperator, Value,
 };
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;
@@ -129,7 +130,7 @@ fn written(expr: &Expr) -> Option<String> {
             expr,
         } => format!("NOT({})", written(expr)?),
         Expr::BinaryOp { left, op, right } => {
-            format!("{} {op} {}", operand(left)?, operand(right)?)
+            format!("{} {op} {}", operand(left, op)?, operand(right, op)?)
         }
         Expr::Function(f) => call(f)?,
         Expr::Identifier(id) if id.quote_style.is_none() => {
@@ -156,7 +157,13 @@ fn written(expr: &Expr) -> Option<String> {
             data_type,
             ..
         } => {
-            let ty = data_type.to_string().to_uppercase();
+            let mut ty = data_type.to_string().to_uppercase();
+            // Recorded with its precision, and under its first name.
+            if ty == "TIMESTAMP_NTZ" {
+                ty.push_str("(9)");
+            } else if ty == "STRING" || ty == "TEXT" {
+                ty = "VARCHAR".into();
+            }
             let inner = written(expr)?;
             if ty == "VARCHAR" && inner.starts_with('\'') {
                 inner
@@ -168,11 +175,16 @@ fn written(expr: &Expr) -> Option<String> {
     })
 }
 
-/// An operand of an operator: a call gets brackets, and brackets that were
-/// written stay.
-fn operand(expr: &Expr) -> Option<String> {
+/// An operand of `parent`: a call gets brackets, so does another operation but
+/// for a chain of `||`, and brackets that were written stay.
+fn operand(expr: &Expr, parent: &BinaryOperator) -> Option<String> {
     Some(match expr {
         Expr::Nested(inner) => format!("({})", written(inner)?),
+        Expr::BinaryOp { op, .. }
+            if *op != BinaryOperator::StringConcat || *parent != BinaryOperator::StringConcat =>
+        {
+            format!("({})", written(expr)?)
+        }
         Expr::Function(_) => format!("({})", written(expr)?),
         _ => written(expr)?,
     })

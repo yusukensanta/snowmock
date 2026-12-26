@@ -1,6 +1,6 @@
-# Snowflake Scripting (fidelity L2 for `EXECUTE IMMEDIATE`)
+# Snowflake Scripting (fidelity L2)
 
-The design is [ADR 0015](../adr/0015-snowflake-scripting.md), which lands in steps (#660). So far: `EXECUTE IMMEDIATE`, and blocks. The answers behind every rule here were recorded on Snowflake on 2026-12-26; most run again in `crates/service/tests/recorded_scripting.rs`.
+The design is [ADR 0015](../adr/0015-snowflake-scripting.md), which lands in steps (#660). So far: `EXECUTE IMMEDIATE`, blocks, and procedures written in SQL. The answers behind every rule here were recorded on Snowflake on 2026-12-26; most run again in `crates/service/tests/recorded_scripting.rs`.
 
 ## How Snowflake does it
 
@@ -42,7 +42,19 @@ An empty text, or one of comments only, is `000900`. A variable that runs itself
 - **A handler can't read a variable that a `LET` made** in its block: Snowflake fails with an internal error (`000603`).
 - **Transactions.** With autocommit the statements before a failure stay. A transaction has to end in the block that opened it: else it is rolled back, and `090232` replaces any other error. Only `BEGIN TRANSACTION` and `START TRANSACTION` open one in a block. A block that runs in the transaction of another writes in it, and can't end it (`090232`).
 
-References: [EXECUTE IMMEDIATE](https://docs.snowflake.com/en/sql-reference/sql/execute-immediate), [Snowflake Scripting](https://docs.snowflake.com/en/developer-guide/snowflake-scripting/index).
+### Procedures
+
+`CALL p(…)` runs the body, a block, with the arguments as its first variables, and gives what it returns in one column named after the procedure.
+
+- **Arguments are cast** to the declared types, unlike those of a [function in SQL](sql-functions.md): `1.6` is `2` for an `INT`. A text keeps its length, whatever is declared. In a block they are SQL, where a variable needs its colon. Overloads, defaults and names work as for functions; names and places together in one call are `000943`. With `STRICT`, a NULL argument is `100072`.
+- **What it returns** is converted to the declared type too. `RETURNS TABLE (…)` gives the declared names and types to columns of the same number and families (`092230` for others), `RETURNS TABLE ()` those of the statement. Returning a value instead of a table, or the other way round, is `092225`, and a table procedure without a `RETURN` `092222`. `CALL … INTO :x` takes the value; at the top level it is `001138`.
+- **`SELECT … FROM TABLE(p(…))`** works for one with declared columns.
+- **With its owner's rights**, which is the default, a procedure's names are looked for in its own schema, and what it calls has these rights too. `USE`, `SET` and `ALTER SESSION` are `090236` there, and reading a session variable is `090244`. **With its caller's rights** (`EXECUTE AS CALLER`) it has the caller's schema and variables, and can change them.
+- **An error** in it is an error of the `CALL` in the block around it, with one more `Uncaught exception of type …` for each level.
+- **Procedures and blocks can be 17 deep in each other**; one more is `090235`.
+- `CREATE PROCEDURE` checks the syntax of the body, not its names.
+
+References: [CALL](https://docs.snowflake.com/en/sql-reference/sql/call), [Stored procedures in SQL](https://docs.snowflake.com/en/developer-guide/stored-procedure/stored-procedures-snowflake-scripting), [EXECUTE IMMEDIATE](https://docs.snowflake.com/en/sql-reference/sql/execute-immediate), [Snowflake Scripting](https://docs.snowflake.com/en/developer-guide/snowflake-scripting/index).
 
 ## How snowmock does it
 
@@ -52,9 +64,18 @@ References: [EXECUTE IMMEDIATE](https://docs.snowflake.com/en/sql-reference/sql/
 4. **An error is raised** as a value with its kind, place, code and text, and becomes a client's error only when no handler took it.
 5. **Variables are binds with a type** (`Bind::typed`): the value is put into the parsed statement as a literal with a cast. DDL and `SHOW` take no binds, so there the value is written into the text, quoted.
 
+6. **A `CALL`** (`service/src/scripting/procedure.rs`) computes its arguments with one `SELECT`, picks the overload as for a function, and runs the body. For the time of a call with owner's rights the session has the procedure's database and schema. For `TABLE(p(…))` the procedure runs first, and its answer is read like that of a `RESULT_SCAN`.
+
 ## Differences
 
-- **Missing, `SNOWMOCK-0001` before anything runs**: `FOR` over an array or object, a row as a value (`x || r`), `CALL`, `ASYNC`, `AWAIT`, and `EXECUTE IMMEDIATE FROM`.
+- **Missing, `SNOWMOCK-0001` before anything runs**: `FOR` over an array or object, a row as a value (`x || r`), `ASYNC`, `AWAIT`, and `EXECUTE IMMEDIATE FROM`.
+- **Procedures in Python, Java, JavaScript and Scala**, Snowflake's own (`CALL SYSTEM$…`), and `WITH … AS PROCEDURE … CALL` are `SNOWMOCK-0001` or a syntax error. So is `TABLE(p(…))` with a variable or bind as an argument.
+- **`CREATE PROCEDURE` checks only the shape of the body**: its blocks, branches and loops. Snowflake checks its statements and expressions too. Here a statement that snowmock can't read may be one that Snowflake can, so the call fails instead.
+- **What only the call refuses**, with `SNOWMOCK-0001`: `EXECUTE AS RESTRICTED CALLER`, a return type that snowmock doesn't have (`GEOGRAPHY`, `VECTOR`, `ARRAY(INT)`), a procedure declared in a block, `CALL db..p()` and `CALL IDENTIFIER(…)()`.
+- **A procedure that an earlier version stored** runs with the rights of its owner, whatever it was created with: that version didn't keep `EXECUTE AS`. Create it again.
+- `RETURNS TABLE (…)` converts each value whose type changes with a query of its own: thousands of rows take seconds.
+- A procedure that returns a `VARCHAR` gives a text; on Snowflake `RETURN SQLROWCOUNT` and `RETURN (SELECT COUNT(*) …)` keep the type of a number.
+- Privileges aren't checked, as nowhere else ([grants](grants.md)).
 - **No handler takes a `SNOWMOCK-…` error**, not even `OTHER`: the block would otherwise go on as if Snowflake had failed.
 - Reading a `LET` variable in a handler of its block is `SNOWMOCK-0001`, before the block runs.
 - A statement in a block that snowmock doesn't have fails the block before it runs, also in a branch that wouldn't be taken.
@@ -72,13 +93,17 @@ References: [EXECUTE IMMEDIATE](https://docs.snowflake.com/en/sql-reference/sql/
 - `RESULTSET`s and cursors that a `LET` made can't be read in a handler of their block either.
 - **`BREAK` or `CONTINUE` in a handler with `CONTINUE`** that leaves a loop around the handler is an internal error on Snowflake (`000603`) and `SNOWMOCK-0001` here, before the block runs.
 - `FOR … IN REVERSE` with a bound that isn't whole is `SNOWMOCK-0001`; it isn't recorded.
-- **Limits**: a block stops after 1,000,000 steps with `SNOWMOCK-0001`, where Snowflake has a time (`STATEMENT_TIMEOUT_IN_SECONDS`, two days if nothing is set); texts inside each other end after 100 with Snowflake's `001796`; blocks that run each other after 16, and blocks and branches in each other after 100, with `SNOWMOCK-0001`. Snowflake's limits aren't recorded.
+- **Limits**: a block stops after 1,000,000 steps with `SNOWMOCK-0001`, where Snowflake has a time (`STATEMENT_TIMEOUT_IN_SECONDS`, two days if nothing is set); texts inside each other end after 100 with Snowflake's `001796`; blocks and branches written in each other after 100, with `SNOWMOCK-0001`. Snowflake's limits aren't recorded.
 - Syntax errors name one place, where Snowflake can name several, and those of a statement in a block are snowmock's own, as everywhere.
 - **Not recorded**, because the SQL API doesn't show it: the `statementTypeId` (snowmock sends the inner statement's for a text and a `SELECT`'s for a block), `describe` (the inner statement's columns; one `VARCHAR` for a block), a driver's bind that is NULL as a text (snowmock: `092238`), and a driver's binds for a block (`092240` here, as for a `?` that has none).
 
 ## Try it
 
 ```sql
+create procedure add_up(n int) returns int language sql as
+  'begin let s int := 0; for i in 1 to n do s := s + i; end for; return s; end';
+call add_up(4);
+
 create table t (a int);
 begin
   let n int := 2;

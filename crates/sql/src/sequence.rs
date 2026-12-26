@@ -12,10 +12,11 @@
 
 use std::ops::ControlFlow;
 
+use crate::walk::{Visit, VisitMut};
 use sqlparser::ast::{
     ExcludeSelectItem, Expr, Ident, IdentWithAlias, ObjectName, Query, RenameSelectItem, Select,
     SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableAlias, TableFactor, TableWithJoins,
-    Visit, VisitMut, Visitor, WildcardAdditionalOptions,
+    Visitor, WildcardAdditionalOptions,
 };
 
 use snowmock_catalog::show::like_matches;
@@ -64,7 +65,7 @@ pub(crate) fn candidates<T: VisitMut + Clone>(node: &T) -> Vec<ObjName> {
     let mut names = Vec::new();
     // The visitor for expressions takes its tree mutably.
     let mut tree = node.clone();
-    let _ = sqlparser::ast::visit_expressions_mut(&mut tree, |e| {
+    let _ = crate::walk::visit_expressions_mut(&mut tree, |e| {
         if let Some(name) = sequence_of(e)
             && !names.contains(&name)
         {
@@ -81,7 +82,7 @@ pub(crate) fn replace<T: VisitMut>(
     node: &mut T,
     resolve: &dyn Fn(&ObjName) -> Option<SequenceName>,
 ) {
-    let _ = sqlparser::ast::visit_expressions_mut(node, |e| {
+    let _ = crate::walk::visit_expressions_mut(node, |e| {
         if let Some(sequence) = sequence_of(e).and_then(|name| resolve(&name)) {
             let args = sequence
                 .into_iter()
@@ -96,7 +97,7 @@ pub(crate) fn replace<T: VisitMut>(
 /// Writes each `<name>.NEXTVAL` in `node` for which `short` gives another name
 /// with that one.
 pub(crate) fn shorten<T: VisitMut>(node: &mut T, short: &dyn Fn(&ObjName) -> Option<String>) {
-    let _ = sqlparser::ast::visit_expressions_mut(node, |e| {
+    let _ = crate::walk::visit_expressions_mut(node, |e| {
         if let Some(short) = sequence_of(e).and_then(|name| short(&name)) {
             let column = Ident::with_quote('"', NEXTVAL);
             *e = Expr::CompoundIdentifier(vec![Ident::with_quote('"', short), column]);

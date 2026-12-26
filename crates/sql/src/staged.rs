@@ -14,13 +14,13 @@
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
+use crate::walk::{Visit, VisitMut, visit_expressions, visit_relations};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     ExcludeSelectItem, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident,
     JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, OrderBy, Query, Select, SelectItem,
     SelectItemQualifiedWildcardKind, SetExpr, TableAlias, TableFactor, TableWithJoins, Value,
-    Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions, visit_expressions,
-    visit_relations,
+    Visitor, VisitorMut, WildcardAdditionalOptions,
 };
 use sqlparser::tokenizer::Span;
 

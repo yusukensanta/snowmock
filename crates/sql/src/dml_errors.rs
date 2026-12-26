@@ -423,7 +423,7 @@ pub(crate) fn window_in_condition(function: &Function, table: Option<&Ident>) ->
             by.options.nulls_first.get_or_insert(first);
         }
     }
-    let _ = sqlparser::ast::visit_expressions_mut(&mut shown, |e| {
+    let _ = crate::walk::visit_expressions_mut(&mut shown, |e| {
         let upper = |i: &Ident| Ident::new(canon(i));
         match e {
             Expr::Identifier(column) => {

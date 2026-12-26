@@ -7,12 +7,12 @@
 
 use std::ops::ControlFlow;
 
+use crate::walk::{Visit, VisitMut, visit_expressions};
 use snowmock_core::civil::date_text;
 use snowmock_core::{SfError, SfResult, Value};
 use sqlparser::ast::{
     Cte, Distinct, Expr, ExprWithAlias, Ident, OrderByExpr, OrderByKind, PivotValueSource, Query,
-    SetExpr, TableFactor, TableWithJoins, Visit, VisitMut, Visitor, VisitorMut, With,
-    visit_expressions,
+    SetExpr, TableFactor, TableWithJoins, Visitor, VisitorMut, With,
 };
 
 use crate::calls::PROBE;

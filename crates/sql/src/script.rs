@@ -11,12 +11,14 @@
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
+use crate::walk::Visit;
 use snowmock_core::{SfError, SfResult, SfType};
-use sqlparser::ast::{Expr, Query, SelectItem, SetExpr, Statement, Visit, Visitor};
+use sqlparser::ast::{Expr, Query, SelectItem, SetExpr, Statement, Visitor};
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Location, Token, Tokenizer};
 
+use crate::names::ObjName;
 use crate::placeholder::Placeholder;
 use crate::{limits, types};
 
@@ -342,6 +344,15 @@ pub enum Step {
         /// A [`Step::Sql`] or [`Step::Execute`].
         value: Box<Step>,
     },
+    /// `CALL p(…) [INTO …]`
+    Call {
+        /// The procedure and its arguments.
+        call: Call,
+        /// Where what it returns goes.
+        into: Vec<Reference>,
+        /// Where the statement is.
+        place: Place,
+    },
     /// `OPEN <cursor> [USING (…)]`
     Open {
         /// The cursor.
@@ -443,6 +454,31 @@ pub enum Step {
     },
 }
 
+/// `p(1, b => 2)`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Call {
+    /// The name of the procedure.
+    pub name: ObjName,
+    /// The arguments, each with the name that it was given.
+    pub args: Vec<(Option<String>, Fragment)>,
+}
+
+impl Call {
+    /// The query that gives the values of the arguments, one in each column.
+    #[must_use]
+    pub fn values(&self) -> String {
+        let args = self.args.iter().map(|(_, arg)| format!("({}\n)", arg.text));
+        format!("SELECT {}", args.collect::<Vec<_>>().join(", "))
+    }
+
+    /// The variables in the arguments, in the order of their `?` in [`Self::values`].
+    #[must_use]
+    pub fn names(&self) -> Vec<Reference> {
+        let names = self.args.iter().flat_map(|(_, arg)| &arg.names);
+        names.cloned().collect()
+    }
+}
+
 /// `[DECLARE …] BEGIN … [EXCEPTION …] END`
 #[derive(Debug, Clone, PartialEq)]
 pub struct Block {
@@ -498,6 +534,156 @@ pub fn block(sql: &str) -> SfResult<Block> {
     Ok(block)
 }
 
+/// Reads a `CALL` that is a statement of its own.
+///
+/// # Errors
+/// `001003` / `42000` for wrong syntax, `001138` for an `INTO`, `SNOWMOCK-0001` for an
+/// argument that snowmock can't read.
+pub fn call(sql: &str) -> SfResult<Call> {
+    crate::lexical::check(sql)?;
+    let mut reader = Reader::new(sql)?;
+    while reader
+        .tokens
+        .last()
+        .is_some_and(|t| t.token == Token::SemiColon)
+    {
+        reader.tokens.pop();
+    }
+    reader.word("CALL")?;
+    let call = reader.called()?;
+    if reader.is(reader.at, "INTO") {
+        let place = reader.place(reader.at);
+        return Err(SfError::new(
+            "001138",
+            "42601",
+            format!(
+                "SQL compilation error: error line {} at position {} INTO clause is not allowed in this context",
+                place.line, place.position
+            ),
+        ));
+    }
+    if reader.at < reader.tokens.len() {
+        return Err(reader.unexpected(reader.at));
+    }
+    Ok(call)
+}
+
+/// Checks the body of a procedure as far as `CREATE PROCEDURE` does it here: whether
+/// its blocks, branches and loops begin and end. A statement or an expression in it
+/// that snowmock can't read may be one that Snowflake can.
+///
+/// # Errors
+/// `001003` / `42000` when `text` is no block or has another shape.
+pub fn check_body(text: &str) -> SfResult<()> {
+    crate::lexical::check(text)?;
+    let mut reader = Reader::new(text)?;
+    if !reader.is(0, "BEGIN") && !reader.is(0, "DECLARE") {
+        return Err(reader.unexpected(0));
+    }
+    reader.is_outline = true;
+    match reader.block(0) {
+        Err(e) if e.code == "001003" => Err(e),
+        // What comes behind something that snowmock lacks isn't checked.
+        _ => Ok(()),
+    }
+}
+
+/// A call of a procedure in a `FROM`: `TABLE(p(1))`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableCall {
+    /// The procedure and its arguments.
+    pub call: Call,
+    /// The bytes of the statement between the brackets of `TABLE`.
+    pub at: std::ops::Range<usize>,
+    /// Those of `TABLE(…)` if new names for its columns are behind it: `AS t (a, b)`.
+    pub renamed: Option<std::ops::Range<usize>>,
+}
+
+/// The calls in a `FROM` of `sql` that can be ones of procedures: those that aren't
+/// Snowflake's own table functions.
+#[must_use]
+pub fn table_calls(sql: &str) -> Vec<TableCall> {
+    let has_table = sql
+        .as_bytes()
+        .windows(5)
+        .any(|w| w.eq_ignore_ascii_case(b"TABLE"));
+    if !has_table {
+        return Vec::new();
+    }
+    let Ok(mut reader) = Reader::new(sql) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for at in 0..reader.tokens.len() {
+        if !reader.is(at, "TABLE") || !reader.is_token(at + 1, &Token::LParen) {
+            continue;
+        }
+        reader.at = at + 2;
+        let start = reader.tokens.get(at + 2).map_or(sql.len(), |t| t.start);
+        let Ok(call) = reader.called() else { continue };
+        let own = matches!(call.name.0.as_slice(), [name] if crate::functions::is_function(name));
+        let end = reader.tokens.get(reader.at).map(|t| t.start);
+        if let Some(end) = end
+            && !own
+            && reader.is_token(reader.at, &Token::RParen)
+        {
+            let close = reader.at;
+            let name = close + 1 + usize::from(reader.is(close + 1, "AS"));
+            let is_renamed = reader.name(name).is_ok() && reader.is_token(name + 1, &Token::LParen);
+            let all = reader.tokens[at].start..reader.tokens[close].end;
+            found.push(TableCall {
+                call,
+                at: start..end,
+                renamed: is_renamed.then_some(all),
+            });
+        }
+    }
+    found
+}
+
+/// Whether `sql` is a `CREATE TABLE`.
+#[must_use]
+pub fn creates_table(sql: &str) -> bool {
+    let Ok(reader) = Reader::new(sql) else {
+        return false;
+    };
+    let kinds = [
+        "OR",
+        "REPLACE",
+        "LOCAL",
+        "GLOBAL",
+        "TEMP",
+        "TEMPORARY",
+        "VOLATILE",
+        "TRANSIENT",
+    ];
+    let after = (1..reader.tokens.len()).find(|at| !kinds.iter().any(|kind| reader.is(*at, kind)));
+    reader.is(0, "CREATE") && after.is_some_and(|at| reader.is(at, "TABLE"))
+}
+
+/// Whether `sql` is an `ALTER SESSION`.
+#[must_use]
+pub fn alters_session(sql: &str) -> bool {
+    Reader::new(sql).is_ok_and(|reader| reader.is(1, "SESSION"))
+}
+
+/// Whether `sql` has a session variable (`$name`) in it.
+#[must_use]
+pub fn reads_session_variables(sql: &str) -> Option<String> {
+    if !sql.contains('$') {
+        return None;
+    }
+    let reader = Reader::new(sql).ok()?;
+    let mut tokens = reader.tokens.iter();
+    tokens.find_map(|t| match &t.token {
+        Token::Placeholder(text) => text
+            .strip_prefix('$')
+            .filter(|name| name.starts_with(|c: char| c.is_alphabetic() || c == '_'))
+            .map(str::to_uppercase),
+        _ => None,
+    })
+}
+
 fn not_yet(what: &str) -> SfError {
     SfError::not_supported(format!("{what} in a block of Snowflake Scripting"))
 }
@@ -531,12 +717,14 @@ struct Reader<'a> {
     at: usize,
     /// The bracket that ends the statement in brackets that is read.
     closing: Option<usize>,
+    /// Whether only the shape of the block is checked.
+    is_outline: bool,
     /// What each name is, scope by scope.
     kinds: Vec<BTreeMap<String, Kind>>,
 }
 
 /// The words that start a statement of the language which isn't here yet.
-const MISSING: [&str; 4] = ["CANCEL", "AWAIT", "ASYNC", "CALL"];
+const MISSING: [&str; 3] = ["CANCEL", "AWAIT", "ASYNC"];
 
 /// The words that can stand right before a variable (`RETURN:x`), and are no name of a
 /// column with a path behind it.
@@ -627,6 +815,7 @@ impl<'a> Reader<'a> {
             tokens,
             at: 0,
             closing: None,
+            is_outline: false,
             kinds: Vec::new(),
         })
     }
@@ -835,6 +1024,9 @@ impl<'a> Reader<'a> {
     /// `<name> EXCEPTION [(<number>, '<message>')]`, or a variable.
     fn declared(&mut self) -> SfResult<Declared> {
         let start = self.at;
+        if self.is(start + 1, "PROCEDURE") {
+            return Err(not_yet("a procedure"));
+        }
         if self.is(start + 1, "CURSOR") || self.is(start + 1, "RESULTSET") {
             return self.rows_declared().map(Declared::Rows);
         }
@@ -946,7 +1138,9 @@ impl<'a> Reader<'a> {
                     return Err(self.unexpected(from));
                 }
                 let text = self.slice(from, end).to_string();
-                Self::check_query(&text)?;
+                if !self.is_outline {
+                    Self::check_query(&text)?;
+                }
                 let variable = (from..end).find(|at| self.is_bind(*at));
                 RowsSource::Query {
                     text,
@@ -1004,7 +1198,9 @@ impl<'a> Reader<'a> {
         self.closing = Some(close);
         let step = if self.is(self.at, "EXECUTE") && self.is(self.at + 1, "IMMEDIATE") {
             self.execute()
-        } else if ["CALL", "BEGIN", "DECLARE"]
+        } else if self.is(self.at, "CALL") {
+            self.call()
+        } else if ["BEGIN", "DECLARE"]
             .iter()
             .any(|word| self.is(self.at, word))
         {
@@ -1020,6 +1216,7 @@ impl<'a> Reader<'a> {
                 statement.place = self.place(open);
             }
             Step::Execute { place, .. } => *place = self.place(open),
+            Step::Call { place, into, .. } if into.is_empty() => *place = self.place(open),
             _ => return Err(self.unexpected(open + 1)),
         }
         Ok(step)
@@ -1045,6 +1242,78 @@ impl<'a> Reader<'a> {
             }
             self.at += 1;
         }
+    }
+
+    /// `<name>(<arguments>)`, from the name on.
+    fn called(&mut self) -> SfResult<Call> {
+        let mut name = vec![self.name(self.at)?];
+        self.at += 1;
+        if self.is(self.at - 1, "IDENTIFIER") && self.is_token(self.at, &Token::LParen) {
+            return Err(not_yet("CALL IDENTIFIER(…)"));
+        }
+        while self.is_token(self.at, &Token::Period) && name.len() < 3 {
+            if self.is_token(self.at + 1, &Token::Period) {
+                return Err(not_yet("a name without its schema (db..name)"));
+            }
+            name.push(self.name(self.at + 1)?);
+            self.at += 2;
+        }
+        self.token(&Token::LParen)?;
+        let mut args = Vec::new();
+        while !self.is_token(self.at, &Token::RParen) {
+            let start = self.at;
+            let named = self.is_token(start + 1, &Token::RArrow);
+            let from = if named { start + 2 } else { start };
+            let ends =
+                |at: usize| self.is_token(at, &Token::Comma) || self.is_token(at, &Token::RParen);
+            let end = self.find(from, &ends);
+            if !ends(end) || end == from {
+                return Err(self.unexpected(end));
+            }
+            let arg = self.replaced(from, end)?;
+            let name = if named { Some(self.name(start)?) } else { None };
+            args.push((name, arg));
+            self.at = end;
+            if self.is_token(end, &Token::Comma) {
+                self.at += 1;
+                if self.is_token(self.at, &Token::RParen) {
+                    return Err(self.unexpected(self.at));
+                }
+            }
+        }
+        self.token(&Token::RParen)?;
+        Ok(Call {
+            name: ObjName(name),
+            args,
+        })
+    }
+
+    /// `CALL p(…) [INTO …]`
+    fn call(&mut self) -> SfResult<Step> {
+        let start = self.at;
+        let end = self.semicolon(start)?;
+        let unnamed_at = (start..end).find(|at| {
+            matches!(&self.tokens[*at].token, Token::Placeholder(text) if !text.starts_with('$'))
+        });
+        if let Some(at) = unnamed_at {
+            return Err(unnamed(self.place(at)));
+        }
+        self.at += 1;
+        let call = self.called()?;
+        let mut into = Vec::new();
+        if self.is(self.at, "INTO") {
+            self.at += 1;
+            into = self.list()?;
+        }
+        if self.at < end {
+            return Err(self.unexpected(self.at));
+        }
+        self.at = end;
+        Ok(Step::Call {
+            call,
+            into,
+            place: self.place(start),
+        })
     }
 
     /// `OPEN`, `FETCH` and `CLOSE`.
@@ -1263,6 +1532,9 @@ impl<'a> Reader<'a> {
                 place: self.place(start),
             });
         }
+        if self.is(start, "CALL") {
+            return self.call();
+        }
         if let Some(word) = MISSING.iter().find(|word| self.is(start, word)) {
             return Err(not_yet(word));
         }
@@ -1319,6 +1591,11 @@ impl<'a> Reader<'a> {
         }
         let to_at = self.find(self.at, &|at| self.is(at, "TO")).min(end);
         if to_at == end {
+            if self.is_token(self.at + 1, &Token::LParen)
+                || self.is_token(self.at, &Token::LBracket)
+            {
+                return Err(not_yet("FOR over an array or an object"));
+            }
             let over = self.reference(self.at)?;
             self.check_visible(&over)?;
             if end != self.at + 1 || reverse {
@@ -1589,6 +1866,9 @@ impl<'a> Reader<'a> {
         if from >= to {
             return Err(self.unexpected(to));
         }
+        if self.is_outline {
+            return self.replaced(from, to);
+        }
         let mut fragment = self.fragment(from, to)?;
         let sql = format!("{BEFORE}{}\n)", fragment.text);
         let mut statements = limits::parse(&sql)?;
@@ -1640,6 +1920,8 @@ impl<'a> Reader<'a> {
         for t in &self.tokens[from..to] {
             if let Token::Placeholder(text) = &t.token
                 && let Some(name) = text.strip_prefix('$')
+                // `$1` is a column.
+                && !name.starts_with(|c: char| c.is_ascii_digit())
             {
                 let at = Placeholder {
                     text: text.clone(),
@@ -1710,6 +1992,9 @@ impl<'a> Reader<'a> {
 
     /// Fails for a statement whose syntax is wrong, or that snowmock doesn't have.
     fn check(&self, start: usize, statement: &Fragment) -> SfResult<()> {
+        if self.is_outline {
+            return Ok(());
+        }
         if self.is(start, "SET")
             && let Some(name) = statement.names.first()
         {

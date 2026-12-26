@@ -12,10 +12,11 @@
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
+use crate::walk::{Visit, VisitMut};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     Ident, ObjectName, ObjectNamePart, Query, SetExpr, SetOperator, SetQuantifier, Statement,
-    TableAlias, TableFactor, Visit, VisitMut, VisitorMut, With,
+    TableAlias, TableFactor, VisitorMut, With,
 };
 
 use crate::query::{canon_ident, is_by_name};
@@ -287,7 +288,7 @@ impl sqlparser::ast::Visitor for SameName<'_> {
 }
 
 fn refers_to_body(body: &SetExpr, name: &str) -> bool {
-    sqlparser::ast::visit_relations(body, |relation| match relation.0.as_slice() {
+    crate::walk::visit_relations(body, |relation| match relation.0.as_slice() {
         [ObjectNamePart::Identifier(id)] if canonical(id) == name => ControlFlow::Break(()),
         _ => ControlFlow::Continue(()),
     })
