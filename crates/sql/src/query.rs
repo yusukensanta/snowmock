@@ -2806,7 +2806,10 @@ mod tests {
         let sql = out.render(&qualify);
         assert!(sql.contains(r#""A" + 5"#), "{sql}");
         assert!(sql.contains("CAST('2026-12-18' AS DATE)"), "{sql}");
-        assert!(sql.contains("CAST(NULL AS VARCHAR(134217728))"), "{sql}");
+        assert!(
+            sql.contains("snowmock_cast_varchar(NULL, 134217728, false)"),
+            "{sql}"
+        );
         assert!(sql.contains('?') && sql.contains("$1"), "{sql}");
     }
 
