@@ -397,6 +397,8 @@ fn an_object_of_all_columns_has_none_of_a_location() {
     }
     let e = f.error("select object_construct(*) from t, t u, @c");
     assert_eq!(e.code, "SNOWMOCK-0001");
+    let e = f.error("copy into t from (select $1, to_json(object_construct(*)) from @c/a.csv)");
+    assert_eq!(e.code, "SNOWMOCK-0001");
 }
 
 #[test]

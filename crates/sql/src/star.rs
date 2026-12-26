@@ -11,7 +11,7 @@ use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     Expr, FromTable, Function, FunctionArg, FunctionArgExpr, FunctionArguments, JoinConstraint,
     JoinOperator, ObjectName, OrderBy, OrderByKind, Query, Select, SelectItem, Statement,
-    TableWithJoins, Visit, VisitMut, Visitor, VisitorMut,
+    TableFactor, TableWithJoins, UpdateTableFromKind, Visit, VisitMut, Visitor, VisitorMut,
 };
 
 /// What the names of the columns start with that snowmock adds to the query of
@@ -92,8 +92,17 @@ impl Visitor for Clause {
     }
 }
 
-/// The conditions of the joins of `tables`.
+/// The conditions of the joins of `tables`, also of those in brackets.
 fn conditions<'a>(tables: &'a TableWithJoins, found: &mut Vec<&'a Expr>) {
+    let joined = tables.joins.iter().map(|join| &join.relation);
+    for factor in std::iter::once(&tables.relation).chain(joined) {
+        if let TableFactor::NestedJoin {
+            table_with_joins, ..
+        } = factor
+        {
+            conditions(table_with_joins, found);
+        }
+    }
     for join in &tables.joins {
         let (JoinOperator::Join(constraint)
         | JoinOperator::Inner(constraint)
@@ -131,6 +140,14 @@ impl Visitor for Clauses {
             Statement::Update(update) => {
                 let mut found: Vec<&Expr> = update.selection.iter().collect();
                 conditions(&update.table, &mut found);
+                if let Some(
+                    UpdateTableFromKind::BeforeSet(from) | UpdateTableFromKind::AfterSet(from),
+                ) = &update.from
+                {
+                    for tables in from {
+                        conditions(tables, &mut found);
+                    }
+                }
                 Self::none_in(found)
             }
             Statement::Delete(delete) => {
@@ -156,12 +173,27 @@ impl Visitor for Clauses {
         Self::none_in(found)
     }
 
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<SfError> {
+        // The arguments of a table function.
+        match factor {
+            TableFactor::Table { args, .. } => args.visit(&mut Clause::default()),
+            TableFactor::Function { args, .. } => args.visit(&mut Clause::default()),
+            TableFactor::TableFunction { expr, .. } => Self::none_in([expr]),
+            _ => ControlFlow::Continue(()),
+        }
+    }
+
     fn pre_visit_order_by(&mut self, order_by: &OrderBy) -> ControlFlow<SfError> {
         match &order_by.kind {
             OrderByKind::Expressions(exprs) => Self::none_in(exprs.iter().map(|e| &e.expr)),
             OrderByKind::All(_) => ControlFlow::Continue(()),
         }
     }
+}
+
+/// Whether an expression has a `*` argument outside its subqueries.
+pub(crate) fn is_in(expr: &Expr) -> bool {
+    expr.visit(&mut Clause::default()).is_break()
 }
 
 /// What a `*` argument stands for.

@@ -117,3 +117,41 @@ Use of * as a function argument is only allowed in the SELECT clause.
 
 > SELECT TO_JSON(OBJECT_CONSTRUCT(t2.*)) o, id FROM ~u, ~t2 ORDER BY id
 [{"ID":1,"O":"{\"A\":1,\"B\":\"q\"}"},{"ID":2,"O":"{\"A\":1,\"B\":\"q\"}"}]
+
+> CREATE OR REPLACE TABLE ~t3 (c INT)
+ok
+
+> UPDATE ~u SET name = 'x' FROM ~t2 JOIN ~t3 z ON OBJECT_CONSTRUCT(*):A = 1 WHERE id = t2.a
+ERR 2079 42601 SQL compilation error:
+Use of * as a function argument is only allowed in the SELECT clause.
+
+> SELECT 1 x FROM (~u JOIN ~t2 ON OBJECT_CONSTRUCT(*):ID = 1)
+ERR 2079 42601 SQL compilation error:
+Use of * as a function argument is only allowed in the SELECT clause.
+
+> DELETE FROM ~u USING (~t2 JOIN ~t3 ON OBJECT_CONSTRUCT(*):A = 1) WHERE u.id = t2.a
+ERR 2079 42601 SQL compilation error:
+Use of * as a function argument is only allowed in the SELECT clause.
+
+> SELECT f.key FROM ~t2, LATERAL FLATTEN(INPUT => OBJECT_CONSTRUCT(*)) f ORDER BY 1
+ERR 2079 42601 SQL compilation error:
+Use of * as a function argument is only allowed in the SELECT clause.
+
+> SELECT f.key FROM ~t2, LATERAL FLATTEN(INPUT => OBJECT_CONSTRUCT(t2.*)) f ORDER BY 1
+ERR 2079 42601 SQL compilation error:
+Use of * as a function argument is only allowed in the SELECT clause.
+
+> SELECT 1 x FROM ~u GROUP BY OBJECT_CONSTRUCT(*)
+[{"X":1},{"X":1}]
+
+> UPDATE ~u SET name = 'x' FROM (SELECT OBJECT_CONSTRUCT(*):A::INT a FROM ~t2) z WHERE id = z.a
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> INSERT OVERWRITE INTO ~u VALUES (1, 'a'), (2, 'b')
+[{"#rows inserted":2}]
+
+> MERGE INTO ~u k USING ~t2 ON k.id = t2.a WHEN MATCHED THEN UPDATE SET name = TO_JSON(OBJECT_CONSTRUCT(~t2.*))
+[{"#rows updated":1}]
+
+> SELECT * FROM ~u ORDER BY id
+[{"ID":1,"NAME":"{\"A\":1,\"B\":\"q\"}"},{"ID":2,"NAME":"b"}]
