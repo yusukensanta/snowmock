@@ -2101,7 +2101,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`TIMESTAMPDIFF`](https://docs.snowflake.com/en/sql-reference/functions/timestampdiff) | Emulated |
 | [`TIMESTAMP_FROM_PARTS`](https://docs.snowflake.com/en/sql-reference/functions/timestamp_from_parts) | Emulated |
 | [`TIME_FROM_PARTS`](https://docs.snowflake.com/en/sql-reference/functions/time_from_parts) | Emulated |
-| [`TIME_SLICE`](https://docs.snowflake.com/en/sql-reference/functions/time_slice) | Not supported |
+| [`TIME_SLICE`](https://docs.snowflake.com/en/sql-reference/functions/time_slice) | Emulated |
 | [`TO_ARRAY`](https://docs.snowflake.com/en/sql-reference/functions/to_array) | Emulated |
 | [`TO_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/to_binary) | Emulated |
 | [`TO_BOOLEAN`](https://docs.snowflake.com/en/sql-reference/functions/to_boolean) | Emulated |

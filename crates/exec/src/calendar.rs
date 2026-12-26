@@ -1,6 +1,6 @@
 //! `LAST_DAY`, `ADD_MONTHS`, `MONTHS_BETWEEN`, `NEXT_DAY`, `PREVIOUS_DAY`,
-//! `DAYNAME`, `MONTHNAME` and the `…_FROM_PARTS` functions. Recorded on
-//! Snowflake 2026-12-26 (`recorded_dates/calendar.txt`):
+//! `DAYNAME`, `MONTHNAME`, `TIME_SLICE` and the `…_FROM_PARTS` functions.
+//! Recorded on Snowflake 2026-12-26 (`recorded_dates/calendar.txt`):
 //!
 //! - A value counts by its wall clock: a `TIMESTAMP_LTZ`'s in the session's
 //!   zone, a `TIMESTAMP_TZ`'s by its own offset.
@@ -11,6 +11,8 @@
 //! - `NEXT_DAY` and `PREVIOUS_DAY` read the first two letters of the day.
 //! - The parts of `…_FROM_PARTS` are rounded and may be past their range: month
 //!   13 is the next January.
+//! - The slices of `TIME_SLICE` are counted from 1970-01-01, those of weeks
+//!   from the first day of its week.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -73,6 +75,7 @@ enum Which {
     DateFromParts,
     TimeFromParts,
     TimestampFromParts(Zone),
+    TimeSlice,
 }
 
 /// Each function's names; the first is the one that errors show.
@@ -84,6 +87,7 @@ const FUNCTIONS: &[(&str, Which)] = &[
     ("previous_day", Which::PreviousDay),
     ("dayname", Which::DayName),
     ("monthname", Which::MonthName),
+    ("time_slice", Which::TimeSlice),
     ("date_from_parts", Which::DateFromParts),
     ("datefromparts", Which::DateFromParts),
     ("time_from_parts", Which::TimeFromParts),
@@ -280,6 +284,10 @@ impl Planner {
                 arity(2, 2)?;
                 self.months_between(args, schema)?
             }
+            Which::TimeSlice => {
+                arity(3, 4)?;
+                return self.time_slice(args, schema);
+            }
             Which::NextDay | Which::PreviousDay => {
                 arity(2, 2)?;
                 if kind(&args[0], schema)? == Kind::Null || kind(&args[1], schema)? == Kind::Null {
@@ -382,6 +390,47 @@ impl Planner {
         Ok(self.call(which, args.to_vec()))
     }
 
+    /// `TIME_SLICE(value, length, part [, 'START' | 'END'])`.
+    fn time_slice(&self, args: &[Expr], schema: &DFSchema) -> Result<Option<Expr>> {
+        let value = &args[0];
+        let of = kind(value, schema)?;
+        match of {
+            Kind::Date | Kind::Timestamp(Zone::Ntz) => {}
+            Kind::Null => return Ok(None),
+            _ => {
+                let ty = type_name(value, schema)?;
+                let message = format!("\nFunction TIME_SLICE does not support {ty} argument type");
+                return Err(compile_error("002016", "22000", &message));
+            }
+        }
+        let Some(length) = slice_length(&args[1], schema)? else {
+            return Ok(None);
+        };
+        let part = match &args[2] {
+            Expr::Literal(v, _) if v.is_null() => return Ok(None),
+            part => slice_part(part, schema)?,
+        };
+        if of == Kind::Date && part.step().is_some() {
+            return Err(compile_error(
+                "002152",
+                "22023",
+                &format!(
+                    " ['{}'] is not a valid date/time component for function TIME_SLICE and type \
+                     DATE.",
+                    part.canonical().to_ascii_uppercase()
+                ),
+            ));
+        }
+        let end = match args.get(3) {
+            None => false,
+            Some(Expr::Literal(v, _)) if v.is_null() => return Ok(None),
+            Some(bound) => slice_end(bound)?,
+        };
+        let part = lit(part.canonical());
+        let args = vec![value.clone(), lit(length), part, lit(end)];
+        Ok(Some(self.call(Which::TimeSlice, args)))
+    }
+
     /// Each of `args` as a whole number; `001044` for a `BOOLEAN`.
     fn parts(&self, args: &[Expr], function: &str, schema: &DFSchema) -> Result<Vec<Expr>> {
         for value in args {
@@ -437,12 +486,95 @@ impl Planner {
     }
 }
 
-/// The part of `LAST_DAY`, a string or a word.
-fn last_day_part(part: &Expr, schema: &DFSchema) -> Result<Part> {
-    let name = match part {
+/// The length of `TIME_SLICE`'s slices, a constant whole number above 0;
+/// `None` for NULL.
+fn slice_length(length: &Expr, schema: &DFSchema) -> Result<Option<i64>> {
+    let constant = match length {
+        Expr::Literal(value, _) if value.is_null() => return Ok(None),
+        Expr::Literal(value, _) => Some((value.clone(), false)),
+        Expr::Negative(inner) => match inner.as_ref() {
+            Expr::Literal(value, _) => Some((value.clone(), true)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some((value, negative)) = constant else {
+        return Err(sf(SfError::not_supported(
+            "TIME_SLICE with a length that isn't a constant",
+        )));
+    };
+    let ty = value.data_type();
+    let whole = ty.is_integer() || matches!(ty, DataType::Decimal128(_, 0));
+    if !whole {
+        let ty = type_name(length, schema)?;
+        let message = format!("\ninvalid type [{ty}] for parameter 'slice-length'");
+        return Err(compile_error("001007", "22023", &message));
+    }
+    let number = value.cast_to(&DataType::Int64)?;
+    let ScalarValue::Int64(Some(number)) = number else {
+        return Ok(None);
+    };
+    let number = if negative { -number } else { number };
+    // Longer slices than any that the calendar has.
+    if (1..=i64::from(i32::MAX)).contains(&number) {
+        return Ok(Some(number));
+    }
+    let message = format!("\ninvalid value [{number}] for parameter 'slice-length'");
+    Err(compile_error("001008", "22023", &message))
+}
+
+/// The part of `TIME_SLICE`, a string or a word.
+fn slice_part(part: &Expr, schema: &DFSchema) -> Result<Part> {
+    let Some(name) = part_name(part, schema) else {
+        return Err(sf(SfError::not_supported(format!(
+            "TIME_SLICE with the part {}",
+            written(part)
+        ))));
+    };
+    match Part::parse(name) {
+        Some(part)
+            if !matches!(
+                part,
+                Part::Millisecond | Part::Microsecond | Part::Nanosecond
+            ) =>
+        {
+            Ok(part)
+        }
+        _ => Err(compile_error(
+            "002151",
+            "22023",
+            &format!(" ['{name}'] is not a valid date/time component for function TIME_SLICE."),
+        )),
+    }
+}
+
+/// Whether the fourth argument of `TIME_SLICE` asks for the end of the slice.
+fn slice_end(bound: &Expr) -> Result<bool> {
+    let name = match bound {
         Expr::Literal(value, _) => value.try_as_str().flatten(),
-        // A word reaches the engine as a column of that name. One that names a
-        // table, or is a column and no part, is a value.
+        _ => None,
+    };
+    match name.map(str::to_ascii_uppercase).as_deref() {
+        Some("START") => Ok(false),
+        Some("END") => Ok(true),
+        _ => Err(compile_error(
+            "002153",
+            "22023",
+            &format!(
+                " [{}] is not a valid start/end specification for function TIME_SLICE; expected \
+                 START or END.",
+                written(bound)
+            ),
+        )),
+    }
+}
+
+/// A part that is written as a string or a word. A column that names a table,
+/// or is one and no part, is a value.
+fn part_name<'a>(part: &'a Expr, schema: &DFSchema) -> Option<&'a str> {
+    match part {
+        Expr::Literal(value, _) => value.try_as_str().flatten(),
+        // A word reaches the engine as a column of that name.
         Expr::Column(column) | Expr::OuterReferenceColumn(_, column)
             if column.relation.is_none()
                 && (Part::parse(&column.name).is_some()
@@ -451,7 +583,12 @@ fn last_day_part(part: &Expr, schema: &DFSchema) -> Result<Part> {
             Some(column.name.as_str())
         }
         _ => None,
-    };
+    }
+}
+
+/// The part of `LAST_DAY`, a string or a word.
+fn last_day_part(part: &Expr, schema: &DFSchema) -> Result<Part> {
+    let name = part_name(part, schema);
     let Some(name) = name else {
         return Err(sf(SfError::not_supported(format!(
             "LAST_DAY with the part {}",
@@ -666,6 +803,21 @@ impl Calendar {
                 Arc::new(out)
             }
             Which::TimestampFromParts(zone) => timestamps(args, rows, zone, tz)?,
+            Which::TimeSlice => {
+                let [value, length, part, end] = args else {
+                    return internal_err!("TIME_SLICE takes four arguments");
+                };
+                let Some(part) = Part::parse(part.as_string::<i32>().value(0)) else {
+                    return internal_err!("TIME_SLICE without a part");
+                };
+                let slice = Slice {
+                    part,
+                    length: length.as_primitive::<Int64Type>().value(0),
+                    end: end.as_boolean().value(0),
+                    week_start: self.week_start,
+                };
+                slice.of(value)?
+            }
         })
     }
 
@@ -867,6 +1019,71 @@ fn timestamps(args: &[ArrayRef], rows: usize, kind: Zone, session: Tz) -> Result
     })
 }
 
+/// What `TIME_SLICE` cuts values into.
+#[derive(Debug, Clone, Copy)]
+struct Slice {
+    part: Part,
+    length: i64,
+    end: bool,
+    week_start: u8,
+}
+
+impl Slice {
+    /// Where the slice of a wall clock starts, or ends.
+    fn cut(self, wall: i128) -> Result<i128> {
+        // `end` moves on by one slice.
+        let next = i64::from(self.end);
+        if let Some(step) = self.part.step() {
+            let step = i128::from(step) * i128::from(self.length);
+            return Ok((wall.div_euclid(step) + i128::from(next)) * step);
+        }
+        let (day, _) = split(wall)?;
+        let day = match self.part {
+            Part::Day | Part::Week => {
+                let (anchor, days) = match self.part {
+                    Part::Week => (cut_day(0, Part::Week, self.week_start), 7),
+                    _ => (0, 1),
+                };
+                let size = self.length.checked_mul(days).ok_or_else(out_of_range)?;
+                let count = (day - anchor).div_euclid(size) + next;
+                count.checked_mul(size).and_then(|d| d.checked_add(anchor))
+            }
+            _ => {
+                let months = match self.part {
+                    Part::Year => 12,
+                    Part::Quarter => 3,
+                    _ => 1,
+                };
+                let size = self.length.checked_mul(months).ok_or_else(out_of_range)?;
+                let (year, month, _) = civil_from_days(day);
+                let since = (year - 1970) * 12 + month - 1;
+                let count = since.div_euclid(size) + next;
+                count.checked_mul(size).and_then(|m| first_of(1970, m))
+            }
+        };
+        Ok(i128::from(day.ok_or_else(out_of_range)?) * DAY)
+    }
+
+    fn of(self, values: &ArrayRef) -> Result<ArrayRef> {
+        let cut = walls(values, zone("UTC")?)?
+            .into_iter()
+            .map(|wall| wall.map(|wall| self.cut(wall)).transpose())
+            .collect::<Result<Vec<_>>>()?;
+        Ok(match values.data_type() {
+            DataType::Date32 => Arc::new(
+                cut.into_iter()
+                    .map(|wall| date32(wall.map(split).transpose()?.map(|(day, _)| day)))
+                    .collect::<Result<Date32Array>>()?,
+            ),
+            _ => Arc::new(
+                cut.into_iter()
+                    .map(nanos)
+                    .collect::<Result<TimestampNanosecondArray>>()?,
+            ),
+        })
+    }
+}
+
 /// The first `N` whole numbers of row `i`; `None` if one is NULL.
 fn row<const N: usize>(args: &[ArrayRef], i: usize) -> Option<[i64; N]> {
     let mut out = [0; N];
@@ -905,6 +1122,7 @@ impl ScalarUDFImpl for Calendar {
             Which::DateFromParts => "snowmock_date_from_parts",
             Which::TimeFromParts => "snowmock_time_from_parts",
             Which::TimestampFromParts(_) => "snowmock_timestamp_from_parts",
+            Which::TimeSlice => "snowmock_time_slice",
         }
     }
 
@@ -938,7 +1156,7 @@ impl ScalarUDFImpl for Calendar {
                 scaled();
                 DataType::Time64(TimeUnit::Nanosecond)
             }
-            Which::AddMonths => {
+            Which::AddMonths | Which::TimeSlice => {
                 let ty = first.data_type().clone();
                 if ty != DataType::Date32 {
                     scaled();
