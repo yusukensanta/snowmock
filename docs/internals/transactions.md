@@ -34,7 +34,7 @@ A table version is a list of partitions ([micro-partitions](micro-partitions.md)
 - **A transaction is lost when the server stops.** What it changed stays, as if it had committed.
 - **A rollback after another session rewrote partitions the transaction wrote** (an `UPDATE` or `DELETE` that touched a partition the transaction had inserted or rewritten) fails with `SNOWMOCK-0001` for that table: both sessions' rows are in one partition by then. The transaction ends, and its changes to that table are kept. On Snowflake the other session would have waited for the transaction.
 - **A `TRUNCATE` or an `INSERT OVERWRITE` by another session** of a table from which the transaction only deleted rows is undone in part by the `ROLLBACK`: the rows the transaction deleted come back.
-- **A table that another session renames** keeps the transaction's changes at a `ROLLBACK`: the transaction knows it by its name.
+- **A table that another session renames** keeps the transaction's changes at a `ROLLBACK`: the transaction knows it by its name. When the rename comes between the rows and the load history of a `COPY`, the rows stay and the history is undone, so another `COPY` loads the files again.
 - `TRUNCATE TABLE` commits like DDL and is not undone, as on Snowflake (recorded 2026-12-25).
 - Not supported: `SHOW TRANSACTIONS`, `CURRENT_TRANSACTION()`, `TRANSACTION_ABORT_ON_ERROR`, `SYSTEM$ABORT_TRANSACTION`, transactions in stored procedures, and `BEGIN … END` scripting blocks.
 - The statement type id of `BEGIN` (`0x5400`) is recorded ([catalog](catalog.md)); those of `COMMIT` and `ROLLBACK` are too.
