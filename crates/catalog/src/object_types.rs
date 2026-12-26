@@ -292,6 +292,10 @@ mod tests {
                 });
             }
         }
+        // `USER` leaves out Snowflake's own.
+        for routines in ["FUNCTIONS", "PROCEDURES"] {
+            supported.insert(format!("SHOW USER {routines}"));
+        }
         for stmt in &supported {
             let found = level_of(stmt);
             assert!(

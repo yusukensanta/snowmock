@@ -55,11 +55,6 @@ pub(crate) fn binary_cast() -> ScalarUDF {
     ScalarUDF::from(Sized::new(Kind::Binary))
 }
 
-/// Whether `field` is (derived from) a sized cast's result.
-pub(crate) fn is_sized(field: &Field) -> bool {
-    field.metadata().contains_key(LENGTH)
-}
-
 /// `ty` with the length `field`'s metadata records, if it has one. The engine
 /// copies field metadata through a cast, so the length applies only to a
 /// result that is still text or bytes.

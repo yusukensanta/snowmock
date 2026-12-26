@@ -122,7 +122,8 @@ Done when the Node.js suite passes and 50% of commands are at L1 or higher. Both
 - ✅ `INSERT` and `SELECT`
 - ✅ `INSERT OVERWRITE`
 - ✅ Sequences and `AUTOINCREMENT` / `IDENTITY` columns ([sequences](internals/sequences.md))
-- 🟡 Views, `CREATE TABLE … AS` and `LIKE`: at most their definition is stored
+- ✅ Views in queries, `CREATE TABLE … AS SELECT` and `LIKE` ([views and CTAS](internals/views-and-ctas.md))
+- 🟡 Materialized views: only their definition is stored
 - 🟡 `PUT`, `GET`, `LIST`, `REMOVE`, `COPY INTO <table>` and `COPY INTO <location>` for CSV, JSON and Parquet files in internal stages, with `write_pandas`, and queries over staged files ([stages](internals/stages.md))
 - ⬜ Answers from metadata alone, `EXPLAIN`, `GET_QUERY_OPERATOR_STATS`
 
@@ -131,7 +132,7 @@ Done when a query profile shows pruned partitions.
 ### M3 SQL breadth (#22) 🟡
 
 - ✅ Identifiers, `::`, `IFF`, `QUALIFY`, conditional functions, number types and arithmetic
-- 🟡 Functions: many string, numeric and window functions work, and some return wrong results (#384)
+- 🟡 Functions: many string, numeric and window functions work, and a few have other result types or lack argument forms (#384)
 - 🟡 Snowflake's error codes
 - ⬜ `DATEADD`, `DATEDIFF`, `TO_NUMBER`, `LISTAGG` and many other common functions
 - ✅ Format strings in `TO_CHAR`, `TO_DATE` and `TO_TIMESTAMP` (#355)
@@ -194,7 +195,7 @@ Done when the criteria below are met.
 Milestones describe areas, not a strict order. Decided on 2026-12-24:
 
 1. **Wrong answers:** functions marked `differs` in the registry (#384), and every other open issue about a silently wrong result.
-2. **Basic SQL:** views and `CREATE TABLE … AS`; common functions, starting with `DATEADD` and `DATEDIFF`.
+2. **Basic SQL:** common functions, starting with `DATEADD` and `DATEDIFF`. Views and `CREATE TABLE … AS` are done.
 3. **The rest of M2,** then `VARIANT` and `FLATTEN`, then transactions and Time Travel.
 4. **M5 to M8.**
 
