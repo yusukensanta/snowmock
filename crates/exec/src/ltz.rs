@@ -41,9 +41,9 @@ use datafusion::execution::context::QueryPlanner;
 use datafusion::logical_expr::expr::{Case, Cast, ScalarFunction};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ExprSchemable, GroupingSet, LogicalPlan, Operator, Projection,
-    ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, Union,
-    Values, Volatility, binary_expr, lit,
+    ColumnarValue, Expr, GroupingSet, LogicalPlan, Operator, Projection, ReturnFieldArgs,
+    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, Union, Values, Volatility,
+    binary_expr, lit,
 };
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercion;
 use datafusion::optimizer::{AnalyzerRule, ApplyOrder, OptimizerConfig, OptimizerRule};
@@ -60,7 +60,6 @@ use crate::plan_widths;
 use crate::session_formats::OWN_TEXT;
 use crate::timestamp_tz::{self, is_timestamp_tz};
 use crate::widths::{self, Width};
-use crate::{format_funcs, now};
 use crate::{outer_refs, random};
 
 const DAY: i128 = 86_400_000_000_000;
@@ -1095,113 +1094,6 @@ fn zoned_union(union: Union) -> Result<Transformed<LogicalPlan>> {
     Union::try_new_with_loose_types(inputs).map(|u| Transformed::yes(LogicalPlan::Union(u)))
 }
 
-/// `cell` without the name that a rewrite before this one gave it.
-fn unnamed(mut cell: &mut Expr) -> &mut Expr {
-    while let Expr::Alias(alias) = cell {
-        cell = alias.expr.as_mut();
-    }
-    cell
-}
-
-/// The value in a cell of a `VALUES` list, below the cast that gives it as text.
-fn cell_value(cell: &mut Expr) -> &mut Expr {
-    let cell = unnamed(cell);
-    if !matches!(cell, Expr::Cast(cast) if is_text(cast.field.data_type())) {
-        return cell;
-    }
-    match cell {
-        Expr::Cast(cast) => cast.expr.as_mut(),
-        cell => cell,
-    }
-}
-
-/// Snowflake gives a column of a `VALUES` list one type before a `TIMESTAMP_TZ`
-/// column takes its values: a string beside a `DATE`, a `TIMESTAMP_NTZ` or a
-/// `TIMESTAMP_LTZ` is read as that, so its offset doesn't stay (recorded
-/// 2026-12-26). This casts the strings in the cells at `index` so.
-///
-/// # Errors
-/// `002013` for a `TIMESTAMP_TZ` after a `TIMESTAMP_NTZ`, and for a `TIME` beside
-/// any of the types. `SNOWMOCK-0001` for other mixes of timestamps, which Snowflake
-/// doesn't take as an `INSERT` of each value would, and for a string beside values of a scale below 9.
-fn read_as_the_others(rows: &mut [Vec<Expr>], index: usize, schema: &DFSchema) -> Result<bool> {
-    let error = |e: SfError| DataFusionError::External(Box::new(e));
-    let dated = |ty: &DataType| !matches!(ty, DataType::Time64(_));
-    let mut common: Option<DataType> = None;
-    let mut scale = None;
-    let mut strings = false;
-    // The type of the list's texts.
-    let mut text = DataType::Utf8;
-    for cell in rows.iter_mut().filter_map(|row| row.get_mut(index)) {
-        let own = unnamed(cell).type_of(schema)?;
-        if is_text(&own) {
-            text = own;
-        }
-        let value = cell_value(cell);
-        let (_, field) = value.to_field(schema)?;
-        let ty = field.data_type().clone();
-        strings |= is_text(&ty);
-        let time = matches!(ty, DataType::Time64(_));
-        if !time
-            && !is_timestamp_tz(&ty)
-            && !matches!(ty, DataType::Date32 | DataType::Timestamp(..))
-        {
-            continue;
-        }
-        if !time && ty != DataType::Date32 {
-            scale = scale.max(Some(format_funcs::scale_of(&field)));
-        }
-        common = Some(match common {
-            None => ty,
-            Some(before) if before == ty => before,
-            Some(before) if !time && ty == DataType::Date32 && dated(&before) => before,
-            Some(DataType::Date32) if !time => ty,
-            Some(before)
-                if !time
-                    && dated(&before)
-                    && (zoned(&before) || zoned(&ty) || is_timestamp_tz(&before)) =>
-            {
-                return Err(error(SfError::not_supported(
-                    "timestamps of several types in one column of a VALUES list for \
-                     a TIMESTAMP_TZ column",
-                )));
-            }
-            Some(_) => {
-                let ty = crate::sf_type_of(&ty).map(|ty| now::with_scale(ty, &field));
-                let ty = ty.map_err(error)?;
-                return Err(error(SfError::new(
-                    "002013",
-                    "22000",
-                    format!("SQL compilation error:\nInvalid data type [{ty}] in VALUES clause"),
-                )));
-            }
-        });
-    }
-    let Some(common) = common.filter(|_| strings) else {
-        return Ok(false);
-    };
-    if scale.is_some_and(|scale| scale < 9) {
-        return Err(error(SfError::not_supported(
-            "a string beside a timestamp of a scale below 9 in one column of a VALUES list for a \
-             TIMESTAMP_TZ column",
-        )));
-    }
-    // Strings are read as a `TIMESTAMP_TZ` by the column itself, which takes no `TIME`.
-    if is_timestamp_tz(&common) || !dated(&common) {
-        return Ok(false);
-    }
-    for cell in rows.iter_mut().filter_map(|row| row.get_mut(index)) {
-        let value = cell_value(cell);
-        if is_text(&value.type_of(schema)?) {
-            let string = std::mem::take(value);
-            let read = Expr::Cast(Cast::new(Box::new(string), common.clone()));
-            // As text, like the list's other cells.
-            *unnamed(cell) = Expr::Cast(Cast::new(Box::new(read), text.clone()));
-        }
-    }
-    Ok(true)
-}
-
 /// An `INSERT ... VALUES` casts each cell to text; a `TIMESTAMP_LTZ` one is
 /// written as its column reads it instead, and so is a `TIMESTAMP_TZ` one for a
 /// `DATE` or `TIME` column. The other timestamps don't take a `TIMESTAMP_TZ`: this
@@ -1216,11 +1108,6 @@ fn cells_to_text(
     columns: &[DataType],
 ) -> Result<Transformed<LogicalPlan>> {
     let mut changed = false;
-    for (index, to) in columns.iter().enumerate() {
-        if is_timestamp_tz(to) {
-            changed |= read_as_the_others(&mut values.values, index, schema)?;
-        }
-    }
     for row in &mut values.values {
         for (mut cell, to) in row.iter_mut().zip(columns) {
             // A cell that a rewrite before this one changed keeps its name.

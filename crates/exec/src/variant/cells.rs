@@ -2,7 +2,8 @@
 //!
 //! Snowflake gives each column of a `VALUES` list one type before it looks at
 //! the table (recorded 2026-12-25): numbers beside strings make a number,
-//! which a string has to be, and booleans beside numbers a boolean. A
+//! which a string has to be, and booleans beside numbers a boolean. That is done
+//! before ([`crate::list_cells`]). A
 //! `VARIANT` column then takes numbers and booleans and refuses strings, dates
 //! and the like with `002023`; an `OBJECT` or `ARRAY` column refuses them all.
 //!
@@ -13,7 +14,7 @@ use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::{Expr, ExprSchemable};
 use datafusion::prelude::lit;
-use snowmock_core::{SfError, SfType, Value};
+use snowmock_core::{SfError, SfType};
 
 use super::functions::{CELL, to_variant_call};
 use super::mismatch;
@@ -23,8 +24,8 @@ fn sf(e: SfError) -> DataFusionError {
     DataFusionError::External(Box::new(e))
 }
 
-/// `x`, the column's name, its type and the table's name, of a `snowmock_cell`.
-fn parts(cell: &Expr) -> Option<(&Expr, &str, SfType, &str)> {
+/// `x`, the column's name and its type, of a `snowmock_cell`.
+fn parts(cell: &Expr) -> Option<(&Expr, &str, SfType)> {
     let Expr::ScalarFunction(f) = cell else {
         return None;
     };
@@ -32,7 +33,7 @@ fn parts(cell: &Expr) -> Option<(&Expr, &str, SfType, &str)> {
         Expr::Literal(ScalarValue::Utf8(Some(t)), _) => Some(t.clone()),
         _ => None,
     };
-    let [x, name, ty, table] = f.args.as_slice() else {
+    let [x, name, ty, _table] = f.args.as_slice() else {
         return None;
     };
     if f.func.name() != CELL {
@@ -43,14 +44,10 @@ fn parts(cell: &Expr) -> Option<(&Expr, &str, SfType, &str)> {
         "ARRAY" => SfType::Array,
         _ => SfType::Variant,
     };
-    let (
-        Expr::Literal(ScalarValue::Utf8(Some(name)), _),
-        Expr::Literal(ScalarValue::Utf8(Some(table)), _),
-    ) = (name, table)
-    else {
+    let Expr::Literal(ScalarValue::Utf8(Some(name)), _) = name else {
         return None;
     };
-    Some((x, name, ty, table))
+    Some((x, name, ty))
 }
 
 /// The Snowflake type of `x`, with a string's length. `None` for a NULL.
@@ -78,43 +75,15 @@ fn type_of(x: &Expr, schema: &DFSchema) -> Result<Option<SfType>> {
     }))
 }
 
-/// `x`, a string beside numbers, as the number it has to be.
-fn number(x: &Expr, table: &str, column: &str) -> Result<Expr> {
-    let text = match x {
-        Expr::Literal(value, _) => value.try_as_str().flatten(),
-        _ => None,
-    }
-    .ok_or_else(|| {
-        sf(SfError::not_supported(
-            "a VALUES column of numbers and a string that is not a constant, for a VARIANT column",
-        ))
-    })?;
-    let not_a_number = || {
-        let error = crate::cast::numeric_not_recognized(text);
-        sf(crate::assign::failed(table, column, error))
-    };
-    Ok(
-        match Value::numeric_literal(text.trim()).ok_or_else(not_a_number)? {
-            Value::Number { unscaled, scale } => lit(ScalarValue::Decimal128(
-                Some(unscaled),
-                38,
-                i8::try_from(scale).unwrap_or_default(),
-            )),
-            Value::Float(v) => lit(v),
-            _ => return Err(not_a_number()),
-        },
-    )
-}
-
 /// Replaces the `snowmock_cell`s of a `VALUES` list, column by column.
 pub(super) fn cells(rows: &mut [Vec<Expr>], schema: &DFSchema) -> Result<bool> {
     let width = rows.first().map_or(0, Vec::len);
     let mut changed = false;
     for column in 0..width {
-        let Some((name, to, table)) = rows
+        let Some((name, to)) = rows
             .iter()
             .find_map(|row| row.get(column).and_then(parts))
-            .map(|(_, name, to, table)| (name.to_string(), to, table.to_string()))
+            .map(|(_, name, to)| (name.to_string(), to))
         else {
             continue;
         };
@@ -127,13 +96,8 @@ pub(super) fn cells(rows: &mut [Vec<Expr>], schema: &DFSchema) -> Result<bool> {
         }
         let types = || values.iter().filter_map(|(_, ty)| *ty);
         let is_number = |ty: SfType| matches!(ty, SfType::Number { .. } | SfType::Float);
-        let numbers = types().any(is_number);
-        let booleans = types().any(|ty| ty == SfType::Boolean);
         let refused = types()
             .filter(|ty| to != SfType::Variant || !(is_number(*ty) || *ty == SfType::Boolean))
-            .filter(|ty| {
-                !(numbers && to == SfType::Variant && matches!(ty, SfType::Varchar { .. }))
-            })
             .max_by_key(|ty| match ty {
                 SfType::Varchar { length } => *length,
                 _ => u32::MAX,
@@ -141,12 +105,7 @@ pub(super) fn cells(rows: &mut [Vec<Expr>], schema: &DFSchema) -> Result<bool> {
         if let Some(got) = refused {
             return Err(sf(mismatch(&name, to, &got.to_string())));
         }
-        for (row, (x, ty)) in rows.iter_mut().zip(values) {
-            let x = match ty {
-                Some(SfType::Varchar { .. }) => number(&x, &table, &name)?,
-                Some(ty) if booleans && is_number(ty) => x.not_eq(lit(0i64)),
-                _ => x,
-            };
+        for (row, (x, _)) in rows.iter_mut().zip(values) {
             // Only NULLs are left for an OBJECT or ARRAY column.
             row[column] = to_variant_call(x);
         }

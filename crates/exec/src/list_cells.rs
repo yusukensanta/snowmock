@@ -1,37 +1,46 @@
 //! The columns of a `VALUES` list.
 //!
-//! The engine wants the cells of a column to have the same field metadata, in
-//! which snowmock keeps a length or a scale, and fails for a typed cell beside
-//! a `NULL` or a literal (#300). Snowflake gives the column the longest length
-//! or the largest scale of its cells, as a `UNION` has it, and makes it a
-//! `TIMESTAMP_LTZ` if one of them is (recorded on 10.44 on 2026-12-25).
+//! Snowflake gives a column of a list one type, which depends on all its cells
+//! (recorded on 10.44 on 2026-12-25 and 2026-12-26, #300, #897): the longest
+//! length or largest scale of cells of one kind, and for a string beside other
+//! values their type, which the string is read as. That holds for the list of an
+//! `INSERT` too, before the table's column takes the values. [`common`] is the
+//! rule.
 //!
-//! `snowmock-sql` puts the cells of a column with other than literals into a
-//! function, [`Cell`]. The first time a statement is planned, the function
-//! hides the metadata, and [`typed`] finds each column's type. If one has a
-//! length or a scale, the statement is planned again, and now the function
+//! The engine has rules of its own, reads a number beside a string as a string,
+//! and fails for cells whose field metadata differ, in which snowmock keeps a
+//! length or a scale. So `snowmock-sql` puts the cells of such a column into a
+//! function, [`Cell`]. The first time a statement is planned, the function says
+//! that every cell is a `NULL`, with which any list can be planned, and notes
+//! what the cells are. Then the statement is planned again, and now the function
 //! gives every cell the column's type. So whatever reads the column is planned
-//! with it. [`typed`] takes the function out of the plan.
+//! with it. [`typed`] takes the function out of the plan and converts the cells.
+//!
+//! The own list of an `INSERT` has its cells as text, which the engine always
+//! plans, and no such function: [`typed`] converts its cells below the cast to text.
 
-use crate::typing::TypeOf as _;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-use arrow::datatypes::{DataType, Field, FieldRef};
+use arrow::array::AsArray as _;
+use arrow::datatypes::{DataType, Field, FieldRef, TimeUnit, TimestampNanosecondType};
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
-use datafusion::error::Result;
+use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::FunctionRegistry;
-use datafusion::logical_expr::expr::Cast;
+use datafusion::logical_expr::expr::{Case, Cast, TryCast};
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, Values, Volatility,
+    ColumnarValue, Expr, ExprSchemable as _, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs,
+    ScalarUDF, ScalarUDFImpl, Signature, Values, Volatility, lit,
 };
 use datafusion::prelude::SessionContext;
-use snowmock_sql::LIST_CELL;
+use snowmock_core::types::MAX_NUMBER_PRECISION;
+use snowmock_core::{SfError, SfType};
+use snowmock_sql::{LIST_CELL, OWN_CELL};
 
-use crate::ltz;
+use crate::arith::Fixed;
 use crate::widths::{self, Rule, Width};
+use crate::{ColumnSpec, assign, cast, iff, literal, ltz, timestamp_scale, timestamp_tz, variant};
 
 /// The name of an `INSERT`'s source beside the columns that it leaves out.
 const SOURCE: &str = "__SOURCE";
@@ -40,44 +49,502 @@ const SOURCE: &str = "__SOURCE";
 pub(crate) type Columns = HashMap<i64, Column>;
 
 /// What the cells of a column have in common.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Column {
-    /// Whether it is a `TIMESTAMP_LTZ`. The engine would make a zoneless one of
-    /// it beside a `DATE`.
-    zoned: bool,
+    /// The type that the cells become; `None` where the engine's rule does.
+    to: Option<Type>,
     width: Option<Width>,
+}
+
+/// The type of a column with cells of several kinds. A time or timestamp has the
+/// largest scale of the cells that are one, which the strings are cut to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Type {
+    Number(Fixed),
+    Float,
+    Boolean,
+    Date,
+    Time(u8),
+    Ntz(u8),
+    Ltz(u8),
+    Tz(u8),
+}
+
+impl Type {
+    fn arrow(self) -> DataType {
+        match self {
+            Self::Number((p, s)) => DataType::Decimal128(p, i8::try_from(s).unwrap_or(0)),
+            Self::Float => DataType::Float64,
+            Self::Boolean => DataType::Boolean,
+            Self::Date => DataType::Date32,
+            Self::Time(_) => DataType::Time64(TimeUnit::Nanosecond),
+            Self::Ntz(_) => DataType::Timestamp(TimeUnit::Nanosecond, None),
+            Self::Ltz(_) => ltz::ltz_type(),
+            Self::Tz(_) => timestamp_tz::struct_type(),
+        }
+    }
+
+    fn width(self) -> Option<Width> {
+        match self {
+            Self::Time(s) => Some(Width::Time(s)),
+            Self::Ntz(s) => Some(Width::Ntz(s)),
+            Self::Ltz(s) | Self::Tz(s) => Some(Width::Ltz(s)),
+            Self::Number(_) | Self::Float | Self::Boolean | Self::Date => None,
+        }
+    }
+
+    /// As Snowflake's errors name it.
+    fn sf(self) -> SfType {
+        match self {
+            Self::Number((precision, scale)) => SfType::Number { precision, scale },
+            Self::Float => SfType::Float,
+            Self::Boolean => SfType::Boolean,
+            Self::Date => SfType::Date,
+            Self::Time(scale) => SfType::Time { scale },
+            Self::Ntz(scale) => SfType::TimestampNtz { scale },
+            Self::Ltz(scale) => SfType::TimestampLtz { scale },
+            Self::Tz(scale) => SfType::TimestampTz { scale },
+        }
+    }
+}
+
+/// What a cell is.
+#[derive(Debug, Clone, PartialEq)]
+enum Kind {
+    Null,
+    /// A string, and the number that a constant one is.
+    Text(Option<Fixed>),
+    /// Any other value of a type that the rule is known for. A number constant
+    /// comes with its digits.
+    Typed(Type, Option<String>),
+    Bytes,
+    Other,
+}
+
+/// A cell, as [`Cell`] notes it and [`typed`] sees it.
+#[derive(Debug, Clone, PartialEq)]
+struct Seen {
+    kind: Kind,
+    width: Width,
+}
+
+impl Seen {
+    fn of(own: &Expr) -> Result<Self> {
+        let none = DFSchema::empty();
+        let width = Width::of_expr(own, &none)?;
+        let (_, field) = own.to_field(&none)?;
+        let own = widths::untagged(own);
+        let constant = match own {
+            Expr::Literal(value, _) => Some(value),
+            _ => None,
+        };
+        let number = match iff::branch(own, &none)? {
+            iff::Branch::Number(fixed) => Some(fixed),
+            _ => None,
+        };
+        Ok(Self::new(field.data_type(), constant, number, width))
+    }
+
+    fn new(
+        ty: &DataType,
+        constant: Option<&ScalarValue>,
+        number: Option<Fixed>,
+        width: Width,
+    ) -> Self {
+        // A constant's length is not in its field.
+        let width = match constant.and_then(literal::length) {
+            Some(n) if ty.is_string() => Width::Text(u32::try_from(n).unwrap_or(u32::MAX)),
+            Some(n) if ty.is_binary() => Width::Binary(u32::try_from(n).unwrap_or(u32::MAX)),
+            _ => width,
+        };
+        let scale = match width {
+            Width::Time(s) | Width::Ltz(s) | Width::Ntz(s) | Width::Mixed(s) => s,
+            _ => 9,
+        };
+        let typed = |ty| Kind::Typed(ty, None);
+        let kind = match ty {
+            DataType::Null => Kind::Null,
+            ty if ty.is_string() => Kind::Text(match constant {
+                Some(
+                    ScalarValue::Utf8(Some(t))
+                    | ScalarValue::LargeUtf8(Some(t))
+                    | ScalarValue::Utf8View(Some(t)),
+                ) => snowmock_sql::number_in_text(t),
+                _ => None,
+            }),
+            ty if ty.is_binary() => Kind::Bytes,
+            DataType::Boolean => typed(Type::Boolean),
+            DataType::Date32 => typed(Type::Date),
+            DataType::Time64(_) => typed(Type::Time(scale)),
+            DataType::Timestamp(_, None) => typed(Type::Ntz(scale)),
+            DataType::Timestamp(_, Some(_)) => typed(Type::Ltz(scale)),
+            ty if timestamp_tz::is_timestamp_tz(ty) => typed(Type::Tz(scale)),
+            DataType::Float64 | DataType::Float32 => typed(Type::Float),
+            ty if ty.is_integer() || matches!(ty, DataType::Decimal128(..)) => {
+                let digits = constant.map(ToString::to_string);
+                let fixed = number.unwrap_or(match (ty, &digits) {
+                    (DataType::Decimal128(p, s), _) => (*p, u8::try_from(*s).unwrap_or(0)),
+                    (_, Some(digits)) => snowmock_sql::number_in_text(digits).unwrap_or((38, 0)),
+                    _ => (38, 0),
+                });
+                Kind::Typed(Type::Number(fixed), digits)
+            }
+            _ => Kind::Other,
+        };
+        Self { kind, width }
+    }
+
+    /// As Snowflake's errors name it.
+    fn sf(&self) -> SfType {
+        match (&self.kind, self.width) {
+            (Kind::Typed(ty, _), _) => ty.sf(),
+            (Kind::Bytes, Width::Binary(length)) => SfType::Binary { length },
+            (Kind::Bytes, _) => SfType::Binary {
+                length: snowmock_sql::CAST_BINARY_LENGTH,
+            },
+            (_, Width::Text(length)) => SfType::Varchar {
+                length: length.max(1),
+            },
+            _ => SfType::Varchar {
+                length: snowmock_sql::CAST_VARCHAR_LENGTH,
+            },
+        }
+    }
+}
+
+/// The type of a string beside a number, unless it is a constant number
+/// (recorded: `VALUES (1), ('1.5' || '05')` is a `NUMBER(18,5)`).
+const TEXT_AS_NUMBER: Fixed = (18, 5);
+
+fn external(error: SfError) -> DataFusionError {
+    DataFusionError::External(Box::new(error))
+}
+
+fn failed(code: &str, state: &str, message: String) -> DataFusionError {
+    external(SfError::new(code, state, message))
+}
+
+/// `100039` for a constant number that has too many digits before the point for
+/// the column's type (recorded).
+fn fits(cells: &[Seen], to: Type) -> Result<()> {
+    let Type::Number((precision, scale)) = to else {
+        return Ok(());
+    };
+    for cell in cells {
+        if let Kind::Typed(Type::Number((p, s)), Some(digits)) = &cell.kind
+            && p.saturating_sub(*s) > precision.saturating_sub(scale)
+        {
+            let message = format!("Numeric value '{digits}' is out of range");
+            return Err(failed("100039", "22003", message));
+        }
+    }
+    Ok(())
+}
+
+/// `002013` for a cell that Snowflake doesn't take after the ones before it.
+fn invalid(cell: &Seen) -> DataFusionError {
+    failed(
+        "002013",
+        "22000",
+        format!(
+            "SQL compilation error:\nInvalid data type [{}] in VALUES clause",
+            cell.sf()
+        ),
+    )
+}
+
+/// The type of a column with these cells, in the order of the rows, if it is
+/// one of the types that the rule is known for. The flag is whether any cell is
+/// of another kind.
+///
+/// # Errors
+/// `002013`, `001010` and `100037` as Snowflake fails for cells that don't go
+/// together (recorded 2026-12-26); it depends on their order. `SNOWMOCK-0001`
+/// for a mix with a `BOOLEAN` whose rule isn't known.
+fn common(cells: &[Seen]) -> Result<Option<(Type, bool)>> {
+    use Type as T;
+    let unsupported = |what: &str| {
+        external(SfError::not_supported(format!(
+            "{what} in one column of a VALUES list"
+        )))
+    };
+    let mut column: Option<Type> = None;
+    let mut mixed = false;
+    // The strings as numbers.
+    let mut texts: Option<Fixed> = None;
+    let mut bytes = false;
+    let mut others = false;
+    for cell in cells {
+        let (ty, digits) = match &cell.kind {
+            Kind::Null => continue,
+            Kind::Other => return Ok(None),
+            Kind::Bytes if texts.is_some() || column.is_some() => return Err(invalid(cell)),
+            Kind::Bytes => {
+                bytes = true;
+                continue;
+            }
+            _ if bytes => return Err(invalid(cell)),
+            Kind::Text(number) => {
+                let number = number.unwrap_or(TEXT_AS_NUMBER);
+                texts = Some(texts.map_or(number, |t| iff::common(t, number)));
+                continue;
+            }
+            Kind::Typed(ty, digits) => (*ty, digits),
+        };
+        let Some(before) = column else {
+            column = Some(ty);
+            others |= texts.is_some() && ty == Type::Boolean;
+            continue;
+        };
+        let now = match (before, ty) {
+            (T::Number(a), T::Number(b)) => T::Number(iff::common(a, b)),
+            (T::Float, T::Number(_) | T::Float) | (T::Number(_), T::Float) => T::Float,
+            (T::Boolean, T::Boolean) => T::Boolean,
+            (T::Boolean, T::Number(_) | T::Float) if others => {
+                return Err(unsupported("a string, a BOOLEAN and a number"));
+            }
+            (T::Boolean, T::Number(_)) => match digits.as_deref() {
+                Some("0" | "1") => T::Boolean,
+                Some(digits) => {
+                    return Err(external(cast::not_recognized(
+                        "100037",
+                        "Boolean value",
+                        digits,
+                    )));
+                }
+                None => {
+                    return Err(unsupported(
+                        "a number that isn't a constant after a BOOLEAN",
+                    ));
+                }
+            },
+            (T::Boolean, T::Float) => {
+                return Err(unsupported("a FLOAT after a BOOLEAN"));
+            }
+            (T::Date, T::Date) => T::Date,
+            (T::Time(a), T::Time(b)) => T::Time(a.max(b)),
+            (T::Date, ty @ (T::Ntz(_) | T::Ltz(_) | T::Tz(_)))
+            | (ty @ (T::Ntz(_) | T::Ltz(_) | T::Tz(_)), T::Date) => ty,
+            (T::Ntz(a), T::Ntz(b)) => T::Ntz(a.max(b)),
+            (T::Ltz(a) | T::Ntz(a), T::Ltz(b)) | (T::Ltz(a), T::Ntz(b)) => T::Ltz(a.max(b)),
+            // Not after one of the others (recorded).
+            (T::Tz(a), T::Tz(b) | T::Ltz(b) | T::Ntz(b)) => T::Tz(a.max(b)),
+            (time @ T::Time(_), other @ (T::Ntz(_) | T::Ltz(_) | T::Tz(_)))
+            | (other @ (T::Ntz(_) | T::Ltz(_) | T::Tz(_)), time @ T::Time(_)) => {
+                return Err(failed(
+                    "001010",
+                    "42846",
+                    format!(
+                        "SQL compilation error:\nincompatible types: [{}] and [{}]",
+                        time.sf(),
+                        other.sf()
+                    ),
+                ));
+            }
+            _ => return Err(invalid(cell)),
+        };
+        mixed |= std::mem::discriminant(&before) != std::mem::discriminant(&ty);
+        column = Some(now);
+    }
+    Ok(column.map(|ty| match (ty, texts) {
+        (T::Number(a), Some(b)) => (T::Number(iff::common(a, b)), true),
+        (ty, texts) => (ty, mixed || texts.is_some()),
+    }))
+}
+
+/// The functions that a cell is converted with.
+struct Convert {
+    to_ltz: Arc<ScalarUDF>,
+    to_tz: Arc<ScalarUDF>,
+    timestamp_scale: Arc<ScalarUDF>,
+    time_scale: Arc<ScalarUDF>,
+}
+
+impl Convert {
+    fn new(ctx: &SessionContext) -> Result<Self> {
+        Ok(Self {
+            to_ltz: ctx.udf("snowmock_to_ltz")?,
+            to_tz: ctx.udf(timestamp_tz::NAME)?,
+            timestamp_scale: ctx.udf(timestamp_scale::NAME)?,
+            time_scale: ctx.udf("snowmock_time_scale")?,
+        })
+    }
+
+    /// The cell `own` as a value of `to`.
+    fn cell(&self, own: Expr, seen: &Seen, to: Type) -> Expr {
+        let plain = |own| Expr::Cast(Cast::new(Box::new(own), to.arrow()));
+        let places = |s: u8| lit(i64::from(s));
+        let from = match &seen.kind {
+            Kind::Typed(ty, _) => Some(*ty),
+            // A string.
+            _ => None,
+        };
+        match (from, to) {
+            (_, Type::Number(_) | Type::Float | Type::Date) => plain(own),
+            (Some(Type::Number(_)), Type::Boolean) => match &seen.kind {
+                Kind::Typed(_, Some(digits)) => lit(digits == "1"),
+                _ => plain(own),
+            },
+            (_, Type::Boolean) => plain(own),
+            (None, Type::Time(s)) => self.time_scale.call(vec![plain(own), places(s)]),
+            (None, Type::Ntz(s)) => {
+                let args = vec![plain(own), places(s), lit(false)];
+                self.timestamp_scale.call(args)
+            }
+            (None, Type::Ltz(s)) => {
+                let args = vec![self.to_ltz.call(vec![own]), places(s), lit(true)];
+                self.timestamp_scale.call(args)
+            }
+            (None | Some(Type::Date), Type::Tz(s)) => {
+                self.to_tz.call(vec![own, places(s), lit(false)])
+            }
+            (Some(Type::Date), Type::Ltz(_)) => self.to_ltz.call(vec![own]),
+            (Some(Type::Date), Type::Ntz(_)) => plain(own),
+            // The clock as if it were UTC's (recorded).
+            (Some(Type::Ntz(_)), Type::Ltz(_))
+            | (Some(Type::Ntz(_) | Type::Ltz(_)), Type::Tz(_)) => {
+                in_utc(to.arrow()).call(vec![own])
+            }
+            _ => own,
+        }
+    }
 }
 
 /// The function to register in every engine session.
 pub(crate) fn function() -> ScalarUDF {
     ScalarUDF::from(Cell {
-        columns: Arc::default(),
+        state: Arc::default(),
         signature: Signature::any(2, Volatility::Immutable),
     })
 }
 
-/// Has the function of the session `ctx` give cells the types of `columns`.
-pub(crate) fn set(ctx: &SessionContext, columns: Columns) -> Result<()> {
+/// What [`Cell`] knows of the columns, and what it has noted of their cells.
+#[derive(Debug, Default)]
+struct State {
+    columns: Columns,
+    /// In the columns' order, which is that of the errors too.
+    seen: BTreeMap<i64, Vec<Seen>>,
+    /// The columns of an `INSERT`'s own list whose cells are converted.
+    converted: Vec<Converted>,
+}
+
+/// A column of an `INSERT`'s own list whose cells are converted to one type
+/// before the table's column takes them.
+#[derive(Debug)]
+struct Converted {
+    column: String,
+    /// The constants in it.
+    constants: Vec<String>,
+}
+
+/// `error` with the column that it is about, as Snowflake reports it for a value
+/// of an `INSERT`: a cell that isn't of its list's type fails before the
+/// table's column has it.
+pub(crate) fn named(ctx: &SessionContext, table: &str, error: SfError) -> SfError {
+    let conversion = matches!(
+        error.code.as_str(),
+        "100035" | "100037" | "100038" | "100039" | "100040" | "100108"
+    );
+    if !conversion || error.message.starts_with("DML operation") {
+        return error;
+    }
+    let quoted = error.message.split_once('\'');
+    let value = quoted.and_then(|(_, rest)| rest.rsplit_once('\''));
+    let Some((value, _)) = value else {
+        return error;
+    };
+    let column = with_state(ctx, |state| {
+        let holds = |c: &&Converted| c.constants.iter().any(|constant| constant == value);
+        let found = state.converted.iter().find(holds);
+        let only = match state.converted.as_slice() {
+            [only] => Some(only),
+            _ => None,
+        };
+        found.or(only).map(|c| c.column.clone())
+    });
+    match column {
+        Ok(Some(column)) => assign::failed(table, &column, error),
+        _ => error,
+    }
+}
+
+fn with_state<T>(ctx: &SessionContext, act: impl FnOnce(&mut State) -> T) -> Result<T> {
     let function = ctx.udf(LIST_CELL)?;
     let Some(cell) = function.inner().downcast_ref::<Cell>() else {
         return internal_err!("{LIST_CELL} is another function");
     };
-    let Ok(mut known) = cell.columns.lock() else {
+    let Ok(mut state) = cell.state.lock() else {
         return internal_err!("the columns of a list are poisoned");
     };
-    *known = columns;
-    Ok(())
+    Ok(act(&mut state))
+}
+
+/// Has the function of the session `ctx` give cells the types of `columns`.
+/// Whether it gave them others until now.
+pub(crate) fn set(ctx: &SessionContext, columns: Columns) -> Result<bool> {
+    with_state(ctx, |state| {
+        let mut changed = false;
+        for (number, column) in columns {
+            changed |= state.columns.get(&number) != Some(&column);
+            state.columns.insert(number, column);
+        }
+        changed
+    })
+}
+
+/// Adds the columns that the function of the session `ctx` has met and didn't
+/// know. Whether there were any: then the statement has to be planned again,
+/// whatever came of it.
+///
+/// # Errors
+/// As [`common`].
+pub(crate) fn learn(ctx: &SessionContext) -> Result<bool> {
+    let seen = with_state(ctx, |state| std::mem::take(&mut state.seen))?;
+    let columns = seen
+        .into_iter()
+        .map(|(number, cells)| Ok((number, column(&cells)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let any = !columns.is_empty();
+    with_state(ctx, |state| state.columns.extend(columns))?;
+    Ok(any)
+}
+
+/// The column of a queried list with these cells.
+fn column(cells: &[Seen]) -> Result<Column> {
+    let common = common(cells)?;
+    if let Some((to, _)) = common {
+        fits(cells, to)?;
+    }
+    let to = match common {
+        // The engine makes one type of numbers.
+        Some((Type::Number(_) | Type::Float, true)) if !has_text(cells) => None,
+        Some((ty, true)) => Some(ty),
+        _ => None,
+    };
+    let width = match to {
+        Some(ty) => ty.width(),
+        None => {
+            let widths: Vec<Width> = cells.iter().map(|cell| cell.width).collect();
+            widths::widest(&widths, Rule::Union)
+                .filter(|width| !matches!(width, Width::Null | Width::Date | Width::Other))
+        }
+    };
+    Ok(Column { to, width })
+}
+
+fn has_text(cells: &[Seen]) -> bool {
+    cells.iter().any(|cell| matches!(cell.kind, Kind::Text(_)))
 }
 
 #[derive(Debug)]
 struct Cell {
-    columns: Arc<Mutex<Columns>>,
+    state: Arc<Mutex<State>>,
     signature: Signature,
 }
 
 impl PartialEq for Cell {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.columns, &other.columns)
+        Arc::ptr_eq(&self.state, &other.state)
     }
 }
 
@@ -109,20 +576,30 @@ impl ScalarUDFImpl for Cell {
         else {
             return internal_err!("{LIST_CELL} takes a cell and a number");
         };
-        let field = Field::new(LIST_CELL, input.data_type().clone(), input.is_nullable());
-        let Ok(columns) = self.columns.lock() else {
+        let Ok(mut state) = self.state.lock() else {
             return internal_err!("the columns of a list are poisoned");
         };
-        Ok(Arc::new(match columns.get(number) {
+        let ty = input.data_type();
+        if *number == OWN_CELL {
+            return Ok(Arc::new(Field::new(
+                LIST_CELL,
+                ty.clone(),
+                input.is_nullable(),
+            )));
+        }
+        Ok(Arc::new(match state.columns.get(number) {
             Some(column) => {
-                let field = if column.zoned && !input.data_type().is_null() {
-                    field.with_data_type(ltz::ltz_type())
-                } else {
-                    field
-                };
+                let to = column.to.filter(|_| !ty.is_null());
+                let ty = to.map_or_else(|| ty.clone(), Type::arrow);
+                let field = Field::new(LIST_CELL, ty, input.is_nullable());
                 widths::field_with(&field, column.width)
             }
-            None => field,
+            None => {
+                let constant = args.scalar_arguments.first().copied().flatten();
+                let seen = Seen::new(ty, constant, None, Width::of_field(input));
+                state.seen.entry(*number).or_default().push(seen);
+                Field::new(LIST_CELL, DataType::Null, true)
+            }
         }))
     }
 
@@ -131,20 +608,36 @@ impl ScalarUDFImpl for Cell {
     }
 }
 
-/// `plan` without [`Cell`], and the columns that have a length, a scale or a
-/// zone. If the plan is `inserted` and is the `INSERT`'s own list, its cells
-/// that are cast to text don't count: each goes to its table's column alone.
-pub(crate) fn typed(plan: LogicalPlan, inserted: bool) -> Result<(LogicalPlan, Columns)> {
+/// `plan` without [`Cell`], with its cells as the type of their column, and the
+/// columns. `inserted` are the ones that an `INSERT` writes to. If the
+/// plan is the `INSERT`'s own list, whose cells are cast to text, those get
+/// their column's type too, below that cast.
+///
+/// # Errors
+/// As [`common`].
+pub(crate) fn typed(
+    ctx: &SessionContext,
+    plan: LogicalPlan,
+    inserted: &[ColumnSpec],
+) -> Result<(LogicalPlan, Columns)> {
     let mut columns = Columns::new();
-    let own_list = inserted && is_list(&plan);
+    let mut converted = Vec::new();
+    let own_list = !inserted.is_empty() && is_list(&plan);
+    let convert = Convert::new(ctx)?;
     let plan = plan.transform_up_with_subqueries(|node| match node {
-        LogicalPlan::Values(values) => {
-            let list = list(values, own_list, &mut columns)?;
-            Ok(Transformed::yes(LogicalPlan::Values(list)))
+        LogicalPlan::Values(mut values) => {
+            wrapped(&mut values, &convert, &mut columns)?;
+            if own_list {
+                converted.clear();
+                as_text(&mut values, inserted, &convert, &mut converted)?;
+            }
+            Ok(Transformed::yes(LogicalPlan::Values(values)))
         }
         node => Ok(Transformed::no(node)),
-    })?;
-    Ok((plan.data, columns))
+    });
+    // Also for an error.
+    with_state(ctx, |state| state.converted = converted)?;
+    Ok((plan?.data, columns))
 }
 
 /// Whether `plan` is a `VALUES` list, perhaps with the columns of a table that
@@ -161,87 +654,213 @@ fn is_list(plan: &LogicalPlan) -> bool {
     matches!(plan, LogicalPlan::Values(_))
 }
 
-/// What a column's cells are so far.
-#[derive(Default)]
-struct Found {
-    number: Option<i64>,
-    zoned: bool,
-    widths: Vec<Width>,
-}
-
-fn list(mut list: Values, own_list: bool, columns: &mut Columns) -> Result<Values> {
-    let none = DFSchema::empty();
-    let mut found: Vec<Found> = Vec::new();
-    found.resize_with(list.schema.fields().len(), Found::default);
-    for row in &mut list.values {
-        for ((cell, field), found) in row.iter_mut().zip(list.schema.fields()).zip(&mut found) {
-            let as_text = matches!(&*cell, Expr::Cast(c) if c.field.data_type().is_string());
-            let mut own = |own: &Expr, number: i64| -> Result<()> {
-                if own_list && as_text {
+/// Converts the cells of `list` that are in a [`Cell`], and adds the columns.
+fn wrapped(list: &mut Values, convert: &Convert, columns: &mut Columns) -> Result<()> {
+    for at in 0..list.schema.fields().len() {
+        let mut number = None;
+        let mut cells = Vec::new();
+        for cell in list.values.iter_mut().filter_map(|row| row.get_mut(at)) {
+            each_wrapped(cell, &mut |cell| {
+                let (own, of) = arguments(cell)?;
+                if of == OWN_CELL {
+                    *cell = own.clone();
                     return Ok(());
                 }
-                let ty = own.type_of(&none)?;
-                found.number = Some(number);
-                found.zoned |= matches!(ty, DataType::Timestamp(_, Some(_)));
-                // A string beside another type is read as that.
-                let read = ty.is_string() && !field.data_type().is_string();
-                found.widths.push(if read || ty.is_null() {
-                    Width::Null
-                } else {
-                    Width::of_expr(own, &none)?
-                });
+                number = Some(of);
+                cells.push(Seen::of(own)?);
                 Ok(())
-            };
-            unwrap(cell, &none, &mut own)?;
+            })?;
         }
-    }
-    for found in found {
-        let width = widths::widest(&found.widths, Rule::Union);
-        let recorded = !matches!(width, None | Some(Width::Null | Width::Date | Width::Other));
-        if let Some(number) = found.number
-            && (found.zoned || recorded)
-        {
-            let zoned = found.zoned;
-            columns.insert(number, Column { zoned, width });
+        let Some(number) = number else {
+            continue;
+        };
+        let column = column(&cells)?;
+        let mut cells = cells.into_iter();
+        for cell in list.values.iter_mut().filter_map(|row| row.get_mut(at)) {
+            each_wrapped(cell, &mut |cell| {
+                let own = arguments(cell)?.0.clone();
+                *cell = match (column.to, cells.next()) {
+                    (Some(to), Some(seen)) if seen.kind != Kind::Null => {
+                        convert.cell(own, &seen, to)
+                    }
+                    _ => own,
+                };
+                Ok(())
+            })?;
         }
+        columns.insert(number, column);
     }
-    Ok(list)
+    Ok(())
 }
 
-/// `cell` with what is in a [`Cell`] in its place, after `seen` has looked at it.
-fn unwrap(
-    cell: &mut Expr,
-    schema: &DFSchema,
-    seen: &mut impl FnMut(&Expr, i64) -> Result<()>,
-) -> Result<()> {
-    match cell {
-        Expr::Alias(a) => return unwrap(&mut a.expr, schema, seen),
-        Expr::Cast(c) => return unwrap(&mut c.expr, schema, seen),
-        Expr::ScalarFunction(f) if f.func.name() == LIST_CELL => {}
-        // A cell for a VARIANT column.
-        Expr::ScalarFunction(f) => {
-            for arg in &mut f.args {
-                unwrap(arg, schema, seen)?;
-            }
-            return Ok(());
-        }
-        _ => return Ok(()),
+/// The cell in a call of [`Cell`], and the number of its column.
+fn arguments(call: &Expr) -> Result<(&Expr, i64)> {
+    if let Expr::ScalarFunction(function) = call
+        && let [own, Expr::Literal(ScalarValue::Int64(Some(number)), _)] = function.args.as_slice()
+    {
+        return Ok((own, *number));
     }
-    let ty = cell.type_of(schema)?;
-    let Expr::ScalarFunction(mut function) = std::mem::take(cell) else {
-        return internal_err!("the call just seen");
-    };
-    let Some(Expr::Literal(ScalarValue::Int64(Some(number)), _)) = function.args.pop() else {
-        return internal_err!("{LIST_CELL} takes a number");
-    };
-    let Some(own) = function.args.pop() else {
-        return internal_err!("{LIST_CELL} takes a cell");
-    };
-    seen(&own, number)?;
-    *cell = if own.type_of(schema)? == ty {
-        own
-    } else {
-        Expr::Cast(Cast::new(Box::new(own), ty))
-    };
+    internal_err!("{LIST_CELL} takes a cell and a number")
+}
+
+/// Has `act` see each call of [`Cell`] in a cell, below its casts.
+fn each_wrapped(cell: &mut Expr, act: &mut impl FnMut(&mut Expr) -> Result<()>) -> Result<()> {
+    match cell {
+        Expr::Alias(a) => each_wrapped(&mut a.expr, act),
+        Expr::Cast(c) => each_wrapped(&mut c.expr, act),
+        Expr::ScalarFunction(f) if f.func.name() == LIST_CELL => act(cell),
+        // A cell for a VARIANT column.
+        Expr::ScalarFunction(f) => f.args.iter_mut().try_for_each(|arg| each_wrapped(arg, act)),
+        _ => Ok(()),
+    }
+}
+
+/// Converts the cells of an `INSERT`'s own `list`, which are cast to text for its
+/// `columns`, and adds the ones it converts to `converted`.
+///
+/// # Errors
+/// As [`common`], and [`assign::check_type`] for the type of the list's column.
+fn as_text(
+    list: &mut Values,
+    columns: &[ColumnSpec],
+    convert: &Convert,
+    converted: &mut Vec<Converted>,
+) -> Result<()> {
+    /// The value of a cell that is cast to text, or that a VARIANT takes.
+    fn value(cell: &mut Expr) -> Option<&mut Expr> {
+        match cell {
+            Expr::Alias(a) => value(&mut a.expr),
+            Expr::Cast(c) if c.field.data_type().is_string() => Some(c.expr.as_mut()),
+            // For a VARIANT column.
+            Expr::ScalarFunction(f) if f.func.name() == variant::CELL => f.args.first_mut(),
+            _ => None,
+        }
+    }
+    for (at, column) in columns.iter().enumerate() {
+        let cells = list.values.iter_mut().filter_map(|row| row.get_mut(at));
+        let Some(mut cells) = cells.map(value).collect::<Option<Vec<_>>>() else {
+            continue;
+        };
+        let seen = cells.iter().map(|cell| Seen::of(cell));
+        let seen = seen.collect::<Result<Vec<_>>>()?;
+        // `as_text.rs` checks these, with the column's own type.
+        if seen.iter().any(|cell| cell.kind == Kind::Bytes) {
+            continue;
+        }
+        let constant = |(cell, seen): (&&mut Expr, &Seen)| match (&**cell, &seen.kind) {
+            (_, Kind::Typed(_, digits)) => digits.clone(),
+            (Expr::Literal(value, _), _) => Some(value.to_string()),
+            _ => None,
+        };
+        // For the errors from here on.
+        converted.push(Converted {
+            column: column.name.clone(),
+            constants: cells.iter().zip(&seen).filter_map(constant).collect(),
+        });
+        let Some((to, mixed)) = common(&seen)? else {
+            converted.pop();
+            continue;
+        };
+        // Cells whose text the column would read as another value than the cell,
+        // or not at all: a number for a BOOLEAN, a timestamp for a TIME, and a
+        // FLOAT, which is rounded from its exact value.
+        let through = match (to, column.ty) {
+            (Type::Number(_) | Type::Float, SfType::Boolean) => Some(DataType::Boolean),
+            (Type::Ntz(_), SfType::Time { .. }) => Some(Type::Time(9).arrow()),
+            (Type::Float, SfType::Number { precision, scale }) => {
+                Some(Type::Number((precision, scale)).arrow())
+            }
+            _ => None,
+        };
+        let scales = || {
+            let scale = |cell: &Seen| match cell.kind {
+                Kind::Typed(Type::Number((_, scale)), _) => Some(scale),
+                _ => None,
+            };
+            seen.iter().filter_map(scale)
+        };
+        // Numbers of several scales have one in their text; a column of numbers
+        // doesn't show it, but a VARIANT does.
+        let mut same = mixed;
+        if let Type::Number((precision, _)) = to {
+            let several = scales().min() != scales().max();
+            same |= several
+                && (precision == MAX_NUMBER_PRECISION
+                    || matches!(column.ty, SfType::Varchar { .. } | SfType::Variant));
+        }
+        if !same && through.is_none() {
+            converted.pop();
+            continue;
+        }
+        assign::check_type(column, to.sf()).map_err(external)?;
+        fits(&seen, to)?;
+        for (cell, seen) in cells.iter_mut().zip(&seen) {
+            if seen.kind == Kind::Null {
+                continue;
+            }
+            let mut own = std::mem::take(*cell);
+            if same {
+                own = convert.cell(own, seen, to);
+            }
+            **cell = match &through {
+                Some(ty @ DataType::Decimal128(..)) => rounded(own, ty),
+                Some(ty) => Expr::Cast(Cast::new(Box::new(own), ty.clone())),
+                None => own,
+            };
+        }
+    }
     Ok(())
+}
+
+/// The `FLOAT` `own` as a number of the type `ty`; as it is where it doesn't fit,
+/// which the column then fails on.
+fn rounded(own: Expr, ty: &DataType) -> Expr {
+    let number = Expr::TryCast(TryCast::new(Box::new(own.clone()), ty.clone()));
+    let text = |value| Box::new(Expr::Cast(Cast::new(Box::new(value), DataType::Utf8)));
+    let fits = Box::new(number.clone().is_not_null());
+    Expr::Case(Case::new(None, vec![(fits, text(number))], Some(text(own))))
+}
+
+/// A function that reads the clock of a `TIMESTAMP_NTZ`, or the instant of a
+/// `TIMESTAMP_LTZ`, as a time in UTC of the type `to`.
+fn in_utc(to: DataType) -> ScalarUDF {
+    ScalarUDF::from(InUtc {
+        to,
+        signature: Signature::any(1, Volatility::Immutable),
+    })
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct InUtc {
+    to: DataType,
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for InUtc {
+    fn name(&self) -> &'static str {
+        "snowmock_in_utc"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(self.to.clone())
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let [value] = args.args.as_slice() else {
+            return internal_err!("{} takes one argument", self.name());
+        };
+        let array = value.to_array(args.number_rows)?;
+        let instants = array.as_primitive::<TimestampNanosecondType>();
+        if timestamp_tz::is_timestamp_tz(&self.to) {
+            let offsets = vec![Some(0); instants.len()];
+            let array = timestamp_tz::column(instants.iter().collect(), offsets)?;
+            return Ok(ColumnarValue::Array(array));
+        }
+        let array = instants.clone().with_data_type(self.to.clone());
+        Ok(ColumnarValue::Array(Arc::new(array)))
+    }
 }

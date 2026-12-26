@@ -60,11 +60,10 @@ fn a_string_beside_a_date_or_timestamp() {
             "('2024-05-06 12:00:00'), ('2024-05-07'::date)",
             "2024-05-06 ; 2024-05-07",
         ),
-        // Snowflake makes this column a TIMESTAMP_NTZ(9) and keeps 12:00;
-        // snowmock refuses the list.
+        // A TIMESTAMP_NTZ(9), which keeps 12:00.
         (
             "('2024-05-06 12:00:00'), ('2024-05-07'::date), (to_timestamp_ntz('2024-05-07 01:02:03'))",
-            "SNOWMOCK-0001",
+            "2024-05-06 12:00:00.000 ; 2024-05-07 00:00:00.000 ; 2024-05-07 01:02:03.000",
         ),
         (
             "('2024-05-06'), (to_date('2024-05-07'))",
@@ -79,10 +78,9 @@ fn a_string_beside_a_date_or_timestamp() {
             "(current_date()), ('2024-05-06')",
             "1969-12-31 ; 2024-05-06",
         ),
-        // Snowflake makes this a TIMESTAMP_NTZ; snowmock refuses the list.
         (
             "('2024-05-06 12:00:00'), (current_date), ('2024-05-07 01:02:03'::timestamp_ntz)",
-            "SNOWMOCK-0001",
+            "2024-05-06 12:00:00.000 ; 1969-12-31 00:00:00.000 ; 2024-05-07 01:02:03.000",
         ),
         ("('abc'), ('2024-05-07 01:02:03'::timestamp_ntz)", "100035"),
         ("('2024-05-07 01:02:03'::timestamp_ntz), ('abc')", "100035"),
@@ -101,4 +99,47 @@ fn a_subquery_as_a_cell() {
         run(&svc, &token, "select column1 from values ((select 1))"),
         "SNOWMOCK-0001"
     );
+}
+
+#[test]
+fn lists_inside_other_statements() {
+    // What reads the column is planned with its type.
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create table d.public.t (a number(10,2), s string, v variant)",
+        "create view d.public.w as select column1 a from values (1), ('2.50')",
+    ] {
+        svc.execute(&token, sql).ok().unwrap();
+    }
+    for (sql, expected) in [
+        (
+            "select (sum(column1) + 1)::varchar from values (1), ('2.5')",
+            "4.5",
+        ),
+        (
+            "select (x.column1 + y.column1)::varchar from values (1), ('2.5') as x join \
+             (select column1 from values ('7'), (3.25)) y on x.column1 < 2 order by 1",
+            "4.25 ; 8.00",
+        ),
+        ("select a::varchar from d.public.w order by a", "1.0 ; 2.5"),
+        (
+            "with c as (select column1 a from values ('2024-05-06 01:00:00'), \
+             ('2024-05-07'::date)) select dateadd(day, 1, a)::varchar from c order by 1",
+            "2024-05-07 ; 2024-05-08",
+        ),
+        (
+            "merge into d.public.t using (select * from values (1, 'a'), ('2.5', 'b')) u on \
+             t.a = u.column1 when not matched then insert (a, s) values (u.column1, u.column1)",
+            "Number { unscaled: 2, scale: 0 }",
+        ),
+        ("select s from d.public.t order by a", "1.0 ; 2.5"),
+        ("insert into d.public.t (v) values ('a'), (1)", "100038"),
+        (
+            "select column1::varchar from values (1), (2.5), (null) order by 1",
+            "1.0 ; 2.5 ; Null",
+        ),
+    ] {
+        assert_eq!(run(&svc, &token, sql), expected, "{sql}");
+    }
 }

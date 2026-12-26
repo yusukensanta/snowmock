@@ -1,0 +1,358 @@
+> CREATE OR REPLACE TABLE ~V (id INT, s STRING, n NUMBER(10,2), f FLOAT, b BOOLEAN, d DATE, t TIME, ts TIMESTAMP_NTZ, l TIMESTAMP_LTZ, v5 VARCHAR(5))
+ok
+
+> INSERT INTO ~V (id, s) VALUES (1, 1), (2, '1.50'), (3, '007')
+[{"#rows inserted":3}]
+
+> INSERT INTO ~V (id, s) VALUES (4, 1.5), (5, '1.505'), (6, '007')
+[{"#rows inserted":3}]
+
+> INSERT INTO ~V (id, s) VALUES (7, 1), (8, 'abc')
+ERR 100038 22018 DML operation to table ~V failed on column S with error: Numeric value 'abc' is not recognized
+
+> INSERT INTO ~V (id, s) VALUES (9, TRUE), (10, 'yes'), (11, 'f')
+[{"#rows inserted":3}]
+
+> INSERT INTO ~V (id, s) VALUES (12, TRUE), (13, 'abc')
+ERR 100037 22018 DML operation to table ~V failed on column S with error: Boolean value 'abc' is not recognized
+
+> INSERT INTO ~V (id, s) VALUES (14, 1.5::FLOAT), (15, '1.50'), (16, '1e3')
+[{"#rows inserted":3}]
+
+> INSERT INTO ~V (id, s) VALUES (17, TRUE), (18, 1)
+[{"#rows inserted":2}]
+
+> INSERT INTO ~V (id, s) VALUES (19, 1.50), (20, 2), (21, 1e2), (22, NULL)
+[{"#rows inserted":4}]
+
+> INSERT INTO ~V (id, n) VALUES (23, 1), (24, '1.55')
+[{"#rows inserted":2}]
+
+> INSERT INTO ~V (id, n) VALUES (25, 1.5), (26, '1.55')
+[{"#rows inserted":2}]
+
+> INSERT INTO ~V (id, f) VALUES (27, 1), (28, '1.55')
+[{"#rows inserted":2}]
+
+> INSERT INTO ~V (id, b) VALUES (29, 1), (30, 'yes')
+ERR 100038 22018 DML operation to table ~V failed on column B with error: Numeric value 'yes' is not recognized
+
+> INSERT INTO ~V (id, b) VALUES (31, 1), (32, '2')
+[{"#rows inserted":2}]
+
+> INSERT INTO ~V (id, s) VALUES (70, 1), (71, TRUE)
+ERR 2013 22000 SQL compilation error:
+Invalid data type [BOOLEAN] in VALUES clause
+
+> INSERT INTO ~V (id, s) VALUES (72, '2024-03-11'::DATE), (73, 1)
+ERR 2013 22000 SQL compilation error:
+Invalid data type [NUMBER(1,0)] in VALUES clause
+
+> INSERT INTO ~V (id, s) VALUES (74, 1), (75, '1.234567'::VARCHAR), (76, UPPER('2.5')), (77, 'a' || 'b')
+ERR 100038 22018 DML operation to table ~V failed on column S with error: Numeric value 'ab' is not recognized
+
+> INSERT INTO ~V (id, f) VALUES (78, 1), (79, '1.234567'::VARCHAR), (80, '1e-7')
+[{"#rows inserted":3}]
+
+> INSERT INTO ~V (id, b) VALUES (81, TRUE), (82, '2'), (83, 'on')
+ERR 100037 22018 DML operation to table ~V failed on column B with error: Boolean value '2' is not recognized
+
+> INSERT INTO ~V (id, n) VALUES (86, TRUE), (87, '1')
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting NUMBER(10,2) but got BOOLEAN for column N
+
+> INSERT INTO ~V (id, n) VALUES (88, 1.5::FLOAT), (89, '1.555'), (90, 2)
+[{"#rows inserted":3}]
+
+> INSERT INTO ~V (id, v5) VALUES (95, 1.5), (96, '12.3456')
+ERR 100078 22000 DML operation to table ~V failed on column V5 with error: String '1.5000' is too long and would be truncated
+
+> INSERT INTO ~V (id, n) VALUES (106, 1.5), (107, 12345678901234567890123456789012345678)
+ERR 100039 22003 DML operation to table ~V failed on column N with error: Numeric value '12345678901234567890123456789012345678' is out of range
+
+> SELECT id, s, n, f, b FROM ~V ORDER BY id
+[{"B":null,"F":null,"ID":1,"N":null,"S":"1.0"},{"B":null,"F":null,"ID":2,"N":null,"S":"1.5"},{"B":null,"F":null,"ID":3,"N":null,"S":"7.0"},{"B":null,"F":null,"ID":4,"N":null,"S":"1.500"},{"B":null,"F":null,"ID":5,"N":null,"S":"1.505"},{"B":null,"F":null,"ID":6,"N":null,"S":"7.000"},{"B":null,"F":null,"ID":9,"N":null,"S":"true"},{"B":null,"F":null,"ID":10,"N":null,"S":"true"},{"B":null,"F":null,"ID":11,"N":null,"S":"false"},{"B":null,"F":null,"ID":14,"N":null,"S":"1.5"},{"B":null,"F":null,"ID":15,"N":null,"S":"1.5"},{"B":null,"F":null,"ID":16,"N":null,"S":"1000"},{"B":null,"F":null,"ID":17,"N":null,"S":"true"},{"B":null,"F":null,"ID":18,"N":null,"S":"true"},{"B":null,"F":null,"ID":19,"N":null,"S":"1.5"},{"B":null,"F":null,"ID":20,"N":null,"S":"2.0"},{"B":null,"F":null,"ID":21,"N":null,"S":"100.0"},{"B":null,"F":null,"ID":22,"N":null,"S":null},{"B":null,"F":null,"ID":23,"N":1,"S":null},{"B":null,"F":null,"ID":24,"N":1.55,"S":null},{"B":null,"F":null,"ID":25,"N":1.5,"S":null},{"B":null,"F":null,"ID":26,"N":1.55,"S":null},{"B":null,"F":1.000000000000000e+00,"ID":27,"N":null,"S":null},{"B":null,"F":1.550000000000000e+00,"ID":28,"N":null,"S":null},{"B":true,"F":null,"ID":31,"N":null,"S":null},{"B":true,"F":null,"ID":32,"N":null,"S":null},{"B":null,"F":1.000000000000000e+00,"ID":78,"N":null,"S":null},{"B":null,"F":1.234567000000000e+00,"ID":79,"N":null,"S":null},{"B":null,"F":1.000000000000000e-07,"ID":80,"N":null,"S":null},{"B":null,"F":null,"ID":88,"N":1.5,"S":null},{"B":null,"F":null,"ID":89,"N":1.55,"S":null},{"B":null,"F":null,"ID":90,"N":2,"S":null}]
+
+> INSERT INTO ~V (id, d) VALUES (40, '2024-03-11'::DATE), (41, '2024-03-12 23:00:00 -0800'), (42, '1700000000')
+[{"#rows inserted":3}]
+
+> INSERT INTO ~V (id, d) VALUES (43, '2024-03-11 23:30:00'::TIMESTAMP_NTZ), (44, '2024-03-12 23:00:00 -0800')
+[{"#rows inserted":2}]
+
+> INSERT INTO ~V (id, d) VALUES (45, '2024-03-11 23:30:00 -0700'::TIMESTAMP_LTZ), (46, '2024-03-12 03:00:00 +0000'), (47, '2024-03-13'::DATE)
+[{"#rows inserted":3}]
+
+> INSERT INTO ~V (id, d) VALUES (48, '2024-03-11 23:30:00 +0900'::TIMESTAMP_TZ), (49, '2024-03-12 03:00:00 +0000')
+[{"#rows inserted":2}]
+
+> INSERT INTO ~V (id, t) VALUES (50, '10:00:00'::TIME), (51, '11:12:13.5'), (52, '3600')
+[{"#rows inserted":3}]
+
+> INSERT INTO ~V (id, t) VALUES (53, '2024-03-11 23:30:00'::TIMESTAMP_NTZ), (54, '2024-03-12 03:00:00')
+[{"#rows inserted":2}]
+
+> INSERT INTO ~V (id, t) VALUES (55, '10:00:00'::TIME(0)), (56, '11:12:13.5')
+[{"#rows inserted":2}]
+
+> INSERT INTO ~V (id, s) VALUES (57, '10:00:00'::TIME), (58, '1:2:3.5')
+[{"#rows inserted":2}]
+
+> INSERT INTO ~V (id, s) VALUES (59, '2024-03-11 01:00:00'::TIMESTAMP_NTZ), (60, '2024-03-12T10:00:00+01:00'), (61, '2024-03-13'::DATE)
+[{"#rows inserted":3}]
+
+> INSERT INTO ~V (id, ts) VALUES (62, '2024-03-11'::DATE), (63, '2024-03-12 10:00:00'), (64, 'abc')
+ERR 100040 22007 DML operation to table ~V failed on column TS with error: Date 'abc' is not recognized
+
+> INSERT INTO ~V (id, ts) VALUES (65, CURRENT_DATE()), (66, '2024-03-12 10:00:00')
+[{"#rows inserted":2}]
+
+> INSERT INTO ~V (id, ts) VALUES (91, 1700000000), (92, '2024-03-12 10:00:00')
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting TIMESTAMP_NTZ(9) but got NUMBER(18,5) for column TS
+
+> INSERT INTO ~V (id, l) VALUES (100, '2024-03-11 10:00:00'::TIMESTAMP_NTZ), (101, '2024-03-12 10:00:00 +0100'::TIMESTAMP_LTZ), (102, '2024-03-13 10:00:00')
+[{"#rows inserted":3}]
+
+> INSERT INTO ~V (id, ts) VALUES (103, '2024-03-11 10:00:00'::TIMESTAMP_NTZ), (104, '2024-03-12 10:00:00 +0100'::TIMESTAMP_LTZ), (105, '2024-03-13'::DATE)
+[{"#rows inserted":3}]
+
+> INSERT INTO ~V (id, s) SELECT * FROM VALUES (93, '2024-03-11'::DATE), (94, '2024-03-12 10:00:00')
+[{"#rows inserted":2}]
+
+> SELECT id, s, d, t::VARCHAR t, ts FROM ~V WHERE id >= 40 AND id NOT IN (65, 78, 79, 80, 88, 89, 90) AND id < 100 ORDER BY id
+[{"D":"2024-03-11","ID":40,"S":null,"T":null,"TS":null},{"D":"2024-03-12","ID":41,"S":null,"T":null,"TS":null},{"D":"2023-11-14","ID":42,"S":null,"T":null,"TS":null},{"D":"2024-03-11","ID":43,"S":null,"T":null,"TS":null},{"D":"2024-03-12","ID":44,"S":null,"T":null,"TS":null},{"D":"2024-03-11","ID":45,"S":null,"T":null,"TS":null},{"D":"2024-03-11","ID":46,"S":null,"T":null,"TS":null},{"D":"2024-03-13","ID":47,"S":null,"T":null,"TS":null},{"D":"2024-03-11","ID":48,"S":null,"T":null,"TS":null},{"D":"2024-03-12","ID":49,"S":null,"T":null,"TS":null},{"D":null,"ID":50,"S":null,"T":"10:00:00","TS":null},{"D":null,"ID":51,"S":null,"T":"11:12:13","TS":null},{"D":null,"ID":52,"S":null,"T":"01:00:00","TS":null},{"D":null,"ID":53,"S":null,"T":"23:30:00","TS":null},{"D":null,"ID":54,"S":null,"T":"03:00:00","TS":null},{"D":null,"ID":55,"S":null,"T":"10:00:00","TS":null},{"D":null,"ID":56,"S":null,"T":"11:12:13","TS":null},{"D":null,"ID":57,"S":"10:00:00","T":null,"TS":null},{"D":null,"ID":58,"S":"01:02:03","T":null,"TS":null},{"D":null,"ID":59,"S":"2024-03-11 01:00:00.000","T":null,"TS":null},{"D":null,"ID":60,"S":"2024-03-12 10:00:00.000","T":null,"TS":null},{"D":null,"ID":61,"S":"2024-03-13 00:00:00.000","T":null,"TS":null},{"D":null,"ID":66,"S":null,"T":null,"TS":"2024-03-12 00:00:00.000"},{"D":null,"ID":93,"S":"2024-03-11","T":null,"TS":null},{"D":null,"ID":94,"S":"2024-03-12","T":null,"TS":null}]
+
+> SELECT id, TO_VARCHAR(l, 'YYYY-MM-DD HH24:MI:SS TZHTZM') l, ts FROM ~V WHERE id >= 100 ORDER BY id
+[{"ID":100,"L":"2024-03-11 03:00:00 -0700","TS":null},{"ID":101,"L":"2024-03-12 02:00:00 -0700","TS":null},{"ID":102,"L":"2024-03-13 10:00:00 -0700","TS":null},{"ID":103,"L":null,"TS":"2024-03-11 03:00:00.000"},{"ID":104,"L":null,"TS":"2024-03-12 02:00:00.000"},{"ID":105,"L":null,"TS":"2024-03-13 00:00:00.000"}]
+
+> SELECT column1 FROM VALUES ('1.50', TRUE, 1, 1.5), ('007', 1, FALSE, 1.5::FLOAT), (2, NULL, 'yes', '2')
+ERR 2013 22000 SQL compilation error:
+Invalid data type [BOOLEAN] in VALUES clause
+
+> SELECT column1 FROM VALUES (1), ('abc')
+ERR 100038 22018 Numeric value 'abc' is not recognized
+
+> SELECT column1 FROM VALUES ('2024-03-11'::DATE), (1)
+ERR 2013 22000 SQL compilation error:
+Invalid data type [NUMBER(1,0)] in VALUES clause
+
+> SELECT column1 FROM VALUES (TRUE), ('2024-03-11'::DATE)
+ERR 2013 22000 SQL compilation error:
+Invalid data type [DATE] in VALUES clause
+
+> SELECT column1 FROM VALUES ('10:00:00'::TIME), ('2024-03-11 10:00:00'::TIMESTAMP_NTZ)
+ERR 1010 42846 SQL compilation error:
+incompatible types: [TIME(9)] and [TIMESTAMP_NTZ(9)]
+
+> SELECT column1 FROM VALUES ('2024-03-11 10:00:00'::TIMESTAMP_NTZ), ('10:00:00'::TIME)
+ERR 1010 42846 SQL compilation error:
+incompatible types: [TIME(9)] and [TIMESTAMP_NTZ(9)]
+
+> SELECT column1 FROM VALUES ('2024-03-11'::DATE), ('10:00:00'::TIME)
+ERR 2013 22000 SQL compilation error:
+Invalid data type [TIME(9)] in VALUES clause
+
+> SELECT column1 FROM VALUES (TO_BINARY('ab')), ('cd')
+ERR 2013 22000 SQL compilation error:
+Invalid data type [VARCHAR(2)] in VALUES clause
+
+> SELECT column1 FROM VALUES ('cd'), (TO_BINARY('ab'))
+ERR 2013 22000 SQL compilation error:
+Invalid data type [BINARY(67108864)] in VALUES clause
+snowmock: ERR 2013 22000 SQL compilation error:
+Invalid data type [BINARY(8388608)] in VALUES clause
+
+> SELECT column1 FROM VALUES ('2024-03-11'::DATE), ('')
+ERR 100040 22007 Date '' is not recognized
+
+> SELECT column1 FROM VALUES (1), ('')
+ERR 100038 22018 Numeric value '' is not recognized
+
+> SELECT column1 FROM VALUES (1.5), ('12345678901234567890123456789012345678')
+ERR 100039 22003 Numeric value '12345678901234567890123456789012345678' is out of range
+
+> SELECT column1 FROM VALUES (1), ('123456789012345'::VARCHAR)
+ERR 100038 22018 Numeric value '123456789012345' is not recognized
+snowmock: ERR 100039 22003 Numeric value '123456789012345' is out of range
+
+> SELECT column1 FROM VALUES (TRUE, 'yes'), (2, TRUE), ('no', 0)
+ERR 100037 22018 Boolean value '2' is not recognized
+
+> SELECT column1 FROM VALUES (TRUE), (1.5::FLOAT), (0.4)
+ERR 100037 22018 Boolean value '1.5' is not recognized
+snowmock: ERR SNOWMOCK-0001 0A000 a FLOAT after a BOOLEAN
+
+> SELECT column1 FROM VALUES ('1'), (2), (TRUE)
+ERR 2013 22000 SQL compilation error:
+Invalid data type [BOOLEAN] in VALUES clause
+
+> SELECT column1 FROM VALUES (TRUE), (5::NUMBER(10,2))
+ERR 100037 22018 Boolean value '5' is not recognized
+snowmock: ERR SNOWMOCK-0001 0A000 a number after a BOOLEAN
+
+> SELECT column1 FROM VALUES ('1'), (TRUE), (1)
+ERR 100038 22018 Numeric value 'TRUE' is not recognized
+snowmock: ERR SNOWMOCK-0001 0A000 a string, a BOOLEAN and a number
+
+> SELECT column1 FROM VALUES ('10:00:00'::TIME), (1)
+ERR 2013 22000 SQL compilation error:
+Invalid data type [NUMBER(1,0)] in VALUES clause
+
+> SELECT column1 FROM VALUES (1), ('2024-03-11'::DATE)
+ERR 2013 22000 SQL compilation error:
+Invalid data type [DATE] in VALUES clause
+
+> SELECT column1 FROM VALUES ('2024-03-11 10:00:00 +0100'::TIMESTAMP_LTZ, '2024-03-11 10:00:00 +0100'::TIMESTAMP_TZ), ('2024-03-12 10:00:00 +0100'::TIMESTAMP_TZ, '2024-03-12 10:00:00 +0100'::TIMESTAMP_LTZ), ('2024-03-13 10:00:00', '2024-03-13 10:00:00')
+ERR 2013 22000 SQL compilation error:
+Invalid data type [TIMESTAMP_TZ(9)] in VALUES clause
+
+> SELECT column1 FROM VALUES (1.5), (12345678901234567890123456789012345678)
+ERR 100039 22003 Numeric value '12345678901234567890123456789012345678' is out of range
+snowmock: ERR 100046 22003 Number out of representable range: type FIXED[SB16](38,1){not null}, value 12345678901234567890123456789012345678
+
+> SELECT column1 FROM VALUES (1.5::FLOAT), ('abc')
+ERR 100038 22018 Numeric value 'abc' is not recognized
+
+> SELECT column1 FROM VALUES (1.5::FLOAT), (TRUE)
+ERR 2013 22000 SQL compilation error:
+Invalid data type [BOOLEAN] in VALUES clause
+
+> SELECT TO_VARCHAR(column1, 'YYYY-MM-DD HH24:MI:SS') a FROM VALUES ('2024-03-11'::DATE), ('2024-03-11 10:00:00 +0100'::TIMESTAMP_TZ), ('2024-03-11 10:00:00'::TIMESTAMP_NTZ)
+[{"A":"2024-03-11 00:00:00"},{"A":"2024-03-11 10:00:00"},{"A":"2024-03-11 10:00:00"}]
+
+> CREATE OR REPLACE TABLE ~K1 AS SELECT * FROM VALUES (1, 1.5, TRUE, 1.5::FLOAT, 1, 1, 1, 1, 1, 1, 1), ('1.50', '1.505', 'yes', '1e3', '1.5' || '05', '1.5'::VARCHAR, '1e3', ' 2.25 ', '-0.5', '+12.5', '1.5e-3'), ('007', '7', 'f', '2', NULL, 2, 3, 4, 5, 6, 7)
+ok
+
+> DESCRIBE TABLE ~K1
+COLUMN1 NUMBER(2,1) null
+COLUMN2 NUMBER(4,3) null
+COLUMN3 BOOLEAN null
+COLUMN4 FLOAT null
+COLUMN5 NUMBER(18,5) null
+COLUMN6 NUMBER(18,5) null
+COLUMN7 NUMBER(4,0) null
+COLUMN8 NUMBER(18,5) null
+COLUMN9 NUMBER(2,1) null
+COLUMN10 NUMBER(3,1) null
+COLUMN11 NUMBER(5,4) null
+
+> SELECT * FROM ~K1 ORDER BY 1, 2
+[{"COLUMN1":1,"COLUMN10":1,"COLUMN11":1,"COLUMN2":1.5,"COLUMN3":true,"COLUMN4":1.500000000000000e+00,"COLUMN5":1,"COLUMN6":1,"COLUMN7":1,"COLUMN8":1,"COLUMN9":1},{"COLUMN1":1.5,"COLUMN10":12.5,"COLUMN11":0.0015,"COLUMN2":1.505,"COLUMN3":true,"COLUMN4":1.000000000000000e+03,"COLUMN5":1.505,"COLUMN6":1.5,"COLUMN7":1000,"COLUMN8":2.25,"COLUMN9":-0.5},{"COLUMN1":7,"COLUMN10":6,"COLUMN11":7,"COLUMN2":7,"COLUMN3":false,"COLUMN4":2.000000000000000e+00,"COLUMN5":null,"COLUMN6":2,"COLUMN7":3,"COLUMN8":4,"COLUMN9":5}]
+
+> CREATE OR REPLACE TABLE ~K2 AS SELECT * FROM VALUES (1, '2024-03-11'::DATE, '10:00:00'::TIME, '2024-03-11 01:00:00'::TIMESTAMP_NTZ, '2024-03-11'::DATE, '2024-03-11'::DATE, '2024-03-11 01:00:00.5'::TIMESTAMP_NTZ(0), '2024-03-11 10:00:00.12345'::TIMESTAMP_NTZ(3), '10:00:00.12345'::TIME(3), '2024-03-11 10:00:00'::TIMESTAMP_NTZ), (2, '2024-03-12 10:00:00 +0100', '11:12:13.123', '2024-03-12 10:00:00 +0100', '2024-03-11 10:00:00'::TIMESTAMP_NTZ, '2024-03-11 10:00:00 +0100'::TIMESTAMP_LTZ, '2024-03-12 10:00:00.789', '2024-03-11 10:00:00.98765', '10:00:00.98765', '2024-03-12 10:00:00 +0100'::TIMESTAMP_LTZ), (3, '1700000000', '3600', '1700000000', '2024-03-12 11:00:00', '2024-03-12 11:00:00 +0000', NULL, '2024-03-11 10:00:00.98765'::TIMESTAMP_NTZ(1), '10:00:00.98765'::TIME(1), '2024-03-13')
+ok
+
+> DESCRIBE TABLE ~K2
+COLUMN1 NUMBER(1,0) null
+COLUMN2 DATE null
+COLUMN3 TIME(9) null
+COLUMN4 TIMESTAMP_NTZ(9) null
+COLUMN5 TIMESTAMP_NTZ(9) null
+COLUMN6 TIMESTAMP_LTZ(9) null
+COLUMN7 TIMESTAMP_NTZ(0) null
+COLUMN8 TIMESTAMP_NTZ(3) null
+COLUMN9 TIME(3) null
+COLUMN10 TIMESTAMP_LTZ(9) null
+snowmock: COLUMN1 NUMBER(38,0) null
+COLUMN2 DATE null
+COLUMN3 TIME(9) null
+COLUMN4 TIMESTAMP_NTZ(9) null
+COLUMN5 TIMESTAMP_NTZ(9) null
+COLUMN6 TIMESTAMP_LTZ(9) null
+COLUMN7 TIMESTAMP_NTZ(0) null
+COLUMN8 TIMESTAMP_NTZ(3) null
+COLUMN9 TIME(3) null
+COLUMN10 TIMESTAMP_LTZ(9) null
+
+> SELECT column1 a, column2 b, TO_VARCHAR(column3, 'HH24:MI:SS.FF3') c, column4 d, column5 e, TO_VARCHAR(column6, 'YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM') f, column7 g, column8 h, TO_VARCHAR(column9, 'HH24:MI:SS.FF9') i, TO_VARCHAR(column10, 'YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM') j FROM ~K2 ORDER BY 1
+[{"A":1,"B":"2024-03-11","C":"10:00:00.000","D":"2024-03-11 01:00:00.000","E":"2024-03-11 00:00:00.000","F":"2024-03-11 00:00:00.000 -0700","G":"2024-03-11 01:00:00.000","H":"2024-03-11 10:00:00.123","I":"10:00:00.123000000","J":"2024-03-11 03:00:00.000 -0700"},{"A":2,"B":"2024-03-12","C":"11:12:13.123","D":"2024-03-12 10:00:00.000","E":"2024-03-11 10:00:00.000","F":"2024-03-11 02:00:00.000 -0700","G":"2024-03-12 10:00:00.000","H":"2024-03-11 10:00:00.987","I":"10:00:00.987000000","J":"2024-03-12 02:00:00.000 -0700"},{"A":3,"B":"2023-11-14","C":"01:00:00.000","D":"2023-11-14 22:13:20.000","E":"2024-03-12 11:00:00.000","F":"2024-03-12 04:00:00.000 -0700","G":null,"H":"2024-03-11 10:00:00.900","I":"10:00:00.900000000","J":"2024-03-13 00:00:00.000 -0700"}]
+
+> CREATE OR REPLACE TABLE ~K3 AS SELECT * FROM VALUES (1, '1.50', '1.234567'::VARCHAR, 1, 1.5::FLOAT, 12345678901234567890, 1.12345678::NUMBER(20,8), TRUE, FALSE, '2024-03-11'::DATE), (2, 12345.678, 1.5, 1.5::FLOAT, 2, '1.5'::VARCHAR, '1.5'::VARCHAR, 1.0, '0', '2024-03-11 10:00:00 +0100'::TIMESTAMP_TZ), (3, '7', 2, '1.25', '3.5', NULL, NULL::VARCHAR, 0, 1, '2024-03-11 10:00:00'::TIMESTAMP_NTZ)
+ok
+
+> DESCRIBE TABLE ~K3
+COLUMN1 NUMBER(1,0) null
+COLUMN2 NUMBER(8,3) null
+COLUMN3 NUMBER(18,5) null
+COLUMN4 FLOAT null
+COLUMN5 FLOAT null
+COLUMN6 NUMBER(25,5) null
+COLUMN7 NUMBER(21,8) null
+COLUMN8 BOOLEAN null
+COLUMN9 BOOLEAN null
+COLUMN10 TIMESTAMP_TZ(9) null
+snowmock: COLUMN1 NUMBER(38,0) null
+COLUMN2 NUMBER(8,3) null
+COLUMN3 NUMBER(18,5) null
+COLUMN4 FLOAT null
+COLUMN5 FLOAT null
+COLUMN6 NUMBER(25,5) null
+COLUMN7 NUMBER(21,8) null
+COLUMN8 BOOLEAN null
+COLUMN9 BOOLEAN null
+COLUMN10 TIMESTAMP_TZ(9) null
+
+> SELECT column1 a, column2 b, column3 c, column4 d, column5 e, column6 f, column7 g, column8 h, column9 i, TO_VARCHAR(column10, 'YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM') j FROM ~K3 ORDER BY 1
+[{"A":1,"B":1.5,"C":1.23457,"D":1.000000000000000e+00,"E":1.500000000000000e+00,"F":12345678901234567890,"G":1.12345678,"H":true,"I":false,"J":"2024-03-11 00:00:00.000 -0700"},{"A":2,"B":12345.678,"C":1.5,"D":1.500000000000000e+00,"E":2.000000000000000e+00,"F":1.5,"G":1.5,"H":true,"I":false,"J":"2024-03-11 10:00:00.000 +0100"},{"A":3,"B":7,"C":2,"D":1.250000000000000e+00,"E":3.500000000000000e+00,"F":null,"G":null,"H":false,"I":true,"J":"2024-03-11 10:00:00.000 Z"}]
+
+> SELECT column1 FROM VALUES (1), (TRUE)
+ERR 2013 22000 SQL compilation error:
+Invalid data type [BOOLEAN] in VALUES clause
+
+> INSERT INTO ~V (id, n, b) VALUES (110, 1.555::FLOAT, 5)
+[{"#rows inserted":1}]
+
+> INSERT INTO ~V (id, b, n) VALUES (111, 5, 1.555::FLOAT), (112, 0.4, 2.675::FLOAT)
+[{"#rows inserted":2}]
+
+> INSERT INTO ~V (id, n, s) VALUES (113, 'xy', 'a'), (114, 1, '2'), (115, 2, 'xy')
+ERR 100038 22018 DML operation to table ~V failed on column N with error: Numeric value 'xy' is not recognized
+
+> SELECT id, n, b FROM ~V WHERE id >= 110 ORDER BY 1
+[{"B":true,"ID":110,"N":1.55},{"B":true,"ID":111,"N":1.55},{"B":true,"ID":112,"N":2.67}]
+
+> CREATE OR REPLACE TABLE ~J (id INT, v VARIANT)
+ok
+
+> INSERT INTO ~J VALUES (1, 'a'), (2, 1)
+ERR 100038 22018 DML operation to table ~J failed on column V with error: Numeric value 'a' is not recognized
+
+> INSERT INTO ~J VALUES (3, '2.5'), (4, 1), (5, 1.25)
+[{"#rows inserted":3}]
+
+> INSERT INTO ~J VALUES (6, TRUE), (7, 'yes')
+[{"#rows inserted":2}]
+
+> INSERT INTO ~J VALUES (8, TRUE), (9, 5)
+ERR 100037 22018 DML operation to table ~J failed on column V with error: Boolean value '5' is not recognized
+
+> INSERT INTO ~J VALUES (10, 1), (11, 2.50), (12, NULL), (13, 1.5::FLOAT)
+[{"#rows inserted":4}]
+
+> SELECT id, v::VARCHAR v, TYPEOF(v) t FROM ~J ORDER BY id
+[{"ID":3,"T":"DECIMAL","V":"2.5"},{"ID":4,"T":"DECIMAL","V":"1"},{"ID":5,"T":"DECIMAL","V":"1.25"},{"ID":6,"T":"BOOLEAN","V":"true"},{"ID":7,"T":"BOOLEAN","V":"true"},{"ID":10,"T":"DOUBLE","V":"1"},{"ID":11,"T":"DOUBLE","V":"2.5"},{"ID":12,"T":null,"V":null},{"ID":13,"T":"DOUBLE","V":"1.5"}]
+snowmock: [{"ID":3,"T":"DECIMAL","V":"2.5"},{"ID":4,"T":"INTEGER","V":"1"},{"ID":5,"T":"DECIMAL","V":"1.25"},{"ID":6,"T":"BOOLEAN","V":"true"},{"ID":7,"T":"BOOLEAN","V":"true"},{"ID":10,"T":"DOUBLE","V":"1"},{"ID":11,"T":"DOUBLE","V":"2.5"},{"ID":12,"T":null,"V":null},{"ID":13,"T":"DOUBLE","V":"1.5"}]
+
+> CREATE OR REPLACE TABLE ~D (id INT, s STRING DEFAULT 'x', n NUMBER(10,2) DEFAULT 1.5, nn NUMBER(10,4) DEFAULT 5, ts TIMESTAMP_NTZ DEFAULT '2024-01-01'::DATE, tn TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP()::TIMESTAMP_NTZ, d DATE DEFAULT CURRENT_DATE(), nodef STRING, f FLOAT DEFAULT 1, l TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP(), b BOOLEAN DEFAULT TRUE)
+ok
+
+> INSERT INTO ~D (id, s) VALUES (1, DEFAULT), (2, 'abc'), (3, NULL)
+[{"#rows inserted":3}]
+
+> INSERT INTO ~D (id, s) VALUES (4, 1), (5, DEFAULT)
+ERR 100038 22018 DML operation to table ~D failed on column S with error: Numeric value 'x' is not recognized
+
+> INSERT INTO ~D (id, n, nn, f, b) VALUES (6, DEFAULT, DEFAULT, DEFAULT, DEFAULT), (7, '2.255', '1.23456', '2.5', 'no'), (8, 3, 1.5, 7, NULL)
+[{"#rows inserted":3}]
+
+> INSERT INTO ~D (id, ts, tn, d, l) VALUES (9, DEFAULT, DEFAULT, DEFAULT, DEFAULT), (10, '2024-03-12 10:00:00', '2024-03-12 10:00:00 +0100', '2024-03-12 10:00:00', '2024-03-12 10:00:00 +0100')
+[{"#rows inserted":2}]
+
+> INSERT INTO ~D (id, tn, l, ts) VALUES (11, '2024-03-12'::DATE, '2024-03-12'::DATE, '2024-03-12 10:00:00'::TIMESTAMP_NTZ), (12, DEFAULT, DEFAULT, DEFAULT), (13, '2024-03-12 10:00:00', '2024-03-12 10:00:00', '2024-03-12 10:00:00')
+[{"#rows inserted":3}]
+
+> INSERT INTO ~D (id, nodef) VALUES (14, DEFAULT), (15, 'abc'), (16, 'de')
+[{"#rows inserted":3}]
+
+> SELECT id, s, n, nn, f, b, ts, IFF(tn > '2025-01-01', 'now', tn::STRING) tn, IFF(d > '2025-01-01', 'today', d::STRING) d, nodef, IFF(l > '2025-01-01', 'now', l::STRING) l FROM ~D ORDER BY id
+[{"B":true,"D":"today","F":1.000000000000000e+00,"ID":1,"L":"now","N":1.5,"NN":5,"NODEF":null,"S":"x","TN":"now","TS":"2024-01-01 00:00:00.000"},{"B":true,"D":"today","F":1.000000000000000e+00,"ID":2,"L":"now","N":1.5,"NN":5,"NODEF":null,"S":"abc","TN":"now","TS":"2024-01-01 00:00:00.000"},{"B":true,"D":"today","F":1.000000000000000e+00,"ID":3,"L":"now","N":1.5,"NN":5,"NODEF":null,"S":null,"TN":"now","TS":"2024-01-01 00:00:00.000"},{"B":true,"D":"today","F":1.000000000000000e+00,"ID":6,"L":"now","N":1.5,"NN":5,"NODEF":null,"S":"x","TN":"now","TS":"2024-01-01 00:00:00.000"},{"B":false,"D":"today","F":2.500000000000000e+00,"ID":7,"L":"now","N":2.26,"NN":1.2346,"NODEF":null,"S":"x","TN":"now","TS":"2024-01-01 00:00:00.000"},{"B":null,"D":"today","F":7.000000000000000e+00,"ID":8,"L":"now","N":3,"NN":1.5,"NODEF":null,"S":"x","TN":"now","TS":"2024-01-01 00:00:00.000"},{"B":true,"D":"today","F":1.000000000000000e+00,"ID":9,"L":"now","N":1.5,"NN":5,"NODEF":null,"S":"x","TN":"now","TS":"2024-01-01 00:00:00.000"},{"B":true,"D":"2024-03-12","F":1.000000000000000e+00,"ID":10,"L":"2024-03-12 02:00:00.000 -0700","N":1.5,"NN":5,"NODEF":null,"S":"x","TN":"2024-03-12 10:00:00.000","TS":"2024-03-12 00:00:00.000"},{"B":true,"D":"today","F":1.000000000000000e+00,"ID":11,"L":"2024-03-12 00:00:00.000 -0700","N":1.5,"NN":5,"NODEF":null,"S":"x","TN":"2024-03-12 00:00:00.000","TS":"2024-03-12 10:00:00.000"},{"B":true,"D":"today","F":1.000000000000000e+00,"ID":12,"L":"now","N":1.5,"NN":5,"NODEF":null,"S":"x","TN":"now","TS":"2024-01-01 00:00:00.000"},{"B":true,"D":"today","F":1.000000000000000e+00,"ID":13,"L":"2024-03-12 10:00:00.000 -0700","N":1.5,"NN":5,"NODEF":null,"S":"x","TN":"2024-03-12 10:00:00.000","TS":"2024-03-12 10:00:00.000"},{"B":true,"D":"today","F":1.000000000000000e+00,"ID":14,"L":"now","N":1.5,"NN":5,"NODEF":null,"S":"x","TN":"now","TS":"2024-01-01 00:00:00.000"},{"B":true,"D":"today","F":1.000000000000000e+00,"ID":15,"L":"now","N":1.5,"NN":5,"NODEF":"abc","S":"x","TN":"now","TS":"2024-01-01 00:00:00.000"},{"B":true,"D":"today","F":1.000000000000000e+00,"ID":16,"L":"now","N":1.5,"NN":5,"NODEF":"de","S":"x","TN":"now","TS":"2024-01-01 00:00:00.000"}]

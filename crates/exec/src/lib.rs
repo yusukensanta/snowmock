@@ -684,10 +684,12 @@ impl Engine {
                 .iter()
                 .map(|&i| target.columns[i].clone())
                 .collect();
-            let plan = Plan::new(&ctx, &sql, &time, &written).await?;
-            Ok((plan, target, positions, time, counter))
+            let plan = Plan::new(&ctx, &sql, &time, &written)
+                .await
+                .map_err(|e| list_cells::named(&ctx, &target.table, e))?;
+            Ok((ctx, plan, target, positions, time, counter))
         };
-        self.run(planning, plan, |(plan, target, positions, time, counter)| async move {
+        self.run(planning, plan, |(ctx, plan, target, positions, time, counter)| async move {
             let schema = Arc::clone(&plan.schema);
             if schema.fields().len() != positions.len() {
                 return Err(SfError::new(
@@ -709,7 +711,10 @@ impl Engine {
             } else {
                 assign::check_types(pairs)?;
             }
-            let (schema, batches) = plan.collect().await?;
+            let (schema, batches) = plan
+                .collect()
+                .await
+                .map_err(|e| list_cells::named(&ctx, &target.table, e))?;
             let source = concat_batches(&schema, &batches)
                 .map_err(|e| SfError::internal(format!("concat: {e}")))?;
             let storing = Storing::new(&time).map_err(|e| engine_error(&e))?;
@@ -1337,16 +1342,28 @@ async fn plan(
         {
             planned = Ok(retried);
         }
-        let (state, plan) = planned?.into_parts();
-        let (plan, lists) = list_cells::typed(plan, !columns.is_empty())?;
-        Ok((state, plan, lists))
+        planned.map(DataFrame::into_parts)
     };
-    let (mut state, mut plan, lists) = parse().await.map_err(|e| engine_error(&e))?;
-    if !lists.is_empty() {
-        // Again, with the types of the columns of its `VALUES` lists.
-        list_cells::set(ctx, lists).map_err(|e| engine_error(&e))?;
-        (state, plan, _) = parse().await.map_err(|e| engine_error(&e))?;
-    }
+    // The types of the columns of `VALUES` lists are only known once they have
+    // been planned ([`list_cells`]).
+    let mut first = true;
+    let (mut state, plan) = loop {
+        let parsed = parse().await;
+        // Each time there are more of them, until all are known: a list is
+        // planned before what reads it.
+        if list_cells::learn(ctx).map_err(|e| engine_error(&e))? {
+            continue;
+        }
+        let (state, plan) = parsed.map_err(|e| engine_error(&e))?;
+        let typed = list_cells::typed(ctx, plan, columns);
+        let (plan, columns) = typed.map_err(|e| engine_error(&e))?;
+        // Some widths are only seen in the plan.
+        if first && list_cells::set(ctx, columns).map_err(|e| engine_error(&e))? {
+            first = false;
+            continue;
+        }
+        break (state, plan);
+    };
     state.execution_props_mut().query_execution_start_time = start;
     let plan = scalar_subqueries::check(plan)
         .and_then(concat::joined)

@@ -21,7 +21,7 @@
 - **`GREATEST` and `LEAST`** join the types from the first to the last instead, and compare in the order of `ORDER BY`; of equal values the first is the result, and a NULL makes it NULL (recorded 2026-12-26).
 - **`ROLLUP`, `CUBE` and `GROUPING SETS`** group values like `GROUP BY`: `1` and `1.0` are one group, JSON `null` and SQL NULL are two. `GROUPING` tells the NULL of a total from the other one (recorded 2026-12-26).
 - **Drivers** get all three as JSON text, with the type's name in the column's `rowtype`.
-- **`INSERT`** into a `VARIANT` column takes semi-structured values, numbers and booleans. A string, date or timestamp fails with `002023` (`expecting VARIANT but got VARCHAR(4)`), though `::VARIANT` converts it. A string constant (`'[1]'`, `'[1]'::VARCHAR`) in the `SET` of an `UPDATE`, in either clause of a `MERGE` and in a `DEFAULT` is read as JSON instead. In an `UPDATE` or a `MERGE` it can be JSON of any kind even for an `OBJECT` column; a `DEFAULT` of another kind fails when it is used (`100106`, `Not an object: '[1]'`, or `100107`). Any other string there fails with `002023` too, and so does the keyword `DEFAULT` in a `VALUES` list for a string, because it is replaced by the text. An `OBJECT` or `ARRAY` column takes its own type or a `VARIANT`, and a `VARIANT` goes into a column of any type it can be cast to. `INSERT … VALUES` can't call `PARSE_JSON` or `TO_VARIANT` (`002014`); such a value is written with `INSERT … SELECT`.
+- **`INSERT`** into a `VARIANT` column takes semi-structured values, numbers and booleans. Strings beside them in a `VALUES` list are read as the column's one type ([casts](casts.md)), so `(TRUE), ('yes')` stores two booleans (recorded 2026-12-26). A string, date or timestamp fails with `002023` (`expecting VARIANT but got VARCHAR(4)`), though `::VARIANT` converts it. A string constant (`'[1]'`, `'[1]'::VARCHAR`) in the `SET` of an `UPDATE`, in either clause of a `MERGE` and in a `DEFAULT` is read as JSON instead. In an `UPDATE` or a `MERGE` it can be JSON of any kind even for an `OBJECT` column; a `DEFAULT` of another kind fails when it is used (`100106`, `Not an object: '[1]'`, or `100107`). Any other string there fails with `002023` too, and so does the keyword `DEFAULT` in a `VALUES` list for a string, because it is replaced by the text. An `OBJECT` or `ARRAY` column takes its own type or a `VARIANT`, and a `VARIANT` goes into a column of any type it can be cast to. `INSERT … VALUES` can't call `PARSE_JSON` or `TO_VARIANT` (`002014`); such a value is written with `INSERT … SELECT`.
 - **`FLATTEN`** reads the tables before it. Snowflake refuses a condition on it (`JOIN LATERAL FLATTEN(t.v) f ON …`, `000002`), a `LATERAL FLATTEN` before a `CROSS` or outer join (`001072`), and one in a subquery of an expression that reads the outer row (`002031`). `LEFT JOIN LATERAL FLATTEN(t.v)` without a condition works, and still drops the rows without elements.
 
 - **Paths.** `v:a.b`, `v['a']` and `v[0]` read into a value, and `GET` and `GET_PATH` are the functions behind them. Keys are case-sensitive, indexes count from 0, and the result is a `VARIANT`, or NULL when the path leads nowhere.
@@ -87,6 +87,7 @@ The representation and the reasons for it are in [ADR 0012](../adr/0012-semi-str
 
 ## Differences
 
+- A whole number of a column with a scale is an `INTEGER` for `TYPEOF` once it is stored: `(1), (1.25)` into a `VARIANT` column. Snowflake says `DECIMAL` for both (recorded 2026-12-26).
 - **A double of 1e300 and the like in a message.** `PARSE_JSON('1.5e300')::NUMBER(9,0)` shows `1.5e+300`, Snowflake `1.5000000000000001e+300`.
 - **`GREATEST` and `LEAST` of a string and a number.** The string has to read as the number's own type: `GREATEST('1.5', 9)` fails with `100038`, and is `9.0` on Snowflake (recorded 2026-12-26).
 - **A scale that is lost.** A time or timestamp has nine `FF` digits, whatever its type says, if it comes from a staged file or from a table written up to v0.14.13. What Snowflake does with a staged file isn't recorded.
@@ -117,7 +118,6 @@ What the sections above say was recorded on 2026-12-25 over the SQL API (the tex
 - [ ] The messages of paths other than those in the test of `variant/path.rs`, such as `a['b]`, `a]` and `[1]x`.
 - [ ] `PARSE_JSON` of text with a vertical tab between tokens, `+abc`, `"\u` at the end of the text, and a raw line break after a word. snowmock follows the recorded pattern.
 - [ ] `SELECT v = CURRENT_DATE` where `v` holds a string that is no date. snowmock: `100071`.
-- [ ] A `VALUES` list with a string and a boolean for one `VARIANT` column. snowmock: `002023`.
 - [ ] The order of the values that `ARRAY_AGG` without an order, `ARRAY_UNIQUE_AGG` and `OBJECT_KEYS` give for more than one partition.
 
 ## Try it

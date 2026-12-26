@@ -279,7 +279,6 @@ impl VisitorMut for Normalize<'_> {
                 ..
             }
         );
-        read_texts_of_values(factor);
         if let TableFactor::Derived {
             lateral: true,
             subquery,
@@ -674,80 +673,6 @@ fn name_values_columns(factor: &mut TableFactor, seen: &mut usize) {
     });
 }
 
-/// Casts each string of a column of a queried `VALUES` list to the date, time
-/// or timestamp that the column's other cells have, as Snowflake reads it
-/// (recorded, #584). The engine refuses a list whose cells differ in type. An
-/// `INSERT`'s own list is left: its cells go to the table's column one by one,
-/// and such a cast could cut a time off a string.
-fn read_texts_of_values(factor: &mut TableFactor) {
-    use sqlparser::ast::{DataType, Value};
-    let TableFactor::Derived { subquery, .. } = factor else {
-        return;
-    };
-    let SetExpr::Values(values) = subquery.body.as_mut() else {
-        return;
-    };
-    let width = values.rows.first().map_or(0, |row| row.len());
-    for at in 0..width {
-        let cells = || values.rows.iter().filter_map(|row| row.get(at));
-        let first = cells().find_map(|cell| match cell {
-            Expr::Cast { data_type, .. } => Some(data_type.clone()),
-            cell if is_date_call(cell) => Some(DataType::Date),
-            _ => None,
-        });
-        let Some(first) = first else {
-            continue;
-        };
-        // By its name: the parser has several variants for one type.
-        let name = first.to_string().to_ascii_uppercase();
-        let temporal = name.starts_with("DATE") || name.starts_with("TIME");
-        // Snowflake takes the column's type from all its cells, so a cell of
-        // another type could make it wider than the first one's: a string read
-        // as that would lose its time (recorded, #584).
-        let read_by_it = |cell: &Expr| match cell {
-            Expr::Cast { data_type, .. } => *data_type == first,
-            Expr::Value(value) => matches!(value.value, Value::SingleQuotedString(_) | Value::Null),
-            cell => first == DataType::Date && is_date_call(cell),
-        };
-        if !temporal || !cells().all(read_by_it) {
-            continue;
-        }
-        for row in &mut values.rows {
-            let Some(cell) = row.get_mut(at) else {
-                continue;
-            };
-            if let Expr::Value(value) = cell
-                && matches!(value.value, Value::SingleQuotedString(_))
-            {
-                let text = std::mem::replace(cell, Expr::value(Value::Null));
-                *cell = Expr::Cast {
-                    kind: CastKind::DoubleColon,
-                    expr: Box::new(text),
-                    data_type: first.clone(),
-                    format: None,
-                };
-            }
-        }
-    }
-}
-
-/// Whether `cell` is a call of `CURRENT_DATE` or `TO_DATE`, which give a `DATE`
-/// whatever their arguments are.
-fn is_date_call(cell: &Expr) -> bool {
-    let Expr::Function(function) = cell else {
-        return false;
-    };
-    let [part] = function.name.0.as_slice() else {
-        return false;
-    };
-    part.as_ident().is_some_and(|name| {
-        name.quote_style.is_none()
-            && ["CURRENT_DATE", "TO_DATE"]
-                .iter()
-                .any(|date| name.value.eq_ignore_ascii_case(date))
-    })
-}
-
 /// Whether the value of a cell can have no length or scale of its own.
 fn is_plain(cell: &Expr) -> bool {
     match cell {
@@ -778,27 +703,83 @@ fn is_plain(cell: &Expr) -> bool {
     }
 }
 
+/// What the type of a cell is, as far as the text of a statement tells.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Number,
+    Text,
+    Boolean,
+    Date,
+    Other,
+}
+
+/// The kind of a cell that [`is_plain`]; `None` for a `NULL`.
+fn kind(cell: &Expr) -> Option<Kind> {
+    use sqlparser::ast::{DataType, Value};
+    Some(match cell {
+        Expr::Value(value) => match value.value {
+            Value::Null => return None,
+            Value::Number(..) => Kind::Number,
+            Value::Boolean(_) => Kind::Boolean,
+            Value::SingleQuotedString(_) | Value::DollarQuotedString(_) => Kind::Text,
+            _ => Kind::Other,
+        },
+        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } => return kind(inner),
+        Expr::Cast { data_type, .. } => match data_type {
+            DataType::Boolean => Kind::Boolean,
+            DataType::Date => Kind::Date,
+            _ => Kind::Number,
+        },
+        Expr::BinaryOp { op, .. } => {
+            use sqlparser::ast::BinaryOperator as Op;
+            match op {
+                Op::Plus | Op::Minus | Op::Multiply | Op::Divide | Op::Modulo => Kind::Number,
+                _ => Kind::Other,
+            }
+        }
+        _ => Kind::Other,
+    })
+}
+
 /// How many lists have a number, see [`wrap_cells`].
 static LISTS: AtomicU64 = AtomicU64::new(1);
 
 /// The function around the cells of a `VALUES` list, see [`wrap_cells`].
 pub const LIST_CELL: &str = "snowmock_list_cell";
 
-/// The engine plans a `VALUES` list only if the cells of a column agree in the
-/// length or scale that snowmock records for them, and a literal has none
-/// (#300). So in a list with several rows, the cells of each column in which
-/// one can have some go into a function, with a number that stands for the column.
-/// The engine crate gives them all one type with it.
+/// The number in [`LIST_CELL`] for a cell of an `INSERT`'s own list, which is cast
+/// to text around the function.
+pub const OWN_CELL: i64 = 0;
+
+/// Snowflake gives a column of a `VALUES` list one type that depends on all its
+/// cells (recorded, #897), and the engine plans the list only if the cells agree
+/// in the length or scale that snowmock records for them, and a literal has none
+/// (#300). So in a list with several rows, the cells of each column whose cells
+/// are of several kinds, or in which one can have a length or scale, go into a
+/// function, with a number that stands for the column. The engine crate gives
+/// them all one type with it.
 fn wrap_cells(values: &mut sqlparser::ast::Values) {
     use sqlparser::ast::Value;
     let [first, _, ..] = values.rows.as_slice() else {
         return;
     };
-    let is_default = |cell: &Expr| matches!(cell, Expr::Identifier(_));
+    // The column of a query around the list.
+    let is_column = |cell: &Expr| {
+        matches!(cell, Expr::Identifier(_)) && crate::default_value::marked(cell).is_none()
+    };
     let typed: Vec<bool> = (0..first.len())
         .map(|at| {
             let mut cells = values.rows.iter().filter_map(|row| row.get(at));
-            cells.any(|cell| !is_default(cell) && !is_plain(cell))
+            let mut one = None;
+            cells.any(|cell| {
+                if is_column(cell) {
+                    return false;
+                }
+                if !is_plain(cell) {
+                    return true;
+                }
+                kind(cell).is_some_and(|kind| *one.get_or_insert(kind) != kind)
+            })
         })
         .collect();
     if !typed.contains(&true) {
@@ -808,7 +789,7 @@ fn wrap_cells(values: &mut sqlparser::ast::Values) {
     let number = LISTS.fetch_add(1, Ordering::Relaxed) << 12;
     for row in &mut values.rows {
         for (at, cell) in row.iter_mut().enumerate() {
-            if !typed.get(at).copied().unwrap_or(false) || is_default(cell) {
+            if !typed.get(at).copied().unwrap_or(false) || is_column(cell) {
                 continue;
             }
             let value = std::mem::replace(cell, Expr::value(Value::Null));
@@ -817,6 +798,45 @@ fn wrap_cells(values: &mut sqlparser::ast::Values) {
             *cell = call(LIST_CELL, vec![value, column]);
         }
     }
+}
+
+/// The value in a cell that [`wrap_cells`] put into its function; any other cell
+/// as it is.
+pub(crate) fn cell_value(cell: &Expr) -> &Expr {
+    if let Expr::Function(function) = cell
+        && let [part] = function.name.0.as_slice()
+        && part.as_ident().is_some_and(|name| name.value == LIST_CELL)
+        && let FunctionArguments::List(list) = &function.args
+        && let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(value))) = list.args.first()
+    {
+        return value;
+    }
+    cell
+}
+
+/// Puts `value` in the place of [`cell_value`].
+pub(crate) fn set_cell_value(cell: &mut Expr, value: Expr) {
+    let wrapped = !std::ptr::eq(cell_value(cell), cell);
+    if wrapped
+        && let Expr::Function(function) = cell
+        && let FunctionArguments::List(list) = &mut function.args
+        && let Some(first) = list.args.first_mut()
+    {
+        *first = FunctionArg::Unnamed(FunctionArgExpr::Expr(value));
+    } else {
+        *cell = value;
+    }
+}
+
+/// The digits and the decimal places of the number that a string constant is:
+/// `'1.50'` is a `NUMBER(2,1)`. `None` for a string that isn't just a number.
+#[must_use]
+pub fn number_in_text(text: &str) -> Option<(u8, u8)> {
+    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let (digits, scale) = canonical_number(digits)?;
+    let precision = digits.len().max(if scale > 0 { scale + 1 } else { 1 });
+    let precision = precision.min(MAX_PRECISION);
+    Some((u8::try_from(precision).ok()?, u8::try_from(scale).ok()?))
 }
 
 /// A number literal as Snowflake types it: the smallest `NUMBER(p,s)` that
@@ -3309,7 +3329,13 @@ impl SqlQuery {
                     .iter()
                     .enumerate()
                     .map(|(i, e)| {
-                        let text = sql_text(e.clone());
+                        let own = cell_value(e);
+                        let mut text = sql_text(if as_text { own } else { e }.clone());
+                        if as_text && !std::ptr::eq(own, e) {
+                            // The cells are text, but a cast keeps the metadata
+                            // of its source, which the function hides.
+                            text = format!("{LIST_CELL}({text}, {OWN_CELL})");
+                        }
                         if let Some(Some((name, ty))) = semi_structured.get(i) {
                             format!(
                                 "snowmock_cell({text}, {}, '{ty}', {})",
