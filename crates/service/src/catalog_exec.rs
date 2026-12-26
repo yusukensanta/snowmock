@@ -503,6 +503,7 @@ impl CatalogExec<'_> {
         })
     }
 
+    #[allow(clippy::too_many_lines)] // one arm for each statement
     pub(crate) fn run(&mut self, compiled: Compiled) -> SfResult<Output> {
         if std::mem::take(&mut self.copy_grants) {
             return self.create_copying_grants(compiled);
