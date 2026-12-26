@@ -38,7 +38,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 | `CREATE TABLE … CLONE` | Works, sharing the source's files; rows, keys, settings and errors match recordings; no `AT`/`BEFORE`; another session's uncommitted rows are cloned too | [catalog](internals/catalog.md#create-table--clone) |
 | `CREATE SCHEMA … CLONE`, `CREATE DATABASE … CLONE` | Work for tables, views, sequences, file formats, functions, procedures and external stages; the database form is not verified against Snowflake | [catalog](internals/catalog.md#create-schema--clone-and-create-database--clone) |
 | Functions written in SQL (`CREATE FUNCTION`) | Scalar and table functions can be called: overloads, conversions, defaults, named arguments, the types of results and most errors match recordings; other languages can only be created | [SQL functions](internals/sql-functions.md) |
-| Snowflake Scripting | `EXECUTE IMMEDIATE`, and blocks with variables, `IF`, `CASE`, `SELECT … INTO`, loops, cursors, result sets, exceptions and transactions; `CALL` and `EXECUTE IMMEDIATE FROM` are `SNOWMOCK-0001` | [scripting](internals/scripting.md) |
+| Snowflake Scripting | `EXECUTE IMMEDIATE`, and blocks with variables, `IF`, `CASE`, `SELECT … INTO`, loops, cursors, result sets, exceptions and transactions, and procedures in SQL; other languages, `ASYNC` and `EXECUTE IMMEDIATE FROM` are `SNOWMOCK-0001` | [scripting](internals/scripting.md) |
 | Time Travel | Not yet; its clauses are rejected, not ignored | [micro-partitions](internals/micro-partitions.md) |
 
 ## Limitations
