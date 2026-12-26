@@ -143,15 +143,56 @@ impl Naming<'_> {
 }
 
 /// The scopes around a place as a visitor passes through: a query's, or for a
-/// `UNION`, `INTERSECT` or `EXCEPT` each of its SELECTs'.
+/// `UNION`, `INTERSECT` or `EXCEPT` that of each SELECT in it.
 #[derive(Clone, Default)]
 struct Scopes {
     levels: Levels,
-    /// For each query around, whether its SELECTs have scopes of their own.
+    /// For each query around, whether each SELECT in it has a scope of its own.
     split: Vec<bool>,
+    /// For each query around and each SELECT with a scope, the queries in it
+    /// that don't see its tables: its CTEs and the subqueries of its FROM that
+    /// aren't `LATERAL`.
+    blind: Vec<Vec<*const Query>>,
+    /// For each query around, the tables it doesn't see, to put back after it.
+    hidden: Vec<Option<Vec<Table>>>,
+}
+
+/// The subqueries of the FROM of `select` that don't see the tables beside them.
+fn derived(select: &Select, found: &mut Vec<*const Query>) {
+    fn of(tables: &TableWithJoins, found: &mut Vec<*const Query>) {
+        let joined = tables.joins.iter().map(|join| &join.relation);
+        for factor in std::iter::once(&tables.relation).chain(joined) {
+            match factor {
+                TableFactor::Derived {
+                    lateral: false,
+                    subquery,
+                    ..
+                } => found.push(std::ptr::from_ref(&**subquery)),
+                TableFactor::NestedJoin {
+                    table_with_joins, ..
+                } => of(table_with_joins, found),
+                _ => {}
+            }
+        }
+    }
+    for tables in &select.from {
+        of(tables, found);
+    }
 }
 
 impl Scopes {
+    /// The scope of `select`, where the visit starts there.
+    fn of_select(naming: Naming<'_>, select: &Select) -> Self {
+        let mut blind = Vec::new();
+        derived(select, &mut blind);
+        Self {
+            levels: vec![naming.tables(select)],
+            split: vec![false],
+            blind: vec![blind],
+            hidden: vec![None],
+        }
+    }
+
     /// The tables that `query`'s own scope has.
     fn of_query(naming: Naming<'_>, query: &Query) -> Vec<Table> {
         match &*query.body {
@@ -161,25 +202,49 @@ impl Scopes {
     }
 
     fn enter(&mut self, naming: Naming<'_>, query: &Query) {
+        let at: *const Query = query;
+        let unseen = self.blind.last().is_some_and(|blind| blind.contains(&at));
+        let hidden = self.levels.last_mut().filter(|_| unseen);
+        self.hidden.push(hidden.map(std::mem::take));
         self.levels.push(Self::of_query(naming, query));
-        let set = matches!(&*query.body, SetExpr::SetOperation { .. });
-        self.split.push(set);
+        self.split
+            .push(matches!(&*query.body, SetExpr::SetOperation { .. }));
+        let mut blind = Vec::new();
+        if let Some(with) = &query.with {
+            blind.extend(
+                with.cte_tables
+                    .iter()
+                    .map(|cte| std::ptr::from_ref(&*cte.query)),
+            );
+        }
+        if let SetExpr::Select(select) = &*query.body {
+            derived(select, &mut blind);
+        }
+        self.blind.push(blind);
     }
 
     fn leave(&mut self) {
         self.levels.pop();
         self.split.pop();
+        self.blind.pop();
+        if let (Some(Some(tables)), Some(top)) = (self.hidden.pop(), self.levels.last_mut()) {
+            *top = tables;
+        }
     }
 
     fn enter_select(&mut self, naming: Naming<'_>, select: &Select) {
         if self.split.last() == Some(&true) {
             self.levels.push(naming.tables(select));
+            let mut blind = Vec::new();
+            derived(select, &mut blind);
+            self.blind.push(blind);
         }
     }
 
     fn leave_select(&mut self) {
         if self.split.last() == Some(&true) {
             self.levels.pop();
+            self.blind.pop();
         }
     }
 }
@@ -238,14 +303,16 @@ impl<'a> OneKey<'a> {
     /// Gives the tables `tables` of the scope `node` that hide one that a key is
     /// read from another name. `scopes` are those around `node`, and its own
     /// where the visit of `node` doesn't enter it.
-    fn uncover(&mut self, node: &mut impl VisitMut, mut tables: Vec<Table>, is_select: bool) {
+    fn uncover(&mut self, node: &mut impl VisitMut, mut tables: Vec<Table>, own: Option<Scopes>) {
         if self.keys.is_empty() || tables.is_empty() {
             return;
         }
         let mut scopes = self.inner.clone();
-        if is_select {
-            scopes.levels.push(tables.clone());
-            scopes.split.push(false);
+        if let Some(own) = &own {
+            scopes.levels.extend(own.levels.clone());
+            scopes.split.extend(own.split.clone());
+            scopes.blind.extend(own.blind.clone());
+            scopes.hidden.extend(own.hidden.clone());
         }
         let mut reads = Reads {
             one_key: self,
@@ -270,10 +337,10 @@ impl<'a> OneKey<'a> {
                 };
                 self.renamed.set(self.renamed.get() + 1);
                 let to = format!("{name}{KEY_SUFFIX}{}", self.renamed.get());
-                let mut scopes = Scopes::default();
-                if is_select {
-                    scopes.levels.push(tables.clone());
-                    scopes.split.push(false);
+                // The names of `tables` are those of before this renaming.
+                let mut scopes = own.clone().unwrap_or_default();
+                if let Some(top) = scopes.levels.last_mut() {
+                    top.clone_from(&tables);
                 }
                 let mut rename = Rename {
                     naming: self.naming,
@@ -358,7 +425,7 @@ impl VisitorMut for OneKey<'_> {
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
         let tables = Scopes::of_query(self.naming, query);
-        self.uncover(query, tables, false);
+        self.uncover(query, tables, None);
         self.inner.enter(self.naming, query);
         ControlFlow::Continue(())
     }
@@ -370,8 +437,9 @@ impl VisitorMut for OneKey<'_> {
 
     fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
         if self.inner.split.last() == Some(&true) {
+            let own = Scopes::of_select(self.naming, select);
             let tables = self.naming.tables(select);
-            self.uncover(select, tables, true);
+            self.uncover(select, tables, Some(own));
         }
         self.inner.enter_select(self.naming, select);
         ControlFlow::Continue(())

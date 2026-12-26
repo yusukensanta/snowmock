@@ -149,6 +149,7 @@ An aggregate without `GROUP BY` gives a row for every outer row, so `LATERAL (SE
 - **`HAVING` over an alias named like the key.** `SELECT MAX(x) AS id FROM a JOIN b USING (id) HAVING id > 1` fails with `000979` as on Snowflake, but names the key `A.ID`, where Snowflake has `SYS_VW.ID` (recorded 2026-12-26). In `WHERE`, `GROUP BY`, `HAVING` and `QUALIFY` snowmock takes the key before such an alias, and in `ORDER BY` the alias; other statements of this kind aren't recorded.
 
 - **A right key in a subquery** that has a table which could take the left one's name gives that table an alias of its own. Which table a column is of is worked out as Snowflake scopes names (`one_key.rs`). `f(b.*)` over a `b` whose columns aren't known fails with `SNOWMOCK-0001`.
+- **A right key in a subquery in the `FROM` of a `LATERAL`** fails with `000904` where the engine can't reach the left table from there, as when that subquery has a table of the left one's alias.
 
 ## Try it
 
