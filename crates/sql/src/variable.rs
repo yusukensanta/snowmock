@@ -292,6 +292,7 @@ fn values(sql: &str) -> SfResult<Values> {
         return Err(syntax("expected a list of values"));
     };
     crate::ignored::check(&query)?;
+    crate::types::check_casts(&query)?;
     select::reject_sign_stacks(&query)?;
     match select::compile_query(&query, sql) {
         Ok(Compiled::ConstSelect(items)) => Ok(Values::Constants(
