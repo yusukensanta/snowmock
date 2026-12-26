@@ -945,7 +945,7 @@ mod tests {
     /// the most columns that the engine reads to tell the type of them.
     async fn work(sql: &str) -> (usize, usize) {
         let ctx = crate::tests::empty_context();
-        let (state, plan) = crate::plan(&ctx, &rewritten(sql), "UTC", &[])
+        let (state, plan) = crate::plan(&ctx, &rewritten(sql), &crate::tests::utc(), &[])
             .await
             .unwrap()
             .into_parts();
@@ -1082,7 +1082,7 @@ mod tests {
             format!("({}) and ({})", long(ranged, 0), long(ranged, 1)),
         ] {
             let sql = format!("select t.q from t join t u on u.q = t.q where {condition}");
-            let plan = crate::plan(&ctx, &rewritten(&sql), "UTC", &[])
+            let plan = crate::plan(&ctx, &rewritten(&sql), &crate::tests::utc(), &[])
                 .await
                 .unwrap();
             let mut pushed = Vec::new();

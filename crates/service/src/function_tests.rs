@@ -2004,6 +2004,34 @@ fn quoted_names_work_in_any_case_and_windows_have_no_names() {
     errors(&session, "", &cases);
 }
 
+/// The text is that of the session's formats. Recorded on 2026-12-26.
+#[test]
+fn functions_read_dates_in_the_formats_of_the_session() {
+    let session = session();
+    for (parameter, format) in [
+        ("date_output_format", "DD/MM/YYYY"),
+        ("time_output_format", "HH24.MI"),
+        ("timestamp_ntz_output_format", "YYYY/MM/DD"),
+    ] {
+        column(
+            &session,
+            &format!("alter session set {parameter} = '{format}'"),
+        )
+        .unwrap();
+    }
+    let from = " from (select '2026-01-02'::date d, '10:11:12'::time t, \
+                '2026-01-02 03:04:05'::timestamp_ntz ts)";
+    let cases = [
+        ("position('/', d)", "3"),
+        ("ascii(d)", "48"),
+        ("regexp_replace(d, '/', '-')", "'02-01-2026'"),
+        ("regexp_like(t, '10.11')", "true"),
+        ("regexp_count(ts, '/')", "2"),
+        ("d rlike '02/01/.*'", "true"),
+    ];
+    values(&session, from, &cases);
+}
+
 /// Recorded on 2026-12-26.
 #[test]
 fn functions_read_a_variant() {

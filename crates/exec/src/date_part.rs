@@ -260,6 +260,7 @@ mod tests {
             time_zone: zone.into(),
             week_start,
             week_of_year_policy,
+            formats: crate::SessionFormats::default(),
         }
     }
 

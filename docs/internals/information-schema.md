@@ -20,10 +20,10 @@ References: [Snowflake Information Schema](https://docs.snowflake.com/en/sql-ref
 
 ## How snowmock does it
 
-Thirteen views can be queried: `TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS`, `FUNCTIONS`, `PROCEDURES`, `TABLE_CONSTRAINTS`, `REFERENTIAL_CONSTRAINTS` and `INFORMATION_SCHEMA_CATALOG_NAME`. No object is stored for them. Their rows are computed from the catalog for each statement that reads one ([ADR 0012](../adr/0012-information-schema-as-held-rows.md)).
+Fifteen views can be queried: `APPLICABLE_ROLES`, `ENABLED_ROLES`, `TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS`, `FUNCTIONS`, `PROCEDURES`, `TABLE_CONSTRAINTS`, `REFERENTIAL_CONSTRAINTS` and `INFORMATION_SCHEMA_CATALOG_NAME`. No object is stored for them. Their rows are computed from the catalog for each statement that reads one ([ADR 0012](../adr/0012-information-schema-as-held-rows.md)).
 
 1. **Finding a view (`snowmock-service`, `info_schema.rs`).** A query's table names are resolved against the session as before. A name whose schema is `INFORMATION_SCHEMA` is looked up among the views, not among the tables: the database must exist, a view that snowmock answers gets its rows, any other view of Snowflake's fails with `SNOWMOCK-0001`, and any other name with `002003`. `USE SCHEMA <database>.INFORMATION_SCHEMA` makes the schema current, so a view's name alone works too.
-2. **Computing the rows (`snowmock-catalog`, `information_schema.rs`).** `columns.rs` next to it has each view's columns as recorded: order, both types, nullability. The module builds the rows from the `MetadataStore`, the same source `SHOW` reads (`show.rs`). A row starts as all NULL and is filled by column name.
+2. **Computing the rows (`snowmock-catalog`, `information_schema.rs`).** `columns.rs` next to it has each view's columns as recorded: order, both types, nullability. The rows of `APPLICABLE_ROLES` and `ENABLED_ROLES` depend on the session and are made in `info_schema.rs`. For the others the module builds the rows from the `MetadataStore`, the same source `SHOW` reads (`show.rs`). A row starts as all NULL and is filled by column name.
 3. **Handing them to the engine (`snowmock-exec`, `held.rs`; `snowmock-storage`, `held.rs`).** `Engine::hold` turns the rows into one Arrow batch, and the partition store keeps it in memory under a path of its own (`held/<uuid>`). The table that the engine is given names that path as its only partition. The engine reads it with the scan it uses for every table, so `WHERE`, joins, `ORDER BY`, `INSERT … SELECT` and a describe-only request work without code of their own. Nothing is written to the object store, and the batch is dropped when the statement ends.
 
 What the columns hold:
@@ -47,7 +47,7 @@ The columns that Snowflake documents as not applicable are NULL on both sides, o
 - `ROW_COUNT` and `BYTES` are sums over the partitions of the table's current version, as in `SHOW TABLES`, and NULL for a view.
 - `LAST_ALTERED`, `LAST_DDL` and `LAST_DDL_BY` are kept with the table (`Table::changed`): DDL sets all three, and each statement that writes calls `MetadataStore::touch_table`. A table from a data directory of an older version shows its creation time until its next DDL, and a view from one has no `VIEW_DEFINITION`.
 - `DATA_TYPE` is the type's name without length or precision, with `TEXT` for every string type and `NUMBER` for every exact number. `DATA_TYPE_ALIAS` is the type as the statement named it, in upper case. `CHARACTER_OCTET_LENGTH` is four times the length, at most 134217728.
-- `DATABASES` reads the account, the other views the database they are asked in.
+- `DATABASES` and the two role views read the account, the other views the database they are asked in.
 - `SEQUENCES` shows a sequence as [sequences](sequences.md) keeps it. `NUMERIC_PRECISION` is 38, although `NEXTVAL` is `NUMBER(19,0)`. `NEXT_VALUE` is after the block of values that is set aside.
 - A stage, a file format and a function are [generic objects](generic-objects.md), stored as written. The options that a file format doesn't set have the defaults of its type; `NULL_IF` is a JSON array.
 - What `FUNCTIONS` says about a function (argument names, return type, language, body, volatility, handler, …) is taken out of the text of its `CREATE FUNCTION` when it is read (`snowmock-sql`, `generic.rs`) and kept in properties of its own (`snowmock-catalog`, `routine.rs`). A return type of `VARCHAR` without a length is `VARCHAR(134217728)`.
@@ -57,7 +57,8 @@ The columns that Snowflake documents as not applicable are NULL on both sides, o
 
 ## Differences
 
-- **Thirteen views only.** The other views of Snowflake's list (`APPLICABLE_ROLES`, `OBJECT_PRIVILEGES`, `PIPES`, `LOAD_HISTORY`, …) fail with `SNOWMOCK-0001`. The table functions of the schema (`TABLE(INFORMATION_SCHEMA.QUERY_HISTORY())`, …) are not supported.
+- **Fifteen views only.** The other views of Snowflake's list (`OBJECT_PRIVILEGES`, `PIPES`, `LOAD_HISTORY`, …) fail with `SNOWMOCK-0001`. The table functions of the schema (`TABLE(INFORMATION_SCHEMA.QUERY_HISTORY())`, …) are not supported.
+- **Roles.** `ENABLED_ROLES` has the session's role, `PUBLIC` and what they have by grants, and `APPLICABLE_ROLES` a row for each grant that gives the user a role; the owner of a system role is NULL (recorded 2026-12-25). On the account where it was recorded the user had `PUBLIC` twice; here it is there once. A session can have a role here that its user was never granted; it is in `ENABLED_ROLES` then and not in `APPLICABLE_ROLES`.
 - **Only these views are listed** in `TABLES`, `VIEWS`, `COLUMNS` and `SHOW VIEWS`; Snowflake listed 65 on 2026-12-25. Snowflake has a `COMMENT` for each view and each of its columns; here it is NULL.
 - **`RELY` of a constraint is always `NO`**, and its `COMMENT` NULL ([catalog](catalog.md)).
 - **`COLUMNS` has no rows for the columns of views**, only of tables. A view's columns aren't in the catalog.
@@ -71,7 +72,7 @@ The columns that Snowflake documents as not applicable are NULL on both sides, o
 - **Materialized views, and the specialised tables** that snowmock stores as generic objects (dynamic, Iceberg, external, event, hybrid), are in no view.
 - **No privileges.** Every object of the database is shown ([catalog](catalog.md)).
 - **No limit on the size of a result,** so no `Information schema query returned too much data`, and no warehouse is needed.
-- **Rows come in the order of schema and name.** Snowflake promises no order.
+- **Rows come in the order of schema and name**, or of the role. Snowflake promises no order.
 - **`INFORMATION_SCHEMA` is not an object of the catalog.** `CREATE SCHEMA INFORMATION_SCHEMA` fails with `002002` as on Snowflake; with `IF NOT EXISTS` it succeeds without doing anything, and `OR REPLACE` is `SNOWMOCK-0001`. `DROP SCHEMA INFORMATION_SCHEMA` says that it doesn't exist (`002003`); Snowflake's answer is not recorded.
 - **A view inside a stored view** is not found (`002003`) until views are read through this path too.
 - **A login that names `INFORMATION_SCHEMA` as its schema** gets no current schema.
@@ -82,6 +83,7 @@ Recorded on a real account on 2026-12-25, with the statements of `scripts/record
 
 Not verified against Snowflake:
 
+- [ ] Whether `ENABLED_ROLES` has the roles that `USE SECONDARY ROLES ALL` adds. snowmock: no.
 - [ ] `GRANT OWNERSHIP ON TABLE t …`, then `LAST_ALTERED`, `LAST_DDL` and `LAST_DDL_BY`. snowmock: as before; only `TABLE_OWNER` changes. The same for views and sequences.
 - [ ] `USE SCHEMA INFORMATION_SCHEMA`, then `SELECT COUNT(*) FROM TABLES` and `SELECT CURRENT_SCHEMA()`. snowmock: works, `INFORMATION_SCHEMA`.
 - [ ] `DROP SCHEMA INFORMATION_SCHEMA`. snowmock: `002003`.
