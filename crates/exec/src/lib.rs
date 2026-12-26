@@ -28,6 +28,7 @@ mod cast;
 mod coerce;
 mod concat;
 mod correlated;
+mod date_add;
 mod date_part;
 mod date_trunc;
 mod decimal_step;
@@ -808,6 +809,8 @@ fn context(
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(branches::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    ctx.register_expr_planner(Arc::new(date_add::Planner::new(time)))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_relation_planner(Arc::new(unique_keys::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     register_aggregates(&mut ctx)?;
@@ -827,6 +830,7 @@ fn context(
         ])
         .chain(branches::functions())
         .chain(format_funcs::functions())
+        .chain(date_add::functions())
         .chain(ltz::functions(&time.time_zone))
         .chain(week::functions(time))
     {

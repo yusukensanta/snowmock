@@ -179,6 +179,12 @@ impl Planner {
             .collect()
     }
 
+    /// `amount` rounded to a whole number of 64 bits, or else of 32.
+    pub(crate) fn whole(&self, amount: Expr, wide: bool) -> Result<Expr> {
+        let range = if wide { Range::Int64 } else { Range::Int32 };
+        Ok(self.wrap(vec![amount], &[(0, range)])?.remove(0))
+    }
+
     /// `SUBSTR(s, position [, length])`'s arguments: the length as a
     /// [`Range::Length`], and the position as Snowflake reads it. A constant
     /// position of 0 becomes 1 here; one that may be negative needs each

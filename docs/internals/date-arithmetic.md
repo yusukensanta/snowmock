@@ -1,0 +1,50 @@
+# Date arithmetic
+
+`DATEADD` and `DATEDIFF`, and their other names `TIMEADD`, `TIMESTAMPADD`, `TIMEDIFF` and `TIMESTAMPDIFF`. Recorded on Snowflake 2026-12-26 with 432 calls (`crates/service/tests/recorded_dates/date_add.txt`).
+
+## How Snowflake does it
+
+References: [DATEADD](https://docs.snowflake.com/en/sql-reference/functions/dateadd), [DATEDIFF](https://docs.snowflake.com/en/sql-reference/functions/datediff).
+
+**The part** is a string literal or a word, quoted or not, with the spellings that `DATE_TRUNC` takes (`yy`, `qtr`, `mm`, `wk`, `dd`, `hh`, `mi`, `ns`, …). The parts of `DATE_PART` that are no length of time, such as `dayofweek`, `weekiso` and `epoch`, are `002151`. Another expression is `002150`, a day or more with a `TIME` `002152`, and a `NULL` gives an untyped `NULL`.
+
+**`DATEADD(part, amount, value)`**
+
+- A `DATE` stays one for a day and more. With an hour and less, and for a string, the result is a `TIMESTAMP_NTZ`. The other types stay, with scale 9.
+- The amount is rounded half away from zero (`1.5` months are 2), also from a string or a `FLOAT`. It has 32 bits for an hour and more (`100039`) and 64 below.
+- After months, quarters and years the day is cut to the month's last: January 31 plus a month is February 29.
+- A `TIME` starts again at midnight.
+- Days and weeks added to a `TIMESTAMP_LTZ` move the instant by 24 hours each, and then by the change of the zone's offset, so the wall clock stays. Months and more are added to the wall clock. Both are the same except for a time that the clock skips: in Los Angeles, `2024-03-09 02:30` plus a day is `01:30`, and `2024-11-10 02:30` minus eight months is `03:30`, both on March 10. Hours and less move the instant.
+- A `TIMESTAMP_TZ` keeps its offset.
+
+**`DATEDIFF(part, from, to)`**
+
+- It counts how often the part starts between the two: `2023-12-31` to `2024-01-01` is a year. It is negative when `to` is earlier.
+- A week starts on the day that `WEEK_START` names, and `WEEK_OF_YEAR_POLICY` doesn't matter: weeks aren't cut at New Year.
+- For a day and more, each value counts by its own wall clock. Below that, both count by the offset of the first: `04:50 +0000` to `10:40 +0530` crosses an hour, `10:20 +0530` to `05:10 +0000`, the same two instants, doesn't.
+- Beside a `TIMESTAMP_LTZ` or `TIMESTAMP_TZ`, a `DATE` or `TIMESTAMP_NTZ` is a time in the session's zone. A string is read as the type of the other value, and two strings as `TIMESTAMP_NTZ`. A `TIME` with anything else is `001044`.
+- The result is `NUMBER(9,0)`, `(18,0)` or `(38,0)`, by the part and the types: see `precision` in `date_add.rs`.
+
+## How snowmock does it
+
+`date_add.rs` in `snowmock-exec`. The planner checks a call, gives its values the types above with casts, rounds the amount as other integer arguments are (`int_args.rs`), and plans a call of `snowmock_date_add` or `snowmock_date_diff`. These know the session's `TIMEZONE` and `WEEK_START` from the statement's `StatementTime`.
+
+A call with constants is computed while the statement is planned, `CURRENT_DATE()` included. So `d >= DATEADD(day, -7, CURRENT_DATE())` is a comparison with a constant, which skips partitions and rows as any other does.
+
+## Differences
+
+- A timestamp outside the range of nanoseconds (about 1677-09-21 to 2262-04-11), as a value or a result, fails with `SNOWMOCK-0001` (#228), and so does a `DATE` more than 5.8 million years away.
+- A string beside a `TIMESTAMP_TZ` in `DATEDIFF` is read as a `TIMESTAMP_TZ`. What Snowflake does isn't recorded.
+- In `002150` the expression is shown as the engine names it. Messages about the number of arguments name the function alone, and the place in `001044` is line 0.
+- `date + INTERVAL '1 hour'` stays a `DATE` and loses the hour, and intervals with commas aren't read. On Snowflake an interval is added as `DATEADD` does it.
+
+## Try it
+
+```sql
+ALTER SESSION SET TIMEZONE = 'America/Los_Angeles', WEEK_START = 7;
+SELECT DATEADD(month, 1, '2024-01-31'::DATE),                        -- 2024-02-29
+       DATEADD(hour, 25, '2024-02-28'::DATE),                        -- 2024-02-29 01:00:00.000
+       DATEADD(day, 1, '2024-03-09 02:30:00'::TIMESTAMP_LTZ),        -- 2024-03-10 01:30:00.000 -0800
+       DATEDIFF(week, '2024-05-18'::DATE, '2024-05-19'::DATE),       -- 1
+       DATEDIFF(year, '2023-12-31'::DATE, '2024-01-01'::DATE);       -- 1
+```
