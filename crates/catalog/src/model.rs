@@ -232,13 +232,13 @@ pub enum Created {
     Replaced,
 }
 
-/// `UNDROP TABLE` of a name under which nothing is kept (090025 / 02000).
+/// `UNDROP` of a name under which nothing is kept (090025 / 02000).
 #[must_use]
-pub fn not_to_restore(name: &str) -> SfError {
+pub fn not_to_restore(kind: &str, name: &str) -> SfError {
     SfError::new(
         "090025",
         "02000",
-        format!("Table {name} did not exist or was purged."),
+        format!("{kind} {name} did not exist or was purged."),
     )
 }
 

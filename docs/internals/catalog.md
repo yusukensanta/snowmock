@@ -123,7 +123,23 @@ Recorded 2026-12-26:
 
 A temporary table is kept in its session. Of a temporary and a permanent one of the name, the one dropped last comes back.
 
-Not modelled: `UNDROP SCHEMA` and `UNDROP DATABASE`; the retention period, which never ends here; `SHOW TABLES HISTORY`; a table's staged files (`@%t`) across `DROP` and `UNDROP` are not recorded on Snowflake.
+Not modelled: the retention period, which never ends here; `SHOW TABLES HISTORY`; a table's staged files (`@%t`) across `DROP` and `UNDROP` are not recorded on Snowflake.
+
+## `UNDROP SCHEMA` and `UNDROP DATABASE`
+
+A schema or database that is dropped, or replaced, is kept with everything it has: tables and their rows, views and other catalog objects, the versions that `UNDROP` could restore before, and the grants. The memory store sets the entry aside; the SQLite store renames it to a name that starts with a control character, can't be guessed and is left out of every list, so that no row has to move.
+
+Recorded 2026-12-26 for a schema:
+
+- Everything comes back, also internal stages, the grants on the schema and in it, and **foreign keys**, within the schema and across its boundary (unlike `UNDROP TABLE`).
+- A foreign key into the schema also stays when its table is changed while the schema is dropped.
+- A table that was dropped before the schema can still be restored afterwards, and one that has a retention time of 0 comes back with its schema.
+- `002002` when the name is taken; `090025`, `Schema S did not exist or was purged.`, when none is kept; `002003` for a table of a dropped schema.
+- The schema does not become the current one.
+
+`UNDROP DATABASE` does the same. **It is not verified against Snowflake:** no database was made on the account.
+
+A retention time of 0 on a schema or database is not modelled: they can always be restored. Temporary tables of the session go with their schema when the session next looks for them, and are not brought back for certain; what Snowflake does with them is not recorded.
 
 ## Differences
 

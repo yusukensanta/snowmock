@@ -152,7 +152,7 @@ Done when 60% of the core conformance cases pass.
 - ✅ `UPDATE … FROM` and `DELETE … USING`, with several sources and joins
 - ⬜ Replacing only the partitions that hold changed rows
 - 🟡 `CLONE` of tables, schemas and databases ([catalog](internals/catalog.md#create-table--clone)), without Time Travel and without tasks, streams and pipes
-- 🟡 `UNDROP TABLE` ([catalog](internals/catalog.md#undrop-table)); schemas and databases can't be restored
+- ✅ `UNDROP TABLE`, `SCHEMA` and `DATABASE` ([catalog](internals/catalog.md#undrop-table)), without a retention period
 - ⬜ Time Travel and retention periods
 - ⬜ Reading streams
 - 🟡 Transactions: `BEGIN`, `COMMIT`, `ROLLBACK` and autocommit off undo a session's changes ([transactions](internals/transactions.md)); isolation between sessions is missing

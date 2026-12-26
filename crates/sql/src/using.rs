@@ -151,6 +151,9 @@ impl Visitor for FindWork {
     }
 
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        if matches!(factor, TableFactor::Pivot { .. }) {
+            return ControlFlow::Break(());
+        }
         FindMerge.pre_visit_table_factor(factor)
     }
 }
@@ -1384,6 +1387,7 @@ impl<'a> Rewriter<'a> {
                     columns: None,
                 }
             }
+            TableFactor::Pivot { .. } => self.pivot(factor, prior)?,
             other => {
                 self.within(prior, |this| this.visit_as(other, ReadBy::Clause))?;
                 self.put_one_key(other)?;
@@ -1394,7 +1398,6 @@ impl<'a> Rewriter<'a> {
                         (alias.as_ref(), alias_columns(alias.as_ref()))
                     }
                     TableFactor::UNNEST { alias, .. }
-                    | TableFactor::Pivot { alias, .. }
                     | TableFactor::Unpivot { alias, .. }
                     | TableFactor::MatchRecognize { alias, .. } => (alias.as_ref(), None),
                     _ => (None, None),
@@ -1427,6 +1430,45 @@ impl<'a> Rewriter<'a> {
         };
         self.sources.push(source);
         Ok(entries)
+    }
+
+    /// A `PIVOT` becomes a subquery over the columns of its source (`pivot.rs`).
+    fn pivot(&mut self, factor: &mut TableFactor, prior: &mut Vec<Vec<Entry>>) -> SfResult<Source> {
+        let TableFactor::Pivot { table, .. } = factor else {
+            return Err(SfError::internal("no PIVOT"));
+        };
+        // Its columns are needed, so a `*` in it is written out.
+        let (named, first) = (self.named, self.sources.len());
+        self.named = true;
+        let read_by = self.names;
+        self.names = ReadBy::Alias;
+        let entries = self.factor(table, false, false, prior);
+        (self.named, self.names) = (named, read_by);
+        self.sources.truncate(first);
+        let mut columns = Vec::new();
+        for entry in entries? {
+            match entry {
+                Entry::Column { parts, .. } if parts.len() == 1 => {
+                    columns.extend(parts.into_iter().map(|part| part.column));
+                }
+                _ => {
+                    return Err(SfError::not_supported(
+                        "PIVOT over a source whose columns aren't known",
+                    ));
+                }
+            }
+        }
+        let columns = crate::pivot::rewrite(factor, &columns)?;
+        let TableFactor::Derived { alias, .. } = factor else {
+            return Err(SfError::internal("a PIVOT that is no subquery"));
+        };
+        self.name_columns(alias, None);
+        Ok(Source {
+            qualifier: alias_name(alias.as_ref()),
+            full: false,
+            aliased: false,
+            columns: Some(Rc::new(columns)),
+        })
     }
 
     /// A table or a CTE.
