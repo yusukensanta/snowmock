@@ -38,6 +38,7 @@ mod limits;
 mod marked;
 mod merge;
 pub mod names;
+mod one_key;
 mod placeholder;
 mod print;
 mod query;
@@ -78,6 +79,7 @@ pub use limits::{is_large, stack_size};
 pub use marked::mark_arguments;
 pub use merge::{ByName, Merge, MergeClause, MergeStatement, ROW_NUMBER, TARGET};
 pub use names::ObjName;
+pub use one_key::written_names;
 pub use placeholder::Placeholder;
 pub use query::{
     BindLiteral, CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH, ColumnsOf, LIST_CELL, SqlQuery,
@@ -92,7 +94,6 @@ pub use staged::{Keys, METADATA as STAGED_METADATA, StagedRead, keys_read};
 pub use star::is_own_column;
 pub use types::sf_type as type_of;
 pub use unnamed::{is_hidden_alias, without_hidden};
-pub use using::written_names;
 pub use variable::count_mismatch as variable_count_mismatch;
 pub use views::{ViewDefinition, view_comments, view_definition};
 

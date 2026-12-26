@@ -1,0 +1,691 @@
+//! The keys of inner `USING` and `NATURAL` joins in the statement for the engine
+//! (#582), and other names for tables where a column would be read from the
+//! wrong one (#567).
+//!
+//! Which table a qualified column is of is worked out as Snowflake scopes names:
+//! the innermost query with a table that the qualifier can name has it. A table
+//! with an alias is named by the alias only, another by as many of the last
+//! parts of its full name as the column has.
+
+use std::cell::Cell;
+use std::collections::BTreeSet;
+use std::ops::ControlFlow;
+use std::rc::Rc;
+
+use snowmock_core::{SfError, SfResult};
+use sqlparser::ast::{
+    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName, Query,
+    Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor, TableWithJoins,
+    Value, Visit, VisitMut, Visitor, VisitorMut, visit_expressions,
+};
+
+use crate::names::ObjName;
+use crate::query::{SqlQuery, column_name, parts};
+use crate::using::{new_alias, quoted, unknown};
+
+const TABLE_SUFFIX: &str = "__SNOWMOCK_TABLE";
+const KEY_SUFFIX: &str = "__SNOWMOCK_KEY";
+
+/// The text of an error without the made-up names that tables are given here.
+#[must_use]
+pub fn written_names(message: &str) -> String {
+    let mut text = message.replace(TABLE_SUFFIX, "");
+    while let Some(at) = text.find(KEY_SUFFIX) {
+        let rest = &text[at + KEY_SUFFIX.len()..];
+        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        text.replace_range(at..at + KEY_SUFFIX.len() + digits, "");
+    }
+    text
+}
+
+/// A table of a FROM, by what can qualify its columns.
+#[derive(Clone, PartialEq)]
+enum Table {
+    Alias(String),
+    /// The full name of a table that has no alias.
+    Full(Vec<String>),
+}
+
+impl Table {
+    /// Whether `qualifier` can name it.
+    fn is_named(&self, qualifier: &[Ident]) -> bool {
+        match self {
+            Self::Alias(alias) => matches!(qualifier, [one] if one.value == *alias),
+            Self::Full(name) => !qualifier.is_empty() && ends(name, qualifier),
+        }
+    }
+
+    /// Whether the engine can take a column with `qualifier`, of a table further
+    /// out, for one of this table's: an alias takes a full name that ends in it
+    /// too.
+    fn hides(&self, qualifier: &[Ident]) -> bool {
+        match self {
+            Self::Alias(alias) => qualifier.last().is_some_and(|last| last.value == *alias),
+            Self::Full(_) => self.is_named(qualifier),
+        }
+    }
+}
+
+/// Whether `ids` can name `full`.
+fn ends(full: &[String], ids: &[Ident]) -> bool {
+    let mut pairs = full.iter().rev().zip(ids.iter().rev());
+    full.len() >= ids.len() && pairs.all(|(part, id)| *part == id.value)
+}
+
+/// The tables of each query around a place, the outermost first.
+type Levels = Vec<Vec<Table>>;
+
+/// The query around a place, by its level, and the table that a column with
+/// this qualifier is of.
+fn bound<'l>(levels: &'l Levels, qualifier: &[Ident]) -> Option<(usize, &'l Table)> {
+    levels.iter().enumerate().rev().find_map(|(level, tables)| {
+        let table = tables.iter().find(|table| table.is_named(qualifier))?;
+        Some((level, table))
+    })
+}
+
+/// The qualifier and the column of `expr`, when it is a qualified column.
+fn qualified(expr: &Expr) -> Option<&[Ident]> {
+    match expr {
+        Expr::CompoundIdentifier(ids) => ids.split_last().map(|(_, qualifier)| qualifier),
+        _ => None,
+    }
+}
+
+/// How the tables of a statement are named.
+#[derive(Clone, Copy)]
+struct Naming<'a> {
+    sql: &'a SqlQuery,
+    resolve: &'a dyn Fn(&ObjName) -> ObjName,
+}
+
+impl Naming<'_> {
+    fn table(&self, factor: &TableFactor) -> Option<Table> {
+        match factor {
+            TableFactor::Table { alias: Some(a), .. }
+            | TableFactor::Derived { alias: Some(a), .. }
+            | TableFactor::Function { alias: Some(a), .. }
+            | TableFactor::TableFunction { alias: Some(a), .. } => {
+                Some(Table::Alias(a.name.value.clone()))
+            }
+            TableFactor::Table { name, .. } => Some(self.unaliased(name)),
+            _ => None,
+        }
+    }
+
+    fn unaliased(&self, name: &ObjectName) -> Table {
+        let written = parts(name);
+        match written.as_slice() {
+            [one] if self.sql.is_cte(name) => Table::Alias(one.clone()),
+            _ => Table::Full((self.resolve)(&ObjName(written)).0),
+        }
+    }
+
+    /// The tables of the FROM of one SELECT, without those further in.
+    fn tables(&self, select: &Select) -> Vec<Table> {
+        fn of(naming: &Naming<'_>, tables: &TableWithJoins, found: &mut Vec<Table>) {
+            let joined = tables.joins.iter().map(|join| &join.relation);
+            for factor in std::iter::once(&tables.relation).chain(joined) {
+                match factor {
+                    TableFactor::NestedJoin {
+                        table_with_joins, ..
+                    } => of(naming, table_with_joins, found),
+                    _ => found.extend(naming.table(factor)),
+                }
+            }
+        }
+        let mut found = Vec::new();
+        for tables in &select.from {
+            of(self, tables, &mut found);
+        }
+        found
+    }
+}
+
+/// The scopes around a place as a visitor passes through: a query's, or for a
+/// `UNION`, `INTERSECT` or `EXCEPT` each of its SELECTs'.
+#[derive(Clone, Default)]
+struct Scopes {
+    levels: Levels,
+    /// For each query around, whether its SELECTs have scopes of their own.
+    split: Vec<bool>,
+}
+
+impl Scopes {
+    /// The tables that `query`'s own scope has.
+    fn of_query(naming: Naming<'_>, query: &Query) -> Vec<Table> {
+        match &*query.body {
+            SetExpr::Select(select) => naming.tables(select),
+            _ => Vec::new(),
+        }
+    }
+
+    fn enter(&mut self, naming: Naming<'_>, query: &Query) {
+        self.levels.push(Self::of_query(naming, query));
+        let set = matches!(&*query.body, SetExpr::SetOperation { .. });
+        self.split.push(set);
+    }
+
+    fn leave(&mut self) {
+        self.levels.pop();
+        self.split.pop();
+    }
+
+    fn enter_select(&mut self, naming: Naming<'_>, select: &Select) {
+        if self.split.last() == Some(&true) {
+            self.levels.push(naming.tables(select));
+        }
+    }
+
+    fn leave_select(&mut self) {
+        if self.split.last() == Some(&true) {
+            self.levels.pop();
+        }
+    }
+}
+
+/// The name of a source, and its columns when known.
+pub(crate) type Replaced = (Vec<String>, Option<Rc<Vec<String>>>);
+
+/// Puts the left key in the place of the right column of an inner `USING` or
+/// `NATURAL` join. To Snowflake they are one column, with the left one's value and
+/// type, in every clause and subquery (recorded 2026-12-26, #551, #582). Other
+/// joins, and an `ON` that the query writes, keep both.
+pub(crate) struct OneKey<'a> {
+    naming: Naming<'a>,
+    /// Each right column by its full name, and what stands for it.
+    pub(crate) keys: Vec<(Vec<String>, Expr)>,
+    /// The sources of those columns, for `f(t.*)`.
+    pub(crate) tables: Vec<Replaced>,
+    /// The scopes of the subqueries around.
+    inner: Scopes,
+    /// The tables given another name so far, in the whole statement.
+    renamed: Rc<Cell<usize>>,
+    /// The first place where a key couldn't be put.
+    failed: Option<SfError>,
+}
+
+impl<'a> OneKey<'a> {
+    pub(crate) fn new(
+        sql: &'a SqlQuery,
+        resolve: &'a dyn Fn(&ObjName) -> ObjName,
+        renamed: Rc<Cell<usize>>,
+    ) -> Self {
+        Self {
+            naming: Naming { sql, resolve },
+            keys: Vec::new(),
+            tables: Vec::new(),
+            inner: Scopes::default(),
+            renamed,
+            failed: None,
+        }
+    }
+
+    pub(crate) fn put(&mut self, node: &mut impl VisitMut) -> SfResult<()> {
+        if !self.keys.is_empty() {
+            let _ = node.visit(self);
+        }
+        self.failed.take().map_or(Ok(()), Err)
+    }
+
+    /// What stands for the column `ids`, unless it is of a subquery's own table.
+    fn key(&self, levels: &Levels, ids: &[Ident]) -> Option<&Expr> {
+        let (_, qualifier) = ids.split_last()?;
+        let (_, one) = self.keys.iter().find(|(name, _)| ends(name, ids))?;
+        bound(levels, qualifier).is_none().then_some(one)
+    }
+
+    /// Gives the tables `tables` of the scope `node` that hide one that a key is
+    /// read from another name. `scopes` are those around `node`, and its own
+    /// where the visit of `node` doesn't enter it.
+    fn uncover(&mut self, node: &mut impl VisitMut, mut tables: Vec<Table>, is_select: bool) {
+        if self.keys.is_empty() || tables.is_empty() {
+            return;
+        }
+        let mut scopes = self.inner.clone();
+        if is_select {
+            scopes.levels.push(tables.clone());
+            scopes.split.push(false);
+        }
+        let mut reads = Reads {
+            one_key: self,
+            scopes,
+        };
+        // `Reads` only looks.
+        if VisitMut::visit(node, &mut reads).is_continue() {
+            return;
+        }
+        let mut qualifiers = Vec::new();
+        for (_, one) in &self.keys {
+            let _ = visit_expressions(one, |expr| {
+                qualifiers.extend(qualified(expr).map(<[Ident]>::to_vec));
+                ControlFlow::<()>::Continue(())
+            });
+        }
+        for qualifier in qualifiers {
+            while let Some(at) = tables.iter().position(|t| t.hides(&qualifier)) {
+                let name = match &tables[at] {
+                    Table::Alias(alias) => alias.clone(),
+                    Table::Full(full) => full.last().cloned().unwrap_or_default(),
+                };
+                self.renamed.set(self.renamed.get() + 1);
+                let to = format!("{name}{KEY_SUFFIX}{}", self.renamed.get());
+                let mut scopes = Scopes::default();
+                if is_select {
+                    scopes.levels.push(tables.clone());
+                    scopes.split.push(false);
+                }
+                let mut rename = Rename {
+                    naming: self.naming,
+                    from: &tables[at],
+                    to: &to,
+                    scopes,
+                };
+                let _ = VisitMut::visit(node, &mut rename);
+                tables[at] = Table::Alias(to);
+            }
+        }
+    }
+
+    /// Puts the left key in the place of `expr`, a qualified column.
+    fn column(&self, expr: &mut Expr) {
+        if let Expr::CompoundIdentifier(ids) = expr
+            && let Some(one) = self.key(&self.inner.levels, ids)
+        {
+            *expr = one.clone();
+        }
+    }
+
+    /// Writes out `t.*` in the arguments of `function` when `t` has a key that
+    /// stands for another: as names and values in an `OBJECT_CONSTRUCT`.
+    fn star(&mut self, function: &mut Function) {
+        let FunctionArguments::List(list) = &mut function.args else {
+            return;
+        };
+        let object = parts(&function.name)
+            .last()
+            .is_some_and(|name| name.starts_with("object_construct"));
+        let mut args = Vec::with_capacity(list.args.len());
+        let mut written = false;
+        for arg in &list.args {
+            let FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(table)) = arg else {
+                args.push(arg.clone());
+                continue;
+            };
+            let ids = idents(table);
+            let found = self.tables.iter().find(|(name, _)| ends(name, &ids));
+            let Some((_, columns)) = found else {
+                args.push(arg.clone());
+                continue;
+            };
+            if bound(&self.inner.levels, &ids).is_some() {
+                args.push(arg.clone());
+                continue;
+            }
+            let Some(columns) = columns.clone() else {
+                self.failed.get_or_insert_with(|| unknown("*"));
+                return;
+            };
+            written = true;
+            for column in columns.iter() {
+                if object {
+                    let name = Value::SingleQuotedString(column_name(column).to_string());
+                    let name = Expr::value(name);
+                    args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(name)));
+                }
+                let mut path = ids.clone();
+                path.push(quoted(column));
+                let mut value = Expr::CompoundIdentifier(path);
+                self.column(&mut value);
+                args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(value)));
+            }
+        }
+        if written {
+            list.args = args;
+        }
+    }
+}
+
+fn idents(name: &ObjectName) -> Vec<Ident> {
+    name.0
+        .iter()
+        .filter_map(|p| p.as_ident().cloned())
+        .collect()
+}
+
+impl VisitorMut for OneKey<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        let tables = Scopes::of_query(self.naming, query);
+        self.uncover(query, tables, false);
+        self.inner.enter(self.naming, query);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+        self.inner.leave();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+        if self.inner.split.last() == Some(&true) {
+            let tables = self.naming.tables(select);
+            self.uncover(select, tables, true);
+        }
+        self.inner.enter_select(self.naming, select);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_select(&mut self, _: &mut Select) -> ControlFlow<()> {
+        self.inner.leave_select();
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        match expr {
+            Expr::Function(function) => self.star(function),
+            _ => self.column(expr),
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Stops at a column or a `t.*` that a left key is put into.
+struct Reads<'k, 'a> {
+    one_key: &'k OneKey<'a>,
+    scopes: Scopes,
+}
+
+impl VisitorMut for Reads<'_, '_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        self.scopes.enter(self.one_key.naming, query);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+        self.scopes.leave();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+        self.scopes.enter_select(self.one_key.naming, select);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_select(&mut self, _: &mut Select) -> ControlFlow<()> {
+        self.scopes.leave_select();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        let reads = match expr {
+            Expr::CompoundIdentifier(ids) => self.one_key.key(&self.scopes.levels, ids).is_some(),
+            Expr::Function(Function {
+                args: FunctionArguments::List(list),
+                ..
+            }) => list.args.iter().any(|arg| {
+                let FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(table)) = arg else {
+                    return false;
+                };
+                let ids = idents(table);
+                let mut replaced = self.one_key.tables.iter();
+                replaced.any(|(name, _)| ends(name, &ids))
+                    && bound(&self.scopes.levels, &ids).is_none()
+            }),
+            _ => false,
+        };
+        if reads {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Gives the table `from` of a query the name `to`, and with it the columns that
+/// are of that table.
+struct Rename<'n, 'a> {
+    naming: Naming<'a>,
+    from: &'n Table,
+    to: &'n str,
+    /// The scopes from the renamed table's inwards.
+    scopes: Scopes,
+}
+
+impl Rename<'_, '_> {
+    fn is_of(&self, qualifier: &[Ident]) -> bool {
+        bound(&self.scopes.levels, qualifier)
+            .is_some_and(|(level, table)| level == 0 && table == self.from)
+    }
+
+    /// The name in a `t.*`.
+    fn name(&self, name: &mut ObjectName) {
+        if self.is_of(&idents(name)) {
+            *name = ObjectName::from(vec![quoted(self.to)]);
+        }
+    }
+}
+
+impl VisitorMut for Rename<'_, '_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        self.scopes.enter(self.naming, query);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+        self.scopes.leave();
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_select(&mut self, _: &mut Select) -> ControlFlow<()> {
+        self.scopes.leave_select();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        if self.scopes.levels.len() != 1 || self.naming.table(factor).as_ref() != Some(self.from) {
+            return ControlFlow::Continue(());
+        }
+        if let TableFactor::Table { alias, .. }
+        | TableFactor::Derived { alias, .. }
+        | TableFactor::Function { alias, .. }
+        | TableFactor::TableFunction { alias, .. } = factor
+        {
+            match alias {
+                Some(alias) => alias.name = quoted(self.to),
+                None => *alias = Some(new_alias(self.to)),
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+        self.scopes.enter_select(self.naming, select);
+        for item in &mut select.projection {
+            if let SelectItem::QualifiedWildcard(
+                SelectItemQualifiedWildcardKind::ObjectName(name),
+                _,
+            ) = item
+            {
+                self.name(name);
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        match expr {
+            Expr::CompoundIdentifier(ids) => {
+                if let Some((column, qualifier)) = ids.split_last()
+                    && self.is_of(qualifier)
+                {
+                    *ids = vec![quoted(self.to), column.clone()];
+                }
+            }
+            Expr::Function(Function {
+                args: FunctionArguments::List(list),
+                ..
+            }) => {
+                for arg in &mut list.args {
+                    if let FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(name)) = arg {
+                        self.name(name);
+                    }
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Gives every table of `query` that is called `name` another name, and with it
+/// the columns that name it, so that a column called `name` is out of the way
+/// (#567). Which column is which table's has to stay, so nothing changes where
+/// a table without an alias shares the name with another table: the statement
+/// then fails in the engine.
+pub(crate) fn rename_table(query: &mut Query, name: &str) {
+    let mut named = Named {
+        name,
+        unaliased: BTreeSet::new(),
+        aliased: false,
+    };
+    let _ = Visit::visit(&*query, &mut named);
+    let unaliased = named.unaliased.len();
+    if unaliased > 1 || (unaliased == 1 && named.aliased) {
+        return;
+    }
+    let to = format!("{name}{TABLE_SUFFIX}");
+    let mut rename = RenameAll {
+        name,
+        to: &to,
+        tables: named.unaliased.into_iter().collect(),
+    };
+    let _ = VisitMut::visit(query, &mut rename);
+}
+
+/// The tables that are called `name`.
+struct Named<'n> {
+    name: &'n str,
+    /// The names, as written, of those without an alias.
+    unaliased: BTreeSet<Vec<String>>,
+    /// Whether an alias is `name` too.
+    aliased: bool,
+}
+
+impl Visitor for Named<'_> {
+    type Break = ();
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        match factor {
+            TableFactor::Table { alias: Some(a), .. }
+            | TableFactor::Derived { alias: Some(a), .. }
+            | TableFactor::Function { alias: Some(a), .. }
+            | TableFactor::TableFunction { alias: Some(a), .. } => {
+                self.aliased |= a.name.value == self.name;
+            }
+            TableFactor::Table { name, .. }
+                if parts(name).last().is_some_and(|n| n == self.name) =>
+            {
+                self.unaliased.insert(parts(name));
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Renames for [`rename_table`].
+struct RenameAll<'n> {
+    name: &'n str,
+    to: &'n str,
+    /// The name of the table that gets an alias, whose longer names are written
+    /// with it.
+    tables: Vec<Vec<String>>,
+}
+
+impl RenameAll<'_> {
+    fn is_it(&self, qualifier: &[Ident]) -> bool {
+        match qualifier {
+            [one] => one.value == self.name,
+            _ => self.tables.iter().any(|table| {
+                let mut pairs = table.iter().rev().zip(qualifier.iter().rev());
+                !qualifier.is_empty() && pairs.all(|(part, id)| *part == id.value)
+            }),
+        }
+    }
+
+    fn name(&self, name: &mut ObjectName) {
+        if self.is_it(&idents(name)) {
+            *name = ObjectName::from(vec![quoted(self.to)]);
+        }
+    }
+}
+
+impl VisitorMut for RenameAll<'_> {
+    type Break = ();
+
+    fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        match factor {
+            TableFactor::Table {
+                alias: Some(alias), ..
+            }
+            | TableFactor::Derived {
+                alias: Some(alias), ..
+            }
+            | TableFactor::Function {
+                alias: Some(alias), ..
+            }
+            | TableFactor::TableFunction {
+                alias: Some(alias), ..
+            } if alias.name.value == self.name => alias.name = quoted(self.to),
+            TableFactor::Table { name, alias, .. }
+                if alias.is_none() && parts(name).last().is_some_and(|n| n == self.name) =>
+            {
+                *alias = Some(new_alias(self.to));
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+        for item in &mut select.projection {
+            if let SelectItem::QualifiedWildcard(
+                SelectItemQualifiedWildcardKind::ObjectName(name),
+                _,
+            ) = item
+            {
+                self.name(name);
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        match expr {
+            Expr::CompoundIdentifier(ids) => {
+                if let Some((column, qualifier)) = ids.split_last()
+                    && self.is_it(qualifier)
+                {
+                    *ids = vec![quoted(self.to), column.clone()];
+                }
+            }
+            Expr::Function(Function {
+                args: FunctionArguments::List(list),
+                ..
+            }) => {
+                for arg in &mut list.args {
+                    if let FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(name)) = arg {
+                        self.name(name);
+                    }
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+}

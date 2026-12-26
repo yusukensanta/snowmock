@@ -1,0 +1,59 @@
+> CREATE OR REPLACE TABLE ~g1 (id INT, x INT)
+ok
+
+> CREATE OR REPLACE TABLE ~g2 (id INT, y INT)
+ok
+
+> CREATE OR REPLACE TABLE ~g3 (id INT, z INT)
+ok
+
+> CREATE OR REPLACE TABLE ~k (id INT, x INT)
+ok
+
+> INSERT INTO ~g1 VALUES (1, 10), (2, 20), (2, 30), (7, 70), (NULL, 0)
+[{"#rows inserted":5}]
+
+> INSERT INTO ~g2 VALUES (1, 1), (1, 2), (2, 3), (9, 9)
+[{"#rows inserted":4}]
+
+> INSERT INTO ~g3 VALUES (1, 5), (2, 6), (9, 99)
+[{"#rows inserted":3}]
+
+> INSERT INTO ~k VALUES (1, 1), (2, 2), (3, 1)
+[{"#rows inserted":3}]
+
+> SELECT a.x FROM ~g1 a JOIN ~g3 b USING (id) WHERE EXISTS (SELECT 1 FROM ~k a JOIN ~g2 c USING (id) WHERE a.id = b.id AND EXISTS (SELECT 1 FROM ~g3 a WHERE a.id = c.id AND a.z = 6)) ORDER BY 1
+[{"X":20},{"X":30}]
+
+> SELECT ~g1.x, (SELECT COUNT(*) FROM ~g1 JOIN ~g2 USING (id)) n FROM ~g1 JOIN ~g2 USING (id) ORDER BY 1
+[{"N":4,"X":10},{"N":4,"X":10},{"N":4,"X":20},{"N":4,"X":30}]
+
+> SELECT ~g1.x, (SELECT COUNT(*) FROM ~g2 WHERE ~g2.id > 1) n FROM ~g1 JOIN ~g2 USING (id) ORDER BY 1
+[{"N":2,"X":10},{"N":2,"X":10},{"N":2,"X":20},{"N":2,"X":30}]
+
+> SELECT ~g1.x, (SELECT COUNT(*) FROM ~g1 NATURAL JOIN ~g2) n FROM ~g1 NATURAL JOIN ~g2 ORDER BY 1
+[{"N":4,"X":10},{"N":4,"X":10},{"N":4,"X":20},{"N":4,"X":30}]
+
+> SELECT ~g1.x FROM ~g1 JOIN ~g2 USING (id) WHERE ~g1.x IN (SELECT ~g1.x FROM ~g1 JOIN ~g2 USING (id) WHERE ~g2.y > 2) ORDER BY 1
+[{"X":20},{"X":30}]
+
+> SELECT COUNT(*) n FROM (SELECT ~g2.id FROM ~g1 JOIN ~g2 USING (id)) d JOIN ~g2 USING (id)
+[{"N":6}]
+
+> CREATE OR REPLACE VIEW ~v AS SELECT ~g2.id, ~g1.x FROM ~g1 JOIN ~g2 USING (id)
+ok
+
+> SELECT ~g1.x, (SELECT COUNT(*) FROM ~v) n FROM ~g1 JOIN ~g2 USING (id) ORDER BY 1
+[{"N":4,"X":10},{"N":4,"X":10},{"N":4,"X":20},{"N":4,"X":30}]
+
+> SELECT ~g1.x, (SELECT COUNT(*) FROM ~g2 g1 WHERE g1.y = ~g2.id) n, (SELECT COUNT(*) FROM ~k g2 WHERE g2.x = g2.id) m FROM ~g1 JOIN ~g2 USING (id) ORDER BY 1
+[{"M":2,"N":1,"X":10},{"M":2,"N":1,"X":10},{"M":2,"N":1,"X":20},{"M":2,"N":1,"X":30}]
+
+> SELECT ~g1.x, (SELECT COUNT(*) FROM (SELECT ~g2.id FROM ~g2 WHERE ~g2.id > 1 UNION ALL SELECT ~g1.id FROM ~g1 WHERE ~g1.id > 2) u) n FROM ~g1 JOIN ~g2 USING (id) ORDER BY 1
+[{"N":3,"X":10},{"N":3,"X":10},{"N":3,"X":20},{"N":3,"X":30}]
+
+> UPDATE ~g1 SET x = x + 1 WHERE EXISTS (SELECT 1 FROM (SELECT a.x FROM ~g1 a JOIN ~g3 b USING (id) WHERE EXISTS (SELECT 1 FROM ~k a JOIN ~g2 c USING (id) WHERE a.id = b.id AND EXISTS (SELECT 1 FROM ~g3 a WHERE a.id = c.id AND a.z = 6))) q WHERE q.x = ~g1.x)
+[{"#multi-joined rows updated":0,"#rows updated":2}]
+
+> SELECT x FROM ~g1 ORDER BY 1
+[{"X":0},{"X":10},{"X":21},{"X":31},{"X":70}]
