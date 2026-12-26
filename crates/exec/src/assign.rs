@@ -530,7 +530,10 @@ fn in_copy(column: &ColumnSpec, mut error: SfError) -> SfError {
     }
     let long = error.message.strip_prefix("String '");
     let long = long.and_then(|m| m.strip_suffix("' is too long and would be truncated"));
-    if let (SfType::Varchar { length }, Some(value)) = (column.ty, long) {
+    // Unless it is an explicit cast that found it too long.
+    if let (SfType::Varchar { length }, Some(value)) = (column.ty, long)
+        && value.chars().count() > usize::try_from(length).unwrap_or(usize::MAX)
+    {
         return SfError::new(
             "100074",
             "54000",

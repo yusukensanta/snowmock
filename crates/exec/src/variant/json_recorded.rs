@@ -354,6 +354,8 @@ fn a_file_has_values_one_after_another() {
     assert_eq!(values("1,,\n"), ["1", "null"]);
     for (text, reason, line, character, row, start) in [
         // The literal goes on to the line break after it.
+        // The line of a comma counts.
+        ("1\n,\n{bad}", "misplaced }", 3, 5, 1, 2),
         ("1-2\n", "garbage in the numeric literal: 1-2\n", 2, 0, 0, 1),
         (
             "1.2.3\n",
@@ -600,6 +602,17 @@ const BROKEN_FILES: &[(bool, &str, &str, &str)] = &[
     (false, "1,,2", "1=1 2=null 3=2", ""),
     (false, "[1],~[2]~3", "1=[1] 2=[2] 3=3", ""),
     (false, "&~5", "", "1,1 r0"),
+    (false, r#"-{"a":1}~5"#, "2=5", "1,2 r0"),
+    (false, r#"- {"a":1}~5"#, "2=5", "1,3 r0"),
+    (false, r#"-"x"~5"#, "2=5", "1,2 r0"),
+    (false, "-}~5", "2=5", "1,2 r0"),
+    (false, "- }~5", "2=5", "1,3 r0"),
+    (false, "--1~5", "2=5", "1,2 r0"),
+    (false, "[1,-]~5", "2=5", "1,5 r0"),
+    (true, "[1,-]~5", "1=1 3=5", "1,5 r1"),
+    (true, "[1,- ]~5", "1=1 3=5", "1,6 r1"),
+    (true, "[1, &]~5", "1=1 3=5", "1,5 r1"),
+    (true, "[1, & ]~5~6", "1=1 3=5 4=6", "1,5 r1"),
     (false, "[1, &, 3]~5", "2=5", "1,5 r0"),
     (true, "[1,2~3", "1=1 2=2 3=3", ""),
     (true, "[1 2]~5", "1=1 2=2", "2,1 r2"),

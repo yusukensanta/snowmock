@@ -759,6 +759,24 @@ fn push_objects<'r>(
     }
 }
 
+/// Fails when a value of a Parquet file goes to a semi-structured column: it
+/// is read as text, and what it was in the file is gone.
+fn check_parquet(
+    format: &FileFormat,
+    typed: &[(&str, SfType)],
+    cells: &[Vec<Option<String>>],
+) -> SfResult<()> {
+    let parquet = matches!(format, FileFormat::Parquet { .. });
+    for ((name, ty), values) in typed.iter().zip(cells) {
+        if parquet && semi_structured(*ty) && values.iter().any(Option::is_some) {
+            return Err(SfError::not_supported(format!(
+                "a value of a Parquet file for the {ty} column '{name}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Adds the rows of one Parquet file to `cells`, the values of each target
 /// column (`names`), and returns how many there were.
 fn parquet_rows(
@@ -2076,6 +2094,7 @@ impl CatalogExec<'_> {
         mut into: Loading<'_>,
     ) -> SfResult<()> {
         let cells = std::mem::take(&mut into.cells);
+        check_parquet(format, typed, &cells)?;
         if as_text(plan, format, typed) {
             let binds: BTreeMap<usize, Bind> = cells
                 .into_iter()
