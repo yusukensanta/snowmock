@@ -66,7 +66,7 @@ impl CatalogExec<'_> {
         };
         let name = new
             .name
-            .unwrap_or_else(|| format!("SYS_CONSTRAINT_{}", crate::new_query_id()));
+            .unwrap_or_else(|| constraint::system_name(&crate::new_query_id()));
         constraint::add(table, Constraint::new(name, kind, new.columns, self.now))
     }
 

@@ -1,0 +1,68 @@
+> CREATE OR REPLACE TABLE ~v (id INT, x INT)
+ok
+
+> INSERT INTO ~v VALUES (1, 10), (2, 20), (3, 30)
+[{"#rows inserted":3}]
+
+> CREATE OR REPLACE VIEW ~v1 AS SELECT id + 1 AS p, p * 2 AS q FROM ~v WHERE q > 4
+ok
+
+> SELECT p, q FROM ~v1 ORDER BY p
+[{"P":3,"Q":6},{"P":4,"Q":8}]
+
+> SELECT q AS r, r + p AS s FROM ~v1 WHERE s > 9 ORDER BY r
+[{"R":8,"S":12}]
+
+> SELECT p AS id, id + 1 AS n FROM ~v1 ORDER BY id
+[{"ID":3,"N":4},{"ID":4,"N":5}]
+
+> CREATE OR REPLACE VIEW ~v2 (a, b) AS SELECT id AS k, k + 1 AS l FROM ~v WHERE k < 3
+ok
+
+> SELECT a, b, b AS k, k + a AS t FROM ~v2 ORDER BY a
+[{"A":1,"B":2,"K":2,"T":3},{"A":2,"B":3,"K":3,"T":5}]
+
+> SELECT a AS k FROM ~v2 WHERE l = 2
+ERR 904 42000 SQL compilation error: error line 1 at position 60
+invalid identifier 'L'
+
+> CREATE OR REPLACE TABLE ~ct AS SELECT id AS k, k * 10 AS m FROM ~v WHERE m > 10
+ok
+
+> SELECT k, m FROM ~ct ORDER BY k
+[{"K":2,"M":20},{"K":3,"M":30}]
+
+> CREATE OR REPLACE TABLE ~cv AS SELECT p AS z, z + 1 AS y FROM ~v1 WHERE y > 4
+ok
+
+> SELECT z, y FROM ~cv ORDER BY z
+[{"Y":5,"Z":4}]
+
+> CREATE OR REPLACE VIEW ~v3 AS SELECT id AS k, k AS j FROM ~v WHERE nope = 1
+ERR 904 42000 SQL compilation error: error line 1 at position 129
+invalid identifier 'NOPE'
+snowmock: ok
+
+> CREATE OR REPLACE VIEW ~v4 AS SELECT id AS k, x AS k2, k + k2 AS s FROM ~v WHERE s > 11
+ok
+
+> CREATE OR REPLACE TABLE ~v (id INT, x INT, k INT)
+ok
+
+> INSERT INTO ~v VALUES (1, 10, 100), (2, 20, 200)
+[{"#rows inserted":2}]
+
+> SELECT * FROM ~v4 ORDER BY 1
+[{"K":1,"K2":10,"S":110},{"K":2,"K2":20,"S":220}]
+
+> CREATE OR REPLACE VIEW ~v5 AS SELECT id AS k, k AS j FROM ~v
+ok
+
+> SELECT * FROM ~v5 ORDER BY 1
+[{"J":100,"K":1},{"J":200,"K":2}]
+
+> INSERT INTO ~ct SELECT id AS u, u * 2 AS w FROM ~v WHERE w = 4
+[{"#rows inserted":1}]
+
+> SELECT k, m FROM ~ct ORDER BY k, m
+[{"K":2,"M":4},{"K":2,"M":20},{"K":3,"M":30}]

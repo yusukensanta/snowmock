@@ -79,7 +79,6 @@ aggregate function alias 'T' cannot be used in the WHERE clause
 > SELECT x AS id, MAX(name) AS m FROM ~s GROUP BY id ORDER BY 1
 ERR 1104 42601 SQL compilation error: error line 1 at position 7
 'S.X' in select clause is neither an aggregate nor in the group by clause.
-snowmock: ERR SNOWMOCK-0001
 
 > SELECT id, ROW_NUMBER() OVER (ORDER BY id DESC) AS rn, rn + 1 AS s FROM ~s ORDER BY id
 [{"ID":1,"RN":4,"S":5},{"ID":2,"RN":3,"S":4},{"ID":3,"RN":2,"S":3},{"ID":4,"RN":1,"S":2}]
@@ -244,7 +243,8 @@ snowmock: ERR SNOWMOCK-0001
 
 > SELECT id AS k, SUM(x) AS t FROM ~s GROUP BY ALL HAVING k > 1 ORDER BY k
 [{"K":2,"T":20},{"K":3,"T":30},{"K":4,"T":null}]
-snowmock: ERR SNOWMOCK-0001
+snowmock: ERR 979 42601 SQL compilation error:
+[S.ID] is not a valid group by expression
 
 > SELECT id AS k, SUM(x) OVER (PARTITION BY k) AS t FROM ~s ORDER BY k
 [{"K":1,"T":10},{"K":2,"T":20},{"K":3,"T":30},{"K":4,"T":null}]
@@ -263,7 +263,6 @@ snowmock: ERR SNOWMOCK-0001
 > SELECT MAX(x) AS x, id FROM ~s GROUP BY id HAVING x > 15
 ERR 979 42601 SQL compilation error:
 [S.X] is not a valid group by expression
-snowmock: ERR SNOWMOCK-0001
 
 > SELECT id + 1 AS k, COUNT(*) AS c FROM ~s WHERE k > 2 GROUP BY k HAVING c = 1 ORDER BY k
 [{"C":1,"K":3},{"C":1,"K":4},{"C":1,"K":5}]

@@ -77,6 +77,13 @@ The engine notes which columns of a plan determine others, and leaves out what i
 
 A `HAVING` with `RANDOM()` keeps or drops whole groups (recorded 2026-12-25). The engine tested it for each row below the grouping, so counts and sums were too small; `grand_totals.rs` keeps volatile conditions above it (#336).
 
+### A limit above a window function or a grouping
+
+Two rules of the engine let the limit of an `ORDER BY … LIMIT` take away rows that something below the sort needs (#533). `limits.rs` in `snowmock-exec` changes both; the answers were recorded on Snowflake on 2026-12-26 and are replayed (`crates/service/tests/recorded/limits.txt`).
+
+- A grouping that returns its keys, or one `MIN` or `MAX`, forgets the groups that the limit drops. The engine looked for that grouping also below a window function, so `COUNT(*) OVER ()` over a `UNION` was too small, and it followed the sort's column by its name, so `SELECT -id AS id FROM (SELECT DISTINCT id FROM t) ORDER BY id LIMIT 1` kept the first `id`. snowmock's own rule follows the column by its position and stops at anything that doesn't pass on the rows as they are.
+- When the rows are sorted already, as after a subquery with `ORDER BY … LIMIT` or a window function, the engine leaves out the outer sort and merges the partitions in order. It gave that merge the outer limit, even below a `WHERE`, a grouping and another window function. snowmock looks for such a merge in the result of that rule and, if there is one, has it planned again with the limit as an operator of its own, which the engine moves down only as far as it may.
+
 ### An alias of the SELECT list
 
 `SELECT id + 1 AS p, p * 2 AS q FROM t WHERE q > 4` works in Snowflake. The engine knows such an alias in `GROUP BY`, `HAVING`, `QUALIFY` and `ORDER BY`. For `WHERE`, the `ON` of a join and the later items of the list, `aliases.rs` in `snowmock-sql` writes the expression in the place of the alias (#544). The rules were recorded on 2026-12-26 and are replayed (`crates/service/tests/recorded/select_aliases.txt`):
@@ -85,6 +92,7 @@ A `HAVING` with `RANDOM()` keeps or drops whole groups (recorded 2026-12-25). Th
 - An item sees the aliases before it, `WHERE` and `ON` see all. An alias that is given twice fails with `002028` where it is read, and the item `k` in `SELECT id AS k, k` counts as one more.
 - A query inside sees none of them (`000904`). Its own aliases come before the columns of the query around it.
 - `day` in `DATE_TRUNC(day, x)` and the parameter of a lambda are no aliases.
+- A view reads them anew each time: if its table gets a column with the name of an alias, the view means the column from then on (`crates/service/tests/recorded/view_aliases.txt`).
 - An alias of an aggregate function is `000990` in `WHERE` and `002083` in `ON`; one of a window function is `002063` in both. One of a subquery is `000993` in `ON`.
 
 ### A subquery in FROM without an alias
@@ -108,12 +116,12 @@ An aggregate without `GROUP BY` gives a row for every outer row, so `LATERAL (SE
 - **A `WITH` name used again** (recorded 2026-12-25). `WITH a AS (SELECT * FROM a) SELECT id FROM a` fails with `000013`, on Snowflake with `001100`, `'A' is an invalid Recursive CTE`. An inner `WITH` that reads and reuses the name of an outer one, `WITH w AS (SELECT 1 k) SELECT * FROM (WITH w AS (SELECT k + 1 k FROM w) SELECT k FROM w) p`, runs on Snowflake and fails here with `000013`.
 - **A set operation at the top level** whose left side repeats a name, `SELECT * FROM a, b UNION ALL SELECT * FROM a, b`, calls the second one `ID_1`; Snowflake calls both `ID` (recorded 2026-12-25).
 - **An alias of a function like `RANDOM()`, or of a sequence's next value,** can't be read in `WHERE`, `ON` or a later item (`SNOWMOCK-0001`). Snowflake computes it once for a row (recorded 2026-12-26), which an expression written twice doesn't. Aliases that read each other in a chain of more than about 80 are refused too, as planning them would take very long.
-- **Over a source whose columns aren't known,** such as a table function other than `FLATTEN`, an alias isn't replaced and fails with `000904`. `HAVING` over an alias with `GROUP BY ALL` fails with `SNOWMOCK-0001`. A window function over the alias of another, and an aggregate over that of another, fail with `SNOWMOCK-0001` instead of `002062` and `002082` (recorded 2026-12-26).
+- **Over a source whose columns aren't known,** such as a table function other than `FLATTEN`, an alias isn't replaced and fails with `000904`. `HAVING` over an alias with `GROUP BY ALL` fails with `000979`. A window function over the alias of another, and an aggregate over that of another, fail with `SNOWMOCK-0001` instead of `002062` and `002082` (recorded 2026-12-26).
 - **Two joined subqueries without an alias** work; Snowflake fails with `002027` (see above).
 - **A correlated condition below an alias that someone wrote** still fails with `000904` when the alias hides its column: `LATERAL (SELECT k FROM (SELECT MAX(y) k FROM b WHERE b.id = a.id) q)`. Without `q` it works.
 - **A `LATERAL` over an aggregate with a `HAVING`** fails with `SNOWMOCK-0001` with `SELECT DISTINCT` and with a comparison other than `=`, and so does `LEFT JOIN LATERAL` without an `ON`; Snowflake runs these. `LEFT JOIN LATERAL … ON TRUE` fails on Snowflake with an internal error (recorded 2026-12-25); here it runs, except with a `HAVING` that is true over no rows, which is `SNOWMOCK-0001`.
 - **Some repeated names that a `LATERAL` reads** are still found without an error, where Snowflake fails with `002028` (recorded 2026-12-25): the key of a `USING` or `NATURAL` join before it, as in `a JOIN b USING (id), LATERAL (SELECT MAX(z) v FROM c WHERE z = id)`, and a name read one subquery further in, as in `LATERAL (SELECT v FROM (SELECT MAX(z) v FROM c WHERE z = id))`. A qualified key (`a.id`) works in both.
-- **A wildcard with `ILIKE` or `REPLACE` over columns that aren't known**, such as those of a table function, fails with `SNOWMOCK-0001`, and so do `COUNT(* ILIKE …)` and `COUNT(* EXCLUDE …)`, which Snowflake counts (recorded 2026-12-25). `SELECT * REPLACE (MAX(id) AS id)` is `SNOWMOCK-0001` instead of `000979`. `SELECT * REPLACE (-id AS id) FROM a ORDER BY a.id` fails with `SNOWMOCK-0001`, as `SELECT -id AS id FROM a ORDER BY a.id` does, and so does `REPLACE (n + 1 AS n)` in the recursive part of a CTE, as `n + 1 AS n` does (#483); both run on Snowflake (recorded 2026-12-25). Versions up to v0.14.13 ignored an `ILIKE`, and a `REPLACE` of an unquoted lower-case name (#351), and read the first `id` in `SELECT id FROM (SELECT * REPLACE (0 AS "X") FROM a, b) q` (#386).
+- **A wildcard with `ILIKE` or `REPLACE` over columns that aren't known**, such as those of a table function, fails with `SNOWMOCK-0001`, and so do `COUNT(* ILIKE …)` and `COUNT(* EXCLUDE …)`, which Snowflake counts (recorded 2026-12-25). `SELECT * REPLACE (-id AS id) FROM a ORDER BY a.id` fails with `SNOWMOCK-0001`, as `SELECT -id AS id FROM a ORDER BY a.id` does, and so does `REPLACE (n + 1 AS n)` in the recursive part of a CTE, as `n + 1 AS n` does (#483); both run on Snowflake (recorded 2026-12-25). Versions up to v0.14.13 ignored an `ILIKE`, and a `REPLACE` of an unquoted lower-case name (#351), and read the first `id` in `SELECT id FROM (SELECT * REPLACE (0 AS "X") FROM a, b) q` (#386).
 - **A reference to the outer row from two subqueries further in** isn't supported and fails with `000904` or `000013`; Snowflake doesn't support it either, with `002031` (recorded 2026-12-24 for `EXISTS` in `EXISTS`). Versions up to v0.14.11 ran some of these when a table inside a subquery without an alias had the same name.
 
 - **A conversion in an `ON` can read rows that another join excludes.** With text in `b.s` that isn't a number, in a row that `d` excludes, these fail here with `100038`. Snowflake returns the rows for the first five (recorded 2026-12-24, #361):
@@ -133,7 +141,7 @@ An aggregate without `GROUP BY` gives a row for every outer row, so `LATERAL (SE
 
   In the first two, giving the output another name (`a.id AS k … ORDER BY ABS(k)`) works.
 - **An alias on a join in parentheses** fails with `000989` only in a FROM with a `USING` or `NATURAL` join. Elsewhere it is accepted, but its columns aren't found.
-- **`HAVING` over an alias named like the key.** `SELECT MAX(x) AS id FROM a JOIN b USING (id) HAVING id > 1` fails with `SNOWMOCK-0001`, where Snowflake reports `000979` / `42601` (recorded 2026-12-24). In `WHERE`, `GROUP BY`, `HAVING` and `QUALIFY` snowmock takes the key before such an alias, and in `ORDER BY` the alias; other statements of this kind aren't recorded.
+- **`HAVING` over an alias named like the key.** `SELECT MAX(x) AS id FROM a JOIN b USING (id) HAVING id > 1` fails with `000979` as on Snowflake, but names the key `A.ID`, where Snowflake has `SYS_VW.ID` (recorded 2026-12-26). In `WHERE`, `GROUP BY`, `HAVING` and `QUALIFY` snowmock takes the key before such an alias, and in `ORDER BY` the alias; other statements of this kind aren't recorded.
 
 ## Try it
 

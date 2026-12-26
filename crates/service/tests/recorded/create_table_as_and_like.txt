@@ -1,0 +1,479 @@
+> CREATE OR REPLACE TABLE c_src (id INT, v VARCHAR(10), n NUMBER(10,2))
+ok
+
+> INSERT INTO c_src VALUES (1, 'a', 1.5), (2, 'b', 2.5), (3, NULL, NULL)
+[{"#rows inserted":3}]
+
+> CREATE TABLE c1 AS SELECT * FROM c_src
+ok
+
+> DESCRIBE TABLE c1
+ID NUMBER(38,0) null
+V VARCHAR(10) null
+N NUMBER(10,2) null
+
+> CREATE OR REPLACE TABLE c2 AS SELECT 1 AS lit_int, 123456789012 AS lit_big, 1.5 AS lit_dec, -0.001 AS lit_neg, 1e2 AS lit_exp, 1::INT AS cast_int, 1::NUMBER(5,2) AS cast_num, 1::FLOAT AS cast_float, 1 + 1 AS add_int, 1.5 + 2.25 AS add_dec, 2 * 3.5 AS mul, 1 / 3 AS div_int, 10.0 / 4 AS div_dec, 7 % 3 AS modulo, -(5) AS negated, TRUE AS bool_true
+ok
+
+> DESCRIBE TABLE c2
+LIT_INT NUMBER(1,0) null
+LIT_BIG NUMBER(12,0) null
+LIT_DEC NUMBER(2,1) null
+LIT_NEG NUMBER(4,3) null
+LIT_EXP NUMBER(3,0) null
+CAST_INT NUMBER(38,0) null
+CAST_NUM NUMBER(5,2) null
+CAST_FLOAT FLOAT null
+ADD_INT NUMBER(2,0) null
+ADD_DEC NUMBER(5,2) null
+MUL NUMBER(3,1) null
+DIV_INT NUMBER(7,6) null
+DIV_DEC NUMBER(8,6) null
+MODULO NUMBER(2,0) null
+NEGATED NUMBER(1,0) null
+BOOL_TRUE BOOLEAN null
+snowmock: LIT_INT NUMBER(38,0) null
+LIT_BIG NUMBER(38,0) null
+LIT_DEC NUMBER(2,1) null
+LIT_NEG NUMBER(4,3) null
+LIT_EXP NUMBER(38,0) null
+CAST_INT NUMBER(38,0) null
+CAST_NUM NUMBER(5,2) null
+CAST_FLOAT FLOAT null
+ADD_INT NUMBER(2,0) null
+ADD_DEC NUMBER(5,2) null
+MUL NUMBER(3,1) null
+DIV_INT NUMBER(7,6) null
+DIV_DEC NUMBER(8,6) null
+MODULO NUMBER(2,0) null
+NEGATED NUMBER(38,0) null
+BOOL_TRUE BOOLEAN null
+
+> CREATE OR REPLACE TABLE c4_src (s VARCHAR(10), u VARCHAR, c CHAR(3), b BINARY(8), bb BINARY)
+ok
+
+> CREATE OR REPLACE TABLE c4 AS SELECT 'abc' AS lit, '' AS lit_empty, 'a' || 'bc' AS concat_lit, s || '!' AS concat_col, s || u AS concat_unbounded, UPPER(s) AS upper_s, SUBSTR(s, 1, 2) AS substr_s, LPAD(s, 20, '*') AS lpad_s, REPLACE(s, 'a', 'bbb') AS replace_s, s::VARCHAR(4) AS cast_short, s::VARCHAR AS cast_unbounded, u, 1::VARCHAR AS num_as_str, c AS char_col, b AS bin_col, bb, COALESCE(s, 'fallback value') AS coalesce_s, IFF(s = 'abc', 'yes', 'no!!') AS iff_s FROM c4_src
+ok
+
+> DESCRIBE TABLE c4
+LIT VARCHAR(3) null
+LIT_EMPTY VARCHAR(1) null
+CONCAT_LIT VARCHAR(3) null
+CONCAT_COL VARCHAR(11) null
+CONCAT_UNBOUNDED VARCHAR(16777216) null
+UPPER_S VARCHAR(30) null
+SUBSTR_S VARCHAR(10) null
+LPAD_S VARCHAR(16777216) null
+REPLACE_S VARCHAR(16777216) null
+CAST_SHORT VARCHAR(4) null
+CAST_UNBOUNDED VARCHAR(16777216) null
+U VARCHAR(16777216) null
+NUM_AS_STR VARCHAR(16777216) null
+CHAR_COL VARCHAR(3) null
+BIN_COL BINARY(8) null
+BB BINARY(8388608) null
+COALESCE_S VARCHAR(14) null
+IFF_S VARCHAR(4) null
+
+> CREATE OR REPLACE TABLE c5 AS SELECT NULL AS bare, NULL::INT AS as_int, NULL::VARCHAR(7) AS as_str, COALESCE(NULL, NULL) AS coalesce_nulls, NVL(NULL, 1) AS nvl_num, NULL + 1 AS null_plus
+ok
+
+> DESCRIBE TABLE c5
+BARE VARCHAR(16777216) null
+AS_INT NUMBER(38,0) null
+AS_STR VARCHAR(7) null
+COALESCE_NULLS VARCHAR(16777216) null
+NVL_NUM NUMBER(1,0) null
+NULL_PLUS NUMBER(19,0) null
+
+> CREATE OR REPLACE TABLE c6 AS SELECT DATE '2024-02-29' AS d, TIME '12:34:56' AS t, TIMESTAMP '2024-02-29 12:34:56' AS ts, '2024-02-29 12:34:56'::TIMESTAMP_LTZ AS ltz, '2024-02-29 12:34:56'::TIMESTAMP_NTZ(3) AS ntz3, '12:34:56'::TIME(0) AS t0, CURRENT_TIMESTAMP() AS now_ts, CURRENT_TIME() AS now_t, CURRENT_DATE() AS now_d, parse_json('{"a":1}') AS j, array_construct(1) AS a, object_construct('a',1) AS o, parse_json('{"a":1}'):a AS p
+ok
+
+> DESCRIBE TABLE c6
+D DATE null
+T TIME(9) null
+TS TIMESTAMP_NTZ(9) null
+LTZ TIMESTAMP_LTZ(9) null
+NTZ3 TIMESTAMP_NTZ(3) null
+T0 TIME(0) null
+NOW_TS TIMESTAMP_LTZ(9) null
+NOW_T TIME(9) null
+NOW_D DATE null
+J VARIANT null
+A ARRAY null
+O OBJECT null
+P VARIANT null
+
+> CREATE OR REPLACE TABLE c7_src (a INT NOT NULL, b INT, s VARCHAR NOT NULL, d INT NOT NULL DEFAULT 5 COMMENT 'cc')
+ok
+
+> CREATE OR REPLACE TABLE c7 AS SELECT a, b, s, a + 1 AS a_plus, a + b AS a_b, 1 AS lit, 'x' AS lit_s, s || 'y' AS s_cat, COALESCE(b, 0) AS coalesce_b, a::VARCHAR AS a_str, d FROM c7_src
+ok
+
+> DESCRIBE TABLE c7
+A NUMBER(38,0) null
+B NUMBER(38,0) null
+S VARCHAR(16777216) null
+A_PLUS NUMBER(38,0) null
+A_B NUMBER(38,0) null
+LIT NUMBER(1,0) null
+LIT_S VARCHAR(1) null
+S_CAT VARCHAR(16777216) null
+COALESCE_B NUMBER(38,0) null
+A_STR VARCHAR(16777216) null
+D NUMBER(38,0) null
+snowmock: A NUMBER(38,0) null
+B NUMBER(38,0) null
+S VARCHAR(16777216) null
+A_PLUS NUMBER(38,0) null
+A_B NUMBER(38,0) null
+LIT NUMBER(38,0) null
+LIT_S VARCHAR(1) null
+S_CAT VARCHAR(16777216) null
+COALESCE_B NUMBER(38,0) null
+A_STR VARCHAR(16777216) null
+D NUMBER(38,0) null
+
+> CREATE OR REPLACE TABLE c7_agg AS SELECT COUNT(*) AS cnt, SUM(a) AS sum_a, MAX(s) AS max_s FROM c7_src
+ok
+
+> DESCRIBE TABLE c7_agg
+CNT NUMBER(18,0) null
+SUM_A NUMBER(38,0) null
+MAX_S VARCHAR(16777216) null
+snowmock: CNT NUMBER(38,0) null
+SUM_A NUMBER(38,0) null
+MAX_S VARCHAR(16777216) null
+
+> CREATE OR REPLACE TABLE c12_u AS SELECT 1 AS n, 'a' AS s UNION ALL SELECT 2.5, 'bcd'
+ok
+
+> DESCRIBE TABLE c12_u
+N NUMBER(2,1) null
+S VARCHAR(3) null
+
+> CREATE OR REPLACE TABLE c8_src (id INT, v VARCHAR(10))
+ok
+
+> INSERT INTO c8_src VALUES (1, '10'), (2, '20')
+[{"#rows inserted":2}]
+
+> CREATE OR REPLACE TABLE c8 (a, b) AS SELECT id, v FROM c8_src
+ok
+
+> DESCRIBE TABLE c8
+A NUMBER(38,0) null
+B VARCHAR(10) null
+
+> CREATE OR REPLACE TABLE c8 (a NUMBER(5,1), b INT) AS SELECT id, v FROM c8_src
+ok
+snowmock: ERR SNOWMOCK-0001
+
+> CREATE OR REPLACE TABLE c8 (a) AS SELECT id, v FROM c8_src
+ERR 2026 42601 SQL compilation error:
+Invalid column definition list
+
+> CREATE OR REPLACE TABLE c8 (a, b, c) AS SELECT id, v FROM c8_src
+ERR 2026 42601 SQL compilation error:
+Invalid column definition list
+
+> CREATE OR REPLACE TABLE c8 (a, a) AS SELECT id, v FROM c8_src
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'A'
+
+> CREATE OR REPLACE TABLE c9 AS SELECT id + 1, UPPER(v), 1, 'x', COUNT(*) OVER () FROM c8_src
+ERR 2022 42601 SQL compilation error:
+Missing column specification
+
+> DESCRIBE TABLE c9
+ERR 2003 42S02 SQL compilation error:
+Table 'C9' does not exist or not authorized. Your primary role SNOWMOCK_CLAUDE_ROLE must have at least one privilege granted on TABLE C9.
+snowmock: ERR 2003 02000 SQL compilation error:
+Table 'C9' does not exist or not authorized.
+
+> CREATE OR REPLACE TABLE c9 AS SELECT id, UPPER(v) FROM c8_src
+ERR 2022 42601 SQL compilation error:
+Missing column specification
+
+> CREATE OR REPLACE TABLE c9 AS (SELECT upper(v) FROM c8_src)
+ERR 2022 42601 SQL compilation error:
+Missing column specification
+
+> CREATE OR REPLACE TABLE c9 AS SELECT DISTINCT upper(v) FROM c8_src
+ERR 2022 42601 SQL compilation error:
+Missing column specification
+
+> CREATE OR REPLACE TABLE c9 AS SELECT -id FROM c8_src
+ERR 2022 42601 SQL compilation error:
+Missing column specification
+
+> CREATE OR REPLACE TABLE c9 AS SELECT (SELECT 1)
+ERR 2022 42601 SQL compilation error:
+Missing column specification
+
+> CREATE OR REPLACE TABLE c9 AS SELECT id, id FROM c8_src
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> CREATE OR REPLACE TABLE c9 AS SELECT id, v AS id FROM c8_src
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> CREATE OR REPLACE TABLE c9 AS SELECT a.id, b.id FROM c8_src a JOIN c8_src b ON a.id = b.id
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> CREATE OR REPLACE TABLE c9 AS SELECT * FROM c8_src a, c8_src b
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> CREATE OR REPLACE TABLE c9 AS SELECT count(*) FROM c8_src UNION ALL SELECT 1 as n
+ok
+
+> DESCRIBE TABLE c9
+COUNT(*) NUMBER(18,0) null
+snowmock: COUNT(*) NUMBER(38,0) null
+
+> CREATE OR REPLACE TABLE c9 AS WITH c AS (SELECT upper(v) FROM c8_src) SELECT * FROM c
+ok
+
+> DESCRIBE TABLE c9
+UPPER(V) VARCHAR(30) null
+
+> CREATE OR REPLACE TABLE c9 AS SELECT * from values (1,2)
+ok
+
+> DESCRIBE TABLE c9
+COLUMN1 NUMBER(1,0) null
+COLUMN2 NUMBER(1,0) null
+snowmock: COLUMN1 NUMBER(38,0) null
+COLUMN2 NUMBER(38,0) null
+
+> CREATE OR REPLACE TABLE c9 AS SELECT (id), c8_src.v FROM c8_src
+ok
+
+> CREATE OR REPLACE TABLE c9 AS SELECT 1 AS "a", 2 AS a
+ok
+
+> CREATE OR REPLACE TABLE c9 (x, y) AS SELECT 1 AS a, 2 AS a
+ok
+
+> CREATE OR REPLACE TABLE c10 AS SELECT 1 AS a
+ok
+
+> CREATE TABLE c10 AS SELECT 2 AS b
+ERR 2002 42710 SQL compilation error:
+Object 'C10' already exists.
+
+> CREATE TABLE c10 AS SELECT * from nothere
+ERR 2002 42710 SQL compilation error:
+Object 'C10' already exists.
+
+> CREATE TABLE IF NOT EXISTS c10 AS SELECT 1 / 0 AS b
+ok
+
+> CREATE TABLE IF NOT EXISTS c10 AS SELECT * FROM no_such_table_c
+ok
+
+> CREATE OR REPLACE TABLE IF NOT EXISTS c10 AS SELECT 3 AS d
+ERR 1004 0A000 SQL compilation error:
+options IF NOT EXISTS and OR REPLACE are incompatible.
+
+> CREATE OR REPLACE TABLE c10 AS SELECT a, a+1 as b FROM c10
+ok
+
+> SELECT * FROM c10
+[{"A":1,"B":2}]
+
+> CREATE OR REPLACE TABLE c11_src (v VARCHAR)
+ok
+
+> INSERT INTO c11_src VALUES ('1'), ('x')
+[{"#rows inserted":2}]
+
+> CREATE TABLE c11 AS SELECT v::INT AS n FROM c11_src
+ERR 100038 22018 DML operation to table ~C11 failed on column N with error: Numeric value 'x' is not recognized
+snowmock: ERR 100038 22018 Numeric value 'x' is not recognized
+
+> SELECT * FROM c11
+ERR 2003 42S02 SQL compilation error:
+Object 'C11' does not exist or not authorized. Your primary role SNOWMOCK_CLAUDE_ROLE must have at least one privilege granted on TABLE C11.
+
+> CREATE TABLE c12_bad AS SELECT * FROM c12_bad
+ERR 2003 42S02 SQL compilation error:
+Object 'C12_BAD' does not exist or not authorized. Your primary role SNOWMOCK_CLAUDE_ROLE must have at least one privilege granted on TABLE C12_BAD.
+
+> CREATE TABLE nodb_zz.public.t AS SELECT 1 a
+ERR 2003 02000 SQL compilation error:
+Database 'NODB_ZZ' does not exist or not authorized. Your primary role SNOWMOCK_CLAUDE_ROLE must have USAGE or any other privilege granted on DATABASE NODB_ZZ.
+
+> CREATE TABLE noschema_zz.t AS SELECT 1 a
+ERR 2003 02000 SQL compilation error:
+Schema 'SNOWMOCK_CLAUDE_DB.NOSCHEMA_ZZ' does not exist or not authorized. Your primary role SNOWMOCK_CLAUDE_ROLE must have USAGE or any other privilege granted on SCHEMA SNOWMOCK_CLAUDE_DB.NOSCHEMA_ZZ.
+
+> CREATE OR REPLACE SEQUENCE sq
+ok
+
+> CREATE OR REPLACE TABLE c14 AS SELECT sq.nextval AS n, id FROM c8_src WHERE id = 1
+ok
+
+> DESCRIBE TABLE c14
+N NUMBER(19,0) null
+ID NUMBER(38,0) null
+
+> SELECT * FROM c14
+[{"ID":1,"N":1}]
+
+> CREATE OR REPLACE TABLE t1 (id INT NOT NULL, v VARCHAR(10))
+ok
+
+> INSERT INTO t1 VALUES (1,'a')
+[{"#rows inserted":1}]
+
+> BEGIN
+[{"status":"Statement executed successfully."}]
+
+> INSERT INTO t1 VALUES (2,'b')
+[{"#rows inserted":1}]
+
+> CREATE OR REPLACE TABLE t2 AS SELECT * FROM t1
+ok
+
+> ROLLBACK
+[{"status":"Statement executed successfully."}]
+
+> SELECT count(*) FROM t1
+[{"COUNT(*)":2}]
+
+> SELECT count(*) FROM t2
+[{"COUNT(*)":2}]
+
+> BEGIN
+[{"status":"Statement executed successfully."}]
+
+> INSERT INTO t1 VALUES (4,'d')
+[{"#rows inserted":1}]
+
+> CREATE OR REPLACE TABLE t3 AS SELECT v::int n FROM t1
+ERR 100038 22018 DML operation to table ~T3 failed on column N with error: Numeric value 'a' is not recognized
+snowmock: ERR 100038 22018 Numeric value 'a' is not recognized
+
+> ROLLBACK
+[{"status":"Statement executed successfully."}]
+
+> SELECT count(*) FROM t1
+[{"COUNT(*)":3}]
+
+> BEGIN
+[{"status":"Statement executed successfully."}]
+
+> INSERT INTO t1 VALUES (5,'d')
+[{"#rows inserted":1}]
+
+> CREATE TABLE t2 AS SELECT 1 a
+ERR 2002 42710 SQL compilation error:
+Object 'T2' already exists.
+
+> ROLLBACK
+[{"status":"Statement executed successfully."}]
+
+> SELECT count(*) FROM t1
+[{"COUNT(*)":3}]
+snowmock: [{"COUNT(*)":4}]
+
+> BEGIN
+[{"status":"Statement executed successfully."}]
+
+> INSERT INTO t1 VALUES (8,'d')
+[{"#rows inserted":1}]
+
+> CREATE OR REPLACE TABLE t4 LIKE t1
+ok
+
+> ROLLBACK
+[{"status":"Statement executed successfully."}]
+
+> SELECT count(*) > 3 AS kept FROM t1
+[{"KEPT":true}]
+
+> CREATE OR REPLACE TABLE l_src (id INT NOT NULL, v VARCHAR(10) DEFAULT 'dflt' COMMENT 'a column comment', n NUMBER(10,2), flag BOOLEAN DEFAULT TRUE) COMMENT = 'a table comment'
+ok
+
+> INSERT INTO l_src (id, n) VALUES (1, 1.5), (2, 2.5)
+[{"#rows inserted":2}]
+
+> CREATE OR REPLACE TABLE l1 LIKE l_src
+ok
+
+> SELECT COUNT(*) FROM l1
+[{"COUNT(*)":0}]
+
+> DESCRIBE TABLE l1
+ID NUMBER(38,0) not null
+V VARCHAR(10) null default 'dflt' comment a column comment
+N NUMBER(10,2) null
+FLAG BOOLEAN null default TRUE
+snowmock: ID NUMBER(38,0) not null
+V VARCHAR(10) null default 'dflt' comment a column comment
+N NUMBER(10,2) null
+FLAG BOOLEAN null default true
+
+> CREATE OR REPLACE TABLE l2_src (id INT AUTOINCREMENT START 100 INCREMENT 10, code VARCHAR(5) UNIQUE, CONSTRAINT pkname PRIMARY KEY (id))
+ok
+
+> INSERT INTO l2_src (code) VALUES ('a'), ('b')
+[{"#rows inserted":2}]
+
+> CREATE OR REPLACE TABLE l2 LIKE l2_src
+ok
+
+> DESCRIBE TABLE l2
+ID NUMBER(38,0) not null default IDENTITY START 100 INCREMENT 10 NOORDER primary key
+CODE VARCHAR(5) null unique
+
+> INSERT INTO l2 (code) VALUES ('x')
+[{"#rows inserted":1}]
+
+> SELECT id, code FROM l2
+[{"CODE":"x","ID":100}]
+
+> CREATE OR REPLACE SEQUENCE lsq
+ok
+
+> CREATE OR REPLACE TABLE ls_src (id INT DEFAULT lsq.nextval, x INT)
+ok
+
+> CREATE OR REPLACE TABLE ls LIKE ls_src
+ok
+
+> DESCRIBE TABLE ls
+ID NUMBER(38,0) null default ~LSQ.NEXTVAL
+X NUMBER(38,0) null
+
+> CREATE TABLE l1 LIKE l2_src
+ERR 2002 42710 SQL compilation error:
+Object 'L1' already exists.
+
+> CREATE TABLE IF NOT EXISTS l1 LIKE l2_src
+ok
+
+> CREATE TABLE IF NOT EXISTS l1 LIKE nothere
+ERR 2003 42S02 SQL compilation error:
+Object 'NOTHERE' does not exist or not authorized. Your primary role SNOWMOCK_CLAUDE_ROLE must have at least one privilege granted on TABLE NOTHERE.
+
+> CREATE TABLE l1 LIKE nothere
+ERR 2002 42710 SQL compilation error:
+Object 'L1' already exists.
+
+> CREATE OR REPLACE TABLE l1 LIKE l1
+ok
+
+> CREATE OR REPLACE TABLE l_src LIKE l_src
+ok
+
+> SELECT COUNT(*) FROM l_src
+[{"COUNT(*)":0}]
+
+> CREATE TABLE l3_isv LIKE information_schema.tables
+ERR 3001 42501 SQL access control error:
+Insufficient privileges to operate on view 'TABLES'.
