@@ -289,6 +289,7 @@ recorded! {
     describe_views
     delete_using
     dml_errors
+    dml_own_names
     full_name_past_alias
     group_keys
     identity

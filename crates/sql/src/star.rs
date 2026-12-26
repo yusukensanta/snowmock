@@ -18,10 +18,23 @@ use sqlparser::ast::{
 /// a statement that changes rows (`merge.rs`).
 const OWN: &str = "__SNOWMOCK_";
 
+/// The rest of those names, apart from the numbered ones.
+const OWN_NAMES: [&str; 6] = ["ROW", "SOURCE", "MATCH", "CLAUSE", "INSERT", "FIELDS"];
+
+/// What comes before the number in the rest of a numbered name.
+const NUMBERED: [&str; 2] = ["SET_", "E_"];
+
 /// Whether an engine column is one that snowmock has added, which no `*` shows.
 #[must_use]
 pub fn is_own_column(name: &str) -> bool {
-    name.starts_with(OWN)
+    let Some(rest) = name.strip_prefix(OWN) else {
+        return false;
+    };
+    let is_number = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    OWN_NAMES.contains(&rest)
+        || NUMBERED
+            .iter()
+            .any(|before| rest.strip_prefix(before).is_some_and(is_number))
 }
 
 /// The arguments of a call.
@@ -44,7 +57,10 @@ fn has_star(function: &Function) -> bool {
             )
         )
     };
-    !function.name.to_string().eq_ignore_ascii_case("COUNT") && arguments(function).iter().any(star)
+    // `"COUNT"(*)` counts rows too.
+    let counts = matches!(function.name.0.as_slice(), [name]
+        if name.as_ident().is_some_and(|id| id.value.eq_ignore_ascii_case("COUNT")));
+    !counts && arguments(function).iter().any(star)
 }
 
 /// Fails for a `*` argument where Snowflake has none.
