@@ -81,11 +81,6 @@ pub(crate) fn functions(time_zone: &str) -> Vec<ScalarUDF> {
     .collect()
 }
 
-/// Whether `field` is (derived from) a current-time function's result.
-pub(crate) fn is_current_time(field: &Field) -> bool {
-    field.metadata().contains_key(SCALE)
-}
-
 /// `ty` with the scale `field`'s metadata records, if it has one.
 ///
 /// Only `CURRENT_TIMESTAMP(p)`, `CURRENT_TIME(p)` and a cast to `TIME(p)` or

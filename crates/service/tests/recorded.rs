@@ -140,12 +140,12 @@ fn described(out: &QueryOutcome) -> String {
         for (column, shown) in [("default", " default "), ("comment", " comment ")] {
             let value = cell(row, column);
             if !value.is_empty() {
-                line += &format!("{shown}{value}");
+                write!(line, "{shown}{value}").unwrap();
             }
         }
         for key in ["primary key", "unique key"] {
             if cell(row, key) == "Y" {
-                line += &format!(" {}", key.replace("unique key", "unique"));
+                write!(line, " {}", key.replace("unique key", "unique")).unwrap();
             }
         }
         line.replace(SCHEMA, "~")

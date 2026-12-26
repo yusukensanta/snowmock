@@ -270,29 +270,9 @@ impl CatalogExec<'_> {
                 comment,
             } => self.create_database(name.last(), mode, transient, comment),
             Compiled::CreateSchema { name, mode } => self.create_schema(&name, mode),
-            Compiled::CreateTable {
-                name,
-                mode,
-                kind,
-                columns,
-                constraints,
-                comment,
-            } => self.create_table(&name, mode, kind, (columns, constraints), comment),
-            Compiled::CreateTableAs {
-                name,
-                mode,
-                kind,
-                columns,
-                comment,
-                query,
-            } => self.create_table_as(&name, mode, kind, &columns, comment, query),
-            Compiled::CreateTableLike {
-                name,
-                mode,
-                kind,
-                comment,
-                source,
-            } => self.create_table_like(&name, mode, kind, comment, &source),
+            table @ (Compiled::CreateTable { .. }
+            | Compiled::CreateTableAs { .. }
+            | Compiled::CreateTableLike { .. }) => self.run_create_table(table),
             Compiled::Drop {
                 kind,
                 name,
@@ -349,6 +329,36 @@ impl CatalogExec<'_> {
                     .ok_or_else(|| does_not_exist("Table", &name.to_string()))?;
                 Ok(Output::show(show::describe_table(self.store, &table)?))
             }
+        }
+    }
+
+    /// `CREATE TABLE` in its three forms.
+    fn run_create_table(&mut self, compiled: Compiled) -> SfResult<Output> {
+        match compiled {
+            Compiled::CreateTable {
+                name,
+                mode,
+                kind,
+                columns,
+                constraints,
+                comment,
+            } => self.create_table(&name, mode, kind, (columns, constraints), comment),
+            Compiled::CreateTableAs {
+                name,
+                mode,
+                kind,
+                columns,
+                comment,
+                query,
+            } => self.create_table_as(&name, mode, kind, &columns, comment, query),
+            Compiled::CreateTableLike {
+                name,
+                mode,
+                kind,
+                comment,
+                source,
+            } => self.create_table_like(&name, mode, kind, comment, &source),
+            _ => Err(SfError::internal("not a CREATE TABLE")),
         }
     }
 

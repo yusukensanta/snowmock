@@ -1260,10 +1260,9 @@ mod tests {
         );
     }
 
-    /// A view and another relation can have one name in two schemas: a longer
-    /// name means only the one that it names.
-    #[test]
-    fn a_view_is_told_from_a_relation_of_its_name_in_another_schema() {
+    /// The view `RAW.ORDERS` with the ids 1 and 2 beside the table
+    /// `MART.ORDERS` with 2 and 9, and two views `ITEMS`.
+    fn two_schemas() -> (Service, String) {
         let (svc, token) = shop();
         for sql in [
             "create schema shop.raw",
@@ -1278,6 +1277,14 @@ mod tests {
         ] {
             run(&svc, &token, sql);
         }
+        (svc, token)
+    }
+
+    /// A view and another relation can have one name in two schemas: a longer
+    /// name means only the one that it names.
+    #[test]
+    fn a_view_is_told_from_a_relation_of_its_name_in_another_schema() {
+        let (svc, token) = two_schemas();
         let read = |sql: &str| rows(&svc, &token, sql);
         for (sql, expected) in [
             (
@@ -1355,6 +1362,12 @@ mod tests {
             .code,
             "SNOWMOCK-0001"
         );
+    }
+
+    #[test]
+    fn a_table_is_changed_beside_a_view_of_its_name() {
+        let (svc, token) = two_schemas();
+        let read = |sql: &str| rows(&svc, &token, sql);
         run(
             &svc,
             &token,
