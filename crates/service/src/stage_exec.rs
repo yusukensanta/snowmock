@@ -2125,14 +2125,13 @@ impl CatalogExec<'_> {
                 ))
             })?;
             for (order, field) in schema.fields().iter().enumerate() {
-                let ty =
-                    load::parquet_type(field.data_type()).ok_or_else(|| {
-                        SfError::not_supported(format!(
-                            "INFER_SCHEMA of the Parquet column '{}' of type {} ('{name}')",
-                            field.name(),
-                            field.data_type(),
-                        ))
-                    })?;
+                let ty = load::parquet_type(field.data_type()).ok_or_else(|| {
+                    SfError::not_supported(format!(
+                        "INFER_SCHEMA of the Parquet column '{}' of type {} ('{name}')",
+                        field.name(),
+                        field.data_type(),
+                    ))
+                })?;
                 match found.iter_mut().find(|c| c.name == *field.name()) {
                     Some(column) if column.ty != ty => {
                         return Err(SfError::not_supported(format!(

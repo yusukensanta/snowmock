@@ -24,7 +24,7 @@ use std::sync::Arc;
 use arrow::array::{RecordBatch, RecordBatchOptions};
 use arrow::datatypes::{DataType, Schema, SchemaRef};
 use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
-use parquet::basic::{LogicalType, TimeUnit};
+use parquet::basic::{LogicalType, Repetition, TimeUnit};
 
 use futures::TryStreamExt;
 use md5::{Digest, Md5};
@@ -404,8 +404,10 @@ fn typed_schema(
     }
     let written = builder.parquet_schema().root_schema().get_fields();
     let fields = schema.fields().iter().zip(written).map(|(field, written)| {
-        let number =
-            written.is_primitive() && only_logical(written.get_basic_info().logical_type_ref());
+        // A repeated one is a list, without the usual wrapper.
+        let number = written.is_primitive()
+            && written.get_basic_info().repetition() != Repetition::REPEATED
+            && only_logical(written.get_basic_info().logical_type_ref());
         let ty = match field.data_type() {
             _ if number => DataType::Int64,
             DataType::Timestamp(unit, Some(_)) => DataType::Timestamp(*unit, None),

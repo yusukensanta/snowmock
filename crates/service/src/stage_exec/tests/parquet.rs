@@ -602,7 +602,11 @@ fn a_varchar_column_gets_the_text_of_the_value() {
         ("whole", "", "3"),
         ("f32", "", "0.1000000015"),
         ("dec", "", "12.5"),
-        ("ts_us", "use_logical_type = true", "2026-12-25 06:07:08.123"),
+        (
+            "ts_us",
+            "use_logical_type = true",
+            "2026-12-25 06:07:08.123",
+        ),
         ("ts_utc", "", "2026-12-25 06:07:08.123"),
         (
             "ts_utc",
@@ -718,7 +722,11 @@ fn without_logical_types_a_column_gets_what_the_file_says() {
     let f = staged();
     let micros = MICROS.to_string();
     for column_type in ["number", "varchar"] {
-        assert_eq!(loaded(&f, "ts_us", column_type, ""), micros, "{column_type}");
+        assert_eq!(
+            loaded(&f, "ts_us", column_type, ""),
+            micros,
+            "{column_type}"
+        );
     }
     assert_eq!(loaded(&f, "time_us", "varchar", ""), "3723500000");
     assert_eq!(

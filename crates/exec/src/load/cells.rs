@@ -113,8 +113,7 @@ impl Columns {
         };
         let own = |text: &String| format!("{OWN_TEXT}{text}");
         // A boolean is 1 or 0 as a number.
-        if matches!(from, DataType::Boolean)
-            && matches!(to, SfType::Number { .. } | SfType::Float)
+        if matches!(from, DataType::Boolean) && matches!(to, SfType::Number { .. } | SfType::Float)
         {
             let number = |v: &String| u8::from(v == "true").to_string();
             return Ok(values.iter().map(|v| v.as_ref().map(number)).collect());
