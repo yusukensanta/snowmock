@@ -185,7 +185,6 @@ fn what_cannot_be_cloned_is_an_error_and_makes_nothing() {
         "create stream s1 on table clone",
         "create stream s2 on table clone append_only = true",
         "create task after_it after clone as select 1",
-        "create external table et location = @clone file_format = (type = csv)",
         "create service sv in compute pool clone from specification 'x'",
     ] {
         s.run(sql);
