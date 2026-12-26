@@ -862,7 +862,8 @@ pub enum Compiled {
 /// describe request reports it; 0 when there are none or it does not parse.
 #[must_use]
 pub fn bind_count(sql: &str) -> usize {
-    let Ok(sql) = stage::source::mark(sql) else {
+    let unscoped = lexical::without_scoped(sql);
+    let Ok(sql) = stage::source::mark(unscoped.as_deref().unwrap_or(sql)) else {
         return 0;
     };
     limits::parse(&sql).map_or(0, |statements| {
@@ -1127,6 +1128,10 @@ mod tests {
                 "create temporary table t (a int)",
             ),
             (
+                "create scoped temporary table t as select ?",
+                "create temporary table t as select ?",
+            ),
+            (
                 "CREATE OR REPLACE SCOPED TEMP TABLE t AS SELECT 1 a",
                 "CREATE OR REPLACE        TEMP TABLE t AS SELECT 1 a",
             ),
@@ -1149,9 +1154,13 @@ mod tests {
             "create scoped table t (a int)",
             "create scoped transient table t (a int)",
             "create temporary scoped table t (a int)",
+            "create scoped temporary view v as select 1",
         ] {
             assert!(compile(sql).is_err(), "{sql}");
         }
+        let sql = "create scoped temporary table t as select ?";
+        assert_eq!(bind_count(sql), 1);
+        assert!(script::creates_table(sql));
     }
 
     #[test]
