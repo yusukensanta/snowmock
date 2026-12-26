@@ -91,10 +91,9 @@ pub(crate) fn widest(plan: LogicalPlan) -> Result<LogicalPlan> {
 /// `node`, over inputs already widened, with the scales of its conditionals
 /// read again ([`widths::retagged`]).
 fn retagged(node: LogicalPlan) -> Result<LogicalPlan> {
+    // Every node: a scalar subquery gives a time to a node whose inputs have
+    // none.
     let schema = input_schema(&node)?;
-    if !(schema.fields().iter()).any(|f| f.data_type().is_temporal()) {
-        return Ok(node);
-    }
     map_named(node, |e| e.transform_up(|e| widths::retagged(e, &schema))).map(|t| t.data)
 }
 

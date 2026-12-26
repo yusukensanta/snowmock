@@ -4583,6 +4583,11 @@ mod tests {
         let engine = Engine::new(PartitionStore::in_memory());
         let fine = "select cast('01:02:03.123' as time(3)) h";
         let coarse = "select cast('01:02:03' as time(0)) h";
+        let max = format!("(select max(h) from ({fine} union all {coarse}))");
+        let res = engine
+            .query(&format!("select coalesce({max}, null)"), vec![], T0)
+            .unwrap();
+        assert_eq!(res.columns[0].ty.to_string(), "TIME(3)");
         for from in [
             format!("({fine} union all {coarse})"),
             format!("({coarse} union all {fine})"),
