@@ -278,6 +278,7 @@ macro_rules! recorded {
 }
 
 recorded! {
+    alias_column_list_wildcard
     cte_column_list_wildcard
     mixed_conditionals
     whole_types

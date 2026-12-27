@@ -2230,6 +2230,28 @@ pub(crate) fn is_by_name(quantifier: SetQuantifier) -> bool {
     )
 }
 
+/// The columns of a `VALUES` list: `COLUMN1` and so on.
+fn values_columns(body: &SetExpr) -> Option<Vec<String>> {
+    match body {
+        SetExpr::Values(values) => {
+            let width = values.rows.first()?.len();
+            Some((1..=width).map(|i| format!("COLUMN{i}")).collect())
+        }
+        SetExpr::Query(q) => values_columns(&q.body),
+        _ => None,
+    }
+}
+
+/// `columns` under the names of the list after `alias`, if it has one. A list
+/// that names some of them, or too many, is left to the engine.
+fn listed(alias: Option<&TableAlias>, columns: Vec<String>) -> Option<Vec<String>> {
+    match alias {
+        Some(alias) if !alias.columns.is_empty() => (alias.columns.len() == columns.len())
+            .then(|| alias.columns.iter().map(|c| c.name.value.clone()).collect()),
+        _ => Some(columns),
+    }
+}
+
 /// The names of a set operation: those of its left side, and after them the ones
 /// that only the right side has if it is one `BY NAME` (recorded 2026-12-26).
 pub(crate) fn names_of_both(
@@ -2389,9 +2411,8 @@ struct Scope {
 }
 
 impl QualifyWildcards<'_> {
-    /// The name and columns of a subquery, or of a reference to a CTE, when
-    /// the columns are known. A column list on it (`d(b, a)`) renames them,
-    /// which this doesn't follow.
+    /// The name and columns of a subquery, of a reference to a CTE, or of a
+    /// table with a column list after its alias, when the columns are known.
     fn derived_source(&self, factor: &TableFactor) -> Option<(Option<String>, Vec<String>)> {
         match factor {
             TableFactor::Derived {
@@ -2399,24 +2420,36 @@ impl QualifyWildcards<'_> {
                 subquery,
                 alias,
                 ..
-            } if alias.as_ref().is_none_or(|a| a.columns.is_empty()) => Some((
-                alias.as_ref().map(|a| a.name.value.clone()),
-                known_columns(&subquery.body)?,
-            )),
+            } => {
+                let columns =
+                    known_columns(&subquery.body).or_else(|| values_columns(&subquery.body))?;
+                Some((
+                    alias.as_ref().map(|a| a.name.value.clone()),
+                    listed(alias.as_ref(), columns)?,
+                ))
+            }
             TableFactor::Table {
                 name,
                 alias,
                 args: None,
                 ..
-            } if alias.as_ref().is_none_or(|a| a.columns.is_empty()) => {
+            } => {
+                let list = alias.as_ref().filter(|a| !a.columns.is_empty());
+                if !self.sql.is_cte(name) {
+                    let list = list?;
+                    let full = (self.resolve)(&ObjName(parts(name))).0;
+                    let columns = listed(Some(list), (self.columns)(&full)?)?;
+                    return Some((Some(list.name.value.clone()), columns));
+                }
+                // Snowflake ignores a list after a reference to a CTE.
                 let [ObjectNamePart::Identifier(id)] = name.0.as_slice() else {
                     return None;
                 };
                 let columns = self.ctes.get(&id.value)?.clone()?;
-                Some((
-                    Some(alias.as_ref().map_or(&id.value, |a| &a.name.value).clone()),
-                    columns,
-                ))
+                list.is_none().then(|| {
+                    let name = alias.as_ref().map_or(&id.value, |a| &a.name.value);
+                    (Some(name.clone()), columns)
+                })
             }
             _ => None,
         }

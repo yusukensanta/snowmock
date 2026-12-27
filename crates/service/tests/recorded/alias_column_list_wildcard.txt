@@ -1,0 +1,32 @@
+> CREATE OR REPLACE TABLE ~t AS SELECT 10 p, 20 q
+ok
+
+> SELECT s.a, s.* FROM (SELECT 1) s(a)
+[{"A":1,"A":1}]
+
+> SELECT *, a FROM (SELECT 1, 2) s(a, b)
+[{"A":1,"A":1,"B":2}]
+
+> SELECT v.a, v.* FROM (VALUES (1, 2)) v(a, b)
+[{"A":1,"A":1,"B":2}]
+
+> SELECT *, b FROM (VALUES (1, 2), (3, 4)) v(a, b) ORDER BY 1
+[{"A":1,"B":2,"B":2},{"A":3,"B":4,"B":4}]
+
+> SELECT v.column1, v.* FROM (VALUES (1)) v
+[{"COLUMN1":1,"COLUMN1":1}]
+
+> SELECT *, column1 FROM (VALUES (1))
+[{"COLUMN1":1,"COLUMN1":1}]
+
+> SELECT x.a, x.* FROM ~t x(a, b)
+[{"A":10,"A":10,"B":20}]
+
+> SELECT x.a, x.* FROM ~t x(b, a)
+[{"A":20,"A":20,"B":10}]
+
+> SELECT s."a", s.* FROM (SELECT 1) s("a")
+[{"a":1,"a":1}]
+
+> SELECT j.a, j.*, k.* FROM (SELECT 1) j(a) JOIN (SELECT 1) k(a) ON j.a = k.a
+[{"A":1,"A":1,"A":1}]
