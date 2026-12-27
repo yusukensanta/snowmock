@@ -47,7 +47,7 @@ use datafusion::logical_expr::{
 use snowmock_core::SfError;
 
 use crate::date_trunc::local;
-use crate::instants::ltz_type;
+use crate::instants::{self, ltz_type};
 use crate::now::SCALE;
 use crate::{detect, ltz};
 
@@ -107,16 +107,6 @@ pub(crate) fn from_array(array: &ArrayRef, tz: Tz, safe: bool) -> Result<ArrayRe
     Ok(Arc::new(StructArray::try_new(fields(), columns, nulls)?))
 }
 
-/// The `TIMESTAMP_TZ` column `array` with its instants cut to `step` nanoseconds.
-pub(crate) fn cut_column(array: &ArrayRef, step: i64) -> Result<ArrayRef> {
-    let (instants, offsets) = parts(array.as_struct());
-    let instants = instants.unary::<_, TimestampNanosecondType>(|v| cut(v, step));
-    let instants = instants.with_timezone("UTC");
-    let nulls = instants.nulls().cloned();
-    let columns: Vec<ArrayRef> = vec![Arc::new(instants), Arc::new(offsets)];
-    Ok(Arc::new(StructArray::try_new(fields(), columns, nulls)?))
-}
-
 /// The instants and the offsets of a `TIMESTAMP_TZ` column. An instant is NULL
 /// where the value is.
 pub(crate) fn parts(array: &StructArray) -> (TimestampNanosecondArray, Int16Array) {
@@ -150,29 +140,24 @@ fn sf(e: SfError) -> DataFusionError {
     DataFusionError::External(Box::new(e))
 }
 
-/// `v` cut to a multiple of `step` nanoseconds, rounding toward the past.
-fn cut(v: i64, step: i64) -> i64 {
-    v.div_euclid(step) * step
-}
-
 const MINUTE: i128 = 60_000_000_000;
 
 /// A wall clock in `tz` as the instant and the zone's offset in minutes.
 /// `string` says that it was written as text, which a skipped hour reads
 /// differently ([`ltz::from_wall`]).
-pub(crate) fn zoned_wall(wall: i128, tz: Tz, string: bool) -> Option<(i64, i16)> {
+pub(crate) fn zoned_wall(wall: i128, tz: Tz, string: bool) -> Option<(i128, i16)> {
     let at = ltz::from_wall(wall, tz, string)?;
     // For a time the clock skips, a string keeps its wall clock and the offset
     // after the change; another value moves to the time after it.
-    let shown = if string {
-        wall
-    } else {
-        local(at.into(), Some(&tz))?
-    };
+    let shown = if string { wall } else { local(at, Some(&tz))? };
     // Whole minutes, so the wall clock is kept where the zone had seconds.
-    let offset = (shown - i128::from(at)) / MINUTE;
-    let instant = shown - offset * MINUTE;
-    Some((i64::try_from(instant).ok()?, i16::try_from(offset).ok()?))
+    let offset = (shown - at) / MINUTE;
+    Some((shown - offset * MINUTE, i16::try_from(offset).ok()?))
+}
+
+/// An instant and its offset, if the engine can hold them.
+fn narrow((at, offset): (i128, i16)) -> Option<(i64, i16)> {
+    Some((i64::try_from(at).ok()?, offset))
 }
 
 /// The zone's offset at an instant, in minutes.
@@ -186,7 +171,7 @@ fn offset_at(instant: i64, tz: Tz) -> Option<i16> {
 fn parse(text: &str, tz: Tz) -> Option<(i64, i16)> {
     let (wall, offset) = detect::timestamp(text)?;
     let Some(offset) = offset else {
-        return zoned_wall(wall, tz, true);
+        return zoned_wall(wall, tz, true).and_then(narrow);
     };
     let instant = wall - i128::from(offset) * MINUTE;
     Some((i64::try_from(instant).ok()?, i16::try_from(offset).ok()?))
@@ -263,7 +248,7 @@ fn read(array: &ArrayRef, try_: bool, tz: Tz) -> Result<(TimestampNanosecondArra
                 let found = if instant_already {
                     offset_at(v, tz).map(|offset| (v, offset))
                 } else {
-                    zoned_wall(v.into(), tz, false)
+                    zoned_wall(v.into(), tz, false).and_then(narrow)
                 };
                 match found {
                     Some((instant, offset)) => {
@@ -327,18 +312,15 @@ impl ScalarUDFImpl for TimestampTz {
             return internal_err!("{NAME} takes a constant scale");
         };
         let (scale, try_) = options(Some(scale_arg), Some(try_arg))?;
-        let step = 10_i64.pow(9 - scale);
         let array = value.to_array(args.number_rows)?;
         let (instants, offsets) = read(&array, try_, ltz::zone(&self.time_zone)?)?;
-        let instants = instants.unary::<_, TimestampNanosecondType>(|v| cut(v, step));
-        let instants = instants.with_timezone("UTC");
-        let nulls = instants.nulls().cloned();
-        let out = StructArray::try_new(
-            fields(),
-            vec![Arc::new(instants) as ArrayRef, Arc::new(offsets)],
-            nulls,
-        )?;
-        Ok(ColumnarValue::Array(Arc::new(out)))
+        let cut = instants.iter().zip(&offsets).map(|(at, offset)| {
+            let value = at.zip(offset);
+            let cut = value.map(|(at, offset)| (instants::cut(at.into(), scale), offset));
+            Ok(cut.filter(|(at, _)| !try_ || instants::fits(*at)))
+        });
+        let out = instants::zoned_column(cut, ltz::overflow)?;
+        Ok(ColumnarValue::Array(out))
     }
 }
 
@@ -362,11 +344,5 @@ mod tests {
         );
         assert_eq!(parse("2024-01-02 03:04:05 Z"), Some((wall, 0)));
         assert_eq!(parse("nope"), None);
-    }
-
-    #[test]
-    fn values_are_cut_toward_the_past() {
-        assert_eq!(cut(1_987_654_321, 1_000_000), 1_987_000_000);
-        assert_eq!(cut(-1, 1_000_000_000), -1_000_000_000);
     }
 }

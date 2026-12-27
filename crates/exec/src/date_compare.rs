@@ -21,8 +21,8 @@ use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
 use arrow::array::timezone::Tz;
-use arrow::array::{AsArray, Date32Array, TimestampNanosecondArray};
-use arrow::datatypes::{DataType, Date32Type, Field, FieldRef, TimeUnit, TimestampNanosecondType};
+use arrow::array::{AsArray, Date32Array};
+use arrow::datatypes::{DataType, Date32Type, Field, FieldRef};
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
@@ -33,8 +33,8 @@ use datafusion::logical_expr::{
 };
 
 use crate::date_trunc::{instant, local};
-use crate::instants::ltz_type;
-use crate::ltz::{input_schema, keys_as_positions, map_named, positions_as_keys, zone};
+use crate::instants::{self, Stamp, ltz_type, ntz_type};
+use crate::ltz::{input_schema, keys_as_positions, map_named, overflow, positions_as_keys, zone};
 use crate::outer_refs;
 
 const DAY: i128 = 86_400_000_000_000;
@@ -85,9 +85,8 @@ fn midnight(day: i64, tz: Option<&Tz>) -> i128 {
     instant(wall, tz).unwrap_or(wall)
 }
 
-/// The day that stands for the timestamp `ns`.
-fn day(ns: i64, to: To, tz: Option<&Tz>) -> i32 {
-    let at = i128::from(ns);
+/// The day that stands for the timestamp `at`.
+fn day(at: i128, to: To, tz: Option<&Tz>) -> i32 {
     let wall = local(at, tz).unwrap_or(at);
     // A clock set back past midnight shows the day before again.
     let mut last = i64::try_from(wall.div_euclid(DAY)).unwrap_or_default() + 1;
@@ -124,7 +123,7 @@ impl ScalarUDFImpl for Compared {
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
         Ok(match (self.to, &self.time_zone) {
-            (To::Midnight, None) => DataType::Timestamp(TimeUnit::Nanosecond, None),
+            (To::Midnight, None) => ntz_type(),
             (To::Midnight, Some(_)) => ltz_type(),
             _ => DataType::Date32,
         })
@@ -147,25 +146,12 @@ impl ScalarUDFImpl for Compared {
             let Some(days) = array.as_primitive_opt::<Date32Type>() else {
                 return internal_err!("{} of a {}", self.name(), array.data_type());
             };
-            let ends = i128::from(i64::MIN)..=i128::from(i64::MAX);
-            let out: TimestampNanosecondArray = days
-                .iter()
-                .map(|day| {
-                    let at = midnight(day?.into(), tz.as_ref());
-                    i64::try_from(at.clamp(*ends.start(), *ends.end())).ok()
-                })
-                .collect();
-            match tz {
-                Some(_) => Arc::new(out.with_timezone("UTC")),
-                None => Arc::new(out),
-            }
+            let begins = |day: i32| instants::clamped(midnight(day.into(), tz.as_ref()));
+            let out = days.iter().map(|day| Ok(day.map(begins)));
+            instants::column(tz.is_some(), out, overflow)?
         } else {
-            let Some(times) = array.as_primitive_opt::<TimestampNanosecondType>() else {
-                return internal_err!("{} of a {}", self.name(), array.data_type());
-            };
-            let out: Date32Array = times
-                .iter()
-                .map(|ns| ns.map(|ns| day(ns, self.to, tz.as_ref())))
+            let out: Date32Array = instants::values(&array)?
+                .map(|at| at.map(|at| day(at, self.to, tz.as_ref())))
                 .collect();
             Arc::new(out)
         };
@@ -190,10 +176,12 @@ impl Kind {
     fn of(ty: &DataType) -> Option<Self> {
         match ty {
             DataType::Date32 => Some(Self::Date),
-            DataType::Timestamp(TimeUnit::Nanosecond, None) => Some(Self::Ntz),
-            DataType::Timestamp(TimeUnit::Nanosecond, Some(_)) => Some(Self::Ltz),
             DataType::Null => Some(Self::Null),
-            _ => None,
+            ty => match Stamp::of(ty)? {
+                Stamp::Ntz => Some(Self::Ntz),
+                Stamp::Ltz => Some(Self::Ltz),
+                Stamp::Tz => None,
+            },
         }
     }
 

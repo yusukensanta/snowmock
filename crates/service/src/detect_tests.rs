@@ -539,3 +539,66 @@ fn days_added_to_an_instant_near_the_ends() {
     let sql = "select dateadd(day, 95795, '2000-01-01 12:00:00 +0000'::timestamp_ltz)::varchar";
     assert_eq!(rows(&s, sql).unwrap(), ["2262-04-12 01:00:00.000 +1300"]);
 }
+
+/// Less than a second after the first instant that the engine has, the start of
+/// the second is before it. Snowflake has it.
+#[test]
+fn a_scale_cuts_the_first_instants_of_the_range() {
+    let s = session();
+    rows(&s, "alter session set timezone = 'UTC'").unwrap();
+    let first = "1677-09-21 00:12:43.2";
+    for ty in ["timestamp_ntz", "timestamp_ltz", "timestamp_tz"] {
+        rows(&s, &format!("create or replace table t (a {ty}(0))")).unwrap();
+        for sql in [
+            format!("select '{first}'::{ty}(0)"),
+            format!("select '{first}'::{ty}::{ty}(0)"),
+            format!("insert into t values ('{first}')"),
+            format!("insert into t select '{first}'::{ty}"),
+        ] {
+            let e = rows(&s, &sql).unwrap_err();
+            assert_eq!(e.code, "SNOWMOCK-0001", "{sql}: {}", e.message);
+            assert!(e.message.contains("1677-09-21"), "{sql}: {}", e.message);
+        }
+        for kept in [
+            format!("select '{first}'::{ty}(9)::varchar"),
+            format!("select '{first}'::{ty}(1)::varchar"),
+        ] {
+            let got = rows(&s, &kept).unwrap();
+            assert!(got[0].starts_with("1677-09-21 00:12:43.200"), "{got:?}");
+        }
+    }
+    let sql = format!("select try_cast('{first}' as timestamp_tz(0))");
+    assert_eq!(rows(&s, &sql).unwrap(), ["NULL"]);
+    // A row that another condition leaves out doesn't fail.
+    rows(&s, "create table w (i int, a timestamp_ntz)").unwrap();
+    let sql = format!("insert into w values (1, '{first}'), (2, '2020-01-01')");
+    rows(&s, &sql).unwrap();
+    let cut = "a::timestamp_ntz(0) = '2020-01-01'";
+    for sql in [
+        format!("select i from w where i = 2 and {cut}"),
+        format!("select i from w where {cut} and i = 2"),
+        format!("select i from w where a > '1800-01-01' and {cut}"),
+        format!("select i from (select * from w where i = 2) where {cut}"),
+        format!(
+            "select i from w where i = 2 and {}",
+            cut.replace("ntz", "ltz")
+        ),
+    ] {
+        let got = rows(&s, &sql);
+        assert!(matches!(&got, Ok(rows) if *rows == ["2"]), "{sql}: {got:?}");
+    }
+    rows(&s, &format!("delete from w where i = 2 and {cut}")).unwrap();
+    assert_eq!(rows(&s, "select i from w").unwrap(), ["1"]);
+}
+
+/// The instant of the wall clock is past the range, the wall clock there is not.
+#[test]
+fn a_time_zone_is_converted_near_the_end_of_the_range() {
+    let s = session();
+    let zones = "'Pacific/Honolulu', 'Pacific/Pago_Pago'";
+    let sql =
+        format!("select convert_timezone({zones}, '2262-04-11 23:00:00'::timestamp_ntz)::varchar");
+    assert_eq!(rows(&s, &sql).unwrap(), ["2262-04-11 22:00:00.000"]);
+    let sql = "select convert_timezone('UTC', 'Asia/Tokyo', '2262-04-11 23:00:00'::timestamp_ntz)";
+    assert_eq!(rows(&s, sql).unwrap_err().code, "SNOWMOCK-0001");
+}

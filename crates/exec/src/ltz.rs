@@ -183,7 +183,8 @@ fn convert_plain(array: &ArrayRef, to: &DataType, tz: Tz, safe: bool) -> Result<
                 let Some(v) = v else { return Ok(None) };
                 let out = match text {
                     Some(text) if has_offset(text.value(i), v) => Some(v),
-                    text => from_wall(i128::from(v), tz, text.is_some()),
+                    text => from_wall(i128::from(v), tz, text.is_some())
+                        .and_then(|at| i64::try_from(at).ok()),
                 };
                 match out {
                     None if !safe => Err(overflow()),
@@ -282,9 +283,8 @@ fn has_offset(text: &str, in_utc: i64) -> bool {
         == Some(in_utc)
 }
 
-/// The instant of a wall clock in `tz`; `None` outside the range of
-/// nanoseconds.
-pub(crate) fn from_wall(wall: i128, tz: Tz, string: bool) -> Option<i64> {
+/// The instant of a wall clock in `tz`; `None` where the zone has none.
+pub(crate) fn from_wall(wall: i128, tz: Tz, string: bool) -> Option<i128> {
     let at = |ns: i128| local(ns, Some(&tz)).map(|w| w - ns);
     let mut out = instant(wall, Some(&tz))?;
     // A string in a skipped time, west of UTC and past its first second.
@@ -295,7 +295,7 @@ pub(crate) fn from_wall(wall: i128, tz: Tz, string: bool) -> Option<i64> {
             out = wall - at(wall + DAY)?;
         }
     }
-    i64::try_from(out).ok()
+    Some(out)
 }
 
 /// The offset from UTC of the time zone `name` at an instant, in nanoseconds.

@@ -13,8 +13,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::timezone::Tz;
-use arrow::array::{Array, ArrayRef, AsArray, StringArray, TimestampNanosecondArray};
-use arrow::datatypes::{DataType, Field, FieldRef, TimeUnit, TimestampNanosecondType};
+use arrow::array::{Array, ArrayRef, AsArray, StringArray};
+use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
@@ -26,7 +26,7 @@ use datafusion::logical_expr::{
 use snowmock_core::SfError;
 
 use crate::date_trunc::{instant, local};
-use crate::instants::ltz_type;
+use crate::instants::{self, ltz_type, ntz_type};
 use crate::ltz::overflow;
 use crate::mixed_bytes::{invalid_arguments, type_name, type_names};
 use crate::now::SCALE;
@@ -87,9 +87,8 @@ impl ExprPlanner for Planner {
             return internal_err!("{NAME} without arguments");
         };
         let from = value.type_of(schema)?;
-        let ntz = DataType::Timestamp(TimeUnit::Nanosecond, None);
         let (to, name) = if between {
-            (ntz, "TIMESTAMP_NTZ(9)")
+            (ntz_type(), "TIMESTAMP_NTZ(9)")
         } else {
             (ltz_type(), "TIMESTAMP_TZ(9)")
         };
@@ -205,7 +204,7 @@ impl ScalarUDFImpl for Convert {
 
     fn return_type(&self, _: &[DataType]) -> Result<DataType> {
         Ok(if self.between {
-            DataType::Timestamp(TimeUnit::Nanosecond, None)
+            ntz_type()
         } else {
             timestamp_tz::struct_type()
         })
@@ -246,56 +245,42 @@ impl ScalarUDFImpl for Convert {
 fn between(from: &ArrayRef, to: &ArrayRef, values: &ArrayRef) -> Result<ArrayRef> {
     let names = [text(from)?, text(to)?];
     let (mut from, mut to) = (Zones::new(&names[0]), Zones::new(&names[1]));
-    let out = values
-        .as_primitive::<TimestampNanosecondType>()
-        .iter()
-        .enumerate()
-        .map(|(row, wall)| {
-            let Some(wall) = wall else { return Ok(None) };
-            // A NULL zone beside an unknown one gives NULL (recorded).
-            if names.iter().any(|names| names.is_null(row)) {
-                return Ok(None);
-            }
-            let (Some(from), Some(to)) = (from.at(row)?, to.at(row)?) else {
-                return Ok(None);
-            };
-            let at = instant(wall.into(), Some(&from)).and_then(|at| i64::try_from(at).ok());
-            let wall = at.and_then(|at| i64::try_from(local(at.into(), Some(&to))?).ok());
-            wall.ok_or_else(overflow).map(Some)
-        })
-        .collect::<Result<TimestampNanosecondArray>>()?;
-    Ok(Arc::new(out))
+    let out = instants::values(values)?.enumerate().map(|(row, wall)| {
+        let Some(wall) = wall else { return Ok(None) };
+        // A NULL zone beside an unknown one gives NULL (recorded).
+        if names.iter().any(|names| names.is_null(row)) {
+            return Ok(None);
+        }
+        let (Some(from), Some(to)) = (from.at(row)?, to.at(row)?) else {
+            return Ok(None);
+        };
+        let wall = instant(wall, Some(&from)).and_then(|at| local(at, Some(&to)));
+        wall.ok_or_else(overflow).map(Some)
+    });
+    instants::column(false, out, overflow)
 }
 
 /// The instants of `values` with their offsets in the zones `to`.
 fn into(to: &ArrayRef, values: &ArrayRef) -> Result<ArrayRef> {
     let names = text(to)?;
     let mut to = Zones::new(&names);
-    let instants = if is_timestamp_tz(values.data_type()) {
-        values.as_struct().column(0)
+    let instants: Vec<Option<i128>> = if is_timestamp_tz(values.data_type()) {
+        instants::zoned(values)?
+            .map(|v| v.map(|(at, _)| at))
+            .collect()
     } else {
-        values
+        instants::values(values)?.collect()
     };
-    let instants = instants.as_primitive::<TimestampNanosecondType>();
-    let mut out = Vec::with_capacity(values.len());
-    let mut offsets = Vec::with_capacity(values.len());
-    for row in 0..values.len() {
-        let zone = if values.is_valid(row) && instants.is_valid(row) {
-            to.at(row)?
-        } else {
-            None
+    let out = instants.into_iter().enumerate().map(|(row, at)| {
+        let Some(at) = at else { return Ok(None) };
+        let Some(zone) = to.at(row)? else {
+            return Ok(None);
         };
-        let Some(zone) = zone else {
-            out.push(None);
-            offsets.push(None);
-            continue;
-        };
-        let at = instants.value(row);
-        let wall = local(at.into(), Some(&zone)).ok_or_else(overflow)?;
-        out.push(Some(at));
-        offsets.push(i16::try_from((wall - i128::from(at)) / MINUTE).ok());
-    }
-    timestamp_tz::column(out, offsets)
+        let wall = local(at, Some(&zone)).ok_or_else(overflow)?;
+        let minutes = i16::try_from((wall - at) / MINUTE).map_err(|_| overflow())?;
+        Ok(Some((at, minutes)))
+    });
+    instants::zoned_column(out, overflow)
 }
 
 fn text(array: &ArrayRef) -> Result<StringArray> {
