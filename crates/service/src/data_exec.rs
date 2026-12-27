@@ -360,7 +360,7 @@ impl CatalogExec<'_> {
         let mut checked = BTreeSet::new();
         for (name, view, stars) in starred {
             if checked.insert(name.clone()) {
-                self.check_columns(&view, name, stars)?;
+                self.check_columns(&view, &name, stars)?;
             }
         }
         Ok(())
@@ -369,7 +369,7 @@ impl CatalogExec<'_> {
     /// `002057` for a view whose query gives another number of columns than it
     /// had when the view was made, and `002334` for a `SELECT *` view whose
     /// columns have other names now (recorded). Their types may change.
-    fn check_columns(&self, view: &CatalogObject, name: Full, stars: Stars) -> SfResult<()> {
+    fn check_columns(&self, view: &CatalogObject, name: &Full, stars: Stars) -> SfResult<()> {
         let Some(declared) = typed::view_columns(view)? else {
             return Ok(());
         };
