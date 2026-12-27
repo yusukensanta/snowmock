@@ -36,9 +36,13 @@ pub(crate) struct Source<'a> {
 impl<'a> Source<'a> {
     /// `None` when `sql` does not tokenize (it then did not parse either).
     pub(crate) fn new(sql: &'a str) -> Option<Self> {
-        let tokens = Tokenizer::new(&SnowflakeDialect {}, sql)
+        let mut tokens = Tokenizer::new(&SnowflakeDialect {}, sql)
             .tokenize_with_location()
             .ok()?;
+        // As the statement was parsed, or an item with one of these is not
+        // found again, and no item of its list is named as written.
+        crate::sample::wrap_table_functions(&mut tokens);
+        crate::star::braced(&mut tokens);
         let line_starts = std::iter::once(0)
             .chain(sql.match_indices('\n').map(|(i, _)| i + 1))
             .collect();

@@ -87,7 +87,6 @@ The representation and the reasons for it are in [ADR 0012](../adr/0012-semi-str
 
 ## Differences
 
-- A column of `{*}` without a name is called `OBJECT_CONSTRUCT(*)`; on Snowflake it is `{*}`.
 - A whole number of a column with a scale is an `INTEGER` for `TYPEOF` once it is stored: `(1), (1.25)` into a `VARIANT` column. Snowflake says `DECIMAL` for both (recorded 2026-12-26).
 - **A double of 1e300 and the like in a message.** `PARSE_JSON('1.5e300')::NUMBER(9,0)` shows `1.5e+300`, Snowflake `1.5000000000000001e+300`.
 - **`GREATEST` and `LEAST` of a string and a number.** The string has to read as the number's own type: `GREATEST('1.5', 9)` fails with `100038`, and is `9.0` on Snowflake (recorded 2026-12-26).

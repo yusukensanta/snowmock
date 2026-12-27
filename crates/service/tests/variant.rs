@@ -1622,3 +1622,20 @@ fn braces_around_a_star_make_an_object() {
     let both = svc.execute(&token, &format!("select {{t.*, 'k': 1}} {from}"));
     assert_eq!(both.unwrap_err().error.code, "001003");
 }
+
+/// Columns are named as written, also beside `{*}` or a sampled `TABLE(...)`.
+#[test]
+fn braces_keep_the_names_of_the_columns() {
+    let (svc, token) = session();
+    let names = |sql: &str| -> Vec<String> {
+        let columns = run(&svc, &token, sql).columns;
+        columns.into_iter().map(|c| c.name).collect()
+    };
+    let from = "from (select 1 a) t";
+    assert_eq!(
+        names(&format!("select a+1, {{*}}, {{t.*}}, {{'k':a}} {from}")),
+        ["A+1", "{*}", "{T.*}", "{'K':A}"]
+    );
+    let sampled = "(select count(*) from table(split_to_table('a', ' ')) sample (100))";
+    assert_eq!(names(&format!("select a+1, {sampled} {from}"))[0], "A+1");
+}
