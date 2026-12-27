@@ -149,10 +149,12 @@ pub mod variant;
 mod week;
 mod whole_counts;
 mod widen;
+mod wide;
 mod width_bucket;
 mod widths;
 mod zero_funcs;
 
+use crate::wide::Bytes as _;
 use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -856,7 +858,7 @@ pub fn arrow_type(ty: SfType) -> SfResult<DataType> {
         SfType::Boolean => DataType::Boolean,
         SfType::Date => DataType::Date32,
         SfType::Time { .. } => DataType::Time64(TimeUnit::Nanosecond),
-        SfType::TimestampNtz { .. } => DataType::Timestamp(TimeUnit::Nanosecond, None),
+        SfType::TimestampNtz { .. } => wide::NTZ,
         SfType::TimestampLtz { .. } => {
             DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()))
         }
@@ -918,6 +920,7 @@ fn analyzer_rules(builder: SessionStateBuilder, time: &StatementTime) -> Session
         .with_analyzer_rule(Arc::new(as_text::Rule::new(time)))
         .with_analyzer_rule(Arc::new(on_subqueries::Rule))
         .with_analyzer_rule(Arc::new(nan::Rule::new()))
+        .with_analyzer_rule(Arc::new(wide::NoBytes))
 }
 
 /// The engine's logical rules, with snowmock's.
@@ -1038,6 +1041,7 @@ fn context(
         .chain([
             time_scale::function(),
             timestamp_scale::function(),
+            wide::function(),
             timestamp_tz::function(&time.time_zone),
             convert_timezone::function(),
             list_cells::function(),
@@ -1647,8 +1651,9 @@ fn columns(schema: &Schema, tables: &[TableInput]) -> SfResult<Vec<ResultColumn>
 /// type is not that of a column that happens to have its name.
 fn has_width(ty: &DataType) -> bool {
     ty.is_string()
-        || ty.is_binary()
+        || ty.is_bytes()
         || timestamp_tz::is_timestamp_tz(ty)
+        || *ty == wide::NTZ
         || matches!(
             ty,
             DataType::Null | DataType::Time32(_) | DataType::Time64(_) | DataType::Timestamp(_, _)
@@ -1678,7 +1683,9 @@ fn sf_type_of(t: &DataType) -> SfResult<SfType> {
         },
         DataType::Date32 => SfType::Date,
         DataType::Time64(_) | DataType::Time32(_) => SfType::Time { scale: 9 },
-        DataType::Timestamp(_, None) => SfType::TimestampNtz { scale: 9 },
+        DataType::Timestamp(_, None) | DataType::FixedSizeBinary(16) => {
+            SfType::TimestampNtz { scale: 9 }
+        }
         DataType::Timestamp(_, Some(_)) => SfType::TimestampLtz { scale: 9 },
         t if timestamp_tz::is_timestamp_tz(t) => SfType::TimestampTz { scale: 9 },
         t if variant::Kind::of(t).is_some() => {
@@ -1746,6 +1753,9 @@ fn value_at(col: &ArrayRef, i: usize, zone: Tz) -> SfResult<Value> {
             } else {
                 Value::TimestampNtz(n)
             }
+        }
+        DataType::FixedSizeBinary(16) => {
+            Value::TimestampNtz(wide::value(col.as_fixed_size_binary(), i))
         }
         DataType::Null => Value::Null,
         t if variant::Kind::of(t).is_some() => {

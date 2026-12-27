@@ -9,6 +9,7 @@
 //! | `to_json(v)` | the value's JSON text |
 //! | `snowmock_variant_scalar(v, target)` | the value as text that the engine's cast to `target` reads ([`super::rewrite`]) |
 
+use crate::wide::Bytes as _;
 use std::sync::Arc;
 
 use arrow::array::timezone::Tz;

@@ -13,6 +13,7 @@
 //! what a Snowflake account answered (`docs/internals/stages.md` has the
 //! recordings).
 
+use crate::wide::Bytes as _;
 use std::io::Read;
 
 mod cells;
@@ -1011,7 +1012,7 @@ pub fn parquet(
     let mut moments = vec![Vec::new(); names.len()];
     let fields = schema.fields().iter();
     let bytes = fields
-        .map(|f| f.data_type().is_binary() && !binary_as_text)
+        .map(|f| f.data_type().is_bytes() && !binary_as_text)
         .collect();
     let types = schema
         .fields()

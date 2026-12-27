@@ -15,6 +15,7 @@
 //! without metadata counts as its type's default (`TIME(9)`, an unsized
 //! `VARCHAR`).
 
+use crate::wide::Bytes as _;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -178,7 +179,7 @@ pub(crate) fn recorded(field: &Field) -> bool {
     let key = match field.data_type() {
         DataType::Timestamp(_, None) => now::NTZ_SCALE,
         DataType::Timestamp(_, Some(_)) | DataType::Time32(_) | DataType::Time64(_) => now::SCALE,
-        ty if ty.is_string() || ty.is_binary() => sized::LENGTH,
+        ty if ty.is_string() || ty.is_bytes() => sized::LENGTH,
         ty if crate::timestamp_tz::is_timestamp_tz(ty) => now::SCALE,
         _ => return false,
     };

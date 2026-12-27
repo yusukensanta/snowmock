@@ -26,6 +26,7 @@
 //! A statement that names no semi-structured column and calls none of the
 //! functions is not looked at.
 
+use crate::wide::Bytes as _;
 use crate::typing::TypeOf as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

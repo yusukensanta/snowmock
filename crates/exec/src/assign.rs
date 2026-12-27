@@ -189,6 +189,9 @@ fn cut(ty: SfType, values: &ArrayRef) -> SfResult<ArrayRef> {
                 .unary::<_, TimestampNanosecondType>(cut)
                 .with_timezone_opt(zone.clone()),
         ),
+        stored if *stored == crate::wide::NTZ => {
+            crate::wide::from_array(values, i128::from(step)).map_err(|e| engine_error(&e))?
+        }
         stored if is_timestamp_tz(stored) => {
             cut_column(values, step).map_err(|e| engine_error(&e))?
         }

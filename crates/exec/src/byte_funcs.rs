@@ -18,6 +18,7 @@
 //! that (a negative count, a position from the end) is
 //! [`crate::int_args`]'s matter, as it is for strings.
 
+use crate::wide::Bytes as _;
 use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;

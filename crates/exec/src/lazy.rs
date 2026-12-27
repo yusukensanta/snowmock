@@ -21,6 +21,7 @@
 //! holds the planned arguments and evaluates each only for the rows that need it
 //! ([`Lazy`]).
 
+use crate::wide::Bytes as _;
 use crate::typing::TypeOf as _;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
@@ -171,7 +172,7 @@ impl ScalarUDFImpl for Conditional {
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
         // The engine takes bytes beside a NULL for text.
         if self.name() != "nvl2"
-            && let Some(bytes) = arg_types.iter().find(|t| t.is_binary())
+            && let Some(bytes) = arg_types.iter().find(|t| t.is_bytes())
             && arg_types.iter().all(|t| t == bytes || t.is_null())
         {
             return Ok(vec![bytes.clone(); arg_types.len()]);

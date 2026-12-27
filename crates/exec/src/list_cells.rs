@@ -20,6 +20,7 @@
 //! plans; there the function, with the number [`OWN_CELL`], only hides the metadata
 //! that a cast keeps. [`typed`] converts these cells below the cast to text.
 
+use crate::wide::Bytes as _;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
@@ -183,7 +184,7 @@ impl Seen {
         // A constant's length is not in its field.
         let width = match constant.and_then(literal::length) {
             Some(n) if ty.is_string() => Width::Text(u32::try_from(n).unwrap_or(u32::MAX)),
-            Some(n) if ty.is_binary() => Width::Binary(u32::try_from(n).unwrap_or(u32::MAX)),
+            Some(n) if ty.is_bytes() => Width::Binary(u32::try_from(n).unwrap_or(u32::MAX)),
             _ => width,
         };
         let scale = match width {
@@ -205,7 +206,7 @@ impl Seen {
                 },
                 _ => Text::Other,
             }),
-            ty if ty.is_binary() => Kind::Bytes,
+            ty if ty.is_bytes() => Kind::Bytes,
             DataType::Boolean => typed(Type::Boolean),
             DataType::Date32 => typed(Type::Date),
             DataType::Time64(_) => typed(Type::Time(scale)),

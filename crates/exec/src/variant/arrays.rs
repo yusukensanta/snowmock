@@ -9,6 +9,7 @@
 //! `TO_OBJECT` do: any value that isn't an array is an array of itself.
 //! `ARRAY_CAT` and `ARRAY_TO_STRING` fail instead.
 
+use crate::wide::Bytes as _;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

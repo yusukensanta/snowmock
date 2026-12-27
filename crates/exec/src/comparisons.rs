@@ -9,6 +9,7 @@
 //! refuses before the engine has added its casts, while the types are still
 //! those of the statement.
 
+use crate::wide::Bytes as _;
 use crate::typing::TypeOf as _;
 use arrow::datatypes::DataType;
 use datafusion::common::DFSchema;
@@ -44,11 +45,11 @@ fn family(ty: &DataType) -> Option<Family> {
         ty if ty.is_integer() || ty.is_floating() => Family::Number,
         DataType::Decimal128(..) => Family::Number,
         ty if ty.is_string() => Family::Text,
-        ty if ty.is_binary() => Family::Binary,
+        ty if ty.is_bytes() => Family::Binary,
         DataType::Boolean => Family::Boolean,
         DataType::Date32 => Family::Date,
         DataType::Time64(_) => Family::Time,
-        DataType::Timestamp(..) => Family::Timestamp,
+        DataType::Timestamp(..) | DataType::FixedSizeBinary(16) => Family::Timestamp,
         ty if is_timestamp_tz(ty) => Family::Timestamp,
         ty => match Kind::of(ty)? {
             Kind::Variant => Family::Variant,

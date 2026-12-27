@@ -11,6 +11,7 @@
 //! | `try_parse_json(text)` | `parse_json`, with NULL for text that is not JSON |
 //! | `array_agg(x)` | an `ARRAY` of a group's values that are not NULL, in the order `ORDER BY` inside the call gives |
 
+use crate::wide::Bytes as _;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 

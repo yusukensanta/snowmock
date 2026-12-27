@@ -21,6 +21,7 @@
 //! DEFAULT it was added with, or NULL. Matching by id means a dropped column's
 //! data never shows through a later column of the same name.
 
+use crate::wide::Bytes as _;
 use crate::typing::TypeOf as _;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -198,6 +199,9 @@ impl SnowTable {
                     let stored = batch.column(i);
                     // `ALTER COLUMN` raised the precision of a number, or
                     // lowered one that all values fit.
+                    if *field.data_type() == crate::wide::NTZ {
+                        return crate::wide::from_array(stored, 1);
+                    }
                     if stored.data_type() != field.data_type() {
                         let exact = CastOptions {
                             safe: false,
@@ -471,7 +475,7 @@ impl PartitionStatistics<'_> {
             .iter()
             .map(|p| self.stats(p, column).and_then(&pick).map(String::as_str))
             .collect();
-        if field.data_type().is_binary() {
+        if field.data_type().is_bytes() {
             // Bytes are kept as hexadecimal; the cast would take the digits
             // themselves for the bytes.
             let bytes: BinaryArray = text
@@ -479,6 +483,10 @@ impl PartitionStatistics<'_> {
                 .map(|t| t.and_then(crate::sized::from_hex))
                 .collect();
             return arrow::compute::cast(&bytes, field.data_type()).ok();
+        }
+        if *field.data_type() == crate::wide::NTZ {
+            let read = |t: &str| crate::detect::timestamp(t).map(|(v, _)| v);
+            return Some(crate::wide::column(text.iter().map(|t| t.and_then(read))));
         }
         // `safe`: a value that does not parse becomes NULL (unknown), never an error.
         cast_with_options(&text, field.data_type(), &CastOptions::default()).ok()

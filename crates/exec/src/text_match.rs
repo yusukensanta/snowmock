@@ -9,6 +9,7 @@
 //!
 //! The engine has `contains` with other types, and lacks the other names.
 
+use crate::wide::Bytes as _;
 use std::sync::Arc;
 
 use arrow::array::{Array, AsArray, BooleanArray, Decimal128Array};
@@ -70,8 +71,8 @@ struct Matching {
 /// The types in which the first two arguments are read: both as text, or both as
 /// bytes, where a NULL goes with the other one. `None` for any other pair.
 fn pair(kind: Kind, a: &DataType, b: &DataType) -> Option<[DataType; 2]> {
-    if a.is_binary() || b.is_binary() {
-        let fits = |ty: &DataType| ty.is_binary() || *ty == DataType::Null;
+    if a.is_bytes() || b.is_bytes() {
+        let fits = |ty: &DataType| ty.is_bytes() || *ty == DataType::Null;
         let binary = kind != Kind::Distance && fits(a) && fits(b);
         return binary.then_some([DataType::Binary, DataType::Binary]);
     }
@@ -162,7 +163,7 @@ impl ScalarUDFImpl for Matching {
 
     fn invoke_with_args(&self, call: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let kind = self.kind;
-        if call.args[0].data_type().is_binary() {
+        if call.args[0].data_type().is_bytes() {
             let arrays = [&call.args[0], &call.args[1]].map(|a| {
                 let array = a.to_array(call.number_rows)?;
                 Ok::<_, DataFusionError>(arrow::compute::cast(&array, &DataType::Binary)?)

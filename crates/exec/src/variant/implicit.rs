@@ -24,6 +24,7 @@
 //! puts the cast in its place. [`second_text`] does the same for `NOT`, `TRIM`
 //! and `POSITION`, which the engine doesn't plan as functions either.
 
+use crate::wide::Bytes as _;
 use crate::typing::TypeOf as _;
 use arrow::array::AsArray;
 use std::collections::HashMap;

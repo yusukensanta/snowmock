@@ -1,0 +1,11 @@
+[package]
+name = "snowmock-proto-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+datafusion.workspace = true
+arrow.workspace = true
+bytes = "1"
+tokio = { workspace = true, features = ["full"] }

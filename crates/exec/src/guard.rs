@@ -29,6 +29,7 @@
 //! products, rounding and parts of dates go below a join as they are
 //! ([`Class::Edge`]).
 
+use crate::wide::Bytes as _;
 use crate::typing::TypeOf as _;
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -1725,7 +1726,7 @@ fn cast_never_fails(from: &DataType, to: &DataType) -> bool {
         || from.is_null()
         || (from.is_temporal() && to.is_temporal() && !narrows_dates(from, to))
         || (from.is_numeric() && (to.is_floating() || *to == DataType::Boolean))
-        || (to.is_string() && !from.is_nested() && !from.is_binary())
+        || (to.is_string() && !from.is_nested() && !from.is_bytes())
         || CastExpr::check_bigger_cast(to, from)
         || matches!((digits(from), to), (Some((lead, scale)), DataType::Decimal128(p, s))
             if i16::from(*p) - i16::from(*s) >= lead + i16::from(scale > i16::from(*s)))
@@ -1742,7 +1743,7 @@ fn sized_cast_never_fails<'a>(
     let (longest, any) = if name == "snowmock_cast_varchar" {
         (CAST_VARCHAR_LENGTH, true)
     } else {
-        (CAST_BINARY_LENGTH, from.is_binary())
+        (CAST_BINARY_LENGTH, from.is_bytes())
     };
     !from.is_nested()
         && (literal(2) == Some(&ScalarValue::from(true))

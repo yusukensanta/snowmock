@@ -11,6 +11,7 @@
 //! - `INITCAP` starts a word after one of [`DELIMITERS`] only, or after one of
 //!   the characters of its second argument, which has to be a constant.
 
+use crate::wide::Bytes as _;
 use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
@@ -109,7 +110,7 @@ impl ExprPlanner for Planner {
             "SOUNDEX" if is_nested(&expr.args[0], schema)? => {
                 return Err(invalid_arguments(&name, &type_names(&expr.args, schema)?));
             }
-            "SOUNDEX" if expr.args[0].type_of(schema)?.is_binary() => {
+            "SOUNDEX" if expr.args[0].type_of(schema)?.is_bytes() => {
                 return Err(invalid_arguments(&name, &type_names(&expr.args, schema)?));
             }
             "INSERT" => {
@@ -117,7 +118,7 @@ impl ExprPlanner for Planner {
                     return internal_err!("INSERT takes four arguments");
                 };
                 let (of, with) = (value.type_of(schema)?, new.type_of(schema)?);
-                if of.is_binary() != with.is_binary() && !of.is_null() && !with.is_null() {
+                if of.is_bytes() != with.is_bytes() && !of.is_null() && !with.is_null() {
                     let types = type_names([value, new, value], schema)?;
                     return Err(invalid_arguments("||", &types));
                 }
@@ -229,7 +230,7 @@ impl ScalarUDFImpl for TextFunction {
 
     fn return_type(&self, types: &[DataType]) -> Result<DataType> {
         Ok(match types.first() {
-            Some(ty) if ty.is_binary() => DataType::Binary,
+            Some(ty) if ty.is_bytes() => DataType::Binary,
             _ => DataType::Utf8,
         })
     }

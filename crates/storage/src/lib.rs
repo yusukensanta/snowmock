@@ -24,6 +24,7 @@
 //! partitions make up a table version.
 
 pub mod held;
+pub mod wide;
 pub mod stage;
 pub mod unload;
 
@@ -152,6 +153,7 @@ impl PartitionStore {
     }
 
     async fn write_one(&self, batch: &RecordBatch) -> SfResult<PartitionInfo> {
+        let batch = &wide::for_file(batch);
         let mut buf = Vec::new();
         let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), None)
             .map_err(|e| storage_error("parquet writer", e))?;
@@ -249,6 +251,9 @@ fn column_stats(name: &str, col: &ArrayRef) -> ColumnStats {
             Some((lo, hi))
         });
     let render = |i: usize| {
+        if let Some(wide) = col.as_fixed_size_binary_opt() {
+            return Some(snowmock_core::civil::timestamp_text(wide::decode(wide.value(i))));
+        }
         ArrayFormatter::try_new(col.as_ref(), &FormatOptions::default())
             .ok()
             .map(|f| f.value(i).to_string())

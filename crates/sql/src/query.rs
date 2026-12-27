@@ -1166,6 +1166,11 @@ fn timestamp_cast(expr: &mut Expr) {
         _ => return,
     };
     let source = std::mem::replace(&mut **inner, Expr::value(sqlparser::ast::Value::Null));
+    if !ltz && format.is_none() && matches!(kind, CastKind::Cast | CastKind::DoubleColon) {
+        let scale = Expr::value(sqlparser::ast::Value::Number(scale.to_string(), false));
+        *expr = call("snowmock_wide_ntz", vec![source, scale]);
+        return;
+    }
     // A zoneless value is read as a wall clock in the session zone, which the
     // engine's cast doesn't know, and a string's offset is lost in it.
     let cast = if ltz && format.is_none() {

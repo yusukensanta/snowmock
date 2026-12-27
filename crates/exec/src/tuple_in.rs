@@ -19,6 +19,7 @@
 //! such a condition `FALSE` and `NULL` are the same, so a long `IN` over
 //! nullable columns with constants stays.
 
+use crate::wide::Bytes as _;
 use arrow::datatypes::DataType;
 use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -58,7 +59,7 @@ fn converts_rows(values: &[Expr], items: &[&[Expr]], schema: &DFSchema) -> Resul
         .chain(items.iter().flat_map(|item| item.iter()));
     for part in parts {
         let ty = part.type_of(schema)?;
-        if ty.is_binary() || ty.is_nested() {
+        if ty.is_bytes() || ty.is_nested() {
             return Ok(true);
         }
     }
