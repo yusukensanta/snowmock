@@ -30,23 +30,20 @@ pub(crate) fn rewrite(plan: LogicalPlan, time_zone: &str) -> Result<LogicalPlan>
     let cast = Arc::new(timestamp_tz::function(time_zone));
     // A branch of another type changes the schemas above it.
     let mut changed = false;
-    // Whether each node above is a `DISTINCT`, which makes a `UNION ALL` a `UNION`.
-    let above = RefCell::new(Vec::new());
+    // What the nodes above the one that is visited say about it.
+    let above = RefCell::new(Vec::<Above>::new());
     plan.transform_down_up_with_subqueries(
         |node| {
-            let distinct = matches!(node, LogicalPlan::Distinct(Distinct::All(_)));
-            above.borrow_mut().push(distinct);
+            let mut above = above.borrow_mut();
+            let frame = Above::of(&node, above.last_mut());
+            above.push(frame);
             Ok(Transformed::no(node))
         },
         |node| {
-            let mut above = above.borrow_mut();
-            above.pop();
-            let under_distinct = above.last().copied().unwrap_or(false);
+            let inner = above.borrow_mut().pop().is_some_and(|frame| frame.inner);
             let node = match operator(&node) {
-                // Its `DISTINCT` is the set operation.
-                Some(Operator::UnionAll) if under_distinct => Transformed::no(node),
-                Some(operator) => converted(node, operator, &cast)?,
-                None => Transformed::no(node),
+                Some(operator) if !inner => converted(node, operator, &cast)?,
+                _ => Transformed::no(node),
             };
             changed |= node.transformed;
             if !changed {
@@ -61,6 +58,52 @@ pub(crate) fn rewrite(plan: LogicalPlan, time_zone: &str) -> Result<LogicalPlan>
         },
     )
     .map(|t| t.data)
+}
+
+/// A node above the one that is visited.
+struct Above {
+    /// A `DISTINCT` that makes the `UNION ALL` under it a `UNION`.
+    distinct: bool,
+    /// The operator of the chain that the first input goes on with.
+    chains: Option<Operator>,
+    /// An `INTERSECT` or `EXCEPT`, over whose first input the planner puts a
+    /// `DISTINCT` of its own.
+    join: bool,
+    /// How many inputs were visited.
+    seen: usize,
+    /// Its set operation is converted by a node above, or is none of its own.
+    inner: bool,
+}
+
+impl Above {
+    fn of(node: &LogicalPlan, parent: Option<&mut Above>) -> Self {
+        let (first, under_distinct, chains, after_join) = match parent {
+            Some(parent) => {
+                let first = parent.seen == 0;
+                parent.seen += 1;
+                (first, parent.distinct, parent.chains, parent.join && first)
+            }
+            None => (false, false, None, false),
+        };
+        let distinct = matches!(node, LogicalPlan::Distinct(Distinct::All(_)));
+        let union = matches!(node, LogicalPlan::Union(_));
+        // The planner's `DISTINCT` is no `UNION`.
+        let planned = distinct && after_join;
+        Self {
+            distinct: distinct && !planned,
+            chains: union.then_some(if under_distinct {
+                Operator::Union
+            } else {
+                Operator::UnionAll
+            }),
+            join: matches!(node, LogicalPlan::Join(join) if plan_widths::set_operation(join)),
+            seen: 0,
+            // Under a `DISTINCT` a `UNION ALL` is part of its `UNION`.
+            inner: planned
+                || union && under_distinct
+                || first && chains.is_some() && chains == operator(node),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

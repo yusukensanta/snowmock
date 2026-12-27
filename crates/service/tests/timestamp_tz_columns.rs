@@ -515,11 +515,22 @@ fn only_a_chain_of_one_set_operator_is_converted_as_one() {
         ("s except t except tzs", vec![]),
         ("d except s except tzs", vec![date]),
         ("s minus t minus tz", vec![string]),
+        // A chain on the left of another operator is one still.
+        ("s union all d union all tz minus tzs", vec![tz, date]),
+        ("s union all d except tz", vec![date, midnight]),
     ] {
         let text = format!("select c::varchar from ({}) order by 1", written(query));
         assert_eq!(s.rows(&text), expected.join("; "), "{query}");
     }
     for (query, expected) in [
+        (
+            "select s c from u union all select d c from u union all select tz c from u except select tz from u where false",
+            vec![tz, date, string],
+        ),
+        (
+            "select s c from u union select d c from u union select tz c from u except select tz from u where false",
+            vec![tz, date, string],
+        ),
         (
             "select c from (select s c from u union all select t from u) except select tz from u",
             vec![string],
@@ -539,6 +550,17 @@ fn only_a_chain_of_one_set_operator_is_converted_as_one() {
         let sql = written(query);
         let error = s.svc.execute(&s.token, &sql).unwrap_err().error;
         assert_eq!(error.code, "001790", "{query}: {error}");
+    }
+    // The digits of every branch of a chain are kept, at the scale of the result.
+    for operator in ["union all", "union"] {
+        let sql = format!(
+            "select to_varchar(c, 'SS.FF6') from (select tz c from u {operator} select '2024-01-04 05:06:07.123456' {operator} select ltz from u) order by 1"
+        );
+        assert_eq!(
+            s.rows(&sql),
+            "05.000000; 05.123000; 07.123456",
+            "{operator}"
+        );
     }
     let sql = "select d, d from u union all select tz, tz from u";
     let rows = s.run(&format!(
