@@ -1395,7 +1395,7 @@ async fn plan(
         .and_then(stored_paths::mark)
         .and_then(|p| variant::rewrite(p, &time.time_zone))
         .and_then(count_tuples::rewrite)
-        .and_then(typed_texts::rewrite)
+        .and_then(|p| typed_texts::rewrite(p, &time.time_zone))
         .and_then(tuple_in::rewrite)
         .and_then(shift::rewrite)
         .and_then(|p| tz_sets::rewrite(p, &time.time_zone))

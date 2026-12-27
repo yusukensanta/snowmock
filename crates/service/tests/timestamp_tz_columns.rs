@@ -907,3 +907,33 @@ fn functions_of_text_read_a_timestamp_tz_as_text() {
         assert_eq!(s.rows(&sql), expected, "{call}");
     }
 }
+
+/// The default of a `TIMESTAMP_TZ` in `LAG` and `LEAD` is one too, as recorded on
+/// 2026-12-27 (#918).
+#[test]
+fn lag_and_lead_give_a_timestamp_tz() {
+    let s = Session::new(&[
+        "create table t (id int, tz timestamp_tz(3), ltz timestamp_ltz(3), ntz timestamp_ntz(3), d date)",
+        "insert into t select column1, column2::timestamp_tz(3), column2::timestamp_ltz(3), column2::timestamp_ntz(3), column2::date from values (1, '2024-01-02 03:04:05.123 +05:30'), (2, '2024-01-02 03:04:05.123 -03:00'), (3, '2024-03-02 00:00:00 +00:00')",
+    ]);
+    let a = "2024-01-02 03:04:05.123 +0530";
+    let b = "2024-01-02 03:04:05.123 -0300";
+    for (call, expected) in [
+        ("lag(tz, 1, ltz)", ["2024-01-01 13:34:05.123 -0800", a, b]),
+        ("lag(tz, 1, ntz)", ["2024-01-02 03:04:05.123 -0800", a, b]),
+        ("lag(tz, 1, d)", ["2024-01-02 00:00:00.000 -0800", a, b]),
+        (
+            "lag(tz, 1, '2024-01-01 00:00:00 +0100')",
+            ["2024-01-01 00:00:00.000 +0100", a, b],
+        ),
+    ] {
+        let sql = format!("select {call} over (order by id) x from t");
+        let ty = s.run(&sql).columns[0].ty;
+        assert_eq!(ty, SfType::TimestampTz { scale: 3 }, "{call}");
+        let text = format!(
+            "select x::varchar from (select id, {call} over (order by id) x from t) order by id"
+        );
+        let expected = expected.join("; ").replace("+0000", "Z");
+        assert_eq!(s.rows(&text), expected, "{call}");
+    }
+}
