@@ -289,3 +289,18 @@ fn a_block_that_does_not_end_is_refused() {
         assert_eq!(definition(&svc, &token), before, "{sql}");
     }
 }
+
+/// `IDENTIFIER` in a task's block is left for when the task runs.
+#[test]
+fn a_block_is_kept_as_written() {
+    let (svc, token) = session();
+    let body = "begin let n string := 'x'; select * from identifier(:n); select * from identifier($v); end";
+    for sql in [
+        format!("create or replace task c as {body}"),
+        format!("alter task c modify as {body}"),
+    ] {
+        run(&svc, &token, &sql);
+        let then = format!("create or replace task C\n\tas {body};");
+        assert_eq!(ddl(&svc, &token), then, "{sql}");
+    }
+}

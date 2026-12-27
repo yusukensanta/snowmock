@@ -920,6 +920,17 @@ fn create_or_alter_sequence(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     })())
 }
 
+/// A task's block has to begin and end, as a procedure's does.
+fn check_block(definition: Option<&str>) -> SfResult<()> {
+    let Some(Ok(clauses)) = definition.map(crate::stored::task_clauses) else {
+        return Ok(());
+    };
+    if crate::calls::is_script(&clauses.body) {
+        crate::script::check_task_body(&clauses.body)?;
+    }
+    Ok(())
+}
+
 fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     if c.eat(&["OR", "ALTER", "SEQUENCE"]) {
         return create_or_alter_sequence(c);
@@ -1008,13 +1019,8 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
                 c.rest_text()
             }
         });
-        // A task's block has to begin and end, as a procedure's does.
-        if ty.name == "TASK"
-            && let Some(text) = &definition
-            && let Ok(clauses) = crate::stored::task_clauses(text)
-            && crate::calls::is_script(&clauses.body)
-        {
-            crate::script::check_task_body(&clauses.body)?;
+        if ty.name == "TASK" {
+            check_block(definition.as_deref())?;
         }
         let create = Compiled::CreateObject {
             ty,

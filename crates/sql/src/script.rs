@@ -525,13 +525,17 @@ pub fn block(sql: &str) -> SfResult<Block> {
         reader.at += 1;
     }
     if reader.at < reader.tokens.len() {
-        return Err(SfError::new(
-            "000008",
-            "0A000",
-            "Actual statement count 2 did not match the desired statement count 1.",
-        ));
+        return Err(two_statements());
     }
     Ok(block)
+}
+
+fn two_statements() -> SfError {
+    SfError::new(
+        "000008",
+        "0A000",
+        "Actual statement count 2 did not match the desired statement count 1.",
+    )
 }
 
 /// Reads a `CALL` that is a statement of its own.
@@ -594,11 +598,25 @@ pub fn check_body(text: &str) -> SfResult<()> {
 /// # Errors
 /// Those of [`check_body`]; `000008` for a statement behind the block.
 pub(crate) fn check_task_body(text: &str) -> SfResult<()> {
-    check_body(text)?;
-    match block(text) {
-        Err(e) if e.code == "000008" => Err(e),
-        _ => Ok(()),
+    crate::lexical::check(text)?;
+    let mut reader = Reader::new(text)?;
+    if !reader.is(0, "BEGIN") && !reader.is(0, "DECLARE") {
+        return Err(reader.unexpected(0));
     }
+    reader.is_outline = true;
+    match reader.block(0) {
+        Err(e) if e.code == "001003" => return Err(e),
+        // What comes behind something that snowmock lacks isn't checked.
+        Err(_) => return Ok(()),
+        Ok(_) => {}
+    }
+    while reader.is_token(reader.at, &Token::SemiColon) {
+        reader.at += 1;
+    }
+    if reader.at < reader.tokens.len() {
+        return Err(two_statements());
+    }
+    Ok(())
 }
 
 /// Reads the block that is the body of a function. Snowflake has less of the language
