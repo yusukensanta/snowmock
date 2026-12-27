@@ -8,6 +8,7 @@
 //! then the query. A URL that doesn't parse fails, or with a permissive argument
 //! other than 0 gives an object that says why.
 
+use crate::typing::IsBytes as _;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -195,7 +196,7 @@ impl ScalarUDFImpl for ParseUrl {
         let url = args.arg_fields[0].data_type();
         let flag = args.arg_fields.get(1).map(|f| f.data_type());
         let semi = matches!(Kind::of(url), Some(Kind::Object | Kind::Array));
-        if semi || url.is_binary() || flag == Some(&DataType::Boolean) {
+        if semi || url.is_bytes() || flag == Some(&DataType::Boolean) {
             return Err(sf(crate::variant::invalid_types("PARSE_URL", &args)));
         }
         if got == 2 && args.scalar_arguments[1].is_none() {

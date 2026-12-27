@@ -18,6 +18,7 @@
 //! that (a negative count, a position from the end) is
 //! [`crate::int_args`]'s matter, as it is for strings.
 
+use crate::typing::IsBytes as _;
 use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
@@ -111,7 +112,7 @@ impl ByteFunction {
             _ => return None,
         };
         let is = |f: fn(&DataType) -> bool| move |i: &&usize| f(&types[**i]);
-        let bytes = at.iter().filter(is(DataType::is_binary)).count();
+        let bytes = at.iter().filter(is(DataType::is_bytes)).count();
         let nulls = at.iter().filter(is(DataType::is_null)).count();
         let counts = (0..types.len())
             .filter(|i| !at.contains(i))

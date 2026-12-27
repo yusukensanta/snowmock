@@ -13,6 +13,8 @@ disallowed-methods = [
   { path = "sqlparser::ast::visit_relations_mut", reason = "use crate::walk in snowmock-sql" },
   { path = "sqlparser::ast::visit_statements", reason = "use crate::walk in snowmock-sql" },
   { path = "sqlparser::ast::visit_statements_mut", reason = "use crate::walk in snowmock-sql" },
+  # It takes bytes of a fixed size, which are to be a timestamp, for a BINARY (ADR 0016).
+  { path = "arrow::datatypes::DataType::is_binary", reason = "use crate::typing::IsBytes in snowmock-exec" },
 ]
 # Product names allowed in doc comments without backticks (".." keeps clippy's defaults).
 doc-valid-idents = ["SQLite", "FoundationDB", "DataFusion", ".."]

@@ -12,7 +12,7 @@
 //! for that, while the types are still those of the statement.
 //! [`crate::as_text::no_characters_as_bytes`] finds what is left.
 
-use crate::typing::TypeOf as _;
+use crate::typing::{IsBytes as _, TypeOf as _};
 use arrow::datatypes::DataType;
 use datafusion::common::NullEquality;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -34,15 +34,15 @@ use crate::{concat, now, sf_type_of, sized};
 pub(crate) fn has_bytes(plan: &LogicalPlan) -> Result<bool> {
     let mut found = false;
     plan.apply_with_subqueries(|node| {
-        let fields = |schema: &DFSchema| schema.fields().iter().any(|f| f.data_type().is_binary());
+        let fields = |schema: &DFSchema| schema.fields().iter().any(|f| f.data_type().is_bytes());
         found |= fields(node.schema())
             || matches!(node, LogicalPlan::TableScan(scan)
-                if scan.source.schema().fields().iter().any(|f| f.data_type().is_binary()));
+                if scan.source.schema().fields().iter().any(|f| f.data_type().is_bytes()));
         if !found {
             node.apply_expressions(|expr| {
                 expr.apply(|e| {
                     found |= match e {
-                        Expr::Literal(value, _) => value.data_type().is_binary(),
+                        Expr::Literal(value, _) => value.data_type().is_bytes(),
                         Expr::ScalarFunction(f) => f.func.name() == sized::binary_cast().name(),
                         _ => false,
                     };
@@ -71,7 +71,7 @@ fn failed(code: &str, state: &str, message: String) -> DataFusionError {
 /// nor text.
 fn is_bytes(ty: &DataType) -> Option<bool> {
     match ty {
-        ty if ty.is_binary() => Some(true),
+        ty if ty.is_bytes() => Some(true),
         ty if ty.is_string() => Some(false),
         _ => None,
     }
@@ -114,7 +114,7 @@ pub(crate) fn type_name(expr: &Expr, schema: &DFSchema) -> Result<String> {
         return Ok(cell_type(expr, &expr.type_of(schema)?).to_string());
     }
     let (_, field) = expr.to_field(schema)?;
-    if field.data_type().is_binary()
+    if field.data_type().is_bytes()
         && let Some(Width::Binary(length)) = binary_length_of(expr, schema)?
     {
         return Ok(SfType::Binary { length }.to_string());
