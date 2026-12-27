@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use snowmock_core::{Timestamp, Value, VirtualClock};
-use snowmock_service::{Credentials, RequestedContext, Service};
+use snowmock_service::{Bind, Credentials, RequestedContext, Service};
 
 fn session() -> (Service, String) {
     let clock = Arc::new(VirtualClock::starting_at(Timestamp::from_micros(0)));
@@ -179,5 +179,184 @@ fn a_float_beside_a_decimal() {
     ] {
         let sql = format!("select column1::varchar from values {cells}");
         assert_eq!(run(&svc, &token, &sql), expected, "{cells}");
+    }
+}
+
+#[test]
+fn lists_inside_other_statements() {
+    // What reads the column is planned with its type.
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create table d.public.t (a number(10,2), s string, v variant)",
+        "create view d.public.w as select column1 a from values (1), ('2.50')",
+    ] {
+        svc.execute(&token, sql).ok().unwrap();
+    }
+    for (sql, expected) in [
+        (
+            "select (sum(column1) + 1)::varchar from values (1), ('2.5')",
+            "4.5",
+        ),
+        (
+            "select (x.column1 + y.column1)::varchar from values (1), ('2.5') as x join \
+             (select column1 from values ('7'), (3.25)) y on x.column1 < 2 order by 1",
+            "4.25 ; 8.00",
+        ),
+        ("select a::varchar from d.public.w order by a", "1.0 ; 2.5"),
+        (
+            "with c as (select column1 a from values ('2024-05-06 01:00:00'), \
+             ('2024-05-07'::date)) select dateadd(day, 1, a)::varchar from c order by 1",
+            "2024-05-07 ; 2024-05-08",
+        ),
+        (
+            "merge into d.public.t using (select * from values (1, 'a'), ('2.5', 'b')) u on \
+             t.a = u.column1 when not matched then insert (a, s) values (u.column1, u.column1)",
+            "Number { unscaled: 2, scale: 0 }",
+        ),
+        ("select s from d.public.t order by a", "1.0 ; 2.5"),
+        ("insert into d.public.t (v) values ('a'), (1)", "100038"),
+        // Known to fail on Snowflake with 50 digits; never cut to five places.
+        (
+            "select column1 from values (1), ('3.1415926535897932384626433832795028841971')",
+            "SNOWMOCK-0001",
+        ),
+        (
+            "select column1 from values (true), (+1)",
+            "Boolean(true) ; Boolean(true)",
+        ),
+        (
+            "select column1::varchar from values (1), (2.5), (null) order by 1",
+            "1.0 ; 2.5 ; Null",
+        ),
+    ] {
+        assert_eq!(run(&svc, &token, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn an_error_names_the_column_it_is_about() {
+    let (svc, token) = session();
+    for sql in [
+        "create database e",
+        "create table e.public.t (id int, s string, n number(10,2), b boolean, d date)",
+    ] {
+        svc.execute(&token, sql).ok().unwrap();
+    }
+    for (values, column) in [
+        // The cell with the error isn't in the column of strings and numbers.
+        ("(id, s, n) values (1, 1, 'abc'::int), (2, '2', 5)", None),
+        ("(id, n, d) values (1, 1.5::float, to_date('bad'))", None),
+        // Both columns have the string; it is only wrong in one.
+        ("(b, n) values (true, 1), ('yes', 'yes')", Some("N")),
+        ("(b, s) values (true, 1), ('yes', upper('x'))", Some("S")),
+        ("(s, n) values (1, 1), (upper('2'), 'x')", Some("N")),
+    ] {
+        let sql = format!("insert into e.public.t {values}");
+        let error = svc.execute(&token, &sql).err().unwrap().error;
+        let named = column.map(|c| format!("T failed on column {c} with error"));
+        assert_eq!(
+            error.message.contains("failed on column"),
+            named.is_some(),
+            "{sql}: {}",
+            error.message
+        );
+        assert!(
+            named.is_none_or(|n| error.message.contains(&n)),
+            "{sql}: {}",
+            error.message
+        );
+    }
+}
+
+#[test]
+fn a_date_past_2262_under_a_format_of_the_session() {
+    // Never the date in another format than the other rows.
+    let (svc, token) = session();
+    for sql in [
+        "create database f",
+        "create table f.public.t (s string)",
+        "alter session set timestamp_ntz_output_format = 'DD.MM.YYYY'",
+    ] {
+        svc.execute(&token, sql).ok().unwrap();
+    }
+    let sql = "insert into f.public.t values \
+               ('2024-01-01 10:00:00'::timestamp_ntz), ('9999-12-31')";
+    assert_eq!(run(&svc, &token, sql), "SNOWMOCK-0001");
+}
+
+/// What a branch may have beside its columns, where the columns are marked and
+/// the statement is planned again (#934).
+#[test]
+fn a_float_beside_a_decimal_in_other_statements() {
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create table t (a number(10,2), f float)",
+        "insert into t values (1.5, 1e-20), (2.5, 3), (2.5, 3)",
+        "create stage s",
+    ] {
+        run(&svc, &token, sql);
+    }
+    let sorted = |out: snowmock_service::QueryOutcome| {
+        let mut values: Vec<String> = out.rows.iter().map(|row| format!("{:?}", row[0])).collect();
+        values.sort();
+        values.join(" ")
+    };
+    let floats = |sql: &str| sorted(svc.execute(&token, sql).ok().unwrap());
+    let all = "Float(1.0) Float(2.5) Float(3.5) Float(4.0) Float(4.0)";
+    for (sql, expected) in [
+        (
+            "select a + 1 from (select a from t group by a union all select f from t)",
+            all,
+        ),
+        (
+            "select a + 1 from (select a, count(*) c from t group by 1 union all select f, 1 from t)",
+            all,
+        ),
+        (
+            "select a + 1 from ((select a from t order by a limit 1) union all \
+             (select f from t order by f desc limit 1))",
+            "Float(2.5) Float(4.0)",
+        ),
+        (
+            "select a + 1 from (select a from t qualify row_number() over (order by a) = 1 \
+             union all select f from t qualify row_number() over (order by f) = 1)",
+            "Float(1.0) Float(2.5)",
+        ),
+    ] {
+        assert_eq!(floats(sql), expected, "{sql}");
+    }
+    // Binds in a branch.
+    let binds = [(1, Bind::new("FIXED", Some("1.5")))].into();
+    let sql = "select a + 1 from (select ? a union all select 1e-20::float)";
+    let out = svc.execute_with_binds(&token, sql, &binds).ok().unwrap();
+    assert_eq!(sorted(out), "Float(1.0) Float(2.5)");
+    // The type of a table made of it, and what is unloaded.
+    run(
+        &svc,
+        &token,
+        "create table c as select a from t union all select f from t",
+    );
+    let sql = "select data_type from d.information_schema.columns where table_name = 'C'";
+    assert_eq!(run(&svc, &token, sql), "FLOAT");
+    let unload = "copy into @s from (select a from t union all select f from t)";
+    assert!(svc.execute(&token, unload).is_ok());
+    let sql = "select $1 from @s order by 1 limit 2";
+    assert_eq!(run(&svc, &token, sql), "1.5 ; 1e-20");
+    // No error names the function that marks a column.
+    for sql in [
+        "select a + 'x' from (select a from t union all select f from t)",
+        "select to_date(a) from (select a from t union all select f from t)",
+        "select a, sum(a) from (select a from t union all select f from t)",
+        "select nope from (select a from t union all select f from t)",
+        "select a from t union all select f from t order by nope",
+    ] {
+        let error = svc.execute(&token, sql).err().unwrap().error;
+        assert!(
+            !error.message.to_lowercase().contains("set_cell"),
+            "{sql}: {}",
+            error.message
+        );
     }
 }
