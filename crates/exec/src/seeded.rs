@@ -19,7 +19,7 @@
 //! A `SEQn` counts from 0 the rows that its place in the statement sees, and starts
 //! again when its bytes are full: `SEQ1` after 127, with a sign (`SEQ1(1)`) at -128.
 
-use crate::typing::TypeOf as _;
+use crate::typing::{IsBytes as _, TypeOf as _};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -225,7 +225,7 @@ fn prepare(f: &mut ScalarFunction, schema: &DFSchema) -> Result<bool> {
     for arg in &f.args {
         let ty = arg.type_of(schema)?;
         let container = matches!(Kind::of(&ty), Some(Kind::Array | Kind::Object));
-        if ty == DataType::Boolean || ty.is_temporal() || ty.is_binary() || container {
+        if ty == DataType::Boolean || ty.is_temporal() || ty.is_bytes() || container {
             let shown = which.name().to_ascii_uppercase();
             return Err(mixed_bytes::no_such_arguments(&shown, &f.args, schema)?);
         }

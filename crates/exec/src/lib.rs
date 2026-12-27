@@ -158,6 +158,7 @@ mod width_bucket;
 mod widths;
 mod zero_funcs;
 
+use crate::typing::IsBytes as _;
 use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -1678,7 +1679,7 @@ fn columns(schema: &Schema, tables: &[TableInput]) -> SfResult<Vec<ResultColumn>
 /// type is not that of a column that happens to have its name.
 fn has_width(ty: &DataType) -> bool {
     ty.is_string()
-        || ty.is_binary()
+        || ty.is_bytes()
         || timestamp_tz::is_timestamp_tz(ty)
         || matches!(
             ty,
