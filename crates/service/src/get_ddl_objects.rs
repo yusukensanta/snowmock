@@ -59,7 +59,7 @@ fn definition<'o>(object: &'o CatalogObject, known: &[&str]) -> SfResult<&'o str
 }
 
 /// The full names that [`typed::REFERS`] has.
-fn referred(object: &CatalogObject) -> SfResult<Vec<[&str; 3]>> {
+pub(crate) fn referred(object: &CatalogObject) -> SfResult<Vec<[&str; 3]>> {
     let unknown = || left_out(object, "a name that couldn't be completed");
     let refers = object.properties.get(typed::REFERS).ok_or_else(unknown)?;
     let names = refers.split('\u{1e}').filter(|n| !n.is_empty());

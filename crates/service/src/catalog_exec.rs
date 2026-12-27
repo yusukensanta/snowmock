@@ -1548,6 +1548,7 @@ impl CatalogExec<'_> {
                     }
                 }
             }
+            ObjectAlter::Task(change) => self.alter_task(&mut object, change)?,
             ObjectAlter::Other(action) => {
                 if key.kind != "WAREHOUSE" || !self.warehouse_state(&mut object, &action) {
                     // Other runtime actions have no effect (generic objects are L1).
