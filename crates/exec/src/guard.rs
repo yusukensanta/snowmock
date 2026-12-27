@@ -73,6 +73,7 @@ use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::recursive_query::RecursiveQueryExec;
 use snowmock_sql::{CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH};
 
+use crate::arith_chains;
 use crate::chains;
 use crate::decode;
 use crate::domains;
@@ -777,6 +778,10 @@ fn tried_call(mut call: ScalarFunction, schema: &DFSchema) -> Result<Transformed
         *try_ = datafusion::logical_expr::lit(true);
         return Ok(Transformed::yes(Expr::ScalarFunction(call)));
     }
+    let divisors = arith_chains::divisors(&call);
+    if !divisors.is_empty() {
+        return tried_divisors(call, &divisors, schema);
+    }
     // The engine takes long to find the types in nested calls.
     if !matches!(
         call.func.name(),
@@ -838,6 +843,29 @@ fn tried_call(mut call: ScalarFunction, schema: &DFSchema) -> Result<Transformed
     })
 }
 
+/// [`tried_call`] for a chain of arithmetic, which divides by the arguments `at` these
+/// places: those that can be 0 become NULL then.
+fn tried_divisors(
+    mut call: ScalarFunction,
+    at: &[usize],
+    schema: &DFSchema,
+) -> Result<Transformed<Expr>> {
+    let mut changed = false;
+    for at in at {
+        let by = &mut call.args[*at];
+        let ty = by.type_of(schema)?;
+        if ty.is_numeric() && by.as_literal().is_none() {
+            let zero = Expr::Literal(ScalarValue::new_zero(&ty)?, None);
+            *by = nullif().call(vec![std::mem::take(by), zero]);
+            changed = true;
+        }
+    }
+    Ok(Transformed::new_transformed(
+        Expr::ScalarFunction(call),
+        changed,
+    ))
+}
+
 /// [`tried_call`] for a function that has a form of its own for this.
 fn tried_function(mut call: ScalarFunction) -> Transformed<Expr> {
     let name = call.func.name();
@@ -862,7 +890,8 @@ fn is_strict(name: &str) -> bool {
         || FUNCTIONS.iter().any(|f| f.0 == name)
 }
 
-const STRICT: [&str; 38] = [
+const STRICT: [&str; 39] = [
+    arith_chains::NAME,
     sign::NAME,
     crate::number_format::NAME,
     crate::number_text::FLOAT,
@@ -1220,8 +1249,14 @@ fn class_of(condition: &Expr, schema: &DFSchema) -> Option<(Class, bool)> {
         }
         _ => {}
     }
+    // The physical form is that of the calls in each other.
+    let nested = if arith_chains::has_chain(condition).ok()? {
+        Some(arith_chains::as_nested(condition.clone()).ok()?.data)
+    } else {
+        None
+    };
     let planned = create_physical_expr(
-        condition,
+        nested.as_ref().unwrap_or(condition),
         schema,
         &ExecutionProps::new(),
         &PhysicalPlanningContext::default(),
