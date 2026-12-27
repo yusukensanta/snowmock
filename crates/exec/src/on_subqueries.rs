@@ -101,6 +101,18 @@ fn outer(mut join: Join) -> Result<Transformed<LogicalPlan>> {
                 correlated::unsupported(),
             )));
         }
+        // A column that a join further in can leave NULL: `002031` for an `IN`
+        // (recorded 2026-12-27), and nothing else of it is.
+        let side = if left { &join.left } else { &join.right };
+        if (left || right) && read.iter().any(|c| is_null_supplied(side, c)) {
+            if form == Form::In && join.join_type != JoinType::Full {
+                return Err(DataFusionError::External(Box::new(
+                    correlated::unsupported(),
+                )));
+            }
+            kept_within.push(part);
+            continue;
+        }
         // `NOT IN` on the input whose rows are kept keeps them.
         let is_kept = match join.join_type {
             JoinType::Left => left,
@@ -130,6 +142,24 @@ fn outer(mut join: Join) -> Result<Transformed<LogicalPlan>> {
         }
     }
     Ok(Transformed::yes(LogicalPlan::Join(join)))
+}
+
+/// Whether an outer join of `plan` can leave `column` NULL.
+fn is_null_supplied(plan: &LogicalPlan, column: &Column) -> bool {
+    match plan {
+        LogicalPlan::Join(join) => {
+            let (side, is_supplied) = if join.left.schema().has_column(column) {
+                let types = [JoinType::Right, JoinType::Full];
+                (&join.left, types.contains(&join.join_type))
+            } else {
+                let types = [JoinType::Left, JoinType::Full];
+                (&join.right, types.contains(&join.join_type))
+            };
+            is_supplied || is_null_supplied(side, column)
+        }
+        LogicalPlan::Filter(filter) => is_null_supplied(&filter.input, column),
+        _ => false,
+    }
 }
 
 /// The kinds of condition with a subquery whose place in an outer join is recorded.

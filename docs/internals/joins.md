@@ -119,6 +119,7 @@ Recorded on 2026-12-26 (#332), replayed by `crates/service/tests/recorded/subque
 
 - An inner join takes `EXISTS`, `IN` and scalar subqueries in its `ON`, also correlated ones.
 - In a left or right join, a subquery condition that reads one side works as a filter on that side, also on the side whose rows are kept, which loses rows: with `a` = 1, 2 and no match for 2, `a LEFT JOIN b ON a.id = b.id AND a.id IN (SELECT 2)` gives only `2, NULL`. `NOT IN` doesn't: it keeps them (recorded 2026-12-27).
+- A later join's `IN` over a column that an earlier outer join can leave NULL is `002031`.
 - A full join takes a correlated scalar subquery, and `002031` refuses a correlated `EXISTS` and an `IN` there, as it refuses a correlated `EXISTS` over both sides of a left or right join.
 
 In a left or right join `on_subqueries.rs` moves the condition onto the input that it reads, which is what Snowflake does there.
