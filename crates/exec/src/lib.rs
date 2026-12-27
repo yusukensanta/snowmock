@@ -1015,7 +1015,7 @@ fn first_planners(time: &StatementTime, date_part: &ScalarUDF) -> Vec<Arc<dyn Ex
         Arc::new(format_funcs::Planner::new(time)),
         Arc::new(to_boolean::Planner),
         Arc::new(bool_funcs::Planner),
-        Arc::new(comparisons::Planner),
+        Arc::new(comparisons::Planner::new(&time.time_zone)),
         Arc::new(to_number::Planner),
         Arc::new(date_trunc::Planner::new(&time.time_zone, time.week_start)),
         Arc::new(week::Planner),
@@ -1075,11 +1075,11 @@ fn context(
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(concat::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
-    ctx.register_expr_planner(Arc::new(decode::Planner::new()))
+    ctx.register_expr_planner(Arc::new(decode::Planner::new(&time.time_zone)))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(iff::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
-    ctx.register_expr_planner(Arc::new(branches::Planner::new()))
+    ctx.register_expr_planner(Arc::new(branches::Planner::new(&time.time_zone)))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(convert_timezone::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
@@ -1462,6 +1462,7 @@ async fn plan(
         .and_then(arith_chains::joined)
         .and_then(collecting::prepare)
         .and_then(stored_paths::mark)
+        .and_then(ltz::typed_unions)
         .and_then(|p| variant::rewrite(p, &time.time_zone))
         .and_then(count_tuples::rewrite)
         .and_then(|p| typed_texts::rewrite(p, &time.time_zone))
@@ -1471,9 +1472,11 @@ async fn plan(
         .and_then(format_funcs::from_numbers)
         .and_then(format_funcs::with_scales)
         .and_then(literal::with_lengths)
-        .and_then(text_lengths::with_lengths)
+        // Not in the own list of an `INSERT`, whose errors name the unsized
+        // types (recorded 2026-12-27).
+        .and_then(|p| text_lengths::with_lengths(p, columns.is_empty()))
         .and_then(aggregates::retype)
-        .and_then(plan_widths::widest)
+        .and_then(|p| ltz::settle_texts(plan_widths::widest(p)?))
         .and_then(coerce::rewrite)
         .and_then(as_text::byte_lengths)
         .and_then(boolean_casts::rewrite)

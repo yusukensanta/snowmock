@@ -126,22 +126,13 @@ fn grant_type_name(ty: GrantType) -> &'static str {
     }
 }
 
-/// The catalog kind of the objects that `ALL` of a type are: functions and
-/// procedures too, which future grants don't have yet.
-fn all_kind(ty: GrantType) -> SfResult<&'static str> {
-    match ty {
-        GrantType::Other(t) if t.signature => Ok(t.storage_name()),
-        _ => future_kind(ty),
-    }
-}
-
 /// The catalog kind future objects of a type will have.
 fn future_kind(ty: GrantType) -> SfResult<&'static str> {
     match ty {
         GrantType::Database => Err(syntax("DATABASES can't be in a database or schema")),
         GrantType::Schema => Ok(SCHEMA),
         GrantType::Table => Ok(TABLE),
-        GrantType::Other(t) if t.scope == Scope::Schema && !t.signature => Ok(t.storage_name()),
+        GrantType::Other(t) if t.scope == Scope::Schema => Ok(t.storage_name()),
         GrantType::Other(t) => Err(SfError::not_supported(format!(
             "grants on all or future {}",
             t.plural.unwrap_or(t.name)
@@ -588,7 +579,7 @@ impl CatalogExec<'_> {
         let grantee = self.grantee(&statement.who, who)?;
         let bulk = matches!(on, Target::All { .. });
         if let Target::All { ty, .. } = on {
-            check_privileges(all_kind(*ty)?, privileges)?;
+            check_privileges(future_kind(*ty)?, privileges)?;
         }
         let grants = self.store.grants()?;
         // Per target, the privileges to grant or revoke on it.
@@ -724,6 +715,17 @@ impl CatalogExec<'_> {
                 ..
             } => Ok(vec![self.securable(*ty, name, signature, "GRANT")?]),
             Target::Future { ty, within } => {
+                // Data metric and external functions are stored as functions,
+                // and a rule for them would reach every function.
+                if let GrantType::Other(t) = ty
+                    && t.signature
+                    && t.stored_as.is_some()
+                {
+                    return Err(SfError::not_supported(format!(
+                        "grants on future {}",
+                        t.plural.unwrap_or(t.name)
+                    )));
+                }
                 let kind = future_kind(*ty)?;
                 let (database, schema) = self.within(within, "GRANT")?;
                 if kind == SCHEMA && schema.is_some() {
@@ -745,7 +747,7 @@ impl CatalogExec<'_> {
 
     /// Every object of a type that a database or schema holds now.
     fn all_in(&self, ty: GrantType, within: &Within) -> SfResult<Vec<Resolved>> {
-        let kind = all_kind(ty)?;
+        let kind = future_kind(ty)?;
         let (database, schema) = self.within(within, "GRANT")?;
         let (db, sc) = (Some(database.as_str()), schema.as_deref());
         match ty {
@@ -872,10 +874,10 @@ impl CatalogExec<'_> {
     fn show_grants(&self, show: &sql::ShowGrants, who: Who<'_>) -> SfResult<Output> {
         let grants = self.store.grants()?;
         let mut result = match &show.of {
-            ShowGrantsOf::CurrentUser => roles_of_user(&grants, who.user),
+            ShowGrantsOf::CurrentUser => self.to_user(&grants, who.user, who)?,
             ShowGrantsOf::ToUser(user) => {
                 self.require_user(user, who)?;
-                roles_of_user(&grants, user)
+                self.to_user(&grants, user, who)?
             }
             ShowGrantsOf::OfRole(role) => {
                 self.require_role(role)?;
@@ -945,16 +947,55 @@ impl CatalogExec<'_> {
         if let Some((owner, created_on)) = self.owner(key)? {
             rows.push(ownership_row(&self.listed(key)?, &owner, created_on, true));
         }
-        // The users a role is granted to are not listed here.
+        // The users a role is granted to are not listed here; the users that
+        // have a privilege on an object are (recorded 2026-12-27).
+        let users = key.kind != ROLE;
         let on_it = grants
             .iter()
-            .filter(|g| g.on == resolved.on && matches!(g.grantee, Grantee::Role(_)));
+            .filter(|g| g.on == resolved.on && (users || matches!(g.grantee, Grantee::Role(_))));
         for g in on_it {
             rows.push(privilege_row(&self.listed_grant(g)?, who, true));
         }
         Ok(ShowResult {
             columns: SHOW_GRANTS_ON,
             rows: sorted(rows, BY_GRANTEE),
+        })
+    }
+
+    /// `SHOW GRANTS TO USER`: the roles granted to a user, and the
+    /// privileges granted to them, which name no role (recorded 2026-12-27).
+    fn to_user(&self, grants: &[Grant], user: &str, who: Who<'_>) -> SfResult<ShowResult> {
+        let to = Grantee::User(user.to_string());
+        let mut rows = Vec::new();
+        for g in grants.iter().filter(|g| g.grantee == to) {
+            let (privilege, granted_on, name, role) = if let Some(role) = granted_role(g) {
+                (
+                    USAGE.to_string(),
+                    ROLE.to_string(),
+                    quoted(role),
+                    Value::text(role),
+                )
+            } else {
+                let listed = self.listed_grant(g)?;
+                let (granted_on, name) = on_columns(&listed.on, who);
+                (g.privilege.clone(), granted_on, name, Value::Null)
+            };
+            rows.push(vec![
+                Value::timestamp_ltz(g.created_on),
+                Value::text(privilege),
+                Value::text(granted_on),
+                Value::text(name),
+                role,
+                Value::text(USER),
+                Value::text(user),
+                flag(g.grant_option),
+                Value::text(&g.granted_by),
+                Value::Null,
+            ]);
+        }
+        Ok(ShowResult {
+            columns: SHOW_GRANTS_TO_USER,
+            rows: sorted(rows, BY_OBJECT),
         })
     }
 
@@ -1251,34 +1292,6 @@ fn granted_role(g: &Grant) -> Option<&str> {
     match &g.on {
         Securable::Object(key) if key.kind == ROLE => Some(&key.name),
         _ => None,
-    }
-}
-
-/// `SHOW GRANTS TO USER`: the roles granted to a user.
-fn roles_of_user(grants: &[Grant], user: &str) -> ShowResult {
-    let to = Grantee::User(user.to_string());
-    let rows = grants
-        .iter()
-        .filter(|g| g.grantee == to)
-        .filter_map(|g| {
-            let role = granted_role(g)?;
-            Some(vec![
-                Value::timestamp_ltz(g.created_on),
-                Value::text(USAGE),
-                Value::text(ROLE),
-                Value::text(quoted(role)),
-                Value::text(role),
-                Value::text(USER),
-                Value::text(user),
-                flag(g.grant_option),
-                Value::text(&g.granted_by),
-                Value::Null,
-            ])
-        })
-        .collect();
-    ShowResult {
-        columns: SHOW_GRANTS_TO_USER,
-        rows: sorted(rows, BY_OBJECT),
     }
 }
 
@@ -2736,8 +2749,6 @@ mod tests {
             "grant ownership on role sysadmin to role r",
             "grant ownership on future tables in schema public to role r",
             "grant monitor on role r2 to role r",
-            "grant select on future functions in schema db.public to role r",
-            "grant select on t to user tester",
         ] {
             assert_eq!(f.fails(sql).code, "SNOWMOCK-0001", "{sql}");
         }

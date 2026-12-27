@@ -322,7 +322,7 @@ fn privileges(c: &mut Cursor<'_>) -> SfResult<Privileges> {
     }
 }
 
-/// The grantee after `TO` or `FROM`. Only a role (`of_role`) can go to a user.
+/// The grantee after `TO` or `FROM`. A role (`of_role`) goes to a role or a user.
 fn who(c: &mut Cursor<'_>, revoke: bool, of_role: bool) -> SfResult<Who> {
     let word = if revoke { "FROM" } else { "TO" };
     if !c.eat(&[word]) {
@@ -353,12 +353,6 @@ fn who(c: &mut Cursor<'_>, revoke: bool, of_role: bool) -> SfResult<Who> {
     }
     if c.word_at(0).as_deref() == Some("USER") && !end_of_grantee(c, 1) {
         c.pos += 1;
-        if !of_role {
-            return Err(SfError::not_supported(format!(
-                "{} of privileges {word} USER",
-                if revoke { "REVOKE" } else { "GRANT" }
-            )));
-        }
         return Ok(Who::User(simple_name(c)?));
     }
     if c.word_at(0).as_deref() == Some("ROLE") && !end_of_grantee(c, 1) {
@@ -463,6 +457,14 @@ pub(crate) fn compile(c: &mut Cursor<'_>, revoke: bool) -> SfResult<Compiled> {
         return Err(SfError::not_supported("GRANT ROLE with an expiration"));
     }
     end(c)?;
+    // Neither is recorded for a user.
+    if let (Who::User(_), What::Privileges { on, .. }) = (&who, &what)
+        && (grant_option || matches!(on, Target::Future { .. } | Target::Account))
+    {
+        return Err(SfError::not_supported(
+            "privileges for a user on the account, with a grant option or on future objects",
+        ));
+    }
     if !revoke && of_role && grant_option && matches!(who, Who::User(_)) {
         return Err(SfError::new(
             "000002",
@@ -924,7 +926,8 @@ mod tests {
             "grant database role d.dr to role r",
             "grant select on t to database role d.dr",
             "grant select on t to share s",
-            "grant select on t to user u",
+            "grant select on t to user u with grant option",
+            "grant select on future tables in schema s to user u",
             "grant role r to user u for interval '1 day'",
             "revoke database role d.dr from role r",
             "show grants to share s",

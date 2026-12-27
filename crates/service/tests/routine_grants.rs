@@ -81,7 +81,88 @@ fn a_function_and_a_procedure_take_grants() {
         code("grant select on function f(number, varchar) to role r"),
         "003008"
     );
+    // Also for those that are made later, a replaced one included.
+    for sql in [
+        "create schema s",
+        "use schema d.public",
+        "grant usage on future functions in schema d.s to role r",
+        "grant usage on future procedures in schema d.s to role r",
+        "create function s.g(a number) returns number as 'a'",
+        "create procedure s.q() returns variant language sql as 'begin return 1; end'",
+        "create or replace function s.g(a number) returns number as 'a'",
+    ] {
+        run(sql);
+    }
+    let later = listed("show grants to role r");
+    for row in ["USAGE FUNCTION D.S.G(NUMBER)", "USAGE PROCEDURE D.S.Q()"] {
+        assert!(later.iter().any(|r| r == row), "{row}: {later:?}");
+    }
+    let future = run("show future grants in schema d.s");
+    let names = format!("{:?}", future.rows);
+    assert!(
+        names.contains("D.S.<FUNCTION>") && names.contains("D.S.<PROCEDURE>"),
+        "{names}"
+    );
+    for kind in ["data metric", "external"] {
+        let sql = format!("grant usage on future {kind} functions in schema d.s to role r");
+        assert_eq!(code(&sql), "SNOWMOCK-0001", "{kind}");
+    }
     // A function that is dropped takes its grants along.
     run("drop function \"low f\"()");
     assert!(!listed("show grants to role r").iter().any(|r| r == low));
+}
+
+/// Recorded: a privilege can be granted to a user, and is listed for the object
+/// and for the user.
+#[test]
+fn a_user_takes_privileges() {
+    let clock = VirtualClock::starting_at(Timestamp::from_micros(1_798_200_000_000_000));
+    let svc = Service::new(Arc::new(clock));
+    let credentials = Credentials {
+        account: None,
+        user: Some("tester".into()),
+    };
+    let token = svc
+        .login(&credentials, &RequestedContext::default())
+        .unwrap()
+        .session_token;
+    let run = |sql: &str| {
+        svc.execute(&token, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.error))
+    };
+    let listed = |sql: &str, columns: &[&str]| {
+        let out = run(sql);
+        let at = |name: &str| out.columns.iter().position(|c| c.name == name).unwrap();
+        out.rows
+            .iter()
+            .map(|row| {
+                columns
+                    .iter()
+                    .map(|column| match &row[at(column)] {
+                        Value::Text(text) => text.clone(),
+                        _ => "-".to_string(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect::<Vec<_>>()
+    };
+    for sql in [
+        "create database d",
+        "create table d.public.t (a int)",
+        "create user u",
+        "grant select on table d.public.t to user u",
+    ] {
+        run(sql);
+    }
+    let columns = ["privilege", "granted_on", "name", "role", "granted_to"];
+    let row = "SELECT TABLE D.PUBLIC.T - USER".to_string();
+    assert!(listed("show grants to user u", &columns).contains(&row));
+    let on = listed(
+        "show grants on table d.public.t",
+        &["privilege", "granted_to", "grantee_name"],
+    );
+    assert!(on.contains(&"SELECT USER U".to_string()), "{on:?}");
+    run("revoke select on table d.public.t from user u");
+    assert!(!listed("show grants to user u", &columns).contains(&row));
 }

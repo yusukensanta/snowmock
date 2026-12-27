@@ -93,7 +93,7 @@ Recorded on a trial account (#109, 2026-12-15). Below, `L` is the number of digi
 - A recursive CTE's number column that a step sets to `NULL` or computes without reading it widens to `NUMBER(38,s)`, where Snowflake keeps the wider of the two types. So does a copy that isn't written as the column's name, such as `(d)` or `*` (#231). A column that every step only copies keeps the anchor's type.
 - Only one number column of a statement's recursive CTEs is widened: with two, as in `select 1, 1 union all select a + 0.5, a * 1.25 …`, the statement fails (`SNOWMOCK-0001`). Snowflake types them together there (`NUMBER(38,1)` and `NUMBER(38,3)`, in either order).
 - A step of a larger scale than the anchor's also fails where the anchor or the step is a `SELECT` with a wildcard at or before that column (`SNOWMOCK-0001`). A `FLOAT` step over a number column fails with `SNOWMOCK-0001`, on Snowflake with a type mismatch. Snowflake leaves out `* 1.0` before it types a step, so `n * 1.0 + 1` stays `NUMBER(38,0)` there; here it is `NUMBER(38,1)`.
-- A recursive CTE's string length is a guess where the step's expression has no length in the engine: `LEFT(s, 2)` and `SUBSTR` count as growing, and `COALESCE(s, 'x')` or `CASE … THEN s END` over the CTE's own column report the default `VARCHAR(16777216)` (#165). Snowflake rejects a step whose type differs from the anchor's (`TIME(5)` over `TIME(2)`); snowmock gives the wider.
+- A recursive CTE's string length is a guess where the step's expression has no length in the engine: `COALESCE(s, 'x')` or `CASE … THEN s END` over the CTE's own column report the default `VARCHAR(16777216)` (#165). Snowflake rejects a step whose type differs from the anchor's (`TIME(5)` over `TIME(2)`); snowmock gives the wider.
 
 ## Try it
 
