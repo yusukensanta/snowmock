@@ -1317,6 +1317,11 @@ fn semi_structured_constant(expr: &mut Expr) {
     *expr = new;
 }
 
+/// The name that `ARRAY_UNIQUE_AGG` gets: the engine's `array_agg` in capitals,
+/// which tells it from one of the statement's own, whose names are in lower case
+/// by now. A `PIVOT` takes the one and not the other.
+pub(crate) const UNIQUE_AGG: &str = "ARRAY_AGG";
+
 /// `ARRAY_UNIQUE_AGG(x)` is `ARRAY_AGG(DISTINCT x)`.
 fn array_unique_agg(expr: &mut Expr) {
     let Expr::Function(f) = expr else {
@@ -1327,7 +1332,7 @@ fn array_unique_agg(expr: &mut Expr) {
         && let FunctionArguments::List(list) = &mut f.args
         && list.duplicate_treatment.is_none()
     {
-        name.value = "array_agg".into();
+        name.value = UNIQUE_AGG.into();
         list.duplicate_treatment = Some(sqlparser::ast::DuplicateTreatment::Distinct);
     }
 }
