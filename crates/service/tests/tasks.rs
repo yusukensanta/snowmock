@@ -37,17 +37,25 @@ fn run(svc: &Service, token: &str, sql: &str) -> Vec<Vec<Value>> {
         .rows
 }
 
-/// The definition that `DESCRIBE TASK` shows.
-fn definition(svc: &Service, token: &str) -> String {
-    let rows = run(svc, token, "describe task d.public.c");
-    let row = rows
-        .iter()
-        .find(|row| row[0] == Value::text("definition"))
-        .unwrap();
-    match &row[1] {
+/// What `DESCRIBE TASK` shows of the task in the column `name`.
+fn described(svc: &Service, token: &str, name: &str) -> String {
+    let out = svc.execute(token, "describe task d.public.c").unwrap();
+    let at = out.columns.iter().position(|c| c.name == name).unwrap();
+    match &out.rows[0][at] {
         Value::Text(text) => text.clone(),
+        Value::Null => "-".to_string(),
         other => panic!("{other:?}"),
     }
+}
+
+/// The body that `DESCRIBE TASK` shows.
+fn definition(svc: &Service, token: &str) -> String {
+    described(svc, token, "definition")
+}
+
+/// The clauses that `DESCRIBE TASK` shows, all of them.
+fn clauses(svc: &Service, token: &str) -> [String; 3] {
+    ["predecessors", "condition", "definition"].map(|name| described(svc, token, name))
 }
 
 /// What `GET_DDL` writes of the task.
@@ -142,7 +150,7 @@ fn a_task_that_get_ddl_cant_write_is_not_altered() {
 #[test]
 fn what_snowflake_refuses_changes_nothing() {
     let (svc, token) = session();
-    let before = definition(&svc, &token);
+    let before = clauses(&svc, &token);
     for (sql, code, message) in [
         (
             "c add after nope",
@@ -229,7 +237,7 @@ fn what_snowflake_refuses_changes_nothing() {
         };
         assert_eq!(error.code, code, "{sql}: {}", error.message);
         assert!(error.message.contains(message), "{sql}: {}", error.message);
-        assert_eq!(definition(&svc, &token), before, "{sql}");
+        assert_eq!(clauses(&svc, &token), before, "{sql}");
     }
     run(&svc, &token, "alter task if exists nope modify as select 1");
 }
