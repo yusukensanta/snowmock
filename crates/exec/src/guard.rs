@@ -985,7 +985,7 @@ impl ScalarUDFImpl for Early {
 /// `filter` as a table scan can prune with it. The condition itself is still
 /// evaluated above the join, and drops the rows on which a conversion fails.
 pub(crate) fn prunable(filter: &Expr) -> Result<Expr> {
-    let filter = filter.clone().transform_down(|e| {
+    let filter = crate::ltz::with_engine_casts(filter.clone())?.transform_down(|e| {
         if let Expr::ScalarFunction(f) = &e
             && f.func.name() == EARLY
             && let [Expr::Case(case)] = f.args.as_slice()
@@ -995,7 +995,7 @@ pub(crate) fn prunable(filter: &Expr) -> Result<Expr> {
         }
         Ok(Transformed::no(e))
     })?;
-    Ok(with_prefixes(crate::ltz::with_engine_casts(filter.data)?))
+    Ok(with_prefixes(filter.data))
 }
 
 /// `condition` with a comparison in place of each regular expression that has one

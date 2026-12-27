@@ -20,7 +20,8 @@
 //! there as the column reads it.
 //!
 //! The casts between timestamps and other types that no zone changes are taken from the
-//! engine too ([`stamp_cast`]), but only when it has optimized the plan, or of a constant.
+//! engine too ([`stamp_cast`]): of a constant or, beside a cast that a zone changes, of
+//! text at once, and all others when it has optimized the plan.
 
 use crate::typing::TypeOf as _;
 use std::sync::Arc;
@@ -701,7 +702,7 @@ pub(crate) fn rewrite(
     // read in that.
     let read = session
         .read_texts(rewritten.data)?
-        .transform_up_with_subqueries(|node| read_texts(node, time_zone, false))?;
+        .transform_up_with_subqueries(|node| read_texts(node, time_zone, Which::Texts))?;
     let read = read.data.transform_up_with_subqueries(positions_as_keys)?;
     // Coercion rebuilds a `UNION`'s columns, so give them their widths again.
     plan_widths::widest(read.data)
@@ -809,7 +810,7 @@ impl QueryPlanner for ReadZulu {
         let read = plan.clone().transform_up_with_subqueries(|node| {
             crate::arith_chains::node_as_nested(node)?
                 .transform_data(crate::long::balance)?
-                .transform_data(|node| read_texts(node, &self.time_zone, false))
+                .transform_data(|node| read_texts(node, &self.time_zone, Which::All))
         })?;
         let counted = random::count_apart(read.data)?;
         let bound = lazy::bind(counted, session.execution_props())?;
@@ -853,16 +854,29 @@ impl OptimizerRule for ReadConstants {
         plan: LogicalPlan,
         _config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        read_texts(plan, &self.time_zone, true)
+        read_texts(plan, &self.time_zone, Which::Constants)
     }
 }
 
-/// [`ReadZulu`], or with `constants` [`ReadConstants`], on one node.
+/// The casts that [`read_texts`] replaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Which {
+    /// [`rewrite`]: those of text. The engine has yet to optimize the plan, and the
+    /// rules that move a subquery's conditions know the other casts.
+    Texts,
+    /// [`ReadConstants`]: those of a constant.
+    Constants,
+    /// [`ReadZulu`].
+    All,
+}
+
+/// `which` of the casts in one node, as [`Op::Readable`] or [`Op::Plain`].
 fn read_texts(
     node: LogicalPlan,
     time_zone: &str,
-    constants: bool,
+    which: Which,
 ) -> Result<Transformed<LogicalPlan>> {
+    let constants = which == Which::Constants;
     let schema = input_schema(&node)?;
     let wrap = |arg: &mut Expr, to: &DataType, try_: bool| -> Result<bool> {
         let read = matches!(arg, Expr::ScalarFunction(f) if f.func.name() == "snowmock_zulu");
@@ -882,10 +896,11 @@ fn read_texts(
     };
     // The engine's casts from and to timestamps, whole.
     let plain = |arg: &mut Expr, to: &DataType, try_: bool| -> Result<Option<Expr>> {
-        if !detect::reads(to)
-            || (constants && (arg.any_column_refs() || arg.contains_outer()))
-            || !stamp_cast::is_one(&arg.type_of(&schema)?, to)
-        {
+        if !detect::reads(to) || (constants && (arg.any_column_refs() || arg.contains_outer())) {
+            return Ok(None);
+        }
+        let from = arg.type_of(&schema)?;
+        if !stamp_cast::is_one(&from, to) || (which == Which::Texts && !is_text(&from)) {
             return Ok(None);
         }
         Ok(Some(Expr::ScalarFunction(ScalarFunction::new_udf(

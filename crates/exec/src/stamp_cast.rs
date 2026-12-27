@@ -52,7 +52,7 @@ pub(crate) fn cast(array: &ArrayRef, to: &DataType, safe: bool) -> Result<ArrayR
         DataType::Date32 => Arc::new(
             values
                 .map(|at| {
-                    let days = at.map(|at| i32::try_from(at.div_euclid(DAY)));
+                    let days = at.map(|at| i32::try_from(day_and_time(at).0));
                     days.transpose().map_err(|_| overflow())
                 })
                 .collect::<Result<Date32Array>>()?,
@@ -60,7 +60,7 @@ pub(crate) fn cast(array: &ArrayRef, to: &DataType, safe: bool) -> Result<ArrayR
         DataType::Time64(TimeUnit::Nanosecond) => Arc::new(
             values
                 .map(|at| {
-                    let time = at.map(|at| i64::try_from(at.rem_euclid(DAY)));
+                    let time = at.map(|at| i64::try_from(day_and_time(at).1));
                     time.transpose().map_err(|_| overflow())
                 })
                 .collect::<Result<Time64NanosecondArray>>()?,
@@ -72,6 +72,16 @@ pub(crate) fn cast(array: &ArrayRef, to: &DataType, safe: bool) -> Result<ArrayR
             cast_with_options(&own, to, &options)?
         }
     })
+}
+
+/// The days since 1970 and the nanoseconds since midnight of a wall clock. A division
+/// of 128 bits is slow, and few values need one.
+fn day_and_time(at: i128) -> (i128, i128) {
+    const SHORT: i64 = 86_400_000_000_000;
+    match i64::try_from(at) {
+        Ok(at) => (at.div_euclid(SHORT).into(), at.rem_euclid(SHORT).into()),
+        Err(_) => (at.div_euclid(DAY), at.rem_euclid(DAY)),
+    }
 }
 
 /// The nanoseconds since 1970 of text, dates, timestamps and what else the engine
