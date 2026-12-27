@@ -206,6 +206,7 @@ pub(crate) fn parse_with_keys(sql: &str) -> SfResult<(Vec<Statement>, key_option
     keys.optional = optional;
     qualify::without_from(&mut tokens);
     crate::sample::wrap_table_functions(&mut tokens);
+    crate::star::braced(&mut tokens);
     let mut statements = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
         .parse_statements()

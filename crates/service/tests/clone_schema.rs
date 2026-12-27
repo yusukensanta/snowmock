@@ -295,15 +295,92 @@ fn what_snowmock_cannot_clone_in_a_schema_is_refused() {
         assert_eq!(s.code(sql), "SNOWMOCK-0001", "{sql}");
     }
     assert_eq!(s.code("create schema d.b clone"), "001003");
-    s.run("create temporary table d.a.tmp (a int)");
-    assert_eq!(s.code("create schema d.b clone d.a"), "SNOWMOCK-0001");
-    s.run("drop table d.a.tmp");
-    s.run("create task d.a.job as select 1");
+    s.run("create pipe d.a.feed as copy into d.a.p from @d.a.internal");
     assert_eq!(s.code("create schema d.b clone d.a"), "SNOWMOCK-0001");
     assert_eq!(s.code("create database e clone d"), "SNOWMOCK-0001");
     assert_eq!(s.cells("show schemas in database d", &["name"]).len(), 3);
     s.run("create schema clone");
     assert_eq!(s.rows("select current_schema()"), ["CLONE"]);
+}
+
+/// Recorded: temporary tables, stages and file formats stay behind, and what a
+/// temporary one hides is cloned.
+#[test]
+fn temporary_objects_stay_behind() {
+    let s = source();
+    s.run("grant select on table d.a.p to role r");
+    s.run("create temporary table d.a.tmp (a int)");
+    s.run("create temporary table d.a.p (own int)");
+    s.run("create temporary stage d.a.tmp_stage");
+    s.run("create temporary file format d.a.tmp_format type = csv");
+    s.run("create file format d.a.kept_format type = csv");
+    s.run("create temporary file format d.a.kept_format type = json");
+    s.run("create schema d.b clone d.a");
+    assert_eq!(s.code("select * from d.b.tmp"), "002003");
+    assert_eq!(s.code("select own from d.b.p"), "000904");
+    let grants = s.cells("show grants on table d.b.p", &["privilege", "grantee_name"]);
+    assert!(grants.contains(&"SELECT|R".to_string()), "{grants:?}");
+    assert_eq!(
+        s.cells("show file formats in schema d.b", &["name"]),
+        ["FF", "KEPT_FORMAT"]
+    );
+    let options = s.cells("desc file format d.b.kept_format", &["property", "value"]);
+    assert!(options.contains(&"type|CSV".to_string()), "{options:?}");
+    let stages = s.cells("show stages in schema d.b", &["name"]);
+    assert!(!stages.contains(&"TMP_STAGE".to_string()), "{stages:?}");
+    // The source keeps its own.
+    assert_eq!(s.rows("select count(*) from d.a.p"), ["0"]);
+}
+
+/// Recorded: tasks, streams and tags are cloned, and what they name inside the
+/// schema is the clone's.
+#[test]
+fn tasks_streams_and_tags_are_cloned() {
+    let s = source();
+    for sql in [
+        "create schema d.other",
+        "create table d.other.far (a int)",
+        "create task d.a.head schedule = '60 minute' as select 1",
+        "create task d.a.tail after d.a.head as select 2",
+        "create stream d.a.near on table d.a.p",
+        "create stream d.a.away on table d.other.far append_only = true",
+        "create tag d.a.label comment = 'mine'",
+        "create schema d.b clone d.a",
+        "drop schema d.a",
+    ] {
+        s.run(sql);
+    }
+    assert_eq!(
+        s.cells(
+            "show tasks in schema d.b",
+            &["name", "state", "predecessors"]
+        ),
+        ["HEAD|suspended|[]", "TAIL|suspended|[\n  \"D.B.HEAD\"\n]"]
+    );
+    let ddl = |name: &str| s.rows(&format!("select get_ddl('stream', 'd.b.{name}')"));
+    assert_eq!(ddl("near"), ["create or replace stream NEAR on table P;"]);
+    assert_eq!(
+        ddl("away"),
+        ["create or replace stream AWAY on table OTHER.FAR append_only = true;"]
+    );
+    assert_eq!(
+        s.cells("show tags in schema d.b", &["name", "comment"]),
+        ["LABEL|mine"]
+    );
+}
+
+/// What Snowflake does with a stream whose source stays behind isn't recorded.
+#[test]
+fn a_stream_on_what_stays_behind_is_refused() {
+    let s = source();
+    s.run("create temporary table d.a.tmp (a int)");
+    s.run("create stream d.a.of_tmp on table d.a.tmp");
+    assert_eq!(s.code("create schema d.b clone d.a"), "SNOWMOCK-0001");
+    s.run("drop stream d.a.of_tmp");
+    s.run("create stage d.a.files");
+    s.run("create stream d.a.of_files on stage d.a.files");
+    assert_eq!(s.code("create schema d.b clone d.a"), "SNOWMOCK-0001");
+    assert_eq!(s.cells("show schemas in database d", &["name"]).len(), 3);
 }
 
 /// A table is found again by the time it was made, so the tables of one clone

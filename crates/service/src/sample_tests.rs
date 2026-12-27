@@ -315,8 +315,7 @@ fn a_sample_in_a_with_query_is_read_once() {
     let s = thousand();
     let twice = "with c as (select i from n sample (10 rows)) \
                  select count(*) from c a full join c b on a.i = b.i";
-    let end = "is not supported by snowmock yet";
-    errors(&s, &[(twice, "SNOWMOCK-0001", "0A000", end)]);
+    check(&s, twice, "COUNT(*)", &["10"]);
     let once = "with c as (select i from n sample (10 rows)) select count(*) k from c";
     check(&s, once, "K", &["10"]);
     let seeded = "with c as (select i from n sample (10) seed (7)) \

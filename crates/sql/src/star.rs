@@ -15,6 +15,56 @@ use sqlparser::ast::{
     TableFactor, TableWithJoins, UpdateTableFromKind, Visitor, VisitorMut,
     WildcardAdditionalOptions,
 };
+use sqlparser::dialect::SnowflakeDialect;
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
+
+/// Writes `{*}`, `{t.*}` and `{* EXCLUDE ...}` as `OBJECT_CONSTRUCT(...)`, which
+/// they stand for (recorded 2026-12-27). The added tokens stand where the braces
+/// do, so the text stays as typed.
+pub(crate) fn braced(tokens: &mut Vec<TokenWithSpan>) {
+    if !tokens.iter().any(|t| t.token == Token::LBrace) {
+        return;
+    }
+    // The tokens that are no space or comment.
+    let shown: Vec<usize> = (0..tokens.len())
+        .filter(|at| !matches!(tokens[*at].token, Token::Whitespace(_)))
+        .collect();
+    let token = |at: usize| shown.get(at).map(|at| &tokens[*at].token);
+    let mut places = Vec::new();
+    for open in 0..shown.len() {
+        if token(open) != Some(&Token::LBrace) {
+            continue;
+        }
+        let mut at = open + 1;
+        while matches!(token(at), Some(Token::Word(_))) && token(at + 1) == Some(&Token::Period) {
+            at += 2;
+        }
+        let option = |t: &Token| {
+            matches!(t, Token::Word(w)
+                if w.value.eq_ignore_ascii_case("exclude") || w.value.eq_ignore_ascii_case("ilike"))
+        };
+        if token(at) != Some(&Token::Mul)
+            || !token(at + 1).is_some_and(|t| *t == Token::RBrace || option(t))
+        {
+            continue;
+        }
+        // The `}` that closes, past the parentheses of an `EXCLUDE`.
+        if let Some(close) = (at + 1..shown.len()).find(|at| token(*at) == Some(&Token::RBrace)) {
+            places.push((shown[open], "OBJECT_CONSTRUCT("));
+            places.push((shown[close], ")"));
+        }
+    }
+    // From the back, so that the places before stay.
+    places.sort_unstable();
+    for (place, text) in places.into_iter().rev() {
+        let span = tokens[place].span;
+        let Ok(added) = Tokenizer::new(&SnowflakeDialect {}, text).tokenize() else {
+            continue;
+        };
+        let added = added.into_iter().map(|token| TokenWithSpan { token, span });
+        tokens.splice(place..=place, added);
+    }
+}
 
 /// What the names of the columns start with that snowmock adds to the query of
 /// a statement that changes rows (`merge.rs`).

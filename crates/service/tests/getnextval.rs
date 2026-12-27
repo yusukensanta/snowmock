@@ -183,14 +183,19 @@ fn what_it_refuses() {
 #[test]
 fn what_would_share_a_value_is_refused() {
     let s = Session::new();
-    for sql in [
-        "merge into l using table(getnextval(q)) s on l.x = 1 \
-         when matched then update set x = s.nextval",
-        "with c as (select s.nextval n from l, table(getnextval(q)) s) \
-         select * from c a join c b on a.n = b.n",
-    ] {
-        assert_eq!(s.error(sql).0, "SNOWMOCK-0001", "{sql}");
-    }
+    let merge = "merge into l using table(getnextval(q)) s on l.x = 1 \
+                 when matched then update set x = s.nextval \
+                 when not matched then insert (x) values (1)";
+    assert_eq!(s.error(merge).0, "SNOWMOCK-0001", "{merge}");
+    // A `WITH` query is computed once, so both places have its values (#895).
+    let twice = "with c as (select s.nextval n from l, table(getnextval(q)) s) \
+                 select * from c a join c b on a.n = b.n";
+    assert_eq!(s.rows(twice).len(), 3);
+    // Two queries of one name that don't see each other keep their own rows.
+    let siblings = "select x.k, y.k from \
+                    (with c as (select 1 k, random() r) select a.k from c a, c b) x, \
+                    (with c as (select 2 k, random() r) select a.k from c a, c b) y";
+    assert_eq!(s.rows(siblings), ["1 2"]);
     let once = "with c as (select s.nextval n from l, table(getnextval(q)) s) select n from c";
     assert_eq!(s.distinct(once), 3);
 }
@@ -272,4 +277,24 @@ fn a_source_of_update_and_delete() {
     assert_eq!(s.rows("select count(*), count(distinct x) from l"), ["3 1"]);
     s.rows("delete from l using table(getnextval(q)) s where s.nextval > 0");
     assert_eq!(s.rows("select count(*) from l"), ["0"]);
+}
+
+/// Every matched row has the one value, and one value is used (recorded 2026-12-27).
+#[test]
+fn it_is_a_source_of_a_merge_with_only_matched_clauses() {
+    for (source, column) in [
+        ("table(getnextval(q)) s", "s.nextval"),
+        ("table(getnextval(q))", "getnextval.nextval"),
+        ("table(getnextval(q)) s(v)", "s.v"),
+    ] {
+        let s = Session::new();
+        let sql = format!(
+            "merge into l using {source} on l.x < 3 \
+             when matched then update set x = {column} * 100"
+        );
+        s.run(&sql);
+        let rows = s.rows("select x from l order by x");
+        assert_eq!(rows, ["3", "100", "100"], "{sql}");
+        assert_eq!(s.rows("select q.nextval"), ["2"], "{sql}");
+    }
 }
