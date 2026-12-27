@@ -190,6 +190,11 @@ fn what_would_share_a_value_is_refused() {
     let twice = "with c as (select s.nextval n from l, table(getnextval(q)) s) \
                  select * from c a join c b on a.n = b.n";
     assert_eq!(s.rows(twice).len(), 3);
+    // Two queries of one name that don't see each other keep their own rows.
+    let siblings = "select x.k, y.k from \
+                    (with c as (select 1 k, random() r) select a.k from c a, c b) x, \
+                    (with c as (select 2 k, random() r) select a.k from c a, c b) y";
+    assert_eq!(s.rows(siblings), ["1 2"]);
     let once = "with c as (select s.nextval n from l, table(getnextval(q)) s) select n from c";
     assert_eq!(s.distinct(once), 3);
 }
