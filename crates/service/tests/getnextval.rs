@@ -183,15 +183,19 @@ fn what_it_refuses() {
 #[test]
 fn what_would_share_a_value_is_refused() {
     let s = Session::new();
-    for sql in [
-        "merge into l using table(getnextval(q)) s on l.x = 1 \
-         when matched then update set x = s.nextval \
-         when not matched then insert (x) values (1)",
-        "with c as (select s.nextval n from l, table(getnextval(q)) s) \
-         select * from c a join c b on a.n = b.n",
-    ] {
-        assert_eq!(s.error(sql).0, "SNOWMOCK-0001", "{sql}");
-    }
+    let merge = "merge into l using table(getnextval(q)) s on l.x = 1 \
+                 when matched then update set x = s.nextval \
+                 when not matched then insert (x) values (1)";
+    assert_eq!(s.error(merge).0, "SNOWMOCK-0001", "{merge}");
+    // A `WITH` query is computed once, so both places have its values (#895).
+    let twice = "with c as (select s.nextval n from l, table(getnextval(q)) s) \
+                 select * from c a join c b on a.n = b.n";
+    assert_eq!(s.rows(twice).len(), 3);
+    // Two queries of one name that don't see each other keep their own rows.
+    let siblings = "select x.k, y.k from \
+                    (with c as (select 1 k, random() r) select a.k from c a, c b) x, \
+                    (with c as (select 2 k, random() r) select a.k from c a, c b) y";
+    assert_eq!(s.rows(siblings), ["1 2"]);
     let once = "with c as (select s.nextval n from l, table(getnextval(q)) s) select n from c";
     assert_eq!(s.distinct(once), 3);
 }

@@ -112,6 +112,7 @@ pub use calls::{
     is_query_in_brackets, is_script, with_default_calls,
 };
 pub use cluster::{ClusterKey, KeyColumn, TableOptions};
+pub use computed_once::ONCE;
 pub use connect_by::PATH_FUNCTION;
 pub use ddl::duplicate_column;
 pub use ddl_text::{ddl_default, quoted_comment, view_head_comment, view_tail};
