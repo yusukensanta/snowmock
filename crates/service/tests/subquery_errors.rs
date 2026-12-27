@@ -179,6 +179,14 @@ fn a_correlated_exists_or_in_with_a_limit_is_refused() {
         let error = svc.execute(&token, &sql).err().map(|e| e.error.code);
         assert_eq!(error.as_deref(), Some("002031"), "{sql}");
     }
+}
+
+/// What runs beside those (#846).
+#[test]
+fn what_stays_out_of_the_outer_row_runs() {
+    let (svc, token) = session();
+    let eq = "from b where b.id = a.id";
+    let exists = |query: &str| format!("select id from a where exists ({query})");
     // `a` has the ids 1 and 2, `b` rows for 1 only.
     for sql in [
         "create view v as select id, y, sum(y) over () s from b",
