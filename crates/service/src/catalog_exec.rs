@@ -1219,6 +1219,9 @@ impl CatalogExec<'_> {
             properties.insert(typed::CHANGED_BY.into(), self.context.user.clone());
         }
         typed::normalize(&key.kind, &key.name, &mut properties)?;
+        if let Some(refers) = self.refers(&key.kind, definition.as_deref()) {
+            properties.insert(typed::REFERS.into(), refers);
+        }
         if key.kind == "WAREHOUSE" {
             // A new warehouse starts unless asked not to (metadata only:
             // no compute runs).
@@ -1248,6 +1251,21 @@ impl CatalogExec<'_> {
         }
         let shown = key.name;
         Ok(Self::created(created, &ty.display_name(), &shown))
+    }
+
+    /// [`typed::REFERS`] of a stream or task; `None` when a name can't be
+    /// completed, which `GET_DDL` then refuses.
+    fn refers(&self, kind: &str, definition: Option<&str>) -> Option<String> {
+        let names = match kind {
+            "STREAM" => vec![snowmock_sql::stream_source(definition?).ok()?.name],
+            "TASK" => snowmock_sql::task_clauses(definition?).ok()?.after,
+            _ => return None,
+        };
+        let full = names.iter().map(|name| {
+            let (d, s, n) = self.resolve_table(name, "CREATE").ok()?;
+            Some([d, s, n].join("\u{1f}"))
+        });
+        Some(full.collect::<Option<Vec<_>>>()?.join("\u{1e}"))
     }
 
     fn show_objects(

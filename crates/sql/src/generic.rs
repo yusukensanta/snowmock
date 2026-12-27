@@ -115,7 +115,7 @@ fn token_text(token: &Token) -> String {
 }
 
 impl<'a> Cursor<'a> {
-    fn new(all: &'a [Token], spans: &'a [Span], text: &'a str) -> Self {
+    pub(crate) fn new(all: &'a [Token], spans: &'a [Span], text: &'a str) -> Self {
         let idx = all
             .iter()
             .enumerate()
@@ -228,6 +228,17 @@ impl<'a> Cursor<'a> {
             [first, .., last] => self.all[*first..=*last].iter().map(token_text).collect(),
             [only] => token_text(&self.all[*only]),
         }
+    }
+
+    /// The text of the tokens from `from` up to `to`, exactly as written.
+    pub(crate) fn written_between(&self, from: usize, to: usize) -> String {
+        let span = |at: usize| self.idx.get(at).and_then(|&i| self.spans.get(i));
+        let (Some(first), Some(last)) = (span(from), to.checked_sub(1).and_then(span)) else {
+            return String::new();
+        };
+        let from = offset(self.text, first.start);
+        let to = offset(self.text, last.end);
+        self.text.get(from..to).unwrap_or_default().to_string()
     }
 
     /// The text from the current token to the last one, exactly as written:
@@ -976,9 +987,14 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             properties.insert(routine::PARAMETERS.to_string(), arguments.parameters);
             comment = comment.or(written);
         }
-        // A view's text is compiled again when it is read.
+        // A view's text is compiled again when it is read, and `GET_DDL` reads
+        // those of the others again.
+        let as_written = matches!(ty.name, "STREAM" | "TASK" | "PIPE");
+        if as_written {
+            properties.insert(typed::AS_WRITTEN.to_string(), "TRUE".to_string());
+        }
         let definition = (!c.done()).then(|| {
-            if ty.name == "VIEW" {
+            if ty.name == "VIEW" || as_written {
                 c.written_text()
             } else {
                 c.rest_text()

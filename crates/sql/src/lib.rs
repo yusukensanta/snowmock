@@ -80,6 +80,7 @@ pub mod stage;
 mod staged;
 mod staged_source;
 mod star;
+mod stored;
 mod transaction;
 mod types;
 mod unnamed;
@@ -140,6 +141,7 @@ pub use session_functions::{SessionCalls, default_session_calls, default_with_se
 pub use stage::first_word;
 pub use staged::{Keys, METADATA as STAGED_METADATA, StagedRead, keys_read};
 pub use star::is_own_column;
+pub use stored::{StreamSource, TaskClauses, pipe_body, stream_source, task_clauses};
 pub use types::sf_type as type_of;
 pub use unnamed::{is_hidden_alias, without_hidden};
 pub use variable::count_mismatch as variable_count_mismatch;

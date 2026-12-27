@@ -39,6 +39,10 @@ mod gate;
 mod get_ddl;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
+mod get_ddl_object_tests;
+mod get_ddl_objects;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod get_ddl_routine_tests;
 mod get_ddl_routines;
 #[cfg(test)]

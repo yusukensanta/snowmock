@@ -12,6 +12,7 @@ use snowmock_core::{SfError, SfResult};
 use snowmock_sql::{ddl_default, quoted_comment, view_tail};
 
 use crate::catalog_exec::CatalogExec;
+use crate::get_ddl_objects::{pipe_ddl, stream_ddl, task_ddl};
 use crate::get_ddl_routines::routine_ddl;
 
 /// The words that are quoted as names, as recorded.
@@ -83,7 +84,7 @@ const RESERVED: &[&str] = &[
 ];
 
 /// A name as a statement writes it.
-fn ident(name: &str) -> String {
+pub(crate) fn ident(name: &str) -> String {
     let mut chars = name.chars();
     let plain = chars
         .next()
@@ -133,7 +134,16 @@ fn parse_name(name: &str) -> Option<Vec<String>> {
 }
 
 /// The types of object that a schema's text has, tables aside.
-const WRITTEN: [&str; 5] = ["SEQUENCE", "VIEW", "FILE FORMAT", "FUNCTION", "PROCEDURE"];
+const WRITTEN: [&str; 8] = [
+    "SEQUENCE",
+    "VIEW",
+    "FILE FORMAT",
+    "FUNCTION",
+    "PROCEDURE",
+    "STREAM",
+    "PIPE",
+    "TASK",
+];
 
 /// Snowflake's types of object that `GET_DDL` knows and snowmock can't write.
 const UNSUPPORTED: &[&str] = &[
@@ -143,13 +153,10 @@ const UNSUPPORTED: &[&str] = &[
     "DYNAMIC_TABLE",
     "EVENT_TABLE",
     "INTEGRATION",
-    "PIPE",
     "POLICY",
     "SEMANTIC_VIEW",
-    "STREAM",
     "STREAMLIT",
     "TAG",
-    "TASK",
     "WAREHOUSE",
 ];
 
@@ -170,6 +177,9 @@ impl CatalogExec<'_> {
                 | "FILE_FORMAT"
                 | "FUNCTION"
                 | "PROCEDURE"
+                | "STREAM"
+                | "PIPE"
+                | "TASK"
         ) {
             return Err(SfError::new(
                 "001044",
@@ -211,6 +221,18 @@ impl CatalogExec<'_> {
                     "FILE_FORMAT" => match self.object_of("FILE FORMAT", at)? {
                         Some(o) => file_format_ddl(&o, full),
                         None => Err(does_not_exist("File format", &shown)),
+                    },
+                    "STREAM" => match self.object_of("STREAM", at)? {
+                        Some(o) => stream_ddl(&o, full),
+                        None => Err(does_not_exist("Stream", &shown)),
+                    },
+                    "TASK" => match self.object_of("TASK", at)? {
+                        Some(o) => task_ddl(&o, full),
+                        None => Err(does_not_exist("Task", &shown)),
+                    },
+                    "PIPE" => match self.object_of("PIPE", at)? {
+                        Some(o) => pipe_ddl(&o, full),
+                        None => Err(does_not_exist("Pipe", &shown)),
                     },
                     // Either word finds a table or a view.
                     other => {
@@ -272,9 +294,9 @@ impl CatalogExec<'_> {
         Ok(header + &schemas.join("\n"))
     }
 
-    /// Its sequences, tables, views, file formats, functions and procedures,
-    /// each by name, the temporary tables before the others. A stage is no part
-    /// of it.
+    /// Its sequences, tables, views, file formats, functions, procedures,
+    /// streams, pipes and tasks, each by name, the temporary tables before the
+    /// others. A stage is no part of it.
     fn schema_ddl(&mut self, database: &str, name: &str, full: bool) -> SfResult<String> {
         let shown = format!("{database}.{name}");
         let Some(schema) = self.store.schema(database, name)? else {
@@ -330,15 +352,22 @@ impl CatalogExec<'_> {
             out.push('\n');
             out.push_str(&file_format_ddl(format, full)?);
         }
-        for kind in ["FUNCTION", "PROCEDURE"] {
-            let mut routines = self.store.objects(kind, Some(database), Some(name))?;
-            routines.sort_by(|a, b| {
+        // Those that are written by name; overloads by their argument types.
+        for kind in ["FUNCTION", "PROCEDURE", "STREAM", "PIPE", "TASK"] {
+            let mut objects = self.store.objects(kind, Some(database), Some(name))?;
+            objects.sort_by(|a, b| {
                 let key = |o: &CatalogObject| (o.key.name.clone(), o.key.signature.clone());
                 key(a).cmp(&key(b))
             });
-            for routine in &routines {
+            for object in &objects {
+                let ddl = match kind {
+                    "STREAM" => stream_ddl(object, full)?,
+                    "PIPE" => pipe_ddl(object, full)?,
+                    "TASK" => task_ddl(object, full)?,
+                    _ => routine_ddl(object, full)?,
+                };
                 out.push('\n');
-                out.push_str(&routine_ddl(routine, full)?);
+                out.push_str(&ddl);
             }
         }
         Ok(out)
