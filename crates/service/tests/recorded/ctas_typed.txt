@@ -238,8 +238,6 @@ incompatible types: [VARCHAR(16777216)] and [VARIANT]
 
 > create or replace table tn (a array) as select '[1]' as x
 ok
-snowmock: ERR 1010 42846 SQL compilation error:
-incompatible types: [VARCHAR(3)] and [ARRAY]
 
 > create or replace table tn (a int, a int, primary key (zz)) as select 1, 2
 ERR 904 42000 SQL compilation error: error line 1 at position 55

@@ -802,6 +802,7 @@ mod tests {
             table: "T".into(),
             columns: cells.iter().map(|(ty, _, _)| column(*ty)).collect(),
             defines: false,
+            constants: Vec::new(),
         };
         let values: Vec<ArrayRef> = cells.iter().map(|(_, v, _)| Arc::clone(v)).collect();
         let texts: Vec<&str> = cells.iter().map(|(_, _, text)| *text).collect();

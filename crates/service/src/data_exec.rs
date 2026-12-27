@@ -1102,18 +1102,7 @@ impl CatalogExec<'_> {
             ));
         }
         if has_types {
-            // A name of the list without a type has the query's (recorded).
-            for (column, described) in table.columns.iter_mut().zip(described) {
-                if untyped.contains(&column.name) {
-                    let comment = column.comment.take();
-                    *column = ColumnDef {
-                        comment,
-                        // A primary key of the table has set it already.
-                        nullable: column.nullable,
-                        ..ColumnDef::new(column.name.clone(), stored_type(described.ty))
-                    };
-                }
-            }
+            type_untyped(&mut table.columns, described, &untyped);
         } else {
             table.columns = named_columns(described, &names)?;
         }
@@ -1616,6 +1605,22 @@ pub(crate) enum Rows<'a> {
 impl Rows<'_> {
     const fn replace(&self) -> bool {
         matches!(self, Self::Replace)
+    }
+}
+
+/// Gives each name of a list without a type the type of the query's column
+/// (recorded 2026-12-27).
+fn type_untyped(columns: &mut [ColumnDef], described: Vec<ResultColumn>, untyped: &[String]) {
+    for (column, described) in columns.iter_mut().zip(described) {
+        if untyped.contains(&column.name) {
+            let comment = column.comment.take();
+            *column = ColumnDef {
+                comment,
+                // A primary key of the table has set it already.
+                nullable: column.nullable,
+                ..ColumnDef::new(column.name.clone(), stored_type(described.ty))
+            };
+        }
     }
 }
 
