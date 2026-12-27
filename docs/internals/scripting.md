@@ -110,7 +110,6 @@ References: [CALL](https://docs.snowflake.com/en/sql-reference/sql/call), [Store
 - **What only the call refuses**, with `SNOWMOCK-0001`: `EXECUTE AS RESTRICTED CALLER`, a return type that snowmock doesn't have (`GEOGRAPHY`, `VECTOR`, `ARRAY(INT)`), a procedure declared in a block.
 - `CALL IDENTIFIER('a b')()` and `IDENTIFIER('')` are `001003` here and `000904` on Snowflake. A bare name in the brackets is a syntax error on both, at another place.
 - **A procedure that an earlier version stored** runs with the rights of its owner, whatever it was created with: that version didn't keep `EXECUTE AS`. Create it again.
-- `RETURNS TABLE (…)` converts each value whose type changes with a query of its own: thousands of rows take seconds.
 - A procedure that returns a `VARCHAR` gives a text; on Snowflake `RETURN SQLROWCOUNT` and `RETURN (SELECT COUNT(*) …)` keep the type of a number.
 - Privileges aren't checked, as nowhere else ([grants](grants.md)).
 - **No handler takes a `SNOWMOCK-…` error**, not even `OTHER`: the block would otherwise go on as if Snowflake had failed.
