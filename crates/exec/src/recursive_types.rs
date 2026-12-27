@@ -21,7 +21,7 @@
 use std::sync::Arc;
 
 use arrow::datatypes::Field;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema};
 use datafusion::error::Result;
 use datafusion::logical_expr::{
@@ -30,6 +30,7 @@ use datafusion::logical_expr::{
 use snowmock_core::types::MAX_BINARY_LENGTH;
 
 use crate::sized;
+use crate::text_lengths;
 use crate::widths::{self, Rule, Width};
 
 /// `query` with its columns' lengths and nullability as Snowflake has them.
@@ -89,6 +90,13 @@ fn settle(query: &RecursiveQuery) -> Result<Vec<CteColumn>> {
     let mut rounds = ROUNDS;
     loop {
         let step = as_if(&query.recursive_term, &query.name, anchor, &columns)?;
+        // So that `LEFT(s, 2)` and the like have a length of their own. Not
+        // with `LOWER`, which can be longer than its argument (`'İ'`).
+        let step = if lowers(&step)? {
+            step
+        } else {
+            text_lengths::with_lengths(step)?
+        };
         let next: Vec<CteColumn> = columns
             .iter()
             .zip(step.schema().fields())
@@ -125,6 +133,19 @@ fn settle(query: &RecursiveQuery) -> Result<Vec<CteColumn>> {
             next
         };
     }
+}
+
+/// Whether `step` calls `LOWER` anywhere.
+fn lowers(step: &LogicalPlan) -> Result<bool> {
+    let lower = |e: &Expr| Ok(matches!(e, Expr::ScalarFunction(f) if f.name() == "lower"));
+    step.exists(|node| {
+        let mut found = false;
+        node.apply_expressions(|e| {
+            found |= e.exists(lower)?;
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(found)
+    })
 }
 
 /// Whether column `i` of the step is `NULL` itself (the engine gives it the
