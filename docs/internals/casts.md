@@ -246,6 +246,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 
 ## Differences
 
+- `COALESCE`, `NVL`, `NVL2`, `CASE`, `IFF`, `GREATEST` and `LEAST` over a `VALUES` column of constants are still `VARCHAR(16777216)`: they are typed before the list has its length (#291). `LOWER` of such a column has the column's length, so a `CREATE TABLE … AS SELECT LOWER(…)` of a value that grows (`'İ'`) is `100078`; what Snowflake does there isn't recorded.
 - **A path into a stored column** (above): where Snowflake's exemption from the length check ends was recorded for the shapes named there only.
 - Some pairs that Snowflake compares are `SNOWMOCK-0001`, such as a boolean and a number, or a boolean and a string in a `FULL JOIN … USING`. Where arithmetic or a `CASE` is one side, or what a scalar subquery gives, of a comparison that Snowflake refuses, snowmock can give a result; `IN` and `BETWEEN` over `OBJECT` or `ARRAY` fail with `SNOWMOCK-0001`.
 

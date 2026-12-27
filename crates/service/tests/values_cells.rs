@@ -433,6 +433,52 @@ fn a_column_of_constants_has_its_longest_length() {
         ]
     );
     run(&format!("create table d.public.v as select * from {list}"));
-    let error = svc.execute(&token, "insert into d.public.v (column1) values ('abcd')");
-    assert_eq!(error.unwrap_err().error.code, "100078");
+    let types: Vec<Value> = run("describe table d.public.v")
+        .rows
+        .into_iter()
+        .map(|row| row[1].clone())
+        .collect();
+    let text = |t: &str| Value::Text(t.into());
+    assert_eq!(
+        types,
+        [text("VARCHAR(3)"), text("BINARY(2)"), text("VARCHAR(2)")]
+    );
+    // The codes and texts are Snowflake's.
+    for (sql, code, column, what) in [
+        (
+            "insert into d.public.v (column1) values ('abcd')",
+            "100078",
+            "COLUMN1",
+            "String 'abcd' is too long and would be truncated",
+        ),
+        (
+            "insert into d.public.v (column1) select 'abcd'",
+            "100078",
+            "COLUMN1",
+            "String 'abcd' is too long and would be truncated",
+        ),
+        (
+            "insert into d.public.v (column2) select x'010203'",
+            "100145",
+            "COLUMN2",
+            "Binary value '010203' is too long and would be truncated",
+        ),
+        (
+            "update d.public.v set column1 = 'abcd'",
+            "100078",
+            "COLUMN1",
+            "String 'abcd' is too long and would be truncated",
+        ),
+    ] {
+        let error = svc.execute(&token, sql).unwrap_err().error;
+        let message = format!(
+            "DML operation to table D.PUBLIC.V failed on column {column} with error: {what}"
+        );
+        assert_eq!(
+            (error.code.as_str(), error.sqlstate.as_str()),
+            (code, "22000"),
+            "{sql}"
+        );
+        assert_eq!(error.message, message, "{sql}");
+    }
 }
