@@ -335,6 +335,7 @@ fn grouped(aggregate: Aggregate) -> Result<Transformed<LogicalPlan>> {
         .iter()
         .any(|key| matches!(key, Expr::GroupingSet(_)));
     let null = lit(ScalarValue::try_from(&crate::timestamp_tz::struct_type())?);
+    let tag = Arc::new(widths::tag_function());
     let mut columns = Vec::with_capacity(names.len());
     for (i, (qualifier, name)) in names.iter().enumerate() {
         // The engine's own column, which nothing above reads.
@@ -346,11 +347,13 @@ fn grouped(aggregate: Aggregate) -> Result<Transformed<LogicalPlan>> {
             let first = inner_columns[names.len() + n].clone();
             // A subtotal's row has no value of the key.
             from = if sets {
-                Expr::Case(Case::new(
+                let case = Expr::Case(Case::new(
                     None,
                     vec![(Box::new(from.is_null()), Box::new(null.clone()))],
                     Some(Box::new(first)),
-                ))
+                ));
+                // The `NULL` has no scale, and a `CASE` hands none on.
+                format_funcs::tag(&tag, case, Some(Width::of_expr(&keys[i], &schema)?))
             } else {
                 first
             };
