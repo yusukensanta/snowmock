@@ -1396,6 +1396,7 @@ pub(crate) fn merge(mut statement: Statement, sql: &str) -> SfResult<Compiled> {
             "MERGE with anything but INTO, USING, ON and WHEN clauses",
         ));
     }
+    let source = crate::getnextval::as_subquery(&source)?.unwrap_or(source);
     let mut sources = vec![TableWithJoins {
         relation: source,
         joins: Vec::new(),
