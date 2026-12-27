@@ -1,5 +1,7 @@
 """The usual DataFrame work of Snowpark (#870)."""
 
+import datetime
+import json
 from decimal import Decimal
 
 import pandas as pd
@@ -167,3 +169,37 @@ def test_read_parquet_with_a_pattern_over_files_that_differ(session, tmp_path):
     frame = session.read.option("PATTERN", ".*a[.]parquet").parquet("@st/dir/")
     assert frame.columns == ['$1']
     assert [r[0] for r in frame.collect()] == ['{\n  "id": 1\n}']
+
+
+def test_read_a_csv_without_a_schema(session, tmp_path):
+    (tmp_path / "a.csv").write_text("id,name,day,price\n1,ada,2026-01-02,1.5\n2,bob,,10.25\n")
+    session.sql("create stage st").collect()
+    session.file.put(str(tmp_path / "a.csv"), "@st")
+
+    frame = session.read.option("PARSE_HEADER", True).csv("@st/a.csv")
+    assert [f.name for f in frame.schema.fields] == ['"id"', '"name"', '"day"', '"price"']
+    assert [tuple(row) for row in frame.sort('"id"').collect()] == [
+        (1, "ada", datetime.date(2026, 1, 2), Decimal("1.50")),
+        (2, "bob", None, Decimal("10.25")),
+    ]
+
+    # Without the header its line is data, which makes every column text.
+    plain = session.read.csv("@st/a.csv")
+    assert [f.name for f in plain.schema.fields] == ['"c1"', '"c2"', '"c3"', '"c4"']
+    assert plain.count() == 3
+
+
+def test_read_json_with_an_inferred_schema(session, tmp_path):
+    (tmp_path / "a.json").write_text(
+        '{"id": 1, "full name": "ada", "tags": ["x"], "at": "2026-01-02 03:04:05"}\n'
+        '{"id": 2, "ok": true}\n'
+    )
+    session.sql("create stage st").collect()
+    session.file.put(str(tmp_path / "a.json"), "@st")
+
+    frame = session.read.option("INFER_SCHEMA", True).json("@st/a.json")
+    rows = {row["id"]: row for row in frame.collect()}
+    assert rows[1]["full name"] == "ada"
+    assert rows[1]["at"] == datetime.datetime(2026, 1, 2, 3, 4, 5)
+    assert rows[1]["ok"] is None and rows[2]["ok"] is True
+    assert json.loads(rows[1]["tags"]) == ["x"]

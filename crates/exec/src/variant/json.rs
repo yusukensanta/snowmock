@@ -122,6 +122,14 @@ struct Parser<'a> {
     duplicates: Duplicates,
     /// Whether the text is one that [`Json::stored`] wrote.
     stored: bool,
+    /// Whether numbers are kept as written ([`records_as_written`]).
+    written: bool,
+}
+
+/// What [`records_as_written`] puts where a number is that it can't tell the
+/// type of: a value that no file holds, and that an object keeps.
+fn unread() -> Json {
+    Json::Typed(Typed::Binary(Vec::new()))
 }
 
 /// Whether `c` separates tokens.
@@ -261,6 +269,9 @@ impl Parser<'_> {
             }
         };
         self.pos = end;
+        if self.written && matches!(value, Json::Number(_)) {
+            return Ok(unread());
+        }
         Ok(value)
     }
 
@@ -278,7 +289,8 @@ impl Parser<'_> {
                 }
             }
         } else if self.rest().starts_with("0x") || self.rest().starts_with("0X") {
-            return self.hexadecimal();
+            let value = self.hexadecimal()?;
+            return Ok(if self.written { unread() } else { value });
         }
         let start = self.pos;
         let digits = |from: usize| self.run(from, |c| c.is_ascii_digit());
@@ -314,7 +326,15 @@ impl Parser<'_> {
             .then(|| Number::exact(text, negative))
             .flatten();
         if let Some(number) = exact {
-            return Ok(Json::Number(number));
+            return Ok(Json::Number(if self.written {
+                number.padded(text)
+            } else {
+                number
+            }));
+        }
+        // Too many digits for an exact number: not an exponent's double.
+        if self.written && mantissa == end {
+            return Ok(unread());
         }
         // `.e5` is 0.
         let v: f64 = format!("0{text}")
@@ -628,6 +648,7 @@ pub fn parse(text: &str, duplicates: Duplicates) -> Result<Option<Json>, SfError
         pos: 0,
         duplicates,
         stored: false,
+        written: false,
     }
     .document()?;
     Ok((value != Json::Undefined).then_some(value))
@@ -667,7 +688,7 @@ enum Outer {
 pub(super) fn read_values(
     text: &str,
     duplicates: Duplicates,
-    strip: bool,
+    (strip, written): (bool, bool),
     found: &mut dyn FnMut(Result<Json, BrokenFile>, usize) -> bool,
 ) {
     let mut parser = Parser {
@@ -675,6 +696,7 @@ pub(super) fn read_values(
         pos: 0,
         duplicates,
         stored: false,
+        written,
     };
     // The parser has the text behind the last error, which starts in line
     // `line` behind `taken` bytes of it: a file of errors is read once.
@@ -833,7 +855,31 @@ fn behind_string(text: &str, from: usize) -> usize {
 /// [`BrokenFile`] for the first value that is not JSON.
 pub fn records(text: &str, duplicates: Duplicates, strip: bool) -> Result<Vec<Json>, BrokenFile> {
     let (mut values, mut broken) = (Vec::new(), None);
-    read_values(text, duplicates, strip, &mut |value, _| {
+    read_values(text, duplicates, (strip, false), &mut |value, _| {
+        match value {
+            Ok(value) => values.push(value),
+            Err(e) => broken = Some(e),
+        }
+        broken.is_none()
+    });
+    broken.map_or(Ok(values), Err)
+}
+
+/// [`records`] for `INFER_SCHEMA`, which reads the type of a number from how
+/// it is written: an exact number keeps the zeros at the end of its fraction.
+/// A number whose type Snowflake gives isn't recorded (`NaN`, `Infinity`,
+/// `0x1F`, more digits than an exact number has) is a [`Json::Typed`], which
+/// no file holds.
+///
+/// # Errors
+/// As [`records`].
+pub fn records_as_written(
+    text: &str,
+    duplicates: Duplicates,
+    strip: bool,
+) -> Result<Vec<Json>, BrokenFile> {
+    let (mut values, mut broken) = (Vec::new(), None);
+    read_values(text, duplicates, (strip, true), &mut |value, _| {
         match value {
             Ok(value) => values.push(value),
             Err(e) => broken = Some(e),
@@ -863,7 +909,7 @@ pub fn records_all(text: &str, duplicates: Duplicates, strip: bool) -> Readable<
         broken: 0,
     };
     let mut row = 0;
-    read_values(text, duplicates, strip, &mut |value, _| {
+    read_values(text, duplicates, (strip, false), &mut |value, _| {
         row += 1;
         match value {
             Ok(value) => all.values.push((row, value)),
@@ -881,7 +927,7 @@ pub fn records_all(text: &str, duplicates: Duplicates, strip: bool) -> Readable<
 #[must_use]
 pub fn every_broken(text: &str, duplicates: Duplicates, strip: bool) -> Vec<BrokenFile> {
     let mut all = Vec::new();
-    read_values(text, duplicates, strip, &mut |value, _| {
+    read_values(text, duplicates, (strip, false), &mut |value, _| {
         all.extend(value.err());
         true
     });
@@ -909,7 +955,7 @@ pub enum Shape {
 #[must_use]
 pub fn shapes(text: &str, duplicates: Duplicates, strip: bool) -> Vec<(Shape, usize)> {
     let mut all = Vec::new();
-    read_values(text, duplicates, strip, &mut |value, end| {
+    read_values(text, duplicates, (strip, false), &mut |value, end| {
         all.push(match value {
             Ok(Json::Object(_)) => (Shape::Object, end),
             Ok(Json::Array(_)) => (Shape::Array, end),
@@ -933,6 +979,7 @@ pub fn read(text: &str) -> Result<Json, SfError> {
         pos: 0,
         duplicates: Duplicates::KeepLast,
         stored: true,
+        written: false,
     }
     .document()
     .map_err(|e| SfError::internal(format!("stored VARIANT is not canonical: {}", e.reason)))
@@ -1053,6 +1100,26 @@ impl Number {
         let digits = format!("{}0{whole}{places}", if negative { "-" } else { "" });
         let unscaled = digits.parse().ok()?;
         Some(Self::Fixed { unscaled, scale })
+    }
+
+    /// This number with the digits after the point that `text` has, where
+    /// they fit; [`Self::exact`] drops the zeros at their end.
+    fn padded(self, text: &str) -> Self {
+        let Self::Fixed { unscaled, scale } = self else {
+            return self;
+        };
+        let written = text.split_once('.').map_or(0, |(_, places)| places.len());
+        u8::try_from(written)
+            .ok()
+            .and_then(|written| {
+                let zeros = 10_i128.checked_pow(written.checked_sub(scale)?.into())?;
+                let unscaled = unscaled.checked_mul(zeros)?;
+                Some(Self::Fixed {
+                    unscaled,
+                    scale: written,
+                })
+            })
+            .unwrap_or(self)
     }
 
     /// An exact number without the trailing zeros of its fraction.
