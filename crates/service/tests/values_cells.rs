@@ -95,10 +95,28 @@ fn a_subquery_as_a_cell() {
     let (svc, token) = session();
     let sql = "select column1 from values ((select max(column1) from values (1), (2))), (5)";
     assert_eq!(run(&svc, &token, sql), "002014");
-    assert_eq!(
-        run(&svc, &token, "select column1 from values ((select 1))"),
-        "SNOWMOCK-0001"
-    );
+    let one = "select column1 from values ((select max(column1) from values (1), (2)))";
+    assert_eq!(run(&svc, &token, one), "Number { unscaled: 2, scale: 0 }");
+    for sql in [
+        "select column1 from values ((select 1)) union all select 2 order by 1",
+        "select 2 union all select column1 from values ((select 1)) order by 1",
+    ] {
+        assert!(!run(&svc, &token, sql).starts_with("SNOWMOCK"), "{sql}");
+    }
+    // What a list doesn't take, a `SELECT` of the row must not either.
+    for cells in [
+        "(count(*), (select 1))",
+        "(sum(1), (select 2))",
+        "(row_number() over (order by 1), (select 2))",
+        "((select 1), column1)",
+    ] {
+        let sql = format!("select * from values {cells}");
+        let failed = run(&svc, &token, &sql);
+        assert!(
+            failed.starts_with("SNOWMOCK") || failed.starts_with('0'),
+            "{sql}: {failed}"
+        );
+    }
 }
 
 /// A decimal beside a `FLOAT` in a set operation or a `VALUES` list makes a
