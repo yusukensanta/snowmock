@@ -209,7 +209,7 @@ pub use insert_multi::{HeldRows, IntoTarget, IntoWritten};
 pub use merge::{Merge, MergeAction, Merged};
 pub use probe::ArgumentTypes;
 pub use sequence::Sequences;
-pub use session_formats::{OWN_TEXT, SessionFormats, Texts};
+pub use session_formats::{FileOutput, OWN_TEXT, SessionFormats, Texts};
 pub use table::ScanStats;
 use table::{ScanCounter, SnowTable};
 
