@@ -122,6 +122,7 @@ fn listed() -> &'static HashSet<String> {
 pub fn is_function(name: &str) -> bool {
     listed().contains(name)
         || PARTLY_LISTED.contains(&name)
+        || crate::aggregates::canonical(name).is_some()
         // Calls that snowmock writes.
         || name.starts_with("snowmock_")
 }

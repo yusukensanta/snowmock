@@ -278,6 +278,7 @@ macro_rules! recorded {
 }
 
 recorded! {
+    aggregate_names
     mixed_conditionals
     lag_lead_mixed_defaults
     mixed_types_in_conditionals
