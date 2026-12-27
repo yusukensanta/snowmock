@@ -43,7 +43,12 @@ pub(crate) struct SetTypes<'a> {
     /// The columns that are converted, by the number of the chain; `None` while
     /// the text is the statement's own.
     columns: Option<BTreeMap<usize, Vec<BranchColumn>>>,
+    /// How often it couldn't be planned.
+    errors: usize,
 }
+
+/// How many errors of one statement are looked into.
+const MOST_ERRORS: usize = 6;
 
 impl<'a> SetTypes<'a> {
     pub(crate) fn new(sql: &'a str) -> Self {
@@ -51,12 +56,17 @@ impl<'a> SetTypes<'a> {
             sql,
             text: sql.to_string(),
             columns: None,
+            errors: 0,
         }
     }
 
-    /// Whether the text is still the statement's own.
-    pub(crate) fn untouched(&self) -> bool {
-        self.columns.is_none()
+    /// Whether `error` may come from the type of a set operation, and it is worth to look
+    /// for one again: each look plans all of them.
+    fn may_retry(&mut self, error: &SfError) -> bool {
+        // An unknown column, table or function.
+        let unknown = ["000904", "002003", "002139"].contains(&error.code.as_str());
+        self.errors += 1;
+        !unknown && self.errors <= MOST_ERRORS
     }
 
     /// Changes the text for the chains of `found`: the first time it only marks
@@ -99,10 +109,22 @@ impl<'a> SetTypes<'a> {
     }
 
     /// What reads a set operation can fail for the type of its first branch
-    /// before there is a plan to see that in, so each is planned alone. Whether
-    /// there is a new text to plan.
-    pub(crate) async fn after_error(&mut self, ctx: &SessionContext) -> bool {
-        let queries = wrap_first_branches(self.sql, &BTreeMap::new())
+    /// before there is a plan to see that in, so each is planned alone, as far as it
+    /// is converted. Whether there is a new text to plan. `first` is the error of the
+    /// statement as it was written.
+    pub(crate) async fn after_error(
+        &mut self,
+        ctx: &SessionContext,
+        error: SfError,
+        first: &mut Option<SfError>,
+    ) -> bool {
+        let retry = self.may_retry(&error);
+        first.get_or_insert(error);
+        if !retry {
+            return false;
+        }
+        let known = self.columns.clone().unwrap_or_default();
+        let queries = wrap_first_branches(self.sql, &known)
             .map(|marked| set_operation_queries(&marked))
             .unwrap_or_default();
         let mut found = Vec::new();
@@ -130,12 +152,12 @@ impl<'a> SetTypes<'a> {
             return Ok(true);
         }
         // The branch is then converted in the plan, which is right as long as
-        // nothing computes with it. The engine finds the other timestamps' types itself.
+        // nothing computes with it.
         if tz_sets::passed_on(plan)? {
             return Ok(false);
         }
         Err(DataFusionError::External(Box::new(SfError::not_supported(
-            "computing with a set operation whose first branch is not the TIMESTAMP_TZ that \
+            "computing with a set operation whose first branch is not the timestamp that \
              it is and doesn't name its columns",
         ))))
     }

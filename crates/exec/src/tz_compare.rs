@@ -15,7 +15,7 @@
 //! `GREATEST`, `LEAST`, `MIN` and `MAX` compare the instant and then the offset,
 //! which differs only in which of two equal instants comes back.
 
-use crate::typing::TypeOf as _;
+use crate::typing::{IsBytes as _, TypeOf as _};
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
@@ -33,7 +33,7 @@ use datafusion::logical_expr::{
 };
 
 use crate::format_funcs::{self, scale_of};
-use crate::instants::{is_ntz_or_ltz, is_temporal, ltz_type};
+use crate::instants::{Stamp, is_ntz_or_ltz, is_temporal, ltz_type};
 use crate::ltz::{input_schema, keys_as_positions, map_named, positions_as_keys};
 use crate::outer_refs;
 use crate::timestamp_tz::{self, is_timestamp_tz};
@@ -503,8 +503,8 @@ impl Planner {
     }
 }
 
-/// The functions of text that read a `TIMESTAMP_TZ` as its text (recorded 2026-12-27,
-/// #918).
+/// The functions of text that read a timestamp as its text (recorded 2026-12-27, #918).
+/// For a `TIMESTAMP_NTZ` and `TIMESTAMP_LTZ` there are others ([`crate::stamp_guard`]).
 const TEXT_FUNCTIONS: [&str; 6] = [
     "upper",
     "lower",
@@ -514,14 +514,15 @@ const TEXT_FUNCTIONS: [&str; 6] = [
     "character_length",
 ];
 
-/// `expr` as the text that a cast to `VARCHAR` makes of it, if it is a
-/// `TIMESTAMP_TZ`. Whether it is one.
+/// `expr` as the text that a cast to `VARCHAR` makes of it, if it is a timestamp.
+/// Whether it is one.
 fn text(expr: &mut Expr, schema: &DFSchema) -> bool {
-    let tz = is_tz(expr, schema);
-    if tz {
+    let stamp = |ty: DataType| Stamp::of(&ty).is_some();
+    let is_one = expr.type_of(schema).is_ok_and(stamp);
+    if is_one {
         *expr = Expr::Cast(Cast::new(Box::new(std::mem::take(expr)), DataType::Utf8));
     }
-    tz
+    is_one
 }
 
 impl ExprPlanner for Planner {
@@ -565,7 +566,14 @@ impl ExprPlanner for Planner {
         if expr.op == ast::BinaryOperator::StringConcat {
             // A chain is a string already, and asking for its type takes longer
             // the longer it is (#342).
+            let bytes = |e: &Expr| e.type_of(schema).is_ok_and(|t| t.is_bytes());
+            if bytes(&expr.right) {
+                return Ok(PlannerResult::Original(expr));
+            }
             if !concat::is_chain(&expr.left) {
+                if bytes(&expr.left) {
+                    return Ok(PlannerResult::Original(expr));
+                }
                 text(&mut expr.left, schema);
             }
             text(&mut expr.right, schema);

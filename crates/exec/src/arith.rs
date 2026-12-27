@@ -31,14 +31,14 @@
 //! Dividing by zero fails with `100051`; a result too large for the engine's
 //! 128-bit decimals with `100046`.
 
-use crate::instants::is_ntz_or_ltz;
+use crate::instants::{engines_type, is_ntz_or_ltz};
 use crate::typing::TypeOf as _;
 use std::cmp::{max, min};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
 use crate::cast::numeric_not_recognized;
-use crate::{arith_chains, domains, iff, int_args, timestamp_tz};
+use crate::{arith_chains, domains, iff, int_args, ltz, timestamp_tz};
 use arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, Decimal128Builder};
 use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, i256};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
@@ -307,6 +307,9 @@ impl ExprPlanner for Planner {
         let Some(op) = Op::of(&expr.op) else {
             return Ok(PlannerResult::Original(expr));
         };
+        if let Some(planned) = elapsed(op, &expr.left, &expr.right, schema)? {
+            return Ok(PlannerResult::Planned(planned));
+        }
         Ok(match self.plan(op, expr.left, expr.right, schema)? {
             Planned::Done(planned) => PlannerResult::Planned(planned),
             Planned::Engine(left, right) => PlannerResult::Original(RawBinaryExpr {
@@ -400,6 +403,37 @@ fn check_dates(op: Op, left: &Expr, right: &Expr, schema: &DFSchema) -> Result<(
             iff::type_name(right, schema)?
         ),
     )))
+}
+
+/// The time between two timestamps, and a timestamp that much later or earlier, as the
+/// engine computes them with timestamps of its own. A `TIMESTAMP_LTZ` minus a
+/// `TIMESTAMP_NTZ` is the time between two instants (recorded 2026-12-27).
+fn elapsed(op: Op, left: &Expr, right: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
+    let operator = match op {
+        Op::Add => Operator::Plus,
+        Op::Subtract => Operator::Minus,
+        _ => return Ok(None),
+    };
+    let (Ok(l), Ok(r)) = (left.type_of(schema), right.type_of(schema)) else {
+        return Ok(None);
+    };
+    let time = |ty: &DataType| matches!(ty, DataType::Duration(_));
+    let engines = |value: &Expr, ty: &DataType| Some(ltz::plain(value.clone(), engines_type(ty)?));
+    if op == Op::Subtract && engines_type(&l).is_some() && engines_type(&r).is_some() {
+        let (mut left, mut right) = (left.clone(), right.clone());
+        ltz::to_highest(&mut [&mut left, &mut right], schema)?;
+        let sides = engines(&left, &left.type_of(schema)?);
+        let sides = sides.zip(engines(&right, &right.type_of(schema)?));
+        return Ok(sides.map(|(left, right)| binary_expr(left, operator, right)));
+    }
+    Ok(if time(&r) {
+        engines(left, &l).map(|left| (binary_expr(left, operator, right.clone()), l))
+    } else if time(&l) && op == Op::Add {
+        engines(right, &r).map(|right| (binary_expr(left.clone(), operator, right), r))
+    } else {
+        None
+    }
+    .map(|(sum, ty)| ltz::plain(sum, ty)))
 }
 
 /// A `DATE` plus or minus a number is that many days later or earlier, the

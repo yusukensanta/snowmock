@@ -1,6 +1,6 @@
 # ADR 0016: Timestamps are 16 bytes of nanoseconds, so that every year fits
 
-Status: accepted (2026-12-27); the steps start after the release of 0.15.0 (#973)
+Status: accepted (2026-12-27); steps 1 to 5 are done, and of step 6 the types in the engine, still with the old range (#973)
 
 ## Context
 

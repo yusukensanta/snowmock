@@ -1855,10 +1855,9 @@ fn functions_read_floats_and_times_as_text() {
         ("regexp_instr('10:00:01'::time, '1', 2)", "8"),
     ];
     values(&session, "", &cases);
-    // Its text would be the engine's.
+    // Recorded 2026-12-27.
     let zoned = "select position('1', '2026-01-01 10:00:00'::timestamp_ltz)";
-    let error = column(&session, zoned).unwrap_err();
-    assert_eq!(error.code.as_str(), "SNOWMOCK-0001");
+    assert_eq!(column(&session, zoned).unwrap(), "7");
 }
 
 /// Snowflake has no lazy repetition: `a*?` is `(a*)?`. Recorded on 2026-12-26.

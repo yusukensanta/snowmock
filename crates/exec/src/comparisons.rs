@@ -297,8 +297,18 @@ pub(crate) fn meet(
     if date_compare::pair((&mut *left, op, &mut *right), schema, time_zone)? {
         return Ok(true);
     }
-    let held = ltz::hold_texts(&mut [&mut *left, &mut *right], schema, time_zone)?;
-    Ok(ltz::to_highest(&mut [left, right], schema)? || held)
+    let (Expr::ScalarFunction(a), Expr::ScalarFunction(b)) = (&mut *left, &mut *right) else {
+        return ltz::meet(&mut [left, right], schema, time_zone);
+    };
+    // Two rows, value by value.
+    if [&a, &b].iter().any(|f| f.func.name() != "struct") || a.args.len() != b.args.len() {
+        return ltz::meet(&mut [left, right], schema, time_zone);
+    }
+    let mut changed = false;
+    for (a, b) in a.args.iter_mut().zip(&mut b.args) {
+        changed |= ltz::meet(&mut [a, b], schema, time_zone)?;
+    }
+    Ok(changed)
 }
 
 impl ExprPlanner for Planner {

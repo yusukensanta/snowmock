@@ -184,7 +184,7 @@ impl Engine {
                     )));
                 }
                 if let Some(batch) = batch {
-                    merged.partitions = storage.write(&batch).await?;
+                    merged.partitions = storage.write(&crate::wide_files::stored(&batch)?).await?;
                 }
                 merged.scan = counter.stats();
                 Ok(merged)

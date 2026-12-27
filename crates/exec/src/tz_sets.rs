@@ -85,6 +85,8 @@ fn marked(plan: &LogicalPlan) -> Option<usize> {
                 .table()
                 .strip_prefix(snowmock_sql::FIRST_BRANCH)
                 .and_then(|number| number.parse().ok()),
+            // The planner names the columns of a `WITH RECURSIVE` table so.
+            LogicalPlan::Projection(_) => marked(&projection.input),
             _ => None,
         },
         LogicalPlan::SubqueryAlias(alias) => {
@@ -110,14 +112,10 @@ pub(crate) fn rank(call: &str) -> u8 {
     }
 }
 
-/// Whether what is above each set operation that [`mistyped`] finds to be a
-/// `TIMESTAMP_TZ` only passes its columns on.
+/// Whether what is above each set operation that [`mistyped`] finds only passes
+/// its columns on.
 pub(crate) fn passed_on(plan: &LogicalPlan) -> Result<bool> {
-    let found = mistyped(plan)?;
-    let mut calls = found
-        .iter()
-        .flat_map(|(_, columns)| columns.iter().filter_map(|c| c.call.as_deref()));
-    if !calls.any(|call| rank(call) == 2) {
+    if mistyped(plan)?.is_empty() {
         return Ok(true);
     }
     let passes = match plan {
@@ -412,8 +410,13 @@ fn scales(all: &[&LogicalPlan]) -> Result<Option<Vec<Option<u8>>>> {
             let ty = type_of(i, at);
             is_timestamp_tz(ty) || is_ntz_or_ltz(ty)
         };
-        if let Some(first) = all.iter().find(timestamp)
-            && !is_timestamp_tz(type_of(first, at))
+        // One further in can still have the type of its first branch.
+        let within = |i: &&&LogicalPlan| {
+            let ty = type_within(i, at);
+            is_timestamp_tz(ty) || is_ntz_or_ltz(ty)
+        };
+        if let Some(first) = all.iter().find(within)
+            && !is_timestamp_tz(type_within(first, at))
         {
             return Err(mixed_bytes::unlike_columns(
                 (&column(first, at), first.schema()),

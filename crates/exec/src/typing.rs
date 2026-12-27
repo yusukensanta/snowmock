@@ -9,15 +9,18 @@
 //! And whether a type is one of a `BINARY` ([`IsBytes`]), and which types a
 //! statement can't name ([`Refused`]).
 
-use arrow::datatypes::{DataType, FieldRef};
+use std::sync::Arc;
+
+use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::ExprSchema;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::planner::TypePlanner;
-use datafusion::logical_expr::sqlparser::ast;
+use datafusion::logical_expr::sqlparser::ast::{self, TimezoneInfo};
 use datafusion::logical_expr::{Expr, ExprSchemable};
 use snowmock_core::SfError;
 
 use crate::arith;
+use crate::instants::ntz_type;
 
 pub(crate) trait TypeOf {
     /// As `get_type`.
@@ -58,6 +61,10 @@ impl TypePlanner for Refused {
             ast::DataType::Uuid => Err(DataFusionError::External(Box::new(
                 SfError::not_supported("the type UUID"),
             ))),
+            // Not the one that the engine would count in 64 bits.
+            ast::DataType::Timestamp(_, TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => {
+                Ok(Some(Arc::new(Field::new("", ntz_type(), true))))
+            }
             _ => Ok(None),
         }
     }

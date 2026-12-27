@@ -603,6 +603,126 @@ fn a_timestamp_has_no_cast_to_a_number_or_bytes() {
     }
 }
 
+/// The engine holds a timestamp as bytes (ADR 0016), and nothing may answer with them. What
+/// Snowflake reads as text is its text, and the rest is refused (recorded 2026-12-27).
+#[test]
+fn a_timestamp_is_never_taken_for_its_bytes() {
+    let s = session();
+    let zone = "alter session set timezone = 'America/Los_Angeles'";
+    rows(&s, zone).unwrap();
+    let from = "from (select '2024-01-02 03:04:05'::timestamp_ntz n, \
+                '2024-01-02 03:04:05'::timestamp_ltz l, '2024-01-02 03:04:05'::timestamp_tz z)";
+    let text = "2024-01-02 03:04:05.000";
+    for t in ["n", "l", "z"] {
+        let text = if t == "n" {
+            text.to_string()
+        } else {
+            format!("{text} -0800")
+        };
+        let any = [
+            "length(?)",
+            "left(?, 4)",
+            "upper(?)",
+            "? || 'a'",
+            "concat(?, 'a')",
+            "? like '2024-01-02 %'",
+        ];
+        // snowmock has these for a `TIMESTAMP_NTZ` only.
+        let zoneless = [
+            "md5(?)",
+            "sha2(?)",
+            "hex_encode(?)",
+            "base64_encode(?)",
+            "regexp_count(?, '0')",
+            "replace(?, '-', '')",
+            "lpad(?, 30, 'x')",
+        ];
+        let zoneless = zoneless.iter().filter(|_| t == "n");
+        for call in any.iter().chain(zoneless) {
+            let of = |x: &str| rows(&s, &format!("select {} {from}", call.replace('?', x)));
+            assert_eq!(
+                of(t).unwrap(),
+                of(&format!("'{text}'")).unwrap(),
+                "{call} of {t}"
+            );
+        }
+        for refused in [
+            "? = x'00'",
+            "x'00' < ?",
+            "? in (x'00')",
+            "?::binary",
+            "to_binary(?)",
+            "try_to_binary(?)",
+            "? || x'00'",
+            "case when true then ? else x'00' end",
+            "iff(true, x'00', ?)",
+            "nvl(?, x'00')",
+            "coalesce(x'00', ?)",
+            "greatest(?, x'00')",
+            "nullif(x'00', ?)",
+            "bitand(?, 1)",
+            "sum(?)",
+            "octet_length(?)",
+            "left('abc', ?)",
+            "repeat('x', ?)",
+            "space(?)",
+        ] {
+            let sql = format!("select {} {from}", refused.replace('?', t));
+            assert!(rows(&s, &sql).is_err(), "{sql}");
+        }
+        for sql in [
+            format!("select {t} {from} union all select x'00'"),
+            format!("select x'00' union all select {t} {from}"),
+            format!("select x'00' intersect select {t} {from}"),
+            format!("select 1 {from} where {t} in (select x'00')"),
+        ] {
+            assert!(rows(&s, &sql).is_err(), "{sql}");
+        }
+    }
+}
+
+/// Recorded 2026-12-28.
+#[test]
+fn lag_and_lead_take_a_string_beside_a_timestamp_and_no_number_or_bytes() {
+    let s = session();
+    let from = "from (select 1 i, '2024-01-02 03:00:00'::timestamp_ntz n, '2020-02-02' s \
+                union all select 2, '2024-01-03'::timestamp_ntz, '2020-02-03')";
+    let sql = format!(
+        "select lag(s, 1, '2024-01-01'::timestamp_ntz) over (order by i)::varchar, \
+         year(lead(s, 1, '2024-01-01'::timestamp_ltz) over (order by i)) {from}"
+    );
+    let want = [
+        "2020-02-02 00:00:00.000|2024",
+        "2024-01-01 00:00:00.000|2020",
+    ];
+    assert_eq!(rows(&s, &sql).unwrap(), want);
+    for default in [
+        "0",
+        "1.5::float",
+        "x'800000000000000017a6680918f2f115'",
+        "true",
+    ] {
+        let sql = format!("select lag(n, 1, {default}) over (order by i) {from}");
+        assert_eq!(rows(&s, &sql).unwrap_err().code, "001038", "{sql}");
+    }
+}
+
+/// Recorded 2026-12-27: the time between two instants. In this zone the
+/// `TIMESTAMP_LTZ` is no other time than the `TIMESTAMP_NTZ` that is written the same.
+#[test]
+fn the_time_between_timestamps_is_in_the_zone_of_the_session() {
+    let s = session();
+    let zone = "alter session set timezone = 'America/Los_Angeles'";
+    rows(&s, zone).unwrap();
+    for (left, right) in [("ltz", "ntz"), ("ltz", "ltz"), ("ntz", "ntz")] {
+        let sql = format!(
+            "select ('2024-01-02'::timestamp_{left} - '2024-01-01'::timestamp_{right}) \
+             = interval '1' day"
+        );
+        assert_eq!(rows(&s, &sql).unwrap(), ["true"], "{sql}");
+    }
+}
+
 /// The type of one `UNION` can depend on that of another in it, which is a `DATE` until
 /// its first branch is converted.
 #[test]
@@ -649,6 +769,10 @@ fn unions_in_unions_get_the_highest_timestamp() {
     ] {
         assert_eq!(rows(&s, &sql).unwrap(), want, "{sql}");
     }
+    // The first timestamp has to be the `TIMESTAMP_TZ`.
+    let sql = "with i as (select '2024-07-02' y union all select n from t) \
+               select '2024-07-02'::date x union all select y from i union all select z from t";
+    assert_eq!(rows(&s, sql).unwrap_err().code, "001790");
     // The outer one has the digits of the timestamp in the inner one.
     let sql = "select x::varchar, date_part(nanosecond, x) from (select * from \
                (select '2024-07-02'::date x union all (select dateadd(ns, 5, z) from t \

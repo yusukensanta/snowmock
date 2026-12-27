@@ -651,6 +651,30 @@ pub(crate) fn instant_of(expr: &Expr) -> Option<&Column> {
     }
 }
 
+/// `value` cast between a `TIMESTAMP_NTZ` or `TIMESTAMP_LTZ` and a type for which no zone
+/// has a part, such as the engine's own timestamps.
+pub(crate) fn plain(value: Expr, to: DataType) -> Expr {
+    udf(Op::Plain(to, false), "UTC").call(vec![value])
+}
+
+/// `expr` with [`Op::Plain`] in place of the engine's casts from and to timestamps, which
+/// it has none of.
+pub(crate) fn with_own_casts(expr: Expr, schema: &DFSchema) -> Result<Expr> {
+    let own = |value: &mut Expr, to: &DataType, try_: bool| -> Result<Option<Expr>> {
+        Ok(stamp_cast::is_one(&value.type_of(schema)?, to)
+            .then(|| udf(Op::Plain(to.clone(), try_), "UTC").call(vec![std::mem::take(value)])))
+    };
+    expr.transform_up(|mut e| {
+        let call = match &mut e {
+            Expr::Cast(c) => own(&mut c.expr, c.field.data_type(), false)?,
+            Expr::TryCast(c) => own(&mut c.expr, c.field.data_type(), true)?,
+            _ => None,
+        };
+        Ok(call.map_or_else(|| Transformed::no(e), Transformed::yes))
+    })
+    .map(|t| t.data)
+}
+
 /// `filter` with the engine's casts again in place of [`Op::Plain`]: the engine's
 /// pruner reads no function.
 pub(crate) fn with_engine_casts(filter: Expr) -> Result<Expr> {

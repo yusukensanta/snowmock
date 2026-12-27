@@ -28,7 +28,7 @@ use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, Operator, lit};
 use snowmock_core::SfError;
 
 use crate::instants::{is_ntz_or_ltz, ltz_type};
-use crate::ltz::{input_schema, map_named};
+use crate::ltz::{input_schema, map_named, meet};
 use crate::timestamp_tz::is_timestamp_tz;
 use crate::typing::{IsBytes as _, TypeOf as _};
 
@@ -169,7 +169,7 @@ fn balanced(mut terms: Vec<Expr>, join: fn(Expr, Expr) -> Expr) -> Option<Expr> 
 }
 
 /// The comparisons that `expr` stands for, if it is such a list.
-fn written_out(expr: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
+fn written_out(expr: &Expr, schema: &DFSchema, time_zone: &str) -> Result<Option<Expr>> {
     let Some(TupleList {
         values,
         items,
@@ -185,12 +185,17 @@ fn written_out(expr: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
     if !found.value && !found.list {
         return Ok(None);
     }
-    let rows = items.iter().filter_map(|item| {
-        let parts = values.iter().zip(*item);
-        let equal = parts.map(|(a, b)| a.clone().eq(b.clone())).collect();
-        balanced(equal, Expr::and)
-    });
-    let Some(any) = balanced(rows.collect(), Expr::or) else {
+    let mut rows = Vec::with_capacity(items.len());
+    for item in &items {
+        let mut equal = Vec::with_capacity(values.len());
+        for (a, b) in values.iter().zip(*item) {
+            let (mut a, mut b) = (a.clone(), b.clone());
+            meet(&mut [&mut a, &mut b], schema, time_zone)?;
+            equal.push(a.eq(b));
+        }
+        rows.extend(balanced(equal, Expr::and));
+    }
+    let Some(any) = balanced(rows, Expr::or) else {
         return Ok(Some(lit(false)));
     };
     Ok(Some(if negated { !any } else { any }))
@@ -222,7 +227,7 @@ fn instants(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
 
 /// `plan` with those lists written out. It comes after [`crate::typed_texts`],
 /// which reads the strings of a list as it was written.
-pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
+pub(crate) fn rewrite(plan: LogicalPlan, time_zone: &str) -> Result<LogicalPlan> {
     plan.transform_up_with_subqueries(|node| {
         let schema = input_schema(&node)?;
         let node = map_named(node, |e| e.transform_up(|e| instants(e, &schema)))?.data;
@@ -237,7 +242,7 @@ pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
         })?;
         map_named(node, |e| {
             e.transform_up(|e| {
-                Ok(match written_out(&e, &schema)? {
+                Ok(match written_out(&e, &schema, time_zone)? {
                     Some(written) => Transformed::yes(written),
                     None => Transformed::no(e),
                 })

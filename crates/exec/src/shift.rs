@@ -18,11 +18,11 @@
 //! widest length or scale of the value and the default, as it does for a
 //! literal default ([`crate::plan_widths`]).
 
-use crate::instants::is_ntz;
+use crate::instants::is_ntz_or_ltz;
 use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
-use arrow::datatypes::{DECIMAL128_MAX_PRECISION, DataType, FieldRef};
+use arrow::datatypes::{DECIMAL128_MAX_PRECISION, DataType, Field, FieldRef};
 use datafusion::common::plan_err;
 use datafusion::common::tree_node::Transformed;
 use datafusion::error::Result;
@@ -101,6 +101,15 @@ impl WindowUDFImpl for Shift {
         if args.input_fields().is_empty() {
             return plan_err!("{} takes at least 1 argument", self.name());
         }
+        // What a string is beside a timestamp ([`crate::typed_texts`]). The engine doesn't
+        // know that one becomes the other.
+        if let [value, _, default] = args.input_fields()
+            && value.data_type().is_string()
+            && is_ntz_or_ltz(default.data_type())
+        {
+            let field = Field::clone(default).with_name(args.name());
+            return Ok(Arc::new(field.with_nullable(true)));
+        }
         self.inner.inner().field(args)
     }
 
@@ -136,7 +145,6 @@ fn common_types(value: &DataType, default: &DataType) -> (DataType, DataType) {
             DataType::Date32 | DataType::Time64(_) => {
                 return (default.clone(), default.clone());
             }
-            ty if is_ntz(ty) => return (default.clone(), default.clone()),
             _ => {}
         }
     }
