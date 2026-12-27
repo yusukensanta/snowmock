@@ -534,3 +534,37 @@ fn an_empty_aggregate_is_null_only_in_a_scalar_subquery() {
         s.check(&[(sql.as_str(), &["1|false", "2|true", "3|true"])]);
     }
 }
+
+/// An argument from another table in the `SELECT` list of a body that reads a table
+/// (#827, #359). The rows are Snowflake's (recorded 2026-12-27).
+#[test]
+fn a_column_in_the_select_list_of_a_body_over_a_table() {
+    let session = Session::new(&[
+        "create table s (n int)",
+        "insert into s values (1), (2), (3)",
+        "create table w (a int, b int)",
+        "insert into w values (1, 10), (2, 20), (2, 21)",
+        "create function one(n int) returns table (x int) as 'select n + a from w'",
+        "create function mix(n int) returns table (x int, y int) \
+         as 'select n * 100 + b, a from w where a = n'",
+    ]);
+    let rows = |sql: &str| session.rows(sql).join(" ");
+    for from in [
+        "s, table(one(s.n)) f",
+        "s, lateral (select s.n + w.a x from w) f",
+    ] {
+        let sql = format!("select s.n || ':' || f.x from {from} order by s.n, f.x");
+        assert_eq!(rows(&sql), "1:2 1:3 1:3 2:3 2:4 2:4 3:4 3:5 3:5", "{sql}");
+    }
+    assert_eq!(
+        rows("select s.n || ':' || f.x || ':' || f.y from s, table(mix(s.n)) f order by s.n, f.x"),
+        "1:110:1 2:220:2 2:221:2"
+    );
+    assert_eq!(
+        rows(
+            "select s.n || ':' || f.x from s, \
+             lateral (select s.n + w.a x from w where w.b > 10) f where f.x > 3 order by 1"
+        ),
+        "2:4 2:4 3:5 3:5"
+    );
+}
