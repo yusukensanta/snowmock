@@ -771,14 +771,16 @@ impl ScalarUDFImpl for Arith {
     }
 }
 
-/// The type of `expr`, if it is a call of fixed-point arithmetic: its last two
-/// arguments are its precision and scale.
+/// The type of `expr`, if it is a call of arithmetic that says it itself: the last two
+/// arguments of a fixed-point one are its precision and scale.
 pub(crate) fn fixed_type(expr: &Expr) -> Option<DataType> {
     let Expr::ScalarFunction(call) = expr else {
         return None;
     };
-    let fixed = call_type(call).or_else(|| arith_chains::fixed_type(call))?;
-    decimal(fixed).ok()
+    match call_type(call) {
+        Some(fixed) => decimal(fixed).ok(),
+        None => arith_chains::type_of(call),
+    }
 }
 
 /// The type of `call`, if it is one of the functions here.
