@@ -1246,6 +1246,10 @@ mod tests {
                 "create scoped temporary file format if not exists f type = csv",
                 "create temporary file format if not exists f type = csv",
             ),
+            (
+                "create scoped temporary view v as select 1",
+                "create        temporary view v as select 1",
+            ),
         ] {
             assert_eq!(
                 format!("{:?}", compile(scoped).unwrap()),
@@ -1257,7 +1261,6 @@ mod tests {
             "create scoped table t (a int)",
             "create scoped transient table t (a int)",
             "create temporary scoped table t (a int)",
-            "create scoped temporary view v as select 1",
         ] {
             assert!(compile(sql).is_err(), "{sql}");
         }

@@ -30,6 +30,7 @@ use snowmock_sql::{
 use crate::data_exec::{Rows, no_such_table};
 use crate::gate::{Lane, Turn};
 use crate::info_schema::{missing, no_privileges};
+use crate::temporary::is_temporary;
 use crate::{Column, SessionContext};
 
 mod unchanged;
@@ -749,10 +750,12 @@ impl CatalogExec<'_> {
         let (database, schema, table) = name;
         let found = self.store.table(database, schema, table)?.is_some();
         let temporary = found && self.temporary.session(name)?.is_some();
+        // A permanent one can be behind a temporary table or view.
+        let hidden = || self.store.hidden_table(database, schema, table);
         Ok(match (kind, temporary) {
             (TableKind::Temporary, _) => temporary,
-            (_, true) => self.store.hidden_table(database, schema, table)?.is_some(),
-            (_, false) => found,
+            (_, true) => hidden()?.is_some(),
+            (_, false) => found || hidden()?.is_some(),
         })
     }
 
@@ -1209,7 +1212,10 @@ impl CatalogExec<'_> {
         }
         if key.kind == "VIEW"
             && let (Some(database), Some(schema)) = (&key.database, &key.schema)
-            && self.has_table_of(TableKind::Permanent, (database, schema, &key.name))?
+            && self.has_table_of(
+                view_rules::beside(is_temporary("VIEW", &properties)),
+                (database, schema, &key.name),
+            )?
         {
             return Err(view_rules::exists_as(&key.name, "TABLE"));
         }
@@ -1486,7 +1492,10 @@ impl CatalogExec<'_> {
                 // A view can't take the name of a table.
                 if key.kind == "VIEW"
                     && let (Some(d), Some(s)) = (&object.key.database, &object.key.schema)
-                    && self.has_table_of(TableKind::Permanent, (d, s, &object.key.name))?
+                    && (self.has_table_of(TableKind::Permanent, (d, s, &object.key.name))?
+                        || (is_temporary("VIEW", &object.properties)
+                            && self
+                                .has_table_of(TableKind::Temporary, (d, s, &object.key.name))?))
                 {
                     return Err(already_exists(&object.key.qualified()));
                 }

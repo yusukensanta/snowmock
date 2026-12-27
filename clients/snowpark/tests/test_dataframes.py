@@ -4,7 +4,7 @@ from decimal import Decimal
 
 import pandas as pd
 import pytest
-from snowflake.snowpark import Row, Window
+from snowflake.snowpark import Row, Session, Window
 from snowflake.snowpark import functions as F
 from snowflake.snowpark.exceptions import SnowparkSessionException
 from snowflake.snowpark.types import IntegerType, StringType, StructField, StructType
@@ -167,3 +167,14 @@ def test_read_parquet_with_a_pattern_over_files_that_differ(session, tmp_path):
     frame = session.read.option("PATTERN", ".*a[.]parquet").parquet("@st/dir/")
     assert frame.columns == ['$1']
     assert [r[0] for r in frame.collect()] == ['{\n  "id": 1\n}']
+
+
+def test_a_temporary_view_is_the_sessions_own(session, emp, options):
+    database = session.get_current_database()
+    session.sql("create view v as select 1 as id").collect()
+    emp.filter(F.col("dept") == "x").create_or_replace_temp_view("v")
+    assert [r.ID for r in session.table("v").sort("id").collect()] == [1, 2]
+    emp.create_or_replace_temp_view("v")
+    assert session.table("v").count() == 4
+    with Session.builder.configs(options).create() as other:
+        assert other.table(f"{database}.s.v").collect() == [Row(ID=1)]

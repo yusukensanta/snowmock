@@ -64,10 +64,9 @@ pub(crate) fn check(sql: &str) -> SfResult<()> {
 }
 
 /// The statement without the word `SCOPED` of `CREATE [OR REPLACE] SCOPED
-/// {TEMPORARY | TEMP} {TABLE | STAGE | FILE FORMAT}`, which Snowpark writes for
-/// its own temporary objects; `None` when there is none. The word is blanked, so
-/// positions stay (recorded 2026-12-26). Not before a view: a temporary one is
-/// not the session's own here, so it would replace one that others read.
+/// {TEMPORARY | TEMP} {TABLE | VIEW | STAGE | FILE FORMAT}`, which Snowpark writes
+/// for its own temporary objects; `None` when there is none. The word is blanked,
+/// so positions stay (recorded 2026-12-26).
 pub(crate) fn without_scoped(sql: &str) -> Option<String> {
     let mut at = 0;
     if !next_word(sql, &mut at)?.1.eq_ignore_ascii_case("create") {
@@ -85,7 +84,7 @@ pub(crate) fn without_scoped(sql: &str) -> Option<String> {
     let is = |word: &str, words: &[&str]| words.iter().any(|w| word.eq_ignore_ascii_case(w));
     let temporary = is(kind, &["temporary", "temp"]);
     let object = next_word(sql, &mut at)?.1;
-    let of_session = is(object, &["table", "stage", "file"]);
+    let of_session = is(object, &["table", "view", "stage", "file"]);
     (scoped.eq_ignore_ascii_case("scoped") && temporary && of_session).then(|| {
         let end = start + scoped.len();
         format!(

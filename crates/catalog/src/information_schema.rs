@@ -719,9 +719,10 @@ fn tables(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
         let row = table_row(&t, &parts);
         rows.push(((t.schema, t.name), row));
     }
-    for v in store.objects("VIEW", Some(database), None)? {
+    for v in all_views(store, database)? {
         let schema = v.key.schema.clone().unwrap_or_default();
-        let row = view_row(relation_row(database, &schema, &v.key.name), &v);
+        let row = view_row(relation_row(database, &schema, &v.key.name), &v)
+            .yes_no("IS_TEMPORARY", is_temporary_view(&v));
         rows.push(((schema, v.key.name), row));
     }
     for view in VIEWS {
@@ -729,6 +730,20 @@ fn tables(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
         rows.push(((SCHEMA.into(), view.name.into()), row));
     }
     Ok(in_order(rows))
+}
+
+/// The views of a database, also those that temporary ones hide.
+fn all_views(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<CatalogObject>> {
+    let mut views = store.objects("VIEW", Some(database), None)?;
+    views.extend(store.hidden_objects("VIEW", database)?);
+    Ok(views)
+}
+
+/// Whether a view belongs to a session.
+pub(crate) fn is_temporary_view(view: &CatalogObject) -> bool {
+    let words = view.properties.get("MODIFIERS");
+    let mut words = words.into_iter().flat_map(|words| words.split(' '));
+    words.any(|word| ["TEMPORARY", "TEMP", "VOLATILE"].contains(&word))
 }
 
 /// Whether a view or a function is `SECURE`.
@@ -749,7 +764,7 @@ fn views(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
             .no(&["IS_UPDATABLE", "INSERTABLE_INTO", "IS_SECURE"])
     };
     let mut rows: Named = Vec::new();
-    for v in store.objects("VIEW", Some(database), None)? {
+    for v in all_views(store, database)? {
         let schema = v.key.schema.clone().unwrap_or_default();
         let text = crate::typed::view_text(&v, true);
         let row = view_row(row(&schema, &v.key.name), &v)
@@ -849,7 +864,7 @@ fn columns(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
     // Tables come ordered by schema and name; the schema's own views are put
     // where they belong.
     let mut tables = all_tables(store, database)?;
-    let views = store.objects("VIEW", Some(database), None)?;
+    let views = all_views(store, database)?;
     let views = crate::typed::views_as_tables(views, &tables)?;
     tables.extend(views);
     tables.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));

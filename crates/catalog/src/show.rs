@@ -5,6 +5,8 @@
 //! Snowflake's exactly. They are checked against the golden files in
 //! `registry/schemas/` (see the tests at the bottom).
 
+use std::collections::BTreeSet;
+
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 
 use crate::constraint::{ConstraintKind, TableName, is_alive};
@@ -571,14 +573,39 @@ pub fn show_relations(
     };
     let tables = show_tables(store, database, schema, &unlimited)?;
     let views = store.objects("VIEW", database, schema)?;
+    // A temporary view is listed alone under its name, also where it hides a
+    // table (recorded).
+    let temporary: BTreeSet<[String; 3]> = views
+        .iter()
+        .filter(|view| crate::information_schema::is_temporary_view(view))
+        .map(|view| {
+            let key = &view.key;
+            [
+                key.database.clone().unwrap_or_default(),
+                key.schema.clone().unwrap_or_default(),
+                key.name.clone(),
+            ]
+        })
+        .collect();
+    let named = |columns: &[ShowColumn], row: &[Value]| {
+        ["database_name", "schema_name", "name"].map(|name| match value_of(columns, row, name) {
+            Value::Text(text) => text,
+            _ => String::new(),
+        })
+    };
     let views = show_views(store, views, database, schema, &unlimited)?;
     let mut rows: Vec<Vec<Value>> = Vec::new();
     for (shown, is_view) in [(&tables, false), (&views, true)] {
         for row in &shown.rows {
+            let temporary = temporary.contains(&named(shown.columns, row));
+            if temporary && !is_view {
+                continue;
+            }
             rows.push(
                 SHOW_OBJECTS
                     .iter()
                     .map(|column| match column.name {
+                        "kind" if temporary => Value::text("TEMP VIEW"),
                         "kind" if is_view => Value::text("VIEW"),
                         "kind"
                             if value_of(shown.columns, row, "kind") == Value::text("TRANSIENT") =>
@@ -598,15 +625,7 @@ pub fn show_relations(
             );
         }
     }
-    let key = |row: &[Value]| {
-        ["database_name", "schema_name", "name"].map(|name| {
-            match value_of(SHOW_OBJECTS, row, name) {
-                Value::Text(text) => text,
-                _ => String::new(),
-            }
-        })
-    };
-    rows.sort_by_cached_key(|row| key(row));
+    rows.sort_by_cached_key(|row| named(SHOW_OBJECTS, row));
     rows.truncate(filter.limit.unwrap_or(usize::MAX));
     Ok(ShowResult {
         columns: SHOW_OBJECTS,

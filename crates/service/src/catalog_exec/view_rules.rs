@@ -10,6 +10,7 @@ use snowmock_core::{SfError, SfResult};
 use snowmock_sql::{Compiled, ObjName, SqlQuery, ViewDefinition};
 
 use super::CatalogExec;
+use crate::temporary::is_temporary;
 use crate::views::{self, Full};
 
 pub(super) fn exists_as(name: &str, kind: &str) -> SfError {
@@ -41,15 +42,22 @@ impl CatalogExec<'_> {
         }))
     }
 
-    /// A table and a view share their names (recorded 2026-12-26); only a
-    /// temporary table hides a view.
+    /// A table and a view share their names; only a temporary one hides the
+    /// other (recorded 2026-12-26). So a temporary table can't be made beside a
+    /// temporary view, nor a permanent table beside a permanent view.
     pub(crate) fn check_no_view(&self, kind: TableKind, name: [&str; 3]) -> SfResult<()> {
-        if kind != TableKind::Temporary
-            && views::object(self.store, &name.map(str::to_string))?.is_some()
-        {
-            return Err(exists_as(name[2], "VIEW"));
+        let key = views::key(&name.map(str::to_string));
+        let found = if kind == TableKind::Temporary {
+            self.store
+                .object(&key)?
+                .filter(|view| is_temporary("VIEW", &view.properties))
+        } else {
+            self.store.permanent_object(&key)?
+        };
+        match found {
+            Some(_) => Err(exists_as(name[2], "VIEW")),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// As [`Self::check_no_view`] for a rename, which fails in other words.
@@ -82,11 +90,17 @@ impl CatalogExec<'_> {
             return Ok(());
         };
         let full = [database.clone(), schema.clone(), key.name.clone()];
-        let exists = self.store.object(&key)?.is_some();
+        let temporary = is_temporary("VIEW", properties);
+        let exists = if temporary {
+            let found = self.store.object(&key)?;
+            found.is_some_and(|view| is_temporary("VIEW", &view.properties))
+        } else {
+            self.store.permanent_object(&key)?.is_some()
+        };
         // What `create_object` refuses, or doesn't replace.
         if self.is_information_schema(database, schema)?
             || self.store.schema(database, schema)?.is_none()
-            || self.has_table_of(TableKind::Permanent, (database, schema, &key.name))?
+            || self.has_table_of(beside(temporary), (database, schema, &key.name))?
             || (exists && *mode != CreateMode::Replace)
             // A recursive view reads itself, and isn't read here.
             || properties
@@ -180,6 +194,15 @@ impl CatalogExec<'_> {
             }
         }
         Ok(false)
+    }
+}
+
+/// The kind of table that a view of this sort can't share its name with.
+pub(super) fn beside(temporary: bool) -> TableKind {
+    if temporary {
+        TableKind::Temporary
+    } else {
+        TableKind::Permanent
     }
 }
 
