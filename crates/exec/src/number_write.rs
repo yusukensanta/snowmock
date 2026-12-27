@@ -3,7 +3,7 @@
 //! The digits are right-aligned in the format's positions, the sign and the
 //! `$` stand before the first digit that shows, and a number with too many
 //! digits is `#`s (recorded on Snowflake 2026-12-26,
-//! `crates/service/tests/number_formats_written.rs`). A `FLOAT` is written
+//! `crates/service/tests/it/number_formats_written.rs`). A `FLOAT` is written
 //! from its 16 significant digits, and a zero keeps its sign (2026-12-27).
 //! Forms that aren't recorded are refused.
 

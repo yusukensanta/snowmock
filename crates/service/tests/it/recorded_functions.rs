@@ -5,16 +5,14 @@
 
 #![allow(clippy::unwrap_used)]
 
-mod replay;
-
-use replay::replay;
+use crate::replay::replay;
 
 #[test]
 fn scalar_functions() {
-    replay("scalar", include_str!("recorded_functions/scalar.txt"));
+    replay("scalar", include_str!("../recorded_functions/scalar.txt"));
 }
 
 #[test]
 fn table_functions() {
-    replay("table", include_str!("recorded_functions/table.txt"));
+    replay("table", include_str!("../recorded_functions/table.txt"));
 }
