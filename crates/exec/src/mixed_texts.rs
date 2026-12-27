@@ -192,8 +192,13 @@ fn is_true(number: Expr) -> Expr {
 }
 
 /// `NULLIF` of a number and a boolean: its first argument, NULL where the two are
-/// equal as booleans. `None` for other arguments.
-pub(crate) fn nullif_boolean(args: &[Expr], schema: &DFSchema) -> Result<Option<Expr>> {
+/// equal as booleans. `by_boolean` is [`crate::branches`]' function for a number
+/// first, which takes each argument once. `None` for other arguments.
+pub(crate) fn nullif_boolean(
+    args: &[Expr],
+    schema: &DFSchema,
+    by_boolean: &ScalarUDF,
+) -> Result<Option<Expr>> {
     let [first, second] = args else {
         return Ok(None);
     };
@@ -202,7 +207,6 @@ pub(crate) fn nullif_boolean(args: &[Expr], schema: &DFSchema) -> Result<Option<
             Some(nullif(first.clone(), is_true(second.clone())))
         }
         (Kind::Fixed | Kind::Float, Kind::Boolean) => {
-            let equal = is_true(first.clone()).eq(second.clone());
             // A whole number has its own digits, not those of the engine's integer.
             let first = match operand(first, schema) {
                 Some(Operand::Number((p, 0))) if matches!(first, Expr::Literal(..)) => {
@@ -210,8 +214,7 @@ pub(crate) fn nullif_boolean(args: &[Expr], schema: &DFSchema) -> Result<Option<
                 }
                 _ => first.clone(),
             };
-            let null = lit(ScalarValue::try_from(&first.type_of(schema)?)?);
-            Some(when(equal, null).otherwise(first)?)
+            Some(by_boolean.call(vec![first, second.clone()]))
         }
         _ => None,
     })

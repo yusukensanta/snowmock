@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use crate::coerce;
 use crate::{mixed_bytes, mixed_texts};
+use arrow::array::{AsArray, Float64Array};
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::Result;
@@ -56,7 +57,14 @@ pub(crate) fn functions() -> Vec<ScalarUDF> {
         ScalarUDF::from(Nullable {
             signature: Signature::any(2, Volatility::Immutable),
         }),
+        nullif_boolean(),
     ]
+}
+
+fn nullif_boolean() -> ScalarUDF {
+    ScalarUDF::from(NullIfBoolean {
+        signature: Signature::any(2, Volatility::Immutable),
+    })
 }
 
 /// Types conditionals by their widest branch (see the module docs).
@@ -64,12 +72,14 @@ pub(crate) fn functions() -> Vec<ScalarUDF> {
 pub(crate) struct Planner {
     width: Arc<ScalarUDF>,
     nullable: Arc<ScalarUDF>,
+    nullif_boolean: Arc<ScalarUDF>,
 }
 
 impl Planner {
     pub(crate) fn new() -> Self {
         Self {
             width: Arc::new(widths::tag_function()),
+            nullif_boolean: Arc::new(nullif_boolean()),
             nullable: Arc::new(ScalarUDF::from(Nullable {
                 signature: Signature::any(2, Volatility::Immutable),
             })),
@@ -151,7 +161,7 @@ impl Planner {
         if expr.func.name() == "nullif" {
             let planned = match mixed_texts::nullif_text(&expr.args, schema)? {
                 Some(planned) => Some(planned),
-                None => mixed_texts::nullif_boolean(&expr.args, schema)?,
+                None => mixed_texts::nullif_boolean(&expr.args, schema, &self.nullif_boolean)?,
             };
             if let Some(planned) = planned {
                 return Ok(PlannerResult::Planned(planned));
@@ -328,6 +338,46 @@ impl ScalarUDFImpl for Nullable {
             return internal_err!("snowmock_nullable takes two arguments");
         };
         Ok(value)
+    }
+}
+
+/// `snowmock_nullif_boolean(n, b)`: the number `n`, NULL where `n` as a boolean is
+/// `b`.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct NullIfBoolean {
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for NullIfBoolean {
+    fn name(&self) -> &'static str {
+        "snowmock_nullif_boolean"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        let Some(number) = arg_types.first() else {
+            return internal_err!("snowmock_nullif_boolean takes two arguments");
+        };
+        Ok(number.clone())
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let rows = args.number_rows;
+        let [number, boolean] = args.args.as_slice() else {
+            return internal_err!("snowmock_nullif_boolean takes two arguments");
+        };
+        let number = number.to_array(rows)?;
+        let as_float = arrow::compute::cast(&number, &DataType::Float64)?;
+        let zero = Float64Array::new_scalar(0.0);
+        let truth = arrow::compute::kernels::cmp::neq(&as_float, &zero)?;
+        let boolean = boolean.to_array(rows)?;
+        let equal = arrow::compute::kernels::cmp::eq(&truth, &boolean.as_boolean())?;
+        Ok(ColumnarValue::Array(arrow::compute::nullif(
+            &number, &equal,
+        )?))
     }
 }
 
