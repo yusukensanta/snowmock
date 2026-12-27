@@ -24,6 +24,9 @@ mod cte_scope_tests;
 mod data_exec;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
+mod default_type_tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod detect_tests;
 mod explain;
 #[cfg(test)]
