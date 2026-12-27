@@ -2,30 +2,38 @@
 //!
 //! Snowflake computes a `WITH` query once, so every place that reads it has the
 //! same values. The engine plans its query in each place. With `RANDOM()`,
-//! `UUID_STRING()` or a sequence in it, those places would have other
-//! values, so such a statement is refused.
+//! `UUID_STRING()` or a sequence in it, those places would have other values, so
+//! such a query is marked with [`ONCE`], and `snowmock-exec` has the engine
+//! compute it once (#895). A recursion that reads it at each step is refused.
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use crate::walk::{Visit, visit_relations};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
-    Expr, FunctionArguments, Ident, ObjectName, ObjectNamePart, Query, SetExpr, Visitor,
+    Expr, FunctionArguments, Ident, ObjectName, ObjectNamePart, Query, SetExpr, Statement,
+    TableFactor, VisitMut, Visitor, VisitorMut,
 };
+use sqlparser::dialect::SnowflakeDialect;
+use sqlparser::parser::Parser;
 
 use crate::connect_by::SOURCE;
 use crate::ctes::Ctes;
 use crate::query::canon_ident;
 use crate::sequence::NEXTVAL_FUNCTION;
 
-/// Fails when `query`, whose sequences are calls already, would compute a
-/// `WITH` query with such a value more than once.
+/// The condition that marks a `WITH` query to be computed once: its query is written
+/// as `SELECT * FROM (query) AS … WHERE ONCE()`.
+pub const ONCE: &str = "snowmock_once";
+
+/// Marks the `WITH` queries of `query`, whose sequences are calls already, that
+/// have such a value and are read more than once.
 ///
 /// # Errors
-/// Not supported.
-pub(crate) fn check(query: &Query) -> SfResult<()> {
+/// Not supported: a recursion that would compute one at each step.
+pub(crate) fn mark(query: &mut Query) -> SfResult<()> {
     if counts_in_hierarchy(query) {
         return Err(SfError::not_supported(
             "CONNECT BY over rows with SEQn or a seeded RANDOM",
@@ -40,13 +48,56 @@ pub(crate) fn check(query: &Query) -> SfResult<()> {
         known: Vec::new(),
         open: Vec::new(),
         once: HashSet::new(),
+        bodies: HashMap::new(),
+        twice: HashSet::new(),
+    };
+    let refused = || {
+        SfError::not_supported(
+            "a WITH query with RANDOM, UUID_STRING, SAMPLE or a sequence that a recursion reads",
+        )
     };
     if Visit::visit(query, &mut reads).is_break() {
-        return Err(SfError::not_supported(
-            "a WITH query with RANDOM, UUID_STRING, SAMPLE or a sequence that is read more than once",
-        ));
+        return Err(refused());
+    }
+    // A recursive query has no body here: marking it would end the recursion.
+    let bodies = reads.twice.iter().map(|n| reads.bodies.get(n).copied());
+    let mut marks = Mark(bodies.collect::<Option<_>>().ok_or_else(refused)?);
+    if !marks.0.is_empty() {
+        let _ = VisitMut::visit(query, &mut marks);
     }
     Ok(())
+}
+
+/// Marks the queries at these places.
+struct Mark(HashSet<*const Query>);
+
+impl VisitorMut for Mark {
+    type Break = ();
+
+    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        if self.0.contains(&std::ptr::from_ref(query)) {
+            wrap(query);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Writes `query` as [`ONCE`] says.
+fn wrap(query: &mut Query) {
+    let text = format!("SELECT * FROM (SELECT 1) AS \"{ONCE}\" WHERE {ONCE}()");
+    let Ok(mut statements) = Parser::parse_sql(&SnowflakeDialect {}, &text) else {
+        return;
+    };
+    let Some(Statement::Query(mut outer)) = statements.pop() else {
+        return;
+    };
+    if let SetExpr::Select(select) = outer.body.as_mut()
+        && let Some(from) = select.from.first_mut()
+        && let TableFactor::Derived { subquery, .. } = &mut from.relation
+    {
+        std::mem::swap(subquery.as_mut(), query);
+        *query = *outer;
+    }
 }
 
 /// Whether the rows that a `CONNECT BY` reads have a value that counts the rows
@@ -147,6 +198,10 @@ struct Reads {
     open: Vec<(usize, bool)>,
     /// The names in the anchors of the recursions, which are read once.
     once: HashSet<*const ObjectName>,
+    /// The query of each `WITH` query that isn't recursive.
+    bodies: HashMap<usize, *const Query>,
+    /// Those with new values that are read twice.
+    twice: HashSet<usize>,
 }
 
 fn canonical(id: &Ident) -> String {
@@ -233,6 +288,9 @@ impl Visitor for Reads {
                 });
             }
             self.open.push((number, recursive));
+            if !recursive {
+                self.bodies.insert(number, std::ptr::from_ref(query));
+            }
         }
         self.known.resize_with(self.next.get(), Known::default);
         ControlFlow::Continue(())
@@ -245,9 +303,6 @@ impl Visitor for Reads {
         self.open.pop();
         if has_new_values(query) {
             self.known[number].changes = true;
-        }
-        if self.known[number].changes && self.known[number].reads > 1 {
-            return ControlFlow::Break(());
         }
         ControlFlow::Continue(())
     }
@@ -269,9 +324,14 @@ impl Visitor for Reads {
         if let Some(&(reader, _)) = self.open.last() {
             self.known[reader].changes = true;
         }
-        self.known[number].reads += if step { 2 } else { 1 };
-        if self.known[number].reads > 1 {
+        // Each step of the recursion would have to give the same rows again, and a
+        // step is planned on its own.
+        if step {
             return ControlFlow::Break(());
+        }
+        self.known[number].reads += 1;
+        if self.known[number].reads > 1 {
+            self.twice.insert(number);
         }
         ControlFlow::Continue(())
     }
