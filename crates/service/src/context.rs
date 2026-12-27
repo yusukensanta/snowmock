@@ -182,12 +182,19 @@ pub(crate) fn search_path(
         if schema != "INFORMATION_SCHEMA" && catalog.schema(database, schema)?.is_none() {
             continue;
         }
-        // How Snowflake quotes a name that needs it here is not recorded.
-        if !plain(database) || !plain(schema) {
+        // How Snowflake writes a database that needs quotes is not recorded, and it
+        // writes a backslash in a way that is no JSON.
+        if !plain(database) || schema.contains(|c: char| c == '\\' || c.is_control()) {
             return Err(SfError::not_supported(
-                "CURRENT_SCHEMAS with a quoted database or schema name",
+                "CURRENT_SCHEMAS with a quoted database name, or a backslash in a schema name",
             ));
         }
+        // Recorded 2026-12-27: a quote in the name isn't doubled.
+        let schema = if plain(schema) {
+            schema.to_string()
+        } else {
+            format!(r#"\"{}\""#, schema.replace('"', r#"\""#))
+        };
         found.push(format!(r#""{database}.{schema}""#));
     }
     Ok(format!("[{}]", found.join(", ")))
