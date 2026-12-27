@@ -40,7 +40,9 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::Result;
 use datafusion::logical_expr::expr::Alias;
-use datafusion::logical_expr::{Aggregate, Expr, LogicalPlan, Operator, Projection, ScalarUDF};
+use datafusion::logical_expr::{
+    Aggregate, Expr, LogicalPlan, Operator, Projection, ScalarUDF, Values,
+};
 
 use crate::outer_refs;
 use crate::widths::{self, Rule, Width};
@@ -51,8 +53,9 @@ const UNBOUNDED: u32 = snowmock_sql::CAST_VARCHAR_LENGTH;
 /// The same for bytes: the length of a cast to `BINARY` without one.
 const UNBOUNDED_BINARY: u32 = 67_108_864;
 
-/// `plan` with each string function's result length recorded.
-pub(crate) fn with_lengths(plan: LogicalPlan) -> Result<LogicalPlan> {
+/// `plan` with each string function's result length recorded, and with `lists`
+/// those of `VALUES` lists of constants ([`list_lengths`]).
+pub(crate) fn with_lengths(plan: LogicalPlan, lists: bool) -> Result<LogicalPlan> {
     // A recursive step may grow past the anchor's length (see `plan_widths`).
     if plan.exists(|node| Ok(matches!(node, LogicalPlan::RecursiveQuery(_))))? {
         return Ok(plan);
@@ -114,6 +117,7 @@ pub(crate) fn with_lengths(plan: LogicalPlan) -> Result<LogicalPlan> {
                     .collect();
                 LogicalPlan::Aggregate(Aggregate::try_new(a.input, groups, calls)?)
             }
+            LogicalPlan::Values(list) if lists => list_lengths(list)?,
             // A parent's schema is built from its inputs', so it is rebuilt
             // to carry the lengths up.
             other => other.recompute_schema()?,
@@ -127,6 +131,37 @@ pub(crate) fn with_lengths(plan: LogicalPlan) -> Result<LogicalPlan> {
         outer_refs::transform_up(plan, rewrite)
     };
     rewritten.map(|t| t.data)
+}
+
+/// `list` with each column of string or binary constants, and `NULL`s, given
+/// the longest length of its cells (recorded 2026-12-27). Other lists are typed
+/// cell by cell ([`crate::list_cells`]), which one whose cells are all alike
+/// isn't. The length goes on the list's own schema: a projection over it would
+/// change where [`crate::guard`] evaluates the conditions.
+fn list_lengths(mut list: Values) -> Result<LogicalPlan> {
+    let no_columns = DFSchema::empty();
+    let mut fields = Vec::with_capacity(list.schema.fields().len());
+    for (at, (qualifier, field)) in list.schema.iter().enumerate() {
+        let cells = list.values.iter().filter_map(|row| row.get(at));
+        let widths = cells
+            .map(|cell| match cell {
+                // A `NULL` of any type, once the list has one for its columns.
+                Expr::Literal(value, _) if value.is_null() => Ok(Width::Null),
+                Expr::Literal(..) => Width::of_expr(cell, &no_columns),
+                _ => Ok(Width::Other),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let width = widths::widest(&widths, Rule::Union)
+            .filter(|width| matches!(width, Width::Text(_) | Width::Binary(_)));
+        let field = match width {
+            Some(width) => Arc::new(widths::field_with(field, Some(width))),
+            None => Arc::clone(field),
+        };
+        fields.push((qualifier.cloned(), field));
+    }
+    let metadata = list.schema.metadata().clone();
+    list.schema = Arc::new(DFSchema::new_with_metadata(fields, metadata)?);
+    Ok(LogicalPlan::Values(list))
 }
 
 /// [`sized`], but for an expression with `LOWER`, which can be longer than its
