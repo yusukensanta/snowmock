@@ -161,6 +161,7 @@ mod width_bucket;
 mod widths;
 mod zero_funcs;
 
+use crate::instants::Stamp;
 use crate::typing::IsBytes as _;
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -917,10 +918,8 @@ pub fn arrow_type(ty: SfType) -> SfResult<DataType> {
         SfType::Boolean => DataType::Boolean,
         SfType::Date => DataType::Date32,
         SfType::Time { .. } => DataType::Time64(TimeUnit::Nanosecond),
-        SfType::TimestampNtz { .. } => DataType::Timestamp(TimeUnit::Nanosecond, None),
-        SfType::TimestampLtz { .. } => {
-            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()))
-        }
+        SfType::TimestampNtz { .. } => instants::ntz_type(),
+        SfType::TimestampLtz { .. } => instants::ltz_type(),
         SfType::Variant => variant::Kind::Variant.data_type(),
         SfType::Object => variant::Kind::Object.data_type(),
         SfType::Array => variant::Kind::Array.data_type(),
@@ -1821,6 +1820,27 @@ fn value_at(col: &ArrayRef, i: usize, zone: Tz) -> SfResult<Value> {
         unscaled: v,
         scale: 0,
     };
+    match Stamp::of(col.data_type()) {
+        Some(Stamp::Tz) => {
+            let value = instants::zoned_value(col, i).map_err(|e| engine_error(&e))?;
+            return Ok(
+                value.map_or(Value::Null, |(nanos, offset_minutes)| Value::TimestampTz {
+                    nanos,
+                    offset_minutes,
+                }),
+            );
+        }
+        Some(stamp) => {
+            let value = instants::value(col, i).map_err(|e| engine_error(&e))?;
+            let made = if stamp == Stamp::Ltz {
+                Value::TimestampLtz
+            } else {
+                Value::TimestampNtz
+            };
+            return Ok(value.map_or(Value::Null, made));
+        }
+        None => {}
+    }
     Ok(match col.data_type() {
         DataType::Decimal128(_, s) => Value::Number {
             unscaled: col.as_primitive::<Decimal128Type>().value(i),
@@ -1862,19 +1882,6 @@ fn value_at(col: &ArrayRef, i: usize, zone: Tz) -> SfResult<Value> {
         DataType::Null => Value::Null,
         t if variant::Kind::of(t).is_some() => {
             variant::display_at(col, i, Some(zone))?.map_or(Value::Null, Value::Text)
-        }
-        t if timestamp_tz::is_timestamp_tz(t) => {
-            let s = col.as_struct();
-            let instant = s.column(0).as_primitive::<TimestampNanosecondType>();
-            let offset = s.column(1).as_primitive::<Int16Type>();
-            if instant.is_null(i) || offset.is_null(i) {
-                Value::Null
-            } else {
-                Value::TimestampTz {
-                    nanos: i128::from(instant.value(i)),
-                    offset_minutes: offset.value(i),
-                }
-            }
         }
         other => return Err(SfError::not_supported(format!("result type {other}"))),
     })

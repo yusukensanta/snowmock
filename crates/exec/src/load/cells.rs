@@ -4,10 +4,11 @@
 
 use arrow::array::timezone::Tz;
 use arrow::array::{Array, ArrayRef, AsArray};
-use arrow::datatypes::{DataType, Field, TimeUnit, TimestampNanosecondType};
+use arrow::datatypes::{DataType, Field};
 use snowmock_core::{SfError, SfResult, SfType, civil};
 
 use super::{Columns, one_type};
+use crate::instants::{self, ntz_type};
 use crate::session_formats::{OWN_TEXT, SessionFormats};
 use crate::sized::Encoding;
 use crate::{as_text, format_funcs, ltz};
@@ -223,8 +224,12 @@ impl Columns {
     ) -> SfResult<Vec<Option<String>>> {
         let name = &self.names[at];
         // Which of the two types one in UTC has here isn't recorded.
-        let ntz = DataType::Timestamp(TimeUnit::Nanosecond, None);
-        if in_utc && (formats.output(&ntz).or(formats.output(typed.data_type()))).is_some() {
+        if in_utc
+            && (formats
+                .output(&ntz_type())
+                .or(formats.output(typed.data_type())))
+            .is_some()
+        {
             return Err(SfError::not_supported(format!(
                 "COPY of the Parquet column '{name}', a timestamp in UTC, as text with \
                  TIMESTAMP_NTZ_OUTPUT_FORMAT or TIMESTAMP_LTZ_OUTPUT_FORMAT"
@@ -272,9 +277,8 @@ impl Columns {
         let mut walls = Vec::with_capacity(self.values[at].len());
         for array in &self.moments[at] {
             let (typed, _) = one_type("", &self.names[at], array)?;
-            for nanos in typed.as_primitive::<TimestampNanosecondType>() {
+            for nanos in instants::values(&typed).map_err(|e| crate::engine_error(&e))? {
                 let wall = nanos.map(|nanos| {
-                    let nanos = i128::from(nanos);
                     ltz::offset_at(nanos, zone).map(|offset| (nanos + offset, offset))
                 });
                 walls.push(wall.transpose()?);

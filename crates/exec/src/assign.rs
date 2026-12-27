@@ -9,15 +9,13 @@ use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, StringArray, new_null_array};
 use arrow::datatypes::{
-    DataType, Decimal128Type, Field, Float64Type, Int16Type, Time64NanosecondType, TimeUnit,
-    TimestampNanosecondType,
+    DataType, Decimal128Type, Field, Float64Type, Time64NanosecondType, TimeUnit,
 };
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use snowmock_core::{SfError, SfResult, SfType};
 
 use crate::instants::{self, Stamp};
 use crate::session_formats::{OWN_TEXT, Storing};
-use crate::timestamp_tz::is_timestamp_tz;
 use crate::{
     ColumnSpec, StatementTime, cast, detect, engine_error, now, sf_type_of, sized, variant,
 };
@@ -621,12 +619,7 @@ fn raw(ty: SfType, values: &ArrayRef, row: usize) -> String {
     if values.is_null(row) {
         return "NULL".into();
     }
-    let units = |scale: u8| {
-        let nanos = arrow::compute::cast(values, &DataType::Int64).map_or(0, |v| {
-            v.as_primitive::<arrow::datatypes::Int64Type>().value(row)
-        });
-        (nanos / 10_i64.pow(9 - u32::from(scale.min(9)))).to_string()
-    };
+    let units = |nanos: i128, scale: u8| nanos / 10_i128.pow(9 - u32::from(scale.min(9)));
     match (ty, values.data_type()) {
         (SfType::Varchar { .. }, _) => format!("\"{}\"", shown(values, row)),
         (SfType::Boolean, DataType::Boolean) => {
@@ -640,20 +633,31 @@ fn raw(ty: SfType, values: &ArrayRef, row: usize) -> String {
             .as_primitive::<arrow::datatypes::Date32Type>()
             .value(row)
             .to_string(),
-        (
-            SfType::Time { scale }
-            | SfType::TimestampNtz { scale }
-            | SfType::TimestampLtz { scale },
-            DataType::Time64(TimeUnit::Nanosecond) | DataType::Timestamp(TimeUnit::Nanosecond, _),
-        ) => units(scale),
+        (SfType::Time { scale }, DataType::Time64(TimeUnit::Nanosecond)) => units(
+            values
+                .as_primitive::<Time64NanosecondType>()
+                .value(row)
+                .into(),
+            scale,
+        )
+        .to_string(),
+        (SfType::TimestampNtz { scale } | SfType::TimestampLtz { scale }, stored)
+            if matches!(Stamp::of(stored), Some(Stamp::Ntz | Stamp::Ltz)) =>
+        {
+            match instants::value(values, row) {
+                Ok(Some(at)) => units(at, scale).to_string(),
+                _ => shown(values, row),
+            }
+        }
         // One number: the instant, and in its last 14 bits the minutes east of
         // UTC and 1440 (recorded 2026-12-26).
-        (SfType::TimestampTz { scale }, stored) if is_timestamp_tz(stored) => {
-            let parts = values.as_struct();
-            let instant = parts.column(0).as_primitive::<TimestampNanosecondType>();
-            let offset = parts.column(1).as_primitive::<Int16Type>().value(row);
-            let units = instant.value(row) / 10_i64.pow(9 - u32::from(scale.min(9)));
-            ((i128::from(units) << 14) + i128::from(offset) + 1440).to_string()
+        (SfType::TimestampTz { scale }, stored) if Stamp::of(stored) == Some(Stamp::Tz) => {
+            match instants::zoned_value(values, row) {
+                Ok(Some((at, offset))) => {
+                    ((units(at, scale) << 14) + i128::from(offset) + 1440).to_string()
+                }
+                _ => shown(values, row),
+            }
         }
         (SfType::Binary { .. }, DataType::Binary) => {
             let bytes = values.as_binary::<i32>().value(row);
@@ -678,7 +682,7 @@ mod tests {
 
     use arrow::array::{
         BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float64Array, StringArray,
-        Time64NanosecondArray, TimestampNanosecondArray,
+        Time64NanosecondArray,
     };
 
     #[test]
@@ -756,12 +760,22 @@ mod tests {
             ),
             (
                 SfType::TimestampNtz { scale: 9 },
-                Arc::new(TimestampNanosecondArray::from(vec![instant])),
+                instants::column(
+                    false,
+                    std::iter::once(Ok(Some(instant))),
+                    crate::ltz::overflow,
+                )
+                .unwrap(),
                 "1709212455123000000",
             ),
             (
                 SfType::TimestampNtz { scale: 3 },
-                Arc::new(TimestampNanosecondArray::from(vec![instant])),
+                instants::column(
+                    false,
+                    std::iter::once(Ok(Some(instant))),
+                    crate::ltz::overflow,
+                )
+                .unwrap(),
                 "1709212455123",
             ),
             (

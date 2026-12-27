@@ -23,8 +23,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-use arrow::array::AsArray as _;
-use arrow::datatypes::{DataType, Field, FieldRef, TimeUnit, TimestampNanosecondType};
+use arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
@@ -40,7 +39,8 @@ use snowmock_core::{SfError, SfType};
 use snowmock_sql::{LIST_CELL, OWN_CELL};
 
 use crate::arith::Fixed;
-use crate::instants::{ltz_type, ntz_type};
+use crate::instants::{self, Stamp, ltz_type, ntz_type};
+use crate::ltz::overflow;
 use crate::session_formats::SessionFormats;
 use crate::typing::IsBytes as _;
 use crate::widths::{self, Rule, Width};
@@ -323,8 +323,7 @@ fn far_date(own: &Expr) -> Option<String> {
         return None;
     }
     let day = ScalarValue::from(text).cast_to(&DataType::Date32).ok()?;
-    let nanos = DataType::Timestamp(TimeUnit::Nanosecond, None);
-    let fails = !day.is_null() && day.cast_to(&nanos).is_err();
+    let fails = !day.is_null() && day.cast_to(&ntz_type()).is_err();
     fails.then(|| text.to_string())
 }
 
@@ -1048,13 +1047,14 @@ impl ScalarUDFImpl for InUtc {
             return internal_err!("{} takes one argument", self.name());
         };
         let array = value.to_array(args.number_rows)?;
-        let instants = array.as_primitive::<TimestampNanosecondType>();
-        if timestamp_tz::is_timestamp_tz(&self.to) {
-            let offsets = vec![Some(0); instants.len()];
-            let array = timestamp_tz::column(instants.iter().collect(), offsets)?;
-            return Ok(ColumnarValue::Array(array));
-        }
-        let array = instants.clone().with_data_type(self.to.clone());
-        Ok(ColumnarValue::Array(Arc::new(array)))
+        let values = instants::values(&array)?;
+        let array = match Stamp::of(&self.to) {
+            Some(Stamp::Tz) => {
+                instants::zoned_column(values.map(|at| Ok(at.map(|at| (at, 0)))), overflow)?
+            }
+            Some(stamp) => instants::column(stamp == Stamp::Ltz, values.map(Ok), overflow)?,
+            None => return internal_err!("{} gives no {}", self.name(), self.to),
+        };
+        Ok(ColumnarValue::Array(array))
     }
 }

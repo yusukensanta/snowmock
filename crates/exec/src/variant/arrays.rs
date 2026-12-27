@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use arrow::array::{
     ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float64Array, StringArray,
-    Time64NanosecondArray, TimestampNanosecondArray,
+    Time64NanosecondArray,
 };
 use arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
 use datafusion::error::{DataFusionError, Result};
@@ -31,6 +31,8 @@ use super::json::{self, Duplicates, Json, Number};
 use super::typed::Typed;
 use super::{Kind, failed_cast};
 use crate::format_funcs::scale_of;
+use crate::instants::{self, ltz_type, ntz_type};
+use crate::ltz::overflow;
 use crate::sized;
 use crate::{literal, sf_type_of, timestamp_tz};
 
@@ -819,19 +821,18 @@ fn own(name: &str, rows: Vec<Option<Json>>) -> SfResult<ArrayRef> {
             _ => None,
         }))),
         "TIME" => Arc::new(Time64NanosecondArray::from_iter(rows.map(nanos))),
-        "TIMESTAMP_NTZ" => Arc::new(TimestampNanosecondArray::from_iter(rows.map(nanos))),
-        "TIMESTAMP_LTZ" => {
-            Arc::new(TimestampNanosecondArray::from_iter(rows.map(nanos)).with_timezone("UTC"))
+        "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" => {
+            let values = rows.map(|v| Ok(nanos(v).map(i128::from)));
+            instants::column(name == "TIMESTAMP_LTZ", values, overflow)
+                .map_err(|e| SfError::internal(format!("AS_{name}: {e}")))?
         }
         "TIMESTAMP_TZ" => {
-            let (instants, offsets) = rows
-                .map(|v| match v {
-                    Some(Typed::Tz(at, offset, _)) => (Some(at), Some(offset)),
-                    _ => (None, None),
-                })
-                .unzip();
-            timestamp_tz::column(instants, offsets)
-                .map_err(|e| SfError::internal(format!("AS_TIMESTAMP_TZ: {e}")))?
+            let values = rows.map(|v| match v {
+                Some(Typed::Tz(at, offset, _)) => Ok(Some((at.into(), offset))),
+                _ => Ok(None),
+            });
+            instants::zoned_column(values, overflow)
+                .map_err(|e| SfError::internal(format!("AS_{name}: {e}")))?
         }
         _ => Arc::new(BinaryArray::from_iter(rows.map(|v| match v {
             Some(Typed::Binary(bytes)) => Some(bytes),
@@ -852,8 +853,8 @@ impl Gives {
             Own(name) => match name {
                 "DATE" => DataType::Date32,
                 "TIME" => DataType::Time64(TimeUnit::Nanosecond),
-                "TIMESTAMP_NTZ" => DataType::Timestamp(TimeUnit::Nanosecond, None),
-                "TIMESTAMP_LTZ" => DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+                "TIMESTAMP_NTZ" => ntz_type(),
+                "TIMESTAMP_LTZ" => ltz_type(),
                 "TIMESTAMP_TZ" => timestamp_tz::struct_type(),
                 _ => DataType::Binary,
             },

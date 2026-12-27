@@ -16,8 +16,8 @@ use arrow::array::{Array, ArrayRef, AsArray, StringArray, StringBuilder};
 use arrow::compute::cast;
 use arrow::datatypes::{
     DataType, Date32Type, Decimal128Type, Field, FieldRef, Float32Type, Float64Type, Int8Type,
-    Int16Type, Int32Type, Int64Type, Time64NanosecondType, TimeUnit, TimestampNanosecondType,
-    UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    Int16Type, Int32Type, Int64Type, Time64NanosecondType, TimeUnit, UInt8Type, UInt16Type,
+    UInt32Type, UInt64Type,
 };
 use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result};
@@ -31,6 +31,7 @@ use snowmock_core::{SfError, SfResult, SfType, Value};
 
 use crate::detect;
 use crate::format_funcs::{self, Target};
+use crate::instants::{self, Stamp};
 use crate::session_formats::{OWN_TEXT, Storing};
 use crate::sized::{self, Encoding};
 use crate::timestamp_tz::{self, is_timestamp_tz};
@@ -339,29 +340,13 @@ pub(crate) fn values_of_scale(array: &ArrayRef, scale: u8) -> SfResult<Vec<Optio
                 Scale(scale),
             )))
         }),
-        DataType::Timestamp(TimeUnit::Nanosecond, zone) => each(&|i| {
-            let at = array.as_primitive::<TimestampNanosecondType>().value(i);
-            Ok(Json::Typed(match zone {
-                // [`LTZ`] says what the offset is.
-                Some(_) => Typed::Ltz(at, 0, Scale(scale)),
-                None => Typed::Ntz(at, Scale(scale)),
-            }))
-        }),
         DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
             let bytes = cast(array, &DataType::Binary)
                 .map_err(|e| SfError::internal(format!("binary: {e}")))?;
             let bytes = bytes.as_binary::<i32>();
             each(&|i| Ok(Json::Typed(Typed::Binary(bytes.value(i).to_vec()))))
         }
-        t if is_timestamp_tz(t) => {
-            let column = array.as_struct();
-            let instants = column.column(0).as_primitive::<TimestampNanosecondType>();
-            let offsets = column.column(1).as_primitive::<Int16Type>();
-            each(&|i| {
-                let value = Typed::Tz(instants.value(i), offsets.value(i), Scale(scale));
-                Ok(Json::Typed(value))
-            })
-        }
+        t if Stamp::of(t).is_some() => timestamps(array, Scale(scale)),
         t if is_text(t) => {
             let text = cast(array, &DataType::Utf8)
                 .map_err(|e| SfError::internal(format!("text: {e}")))?;
@@ -372,6 +357,28 @@ pub(crate) fn values_of_scale(array: &ArrayRef, scale: u8) -> SfResult<Vec<Optio
         }
         other => Err(unconvertible(other)),
     }
+}
+
+/// The timestamps of `array`, whose type has `scale`.
+fn timestamps(array: &ArrayRef, scale: Scale) -> SfResult<Vec<Option<Json>>> {
+    let bad = |e: DataFusionError| crate::engine_error(&e);
+    if Stamp::of(array.data_type()) == Some(Stamp::Tz) {
+        let value = |(at, minutes)| Ok(Json::Typed(Typed::Tz(Typed::nanos(at)?, minutes, scale)));
+        let rows = instants::zoned(array).map_err(bad)?;
+        return rows.map(|v| v.map(value).transpose()).collect();
+    }
+    let ltz = Stamp::of(array.data_type()) == Some(Stamp::Ltz);
+    let value = |at| {
+        let at = Typed::nanos(at)?;
+        Ok(Json::Typed(if ltz {
+            // [`LTZ`] says what the offset is.
+            Typed::Ltz(at, 0, scale)
+        } else {
+            Typed::Ntz(at, scale)
+        }))
+    };
+    let rows = instants::values(array).map_err(bad)?;
+    rows.map(|v| v.map(value).transpose()).collect()
 }
 
 /// The error for an engine type that Snowflake has no type for.

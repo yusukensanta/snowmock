@@ -25,13 +25,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use arrow::array::timezone::Tz;
-use arrow::array::{
-    Array, ArrayRef, AsArray, Date32Array, StringArray, Time64NanosecondArray,
-    TimestampNanosecondArray,
-};
+use arrow::array::{Array, ArrayRef, AsArray, Date32Array, StringArray, Time64NanosecondArray};
 use arrow::compute::kernels::cast_utils::string_to_datetime;
 use arrow::compute::{CastOptions, cast_with_options};
-use arrow::datatypes::{DataType, Field, FieldRef, Int16Type, TimeUnit, TimestampNanosecondType};
+use arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
 use datafusion::catalog::Session;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -54,7 +51,7 @@ use snowmock_core::{SfError, SfResult};
 use crate::as_text;
 use crate::date_trunc::{civil_from_days, instant, local};
 use crate::detect;
-use crate::instants::ltz_type;
+use crate::instants::{self, Stamp, at_offset, ltz_type, ntz_type};
 use crate::lazy;
 use crate::number_text;
 use crate::plan_widths;
@@ -166,9 +163,7 @@ fn convert_plain(array: &ArrayRef, to: &DataType, tz: Tz, safe: bool) -> Result<
     if is_timestamp_tz(from) {
         return from_tz(array, to, &options);
     }
-    let ns_type = DataType::Timestamp(TimeUnit::Nanosecond, None);
-    let ns = cast_with_options(array, &ns_type, &options)?;
-    let ns = ns.as_primitive::<TimestampNanosecondType>();
+    let times = times(array, &options)?;
     if zoned(to) {
         let text = if is_text(from) {
             Some(cast_with_options(array, &DataType::Utf8, &options)?)
@@ -176,36 +171,52 @@ fn convert_plain(array: &ArrayRef, to: &DataType, tz: Tz, safe: bool) -> Result<
             None
         };
         let text = text.as_ref().map(AsArray::as_string::<i32>);
-        let out = ns
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                let Some(v) = v else { return Ok(None) };
-                let out = match text {
-                    Some(text) if has_offset(text.value(i), v) => Some(v),
-                    text => from_wall(i128::from(v), tz, text.is_some())
-                        .and_then(|at| i64::try_from(at).ok()),
-                };
-                match out {
-                    None if !safe => Err(overflow()),
-                    out => Ok(out),
-                }
-            })
-            .collect::<Result<TimestampNanosecondArray>>()?;
-        return Ok(cast_with_options(&out.with_timezone("UTC"), to, &options)?);
+        let out = times.into_iter().enumerate().map(|(i, v)| {
+            let Some(v) = v else { return Ok(None) };
+            let out = match text {
+                Some(text) if has_offset(text.value(i), v) => Some(v),
+                text => from_wall(v, tz, text.is_some()),
+            };
+            match out.filter(|at| instants::fits(*at)) {
+                None if !safe => Err(overflow()),
+                out => Ok(out),
+            }
+        });
+        let out = instants::column(true, out, overflow)?;
+        return Ok(cast_with_options(&out, to, &options)?);
     }
     // The wall clock of each instant, and how far it is ahead of UTC.
-    let walls = ns.iter().map(|v| {
-        v.map(|v| {
-            local(v.into(), Some(&tz))
-                .map(|wall| (wall, wall - i128::from(v)))
+    let walls = times.into_iter().map(|at| {
+        at.map(|at| {
+            local(at, Some(&tz))
+                .map(|wall| (wall, wall - at))
                 .ok_or_else(overflow)
         })
         .transpose()
     });
+    from_clocks(walls, to, &options)
+}
+
+/// The dates and timestamps of `array`, or its text, which [`detect::readable`] has
+/// made readable, as nanoseconds since 1970.
+fn times(array: &ArrayRef, options: &CastOptions) -> Result<Vec<Option<i128>>> {
+    if matches!(Stamp::of(array.data_type()), Some(Stamp::Ntz | Stamp::Ltz)) {
+        return Ok(instants::values(array)?.collect());
+    }
+    let times = cast_with_options(array, &ntz_type(), options)?;
+    Ok(instants::values(&times)?.collect())
+}
+
+/// Wall clocks, each with how far it is ahead of UTC, as `to`: a date, a time, a
+/// timestamp without a zone or text.
+fn from_clocks(
+    clocks: impl Iterator<Item = Result<Option<(i128, i128)>>>,
+    to: &DataType,
+    options: &CastOptions,
+) -> Result<ArrayRef> {
     Ok(match to {
         DataType::Date32 => Arc::new(
-            walls
+            clocks
                 .map(|w| {
                     w?.map(|(wall, _)| i32::try_from(wall.div_euclid(DAY)).map_err(|_| overflow()))
                         .transpose()
@@ -213,28 +224,26 @@ fn convert_plain(array: &ArrayRef, to: &DataType, tz: Tz, safe: bool) -> Result<
                 .collect::<Result<Date32Array>>()?,
         ),
         DataType::Time64(unit) => {
-            let time = walls
+            let time = clocks
                 .map(|w| {
                     w?.map(|(wall, _)| i64::try_from(wall.rem_euclid(DAY)).map_err(|_| overflow()))
                         .transpose()
                 })
                 .collect::<Result<Time64NanosecondArray>>()?;
-            cast_with_options(&time, &DataType::Time64(*unit), &options)?
+            cast_with_options(&time, &DataType::Time64(*unit), options)?
         }
         DataType::Timestamp(..) => {
-            let wall = walls
-                .map(|w| match w?.map(|(wall, _)| i64::try_from(wall)) {
-                    Some(Err(_)) if !safe => Err(overflow()),
-                    wall => Ok(wall.and_then(std::result::Result::ok)),
-                })
-                .collect::<Result<TimestampNanosecondArray>>()?;
-            cast_with_options(&wall, to, &options)?
+            let walls = clocks.map(|w| match w?.map(|(wall, _)| wall) {
+                Some(wall) if options.safe && !instants::fits(wall) => Ok(None),
+                wall => Ok(wall),
+            });
+            cast_with_options(&instants::column(false, walls, overflow)?, to, options)?
         }
         _ => {
-            let text = walls
+            let text = clocks
                 .map(|w| Ok(w?.map(|(wall, offset)| format_ltz(wall, offset))))
                 .collect::<Result<StringArray>>()?;
-            cast_with_options(&text, to, &options)?
+            cast_with_options(&text, to, options)?
         }
     })
 }
@@ -242,44 +251,34 @@ fn convert_plain(array: &ArrayRef, to: &DataType, tz: Tz, safe: bool) -> Result<
 /// A `TIMESTAMP_TZ` column as `to`: its wall clock, but the instant for a
 /// `TIMESTAMP_LTZ` (recorded, #221).
 fn from_tz(array: &ArrayRef, to: &DataType, options: &CastOptions) -> Result<ArrayRef> {
-    let parts = array.as_struct();
-    let instants = parts.column(0).as_primitive::<TimestampNanosecondType>();
-    let offsets = parts.column(1).as_primitive::<Int16Type>();
-    // A NULL struct's children are arbitrary.
-    let rows = (0..array.len()).map(|i| {
-        let valid = array.is_valid(i) && instants.is_valid(i) && offsets.is_valid(i);
-        valid.then(|| {
-            (
-                instants.value(i),
-                i128::from(offsets.value(i)) * 60 * SECOND,
-            )
-        })
-    });
+    let rows = instants::zoned(array)?;
     if zoned(to) {
-        let out: TimestampNanosecondArray = rows.map(|row| row.map(|(at, _)| at)).collect();
-        return Ok(cast_with_options(&out.with_timezone("UTC"), to, options)?);
-    }
-    if is_text(to) {
-        let out: StringArray = rows
-            .map(|row| row.map(|(at, offset)| format_ltz(i128::from(at) + offset, offset)))
-            .collect();
+        let out = rows.map(|row| Ok(row.map(|(at, _)| at)));
+        let out = instants::column(true, out, overflow)?;
         return Ok(cast_with_options(&out, to, options)?);
     }
-    let out = rows
-        .map(|row| {
-            row.map(|(at, offset)| i64::try_from(i128::from(at) + offset).map_err(|_| overflow()))
-                .transpose()
-        })
-        .collect::<Result<TimestampNanosecondArray>>()?;
-    Ok(cast_with_options(&out, to, options)?)
+    let walls = rows.map(|row| {
+        Ok(row.map(|(at, minutes)| {
+            let wall = at_offset(at, minutes);
+            (wall, wall - at)
+        }))
+    });
+    // A wall clock that a `TIMESTAMP_NTZ` can't hold is an error under `TRY_CAST`
+    // too: the value is a timestamp on Snowflake.
+    let options = CastOptions {
+        safe: false,
+        ..options.clone()
+    };
+    from_clocks(walls, to, &options)
 }
 
 /// Whether the timestamp string names its offset, given its nanoseconds as
 /// read in UTC: one that doesn't is read differently an hour to the east.
-fn has_offset(text: &str, in_utc: i64) -> bool {
+fn has_offset(text: &str, in_utc: i128) -> bool {
     let east: Option<Tz> = "+01:00".parse().ok();
     east.and_then(|tz| string_to_datetime(&tz, text).ok())
         .and_then(|t| t.timestamp_nanos_opt())
+        .map(i128::from)
         == Some(in_utc)
 }
 
@@ -337,9 +336,9 @@ fn date_and_time(wall: i128) -> Result<(String, String)> {
     Ok((date, time))
 }
 
-/// The instant `ns` as text a column of type `to` reads.
-fn cell_text(ns: i64, to: &DataType, tz: Tz) -> Result<String> {
-    let wall = local(ns.into(), Some(&tz)).ok_or_else(overflow)?;
+/// The instant `at` as text a column of type `to` reads.
+fn cell_text(at: i128, to: &DataType, tz: Tz) -> Result<String> {
+    let wall = local(at, Some(&tz)).ok_or_else(overflow)?;
     let (date, time) = date_and_time(wall)?;
     Ok(match to {
         DataType::Date32 => format!("{OWN_TEXT}{date}"),
@@ -347,11 +346,10 @@ fn cell_text(ns: i64, to: &DataType, tz: Tz) -> Result<String> {
         DataType::Timestamp(_, None) => format!("{OWN_TEXT}{date} {time}"),
         // The instant itself, so a repeated hour keeps its pass.
         DataType::Timestamp(_, Some(_)) => {
-            let utc =
-                arrow::temporal_conversions::timestamp_ns_to_datetime(ns).ok_or_else(overflow)?;
-            format!("{OWN_TEXT}{}Z", utc.format("%Y-%m-%dT%H:%M:%S%.9f"))
+            let (date, time) = date_and_time(at)?;
+            format!("{OWN_TEXT}{date}T{time}Z")
         }
-        _ => format_ltz(wall, wall - i128::from(ns)),
+        _ => format_ltz(wall, wall - at),
     })
 }
 
@@ -490,9 +488,8 @@ impl ScalarUDFImpl for Ltz {
                     } else {
                         Arc::clone(&array)
                     };
-                    let ns_type = DataType::Timestamp(TimeUnit::Nanosecond, None);
-                    let ns = cast_with_options(&source, &ns_type, &options)?;
-                    convert_instant(&ns)
+                    let times = cast_with_options(&source, &ntz_type(), &options)?;
+                    instants::column(true, instants::values(&times)?.map(Ok), overflow)?
                 }
             }
         };
@@ -504,37 +501,29 @@ impl ScalarUDFImpl for Ltz {
     }
 }
 
-/// Nanoseconds since the epoch, tagged as instants.
-fn convert_instant(ns: &ArrayRef) -> ArrayRef {
-    Arc::new(
-        ns.as_primitive::<TimestampNanosecondType>()
-            .clone()
-            .with_timezone("UTC"),
-    )
-}
-
 /// Each instant of `array` as text a column of type `to` reads.
 fn cells(array: &ArrayRef, to: &DataType, tz: Tz) -> Result<ArrayRef> {
+    if is_timestamp_tz(to) {
+        return tz_texts(array, tz);
+    }
+    let text = |at: Option<i128>, tz| at.map(|at| cell_text(at, to, tz)).transpose();
+    if is_timestamp_tz(array.data_type()) {
+        // Its wall clock, which is that of the same instant in UTC.
+        let utc = zone("UTC")?;
+        let texts = instants::zoned(array)?
+            .map(|v| text(v.map(|(at, minutes)| at_offset(at, minutes)), utc))
+            .collect::<Result<StringArray>>()?;
+        return Ok(Arc::new(texts));
+    }
     let options = CastOptions {
         safe: false,
         ..CastOptions::default()
     };
-    if is_timestamp_tz(to) {
-        return tz_texts(array, tz);
-    }
-    let (ns, tz) = if is_timestamp_tz(array.data_type()) {
-        // Its wall clock, which is that of the same instant in UTC.
-        let wall = DataType::Timestamp(TimeUnit::Nanosecond, None);
-        (from_tz(array, &wall, &options)?, zone("UTC")?)
-    } else {
-        (cast_with_options(array, &ltz_type(), &options)?, tz)
-    };
-    Ok(Arc::new(
-        ns.as_primitive::<TimestampNanosecondType>()
-            .iter()
-            .map(|v| v.map(|v| cell_text(v, to, tz)).transpose())
-            .collect::<Result<StringArray>>()?,
-    ))
+    let held = cast_with_options(array, &ltz_type(), &options)?;
+    let texts = instants::values(&held)?
+        .map(|at| text(at, tz))
+        .collect::<Result<StringArray>>()?;
+    Ok(Arc::new(texts))
 }
 
 /// Each date or timestamp of `array` as the text of the `TIMESTAMP_TZ` that a cast
@@ -546,16 +535,14 @@ pub(crate) fn tz_texts(array: &ArrayRef, tz: Tz) -> Result<ArrayRef> {
 /// Each timestamp of `array` as the text of the instant that a cast to `TIMESTAMP_LTZ`
 /// in the zone `tz` makes of it, which such a column reads as that instant.
 pub(crate) fn ltz_texts(array: &ArrayRef, tz: Tz) -> Result<ArrayRef> {
-    let instants = convert(array, &ltz_type(), tz, false)?;
+    let held = convert(array, &ltz_type(), tz, false)?;
     Ok(Arc::new(
-        instants
-            .as_primitive::<TimestampNanosecondType>()
-            .iter()
+        instants::values(&held)?
             .map(|at| {
                 let Some(at) = at else {
                     return Ok(None);
                 };
-                let (date, time) = date_and_time(i128::from(at))?;
+                let (date, time) = date_and_time(at)?;
                 Ok(Some(format!("{OWN_TEXT}{date} {time} +00:00")))
             })
             .collect::<Result<StringArray>>()?,
@@ -564,17 +551,13 @@ pub(crate) fn ltz_texts(array: &ArrayRef, tz: Tz) -> Result<ArrayRef> {
 
 /// Each value of a `TIMESTAMP_TZ` column as text that such a column reads.
 fn tz_cells(array: &ArrayRef) -> Result<ArrayRef> {
-    let (instants, offsets) = timestamp_tz::parts(array.as_struct());
     Ok(Arc::new(
-        instants
-            .iter()
-            .zip(&offsets)
+        instants::zoned(array)?
             .map(|value| {
-                let (Some(at), Some(offset)) = value else {
+                let Some((at, offset)) = value else {
                     return Ok(None);
                 };
-                let wall = i128::from(at) + i128::from(offset) * 60 * SECOND;
-                let (date, time) = date_and_time(wall)?;
+                let (date, time) = date_and_time(at_offset(at, offset))?;
                 let sign = if offset < 0 { '-' } else { '+' };
                 let (hours, minutes) = (offset.abs() / 60, offset.abs() % 60);
                 Ok(Some(format!(
@@ -1224,11 +1207,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_wall_clock_of_a_timestamp_tz_may_be_past_the_last_instant() {
+        let utc: Tz = zone("+00:00").unwrap();
+        let last = i128::from(i64::MAX);
+        // 23:47 on 2262-04-11 in UTC, which is the next day at +14:00.
+        let one = std::iter::once(Ok(Some((last, 840))));
+        let array = instants::zoned_column(one, overflow).unwrap();
+        let wall = last + 14 * 3_600 * SECOND;
+        let cast = |to: &DataType| convert(&array, to, utc, false);
+        assert_eq!(
+            cast(&DataType::Date32).unwrap().as_ref(),
+            &Date32Array::from(vec![i32::try_from(wall / DAY).unwrap()])
+        );
+        assert_eq!(
+            cast(&DataType::Time64(TimeUnit::Nanosecond))
+                .unwrap()
+                .as_ref(),
+            &Time64NanosecondArray::from(vec![i64::try_from(wall % DAY).unwrap()])
+        );
+        for safe in [false, true] {
+            let error = convert(&array, &ntz_type(), utc, safe).unwrap_err();
+            assert!(error.to_string().contains("2262-04-11"), "{error}");
+        }
+    }
+
+    #[test]
     fn a_string_names_its_offset_or_not() {
         let utc: Tz = zone("+00:00").unwrap();
         let named = |s: &str| {
             let read = string_to_datetime(&utc, s).unwrap();
-            has_offset(s, read.timestamp_nanos_opt().unwrap())
+            has_offset(s, read.timestamp_nanos_opt().unwrap().into())
         };
         for s in [
             "2024-05-17 00:30:00Z",

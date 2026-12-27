@@ -64,13 +64,32 @@ pub(crate) fn zoned(array: &dyn Array) -> Result<impl Iterator<Item = Option<(i1
         return internal_err!("{} is no TIMESTAMP_TZ", array.data_type());
     }
     let parts = array.as_struct();
+    Ok((0..parts.len()).map(|i| zoned_row(parts, i)))
+}
+
+/// Row `i` of a `TIMESTAMP_TZ` column.
+fn zoned_row(parts: &StructArray, i: usize) -> Option<(i128, i16)> {
     let instants = parts.column(0).as_primitive::<TimestampNanosecondType>();
     let offsets = parts.column(1).as_primitive::<Int16Type>();
     // What a NULL struct has in its fields is arbitrary.
-    Ok((0..parts.len()).map(|i| {
-        (parts.is_valid(i) && instants.is_valid(i))
-            .then(|| (i128::from(instants.value(i)), offsets.value(i)))
-    }))
+    (parts.is_valid(i) && instants.is_valid(i) && offsets.is_valid(i))
+        .then(|| (i128::from(instants.value(i)), offsets.value(i)))
+}
+
+/// The value of row `i` of a `TIMESTAMP_NTZ` or `TIMESTAMP_LTZ` column.
+pub(crate) fn value(array: &dyn Array, i: usize) -> Result<Option<i128>> {
+    let Some(values) = array.as_primitive_opt::<TimestampNanosecondType>() else {
+        return internal_err!("{} is no timestamp", array.data_type());
+    };
+    Ok(values.is_valid(i).then(|| values.value(i).into()))
+}
+
+/// The instant and the offset of row `i` of a `TIMESTAMP_TZ` column.
+pub(crate) fn zoned_value(array: &dyn Array, i: usize) -> Result<Option<(i128, i16)>> {
+    if !is_timestamp_tz(array.data_type()) {
+        return internal_err!("{} is no TIMESTAMP_TZ", array.data_type());
+    }
+    Ok(zoned_row(array.as_struct(), i))
 }
 
 /// The wall clock of an instant at an offset in minutes.
