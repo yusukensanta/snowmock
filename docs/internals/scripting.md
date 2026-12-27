@@ -109,6 +109,7 @@ References: [CALL](https://docs.snowflake.com/en/sql-reference/sql/call), [Store
 - **`CREATE PROCEDURE` checks only the shape of the body**: its blocks, branches and loops. Snowflake checks its statements and expressions too. Here a statement that snowmock can't read may be one that Snowflake can, so the call fails instead.
 - **What only the call refuses**, with `SNOWMOCK-0001`: `EXECUTE AS RESTRICTED CALLER`, a return type that snowmock doesn't have (`GEOGRAPHY`, `VECTOR`, `ARRAY(INT)`), a procedure declared in a block.
 - `CALL IDENTIFIER('a b')()` and `IDENTIFIER('')` are `001003` here and `000904` on Snowflake. A bare name in the brackets is a syntax error on both, at another place.
+- **Not recorded**: what `CALL db..p()` answers for a procedure that exists. That the name is `db.PUBLIC.p` is from the error for one that doesn't.
 - **A procedure that an earlier version stored** runs with the rights of its owner, whatever it was created with: that version didn't keep `EXECUTE AS`. Create it again.
 - A procedure that returns a `VARCHAR` gives a text; on Snowflake `RETURN SQLROWCOUNT` and `RETURN (SELECT COUNT(*) …)` keep the type of a number.
 - Privileges aren't checked, as nowhere else ([grants](grants.md)).
