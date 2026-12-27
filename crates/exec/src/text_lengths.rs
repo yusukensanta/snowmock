@@ -53,8 +53,9 @@ const UNBOUNDED: u32 = snowmock_sql::CAST_VARCHAR_LENGTH;
 /// The same for bytes: the length of a cast to `BINARY` without one.
 const UNBOUNDED_BINARY: u32 = 67_108_864;
 
-/// `plan` with each string function's result length recorded.
-pub(crate) fn with_lengths(plan: LogicalPlan) -> Result<LogicalPlan> {
+/// `plan` with each string function's result length recorded, and with `lists`
+/// those of `VALUES` lists of constants ([`list_lengths`]).
+pub(crate) fn with_lengths(plan: LogicalPlan, lists: bool) -> Result<LogicalPlan> {
     // A recursive step may grow past the anchor's length (see `plan_widths`).
     if plan.exists(|node| Ok(matches!(node, LogicalPlan::RecursiveQuery(_))))? {
         return Ok(plan);
@@ -116,7 +117,7 @@ pub(crate) fn with_lengths(plan: LogicalPlan) -> Result<LogicalPlan> {
                     .collect();
                 LogicalPlan::Aggregate(Aggregate::try_new(a.input, groups, calls)?)
             }
-            LogicalPlan::Values(list) => list_lengths(list)?,
+            LogicalPlan::Values(list) if lists => list_lengths(list)?,
             // A parent's schema is built from its inputs', so it is rebuilt
             // to carry the lengths up.
             other => other.recompute_schema()?,
