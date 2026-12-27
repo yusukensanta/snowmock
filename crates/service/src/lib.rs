@@ -10513,7 +10513,7 @@ mod tests {
             let err = svc
                 .execute_with_binds(&token, "select ?", &binds)
                 .unwrap_err();
-            assert_eq!(err.error.code, "000013", "{ty} {text}");
+            assert_eq!(err.error.code, "SNOWMOCK-0001", "{ty} {text}");
         }
     }
 
