@@ -38,7 +38,7 @@ use crate::outer_refs;
 use crate::timestamp_tz::{self, is_timestamp_tz};
 use crate::variant;
 use crate::widths::{self, Width};
-use crate::{branches, iff, mixed_bytes};
+use crate::{branches, concat, iff, mixed_bytes};
 
 fn is_tz(expr: &Expr, schema: &DFSchema) -> bool {
     expr.type_of(schema).is_ok_and(|t| is_timestamp_tz(&t))
@@ -221,6 +221,10 @@ fn compare(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
             }
             None => false,
         },
+        Expr::Like(like) => {
+            let value = text(&mut like.expr, schema);
+            text(&mut like.pattern, schema) || value
+        }
         Expr::InSubquery(s) => subquery(&mut s.expr, &mut s.subquery, schema)?,
         Expr::SetComparison(s) => subquery(&mut s.expr, &mut s.subquery, schema)?,
         Expr::ScalarFunction(f) if f.func.name() == "nullif" => nullif(&mut expr, schema)?,
@@ -496,6 +500,27 @@ impl Planner {
     }
 }
 
+/// The functions of text that read a `TIMESTAMP_TZ` as its text (recorded 2026-12-27,
+/// #918).
+const TEXT_FUNCTIONS: [&str; 6] = [
+    "upper",
+    "lower",
+    "concat",
+    "concat_ws",
+    "left",
+    "character_length",
+];
+
+/// `expr` as the text that a cast to `VARCHAR` makes of it, if it is a
+/// `TIMESTAMP_TZ`. Whether it is one.
+fn text(expr: &mut Expr, schema: &DFSchema) -> bool {
+    let tz = is_tz(expr, schema);
+    if tz {
+        *expr = Expr::Cast(Cast::new(Box::new(std::mem::take(expr)), DataType::Utf8));
+    }
+    tz
+}
+
 impl ExprPlanner for Planner {
     fn plan_scalar(
         &self,
@@ -506,6 +531,12 @@ impl ExprPlanner for Planner {
             && let Some(planned) = self.nullif(&expr.args, schema)?
         {
             return Ok(PlannerResult::Planned(planned));
+        }
+        if TEXT_FUNCTIONS.contains(&expr.func.name()) {
+            for arg in &mut expr.args {
+                text(arg, schema);
+            }
+            return Ok(PlannerResult::Original(expr));
         }
         let mut values: Vec<&mut Expr> = match (expr.func.name(), expr.args.as_mut_slice()) {
             (branches::CASE, [Expr::Case(case)]) => {
@@ -528,6 +559,15 @@ impl ExprPlanner for Planner {
         mut expr: RawBinaryExpr,
         schema: &DFSchema,
     ) -> Result<PlannerResult<RawBinaryExpr>> {
+        if expr.op == ast::BinaryOperator::StringConcat {
+            // A chain is a string already, and asking for its type takes longer
+            // the longer it is (#342).
+            if !concat::is_chain(&expr.left) {
+                text(&mut expr.left, schema);
+            }
+            text(&mut expr.right, schema);
+            return Ok(PlannerResult::Original(expr));
+        }
         let op = match expr.op {
             ast::BinaryOperator::Eq => Operator::Eq,
             ast::BinaryOperator::NotEq => Operator::NotEq,

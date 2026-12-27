@@ -261,7 +261,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 - `TIMESTAMP_TZ` (#221, #575):
   - A string as the `DEFAULT` of such a column is `002262`, as on Snowflake.
   - A string as the `DEFAULT` of a `TIMESTAMP_NTZ`, `TIMESTAMP_LTZ` or `DATE` column, and a timestamp as that of a `DATE` column, are taken; Snowflake refuses them with `002262` (#971).
-  - It can be converted to other types ([time zones](time-zones.md)) and compared. The functions of text don't take it without `::VARCHAR`, nor does a `UNION ALL BY NAME` or the default of `LAG` and `LEAD` that mixes it with a `DATE`, another timestamp or a string (Snowflake gives a `TIMESTAMP_TZ`).
+  - It can be converted to other types ([time zones](time-zones.md)) and compared. `||`, `LIKE`, `ILIKE`, `UPPER`, `LOWER`, `CONCAT`, `CONCAT_WS`, `LEFT` and `LENGTH` read it as its text (recorded 2026-12-27, #918); `SUBSTR` and the other functions of text don't take it without `::VARCHAR`, nor does a `UNION ALL BY NAME` or the default of `LAG` and `LEAD` that mixes it with a `DATE`, another timestamp or a string (Snowflake gives a `TIMESTAMP_TZ`).
   - Of two values of one instant, `DISTINCT` in `ARRAY_AGG` and `LISTAGG`, `GREATEST`, `LEAST`, `MODE`, `MAX_BY` and `MIN_BY` can give the other one than Snowflake, which shows in the offset.
   - A cast of a date or time past 2262 to it is `SNOWMOCK-0001`, under `TRY_CAST` too, which gave NULL before (#228).
   - The offset is kept in whole minutes, so before the zone had standard time (1883 in Los Angeles) a wall clock is read seconds off and doesn't equal the same `TIMESTAMP_LTZ`, where Snowflake's does.

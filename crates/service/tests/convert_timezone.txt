@@ -109,9 +109,7 @@ null::timestamp_tz::varchar => - VARCHAR[LOB]
 null::timestamp_tz::date => - DATE[SB4]
 coalesce(null::timestamp_tz, '2024-01-02 03:04:05.123456789 +0530'::timestamp_tz) => 2024-01-02 03:04:05.123 +0530 TIMESTAMP_TZ(9)[SB16]
 '2024-01-02 03:04:05.123456789 +0530'::timestamp_tz || 'x' => 2024-01-02 03:04:05.123 +0530x VARCHAR(134217728)[LOB]
-snowmock: ERR SNOWMOCK-0001
 convert_timezone('UTC', '2024-01-01 14:00:00'::timestamp_ltz) || '' => 2024-01-01 22:00:00.000 Z VARCHAR(134217728)[LOB]
-snowmock: ERR SNOWMOCK-0001
 '2024-07-02 03:04:05'::timestamp_ntz::timestamp_tz => 2024-07-02 03:04:05.000 -0700 TIMESTAMP_TZ(9)[SB16]
 '2024-07-02 03:04:05'::timestamp_tz => 2024-07-02 03:04:05.000 -0700 TIMESTAMP_TZ(9)[SB16]
 '2024-07-02'::date::timestamp_tz => 2024-07-02 00:00:00.000 -0700 TIMESTAMP_TZ(9)[SB16]
