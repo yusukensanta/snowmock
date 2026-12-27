@@ -358,7 +358,7 @@ fn is_text(ty: &DataType) -> bool {
 }
 
 /// A `NULL` literal, typed or not (`NULL::VARCHAR` is a sized cast).
-fn is_null_literal(expr: &Expr) -> bool {
+pub(crate) fn is_null_literal(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(value, _) => value.is_null(),
         Expr::Cast(cast) => is_null_literal(&cast.expr),

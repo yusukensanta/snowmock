@@ -255,6 +255,18 @@ pub(crate) fn three_ways(branches: &[&mut Expr], schema: &DFSchema) -> Result<bo
         && kinds.iter().any(|k| matches!(k, Kind::Fixed | Kind::Float)))
 }
 
+/// Whether [`convert`] would read a text among `args` as another type.
+pub(crate) fn reads_texts(args: &[Expr], schema: &DFSchema) -> Result<bool> {
+    let kinds = args
+        .iter()
+        .map(|a| kind(a, schema))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(kinds
+        .iter()
+        .any(|k| matches!(k, Kind::Text | Kind::Literal))
+        && target(&kinds).is_some_and(|to| to != DataType::Utf8))
+}
+
 /// Converts the texts among `branches`, for a result that is a text the
 /// booleans, and for one that is a boolean the numbers. `tag` is
 /// [`widths::tag_function`].

@@ -157,6 +157,11 @@ impl Planner {
         schema: &DFSchema,
     ) -> Result<PlannerResult<RawScalarExpr>> {
         let mut expr = expr;
+        // With a written `NULL`, `GREATEST` and `LEAST` read no text as
+        // something else (recorded 2026-12-27).
+        let unread = expr.func.name() != "nullif"
+            && expr.args.iter().any(crate::number_funcs::is_null_literal)
+            && mixed_texts::reads_texts(&expr.args, schema)?;
         // `NULLIF` returns its first argument, a text or a number too.
         if expr.func.name() == "nullif" {
             let planned = match mixed_texts::nullif_text(&expr.args, schema)? {
@@ -196,16 +201,31 @@ impl Planner {
                 width,
                 Some(Width::Time(_) | Width::Ltz(_) | Width::Ntz(_) | Width::Mixed(_))
             ) {
-                let call = ScalarFunction::new_udf(expr.func, expr.args);
+                let call = Expr::ScalarFunction(ScalarFunction::new_udf(expr.func, expr.args));
+                let call = if unread { never(call) } else { call };
                 return Ok(PlannerResult::Planned(format_funcs::tag(
                     &self.width,
-                    Expr::ScalarFunction(call),
+                    call,
                     width,
                 )));
             }
         }
+        if unread {
+            let call = ScalarFunction::new_udf(expr.func, expr.args);
+            return Ok(PlannerResult::Planned(never(Expr::ScalarFunction(call))));
+        }
         Ok(PlannerResult::Original(expr))
     }
+}
+
+/// A `NULL` of the type of `call`, which isn't computed. It has no length, so
+/// this is only for calls whose result is no text.
+fn never(call: Expr) -> Expr {
+    Expr::Case(Case::new(
+        None,
+        vec![(Box::new(lit(false)), Box::new(call))],
+        None,
+    ))
 }
 
 impl ExprPlanner for Planner {
