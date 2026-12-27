@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use snowmock_core::{Timestamp, Value, VirtualClock};
+use snowmock_core::{SfType, Timestamp, Value, VirtualClock};
 use snowmock_service::{Bind, Credentials, RequestedContext, Service};
 
 fn session() -> (Service, String) {
@@ -410,4 +410,29 @@ fn a_float_beside_a_decimal_in_other_statements() {
             error.message
         );
     }
+}
+
+/// A column of string or binary constants in a `VALUES` list is as long as its
+/// longest cell (recorded 2026-12-27, #291).
+#[test]
+fn a_column_of_constants_has_its_longest_length() {
+    let (svc, token) = session();
+    svc.execute(&token, "create database d").ok().unwrap();
+    let run = |sql: &str| {
+        let out = svc.execute(&token, sql);
+        out.unwrap_or_else(|e| panic!("{sql}: {}", e.error))
+    };
+    let list = "values ('abc', x'ABCD', null), ('a', x'AB', 'zz'), (null, null, null)";
+    let lengths: Vec<SfType> = run(list).columns.into_iter().map(|c| c.ty).collect();
+    assert_eq!(
+        lengths,
+        [
+            SfType::Varchar { length: 3 },
+            SfType::Binary { length: 2 },
+            SfType::Varchar { length: 2 },
+        ]
+    );
+    run(&format!("create table d.public.v as select * from {list}"));
+    let error = svc.execute(&token, "insert into d.public.v (column1) values ('abcd')");
+    assert_eq!(error.unwrap_err().error.code, "100078");
 }
