@@ -29,7 +29,7 @@ use std::sync::{Arc, LazyLock};
 
 use arrow::array::timezone::Tz;
 use arrow::array::{Array, ArrayRef, AsArray};
-use arrow::compute::{CastOptions, cast, cast_with_options};
+use arrow::compute::cast;
 use arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use datafusion::common::ScalarValue;
 use datafusion::common::internal_err;
@@ -43,8 +43,9 @@ use snowmock_core::SfError;
 
 use crate::cast::not_recognized;
 use crate::date_trunc::local;
-use crate::instants::{self, ltz_type, ntz_type};
+use crate::instants::{self, ltz_type};
 use crate::now::SCALE;
+use crate::stamp_cast;
 use crate::{detect, ltz};
 
 /// The struct field holding the UTC instant, in nanoseconds.
@@ -180,13 +181,6 @@ fn read(array: &ArrayRef, try_: bool, tz: Tz) -> Result<Vec<Option<(i128, i16)>>
         DataType::Null => Ok(vec![None; array.len()]),
         ty @ (DataType::Date32 | DataType::Date64 | DataType::Timestamp(..)) => {
             let instant_already = matches!(ty, DataType::Timestamp(_, Some(_)));
-            // A date past 2262 is NULL if this is a `TRY_CAST`, and else an error.
-            let options = CastOptions {
-                safe: try_,
-                ..CastOptions::default()
-            };
-            let times =
-                cast_with_options(array, &ntz_type(), &options).map_err(|_| ltz::overflow())?;
             let read = |at: i128| {
                 let found = if instant_already {
                     offset_at(at, tz).map(|offset| (at, offset))
@@ -198,7 +192,8 @@ fn read(array: &ArrayRef, try_: bool, tz: Tz) -> Result<Vec<Option<(i128, i16)>>
                     value => Ok(value),
                 }
             };
-            instants::values(&times)?
+            stamp_cast::nanos(array, try_)?
+                .into_iter()
                 .map(|at| at.map_or(Ok(None), read))
                 .collect()
         }

@@ -29,7 +29,9 @@ use arrow::datatypes::{
 };
 use snowmock_core::{SfError, SfResult, civil};
 
+use crate::detect;
 use crate::instants::{self, Stamp, ltz_type, ntz_type};
+use crate::stamp_cast;
 use crate::typing::IsBytes as _;
 use crate::variant::json::{self, Duplicates, Json};
 pub use crate::variant::json::{BrokenFile, Readable, Shape};
@@ -77,6 +79,9 @@ pub struct CsvFormat {
     pub null_if: Vec<String>,
     /// `EMPTY_FIELD_AS_NULL`: whether a field with nothing in it is NULL.
     pub empty_field_as_null: bool,
+    /// `ESCAPE`: the escape character inside quotes, if any. It escapes the
+    /// quote and itself; before anything else both characters stay.
+    pub escape: Option<char>,
     /// `ESCAPE_UNENCLOSED_FIELD`: the escape character outside quotes, if any.
     pub escape_unenclosed: Option<char>,
     /// `ERROR_ON_COLUMN_COUNT_MISMATCH`: whether a record must have exactly
@@ -101,6 +106,7 @@ impl Default for CsvFormat {
             enclosed_by: None,
             null_if: vec!["\\N".to_string()],
             empty_field_as_null: true,
+            escape: None,
             escape_unenclosed: Some('\\'),
             error_on_column_count_mismatch: true,
             skip_blank_lines: false,
@@ -444,6 +450,12 @@ impl Reader<'_> {
                         "matching enclosing character '{quote}' not found before end of file"
                     );
                     return Err(self.problem("100014", message, start, field));
+                }
+                Some(c)
+                    if Some(c) == self.format.escape
+                        && self.chars.peek().is_some_and(|&n| n == quote || n == c) =>
+                {
+                    text.extend(self.next());
                 }
                 Some(c) if c == quote => {
                     if self.chars.peek() == Some(&quote) {
@@ -958,13 +970,19 @@ fn one_type(file: &str, name: &str, column: &ArrayRef) -> SfResult<(ArrayRef, bo
         safe: false,
         ..Default::default()
     };
+    let failed = |why: &str| {
+        SfError::not_supported(format!(
+            "COPY of a value of the Parquet column '{name}' of type {} ('{file}'): {why}",
+            column.data_type()
+        ))
+    };
     let cast = |to: &DataType| {
-        arrow::compute::cast_with_options(column, to, &strict).map_err(|e| {
-            SfError::not_supported(format!(
-                "COPY of a value of the Parquet column '{name}' of type {} ('{file}'): {e}",
-                column.data_type()
-            ))
-        })
+        arrow::compute::cast_with_options(column, to, &strict).map_err(|e| failed(&e.to_string()))
+    };
+    // No other thing fails a timestamp.
+    let stamp = |to: &DataType| {
+        stamp_cast::cast(column, to, false)
+            .map_err(|_| failed(&format!("a timestamp {},", detect::RANGE)))
     };
     // One text form for each family of types.
     Ok(match column.data_type() {
@@ -994,8 +1012,8 @@ fn one_type(file: &str, name: &str, column: &ArrayRef) -> SfResult<(ArrayRef, bo
         DataType::Time32(_) | DataType::Time64(_) => {
             (cast(&DataType::Time64(TimeUnit::Nanosecond))?, false)
         }
-        DataType::Timestamp(_, None) => (cast(&ntz_type())?, false),
-        DataType::Timestamp(_, Some(_)) => (cast(&ltz_type())?, true),
+        DataType::Timestamp(_, None) => (stamp(&ntz_type())?, false),
+        DataType::Timestamp(_, Some(_)) => (stamp(&ltz_type())?, true),
         other => return Err(unsupported(other)),
     })
 }
@@ -1893,6 +1911,35 @@ mod tests {
                 "{delimiter:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_escape_counts_inside_quotes_before_a_quote_or_itself() {
+        // Recorded 2026-12-27.
+        let format = CsvFormat {
+            escape: Some('^'),
+            ..delimited("\n")
+        };
+        assert_eq!(
+            values(
+                "\"a^\"b\",1\n\"c^,d\",2\n\"e^^f\",3\n\"g^xh\",4\n\"k^\nl\",6",
+                &format
+            ),
+            [
+                ["a\"b", "1"],
+                ["c^,d", "2"],
+                ["e^f", "3"],
+                ["g^xh", "4"],
+                ["k^\nl", "6"]
+            ]
+        );
+        // A doubled quote is one still, and nothing changes outside quotes.
+        assert_eq!(
+            values("\"a\"\"b\",1\no^,p\nq^^r,9", &format),
+            [["a\"b", "1"], ["o^", "p"], ["q^^r", "9"]]
+        );
+        // The quote is taken, so this one never ends.
+        assert!(csv("\"y^\",13", &format, 2).is_err());
     }
 
     #[test]

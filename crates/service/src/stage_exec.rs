@@ -380,7 +380,8 @@ fn up_to(files: Vec<Selected>, limit: Option<u64>) -> Vec<Selected> {
 /// A character option: one character, or `NONE` for none.
 fn character(key: &str, value: &OptionValue) -> SfResult<Option<char>> {
     match value {
-        OptionValue::Word(w) if w.eq_ignore_ascii_case("NONE") => Ok(None),
+        // Also in quotes, as `GET_DDL` writes it.
+        OptionValue::Word(w) | OptionValue::Text(w) if w.eq_ignore_ascii_case("NONE") => Ok(None),
         OptionValue::Word(w) | OptionValue::Text(w) => {
             let mut chars = w.chars();
             match (chars.next(), chars.next()) {
@@ -432,6 +433,55 @@ fn record_delimiter(key: &str, value: &OptionValue) -> SfResult<String> {
         return Err(SfError::not_supported(format!("{key} = NONE")));
     }
     delimiter(key, value)
+}
+
+/// `ESCAPE`: one character, or `NONE`.
+fn escape(key: &str, value: &OptionValue) -> SfResult<Option<char>> {
+    match value {
+        OptionValue::Word(w) | OptionValue::Text(w)
+            if w.chars().count() != 1 && !w.eq_ignore_ascii_case("NONE") =>
+        {
+            Err(invalid(&key.to_lowercase(), &format!("'{w}'")))
+        }
+        _ => character(key, value),
+    }
+}
+
+/// Fails for an escape character that is another option's too.
+fn check_escapes(format: &CsvFormat) -> SfResult<()> {
+    let conflict = |value: char, first: &str, second: &str| {
+        let shown = match value {
+            '"' => "\\\"".to_string(),
+            c => c.to_string(),
+        };
+        Err(SfError::new(
+            "001019",
+            "22023",
+            format!(
+                "SQL compilation error:\nvalue [{shown}] for parameter '{first}' conflict with \
+                 parameter '{second}'"
+            ),
+        ))
+    };
+    if let Some(escape) = format.escape {
+        if format.enclosed_by == Some(escape) {
+            return conflict(escape, "FIELD_OPTIONALLY_ENCLOSED_BY", "ESCAPE");
+        }
+        if format.field_delimiter.starts_with(escape) {
+            return conflict(escape, "ESCAPE", "FIELD_DELIMITER");
+        }
+    }
+    // What Snowflake does with these isn't recorded.
+    if let Some(escape) = format.escape_unenclosed.filter(|&c| c != '\\')
+        && (format.enclosed_by == Some(escape)
+            || format.field_delimiter.contains(escape)
+            || format.record_delimiter.contains(escape))
+    {
+        return Err(SfError::not_supported(
+            "an ESCAPE_UNENCLOSED_FIELD that is part of a delimiter or the enclosing character",
+        ));
+    }
+    Ok(())
 }
 
 /// Fails for a `FIELD_DELIMITER` and a `RECORD_DELIMITER` that can't be told
@@ -1245,16 +1295,8 @@ fn csv_format(options: &Options) -> SfResult<CsvFormat> {
             "ERROR_ON_COLUMN_COUNT_MISMATCH" => {
                 format.error_on_column_count_mismatch = boolean(key, value)?;
             }
-            "ESCAPE_UNENCLOSED_FIELD" => {
-                format.escape_unenclosed = character(key, value)?;
-                if !matches!(format.escape_unenclosed, None | Some('\\')) {
-                    return Err(SfError::not_supported(
-                        "ESCAPE_UNENCLOSED_FIELD other than NONE and the backslash",
-                    ));
-                }
-            }
-            // Options whose default is all that snowmock does.
-            "ESCAPE" => only(key, value, &["NONE"])?,
+            "ESCAPE_UNENCLOSED_FIELD" => format.escape_unenclosed = character(key, value)?,
+            "ESCAPE" => format.escape = escape(key, value)?,
             "SKIP_BLANK_LINES" => format.skip_blank_lines = boolean(key, value)?,
             "TRIM_SPACE" => format.trim_space = boolean(key, value)?,
             "PARSE_HEADER" => format.parse_header = boolean(key, value)?,
@@ -1273,6 +1315,7 @@ fn csv_format(options: &Options) -> SfResult<CsvFormat> {
         }
     }
     check_delimiters(&format)?;
+    check_escapes(&format)?;
     Ok(format)
 }
 
@@ -4901,7 +4944,6 @@ pub(crate) mod tests {
             "FILE_FORMAT = (TYPE = AVRO)",
             "FILE_FORMAT = (COMPRESSION = LZO)",
             "FILE_FORMAT = (RECORD_DELIMITER = NONE)",
-            "FILE_FORMAT = (ESCAPE = '\\\\')",
             "FILE_FORMAT = (ENCODING = 'SJIS')",
         ] {
             assert_eq!(
@@ -4919,6 +4961,40 @@ pub(crate) mod tests {
              DATE_FORMAT = AUTO EMPTY_FIELD_AS_NULL = TRUE SKIP_BYTE_ORDER_MARK = TRUE)",
         );
         assert_eq!(f.texts("select count(*) from t"), [["1"]]);
+    }
+
+    #[test]
+    fn copy_takes_escape_characters_of_its_own() {
+        let f = Fixture::new();
+        f.put("PUT file:///a.csv @s", "a.csv", "1,\"a^\"b\"\n2,c^,d\n");
+        let rows = f.texts(
+            "COPY INTO t FROM @s FILE_FORMAT = (FIELD_OPTIONALLY_ENCLOSED_BY = '\"' \
+             ESCAPE = '^' ESCAPE_UNENCLOSED_FIELD = '^')",
+        );
+        assert_eq!(rows[0][1..4], ["LOADED", "2", "2"]);
+        assert_eq!(
+            f.texts("select name from t order by id"),
+            [["a\"b"], ["c,d"]]
+        );
+        for (options, code) in [
+            (
+                "FIELD_OPTIONALLY_ENCLOSED_BY = '\"' ESCAPE = '\"'",
+                "001019",
+            ),
+            ("ESCAPE = ','", "001019"),
+            ("ESCAPE = 'ab'", "001008"),
+            ("ESCAPE_UNENCLOSED_FIELD = ','", "SNOWMOCK-0001"),
+        ] {
+            let sql = format!("COPY INTO t FROM @s FILE_FORMAT = ({options})");
+            assert_eq!(f.error(&sql).code, code, "{options}");
+        }
+        // NONE in quotes is NONE.
+        let rows = f.texts(
+            "COPY INTO t FROM @s FORCE = TRUE FILE_FORMAT = (ESCAPE = 'none' \
+             ESCAPE_UNENCLOSED_FIELD = 'NONE' FIELD_OPTIONALLY_ENCLOSED_BY = 'NONE' \
+             ERROR_ON_COLUMN_COUNT_MISMATCH = FALSE)",
+        );
+        assert_eq!(rows[0][1], "LOADED");
     }
 
     #[test]

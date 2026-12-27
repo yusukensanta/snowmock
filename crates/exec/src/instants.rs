@@ -92,6 +92,27 @@ pub(crate) fn zoned_value(array: &dyn Array, i: usize) -> Result<Option<(i128, i
     Ok(zoned_row(array.as_struct(), i))
 }
 
+/// The values of the engine's own timestamps, which count nanoseconds in 64 bits.
+pub(crate) fn of_engine(array: &dyn Array) -> Result<impl Iterator<Item = Option<i128>>> {
+    let Some(values) = array.as_primitive_opt::<TimestampNanosecondType>() else {
+        return internal_err!("{} is no timestamp of the engine", array.data_type());
+    };
+    Ok(values.iter().map(|v| v.map(i128::from)))
+}
+
+/// A column of the engine's own timestamps, without a zone. A value that they can't
+/// hold fails with `far`.
+pub(crate) fn to_engine(
+    values: impl Iterator<Item = Result<Option<i128>>>,
+    far: impl Fn() -> DataFusionError,
+) -> Result<ArrayRef> {
+    let narrow = |v| i64::try_from(v).map_err(|_| far());
+    let out = values
+        .map(|value| value?.map(narrow).transpose())
+        .collect::<Result<TimestampNanosecondArray>>()?;
+    Ok(Arc::new(out))
+}
+
 /// The wall clock of an instant at an offset in minutes.
 pub(crate) fn at_offset(instant: i128, minutes: i16) -> i128 {
     instant + i128::from(minutes) * MINUTE

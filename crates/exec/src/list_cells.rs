@@ -42,6 +42,7 @@ use crate::arith::Fixed;
 use crate::instants::{self, Stamp, ltz_type, ntz_type};
 use crate::ltz::overflow;
 use crate::session_formats::SessionFormats;
+use crate::stamp_cast;
 use crate::typing::IsBytes as _;
 use crate::widths::{self, Rule, Width};
 use crate::{
@@ -323,7 +324,8 @@ fn far_date(own: &Expr) -> Option<String> {
         return None;
     }
     let day = ScalarValue::from(text).cast_to(&DataType::Date32).ok()?;
-    let fails = !day.is_null() && day.cast_to(&ntz_type()).is_err();
+    let day = stamp_cast::nanos(&day.to_array().ok()?, true).ok()?;
+    let fails = matches!(day[..], [Some(at)] if !instants::fits(at));
     fails.then(|| text.to_string())
 }
 
