@@ -166,4 +166,10 @@ fn the_names_of_a_with_query_stay_everywhere() {
     assert_eq!(error.code, "002028", "{error}");
     let pivot = "with r as (select 1 c, 2 d) select * from r x(a) pivot (sum(d) for c in (1))";
     answer(&svc, &token, pivot);
+    // The other items are still named from the text as written.
+    let named = format!("{head} select 1+1, (select c from r x(a)) from t");
+    assert!(
+        answer(&svc, &token, &named).0.starts_with("1+1 "),
+        "{named}"
+    );
 }

@@ -3156,6 +3156,7 @@ impl SqlQuery {
                 is_table: false,
             },
         );
+        crate::cte_names::drop_lists(&mut query);
         let mut query = Self {
             query: Box::new(query),
             ctes: BTreeSet::new(),
