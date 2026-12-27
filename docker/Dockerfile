@@ -46,11 +46,15 @@ COPY --from=planner /src/recipe.json recipe.json
 RUN cargo chef cook --release --recipe-path recipe.json -p snowmock-server
 COPY . .
 RUN cargo build --release --locked -p snowmock-server --features "${CARGO_FEATURES}" \
- && cp target/release/snowmock /usr/local/bin/snowmock
+ && cp target/release/snowmock /usr/local/bin/snowmock \
+ && mkdir /empty-data
 
 # ================================================================ slim (default)
 FROM gcr.io/distroless/cc-debian12:nonroot AS slim
 COPY --from=builder /usr/local/bin/snowmock /usr/local/bin/snowmock
+# For SNOWMOCK_DATA_DIR=/data: Docker gives a new named volume the owner of the
+# directory it is mounted on, and root's if there is none.
+COPY --from=builder --chown=65532:65532 /empty-data /data
 # glibc raises this threshold as it runs, and each thread then keeps large blocks that it
 # freed. Its first value, set, stays (docs/internals/statement-limits.md).
 ENV MALLOC_MMAP_THRESHOLD_=131072
@@ -71,7 +75,8 @@ FROM debian:trixie-slim AS tools-base
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
  && rm -rf /var/lib/apt/lists/* \
- && useradd --create-home --uid 10001 snowmock
+ && useradd --create-home --uid 10001 snowmock \
+ && install -d -o snowmock -g snowmock /data
 COPY --from=builder /usr/local/bin/snowmock /usr/local/bin/snowmock
 COPY docker/smoke/ /opt/snowmock/smoke/
 # As in the slim image.

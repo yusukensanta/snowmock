@@ -9,6 +9,7 @@
 mod alter_column;
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 
 use snowmock_catalog::constraint::{self, Constraint, ConstraintKind, Renamed};
 use snowmock_catalog::object_types::{self, ObjectType, Scope};
@@ -1213,6 +1214,7 @@ impl CatalogExec<'_> {
             return Err(view_rules::exists_as(&key.name, "TABLE"));
         }
         let mut properties = properties;
+        self.name_new_stage_format(&key, mode, &mut properties)?;
         if key.kind == "VIEW" {
             properties.insert(typed::CHANGED_BY.into(), self.context.user.clone());
         }
@@ -1430,6 +1432,20 @@ impl CatalogExec<'_> {
         })
     }
 
+    /// `ALTER ... SET` on a generic object.
+    fn set_properties(
+        &self,
+        object: &mut CatalogObject,
+        mut props: BTreeMap<String, String>,
+    ) -> SfResult<()> {
+        self.name_new_stage_format(&object.key, CreateMode::Fail, &mut props)?;
+        if let Some(comment) = props.remove("COMMENT") {
+            object.comment = Some(comment);
+        }
+        object.properties.append(&mut props);
+        Ok(())
+    }
+
     fn alter_object(
         &mut self,
         ty: &'static ObjectType,
@@ -1486,12 +1502,7 @@ impl CatalogExec<'_> {
             ObjectAlter::CreateOrAlter(props) => {
                 sequence::create_or_alter(&mut object, props)?;
             }
-            ObjectAlter::Set(mut props) => {
-                if let Some(c) = props.remove("COMMENT") {
-                    object.comment = Some(c);
-                }
-                object.properties.append(&mut props);
-            }
+            ObjectAlter::Set(props) => self.set_properties(&mut object, props)?,
             ObjectAlter::Secure(secure) => {
                 let words = object.properties.remove("MODIFIERS").unwrap_or_default();
                 let mut words: Vec<&str> = words
