@@ -415,12 +415,16 @@ pub fn show_tables(
                         "OFF"
                     },
                 ),
-                Value::text("OFF"),
+                Value::text(if t.settings.change_tracking {
+                    "ON"
+                } else {
+                    "OFF"
+                }),
                 Value::text("OFF"),
                 Value::Null,
                 Value::Null,
                 yn(false),
-                yn(false),
+                yn(t.settings.schema_evolution),
                 Value::text("ROLE"),
                 // is_event, is_hybrid, is_iceberg, is_dynamic, is_immutable, is_interactive
                 yn(false),

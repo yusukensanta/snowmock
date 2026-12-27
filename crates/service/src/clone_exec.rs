@@ -427,6 +427,7 @@ impl CatalogExec<'_> {
                     table.kind = TableKind::Transient;
                 }
                 table.settings.recluster_suspended = table.settings.cluster_by.is_some();
+                table.settings.schema_evolution = false;
                 if table.kind != TableKind::Permanent {
                     table.settings.retention_days =
                         table.settings.retention_days.map(|days| days.min(1));

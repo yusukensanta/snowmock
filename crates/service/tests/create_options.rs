@@ -55,8 +55,6 @@ fn an_option_that_is_not_kept_is_refused() {
         "create schema x with (a = 'b')",
         "create schema x options (a = 'b')",
         "create schema x default collate 'en'",
-        "create table x (a int) change_tracking = true",
-        "create table x (a int) enable_schema_evolution = true",
         "create table x (a int) max_data_extension_time_in_days = 7",
         "create table x (a int) default_ddl_collation = 'en'",
         "create table x (a int) with tag (t = 'v')",

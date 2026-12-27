@@ -413,9 +413,9 @@ pub(crate) fn factor(factor: &mut TableFactor) {
         args.all(|arg| Visit::visit(arg, &mut Copied).is_continue())
     };
     let columns = which.columns();
-    let arguments = arguments
-        .filter(copied_safely)
-        .filter(|_| new_names.len() <= columns.len());
+    let arguments = arguments.filter(copied_safely);
+    // A list that is too long stays, to be refused where the relation is planned.
+    let is_too_long = new_names.len() > columns.len();
     let Some(arguments) = arguments else {
         restore(factor, alias);
         return;
@@ -436,7 +436,9 @@ pub(crate) fn factor(factor: &mut TableFactor) {
             format!("0 AS {name}")
         })
         .collect();
-    if let Some(alias) = &mut alias {
+    if let Some(alias) = &mut alias
+        && !is_too_long
+    {
         alias.columns.clear();
     }
     let Ok(Expr::Subquery(mut subquery)) =

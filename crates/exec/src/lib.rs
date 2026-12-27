@@ -17,6 +17,7 @@
 //! runtimes. Callers in async code should call it from a blocking task.
 
 mod aggregates;
+mod alias_columns;
 mod args;
 mod arith;
 mod arith_chains;
@@ -1245,6 +1246,9 @@ fn register_relations(ctx: &SessionContext) -> SfResult<()> {
     ctx.register_relation_planner(Arc::new(generator::Planner))
         .map_err(failed)?;
     ctx.register_relation_planner(Arc::new(unique_keys::Planner))
+        .map_err(failed)?;
+    // Registered last to be asked first: it plans what it takes with the others.
+    ctx.register_relation_planner(Arc::new(alias_columns::Planner))
         .map_err(failed)
 }
 

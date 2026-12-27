@@ -116,6 +116,8 @@ mod conformance {
                 cluster_columns: vec!["ID".into()],
                 recluster_suspended: true,
                 retention_days: Some(0),
+                change_tracking: true,
+                schema_evolution: true,
             },
         }
     }
