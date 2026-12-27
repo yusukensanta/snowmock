@@ -7,7 +7,7 @@ use snowmock_core::{SfError, SfResult, Timestamp};
 
 use crate::constraint::{Renamed, follow};
 use crate::grant::{self, Grant, NewOwner, Revoke};
-use crate::load::LoadedFile;
+use crate::load::{History, LoadedFile, Partitions};
 use crate::model::{
     CreateMode, Created, Database, Schema, Table, already_exists, does_not_exist, not_to_restore,
 };
@@ -966,6 +966,37 @@ impl MetadataStore for MemoryStore {
             return Ok(false);
         }
         *current = parts;
+        Ok(true)
+    }
+
+    fn write_table(
+        &self,
+        table: (&str, &str, &str),
+        partitions: Partitions<'_>,
+        history: History,
+    ) -> SfResult<bool> {
+        let (db, sc, name) = table;
+        let mut dbs = self.lock()?;
+        let schema = dbs
+            .get_mut(db)
+            .and_then(|d| d.schemas.get_mut(sc))
+            .filter(|s| s.tables.contains_key(name))
+            .ok_or_else(|| does_not_exist("Table", &format!("{db}.{sc}.{name}")))?;
+        let current = schema.partitions.entry(name.to_string()).or_default();
+        match partitions {
+            Partitions::Append(parts) => current.extend(parts),
+            Partitions::Replace { expected, parts } => {
+                if expected.is_some_and(|paths| !current.iter().map(|p| &p.path).eq(paths)) {
+                    return Ok(false);
+                }
+                *current = parts;
+            }
+        }
+        let loads = schema.loads.entry(name.to_string()).or_default();
+        match history {
+            History::Add(files) => loads.extend(files),
+            History::Replace(files) => *loads = files,
+        }
         Ok(true)
     }
 

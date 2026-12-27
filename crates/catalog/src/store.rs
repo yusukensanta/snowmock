@@ -14,7 +14,7 @@ use snowmock_core::Timestamp;
 
 use crate::constraint::Renamed;
 use crate::grant::{Grant, NewOwner, Revoke};
-use crate::load::LoadedFile;
+use crate::load::{History, LoadedFile, Partitions};
 use crate::model::{CreateMode, Created, Database, Schema, Table};
 use crate::object::{CatalogObject, ObjectKey};
 use crate::partition::PartitionMeta;
@@ -205,6 +205,17 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     /// table does not exist. Dropping, replacing or renaming the table drops
     /// or carries its history with it.
     fn record_loads(&self, table: (&str, &str, &str), files: Vec<LoadedFile>) -> SfResult<()>;
+    /// Changes a table's partitions and its load history in one step, so that
+    /// after a hard stop it has both changes or neither: rows without their
+    /// history would be loaded again. `false`, with nothing changed, when
+    /// [`Partitions::Replace`] expects other partitions than the table has.
+    /// Errors with 002003 if the table does not exist.
+    fn write_table(
+        &self,
+        table: (&str, &str, &str),
+        partitions: Partitions<'_>,
+        history: History,
+    ) -> SfResult<bool>;
     /// A table's load history in the order it was recorded (empty for a table
     /// that nothing was loaded into or one that does not exist).
     fn loads(&self, table: (&str, &str, &str)) -> SfResult<Vec<LoadedFile>>;
