@@ -22,9 +22,10 @@ pub(crate) use query::texts_of;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use std::sync::{Mutex, PoisonError};
 
 use snowmock_catalog::object_types::{self, ObjectType};
-use snowmock_catalog::{CatalogObject, LoadedFile, MetadataStore, ObjectKey, Table};
+use snowmock_catalog::{CatalogObject, CreateMode, LoadedFile, MetadataStore, ObjectKey, Table};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value, civil};
 use snowmock_exec::load::{self, Compression, CsvFormat, JsonFormat, ParquetFormat, ParquetRows};
 use snowmock_exec::{ColumnSpec, HeldColumn, HeldTable, SessionFormats, Texts};
@@ -2318,6 +2319,36 @@ impl CatalogExec<'_> {
         Some((before, at(new)))
     }
 
+    /// When a statement drops or replaces a permanent stage, whose files then
+    /// can't come back: the stage. A temporary one can be restored with its
+    /// files, and so can one that goes with its schema or database
+    /// (recorded).
+    fn lost_stage(&self, compiled: &Compiled, user: &str) -> Option<Stage> {
+        let temporary = |properties: &BTreeMap<String, String>| {
+            properties
+                .get("MODIFIERS")
+                .is_some_and(|words| words.to_ascii_uppercase().contains("TEMP"))
+        };
+        let name = match compiled {
+            Compiled::DropObject { ty, name, .. } if ty.name == "STAGE" => name,
+            Compiled::CreateObject {
+                ty,
+                name,
+                mode: CreateMode::Replace,
+                properties,
+                ..
+            } if ty.name == "STAGE" && !temporary(properties) => name,
+            _ => return None,
+        };
+        let location = StageLocation {
+            stage: StageRef::Named(name.clone()),
+            path: String::new(),
+        };
+        let stage = self.stage(&location, user, "DROP").ok()?;
+        let object = stage.object.as_ref()?;
+        (!temporary(&object.properties)).then_some(stage)
+    }
+
     /// Finds the stage of a location. A named stage and a table must exist.
     fn stage(&self, location: &StageLocation, user: &str, action: &str) -> SfResult<Stage> {
         match &location.stage {
@@ -3550,33 +3581,63 @@ pub(crate) fn run(
             rows: Vec::new(),
             ..Output::status(String::new())
         },
-        (other, Mode::Execute) => match exec.renamed_stage(&other, user) {
-            None => exec.run(other)?,
-            // The files go with the stage, or with the table whose stage it is.
-            Some((before, new)) => {
-                let out = exec.run(other)?;
-                // Not found by its name, which a temporary one can hide.
-                let id = before.id().parse().unwrap_or_default();
-                let created_on = Timestamp::from_micros(id);
-                let after = match &new.stage {
-                    StageRef::Named(name) => {
-                        let ty = CatalogExec::object_type(&["STAGE"])?;
-                        let key = exec.object_key(ty, name, String::new(), "ALTER")?;
-                        named_root(&key, created_on)
+        (other, Mode::Execute) => {
+            // A stage's files are moved and deleted after the statement has
+            // changed the catalog. No other such statement comes between.
+            let _files = moves_stage_files(&other)
+                .then(|| STAGE_FILES.lock().unwrap_or_else(PoisonError::into_inner));
+            match exec.renamed_stage(&other, user) {
+                None => {
+                    let lost = exec.lost_stage(&other, user);
+                    let out = exec.run(other)?;
+                    if let Some(stage) = lost {
+                        for file in stages.list(&stage.root)? {
+                            stages.remove(&file.key)?;
+                        }
                     }
-                    StageRef::Table(name) => {
-                        let (d, s, t) = exec.resolve_table(name, "ALTER")?;
-                        table_root((&d, &s, &t), created_on)
-                    }
-                    StageRef::User => return Err(SfError::internal("a renamed user stage")),
-                };
-                stages.rename(&before.root, &after)?;
-                out
+                    out
+                }
+                // The files go with the stage, or with the table whose stage it is.
+                Some((before, new)) => {
+                    let out = exec.run(other)?;
+                    // Not found by its name, which a temporary one can hide.
+                    let id = before.id().parse().unwrap_or_default();
+                    let created_on = Timestamp::from_micros(id);
+                    let after = match &new.stage {
+                        StageRef::Named(name) => {
+                            let ty = CatalogExec::object_type(&["STAGE"])?;
+                            let key = exec.object_key(ty, name, String::new(), "ALTER")?;
+                            named_root(&key, created_on)
+                        }
+                        StageRef::Table(name) => {
+                            let (d, s, t) = exec.resolve_table(name, "ALTER")?;
+                            table_root((&d, &s, &t), created_on)
+                        }
+                        StageRef::User => return Err(SfError::internal("a renamed user stage")),
+                    };
+                    stages.rename(&before.root, &after)?;
+                    out
+                }
             }
-        },
+        }
         (other, Mode::Describe) => exec.describe(other)?,
     };
     Ok((output, None))
+}
+
+/// Held while a statement changes which files a stage has.
+static STAGE_FILES: Mutex<()> = Mutex::new(());
+
+/// Whether a statement can rename, drop or replace a stage, or the table
+/// that has one.
+fn moves_stage_files(compiled: &Compiled) -> bool {
+    match compiled {
+        Compiled::DropObject { ty, .. }
+        | Compiled::CreateObject { ty, .. }
+        | Compiled::AlterObject { ty, .. } => ty.name == "STAGE",
+        Compiled::AlterTable { .. } => true,
+        _ => false,
+    }
 }
 
 /// How an upload ended.
@@ -4995,6 +5056,38 @@ pub(crate) mod tests {
              ERROR_ON_COLUMN_COUNT_MISMATCH = FALSE)",
         );
         assert_eq!(rows[0][1], "LOADED");
+    }
+
+    /// Recorded 2026-12-27.
+    #[test]
+    fn a_dropped_stage_and_its_files_do_not_come_back() {
+        let f = Fixture::new();
+        for stage in ["s", "other"] {
+            f.run(&format!("CREATE STAGE IF NOT EXISTS {stage}"));
+            f.put(&format!("PUT file:///a.csv @{stage}"), "a.csv", "1,a\n");
+        }
+        f.run("CREATE OR REPLACE TEMPORARY STAGE s");
+        f.run("DROP STAGE s");
+        // Only the temporary one went: the permanent one has its file still.
+        assert_eq!(f.texts("LIST @s").len(), 1);
+        assert_eq!(f.stage_files("named"), 2);
+        f.run("DROP STAGE s");
+        assert_eq!(f.stage_files("named"), 1);
+        f.run("CREATE OR REPLACE STAGE other");
+        assert_eq!(f.stage_files("named"), 0);
+        f.run("DROP STAGE other");
+        let e = f.error("UNDROP STAGE other");
+        assert_eq!(
+            (e.code.as_str(), e.message.as_str()),
+            ("090025", "Stage OTHER did not exist or was purged.")
+        );
+        // A schema's stages come back with it, files and all.
+        f.run("CREATE SCHEMA sc");
+        f.run("CREATE STAGE sc.kept");
+        f.put("PUT file:///a.csv @sc.kept", "a.csv", "1,a\n");
+        f.run("DROP SCHEMA sc");
+        f.run("UNDROP SCHEMA sc");
+        assert_eq!(f.texts("LIST @sc.kept").len(), 1);
     }
 
     #[test]

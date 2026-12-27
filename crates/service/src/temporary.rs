@@ -573,8 +573,8 @@ mod tests {
         // Nor does a permanent one lose them.
         f.run("create stage lasting");
         f.run("grant read on stage lasting to role r");
+        f.run("create temporary stage lasting");
         f.run("drop stage lasting");
-        f.run("undrop stage lasting");
         assert_eq!(f.texts("show grants on stage lasting").len(), 2);
     }
 
