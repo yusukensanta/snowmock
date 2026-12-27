@@ -308,6 +308,27 @@ fn an_exists_or_in_takes_an_order_by_and_a_union() {
             format!("x + 10 in (select y {eq} union select x {other})"),
             "1",
         ),
+        // Three queries, nested either way, and queries with an order of their own.
+        (
+            format!("x * 5 in (select y {eq} union select id {other} union all select y {eq})"),
+            "1",
+        ),
+        (
+            format!("x * 5 in ((select y {eq} union select id {other}) union all select y {eq})"),
+            "1",
+        ),
+        (
+            format!("x * 5 in (select y {eq} union all (select id {other} union select y {eq}))"),
+            "1",
+        ),
+        (
+            format!("x + 30 in (select y {eq} union select x {other} union select y {eq})"),
+            "",
+        ),
+        (
+            format!("exists ((select 1 {eq} order by 1) union all (select 1 {other} order by 1))"),
+            "1",
+        ),
     ] {
         let sql = format!("select id from a where {condition} order by 1");
         assert_eq!(rows(&svc, &token, &sql), expected, "{sql}");
@@ -319,6 +340,9 @@ fn an_exists_or_in_takes_an_order_by_and_a_union() {
         format!("exists (select 1 {eq} union all select max(y) {eq})"),
         format!("exists (select 1 {eq} intersect select 1 {other})"),
         format!("exists (select 1 {eq} except select 1 {other})"),
+        // An order after a `UNION` changes nothing about that.
+        format!("exists (select 1 {eq} union all select 1 from b order by 1)"),
+        format!("exists (select count(*) {eq} union all select 1 {other} order by 1)"),
     ] {
         let sql = format!("select id from a where {condition}");
         let error = svc.execute(&token, &sql).err().map(|e| e.error.code);

@@ -68,7 +68,12 @@ fn rewritten(expr: &Expr) -> Result<Option<Expr>> {
         Expr::InSubquery(e) => e.negated,
         _ => false,
     };
-    let each = branches.into_iter().map(|branch| {
+    let mut unordered = Vec::with_capacity(branches.len());
+    for branch in branches {
+        // A query in parentheses can have an order of its own.
+        unordered.push(without_order(&branch)?.map_or(branch, Arc::new));
+    }
+    let each = unordered.into_iter().map(|branch| {
         let subquery = Subquery {
             outer_ref_columns: branch.all_out_ref_exprs(),
             subquery: branch,
@@ -107,6 +112,19 @@ fn without_order(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
     })
 }
 
+/// Whether `projection` gives the columns of its input as they are.
+fn keeps_columns(projection: &Projection) -> bool {
+    let input = projection.input.schema();
+    projection.expr.len() == input.fields().len()
+        && projection.expr.iter().enumerate().all(|(at, expr)| {
+            let mut expr = expr;
+            while let Expr::Alias(alias) = expr {
+                expr = &alias.expr;
+            }
+            matches!(expr, Expr::Column(c) if input.maybe_index_of_column(c) == Some(at))
+        })
+}
+
 /// Adds the queries of the `UNION` that `plan` is to `branches`, and says whether it
 /// is one. For an `EXISTS` the columns of the rows don't matter.
 pub(crate) fn union_branches(
@@ -124,12 +142,16 @@ pub(crate) fn union_branches(
             true
         }
         LogicalPlan::Distinct(Distinct::All(input)) => union_branches(input, exists, branches),
+        LogicalPlan::Sort(s) if s.fetch.is_none() => union_branches(&s.input, exists, branches),
         // What the engine makes of a `DISTINCT` before this.
         LogicalPlan::Aggregate(a) if a.aggr_expr.is_empty() && !a.group_expr.is_empty() => {
             union_branches(&a.input, exists, branches)
         }
         LogicalPlan::SubqueryAlias(a) if exists => union_branches(&a.input, exists, branches),
-        LogicalPlan::Projection(p) if exists => union_branches(&p.input, exists, branches),
+        // For an `IN` only one that keeps the columns, as around a `UNION` in a `UNION`.
+        LogicalPlan::Projection(p) if exists || keeps_columns(p) => {
+            union_branches(&p.input, exists, branches)
+        }
         _ => false,
     }
 }
