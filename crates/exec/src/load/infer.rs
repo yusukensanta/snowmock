@@ -290,7 +290,8 @@ fn temporal(value: &str) -> Option<Read> {
         if afternoon && !(1..=12).contains(&time.hour) {
             return Some(Read::Unrecorded);
         }
-        if rest.is_empty() || afternoon || offset(rest, true) {
+        // An offset is recorded behind seconds alone.
+        if rest.is_empty() || afternoon || (time.parts == 3 && offset(rest, true)) {
             return Some(if time.in_range() {
                 of(Kind::Time)
             } else {
@@ -304,7 +305,11 @@ fn temporal(value: &str) -> Option<Read> {
         return Some(of(Kind::Text));
     }
     // A year of 0, or of five digits, is a date there and has no recording.
-    let parts: Vec<&str> = value.split('-').collect();
+    let parts: Vec<&str> = value
+        .strip_prefix('-')
+        .unwrap_or(value)
+        .split('-')
+        .collect();
     let year_first = parts.len() == 3 && parts.iter().all(|p| digits(p)) && parts[0].len() >= 4;
     // What is left with a letter or a colon may be a form that Snowflake
     // reads; digits with other marks are not.
@@ -344,9 +349,9 @@ const fn days_in(year: u32, month: u32) -> u32 {
     }
 }
 
-/// The date that `value` starts with: its form, whether there is such a day,
+/// The date that `value` starts with: its form, its year, whether there is such a day,
 /// whether the year has two digits, and what follows.
-fn date(value: &str) -> Option<(Form, bool, bool, &str)> {
+fn date(value: &str) -> Option<(Form, u32, bool, bool, &str)> {
     // The year of the last two forms, and how many digits it has.
     fn year(text: &str) -> Option<(u32, usize, &str)> {
         leading(text, 2, 4).filter(|(_, length, _)| *length != 3)
@@ -371,16 +376,16 @@ fn date(value: &str) -> Option<(Form, bool, bool, &str)> {
     };
     let y = if short { 2000 + y } else { y };
     let real = day >= 1 && day <= days_in(y, month);
-    // There is no recording of a year 0.
-    if y == 0 {
-        return None;
-    }
-    Some((form, real, short, rest))
+    Some((form, y, real, short, rest))
 }
 
 /// What a text that starts with a date is.
 fn dated(value: &str) -> Option<Read> {
-    let (form, real, short, rest) = date(value)?;
+    let (form, year, real, short, rest) = date(value)?;
+    // There is no recording of a year 0.
+    if year == 0 {
+        return Some(Read::Unrecorded);
+    }
     if rest.is_empty() {
         return Some(of(if real { Kind::Date } else { Kind::Text }));
     }
@@ -395,7 +400,12 @@ fn dated(value: &str) -> Option<Read> {
         Form::Named => of(Kind::Text),
         Form::Iso if matches!(zone, " AM" | " PM") => of(Kind::Text),
         _ if !real || !time.in_range() => Read::Unrecorded,
-        Form::Slashed if !t && !short && zone.is_empty() && time.parts > 1 => of(Kind::Timestamp),
+        // Recorded with seconds and without a fraction or an offset.
+        Form::Slashed if !t && !short && zone.is_empty() && time.parts == 3 && !time.fraction => {
+            of(Kind::Timestamp)
+        }
+        // A `Z` or an offset is recorded behind seconds alone.
+        Form::Iso if !zone.is_empty() && time.parts < 3 => Read::Unrecorded,
         Form::Iso if zone.is_empty() || zone == "Z" => of(Kind::Timestamp),
         Form::Iso if t && (zone == " Z" || offset(zone, true)) => of(Kind::Timestamp),
         // `+09` and `-0800` right after the time of the `T` form are text.
@@ -433,6 +443,8 @@ struct Clock {
     second: u32,
     /// How many of them are written.
     parts: usize,
+    /// Whether the seconds have a fraction.
+    fraction: bool,
 }
 
 impl Clock {
@@ -450,6 +462,7 @@ fn clock(text: &str, least: usize) -> Option<(Clock, &str)> {
         minute: 0,
         second: 0,
         parts: 1,
+        fraction: false,
     };
     if let Some((minute, _, after)) = rest.strip_prefix(':').and_then(|r| leading(r, 1, 2)) {
         (time.minute, time.parts, rest) = (minute, 2, after);
@@ -458,7 +471,7 @@ fn clock(text: &str, least: usize) -> Option<(Clock, &str)> {
             if let Some(fraction) = rest.strip_prefix('.') {
                 let length = fraction.bytes().take_while(u8::is_ascii_digit).count();
                 if length > 0 {
-                    rest = fraction.get(length..)?;
+                    (time.fraction, rest) = (true, fraction.get(length..)?);
                 }
             }
         }

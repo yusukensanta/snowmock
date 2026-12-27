@@ -1,6 +1,8 @@
 //! `INFER_SCHEMA` of CSV and JSON files. The types are
 //! [`snowmock_exec::load::infer`]'s.
 
+use std::collections::HashMap;
+
 use snowmock_core::{SfError, SfResult};
 use snowmock_exec::load::infer::{self, FileColumn, Kind};
 use snowmock_exec::load::{self, CsvFormat};
@@ -21,6 +23,8 @@ pub(super) fn text_columns(
 ) -> SfResult<Output> {
     let count = files.len();
     let mut found: Vec<Found<'_>> = Vec::new();
+    // Where each name is in `found`.
+    let mut places: HashMap<String, usize> = HashMap::new();
     let mut first_names: Option<Vec<String>> = None;
     for (file, bytes) in &mut files {
         let path = stage.path(&file.file);
@@ -44,7 +48,7 @@ pub(super) fn text_columns(
             FileFormat::Parquet(_) => return Err(SfError::internal("Parquet as text")),
         };
         for column in columns {
-            match found.iter_mut().find(|f| f.column.name == column.name) {
+            match places.get(&column.name).and_then(|at| found.get_mut(*at)) {
                 Some(known) => {
                     known.column.kind = match (known.column.kind, column.kind) {
                         (Some(a), Some(b)) => Some(a.of_two_files(b)?),
@@ -52,10 +56,13 @@ pub(super) fn text_columns(
                     };
                     known.files.push(path);
                 }
-                None => found.push(Found {
-                    column,
-                    files: vec![path],
-                }),
+                None => {
+                    places.insert(column.name.clone(), found.len());
+                    found.push(Found {
+                        column,
+                        files: vec![path],
+                    });
+                }
             }
         }
     }
