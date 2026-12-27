@@ -29,7 +29,9 @@ use arrow::datatypes::{
 };
 use snowmock_core::{SfError, SfResult, civil};
 
+use crate::detect;
 use crate::instants::{self, Stamp, ltz_type, ntz_type};
+use crate::stamp_cast;
 use crate::typing::IsBytes as _;
 use crate::variant::json::{self, Duplicates, Json};
 pub use crate::variant::json::{BrokenFile, Readable, Shape};
@@ -968,13 +970,19 @@ fn one_type(file: &str, name: &str, column: &ArrayRef) -> SfResult<(ArrayRef, bo
         safe: false,
         ..Default::default()
     };
+    let failed = |why: &str| {
+        SfError::not_supported(format!(
+            "COPY of a value of the Parquet column '{name}' of type {} ('{file}'): {why}",
+            column.data_type()
+        ))
+    };
     let cast = |to: &DataType| {
-        arrow::compute::cast_with_options(column, to, &strict).map_err(|e| {
-            SfError::not_supported(format!(
-                "COPY of a value of the Parquet column '{name}' of type {} ('{file}'): {e}",
-                column.data_type()
-            ))
-        })
+        arrow::compute::cast_with_options(column, to, &strict).map_err(|e| failed(&e.to_string()))
+    };
+    // No other thing fails a timestamp.
+    let stamp = |to: &DataType| {
+        stamp_cast::cast(column, to, false)
+            .map_err(|_| failed(&format!("a timestamp {},", detect::RANGE)))
     };
     // One text form for each family of types.
     Ok(match column.data_type() {
@@ -1004,8 +1012,8 @@ fn one_type(file: &str, name: &str, column: &ArrayRef) -> SfResult<(ArrayRef, bo
         DataType::Time32(_) | DataType::Time64(_) => {
             (cast(&DataType::Time64(TimeUnit::Nanosecond))?, false)
         }
-        DataType::Timestamp(_, None) => (cast(&ntz_type())?, false),
-        DataType::Timestamp(_, Some(_)) => (cast(&ltz_type())?, true),
+        DataType::Timestamp(_, None) => (stamp(&ntz_type())?, false),
+        DataType::Timestamp(_, Some(_)) => (stamp(&ltz_type())?, true),
         other => return Err(unsupported(other)),
     })
 }

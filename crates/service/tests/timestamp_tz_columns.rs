@@ -979,3 +979,18 @@ fn a_median_of_a_time_is_refused() {
         }
     }
 }
+
+/// A cast that the zone changes beside it doesn't hide from the engine that the other
+/// one can't fail.
+#[test]
+fn a_lateral_finds_its_rows_beside_a_cast_that_the_zone_changes() {
+    let s = Session::new(&[
+        "create table t (id int, d date, ts timestamp_ntz, tl timestamp_ltz)",
+        "insert into t select 1, '2024-01-02', '2024-01-02 03:04:05', '2024-01-02 03:04:05'",
+    ]);
+    s.check(&[(
+        "select t.tl::date || ' ' || z.i from t, lateral (select distinct u.id i from t u \
+         where u.ts::date is not distinct from t.d and u.id = t.id) z",
+        "2024-01-02 1",
+    )]);
+}

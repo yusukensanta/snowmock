@@ -124,6 +124,7 @@ mod set_types;
 mod shift;
 mod sign;
 mod sized;
+mod stamp_cast;
 mod stored;
 mod stored_paths;
 mod strict_nulls;
@@ -3256,7 +3257,7 @@ mod tests {
         let engine = Engine::new(PartitionStore::in_memory().with_rows_per_partition(2));
         let input = pruning_table(&engine);
         // (filter, ids returned, partitions scanned of 3)
-        let cases: [(&str, &[i128], u64); 13] = [
+        let cases: [(&str, &[i128], u64); 14] = [
             ("TRUE", &[1, 2, 3, 4, 5, 6], 3),
             (r#""ID" >= 5"#, &[5, 6], 1),
             (r#""ID" = 3 OR "ID" = 6"#, &[3, 6], 2),
@@ -3264,6 +3265,12 @@ mod tests {
             (r#""ID" > 100"#, &[], 0),
             (r#""NAME" = 'mm'"#, &[3], 1),
             (r#""DAY" < DATE '2024-01-15'"#, &[1, 2], 1),
+            // Also through a cast to a timestamp, which is a function of ours.
+            (
+                r#"CAST("DAY" AS TIMESTAMP) < TIMESTAMP '2024-01-15 01:00:00'"#,
+                &[1, 2],
+                1,
+            ),
             // NULL counts: the middle partition is all NULL prices.
             (r#""PRICE" IS NOT NULL"#, &[1, 2, 5, 6], 2),
             (r#""PRICE" > 15"#, &[2, 5, 6], 2),

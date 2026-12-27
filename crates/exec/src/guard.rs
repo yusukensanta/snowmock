@@ -84,6 +84,7 @@ use crate::in_order::InOrder;
 use crate::lazy::{self, BETWEEN, Lazy};
 use crate::limits::{KeepLimits, TopGroups};
 use crate::long::{KeepOrder, LISTED, LONG, balance, balanced};
+use crate::ltz::{STAMP_CAST, TRY_STAMP_CAST};
 use crate::missing_sorts::AddMissingSorts;
 use crate::regexp;
 use crate::sign;
@@ -800,6 +801,7 @@ fn tried_call(mut call: ScalarFunction, schema: &DFSchema) -> Result<Transformed
             | "snowmock_to_ltz"
             | "snowmock_ltz_cast"
             | "snowmock_zulu"
+            | STAMP_CAST
             | "split_part"
     ) {
         return Ok(tried_function(call));
@@ -829,7 +831,7 @@ fn tried_call(mut call: ScalarFunction, schema: &DFSchema) -> Result<Transformed
             call.args.push(constant(true));
             Transformed::yes(Expr::ScalarFunction(call))
         }
-        ("snowmock_to_ltz" | "snowmock_ltz_cast" | "snowmock_zulu", [from]) => {
+        ("snowmock_to_ltz" | "snowmock_ltz_cast" | "snowmock_zulu" | STAMP_CAST, [from]) => {
             match crate::ltz::tried(&call.func, from) {
                 Some(func) => {
                     call.func = Arc::new(func);
@@ -875,7 +877,8 @@ fn is_strict(name: &str) -> bool {
         || FUNCTIONS.iter().any(|f| f.0 == name)
 }
 
-const STRICT: [&str; 41] = [
+const STRICT: [&str; 42] = [
+    STAMP_CAST,
     format_funcs::READ,
     format_funcs::TRY_READ,
     timestamp_tz::NAME,
@@ -994,7 +997,7 @@ impl ScalarUDFImpl for Early {
 /// `filter` as a table scan can prune with it. The condition itself is still
 /// evaluated above the join, and drops the rows on which a conversion fails.
 pub(crate) fn prunable(filter: &Expr) -> Result<Expr> {
-    let filter = filter.clone().transform_down(|e| {
+    let filter = crate::ltz::with_engine_casts(filter.clone())?.transform_down(|e| {
         if let Expr::ScalarFunction(f) = &e
             && f.func.name() == EARLY
             && let [Expr::Case(case)] = f.args.as_slice()
@@ -1476,7 +1479,8 @@ pub(crate) fn own_class(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class
     } else if let Some(call) = expr.downcast_ref::<ScalarFunctionExpr>() {
         // `ReadZulu` adds the one after the conditions are in place, and the engine sees
         // the second as a range ([`lazy::ranges`]). The others are operators again by then.
-        moved |= !["snowmock_zulu", BETWEEN, LISTED].contains(&call.name())
+        moved |= !["snowmock_zulu", STAMP_CAST, TRY_STAMP_CAST, BETWEEN, LISTED]
+            .contains(&call.name())
             && !chains::is_name(call.name());
         call_class(call, schema)
     } else if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
@@ -1564,6 +1568,13 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         {
             Class::Edge
         }
+        // As the engine's casts that they stand for.
+        TRY_STAMP_CAST if are(DataType::is_string) => Class::Text,
+        TRY_STAMP_CAST => Class::Plain,
+        STAMP_CAST => match call.args().first().map(|a| a.data_type(schema)) {
+            Some(Ok(from)) => cast_class(&from, call.return_type()),
+            _ => Class::Date,
+        },
         "snowmock_cast_varchar" | "snowmock_cast_binary" => {
             let from = call.args().first().map(|a| a.data_type(schema));
             match from {
@@ -3060,13 +3071,21 @@ mod tests {
             ("10 / y.q > 3", "nullif", true),
             ("10 % y.q > 3", "nullif", true),
             ("to_date(y.s) >= '2024-05-01'", "TRY_CAST", true),
-            ("y.s::timestamp_ntz(3) >= '2024-05-01'", "TRY_CAST", true),
+            (
+                "y.s::timestamp_ntz(3) >= '2024-05-01'",
+                "snowmock_try_stamp_cast(",
+                true,
+            ),
             (
                 "y.s::timestamp_ltz >= '2024-05-01'",
                 "snowmock_try_to_ltz",
                 true,
             ),
-            ("to_timestamp(y.s) >= '2024-05-01'", "TRY_CAST", true),
+            (
+                "to_timestamp(y.s) >= '2024-05-01'",
+                "snowmock_try_stamp_cast(",
+                true,
+            ),
             (
                 "to_timestamp(y.s, 'YYYY-MM-DD') >= '2024-05-01'",
                 "snowmock_try_read_format(",
