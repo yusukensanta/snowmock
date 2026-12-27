@@ -157,6 +157,7 @@ mod variance;
 pub mod variant;
 mod week;
 mod whole_counts;
+mod wide_files;
 mod widen;
 mod width_bucket;
 mod widths;
@@ -2920,7 +2921,7 @@ mod tests {
     }
 
     /// The catalog's record of written partitions, as the service keeps it.
-    fn table(partitions: &[PartitionInfo]) -> TableInput {
+    pub(crate) fn table(partitions: &[PartitionInfo]) -> TableInput {
         let partitions = partitions
             .iter()
             .map(|p| PartitionMeta {
