@@ -75,3 +75,30 @@ fn a_copied_column_keeps_its_type() {
     }
     assert!(wrong.is_empty(), "{wrong}");
 }
+
+/// A string function of a CTE column has its own length in the step (#231):
+/// `LEFT` and `SUBSTR` don't grow, `UPPER` does.
+#[test]
+fn a_shortened_string_does_not_grow() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: Some("acme".into()),
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    let sql = "with recursive r (n, a, b, c) as (select 1, 'abc'::varchar(3), 'abc'::varchar(3), \
+               'xy' union all select n + 1, left(a, 1), substr(b, 1, 2), upper(c) from r \
+               where n < 3) select a, b, c from r";
+    let out = svc.execute(&token, sql).unwrap();
+    let types: Vec<String> = out.columns.iter().map(|c| c.ty.to_string()).collect();
+    assert_eq!(types, ["VARCHAR(3)", "VARCHAR(3)", "VARCHAR(134217728)"]);
+    assert_eq!(out.rows.len(), 3);
+    // `LOWER` can grow, so it stays as long as can be.
+    let sql = "with recursive r (n, s) as (select 1, 'İİİ'::varchar(3) union all \
+               select n + 1, left(lower(s), 9) from r where n < 3) select s from r";
+    let out = svc.execute(&token, sql).unwrap();
+    assert_eq!(out.columns[0].ty.to_string(), "VARCHAR(134217728)");
+}

@@ -32,6 +32,7 @@ use datafusion::logical_expr::{
 use snowmock_core::SfError;
 
 use crate::branches;
+use crate::comparisons;
 use crate::variant::implicit;
 
 /// The engine name of `DECODE`.
@@ -56,12 +57,14 @@ pub(crate) fn functions() -> Vec<ScalarUDF> {
 #[derive(Debug)]
 pub(crate) struct Planner {
     case: branches::Planner,
+    time_zone: String,
 }
 
 impl Planner {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(time_zone: &str) -> Self {
         Self {
-            case: branches::Planner::new(),
+            time_zone: time_zone.to_string(),
+            case: branches::Planner::new(time_zone),
         }
     }
 
@@ -81,8 +84,10 @@ impl Planner {
         };
         let mut whens = Vec::with_capacity(args.len() / 2);
         let mut pairs = args.into_iter();
-        while let (Some(search), Some(result)) = (pairs.next(), pairs.next()) {
-            let matches = binary_expr(value.clone(), Operator::IsNotDistinctFrom, search);
+        while let (Some(mut search), Some(result)) = (pairs.next(), pairs.next()) {
+            let (mut value, op) = (value.clone(), Operator::IsNotDistinctFrom);
+            comparisons::meet(&mut value, op, &mut search, schema, &self.time_zone)?;
+            let matches = binary_expr(value, op, search);
             whens.push((Box::new(matches), Box::new(result)));
         }
         // Mixed results are made one kind, as the planner of `VARIANT`s, which comes

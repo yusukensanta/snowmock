@@ -2011,10 +2011,33 @@ fn has_anonymous_bind(expr: &Expr) -> bool {
     binds.is_break()
 }
 
-/// `EQUAL_NULL(a, b)` as `a <=> b`, the engine's `IS NOT DISTINCT FROM` that it
-/// asks its planners about. A call with another number of arguments stays, for
+/// `EQUAL_NULL(a, b)`, `a IS NOT DISTINCT FROM b` and, with a `NOT`, `a IS DISTINCT
+/// FROM b` as `a <=> b`, the engine's `IS NOT DISTINCT FROM` that it asks its planners
+/// about. A call with another number of arguments stays, for
 /// the engine to fail it (`snowmock-exec`, `bool_funcs.rs`).
 fn equal_null(expr: &mut Expr) {
+    let nested = |e: &Expr| Box::new(Expr::Nested(Box::new(e.clone())));
+    let null_safe = |left: &Expr, right: &Expr| {
+        let (left, right) = (nested(left), nested(right));
+        let op = sqlparser::ast::BinaryOperator::Spaceship;
+        Expr::Nested(Box::new(Expr::BinaryOp { left, op, right }))
+    };
+    match expr {
+        Expr::IsNotDistinctFrom(left, right) => {
+            *expr = null_safe(left, right);
+            return;
+        }
+        Expr::IsDistinctFrom(left, right) => {
+            let op = sqlparser::ast::UnaryOperator::Not;
+            let equal = Expr::UnaryOp {
+                op,
+                expr: Box::new(null_safe(left, right)),
+            };
+            *expr = Expr::Nested(Box::new(equal));
+            return;
+        }
+        _ => {}
+    }
     let Expr::Function(f) = expr else {
         return;
     };
@@ -2042,10 +2065,7 @@ fn equal_null(expr: &mut Expr) {
     else {
         return;
     };
-    let nested = |e: &Expr| Box::new(Expr::Nested(Box::new(e.clone())));
-    let (left, right) = (nested(left), nested(right));
-    let op = sqlparser::ast::BinaryOperator::Spaceship;
-    *expr = Expr::Nested(Box::new(Expr::BinaryOp { left, op, right }));
+    *expr = null_safe(left, right);
 }
 
 /// `DECODE(e, s1, r1, …[, default])` as `CASE WHEN e IS NOT DISTINCT FROM s1
