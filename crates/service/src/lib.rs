@@ -9054,7 +9054,8 @@ mod tests {
             // A list can't have a value that is built.
             let expected = if sql.contains("parse_json") {
                 "002014"
-            } else if sql.contains("iff(") || sql.contains("= '3431'") {
+            } else if sql.contains("iff(") || sql.contains("coalesce(") || sql.contains("= '3431'")
+            {
                 "001038"
             } else {
                 "SNOWMOCK-0001"
