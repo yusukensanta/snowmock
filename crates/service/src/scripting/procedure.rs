@@ -42,13 +42,12 @@ impl Service {
                 call.name
             )));
         }
-        let (full, objects) = match &call.with {
-            Some(with) => anonymous(session, with, &call.name)?,
-            None => {
-                let full = full_name(session, &call.name)?;
-                let objects = function_calls::procedures(self.catalog.as_ref(), &full)?;
-                (full, objects)
-            }
+        let (full, objects) = if let Some(with) = &call.with {
+            anonymous(session, with, &call.name)?
+        } else {
+            let full = full_name(session, &call.name)?;
+            let objects = function_calls::procedures(self.catalog.as_ref(), &full)?;
+            (full, objects)
         };
         let mut run = Run::new(self, session);
         // Before anything is evaluated: an unknown procedure is told first.
