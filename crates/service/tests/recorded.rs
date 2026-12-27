@@ -278,6 +278,7 @@ macro_rules! recorded {
 }
 
 recorded! {
+    aggregate_names
     mixed_conditionals
     whole_types
     refused_forms

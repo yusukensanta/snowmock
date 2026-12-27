@@ -24,6 +24,7 @@ Everything here was recorded on 2026-12-26. Documentation: [aggregate functions]
 - **`BITAND_AGG`, `BITOR_AGG` and `BITXOR_AGG`**, also `BIT_AND_AGG` and so on, read numbers and strings as whole numbers, rounded; a boolean or a binary value fails with `001044`. The result has the digits of the argument before its point, 2 at least.
 - **`SKEW` and `KURTOSIS`** are of a sample, NULL for fewer than 3 and 4 values, and fail with `100051` if all values are equal. `SKEW` is a `FLOAT`; `KURTOSIS` of numbers is a `NUMBER(38,12)`, of anything else a `FLOAT`. For numbers Snowflake uses the variance as `VAR_SAMP` rounds it.
 - **`GROUPING_ID`** is another name for `GROUPING`.
+- **Other names** (recorded 2026-12-27, `aggregate_names.txt`): `ARRAYAGG`, `OBJECTAGG`, `APPROXIMATE_COUNT_DISTINCT`, and for the bit aggregates `BITANDAGG`, `BIT_ANDAGG` and `BIT_AND_AGG` beside `BITAND_AGG` (`OR` and `XOR` alike). They work in a window and a `PIVOT` too, and a result column and a compilation message have the name as written. There is no `BOOL_AND_AGG`, `STDEV`, `COUNTIF`, `MINBY` or `ANYVALUE` (`002139`).
 
 All of these were recorded on 2026-12-26 (#652).
 
@@ -40,6 +41,7 @@ A bare `NULL` is summed and averaged as a `NUMBER(18,0)`: `SUM(NULL)` is `NUMBER
 
 ## Differences
 
+- A message of the engine about a call by another name, such as for a wrong number of arguments, can name the function by its first name. `APPROXIMATE_COUNT_DISTINCT` is `SNOWMOCK-0001` in a `PIVOT`, as `APPROX_COUNT_DISTINCT` is. `APPROXIMATE_JACCARD_INDEX` and `APPROXIMATE_SIMILARITY` don't exist here.
 - Such an `ORDER BY` in a subquery or view that keeps only some rows, in other parentheses, or in a sort key that calls a function, is `SNOWMOCK-0001` when another item casts the column (#838): the engine would sort by that item. Snowflake reads the name as the alias in a call too (`ABS(k)`, recorded 2026-12-26).
 - Two keys that are one value written two ways (`i::INT, i::NUMBER(38,0)`) fail (`000904`); Snowflake groups by it once.
 - The `APPROX_…` functions and `HLL` are exact. Snowflake estimates for many values, and gives values that occur equally often in an order of its own.

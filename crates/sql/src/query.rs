@@ -389,6 +389,7 @@ impl VisitorMut for Normalize<'_> {
         timestamp_cast(expr);
         timestamp_tz_cast(expr);
         semi_structured_cast(expr);
+        crate::aggregates::rename(expr);
         array_unique_agg(expr);
         crate::aggregates::rewrite(expr);
         equal_null(expr);
