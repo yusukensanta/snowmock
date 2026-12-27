@@ -171,11 +171,34 @@ fn a_conversion_reads_the_rows_that_other_joins_leave() {
         "d e join a on a.id = e.k join b on a.id = b.s::int join d on d.bid = b.id",
         "a join d on d.k = a.id join b on b.id = d.bid and a.id = b.s::int",
         "a join b on a.id = b.s::int join d on d.bid = b.id where a.id = 99",
+        "b join a on a.id = b.s::int join d on d.bid = b.id where a.x * 2 = -7",
+        "b join a on a.id = b.s::int join d on d.bid = b.id where a.x * 2 = -7 and d.k = 6",
         "(select * from a where id = 99) a join b on a.id = b.s::int join d on d.bid = b.id",
     ] {
         let out = svc.execute(&token, &format!("select b.id from {from}"));
         let out = out.unwrap_or_else(|e| panic!("{from}: {}", e.error));
         assert!(out.rows.is_empty(), "{from}: {:?}", out.rows);
+    }
+    // Nor is a condition tested early that the engine tests on what the joins leave.
+    for sql in [
+        "create table c (id int, s varchar, t varchar)",
+        "insert into c values (1, '1', '5'), (2, '7', 'x')",
+        "insert into d values (1, 0), (2, 0)",
+        "create table a5 (id int, x int)",
+        "insert into a5 values (1, 5)",
+    ] {
+        assert!(svc.execute(&token, sql).is_ok(), "{sql}");
+    }
+    for condition in ["where", "and"] {
+        let sql = format!(
+            "select c.id from a5 a join c on a.id = c.s::int join d on d.bid = c.id \
+             {condition} a.x = c.t::int + d.k"
+        );
+        let out = svc.execute(&token, &sql);
+        let rows = out
+            .unwrap_or_else(|e| panic!("{condition}: {}", e.error))
+            .rows;
+        assert_eq!(format!("{rows:?}"), "[[Number { unscaled: 1, scale: 0 }]]");
     }
 }
 

@@ -29,8 +29,9 @@
 //!
 //! A small tree with a key that can fail, such as a text converted to a number, also gets
 //! another order if that computes each such key after all the joins that come before it in
-//! the engine's order, and one after more ([`fails_on_fewer_rows`], #366). A join whose other
-//! side may be empty counts as one of them, since no key is computed then. Small means that
+//! the engine's order, and one after more ([`fails_on_fewer_rows`], #366). The other side
+//! of such a key's join must be a table that surely has rows ([`filled`]): with an empty one
+//! the engine may compute no key at all. Small means that
 //! the tables are known and can't give many rows in any order ([`are_small`]).
 //!
 //! The engine's `extract_equijoin_predicate` has the second fault too: it makes a
@@ -193,6 +194,7 @@ fn order_tree(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
             .map(|(l, r, nulls)| equal(l, r, *nulls))
             .collect()
     };
+    let fails = |e: &Expr| !never_fails(e, top.schema());
     let mut steps = order_from(0, inputs.len(), &pairs, false);
     let mut used = used_in(&steps);
     if !lost(&used, &filters).is_empty() {
@@ -202,7 +204,6 @@ fn order_tree(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
         // The engine's order loses a condition, but a filter can test that. With as many
         // cross joins it can still be the one with far fewer rows between the joins. It
         // has no regard for conditions that can fail, so there must be none.
-        let fails = |e: &Expr| !never_fails(e, top.schema());
         let is_smaller = cost(&best).0 == cost(&steps).0
             && matches!(
                 (rows_between(&steps, &inputs, true), rows_between(&best, &inputs, false)),
@@ -213,9 +214,13 @@ fn order_tree(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
         if !is_smaller {
             steps = best;
         }
-    } else if pairs.iter().any(Pair::can_fail) && are_small(&inputs) {
+    } else if pairs.iter().any(Pair::can_fail)
+        && are_small(&inputs)
+        // It could be a key when the rule sees the new order.
+        && !filters.iter().any(fails)
+    {
         let conditions: Vec<&Expr> = filters.iter().chain(condition).collect();
-        let filled = filled(&inputs, &conditions);
+        let filled = filled(&inputs, &pairs, &conditions);
         let orders = (0..inputs.len()).map(|start| order_from(start, inputs.len(), &pairs, true));
         let better = orders.filter(|order| {
             cost(order).0 <= cost(&steps).0 && fails_on_fewer_rows(order, &steps, &filled)
@@ -444,26 +449,33 @@ fn cost(steps: &[Step]) -> (usize, Reverse<usize>) {
 /// a key that can fail.
 const SMALL: u64 = 1_000_000;
 
-/// Whether the inputs are known to have so few rows that they can be joined in any order,
-/// whatever values their keys have.
+/// The most inputs of such a tree: the search for an order tries each one as the first.
+const FEW: usize = 20;
+
+/// Whether the inputs are few and known to have so few rows that they can be joined in any
+/// order, whatever values their keys have.
 fn are_small(inputs: &[&LogicalPlan]) -> bool {
     let mut rows = 1_u64;
-    inputs.iter().all(|input| {
-        let Some((table, _)) = table_of(input, None) else {
-            return false;
-        };
-        rows = rows.saturating_mul(table.rows().max(1));
-        rows <= SMALL
-    })
+    inputs.len() <= FEW
+        && inputs.iter().all(|input| {
+            let Some((table, _)) = table_of(input, None) else {
+                return false;
+            };
+            rows = rows.saturating_mul(table.rows().max(1));
+            rows <= SMALL
+        })
 }
 
-/// The inputs that surely have rows: tables with rows that no filter reads, neither below
-/// the joins nor in `conditions`, which hold above them.
-fn filled(inputs: &[&LogicalPlan], conditions: &[&Expr]) -> BTreeSet<usize> {
-    let is_filtered = |input: &LogicalPlan| {
+/// The inputs that surely have rows for a key that can fail: tables with rows, which no
+/// filter reads, neither below the joins nor in `conditions`, which hold above them. Any
+/// other kind of key could bring a filter from another input.
+fn filled(inputs: &[&LogicalPlan], pairs: &[Pair], conditions: &[&Expr]) -> BTreeSet<usize> {
+    let is_filtered = |at: usize, input: &LogicalPlan| {
         let mut conditions = conditions.iter().copied().flat_map(split_conjunction);
         let of_input = |c: &Column| input.schema().has_column(c);
+        let mut pairs = pairs.iter();
         conditions.any(|condition| condition.column_refs().into_iter().all(of_input))
+            || pairs.any(|p| !p.can_fail() && (p.left.contains(&at) || p.right.contains(&at)))
     };
     let has_rows = |input: &LogicalPlan| {
         let mut plan = input;
@@ -482,66 +494,60 @@ fn filled(inputs: &[&LogicalPlan], conditions: &[&Expr]) -> BTreeSet<usize> {
     };
     let inputs = inputs.iter().enumerate();
     inputs
-        .filter(|(_, input)| has_rows(input) && !is_filtered(input))
+        .filter(|(at, input)| has_rows(input) && !is_filtered(*at, input))
         .map(|(at, _)| at)
         .collect()
 }
 
 /// Whether `order` computes each key that can fail after all the joins that come before it
 /// in `than`, and one after more of them: each join can exclude the rows on which it fails.
-/// The other side of the key's join counts too, unless it is one of the `filled` inputs:
-/// the engine needn't compute the key when that side is empty. Its inputs stay together, as
-/// each can have rows when their join has none.
+/// A key may only move if its other side is one of the `filled` inputs, since the engine
+/// needn't compute it when that side is empty.
 fn fails_on_fewer_rows(order: &[Step], than: &[Step], filled: &BTreeSet<usize>) -> bool {
-    let all: BTreeSet<usize> = order.iter().map(|(at, _)| *at).collect();
-    let none = BTreeSet::new();
-    let place = |key: &Computed| (ptr::from_ref(key.pair), key.side);
-    let now: HashMap<_, _> = computed(order)
-        .into_iter()
-        .map(|key| (place(&key), key))
-        .collect();
+    let than = computed(than);
+    let mut now = computed(order);
     let mut is_better = false;
-    for key in computed(than) {
-        // A pair that is no key is tested above the joins.
-        let now = now.get(&place(&key));
-        let (after, other) = now.map_or((&all, &none), |now| (&now.after, &now.other));
-        let is_filled = key.other.len() == 1 && key.other.is_subset(filled);
-        let keeps_other = is_filled || key.other.is_subset(after) || key.other.is_subset(other);
-        if !key.after.is_subset(after) || !keeps_other {
+    for (key, before) in &than {
+        // A pair that is no key any more is tested above the joins.
+        let Some(after) = now.remove(key) else {
+            is_better = true;
+            continue;
+        };
+        if after.joined == before.joined && after.other == before.other {
+            continue;
+        }
+        let is_filled = before.other.len() == 1 && before.other.is_subset(filled);
+        if !is_filled || !before.joined.is_subset(&after.joined) {
             return false;
         }
-        is_better |= after.len() > key.after.len();
+        is_better |= after.joined.len() > before.joined.len();
     }
-    is_better
+    // What is left was tested above the joins.
+    is_better && now.is_empty()
 }
 
-/// A key that can fail, as its pair and side.
-struct Computed<'a> {
-    pair: &'a Pair<'a>,
-    side: usize,
-    /// The inputs that are joined when it is computed: those before it, or only the next one.
-    after: BTreeSet<usize>,
+/// Where a key is computed.
+struct Computed {
+    /// The inputs that are joined by then: those before the join, or only the next one.
+    joined: BTreeSet<usize>,
     /// The inputs on the other side of the join.
     other: BTreeSet<usize>,
 }
 
-fn computed<'a>(steps: &[Step<'a>]) -> Vec<Computed<'a>> {
+/// The keys that can fail, each as its pair and side.
+fn computed(steps: &[Step]) -> HashMap<(*const Key, usize), Computed> {
     let mut joined = BTreeSet::new();
-    let mut computed = Vec::new();
+    let mut computed = HashMap::new();
     for (at, pairs) in steps {
         for pair in pairs {
             for (side, reads) in [&pair.left, &pair.right].into_iter().enumerate() {
                 if pair.fails[side] {
-                    let (mut after, mut other) = (joined.clone(), BTreeSet::from([*at]));
+                    let (mut joined, mut other) = (joined.clone(), BTreeSet::from([*at]));
                     if reads.contains(at) {
-                        mem::swap(&mut after, &mut other);
+                        mem::swap(&mut joined, &mut other);
                     }
-                    computed.push(Computed {
-                        pair,
-                        side,
-                        after,
-                        other,
-                    });
+                    let place = (ptr::from_ref(pair.key), side);
+                    computed.insert(place, Computed { joined, other });
                 }
             }
         }
