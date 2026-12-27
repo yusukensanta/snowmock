@@ -372,6 +372,7 @@ impl SqliteStore {
                 }
             }
         }
+        warn_of_unknown_grantees(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -681,11 +682,36 @@ fn insert_object(conn: &Connection, o: &CatalogObject) -> SfResult<()> {
     Ok(())
 }
 
+/// The rows of the grant tables that this version reads and writes: `ROLE` and
+/// `USER` are the grantees it knows. It leaves any other row as it is, rather
+/// than take it for a grant to a role of that name (`KNOWN_GRANTEES` must list
+/// the kinds of [`Grantee`]).
+const KNOWN_GRANTEES: &str = "grantee_kind IN ('ROLE', 'USER')";
+
+/// Says so once when the file has grants that this version leaves alone.
+fn warn_of_unknown_grantees(conn: &Connection) -> SfResult<()> {
+    let count: i64 = conn
+        .query_row(
+            &format!("SELECT count(*) FROM grants WHERE NOT ({KNOWN_GRANTEES})"),
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| sql_err(&e))?;
+    if count > 0 {
+        tracing::warn!(
+            count,
+            "the data directory holds grants to a kind of grantee that this version \
+             doesn't know; they are ignored"
+        );
+    }
+    Ok(())
+}
+
 /// The grants, or those kept with a `dropped` version of an object.
 fn load_grants(conn: &Connection, dropped: Option<Kept>) -> SfResult<Vec<Grant>> {
     let from = match dropped.map(Kept::place) {
-        None => "grants".to_string(),
-        Some((table, _)) => format!("{table} WHERE dropped = ?1"),
+        None => format!("grants WHERE {KNOWN_GRANTEES}"),
+        Some((table, _)) => format!("{table} WHERE dropped = ?1 AND {KNOWN_GRANTEES}"),
     };
     let mut stmt = conn
         .prepare(&format!(
@@ -759,12 +785,12 @@ fn write_grants(tx: &Transaction<'_>, grants: &[Grant], dropped: Option<Kept>) -
     // An id of the store itself, so it can be part of the text.
     let (clear, table, version) = match dropped.map(Kept::place) {
         None => (
-            "DELETE FROM grants".to_string(),
+            format!("DELETE FROM grants WHERE {KNOWN_GRANTEES}"),
             "grants (".to_string(),
             String::new(),
         ),
         Some((table, id)) => (
-            format!("DELETE FROM {table} WHERE dropped = {id}"),
+            format!("DELETE FROM {table} WHERE dropped = {id} AND {KNOWN_GRANTEES}"),
             format!("{table} (dropped, "),
             format!("{id}, "),
         ),
@@ -2242,5 +2268,37 @@ mod tests {
             .grant(vec![grant("INSERT"), grant("DELETE")])
             .unwrap_err();
         assert_eq!(store.grants().unwrap(), [grant("SELECT")]);
+    }
+
+    /// A grantee kind of a later version is neither read as a role nor lost.
+    #[test]
+    fn a_grant_of_an_unknown_kind_of_grantee_is_left_alone() {
+        let grant = |privilege: &str| Grant {
+            privilege: privilege.into(),
+            on: Securable::table("D", "S", "T"),
+            grantee: Grantee::Role("R".into()),
+            grant_option: false,
+            granted_by: "SYSADMIN".into(),
+            created_on: Timestamp::from_micros(1),
+        };
+        let store = SqliteStore::in_memory().unwrap();
+        store.grant(vec![grant("SELECT")]).unwrap();
+        store
+            .conn()
+            .unwrap()
+            .execute_batch("UPDATE grants SET grantee_kind = 'DATABASE ROLE'")
+            .unwrap();
+        assert_eq!(store.grants().unwrap(), []);
+        store.grant(vec![grant("INSERT")]).unwrap();
+        assert_eq!(store.grants().unwrap(), [grant("INSERT")]);
+        let kept: Vec<String> = {
+            let conn = store.conn().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT privilege || ' ' || grantee_kind FROM grants ORDER BY id")
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        assert_eq!(kept, ["SELECT DATABASE ROLE", "INSERT ROLE"]);
     }
 }
