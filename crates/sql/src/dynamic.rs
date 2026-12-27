@@ -283,12 +283,7 @@ fn listed(value: &Value) -> SfResult<ExprWithAlias> {
         }
         Value::Float(float) => {
             let name = float_name(*float);
-            // The engine tells -0.0 from 0.0, which are written alike.
-            let text = match *float {
-                zero if zero == 0.0 && zero.is_sign_negative() => "-0.0",
-                _ => &name,
-            };
-            (cast(text, "DOUBLE")?, name)
+            (cast(&name, "DOUBLE")?, name)
         }
         Value::Time(nanos) => {
             let text = time_text(*nanos);

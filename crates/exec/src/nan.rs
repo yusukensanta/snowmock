@@ -5,6 +5,10 @@
 //! groups, orders and joins by the bits, so it saw two, one of them smaller
 //! than every number. [`Rule`] gives what float arithmetic computes the one
 //! without the sign.
+//!
+//! The engine's `CASE <x> WHEN` also tells `-0.0` from `0.0`, which its other
+//! comparisons don't, so the rule makes them one there. It runs after the types
+//! are settled: a string beside a `FLOAT` is one by then.
 
 use crate::typing::TypeOf as _;
 use std::sync::Arc;
@@ -15,15 +19,44 @@ use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::Result;
+use datafusion::logical_expr::expr::Case;
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::utils::merge_schema;
 use datafusion::logical_expr::{
     ColumnarValue, Expr, GroupingSet, LogicalPlan, Operator, ReturnFieldArgs, ScalarFunctionArgs,
-    ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    ScalarUDF, ScalarUDFImpl, Signature, Volatility, lit,
 };
 use datafusion::optimizer::AnalyzerRule;
 
 pub(crate) const NAME: &str = "snowmock_one_nan";
+
+/// `case` with `-0.0` as `0.0` in what a `CASE <x> WHEN` compares.
+fn one_zero(mut case: Case, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    let mut changed = false;
+    if let Some(operand) = case.expr.as_deref_mut() {
+        let whens = case
+            .when_then_expr
+            .iter_mut()
+            .map(|(when, _)| when.as_mut());
+        for expr in std::iter::once(operand).chain(whens) {
+            // Adding a zero leaves every other value, `NaN` too.
+            let zero = match expr.type_of(schema)? {
+                DataType::Float64 => lit(0.0_f64),
+                DataType::Float32 => lit(0.0_f32),
+                _ => continue,
+            };
+            let value = std::mem::take(expr);
+            *expr = value + zero;
+            changed = true;
+        }
+    }
+    let case = Expr::Case(case);
+    Ok(if changed {
+        Transformed::yes(case)
+    } else {
+        Transformed::no(case)
+    })
+}
 
 #[derive(Debug)]
 pub(crate) struct Rule {
@@ -41,6 +74,9 @@ impl Rule {
     /// `expr` with each computed `FLOAT` in it wrapped.
     fn wrapped(&self, expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         expr.transform_up(|e| {
+            if let Expr::Case(case) = e {
+                return one_zero(case, schema);
+            }
             let computes = match &e {
                 Expr::BinaryExpr(b) => matches!(
                     b.op,

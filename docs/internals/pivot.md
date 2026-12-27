@@ -61,7 +61,6 @@ For `ANY` and subqueries the service first runs a query for the values (`dynamic
   - a value without an alias whose name isn't made here: a unary operator, `!=` and `<>`, `NOT`, `LIKE`, `IN`, `BETWEEN`, `IS`, `CASE`, `TRY_CAST`, a cast to a date, time or semi-structured type, `TRIM`, `SUBSTR` and functions other than those in `pivot_values.rs`. With an alias each runs;
   - several aggregates, `FOR (a, b)` and other forms that are syntax errors on Snowflake.
 - `ARRAY_UNION_AGG(DISTINCT x)`, a syntax error on Snowflake, runs as `ARRAY_UNION_AGG(x)`.
-- A `FLOAT` -0.0 and 0.0 are two values to the engine: `ANY` over both has one column, `0.0`, with the rows of one of them.
 - A `BOOLEAN` column can't be matched with strings (`IN ('true')`), which fails: the engine doesn't compare them, in a `WHERE` neither.
 - `COUNT_IF` in a `PIVOT` has the type of `COUNT_IF` elsewhere here (Snowflake: `NUMBER(13,0)`), and `SUM(IFF(c, 1, 0))`, a syntax error there, runs as it.
 
