@@ -34,7 +34,7 @@
 //!
 //! `REPLACE` has the same limit, and its error quotes no text (recorded, #384).
 
-use crate::typing::TypeOf as _;
+use crate::typing::{IsBytes as _, TypeOf as _};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -57,7 +57,7 @@ use snowmock_core::SfError;
 use crate::args::{Texts, text_type};
 use crate::int_args::{MAX_STRING, lengths, sf};
 use crate::ltz::map_named;
-use crate::null_args;
+use crate::{mixed_bytes, null_args};
 
 /// The engine name of `||` between two strings.
 const OPERATOR: &str = "snowmock_concat";
@@ -118,6 +118,15 @@ impl ExprPlanner for OperatorPlanner {
         let (Some(cast_left), Some(cast_right)) =
             (needs_cast(&left, schema), needs_cast(&right, schema))
         else {
+            let bytes = |e: &Expr| e.type_of(schema).is_ok_and(|ty| ty.is_bytes());
+            let other = |e: &Expr| needs_cast(e, schema) == Some(true);
+            if (bytes(&left) && other(&right)) || (other(&left) && bytes(&right)) {
+                return Err(mixed_bytes::no_such_arguments(
+                    "||",
+                    &[left, right],
+                    schema,
+                )?);
+            }
             return Ok(PlannerResult::Original(RawBinaryExpr { op, left, right }));
         };
         let read = |side: Expr, cast: bool| {
