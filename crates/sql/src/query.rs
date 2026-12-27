@@ -3459,6 +3459,45 @@ pub fn string_constant(text: &str) -> Option<String> {
     constant_text(&expr).map(str::to_string)
 }
 
+/// Whether `text` is a `NULL` of no type, also as an expression whose results
+/// are all the bare word: `(NULL)`, `COALESCE(NULL, NULL)`, `IFF(c, NULL,
+/// NULL)`, a `CASE`. The engine types some of these as a text.
+#[must_use]
+pub fn is_untyped_null(text: &str) -> bool {
+    limits::parse_expr(text).is_ok_and(|expr| untyped_null(&expr))
+}
+
+fn untyped_null(expr: &Expr) -> bool {
+    match expr {
+        Expr::Value(v) => v.value == sqlparser::ast::Value::Null,
+        Expr::Nested(inner) => untyped_null(inner),
+        Expr::Case {
+            conditions,
+            else_result,
+            ..
+        } => {
+            conditions.iter().all(|when| untyped_null(&when.result))
+                && else_result.as_deref().is_none_or(untyped_null)
+        }
+        Expr::Function(f) => {
+            let FunctionArguments::List(list) = &f.args else {
+                return false;
+            };
+            // The condition of an `IFF` is no result.
+            let skipped = match f.name.to_string().to_ascii_uppercase().as_str() {
+                "COALESCE" | "NVL" => 0,
+                "IFF" => 1,
+                _ => return false,
+            };
+            let mut results = list.args.iter().skip(skipped);
+            results.all(|arg| {
+                matches!(arg, FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) if untyped_null(e))
+            })
+        }
+        _ => false,
+    }
+}
+
 /// [`string_constant`] for an expression that is parsed already.
 pub(crate) fn constant_text(expr: &Expr) -> Option<&str> {
     use sqlparser::ast::Value;

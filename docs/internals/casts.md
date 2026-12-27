@@ -137,6 +137,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - The `Row Values` of `100090` show one number: the instant in units of the scale, times 2^14, plus the offset in minutes and 1440.
 - A `DEFAULT` of a timestamp type on a timestamp column is checked for its scale (`002262`; recorded 2026-12-27, #918). Of the column's own type it may not be finer than the column. A `TIMESTAMP_TZ` goes into a `TIMESTAMP_NTZ` or `TIMESTAMP_LTZ` column at any scale. Any other pair must have the column's scale: `CURRENT_TIMESTAMP(3)` (`TIMESTAMP_LTZ(3)`) is taken by a `TIMESTAMP_NTZ(3)` column and not by a `TIMESTAMP_NTZ(9)` one.
 - The type of a `DEFAULT` on a date, time or timestamp column is checked too (`002262`; recorded 2026-12-27, #971). The type decides, also of a `NULL`: an untyped one is taken and `NULL::VARCHAR` is not.
+- Other columns refuse by type as well (`002262`; recorded 2026-12-27, `default_kinds.txt`, #991): a `NUMBER` or `FLOAT` column a string, a `BOOLEAN` column a number, a `VARCHAR` column a number, date, time or timestamp. So a number takes a boolean or a date, and a boolean takes a string or a date. A `NULL` of no type is taken however it is written, such as `(NULL)` or `COALESCE(NULL, NULL)`.
   - A string is taken by none of them.
   - A date is taken by all of them.
   - A time is taken by a date column (!), by a time column that is no coarser, and by a timestamp column of exactly its scale.

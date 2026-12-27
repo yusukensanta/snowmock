@@ -20,7 +20,7 @@ use snowmock_exec::{Sequences, TableInput};
 use snowmock_sql::{
     EngineExpr, ObjName, Relation, SequenceName, SqlQuery, default_reference,
     default_session_calls, default_with_session, engine_expr, engine_expr_with_sequences,
-    expr_sequences, is_large, nextval_call, stack_size, string_constant,
+    expr_sequences, is_large, is_untyped_null, nextval_call, stack_size, string_constant,
 };
 
 use crate::catalog_exec::CatalogExec;
@@ -62,6 +62,18 @@ fn timestamp(ty: SfType) -> Option<(u8, u8)> {
         SfType::TimestampLtz { scale } => Some((1, scale)),
         SfType::TimestampTz { scale } => Some((2, scale)),
         _ => None,
+    }
+}
+
+/// Whether a column of type `column` refuses a DEFAULT of type `default`, also
+/// of a `NULL` of that type (recorded 2026-12-27).
+fn refuses_type(column: SfType, default: SfType) -> bool {
+    let number = matches!(default, SfType::Number { .. } | SfType::Float);
+    match column {
+        SfType::Variant | SfType::Boolean => number,
+        SfType::Number { .. } | SfType::Float => matches!(default, SfType::Varchar { .. }),
+        SfType::Varchar { .. } => number || temporal(default),
+        _ => temporal(column) && !takes_type(column, default),
     }
 }
 
@@ -352,16 +364,23 @@ impl CatalogExec<'_> {
         })
     }
 
-    /// `002262` for a number as the DEFAULT of a `VARIANT` column of `table`, and
-    /// for a type that a column of a date, a time or a timestamp doesn't take
-    /// ([`takes_type`]). One that the engine can't type here is left to fail
+    /// `002262` for a DEFAULT of a type that `column` doesn't take
+    /// ([`refuses_type`]). One that the engine can't type here is left to fail
     /// where it is used.
     pub(crate) fn check_default_type(&self, table: &Table, column: &ColumnDef) -> SfResult<()> {
-        let temporal = temporal(column.ty);
         let Some(default) = &column.default else {
             return Ok(());
         };
-        if !temporal && column.ty != SfType::Variant || default.eq_ignore_ascii_case("NULL") {
+        let checked = temporal(column.ty)
+            || matches!(
+                column.ty,
+                SfType::Variant
+                    | SfType::Number { .. }
+                    | SfType::Float
+                    | SfType::Boolean
+                    | SfType::Varchar { .. }
+            );
+        if !checked || on_stack(stack_size(default), || is_untyped_null(default))? {
             return Ok(());
         }
         let value = self.value_as(table, column, EngineExpr::sql)?;
@@ -369,14 +388,11 @@ impl CatalogExec<'_> {
         let described = self
             .engine
             .describe(&sql, Vec::new(), self.statement_time());
-        let refused = |ty: SfType| {
-            if temporal {
-                !takes_type(column.ty, ty)
-            } else {
-                matches!(ty, SfType::Number { .. } | SfType::Float)
-            }
-        };
-        if described.is_ok_and(|columns| columns.first().is_some_and(|c| refused(c.ty))) {
+        if described.is_ok_and(|columns| {
+            columns
+                .first()
+                .is_some_and(|c| refuses_type(column.ty, c.ty))
+        }) {
             return Err(default_type_error(&column.name));
         }
         Ok(())

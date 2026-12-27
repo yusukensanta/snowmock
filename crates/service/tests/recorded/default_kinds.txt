@@ -1,0 +1,189 @@
+> CREATE OR REPLACE TABLE ~x (c BOOLEAN DEFAULT CURRENT_DATE())
+ok
+
+> CREATE OR REPLACE TABLE ~x (c BOOLEAN DEFAULT '2026-01-01'::DATE)
+ok
+
+> CREATE OR REPLACE TABLE ~x (c BOOLEAN DEFAULT CURRENT_TIMESTAMP())
+ok
+
+> CREATE OR REPLACE TABLE ~x (c BOOLEAN DEFAULT CURRENT_TIME())
+ok
+
+> CREATE OR REPLACE TABLE ~x (c BOOLEAN DEFAULT 'abc')
+ok
+
+> CREATE OR REPLACE TABLE ~x (c BOOLEAN DEFAULT CURRENT_USER())
+ok
+
+> CREATE OR REPLACE TABLE ~x (c BOOLEAN DEFAULT NULL::VARCHAR)
+ok
+
+> CREATE OR REPLACE TABLE ~x (c BOOLEAN DEFAULT NULL)
+ok
+
+> CREATE OR REPLACE TABLE ~x (c BOOLEAN DEFAULT 1 = 1)
+ok
+
+> CREATE OR REPLACE TABLE ~x (c NUMBER DEFAULT '5'::NUMBER)
+ok
+
+> CREATE OR REPLACE TABLE ~x (c NUMBER DEFAULT CURRENT_TIME())
+ok
+
+> CREATE OR REPLACE TABLE ~x (c NUMBER DEFAULT CURRENT_TIMESTAMP())
+ok
+
+> CREATE OR REPLACE TABLE ~x (c NUMBER DEFAULT CURRENT_DATE())
+ok
+
+> CREATE OR REPLACE TABLE ~x (c NUMBER DEFAULT 1.5)
+ok
+
+> CREATE OR REPLACE TABLE ~x (c NUMBER DEFAULT NULL::BOOLEAN)
+ok
+
+> CREATE OR REPLACE TABLE ~x (c NUMBER DEFAULT TRUE)
+ok
+
+> CREATE OR REPLACE TABLE ~x (c NUMBER DEFAULT NULL)
+ok
+
+> CREATE OR REPLACE TABLE ~x (c NUMBER DEFAULT 1 + 1)
+ok
+
+> CREATE OR REPLACE TABLE ~x (c NUMBER DEFAULT LENGTH('ab'))
+ok
+
+> CREATE OR REPLACE TABLE ~x (c FLOAT DEFAULT CURRENT_DATE())
+ok
+
+> CREATE OR REPLACE TABLE ~x (c FLOAT DEFAULT CURRENT_TIME())
+ok
+
+> CREATE OR REPLACE TABLE ~x (c FLOAT DEFAULT CURRENT_TIMESTAMP())
+ok
+
+> CREATE OR REPLACE TABLE ~x (c FLOAT DEFAULT TRUE)
+ok
+
+> CREATE OR REPLACE TABLE ~x (c VARCHAR DEFAULT 5::VARCHAR)
+ok
+
+> CREATE OR REPLACE TABLE ~x (c VARCHAR DEFAULT NULL)
+ok
+
+> CREATE OR REPLACE TABLE ~x (c VARCHAR DEFAULT TRUE)
+ok
+
+> CREATE OR REPLACE TABLE ~x (c VARCHAR DEFAULT 1 = 1)
+ok
+
+> CREATE OR REPLACE TABLE ~x (c VARCHAR DEFAULT UUID_STRING())
+ok
+
+> CREATE OR REPLACE TABLE ~x (c VARCHAR(1) DEFAULT 'abc')
+ok
+
+> CREATE OR REPLACE TABLE ~x (c BOOLEAN DEFAULT 0)
+ERR 2262 22000 SQL compilation error:
+Default value data type does not match data type for column C
+
+> CREATE OR REPLACE TABLE ~x (c BOOLEAN DEFAULT 1)
+ERR 2262 22000 SQL compilation error:
+Default value data type does not match data type for column C
+
+> CREATE OR REPLACE TABLE ~x (c BOOLEAN DEFAULT 1.5)
+ERR 2262 22000 SQL compilation error:
+Default value data type does not match data type for column C
+
+> CREATE OR REPLACE TABLE ~x (c BOOLEAN DEFAULT NULL::NUMBER)
+ERR 2262 22000 SQL compilation error:
+Default value data type does not match data type for column C
+
+> CREATE OR REPLACE TABLE ~x (c NUMBER DEFAULT 'a')
+ERR 2262 22000 SQL compilation error:
+Default value data type does not match data type for column C
+
+> CREATE OR REPLACE TABLE ~x (c NUMBER DEFAULT '5')
+ERR 2262 22000 SQL compilation error:
+Default value data type does not match data type for column C
+
+> CREATE OR REPLACE TABLE ~x (c NUMBER DEFAULT NULL::VARCHAR)
+ERR 2262 22000 SQL compilation error:
+Default value data type does not match data type for column C
+
+> CREATE OR REPLACE TABLE ~x (c NUMBER DEFAULT CONCAT('1', '2'))
+ERR 2262 22000 SQL compilation error:
+Default value data type does not match data type for column C
+
+> CREATE OR REPLACE TABLE ~x (c NUMBER DEFAULT CURRENT_USER())
+ERR 2262 22000 SQL compilation error:
+Default value data type does not match data type for column C
+
+> CREATE OR REPLACE TABLE ~x (c NUMBER DEFAULT UPPER('1'))
+ERR 2262 22000 SQL compilation error:
+Default value data type does not match data type for column C
+
+> CREATE OR REPLACE TABLE ~x (c FLOAT DEFAULT '1.5')
+ERR 2262 22000 SQL compilation error:
+Default value data type does not match data type for column C
+
+> CREATE OR REPLACE TABLE ~x (c VARCHAR DEFAULT 5)
+ERR 2262 22000 SQL compilation error:
+Default value data type does not match data type for column C
+
+> CREATE OR REPLACE TABLE ~x (c VARCHAR DEFAULT 5.5)
+ERR 2262 22000 SQL compilation error:
+Default value data type does not match data type for column C
+
+> CREATE OR REPLACE TABLE ~x (c VARCHAR DEFAULT 1.5::FLOAT)
+ERR 2262 22000 SQL compilation error:
+Default value data type does not match data type for column C
+
+> CREATE OR REPLACE TABLE ~x (c VARCHAR DEFAULT NULL::NUMBER)
+ERR 2262 22000 SQL compilation error:
+Default value data type does not match data type for column C
+
+> CREATE OR REPLACE TABLE ~x (c VARCHAR DEFAULT CURRENT_DATE())
+ERR 2262 22000 SQL compilation error:
+Default value data type does not match data type for column C
+
+> CREATE OR REPLACE TABLE ~x (c VARCHAR DEFAULT CURRENT_TIMESTAMP())
+ERR 2262 22000 SQL compilation error:
+Default value data type does not match data type for column C
+
+> CREATE OR REPLACE TABLE ~x (c VARCHAR DEFAULT CURRENT_TIME())
+ERR 2262 22000 SQL compilation error:
+Default value data type does not match data type for column C
+
+> CREATE OR REPLACE TABLE ~x (c INT DEFAULT (NULL))
+ok
+
+> CREATE OR REPLACE TABLE ~x (c INT DEFAULT ((NULL)))
+ok
+
+> CREATE OR REPLACE TABLE ~x (c INT DEFAULT COALESCE(NULL, NULL))
+ok
+
+> CREATE OR REPLACE TABLE ~x (c INT DEFAULT IFF(1 = 1, NULL, NULL))
+ok
+
+> CREATE OR REPLACE TABLE ~x (c INT DEFAULT NVL(NULL, 1))
+ok
+
+> CREATE OR REPLACE TABLE ~x (c VARCHAR DEFAULT (NULL))
+ok
+
+> CREATE OR REPLACE TABLE ~x (c BOOLEAN DEFAULT (NULL))
+ok
+
+> CREATE OR REPLACE TABLE ~x (c DATE DEFAULT (NULL))
+ok
+
+> CREATE OR REPLACE TABLE ~x (c INT DEFAULT CASE WHEN TRUE THEN NULL END)
+ok
+
+> CREATE OR REPLACE TABLE ~x (c INT DEFAULT NULLIF('a', 'a'))
+ERR 2262 22000 SQL compilation error:
+Default value data type does not match data type for column C
