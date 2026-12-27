@@ -19,6 +19,7 @@ use tower_http::trace::TraceLayer;
 mod client;
 pub mod config;
 mod go_names;
+mod rest;
 mod routes;
 mod storage;
 mod wire;
@@ -72,6 +73,7 @@ pub fn router(service: Arc<Service>) -> Router {
         .route("/session/heartbeat", post(routes::heartbeat))
         .route("/session", post(routes::session))
         .route("/telemetry/send", post(routes::telemetry))
+        .route("/api/v2/{*path}", get(rest::get).post(rest::post))
         .with_state(state)
         // Drivers gzip every request body.
         .layer(RequestDecompressionLayer::new())

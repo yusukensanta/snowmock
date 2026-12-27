@@ -45,6 +45,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 
 ### Clients and protocol
 
+- Of the REST API (`/api/v2`) only what `snow object create` needs is served; a definition can't set data retention or managed access, and messages and status codes aren't recorded from Snowflake ([REST API](internals/rest-api.md)).
 - No credential is checked: password, OAuth, programmatic access token and key-pair logins are all accepted. Browser SSO and Okta don't work.
 - Session and master tokens never expire, and token renewal (`/session/token-request`) isn't implemented.
 - Binds are supported only for `FIXED`, `REAL`, `TEXT`, `BOOLEAN` and the timestamp types (#221; those not up to v0.14.13), but not for a `TIMESTAMP_TZ` without its offset, which the Python connector 5.x sends; named binds are not. From 65280 cells on, as with Snowflake, drivers upload array binds to a temporary stage, and snowmock reads them from there; the Python connector and the Node.js, JDBC and Go drivers are tested with it. What Snowflake does with such a request isn't recorded ([sessions](internals/sessions.md)).
