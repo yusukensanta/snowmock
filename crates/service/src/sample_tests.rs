@@ -112,6 +112,59 @@ fn a_sampled_table_keeps_its_full_name() {
     errors(&s, &cases.map(|sql| (sql, "000904", "42000", "'FN.S.N.I'")));
 }
 
+/// `TABLE(...)` is sampled like a table (recorded 2026-12-27, #767).
+#[test]
+fn a_table_function_is_sampled() {
+    let s = thousand();
+    let split = "table(split_to_table('a b c', ' '))";
+    let flat = "TABLE(FLATTEN(input => array_construct(1, 2, 3, 4)))";
+    for (from, want) in [
+        (format!("{split} sample (100)"), 3),
+        (format!("{split} sample (0)"), 0),
+        (format!("{split} as f tablesample row (100)"), 3),
+        (format!("{flat} f sample (2 rows)"), 2),
+        (format!("{flat} /* ( */ sample (0 rows)"), 0),
+        (format!("n, {flat} f sample (1 rows) where n.i < 2"), 2),
+        (
+            format!("n join {split} f(a, b, c) sample (100) on n.i = b"),
+            3,
+        ),
+    ] {
+        assert_eq!(count(&s, &from), want, "{from}");
+    }
+    // Without a size, `sample` is a name, and `FLATTEN` still reads the table
+    // beside it.
+    table(&s, "create table w (w varchar, sample int)");
+    table(&s, "insert into w values ('a b', 1)");
+    for from in [
+        "w, table(flatten(split(w.w, ' '))) as sample",
+        "w, table(flatten(split(w.w, ' '))) where sample = 1",
+        "w, table(flatten(split(w.w, ' '))) as sample(a, b, c, d, e, g)",
+    ] {
+        assert_eq!(count(&s, from), 2, "{from}");
+    }
+    table(
+        &s,
+        &format!("delete from n using {split} f sample (100) where n.i = f.index"),
+    );
+    assert_eq!(count(&s, "n"), 997);
+    check(
+        &s,
+        &format!("select f.value from {flat} f sample (100) where f.value < 3 order by 1"),
+        "VALUE",
+        &["1", "2"],
+    );
+    errors(
+        &s,
+        &[(
+            "select * from table(split_to_table('a', ' ')) sample (101)",
+            "001817",
+            "42601",
+            "sample percentage. Must be between 0 and 100.",
+        )],
+    );
+}
+
 #[test]
 fn every_statement_samples_its_source() {
     let s = thousand();
