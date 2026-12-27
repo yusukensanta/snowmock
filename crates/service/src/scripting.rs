@@ -593,14 +593,13 @@ impl Run<'_> {
                         Some(NameFrom::Variable(name)) => {
                             type_of(name, types)?;
                         }
-                        Some(NameFrom::Session(name, at)) => {
+                        Some(NameFrom::Session(name, at))
                             if !self.session.owners_rights
-                                && !self.session.variables.contains_key(name)
-                            {
-                                return Err(at.missing_variable(name));
-                            }
+                                && !self.session.variables.contains_key(name) =>
+                        {
+                            return Err(at.missing_variable(name));
                         }
-                        None => {}
+                        _ => {}
                     }
                     for (_, arg) in &call.args {
                         self.check_names(arg, types)?;
