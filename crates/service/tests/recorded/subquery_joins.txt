@@ -30,7 +30,6 @@ ok
 
 > select p.id pid, q.id qid from ~a p left join ~b q on p.id = q.id and exists (select 1 from ~a z where z.id = q.id) order by 1
 [{"PID":1,"QID":1},{"PID":2,"QID":null}]
-snowmock: ERR SNOWMOCK-0001
 
 > select p.id pid, q.id qid from ~a p left join ~b q on p.id = q.id and q.id in (select id from ~a) order by 1
 [{"PID":1,"QID":1},{"PID":2,"QID":null}]
@@ -43,11 +42,9 @@ snowmock: ERR SNOWMOCK-0001
 
 > select p.id pid, q.id qid from ~a p left join ~b q on p.id = q.id and p.id in (select id from ~a where id > 1) order by 1
 [{"PID":2,"QID":null}]
-snowmock: ERR SNOWMOCK-0001
 
 > select p.id pid, q.id qid from ~a p left join ~b q on p.id = q.id and exists (select 1 from ~a z where z.id = p.id and z.id = 2) order by 1
 [{"PID":2,"QID":null}]
-snowmock: ERR SNOWMOCK-0001
 
 > select p.id pid, q.id qid from ~a p join ~b q on exists (select 1 from ~a z where z.id = 99) order by 1,2
 []
@@ -66,7 +63,6 @@ snowmock: ERR SNOWMOCK-0001
 
 > select p.id pid, q.id qid from ~b q right join ~a p on p.id = q.id and p.id in (select id from ~a where id > 1) order by 1
 [{"PID":2,"QID":null}]
-snowmock: ERR SNOWMOCK-0001
 
 > select p.id pid, q.id qid from ~a p join ~b q on p.id in (select z.id from ~a z where z.x < q.y) order by 1,2
 [{"PID":1,"QID":1},{"PID":1,"QID":3},{"PID":2,"QID":1},{"PID":2,"QID":3}]
@@ -79,3 +75,123 @@ ok
 
 > select p.id pid from ~c p join ~c q on p.id = q.id and exists (select 1 from ~c z where z.id = p.id and z.x > 0) and q.x / p.x >= 0 order by 1
 [{"PID":1}]
+
+> CREATE TABLE ~oa (id INT)
+ok
+
+> INSERT INTO ~oa VALUES (1),(2),(4),(null)
+[{"#rows inserted":4}]
+
+> CREATE TABLE ~ob (id INT)
+ok
+
+> INSERT INTO ~ob VALUES (1),(3),(4)
+[{"#rows inserted":3}]
+
+> CREATE TABLE ~oz (id INT)
+ok
+
+> INSERT INTO ~oz VALUES (2),(3),(4),(4)
+[{"#rows inserted":4}]
+
+> select listagg(coalesce(p.id::varchar,'-') || ':' || coalesce(q.id::varchar,'-'), ' ') within group (order by p.id, q.id) as r from ~oa p left join ~ob q on p.id = q.id and exists (select 1 from ~oz z where z.id = q.id)
+[{"R":"1:- 2:- 4:4 -:-"}]
+
+> select listagg(coalesce(p.id::varchar,'-') || ':' || coalesce(q.id::varchar,'-'), ' ') within group (order by p.id, q.id) as r from ~oa p left join ~ob q on p.id = q.id and exists (select 1 from ~oz z where z.id = p.id)
+[{"R":"2:- 4:4"}]
+
+> select listagg(coalesce(p.id::varchar,'-') || ':' || coalesce(q.id::varchar,'-'), ' ') within group (order by p.id, q.id) as r from ~oa p left join ~ob q on p.id = q.id and not exists (select 1 from ~oz z where z.id = q.id)
+[{"R":"1:1 2:- 4:- -:-"}]
+
+> select listagg(coalesce(p.id::varchar,'-') || ':' || coalesce(q.id::varchar,'-'), ' ') within group (order by p.id, q.id) as r from ~oa p left join ~ob q on p.id = q.id and not exists (select 1 from ~oz z where z.id = p.id)
+[{"R":"1:1 -:-"}]
+
+> select listagg(coalesce(p.id::varchar,'-') || ':' || coalesce(q.id::varchar,'-'), ' ') within group (order by p.id, q.id) as r from ~oa p left join ~ob q on p.id = q.id and q.id in (select id from ~oz)
+[{"R":"1:- 2:- 4:4 -:-"}]
+
+> select listagg(coalesce(p.id::varchar,'-') || ':' || coalesce(q.id::varchar,'-'), ' ') within group (order by p.id, q.id) as r from ~oa p left join ~ob q on p.id = q.id and p.id in (select id from ~oz)
+[{"R":"2:- 4:4"}]
+
+> select listagg(coalesce(p.id::varchar,'-') || ':' || coalesce(q.id::varchar,'-'), ' ') within group (order by p.id, q.id) as r from ~oa p left join ~ob q on p.id = q.id and q.id not in (select id from ~oz)
+[{"R":"1:1 2:- 4:- -:-"}]
+
+> select listagg(coalesce(p.id::varchar,'-') || ':' || coalesce(q.id::varchar,'-'), ' ') within group (order by p.id, q.id) as r from ~oa p left join ~ob q on p.id = q.id and q.id = (select max(z.id) from ~oz z where z.id = q.id)
+[{"R":"1:- 2:- 4:4 -:-"}]
+
+> select listagg(coalesce(p.id::varchar,'-') || ':' || coalesce(q.id::varchar,'-'), ' ') within group (order by p.id, q.id) as r from ~oa p left join ~ob q on p.id = q.id and p.id = (select max(z.id) from ~oz z where z.id = p.id)
+[{"R":"2:- 4:4"}]
+
+> select listagg(coalesce(p.id::varchar,'-') || ':' || coalesce(q.id::varchar,'-'), ' ') within group (order by p.id, q.id) as r from ~oa p left join ~ob q on p.id = q.id and exists (select 1 from ~oz)
+[{"R":"1:1 2:- 4:4 -:-"}]
+
+> select listagg(coalesce(p.id::varchar,'-') || ':' || coalesce(q.id::varchar,'-'), ' ') within group (order by p.id, q.id) as r from ~oa p left join ~ob q on p.id = q.id and exists (select 1 from ~oz where id > 99)
+[{"R":"1:- 2:- 4:- -:-"}]
+
+> select listagg(coalesce(p.id::varchar,'-') || ':' || coalesce(q.id::varchar,'-'), ' ') within group (order by p.id, q.id) as r from ~oa p left join ~ob q on p.id = q.id and exists (select 1 from ~oz z where z.id = p.id and z.id = q.id)
+ERR 2031 42601 SQL compilation error:
+Unsupported subquery type cannot be evaluated
+
+> select listagg(coalesce(p.id::varchar,'-') || ':' || coalesce(q.id::varchar,'-'), ' ') within group (order by p.id, q.id) as r from ~oa p right join ~ob q on p.id = q.id and exists (select 1 from ~oz z where z.id = q.id)
+[{"R":"4:4 -:3"}]
+
+> select listagg(coalesce(p.id::varchar,'-') || ':' || coalesce(q.id::varchar,'-'), ' ') within group (order by p.id, q.id) as r from ~oa p right join ~ob q on p.id = q.id and exists (select 1 from ~oz z where z.id = p.id)
+[{"R":"4:4 -:1 -:3"}]
+
+> select listagg(coalesce(p.id::varchar,'-') || ':' || coalesce(q.id::varchar,'-'), ' ') within group (order by p.id, q.id) as r from ~oa p right join ~ob q on p.id = q.id and not exists (select 1 from ~oz z where z.id = q.id)
+[{"R":"1:1"}]
+
+> select listagg(coalesce(p.id::varchar,'-') || ':' || coalesce(q.id::varchar,'-'), ' ') within group (order by p.id, q.id) as r from ~oa p right join ~ob q on p.id = q.id and not exists (select 1 from ~oz z where z.id = p.id)
+[{"R":"1:1 -:3 -:4"}]
+
+> select listagg(coalesce(p.id::varchar,'-') || ':' || coalesce(q.id::varchar,'-'), ' ') within group (order by p.id, q.id) as r from ~oa p right join ~ob q on p.id = q.id and q.id in (select id from ~oz)
+[{"R":"4:4 -:3"}]
+
+> select listagg(coalesce(p.id::varchar,'-') || ':' || coalesce(q.id::varchar,'-'), ' ') within group (order by p.id, q.id) as r from ~oa p right join ~ob q on p.id = q.id and p.id in (select id from ~oz)
+[{"R":"4:4 -:1 -:3"}]
+
+> select listagg(coalesce(p.id::varchar,'-') || ':' || coalesce(q.id::varchar,'-'), ' ') within group (order by p.id, q.id) as r from ~oa p right join ~ob q on p.id = q.id and p.id not in (select id from ~oz)
+[{"R":"1:1 -:3 -:4"}]
+
+> select listagg(coalesce(p.id::varchar,'-') || ':' || coalesce(q.id::varchar,'-'), ' ') within group (order by p.id, q.id) as r from ~oa p right join ~ob q on p.id = q.id and q.id = (select max(z.id) from ~oz z where z.id = q.id)
+[{"R":"4:4 -:3"}]
+
+> select listagg(coalesce(p.id::varchar,'-') || ':' || coalesce(q.id::varchar,'-'), ' ') within group (order by p.id, q.id) as r from ~oa p right join ~ob q on p.id = q.id and p.id = (select max(z.id) from ~oz z where z.id = p.id)
+[{"R":"4:4 -:1 -:3"}]
+
+> select listagg(coalesce(p.id::varchar,'-') || ':' || coalesce(q.id::varchar,'-'), ' ') within group (order by p.id, q.id) as r from ~oa p right join ~ob q on p.id = q.id and exists (select 1 from ~oz)
+[{"R":"1:1 4:4 -:3"}]
+
+> select listagg(coalesce(p.id::varchar,'-') || ':' || coalesce(q.id::varchar,'-'), ' ') within group (order by p.id, q.id) as r from ~oa p right join ~ob q on p.id = q.id and exists (select 1 from ~oz where id > 99)
+[{"R":"-:1 -:3 -:4"}]
+
+> select listagg(coalesce(p.id::varchar,'-') || ':' || coalesce(q.id::varchar,'-'), ' ') within group (order by p.id, q.id) as r from ~oa p right join ~ob q on p.id = q.id and exists (select 1 from ~oz z where z.id = p.id and z.id = q.id)
+ERR 2031 42601 SQL compilation error:
+Unsupported subquery type cannot be evaluated
+
+> select listagg(coalesce(p.id::varchar,'-') || ':' || coalesce(q.id::varchar,'-'), ' ') within group (order by p.id, q.id) as r from ~oa p full join ~ob q on p.id = q.id and exists (select 1 from ~oz z where z.id = q.id)
+ERR 2031 42601 SQL compilation error:
+Unsupported subquery type cannot be evaluated
+
+> select listagg(coalesce(p.id::varchar,'-') || ':' || coalesce(q.id::varchar,'-'), ' ') within group (order by p.id, q.id) as r from ~oa p full join ~ob q on p.id = q.id and exists (select 1 from ~oz z where z.id = p.id)
+ERR 2031 42601 SQL compilation error:
+Unsupported subquery type cannot be evaluated
+
+> select listagg(coalesce(p.id::varchar,'-') || ':' || coalesce(q.id::varchar,'-'), ' ') within group (order by p.id, q.id) as r from ~oa p full join ~ob q on p.id = q.id and not exists (select 1 from ~oz z where z.id = q.id)
+ERR 2031 42601 SQL compilation error:
+Unsupported subquery type cannot be evaluated
+
+> select listagg(coalesce(p.id::varchar,'-') || ':' || coalesce(q.id::varchar,'-'), ' ') within group (order by p.id, q.id) as r from ~oa p full join ~ob q on p.id = q.id and not exists (select 1 from ~oz z where z.id = p.id)
+ERR 2031 42601 SQL compilation error:
+Unsupported subquery type cannot be evaluated
+
+> select listagg(coalesce(p.id::varchar,'-') || ':' || coalesce(q.id::varchar,'-'), ' ') within group (order by p.id, q.id) as r from ~oa p full join ~ob q on p.id = q.id and q.id in (select id from ~oz)
+ERR 2031 42601 SQL compilation error:
+Unsupported subquery type cannot be evaluated
+
+> select listagg(coalesce(p.id::varchar,'-') || ':' || coalesce(q.id::varchar,'-'), ' ') within group (order by p.id, q.id) as r from ~oa p full join ~ob q on p.id = q.id and p.id in (select id from ~oz)
+ERR 2031 42601 SQL compilation error:
+Unsupported subquery type cannot be evaluated
+
+> select listagg(coalesce(p.id::varchar,'-') || ':' || coalesce(q.id::varchar,'-'), ' ') within group (order by p.id, q.id) as r from ~oa p full join ~ob q on p.id = q.id and exists (select 1 from ~oz z where z.id = p.id and z.id = q.id)
+ERR 2031 42601 SQL compilation error:
+Unsupported subquery type cannot be evaluated
