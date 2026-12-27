@@ -415,25 +415,13 @@ impl Target {
     /// else any whose path starts like the new ones' (recorded).
     fn exists(&self, stage: &Stage, stages: &StageStore, single: bool) -> SfResult<bool> {
         let start = format!("{}{}", self.directory, self.stem);
-        let file = key(stage, &start)?;
+        let file = stage.key(&start)?;
         Ok(if single {
             stages.head(&file)?.is_some()
         } else {
             !select(stages, stage, &start, None)?.is_empty()
         })
     }
-}
-
-/// The key of the file `path` of `stage`. A path that the stage store can't
-/// hold is refused, not changed.
-fn key(stage: &Stage, path: &str) -> SfResult<String> {
-    let bad = |s: &str| s.is_empty() || s == "." || s == ".." || s.contains(['\n', '\r']);
-    if path.split('/').any(bad) {
-        return Err(SfError::not_supported(format!(
-            "a staged file with an empty, '.' or '..' part in its path ('{path}')"
-        )));
-    }
-    Ok(format!("{}/{path}", stage.root))
 }
 
 fn already_there(location: &str) -> SfError {
@@ -698,7 +686,7 @@ impl CatalogExec<'_> {
             partitioned,
             &options,
             (&file_type, &ending),
-            |name| key(&stage, &format!("{}{name}", target.directory)),
+            |name| stage.key(&format!("{}{name}", target.directory)),
             &target.stem,
         )?;
         let rows = result_rows(&named, options.detailed);
@@ -1077,12 +1065,13 @@ mod tests {
                 "{listed:?}"
             );
         }
-        // A directory that the stage store can't hold is not changed.
+        // A directory is the value as it is (recorded).
         for p in ["../z", "a/", "a//b"] {
-            let sql = format!("COPY INTO @s/bad/ FROM (SELECT '{p}' p) PARTITION BY (p)");
-            assert_eq!(f.error(&sql).0, "SNOWMOCK-0001", "{sql}");
+            let sql = format!("COPY INTO @s/odd/ FROM (SELECT '{p}' p) PARTITION BY (p)");
+            f.run(&sql);
+            let listed = f.list(&format!("@s/odd/{p}/data_"));
+            assert_eq!(listed.len(), 1, "{p}: {listed:?}");
         }
-        assert_eq!(f.list("@s/bad"), Vec::<String>::new());
     }
 
     #[test]
@@ -1407,7 +1396,6 @@ mod tests {
         assert_eq!(f.error("COPY INTO @ext FROM t").0, "SNOWMOCK-0001");
         assert_eq!(f.error("COPY INTO @nope FROM t").0, "002003");
         assert_eq!(f.error("COPY INTO @s FROM nope").0, "002003");
-        assert_eq!(f.error("COPY INTO @s//w FROM t").0, "SNOWMOCK-0001");
         // An option that only loading uses changes nothing.
         f.run("COPY INTO @s/x FROM t FILE_FORMAT = (TYPE = CSV SKIP_HEADER = 1 TYPE = 'csv')");
         assert_eq!(f.list("@s"), ["s/x_0_0_0.csv.gz"]);

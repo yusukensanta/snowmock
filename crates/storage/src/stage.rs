@@ -65,17 +65,28 @@ fn stage_error(context: &str, e: impl std::fmt::Display) -> SfError {
     SfError::internal(format!("stage storage: {context}: {e}"))
 }
 
-/// The directory `key` under `root`. A key is made of segments that are not
-/// empty and not `.` or `..`, so that no key leaves its root.
+/// What the object store's name of an empty, `.` or `..` segment of a key
+/// begins with. An object store can't have such a name, and a stage can
+/// (#969). No other name has it: in an encoded name, two hexadecimal digits
+/// follow a `%`.
+const ODD: &str = "%_";
+
+/// The directory `key` under `root`. No key leaves its root: `.` and `..` are
+/// names like any other here.
 fn directory(root: &str, key: &str) -> SfResult<ObjectPath> {
-    let bad = |s: &str| s.is_empty() || s == "." || s == ".." || s.contains(['\n', '\r']);
-    if key.is_empty() || key.split('/').any(bad) {
+    // The list of what is known of a file is made of lines.
+    if key.is_empty() || key.contains(['\n', '\r']) {
         return Err(stage_error("invalid file key", key));
     }
-    // Characters an object store can't hold in a name are encoded by `ObjectPath`.
-    Ok(ObjectPath::from_iter(
-        std::iter::once(root).chain(key.split('/')),
-    ))
+    let names: Vec<String> = std::iter::once(root)
+        .chain(key.split('/'))
+        .map(|segment| match segment {
+            "" | "." | ".." => format!("{ODD}{segment}"),
+            // Characters an object store can't hold in a name are encoded.
+            _ => ObjectPath::from_iter([segment]).as_ref().to_string(),
+        })
+        .collect();
+    ObjectPath::parse(names.join("/")).map_err(|e| stage_error("file key", e))
 }
 
 /// What the name of a file begins with. A file system can't have a file and a
@@ -545,7 +556,35 @@ mod tests {
         assert_eq!(keys("s1"), ["s1/dir/b.csv"]);
         assert!(store.read("s1/a.csv").is_err());
 
-        for bad in ["", "a//b", "../x", "a/./b", "a/"] {
+        // A stage takes a path as it is written: empty, `.` and `..` parts
+        // are names like any other (recorded, #969). Each is its own file.
+        let odd = [
+            "s3//a/b",
+            "s3/a//b",
+            "s3/a/b",
+            "s3/c/",
+            "s3/c/./g/../h",
+            "s3/../x",
+            "s3/%_e/x",
+        ];
+        for key in odd {
+            store.put(key, key.as_bytes().to_vec(), None, at).unwrap();
+        }
+        let mut sorted = odd;
+        sorted.sort_unstable();
+        assert_eq!(keys("s3"), sorted);
+        for key in odd {
+            assert_eq!(store.read(key).unwrap(), key.as_bytes(), "{key}");
+            assert_eq!(store.head(key).unwrap().unwrap().key, key);
+        }
+        store.rename("s3", "s4").unwrap();
+        assert_eq!(store.read("s4//a/b").unwrap(), b"s3//a/b");
+        for key in keys("s4") {
+            store.remove(&key).unwrap();
+        }
+        assert_eq!(keys("s4"), Vec::<String>::new());
+
+        for bad in ["", "a\nb"] {
             assert!(store.put(bad, Vec::new(), None, at).is_err(), "{bad:?}");
         }
     }
