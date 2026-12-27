@@ -1353,8 +1353,8 @@ async fn plan(
     // The text with the branches of its set operations marked, once it is known
     // to need that ([`set_cells`]).
     let mut marked: Option<String> = None;
-    // Whether the marked text couldn't be planned.
-    let mut unmarked = false;
+    // Whether the plan without marks is the one to take.
+    let mut given_up = false;
     let (mut state, plan) = loop {
         let parsed = parse(marked.as_deref().unwrap_or(sql)).await;
         // Each time there are more of them, until all are known: a list is
@@ -1364,7 +1364,7 @@ async fn plan(
         }
         // A shape that the function doesn't go through stays as it was.
         if parsed.is_err() && marked.take().is_some() {
-            unmarked = true;
+            given_up = true;
             continue;
         }
         let (state, plan) = parsed.map_err(|e| engine_error(&e))?;
@@ -1375,8 +1375,8 @@ async fn plan(
             first = false;
             continue;
         }
-        if !unmarked
-            && set_cells::again(ctx, &plan, sql, &mut marked).map_err(|e| engine_error(&e))?
+        if set_cells::again(ctx, &plan, sql, &mut marked, &mut given_up)
+            .map_err(|e| engine_error(&e))?
         {
             continue;
         }

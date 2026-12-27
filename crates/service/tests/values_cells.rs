@@ -341,6 +341,25 @@ fn a_float_beside_a_decimal_in_other_statements() {
         let sql = format!("select a from (select 1.5 a union all select {value}::float)");
         assert!(svc.execute(&token, &sql).is_ok(), "{sql}");
     }
+    // A branch groups its NUMBERs as they are: as `FLOAT`s, these two would
+    // be one.
+    run(&svc, &token, "create table big (n number(38,0))");
+    let two = "insert into big values (12345678901234567), (12345678901234568)";
+    run(&svc, &token, two);
+    for branch in [
+        "select n, count(*) from big group by n",
+        "select n, count(*) from big group by 1",
+        "select n, count(*) from big group by all",
+        "select n x, count(*) from big group by x",
+        "select distinct n, count(*) over () from big",
+    ] {
+        let sql = format!("select * from ({branch} union all select 1e0::float, 9)");
+        assert_eq!(
+            svc.execute(&token, &sql).ok().unwrap().rows.len(),
+            3,
+            "{sql}"
+        );
+    }
     // Binds in a branch.
     let binds = [(1, Bind::new("FIXED", Some("1.5")))].into();
     let sql = "select a + 1 from (select ? a union all select 1e-20::float)";

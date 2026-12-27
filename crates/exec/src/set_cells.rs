@@ -19,7 +19,7 @@ use datafusion::error::Result;
 use datafusion::execution::FunctionRegistry;
 use datafusion::logical_expr::expr::Cast;
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
+    ColumnarValue, Distinct, Expr, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
     ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion::prelude::SessionContext;
@@ -153,21 +153,63 @@ fn branches(node: &LogicalPlan) -> Vec<&LogicalPlan> {
 }
 
 /// Whether `sql`, which gave `plan`, has to be planned once more: `marked` is
-/// the text to plan then, once a set operation is found to need it.
+/// the text to plan then, once a set operation is found to need it, and
+/// `given_up` is set where the plan without marks is the better one.
 pub(crate) fn again(
     ctx: &SessionContext,
     plan: &LogicalPlan,
     sql: &str,
     marked: &mut Option<String>,
+    given_up: &mut bool,
 ) -> Result<bool> {
+    if *given_up {
+        return Ok(false);
+    }
     if marked.is_some() {
-        return learn(ctx, plan);
+        if learn(ctx, plan)? {
+            return Ok(true);
+        }
+        if !merges_numbers(plan)? {
+            return Ok(false);
+        }
+        *marked = None;
+        *given_up = true;
+        return Ok(true);
     }
     let columns = mixes(plan)?;
     if !columns.is_empty() {
         *marked = snowmock_sql::mark_set_branches(sql, &columns);
     }
     Ok(marked.is_some())
+}
+
+/// Whether a branch of `plan` groups, or removes duplicates of, a marked
+/// column whose decimals a `FLOAT` can't all tell apart: the cast would come
+/// first, and rows of different numbers would become one.
+fn merges_numbers(plan: &LogicalPlan) -> Result<bool> {
+    let mut found = false;
+    plan.apply_with_subqueries(|node| {
+        let (keys, input) = match node {
+            LogicalPlan::Aggregate(a) => (&a.group_expr, &a.input),
+            // `SELECT DISTINCT`: the list right under it.
+            LogicalPlan::Distinct(Distinct::All(input)) => match input.as_ref() {
+                LogicalPlan::Projection(p) => (&p.expr, &p.input),
+                _ => return Ok(TreeNodeRecursion::Continue),
+            },
+            _ => return Ok(TreeNodeRecursion::Continue),
+        };
+        for key in keys {
+            if let Some((value, _)) = marked(key)
+                && key.type_of(input.schema())?.is_floating()
+                && let DataType::Decimal128(precision, _) = value.type_of(input.schema())?
+            {
+                // A `FLOAT` keeps any 15 digits apart.
+                found |= precision > 15;
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(found)
 }
 
 /// The places of the columns of `plan`'s set operations that have a `FLOAT`
