@@ -3461,7 +3461,7 @@ pub fn string_constant(text: &str) -> Option<String> {
 
 /// Whether `text` is a `NULL` of no type, also as an expression whose results
 /// are all the bare word: `(NULL)`, `COALESCE(NULL, NULL)`, `IFF(c, NULL,
-/// NULL)`, a `CASE`. The engine types some of these as a text.
+/// NULL)`, `DECODE`, a `CASE` and the like. The engine types some of these as a text.
 #[must_use]
 pub fn is_untyped_null(text: &str) -> bool {
     limits::parse_expr(text).is_ok_and(|expr| untyped_null(&expr))
@@ -3483,16 +3483,30 @@ fn untyped_null(expr: &Expr) -> bool {
             let FunctionArguments::List(list) = &f.args else {
                 return false;
             };
-            // The condition of an `IFF` is no result.
-            let skipped = match f.name.to_string().to_ascii_uppercase().as_str() {
-                "COALESCE" | "NVL" => 0,
-                "IFF" => 1,
-                _ => return false,
+            let name = f.name.to_string().to_ascii_uppercase();
+            // Which arguments can be what the call returns.
+            let count = list.args.len();
+            let result = |at: usize| match name.as_str() {
+                "COALESCE" | "NVL" | "IFNULL" | "NULLIF" | "GREATEST" | "LEAST" => Some(true),
+                // What comes first is a condition.
+                "IFF" | "NVL2" => Some(at > 0),
+                // A value, pairs of one to compare and a result, and perhaps
+                // a last result.
+                "DECODE" => Some(at > 1 && at % 2 == 0 || at + 1 == count && at % 2 == 1),
+                _ => None,
             };
-            let mut results = list.args.iter().skip(skipped);
-            results.all(|arg| {
-                matches!(arg, FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) if untyped_null(e))
-            })
+            list.args
+                .iter()
+                .enumerate()
+                .all(|(at, arg)| match result(at) {
+                    Some(false) => true,
+                    Some(true) => matches!(
+                        arg,
+                        FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) if untyped_null(e)
+                    ),
+                    None => false,
+                })
+                && count > 0
         }
         _ => false,
     }

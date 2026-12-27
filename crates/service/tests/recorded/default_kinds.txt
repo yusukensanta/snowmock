@@ -187,3 +187,38 @@ ok
 > CREATE OR REPLACE TABLE ~x (c INT DEFAULT NULLIF('a', 'a'))
 ERR 2262 22000 SQL compilation error:
 Default value data type does not match data type for column C
+
+> CREATE OR REPLACE TABLE ~x (c INT DEFAULT IFNULL(NULL, NULL))
+ok
+
+> CREATE OR REPLACE TABLE ~x (c INT DEFAULT NVL2(1, NULL, NULL))
+ok
+
+> CREATE OR REPLACE TABLE ~x (c INT DEFAULT NULLIF(NULL, NULL))
+ok
+
+> CREATE OR REPLACE TABLE ~x (c INT DEFAULT DECODE(1, 1, NULL))
+ok
+
+> CREATE OR REPLACE TABLE ~x (c INT DEFAULT GREATEST(NULL, NULL))
+ok
+
+> CREATE OR REPLACE TABLE ~x (c INT DEFAULT '5' * 2)
+ok
+
+> CREATE OR REPLACE TABLE ~x (c INT DEFAULT 1 + '1')
+ok
+
+> CREATE OR REPLACE TABLE ~x (c INT DEFAULT -'5')
+ERR 2262 22000 SQL compilation error:
+Default value data type does not match data type for column C
+snowmock: ok
+
+> CREATE OR REPLACE TABLE ~x (c INT DEFAULT ABS('5'))
+ERR 2262 22000 SQL compilation error:
+Default value data type does not match data type for column C
+snowmock: ok
+
+> CREATE OR REPLACE TABLE ~x (c INT DEFAULT 'a' || 'b')
+ERR 2262 22000 SQL compilation error:
+Default value data type does not match data type for column C
