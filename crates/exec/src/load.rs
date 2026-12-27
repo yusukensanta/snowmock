@@ -25,10 +25,11 @@ pub use records::{ParquetFormat, ParquetRows};
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
 use arrow::datatypes::{
     DataType, Date32Type, Decimal128Type, Float64Type, Int64Type, Time64NanosecondType, TimeUnit,
-    TimestampNanosecondType, UInt64Type,
+    UInt64Type,
 };
 use snowmock_core::{SfError, SfResult, civil};
 
+use crate::instants::{self, Stamp, ltz_type, ntz_type};
 use crate::typing::IsBytes as _;
 use crate::variant::json::{self, Duplicates, Json};
 pub use crate::variant::json::{BrokenFile, Readable, Shape};
@@ -859,10 +860,8 @@ fn one_type(file: &str, name: &str, column: &ArrayRef) -> SfResult<(ArrayRef, bo
         DataType::Time32(_) | DataType::Time64(_) => {
             (cast(&DataType::Time64(TimeUnit::Nanosecond))?, false)
         }
-        DataType::Timestamp(_, zone) => (
-            cast(&DataType::Timestamp(TimeUnit::Nanosecond, zone.clone()))?,
-            zone.is_some(),
-        ),
+        DataType::Timestamp(_, None) => (cast(&ntz_type())?, false),
+        DataType::Timestamp(_, Some(_)) => (cast(&ltz_type())?, true),
         other => return Err(unsupported(other)),
     })
 }
@@ -932,12 +931,15 @@ fn column_text(
                 column.as_primitive::<Time64NanosecondType>().value(i),
             ))
         }),
-        DataType::Timestamp(_, _) => each(&|i| {
-            let nanos = column.as_primitive::<TimestampNanosecondType>().value(i);
-            let text = civil::timestamp_text(i128::from(nanos));
-            // A timestamp with a zone is an instant, kept in UTC.
-            Ok(if tz { format!("{text} +00:00") } else { text })
-        }),
+        ty if matches!(Stamp::of(ty), Some(Stamp::Ntz | Stamp::Ltz)) => {
+            let values = instants::values(&column).map_err(|e| crate::engine_error(&e))?;
+            let text = |at| {
+                let text = civil::timestamp_text(at);
+                // A timestamp with a zone is an instant, kept in UTC.
+                if tz { format!("{text} +00:00") } else { text }
+            };
+            Ok(values.map(|at| at.map(text)).collect())
+        }
         other => Err(unsupported(other)),
     }
 }
