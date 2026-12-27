@@ -18,12 +18,10 @@ use std::sync::Arc;
 use arrow::array::timezone::Tz;
 use arrow::array::{
     Array, ArrayRef, AsArray, Date32Array, Decimal128Array, StringArray, Time64NanosecondArray,
-    TimestampNanosecondArray,
 };
 use arrow::compute::cast;
 use arrow::datatypes::{
-    DataType, Date32Type, Decimal128Type, Field, FieldRef, Int16Type, Time64NanosecondType,
-    TimeUnit, TimestampNanosecondType,
+    DataType, Date32Type, Decimal128Type, Field, FieldRef, Time64NanosecondType, TimeUnit,
 };
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
@@ -39,6 +37,7 @@ use snowmock_core::{SfError, SfResult, SfType};
 use crate::cast::not_recognized;
 use crate::date_trunc::local;
 use crate::formats::{Format, Written};
+use crate::instants::{self, Stamp, at_offset, ltz_type, ntz_type};
 use crate::now;
 use crate::session_formats::{OWN_TEXT, SessionFormats};
 use crate::variant::typed::Typed;
@@ -94,12 +93,11 @@ impl Target {
     }
 
     fn data_type(self) -> DataType {
-        let timestamp = |zone| DataType::Timestamp(TimeUnit::Nanosecond, zone);
         match self {
             Self::Date => DataType::Date32,
             Self::Time => DataType::Time64(TimeUnit::Nanosecond),
-            Self::Ntz => timestamp(None),
-            Self::Ltz => timestamp(Some(Arc::from("UTC"))),
+            Self::Ntz => ntz_type(),
+            Self::Ltz => ltz_type(),
             Self::Tz => timestamp_tz::struct_type(),
         }
     }
@@ -320,10 +318,10 @@ fn is_epoch(expr: &Expr) -> bool {
 /// The cast of a number to a timestamp that `expr` is: the number, the kind of
 /// timestamp, and whether it is a `TRY_CAST`.
 fn number_cast(expr: &Expr) -> Option<(&Expr, Target, bool)> {
-    let of = |ty: &DataType| match ty {
-        DataType::Timestamp(TimeUnit::Nanosecond, None) => Some(Target::Ntz),
-        DataType::Timestamp(TimeUnit::Nanosecond, Some(_)) => Some(Target::Ltz),
-        _ => None,
+    let of = |ty: &DataType| match Stamp::of(ty)? {
+        Stamp::Ntz => Some(Target::Ntz),
+        Stamp::Ltz => Some(Target::Ltz),
+        Stamp::Tz => None,
     };
     match expr {
         Expr::Cast(c) => {
@@ -920,25 +918,6 @@ pub(crate) fn write_typed(value: &Typed, format: &str, scale: u8) -> SfResult<St
 
 /// The values of `array` to write, with wall clocks in `tz`.
 fn written(array: &ArrayRef, tz: Tz, scale: u8) -> Result<Vec<Option<Written>>> {
-    let zoned = |instant: i64| {
-        let wall = local(instant.into(), Some(&tz))?;
-        let offset = i32::try_from((wall - i128::from(instant)) / MINUTE).ok()?;
-        Some(on_clock(wall, offset, scale))
-    };
-    if timestamp_tz::is_timestamp_tz(array.data_type()) {
-        let parts = array.as_struct();
-        let instants = parts.column(0).as_primitive::<TimestampNanosecondType>();
-        let offsets = parts.column(1).as_primitive::<Int16Type>();
-        return Ok((0..array.len())
-            .map(|i| {
-                array.is_valid(i).then(|| {
-                    let offset = i32::from(offsets.value(i));
-                    let wall = i128::from(instants.value(i)) + i128::from(offset) * MINUTE;
-                    on_clock(wall, offset, scale)
-                })
-            })
-            .collect());
-    }
     Ok(match array.data_type() {
         DataType::Date32 => array
             .as_primitive::<Date32Type>()
@@ -950,19 +929,37 @@ fn written(array: &ArrayRef, tz: Tz, scale: u8) -> Result<Vec<Option<Written>>> 
             .iter()
             .map(|v| v.map(|nanos| on_clock(nanos.into(), 0, scale)))
             .collect(),
-        DataType::Timestamp(_, zone) => {
-            let ns = DataType::Timestamp(TimeUnit::Nanosecond, zone.clone());
-            cast(array, &ns)?
-                .as_primitive::<TimestampNanosecondType>()
-                .iter()
-                .map(|v| match zone {
-                    Some(_) => v.map(|instant| zoned(instant).ok_or(())).transpose(),
-                    None => Ok(v.map(|nanos| on_clock(nanos.into(), 0, scale))),
-                })
-                .collect::<Result<_, ()>>()
-                .or_else(|()| internal_err!("no wall clock for a timestamp"))?
+        // The engine has timestamps in other units.
+        DataType::Timestamp(unit, zone) if *unit != TimeUnit::Nanosecond => {
+            let held = if zone.is_some() {
+                ltz_type()
+            } else {
+                ntz_type()
+            };
+            return written(&cast(array, &held)?, tz, scale);
         }
-        other => return internal_err!("TO_CHAR of {other} with a format"),
+        ty => match Stamp::of(ty) {
+            Some(Stamp::Ntz) => instants::values(array)?
+                .map(|v| v.map(|wall| on_clock(wall, 0, scale)))
+                .collect(),
+            Some(Stamp::Ltz) => {
+                let zoned = |at: i128| {
+                    let wall = local(at, Some(&tz))?;
+                    let offset = i32::try_from((wall - at) / MINUTE).ok()?;
+                    Some(on_clock(wall, offset, scale))
+                };
+                instants::values(array)?
+                    .map(|v| v.map(|at| zoned(at).ok_or(())).transpose())
+                    .collect::<Result<_, ()>>()
+                    .or_else(|()| internal_err!("no wall clock for a timestamp"))?
+            }
+            Some(Stamp::Tz) => instants::zoned(array)?
+                .map(|v| {
+                    v.map(|(at, minutes)| on_clock(at_offset(at, minutes), minutes.into(), scale))
+                })
+                .collect(),
+            None => return internal_err!("TO_CHAR of {ty} with a format"),
+        },
     })
 }
 
@@ -1093,55 +1090,51 @@ impl Target {
 
     /// `moments` as values of this kind, with wall clocks in `tz`.
     fn array(self, moments: &[Option<Moment>], tz: Tz, try_: bool) -> Result<ArrayRef> {
-        let far = || sf(detect::far_timestamp(None));
-        let mut offsets = Vec::with_capacity(moments.len());
-        let mut nanos = Vec::with_capacity(moments.len());
-        for moment in moments {
-            let Some((wall, offset)) = moment else {
-                nanos.push(None);
-                offsets.push(None);
-                continue;
-            };
-            if (self, offset) == (Target::Tz, &None) {
-                // A wall clock in the session's zone.
-                match timestamp_tz::zoned_wall(*wall, tz, true) {
-                    Some((instant, offset)) => {
-                        nanos.push(Some(instant));
-                        offsets.push(Some(offset));
-                    }
-                    None if try_ => {
-                        nanos.push(None);
-                        offsets.push(None);
-                    }
-                    None => return Err(far()),
-                }
-                continue;
+        // What can't be held is NULL for a `TRY_` function.
+        let held = |at: Option<i128>| match at.filter(|at| instants::fits(*at)) {
+            None if !try_ => Err(ltz::overflow()),
+            at => Ok(at),
+        };
+        let zoned = |(wall, offset): Moment| match offset {
+            // A wall clock in the session's zone.
+            None => {
+                let value = timestamp_tz::zoned_wall(wall, tz, true);
+                let at = held(value.map(|(at, _)| at))?;
+                Ok(at.zip(value.map(|(_, offset)| offset)))
             }
-            let minutes = offset.unwrap_or(0);
-            let value = match (self, offset) {
-                (Target::Date, _) => i64::try_from(wall.div_euclid(DAY)).ok(),
-                (Target::Time, _) => i64::try_from(wall.rem_euclid(DAY)).ok(),
-                (Target::Ltz, None) => ltz::from_wall(*wall, tz, true),
-                (Target::Ntz, _) => i64::try_from(*wall).ok(),
-                _ => i64::try_from(wall - i128::from(minutes) * MINUTE).ok(),
-            };
-            match value {
-                None if !try_ => return Err(far()),
-                value => nanos.push(value),
+            Some(minutes) => {
+                let at = held(Some(wall - i128::from(minutes) * MINUTE))?;
+                Ok(at.zip(i16::try_from(minutes).ok()))
             }
-            offsets.push(i16::try_from(minutes).ok());
-        }
+        };
+        let moments = moments.iter().copied();
         Ok(match self {
             Target::Date => Arc::new(
-                nanos
-                    .into_iter()
-                    .map(|days| days.and_then(|days| i32::try_from(days).ok()))
+                moments
+                    .map(|v| v.and_then(|(wall, _)| i32::try_from(wall.div_euclid(DAY)).ok()))
                     .collect::<Date32Array>(),
             ),
-            Target::Time => Arc::new(Time64NanosecondArray::from(nanos)),
-            Target::Ntz => Arc::new(TimestampNanosecondArray::from(nanos)),
-            Target::Ltz => Arc::new(TimestampNanosecondArray::from(nanos).with_timezone("UTC")),
-            Target::Tz => timestamp_tz::column(nanos, offsets)?,
+            Target::Time => Arc::new(
+                moments
+                    .map(|v| v.and_then(|(wall, _)| i64::try_from(wall.rem_euclid(DAY)).ok()))
+                    .collect::<Time64NanosecondArray>(),
+            ),
+            Target::Ntz => {
+                let out = moments.map(|v| v.map_or(Ok(None), |(wall, _)| held(Some(wall))));
+                instants::column(false, out, ltz::overflow)?
+            }
+            Target::Ltz => {
+                let at = |(wall, offset): Moment| match offset {
+                    None => ltz::from_wall(wall, tz, true),
+                    Some(minutes) => Some(wall - i128::from(minutes) * MINUTE),
+                };
+                let out = moments.map(|v| v.map_or(Ok(None), |moment| held(at(moment))));
+                instants::column(true, out, ltz::overflow)?
+            }
+            Target::Tz => {
+                let out = moments.map(|v| v.map_or(Ok(None), zoned));
+                instants::zoned_column(out, ltz::overflow)?
+            }
         })
     }
 }
@@ -1240,23 +1233,9 @@ impl ScalarUDFImpl for Epoch {
         let places = u32::try_from(numbers.scale()).unwrap_or(0) + u32::from(self.unit);
         let factor = 10_i128.pow(9_u32.saturating_sub(places));
         let excess = 10_i128.pow(places.saturating_sub(9));
-        let out = numbers
-            .iter()
-            .map(|n| {
-                n.map(|n| {
-                    (n / excess)
-                        .checked_mul(factor)
-                        .and_then(|nanos| i64::try_from(nanos).ok())
-                        .ok_or_else(|| sf(detect::far_timestamp(None)))
-                })
-                .transpose()
-            })
-            .collect::<Result<TimestampNanosecondArray>>()?;
-        let out = if self.target == Target::Ltz {
-            out.with_timezone("UTC")
-        } else {
-            out
-        };
-        result(&(Arc::new(out) as ArrayRef), constant)
+        let nanos = |n: i128| (n / excess).checked_mul(factor).ok_or_else(ltz::overflow);
+        let out = numbers.iter().map(|n| n.map(nanos).transpose());
+        let out = instants::column(self.target == Target::Ltz, out, ltz::overflow)?;
+        result(&out, constant)
     }
 }

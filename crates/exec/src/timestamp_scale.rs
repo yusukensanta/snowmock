@@ -20,8 +20,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use arrow::array::{Array, AsArray};
-use arrow::datatypes::{DataType, Field, FieldRef, TimeUnit, TimestampNanosecondType};
+use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::ScalarValue;
 use datafusion::common::internal_err;
 use datafusion::common::metadata::FieldMetadata;
@@ -31,6 +30,8 @@ use datafusion::logical_expr::{
     Volatility,
 };
 
+use crate::instants::{self, Stamp, ltz_type, ntz_type};
+use crate::ltz::overflow;
 use crate::now::{NTZ_SCALE, SCALE};
 
 /// The function to register in every engine session.
@@ -67,12 +68,12 @@ fn zoned(arg: Option<&ScalarValue>) -> Result<bool> {
 }
 
 fn result_type(ltz: bool) -> DataType {
-    DataType::Timestamp(TimeUnit::Nanosecond, ltz.then(|| Arc::from("UTC")))
+    if ltz { ltz_type() } else { ntz_type() }
 }
 
-/// `v` cut to a multiple of `step` nanoseconds, rounding toward the past.
-fn cut(v: i64, step: i64) -> i64 {
-    v.div_euclid(step) * step
+/// Whether the engine holds a `TIMESTAMP_NTZ` or a `TIMESTAMP_LTZ` as `ty`.
+fn takes(ty: &DataType) -> bool {
+    matches!(Stamp::of(ty), Some(Stamp::Ntz | Stamp::Ltz))
 }
 
 impl ScalarUDFImpl for TimestampScale {
@@ -94,11 +95,8 @@ impl ScalarUDFImpl for TimestampScale {
         let Some(input) = args.arg_fields.first() else {
             return internal_err!("{NAME} takes three arguments");
         };
-        if !matches!(
-            input.data_type(),
-            DataType::Timestamp(TimeUnit::Nanosecond, _)
-        ) {
-            return internal_err!("{NAME} takes a Timestamp(ns), not {}", input.data_type());
+        if !takes(input.data_type()) {
+            return internal_err!("{NAME} takes a timestamp, not {}", input.data_type());
         }
         let mut entries = BTreeMap::from([(SCALE.to_string(), scale.to_string())]);
         if !ltz {
@@ -121,27 +119,18 @@ impl ScalarUDFImpl for TimestampScale {
         else {
             return internal_err!("{NAME} takes a constant scale");
         };
-        let step = 10_i64.pow(9 - scale(Some(scale_arg))?);
-        let tz = zoned(Some(ltz_arg))?.then(|| Arc::<str>::from("UTC"));
-        Ok(match value {
-            ColumnarValue::Scalar(ScalarValue::TimestampNanosecond(v, _)) => ColumnarValue::Scalar(
-                ScalarValue::TimestampNanosecond(v.map(|v| cut(v, step)), tz),
-            ),
-            ColumnarValue::Array(array)
-                if matches!(
-                    array.data_type(),
-                    DataType::Timestamp(TimeUnit::Nanosecond, _)
-                ) =>
-            {
-                let cut = array
-                    .as_primitive::<TimestampNanosecondType>()
-                    .unary::<_, TimestampNanosecondType>(|v| cut(v, step))
-                    .with_timezone_opt(tz);
-                ColumnarValue::Array(Arc::new(cut))
-            }
-            other => {
-                return internal_err!("{NAME} takes a Timestamp(ns), not {}", other.data_type());
-            }
+        let (scale, ltz) = (scale(Some(scale_arg))?, zoned(Some(ltz_arg))?);
+        if !takes(&value.data_type()) {
+            return internal_err!("{NAME} takes a timestamp, not {}", value.data_type());
+        }
+        let is_scalar = matches!(value, ColumnarValue::Scalar(_));
+        let array = value.to_array(if is_scalar { 1 } else { args.number_rows })?;
+        let cut = instants::values(&array)?.map(|v| Ok(v.map(|v| instants::cut(v, scale))));
+        let out = instants::column(ltz, cut, overflow)?;
+        Ok(if is_scalar {
+            ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?)
+        } else {
+            ColumnarValue::Array(out)
         })
     }
 }
@@ -150,16 +139,6 @@ impl ScalarUDFImpl for TimestampScale {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn values_are_cut_toward_the_past() {
-        let v = 1_704_164_645_987_654_321;
-        assert_eq!(cut(v, 1_000_000), 1_704_164_645_987_000_000);
-        assert_eq!(cut(v, 1_000_000_000), 1_704_164_645_000_000_000);
-        assert_eq!(cut(v, 1), v);
-        // Before 1970 the cut still goes to the earlier instant.
-        assert_eq!(cut(-1, 1_000_000_000), -1_000_000_000);
-    }
 
     #[test]
     fn only_a_constant_scale_from_0_to_9() {
