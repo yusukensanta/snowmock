@@ -10,12 +10,13 @@ use snowmock_catalog::grant::{self, Grant, Securable};
 use snowmock_catalog::object_types::{OBJECT_TYPES, Scope};
 use snowmock_catalog::{
     CatalogObject, CreateMode, Created, Database, ObjectKey, PartitionMeta, Schema, Table,
-    TableKind, already_exists, does_not_exist, sequence,
+    TableKind, already_exists, does_not_exist, sequence, typed,
 };
 use snowmock_core::{SfError, SfResult, Timestamp};
 use snowmock_sql::{Compiled, ContainerClone, ObjectClone};
 
 use crate::catalog_exec::{CatalogExec, Output};
+use crate::get_ddl_objects::referred;
 use crate::info_schema::no_privileges;
 use crate::temporary::is_temporary;
 
@@ -24,12 +25,15 @@ const PUBLIC: &str = "PUBLIC";
 
 /// The schema-level objects that a clone has. A clone of a schema with
 /// anything else is refused, since what Snowflake does with it isn't modelled.
-const CLONED: [&str; 6] = [
+const CLONED: [&str; 9] = [
     "FILE FORMAT",
     "FUNCTION",
     "PROCEDURE",
     "SEQUENCE",
     "STAGE",
+    "STREAM",
+    "TAG",
+    "TASK",
     "VIEW",
 ];
 
@@ -57,6 +61,25 @@ impl Moved<'_> {
             )
         })
     }
+}
+
+/// A stream's source and a task's predecessors inside what is cloned are the
+/// clone's (recorded).
+fn move_references(object: &mut CatalogObject, moved: &Moved<'_>) {
+    let Some(refers) = object.properties.get_mut(typed::REFERS) else {
+        return;
+    };
+    let names = refers.split('\u{1e}').map(|name| {
+        let mut parts = name.splitn(3, '\u{1f}');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(d), Some(s), Some(n)) => match moved.to(d, s) {
+                Some((d, s)) => [d.as_str(), s.as_str(), n].join("\u{1f}"),
+                None => name.to_string(),
+            },
+            _ => name.to_string(),
+        }
+    });
+    *refers = names.collect::<Vec<_>>().join("\u{1e}");
 }
 
 fn refused(what: &str) -> SfError {
@@ -157,7 +180,7 @@ impl CatalogExec<'_> {
             return Err(transient_source());
         }
         let contents = vec![self.contents(source)?];
-        let grants = self.store.grants()?;
+        let grants = self.store.permanent_grants()?;
         let moved = Moved {
             from: (&from_database, Some(&from)),
             to: (&database, Some(&name)),
@@ -206,7 +229,7 @@ impl CatalogExec<'_> {
         for schema in self.store.schemas(Some(from))? {
             contents.push(self.contents(schema)?);
         }
-        let grants = self.store.grants()?;
+        let grants = self.store.permanent_grants()?;
         let moved = Moved {
             from: (from, None),
             to: (name, None),
@@ -254,14 +277,22 @@ impl CatalogExec<'_> {
     /// `SNOWMOCK-0001` for what can't be cloned.
     fn contents(&self, schema: Schema) -> SfResult<Contents> {
         let (database, name) = (schema.database.clone(), schema.name.clone());
+        // Temporary tables stay behind; the permanent tables that they hide
+        // are cloned (recorded).
         let mut tables = Vec::new();
         for mut table in self.store.tables(Some(&database), Some(&name))? {
             if table.kind == TableKind::Temporary {
-                return Err(refused("a schema with a temporary table"));
+                continue;
             }
             constraint::drop_dead(self.store, &mut table)?;
             let parts = self.store.partitions((&database, &name, &table.name))?;
             tables.push((table, parts));
+        }
+        for (mut table, parts) in self.store.hidden_tables(&database)? {
+            if table.schema == name {
+                constraint::drop_dead(self.store, &mut table)?;
+                tables.push((table, parts));
+            }
         }
         let mut objects: BTreeMap<ObjectKey, CatalogObject> = BTreeMap::new();
         for ty in OBJECT_TYPES.iter().filter(|t| t.scope == Scope::Schema) {
@@ -269,9 +300,9 @@ impl CatalogExec<'_> {
                 .store
                 .objects(ty.storage_name(), Some(&database), Some(&name))?;
             for mut object in found {
-                // A temporary view stays behind; what it hides is cloned
-                // (recorded).
-                if ty.storage_name() == "VIEW" && is_temporary("VIEW", &object.properties) {
+                // A temporary view, stage or file format stays behind; what
+                // it hides is cloned (recorded).
+                if is_temporary(ty.storage_name(), &object.properties) {
                     match self.store.permanent_object(&object.key)? {
                         Some(permanent) => object = permanent,
                         None => continue,
@@ -287,6 +318,25 @@ impl CatalogExec<'_> {
                 if ty.storage_name() != "STAGE" || object.properties.contains_key("URL") {
                     objects.insert(object.key.clone(), object);
                 }
+            }
+        }
+        // A stream's source has to be cloned with it, unless it is outside:
+        // what Snowflake does otherwise isn't recorded.
+        let cloned = |source: &str| {
+            tables.iter().any(|(t, _)| t.name == source)
+                || objects.keys().any(|k| k.kind == "VIEW" && k.name == source)
+        };
+        for stream in objects.values().filter(|o| o.key.kind == "STREAM") {
+            let source = referred(stream).ok();
+            let stays = source.is_none_or(|names| {
+                names
+                    .iter()
+                    .any(|&[d, s, n]| d == database && s == name && !cloned(n))
+            });
+            if stays {
+                return Err(refused(
+                    "a schema with a stream on what isn't cloned with it",
+                ));
             }
         }
         Ok(Contents {
@@ -334,6 +384,7 @@ impl CatalogExec<'_> {
                 new.key.schema = Some(to_s);
                 new.created_on = self.now;
                 new.owner.clone_from(&self.context.role);
+                move_references(&mut new, moved);
                 let key = new.key.clone();
                 self.store.create_object(new, CreateMode::Fail)?;
                 self.regrant(grants, &object.owner, &object.key, &key)?;

@@ -65,9 +65,8 @@ pub(crate) struct Rule {
 
 impl Rule {
     pub(crate) fn new() -> Self {
-        let signature = Signature::any(1, Volatility::Immutable);
         Self {
-            one: Arc::new(ScalarUDF::from(OneNan { signature })),
+            one: Arc::new(function()),
         }
     }
 
@@ -170,6 +169,16 @@ impl AnalyzerRule for Rule {
     }
 }
 
+fn function() -> ScalarUDF {
+    let signature = Signature::any(1, Volatility::Immutable);
+    ScalarUDF::from(OneNan { signature })
+}
+
+/// `value`, a computed `FLOAT`, as [`Rule`] leaves one.
+pub(crate) fn one_of(value: Expr) -> Expr {
+    function().call(vec![value])
+}
+
 /// Gives its argument, a `FLOAT`, with each `NaN` the one without a sign bit.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct OneNan {
@@ -177,7 +186,7 @@ struct OneNan {
 }
 
 /// `array` with one `NaN`, the array itself if it has no other.
-fn one(array: &ArrayRef) -> ArrayRef {
+pub(crate) fn one(array: &ArrayRef) -> ArrayRef {
     match array.data_type() {
         DataType::Float64 => {
             let values = array.as_primitive::<Float64Type>();

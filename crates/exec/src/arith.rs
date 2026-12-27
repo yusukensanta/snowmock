@@ -37,7 +37,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use crate::cast::numeric_not_recognized;
-use crate::{domains, iff, int_args, timestamp_tz};
+use crate::{arith_chains, domains, iff, int_args, timestamp_tz};
 use arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, Decimal128Builder};
 use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, i256};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
@@ -716,17 +716,13 @@ impl ScalarUDFImpl for Arith {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let (p, s) = result_args(
+        let fixed = result_args(
             args.scalar_arguments.get(2).copied().flatten(),
             args.scalar_arguments.get(3).copied().flatten(),
         )?;
         let nullable = args.arg_fields.iter().take(2).any(|f| f.is_nullable());
-        let scale = i8::try_from(s).map_err(|e| DataFusionError::Internal(e.to_string()))?;
-        Ok(Arc::new(Field::new(
-            self.name(),
-            DataType::Decimal128(p, scale),
-            nullable,
-        )))
+        let ty = decimal(fixed)?;
+        Ok(Arc::new(Field::new(self.name(), ty, nullable)))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -775,20 +771,33 @@ impl ScalarUDFImpl for Arith {
     }
 }
 
-/// The type of `expr`, if it is a call of fixed-point arithmetic: its last two
-/// arguments are its precision and scale.
+/// The type of `expr`, if it is a call of arithmetic that says it itself: the last two
+/// arguments of a fixed-point one are its precision and scale.
 pub(crate) fn fixed_type(expr: &Expr) -> Option<DataType> {
     let Expr::ScalarFunction(call) = expr else {
         return None;
     };
+    match call_type(call) {
+        Some(fixed) => decimal(fixed).ok(),
+        None => arith_chains::type_of(call),
+    }
+}
+
+/// The type of `call`, if it is one of the functions here.
+pub(crate) fn call_type(call: &ScalarFunction) -> Option<Fixed> {
     let [_, _, Expr::Literal(precision, _), Expr::Literal(scale, _)] = call.args.as_slice() else {
         return None;
     };
     if !call.func.inner().is::<Arith>() {
         return None;
     }
-    let (p, s) = result_args(Some(precision), Some(scale)).ok()?;
-    Some(DataType::Decimal128(p, i8::try_from(s).ok()?))
+    result_args(Some(precision), Some(scale)).ok()
+}
+
+/// `NUMBER(precision, scale)` as the engine has it.
+pub(crate) fn decimal((precision, scale): Fixed) -> Result<DataType> {
+    let scale = i8::try_from(scale).map_err(|e| DataFusionError::Internal(e.to_string()))?;
+    Ok(DataType::Decimal128(precision, scale))
 }
 
 /// Appends `name(a,b,…)`, with arithmetic among the arguments appended in
@@ -799,19 +808,24 @@ fn write_call(out: &mut String, name: &str, args: &[Expr]) -> Result<()> {
         if i > 0 {
             out.push(',');
         }
-        let mut inner = arg;
-        while let Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) = inner {
-            inner = expr;
-        }
-        match inner {
-            Expr::ScalarFunction(call) if call.func.inner().is::<Arith>() => {
-                write_call(out, call.func.name(), &call.args)?;
-            }
-            _ => write!(out, "{}", inner.schema_name())?,
-        }
+        write_arg(out, arg)?;
     }
     out.push(')');
     Ok(())
+}
+
+/// Appends the name of `arg`, an argument of a call.
+pub(crate) fn write_arg(out: &mut String, arg: &Expr) -> Result<()> {
+    let mut inner = arg;
+    while let Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) = inner {
+        inner = expr;
+    }
+    match inner {
+        Expr::ScalarFunction(call) if call.func.inner().is::<Arith>() => {
+            write_call(out, call.func.name(), &call.args)
+        }
+        _ => Ok(write!(out, "{}", inner.schema_name())?),
+    }
 }
 
 /// An operand as decimals and their scale. Integers and `NULL` are scale 0.
