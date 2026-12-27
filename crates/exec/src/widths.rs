@@ -29,6 +29,7 @@ use datafusion::logical_expr::{
 };
 use snowmock_core::SfType;
 
+use crate::instants::{is_ltz, is_ntz};
 use crate::typing::IsBytes as _;
 use crate::{literal, now, sized};
 
@@ -177,8 +178,9 @@ fn entry(width: Width) -> Option<(&'static str, String)> {
 /// leave the entry of the type before it.
 pub(crate) fn recorded(field: &Field) -> bool {
     let key = match field.data_type() {
-        DataType::Timestamp(_, None) => now::NTZ_SCALE,
-        DataType::Timestamp(_, Some(_)) | DataType::Time32(_) | DataType::Time64(_) => now::SCALE,
+        ty if is_ntz(ty) => now::NTZ_SCALE,
+        DataType::Time32(_) | DataType::Time64(_) => now::SCALE,
+        ty if is_ltz(ty) => now::SCALE,
         ty if ty.is_string() || ty.is_bytes() => sized::LENGTH,
         ty if crate::timestamp_tz::is_timestamp_tz(ty) => now::SCALE,
         _ => return false,
@@ -206,7 +208,7 @@ fn with_width(
 /// `field` with `width`'s length or scale in place of its own.
 pub(crate) fn field_with(field: &Field, width: Option<Width>) -> Field {
     let width = match (width, field.data_type()) {
-        (Some(Width::Mixed(scale)), DataType::Timestamp(_, None)) => Some(Width::Ntz(scale)),
+        (Some(Width::Mixed(scale)), ty) if is_ntz(ty) => Some(Width::Ntz(scale)),
         (width, _) => width,
     };
     field
@@ -334,8 +336,8 @@ impl ScalarUDFImpl for Tag {
             Some(match input.data_type() {
                 DataType::Binary | DataType::LargeBinary | DataType::BinaryView => Width::Binary(n),
                 DataType::Time32(_) | DataType::Time64(_) => Width::Time(u8::try_from(n).ok()?),
-                DataType::Timestamp(_, None) => Width::Ntz(u8::try_from(n).ok()?),
-                DataType::Timestamp(_, Some(_)) => Width::Ltz(u8::try_from(n).ok()?),
+                ty if is_ntz(ty) => Width::Ntz(u8::try_from(n).ok()?),
+                ty if is_ltz(ty) => Width::Ltz(u8::try_from(n).ok()?),
                 ty if crate::timestamp_tz::is_timestamp_tz(ty) => Width::Ltz(u8::try_from(n).ok()?),
                 _ => Width::Text(n),
             })

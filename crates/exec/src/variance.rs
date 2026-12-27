@@ -5,6 +5,9 @@
 //! of `s` and `min(2s + 6, 12)`, rounded half away from zero (recorded on
 //! Snowflake 2026-12-26, #569), where the engine gives a `FLOAT`. Other types
 //! go to the engine as `FLOAT`s.
+//!
+//! `STDDEV` of fixed-point numbers is the square root of that rounded variance,
+//! as a `FLOAT`, and fails where the variance does (2026-12-27, #1066).
 
 use std::cmp::{max, min};
 use std::collections::HashMap;
@@ -12,7 +15,7 @@ use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray};
 use arrow::datatypes::{
-    DataType, Decimal128Type, Decimal256Type, Field, FieldRef, Int64Type, i256,
+    DataType, Decimal128Type, Decimal256Type, Field, FieldRef, Float64Type, Int64Type, i256,
 };
 use datafusion::common::{ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
@@ -48,10 +51,17 @@ pub(crate) fn functions() -> [AggregateUDF; 2] {
     })
 }
 
-/// `STDDEV` and `STDDEV_POP`: the engine's, which also read a string as a `FLOAT`.
+/// `STDDEV` and `STDDEV_POP`: the roots of the variances of fixed-point numbers,
+/// and the engine's over anything else, which also reads a string as a `FLOAT`.
 pub(crate) fn deviations() -> [AggregateUDF; 2] {
-    [stddev_udaf(), stddev_pop_udaf()].map(|engine| {
+    [true, false].map(|sample| {
+        let engine = if sample {
+            stddev_udaf()
+        } else {
+            stddev_pop_udaf()
+        };
         AggregateUDF::from(Deviation {
+            sample,
             engine,
             signature: Signature::user_defined(Volatility::Immutable),
         })
@@ -60,6 +70,7 @@ pub(crate) fn deviations() -> [AggregateUDF; 2] {
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Deviation {
+    sample: bool,
     engine: Arc<AggregateUDF>,
     signature: Signature,
 }
@@ -78,32 +89,68 @@ impl AggregateUDFImpl for Deviation {
     }
 
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
-        if let [ty] = types
-            && ty.is_string()
-        {
-            return Ok(vec![DataType::Float64]);
+        if let [ty] = types {
+            if ty.is_string() {
+                return Ok(vec![DataType::Float64]);
+            }
+            if matches!(ty, DataType::Decimal128(..)) {
+                return Ok(vec![ty.clone()]);
+            }
+            if ty.is_integer() {
+                return Ok(vec![DataType::Decimal128(PRECISION, 0)]);
+            }
         }
         coerced(&self.engine, types)
     }
 
     fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        if matches!(types.first(), Some(DataType::Decimal128(..))) {
+            return Ok(DataType::Float64);
+        }
         self.engine.return_type(types)
     }
 
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        self.engine.accumulator(args)
+        let ty = args.expr_fields.first().map(|f| f.data_type());
+        let Some(&DataType::Decimal128(precision, scale)) = ty else {
+            if args.is_distinct {
+                return Ok(Box::new(DistinctFloats {
+                    sample: self.sample,
+                    seen: HashMap::new(),
+                }));
+            }
+            return self.engine.accumulator(args);
+        };
+        Ok(Box::new(Root(Exact::new(
+            self.sample,
+            precision,
+            scale,
+            args.is_distinct,
+        ))))
     }
 
     fn create_sliding_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        self.engine.create_sliding_accumulator(args)
+        let ty = args.expr_fields.first().map(|f| f.data_type());
+        if args.is_distinct || matches!(ty, Some(DataType::Decimal128(..))) {
+            self.accumulator(args)
+        } else {
+            self.engine.create_sliding_accumulator(args)
+        }
     }
 
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
-        self.engine.state_fields(args)
+        match args.input_fields.first().map(|f| f.data_type()) {
+            Some(ty @ DataType::Decimal128(..)) => Ok(exact_state(&args, ty)),
+            Some(ty) if args.is_distinct => Ok(vec![percentile::state_field(args.name, ty)]),
+            _ => self.engine.state_fields(args),
+        }
     }
 
     fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
-        self.engine.groups_accumulator_supported(args)
+        let ty = args.expr_fields.first().map(|f| f.data_type());
+        !args.is_distinct
+            && !matches!(ty, Some(DataType::Decimal128(..)))
+            && self.engine.groups_accumulator_supported(args)
     }
 
     fn create_groups_accumulator(
@@ -111,6 +158,153 @@ impl AggregateUDFImpl for Deviation {
         args: AccumulatorArgs,
     ) -> Result<Box<dyn GroupsAccumulator>> {
         self.engine.create_groups_accumulator(args)
+    }
+}
+
+/// The state of [`Exact`] over values of the type `ty`.
+fn exact_state(args: &StateFieldsArgs, ty: &DataType) -> Vec<FieldRef> {
+    // The values themselves: the sums of two parts can share some.
+    if args.is_distinct {
+        return vec![percentile::state_field(args.name, ty)];
+    }
+    let whole = DataType::Decimal256(76, 0);
+    [
+        ("count", DataType::Int64),
+        ("sum", whole.clone()),
+        ("squares", whole),
+    ]
+    .into_iter()
+    .map(|(part, ty)| Arc::new(Field::new(format!("{}[{part}]", args.name), ty, true)))
+    .collect()
+}
+
+/// The square root of the variance that [`Exact`] gives.
+#[derive(Debug)]
+struct Root(Exact);
+
+impl Accumulator for Root {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        self.0.update_batch(values)
+    }
+
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        self.0.retract_batch(values)
+    }
+
+    fn supports_retract_batch(&self) -> bool {
+        true
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        let scale = i32::from(result_scale(self.0.scale));
+        // Read from its text, as the closest `FLOAT` to the `NUMBER`.
+        let number = |v: i128| format!("{v}e{}", -scale).parse::<f64>();
+        let root = self.0.variance()?.map(|v| number(v).map(f64::sqrt));
+        let root = root.transpose().map_err(|e| {
+            DataFusionError::Internal(format!("a variance that isn't a number: {e}"))
+        })?;
+        Ok(ScalarValue::Float64(root))
+    }
+
+    fn size(&self) -> usize {
+        self.0.size()
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        self.0.state()
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        self.0.merge_batch(states)
+    }
+}
+
+/// `STDDEV(DISTINCT x)` of `FLOAT`s, which the engine doesn't have.
+#[derive(Debug)]
+struct DistinctFloats {
+    sample: bool,
+    /// How often each value is in the frame, by its bits.
+    seen: HashMap<u64, u64>,
+}
+
+impl DistinctFloats {
+    fn values(values: &[ArrayRef]) -> Result<Vec<u64>> {
+        let Some(array) = values.first() else {
+            return Ok(Vec::new());
+        };
+        let Some(array) = array.as_primitive_opt::<Float64Type>() else {
+            return internal_err!("a deviation of floats given {}", array.data_type());
+        };
+        // One zero, and one NaN.
+        let one = |v: f64| if v.is_nan() { f64::NAN } else { v + 0.0 };
+        Ok(array.iter().flatten().map(|v| one(v).to_bits()).collect())
+    }
+}
+
+impl Accumulator for DistinctFloats {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        for value in Self::values(values)? {
+            *self.seen.entry(value).or_insert(0) += 1;
+        }
+        Ok(())
+    }
+
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        for value in Self::values(values)? {
+            if let Some(times) = self.seen.get_mut(&value) {
+                *times -= 1;
+                if *times == 0 {
+                    self.seen.remove(&value);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn supports_retract_batch(&self) -> bool {
+        true
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        // In one order, so that equal sets give equal digits.
+        let mut values: Vec<f64> = self.seen.keys().map(|b| f64::from_bits(*b)).collect();
+        values.sort_by(f64::total_cmp);
+        let (mut count, mut mean, mut squares) = (0.0, 0.0, 0.0);
+        for value in values {
+            count += 1.0;
+            let off = value - mean;
+            mean += off / count;
+            squares += off * (value - mean);
+        }
+        let others = if self.sample { count - 1.0 } else { count };
+        let some = self.seen.len() > usize::from(self.sample);
+        Ok(ScalarValue::Float64(
+            some.then(|| (squares / others).sqrt()),
+        ))
+    }
+
+    fn size(&self) -> usize {
+        size_of_val(self) + self.seen.capacity() * size_of::<(u64, u64)>()
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        let values: Vec<_> = self
+            .seen
+            .keys()
+            .map(|b| ScalarValue::Float64(Some(f64::from_bits(*b))))
+            .collect();
+        let list = ScalarValue::new_list_nullable(&values, &DataType::Float64);
+        Ok(vec![ScalarValue::List(list)])
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        let Some(lists) = states.first() else {
+            return internal_err!("a deviation of distinct numbers has one state");
+        };
+        for list in lists.as_list::<i32>().iter().flatten() {
+            self.update_batch(&[list])?;
+        }
+        Ok(())
     }
 }
 
@@ -177,15 +371,8 @@ impl AggregateUDFImpl for Variance {
         else {
             return self.engine.accumulator(args);
         };
-        Ok(Box::new(Exact {
-            sample: self.sample,
-            precision,
-            scale,
-            count: 0,
-            sum: i256::ZERO,
-            squares: i256::ZERO,
-            seen: args.is_distinct.then(HashMap::new),
-        }))
+        let exact = Exact::new(self.sample, precision, scale, args.is_distinct);
+        Ok(Box::new(exact))
     }
 
     fn create_sliding_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
@@ -202,19 +389,7 @@ impl AggregateUDFImpl for Variance {
         let Some(ty @ DataType::Decimal128(..)) = ty else {
             return self.engine.state_fields(args);
         };
-        // The values themselves: the sums of two parts can share some.
-        if args.is_distinct {
-            return Ok(vec![percentile::state_field(args.name, ty)]);
-        }
-        let whole = DataType::Decimal256(76, 0);
-        Ok([
-            ("count", DataType::Int64),
-            ("sum", whole.clone()),
-            ("squares", whole),
-        ]
-        .into_iter()
-        .map(|(part, ty)| Arc::new(Field::new(format!("{}[{part}]", args.name), ty, true)))
-        .collect())
+        Ok(exact_state(&args, ty))
     }
 
     fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
@@ -245,6 +420,18 @@ struct Exact {
 }
 
 impl Exact {
+    fn new(sample: bool, precision: u8, scale: i8, distinct: bool) -> Self {
+        Self {
+            sample,
+            precision,
+            scale,
+            count: 0,
+            sum: i256::ZERO,
+            squares: i256::ZERO,
+            seen: distinct.then(HashMap::new),
+        }
+    }
+
     fn values(values: &[ArrayRef]) -> Result<Vec<i128>> {
         let Some(array) = values.first() else {
             return Ok(Vec::new());

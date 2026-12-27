@@ -8,7 +8,7 @@ use arrow::datatypes::{DataType, Field};
 use snowmock_core::{SfError, SfResult, SfType, civil};
 
 use super::{Columns, one_type};
-use crate::instants::{self, ntz_type};
+use crate::instants::{self, is_ntz_or_ltz, is_temporal, ntz_type};
 use crate::session_formats::{OWN_TEXT, SessionFormats};
 use crate::sized::Encoding;
 use crate::{as_text, format_funcs, ltz};
@@ -65,7 +65,7 @@ fn never_converts(from: &DataType, to: SfType) -> bool {
     let date = matches!(from, DataType::Date32 | DataType::Date64);
     match to {
         SfType::Boolean | SfType::Time { .. } => number,
-        SfType::Date => number || matches!(from, DataType::Timestamp(_, _)),
+        SfType::Date => number || is_ntz_or_ltz(from),
         SfType::Binary { .. } => number || matches!(from, DataType::Boolean),
         SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. } => {
             date
@@ -145,7 +145,7 @@ impl Columns {
         }
         // Not as text: in an hour that the clocks skip, a string is another instant than
         // the timestamp that it shows.
-        if matches!(from, DataType::Timestamp(_, _)) {
+        if is_ntz_or_ltz(from) {
             match to {
                 SfType::TimestampTz { .. } => return self.zoned(at, zone, ltz::tz_texts),
                 SfType::TimestampLtz { .. } => return self.zoned(at, zone, ltz::ltz_texts),
@@ -238,12 +238,12 @@ impl Columns {
         let Some(format) = formats.output(typed.data_type()) else {
             // The default formats of the three types.
             return Ok(match typed.data_type() {
-                DataType::Timestamp(_, _) if zone.is_some() => self
+                ty if is_ntz_or_ltz(ty) && zone.is_some() => self
                     .walls(at, zone.unwrap_or_default())?
                     .into_iter()
                     .map(|w| w.map(|(wall, offset)| with_offset(wall, offset)))
                     .collect(),
-                DataType::Timestamp(_, _) => values
+                ty if is_ntz_or_ltz(ty) => values
                     .iter()
                     .map(|v| v.as_deref().map(milliseconds))
                     .collect(),
@@ -380,10 +380,10 @@ fn decimal_nanos(text: &str) -> Option<i128> {
 fn refused(from: &DataType, values: &[Option<String>], target: &str) -> Vec<Option<String>> {
     let shown = |text: &String| {
         let text = match from {
-            DataType::Timestamp(_, _) => milliseconds(text),
+            from if is_ntz_or_ltz(from) => milliseconds(text),
             _ => text.clone(),
         };
-        let quote = if from.is_temporal() { "\"" } else { "" };
+        let quote = if is_temporal(from) { "\"" } else { "" };
         format!("{REFUSED}{quote}{text}{quote}\u{2}{target}\u{2}")
     };
     values.iter().map(|v| v.as_ref().map(shown)).collect()

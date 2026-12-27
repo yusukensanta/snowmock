@@ -26,6 +26,7 @@ use snowmock_core::{SfError, SfType};
 use crate::aggregates::coerced;
 use crate::arith::MAX_PRECISION;
 use crate::format_funcs::scale_of;
+use crate::instants::is_ntz_or_ltz;
 use crate::now;
 use crate::percentile::{self, Ordered};
 use crate::timestamp_tz::is_timestamp_tz;
@@ -40,7 +41,7 @@ pub(crate) fn function() -> AggregateUDF {
 
 /// Whether `ty` is a date or a timestamp.
 fn timed(ty: &DataType) -> bool {
-    matches!(ty, DataType::Date32 | DataType::Timestamp(..)) || is_timestamp_tz(ty)
+    *ty == DataType::Date32 || is_ntz_or_ltz(ty) || is_timestamp_tz(ty)
 }
 
 /// `001010` for a `MEDIAN` of a date or a timestamp (recorded 2026-12-27, #918).

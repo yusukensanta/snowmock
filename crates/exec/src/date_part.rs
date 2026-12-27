@@ -18,6 +18,7 @@
 //!
 //! `DATEPART` is no function of Snowflake's.
 
+use crate::instants::is_ntz_or_ltz;
 use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
@@ -188,10 +189,7 @@ struct DatePart {
 
 /// Whether a value of type `ty` has any part.
 fn has_parts(ty: &DataType) -> bool {
-    matches!(
-        ty,
-        DataType::Date32 | DataType::Time64(_) | DataType::Timestamp(..)
-    ) || is_timestamp_tz(ty)
+    matches!(ty, DataType::Date32 | DataType::Time64(_)) || is_ntz_or_ltz(ty) || is_timestamp_tz(ty)
 }
 
 impl DatePart {

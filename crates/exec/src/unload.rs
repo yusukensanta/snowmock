@@ -23,6 +23,7 @@ use snowmock_core::{SfError, SfResult, SfType, Value, civil};
 use snowmock_storage::unload::write_parquet_files;
 
 use crate::as_text;
+use crate::encodings::to_base64;
 use crate::load::{Compression, decimal_text};
 use crate::session_formats::SessionFormats;
 use crate::variant::json::{self, Json};
@@ -97,6 +98,12 @@ pub struct Unloading<'a> {
     pub time_zone: &'a str,
     /// The session's formats.
     pub formats: &'a SessionFormats,
+    /// Those for the values of a CSV column that isn't semi-structured: the
+    /// session's, with those of the file format in their place.
+    pub column_formats: &'a SessionFormats,
+    /// Whether a CSV file has its `BINARY` columns in Base64, not in
+    /// hexadecimal.
+    pub base64: bool,
 }
 
 /// A file that was written.
@@ -427,7 +434,17 @@ impl Unloading<'_> {
                         if i > 0 {
                             line.push(format.field_delimiter);
                         }
-                        let value = text(value, column.ty, self.time_zone, self.formats)?;
+                        // A value in a VARIANT follows the session alone
+                        // (recorded).
+                        let formats = if is_semi_structured(column.ty) {
+                            self.formats
+                        } else {
+                            self.column_formats
+                        };
+                        let value = match value {
+                            Value::Binary(bytes) if self.base64 => Some(to_base64(bytes)),
+                            value => text(value, column.ty, self.time_zone, formats)?,
+                        };
                         format.field(value, column.ty, line)?;
                     }
                     Ok(())
@@ -665,6 +682,8 @@ mod tests {
             max_file_size,
             time_zone: UTC,
             formats: &SessionFormats::default(),
+            column_formats: &SessionFormats::default(),
+            base64: false,
         }
         .files(&rows)
     }

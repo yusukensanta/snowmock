@@ -21,6 +21,7 @@ use datafusion::logical_expr::{
 use snowmock_core::SfError;
 
 use crate::args::{self, Integers, Texts, text_type};
+use crate::instants::is_ltz;
 use crate::typing::IsBytes as _;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -143,10 +144,7 @@ impl ScalarUDFImpl for Matching {
         }
         let ty = |at: usize| args.arg_fields[at].data_type();
         // Their text isn't Snowflake's ([`text_type`]).
-        let zoned = |ty: &DataType| {
-            matches!(ty, DataType::Timestamp(_, Some(_)))
-                || crate::timestamp_tz::is_timestamp_tz(ty)
-        };
+        let zoned = |ty: &DataType| is_ltz(ty) || crate::timestamp_tz::is_timestamp_tz(ty);
         if zoned(ty(0)) || zoned(ty(1)) {
             let what = format!("a TIMESTAMP_LTZ or TIMESTAMP_TZ as text in {name}");
             return Err(failed(SfError::not_supported(what)));

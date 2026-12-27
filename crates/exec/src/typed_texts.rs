@@ -11,6 +11,7 @@
 //! [`crate::shift`] declared while the query was planned. A number with a text
 //! default keeps the value's type, which the text has to fit.
 
+use crate::instants::is_ntz_or_ltz;
 use crate::typing::TypeOf as _;
 use arrow::datatypes::DataType;
 use datafusion::common::tree_node::{Transformed, TreeNode};
@@ -33,13 +34,13 @@ use crate::{mixed_texts, widths};
 fn zoned(value: &Expr, default: &mut Expr, schema: &DFSchema, cast: &ScalarUDF) -> Result<bool> {
     let (_, value) = value.to_field(schema)?;
     let ty = default.type_of(schema)?;
-    let takes = ty.is_string() || matches!(ty, DataType::Date32 | DataType::Timestamp(..));
+    let takes = ty.is_string() || ty == DataType::Date32 || is_ntz_or_ltz(&ty);
     if !is_timestamp_tz(value.data_type()) || !takes {
         return Ok(false);
     }
     // The scale of the value, or of a finer default.
     let (_, field) = default.to_field(schema)?;
-    let of_default = matches!(ty, DataType::Timestamp(..)).then(|| scale_of(&field));
+    let of_default = is_ntz_or_ltz(&ty).then(|| scale_of(&field));
     let scale = scale_of(&value).max(of_default.unwrap_or(0));
     let args = vec![std::mem::take(default), lit(i64::from(scale)), lit(false)];
     *default = cast.call(args);
@@ -50,10 +51,7 @@ fn zoned(value: &Expr, default: &mut Expr, schema: &DFSchema, cast: &ScalarUDF) 
 /// time. Whether it did.
 fn typed(text: &mut Expr, beside: &Expr, schema: &DFSchema) -> Result<bool> {
     let to = beside.type_of(schema)?;
-    let temporal = matches!(
-        to,
-        DataType::Date32 | DataType::Time64(_) | DataType::Timestamp(..)
-    );
+    let temporal = matches!(to, DataType::Date32 | DataType::Time64(_)) || is_ntz_or_ltz(&to);
     if !temporal || !text.type_of(schema)?.is_string() {
         return Ok(false);
     }

@@ -27,6 +27,7 @@ use datafusion::error::Result;
 use snowmock_core::{SfError, SfResult, SfType};
 
 use crate::format_funcs::{self, Target};
+use crate::instants::{is_ltz, is_ntz};
 use crate::sized::Encoding;
 use crate::variant::typed::Typed;
 use crate::{StatementTime, ltz, timestamp_tz};
@@ -43,6 +44,21 @@ pub enum Texts {
     Csv,
     /// Some from a CSV file and some not, and it isn't known which.
     Mixed,
+}
+
+/// `DATE_FORMAT`, `TIME_FORMAT`, `TIMESTAMP_FORMAT` and `BINARY_FORMAT` of
+/// the file format of an unload; `None` is `AUTO`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileOutput {
+    /// `DATE_FORMAT`.
+    pub date: Option<String>,
+    /// `TIME_FORMAT`.
+    pub time: Option<String>,
+    /// `TIMESTAMP_FORMAT`, of all three timestamp types.
+    pub timestamp: Option<String>,
+    /// Whether `BINARY_FORMAT` is `BASE64`. The session's
+    /// `BINARY_OUTPUT_FORMAT` doesn't count for a column.
+    pub base64: bool,
 }
 
 /// The formats of a session; `None` is the default.
@@ -110,6 +126,21 @@ impl SessionFormats {
         }
     }
 
+    /// These formats with those that the file format of an unload names for
+    /// its columns; `None` leaves the session's.
+    #[must_use]
+    pub fn for_file(&self, file: &FileOutput) -> Self {
+        let or = |own: &Option<String>, session: &Option<String>| own.clone().or(session.clone());
+        Self {
+            date_output: or(&file.date, &self.date_output),
+            time_output: or(&file.time, &self.time_output),
+            ntz_output: or(&file.timestamp, &self.ntz_output),
+            ltz_output: or(&file.timestamp, &self.ltz_output),
+            tz_output: or(&file.timestamp, &self.tz_output),
+            ..self.clone()
+        }
+    }
+
     /// These formats for storing `texts`.
     #[must_use]
     pub fn for_texts(self, texts: Texts) -> Self {
@@ -165,8 +196,8 @@ impl SessionFormats {
         match ty {
             DataType::Date32 => &self.date_output,
             DataType::Time64(_) => &self.time_output,
-            DataType::Timestamp(_, None) => &self.ntz_output,
-            DataType::Timestamp(_, Some(_)) => &self.ltz_output,
+            ty if is_ntz(ty) => &self.ntz_output,
+            ty if is_ltz(ty) => &self.ltz_output,
             ty if timestamp_tz::is_timestamp_tz(ty) => &self.tz_output,
             _ => return None,
         }
@@ -272,8 +303,8 @@ impl Target {
         Some(match ty {
             DataType::Date32 => Self::Date,
             DataType::Time64(_) => Self::Time,
-            DataType::Timestamp(_, None) => Self::Ntz,
-            DataType::Timestamp(_, Some(_)) => Self::Ltz,
+            ty if is_ntz(ty) => Self::Ntz,
+            ty if is_ltz(ty) => Self::Ltz,
             ty if timestamp_tz::is_timestamp_tz(ty) => Self::Tz,
             _ => return None,
         })

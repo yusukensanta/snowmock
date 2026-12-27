@@ -289,7 +289,7 @@ fn conversion_error(
         SfType::Time { .. } => return not_recognized("100108", "22007", "Time"),
         SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. } => {
             // A date or a timestamp fails for nothing else.
-            if values.data_type().is_temporal() {
+            if instants::is_temporal(values.data_type()) {
                 return detect::far_timestamp(Some(&sample));
             }
             return match cause {

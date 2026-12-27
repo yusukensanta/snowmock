@@ -18,6 +18,7 @@
 //! widest length or scale of the value and the default, as it does for a
 //! literal default ([`crate::plan_widths`]).
 
+use crate::instants::is_ntz;
 use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
@@ -131,9 +132,10 @@ fn common_types(value: &DataType, default: &DataType) -> (DataType, DataType) {
                 let both = DataType::Decimal128(precision, i8::try_from(scale).unwrap_or(0));
                 return (both.clone(), both);
             }
-            DataType::Date32 | DataType::Time64(_) | DataType::Timestamp(_, None) => {
+            DataType::Date32 | DataType::Time64(_) => {
                 return (default.clone(), default.clone());
             }
+            ty if is_ntz(ty) => return (default.clone(), default.clone()),
             _ => {}
         }
     }

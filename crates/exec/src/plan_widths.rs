@@ -28,6 +28,7 @@ use datafusion::logical_expr::{
     Cast, Expr, Join, LogicalPlan, Projection, Union, Window, WindowFunctionDefinition,
 };
 
+use crate::instants::is_temporal;
 use crate::ltz::{input_schema, map_named};
 use crate::widths::{self, Rule, Width};
 use crate::{outer_refs, recursive_types, set_numbers};
@@ -117,8 +118,7 @@ pub(crate) fn branches_cast(plan: LogicalPlan) -> Result<LogicalPlan> {
                     .iter()
                     .map(|p| p.schema().field(i).as_ref())
                     .collect();
-                to.data_type()
-                    .is_temporal()
+                is_temporal(to.data_type())
                     .then(|| common(to, &branches))
                     .flatten()
                     .flatten()
@@ -194,7 +194,7 @@ fn common(field: &Field, branches: &[&Field]) -> Option<Option<Width>> {
     }
     // Text that becomes a time or timestamp has no scale of its own (recorded
     // 2026-12-26): `t3 UNION ALL '01:02:05'` is `TIME(3)`.
-    let moment = field.data_type().is_temporal();
+    let moment = is_temporal(field.data_type());
     let width = |branch: &&Field| match Width::of_field(branch) {
         Width::Text(_) if moment => Width::Null,
         width => width,
