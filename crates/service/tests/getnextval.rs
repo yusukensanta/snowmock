@@ -281,6 +281,7 @@ fn it_is_a_source_of_a_merge_with_only_matched_clauses() {
     for (source, column) in [
         ("table(getnextval(q)) s", "s.nextval"),
         ("table(getnextval(q))", "getnextval.nextval"),
+        ("table(getnextval(q)) s(v)", "s.v"),
     ] {
         let s = Session::new();
         let sql = format!(

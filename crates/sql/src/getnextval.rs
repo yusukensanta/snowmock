@@ -350,9 +350,11 @@ pub(crate) fn as_subquery(factor: &TableFactor) -> SfResult<Option<TableFactor>>
         return Err(SfError::internal("the subquery of a GETNEXTVAL"));
     };
     if let TableFactor::Derived { alias: of, .. } = &mut subquery
-        && alias.is_some()
+        && let Some(mut alias) = alias
     {
-        *of = alias;
+        // A list of column names stays with the function inside.
+        alias.columns.clear();
+        *of = Some(alias);
     }
     Ok(Some(subquery))
 }
