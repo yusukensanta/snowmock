@@ -2345,9 +2345,10 @@ impl CatalogExec<'_> {
         })
     }
 
-    /// Turns a stage's `FILE_FORMAT` that names a file format without
-    /// parentheses into `(FORMAT_NAME = '...')`. The format has to exist, as
-    /// recorded.
+    /// Looks for the file format that a stage's `FILE_FORMAT` names, and turns
+    /// a name without parentheses into `(FORMAT_NAME = '...')`. Snowflake
+    /// looks for it before anything else, also in a statement that would write
+    /// nothing (recorded).
     pub(crate) fn name_stage_format(
         &self,
         properties: &mut BTreeMap<String, String>,
@@ -2355,29 +2356,43 @@ impl CatalogExec<'_> {
         let Some(text) = properties.get_mut("FILE_FORMAT") else {
             return Ok(());
         };
-        if text.starts_with('(') {
+        let bare = !text.starts_with('(');
+        let name = if bare {
+            Some(text.clone())
+        } else {
+            format_options(text)?
+                .into_iter()
+                .find_map(|option| match option {
+                    (key, OptionValue::Word(name) | OptionValue::Text(name))
+                        if key == "FORMAT_NAME" =>
+                    {
+                        Some(name)
+                    }
+                    _ => None,
+                })
+        };
+        let Some(name) = name else {
             return Ok(());
-        }
-        let name = object_name(text)?;
+        };
+        let name = object_name(&name)?;
         let ty = Self::object_type(&["FILE", "FORMAT"])?;
         let key = self.object_key(ty, &name, String::new(), "CREATE")?;
         if self.store.object(&key)?.is_none() {
             return Err(not_found("File format", &name.to_string()));
         }
-        *text = named_format(text);
+        if bare {
+            *text = named_format(text);
+        }
         Ok(())
     }
 
-    /// [`Self::name_stage_format`] for a `CREATE` of any object. IF NOT EXISTS
-    /// over a stage leaves it alone, whatever it names.
-    pub(crate) fn name_new_stage_format(
+    /// [`Self::name_stage_format`] for a statement about an object of any type.
+    pub(crate) fn name_format_of_stage(
         &self,
         key: &ObjectKey,
-        mode: CreateMode,
         properties: &mut BTreeMap<String, String>,
     ) -> SfResult<()> {
-        let stage = key.kind == Self::object_type(&["STAGE"])?.storage_name();
-        if !stage || (mode == CreateMode::IfNotExists && self.store.object(key)?.is_some()) {
+        if key.kind != Self::object_type(&["STAGE"])?.storage_name() {
             return Ok(());
         }
         self.name_stage_format(properties)
@@ -4160,10 +4175,20 @@ pub(crate) mod tests {
         f.put("PUT file:///a.csv @s", "a.csv", "1|a\n");
         f.run("COPY INTO t FROM @s");
 
+        // The format is looked for first, also by a statement that would
+        // write nothing, in both forms (recorded).
         for sql in [
             "create stage bad file_format = no_such_format",
             "create stage bad file_format = 'no_such_format'",
+            "create stage bad file_format = (format_name = no_such_format)",
+            "create stage bad file_format = (format_name = 'no_such_format' skip_header = 1)",
             "alter stage s set file_format = no_such_format",
+            "alter stage s set file_format = (format_name = 'no_such_format')",
+            "create stage if not exists s file_format = no_such_format",
+            "create stage if not exists s file_format = (format_name = no_such_format)",
+            "create stage s file_format = (format_name = no_such_format)",
+            "alter stage nope set file_format = no_such_format",
+            "alter stage if exists nope set file_format = (format_name = no_such_format)",
         ] {
             let e = f.error(sql);
             assert_eq!(
@@ -4177,9 +4202,6 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(f.error("list @bad").code, "002003");
-        // A statement that writes nothing doesn't look for the format.
-        f.run("create stage if not exists s file_format = no_such_format");
-        f.run("alter stage if exists nope set file_format = no_such_format");
 
         // Quotes and backslashes in a name are not escaped.
         for name in ["o'neil", "a\\b"] {

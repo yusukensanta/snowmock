@@ -1214,7 +1214,7 @@ impl CatalogExec<'_> {
             return Err(view_rules::exists_as(&key.name, "TABLE"));
         }
         let mut properties = properties;
-        self.name_new_stage_format(&key, mode, &mut properties)?;
+        self.name_format_of_stage(&key, &mut properties)?;
         if key.kind == "VIEW" {
             properties.insert(typed::CHANGED_BY.into(), self.context.user.clone());
         }
@@ -1438,7 +1438,6 @@ impl CatalogExec<'_> {
         object: &mut CatalogObject,
         mut props: BTreeMap<String, String>,
     ) -> SfResult<()> {
-        self.name_new_stage_format(&object.key, CreateMode::Fail, &mut props)?;
         if let Some(comment) = props.remove("COMMENT") {
             object.comment = Some(comment);
         }
@@ -1452,9 +1451,13 @@ impl CatalogExec<'_> {
         name: &ObjName,
         signature: String,
         if_exists: bool,
-        action: ObjectAlter,
+        mut action: ObjectAlter,
     ) -> SfResult<Output> {
         let key = self.find_object(ty, name, signature, "ALTER")?;
+        // Before the stage is looked for, so `IF EXISTS` doesn't skip it.
+        if let ObjectAlter::Set(properties) = &mut action {
+            self.name_format_of_stage(&key, properties)?;
+        }
         // An ALTER reads the object and writes it back. In between, a statement
         // that takes values of a sequence, replaces the object or gives it another
         // owner would have its change undone.
