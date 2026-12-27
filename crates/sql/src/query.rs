@@ -2317,6 +2317,58 @@ pub(crate) fn known_columns(body: &SetExpr) -> Option<Vec<String>> {
     }
 }
 
+/// The most columns that [`wildcard_columns`] lists.
+const WIDEST_WILDCARD: usize = 10_000;
+
+/// [`known_columns`], also for a SELECT with a plain `*` over one subquery
+/// whose columns are known. A repeated name is numbered, as the expansion of
+/// the `*` numbers it.
+fn wildcard_columns(body: &SetExpr) -> Option<Vec<String>> {
+    if let Some(columns) = known_columns(body) {
+        return Some(columns);
+    }
+    let select = match body {
+        SetExpr::Select(select) => select,
+        SetExpr::Query(q) => return wildcard_columns(&q.body),
+        _ => return None,
+    };
+    let [from] = select.from.as_slice() else {
+        return None;
+    };
+    let TableFactor::Derived {
+        lateral: false,
+        subquery,
+        alias,
+        ..
+    } = &from.relation
+    else {
+        return None;
+    };
+    if !from.joins.is_empty() {
+        return None;
+    }
+    let source = listed(alias.as_ref(), wildcard_columns(&subquery.body)?)?;
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut columns = Vec::new();
+    for item in &select.projection {
+        let names = match item {
+            SelectItem::Wildcard(o) if *o == WildcardAdditionalOptions::default() => source.clone(),
+            item => vec![result_name(item)?],
+        };
+        // Nested `*, *` would double the list at every level.
+        if columns.len() + names.len() > WIDEST_WILDCARD {
+            return None;
+        }
+        for name in names {
+            let name = column_name(&name).to_string();
+            let count = seen.entry(name.clone()).or_insert(0);
+            *count += 1;
+            columns.push(repeat_name(name, *count));
+        }
+    }
+    Some(columns)
+}
+
 /// Whether a set operation matches the columns of its sides by their names.
 pub(crate) fn is_by_name(quantifier: SetQuantifier) -> bool {
     matches!(
@@ -2640,6 +2692,9 @@ struct Scope {
     /// The same for the one subquery or CTE the FROM reads, when it is the
     /// only source: its name (none for an unnamed subquery) and columns.
     sole_derived: Option<(Option<String>, Vec<String>)>,
+    /// The names and columns of every source, in order, when the FROM reads
+    /// several subqueries or CTEs that all have both, joined by no column names.
+    all_derived: Option<Vec<(String, Vec<String>)>>,
 }
 
 impl QualifyWildcards<'_> {
@@ -2654,7 +2709,7 @@ impl QualifyWildcards<'_> {
                 ..
             } => {
                 let columns =
-                    known_columns(&subquery.body).or_else(|| values_columns(&subquery.body))?;
+                    wildcard_columns(&subquery.body).or_else(|| values_columns(&subquery.body))?;
                 Some((
                     alias.as_ref().map(|a| a.name.value.clone()),
                     listed(alias.as_ref(), columns)?,
@@ -2683,6 +2738,35 @@ impl QualifyWildcards<'_> {
             }
             _ => None,
         }
+    }
+
+    /// The names and columns of the sources of `from`, when there are several
+    /// and all are known.
+    fn all_derived(&self, from: &[TableWithJoins]) -> Option<Vec<(String, Vec<String>)>> {
+        let by_column = |join: &sqlparser::ast::Join| {
+            !matches!(
+                crate::using::constraint(&join.join_operator),
+                Some(JoinConstraint::On(_) | JoinConstraint::None) | None
+            ) || matches!(
+                join.join_operator,
+                JoinOperator::LeftSemi(_)
+                    | JoinOperator::LeftAnti(_)
+                    | JoinOperator::RightSemi(_)
+                    | JoinOperator::RightAnti(_)
+            )
+        };
+        if from.iter().flat_map(|f| &f.joins).any(by_column) {
+            return None;
+        }
+        let sources = from
+            .iter()
+            .flat_map(|f| std::iter::once(&f.relation).chain(f.joins.iter().map(|j| &j.relation)))
+            .map(|factor| {
+                let (name, columns) = self.derived_source(factor)?;
+                Some((name?, columns))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        (sources.len() > 1).then_some(sources)
     }
 
     fn scope(&self, factor: &TableFactor, scope: &mut Scope) {
@@ -2761,6 +2845,24 @@ impl QualifyWildcards<'_> {
                 .map(|n| Ident::with_quote('"', n))
                 .collect(),
         ))
+    }
+
+    /// A plain `*` as the columns of all the sources of the FROM, each under its
+    /// source, when they are several.
+    fn of_all(&self, item: &SelectItem, scope: &Scope) -> Option<Vec<SelectItem>> {
+        let plain =
+            matches!(item, SelectItem::Wildcard(o) if *o == WildcardAdditionalOptions::default());
+        let sources = scope.all_derived.as_ref().filter(|_| plain)?;
+        let count = sources.iter().map(|(_, columns)| columns.len()).sum();
+        self.budget.reads(count).then_some(())?;
+        let quoted = |name: &String| Ident::with_quote('"', name);
+        let items = sources.iter().flat_map(|(source, columns)| {
+            columns.iter().map(move |column| {
+                let ids = vec![quoted(source), quoted(column)];
+                SelectItem::UnnamedExpr(Expr::CompoundIdentifier(ids))
+            })
+        });
+        Some(items.collect())
     }
 
     /// A wildcard as the table's columns (less the excluded ones, with the
@@ -2891,7 +2993,8 @@ impl QualifyWildcards<'_> {
             .projection
             .iter()
             .flat_map(|item| {
-                self.expand(item, scope, true)
+                self.of_all(item, scope)
+                    .or_else(|| self.expand(item, scope, true))
                     .unwrap_or_else(|| vec![item.clone()])
             })
             .collect();
@@ -2927,7 +3030,20 @@ impl QualifyWildcards<'_> {
                 if let [from] = select.from.as_slice()
                     && from.joins.is_empty()
                 {
-                    scope.sole_derived = self.derived_source(&from.relation);
+                    // A lone `*` over a subquery with a `*` of its own works
+                    // as it is.
+                    let lone_over_wildcard = select.projection.len() == 1
+                        && matches!(&from.relation, TableFactor::Derived { subquery, .. }
+                            if known_columns(&subquery.body).is_none()
+                                && values_columns(&subquery.body).is_none());
+                    if !lone_over_wildcard {
+                        scope.sole_derived = self.derived_source(&from.relation);
+                    }
+                }
+                // Only a `*` beside another item can repeat a name that the
+                // engine doesn't keep apart by its source.
+                if select.projection.len() > 1 {
+                    scope.all_derived = self.all_derived(&select.from);
                 }
                 let projection = std::mem::take(&mut select.projection);
                 for item in projection {
@@ -2974,7 +3090,7 @@ impl VisitorMut for QualifyWildcards<'_> {
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
         self.ctes.enter(query, |cte| {
-            let columns = known_columns(&cte.query.body);
+            let columns = wildcard_columns(&cte.query.body);
             let list = &cte.alias.columns;
             if list.is_empty() {
                 return columns;
@@ -4482,10 +4598,11 @@ mod tests {
             "select *, 1 from t",
             "select *, a from (select * from t) d",
             "select *, a from (select 1 a) d(x)",
-            "select *, a from (select 1 a) d, (select 2 b) e",
         ] {
             assert!(render(sql).contains('*'), "{sql}");
         }
+        // Several sources whose columns are known (#249).
+        assert!(!render("select *, a from (select 1 a) d, (select 2 b) e").contains('*'));
     }
 
     #[test]
