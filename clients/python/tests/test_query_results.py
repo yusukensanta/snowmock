@@ -56,8 +56,11 @@ def test_an_asynchronous_query(conn):
     assert cur.fetchall() == [(2,)]
 
 
-def test_an_asynchronous_query_that_failed(conn):
-    cur = conn.cursor()
-    with pytest.raises(ProgrammingError):
-        query_id = cur.execute_async("select 1/0")["queryId"]
-        conn.get_query_status_throw_if_error(query_id)
+def test_a_failed_statement_has_no_result(conn):
+    with pytest.raises(ProgrammingError) as failed:
+        conn.cursor().execute("select 1/0")
+    query_id = failed.value.sfqid
+    assert conn.is_an_error(conn.get_query_status(query_id))
+    with pytest.raises(ProgrammingError) as again:
+        conn.cursor().query_result(query_id)
+    assert again.value.errno == 100051

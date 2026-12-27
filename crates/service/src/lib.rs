@@ -934,13 +934,15 @@ impl Service {
     ///
     /// # Errors
     /// `390111` for an unknown session; the statement's own error for one that
-    /// failed; otherwise those of `RESULT_SCAN`. Each has `id` as its query id.
+    /// failed, `SNOWMOCK-0001` for one whose result wasn't kept, otherwise those
+    /// of `RESULT_SCAN`.
     pub fn result(&self, token: &str, id: &str) -> Result<QueryOutcome, QueryError> {
         let failed = |error| QueryError {
             error,
             query_id: Some(id.to_string()),
         };
-        if let Some(QueryStatus::Failed(error)) = self.query_status(token, id)? {
+        let status = self.query_status(token, id)?;
+        if let Some(QueryStatus::Failed(error)) = status {
             return Err(failed(error));
         }
         let open = self.session(token)?;
@@ -954,7 +956,13 @@ impl Service {
         let now = self.clock.now();
         let kept = history(&self.results, &session.queries, &session.user)
             .rows(Some(id), now)
-            .map_err(failed)?;
+            // Another session's statement that ran, with no result kept.
+            .map_err(|error| match status {
+                Some(_) if error.code == "000709" => failed(SfError::not_supported(format!(
+                    "the result of query {id}, which was too large or too old to keep, or a file transfer's,"
+                ))),
+                _ => failed(error),
+            })?;
         Ok(QueryOutcome {
             query_id: id.to_string(),
             kind: kept.kind,

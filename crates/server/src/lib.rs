@@ -326,6 +326,23 @@ mod tests {
         let unknown = "01234567-89ab-cdef-0123-456789abcdef";
         let res = get_json(&app, &format!("/queries/{unknown}/result"), &token).await;
         assert_eq!(res["code"], "000709", "{res}");
+        // Also from another session, a result that wasn't kept isn't "not found".
+        for text in ["create database d", "create stage d.public.s"] {
+            sql(&app, &token, text).await;
+        }
+        let request = Request::post("/queries/v1/query-request")
+            .header("Authorization", format!("Snowflake Token=\"{token}\""))
+            .header("Host", "localhost")
+            .body(Body::from(
+                json!({"sqlText": "put file:///tmp/a.csv @d.public.s"}).to_string(),
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let put: Value = serde_json::from_slice(&bytes).unwrap();
+        let id = put["data"]["queryId"].as_str().unwrap().to_string();
+        let res = get_json(&app, &format!("/queries/{id}/result"), &other).await;
+        assert_eq!(res["code"], "SNOWMOCK-0001", "{res}");
         // The connector 5 asks for a status with two slashes.
         let res = get_json(&app, &format!("/monitoring/queries//{}", ids[0]), &token).await;
         assert_eq!(res["data"]["queries"][0]["status"], "SUCCESS", "{res}");
