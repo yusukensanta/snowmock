@@ -2558,6 +2558,10 @@ impl CatalogExec<'_> {
     fn format_of(&self, copy: Option<&OptionValue>, stage: &Stage) -> SfResult<Options> {
         let options = match copy {
             Some(OptionValue::Options(options)) => options.clone(),
+            // A name alone is that of a file format (recorded).
+            Some(OptionValue::Word(name) | OptionValue::Text(name)) => {
+                vec![("FORMAT_NAME".to_string(), OptionValue::Text(name.clone()))]
+            }
             Some(other) => return Err(invalid("FILE_FORMAT", &format!("{other:?}"))),
             None => match stage
                 .object
@@ -3269,6 +3273,18 @@ fn bound(options: Options, binds: &BTreeMap<usize, Bind>) -> SfResult<Options> {
         .collect()
 }
 
+/// A `?` as the whole `FILE_FORMAT` of a `COPY` is not bound: it is taken for
+/// the name of a file format (recorded with `EXECUTE IMMEDIATE … USING`).
+fn refuse_bound_format(options: &Options) -> SfResult<()> {
+    let bound = options.iter().any(|(key, value)| {
+        key.eq_ignore_ascii_case("FILE_FORMAT") && matches!(value, OptionValue::Bind(_))
+    });
+    if bound {
+        return Err(not_found("File format", "\"?\""));
+    }
+    Ok(())
+}
+
 /// What a statement means for the session's transaction, before it runs:
 /// `BEGIN`, `COMMIT` and `ROLLBACK` are done here, and their result returned.
 /// A statement that changes the catalog first commits an open transaction,
@@ -3411,6 +3427,7 @@ pub(crate) fn run(
             }
         }
         (Compiled::CopyInto(mut copy), Mode::Execute) => {
+            refuse_bound_format(&copy.options)?;
             copy.options = bound(std::mem::take(&mut copy.options), exec.binds)?;
             exec.copy(&copy, user, stages, false)?
         }
@@ -3518,6 +3535,7 @@ impl Service {
 pub(crate) mod tests {
     mod binds;
     mod copy_options;
+    mod format_by_name;
     mod parquet;
     mod query;
     mod timestamp_tz;
