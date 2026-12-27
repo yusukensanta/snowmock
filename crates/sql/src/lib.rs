@@ -136,7 +136,8 @@ pub use one_key::written_names;
 pub use placeholder::Placeholder;
 pub use query::{
     BindLiteral, CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH, ColumnsOf, LIST_CELL, OWN_CELL, SqlQuery,
-    VariableRef, column_name, engine_expr, is_long_number, number_in_text, string_constant,
+    VariableRef, column_name, engine_expr, is_long_number, is_untyped_null, number_in_text,
+    string_constant,
 };
 pub use recursion_types::retype_recursion;
 pub use results::{Results, default_with_results};

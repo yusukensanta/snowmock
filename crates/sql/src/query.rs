@@ -3563,6 +3563,61 @@ pub fn string_constant(text: &str) -> Option<String> {
     constant_text(&expr).map(str::to_string)
 }
 
+/// Whether `text` is a `NULL` of no type, also as an expression whose results
+/// are all the bare word: `(NULL)`, `COALESCE(NULL, NULL)`, `IFF(c, NULL,
+/// NULL)`, `DECODE`, a `CASE` and the like. The engine types some of these as a text.
+#[must_use]
+pub fn is_untyped_null(text: &str) -> bool {
+    limits::parse_expr(text).is_ok_and(|expr| untyped_null(&expr))
+}
+
+fn untyped_null(expr: &Expr) -> bool {
+    match expr {
+        Expr::Value(v) => v.value == sqlparser::ast::Value::Null,
+        Expr::Nested(inner) => untyped_null(inner),
+        Expr::Case {
+            conditions,
+            else_result,
+            ..
+        } => {
+            conditions.iter().all(|when| untyped_null(&when.result))
+                && else_result.as_deref().is_none_or(untyped_null)
+        }
+        Expr::Function(f) => {
+            let FunctionArguments::List(list) = &f.args else {
+                return false;
+            };
+            let name = f.name.to_string().to_ascii_uppercase();
+            // Which arguments can be what the call returns.
+            let count = list.args.len();
+            let result = |at: usize| match name.as_str() {
+                "COALESCE" | "NVL" | "IFNULL" | "NULLIF" | "GREATEST" | "LEAST" => Some(true),
+                // What comes first is a condition.
+                "IFF" | "NVL2" => Some(at > 0),
+                // A value, pairs of one to compare and a result, and perhaps
+                // a last result.
+                "DECODE" => {
+                    Some(at > 1 && at.is_multiple_of(2) || at + 1 == count && !at.is_multiple_of(2))
+                }
+                _ => None,
+            };
+            list.args
+                .iter()
+                .enumerate()
+                .all(|(at, arg)| match result(at) {
+                    Some(false) => true,
+                    Some(true) => matches!(
+                        arg,
+                        FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) if untyped_null(e)
+                    ),
+                    None => false,
+                })
+                && count > 0
+        }
+        _ => false,
+    }
+}
+
 /// [`string_constant`] for an expression that is parsed already.
 pub(crate) fn constant_text(expr: &Expr) -> Option<&str> {
     use sqlparser::ast::Value;

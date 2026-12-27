@@ -280,6 +280,7 @@ macro_rules! recorded {
 recorded! {
     aggregate_names
     cte_column_list_wildcard
+    default_kinds
     mixed_conditionals
     lag_lead_mixed_defaults
     mixed_types_in_conditionals
