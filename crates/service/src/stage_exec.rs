@@ -3335,7 +3335,7 @@ impl Service {
             .any(|s| s.is_empty() || s == "." || s == "..")
         {
             return Err(SfError::not_supported(format!(
-                "an upload to a path with an empty, '.' or '..' part ('{key}')"
+                "an upload to an invalid file key, with an empty, '.' or '..' part ('{key}')"
             )));
         }
         if only_new && self.stages.head(key)?.is_some() {
