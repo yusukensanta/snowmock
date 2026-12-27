@@ -530,7 +530,7 @@ fn days_added_to_an_instant_near_the_ends() {
     }
     // A `DATE` in those years has its midnight in the zone.
     rows(&s, "alter session set timezone = 'Asia/Tokyo'").unwrap();
-    for (years, days) in [(260_000, "-94954436"), (-263_000, "96067392")] {
+    for (years, days) in [(260_142, "-95006300"), (-263_000, "96067392")] {
         let date = format!("dateadd(year, {years}, '2000-06-01'::date)");
         let sql = format!("select datediff(day, {date}, '2024-01-01 12:00:00'::timestamp_ltz)");
         assert_eq!(rows(&s, &sql).unwrap(), [days]);

@@ -228,7 +228,7 @@ fn cut_days(days: i32, part: Part, week_start: u8) -> Option<i32> {
 /// The instants that have a wall clock in every zone, in seconds from 1970: a day
 /// less at each end than the calendar has, which knows the zones and panics for a
 /// wall clock past its own ends (the years -262143 and 262142).
-const HAS_WALL_CLOCK: RangeInclusive<i64> = -8_334_514_828_800..=8_210_180_476_799;
+const HAS_WALL_CLOCK: RangeInclusive<i64> = -8_334_601_142_400..=8_210_266_790_399;
 
 /// How far the wall clock in `tz` is ahead of UTC at `instant`, in nanoseconds;
 /// `None` for an instant outside [`HAS_WALL_CLOCK`].
