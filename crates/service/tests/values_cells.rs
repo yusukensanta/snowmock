@@ -327,6 +327,20 @@ fn a_float_beside_a_decimal_in_other_statements() {
     ] {
         assert_eq!(floats(sql), expected, "{sql}");
     }
+    // Set operations beside the one that mixes are as they were.
+    let mix = "(select 1.5 m union all select 1e0::float)";
+    let sql = format!(
+        "select v from {mix}, (select to_variant(1) v union all select to_variant(2)) limit 1"
+    );
+    assert!(svc.execute(&token, &sql).is_ok(), "{sql}");
+    let sql = format!("select s from {mix}, (select 'ab' s union all select 'abc') limit 1");
+    let out = svc.execute(&token, &sql).ok().unwrap();
+    assert_eq!(out.columns[0].ty.to_string(), "VARCHAR(3)");
+    // A `FLOAT` column takes what a `NUMBER` couldn't.
+    for value in ["'nan'", "1e300"] {
+        let sql = format!("select a from (select 1.5 a union all select {value}::float)");
+        assert!(svc.execute(&token, &sql).is_ok(), "{sql}");
+    }
     // Binds in a branch.
     let binds = [(1, Bind::new("FIXED", Some("1.5")))].into();
     let sql = "select a + 1 from (select ? a union all select 1e-20::float)";

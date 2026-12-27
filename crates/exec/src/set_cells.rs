@@ -13,16 +13,20 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use arrow::datatypes::{DataType, Field, FieldRef};
-use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{ScalarValue, internal_err};
 use datafusion::error::Result;
 use datafusion::execution::FunctionRegistry;
+use datafusion::logical_expr::expr::Cast;
 use datafusion::logical_expr::{
     ColumnarValue, Expr, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
     ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion::prelude::SessionContext;
 use snowmock_sql::SET_CELL;
+
+use crate::ltz::{input_schema, map_named};
+use crate::typing::TypeOf as _;
 
 /// The function to register in every engine session.
 pub(crate) fn function() -> ScalarUDF {
@@ -98,6 +102,31 @@ impl ScalarUDFImpl for SetCell {
         }
         value.cast_to(args.return_field.data_type(), None)
     }
+}
+
+/// `plan`, as planned with marks, without them: what comes after works on the
+/// columns themselves. A marked column that became a `FLOAT` is cast to one.
+pub(crate) fn strip(plan: LogicalPlan) -> Result<LogicalPlan> {
+    plan.transform_up_with_subqueries(|node| {
+        let schema = input_schema(&node)?;
+        map_named(node, |e| {
+            e.transform_up(|e| {
+                let Some((value, _)) = marked(&e) else {
+                    return Ok(Transformed::no(e));
+                };
+                if matches!(e, Expr::Alias(_)) {
+                    return Ok(Transformed::no(e));
+                }
+                let (ty, to) = (value.type_of(&schema)?, e.type_of(&schema)?);
+                Ok(Transformed::yes(if ty == to {
+                    value.clone()
+                } else {
+                    Expr::Cast(Cast::new(Box::new(value.clone()), to))
+                }))
+            })
+        })
+    })
+    .map(|t| t.data)
 }
 
 /// The value and the number of `expr`, if it is a marked column.

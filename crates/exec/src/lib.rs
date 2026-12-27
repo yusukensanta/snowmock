@@ -1383,7 +1383,8 @@ async fn plan(
         break (state, plan);
     };
     state.execution_props_mut().query_execution_start_time = start;
-    let plan = scalar_subqueries::check(plan)
+    let plan = set_cells::strip(plan)
+        .and_then(scalar_subqueries::check)
         .and_then(concat::joined)
         .and_then(collecting::prepare)
         .and_then(stored_paths::mark)

@@ -53,7 +53,6 @@ use crate::arith::{Fixed, MAX_PRECISION, Operand, operand, string_literal};
 use crate::iff;
 use crate::iff::sf;
 use crate::ltz::{input_schema, map_named};
-use crate::set_cells;
 
 /// `union` with each number column cast to the type Snowflake gives it, and
 /// its other columns' types settled.
@@ -282,16 +281,6 @@ fn original(plan: &LogicalPlan, i: usize) -> (Expr, &DFSchema) {
         let expr = match expr {
             Expr::Alias(alias) => alias.expr.as_ref(),
             other => other,
-        };
-        // A marked column that keeps its type is read as what it was.
-        let expr = match set_cells::marked(expr) {
-            Some((value, _))
-                if value.type_of(p.input.schema()).ok()
-                    == Some(p.schema.field(i).data_type().clone()) =>
-            {
-                value
-            }
-            _ => expr,
         };
         return (expr.clone(), p.input.schema());
     }
