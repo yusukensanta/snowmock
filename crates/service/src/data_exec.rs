@@ -406,8 +406,12 @@ impl CatalogExec<'_> {
                 ),
             ));
         }
+        // Only if nothing changed while it was planned.
         if let Some(key) = key {
-            view_memo::insert(key);
+            let now = view_memo::shape(self.store, view, name);
+            if now.is_some_and(|shape| memo_key(&declared, &shape) == key) {
+                view_memo::insert(key);
+            }
         }
         Ok(())
     }

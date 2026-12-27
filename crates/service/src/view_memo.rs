@@ -44,7 +44,10 @@ pub(crate) fn shape(
     name: &Full,
 ) -> Option<String> {
     let mut out = String::new();
-    write(store, view, name, 0, &mut out)?;
+    // Each view once: views that share what they read would else be walked
+    // again for every way to it.
+    let mut written = HashSet::new();
+    write(store, view, name, &mut written, 0, &mut out)?;
     Some(out)
 }
 
@@ -52,6 +55,7 @@ fn write(
     store: &dyn MetadataStore,
     view: &CatalogObject,
     name: &Full,
+    written: &mut HashSet<Full>,
     depth: usize,
     out: &mut String,
 ) -> Option<()> {
@@ -60,6 +64,7 @@ fn write(
     if depth > DEEPEST || !query.reads_only_relations() {
         return None;
     }
+    written.insert(name.clone());
     let _ = writeln!(out, "view {name:?} {definition:?}");
     for read in query.tables() {
         let full = views::within([&name[0], &name[1]], &read);
@@ -69,9 +74,12 @@ fn write(
                 let columns: Vec<&str> = table.columns.iter().map(|c| c.name.as_str()).collect();
                 let _ = writeln!(out, "table {full:?} {columns:?}");
             }
+            None if written.contains(&full) => {
+                let _ = writeln!(out, "again {full:?}");
+            }
             None => {
                 let inner = views::object(store, &full).ok()??;
-                write(store, &inner, &full, depth + 1, out)?;
+                write(store, &inner, &full, written, depth + 1, out)?;
             }
         }
     }

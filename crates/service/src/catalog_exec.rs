@@ -1216,8 +1216,10 @@ impl CatalogExec<'_> {
             return Ok(());
         };
         // The view gives these columns, which the first read needn't find out.
-        if let Some(shape) = &shape {
-            crate::view_memo::insert(crate::data_exec::memo_key(&columns, shape));
+        if let Some(shape) = shape
+            && crate::view_memo::shape(self.store, &view, &full).as_ref() == Some(&shape)
+        {
+            crate::view_memo::insert(crate::data_exec::memo_key(&columns, &shape));
         }
         let _alone = sequence::hold();
         // Unless the view was replaced or changed meanwhile.
