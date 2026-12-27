@@ -167,3 +167,34 @@ fn a_constant_is_of_its_type() {
         assert!(rows.is_ok(), "{condition}: {rows:?}");
     }
 }
+
+/// `NVL` of two NULLs without a type has none either, as `COALESCE`: it was a
+/// `BOOLEAN` (#1009; Snowflake's `SYSTEM$TYPEOF` is `NULL[LOB]` for both).
+#[test]
+fn nvl_of_two_nulls_has_no_type() {
+    let service = snowmock_service::Service::new(std::sync::Arc::new(
+        snowmock_core::VirtualClock::starting_at(snowmock_core::Timestamp::from_micros(0)),
+    ));
+    let credentials = snowmock_service::Credentials {
+        account: Some("acme".into()),
+        user: Some("tester".into()),
+    };
+    let context = snowmock_service::RequestedContext::default();
+    let token = service.login(&credentials, &context).unwrap().session_token;
+    let run = |sql: &str| {
+        let out = service.execute(&token, sql);
+        out.unwrap_or_else(|e| panic!("{sql}: {}", e.error))
+    };
+    let none = run("select coalesce(null, null)").columns[0].ty;
+    for sql in [
+        "select nvl(null, null)",
+        "select ifnull(null, null)",
+        "select nvl(a, b) from (select null a, null b)",
+        "select nvl(nvl(null, null), ifnull(null, null))",
+    ] {
+        assert_eq!(run(sql).columns[0].ty, none, "{sql}");
+    }
+    // As a boolean it took no other value.
+    let out = run("select nvl(nvl(null, null), 'a'), ifnull(ifnull(null, null), 2)");
+    assert_eq!(out.rows[0][0], snowmock_core::Value::text("a"));
+}
