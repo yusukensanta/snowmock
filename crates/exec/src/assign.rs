@@ -17,7 +17,9 @@ use snowmock_core::{SfError, SfResult, SfType};
 
 use crate::session_formats::{OWN_TEXT, Storing};
 use crate::timestamp_tz::{cut_column, is_timestamp_tz};
-use crate::{ColumnSpec, StatementTime, cast, engine_error, now, sf_type_of, sized, variant};
+use crate::{
+    ColumnSpec, StatementTime, cast, detect, engine_error, now, sf_type_of, sized, variant,
+};
 
 /// The table that a statement writes to.
 #[derive(Debug, Clone, Default)]
@@ -265,15 +267,17 @@ fn shown(values: &ArrayRef, i: usize) -> String {
         .unwrap_or_default()
 }
 
-/// Snowflake's error for the first of `values` that `convert` fails on.
+/// Snowflake's error for the first of `values` that `convert` fails on, but
+/// `SNOWMOCK-0001` for a timestamp that Snowflake has and the engine doesn't.
 fn conversion_error(
     column: &ColumnSpec,
     values: &ArrayRef,
-    convert: impl Fn(&ArrayRef) -> bool,
+    convert: impl Fn(&ArrayRef) -> datafusion::error::Result<ArrayRef>,
 ) -> SfError {
-    let at = (0..values.len())
-        .find(|&i| values.is_valid(i) && !convert(&values.slice(i, 1)))
-        .unwrap_or(0);
+    let (at, cause) = (0..values.len())
+        .filter(|&i| values.is_valid(i))
+        .find_map(|i| Some((i, convert(&values.slice(i, 1)).err()?)))
+        .map_or((0, None), |(at, cause)| (at, Some(engine_error(&cause))));
     let sample = shown(values, at);
     let not_recognized = |code: &str, state: &str, what: &str| {
         SfError::new(code, state, format!("{what} '{sample}' is not recognized"))
@@ -283,7 +287,17 @@ fn conversion_error(
         SfType::Date => return not_recognized("100040", "22007", "Date"),
         SfType::Time { .. } => return not_recognized("100108", "22007", "Time"),
         SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. } => {
-            return not_recognized("100035", "22007", "Timestamp");
+            // A date or a timestamp fails for nothing else.
+            if values.data_type().is_temporal() {
+                return detect::far_timestamp(Some(&sample));
+            }
+            return match cause {
+                Some(cause) if detect::is_far_timestamp(&cause) => {
+                    detect::far_timestamp(Some(&sample))
+                }
+                Some(cause) if cause.code.starts_with("SNOWMOCK") => cause,
+                _ => not_recognized("100035", "22007", "Timestamp"),
+            };
         }
         SfType::Number { precision, scale } => (precision, scale),
         _ => return cast::numeric_not_recognized(&sample),
@@ -417,8 +431,7 @@ impl Target {
                 // An output format that isn't supported.
                 return self.failed(column, engine_error(&e));
             }
-            let error =
-                conversion_error(column, from, |one| storing.convert(one, field, to).is_ok());
+            let error = conversion_error(column, from, |one| storing.convert(one, field, to));
             self.failed(column, error)
         })?;
         if let SfType::Varchar { length } = column.ty
@@ -480,7 +493,8 @@ pub struct Refused {
 /// error leaves out. A semi-structured column isn't checked but for NULL.
 ///
 /// # Errors
-/// An unknown time zone in `time`, whose formats the texts are read in.
+/// An unknown time zone in `time`, whose formats the texts are read in, and
+/// `SNOWMOCK-0001` for a text that Snowflake stores and snowmock can't.
 pub fn refused(
     column: &ColumnSpec,
     values: &[Option<String>],
@@ -509,6 +523,10 @@ pub fn refused(
                     parts.push((start, half));
                 }
             } else if let Err(error) = target.stored(0, to, (&text, &part), false, &storing) {
+                // What snowmock can't do is no error of the file.
+                if error.code.starts_with("SNOWMOCK") {
+                    return Err(error);
+                }
                 found.push(Refused {
                     row: start,
                     error: in_copy(column, error),

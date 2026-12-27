@@ -1093,7 +1093,7 @@ impl Target {
 
     /// `moments` as values of this kind, with wall clocks in `tz`.
     fn array(self, moments: &[Option<Moment>], tz: Tz, try_: bool) -> Result<ArrayRef> {
-        let far = || sf(SfError::not_supported("a timestamp this far from 1970"));
+        let far = || sf(detect::far_timestamp(None));
         let mut offsets = Vec::with_capacity(moments.len());
         let mut nanos = Vec::with_capacity(moments.len());
         for moment in moments {
@@ -1247,7 +1247,7 @@ impl ScalarUDFImpl for Epoch {
                     (n / excess)
                         .checked_mul(factor)
                         .and_then(|nanos| i64::try_from(nanos).ok())
-                        .ok_or_else(|| sf(SfError::not_supported("a timestamp this far from 1970")))
+                        .ok_or_else(|| sf(detect::far_timestamp(None)))
                 })
                 .transpose()
             })
