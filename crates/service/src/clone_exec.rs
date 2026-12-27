@@ -16,6 +16,7 @@ use snowmock_core::{SfError, SfResult, Timestamp};
 use snowmock_sql::{Compiled, ContainerClone, ObjectClone};
 
 use crate::catalog_exec::{CatalogExec, Output};
+use crate::get_ddl_objects::referred;
 use crate::info_schema::no_privileges;
 use crate::temporary::is_temporary;
 
@@ -309,6 +310,25 @@ impl CatalogExec<'_> {
                 if ty.storage_name() != "STAGE" || object.properties.contains_key("URL") {
                     objects.insert(object.key.clone(), object);
                 }
+            }
+        }
+        // A stream's source has to be cloned with it, unless it is outside:
+        // what Snowflake does otherwise isn't recorded.
+        let cloned = |source: &str| {
+            tables.iter().any(|(t, _)| t.name == source)
+                || objects.keys().any(|k| k.kind == "VIEW" && k.name == source)
+        };
+        for stream in objects.values().filter(|o| o.key.kind == "STREAM") {
+            let source = referred(stream).ok();
+            let stays = source.is_none_or(|names| {
+                names
+                    .iter()
+                    .any(|&[d, s, n]| d == database && s == name && !cloned(n))
+            });
+            if stays {
+                return Err(refused(
+                    "a schema with a stream on what isn't cloned with it",
+                ));
             }
         }
         Ok(Contents {

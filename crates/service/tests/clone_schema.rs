@@ -343,6 +343,20 @@ fn tasks_streams_and_tags_are_cloned() {
     );
 }
 
+/// What Snowflake does with a stream whose source stays behind isn't recorded.
+#[test]
+fn a_stream_on_what_stays_behind_is_refused() {
+    let s = source();
+    s.run("create temporary table d.a.tmp (a int)");
+    s.run("create stream d.a.of_tmp on table d.a.tmp");
+    assert_eq!(s.code("create schema d.b clone d.a"), "SNOWMOCK-0001");
+    s.run("drop stream d.a.of_tmp");
+    s.run("create stage d.a.files");
+    s.run("create stream d.a.of_files on stage d.a.files");
+    assert_eq!(s.code("create schema d.b clone d.a"), "SNOWMOCK-0001");
+    assert_eq!(s.cells("show schemas in database d", &["name"]).len(), 3);
+}
+
 /// A table is found again by the time it was made, so the tables of one clone
 /// can't share it: rows would move to another of them.
 #[test]
