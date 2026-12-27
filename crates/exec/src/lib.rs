@@ -139,6 +139,7 @@ mod type_of;
 mod typed_texts;
 mod typing;
 mod tz_compare;
+mod tz_sets;
 mod ungrouped;
 mod unions;
 mod unique_keys;
@@ -1394,6 +1395,7 @@ async fn plan(
         .and_then(typed_texts::rewrite)
         .and_then(tuple_in::rewrite)
         .and_then(shift::rewrite)
+        .and_then(|p| tz_sets::rewrite(p, &time.time_zone))
         .and_then(format_funcs::from_numbers)
         .and_then(format_funcs::with_scales)
         .and_then(literal::with_lengths)
