@@ -242,6 +242,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 - With a format, the call is `snowmock_parse_number` (`number_format.rs`), which reads the format of each row.
 - The engine compares more types than that, and answers: a date with a number gave `FALSE`. `comparisons.rs` checks each comparison while it is planned, and once more before the engine adds its casts. It looks at columns, constants, casts and calls; a side that is arithmetic or a `CASE` is left to the engine.
 - `snowmock-exec` (`cast.rs`) reads a failed cast's Arrow error text back into Snowflake's code, SQLSTATE and message.
+- **`TO_CHAR` of a `FLOAT` with a format** (recorded 2026-12-27, #762) writes its 16 significant digits as those of a `NUMBER`: `TO_CHAR(100::FLOAT/7, '00.00000000000000000000')` is `' 14.28571428571429000000'`. A zero keeps its sign (`'  -0'`), `NaN`, the infinities and a value too large for the format are `#`s, and `TM9` writes `NAN`, `INF` and `-INF`. With `TM9`, snowmock refuses a value of 39 digits or more, or with more than 37 places (`SNOWMOCK-0001`).
 
 ## Differences
 
@@ -297,7 +298,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - the source counts as `{not null}` only for a constant the engine folded, and `{nullable}` otherwise.
   - a cast whose scaling overflows 38 digits (`99999999999999999999999999999999999999::NUMBER(38,1)`) shows the source value and `SB16`; the text there is recorded from the engine, not from Snowflake (#176).
 - A recursive CTE's string or binary column is as long as the longer of the anchor's and the step's, `VARCHAR(134217728)` when the step makes it longer than the anchor (`s || 'b'`). A step with no length of its own in the engine (any string function but the ones that carry one, such as `UPPER(s)`) counts as growing, so `LEFT(s, 2)` is `VARCHAR(134217728)` where Snowflake has the anchor's length; a conditional or `COALESCE` over the CTE's own column is typed before the column has its length, so it reports `VARCHAR(16777216)` (#165).
-- `GREATEST` and `LEAST` cast their arguments before they look for a NULL, so `GREATEST(1, 'x', NULL)` fails with `100038` where Snowflake returns NULL. Their number precision also differs from Snowflake's (#291).
+- The number precision of `GREATEST` and `LEAST` differs from Snowflake's for integer literals (#291).
 - A string function with no length rule above (`ARRAY_TO_STRING`, for example) reports the engine's `VARCHAR(16777216)`, whatever Snowflake derives for it.
 - Of the hashes and encodings, `MD5_NUMBER` is an unknown function (`002139`) as on Snowflake. `TO_VARCHAR` and `TO_CHAR` of a binary value take no format (`'hex'`, `'base64'`, `'utf-8'`), and `TO_BINARY` without one reads by `BINARY_INPUT_FORMAT`. `INSERT` with a position of 38 digits gives a result or `SNOWMOCK-0001`, where Snowflake fails with `100046`. `HEX_ENCODE(u, 256)` with a case from a column is `100045` where Snowflake has `100046`. Messages about the number of arguments name the function alone, and `CHAR` is `CHR` there.
 - `LEFT`, `RIGHT`, `REVERSE`, `LPAD`, `RPAD`, `REPEAT` and `SUBSTR` fail with `SNOWMOCK-0001` when the results of one batch of rows are longer than 2 GB together (#489). So does a constant that the engine writes out for each row, as in `SELECT DISTINCT i, REPEAT('a', 8000000) FROM t` with 300 rows (#497).
@@ -339,7 +340,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - `GROUPING(TO_CHAR(…))` fails with a plain `GROUP BY`, as with other functions that give text; with `ROLLUP` and `CUBE` it works.
   - An offset of a day or more, such as `+99`, is kept as on Snowflake, but the Python connector can't show it.
   - The call in the messages of `001007` is as the engine prints it.
-- Of the number formats, what isn't recorded is `SNOWMOCK-0001`: text or punctuation between the digits (`'99-99'`, `'9 9'`), `$` before `S` or `MI`, a sign beside a literal, a literal in another case than the text's, a separator first or after the point, and other punctuation. `TO_CHAR` writes a `NUMBER` in a narrower set: `FLOAT` values, `X`, `TME`, `EEEE`, a format without a digit before the point, and `FM` anywhere but at the start (literals apart) are `SNOWMOCK-0001` too.
+- Of the number formats, what isn't recorded is `SNOWMOCK-0001`: text or punctuation between the digits (`'99-99'`, `'9 9'`), `$` before `S` or `MI`, a sign beside a literal, a literal in another case than the text's, a separator first or after the point, and other punctuation. `TO_CHAR` writes a `NUMBER` or `FLOAT` in a narrower set: `X`, `TME`, `EEEE`, a format without a digit before the point, and `FM` anywhere but at the start (literals apart) are `SNOWMOCK-0001` too.
 - Of `TO_NUMBER`, `TO_DOUBLE` and the `TRY_` forms (#650): a precision of 0 is `SNOWMOCK-0001`. The messages of `001007`, `001015` and `001016` show an expression as the engine prints it.
 - A filter on a `FLOAT` column cast to `NUMBER` reads every micro-partition: the statistics would be rounded as the engine rounds, which isn't Snowflake's way.
 - `'1e40'::NUMBER` is `100039`, where Snowflake has `100038`.

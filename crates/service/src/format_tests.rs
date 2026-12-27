@@ -453,12 +453,6 @@ const ERRORS: &[(&str, &str, &str, &str)] = &[
         "0A000",
         "",
     ),
-    (
-        "to_char(12.5::float,'999.99')",
-        "SNOWMOCK-0001",
-        "0A000",
-        "",
-    ),
     ("to_timestamp(1.5, 3)", "SNOWMOCK-0001", "0A000", ""),
     (
         "try_to_timestamp('2024-01-01'::date)",
