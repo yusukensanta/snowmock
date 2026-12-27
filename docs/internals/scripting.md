@@ -114,7 +114,7 @@ References: [CALL](https://docs.snowflake.com/en/sql-reference/sql/call), [Store
 - The value of a `VARIANT` variable is its JSON, so a date in it is a string.
 - **`PUT` and `GET` in a text** are `SNOWMOCK-0001`. A driver transfers the files itself when it sees such a statement, and it doesn't see this one. What Snowflake answers outside a block isn't recorded; in one it is `090236`, as here.
 - `CONTINUE` in a `REPEAT` whose condition isn't met is an internal error on Snowflake (`000603`) and works here.
-- **A variable without a type that starts with a row's value**: `LET y := r.a + 1` is a `NUMBER(38,0)` whatever `r.a` is, as on Snowflake. A first value that has the type of the column itself (`COALESCE(r.a, 0)`, `CASE … THEN r.a END`) is `SNOWMOCK-0001`; Snowflake infers a type for some of them and has an error for others (`092228`). With a date in `r.a` the variable is a date here; on Snowflake it can only be returned, and fails elsewhere (`100038`).
+- **A variable without a type that starts with a row's value**: `LET y := r.a + 1` is a `NUMBER(38,0)` whatever `r.a` is, and `COALESCE(r.a, 0)` too, as on Snowflake: the other values give the type, and with none (`COALESCE(r.a, r.b)`) it is `092228`. With a date in `r.a`, `r.a + 1` is a date here; on Snowflake it can only be returned, and fails elsewhere (`100038`).
 - `RESULTSET`s and cursors that a `LET` made can't be read in a handler of their block either.
 - **`BREAK` or `CONTINUE` in a handler with `CONTINUE`** that leaves a loop around the handler is an internal error on Snowflake (`000603`) and `SNOWMOCK-0001` here, before the block runs.
 - `FOR … IN REVERSE` with a bound that isn't whole is `SNOWMOCK-0001`; it isn't recorded.
