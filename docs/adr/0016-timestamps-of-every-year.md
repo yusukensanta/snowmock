@@ -135,6 +135,8 @@ Three guards, of which the first two were tried and left `ts::BINARY` and `OCTET
 2. An analyzer rule refuses each cast of a timestamp to bytes, which is what the engine adds.
 3. A list of the functions that take a timestamp; any other is `SNOWMOCK-0001`. `VARIANT` has such a list (ADR 0012). It covers the two that were left, and functions that the engine adds in an upgrade.
 
+The engine holds a `UUID` as the same type, so `x::UUID` would have been a timestamp. Step 2 refuses the type where the engine reads its name (`typing::Refused`).
+
 A second risk is a cast that the engine does today and nobody replaces. That is an error, not a wrong value, and the existing tests find the common ones.
 
 ## Steps
