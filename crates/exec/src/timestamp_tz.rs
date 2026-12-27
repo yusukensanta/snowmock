@@ -18,7 +18,8 @@
 //!
 //! The value is cut to `n` fractional digits, as for the other timestamp types
 //! ([`crate::timestamp_scale`]). A string that is not a timestamp fails with
-//! `100035`, or is NULL under `TRY_CAST`.
+//! `100035`, and one that the engine can't hold with `SNOWMOCK-0001`. Both are
+//! NULL under `TRY_CAST`.
 //!
 //! Comparisons take such a value by its instant ([`crate::tz_compare`]). Most
 //! other functions do not take it yet.
@@ -219,6 +220,9 @@ fn read(array: &ArrayRef, try_: bool, tz: Tz) -> Result<(TimestampNanosecondArra
                         instants.append_null();
                         offsets.append_null();
                     }
+                    None if detect::timestamp(text.value(i)).is_some() => {
+                        return Err(sf(detect::far_timestamp(Some(text.value(i)))));
+                    }
                     None => {
                         return Err(sf(SfError::new(
                             "100035",
@@ -245,8 +249,7 @@ fn read(array: &ArrayRef, try_: bool, tz: Tz) -> Result<(TimestampNanosecondArra
                 ..CastOptions::default()
             };
             let ns_type = DataType::Timestamp(TimeUnit::Nanosecond, None);
-            let ns = cast_with_options(array, &ns_type, &options)
-                .map_err(|_| sf(SfError::not_supported("a timestamp this far from 1970")))?;
+            let ns = cast_with_options(array, &ns_type, &options).map_err(|_| ltz::overflow())?;
             let ns = ns.as_primitive::<TimestampNanosecondType>();
             let mut instants = TimestampNanosecondBuilder::with_capacity(ns.len());
             let mut offsets = Int16Builder::with_capacity(ns.len());
@@ -271,7 +274,7 @@ fn read(array: &ArrayRef, try_: bool, tz: Tz) -> Result<(TimestampNanosecondArra
                         offsets.append_null();
                     }
                     None => {
-                        return Err(sf(SfError::not_supported("a timestamp this far from 1970")));
+                        return Err(ltz::overflow());
                     }
                 }
             }

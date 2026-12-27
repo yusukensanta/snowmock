@@ -1503,7 +1503,8 @@ fn converts_to(code: &str, ty: SfType) -> bool {
         "100040" => ty == SfType::Date,
         "100108" => matches!(ty, SfType::Time { .. }),
         "100115" | "100145" => matches!(ty, SfType::Binary { .. }),
-        "100035" => matches!(
+        // One that the engine can't hold.
+        code if code == "100035" || code.starts_with("SNOWMOCK") => matches!(
             ty,
             SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. }
         ),

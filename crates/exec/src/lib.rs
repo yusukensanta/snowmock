@@ -193,6 +193,7 @@ use tokio::runtime::Handle;
 
 pub use assign::{Refused, Target, refused};
 pub use block_function::BlockFunctions;
+pub use detect::is_far_timestamp;
 pub use held::{HeldColumn, HeldTable};
 pub use insert_multi::{HeldRows, IntoTarget, IntoWritten};
 pub use merge::{Merge, MergeAction, Merged};

@@ -21,7 +21,7 @@ use snowmock_core::types::{MAX_BINARY_LENGTH, MAX_VARCHAR_LENGTH};
 use snowmock_core::{Ident, SfError, SfResult, SfType, Value};
 use snowmock_exec::{
     ColumnSpec, Inserted, Planning, Refused, ResultColumn, ScanStats, StatementTime, TableInput,
-    Target, stack_for,
+    Target, is_far_timestamp, stack_for,
 };
 use snowmock_sql::{
     BindLiteral, Compiled, ContextFunction, ObjName, SessionCalls, SqlQuery, VariableRef, is_large,
@@ -1377,7 +1377,8 @@ impl CatalogExec<'_> {
                 match insert(typed, positions, tables) {
                     Err(own)
                         if matches!(own.code.as_str(), "002023" | "001010")
-                            || (is_conversion(&error) && is_conversion(&own)) =>
+                            || ((is_conversion(&error) || is_far_timestamp(&error))
+                                && is_conversion(&own)) =>
                     {
                         own
                     }
