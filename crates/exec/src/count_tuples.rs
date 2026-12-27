@@ -12,9 +12,11 @@ use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::error::Result;
 use datafusion::functions::core::expr_fn::named_struct;
 use datafusion::functions::math::expr_fn::isnan;
+use datafusion::logical_expr::expr::Cast;
 use datafusion::logical_expr::{Expr, LogicalPlan, lit, when};
 
-use crate::ltz::map_named;
+use crate::ltz::{ltz_type, map_named};
+use crate::timestamp_tz::is_timestamp_tz;
 
 /// `plan` with each such count over one argument, and its floats as Snowflake
 /// tells them apart.
@@ -46,8 +48,18 @@ fn one_argument(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         return unchanged(call);
     }
     let types = call.params.args.iter().map(|a| a.type_of(schema));
-    let types = types.collect::<Result<Vec<_>>>()?;
+    let mut types = types.collect::<Result<Vec<_>>>()?;
     let one = types.len() == 1;
+    // A `TIMESTAMP_TZ` counts by its instant (recorded 2026-12-27, #918). One
+    // argument alone is read so by `tz_compare`.
+    if !one {
+        for (arg, ty) in call.params.args.iter_mut().zip(&mut types) {
+            if is_timestamp_tz(ty) {
+                *ty = ltz_type();
+                *arg = Expr::Cast(Cast::new(Box::new(std::mem::take(arg)), ltz_type()));
+            }
+        }
+    }
     let floats = types.iter().any(DataType::is_floating);
     // A `TIMESTAMP_TZ` is a struct, whose offsets would tell instants apart. An
     // argument that changes each time it is read can't be read twice.

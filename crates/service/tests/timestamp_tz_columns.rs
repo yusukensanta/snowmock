@@ -937,3 +937,23 @@ fn lag_and_lead_give_a_timestamp_tz() {
         assert_eq!(s.rows(&text), expected, "{call}");
     }
 }
+
+/// `COUNT(DISTINCT a, b)` with a `TIMESTAMP_TZ` counts its instants (recorded 2026-12-27,
+/// #918).
+#[test]
+fn distinct_tuples_count_instants() {
+    let s = Session::new(&[
+        "create table c (g int, id int, tz timestamp_tz, v varchar)",
+        "insert into c select column1, column2, column3::timestamp_tz, column4 from values (1,1,'2024-01-02 03:00:00 +0100','a'), (1,1,'2024-01-02 02:00:00 +0000','a'), (1,1,'2024-01-02 03:00:00 +0000','a'), (1,2,'2024-01-02 02:00:00 +0000','b'), (2,null,'2024-01-02 02:00:00 +0000','c'), (2,3,null,'c')",
+    ]);
+    s.check(&[
+        ("select count(distinct id, tz) from c", "3"),
+        ("select count(distinct tz, tz) from c", "2"),
+        ("select count(distinct v, tz) from c", "4"),
+        ("select count(distinct id, tz) from c where false", "0"),
+        (
+            "select g, count(distinct id, tz), count(*) from c group by g order by g",
+            "1 3 4; 2 0 2",
+        ),
+    ]);
+}
