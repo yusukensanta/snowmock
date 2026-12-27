@@ -21,6 +21,9 @@ confidence-threshold = 0.9
 exceptions = [
   # Public-domain dedication; reached through Arrow (ahash -> const-random). #61
   { crate = "tiny-keccak", allow = ["CC0-1.0"] },
+  # bzip2's own permissive licence, on its port to Rust (`bzip2`, for staged
+  # files compressed with BZ2). #408
+  { crate = "libbz2-rs-sys", allow = ["bzip2-1.0.6"] },
 ]
 
 [bans]
