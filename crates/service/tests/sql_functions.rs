@@ -543,13 +543,9 @@ fn a_table_function_can_start_with_a_query_in_brackets() {
         "create function br2(n int) returns table (x int) \
          as '((select n)) union (select 1) order by 1 desc limit 1'",
     ]);
-    let number = |n: i128| Value::Number {
-        unscaled: n,
-        scale: 0,
-    };
     assert_eq!(
         session.rows("select x from table(br(1)) order by x"),
-        [[number(1)], [number(2)]]
+        ["1", "2"]
     );
-    assert_eq!(session.rows("select x from table(br2(5))"), [[number(5)]]);
+    assert_eq!(session.rows("select x from table(br2(5))"), ["5"]);
 }
