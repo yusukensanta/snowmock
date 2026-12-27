@@ -423,7 +423,7 @@ fn what_is_refused() {
     }
     check(&s, "'table', null", "NULL");
     // What a schema holds and can't be written makes the whole of it refused.
-    run(&s, "create task k as select 1");
+    run(&s, "create tag k");
     let err = ddl(&s, "'schema', 's'").unwrap_err();
-    assert!(err.message.contains("TASK"), "{}", err.message);
+    assert!(err.message.contains("TAG"), "{}", err.message);
 }
