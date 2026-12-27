@@ -13,8 +13,8 @@ use crate::walk::{Visit, VisitMut};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, Join, JoinConstraint,
-    JoinOperator, Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins,
-    UpdateTableFromKind, Visitor,
+    JoinOperator, MergeClauseKind, Select, SelectItem, SetExpr, Statement, TableFactor,
+    TableWithJoins, UpdateTableFromKind, Visitor,
 };
 use sqlparser::tokenizer::Location;
 
@@ -257,12 +257,19 @@ fn calls(tables: &TableWithJoins) -> bool {
 impl Visitor for Check {
     type Break = SfError;
 
-    /// A `MERGE` can read its source twice, and each reading would take values
-    /// of its own.
+    /// With a `WHEN NOT MATCHED` clause a `MERGE` can read its source twice, and each
+    /// reading would take values of its own. Snowflake can't read the columns of
+    /// such a source there (`000904`, recorded 2026-12-27).
     fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<SfError> {
         match statement {
-            Statement::Merge(merge) if call_of(&merge.source).is_some() => {
-                refuse("TABLE(GETNEXTVAL(…)) as a source of MERGE")
+            Statement::Merge(merge)
+                if call_of(&merge.source).is_some()
+                    && merge
+                        .clauses
+                        .iter()
+                        .any(|c| c.clause_kind != MergeClauseKind::Matched) =>
+            {
+                refuse("TABLE(GETNEXTVAL(…)) as a source of a MERGE with WHEN NOT MATCHED")
             }
             Statement::Update(update) => match &update.from {
                 Some(
@@ -318,6 +325,38 @@ pub(crate) fn among(tables: &[TableWithJoins]) -> bool {
     tables.iter().any(|tables| {
         calls(tables) || holds(&tables.relation) || tables.joins.iter().any(|j| holds(&j.relation))
     })
+}
+
+/// `factor` as `(SELECT * FROM factor)` under its name, if it is the function: what a
+/// `MERGE` can have as its source.
+pub(crate) fn as_subquery(factor: &TableFactor) -> SfResult<Option<TableFactor>> {
+    if call_of(factor).is_none() {
+        return Ok(None);
+    }
+    let alias = match factor {
+        TableFactor::Table { alias, .. }
+        | TableFactor::Function { alias, .. }
+        | TableFactor::TableFunction { alias, .. } => alias.clone(),
+        _ => None,
+    };
+    let text = format!("SELECT * FROM (SELECT * FROM {factor}) AS getnextval");
+    let Some(Statement::Query(query)) = crate::limits::parse(&text)?.pop() else {
+        return Err(SfError::internal("the subquery of a GETNEXTVAL"));
+    };
+    let SetExpr::Select(mut select) = *query.body else {
+        return Err(SfError::internal("the subquery of a GETNEXTVAL"));
+    };
+    let Some(mut subquery) = select.from.pop().map(|from| from.relation) else {
+        return Err(SfError::internal("the subquery of a GETNEXTVAL"));
+    };
+    if let TableFactor::Derived { alias: of, .. } = &mut subquery
+        && let Some(mut alias) = alias
+    {
+        // A list of column names stays with the function inside.
+        alias.columns.clear();
+        *of = Some(alias);
+    }
+    Ok(Some(subquery))
 }
 
 /// Puts the row of `COLUMN1` before a `FROM` that begins with the function,
