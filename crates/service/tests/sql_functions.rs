@@ -534,3 +534,31 @@ fn an_empty_aggregate_is_null_only_in_a_scalar_subquery() {
         s.check(&[(sql.as_str(), &["1|false", "2|true", "3|true"])]);
     }
 }
+
+/// A table function whose query starts with a bracket and goes on behind it (#827).
+#[test]
+fn a_table_function_can_start_with_a_query_in_brackets() {
+    let session = Session::new(&[
+        "create function br(n int) returns table (x int) as '(select n) union all (select n + 1)'",
+        "create function br2(n int) returns table (x int) \
+         as '((select n)) union (select 1) order by 1 desc limit 1'",
+        "create function alone(n int) returns table (x int) as '(select b from u where a = n)'",
+        "create function nothing(n int) returns table (x int) as '(select null as x)'",
+    ]);
+    assert_eq!(
+        session.rows("select x from table(br(1)) order by x"),
+        ["1", "2"]
+    );
+    assert_eq!(session.rows("select x from table(br2(5))"), ["5"]);
+    // One query in brackets alone is read as before.
+    assert_eq!(
+        session.rows("select f.x from t, table(alone(t.a)) f order by f.x"),
+        ["100", "200", "201"]
+    );
+    assert_eq!(session.rows("select x from table(nothing(1))"), ["-"]);
+    // Two queries are none, wherever that is told.
+    let two = "create function two() returns table (x int) as '(select 1); (select 2)'";
+    let made = session.0.execute(&session.1, two);
+    let called = session.0.execute(&session.1, "select x from table(two())");
+    assert!(made.is_err() || called.is_err());
+}
