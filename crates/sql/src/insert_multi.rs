@@ -275,7 +275,9 @@ impl Names {
             return Ok(());
         }
         let plain = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || "_$".contains(c);
-        let quoted = self.first.starts_with(|c: char| c.is_ascii_digit() || c == '$')
+        let quoted = self
+            .first
+            .starts_with(|c: char| c.is_ascii_digit() || c == '$')
             || !self.first.chars().all(plain);
         let first = if quoted {
             format!("\"{}\"", self.first.replace('"', "\"\""))
@@ -285,7 +287,9 @@ impl Names {
         Err(SfError::new(
             "000979",
             "42601",
-            format!("SQL compilation error:\n[\"values\".{first}] is not a valid group by expression"),
+            format!(
+                "SQL compilation error:\n[\"values\".{first}] is not a valid group by expression"
+            ),
         ))
     }
 
@@ -419,7 +423,10 @@ impl MultiInsert {
             texts: vec!["1 AS \"__SNOWMOCK_ONE\"".to_string()],
             constants: Vec::new(),
         };
-        let values = self.intos.iter().flat_map(|i| i.values.iter().flatten().flatten());
+        let values = self
+            .intos
+            .iter()
+            .flat_map(|i| i.values.iter().flatten().flatten());
         let exprs: Vec<&Expr> = self.conditions.iter().chain(values).collect();
         let mut resolved = Vec::with_capacity(exprs.len());
         for expr in &exprs {
