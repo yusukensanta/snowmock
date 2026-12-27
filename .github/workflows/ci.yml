@@ -484,6 +484,33 @@ jobs:
           docker run -d --name snowmock -p 8080:8080 ghcr.io/yusukensanta/snowmock:dev
           for _ in $(seq 1 30); do curl -fsS localhost:8080/healthz && exit 0; sleep 1; done
           docker logs snowmock; exit 1
+      - name: A new named volume keeps the data over a restart
+        run: |
+          set -euo pipefail
+          healthy() {
+            for _ in $(seq 1 30); do curl -fsS localhost:8080/healthz > /dev/null && return; sleep 1; done
+            docker logs snowmock; return 1
+          }
+          # Prints the first value of the result, and fails if the statement does.
+          sql() {
+            token=$(curl -fsS localhost:8080/session/v1/login-request \
+              -d '{"data":{"LOGIN_NAME":"ci"}}' | jq -er .data.token)
+            curl -fsS localhost:8080/queries/v1/query-request \
+              -H "Authorization: Snowflake Token=\"$token\"" \
+              -d "$(jq -n --arg sql "$1" '{sqlText: $sql}')" |
+              jq -r 'if .success then .data.rowset[0][0] else error(.message) end'
+          }
+          docker rm -f snowmock
+          docker run -d --name snowmock -p 8080:8080 -v snowmock-data:/data \
+            -e SNOWMOCK_DATA_DIR=/data ghcr.io/yusukensanta/snowmock:dev
+          healthy
+          sql 'create database d'
+          sql 'create table d.public.t (i int)'
+          sql 'insert into d.public.t values (42)'
+          docker stop snowmock
+          docker start snowmock
+          healthy
+          test "$(sql 'select i from d.public.t')" = 42
 
   # Builds every tool variant (dev, record, ci) when Docker files change, so
   # tool-version problems show up in the PR instead of at release time. The
