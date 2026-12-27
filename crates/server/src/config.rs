@@ -39,9 +39,9 @@ pub struct Config {
 
     /// Seconds to wait for open statements on Ctrl-C or SIGTERM. Those that run longer
     /// are cut off. An `INSERT`, `UPDATE`, `DELETE`, `MERGE` or `COPY INTO` on one table
-    /// then changed nothing; one that writes in several steps, such as a script, an
-    /// `INSERT` into several tables, `COPY INTO` a stage or a `CLONE` of a database, can
-    /// be half done.
+    /// then changed nothing; one that writes in several steps can be half done: a script,
+    /// an `INSERT` into several tables, `COPY INTO` a stage, the removal of files by
+    /// `REMOVE` or `PURGE = TRUE`, or a `CLONE` of a database.
     #[arg(long, env = "SNOWMOCK_SHUTDOWN_WAIT", default_value_t = 8)]
     pub shutdown_wait: u64,
 
