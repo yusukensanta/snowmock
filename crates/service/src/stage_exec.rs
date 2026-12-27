@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use snowmock_catalog::object_types::{self, ObjectType};
-use snowmock_catalog::{CatalogObject, LoadedFile, MetadataStore, ObjectKey, Table};
+use snowmock_catalog::{CatalogObject, CreateMode, LoadedFile, MetadataStore, ObjectKey, Table};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value, civil};
 use snowmock_exec::load::{self, Compression, CsvFormat, JsonFormat, ParquetFormat, ParquetRows};
 use snowmock_exec::{ColumnSpec, HeldColumn, HeldTable, SessionFormats, Texts};
@@ -206,6 +206,12 @@ fn not_found(kind: &str, name: &str) -> SfError {
         "02000",
         format!("SQL compilation error:\n{kind} '{name}' does not exist or not authorized."),
     )
+}
+
+/// The parenthesized form of a file format that is given by its name alone.
+/// Nothing in a string of stored text is an escape.
+fn named_format(name: &str) -> String {
+    format!("(FORMAT_NAME = '{name}')")
 }
 
 /// One name as a segment of a key: anything but ASCII letters, digits, `_` and
@@ -2339,6 +2345,44 @@ impl CatalogExec<'_> {
         })
     }
 
+    /// Turns a stage's `FILE_FORMAT` that names a file format without
+    /// parentheses into `(FORMAT_NAME = '...')`. The format has to exist, as
+    /// recorded.
+    pub(crate) fn name_stage_format(
+        &self,
+        properties: &mut BTreeMap<String, String>,
+    ) -> SfResult<()> {
+        let Some(text) = properties.get_mut("FILE_FORMAT") else {
+            return Ok(());
+        };
+        if text.starts_with('(') {
+            return Ok(());
+        }
+        let name = object_name(text)?;
+        let ty = Self::object_type(&["FILE", "FORMAT"])?;
+        let key = self.object_key(ty, &name, String::new(), "CREATE")?;
+        if self.store.object(&key)?.is_none() {
+            return Err(not_found("File format", &name.to_string()));
+        }
+        *text = named_format(text);
+        Ok(())
+    }
+
+    /// [`Self::name_stage_format`] for a `CREATE` of any object. IF NOT EXISTS
+    /// over a stage leaves it alone, whatever it names.
+    pub(crate) fn name_new_stage_format(
+        &self,
+        key: &ObjectKey,
+        mode: CreateMode,
+        properties: &mut BTreeMap<String, String>,
+    ) -> SfResult<()> {
+        let stage = key.kind == Self::object_type(&["STAGE"])?.storage_name();
+        if !stage || (mode == CreateMode::IfNotExists && self.store.object(key)?.is_some()) {
+            return Ok(());
+        }
+        self.name_stage_format(properties)
+    }
+
     /// The options of the file format a `COPY` reads with: the statement's
     /// `FILE_FORMAT`, or else the stage's, or else none (a CSV with the
     /// defaults). A `FORMAT_NAME` among them stands for that file format's.
@@ -2351,7 +2395,9 @@ impl CatalogExec<'_> {
                 .as_ref()
                 .and_then(|o| o.properties.get("FILE_FORMAT"))
             {
-                Some(text) => format_options(text)?,
+                Some(text) if text.starts_with('(') => format_options(text)?,
+                // A version up to v0.14.13 kept a bare name itself.
+                Some(name) => format_options(&named_format(name))?,
                 None => Vec::new(),
             },
         };
@@ -4092,6 +4138,72 @@ pub(crate) mod tests {
         f.run("create stage s5 copy_options = (purge = true)");
         f.put("PUT file:///a.csv @s5", "a.csv", "x,1\n");
         assert_eq!(f.error("COPY INTO t FROM @s5").code, "SNOWMOCK-0001");
+    }
+
+    #[test]
+    fn a_stage_takes_its_file_format_as_a_bare_name_too() {
+        let f = Fixture::new();
+        f.run("create file format ff type = csv field_delimiter = '|'");
+        f.run("create file format \"my f\" type = csv field_delimiter = '|'");
+        // Recorded for a qualified name and a string; the others by analogy.
+        for (i, written) in ["ff", "db.public.ff", "'db.public.ff'", "'ff'", "\"my f\""]
+            .iter()
+            .enumerate()
+        {
+            f.run(&format!("create stage b{i} file_format = {written}"));
+            f.put(&format!("PUT file:///a.csv @b{i}"), "a.csv", "1|a\n");
+            // One file name in every stage, which the load history knows.
+            f.run(&format!("COPY INTO t FROM @b{i} FORCE = TRUE"));
+        }
+        assert_eq!(f.texts("select count(*) from t"), [["5"]]);
+        f.run("alter stage s set file_format = ff");
+        f.put("PUT file:///a.csv @s", "a.csv", "1|a\n");
+        f.run("COPY INTO t FROM @s");
+
+        for sql in [
+            "create stage bad file_format = no_such_format",
+            "create stage bad file_format = 'no_such_format'",
+            "alter stage s set file_format = no_such_format",
+        ] {
+            let e = f.error(sql);
+            assert_eq!(
+                (e.code.as_str(), e.message.as_str()),
+                (
+                    "002003",
+                    "SQL compilation error:\nFile format 'NO_SUCH_FORMAT' does not exist or \
+                     not authorized."
+                ),
+                "{sql}"
+            );
+        }
+        assert_eq!(f.error("list @bad").code, "002003");
+        // A statement that writes nothing doesn't look for the format.
+        f.run("create stage if not exists s file_format = no_such_format");
+        f.run("alter stage if exists nope set file_format = no_such_format");
+
+        // Quotes and backslashes in a name are not escaped.
+        for name in ["o'neil", "a\\b"] {
+            f.run(&format!("create file format \"{name}\" type = csv"));
+            f.run(&format!(
+                "create or replace stage odd file_format = \"{name}\""
+            ));
+            f.put("PUT file:///a.csv @odd", "a.csv", "1,a\n");
+            f.run("COPY INTO t FROM @odd FORCE = TRUE");
+        }
+
+        // A version up to v0.14.13 kept the bare name itself.
+        let ty = object_types::by_name(&["STAGE"]).unwrap().0;
+        let key = ObjectKey {
+            kind: ty.storage_name().to_string(),
+            database: Some("DB".into()),
+            schema: Some("PUBLIC".into()),
+            name: "S".into(),
+            signature: String::new(),
+        };
+        let mut stage = f.svc.catalog.object(&key).unwrap().unwrap();
+        stage.properties.insert("FILE_FORMAT".into(), "FF".into());
+        f.svc.catalog.update_object(&key, stage).unwrap();
+        f.run("COPY INTO t FROM @s FORCE = TRUE");
     }
 
     #[test]

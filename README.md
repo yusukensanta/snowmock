@@ -201,7 +201,14 @@ Each option can be a flag or an environment variable.
 | `--log-format` | `SNOWMOCK_LOG_FORMAT` | `json` | `json` or `pretty` |
 | `--healthcheck` | | | Asks a running server's `/healthz` on `--port` and exits, for container health checks |
 
-To keep data between container runs, mount a directory that your user can write to:
+To keep data between container runs, mount a volume on `/data`:
+
+```sh
+docker run --rm -p 127.0.0.1:8080:8080 -v snowmock-data:/data -e SNOWMOCK_DATA_DIR=/data \
+  ghcr.io/yusukensanta/snowmock:latest
+```
+
+To have the files in a directory of yours, mount that and run the server as your user:
 
 ```sh
 mkdir -p snowmock-data
@@ -209,8 +216,6 @@ docker run --rm -p 127.0.0.1:8080:8080 --user "$(id -u):$(id -g)" \
   -v "$PWD/snowmock-data:/data" -e SNOWMOCK_DATA_DIR=/data \
   ghcr.io/yusukensanta/snowmock:latest
 ```
-
-The image runs as a user without root rights, so a new named volume (`-v snowmock:/data`) isn't writable and the server doesn't start (#946).
 
 `GET /healthz` answers once the server is ready.
 
