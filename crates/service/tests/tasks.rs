@@ -194,6 +194,21 @@ fn what_snowflake_refuses_changes_nothing() {
         ("c add after b,", "001003", "position 25 unexpected '<EOF>'"),
         ("c modify as", "001003", "position 22 unexpected '<EOF>'"),
         ("c modify when", "001003", "position 24 unexpected '<EOF>'"),
+        (
+            "c modify when 1 = 1 as select 99",
+            "001003",
+            "position 31 unexpected 'as'",
+        ),
+        (
+            "c modify when (1 = 1",
+            "001003",
+            "position 31 unexpected '<EOF>'",
+        ),
+        (
+            "c modify when 1 = 1)",
+            "001003",
+            "position 30 unexpected ')'",
+        ),
         ("c modify foo", "001003", "position 20 unexpected 'foo'"),
         ("c remove when 1", "001003", "position 25 unexpected '1'"),
         (

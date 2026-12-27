@@ -48,6 +48,29 @@ fn text(c: &Cursor<'_>) -> SfResult<String> {
     Ok(text.to_string())
 }
 
+/// The condition of `MODIFY WHEN`, which has to end where the statement does:
+/// an `AS` outside brackets would be read as the one before the body.
+fn condition(c: &mut Cursor<'_>) -> SfResult<String> {
+    let written = text(c)?;
+    let mut depth = 0_usize;
+    while let Some(token) = c.peek() {
+        match token {
+            Token::LParen => depth += 1,
+            Token::RParen if depth > 0 => depth -= 1,
+            Token::RParen => return Err(unexpected(c)),
+            _ if depth == 0 && c.word_at(0).as_deref() == Some("AS") => {
+                return Err(unexpected(c));
+            }
+            _ => {}
+        }
+        c.pos += 1;
+    }
+    if depth > 0 {
+        return Err(unexpected(c));
+    }
+    Ok(written)
+}
+
 /// The names of `ADD AFTER` or `REMOVE AFTER`, to the end of the statement.
 fn predecessors(c: &mut Cursor<'_>) -> SfResult<Vec<ObjName>> {
     let mut found = Vec::new();
@@ -85,7 +108,7 @@ pub(crate) fn alter(c: &mut Cursor<'_>) -> Option<SfResult<TaskAlter>> {
     Some(if c.eat(&["AS"]) {
         text(c).map(TaskAlter::ModifyBody)
     } else if c.eat(&["WHEN"]) {
-        text(c).map(TaskAlter::ModifyWhen)
+        condition(c).map(TaskAlter::ModifyWhen)
     } else {
         Err(unexpected(c))
     })
