@@ -170,3 +170,51 @@ fn a_view_without_kept_columns_is_not_refused() {
     assert_eq!(s.outcome("select * from v"), "A,B");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// What is remembered of a view is only as good as what it reads.
+#[test]
+fn a_view_read_before_is_checked_again_after_a_change() {
+    let s = Session::new();
+    s.run("create table t (a int)");
+    s.run("create view inner_v as select * from t");
+    s.run("create view v as select * from inner_v");
+    for _ in 0..2 {
+        s.run("select * from v");
+    }
+    s.run("alter table t add column b int");
+    assert_eq!(
+        s.outcome("select * from v").split(' ').next(),
+        Some("002057")
+    );
+    s.run("alter table t drop column b");
+    s.run("select * from v");
+    s.run("alter table t rename column a to z");
+    assert_eq!(
+        s.outcome("select * from v").split(' ').next(),
+        Some("002334")
+    );
+    // A new definition under it: two columns where one was.
+    s.run("create or replace view inner_v as select z, z as y from t");
+    assert_eq!(
+        s.outcome("select * from v").split(' ').next(),
+        Some("002057")
+    );
+}
+
+/// Views that read the same views are each looked at once.
+#[test]
+fn many_ways_to_one_view_are_walked_once() {
+    let s = Session::new();
+    s.run("create table t (a int)");
+    s.run("create view a0 as select a from t");
+    s.run("create view b0 as select a from t");
+    for n in 1..=8 {
+        let m = n - 1;
+        for side in ["a", "b"] {
+            s.run(&format!(
+                "create view {side}{n} as select a{m}.a from a{m}, b{m}"
+            ));
+        }
+    }
+    s.run("select * from a8");
+}

@@ -29,6 +29,22 @@ use crate::query::{SqlQuery, column_ref, parts};
 use crate::stage::source::mark;
 use crate::{generic, limits, select};
 
+/// Stops at a source that is neither a name nor a query.
+struct Computed;
+
+impl Visitor for Computed {
+    type Break = ();
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        match factor {
+            TableFactor::Table { args: None, .. }
+            | TableFactor::Derived { .. }
+            | TableFactor::NestedJoin { .. } => ControlFlow::Continue(()),
+            _ => ControlFlow::Break(()),
+        }
+    }
+}
+
 /// What [`SqlQuery::stars`] finds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stars {
@@ -603,6 +619,14 @@ impl SqlQuery {
             ControlFlow::<()>::Continue(())
         });
         out
+    }
+
+    /// Whether the query reads relations by their names and queries only: no
+    /// table function and no `PIVOT`, whose columns can depend on more than
+    /// the definitions of what is read.
+    #[must_use]
+    pub fn reads_only_relations(&self) -> bool {
+        Visit::visit(&self.query, &mut Computed).is_continue()
     }
 
     /// The `*`s of the query's `SELECT` lists, by which a view can come to
