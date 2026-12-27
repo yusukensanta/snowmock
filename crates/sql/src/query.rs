@@ -373,6 +373,10 @@ impl VisitorMut for Normalize<'_> {
 
     fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
         if let SetExpr::Values(values) = query.body.as_mut() {
+            if let Some(select) = one_row_select(values) {
+                *query.body = select;
+                return ControlFlow::Continue(());
+            }
             wrap_cells(values);
         }
         ControlFlow::Continue(())
@@ -801,6 +805,44 @@ fn wrap_cells(values: &mut sqlparser::ast::Values) {
             *cell = call(LIST_CELL, vec![value, column]);
         }
     }
+}
+
+/// A `VALUES` list of one row with a subquery in a cell, as the `SELECT` of
+/// that row: the engine can't run a subquery in a list, and Snowflake runs it
+/// (recorded 2026-12-27). A list of several rows keeps its form, and fails with
+/// `002014` when it is planned. So does one with the keyword `DEFAULT`, which
+/// only a list can have.
+fn one_row_select(values: &sqlparser::ast::Values) -> Option<SetExpr> {
+    let [row] = values.rows.as_slice() else {
+        return None;
+    };
+    let mut subquery = false;
+    for cell in &row.content {
+        if crate::default_value::marked(cell).is_some() {
+            return None;
+        }
+        let _: ControlFlow<()> = crate::walk::visit_expressions(cell, |e| {
+            subquery |= matches!(e, Expr::Subquery(_));
+            ControlFlow::Continue(())
+        });
+    }
+    if !subquery {
+        return None;
+    }
+    let mut query = crate::merge::template("SELECT 1").ok()?;
+    let SetExpr::Select(select) = query.body.as_mut() else {
+        return None;
+    };
+    select.projection = row
+        .content
+        .iter()
+        .enumerate()
+        .map(|(at, cell)| SelectItem::ExprWithAlias {
+            expr: cell.clone(),
+            alias: Ident::with_quote('"', format!("COLUMN{}", at + 1)),
+        })
+        .collect();
+    Some(*query.body)
 }
 
 /// Writes a tuple of an `IN` that begins with an expression as the function
