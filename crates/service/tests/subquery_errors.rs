@@ -153,6 +153,23 @@ fn a_correlated_exists_or_in_with_a_limit_is_refused() {
             "select 1 {eq} qualify row_number() over (order by y) = 1"
         )),
         exists("select 1 from b where exists (select 1 from b c where c.id = b.id limit 1)"),
+        exists(&format!("select 1 {eq} limit null")),
+        exists(&format!("select * from (select max(y) {eq})")),
+        exists(&format!("with q as (select max(y) m {eq}) select * from q")),
+        exists(&format!("select 1 from (select max(y) m {eq}) q")),
+        exists(&format!("select * from (select 1 {eq} limit 1)")),
+        exists(&format!(
+            "select 1 from (select id, row_number() over (order by y) r {eq}) where r = 1"
+        )),
+        // The inner query reads a table of the outer one, not of `a`.
+        exists(
+            "select 1 from b, lateral (select c.y from b c where c.id = b.id limit 1) l \
+             where b.id = a.id",
+        ),
+        exists(
+            "select 1 from b, lateral (select c.y from b c where c.id = b.id \
+             qualify row_number() over (order by c.y) = 1) l where b.id = a.id",
+        ),
         format!("select id from a where not exists (select 1 {eq} limit 1)"),
         format!("select id from a where id in (select id {eq} limit 1)"),
         format!("select id from a where id not in (select id {eq} limit 1)"),

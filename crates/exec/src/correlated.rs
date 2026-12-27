@@ -232,10 +232,8 @@ fn refuses(query: &Subquery, exists: bool) -> bool {
             LogicalPlan::Limit(limit) => {
                 !matches!(limit.get_fetch_type(), Ok(FetchType::Literal(Some(0)))) && reads(node)
             }
-            // `QUALIFY`.
-            LogicalPlan::Filter(filter) => {
-                exists && matches!(*filter.input, LogicalPlan::Window(_)) && reads(node)
-            }
+            // `QUALIFY`, or the same over a derived table.
+            LogicalPlan::Filter(filter) => exists && is_window(&filter.input) && reads(node),
             _ => false,
         })
     });
@@ -252,6 +250,17 @@ fn refuses(query: &Subquery, exists: bool) -> bool {
             LogicalPlan::Aggregate(a) => return exists && a.group_expr.is_empty() && reads(node),
             _ => return false,
         };
+    }
+}
+
+/// Whether the rows of `plan` are those of a window function.
+fn is_window(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Window(_) => true,
+        LogicalPlan::Projection(p) => is_window(&p.input),
+        LogicalPlan::Sort(s) => is_window(&s.input),
+        LogicalPlan::SubqueryAlias(a) => is_window(&a.input),
+        _ => false,
     }
 }
 
