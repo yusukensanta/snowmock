@@ -122,3 +122,22 @@ ok
 [{"$1":"a"}]
 snowmock: ERR 904 42000 SQL compilation error: error line 0 at position 0
 invalid identifier '$1'
+
+> CREATE TABLE ~r AS SELECT 1 AS id, 'a' AS name UNION ALL SELECT 2, 'b'
+ok
+
+> SELECT *, $1, $2 AS z, t.$1, UPPER($2) FROM ~r t ORDER BY id
+[{"$1":1,"$1":1,"ID":1,"NAME":"a","UPPER($2)":"A","Z":"a"},{"$1":2,"$1":2,"ID":2,"NAME":"b","UPPER($2)":"B","Z":"b"}]
+
+> SELECT $1, t.$1 FROM ~r t ORDER BY $1
+ERR 2028 42601 SQL compilation error:
+ambiguous column name '$1'
+
+> SELECT *, $1 FROM ~r ORDER BY $1
+[{"$1":1,"ID":1,"NAME":"a"},{"$1":2,"ID":2,"NAME":"b"}]
+
+> SELECT id, name FROM ~r ORDER BY id
+[{"ID":1,"NAME":"a"},{"ID":2,"NAME":"b"}]
+
+> SELECT $1, $2, t.$1 AS c FROM TABLE(RESULT_SCAN(LAST_QUERY_ID())) t ORDER BY 1
+[{"$1":1,"$2":"a","C":1},{"$1":2,"$2":"b","C":2}]
