@@ -1134,7 +1134,11 @@ fn a_value_from_the_data_is_one_column_that_takes_its_rows() {
         let zero = "select column1::float as k, 1 as v from values ('-0')";
         assert_eq!(pivot(zero, values), ("0.0".into(), vec!["1".into()]));
         let zeros = "select column1::float as k, 1 as v from values ('0'), ('-0'), ('0')";
-        assert_eq!(pivot(zeros, values).0, "0.0", "{values}");
+        assert_eq!(
+            pivot(zeros, values),
+            ("0.0".into(), vec!["3".into()]),
+            "{values}"
+        );
         let instant = "select column1::timestamp_tz as k, 1 as v from values \
              ('2024-01-01 00:00:00 +0000'), ('2024-01-01 01:00:00 +0100'), \
              ('2024-01-01 00:00:00 +0000')";
@@ -1168,4 +1172,64 @@ fn any_is_ordered_by_another_column() {
         &s,
         &[(&sql, "000904", "42000", "invalid identifier 'NOPE'")],
     );
+}
+
+/// `-0.0` and `0.0` are one value, however they are compared: the column takes
+/// the rows of both (checked on Snowflake, 2026-12-27).
+#[test]
+fn both_zeros_of_a_float_are_one_value() {
+    let s = session(&[
+        "create table p (k float, v int)",
+        "insert into p select column1::float, column2 from values ('0', 1), ('-0', 2)",
+        "create table negative (k float, v int)",
+        "insert into negative select '-0'::float, 4",
+    ]);
+    for values in [
+        "0",
+        "0::float",
+        "'-0'::float",
+        "any",
+        "select k from p",
+        "select '-0'::float",
+    ] {
+        for (source, sum) in [("p", "3"), ("negative", "4")] {
+            let sql = format!("select * from {source} pivot (sum(v) for k in ({values}))");
+            // A subquery over `p` gives nothing for the row of `negative` but its zero.
+            assert_eq!(table(&s, &sql).1, [sum], "{sql}");
+        }
+    }
+    // A value that is a column, `-0.0` in one row.
+    run(&s, "create table c (k float, z float, v int)");
+    run(
+        &s,
+        "insert into c select column1::float, column2::float, column3 \
+         from values ('0', '-0', 1), ('-0', '0', 2)",
+    );
+    check(
+        &s,
+        "select * from (select k, z, v from c) pivot (sum(v) for k in (z))",
+        "Z|Z_1",
+        &["Float(0.0) 3"],
+    );
+    // A simple `CASE` compares so too.
+    for (condition, sum) in [
+        ("case k when 0 then v end", "3"),
+        ("case k when 0::float then v end", "3"),
+        ("case k when '-0'::float then v end", "3"),
+        ("case 0::float when k then v end", "3"),
+        ("case k when z then v end", "3"),
+        ("decode(k, 0::float, v)", "3"),
+        // A string beside a `FLOAT` is one.
+        ("case k when '-0' then v end", "3"),
+        ("case '-0' when k then v end", "3"),
+    ] {
+        let sql = format!("select sum({condition})::int from c");
+        assert_eq!(table(&s, &sql).1, [sum], "{condition}");
+    }
+    // What can't be compared is refused as before.
+    let sql = "select case k when current_date then 1 end from c".to_string();
+    let refused = s.0.execute(&s.1, &sql).map(|_| ()).unwrap_err().error;
+    let same = "select case when k = current_date then 1 end from c";
+    let compared = s.0.execute(&s.1, same).map(|_| ()).unwrap_err().error;
+    assert_eq!(refused.code, compared.code, "{refused}");
 }

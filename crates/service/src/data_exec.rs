@@ -75,8 +75,6 @@ fn literal(value: Value) -> SfResult<BindLiteral> {
     })
 }
 
-/// The order of the values of a `PIVOT` over a subquery without `ORDER BY`:
-/// ascending, NULL last.
 /// Whether two values of the data give one column: equal ones, `NaN` and `NaN`,
 /// the two zeros, and timestamps of one instant.
 fn one_value(a: &Value, b: &Value) -> bool {
@@ -89,6 +87,8 @@ fn one_value(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// The order of the values of a `PIVOT` over a subquery without `ORDER BY`:
+/// ascending, NULL last.
 // One arm for each type reads better than one for the types that happen to
 // hold the same integer.
 #[allow(clippy::match_same_arms)]
