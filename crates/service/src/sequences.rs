@@ -55,6 +55,34 @@ fn default_type_error(column: &str) -> SfError {
     )
 }
 
+/// Which of the three timestamp types `ty` is, and its scale.
+fn timestamp(ty: SfType) -> Option<(u8, u8)> {
+    match ty {
+        SfType::TimestampNtz { scale } => Some((0, scale)),
+        SfType::TimestampLtz { scale } => Some((1, scale)),
+        SfType::TimestampTz { scale } => Some((2, scale)),
+        _ => None,
+    }
+}
+
+/// Whether a column of the timestamp type `column` takes a DEFAULT of the type
+/// `default` as far as its scale goes (recorded 2026-12-27, #918): of its own
+/// type one that is no finer, a `TIMESTAMP_TZ` in a column without a zone at any
+/// scale, and another timestamp type at the column's scale only.
+fn takes_scale(column: SfType, default: SfType) -> bool {
+    let (Some((column, scale)), Some((default, of_default))) =
+        (timestamp(column), timestamp(default))
+    else {
+        return true;
+    };
+    if column == default {
+        of_default <= scale
+    } else {
+        // `TIMESTAMP_TZ` is 2.
+        default == 2 || of_default == scale
+    }
+}
+
 impl Sequences for CatalogSequences {
     fn take(&self, name: &[String], count: u64) -> SfResult<(i64, i64)> {
         // The sequence or column was there when the statement was compiled.
@@ -308,16 +336,19 @@ impl CatalogExec<'_> {
         })
     }
 
-    /// `002262` for a number as the DEFAULT of a `VARIANT` column of `table`, and
-    /// for a string as that of a `TIMESTAMP_TZ` (recorded 2026-12-26). One that the engine can't type here is left to
-    /// fail where it is used.
+    /// `002262` for a number as the DEFAULT of a `VARIANT` column of `table`, for
+    /// a string as that of a `TIMESTAMP_TZ` (recorded 2026-12-26), and for a
+    /// timestamp of a scale that a timestamp column doesn't take
+    /// ([`takes_scale`]). One that the engine can't type here is left to fail
+    /// where it is used.
     pub(crate) fn check_default_type(&self, table: &Table, column: &ColumnDef) -> SfResult<()> {
         let zoned = matches!(column.ty, SfType::TimestampTz { .. });
+        let timestamp = timestamp(column.ty).is_some();
         let Some(default) = &column.default else {
             return Ok(());
         };
         // An untyped NULL is described as a string.
-        if !zoned && column.ty != SfType::Variant || default.eq_ignore_ascii_case("NULL") {
+        if !timestamp && column.ty != SfType::Variant || default.eq_ignore_ascii_case("NULL") {
             return Ok(());
         }
         let value = self.value_as(table, column, EngineExpr::sql)?;
@@ -326,8 +357,9 @@ impl CatalogExec<'_> {
             .engine
             .describe(&sql, Vec::new(), self.statement_time());
         let refused = |ty: SfType| {
-            if zoned {
-                matches!(ty, SfType::Varchar { length } if length > 0)
+            if timestamp {
+                zoned && matches!(ty, SfType::Varchar { length } if length > 0)
+                    || !takes_scale(column.ty, ty)
             } else {
                 matches!(ty, SfType::Number { .. } | SfType::Float)
             }

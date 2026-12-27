@@ -252,6 +252,7 @@ These recorded behaviours are easy to get wrong, so each is listed here with the
   - Existing rows read the new column's DEFAULT, or NULL.
   - A column dropped and added again reads NULL in old rows.
   - The DEFAULT must be a literal (`002263`) of a type that fits the column (`002023`), and a `NOT NULL` column needs a non-NULL default (`002200`).
+  - A `DEFAULT` of a timestamp type on a timestamp column must have a scale that the column takes (`002262`, #918). A string as the `DEFAULT` of a `TIMESTAMP_NTZ`, `TIMESTAMP_LTZ` or `DATE` column, and a timestamp as that of a `DATE` column, are taken; Snowflake refuses them (#971).
 - **Casts** (#109); see [casts](internals/casts.md):
   - A cast to a fixed-point type rounds half away from zero (`1.5::INT` is 2, `-2.5::INT` is -3).
   - Each target type has its own code for a string that doesn't parse: `100038` for numbers, `100037` for booleans, `100040` for dates, `100108` for times and `100035` for timestamps.

@@ -420,3 +420,76 @@ fn nullif_compares_as_an_equality_does() {
         ),
     ]);
 }
+
+/// The scale that a `DEFAULT` of a timestamp type may have, as recorded on 2026-12-27
+/// (#918): `+` is a table that is made, `-` is `002262`. The columns are those of
+/// `COLUMNS`.
+#[test]
+fn a_default_of_a_timestamp_type_has_a_scale_that_the_column_takes() {
+    const COLUMNS: [&str; 6] = [
+        "timestamp_ntz(9)",
+        "timestamp_ntz(3)",
+        "timestamp_ltz(9)",
+        "timestamp_ltz(3)",
+        "timestamp_tz(9)",
+        "timestamp_tz(3)",
+    ];
+    let s = Session::new(&[]);
+    let mut wrong = String::new();
+    for (default, expected) in [
+        ("'2024-01-02'::timestamp_ntz(3)", "++-+-+"),
+        ("'2024-01-02'::timestamp_ltz(3)", "-+++-+"),
+        ("'2024-01-02'::timestamp_tz(3)", "++++++"),
+        ("'2024-01-02'::timestamp_ntz", "+-+-+-"),
+        ("'2024-01-02'::timestamp_ltz", "+-+-+-"),
+        ("'2024-01-02'::timestamp_tz", "+++++-"),
+        ("current_timestamp()", "+-+-+-"),
+        ("current_timestamp(3)", "-+++-+"),
+        ("current_timestamp(0)", "--++--"),
+        ("sysdate()", "+-+-+-"),
+        ("localtimestamp()", "+-+-+-"),
+        ("getdate()", "+-+-+-"),
+        ("current_date()", "++++++"),
+        ("null", "++++++"),
+        // Functions that give scale 9 whatever they read.
+        ("convert_timezone('UTC', current_timestamp(3))", "+++++-"),
+        (
+            "convert_timezone('UTC', 'Asia/Tokyo', '2024-01-02'::timestamp_ntz(3))",
+            "+-+-+-",
+        ),
+        ("current_timestamp(3) + interval '1 day'", "+-+-+-"),
+        ("current_timestamp(3) + interval '1' day", "+-+-+-"),
+        ("current_timestamp(3) - interval '1 hour'", "+-+-+-"),
+        ("dateadd(day, 1, current_timestamp(3))", "+-+-+-"),
+        ("to_timestamp_ltz(current_timestamp(3))", "+-+-+-"),
+        ("to_timestamp_ntz(current_timestamp(3))", "+-+-+-"),
+        ("to_timestamp_ntz('2024-01-02')", "+-+-+-"),
+        ("date_trunc('day', current_timestamp(3))", "+-+-+-"),
+        // These keep the scale.
+        (
+            "coalesce(current_timestamp(3), current_timestamp(3))",
+            "-+++-+",
+        ),
+        (
+            "convert_timezone('UTC', current_timestamp())::timestamp_ntz(3)",
+            "++-+-+",
+        ),
+    ] {
+        let got: String = COLUMNS
+            .iter()
+            .map(|column| {
+                let sql =
+                    format!("create or replace table d.public.df (x {column} default {default})");
+                match s.svc.execute(&s.token, &sql) {
+                    Ok(_) => '+',
+                    Err(e) if e.error.code == "002262" => '-',
+                    Err(e) => panic!("{sql}: {}", e.error),
+                }
+            })
+            .collect();
+        if got != expected {
+            writeln!(wrong, "{default}: {got}, recorded {expected}").unwrap();
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
