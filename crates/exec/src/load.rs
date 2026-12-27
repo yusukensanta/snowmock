@@ -1184,7 +1184,7 @@ pub fn parquet(
         for (at, (name, column)) in names.iter().zip(batch.columns()).enumerate() {
             if wanted(name) {
                 values[at].extend(column_text(file, name, column, binary_as_text)?);
-                if column.data_type().is_temporal() {
+                if instants::is_temporal(column.data_type()) {
                     moments[at].push(column.clone());
                 }
             }

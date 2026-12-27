@@ -1763,8 +1763,9 @@ fn has_width(ty: &DataType) -> bool {
         || timestamp_tz::is_timestamp_tz(ty)
         || matches!(
             ty,
-            DataType::Null | DataType::Time32(_) | DataType::Time64(_) | DataType::Timestamp(_, _)
+            DataType::Null | DataType::Time32(_) | DataType::Time64(_)
         )
+        || instants::is_ntz_or_ltz(ty)
 }
 
 /// The Snowflake type of a computed (non-column) result.
@@ -1790,8 +1791,8 @@ fn sf_type_of(t: &DataType) -> SfResult<SfType> {
         },
         DataType::Date32 => SfType::Date,
         DataType::Time64(_) | DataType::Time32(_) => SfType::Time { scale: 9 },
-        DataType::Timestamp(_, None) => SfType::TimestampNtz { scale: 9 },
-        DataType::Timestamp(_, Some(_)) => SfType::TimestampLtz { scale: 9 },
+        ty if instants::is_ntz(ty) => SfType::TimestampNtz { scale: 9 },
+        ty if instants::is_ltz(ty) => SfType::TimestampLtz { scale: 9 },
         t if timestamp_tz::is_timestamp_tz(t) => SfType::TimestampTz { scale: 9 },
         t if variant::Kind::of(t).is_some() => {
             variant::Kind::of(t).map_or(SfType::Variant, variant::Kind::sf_type)
@@ -1866,6 +1867,7 @@ fn value_at(col: &ArrayRef, i: usize, zone: Tz) -> SfResult<Value> {
         DataType::Time64(TimeUnit::Nanosecond) => {
             Value::Time(col.as_primitive::<Time64NanosecondType>().value(i))
         }
+        // One of the engine's own; snowmock's are read above.
         DataType::Timestamp(unit, tz) => {
             let raw = match unit {
                 TimeUnit::Second => col.as_primitive::<TimestampSecondType>().value(i),

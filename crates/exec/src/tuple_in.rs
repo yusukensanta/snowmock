@@ -27,7 +27,7 @@ use datafusion::logical_expr::expr::Cast;
 use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, Operator, lit};
 use snowmock_core::SfError;
 
-use crate::instants::ltz_type;
+use crate::instants::{is_ntz_or_ltz, ltz_type};
 use crate::ltz::{input_schema, map_named};
 use crate::timestamp_tz::is_timestamp_tz;
 use crate::typing::{IsBytes as _, TypeOf as _};
@@ -45,10 +45,7 @@ fn tuple(expr: &Expr) -> Option<&[Expr]> {
 }
 
 fn temporal(ty: &DataType) -> bool {
-    matches!(
-        ty,
-        DataType::Date32 | DataType::Time64(_) | DataType::Timestamp(..)
-    )
+    matches!(ty, DataType::Date32 | DataType::Time64(_)) || is_ntz_or_ltz(ty)
 }
 
 /// Whether a part is bytes or semi-structured: Snowflake converts the whole row

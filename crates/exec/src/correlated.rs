@@ -32,6 +32,7 @@
 //! They are plain columns there, not a [`Key`], so the engine moves conditions on
 //! them as before (#338).
 
+use crate::instants::is_temporal;
 use crate::typing::TypeOf as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -1145,9 +1146,9 @@ fn never_fails(expr: &Expr, schema: &DFSchema) -> bool {
     match expr {
         Expr::TryCast(cast) => matches!(*cast.expr, Expr::Column(_)),
         Expr::Cast(cast) => {
-            cast.field.data_type().is_temporal()
+            is_temporal(cast.field.data_type())
                 && matches!(&*cast.expr, Expr::Column(c)
-                    if schema.data_type(c).is_ok_and(DataType::is_temporal))
+                    if schema.data_type(c).is_ok_and(is_temporal))
         }
         _ => false,
     }

@@ -26,7 +26,7 @@ use datafusion::logical_expr::{
 use snowmock_core::SfError;
 
 use crate::date_trunc::{instant, local};
-use crate::instants::{self, ltz_type, ntz_type};
+use crate::instants::{self, is_ntz_or_ltz, ltz_type, ntz_type};
 use crate::ltz::overflow;
 use crate::mixed_bytes::{invalid_arguments, type_name, type_names};
 use crate::now::SCALE;
@@ -103,7 +103,8 @@ impl ExprPlanner for Planner {
             ty if is_timestamp_tz(ty) && !between => value,
             ty if ty.is_null()
                 || ty.is_string()
-                || matches!(ty, DataType::Date32 | DataType::Timestamp(..))
+                || *ty == DataType::Date32
+                || is_ntz_or_ltz(ty)
                 || variant::Kind::of(ty) == Some(variant::Kind::Variant) =>
             {
                 Expr::Cast(Cast::new(Box::new(value), to))

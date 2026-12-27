@@ -43,7 +43,7 @@ use snowmock_core::SfError;
 
 use crate::cast::not_recognized;
 use crate::date_trunc::local;
-use crate::instants::{self, ltz_type};
+use crate::instants::{self, is_ltz, is_ntz_or_ltz, ltz_type};
 use crate::now::SCALE;
 use crate::stamp_cast;
 use crate::{detect, ltz};
@@ -179,8 +179,8 @@ fn read(array: &ArrayRef, try_: bool, tz: Tz) -> Result<Vec<Option<(i128, i16)>>
                 .collect()
         }
         DataType::Null => Ok(vec![None; array.len()]),
-        ty @ (DataType::Date32 | DataType::Date64 | DataType::Timestamp(..)) => {
-            let instant_already = matches!(ty, DataType::Timestamp(_, Some(_)));
+        ty if matches!(ty, DataType::Date32 | DataType::Date64) || is_ntz_or_ltz(ty) => {
+            let instant_already = is_ltz(ty);
             let read = |at: i128| {
                 let found = if instant_already {
                     offset_at(at, tz).map(|offset| (at, offset))

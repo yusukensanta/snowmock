@@ -24,6 +24,7 @@
 //! puts the cast in its place. [`second_text`] does the same for `NOT`, `TRIM`
 //! and `POSITION`, which the engine doesn't plan as functions either.
 
+use crate::instants::is_ntz_or_ltz;
 use crate::typing::TypeOf as _;
 use arrow::array::AsArray;
 use std::collections::HashMap;
@@ -115,10 +116,7 @@ fn is_text(t: &DataType) -> bool {
 }
 
 fn is_temporal(t: &DataType) -> bool {
-    matches!(
-        t,
-        DataType::Date32 | DataType::Time64(_) | DataType::Timestamp(..)
-    )
+    matches!(t, DataType::Date32 | DataType::Time64(_)) || is_ntz_or_ltz(t)
 }
 
 /// Functions of strings, with the places of their arguments that are numbers.

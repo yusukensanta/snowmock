@@ -34,6 +34,7 @@
 //!
 //! `REPLACE` has the same limit, and its error quotes no text (recorded, #384).
 
+use crate::instants::is_ntz_or_ltz;
 use crate::typing::{IsBytes as _, TypeOf as _};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -102,7 +103,7 @@ fn needs_cast(side: &Expr, schema: &DFSchema) -> Option<bool> {
     if is_text(&ty) {
         return Some(false);
     }
-    (text_type(&ty).is_some() || matches!(ty, DataType::Timestamp(..))).then_some(true)
+    (text_type(&ty).is_some() || is_ntz_or_ltz(&ty)).then_some(true)
 }
 
 impl ExprPlanner for OperatorPlanner {

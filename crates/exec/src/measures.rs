@@ -14,6 +14,7 @@ use datafusion::logical_expr::{
 use snowmock_core::SfError;
 
 use crate::args::{self, Texts};
+use crate::instants::is_ltz;
 
 /// The Earth's radius that `HAVERSINE` takes, in kilometres.
 const RADIUS: f64 = 6371.0;
@@ -188,8 +189,7 @@ impl ScalarUDFImpl for Measure {
         }
         // Their text isn't Snowflake's ([`args::text_type`]).
         let zoned = |f: &FieldRef| {
-            matches!(f.data_type(), DataType::Timestamp(_, Some(_)))
-                || crate::timestamp_tz::is_timestamp_tz(f.data_type())
+            is_ltz(f.data_type()) || crate::timestamp_tz::is_timestamp_tz(f.data_type())
         };
         if self.kind != Kind::Haversine && args.arg_fields.iter().any(zoned) {
             let what = format!("a TIMESTAMP_LTZ or TIMESTAMP_TZ as text in {name}");

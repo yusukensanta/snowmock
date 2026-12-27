@@ -4,8 +4,9 @@
 //! A `TIMESTAMP_NTZ` is its wall clock and a `TIMESTAMP_LTZ` its instant, both
 //! since 1970; a `TIMESTAMP_TZ` is a struct of its instant and its offset
 //! ([`crate::timestamp_tz`]). The engine counts them in 64 bits, which end in
-//! 2262. They are to be wider (ADR 0016). A function that reads and builds its
-//! columns here doesn't know how wide they are; the others are to follow.
+//! 2262. They are to be wider (ADR 0016), so only this module and
+//! [`crate::stamp_cast`] know how wide they are: all others ask here for a type and
+//! read and build their columns here.
 
 use std::sync::Arc;
 
@@ -48,6 +49,30 @@ pub(crate) fn ntz_type() -> DataType {
 /// What the engine holds a `TIMESTAMP_LTZ` as.
 pub(crate) fn ltz_type() -> DataType {
     DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()))
+}
+
+// The engine has timestamps of its own too: of a file, and between two casts. These count
+// as well.
+
+/// Whether `ty` is a `TIMESTAMP_NTZ`.
+pub(crate) fn is_ntz(ty: &DataType) -> bool {
+    matches!(ty, DataType::Timestamp(_, None)) || Stamp::of(ty) == Some(Stamp::Ntz)
+}
+
+/// Whether `ty` is a `TIMESTAMP_LTZ`.
+pub(crate) fn is_ltz(ty: &DataType) -> bool {
+    matches!(ty, DataType::Timestamp(_, Some(_))) || Stamp::of(ty) == Some(Stamp::Ltz)
+}
+
+/// Whether `ty` is a `TIMESTAMP_NTZ` or a `TIMESTAMP_LTZ`.
+pub(crate) fn is_ntz_or_ltz(ty: &DataType) -> bool {
+    is_ntz(ty) || is_ltz(ty)
+}
+
+/// Whether `ty` is a `DATE`, a `TIME`, a `TIMESTAMP_NTZ` or a `TIMESTAMP_LTZ`, or an
+/// interval. A `TIMESTAMP_TZ` isn't, as a struct isn't to the engine.
+pub(crate) fn is_temporal(ty: &DataType) -> bool {
+    ty.is_temporal() || is_ntz_or_ltz(ty)
 }
 
 /// The values of a `TIMESTAMP_NTZ` or `TIMESTAMP_LTZ` column.

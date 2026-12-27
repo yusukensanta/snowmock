@@ -27,6 +27,7 @@ use datafusion::error::Result;
 use snowmock_core::{SfError, SfResult, SfType};
 
 use crate::format_funcs::{self, Target};
+use crate::instants::{is_ltz, is_ntz};
 use crate::sized::Encoding;
 use crate::variant::typed::Typed;
 use crate::{StatementTime, ltz, timestamp_tz};
@@ -165,8 +166,8 @@ impl SessionFormats {
         match ty {
             DataType::Date32 => &self.date_output,
             DataType::Time64(_) => &self.time_output,
-            DataType::Timestamp(_, None) => &self.ntz_output,
-            DataType::Timestamp(_, Some(_)) => &self.ltz_output,
+            ty if is_ntz(ty) => &self.ntz_output,
+            ty if is_ltz(ty) => &self.ltz_output,
             ty if timestamp_tz::is_timestamp_tz(ty) => &self.tz_output,
             _ => return None,
         }
@@ -272,8 +273,8 @@ impl Target {
         Some(match ty {
             DataType::Date32 => Self::Date,
             DataType::Time64(_) => Self::Time,
-            DataType::Timestamp(_, None) => Self::Ntz,
-            DataType::Timestamp(_, Some(_)) => Self::Ltz,
+            ty if is_ntz(ty) => Self::Ntz,
+            ty if is_ltz(ty) => Self::Ltz,
             ty if timestamp_tz::is_timestamp_tz(ty) => Self::Tz,
             _ => return None,
         })

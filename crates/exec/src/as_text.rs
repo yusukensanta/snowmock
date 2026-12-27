@@ -34,7 +34,6 @@ use arrow::array::{Array, ArrayRef, AsArray, StringArray, StringBuilder};
 use arrow::compute::cast;
 use arrow::datatypes::{
     DataType, Date32Type, Field, FieldRef, Float64Type, Time64NanosecondType, TimeUnit,
-    TimestampMicrosecondType, TimestampMillisecondType, TimestampSecondType,
 };
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -51,9 +50,10 @@ use snowmock_core::{SfError, SfType};
 
 use crate::date_trunc::civil_from_days;
 use crate::format_funcs::{self, Target};
-use crate::instants;
+use crate::instants::{is_ntz, is_temporal};
 use crate::ltz::{self, input_schema, map_named};
 use crate::session_formats::{OWN_TEXT, SessionFormats};
+use crate::stamp_cast;
 use crate::{
     ColumnSpec, StatementTime, assign, detect, number_text, plan_widths, sf_type_of, sized,
     timestamp_tz, to_boolean, variant,
@@ -63,25 +63,12 @@ const DAY: i128 = 86_400_000_000_000;
 
 /// Whether the engine writes a value of this type as other text than Snowflake.
 fn differs(ty: &DataType) -> bool {
-    ty.is_floating()
-        || matches!(
-            ty,
-            DataType::Timestamp(_, None) | DataType::Time64(_) | DataType::Date32
-        )
+    ty.is_floating() || matches!(ty, DataType::Time64(_) | DataType::Date32) || is_ntz(ty)
 }
 
 /// `array` as text. The types that this module doesn't write are cast by the
 /// engine.
 pub(crate) fn to_text(array: &ArrayRef) -> Result<ArrayRef> {
-    macro_rules! timestamps {
-        ($unit:ty, $nanos:expr) => {
-            array
-                .as_primitive::<$unit>()
-                .iter()
-                .map(|v| v.map(|v| timestamp(i128::from(v) * $nanos)))
-                .collect::<StringArray>()
-        };
-    }
     let text = match array.data_type() {
         ty if ty.is_floating() => cast(array, &DataType::Float64)?
             .as_primitive::<Float64Type>()
@@ -93,12 +80,10 @@ pub(crate) fn to_text(array: &ArrayRef) -> Result<ArrayRef> {
             .iter()
             .map(|v| v.map(|v| time(i128::from(v))))
             .collect(),
-        DataType::Timestamp(unit, None) => match unit {
-            TimeUnit::Second => timestamps!(TimestampSecondType, 1_000_000_000),
-            TimeUnit::Millisecond => timestamps!(TimestampMillisecondType, 1_000_000),
-            TimeUnit::Microsecond => timestamps!(TimestampMicrosecondType, 1_000),
-            TimeUnit::Nanosecond => instants::values(array)?.map(|v| v.map(timestamp)).collect(),
-        },
+        ty if is_ntz(ty) => {
+            let values = stamp_cast::nanos(array, false)?.into_iter();
+            values.map(|v| v.map(timestamp)).collect()
+        }
         DataType::Date32 => {
             let days = array.as_primitive::<Date32Type>();
             // Written into one buffer: an array of dates is common.
@@ -772,7 +757,7 @@ pub(crate) fn exact_cells(
                     && let from = c.expr.type_of(&schema)?
                     && differs(&from)
                 {
-                    let moment = from.is_temporal() && reads(to);
+                    let moment = is_temporal(&from) && reads(to);
                     *c.expr = call((true, moment), std::mem::take(c.expr.as_mut()));
                     changed = true;
                 }

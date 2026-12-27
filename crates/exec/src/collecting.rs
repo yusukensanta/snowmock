@@ -17,6 +17,7 @@
 //!   at least that share of the values.
 //! - `BOOLXOR_AGG` is true if exactly one value is.
 
+use crate::instants::is_temporal;
 use crate::typing::{IsBytes as _, TypeOf as _};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
@@ -303,7 +304,7 @@ fn distinct_tz(args: &mut [Expr], schema: &DFSchema) -> Result<Option<Expr>> {
 fn condition(value: &mut Expr, schema: &DFSchema) -> Result<bool> {
     let ty = value.type_of(schema)?;
     let container = matches!(Kind::of(&ty), Some(Kind::Array | Kind::Object));
-    if ty.is_floating() || ty.is_temporal() || is_timestamp_tz(&ty) || container {
+    if ty.is_floating() || is_temporal(&ty) || is_timestamp_tz(&ty) || container {
         let shown = mixed_bytes::written(value);
         let what = format!("invalid type [TO_BOOLEAN({shown})] for parameter 'TO_BOOLEAN'");
         return Err(compile("001007", "22023", &what));

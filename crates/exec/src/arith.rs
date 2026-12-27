@@ -31,6 +31,7 @@
 //! Dividing by zero fails with `100051`; a result too large for the engine's
 //! 128-bit decimals with `100046`.
 
+use crate::instants::is_ntz_or_ltz;
 use crate::typing::TypeOf as _;
 use std::cmp::{max, min};
 use std::fmt::Write as _;
@@ -350,8 +351,7 @@ fn temporal(ty: &DataType) -> Option<Temporal> {
     match ty {
         DataType::Date32 => Some(Temporal::Date),
         DataType::Time64(_) => Some(Temporal::Time),
-        DataType::Timestamp(..) => Some(Temporal::Timestamp),
-        ty if timestamp_tz::is_timestamp_tz(ty) => Some(Temporal::Timestamp),
+        ty if is_ntz_or_ltz(ty) || timestamp_tz::is_timestamp_tz(ty) => Some(Temporal::Timestamp),
         _ => None,
     }
 }

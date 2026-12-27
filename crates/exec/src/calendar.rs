@@ -37,7 +37,7 @@ use snowmock_core::SfError;
 
 use crate::StatementTime;
 use crate::date_trunc::{Part, civil_from_days, cut_day, days_from_civil, local};
-use crate::instants::{self, Stamp, at_offset, ltz_type, ntz_type};
+use crate::instants::{self, Stamp, at_offset, is_ltz, is_ntz, ltz_type, ntz_type};
 use crate::int_args;
 use crate::ltz::{from_wall, zone};
 use crate::mixed_bytes::{invalid_arguments, type_name, type_names, written};
@@ -171,8 +171,8 @@ fn kind(expr: &Expr, schema: &DFSchema) -> Result<Kind> {
     Ok(match expr.type_of(schema)? {
         DataType::Date32 => Kind::Date,
         DataType::Time64(_) => Kind::Time,
-        DataType::Timestamp(_, None) => Kind::Timestamp(Zone::Ntz),
-        DataType::Timestamp(_, Some(_)) => Kind::Timestamp(Zone::Ltz),
+        ty if is_ntz(&ty) => Kind::Timestamp(Zone::Ntz),
+        ty if is_ltz(&ty) => Kind::Timestamp(Zone::Ltz),
         DataType::Null => Kind::Null,
         ty if is_timestamp_tz(&ty) => Kind::Timestamp(Zone::Tz),
         ty if ty.is_string() => Kind::Text,

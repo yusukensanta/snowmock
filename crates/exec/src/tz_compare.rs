@@ -33,7 +33,7 @@ use datafusion::logical_expr::{
 };
 
 use crate::format_funcs::{self, scale_of};
-use crate::instants::ltz_type;
+use crate::instants::{is_ntz_or_ltz, is_temporal, ltz_type};
 use crate::ltz::{input_schema, keys_as_positions, map_named, positions_as_keys};
 use crate::outer_refs;
 use crate::timestamp_tz::{self, is_timestamp_tz};
@@ -49,7 +49,7 @@ fn is_tz(expr: &Expr, schema: &DFSchema) -> bool {
 fn compares(expr: &Expr, schema: &DFSchema) -> bool {
     expr.type_of(schema).is_ok_and(|t| {
         is_timestamp_tz(&t)
-            || t.is_temporal() && !matches!(t, DataType::Time64(_))
+            || is_temporal(&t) && !matches!(t, DataType::Time64(_))
             || t.is_string()
             || t.is_null()
     })
@@ -484,8 +484,7 @@ impl Planner {
         let mut scales = Vec::with_capacity(values.len());
         for value in values.iter() {
             let (_, field) = value.to_field(schema)?;
-            let timestamp = is_timestamp_tz(field.data_type())
-                || matches!(field.data_type(), DataType::Timestamp(..));
+            let timestamp = is_timestamp_tz(field.data_type()) || is_ntz_or_ltz(field.data_type());
             scales.push(timestamp.then(|| scale_of(&field)));
         }
         let largest = scales.iter().copied().flatten().max().unwrap_or(9);

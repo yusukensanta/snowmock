@@ -21,6 +21,7 @@ use snowmock_core::SfError;
 use crate::cast::not_recognized;
 use crate::date_trunc::{civil_from_days, days_from_civil};
 use crate::formats::{Format, Moment};
+use crate::instants::{is_ltz, is_ntz_or_ltz};
 use crate::session_formats::OWN_TEXT;
 
 const DAY: i128 = 86_400_000_000_000;
@@ -196,8 +197,8 @@ pub(crate) fn time(text: &str) -> Option<i64> {
 pub(crate) fn reads(to: &DataType) -> bool {
     matches!(
         to,
-        DataType::Date32 | DataType::Time64(TimeUnit::Nanosecond) | DataType::Timestamp(..)
-    )
+        DataType::Date32 | DataType::Time64(TimeUnit::Nanosecond)
+    ) || is_ntz_or_ltz(to)
 }
 
 /// The timestamps that the engine has: it counts nanoseconds in 64 bits.
@@ -271,7 +272,7 @@ fn engine_text(text: &str, to: &DataType) -> Result<String, SfError> {
         _ => {
             let (wall, offset) =
                 timestamp(text).ok_or_else(|| not_recognized("100035", "Timestamp", text))?;
-            let zoned = matches!(to, DataType::Timestamp(_, Some(_)));
+            let zoned = is_ltz(to);
             let (nanos, zone) = match offset {
                 Some(minutes) if zoned => (wall - i128::from(minutes) * 60 * SECOND, "Z"),
                 _ => (wall, ""),
