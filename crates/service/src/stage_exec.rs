@@ -3329,6 +3329,15 @@ impl Service {
         digest: Option<String>,
         only_new: bool,
     ) -> SfResult<Stored> {
+        // No `PUT` asks for such a key, whoever sends it.
+        if key
+            .split('/')
+            .any(|s| s.is_empty() || s == "." || s == "..")
+        {
+            return Err(SfError::not_supported(format!(
+                "an upload to a path with an empty, '.' or '..' part ('{key}')"
+            )));
+        }
         if only_new && self.stages.head(key)?.is_some() {
             return Ok(Stored::Exists);
         }

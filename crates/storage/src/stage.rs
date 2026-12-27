@@ -68,8 +68,10 @@ fn stage_error(context: &str, e: impl std::fmt::Display) -> SfError {
 /// What the object store's name of an empty, `.` or `..` segment of a key
 /// begins with. An object store can't have such a name, and a stage can
 /// (#969). No other name has it: in an encoded name, two hexadecimal digits
-/// follow a `%`.
-const ODD: &str = "%_";
+/// follow a `%`. None of them ends with a dot, which Windows would drop.
+const EMPTY: &str = "%_";
+const DOT: &str = "%_1";
+const DOTS: &str = "%_2";
 
 /// The directory `key` under `root`. No key leaves its root: `.` and `..` are
 /// names like any other here.
@@ -81,7 +83,9 @@ fn directory(root: &str, key: &str) -> SfResult<ObjectPath> {
     let names: Vec<String> = std::iter::once(root)
         .chain(key.split('/'))
         .map(|segment| match segment {
-            "" | "." | ".." => format!("{ODD}{segment}"),
+            "" => EMPTY.to_string(),
+            "." => DOT.to_string(),
+            ".." => DOTS.to_string(),
             // Characters an object store can't hold in a name are encoded.
             _ => ObjectPath::from_iter([segment]).as_ref().to_string(),
         })
