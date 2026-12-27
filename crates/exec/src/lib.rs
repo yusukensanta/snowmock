@@ -116,6 +116,7 @@ mod sequence;
 mod session_formats;
 mod set_cells;
 mod set_numbers;
+mod set_types;
 mod shift;
 mod sign;
 mod sized;
@@ -1335,31 +1336,19 @@ async fn plan(
         .read()
         .execution_props()
         .query_execution_start_time;
-    let parse = async |sql: &str| {
-        let mut planned = match order_by_all::sql(ctx, sql).await {
-            Err(e) => variant::plan_again(ctx, sql, e).await,
-            planned => planned,
-        };
-        // One column only: Snowflake types the columns together, so with two
-        // the types could depend on which one the engine refused first (#750).
-        if let Err(error) = &planned
-            && let Some(next) = recursive_retry::rewritten(sql, error)
-            && let Ok(retried) = ctx.sql(&next).await
-        {
-            planned = Ok(retried);
-        }
-        planned.map(DataFrame::into_parts)
-    };
     // The types of the columns of `VALUES` lists are only known once they have
     // been planned ([`list_cells`]).
     let mut first = true;
+    let mut retyped = set_types::SetTypes::new(sql);
+    // The error of the statement's own text, if it had one.
+    let mut failed = None;
     // The text with the branches of its set operations marked, once it is known
     // to need that ([`set_cells`]).
     let mut marked: Option<String> = None;
     // Whether the plan without marks is the one to take.
     let mut given_up = false;
     let (mut state, plan) = loop {
-        let parsed = parse(marked.as_deref().unwrap_or(sql)).await;
+        let parsed = set_types::parsed(ctx, marked.as_deref().unwrap_or(&retyped.text)).await;
         // Each time there are more of them, until all are known: a list is
         // planned before what reads it.
         if list_cells::learn(ctx).map_err(|e| engine_error(&e))? {
@@ -1370,7 +1359,16 @@ async fn plan(
             given_up = true;
             continue;
         }
-        let (state, plan) = parsed.map_err(|e| engine_error(&e))?;
+        if let Err(error) = &parsed
+            && retyped.untouched()
+        {
+            failed = Some(engine_error(error));
+            if retyped.after_error(ctx).await {
+                continue;
+            }
+        }
+        let (state, plan) =
+            parsed.map_err(|e| failed.take().unwrap_or_else(|| engine_error(&e)))?;
         let (plan, columns) =
             list_cells::typed(ctx, plan, columns, &time.formats).map_err(|e| engine_error(&e))?;
         // Some widths are only seen in the plan.
@@ -1378,7 +1376,11 @@ async fn plan(
             first = false;
             continue;
         }
-        if set_cells::again(ctx, &plan, sql, &mut marked, &mut given_up)
+        // The numbers of the marks hold for one text, so it is settled first.
+        if marked.is_none() && retyped.after_plan(&plan).map_err(|e| engine_error(&e))? {
+            continue;
+        }
+        if set_cells::again(ctx, &plan, &retyped.text, &mut marked, &mut given_up)
             .map_err(|e| engine_error(&e))?
         {
             continue;

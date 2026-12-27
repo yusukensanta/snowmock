@@ -6,7 +6,8 @@
 //! the other values are converted as `::TIMESTAMP_TZ` converts them. Only the
 //! branches of a chain of one `UNION` operator are converted together; a set
 //! operation further in gets its own types first. The plan has lost the
-//! parentheses, so `(a UNION ALL b) UNION ALL c` counts as the chain. Reading the
+//! parentheses, so `(a UNION ALL b) UNION ALL c` counts as the chain unless the
+//! statement is planned again ([`crate::set_types`]). Reading the
 //! branches from the left, the first timestamp has to be the `TIMESTAMP_TZ`:
 //! after a `TIMESTAMP_LTZ` or `TIMESTAMP_NTZ` it fails with `001790`.
 
@@ -24,10 +25,108 @@ use datafusion::logical_expr::{
 use crate::format_funcs::scale_of;
 use crate::timestamp_tz::{self, is_timestamp_tz};
 use crate::{mixed_bytes, plan_widths};
+use snowmock_sql::BranchColumn;
+
+/// The set operations of `plan` whose first branch isn't the `TIMESTAMP_TZ` that
+/// they are: the number of its chain, if the statement's text marks it
+/// ([`snowmock_sql::wrap_first_branches`]), and the scales of its columns. What
+/// reads such a set operation was planned for the branch's type.
+pub(crate) fn mistyped(plan: &LogicalPlan) -> Result<Vec<Mistyped>> {
+    let mut found = Vec::new();
+    roots(plan.clone(), |node, operator| {
+        let mut all = Vec::new();
+        branches(&node, operator, &mut all);
+        if let Some(scales) = scales(&all)?
+            && let Some(first) = all.first()
+        {
+            let columns: Vec<_> = scales
+                .iter()
+                .zip(first.schema().fields())
+                .map(|(scale, field)| BranchColumn {
+                    name: field.name().clone(),
+                    scale: scale.filter(|_| !is_timestamp_tz(field.data_type())),
+                })
+                .collect();
+            if columns.iter().any(|c| c.scale.is_some()) {
+                found.push((marked(first), columns));
+            }
+        }
+        Ok(Transformed::no(node))
+    })?;
+    Ok(found)
+}
+
+/// The number of a mistyped chain, and the columns of its first branch.
+pub(crate) type Mistyped = (Option<usize>, Vec<BranchColumn>);
+
+/// The number of the chain whose first branch `plan` is, as the text marks it:
+/// the branch is the wrapper's `SELECT` itself. A mark further in is another
+/// chain's.
+fn marked(plan: &LogicalPlan) -> Option<usize> {
+    match plan {
+        LogicalPlan::Projection(projection) => match projection.input.as_ref() {
+            LogicalPlan::SubqueryAlias(alias) => alias
+                .alias
+                .table()
+                .strip_prefix(snowmock_sql::FIRST_BRANCH)
+                .and_then(|number| number.parse().ok()),
+            _ => None,
+        },
+        LogicalPlan::SubqueryAlias(alias) => {
+            match alias.alias.table().strip_prefix(snowmock_sql::FIRST_BRANCH) {
+                // A wrapper's `SELECT *` can leave no node of its own.
+                Some(number) => number.parse().ok(),
+                // The planner tells the two sides of a join apart so.
+                None => marked(&alias.input),
+            }
+        }
+        LogicalPlan::Distinct(Distinct::All(input)) => marked(input),
+        _ => None,
+    }
+}
+
+/// Whether what is above each set operation that [`mistyped`] finds only passes
+/// its columns on.
+pub(crate) fn passed_on(plan: &LogicalPlan) -> Result<bool> {
+    if mistyped(plan)?.is_empty() {
+        return Ok(true);
+    }
+    let passes = match plan {
+        LogicalPlan::Union(_)
+        | LogicalPlan::Distinct(Distinct::All(_))
+        | LogicalPlan::Sort(_)
+        | LogicalPlan::Limit(_)
+        | LogicalPlan::SubqueryAlias(_) => true,
+        LogicalPlan::Join(join) => plan_widths::set_operation(join),
+        LogicalPlan::Projection(projection) => projection
+            .expr
+            .iter()
+            .all(|expr| matches!(expr.clone().unalias(), Expr::Column(_))),
+        _ => false,
+    };
+    if !passes {
+        return Ok(false);
+    }
+    for input in plan.inputs() {
+        if !passed_on(input)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
 
 /// `plan` with the branches of such set operations converted.
 pub(crate) fn rewrite(plan: LogicalPlan, time_zone: &str) -> Result<LogicalPlan> {
     let cast = Arc::new(timestamp_tz::function(time_zone));
+    roots(plan, |node, operator| converted(node, operator, &cast))
+}
+
+/// `plan` with `f` over the root of each chain of set operations, from the inside
+/// out.
+fn roots(
+    plan: LogicalPlan,
+    mut f: impl FnMut(LogicalPlan, Operator) -> Result<Transformed<LogicalPlan>>,
+) -> Result<LogicalPlan> {
     // A branch of another type changes the schemas above it.
     let mut changed = false;
     // What the nodes above the one that is visited say about it.
@@ -42,7 +141,7 @@ pub(crate) fn rewrite(plan: LogicalPlan, time_zone: &str) -> Result<LogicalPlan>
         |node| {
             let inner = above.borrow_mut().pop().is_some_and(|frame| frame.inner);
             let node = match operator(&node) {
-                Some(operator) if !inner => converted(node, operator, &cast)?,
+                Some(operator) if !inner => f(node, operator)?,
                 _ => Transformed::no(node),
             };
             changed |= node.transformed;
@@ -215,10 +314,18 @@ fn converted(
 ) -> Result<Transformed<LogicalPlan>> {
     let mut all = Vec::new();
     branches(&node, of, &mut all);
-    let Some(columns) = all.first().map(|i| i.schema().fields().len()) else {
+    let Some(scales) = scales(&all)? else {
         return Ok(Transformed::no(node));
     };
-    // The scale of the result, for the columns that become a `TIMESTAMP_TZ`.
+    rebuilt(&node, of, &scales, cast).map(Transformed::yes)
+}
+
+/// The scale of the result for each column of `all` that becomes a
+/// `TIMESTAMP_TZ`, or `None` if no branch has to be converted.
+fn scales(all: &[&LogicalPlan]) -> Result<Option<Vec<Option<u8>>>> {
+    let Some(columns) = all.first().map(|i| i.schema().fields().len()) else {
+        return Ok(None);
+    };
     let mut scales = vec![None; columns];
     let mut needed = false;
     for (at, scale) in scales.iter_mut().enumerate() {
@@ -247,10 +354,7 @@ fn converted(
             .map(|i| scale_of(i.schema().field(at)))
             .max();
     }
-    if !needed {
-        return Ok(Transformed::no(node));
-    }
-    rebuilt(&node, of, &scales, cast).map(Transformed::yes)
+    Ok(needed.then_some(scales))
 }
 
 /// `node` with the columns of its branches that `scales` names converted.
