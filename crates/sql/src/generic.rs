@@ -642,12 +642,33 @@ fn value(c: &mut Cursor<'_>) -> SfResult<String> {
     }
 }
 
+/// A name with quotes around the parts that need them, so that reading the
+/// text again gives the same name.
+fn quoted_name(c: &mut Cursor<'_>) -> SfResult<String> {
+    let parts = name(c, 3)?.0.into_iter().map(|part| {
+        let plain = part.starts_with(|c: char| c.is_ascii_uppercase() || c == '_')
+            && part
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, '_' | '$'));
+        if plain {
+            part
+        } else {
+            format!("\"{}\"", part.replace('"', "\"\""))
+        }
+    });
+    Ok(parts.collect::<Vec<_>>().join("."))
+}
+
 /// `KEY = value` pairs while they continue. Keys are upper-cased.
 fn properties(c: &mut Cursor<'_>) -> SfResult<BTreeMap<String, String>> {
     let mut props = BTreeMap::new();
     while let (Some(key), Some(Token::Eq)) = (c.word_at(0), c.peek_at(1)) {
         c.pos += 2;
-        let v = value(c)?;
+        let v = if key == "FILE_FORMAT" && matches!(c.peek(), Some(Token::Word(_))) {
+            quoted_name(c)?
+        } else {
+            value(c)?
+        };
         let masked = is_secret(&key);
         props.insert(key, if masked { "********".to_string() } else { v });
         if c.peek() == Some(&Token::Comma) {
