@@ -70,4 +70,18 @@ fn a_name_without_a_type_has_the_type_of_the_query() {
         .unwrap_err()
         .error;
     assert_eq!(error.code, "001003", "{}", error.message);
+    // A table's keys count for a name without a type too.
+    run("create table p (id number(1,0) primary key)");
+    run(
+        "create or replace table c (a, b int, foreign key (a) references p (id)) \
+         as select 1::number(1,0), 2",
+    );
+    let error = svc
+        .execute(
+            &token,
+            "create or replace table c (id, n int, primary key (id)) as select null, 1",
+        )
+        .unwrap_err()
+        .error;
+    assert_eq!(error.code, "100072", "{}", error.message);
 }

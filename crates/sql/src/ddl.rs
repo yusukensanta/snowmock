@@ -526,7 +526,10 @@ pub(crate) fn ctas_list(sql: &str) -> Option<CtasList> {
                 [name] => (name, false),
                 [name, comment, text]
                     if word(&comment.token, "COMMENT")
-                        && matches!(text.token, Token::SingleQuotedString(_)) =>
+                        && matches!(
+                            text.token,
+                            Token::SingleQuotedString(_) | Token::DollarQuotedString(_)
+                        ) =>
                 {
                     (name, true)
                 }
@@ -545,17 +548,39 @@ pub(crate) fn ctas_list(sql: &str) -> Option<CtasList> {
     if items.iter().any(Vec::is_empty) || untyped.iter().all(Option::is_none) {
         return None;
     }
+    let starts = |item: &[&TokenWithSpan], at: usize, words: &[&str]| {
+        item.get(at)
+            .is_some_and(|t| words.iter().any(|expected| word(&t.token, expected)))
+    };
+    let is_key =
+        |item: &[&TokenWithSpan]| starts(item, 0, &["PRIMARY", "UNIQUE", "FOREIGN", "CONSTRAINT"]);
+    // Keys beside names alone are not such a list: Snowflake finds no column
+    // for them (`000904`).
+    let mixed = items.iter().zip(&untyped).any(|(item, name)| match name {
+        Some((_, _, commented)) => *commented,
+        None => !is_key(item),
+    });
+    if !mixed && items.iter().any(|item| is_key(item)) {
+        return None;
+    }
     // `a NOT NULL` has no type either, which is Snowflake's syntax error; with
     // the others given one, the parser would take the word for a type.
-    let constraint = |token: &TokenWithSpan| {
-        ["NOT", "NULL", "DEFAULT", "UNIQUE", "REFERENCES"]
-            .iter()
-            .any(|expected| word(&token.token, expected))
-    };
+    const CONSTRAINTS: [&str; 9] = [
+        "NOT",
+        "NULL",
+        "DEFAULT",
+        "UNIQUE",
+        "PRIMARY",
+        "REFERENCES",
+        "IDENTITY",
+        "AUTOINCREMENT",
+        "CONSTRAINT",
+    ];
     if items.iter().any(|item| {
-        item.get(1)
-            .is_some_and(|second| constraint(second) || word(&second.token, "PRIMARY"))
-            && !item.first().is_some_and(|t| word(&t.token, "PRIMARY"))
+        !is_key(item)
+            && (starts(item, 1, &CONSTRAINTS)
+                || starts(item, 1, &["CHECK"])
+                || (starts(item, 1, &["COMMENT"]) && item.len() > 3))
     }) {
         return None;
     }

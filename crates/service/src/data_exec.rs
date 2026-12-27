@@ -1082,7 +1082,8 @@ impl CatalogExec<'_> {
         // A wrong default or key is found before the query is even read
         // (recorded 2026-12-26). What they refer to can change meanwhile, so
         // they are resolved again below.
-        if has_types {
+        // Not while a name still waits for its type from the query.
+        if has_types && untyped.is_empty() {
             let _alone = sequence::hold();
             self.define(&mut table.clone(), constraints.clone())?;
         }
@@ -1106,6 +1107,8 @@ impl CatalogExec<'_> {
                     let comment = column.comment.take();
                     *column = ColumnDef {
                         comment,
+                        // A primary key of the table has set it already.
+                        nullable: column.nullable,
                         ..ColumnDef::new(column.name.clone(), stored_type(described.ty))
                     };
                 }
