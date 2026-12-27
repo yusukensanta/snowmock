@@ -18,7 +18,8 @@ use snowmock_catalog::{CatalogObject, MetadataStore, ObjectKey};
 use snowmock_core::stack::on_stack;
 use snowmock_core::{SfError, SfResult};
 use snowmock_sql::{
-    BindLiteral, ContextFunction, ObjName, SqlQuery, VariableRef, ViewDefinition, view_definition,
+    BindLiteral, ContextFunction, ObjName, SqlQuery, Stars, VariableRef, ViewDefinition,
+    view_definition,
 };
 
 use crate::info_schema::missing;
@@ -101,6 +102,9 @@ impl Drop for Expanded {
     }
 }
 
+/// Views whose query has a `*`, by their names.
+pub(crate) type Starred = Vec<(Full, CatalogObject, Stars)>;
+
 /// Puts views into queries.
 pub(crate) struct Views<'a> {
     pub store: &'a dyn MetadataStore,
@@ -114,6 +118,8 @@ pub(crate) struct Views<'a> {
     pub variables: &'a Variables,
     /// How many functions' bodies the query is in.
     pub depth: usize,
+    /// The views read whose query has a `*`, each after those that it reads.
+    pub starred: Starred,
 }
 
 /// `query`, the text of an object in this schema, with the object's own answers to
@@ -228,7 +234,18 @@ impl Views<'_> {
             open.push(name.clone());
             let definition = self.definition(&view, open);
             open.pop();
-            found.push((name.clone(), definition.map_err(|e| in_view(&name, e))?));
+            let definition = definition.map_err(|e| in_view(&name, e))?;
+            let stars = definition.query.stars();
+            if stars != Stars::None {
+                // A column list, or a name per column, is not a lone `*`.
+                let stars = if definition.columns.is_empty() {
+                    stars
+                } else {
+                    Stars::Some
+                };
+                self.starred.push((name.clone(), view, stars));
+            }
+            found.push((name.clone(), definition));
         }
         let qualified = query.qualified(&|written| {
             full(written).map_or_else(|| written.clone(), |name| ObjName(name.to_vec()))

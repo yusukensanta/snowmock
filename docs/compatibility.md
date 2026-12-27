@@ -138,7 +138,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 - `COUNT(x.*)` is `SNOWMOCK-0001`. Snowflake counts the rows without a NULL in any column (recorded 2026-12-26); versions up to v0.14.13 counted all rows when `x` was a subquery.
 - `FOR UPDATE` fails with `000002` (`0A000`), as recorded on Snowflake. For the Time Travel clauses Snowflake has errors of its own, recorded for a table without history (`000707`, `000709`) and without change tracking (`091930`); snowmock answers `SNOWMOCK-0001` in every case.
 - A query reads a view as the view's query in its place, also in joins, subqueries, CTEs and other views, with the view's tables resolved in the view's own schema. Compared with a real account on 2026-12-26 ([views-and-ctas](internals/views-and-ctas.md)), what differs is:
-  - `CREATE VIEW` fails for a missing table (`002003`) or column (`000904`), but other errors of the query show only when the view is read. Reading a view gives the columns its query has now, where Snowflake fixes them at creation and then answers `002057`; `DESCRIBE`, `SHOW COLUMNS` and `INFORMATION_SCHEMA.COLUMNS` show those of the creation, as Snowflake does (#417).
+  - `CREATE VIEW` fails for a missing table (`002003`) or column (`000904`), but other errors of the query show only when the view is read. Reading a view whose query now gives another number of columns is `002057`, and a `SELECT *` view whose column names changed `002334`, as on Snowflake (up to v0.16.0 it gave the columns the query had then); `DESCRIBE`, `SHOW COLUMNS` and `INFORMATION_SCHEMA.COLUMNS` show those of the creation, as Snowflake does (#417).
   - A table and a view can't share a name (`001998`). A data directory written by v0.14.13 or earlier can hold both; the table is read.
   - A view that reads staged files fails; it works on Snowflake.
   - `CREATE TABLE … AS SELECT` with policies, tags, `CHANGE_TRACKING` and the collation settings are `SNOWMOCK-0001`, and so are those clauses on `CREATE TABLE … LIKE`. `LIKE` takes a view as its source.
@@ -254,7 +254,7 @@ These recorded behaviours are easy to get wrong, so each is listed here with the
 - **`SHOW EVENT ROUTING TABLES`** takes no `IN` clause, `STARTS WITH` or `LIMIT`. `IN` and `STARTS WITH` fail with a `TOK_IN` or `TOK_STARTS_WITH` error, and `LIMIT` is read as an object name (#115, #132).
 - **`DESCRIBE USER`** columns are `property`, `value`, `default` and `description`. That matches the docs' example, not their Output section.
 - A `CREATE … IF NOT EXISTS` that finds its object, and the common forms of DDL that fails to compile, leave an open transaction open, as on Snowflake; up to v0.14.13 they committed it, and a later `ROLLBACK` undid nothing. Some still commit, such as a `CREATE VIEW` with a wrong query ([views-and-ctas](internals/views-and-ctas.md#differences)).
-- **`ALTER TABLE … RENAME COLUMN`** (recorded 2026-12-26) leaves an open transaction open, unlike `ADD COLUMN`. A column of the clustering key can't be renamed (`003320`). A `SELECT *` view over the table shows the new name, where Snowflake fails with `002334`.
+- **`ALTER TABLE … RENAME COLUMN`** (recorded 2026-12-26) leaves an open transaction open, unlike `ADD COLUMN`. A column of the clustering key can't be renamed (`003320`). A `SELECT *` view over the table then fails with `002334`.
 - **`ALTER TABLE … ADD COLUMN`** on a table with rows (#153):
   - Existing rows read the new column's DEFAULT, or NULL.
   - A column dropped and added again reads NULL in old rows.

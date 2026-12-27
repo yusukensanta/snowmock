@@ -738,6 +738,7 @@ fn read_body(
         count: 0,
         variables,
         depth,
+        starred: Vec::new(),
     };
     let query = views.expand(&query, &full, &mut Vec::new())?;
     body.query = at_home(store, query, overload.home(), false)?;

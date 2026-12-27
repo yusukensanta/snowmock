@@ -169,7 +169,11 @@ impl CatalogExec<'_> {
         };
         let sequences = !parsed.query.sequence_candidates().is_empty();
         match self.plan_view(&candidate, full) {
-            Ok(columns) => check_names(&parsed, &columns),
+            // A view over one whose columns have changed can't be made.
+            Ok((columns, starred)) => {
+                self.check_starred(starred)?;
+                check_names(&parsed, &columns)
+            }
             // A view can read a sequence of the schema that reads it, which
             // isn't found here.
             Err(e) if e.code == "000904" && sequences => Ok(()),
