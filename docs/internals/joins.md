@@ -158,7 +158,7 @@ The engine runs `EXISTS`, and a correlated `IN` or scalar subquery over both sid
 - **`HAVING` over an alias named like the key.** `SELECT MAX(x) AS id FROM a JOIN b USING (id) HAVING id > 1` fails with `000979` as on Snowflake, but names the key `A.ID`, where Snowflake has `SYS_VW.ID` (recorded 2026-12-26). In `WHERE`, `GROUP BY`, `HAVING` and `QUALIFY` snowmock takes the key before such an alias, and in `ORDER BY` the alias; other statements of this kind aren't recorded.
 
 - **A right key in a subquery** that has a table which could take the left one's name gives that table an alias of its own. Which table a column is of is worked out as Snowflake scopes names (`one_key.rs`). `f(b.*)` over a `b` whose columns aren't known fails with `SNOWMOCK-0001`.
-- **A `LATERAL` that compares with the outer row by another operator than `=` in a subquery of its `FROM`** (`c.z > a.x`), or a `LEFT JOIN LATERAL` without `ON` over one, is `SNOWMOCK-0001`; Snowflake runs these (recorded 2026-12-27).
+- **Some `LATERAL`s that read the outer row in a subquery of their `FROM` or in a CTE** still fail with an error, never with other rows: a comparison other than `=` (`c.z > a.x`), `OR`, `UNION ALL` or `ORDER BY … LIMIT` there, `GROUP BY`, `DISTINCT` or a window above an aggregate of it, and `LEFT JOIN LATERAL` without `ON` over one (`SNOWMOCK-0001`); such a subquery joined to another source on no key of its own, or such a CTE read by a subquery of an expression (`000904`); and such a CTE read twice without its key column (`002031`). Snowflake runs the comparison by `>` and the `LEFT JOIN LATERAL` (recorded 2026-12-27); the others aren't recorded.
 
 ## Try it
 
