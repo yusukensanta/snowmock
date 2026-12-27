@@ -78,6 +78,7 @@ use crate::chains;
 use crate::decode;
 use crate::domains;
 use crate::float_step;
+use crate::format_funcs;
 use crate::guarded_filter::GuardedFilter;
 use crate::in_order::InOrder;
 use crate::lazy::{self, BETWEEN, Lazy};
@@ -86,6 +87,7 @@ use crate::long::{KeepOrder, LISTED, LONG, balance, balanced};
 use crate::missing_sorts::AddMissingSorts;
 use crate::regexp;
 use crate::sign;
+use crate::timestamp_tz;
 use crate::week::FUNCTIONS;
 
 /// `rules` with this module's in place of the engine's.
@@ -774,7 +776,12 @@ fn tried_call(mut call: ScalarFunction, schema: &DFSchema) -> Result<Transformed
         return Ok(Transformed::yes(crate::to_boolean::words(text, true)));
     }
     // Their last argument says whether they are tried already, as `TRY_CAST` is.
-    if [crate::number_text::FLOAT, crate::number_format::NAME].contains(&call.func.name())
+    if [
+        crate::number_text::FLOAT,
+        crate::number_format::NAME,
+        timestamp_tz::NAME,
+    ]
+    .contains(&call.func.name())
         && let Some(try_) = call.args.last_mut()
         && *try_ == datafusion::logical_expr::lit(false)
     {
@@ -847,7 +854,9 @@ fn tried_function(mut call: ScalarFunction) -> Transformed<Expr> {
     let name = call.func.name();
     // As far as [`call_class`] knows, a constant pattern is valid.
     let constant = regexp::is_one(name) && call.args[1..].iter().all(|a| a.as_literal().is_some());
-    let tried = domains::tried(name).or_else(|| regexp::tried(name));
+    let tried = domains::tried(name)
+        .or_else(|| regexp::tried(name))
+        .or_else(|| format_funcs::tried(&call.func));
     match tried.filter(|_| !constant) {
         Some(tried) => {
             call.func = Arc::new(tried);
@@ -866,7 +875,10 @@ fn is_strict(name: &str) -> bool {
         || FUNCTIONS.iter().any(|f| f.0 == name)
 }
 
-const STRICT: [&str; 38] = [
+const STRICT: [&str; 41] = [
+    format_funcs::READ,
+    format_funcs::TRY_READ,
+    timestamp_tz::NAME,
     sign::NAME,
     crate::number_format::NAME,
     crate::number_text::FLOAT,
@@ -1530,6 +1542,10 @@ pub(crate) fn own_class(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class
     (own, moved)
 }
 
+fn is_date(ty: &DataType) -> bool {
+    matches!(ty, DataType::Date32 | DataType::Date64)
+}
+
 #[allow(clippy::too_many_lines)] // one table
 fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
     let name = call.name();
@@ -1578,9 +1594,11 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         },
         "snowmock_timestamp_tz" => match call.args().first().map(|a| a.data_type(schema)) {
             _ if literal(2) == Some(&ScalarValue::from(true)) => Class::Plain,
-            Some(Ok(from)) if from.is_temporal() => Class::Edge,
+            // A date can be far outside the instants there are, as `9999-12-31` is.
+            Some(Ok(from)) if from.is_temporal() && !is_date(&from) => Class::Edge,
             _ => Class::Date,
         },
+        "snowmock_to_ltz" | "snowmock_ltz_cast" if are(is_date) => Class::Date,
         // They fail for a zero divisor, a negative number, and part 0.
         "sqrt" | "power" if call.args().first().is_some_and(not_negative) => Class::Plain,
         "power" if literal(1).is_some_and(is_whole) => Class::Plain,
@@ -1591,6 +1609,7 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         "acos" | "asin" => Class::Angle,
         _ if domains::is_one(name) => Class::Domain,
         _ if domains::is_tried(name) => Class::Plain,
+        format_funcs::TRY_READ => Class::Plain,
         // With digits to spare the result fits.
         "snowmock_add" | "snowmock_subtract" | "snowmock_multiply"
             if matches!(call.return_type(), DataType::Decimal128(p, _) if *p < 38)
@@ -3047,6 +3066,18 @@ mod tests {
                 "snowmock_try_to_ltz",
                 true,
             ),
+            ("to_timestamp(y.s) >= '2024-05-01'", "TRY_CAST", true),
+            (
+                "to_timestamp(y.s, 'YYYY-MM-DD') >= '2024-05-01'",
+                "snowmock_try_read_format(",
+                true,
+            ),
+            (
+                "to_date(y.s, 'YYYY-MM-DD') is null",
+                "snowmock_try_read_format(",
+                true,
+            ),
+            ("y.s::timestamp_tz is not null", ", 9, true)", true),
             ("y.s::varchar(3) = 'abc'", ", 3, true)", true),
             ("iff(y.q = 0, 0, 10 / y.q) > 1", "nullif", true),
             ("case when y.q > 0 then 10 / y.q end > 1", "nullif", true),
