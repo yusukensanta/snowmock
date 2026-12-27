@@ -80,7 +80,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - A whole number counts from 1970, in seconds below 31536000000, then in milliseconds, microseconds and nanoseconds. So `20261225` is a day in 1970. A number with a fraction or a `+` fails.
   - Months, days and clock parts may have one digit. Names of months and days are in English, in any case, in full or three letters long, and the day's name isn't compared with the date. A year of two digits is one of the first century: `12/25/26` is in the year 26.
   - `2026/12/25`, `2026-12`, `Dec 25, 2026`, `25-Dec-2026 06:07:08` and `2026-12-25 06:07:08 UTC` are not read.
-- A column of a `VALUES` list has the longest length or the largest scale of its cells, as a `UNION` has (recorded 2026-12-25, #300), and is a `TIMESTAMP_LTZ` if one of them is: `VALUES ('…'::TIMESTAMP_NTZ(3)), (NULL)` is a `TIMESTAMP_NTZ(3)`, and `('ab'::VARCHAR(5)), ('abcdefg')` a `VARCHAR(7)`.
+- A column of a `VALUES` list has the longest length or the largest scale of its cells, as a `UNION` has (recorded 2026-12-25, #300; also where all its cells are constants, `text_lengths.rs`, recorded 2026-12-27, #291: a table made from `('abc'), ('a')` has a `VARCHAR(3)`), and is a `TIMESTAMP_LTZ` if one of them is: `VALUES ('…'::TIMESTAMP_NTZ(3)), (NULL)` is a `TIMESTAMP_NTZ(3)`, and `('ab'::VARCHAR(5)), ('abcdefg')` a `VARCHAR(7)`.
 - A value stored in a `TIME(n)`, `TIMESTAMP_NTZ(n)` or `TIMESTAMP_LTZ(n)` column loses the digits after the `n`th, by `INSERT`, `UPDATE`, `MERGE` and `COPY` alike (recorded 2026-12-25). They are cut toward the past: `1969-12-31 23:59:59.5` becomes `23:59:59` in a `TIMESTAMP_NTZ(0)`.
 - `TO_CHAR` (`TO_VARCHAR`), `TO_DATE` (`DATE`), `TO_TIME` (`TIME`), `TO_TIMESTAMP` with `_NTZ`, `_LTZ` and `_TZ`, and the `TRY_TO_…` forms take a format string (recorded 2026-12-25 on 10.44, #355; some 220 cases are in `crates/exec/src/formats_recorded.txt`).
   - With one argument they are the cast to their type. `TO_TIMESTAMP` is `TO_TIMESTAMP_NTZ`. The result has scale 9.
@@ -246,6 +246,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 
 ## Differences
 
+- `COALESCE`, `NVL`, `NVL2`, `CASE`, `IFF`, `GREATEST` and `LEAST` over a `VALUES` column of constants are still `VARCHAR(16777216)`: they are typed before the list has its length (#291). `LOWER` of such a column has the column's length, so a `CREATE TABLE … AS SELECT LOWER(…)` of a value that grows (`'İ'`) is `100078`; what Snowflake does there isn't recorded.
 - **A path into a stored column** (above): where Snowflake's exemption from the length check ends was recorded for the shapes named there only.
 - Some pairs that Snowflake compares are `SNOWMOCK-0001`, such as a boolean and a number, or a boolean and a string in a `FULL JOIN … USING`. Where arithmetic or a `CASE` is one side, or what a scalar subquery gives, of a comparison that Snowflake refuses, snowmock can give a result; `IN` and `BETWEEN` over `OBJECT` or `ARRAY` fail with `SNOWMOCK-0001`.
 

@@ -1471,7 +1471,9 @@ async fn plan(
         .and_then(format_funcs::from_numbers)
         .and_then(format_funcs::with_scales)
         .and_then(literal::with_lengths)
-        .and_then(text_lengths::with_lengths)
+        // Not in the own list of an `INSERT`, whose errors name the unsized
+        // types (recorded 2026-12-27).
+        .and_then(|p| text_lengths::with_lengths(p, columns.is_empty()))
         .and_then(aggregates::retype)
         .and_then(plan_widths::widest)
         .and_then(coerce::rewrite)
