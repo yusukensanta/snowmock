@@ -98,11 +98,25 @@ fn skip_quoted(bytes: &[u8], start: usize, quote: u8, backslash: bool) -> usize 
     bytes.len()
 }
 
-fn skip_whitespace(bytes: &[u8], mut i: usize) -> usize {
-    while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
-        i += 1;
+/// The index of the first byte from `i` that is no white space and in no comment.
+fn skip_blank(bytes: &[u8], mut i: usize) -> usize {
+    loop {
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        match bytes.get(i..i + 2) {
+            Some(b"--" | b"//") => {
+                while bytes.get(i).is_some_and(|b| *b != b'\n') {
+                    i += 1;
+                }
+            }
+            Some(b"/*") => {
+                let end = bytes[i + 2..].windows(2).position(|w| w == b"*/");
+                i = end.map_or(bytes.len(), |end| i + end + 4);
+            }
+            _ => return i,
+        }
     }
-    i
 }
 
 /// The quoted name that the argument of an `IDENTIFIER` call at `arg` gives, and the
@@ -207,19 +221,19 @@ pub fn resolve_identifiers(sql: &str, given: Given<'_>) -> SfResult<Option<Named
                 {
                     i += 1;
                 }
-                let open = skip_whitespace(bytes, i);
+                let open = skip_blank(bytes, i);
                 if !sql[start..i].eq_ignore_ascii_case("IDENTIFIER")
                     || bytes.get(open) != Some(&b'(')
                 {
                     continue;
                 }
-                let arg = skip_whitespace(bytes, open + 1);
+                let arg = skip_blank(bytes, open + 1);
                 if bytes.get(arg) == Some(&b'?') {
                     placeholders += 1;
                     consumed.push(placeholders);
                 }
                 let (name, after) = argument(sql, arg, placeholders, given)?;
-                let close = skip_whitespace(bytes, after);
+                let close = skip_blank(bytes, after);
                 if bytes.get(close) != Some(&b')') {
                     let found: String = sql[after..].chars().take(20).collect();
                     return Err(invalid(found.trim()));

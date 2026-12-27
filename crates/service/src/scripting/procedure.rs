@@ -152,7 +152,13 @@ impl Service {
             return Ok(None);
         }
         let mut calls: Vec<script::TableCall> = Vec::new();
-        for found in script::table_calls(sql) {
+        for mut found in script::table_calls(sql) {
+            // The other statements take the name after this.
+            if let Some(from @ NameFrom::Session(..)) = &found.call.name_from
+                && let Ok(name) = Run::new(self, session).name_from(from)
+            {
+                found.call.name = name;
+            }
             // One in the arguments of another runs when those are computed.
             let is_inside = |outer: &script::TableCall| found.at.start < outer.at.end;
             if !calls.last().is_some_and(is_inside)
