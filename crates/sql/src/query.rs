@@ -2809,7 +2809,14 @@ impl VisitorMut for QualifyWildcards<'_> {
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
         self.ctes.enter(query, |cte| {
             let columns = known_columns(&cte.query.body);
-            columns.filter(|_| cte.alias.columns.is_empty())
+            let list = &cte.alias.columns;
+            if list.is_empty() {
+                return columns;
+            }
+            // A list names all of them: another number of names is an error.
+            columns
+                .filter(|columns| columns.len() == list.len())
+                .map(|_| list.iter().map(|c| c.name.value.clone()).collect())
         });
         self.qualify(&mut query.body);
         ControlFlow::Continue(())
