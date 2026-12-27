@@ -1542,6 +1542,10 @@ pub(crate) fn own_class(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class
     (own, moved)
 }
 
+fn is_date(ty: &DataType) -> bool {
+    matches!(ty, DataType::Date32 | DataType::Date64)
+}
+
 #[allow(clippy::too_many_lines)] // one table
 fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
     let name = call.name();
@@ -1585,9 +1589,11 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         },
         "snowmock_timestamp_tz" => match call.args().first().map(|a| a.data_type(schema)) {
             _ if literal(2) == Some(&ScalarValue::from(true)) => Class::Plain,
-            Some(Ok(from)) if from.is_temporal() => Class::Edge,
+            // A date can be far outside the instants there are, as `9999-12-31` is.
+            Some(Ok(from)) if from.is_temporal() && !is_date(&from) => Class::Edge,
             _ => Class::Date,
         },
+        "snowmock_to_ltz" | "snowmock_ltz_cast" if are(is_date) => Class::Date,
         // They fail for a zero divisor, a negative number, and part 0.
         "sqrt" | "power" if call.args().first().is_some_and(not_negative) => Class::Plain,
         "power" if literal(1).is_some_and(is_whole) => Class::Plain,

@@ -244,9 +244,9 @@ fn read(array: &ArrayRef, try_: bool, tz: Tz) -> Result<(TimestampNanosecondArra
         }
         DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) => {
             let instant_already = matches!(array.data_type(), DataType::Timestamp(_, Some(_)));
-            // A date past 2262 would be NULL without `safe: false`.
+            // A date past 2262 is NULL if this is a `TRY_CAST`, and else an error.
             let options = CastOptions {
-                safe: false,
+                safe: try_,
                 ..CastOptions::default()
             };
             let ns_type = DataType::Timestamp(TimeUnit::Nanosecond, None);
