@@ -466,6 +466,27 @@ fn a_timestamp_too_far_for_the_engine_names_the_range() {
     }
 }
 
+/// A string beside a `TIMESTAMP_NTZ` is one, so a number has no common type with the
+/// two, and the session's format says how `NULLIF` reads it (recorded 2026-12-27).
+#[test]
+fn a_string_beside_a_timestamp_is_one() {
+    let s = session();
+    rows(&s, "create table m (n timestamp_ntz, i int, s varchar)").unwrap();
+    rows(&s, "insert into m values ('2024-01-02', 5, '2024-01-03')").unwrap();
+    for sql in [
+        "select case i when 5 then s when 6 then n else 0 end from m",
+        "select s from m union all select i from m union all select n from m",
+    ] {
+        assert!(rows(&s, sql).is_err(), "{sql}");
+    }
+    let format = "alter session set timestamp_input_format = 'DD/MM/YYYY'";
+    rows(&s, format).unwrap();
+    let same = "select nullif(n, '02/01/2024') is null from m";
+    assert_eq!(rows(&s, same).unwrap(), ["true"]);
+    let e = rows(&s, "select nullif(n, '2024-01-02') from m").unwrap_err();
+    assert_eq!(e.code, "100035", "{}", e.message);
+}
+
 /// Snowflake has the type, but takes no `BINARY` for it. The engine did, and gave
 /// the bytes to functions.
 #[test]

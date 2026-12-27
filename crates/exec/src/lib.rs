@@ -1867,6 +1867,7 @@ fn value_at(col: &ArrayRef, i: usize, zone: Tz) -> SfResult<Value> {
         DataType::Time64(TimeUnit::Nanosecond) => {
             Value::Time(col.as_primitive::<Time64NanosecondType>().value(i))
         }
+        // One of the engine's own; snowmock's are read above.
         DataType::Timestamp(unit, tz) => {
             let raw = match unit {
                 TimeUnit::Second => col.as_primitive::<TimestampSecondType>().value(i),
