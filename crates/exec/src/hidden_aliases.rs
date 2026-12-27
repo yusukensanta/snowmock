@@ -1,4 +1,4 @@
-//! Correlated subqueries with an inner subquery in `FROM` that has no alias.
+//! Correlated subqueries with an inner subquery in `FROM`.
 //!
 //! `snowmock-sql` gives such a subquery a hidden alias, which keeps the names
 //! inside it from the query around it (#362). The engine can't always move a
@@ -8,7 +8,11 @@
 //!
 //! The names are resolved when the plan is made, so by then a projection that
 //! gives the columns the alias's name does the same. The engine adds the
-//! columns it needs to a projection. An alias that someone wrote stays.
+//! columns it needs to a projection.
+//!
+//! In a `LATERAL` this goes for an alias that someone wrote too, and for the
+//! name of a `WITH` query (#616). Elsewhere those stay: the engine runs some
+//! queries with them that it refuses without.
 
 use std::sync::Arc;
 
@@ -18,7 +22,8 @@ use datafusion::logical_expr::{Expr, LogicalPlan, Projection, SubqueryAlias};
 use datafusion::optimizer::optimizer::ApplyOrder;
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 
-/// Makes a projection of each hidden alias above a correlated condition. It
+/// Makes a projection of each hidden alias above a correlated condition, and
+/// in a `LATERAL` of each alias above one. It
 /// has to run before the engine's rules that decorrelate.
 #[derive(Debug)]
 pub(crate) struct ProjectHiddenAliases;
@@ -38,23 +43,49 @@ impl OptimizerRule for ProjectHiddenAliases {
         plan: LogicalPlan,
         _config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        let LogicalPlan::SubqueryAlias(SubqueryAlias { input, alias, .. }) = &plan else {
-            return Ok(Transformed::no(plan));
-        };
-        if !snowmock_sql::is_hidden_alias(alias.table()) || !is_correlated(input)? {
-            return Ok(Transformed::no(plan));
+        if let LogicalPlan::SubqueryAlias(alias) = &plan
+            && snowmock_sql::is_hidden_alias(alias.alias.table())
+        {
+            return projected(alias, plan.clone());
         }
-        let columns = input
-            .schema()
-            .iter()
-            .map(|(qualifier, field)| {
-                Expr::Column(Column::new(qualifier.cloned(), field.name()))
-                    .alias_qualified(Some(alias.clone()), field.name())
+        // A `LATERAL` is a child of its join. A query in an expression is no
+        // child of a node, though the rule is called on it as one too.
+        plan.map_children(|child| {
+            let LogicalPlan::Subquery(lateral) = &child else {
+                return Ok(Transformed::no(child));
+            };
+            let inner = Arc::unwrap_or_clone(Arc::clone(&lateral.subquery));
+            let inner = inner.transform_down(|node| match &node {
+                LogicalPlan::SubqueryAlias(alias) => projected(alias, node.clone()),
+                _ => Ok(Transformed::no(node)),
+            })?;
+            Ok(if inner.transformed {
+                let inner = lateral.with_plan(Arc::new(inner.data));
+                Transformed::yes(LogicalPlan::Subquery(inner))
+            } else {
+                Transformed::no(child)
             })
-            .collect();
-        let projection = Projection::try_new(columns, Arc::clone(input))?;
-        Ok(Transformed::yes(LogicalPlan::Projection(projection)))
+        })
     }
+}
+
+/// `plan`, which is `aliased`, as a projection with the same names, if a
+/// condition below reads the outer row.
+fn projected(aliased: &SubqueryAlias, plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    let SubqueryAlias { input, alias, .. } = aliased;
+    if !is_correlated(input)? {
+        return Ok(Transformed::no(plan));
+    }
+    let columns = input
+        .schema()
+        .iter()
+        .map(|(qualifier, field)| {
+            Expr::Column(Column::new(qualifier.cloned(), field.name()))
+                .alias_qualified(Some(alias.clone()), field.name())
+        })
+        .collect();
+    let projection = Projection::try_new(columns, Arc::clone(input))?;
+    Ok(Transformed::yes(LogicalPlan::Projection(projection)))
 }
 
 /// Whether a node of `plan` reads a column from outside it. A `LATERAL` inside

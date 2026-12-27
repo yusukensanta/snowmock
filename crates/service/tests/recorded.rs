@@ -278,6 +278,7 @@ macro_rules! recorded {
 }
 
 recorded! {
+    lateral_correlated_from
     aggregate_names
     alias_column_list_wildcard
     cte_column_list_wildcard
