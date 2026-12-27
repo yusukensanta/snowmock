@@ -20,7 +20,7 @@
 //! exclude the rows on which it fails.
 //!
 //! With as many cross joins in both, the engine's order stays if the catalog's row counts
-//! and ranges of whole numbers say that it has fewer rows between the joins (#374). The
+//! and ranges of whole numbers say that it has far fewer rows between the joins (#374). The
 //! new one can start with a key of few values: `b` and `a` by their five regions, where
 //! the engine has ten rows of `s` first. Nor is the engine's always the better one.
 //!
@@ -201,14 +201,16 @@ fn order_tree(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
         // The first of the best.
         let best = orders.min_by_key(|steps| cost(steps)).unwrap_or_default();
         // The engine's order loses a condition, but a filter can test that. With as many
-        // cross joins it can still be the one with fewer rows between the joins. It has no
-        // regard for keys that can fail.
-        let is_smaller = !ranked.iter().any(|pair| pair.can_fail)
-            && cost(&best).0 == cost(&steps).0
+        // cross joins it can still be the one with far fewer rows between the joins. It
+        // has no regard for conditions that can fail, so there must be none.
+        let fails = |e: &Expr| !never_fails(e, top.schema());
+        let is_smaller = cost(&best).0 == cost(&steps).0
             && matches!(
-                (rows_between(&steps, &inputs), rows_between(&best, &inputs)),
-                (Some(engine), Some(best)) if engine < best
-            );
+                (rows_between(&steps, &inputs, true), rows_between(&best, &inputs, false)),
+                (Some(engine), Some(best)) if engine * FEWER < best
+            )
+            && !ranked.iter().any(|pair| pair.can_fail)
+            && !filters.iter().chain(condition).any(fails);
         if !is_smaller {
             steps = best;
         }
@@ -415,10 +417,16 @@ fn cost(steps: &[Step]) -> (usize, Reverse<usize>) {
     (cross, Reverse(keys.sum()))
 }
 
+/// How many times fewer rows the engine's order must have to stay. The estimates are
+/// rough: a range says how many values a key has at most, not how many it has.
+const FEWER: f64 = 10.0;
+
 /// About how many rows the joins but the last one give together, if the tables are known.
 /// The last one gives the same in every order. Conditions of the inputs don't count.
+/// A key whose number of values isn't known counts as unique, which makes the result too
+/// small if it isn't. With `all_known` there is no result then.
 #[allow(clippy::cast_precision_loss)] // an estimate
-fn rows_between(steps: &[Step], inputs: &[&LogicalPlan]) -> Option<f64> {
+fn rows_between(steps: &[Step], inputs: &[&LogicalPlan], all_known: bool) -> Option<f64> {
     let mut steps = steps.iter();
     let rows = |at: usize| Some(table_of(inputs[at], None)?.0.rows() as f64);
     let mut joined = rows(steps.next()?.0)?;
@@ -429,7 +437,7 @@ fn rows_between(steps: &[Step], inputs: &[&LogicalPlan]) -> Option<f64> {
         for pair in pairs {
             // Each value of the side with more of them meets as many rows of the other.
             let sides = [(&pair.key.0, &pair.left), (&pair.key.1, &pair.right)];
-            let values = sides.map(|(key, reads)| values_of(key, reads, inputs));
+            let values = sides.map(|(key, reads)| values_of(key, reads, inputs, all_known));
             joined /= values[0]?.max(values[1]?).max(1.0);
         }
         all += joined;
@@ -437,10 +445,15 @@ fn rows_between(steps: &[Step], inputs: &[&LogicalPlan]) -> Option<f64> {
     Some(all)
 }
 
-/// About how many values `key` has, which reads these inputs: as many as rows if nothing
-/// else is known.
+/// The most values that `key` can have, which reads these inputs: as many as rows if
+/// nothing else is known, or `None` with `known`.
 #[allow(clippy::cast_precision_loss)] // an estimate
-fn values_of(key: &Expr, reads: &BTreeSet<usize>, inputs: &[&LogicalPlan]) -> Option<f64> {
+fn values_of(
+    key: &Expr,
+    reads: &BTreeSet<usize>,
+    inputs: &[&LogicalPlan],
+    known: bool,
+) -> Option<f64> {
     let mut rows = 1.0_f64;
     for at in reads {
         rows = rows.max(table_of(inputs[*at], None)?.0.rows() as f64);
@@ -450,11 +463,14 @@ fn values_of(key: &Expr, reads: &BTreeSet<usize>, inputs: &[&LogicalPlan]) -> Op
         key = &cast.expr;
     }
     let (Expr::Column(column), Some(at)) = (key, reads.first()) else {
-        return Some(rows);
+        return (!known).then_some(rows);
     };
     let most = table_of(inputs[*at], Some(column))
         .and_then(|(table, name)| table.most_values(name.as_deref()?));
-    Some(most.map_or(rows, |most| rows.min(most as f64)))
+    match most {
+        Some(most) => Some(rows.min(most as f64)),
+        None => (!known).then_some(rows),
+    }
 }
 
 /// The table whose rows `plan` gives, all or some of them, with the name that `column` of
