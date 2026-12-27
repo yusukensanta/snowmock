@@ -227,7 +227,7 @@ impl VisitorMut for Normalize<'_> {
                     keep_tops(&mut cte.query.body);
                 }
                 if with.recursive && refers_to(&cte.query, &cte.alias.name) {
-                    widen_anchor(&mut cte.query.body, self.source.as_ref());
+                    widen_anchor(&mut cte.query.body, &cte.alias, self.source.as_ref());
                     alias_itself(&mut cte.query.body, &cte.alias.name);
                 }
             }
@@ -2421,20 +2421,122 @@ impl VisitorMut for AliasItself<'_> {
 
 /// Wraps each column of a recursive CTE's anchor (the left side of its
 /// `UNION`) in `snowmock_widen`, which types a number as `NUMBER(38,s)`, as
-/// Snowflake types the CTE's column. The columns are aliased first, so their
-/// names are those of the expressions as written.
-fn widen_anchor(body: &mut SetExpr, source: Option<&Source>) {
-    let SetExpr::SetOperation { left, .. } = body else {
+/// Snowflake types the CTE's column. A column that every step only copies keeps
+/// the anchor's type (recorded 2026-12-27, #231). The columns are aliased first,
+/// so their names are those of the expressions as written.
+fn widen_anchor(body: &mut SetExpr, cte: &TableAlias, source: Option<&Source>) {
+    let SetExpr::SetOperation { left, right, .. } = body else {
         return;
     };
     alias_projection(left, source);
-    widen_selects(left);
+    let columns: Vec<String> = if cte.columns.is_empty() {
+        output_names(left)
+    } else {
+        cte.columns.iter().map(|c| c.name.value.clone()).collect()
+    };
+    let mut copied = vec![true; columns.len()];
+    let mut steps = 0;
+    for branch in [&**left, &**right] {
+        copies(branch, &cte.name, &columns, &mut copied, &mut steps);
+    }
+    if steps == 0 {
+        copied.clear();
+    }
+    widen_selects(left, &copied);
 }
 
-fn widen_selects(body: &mut SetExpr) {
+/// The names of the columns of the first branch of `body`.
+fn output_names(body: &SetExpr) -> Vec<String> {
+    match body {
+        SetExpr::Select(select) => select
+            .projection
+            .iter()
+            .map(|item| match item {
+                SelectItem::ExprWithAlias { alias, .. } => alias.value.clone(),
+                _ => String::new(),
+            })
+            .collect(),
+        SetExpr::SetOperation { left, .. } => output_names(left),
+        SetExpr::Query(q) => output_names(&q.body),
+        _ => Vec::new(),
+    }
+}
+
+/// Clears `copied` where a SELECT of `body` that reads the CTE `name` has
+/// something else than the column of that place, and counts those in `steps`.
+fn copies(
+    body: &SetExpr,
+    name: &Ident,
+    columns: &[String],
+    copied: &mut [bool],
+    steps: &mut usize,
+) {
+    let canon = |ident: &Ident| {
+        let mut ident = ident.clone();
+        canon_ident(&mut ident);
+        ident.value
+    };
     match body {
         SetExpr::Select(select) => {
-            for item in &mut select.projection {
+            // What the SELECT calls the CTE, if it reads it.
+            let factors = select.from.iter().flat_map(|from| {
+                std::iter::once(&from.relation).chain(from.joins.iter().map(|j| &j.relation))
+            });
+            let called = factors.into_iter().find_map(|factor| match factor {
+                TableFactor::Table {
+                    name: table, alias, ..
+                } => match table.0.as_slice() {
+                    [ObjectNamePart::Identifier(id)] if canon(id) == name.value => Some(
+                        alias
+                            .as_ref()
+                            .map_or_else(|| name.value.clone(), |a| canon(&a.name)),
+                    ),
+                    _ => None,
+                },
+                _ => None,
+            });
+            let Some(called) = called else {
+                return;
+            };
+            *steps += 1;
+            // A `*` puts the columns at places of its own.
+            let plain = select.projection.len() == columns.len();
+            for (i, (column, copy)) in columns.iter().zip(copied).enumerate() {
+                let item = match select.projection.get(i).filter(|_| plain) {
+                    Some(
+                        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. },
+                    ) => expr,
+                    _ => {
+                        *copy = false;
+                        continue;
+                    }
+                };
+                *copy &= match item {
+                    Expr::Identifier(id) => canon(id) == *column,
+                    Expr::CompoundIdentifier(parts) => matches!(
+                        parts.as_slice(),
+                        [table, id] if canon(table) == called && canon(id) == *column
+                    ),
+                    _ => false,
+                };
+            }
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            copies(left, name, columns, copied, steps);
+            copies(right, name, columns, copied, steps);
+        }
+        SetExpr::Query(q) => copies(&q.body, name, columns, copied, steps),
+        _ => {}
+    }
+}
+
+fn widen_selects(body: &mut SetExpr, copied: &[bool]) {
+    match body {
+        SetExpr::Select(select) => {
+            for (i, item) in select.projection.iter_mut().enumerate() {
+                if copied.get(i) == Some(&true) {
+                    continue;
+                }
                 if let SelectItem::ExprWithAlias { expr, .. } = item {
                     let inner = std::mem::replace(expr, Expr::value(sqlparser::ast::Value::Null));
                     *expr = Expr::Function(Function {
@@ -2455,10 +2557,10 @@ fn widen_selects(body: &mut SetExpr) {
             }
         }
         SetExpr::SetOperation { left, right, .. } => {
-            widen_selects(left);
-            widen_selects(right);
+            widen_selects(left, copied);
+            widen_selects(right, copied);
         }
-        SetExpr::Query(q) => widen_selects(&mut q.body),
+        SetExpr::Query(q) => widen_selects(&mut q.body, copied),
         _ => {}
     }
 }
