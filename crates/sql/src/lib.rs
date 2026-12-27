@@ -1013,6 +1013,11 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     let written = double_dot::written_out(sql);
     let sql = written.as_deref().unwrap_or(sql);
     if let Some(options) = schema_options::take(sql) {
+        if let Some(option) = options.unkept {
+            return Err(SfError::not_supported(format!(
+                "CREATE SCHEMA with {option}"
+            )));
+        }
         let mut compiled = compile(&options.rest)?;
         if let Compiled::CreateSchema {
             transient, comment, ..
