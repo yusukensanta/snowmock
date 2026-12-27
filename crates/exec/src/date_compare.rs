@@ -456,6 +456,26 @@ impl Rewriter<'_> {
     }
 }
 
+/// Makes `left <op> right` of a `DATE` and a timestamp one by day, in the zone
+/// `time_zone`. [`rewrite`] does so for the comparisons that are only seen in the plan.
+pub(crate) fn pair(
+    (left, op, right): (&mut Expr, Operator, &mut Expr),
+    schema: &DFSchema,
+    time_zone: &str,
+) -> Result<bool> {
+    Rewriter { time_zone }.pair(left, op, right, schema)
+}
+
+/// [`pair`] for the two arguments of a `NULLIF`, which has the type of the first.
+pub(crate) fn nullif(
+    first: &Expr,
+    second: &mut Expr,
+    schema: &DFSchema,
+    time_zone: &str,
+) -> Result<bool> {
+    Rewriter { time_zone }.list(first, vec![(second, To::Same)], schema)
+}
+
 /// `plan` with each comparison of a `DATE` and a timestamp made by day.
 pub(crate) fn rewrite(plan: LogicalPlan, time_zone: &str) -> Result<LogicalPlan> {
     let rewriter = Rewriter { time_zone };

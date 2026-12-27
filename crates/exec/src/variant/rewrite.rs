@@ -26,6 +26,7 @@
 //! A statement that names no semi-structured column and calls none of the
 //! functions is not looked at.
 
+use crate::comparisons;
 use crate::instants::{is_ltz, is_ntz, is_ntz_or_ltz};
 use crate::typing::TypeOf as _;
 use std::collections::{HashMap, HashSet};
@@ -335,17 +336,23 @@ fn negated(expr: Expr, not: bool) -> Expr {
 }
 
 /// `x BETWEEN a AND b` over a semi-structured value as two comparisons.
-fn between(b: &Between, schema: &DFSchema) -> Result<Option<Expr>> {
+fn between(b: &Between, schema: &DFSchema, zone: &str) -> Result<Option<Expr>> {
     let plain = |op, bound: &Expr| {
-        Expr::BinaryExpr(BinaryExpr::new(b.expr.clone(), op, Box::new(bound.clone())))
+        let (mut value, mut bound) = (b.expr.as_ref().clone(), bound.clone());
+        comparisons::meet(&mut value, op, &mut bound, schema, zone)?;
+        Ok::<_, DataFusionError>(Expr::BinaryExpr(BinaryExpr::new(
+            Box::new(value),
+            op,
+            Box::new(bound),
+        )))
     };
     let low = comparison(&b.expr, Operator::GtEq, &b.low, schema)?;
     let high = comparison(&b.expr, Operator::LtEq, &b.high, schema)?;
     if low.is_none() && high.is_none() {
         return Ok(None);
     }
-    let low = low.unwrap_or_else(|| plain(Operator::GtEq, &b.low));
-    let high = high.unwrap_or_else(|| plain(Operator::LtEq, &b.high));
+    let low = low.map_or_else(|| plain(Operator::GtEq, &b.low), Ok)?;
+    let high = high.map_or_else(|| plain(Operator::LtEq, &b.high), Ok)?;
     Ok(joined([low, high], Operator::And).map(|e| negated(e, b.negated)))
 }
 
@@ -577,7 +584,7 @@ fn resolve(mut expr: Expr, schema: &DFSchema, zone: &str) -> Result<Transformed<
             return Ok(Transformed::new_transformed(expr, changed));
         }
         Expr::BinaryExpr(b) => comparison(&b.left, b.op, &b.right, schema)?,
-        Expr::Between(b) => between(b, schema)?,
+        Expr::Between(b) => between(b, schema, zone)?,
         Expr::InList(list) => in_list(list, schema)?,
         Expr::InSubquery(e) => in_subquery(e, schema, zone)?,
         Expr::Like(like) | Expr::SimilarTo(like) => {

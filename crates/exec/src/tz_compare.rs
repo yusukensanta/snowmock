@@ -39,7 +39,7 @@ use crate::outer_refs;
 use crate::timestamp_tz::{self, is_timestamp_tz};
 use crate::variant;
 use crate::widths::{self, Width};
-use crate::{branches, concat, iff, mixed_bytes};
+use crate::{branches, comparisons, concat, iff, mixed_bytes};
 
 fn is_tz(expr: &Expr, schema: &DFSchema) -> bool {
     expr.type_of(schema).is_ok_and(|t| is_timestamp_tz(&t))
@@ -418,6 +418,7 @@ fn node(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
 pub(crate) struct Planner {
     cast: Arc<ScalarUDF>,
     width: Arc<ScalarUDF>,
+    time_zone: String,
 }
 
 impl Planner {
@@ -425,6 +426,7 @@ impl Planner {
         Self {
             cast: Arc::new(timestamp_tz::function(time_zone)),
             width: Arc::new(widths::tag_function()),
+            time_zone: time_zone.to_string(),
         }
     }
 
@@ -459,6 +461,7 @@ impl Planner {
         // Compared as `=` compares them, which reads a `DATE` of any year.
         let (mut left, mut right) = (first.clone(), second.clone());
         instants(&mut [&mut left, &mut right], schema);
+        comparisons::meet(&mut left, Operator::Eq, &mut right, schema, &self.time_zone)?;
         let equal = binary_expr(left, Operator::Eq, right);
         let null = lit(ScalarValue::try_from(&first_type)?);
         let case = Expr::Case(Case::new(
@@ -582,6 +585,8 @@ impl ExprPlanner for Planner {
         if !instants(&mut [&mut expr.left, &mut expr.right], schema) {
             return Ok(PlannerResult::Original(expr));
         }
+        let (left, right) = (&mut expr.left, &mut expr.right);
+        comparisons::meet(left, op, right, schema, &self.time_zone)?;
         Ok(PlannerResult::Planned(binary_expr(
             expr.left, op, expr.right,
         )))

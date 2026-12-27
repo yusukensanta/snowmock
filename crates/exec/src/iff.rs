@@ -50,6 +50,7 @@ use snowmock_core::SfError;
 
 use crate::arith::{Fixed, MAX_PRECISION, Operand, operand};
 use crate::coerce;
+use crate::ltz;
 use crate::mixed_texts;
 use crate::widths::{self, Rule, Width};
 use crate::{format_funcs, literal, sized};
@@ -194,7 +195,11 @@ impl ExprPlanner for Planner {
                 let ty = DataType::Decimal128(p, i8::try_from(s).unwrap_or(0));
                 (cast(a, ty.clone()), cast(b, ty))
             }
-            _ => (a, b),
+            _ => {
+                // The scale is known, so each can have the type of the result.
+                ltz::to_highest(&mut [&mut a, &mut b], schema)?;
+                (a, b)
+            }
         };
         let case = Expr::Case(Case::new(
             None,
