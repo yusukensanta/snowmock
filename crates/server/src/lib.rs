@@ -841,7 +841,8 @@ mod tests {
         for (text, id) in [
             ("create database d", 0x6100),
             ("create table t (id int)", 0x6101),
-            ("create stage st", 0x6100),
+            // A temporary one, which alone can be undropped.
+            ("create temporary stage st", 0x6100),
             ("create database role dr", 0x6100),
             ("create materialized view mv as select 1 as a", 0x6100),
             ("alter table t rename to t2", 0x6200),

@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use snowmock_catalog::constraint::Renamed;
 use snowmock_catalog::grant::{self, Securable};
+use snowmock_catalog::model::not_to_restore;
 use snowmock_catalog::sequence;
 use snowmock_catalog::{
     CatalogObject, CreateMode, Created, Database, DroppedVersion, History, LoadedFile,
@@ -656,6 +657,10 @@ impl MetadataStore for Recording<'_> {
     fn undrop_object(&self, key: &ObjectKey) -> SfResult<()> {
         if self.temporary.undrop(self.inner, key)? {
             return Ok(());
+        }
+        // A dropped stage's files are gone, so it can't come back (recorded).
+        if key.kind == "STAGE" && self.inner.object(key)?.is_none() {
+            return Err(not_to_restore("Stage", &key.name));
         }
         self.inner.undrop_object(key)
     }
