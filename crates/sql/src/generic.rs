@@ -1014,7 +1014,7 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             && let Ok(clauses) = crate::stored::task_clauses(text)
             && crate::calls::is_script(&clauses.body)
         {
-            crate::script::check_body(&clauses.body)?;
+            crate::script::check_task_body(&clauses.body)?;
         }
         let create = Compiled::CreateObject {
             ty,

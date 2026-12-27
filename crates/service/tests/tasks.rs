@@ -275,7 +275,7 @@ fn a_block_that_does_not_end_is_refused() {
         ("create or replace task c as begin select 1 end", "001003"),
         ("create or replace task c as begin end", "001003"),
         (
-            "create or replace task c as begin select 1; end; select 2",
+            "create or replace task c as begin select 1; end; select case when true then 1 end",
             "000008",
         ),
         ("alter task c modify as begin select 1 end", "001003"),

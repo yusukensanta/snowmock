@@ -588,6 +588,19 @@ pub fn check_body(text: &str) -> SfResult<()> {
     }
 }
 
+/// [`check_body`] for a task's block, which stands in the statement itself, so
+/// nothing may follow it.
+///
+/// # Errors
+/// Those of [`check_body`]; `000008` for a statement behind the block.
+pub(crate) fn check_task_body(text: &str) -> SfResult<()> {
+    check_body(text)?;
+    match block(text) {
+        Err(e) if e.code == "000008" => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// Reads the block that is the body of a function. Snowflake has less of the language
 /// there: no statement of SQL, no query, no cursor and no call of a function of the user.
 ///

@@ -52,7 +52,7 @@ fn text(c: &Cursor<'_>) -> SfResult<String> {
 fn body(c: &Cursor<'_>) -> SfResult<String> {
     let body = text(c)?;
     if crate::calls::is_script(&body) {
-        crate::script::check_body(&body)?;
+        crate::script::check_task_body(&body)?;
     }
     Ok(body)
 }
