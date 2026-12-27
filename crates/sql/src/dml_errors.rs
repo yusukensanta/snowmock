@@ -536,6 +536,13 @@ mod tests {
                 "line 1 at position 39",
                 "line 1 at position 51",
             ),
+            // A slash in a quoted name doesn't start the path.
+            (
+                "COPY INTO @\"a/b\" FROM (SELECT LAG(x IGNORE NULLS) OVER (ORDER BY x) FROM t)",
+                "IGNORE",
+                "line 1 at position 36",
+                "line 1 at position 48",
+            ),
             (
                 "SELECT LAG($1 IGNORE NULLS) OVER (ORDER BY $1) FROM @s/a//b",
                 "IGNORE",

@@ -27,7 +27,7 @@ pub(crate) fn blank_paths(sql: &str) -> Cow<'_, str> {
     let mut paths = Vec::new();
     // What is refused here is refused by `check` first.
     let _ = walk(sql, &mut |start, location| {
-        if let Some(slash) = location.find('/') {
+        if let Some(slash) = path_start(location) {
             paths.push(start + slash + 1..start + location.len());
         }
     });
@@ -40,6 +40,20 @@ pub(crate) fn blank_paths(sql: &str) -> Cow<'_, str> {
     }
     out.push_str(&sql[from..]);
     Cow::Owned(out)
+}
+
+/// Where the `/` is that starts the path of a location: the first one that is
+/// in no quoted name (`@"a/b"/path`).
+fn path_start(location: &str) -> Option<usize> {
+    let mut at = 0;
+    while let Some(c) = location[at..].chars().next() {
+        at += match c {
+            '/' => return Some(at),
+            '"' => quoted(&location[at..], '"', false),
+            c => c.len_utf8(),
+        };
+    }
+    None
 }
 
 /// Reads `sql` as [`check`] does, and reports each unquoted stage location with
