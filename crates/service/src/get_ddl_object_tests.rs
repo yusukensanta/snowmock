@@ -70,12 +70,23 @@ fn a_task_with_its_parameters() {
 
 #[test]
 fn a_task_after_others() {
-    again(
+    let setup = |s: &_| {
+        run(s, "create task a as select 1");
+        run(s, "create task b as select 1");
+    };
+    let want = "create or replace task D.S.C\n\twarehouse=W\n\tafter D.S.A, D.S.B\n\twhen system$stream_has_data('D.S.ST')\n\tas select 1;";
+    let s = session();
+    setup(&s);
+    run(
+        &s,
         "create task c warehouse = w after d.s.b, a when system$stream_has_data('D.S.ST') \
          as select 1",
-        "'task', 'd.s.c', true",
-        "create or replace task D.S.C\n\twarehouse=W\n\tafter D.S.A, D.S.B\n\twhen system$stream_has_data('D.S.ST')\n\tas select 1;",
     );
+    check(&s, "'task', 'd.s.c', true", want);
+    let copy = session();
+    setup(&copy);
+    run(&copy, want);
+    check(&copy, "'task', 'd.s.c', true", want);
 }
 
 #[test]
@@ -125,7 +136,10 @@ fn names_mean_what_they_did_when_the_object_was_made() {
         "create schema d.other",
         "use schema d.s",
         "create stream d.other.st on table t",
-        "create task d.other.c after a as select 1",
+        "create task d.other.a as select 1",
+        "use schema d.other",
+        "create task c after a as select 1",
+        "use schema d.s",
         "create stream moved on table t",
         "alter stream moved rename to d.other.moved",
     ] {
@@ -144,7 +158,7 @@ fn names_mean_what_they_did_when_the_object_was_made() {
     check(
         &s,
         "'task', 'd.other.c'",
-        "create or replace task C\n\tafter D.S.A\n\tas select 1;",
+        "create or replace task C\n\tafter D.OTHER.A\n\tas select 1;",
     );
 }
 
