@@ -15,7 +15,7 @@ use snowmock_catalog::model::does_not_exist;
 use snowmock_catalog::object_types::{OBJECT_TYPES, ObjectType, Scope};
 use snowmock_catalog::show::ShowResult;
 use snowmock_catalog::{
-    CurrentGrants, Grant, Grantee, MetadataStore, NewOwner, ObjectKey, Revoke, Securable,
+    CurrentGrants, Grant, Grantee, MetadataStore, NewOwner, ObjectKey, Revoke, Securable, routine,
 };
 use snowmock_core::{Ident, SfError, SfResult, Timestamp, Value};
 use snowmock_governance::privileges::{self, Fit};
@@ -104,7 +104,8 @@ fn key_name(key: &ObjectKey) -> String {
     parts.extend(key.database.as_deref());
     parts.extend(key.schema.as_deref());
     parts.push(&key.name);
-    qualified(&parts)
+    // Empty but for functions and procedures.
+    qualified(&parts) + &key.signature
 }
 
 /// `FILE FORMAT` as `SHOW GRANTS` prints a type: `FILE_FORMAT`.
@@ -122,6 +123,15 @@ fn grant_type_name(ty: GrantType) -> &'static str {
         GrantType::Schema => SCHEMA,
         GrantType::Table => TABLE,
         GrantType::Other(t) => t.name,
+    }
+}
+
+/// The catalog kind of the objects that `ALL` of a type are: functions and
+/// procedures too, which future grants don't have yet.
+fn all_kind(ty: GrantType) -> SfResult<&'static str> {
+    match ty {
+        GrantType::Other(t) if t.signature => Ok(t.storage_name()),
+        _ => future_kind(ty),
     }
 }
 
@@ -578,7 +588,7 @@ impl CatalogExec<'_> {
         let grantee = self.grantee(&statement.who, who)?;
         let bulk = matches!(on, Target::All { .. });
         if let Target::All { ty, .. } = on {
-            check_privileges(future_kind(*ty)?, privileges)?;
+            check_privileges(all_kind(*ty)?, privileges)?;
         }
         let grants = self.store.grants()?;
         // Per target, the privileges to grant or revoke on it.
@@ -735,7 +745,7 @@ impl CatalogExec<'_> {
 
     /// Every object of a type that a database or schema holds now.
     fn all_in(&self, ty: GrantType, within: &Within) -> SfResult<Vec<Resolved>> {
-        let kind = future_kind(ty)?;
+        let kind = all_kind(ty)?;
         let (database, schema) = self.within(within, "GRANT")?;
         let (db, sc) = (Some(database.as_str()), schema.as_deref());
         match ty {
@@ -816,8 +826,29 @@ impl CatalogExec<'_> {
             }
             GrantType::Table => self.table_or_view("Table", name, &action),
             GrantType::Other(t) if t.name == "VIEW" => self.table_or_view("View", name, &action),
+            // A function or procedure is named with its argument types
+            // (recorded 2026-12-27).
             GrantType::Other(t) if t.signature => {
-                Err(SfError::not_supported(format!("grants on a {}", t.name)))
+                if signature.is_empty() {
+                    let kind = t.name.to_ascii_lowercase();
+                    return Err(SfError::new(
+                        "090208",
+                        "42601",
+                        format!(
+                            "Argument types of {kind} '{}' must be specified.",
+                            name.last()
+                        ),
+                    ));
+                }
+                let key = self.object_key(t, name, signature.to_string(), verb)?;
+                if self.store.object(&key)?.is_none() {
+                    let shown = ObjectKey {
+                        signature: String::new(),
+                        ..key
+                    };
+                    return Err(does_not_exist(&t.display_name(), &shown.qualified()));
+                }
+                Ok(Resolved::object(key))
             }
             // The system roles are not stored.
             GrantType::Other(t) if t.name == ROLE && self.role_exists(name.last())? => {
@@ -867,10 +898,9 @@ impl CatalogExec<'_> {
                 let mut rows = self.owned_by(role)?;
                 let to = Grantee::Role(role.clone());
                 let held = grants.iter().filter(|g| g.grantee == to);
-                rows.extend(
-                    held.filter(|g| !matches!(g.on, Securable::Future { .. }))
-                        .map(|g| privilege_row(g, who, false)),
-                );
+                for g in held.filter(|g| !matches!(g.on, Securable::Future { .. })) {
+                    rows.push(privilege_row(&self.listed_grant(g)?, who, false));
+                }
                 ShowResult {
                     columns: SHOW_GRANTS_TO_ROLE,
                     rows: sorted(rows, BY_OBJECT),
@@ -913,17 +943,41 @@ impl CatalogExec<'_> {
         };
         let mut rows = Vec::new();
         if let Some((owner, created_on)) = self.owner(key)? {
-            rows.push(ownership_row(key, &owner, created_on, true));
+            rows.push(ownership_row(&self.listed(key)?, &owner, created_on, true));
         }
         // The users a role is granted to are not listed here.
         let on_it = grants
             .iter()
             .filter(|g| g.on == resolved.on && matches!(g.grantee, Grantee::Role(_)));
-        rows.extend(on_it.map(|g| privilege_row(g, who, true)));
+        for g in on_it {
+            rows.push(privilege_row(&self.listed_grant(g)?, who, true));
+        }
         Ok(ShowResult {
             columns: SHOW_GRANTS_ON,
             rows: sorted(rows, BY_GRANTEE),
         })
+    }
+
+    /// `key` as `SHOW GRANTS` names it: a function or procedure has its
+    /// argument types, those with a default marked (recorded 2026-12-27).
+    fn listed(&self, key: &ObjectKey) -> SfResult<ObjectKey> {
+        let mut key = key.clone();
+        if !key.signature.is_empty()
+            && let Some(object) = self.store.object(&key)?
+            && let Some(types) = object.properties.get(routine::TYPES)
+        {
+            key.signature.clone_from(types);
+        }
+        Ok(key)
+    }
+
+    /// [`Self::listed`] of what a grant is on.
+    fn listed_grant(&self, grant: &Grant) -> SfResult<Grant> {
+        let mut grant = grant.clone();
+        if let Securable::Object(key) = &grant.on {
+            grant.on = Securable::Object(self.listed(key)?);
+        }
+        Ok(grant)
     }
 
     /// The owner of an object and when the object was created.
@@ -974,10 +1028,8 @@ impl CatalogExec<'_> {
         let kinds: BTreeSet<&str> = OBJECT_TYPES.iter().map(ObjectType::storage_name).collect();
         for kind in kinds {
             for o in self.store.objects(kind, None, None)? {
-                // A function's name in this column has its arguments and its
-                // return type, which is not put there yet (#432).
-                if o.owner == role && o.key.signature.is_empty() {
-                    owned.push((o.key, o.created_on));
+                if o.owner == role {
+                    owned.push((self.listed(&o.key)?, o.created_on));
                 }
             }
         }
@@ -2679,13 +2731,10 @@ mod tests {
                 "{sql}"
             );
         }
-        f.run("create function f(a number) returns number as 'a'");
         for sql in [
             "grant ownership on account to role r",
             "grant ownership on role sysadmin to role r",
             "grant ownership on future tables in schema public to role r",
-            "grant ownership on function f(number) to role r",
-            "grant usage on function f(number) to role r",
             "grant monitor on role r2 to role r",
             "grant select on future functions in schema db.public to role r",
             "grant select on t to user tester",
