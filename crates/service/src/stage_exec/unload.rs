@@ -9,9 +9,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use snowmock_exec::SessionFormats;
 use snowmock_exec::load::Compression;
 use snowmock_exec::unload::{self as files, CsvFormat, FileType, UnloadColumn, Unloading, Written};
+use snowmock_exec::{FileOutput, SessionFormats};
 use snowmock_sql::stage::Unload;
 
 use super::{
@@ -302,7 +302,7 @@ fn not_of_type(option: &str, ty: &str) -> SfError {
 
 /// How files are written, and the end of their names.
 #[allow(clippy::too_many_lines)] // One arm for each file type.
-fn file_type(options: &Options) -> SfResult<(FileType, String)> {
+fn file_type(options: &Options) -> SfResult<(FileType, String, FileOutput)> {
     let written = options
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case("TYPE"))
@@ -326,6 +326,21 @@ fn file_type(options: &Options) -> SfResult<(FileType, String)> {
     let mut compressed = true;
     let mut text_compressed = Compression::Gzip;
     let (mut escape, mut escape_unenclosed) = (None, Some('\\'));
+    let mut output = FileOutput::default();
+    let csv = ty.eq_ignore_ascii_case("CSV");
+    // A JSON file's values are in a VARIANT, which the formats of the file
+    // format don't change (recorded).
+    let json = ty.eq_ignore_ascii_case("JSON");
+    let named = |key: &str, value: &OptionValue| match value {
+        // Not recorded; it would write nothing for every value.
+        OptionValue::Word(found) | OptionValue::Text(found) if found.is_empty() => Err(
+            SfError::not_supported(format!("COPY INTO <location> with {key} = ''")),
+        ),
+        OptionValue::Word(found) | OptionValue::Text(found) => {
+            Ok(Some(found.clone()).filter(|f| !f.eq_ignore_ascii_case("AUTO")))
+        }
+        _ => Err(invalid(key, &as_written(value))),
+    };
     // The options that mean the same as for reading.
     let mut shared = Options::new();
     for (i, (written, value)) in options.iter().enumerate() {
@@ -353,6 +368,21 @@ fn file_type(options: &Options) -> SfResult<(FileType, String)> {
             }
             "COMPRESSION" => text_compressed = text_compression(written, value)?,
             "SNAPPY_COMPRESSION" => compressed = flag(written, value)?,
+            "DATE_FORMAT" if csv => output.date = named(written, value)?,
+            "TIME_FORMAT" if csv => output.time = named(written, value)?,
+            "TIMESTAMP_FORMAT" if csv => output.timestamp = named(written, value)?,
+            "DATE_FORMAT" | "TIME_FORMAT" | "TIMESTAMP_FORMAT" if json => {
+                named(written, value)?;
+            }
+            "BINARY_FORMAT" if csv => match as_written(value).to_ascii_uppercase().as_str() {
+                "HEX" => output.base64 = false,
+                "BASE64" => output.base64 = true,
+                other => {
+                    return Err(SfError::not_supported(format!(
+                        "COPY INTO <location> with BINARY_FORMAT = {other}"
+                    )));
+                }
+            },
             "ESCAPE" => escape = character(written, value)?,
             "ESCAPE_UNENCLOSED_FIELD" => escape_unenclosed = character(written, value)?,
             "FILE_EXTENSION" => {
@@ -384,7 +414,7 @@ fn file_type(options: &Options) -> SfResult<(FileType, String)> {
             if compressed {
                 ending = format!(".snappy{ending}");
             }
-            return Ok((FileType::Parquet { snappy: compressed }, ending));
+            return Ok((FileType::Parquet { snappy: compressed }, ending, output));
         }
         _ => {
             let read = csv_format(&shared)?;
@@ -413,7 +443,7 @@ fn file_type(options: &Options) -> SfResult<(FileType, String)> {
         }
     };
     ending.push_str(compressed_ending(text_compressed));
-    Ok((file_type, ending))
+    Ok((file_type, ending, output))
 }
 
 /// Where the files go: all in the stage below `directory`, which is empty or
@@ -612,12 +642,13 @@ impl CatalogExec<'_> {
         result: &Output,
         partitioned: bool,
         options: &CopyOptions<'_>,
-        (file_type, ending): (&FileType, &str),
+        (file_type, ending, output): (&FileType, &str, &FileOutput),
         key: impl Fn(&str) -> SfResult<String>,
         stem: &str,
     ) -> SfResult<Vec<Named>> {
         let time_zone = crate::time_zone(self.session_parameters);
         let formats = crate::formats(self.session_parameters);
+        let column_formats = formats.for_file(output);
         let width = result.columns.len() - usize::from(partitioned);
         let (columns, partition) = result.columns.split_at(width);
         let columns: Vec<_> = columns
@@ -636,6 +667,8 @@ impl CatalogExec<'_> {
             max_file_size: limit,
             time_zone: &time_zone,
             formats: &formats,
+            column_formats: &column_formats,
+            base64: output.base64,
         };
         let groups = match partition {
             [column] => partitions(&result.rows, width, |value| {
@@ -697,7 +730,7 @@ impl CatalogExec<'_> {
         }
         let partitioned = unload.partitioned;
         let options = CopyOptions::read(&unload.options, partitioned)?;
-        let (file_type, ending) = file_type(&self.unload_format(options.format, &stage)?)?;
+        let (file_type, ending, output) = file_type(&self.unload_format(options.format, &stage)?)?;
         let columns = result_columns(options.detailed, partitioned);
         if mode == Mode::Describe {
             self.describe_query(&unload.query)?;
@@ -720,7 +753,7 @@ impl CatalogExec<'_> {
             &result,
             partitioned,
             &options,
-            (&file_type, &ending),
+            (&file_type, &ending, &output),
             |name| stage.key(&format!("{}{name}", target.directory)),
             &target.stem,
         )?;
@@ -878,6 +911,40 @@ mod tests {
         fn text(&self, location: &str) -> String {
             String::from_utf8(self.content(location)).unwrap()
         }
+    }
+
+    #[test]
+    fn an_unload_writes_its_columns_in_the_formats_of_the_file_format() {
+        let f = Fixture::new();
+        f.run("create table d (d date, tm time, ntz timestamp_ntz, b binary, v variant)");
+        f.run(
+            "insert into d select '2026-03-04', '05:06:07', '2026-03-04 05:06:07', \
+             to_binary('414243', 'HEX'), to_variant('2026-03-04'::date)",
+        );
+        // Recorded 2026-12-27: a VARIANT keeps its own.
+        f.run(
+            "COPY INTO @s/x FROM d SINGLE = TRUE FILE_FORMAT = (TYPE = CSV COMPRESSION = NONE \
+             DATE_FORMAT = 'DD/MM/YYYY' TIME_FORMAT = 'HH24-MI' \
+             TIMESTAMP_FORMAT = 'YYYY.MM.DD HH24:MI TZH' BINARY_FORMAT = BASE64)",
+        );
+        let read = f.run("SELECT $1, $2, $3, $4, $5 FROM @s/x");
+        let read = format!("{read:?}");
+        for value in [
+            "04/03/2026",
+            "05-06",
+            "2026.03.04 05:06 Z",
+            "QUJD",
+            "2026-03-04",
+        ] {
+            assert!(read.contains(value), "{value}: {read}");
+        }
+        // The session's format for bytes doesn't count for a column.
+        f.run("alter session set binary_output_format = 'BASE64'");
+        f.run("COPY INTO @s/y FROM (SELECT b FROM d) SINGLE = TRUE FILE_FORMAT = (COMPRESSION = NONE)");
+        let read = format!("{:?}", f.run("SELECT $1 FROM @s/y"));
+        assert!(read.contains("414243"), "{read}");
+        let e = f.error("COPY INTO @s/z FROM d FILE_FORMAT = (DATE_FORMAT = '')");
+        assert_eq!(e.0, "SNOWMOCK-0001");
     }
 
     #[test]
@@ -1457,7 +1524,7 @@ mod tests {
         }
         for options in [
             "VALIDATION_MODE = RETURN_ROWS",
-            "FILE_FORMAT = (DATE_FORMAT = 'DD.MM.YYYY')",
+            "FILE_FORMAT = (BINARY_FORMAT = 'UTF8')",
             "FILE_FORMAT = (RECORD_DELIMITER = ';')",
             "FILE_FORMAT = (FIELD_DELIMITER = '||')",
             "FILE_FORMAT = (TYPE = PARQUET TYPE = CSV)",

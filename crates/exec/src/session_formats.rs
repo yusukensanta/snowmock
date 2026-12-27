@@ -45,6 +45,21 @@ pub enum Texts {
     Mixed,
 }
 
+/// `DATE_FORMAT`, `TIME_FORMAT`, `TIMESTAMP_FORMAT` and `BINARY_FORMAT` of
+/// the file format of an unload; `None` is `AUTO`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileOutput {
+    /// `DATE_FORMAT`.
+    pub date: Option<String>,
+    /// `TIME_FORMAT`.
+    pub time: Option<String>,
+    /// `TIMESTAMP_FORMAT`, of all three timestamp types.
+    pub timestamp: Option<String>,
+    /// Whether `BINARY_FORMAT` is `BASE64`. The session's
+    /// `BINARY_OUTPUT_FORMAT` doesn't count for a column.
+    pub base64: bool,
+}
+
 /// The formats of a session; `None` is the default.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct SessionFormats {
@@ -107,6 +122,21 @@ impl SessionFormats {
             },
             binary_base64: value("BINARY_OUTPUT_FORMAT").eq_ignore_ascii_case("base64"),
             texts: Texts::Session,
+        }
+    }
+
+    /// These formats with those that the file format of an unload names for
+    /// its columns; `None` leaves the session's.
+    #[must_use]
+    pub fn for_file(&self, file: &FileOutput) -> Self {
+        let or = |own: &Option<String>, session: &Option<String>| own.clone().or(session.clone());
+        Self {
+            date_output: or(&file.date, &self.date_output),
+            time_output: or(&file.time, &self.time_output),
+            ntz_output: or(&file.timestamp, &self.ntz_output),
+            ltz_output: or(&file.timestamp, &self.ltz_output),
+            tz_output: or(&file.timestamp, &self.tz_output),
+            ..self.clone()
         }
     }
 
