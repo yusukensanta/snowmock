@@ -115,6 +115,7 @@ mod seeded;
 mod sequence;
 mod session_formats;
 mod set_numbers;
+mod set_subqueries;
 mod shift;
 mod sign;
 mod sized;
