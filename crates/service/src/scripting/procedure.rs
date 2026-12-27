@@ -1,11 +1,12 @@
 //! `CALL` of procedures written in SQL: the body is a block, the arguments are its first
 //! variables, and what it returns has the declared type.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use snowmock_core::{SfError, SfResult, SfType, Value};
-use snowmock_sql::ObjName;
-use snowmock_sql::script::{self, Call};
+use snowmock_sql::script::{self, Call, NameFrom};
+use snowmock_sql::{Given, ObjName, resolve_identifiers};
 
 use super::{Returned, Returns, Run, Scope, TEXT, Variable, not_the_owners};
 use crate::function_calls::{self, Procedure};
@@ -151,7 +152,13 @@ impl Service {
             return Ok(None);
         }
         let mut calls: Vec<script::TableCall> = Vec::new();
-        for found in script::table_calls(sql) {
+        for mut found in script::table_calls(sql) {
+            // The other statements take the name after this.
+            if let Some(from @ NameFrom::Session(..)) = &found.call.name_from
+                && let Ok(name) = Run::new(self, session).name_from(from)
+            {
+                found.call.name = name;
+            }
             // One in the arguments of another runs when those are computed.
             let is_inside = |outer: &script::TableCall| found.at.start < outer.at.end;
             if !calls.last().is_some_and(is_inside)
@@ -219,8 +226,77 @@ impl Service {
 }
 
 impl Run<'_> {
+    /// The name that `IDENTIFIER(:x)` or `IDENTIFIER($x)` gives (errors recorded).
+    fn name_from(&self, from: &NameFrom) -> SfResult<ObjName> {
+        let (name, value) = match from {
+            NameFrom::Variable(name) => {
+                if self.no_elements_bound(std::slice::from_ref(name)).is_err() {
+                    return Err(SfError::new(
+                        "002129",
+                        "42601",
+                        format!(
+                            "SQL compilation error: error line 0 at position -1\nBind variable for object \"{}\"() not set",
+                            name.name.to_lowercase()
+                        ),
+                    ));
+                }
+                (name.name.clone(), self.variable(name)?.value)
+            }
+            NameFrom::Session(name, at) => {
+                if self.session.owners_rights {
+                    return Err(not_the_owners(name));
+                }
+                let Some(variable) = self.session.variables.get(name) else {
+                    return Err(at.missing_variable(name));
+                };
+                (name.clone(), variable.value.clone())
+            }
+        };
+        let text = match value {
+            Value::Text(text) if !text.is_empty() => text,
+            Value::Text(_) => {
+                return Err(SfError::new(
+                    "000904",
+                    "42000",
+                    "SQL compilation error: error line 1 at position 16\ninvalid identifier ''",
+                ));
+            }
+            Value::Null => {
+                return Err(SfError::new(
+                    "002139",
+                    "02000",
+                    format!(
+                        "SQL compilation error:\nUnknown function \"{}\".",
+                        name.to_lowercase()
+                    ),
+                ));
+            }
+            _ => {
+                return Err(SfError::new(
+                    "000002",
+                    "0A000",
+                    "Unsupported feature 'Bind by Object ID'.",
+                ));
+            }
+        };
+        let bind = |_| Ok(Some(text.clone()));
+        let given = Given {
+            bind: &bind,
+            variable: &|_| None,
+        };
+        let named = resolve_identifiers("IDENTIFIER(?)", given)?;
+        let name = named.map(|named| named.sql).unwrap_or_default();
+        Ok(script::call(&format!("CALL {name}()"))?.name)
+    }
+
     /// Runs a `CALL` of a block.
     pub(super) fn call(&mut self, call: &Call) -> SfResult<QueryOutcome> {
+        let mut call = Cow::Borrowed(call);
+        if let Some(from) = &call.name_from {
+            let name = self.name_from(from)?;
+            call.to_mut().name = name;
+        }
+        let call = call.as_ref();
         self.no_elements_bound(&call.names())?;
         let binds = self.binds(&call.names())?;
         if self.session.owners_rights

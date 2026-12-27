@@ -467,11 +467,22 @@ pub enum Step {
     },
 }
 
+/// A variable that holds the name of what a `CALL` calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NameFrom {
+    /// `IDENTIFIER(:x)`, a variable of the block.
+    Variable(Reference),
+    /// `IDENTIFIER($x)`, one of the session, and where it is read.
+    Session(String, Placeholder),
+}
+
 /// `p(1, b => 2)`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Call {
-    /// The name of the procedure.
+    /// The name of the procedure; empty until a [`Self::name_from`] is read.
     pub name: ObjName,
+    /// Where a block takes the name from: `IDENTIFIER(:x)` or `IDENTIFIER($x)`.
+    pub name_from: Option<NameFrom>,
     /// The arguments, each with the name that it was given.
     pub args: Vec<(Option<String>, Fragment)>,
 }
@@ -1493,20 +1504,66 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// `<name>(<arguments>)`, from the name on.
-    fn called(&mut self) -> SfResult<Call> {
+    /// The `IDENTIFIER(…)` of a `CALL`, from its bracket: a text, a variable or a
+    /// session variable (recorded).
+    fn identifier(&mut self) -> SfResult<(ObjName, Option<NameFrom>)> {
+        let at = self.at + 1;
+        let (from, end) = match self.tokens.get(at).map(|t| &t.token) {
+            Some(Token::SingleQuotedString(_)) => {
+                let text = format!("IDENTIFIER({})", self.slice(at, at + 1));
+                let nothing = crate::Given {
+                    bind: &|_| Ok(None),
+                    variable: &|_| None,
+                };
+                let named = crate::resolve_identifiers(&text, nothing)?;
+                let name = named.map(|named| named.sql).unwrap_or_default();
+                let called = call(&format!("CALL {name}()"))?;
+                self.at = at + 1;
+                self.token(&Token::RParen)?;
+                return Ok((called.name, None));
+            }
+            Some(Token::Placeholder(text)) if text.starts_with('$') => {
+                let name = snowmock_core::Ident::normalize(&text[1..]);
+                let read = Placeholder {
+                    text: text.clone(),
+                    line: self.tokens[at].place.line,
+                    position: self.tokens[at].place.position,
+                };
+                (NameFrom::Session(name.as_str().to_string(), read), at + 1)
+            }
+            Some(Token::Colon) if self.is_bind(at) => {
+                (NameFrom::Variable(self.reference(at + 1)?), at + 2)
+            }
+            _ => return Err(self.unexpected(at)),
+        };
+        self.at = end;
+        self.token(&Token::RParen)?;
+        Ok((ObjName(Vec::new()), Some(from)))
+    }
+
+    /// The name of a `CALL`: `p`, `s.p`, `d.s.p` or `d..p`.
+    fn called_name(&mut self) -> SfResult<(ObjName, Option<NameFrom>)> {
         let mut name = vec![self.name(self.at)?];
         self.at += 1;
         if self.is(self.at - 1, "IDENTIFIER") && self.is_token(self.at, &Token::LParen) {
-            return Err(not_yet("CALL IDENTIFIER(…)"));
+            return self.identifier();
+        }
+        // `db..p` is `db.PUBLIC.p`.
+        if self.is_token(self.at, &Token::Period) && self.is_token(self.at + 1, &Token::Period) {
+            name.push("PUBLIC".to_string());
+            name.push(self.name(self.at + 2)?);
+            self.at += 3;
         }
         while self.is_token(self.at, &Token::Period) && name.len() < 3 {
-            if self.is_token(self.at + 1, &Token::Period) {
-                return Err(not_yet("a name without its schema (db..name)"));
-            }
             name.push(self.name(self.at + 1)?);
             self.at += 2;
         }
+        Ok((ObjName(name), None))
+    }
+
+    /// `<name>(<arguments>)`, from the name on.
+    fn called(&mut self) -> SfResult<Call> {
+        let (name, name_from) = self.called_name()?;
         self.token(&Token::LParen)?;
         let mut args = Vec::new();
         while !self.is_token(self.at, &Token::RParen) {
@@ -1532,7 +1589,8 @@ impl<'a> Reader<'a> {
         }
         self.token(&Token::RParen)?;
         Ok(Call {
-            name: ObjName(name),
+            name,
+            name_from,
             args,
         })
     }

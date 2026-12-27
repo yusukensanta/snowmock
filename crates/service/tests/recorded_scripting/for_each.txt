@@ -66,3 +66,5 @@ declare out varchar default ''; c cursor for select ?; begin for v in ['abc', '"
 => [["<abc><\"q\"><1.50>"]] VARCHAR(134217728)
 declare t varchar; x variant; out varchar default ''; begin for v in ['abc'] do begin x := v; out := out || 'x=' || x; exception when other then out := out || 'x ' || sqlcode || ' '; end; begin t := v; out := out || 't=' || t; exception when other then out := out || 't ' || sqlcode || ' '; end; begin if (v is null) then out := out || 'isnull'; else out := out || 'notnull'; end if; exception when other then out := out || 'if ' || sqlcode; end; end for; return out; end
 => [["x 100069 t 100069 if 100069"]] VARCHAR(134217728)
+begin for v in ['d.public.nosuch'] do call identifier(:v)(); end for; return 1; exception when other then return sqlcode || ' ' || sqlstate || ' ' || sqlerrm; end
+=> [["2129 42601 SQL compilation error: error line 0 at position -1\nBind variable for object \"v\"() not set"]] VARCHAR(134217728)
