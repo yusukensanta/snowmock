@@ -77,7 +77,7 @@ fn outer(mut join: Join) -> Result<Transformed<LogicalPlan>> {
     };
     let (mut kept_within, mut on_left, mut on_right) = (Vec::new(), Vec::new(), Vec::new());
     for part in split_conjunction_owned(condition) {
-        let Some(form) = form_of(&part)? else {
+        let Some(form) = form_of(&part) else {
             kept_within.push(part);
             continue;
         };
@@ -143,9 +143,9 @@ enum Form {
     Compared,
 }
 
-fn form_of(condition: &Expr) -> Result<Option<Form>> {
+fn form_of(condition: &Expr) -> Option<Form> {
     let is_correlated = |s: &Subquery| !s.outer_ref_columns.is_empty();
-    Ok(match condition {
+    match condition {
         Expr::Exists(e) if is_correlated(&e.subquery) => Some(Form::Exists),
         Expr::InSubquery(e) if e.negated => Some(Form::NotIn),
         Expr::InSubquery(_) => Some(Form::In),
@@ -156,7 +156,7 @@ fn form_of(condition: &Expr) -> Result<Option<Form>> {
             scalar.then_some(Form::Compared)
         }
         _ => None,
-    })
+    }
 }
 
 /// `plan` with a filter for `condition` as far down its inner joins as the
