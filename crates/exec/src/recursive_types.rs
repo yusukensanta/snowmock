@@ -95,7 +95,8 @@ fn settle(query: &RecursiveQuery) -> Result<Vec<CteColumn>> {
         let step = if lowers(&step)? {
             step
         } else {
-            text_lengths::with_lengths(step)?
+            // A plan with a recursive CTE has no lengths of `VALUES` lists elsewhere either.
+            text_lengths::with_lengths(step, false)?
         };
         let next: Vec<CteColumn> = columns
             .iter()
