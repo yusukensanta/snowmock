@@ -742,3 +742,25 @@ fn a_union_of_whole_tables_is_computed_with() {
         assert_eq!(s.rows(&sql), expected, "{sql}");
     }
 }
+
+/// A `*` over a join repeats names, which stay as they are (#918).
+#[test]
+fn a_wrapped_branch_keeps_repeated_names() {
+    let s = Session::new(&[
+        "create table a (c date)",
+        "create table b (c date)",
+        "create table z (t timestamp_tz)",
+        "insert into a values ('2024-01-03')",
+        "insert into b values ('2024-01-03')",
+        "insert into z values ('2024-01-02 03:04:05 +0530')",
+    ]);
+    for sql in [
+        "select * from a, b union all select t, t from z",
+        "select * from a, b except select t, t from z",
+        // A second chain that needs no other type.
+        "select * from (select * from a, b except select * from b, a) x, (select c from a union all select t from z) y",
+    ] {
+        let names: Vec<_> = s.run(sql).columns.iter().map(|c| c.name.clone()).collect();
+        assert_eq!(&names[..2], ["C", "C"], "{sql}");
+    }
+}
