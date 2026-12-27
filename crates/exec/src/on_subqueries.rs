@@ -1,19 +1,25 @@
-//! `EXISTS` and correlated scalar subqueries in the `ON` of an inner join (#332).
+//! `EXISTS` and correlated scalar subqueries in the `ON` of a join (#332, #751).
 //!
 //! The engine runs them only in a filter. For an inner join a filter keeps the
 //! same rows as a condition of the `ON`, so such a condition is moved into one:
 //! on the input whose columns it reads, or above the join when it reads both
-//! sides. An outer join keeps rows that its `ON` doesn't, so it is left as it
-//! is.
+//! sides.
+//!
+//! In a left or right join, Snowflake applies such a condition on one input to
+//! that input, also to the one whose rows the join keeps, which then loses rows
+//! (recorded 2026-12-26 and 27). `NOT IN` is the exception. A full join, and a
+//! condition on both inputs, are `002031` there.
 
 use datafusion::common::Column;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::error::Result;
+use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::utils::{conjunction, split_conjunction_owned};
-use datafusion::logical_expr::{Expr, Filter, JoinType, LogicalPlan, Subquery};
+use datafusion::logical_expr::{Expr, Filter, Join, JoinType, LogicalPlan, Subquery};
 use datafusion::optimizer::AnalyzerRule;
 use std::sync::Arc;
+
+use crate::correlated;
 
 #[derive(Debug)]
 pub(crate) struct Rule;
@@ -33,6 +39,9 @@ fn lifted(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     let LogicalPlan::Join(mut join) = plan else {
         return Ok(Transformed::no(plan));
     };
+    if join.join_type.is_outer() {
+        return outer(join);
+    }
     let condition = join
         .filter
         .as_ref()
@@ -59,6 +68,125 @@ fn lifted(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
         plan = placed(plan, condition, &read)?;
     }
     Ok(Transformed::yes(plan))
+}
+
+/// A left, right or full join with its conditions on one input moved onto it.
+fn outer(mut join: Join) -> Result<Transformed<LogicalPlan>> {
+    let Some(condition) = join.filter.clone() else {
+        return Ok(Transformed::no(LogicalPlan::Join(join)));
+    };
+    let (mut kept_within, mut on_left, mut on_right) = (Vec::new(), Vec::new(), Vec::new());
+    for part in split_conjunction_owned(condition) {
+        let Some(form) = form_of(&part) else {
+            kept_within.push(part);
+            continue;
+        };
+        let read = columns(&part)?;
+        let has = |side: &LogicalPlan| {
+            !is_lateral(side) && read.iter().all(|c| side.schema().has_column(c))
+        };
+        // One that reads no column of the join is a constant to it.
+        if read.is_empty() {
+            kept_within.push(part);
+            continue;
+        }
+        let (left, right) = (has(&join.left), has(&join.right));
+        let refused = match join.join_type {
+            JoinType::Left | JoinType::Right => !left && !right && form == Form::Exists,
+            JoinType::Full => matches!(form, Form::Exists | Form::In),
+            _ => false,
+        };
+        if refused {
+            return Err(DataFusionError::External(Box::new(
+                correlated::unsupported(),
+            )));
+        }
+        // A column that a join further in can leave NULL: `002031` for an `IN`
+        // (recorded 2026-12-27), and nothing else of it is.
+        let side = if left { &join.left } else { &join.right };
+        if (left || right) && read.iter().any(|c| is_null_supplied(side, c)) {
+            if form == Form::In && join.join_type != JoinType::Full {
+                return Err(DataFusionError::External(Box::new(
+                    correlated::unsupported(),
+                )));
+            }
+            kept_within.push(part);
+            continue;
+        }
+        // `NOT IN` on the input whose rows are kept keeps them.
+        let is_kept = match join.join_type {
+            JoinType::Left => left,
+            JoinType::Right => right,
+            _ => true,
+        };
+        match join.join_type {
+            JoinType::Left | JoinType::Right if !(is_kept && form == Form::NotIn) && left => {
+                on_left.push(part);
+            }
+            JoinType::Left | JoinType::Right if !(is_kept && form == Form::NotIn) && right => {
+                on_right.push(part);
+            }
+            _ => kept_within.push(part),
+        }
+    }
+    if on_left.is_empty() && on_right.is_empty() {
+        return Ok(Transformed::no(LogicalPlan::Join(join)));
+    }
+    join.filter = conjunction(kept_within);
+    for (side, conditions) in [(&mut join.left, on_left), (&mut join.right, on_right)] {
+        if let Some(condition) = conjunction(conditions) {
+            *side = Arc::new(LogicalPlan::Filter(Filter::try_new(
+                condition,
+                Arc::clone(side),
+            )?));
+        }
+    }
+    Ok(Transformed::yes(LogicalPlan::Join(join)))
+}
+
+/// Whether an outer join of `plan` can leave `column` NULL.
+fn is_null_supplied(plan: &LogicalPlan, column: &Column) -> bool {
+    match plan {
+        LogicalPlan::Join(join) => {
+            let (side, is_supplied) = if join.left.schema().has_column(column) {
+                let types = [JoinType::Right, JoinType::Full];
+                (&join.left, types.contains(&join.join_type))
+            } else {
+                let types = [JoinType::Left, JoinType::Full];
+                (&join.right, types.contains(&join.join_type))
+            };
+            is_supplied || is_null_supplied(side, column)
+        }
+        LogicalPlan::Filter(filter) => is_null_supplied(&filter.input, column),
+        _ => false,
+    }
+}
+
+/// The kinds of condition with a subquery whose place in an outer join is recorded.
+#[derive(Clone, Copy, PartialEq)]
+enum Form {
+    /// `EXISTS` and `NOT EXISTS` of a correlated query.
+    Exists,
+    In,
+    NotIn,
+    /// A comparison with a correlated scalar subquery.
+    Compared,
+}
+
+fn form_of(condition: &Expr) -> Option<Form> {
+    let is_correlated = |s: &Subquery| !s.outer_ref_columns.is_empty();
+    match condition {
+        Expr::Exists(e) if is_correlated(&e.subquery) => Some(Form::Exists),
+        Expr::InSubquery(e) if e.negated => Some(Form::NotIn),
+        Expr::InSubquery(_) => Some(Form::In),
+        Expr::BinaryExpr(b) if b.op.supports_propagation() => {
+            let scalar = [&b.left, &b.right]
+                .into_iter()
+                .any(|side| matches!(side.as_ref(), Expr::ScalarSubquery(s) if is_correlated(s)));
+            scalar.then_some(Form::Compared)
+        }
+        _ => None,
+    }
 }
 
 /// `plan` with a filter for `condition` as far down its inner joins as the

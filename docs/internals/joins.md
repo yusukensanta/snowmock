@@ -118,7 +118,11 @@ An aggregate without `GROUP BY` gives a row for every outer row, so `LATERAL (SE
 Recorded on 2026-12-26 (#332), replayed by `crates/service/tests/recorded/subquery_joins.txt`:
 
 - An inner join takes `EXISTS`, `IN` and scalar subqueries in its `ON`, also correlated ones.
-- In an outer join, a subquery condition that reads the side whose rows are kept drops rows of that side: with `a` = 1, 2 and no match for 2, `a LEFT JOIN b ON a.id = b.id AND a.id IN (SELECT 2)` gives only `2, NULL`.
+- In a left or right join, a subquery condition that reads one side works as a filter on that side, also on the side whose rows are kept, which loses rows: with `a` = 1, 2 and no match for 2, `a LEFT JOIN b ON a.id = b.id AND a.id IN (SELECT 2)` gives only `2, NULL`. `NOT IN` doesn't: it keeps them (recorded 2026-12-27).
+- A later join's `IN` over a column that an earlier outer join can leave NULL is `002031`.
+- A full join takes a correlated scalar subquery, and `002031` refuses a correlated `EXISTS` and an `IN` there, as it refuses a correlated `EXISTS` over both sides of a left or right join.
+
+In a left or right join `on_subqueries.rs` moves the condition onto the input that it reads, which is what Snowflake does there.
 
 The engine runs `EXISTS`, and a correlated `IN` or scalar subquery over both sides, only in a filter. For an inner join `snowmock-exec` (`on_subqueries.rs`) moves such a condition into one, which keeps the same rows: on the input whose columns it reads, so that it drops rows before the join and the joins can still be reordered, or above the join when it reads both sides.
 
@@ -126,7 +130,7 @@ The engine runs `EXISTS`, and a correlated `IN` or scalar subquery over both sid
 
 - **`EXISTS` and `IN` that read the outer row** fail with `002031`, as on Snowflake, when a `LIMIT`, `TOP` or `FETCH` is over those rows, and an `EXISTS` also with a filter on the result of a window function over those rows (`QUALIFY`, or a `WHERE` over a derived table) or an aggregate without `GROUP BY` and `HAVING` (recorded 2026-12-27, #846; up to v0.14.13 they ran or failed with `SNOWMOCK-0001`). An `ORDER BY` is dropped, and a `UNION` asks each of its queries (`set_subqueries.rs`, #1021; rows recorded 2026-12-27). As on Snowflake, `002031` refuses a `UNION` in which an `EXISTS` has a bare aggregate, or a query reads all rows of its table and nothing of the outer row. In a SELECT list, `x IN (… UNION …)` with a `NULL` in the set and no match is `NULL` here and `FALSE` on Snowflake, and Snowflake fails a `NOT IN` of this kind with an internal error. Not recorded, and run here: `QUALIFY` in an `IN`, and a filter on a window function's result after a join, another filter or a `DISTINCT` over it.
 - **`NOT IN` over a query** is refused by Snowflake (`002031`) in a SELECT list, and in a `WHERE` beside an `OR`, when a column it compares holds a `NULL`, and runs when none does (recorded 2026-12-27 on one table, before and after a `NULL` was added). The refusal depends on the rows, so snowmock runs it, with the result of standard SQL. `IN` and `EXISTS` in a SELECT list run on Snowflake, unlike what #846 first said.
-- **`EXISTS` and correlated subqueries in the `ON` of an outer join** are not supported (`SNOWMOCK-0001`), and neither is `IN` over the side whose rows are kept. Snowflake runs some of these; its rows for the last kind aren't those of the standard, so they aren't copied.
+- **Still not supported in the `ON` of an outer join** (`SNOWMOCK-0001`): `NOT IN` over the side whose rows are kept, a subquery that is part of a larger condition such as an `OR`, a correlated `IN` or scalar subquery over both sides, and a correlated subquery in a full join that Snowflake takes.
 
 - **Versions up to v0.14.11** let names outside a subquery without an alias read the tables inside it (#362). A correlated condition could compare the inner table with itself and return wrong rows, `SELECT b.y FROM (SELECT * FROM b)` worked, and the same table beside such a subquery failed with `000013`.
 - **`UNION … BY NAME`**: versions up to v0.14.13 listed only the columns of its left side. `SELECT *` over a join with `USING` or `NATURAL`, and with `REPLACE` or `ILIKE`, lost the others without an error (#548). In a recursive `WITH` it fails with `001100`, as on Snowflake (recorded 2026-12-26).
