@@ -8,7 +8,7 @@
 use std::ops::ControlFlow;
 
 use crate::walk::{Visit, VisitMut, visit_expressions};
-use snowmock_core::civil::date_text;
+use snowmock_core::civil::{OWN_TEXT, date_text, hex_text, time_text, timestamp_text};
 use snowmock_core::{SfError, SfResult, Value};
 use sqlparser::ast::{
     Cte, Distinct, Expr, ExprWithAlias, Ident, OrderByExpr, OrderByKind, PivotValueSource, Query,
@@ -19,7 +19,8 @@ use crate::calls::PROBE;
 use crate::ctes::Ctes;
 use crate::merge::is_volatile;
 use crate::pivot::{number, string_name, template};
-use crate::query::SqlQuery;
+use crate::pivot_values::EXPRESSION;
+use crate::query::{SqlQuery, engine_expr_of};
 
 /// The quote style of the alias that holds how a value is written in the name of
 /// its column. No statement has it: Snowflake's dialect has no backquotes.
@@ -214,10 +215,43 @@ impl VisitorMut for Fill {
     }
 }
 
+/// A float as Snowflake writes it in a name (recorded 2026-12-27), which is as
+/// Java writes a double.
+fn float_name(value: f64) -> String {
+    if value.is_nan() {
+        return "NaN".to_string();
+    }
+    if value.is_infinite() {
+        let sign = if value < 0.0 { "-" } else { "" };
+        return format!("{sign}Infinity");
+    }
+    if value == 0.0 {
+        // Also for -0.0.
+        return "0.0".to_string();
+    }
+    let decimals = |mut digits: String| {
+        if !digits.contains('.') {
+            digits.push_str(".0");
+        }
+        digits
+    };
+    if (1e-3..1e7).contains(&value.abs()) {
+        return decimals(value.to_string());
+    }
+    let scientific = format!("{value:e}");
+    match scientific.split_once('e') {
+        Some((mantissa, exponent)) => format!("{}E{exponent}", decimals(mantissa.to_string())),
+        None => scientific,
+    }
+}
+
 /// A value that the data holds, as an expression for the engine and as
 /// Snowflake writes it in a name.
 fn listed(value: &Value) -> SfResult<ExprWithAlias> {
     use sqlparser::ast::Value as Literal;
+    // The alias of the aggregate goes into the quotes of a name that ends with
+    // one, but not into those of `X'...'` (recorded).
+    let mut quote = WRITTEN;
     let (expr, written) = match value {
         Value::Null => (Expr::value(Literal::Null), "NULL".to_string()),
         Value::Boolean(b) => (
@@ -231,7 +265,7 @@ fn listed(value: &Value) -> SfResult<ExprWithAlias> {
         Value::Date(days) => {
             let text = date_text(*days);
             let name = string_name(&text);
-            (cast(&text, "DATE")?, name)
+            (own_cast(&text, "DATE")?, name)
         }
         Value::Number { unscaled, scale } => {
             let width = usize::from(*scale);
@@ -247,29 +281,91 @@ fn listed(value: &Value) -> SfResult<ExprWithAlias> {
                 format!("{sign}{name}"),
             )
         }
-        _ => {
-            return Err(SfError::not_supported(
-                "PIVOT over ANY or a subquery of values that aren't strings, numbers, booleans \
-                 or dates",
-            ));
+        Value::Float(float) => {
+            let name = float_name(*float);
+            (cast(&name, "DOUBLE")?, name)
+        }
+        Value::Time(nanos) => {
+            let text = time_text(*nanos);
+            let name = string_name(&text);
+            (own_cast(&text, "TIME")?, name)
+        }
+        Value::TimestampNtz(nanos) => {
+            let text = timestamp_text(*nanos);
+            let name = format!("'{text}Z'");
+            (own_cast(&text, "TIMESTAMP_NTZ")?, name)
+        }
+        // The instant in UTC, whatever the session's zone is.
+        Value::TimestampLtz(nanos) => {
+            let text = timestamp_text(*nanos);
+            let name = format!("'{text}Z'");
+            let instant = own_cast(&format!("{text} +0000"), "TIMESTAMP_TZ")?;
+            (to(instant, "TIMESTAMP_LTZ")?, name)
+        }
+        // With the offset in minutes, a day added (recorded).
+        Value::TimestampTz {
+            nanos,
+            offset_minutes,
+        } => {
+            let offset = i128::from(*offset_minutes);
+            let wall = timestamp_text(nanos + offset * 60 * 1_000_000_000);
+            let sign = if offset < 0 { '-' } else { '+' };
+            let (hours, minutes) = (offset.abs() / 60, offset.abs() % 60);
+            let written = format!("{wall} {sign}{hours:02}{minutes:02}");
+            let name = format!("'{}Ztz={}'", timestamp_text(*nanos), offset + 1440);
+            (own_cast(&written, "TIMESTAMP_TZ")?, name)
+        }
+        Value::Binary(bytes) => {
+            quote = EXPRESSION;
+            let hex = hex_text(bytes);
+            (hex_literal(&hex)?, format!("X'{hex}'"))
         }
     };
     Ok(ExprWithAlias {
         expr,
-        alias: Some(Ident::with_quote(WRITTEN, written)),
+        alias: Some(Ident::with_quote(quote, written)),
     })
 }
 
-/// `CAST('<text>' AS <ty>)`; neither has a quote.
+/// `CAST('<text>' AS <ty>)` for the engine; neither has a quote.
 fn cast(text: &str, ty: &str) -> SfResult<Expr> {
-    let query = template(&format!("SELECT CAST('{text}' AS {ty})"))?;
+    for_engine(&format!("SELECT CAST('{text}' AS {ty})"))
+}
+
+/// [`cast`] of the text of a date, time or timestamp, which no input format of
+/// the session is to read.
+fn own_cast(text: &str, ty: &str) -> SfResult<Expr> {
+    cast(&format!("{OWN_TEXT}{text}"), ty)
+}
+
+/// `CAST(<value> AS <ty>)` for the engine, of a value that is that already.
+fn to(value: Expr, ty: &str) -> SfResult<Expr> {
+    let mut cast = template_expr(&format!("SELECT CAST(NULL AS {ty})"))?;
+    if let Expr::Cast { expr, .. } = &mut cast {
+        **expr = value;
+    }
+    Ok(engine_expr_of(cast).0)
+}
+
+fn hex_literal(hex: &str) -> SfResult<Expr> {
+    for_engine(&format!("SELECT X'{hex}'"))
+}
+
+/// The expression that `sql` selects, rewritten as one of a statement is: what
+/// is put into a compiled one gets no rewrite of its own.
+fn for_engine(sql: &str) -> SfResult<Expr> {
+    Ok(engine_expr_of(template_expr(sql)?).0)
+}
+
+fn template_expr(sql: &str) -> SfResult<Expr> {
+    let query = template(sql)?;
     if let SetExpr::Select(select) = *query.body
         && let Some(sqlparser::ast::SelectItem::UnnamedExpr(expr)) =
             select.projection.into_iter().next()
     {
         return Ok(expr);
     }
-    Err(SfError::internal("a template that is no CAST"))
+    Err(SfError::internal("a template that is no expression"))
 }
 
 impl SqlQuery {

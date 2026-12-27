@@ -31,9 +31,7 @@ use crate::sized::Encoding;
 use crate::variant::typed::Typed;
 use crate::{StatementTime, ltz, timestamp_tz};
 
-/// What the text of a date, time or timestamp begins with that snowmock wrote
-/// for itself.
-pub const OWN_TEXT: char = '\u{1}';
+pub use snowmock_core::civil::OWN_TEXT;
 
 /// Where the texts come from that a statement stores in its columns.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
