@@ -1,4 +1,9 @@
-# snowmock
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
+    <img src="docs/assets/logo.svg" alt="snowmock" height="52">
+  </picture>
+</h1>
 
 [![CI](https://github.com/yusukensanta/snowmock/actions/workflows/ci.yml/badge.svg)](https://github.com/yusukensanta/snowmock/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/yusukensanta/snowmock)](https://github.com/yusukensanta/snowmock/releases)
