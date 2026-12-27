@@ -170,3 +170,23 @@ fn a_view_without_kept_columns_is_not_refused() {
     assert_eq!(s.outcome("select * from v"), "A,B");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// What is remembered of a view is only as good as what it reads.
+#[test]
+fn a_view_read_before_is_checked_again_after_a_change() {
+    let s = Session::new();
+    s.run("create table t (a int)");
+    s.run("create view inner_v as select * from t");
+    s.run("create view v as select * from inner_v");
+    for _ in 0..2 {
+        s.run("select * from v");
+    }
+    s.run("alter table t add column b int");
+    assert_eq!(s.outcome("select * from v").split(' ').next(), Some("002057"));
+    s.run("alter table t drop column b");
+    s.run("select * from v");
+    s.run("alter table t rename column a to z");
+    assert_eq!(s.outcome("select * from v").split(' ').next(), Some("002334"));
+    s.run("create or replace view inner_v as select a from (select z as a from t)");
+    s.run("select * from v");
+}

@@ -73,6 +73,7 @@ mod temporary;
 mod txn;
 mod upgrade;
 mod variables;
+mod view_memo;
 mod views;
 
 use std::cell::{Cell, RefCell};

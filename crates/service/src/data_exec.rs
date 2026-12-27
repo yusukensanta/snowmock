@@ -36,6 +36,7 @@ use crate::info_schema::{missing, no_privileges};
 use crate::stage_exec::Unseen;
 use crate::table_writes::TableWrites;
 use crate::txn::Writes;
+use crate::view_memo;
 use crate::views::{self, Expanded, Full, Starred, Views};
 use crate::{Bind, Column};
 
@@ -373,6 +374,11 @@ impl CatalogExec<'_> {
         let Some(declared) = typed::view_columns(view)? else {
             return Ok(());
         };
+        // Found to be so before, and nothing it reads has changed since.
+        let key = view_memo::shape(self.store, view, name).map(|shape| memo_key(&declared, &shape));
+        if key.as_deref().is_some_and(view_memo::contains) {
+            return Ok(());
+        }
         // A query that doesn't plan now fails with its own error.
         let Ok((now, _)) = self.plan_view(view, name.clone()) else {
             return Ok(());
@@ -399,6 +405,9 @@ impl CatalogExec<'_> {
                     name[2]
                 ),
             ));
+        }
+        if let Some(key) = key {
+            view_memo::insert(key);
         }
         Ok(())
     }
@@ -1706,4 +1715,10 @@ pub(crate) fn column_positions(target: &Table, columns: &[String]) -> SfResult<V
         positions.push(position);
     }
     Ok(positions)
+}
+
+/// The key in [`view_memo`] of a view that was made with these columns.
+pub(crate) fn memo_key(declared: &[ColumnDef], shape: &str) -> String {
+    let names: Vec<&str> = declared.iter().map(|c| c.name.as_str()).collect();
+    format!("{names:?}\n{shape}")
 }
