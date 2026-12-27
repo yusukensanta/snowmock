@@ -202,6 +202,8 @@ struct Picked {
     loaded: Vec<Selected>,
     /// The names in `FILES` that aren't staged.
     missing: Vec<String>,
+    /// How many files there were to load before `SIZE_LIMIT`.
+    candidates: usize,
 }
 
 /// A staged file that a statement selected.
@@ -340,6 +342,39 @@ fn only(key: &str, value: &OptionValue, supported: &[&str]) -> SfResult<()> {
     } else {
         Err(SfError::not_supported(format!("{key} = {found}")))
     }
+}
+
+/// `SIZE_LIMIT`: a number of bytes written as a number, or `NULL` for none.
+fn size_limit(key: &str, value: &OptionValue) -> SfResult<Option<u64>> {
+    match value {
+        OptionValue::Word(w) if w.eq_ignore_ascii_case("NULL") => Ok(None),
+        OptionValue::Word(w) => w.parse().map(Some).map_err(|_| invalid(key, w)),
+        OptionValue::Text(t) => Err(invalid(key, &format!("'{t}'"))),
+        _ => Err(invalid(key, "a list")),
+    }
+}
+
+/// Takes files until those taken have more bytes than `limit`, so at least
+/// one. Which ones Snowflake takes first isn't fixed; here they are in the
+/// order of `FILES` or of `LIST`.
+fn up_to(files: Vec<Selected>, limit: Option<u64>) -> Vec<Selected> {
+    let Some(limit) = limit else {
+        return files;
+    };
+    let mut taken = 0_u64;
+    let mut within: Vec<Selected> = Vec::new();
+    for file in files {
+        // A name that `FILES` has twice is loaded once, and counts once
+        // (recorded).
+        if !within.iter().any(|w| w.file.key == file.file.key) {
+            if taken > limit {
+                continue;
+            }
+            taken = taken.saturating_add(file.file.size);
+        }
+        within.push(file);
+    }
+    within
 }
 
 /// A character option: one character, or `NONE` for none.
@@ -1325,6 +1360,7 @@ fn string(key: &str, value: &OptionValue) -> SfResult<String> {
 }
 
 /// The copy options of a `COPY INTO <table>` that snowmock knows.
+#[allow(clippy::struct_excessive_bools)] // One for each option that is TRUE or FALSE.
 struct CopyOptions<'a> {
     files: Option<&'a Vec<String>>,
     pattern: Option<String>,
@@ -1339,6 +1375,11 @@ struct CopyOptions<'a> {
     /// `MATCH_BY_COLUMN_NAME`: whether the case of the names counts; `None`
     /// when columns are not matched by name.
     match_by: Option<bool>,
+    /// `RETURN_FAILED_ONLY`: the result has one row for all files that
+    /// loaded, and one for each of the others.
+    failed_only: bool,
+    /// `SIZE_LIMIT`: no more files once those taken have more bytes.
+    size_limit: Option<u64>,
 }
 
 impl<'a> CopyOptions<'a> {
@@ -1354,6 +1395,8 @@ impl<'a> CopyOptions<'a> {
             validation: None,
             truncate: false,
             match_by: None,
+            failed_only: false,
+            size_limit: None,
         };
         for (key, value) in options {
             let key = key.as_str();
@@ -1368,6 +1411,13 @@ impl<'a> CopyOptions<'a> {
                 "PURGE" => read.purge = boolean(key, value)?,
                 "TRUNCATECOLUMNS" => read.truncate |= boolean(key, value)?,
                 "ENFORCE_LENGTH" => read.truncate |= !boolean(key, value)?,
+                "RETURN_FAILED_ONLY" => read.failed_only = boolean(key, value)?,
+                "SIZE_LIMIT" => read.size_limit = size_limit(key, value)?,
+                // It is about files whose load history has expired; here
+                // none expires.
+                "LOAD_UNCERTAIN_FILES" => {
+                    boolean(key, value)?;
+                }
                 "ON_ERROR" => read.on_error = OnError::read(key, value)?,
                 "VALIDATION_MODE" => read.validation = Some(Validation::read(key, value)?),
                 "MATCH_BY_COLUMN_NAME" => {
@@ -1380,6 +1430,12 @@ impl<'a> CopyOptions<'a> {
                 }
                 other => return Err(SfError::not_supported(format!("the COPY option {other}"))),
             }
+        }
+        // What Snowflake validates then isn't recorded.
+        if read.validation.is_some() && (read.failed_only || read.size_limit.is_some()) {
+            return Err(SfError::not_supported(
+                "VALIDATION_MODE with RETURN_FAILED_ONLY or SIZE_LIMIT",
+            ));
         }
         Ok(read)
     }
@@ -2005,9 +2061,10 @@ enum FileLoad {
     Repeated,
 }
 
-/// What a `COPY` that loaded files returns: one row for each file.
-fn copy_output(files: Vec<(String, FileLoad)>) -> Output {
-    Output {
+/// What a `COPY` that loaded files returns: one row for each file, or with
+/// `failed_only` what [`failed_only`] makes of them.
+fn copy_output(files: Vec<(String, FileLoad)>, only_failed: bool) -> Output {
+    let out = Output {
         columns: vec![
             column("file", SfType::TEXT),
             column("status", SfType::TEXT),
@@ -2052,7 +2109,55 @@ fn copy_output(files: Vec<(String, FileLoad)>) -> Output {
             })
             .collect(),
         scan: None,
+    };
+    if only_failed { failed_only(out) } else { out }
+}
+
+/// The result with `RETURN_FAILED_ONLY` (recorded): the files that loaded in
+/// full become one first row named `-`, and every row says in `file_count`
+/// how many files it stands for.
+fn failed_only(mut out: Output) -> Output {
+    let count_column = Column {
+        name: "file_count".to_string(),
+        ty: SfType::Number {
+            precision: 9,
+            scale: 0,
+        },
+        nullable: true,
+    };
+    out.columns.insert(1, count_column);
+    let integer = |v: &Value| match v {
+        Value::Number { unscaled, .. } => u64::try_from(*unscaled).unwrap_or_default(),
+        _ => 0,
+    };
+    let (mut files, mut parsed, mut loaded) = (0, 0, 0);
+    let mut others = Vec::new();
+    for mut row in out.rows {
+        if matches!(&row[1], Value::Text(status) if status == "LOADED") {
+            files += 1;
+            parsed += integer(&row[2]);
+            loaded += integer(&row[3]);
+        } else {
+            row.insert(1, number(1));
+            others.push(row);
+        }
     }
+    out.rows = Vec::new();
+    if files > 0 {
+        let mut sum = vec![
+            text("-"),
+            number(files),
+            text("LOADED"),
+            number(parsed),
+            number(loaded),
+            Value::Null,
+            number(0),
+        ];
+        sum.resize(out.columns.len(), Value::Null);
+        out.rows.push(sum);
+    }
+    out.rows.append(&mut others);
+    out
 }
 
 impl CatalogExec<'_> {
@@ -2533,7 +2638,8 @@ impl CatalogExec<'_> {
             Some(Validation::Rows(_) | Validation::Errors { all: true })
         );
         if options.force || again {
-            picked.files = selected;
+            picked.candidates = selected.len();
+            picked.files = up_to(selected, options.size_limit);
             return Ok(picked);
         }
         // The history of the table that is written, which can have been renamed
@@ -2553,6 +2659,9 @@ impl CatalogExec<'_> {
                 picked.loaded.push(file);
             }
         }
+        // A file that was loaded before doesn't count.
+        picked.candidates = picked.files.len();
+        picked.files = up_to(picked.files, options.size_limit);
         Ok(picked)
     }
 
@@ -2639,7 +2748,7 @@ impl CatalogExec<'_> {
         while attempts.is_none_or(|most| made < most) {
             made += 1;
             let picked = self.copy_files(copy, &options, &stage, &table, stages)?;
-            attempts.get_or_insert(picked.files.len() + CHANGE_ATTEMPTS);
+            attempts.get_or_insert(picked.candidates + CHANGE_ATTEMPTS);
             // `FORCE` loads a file whatever the history has, and a
             // validation writes nothing.
             let writes = !options.force && options.validation.is_none();
@@ -2722,7 +2831,7 @@ impl CatalogExec<'_> {
             return Ok(Some((rows, Vec::new())));
         }
         if tolerant {
-            return self.copy_tolerant(job, options.on_error, picked, stages, into);
+            return self.copy_tolerant(job, options, picked, stages, into);
         }
         let done = read_files(job, picked.files, stages, &mut into)?;
 
@@ -2748,7 +2857,7 @@ impl CatalogExec<'_> {
         let mut rows: Vec<_> = done.into_iter().map(|(f, load)| (f.shown, load)).collect();
         let loaded = picked.loaded.into_iter();
         rows.extend(loaded.map(|file| (file.shown, FileLoad::Repeated)));
-        Ok(Some((copy_output(rows), purge)))
+        Ok(Some((copy_output(rows, options.failed_only), purge)))
     }
 
     /// Inserts what a `COPY` has read into its table, if it has `rows`, and has
@@ -3408,6 +3517,7 @@ impl Service {
 #[allow(clippy::unwrap_used)]
 pub(crate) mod tests {
     mod binds;
+    mod copy_options;
     mod parquet;
     mod query;
     mod timestamp_tz;

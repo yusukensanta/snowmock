@@ -21,9 +21,9 @@ use snowmock_sql::stage::{CopyInto, OptionValue};
 use snowmock_storage::stage::StageStore;
 
 use super::{
-    FileFormat, FileLoad, Loading, Origin, Picked, Plan, RECORDS, ROW, Selected, Source, Stage,
-    column, column_text, copy_output, csv_rows, inserted_items, invalid, misfits, number,
-    push_objects, quoted, records_from, remote_file_not_found, semi_structured, text,
+    CopyOptions, FileFormat, FileLoad, Loading, Origin, Picked, Plan, RECORDS, ROW, Selected,
+    Source, Stage, column, column_text, copy_output, csv_rows, inserted_items, invalid, misfits,
+    number, push_objects, quoted, records_from, remote_file_not_found, semi_structured, text,
 };
 use crate::catalog_exec::{CatalogExec, Output};
 
@@ -715,11 +715,12 @@ impl CatalogExec<'_> {
     pub(super) fn copy_tolerant(
         &mut self,
         job: &Job<'_>,
-        on_error: OnError,
+        options: &CopyOptions<'_>,
         picked: Picked,
         stages: &StageStore,
         mut into: Loading<'_>,
     ) -> SfResult<Option<(Output, Vec<String>)>> {
+        let (on_error, failed_only) = (options.on_error, options.failed_only);
         let mut done: Vec<(String, FileLoad)> = Vec::new();
         let mut loads: Vec<LoadedFile> = Vec::new();
         let mut keys: Vec<String> = Vec::new();
@@ -798,7 +799,7 @@ impl CatalogExec<'_> {
         let rows = !into.origins.is_empty();
         let written =
             self.insert_loaded(rows, job.copy, (job.plan, job.format, job.typed), into)?;
-        Ok(written.then(|| (copy_output(done), purged)))
+        Ok(written.then(|| (copy_output(done, failed_only), purged)))
     }
 
     /// `COPY` with a `VALIDATION_MODE`.
