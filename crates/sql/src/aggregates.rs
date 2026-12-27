@@ -7,10 +7,10 @@ use std::ops::ControlFlow;
 use crate::walk::{Visit, visit_expressions, visit_expressions_mut};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
-    BinaryOperator, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
+    BinaryOperator, CastKind, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
     FunctionArgumentClause, FunctionArguments, Ident, ObjectName, ObjectNamePart, OrderByExpr,
-    OrderBySort, Query, Select, SelectItem, SetExpr, TableFactor, Value, Visitor, WindowFrameBound,
-    WindowSpec, WindowType,
+    OrderBySort, Query, Select, SelectItem, SetExpr, TableFactor, UnaryOperator, Value, Visitor,
+    WindowFrameBound, WindowSpec, WindowType,
 };
 use sqlparser::tokenizer::Location;
 
@@ -278,6 +278,18 @@ fn check_call(f: &Function) -> SfResult<()> {
             "SQL compilation error:\nFunction PERCENTILE_DISC requires a WITHIN GROUP clause containing a single order by element.",
         ));
     }
+    if (shown == "PERCENTILE_CONT" || shown == "PERCENTILE_DISC")
+        && let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(percentile))) = list.args.first()
+        && let Some(found) = computed(percentile)
+    {
+        return Err(SfError::new(
+            "001015",
+            "22023",
+            format!(
+                "SQL compilation error:\nargument 0 to function {shown} needs to be constant, found '{found}'"
+            ),
+        ));
+    }
     if shown == "LISTAGG"
         && distinct
         && let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(value))) = list.args.first()
@@ -293,6 +305,39 @@ fn check_call(f: &Function) -> SfResult<()> {
         ));
     }
     check_window(rules, f.over.as_ref(), distinct, &args, start)
+}
+
+/// How a percentile that isn't a written constant is shown, or `None` if it is
+/// taken. Snowflake refuses every expression (recorded 2026-12-27). `CAST(x AS t)`
+/// is taken here, because a block writes the value of a number variable that way.
+fn computed(share: &Expr) -> Option<String> {
+    match share {
+        Expr::Nested(inner) => computed(inner),
+        Expr::Cast {
+            kind: CastKind::DoubleColon,
+            expr,
+            data_type,
+            ..
+        } => Some(format!("CAST({expr} AS {data_type})")),
+        Expr::Cast {
+            kind: CastKind::TryCast,
+            ..
+        }
+        | Expr::Case { .. }
+        | Expr::Ceil { .. }
+        | Expr::Floor { .. }
+        | Expr::Subquery(_) => Some(share.to_string().to_uppercase()),
+        Expr::UnaryOp {
+            op: UnaryOperator::Plus,
+            expr,
+        } => Some(format!("UNARY PLUS({expr})")),
+        Expr::BinaryOp { .. } | Expr::Function(_) => Some(share.to_string().to_uppercase()),
+        Expr::Value(value) => match &value.value {
+            Value::SingleQuotedString(_) | Value::Null => Some(share.to_string()),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Fails for a window that the function of `rules` can't have, or for none if it
