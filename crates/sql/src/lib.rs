@@ -116,7 +116,7 @@ pub use functions::{
     CALL, ITEM, LIKE_ESCAPE, LIKE_PATTERN, NO_WINDOW, UNKNOWN, UNPIVOT, WINDOW, WINDOW_ONLY,
     is_function, unknown_function,
 };
-pub use generic::ObjectAlter;
+pub use generic::{ObjectAlter, routine_reference, unwritten_routine_clause};
 pub use getnextval::PER_ROW;
 pub use group_keys::NAMED_KEY;
 pub use identifier_fn::{Given, Named, resolve_identifiers};
@@ -1831,8 +1831,8 @@ mod tests {
         let facts = properties
             .iter()
             .filter(|(k, _)| {
-                use snowmock_catalog::routine::{COLUMNS, PARAMETERS};
-                ![COLUMNS, PARAMETERS].contains(&k.as_str())
+                use snowmock_catalog::routine::{COLUMNS, PARAMETERS, UNWRITTEN};
+                ![COLUMNS, PARAMETERS, UNWRITTEN].contains(&k.as_str())
             })
             .filter_map(|(k, v)| Some(format!("{}={v}", k.strip_prefix("snowmock.")?)));
         (facts.collect(), comment)

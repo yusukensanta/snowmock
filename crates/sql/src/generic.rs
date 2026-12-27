@@ -468,13 +468,33 @@ fn rights(c: &mut Cursor<'_>) -> Option<&'static str> {
     })
 }
 
+/// The words that go on a type: `DOUBLE PRECISION`, `TIMESTAMP WITH TIME ZONE`.
+fn type_words(c: &mut Cursor<'_>, ty: &mut String) {
+    let words = [
+        "PRECISION",
+        "VARYING",
+        "WITH",
+        "WITHOUT",
+        "LOCAL",
+        "TIME",
+        "ZONE",
+    ];
+    while let Some(more) = c.word_at(0).filter(|w| words.contains(&w.as_str())) {
+        ty.push(' ');
+        ty.push_str(&more);
+        c.pos += 1;
+    }
+}
+
 /// What the text of a function or procedure after its arguments says about
 /// it, for `INFORMATION_SCHEMA`: the properties that
 /// [`snowmock_catalog::routine`] names, and the comment. Nothing is checked:
 /// the text is stored as written too.
-pub(crate) fn routine_details(mut c: Cursor<'_>) -> (BTreeMap<String, String>, Option<String>) {
+fn routine_details(mut c: Cursor<'_>) -> RoutineDetails {
     let mut details = BTreeMap::new();
     let mut comment = None;
+    let mut unwritten = None;
+    let mut repositories = Vec::new();
     let mut put = |key: &str, value: String| {
         details.insert(key.to_string(), value);
     };
@@ -493,24 +513,11 @@ pub(crate) fn routine_details(mut c: Cursor<'_>) -> (BTreeMap<String, String>, O
             "RETURNS" => {
                 let mut ty = c.word_at(0).unwrap_or_default();
                 c.pos += 1;
-                // `DOUBLE PRECISION`, `TIMESTAMP WITH TIME ZONE`, ...
-                while let Some(more) = c.word_at(0).filter(|w| {
-                    [
-                        "PRECISION",
-                        "VARYING",
-                        "WITH",
-                        "WITHOUT",
-                        "LOCAL",
-                        "TIME",
-                        "ZONE",
-                    ]
-                    .contains(&w.as_str())
-                }) {
-                    ty = format!("{ty} {more}");
-                    c.pos += 1;
-                }
+                type_words(&mut c, &mut ty);
                 if c.peek() == Some(&Token::LParen) {
                     ty += &c.group_text().unwrap_or_default();
+                    // `TIMESTAMP(3) WITH TIME ZONE`.
+                    type_words(&mut c, &mut ty);
                 }
                 put(routine::RETURNS, returned_type(&ty));
             }
@@ -538,19 +545,106 @@ pub(crate) fn routine_details(mut c: Cursor<'_>) -> (BTreeMap<String, String>, O
                     "HANDLER" => put(routine::HANDLER, value),
                     "RUNTIME_VERSION" => put(routine::RUNTIME_VERSION, value),
                     "PACKAGES" => put(routine::PACKAGES, value),
-                    _ => {}
+                    "ARTIFACT_REPOSITORY" => repositories.push(value),
+                    _ => {
+                        unwritten.get_or_insert(word);
+                    }
                 }
             }
-            // `NOT NULL`, `CALLED ON NULL INPUT`, `EXECUTE AS CALLER`, ...
+            // Those that change nothing that is written.
+            "NOT" | "NULL" | "CALLED" | "ON" | "INPUT" | "COPY" | "GRANTS" => {}
+            // `EXECUTE AS CALLER`, ...
             "EXECUTE" => {
                 if let Some(rights) = rights(&mut c) {
                     put(routine::EXECUTE_AS, rights.into());
                 }
             }
+            _ => {
+                unwritten.get_or_insert(word);
+            }
+        }
+    }
+    // Snowflake's own is written with `PACKAGES`, and no other can be.
+    let written = |name: &String| {
+        details.contains_key(routine::PACKAGES)
+            && name.eq_ignore_ascii_case("SNOWFLAKE.SNOWPARK.PYPI_SHARED_REPOSITORY")
+    };
+    if !repositories.iter().all(written) {
+        unwritten.get_or_insert("ARTIFACT_REPOSITORY".to_string());
+    }
+    RoutineDetails {
+        details,
+        comment,
+        unwritten,
+    }
+}
+
+/// What [`routine_details`] finds.
+struct RoutineDetails {
+    details: BTreeMap<String, String>,
+    comment: Option<String>,
+    /// The first clause that none of the facts is kept of.
+    unwritten: Option<String>,
+}
+
+/// The facts to store of a routine, with whether there is a clause that none is
+/// kept of, and its comment.
+pub(crate) fn facts(c: Cursor<'_>) -> (BTreeMap<String, String>, Option<String>) {
+    let found = routine_details(c);
+    let mut details = found.details;
+    let unwritten = found.unwritten.unwrap_or_default();
+    details.insert(routine::UNWRITTEN.to_string(), unwritten);
+    (details, found.comment)
+}
+
+/// The tokens of `text` with their places in it.
+fn spanned(text: &str) -> Option<(Vec<Token>, Vec<Span>)> {
+    let tokens = Tokenizer::new(&SnowflakeDialect {}, text).tokenize_with_location();
+    Some(tokens.ok()?.into_iter().map(|t| (t.token, t.span)).unzip())
+}
+
+/// The first clause of a function's or procedure's stored text that snowmock
+/// keeps no facts of, for one that [`routine::UNWRITTEN`] doesn't answer for.
+/// A text with a string can fail to be read again, which counts as one.
+#[must_use]
+pub fn unwritten_routine_clause(definition: &str) -> Option<String> {
+    let Some((tokens, spans)) = spanned(definition) else {
+        return Some("text".to_string());
+    };
+    routine_details(Cursor::new(&tokens, &spans, definition)).unwritten
+}
+
+/// `[<database>.][<schema>.]<name>(<type>, ...)`, as `GET_DDL` takes a function
+/// or procedure: the name and its signature. `None` for anything else, also a
+/// type with a precision or length, which matches none (recorded 2026-12-27).
+#[must_use]
+pub fn routine_reference(text: &str) -> Option<(ObjName, String)> {
+    let (tokens, spans) = spanned(text)?;
+    let mut c = Cursor::new(&tokens, &spans, text);
+    let name = name(&mut c, 3).ok()?;
+    if c.peek() != Some(&Token::LParen) {
+        return None;
+    }
+    // A `VECTOR`, and a structured type, have their brackets in the signature.
+    let mut after = c.clone();
+    after.next();
+    let mut bracketed = false;
+    let mut depth = 0_usize;
+    while let Some(token) = after.next() {
+        match token {
+            Token::LParen if !bracketed => return None,
+            Token::LParen => depth += 1,
+            Token::RParen if depth == 0 => break,
+            Token::RParen => depth -= 1,
+            Token::Word(w) if depth == 0 => {
+                let word = w.value.to_ascii_uppercase();
+                bracketed = matches!(word.as_str(), "VECTOR" | "ARRAY" | "MAP" | "OBJECT");
+            }
             _ => {}
         }
     }
-    (details, comment)
+    let signature = signature(&mut c, false).ok()?;
+    c.done().then_some((name, signature))
 }
 
 /// The arguments between the parentheses of a function, without comments and
@@ -859,7 +953,7 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         }
         let mut comment = properties.remove("COMMENT");
         if ty.signature {
-            let (details, written) = routine_details(c.clone());
+            let (details, written) = facts(c.clone());
             let is_sql = (details.get(routine::LANGUAGE)).is_none_or(|language| language == "SQL");
             // What Snowpark's `udf.register` and `sproc.register` make for the
             // session: it could only be called, which snowmock can't do.

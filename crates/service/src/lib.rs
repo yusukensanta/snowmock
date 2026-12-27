@@ -41,6 +41,10 @@ mod function_tests;
 mod gate;
 mod get_ddl;
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod get_ddl_routine_tests;
+mod get_ddl_routines;
+#[cfg(test)]
 mod get_ddl_tests;
 mod grant_exec;
 mod immediate;
