@@ -48,6 +48,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::mem;
+use std::ptr;
 use std::sync::Arc;
 
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -493,19 +494,20 @@ fn filled(inputs: &[&LogicalPlan], conditions: &[&Expr]) -> BTreeSet<usize> {
 /// each can have rows when their join has none.
 fn fails_on_fewer_rows(order: &[Step], than: &[Step], filled: &BTreeSet<usize>) -> bool {
     let all: BTreeSet<usize> = order.iter().map(|(at, _)| *at).collect();
+    let none = BTreeSet::new();
+    let place = |key: &Computed| (ptr::from_ref(key.pair), key.side);
+    let now: HashMap<_, _> = computed(order)
+        .into_iter()
+        .map(|key| (place(&key), key))
+        .collect();
     let mut is_better = false;
     for key in computed(than) {
-        let same =
-            |other: &Computed| std::ptr::eq(other.pair.key, key.pair.key) && other.side == key.side;
         // A pair that is no key is tested above the joins.
-        let now = computed(order).into_iter().find(same);
-        let (after, other) = now.map_or_else(
-            || (all.clone(), BTreeSet::new()),
-            |now| (now.after, now.other),
-        );
+        let now = now.get(&place(&key));
+        let (after, other) = now.map_or((&all, &none), |now| (&now.after, &now.other));
         let is_filled = key.other.len() == 1 && key.other.is_subset(filled);
-        let keeps_other = is_filled || key.other.is_subset(&after) || key.other.is_subset(&other);
-        if !key.after.is_subset(&after) || !keeps_other {
+        let keeps_other = is_filled || key.other.is_subset(after) || key.other.is_subset(other);
+        if !key.after.is_subset(after) || !keeps_other {
             return false;
         }
         is_better |= after.len() > key.after.len();
