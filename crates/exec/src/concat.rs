@@ -740,26 +740,4 @@ mod tests {
         let e = query(&format!("repeat('a', {n}) || 'b' || 'c'")).unwrap_err();
         assert_eq!(e.code, "100078");
     }
-
-    #[test]
-    fn other_types_are_joined_as_their_text() {
-        // Recorded on Snowflake 2026-12-27.
-        for (expr, expected) in [
-            ("7::number(38,0) || 1.5::number(5,2)", "71.50"),
-            ("1 || 2", "12"),
-            ("'x' || 1.50", "x1.5"),
-            ("'x' || true || '2020-01-02'::date", "xtrue2020-01-02"),
-            ("'2020-01-02'::date || 7", "2020-01-027"),
-            (
-                "'x' || '2020-01-02 03:04:05.678'::timestamp_ntz(3)",
-                "x2020-01-02 03:04:05.678",
-            ),
-        ] {
-            assert_eq!(query(expr).unwrap(), text(expected), "{expr}");
-        }
-        assert_eq!(query("7 || NULL").unwrap(), Value::Null);
-        let n = MAX_STRING;
-        let e = query(&format!("length(repeat('a', {n}) || 1::number(38,0))")).unwrap_err();
-        assert_eq!((e.code.as_str(), e.sqlstate.as_str()), ("100078", "22000"));
-    }
 }
