@@ -542,6 +542,109 @@ fn a_number_column_with_a_string_is_not_compared_as_a_timestamp() {
     }
 }
 
+/// Recorded 2026-12-27, all refused: nor does a function that gives one of its arguments
+/// back take such a column beside a timestamp.
+#[test]
+fn a_number_column_with_a_string_is_no_timestamp_in_a_conditional() {
+    let s = session();
+    let t = "'1970-01-01 00:00:00.000000007'::timestamp_ntz";
+    for call in [
+        "greatest(x, {t})",
+        "iff(true, x, {t})",
+        "case when true then x else {t} end",
+        "nvl2(1, x, {t})",
+        "decode(1, 1, x, {t})",
+        "nullif({t}, x)",
+        "nullif(x, {t})",
+        "coalesce(x, {t})",
+    ] {
+        let call = call.replace("{t}", t);
+        let sql = format!("select {call} from (select 7 x union all select '7')");
+        assert!(rows(&s, &sql).is_err(), "{sql}");
+        // One that stays a string is read as a timestamp.
+        let sql = format!("select {call} from (select '2024-01-02' x union all select '7')");
+        assert!(rows(&s, &sql).is_ok(), "{sql}");
+    }
+}
+
+/// Recorded 2026-12-27: `001007`, for a `TRY_CAST` too.
+#[test]
+fn a_timestamp_has_no_cast_to_a_number_or_bytes() {
+    let s = session();
+    for (cast, message) in [
+        (
+            "'2024-01-02 03:04:05'::timestamp_ntz::number",
+            "[CAST(TO_TIMESTAMP_NTZ('2024-01-02 03:04:05') AS NUMBER(38,0))] for parameter \
+             'TO_NUMBER'",
+        ),
+        (
+            "'2024-01-02 03:04:05'::timestamp_ltz::float",
+            "[CAST(TO_TIMESTAMP_LTZ('2024-01-02 03:04:05') AS FLOAT)] for parameter 'TO_DOUBLE'",
+        ),
+        (
+            "'2024-01-02 03:04:05'::timestamp_ntz::boolean",
+            "[CAST(TO_TIMESTAMP_NTZ('2024-01-02 03:04:05') AS BOOLEAN)] for parameter \
+             'TO_BOOLEAN'",
+        ),
+        (
+            "'2024-01-02 03:04:05'::timestamp_ntz::binary",
+            "[CAST(TO_TIMESTAMP_NTZ('2024-01-02 03:04:05') AS BINARY(67108864))] for parameter \
+             'TO_BINARY'",
+        ),
+        (
+            "try_cast('2024-01-02 03:04:05'::timestamp_ntz as number)",
+            "[TRY_CAST(TO_TIMESTAMP_NTZ('2024-01-02 03:04:05'))] for parameter 'TO_NUMBER'",
+        ),
+    ] {
+        let error = rows(&s, &format!("select {cast}")).unwrap_err();
+        assert_eq!((&*error.code, &*error.sqlstate), ("001007", "22023"));
+        let want = format!("SQL compilation error:\ninvalid type {message}");
+        assert_eq!(error.message, want, "{cast}");
+    }
+}
+
+/// Recorded 2026-12-27. What reads a `UNION` whose first branch is a `DATE` sees the
+/// timestamp that a later one makes of it: midnight in the session's zone.
+#[test]
+fn a_union_that_starts_with_a_date_is_read_as_a_timestamp() {
+    let s = session();
+    let zone = "alter session set timezone = 'America/Los_Angeles'";
+    rows(&s, zone).unwrap();
+    let sql = "select x = d, x between d and d, decode(x, d, 1, 2), \
+               datediff(hour, x, '2024-01-02 06:00:00'::timestamp_ntz), nullif(d, x) \
+               from (select '2024-01-02'::date x, '2024-01-02'::date d \
+               union all select '2024-01-02'::timestamp_ltz, '2024-01-02'::date)";
+    assert_eq!(rows(&s, sql).unwrap(), ["true|true|1|6|NULL"; 2]);
+    // The branches of a chain are converted together, and one in brackets by itself.
+    let text = "select '2024-07-02 05:00:00 +0000' x";
+    let ntz = "select '2024-07-02 05:00:00'::timestamp_ntz x";
+    let ltz = "select '2024-07-02 05:00:00'::timestamp_ltz x";
+    let five = "2024-07-02 05:00:00.000 -0700";
+    for (sql, first) in [
+        (
+            format!("{text} union all {ntz} union all {ltz}"),
+            "2024-07-01 22:00:00.000 -0700",
+        ),
+        (
+            format!("{ntz} union all {text} union all {ltz}"),
+            "2024-07-01 22:00:00.000 -0700",
+        ),
+        (format!("({text} union all {ntz}) union all {ltz}"), five),
+    ] {
+        let sql = format!("select x::varchar from ({sql})");
+        assert_eq!(rows(&s, &sql).unwrap(), [first, five, five], "{sql}");
+    }
+    // The text of this one doesn't say which branch is the first.
+    let sql = "with recursive t(z) as (select '2024-01-02'::date d \
+               union all select '2024-01-03 05:00:00'::timestamp_ntz) \
+               select z = '2024-01-02', year(z), z::varchar from t";
+    let want = [
+        "false|2024|2024-01-03 05:00:00.000",
+        "true|2024|2024-01-02 00:00:00.000",
+    ];
+    assert_eq!(rows(&s, sql).unwrap(), want);
+}
+
 /// Recorded 2026-12-27. A `UNION` of several branches has the timestamp's type before
 /// anything else asks for it: a `NULL` or a `VARIANT` after them doesn't change it.
 #[test]

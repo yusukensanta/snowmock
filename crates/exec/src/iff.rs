@@ -151,11 +151,13 @@ pub(crate) struct Planner {
     varchar: Arc<ScalarUDF>,
     binary: Arc<ScalarUDF>,
     width: Arc<ScalarUDF>,
+    time_zone: String,
 }
 
 impl Planner {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(time_zone: &str) -> Self {
         Self {
+            time_zone: time_zone.to_string(),
             condition: Arc::new(ScalarUDF::from(Condition::new())),
             varchar: Arc::new(sized::varchar_cast()),
             binary: Arc::new(sized::binary_cast()),
@@ -182,7 +184,7 @@ impl ExprPlanner for Planner {
             return Err(sf(argument_error(&[&condition, &a, &b], schema)?));
         }
         let (mut a, mut b) = (a, b);
-        mixed_texts::convert(&mut [&mut a, &mut b], schema, &self.width)?;
+        mixed_texts::convert(&mut [&mut a, &mut b], schema, &self.width, &self.time_zone)?;
         let result = result_type(branch(&a, schema)?, branch(&b, schema)?);
         let width = widths::widest(
             &[Width::of_expr(&a, schema)?, Width::of_expr(&b, schema)?],
@@ -197,7 +199,7 @@ impl ExprPlanner for Planner {
             }
             _ => {
                 // The scale is known, so each can have the type of the result.
-                ltz::to_highest(&mut [&mut a, &mut b], schema)?;
+                ltz::meet(&mut [&mut a, &mut b], schema, &self.time_zone)?;
                 (a, b)
             }
         };

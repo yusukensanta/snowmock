@@ -28,7 +28,7 @@ use crate::arith::{Fixed, MAX_PRECISION, Operand, operand};
 use crate::instants::{is_ltz, is_ntz, is_ntz_or_ltz};
 use crate::typing::TypeOf as _;
 use crate::widths::{self, Rule, Width};
-use crate::{format_funcs, iff, per_row, sized};
+use crate::{format_funcs, iff, ltz, per_row, sized};
 
 /// What one branch is.
 #[derive(Debug, Clone, PartialEq)]
@@ -163,9 +163,23 @@ fn number_type(branches: &[&mut Expr], kinds: &[Kind], schema: &DFSchema) -> Dat
     DataType::Decimal128(precision, i8::try_from(scale).unwrap_or(0))
 }
 
+/// `text` as `to`. A column that is text by now can still become a number, which is read as
+/// no timestamp ([`ltz::hold_texts`]).
+fn read_as(text: Expr, to: DataType, time_zone: &str) -> Expr {
+    if is_ntz_or_ltz(&to) && !matches!(text, Expr::Literal(..)) {
+        ltz::hold(text, to, time_zone)
+    } else {
+        cast(text, to)
+    }
+}
+
 /// `NULLIF(<text>, <number, boolean, date or timestamp>)`: the text itself,
 /// NULL where it reads as the other value. `None` for other arguments.
-pub(crate) fn nullif_text(args: &[Expr], schema: &DFSchema) -> Result<Option<Expr>> {
+pub(crate) fn nullif_text(
+    args: &[Expr],
+    schema: &DFSchema,
+    time_zone: &str,
+) -> Result<Option<Expr>> {
     let [text, other] = args else {
         return Ok(None);
     };
@@ -179,7 +193,7 @@ pub(crate) fn nullif_text(args: &[Expr], schema: &DFSchema) -> Result<Option<Exp
         Kind::Temporal(t) => t,
         _ => return Ok(None),
     };
-    let equal = cast(text.clone(), read).eq(other.clone());
+    let equal = read_as(text.clone(), read, time_zone).eq(other.clone());
     let kept = when(equal, lit(ScalarValue::Utf8(None))).otherwise(text.clone())?;
     Ok(Some(sized::varchar_cast().call(vec![
         kept,
@@ -276,6 +290,7 @@ pub(crate) fn convert(
     branches: &mut [&mut Expr],
     schema: &DFSchema,
     tag: &std::sync::Arc<ScalarUDF>,
+    time_zone: &str,
 ) -> Result<()> {
     let kinds = branches
         .iter()
@@ -317,7 +332,7 @@ pub(crate) fn convert(
             // Fixed-point numbers beside a `FLOAT` are converted elsewhere.
             _ => continue,
         };
-        let converted = cast(std::mem::take(*branch), to);
+        let converted = read_as(std::mem::take(*branch), to, time_zone);
         **branch = match scale {
             Some(_) => format_funcs::tag(tag, converted, scale),
             None => converted,

@@ -2,8 +2,8 @@
 //! types the chain by another type than the branch has (#918).
 //!
 //! The engine gives a set operation the types of its first branch and plans what
-//! reads it with them. Where Snowflake makes a `TIMESTAMP_TZ` of the branches and
-//! the first one is none, `snowmock-exec` has the statement planned again with
+//! reads it with them. Where Snowflake makes a timestamp of the branches and the
+//! first one is of another type, `snowmock-exec` has the statement planned again with
 //! that branch converted.
 
 use std::collections::BTreeMap;
@@ -78,28 +78,22 @@ fn parsed(sql: &str) -> Option<Statement> {
 pub struct BranchColumn {
     /// Its name in the engine's plan.
     pub name: String,
-    /// The scale of the `TIMESTAMP_TZ` that it becomes, if it becomes one.
-    pub scale: Option<u8>,
+    /// The call that converts it, with `{}` for the column, if it has to be.
+    pub call: Option<String>,
 }
 
 /// `sql`, as the engine gets it, with the first branch of each chain of set
 /// operations read through a table named [`FIRST_BRANCH`] and the chain's number.
-/// The columns that `columns` has for that number are converted by `function`, a
-/// cast to `TIMESTAMP_TZ` of their scale. A branch whose text doesn't name all its
+/// The columns that `columns` has for that number are converted as it says. A branch whose text doesn't name all its
 /// columns, as with `*`, is read whole until `columns` has them. `None` when `sql`
 /// isn't one query or statement that can be read again.
 #[must_use]
 pub fn wrap_first_branches(
     sql: &str,
-    function: &str,
     columns: &BTreeMap<usize, Vec<BranchColumn>>,
 ) -> Option<String> {
     let mut statement = parsed(sql)?;
-    let mut wrap = Wrap {
-        function,
-        columns,
-        chains: 0,
-    };
+    let mut wrap = Wrap { columns, chains: 0 };
     let _ = VisitMut::visit(&mut statement, &mut wrap);
     // Each wrapper of an `INTERSECT` or `EXCEPT` holds the chain before it, so a
     // very long one takes quadratic time.
@@ -110,7 +104,6 @@ pub fn wrap_first_branches(
 const MOST_CHAINS: usize = 64;
 
 struct Wrap<'a> {
-    function: &'a str,
     columns: &'a BTreeMap<usize, Vec<BranchColumn>>,
     chains: usize,
 }
@@ -192,8 +185,8 @@ impl Wrap<'_> {
                     .map(|(i, name)| {
                         let value = format!("c{i}");
                         let column = known.and_then(|c| c.get(i));
-                        let value = match column.and_then(|c| c.scale) {
-                            Some(scale) => format!("{}({value}, {scale}, false)", self.function),
+                        let value = match column.and_then(|c| c.call.as_ref()) {
+                            Some(call) => call.replace("{}", &value),
                             None => value,
                         };
                         format!("{value} AS {name}")

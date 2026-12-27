@@ -25,30 +25,39 @@ use datafusion::logical_expr::{
 use crate::format_funcs::scale_of;
 use crate::instants::{is_ltz, is_ntz, is_ntz_or_ltz};
 use crate::timestamp_tz::{self, is_timestamp_tz};
-use crate::{mixed_bytes, plan_widths};
+use crate::{ltz, mixed_bytes, plan_widths};
 use snowmock_sql::BranchColumn;
 
-/// The set operations of `plan` whose first branch isn't the `TIMESTAMP_TZ` that
-/// they are: the number of its chain, if the statement's text marks it
-/// ([`snowmock_sql::wrap_first_branches`]), and the scales of its columns. What
+/// The set operations of `plan` whose first branch isn't the timestamp that they are:
+/// the number of its chain, if the statement's text marks it
+/// ([`snowmock_sql::wrap_first_branches`]), and how its columns are converted. What
 /// reads such a set operation was planned for the branch's type.
 pub(crate) fn mistyped(plan: &LogicalPlan) -> Result<Vec<Mistyped>> {
     let mut found = Vec::new();
     roots(plan.clone(), |node, operator| {
         let mut all = Vec::new();
         branches(&node, operator, &mut all);
-        if let Some(scales) = scales(&all)?
-            && let Some(first) = all.first()
-        {
-            let columns: Vec<_> = scales
-                .iter()
-                .zip(first.schema().fields())
-                .map(|(scale, field)| BranchColumn {
+        let scales = scales(&all)?;
+        if let Some(first) = all.first() {
+            let columns = first.schema().fields().iter().enumerate();
+            let columns = columns.map(|(at, field)| {
+                let scale = scales.as_ref().and_then(|scales| *scales.get(at)?);
+                let own = field.data_type();
+                let call = match scale {
+                    Some(_) if is_timestamp_tz(own) => None,
+                    Some(scale) => Some(format!("{}({{}}, {scale}, false)", timestamp_tz::NAME)),
+                    // `INTERSECT` and `EXCEPT` keep the type of the first.
+                    None if operator == Operator::Join => None,
+                    None => ltz::branch_function(own, all.iter().map(|i| type_of(i, at)))
+                        .map(|function| format!("{function}({{}})")),
+                };
+                BranchColumn {
                     name: field.name().clone(),
-                    scale: scale.filter(|_| !is_timestamp_tz(field.data_type())),
-                })
-                .collect();
-            if columns.iter().any(|c| c.scale.is_some()) {
+                    call,
+                }
+            });
+            let columns: Vec<_> = columns.collect();
+            if columns.iter().any(|c| c.call.is_some()) {
                 found.push((marked(first), columns));
             }
         }

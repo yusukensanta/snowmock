@@ -70,19 +70,19 @@ impl<'a> SetTypes<'a> {
             let known = all.entry(number).or_insert_with(|| {
                 let unconverted = |c: &BranchColumn| BranchColumn {
                     name: c.name.clone(),
-                    scale: None,
+                    call: None,
                 };
                 columns.iter().map(unconverted).collect()
             });
             for (known, column) in known.iter_mut().zip(columns) {
-                if known.scale.is_none() && column.scale.is_some() {
-                    known.scale = column.scale;
+                if known.call.is_none() && column.call.is_some() {
+                    known.call = column.call;
                     changed = true;
                 }
             }
         }
         let again = changed
-            .then(|| wrap_first_branches(self.sql, timestamp_tz::NAME, all))
+            .then(|| wrap_first_branches(self.sql, all))
             .flatten();
         let Some(again) = again else { return false };
         self.text = again;
@@ -93,7 +93,7 @@ impl<'a> SetTypes<'a> {
     /// before there is a plan to see that in, so each is planned alone. Whether
     /// there is a new text to plan.
     pub(crate) async fn after_error(&mut self, ctx: &SessionContext) -> bool {
-        let queries = wrap_first_branches(self.sql, timestamp_tz::NAME, &BTreeMap::new())
+        let queries = wrap_first_branches(self.sql, &BTreeMap::new())
             .map(|marked| set_operation_queries(&marked))
             .unwrap_or_default();
         let mut found = Vec::new();
@@ -117,16 +117,21 @@ impl<'a> SetTypes<'a> {
         if found.is_empty() {
             return Ok(false);
         }
+        let to_tz = |c: &BranchColumn| {
+            let call = c.call.as_ref();
+            call.is_some_and(|call| call.starts_with(timestamp_tz::NAME))
+        };
+        let any_tz = found.iter().any(|(_, columns)| columns.iter().any(to_tz));
         if self.convert(found) {
             return Ok(true);
         }
         // The branch is then converted in the plan, which is right as long as
-        // nothing computes with it.
-        if tz_sets::passed_on(plan)? {
+        // nothing computes with it. The engine finds the other timestamps' types itself.
+        if !any_tz || tz_sets::passed_on(plan)? {
             return Ok(false);
         }
         Err(DataFusionError::External(Box::new(SfError::not_supported(
-            "computing with a set operation whose first branch is not the TIMESTAMP_TZ that \
+            "computing with a set operation whose first branch is not the timestamp that \
              it is and doesn't name its columns",
         ))))
     }

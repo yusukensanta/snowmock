@@ -169,7 +169,7 @@ impl Planner {
             && mixed_texts::reads_texts(&expr.args, schema)?;
         // `NULLIF` returns its first argument, a text or a number too.
         if expr.func.name() == "nullif" {
-            let planned = match mixed_texts::nullif_text(&expr.args, schema)? {
+            let planned = match mixed_texts::nullif_text(&expr.args, schema, &self.time_zone)? {
                 Some(planned) => Some(planned),
                 None => mixed_texts::nullif_boolean(&expr.args, schema, &self.nullif_boolean)?,
             };
@@ -179,7 +179,7 @@ impl Planner {
         }
         if expr.func.name() != "nullif" {
             let mut all: Vec<&mut Expr> = expr.args.iter_mut().collect();
-            mixed_texts::convert(&mut all, schema, &self.width)?;
+            mixed_texts::convert(&mut all, schema, &self.width, &self.time_zone)?;
         }
         if let Some(ty) = float_type(&expr.args, schema)? {
             for a in &mut expr.args {
@@ -204,7 +204,11 @@ impl Planner {
             let call = if is_nullif {
                 self.null_if(expr, schema)?
             } else {
-                ltz::to_one_type(&mut expr.args.iter_mut().collect::<Vec<_>>(), schema)?;
+                ltz::to_one_type(
+                    &mut expr.args.iter_mut().collect::<Vec<_>>(),
+                    schema,
+                    &self.time_zone,
+                )?;
                 Expr::ScalarFunction(ScalarFunction::new_udf(expr.func, expr.args))
             };
             // The first argument of `NULLIF` can be a string or a
@@ -277,7 +281,7 @@ impl ExprPlanner for Planner {
                     .chain(case.else_expr.as_deref_mut())
                     .collect();
                 if !mixed_texts::three_ways(&thens, schema)? {
-                    mixed_texts::convert(&mut thens, schema, &self.width)?;
+                    mixed_texts::convert(&mut thens, schema, &self.width, &self.time_zone)?;
                 }
                 let branches = case_branches(&case);
                 let width = width_of(&branches, schema)?;
@@ -296,7 +300,7 @@ impl ExprPlanner for Planner {
                             .map(|(_, then)| then.as_mut())
                             .chain(case.else_expr.as_deref_mut())
                             .collect();
-                        ltz::to_highest(&mut thens, schema)?;
+                        ltz::meet(&mut thens, schema, &self.time_zone)?;
                         Expr::Case(case)
                     }
                     (_, case) => case,
@@ -329,7 +333,7 @@ impl ExprPlanner for Planner {
             }
         }
         let mut returned: Vec<&mut Expr> = args[skip..].iter_mut().collect();
-        mixed_texts::convert(&mut returned, schema, &self.width)?;
+        mixed_texts::convert(&mut returned, schema, &self.width, &self.time_zone)?;
         let width = width_of(&args[skip..], schema)?;
         // `COALESCE` and `NVL` are nullable by their last argument, `NVL2` by
         // either branch (#258).
@@ -351,7 +355,11 @@ impl ExprPlanner for Planner {
                 *a = cast(a.clone(), ty.clone());
             }
         }
-        ltz::to_one_type(&mut args[skip..].iter_mut().collect::<Vec<_>>(), schema)?;
+        ltz::to_one_type(
+            &mut args[skip..].iter_mut().collect::<Vec<_>>(),
+            schema,
+            &self.time_zone,
+        )?;
         let call = Expr::ScalarFunction(ScalarFunction::new_udf(expr.func, args));
         let call = self.nullable.call(vec![call, lit(nullable)]);
         // Tagged even without a width, which drops any one branch's. The tag
