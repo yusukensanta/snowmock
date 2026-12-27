@@ -226,8 +226,8 @@ fn float_name(value: f64) -> String {
         return format!("{sign}Infinity");
     }
     if value == 0.0 {
-        // Also for -0.0.
-        return "0.0".to_string();
+        let sign = if value.is_sign_negative() { "-" } else { "" };
+        return format!("{sign}0.0");
     }
     let decimals = |mut digits: String| {
         if !digits.contains('.') {

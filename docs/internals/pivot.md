@@ -61,6 +61,7 @@ For `ANY` and subqueries the service first runs a query for the values (`dynamic
   - a value without an alias whose name isn't made here: a unary operator, `!=` and `<>`, `NOT`, `LIKE`, `IN`, `BETWEEN`, `IS`, `CASE`, `TRY_CAST`, a cast to a date, time or semi-structured type, `TRIM`, `SUBSTR` and functions other than those in `pivot_values.rs`. With an alias each runs;
   - several aggregates, `FOR (a, b)` and other forms that are syntax errors on Snowflake.
 - `ARRAY_UNION_AGG(DISTINCT x)`, a syntax error on Snowflake, runs as `ARRAY_UNION_AGG(x)`.
+- `FLOAT` zeros in the data of `ANY` or a subquery (recorded 2026-12-27): Snowflake names their one column by the zero it met first, `0.0` or `-0.0`, or by the one that `ANY ORDER BY k` sorts first (`-0.0` ascending, `0.0` descending). Under `ANY ORDER BY k` it can then give `NULL` for that column, also when the data has both zeros. snowmock gives the rows of both, and names the column `0.0`; only a subquery that neither groups nor deduplicates (no `DISTINCT` or `GROUP BY`, also inside it) names it by the first zero, as Snowflake does. `-0.0::FLOAT` is a negative zero here and 0 on Snowflake, which shows in that name.
 - A `BOOLEAN` column can't be matched with strings (`IN ('true')`), which fails: the engine doesn't compare them, in a `WHERE` neither.
 - `COUNT_IF` in a `PIVOT` has the type of `COUNT_IF` elsewhere here (Snowflake: `NUMBER(13,0)`), and `SUM(IFF(c, 1, 0))`, a syntax error there, runs as it.
 

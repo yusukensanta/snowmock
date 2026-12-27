@@ -75,6 +75,17 @@ fn literal(value: Value) -> SfResult<BindLiteral> {
     })
 }
 
+/// Makes every `FLOAT` zero in `values` the first of them, sign and all.
+fn first_zero_for_all(values: &mut [Value]) {
+    let is_zero = |value: &Value| matches!(value, Value::Float(f) if f.abs() <= 0.0);
+    let Some(first) = values.iter().find(|v| is_zero(v)).cloned() else {
+        return;
+    };
+    for value in values.iter_mut().filter(|v| is_zero(v)) {
+        value.clone_from(&first);
+    }
+}
+
 /// Whether two values of the data give one column: equal ones, `NaN` and `NaN`,
 /// the two zeros, and timestamps of one instant.
 fn one_value(a: &Value, b: &Value) -> bool {
@@ -522,6 +533,9 @@ impl CatalogExec<'_> {
                 .filter_map(|mut r| r.pop())
                 .collect();
             if !values.ordered {
+                // The column of a zero is named by the first one (recorded
+                // 2026-12-27), which the sort would put behind a -0.0.
+                first_zero_for_all(&mut found);
                 found.sort_by(pivot_order);
                 found.dedup_by(|a, b| one_value(a, b));
             }
