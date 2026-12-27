@@ -128,7 +128,7 @@ their own.
 uv run scripts/record/driver.py --connection trial
 ```
 
-It takes about 250 statements and writes
+It takes about 270 statements and writes
 `recordings/<UTC date>-driver.jsonl`. It creates one database and two roles
 with a random `SNOWMOCK_RECORD_…` name and drops them at the end, also after
 Ctrl-C, SIGTERM or a lost connection. The statements that do so are printed

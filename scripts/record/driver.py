@@ -316,16 +316,27 @@ SINGLES: list[tuple[Bind, str, str]] = [
     (("TIMESTAMP_TZ", f"{NANOS} 1770"), "tz", "ntz"),
     # Without an offset, as the connector 5.x can send it (#221).
     (("TIMESTAMP_TZ", NANOS), "tz", "ntz"),
+    # A second after 1970.
+    (("TIMESTAMP_NTZ", "1000000000"), "ntz", "d"),
 ]
 
-# One value per row. Near 1970, where a number read by its size is taken for
-# seconds, and far from it.
+# One value per row, one INSERT per line: a value that is refused loses the others
+# of its line. Near 1970, where a number read by its size is taken for seconds,
+# and apart from them those far from it.
 ARRAYS: list[tuple[str, str, list[str | None]]] = [
     # The column, its bind type, the values.
-    ("d", "DATE", ["-86400000", "86400000", "1704153600000", "-62135596800000", "253402214400000", None]),
+    ("d", "DATE", ["-86400000", "86400000", "1704153600000", None]),
+    ("d", "DATE", ["-62135596800000"]),
+    ("d", "DATE", ["253402214400000"]),
+    # Only NULLs, which the connector sends as ANY.
+    ("d", "ANY", [None, None]),
     ("t", "TIME", ["0", "11045000000000", "32400000000000", "86399999999000", None]),
     ("b", "BINARY", ["00FF", "3132", "", None]),
-    ("ntz", "TIMESTAMP_NTZ", ["1000000000", "-1000000000", NANOS, None]),
+    ("ntz", "TIMESTAMP_NTZ", ["1000000000", NANOS, None]),
+    ("ntz", "TIMESTAMP_NTZ", ["-1000000000"]),
+    ("ltz", "TIMESTAMP_LTZ", ["1000000000", NANOS, None]),
+    ("tz", "TIMESTAMP_TZ", ["1000000000 1770", f"{NANOS} 1770", None]),
+    ("tz", "TIMESTAMP_TZ", [NANOS]),
 ]
 
 
@@ -341,9 +352,13 @@ def typed_binds(rec: Recorder) -> None:
         "TO_VARCHAR(tz, 'YYYY-MM-DD HH24:MI:SS.FF9 TZHTZM'), s FROM {} ORDER BY id"
     )
     columns = "(id INT, d DATE, t TIME(9), b BINARY, ntz TIMESTAMP_NTZ, ltz TIMESTAMP_LTZ, tz TIMESTAMP_TZ, s VARCHAR)"
+    # Not UTC, so a wall clock and an instant don't look alike.
+    run("ALTER SESSION SET TIMEZONE = 'America/Los_Angeles'")
     run(f"CREATE TABLE tb {columns}")
     for i, (bind, own, other) in enumerate(SINGLES):
         run("SELECT ?", bind)
+        # Text from the server, should the connector fail on the value itself.
+        run("SELECT TO_VARCHAR(?)", bind)
         run("SELECT SYSTEM$TYPEOF(?)", bind)
         run(f"INSERT INTO tb (id, {own}) VALUES ({2 * i}, ?)", bind)
         run(f"INSERT INTO tb (id, {other}) VALUES ({2 * i + 1}, ?)", bind)
@@ -351,8 +366,7 @@ def typed_binds(rec: Recorder) -> None:
     run("SELECT ?", ("DATE", "-3600000"))
     run(stored.format("tb"))
     # Arrays in the request: with the own type, then as TEXT, which is what the
-    # connector 4.x sends for TIME values and for a column with a None (#1014).
-    # One column at a time, so an error of one hides no other.
+    # connector 4.x sends for a column that has a None among its values (#1014).
     for text in (False, True):
         table = "ta_text" if text else "ta"
         run(f"CREATE TABLE {table} {columns}")
@@ -364,6 +378,7 @@ def typed_binds(rec: Recorder) -> None:
                 [("TEXT" if text else kind, value) for value in values],
             )
         run(stored.format(table))
+    run("ALTER SESSION SET TIMEZONE = 'UTC'")
 
 
 def staged_binds(rec: Recorder) -> None:
