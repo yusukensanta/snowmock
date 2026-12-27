@@ -164,6 +164,18 @@ fn a_conversion_reads_the_rows_that_other_joins_leave() {
         let rows = format!("{:?}", out.rows);
         assert_eq!(rows, "[[Number { unscaled: 2, scale: 0 }]]", "{from}");
     }
+    // The engine converts no text when there is nothing to compare it with, so a join that
+    // excludes nothing must not come first.
+    assert!(svc.execute(&token, "insert into d values (1, 6)").is_ok());
+    for from in [
+        "d e join a on a.id = e.k join b on a.id = b.s::int join d on d.bid = b.id",
+        "a join b on a.id = b.s::int join d on d.bid = b.id where a.id = 99",
+        "(select * from a where id = 99) a join b on a.id = b.s::int join d on d.bid = b.id",
+    ] {
+        let out = svc.execute(&token, &format!("select b.id from {from}"));
+        let out = out.unwrap_or_else(|e| panic!("{from}: {}", e.error));
+        assert!(out.rows.is_empty(), "{from}: {:?}", out.rows);
+    }
 }
 
 /// A tree isn't given another order because of a key that can fail if that could join many
