@@ -42,8 +42,6 @@ fn an_option_that_is_not_kept_is_refused() {
     let s = Session::new();
     s.run("create table base (a int primary key, b int)");
     for sql in [
-        "create database x data_retention_time_in_days = 7",
-        "create transient database x data_retention_time_in_days = 0",
         "create database x max_data_extension_time_in_days = 7",
         "create database x external_volume = 'v'",
         "create database x catalog = 'c'",
@@ -54,7 +52,6 @@ fn an_option_that_is_not_kept_is_refused() {
         "create database x with tag (t = 'v')",
         "create database x with contact (a = b)",
         "create schema x with managed access",
-        "create schema x data_retention_time_in_days = 7",
         "create schema x with (a = 'b')",
         "create schema x options (a = 'b')",
         "create schema x default collate 'en'",

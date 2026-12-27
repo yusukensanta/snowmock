@@ -1015,6 +1015,7 @@ pub(crate) fn compile(
 ) -> Option<SfResult<Compiled>> {
     Some(match stmt {
         Statement::CreateDatabase {
+            data_retention_time_in_days,
             db_name,
             if_not_exists,
             or_replace,
@@ -1034,6 +1035,7 @@ pub(crate) fn compile(
                         mode,
                         transient: *transient,
                         comment: comment.clone(),
+                        retention_days: *data_retention_time_in_days,
                     })
                 })
         }
@@ -1050,6 +1052,7 @@ pub(crate) fn compile(
                     mode,
                     transient: false,
                     comment: None,
+                    retention_days: None,
                 })
             }),
         Statement::CreateTable(ct) => create_table(ct, sql, ctas_names, keys)

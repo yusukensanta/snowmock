@@ -16,7 +16,10 @@ mod columns;
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 
 use crate::constraint::{Constraint, ConstraintKind, is_alive};
-use crate::{CatalogObject, ColumnDef, MetadataStore, PartitionMeta, Table, TableKind, routine};
+use crate::{
+    CatalogObject, ColumnDef, MetadataStore, PartitionMeta, Schema, Table, TableKind, retention,
+    routine,
+};
 
 /// The schema's name in every database.
 pub const SCHEMA: &str = "INFORMATION_SCHEMA";
@@ -305,7 +308,7 @@ fn databases(store: &dyn MetadataStore) -> SfResult<Vec<Row>> {
                 .at("CREATED", d.created_on)
                 // No statement changes a database here.
                 .at("LAST_ALTERED", d.created_on)
-                .count("RETENTION_TIME", RETENTION)
+                .count("RETENTION_TIME", i128::from(retention::of_database(d)))
                 // The only kind of database here, owned by a role.
                 .text("TYPE", "STANDARD")
                 .not_replicated()
@@ -313,9 +316,6 @@ fn databases(store: &dyn MetadataStore) -> SfResult<Vec<Row>> {
         })
         .collect())
 }
-
-/// Days of Time Travel, as `SHOW` says.
-const RETENTION: i128 = 1;
 
 /// A row for the schema-level object `o` with its database, schema, name,
 /// owner, times and comment in the columns that start with `prefix`.
@@ -595,9 +595,18 @@ fn referential_constraints(store: &dyn MetadataStore, database: &str) -> SfResul
 
 fn schemata(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
     let mut schemas = store.schemas(Some(database))?;
-    if let Some(db) = store.database(database)? {
-        schemas.push(crate::show::schema_of_views(&db));
+    let db = store.database(database)?;
+    if let Some(db) = &db {
+        schemas.push(crate::show::schema_of_views(db));
     }
+    // The schema of the views has the default, whatever its database says.
+    let retention_of = |s: &Schema| {
+        if s.name == SCHEMA {
+            retention::DEFAULT_DAYS
+        } else {
+            retention::of_schema(db.as_ref(), s)
+        }
+    };
     schemas.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(schemas
         .iter()
@@ -607,7 +616,7 @@ fn schemata(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
                 .text("SCHEMA_NAME", &s.name)
                 .yes_no("IS_TRANSIENT", s.transient)
                 .yes_no("IS_MANAGED_ACCESS", false)
-                .count("RETENTION_TIME", RETENTION)
+                .count("RETENTION_TIME", i128::from(retention_of(s)))
                 .comment(s.comment.as_deref())
                 .not_replicated();
             if s.name == SCHEMA {
@@ -646,7 +655,7 @@ fn relation_row(database: &str, schema: &str, name: &str) -> Row {
         ])
 }
 
-fn table_row(t: &Table, parts: &[PartitionMeta]) -> Row {
+fn table_row(t: &Table, days: u64, parts: &[PartitionMeta]) -> Row {
     let sum = |of: fn(&PartitionMeta) -> u64| parts.iter().map(|p| i128::from(of(p))).sum::<i128>();
     let temporary = t.kind == TableKind::Temporary;
     let changed = t.changed.as_ref();
@@ -662,12 +671,10 @@ fn table_row(t: &Table, parts: &[PartitionMeta]) -> Row {
         )
         .count("ROW_COUNT", sum(|p| p.row_count))
         .count("BYTES", sum(|p| p.bytes))
-        // Recorded: 0 for a temporary table, where SHOW TABLES says 1.
+        // Recorded: 0 for a temporary table, whatever SHOW TABLES says.
         .count(
             "RETENTION_TIME",
-            t.settings
-                .retention_days
-                .map_or(if temporary { 0 } else { RETENTION }, i128::from),
+            if temporary { 0 } else { i128::from(days) },
         )
         .optional("CLUSTERING_KEY", t.settings.cluster_by.as_deref())
         .yes_no(
@@ -712,11 +719,12 @@ fn in_order(mut rows: Named) -> Vec<Row> {
 fn tables(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
     let mut rows: Named = Vec::new();
     for t in store.tables(Some(database), None)? {
-        let row = table_row(&t, &store.partitions((&t.database, &t.schema, &t.name))?);
+        let parts = store.partitions((&t.database, &t.schema, &t.name))?;
+        let row = table_row(&t, retention::of_table(store, &t)?, &parts);
         rows.push(((t.schema, t.name), row));
     }
     for (t, parts) in store.hidden_tables(database)? {
-        let row = table_row(&t, &parts);
+        let row = table_row(&t, retention::of_table(store, &t)?, &parts);
         rows.push(((t.schema, t.name), row));
     }
     for v in store.objects("VIEW", Some(database), None)? {

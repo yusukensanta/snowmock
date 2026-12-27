@@ -23,6 +23,7 @@ mod aggregates;
 mod aliases;
 mod alter_actions;
 mod alter_columns;
+mod alter_retention;
 mod ambiguous;
 mod calls;
 mod clone;
@@ -610,6 +611,8 @@ pub enum Compiled {
         transient: bool,
         /// Comment.
         comment: Option<String>,
+        /// `DATA_RETENTION_TIME_IN_DAYS`.
+        retention_days: Option<u64>,
     },
     /// `CREATE [OR REPLACE] SCHEMA [IF NOT EXISTS] [db.]name`
     CreateSchema {
@@ -621,6 +624,19 @@ pub enum Compiled {
         transient: bool,
         /// `COMMENT`
         comment: Option<String>,
+        /// `DATA_RETENTION_TIME_IN_DAYS`.
+        retention_days: Option<u64>,
+    },
+    /// `ALTER DATABASE | SCHEMA … SET | UNSET DATA_RETENTION_TIME_IN_DAYS`.
+    SetRetention {
+        /// The database, or the schema.
+        name: ObjName,
+        /// Whether it is a schema.
+        schema: bool,
+        /// `IF EXISTS`.
+        if_exists: bool,
+        /// The days; `None` unsets them.
+        days: Option<u64>,
     },
     /// `CREATE [OR REPLACE] [TRANSIENT] SCHEMA [IF NOT EXISTS] name CLONE source`
     CloneSchema(ContainerClone),
@@ -1021,12 +1037,19 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
         }
         let mut compiled = compile(&options.rest)?;
         if let Compiled::CreateSchema {
-            transient, comment, ..
+            transient,
+            comment,
+            retention_days,
+            ..
         } = &mut compiled
         {
             (*transient, *comment) = (options.transient, options.comment);
+            *retention_days = options.retention_days;
         }
         return Ok(compiled);
+    }
+    if let Some(compiled) = alter_retention::compile(sql) {
+        return compiled;
     }
     if let Some(rest) = describe_type::take(sql) {
         return compile(&rest?);
@@ -1539,6 +1562,7 @@ mod tests {
                 mode: CreateMode::Replace,
                 transient: true,
                 comment: Some("x".into()),
+                retention_days: None,
             }
         );
         assert_eq!(
@@ -1548,6 +1572,7 @@ mod tests {
                 mode: CreateMode::IfNotExists,
                 transient: false,
                 comment: None,
+                retention_days: None,
             }
         );
         assert_eq!(

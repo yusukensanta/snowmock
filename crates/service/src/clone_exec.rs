@@ -78,6 +78,12 @@ fn is_temporary(object: &CatalogObject) -> bool {
         .is_some_and(|words| words.split(' ').any(|w| w == "TEMPORARY" || w == "TEMP"))
 }
 
+/// The retention time that a clone takes over: a transient one keeps one day
+/// at most, as a table does.
+fn kept_days(days: Option<u64>, transient: bool) -> Option<u64> {
+    days.map(|days| if transient { days.min(1) } else { days })
+}
+
 impl CatalogExec<'_> {
     /// `CREATE FILE FORMAT | SEQUENCE | STAGE … CLONE`.
     pub(crate) fn clone_object(&self, clone: ObjectClone) -> SfResult<Output> {
@@ -169,6 +175,7 @@ impl CatalogExec<'_> {
             owner: self.context.role.clone(),
             comment: clone.comment.or_else(|| contents[0].schema.comment.clone()),
             transient,
+            retention_days: kept_days(contents[0].schema.retention_days, transient),
         };
         let created = self.store.create_schema(schema, clone.mode)?;
         self.fill(contents, &moved, transient, &grants)?;
@@ -216,6 +223,7 @@ impl CatalogExec<'_> {
             owner: self.context.role.clone(),
             comment: clone.comment.or(source.comment),
             transient: clone.transient,
+            retention_days: kept_days(source.retention_days, clone.transient),
         };
         let created = self.store.create_database(database, clone.mode)?;
         for schema in contents.iter().map(|c| &c.schema) {
@@ -224,6 +232,10 @@ impl CatalogExec<'_> {
                 created_on: self.now,
                 owner: self.context.role.clone(),
                 transient: clone.transient || schema.transient,
+                retention_days: kept_days(
+                    schema.retention_days,
+                    clone.transient || schema.transient,
+                ),
                 ..schema.clone()
             };
             self.store.create_schema(new, CreateMode::Fail)?;
