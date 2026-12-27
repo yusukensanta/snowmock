@@ -442,7 +442,10 @@ fn check_delimiters(format: &CsvFormat) -> SfResult<()> {
         let message = format!("SQL compilation error:\n{message}");
         Err(SfError::new(code, "22023", message))
     };
-    let codes = |s: &str| -> String { s.bytes().map(|b| format!("\\x{b:02x}")).collect() };
+    let codes = |s: &str| -> String {
+        let codes: Vec<String> = s.bytes().map(|b| format!("\\x{b:02x}")).collect();
+        codes.concat()
+    };
     if field == record {
         return error(
             "001019",
@@ -606,6 +609,18 @@ fn one_column(format: &str) -> SfError {
              MATCH_BY_COLUMN_NAME copy option or copy with transformation."
         ),
     )
+}
+
+/// Fails for `VALIDATION_MODE` over records that a delimiter other than a
+/// line feed ends: the places that it would show aren't Snowflake's.
+fn check_validated_delimiter(options: &CopyOptions<'_>, format: &FileFormat) -> SfResult<()> {
+    let own = matches!(format, FileFormat::Csv(csv) if csv.record_delimiter != "\n");
+    if own && options.validation.is_some() {
+        return Err(SfError::not_supported(
+            "VALIDATION_MODE with a RECORD_DELIMITER other than a line feed",
+        ));
+    }
+    Ok(())
 }
 
 /// Fails for a `MATCH_BY_COLUMN_NAME` that Snowflake refuses: beside a
@@ -2760,13 +2775,7 @@ impl CatalogExec<'_> {
         }
         let format = file_format(&format_options)?;
         check_match_by(copy, &options, &format)?;
-        if options.validation.is_some()
-            && matches!(&format, FileFormat::Csv(csv) if csv.record_delimiter != "\n")
-        {
-            return Err(SfError::not_supported(
-                "VALIDATION_MODE with a RECORD_DELIMITER other than a line feed",
-            ));
-        }
+        check_validated_delimiter(&options, &format)?;
         header::check(&format, options.match_by.is_some() && copy.select.is_none())?;
         let columns: Vec<&str> = if copy.columns.is_empty() {
             table.columns.iter().map(|c| c.name.as_str()).collect()
