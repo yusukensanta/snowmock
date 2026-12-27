@@ -5,12 +5,46 @@
 //! This runs before every other reader of a statement, so that none of them
 //! acts on a statement Snowflake would not run (issue #563).
 
+use std::borrow::Cow;
+
 use snowmock_core::{SfError, SfResult};
 
 /// # Errors
 /// `001003` / `42000` for the first `/*` without `*/`, or `#` outside a
 /// string, a quoted name, a comment and a stage location.
 pub(crate) fn check(sql: &str) -> SfResult<()> {
+    walk(sql, &mut |_, _| {})
+}
+
+/// The statement with `_` for each character of the path of every unquoted
+/// stage location, for a reader of SQL tokens: there `//`, `--` and `/*` start
+/// a comment and `'` a string, which would hide the rest of the statement. All
+/// of them are part of the path (recorded 2026-12-27). Lines and columns stay.
+pub(crate) fn blank_paths(sql: &str) -> Cow<'_, str> {
+    if !sql.contains('@') {
+        return Cow::Borrowed(sql);
+    }
+    let mut paths = Vec::new();
+    // What is refused here is refused by `check` first.
+    let _ = walk(sql, &mut |start, location| {
+        if let Some(slash) = location.find('/') {
+            paths.push(start + slash + 1..start + location.len());
+        }
+    });
+    let mut out = String::with_capacity(sql.len());
+    let mut from = 0;
+    for path in paths {
+        out.push_str(&sql[from..path.start]);
+        out.extend(sql[path.clone()].chars().map(|_| '_'));
+        from = path.end;
+    }
+    out.push_str(&sql[from..]);
+    Cow::Owned(out)
+}
+
+/// Reads `sql` as [`check`] does, and reports each unquoted stage location with
+/// where it starts.
+fn walk(sql: &str, location_found: &mut dyn FnMut(usize, &str)) -> SfResult<()> {
     let mut at = 0;
     // In the statements about stages a path keeps `(` and `,`.
     let mut staged = None;
@@ -36,7 +70,11 @@ pub(crate) fn check(sql: &str) -> SfResult<()> {
                 let found = format!("unexpected '{found}'");
                 return Err(refusal(sql, at, "syntax", &found));
             }
-            '@' => location(rest, staged == Some(true)),
+            '@' => {
+                let length = location(rest, staged == Some(true));
+                location_found(at, &rest[..length]);
+                length
+            }
             // A word, so that `$$` inside a name opens no string.
             c if c.is_alphabetic() || c == '_' => {
                 let word = rest
