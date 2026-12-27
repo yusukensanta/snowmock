@@ -1433,16 +1433,11 @@ impl CatalogExec<'_> {
     }
 
     /// `ALTER ... SET` on a generic object.
-    fn set_properties(
-        &self,
-        object: &mut CatalogObject,
-        mut props: BTreeMap<String, String>,
-    ) -> SfResult<()> {
+    fn set_properties(object: &mut CatalogObject, mut props: BTreeMap<String, String>) {
         if let Some(comment) = props.remove("COMMENT") {
             object.comment = Some(comment);
         }
         object.properties.append(&mut props);
-        Ok(())
     }
 
     fn alter_object(
@@ -1505,7 +1500,7 @@ impl CatalogExec<'_> {
             ObjectAlter::CreateOrAlter(props) => {
                 sequence::create_or_alter(&mut object, props)?;
             }
-            ObjectAlter::Set(props) => self.set_properties(&mut object, props)?,
+            ObjectAlter::Set(props) => Self::set_properties(&mut object, props),
             ObjectAlter::Secure(secure) => {
                 let words = object.properties.remove("MODIFIERS").unwrap_or_default();
                 let mut words: Vec<&str> = words
