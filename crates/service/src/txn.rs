@@ -575,6 +575,9 @@ impl MetadataStore for Recording<'_> {
     fn hidden_objects(&self, kind: &str, database: &str) -> SfResult<Vec<CatalogObject>> {
         self.temporary.hidden(self.inner, kind, database)
     }
+    fn permanent_grants(&self) -> SfResult<Vec<snowmock_catalog::Grant>> {
+        self.inner.grants()
+    }
     fn permanent_object(&self, key: &ObjectKey) -> SfResult<Option<CatalogObject>> {
         self.inner.object(key)
     }
