@@ -3492,7 +3492,9 @@ fn untyped_null(expr: &Expr) -> bool {
                 "IFF" | "NVL2" => Some(at > 0),
                 // A value, pairs of one to compare and a result, and perhaps
                 // a last result.
-                "DECODE" => Some(at > 1 && at % 2 == 0 || at + 1 == count && at % 2 == 1),
+                "DECODE" => {
+                    Some(at > 1 && at.is_multiple_of(2) || at + 1 == count && !at.is_multiple_of(2))
+                }
                 _ => None,
             };
             list.args
