@@ -299,6 +299,73 @@ def binds(rec: Recorder) -> None:
     rec.run("binds", "SELECT id, v, TYPEOF(v), o, a FROM b ORDER BY id, v::VARCHAR, o::VARCHAR, a::VARCHAR")
 
 
+# What the drivers send for a value of each type (#1013, read from their requests
+# against snowmock): DATE in milliseconds since 1970, TIME in nanoseconds since
+# midnight, BINARY in hexadecimal, timestamps in nanoseconds, and for a
+# TIMESTAMP_TZ the offset in minutes plus 1440 after a space. ANY is a NULL
+# without a type.
+NANOS = "1714959489123456000"
+SINGLES: list[tuple[Bind, str, str]] = [
+    # The bind, the column of its own type, a column of another type.
+    (("DATE", "-86400000"), "d", "ntz"),
+    (("TIME", "11045500000000"), "t", "s"),
+    (("BINARY", "00FF"), "b", "s"),
+    (("ANY", None), "d", "b"),
+    (("TIMESTAMP_NTZ", NANOS), "ntz", "d"),
+    (("TIMESTAMP_LTZ", NANOS), "ltz", "ntz"),
+    (("TIMESTAMP_TZ", f"{NANOS} 1770"), "tz", "ntz"),
+    # Without an offset, as the connector 5.x can send it (#221).
+    (("TIMESTAMP_TZ", NANOS), "tz", "ntz"),
+]
+
+# One value per row. Near 1970, where a number read by its size is taken for
+# seconds, and far from it.
+ARRAYS: list[tuple[str, str, list[str | None]]] = [
+    # The column, its bind type, the values.
+    ("d", "DATE", ["-86400000", "86400000", "1704153600000", "-62135596800000", "253402214400000", None]),
+    ("t", "TIME", ["0", "11045000000000", "32400000000000", "86399999999000", None]),
+    ("b", "BINARY", ["00FF", "3132", "", None]),
+    ("ntz", "TIMESTAMP_NTZ", ["1000000000", "-1000000000", NANOS, None]),
+]
+
+
+def typed_binds(rec: Recorder) -> None:
+    """Binds of dates, times, bytes and timestamps, single and in inline arrays (#1013, #1014)."""
+
+    def run(sql: str, *values: Any) -> None:
+        rec.run("typed-binds", sql, binds=list(values) or None)
+
+    stored = (
+        "SELECT id, d::VARCHAR, TO_VARCHAR(t, 'HH24:MI:SS.FF9'), b::VARCHAR, "
+        "TO_VARCHAR(ntz, 'YYYY-MM-DD HH24:MI:SS.FF9'), TO_VARCHAR(ltz, 'YYYY-MM-DD HH24:MI:SS.FF9 TZHTZM'), "
+        "TO_VARCHAR(tz, 'YYYY-MM-DD HH24:MI:SS.FF9 TZHTZM'), s FROM {} ORDER BY id"
+    )
+    columns = "(id INT, d DATE, t TIME(9), b BINARY, ntz TIMESTAMP_NTZ, ltz TIMESTAMP_LTZ, tz TIMESTAMP_TZ, s VARCHAR)"
+    run(f"CREATE TABLE tb {columns}")
+    for i, (bind, own, other) in enumerate(SINGLES):
+        run("SELECT ?", bind)
+        run("SELECT SYSTEM$TYPEOF(?)", bind)
+        run(f"INSERT INTO tb (id, {own}) VALUES ({2 * i}, ?)", bind)
+        run(f"INSERT INTO tb (id, {other}) VALUES ({2 * i + 1}, ?)", bind)
+    # The Go driver keeps the time of day in a DATE.
+    run("SELECT ?", ("DATE", "-3600000"))
+    run(stored.format("tb"))
+    # Arrays in the request: with the own type, then as TEXT, which is what the
+    # connector 4.x sends for TIME values and for a column with a None (#1014).
+    # One column at a time, so an error of one hides no other.
+    for text in (False, True):
+        table = "ta_text" if text else "ta"
+        run(f"CREATE TABLE {table} {columns}")
+        for n, (column, kind, values) in enumerate(ARRAYS):
+            ids: list[Bind] = [("FIXED", str(100 * n + row)) for row in range(len(values))]
+            run(
+                f"INSERT INTO {table} (id, {column}) VALUES (?, ?)",
+                ids,
+                [("TEXT" if text else kind, value) for value in values],
+            )
+        run(stored.format(table))
+
+
 def staged_binds(rec: Recorder) -> None:
     """Array binds that the driver uploads to a stage, however few they are (#91)."""
 
@@ -325,6 +392,17 @@ def staged_binds(rec: Recorder) -> None:
     run("INSERT INTO sb (id) VALUES (?)", many=[(8, "x")])
     run("INSERT INTO sb (id, n) SELECT ?, ?", many=[(9, "1"), (10, "2")])
     run("SELECT COUNT(*) FROM sb")
+    run("CREATE TABLE sb_more (id INT, t TIME(9), b BINARY)")
+    run(
+        "INSERT INTO sb_more VALUES (?, ?, ?)",
+        many=[
+            (1, dt.time(0, 0), b"\x00\xff"),
+            (2, dt.time(3, 4, 5, 500000), b"12"),
+            (3, dt.time(23, 59, 59, 999999), b""),
+            (4, None, None),
+        ],
+    )
+    run("SELECT id, TO_VARCHAR(t, 'HH24:MI:SS.FF9'), b::VARCHAR FROM sb_more ORDER BY id")
 
 
 def grants(rec: Recorder, db: str, first: str) -> None:
@@ -400,7 +478,7 @@ def grants(rec: Recorder, db: str, first: str) -> None:
     )
 
 
-PARTS = ("stages", "session", "binds", "staged-binds", "grants")
+PARTS = ("stages", "session", "binds", "typed-binds", "staged-binds", "grants")
 
 
 def main() -> int:
@@ -473,6 +551,7 @@ def main() -> int:
             "stages": lambda rec: stages(rec, Path(tmp).resolve()),
             "session": lambda rec: session(rec, db, login, lambda: connect(args, **limits)),
             "binds": binds,
+            "typed-binds": typed_binds,
             "staged-binds": staged_binds,
             "grants": lambda rec: grants(rec, db, quoted(first)),
         }
