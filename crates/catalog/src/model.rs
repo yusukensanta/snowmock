@@ -196,6 +196,8 @@ pub struct Table {
 
 /// The settings of a table that snowmock keeps and shows and does nothing with.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+// Flags that have nothing to do with one another.
+#[allow(clippy::struct_excessive_bools)]
 pub struct TableSettings {
     /// The clustering key as `SHOW TABLES` has it.
     pub cluster_by: Option<String>,
@@ -289,6 +291,7 @@ pub(crate) fn parse_kind(s: &str) -> Result<TableKind, SfError> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
