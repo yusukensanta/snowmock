@@ -29,7 +29,7 @@
 //! products, rounding and parts of dates go below a join as they are
 //! ([`Class::Edge`]).
 
-use crate::typing::TypeOf as _;
+use crate::typing::{IsBytes as _, TypeOf as _};
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -73,6 +73,7 @@ use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::recursive_query::RecursiveQueryExec;
 use snowmock_sql::{CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH};
 
+use crate::arith_chains;
 use crate::chains;
 use crate::decode;
 use crate::domains;
@@ -396,6 +397,8 @@ fn early(condition: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
     let copy = EarlyCopy::new(schema);
     // The copy can't fail, so the order of its sides doesn't matter.
     let once = chains::as_written(condition.clone())?
+        // Each step of a long chain fails by itself, whatever the operands after it are.
+        .transform_data(arith_chains::as_nested)?
         .data
         // A `DECODE` that evaluates its first argument once is copied as one
         // that repeats it, from the inside out, so that the comparisons with
@@ -1220,8 +1223,14 @@ fn class_of(condition: &Expr, schema: &DFSchema) -> Option<(Class, bool)> {
         }
         _ => {}
     }
+    // The physical form is that of the calls in each other.
+    let nested = if arith_chains::has_chain(condition).ok()? {
+        Some(arith_chains::as_nested(condition.clone()).ok()?.data)
+    } else {
+        None
+    };
     let planned = create_physical_expr(
-        condition,
+        nested.as_ref().unwrap_or(condition),
         schema,
         &ExecutionProps::new(),
         &PhysicalPlanningContext::default(),
@@ -1729,7 +1738,7 @@ fn cast_never_fails(from: &DataType, to: &DataType) -> bool {
         || from.is_null()
         || (from.is_temporal() && to.is_temporal() && !narrows_dates(from, to))
         || (from.is_numeric() && (to.is_floating() || *to == DataType::Boolean))
-        || (to.is_string() && !from.is_nested() && !from.is_binary())
+        || (to.is_string() && !from.is_nested() && !from.is_bytes())
         || CastExpr::check_bigger_cast(to, from)
         || matches!((digits(from), to), (Some((lead, scale)), DataType::Decimal128(p, s))
             if i16::from(*p) - i16::from(*s) >= lead + i16::from(scale > i16::from(*s)))
@@ -1746,7 +1755,7 @@ fn sized_cast_never_fails<'a>(
     let (longest, any) = if name == "snowmock_cast_varchar" {
         (CAST_VARCHAR_LENGTH, true)
     } else {
-        (CAST_BINARY_LENGTH, from.is_binary())
+        (CAST_BINARY_LENGTH, from.is_bytes())
     };
     !from.is_nested()
         && (literal(2) == Some(&ScalarValue::from(true))

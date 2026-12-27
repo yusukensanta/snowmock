@@ -25,6 +25,7 @@ mod alter_actions;
 mod alter_columns;
 mod alter_retention;
 mod ambiguous;
+mod block_body;
 mod calls;
 mod clone;
 mod cluster;

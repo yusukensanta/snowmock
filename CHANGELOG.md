@@ -1,5 +1,83 @@
 # Changelog
 
+## [0.16.0](https://github.com/yusukensanta/snowmock/compare/v0.15.0...v0.16.0) (2026-12-27)
+
+
+### Features
+
+* **catalog:** DATA_RETENTION_TIME_IN_DAYS of databases and schemas ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **exec:** a LATERAL over a table with the outer row in its SELECT list ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **exec:** add SYSTEM$TYPEOF ([df7a37a](https://github.com/yusukensanta/snowmock/commit/df7a37a8213b2243d79a254a3f10485a6949e9c6))
+* **exec:** EXISTS and IN over the outer row with an ORDER BY or a UNION ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **exec:** infer the schema of CSV and JSON files ([df7a37a](https://github.com/yusukensanta/snowmock/commit/df7a37a8213b2243d79a254a3f10485a6949e9c6))
+* **exec:** read a TIMESTAMP_TZ as text in ||, LIKE and functions of text ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **exec:** subqueries in the ON of a left or right join ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **exec:** the default of LAG and LEAD over a TIMESTAMP_TZ ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **server:** answer a driver that asks for an old result by its id ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **server:** serve the REST API that snow object create uses ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **service:** a table by a text or a variable in FROM TABLE(…) ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **service:** CALL IDENTIFIER(…)() and CALL db..p() ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **service:** COPY INTO &lt;table&gt; takes RETURN_FAILED_ONLY, SIZE_LIMIT and LOAD_UNCERTAIN_FILES ([#1053](https://github.com/yusukensanta/snowmock/issues/1053)) ([9907676](https://github.com/yusukensanta/snowmock/commit/9907676c2bcfeec36b1788885dfeaf51545bb5f6))
+* **service:** DATE, TIME, BINARY and untyped NULL binds ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **service:** FOR over an array or an object in Snowflake Scripting ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **service:** GET_DDL keeps a written CLUSTER BY LINEAR ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **service:** GET_DDL of functions and procedures ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **service:** GET_DDL of streams, tasks and pipes ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **service:** INFER_SCHEMA over CSV files with different columns ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **service:** LET without a type from a row's value ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **service:** PIVOT over the values of floats, times, timestamps and binary ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **service:** Snowflake's columns in SHOW TASKS and DESCRIBE TASK, and checks of predecessors ([#1048](https://github.com/yusukensanta/snowmock/issues/1048)) ([8bd076f](https://github.com/yusukensanta/snowmock/commit/8bd076f5a10ba8048a3a7a9d10c3fcb45c56b3c0))
+* **service:** WITH … AS PROCEDURE … CALL ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **sql:** a scalar subquery in a VALUES list of one row ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **sql:** a task's body can be a block without $$ ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **sql:** expressions as the values of a PIVOT ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **sql:** PIVOT over ANY ordered by another column ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **sql:** PIVOT takes the other aggregates of one argument ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **sql:** SAMPLE after TABLE(...) ([#1050](https://github.com/yusukensanta/snowmock/issues/1050)) ([5f25ffe](https://github.com/yusukensanta/snowmock/commit/5f25ffea2df4f4253a4f2e7b9ac2e1e9c284041b))
+* **sql:** the other names of aggregates ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+
+
+### Bug Fixes
+
+* **exec:** compare a TIMESTAMP_TZ with other types in NULLIF ([df7a37a](https://github.com/yusukensanta/snowmock/commit/df7a37a8213b2243d79a254a3f10485a6949e9c6))
+* **exec:** convert mixed types in conditionals, LAG and LEAD as Snowflake does ([df7a37a](https://github.com/yusukensanta/snowmock/commit/df7a37a8213b2243d79a254a3f10485a6949e9c6))
+* **exec:** COUNT(DISTINCT a, b) counts the instant of a TIMESTAMP_TZ ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **exec:** EXISTS and IN over the outer row with a LIMIT are refused as on Snowflake ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **exec:** give a FLOAT column for a decimal beside a FLOAT in a set operation or VALUES list ([df7a37a](https://github.com/yusukensanta/snowmock/commit/df7a37a8213b2243d79a254a3f10485a6949e9c6))
+* **exec:** give a TIMESTAMP_TZ for a set operation that has one ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **exec:** keep the scale of a TIMESTAMP_TZ key of ROLLUP and CUBE ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **exec:** MEDIAN of a date or a timestamp is 001010 ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **exec:** name the range in the error for a timestamp out of it ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **exec:** NVL of two NULLs without a type has none ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **exec:** plan what reads a set operation for its TIMESTAMP_TZ ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **exec:** read a Parquet wall clock into TIMESTAMP_LTZ as a cast does ([df7a37a](https://github.com/yusukensanta/snowmock/commit/df7a37a8213b2243d79a254a3f10485a6949e9c6))
+* **exec:** REGEXP functions are NULL for a NULL argument beside a bad position ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **server:** take statements of up to 64 MB ([df7a37a](https://github.com/yusukensanta/snowmock/commit/df7a37a8213b2243d79a254a3f10485a6949e9c6))
+* **service:** a DEFAULT of a timestamp type needs a scale that the column takes ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **service:** ALTER TASK changes the predecessors, the condition and the body ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **service:** check the file format that a stage names ([df7a37a](https://github.com/yusukensanta/snowmock/commit/df7a37a8213b2243d79a254a3f10485a6949e9c6))
+* **service:** GET_DDL of a stage fails as on Snowflake ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **service:** keep a TEMPORARY view to its session ([df7a37a](https://github.com/yusukensanta/snowmock/commit/df7a37a8213b2243d79a254a3f10485a6949e9c6))
+* **service:** PIVOT names a column of FLOAT zeros by the first one ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **service:** read what v0.14.13 stored of functions and procedures ([df7a37a](https://github.com/yusukensanta/snowmock/commit/df7a37a8213b2243d79a254a3f10485a6949e9c6))
+* **service:** refuse a DEFAULT whose type a date or time column doesn't take ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **service:** take a stage path as it is written ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **service:** the type of a DEFAULT is checked on number, boolean and string columns ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **service:** write LAST_QUERY_ID() as the default of a column ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **sql:** a column beside a wildcard over a source with a column list after its alias ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **sql:** a column beside a wildcard over a WITH query with a column list ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **sql:** a sampled table keeps its full name where it is the only table ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **sql:** a table function's body that starts with a query in brackets ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **sql:** don't let a stage path hide the rest of a statement from the checks ([df7a37a](https://github.com/yusukensanta/snowmock/commit/df7a37a8213b2243d79a254a3f10485a6949e9c6))
+* **sql:** refuse a percentile that is not a written constant ([#1052](https://github.com/yusukensanta/snowmock/issues/1052)) ([50cbe25](https://github.com/yusukensanta/snowmock/commit/50cbe25d135b10cd51a128ca5fbe93fe0ba918e8))
+* **sql:** refuse the options of CREATE and ALTER that aren't kept ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+
+
+### Performance Improvements
+
+* **exec:** FLATTEN builds only the columns that are read ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+* **service:** append to a text in place and convert returned tables in batches ([fd53f34](https://github.com/yusukensanta/snowmock/commit/fd53f3478619646576d679fdbc0fc39519ede3bc))
+
 ## [0.15.0](https://github.com/yusukensanta/snowmock/compare/v0.14.13...v0.15.0) (2026-12-27)
 
 

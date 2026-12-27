@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use snowmock_catalog::{CatalogObject, ObjectKey, routine};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
-use snowmock_sql::script::{self, Call, NameFrom, With};
+use snowmock_sql::script::{self, Call, Fragment, NameFrom, With};
 use snowmock_sql::{Compiled, Given, ObjName, resolve_identifiers};
 
 use super::{Returned, Returns, Run, Scope, TEXT, Variable, not_the_owners};
@@ -250,6 +250,31 @@ impl Service {
 }
 
 impl Run<'_> {
+    /// Fails if a variable of the block is an argument of a procedure in a
+    /// `FROM` (`001155`, recorded 2026-12-27).
+    pub(super) fn no_variable_for_a_table(&self, statement: &Fragment) -> SfResult<()> {
+        for found in script::table_calls(&statement.text) {
+            let Some((name, place)) = statement.variable_in(&found.at) else {
+                continue;
+            };
+            if found.call.name_from.is_none()
+                && self
+                    .service
+                    .is_table_procedure(self.session, &found.call.name)?
+            {
+                return Err(SfError::new(
+                    "001155",
+                    "22023",
+                    format!(
+                        "SQL compilation error: error line {} at position {}: Invalid argument :{} for procedure in FROM clause",
+                        place.line, place.position, name.written
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// The name that `IDENTIFIER(:x)` or `IDENTIFIER($x)` gives (errors recorded).
     fn name_from(&self, from: &NameFrom) -> SfResult<ObjName> {
         let (name, value) = match from {

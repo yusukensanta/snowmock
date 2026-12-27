@@ -29,6 +29,7 @@ use arrow::datatypes::{
 };
 use snowmock_core::{SfError, SfResult, civil};
 
+use crate::typing::IsBytes as _;
 use crate::variant::json::{self, Duplicates, Json};
 pub use crate::variant::json::{BrokenFile, Readable, Shape};
 
@@ -1012,7 +1013,11 @@ pub fn parquet(
     let mut moments = vec![Vec::new(); names.len()];
     let fields = schema.fields().iter();
     let bytes = fields
-        .map(|f| f.data_type().is_binary() && !binary_as_text)
+        .map(|f| {
+            // In a file, bytes of a fixed size are no timestamp.
+            let fixed = matches!(f.data_type(), DataType::FixedSizeBinary(_));
+            (fixed || f.data_type().is_bytes()) && !binary_as_text
+        })
         .collect();
     let types = schema
         .fields()
@@ -1398,8 +1403,8 @@ mod tests {
     #[test]
     fn parquet_values_become_the_text_a_cast_reads() {
         use arrow::array::{
-            BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float64Array, Int32Array,
-            ListArray, StringArray, TimestampMicrosecondArray,
+            BinaryArray, BooleanArray, Date32Array, Decimal128Array, FixedSizeBinaryArray,
+            Float64Array, Int32Array, ListArray, StringArray, TimestampMicrosecondArray,
         };
         use arrow::datatypes::Int32Type;
         use std::sync::Arc;
@@ -1470,6 +1475,16 @@ mod tests {
         // Bytes read as text.
         let as_text = parquet("f.parquet", &[batch], true, &|_| true).unwrap();
         assert_eq!(as_text.values[8][0].as_deref(), Some("ab"));
+
+        // Bytes of a fixed size in a file are bytes as well.
+        let fixed: ArrayRef =
+            Arc::new(FixedSizeBinaryArray::try_from_iter([b"ab", b"cd"].into_iter()).unwrap());
+        let fixed = [RecordBatch::try_from_iter(vec![("x", fixed)]).unwrap()];
+        for (as_text, first) in [(false, "6162"), (true, "ab")] {
+            let read = parquet("f.parquet", &fixed, as_text, &|_| true).unwrap();
+            assert_eq!(read.values[0][0].as_deref(), Some(first));
+            assert_eq!(read.bytes, [!as_text]);
+        }
 
         // A timestamp that nanoseconds can't hold is an error, not NULL.
         let far: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![

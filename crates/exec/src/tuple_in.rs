@@ -29,7 +29,7 @@ use snowmock_core::SfError;
 
 use crate::ltz::{input_schema, ltz_type, map_named};
 use crate::timestamp_tz::is_timestamp_tz;
-use crate::typing::TypeOf as _;
+use crate::typing::{IsBytes as _, TypeOf as _};
 
 /// The most parts of a list that is written out: 100 pairs. The stack
 /// overflowed at about 1,000 parts.
@@ -58,7 +58,7 @@ fn converts_rows(values: &[Expr], items: &[&[Expr]], schema: &DFSchema) -> Resul
         .chain(items.iter().flat_map(|item| item.iter()));
     for part in parts {
         let ty = part.type_of(schema)?;
-        if ty.is_binary() || ty.is_nested() {
+        if ty.is_bytes() || ty.is_nested() {
             return Ok(true);
         }
     }

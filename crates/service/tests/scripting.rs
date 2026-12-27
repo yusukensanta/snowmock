@@ -813,3 +813,37 @@ fn the_error_of_a_returned_table_is_that_of_its_first_row() {
     assert_eq!(error.code, "100046");
     assert!(error.message.contains("value 20000"), "{error}");
 }
+
+/// A procedure in a `FROM` takes no variable of the block, a function does
+/// (recorded 2026-12-27).
+#[test]
+fn a_variable_is_no_argument_of_a_procedure_in_a_from() {
+    let (svc, token) = session();
+    run(
+        &svc,
+        &token,
+        "create procedure p(n int) returns table (a int) language sql as begin let r resultset := (select :n); return table(r); end",
+    );
+    run(
+        &svc,
+        &token,
+        "create function f(n int) returns table (a int) as 'select n'",
+    );
+    for (statement, at) in [
+        (
+            "create table t as select * from table(p(:MyVar))",
+            "line 1 at position 40: Invalid argument :MyVar",
+        ),
+        (
+            "create table t as\nselect * from table(p(1 + :X))",
+            "line 2 at position 26: Invalid argument :X",
+        ),
+    ] {
+        let block = format!("declare x int := 7; myvar int := 1; begin {statement}; return 1; end");
+        let error = fails(&svc, &token, &block);
+        assert_eq!(error.code, "001155", "{}", error.message);
+        assert!(error.message.contains(at), "{}", error.message);
+    }
+    let block = "declare x int := 7; r resultset; begin r := (select * from table(f(:x))); return table(r); end";
+    assert_eq!(run(&svc, &token, block), [[number(7)]]);
+}
