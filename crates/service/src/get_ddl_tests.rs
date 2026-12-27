@@ -9,7 +9,7 @@ use snowmock_core::{SfError, Timestamp, Value, VirtualClock};
 
 use crate::{Credentials, RequestedContext, Service};
 
-fn session() -> (Service, String) {
+pub(crate) fn session() -> (Service, String) {
     let clock = VirtualClock::starting_at(Timestamp::from_micros(0));
     let service = Service::new(Arc::new(clock));
     let user = Credentials {
@@ -25,13 +25,13 @@ fn session() -> (Service, String) {
     s
 }
 
-fn run((service, token): &(Service, String), sql: &str) {
+pub(crate) fn run((service, token): &(Service, String), sql: &str) {
     service
         .execute(token, sql)
         .unwrap_or_else(|e| panic!("{sql}: {}", e.error));
 }
 
-fn ddl((service, token): &(Service, String), args: &str) -> Result<String, SfError> {
+pub(crate) fn ddl((service, token): &(Service, String), args: &str) -> Result<String, SfError> {
     let sql = format!("select get_ddl({args})");
     let result = service.execute(token, &sql).map_err(|e| e.error)?;
     match &result.rows[0][0] {
@@ -42,7 +42,7 @@ fn ddl((service, token): &(Service, String), args: &str) -> Result<String, SfErr
 }
 
 #[track_caller]
-fn check(s: &(Service, String), args: &str, want: &str) {
+pub(crate) fn check(s: &(Service, String), args: &str, want: &str) {
     match ddl(s, args) {
         Ok(got) => assert_eq!(got, want, "{args}:\n{got}"),
         Err(e) => panic!("{args}: {e}"),
@@ -416,7 +416,6 @@ fn what_is_refused() {
         ("'database', 'nope'", "Database 'NOPE' does not exist"),
         ("'stage', 'x'", "Invalid object type: 'STAGE'"),
         ("'tables', 'x'", "Invalid object type: 'TABLES'"),
-        ("'function', 'f(int)'", "GET_DDL of a FUNCTION"),
         ("'table', 'a.b.c.d'", "does not exist"),
     ] {
         let err = ddl(&s, args).unwrap_err();

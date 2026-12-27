@@ -12,6 +12,7 @@ use snowmock_core::{SfError, SfResult};
 use snowmock_sql::{ddl_default, quoted_comment, view_tail};
 
 use crate::catalog_exec::CatalogExec;
+use crate::get_ddl_routines::routine_ddl;
 
 /// The words that are quoted as names, as recorded.
 const RESERVED: &[&str] = &[
@@ -95,7 +96,7 @@ fn ident(name: &str) -> String {
     }
 }
 
-fn names(parts: &[&str]) -> String {
+pub(crate) fn names(parts: &[&str]) -> String {
     let parts: Vec<String> = parts.iter().map(|p| ident(p)).collect();
     parts.join(".")
 }
@@ -132,7 +133,7 @@ fn parse_name(name: &str) -> Option<Vec<String>> {
 }
 
 /// The types of object that a schema's text has, tables aside.
-const WRITTEN: [&str; 3] = ["SEQUENCE", "VIEW", "FILE FORMAT"];
+const WRITTEN: [&str; 5] = ["SEQUENCE", "VIEW", "FILE FORMAT", "FUNCTION", "PROCEDURE"];
 
 /// Snowflake's types of object that `GET_DDL` knows and snowmock can't write.
 const UNSUPPORTED: &[&str] = &[
@@ -141,11 +142,9 @@ const UNSUPPORTED: &[&str] = &[
     "DBT PROJECT",
     "DYNAMIC_TABLE",
     "EVENT_TABLE",
-    "FUNCTION",
     "INTEGRATION",
     "PIPE",
     "POLICY",
-    "PROCEDURE",
     "SEMANTIC_VIEW",
     "STREAM",
     "STREAMLIT",
@@ -163,13 +162,23 @@ impl CatalogExec<'_> {
         }
         if !matches!(
             kind.as_str(),
-            "TABLE" | "VIEW" | "SCHEMA" | "DATABASE" | "SEQUENCE" | "FILE_FORMAT"
+            "TABLE"
+                | "VIEW"
+                | "SCHEMA"
+                | "DATABASE"
+                | "SEQUENCE"
+                | "FILE_FORMAT"
+                | "FUNCTION"
+                | "PROCEDURE"
         ) {
             return Err(SfError::new(
                 "001044",
                 "42P13",
                 format!("SQL compilation error:\nInvalid object type: '{kind}'"),
             ));
+        }
+        if matches!(kind.as_str(), "FUNCTION" | "PROCEDURE") {
+            return self.routine_ddl_of(&kind, name, full);
         }
         let parts = parse_name(name).unwrap_or_default();
         let missing = |what: &str| does_not_exist(what, name);
@@ -263,8 +272,9 @@ impl CatalogExec<'_> {
         Ok(header + &schemas.join("\n"))
     }
 
-    /// Its sequences, tables, views and file formats, each by name, the
-    /// temporary tables before the others. A stage is no part of it.
+    /// Its sequences, tables, views, file formats, functions and procedures,
+    /// each by name, the temporary tables before the others. A stage is no part
+    /// of it.
     fn schema_ddl(&mut self, database: &str, name: &str, full: bool) -> SfResult<String> {
         let shown = format!("{database}.{name}");
         let Some(schema) = self.store.schema(database, name)? else {
@@ -319,6 +329,17 @@ impl CatalogExec<'_> {
         for format in &formats {
             out.push('\n');
             out.push_str(&file_format_ddl(format, full)?);
+        }
+        for kind in ["FUNCTION", "PROCEDURE"] {
+            let mut routines = self.store.objects(kind, Some(database), Some(name))?;
+            routines.sort_by(|a, b| {
+                let key = |o: &CatalogObject| (o.key.name.clone(), o.key.signature.clone());
+                key(a).cmp(&key(b))
+            });
+            for routine in &routines {
+                out.push('\n');
+                out.push_str(&routine_ddl(routine, full)?);
+            }
         }
         Ok(out)
     }
@@ -431,7 +452,7 @@ impl CatalogExec<'_> {
 }
 
 /// A full name with every part in quotes.
-fn quoted(parts: &[&str]) -> String {
+pub(crate) fn quoted(parts: &[&str]) -> String {
     let parts: Vec<String> = parts
         .iter()
         .map(|p| format!("\"{}\"", p.replace('"', "\"\"")))
@@ -582,7 +603,7 @@ const JSON: &[(&str, Written, &str)] = &[
 
 /// A list of strings as the catalog keeps it, `('a', 'b')`, with the strings
 /// as `GET_DDL` writes them. `None` when a quote inside one makes it unclear.
-fn list(stored: &str) -> Option<String> {
+pub(crate) fn list(stored: &str) -> Option<String> {
     let mut rest = stored.trim().strip_prefix('(')?.trim_start();
     let mut items = Vec::new();
     while rest != ")" {
