@@ -96,27 +96,17 @@ enum Range {
     /// `SPLIT_PART`'s index: as [`Range::Int32`], 0 is 1, and its result type is
     /// nullable.
     Part,
-    /// A regular expression's start position: 64 bits, and `100050` below 1.
-    Position,
-    /// A regular expression's occurrence: as [`Range::Position`].
-    Occurrence,
-    /// `REGEXP_REPLACE`'s occurrence: 64 bits, and `100050` below 0, which is
-    /// every one.
-    OccurrenceOrAll,
     /// `CHR`'s code: `100062` unless it is a Unicode scalar value.
     Code,
 }
 
-const RANGES: [Range; 10] = [
+const RANGES: [Range; 7] = [
     Range::Any,
     Range::Length,
     Range::Int64,
     Range::Int32,
     Range::Scale,
     Range::Part,
-    Range::Position,
-    Range::Occurrence,
-    Range::OccurrenceOrAll,
     Range::Code,
 ];
 
@@ -139,20 +129,19 @@ fn integer_args(name: &str) -> Option<&'static [(usize, Range)]> {
         "chr" => &[(0, Range::Code)],
         // `FACTORIAL(2.5)` is 3! (recorded on Snowflake 2026-12-23).
         "factorial" => &[(0, Range::Int32)],
-        "regexp_count" => &[(2, Range::Position)],
+        // [`crate::regexp`] checks the positions and occurrences: that depends
+        // on which of the other arguments are NULL.
         "regexp_instr" => &[
-            (2, Range::Position),
-            (3, Range::Occurrence),
+            (2, Range::Int64),
+            (3, Range::Int64),
             (4, Range::Any),
             (6, Range::Any),
         ],
-        "regexp_replace" => &[(3, Range::Position), (4, Range::OccurrenceOrAll)],
-        "regexp_substr" | "regexp_substr_all" => &[
-            (2, Range::Position),
-            (3, Range::Occurrence),
-            (5, Range::Any),
-        ],
-        "editdistance" => &[(2, Range::Int64)],
+        "regexp_replace" => &[(3, Range::Int64), (4, Range::Int64)],
+        "regexp_substr" | "regexp_substr_all" => {
+            &[(2, Range::Int64), (3, Range::Int64), (5, Range::Any)]
+        }
+        "regexp_count" | "editdistance" => &[(2, Range::Int64)],
         "position" => &[(2, Range::Any)],
         "lpad" | "rpad" => &[(1, Range::Int32)],
         "round" | "trunc" => &[(1, Range::Scale)],
@@ -519,9 +508,6 @@ impl ScalarUDFImpl for IntegerArg {
             Range::Int32 => "snowmock_int32_arg",
             Range::Scale => "snowmock_scale_arg",
             Range::Part => "snowmock_part_arg",
-            Range::Position => "snowmock_position_arg",
-            Range::Occurrence => "snowmock_occurrence_arg",
-            Range::OccurrenceOrAll => "snowmock_occurrence_or_all_arg",
             Range::Code => "snowmock_code_arg",
         }
     }
@@ -620,33 +606,7 @@ impl IntegerArg {
                 Ok(i64::try_from(n.clamp(MIN_ANY.into(), i64::MAX.into())).unwrap_or(MIN_ANY))
             }
             Range::Length => Ok(i64::try_from(n.clamp(0, i64::MAX.into())).unwrap_or_default()),
-            Range::Int64 | Range::Position | Range::Occurrence | Range::OccurrenceOrAll => {
-                let Ok(n64) = i64::try_from(n) else {
-                    return Err(not_recognized(&n.to_string()));
-                };
-                match self.range {
-                    Range::Position | Range::Occurrence if n64 < 1 => Err(sf(SfError::new(
-                        "100050",
-                        "22023",
-                        format!(
-                            "Invalid parameter value: {n64}. Reason: {} must be positive",
-                            if self.range == Range::Position {
-                                "Position"
-                            } else {
-                                "Occurrence"
-                            }
-                        ),
-                    ))),
-                    Range::OccurrenceOrAll if n64 < 0 => Err(sf(SfError::new(
-                        "100050",
-                        "22023",
-                        format!(
-                            "Invalid parameter value: {n64}. Reason: Occurrence must not be negative"
-                        ),
-                    ))),
-                    _ => Ok(n64),
-                }
-            }
+            Range::Int64 => i64::try_from(n).map_err(|_| not_recognized(&n.to_string())),
             Range::Int32 | Range::Scale | Range::Part => {
                 if !fits(i64::MIN.into(), i64::MAX.into()) {
                     Err(not_recognized(&n.to_string()))
@@ -2260,6 +2220,54 @@ mod tests {
         ] {
             let (code, got) = failure(&e, expr);
             assert_eq!((code.as_str(), got.as_str()), ("100050", message), "{expr}");
+        }
+    }
+
+    #[test]
+    fn a_null_argument_comes_before_a_bad_regexp_position() {
+        // Recorded on Snowflake (#631).
+        let e = engine();
+        for expr in [
+            "regexp_count(NULL, 'a', 0)",
+            "regexp_count('a', NULL, 0)",
+            "regexp_count('a', 'a', 0, NULL)",
+            "regexp_instr(NULL, 'a', 1, 0)",
+            "regexp_instr('a', 'a', 0, 1, 0, NULL)",
+            "regexp_instr('a', 'a', 0, 1, 0, 'c', NULL)",
+            "regexp_substr(NULL, 'a', 0)",
+            "regexp_substr('a', 'a', NULL, 0)",
+            "regexp_substr_all(NULL, 'a', -1, -1)",
+            "regexp_replace(NULL, 'a', 'b', 1, -1)",
+            "regexp_replace('a', NULL, 'b', 0)",
+            "regexp_replace('a', 'a', NULL, 0)",
+        ] {
+            assert_eq!(value(&e, expr), Ok(snowmock_core::Value::Null), "{expr}");
+        }
+        for (expr, reason) in [
+            (
+                "regexp_substr('a', 'a', 0, NULL)",
+                "0. Reason: Position must be positive",
+            ),
+            (
+                "regexp_instr('a', 'a', 0, 1, NULL)",
+                "0. Reason: Position must be positive",
+            ),
+            (
+                "regexp_replace('a', 'a', 'b', -1, NULL)",
+                "-1. Reason: Position must be positive",
+            ),
+            (
+                "regexp_substr_all('a', 'a', 1, 0)",
+                "0. Reason: Occurrence must be positive",
+            ),
+            (
+                "regexp_replace('a', 'a', 'b', 1, -1)",
+                "-1. Reason: Occurrence must not be negative",
+            ),
+        ] {
+            let (code, got) = failure(&e, expr);
+            let expected = format!("Invalid parameter value: {reason}");
+            assert_eq!((code.as_str(), got), ("100050", expected), "{expr}");
         }
     }
 

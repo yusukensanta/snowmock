@@ -1582,7 +1582,7 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         // The last three fail only on a result of over 128 MB.
         "snowmock_trunc_part" | "date_part" | "repeat" | "lpad" | "rpad" => Class::Edge,
         // The pattern, the parameters, the replacement or the position may not be
-        // valid. A constant one that isn't fails whatever the row.
+        // valid. A constant one that isn't fails on every row that has its values.
         _ if regexp::is_one(name) => {
             if (1..call.args().len()).all(|at| literal(at).is_some()) {
                 Class::Text
