@@ -1,0 +1,201 @@
+//! What `SHOW TASKS` and `DESCRIBE TASK` show of a task, and what `CREATE TASK`
+//! refuses, as Snowflake answered (recorded 2026-12-27). snowmock runs no task.
+
+#![allow(clippy::unwrap_used)]
+
+use std::sync::Arc;
+
+use snowmock_core::{Timestamp, Value, VirtualClock};
+use snowmock_service::{Credentials, QueryOutcome, RequestedContext, Service};
+
+struct Session(Service, String);
+
+fn session() -> Session {
+    let clock = Arc::new(VirtualClock::starting_at(Timestamp::from_micros(0)));
+    let svc = Service::new(clock);
+    let credentials = Credentials {
+        account: Some("acme".into()),
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let s = Session(svc, login.unwrap().session_token);
+    for sql in [
+        "create database d",
+        "create schema d.other",
+        "create task d.other.o schedule = '1 hour' as select 1",
+        "use schema d.public",
+        "create task a warehouse = w schedule = '1 hour' as\n  select 1 -- c\n",
+        "create task \"b c\" schedule = '1 hour' as select 2",
+        "create task c comment = 'x' after \"b c\", a when 1 = 1 as select 3",
+    ] {
+        s.run(sql);
+    }
+    s
+}
+
+impl Session {
+    fn run(&self, sql: &str) -> QueryOutcome {
+        self.0
+            .execute(&self.1, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.error))
+    }
+
+    /// The text of `column` in each row of `sql`, `-` for NULL.
+    fn column(&self, sql: &str, column: &str) -> Vec<String> {
+        let out = self.run(sql);
+        let at = out.columns.iter().position(|c| c.name == column).unwrap();
+        out.rows
+            .iter()
+            .map(|row| match &row[at] {
+                Value::Null => "-".to_string(),
+                Value::Text(text) => text.clone(),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn a_task_shows_its_predecessors_condition_and_body() {
+    let s = session();
+    for sql in ["show tasks", "describe task c"] {
+        let names: Vec<String> = s.run(sql).columns.into_iter().map(|c| c.name).collect();
+        assert_eq!(
+            names.join(" "),
+            "created_on name id database_name schema_name owner comment warehouse schedule \
+             predecessors state definition condition allow_overlapping_execution \
+             error_integration last_committed_on last_suspended_on owner_role_type config \
+             task_relations last_suspended_reason success_integration scheduling_mode \
+             target_completion_interval execute_as_user overlap_policy created_by_user"
+        );
+    }
+    let c = |column: &str| s.column("describe task c", column).remove(0);
+    assert_eq!(
+        c("predecessors"),
+        "[\n  \"D.PUBLIC.\\\"b c\\\"\",\n  \"D.PUBLIC.A\"\n]"
+    );
+    assert_eq!(c("condition"), "1 = 1");
+    assert_eq!(c("definition"), "select 3");
+    assert_eq!(c("comment"), "x");
+    assert_eq!(c("schedule"), "-");
+    assert_eq!(c("allow_overlapping_execution"), "null");
+    assert_eq!(c("state"), "suspended");
+    let a = |column: &str| s.column("describe task a", column).remove(0);
+    assert_eq!(a("predecessors"), "[]");
+    assert_eq!(a("condition"), "-");
+    assert_eq!(a("definition"), "select 1");
+    assert_eq!(a("warehouse"), "W");
+    assert_eq!(a("schedule"), "1 hour");
+    assert_eq!(a("allow_overlapping_execution"), "false");
+    assert_eq!(a("overlap_policy"), "NO_OVERLAP");
+    assert_eq!(
+        s.column("show tasks in schema d.public", "name"),
+        ["A", "C", "b c"]
+    );
+    assert_eq!(
+        s.column("show tasks like 'c' in schema d.public", "name"),
+        ["C"]
+    );
+}
+
+#[test]
+fn create_task_refuses_what_snowflake_refuses() {
+    let s = session();
+    for (sql, code, state, message) in [
+        (
+            "create task d after nope as select 1",
+            "091085",
+            "42601",
+            "Invalid predecessor NOPE was specified.",
+        ),
+        (
+            "create task d after a, d.public.\"no pe\" as select 1",
+            "091085",
+            "42601",
+            "Invalid predecessor D.PUBLIC.\"no pe\" was specified.",
+        ),
+        // A predecessor that isn't there is found before the schedule.
+        (
+            "create task d schedule = '1 hour' after nope as select 1",
+            "091085",
+            "42601",
+            "Invalid predecessor NOPE was specified.",
+        ),
+        (
+            "create task d schedule = '1 hour' after a as select 1",
+            "091400",
+            "42601",
+            "Task D cannot have both a schedule and a predecessor.",
+        ),
+        (
+            "create task d after d as select 1",
+            "091085",
+            "42601",
+            "Invalid predecessor D was specified.",
+        ),
+        (
+            "create or replace task a after d.public.a as select 1",
+            "091402",
+            "22000",
+            "Task D.PUBLIC.A cannot use itself as its predecessor.",
+        ),
+        (
+            "create task d after d.other.o as select 1",
+            "091413",
+            "42601",
+            "Cannot have predecessor O from a different schema.",
+        ),
+        (
+            "alter task c set schedule = '1 hour'",
+            "091400",
+            "42601",
+            "Task C cannot have both a schedule and a predecessor.",
+        ),
+        (
+            "alter task c set schedule = '1 hour', comment = 'y'",
+            "091400",
+            "42601",
+            "Task C cannot have both a schedule and a predecessor.",
+        ),
+    ] {
+        let error = s.0.execute(&s.1, sql).map(|_| ()).unwrap_err().error;
+        assert_eq!(
+            (error.code.as_str(), error.sqlstate.as_str()),
+            (code, state),
+            "{sql}: {error}"
+        );
+        assert!(error.message.ends_with(message), "{sql}: {}", error.message);
+    }
+    // Nothing changed, and these are taken.
+    assert_eq!(
+        s.column("show tasks in schema d.public", "name"),
+        ["A", "C", "b c"]
+    );
+    assert_eq!(s.column("describe task c", "comment"), ["x"]);
+    s.run("create task if not exists a after nope as select 1");
+    s.run("alter task c set comment = 'y'");
+    s.run("alter task c unset schedule");
+    s.run("alter task a set schedule = '2 hour'");
+}
+
+/// Dropping a predecessor cuts the link (recorded 2026-12-27).
+#[test]
+fn a_dropped_task_is_no_predecessor() {
+    let s = session();
+    s.run("drop task a");
+    s.run("drop task \"b c\"");
+    for column in ["predecessors", "task_relations"] {
+        let got = s.column("describe task c", column).remove(0);
+        assert!(
+            got == "[]" || got == "{\"Predecessors\":[]}",
+            "{column}: {got}"
+        );
+    }
+    let ddl = s.run("select get_ddl('task', 'c')");
+    let Value::Text(ddl) = &ddl.rows[0][0] else {
+        panic!("{ddl:?}");
+    };
+    assert!(!ddl.contains("after"), "{ddl}");
+    s.run(ddl);
+    s.run("alter task c set schedule = '1 hour'");
+}

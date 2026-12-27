@@ -64,6 +64,7 @@ mod session_format_tests;
 mod show_exec;
 mod stage_exec;
 mod table_writes;
+mod task_rows;
 mod temporary;
 mod txn;
 mod variables;

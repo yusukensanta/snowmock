@@ -1148,6 +1148,9 @@ impl CatalogExec<'_> {
                     .store
                     .object(&key)?
                     .ok_or_else(|| does_not_exist(&ty.display_name(), &key.qualified()))?;
+                if ty.name == "TASK" {
+                    return Ok(Output::show(self.task_output(&[object])?));
+                }
                 Ok(Output::show(show::describe_object(&object)))
             }
             Compiled::ShowObjects { ty, scope, filter } => self.show_objects(ty, scope, &filter),
@@ -1222,6 +1225,9 @@ impl CatalogExec<'_> {
             properties.insert(typed::CHANGED_BY.into(), self.context.user.clone());
         }
         typed::normalize(&key.kind, &key.name, &mut properties)?;
+        if key.kind == "TASK" {
+            self.check_task(&key, mode, &properties, definition.as_deref())?;
+        }
         if let Some(refers) = self.refers(&key.kind, definition.as_deref()) {
             properties.insert(typed::REFERS.into(), refers);
         }
@@ -1293,6 +1299,13 @@ impl CatalogExec<'_> {
             role: Some(self.context.role.as_str()),
             warehouse: self.context.warehouse.as_deref(),
         };
+        if ty.name == "TASK" {
+            let tasks =
+                self.store
+                    .objects(ty.storage_name(), database.as_deref(), schema.as_deref())?;
+            let kept = filter.apply(tasks, |o| &o.key.name);
+            return Ok(Output::show(self.task_output(&kept)?));
+        }
         Ok(Output::show(show::show_objects(
             self.store,
             ty,
@@ -1523,7 +1536,10 @@ impl CatalogExec<'_> {
             ObjectAlter::CreateOrAlter(props) => {
                 sequence::create_or_alter(&mut object, props)?;
             }
-            ObjectAlter::Set(props) => self.set_properties(&mut object, props)?,
+            ObjectAlter::Set(props) => {
+                self.check_task_set(&object, &props)?;
+                self.set_properties(&mut object, props)?;
+            }
             ObjectAlter::Secure(secure) => {
                 let words = object.properties.remove("MODIFIERS").unwrap_or_default();
                 let mut words: Vec<&str> = words

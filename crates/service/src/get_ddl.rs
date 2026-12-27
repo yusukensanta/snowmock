@@ -243,7 +243,7 @@ impl CatalogExec<'_> {
                         None => Err(does_not_exist("Stream", &shown)),
                     },
                     "TASK" => match self.object_of("TASK", at)? {
-                        Some(o) => task_ddl(&o, full),
+                        Some(o) => task_ddl(&o, &self.predecessors(&o)?, full),
                         None => Err(does_not_exist("Task", &shown)),
                     },
                     "PIPE" => match self.object_of("PIPE", at)? {
@@ -379,7 +379,7 @@ impl CatalogExec<'_> {
                 let ddl = match kind {
                     "STREAM" => stream_ddl(object, full)?,
                     "PIPE" => pipe_ddl(object, full)?,
-                    "TASK" => task_ddl(object, full)?,
+                    "TASK" => task_ddl(object, &self.predecessors(object)?, full)?,
                     _ => routine_ddl(object, full)?,
                 };
                 out.push('\n');

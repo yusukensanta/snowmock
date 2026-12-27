@@ -101,7 +101,8 @@ pub(crate) fn stream_ddl(stream: &CatalogObject, full: bool) -> SfResult<String>
     ))
 }
 
-pub(crate) fn task_ddl(task: &CatalogObject, full: bool) -> SfResult<String> {
+/// The text of `task`, whose predecessors that are still there are `there`.
+pub(crate) fn task_ddl(task: &CatalogObject, there: &[String], full: bool) -> SfResult<String> {
     let mut known: Vec<&str> = TASK.iter().map(|(name, _)| *name).collect();
     known.push("ALLOW_OVERLAPPING_EXECUTION");
     let clauses = task_clauses(definition(task, &known)?).map_err(|c| left_out(task, &c))?;
@@ -131,8 +132,12 @@ pub(crate) fn task_ddl(task: &CatalogObject, full: bool) -> SfResult<String> {
     if overlaps.is_some_and(|v| v.eq_ignore_ascii_case("TRUE")) {
         out.push_str("\n\tallow_overlapping_execution=true");
     }
-    if !clauses.after.is_empty() {
-        let mut after: Vec<String> = referred(task)?.iter().map(|n| names(n)).collect();
+    if !there.is_empty() {
+        let mut after: Vec<String> = referred(task)?
+            .iter()
+            .filter(|[_, _, name]| there.iter().any(|t| t == name))
+            .map(|n| names(n))
+            .collect();
         after.sort();
         let _ = write!(out, "\n\tafter {}", after.join(", "));
     }
