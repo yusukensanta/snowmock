@@ -1,0 +1,87 @@
+//! Grants on functions and procedures (issue #432), as recorded on Snowflake,
+//! 2026-12-27.
+
+#![allow(clippy::unwrap_used)]
+
+use std::sync::Arc;
+
+use snowmock_core::{Timestamp, Value, VirtualClock};
+use snowmock_service::{Credentials, RequestedContext, Service};
+
+#[test]
+fn a_function_and_a_procedure_take_grants() {
+    let clock = VirtualClock::starting_at(Timestamp::from_micros(1_798_200_000_000_000));
+    let svc = Service::new(Arc::new(clock));
+    let credentials = Credentials {
+        account: None,
+        user: Some("tester".into()),
+    };
+    let token = svc
+        .login(&credentials, &RequestedContext::default())
+        .unwrap()
+        .session_token;
+    let run = |sql: &str| {
+        svc.execute(&token, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.error))
+    };
+    let code = |sql: &str| svc.execute(&token, sql).unwrap_err().error.code;
+    for sql in [
+        "create database d",
+        "use schema d.public",
+        "create role r",
+        "create function f(a number, b varchar(10) default 'x') returns varchar as 'b'",
+        "create function \"low f\"() returns number as '1'",
+        "create procedure p(x float) returns variant language sql as 'begin return 1; end'",
+        "grant usage on function f(number, varchar) to role r",
+        "grant all on procedure p(float) to role r",
+        "grant usage on all functions in schema d.public to role r",
+    ] {
+        run(sql);
+    }
+    let listed = |sql: &str| {
+        let out = run(sql);
+        let at = |name: &str| out.columns.iter().position(|c| c.name == name).unwrap();
+        out.rows
+            .iter()
+            .map(|row| {
+                ["privilege", "granted_on", "name"]
+                    .map(|column| match &row[at(column)] {
+                        Value::Text(text) => text.clone(),
+                        other => format!("{other:?}"),
+                    })
+                    .join(" ")
+            })
+            .collect::<Vec<_>>()
+    };
+    let f = "USAGE FUNCTION D.PUBLIC.F(NUMBER, DEFAULT VARCHAR)";
+    let low = "USAGE FUNCTION D.PUBLIC.\"low f\"()";
+    let p = "USAGE PROCEDURE D.PUBLIC.P(FLOAT)";
+    let to_role = listed("show grants to role r");
+    for row in [f, low, p] {
+        assert!(to_role.iter().any(|r| r == row), "{row}: {to_role:?}");
+    }
+    let on = listed("show grants on function f(number, varchar)");
+    assert!(on.iter().any(|r| r == f), "{on:?}");
+    assert!(
+        on.iter()
+            .any(|r| r.starts_with("OWNERSHIP FUNCTION D.PUBLIC.F("))
+    );
+    run("revoke usage on function f(number, varchar) from role r");
+    assert!(!listed("show grants to role r").iter().any(|r| r == f));
+    assert_eq!(code("grant usage on function f to role r"), "090208");
+    assert_eq!(
+        code("grant usage on function f(varchar) to role r"),
+        "002003"
+    );
+    assert_eq!(
+        code("grant usage on procedure f(number, varchar) to role r"),
+        "002003"
+    );
+    assert_eq!(
+        code("grant select on function f(number, varchar) to role r"),
+        "003008"
+    );
+    // A function that is dropped takes its grants along.
+    run("drop function \"low f\"()");
+    assert!(!listed("show grants to role r").iter().any(|r| r == low));
+}
