@@ -322,7 +322,7 @@ fn privileges(c: &mut Cursor<'_>) -> SfResult<Privileges> {
     }
 }
 
-/// The grantee after `TO` or `FROM`. Only a role (`of_role`) can go to a user.
+/// The grantee after `TO` or `FROM`. A role (`of_role`) goes to a role or a user.
 fn who(c: &mut Cursor<'_>, revoke: bool, of_role: bool) -> SfResult<Who> {
     let word = if revoke { "FROM" } else { "TO" };
     if !c.eat(&[word]) {
@@ -459,10 +459,10 @@ pub(crate) fn compile(c: &mut Cursor<'_>, revoke: bool) -> SfResult<Compiled> {
     end(c)?;
     // Neither is recorded for a user.
     if let (Who::User(_), What::Privileges { on, .. }) = (&who, &what)
-        && (grant_option || matches!(on, Target::Future { .. }))
+        && (grant_option || matches!(on, Target::Future { .. } | Target::Account))
     {
         return Err(SfError::not_supported(
-            "privileges for a user with a grant option or on future objects",
+            "privileges for a user on the account, with a grant option or on future objects",
         ));
     }
     if !revoke && of_role && grant_option && matches!(who, Who::User(_)) {

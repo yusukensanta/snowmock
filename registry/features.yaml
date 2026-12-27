@@ -2151,7 +2151,7 @@
 - { id: 'sql.grant_privilege_application', kind: command, name: 'GRANT <privileges> ... TO APPLICATION', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-privilege-application', level: L0, crate: null }
 - { id: 'sql.grant_privilege_application_role', kind: command, name: 'GRANT <privileges> ... TO APPLICATION ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-privilege-application-role', level: L0, crate: null }
 - { id: 'sql.grant_privilege_share', kind: command, name: 'GRANT <privilege> ... TO SHARE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-privilege-share', level: L0, crate: null }
-- { id: 'sql.grant_privilege_user', kind: command, name: 'GRANT <privileges> ... TO USER', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-privilege-user', level: L0, crate: null }
+- { id: 'sql.grant_privilege_user', kind: command, name: 'GRANT <privileges> ... TO USER', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-privilege-user', level: L2, crate: snowmock-service, internals_note: docs/internals/grants.md }
 - { id: 'sql.grant_role', kind: command, name: 'GRANT ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-role', level: L2, crate: snowmock-service, internals_note: docs/internals/grants.md }
 - { id: 'sql.grant_service_role', kind: command, name: 'GRANT SERVICE ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-service-role', level: L0, crate: null }
 - { id: 'sql.insert', kind: command, name: 'INSERT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/insert', level: L2, crate: snowmock-exec, internals_note: docs/internals/micro-partitions.md }
