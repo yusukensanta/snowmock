@@ -11,6 +11,8 @@
 //! A view in a query is replaced by its own query before the engine sees the
 //! statement (`views.rs`).
 
+use std::collections::BTreeSet;
+
 use snowmock_catalog::show;
 use snowmock_catalog::{
     CatalogObject, ColumnDef, ColumnStats, CreateMode, Created, LoadedFile, PartitionMeta, Table,
