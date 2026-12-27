@@ -143,10 +143,13 @@ jobs:
         with: { cache-save-if: "${{ github.ref == 'refs/heads/main' }}" }
       - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with: { tool: cargo-nextest }
-      # --profile picks nextest's ci profile; --cargo-profile Cargo's (line
-      # tables only for debug info: much less to compile, link and cache).
+      # --profile picks nextest's ci profile; --cargo-profile Cargo's (no
+      # debug info: much less to compile, link and cache).
       - run: cargo nextest run --profile ci --cargo-profile ci --workspace --all-features --locked
         env: { INSTA_UPDATE: 'no' }
+      - name: Show what is left of the disk
+        if: always()
+        run: df -h /
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
