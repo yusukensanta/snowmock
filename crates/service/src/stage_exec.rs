@@ -415,6 +415,61 @@ fn delimiter(key: &str, value: &OptionValue) -> SfResult<String> {
     Ok(found.to_string())
 }
 
+/// A `RECORD_DELIMITER`: a line end, or up to 20 characters as
+/// [`delimiter`] takes them.
+fn record_delimiter(key: &str, value: &OptionValue) -> SfResult<String> {
+    // A named file format's value has lost its quotes.
+    let (OptionValue::Word(found) | OptionValue::Text(found)) = value else {
+        return Err(invalid(key, "a list"));
+    };
+    if found.is_empty() || found.chars().count() > 20 {
+        return Err(invalid(&key.to_lowercase(), &format!("'{found}'")));
+    }
+    if ["\n", "\r\n", "\r"].contains(&found.as_str()) {
+        return Ok(found.clone());
+    }
+    if found.eq_ignore_ascii_case("NONE") {
+        return Err(SfError::not_supported(format!("{key} = NONE")));
+    }
+    delimiter(key, value)
+}
+
+/// Fails for a `FIELD_DELIMITER` and a `RECORD_DELIMITER` that can't be told
+/// apart (recorded).
+fn check_delimiters(format: &CsvFormat) -> SfResult<()> {
+    let (field, record) = (&format.field_delimiter, &format.record_delimiter);
+    let error = |code: &str, message: String| {
+        let message = format!("SQL compilation error:\n{message}");
+        Err(SfError::new(code, "22023", message))
+    };
+    let codes = |s: &str| -> String { s.bytes().map(|b| format!("\\x{b:02x}")).collect() };
+    if field == record {
+        return error(
+            "001019",
+            format!(
+                "value [{record}] for parameter 'RECORD_DELIMITER' conflict with parameter \
+                 'FIELD_DELIMITER'"
+            ),
+        );
+    }
+    if record.contains(field.as_str()) {
+        return error(
+            "001118",
+            format!(
+                "FIELD_DELIMITER: '{}' can not be a substring of RECORD_DELIMITER: '{}'.",
+                codes(field),
+                codes(record)
+            ),
+        );
+    }
+    if field.contains(record.as_str()) {
+        return Err(SfError::not_supported(
+            "a FIELD_DELIMITER that holds the RECORD_DELIMITER",
+        ));
+    }
+    Ok(())
+}
+
 /// How a CSV or JSON file is compressed.
 fn compression(key: &str, value: &OptionValue) -> SfResult<Compression> {
     match word(key, value)?.as_str() {
@@ -1147,15 +1202,7 @@ fn csv_format(options: &Options) -> SfResult<CsvFormat> {
             }
             "COMPRESSION" => format.compression = compression(key, value)?,
             "FIELD_DELIMITER" => format.field_delimiter = delimiter(key, value)?,
-            "RECORD_DELIMITER" => match value {
-                // A named file format's value has lost its quotes.
-                OptionValue::Text(t) | OptionValue::Word(t) if t == "\n" => {}
-                other => {
-                    return Err(SfError::not_supported(format!(
-                        "RECORD_DELIMITER other than '\\n' ({other:?})"
-                    )));
-                }
-            },
+            "RECORD_DELIMITER" => format.record_delimiter = record_delimiter(key, value)?,
             "SKIP_HEADER" => {
                 let n = word(key, value)?;
                 format.skip_header = n.parse().map_err(|_| invalid(key, &n))?;
@@ -1210,6 +1257,7 @@ fn csv_format(options: &Options) -> SfResult<CsvFormat> {
             }
         }
     }
+    check_delimiters(&format)?;
     Ok(format)
 }
 
@@ -1772,8 +1820,9 @@ impl Loading<'_> {
             // At the delimiter before the first field that is too many.
             let (line, character) = record.begins[columns];
             let message = format!(
-                "Field delimiter '{}' found while expecting record delimiter '\\n'",
-                load::written_delimiter(&format.field_delimiter)
+                "Field delimiter '{}' found while expecting record delimiter '{}'",
+                load::written_delimiter(&format.field_delimiter),
+                load::written_delimiter(&format.record_delimiter)
             );
             let length = format.field_delimiter.chars().count();
             let place = (line, character.saturating_sub(length));
@@ -2711,6 +2760,13 @@ impl CatalogExec<'_> {
         }
         let format = file_format(&format_options)?;
         check_match_by(copy, &options, &format)?;
+        if options.validation.is_some()
+            && matches!(&format, FileFormat::Csv(csv) if csv.record_delimiter != "\n")
+        {
+            return Err(SfError::not_supported(
+                "VALIDATION_MODE with a RECORD_DELIMITER other than a line feed",
+            ));
+        }
         header::check(&format, options.match_by.is_some() && copy.select.is_none())?;
         let columns: Vec<&str> = if copy.columns.is_empty() {
             table.columns.iter().map(|c| c.name.as_str()).collect()
@@ -4829,7 +4885,7 @@ pub(crate) mod tests {
             "FILE_FORMAT = (TYPE = JSON TRIM_SPACE = TRUE)",
             "FILE_FORMAT = (TYPE = AVRO)",
             "FILE_FORMAT = (COMPRESSION = LZO)",
-            "FILE_FORMAT = (RECORD_DELIMITER = ';')",
+            "FILE_FORMAT = (RECORD_DELIMITER = NONE)",
             "FILE_FORMAT = (ESCAPE = '\\\\')",
             "FILE_FORMAT = (ENCODING = 'SJIS')",
         ] {
@@ -4848,6 +4904,42 @@ pub(crate) mod tests {
              DATE_FORMAT = AUTO EMPTY_FIELD_AS_NULL = TRUE SKIP_BYTE_ORDER_MARK = TRUE)",
         );
         assert_eq!(f.texts("select count(*) from t"), [["1"]]);
+    }
+
+    #[test]
+    fn copy_takes_a_record_delimiter_of_its_own() {
+        let f = Fixture::new();
+        f.put("PUT file:///a.csv @s", "a.csv", "1,a;2,b;3,c,d;");
+        let copy = |options: &str| format!("COPY INTO t FROM @s FILE_FORMAT = ({options})");
+        let rows = f.texts(&format!(
+            "{} ON_ERROR = CONTINUE",
+            copy("RECORD_DELIMITER = ';'")
+        ));
+        assert_eq!(rows[0][2..4], ["3", "2"]);
+        assert_eq!(
+            rows[0][6],
+            "Field delimiter ',' found while expecting record delimiter ';'"
+        );
+        for (options, code) in [
+            ("RECORD_DELIMITER = ','", "001019"),
+            ("FIELD_DELIMITER = '#' RECORD_DELIMITER = '#$'", "001118"),
+            ("RECORD_DELIMITER = ''", "001008"),
+            ("RECORD_DELIMITER = '123456789012345678901'", "001008"),
+        ] {
+            assert_eq!(f.error(&copy(options)).code, code, "{options}");
+        }
+        for sql in [
+            "COPY INTO t FROM @s FILE_FORMAT = (RECORD_DELIMITER = ';') \
+             VALIDATION_MODE = RETURN_ERRORS",
+            "COPY INTO @s/x/ FROM t FILE_FORMAT = (RECORD_DELIMITER = ';')",
+        ] {
+            assert_eq!(f.error(sql).code, "SNOWMOCK-0001", "{sql}");
+        }
+        // Also from a named file format.
+        f.run("CREATE FILE FORMAT semi TYPE = CSV RECORD_DELIMITER = ';'");
+        let rows =
+            f.texts("COPY INTO t FROM @s FILE_FORMAT = semi FORCE = TRUE ON_ERROR = CONTINUE");
+        assert_eq!(rows[0][2..4], ["3", "2"]);
     }
 
     /// A Parquet file with the columns `id`, `Name` and `extra`.
