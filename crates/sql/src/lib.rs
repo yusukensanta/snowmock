@@ -38,6 +38,7 @@ mod ddl;
 mod ddl_text;
 mod default_value;
 mod describe_type;
+mod distinct_order;
 mod dml;
 mod dml_errors;
 mod double_dot;
