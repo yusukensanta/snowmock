@@ -46,14 +46,14 @@ struct Entry {
     ended_at: Timestamp,
     size: usize,
     /// `None` for one that failed.
-    result: Option<Arc<Rows>>,
+    result: Option<Arc<Stored>>,
 }
 
 #[derive(Debug)]
-pub(crate) struct Rows {
-    pub kind: StatementKind,
-    pub columns: Vec<Column>,
-    pub rows: Vec<Vec<Value>>,
+pub(crate) struct Stored {
+    pub(crate) kind: StatementKind,
+    pub(crate) columns: Vec<Column>,
+    pub(crate) rows: Vec<Vec<Value>>,
 }
 
 #[derive(Debug, Default)]
@@ -146,7 +146,7 @@ impl Kept {
                 };
                 let (columns, rows) = (columns.clone(), rows.clone());
                 let kind = *kind;
-                let kept = Rows {
+                let kept = Stored {
                     kind,
                     columns,
                     rows,
@@ -218,7 +218,7 @@ impl History<'_> {
     /// # Errors
     /// `000709` for an unknown query and another user's, `000711` for one that
     /// failed; `SNOWMOCK-0001` for a result that isn't kept.
-    pub(crate) fn rows(&self, id: Option<&str>, now: Timestamp) -> SfResult<Arc<Rows>> {
+    pub(crate) fn rows(&self, id: Option<&str>, now: Timestamp) -> SfResult<Arc<Stored>> {
         let unknown = || {
             let id = id.unwrap_or("NULL");
             SfError::new("000709", "02000", format!("Statement {id} not found"))
@@ -252,7 +252,7 @@ pub(crate) struct Reader<'a> {
     history: History<'a>,
     now: Timestamp,
     /// By the name of the table that is to hold each.
-    found: Mutex<Vec<([String; 3], Arc<Rows>)>>,
+    found: Mutex<Vec<([String; 3], Arc<Stored>)>>,
 }
 
 impl Results for Reader<'_> {
