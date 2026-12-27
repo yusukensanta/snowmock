@@ -295,15 +295,41 @@ fn what_snowmock_cannot_clone_in_a_schema_is_refused() {
         assert_eq!(s.code(sql), "SNOWMOCK-0001", "{sql}");
     }
     assert_eq!(s.code("create schema d.b clone"), "001003");
-    s.run("create temporary table d.a.tmp (a int)");
-    assert_eq!(s.code("create schema d.b clone d.a"), "SNOWMOCK-0001");
-    s.run("drop table d.a.tmp");
     s.run("create task d.a.job as select 1");
     assert_eq!(s.code("create schema d.b clone d.a"), "SNOWMOCK-0001");
     assert_eq!(s.code("create database e clone d"), "SNOWMOCK-0001");
     assert_eq!(s.cells("show schemas in database d", &["name"]).len(), 3);
     s.run("create schema clone");
     assert_eq!(s.rows("select current_schema()"), ["CLONE"]);
+}
+
+/// Recorded: temporary tables, stages and file formats stay behind, and what a
+/// temporary one hides is cloned.
+#[test]
+fn temporary_objects_stay_behind() {
+    let s = source();
+    s.run("grant select on table d.a.p to role r");
+    s.run("create temporary table d.a.tmp (a int)");
+    s.run("create temporary table d.a.p (own int)");
+    s.run("create temporary stage d.a.tmp_stage");
+    s.run("create temporary file format d.a.tmp_format type = csv");
+    s.run("create file format d.a.kept_format type = csv");
+    s.run("create temporary file format d.a.kept_format type = json");
+    s.run("create schema d.b clone d.a");
+    assert_eq!(s.code("select * from d.b.tmp"), "002003");
+    assert_eq!(s.code("select own from d.b.p"), "000904");
+    let grants = s.cells("show grants on table d.b.p", &["privilege", "grantee_name"]);
+    assert!(grants.contains(&"SELECT|R".to_string()), "{grants:?}");
+    assert_eq!(
+        s.cells("show file formats in schema d.b", &["name"]),
+        ["FF", "KEPT_FORMAT"]
+    );
+    let options = s.cells("desc file format d.b.kept_format", &["property", "value"]);
+    assert!(options.contains(&"type|CSV".to_string()), "{options:?}");
+    let stages = s.cells("show stages in schema d.b", &["name"]);
+    assert!(!stages.contains(&"TMP_STAGE".to_string()), "{stages:?}");
+    // The source keeps its own.
+    assert_eq!(s.rows("select count(*) from d.a.p"), ["0"]);
 }
 
 /// A table is found again by the time it was made, so the tables of one clone

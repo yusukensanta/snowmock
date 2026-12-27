@@ -157,7 +157,7 @@ impl CatalogExec<'_> {
             return Err(transient_source());
         }
         let contents = vec![self.contents(source)?];
-        let grants = self.store.grants()?;
+        let grants = self.store.permanent_grants()?;
         let moved = Moved {
             from: (&from_database, Some(&from)),
             to: (&database, Some(&name)),
@@ -206,7 +206,7 @@ impl CatalogExec<'_> {
         for schema in self.store.schemas(Some(from))? {
             contents.push(self.contents(schema)?);
         }
-        let grants = self.store.grants()?;
+        let grants = self.store.permanent_grants()?;
         let moved = Moved {
             from: (from, None),
             to: (name, None),
@@ -254,14 +254,22 @@ impl CatalogExec<'_> {
     /// `SNOWMOCK-0001` for what can't be cloned.
     fn contents(&self, schema: Schema) -> SfResult<Contents> {
         let (database, name) = (schema.database.clone(), schema.name.clone());
+        // Temporary tables stay behind; the permanent tables that they hide
+        // are cloned (recorded).
         let mut tables = Vec::new();
         for mut table in self.store.tables(Some(&database), Some(&name))? {
             if table.kind == TableKind::Temporary {
-                return Err(refused("a schema with a temporary table"));
+                continue;
             }
             constraint::drop_dead(self.store, &mut table)?;
             let parts = self.store.partitions((&database, &name, &table.name))?;
             tables.push((table, parts));
+        }
+        for (mut table, parts) in self.store.hidden_tables(&database)? {
+            if table.schema == name {
+                constraint::drop_dead(self.store, &mut table)?;
+                tables.push((table, parts));
+            }
         }
         let mut objects: BTreeMap<ObjectKey, CatalogObject> = BTreeMap::new();
         for ty in OBJECT_TYPES.iter().filter(|t| t.scope == Scope::Schema) {
@@ -269,9 +277,9 @@ impl CatalogExec<'_> {
                 .store
                 .objects(ty.storage_name(), Some(&database), Some(&name))?;
             for mut object in found {
-                // A temporary view stays behind; what it hides is cloned
-                // (recorded).
-                if ty.storage_name() == "VIEW" && is_temporary("VIEW", &object.properties) {
+                // A temporary view, stage or file format stays behind; what
+                // it hides is cloned (recorded).
+                if is_temporary(ty.storage_name(), &object.properties) {
                     match self.store.permanent_object(&object.key)? {
                         Some(permanent) => object = permanent,
                         None => continue,
