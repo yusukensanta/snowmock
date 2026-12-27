@@ -74,7 +74,7 @@ References: [CREATE DATABASE](https://docs.snowflake.com/en/sql-reference/sql/cr
 
 A database, a schema and a table can each have a value, set by `CREATE` or by `ALTER … SET | UNSET`. One without has that of what it is in, and 1 where nothing says so; a transient or temporary object inherits 1 at most. The value is looked up when it is shown (`snowmock_catalog::retention`), so a table follows its schema (#1011).
 
-Recorded 2026-12-27, for schemas and tables:
+Recorded 2026-12-27, for schemas and tables (`SHOW`, `ALTER`, the errors, `UNDROP`, `GET_DDL`):
 
 - `SHOW SCHEMAS` and `SHOW TABLES` show the value that applies; `INFORMATION_SCHEMA.TABLES` shows 0 for a temporary table, whatever it has.
 - More than 90 is `001048`. A value that is no whole number of days, or more than 1 for a transient object, is `001008`.

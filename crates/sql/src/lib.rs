@@ -1048,13 +1048,10 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
         }
         return Ok(compiled);
     }
-    if let Some(compiled) = alter_retention::compile(sql) {
-        return compiled;
-    }
     if let Some(rest) = describe_type::take(sql) {
         return compile(&rest?);
     }
-    if let Some(compiled) = without_parser(sql) {
+    if let Some(compiled) = alter_retention::compile(sql).or_else(|| without_parser(sql)) {
         // The query of an unload is read apart from the others (#790).
         if matches!(compiled, Ok(Compiled::Unload(_))) {
             dml_errors::Tokens::check_null_treatment(sql)?;

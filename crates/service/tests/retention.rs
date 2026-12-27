@@ -226,3 +226,33 @@ fn a_clone_keeps_what_its_source_had_set() {
     };
     assert_eq!((of("c"), of("t")), ("C=6".to_string(), "T=1".to_string()));
 }
+
+/// The session's own tables go by what their schema says now.
+#[test]
+fn a_temporary_table_follows_its_schema_as_it_is_now() {
+    let s = Session::new();
+    s.run("alter schema d.s set data_retention_time_in_days = 0");
+    s.run("create temporary table d.s.p (a int)");
+    s.run("alter schema d.s set data_retention_time_in_days = 1");
+    s.run("drop table d.s.p");
+    s.run("undrop table d.s.p");
+    s.run("alter schema d.s set data_retention_time_in_days = 0");
+    s.run("drop table d.s.p");
+    assert_eq!(s.error("undrop table d.s.p").0, "090025");
+}
+
+#[test]
+fn an_alter_takes_nothing_behind_its_value() {
+    let s = Session::new();
+    s.run("create table d.s.t (a int)");
+    for sql in [
+        "alter schema d.s set data_retention_time_in_days = 1; drop table d.s.t",
+        "alter schema d.s set data_retention_time_in_days = 1 0",
+        "alter schema d.s unset data_retention_time_in_days; drop table d.s.t",
+    ] {
+        assert_ne!(s.error(sql).0, "ok", "{sql}");
+    }
+    assert_eq!((s.schema().as_str(), s.tables().as_str()), ("S=1", "T=1"));
+    s.run("alter schema d.s set data_retention_time_in_days = 2;");
+    assert_eq!(s.schema(), "S=2");
+}

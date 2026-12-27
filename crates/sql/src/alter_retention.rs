@@ -18,40 +18,42 @@ pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
     if !parser.parse_keyword(Keyword::ALTER) {
         return None;
     }
-    let schema = match parser.parse_one_of_keywords(&[Keyword::DATABASE, Keyword::SCHEMA])? {
-        Keyword::SCHEMA => true,
-        _ => false,
-    };
+    let keyword = parser.parse_one_of_keywords(&[Keyword::DATABASE, Keyword::SCHEMA])?;
+    let schema = matches!(keyword, Keyword::SCHEMA);
     let if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
     let name = parser.parse_object_name(false).ok()?;
-    let set = match parser.parse_one_of_keywords(&[Keyword::SET, Keyword::UNSET])? {
-        Keyword::SET => true,
-        _ => false,
-    };
+    let keyword = parser.parse_one_of_keywords(&[Keyword::SET, Keyword::UNSET])?;
+    let set = matches!(keyword, Keyword::SET);
     let is_parameter = matches!(parser.next_token().token, Token::Word(w)
         if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(PARAMETER));
     if !is_parameter || (set && !parser.consume_token(&Token::Eq)) {
         return None;
     }
-    // The value as written, to the end of the statement.
-    let mut value = String::new();
-    loop {
+    let days = if set {
+        // One token, with a sign perhaps.
+        let mut value = String::new();
+        if parser.consume_token(&Token::Minus) {
+            value.push('-');
+        }
         match parser.next_token().token {
-            Token::EOF | Token::SemiColon => break,
+            Token::EOF | Token::SemiColon => return None,
             token => value.push_str(&token.to_string()),
         }
-    }
-    let days = if set {
-        match value.parse() {
-            Ok(days) => Some(days),
-            // More than a value: another property behind it.
-            Err(_) if !is_one_value(&value) => return Some(Err(other_properties())),
-            Err(_) => return Some(Err(invalid(&value))),
-        }
-    } else if value.is_empty() {
-        None
+        Some(value)
     } else {
-        return Some(Err(other_properties()));
+        None
+    };
+    // Then the end. More statements, or other text, are the parser's to refuse.
+    match parser.next_token().token {
+        Token::EOF => {}
+        Token::SemiColon if parser.peek_token().token == Token::EOF => {}
+        Token::Word(_) | Token::Comma => return Some(Err(other_properties())),
+        _ => return None,
+    }
+    let days = match days.map(|value| value.parse().map_err(|_| invalid(&value))) {
+        Some(Err(error)) => return Some(Err(error)),
+        Some(Ok(days)) => Some(days),
+        None => None,
     };
     let parts = if schema { 2 } else { 1 };
     Some(obj_name(&name, parts).map(|name| Compiled::SetRetention {
@@ -60,13 +62,6 @@ pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
         if_exists,
         days,
     }))
-}
-
-/// Whether `text` is one constant: a number with its sign, or a string.
-fn is_one_value(text: &str) -> bool {
-    let number = text.strip_prefix(['-', '+']).unwrap_or(text);
-    number.parse::<f64>().is_ok()
-        || (text.len() >= 2 && text.starts_with('\'') && text.ends_with('\''))
 }
 
 fn other_properties() -> SfError {

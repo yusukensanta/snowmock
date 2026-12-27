@@ -306,7 +306,7 @@ fn databases(store: &dyn MetadataStore) -> SfResult<Vec<Row>> {
                 .yes_no("IS_TRANSIENT", d.transient)
                 .comment(d.comment.as_deref())
                 .at("CREATED", d.created_on)
-                // No statement changes a database here.
+                // When it was made: a change of it is not kept.
                 .at("LAST_ALTERED", d.created_on)
                 .count("RETENTION_TIME", i128::from(retention::of_database(d)))
                 // The only kind of database here, owned by a role.
