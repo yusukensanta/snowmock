@@ -7,7 +7,6 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::Arc;
 
 use axum::Json;
 use axum::body::Bytes;
@@ -16,7 +15,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 use snowmock_core::{SfError, SfResult, Value as Cell};
-use snowmock_service::{QueryError, QueryOutcome, Service};
+use snowmock_service::{QueryError, QueryOutcome};
 
 use crate::routes::{AppState, session_token};
 
@@ -457,13 +456,13 @@ fn not_found(path: &str) -> Response {
 }
 
 /// Runs one statement on a blocking thread.
-async fn run(
-    service: Arc<Service>,
-    token: String,
-    sql: String,
-) -> Result<QueryOutcome, QueryError> {
+async fn run(state: AppState, token: String, sql: String) -> Result<QueryOutcome, QueryError> {
+    let open = state.open.statement(&sql);
     let done = tokio::task::spawn_blocking(move || {
-        service.execute_request(&token, &sql, &BTreeMap::new(), None, false, &[])
+        let _open = open;
+        state
+            .service
+            .execute_request(&token, &sql, &BTreeMap::new(), None, false, &[])
     });
     done.await
         .unwrap_or_else(|e| Err(SfError::internal(format!("statement task failed: {e}")).into()))
@@ -505,7 +504,7 @@ pub(crate) async fn get(
         Resource::Collection(kind, above) => (listing(*kind, above), None),
         Resource::Database(name) => (listing(Kind::Database, &[]), Some(name)),
     };
-    let out = match run(state.service, token, sql).await {
+    let out = match run(state, token, sql).await {
         Ok(out) => out,
         Err(e) => return failure(&e.error, e.query_id.as_deref()),
     };
@@ -563,7 +562,7 @@ pub(crate) async fn post(
         Ok(sql) => sql,
         Err(e) => return failure(&e, None),
     };
-    match run(state.service, token, sql).await {
+    match run(state, token, sql).await {
         Ok(out) => {
             let status = out.rows.first().and_then(|row| row.first()).and_then(text);
             Json(json!({"status": status})).into_response()

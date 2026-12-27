@@ -47,6 +47,7 @@ use datafusion::logical_expr::{
 use snowmock_core::SfError;
 
 use crate::date_trunc::local;
+use crate::instants::ltz_type;
 use crate::now::SCALE;
 use crate::{detect, ltz};
 
@@ -76,13 +77,9 @@ pub(crate) fn struct_type() -> DataType {
     DataType::Struct(fields())
 }
 
-fn fields() -> Fields {
+pub(crate) fn fields() -> Fields {
     Fields::from(vec![
-        Field::new(
-            INSTANT,
-            DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from("UTC"))),
-            true,
-        ),
+        Field::new(INSTANT, ltz_type(), true),
         Field::new(OFFSET, DataType::Int16, true),
     ])
 }
@@ -167,7 +164,11 @@ pub(crate) fn zoned_wall(wall: i128, tz: Tz, string: bool) -> Option<(i64, i16)>
     let at = ltz::from_wall(wall, tz, string)?;
     // For a time the clock skips, a string keeps its wall clock and the offset
     // after the change; another value moves to the time after it.
-    let shown = if string { wall } else { local(at, Some(&tz))? };
+    let shown = if string {
+        wall
+    } else {
+        local(at.into(), Some(&tz))?
+    };
     // Whole minutes, so the wall clock is kept where the zone had seconds.
     let offset = (shown - i128::from(at)) / MINUTE;
     let instant = shown - offset * MINUTE;
@@ -176,7 +177,7 @@ pub(crate) fn zoned_wall(wall: i128, tz: Tz, string: bool) -> Option<(i64, i16)>
 
 /// The zone's offset at an instant, in minutes.
 fn offset_at(instant: i64, tz: Tz) -> Option<i16> {
-    let offset = local(instant, Some(&tz))? - i128::from(instant);
+    let offset = local(instant.into(), Some(&tz))? - i128::from(instant);
     i16::try_from(offset / MINUTE).ok()
 }
 

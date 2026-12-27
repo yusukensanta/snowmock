@@ -34,13 +34,13 @@
 
 use crate::typing::TypeOf as _;
 use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use arrow::array::timezone::Tz;
 use arrow::array::{Array, ArrayRef, AsArray};
 use arrow::datatypes::{
-    DataType, Date32Type, Field, FieldRef, Int16Type, Time64NanosecondType, TimeUnit,
-    TimestampNanosecondType, TimestampSecondType,
+    DataType, Date32Type, Field, FieldRef, Time64NanosecondType, TimeUnit, TimestampSecondType,
 };
 use arrow::temporal_conversions::as_datetime_with_timezone;
 use datafusion::common::metadata::FieldMetadata;
@@ -54,8 +54,9 @@ use datafusion::logical_expr::{
 };
 use snowmock_core::SfError;
 
+use crate::instants::{self, Stamp, at_offset};
+use crate::ltz;
 use crate::now::{NTZ_SCALE, SCALE};
-use crate::timestamp_tz::{self, is_timestamp_tz};
 use crate::week::{arity_error, type_error};
 
 const NAME: &str = "snowmock_trunc_part";
@@ -224,19 +225,26 @@ fn cut_days(days: i32, part: Part, week_start: u8) -> Option<i32> {
     i32::try_from(cut_day(i64::from(days), part, week_start)).ok()
 }
 
-/// How far the wall clock in `tz` is ahead of UTC at `instant`, in nanoseconds.
+/// The instants that have a wall clock in every zone, in seconds from 1970: a day
+/// less at each end than the calendar has, which knows the zones and panics for a
+/// wall clock past its own ends (the years -262143 and 262142).
+const HAS_WALL_CLOCK: RangeInclusive<i64> = -8_334_601_142_400..=8_210_266_790_399;
+
+/// How far the wall clock in `tz` is ahead of UTC at `instant`, in nanoseconds;
+/// `None` for an instant outside [`HAS_WALL_CLOCK`].
 fn offset(instant: i128, tz: Tz) -> Option<i128> {
-    // Offsets are whole seconds and change on one, and seconds cover any
-    // instant asked for here.
+    // Offsets are whole seconds and change on one.
     let secs = i64::try_from(instant.div_euclid(1_000_000_000)).ok()?;
+    if !HAS_WALL_CLOCK.contains(&secs) {
+        return None;
+    }
     let wall = as_datetime_with_timezone::<TimestampSecondType>(secs, tz)?.naive_local();
     Some(i128::from(wall.and_utc().timestamp() - secs) * 1_000_000_000)
 }
 
 /// The wall-clock time of an instant, as nanoseconds since the epoch in `tz`
 /// (UTC for a `TIMESTAMP_NTZ`, whose value is its wall clock).
-pub(crate) fn local(ns: i64, tz: Option<&Tz>) -> Option<i128> {
-    let ns = i128::from(ns);
+pub(crate) fn local(ns: i128, tz: Option<&Tz>) -> Option<i128> {
     match tz {
         Some(tz) => Some(ns + offset(ns, *tz)?),
         None => Some(ns),
@@ -256,36 +264,16 @@ pub(crate) fn instant(wall: i128, tz: Option<&Tz>) -> Option<i128> {
         .or(Some(wall - before))
 }
 
-/// A timestamp (nanoseconds since the epoch) cut to `part` in `tz`; `None`
-/// when the result is outside the range of nanoseconds.
-fn cut_timestamp(ns: i64, part: Part, tz: Option<&Tz>, week_start: u8) -> Option<i64> {
-    let wall = cut_wall(local(ns, tz)?, part, week_start)?;
-    i64::try_from(instant(wall, tz)?).ok()
+/// A timestamp (nanoseconds since the epoch) cut to `part` in `tz`.
+fn cut_timestamp(ns: i128, part: Part, tz: Option<&Tz>, week_start: u8) -> Option<i128> {
+    instant(cut_wall(local(ns, tz)?, part, week_start)?, tz)
 }
 
-/// `TIMESTAMP_TZ` values cut by the wall clocks of their offsets, which stay.
-fn cut_tz(array: &ArrayRef, part: Part, week_start: u8) -> Result<ArrayRef> {
-    let parts = array.as_struct();
-    let instants = parts.column(0).as_primitive::<TimestampNanosecondType>();
-    let offsets = parts.column(1).as_primitive::<Int16Type>();
-    let mut out = Vec::with_capacity(array.len());
-    let mut kept = Vec::with_capacity(array.len());
-    for i in 0..array.len() {
-        let value = (array.is_valid(i) && instants.is_valid(i))
-            .then(|| (instants.value(i), offsets.value(i)));
-        out.push(
-            value
-                .map(|(instant, offset)| {
-                    let offset = i128::from(offset) * 60_000_000_000;
-                    cut_wall(i128::from(instant) + offset, part, week_start)
-                        .and_then(|wall| i64::try_from(wall - offset).ok())
-                        .ok_or_else(out_of_range)
-                })
-                .transpose()?,
-        );
-        kept.push(value.map(|(_, offset)| offset));
-    }
-    timestamp_tz::column(out, kept)
+/// A `TIMESTAMP_TZ` cut by the wall clock of its offset, which stays.
+fn cut_tz((at, minutes): (i128, i16), part: Part, week_start: u8) -> Option<(i128, i16)> {
+    let wall = at_offset(at, minutes);
+    let cut = cut_wall(wall, part, week_start)?;
+    Some((at + cut - wall, minutes))
 }
 
 /// A `TIME` (nanoseconds since midnight) cut to `part`, which is under a day.
@@ -309,10 +297,11 @@ impl Kind {
         match ty {
             DataType::Date32 => Some(Self::Date),
             DataType::Time64(TimeUnit::Nanosecond) => Some(Self::Time),
-            DataType::Timestamp(TimeUnit::Nanosecond, None) => Some(Self::Ntz),
-            DataType::Timestamp(TimeUnit::Nanosecond, Some(_)) => Some(Self::Ltz),
-            ty if is_timestamp_tz(ty) => Some(Self::Tz),
-            _ => None,
+            ty => Stamp::of(ty).map(|stamp| match stamp {
+                Stamp::Ntz => Self::Ntz,
+                Stamp::Ltz => Self::Ltz,
+                Stamp::Tz => Self::Tz,
+            }),
         }
     }
 }
@@ -495,26 +484,24 @@ impl ScalarUDFImpl for TruncPart {
                         cut_time(v, part).ok_or_else(out_of_range)
                     })?,
             ),
-            DataType::Timestamp(TimeUnit::Nanosecond, zone) => {
-                let tz: Option<Tz> = zone
-                    .as_ref()
-                    .map(|_| {
-                        self.time_zone
-                            .parse()
-                            .map_err(|e| DataFusionError::Internal(format!("{e}")))
-                    })
-                    .transpose()?;
-                let cut = array
-                    .as_primitive::<TimestampNanosecondType>()
-                    .try_unary::<_, TimestampNanosecondType, _>(|v| {
+            ty => match Stamp::of(ty) {
+                Some(Stamp::Tz) => {
+                    let cut = |v| cut_tz(v, part, self.week_start).ok_or_else(out_of_range);
+                    let out = instants::zoned(&array)?.map(|v| v.map(cut).transpose());
+                    instants::zoned_column(out, out_of_range)?
+                }
+                Some(stamp) => {
+                    let ltz = stamp == Stamp::Ltz;
+                    let tz = ltz.then(|| ltz::zone(&self.time_zone)).transpose()?;
+                    let cut = |v| {
                         cut_timestamp(v, part, tz.as_ref(), self.week_start)
                             .ok_or_else(out_of_range)
-                    })?
-                    .with_timezone_opt(zone.clone());
-                Arc::new(cut)
-            }
-            ty if is_timestamp_tz(ty) => cut_tz(&array, part, self.week_start)?,
-            other => return internal_err!("{NAME} takes a date, time or timestamp, not {other}"),
+                    };
+                    let out = instants::values(&array)?.map(|v| v.map(cut).transpose());
+                    instants::column(ltz, out, out_of_range)?
+                }
+                None => return internal_err!("{NAME} takes a date, time or timestamp, not {ty}"),
+            },
         };
         Ok(match value {
             ColumnarValue::Scalar(_) => {
@@ -533,6 +520,32 @@ mod tests {
 
     const T0: snowmock_core::Timestamp =
         snowmock_core::Timestamp::from_micros(1_709_296_496_789_012);
+
+    #[test]
+    fn wall_clocks_end_a_day_before_the_calendar() {
+        use arrow::temporal_conversions::as_datetime;
+
+        const DAY: i64 = 86_400;
+        let shown = |secs| {
+            as_datetime::<TimestampSecondType>(secs)
+                .unwrap()
+                .to_string()
+        };
+        let (first, last) = HAS_WALL_CLOCK.into_inner();
+        assert_eq!(shown(first - DAY), "-262143-01-01 00:00:00");
+        assert_eq!(shown(last + DAY), "+262142-12-31 23:59:59");
+        for zone in ["Pacific/Kiritimati", "Pacific/Apia", "Asia/Tokyo", "UTC"] {
+            let tz: Tz = zone.parse().unwrap();
+            for secs in [first, last] {
+                let at = i128::from(secs) * 1_000_000_000;
+                assert!(local(at, Some(&tz)).is_some(), "{zone} {secs}");
+            }
+            for secs in [first - 1, last + 1] {
+                let at = i128::from(secs) * 1_000_000_000;
+                assert_eq!(local(at, Some(&tz)), None, "{zone} {secs}");
+            }
+        }
+    }
 
     fn engine() -> crate::Engine {
         crate::Engine::new(snowmock_storage::PartitionStore::in_memory())

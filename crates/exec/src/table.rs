@@ -234,7 +234,11 @@ fn instants(schema: &SchemaRef) -> SchemaRef {
     }
     let fields = schema.fields().iter().map(|f| {
         if is_timestamp_tz(f.data_type()) {
-            Arc::new(f.as_ref().clone().with_data_type(ltz::ltz_type()))
+            Arc::new(
+                f.as_ref()
+                    .clone()
+                    .with_data_type(crate::instants::ltz_type()),
+            )
         } else {
             Arc::clone(f)
         }

@@ -37,6 +37,13 @@ pub struct Config {
     #[arg(long, env = "SNOWMOCK_LOG_FORMAT", value_enum, default_value_t = LogFormat::Json)]
     pub log_format: LogFormat,
 
+    /// Seconds to wait for open statements on Ctrl-C or SIGTERM. Those that run longer
+    /// are cut off. An `INSERT`, `UPDATE`, `DELETE` or `MERGE` on one table then changed
+    /// nothing; one that writes in several steps, such as a script, `COPY INTO` or a
+    /// `CLONE` of a database, can be half done.
+    #[arg(long, env = "SNOWMOCK_SHUTDOWN_WAIT", default_value_t = 8)]
+    pub shutdown_wait: u64,
+
     /// Probe `/healthz` on `--port` and exit 0 if healthy (for container health checks).
     #[arg(long)]
     pub healthcheck: bool,
@@ -59,6 +66,8 @@ mod tests {
     fn defaults_and_flags() {
         let cfg = Config::try_parse_from(["snowmock"]).unwrap();
         assert_eq!(cfg.port, 8080);
+        // Less than the 10 seconds after which `docker stop` kills a container.
+        assert_eq!(cfg.shutdown_wait, 8);
         let cfg = Config::try_parse_from(["snowmock", "--port", "9999"]).unwrap();
         assert_eq!(cfg.addr().port(), 9999);
         // A flag that changed nothing (#856).

@@ -91,6 +91,30 @@ fn the_search_path() {
     check(&s, "select current_schemas()", r#"["D.S"]"#);
 }
 
+/// A schema whose name needs quotes has them in the search path, and a quote in
+/// it isn't doubled (recorded 2026-12-27).
+#[test]
+fn the_search_path_quotes_a_schema_that_needs_it() {
+    let s = session();
+    run(&s, "create database d");
+    run(&s, "use database d");
+    for (name, shown) in [
+        ("\"lower\"", r#"\"lower\""#),
+        ("\"Mixed Case\"", r#"\"Mixed Case\""#),
+        ("\"UPPER\"", "UPPER"),
+        ("\"with.dot\"", r#"\"with.dot\""#),
+        ("\"with\"\"quote\"", r#"\"with\"quote\""#),
+        ("\"é\"", r#"\"é\""#),
+        ("\"A$B\"", "A$B"),
+        ("\"SELECT\"", "SELECT"),
+    ] {
+        run(&s, &format!("create schema {name}"));
+        run(&s, &format!("use schema {name}"));
+        let path = format!(r#"["D.{shown}", "D.PUBLIC"]"#);
+        check(&s, "select current_schemas()", &path);
+    }
+}
+
 #[test]
 fn roles_of_the_session() {
     let s = session();

@@ -33,7 +33,8 @@ use datafusion::logical_expr::{
 };
 
 use crate::format_funcs::{self, scale_of};
-use crate::ltz::{input_schema, keys_as_positions, ltz_type, map_named, positions_as_keys};
+use crate::instants::ltz_type;
+use crate::ltz::{input_schema, keys_as_positions, map_named, positions_as_keys};
 use crate::outer_refs;
 use crate::timestamp_tz::{self, is_timestamp_tz};
 use crate::variant;

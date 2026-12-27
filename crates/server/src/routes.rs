@@ -22,12 +22,14 @@ use snowmock_protocol::query::{QueryQuery, QueryRequest};
 use snowmock_service::{Credentials, QueryStatus, RequestedContext, Service, Transfer};
 
 use crate::client::{Client, PeerAddress};
+use crate::open::Open;
 use crate::wire;
 
 /// Shared state for all handlers.
 #[derive(Debug, Clone)]
 pub(crate) struct AppState {
     pub(crate) service: Arc<Service>,
+    pub(crate) open: Open,
 }
 
 fn error_response(client: Client, err: &SfError, query_id: Option<String>) -> Response {
@@ -177,7 +179,9 @@ pub(crate) async fn query(
     let describe_only = req.describe_only;
     let sent: Vec<_> = req.parameters.into_iter().collect();
     let parameters = wire::parameter_texts(&sent);
+    let open = state.open.statement(&sql);
     let outcome = tokio::task::spawn_blocking(move || {
+        let _open = open;
         // A describe-only request has no use for staged binds.
         let staged = req.bind_stage.filter(|_| !describe_only);
         let binds = if staged.is_some() {
@@ -345,7 +349,13 @@ pub(crate) async fn session(
     };
     // It waits for a running statement, and removes files.
     let service = state.service.clone();
-    let closed = tokio::task::spawn_blocking(move || service.close(&token)).await;
+    // Its open transaction is undone.
+    let open = state.open.statement("ROLLBACK");
+    let closed = tokio::task::spawn_blocking(move || {
+        let _open = open;
+        service.close(&token)
+    })
+    .await;
     match closed.unwrap_or_else(|e| Err(SfError::internal(format!("closing a session: {e}")))) {
         Ok(()) => Json(Envelope::empty_ok()).into_response(),
         Err(e) => error_response(client, &e, None),

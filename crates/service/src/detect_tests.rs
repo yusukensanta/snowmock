@@ -501,3 +501,41 @@ fn a_cast_to_uuid_is_refused() {
         assert!(e.message.contains("the type UUID"), "{sql}: {}", e.message);
     }
 }
+
+/// The calendar of the zones ends in the year 262142, and at the ends of the
+/// engine's range the offset of the zone can bring a result back into it.
+#[test]
+fn days_added_to_an_instant_near_the_ends() {
+    let s = session();
+    for (zone, part, amount, from) in [
+        ("Asia/Tokyo", "day", 95_026_236, "1970-01-01 23:30:00 +0000"),
+        (
+            "America/Los_Angeles",
+            "day",
+            -96_465_292,
+            "1970-01-01 00:30:00 +0000",
+        ),
+        (
+            "Pacific/Apia",
+            "month",
+            3_122_075,
+            "1970-01-30 23:30:00 -1100",
+        ),
+        ("UTC", "week", 20_000, "1970-01-01 00:00:00 +0000"),
+    ] {
+        rows(&s, &format!("alter session set timezone = '{zone}'")).unwrap();
+        let sql = format!("select dateadd({part}, {amount}, '{from}'::timestamp_ltz)");
+        let e = rows(&s, &sql).unwrap_err();
+        assert_eq!(e.code, "SNOWMOCK-0001", "{sql}: {}", e.message);
+    }
+    // A `DATE` in those years has its midnight in the zone.
+    rows(&s, "alter session set timezone = 'Asia/Tokyo'").unwrap();
+    for (years, days) in [(260_142, "-95006300"), (-263_000, "96067392")] {
+        let date = format!("dateadd(year, {years}, '2000-06-01'::date)");
+        let sql = format!("select datediff(day, {date}, '2024-01-01 12:00:00'::timestamp_ltz)");
+        assert_eq!(rows(&s, &sql).unwrap(), [days]);
+    }
+    rows(&s, "alter session set timezone = 'Pacific/Apia'").unwrap();
+    let sql = "select dateadd(day, 95795, '2000-01-01 12:00:00 +0000'::timestamp_ltz)::varchar";
+    assert_eq!(rows(&s, sql).unwrap(), ["2262-04-12 01:00:00.000 +1300"]);
+}

@@ -77,6 +77,11 @@ fn hundreds_of_terms_are_planned_in_seconds() {
         format!("select {} from t", chain("a", " - ", 990)),
         format!("select a from t where {} > 0", chain("a", " + ", 990)),
         format!("select {} from t", chain("a::float", " + ", 800)),
+        format!("select {} from t", chain("s || a || n", " || ", 300)),
+        format!(
+            "select {0}, count(*) from t group by {0}",
+            chain("a || '-'", " || ", 300)
+        ),
         format!(
             "select a from t where {} > 0",
             chain("n::float", " * ", 800)
@@ -252,4 +257,32 @@ fn a_long_chain_that_can_fail_is_guarded() {
         };
         assert_eq!(session.run(&sql), expected, "{sql}");
     }
+}
+
+/// Parts of a `||` that aren't strings, recorded on Snowflake 2026-12-27 (#398).
+#[test]
+fn other_types_are_joined_as_their_text() {
+    let session = Session::new();
+    for (expr, expected) in [
+        ("7::number(38,0) || 1.5::number(5,2)", "71.50"),
+        ("1 || 2", "12"),
+        ("'x' || 1.50", "x1.5"),
+        ("'x' || true || '2020-01-02'::date", "xtrue2020-01-02"),
+        ("'2020-01-02'::date || 7", "2020-01-027"),
+        (
+            "'x' || '2020-01-02 03:04:05.678'::timestamp_ntz(3)",
+            "x2020-01-02 03:04:05.678",
+        ),
+    ] {
+        let out = session.run(&format!("select {expr}"));
+        assert_eq!(out, format!("[[Text({expected:?})]]"), "{expr}");
+        let ty = session.run(&format!("select system$typeof({expr})"));
+        assert!(ty.contains("VARCHAR(134217728)"), "{expr}: {ty}");
+    }
+    assert_eq!(session.run("select 7 || null"), "[[Null]]");
+    let out = session.run("select 1 || to_binary('41', 'hex')");
+    assert!(out.starts_with("001044 "), "{out}");
+    assert!(out.contains("'||': (NUMBER(1,0), BINARY("), "{out}");
+    let out = session.run("select length(repeat('a', 134217728) || 1::number(38,0))");
+    assert!(out.starts_with("100078 "), "{out}");
 }

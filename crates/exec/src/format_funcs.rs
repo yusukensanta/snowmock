@@ -921,7 +921,7 @@ pub(crate) fn write_typed(value: &Typed, format: &str, scale: u8) -> SfResult<St
 /// The values of `array` to write, with wall clocks in `tz`.
 fn written(array: &ArrayRef, tz: Tz, scale: u8) -> Result<Vec<Option<Written>>> {
     let zoned = |instant: i64| {
-        let wall = local(instant, Some(&tz))?;
+        let wall = local(instant.into(), Some(&tz))?;
         let offset = i32::try_from((wall - i128::from(instant)) / MINUTE).ok()?;
         Some(on_clock(wall, offset, scale))
     };

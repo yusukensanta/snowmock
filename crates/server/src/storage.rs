@@ -145,7 +145,12 @@ pub(crate) async fn put(
     let only_new = url_only_new || text(IF_GENERATION_MATCH) == Some("0");
     let service = state.service.clone();
     tracing::info!(key = %key, bytes = body.len(), only_new, "stage upload");
-    match blocking(move || service.stage_put(&key, body.to_vec(), digest, only_new)).await {
+    let open = state.open.statement("PUT");
+    let put = move || {
+        let _open = open;
+        service.stage_put(&key, body.to_vec(), digest, only_new)
+    };
+    match blocking(put).await {
         Ok(Stored::Created) => StatusCode::OK.into_response(),
         Ok(Stored::Exists) if url_only_new => StatusCode::OK.into_response(),
         Ok(Stored::Exists) => StatusCode::PRECONDITION_FAILED.into_response(),
