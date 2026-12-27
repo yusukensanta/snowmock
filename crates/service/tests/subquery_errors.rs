@@ -125,3 +125,138 @@ fn subqueries_fail_with_snowflakes_codes() {
         assert_eq!(error.as_deref(), Some(code), "{sql}");
     }
 }
+
+/// What Snowflake refuses in an `EXISTS` or `IN` that reads the outer row, and what
+/// it runs beside that (recorded 2026-12-27, #846).
+#[test]
+fn a_correlated_exists_or_in_with_a_limit_is_refused() {
+    let (svc, token) = session();
+    let eq = "from b where b.id = a.id";
+    let exists = |query: &str| format!("select id from a where exists ({query})");
+    for sql in [
+        exists(&format!("select 1 {eq} limit 1")),
+        exists(&format!("select 1 {eq} limit 5")),
+        exists(&format!("select top 1 1 {eq}")),
+        exists(&format!("select 1 {eq} fetch first 1 rows only")),
+        exists(&format!("select 1 {eq} limit 1 offset 1")),
+        exists(&format!("select 1 {eq} order by y limit 1")),
+        exists(&format!("select distinct y {eq} limit 1")),
+        exists(&format!("select 1 {eq} group by y limit 1")),
+        exists(&format!("select 1 {eq} union all select 1 from b limit 1")),
+        exists(&format!("select 1 from (select * {eq} limit 1)")),
+        exists("select 1 from b where b.id > a.id limit 1"),
+        exists(&format!("select max(y) {eq}")),
+        exists(&format!("select count(*) {eq}")),
+        exists(&format!("select max(y) {eq} order by 1")),
+        exists(&format!("select 1 {eq} qualify count(*) over () > 1")),
+        exists(&format!(
+            "select 1 {eq} qualify row_number() over (order by y) = 1"
+        )),
+        exists("select 1 from b where exists (select 1 from b c where c.id = b.id limit 1)"),
+        exists(&format!("select 1 {eq} limit null")),
+        exists(&format!("select * from (select max(y) {eq})")),
+        exists(&format!("with q as (select max(y) m {eq}) select * from q")),
+        exists(&format!("select 1 from (select max(y) m {eq}) q")),
+        exists(&format!("select * from (select 1 {eq} limit 1)")),
+        exists(&format!(
+            "select 1 from (select id, row_number() over (order by y) r {eq}) where r = 1"
+        )),
+        // Whichever of two window functions is filtered.
+        exists(&format!(
+            "select y, row_number() over (order by y) r1, count(*) over (partition by id) r2 \
+             {eq} qualify r1 = 1"
+        )),
+        exists(&format!(
+            "select y, row_number() over (order by y) r1, count(*) over (partition by id) r2 \
+             {eq} qualify r2 = 1"
+        )),
+        // The inner query reads a table of the outer one, not of `a`.
+        exists(
+            "select 1 from b, lateral (select c.y from b c where c.id = b.id limit 1) l \
+             where b.id = a.id",
+        ),
+        exists(
+            "select 1 from b, lateral (select c.y from b c where c.id = b.id \
+             qualify row_number() over (order by c.y) = 1) l where b.id = a.id",
+        ),
+        format!("select id from a where not exists (select 1 {eq} limit 1)"),
+        format!("select id from a where id in (select id {eq} limit 1)"),
+        format!("select id from a where id not in (select id {eq} limit 1)"),
+        format!("select exists (select 1 {eq} limit 1) from a"),
+        format!("select case when exists (select max(y) {eq}) then 1 end from a"),
+    ] {
+        let error = svc.execute(&token, &sql).err().map(|e| e.error.code);
+        assert_eq!(error.as_deref(), Some("002031"), "{sql}");
+    }
+}
+
+/// What runs beside those (#846).
+#[test]
+fn what_stays_out_of_the_outer_row_runs() {
+    let (svc, token) = session();
+    let eq = "from b where b.id = a.id";
+    let exists = |query: &str| format!("select id from a where exists ({query})");
+    // `a` has the ids 1 and 2, `b` rows for 1 only.
+    for sql in [
+        "create view v as select id, y, sum(y) over () s from b",
+        "create view vr as select id, y, row_number() over (order by y) r from b",
+    ] {
+        assert!(svc.execute(&token, sql).is_ok(), "{sql}");
+    }
+    let windowed = "(select id, y, sum(y) over () s from b";
+    for (sql, expected) in [
+        (exists("select 1 from b limit 1"), "1, 2"),
+        (exists(&format!("select 1 {eq}")), "1"),
+        (exists(&format!("select distinct y {eq}")), "1"),
+        (exists(&format!("select 1 {eq} group by y")), "1"),
+        (exists(&format!("select max(y) {eq} group by y")), "1"),
+        (
+            exists(&format!("select max(y) {eq} having count(*) > 0")),
+            "1",
+        ),
+        (exists(&format!("select sum(y) over () {eq}")), "1"),
+        (exists("select 1 from v where v.id = a.id"), "1"),
+        (exists("select 1 from v where v.id = a.id and v.s > 0"), "1"),
+        (
+            exists("select 1 from vr where vr.id = a.id and vr.r > 1"),
+            "1",
+        ),
+        (
+            exists(&format!("select 1 from {windowed}) t where t.id = a.id")),
+            "1",
+        ),
+        (
+            exists(&format!("select 1 from {windowed}) t where a.x > 0")),
+            "1, 2",
+        ),
+        (
+            exists(&format!(
+                "select 1 from {windowed} where b.id = a.id) t where t.y > 0"
+            )),
+            "1",
+        ),
+        (
+            exists("select 1 from (select id from b limit 5) t where t.id = a.id"),
+            "1",
+        ),
+        (
+            exists("select 1 from (select max(id) id from b) t where t.id >= a.id"),
+            "1, 2",
+        ),
+        (
+            format!("select id from a where id in (select max(id) {eq} group by id)"),
+            "1",
+        ),
+        (
+            "select id from a where id in (select id from b order by id limit 5)".to_string(),
+            "1",
+        ),
+        (
+            format!("select id from a where exists (select 1 {eq} limit 0) or id = 2"),
+            "2",
+        ),
+    ] {
+        let sql = format!("{sql} order by 1");
+        assert_eq!(rows(&svc, &token, &sql), expected, "{sql}");
+    }
+}

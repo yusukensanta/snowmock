@@ -7542,12 +7542,12 @@ mod tests {
             let want = want.map(|w| vec![Some(w.to_string())]);
             assert_eq!(strings(&svc, &token, &sql), want, "{sql}");
         }
-        // An aggregate without `GROUP BY` always has a row. `y.m` is only
-        // widened here, to the type of `x.i`.
+        // Snowflake refuses an `EXISTS` over an aggregate without `GROUP BY` (#846).
         for filter in ["y.n::date = x.d", "y.m = x.i"] {
             let sql =
                 format!("select 1 from x where exists (select count(*) from y where {filter})");
-            assert_eq!(rows(&svc, &token, &sql), 4, "{sql}");
+            let error = svc.execute(&token, &sql).err().map(|e| e.error.code);
+            assert_eq!(error.as_deref(), Some("002031"), "{sql}");
         }
     }
 
@@ -7579,7 +7579,6 @@ mod tests {
                 format!("x where (select count(*) {rows}) > 1"),
                 format!("x where exists (select 1 {rows} having count(*) > 1)"),
                 format!("x where 2 in (select count(*) {rows} group by y.k)"),
-                format!("x where exists (select 1 {rows} qualify count(*) over () > 1)"),
                 format!("x, lateral (select count(*) c {rows}) q where q.c > 1"),
                 format!("(select x.id, x.d, (select count(*) {rows}) c from x) x where c > 1"),
             ]);
@@ -7665,13 +7664,9 @@ mod tests {
         for (rest, want) in [
             // A window function above the filter.
             (
-                format!("lx x where exists (select 1 from y where y.n = x.l {first})"),
-                &["1", "2"][..],
-            ),
-            (
                 "lx x where 1 in (select row_number() over (order by y.id) from y where y.n = x.l)"
                     .to_string(),
-                &["1", "2"],
+                &["1", "2"][..],
             ),
             (
                 "lx x where 1 not in \
@@ -7682,12 +7677,6 @@ mod tests {
             (
                 format!("lx x, lateral (select y.id from y where y.n = x.l {first}) q"),
                 &["1", "2"],
-            ),
-            (
-                "x where exists (select 1 from y where y.n::date = x.d \
-                 qualify row_number() over (order by y.id) = 2)"
-                    .to_string(),
-                &["1"],
             ),
             (
                 format!(

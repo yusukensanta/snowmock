@@ -1464,6 +1464,9 @@ impl Plan {
                 "a LATERAL with DISTINCT or GROUP BY whose condition on the outer row is not an =",
             ));
         }
+        if correlated::refused_in_the_outer_row(df.logical_plan()) {
+            return Err(correlated::unsupported());
+        }
         let refused = correlated::is_refused(df.logical_plan());
         let root = df.create_physical_plan().await;
         Ok(Self {
