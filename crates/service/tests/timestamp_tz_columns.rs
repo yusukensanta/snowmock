@@ -398,3 +398,24 @@ fn conditionals_make_other_values_a_timestamp_tz() {
         assert!(s.svc.execute(&s.token, &sql).is_err(), "{expr}");
     }
 }
+
+/// The keys of `ROLLUP`, `CUBE` and `GROUPING SETS` have the scale of the column, as
+/// those of an ordinary `GROUP BY` do (#918).
+#[test]
+fn keys_of_subtotals_keep_their_scale() {
+    let s = Session::new(&[
+        "create table t (id int, tz timestamp_tz(3))",
+        "insert into t values (1, '2024-01-01 00:00:00.5 +01:00')",
+    ]);
+    for by in [
+        "tz",
+        "rollup(tz)",
+        "cube(tz)",
+        "grouping sets ((tz), (id))",
+        "rollup(id, tz)",
+    ] {
+        let sql = format!("select tz, count(*) from t group by {by}");
+        let ty = s.run(&sql).columns[0].ty;
+        assert_eq!(ty, SfType::TimestampTz { scale: 3 }, "{by}");
+    }
+}
