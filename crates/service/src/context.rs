@@ -186,7 +186,8 @@ pub(crate) fn search_path(
         // writes a backslash in a way that is no JSON.
         if !plain(database) || schema.contains(|c: char| c == '\\' || c.is_control()) {
             return Err(SfError::not_supported(
-                "CURRENT_SCHEMAS with a quoted database name, or a backslash in a schema name",
+                "CURRENT_SCHEMAS with a quoted database name, or a backslash or control character \
+                 in a schema name",
             ));
         }
         // Recorded 2026-12-27: a quote in the name isn't doubled.
