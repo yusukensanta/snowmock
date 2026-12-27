@@ -339,6 +339,7 @@ recorded! {
     set_operation_names
     sums
     syntax_refused
+    system_typeof
     timestamp_tz_columns
     scalar_subqueries
     star_arguments

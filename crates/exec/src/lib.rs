@@ -134,6 +134,7 @@ mod timestamp_tz;
 mod to_boolean;
 mod to_number;
 mod tuple_in;
+mod type_of;
 mod typed_texts;
 mod typing;
 mod tz_compare;
@@ -1092,7 +1093,7 @@ fn own_scalars() -> impl Iterator<Item = ScalarUDF> {
         .chain(bool_funcs::functions())
         .chain(to_number::functions())
         .chain([number_text::function()])
-        .chain([uuid_string::function()])
+        .chain([uuid_string::function(), type_of::function()])
         .chain(bitwise::functions())
         .chain([width_bucket::function(), unpivot::function()])
         .chain(measures::functions())
@@ -1402,6 +1403,7 @@ async fn plan(
         .and_then(|p| as_text::Rule::new(time).write_texts(p))
         .and_then(is_null::rewrite)
         .and_then(whole_counts::declare)
+        .and_then(type_of::mark)
         .map_err(|e| engine_error(&e))?;
     if seeded::counts_in(sql)
         || (sql.contains("random(") && random::is_seeded(&plan).map_err(|e| engine_error(&e))?)
