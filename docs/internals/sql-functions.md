@@ -73,7 +73,7 @@ References: [Tabular SQL UDFs](https://docs.snowflake.com/en/developer-guide/udf
 - A function that a version up to v0.14.13 stored has no types of its parameters: its call is `SNOWMOCK-0001` until it is created again.
 - `090207` names a query with several columns `ROW` without their types. The place in an error's text is often not Snowflake's.
 - A call inside more than 50 others, a statement with more than 1000 calls, and one that the bodies make larger by more than 20,000 expressions are `SNOWMOCK-0001`. Snowflake's limits aren't recorded.
-- **A table function with columns of other tables as arguments** works if its body is one SELECT that uses them in its `WHERE`, or has no table. With them in the SELECT list beside a table, next to a subquery in the `WHERE`, with `GROUP BY`, aggregates, `DISTINCT`, `ORDER BY`, `UNION` or `WITH`, it is `SNOWMOCK-0001`, as it is inside a subquery of an expression. With constants as arguments all of these work.
+- **A table function with columns of other tables as arguments** works if its body is one SELECT that uses them in its `WHERE` or its `SELECT` list, or has no table. With them next to a subquery in the `WHERE`, with `GROUP BY`, aggregates, `DISTINCT`, `ORDER BY`, `UNION` or `WITH`, it is `SNOWMOCK-0001`, as it is inside a subquery of an expression. With constants as arguments all of these work.
 - `LEFT JOIN TABLE(f(t.a)) ON TRUE` works here and is `002031` on Snowflake. Two calls of one function without an alias are `SNOWMOCK-0001` instead of `002027`.
 - A table function that calls itself can be created, and its call fails.
 

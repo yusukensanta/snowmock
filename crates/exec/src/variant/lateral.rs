@@ -92,6 +92,46 @@ fn is_row(plan: &LogicalPlan) -> bool {
     }
 }
 
+/// Whether `plan` reads rows of tables, filters them and computes values from each with
+/// the row beside it: `LATERAL (SELECT t.a + u.b FROM u)`. The engine moves a filter
+/// on that row to the join, but can't run a `SELECT` list that reads it (#359).
+fn is_over_tables(plan: &LogicalPlan) -> Result<bool> {
+    let mut node = plan;
+    let mut computed = false;
+    loop {
+        node = match node {
+            LogicalPlan::Projection(projection) => {
+                computed |= projection.expr.iter().any(Expr::contains_outer);
+                &projection.input
+            }
+            LogicalPlan::Filter(filter) => &filter.input,
+            // What is below reads nothing from beside it, and gives rows of its own.
+            // A grouping or a window function is left to the engine.
+            tables @ (LogicalPlan::SubqueryAlias(_)
+            | LogicalPlan::TableScan(_)
+            | LogicalPlan::Join(_)) => {
+                let reads = tables.exists(|node| Ok(node.contains_outer_reference()))?;
+                return Ok(computed && !reads);
+            }
+            _ => return Ok(false),
+        };
+    }
+}
+
+/// Whether a column of the tables that `chain` reads is called like one of `left`,
+/// table and all, so that the two couldn't be told apart in one row.
+fn shares_a_name(chain: &LogicalPlan, left: &LogicalPlan) -> bool {
+    let mut tables = chain;
+    while let LogicalPlan::Projection(_) | LogicalPlan::Filter(_) = tables {
+        let Some(input) = tables.inputs().first().copied() else {
+            break;
+        };
+        tables = input;
+    }
+    let left = left.schema();
+    (tables.schema().columns().iter()).any(|column| left.has_column(column))
+}
+
 /// The subquery of a `FLATTEN` that is the right side of a join, and the name
 /// it has there.
 fn flatten_side(right: &LogicalPlan) -> Result<Option<(Option<TableReference>, &LogicalPlan)>> {
@@ -99,7 +139,9 @@ fn flatten_side(right: &LogicalPlan) -> Result<Option<(Option<TableReference>, &
         return Ok(None);
     };
     if subquery.outer_ref_columns.is_empty()
-        || !(is_row(&subquery.subquery) || flattens(&subquery.subquery)?)
+        || !(is_row(&subquery.subquery)
+            || flattens(&subquery.subquery)?
+            || is_over_tables(&subquery.subquery)?)
     {
         return Ok(None);
     }
@@ -134,7 +176,8 @@ fn over(
                 let expr = inner_columns(expr.clone())?;
                 exprs.push(match name {
                     Some(name) => {
-                        let column = expr.schema_name().to_string();
+                        // A column goes by its own name, without its table's.
+                        let column = expr.qualified_name().1;
                         expr.unalias().alias_qualified(Some(name.clone()), column)
                     }
                     None => expr,
@@ -142,6 +185,17 @@ fn over(
             }
             LogicalPlanBuilder::from(input).project(exprs)?.build()
         }
+        LogicalPlan::Filter(filter) => {
+            let input = over(&filter.input, left, passed, None)?;
+            let predicate = inner_columns(filter.predicate.clone())?;
+            LogicalPlanBuilder::from(input).filter(predicate)?.build()
+        }
+        // The tables that the chain reads; each row of `left` with each of theirs.
+        tables @ (LogicalPlan::SubqueryAlias(_)
+        | LogicalPlan::TableScan(_)
+        | LogicalPlan::Join(_)) => LogicalPlanBuilder::from(left.as_ref().clone())
+            .cross_join(tables.clone())?
+            .build(),
         LogicalPlan::Unnest(unnest) => {
             let input = over(&unnest.input, left, passed, None)?;
             LogicalPlanBuilder::from(input)
@@ -251,6 +305,23 @@ fn rewrite(join: Join) -> Result<Transformed<LogicalPlan>> {
             None => plan,
         }));
     }
+    if is_over_tables(chain)? {
+        let beside = subquery_of(&join.right).is_some_and(|(_, s)| reads_only(s, &join.left));
+        if join.join_type != JoinType::Inner
+            || !join.on.is_empty()
+            || !beside
+            || shares_a_name(chain, &join.left)
+        {
+            // The engine refuses it.
+            return Ok(Transformed::no(LogicalPlan::Join(join)));
+        }
+        let passed = join.left.schema().columns();
+        let plan = over(chain, &join.left, &passed, name.as_ref())?;
+        return Ok(Transformed::yes(match join.filter {
+            Some(filter) => LogicalPlanBuilder::from(plan).filter(filter)?.build()?,
+            None => plan,
+        }));
+    }
     if join.join_type != JoinType::Inner || !join.on.is_empty() || join.filter.is_some() {
         return Err(DataFusionError::External(Box::new(SfError::new(
             "000002",
@@ -324,7 +395,8 @@ fn flattens_anywhere(plan: &LogicalPlan) -> Result<bool> {
     plan.apply_with_subqueries(|node| {
         found |= match node {
             LogicalPlan::Subquery(subquery) => {
-                !subquery.outer_ref_columns.is_empty() && is_row(&subquery.subquery)
+                !subquery.outer_ref_columns.is_empty()
+                    && (is_row(&subquery.subquery) || is_over_tables(&subquery.subquery)?)
             }
             // The nodes below are looked at too.
             other => node_flattens(other)?,
