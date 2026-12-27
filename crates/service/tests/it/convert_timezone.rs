@@ -93,7 +93,7 @@ fn answer(svc: &Service, token: &str, call: &str) -> String {
 fn answers_as_recorded() {
     let (svc, token) = session();
     let mut wrong = String::new();
-    let mut lines = include_str!("convert_timezone.txt").lines().peekable();
+    let mut lines = include_str!("../convert_timezone.txt").lines().peekable();
     while let Some(line) = lines.next() {
         let (call, recorded) = line.split_once(" => ").unwrap();
         // `VARCHAR` was asked for without its length.

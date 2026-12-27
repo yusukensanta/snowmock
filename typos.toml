@@ -31,5 +31,5 @@ tru = "tru"
 infinit = "infinit"
 # Snowflake output column names.
 pendings = "pendings" # SHOW WAREHOUSES column
-# The start of a recorded RANDSTR (crates/service/tests/generated.rs).
+# The start of a recorded RANDSTR (crates/service/tests/it/generated.rs).
 ege = "ege"

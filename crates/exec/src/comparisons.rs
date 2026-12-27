@@ -4,7 +4,7 @@
 //! `IS NOT DISTINCT FROM`, Snowflake reads the other value as the type of the
 //! first where it can, and else fails with `001038`, or with `001010` for a
 //! `TIME` and a timestamp (recorded 2026-12-26,
-//! `crates/service/tests/comparison_types.rs`). The engine compares more, such
+//! `crates/service/tests/it/comparison_types.rs`). The engine compares more, such
 //! as a date with a number, and answers. [`check`] refuses what Snowflake
 //! refuses before the engine has added its casts, while the types are still
 //! those of the statement.
