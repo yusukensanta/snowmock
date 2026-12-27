@@ -32,6 +32,11 @@ fn materialized_dynamic_and_event_tables_are_listed() {
         "create dynamic table dt target_lag = 'downstream' warehouse = w as select a from t",
         "create transient dynamic table tdt target_lag = 'downstream' warehouse = w as select a from t",
         "create event table et",
+        "create database long data_retention_time_in_days = 10",
+        "create dynamic table long.public.a target_lag = 'downstream' warehouse = w as select 1 a",
+        "create transient dynamic table long.public.b target_lag = 'downstream' warehouse = w as select 1 a",
+        "create event table long.public.c data_retention_time_in_days = 5",
+        "use schema d.public",
     ] {
         run(sql);
     }
@@ -61,5 +66,16 @@ fn materialized_dynamic_and_event_tables_are_listed() {
             "T|BASE TABLE|NO|YES|NO|-",
             "TDT|BASE TABLE|YES|NO|YES|-",
         ]
+    );
+    let days = run("select retention_time from long.information_schema.tables \
+                    where table_schema = 'PUBLIC' order by table_name");
+    let days: Vec<String> = days
+        .rows
+        .iter()
+        .map(|row| format!("{:?}", row[0]))
+        .collect();
+    assert!(
+        days[0].contains("10") && !days[1].contains("10") && days[2].contains('5'),
+        "{days:?}"
     );
 }

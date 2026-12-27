@@ -759,15 +759,21 @@ fn stored_tables(store: &dyn MetadataStore, database: &str) -> SfResult<Named> {
     ] {
         for object in store.objects(kind, Some(database), None)? {
             let schema = object.key.schema.clone().unwrap_or_default();
-            let days = schemas.get(&schema).copied();
+            let words = object.properties.get("MODIFIERS");
+            let transient = words.is_some_and(|m| m.split(' ').any(|w| w == "TRANSIENT"));
+            // Its own, or the schema's; one day at most when transient.
+            let own = object.properties.get("DATA_RETENTION_TIME_IN_DAYS");
+            let days = own
+                .and_then(|days| days.parse().ok())
+                .or_else(|| schemas.get(&schema).copied())
+                .unwrap_or_default();
+            let days = if transient { days.min(1) } else { days };
             let row = view_row(relation_row(database, &schema, &object.key.name), &object)
                 .text("TABLE_TYPE", table_type)
                 .yes_no("IS_INSERTABLE_INTO", kind == "EVENT TABLE")
                 .yes_no("IS_DYNAMIC", kind == "DYNAMIC TABLE")
-                .count("RETENTION_TIME", i128::from(days.unwrap_or_default()));
+                .count("RETENTION_TIME", i128::from(days));
             let row = if kind == "DYNAMIC TABLE" {
-                let words = object.properties.get("MODIFIERS");
-                let transient = words.is_some_and(|m| m.split(' ').any(|w| w == "TRANSIENT"));
                 row.yes_no("IS_TRANSIENT", transient)
             } else {
                 row

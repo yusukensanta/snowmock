@@ -66,7 +66,7 @@ The columns that Snowflake documents as not applicable are NULL on both sides, o
 - **`SHOW SCHEMAS`** gives `INFORMATION_SCHEMA` the database's creation time. Snowflake gives the current time.
 - **Error text.** Snowflake adds a sentence that names the primary role and the privilege it needs to "does not exist or not authorized"; snowmock doesn't.
 - **`BYTES`** is the size of snowmock's Parquet files, as in `SHOW TABLES`.
-- **Materialized views, dynamic tables and event tables** are in `TABLES` (recorded 2026-12-27; up to v0.16.0 they were in no view). snowmock only stores them, so `ROW_COUNT` and `BYTES` are `NULL`, and `COLUMNS` doesn't list their columns, where Snowflake does. External, Iceberg and hybrid tables are in no view: the recording account can't make them.
+- **Materialized views, dynamic tables and event tables** are in `TABLES` (recorded 2026-12-27; up to v0.16.0 they were in no view). snowmock only stores them, so `ROW_COUNT` and `BYTES` are `NULL`, and `COLUMNS` doesn't list their columns, where Snowflake does; a query of one still fails. External, Iceberg and hybrid tables are in no view: the recording account can't make them.
 - **No privileges.** Every object of the database is shown ([catalog](catalog.md)).
 - **No limit on the size of a result,** so no `Information schema query returned too much data`, and no warehouse is needed.
 - **Rows come in the order of schema and name**, or of the role. `APPLICABLE_ROLES` has the grants to the user first, then those to roles. Snowflake promises no order.
