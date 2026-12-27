@@ -117,6 +117,39 @@ impl SnowTable {
         }
     }
 
+    /// The number of its rows.
+    pub(crate) fn rows(&self) -> u64 {
+        self.partitions.iter().map(|p| p.row_count).sum()
+    }
+
+    /// The most values that `column` can have, if it has whole numbers: as many as there
+    /// are from the smallest to the largest one. `None` if that isn't known.
+    pub(crate) fn most_values(&self, column: &str) -> Option<u128> {
+        let field = self.schema.field_with_name(column).ok()?;
+        let ty = field.data_type();
+        if !ty.is_integer() && !matches!(ty, DataType::Decimal128(_, 0)) {
+            return None;
+        }
+        let statistics = PartitionStatistics {
+            schema: &self.schema,
+            columns: &self.columns,
+            partitions: &self.partitions,
+        };
+        let column = Column::from_name(column);
+        let mut range: Option<(i128, i128)> = None;
+        for partition in &self.partitions {
+            let stats = statistics.stats(partition, &column)?;
+            if stats.null_count == partition.row_count {
+                continue;
+            }
+            let bound = |text: &Option<String>| text.as_ref()?.parse::<i128>().ok();
+            let (min, max) = (bound(&stats.min)?, bound(&stats.max)?);
+            range = Some(range.map_or((min, max), |(a, b)| (a.min(min), b.max(max))));
+        }
+        let (min, max) = range?;
+        Some(max.abs_diff(min).saturating_add(1))
+    }
+
     /// Which partitions might hold rows matching `filters` (all, if unsure).
     fn keep(&self, state: &dyn Session, filters: &[Expr]) -> Vec<bool> {
         let all = vec![true; self.partitions.len()];

@@ -19,6 +19,11 @@
 //! a key that can fail (`guard.rs`) comes after those that can't, since these may
 //! exclude the rows on which it fails.
 //!
+//! With as many cross joins in both, the engine's order stays if the catalog's row counts
+//! and ranges of whole numbers say that it has fewer rows between the joins (#374). The
+//! new one can start with a key of few values: `b` and `a` by their five regions, where
+//! the engine has ten rows of `s` first. Nor is the engine's always the better one.
+//!
 //! Both orders are stable: joined one by one, the inputs come out in the same order
 //! when the rule sees the tree again.
 //!
@@ -34,12 +39,14 @@
 
 use crate::typing::TypeOf as _;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::mem;
 use std::sync::Arc;
 
-use datafusion::common::NullEquality;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{Column, NullEquality};
+use datafusion::datasource::DefaultTableSource;
 use datafusion::error::Result;
 use datafusion::logical_expr::utils::{can_hash, conjunction, split_conjunction};
 use datafusion::logical_expr::{
@@ -50,6 +57,7 @@ use datafusion::optimizer::optimizer::ApplyOrder;
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 
 use crate::guard::never_fails;
+use crate::table::SnowTable;
 
 /// `rules` with this module's in place of the engine's.
 pub(crate) fn optimizer_rules(
@@ -146,12 +154,12 @@ fn order_tree(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
             keys.add(left, right, join.null_equality);
         }
     }
-    let of_joins = keys.0.len();
+    let of_joins = keys.list.len();
     if let Some(condition) = condition {
         keys.add_from(condition);
     }
-    let mut pairs = Vec::with_capacity(keys.0.len());
-    for key in &keys.0 {
+    let mut pairs = Vec::with_capacity(keys.list.len());
+    for key in &keys.list {
         if can_hash(&key.0.type_of(top.schema())?) {
             pairs.push(Pair::new(key, &inputs));
         }
@@ -171,24 +179,39 @@ fn order_tree(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
             let mut all = filters.iter().chain(condition).flat_map(split_conjunction);
             all.any(|other| *other == pair)
         };
-        let keys = keys.0.iter().take(of_joins);
+        let keys = keys.list.iter().take(of_joins);
         let unused = keys.filter(|(l, r, nulls)| !used.has(l, r, *nulls));
         unused
             .filter(|(l, r, nulls)| !tested(equal(l, r, *nulls)) && !tested(equal(r, l, *nulls)))
             .map(|(l, r, nulls)| equal(l, r, *nulls))
             .collect()
     };
+    // The pairs again, with whether they can fail.
+    let mut ranked = Vec::new();
     let mut steps = order_from(0, inputs.len(), &pairs);
     let mut used = used_in(&steps);
     if !lost(&used, &filters).is_empty() {
-        for pair in &mut pairs {
+        ranked.clone_from(&pairs);
+        for pair in &mut ranked {
             pair.can_fail = [&pair.key.0, &pair.key.1]
                 .iter()
                 .any(|key| !never_fails(key, top.schema()));
         }
-        let orders = (0..inputs.len()).map(|start| order_from(start, inputs.len(), &pairs));
+        let orders = (0..inputs.len()).map(|start| order_from(start, inputs.len(), &ranked));
         // The first of the best.
-        steps = orders.min_by_key(|steps| cost(steps)).unwrap_or_default();
+        let best = orders.min_by_key(|steps| cost(steps)).unwrap_or_default();
+        // The engine's order loses a condition, but a filter can test that. With as many
+        // cross joins it can still be the one with fewer rows between the joins. It has no
+        // regard for keys that can fail.
+        let is_smaller = !ranked.iter().any(|pair| pair.can_fail)
+            && cost(&best).0 == cost(&steps).0
+            && matches!(
+                (rows_between(&steps, &inputs), rows_between(&best, &inputs)),
+                (Some(engine), Some(best)) if engine < best
+            );
+        if !is_smaller {
+            steps = best;
+        }
         used = used_in(&steps);
         let lost = lost(&used, &filters);
         filters.extend(lost);
@@ -232,19 +255,37 @@ type Key = (Expr, Expr, NullEquality);
 
 /// Pairs of join keys, in the order they were added.
 #[derive(Default)]
-struct Pairs(Vec<Key>);
+struct Pairs {
+    list: Vec<Key>,
+    /// The places in the list by [`hash`]: a statement can have thousands of pairs.
+    places: HashMap<u64, Vec<usize>>,
+}
+
+/// The same for a pair either way round.
+fn hash(left: &Expr, right: &Expr) -> u64 {
+    let of = |expr: &Expr| {
+        let mut hasher = DefaultHasher::new();
+        expr.hash(&mut hasher);
+        hasher.finish()
+    };
+    of(left).wrapping_add(of(right))
+}
 
 impl Pairs {
     /// Whether the pair is there, either way round.
     fn has(&self, left: &Expr, right: &Expr, nulls: NullEquality) -> bool {
-        self.0.iter().any(|(l, r, n)| {
+        let places = self.places.get(&hash(left, right));
+        places.into_iter().flatten().any(|at| {
+            let (l, r, n) = &self.list[*at];
             *n == nulls && ((l == left && r == right) || (l == right && r == left))
         })
     }
 
     fn add(&mut self, left: &Expr, right: &Expr, nulls: NullEquality) {
         if !self.has(left, right, nulls) {
-            self.0.push((left.clone(), right.clone(), nulls));
+            let places = self.places.entry(hash(left, right)).or_default();
+            places.push(self.list.len());
+            self.list.push((left.clone(), right.clone(), nulls));
         }
     }
 
@@ -263,7 +304,7 @@ impl Pairs {
                 let (mut first, mut second) = (Self::default(), Self::default());
                 first.add_from(left);
                 second.add_from(right);
-                for (l, r, nulls) in &first.0 {
+                for (l, r, nulls) in &first.list {
                     if second.has(l, r, *nulls) {
                         self.add(l, r, *nulls);
                     }
@@ -306,6 +347,7 @@ fn equal(left: &Expr, right: &Expr, nulls: NullEquality) -> Expr {
 }
 
 /// A pair of keys and the inputs that each side reads.
+#[derive(Clone)]
 struct Pair<'a> {
     key: &'a Key,
     left: BTreeSet<usize>,
@@ -373,9 +415,87 @@ fn cost(steps: &[Step]) -> (usize, Reverse<usize>) {
     (cross, Reverse(keys.sum()))
 }
 
+/// About how many rows the joins but the last one give together, if the tables are known.
+/// The last one gives the same in every order. Conditions of the inputs don't count.
+#[allow(clippy::cast_precision_loss)] // an estimate
+fn rows_between(steps: &[Step], inputs: &[&LogicalPlan]) -> Option<f64> {
+    let mut steps = steps.iter();
+    let rows = |at: usize| Some(table_of(inputs[at], None)?.0.rows() as f64);
+    let mut joined = rows(steps.next()?.0)?;
+    let mut all = 0.0;
+    let between = steps.len().saturating_sub(1);
+    for (at, pairs) in steps.take(between) {
+        joined *= rows(*at)?;
+        for pair in pairs {
+            // Each value of the side with more of them meets as many rows of the other.
+            let sides = [(&pair.key.0, &pair.left), (&pair.key.1, &pair.right)];
+            let values = sides.map(|(key, reads)| values_of(key, reads, inputs));
+            joined /= values[0]?.max(values[1]?).max(1.0);
+        }
+        all += joined;
+    }
+    Some(all)
+}
+
+/// About how many values `key` has, which reads these inputs: as many as rows if nothing
+/// else is known.
+#[allow(clippy::cast_precision_loss)] // an estimate
+fn values_of(key: &Expr, reads: &BTreeSet<usize>, inputs: &[&LogicalPlan]) -> Option<f64> {
+    let mut rows = 1.0_f64;
+    for at in reads {
+        rows = rows.max(table_of(inputs[*at], None)?.0.rows() as f64);
+    }
+    let mut key = key;
+    while let Expr::Cast(cast) = key {
+        key = &cast.expr;
+    }
+    let (Expr::Column(column), Some(at)) = (key, reads.first()) else {
+        return Some(rows);
+    };
+    let most = table_of(inputs[*at], Some(column))
+        .and_then(|(table, name)| table.most_values(name.as_deref()?));
+    Some(most.map_or(rows, |most| rows.min(most as f64)))
+}
+
+/// The table whose rows `plan` gives, all or some of them, with the name that `column` of
+/// `plan` has there. `None` if it isn't one table.
+fn table_of<'a>(
+    mut plan: &'a LogicalPlan,
+    column: Option<&Column>,
+) -> Option<(&'a SnowTable, Option<String>)> {
+    // The place of the column in the schema of `plan`.
+    let mut at = column.and_then(|column| plan.schema().maybe_index_of_column(column));
+    loop {
+        plan = match plan {
+            LogicalPlan::SubqueryAlias(alias) => &alias.input,
+            LogicalPlan::Filter(filter) => &filter.input,
+            LogicalPlan::Projection(projection) => {
+                at = at.and_then(|at| match projection.expr.get(at)?.clone().unalias() {
+                    Expr::Column(column) => {
+                        projection.input.schema().maybe_index_of_column(&column)
+                    }
+                    _ => None,
+                });
+                &projection.input
+            }
+            LogicalPlan::TableScan(scan) => {
+                let source = scan.source.downcast_ref::<DefaultTableSource>()?;
+                let table = source.table_provider.downcast_ref::<SnowTable>()?;
+                let name = at.map(|at| scan.projected_schema.field(at).name().clone());
+                return Some((table, name));
+            }
+            _ => return None,
+        };
+    }
+}
+
 fn used_in(steps: &[Step]) -> Pairs {
-    let used = steps.iter().flat_map(|(_, keys)| keys);
-    Pairs(used.map(|pair| pair.key.clone()).collect())
+    let mut used = Pairs::default();
+    for pair in steps.iter().flat_map(|(_, keys)| keys) {
+        let (left, right, nulls) = pair.key;
+        used.add(left, right, *nulls);
+    }
+    used
 }
 
 /// Joins `left` with the input `at`, for which `pairs` are the keys.
