@@ -383,12 +383,6 @@ fn pivot_fails_as_on_snowflake() {
             "42000",
             "invalid identifier 'AMOUNT'",
         ),
-        (
-            sql("(sum(amount) for month in (month))"),
-            "SNOWMOCK-0001",
-            "0A000",
-            "is not supported by snowmock yet",
-        ),
     ];
     let cases: Vec<_> = cases
         .iter()
@@ -932,5 +926,104 @@ fn array_unique_agg_takes_within_group() {
         "select to_json(array_unique_agg(v) within group (order by v desc)) as a from p",
         "A",
         &["[2,1]"],
+    );
+}
+
+/// Recorded on 2026-12-27 (#766): the columns of values that aren't one literal,
+/// and which rows they take.
+#[test]
+fn a_value_is_named_as_snowflake_writes_it() {
+    let s = session(&[
+        "create table p (k int, v int, w int)",
+        "insert into p values (4,100,4),(1,1,2),(100,100,100)",
+    ]);
+    let pivot = |values: &str| {
+        format!("select * from (select k, v, w from p) pivot (sum(w) for k in ({values}))")
+    };
+    for (value, name) in [
+        ("1+3", "1 + 3"),
+        ("2*(1+1)", "2 * (1 + 1)"),
+        ("(1+2)*3", "(1 + 2) * 3"),
+        ("2*3+1", "(2 * 3) + 1"),
+        ("1+2+3", "(1 + 2) + 3"),
+        ("1.50+1", "1.5 + 1"),
+        ("1+-2", "1 + -2"),
+        ("10 - (2 - 1)", "10 - (2 - 1)"),
+        ("5%3", "5 % 3"),
+        ("((2))", "2"),
+        ("(abs(-1))", "ABS(-1)"),
+        ("abs((1+2))", "ABS(1 + 2)"),
+        ("coalesce(null,5)", "COALESCE(null, 5)"),
+        ("coalesce(v, 0) + 1", "(COALESCE(V, 0)) + 1"),
+        ("iff(true,1,2)", "IFF(TRUE, 1, 2)"),
+        ("Mod(5,3)", "MOD(5, 3)"),
+        ("floor(2.5)", "FLOOR(2.5)"),
+        ("'1'::int", "CAST('1' AS NUMBER(38,0))"),
+        ("cast(2 as number(10,2))", "CAST(2 AS NUMBER(10,2))"),
+        ("v*1.50", "V * 1.5"),
+        ("v - -1", "V - -1"),
+    ] {
+        assert_eq!(table(&s, &pivot(value)).0, format!("V|{name}"), "{value}");
+    }
+    // A column is read row by row, and the value's column is numbered where a
+    // grouped one has its name.
+    for (values, names, rows) in [
+        ("w", "V|W", ["1 -", "100 104"]),
+        ("v", "V|V_1", ["1 2", "100 100"]),
+        ("(v)", "V|V_1", ["1 2", "100 100"]),
+        ("k", "V|K", ["1 2", "100 104"]),
+        ("1+3", "V|1 + 3", ["1 -", "100 4"]),
+    ] {
+        check(&s, &(pivot(values) + " order by v"), names, &rows);
+    }
+    let strings = "select * from (select 'a' as m, 1 as x) pivot (sum(x) for m in ('a'||''))";
+    check(&s, strings, "'a' || ''", &["1"]);
+    let strings =
+        "select * from (select 'A' as m, 1 as x) pivot (sum(x) as t for m in (upper('a')))";
+    check(&s, strings, "UPPER('a')_T", &["1"]);
+    errors(
+        &s,
+        &[(&pivot("id"), "000904", "42000", "invalid identifier 'ID'")],
+    );
+    // A form whose name isn't recorded.
+    for value in [
+        "-(1+2) * 2",
+        "1 != 2",
+        "case when true then 1 end",
+        "length(random())",
+    ] {
+        let sql = pivot(value);
+        errors(
+            &s,
+            &[(
+                &sql,
+                "SNOWMOCK-0001",
+                "0A000",
+                "is not supported by snowmock yet",
+            )],
+        );
+    }
+}
+
+/// Brackets around a literal change neither its name nor its rows, and the
+/// alias of the aggregate goes behind an expression, not into its last string.
+#[test]
+fn a_bracketed_literal_is_the_literal() {
+    let s = session(&[
+        "create table p (m varchar, x int)",
+        "insert into p values ('yes', 1)",
+    ]);
+    let pivot = |aggregate: &str, values: &str| {
+        format!("select * from p pivot ({aggregate} for m in ({values}))")
+    };
+    check(&s, &pivot("sum(x)", "((true))"), "TRUE", &["1"]);
+    check(&s, &pivot("sum(x)", "((null))"), "NULL", &["-"]);
+    check(&s, &pivot("sum(x)", "('yes')"), "'yes'", &["1"]);
+    check(&s, &pivot("sum(x) as t", "('yes')"), "'yes_T'", &["1"]);
+    check(
+        &s,
+        &pivot("sum(x) as t", "'ye'||'s'"),
+        "'ye' || 's'_T",
+        &["1"],
     );
 }
