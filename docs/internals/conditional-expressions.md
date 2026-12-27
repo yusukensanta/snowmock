@@ -29,6 +29,13 @@ Recorded on a trial account (#150, 2026-12-15), with `cursor.describe` for table
   - `ZEROIFNULL` of a string is a `FLOAT`, `NULLIFZERO` a `VARCHAR`;
   - `NULLIF(<string>, x)` keeps the string, and is `NULL` when it reads as `x`.
   A string that doesn't convert fails only when its branch is taken (`100038`, `100040`, `100037`).
+- **Other mixes** (recorded 2026-12-27, #942; `tests/recorded/mixed_types_in_conditionals.txt`):
+  - A number beside a boolean makes a `BOOLEAN`, where other than 0 is true: in `IFF`, `CASE`, `DECODE`, `COALESCE`, `NVL`, `NVL2`, `GREATEST` and `LEAST`. `NULLIF` returns its first argument with its own type, NULL where the two are equal as booleans. `ZEROIFNULL` of a boolean is `001044`.
+  - A string beside a `TIME` is read as a time, with the scale of the others; `NULLIF(<string>, <time>)` keeps the string.
+  - A string and a `BINARY`, an `OBJECT` or an `ARRAY` don't mix: `001038`, and the first of them decides the expected type. A string beside a `VARIANT` is a `VARCHAR`, but `NULLIF(v, s)` stays a `VARIANT`.
+  - A literal with an exponent counts by its value: `'1e2'` is a `NUMBER(3,0)`, `'1e-3'` a `NUMBER(3,3)`. With spaces around it, it is a `NUMBER(18,5)` like any string.
+  - With a string, a number and a boolean, `COALESCE` and a searched `CASE` take the arguments two at a time from the right, as `NVL(a, NVL(b, c))`; `DECODE` and `CASE x WHEN …` from the left; `GREATEST` and `LEAST` are `BOOLEAN` (`GREATEST(s, b, n)` in that order failed with an internal error).
+  - A `DATE` beside a number or a boolean is `001038`, also with a string among them.
 
 ## How snowmock does it
 
@@ -39,6 +46,7 @@ Recorded on a trial account (#150, 2026-12-15), with `cursor.describe` for table
 - `branches.rs` registers a second planner hook. It wraps `COALESCE`, `NVL` (and `IFNULL`) and `NVL2` calls in `snowmock_width` once their arguments are planned, always: the engine's own versions copy the first argument's metadata, which would report `COALESCE(u, s)` as `VARCHAR(5)`. The engine plans `CASE` without a hook, so the query rewrite (`snowmock-sql`, `query.rs`, `case_marker`) wraps each `CASE` in `snowmock_case(…)`, which the hook replaces with the `CASE`, tagged, with its number branches cast to their common `NUMBER(p,s)` (the `IFF` rule, `iff::common`). Planning goes from the inside out, so nested calls see their arguments' widths.
 - Since #258 the same hook casts the branches of a number-only `COALESCE`, `NVL`, `IFNULL` or `NVL2` to the common `DECIMAL` (`iff::common`) and wraps the call in `snowmock_nullable(x, flag)`, which reports the nullability Snowflake does (the last argument's, or either branch's for `NVL2`).
 - `shift.rs` plans a `LAG` or `LEAD` whose default is not a literal (the engine takes only a literal) as `CASE WHEN <shift of TRUE> IS NULL THEN default ELSE <shift> END` over the same window, so the default applies only where the offset is outside the partition and a NULL value at the offset stays NULL (#194). With `IGNORE NULLS` the marker is NULL where the value is.
+- A number beside a boolean is compared with 0 (`mixed_texts.rs`), and `NULLIF` of the two is planned as a `CASE`. A `COALESCE` of three or more arguments with a string and a boolean is planned as nested calls (`branches.rs`).
 - A number beside a number is the common type of both, `NUMBER` or, with a `FLOAT`, `FLOAT` (recorded 2026-12-26, #862): `lag(g, 1, 2.25)` of a `NUMBER(3,0)` is a `NUMBER(5,2)`. `snowmock` has `LAG` and `LEAD` of its own for this (`shift.rs`), whose argument types the engine asks for while it plans, and `snowmock-sql` writes a whole number there as a decimal. A string as the default of a number is read at the value's type if that keeps its digits, and refused otherwise (`SNOWMOCK-0001`; Snowflake reads `'7.5'` as a number and widens). A string column default is refused too. A string value with a number default stays a string, where Snowflake makes a number of both.
 - `plan_widths.rs` widens `LAG` and `LEAD` with a default after planning: the engine types them as their first argument, and their window has no planner hook that sees the schema.
 - The engine works out a `CASE`'s nullability from its conditions (`CASE WHEN n IS NOT NULL THEN n ELSE 0 END` is not nullable there). To report Snowflake's simpler rule, the hook passes the condition through `snowmock_iff_condition`, which returns it unchanged and which the engine's analysis can't see into.
@@ -56,9 +64,10 @@ That `CASE` writes `expr` once for each search value, so a `DECODE` nested in it
 
 ## Differences
 
-- A number with a boolean fails with `SNOWMOCK-0001` (Snowflake gives `BOOLEAN`).
-- Strings beside `TIME`, `BINARY` or semi-structured values, beside two of numbers, booleans and dates at once, or as a `LAG`/`LEAD` default, follow the engine.
-- A literal written with an exponent counts as `NUMBER(18,5)`: `IFF(c, i, '1e2')` is `NUMBER(38,5)` (Snowflake: `NUMBER(38,0)`).
+- A `CASE` or `DECODE` with a string, a number and a boolean among its results fails with `SNOWMOCK-0001`.
+- A `DATE` or timestamp beside a number or a boolean fails with `SNOWMOCK-0001` (Snowflake: `001038`).
+- A `LAG`/`LEAD` default of another kind than the value follows the engine (#942).
+- A literal with an exponent whose value has more than 38 digits counts as `NUMBER(18,5)` (Snowflake: `NUMBER(38,0)`).
 - A branch cast that overflows the result type at planning time, such as `IFF(c, 99999999999999999999999999999999999999, 0.5)` (`NUMBER(38,1)`), fails with `100046` as Snowflake does, but whichever branch is taken: Snowflake fails only when that branch is taken (#176). A plain overflowing cast (`99999999999999999999999999999999999999::NUMBER(38,1)`) fails the same way.
 - Error messages show `[IFF]` where Snowflake echoes the call as written.
 - `DECODE` is planned as a `CASE`, so a search value compares with the engine's rules: `DECODE(1, '1', …)` matches, but a boolean beside a number (`DECODE(TRUE, 1, …)`, a match on Snowflake) fails with `SNOWMOCK-0001`. A call with fewer than three arguments fails with `000938` but names `[DECODE]` where Snowflake echoes the call as written (#193).

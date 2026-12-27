@@ -19,7 +19,7 @@ use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
 use crate::coerce;
-use crate::mixed_texts;
+use crate::{mixed_bytes, mixed_texts};
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::Result;
@@ -147,11 +147,15 @@ impl Planner {
         schema: &DFSchema,
     ) -> Result<PlannerResult<RawScalarExpr>> {
         let mut expr = expr;
-        // `NULLIF` returns its first argument, a text too.
-        if expr.func.name() == "nullif"
-            && let Some(planned) = mixed_texts::nullif_text(&expr.args, schema)?
-        {
-            return Ok(PlannerResult::Planned(planned));
+        // `NULLIF` returns its first argument, a text or a number too.
+        if expr.func.name() == "nullif" {
+            let planned = match mixed_texts::nullif_text(&expr.args, schema)? {
+                Some(planned) => Some(planned),
+                None => mixed_texts::nullif_boolean(&expr.args, schema)?,
+            };
+            if let Some(planned) = planned {
+                return Ok(PlannerResult::Planned(planned));
+            }
         }
         if expr.func.name() != "nullif" {
             let mut all: Vec<&mut Expr> = expr.args.iter_mut().collect();
@@ -209,7 +213,9 @@ impl ExprPlanner for Planner {
                     .map(|(_, then)| then.as_mut())
                     .chain(case.else_expr.as_deref_mut())
                     .collect();
-                mixed_texts::convert(&mut thens, schema, &self.width)?;
+                if !mixed_texts::three_ways(&thens, schema)? {
+                    mixed_texts::convert(&mut thens, schema, &self.width)?;
+                }
                 let branches = case_branches(&case);
                 let width = width_of(&branches, schema)?;
                 let number = number_type(&branches, schema)?;
@@ -237,6 +243,18 @@ impl ExprPlanner for Planner {
             _ => return Ok(PlannerResult::Original(expr)),
         };
         let mut args = expr.args;
+        mixed_bytes::same_kind(&args[skip..], schema)?;
+        if expr.func.name() == "coalesce" && mixed_texts::pairwise(&args, schema)? {
+            let rest = args.split_off(1);
+            let rest = RawScalarExpr {
+                func: Arc::clone(&expr.func),
+                args: rest,
+            };
+            match self.plan_scalar(rest, schema)? {
+                PlannerResult::Planned(rest) => args.push(rest),
+                PlannerResult::Original(rest) => args.extend(rest.args),
+            }
+        }
         let mut returned: Vec<&mut Expr> = args[skip..].iter_mut().collect();
         mixed_texts::convert(&mut returned, schema, &self.width)?;
         let width = width_of(&args[skip..], schema)?;
