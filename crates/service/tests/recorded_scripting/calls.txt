@@ -533,3 +533,5 @@ with p as procedure (x int) returns int language sql as 'begin return 1; end' ca
 => ERR 944 42601 SQL compilation error: error line 0 at position -1\nnamed arguments [Y] do not match any signature for function P
 with p as procedure (x date) returns int language sql as 'begin return 1; end' call p(1)
 => ERR 1044 42P13 SQL compilation error: error line 0 at position -1\nInvalid argument types for function 'P': (NUMBER(1,0))
+declare r resultset; begin r := (with p as procedure () returns table () language sql as 'begin let q resultset := (select 1 as a); return table(q); end' call p()); return table(r); end
+=> [[1]] NUMBER(1,0)

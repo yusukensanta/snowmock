@@ -1477,7 +1477,7 @@ impl<'a> Reader<'a> {
         self.closing = Some(close);
         let step = if self.is(self.at, "EXECUTE") && self.is(self.at + 1, "IMMEDIATE") {
             self.execute()
-        } else if self.is(self.at, "CALL") {
+        } else if self.is(self.at, "CALL") || self.with_items().is_some() {
             self.call()
         } else if ["BEGIN", "DECLARE"]
             .iter()
