@@ -9,7 +9,7 @@ use snowmock_core::{SfError, SfResult, SfType, Timestamp};
 
 use crate::constraint::{Renamed, follow};
 use crate::grant::{self, Grant, Grantee, NewOwner, Revoke, Securable};
-use crate::load::LoadedFile;
+use crate::load::{History, LoadedFile, Partitions};
 use crate::model::{
     Changed, ColumnDef, CreateMode, Created, Database, Schema, Table, TableSettings,
     already_exists, does_not_exist, not_to_restore, parse_kind,
@@ -322,6 +322,24 @@ impl SqliteStore {
     /// When SQLite cannot be initialised.
     pub fn in_memory() -> SfResult<Self> {
         Self::init(Connection::open_in_memory().map_err(|e| sql_err(&e))?)
+    }
+
+    /// Makes every change of a load history fail, or work again: a test cuts
+    /// a statement there to see what it has committed by then.
+    ///
+    /// # Errors
+    /// When SQLite refuses.
+    #[cfg(feature = "test-util")]
+    pub fn refuse_history_changes(&self, refuse: bool) -> SfResult<()> {
+        let sql = if refuse {
+            "CREATE TEMP TRIGGER cut_insert BEFORE INSERT ON loads
+                 BEGIN SELECT RAISE(ABORT, 'cut'); END;
+             CREATE TEMP TRIGGER cut_delete BEFORE DELETE ON loads
+                 BEGIN SELECT RAISE(ABORT, 'cut'); END;"
+        } else {
+            "DROP TRIGGER cut_insert; DROP TRIGGER cut_delete;"
+        };
+        self.conn()?.execute_batch(sql).map_err(|e| sql_err(&e))
     }
 
     fn init(conn: Connection) -> SfResult<Self> {
@@ -1897,31 +1915,42 @@ impl MetadataStore for SqliteStore {
         expected: Option<&[String]>,
         parts: Vec<PartitionMeta>,
     ) -> SfResult<bool> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        require_table(&tx, table)?;
+        if !swap_partitions(&tx, table, expected, parts)? {
+            return Ok(false);
+        }
+        tx.commit().map_err(|e| sql_err(&e))?;
+        Ok(true)
+    }
+
+    fn write_table(
+        &self,
+        table: (&str, &str, &str),
+        partitions: Partitions<'_>,
+        history: History,
+    ) -> SfResult<bool> {
         let (db, sc, name) = table;
         let mut conn = self.conn()?;
         let tx = conn.transaction().map_err(|e| sql_err(&e))?;
         require_table(&tx, table)?;
-        if let Some(expected) = expected {
-            let current: Vec<String> = tx
-                .prepare(
-                    "SELECT path FROM partitions \
-                     WHERE database = ?1 AND schema = ?2 AND tbl = ?3 ORDER BY id",
-                )
-                .and_then(|mut stmt| {
-                    stmt.query_map(params![db, sc, name], |r| r.get(0))
-                        .and_then(Iterator::collect)
-                })
-                .map_err(|e| sql_err(&e))?;
-            if current != expected {
-                return Ok(false);
+        match partitions {
+            Partitions::Append(parts) => insert_partitions(&tx, table, parts)?,
+            Partitions::Replace { expected, parts } => {
+                if !swap_partitions(&tx, table, expected, parts)? {
+                    return Ok(false);
+                }
             }
         }
-        tx.execute(
-            "DELETE FROM partitions WHERE database = ?1 AND schema = ?2 AND tbl = ?3",
-            params![db, sc, name],
-        )
-        .map_err(|e| sql_err(&e))?;
-        insert_partitions(&tx, table, parts)?;
+        let files = match history {
+            History::Add(files) => files,
+            History::Replace(files) => {
+                delete_loads(&tx, (db, sc, name))?;
+                files
+            }
+        };
+        insert_loads(&tx, table, files)?;
         tx.commit().map_err(|e| sql_err(&e))?;
         Ok(true)
     }
@@ -1961,11 +1990,7 @@ impl MetadataStore for SqliteStore {
         )? {
             return Err(does_not_exist("Table", &format!("{db}.{sc}.{name}")));
         }
-        tx.execute(
-            "DELETE FROM loads WHERE database = ?1 AND schema = ?2 AND tbl = ?3",
-            params![db, sc, name],
-        )
-        .map_err(|e| sql_err(&e))?;
+        delete_loads(&tx, table)?;
         tx.commit().map_err(|e| sql_err(&e))
     }
 
@@ -2040,6 +2065,52 @@ fn require_table(tx: &rusqlite::Transaction<'_>, table: (&str, &str, &str)) -> S
     } else {
         Err(does_not_exist("Table", &format!("{db}.{sc}.{name}")))
     }
+}
+
+/// Puts `parts` in the place of `table`'s partitions; false, with nothing
+/// done, when `expected` isn't what it has.
+fn swap_partitions(
+    tx: &rusqlite::Transaction<'_>,
+    table: (&str, &str, &str),
+    expected: Option<&[String]>,
+    parts: Vec<PartitionMeta>,
+) -> SfResult<bool> {
+    let (db, sc, name) = table;
+    if let Some(expected) = expected {
+        let current: Vec<String> = tx
+            .prepare(
+                "SELECT path FROM partitions \
+                 WHERE database = ?1 AND schema = ?2 AND tbl = ?3 ORDER BY id",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map(params![db, sc, name], |r| r.get(0))
+                    .and_then(Iterator::collect)
+            })
+            .map_err(|e| sql_err(&e))?;
+        if current != expected {
+            return Ok(false);
+        }
+    }
+    tx.execute(
+        "DELETE FROM partitions WHERE database = ?1 AND schema = ?2 AND tbl = ?3",
+        params![db, sc, name],
+    )
+    .map_err(|e| sql_err(&e))?;
+    insert_partitions(tx, table, parts)?;
+    Ok(true)
+}
+
+/// Empties `table`'s load history.
+fn delete_loads(
+    tx: &rusqlite::Transaction<'_>,
+    (db, sc, name): (&str, &str, &str),
+) -> SfResult<()> {
+    tx.execute(
+        "DELETE FROM loads WHERE database = ?1 AND schema = ?2 AND tbl = ?3",
+        params![db, sc, name],
+    )
+    .map_err(|e| sql_err(&e))?;
+    Ok(())
 }
 
 /// Adds `files` to `table`'s load history.

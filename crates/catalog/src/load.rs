@@ -7,6 +7,32 @@
 
 use snowmock_core::Timestamp;
 
+use crate::PartitionMeta;
+
+/// What a change of a table's partitions does with them.
+#[derive(Debug)]
+pub enum Partitions<'a> {
+    /// Appends these.
+    Append(Vec<PartitionMeta>),
+    /// Puts `parts` in the place of all of them. With `expected`, only when
+    /// the table has exactly these paths in this order.
+    Replace {
+        /// The paths that the table must have, if it matters.
+        expected: Option<&'a [String]>,
+        /// The partitions that the table has then.
+        parts: Vec<PartitionMeta>,
+    },
+}
+
+/// What the same change does with the table's load history.
+#[derive(Debug)]
+pub enum History {
+    /// Adds these files.
+    Add(Vec<LoadedFile>),
+    /// Puts these in the place of all of them; none empties it.
+    Replace(Vec<LoadedFile>),
+}
+
 /// One staged file that was loaded into a table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedFile {

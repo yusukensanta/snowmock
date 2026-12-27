@@ -3597,6 +3597,7 @@ pub(crate) mod tests {
     mod binds;
     mod copy_options;
     mod format_by_name;
+    mod hard_stop;
     mod parquet;
     mod query;
     mod timestamp_tz;
@@ -3621,8 +3622,13 @@ pub(crate) mod tests {
         /// A session in `DB.PUBLIC` with the table `T (ID NUMBER, NAME VARCHAR)`
         /// and the stage `S`.
         pub(crate) fn new() -> Self {
+            Self::over(Arc::new(snowmock_catalog::MemoryStore::new()))
+        }
+
+        /// As [`Self::new`], with the metadata in `catalog`.
+        pub(crate) fn over(catalog: Arc<dyn snowmock_catalog::MetadataStore>) -> Self {
             let clock = Arc::new(VirtualClock::starting_at(Timestamp::from_micros(START)));
-            let svc = Arc::new(Service::new(clock.clone()));
+            let svc = Arc::new(Service::with_catalog(clock.clone(), catalog));
             let token = Self::login(&svc);
             let fixture = Self { svc, clock, token };
             for sql in [
