@@ -65,21 +65,37 @@ fn timestamp(ty: SfType) -> Option<(u8, u8)> {
     }
 }
 
-/// Whether a column of the timestamp type `column` takes a DEFAULT of the type
-/// `default` as far as its scale goes (recorded 2026-12-27, #918): of its own
-/// type one that is no finer, a `TIMESTAMP_TZ` in a column without a zone at any
-/// scale, and another timestamp type at the column's scale only.
-fn takes_scale(column: SfType, default: SfType) -> bool {
-    let (Some((column, scale)), Some((default, of_default))) =
-        (timestamp(column), timestamp(default))
-    else {
-        return true;
-    };
-    if column == default {
-        of_default <= scale
-    } else {
-        // `TIMESTAMP_TZ` is 2.
-        default == 2 || of_default == scale
+/// Whether `column` is of a date, a time or a timestamp type.
+fn temporal(column: SfType) -> bool {
+    matches!(column, SfType::Date | SfType::Time { .. }) || timestamp(column).is_some()
+}
+
+/// Whether a [`temporal`] column of the type `column` takes a DEFAULT of the
+/// type `default` (recorded 2026-12-27, #918 and #971). A string is taken by
+/// none; an untyped `NULL` is described as one of length 0. A date is taken by
+/// all. A time is taken by a date, by a time that is no coarser and by a
+/// timestamp of its scale. A timestamp is taken by a timestamp only: of the
+/// column's own type one that is no finer, a `TIMESTAMP_TZ` in a column without
+/// a zone at any scale, and another timestamp type at the column's scale only.
+fn takes_type(column: SfType, default: SfType) -> bool {
+    match (default, column) {
+        (SfType::Varchar { length }, _) => length == 0,
+        (SfType::Time { scale }, SfType::Time { scale: of_column }) => scale <= of_column,
+        (SfType::Time { scale }, _) => timestamp(column).is_none_or(|(_, of)| scale == of),
+        _ => {
+            let Some((default, of_default)) = timestamp(default) else {
+                return true;
+            };
+            let Some((column, scale)) = timestamp(column) else {
+                return false;
+            };
+            if column == default {
+                of_default <= scale
+            } else {
+                // `TIMESTAMP_TZ` is 2.
+                default == 2 || of_default == scale
+            }
+        }
     }
 }
 
@@ -336,19 +352,16 @@ impl CatalogExec<'_> {
         })
     }
 
-    /// `002262` for a number as the DEFAULT of a `VARIANT` column of `table`, for
-    /// a string as that of a `TIMESTAMP_TZ` (recorded 2026-12-26), and for a
-    /// timestamp of a scale that a timestamp column doesn't take
-    /// ([`takes_scale`]). One that the engine can't type here is left to fail
+    /// `002262` for a number as the DEFAULT of a `VARIANT` column of `table`, and
+    /// for a type that a column of a date, a time or a timestamp doesn't take
+    /// ([`takes_type`]). One that the engine can't type here is left to fail
     /// where it is used.
     pub(crate) fn check_default_type(&self, table: &Table, column: &ColumnDef) -> SfResult<()> {
-        let zoned = matches!(column.ty, SfType::TimestampTz { .. });
-        let timestamp = timestamp(column.ty).is_some();
+        let temporal = temporal(column.ty);
         let Some(default) = &column.default else {
             return Ok(());
         };
-        // An untyped NULL is described as a string.
-        if !timestamp && column.ty != SfType::Variant || default.eq_ignore_ascii_case("NULL") {
+        if !temporal && column.ty != SfType::Variant || default.eq_ignore_ascii_case("NULL") {
             return Ok(());
         }
         let value = self.value_as(table, column, EngineExpr::sql)?;
@@ -357,9 +370,8 @@ impl CatalogExec<'_> {
             .engine
             .describe(&sql, Vec::new(), self.statement_time());
         let refused = |ty: SfType| {
-            if timestamp {
-                zoned && matches!(ty, SfType::Varchar { length } if length > 0)
-                    || !takes_scale(column.ty, ty)
+            if temporal {
+                !takes_type(column.ty, ty)
             } else {
                 matches!(ty, SfType::Number { .. } | SfType::Float)
             }
