@@ -435,6 +435,10 @@ fn a_timestamp_too_far_for_the_engine_names_the_range() {
         fails(&format!("select '9999-12-31'::timestamp_{ty}"));
         fails(&format!("select x::timestamp_{ty} from far"));
         fails(&format!("select v::timestamp_{ty} from far"));
+        fails(&format!("select d::timestamp_{ty} from far"));
+        fails(&format!(
+            "select greatest('2024-01-01'::timestamp_{ty}, d) from far"
+        ));
         fails(&format!("select to_timestamp_{ty}('9999-12-31')"));
         fails(&format!("select to_timestamp_{ty}('9999', 'YYYY')"));
         let sql = format!("select try_cast('9999-12-31' as timestamp_{ty})");
@@ -443,6 +447,8 @@ fn a_timestamp_too_far_for_the_engine_names_the_range() {
         let sql = format!("insert into {ty} values ('nope'), ('9999-12-31')");
         assert_eq!(rows(&s, &sql).unwrap_err().code, "100035");
     }
+    // Snowflake has it, so NULL would hide a value.
+    fails("select try_cast(d as timestamp_tz) from far");
     // A `TIMESTAMP_TZ` column says that of the far value.
     for ty in ["ntz", "ltz"] {
         // Snowflake's error for a list of dates comes first.

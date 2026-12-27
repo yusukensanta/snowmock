@@ -18,6 +18,9 @@
 //! the zone. `INSERT` converts to the column's type with [`convert`]; a
 //! `VALUES` list passes its cells as text, so a `TIMESTAMP_LTZ` cell is written
 //! there as the column reads it.
+//!
+//! The casts between timestamps and other types that no zone changes are taken from the
+//! engine too ([`stamp_cast`]), but only when it has optimized the plan, or of a constant.
 
 use crate::typing::TypeOf as _;
 use std::sync::Arc;
@@ -26,7 +29,6 @@ use async_trait::async_trait;
 
 use arrow::array::timezone::Tz;
 use arrow::array::{Array, ArrayRef, AsArray, Date32Array, StringArray, Time64NanosecondArray};
-use arrow::compute::kernels::cast_utils::string_to_datetime;
 use arrow::compute::{CastOptions, cast_with_options};
 use arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
 use datafusion::catalog::Session;
@@ -35,7 +37,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::context::QueryPlanner;
-use datafusion::logical_expr::expr::{Case, Cast, ScalarFunction};
+use datafusion::logical_expr::expr::{Case, Cast, ScalarFunction, TryCast};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::{
     ColumnarValue, Expr, GroupingSet, LogicalPlan, Operator, Projection, ReturnFieldArgs,
@@ -49,13 +51,15 @@ use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
 use snowmock_core::{SfError, SfResult};
 
 use crate::as_text;
+use crate::cast::not_recognized;
 use crate::date_trunc::{civil_from_days, instant, local};
 use crate::detect;
-use crate::instants::{self, Stamp, at_offset, ltz_type, ntz_type};
+use crate::instants::{self, at_offset, ltz_type, ntz_type};
 use crate::lazy;
 use crate::number_text;
 use crate::plan_widths;
 use crate::session_formats::OWN_TEXT;
+use crate::stamp_cast;
 use crate::timestamp_tz::{self, is_timestamp_tz};
 use crate::widths::{self, Width};
 use crate::{outer_refs, random};
@@ -136,6 +140,13 @@ fn convert_plain(array: &ArrayRef, to: &DataType, tz: Tz, safe: bool) -> Result<
         safe,
         ..CastOptions::default()
     };
+    if is_text(array.data_type()) && matches!(to, DataType::Timestamp(..)) {
+        return if zoned(to) {
+            instants_of(array, tz, safe)
+        } else {
+            stamp_cast::cast(array, to, safe)
+        };
+    }
     let readable;
     let array = if is_text(array.data_type()) && detect::reads(to) {
         readable = detect::readable(array, to, safe)?;
@@ -150,6 +161,9 @@ fn convert_plain(array: &ArrayRef, to: &DataType, tz: Tz, safe: bool) -> Result<
     let array = numbers.as_ref().unwrap_or(array);
     let from = array.data_type();
     if !needs_zone(from, to) {
+        if stamp_cast::is_one(from, to) {
+            return stamp_cast::cast(array, to, safe);
+        }
         // The engine casts a `FLOAT` to `BOOLEAN`, but not a `NUMBER`.
         if *to == DataType::Boolean && matches!(from, DataType::Decimal128(..)) {
             let float = cast_with_options(array, &DataType::Float64, &options)?;
@@ -163,27 +177,16 @@ fn convert_plain(array: &ArrayRef, to: &DataType, tz: Tz, safe: bool) -> Result<
     if is_timestamp_tz(from) {
         return from_tz(array, to, &options);
     }
-    let times = times(array, &options)?;
+    let times = stamp_cast::nanos(array, safe)?;
     if zoned(to) {
-        let text = if is_text(from) {
-            Some(cast_with_options(array, &DataType::Utf8, &options)?)
-        } else {
-            None
-        };
-        let text = text.as_ref().map(AsArray::as_string::<i32>);
-        let out = times.into_iter().enumerate().map(|(i, v)| {
-            let Some(v) = v else { return Ok(None) };
-            let out = match text {
-                Some(text) if has_offset(text.value(i), v) => Some(v),
-                text => from_wall(v, tz, text.is_some()),
-            };
-            match out.filter(|at| instants::fits(*at)) {
-                None if !safe => Err(overflow()),
-                out => Ok(out),
+        let out = times.into_iter().map(|wall| {
+            let at = wall.and_then(|wall| from_wall(wall, tz, false));
+            match at.filter(|at| instants::fits(*at)) {
+                None if wall.is_some() && !safe => Err(overflow()),
+                at => Ok(at),
             }
         });
-        let out = instants::column(true, out, overflow)?;
-        return Ok(cast_with_options(&out, to, &options)?);
+        return instants::column(true, out, overflow);
     }
     // The wall clock of each instant, and how far it is ahead of UTC.
     let walls = times.into_iter().map(|at| {
@@ -195,16 +198,6 @@ fn convert_plain(array: &ArrayRef, to: &DataType, tz: Tz, safe: bool) -> Result<
         .transpose()
     });
     from_clocks(walls, to, &options)
-}
-
-/// The dates and timestamps of `array`, or its text, which [`detect::readable`] has
-/// made readable, as nanoseconds since 1970.
-fn times(array: &ArrayRef, options: &CastOptions) -> Result<Vec<Option<i128>>> {
-    if matches!(Stamp::of(array.data_type()), Some(Stamp::Ntz | Stamp::Ltz)) {
-        return Ok(instants::values(array)?.collect());
-    }
-    let times = cast_with_options(array, &ntz_type(), options)?;
-    Ok(instants::values(&times)?.collect())
 }
 
 /// Wall clocks, each with how far it is ahead of UTC, as `to`: a date, a time, a
@@ -272,14 +265,29 @@ fn from_tz(array: &ArrayRef, to: &DataType, options: &CastOptions) -> Result<Arr
     from_clocks(walls, to, &options)
 }
 
-/// Whether the timestamp string names its offset, given its nanoseconds as
-/// read in UTC: one that doesn't is read differently an hour to the east.
-fn has_offset(text: &str, in_utc: i128) -> bool {
-    let east: Option<Tz> = "+01:00".parse().ok();
-    east.and_then(|tz| string_to_datetime(&tz, text).ok())
-        .and_then(|t| t.timestamp_nanos_opt())
-        .map(i128::from)
-        == Some(in_utc)
+/// The instants that the strings in `array` stand for; one that names no offset is a
+/// wall clock in `tz`.
+fn instants_of(array: &ArrayRef, tz: Tz, safe: bool) -> Result<ArrayRef> {
+    let texts = cast_with_options(array, &DataType::Utf8, &CastOptions::default())?;
+    let read = |text: &str| {
+        let Some((wall, offset)) = detect::timestamp(text) else {
+            return Err(not_recognized("100035", "Timestamp", text));
+        };
+        let at = match offset {
+            Some(minutes) => Some(wall - i128::from(minutes) * 60 * SECOND),
+            None => from_wall(wall, tz, true),
+        };
+        at.filter(|at| instants::fits(*at))
+            .ok_or_else(|| detect::far_timestamp(Some(text)))
+    };
+    let out = texts.as_string::<i32>().iter().map(|text| {
+        match text.map(read) {
+            Some(Err(_)) if safe => Ok(None),
+            at => at.transpose(),
+        }
+        .map_err(|e| DataFusionError::External(Box::new(e)))
+    });
+    instants::column(true, out, overflow)
 }
 
 /// The instant of a wall clock in `tz`; `None` where the zone has none.
@@ -368,7 +376,14 @@ enum Op {
     /// A cast [`rewrite`] replaced: the target, and whether it was a
     /// `TRY_CAST`.
     Cast(DataType, bool),
+    /// The same for one in which no zone has a part ([`stamp_cast`]), which
+    /// [`read_texts`] replaced.
+    Plain(DataType, bool),
 }
+
+/// The names of [`Op::Plain`].
+pub(crate) const STAMP_CAST: &str = "snowmock_stamp_cast";
+pub(crate) const TRY_STAMP_CAST: &str = "snowmock_try_stamp_cast";
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Ltz {
@@ -394,6 +409,7 @@ pub(crate) fn tried(func: &ScalarUDF, from: &DataType) -> Option<ScalarUDF> {
         Op::ToLtz if from.is_string() => Op::TryToLtz,
         Op::Readable(to, false) => Op::Readable(to.clone(), true),
         Op::Cast(to, false) => Op::Cast(to.clone(), true),
+        Op::Plain(to, false) => Op::Plain(to.clone(), true),
         _ => return None,
     };
     Some(udf(op, &ltz.time_zone))
@@ -406,7 +422,7 @@ pub(crate) fn cast_of(func: &ScalarUDF) -> Option<(DataType, bool)> {
     match &ltz.op {
         Op::ToLtz => Some((ltz_type(), false)),
         Op::TryToLtz => Some((ltz_type(), true)),
-        Op::Cast(to, try_) => Some((to.clone(), *try_)),
+        Op::Cast(to, try_) | Op::Plain(to, try_) => Some((to.clone(), *try_)),
         Op::Cell(to) if is_text(to) => Some((to.clone(), false)),
         Op::Cell(_) | Op::Readable(..) => None,
     }
@@ -421,6 +437,8 @@ impl ScalarUDFImpl for Ltz {
             Op::Cell(_) => "snowmock_ltz_cell",
             Op::Cast(_, false) => "snowmock_ltz_cast",
             Op::Cast(_, true) => "snowmock_try_ltz_cast",
+            Op::Plain(_, false) => STAMP_CAST,
+            Op::Plain(_, true) => TRY_STAMP_CAST,
         }
     }
 
@@ -445,7 +463,7 @@ impl ScalarUDFImpl for Ltz {
             Op::ToLtz => (ltz_type(), false),
             Op::TryToLtz => (ltz_type(), true),
             Op::Cell(_) => (DataType::Utf8, false),
-            Op::Cast(to, try_) => (to.clone(), *try_),
+            Op::Cast(to, try_) | Op::Plain(to, try_) => (to.clone(), *try_),
         };
         let field = Field::new(self.name(), ty, try_ || input.is_nullable());
         // As through the engine's cast, the field's metadata stays.
@@ -463,6 +481,7 @@ impl ScalarUDFImpl for Ltz {
             Op::Readable(to, try_) => detect::readable(&array, to, *try_)?,
             Op::Cell(to) => cells(&array, to, tz)?,
             Op::Cast(to, try_) => convert(&array, to, tz, *try_)?,
+            Op::Plain(to, try_) => stamp_cast::cast(&array, to, *try_)?,
             op => {
                 let try_ = *op == Op::TryToLtz;
                 // A source the zone has no say in (a number, say) is cast as
@@ -488,8 +507,7 @@ impl ScalarUDFImpl for Ltz {
                     } else {
                         Arc::clone(&array)
                     };
-                    let times = cast_with_options(&source, &ntz_type(), &options)?;
-                    instants::column(true, instants::values(&times)?.map(Ok), overflow)?
+                    stamp_cast::cast(&source, &ltz_type(), try_)?
                 }
             }
         };
@@ -515,12 +533,8 @@ fn cells(array: &ArrayRef, to: &DataType, tz: Tz) -> Result<ArrayRef> {
             .collect::<Result<StringArray>>()?;
         return Ok(Arc::new(texts));
     }
-    let options = CastOptions {
-        safe: false,
-        ..CastOptions::default()
-    };
-    let held = cast_with_options(array, &ltz_type(), &options)?;
-    let texts = instants::values(&held)?
+    let texts = stamp_cast::nanos(array, false)?
+        .into_iter()
         .map(|at| text(at, tz))
         .collect::<Result<StringArray>>()?;
     Ok(Arc::new(texts))
@@ -606,6 +620,28 @@ pub(crate) fn instant_of(expr: &Expr) -> Option<&Column> {
         Expr::Column(column) => Some(column),
         _ => None,
     }
+}
+
+/// `filter` with the engine's casts again in place of [`Op::Plain`]: the engine's
+/// pruner reads no function.
+pub(crate) fn with_engine_casts(filter: Expr) -> Result<Expr> {
+    filter
+        .transform_up(|e| {
+            let Expr::ScalarFunction(f) = &e else {
+                return Ok(Transformed::no(e));
+            };
+            let ltz = f.func.inner().downcast_ref::<Ltz>();
+            let (Some(Op::Plain(to, try_)), [value]) = (ltz.map(|l| &l.op), &f.args[..]) else {
+                return Ok(Transformed::no(e));
+            };
+            let (value, to) = (Box::new(value.clone()), to.clone());
+            Ok(Transformed::yes(if *try_ {
+                Expr::TryCast(TryCast::new(value, to))
+            } else {
+                Expr::Cast(Cast::new(value, to))
+            }))
+        })
+        .map(|t| t.data)
 }
 
 /// The columns `node`'s expressions read.
@@ -844,8 +880,41 @@ fn read_texts(
         ));
         Ok(true)
     };
+    // The engine's casts from and to timestamps, whole.
+    let plain = |arg: &mut Expr, to: &DataType, try_: bool| -> Result<Option<Expr>> {
+        if !detect::reads(to)
+            || (constants && (arg.any_column_refs() || arg.contains_outer()))
+            || !stamp_cast::is_one(&arg.type_of(&schema)?, to)
+        {
+            return Ok(None);
+        }
+        Ok(Some(Expr::ScalarFunction(ScalarFunction::new_udf(
+            Arc::new(udf(Op::Plain(to.clone(), try_), time_zone)),
+            vec![std::mem::take(arg)],
+        ))))
+    };
     map_named(node, |e| {
         e.transform_up(|mut e| {
+            let own = match &mut e {
+                Expr::Cast(c) => plain(&mut c.expr, c.field.data_type(), false)?,
+                Expr::TryCast(c) => plain(&mut c.expr, c.field.data_type(), true)?,
+                Expr::ScalarFunction(f) if f.args.len() == 1 => match f.func.name() {
+                    "to_date" => plain(&mut f.args[0], &DataType::Date32, false)?,
+                    "to_time" => {
+                        let time = DataType::Time64(TimeUnit::Nanosecond);
+                        plain(&mut f.args[0], &time, false)?
+                    }
+                    // Of a number it counts seconds, unlike a cast.
+                    "to_timestamp" if is_text(&f.args[0].type_of(&schema)?) => {
+                        plain(&mut f.args[0], &ntz_type(), false)?
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(own) = own {
+                return Ok(Transformed::yes(own));
+            }
             let changed = match &mut e {
                 Expr::Cast(c) => wrap(&mut c.expr, c.field.data_type(), false)?,
                 Expr::TryCast(c) => wrap(&mut c.expr, c.field.data_type(), true)?,
@@ -853,7 +922,6 @@ fn read_texts(
                     let to = match f.func.name() {
                         "to_date" => DataType::Date32,
                         "to_time" => DataType::Time64(TimeUnit::Nanosecond),
-                        "to_timestamp" => DataType::Timestamp(TimeUnit::Nanosecond, None),
                         _ => return Ok(Transformed::no(e)),
                     };
                     wrap(&mut f.args[0], &to, false)?
@@ -1193,7 +1261,7 @@ fn rewrite_expr(expr: Expr, schema: &DFSchema, time_zone: &str) -> Result<Transf
                     .map(|t| zoned(&t) || is_timestamp_tz(&t))? =>
         {
             let value = f.args.remove(0);
-            let wall = DataType::Timestamp(TimeUnit::Nanosecond, None);
+            let wall = ntz_type();
             f.args.push(call(wall, false, value));
             Transformed::yes(Expr::ScalarFunction(f))
         }
@@ -1232,21 +1300,21 @@ mod tests {
     }
 
     #[test]
-    fn a_string_names_its_offset_or_not() {
-        let utc: Tz = zone("+00:00").unwrap();
-        let named = |s: &str| {
-            let read = string_to_datetime(&utc, s).unwrap();
-            has_offset(s, read.timestamp_nanos_opt().unwrap().into())
-        };
-        for s in [
-            "2024-05-17 00:30:00Z",
-            "2024-05-17T00:30:00+01:00",
-            "2024-05-17 00:30:00 +0000",
+    fn a_string_names_its_offset_or_is_a_wall_clock() {
+        let kolkata: Tz = zone("Asia/Kolkata").unwrap();
+        let hour = 3_600 * SECOND;
+        for (text, at) in [
+            ("1970-01-01 10:00:00Z", 10 * hour),
+            ("1970-01-01T10:00:00+01:00", 9 * hour),
+            ("1970-01-01 10:00:00 +0000", 10 * hour),
+            ("1970-01-01 05:30:00", 0),
+            ("1970-01-01", -11 * hour / 2),
+            // Its wall clock is past the last instant, but its instant isn't.
+            ("2262-04-12", 106_752 * DAY - 11 * hour / 2),
         ] {
-            assert!(named(s), "{s}");
-        }
-        for s in ["2024-05-17", "2024-05-17 00:30:00", "2024-05-17T00:30:00.5"] {
-            assert!(!named(s), "{s}");
+            let array: ArrayRef = Arc::new(StringArray::from(vec![text]));
+            let out = convert(&array, &ltz_type(), kolkata, false).unwrap();
+            assert_eq!(instants::value(&out, 0).unwrap(), Some(at), "{text}");
         }
     }
 

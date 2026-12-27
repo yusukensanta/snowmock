@@ -27,7 +27,6 @@ use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, Decimal128Array};
-use arrow::compute::{CastOptions, cast_with_options};
 use arrow::datatypes::{DataType, Date32Type, Field, FieldRef, Time64NanosecondType, TimeUnit};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
@@ -40,8 +39,9 @@ use snowmock_core::SfError;
 
 use crate::StatementTime;
 use crate::date_trunc::{Part, civil_from_days, cut_day, days_from_civil, local};
-use crate::instants::{self, Stamp, at_offset};
+use crate::instants::{self, Stamp, at_offset, ltz_type, ntz_type};
 use crate::ltz;
+use crate::stamp_cast;
 
 const DAY: i128 = 86_400_000_000_000;
 const SECOND: i128 = 1_000_000_000;
@@ -218,16 +218,17 @@ impl Calendar {
         if let DataType::Timestamp(unit, zone) = array.data_type()
             && *unit != TimeUnit::Nanosecond
         {
-            let nanos = DataType::Timestamp(TimeUnit::Nanosecond, zone.clone());
-            let strict = CastOptions {
-                safe: false,
-                ..CastOptions::default()
+            let held = if zone.is_some() {
+                ltz_type()
+            } else {
+                ntz_type()
             };
-            let cast = cast_with_options(array, &nanos, &strict).map_err(|_| {
-                sf(SfError::not_supported(
-                    "a timestamp this far from the epoch",
-                ))
-            })?;
+            let cast =
+                stamp_cast::cast(&array.slice(0, array.len()), &held, false).map_err(|_| {
+                    sf(SfError::not_supported(
+                        "a timestamp this far from the epoch",
+                    ))
+                })?;
             return self.read_array(measure, cast.as_ref(), time_zone);
         }
         let out: Decimal128Array = match array.data_type() {

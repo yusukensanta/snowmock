@@ -40,6 +40,7 @@ use crate::formats::{Format, Written};
 use crate::instants::{self, Stamp, at_offset, ltz_type, ntz_type};
 use crate::now;
 use crate::session_formats::{OWN_TEXT, SessionFormats};
+use crate::stamp_cast;
 use crate::variant::typed::Typed;
 use crate::week::{arity_error, sf};
 use crate::widths::{self, Width};
@@ -936,7 +937,7 @@ fn written(array: &ArrayRef, tz: Tz, scale: u8) -> Result<Vec<Option<Written>>> 
             } else {
                 ntz_type()
             };
-            return written(&cast(array, &held)?, tz, scale);
+            return written(&stamp_cast::cast(array, &held, true)?, tz, scale);
         }
         ty => match Stamp::of(ty) {
             Some(Stamp::Ntz) => instants::values(array)?

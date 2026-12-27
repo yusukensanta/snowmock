@@ -201,7 +201,7 @@ pub(crate) fn reads(to: &DataType) -> bool {
 }
 
 /// The timestamps that the engine has: it counts nanoseconds in 64 bits.
-const RANGE: &str = "outside 1677-09-21 to 2262-04-11";
+pub(crate) const RANGE: &str = "outside 1677-09-21 to 2262-04-11";
 
 /// A timestamp that Snowflake has and the engine doesn't. `text` is how it was
 /// written, where that is known.
