@@ -1686,7 +1686,8 @@ mod tests {
     #[test]
     fn a_truncated_or_damaged_file_is_an_error_and_no_panic() {
         // Long enough that a compressor writes more than a header.
-        let plain: String = (0..500).map(|i| format!("{i},name {i}\n")).collect();
+        let lines: Vec<String> = (0..500).map(|i| format!("{i},name {i}\n")).collect();
+        let plain = lines.concat();
         let mut bz2 = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
         bz2.write_all(plain.as_bytes()).unwrap();
         let mut zstd = zstd::stream::write::Encoder::new(Vec::new(), 0).unwrap();
