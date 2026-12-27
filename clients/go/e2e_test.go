@@ -290,3 +290,23 @@ func TestLargeArrayBinds(t *testing.T) {
 	}
 	same(t, query(t, conn, "select * from t order by id"), expected)
 }
+
+// Go sends a DATE with its time of day, and a nil as TEXT (#1013).
+func TestDateTimeAndBinaryBinds(t *testing.T) {
+	conn := connect(t)
+	ctx := context.Background()
+	_, err := conn.ExecContext(ctx, "create table b (d date, t time, b binary)")
+	check(t, err)
+	day := time.Date(1969, 12, 31, 13, 0, 0, 0, time.UTC)
+	clock := time.Date(1, 1, 1, 3, 4, 5, 500000000, time.UTC)
+	insert := "insert into b values (?, ?, ?)"
+	_, err = conn.ExecContext(ctx, insert,
+		gosnowflake.DataTypeDate, day, gosnowflake.DataTypeTime, clock, gosnowflake.DataTypeBinary, []byte{0, 255})
+	check(t, err)
+	_, err = conn.ExecContext(ctx, insert, nil, nil, nil)
+	check(t, err)
+	found := query(t, conn, "select d::varchar, to_varchar(t, 'HH24:MI:SS.FF1'), hex_encode(b) from b order by d")
+	if len(found) != 2 || found[0] != "1969-12-31|03:04:05.5|00FF" {
+		t.Fatalf("%q", found)
+	}
+}

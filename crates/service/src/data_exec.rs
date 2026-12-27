@@ -102,9 +102,18 @@ fn bind_literal(bind: &Bind, row: Option<usize>) -> SfResult<BindLiteral> {
     };
     let (ty, v) = bind.convert(value.as_deref())?;
     match ty {
-        SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. } => {
-            crate::variables::typed_literal(ty, &v)
-        }
+        // The cast of a value (see `literal`): with a length, the engine refuses the rows
+        // of an array that has both.
+        SfType::Binary { .. } if v == Value::Null => Ok(BindLiteral::Cast {
+            text: None,
+            ty: "BINARY".to_string(),
+        }),
+        SfType::Date
+        | SfType::Time { .. }
+        | SfType::Binary { .. }
+        | SfType::TimestampNtz { .. }
+        | SfType::TimestampLtz { .. }
+        | SfType::TimestampTz { .. } => crate::variables::typed_literal(ty, &v),
         _ => literal(v),
     }
 }
