@@ -18,8 +18,9 @@ struct Found<'a> {
 
 /// The columns of the files at a location: those of every file, by name, which
 /// without a header is by place (recorded 2026-12-27). With `ordered`, the
-/// `ORDER BY` of Snowpark, which reads a CSV file by place, files whose names
-/// disagree on the places are refused.
+/// `ORDER BY` of Snowpark, files with different columns are refused, as for
+/// Parquet: with a `PATTERN` it asks again without it when it gets an error, so
+/// the files may be ones that the data frame doesn't read.
 pub(super) fn text_columns(
     ordered: bool,
     format: &FileFormat,
@@ -30,8 +31,8 @@ pub(super) fn text_columns(
     let mut found: Vec<Found<'_>> = Vec::new();
     // Where each name is in `found`.
     let mut places: HashMap<String, usize> = HashMap::new();
-    // The names of the CSV file with the most of them so far.
-    let mut longest: Vec<String> = Vec::new();
+    // The names of the first CSV file that has any.
+    let mut first_names: Option<Vec<String>> = None;
     for (file, bytes) in &mut files {
         let path = stage.path(&file.file);
         let bytes = std::mem::take(bytes);
@@ -40,16 +41,14 @@ pub(super) fn text_columns(
                 let text = load::text(path, bytes, csv.compression)?;
                 let columns = infer::csv(&text, csv)?;
                 let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
-                // Which place Snowflake gives a column then isn't determined
-                // by anything recorded.
-                if ordered && !longest.starts_with(&names) && !names.starts_with(&longest) {
+                // A header alone or an empty file has no columns to differ.
+                if ordered
+                    && !names.is_empty()
+                    && *first_names.get_or_insert_with(|| names.clone()) != names
+                {
                     return Err(SfError::not_supported(format!(
-                        "INFER_SCHEMA ... ORDER BY over CSV files with different columns at one \
-                         place ('{path}')"
+                        "INFER_SCHEMA ... ORDER BY over CSV files with different columns ('{path}')"
                     )));
-                }
-                if names.len() > longest.len() {
-                    longest = names;
                 }
                 columns
             }

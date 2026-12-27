@@ -5086,21 +5086,18 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>()
         };
         let snowpark = " ORDER BY ORDER_ID, COLUMN_NAME";
-        // Another column at the end: the places agree.
+        // Another column at the end.
         put("more", "a.csv", "A,B\n1,x\n");
         put("more", "b.csv", "A,B,C\nz,y,1.25\n");
-        for order in ["", snowpark] {
-            assert_eq!(
-                listed("more", "head", order),
-                [
-                    "A TEXT 0 more/a.csv, more/b.csv",
-                    "B TEXT 1 more/a.csv, more/b.csv",
-                    "C NUMBER(3, 2) 2 more/b.csv",
-                ]
-            );
-        }
-        // Another order: a column has the place of the first file that has it,
-        // and Snowpark, which reads by place, is refused.
+        assert_eq!(
+            listed("more", "head", ""),
+            [
+                "A TEXT 0 more/a.csv, more/b.csv",
+                "B TEXT 1 more/a.csv, more/b.csv",
+                "C NUMBER(3, 2) 2 more/b.csv",
+            ]
+        );
+        // Another order: a column has the place of the first file that has it.
         put("turned", "a.csv", "A,B\n1,x\n");
         put("turned", "b.csv", "B,A\ny,2\n");
         assert_eq!(
@@ -5110,8 +5107,11 @@ pub(crate) mod tests {
                 "B TEXT 1 turned/a.csv, turned/b.csv",
             ]
         );
-        let refused = f.error(&query("turned", "head", snowpark));
-        assert_eq!(refused.code, "SNOWMOCK-0001");
+        // Snowpark's form is refused over files that differ.
+        for to in ["more", "turned"] {
+            let refused = f.error(&query(to, "head", snowpark));
+            assert_eq!(refused.code, "SNOWMOCK-0001", "{to}");
+        }
         // A header alone and an empty file add nothing.
         put("bare", "a.csv", "A,B\n1,x\n");
         put("bare", "b.csv", "A,C\n");
@@ -5126,7 +5126,7 @@ pub(crate) mod tests {
         assert_eq!(listed("none", "head", ""), Vec::<String>::new());
         // Without a header the columns are those of the places.
         assert_eq!(
-            listed("more", "bare", snowpark),
+            listed("more", "bare", ""),
             [
                 "c1 TEXT 0 more/a.csv, more/b.csv",
                 "c2 TEXT 1 more/a.csv, more/b.csv",
