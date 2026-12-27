@@ -58,6 +58,7 @@ mod stage_exec;
 mod table_writes;
 mod temporary;
 mod txn;
+mod upgrade;
 mod variables;
 mod views;
 
@@ -759,6 +760,9 @@ impl Service {
         catalog: Arc<dyn MetadataStore>,
         storage: snowmock_storage::PartitionStore,
     ) -> Self {
+        // What an older version left in a data directory. Should it fail, the
+        // routines stay as they were, which is how they are read without it.
+        let _ = upgrade::routines(catalog.as_ref(), clock.now());
         let temporary = Arc::new(temporary::Sessions::default());
         let sequences = sequences::CatalogSequences {
             catalog: Arc::clone(&catalog),

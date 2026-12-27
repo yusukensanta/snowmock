@@ -58,6 +58,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 
 ### SQL and types
 
+- A function or procedure that v0.14.13 or earlier stored is listed with its language, return type and body, but without the names of its arguments, and a call of it is refused until it is created again ([generic objects](internals/generic-objects.md), #945).
 - `SELECT TOP n` is `LIMIT n` (recorded 2026-12-26, #716). `TOP` beside a `LIMIT` fails with `SNOWMOCK-0001`, on Snowflake with a compilation error, and so do `TOP (n)`, on Snowflake with `002139`, and a `TOP` in a recursive CTE.
 - `EXCEPT ALL` and `INTERSECT ALL` fail with `000002`, as on Snowflake (recorded 2026-12-26). Up to v0.14.13 they ran and returned wrong rows.
 - `MINUS` is `EXCEPT` (recorded 2026-12-26, #718). `DISTINCT` or `BY NAME` behind anything but `UNION` is a syntax error, as on Snowflake (#808).

@@ -58,6 +58,7 @@ mod limits;
 mod marked;
 mod merge;
 pub mod names;
+mod old_routine;
 mod one_key;
 mod pivot;
 mod placeholder;
@@ -123,6 +124,7 @@ pub use limits::{is_large, stack_size};
 pub use marked::mark_arguments;
 pub use merge::{ByName, Merge, MergeClause, MergeStatement, ROW_NUMBER, TARGET};
 pub use names::ObjName;
+pub use old_routine::{UpgradedRoutine, upgraded_routine};
 pub use one_key::written_names;
 pub use placeholder::Placeholder;
 pub use query::{
