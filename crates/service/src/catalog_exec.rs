@@ -1168,6 +1168,9 @@ impl CatalogExec<'_> {
                     .store
                     .object(&key)?
                     .ok_or_else(|| does_not_exist(&ty.display_name(), &key.qualified()))?;
+                if ty.name == "TASK" {
+                    return Ok(Output::show(self.task_output(&[object])?));
+                }
                 Ok(Output::show(show::describe_object(&object)))
             }
             Compiled::ShowObjects { ty, scope, filter } => self.show_objects(ty, scope, &filter),
@@ -1245,6 +1248,9 @@ impl CatalogExec<'_> {
             properties.insert(typed::CHANGED_BY.into(), self.context.user.clone());
         }
         typed::normalize(&key.kind, &key.name, &mut properties)?;
+        if key.kind == "TASK" {
+            self.check_task(&key, mode, &properties, definition.as_deref())?;
+        }
         if let Some(refers) = self.refers(&key.kind, definition.as_deref()) {
             properties.insert(typed::REFERS.into(), refers);
         }
@@ -1316,6 +1322,13 @@ impl CatalogExec<'_> {
             role: Some(self.context.role.as_str()),
             warehouse: self.context.warehouse.as_deref(),
         };
+        if ty.name == "TASK" {
+            let tasks =
+                self.store
+                    .objects(ty.storage_name(), database.as_deref(), schema.as_deref())?;
+            let kept = filter.apply(tasks, |o| &o.key.name);
+            return Ok(Output::show(self.task_output(&kept)?));
+        }
         Ok(Output::show(show::show_objects(
             self.store,
             ty,
@@ -1426,6 +1439,9 @@ impl CatalogExec<'_> {
         }
         if dropped {
             self.reassign_from_role(&key, &self.context.role)?;
+            if key.kind == "TASK" {
+                self.cut_task(&key)?;
+            }
         }
         match (dropped, if_exists) {
             (true, _) => Ok(Output::status(format!("{shown} successfully dropped."))),
@@ -1477,11 +1493,17 @@ impl CatalogExec<'_> {
     }
 
     /// `ALTER ... SET` on a generic object.
-    fn set_properties(object: &mut CatalogObject, mut props: BTreeMap<String, String>) {
+    fn set_properties(
+        &self,
+        object: &mut CatalogObject,
+        mut props: BTreeMap<String, String>,
+    ) -> SfResult<()> {
+        self.check_task_set(object, &props)?;
         if let Some(comment) = props.remove("COMMENT") {
             object.comment = Some(comment);
         }
         object.properties.append(&mut props);
+        Ok(())
     }
 
     fn alter_object(
@@ -1533,6 +1555,7 @@ impl CatalogExec<'_> {
                     return Err(already_exists(&key.qualified()));
                 }
                 typed::rename_view_text(&mut object.properties, &object.key.name);
+                crate::tasks::leave_predecessors(&key, &mut object);
             }
             ObjectAlter::Set(props) if key.kind == sequence::KIND => {
                 sequence::alter(&mut object, props)?;
@@ -1540,7 +1563,7 @@ impl CatalogExec<'_> {
             ObjectAlter::CreateOrAlter(props) => {
                 sequence::create_or_alter(&mut object, props)?;
             }
-            ObjectAlter::Set(props) => Self::set_properties(&mut object, props),
+            ObjectAlter::Set(props) => self.set_properties(&mut object, props)?,
             ObjectAlter::Secure(secure) => {
                 let words = object.properties.remove("MODIFIERS").unwrap_or_default();
                 let mut words: Vec<&str> = words
@@ -1584,6 +1607,10 @@ impl CatalogExec<'_> {
         }
         let new = object.key.clone();
         self.store.update_object(&key, object)?;
+        // Snowflake has no `ALTER TASK ... RENAME`: here the old name is gone.
+        if key.kind == "TASK" && new != key {
+            self.cut_task(&key)?;
+        }
         if key.kind == sequence::KIND && new != key {
             self.store
                 .replace_defaults(&sequence::default_of(&key), &sequence::default_of(&new))?;
