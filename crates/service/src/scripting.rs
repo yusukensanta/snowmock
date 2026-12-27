@@ -2237,6 +2237,37 @@ impl<'a> Run<'a> {
         Ok(binds)
     }
 
+    /// Fails for a variable in `FROM TABLE(:t)` that holds no name, as on
+    /// Snowflake (recorded 2026-12-27).
+    fn variables_name_tables(&self, statement: &Fragment) -> SfResult<()> {
+        for name in statement.table_names() {
+            let variable = self.variable(name)?;
+            let error = match variable.value {
+                Value::Text(text) if !text.is_empty() => continue,
+                Value::Text(_) => SfError::new(
+                    "000904",
+                    "42000",
+                    "SQL compilation error: error line 0 at position -1\ninvalid identifier ''",
+                ),
+                Value::Number { scale: 0, .. } => SfError::new(
+                    "000002",
+                    "0A000",
+                    "Unsupported feature 'Bind by Object ID'.",
+                ),
+                _ => SfError::new(
+                    "002003",
+                    "42S02",
+                    format!(
+                        "SQL compilation error:\nObject '\"{}\"' does not exist or not authorized.",
+                        name.written
+                    ),
+                ),
+            };
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn sql_answer(&mut self, statement: &Fragment) -> Ran<QueryOutcome> {
         let failed = in_statement(statement.place);
         if script::is_view_of_variables(statement) {
@@ -2248,6 +2279,7 @@ impl<'a> Run<'a> {
         }
         self.no_elements_bound(&statement.names).map_err(&failed)?;
         self.no_variable_for_a_table(statement).map_err(&failed)?;
+        self.variables_name_tables(statement).map_err(&failed)?;
         if script::takes_binds(&statement.text) {
             let binds = self.binds(&statement.names).map_err(&failed)?;
             self.run(&statement.text, &binds).map_err(&failed)

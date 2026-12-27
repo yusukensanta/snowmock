@@ -352,6 +352,7 @@ recorded! {
     timestamp_tz_columns
     scalar_subqueries
     star_arguments
+    subquery_in_branch
     subquery_joins
     top
     ungrouped_columns
