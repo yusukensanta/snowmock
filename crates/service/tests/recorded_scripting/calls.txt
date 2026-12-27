@@ -493,7 +493,6 @@ call h8x()
 => [["VERIFY_UDF"]] VARCHAR(134217728)
 call h2x()
 => ERR 2141 42601 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 6 : SQL compilation error:\nUnknown user-defined function DB.PUBLIC.P.
-snowmock: ERR SNOWMOCK-0001 0A000 a name without its schema (db..name) in a block of Snowflake Scripting is not supported by snowmock yet
 call h5x(true, true)
 => ERR 2139 02000 SQL compilation error:\nUnknown function H5X.
 

@@ -591,8 +591,9 @@ pub(crate) fn procedures(store: &dyn MetadataStore, full: &Full) -> SfResult<Vec
 /// types. A type is `None` for a NULL without one.
 ///
 /// # Errors
-/// `002139` when there is none; those of [`fitting`] and [`pick`]; `000943` for
-/// arguments with and without names; `SNOWMOCK-0001` for one that isn't in SQL.
+/// `002139` when there is none, `002141` for a name with its schema; those of
+/// [`fitting`] and [`pick`]; `000943` for arguments with and without names;
+/// `SNOWMOCK-0001` for one that isn't in SQL.
 pub(crate) fn procedure(
     store: &dyn MetadataStore,
     (written, full): (&ObjName, &Full),
@@ -601,10 +602,16 @@ pub(crate) fn procedure(
 ) -> SfResult<Procedure> {
     let objects = procedures(store, full)?;
     if objects.is_empty() {
+        // A name with its schema is told apart from one without (recorded).
+        let (code, sqlstate, what) = if written.0.len() > 1 {
+            ("002141", "42601", "user-defined function")
+        } else {
+            ("002139", "02000", "function")
+        };
         return Err(SfError::new(
-            "002139",
-            "02000",
-            format!("SQL compilation error:\nUnknown function {written}."),
+            code,
+            sqlstate,
+            format!("SQL compilation error:\nUnknown {what} {written}."),
         ));
     }
     let overloads: Vec<Overload> = objects.iter().map(|o| Overload::of(o, false)).collect();
