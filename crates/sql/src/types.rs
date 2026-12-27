@@ -61,12 +61,24 @@ fn grouped(n: u64) -> String {
 }
 
 /// Fails if a cast in `tree` is to a string or binary type of a length that
-/// there isn't.
+/// there isn't, or to a `UUID`: the engine holds one as 16 bytes, which are to
+/// be a timestamp (ADR 0016), and makes one of a `BINARY`, which Snowflake
+/// doesn't (recorded 2026-12-27).
 ///
 /// # Errors
-/// `001810` for a string and `001816` for bytes.
+/// `001810` for a string and `001816` for bytes; `SNOWMOCK-0001` for a `UUID`.
 pub(crate) fn check_casts(tree: &impl Visit) -> SfResult<()> {
+    use sqlparser::ast::{DataType, TypedString};
+
     let checked = visit_expressions(tree, |expr| match expr {
+        Expr::Cast {
+            data_type: DataType::Uuid,
+            ..
+        }
+        | Expr::TypedString(TypedString {
+            data_type: DataType::Uuid,
+            ..
+        }) => ControlFlow::Break(SfError::not_supported("the type UUID")),
         Expr::Cast { data_type, .. } => match sf_type(&data_type.to_string()) {
             Err(e) if matches!(&*e.code, "001810" | "001816") => ControlFlow::Break(e),
             _ => ControlFlow::Continue(()),
