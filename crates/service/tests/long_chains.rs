@@ -76,6 +76,11 @@ fn hundreds_of_terms_are_planned_in_seconds() {
         format!("select {}", chain("1", " + ", 990)),
         format!("select {} from t", chain("a", " - ", 990)),
         format!("select a from t where {} > 0", chain("a", " + ", 990)),
+        format!("select {} from t", chain("a::float", " + ", 800)),
+        format!(
+            "select a from t where {} > 0",
+            chain("n::float", " * ", 800)
+        ),
         format!(
             "select {0}, count(*) from t group by {0}",
             chain("a", " + ", 400)
@@ -112,40 +117,89 @@ fn a_long_chain_answers_as_snowflake_does() {
     assert!(out.ends_with("value 1e+57"), "{out}");
 }
 
+/// `FLOAT`s are added in the order of the chain, beside numbers too, and there is one
+/// `NaN` (recorded on Snowflake 2026-12-27). A literal `NULL` makes the chain `NULL`
+/// without a look at the rest, as in a short one.
+#[test]
+fn a_long_chain_of_floats_answers_as_snowflake_does() {
+    let session = Session::new();
+    let floats = chain("f", " + ", 17);
+    let from = "(select 0.1::float f, 3::number(38,0) a, 1.25::number(5,2) n, 'x' s)";
+    let run = |expr: String| session.run(&format!("select {expr} from {from}"));
+    let sum = format!("{floats} + a * 2 - n");
+    assert_eq!(run(sum.clone()), "[[Float(6.45)]]");
+    assert!(run(format!("system$typeof({sum})")).contains("FLOAT"));
+    assert_eq!(
+        run(format!("({floats} + 'NaN'::float)::varchar")),
+        run("'NaN'".into())
+    );
+    assert_eq!(
+        run(format!("{floats} + s::float + null")),
+        run("f + s::float + null".into())
+    );
+}
+
+/// A column of numbers and texts is a number only after the chain is planned.
+#[test]
+fn a_long_chain_reads_a_mixed_set_operation() {
+    let session = Session::new();
+    for (chained, union) in [
+        (
+            chain("x", " + ", 20),
+            "select 1.5::float x union all select '1.5'",
+        ),
+        (
+            format!("1e0 + {}", chain("x", " + ", 20)),
+            "select 1 x union all select '1'",
+        ),
+    ] {
+        let few = format!("({0}) + ({0})", chain("x", " + ", 10));
+        let run = |expr: &str| session.run(&format!("select ({expr})::int from ({union})"));
+        let (long, short) = (run(&chained), run(&few));
+        assert!(long.starts_with('['), "{union}: {long}");
+        if union.contains("1.5") {
+            assert_eq!(long, short, "{union}");
+        }
+    }
+}
+
 /// Brackets around every ten terms on the right side keep the chains short.
 #[test]
 fn a_long_chain_is_a_short_one_everywhere() {
     let session = Session::new();
-    let long = format!("a + {}", chain("n", " + ", 30));
-    let short = format!("a + ({0}) + ({0}) + ({0})", chain("n", " + ", 10));
-    for shape in [
-        "select {} from t order by a",
-        "select {} x from t order by x nulls first",
-        "select a from t order by {} desc nulls last",
-        "select a from t where {} > 40",
-        "select sum({}), max({}), count({}) from t",
-        "select {}, count(*) from t group by {} order by 1",
-        "select {} + 1, count(*) from t group by {} order by 1",
-        "select count(*) from t group by rollup({}, a) order by 1",
-        "select a, count(*) from t group by a having sum({}) > 40",
-        "select a, sum(a) over (partition by {} order by {}) from t order by a",
-        "select a, row_number() over (order by {} nulls first) r from t qualify r = 1",
-        "select t.a, m from t join u on u.m > {0t} order by 1, 2",
-        "select t.a, (select max(m) from u where u.a = t.a + 0 * ({0t})) from t order by 1",
-        "select distinct {} from t order by 1",
-        "select {} from t union all select 1.5 from t order by 1 nulls first",
-        "select iff({} > 40, 'big', 'small') from t order by 1",
-        "select a, case when a = 3 then {} else 0 end from t order by a",
-        "with c as (select {} x from t) select x, x + 1 from c order by 1",
-        "select {} + avg(a) from t group by a, n order by 1",
-    ] {
-        let sql = |expr: &str| {
-            let of_t = expr.replace("a +", "t.a +").replace('n', "t.n");
-            shape.replace("{0t}", &of_t).replace("{}", expr)
-        };
-        let (long, short) = (session.run(&sql(&long)), session.run(&sql(&short)));
-        assert!(long.starts_with('['), "{shape}: {long}");
-        assert_eq!(long, short, "{shape}");
+    // The sums of these `FLOAT`s are exact, so brackets don't change them.
+    for term in ["n", "n::float"] {
+        let long = format!("a + {}", chain(term, " + ", 30));
+        let short = format!("a + ({0}) + ({0}) + ({0})", chain(term, " + ", 10));
+        for shape in [
+            "select {} from t order by a",
+            "select {} x from t order by x nulls first",
+            "select a from t order by {} desc nulls last",
+            "select a from t where {} > 40",
+            "select sum({}), max({}), count({}) from t",
+            "select {}, count(*) from t group by {} order by 1",
+            "select {} + 1, count(*) from t group by {} order by 1",
+            "select count(*) from t group by rollup({}, a) order by 1",
+            "select a, count(*) from t group by a having sum({}) > 40",
+            "select a, sum(a) over (partition by {} order by {}) from t order by a",
+            "select a, row_number() over (order by {} nulls first) r from t qualify r = 1",
+            "select t.a, m from t join u on u.m > {0t} order by 1, 2",
+            "select t.a, (select max(m) from u where u.a = t.a + 0 * ({0t})) from t order by 1",
+            "select distinct {} from t order by 1",
+            "select {} from t union all select 1.5 from t order by 1 nulls first",
+            "select iff({} > 40, 'big', 'small') from t order by 1",
+            "select a, case when a = 3 then {} else 0 end from t order by a",
+            "with c as (select {} x from t) select x, x + 1 from c order by 1",
+            "select {} + avg(a) from t group by a, n order by 1",
+        ] {
+            let sql = |expr: &str| {
+                let of_t = expr.replace("a +", "t.a +").replace('n', "t.n");
+                shape.replace("{0t}", &of_t).replace("{}", expr)
+            };
+            let (long, short) = (session.run(&sql(&long)), session.run(&sql(&short)));
+            assert!(long.starts_with('['), "{shape}: {long}");
+            assert_eq!(long, short, "{shape}");
+        }
     }
 }
 

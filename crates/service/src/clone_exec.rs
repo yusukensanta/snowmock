@@ -10,12 +10,13 @@ use snowmock_catalog::grant::{self, Grant, Securable};
 use snowmock_catalog::object_types::{OBJECT_TYPES, Scope};
 use snowmock_catalog::{
     CatalogObject, CreateMode, Created, Database, ObjectKey, PartitionMeta, Schema, Table,
-    TableKind, already_exists, does_not_exist, sequence,
+    TableKind, already_exists, does_not_exist, sequence, typed,
 };
 use snowmock_core::{SfError, SfResult, Timestamp};
 use snowmock_sql::{Compiled, ContainerClone, ObjectClone};
 
 use crate::catalog_exec::{CatalogExec, Output};
+use crate::get_ddl_objects::referred;
 use crate::info_schema::no_privileges;
 use crate::temporary::is_temporary;
 
@@ -24,12 +25,15 @@ const PUBLIC: &str = "PUBLIC";
 
 /// The schema-level objects that a clone has. A clone of a schema with
 /// anything else is refused, since what Snowflake does with it isn't modelled.
-const CLONED: [&str; 6] = [
+const CLONED: [&str; 9] = [
     "FILE FORMAT",
     "FUNCTION",
     "PROCEDURE",
     "SEQUENCE",
     "STAGE",
+    "STREAM",
+    "TAG",
+    "TASK",
     "VIEW",
 ];
 
@@ -57,6 +61,25 @@ impl Moved<'_> {
             )
         })
     }
+}
+
+/// A stream's source and a task's predecessors inside what is cloned are the
+/// clone's (recorded).
+fn move_references(object: &mut CatalogObject, moved: &Moved<'_>) {
+    let Some(refers) = object.properties.get_mut(typed::REFERS) else {
+        return;
+    };
+    let names = refers.split('\u{1e}').map(|name| {
+        let mut parts = name.splitn(3, '\u{1f}');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(d), Some(s), Some(n)) => match moved.to(d, s) {
+                Some((d, s)) => [d.as_str(), s.as_str(), n].join("\u{1f}"),
+                None => name.to_string(),
+            },
+            _ => name.to_string(),
+        }
+    });
+    *refers = names.collect::<Vec<_>>().join("\u{1e}");
 }
 
 fn refused(what: &str) -> SfError {
@@ -297,6 +320,25 @@ impl CatalogExec<'_> {
                 }
             }
         }
+        // A stream's source has to be cloned with it, unless it is outside:
+        // what Snowflake does otherwise isn't recorded.
+        let cloned = |source: &str| {
+            tables.iter().any(|(t, _)| t.name == source)
+                || objects.keys().any(|k| k.kind == "VIEW" && k.name == source)
+        };
+        for stream in objects.values().filter(|o| o.key.kind == "STREAM") {
+            let source = referred(stream).ok();
+            let stays = source.is_none_or(|names| {
+                names
+                    .iter()
+                    .any(|&[d, s, n]| d == database && s == name && !cloned(n))
+            });
+            if stays {
+                return Err(refused(
+                    "a schema with a stream on what isn't cloned with it",
+                ));
+            }
+        }
         Ok(Contents {
             schema,
             tables,
@@ -342,6 +384,7 @@ impl CatalogExec<'_> {
                 new.key.schema = Some(to_s);
                 new.created_on = self.now;
                 new.owner.clone_from(&self.context.role);
+                move_references(&mut new, moved);
                 let key = new.key.clone();
                 self.store.create_object(new, CreateMode::Fail)?;
                 self.regrant(grants, &object.owner, &object.key, &key)?;
