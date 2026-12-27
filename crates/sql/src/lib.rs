@@ -72,6 +72,7 @@ mod print;
 mod qualify;
 mod query;
 mod recursion_types;
+mod redact;
 mod results;
 mod sample;
 mod schema_options;
@@ -146,6 +147,7 @@ pub use query::{
     string_constant,
 };
 pub use recursion_types::retype_recursion;
+pub use redact::{redact, redact_for_log};
 pub use results::{Results, default_with_results};
 pub use sequence::{
     NEXTVAL_FUNCTION, Relation, SequenceName, default_reference, engine_expr_with_sequences,

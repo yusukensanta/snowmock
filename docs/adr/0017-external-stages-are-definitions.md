@@ -1,0 +1,30 @@
+# ADR 0017: An external stage is a definition, and its secrets are never kept
+
+Status: accepted (2026-12-27)
+
+## Context
+
+Terraform and setup scripts create stages with a `URL`, often with `CREDENTIALS` or `ENCRYPTION`. snowmock stored them as any property. Reads of such a stage were refused, but the statement kept what it was given: `ENCRYPTION = (MASTER_KEY = …)` was in the catalog in clear, `DESCRIBE STAGE` showed it, and the server's debug log had the whole statement.
+
+An emulator that reached cloud storage would need real keys and a network. A local directory that stands for a bucket is possible, but nobody has asked for it.
+
+## Decision
+
+- `CREATE STAGE` and `ALTER STAGE` keep the definition of an external stage and check its `URL` and `STORAGE_INTEGRATION` as recorded on Snowflake. `LIST`, `GET`, `PUT`, `REMOVE`, `COPY`, queries and unloads are `SNOWMOCK-0001`. There is no mapping to local files.
+- The values in `CREDENTIALS = (…)` and `ENCRYPTION = (…)`, but for the encryption `TYPE`, are masked in the text of a statement before anything reads it (`snowmock_sql::redact`). So the catalog, the history of loads, errors, `SHOW`, `DESCRIBE` and `GET_DDL` never see them.
+
+## Where a statement's text is kept, and what happens there
+
+| Place | What happens |
+| --- | --- |
+| The service, before a statement is compiled (also each statement of a block, a procedure, a task or `EXECUTE IMMEDIATE`) | Masked in `CREATE STAGE`, `ALTER STAGE` and `COPY INTO` |
+| Text kept for later: the body of a procedure, the statement of a task or a pipe, a `SET` or `LET` of such a statement | Masked the same way, so `GET_DDL` shows the mask |
+| The server's debug log of a request | Every `CREDENTIALS` and `ENCRYPTION` list is masked, wherever it stands (`redact_for_log`) |
+| Query history | Keeps results, not statement texts |
+
+## Consequences
+
+- A statement's text is changed in three kinds of statements only, so that data that looks like such a clause stays as written. A text that reaches a stage's statement another way, such as one put together with `||`, is masked when it runs, but the parts are kept as written.
+- Snowflake masks these values in its query history; what it keeps in the body of a procedure isn't recorded.
+- A catalog written by an earlier version still holds what it was given. Replacing or dropping the stage removes it.
+- A pipe or a task keeps the mask instead of the secret, so it can't use it. snowmock runs neither against cloud storage.

@@ -93,6 +93,7 @@ use snowmock_sql::{
 use gate::{Lane, Turn};
 
 pub use snowmock_exec::ScanStats;
+pub use snowmock_sql::redact_for_log;
 pub use snowmock_storage::stage::StagedFile;
 pub use stage_exec::{Download, Stored, Transfer, Upload};
 use stage_exec::{Staging, unload};
@@ -1208,6 +1209,10 @@ impl Service {
         staged_at: Option<&str>,
         mode: Mode,
     ) -> Result<QueryOutcome, QueryError> {
+        // The secrets of a stage go before anything reads the text, so that nothing
+        // can keep or repeat them (ADR 0017).
+        let clean = snowmock_sql::redact(sql);
+        let sql = clean.as_ref();
         // Staged binds are many, so reading them is part of a large statement.
         // The session first: a statement that waits for the one before it in its session
         // must not take a turn that others could use.
@@ -1219,6 +1224,8 @@ impl Service {
         let binds = staged.as_ref().unwrap_or(binds);
         let text = immediate::text(sql, binds, &session.variables)
             .map_err(|error| self.failed_early(session, error, mode))?;
+        // Also when `EXECUTE IMMEDIATE` found the text in a variable.
+        let text = text.as_deref().map(snowmock_sql::redact);
         let sql = text.as_deref().unwrap_or(sql);
         if let Some(snowmock_sql::StatementText::File(location)) =
             snowmock_sql::execute_immediate(sql)
