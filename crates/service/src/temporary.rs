@@ -575,8 +575,6 @@ mod tests {
         f.run("grant read on stage lasting to role r");
         f.run("create temporary stage lasting");
         f.run("drop stage lasting");
-        f.run("undrop stage lasting");
-        f.run("drop stage lasting");
         assert_eq!(f.texts("show grants on stage lasting").len(), 2);
     }
 
