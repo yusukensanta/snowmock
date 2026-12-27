@@ -80,6 +80,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 - `IS [NOT] NULL` of an expression that can fail fails with its error; up to v0.14.13 it answered without computing it over NOT NULL columns (#599).
 - `NaN` from float arithmetic is the one `NaN`; up to v0.14.13 `GROUP BY`, `DISTINCT`, joins and `ORDER BY` saw two (#794).
 - `PERCENTILE_CONT` works over a partition (#621).
+- A percentile of `PERCENTILE_CONT` or `PERCENTILE_DISC` that isn't a written constant, such as `0.5::NUMBER(2,1)`, `'0.5'` or `0.1 + 0.4`, fails with `001015` as on Snowflake (#621).
 - `SYSTEM$TYPEOF` gives the type snowmock gives the expression, without Snowflake's storage tag except `[LOB]` and `[DOUBLE]`; take `SPLIT_PART(…, '[', 1)` to compare ([functions](internals/functions.md), #930).
 - `FILTER`, `TRANSFORM` and `REDUCE` work with lambdas ([functions](internals/functions.md)); an aggregate inside a lambda is refused with another code than Snowflake's.
 - Up to v0.14.13 an aggregate of a column and of its cast in one `SELECT` (`AVG(i), AVG(i::FLOAT)`) was refused, and `MEDIAN` of an integer was a `FLOAT` (#644). `GROUP BY` of keys that differ only by their casts (`v::INT, v::FLOAT`) was refused too (#671). `ORDER BY` an alias that is also a column which another item reads could sort by that item (#784); in a subquery with a `LIMIT`, or inside a function, it is now `SNOWMOCK-0001` (#838).

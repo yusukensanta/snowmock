@@ -68,6 +68,7 @@ Recorded on a trial account (#109, 2026-12-15). Below, `L` is the number of digi
 
 - A `SUM` or `AVG` that adds opposite infinities, and the string `'-nan'`, still give a `NaN` of its own for `GROUP BY`, joins and `ORDER BY`.
 - `PERCENTILE_CONT` with an `OVER` takes its percentile as a number literal when it sorts `DESC`. `MEDIAN` and `PERCENTILE_CONT` of `VARIANT`s that hold booleans among other values, or a date or binary value, fail with `SNOWMOCK-0001`.
+- `CBRT` can differ in the last digit: `CBRT(7)` is `1.9129311827723889` on Snowflake and `1.9129311827723894` with the C library that snowmock uses on Linux (recorded 2026-12-27). Both give `3.0000000000000004` for `CBRT(27)`.
 - `STDDEV` of strings can differ from Snowflake from the 16th digit on, as the values are added in another order.
 - A percentile is read to 30 places, and as far as a `FLOAT` keeps it, about 17 digits.
 - In a `WHERE`, a `FLOAT` division whose divisor isn't a constant keeps its place after a conversion: `s::INT > 1 AND 1 / (x + 1) > 0.6` fails with `100038` for a bad `s`. Snowflake divides first if the table's statistics rule out a divisor of 0, and answers; over a `VALUES` list it fails too (recorded 2026-12-26).
