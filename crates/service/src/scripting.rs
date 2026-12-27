@@ -14,6 +14,7 @@ use snowmock_sql::script::{
     self, Block, Declaration, Declared, ExceptionDeclaration, Fragment, Handler, Place, Reference,
     RowsDeclaration, RowsSource, Step,
 };
+use snowmock_sql::script::{Operator, Simple};
 
 use crate::variables::{self, sql_literal};
 use crate::{Bind, Column, Mode, QueryError, QueryOutcome, Service, Session, StatementKind};
@@ -55,6 +56,9 @@ const DEEPEST: usize = 17;
 const MOST_STEPS: u32 = 1_000_000;
 
 /// The type of the variable of a `FOR`.
+/// How many values one query converts.
+const VALUES_IN_A_QUERY: usize = 1000;
+
 const COUNTER: SfType = SfType::Number {
     precision: 9,
     scale: 0,
@@ -1291,6 +1295,63 @@ impl<'a> Run<'a> {
         Ok(())
     }
 
+    /// Runs `x := x || …` by adding to the text that `x` has, where computing it anew
+    /// would copy the whole text in each round of a loop. `false` if it has to be
+    /// computed like any other value.
+    fn appended(&mut self, to: &Reference, value: &Fragment) -> bool {
+        let Some(mut at) = value.simple.as_ref() else {
+            return false;
+        };
+        // What is behind the variable, from the right.
+        let mut parts = Vec::new();
+        while let Simple::Two(left, Operator::Concat, right) = at {
+            parts.push(&**right);
+            at = left;
+        }
+        let is_target = |n: &usize| {
+            let name = value.names.get(*n);
+            name.is_some_and(|name| name.name == to.name && name.field.is_none())
+        };
+        if parts.is_empty() || !matches!(at, Simple::Name(n) if is_target(n)) {
+            return false;
+        }
+        let mut added = String::new();
+        for part in parts.into_iter().rev() {
+            let plain = match part {
+                Simple::Name(n) => !is_target(n),
+                Simple::Text(_) | Simple::Number(_) => true,
+                _ => false,
+            };
+            let found = plain.then(|| {
+                simple::value(part, &|n| {
+                    let variable = self.variable(value.names.get(n)?).ok()?;
+                    Some((variable.value, variable.ty))
+                })
+            });
+            let Some(text) = found.flatten().and_then(simple::appendable) else {
+                return false;
+            };
+            added.push_str(&text);
+        }
+        let mut scopes = self.scopes.iter_mut().rev();
+        let Some(variable) = scopes.find_map(|scope| scope.variables.get_mut(&to.name)) else {
+            return false;
+        };
+        // A text of as many bytes as the type has characters fits; the usual way counts
+        // them where it may not.
+        match (&mut variable.value, variable.ty) {
+            (Value::Text(text), SfType::Varchar { length })
+                if text.len() + added.len()
+                    <= simple::LONGEST.min(usize::try_from(length).unwrap_or(0)) =>
+            {
+                text.push_str(&added);
+                variable.first = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn for_rows(
         &mut self,
         (name, label): (&str, Option<&String>),
@@ -1436,6 +1497,9 @@ impl<'a> Run<'a> {
             }
             Step::Raise { name, place } => return Err(self.raise(name.as_ref(), *place)),
             Step::Assign { to, value, .. } => {
+                if self.appended(to, value) {
+                    return Ok(End::Next);
+                }
                 let ty = self.variable(to)?.ty;
                 let failed = in_expression(value.place);
                 let (new, own) = self.evaluated(&select(value), value).map_err(&failed)?;
@@ -1790,6 +1854,52 @@ impl<'a> Run<'a> {
         };
         let binds = BTreeMap::from([(1, Bind::typed(from, value))]);
         Ok(self.value(&format!("SELECT CAST(? AS {to})"), &binds)?.0)
+    }
+
+    /// The values of one column, of type `from`, as [`Self::converted`] makes each. Those
+    /// that need the engine share queries, which would else take seconds for thousands.
+    fn converted_column(
+        &mut self,
+        mut values: Vec<Value>,
+        from: SfType,
+        to: SfType,
+    ) -> SfResult<Vec<Value>> {
+        // What the engine casts as it is; the others go one by one.
+        let shares = |value: &Value| {
+            from != to
+                && *value != Value::Null
+                && rescaled(value, to).is_none()
+                && !matches!(value, Value::Boolean(_) | Value::Binary(_))
+                && !matches!(to, SfType::Varchar { .. } | SfType::Binary { .. })
+                && !(from == SfType::Date || to == SfType::Date)
+        };
+        let places: Vec<usize> = (0..values.len())
+            .filter(|at| shares(&values[*at]))
+            .collect();
+        for chunk in places.chunks(VALUES_IN_A_QUERY) {
+            let rows = (0..chunk.len()).map(|n| format!("({n}, ?)"));
+            let sql = format!(
+                "SELECT CAST(column2 AS {to}) FROM VALUES {} ORDER BY column1",
+                rows.collect::<Vec<_>>().join(", ")
+            );
+            let binds = (1..)
+                .zip(chunk)
+                .map(|(n, at)| (n, Bind::typed(from, values[*at].clone())))
+                .collect();
+            let out = self.statement(&sql, &binds, Mode::Execute)?;
+            if out.rows.len() != chunk.len() {
+                return Err(SfError::internal("the values of a converted column"));
+            }
+            for (at, row) in chunk.iter().zip(out.rows) {
+                values[*at] = row.into_iter().next().unwrap_or(Value::Null);
+            }
+        }
+        for (at, value) in values.iter_mut().enumerate() {
+            if places.binary_search(&at).is_err() {
+                *value = self.converted(std::mem::replace(value, Value::Null), from, to)?;
+            }
+        }
+        Ok(values)
     }
 
     fn execute(&mut self, text: &Fragment, using: &[Reference], place: Place) -> Ran<QueryOutcome> {

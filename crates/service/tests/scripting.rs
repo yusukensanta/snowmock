@@ -744,3 +744,59 @@ fn a_function_with_a_block_reads_the_session() {
         assert_eq!(fails(&svc, &token, sql).code, "SNOWMOCK-0001", "{sql}");
     }
 }
+
+/// A text that is appended to in place has what computing it anew would give (#828).
+#[test]
+fn appending_to_a_text_is_concatenating_it() {
+    let (svc, token) = session();
+    let value = |body: &str| run(&svc, &token, body).remove(0).remove(0);
+    for (body, want) in [
+        (
+            "declare s varchar default 'a'; n int default 2; begin s := s || 'b' || n || 3; return s; end",
+            "ab23",
+        ),
+        // The variable again, on the right.
+        (
+            "declare s varchar default 'ab'; begin s := s || s || '.' || s; return s; end",
+            "abab.ab",
+        ),
+        (
+            "declare s varchar(4) default 'é'; begin s := s || 'éé'; s := s || 'é'; return s; end",
+            "éééé",
+        ),
+        (
+            "begin let s := 'x'; s := s || 'y'; return s; end",
+            "xy",
+        ),
+    ] {
+        assert_eq!(value(body), Value::text(want), "{body}");
+    }
+    let null = "declare s varchar default 'a'; t varchar; begin s := s || t; return s; end";
+    assert_eq!(value(null), Value::Null);
+    let too_long = "declare s varchar(2) default 'a'; begin s := s || 'bc'; return s; end";
+    assert_eq!(fails(&svc, &token, too_long).code, "100078");
+}
+
+/// The values of a column that is converted share queries of the engine (#828).
+#[test]
+fn a_table_of_more_rows_than_one_query_converts() {
+    let (svc, token) = session();
+    run(
+        &svc,
+        &token,
+        "create procedure p(bad int) returns table (a number(10,2)) language sql as \
+         'declare r resultset; begin r := (select iff(n = :bad, 1e9, n + 0.005)::number(20,3) \
+         from (select seq4() n from table(generator(rowcount => 2500))) order by n); return table(r); end'",
+    );
+    let rows = run(&svc, &token, "call p(-1)");
+    let cents = |n: i128| Value::Number {
+        unscaled: n,
+        scale: 2,
+    };
+    assert_eq!(rows.len(), 2500);
+    assert_eq!(rows[0], [cents(1)]);
+    assert_eq!(rows[1001], [cents(100_101)]);
+    assert_eq!(rows[2499], [cents(249_901)]);
+    // A value that doesn't fit, behind the first query's.
+    assert_eq!(fails(&svc, &token, "call p(1500)").code, "100046");
+}

@@ -300,14 +300,17 @@ impl Run<'_> {
                 "Stored procedure execution error: data type of returned table does not match expected returned table type",
             ));
         }
-        let from: Vec<SfType> = returned.columns.iter().map(|column| column.ty).collect();
-        let mut rows = Vec::with_capacity(returned.rows.len());
-        for row in returned.rows {
-            let mut converted = Vec::with_capacity(row.len());
-            for ((value, from), (_, to)) in row.into_iter().zip(&from).zip(declared) {
-                converted.push(self.converted(value, *from, *to)?);
+        let count = returned.rows.len();
+        let mut rows: Vec<Vec<Value>> = (0..count)
+            .map(|_| Vec::with_capacity(declared.len()))
+            .collect();
+        let mut left: Vec<_> = returned.rows.into_iter().map(Vec::into_iter).collect();
+        for (column, (_, to)) in returned.columns.iter().zip(declared) {
+            let values = left.iter_mut().map(|row| row.next().unwrap_or(Value::Null));
+            let values = self.converted_column(values.collect(), column.ty, *to)?;
+            for (row, value) in rows.iter_mut().zip(values) {
+                row.push(value);
             }
-            rows.push(converted);
         }
         Ok(Returned {
             columns: declared_columns(declared),
