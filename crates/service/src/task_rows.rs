@@ -13,6 +13,7 @@ use snowmock_core::{SfError, SfResult, SfType, Value};
 use snowmock_sql::task_clauses;
 
 use crate::catalog_exec::CatalogExec;
+use crate::get_ddl_objects::referred;
 
 const fn column(name: &'static str, ty: SfType) -> ShowColumn {
     ShowColumn { name, ty }
@@ -86,18 +87,9 @@ fn quoted(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// The key of the task `name` in the schema of `task`, which a predecessor is.
-pub(crate) fn beside(task: &ObjectKey, name: &str) -> ObjectKey {
-    ObjectKey {
-        name: name.to_string(),
-        ..task.clone()
-    }
-}
-
-/// One row of `task`, whose predecessors that are still there `there` keeps. A
-/// definition with a clause that isn't read is shown whole, without
-/// predecessors and condition.
-fn row(task: &CatalogObject, there: &[String]) -> Vec<Value> {
+/// One row of `task`, whose predecessors are `after`. A definition with a clause
+/// that isn't read is shown whole, without predecessors and condition.
+fn row(task: &CatalogObject, after: &[String]) -> Vec<Value> {
     let key = &task.key;
     let database = key.database.as_deref().unwrap_or_default();
     let schema = key.schema.as_deref().unwrap_or_default();
@@ -106,10 +98,6 @@ fn row(task: &CatalogObject, there: &[String]) -> Vec<Value> {
         Ok(found) => (found.when, found.body),
         Err(_) => (None, definition.to_string()),
     };
-    let after: Vec<String> = there
-        .iter()
-        .map(|name| shown(&[database, schema, name]))
-        .collect();
     let listed: Vec<String> = after.iter().map(|name| quoted(name)).collect();
     let predecessors = if listed.is_empty() {
         "[]".to_string()
@@ -158,21 +146,43 @@ fn row(task: &CatalogObject, there: &[String]) -> Vec<Value> {
 }
 
 impl CatalogExec<'_> {
-    /// The names of the predecessors of `task` that are there: dropping one
-    /// cuts the link (recorded 2026-12-27). None for a definition with a clause
+    /// The full names of the predecessors of `task`, as they are shown, in
+    /// that order (recorded 2026-12-27). None for a definition with a clause
     /// that isn't read.
-    pub(crate) fn predecessors(&self, task: &CatalogObject) -> SfResult<Vec<String>> {
+    pub(crate) fn predecessor_names(&self, task: &CatalogObject) -> SfResult<Vec<String>> {
         let definition = task.definition.as_deref().unwrap_or_default();
         let Ok(clauses) = task_clauses(definition) else {
             return Ok(Vec::new());
         };
+        // The names as they were completed when they were written; an older
+        // version completed none, and they are in the task's schema.
+        let full: Vec<[String; 3]> = match referred(task) {
+            Ok(names) => names.iter().map(|n| n.map(str::to_string)).collect(),
+            Err(_) => clauses
+                .after
+                .iter()
+                .filter_map(|name| name.0.last())
+                .map(|name| {
+                    let database = task.key.database.clone().unwrap_or_default();
+                    let schema = task.key.schema.clone().unwrap_or_default();
+                    [database, schema, name.clone()]
+                })
+                .collect(),
+        };
         let mut there = Vec::new();
-        // In the task's schema.
-        for name in clauses.after.iter().filter_map(|name| name.0.last()) {
-            if self.store.object(&beside(&task.key, name))?.is_some() {
-                there.push(name.clone());
+        for [database, schema, name] in &full {
+            let key = ObjectKey {
+                database: Some(database.clone()),
+                schema: Some(schema.clone()),
+                name: name.clone(),
+                ..task.key.clone()
+            };
+            // One that an older version made can name a task that is gone.
+            if self.store.object(&key)?.is_some() {
+                there.push(shown(&[database, schema, name]));
             }
         }
+        there.sort();
         Ok(there)
     }
 
@@ -180,7 +190,7 @@ impl CatalogExec<'_> {
     pub(crate) fn task_output(&self, tasks: &[CatalogObject]) -> SfResult<ShowResult> {
         let rows = tasks
             .iter()
-            .map(|task| Ok(row(task, &self.predecessors(task)?)));
+            .map(|task| Ok(row(task, &self.predecessor_names(task)?)));
         Ok(ShowResult {
             columns: COLUMNS,
             rows: rows.collect::<SfResult<_>>()?,
@@ -257,7 +267,7 @@ impl CatalogExec<'_> {
         properties: &BTreeMap<String, String>,
     ) -> SfResult<()> {
         let sets = task.key.kind == "TASK" && properties.contains_key("SCHEDULE");
-        if sets && !self.predecessors(task)?.is_empty() {
+        if sets && !self.predecessor_names(task)?.is_empty() {
             return Err(scheduled_and_after(&task.key.name));
         }
         Ok(())

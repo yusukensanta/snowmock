@@ -199,3 +199,45 @@ fn a_dropped_task_is_no_predecessor() {
     s.run(ddl);
     s.run("alter task c set schedule = '1 hour'");
 }
+
+/// `ALTER TASK` changes what is shown, and a dropped task doesn't come back as
+/// a predecessor when one is made under its name (recorded 2026-12-27).
+#[test]
+fn predecessors_follow_alter_and_drop() {
+    let s = session();
+    let shown = || s.column("describe task c", "predecessors").remove(0);
+    s.run("create task m schedule = '1 hour' as select 1");
+    s.run("create task z schedule = '1 hour' as select 1");
+    s.run("alter task c remove after \"b c\"");
+    s.run("alter task c add after z");
+    s.run("alter task c add after m");
+    // By name, whatever the order they were added in.
+    assert_eq!(
+        shown(),
+        "[\n  \"D.PUBLIC.A\",\n  \"D.PUBLIC.M\",\n  \"D.PUBLIC.Z\"\n]"
+    );
+    s.run("create or replace task m schedule = '1 hour' as select 2");
+    assert!(shown().contains("D.PUBLIC.M"));
+    s.run("drop task m");
+    s.run("create task m schedule = '1 hour' as select 3");
+    assert_eq!(shown(), "[\n  \"D.PUBLIC.A\",\n  \"D.PUBLIC.Z\"\n]");
+    let ddl = s.run("select get_ddl('task', 'c')");
+    let Value::Text(ddl) = &ddl.rows[0][0] else {
+        panic!("{ddl:?}");
+    };
+    assert!(ddl.contains("after D.PUBLIC.A, D.PUBLIC.Z\n"), "{ddl}");
+}
+
+/// Snowflake has no rename of a task. Here one that moves to another schema
+/// leaves its predecessors behind, which have to be in its own.
+#[test]
+fn a_task_moved_to_another_schema_has_no_predecessors() {
+    let s = session();
+    s.run("alter task c rename to d.other.c");
+    assert_eq!(s.column("describe task d.other.c", "predecessors"), ["[]"]);
+    let ddl = s.run("select get_ddl('task', 'd.other.c')");
+    let Value::Text(ddl) = &ddl.rows[0][0] else {
+        panic!("{ddl:?}");
+    };
+    assert!(!ddl.contains("after"), "{ddl}");
+}

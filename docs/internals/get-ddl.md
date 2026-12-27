@@ -11,7 +11,7 @@
 - A table has its columns (with `NOT NULL`, `DEFAULT` or `autoincrement`, `COMMENT`), then its unique keys, its primary key and its foreign keys. `CLUSTER BY` is as written, with its `LINEAR` when the statement had one (recorded 2026-12-27; a table of an earlier version is written without it), and a permanent table of a transient schema is `TRANSIENT`. The retention time, change tracking and the comments of keys are not written.
 - A name is quoted when it isn't upper-case letters, digits, `_` and `$`, or is one of the words that Snowflake quotes.
 - A sequence is written without its comment.
-- A schema is its sequences, tables, views, file formats, functions, procedures, streams, pipes and tasks, each by name (temporary tables first, overloads by their argument types), without stages. A database is its schemas. The order is by name also where a foreign key points to a later table, so such a text fails when run, as on Snowflake.
+- A schema is its sequences, tables, views, file formats, functions, procedures, streams, pipes and tasks, each by name (temporary tables first, overloads by their argument types), without stages. A database is its schemas. The order is by name also where a foreign key points to a later table, or a task comes after a later one, so such a text fails when run, as Snowflake's order makes it.
 - A file format has the options that differ from the default, in Snowflake's order.
 
 A function or procedure is named with its argument types, `'f(int, varchar)'`. A name without them, types that no overload has, and a type with a length or precision are `002001`. Its text is written from the facts taken out of the `CREATE` statement (recorded 2026-12-27):
@@ -41,7 +41,7 @@ A type that there is no text of is `002030`, a stage too (recorded 2026-12-27): 
 - Warehouses and the other types are refused (`SNOWMOCK-0001`), and so is a schema or database that holds one (stages aside).
 - A stream on anything but a table or view, one with `AT`, `BEFORE` or `INSERT_ONLY = TRUE`, a task or pipe with a parameter not named above, and any of the three with a modifier or a tag is refused. So is a pipe whose `COPY` has credentials, and any of the three made by an earlier version, which kept neither the text as written nor what its names meant.
 - Not recorded: `USER_TASK_MANAGED_INITIAL_WAREHOUSE_SIZE` (the role can't make serverless tasks), and `auto_ingest=true`.
-- `ALTER TASK ... MODIFY`, `ADD AFTER` and `REMOVE AFTER` change nothing here (an issue of its own), so the text has what `CREATE TASK` said.
+- The text of a task follows `ALTER TASK ... { ADD AFTER | REMOVE AFTER | MODIFY AS | MODIFY WHEN | REMOVE WHEN }`, as recorded ([generic-objects](generic-objects.md)).
 - `CREATE TASK ... AS BEGIN ... END` without `$$` is a syntax error here (an issue of its own), so such a text of Snowflake's doesn't run. So are file formats other than `CSV` and `JSON`, temporary file formats, options that are not recorded, a quote inside an item of `NULL_IF`, and views other than plain and `SECURE` ones.
 - A function or procedure is refused when the text would leave something out: a language other than SQL, JavaScript and Python, a clause that snowmock keeps no facts of (`IMPORTS`, `SECRETS`, `EXTERNAL_ACCESS_INTEGRATIONS`, `LOG_LEVEL` and the like), an external or data metric function, or a property set later with `ALTER`. One made by an earlier version, whose text can't be read again, is refused too.
 - A string without a length that is written as `VARCHAR(134217728)` in what is returned is written as `VARCHAR`.

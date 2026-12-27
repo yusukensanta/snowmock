@@ -1416,6 +1416,9 @@ impl CatalogExec<'_> {
         }
         if dropped {
             self.reassign_from_role(&key, &self.context.role)?;
+            if key.kind == "TASK" {
+                self.cut_task(&key)?;
+            }
         }
         match (dropped, if_exists) {
             (true, _) => Ok(Output::status(format!("{shown} successfully dropped."))),
@@ -1472,6 +1475,7 @@ impl CatalogExec<'_> {
         object: &mut CatalogObject,
         mut props: BTreeMap<String, String>,
     ) -> SfResult<()> {
+        self.check_task_set(object, &props)?;
         self.name_new_stage_format(&object.key, CreateMode::Fail, &mut props)?;
         if let Some(comment) = props.remove("COMMENT") {
             object.comment = Some(comment);
@@ -1529,6 +1533,7 @@ impl CatalogExec<'_> {
                     return Err(already_exists(&key.qualified()));
                 }
                 typed::rename_view_text(&mut object.properties, &object.key.name);
+                crate::tasks::leave_predecessors(&key, &mut object);
             }
             ObjectAlter::Set(props) if key.kind == sequence::KIND => {
                 sequence::alter(&mut object, props)?;
@@ -1536,10 +1541,7 @@ impl CatalogExec<'_> {
             ObjectAlter::CreateOrAlter(props) => {
                 sequence::create_or_alter(&mut object, props)?;
             }
-            ObjectAlter::Set(props) => {
-                self.check_task_set(&object, &props)?;
-                self.set_properties(&mut object, props)?;
-            }
+            ObjectAlter::Set(props) => self.set_properties(&mut object, props)?,
             ObjectAlter::Secure(secure) => {
                 let words = object.properties.remove("MODIFIERS").unwrap_or_default();
                 let mut words: Vec<&str> = words
@@ -1564,6 +1566,7 @@ impl CatalogExec<'_> {
                     }
                 }
             }
+            ObjectAlter::Task(change) => self.alter_task(&mut object, change)?,
             ObjectAlter::Other(action) => {
                 if key.kind != "WAREHOUSE" || !self.warehouse_state(&mut object, &action) {
                     // Other runtime actions have no effect (generic objects are L1).
@@ -1582,6 +1585,10 @@ impl CatalogExec<'_> {
         }
         let new = object.key.clone();
         self.store.update_object(&key, object)?;
+        // Snowflake has no `ALTER TASK ... RENAME`: here the old name is gone.
+        if key.kind == "TASK" && new != key {
+            self.cut_task(&key)?;
+        }
         if key.kind == sequence::KIND && new != key {
             self.store
                 .replace_defaults(&sequence::default_of(&key), &sequence::default_of(&new))?;

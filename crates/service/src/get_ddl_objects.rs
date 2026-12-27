@@ -59,7 +59,7 @@ fn definition<'o>(object: &'o CatalogObject, known: &[&str]) -> SfResult<&'o str
 }
 
 /// The full names that [`typed::REFERS`] has.
-fn referred(object: &CatalogObject) -> SfResult<Vec<[&str; 3]>> {
+pub(crate) fn referred(object: &CatalogObject) -> SfResult<Vec<[&str; 3]>> {
     let unknown = || left_out(object, "a name that couldn't be completed");
     let refers = object.properties.get(typed::REFERS).ok_or_else(unknown)?;
     let names = refers.split('\u{1e}').filter(|n| !n.is_empty());
@@ -101,8 +101,7 @@ pub(crate) fn stream_ddl(stream: &CatalogObject, full: bool) -> SfResult<String>
     ))
 }
 
-/// The text of `task`, whose predecessors that are still there are `there`.
-pub(crate) fn task_ddl(task: &CatalogObject, there: &[String], full: bool) -> SfResult<String> {
+pub(crate) fn task_ddl(task: &CatalogObject, full: bool) -> SfResult<String> {
     let mut known: Vec<&str> = TASK.iter().map(|(name, _)| *name).collect();
     known.push("ALLOW_OVERLAPPING_EXECUTION");
     let clauses = task_clauses(definition(task, &known)?).map_err(|c| left_out(task, &c))?;
@@ -132,12 +131,8 @@ pub(crate) fn task_ddl(task: &CatalogObject, there: &[String], full: bool) -> Sf
     if overlaps.is_some_and(|v| v.eq_ignore_ascii_case("TRUE")) {
         out.push_str("\n\tallow_overlapping_execution=true");
     }
-    if !there.is_empty() {
-        let mut after: Vec<String> = referred(task)?
-            .iter()
-            .filter(|[_, _, name]| there.iter().any(|t| t == name))
-            .map(|n| names(n))
-            .collect();
+    if !clauses.after.is_empty() {
+        let mut after: Vec<String> = referred(task)?.iter().map(|n| names(n)).collect();
         after.sort();
         let _ = write!(out, "\n\tafter {}", after.join(", "));
     }
