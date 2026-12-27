@@ -26,7 +26,7 @@
 //! [`exact_cells`] keeps the digits that this text leaves out, and writes bytes
 //! as hexadecimal.
 
-use crate::typing::TypeOf as _;
+use crate::typing::{IsBytes as _, TypeOf as _};
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -281,7 +281,7 @@ impl Rule {
     /// `value` as text in the session's format, if it has one for its type.
     fn written(&self, value: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
         let ty = value.type_of(schema)?;
-        if ty.is_binary() && self.formats.base64() {
+        if ty.is_bytes() && self.formats.base64() {
             return Ok(Some(sized::write_call(value.clone())));
         }
         let format = self.formats.output(&ty);
@@ -464,7 +464,7 @@ pub(crate) fn byte_lengths(plan: LogicalPlan) -> Result<LogicalPlan> {
                 Expr::ScalarFunction(mut f)
                     if f.func.name() == "character_length"
                         && let [value] = f.args.as_slice()
-                        && value.type_of(&schema).is_ok_and(|t| t.is_binary()) =>
+                        && value.type_of(&schema).is_ok_and(|t| t.is_bytes()) =>
                 {
                     f.func = datafusion::functions::string::octet_length();
                     Ok(Transformed::yes(Expr::ScalarFunction(f)))
@@ -492,7 +492,7 @@ pub(crate) fn no_characters_as_bytes(plan: &LogicalPlan) -> Result<()> {
         .transform_up_with_subqueries(|node| {
             map_named(node, |e| {
                 e.transform_up(|e| match e {
-                    Expr::Literal(value, _) if value.data_type().is_binary() => {
+                    Expr::Literal(value, _) if value.data_type().is_bytes() => {
                         let length = lit(i64::from(snowmock_sql::CAST_BINARY_LENGTH));
                         Ok(Transformed::yes(shield.call(vec![
                             lit(value),
@@ -537,8 +537,8 @@ fn no_implied_cast(expr: &Expr, schema: &DFSchema) -> Result<()> {
         };
         let (from, to) = (expr.type_of(schema)?, field.data_type());
         Ok(Some((
-            from.is_binary() && to.is_string(),
-            from.is_string() && to.is_binary(),
+            from.is_bytes() && to.is_string(),
+            from.is_string() && to.is_bytes(),
         )))
     };
     expr.apply(|e| {
@@ -549,7 +549,7 @@ fn no_implied_cast(expr: &Expr, schema: &DFSchema) -> Result<()> {
                     _ => TreeNodeRecursion::Continue,
                 });
             }
-            Expr::Literal(value, _) => value.data_type().is_binary() && !value.is_null(),
+            Expr::Literal(value, _) => value.data_type().is_bytes() && !value.is_null(),
             e => matches!(from_to(e)?, Some((true, _) | (_, true))),
         };
         if mixes {
@@ -653,7 +653,7 @@ pub(crate) fn cell_type(cell: &Expr, from: &DataType) -> SfType {
         Expr::Literal(ScalarValue::Utf8(Some(t)), _) => SfType::Varchar {
             length: length(t.chars().count()),
         },
-        _ if from.is_binary() => SfType::Binary {
+        _ if from.is_bytes() => SfType::Binary {
             length: snowmock_sql::CAST_BINARY_LENGTH,
         },
         _ if from.is_string() => SfType::Varchar {
@@ -699,7 +699,7 @@ fn hex_cells(
         }
         let ty = cell_type(value, &from);
         // Bytes don't go together with anything else in one column.
-        if *bytes.get_or_insert(from.is_binary()) != from.is_binary() {
+        if *bytes.get_or_insert(from.is_bytes()) != from.is_bytes() {
             return Err(DataFusionError::External(Box::new(SfError::new(
                 "002013",
                 "22000",
@@ -707,7 +707,7 @@ fn hex_cells(
             ))));
         }
         assign::check_type(column, ty).map_err(|e| DataFusionError::External(Box::new(e)))?;
-        if from.is_binary() {
+        if from.is_bytes() {
             let bytes = std::mem::take(value);
             *value = if marked {
                 sized::own_call(bytes)
@@ -745,7 +745,7 @@ pub(crate) fn exact_cells(
         let schema = DFSchema::empty();
         let mut changed = false;
         for (index, (column, to)) in columns.iter().zip(types).enumerate() {
-            if to.is_binary() || to.is_string() {
+            if to.is_bytes() || to.is_string() {
                 changed |= hex_cells(&mut values.values, index, column, marked, &schema)?;
             }
         }

@@ -18,9 +18,16 @@ use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Location, Token, Tokenizer};
 
+use crate::block_body::{AsToken, block_body, block_end};
 use crate::names::ObjName;
 use crate::placeholder::Placeholder;
 use crate::{limits, types};
+
+impl AsToken for Piece {
+    fn token(&self) -> &Token {
+        &self.token
+    }
+}
 
 /// How deep blocks and branches can be in each other.
 const DEEPEST: usize = 100;
@@ -593,7 +600,7 @@ pub fn is_with_call(sql: &str) -> bool {
     is_with && Reader::new(sql).is_ok_and(|reader| reader.with_items().is_some())
 }
 
-fn two_statements() -> SfError {
+pub(crate) fn two_statements() -> SfError {
     SfError::new(
         "000008",
         "0A000",
@@ -668,8 +675,17 @@ pub(crate) fn check_task_body(text: &str) -> SfResult<()> {
     reader.is_outline = true;
     match reader.block(0) {
         Err(e) if e.code == "001003" => return Err(e),
-        // What comes behind something that snowmock lacks isn't checked.
-        Err(_) => return Ok(()),
+        // Behind something that snowmock lacks, only the end of the block is found.
+        Err(_) => {
+            let end = block_end(&reader.tokens, 0).unwrap_or(reader.tokens.len());
+            let behind = reader.tokens.iter().skip(end);
+            let mut behind = behind.skip_while(|t| t.token != Token::SemiColon);
+            return if behind.any(|t| t.token != Token::SemiColon) {
+                Err(two_statements())
+            } else {
+                Ok(())
+            };
+        }
         Ok(_) => {}
     }
     while reader.is_token(reader.at, &Token::SemiColon) {
@@ -2445,7 +2461,9 @@ impl<'a> Reader<'a> {
     /// A statement of SQL.
     fn sql(&mut self) -> SfResult<Step> {
         let start = self.at;
-        let end = self.semicolon(start)?;
+        // A body that is a block has its own `;`.
+        let body = block_body(&self.tokens[start..]);
+        let end = self.semicolon(body.map_or(start, |(_, last)| start + last))?;
         if start == end {
             return Err(self.unexpected(start));
         }
@@ -2456,7 +2474,13 @@ impl<'a> Reader<'a> {
         } else {
             end
         };
-        let mut statement = self.fragment(start, end)?;
+        // The body is taken as written: what looks like a variable there is its own.
+        let read = body.map_or(end, |(first, _)| start + first);
+        let mut statement = self.fragment(start, read)?;
+        if read < end {
+            let written = self.tokens[read - 1].end..self.tokens[end].start;
+            statement.text.push_str(&self.sql[written]);
+        }
         let mut into = Vec::new();
         if into_at < end {
             let mut at = into_at + 1;
