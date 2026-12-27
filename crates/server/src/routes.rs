@@ -9,8 +9,9 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
 use axum::extract::{Path, Query, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
@@ -36,6 +37,21 @@ fn error_response(client: Client, err: &SfError, query_id: Option<String>) -> Re
 fn parse_body<T: for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, SfError> {
     serde_json::from_slice(body)
         .map_err(|e| SfError::new("390201", "08001", format!("Malformed request body: {e}")))
+}
+
+/// Why the body of a statement couldn't be read.
+fn unread(rejection: &BytesRejection) -> SfError {
+    if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return SfError::not_supported(format!(
+            "a statement whose request has more than {} MB (load large data with PUT and COPY INTO)",
+            crate::MAX_STATEMENT_BODY / (1024 * 1024)
+        ));
+    }
+    SfError::new(
+        "390201",
+        "08001",
+        format!("Malformed request body: {rejection}"),
+    )
 }
 
 /// Reads the session token from `Authorization: Snowflake Token="…"`.
@@ -127,10 +143,14 @@ pub(crate) async fn query(
     Query(_query): Query<QueryQuery>,
     client: Client,
     headers: HeaderMap,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let token = match session_token(&headers) {
         Ok(t) => t,
+        Err(e) => return error_response(client, &e, None),
+    };
+    let body = match body.map_err(|e| unread(&e)) {
+        Ok(b) => b,
         Err(e) => return error_response(client, &e, None),
     };
     let req: QueryRequest = match parse_body(&body) {
