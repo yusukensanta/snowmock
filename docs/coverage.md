@@ -189,7 +189,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`ALTER ZEROCOPY CONNECTOR`](https://docs.snowflake.com/en/sql-reference/sql/alter-zerocopy-connector) | Stored only |
 | [`BEGIN`](https://docs.snowflake.com/en/sql-reference/sql/begin) | Emulated |
 | [`CALL`](https://docs.snowflake.com/en/sql-reference/sql/call) | Emulated |
-| [`CALL (with anonymous procedure)`](https://docs.snowflake.com/en/sql-reference/sql/call-with) | Not supported |
+| [`CALL (with anonymous procedure)`](https://docs.snowflake.com/en/sql-reference/sql/call-with) | Emulated |
 | [`COMMENT`](https://docs.snowflake.com/en/sql-reference/sql/comment) | Emulated |
 | [`COMMIT`](https://docs.snowflake.com/en/sql-reference/sql/commit) | Emulated |
 | [`COPY FILES`](https://docs.snowflake.com/en/sql-reference/sql/copy-files) | Not supported |

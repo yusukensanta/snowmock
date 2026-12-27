@@ -2,11 +2,13 @@
 //! variables, and what it returns has the declared type.
 
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use snowmock_core::{SfError, SfResult, SfType, Value};
-use snowmock_sql::script::{self, Call, NameFrom};
-use snowmock_sql::{Given, ObjName, resolve_identifiers};
+use snowmock_catalog::{CatalogObject, ObjectKey, routine};
+use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
+use snowmock_sql::script::{self, Call, NameFrom, With};
+use snowmock_sql::{Compiled, Given, ObjName, resolve_identifiers};
 
 use super::{Returned, Returns, Run, Scope, TEXT, Variable, not_the_owners};
 use crate::function_calls::{self, Procedure};
@@ -41,11 +43,23 @@ impl Service {
                 call.name
             )));
         }
-        let full = full_name(session, &call.name)?;
+        let (full, objects) = if let Some(with) = &call.with {
+            anonymous(session, with, &call.name)?
+        } else {
+            let full = full_name(session, &call.name)?;
+            let objects = function_calls::procedures(self.catalog.as_ref(), &full)?;
+            (full, objects)
+        };
         let mut run = Run::new(self, session);
         // Before anything is evaluated: an unknown procedure is told first.
-        if function_calls::procedures(self.catalog.as_ref(), &full)?.is_empty() {
-            function_calls::procedure(self.catalog.as_ref(), (&call.name, &full), &[], &[])?;
+        if objects.is_empty() {
+            let takes_defaults = call.with.is_none();
+            function_calls::procedure_among(
+                (&objects, takes_defaults),
+                (&call.name, &full),
+                &[],
+                &[],
+            )?;
         }
         let (mut values, mut types) = (Vec::new(), Vec::new());
         if !call.args.is_empty() {
@@ -59,8 +73,18 @@ impl Service {
             .map(|ty| Some(*ty).filter(|ty| *ty != SfType::Varchar { length: 0 }))
             .collect();
         let names: Vec<Option<String>> = call.args.iter().map(|(name, _)| name.clone()).collect();
-        let procedure =
-            function_calls::procedure(self.catalog.as_ref(), (&call.name, &full), &names, &told)?;
+        if call.with.is_some() && names.iter().all(Option::is_none) {
+            check_count(call, &objects)?;
+        }
+        let takes_defaults = call.with.is_none();
+        let mut procedure = function_calls::procedure_among(
+            (&objects, takes_defaults),
+            (&call.name, &full),
+            &names,
+            &told,
+        )?;
+        // One of a `WITH` has the rights of its caller.
+        procedure.is_owners &= call.with.is_none();
         match &procedure.table {
             None if in_from => return Err(function_calls::no_table(&procedure.name, &told)),
             Some(columns) if in_from && columns.is_empty() => {
@@ -422,6 +446,80 @@ fn shape(procedure: &Procedure) -> Returned {
     let mut returned = Returned::value(Value::Null, ty);
     returned.columns[0].name.clone_from(&procedure.name);
     returned
+}
+
+/// The procedure of a `WITH` that `name` calls, as an object of the catalog, and the
+/// name that it goes by: no other can be called (recorded).
+fn anonymous(
+    session: &Session,
+    with: &With,
+    name: &ObjName,
+) -> SfResult<([String; 3], Vec<CatalogObject>)> {
+    let unknown = |code: &str, sqlstate: &str, what: &str| {
+        let detail = format!("SQL compilation error:\nUnknown {what} {name}.");
+        SfError::new(code, sqlstate, detail)
+    };
+    let [one] = name.0.as_slice() else {
+        return Err(unknown("002141", "42601", "user-defined function"));
+    };
+    let Some(found) = with.procedures.iter().find(|p| p.name == *one) else {
+        return Err(unknown("002139", "02000", "function"));
+    };
+    let Compiled::CreateObject {
+        comment,
+        properties,
+        definition,
+        ..
+    } = snowmock_sql::compile(&found.create)?
+    else {
+        return Err(SfError::internal("a procedure that isn't one to create"));
+    };
+    let context = &session.context;
+    let database = context.database.clone().unwrap_or_default();
+    let schema = context.schema.clone().unwrap_or_default();
+    let object = CatalogObject {
+        key: ObjectKey {
+            kind: "PROCEDURE".to_string(),
+            database: Some(database.clone()),
+            schema: Some(schema.clone()),
+            name: one.clone(),
+            signature: String::new(),
+        },
+        subtype: None,
+        created_on: Timestamp::from_micros(0),
+        owner: context.role.clone(),
+        comment,
+        properties,
+        definition,
+    };
+    Ok(([database, schema, one.clone()], vec![object]))
+}
+
+/// `000938` and `000939` for a procedure of a `WITH` that takes another number of
+/// arguments than it is given by their places (recorded).
+fn check_count(call: &Call, objects: &[CatalogObject]) -> SfResult<()> {
+    let parameters = objects
+        .first()
+        .and_then(|o| o.properties.get(routine::PARAMETERS));
+    let (want, got) = (
+        parameters.map_or(0, |text| routine::parameters(text).len()),
+        call.args.len(),
+    );
+    let (code, what, comma) = match got.cmp(&want) {
+        Ordering::Less => ("000938", "not enough", ","),
+        Ordering::Greater => ("000939", "too many", ""),
+        Ordering::Equal => return Ok(()),
+    };
+    let args = call.args.iter().map(|(_, arg)| arg.text.as_str());
+    Err(SfError::new(
+        code,
+        "22023",
+        format!(
+            "SQL compilation error: error line 0 at position -1\n{what} arguments for function [{}({})]{comma} expected {want}, got {got}",
+            call.name,
+            args.collect::<Vec<_>>().join(", ")
+        ),
+    ))
 }
 
 /// Database, schema and name of the procedure `name`.

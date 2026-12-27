@@ -1165,7 +1165,9 @@ impl Service {
         if snowmock_sql::script::is_block(sql) {
             return self.block(session, sql, mode);
         }
-        if snowmock_sql::first_word(sql).as_deref() == Some("CALL") {
+        if snowmock_sql::first_word(sql).as_deref() == Some("CALL")
+            || snowmock_sql::script::is_with_call(sql)
+        {
             // `IDENTIFIER(…)` is a name before anything else reads the statement.
             let named = stage_exec::named(sql, binds, &session.variables)
                 .map_err(|error| self.failed_early(session, error, mode))?;

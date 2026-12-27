@@ -160,3 +160,15 @@ def test_a_loop_over_strings_that_are_no_json_fails_as_on_snowflake(cur):
     with pytest.raises(ProgrammingError) as error:
         cur.execute("begin for v in split('a,b', ',') do return v || 'x'; end for; end")
     assert error.value.errno == 100069
+
+
+def test_a_procedure_of_one_statement(cur):
+    cur.execute("""
+        with twice as procedure (n int) returns int language sql as $$
+            begin
+                return n * 2;
+            end
+        $$
+        call twice(%s)
+    """, (21,))
+    assert cur.fetchone() == (42,)
