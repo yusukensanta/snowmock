@@ -534,3 +534,22 @@ fn an_empty_aggregate_is_null_only_in_a_scalar_subquery() {
         s.check(&[(sql.as_str(), &["1|false", "2|true", "3|true"])]);
     }
 }
+
+/// A table function whose query starts with a bracket and goes on behind it (#827).
+#[test]
+fn a_table_function_can_start_with_a_query_in_brackets() {
+    let session = Session::new(&[
+        "create function br(n int) returns table (x int) as '(select n) union all (select n + 1)'",
+        "create function br2(n int) returns table (x int) \
+         as '((select n)) union (select 1) order by 1 desc limit 1'",
+    ]);
+    let number = |n: i128| Value::Number {
+        unscaled: n,
+        scale: 0,
+    };
+    assert_eq!(
+        session.rows("select x from table(br(1)) order by x"),
+        [[number(1)], [number(2)]]
+    );
+    assert_eq!(session.rows("select x from table(br2(5))"), [[number(5)]]);
+}

@@ -1167,7 +1167,13 @@ pub fn function_body(text: &str, parameters: &[String], is_table: bool) -> SfRes
     let written = crate::double_dot::written_out(text);
     let text = written.as_deref().unwrap_or(text);
     let sql = format!("SELECT ({text})");
-    let mut statements = limits::parse(&sql)?;
+    // A table function's query can start with a bracket and go on behind it, which is no
+    // expression in brackets of its own.
+    let mut statements = if is_table && is_query_in_brackets(text) {
+        vec![in_brackets(text)?]
+    } else {
+        limits::parse(&sql)?
+    };
     let (Some(Statement::Query(query)), true) = (statements.pop(), statements.is_empty()) else {
         return Err(wrong_body(
             "a function's body needs one expression or query",
@@ -1232,6 +1238,25 @@ pub fn function_body(text: &str, parameters: &[String], is_table: bool) -> SfRes
         Some(failure) => Err(failure),
         None => Ok(FunctionBody { query }),
     }
+}
+
+/// `SELECT (<text>)` for a `text` that is a query, read without the words around it.
+/// Blanks stand for those in front, so that each place in the text stays.
+fn in_brackets(text: &str) -> SfResult<Statement> {
+    let alone = format!("{}{text}", " ".repeat("SELECT (".len()));
+    let inner = limits::parse(&alone)?.pop();
+    let outer = limits::parse("SELECT (SELECT 1)")?.pop();
+    let (Some(Statement::Query(inner)), Some(Statement::Query(mut outer))) = (inner, outer) else {
+        return Err(SfError::internal("a query in brackets that is none"));
+    };
+    let SetExpr::Select(select) = outer.body.as_mut() else {
+        return Err(SfError::internal("a SELECT that is none"));
+    };
+    let [SelectItem::UnnamedExpr(Expr::Subquery(place))] = select.projection.as_mut_slice() else {
+        return Err(SfError::internal("a SELECT without its subquery"));
+    };
+    *place = inner;
+    Ok(Statement::Query(outer))
 }
 
 /// The parts of a name that asks a body's `columns` for those of the table function
