@@ -92,8 +92,13 @@ pub fn wrap_first_branches(
         chains: 0,
     };
     let _ = VisitMut::visit(&mut statement, &mut wrap);
-    Some(sql_text(statement))
+    // Each wrapper of an `INTERSECT` or `EXCEPT` holds the chain before it, so a
+    // very long one takes quadratic time.
+    (wrap.chains <= MOST_CHAINS).then(|| sql_text(statement))
 }
+
+/// The most chains of one statement that are wrapped.
+const MOST_CHAINS: usize = 64;
 
 struct Wrap<'a> {
     function: &'a str,
@@ -138,7 +143,9 @@ impl Wrap<'_> {
     fn wrap(&mut self, at: &mut SetExpr) {
         let number = self.chains;
         self.chains += 1;
-        if let Some(wrapped) = self.wrapped(at, number) {
+        if number < MOST_CHAINS
+            && let Some(wrapped) = self.wrapped(at, number)
+        {
             *at = wrapped;
         }
     }

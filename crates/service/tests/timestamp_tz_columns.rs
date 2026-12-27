@@ -651,8 +651,37 @@ fn what_reads_a_set_operation_is_planned_for_its_type() {
     s.run("create table made as select d c from v union all select tz from v");
     let sql = "select c::varchar from made order by 1";
     assert_eq!(s.rows(sql), [tz, date].join("; "));
-    // `nullif` compares a `TIMESTAMP_TZ` in #970, which this doesn't have.
-    let sql = "select *, 1 from (select * from (select d from v) union all select tz from v)";
-    let error = s.svc.execute(&s.token, sql).unwrap_err().error;
+}
+
+/// Branches that can't be told or converted in the text. Not recorded: the values follow
+/// from the recorded rules.
+#[test]
+fn a_set_operation_that_cannot_be_planned_again_is_not_answered_wrong() {
+    let s = Session::new(&[
+        "create table v (tz timestamp_tz(3), d date)",
+        "insert into v select '2024-01-02 03:04:05.123 +0530', '2024-01-03'",
+    ]);
+    let tz = "2024-01-02 03:04:05.123 +0530";
+    let date = "2024-01-03 00:00:00.000 -0800";
+    // What only passes a `*` branch on needs no other type.
+    let sql = "select * from (select d from v) x union all select tz from v";
+    let text = format!("select c::varchar from ({sql}) y(c) order by 1");
+    assert_eq!(s.run(sql).rows.len(), 2);
+    // What computes with it would read a `DATE`.
+    let error = s.svc.execute(&s.token, &text).unwrap_err().error;
     assert_eq!(error.code, "SNOWMOCK-0001", "{error}");
+    // Two columns that become a `TIMESTAMP_TZ` at different times.
+    let sql = "select a::varchar, b::varchar from (select d as a, d as b from v union all select tz, c from v, (select d as c from v union all select tz from v) x) order by 1, 2";
+    assert_eq!(
+        s.rows(sql),
+        [
+            format!("{tz} {tz}"),
+            format!("{tz} {date}"),
+            format!("{date} {date}")
+        ]
+        .join("; ")
+    );
+    // The branch of a chain further in is not taken for the one around it.
+    let sql = "select t from (select * from (select c::varchar as t, c from (select d as k, d as c from v union all select d, d from v) i) o union all select 'zz', tz from v) order by 1";
+    assert_eq!(s.rows(sql), "2024-01-03; 2024-01-03; zz");
 }

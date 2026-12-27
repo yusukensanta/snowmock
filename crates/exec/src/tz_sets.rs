@@ -54,23 +54,54 @@ pub(crate) fn mistyped(plan: &LogicalPlan) -> Result<Vec<Mistyped>> {
 /// The number of a mistyped chain, and the scales of the columns to convert.
 pub(crate) type Mistyped = (Option<usize>, Vec<Option<u8>>);
 
-/// The number of the chain whose first branch `plan` is, as the text marks it.
+/// The number of the chain whose first branch `plan` is, as the text marks it:
+/// the branch is the wrapper's `SELECT` itself. A mark further in is another
+/// chain's.
 fn marked(plan: &LogicalPlan) -> Option<usize> {
     match plan {
-        LogicalPlan::SubqueryAlias(alias) => {
-            match alias.alias.table().strip_prefix(snowmock_sql::FIRST_BRANCH) {
-                Some(number) => number.parse().ok(),
-                // The planner tells the two sides of a join apart so.
-                None => marked(&alias.input),
-            }
-        }
-        LogicalPlan::Projection(projection) => marked(&projection.input),
-        // The first branch of a chain.
-        LogicalPlan::Union(union) => union.inputs.first().and_then(|i| marked(i)),
-        LogicalPlan::Join(join) => marked(&join.left),
+        LogicalPlan::Projection(projection) => match projection.input.as_ref() {
+            LogicalPlan::SubqueryAlias(alias) => alias
+                .alias
+                .table()
+                .strip_prefix(snowmock_sql::FIRST_BRANCH)
+                .and_then(|number| number.parse().ok()),
+            _ => None,
+        },
+        // The planner tells the two sides of a join apart so.
+        LogicalPlan::SubqueryAlias(alias) => marked(&alias.input),
         LogicalPlan::Distinct(Distinct::All(input)) => marked(input),
         _ => None,
     }
+}
+
+/// Whether what is above each set operation that [`mistyped`] finds only passes
+/// its columns on.
+pub(crate) fn passed_on(plan: &LogicalPlan) -> Result<bool> {
+    if mistyped(plan)?.is_empty() {
+        return Ok(true);
+    }
+    let passes = match plan {
+        LogicalPlan::Union(_)
+        | LogicalPlan::Distinct(Distinct::All(_))
+        | LogicalPlan::Sort(_)
+        | LogicalPlan::Limit(_)
+        | LogicalPlan::SubqueryAlias(_) => true,
+        LogicalPlan::Join(join) => plan_widths::set_operation(join),
+        LogicalPlan::Projection(projection) => projection
+            .expr
+            .iter()
+            .all(|expr| matches!(expr.clone().unalias(), Expr::Column(_))),
+        _ => false,
+    };
+    if !passes {
+        return Ok(false);
+    }
+    for input in plan.inputs() {
+        if !passed_on(input)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// `plan` with the branches of such set operations converted.
