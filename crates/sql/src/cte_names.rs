@@ -103,6 +103,22 @@ pub(crate) fn settle(query: &mut Query) {
     let _ = VisitMut::visit(query, &mut second);
 }
 
+/// Takes off the column list after each reference to a `WITH` query, which
+/// Snowflake ignores (recorded 2026-12-27), so that no later pass reads it. After
+/// the columns are named: their text is found by comparing with the query as it
+/// was parsed, lists and all.
+pub(crate) fn drop_lists(query: &mut Query) {
+    let mut has_with = HasWith(false);
+    let _ = Visit::visit(query, &mut has_with);
+    if has_with.0 {
+        let mut walk = Walk {
+            drop_lists: true,
+            ..Walk::default()
+        };
+        let _ = VisitMut::visit(query, &mut walk);
+    }
+}
+
 struct HasWith(bool);
 
 impl sqlparser::ast::Visitor for HasWith {
@@ -136,6 +152,8 @@ struct Walk {
     /// The names that are read as tables somewhere.
     tables: BTreeSet<String>,
     rename: bool,
+    /// Whether the column lists after references are taken off.
+    drop_lists: bool,
     /// The new names given so far.
     renamed: usize,
     /// Why the first `WITH` query that can't be run can't.
@@ -335,7 +353,14 @@ impl VisitorMut for Walk {
             return ControlFlow::Continue(());
         };
         let read = canonical(id);
-        match self.visible.iter().find(|(seen, _)| *seen == read) {
+        let found = self.visible.iter().find(|(seen, _)| *seen == read);
+        if self.drop_lists
+            && found.is_some()
+            && let Some(alias) = alias
+        {
+            alias.columns.clear();
+        }
+        match found {
             None => self.unbound.push(read),
             Some((_, Some(new))) => {
                 if alias.is_none() {

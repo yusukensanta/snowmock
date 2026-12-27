@@ -649,7 +649,7 @@ fn unname_sources(query: &mut Query) {
 /// A `VALUES` list used as a table names its columns `COLUMN1`, `COLUMN2`, …
 /// in Snowflake; the engine uses the lower-case `column1`, which no quoted,
 /// upper-cased reference would match. Give the list a column list of the
-/// Snowflake names unless the query wrote one. An alias the query didn't
+/// Snowflake names for the columns that the query's own list doesn't name. An alias the query didn't
 /// write is made up (`$VALUES1`, `$VALUES2`, …), as the engine needs one to rename columns.
 fn name_values_columns(factor: &mut TableFactor, seen: &mut usize) {
     let TableFactor::Derived {
@@ -661,17 +661,14 @@ fn name_values_columns(factor: &mut TableFactor, seen: &mut usize) {
     let SetExpr::Values(values) = subquery.body.as_ref() else {
         return;
     };
-    if alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
-        return;
-    }
     let width = values.rows.first().map_or(0, |row| row.content.len());
-    let columns = (1..=width)
-        .map(|n| TableAliasColumnDef::from_name(format!("COLUMN{n}")))
-        .collect();
+    let named = alias.as_ref().map_or(0, |a| a.columns.len());
+    let columns = (named + 1..=width).map(|n| TableAliasColumnDef::from_name(format!("COLUMN{n}")));
     if let Some(alias) = alias {
-        alias.columns = columns;
+        alias.columns.extend(columns);
         return;
     }
+    let columns = columns.collect();
     *seen += 1;
     *alias = Some(TableAlias {
         explicit: true,
@@ -2339,14 +2336,17 @@ fn values_columns(body: &SetExpr) -> Option<Vec<String>> {
     }
 }
 
-/// `columns` under the names of the list after `alias`, if it has one. A list
-/// that names some of them, or too many, is left to the engine.
-fn listed(alias: Option<&TableAlias>, columns: Vec<String>) -> Option<Vec<String>> {
-    match alias {
-        Some(alias) if !alias.columns.is_empty() => (alias.columns.len() == columns.len())
-            .then(|| alias.columns.iter().map(|c| c.name.value.clone()).collect()),
-        _ => Some(columns),
+/// `columns` under the names of the list after `alias`, which renames the first
+/// ones. A list that names too many is left to the engine.
+fn listed(alias: Option<&TableAlias>, mut columns: Vec<String>) -> Option<Vec<String>> {
+    let list = alias.map_or(&[][..], |alias| &alias.columns);
+    if list.len() > columns.len() {
+        return None;
     }
+    for (column, listed) in columns.iter_mut().zip(list) {
+        column.clone_from(&listed.name.value);
+    }
+    Some(columns)
 }
 
 /// The names of a set operation: those of its left side, and after them the ones
@@ -2543,10 +2543,8 @@ impl QualifyWildcards<'_> {
                     return None;
                 };
                 let columns = self.ctes.get(&id.value)?.clone()?;
-                list.is_none().then(|| {
-                    let name = alias.as_ref().map_or(&id.value, |a| &a.name.value);
-                    (Some(name.clone()), columns)
-                })
+                let name = alias.as_ref().map_or(&id.value, |a| &a.name.value);
+                Some((Some(name.clone()), columns))
             }
             _ => None,
         }
@@ -3159,6 +3157,7 @@ impl SqlQuery {
                 is_table: false,
             },
         );
+        crate::cte_names::drop_lists(&mut query);
         let mut query = Self {
             query: Box::new(query),
             ctes: BTreeSet::new(),
