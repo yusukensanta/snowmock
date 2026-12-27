@@ -167,6 +167,26 @@ impl CatalogExec<'_> {
         if UNSUPPORTED.contains(&kind.as_str()) {
             return Err(SfError::not_supported(format!("GET_DDL of a {kind}")));
         }
+        // A stage that is there is refused like a type that there isn't
+        // (recorded 2026-12-27).
+        let invalid = || {
+            SfError::new(
+                "002030",
+                "42601",
+                format!("SQL compilation error:\nInvalid object type: '{kind}'"),
+            )
+        };
+        if kind == "STAGE" {
+            let parts = parse_name(name).unwrap_or_default();
+            if parts.is_empty() || parts.len() > 3 {
+                return Err(does_not_exist("Stage", name));
+            }
+            let (d, s, n) = self.resolve_table(&snowmock_sql::ObjName(parts), "GET_DDL")?;
+            return Err(match self.object_of("STAGE", (&d, &s, &n))? {
+                Some(_) => invalid(),
+                None => does_not_exist("Stage", &format!("{d}.{s}.{n}")),
+            });
+        }
         if !matches!(
             kind.as_str(),
             "TABLE"
@@ -181,11 +201,7 @@ impl CatalogExec<'_> {
                 | "PIPE"
                 | "TASK"
         ) {
-            return Err(SfError::new(
-                "001044",
-                "42P13",
-                format!("SQL compilation error:\nInvalid object type: '{kind}'"),
-            ));
+            return Err(invalid());
         }
         if matches!(kind.as_str(), "FUNCTION" | "PROCEDURE") {
             return self.routine_ddl_of(&kind, name, full);

@@ -414,7 +414,7 @@ fn what_is_refused() {
         ("'sequence', 'nope'", "Sequence 'D.S.NOPE' does not exist"),
         ("'schema', 'd.nope'", "Schema 'D.NOPE' does not exist"),
         ("'database', 'nope'", "Database 'NOPE' does not exist"),
-        ("'stage', 'x'", "Invalid object type: 'STAGE'"),
+        ("'stage', 'x'", "Stage 'D.S.X' does not exist"),
         ("'tables', 'x'", "Invalid object type: 'TABLES'"),
         ("'table', 'a.b.c.d'", "does not exist"),
     ] {
@@ -460,4 +460,45 @@ fn a_clustering_key_keeps_a_written_linear() {
     run(&s, "alter table t2 cluster by (a)");
     check(&s, "'table', 't2'", &text("T2", "(a)"));
     round_trip(&s, "'table', 't1'", &[]);
+}
+
+/// Recorded on 2026-12-27 (#730): there is no text of a stage. One that isn't
+/// there is missing, and one that is there is no type that `GET_DDL` has.
+#[test]
+fn a_stage_has_no_text() {
+    let s = session();
+    run(&s, "create stage sg");
+    for (args, code, state, message) in [
+        (
+            "'stage', 'sg'",
+            "002030",
+            "42601",
+            "Invalid object type: 'STAGE'",
+        ),
+        (
+            "'STAGE', 'd.s.nope'",
+            "002003",
+            "02000",
+            "Stage 'D.S.NOPE' does not exist or not authorized.",
+        ),
+        (
+            "'external table', 'x'",
+            "002030",
+            "42601",
+            "Invalid object type: 'EXTERNAL TABLE'",
+        ),
+    ] {
+        let err = ddl(&s, args).unwrap_err();
+        assert_eq!(
+            (err.code.as_str(), err.sqlstate.as_str()),
+            (code, state),
+            "{args}"
+        );
+        assert!(err.message.ends_with(message), "{args}: {}", err.message);
+    }
+    // A name that is none is missing, not an internal error.
+    for name in ["", "a.b.c.d", "\"x", "d..sg"] {
+        let err = ddl(&s, &format!("'stage', '{name}'")).unwrap_err();
+        assert_eq!(err.code, "002003", "{name}: {err}");
+    }
 }

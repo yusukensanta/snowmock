@@ -27,6 +27,8 @@ snowmock keeps streams, tasks and pipes and runs none of them; their text is wri
 - A task has `warehouse`, `schedule`, `config`, the other parameters by name, `COMMENT`, `allow_overlapping_execution=true` when it is set, `after` (full names, by name), `when` and `as`, the last two as written.
 - A pipe has `auto_ingest`, `comment` and its `COPY` as written.
 
+A type that there is no text of is `002030`, a stage too (recorded 2026-12-27): a missing stage is `002003`, an existing one `002030`.
+
 `CREATE SCHEMA` takes `TRANSIENT` and `COMMENT` so that the text of a schema can be run.
 
 ## Differences
@@ -35,6 +37,7 @@ snowmock keeps streams, tasks and pipes and runs none of them; their text is wri
 - A tag, row access policy or aggregation policy that `CREATE TABLE` names is not kept by snowmock, so the text doesn't have it.
 - A foreign key whose referenced key was dropped is still written, and the text then fails to run.
 - `GET_DDL` works as an item of a `SELECT` without a table, with constant arguments. It is not available in `SET`, a view or a query over a table.
+- `'ROLE'` is `002030`, and `002043` on Snowflake.
 - Warehouses and the other types are refused (`SNOWMOCK-0001`), and so is a schema or database that holds one (stages aside).
 - A stream on anything but a table or view, one with `AT`, `BEFORE` or `INSERT_ONLY = TRUE`, a task or pipe with a parameter not named above, and any of the three with a modifier or a tag is refused. So is a pipe whose `COPY` has credentials, and any of the three made by an earlier version, which kept neither the text as written nor what its names meant.
 - Not recorded: `USER_TASK_MANAGED_INITIAL_WAREHOUSE_SIZE` (the role can't make serverless tasks), and `auto_ingest=true`.
@@ -43,7 +46,7 @@ snowmock keeps streams, tasks and pipes and runs none of them; their text is wri
 - A function or procedure is refused when the text would leave something out: a language other than SQL, JavaScript and Python, a clause that snowmock keeps no facts of (`IMPORTS`, `SECRETS`, `EXTERNAL_ACCESS_INTEGRATIONS`, `LOG_LEVEL` and the like), an external or data metric function, or a property set later with `ALTER`. One made by an earlier version, whose text can't be read again, is refused too.
 - A string without a length that is written as `VARCHAR(134217728)` in what is returned is written as `VARCHAR`.
 - A default, of a column or an argument, is written in Snowflake's form for literals, calls of functions, operators, casts, `NOT`, the current date and time and `<sequence>.NEXTVAL`. Others stay as written: Snowflake rewrites some (`CASE`, `IFF`, `TO_*`) into forms of its own.
-- Not recorded: the text of a transient database or a database with a comment, the error code of an unknown type, and whether a temporary view is part of a schema.
+- Not recorded: the text of a transient database or a database with a comment, and whether a temporary view is part of a schema.
 
 ## Try it
 
