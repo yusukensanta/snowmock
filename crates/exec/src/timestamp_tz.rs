@@ -25,7 +25,7 @@
 //! other functions do not take it yet.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use arrow::array::timezone::Tz;
 use arrow::array::{Array, ArrayRef, AsArray};
@@ -74,15 +74,20 @@ pub(crate) fn struct_type() -> DataType {
 }
 
 pub(crate) fn fields() -> Fields {
+    FIELDS.clone()
+}
+
+/// Made once: the type of each cell of a result is compared with them.
+static FIELDS: LazyLock<Fields> = LazyLock::new(|| {
     Fields::from(vec![
         Field::new(INSTANT, ltz_type(), true),
         Field::new(OFFSET, DataType::Int16, true),
     ])
-}
+});
 
 /// Whether `t` is the struct a `TIMESTAMP_TZ` is held as.
 pub(crate) fn is_timestamp_tz(t: &DataType) -> bool {
-    matches!(t, DataType::Struct(f) if *f == fields())
+    matches!(t, DataType::Struct(f) if *f == *FIELDS)
 }
 
 /// `array`, strings, dates or timestamps, as a `TIMESTAMP_TZ` column of scale 9:

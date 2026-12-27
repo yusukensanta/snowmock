@@ -263,7 +263,13 @@ fn from_tz(array: &ArrayRef, to: &DataType, options: &CastOptions) -> Result<Arr
             (wall, wall - at)
         }))
     });
-    from_clocks(walls, to, options)
+    // A wall clock that a `TIMESTAMP_NTZ` can't hold is an error under `TRY_CAST`
+    // too: the value is a timestamp on Snowflake.
+    let options = CastOptions {
+        safe: false,
+        ..options.clone()
+    };
+    from_clocks(walls, to, &options)
 }
 
 /// Whether the timestamp string names its offset, given its nanoseconds as
@@ -1219,9 +1225,10 @@ mod tests {
                 .as_ref(),
             &Time64NanosecondArray::from(vec![i64::try_from(wall % DAY).unwrap()])
         );
-        let error = cast(&ntz_type()).unwrap_err().to_string();
-        assert!(error.contains("2262-04-11"), "{error}");
-        assert!(convert(&array, &ntz_type(), utc, true).unwrap().is_null(0));
+        for safe in [false, true] {
+            let error = convert(&array, &ntz_type(), utc, safe).unwrap_err();
+            assert!(error.to_string().contains("2262-04-11"), "{error}");
+        }
     }
 
     #[test]
