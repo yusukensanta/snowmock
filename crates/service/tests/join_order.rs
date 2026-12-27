@@ -157,10 +157,66 @@ fn a_conversion_reads_the_rows_that_other_joins_leave() {
         "b join a on a.id = b.s::int join d on d.bid = b.id",
         "a join b on a.id = b.s::int join d on d.bid = b.id",
         "a, b, d where a.id = b.s::int and d.bid = b.id",
+        "a join (select * from b where id > 0) b on a.id = b.s::int join d on d.bid = b.id",
     ] {
         let out = svc.execute(&token, &format!("select b.id from {from}"));
         let out = out.unwrap_or_else(|e| panic!("{from}: {}", e.error));
         let rows = format!("{:?}", out.rows);
         assert_eq!(rows, "[[Number { unscaled: 2, scale: 0 }]]", "{from}");
+    }
+}
+
+/// A tree isn't given another order because of a key that can fail if that could join many
+/// rows, or computes another such key on more rows than before.
+#[test]
+fn a_key_that_can_fail_moves_only_in_small_trees() {
+    let clock = VirtualClock::starting_at(Timestamp::from_micros(1_798_200_000_000_000));
+    let svc = Service::new(Arc::new(clock));
+    let credentials = Credentials {
+        account: None,
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    let run = |sql: &str| {
+        let out = svc.execute(&token, sql);
+        format!(
+            "{:?}",
+            out.unwrap_or_else(|e| panic!("{sql}: {}", e.error)).rows
+        )
+    };
+    for sql in [
+        "create database d",
+        "use schema d.public",
+        "create table s as select seq4() id, seq4() f from table(generator(rowcount => 60000))",
+        "create table p as select seq4() id, seq4()::varchar t, 'r' || mod(seq4(), 5) r
+         from table(generator(rowcount => 60000))",
+        "create table q as select seq4() id, 'r' || mod(seq4(), 5) r
+         from table(generator(rowcount => 60000))",
+        "create table x (id int, s varchar)",
+        "insert into x values (1, '10')",
+        "create table y (id int, s varchar)",
+        "insert into y values (10, '20'), (11, 'x')",
+        "create table z (id int, k int)",
+        "insert into z values (20, 5)",
+        "create table w (id int, k int)",
+        "insert into w values (20, 6)",
+    ] {
+        run(sql);
+    }
+    // `x` excludes the row of `y` whose text is no number.
+    let rows = run("select w.k from x join y on y.id = x.s::int \
+         join z on z.id = y.s::int join w on w.id = z.id");
+    assert_eq!(rows, "[[Number { unscaled: 6, scale: 0 }]]");
+    // `p` and `q` alone have 720 million rows.
+    for s in ["s", "(select * from s limit 60000) s"] {
+        // The test measures the time itself, which no clock of the server's can.
+        #[allow(clippy::disallowed_methods)]
+        let started = std::time::Instant::now();
+        let rows = run(&format!(
+            "select count(*) from {s} join p on s.id = p.t::int join q on q.r = p.r where s.f = 7"
+        ));
+        assert_eq!(rows, "[[Number { unscaled: 12000, scale: 0 }]]", "{s}");
+        assert!(started.elapsed() < Duration::from_secs(15), "{s}");
     }
 }
