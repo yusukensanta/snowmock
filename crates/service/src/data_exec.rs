@@ -77,6 +77,21 @@ fn literal(value: Value) -> SfResult<BindLiteral> {
 
 /// The order of the values of a `PIVOT` over a subquery without `ORDER BY`:
 /// ascending, NULL last.
+/// Whether two values of the data give one column: equal ones, `NaN` and `NaN`,
+/// the two zeros, and timestamps of one instant.
+fn one_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Float(a), Value::Float(b)) => {
+            a.is_nan() && b.is_nan() || a.partial_cmp(b) == Some(std::cmp::Ordering::Equal)
+        }
+        (Value::TimestampTz { nanos: a, .. }, Value::TimestampTz { nanos: b, .. }) => a == b,
+        _ => a == b,
+    }
+}
+
+// One arm for each type reads better than one for the types that happen to
+// hold the same integer.
+#[allow(clippy::match_same_arms)]
 fn pivot_order(a: &Value, b: &Value) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     match (a, b) {
@@ -87,6 +102,23 @@ fn pivot_order(a: &Value, b: &Value) -> std::cmp::Ordering {
         (Value::Text(a), Value::Text(b)) => a.cmp(b),
         (Value::Date(a), Value::Date(b)) => a.cmp(b),
         (Value::Boolean(a), Value::Boolean(b)) => a.cmp(b),
+        // `NaN` is the largest.
+        (Value::Float(a), Value::Float(b)) => a.total_cmp(b),
+        (Value::Time(a), Value::Time(b)) => a.cmp(b),
+        (Value::TimestampNtz(a), Value::TimestampNtz(b))
+        | (Value::TimestampLtz(a), Value::TimestampLtz(b)) => a.cmp(b),
+        // Of one instant the smallest offset first, which `ANY` keeps too.
+        (
+            Value::TimestampTz {
+                nanos: a,
+                offset_minutes: first,
+            },
+            Value::TimestampTz {
+                nanos: b,
+                offset_minutes: second,
+            },
+        ) => (a, first).cmp(&(b, second)),
+        (Value::Binary(a), Value::Binary(b)) => a.cmp(b),
         _ => Ordering::Equal,
     }
 }
@@ -477,14 +509,11 @@ impl CatalogExec<'_> {
             }
             // A semi-structured value is a string here, which wouldn't be named so.
             let plain = |column: &ResultColumn| {
-                !matches!(
-                    column.ty,
-                    SfType::Variant | SfType::Object | SfType::Array | SfType::Binary { .. }
-                )
+                !matches!(column.ty, SfType::Variant | SfType::Object | SfType::Array)
             };
             if !result.columns.iter().all(plain) {
                 return Err(SfError::not_supported(
-                    "PIVOT over ANY or a subquery of semi-structured or binary values",
+                    "PIVOT over ANY or a subquery of semi-structured values",
                 ));
             }
             let mut found: Vec<Value> = result
@@ -494,7 +523,7 @@ impl CatalogExec<'_> {
                 .collect();
             if !values.ordered {
                 found.sort_by(pivot_order);
-                found.dedup();
+                found.dedup_by(|a, b| one_value(a, b));
             }
             filled = Some(on_stack(depth, || current.with_pivot_values(&found))??);
         }

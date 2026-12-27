@@ -692,11 +692,7 @@ fn pivot_over_data_fails_as_on_snowflake() {
         .collect();
     cases[0].3 = "'";
     errors(&s, &cases);
-    for values in [
-        "select parse_json('1')",
-        "select 1.5::float",
-        "select current_timestamp",
-    ] {
+    for values in ["select parse_json('1')", "select array_construct(1)"] {
         let pivot = sql(values);
         errors(
             &s,
@@ -1026,4 +1022,122 @@ fn a_bracketed_literal_is_the_literal() {
         "'ye' || 's'_T",
         &["1"],
     );
+}
+
+/// Recorded on 2026-12-27 (#766): the columns of `ANY` and of a subquery over
+/// floats, times, timestamps and binary values.
+#[test]
+fn values_of_other_types_from_the_data_are_named_as_recorded() {
+    let s = session(&["alter session set timezone = 'America/Los_Angeles'"]);
+    let pivot = |value: &str, values: &str, aggregate: &str| {
+        run(
+            &s,
+            &format!("create or replace table p as select {value} as k, 1 as v"),
+        );
+        format!("select * from p pivot ({aggregate} for k in ({values}))")
+    };
+    for (value, name) in [
+        ("1.5::float", "1.5"),
+        ("100::float", "100.0"),
+        ("-0.1::float", "-0.1"),
+        ("1e7::float", "1.0E7"),
+        ("9999999::float", "9999999.0"),
+        ("0.001::float", "0.001"),
+        ("0.0009::float", "9.0E-4"),
+        ("1.23456789012345e-7::float", "1.23456789012345E-7"),
+        ("1e20::float", "1.0E20"),
+        ("0::float", "0.0"),
+        ("-0.0::float", "0.0"),
+        ("'nan'::float", "NaN"),
+        ("'inf'::float", "Infinity"),
+        ("'-inf'::float", "-Infinity"),
+        ("'01:02:03'::time", "'01:02:03.000000000'"),
+        ("'23:59:59.123456789'::time", "'23:59:59.123456789'"),
+        ("'01:02:03.1'::time(3)", "'01:02:03.100000000'"),
+        (
+            "'2024-01-02 03:04:05.123456789'::timestamp_ntz",
+            "'2024-01-02 03:04:05.123456789Z'",
+        ),
+        (
+            "'1969-12-31 23:59:59.5'::timestamp_ntz",
+            "'1969-12-31 23:59:59.500000000Z'",
+        ),
+        (
+            "'2024-07-02 03:04:05.5'::timestamp_ltz",
+            "'2024-07-02 10:04:05.500000000Z'",
+        ),
+        (
+            "'2024-01-02 03:04:05 -02:30'::timestamp_tz",
+            "'2024-01-02 05:34:05.000000000Ztz=1290'",
+        ),
+        ("to_binary('00ff', 'hex')", "X'00FF'"),
+        ("to_binary('', 'hex')", "X''"),
+    ] {
+        // The value takes its own row again.
+        for values in ["any", "select k from p"] {
+            let sql = pivot(value, values, "sum(v)");
+            check(&s, &sql, name, &["1"]);
+        }
+    }
+    for (value, name) in [
+        ("'01:02:03'::time", "'01:02:03.000000000_T'"),
+        ("to_binary('41', 'hex')", "X'41'_T"),
+        ("1.5::float", "1.5_T"),
+    ] {
+        check(&s, &pivot(value, "any", "sum(v) as t"), name, &["1"]);
+    }
+    // In their order, `NaN` last.
+    run(
+        &s,
+        "create or replace table p as select column1::float as k, 1 as v \
+         from values ('nan'), ('inf'), ('1.5'), ('-inf'), ('-0.1')",
+    );
+    check(
+        &s,
+        "select * from p pivot (sum(v) for k in (any order by k))",
+        "-Infinity|-0.1|1.5|Infinity|NaN",
+        &["1 1 1 1 1"],
+    );
+}
+
+/// What is put back for a value takes its own rows again, whatever the session
+/// reads texts as, and values that are one in a comparison are one column.
+#[test]
+fn a_value_from_the_data_is_one_column_that_takes_its_rows() {
+    let s = session(&[
+        "alter session set time_input_format = 'HH24:MI'",
+        "alter session set timestamp_input_format = 'DD/MM/YYYY HH24:MI'",
+        "alter session set date_input_format = 'DD/MM/YYYY'",
+    ]);
+    let pivot = |rows: &str, values: &str| {
+        run(&s, &format!("create or replace table p as {rows}"));
+        table(
+            &s,
+            &format!("select * from p pivot (count(v) for k in ({values}))"),
+        )
+    };
+    for value in [
+        "time_from_parts(1, 2, 3)",
+        "timestamp_ntz_from_parts(2024, 1, 2, 3, 4, 5)",
+        "timestamp_ltz_from_parts(2024, 1, 2, 3, 4, 5)",
+        "timestamp_tz_from_parts(2024, 1, 2, 3, 4, 5, 0, 'Asia/Tokyo')",
+        "date_from_parts(2024, 1, 2)",
+    ] {
+        let got = pivot(&format!("select {value} as k, 1 as v"), "any");
+        assert_eq!(got.1, ["1"], "{value}");
+    }
+    // The texts below are read as ISO again.
+    run(&s, "alter session unset timestamp_input_format");
+    for values in ["any", "select k from p"] {
+        let nan = "select column1::float as k, 1 as v from values ('nan'), ('nan')";
+        assert_eq!(pivot(nan, values), ("NaN".into(), vec!["2".into()]));
+        let zero = "select column1::float as k, 1 as v from values ('-0')";
+        assert_eq!(pivot(zero, values), ("0.0".into(), vec!["1".into()]));
+        let zeros = "select column1::float as k, 1 as v from values ('0'), ('-0'), ('0')";
+        assert_eq!(pivot(zeros, values).0, "0.0", "{values}");
+        let instant = "select column1::timestamp_tz as k, 1 as v from values \
+             ('2024-01-01 00:00:00 +0000'), ('2024-01-01 01:00:00 +0100'), \
+             ('2024-01-01 00:00:00 +0000')";
+        assert_eq!(pivot(instant, values).1, ["3"], "{values}");
+    }
 }

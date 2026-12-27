@@ -19,6 +19,10 @@ pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
+/// What the text of a date, time or timestamp begins with that snowmock wrote
+/// for itself, so that no format of a session reads it.
+pub const OWN_TEXT: char = '\u{1}';
+
 /// A DATE as `YYYY-MM-DD`.
 #[must_use]
 pub fn date_text(days: i32) -> String {

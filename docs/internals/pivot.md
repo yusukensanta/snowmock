@@ -20,7 +20,12 @@ Recorded on Snowflake 2026-12-26 (#654).
 - A function that is no aggregate fails with `001086`, an unknown column with `000904`.
 - `IN (ANY [ORDER BY <column>])` takes the values that the source holds, `NULL` too; `IN (<subquery>)` those of the subquery's one column (`001145`), each once. An ordered subquery has to be `SELECT DISTINCT` (`001150`), and `ANY` can only be ordered by a column name (`001149`). Without values and without other columns the statement fails with `001146`; with other columns the result has only those.
 - The values are read when the statement runs, also through a view: a view over `ANY` has other columns after the data changes.
-- Values from the data are named like literals: strings in quotes, with `'` and `\` doubled, numbers in their shortest form, `TRUE`, `NULL`, and dates as `'2024-01-01'`.
+- Values from the data are named like literals: strings in quotes, with `'` and `\` doubled, numbers in their shortest form, `TRUE`, `NULL`, and dates as `'2024-01-01'`. Recorded 2026-12-27 (#766):
+  - a float as Java writes a double, without quotes (`1.5`, `100.0`, `1.0E7`, `9.0E-4`, `NaN`, `-Infinity`);
+  - a time in quotes with nine digits (`'01:02:03.000000000'`);
+  - a timestamp in quotes as `'2024-01-02 03:04:05.000000000Z'`, which for `TIMESTAMP_LTZ` is the time in UTC; a `TIMESTAMP_TZ` adds `tz=` and its offset in minutes plus 1440;
+  - binary as `X'00FF'`, and the alias of the aggregate follows the quotes of this one;
+  - a semi-structured value as its JSON text, mostly in quotes.
 
 [`UNPIVOT`](https://docs.snowflake.com/en/sql-reference/constructs/unpivot) turns columns into rows:
 
@@ -50,12 +55,13 @@ For `ANY` and subqueries the service first runs a query for the values (`dynamic
 - Number literals in a subquery that `UNPIVOT` reads are of one type here (`SELECT 1 a, 100 b`), where Snowflake gives each the precision of its digits and fails.
 - The rows of `UNPIVOT` can come in another order without an `ORDER BY`.
 - Not supported (`SNOWMOCK-0001`):
-  - `IN (ANY …)` and `IN (<subquery>)` over floats, times, timestamps, binary and semi-structured values, `ANY` ordered by another column, and a subquery that is a `UNION` or another set operation (a syntax error on Snowflake for a `UNION`);
+  - `IN (ANY …)` and `IN (<subquery>)` over semi-structured values, `ANY` ordered by another column, and a subquery that is a `UNION` or another set operation (a syntax error on Snowflake for a `UNION`);
   - a source whose columns aren't known (a table function's);
   - `HASH_AGG`, which snowmock doesn't have;
   - a value without an alias whose name isn't made here: a unary operator, `!=` and `<>`, `NOT`, `LIKE`, `IN`, `BETWEEN`, `IS`, `CASE`, `TRY_CAST`, a cast to a date, time or semi-structured type, `TRIM`, `SUBSTR` and functions other than those in `pivot_values.rs`. With an alias each runs;
   - several aggregates, `FOR (a, b)` and other forms that are syntax errors on Snowflake.
 - `ARRAY_UNION_AGG(DISTINCT x)`, a syntax error on Snowflake, runs as `ARRAY_UNION_AGG(x)`.
+- A `FLOAT` -0.0 and 0.0 are two values to the engine: `ANY` over both has one column, `0.0`, with the rows of one of them.
 - A `BOOLEAN` column can't be matched with strings (`IN ('true')`), which fails: the engine doesn't compare them, in a `WHERE` neither.
 - `COUNT_IF` in a `PIVOT` has the type of `COUNT_IF` elsewhere here (Snowflake: `NUMBER(13,0)`), and `SUM(IFF(c, 1, 0))`, a syntax error there, runs as it.
 
