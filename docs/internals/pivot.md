@@ -14,6 +14,7 @@ Recorded on Snowflake 2026-12-26 (#654).
 - A source column whose name has a quote is shown in double quotes (`"'JAN'"`), as after two pivots.
 - `DEFAULT ON NULL (x)` is used where the aggregate is `NULL`; `x` can't read a column (`001144`).
 - An alias after the clause can list new names for the first columns (`AS p (e, j)`); more names than columns is `001087`.
+- Besides the aggregates of one argument that are common (`SUM`, `MAX`, `ARRAY_AGG`, ...), it takes `APPROX_COUNT_DISTINCT`, `HLL`, `APPROX_TOP_K`, `VARIANCE_POP`, `VARIANCE_SAMP`, `ARRAY_UNIQUE_AGG`, `ARRAY_UNION_AGG`, `HASH_AGG` and the other names of the bit aggregates (recorded 2026-12-27, #766).
 - `LISTAGG(x)` takes no delimiter, `DISTINCT` or order, and gives an empty string, not `NULL`, where no row has the value. `COUNT_IF(c)` gives 0 there, and `NULL` without rows. `ANY_VALUE` is no aggregate here (`001086`).
 - A function that is no aggregate fails with `001086`, an unknown column with `000904`.
 - `IN (ANY [ORDER BY <column>])` takes the values that the source holds, `NULL` too; `IN (<subquery>)` those of the subquery's one column (`001145`), each once. An ordered subquery has to be `SELECT DISTINCT` (`001150`), and `ANY` can only be ordered by a column name (`001149`). Without values and without other columns the statement fails with `001146`; with other columns the result has only those.
@@ -50,9 +51,10 @@ For `ANY` and subqueries the service first runs a query for the values (`dynamic
 - Not supported (`SNOWMOCK-0001`):
   - `IN (ANY …)` and `IN (<subquery>)` over floats, times, timestamps, binary and semi-structured values, `ANY` ordered by another column, and a subquery that is a `UNION` or another set operation (a syntax error on Snowflake for a `UNION`);
   - a source whose columns aren't known (a table function's);
-  - `HASH_AGG`, the `APPROX_` functions, `VARIANCE_POP` and `VARIANCE_SAMP`;
+  - `HASH_AGG`, which snowmock doesn't have;
   - a value that reads a column, and a value without an alias that isn't a string, a number, `TRUE`, `FALSE` or `NULL` (Snowflake writes `1+3` as `1 + 3`);
   - several aggregates, `FOR (a, b)` and other forms that are syntax errors on Snowflake.
+- `ARRAY_UNION_AGG(DISTINCT x)`, a syntax error on Snowflake, runs as `ARRAY_UNION_AGG(x)`.
 - A `BOOLEAN` column can't be matched with strings (`IN ('true')`), which fails: the engine doesn't compare them, in a `WHERE` neither.
 - `COUNT_IF` in a `PIVOT` has the type of `COUNT_IF` elsewhere here (Snowflake: `NUMBER(13,0)`), and `SUM(IFF(c, 1, 0))`, a syntax error there, runs as it.
 

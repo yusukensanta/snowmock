@@ -830,3 +830,107 @@ fn pivot_refuses_the_aggregates_that_snowflake_refuses() {
         );
     }
 }
+
+/// Recorded on 2026-12-27 (#766). Each gives what it gives over no rows where no
+/// row has the value.
+#[test]
+fn pivot_takes_the_other_aggregates_of_one_argument() {
+    let s = session(&[
+        "create table p (id int, m varchar, v number(10,2))",
+        "insert into p values (1,'A',1),(1,'A',3),(1,'A',3),(1,'B',2),(2,'B',null)",
+    ]);
+    let pivot = |source: &str, aggregate: &str| {
+        format!("select * from ({source}) pivot ({aggregate} for m in ('A','B','C')) order by id")
+    };
+    let numbers = "select id, m, v from p";
+    for (aggregate, rows) in [
+        ("approx_count_distinct(v)", ["1 2 1 0", "2 0 0 0"]),
+        ("hll(v)", ["1 2 1 0", "2 0 0 0"]),
+        (
+            "variance_pop(v)",
+            ["1 0.8888888889 0.0000000000 -", "2 - - -"],
+        ),
+        ("variance_samp(v)", ["1 1.3333333333 - -", "2 - - -"]),
+        ("bit_and_agg(v)", ["1 1 2 -", "2 - - -"]),
+        ("bit_or_agg(v)", ["1 3 2 -", "2 - - -"]),
+        ("bit_xor_agg(v)", ["1 1 2 -", "2 - - -"]),
+    ] {
+        check(&s, &pivot(numbers, aggregate), "ID|'A'|'B'|'C'", &rows);
+    }
+    let number = |precision, scale| SfType::Number { precision, scale };
+    for (aggregate, ty) in [
+        ("approx_count_distinct(v)", number(18, 0)),
+        ("hll(v)", number(18, 0)),
+        ("variance_pop(v)", number(38, 10)),
+        ("approx_top_k(v)", SfType::Array),
+    ] {
+        let got = types(&s, &pivot(numbers, aggregate));
+        assert!(got[1..].iter().all(|c| c.0 == ty), "{aggregate}: {got:?}");
+    }
+    // The semi-structured results, as text.
+    let arrays = "select id, m, array_construct(v::int) w from p where v is not null \
+                  union all select id, m, null from p where v is null";
+    for (source, aggregate, rows) in [
+        (
+            numbers,
+            "approx_top_k(v)",
+            ["1|[[3,2]]|[[2,1]]|[]", "2|[]|[]|[]"],
+        ),
+        (
+            numbers,
+            "array_unique_agg(v)",
+            ["1|[1,3]|[2]|[]", "2|[]|[]|[]"],
+        ),
+        (
+            arrays,
+            "array_union_agg(w)",
+            ["1|[1,3]|[2]|[]", "2|[]|[]|[]"],
+        ),
+    ] {
+        let sql = format!(
+            "select id, to_json(\"'A'\"), to_json(\"'B'\"), to_json(\"'C'\") from ({})",
+            pivot(source, aggregate).trim_end_matches(" order by id")
+        ) + " order by id";
+        let result = run(&s, &sql);
+        let got: Vec<String> = result
+            .rows
+            .iter()
+            .map(|row| {
+                let cells: Vec<String> = row.iter().map(shown).collect();
+                cells.join("|").replace(".00", "")
+            })
+            .collect();
+        assert_eq!(got, rows, "{aggregate}");
+    }
+    // `DISTINCT` of the statement's own stays refused: a syntax error there.
+    errors(
+        &s,
+        &[
+            (
+                &pivot(numbers, "array_agg(distinct v)"),
+                "SNOWMOCK-0001",
+                "0A000",
+                "is not supported by snowmock yet",
+            ),
+            (
+                &pivot(numbers, "hash_agg(v)"),
+                "SNOWMOCK-0001",
+                "0A000",
+                "is not supported by snowmock yet",
+            ),
+        ],
+    );
+}
+
+/// The name that `ARRAY_UNIQUE_AGG` is written under for the engine is still
+/// read as an `ARRAY_AGG` by what follows.
+#[test]
+fn array_unique_agg_takes_within_group() {
+    let s = session(&["create table p (v int)", "insert into p values (2),(1),(2)"]);
+    check(
+        &s,
+        "select to_json(array_unique_agg(v) within group (order by v desc)) as a from p",
+        "A",
+        &["[2,1]"],
+    );
+}

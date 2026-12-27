@@ -507,7 +507,7 @@ pub(crate) fn rewrite(expr: &mut Expr) {
             f.name = ObjectName::from(vec![Ident::new("snowmock_percentile_disc")]);
         }
         // `array_agg(x ORDER BY y)` is how the engine writes it.
-        "array_agg" if !f.within_group.is_empty() => {
+        "array_agg" | crate::query::UNIQUE_AGG if !f.within_group.is_empty() => {
             let keys = std::mem::take(&mut f.within_group);
             list.clauses.push(FunctionArgumentClause::OrderBy(keys));
         }

@@ -15,8 +15,8 @@ use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
     CaseWhen, CastKind, DataType, DuplicateTreatment, ExactNumberInfo, Expr, ExprWithAlias,
     Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, ObjectName,
-    PivotValueSource, Query, SelectItem, SetExpr, TableAlias, TableFactor, TableWithJoins,
-    UnaryOperator, Value, Visitor,
+    ObjectNamePart, PivotValueSource, Query, SelectItem, SetExpr, TableAlias, TableFactor,
+    TableWithJoins, UnaryOperator, Value, Visitor,
 };
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;
@@ -27,18 +27,26 @@ use crate::query::{canon_ident, column_name, repeat_name};
 use crate::using::quoted;
 
 /// The aggregates of one argument that skip NULL, so that the rows of another
-/// value can be given to them as NULL.
-const AGGREGATES: [&str; 23] = [
+/// value can be given to them as NULL. With the other names that snowmock has
+/// them under.
+const AGGREGATES: [&str; 32] = [
+    "APPROX_COUNT_DISTINCT",
+    "APPROX_TOP_K",
     "ARRAY_AGG",
+    "ARRAY_UNION_AGG",
     "ARRAY_UNIQUE_AGG",
     "AVG",
     "BITAND_AGG",
     "BITOR_AGG",
     "BITXOR_AGG",
+    "BIT_AND_AGG",
+    "BIT_OR_AGG",
+    "BIT_XOR_AGG",
     "BOOLAND_AGG",
     "BOOLOR_AGG",
     "BOOLXOR_AGG",
     "COUNT",
+    "HLL",
     "KURTOSIS",
     "MAX",
     "MEDIAN",
@@ -50,19 +58,14 @@ const AGGREGATES: [&str; 23] = [
     "STDDEV_SAMP",
     "SUM",
     "VARIANCE",
+    "VARIANCE_POP",
+    "VARIANCE_SAMP",
     "VAR_POP",
     "VAR_SAMP",
 ];
 
-/// The other aggregates that Snowflake has, which this can't write.
-const OTHER_AGGREGATES: [&str; 6] = [
-    "APPROX_COUNT_DISTINCT",
-    "APPROX_TOP_K",
-    "HASH_AGG",
-    "HLL",
-    "VARIANCE_POP",
-    "VARIANCE_SAMP",
-];
+/// The other aggregates that Snowflake has, which snowmock doesn't.
+const OTHER_AGGREGATES: [&str; 1] = ["HASH_AGG"];
 
 /// Where the column stands in the call that the engine gets.
 #[derive(Clone, Copy)]
@@ -73,6 +76,16 @@ enum Form {
     Listagg,
     /// `COUNT_IF(c)`, which is `SUM(IFF(c, 1, 0))` by now.
     CountIf,
+}
+
+/// Whether `function` is a call of `ARRAY_UNIQUE_AGG`, which `query.rs` has
+/// written as [`crate::query::UNIQUE_AGG`] with `DISTINCT`.
+fn unique(function: &Function) -> bool {
+    matches!(
+        function.name.0.as_slice(),
+        [ObjectNamePart::Identifier(name)]
+            if name.value == crate::query::UNIQUE_AGG && name.quote_style.is_none()
+    )
 }
 
 /// The parts of the aggregate of a `PIVOT`.
@@ -378,7 +391,10 @@ fn expressions(function: &Function) -> Option<Vec<&Expr>> {
     let FunctionArguments::List(list) = &function.args else {
         return None;
     };
-    let distinct = list.duplicate_treatment == Some(DuplicateTreatment::Distinct);
+    // The `DISTINCT` of the statement's own is a syntax error on Snowflake. (That
+    // of `ARRAY_UNION_AGG`, which changes nothing, is gone by now.)
+    let distinct =
+        list.duplicate_treatment == Some(DuplicateTreatment::Distinct) && !unique(function);
     if distinct || !list.clauses.is_empty() {
         return None;
     }
