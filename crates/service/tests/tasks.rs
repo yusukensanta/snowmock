@@ -1,0 +1,306 @@
+//! `ALTER TASK` changes the stored task. The errors are as Snowflake answered
+//! them (recorded 2026-12-27).
+
+#![allow(clippy::unwrap_used)]
+
+use std::sync::Arc;
+
+use snowmock_core::{Timestamp, Value, VirtualClock};
+use snowmock_service::{Credentials, RequestedContext, Service};
+
+fn session() -> (Service, String) {
+    let clock = Arc::new(VirtualClock::starting_at(Timestamp::from_micros(0)));
+    let svc = Service::new(clock);
+    let credentials = Credentials {
+        account: Some("acme".into()),
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    for sql in [
+        "create database d",
+        "create schema d.other",
+        "create task d.other.o schedule = '60 minute' as select 1",
+        "use schema d.public",
+        "create task a schedule = '60 minute' as select 1",
+        "create task b schedule = '60 minute' as select 1",
+        "create task c comment = 'x' after a when 1 = 1 as select 2",
+    ] {
+        run(&svc, &token, sql);
+    }
+    (svc, token)
+}
+
+fn run(svc: &Service, token: &str, sql: &str) -> Vec<Vec<Value>> {
+    svc.execute(token, sql)
+        .unwrap_or_else(|e| panic!("{sql}: {}", e.error))
+        .rows
+}
+
+/// The definition that `DESCRIBE TASK` shows.
+fn definition(svc: &Service, token: &str) -> String {
+    let rows = run(svc, token, "describe task d.public.c");
+    let row = rows
+        .iter()
+        .find(|row| row[0] == Value::text("definition"))
+        .unwrap();
+    match &row[1] {
+        Value::Text(text) => text.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// What `GET_DDL` writes of the task.
+fn ddl(svc: &Service, token: &str) -> String {
+    match &run(svc, token, "select get_ddl('task', 'd.public.c')")[0][0] {
+        Value::Text(text) => text.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The text of `C`, with these lines after its comment.
+fn written(clauses: &str) -> String {
+    format!("create or replace task C\n\tCOMMENT='x'\n\t{clauses};")
+}
+
+#[test]
+fn alter_task_changes_what_get_ddl_writes() {
+    let (svc, token) = session();
+    let after_a = "after D.PUBLIC.A\n\twhen 1 = 1\n\tas select 2";
+    let both = "after D.PUBLIC.A, D.PUBLIC.B\n\twhen 1 = 1\n\tas select 2";
+    let b = "after D.PUBLIC.B\n\twhen 1 = 1\n\tas select 2";
+    assert_eq!(ddl(&svc, &token), written(after_a));
+    for (action, then) in [
+        ("add after b, b", both),
+        ("add after a", both),
+        ("remove after a", b),
+        ("remove after b, b", "when 1 = 1\n\tas select 2"),
+        ("add after d.public.A", after_a),
+        (
+            "modify as select 3 -- one\n  , 4 /* two */ ;",
+            "after D.PUBLIC.A\n\twhen 1 = 1\n\tas select 3 -- one\n  , 4",
+        ),
+        (
+            "modify when /* a */ 1 = 1\n  and cast(2 as int) = 2 -- b\n",
+            "after D.PUBLIC.A\n\twhen 1 = 1\n  and cast(2 as int) = 2\n\tas select 3 -- one\n  , 4",
+        ),
+        (
+            r"modify as select 'it''s', 'a\'b'",
+            "after D.PUBLIC.A\n\twhen 1 = 1\n  and cast(2 as int) = 2\n\tas select 'it''s', 'a\\'b'",
+        ),
+        (
+            "remove when",
+            "after D.PUBLIC.A\n\tas select 'it''s', 'a\\'b'",
+        ),
+    ] {
+        run(&svc, &token, &format!("alter task c {action}"));
+        assert_eq!(ddl(&svc, &token), written(then), "{action}");
+    }
+}
+
+/// A predecessor is what its name meant when it was written, whatever the
+/// session's schema is later, and a quoted name stays that name.
+#[test]
+fn predecessors_keep_their_meaning() {
+    let (svc, token) = session();
+    run(
+        &svc,
+        &token,
+        r#"create task "lower" schedule = '60 minute' as select 1"#,
+    );
+    run(&svc, &token, r#"alter task c add after "lower""#);
+    run(&svc, &token, "use schema d.other");
+    run(&svc, &token, "alter task d.public.c modify as select 3");
+    let both = "after D.PUBLIC.\"lower\", D.PUBLIC.A\n\twhen 1 = 1\n\tas select 3";
+    assert_eq!(ddl(&svc, &token), written(both));
+    run(
+        &svc,
+        &token,
+        r#"alter task d.public.c remove after d.public."lower""#,
+    );
+    let one = "after D.PUBLIC.A\n\twhen 1 = 1\n\tas select 3";
+    assert_eq!(ddl(&svc, &token), written(one));
+}
+
+#[test]
+fn a_task_that_get_ddl_cant_write_is_not_altered() {
+    let (svc, token) = session();
+    run(
+        &svc,
+        &token,
+        "create or replace task c execute as user bob as select 1",
+    );
+    for action in ["add after a", "modify as select 2"] {
+        let sql = format!("alter task c {action}");
+        let error = svc.execute(&token, &sql).err().unwrap().error;
+        assert_eq!(error.code, "SNOWMOCK-0001", "{}", error.message);
+        assert!(error.message.contains("EXECUTE"), "{}", error.message);
+    }
+    assert_eq!(definition(&svc, &token), "execute as user bob as select 1");
+}
+
+#[test]
+fn what_snowflake_refuses_changes_nothing() {
+    let (svc, token) = session();
+    let before = definition(&svc, &token);
+    for (sql, code, message) in [
+        (
+            "c add after nope",
+            "091085",
+            "Invalid predecessor NOPE was specified.",
+        ),
+        (
+            "c add after b, nope",
+            "091085",
+            "Invalid predecessor NOPE was specified.",
+        ),
+        (
+            "c add after \"b\"",
+            "091085",
+            "Invalid predecessor \"b\" was specified.",
+        ),
+        (
+            "c remove after nope",
+            "091085",
+            "Invalid predecessor NOPE was specified.",
+        ),
+        (
+            "c add after b, c",
+            "091402",
+            "Task C cannot use itself as its predecessor.",
+        ),
+        (
+            "a add after c",
+            "091400",
+            "Task A cannot have both a schedule and a predecessor.",
+        ),
+        (
+            "a add after nope",
+            "091085",
+            "Invalid predecessor NOPE was specified.",
+        ),
+        (
+            "c add after other.o",
+            "091413",
+            "Cannot have predecessor O from a different schema.",
+        ),
+        (
+            "c remove after a, b",
+            "091417",
+            "Task C does not have predecessor B.",
+        ),
+        ("c add after", "001003", "position 22 unexpected '<EOF>'"),
+        ("c add after b x", "001003", "position 25 unexpected 'x'"),
+        ("c add after b,", "001003", "position 25 unexpected '<EOF>'"),
+        ("c modify as", "001003", "position 22 unexpected '<EOF>'"),
+        ("c modify when", "001003", "position 24 unexpected '<EOF>'"),
+        (
+            "c modify when 1 = 1 as select 99",
+            "001003",
+            "position 31 unexpected 'as'",
+        ),
+        (
+            "c modify when (1 = 1",
+            "001003",
+            "position 31 unexpected '<EOF>'",
+        ),
+        (
+            "c modify when 1 = 1)",
+            "001003",
+            "position 30 unexpected ')'",
+        ),
+        ("c modify foo", "001003", "position 20 unexpected 'foo'"),
+        ("c remove when 1", "001003", "position 25 unexpected '1'"),
+        (
+            "c modify as $$select 1$$",
+            "001003",
+            "unexpected '$$select 1$$'",
+        ),
+        (
+            "nope modify as select 1",
+            "002003",
+            "does not exist or not authorized",
+        ),
+    ] {
+        let sql = format!("alter task {sql}");
+        let error = match svc.execute(&token, &sql) {
+            Ok(out) => panic!("{sql}: {:?}", out.rows),
+            Err(failed) => failed.error,
+        };
+        assert_eq!(error.code, code, "{sql}: {}", error.message);
+        assert!(error.message.contains(message), "{sql}: {}", error.message);
+        assert_eq!(definition(&svc, &token), before, "{sql}");
+    }
+    run(&svc, &token, "alter task if exists nope modify as select 1");
+}
+
+/// A block that isn't in `$$` is one statement, and `GET_DDL` writes it as it
+/// was written, with a `;` after it (recorded 2026-12-27).
+#[test]
+fn a_block_without_quotes_is_the_body() {
+    let (svc, token) = session();
+    for (sql, body) in [
+        (
+            "create or replace task c as begin select 1; end",
+            "begin select 1; end",
+        ),
+        (
+            "create or replace task c as\nbegin\n  select 'a;b';\nend ; -- tail",
+            "begin\n  select 'a;b';\nend",
+        ),
+        (
+            "create or replace task c as declare x int := 1; begin return x; end;",
+            "declare x int := 1; begin return x; end",
+        ),
+        (
+            "alter task c modify as\nbegin\n  select 3;\nend;",
+            "begin\n  select 3;\nend",
+        ),
+        (
+            "alter task c modify as declare y int; begin select 4; end",
+            "declare y int; begin select 4; end",
+        ),
+    ] {
+        run(&svc, &token, sql);
+        let then = format!("create or replace task C\n\tas {body};");
+        assert_eq!(ddl(&svc, &token), then, "{sql}");
+    }
+}
+
+#[test]
+fn a_block_that_does_not_end_is_refused() {
+    let (svc, token) = session();
+    let before = definition(&svc, &token);
+    for (sql, code) in [
+        ("create or replace task c as begin select 1 end", "001003"),
+        ("create or replace task c as begin end", "001003"),
+        (
+            "create or replace task c as begin select 1; end; select case when true then 1 end",
+            "000008",
+        ),
+        ("alter task c modify as begin select 1 end", "001003"),
+        ("alter task c modify as begin end", "001003"),
+    ] {
+        let error = match svc.execute(&token, sql) {
+            Ok(out) => panic!("{sql}: {:?}", out.rows),
+            Err(failed) => failed.error,
+        };
+        assert_eq!(error.code, code, "{sql}: {}", error.message);
+        assert_eq!(definition(&svc, &token), before, "{sql}");
+    }
+}
+
+/// `IDENTIFIER` in a task's block is left for when the task runs.
+#[test]
+fn a_block_is_kept_as_written() {
+    let (svc, token) = session();
+    let body = "begin let n string := 'x'; select * from identifier(:n); select * from identifier($v); end";
+    for sql in [
+        format!("create or replace task c as {body}"),
+        format!("alter task c modify as {body}"),
+    ] {
+        run(&svc, &token, &sql);
+        let then = format!("create or replace task C\n\tas {body};");
+        assert_eq!(ddl(&svc, &token), then, "{sql}");
+    }
+}

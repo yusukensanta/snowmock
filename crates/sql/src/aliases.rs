@@ -640,7 +640,11 @@ impl Visitor for Kind {
 
 pub(crate) fn is_aggregate(function: &Function) -> bool {
     let name = parts(&function.name);
-    matches!(name.as_slice(), [name] if AGGREGATES.contains(&name.to_ascii_uppercase().as_str()))
+    let [name] = name.as_slice() else {
+        return false;
+    };
+    let name = crate::aggregates::canonical(name).unwrap_or(name);
+    AGGREGATES.contains(&name.to_ascii_uppercase().as_str())
 }
 
 #[cfg(test)]

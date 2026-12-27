@@ -9,7 +9,7 @@ Snowflake keeps object metadata (databases, schemas, tables and their columns) i
 Behaviour that clients notice:
 
 - Unquoted identifiers are stored upper-case; double-quoted ones keep their exact case.
-- A new database gets a `PUBLIC` schema, and `CREATE DATABASE` / `CREATE SCHEMA` make the new object the session's current one. `CREATE SCHEMA` takes `TRANSIENT` and `COMMENT`.
+- A new database gets a `PUBLIC` schema, and `CREATE DATABASE` / `CREATE SCHEMA` make the new object the session's current one. `CREATE SCHEMA` takes `TRANSIENT` and `COMMENT`. `VOLATILE` is another word for `TEMPORARY`; a new table has change tracking and schema evolution off and a retention of 1 day (recorded 2026-12-27).
 - DDL returns a single `status` column with a sentence such as `Table ORDERS successfully created.`
 - `IF NOT EXISTS` and `IF EXISTS` turn the "already exists" (002002) and "does not exist" (002003) errors into status messages.
 - An unqualified name needs a current database (and, for tables, a current schema). Without one the statement fails with error 090105 or 090106.
@@ -69,6 +69,19 @@ References: [CREATE DATABASE](https://docs.snowflake.com/en/sql-reference/sql/cr
    | `UNDROP` (any type) | `0x6800` | recorded for TABLE and SCHEMA |
 
    Recordings: Python connector 5.4.0 against Snowflake, tables in #36 and #116. Where every recorded variant of a statement shares one id (USE, SHOW, DESCRIBE, DROP, UNDROP), the other variants get it too. CREATE and ALTER ids vary with the object type or the action, so variants snowmock does not tell apart get the value recorded for most types (`0x6100`, `0x6200`); some unrecorded ones (a materialized view, a database role) may differ on Snowflake. `UPDATE` (`0x3200`), `DELETE` (`0x3300`) and `TRUNCATE TABLE` (`0x6210`) report their recorded ids ([micro-partitions](micro-partitions.md#update-delete-and-truncate)). `GRANT` and `REVOKE` report the ids recorded for `GRANT ROLE` and `REVOKE ROLE` (`0x6600`, `0x6700`; [grants](grants.md)). `BEGIN` (`0x5400`), `ALTER TABLE ... RENAME COLUMN` reports its recorded id (`0x6402`). `MERGE` (`0x3400`) and `SET`/`UNSET` of a variable (`0x6901`/`0x6902`) were recorded too, and their constants are in `snowmock-protocol`.
+
+## `DATA_RETENTION_TIME_IN_DAYS`
+
+A database, a schema and a table can each have a value, set by `CREATE` or by `ALTER … SET | UNSET`. One without has that of what it is in, and 1 where nothing says so; a transient or temporary object inherits 1 at most. The value is looked up when it is shown (`snowmock_catalog::retention`), so a table follows its schema (#1011).
+
+Recorded 2026-12-27, for schemas and tables (`SHOW`, `ALTER`, the errors, `UNDROP`, `GET_DDL`):
+
+- `SHOW SCHEMAS` and `SHOW TABLES` show the value that applies; `INFORMATION_SCHEMA.TABLES` shows 0 for a temporary table, whatever it has.
+- More than 90 is `001048`. A value that is no whole number of days, or more than 1 for a transient object, is `001008`.
+- A table that inherits 0 as it is dropped can't be restored. A schema with 0 can.
+- `GET_DDL` of a schema leaves the value out.
+
+Not recorded: all that a database gives (creating or altering one is an account-level statement), a clone of a schema or database (snowmock keeps the source's own value), and a table's own value in `GET_DDL`.
 
 ## `CREATE TABLE … CLONE`
 
@@ -153,7 +166,7 @@ Recorded 2026-12-26 for a schema:
 
 `UNDROP DATABASE` does the same. **It is not verified against Snowflake:** no database was made on the account.
 
-A retention time of 0 on a schema or database is not modelled: they can always be restored. Temporary tables of the session go with their schema when the session next looks for them, and are not brought back for certain; what Snowflake does with them is not recorded.
+A schema or database with a retention time of 0 can still be restored, as recorded for a schema. Temporary tables of the session go with their schema when the session next looks for them, and are not brought back for certain; what Snowflake does with them is not recorded.
 
 ## `ALTER TABLE … ALTER COLUMN`
 
@@ -205,7 +218,9 @@ A list of changes of columns (`ALTER` or `MODIFY`, in brackets or not) is made a
 - A clustering key (`CLUSTER BY`, `DROP CLUSTERING KEY`, `SUSPEND | RESUME RECLUSTER`) and `DATA_RETENTION_TIME_IN_DAYS` (also `ALTER TABLE … SET | UNSET`) are kept with a table and shown by `SHOW TABLES` and `INFORMATION_SCHEMA.TABLES`; nothing is clustered or retained. Recorded 2026-12-26:
   - the key is shown as `LINEAR` and the brackets as written, or from the word `LINEAR` on when that was written; `LIKE` copies it, resumed, and not the retention.
   - errors: an unknown column `000904`; an aggregate or `RANDOM()` `003215`; a `VARIANT`, `OBJECT` or `ARRAY` column `003300`; dropping a column of the key `003203`; `SUSPEND`/`RESUME` without a key `003205`; more than 1 day for a transient or temporary table `001008`, more than 90 days `001048`.
-- Not modelled: the retention of a schema or database isn't inherited; a key's other expressions aren't type-checked, and only some functions are refused; `SUSPEND RECLUSTER` is not recorded beyond `automatic_clustering`. A plain `CREATE TABLE` still accepts `CHANGE_TRACKING` and other options it does nothing with.
+- `ALTER DATABASE | SCHEMA` reads only `DATA_RETENTION_TIME_IN_DAYS`, alone; with another property it is `SNOWMOCK-0001` or a syntax error.
+- Not modelled: a key's other expressions aren't type-checked, and only some functions are refused; `SUSPEND RECLUSTER` is not recorded beyond `automatic_clustering`.
+- An option of `CREATE DATABASE`, `CREATE SCHEMA`, `CREATE TABLE` or `ALTER TABLE` that snowmock reads and doesn't keep is `SNOWMOCK-0001`, such as `CHANGE_TRACKING = TRUE`, `WITH TAG`, a row access policy, `WITH MANAGED ACCESS` or `RESTRICT` in an `ALTER TABLE … DROP` (#986). Of the values that say what is so anyway, these are taken: change tracking and schema evolution off, and `CASCADE` of an `ALTER TABLE`; other defaults written out are refused too. `unkept.rs` names every field of the parsed statement, so a new one can't go unnoticed. Up to v0.14.13 these options were dropped without a word. Generic objects, such as warehouses and `DYNAMIC` tables, still take any property ([generic objects](generic-objects.md)).
 - Which of the fixed values above Snowflake leaves NULL and which it fills hasn't been recorded for every column, so they are snowmock's choice.
 - `statementTypeId` values for variants that have not been recorded follow the rule above and are not checked against Snowflake: `CREATE` of types other than database, schema, warehouse, table, role and view; `ALTER` other than the recorded ones; and `SHOW`, `DESCRIBE`, `DROP`, `UNDROP` and `USE` of unrecorded types.
 - No conformance cases exist yet, so these features are L2 rather than L3.

@@ -55,7 +55,7 @@ fn unread(rejection: &BytesRejection) -> SfError {
 }
 
 /// Reads the session token from `Authorization: Snowflake Token="…"`.
-fn session_token(headers: &HeaderMap) -> Result<&str, SfError> {
+pub(crate) fn session_token(headers: &HeaderMap) -> Result<&str, SfError> {
     headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -280,6 +280,30 @@ pub(crate) async fn query_status(
         json!({ "queries": queries, "sqlState": sql_state }),
     ))
     .into_response()
+}
+
+/// `GET /queries/{id}/result`: the result of an earlier statement, which a
+/// driver fetches by its id. It is answered like the statement was.
+pub(crate) async fn query_result(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    client: Client,
+    headers: HeaderMap,
+) -> Response {
+    let token = match session_token(&headers) {
+        Ok(token) => token.to_string(),
+        Err(e) => return error_response(client, &e, None),
+    };
+    // It waits while a statement of the session runs.
+    let service = state.service.clone();
+    match tokio::task::spawn_blocking(move || service.result(&token, &id)).await {
+        Ok(Ok(out)) => Json(Envelope::ok(wire::query_response(&out, client))).into_response(),
+        Ok(Err(e)) => error_response(client, &e.error, e.query_id),
+        Err(e) => {
+            let error = SfError::internal(format!("result task failed: {e}"));
+            error_response(client, &error, None)
+        }
+    }
 }
 
 /// `POST /session/heartbeat`

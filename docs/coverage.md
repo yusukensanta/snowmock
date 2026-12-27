@@ -51,7 +51,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`ALTER CORTEX SEARCH SERVICE`](https://docs.snowflake.com/en/sql-reference/sql/alter-cortex-search) | Stored only |
 | [`ALTER DATA MOVEMENT POLICY`](https://docs.snowflake.com/en/sql-reference/sql/alter-data-movement-policy) | Stored only |
 | [`ALTER DATA MOVEMENT RULE`](https://docs.snowflake.com/en/sql-reference/sql/alter-data-movement-rule) | Stored only |
-| [`ALTER DATABASE`](https://docs.snowflake.com/en/sql-reference/sql/alter-database) | Not supported |
+| [`ALTER DATABASE`](https://docs.snowflake.com/en/sql-reference/sql/alter-database) | Stored only |
 | [`ALTER DATABASE (catalog-linked)`](https://docs.snowflake.com/en/sql-reference/sql/alter-database-catalog-linked) | Not supported |
 | [`ALTER DATABASE (zero-copy connector-linked)`](https://docs.snowflake.com/en/sql-reference/sql/alter-database-zerocopy-linked) | Not supported |
 | [`ALTER DATABASE ROLE`](https://docs.snowflake.com/en/sql-reference/sql/alter-database-role) | Stored only |
@@ -138,7 +138,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`ALTER RESTRICTED SESSION SCOPE`](https://docs.snowflake.com/en/sql-reference/sql/alter-restricted-session-scope) | Stored only |
 | [`ALTER ROLE`](https://docs.snowflake.com/en/sql-reference/sql/alter-role) | Emulated |
 | [`ALTER ROW ACCESS POLICY`](https://docs.snowflake.com/en/sql-reference/sql/alter-row-access-policy) | Stored only |
-| [`ALTER SCHEMA`](https://docs.snowflake.com/en/sql-reference/sql/alter-schema) | Not supported |
+| [`ALTER SCHEMA`](https://docs.snowflake.com/en/sql-reference/sql/alter-schema) | Stored only |
 | [`ALTER SECRET`](https://docs.snowflake.com/en/sql-reference/sql/alter-secret) | Stored only |
 | [`ALTER SECURITY INTEGRATION`](https://docs.snowflake.com/en/sql-reference/sql/alter-security-integration) | Stored only |
 | [`ALTER SECURITY INTEGRATION (AWS IAM Authentication)`](https://docs.snowflake.com/en/sql-reference/sql/alter-security-integration-aws-iam) | Not supported |
@@ -189,7 +189,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`ALTER ZEROCOPY CONNECTOR`](https://docs.snowflake.com/en/sql-reference/sql/alter-zerocopy-connector) | Stored only |
 | [`BEGIN`](https://docs.snowflake.com/en/sql-reference/sql/begin) | Emulated |
 | [`CALL`](https://docs.snowflake.com/en/sql-reference/sql/call) | Emulated |
-| [`CALL (with anonymous procedure)`](https://docs.snowflake.com/en/sql-reference/sql/call-with) | Not supported |
+| [`CALL (with anonymous procedure)`](https://docs.snowflake.com/en/sql-reference/sql/call-with) | Emulated |
 | [`COMMENT`](https://docs.snowflake.com/en/sql-reference/sql/comment) | Emulated |
 | [`COMMIT`](https://docs.snowflake.com/en/sql-reference/sql/commit) | Emulated |
 | [`COPY FILES`](https://docs.snowflake.com/en/sql-reference/sql/copy-files) | Not supported |

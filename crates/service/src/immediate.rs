@@ -178,6 +178,7 @@ fn syntax(statement: &FileStatement) -> SfResult<()> {
     // These are rewritten, or read elsewhere, before they are compiled.
     let word = snowmock_sql::first_word(text);
     if matches!(word.as_deref(), Some("CALL" | "EXECUTE"))
+        || snowmock_sql::script::is_with_call(text)
         || text.to_ascii_uppercase().contains("IDENTIFIER")
         || text.contains('@') && text.contains("=>")
     {

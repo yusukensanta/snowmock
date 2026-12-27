@@ -1,0 +1,38 @@
+> CREATE TABLE ~q (n INT, s VARCHAR)
+ok
+
+> INSERT INTO ~q VALUES (1, 'a'), (2, 'b')
+[{"#rows inserted":2}]
+
+> INSERT INTO ~q VALUES ((SELECT MAX(n) + 1 FROM ~q), 'c')
+[{"#rows inserted":1}]
+
+> INSERT INTO ~q (s) VALUES ((SELECT 'd'))
+[{"#rows inserted":1}]
+
+> SELECT * FROM ~q ORDER BY n
+[{"N":1,"S":"a"},{"N":2,"S":"b"},{"N":3,"S":"c"},{"N":null,"S":"d"}]
+
+> SELECT * FROM VALUES ((SELECT n FROM ~q WHERE n > 9), (SELECT 'z') || 'y', 1 + (SELECT 2))
+[{"COLUMN1":null,"COLUMN2":"zy","COLUMN3":3}]
+
+> SELECT v.a, v.a AS column1 FROM (VALUES ((SELECT '2026-01-02'::DATE))) v(a)
+[{"A":"2026-01-02","COLUMN1":"2026-01-02"}]
+
+> SELECT * FROM VALUES ((SELECT n FROM ~q), 1)
+ERR 2014 22000 SQL compilation error:
+Invalid expression [(SELECT …)] in VALUES clause
+snowmock: ERR 90150 22000 Single-row subquery returns more than one row.
+
+> CREATE TABLE ~v2 (n TIMESTAMP_NTZ)
+ok
+
+> INSERT INTO ~v2 VALUES ('2026-01-02 03:04:05 +09:00'), ('2026-01-02 03:04:05 +09:00'::TIMESTAMP_TZ)
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting TIMESTAMP_NTZ(9) but got TIMESTAMP_TZ(9) for column N
+
+> CREATE TABLE ~d (d DATE)
+ok
+
+> INSERT INTO ~d VALUES ('2026-01-02'), ('2026-01-02 03:04:05 +09:00'::TIMESTAMP_TZ)
+[{"#rows inserted":2}]

@@ -13,7 +13,7 @@ use super::{TEXT, whole};
 const LARGEST: i128 = 10_i128.pow(38) - 1;
 
 /// The longest text, in bytes: one of more bytes can have fewer characters.
-const LONGEST: usize = 134_217_728;
+pub(super) const LONGEST: usize = 134_217_728;
 
 /// What an operand holds.
 enum Held<T> {
@@ -91,6 +91,12 @@ pub(super) fn value(
             }
         }
     }
+}
+
+/// The text that `value` adds to a text it is concatenated to; `None` for a NULL and
+/// for what the engine has to compute.
+pub(super) fn appendable(value: (Value, SfType)) -> Option<String> {
+    text(value)?.get()
 }
 
 /// A boolean, which can be NULL; `None` for anything else.

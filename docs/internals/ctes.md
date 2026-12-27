@@ -25,6 +25,8 @@ The engine and the other passes take the nearest `WITH` query and have one names
 
 `snowmock-sql` (`query.rs`) finds a recursive CTE by its reading its own name under `WITH RECURSIVE`. The engine registers the rows of the previous step under that name in lower case, so it didn't find `r.id` under `R`. `alias_itself` therefore gives each reference to itself the CTE's name as an alias, unless one is written. The replayed statements are in `crates/service/tests/recorded/ctes.txt`.
 
+A wildcard beside a column of the same name, `SELECT r.id, r.* FROM r`, is written out as its columns, under the names of a list after the name of the `WITH` query if it has one (`cte_column_list_wildcard.txt`, recorded 2026-12-27, #749). So are the names of a list after the alias of a table or a subquery, and `COLUMN1`… of a `VALUES` list, where the list names every column (`alias_column_list_wildcard.txt`, #1025). Snowflake ignores a list after a reference to a `WITH` query, and snowmock doesn't (#1042).
+
 A `WITH` query is computed once: every place that reads it has the same values of `RANDOM()`, `UUID_STRING()`, `SEQ4()` and `seq.NEXTVAL`, also through other `WITH` queries (recorded 2026-12-26, #634). The engine plans the query in each place. `SEQn` counts the rows of its place and so gives the same there; for the others `computed_once.rs` refuses a statement that would compute such a query more than once. It runs when the statement is rendered, with sequences and SQL functions written out.
 
 ## CONNECT BY
@@ -44,13 +46,13 @@ A hierarchical query ([CONNECT BY](https://docs.snowflake.com/en/sql-reference/c
 
 ## Differences
 
+- A column beside a wildcard of the same name still fails (`SNOWMOCK-0001`) where the `WITH` query's SELECT list has a wildcard or it is a `VALUES` list, so that its columns aren't known, and after a reference to a `WITH` query with a column list (#1042).
 - `CONNECT BY` is supported over one table, `WITH` query or subquery in `FROM`; a join goes into a subquery. A condition can use comparisons, arithmetic, `AND`, `OR`, `NOT`, `IN` with a list, `BETWEEN`, `LIKE` and `IS NULL` over columns, constants and `PRIOR` columns, and needs a `PRIOR`. Joins that aren't in a subquery, a subquery with `LIMIT`, `TOP`, `FETCH` or `SAMPLE`, rows with a value that differs each time (`RANDOM`, `SEQn`, a sequence; also from a view), a branch whose `PRIOR` values take more than 512 KiB, functions in a condition, `PRIOR` of an expression, `NOCYCLE` (which Snowflake doesn't have either), `GROUP BY`, a wildcard in a function other than `COUNT(*)`, a hierarchy function in `WHERE` and an `ORDER BY` of an expression or a qualified name are `SNOWMOCK-0001`; so is a cycle. Some conditions with `OR` fail in the engine. `CONNECT_BY_ROOT` takes a column and stands alone as an item of the SELECT list: inside an expression it fails.
 - A `WITH` query with `RANDOM()` or `RAND()` without a seed, `UUID_STRING()` without arguments, `ZIPF` or a sequence that is read more than once, also by a recursive step or by a `WITH` query that nothing reads, is not supported (`SNOWMOCK-0001`). Versions up to v0.14.13 gave other values in each place without an error. A view with such a value that a statement reads twice is not covered; what Snowflake does there isn't recorded.
 - Without the word `RECURSIVE`, a recursion with `UNION` instead of `UNION ALL` is refused (`SNOWMOCK-0001`); Snowflake refuses it with or without the word, and here it runs with it.
 - A recursion that reads itself from a subquery in its recursive part, `UNION ALL SELECT id + 1 FROM (SELECT * FROM a) q`, runs here; Snowflake fails with `001100` (recorded 2026-12-26).
 - A recursive CTE with a quoted name that isn't upper-case runs here; Snowflake fails with `001100`.
 - A recursive part that reads a table of the CTE's name by its full name, such as `db.s.r` beside `r`, fails on Snowflake as a second self-reference (recorded 2026-12-26). snowmock refuses it without an alias (`SNOWMOCK-0001`), where the engine would return other rows, and runs it with one.
-- A wildcard beside a column of the same name over a recursive CTE, `SELECT r.id, r.* FROM r`, fails with `SNOWMOCK-0001`.
 
 ## Try it
 

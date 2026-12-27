@@ -778,6 +778,14 @@ impl ExprPlanner for Planner {
                     *c = case(c.clone(), schema)?;
                 }
             }
+            // The engine makes a boolean of two NULLs without a type, which Snowflake
+            // leaves without one, as in `COALESCE`: so it is planned as that.
+            ("nvl" | "ifnull", [a, b])
+                if a.type_of(schema).is_ok_and(|t| t.is_null())
+                    && b.type_of(schema).is_ok_and(|t| t.is_null()) =>
+            {
+                expr.func = datafusion::functions::core::coalesce();
+            }
             ("coalesce" | "nvl" | "ifnull", args) => {
                 conditional(&mut args.iter_mut().collect::<Vec<_>>(), schema)?;
             }

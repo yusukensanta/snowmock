@@ -7,7 +7,7 @@ use snowmock_catalog::routine;
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::tokenizer::{Span, Token, Tokenizer};
 
-use crate::generic::{Cursor, arguments, routine_details};
+use crate::generic::{Cursor, arguments, facts};
 
 /// What can still be said about such a routine.
 #[derive(Debug, PartialEq, Eq)]
@@ -41,7 +41,7 @@ pub fn upgraded_routine(signature: &str, definition: &str) -> Option<UpgradedRou
     // signature still is.
     let (head, body, lost) = split_body(definition);
     let (mut properties, comment) =
-        read(&doubled(head, &lost), |c| routine_details(c.clone())).unwrap_or_default();
+        read(&doubled(head, &lost), |c| facts(c.clone())).unwrap_or_default();
     if let Some(body) = body {
         let body = unquoted(after_comments(body));
         properties.insert(routine::BODY.to_string(), body.to_string());

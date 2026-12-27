@@ -23,6 +23,7 @@ mod aggregates;
 mod aliases;
 mod alter_actions;
 mod alter_columns;
+mod alter_retention;
 mod ambiguous;
 mod calls;
 mod clone;
@@ -42,6 +43,7 @@ mod double_dot;
 mod dynamic;
 mod execute_immediate;
 mod explain;
+mod first_branch;
 mod flatten;
 mod functions;
 mod generic;
@@ -61,6 +63,7 @@ pub mod names;
 mod old_routine;
 mod one_key;
 mod pivot;
+mod pivot_values;
 mod placeholder;
 mod print;
 mod qualify;
@@ -82,8 +85,11 @@ pub mod stage;
 mod staged;
 mod staged_source;
 mod star;
+mod stored;
+mod task;
 mod transaction;
 mod types;
+mod unkept;
 mod unnamed;
 mod unpivot;
 mod using;
@@ -111,11 +117,12 @@ pub use ddl_text::{ddl_default, quoted_comment, view_head_comment, view_tail};
 pub use default_value::EngineExpr;
 pub use dynamic::{PivotValues, pivot_columns_error};
 pub use execute_immediate::{FileStatement, StatementText, execute_immediate, file_statements};
+pub use first_branch::{BranchColumn, FIRST_BRANCH, set_operation_queries, wrap_first_branches};
 pub use functions::{
     CALL, ITEM, LIKE_ESCAPE, LIKE_PATTERN, NO_WINDOW, UNKNOWN, UNPIVOT, WINDOW, WINDOW_ONLY,
     is_function, unknown_function,
 };
-pub use generic::ObjectAlter;
+pub use generic::{ObjectAlter, routine_reference, unwritten_routine_clause};
 pub use getnextval::PER_ROW;
 pub use group_keys::NAMED_KEY;
 pub use identifier_fn::{Given, Named, resolve_identifiers};
@@ -130,10 +137,11 @@ pub use one_key::written_names;
 pub use placeholder::Placeholder;
 pub use query::{
     BindLiteral, CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH, ColumnsOf, LIST_CELL, OWN_CELL, SqlQuery,
-    VariableRef, column_name, engine_expr, is_long_number, number_in_text, string_constant,
+    VariableRef, column_name, engine_expr, is_long_number, is_untyped_null, number_in_text,
+    string_constant,
 };
 pub use recursion_types::retype_recursion;
-pub use results::Results;
+pub use results::{Results, default_with_results};
 pub use sequence::{
     NEXTVAL_FUNCTION, Relation, SequenceName, default_reference, engine_expr_with_sequences,
     expr_sequences, nextval_call,
@@ -144,6 +152,8 @@ pub use set_cells::{SET_CELL, mark_set_branches};
 pub use stage::first_word;
 pub use staged::{Keys, METADATA as STAGED_METADATA, StagedRead, keys_read};
 pub use star::is_own_column;
+pub use stored::{StreamSource, TaskClauses, pipe_body, stream_source, task_clauses};
+pub use task::TaskAlter;
 pub use types::sf_type as type_of;
 pub use unnamed::{is_hidden_alias, without_hidden};
 pub use variable::count_mismatch as variable_count_mismatch;
@@ -613,6 +623,8 @@ pub enum Compiled {
         transient: bool,
         /// Comment.
         comment: Option<String>,
+        /// `DATA_RETENTION_TIME_IN_DAYS`.
+        retention_days: Option<u64>,
     },
     /// `CREATE [OR REPLACE] SCHEMA [IF NOT EXISTS] [db.]name`
     CreateSchema {
@@ -624,6 +636,19 @@ pub enum Compiled {
         transient: bool,
         /// `COMMENT`
         comment: Option<String>,
+        /// `DATA_RETENTION_TIME_IN_DAYS`.
+        retention_days: Option<u64>,
+    },
+    /// `ALTER DATABASE | SCHEMA … SET | UNSET DATA_RETENTION_TIME_IN_DAYS`.
+    SetRetention {
+        /// The database, or the schema.
+        name: ObjName,
+        /// Whether it is a schema.
+        schema: bool,
+        /// `IF EXISTS`.
+        if_exists: bool,
+        /// The days; `None` unsets them.
+        days: Option<u64>,
     },
     /// `CREATE [OR REPLACE] [TRANSIENT] SCHEMA [IF NOT EXISTS] name CLONE source`
     CloneSchema(ContainerClone),
@@ -1017,19 +1042,28 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     let written = double_dot::written_out(sql);
     let sql = written.as_deref().unwrap_or(sql);
     if let Some(options) = schema_options::take(sql) {
+        if let Some(option) = options.unkept {
+            return Err(SfError::not_supported(format!(
+                "CREATE SCHEMA with {option}"
+            )));
+        }
         let mut compiled = compile(&options.rest)?;
         if let Compiled::CreateSchema {
-            transient, comment, ..
+            transient,
+            comment,
+            retention_days,
+            ..
         } = &mut compiled
         {
             (*transient, *comment) = (options.transient, options.comment);
+            *retention_days = options.retention_days;
         }
         return Ok(compiled);
     }
     if let Some(rest) = describe_type::take(sql) {
         return compile(&rest?);
     }
-    if let Some(compiled) = without_parser(sql) {
+    if let Some(compiled) = alter_retention::compile(sql).or_else(|| without_parser(sql)) {
         // The query of an unload is read apart from the others (#790).
         if matches!(compiled, Ok(Compiled::Unload(_))) {
             dml_errors::Tokens::check_null_treatment(sql)?;
@@ -1540,6 +1574,7 @@ mod tests {
                 mode: CreateMode::Replace,
                 transient: true,
                 comment: Some("x".into()),
+                retention_days: None,
             }
         );
         assert_eq!(
@@ -1549,6 +1584,7 @@ mod tests {
                 mode: CreateMode::IfNotExists,
                 transient: false,
                 comment: None,
+                retention_days: None,
             }
         );
         assert_eq!(
@@ -1825,8 +1861,8 @@ mod tests {
         let facts = properties
             .iter()
             .filter(|(k, _)| {
-                use snowmock_catalog::routine::{COLUMNS, PARAMETERS};
-                ![COLUMNS, PARAMETERS].contains(&k.as_str())
+                use snowmock_catalog::routine::{COLUMNS, PARAMETERS, UNWRITTEN};
+                ![COLUMNS, PARAMETERS, UNWRITTEN].contains(&k.as_str())
             })
             .filter_map(|(k, v)| Some(format!("{}={v}", k.strip_prefix("snowmock.")?)));
         (facts.collect(), comment)
@@ -2557,13 +2593,11 @@ mod tests {
             "create table t default_ddl_collation = 'de' as select 1 a",
             "create table t enable_schema_evolution = true as select 1 a",
             "create table t with storage lifecycle policy p on (a) as select 1 a",
-            "create volatile table t as select 1 a",
             "create table t like u change_tracking = true",
             "create table t like u max_data_extension_time_in_days = 1",
             "create table t like u default_ddl_collation = 'de'",
-            "create table t like u enable_schema_evolution = false",
+            "create table t like u enable_schema_evolution = true",
             "create table t like u with storage lifecycle policy p on (a)",
-            "create volatile table t like u",
         ] {
             let err = compile(sql).unwrap_err();
             assert_eq!(err.code, "SNOWMOCK-0001", "{sql}: {err}");

@@ -189,6 +189,43 @@ fn at(code: &str, sqlstate: &str, location: Location, what: &str) -> SfError {
     )
 }
 
+/// The other names of aggregates, each with the one that snowmock goes by
+/// (recorded 2026-12-27). A result column keeps the name as written.
+const OTHER_NAMES: [(&str, &str); 12] = [
+    ("approximate_count_distinct", "approx_count_distinct"),
+    ("arrayagg", "array_agg"),
+    ("bit_and_agg", "bitand_agg"),
+    ("bit_andagg", "bitand_agg"),
+    ("bitandagg", "bitand_agg"),
+    ("bit_or_agg", "bitor_agg"),
+    ("bit_oragg", "bitor_agg"),
+    ("bitoragg", "bitor_agg"),
+    ("bit_xor_agg", "bitxor_agg"),
+    ("bit_xoragg", "bitxor_agg"),
+    ("bitxoragg", "bitxor_agg"),
+    ("objectagg", "object_agg"),
+];
+
+/// The name that the aggregate `name` is another of, in lower case.
+pub(crate) fn canonical(name: &str) -> Option<&'static str> {
+    let found = OTHER_NAMES
+        .iter()
+        .find(|(other, _)| name.eq_ignore_ascii_case(other));
+    found.map(|(_, canonical)| *canonical)
+}
+
+/// Gives a call by another name of an aggregate the one that the engine knows.
+pub(crate) fn rename(expr: &mut Expr) {
+    let Expr::Function(f) = expr else {
+        return;
+    };
+    if let [ObjectNamePart::Identifier(name)] = f.name.0.as_mut_slice()
+        && let Some(canonical) = canonical(&name.value)
+    {
+        canonical.clone_into(&mut name.value);
+    }
+}
+
 fn check_call(f: &Function) -> SfResult<()> {
     let Some(name) = name_of(f) else {
         return Ok(());
@@ -508,7 +545,7 @@ pub(crate) fn rewrite(expr: &mut Expr) {
             f.name = ObjectName::from(vec![Ident::new("snowmock_percentile_disc")]);
         }
         // `array_agg(x ORDER BY y)` is how the engine writes it.
-        "array_agg" if !f.within_group.is_empty() => {
+        "array_agg" | crate::query::UNIQUE_AGG if !f.within_group.is_empty() => {
             let keys = std::mem::take(&mut f.within_group);
             list.clauses.push(FunctionArgumentClause::OrderBy(keys));
         }

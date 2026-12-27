@@ -306,6 +306,7 @@ fn change_setting(table: &mut Table, change: TableChange) -> SfResult<()> {
         TableChange::ClusterBy(key) => cluster_by(table, &key)?,
         TableChange::DropClusteringKey => {
             table.settings.cluster_by = None;
+            table.settings.linear_written = false;
             table.settings.cluster_columns.clear();
             table.settings.recluster_suspended = false;
         }
@@ -366,6 +367,7 @@ fn cluster_by(table: &mut Table, key: &ClusterKey) -> SfResult<()> {
         }
     }
     table.settings.cluster_by = Some(key.text.clone());
+    table.settings.linear_written = key.linear_written;
     let read: Vec<String> = key
         .columns
         .iter()
@@ -403,6 +405,15 @@ fn check_clone_kind(source: TableKind, clone: TableKind) -> SfResult<()> {
         "0A000",
         format!("SQL compilation error: {message}"),
     ))
+}
+
+/// The kind that the retention time of a database or a schema is checked as.
+fn container_kind(transient: bool) -> TableKind {
+    if transient {
+        TableKind::Transient
+    } else {
+        TableKind::Permanent
+    }
 }
 
 /// A transient or temporary table keeps at most one day, a permanent one at
@@ -626,13 +637,21 @@ impl CatalogExec<'_> {
                 mode,
                 transient,
                 comment,
-            } => self.create_database(name.last(), mode, transient, comment),
+                retention_days,
+            } => self.create_database(name.last(), mode, transient, comment, retention_days),
             Compiled::CreateSchema {
                 name,
                 mode,
                 transient,
                 comment,
-            } => self.create_schema(&name, mode, transient, comment),
+                retention_days,
+            } => self.create_schema(&name, mode, transient, comment, retention_days),
+            Compiled::SetRetention {
+                name,
+                schema,
+                if_exists,
+                days,
+            } => self.set_retention(&name, schema, if_exists, days),
             Compiled::CloneSchema(clone) => self.clone_schema(clone),
             Compiled::CloneDatabase(clone) => self.clone_database(clone),
             table @ (Compiled::CreateTable { .. }
@@ -910,6 +929,7 @@ impl CatalogExec<'_> {
             // (recorded 2026-12-26).
             settings: TableSettings {
                 cluster_by: settings.cluster_by,
+                linear_written: settings.linear_written,
                 cluster_columns: settings.cluster_columns,
                 ..TableSettings::default()
             },
@@ -1225,6 +1245,9 @@ impl CatalogExec<'_> {
             properties.insert(typed::CHANGED_BY.into(), self.context.user.clone());
         }
         typed::normalize(&key.kind, &key.name, &mut properties)?;
+        if let Some(refers) = self.refers(&key.kind, definition.as_deref()) {
+            properties.insert(typed::REFERS.into(), refers);
+        }
         if key.kind == "WAREHOUSE" {
             // A new warehouse starts unless asked not to (metadata only:
             // no compute runs).
@@ -1254,6 +1277,21 @@ impl CatalogExec<'_> {
         }
         let shown = key.name;
         Ok(Self::created(created, &ty.display_name(), &shown))
+    }
+
+    /// [`typed::REFERS`] of a stream or task; `None` when a name can't be
+    /// completed, which `GET_DDL` then refuses.
+    fn refers(&self, kind: &str, definition: Option<&str>) -> Option<String> {
+        let names = match kind {
+            "STREAM" => vec![snowmock_sql::stream_source(definition?).ok()?.name],
+            "TASK" => snowmock_sql::task_clauses(definition?).ok()?.after,
+            _ => return None,
+        };
+        let full = names.iter().map(|name| {
+            let (d, s, n) = self.resolve_table(name, "CREATE").ok()?;
+            Some([d, s, n].join("\u{1f}"))
+        });
+        Some(full.collect::<Option<Vec<_>>>()?.join("\u{1e}"))
     }
 
     fn show_objects(
@@ -1527,6 +1565,7 @@ impl CatalogExec<'_> {
                     }
                 }
             }
+            ObjectAlter::Task(change) => self.alter_task(&mut object, change)?,
             ObjectAlter::Other(action) => {
                 if key.kind != "WAREHOUSE" || !self.warehouse_state(&mut object, &action) {
                     // Other runtime actions have no effect (generic objects are L1).
@@ -1727,7 +1766,11 @@ impl CatalogExec<'_> {
         mode: CreateMode,
         transient: bool,
         comment: Option<String>,
+        retention_days: Option<u64>,
     ) -> SfResult<Output> {
+        if let Some(days) = retention_days {
+            check_retention(container_kind(transient), days)?;
+        }
         // A replacement drops what is in the old one: as in `drop`.
         let _alone = sequence::hold();
         let db = Database {
@@ -1736,6 +1779,7 @@ impl CatalogExec<'_> {
             owner: self.context.role.clone(),
             comment,
             transient,
+            retention_days,
         };
         let created = self.store.create_database(db, mode)?;
         if created != Created::AlreadyExisted {
@@ -1747,6 +1791,7 @@ impl CatalogExec<'_> {
                     owner: self.context.role.clone(),
                     comment: None,
                     transient,
+                    retention_days: None,
                 },
                 CreateMode::IfNotExists,
             )?;
@@ -1791,12 +1836,53 @@ impl CatalogExec<'_> {
         }
     }
 
+    /// `ALTER DATABASE | SCHEMA … SET | UNSET DATA_RETENTION_TIME_IN_DAYS`.
+    fn set_retention(
+        &self,
+        name: &ObjName,
+        schema: bool,
+        if_exists: bool,
+        days: Option<u64>,
+    ) -> SfResult<Output> {
+        let (kind, full, database, schema) = if schema {
+            let (database, schema) = self.resolve_schema(name, "ALTER SCHEMA")?;
+            self.require_database(&database)?;
+            if self.is_information_schema(&database, &schema)? {
+                return Err(no_privileges("schema", &schema));
+            }
+            let full = format!("{database}.{schema}");
+            ("Schema", full, database, Some(schema))
+        } else {
+            let database = name.last().to_string();
+            ("Database", database.clone(), database, None)
+        };
+        // As for other DDL: none of it writes back what it read before this.
+        let _alone = sequence::hold();
+        let transient = match &schema {
+            Some(schema) => self.store.schema(&database, schema)?.map(|s| s.transient),
+            None => self.store.database(&database)?.map(|d| d.transient),
+        };
+        if let (Some(transient), Some(days)) = (transient, days) {
+            check_retention(container_kind(transient), days)?;
+        }
+        if self
+            .store
+            .set_retention(&database, schema.as_deref(), days)?
+            || if_exists
+        {
+            Ok(Output::status(SUCCESS))
+        } else {
+            Err(does_not_exist(kind, &full))
+        }
+    }
+
     fn create_schema(
         &mut self,
         name: &ObjName,
         mode: CreateMode,
         transient: bool,
         comment: Option<String>,
+        retention_days: Option<u64>,
     ) -> SfResult<Output> {
         // A replacement drops what is in the old one: as in `drop`.
         let _alone = sequence::hold();
@@ -1810,6 +1896,9 @@ impl CatalogExec<'_> {
         if self.is_information_schema(&database, &schema)? {
             return crate::info_schema::create_refused(&database, mode);
         }
+        if let Some(days) = retention_days {
+            check_retention(container_kind(transient), days)?;
+        }
         let created = self.store.create_schema(
             Schema {
                 database: database.clone(),
@@ -1818,6 +1907,7 @@ impl CatalogExec<'_> {
                 owner: self.context.role.clone(),
                 comment,
                 transient,
+                retention_days,
             },
             mode,
         )?;

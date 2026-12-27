@@ -76,6 +76,42 @@ fn a_sample_is_a_table_in_the_query_around_it() {
     assert_eq!(sum(&s), sum(&s));
 }
 
+/// The full name of a sampled table still names its columns (recorded
+/// 2026-12-27, #767), where it is the only table of the query.
+#[test]
+fn a_sampled_table_keeps_its_full_name() {
+    let s = session(&[
+        "create database fn",
+        "create schema fn.s",
+        "create schema fn.w",
+        "create table fn.s.n (i int)",
+        "insert into fn.s.n values (0), (1), (2), (3)",
+        "create table fn.w.n (i int)",
+        "insert into fn.w.n values (2), (10)",
+        "create table fn.w.p (i int, k varchar, v int)",
+    ]);
+    for sql in [
+        "select fn.s.n.i from fn.s.n sample (100) where fn.s.n.i < 3 order by 1",
+        "select s.n.i from fn.s.n sample (100) where S.N.I < 3 order by fn.s.n.i",
+        "select fn.s.n.* from fn.s.n sample (100) where n.i < 3 order by fn.s.n.i",
+    ] {
+        check(&s, sql, "I", &["0", "1", "2"]);
+    }
+    // With another table, the short name could mean that one, so these stay
+    // refused: the first would else read `fn.w.n`, or the pivot's `i`.
+    let cases = [
+        "select * from fn.w.n where exists \
+         (select 1 from (select 1 y from fn.w.n where fn.s.n.i = 10) z, fn.s.n sample (100))",
+        "select fn.s.n.i from fn.s.n sample (100) where exists \
+         (select 1 from fn.w.p pivot (sum(v) for k in ('a')) as n where fn.s.n.i = 10)",
+        "select 1 from fn.s.n sample (100) \
+         where exists (select 1 from fn.w.n where fn.w.n.i = fn.s.n.i + 10)",
+        // An alias hides the name.
+        "select fn.s.n.i from fn.s.n x sample (100)",
+    ];
+    errors(&s, &cases.map(|sql| (sql, "000904", "42000", "'FN.S.N.I'")));
+}
+
 #[test]
 fn every_statement_samples_its_source() {
     let s = thousand();

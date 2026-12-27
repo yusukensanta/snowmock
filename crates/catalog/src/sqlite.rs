@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS databases (
     created_on INTEGER NOT NULL,
     owner      TEXT NOT NULL,
     comment    TEXT,
-    transient  INTEGER NOT NULL
+    transient  INTEGER NOT NULL,
+    retention_days INTEGER
 );
 CREATE TABLE IF NOT EXISTS schemas (
     database   TEXT NOT NULL REFERENCES databases(name) ON DELETE CASCADE,
@@ -34,6 +35,7 @@ CREATE TABLE IF NOT EXISTS schemas (
     owner      TEXT NOT NULL,
     comment    TEXT,
     transient  INTEGER NOT NULL,
+    retention_days INTEGER,
     PRIMARY KEY (database, name)
 );
 CREATE TABLE IF NOT EXISTS tables (
@@ -326,6 +328,19 @@ impl SqliteStore {
         conn.execute_batch(SCHEMA_SQL).map_err(|e| sql_err(&e))?;
         conn.execute_batch(DROPPED_SQL).map_err(|e| sql_err(&e))?;
         // A file of an older version.
+        for table in ["databases", "schemas"] {
+            let found = exists(
+                &conn,
+                "SELECT 1 FROM pragma_table_info(?1) WHERE name = 'retention_days'",
+                &[&table],
+            )?;
+            if !found {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN retention_days INTEGER"
+                ))
+                .map_err(|e| sql_err(&e))?;
+            }
+        }
         for table in ["tables", "dropped_tables"] {
             for (column, ty) in ADDED_TO_TABLES {
                 let found = exists(
@@ -367,6 +382,16 @@ fn decide(found: bool, mode: CreateMode, name: &str) -> SfResult<Option<Created>
     }
 }
 
+/// The retention time in column `at`.
+fn days_at(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Option<u64>> {
+    Ok(r.get::<_, Option<u32>>(at)?.map(u64::from))
+}
+
+/// Days as they are stored: they are 90 at most.
+fn stored_days(days: Option<u64>) -> Option<u32> {
+    days.map(|days| u32::try_from(days).unwrap_or(u32::MAX))
+}
+
 fn row_database(r: &rusqlite::Row<'_>) -> rusqlite::Result<Database> {
     Ok(Database {
         name: r.get(0)?,
@@ -374,6 +399,7 @@ fn row_database(r: &rusqlite::Row<'_>) -> rusqlite::Result<Database> {
         owner: r.get(2)?,
         comment: r.get(3)?,
         transient: r.get(4)?,
+        retention_days: days_at(r, 5)?,
     })
 }
 
@@ -385,6 +411,7 @@ fn row_schema(r: &rusqlite::Row<'_>) -> rusqlite::Result<Schema> {
         owner: r.get(3)?,
         comment: r.get(4)?,
         transient: r.get(5)?,
+        retention_days: days_at(r, 6)?,
     })
 }
 
@@ -848,7 +875,16 @@ fn set_aside_table(tx: &Transaction<'_>, name: [&str; 3], at: Timestamp) -> SfRe
     let settings = settings
         .and_then(|json| serde_json::from_str::<crate::TableSettings>(&json).ok())
         .unwrap_or_default();
-    if settings.retention_days != Some(0) {
+    // What a table without a value of its own has.
+    let inherited: Option<u32> = tx
+        .query_row(
+            "SELECT coalesce(s.retention_days, d.retention_days) FROM schemas s \
+             JOIN databases d ON d.name = s.database WHERE s.database = ?1 AND s.name = ?2",
+            [database, schema],
+            |r| r.get(0),
+        )
+        .map_err(|e| sql_err(&e))?;
+    if settings.retention_days.or(inherited.map(u64::from)) != Some(0) {
         tx.execute(
             &format!(
                 "INSERT INTO dropped_tables (dropped_on, {TABLE_COLUMNS}) \
@@ -1252,8 +1288,16 @@ impl MetadataStore for SqliteStore {
         // What was granted on the name before there was anything goes.
         change_grants(&tx, |g| grant::dropped_container(g, &db.name, None))?;
         tx.execute(
-            "INSERT INTO databases (name, created_on, owner, comment, transient) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![db.name, db.created_on.as_micros(), db.owner, db.comment, db.transient],
+            "INSERT INTO databases (name, created_on, owner, comment, transient, retention_days) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                db.name,
+                db.created_on.as_micros(),
+                db.owner,
+                db.comment,
+                db.transient,
+                stored_days(db.retention_days)
+            ],
         )
         .map_err(|e| sql_err(&e))?;
         tx.commit().map_err(|e| sql_err(&e))?;
@@ -1298,7 +1342,7 @@ impl MetadataStore for SqliteStore {
     fn database(&self, name: &str) -> SfResult<Option<Database>> {
         self.conn()?
             .query_row(
-                "SELECT name, created_on, owner, comment, transient FROM databases WHERE name = ?1",
+                "SELECT name, created_on, owner, comment, transient, retention_days FROM databases WHERE name = ?1",
                 [name],
                 row_database,
             )
@@ -1310,7 +1354,7 @@ impl MetadataStore for SqliteStore {
         let conn = self.conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT name, created_on, owner, comment, transient FROM databases \
+                "SELECT name, created_on, owner, comment, transient, retention_days FROM databases \
                  WHERE substr(name, 1, 1) <> char(1) ORDER BY name",
             )
             .map_err(|e| sql_err(&e))?;
@@ -1348,14 +1392,16 @@ impl MetadataStore for SqliteStore {
             grant::created(g, &key, schema.created_on);
         })?;
         tx.execute(
-            "INSERT INTO schemas (database, name, created_on, owner, comment, transient) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO schemas (database, name, created_on, owner, comment, transient, retention_days) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 schema.database,
                 schema.name,
                 schema.created_on.as_micros(),
                 schema.owner,
                 schema.comment,
-                schema.transient
+                schema.transient,
+                stored_days(schema.retention_days)
             ],
         )
         .map_err(|e| sql_err(&e))?;
@@ -1378,6 +1424,26 @@ impl MetadataStore for SqliteStore {
         Ok(changed.map_err(|e| sql_err(&e))? > 0)
     }
 
+    fn set_retention(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+        days: Option<u64>,
+    ) -> SfResult<bool> {
+        let conn = self.conn()?;
+        let changed = match schema {
+            Some(schema) => conn.execute(
+                "UPDATE schemas SET retention_days = ?3 WHERE database = ?1 AND name = ?2",
+                params![database, schema, stored_days(days)],
+            ),
+            None => conn.execute(
+                "UPDATE databases SET retention_days = ?2 WHERE name = ?1",
+                params![database, stored_days(days)],
+            ),
+        };
+        Ok(changed.map_err(|e| sql_err(&e))? > 0)
+    }
+
     fn drop_schema(&self, database: &str, name: &str) -> SfResult<bool> {
         let mut conn = self.conn()?;
         let tx = conn.transaction().map_err(|e| sql_err(&e))?;
@@ -1389,7 +1455,7 @@ impl MetadataStore for SqliteStore {
     fn schema(&self, database: &str, name: &str) -> SfResult<Option<Schema>> {
         self.conn()?
             .query_row(
-                "SELECT database, name, created_on, owner, comment, transient FROM schemas WHERE database = ?1 AND name = ?2",
+                "SELECT database, name, created_on, owner, comment, transient, retention_days FROM schemas WHERE database = ?1 AND name = ?2",
                 [database, name],
                 row_schema,
             )
@@ -1401,7 +1467,7 @@ impl MetadataStore for SqliteStore {
         let conn = self.conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT database, name, created_on, owner, comment, transient FROM schemas \
+                "SELECT database, name, created_on, owner, comment, transient, retention_days FROM schemas \
                  WHERE (?1 IS NULL OR database = ?1) AND substr(database, 1, 1) <> char(1) \
                  AND substr(name, 1, 1) <> char(1) ORDER BY database, name",
             )

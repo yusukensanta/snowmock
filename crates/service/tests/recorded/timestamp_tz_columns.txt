@@ -163,7 +163,6 @@ Default value data type does not match data type for column A
 > CREATE OR REPLACE TABLE ~D5 (id INT, a TIMESTAMP_TZ DEFAULT CURRENT_TIMESTAMP(3))
 ERR 2262 22000 SQL compilation error:
 Default value data type does not match data type for column A
-snowmock: ok
 
 > CREATE OR REPLACE TABLE ~D6 (id INT, a TIMESTAMP_TZ(3) DEFAULT CURRENT_TIMESTAMP(3))
 ok

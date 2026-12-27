@@ -47,6 +47,7 @@ fn store() -> MemoryStore {
         owner: "SYSADMIN".into(),
         comment: None,
         transient: false,
+        retention_days: None,
     };
     store.create_database(db, CreateMode::Fail).unwrap();
     for (name, comment, transient) in [("S", Some("a schema"), true), ("A", None, false)] {
@@ -57,6 +58,7 @@ fn store() -> MemoryStore {
             owner: "SYSADMIN".into(),
             comment: comment.map(Into::into),
             transient,
+            retention_days: None,
         };
         store.create_schema(schema, CreateMode::Fail).unwrap();
     }

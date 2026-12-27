@@ -278,6 +278,10 @@ macro_rules! recorded {
 }
 
 recorded! {
+    aggregate_names
+    alias_column_list_wildcard
+    cte_column_list_wildcard
+    default_kinds
     mixed_conditionals
     lag_lead_mixed_defaults
     mixed_types_in_conditionals
@@ -332,6 +336,7 @@ recorded! {
     recursive_types
     numbers
     object_construct_star
+    default_last_query_id
     positional_columns
     qualified_in_subquery
     rename_column
@@ -353,6 +358,7 @@ recorded! {
     using_key_types
     using_shared_columns
     using_shadowed_names
+    values_one_row_subquery
     values_types
     view_forms
     unique_keys

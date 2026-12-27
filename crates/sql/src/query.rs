@@ -260,6 +260,8 @@ impl VisitorMut for Normalize<'_> {
     }
 
     fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        // Before anything rewrites the values that it is named by.
+        crate::pivot_values::name(factor);
         flatten::factor(factor);
         getnextval::factor(factor);
         if let TableFactor::NestedJoin {
@@ -372,6 +374,7 @@ impl VisitorMut for Normalize<'_> {
     }
 
     fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        select_one_rows(&mut query.body);
         if let SetExpr::Values(values) = query.body.as_mut() {
             wrap_cells(values);
         }
@@ -389,6 +392,7 @@ impl VisitorMut for Normalize<'_> {
         timestamp_cast(expr);
         timestamp_tz_cast(expr);
         semi_structured_cast(expr);
+        crate::aggregates::rename(expr);
         array_unique_agg(expr);
         crate::aggregates::rewrite(expr);
         equal_null(expr);
@@ -804,6 +808,91 @@ fn wrap_cells(values: &mut sqlparser::ast::Values) {
             *cell = call(LIST_CELL, vec![value, column]);
         }
     }
+}
+
+/// The `VALUES` lists of one row with a subquery in a cell, in `body` and in
+/// the branches of its set operations, as the `SELECT` of the row.
+fn select_one_rows(body: &mut SetExpr) {
+    match body {
+        SetExpr::Values(values) => {
+            if let Some(select) = one_row_select(values) {
+                *body = select;
+            }
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            select_one_rows(left);
+            select_one_rows(right);
+        }
+        _ => {}
+    }
+}
+
+/// A `VALUES` list of one row with a subquery in a cell, as the `SELECT` of
+/// that row: the engine can't run a subquery in a list, and Snowflake runs it
+/// (recorded 2026-12-27). A list of several rows keeps its form, and fails with
+/// `002014` when it is planned. So does one with the keyword `DEFAULT`, which
+/// only a list can have, and one with an aggregate, a window function or a name
+/// beside the subquery, which a `SELECT` could take and a list doesn't.
+fn one_row_select(values: &sqlparser::ast::Values) -> Option<SetExpr> {
+    let [row] = values.rows.as_slice() else {
+        return None;
+    };
+    let mut subquery = false;
+    for cell in &row.content {
+        if crate::default_value::marked(cell).is_some() {
+            return None;
+        }
+        // The cell without its subqueries, which have rules of their own.
+        let mut own = cell.clone();
+        let _: ControlFlow<()> = crate::walk::visit_expressions_mut(&mut own, |e| {
+            if matches!(e, Expr::Subquery(_)) {
+                subquery = true;
+                *e = Expr::value(sqlparser::ast::Value::Null);
+            }
+            ControlFlow::Continue(())
+        });
+        let of_a_select = crate::walk::visit_expressions(&own, |e| match e {
+            Expr::Function(f) if f.over.is_some() || crate::aliases::is_aggregate(f) => {
+                ControlFlow::Break(())
+            }
+            Expr::Identifier(_) if names_column(e) => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        });
+        if of_a_select.is_break() {
+            return None;
+        }
+    }
+    if !subquery {
+        return None;
+    }
+    let mut query = crate::merge::template("SELECT 1").ok()?;
+    let SetExpr::Select(select) = query.body.as_mut() else {
+        return None;
+    };
+    select.projection = row
+        .content
+        .iter()
+        .enumerate()
+        .map(|(at, cell)| SelectItem::ExprWithAlias {
+            expr: cell.clone(),
+            alias: Ident::with_quote('"', format!("COLUMN{}", at + 1)),
+        })
+        .collect();
+    Some(*query.body)
+}
+
+/// Whether the bare name can be a column: `COLUMN1`, which would be read as
+/// the column of the cell before it.
+fn names_column(expr: &Expr) -> bool {
+    let Expr::Identifier(name) = expr else {
+        return false;
+    };
+    let name = match name.quote_style {
+        Some(_) => name.value.clone(),
+        None => name.value.to_ascii_uppercase(),
+    };
+    name.strip_prefix("COLUMN")
+        .is_some_and(|n| n.parse::<usize>().is_ok())
 }
 
 /// Writes a tuple of an `IN` that begins with an expression as the function
@@ -1317,6 +1406,11 @@ fn semi_structured_constant(expr: &mut Expr) {
     *expr = new;
 }
 
+/// The name that `ARRAY_UNIQUE_AGG` gets: the engine's `array_agg` in capitals,
+/// which tells it from one of the statement's own, whose names are in lower case
+/// by now. A `PIVOT` takes the one and not the other.
+pub(crate) const UNIQUE_AGG: &str = "ARRAY_AGG";
+
 /// `ARRAY_UNIQUE_AGG(x)` is `ARRAY_AGG(DISTINCT x)`.
 fn array_unique_agg(expr: &mut Expr) {
     let Expr::Function(f) = expr else {
@@ -1327,7 +1421,7 @@ fn array_unique_agg(expr: &mut Expr) {
         && let FunctionArguments::List(list) = &mut f.args
         && list.duplicate_treatment.is_none()
     {
-        name.value = "array_agg".into();
+        name.value = UNIQUE_AGG.into();
         list.duplicate_treatment = Some(sqlparser::ast::DuplicateTreatment::Distinct);
     }
 }
@@ -2233,6 +2327,27 @@ pub(crate) fn is_by_name(quantifier: SetQuantifier) -> bool {
     )
 }
 
+/// The columns of a `VALUES` list: `COLUMN1` and so on.
+fn values_columns(body: &SetExpr) -> Option<Vec<String>> {
+    match body {
+        SetExpr::Values(values) => {
+            let width = values.rows.first()?.len();
+            Some((1..=width).map(|i| format!("COLUMN{i}")).collect())
+        }
+        _ => None,
+    }
+}
+
+/// `columns` under the names of the list after `alias`, if it has one. A list
+/// that names some of them, or too many, is left to the engine.
+fn listed(alias: Option<&TableAlias>, columns: Vec<String>) -> Option<Vec<String>> {
+    match alias {
+        Some(alias) if !alias.columns.is_empty() => (alias.columns.len() == columns.len())
+            .then(|| alias.columns.iter().map(|c| c.name.value.clone()).collect()),
+        _ => Some(columns),
+    }
+}
+
 /// The names of a set operation: those of its left side, and after them the ones
 /// that only the right side has if it is one `BY NAME` (recorded 2026-12-26).
 pub(crate) fn names_of_both(
@@ -2392,9 +2507,8 @@ struct Scope {
 }
 
 impl QualifyWildcards<'_> {
-    /// The name and columns of a subquery, or of a reference to a CTE, when
-    /// the columns are known. A column list on it (`d(b, a)`) renames them,
-    /// which this doesn't follow.
+    /// The name and columns of a subquery, of a reference to a CTE, or of a
+    /// table with a column list after its alias, when the columns are known.
     fn derived_source(&self, factor: &TableFactor) -> Option<(Option<String>, Vec<String>)> {
         match factor {
             TableFactor::Derived {
@@ -2402,24 +2516,36 @@ impl QualifyWildcards<'_> {
                 subquery,
                 alias,
                 ..
-            } if alias.as_ref().is_none_or(|a| a.columns.is_empty()) => Some((
-                alias.as_ref().map(|a| a.name.value.clone()),
-                known_columns(&subquery.body)?,
-            )),
+            } => {
+                let columns =
+                    known_columns(&subquery.body).or_else(|| values_columns(&subquery.body))?;
+                Some((
+                    alias.as_ref().map(|a| a.name.value.clone()),
+                    listed(alias.as_ref(), columns)?,
+                ))
+            }
             TableFactor::Table {
                 name,
                 alias,
                 args: None,
                 ..
-            } if alias.as_ref().is_none_or(|a| a.columns.is_empty()) => {
+            } => {
+                let list = alias.as_ref().filter(|a| !a.columns.is_empty());
+                if !self.sql.is_cte(name) {
+                    let list = list?;
+                    let full = (self.resolve)(&ObjName(parts(name))).0;
+                    let columns = listed(Some(list), (self.columns)(&full)?)?;
+                    return Some((Some(list.name.value.clone()), columns));
+                }
+                // Snowflake ignores a list after a reference to a CTE.
                 let [ObjectNamePart::Identifier(id)] = name.0.as_slice() else {
                     return None;
                 };
                 let columns = self.ctes.get(&id.value)?.clone()?;
-                Some((
-                    Some(alias.as_ref().map_or(&id.value, |a| &a.name.value).clone()),
-                    columns,
-                ))
+                list.is_none().then(|| {
+                    let name = alias.as_ref().map_or(&id.value, |a| &a.name.value);
+                    (Some(name.clone()), columns)
+                })
             }
             _ => None,
         }
@@ -2715,7 +2841,14 @@ impl VisitorMut for QualifyWildcards<'_> {
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
         self.ctes.enter(query, |cte| {
             let columns = known_columns(&cte.query.body);
-            columns.filter(|_| cte.alias.columns.is_empty())
+            let list = &cte.alias.columns;
+            if list.is_empty() {
+                return columns;
+            }
+            // A list names all of them: another number of names is an error.
+            columns
+                .filter(|columns| columns.len() == list.len())
+                .map(|_| list.iter().map(|c| c.name.value.clone()).collect())
         });
         self.qualify(&mut query.body);
         ControlFlow::Continue(())
@@ -3460,6 +3593,61 @@ pub fn engine_expr(text: &str) -> snowmock_core::SfResult<EngineExpr> {
 pub fn string_constant(text: &str) -> Option<String> {
     let expr = limits::parse_expr(text).ok()?;
     constant_text(&expr).map(str::to_string)
+}
+
+/// Whether `text` is a `NULL` of no type, also as an expression whose results
+/// are all the bare word: `(NULL)`, `COALESCE(NULL, NULL)`, `IFF(c, NULL,
+/// NULL)`, `DECODE`, a `CASE` and the like. The engine types some of these as a text.
+#[must_use]
+pub fn is_untyped_null(text: &str) -> bool {
+    limits::parse_expr(text).is_ok_and(|expr| untyped_null(&expr))
+}
+
+fn untyped_null(expr: &Expr) -> bool {
+    match expr {
+        Expr::Value(v) => v.value == sqlparser::ast::Value::Null,
+        Expr::Nested(inner) => untyped_null(inner),
+        Expr::Case {
+            conditions,
+            else_result,
+            ..
+        } => {
+            conditions.iter().all(|when| untyped_null(&when.result))
+                && else_result.as_deref().is_none_or(untyped_null)
+        }
+        Expr::Function(f) => {
+            let FunctionArguments::List(list) = &f.args else {
+                return false;
+            };
+            let name = f.name.to_string().to_ascii_uppercase();
+            // Which arguments can be what the call returns.
+            let count = list.args.len();
+            let result = |at: usize| match name.as_str() {
+                "COALESCE" | "NVL" | "IFNULL" | "NULLIF" | "GREATEST" | "LEAST" => Some(true),
+                // What comes first is a condition.
+                "IFF" | "NVL2" => Some(at > 0),
+                // A value, pairs of one to compare and a result, and perhaps
+                // a last result.
+                "DECODE" => {
+                    Some(at > 1 && at.is_multiple_of(2) || at + 1 == count && !at.is_multiple_of(2))
+                }
+                _ => None,
+            };
+            list.args
+                .iter()
+                .enumerate()
+                .all(|(at, arg)| match result(at) {
+                    Some(false) => true,
+                    Some(true) => matches!(
+                        arg,
+                        FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) if untyped_null(e)
+                    ),
+                    None => false,
+                })
+                && count > 0
+        }
+        _ => false,
+    }
 }
 
 /// [`string_constant`] for an expression that is parsed already.

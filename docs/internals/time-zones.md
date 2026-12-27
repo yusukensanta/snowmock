@@ -36,7 +36,7 @@ A call with constants is computed while the statement is planned, so a filter wi
 - A `TIMESTAMP_TZ` holds its offset in whole minutes. For the offsets with seconds of before about 1970, its text is off by these seconds.
 - A timestamp outside 1677 to 2262 fails with `SNOWMOCK-0001` (#228).
 - Arguments with names (`source_timezone => …`) are another syntax error than Snowflake's `000945`. A cast of a `TIMESTAMP_TZ` to a number, a boolean or a `BINARY` is `SNOWMOCK-0001`, not `001007`.
-- `||` with a `TIMESTAMP_TZ` fails; a cast to `VARCHAR` around it helps. What else fails with this type is in [casts](casts.md) (#221).
+- `SUBSTR` and most other functions of text don't take a `TIMESTAMP_TZ`; a cast to `VARCHAR` around it helps. What else fails with this type is in [casts](casts.md) (#221).
 
 ## Try it
 

@@ -98,11 +98,25 @@ fn skip_quoted(bytes: &[u8], start: usize, quote: u8, backslash: bool) -> usize 
     bytes.len()
 }
 
-fn skip_whitespace(bytes: &[u8], mut i: usize) -> usize {
-    while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
-        i += 1;
+/// The index of the first byte from `i` that is no white space and in no comment.
+fn skip_blank(bytes: &[u8], mut i: usize) -> usize {
+    loop {
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        match bytes.get(i..i + 2) {
+            Some(b"--" | b"//") => {
+                while bytes.get(i).is_some_and(|b| *b != b'\n') {
+                    i += 1;
+                }
+            }
+            Some(b"/*") => {
+                let end = bytes[i + 2..].windows(2).position(|w| w == b"*/");
+                i = end.map_or(bytes.len(), |end| i + end + 4);
+            }
+            _ => return i,
+        }
     }
-    i
 }
 
 /// The quoted name that the argument of an `IDENTIFIER` call at `arg` gives, and the
@@ -120,7 +134,13 @@ fn argument(sql: &str, arg: usize, position: usize, given: Given<'_>) -> SfResul
             let inner = sql.get(arg + 1..end.saturating_sub(1)).unwrap_or_default();
             Ok((quoted(&inner.replace("''", "'"))?, end))
         }
-        Some(b'$') if bytes.get(arg + 1) != Some(&b'$') => {
+        // `$$…$$`, which `IDENTIFIER` takes too (recorded 2026-12-27).
+        Some(b'$') if bytes.get(arg + 1) == Some(&b'$') && sql[arg + 2..].contains("$$") => {
+            let end = sql[arg + 2..].find("$$").unwrap_or_default();
+            let inner = sql.get(arg + 2..arg + 2 + end).unwrap_or_default();
+            Ok((quoted(inner)?, arg + end + 4))
+        }
+        Some(b'$') => {
             let (name, end) = variable_name(sql, arg);
             let value = (given.variable)(&name)
                 .ok_or_else(|| placeholder(sql, arg, "$").missing_variable(&name))?;
@@ -152,8 +172,40 @@ fn argument(sql: &str, arg: usize, position: usize, given: Given<'_>) -> SfResul
     }
 }
 
+/// Whether the `TABLE` at `start`, whose bracket holds what is at `arg`, names a table by
+/// a text or a variable where a table is read: `FROM TABLE('t')`.
+fn is_table_of_a_name(sql: &str, start: usize, arg: usize) -> bool {
+    let bytes = sql.as_bytes();
+    let is_value = matches!(bytes.get(arg), Some(b'?' | b'\'' | b'$'));
+    let before = sql[..start].trim_end();
+    let after_word = |word: &str| {
+        let head = before.len().checked_sub(word.len());
+        head.is_some_and(|at| {
+            before.as_bytes()[at..].eq_ignore_ascii_case(word.as_bytes())
+                && !(before.as_bytes()[..at].last())
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        })
+    };
+    is_value && (before.ends_with(',') || ["FROM", "JOIN", "USING"].iter().any(|w| after_word(w)))
+}
+
+/// Whether a statement that starts with these words is about a task.
+fn is_task(head: &[&str]) -> bool {
+    let is = |word: &str, of: &str| word.eq_ignore_ascii_case(of);
+    head.first()
+        .is_some_and(|w| is(w, "CREATE") || is(w, "ALTER"))
+        && head.iter().any(|w| is(w, "TASK"))
+}
+
+/// Whether `text` starts a block that isn't in quotes.
+fn starts_block(text: &str) -> bool {
+    let word: String = text.chars().take_while(char::is_ascii_alphabetic).collect();
+    word.eq_ignore_ascii_case("BEGIN") || word.eq_ignore_ascii_case("DECLARE")
+}
+
 /// Replaces every `IDENTIFIER('<name>')`, `IDENTIFIER(?)` and
-/// `IDENTIFIER($variable)` in `sql` by the name. Returns `None` when the
+/// `IDENTIFIER($variable)` in `sql` by the name, and in a `FROM` the same forms of
+/// `TABLE(…)`. Returns `None` when the
 /// statement has no such call.
 ///
 /// # Errors
@@ -165,6 +217,8 @@ pub fn resolve_identifiers(sql: &str, given: Given<'_>) -> SfResult<Option<Named
     let (mut out, mut copied, mut i) = (String::new(), 0, 0);
     let (mut placeholders, mut consumed) = (0, Vec::new());
     let mut numbered = false;
+    // The first words, which say what the statement is.
+    let mut head: Vec<&str> = Vec::new();
     while i < bytes.len() {
         match bytes[i] {
             b'\'' => i = skip_quoted(bytes, i, b'\'', true),
@@ -207,19 +261,30 @@ pub fn resolve_identifiers(sql: &str, given: Given<'_>) -> SfResult<Option<Named
                 {
                     i += 1;
                 }
-                let open = skip_whitespace(bytes, i);
-                if !sql[start..i].eq_ignore_ascii_case("IDENTIFIER")
-                    || bytes.get(open) != Some(&b'(')
-                {
+                let open = skip_blank(bytes, i);
+                let word = &sql[start..i];
+                if head.len() < 6 {
+                    head.push(word);
+                }
+                // A task's block is kept as written: it runs, if ever, later.
+                if word.eq_ignore_ascii_case("AS") && is_task(&head) && starts_block(&sql[open..]) {
+                    break;
+                }
+                if bytes.get(open) != Some(&b'(') {
                     continue;
                 }
-                let arg = skip_whitespace(bytes, open + 1);
+                let arg = skip_blank(bytes, open + 1);
+                let is_name = word.eq_ignore_ascii_case("IDENTIFIER")
+                    || (word.eq_ignore_ascii_case("TABLE") && is_table_of_a_name(sql, start, arg));
+                if !is_name {
+                    continue;
+                }
                 if bytes.get(arg) == Some(&b'?') {
                     placeholders += 1;
                     consumed.push(placeholders);
                 }
                 let (name, after) = argument(sql, arg, placeholders, given)?;
-                let close = skip_whitespace(bytes, after);
+                let close = skip_blank(bytes, after);
                 if bytes.get(close) != Some(&b')') {
                     let found: String = sql[after..].chars().take(20).collect();
                     return Err(invalid(found.trim()));

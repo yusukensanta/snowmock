@@ -4,11 +4,14 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.Date;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.sql.Time;
+import java.sql.Types;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
@@ -41,6 +44,7 @@ public class E2e {
       check("login takes over AUTOCOMMIT", () -> same(true, connection.getAutoCommit()));
       check("autocommit off and rollback", () -> autocommit(connection));
       check("a prepared statement", () -> prepared(connection));
+      check("DATE, TIME, BINARY and NULL binds", () -> dateBinds(connection));
       check("a large batch goes through a stage", () -> staged(connection, 65280 / 2));
       check("PUT, LIST, COPY and GET", E2e::transfers);
       check("PUT of a pattern", E2e::pattern);
@@ -83,6 +87,32 @@ public class E2e {
       expected.add(i + "|" + (i % 2 == 0 ? "a \"b\", \\" + i : null));
     }
     same(expected, rows("select * from t order by id"));
+  }
+
+  /** setTime sends the time of day in UTC, so getTime is what gives it back (#1013). */
+  private static void dateBinds(Connection connection) throws SQLException {
+    fresh("date_binds");
+    statement.execute("create table b (d date, t time, b binary)");
+    Date day = Date.valueOf("1969-12-31");
+    Time time = Time.valueOf("03:04:05");
+    try (PreparedStatement insert = connection.prepareStatement("insert into b values (?, ?, ?)")) {
+      insert.setDate(1, day);
+      insert.setTime(2, time);
+      insert.setBytes(3, new byte[] {0, -1});
+      insert.execute();
+      insert.setNull(1, Types.DATE);
+      insert.setNull(2, Types.TIME);
+      insert.setNull(3, Types.BINARY);
+      insert.execute();
+    }
+    try (ResultSet found = statement.executeQuery("select d, t, b from b order by d")) {
+      same(true, found.next());
+      same(day, found.getDate(1));
+      same(time, found.getTime(2));
+      same("00FF", found.getString(3));
+      same(true, found.next());
+      same(true, found.getDate(1) == null);
+    }
   }
 
   private static void prepared(Connection connection) throws SQLException {

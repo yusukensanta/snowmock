@@ -534,3 +534,80 @@ fn an_empty_aggregate_is_null_only_in_a_scalar_subquery() {
         s.check(&[(sql.as_str(), &["1|false", "2|true", "3|true"])]);
     }
 }
+
+/// A table function whose query starts with a bracket and goes on behind it (#827).
+#[test]
+fn a_table_function_can_start_with_a_query_in_brackets() {
+    let session = Session::new(&[
+        "create function br(n int) returns table (x int) as '(select n) union all (select n + 1)'",
+        "create function br2(n int) returns table (x int) \
+         as '((select n)) union (select 1) order by 1 desc limit 1'",
+        "create function alone(n int) returns table (x int) as '(select b from u where a = n)'",
+        "create function nothing(n int) returns table (x int) as '(select null as x)'",
+    ]);
+    assert_eq!(
+        session.rows("select x from table(br(1)) order by x"),
+        ["1", "2"]
+    );
+    assert_eq!(session.rows("select x from table(br2(5))"), ["5"]);
+    // One query in brackets alone is read as before.
+    assert_eq!(
+        session.rows("select f.x from t, table(alone(t.a)) f order by f.x"),
+        ["100", "200", "201"]
+    );
+    assert_eq!(session.rows("select x from table(nothing(1))"), ["-"]);
+    // Two queries are none, wherever that is told.
+    let two = "create function two() returns table (x int) as '(select 1); (select 2)'";
+    let made = session.0.execute(&session.1, two);
+    let called = session.0.execute(&session.1, "select x from table(two())");
+    assert!(made.is_err() || called.is_err());
+}
+
+/// An argument from another table in the `SELECT` list of a body that reads a table
+/// (#827, #359). The rows are Snowflake's (recorded 2026-12-27).
+#[test]
+fn a_column_in_the_select_list_of_a_body_over_a_table() {
+    let session = Session::new(&[
+        "create table s (n int)",
+        "insert into s values (1), (2), (3)",
+        "create table w (a int, b int)",
+        "insert into w values (1, 10), (2, 20), (2, 21)",
+        "create function one(n int) returns table (x int) as 'select n + a from w'",
+        "create function mix(n int) returns table (x int, y int) \
+         as 'select n * 100 + b, a from w where a = n'",
+    ]);
+    let rows = |sql: &str| session.rows(sql).join(" ");
+    for from in [
+        "s, table(one(s.n)) f",
+        "s, lateral (select s.n + w.a x from w) f",
+    ] {
+        let sql = format!("select s.n || ':' || f.x from {from} order by s.n, f.x");
+        assert_eq!(rows(&sql), "1:2 1:3 1:3 2:3 2:4 2:4 3:4 3:5 3:5", "{sql}");
+    }
+    assert_eq!(
+        rows("select s.n || ':' || f.x || ':' || f.y from s, table(mix(s.n)) f order by s.n, f.x"),
+        "1:110:1 2:220:2 2:221:2"
+    );
+    assert_eq!(
+        rows(
+            "select s.n || ':' || f.x from s, \
+             lateral (select s.n + w.a x from w where w.b > 10) f where f.x > 3 order by 1"
+        ),
+        "2:4 2:4 3:5 3:5"
+    );
+    // A column of the table inside goes by its own name.
+    assert_eq!(
+        rows(
+            "select f.z || ':' || f.a from s, lateral (select s.n + 1 z, w.a from w) f \
+             where s.n = 1 order by 1"
+        ),
+        "2:1 2:2 2:2"
+    );
+    // What isn't supported is refused as before.
+    for sql in [
+        "select 1 from s, w, lateral (select s.n + w.a c from w) f",
+        "select 1 from s, lateral (select s.n + count(*) c from w) f",
+    ] {
+        assert_eq!(session.fails(sql).code, "SNOWMOCK-0001", "{sql}");
+    }
+}

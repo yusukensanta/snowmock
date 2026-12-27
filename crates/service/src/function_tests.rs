@@ -2100,12 +2100,12 @@ fn a_default_can_not_call_an_unknown_function() {
         "alter table t8 add column b timestamp default now()",
     );
     assert_eq!(error.unwrap_err().code.as_str(), "002139");
-    for default in [
-        "current_timestamp()",
-        "\"CURRENT_TIMESTAMP\"()",
-        "'x' || trim(' a ')",
+    for (ty, default) in [
+        ("timestamp_ltz", "current_timestamp()"),
+        ("timestamp_ltz", "\"CURRENT_TIMESTAMP\"()"),
+        ("varchar", "'x' || trim(' a ')"),
     ] {
-        let sql = format!("create or replace table t9 (a varchar default {default})");
+        let sql = format!("create or replace table t9 (a {ty} default {default})");
         column(&session, &sql).unwrap();
     }
 }

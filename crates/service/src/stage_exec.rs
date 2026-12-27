@@ -167,6 +167,16 @@ impl Stage {
         (name, version)
     }
 
+    /// The key of the file at `path` in this stage, the path as it is.
+    fn key(&self, path: &str) -> SfResult<String> {
+        if path.contains(['\n', '\r']) {
+            return Err(SfError::not_supported(format!(
+                "a staged file with a line break in its path ('{path}')"
+            )));
+        }
+        Ok(format!("{}/{path}", self.root))
+    }
+
     /// The path in the stage of a file of it.
     fn path<'a>(&self, file: &'a StagedFile) -> &'a str {
         file.key.get(self.root.len() + 1..).unwrap_or_default()
@@ -229,19 +239,24 @@ fn segment(name: &str) -> String {
     out
 }
 
-/// The path of a location as a key prefix: without a `/` at either end.
-fn clean_path(path: &str) -> SfResult<&str> {
-    let trimmed = path.trim_matches('/');
-    if !trimmed.is_empty()
-        && trimmed
-            .split('/')
-            .any(|s| s.is_empty() || s == "." || s == ".." || s.contains(['\n', '\r']))
+/// The directory that a `PUT` writes to for the path of a location; `None`
+/// for the stage's root. One slash at its end is dropped. What Snowflake does
+/// with a `PUT` to a path that has a slash at its start, or an empty, `.` or
+/// `..` part, isn't recorded, so it is refused.
+fn put_directory(path: &str) -> SfResult<Option<&str>> {
+    if path.is_empty() {
+        return Ok(None);
+    }
+    let directory = path.strip_suffix('/').unwrap_or(path);
+    if directory
+        .split('/')
+        .any(|s| s.is_empty() || s == "." || s == ".." || s.contains(['\n', '\r']))
     {
         return Err(SfError::not_supported(format!(
-            "a stage path with an empty, '.' or '..' part ('{path}')"
+            "PUT to a stage path with a slash at its start, or an empty, '.' or '..' part ('{path}')"
         )));
     }
-    Ok(trimmed)
+    Ok(Some(directory))
 }
 
 fn text(v: impl Into<String>) -> Value {
@@ -1266,7 +1281,6 @@ fn select(
     prefix: &str,
     pattern: Option<&str>,
 ) -> SfResult<Vec<Selected>> {
-    let prefix = prefix.trim_start_matches('/');
     let pattern = pattern
         .map(|p| {
             regex::Regex::new(&format!("^(?:{p})$")).map_err(|_| {
@@ -1489,7 +1503,8 @@ fn converts_to(code: &str, ty: SfType) -> bool {
         "100040" => ty == SfType::Date,
         "100108" => matches!(ty, SfType::Time { .. }),
         "100115" | "100145" => matches!(ty, SfType::Binary { .. }),
-        "100035" => matches!(
+        // One that the engine can't hold.
+        code if code == "100035" || code.starts_with("SNOWMOCK") => matches!(
             ty,
             SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. }
         ),
@@ -2133,8 +2148,8 @@ impl CatalogExec<'_> {
         user: &str,
     ) -> SfResult<(String, Vec<u8>)> {
         let stage = self.stage(location, user, "EXECUTE IMMEDIATE")?;
-        let path = clean_path(&location.path)?;
-        let key = format!("{}/{path}", stage.root);
+        let path = &location.path;
+        let key = stage.key(path)?;
         let stage_name = match &location.stage {
             StageRef::Named(name) => name.last().to_string(),
             StageRef::User | StageRef::Table(_) => {
@@ -2185,17 +2200,16 @@ impl CatalogExec<'_> {
             }
         };
         let stage = self.stage(&location, user, "PUT")?;
-        let path = clean_path(&location.path)?;
+        let directory = put_directory(&location.path)?;
         let mut upload = Upload {
             source: put
                 .source
                 .strip_prefix("file://")
                 .unwrap_or(&put.source)
                 .to_string(),
-            location: if path.is_empty() {
-                stage.root
-            } else {
-                format!("{}/{path}", stage.root)
+            location: match directory {
+                Some(directory) => format!("{}/{directory}", stage.root),
+                None => stage.root,
             },
             parallel: 4,
             auto_compress: true,
@@ -2277,6 +2291,16 @@ impl CatalogExec<'_> {
             .into_iter()
             .filter_map(|s| s.file.key.get(skip..).map(str::to_string))
             .collect();
+        // A driver fetches a file by a URL, and takes `.` and `..` out of it: it
+        // would ask for another file.
+        if let Some(path) = files
+            .iter()
+            .find(|path| path.split('/').any(|s| s == "." || s == ".."))
+        {
+            return Err(SfError::not_supported(format!(
+                "GET of a staged file with a '.' or '..' part in its path ('{path}')"
+            )));
+        }
         // Without files the result is empty, not made by the driver.
         let output = if files.is_empty() {
             let columns = vec![
@@ -2363,7 +2387,10 @@ impl CatalogExec<'_> {
             FileFormat::Parquet(options) => {
                 infer_parquet(infer, options, &stage, read_listed(stages, listed)?)
             }
-            format => infer::text_columns(&format, &stage, read_listed(stages, listed)?),
+            format => {
+                let files = read_listed(stages, listed)?;
+                infer::text_columns(infer.ordered, &format, &stage, files)
+            }
         }
     }
 
@@ -2485,9 +2512,8 @@ impl CatalogExec<'_> {
                     // The name is put right behind the location, which gives
                     // no `/` of its own (recorded).
                     let path = format!("{}{name}", copy.location.path);
-                    let path = clean_path(&path)?;
                     let shown = format!("{}{path}", stage.shown);
-                    let file = stages.head(&format!("{}/{path}", stage.root))?;
+                    let file = stages.head(&stage.key(&path)?)?;
                     match file {
                         Some(file) => found.push(Selected { file, shown }),
                         None if options.on_error == OnError::Abort
@@ -3050,7 +3076,7 @@ pub(crate) fn named(
         windows.any(|w| w.eq_ignore_ascii_case(word))
     };
     let mut named = None;
-    if has(b"IDENTIFIER") {
+    if has(b"IDENTIFIER") || has(b"TABLE") {
         named = replaced(sql, binds, variables, &resolve_identifiers)?;
     }
     if has(b"@") && has(b"=>") {
@@ -3079,7 +3105,7 @@ fn replaced(
             ..
         }) if bind_type == "TEXT" => Ok(Some(text.clone())),
         Some(_) => Err(SfError::not_supported(
-            "IDENTIFIER(?) with a bind that is not one string",
+            "IDENTIFIER(?) or TABLE(?) with a bind that is not one string",
         )),
         None => Ok(None),
     };
@@ -3189,7 +3215,8 @@ pub(crate) fn transaction(
         | Compiled::UndropSchema(_)
         | Compiled::UndropDatabase(_)
         | Compiled::Truncate { .. }
-        | Compiled::CommentContainer { .. } => {
+        | Compiled::CommentContainer { .. }
+        | Compiled::SetRetention { .. } => {
             // With `AUTOCOMMIT` off it isn't recorded, so there it commits.
             let kept = txn.is_open()
                 && crate::autocommit(exec.session_parameters)
@@ -3344,6 +3371,15 @@ impl Service {
         digest: Option<String>,
         only_new: bool,
     ) -> SfResult<Stored> {
+        // No `PUT` asks for such a key, whoever sends it.
+        if key
+            .split('/')
+            .any(|s| s.is_empty() || s == "." || s == "..")
+        {
+            return Err(SfError::not_supported(format!(
+                "an upload to an invalid file key, with an empty, '.' or '..' part ('{key}')"
+            )));
+        }
         if only_new && self.stages.head(key)?.is_some() {
             return Ok(Stored::Exists);
         }
@@ -5017,6 +5053,63 @@ pub(crate) mod tests {
         assert_eq!(f.error(&infer("@s/csv", "pq")).code, "SNOWMOCK-0001");
     }
 
+    /// Snowflake takes a path as it is written: nothing is dropped or
+    /// resolved (recorded 2026-12-27, #969).
+    #[test]
+    fn a_stage_path_is_taken_as_it_is_written() {
+        let f = Fixture::new();
+        f.run("create or replace stage s");
+        for (n, path) in ["a/b", "a//b", "/a/b", "f/./g/../h"].iter().enumerate() {
+            f.run(&format!(
+                "copy into @s/{path} from (select '{n}') single = true \
+                 file_format = (type = csv compression = none)"
+            ));
+        }
+        let listed = |location: &str| -> Vec<String> {
+            let rows = f.texts(&format!("list {location}"));
+            rows.into_iter().map(|mut row| row.swap_remove(0)).collect()
+        };
+        assert_eq!(listed("@s"), ["s//a/b", "s/a//b", "s/a/b", "s/f/./g/../h"]);
+        assert_eq!(listed("@s/a/"), ["s/a//b", "s/a/b"]);
+        assert_eq!(listed("@s//"), ["s//a/b"]);
+        assert_eq!(listed("@s pattern = '.*/a/b'"), ["s//a/b", "s/a/b"]);
+        assert_eq!(
+            f.texts("select metadata$filename, $1 from @s//a"),
+            [["/a/b", "2"]]
+        );
+        // The name in `FILES` is put right behind the path.
+        f.run("create or replace table v (v varchar)");
+        f.run("copy into v from @s files = ('a//b', '/a/b', 'a/b')");
+        f.run("copy into v from @s/a/ files = ('/b') force = true");
+        assert_eq!(
+            f.texts("select v from v order by v"),
+            [["0"], ["1"], ["1"], ["2"]]
+        );
+        assert_eq!(
+            f.error("copy into v from @s/a files = ('b')").code,
+            "091016"
+        );
+        let out = f.run("get @s/a// file:///tmp/out");
+        assert!(out.transfer.is_some());
+        let dots = f.error("get @s/f file:///tmp/out");
+        assert_eq!(dots.code, "SNOWMOCK-0001");
+        assert_eq!(f.texts("remove @s/a//"), [["s/a//b", "removed"]]);
+        assert_eq!(listed("@s"), ["s//a/b", "s/a/b", "s/f/./g/../h"]);
+    }
+
+    /// What Snowflake does with a `PUT` to such a path isn't recorded; a slash
+    /// at the end is the usual way to name a directory.
+    #[test]
+    fn put_refuses_a_path_that_would_need_a_guess() {
+        let f = Fixture::new();
+        for path in ["/", "/x", "a//b", "a//", "./a", "a/.."] {
+            let sql = format!("PUT file:///a.csv @s/{path}");
+            assert_eq!(f.error(&sql).code, "SNOWMOCK-0001", "{sql}");
+        }
+        f.put("PUT file:///a.csv @s/d/", "a.csv", "1,a\n");
+        assert_eq!(f.texts("list @s/d/a.csv").len(), 1);
+    }
+
     #[test]
     fn infer_schema_lists_the_columns_of_csv_and_json_files() {
         let f = Fixture::new();
@@ -5055,11 +5148,6 @@ pub(crate) mod tests {
                 row("c2", "TEXT", "$2::TEXT", one, "1"),
             ]
         );
-        f.put("PUT file:///d.csv @s/d", "d.csv", "other\n1\n");
-        f.put("PUT file:///e.csv @s/d", "e.csv", "names\n1\n");
-        let sql = "SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => '@s/d', FILE_FORMAT => 'head'))";
-        assert_eq!(f.error(sql).code, "SNOWMOCK-0001");
-
         f.put(
             "PUT file:///a.json @s/j",
             "a.json",
@@ -5079,6 +5167,82 @@ pub(crate) mod tests {
                 row("b", "BOOLEAN", "$1:b::BOOLEAN", b, "0"),
                 row("x", "NUMBER(3, 2)", "$1:x::NUMBER(3, 2)", both, "0"),
                 row("y z", "TEXT", "$1:y z::TEXT", a, "1"),
+            ]
+        );
+    }
+
+    /// CSV files whose columns differ, as recorded on 2026-12-27.
+    #[test]
+    fn infer_schema_unites_the_columns_of_csv_files_that_differ() {
+        let f = Fixture::new();
+        f.run("create file format head type = csv parse_header = true");
+        f.run("create file format bare type = csv");
+        let put = |to: &str, name: &str, content: &str| {
+            f.put(
+                &format!("PUT file:///{name} @s/{to} auto_compress = false"),
+                name,
+                content,
+            );
+        };
+        let query = |to: &str, format: &str, order: &str| {
+            format!(
+                "SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => '@s/{to}/', \
+                 FILE_FORMAT => '{format}')){order}"
+            )
+        };
+        // The name, the type, the place and the files.
+        let listed = |to: &str, format: &str, order: &str| {
+            let rows = f.texts(&query(to, format, order));
+            rows.iter()
+                .map(|row| [0, 1, 5, 4].map(|at| row[at].as_str()).join(" "))
+                .collect::<Vec<_>>()
+        };
+        let snowpark = " ORDER BY ORDER_ID, COLUMN_NAME";
+        // Another column at the end.
+        put("more", "a.csv", "A,B\n1,x\n");
+        put("more", "b.csv", "A,B,C\nz,y,1.25\n");
+        assert_eq!(
+            listed("more", "head", ""),
+            [
+                "A TEXT 0 more/a.csv, more/b.csv",
+                "B TEXT 1 more/a.csv, more/b.csv",
+                "C NUMBER(3, 2) 2 more/b.csv",
+            ]
+        );
+        // Another order: a column has the place of the first file that has it.
+        put("turned", "a.csv", "A,B\n1,x\n");
+        put("turned", "b.csv", "B,A\ny,2\n");
+        assert_eq!(
+            listed("turned", "head", ""),
+            [
+                "A NUMBER(1, 0) 0 turned/a.csv, turned/b.csv",
+                "B TEXT 1 turned/a.csv, turned/b.csv",
+            ]
+        );
+        // Snowpark's form is refused over files that differ.
+        for to in ["more", "turned"] {
+            let refused = f.error(&query(to, "head", snowpark));
+            assert_eq!(refused.code, "SNOWMOCK-0001", "{to}");
+        }
+        // A header alone and an empty file add nothing.
+        put("bare", "a.csv", "A,B\n1,x\n");
+        put("bare", "b.csv", "A,C\n");
+        put("bare", "c.csv", "");
+        for order in ["", snowpark] {
+            assert_eq!(
+                listed("bare", "head", order),
+                ["A NUMBER(1, 0) 0 bare/a.csv", "B TEXT 1 bare/a.csv"]
+            );
+        }
+        put("none", "a.csv", "A,B\n");
+        assert_eq!(listed("none", "head", ""), Vec::<String>::new());
+        // Without a header the columns are those of the places.
+        assert_eq!(
+            listed("more", "bare", ""),
+            [
+                "c1 TEXT 0 more/a.csv, more/b.csv",
+                "c2 TEXT 1 more/a.csv, more/b.csv",
+                "c3 TEXT 2 more/b.csv",
             ]
         );
     }

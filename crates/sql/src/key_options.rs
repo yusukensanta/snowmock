@@ -547,16 +547,22 @@ mod tests {
             ("cluster by (a)", "rely", "A:RELY:"),
             ("cluster by (a) comment = '('", "deferrable", "-A::"),
             ("data_retention_time_in_days = 1", "enable", "-A::"),
-            ("with tag (cost = 'x')", "rely", "A:RELY:"),
-            ("row access policy s.p on (a)", "deferrable", "-A::"),
-            // Names that are words of other clauses.
-            ("with aggregation policy tag", "deferrable", "-A::"),
-            ("with aggregation policy s.clone", "rely", "A:RELY:"),
         ] {
             let sql = format!("create table t {clause} (a int primary key {option})");
             assert_eq!(options(&sql), kept, "{sql}");
             let sql = format!("create table t {clause} (a int, unique (a) {option})");
             assert_eq!(options(&sql), kept, "{sql}");
+        }
+        // Refused, as they would be dropped, and not for a syntax error.
+        for clause in [
+            "with tag (cost = 'x')",
+            "row access policy s.p on (a)",
+            // Names that are words of other clauses.
+            "with aggregation policy tag",
+            "with aggregation policy s.clone",
+        ] {
+            let sql = format!("create table t {clause} (a int primary key rely)");
+            assert_eq!(compile(&sql).unwrap_err().code, "SNOWMOCK-0001", "{sql}");
         }
         let sql = "create table t comment = 'x' (a int references p (id) on delete cascade)";
         assert_eq!(options(sql), "-A::");

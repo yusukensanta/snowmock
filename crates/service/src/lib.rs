@@ -24,6 +24,9 @@ mod cte_scope_tests;
 mod data_exec;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
+mod default_type_tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod detect_tests;
 mod explain;
 #[cfg(test)]
@@ -37,6 +40,14 @@ mod function_calls;
 mod function_tests;
 mod gate;
 mod get_ddl;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod get_ddl_object_tests;
+mod get_ddl_objects;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod get_ddl_routine_tests;
+mod get_ddl_routines;
 #[cfg(test)]
 mod get_ddl_tests;
 mod grant_exec;
@@ -56,6 +67,7 @@ mod session_format_tests;
 mod show_exec;
 mod stage_exec;
 mod table_writes;
+mod tasks;
 mod temporary;
 mod txn;
 mod upgrade;
@@ -456,7 +468,8 @@ impl StatementKind {
             }
             Compiled::AlterTable { .. }
             | Compiled::AlterObject { .. }
-            | Compiled::CommentContainer { .. } => Self::AlterOther,
+            | Compiled::CommentContainer { .. }
+            | Compiled::SetRetention { .. } => Self::AlterOther,
             Compiled::Drop { .. } | Compiled::DropObject { .. } => Self::Drop,
             Compiled::UndropObject { .. }
             | Compiled::UndropTable(_)
@@ -646,13 +659,28 @@ impl Bind {
             "TIMESTAMP_NTZ" => SfType::TimestampNtz { scale: 9 },
             "TIMESTAMP_LTZ" => SfType::TimestampLtz { scale: 9 },
             "TIMESTAMP_TZ" => SfType::TimestampTz { scale: 9 },
+            "DATE" => SfType::Date,
+            "TIME" => SfType::Time { scale: 9 },
+            "BINARY" => SfType::Binary {
+                length: snowmock_core::types::MAX_BINARY_LENGTH,
+            },
+            // A NULL without a type (Python, JDBC).
+            "ANY" if value.is_none() => SfType::TEXT,
             other => return Err(SfError::not_supported(format!("bind type {other}"))),
         };
         let Some(text) = value else {
             return Ok((ty, Value::Null));
         };
-        if self.bind_type.starts_with("TIMESTAMP") {
-            return bound_timestamp(ty, text).map(|value| (ty, value));
+        if matches!(
+            ty,
+            SfType::Date
+                | SfType::Time { .. }
+                | SfType::Binary { .. }
+                | SfType::TimestampNtz { .. }
+                | SfType::TimestampLtz { .. }
+                | SfType::TimestampTz { .. }
+        ) {
+            return bound_value(ty, text).map(|value| (ty, value));
         }
         let value = match ty {
             SfType::Float => Value::Float(text.trim().parse().map_err(|_| bad())?),
@@ -685,13 +713,35 @@ impl Bind {
     }
 }
 
-/// The value of a bind of the timestamp type `ty`: the nanoseconds since 1970 (of the
-/// wall clock for a `TIMESTAMP_NTZ`), and for a `TIMESTAMP_TZ` after a space the minutes
-/// east of UTC and 1440. This is what the drivers send.
-fn bound_timestamp(ty: SfType, text: &str) -> SfResult<Value> {
+/// The value of a bind of the date, time, binary or timestamp type `ty`, as the drivers
+/// send it:
+///
+/// - `DATE`: milliseconds since 1970. The Go driver keeps the time of day.
+/// - `TIME`: nanoseconds since midnight.
+/// - `BINARY`: hexadecimal.
+/// - timestamps: nanoseconds since 1970 (of the wall clock for a `TIMESTAMP_NTZ`), and
+///   for a `TIMESTAMP_TZ` after a space the minutes east of UTC and 1440.
+fn bound_value(ty: SfType, text: &str) -> SfResult<Value> {
     let refused = || SfError::not_supported(format!("the bind '{text}' of type {ty}"));
     let nanos = |text: &str| text.parse::<i64>().map(i128::from).map_err(|_| refused());
     Ok(match ty {
+        SfType::Date => {
+            let millis: i64 = text.parse().map_err(|_| refused())?;
+            let days = i32::try_from(millis.div_euclid(86_400_000)).map_err(|_| refused())?;
+            // 0001-01-01 to 9999-12-31.
+            if !(-719_162..=2_932_896).contains(&days) {
+                return Err(refused());
+            }
+            Value::Date(days)
+        }
+        SfType::Time { .. } => {
+            let nanos: u64 = text.parse().map_err(|_| refused())?;
+            if nanos >= 86_400_000_000_000 {
+                return Err(refused());
+            }
+            Value::Time(nanos.try_into().map_err(|_| refused())?)
+        }
+        SfType::Binary { .. } => Value::Binary(hex_bytes(text).ok_or_else(refused)?),
         SfType::TimestampNtz { .. } => Value::TimestampNtz(nanos(text)?),
         SfType::TimestampLtz { .. } => Value::TimestampLtz(nanos(text)?),
         _ => {
@@ -707,6 +757,18 @@ fn bound_timestamp(ty: SfType, text: &str) -> SfResult<Value> {
             }
         }
     })
+}
+
+/// The bytes that the hexadecimal digits `text` stand for.
+fn hex_bytes(text: &str) -> Option<Vec<u8>> {
+    let digit = |b: u8| char::from(b).to_digit(16);
+    let pairs = text.as_bytes().chunks(2);
+    pairs
+        .map(|pair| match *pair {
+            [high, low] => u8::try_from(digit(high)? * 16 + digit(low)?).ok(),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The session for a token that does not exist (never issued, or closed).
@@ -933,6 +995,57 @@ impl Service {
         Ok(self.results.status(id, &open.user, self.clock.now()))
     }
 
+    /// The result of the earlier statement `id`, for a client that fetches it
+    /// by its id. No statement runs, so `LAST_QUERY_ID` stays as it was.
+    ///
+    /// # Errors
+    /// `390111` for an unknown session; the statement's own error for one that
+    /// failed, `SNOWMOCK-0001` for one whose result wasn't kept, otherwise those
+    /// of `RESULT_SCAN`.
+    pub fn result(&self, token: &str, id: &str) -> Result<QueryOutcome, QueryError> {
+        let failed = |error| QueryError {
+            error,
+            query_id: Some(id.to_string()),
+        };
+        let status = self.query_status(token, id)?;
+        if let Some(QueryStatus::Failed(error)) = status {
+            return Err(failed(error));
+        }
+        let open = self.session(token)?;
+        let session = open
+            .session
+            .lock()
+            .map_err(|_| SfError::internal("session poisoned"))?;
+        if session.closed {
+            return Err(gone_session().into());
+        }
+        let now = self.clock.now();
+        let kept = history(&self.results, &session.queries, &session.user)
+            .rows(Some(id), now)
+            // Another session's statement that ran, with no result kept.
+            .map_err(|error| match status {
+                Some(_) if error.code == "000709" => failed(SfError::not_supported(format!(
+                    "the result of query {id}, which was too large or too old to keep, or a file transfer's,"
+                ))),
+                _ => failed(error),
+            })?;
+        Ok(QueryOutcome {
+            query_id: id.to_string(),
+            kind: kept.kind,
+            columns: kept.columns.clone(),
+            rows: kept.rows.clone(),
+            context: session.context.clone(),
+            finished_at: now,
+            scan: None,
+            bind_count: 0,
+            array_bind_supported: false,
+            time_zone: session.time_zone(),
+            output_formats: output_formats(&session.parameters),
+            autocommit: session.autocommit(),
+            transfer: None,
+        })
+    }
+
     /// Keeps a session alive. Doesn't wait for a statement that runs in it.
     ///
     /// # Errors
@@ -1114,7 +1227,16 @@ impl Service {
         if snowmock_sql::script::is_block(sql) {
             return self.block(session, sql, mode);
         }
-        if snowmock_sql::first_word(sql).as_deref() == Some("CALL") {
+        if snowmock_sql::first_word(sql).as_deref() == Some("CALL")
+            || snowmock_sql::script::is_with_call(sql)
+        {
+            // `IDENTIFIER(…)` is a name before anything else reads the statement.
+            let named = stage_exec::named(sql, binds, &session.variables)
+                .map_err(|error| self.failed_early(session, error, mode))?;
+            let (sql, binds) = match &named {
+                Some((sql, binds)) => (sql.as_str(), binds),
+                None => (sql, binds),
+            };
             return self.call(session, sql, binds, mode);
         }
         let called = self
@@ -7421,12 +7543,12 @@ mod tests {
             let want = want.map(|w| vec![Some(w.to_string())]);
             assert_eq!(strings(&svc, &token, &sql), want, "{sql}");
         }
-        // An aggregate without `GROUP BY` always has a row. `y.m` is only
-        // widened here, to the type of `x.i`.
+        // Snowflake refuses an `EXISTS` over an aggregate without `GROUP BY` (#846).
         for filter in ["y.n::date = x.d", "y.m = x.i"] {
             let sql =
                 format!("select 1 from x where exists (select count(*) from y where {filter})");
-            assert_eq!(rows(&svc, &token, &sql), 4, "{sql}");
+            let error = svc.execute(&token, &sql).err().map(|e| e.error.code);
+            assert_eq!(error.as_deref(), Some("002031"), "{sql}");
         }
     }
 
@@ -7458,7 +7580,6 @@ mod tests {
                 format!("x where (select count(*) {rows}) > 1"),
                 format!("x where exists (select 1 {rows} having count(*) > 1)"),
                 format!("x where 2 in (select count(*) {rows} group by y.k)"),
-                format!("x where exists (select 1 {rows} qualify count(*) over () > 1)"),
                 format!("x, lateral (select count(*) c {rows}) q where q.c > 1"),
                 format!("(select x.id, x.d, (select count(*) {rows}) c from x) x where c > 1"),
             ]);
@@ -7544,13 +7665,9 @@ mod tests {
         for (rest, want) in [
             // A window function above the filter.
             (
-                format!("lx x where exists (select 1 from y where y.n = x.l {first})"),
-                &["1", "2"][..],
-            ),
-            (
                 "lx x where 1 in (select row_number() over (order by y.id) from y where y.n = x.l)"
                     .to_string(),
-                &["1", "2"],
+                &["1", "2"][..],
             ),
             (
                 "lx x where 1 not in \
@@ -7561,12 +7678,6 @@ mod tests {
             (
                 format!("lx x, lateral (select y.id from y where y.n = x.l {first}) q"),
                 &["1", "2"],
-            ),
-            (
-                "x where exists (select 1 from y where y.n::date = x.d \
-                 qualify row_number() over (order by y.id) = 2)"
-                    .to_string(),
-                &["1"],
             ),
             (
                 format!(
@@ -10358,6 +10469,118 @@ mod tests {
             let bind = [(1, Bind::new(ty, Some(value)))].into();
             let error = svc.execute_with_binds(&token, "select ?", &bind);
             assert_eq!(error.unwrap_err().error.code, "SNOWMOCK-0001", "{value}");
+        }
+    }
+
+    /// What the drivers send: milliseconds since 1970 for a `DATE` (the Go driver keeps
+    /// the time of day), nanoseconds since midnight for a `TIME`, hexadecimal for a
+    /// `BINARY`, and the type `ANY` for a NULL.
+    #[test]
+    fn date_time_binary_and_any_binds_are_read_as_the_drivers_send_them() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        let binds: BTreeMap<usize, Bind> = [
+            (1, Bind::new("DATE", Some("-86400000"))),
+            (2, Bind::new("DATE", Some("-86399000"))),
+            (3, Bind::new("TIME", Some("11045500000000"))),
+            (4, Bind::new("BINARY", Some("00fF"))),
+            (5, Bind::new("BINARY", Some(""))),
+            (6, Bind::new("ANY", None)),
+            (7, Bind::new("DATE", None)),
+        ]
+        .into();
+        let out = svc
+            .execute_with_binds(&token, "select ?, ?, ?, ?, ?, ?, ?", &binds)
+            .unwrap();
+        assert_eq!(
+            out.rows[0],
+            vec![
+                Value::Date(-1),
+                Value::Date(-1),
+                Value::Time(11_045_500_000_000),
+                Value::Binary(vec![0, 255]),
+                Value::Binary(vec![]),
+                Value::Null,
+                Value::Null,
+            ]
+        );
+        assert_eq!(out.columns[0].ty, SfType::Date);
+        assert_eq!(out.columns[2].ty, SfType::Time { scale: 9 });
+        assert!(matches!(out.columns[3].ty, SfType::Binary { .. }));
+        assert_eq!(out.columns[6].ty, SfType::Date);
+    }
+
+    #[test]
+    fn date_time_binary_and_any_binds_load_rows() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        let run = |sql: &str, binds: BTreeMap<usize, Bind>| {
+            svc.execute_with_binds(&token, sql, &binds).unwrap()
+        };
+        for sql in [
+            "create database d",
+            "use schema d.public",
+            "create table t (d date, t time, b binary)",
+        ] {
+            run(sql, BTreeMap::new());
+        }
+        let column = |ty: &str, values: [Option<&str>; 2]| {
+            Bind::array(ty, values.map(|v| v.map(str::to_string)).to_vec())
+        };
+        run(
+            "insert into t values (?, ?, ?)",
+            [
+                (1, column("DATE", [Some("-62135596800000"), None])),
+                (2, column("TIME", [Some("86399999999000"), None])),
+                (3, column("BINARY", [Some("01"), None])),
+            ]
+            .into(),
+        );
+        run(
+            "insert into t values (?, ?, ?)",
+            [
+                (1, Bind::new("ANY", None)),
+                (2, Bind::new("ANY", None)),
+                (3, Bind::new("ANY", None)),
+            ]
+            .into(),
+        );
+        let out = run(
+            "select d::varchar, t::time(6)::varchar, b from t order by d",
+            BTreeMap::new(),
+        );
+        assert_eq!(
+            out.rows[0],
+            vec![
+                Value::text("0001-01-01"),
+                Value::text("23:59:59"),
+                Value::Binary(vec![1]),
+            ]
+        );
+        assert_eq!(out.rows.len(), 3);
+        assert!(out.rows[1..].iter().flatten().all(|v| *v == Value::Null));
+    }
+
+    /// No driver sends these.
+    #[test]
+    fn a_date_time_or_binary_bind_of_another_shape_is_refused() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        for (ty, text) in [
+            ("DATE", "2024-01-01"),
+            ("DATE", "9223372036854775807"),
+            ("TIME", "-1"),
+            ("TIME", "86400000000000"),
+            ("BINARY", "0"),
+            ("BINARY", "zz"),
+            ("BINARY", "\u{e9}a0"),
+            ("ANY", "1"),
+        ] {
+            let binds = [(1, Bind::new(ty, Some(text)))].into();
+            let err = svc
+                .execute_with_binds(&token, "select ?", &binds)
+                .unwrap_err();
+            assert_eq!(err.error.code, "SNOWMOCK-0001", "{ty} {text}");
         }
     }
 

@@ -6,25 +6,46 @@
 
 ## How snowmock does it
 
-`snowmock-service` (`get_ddl.rs`) writes the text from the catalog; `snowmock-sql` (`ddl_text.rs`) has the forms of default expressions and finds a view's query in the stored statement. It covers `TABLE`, `VIEW` (either word finds a table or a view), `SCHEMA`, `DATABASE`, `SEQUENCE` and `FILE_FORMAT`. All of it is recorded on 2026-12-26:
+`snowmock-service` (`get_ddl.rs`) writes the text from the catalog; `snowmock-sql` (`ddl_text.rs`) has the forms of default expressions and finds a view's query in the stored statement. It covers `TABLE`, `VIEW` (either word finds a table or a view), `SCHEMA`, `DATABASE`, `SEQUENCE`, `FILE_FORMAT`, `FUNCTION`, `PROCEDURE`, `STREAM`, `TASK` and `PIPE`. What isn't of a function, procedure, stream, task or pipe is recorded on 2026-12-26:
 
-- A table has its columns (with `NOT NULL`, `DEFAULT` or `autoincrement`, `COMMENT`), then its unique keys, its primary key and its foreign keys. `CLUSTER BY` is as written, and a permanent table of a transient schema is `TRANSIENT`. The retention time, change tracking and the comments of keys are not written.
+- A table has its columns (with `NOT NULL`, `DEFAULT` or `autoincrement`, `COMMENT`), then its unique keys, its primary key and its foreign keys. `CLUSTER BY` is as written, with its `LINEAR` when the statement had one (recorded 2026-12-27; a table of an earlier version is written without it), and a permanent table of a transient schema is `TRANSIENT`. The retention time, change tracking and the comments of keys are not written.
 - A name is quoted when it isn't upper-case letters, digits, `_` and `$`, or is one of the words that Snowflake quotes.
 - A sequence is written without its comment.
-- A schema is its sequences, tables, views and file formats, each by name (temporary tables first), without stages. A database is its schemas. The order is by name also where a foreign key points to a later table, so such a text fails when run, as on Snowflake.
+- A schema is its sequences, tables, views, file formats, functions, procedures, streams, pipes and tasks, each by name (temporary tables first, overloads by their argument types), without stages. A database is its schemas. The order is by name also where a foreign key points to a later table, so such a text fails when run, as on Snowflake.
 - A file format has the options that differ from the default, in Snowflake's order.
+
+A function or procedure is named with its argument types, `'f(int, varchar)'`. A name without them, types that no overload has, and a type with a length or precision are `002001`. Its text is written from the facts taken out of the `CREATE` statement (recorded 2026-12-27):
+
+- The name and the argument names are always quoted, except for the name when full names are asked for. A type written without a length stays without one (`VARCHAR`, `BINARY`), and others are written in full (`INT` is `NUMBER(38,0)`).
+- In order: `RETURNS`, `LANGUAGE`, `STRICT`, `IMMUTABLE`, `MEMOIZABLE` (with no line break after it), `RUNTIME_VERSION`, `ARTIFACT_REPOSITORY` (whenever there are `PACKAGES`), `PACKAGES`, `HANDLER`, `COMMENT`, and `EXECUTE AS` for a procedure, also when it is `OWNER`.
+- `TEMPORARY`, `VOLATILE`, `CALLED ON NULL INPUT`, `NOT NULL` of the return type and `COPY GRANTS` are not written.
+- The body is in single quotes, with quotes doubled and backslashes escaped.
+
+snowmock keeps streams, tasks and pipes and runs none of them; their text is written from what it keeps (recorded 2026-12-27):
+
+- A stream is `on table` or `on view` and `append_only = true` when it is. `APPEND_ONLY = FALSE`, `SHOW_INITIAL_ROWS`, the comment and `COPY GRANTS` are not written. The source is named without the database, or the database and schema, that are the stream's own (only the case of both is recorded).
+- A task has `warehouse`, `schedule`, `config`, the other parameters by name, `COMMENT`, `allow_overlapping_execution=true` when it is set, `after` (full names, by name), `when` and `as`, the last two as written.
+- A pipe has `auto_ingest`, `comment` and its `COPY` as written.
+
+A type that there is no text of is `002030`, a stage too (recorded 2026-12-27): a missing stage is `002003`, an existing one `002030`.
 
 `CREATE SCHEMA` takes `TRANSIENT` and `COMMENT` so that the text of a schema can be run.
 
 ## Differences
 
 - `PRIMARY` and `FOREIGN` are quoted as column names, which the parser here needs (Snowflake's form is not recorded).
-- A tag, row access policy or aggregation policy that `CREATE TABLE` names is not kept by snowmock, so the text doesn't have it.
 - A foreign key whose referenced key was dropped is still written, and the text then fails to run.
 - `GET_DDL` works as an item of a `SELECT` without a table, with constant arguments. It is not available in `SET`, a view or a query over a table.
-- Functions, procedures, streams, tasks, pipes, warehouses and the other types are refused (`SNOWMOCK-0001`), and so is a schema or database that holds one (stages aside). So are file formats other than `CSV` and `JSON`, temporary file formats, options that are not recorded, a quote inside an item of `NULL_IF`, and views other than plain and `SECURE` ones.
-- A default is written in Snowflake's form for literals, calls of functions, operators, casts, `NOT`, the current date and time and `<sequence>.NEXTVAL`. Others stay as written: Snowflake rewrites some (`CASE`, `IFF`, `TO_*`) into forms of its own.
-- Not recorded: the text of a transient database or a database with a comment, the error code of an unknown type. A temporary view is written like any view; the text of a schema has it and then the permanent view that it hides, as on Snowflake (recorded 2026-12-27).
+- `'ROLE'` is `002030`, and `002043` on Snowflake.
+- Warehouses and the other types are refused (`SNOWMOCK-0001`), and so is a schema or database that holds one (stages aside). So are file formats other than `CSV` and `JSON`, temporary file formats, options that are not recorded, a quote inside an item of `NULL_IF`, and views other than plain and `SECURE` ones.
+- A stream on anything but a table or view, one with `AT`, `BEFORE` or `INSERT_ONLY = TRUE`, a task or pipe with a parameter not named above, and any of the three with a modifier or a tag is refused. So is a pipe whose `COPY` has credentials, and any of the three made by an earlier version, which kept neither the text as written nor what its names meant.
+- Not recorded: `USER_TASK_MANAGED_INITIAL_WAREHOUSE_SIZE` (the role can't make serverless tasks), and `auto_ingest=true`.
+- The text of a task follows `ALTER TASK ... { ADD AFTER | REMOVE AFTER | MODIFY AS | MODIFY WHEN | REMOVE WHEN }`, as recorded ([generic-objects](generic-objects.md)).
+- A task whose body is a block is written without `$$`, as on Snowflake, and the text runs here when it is sent as a statement of its own (#998).
+- A function or procedure is refused when the text would leave something out: a language other than SQL, JavaScript and Python, a clause that snowmock keeps no facts of (`IMPORTS`, `SECRETS`, `EXTERNAL_ACCESS_INTEGRATIONS`, `LOG_LEVEL` and the like), an external or data metric function, or a property set later with `ALTER`. One made by an earlier version, whose text can't be read again, is refused too.
+- A string without a length that is written as `VARCHAR(134217728)` in what is returned is written as `VARCHAR`.
+- A default, of a column or an argument, is written in Snowflake's form for literals, calls of functions, operators, casts, `NOT`, the current date and time and `<sequence>.NEXTVAL`. Others stay as written: Snowflake rewrites some (`CASE`, `IFF`, `TO_*`) into forms of its own.
+- Not recorded: the text of a transient database or a database with a comment. A temporary view is written like any view; the text of a schema has it and then the permanent view that it hides, as on Snowflake (recorded 2026-12-27).
 
 ## Try it
 

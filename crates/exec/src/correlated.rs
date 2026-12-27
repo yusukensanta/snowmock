@@ -45,7 +45,7 @@ use datafusion::error::Result;
 use datafusion::logical_expr::expr::{GroupingSet, ScalarFunction};
 use datafusion::logical_expr::utils::{conjunction, split_conjunction, split_conjunction_owned};
 use datafusion::logical_expr::{
-    Aggregate, BinaryExpr, ColumnarValue, Distinct, Expr, Filter, LogicalPlan, Operator,
+    Aggregate, BinaryExpr, ColumnarValue, Distinct, Expr, FetchType, Filter, LogicalPlan, Operator,
     Projection, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery,
     Volatility, Window, check_subquery_expr,
 };
@@ -58,6 +58,7 @@ use crate::hidden_aliases::ProjectHiddenAliases;
 use crate::in_names::NameInOutputs;
 use crate::lateral_having::LiftConditions;
 use crate::scalar_subqueries::HavingInValue;
+use crate::set_subqueries::{SplitUnions, union_branches};
 
 /// The engine's rules, with [`ProjectHiddenAliases`], [`DropTrueFilters`],
 /// [`LiftConditions`], [`HavingInValue`], [`NameInOutputs`] and [`ComputeCorrelatedKeys`] before the first one that decorrelates.
@@ -68,6 +69,7 @@ pub(crate) fn optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
         .position(|rule| rule.name() == "decorrelate_predicate_subquery")
         .unwrap_or(rules.len());
     rules.insert(at, Arc::new(ComputeCorrelatedKeys));
+    rules.insert(at, Arc::new(SplitUnions));
     rules.insert(at, Arc::new(NameInOutputs));
     rules.insert(at, Arc::new(HavingInValue));
     rules.insert(at, Arc::new(LiftConditions));
@@ -194,6 +196,116 @@ pub(crate) fn unsupported() -> SfError {
         "42601",
         "SQL compilation error:\nUnsupported subquery type cannot be evaluated",
     )
+}
+
+/// Whether `plan` has an `EXISTS` or `IN` that reads the outer row in a form that
+/// Snowflake refuses with [`unsupported`], whatever the rows are (recorded 2026-12-27,
+/// #846): with a `LIMIT` over those rows, and in an `EXISTS` also with a `QUALIFY` or an
+/// aggregate without `GROUP BY` and `HAVING`.
+pub(crate) fn refused_in_the_outer_row(plan: &LogicalPlan) -> bool {
+    let mut found = false;
+    // The closure never fails.
+    let _ = plan.apply_with_subqueries(|node| {
+        node.apply_expressions(|expr| {
+            expr.apply(|e| {
+                found |= match e {
+                    Expr::Exists(e) => refuses(&e.subquery, true),
+                    Expr::InSubquery(e) => refuses(&e.subquery, false),
+                    _ => false,
+                };
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })
+    });
+    found
+}
+
+/// [`refused_in_the_outer_row`] for one query, of an `EXISTS` or of an `IN`.
+fn refuses(query: &Subquery, exists: bool) -> bool {
+    if query.outer_ref_columns.is_empty() {
+        return false;
+    }
+    let reads = |plan: &LogicalPlan| {
+        plan.exists(|node| Ok(node.contains_outer_reference()))
+            .unwrap_or(false)
+    };
+    let limited = query.subquery.exists(|node| {
+        Ok(match node {
+            LogicalPlan::Limit(limit) => {
+                !matches!(limit.get_fetch_type(), Ok(FetchType::Literal(Some(0)))) && reads(node)
+            }
+            // `QUALIFY`, or the same over a derived table.
+            LogicalPlan::Filter(filter) => {
+                let columns = filter.predicate.column_refs().into_iter().cloned();
+                exists && filters_a_window(&filter.input, columns.collect())
+            }
+            _ => false,
+        })
+    });
+    if limited.unwrap_or(false) {
+        return true;
+    }
+    let mut branches = Vec::new();
+    if !union_branches(&query.subquery, exists, &mut branches) {
+        return exists && is_bare_aggregate(&query.subquery);
+    }
+    // Each query of a `UNION` reads the outer row or at least filters its own rows.
+    let filtered = |plan: &LogicalPlan| {
+        plan.exists(|node| Ok(matches!(node, LogicalPlan::Filter(_))))
+            .unwrap_or(false)
+    };
+    branches
+        .iter()
+        .any(|b| (exists && is_bare_aggregate(b)) || (!reads(b) && !filtered(b)))
+}
+
+/// Whether an aggregate without `GROUP BY` and `HAVING` gives the rows of `plan`, which
+/// reads the outer row: it has one even for no rows.
+fn is_bare_aggregate(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Projection(p) => is_bare_aggregate(&p.input),
+        LogicalPlan::Sort(s) => is_bare_aggregate(&s.input),
+        LogicalPlan::SubqueryAlias(a) => is_bare_aggregate(&a.input),
+        LogicalPlan::Aggregate(a) => {
+            a.group_expr.is_empty()
+                && plan
+                    .exists(|node| Ok(node.contains_outer_reference()))
+                    .unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
+/// Whether one of the `columns` of `plan` is the result of a window function over rows
+/// that read the outer row. A filter on another column runs on Snowflake, and so does one
+/// where only a condition above the window reads the outer row.
+fn filters_a_window(plan: &LogicalPlan, columns: Vec<Column>) -> bool {
+    let index = |c: &Column| plan.schema().maybe_index_of_column(c);
+    match plan {
+        LogicalPlan::Window(window) => {
+            let input = window.input.schema();
+            let (passed, computed): (Vec<_>, Vec<_>) =
+                columns.into_iter().partition(|c| input.has_column(c));
+            (!computed.is_empty()
+                && plan
+                    .exists(|node| Ok(node.contains_outer_reference()))
+                    .unwrap_or(false))
+                // The column can be that of a window function further in.
+                || filters_a_window(&window.input, passed)
+        }
+        LogicalPlan::Projection(p) => {
+            let exprs = columns.iter().filter_map(|c| p.expr.get(index(c)?));
+            let read = exprs.flat_map(|e| e.column_refs().into_iter().cloned());
+            filters_a_window(&p.input, read.collect())
+        }
+        LogicalPlan::SubqueryAlias(a) => {
+            let inner = a.input.schema().columns();
+            let read = columns.iter().filter_map(|c| inner.get(index(c)?).cloned());
+            filters_a_window(&a.input, read.collect())
+        }
+        LogicalPlan::Sort(sort) => filters_a_window(&sort.input, columns),
+        _ => false,
+    }
 }
 
 /// `002001` for a `*` with a name that no table has, which the engine refuses in its own
@@ -1445,6 +1557,33 @@ mod tests {
             let sql = format!("select po.k, s.x {from} {lateral} s");
             let error = engine.query(&sql, vec![], T0).unwrap_err();
             assert_eq!(error.code, "SNOWMOCK-0001", "{sql}: {error}");
+        }
+        // The same in a query inside another (#827).
+        let lateral = format!("(select distinct x from {pb} where y > po.k) s");
+        for sql in [
+            format!("select * from (select po.k, s.x {from} {lateral}) q"),
+            format!("select (select count(*) {from} {lateral})"),
+            format!("select 1 where exists (select 1 {from} {lateral} having count(*) = 3)"),
+            format!(
+                "select po.k, s.x {from} \
+                 (select * from (select distinct x from {pb} where y > po.k) d) s"
+            ),
+            format!(
+                "select po.k, s.x {from} \
+                 (select distinct x from (select x from {pb} where y > po.k) d) s"
+            ),
+            format!(
+                "select po.k, s.x {from} (select v.x from (values (1)) z(z), lateral \
+                 (select distinct x from {pb} where y > po.k) v) s"
+            ),
+        ] {
+            let error = engine.query(&sql, vec![], T0).unwrap_err();
+            assert_eq!(error.code, "SNOWMOCK-0001", "{sql}: {error}");
+            // Not a failure of the engine, which has the same code.
+            assert!(
+                error.message.contains("a LATERAL with DISTINCT"),
+                "{sql}: {error}"
+            );
         }
         // Rows that repeat change nothing for `EXISTS` and `IN`.
         let sql = format!(

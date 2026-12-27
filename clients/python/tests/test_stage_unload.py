@@ -102,3 +102,19 @@ def test_existing_files_need_overwrite(cur):
     assert (e.value.errno, e.value.sqlstate) == (1030, "22000")
     cur.execute("COPY INTO @s/one.csv FROM t SINGLE = TRUE OVERWRITE = TRUE")
     assert cur.fetchone()[0] == 3
+
+
+def test_a_path_is_taken_as_it_is_written(cur, tmp_path):
+    for n, path in enumerate(["a/b", "a//b", "/a/b"]):
+        cur.execute(
+            f"copy into @s/{path} from (select '{n}') single = true "
+            "file_format = (type = csv compression = none)"
+        )
+    cur.execute("list @s")
+    assert [row[0] for row in cur.fetchall()] == ["s//a/b", "s/a//b", "s/a/b"]
+    # The driver fetches them over HTTP, where an empty part has to stay.
+    for n, path in enumerate(["a/b", "a//b", "/a/b"]):
+        target = tmp_path / str(n)
+        target.mkdir()
+        cur.execute(f"get @s/{path} file://{target}")
+        assert (target / "b").read_text() == f"{n}\n", path

@@ -98,7 +98,6 @@ declare n int := 1; begin let c cursor for select a from rt where a > :n order b
 
 declare s varchar := ''; begin for x in (select a from rt order by a) do s := s || x.a; end for; return s; end
 => ERR 904 42000 SQL compilation error: error line 1 at position 83\ninvalid identifier 'X.A'
-snowmock: ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 40 unexpected '('.
 declare s varchar := ''; begin let r resultset := (select 'v' as "low", 2 as "UP"); for x in r do s := s || x."low" || x.up; end for; return s; end
 => [["v2"]] VARCHAR(134217728)
 declare s varchar := ''; begin let r resultset := (select 'v' as "low", 2 as "UP"); for x in r do s := s || x.low; end for; return s; end
@@ -153,7 +152,6 @@ begin for x in nosuch do null; end for; return 1; end
 => ERR 904 42000 SQL compilation error: error line 1 at position 15\ninvalid identifier 'NOSUCH'
 declare n int := 3; begin for x in n do null; end for; return 1; end
 => ERR 92234 P0000 Expression in variant for loop does not evaluate to an array or an object
-snowmock: ERR SNOWMOCK-0001 0A000 FOR over an array or an object is not supported by snowmock yet
 declare r resultset; begin for x in r do null; end for; return 1; end
 => ERR 92212 P0000 Uncaught exception of type 'STATEMENT_ERROR' on line 0 at position -1 : Stored procedure execution error: uninitialized resultSet 'R'
 snowmock: ERR 92212 P0000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 27 : Stored procedure execution error: uninitialized resultSet 'R'
@@ -194,7 +192,6 @@ declare c cursor for select 1.50::number(5,2) as p; begin for x in c do let y :=
 snowmock: ERR SNOWMOCK-0001 0A000 this query in the engine (Error during planning: Function 'upper' requires String, but received Decimal(5, 2) (DataType: Decimal128(5, 2)).. No function matches the given name and argument types 'upper(Decimal128(5, 2))'. You might need to add explicit type casts.\n
 declare c cursor for select 1.50::number(5,2) as p; begin for x in c do let y := case when 1 = 1 then x.p end; return y; end for; end
 => ERR 92228 P0000 SQL compilation error: error line 1 at position 72\n variable 'Y' cannot have its type inferred from initializer
-snowmock: ERR SNOWMOCK-0001 0A000 a variable without a type whose first value has the type of a row's column is not supported by snowmock yet
 declare c cursor for select 1.50::number(5,2) as p; begin for x in c do let y := x.p > 1; return y; end for; end
 => [[true]] BOOLEAN
 declare c cursor for select 1.50::number(5,2) as p; begin for x in c do return x.p + 1; end for; end
@@ -209,7 +206,6 @@ declare s varchar := ''; r resultset; begin r := (select a from rt order by a); 
 => [[1],[2],[3]] NUMBER(38,0)
 declare s varchar := ''; a array := [1,'b',3]; begin for x in a do s := s || x || ','; end for; return s; end
 => ERR 100069 22P02 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 72 : Error parsing JSON: unknown keyword "b", pos 2
-snowmock: ERR SNOWMOCK-0001 0A000 FOR over an array or an object is not supported by snowmock yet
 declare s varchar := ''; r resultset; begin r := (select a from rt order by a); for x in r do if (x.a = 2) then s := s || 'two'; end if; case (x.a) when 3 then s := s || 'three'; else null; end; end for; return s; end
 => ERR 1003 42000 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 153 : SQL compilation error:\nsyntax error line 1 at position 22 unexpected 'NULL'.
 snowmock: [["twothree"]] VARCHAR(134217728)
@@ -270,7 +266,6 @@ declare r resultset; begin r := (select a from rt order by a); begin let r int :
 => ERR 904 42000 SQL compilation error: error line 1 at position 85\ninvalid identifier 'R'
 declare r resultset; s varchar := ''; begin r := (select a from rt order by a); begin let r int := 1; for x in r do s := s || 'x'; end for; end; return s; end
 => ERR 92234 P0000 Expression in variant for loop does not evaluate to an array or an object
-snowmock: ERR SNOWMOCK-0001 0A000 FOR over an array or an object is not supported by snowmock yet
 begin let r resultset := (select 1 a); select 1/0; exception when other then return table(r); end
 => ERR 603 XX000 SQL execution internal error:\nProcessing aborted due to error 300010:3443530546; incident 2878594.
 snowmock: ERR SNOWMOCK-0001 0A000 R, which a LET of the block made, in a handler of it in a block of Snowflake Scripting is not supported by snowmock yet
@@ -310,7 +305,6 @@ declare c cursor for select 'q'::varchar as s; begin for x in c do let y := coal
 => [["q"]] VARCHAR(134217728)
 declare c cursor for select 2.5::number(5,2) as p; begin for x in c do let y := nvl(x.p, x.p); return y; end for; end
 => ERR 92228 P0000 SQL compilation error: error line 1 at position 71\n variable 'Y' cannot have its type inferred from initializer
-snowmock: ERR SNOWMOCK-0001 0A000 a variable without a type whose first value has the type of a row's column is not supported by snowmock yet
 declare c cursor for select 2.5::number(5,2) as p; begin for x in c do let y := iff(true, x.p, 1); return y; end for; end
 => [[2.5]] NUMBER(5,2)
 declare c cursor for select '2024-01-05'::date as d; begin for x in c do let y := x.d + 1; y := 5; return y; end for; end
@@ -344,3 +338,15 @@ declare n number(5,2) := 3; c cursor for select 5.5::number(5,2) as p; begin for
 => [["16.5"]] VARCHAR(134217728)
 declare c cursor for select 5.5::number(5,2) as p; begin for x in c do let y := -x.p; let t varchar; select :y into :t; return t; end for; end
 => [["-6"]] VARCHAR(134217728)
+declare out varchar default ''; c cursor for select 5::number(10,0) i, 2.5::number(5,2) n, 1.5::float f, 'ab'::varchar(2) s, null::int z; begin for r in c do let y := coalesce(r.i, 0); let a := coalesce(r.n, 0); let b := coalesce(r.f, 0); let d := coalesce(r.s, 'xyz'); let e := coalesce(r.z, 7); out := y || ' ' || a || ' ' || b || ' ' || d || ' ' || e; end for; return out; end
+=> [["5 3 2 ab 7"]] VARCHAR(134217728)
+declare out varchar default ''; c cursor for select 'ab' s, true b, 2.5::number(5,2) n, '7' seven; begin for r in c do let y := coalesce(r.b, false); let a := coalesce(r.s, ''); let b := coalesce(r.seven, 0); let d := coalesce(r.n, 0.5); let e := r.s || 'x'; let f := iff(true, r.n, 0); out := y || ' ' || a || ' ' || b || ' ' || d || ' ' || e || ' ' || f; end for; return out; end
+=> [["true ab 7 2.5 abx 3"]] VARCHAR(134217728)
+declare c cursor for select 'ab' s; begin for r in c do let y := coalesce(r.s, r.s); end for; return 1; end
+=> ERR 92228 P0000 SQL compilation error: error line 1 at position 56\n variable 'Y' cannot have its type inferred from initializer
+declare c cursor for select 5 a; begin for r in c do let y := case when true then r.a end; end for; return 1; end
+=> ERR 92228 P0000 SQL compilation error: error line 1 at position 56\n variable 'Y' cannot have its type inferred from initializer
+declare c cursor for select '2024-01-05'::date d; begin for r in c do let y := coalesce(r.d, null); end for; return 1; end
+=> ERR 92228 P0000 SQL compilation error: error line 1 at position 67\n variable 'Y' cannot have its type inferred from initializer
+declare c cursor for select 5 a; begin for r in c do let y := nvl /* c */ (r.a, r.a); end for; return 1; end
+=> ERR 92228 P0000 SQL compilation error: error line 1 at position 56\n variable 'Y' cannot have its type inferred from initializer

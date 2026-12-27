@@ -12,6 +12,8 @@ use snowmock_core::{SfError, SfResult};
 use snowmock_sql::{ddl_default, quoted_comment, view_tail};
 
 use crate::catalog_exec::CatalogExec;
+use crate::get_ddl_objects::{pipe_ddl, stream_ddl, task_ddl};
+use crate::get_ddl_routines::routine_ddl;
 use crate::temporary::makes_temporary;
 
 /// The words that are quoted as names, as recorded.
@@ -83,7 +85,7 @@ const RESERVED: &[&str] = &[
 ];
 
 /// A name as a statement writes it.
-fn ident(name: &str) -> String {
+pub(crate) fn ident(name: &str) -> String {
     let mut chars = name.chars();
     let plain = chars
         .next()
@@ -96,7 +98,7 @@ fn ident(name: &str) -> String {
     }
 }
 
-fn names(parts: &[&str]) -> String {
+pub(crate) fn names(parts: &[&str]) -> String {
     let parts: Vec<String> = parts.iter().map(|p| ident(p)).collect();
     parts.join(".")
 }
@@ -133,7 +135,16 @@ fn parse_name(name: &str) -> Option<Vec<String>> {
 }
 
 /// The types of object that a schema's text has, tables aside.
-const WRITTEN: [&str; 3] = ["SEQUENCE", "VIEW", "FILE FORMAT"];
+const WRITTEN: [&str; 8] = [
+    "SEQUENCE",
+    "VIEW",
+    "FILE FORMAT",
+    "FUNCTION",
+    "PROCEDURE",
+    "STREAM",
+    "PIPE",
+    "TASK",
+];
 
 /// Snowflake's types of object that `GET_DDL` knows and snowmock can't write.
 const UNSUPPORTED: &[&str] = &[
@@ -142,16 +153,11 @@ const UNSUPPORTED: &[&str] = &[
     "DBT PROJECT",
     "DYNAMIC_TABLE",
     "EVENT_TABLE",
-    "FUNCTION",
     "INTEGRATION",
-    "PIPE",
     "POLICY",
-    "PROCEDURE",
     "SEMANTIC_VIEW",
-    "STREAM",
     "STREAMLIT",
     "TAG",
-    "TASK",
     "WAREHOUSE",
 ];
 
@@ -162,15 +168,44 @@ impl CatalogExec<'_> {
         if UNSUPPORTED.contains(&kind.as_str()) {
             return Err(SfError::not_supported(format!("GET_DDL of a {kind}")));
         }
+        // A stage that is there is refused like a type that there isn't
+        // (recorded 2026-12-27).
+        let invalid = || {
+            SfError::new(
+                "002030",
+                "42601",
+                format!("SQL compilation error:\nInvalid object type: '{kind}'"),
+            )
+        };
+        if kind == "STAGE" {
+            let parts = parse_name(name).unwrap_or_default();
+            if parts.is_empty() || parts.len() > 3 {
+                return Err(does_not_exist("Stage", name));
+            }
+            let (d, s, n) = self.resolve_table(&snowmock_sql::ObjName(parts), "GET_DDL")?;
+            return Err(match self.object_of("STAGE", (&d, &s, &n))? {
+                Some(_) => invalid(),
+                None => does_not_exist("Stage", &format!("{d}.{s}.{n}")),
+            });
+        }
         if !matches!(
             kind.as_str(),
-            "TABLE" | "VIEW" | "SCHEMA" | "DATABASE" | "SEQUENCE" | "FILE_FORMAT"
+            "TABLE"
+                | "VIEW"
+                | "SCHEMA"
+                | "DATABASE"
+                | "SEQUENCE"
+                | "FILE_FORMAT"
+                | "FUNCTION"
+                | "PROCEDURE"
+                | "STREAM"
+                | "PIPE"
+                | "TASK"
         ) {
-            return Err(SfError::new(
-                "001044",
-                "42P13",
-                format!("SQL compilation error:\nInvalid object type: '{kind}'"),
-            ));
+            return Err(invalid());
+        }
+        if matches!(kind.as_str(), "FUNCTION" | "PROCEDURE") {
+            return self.routine_ddl_of(&kind, name, full);
         }
         let parts = parse_name(name).unwrap_or_default();
         let missing = |what: &str| does_not_exist(what, name);
@@ -203,6 +238,18 @@ impl CatalogExec<'_> {
                     "FILE_FORMAT" => match self.object_of("FILE FORMAT", at)? {
                         Some(o) => file_format_ddl(&o, full),
                         None => Err(does_not_exist("File format", &shown)),
+                    },
+                    "STREAM" => match self.object_of("STREAM", at)? {
+                        Some(o) => stream_ddl(&o, full),
+                        None => Err(does_not_exist("Stream", &shown)),
+                    },
+                    "TASK" => match self.object_of("TASK", at)? {
+                        Some(o) => task_ddl(&o, full),
+                        None => Err(does_not_exist("Task", &shown)),
+                    },
+                    "PIPE" => match self.object_of("PIPE", at)? {
+                        Some(o) => pipe_ddl(&o, full),
+                        None => Err(does_not_exist("Pipe", &shown)),
                     },
                     // Either word finds a table or a view.
                     other => {
@@ -264,8 +311,9 @@ impl CatalogExec<'_> {
         Ok(header + &schemas.join("\n"))
     }
 
-    /// Its sequences, tables, views and file formats, each by name, the
-    /// temporary tables before the others. A stage is no part of it.
+    /// Its sequences, tables, views, file formats, functions, procedures,
+    /// streams, pipes and tasks, each by name, the temporary tables before the
+    /// others. A stage is no part of it.
     fn schema_ddl(&mut self, database: &str, name: &str, full: bool) -> SfResult<String> {
         let shown = format!("{database}.{name}");
         let Some(schema) = self.store.schema(database, name)? else {
@@ -325,6 +373,24 @@ impl CatalogExec<'_> {
             out.push('\n');
             out.push_str(&file_format_ddl(format, full)?);
         }
+        // Those that are written by name; overloads by their argument types.
+        for kind in ["FUNCTION", "PROCEDURE", "STREAM", "PIPE", "TASK"] {
+            let mut objects = self.store.objects(kind, Some(database), Some(name))?;
+            objects.sort_by(|a, b| {
+                let key = |o: &CatalogObject| (o.key.name.clone(), o.key.signature.clone());
+                key(a).cmp(&key(b))
+            });
+            for object in &objects {
+                let ddl = match kind {
+                    "STREAM" => stream_ddl(object, full)?,
+                    "PIPE" => pipe_ddl(object, full)?,
+                    "TASK" => task_ddl(object, full)?,
+                    _ => routine_ddl(object, full)?,
+                };
+                out.push('\n');
+                out.push_str(&ddl);
+            }
+        }
         Ok(out)
     }
 
@@ -347,7 +413,11 @@ impl CatalogExec<'_> {
             ident(&table.name)
         };
         let cluster = table.settings.cluster_by.as_deref().map(|key| {
-            let listed = key.get(..6).filter(|w| w.eq_ignore_ascii_case("LINEAR"));
+            // The word that snowmock added itself isn't written.
+            let added = !table.settings.linear_written;
+            let listed = key
+                .get(..6)
+                .filter(|w| added && w.eq_ignore_ascii_case("LINEAR"));
             format!(" cluster by {}", &key[listed.map_or(0, str::len)..])
         });
         let mut lines: Vec<String> = table.columns.iter().map(column_ddl).collect();
@@ -441,7 +511,7 @@ impl CatalogExec<'_> {
 }
 
 /// A full name with every part in quotes.
-fn quoted(parts: &[&str]) -> String {
+pub(crate) fn quoted(parts: &[&str]) -> String {
     let parts: Vec<String> = parts
         .iter()
         .map(|p| format!("\"{}\"", p.replace('"', "\"\"")))
@@ -592,7 +662,7 @@ const JSON: &[(&str, Written, &str)] = &[
 
 /// A list of strings as the catalog keeps it, `('a', 'b')`, with the strings
 /// as `GET_DDL` writes them. `None` when a quote inside one makes it unclear.
-fn list(stored: &str) -> Option<String> {
+pub(crate) fn list(stored: &str) -> Option<String> {
     let mut rest = stored.trim().strip_prefix('(')?.trim_start();
     let mut items = Vec::new();
     while rest != ")" {

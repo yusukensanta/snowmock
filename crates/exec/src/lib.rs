@@ -116,6 +116,8 @@ mod sequence;
 mod session_formats;
 mod set_cells;
 mod set_numbers;
+mod set_subqueries;
+mod set_types;
 mod shift;
 mod sign;
 mod sized;
@@ -139,6 +141,7 @@ mod type_of;
 mod typed_texts;
 mod typing;
 mod tz_compare;
+mod tz_sets;
 mod ungrouped;
 mod unions;
 mod unique_keys;
@@ -192,6 +195,7 @@ use tokio::runtime::Handle;
 
 pub use assign::{Refused, Target, refused};
 pub use block_function::BlockFunctions;
+pub use detect::is_far_timestamp;
 pub use held::{HeldColumn, HeldTable};
 pub use insert_multi::{HeldRows, IntoTarget, IntoWritten};
 pub use merge::{Merge, MergeAction, Merged};
@@ -929,6 +933,8 @@ fn optimizer_rules(time_zone: &str) -> Vec<Arc<dyn OptimizerRule + Send + Sync>>
     )));
     // Last, since `guard` replaces `push_down_filter` and would drop this one's wrapper.
     let mut rules = unique_keys::optimizer_rules(grand_totals::optimizer_rules(rules));
+    // After the engine has dropped from its projections what nothing reads.
+    rules.push(Arc::new(variant::unread::LeaveOutUnread));
     // Before the engine takes a `BETWEEN` apart, or moves a condition before its guard.
     rules.insert(0, Arc::new(lazy::KeepBetween));
     rules.insert(1, Arc::new(chains::KeepChains));
@@ -1333,31 +1339,19 @@ async fn plan(
         .read()
         .execution_props()
         .query_execution_start_time;
-    let parse = async |sql: &str| {
-        let mut planned = match order_by_all::sql(ctx, sql).await {
-            Err(e) => variant::plan_again(ctx, sql, e).await,
-            planned => planned,
-        };
-        // One column only: Snowflake types the columns together, so with two
-        // the types could depend on which one the engine refused first (#750).
-        if let Err(error) = &planned
-            && let Some(next) = recursive_retry::rewritten(sql, error)
-            && let Ok(retried) = ctx.sql(&next).await
-        {
-            planned = Ok(retried);
-        }
-        planned.map(DataFrame::into_parts)
-    };
     // The types of the columns of `VALUES` lists are only known once they have
     // been planned ([`list_cells`]).
     let mut first = true;
+    let mut retyped = set_types::SetTypes::new(sql);
+    // The error of the statement's own text, if it had one.
+    let mut failed = None;
     // The text with the branches of its set operations marked, once it is known
     // to need that ([`set_cells`]).
     let mut marked: Option<String> = None;
     // Whether the plan without marks is the one to take.
     let mut given_up = false;
     let (mut state, plan) = loop {
-        let parsed = parse(marked.as_deref().unwrap_or(sql)).await;
+        let parsed = set_types::parsed(ctx, marked.as_deref().unwrap_or(&retyped.text)).await;
         // Each time there are more of them, until all are known: a list is
         // planned before what reads it.
         if list_cells::learn(ctx).map_err(|e| engine_error(&e))? {
@@ -1368,7 +1362,16 @@ async fn plan(
             given_up = true;
             continue;
         }
-        let (state, plan) = parsed.map_err(|e| engine_error(&e))?;
+        if let Err(error) = &parsed
+            && retyped.untouched()
+        {
+            failed = Some(engine_error(error));
+            if retyped.after_error(ctx).await {
+                continue;
+            }
+        }
+        let (state, plan) =
+            parsed.map_err(|e| failed.take().unwrap_or_else(|| engine_error(&e)))?;
         let (plan, columns) =
             list_cells::typed(ctx, plan, columns, &time.formats).map_err(|e| engine_error(&e))?;
         // Some widths are only seen in the plan.
@@ -1376,7 +1379,11 @@ async fn plan(
             first = false;
             continue;
         }
-        if set_cells::again(ctx, &plan, sql, &mut marked, &mut given_up)
+        // The numbers of the marks hold for one text, so it is settled first.
+        if marked.is_none() && retyped.after_plan(&plan).map_err(|e| engine_error(&e))? {
+            continue;
+        }
+        if set_cells::again(ctx, &plan, &retyped.text, &mut marked, &mut given_up)
             .map_err(|e| engine_error(&e))?
         {
             continue;
@@ -1391,9 +1398,10 @@ async fn plan(
         .and_then(stored_paths::mark)
         .and_then(|p| variant::rewrite(p, &time.time_zone))
         .and_then(count_tuples::rewrite)
-        .and_then(typed_texts::rewrite)
+        .and_then(|p| typed_texts::rewrite(p, &time.time_zone))
         .and_then(tuple_in::rewrite)
         .and_then(shift::rewrite)
+        .and_then(|p| tz_sets::rewrite(p, &time.time_zone))
         .and_then(format_funcs::from_numbers)
         .and_then(format_funcs::with_scales)
         .and_then(literal::with_lengths)
@@ -1456,6 +1464,9 @@ impl Plan {
             return Err(SfError::not_supported(
                 "a LATERAL with DISTINCT or GROUP BY whose condition on the outer row is not an =",
             ));
+        }
+        if correlated::refused_in_the_outer_row(df.logical_plan()) {
+            return Err(correlated::unsupported());
         }
         let refused = correlated::is_refused(df.logical_plan());
         let root = df.create_physical_plan().await;

@@ -53,6 +53,8 @@ pub(crate) fn keep_cluster_linear(compiled: &mut Compiled, sql: &str) {
                 && let Some(text) = crate::cluster::written(sql)
             {
                 key.text = text;
+                // This is called for a statement that wrote it.
+                key.linear_written = true;
             }
         }
         _ => {}
@@ -337,7 +339,8 @@ fn column(def: &sqlparser::ast::ColumnDef) -> SfResult<ColumnDef> {
 }
 
 fn table_kind(ct: &CreateTable) -> TableKind {
-    if ct.temporary {
+    // `VOLATILE` is another word for it (recorded 2026-12-27).
+    if ct.temporary || ct.volatile {
         TableKind::Temporary
     } else if ct.transient {
         TableKind::Transient
@@ -361,14 +364,12 @@ fn reject_table_clauses(ct: &CreateTable, form: &str) -> SfResult<()> {
         "STORAGE LIFECYCLE POLICY"
     } else if ct.default_ddl_collation.is_some() {
         "DEFAULT_DDL_COLLATION"
-    } else if ct.change_tracking.is_some() {
+    } else if ct.change_tracking == Some(true) {
         "CHANGE_TRACKING"
     } else if ct.max_data_extension_time_in_days.is_some() {
         "MAX_DATA_EXTENSION_TIME_IN_DAYS"
-    } else if ct.enable_schema_evolution.is_some() {
+    } else if ct.enable_schema_evolution == Some(true) {
         "ENABLE_SCHEMA_EVOLUTION"
-    } else if ct.volatile {
-        "VOLATILE"
     } else if has_other_options(ct) {
         "table options other than COMMENT"
     } else {
@@ -805,6 +806,7 @@ fn create_table(
     names: &[String],
     keys: &Written,
 ) -> SfResult<Compiled> {
+    crate::unkept::table(ct, has_other_options(ct))?;
     if let Some(source) = &ct.clone {
         return create_table_clone(ct, source);
     }
@@ -910,6 +912,7 @@ fn added_column(def: &sqlparser::ast::ColumnDef) -> SfResult<ColumnDef> {
 
 /// `ALTER TABLE` with one action, which can name several columns.
 fn alter_table(alter: &AlterTable, written: &Written) -> SfResult<Compiled> {
+    crate::unkept::alter_table(alter)?;
     let mut changes = Vec::new();
     let mut dropped = BTreeSet::new();
     for op in &alter.operations {
@@ -917,8 +920,10 @@ fn alter_table(alter: &AlterTable, written: &Written) -> SfResult<Compiled> {
             AlterTableOperation::DropColumn {
                 column_names,
                 if_exists,
-                ..
+                drop_behavior,
+                has_column_keyword: _,
             } => {
+                crate::unkept::restrict(*drop_behavior)?;
                 for (i, name) in column_names.iter().enumerate() {
                     // A column that is named twice is dropped once, and each
                     // name has its own `IF EXISTS` (recorded).
@@ -936,8 +941,13 @@ fn alter_table(alter: &AlterTable, written: &Written) -> SfResult<Compiled> {
             AlterTableOperation::AddColumn {
                 column_def,
                 if_not_exists,
-                ..
+                column_keyword: _,
+                column_position,
             } => {
+                crate::unkept::refuse(
+                    "ALTER TABLE ... ADD COLUMN",
+                    &[("FIRST or AFTER", column_position.is_some())],
+                )?;
                 let column = added_column(column_def)?;
                 let mut keys = inline_constraints(column_def, &column.name, written)?;
                 drop_unique_of_primary(&mut keys);
@@ -954,9 +964,15 @@ fn alter_table(alter: &AlterTable, written: &Written) -> SfResult<Compiled> {
             AlterTableOperation::DropConstraint {
                 name,
                 if_exists: false,
-                ..
-            } => TableChange::DropConstraint(Some(canon(name))),
-            AlterTableOperation::DropPrimaryKey { .. } => TableChange::DropConstraint(None),
+                drop_behavior,
+            } => {
+                crate::unkept::restrict(*drop_behavior)?;
+                TableChange::DropConstraint(Some(canon(name)))
+            }
+            AlterTableOperation::DropPrimaryKey { drop_behavior } => {
+                crate::unkept::restrict(*drop_behavior)?;
+                TableChange::DropConstraint(None)
+            }
             AlterTableOperation::RenameTable { table_name } => {
                 let (RenameTableNameKind::To(n) | RenameTableNameKind::As(n)) = table_name;
                 TableChange::RenameTo(obj_name(n, 3)?)
@@ -1001,6 +1017,7 @@ pub(crate) fn compile(
 ) -> Option<SfResult<Compiled>> {
     Some(match stmt {
         Statement::CreateDatabase {
+            data_retention_time_in_days,
             db_name,
             if_not_exists,
             or_replace,
@@ -1012,28 +1029,34 @@ pub(crate) fn compile(
             if clone.is_some() {
                 return Some(Err(SfError::not_supported("CREATE DATABASE ... CLONE")));
             }
-            mode(*or_replace, *if_not_exists).and_then(|mode| {
-                Ok(Compiled::CreateDatabase {
-                    name: obj_name(db_name, 1)?,
-                    mode,
-                    transient: *transient,
-                    comment: comment.clone(),
+            crate::unkept::database(stmt)
+                .and(mode(*or_replace, *if_not_exists))
+                .and_then(|mode| {
+                    Ok(Compiled::CreateDatabase {
+                        name: obj_name(db_name, 1)?,
+                        mode,
+                        transient: *transient,
+                        comment: comment.clone(),
+                        retention_days: *data_retention_time_in_days,
+                    })
                 })
-            })
         }
         Statement::CreateSchema {
             schema_name,
             or_replace,
             if_not_exists,
             ..
-        } => mode(*or_replace, *if_not_exists).and_then(|mode| {
-            Ok(Compiled::CreateSchema {
-                name: self::schema_name(schema_name)?,
-                mode,
-                transient: false,
-                comment: None,
-            })
-        }),
+        } => crate::unkept::schema(stmt)
+            .and_then(|()| mode(*or_replace, *if_not_exists))
+            .and_then(|mode| {
+                Ok(Compiled::CreateSchema {
+                    name: self::schema_name(schema_name)?,
+                    mode,
+                    transient: false,
+                    comment: None,
+                    retention_days: None,
+                })
+            }),
         Statement::CreateTable(ct) => create_table(ct, sql, ctas_names, keys)
             .map(|compiled| with_options(ct, sql, compiled))
             .and_then(|compiled| copying_grants(ct, compiled)),

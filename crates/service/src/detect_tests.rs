@@ -385,3 +385,79 @@ fn a_number_is_no_date_in_a_values_list() {
         rows(&s, &format!("insert into c (d) values {values}")).unwrap();
     }
 }
+
+/// Snowflake takes the years 0 to 9999. "Not recognized" would send the user to
+/// look for a wrong format (#973).
+#[test]
+fn a_timestamp_too_far_for_the_engine_names_the_range() {
+    let s = session();
+    for sql in [
+        "create table far (x varchar, d date, v variant)",
+        "insert into far select '9999-12-31', '9999-12-31', parse_json('\"9999-12-31\"')",
+        "create table ntz (a timestamp_ntz)",
+        "create table ltz (a timestamp_ltz)",
+        "create table tz (a timestamp_tz)",
+    ] {
+        rows(&s, sql).unwrap();
+    }
+    let fails = |sql: &str| {
+        let e = rows(&s, sql).unwrap_err();
+        assert_eq!(e.code, "SNOWMOCK-0001", "{sql}: {}", e.message);
+        assert!(
+            e.message.contains("outside 1677-09-21 to 2262-04-11"),
+            "{sql}: {}",
+            e.message
+        );
+        e.message
+    };
+    for ty in ["ntz", "ltz", "tz"] {
+        for source in [
+            "values ('9999-12-31')",
+            "values ('2024-01-01'), ('9999-12-31')",
+            "select '9999-12-31'",
+            "select x from far",
+            "values ('9999-12-31'::date)",
+            "select d from far",
+            "select v from far",
+        ] {
+            let message = fails(&format!("insert into {ty} {source}"));
+            // A cast before the column has it doesn't know the text.
+            let named = message.contains("the timestamp '9999-12-31', ");
+            assert!(
+                named || source.contains("::date") || source.contains(" d "),
+                "{message}"
+            );
+        }
+        fails(&format!("insert into {ty} values ('0001-01-01')"));
+        fails(&format!(
+            "merge into {ty} using far on false when not matched then insert values (far.x)"
+        ));
+        fails(&format!("select '9999-12-31'::timestamp_{ty}"));
+        fails(&format!("select x::timestamp_{ty} from far"));
+        fails(&format!("select v::timestamp_{ty} from far"));
+        fails(&format!("select to_timestamp_{ty}('9999-12-31')"));
+        fails(&format!("select to_timestamp_{ty}('9999', 'YYYY')"));
+        let sql = format!("select try_cast('9999-12-31' as timestamp_{ty})");
+        assert_eq!(rows(&s, &sql).unwrap(), ["NULL"]);
+        // The first value that fails says why.
+        let sql = format!("insert into {ty} values ('nope'), ('9999-12-31')");
+        assert_eq!(rows(&s, &sql).unwrap_err().code, "100035");
+    }
+    // A `TIMESTAMP_TZ` column says that of the far value.
+    for ty in ["ntz", "ltz"] {
+        // Snowflake's error for a list of dates comes first.
+        let sql = format!("insert into {ty} values ('2024-01-01'::date), ('9999-12-31'), ('nope')");
+        assert_eq!(rows(&s, &sql).unwrap_err().code, "100040");
+    }
+    rows(
+        &s,
+        "alter session set timestamp_input_format = 'DD.MM.YYYY'",
+    )
+    .unwrap();
+    for ty in ["ntz", "ltz", "tz"] {
+        let message = fails(&format!("insert into {ty} values ('31.12.9999')"));
+        assert!(message.contains("'31.12.9999'"), "{message}");
+        let sql = format!("insert into {ty} values ('9999-12-31')");
+        assert_eq!(rows(&s, &sql).unwrap_err().code, "100035");
+    }
+}

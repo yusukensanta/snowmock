@@ -97,6 +97,7 @@ fn seed(store: &dyn MetadataStore) {
         owner: "PUBLIC".into(),
         comment: None,
         transient: false,
+        retention_days: None,
     };
     store.create_database(database, CreateMode::Fail).unwrap();
     let schema = Schema {
@@ -106,6 +107,7 @@ fn seed(store: &dyn MetadataStore) {
         owner: "PUBLIC".into(),
         comment: None,
         transient: false,
+        retention_days: None,
     };
     store.create_schema(schema, CreateMode::Fail).unwrap();
     for (kind, name, signature, definition) in ROWS {

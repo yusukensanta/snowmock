@@ -289,7 +289,6 @@ begin select 2 as outside; let r varchar; call h5() into r; return (select max($
 => [[1]] NUMBER(1,0)
 with w1 as procedure (a int) returns int language sql as 'begin return a * 3; end' call w1(4)
 => [[12]] NUMBER(38,0)
-snowmock: ERR 1003 42000 SQL compilation error:\nsyntax error: sql parser error: Expected: (, found: procedure at Line: 1, Column: 12
 create or replace procedure h6(a variant, b array, c object, d timestamp_ntz, e boolean, f binary, g float) returns varchar language sql as 'begin return typeof(a) || b[0] || c:k || d || e || g; end'
 => ok
 call h6('x'::variant, [1], {'k': 2}, '2024-01-02 03:04:05', true, to_binary('ab'), 1.5)
@@ -493,6 +492,92 @@ call h8x()
 => [["VERIFY_UDF"]] VARCHAR(134217728)
 call h2x()
 => ERR 2141 42601 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 6 : SQL compilation error:\nUnknown user-defined function DB.PUBLIC.P.
-snowmock: ERR SNOWMOCK-0001 0A000 a name without its schema (db..name) in a block of Snowflake Scripting is not supported by snowmock yet
 call h5x(true, true)
 => ERR 2139 02000 SQL compilation error:\nUnknown function H5X.
+
+-- `CALL IDENTIFIER(…)` and `CALL db..p()`, recorded 2026-12-27.
+create or replace procedure d.public.cid(x int) returns int as 'begin return x + 1; end'
+=> ok
+call identifier('d.public.cid')(1)
+=> [[2]] NUMBER(38,0)
+call identifier('d.public.cid')(x => 4)
+=> [[5]] NUMBER(38,0)
+call identifier('d..cid')(1)
+=> [[2]] NUMBER(38,0)
+call d..cid(1)
+=> [[2]] NUMBER(38,0)
+declare n varchar default 'd.public.cid'; t int; u int; begin call identifier(:n)(1) into :t; call identifier(:n)(:t) into :u; call d..cid(:u) into :t; return t; end
+=> [[4]] NUMBER(38,0)
+declare n varchar; t int; begin call identifier(:n)(1) into :t; return t; end
+=> ERR 2139 02000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 32 : SQL compilation error:\nUnknown function "n".
+declare n int default 5; t int; begin call identifier(:n)(1) into :t; return t; end
+=> ERR 2 0A000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 38 : Unsupported feature 'Bind by Object ID'.
+declare n varchar default ''; t int; begin call identifier(:n)(1) into :t; return t; end
+=> ERR 904 42000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 43 : SQL compilation error: error line 1 at position 16\ninvalid identifier ''
+declare t int; begin call identifier(d.public.cid)(1) into :t; return t; end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 50 unexpected '('.\nsyntax error line 1 at position 63 unexpected 'return'.
+snowmock: ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 37 unexpected 'd'.
+
+-- `WITH … AS PROCEDURE … CALL`, recorded 2026-12-27.
+with p as procedure (x int) returns int language sql as 'begin return x * 2; end' call p(x => 4)
+=> [[8]] NUMBER(38,0)
+with p as procedure () returns int as 'begin return 1; end', p as procedure () returns int as 'begin return 2; end' call p()
+=> [[1]] NUMBER(38,0)
+with t as (select 5 a), p as procedure (x int) returns int language sql as 'begin return x; end' call p((select a from t))
+=> [[5]] NUMBER(38,0)
+with p as procedure () returns int language sql as $$ begin let n int := (select 1); return n; end $$, t as (select 1) call p()
+=> [[1]] NUMBER(38,0)
+with p as procedure () returns table () language sql as $$ declare r resultset; begin r := (select 1 as a, 'x' as b); return table(r); end $$ call p()
+=> [[1,"x"]] NUMBER(1,0), VARCHAR(1)
+with p as procedure (x int, y int default 5) returns int language sql as 'begin return x + y; end' call p(1, 2)
+=> [[3]] NUMBER(38,0)
+with p as procedure (x int, y int default 5) returns int language sql as 'begin return 1; end' call p(1)
+=> ERR 938 22023 SQL compilation error: error line 0 at position -1\nnot enough arguments for function [P(1)], expected 2, got 1
+with p as procedure () returns int language sql execute as caller as 'begin return 1; end' call p()
+=> [[1]] NUMBER(38,0)
+with p as procedure () returns int language sql execute as owner as 'begin return 1; end' call p()
+=> ERR 90274 42601 Anonymous procedures are callers rights only. Explicitly setting this property is not needed.
+with p (a) as procedure () returns int language sql as 'begin return 1; end' call p()
+=> ERR 90275 42601 Column aliases are not allowed for anonymous function/procedure blocks.
+with p as procedure (x int) returns int language sql strict as 'begin return 1; end' call p(null)
+=> ERR 100072 22000 NULL result in a non-nullable column
+with p as procedure () returns int language sql as 'begin return 1; end' call q()
+=> ERR 2139 02000 SQL compilation error:\nUnknown function Q.
+with p as procedure () returns int language sql as 'begin return 1; end' call d.public.p()
+=> ERR 2141 42601 SQL compilation error:\nUnknown user-defined function D.PUBLIC.P.
+with t as (select 1) call p()
+=> ERR 2139 02000 SQL compilation error:\nUnknown function P.
+declare t int; begin with p as procedure () returns int language sql as 'begin return 7; end' call p() into :t; return t; end
+=> [[7]] NUMBER(38,0)
+with p as procedure (x int) returns int language sql as 'begin return 1; end' call p(1, 2)
+=> ERR 939 22023 SQL compilation error: error line 0 at position -1\ntoo many arguments for function [P(1, 2)] expected 1, got 2
+with p as procedure (x int) returns int language sql as 'begin return 1; end' call p(y => 1)
+=> ERR 944 42601 SQL compilation error: error line 0 at position -1\nnamed arguments [Y] do not match any signature for function P
+with p as procedure (x date) returns int language sql as 'begin return 1; end' call p(1)
+=> ERR 1044 42P13 SQL compilation error: error line 0 at position -1\nInvalid argument types for function 'P': (NUMBER(1,0))
+declare r resultset; begin r := (with p as procedure () returns table () language sql as 'begin let q resultset := (select 1 as a); return table(q); end' call p()); return table(r); end
+=> [[1]] NUMBER(1,0)
+
+-- A table by a text or a variable: `FROM TABLE(…)`, recorded 2026-12-27.
+create or replace table d.public.nt (a int)
+=> ok
+insert into d.public.nt values (1)
+=> [[1]] NUMBER(19,0)
+select count(*) from table('d.public.nt')
+=> [[1]] NUMBER(18,0)
+select count(*) from table($$d.public.nt$$)
+=> [[1]] NUMBER(18,0)
+select count(*) from table('nosuch')
+=> ERR 2003 42S02 SQL compilation error:\nObject 'NOSUCH' does not exist or not authorized.
+declare t int; n varchar default 'd.public.nt'; begin select count(*) into :t from table(:n), table(:n) b; return t; end
+=> [[1]] NUMBER(38,0)
+declare n varchar default 'd.public.nt'; begin let i int default (select count(*) from table(:n)); return i; end
+=> [[1]] NUMBER(38,0)
+declare n varchar default 'd.public.nt'; r resultset; begin r := (select * from table(:n) x where x.a > 0); return table(r); end
+=> [[1]] NUMBER(38,0)
+declare n varchar default '"D".public."NT"'; t int; begin select count(*) into :t from table(:n); return t; end
+=> [[1]] NUMBER(38,0)
+declare n varchar default 'd.public.nt'; c cursor for select count(*) as c from table(?); begin open c using (n); for r in c do return r.c; end for; end
+=> [[1]] NUMBER(18,0)
+declare n varchar default 'd.public.nt'; t int; begin delete from d.public.nt using table(:n) s where false; return 'ok'; end
+=> [["ok"]] VARCHAR(134217728)

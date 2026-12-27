@@ -34,6 +34,10 @@ pub const HANDLER: &str = "snowmock.handler";
 pub const RUNTIME_VERSION: &str = "snowmock.runtime_version";
 /// `PACKAGES = ('...', ...)`, as written.
 pub const PACKAGES: &str = "snowmock.packages";
+/// The first clause that none of these facts is kept of, so that `GET_DDL`
+/// would leave it out; empty when there is none. An older version kept no
+/// answer.
+pub const UNWRITTEN: &str = "snowmock.unwritten";
 
 /// An argument of a function or procedure as its `CREATE` statement has it.
 #[derive(Debug, Clone, PartialEq, Eq)]

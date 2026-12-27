@@ -21,7 +21,7 @@ use snowmock_core::types::{MAX_BINARY_LENGTH, MAX_VARCHAR_LENGTH};
 use snowmock_core::{Ident, SfError, SfResult, SfType, Value};
 use snowmock_exec::{
     ColumnSpec, Inserted, Planning, Refused, ResultColumn, ScanStats, StatementTime, TableInput,
-    Target, stack_for,
+    Target, is_far_timestamp, stack_for,
 };
 use snowmock_sql::{
     BindLiteral, Compiled, ContextFunction, ObjName, SessionCalls, SqlQuery, VariableRef, is_large,
@@ -75,8 +75,34 @@ fn literal(value: Value) -> SfResult<BindLiteral> {
     })
 }
 
+/// Makes every `FLOAT` zero in `values` the first of them, sign and all.
+fn first_zero_for_all(values: &mut [Value]) {
+    let is_zero = |value: &Value| matches!(value, Value::Float(f) if f.abs() <= 0.0);
+    let Some(first) = values.iter().find(|v| is_zero(v)).cloned() else {
+        return;
+    };
+    for value in values.iter_mut().filter(|v| is_zero(v)) {
+        value.clone_from(&first);
+    }
+}
+
+/// Whether two values of the data give one column: equal ones, `NaN` and `NaN`,
+/// the two zeros, and timestamps of one instant.
+fn one_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Float(a), Value::Float(b)) => {
+            a.is_nan() && b.is_nan() || a.partial_cmp(b) == Some(std::cmp::Ordering::Equal)
+        }
+        (Value::TimestampTz { nanos: a, .. }, Value::TimestampTz { nanos: b, .. }) => a == b,
+        _ => a == b,
+    }
+}
+
 /// The order of the values of a `PIVOT` over a subquery without `ORDER BY`:
 /// ascending, NULL last.
+// One arm for each type reads better than one for the types that happen to
+// hold the same integer.
+#[allow(clippy::match_same_arms)]
 fn pivot_order(a: &Value, b: &Value) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     match (a, b) {
@@ -87,6 +113,23 @@ fn pivot_order(a: &Value, b: &Value) -> std::cmp::Ordering {
         (Value::Text(a), Value::Text(b)) => a.cmp(b),
         (Value::Date(a), Value::Date(b)) => a.cmp(b),
         (Value::Boolean(a), Value::Boolean(b)) => a.cmp(b),
+        // `NaN` is the largest.
+        (Value::Float(a), Value::Float(b)) => a.total_cmp(b),
+        (Value::Time(a), Value::Time(b)) => a.cmp(b),
+        (Value::TimestampNtz(a), Value::TimestampNtz(b))
+        | (Value::TimestampLtz(a), Value::TimestampLtz(b)) => a.cmp(b),
+        // Of one instant the smallest offset first, which `ANY` keeps too.
+        (
+            Value::TimestampTz {
+                nanos: a,
+                offset_minutes: first,
+            },
+            Value::TimestampTz {
+                nanos: b,
+                offset_minutes: second,
+            },
+        ) => (a, first).cmp(&(b, second)),
+        (Value::Binary(a), Value::Binary(b)) => a.cmp(b),
         _ => Ordering::Equal,
     }
 }
@@ -102,9 +145,18 @@ fn bind_literal(bind: &Bind, row: Option<usize>) -> SfResult<BindLiteral> {
     };
     let (ty, v) = bind.convert(value.as_deref())?;
     match ty {
-        SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. } => {
-            crate::variables::typed_literal(ty, &v)
-        }
+        // The cast of a value (see `literal`): with a length, the engine refuses the rows
+        // of an array that has both.
+        SfType::Binary { .. } if v == Value::Null => Ok(BindLiteral::Cast {
+            text: None,
+            ty: "BINARY".to_string(),
+        }),
+        SfType::Date
+        | SfType::Time { .. }
+        | SfType::Binary { .. }
+        | SfType::TimestampNtz { .. }
+        | SfType::TimestampLtz { .. }
+        | SfType::TimestampTz { .. } => crate::variables::typed_literal(ty, &v),
         _ => literal(v),
     }
 }
@@ -477,14 +529,11 @@ impl CatalogExec<'_> {
             }
             // A semi-structured value is a string here, which wouldn't be named so.
             let plain = |column: &ResultColumn| {
-                !matches!(
-                    column.ty,
-                    SfType::Variant | SfType::Object | SfType::Array | SfType::Binary { .. }
-                )
+                !matches!(column.ty, SfType::Variant | SfType::Object | SfType::Array)
             };
             if !result.columns.iter().all(plain) {
                 return Err(SfError::not_supported(
-                    "PIVOT over ANY or a subquery of semi-structured or binary values",
+                    "PIVOT over ANY or a subquery of semi-structured values",
                 ));
             }
             let mut found: Vec<Value> = result
@@ -493,8 +542,11 @@ impl CatalogExec<'_> {
                 .filter_map(|mut r| r.pop())
                 .collect();
             if !values.ordered {
+                // The column of a zero is named by the first one (recorded
+                // 2026-12-27), which the sort would put behind a -0.0.
+                first_zero_for_all(&mut found);
                 found.sort_by(pivot_order);
-                found.dedup();
+                found.dedup_by(|a, b| one_value(a, b));
             }
             filled = Some(on_stack(depth, || current.with_pivot_values(&found))??);
         }
@@ -1377,7 +1429,8 @@ impl CatalogExec<'_> {
                 match insert(typed, positions, tables) {
                     Err(own)
                         if matches!(own.code.as_str(), "002023" | "001010")
-                            || (is_conversion(&error) && is_conversion(&own)) =>
+                            || ((is_conversion(&error) || is_far_timestamp(&error))
+                                && is_conversion(&own)) =>
                     {
                         own
                     }

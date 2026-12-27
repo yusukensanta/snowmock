@@ -11,8 +11,8 @@ use std::ops::ControlFlow;
 use crate::walk::VisitMut;
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
-    Expr, Query, SetExpr, Statement, TableFactor, TableSample, TableSampleKind, TableSampleMethod,
-    Value, VisitorMut,
+    Expr, Ident, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement,
+    TableFactor, TableSample, TableSampleKind, TableSampleMethod, Value, VisitorMut,
 };
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;
@@ -211,6 +211,90 @@ fn sampled(factor: TableFactor, sample: &Sample) -> SfResult<Query> {
     Ok(*query)
 }
 
+/// The name of two or more parts that the only table of `query` is written
+/// with, if it is sampled and has no alias.
+///
+/// The subquery in its place is known by the last part only, so longer names of
+/// its columns are shortened. With any other table in the query, the short name
+/// could mean that one instead.
+fn only_table(query: &Query) -> Option<Vec<String>> {
+    #[derive(Default)]
+    struct Tables {
+        count: usize,
+        sampled: Option<Vec<String>>,
+    }
+    impl sqlparser::ast::Visitor for Tables {
+        type Break = ();
+
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+            self.count += 1;
+            if let TableFactor::Table {
+                name,
+                alias: None,
+                sample: Some(_),
+                ..
+            } = factor
+            {
+                let parts = name.0.iter();
+                self.sampled = parts
+                    .map(|part| part.as_ident().map(|id| id.value.clone()))
+                    .collect();
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut tables = Tables::default();
+    let _ = crate::walk::Visit::visit(query, &mut tables);
+    let alone = tables.count == 1;
+    tables.sampled.filter(|parts| alone && parts.len() > 1)
+}
+
+/// Whether `qualifier` is two or more of the last parts of `table`.
+fn names(table: &[String], qualifier: &[Ident]) -> bool {
+    qualifier.len() > 1
+        && qualifier.len() <= table.len()
+        && table[table.len() - qualifier.len()..]
+            .iter()
+            .eq(qualifier.iter().map(|id| &id.value))
+}
+
+/// Writes `schema.table.column` and `schema.table.*` of the table as
+/// `table.column` and `table.*`.
+struct Shorten(Vec<String>);
+
+impl VisitorMut for Shorten {
+    type Break = ();
+
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if let Expr::CompoundIdentifier(ids) = expr
+            && let Some((_, qualifier)) = ids.split_last()
+            && names(&self.0, qualifier)
+        {
+            ids.drain(..ids.len() - 2);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+        for item in &mut select.projection {
+            if let SelectItem::QualifiedWildcard(
+                SelectItemQualifiedWildcardKind::ObjectName(name),
+                _,
+            ) = item
+                && let Some(ids) = name
+                    .0
+                    .iter()
+                    .map(|part| part.as_ident().cloned())
+                    .collect::<Option<Vec<_>>>()
+                && names(&self.0, &ids)
+            {
+                name.0.drain(..name.0.len() - 1);
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 struct Rewrite<'a> {
     /// The names of the statement's `WITH` queries.
     ctes: &'a BTreeSet<String>,
@@ -285,8 +369,12 @@ impl VisitorMut for Rewrite<'_> {
 /// # Errors
 /// `001003`, `001007`, `001817`, `002089` and `002325`, as Snowflake has them.
 pub(crate) fn rewrite(query: &mut Query, ctes: &BTreeSet<String>) -> SfResult<()> {
+    let only = only_table(query);
     let mut rewrite = Rewrite { ctes, failed: None };
     let _ = VisitMut::visit(query, &mut rewrite);
+    if let Some(table) = only {
+        let _ = VisitMut::visit(query, &mut Shorten(table));
+    }
     rewrite.failed.map_or(Ok(()), Err)
 }
 

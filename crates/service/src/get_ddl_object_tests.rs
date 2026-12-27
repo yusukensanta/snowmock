@@ -1,0 +1,200 @@
+//! `GET_DDL` of streams, tasks and pipes, compared with what a real Snowflake
+//! account answered to the same statements on 2026-12-27 (the names of database
+//! and schema changed). snowmock keeps these objects and runs none of them.
+
+use crate::get_ddl_tests::{check, ddl, run, session};
+
+/// `setup` gives `want`, and so does `want` run again.
+#[track_caller]
+fn again(setup: &str, args: &str, want: &str) {
+    let s = session();
+    run(&s, setup);
+    check(&s, args, want);
+    let copy = session();
+    run(&copy, want);
+    check(&copy, args, want);
+}
+
+#[test]
+fn streams() {
+    again(
+        "create stream st on table d.s.t append_only = true comment = 'st'",
+        "'stream', 'st'",
+        "create or replace stream ST on table T append_only = true;",
+    );
+    // Neither a default nor `SHOW_INITIAL_ROWS` is written, and no grants.
+    again(
+        "create or replace stream \"s s\" copy grants on table \"a t\" append_only = false \
+         show_initial_rows = true",
+        "'stream', '\"s s\"'",
+        "create or replace stream \"s s\" on table \"a t\";",
+    );
+    again(
+        "create stream st2 on view vw",
+        "'stream', 'st2', true",
+        "create or replace stream D.S.ST2 on view VW;",
+    );
+    // A source in another schema keeps what names it.
+    again(
+        "create stream st3 on table other.t",
+        "'stream', 'st3'",
+        "create or replace stream ST3 on table OTHER.T;",
+    );
+}
+
+#[test]
+fn a_task_with_its_parameters() {
+    again(
+        "create task tk warehouse = w suspend_task_after_num_failures = 3 \
+         allow_overlapping_execution = false user_task_timeout_ms = 1000 timezone = 'UTC' \
+         schedule = 'USING CRON 0 9 * * * UTC' config = '{\"a\": 1}' as\n  select 1\n  -- c\n",
+        "'task', 'tk'",
+        "create or replace task TK\n\twarehouse=W\n\tschedule='USING CRON 0 9 * * * UTC'\n\tconfig='{\"a\": 1}'\n\tSUSPEND_TASK_AFTER_NUM_FAILURES=3\n\tTIMEZONE='UTC'\n\tUSER_TASK_TIMEOUT_MS=1000\n\tas select 1;",
+    );
+    again(
+        "create task k warehouse = w schedule = '1 HOUR' comment = 'c' user_task_timeout_ms = 5 \
+         suspend_task_after_num_failures = 2 allow_overlapping_execution = true \
+         task_auto_retry_attempts = 1 user_task_minimum_trigger_interval_in_seconds = 30 \
+         when FALSE as\n    select 1",
+        "'task', 'k'",
+        "create or replace task K\n\twarehouse=W\n\tschedule='1 HOUR'\n\tSUSPEND_TASK_AFTER_NUM_FAILURES=2\n\tTASK_AUTO_RETRY_ATTEMPTS=1\n\tUSER_TASK_MINIMUM_TRIGGER_INTERVAL_IN_SECONDS=30\n\tUSER_TASK_TIMEOUT_MS=5\n\tCOMMENT='c'\n\tallow_overlapping_execution=true\n\twhen FALSE\n\tas select 1;",
+    );
+    // The strings of the body stay as written.
+    again(
+        "create task z comment = 'it''s\\n2' config = '{\"a\":\"b''c\"}' warehouse = w \
+         as select 'it''s \\\\ x'",
+        "'task', 'z'",
+        "create or replace task Z\n\twarehouse=W\n\tconfig='{\"a\":\"b''c\"}'\n\tCOMMENT='it''s\\n2'\n\tas select 'it''s \\\\ x';",
+    );
+}
+
+#[test]
+fn a_task_after_others() {
+    again(
+        "create task c warehouse = w after d.s.b, a when system$stream_has_data('D.S.ST') \
+         as select 1",
+        "'task', 'd.s.c', true",
+        "create or replace task D.S.C\n\twarehouse=W\n\tafter D.S.A, D.S.B\n\twhen system$stream_has_data('D.S.ST')\n\tas select 1;",
+    );
+}
+
+#[test]
+fn pipes() {
+    again(
+        "create pipe pp comment = 'pp' as COPY INTO d.s.u FROM @d.s.sg",
+        "'pipe', 'pp'",
+        "create or replace pipe PP auto_ingest=false comment='pp' as COPY INTO d.s.u FROM @d.s.sg;",
+    );
+    again(
+        "create pipe pp auto_ingest = false as\n  copy into d.s.u from @d.s.sg file_format = (type = csv)",
+        "'pipe', 'pp', true",
+        "create or replace pipe D.S.PP auto_ingest=false as copy into d.s.u from @d.s.sg file_format = (type = csv);",
+    );
+}
+
+#[test]
+fn a_schema_with_streams_pipes_and_tasks() {
+    let s = session();
+    for sql in [
+        "create task z_root as select 1",
+        "create task a_child after z_root as select 2",
+        "create pipe pp as copy into u from @sg",
+        "create stream st on table t",
+        "create procedure pr() returns int as 'begin return 1; end'",
+    ] {
+        run(&s, sql);
+    }
+    let text = ddl(&s, "'schema', 's'").unwrap();
+    let order = [
+        "PROCEDURE \"PR\"",
+        "stream ST ",
+        "pipe PP ",
+        "task A_CHILD",
+        "task Z_ROOT",
+    ];
+    let places: Vec<usize> = order.iter().map(|o| text.find(o).unwrap()).collect();
+    assert!(places.is_sorted(), "{text}");
+}
+
+/// What the statement named is what it meant in its session, whatever the
+/// object's own schema is.
+#[test]
+fn names_mean_what_they_did_when_the_object_was_made() {
+    let s = session();
+    for sql in [
+        "create schema d.other",
+        "use schema d.s",
+        "create stream d.other.st on table t",
+        "create task d.other.c after a as select 1",
+        "create stream moved on table t",
+        "alter stream moved rename to d.other.moved",
+    ] {
+        run(&s, sql);
+    }
+    check(
+        &s,
+        "'stream', 'd.other.st', true",
+        "create or replace stream D.OTHER.ST on table S.T;",
+    );
+    check(
+        &s,
+        "'stream', 'd.other.moved'",
+        "create or replace stream MOVED on table S.T;",
+    );
+    check(
+        &s,
+        "'task', 'd.other.c'",
+        "create or replace task C\n\tafter D.S.A\n\tas select 1;",
+    );
+}
+
+#[test]
+fn a_paused_pipe_is_written_without_that_and_credentials_are_not() {
+    let s = session();
+    run(&s, "create pipe pp as copy into u from @sg");
+    run(&s, "alter pipe pp set pipe_execution_paused = true");
+    check(
+        &s,
+        "'pipe', 'pp'",
+        "create or replace pipe PP auto_ingest=false as copy into u from @sg;",
+    );
+    run(
+        &s,
+        "create pipe k as copy into u from 's3://b/' credentials = (aws_key_id = 'a' aws_secret_key = 'b')",
+    );
+    let err = ddl(&s, "'pipe', 'k'").unwrap_err();
+    assert_eq!(err.code, "SNOWMOCK-0001", "{err}");
+    assert!(err.message.contains("credentials"), "{err}");
+}
+
+#[test]
+fn a_stream_task_or_pipe_that_is_not_there_or_cant_be_written() {
+    let s = session();
+    for kind in ["stream", "task", "pipe"] {
+        let err = ddl(&s, &format!("'{kind}', 'nope'")).unwrap_err();
+        assert!(err.message.contains("'D.S.NOPE' does not exist"), "{err}");
+    }
+    for (create, args, what) in [
+        ("create stream a on stage sg", "'stream', 'a'", "STAGE"),
+        (
+            "create stream b on table t at (offset => -60)",
+            "'stream', 'b'",
+            "AT",
+        ),
+        (
+            "create task c error_integration = e as select 1",
+            "'task', 'c'",
+            "ERROR_INTEGRATION",
+        ),
+        (
+            "create pipe e auto_ingest = true integration = 'i' as copy into u from @sg",
+            "'pipe', 'e'",
+            "INTEGRATION",
+        ),
+    ] {
+        run(&s, create);
+        let err = ddl(&s, args).unwrap_err();
+        assert_eq!(err.code, "SNOWMOCK-0001", "{create}: {err}");
+        assert!(err.message.contains(what), "{create}: {err}");
+    }
+}

@@ -119,7 +119,6 @@ REGEXP_SUBSTR_ALL('abc','x',1,1,'e',5) => ["-","-","-"] ARRAY[LOB]
 REGEXP_SUBSTR_ALL('abc','b',1,1,'e') => ["[\"b\"]","[\"b\"]","[\"b\"]"] ARRAY[LOB]
 REGEXP_SUBSTR_ALL('abc','x',1,1,'c',0) => ["[]","[]","[]"] ARRAY[LOB]
 REGEXP_SUBSTR_ALL(null,'a',0) => ["-","-","-"] ARRAY[LOB]
-snowmock: ERR 100050 22023 Invalid parameter value: 0. Reason: Position must be positive
 REGEXP_SUBSTR_ALL('abc','',1,1,'e',1) => ["-","-","-"] ARRAY[LOB]
 REGEXP_EXTRACT_ALL('abcabd','ab.') => ["[\"abc\",\"abd\"]","[\"abc\",\"abd\"]","[\"abc\",\"abd\"]"] ARRAY[LOB]
 REGEXP_SUBSTR_ALL('abc','b',0) => ERR 100050 22023 Invalid parameter value: 0. Reason: Position must be positive

@@ -122,9 +122,7 @@ fn needs_zone(from: &DataType, to: &DataType) -> bool {
 }
 
 pub(crate) fn overflow() -> DataFusionError {
-    DataFusionError::External(Box::new(SfError::not_supported(
-        "a timestamp this far from 1970",
-    )))
+    DataFusionError::External(Box::new(detect::far_timestamp(None)))
 }
 
 /// `array` as `to`, reading and writing wall clocks in `tz`. `safe` makes a
