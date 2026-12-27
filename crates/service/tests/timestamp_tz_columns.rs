@@ -398,3 +398,30 @@ fn conditionals_make_other_values_a_timestamp_tz() {
         assert!(s.svc.execute(&s.token, &sql).is_err(), "{expr}");
     }
 }
+
+/// `||`, `LIKE` and the functions of text read a `TIMESTAMP_TZ` as its text, as
+/// recorded on 2026-12-27 (#918).
+#[test]
+fn functions_of_text_read_a_timestamp_tz_as_text() {
+    let s = Session::new(&[
+        "create table t (tz timestamp_tz(3), l timestamp_ltz(3))",
+        "insert into t select '2024-01-02 03:04:05.123 +0530', '2024-01-02 03:04:05.123 +0530'",
+    ]);
+    let text = "2024-01-02 03:04:05.123 +0530";
+    let with_x = format!("{text}x");
+    let both = format!("{text}-2024-01-01 13:34:05.123 -0800");
+    for (call, expected) in [
+        ("upper(tz)", text),
+        ("lower(tz)", text),
+        ("tz || 'x'", with_x.as_str()),
+        ("concat(tz, 'x')", with_x.as_str()),
+        ("concat_ws('-', tz, l)", both.as_str()),
+        ("left(tz, 30)", text),
+        ("length(tz)::varchar", "29"),
+        ("iff(tz like '2024%', 'y', 'n')", "y"),
+        ("iff(tz like '%+0530', 'y', 'n')", "y"),
+    ] {
+        let sql = format!("select {call} from t");
+        assert_eq!(s.rows(&sql), expected, "{call}");
+    }
+}
