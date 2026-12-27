@@ -372,11 +372,8 @@ impl VisitorMut for Normalize<'_> {
     }
 
     fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        select_one_rows(&mut query.body);
         if let SetExpr::Values(values) = query.body.as_mut() {
-            if let Some(select) = one_row_select(values) {
-                *query.body = select;
-                return ControlFlow::Continue(());
-            }
             wrap_cells(values);
         }
         ControlFlow::Continue(())
@@ -807,11 +804,29 @@ fn wrap_cells(values: &mut sqlparser::ast::Values) {
     }
 }
 
+/// The `VALUES` lists of one row with a subquery in a cell, in `body` and in
+/// the branches of its set operations, as the `SELECT` of the row.
+fn select_one_rows(body: &mut SetExpr) {
+    match body {
+        SetExpr::Values(values) => {
+            if let Some(select) = one_row_select(values) {
+                *body = select;
+            }
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            select_one_rows(left);
+            select_one_rows(right);
+        }
+        _ => {}
+    }
+}
+
 /// A `VALUES` list of one row with a subquery in a cell, as the `SELECT` of
 /// that row: the engine can't run a subquery in a list, and Snowflake runs it
 /// (recorded 2026-12-27). A list of several rows keeps its form, and fails with
 /// `002014` when it is planned. So does one with the keyword `DEFAULT`, which
-/// only a list can have.
+/// only a list can have, and one with an aggregate, a window function or a name
+/// beside the subquery, which a `SELECT` could take and a list doesn't.
 fn one_row_select(values: &sqlparser::ast::Values) -> Option<SetExpr> {
     let [row] = values.rows.as_slice() else {
         return None;
@@ -821,10 +836,25 @@ fn one_row_select(values: &sqlparser::ast::Values) -> Option<SetExpr> {
         if crate::default_value::marked(cell).is_some() {
             return None;
         }
-        let _: ControlFlow<()> = crate::walk::visit_expressions(cell, |e| {
-            subquery |= matches!(e, Expr::Subquery(_));
+        // The cell without its subqueries, which have rules of their own.
+        let mut own = cell.clone();
+        let _: ControlFlow<()> = crate::walk::visit_expressions_mut(&mut own, |e| {
+            if matches!(e, Expr::Subquery(_)) {
+                subquery = true;
+                *e = Expr::value(sqlparser::ast::Value::Null);
+            }
             ControlFlow::Continue(())
         });
+        let of_a_select = crate::walk::visit_expressions(&own, |e| match e {
+            Expr::Function(f) if f.over.is_some() || crate::aliases::is_aggregate(f) => {
+                ControlFlow::Break(())
+            }
+            Expr::Identifier(_) if names_column(e) => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        });
+        if of_a_select.is_break() {
+            return None;
+        }
     }
     if !subquery {
         return None;
@@ -843,6 +873,20 @@ fn one_row_select(values: &sqlparser::ast::Values) -> Option<SetExpr> {
         })
         .collect();
     Some(*query.body)
+}
+
+/// Whether the bare name can be a column: `COLUMN1`, which would be read as
+/// the column of the cell before it.
+fn names_column(expr: &Expr) -> bool {
+    let Expr::Identifier(name) = expr else {
+        return false;
+    };
+    let name = match name.quote_style {
+        Some(_) => name.value.clone(),
+        None => name.value.to_ascii_uppercase(),
+    };
+    name.strip_prefix("COLUMN")
+        .is_some_and(|n| n.parse::<usize>().is_ok())
 }
 
 /// Writes a tuple of an `IN` that begins with an expression as the function
