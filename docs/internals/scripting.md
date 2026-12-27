@@ -120,9 +120,9 @@ References: [CALL](https://docs.snowflake.com/en/sql-reference/sql/call), [Store
 - **Unknown functions in an expression** fail when it runs, not before.
 - `SQLROWCOUNT` after an `INSERT OVERWRITE` is `SNOWMOCK-0001`; Snowflake counts the rows that were replaced too.
 - `USING` with a timestamp with a time zone, and in DDL a variable of the types `BINARY`, `TIMESTAMP_LTZ` and `TIMESTAMP_TZ`, or any date or time outside a query, are `SNOWMOCK-0001`.
-- **A variable as the `DEFAULT` of a column** is `SNOWMOCK-0001`. Snowflake makes the table, and each `INSERT` that needs the default fails (`002049`).
+- **A variable as the `DEFAULT` of a column** is `SNOWMOCK-0001`. Snowflake makes the table with the text `:d` as its default: an `INSERT` that leaves the column out fails (`002049`), and one into a column that isn't text fails even with a value (`100038`, recorded 2026-12-27).
 - `CURRENT_DATE` and `CURRENT_TIMESTAMP` without brackets work in an expression; on Snowflake they are taken for variables (`000904`).
-- `FROM TABLE(:name)` is `SNOWMOCK-0001`; `IDENTIFIER(:name)` works.
+- `FROM TABLE(:name)` with a variable that is NULL or a number is `SNOWMOCK-0001`; Snowflake has `002003` and `000002`.
 - The value of a `VARIANT` variable is its JSON, so a date in it is a string.
 - **`PUT` and `GET` in a text** are `SNOWMOCK-0001`. A driver transfers the files itself when it sees such a statement, and it doesn't see this one. What Snowflake answers outside a block isn't recorded; in one it is `090236`, as here.
 - `CONTINUE` in a `REPEAT` whose condition isn't met is an internal error on Snowflake (`000603`) and works here.

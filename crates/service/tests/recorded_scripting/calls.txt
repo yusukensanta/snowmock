@@ -557,3 +557,27 @@ with p as procedure (x date) returns int language sql as 'begin return 1; end' c
 => ERR 1044 42P13 SQL compilation error: error line 0 at position -1\nInvalid argument types for function 'P': (NUMBER(1,0))
 declare r resultset; begin r := (with p as procedure () returns table () language sql as 'begin let q resultset := (select 1 as a); return table(q); end' call p()); return table(r); end
 => [[1]] NUMBER(1,0)
+
+-- A table by a text or a variable: `FROM TABLE(…)`, recorded 2026-12-27.
+create or replace table d.public.nt (a int)
+=> ok
+insert into d.public.nt values (1)
+=> [[1]] NUMBER(19,0)
+select count(*) from table('d.public.nt')
+=> [[1]] NUMBER(18,0)
+select count(*) from table($$d.public.nt$$)
+=> [[1]] NUMBER(18,0)
+select count(*) from table('nosuch')
+=> ERR 2003 42S02 SQL compilation error:\nObject 'NOSUCH' does not exist or not authorized.
+declare t int; n varchar default 'd.public.nt'; begin select count(*) into :t from table(:n), table(:n) b; return t; end
+=> [[1]] NUMBER(38,0)
+declare n varchar default 'd.public.nt'; begin let i int default (select count(*) from table(:n)); return i; end
+=> [[1]] NUMBER(38,0)
+declare n varchar default 'd.public.nt'; r resultset; begin r := (select * from table(:n) x where x.a > 0); return table(r); end
+=> [[1]] NUMBER(38,0)
+declare n varchar default '"D".public."NT"'; t int; begin select count(*) into :t from table(:n); return t; end
+=> [[1]] NUMBER(38,0)
+declare n varchar default 'd.public.nt'; c cursor for select count(*) as c from table(?); begin open c using (n); for r in c do return r.c; end for; end
+=> [[1]] NUMBER(18,0)
+declare n varchar default 'd.public.nt'; t int; begin delete from d.public.nt using table(:n) s where false; return 'ok'; end
+=> [["ok"]] VARCHAR(134217728)
