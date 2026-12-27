@@ -1066,6 +1066,24 @@ fn context(
     {
         ctx.register_udf(f);
     }
+    register_renamed(&ctx);
+    // The engine's own `DATE_TRUNC` (and `datetrunc`) goes: it ignores
+    // `WEEK_START` and gives other types than Snowflake's.
+    ctx.deregister_udf("date_trunc");
+    ctx.register_udf(date_trunc::date_trunc_function());
+    strict_nulls::wrap_all(&ctx);
+    byte_funcs::register(&ctx);
+    null_args::wrap_all(&ctx);
+    register_aliased(&ctx)?;
+    variant::register(&ctx);
+    for table in tables {
+        register(&ctx, table, storage, counter)?;
+    }
+    Ok(ctx)
+}
+
+/// The engine's functions that Snowflake has under another name too.
+fn register_renamed(ctx: &SessionContext) {
     // Snowflake's `TRUNCATE` is its `TRUNC`. An alias keeps the engine name
     // `trunc`, which the integer-argument planner looks for.
     ctx.register_udf(
@@ -1080,19 +1098,6 @@ fn context(
             .clone()
             .with_aliases(["char"]),
     );
-    // The engine's own `DATE_TRUNC` (and `datetrunc`) goes: it ignores
-    // `WEEK_START` and gives other types than Snowflake's.
-    ctx.deregister_udf("date_trunc");
-    ctx.register_udf(date_trunc::date_trunc_function());
-    strict_nulls::wrap_all(&ctx);
-    byte_funcs::register(&ctx);
-    null_args::wrap_all(&ctx);
-    register_aliased(&ctx)?;
-    variant::register(&ctx);
-    for table in tables {
-        register(&ctx, table, storage, counter)?;
-    }
-    Ok(ctx)
 }
 
 /// The functions of text, booleans, UUIDs and bits, which need nothing of the statement.
