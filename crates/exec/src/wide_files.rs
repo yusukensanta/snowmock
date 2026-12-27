@@ -5,14 +5,16 @@
 //! 128-bit number of nanoseconds, the most significant byte first, with the sign bit
 //! flipped, so that the bytes have the order of the values. That is
 //! `FixedSizeBinary(16)` for a `TIMESTAMP_NTZ`. A `TIMESTAMP_LTZ`, and the instant of a
-//! `TIMESTAMP_TZ`, has one more byte, which says nothing.
+//! `TIMESTAMP_TZ`, has one more byte, which is 0. Another one would be of a format that
+//! this version doesn't know, and is refused.
 //!
 //! Nothing writes such a file yet. A version that does may be tried and left again, so
 //! this one reads its files, as far as the engine can hold their values.
 
 use arrow::array::{Array, ArrayRef, AsArray};
 use arrow::datatypes::{DataType, Int16Type};
-use datafusion::error::Result;
+use datafusion::error::{DataFusionError, Result};
+use snowmock_core::SfError;
 
 use crate::instants::{self, Stamp};
 use crate::ltz::overflow;
@@ -28,10 +30,10 @@ pub(crate) fn read(stored: &ArrayRef, to: &DataType) -> Result<Option<ArrayRef>>
     let is_wide = |ty: &DataType, bytes| *ty == DataType::FixedSizeBinary(bytes);
     match Stamp::of(to) {
         Some(Stamp::Ntz) if is_wide(stored.data_type(), NTZ) => {
-            instants::column(false, nanos(stored).map(Ok), overflow).map(Some)
+            instants::column(false, nanos(stored), overflow).map(Some)
         }
         Some(Stamp::Ltz) if is_wide(stored.data_type(), LTZ) => {
-            instants::column(true, nanos(stored).map(Ok), overflow).map(Some)
+            instants::column(true, nanos(stored), overflow).map(Some)
         }
         Some(Stamp::Tz) => {
             let Some(parts) = stored.as_struct_opt() else {
@@ -48,8 +50,13 @@ pub(crate) fn read(stored: &ArrayRef, to: &DataType) -> Result<Option<ArrayRef>>
             }
             // What a NULL struct has in its fields is arbitrary.
             let values = nanos(at).zip(offsets).enumerate();
-            let values =
-                values.map(|(i, (at, offset))| Ok(at.zip(offset).filter(|_| parts.is_valid(i))));
+            let values = values.map(|(i, (at, offset))| {
+                if parts.is_valid(i) {
+                    Ok(at?.zip(offset))
+                } else {
+                    Ok(None)
+                }
+            });
             instants::zoned_column(values, overflow).map(Some)
         }
         _ => Ok(None),
@@ -57,10 +64,15 @@ pub(crate) fn read(stored: &ArrayRef, to: &DataType) -> Result<Option<ArrayRef>>
 }
 
 /// The values of a column of bytes, which are 16 or 17 each.
-fn nanos(stored: &ArrayRef) -> impl Iterator<Item = Option<i128>> {
+fn nanos(stored: &ArrayRef) -> impl Iterator<Item = Result<Option<i128>>> {
     stored.as_fixed_size_binary().iter().map(|bytes| {
-        let number = bytes?.first_chunk::<16>()?;
-        Some(i128::from_be_bytes(*number) ^ i128::MIN)
+        let Some(bytes) = bytes else { return Ok(None) };
+        match bytes.split_first_chunk::<16>() {
+            Some((number, [] | [0])) => Ok(Some(i128::from_be_bytes(*number) ^ i128::MIN)),
+            _ => Err(DataFusionError::External(Box::new(SfError::not_supported(
+                "a timestamp in the format of a later version",
+            )))),
+        }
     })
 }
 
@@ -177,13 +189,28 @@ mod tests {
         });
         assert_eq!(rows, want);
 
-        // The bounds that are kept of such a column skip no partition with a far value.
-        for column in ["N", "L", "Z"] {
+        // Whatever bounds are kept of such a column, they skip no partition with a far
+        // value: those of today are its bytes, and later ones may be its text.
+        let mut as_text = written.clone();
+        for column in as_text
+            .iter_mut()
+            .skip(near_only.len())
+            .flat_map(|p| &mut p.columns)
+        {
+            if column.name != "ID" {
+                column.min = Some("1970-01-01T00:00:00.000000005".into());
+                column.max = Some("9999-12-31T00:00:00".into());
+            }
+        }
+        for (column, written) in ["N", "L", "Z"]
+            .into_iter()
+            .flat_map(|column| [(column, &written), (column, &as_text)])
+        {
             for sql in [
                 format!(r#"select "{column}" from {{t}}"#),
                 format!(r#"select 1 from {{t}} where "{column}" > '2100-01-01'::timestamp"#),
             ] {
-                let error = query(&sql, &written).unwrap_err();
+                let error = query(&sql, written).unwrap_err();
                 assert_eq!(error.code, "SNOWMOCK-0001", "{sql}: {}", error.message);
                 assert!(
                     error.message.contains("outside 1677-09-21 to 2262-04-11"),
@@ -203,6 +230,17 @@ mod tests {
                 scale: 0
             }]]
         );
+    }
+
+    #[test]
+    fn another_last_byte_is_of_a_later_format() {
+        let mut one = [0x80; 17];
+        one[16] = 1;
+        let values = [Some(one)].into_iter();
+        let array = FixedSizeBinaryArray::try_from_sparse_iter_with_size(values, LTZ).unwrap();
+        let array: ArrayRef = Arc::new(array);
+        let error = read(&array, &instants::ltz_type()).unwrap_err().to_string();
+        assert!(error.contains("a later version"), "{error}");
     }
 
     /// Bytes that aren't of the column's type stay what they are.
