@@ -7,7 +7,8 @@
 //! CREATE [OR REPLACE] [<modifier> ...] <type> [IF NOT EXISTS] <name> [(<args>)]
 //!        [<KEY> = <value> ...] [<anything else: kept as the definition>]
 //! ALTER <type> [IF EXISTS] <name> [(<types>)] { RENAME TO <name> | SET <KEY> = <value> ...
-//!        | UNSET <KEY> [, ...] | <other action: accepted, no effect> }
+//!        | UNSET <KEY> [, ...] | <a task's clauses, `task.rs`>
+//!        | <other action: accepted, no effect> }
 //! DROP <type> [IF EXISTS] <name> [(<types>)] [CASCADE | RESTRICT]
 //! UNDROP <type> <name>
 //! COMMENT [IF EXISTS] ON <type> <name> IS '<text>'   (`comment.rs`)
@@ -32,6 +33,7 @@ use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::tokenizer::{Location, Span, Token, Tokenizer};
 
 use crate::names::ObjName;
+use crate::task::{self, TaskAlter};
 use crate::types::sf_type;
 use crate::{
     AlteredKey, Compiled, ObjectClone, ParamScope, ShowColumnsIn as ColumnsOf, ShowScope,
@@ -83,6 +85,8 @@ pub enum ObjectAlter {
     Secure(bool),
     /// `UNSET <KEY> [, ...]`
     Unset(Vec<String>),
+    /// A change of a task's definition.
+    Task(TaskAlter),
     /// Any other action (`SUSPEND`, `RESUME`, `ADD ...`): accepted with no
     /// effect at L1. Holds the action text.
     Other(String),
@@ -750,18 +754,22 @@ fn value(c: &mut Cursor<'_>) -> SfResult<String> {
 /// A name with quotes around the parts that need them, so that reading the
 /// text again gives the same name.
 fn quoted_name(c: &mut Cursor<'_>) -> SfResult<String> {
-    let parts = name(c, 3)?.0.into_iter().map(|part| {
-        let plain = part.starts_with(|c: char| c.is_ascii_uppercase() || c == '_')
-            && part
-                .chars()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, '_' | '$'));
-        if plain {
-            part
-        } else {
-            format!("\"{}\"", part.replace('"', "\"\""))
-        }
-    });
-    Ok(parts.collect::<Vec<_>>().join("."))
+    let parts = name(c, 3)?.0;
+    let parts: Vec<String> = parts.iter().map(|part| quoted_part(part)).collect();
+    Ok(parts.join("."))
+}
+
+/// A part of a name as it is written: in quotes where it needs them.
+pub(crate) fn quoted_part(part: &str) -> String {
+    let plain = part.starts_with(|c: char| c.is_ascii_uppercase() || c == '_')
+        && part
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, '_' | '$'));
+    if plain {
+        part.to_string()
+    } else {
+        format!("\"{}\"", part.replace('"', "\"\""))
+    }
 }
 
 /// `KEY = value` pairs while they continue. Keys are upper-cased.
@@ -1500,6 +1508,10 @@ fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
                 return Err(syntax("only COMMENT can be unset for a sequence"));
             }
             ObjectAlter::Unset(keys)
+        } else if ty.name == "TASK"
+            && let Some(change) = task::alter(c)
+        {
+            ObjectAlter::Task(change?)
         } else {
             ObjectAlter::Other(c.rest_text())
         };

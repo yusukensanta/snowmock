@@ -7,7 +7,7 @@ use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::tokenizer::{Span, Token, Tokenizer};
 
 use crate::ObjName;
-use crate::generic::{Cursor, name};
+use crate::generic::{Cursor, name, quoted_part};
 
 /// The clause that can't be written.
 type Clause = String;
@@ -32,6 +32,28 @@ pub struct TaskClauses {
     pub when: Option<String>,
     /// The statement after `AS`, as written.
     pub body: String,
+}
+
+impl TaskClauses {
+    /// The clauses as the text that [`task_clauses`] reads.
+    #[must_use]
+    pub fn text(&self) -> String {
+        let mut text = String::new();
+        if !self.after.is_empty() {
+            let after: Vec<String> = self.after.iter().map(quoted_name).collect();
+            text = format!("AFTER {} ", after.join(", "));
+        }
+        if let Some(when) = &self.when {
+            text = format!("{text}WHEN {when} ");
+        }
+        format!("{text}AS {}", self.body)
+    }
+}
+
+/// A name that reads back as the same one: in quotes where a part needs them.
+fn quoted_name(name: &ObjName) -> String {
+    let parts: Vec<String> = name.0.iter().map(|part| quoted_part(part)).collect();
+    parts.join(".")
 }
 
 fn with_cursor<T>(
