@@ -6,6 +6,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
@@ -13,12 +14,16 @@ use axum::{Json, Router};
 use serde::Serialize;
 use snowmock_core::SystemClock;
 use snowmock_service::Service;
+use tokio::sync::Notify;
 use tower_http::decompression::RequestDecompressionLayer;
 use tower_http::trace::TraceLayer;
+
+use open::Open;
 
 mod client;
 pub mod config;
 mod go_names;
+mod open;
 mod rest;
 mod routes;
 mod storage;
@@ -50,7 +55,12 @@ pub(crate) const MAX_STATEMENT_BODY: usize = 64 * 1024 * 1024;
 /// Builds the HTTP router around `service`. Kept separate from [`serve`] so
 /// tests can call it without binding a port.
 pub fn router(service: Arc<Service>) -> Router {
-    let state = routes::AppState { service };
+    router_with(service, Open::default())
+}
+
+/// [`router`], which counts the statements it runs in `open`.
+fn router_with(service: Arc<Service>, open: Open) -> Router {
+    let state = routes::AppState { service, open };
     // Uploads of staged files: as large as the file is, and stored as sent.
     let storage = Router::new()
         .route(
@@ -108,7 +118,15 @@ pub fn open_catalog(
 /// Binds to `addr` and serves until Ctrl-C or SIGTERM. Metadata and table data
 /// (Parquet micro-partitions under `partitions/`) live in `data_dir` when
 /// given, otherwise in memory.
-pub async fn serve(addr: SocketAddr, data_dir: Option<&std::path::Path>) -> anyhow::Result<()> {
+///
+/// Statements that are open then have the time `wait` to end. The others go on in their
+/// threads when this returns, so the caller has to end the process without waiting for
+/// those. A statement's changes are in the metadata store all at once or not at all.
+pub async fn serve(
+    addr: SocketAddr,
+    data_dir: Option<&std::path::Path>,
+    wait: Duration,
+) -> anyhow::Result<()> {
     let storage = match data_dir {
         Some(dir) => {
             snowmock_storage::PartitionStore::local(dir).map_err(|e| anyhow::anyhow!("{e}"))?
@@ -122,10 +140,45 @@ pub async fn serve(addr: SocketAddr, data_dir: Option<&std::path::Path>) -> anyh
     ));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(address = %listener.local_addr()?, version = VERSION, "snowmock listening");
-    let app = router(service).into_make_service_with_connect_info::<std::net::SocketAddr>();
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    let open = Open::default();
+    let app = router_with(service, open.clone())
+        .into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let stopping = Arc::new(Notify::new());
+    let signal = {
+        let stopping = Arc::clone(&stopping);
+        async move {
+            shutdown_signal().await;
+            stopping.notify_one();
+        }
+    };
+    let ended = async {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(signal)
+            .await?;
+        // Those whose clients have gone.
+        open.none_left().await;
+        anyhow::Ok(())
+    };
+    let too_late = async {
+        stopping.notified().await;
+        tokio::time::sleep(wait).await;
+    };
+    tokio::select! {
+        ended = ended => ended?,
+        () = too_late => {
+            let statements = open.words();
+            if statements.is_empty() {
+                tracing::warn!("connections were still open at the end of the wait");
+            } else {
+                tracing::warn!(
+                    count = statements.len(),
+                    statements = %statements.join(", "),
+                    waited_seconds = wait.as_secs(),
+                    "statements cut off"
+                );
+            }
+        }
+    }
     tracing::info!("snowmock stopped");
     Ok(())
 }
