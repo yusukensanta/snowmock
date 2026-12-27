@@ -18,9 +18,16 @@ use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Location, Token, Tokenizer};
 
+use crate::block_body::{AsToken, block_body, block_end};
 use crate::names::ObjName;
 use crate::placeholder::Placeholder;
 use crate::{limits, types};
+
+impl AsToken for Piece {
+    fn token(&self) -> &Token {
+        &self.token
+    }
+}
 
 /// How deep blocks and branches can be in each other.
 const DEEPEST: usize = 100;
@@ -52,6 +59,8 @@ pub struct Reference {
     pub place: Place,
     /// The column behind it, if it is a row: `r.a`.
     pub field: Option<String>,
+    /// The name as written, without the `:`.
+    pub written: String,
     /// Whether it stands where only a plain number can: `LIMIT :n`.
     pub is_count: bool,
     /// The byte of the fragment's text where its `?` is.
@@ -76,6 +85,24 @@ pub struct Fragment {
     pub has_query: bool,
     /// An expression that needs no engine if its variables have the right types.
     pub simple: Option<Simple>,
+}
+
+impl Fragment {
+    /// The first variable that stands in these bytes of the text, and the line
+    /// and position in the text where it is written.
+    #[must_use]
+    pub fn variable_in(&self, bytes: &std::ops::Range<usize>) -> Option<(&Reference, Place)> {
+        let name = self.names.iter().find(|name| bytes.contains(&name.at))?;
+        let before = self.text.get(..name.at)?;
+        let line = before.matches('\n').count() + 1;
+        let start = before.rfind('\n').map_or(0, |at| at + 1);
+        let position = before.get(start..)?.chars().count();
+        let place = Place {
+            line: line as u64,
+            position: position as u64,
+        };
+        Some((name, place))
+    }
 }
 
 /// An expression of variables, constants and a few operators.
@@ -593,7 +620,7 @@ pub fn is_with_call(sql: &str) -> bool {
     is_with && Reader::new(sql).is_ok_and(|reader| reader.with_items().is_some())
 }
 
-fn two_statements() -> SfError {
+pub(crate) fn two_statements() -> SfError {
     SfError::new(
         "000008",
         "0A000",
@@ -668,8 +695,17 @@ pub(crate) fn check_task_body(text: &str) -> SfResult<()> {
     reader.is_outline = true;
     match reader.block(0) {
         Err(e) if e.code == "001003" => return Err(e),
-        // What comes behind something that snowmock lacks isn't checked.
-        Err(_) => return Ok(()),
+        // Behind something that snowmock lacks, only the end of the block is found.
+        Err(_) => {
+            let end = block_end(&reader.tokens, 0).unwrap_or(reader.tokens.len());
+            let behind = reader.tokens.iter().skip(end);
+            let mut behind = behind.skip_while(|t| t.token != Token::SemiColon);
+            return if behind.any(|t| t.token != Token::SemiColon) {
+                Err(two_statements())
+            } else {
+                Ok(())
+            };
+        }
         Ok(_) => {}
     }
     while reader.is_token(reader.at, &Token::SemiColon) {
@@ -2286,6 +2322,7 @@ impl<'a> Reader<'a> {
             name: self.name(at)?,
             place: self.place(at),
             field: None,
+            written: String::new(),
             is_count: false,
             at: 0,
             length: 0,
@@ -2349,6 +2386,8 @@ impl<'a> Reader<'a> {
                 let mut name = self.reference(at + 1)?;
                 name.at = self.tokens[at].start - start;
                 name.length = self.tokens[at + 1].end - self.tokens[at].start;
+                let written = self.tokens[at + 1].start..self.tokens[at + 1].end;
+                name.written = self.sql.get(written).unwrap_or_default().to_string();
                 name.is_count = at > from && {
                     let arrow = usize::from(self.is_token(at - 1, &Token::RArrow));
                     let before = (at - 1).saturating_sub(arrow);
@@ -2415,6 +2454,7 @@ impl<'a> Reader<'a> {
                 name,
                 place,
                 field,
+                written: String::new(),
                 is_count: false,
                 at: token.start - start,
                 length: last.end - token.start,
@@ -2445,7 +2485,9 @@ impl<'a> Reader<'a> {
     /// A statement of SQL.
     fn sql(&mut self) -> SfResult<Step> {
         let start = self.at;
-        let end = self.semicolon(start)?;
+        // A body that is a block has its own `;`.
+        let body = block_body(&self.tokens[start..]);
+        let end = self.semicolon(body.map_or(start, |(_, last)| start + last))?;
         if start == end {
             return Err(self.unexpected(start));
         }
@@ -2456,7 +2498,13 @@ impl<'a> Reader<'a> {
         } else {
             end
         };
-        let mut statement = self.fragment(start, end)?;
+        // The body is taken as written: what looks like a variable there is its own.
+        let read = body.map_or(end, |(first, _)| start + first);
+        let mut statement = self.fragment(start, read)?;
+        if read < end {
+            let written = self.tokens[read - 1].end..self.tokens[end].start;
+            statement.text.push_str(&self.sql[written]);
+        }
         let mut into = Vec::new();
         if into_at < end {
             let mut at = into_at + 1;
