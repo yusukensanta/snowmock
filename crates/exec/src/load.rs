@@ -1822,7 +1822,7 @@ mod tests {
         }
     }
 
-    fn fields(text: &str, format: &CsvFormat) -> Vec<Vec<String>> {
+    fn values(text: &str, format: &CsvFormat) -> Vec<Vec<String>> {
         let parsed = csv(text, format, 2).unwrap();
         let records = parsed.records.into_iter();
         records
@@ -1839,7 +1839,7 @@ mod tests {
     fn a_record_delimiter_of_its_own_leaves_line_ends_in_the_values() {
         // Recorded 2026-12-27.
         assert_eq!(
-            fields("h,0#$a,1#$\nb,2#$\"c#$d\",3#$\r\ne,4", &delimited("#$")),
+            values("h,0#$a,1#$\nb,2#$\"c#$d\",3#$\r\ne,4", &delimited("#$")),
             [
                 ["h", "0"],
                 ["a", "1"],
@@ -1849,7 +1849,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            fields("a\\;b,1;c,2;", &delimited(";")),
+            values("a\\;b,1;c,2;", &delimited(";")),
             [["a;b", "1"], ["c", "2"]]
         );
         // The header is lines still.
@@ -1857,7 +1857,7 @@ mod tests {
             skip_header: 1,
             ..delimited("#$")
         };
-        assert_eq!(fields("h,0#$a,1#$\nb,2", &skipping), [["b", "2"]]);
+        assert_eq!(values("h,0#$a,1#$\nb,2", &skipping), [["b", "2"]]);
         // A record that can't be read is left out up to the next delimiter.
         let (parsed, unread) = csv_all("\"a\"x,1;c,2;", &delimited(";"), 2).unwrap();
         assert_eq!(unread.len(), 1);
@@ -1878,7 +1878,7 @@ mod tests {
         for delimiter in ["\t", " |"] {
             let format = delimited(delimiter);
             let text = format!("\"a\",\"b\"{delimiter}\"c\",\"d\"");
-            assert_eq!(fields(&text, &format), rows, "{delimiter:?}");
+            assert_eq!(values(&text, &format), rows, "{delimiter:?}");
             let trimmed = CsvFormat {
                 trim_space: true,
                 skip_blank_lines: true,
@@ -1886,7 +1886,7 @@ mod tests {
             };
             let text = format!("a,{delimiter}c,d");
             assert_eq!(
-                fields(&text, &trimmed),
+                values(&text, &trimmed),
                 [["a", ""], ["c", "d"]],
                 "{delimiter:?}"
             );
