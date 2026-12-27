@@ -61,8 +61,9 @@ pub(crate) fn table(ct: &CreateTable, other_options: bool) -> SfResult<()> {
         inherits,
         partition_of,
         for_values,
-        enable_schema_evolution,
-        change_tracking,
+        // Kept (`ddl.rs`), and refused there for the other forms.
+        enable_schema_evolution: _,
+        change_tracking: _,
         max_data_extension_time_in_days,
         default_ddl_collation,
         with_aggregation_policy,
@@ -116,12 +117,6 @@ pub(crate) fn table(ct: &CreateTable, other_options: bool) -> SfResult<()> {
                 "PARTITION OF",
                 partition_of.is_some() || for_values.is_some(),
             ),
-            // Off is what a table has anyway (recorded 2026-12-27).
-            (
-                "ENABLE_SCHEMA_EVOLUTION",
-                *enable_schema_evolution == Some(true),
-            ),
-            ("CHANGE_TRACKING", *change_tracking == Some(true)),
             (
                 "MAX_DATA_EXTENSION_TIME_IN_DAYS",
                 max_data_extension_time_in_days.is_some(),

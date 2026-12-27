@@ -70,6 +70,8 @@ fn with_options(ct: &CreateTable, sql: &str, compiled: Compiled) -> Compiled {
     let options = TableOptions {
         cluster_by,
         retention_days: ct.data_retention_time_in_days,
+        change_tracking: ct.change_tracking,
+        schema_evolution: ct.enable_schema_evolution == Some(true),
     };
     if options == TableOptions::default() {
         compiled

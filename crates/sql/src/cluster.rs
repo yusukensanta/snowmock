@@ -20,6 +20,10 @@ pub struct TableOptions {
     pub cluster_by: Option<ClusterKey>,
     /// `DATA_RETENTION_TIME_IN_DAYS = <n>`.
     pub retention_days: Option<u64>,
+    /// `CHANGE_TRACKING`, when written.
+    pub change_tracking: Option<bool>,
+    /// `ENABLE_SCHEMA_EVOLUTION = TRUE`.
+    pub schema_evolution: bool,
 }
 
 /// A clustering key, with what has to be checked against the table.
