@@ -3,10 +3,14 @@
 //! #918).
 //!
 //! The result is a `TIMESTAMP_TZ` of the largest scale among the timestamps, and
-//! the other values are converted as `::TIMESTAMP_TZ` converts them. Reading the
+//! the other values are converted as `::TIMESTAMP_TZ` converts them. Only the
+//! branches of a chain of one `UNION` operator are converted together; a set
+//! operation further in gets its own types first. The plan has lost the
+//! parentheses, so `(a UNION ALL b) UNION ALL c` counts as the chain. Reading the
 //! branches from the left, the first timestamp has to be the `TIMESTAMP_TZ`:
 //! after a `TIMESTAMP_LTZ` or `TIMESTAMP_NTZ` it fails with `001790`.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
@@ -26,49 +30,95 @@ pub(crate) fn rewrite(plan: LogicalPlan, time_zone: &str) -> Result<LogicalPlan>
     let cast = Arc::new(timestamp_tz::function(time_zone));
     // A branch of another type changes the schemas above it.
     let mut changed = false;
-    plan.transform_up_with_subqueries(|node| {
-        let node = match node {
-            node if is_set_operation(&node) => converted(node, &cast)?,
-            other => Transformed::no(other),
-        };
-        changed |= node.transformed;
-        if !changed {
-            return Ok(node);
-        }
-        match node.data {
-            // The engine keeps the types that a `UNION` had.
-            LogicalPlan::Union(union) => Union::try_new_with_loose_types(union.inputs)
-                .map(|u| Transformed::yes(LogicalPlan::Union(u))),
-            other => other.recompute_schema().map(Transformed::yes),
-        }
-    })
+    // Whether each node above is a `DISTINCT`, which makes a `UNION ALL` a `UNION`.
+    let above = RefCell::new(Vec::new());
+    plan.transform_down_up_with_subqueries(
+        |node| {
+            let distinct = matches!(node, LogicalPlan::Distinct(Distinct::All(_)));
+            above.borrow_mut().push(distinct);
+            Ok(Transformed::no(node))
+        },
+        |node| {
+            let mut above = above.borrow_mut();
+            above.pop();
+            let under_distinct = above.last().copied().unwrap_or(false);
+            let node = match operator(&node) {
+                // Its `DISTINCT` is the set operation.
+                Some(Operator::UnionAll) if under_distinct => Transformed::no(node),
+                Some(operator) => converted(node, operator, &cast)?,
+                None => Transformed::no(node),
+            };
+            changed |= node.transformed;
+            if !changed {
+                return Ok(node);
+            }
+            match node.data {
+                // The engine keeps the types that a `UNION` had.
+                LogicalPlan::Union(union) => Union::try_new_with_loose_types(union.inputs)
+                    .map(|u| Transformed::yes(LogicalPlan::Union(u))),
+                other => other.recompute_schema().map(Transformed::yes),
+            }
+        },
+    )
     .map(|t| t.data)
 }
 
-fn is_set_operation(node: &LogicalPlan) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Operator {
+    UnionAll,
+    Union,
+    /// `INTERSECT`, `EXCEPT` or `MINUS`.
+    Join,
+}
+
+fn operator(node: &LogicalPlan) -> Option<Operator> {
     match node {
-        LogicalPlan::Union(_) => true,
-        LogicalPlan::Join(join) => plan_widths::set_operation(join),
-        _ => false,
+        LogicalPlan::Union(_) => Some(Operator::UnionAll),
+        LogicalPlan::Distinct(Distinct::All(input))
+            if matches!(input.as_ref(), LogicalPlan::Union(_)) =>
+        {
+            Some(Operator::Union)
+        }
+        LogicalPlan::Join(join) if plan_widths::set_operation(join) => Some(Operator::Join),
+        _ => None,
     }
 }
 
-/// The branches of `node`, from the left, through the set operations further in:
-/// the planner nests them two by two, and removes duplicates in between.
-fn branches<'a>(node: &'a LogicalPlan, all: &mut Vec<&'a LogicalPlan>) {
-    match node {
-        LogicalPlan::Union(union) => {
-            for input in &union.inputs {
-                branches(input, all);
+/// The branches that `node` converts together, from the left: those of a chain of
+/// one `UNION` operator, which the engine nests two by two. Any other set operation
+/// further in is a branch of its own, computed with its own types. `INTERSECT` and
+/// `EXCEPT` take two at a time (all recorded 2026-12-27).
+fn branches<'a>(node: &'a LogicalPlan, of: Operator, all: &mut Vec<&'a LogicalPlan>) {
+    let mut chain = |inputs: &'a [Arc<LogicalPlan>]| {
+        for (at, input) in inputs.iter().enumerate() {
+            if at == 0 && operator(input) == Some(of) {
+                branches(input, of, all);
+            } else {
+                all.push(input);
             }
         }
-        LogicalPlan::Join(join) if plan_widths::set_operation(join) => {
-            branches(&join.left, all);
-            branches(&join.right, all);
+    };
+    match node {
+        LogicalPlan::Union(union) => chain(&union.inputs),
+        LogicalPlan::Distinct(Distinct::All(input)) => {
+            if let LogicalPlan::Union(union) = input.as_ref() {
+                chain(&union.inputs);
+            }
         }
-        // Of a `UNION`, or of the left side of an `INTERSECT` or `EXCEPT`.
-        LogicalPlan::Distinct(Distinct::All(input)) => branches(input, all),
-        leaf => all.push(leaf),
+        LogicalPlan::Join(join) => {
+            all.push(operand(&join.left));
+            all.push(&join.right);
+        }
+        _ => {}
+    }
+}
+
+/// The left side of an `INTERSECT` or `EXCEPT` without the `DISTINCT` that the
+/// planner puts over it.
+fn operand(left: &LogicalPlan) -> &LogicalPlan {
+    match left {
+        LogicalPlan::Distinct(Distinct::All(input)) => input,
+        other => other,
     }
 }
 
@@ -78,8 +128,31 @@ fn column(input: &LogicalPlan, at: usize) -> Expr {
     Expr::Column(Column::new(qualifier.cloned(), field.name()))
 }
 
+/// The type of column `at` of `input`. A set operation says that of its first
+/// branch until the engine has coerced them, so of one that mixes types this is
+/// the timestamp among them.
 fn type_of(input: &LogicalPlan, at: usize) -> &DataType {
-    input.schema().field(at).data_type()
+    let own = input.schema().field(at).data_type();
+    let rank = |t: &DataType| match t {
+        t if is_timestamp_tz(t) => 3,
+        DataType::Timestamp(_, Some(_)) => 2,
+        DataType::Timestamp(..) => 1,
+        _ => 0,
+    };
+    let inputs: Vec<&LogicalPlan> = match input {
+        LogicalPlan::Union(union) => union.inputs.iter().map(AsRef::as_ref).collect(),
+        LogicalPlan::Distinct(Distinct::All(input)) => vec![input],
+        LogicalPlan::SubqueryAlias(alias) => vec![&alias.input],
+        _ => Vec::new(),
+    };
+    inputs.iter().fold(own, |found, input| {
+        let other = type_of(input, at);
+        if rank(other) > rank(found) {
+            other
+        } else {
+            found
+        }
+    })
 }
 
 /// Whether a value of type `ty` becomes a `TIMESTAMP_TZ` beside one. Other types
@@ -92,9 +165,13 @@ fn converts(ty: &DataType) -> bool {
 }
 
 /// Converts the branches of the set operation `node`.
-fn converted(node: LogicalPlan, cast: &Arc<ScalarUDF>) -> Result<Transformed<LogicalPlan>> {
+fn converted(
+    node: LogicalPlan,
+    of: Operator,
+    cast: &Arc<ScalarUDF>,
+) -> Result<Transformed<LogicalPlan>> {
     let mut all = Vec::new();
-    branches(&node, &mut all);
+    branches(&node, of, &mut all);
     let Some(columns) = all.first().map(|i| i.schema().fields().len()) else {
         return Ok(Transformed::no(node));
     };
@@ -130,36 +207,50 @@ fn converted(node: LogicalPlan, cast: &Arc<ScalarUDF>) -> Result<Transformed<Log
     if !needed {
         return Ok(Transformed::no(node));
     }
-    rebuilt(&node, &scales, cast).map(Transformed::yes)
+    rebuilt(&node, of, &scales, cast).map(Transformed::yes)
 }
 
 /// `node` with the columns of its branches that `scales` names converted.
 fn rebuilt(
     node: &LogicalPlan,
+    of: Operator,
     scales: &[Option<u8>],
     cast: &Arc<ScalarUDF>,
 ) -> Result<LogicalPlan> {
-    let further = |input: &Arc<LogicalPlan>| rebuilt(input, scales, cast).map(Arc::new);
+    let branch = |input: &LogicalPlan| converted_branch(input, scales, cast).map(Arc::new);
+    let chain = |union: &Union| {
+        let inputs = union.inputs.iter().enumerate().map(|(at, input)| {
+            if at == 0 && operator(input) == Some(of) {
+                rebuilt(input, of, scales, cast).map(Arc::new)
+            } else {
+                branch(input)
+            }
+        });
+        Union::try_new_with_loose_types(inputs.collect::<Result<_>>()?).map(LogicalPlan::Union)
+    };
     Ok(match node {
-        LogicalPlan::Union(union) => {
-            let inputs = union.inputs.iter().map(further);
-            LogicalPlan::Union(Union::try_new_with_loose_types(
-                inputs.collect::<Result<_>>()?,
-            )?)
-        }
-        LogicalPlan::Join(join) if plan_widths::set_operation(join) => {
-            let (left, right) = (further(&join.left)?, further(&join.right)?);
+        LogicalPlan::Union(union) => chain(union)?,
+        LogicalPlan::Distinct(Distinct::All(input)) => match input.as_ref() {
+            LogicalPlan::Union(union) => {
+                LogicalPlan::Distinct(Distinct::All(Arc::new(chain(union)?)))
+            }
+            _ => node.clone(),
+        },
+        LogicalPlan::Join(join) => {
+            let left = match join.left.as_ref() {
+                LogicalPlan::Distinct(Distinct::All(input)) => {
+                    Arc::new(LogicalPlan::Distinct(Distinct::All(branch(input)?)))
+                }
+                other => branch(other)?,
+            };
             let join = Join {
                 left,
-                right,
+                right: branch(&join.right)?,
                 ..join.clone()
             };
             LogicalPlan::Join(join).recompute_schema()?
         }
-        LogicalPlan::Distinct(Distinct::All(input)) => {
-            LogicalPlan::Distinct(Distinct::All(further(input)?))
-        }
-        leaf => converted_branch(leaf, scales, cast)?,
+        other => other.clone(),
     })
 }
 
@@ -179,7 +270,7 @@ fn converted_branch(
             let Some(scale) = scale else {
                 return value;
             };
-            let ty = field.data_type();
+            let ty = type_of(input, at);
             if is_timestamp_tz(ty) || !converts(ty) {
                 return value;
             }

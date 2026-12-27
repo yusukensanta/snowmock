@@ -465,37 +465,97 @@ fn set_operations_give_a_timestamp_tz() {
     assert_eq!(error.code, "100035", "{error}");
 }
 
-/// The branches further in are converted too, before duplicates are removed (#918).
+/// Which branches are converted together, each as recorded on 2026-12-27 (#918): those of
+/// a `UNION ALL` or a `UNION` chain without parentheses. A set operation further in is
+/// computed with its own types first, so `s UNION d` there is a `DATE`.
 #[test]
-fn set_operations_convert_the_branches_further_in() {
+fn only_a_chain_of_one_set_operator_is_converted_as_one() {
     let s = Session::new(&[
-        "create table u (tz timestamp_tz(3), d date, s varchar(30), t varchar(30))",
-        "insert into u select '2024-01-02 03:04:05.123 +0530', '2024-01-03', '2024-01-04 05:06:07.5', '2024-01-04 05:06:07.500'",
+        "create table u (tz timestamp_tz(3), tzs timestamp_tz(3), ltz timestamp_ltz(9), d date, s varchar(30), t varchar(30))",
+        "insert into u select '2024-01-02 03:04:05.123 +0530', '2024-01-04 05:06:07.500 -0800', '2024-01-02 03:04:05', '2024-01-03', '2024-01-04 05:06:07.5', '2024-01-04 05:06:07.500'",
     ]);
     let tz = "2024-01-02 03:04:05.123 +0530";
     let date = "2024-01-03 00:00:00.000 -0800";
     let string = "2024-01-04 05:06:07.500 -0800";
-    let all = [tz, date, string].join("; ");
+    let midnight = "2024-01-04 00:00:00.000 -0800";
+    // `s` is for `select s c from u`, and so on.
+    let written = |query: &str| {
+        let words = query.split(' ').map(|word| {
+            let column = word.trim_matches(['(', ')']);
+            match column {
+                "tz" | "tzs" | "ltz" | "d" | "s" | "t" => {
+                    word.replace(column, &format!("select {column} c from u"))
+                }
+                _ => word.to_string(),
+            }
+        });
+        words.collect::<Vec<_>>().join(" ")
+    };
+    for (query, expected) in [
+        ("s union t union all tz", vec![tz, string, string]),
+        ("s union all t union all tz", vec![tz, string, string]),
+        ("(s union all t) union all tz", vec![tz, string, string]),
+        ("s union t union tz", vec![tz, string]),
+        ("tz union s union t", vec![tz, string]),
+        ("s intersect t union all tz", vec![tz]),
+        ("tz union all (s except t)", vec![tz, string]),
+        ("d union s union tz", vec![tz, date, string]),
+        ("d union all s union all tz", vec![tz, date, string]),
+        ("d union all tz union all s", vec![tz, date, string]),
+        ("tz union all s union all d", vec![tz, date, string]),
+        ("d union all (s union all tz)", vec![tz, date, string]),
+        ("s union d union all tz", vec![tz, date, midnight]),
+        ("s union all d union tz", vec![tz, date, midnight]),
+        ("tz union all (d union all s)", vec![tz, date, midnight]),
+        ("tz union (d intersect s)", vec![tz]),
+        // `INTERSECT` and `EXCEPT` go two at a time.
+        ("s intersect t intersect tzs", vec![]),
+        ("tzs intersect s intersect t", vec![string]),
+        ("s intersect tzs intersect t", vec![string]),
+        ("s except t except tzs", vec![]),
+        ("d except s except tzs", vec![date]),
+        ("s minus t minus tz", vec![string]),
+    ] {
+        let text = format!("select c::varchar from ({}) order by 1", written(query));
+        assert_eq!(s.rows(&text), expected.join("; "), "{query}");
+    }
     for (query, expected) in [
         (
-            "select d c from u union select s from u union select tz from u",
-            all.clone(),
-        ),
-        (
-            "select s c from u union select d from u union all select tz from u",
-            all.clone(),
+            "select c from (select s c from u union all select t from u) except select tz from u",
+            vec![string],
         ),
         (
             "with a as (select d c from u union all select tz from u), b as (select c from a union select c from a) select c from b union all select d from u",
-            [tz, date, date].join("; "),
-        ),
-        // Two strings of one time are one row.
-        (
-            "select c from (select s c from u union all select t from u) except select tz from u",
-            string.to_string(),
+            vec![tz, date, date],
         ),
     ] {
         let text = format!("select c::varchar from ({query}) order by 1");
-        assert_eq!(s.rows(&text), expected, "{query}");
+        assert_eq!(s.rows(&text), expected.join("; "), "{query}");
     }
+    for query in [
+        "tz union all (ltz union all tz)",
+        "d union ltz union all tz",
+    ] {
+        let sql = written(query);
+        let error = s.svc.execute(&s.token, &sql).unwrap_err().error;
+        assert_eq!(error.code, "001790", "{query}: {error}");
+    }
+    let sql = "select d, d from u union all select tz, tz from u";
+    let rows = s.run(&format!(
+        "select a::varchar || ',' || b::varchar from ({sql}) x(a, b) order by 1"
+    ));
+    assert_eq!(rows.rows.len(), 2);
+}
+
+/// What differs from Snowflake: it computes a parenthesized `d UNION ALL s` on the left
+/// first, which gives midnight for `s`. The plan doesn't keep the parentheses.
+#[test]
+fn parentheses_on_the_left_are_not_seen() {
+    let s = Session::new(&[
+        "create table u (tz timestamp_tz(3), d date, s varchar(30))",
+        "insert into u select '2024-01-02 03:04:05.123 +0530', '2024-01-03', '2024-01-04 05:06:07.5'",
+    ]);
+    let sql = "(select d c from u union all select s from u) union all select tz from u";
+    let rows = s.rows(&format!("select c::varchar from ({sql}) order by 1"));
+    assert!(rows.ends_with("2024-01-04 05:06:07.500 -0800"), "{rows}");
 }
