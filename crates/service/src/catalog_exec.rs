@@ -29,6 +29,7 @@ use snowmock_sql::{
 
 use crate::data_exec::{Rows, no_such_table};
 use crate::gate::{Lane, Turn};
+use crate::get_ddl_objects::referred;
 use crate::info_schema::{missing, no_privileges};
 use crate::temporary::is_temporary;
 use crate::{Column, SessionContext};
@@ -848,6 +849,8 @@ impl CatalogExec<'_> {
             check_retention(table.kind, days)?;
             table.settings.retention_days = Some(days);
         }
+        table.settings.change_tracking |= self.table_options.change_tracking;
+        table.settings.schema_evolution |= self.table_options.schema_evolution;
         if let Some(key) = &self.table_options.cluster_by {
             cluster_by(table, key)?;
         }
@@ -893,6 +896,9 @@ impl CatalogExec<'_> {
                 .table(&d, &s, &t)?
                 .ok_or_else(|| missing(source))?;
             constraint::drop_dead(self.store, &mut like)?;
+            // Neither flag comes along (recorded 2026-12-27).
+            like.settings.change_tracking = false;
+            like.settings.schema_evolution = false;
             (like.columns, like.constraints, like.settings)
         };
         for column in &mut columns {
@@ -1008,6 +1014,8 @@ impl CatalogExec<'_> {
         table.schema = schema;
         table.name = name;
         table.kind = kind;
+        // Change tracking comes along, schema evolution doesn't (recorded).
+        table.settings.schema_evolution = false;
         table.created_on = self.now;
         table.owner.clone_from(&self.context.role);
         table.comment = comment.or(table.comment);
@@ -1281,8 +1289,28 @@ impl CatalogExec<'_> {
         if created == Created::Replaced {
             self.reassign_from_role(&key, &self.context.role)?;
         }
+        if ty.name == "STREAM" && created != Created::AlreadyExisted {
+            self.track_changes(&key)?;
+        }
         let shown = key.name;
         Ok(Self::created(created, &ty.display_name(), &shown))
+    }
+
+    /// Turns change tracking on for the table of a stream, as Snowflake does
+    /// (recorded 2026-12-27).
+    fn track_changes(&self, stream: &ObjectKey) -> SfResult<()> {
+        let Some(stream) = self.store.object(stream)? else {
+            return Ok(());
+        };
+        for &[database, schema, name] in referred(&stream).iter().flatten() {
+            if let Some(mut table) = self.store.table(database, schema, name)?
+                && !table.settings.change_tracking
+            {
+                table.settings.change_tracking = true;
+                self.store.update_table((database, schema, name), table)?;
+            }
+        }
+        Ok(())
     }
 
     /// [`typed::REFERS`] of a stream or task; `None` when a name can't be

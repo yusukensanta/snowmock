@@ -210,6 +210,13 @@ pub struct TableSettings {
     pub recluster_suspended: bool,
     /// `DATA_RETENTION_TIME_IN_DAYS`, when it was set.
     pub retention_days: Option<u64>,
+    /// `CHANGE_TRACKING`, also turned on by a stream on the table. An older
+    /// version kept no answer.
+    #[serde(default)]
+    pub change_tracking: bool,
+    /// `ENABLE_SCHEMA_EVOLUTION`. As for [`Self::change_tracking`].
+    #[serde(default)]
+    pub schema_evolution: bool,
 }
 
 impl Table {
