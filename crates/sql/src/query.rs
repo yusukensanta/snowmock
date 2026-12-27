@@ -3319,7 +3319,7 @@ impl SqlQuery {
         let mut merged = self.clone();
         crate::sample::rewrite(&mut merged.query, &self.ctes)?;
         // A sample is a random choice by now.
-        crate::computed_once::check(&merged.query)?;
+        crate::computed_once::mark(&mut merged.query)?;
         crate::using::rewrite(&mut merged.query, self, resolve, columns, budget)?;
         let mut query = merged.rendered(resolve, columns, budget);
         budget.check()?;

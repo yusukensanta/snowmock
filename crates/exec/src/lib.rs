@@ -20,6 +20,7 @@ mod aggregates;
 mod alias_columns;
 mod args;
 mod arith;
+mod arith_chains;
 mod as_text;
 mod assign;
 mod average;
@@ -1405,6 +1406,7 @@ async fn plan(
     let plan = set_cells::strip(plan)
         .and_then(scalar_subqueries::check)
         .and_then(concat::joined)
+        .and_then(arith_chains::joined)
         .and_then(collecting::prepare)
         .and_then(stored_paths::mark)
         .and_then(|p| variant::rewrite(p, &time.time_zone))

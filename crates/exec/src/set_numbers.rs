@@ -50,6 +50,7 @@ use datafusion::logical_expr::{
 use snowmock_core::SfError;
 
 use crate::arith::{Fixed, MAX_PRECISION, Operand, operand, string_literal};
+use crate::arith_chains;
 use crate::iff;
 use crate::iff::sf;
 use crate::ltz::{input_schema, map_named};
@@ -402,6 +403,8 @@ fn takes_numbers(function: &str) -> bool {
 /// number as well take the number.
 fn text_uses(mut expr: Expr, schema: &DFSchema) -> Transformed<Expr> {
     let changed = match &mut expr {
+        // It stands for operators, and has the number in a cast.
+        Expr::ScalarFunction(f) if arith_chains::type_of(f).is_some() => false,
         Expr::ScalarFunction(f) => {
             let numbers =
                 gives_an_argument(f.name()) && f.args.iter().any(|a| other_number(a, schema));
