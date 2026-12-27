@@ -980,6 +980,15 @@ enum Kind {
     Hidden,
 }
 
+/// An item of a `WITH` in front of a `CALL`, by its tokens.
+struct WithItem {
+    /// Its name, where it starts.
+    name: usize,
+    is_procedure: bool,
+    /// The token after it.
+    end: usize,
+}
+
 struct Reader<'a> {
     sql: &'a str,
     /// Without blanks and comments.
@@ -1561,7 +1570,7 @@ impl<'a> Reader<'a> {
 
     /// Where the `CALL` of a `WITH … CALL` that starts here is, and the items before
     /// it: the name, whether it is a procedure, and the tokens of each.
-    fn with_items(&self) -> Option<(usize, Vec<(usize, bool, usize)>)> {
+    fn with_items(&self) -> Option<(usize, Vec<WithItem>)> {
         let mut at = self.at;
         if !self.is(at, "WITH") {
             return None;
@@ -1598,7 +1607,11 @@ impl<'a> Reader<'a> {
             } else {
                 return None;
             }
-            items.push((name, is_procedure, at));
+            items.push(WithItem {
+                name,
+                is_procedure,
+                end: at,
+            });
             if !self.is_token(at, &Token::Comma) {
                 return self.is(at, "CALL").then_some((at, items));
             }
@@ -1615,7 +1628,12 @@ impl<'a> Reader<'a> {
             procedures: Vec::new(),
             queries: Vec::new(),
         };
-        for (at, is_procedure, end) in items {
+        for WithItem {
+            name: at,
+            is_procedure,
+            end,
+        } in items
+        {
             if !is_procedure {
                 with.queries.push(self.replaced(at, end)?);
                 continue;
