@@ -18,12 +18,12 @@ use arrow::array::{
     RecordBatch, StringArray, Time32MillisecondArray, TimestampMillisecondArray,
 };
 use arrow::datatypes::{Field, Schema};
-use flate2::write::GzEncoder;
+use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
 use snowmock_core::{SfError, SfResult, SfType, Value, civil};
 use snowmock_storage::unload::write_parquet_files;
 
 use crate::as_text;
-use crate::load::decimal_text;
+use crate::load::{Compression, decimal_text};
 use crate::session_formats::SessionFormats;
 use crate::variant::json::{self, Json};
 use crate::variant::typed::{Scale, Typed};
@@ -52,17 +52,17 @@ pub struct CsvFormat {
 /// The type of the files, with what is particular to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileType {
-    /// CSV, gzip or not.
+    /// CSV, compressed or not.
     Csv {
         /// How values are written.
         format: CsvFormat,
-        /// Whether the file is compressed.
-        gzip: bool,
+        /// `COMPRESSION`; `AUTO` is gzip.
+        compression: Compression,
     },
-    /// JSON: one value on each line, gzip or not.
+    /// JSON: one value on each line, compressed or not.
     Json {
-        /// Whether the file is compressed.
-        gzip: bool,
+        /// `COMPRESSION`; `AUTO` is gzip.
+        compression: Compression,
     },
     /// Parquet, with Snappy or without compression.
     Parquet {
@@ -317,6 +317,11 @@ impl CsvFormat {
 enum Output {
     Plain(Vec<u8>),
     Gzip(Box<GzEncoder<Vec<u8>>>),
+    Zstd(Box<zstd::stream::write::Encoder<'static, Vec<u8>>>),
+    Bz2(Box<bzip2::write::BzEncoder<Vec<u8>>>),
+    Brotli(Box<brotli::CompressorWriter<Vec<u8>>>),
+    Deflate(Box<ZlibEncoder<Vec<u8>>>),
+    RawDeflate(Box<DeflateEncoder<Vec<u8>>>),
 }
 
 fn write_error(e: impl std::fmt::Display) -> SfError {
@@ -324,23 +329,51 @@ fn write_error(e: impl std::fmt::Display) -> SfError {
 }
 
 impl Output {
-    fn new(gzip: bool) -> Self {
-        if gzip {
-            Self::Gzip(Box::new(GzEncoder::new(
+    /// A file in `compression`; `AUTO` is gzip.
+    fn new(compression: Compression) -> SfResult<Self> {
+        let level = flate2::Compression::default();
+        Ok(match compression {
+            Compression::None => Self::Plain(Vec::new()),
+            Compression::Auto | Compression::Gzip => {
+                Self::Gzip(Box::new(GzEncoder::new(Vec::new(), level)))
+            }
+            Compression::Zstd => Self::Zstd(Box::new(
+                zstd::stream::write::Encoder::new(Vec::new(), 0).map_err(write_error)?,
+            )),
+            Compression::Bz2 => Self::Bz2(Box::new(bzip2::write::BzEncoder::new(
                 Vec::new(),
-                flate2::Compression::default(),
-            )))
-        } else {
-            Self::Plain(Vec::new())
-        }
+                bzip2::Compression::default(),
+            ))),
+            // The quality and window that the `brotli` command has by itself
+            // would take seconds for a large file.
+            Compression::Brotli => Self::Brotli(Box::new(brotli::CompressorWriter::new(
+                Vec::new(),
+                4096,
+                5,
+                22,
+            ))),
+            Compression::Deflate => Self::Deflate(Box::new(ZlibEncoder::new(Vec::new(), level))),
+            Compression::RawDeflate => {
+                Self::RawDeflate(Box::new(DeflateEncoder::new(Vec::new(), level)))
+            }
+        })
     }
 
     fn write(&mut self, text: &str) -> SfResult<()> {
+        let bytes = text.as_bytes();
         match self {
-            Self::Plain(bytes) => bytes.extend_from_slice(text.as_bytes()),
-            Self::Gzip(gzip) => gzip.write_all(text.as_bytes()).map_err(write_error)?,
+            Self::Plain(plain) => {
+                plain.extend_from_slice(bytes);
+                Ok(())
+            }
+            Self::Gzip(out) => out.write_all(bytes),
+            Self::Zstd(out) => out.write_all(bytes),
+            Self::Bz2(out) => out.write_all(bytes),
+            Self::Brotli(out) => out.write_all(bytes),
+            Self::Deflate(out) => out.write_all(bytes),
+            Self::RawDeflate(out) => out.write_all(bytes),
         }
-        Ok(())
+        .map_err(write_error)
     }
 
     /// How many bytes the file has so far; what the compression still holds
@@ -348,15 +381,27 @@ impl Output {
     fn len(&self) -> usize {
         match self {
             Self::Plain(bytes) => bytes.len(),
-            Self::Gzip(gzip) => gzip.get_ref().len(),
+            Self::Gzip(out) => out.get_ref().len(),
+            Self::Zstd(out) => out.get_ref().len(),
+            Self::Bz2(out) => out.get_ref().len(),
+            Self::Brotli(out) => out.get_ref().len(),
+            Self::Deflate(out) => out.get_ref().len(),
+            Self::RawDeflate(out) => out.get_ref().len(),
         }
     }
 
     fn finish(self) -> SfResult<Vec<u8>> {
         match self {
             Self::Plain(bytes) => Ok(bytes),
-            Self::Gzip(gzip) => gzip.finish().map_err(write_error),
+            Self::Gzip(out) => out.finish(),
+            Self::Zstd(out) => out.finish(),
+            Self::Bz2(out) => out.finish(),
+            // Ends the stream; what it can't write, a `Vec` never refuses.
+            Self::Brotli(out) => Ok(out.into_inner()),
+            Self::Deflate(out) => out.finish(),
+            Self::RawDeflate(out) => out.finish(),
         }
+        .map_err(write_error)
     }
 }
 
@@ -370,8 +415,14 @@ impl Unloading<'_> {
     /// hold; `100171` for a timestamp with a zone in a Parquet file.
     pub fn files(&self, rows: &[&[Value]]) -> SfResult<Vec<Written>> {
         match self.file_type {
-            FileType::Csv { format, gzip } => {
-                self.text_files(rows, *gzip, &format.header(self.columns), |row, line| {
+            FileType::Csv {
+                format,
+                compression,
+            } => self.text_files(
+                rows,
+                *compression,
+                &format.header(self.columns),
+                |row, line| {
                     for (i, (value, column)) in row.iter().zip(self.columns).enumerate() {
                         if i > 0 {
                             line.push(format.field_delimiter);
@@ -380,9 +431,9 @@ impl Unloading<'_> {
                         format.field(value, column.ty, line)?;
                     }
                     Ok(())
-                })
-            }
-            FileType::Json { gzip } => {
+                },
+            ),
+            FileType::Json { compression } => {
                 let [UnloadColumn { name, ty, .. }] = self.columns else {
                     return Err(not_json());
                 };
@@ -390,7 +441,7 @@ impl Unloading<'_> {
                     return Err(not_json());
                 }
                 let header = format!("{}\n", Json::String((*name).to_string()).compact());
-                self.text_files(rows, *gzip, &header, |row, line| {
+                self.text_files(rows, *compression, &header, |row, line| {
                     // SQL NULL is an empty line.
                     let value = row.first().unwrap_or(&Value::Null);
                     line.push_str(
@@ -419,14 +470,14 @@ impl Unloading<'_> {
     fn text_files(
         &self,
         rows: &[&[Value]],
-        gzip: bool,
+        compression: Compression,
         header: &str,
         line: impl Fn(&[Value], &mut String) -> SfResult<()>,
     ) -> SfResult<Vec<Written>> {
         let mut files = Vec::new();
         let mut rows = rows.iter().peekable();
         while rows.peek().is_some() {
-            let mut out = Output::new(gzip);
+            let mut out = Output::new(compression)?;
             let (mut input_bytes, mut written) = (0, 0);
             if self.header {
                 out.write(header)?;
@@ -629,10 +680,29 @@ mod tests {
             .collect();
         let file_type = FileType::Csv {
             format: format.clone(),
-            gzip: false,
+            compression: Compression::None,
         };
         let files = files(&columns, &[row], &file_type, false, 1000).unwrap();
         String::from_utf8(files[0].bytes.clone()).unwrap()
+    }
+
+    #[test]
+    fn a_text_file_in_each_compression_is_read_back() {
+        for compression in [
+            Compression::Gzip,
+            Compression::Zstd,
+            Compression::Bz2,
+            Compression::Brotli,
+            Compression::Deflate,
+            Compression::RawDeflate,
+        ] {
+            let mut out = Output::new(compression).unwrap();
+            out.write("1,a\n").unwrap();
+            out.write("2,b\n").unwrap();
+            let bytes = out.finish().unwrap();
+            let read = crate::load::text("a", bytes, compression).unwrap();
+            assert_eq!(read, "1,a\n2,b\n", "{compression:?}");
+        }
     }
 
     #[test]
@@ -757,7 +827,7 @@ mod tests {
             };
             let file_type = FileType::Csv {
                 format,
-                gzip: false,
+                compression: Compression::None,
             };
             let row = vec![Value::Null; columns.len()];
             let files = files(&columns, &[row], &file_type, false, 1000).unwrap();
@@ -779,7 +849,7 @@ mod tests {
     fn an_empty_string_needs_an_enclosure() {
         let file_type = FileType::Csv {
             format: csv(),
-            gzip: false,
+            compression: Compression::None,
         };
         let columns = [("A", SfType::TEXT)];
         let rows = [vec![Value::text("")]];
@@ -789,7 +859,7 @@ mod tests {
         for (null, code) in [(Some(String::new()), Some("100093")), (None, None)] {
             let file_type = FileType::Csv {
                 format: CsvFormat { null, ..csv() },
-                gzip: false,
+                compression: Compression::None,
             };
             let written = files(&columns, &[vec![Value::Null]], &file_type, false, 1000);
             assert_eq!(written.err().map(|e| e.code).as_deref(), code);
@@ -800,7 +870,7 @@ mod tests {
     fn a_full_file_is_followed_by_another_one() {
         let file_type = FileType::Csv {
             format: csv(),
-            gzip: false,
+            compression: Compression::None,
         };
         let rows: Vec<_> = (0..5).map(|i| vec![Value::text(format!("r{i}"))]).collect();
         let columns = [("A", SfType::TEXT)];
@@ -823,7 +893,9 @@ mod tests {
 
     #[test]
     fn json_is_one_value_on_each_line() {
-        let json = FileType::Json { gzip: false };
+        let json = FileType::Json {
+            compression: Compression::None,
+        };
         let rows = [
             vec![Value::text("{\n  \"a\": 1\n}")],
             vec![Value::Null],

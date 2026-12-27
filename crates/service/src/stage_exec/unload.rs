@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use snowmock_exec::SessionFormats;
+use snowmock_exec::load::Compression;
 use snowmock_exec::unload::{self as files, CsvFormat, FileType, UnloadColumn, Unloading, Written};
 use snowmock_sql::stage::Unload;
 
@@ -230,16 +231,42 @@ impl<'a> CopyOptions<'a> {
     }
 }
 
-/// Whether a CSV or JSON file is compressed with gzip.
-fn gzip(key: &str, value: &OptionValue) -> SfResult<bool> {
+/// How a CSV or JSON file is compressed, `AUTO` being gzip.
+fn text_compression(key: &str, value: &OptionValue) -> SfResult<Compression> {
     let found = as_written(value);
-    match found.to_ascii_uppercase().as_str() {
-        "AUTO" | "GZIP" => Ok(true),
-        "NONE" => Ok(false),
-        "BZ2" | "BROTLI" | "ZSTD" | "DEFLATE" | "RAW_DEFLATE" | "SNAPPY" | "LZO" => Err(
-            SfError::not_supported(format!("COPY INTO <location> with COMPRESSION = {found}")),
-        ),
-        _ => Err(invalid(key, &found)),
+    Ok(match found.to_ascii_uppercase().as_str() {
+        "AUTO" | "GZIP" => Compression::Gzip,
+        "ZSTD" => Compression::Zstd,
+        "BZ2" => Compression::Bz2,
+        "BROTLI" => Compression::Brotli,
+        "DEFLATE" => Compression::Deflate,
+        "RAW_DEFLATE" => Compression::RawDeflate,
+        "NONE" => Compression::None,
+        // Recorded.
+        "SNAPPY" | "LZO" => {
+            return Err(SfError::new(
+                "002006",
+                "42601",
+                format!(
+                    "SQL compilation error:\nInvalid compression format {}",
+                    found.to_ascii_uppercase()
+                ),
+            ));
+        }
+        _ => return Err(invalid(key, &found)),
+    })
+}
+
+/// The end that a compression gives a file's name (recorded).
+fn compressed_ending(compression: Compression) -> &'static str {
+    match compression {
+        Compression::Auto | Compression::Gzip => ".gz",
+        Compression::Zstd => ".zst",
+        Compression::Bz2 => ".bz2",
+        Compression::Brotli => ".br",
+        Compression::Deflate => ".deflate",
+        Compression::RawDeflate => ".raw_deflate",
+        Compression::None => "",
     }
 }
 
@@ -295,7 +322,9 @@ fn file_type(options: &Options) -> SfResult<(FileType, String)> {
         _ => return Err(invalid(type_key, &ty)),
     };
     let mut extension = extension.to_string();
+    // Snappy for Parquet, and for the text formats which compression.
     let mut compressed = true;
+    let mut text_compressed = Compression::Gzip;
     let (mut escape, mut escape_unenclosed) = (None, Some('\\'));
     // The options that mean the same as for reading.
     let mut shared = Options::new();
@@ -322,7 +351,7 @@ fn file_type(options: &Options) -> SfResult<(FileType, String)> {
             "COMPRESSION" if ty.eq_ignore_ascii_case("PARQUET") => {
                 compressed = snappy(value)?;
             }
-            "COMPRESSION" => compressed = gzip(written, value)?,
+            "COMPRESSION" => text_compressed = text_compression(written, value)?,
             "SNAPPY_COMPRESSION" => compressed = flag(written, value)?,
             "ESCAPE" => escape = character(written, value)?,
             "ESCAPE_UNENCLOSED_FIELD" => escape_unenclosed = character(written, value)?,
@@ -346,7 +375,9 @@ fn file_type(options: &Options) -> SfResult<(FileType, String)> {
     let file_type = match ty.to_ascii_uppercase().as_str() {
         "JSON" => {
             json_format(&shared)?;
-            FileType::Json { gzip: compressed }
+            FileType::Json {
+                compression: text_compressed,
+            }
         }
         "PARQUET" => {
             parquet_format(&shared)?;
@@ -377,13 +408,11 @@ fn file_type(options: &Options) -> SfResult<(FileType, String)> {
                     null: read.null_if.into_iter().next(),
                     empty_field_as_null: read.empty_field_as_null,
                 },
-                gzip: compressed,
+                compression: text_compressed,
             }
         }
     };
-    if compressed {
-        ending.push_str(".gz");
-    }
+    ending.push_str(compressed_ending(text_compressed));
     Ok((file_type, ending))
 }
 
@@ -848,6 +877,45 @@ mod tests {
 
         fn text(&self, location: &str) -> String {
             String::from_utf8(self.content(location)).unwrap()
+        }
+    }
+
+    #[test]
+    fn an_unload_compresses_as_it_is_told_and_names_the_file_after_it() {
+        let f = Fixture::new();
+        for (compression, ending) in [
+            ("ZSTD", ".csv.zst"),
+            ("BZ2", ".csv.bz2"),
+            ("BROTLI", ".csv.br"),
+            ("DEFLATE", ".csv.deflate"),
+            ("RAW_DEFLATE", ".csv.raw_deflate"),
+        ] {
+            f.run(&format!(
+                "COPY INTO @s/{compression}/ FROM (SELECT 1, 'a') \
+                 FILE_FORMAT = (COMPRESSION = {compression})"
+            ));
+            // Read back, with the compression named.
+            let rows = f.run(&format!("LIST @s/{compression}/"));
+            assert!(
+                format!("{rows:?}").contains(ending),
+                "{compression}: {rows:?}"
+            );
+            f.run(&format!(
+                "CREATE OR REPLACE FILE FORMAT ff TYPE = CSV COMPRESSION = {compression}"
+            ));
+            let read = f.run(&format!(
+                "SELECT $2 FROM @s/{compression}/ (FILE_FORMAT => ff)"
+            ));
+            assert!(
+                format!("{read:?}").contains("\"a\""),
+                "{compression}: {read:?}"
+            );
+        }
+        for compression in ["LZO", "SNAPPY"] {
+            let e = f.error(&format!(
+                "COPY INTO @s/x/ FROM (SELECT 1) FILE_FORMAT = (COMPRESSION = {compression})"
+            ));
+            assert_eq!(e.0, "002006", "{compression}");
         }
     }
 
@@ -1389,7 +1457,6 @@ mod tests {
         }
         for options in [
             "VALIDATION_MODE = RETURN_ROWS",
-            "FILE_FORMAT = (COMPRESSION = BZ2)",
             "FILE_FORMAT = (DATE_FORMAT = 'DD.MM.YYYY')",
             "FILE_FORMAT = (RECORD_DELIMITER = ';')",
             "FILE_FORMAT = (FIELD_DELIMITER = '||')",
