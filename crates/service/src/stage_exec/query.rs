@@ -247,8 +247,7 @@ impl CatalogExec<'_> {
         staging: &Staging<'_>,
     ) -> SfResult<Vec<super::Selected>> {
         let path = &read.source.location.path;
-        // `@s//a.csv` names the file `/a.csv`, which no stage has (recorded).
-        if staging.mode == Mode::Describe || path.starts_with('/') {
+        if staging.mode == Mode::Describe {
             return Ok(Vec::new());
         }
         let pattern = read.source.pattern.as_deref();
