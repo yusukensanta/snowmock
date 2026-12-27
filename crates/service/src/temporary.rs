@@ -1,14 +1,15 @@
-//! Temporary tables (`tables.rs`), stages and file formats: what a session
-//! makes with `CREATE TEMPORARY TABLE` is its own, hides a permanent object of the same
-//! name, and goes when the session ends.
+//! Temporary tables (`tables.rs`), views, stages and file formats: what a
+//! session makes with `CREATE TEMPORARY` is its own, hides a permanent object
+//! of the same name (a view also hides a table), and goes when the session ends.
 //!
 //! They are not in the metadata store. [`Temporary`] is part of the session,
 //! and [`crate::txn::Recording`], the store that the session's statements
 //! use, asks it first. How they behave beside permanent objects is recorded
-//! (2026-12-25, `docs/internals/stages.md`).
+//! (`docs/internals/stages.md`, `views-and-ctas.md`).
 
 mod tables;
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use snowmock_catalog::grant::{self, Grant, Securable};
@@ -21,7 +22,7 @@ use snowmock_storage::stage::StageStore;
 pub(crate) use self::tables::{Sessions, Tables};
 
 /// The types whose temporary objects belong to a session.
-const KINDS: &[&str] = &["STAGE", "FILE FORMAT"];
+const KINDS: &[&str] = &["STAGE", "FILE FORMAT", "VIEW"];
 
 #[derive(Debug)]
 struct Entry {
@@ -43,11 +44,17 @@ pub(crate) struct Temporary {
     pub(crate) tables: Tables,
 }
 
-/// Whether `object` was created with `TEMPORARY`.
-fn is_temporary(object: &CatalogObject) -> bool {
-    let words = object.properties.get("MODIFIERS");
+/// Whether a modifier of `CREATE` makes the object temporary. `VOLATILE` does
+/// for a view (recorded); for a routine it says something else.
+pub(crate) fn makes_temporary(kind: &str, word: &str) -> bool {
+    word == "TEMPORARY" || word == "TEMP" || (kind == "VIEW" && word == "VOLATILE")
+}
+
+/// Whether an object of this type and these properties was created temporary.
+pub(crate) fn is_temporary(kind: &str, properties: &BTreeMap<String, String>) -> bool {
+    let words = properties.get("MODIFIERS");
     let mut words = words.into_iter().flat_map(|words| words.split(' '));
-    KINDS.contains(&&*object.key.kind) && words.any(|w| w == "TEMPORARY" || w == "TEMP")
+    words.any(|word| makes_temporary(kind, word))
 }
 
 /// When the schema of `key` was created.
@@ -123,6 +130,51 @@ impl Temporary {
         Ok(live(&mut self.entries(inner)?, key).map(|e| e.object.clone()))
     }
 
+    /// Whether there is a temporary view of this name, which hides a table of
+    /// the name.
+    pub(crate) fn has_view(
+        &self,
+        inner: &dyn MetadataStore,
+        (database, schema, name): (&str, &str, &str),
+    ) -> SfResult<bool> {
+        let named = |e: &Entry| {
+            let key = &e.object.key;
+            e.dropped_on.is_none()
+                && !e.gone
+                && key.kind == "VIEW"
+                && key.name == name
+                && key.database.as_deref() == Some(database)
+                && key.schema.as_deref() == Some(schema)
+        };
+        // Every look for a table asks: the schemas are read only when needed.
+        if !self.locked()?.iter().any(named) {
+            return Ok(false);
+        }
+        Ok(self.entries(inner)?.iter().any(named))
+    }
+
+    /// The permanent objects of a type in `database` that temporary ones hide.
+    pub(crate) fn hidden(
+        &self,
+        inner: &dyn MetadataStore,
+        kind: &str,
+        database: &str,
+    ) -> SfResult<Vec<CatalogObject>> {
+        let keys: Vec<ObjectKey> = self
+            .entries(inner)?
+            .iter()
+            .filter(|e| e.dropped_on.is_none() && !e.gone)
+            .map(|e| &e.object.key)
+            .filter(|key| key.kind == kind && key.database.as_deref() == Some(database))
+            .cloned()
+            .collect();
+        let mut hidden = Vec::new();
+        for key in keys {
+            hidden.extend(inner.object(&key)?);
+        }
+        Ok(hidden)
+    }
+
     /// Puts the temporary objects of a type among the permanent ones
     /// (`found`), instead of those that they hide.
     pub(crate) fn among(
@@ -155,7 +207,8 @@ impl Temporary {
         object: CatalogObject,
         mode: CreateMode,
     ) -> SfResult<Result<Created, CatalogObject>> {
-        if !is_temporary(&object) {
+        let kind = &*object.key.kind;
+        if !KINDS.contains(&kind) || !is_temporary(kind, &object.properties) {
             return Ok(Err(object));
         }
         let key = &object.key;
@@ -222,7 +275,8 @@ impl Temporary {
     /// Replaces the temporary object `old`, possibly under a new name; false
     /// if there is none. The name of a permanent object is taken, while a
     /// permanent one can get the name of a temporary one; and a temporary
-    /// object stays in its schema (recorded).
+    /// stage or file format stays in its schema, where a view moves
+    /// (recorded).
     pub(crate) fn update(
         &self,
         inner: &dyn MetadataStore,
@@ -237,7 +291,14 @@ impl Temporary {
         if key != old && (live(&mut entries, key).is_some() || inner.object(key)?.is_some()) {
             return Err(already_exists(&key.qualified()));
         }
-        if (&key.database, &key.schema) != (&old.database, &old.schema) {
+        let moved = (&key.database, &key.schema) != (&old.database, &old.schema);
+        let new_schema_on = schema_on(inner, key)?;
+        if moved && key.kind == "VIEW" && new_schema_on.is_none() {
+            let parts = key.database.iter().chain(&key.schema);
+            let name: Vec<&str> = parts.map(String::as_str).collect();
+            return Err(does_not_exist("Schema", &name.join(".")));
+        }
+        if moved && key.kind != "VIEW" {
             let kind = if key.kind == "STAGE" {
                 "Stage"
             } else {
@@ -250,6 +311,7 @@ impl Temporary {
                 grant::renamed(&mut entry.grants, old, key);
             }
             entry.object = object.clone();
+            entry.schema_on = new_schema_on;
         }
         Ok(true)
     }

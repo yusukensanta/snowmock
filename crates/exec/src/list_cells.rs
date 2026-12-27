@@ -688,8 +688,9 @@ fn column(cells: &[Seen]) -> Result<Column> {
         fits(cells, to)?;
     }
     let to = match common {
-        // The engine makes one type of numbers.
-        Some((Type::Number(_) | Type::Float, true)) if !has_text(cells) => None,
+        // The engine makes one type of numbers, but a decimal of a decimal and
+        // a `FLOAT` (#934).
+        Some((Type::Number(_), true)) if !has_text(cells) => None,
         Some((ty, true)) => Some(ty),
         _ => None,
     };

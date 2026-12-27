@@ -41,6 +41,11 @@ async fn healthz() -> Json<Health> {
     })
 }
 
+/// The most bytes that the body of a statement may have, once decompressed. The
+/// text of a large `INSERT` has megabytes, but as nobody is logged in yet while
+/// the body is read, there has to be an end (#958).
+pub(crate) const MAX_STATEMENT_BODY: usize = 64 * 1024 * 1024;
+
 /// Builds the HTTP router around `service`. Kept separate from [`serve`] so
 /// tests can call it without binding a port.
 pub fn router(service: Arc<Service>) -> Router {
@@ -55,10 +60,11 @@ pub fn router(service: Arc<Service>) -> Router {
         )
         .layer(DefaultBodyLimit::disable())
         .with_state(state.clone());
+    let query = post(routes::query).layer(DefaultBodyLimit::max(MAX_STATEMENT_BODY));
     Router::new()
         .route("/healthz", get(healthz))
         .route("/session/v1/login-request", post(routes::login))
-        .route("/queries/v1/query-request", post(routes::query))
+        .route("/queries/v1/query-request", query)
         .route("/monitoring/queries/{id}", get(routes::query_status))
         .route("/session/heartbeat", post(routes::heartbeat))
         .route("/session", post(routes::session))
@@ -195,6 +201,25 @@ mod tests {
         // ANALYTICS does not exist yet, so like Snowflake there is no current database.
         assert_eq!(res["data"]["sessionInfo"]["databaseName"], Value::Null);
         res["data"]["token"].as_str().unwrap().to_string()
+    }
+
+    /// The body of a request may have more than the 2 MB that axum allows, and
+    /// past the server's own limit the client is told (#958).
+    #[tokio::test]
+    async fn a_statement_of_several_megabytes_runs() {
+        let app = app();
+        let token = login(&app).await;
+        let run = async |characters: usize| {
+            let sql = format!("select length('{}') as n", "x".repeat(characters));
+            let body = Some(json!({ "sqlText": sql }));
+            call(&app, "/queries/v1/query-request", Some(&token), body).await
+        };
+        let res = run(3_000_000).await;
+        assert_eq!(res["data"]["rowset"], json!([["3000000"]]), "{res}");
+        let res = run(MAX_STATEMENT_BODY).await;
+        assert_eq!(res["success"], false);
+        assert_eq!(res["code"], "SNOWMOCK-0001", "{res}");
+        assert!(res["message"].as_str().unwrap().contains("64 MB"), "{res}");
     }
 
     #[tokio::test]

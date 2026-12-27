@@ -5,6 +5,11 @@
 //!
 //! - a string of a tuple in `(a, b) IN ((…), …)`;
 //! - the default of `LAG` and `LEAD`.
+//!
+//! Any other mix of the value and the default of `LAG` and `LEAD` is converted
+//! as in a conditional ([`crate::mixed_texts`]), to the type that
+//! [`crate::shift`] declared while the query was planned. A number with a text
+//! default keeps the value's type, which the text has to fit.
 
 use crate::typing::TypeOf as _;
 use arrow::datatypes::DataType;
@@ -13,10 +18,12 @@ use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::Cast;
 use datafusion::logical_expr::{Expr, LogicalPlan};
+use std::sync::Arc;
 
 use snowmock_core::SfError;
 
 use crate::ltz::{input_schema, map_named};
+use crate::{mixed_texts, widths};
 
 /// Casts `text` to the type of `beside`, if it is a string and that a date or
 /// time. Whether it did.
@@ -71,6 +78,30 @@ fn checked_number(default: &Expr, value: &Expr, schema: &DFSchema) -> Result<()>
     Err(DataFusionError::External(Box::new(error)))
 }
 
+/// Reads the value of `LAG` or `LEAD` and its default as one type, as a
+/// conditional of the two is (recorded 2026-12-27, #942). Whether that changed
+/// either.
+fn shifted(value: &mut Expr, default: &mut Expr, schema: &DFSchema) -> Result<bool> {
+    // The type of a text default depends on what it says, which the planner
+    // didn't know.
+    if value.type_of(schema)?.is_numeric() && default.type_of(schema)?.is_string() {
+        return Ok(false);
+    }
+    let before = (value.clone(), default.clone());
+    let tag = Arc::new(widths::tag_function());
+    mixed_texts::convert(&mut [&mut *value, &mut *default], schema, &tag)?;
+    if (&*value, &*default) == (&before.0, &before.1) {
+        return Ok(false);
+    }
+    // A number beside a text that is read as one takes its type.
+    let to = value.type_of(schema)?;
+    let from = default.type_of(schema)?;
+    if matches!(to, DataType::Decimal128(..)) && from.is_numeric() && to != from {
+        *default = Expr::Cast(Cast::new(Box::new(std::mem::take(default)), to));
+    }
+    Ok(true)
+}
+
 /// The values of a tuple.
 fn tuple(expr: &mut Expr) -> Option<&mut Vec<Expr>> {
     match expr {
@@ -109,7 +140,7 @@ fn expr(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         Expr::WindowFunction(w) if matches!(w.fun.name(), "lag" | "lead") => {
             if let [value, _, default, ..] = w.params.args.as_mut_slice() {
                 checked_number(default, value, schema)?;
-                changed = typed(default, value, schema)?;
+                changed = typed(default, value, schema)? || shifted(value, default, schema)?;
             }
         }
         _ => {}

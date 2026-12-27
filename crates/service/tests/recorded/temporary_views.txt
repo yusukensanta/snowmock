@@ -1,0 +1,228 @@
+> CREATE OR REPLACE TABLE base (a INT)
+ok
+
+> INSERT INTO base VALUES (1)
+[{"#rows inserted":1}]
+
+> CREATE OR REPLACE VIEW v AS SELECT 'perm' AS x
+ok
+
+> CREATE TEMPORARY VIEW v AS SELECT 'temp' AS x
+ok
+
+> SELECT * FROM v
+[{"X":"temp"}]
+
+> SELECT table_name, is_temporary FROM information_schema.tables WHERE table_name = 'V' ORDER BY 2
+[{"IS_TEMPORARY":"NO","TABLE_NAME":"V"},{"IS_TEMPORARY":"YES","TABLE_NAME":"V"}]
+
+> CREATE TEMPORARY VIEW v AS SELECT 1 x
+ERR 2002 42710 SQL compilation error:
+Object '~V' already exists.
+
+> CREATE TEMPORARY VIEW IF NOT EXISTS v AS SELECT 1 x
+ok
+
+> DROP VIEW v
+[{"status":"V successfully dropped."}]
+
+> SELECT * FROM v
+[{"X":"perm"}]
+
+> CREATE TEMPORARY VIEW base AS SELECT 'tempview' AS x
+ok
+
+> SELECT * FROM base
+[{"X":"tempview"}]
+
+> INSERT INTO base VALUES (2)
+ERR 1759 42601 SQL compilation error:
+INSERT statement's target must be a table
+
+> DROP TABLE base
+ERR 2203 02000 SQL compilation error: Object found is of type 'VIEW', not specified type 'TABLE'.
+
+> DROP TABLE IF EXISTS base
+ERR 2203 02000 SQL compilation error: Object found is of type 'VIEW', not specified type 'TABLE'.
+
+> TRUNCATE TABLE base
+ERR 2203 02000 SQL compilation error: Object found is of type 'VIEW', not specified type 'TABLE'.
+
+> ALTER TABLE base ADD COLUMN b INT
+ERR 2203 02000 SQL compilation error: Object found is of type 'VIEW', not specified type 'TABLE'.
+
+> SELECT column_name FROM information_schema.columns WHERE table_name = 'BASE' ORDER BY 1
+[{"COLUMN_NAME":"A"},{"COLUMN_NAME":"X"}]
+
+> DROP VIEW base
+[{"status":"BASE successfully dropped."}]
+
+> SELECT * FROM base
+[{"A":1}]
+
+> CREATE TEMPORARY VIEW n1 AS SELECT 'n1view' AS x
+ok
+
+> CREATE TABLE n1 (b INT)
+ok
+
+> SELECT * FROM n1
+[{"X":"n1view"}]
+
+> CREATE VIEW n1 AS SELECT 2 y
+ERR 1998 42710 SQL compilation error:
+Object 'N1' already exists as TABLE
+
+> DROP VIEW n1
+[{"status":"N1 successfully dropped."}]
+
+> CREATE TEMPORARY VIEW only_temp AS SELECT 'temp' x
+ok
+
+> CREATE VIEW only_temp AS SELECT 'perm' y
+ok
+
+> SELECT * FROM only_temp
+[{"X":"temp"}]
+
+> CREATE OR REPLACE VIEW only_temp AS SELECT 'replaced' y
+ok
+
+> SELECT * FROM only_temp
+[{"X":"temp"}]
+
+> DROP VIEW only_temp
+[{"status":"ONLY_TEMP successfully dropped."}]
+
+> SELECT * FROM only_temp
+[{"Y":"replaced"}]
+
+> CREATE TEMPORARY TABLE tt (a INT)
+ok
+
+> CREATE TEMPORARY VIEW tt AS SELECT 1 x
+ERR 1998 42710 SQL compilation error:
+Object 'TT' already exists as TABLE
+
+> CREATE OR REPLACE TEMPORARY VIEW tt AS SELECT 1 x
+ERR 1998 42710 SQL compilation error:
+Object 'TT' already exists as TABLE
+
+> CREATE VIEW tt AS SELECT 1 x
+ok
+
+> CREATE TEMPORARY VIEW tv AS SELECT 1 x
+ok
+
+> CREATE TEMPORARY TABLE tv (a INT)
+ERR 1998 42710 SQL compilation error:
+Object 'TV' already exists as VIEW
+
+> CREATE OR REPLACE VIEW w AS SELECT 'perm' x
+ok
+
+> CREATE OR REPLACE TEMPORARY VIEW w AS SELECT * FROM w
+ok
+
+> SELECT * FROM w
+ERR 2037 42601 SQL compilation error:
+Failure during expansion of view 'W': SQL compilation error:
+Failure during expansion of view 'W': SQL compilation error: 
+View definition refers to view being defined: W
+
+> CREATE TEMPORARY VIEW inner1 AS SELECT 7 x
+ok
+
+> CREATE OR REPLACE VIEW outer1 AS SELECT * FROM inner1
+ok
+
+> SELECT * FROM outer1
+[{"X":7}]
+
+> ALTER VIEW inner1 RENAME TO outer1
+ERR 2002 42710 SQL compilation error:
+Object '~OUTER1' already exists.
+
+> ALTER VIEW inner1 RENAME TO base
+ERR 2002 42710 SQL compilation error:
+Object '~BASE' already exists.
+
+> CREATE SCHEMA other
+ok
+
+> ALTER VIEW SNOWMOCK_CLAUDE_DB.VERIFY_MERGE.inner1 RENAME TO SNOWMOCK_CLAUDE_DB.other.moved
+[{"status":"Statement executed successfully."}]
+
+> SELECT table_schema, is_temporary FROM SNOWMOCK_CLAUDE_DB.information_schema.tables WHERE table_name = 'MOVED'
+[{"IS_TEMPORARY":"YES","TABLE_SCHEMA":"OTHER"}]
+
+> USE SCHEMA SNOWMOCK_CLAUDE_DB.VERIFY_MERGE
+[{"status":"Statement executed successfully."}]
+
+> CREATE OR REPLACE VIEW pv AS SELECT 'perm' x
+ok
+
+> CREATE TEMPORARY VIEW IF NOT EXISTS pv AS SELECT 'temp' x
+ok
+
+> SELECT * FROM pv
+[{"X":"temp"}]
+
+> ALTER VIEW pv SET COMMENT = 'c'
+[{"status":"Statement executed successfully."}]
+
+> ALTER VIEW pv RENAME TO pv2
+[{"status":"Statement executed successfully."}]
+
+> SELECT * FROM pv
+[{"X":"perm"}]
+
+> SELECT * FROM pv2
+[{"X":"temp"}]
+
+> CREATE TEMPORARY VIEW only2 AS SELECT 1 x
+ok
+
+> CREATE TABLE mv (a INT)
+ok
+
+> ALTER TABLE mv RENAME TO only2
+[{"status":"Statement executed successfully."}]
+
+> CREATE OR REPLACE TABLE base (a INT)
+ok
+
+> BEGIN
+[{"status":"Statement executed successfully."}]
+
+> INSERT INTO base VALUES (2)
+[{"#rows inserted":1}]
+
+> CREATE TEMPORARY VIEW tx AS SELECT 1 x
+ok
+
+> ROLLBACK
+[{"status":"Statement executed successfully."}]
+
+> SELECT COUNT(*) c FROM base
+[{"C":1}]
+
+> CREATE SCOPED TEMPORARY VIEW sc AS SELECT 1 x
+ok
+
+> CREATE OR REPLACE SCOPED TEMP VIEW sc AS SELECT 2 x
+ok
+
+> CREATE VOLATILE VIEW vv AS SELECT 1 x
+ok
+
+> CREATE SECURE TEMPORARY VIEW st AS SELECT 1 x
+ok
+
+> SELECT table_name, is_temporary FROM information_schema.tables WHERE table_name IN ('SC', 'VV', 'ST') ORDER BY 1
+[{"IS_TEMPORARY":"YES","TABLE_NAME":"SC"},{"IS_TEMPORARY":"YES","TABLE_NAME":"ST"},{"IS_TEMPORARY":"YES","TABLE_NAME":"VV"}]
+
+> SELECT GET_DDL('view', 'st') d
+[{"D":"create or replace secure view ST(
+	X
+) as SELECT 1 x;"}]

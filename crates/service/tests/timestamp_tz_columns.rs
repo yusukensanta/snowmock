@@ -398,3 +398,25 @@ fn conditionals_make_other_values_a_timestamp_tz() {
         assert!(s.svc.execute(&s.token, &sql).is_err(), "{expr}");
     }
 }
+
+/// `NULLIF` of a `TIMESTAMP_TZ` and a `VARIANT`, or a `DATE` that no timestamp of
+/// nanoseconds reaches, compares them as `=` does (#918).
+#[test]
+fn nullif_compares_as_an_equality_does() {
+    let s = Session::new(&[
+        "create table n (t timestamp_tz, d date)",
+        "insert into n select '2024-01-02 00:00:00 +0000', '9999-12-31'",
+    ]);
+    s.check(&[
+        (
+            "select iff(nullif(t, to_variant('2024-01-02 00:00:00 +0000')) is null, 'y', 'n') from n",
+            "y",
+        ),
+        ("select iff(nullif(t, d) is null, 'y', 'n') from n", "n"),
+        ("select iff(nullif(d, t) is null, 'y', 'n') from n", "n"),
+        (
+            "select iff(nullif(t, '9999-12-31'::date) is null, 'y', 'n') from n",
+            "n",
+        ),
+    ]);
+}

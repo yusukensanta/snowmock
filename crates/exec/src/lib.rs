@@ -114,6 +114,7 @@ mod scalar_subqueries;
 mod seeded;
 mod sequence;
 mod session_formats;
+mod set_cells;
 mod set_numbers;
 mod shift;
 mod sign;
@@ -134,6 +135,7 @@ mod timestamp_tz;
 mod to_boolean;
 mod to_number;
 mod tuple_in;
+mod type_of;
 mod typed_texts;
 mod typing;
 mod tz_compare;
@@ -1092,9 +1094,10 @@ fn own_scalars() -> impl Iterator<Item = ScalarUDF> {
         .chain(bool_funcs::functions())
         .chain(to_number::functions())
         .chain([number_text::function()])
-        .chain([uuid_string::function()])
+        .chain([uuid_string::function(), type_of::function()])
         .chain(bitwise::functions())
         .chain([width_bucket::function(), unpivot::function()])
+        .chain([set_cells::function()])
         .chain(measures::functions())
 }
 
@@ -1330,7 +1333,7 @@ async fn plan(
         .read()
         .execution_props()
         .query_execution_start_time;
-    let parse = async || {
+    let parse = async |sql: &str| {
         let mut planned = match order_by_all::sql(ctx, sql).await {
             Err(e) => variant::plan_again(ctx, sql, e).await,
             planned => planned,
@@ -1348,11 +1351,21 @@ async fn plan(
     // The types of the columns of `VALUES` lists are only known once they have
     // been planned ([`list_cells`]).
     let mut first = true;
+    // The text with the branches of its set operations marked, once it is known
+    // to need that ([`set_cells`]).
+    let mut marked: Option<String> = None;
+    // Whether the plan without marks is the one to take.
+    let mut given_up = false;
     let (mut state, plan) = loop {
-        let parsed = parse().await;
+        let parsed = parse(marked.as_deref().unwrap_or(sql)).await;
         // Each time there are more of them, until all are known: a list is
         // planned before what reads it.
         if list_cells::learn(ctx).map_err(|e| engine_error(&e))? {
+            continue;
+        }
+        // A shape that the function doesn't go through stays as it was.
+        if parsed.is_err() && marked.take().is_some() {
+            given_up = true;
             continue;
         }
         let (state, plan) = parsed.map_err(|e| engine_error(&e))?;
@@ -1363,10 +1376,16 @@ async fn plan(
             first = false;
             continue;
         }
+        if set_cells::again(ctx, &plan, sql, &mut marked, &mut given_up)
+            .map_err(|e| engine_error(&e))?
+        {
+            continue;
+        }
         break (state, plan);
     };
     state.execution_props_mut().query_execution_start_time = start;
-    let plan = scalar_subqueries::check(plan)
+    let plan = set_cells::strip(plan)
+        .and_then(scalar_subqueries::check)
         .and_then(concat::joined)
         .and_then(collecting::prepare)
         .and_then(stored_paths::mark)
@@ -1402,6 +1421,7 @@ async fn plan(
         .and_then(|p| as_text::Rule::new(time).write_texts(p))
         .and_then(is_null::rewrite)
         .and_then(whole_counts::declare)
+        .and_then(type_of::mark)
         .map_err(|e| engine_error(&e))?;
     if seeded::counts_in(sql)
         || (sql.contains("random(") && random::is_seeded(&plan).map_err(|e| engine_error(&e))?)

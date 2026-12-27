@@ -115,7 +115,7 @@ fn token_text(token: &Token) -> String {
 }
 
 impl<'a> Cursor<'a> {
-    fn new(all: &'a [Token], spans: &'a [Span], text: &'a str) -> Self {
+    pub(crate) fn new(all: &'a [Token], spans: &'a [Span], text: &'a str) -> Self {
         let idx = all
             .iter()
             .enumerate()
@@ -351,19 +351,19 @@ fn named_argument(arg: &str) -> (&str, &str) {
 
 /// The arguments of a function or procedure in the three ways they are shown.
 #[derive(Default)]
-struct Arguments {
+pub(crate) struct Arguments {
     /// [`signature`]: `(NUMBER, VARCHAR)`.
-    types: String,
+    pub(crate) types: String,
     /// With the names in front, `(X NUMBER, Y VARCHAR)`, when they have names.
     named: String,
     /// [`routine::TYPES`]: `(NUMBER, DEFAULT VARCHAR)`.
-    marked: String,
+    pub(crate) marked: String,
     /// [`routine::PARAMETERS`].
     parameters: String,
 }
 
 /// The arguments here, each with a name when they are `named`.
-fn arguments(c: &mut Cursor<'_>, named: bool) -> SfResult<Arguments> {
+pub(crate) fn arguments(c: &mut Cursor<'_>, named: bool) -> SfResult<Arguments> {
     if c.peek() != Some(&Token::LParen) {
         return Ok(Arguments::default());
     }
@@ -472,7 +472,7 @@ fn rights(c: &mut Cursor<'_>) -> Option<&'static str> {
 /// it, for `INFORMATION_SCHEMA`: the properties that
 /// [`snowmock_catalog::routine`] names, and the comment. Nothing is checked:
 /// the text is stored as written too.
-fn routine_details(mut c: Cursor<'_>) -> (BTreeMap<String, String>, Option<String>) {
+pub(crate) fn routine_details(mut c: Cursor<'_>) -> (BTreeMap<String, String>, Option<String>) {
     let mut details = BTreeMap::new();
     let mut comment = None;
     let mut put = |key: &str, value: String| {

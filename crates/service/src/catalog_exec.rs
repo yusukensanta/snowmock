@@ -30,6 +30,7 @@ use snowmock_sql::{
 use crate::data_exec::{Rows, no_such_table};
 use crate::gate::{Lane, Turn};
 use crate::info_schema::{missing, no_privileges};
+use crate::temporary::is_temporary;
 use crate::{Column, SessionContext};
 
 mod unchanged;
@@ -749,10 +750,12 @@ impl CatalogExec<'_> {
         let (database, schema, table) = name;
         let found = self.store.table(database, schema, table)?.is_some();
         let temporary = found && self.temporary.session(name)?.is_some();
+        // A permanent one can be behind a temporary table or view.
+        let hidden = || self.store.hidden_table(database, schema, table);
         Ok(match (kind, temporary) {
             (TableKind::Temporary, _) => temporary,
-            (_, true) => self.store.hidden_table(database, schema, table)?.is_some(),
-            (_, false) => found,
+            (_, true) => hidden()?.is_some(),
+            (_, false) => found || hidden()?.is_some(),
         })
     }
 
@@ -1209,12 +1212,15 @@ impl CatalogExec<'_> {
         }
         if key.kind == "VIEW"
             && let (Some(database), Some(schema)) = (&key.database, &key.schema)
-            && self.has_table_of(TableKind::Permanent, (database, schema, &key.name))?
+            && self.has_table_of(
+                view_rules::beside(is_temporary("VIEW", &properties)),
+                (database, schema, &key.name),
+            )?
         {
             return Err(view_rules::exists_as(&key.name, "TABLE"));
         }
         let mut properties = properties;
-        self.name_new_stage_format(&key, mode, &mut properties)?;
+        self.name_format_of_stage(&key, &mut properties)?;
         if key.kind == "VIEW" {
             properties.insert(typed::CHANGED_BY.into(), self.context.user.clone());
         }
@@ -1433,17 +1439,11 @@ impl CatalogExec<'_> {
     }
 
     /// `ALTER ... SET` on a generic object.
-    fn set_properties(
-        &self,
-        object: &mut CatalogObject,
-        mut props: BTreeMap<String, String>,
-    ) -> SfResult<()> {
-        self.name_new_stage_format(&object.key, CreateMode::Fail, &mut props)?;
+    fn set_properties(object: &mut CatalogObject, mut props: BTreeMap<String, String>) {
         if let Some(comment) = props.remove("COMMENT") {
             object.comment = Some(comment);
         }
         object.properties.append(&mut props);
-        Ok(())
     }
 
     fn alter_object(
@@ -1452,9 +1452,13 @@ impl CatalogExec<'_> {
         name: &ObjName,
         signature: String,
         if_exists: bool,
-        action: ObjectAlter,
+        mut action: ObjectAlter,
     ) -> SfResult<Output> {
         let key = self.find_object(ty, name, signature, "ALTER")?;
+        // Before the stage is looked for, so `IF EXISTS` doesn't skip it.
+        if let ObjectAlter::Set(properties) = &mut action {
+            self.name_format_of_stage(&key, properties)?;
+        }
         // An ALTER reads the object and writes it back. In between, a statement
         // that takes values of a sequence, replaces the object or gives it another
         // owner would have its change undone.
@@ -1483,11 +1487,7 @@ impl CatalogExec<'_> {
                     let resolved = self.object_key(ty, &new, key.signature.clone(), "ALTER")?;
                     object.key = resolved;
                 }
-                // A view can't take the name of a table.
-                if key.kind == "VIEW"
-                    && let (Some(d), Some(s)) = (&object.key.database, &object.key.schema)
-                    && self.has_table_of(TableKind::Permanent, (d, s, &object.key.name))?
-                {
+                if self.table_has_name_of(&object)? {
                     return Err(already_exists(&object.key.qualified()));
                 }
                 // Its own name is taken too, as recorded on Snowflake.
@@ -1502,7 +1502,7 @@ impl CatalogExec<'_> {
             ObjectAlter::CreateOrAlter(props) => {
                 sequence::create_or_alter(&mut object, props)?;
             }
-            ObjectAlter::Set(props) => self.set_properties(&mut object, props)?,
+            ObjectAlter::Set(props) => Self::set_properties(&mut object, props),
             ObjectAlter::Secure(secure) => {
                 let words = object.properties.remove("MODIFIERS").unwrap_or_default();
                 let mut words: Vec<&str> = words

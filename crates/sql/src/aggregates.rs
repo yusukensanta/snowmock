@@ -58,7 +58,7 @@ const fn without_distinct(name: &'static str, over: Over) -> Rules {
     }
 }
 
-const ALL: [Rules; 21] = [
+const ALL: [Rules; 22] = [
     rules("LISTAGG", 1, 2, Over::Whole),
     rules("MAX_BY", 2, 3, Over::Whole),
     rules("MIN_BY", 2, 3, Over::Whole),
@@ -85,6 +85,7 @@ const ALL: [Rules; 21] = [
     rules("UNIFORM", 3, 3, Over::Never),
     rules("RANDSTR", 2, 2, Over::Never),
     rules("NORMAL", 2, 3, Over::Never),
+    without_distinct("SYSTEM$TYPEOF", Over::Never),
 ];
 
 /// The name of the function that `f` calls, if it isn't quoted or qualified.

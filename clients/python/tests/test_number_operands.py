@@ -59,7 +59,9 @@ def test_nothing_above_a_set_operation_is_rounded_and_median_drops_no_value(conn
     union = "(select f as x from t union all select n from t)"
     cur.execute(f"insert into halves select x / 2 from {union}")
     assert [float(v) for (v,) in rows("select v from halves order by v")] == [0.05, 0.125, 0.75, 1.25]
-    assert [float(v) for v in rows(f"select max(x) + 1, sum(x * 2), sum(x - 1) from {union}")[0]] == [3.5, 8.7, 0.35]
+    # A FLOAT column (#934), so the sums carry a float's error.
+    sums = rows(f"select max(x) + 1, sum(x * 2), sum(x - 1) from {union}")[0]
+    assert sums == pytest.approx((3.5, 8.7, 0.35))
 
     def error(sql):
         with pytest.raises(ProgrammingError) as raised:

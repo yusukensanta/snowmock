@@ -7,6 +7,7 @@ use snowmock_core::SfResult;
 use snowmock_sql::{Compiled, DropKind, ObjName};
 
 use super::CatalogExec;
+use crate::temporary::is_temporary;
 use crate::views;
 
 impl CatalogExec<'_> {
@@ -58,7 +59,22 @@ impl CatalogExec<'_> {
                 ..
             } => {
                 let key = self.object_key(ty, name, signature.clone(), "CREATE")?;
-                *mode != CreateMode::Replace && self.store.object(&key)?.is_some()
+                // A temporary view and a permanent one of its name are two.
+                let temporary = match compiled {
+                    Compiled::CreateObject { properties, .. } => is_temporary("VIEW", properties),
+                    _ => false,
+                };
+                let there = || -> SfResult<bool> {
+                    Ok(match (key.kind.as_str(), temporary) {
+                        ("VIEW", false) => self.store.permanent_object(&key)?.is_some(),
+                        ("VIEW", true) => {
+                            let found = self.store.object(&key)?;
+                            found.is_some_and(|view| is_temporary("VIEW", &view.properties))
+                        }
+                        _ => self.store.object(&key)?.is_some(),
+                    })
+                };
+                *mode != CreateMode::Replace && there()?
             }
             Compiled::CloneObject(clone) => {
                 let key = self.object_key(clone.ty, &clone.name, String::new(), "CREATE")?;

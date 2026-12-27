@@ -180,7 +180,8 @@ pub fn views_as_tables(objects: Vec<CatalogObject>, hidden: &[Table]) -> SfResul
         let Some(columns) = view_columns(&object)? else {
             continue;
         };
-        if taken(&object.key) {
+        // A temporary view is listed beside the table it hides.
+        if taken(&object.key) && !crate::information_schema::is_temporary_view(&object) {
             continue;
         }
         tables.push(Table {
