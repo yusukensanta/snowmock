@@ -239,6 +239,54 @@ const HIDDEN: char = '\u{1}';
 const PARTITION_COLUMNS: &str = "path, row_count, bytes, created_on, columns";
 const LOAD_COLUMNS: &str = "file, md5, row_count, loaded_on";
 
+/// The names of the tables of grants. Each has a twin, `database_role_<name>`,
+/// for the grants to and of database roles, which versions up to v0.17.0 don't
+/// read: they would take such a grantee for an account role.
+const GRANT_TABLES: [&str; 4] = [
+    "grants",
+    "dropped_grants",
+    "dropped_table_grants",
+    "dropped_container_grants",
+];
+
+/// What the twin of `table` is called.
+fn database_role_twin(table: &str) -> String {
+    format!("database_role_{table}")
+}
+
+/// Creates the twins of [`GRANT_TABLES`]. `grantee_database` is set for a
+/// database role as the grantee.
+fn create_database_role_tables(conn: &Connection) -> SfResult<()> {
+    for table in GRANT_TABLES {
+        let twin = database_role_twin(table);
+        // What a dropped version had goes when the version does.
+        let dropped = match table {
+            "dropped_grants" => {
+                "dropped INTEGER NOT NULL REFERENCES objects(id) ON DELETE CASCADE,"
+            }
+            "dropped_table_grants" => {
+                "dropped INTEGER NOT NULL REFERENCES dropped_tables(id) ON DELETE CASCADE,"
+            }
+            "dropped_container_grants" => {
+                "dropped INTEGER NOT NULL REFERENCES dropped_containers(id) ON DELETE CASCADE,"
+            }
+            _ => "",
+        };
+        conn.execute_batch(&format!(
+            "CREATE TABLE IF NOT EXISTS {twin} (
+                 id INTEGER PRIMARY KEY, {dropped}
+                 privilege TEXT NOT NULL, scope TEXT NOT NULL, kind TEXT NOT NULL,
+                 database TEXT, schema TEXT, name TEXT NOT NULL, signature TEXT NOT NULL,
+                 grantee_kind TEXT NOT NULL, grantee TEXT NOT NULL, grantee_database TEXT,
+                 grant_option INTEGER NOT NULL, granted_by TEXT NOT NULL,
+                 created_on INTEGER NOT NULL
+             )"
+        ))
+        .map_err(|e| sql_err(&e))?;
+    }
+    Ok(())
+}
+
 /// The tables of grants on dropped versions.
 #[derive(Debug, Clone, Copy)]
 enum Kept {
@@ -345,6 +393,7 @@ impl SqliteStore {
     fn init(conn: Connection) -> SfResult<Self> {
         conn.execute_batch(SCHEMA_SQL).map_err(|e| sql_err(&e))?;
         conn.execute_batch(DROPPED_SQL).map_err(|e| sql_err(&e))?;
+        create_database_role_tables(&conn)?;
         // A file of an older version.
         for table in ["databases", "schemas"] {
             let found = exists(
@@ -687,6 +736,17 @@ fn insert_object(conn: &Connection, o: &CatalogObject) -> SfResult<()> {
 /// than take it for a grant to a role of that name (`KNOWN_GRANTEES` must list
 /// the kinds of [`Grantee`]).
 const KNOWN_GRANTEES: &str = "grantee_kind IN ('ROLE', 'USER')";
+/// [`KNOWN_GRANTEES`] of the tables for database roles.
+const KNOWN_IN_TWIN: &str = "grantee_kind IN ('ROLE', 'USER', 'DATABASE ROLE')";
+
+/// The `grantee_kind` a grantee is stored with.
+fn stored_kind(grantee: &Grantee) -> &'static str {
+    match grantee {
+        Grantee::Role(_) => grant::ROLE,
+        Grantee::User(_) => grant::USER,
+        Grantee::DatabaseRole { .. } => grant::DATABASE_ROLE,
+    }
+}
 
 /// Says so once when the file has grants that this version leaves alone.
 fn warn_of_unknown_grantees(conn: &Connection) -> SfResult<()> {
@@ -709,14 +769,36 @@ fn warn_of_unknown_grantees(conn: &Connection) -> SfResult<()> {
 
 /// The grants, or those kept with a `dropped` version of an object.
 fn load_grants(conn: &Connection, dropped: Option<Kept>) -> SfResult<Vec<Grant>> {
-    let from = match dropped.map(Kept::place) {
-        None => format!("grants WHERE {KNOWN_GRANTEES}"),
-        Some((table, _)) => format!("{table} WHERE dropped = ?1 AND {KNOWN_GRANTEES}"),
+    let table = dropped.map_or("grants", |d| d.place().0);
+    let mut grants = load_from(conn, table, "NULL", KNOWN_GRANTEES, dropped)?;
+    grants.extend(load_from(
+        conn,
+        &database_role_twin(table),
+        "grantee_database",
+        KNOWN_IN_TWIN,
+        dropped,
+    )?);
+    Ok(grants)
+}
+
+/// [`load_grants`] from one table.
+fn load_from(
+    conn: &Connection,
+    table: &str,
+    grantee_database: &str,
+    known: &str,
+    dropped: Option<Kept>,
+) -> SfResult<Vec<Grant>> {
+    let kept = if dropped.is_some() {
+        "dropped = ?1 AND "
+    } else {
+        ""
     };
     let mut stmt = conn
         .prepare(&format!(
             "SELECT privilege, scope, kind, database, schema, name, signature, grantee_kind, \
-             grantee, grant_option, granted_by, created_on FROM {from} ORDER BY id",
+             grantee, grant_option, granted_by, created_on, {grantee_database} \
+             FROM {table} WHERE {kept}{known} ORDER BY id",
         ))
         .map_err(|e| sql_err(&e))?;
     let rows = stmt
@@ -745,10 +827,13 @@ fn load_grants(conn: &Connection, dropped: Option<Kept>) -> SfResult<Vec<Grant>>
                 Ok(Grant {
                     privilege: r.get(0)?,
                     on,
-                    grantee: if grantee_kind == grant::USER {
-                        Grantee::User(grantee)
-                    } else {
-                        Grantee::Role(grantee)
+                    grantee: match grantee_kind.as_str() {
+                        grant::USER => Grantee::User(grantee),
+                        grant::DATABASE_ROLE => Grantee::DatabaseRole {
+                            database: r.get::<_, Option<String>>(12)?.unwrap_or_default(),
+                            name: grantee,
+                        },
+                        _ => Grantee::Role(grantee),
                     },
                     grant_option: r.get(9)?,
                     granted_by: r.get(10)?,
@@ -782,24 +867,28 @@ fn change_grants<T>(
 
 /// Replaces the grants, or those kept with a `dropped` version of an object.
 fn write_grants(tx: &Transaction<'_>, grants: &[Grant], dropped: Option<Kept>) -> SfResult<()> {
+    let table = dropped.map_or("grants", |d| d.place().0);
+    let twin = database_role_twin(table);
     // An id of the store itself, so it can be part of the text.
-    let (clear, table, version) = match dropped.map(Kept::place) {
-        None => (
-            format!("DELETE FROM grants WHERE {KNOWN_GRANTEES}"),
-            "grants (".to_string(),
-            String::new(),
-        ),
-        Some((table, id)) => (
-            format!("DELETE FROM {table} WHERE dropped = {id} AND {KNOWN_GRANTEES}"),
-            format!("{table} (dropped, "),
+    let (kept, column, version) = match dropped.map(|d| d.place().1) {
+        None => (String::new(), "", String::new()),
+        Some(id) => (
+            format!("dropped = {id} AND "),
+            "dropped, ",
             format!("{id}, "),
         ),
     };
-    tx.execute(&clear, []).map_err(|e| sql_err(&e))?;
-    let insert = format!(
-        "INSERT INTO {table}privilege, scope, kind, database, schema, name, signature, \
-         grantee_kind, grantee, grant_option, granted_by, created_on) \
-         VALUES ({version}?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+    for (table, known) in [(table, KNOWN_GRANTEES), (twin.as_str(), KNOWN_IN_TWIN)] {
+        tx.execute(&format!("DELETE FROM {table} WHERE {kept}{known}"), [])
+            .map_err(|e| sql_err(&e))?;
+    }
+    let columns = "privilege, scope, kind, database, schema, name, signature, \
+                   grantee_kind, grantee, grant_option, granted_by, created_on";
+    let values = "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12";
+    let insert = format!("INSERT INTO {table} ({column}{columns}) VALUES ({version}{values})");
+    let insert_twin = format!(
+        "INSERT INTO {twin} ({column}{columns}, grantee_database) \
+         VALUES ({version}{values}, ?13)"
     );
     for g in grants {
         let (scope, key) = match &g.on {
@@ -818,38 +907,53 @@ fn write_grants(tx: &Transaction<'_>, grants: &[Grant], dropped: Option<Kept>) -
                 },
             ),
         };
-        tx.execute(
-            &insert,
-            params![
-                g.privilege,
-                scope,
-                key.kind,
-                key.database,
-                key.schema,
-                key.name,
-                key.signature,
-                g.grantee.kind(),
-                g.grantee.name(),
-                g.grant_option,
-                g.granted_by,
-                g.created_on.as_micros()
-            ],
-        )
+        // In the order of the columns.
+        let row = params![
+            g.privilege,
+            scope,
+            key.kind,
+            key.database,
+            key.schema,
+            key.name,
+            key.signature,
+            stored_kind(&g.grantee),
+            g.grantee.name(),
+            g.grant_option,
+            g.granted_by,
+            g.created_on.as_micros()
+        ];
+        if g.of_a_database_role() {
+            let database = match &g.grantee {
+                Grantee::DatabaseRole { database, .. } => Some(database),
+                Grantee::Role(_) | Grantee::User(_) => None,
+            };
+            let mut row = row.to_vec();
+            row.push(&database);
+            tx.execute(&insert_twin, row.as_slice())
+        } else {
+            tx.execute(&insert, row)
+        }
         .map_err(|e| sql_err(&e))?;
     }
     Ok(())
 }
 
-/// The role or user `key` is gone, or has the name `new` now: it can hold grants on
+/// The role, database role or user `key` is gone, or has the name `new` now: it can hold grants on
 /// dropped objects.
 fn grantee_changed(tx: &Transaction<'_>, key: &ObjectKey, new: Option<&ObjectKey>) -> SfResult<()> {
-    if !matches!(key.kind.as_str(), grant::ROLE | grant::USER) {
+    if !matches!(
+        key.kind.as_str(),
+        grant::ROLE | grant::USER | grant::DATABASE_ROLE
+    ) {
         return Ok(());
     }
     let versions = |table: &str| -> SfResult<Vec<i64>> {
-        tx.prepare(&format!("SELECT DISTINCT dropped FROM {table}"))
-            .and_then(|mut stmt| stmt.query_map([], |r| r.get(0)).and_then(Iterator::collect))
-            .map_err(|e| sql_err(&e))
+        let twin = database_role_twin(table);
+        tx.prepare(&format!(
+            "SELECT dropped FROM {table} UNION SELECT dropped FROM {twin}"
+        ))
+        .and_then(|mut stmt| stmt.query_map([], |r| r.get(0)).and_then(Iterator::collect))
+        .map_err(|e| sql_err(&e))
     };
     let kept = versions("dropped_grants")?
         .into_iter()
@@ -2300,5 +2404,40 @@ mod tests {
             rows.map(Result::unwrap).collect()
         };
         assert_eq!(kept, ["SELECT DATABASE ROLE", "INSERT ROLE"]);
+    }
+
+    /// Versions up to v0.17.0 read `grants`, and would take a database role in
+    /// it for an account role.
+    #[test]
+    fn grants_of_database_roles_stay_out_of_the_old_tables() {
+        let grant = |on: Securable, grantee: Grantee| Grant {
+            privilege: "USAGE".into(),
+            on,
+            grantee,
+            grant_option: false,
+            granted_by: "SYSADMIN".into(),
+            created_on: Timestamp::from_micros(1),
+        };
+        let held = grant(
+            Securable::table("D", "S", "T"),
+            Grantee::database_role("D", "DR"),
+        );
+        let given = grant(
+            Securable::database_role("D", "DR"),
+            Grantee::Role("R".into()),
+        );
+        let plain = grant(Securable::table("D", "S", "T"), Grantee::Role("R".into()));
+        let store = SqliteStore::in_memory().unwrap();
+        store
+            .grant(vec![held.clone(), given.clone(), plain.clone()])
+            .unwrap();
+        assert_eq!(store.grants().unwrap(), [plain, held, given]);
+        let count = |table: &str| -> i64 {
+            let conn = store.conn().unwrap();
+            conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(count("grants"), 1);
+        assert_eq!(count("database_role_grants"), 2);
     }
 }

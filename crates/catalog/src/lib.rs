@@ -786,6 +786,69 @@ mod conformance {
         a_new_object_has_no_old_grants(store);
         grants_wait_for_undrop(store);
         ownership(store);
+        database_role_grants(store);
+    }
+
+    /// A database role holds grants and is granted like a role, and both follow
+    /// it and its database.
+    fn database_role_grants(store: &dyn MetadataStore) {
+        store.create_database(db("RDB"), CreateMode::Fail).unwrap();
+        let role = object("DATABASE ROLE", Some("RDB"), None, "DR", 1);
+        store.create_object(role.clone(), CreateMode::Fail).unwrap();
+        let holds = Grant {
+            grantee: Grantee::database_role("RDB", "DR"),
+            ..granted("USAGE", Securable::database("RDB"), "")
+        };
+        let granted_to = granted("USAGE", Securable::database_role("RDB", "DR"), "HOLDER");
+        store
+            .grant(vec![holds.clone(), granted_to.clone()])
+            .unwrap();
+        let of_it = || -> Vec<Grant> {
+            let both = [&holds.on, &granted_to.on];
+            let all = store.grants().unwrap().into_iter();
+            all.filter(|g| {
+                both.contains(&&g.on) || matches!(g.grantee, Grantee::DatabaseRole { .. })
+            })
+            .collect()
+        };
+        assert_eq!(of_it(), [holds.clone(), granted_to.clone()]);
+
+        // Both come back with the database.
+        store.drop_database("RDB").unwrap();
+        assert_eq!(of_it(), []);
+        store.undrop_database("RDB").unwrap();
+        assert_eq!(of_it(), [holds.clone(), granted_to.clone()]);
+
+        // A rename takes them along.
+        let mut renamed = role.clone();
+        renamed.key.name = "DR2".into();
+        store.update_object(&role.key, renamed.clone()).unwrap();
+        let all = store.grants().unwrap();
+        assert!(
+            all.iter()
+                .any(|g| g.grantee == Grantee::database_role("RDB", "DR2"))
+        );
+        assert!(
+            all.iter()
+                .any(|g| g.on == Securable::database_role("RDB", "DR2"))
+        );
+
+        store
+            .drop_object(&renamed.key, Timestamp::from_micros(3))
+            .unwrap();
+        assert_eq!(of_it(), []);
+        let left = store.grants().unwrap();
+        assert!(
+            !left
+                .iter()
+                .any(|g| matches!(g.grantee, Grantee::DatabaseRole { .. }))
+        );
+        assert!(
+            !left
+                .iter()
+                .any(|g| g.on == Securable::database_role("RDB", "DR2"))
+        );
+        store.drop_database("RDB").unwrap();
     }
 
     fn grant_and_revoke(store: &dyn MetadataStore) {
