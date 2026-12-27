@@ -11,8 +11,8 @@ use std::ops::ControlFlow;
 use crate::walk::VisitMut;
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
-    Expr, Query, SetExpr, Statement, TableFactor, TableSample, TableSampleKind, TableSampleMethod,
-    Value, VisitorMut,
+    Expr, Ident, ObjectName, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
+    Statement, TableFactor, TableSample, TableSampleKind, TableSampleMethod, Value, VisitorMut,
 };
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;
@@ -88,7 +88,6 @@ fn number_text(expr: &Expr) -> Option<&str> {
 fn no_number(expr: &Expr) -> SfError {
     match expr {
         Expr::Value(_) | Expr::UnaryOp { .. } | Expr::BinaryOp { .. } => syntax(expr),
-        // A call, also one that snowmock wrote, such as for `GETVARIABLE`.
         _ => SfError::not_supported("a SAMPLE size that isn't a number"),
     }
 }
@@ -215,10 +214,54 @@ struct Rewrite<'a> {
     /// The names of the statement's `WITH` queries.
     ctes: &'a BTreeSet<String>,
     failed: Option<SfError>,
+    /// For each query being walked, the tables it can name in full.
+    qualified: Vec<Frame>,
+}
+
+struct Frame {
+    /// The names that two or more tables in the query are known by, as written.
+    shared: BTreeSet<String>,
+    /// The names of two or more parts that its sampled tables were written
+    /// with, and have no alias for.
+    sampled: Vec<Vec<String>>,
+}
+
+/// The names that more than one table in `query` is known by.
+fn shared_names(query: &Query) -> BTreeSet<String> {
+    #[derive(Default)]
+    struct Names {
+        seen: BTreeSet<String>,
+        shared: BTreeSet<String>,
+    }
+    impl sqlparser::ast::Visitor for Names {
+        type Break = ();
+
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+            let name = match factor {
+                TableFactor::Table { alias, name, .. } => match alias {
+                    Some(alias) => Some(&alias.name),
+                    None => name.0.last().and_then(|part| part.as_ident()),
+                },
+                TableFactor::Derived { alias, .. }
+                | TableFactor::TableFunction { alias, .. }
+                | TableFactor::Function { alias, .. } => alias.as_ref().map(|a| &a.name),
+                _ => None,
+            };
+            if let Some(name) = name
+                && !self.seen.insert(name.value.clone())
+            {
+                self.shared.insert(name.value.clone());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut names = Names::default();
+    let _ = crate::walk::Visit::visit(query, &mut names);
+    names.shared
 }
 
 impl Rewrite<'_> {
-    fn factor(&self, factor: &mut TableFactor) -> SfResult<()> {
+    fn factor(&mut self, factor: &mut TableFactor) -> SfResult<()> {
         let (TableFactor::Table { sample, .. } | TableFactor::Derived { sample, .. }) = factor
         else {
             return Ok(());
@@ -247,6 +290,15 @@ impl Rewrite<'_> {
                  without seed.",
             ));
         }
+        if let TableFactor::Table {
+            alias: None, name, ..
+        } = factor
+            && let Some(parts) = parts_of(name)
+            && parts.len() > 1
+            && let Some(frame) = self.qualified.last_mut()
+        {
+            frame.sampled.push(parts);
+        }
         let alias = match factor {
             TableFactor::Table { alias, name, .. } => alias.take().or_else(|| {
                 let last = name.0.last().and_then(|part| part.as_ident());
@@ -266,8 +318,87 @@ impl Rewrite<'_> {
     }
 }
 
+fn parts_of(name: &ObjectName) -> Option<Vec<String>> {
+    let parts = name.0.iter();
+    parts
+        .map(|part| part.as_ident().map(|id| id.value.clone()))
+        .collect()
+}
+
+/// Whether `qualifier` names one of the `tables` by two or more of the last
+/// parts of its name.
+fn names_one(tables: &[Vec<String>], qualifier: &[Ident]) -> bool {
+    qualifier.len() > 1
+        && tables.iter().any(|table| {
+            table.len() >= qualifier.len()
+                && table[table.len() - qualifier.len()..]
+                    .iter()
+                    .eq(qualifier.iter().map(|id| &id.value))
+        })
+}
+
+/// Writes `schema.table.column` of a sampled table as `table.column`: the
+/// subquery in its place is known by the table's name only.
+struct Shorten<'a>(&'a [Vec<String>]);
+
+impl VisitorMut for Shorten<'_> {
+    type Break = ();
+
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if let Expr::CompoundIdentifier(ids) = expr
+            && let Some((_, qualifier)) = ids.split_last()
+            && names_one(self.0, qualifier)
+        {
+            ids.drain(..ids.len() - 2);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+        for item in &mut select.projection {
+            if let SelectItem::QualifiedWildcard(
+                SelectItemQualifiedWildcardKind::ObjectName(name),
+                _,
+            ) = item
+                && let Some(ids) = name
+                    .0
+                    .iter()
+                    .map(|part| part.as_ident().cloned())
+                    .collect::<Option<Vec<_>>>()
+                && names_one(self.0, &ids)
+            {
+                name.0.drain(..name.0.len() - 1);
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 impl VisitorMut for Rewrite<'_> {
     type Break = ();
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        self.qualified.push(Frame {
+            shared: shared_names(query),
+            sampled: Vec::new(),
+        });
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        if let Some(Frame {
+            shared,
+            mut sampled,
+        }) = self.qualified.pop()
+        {
+            // Else the short name could mean the other table.
+            sampled.retain(|parts| parts.last().is_some_and(|last| !shared.contains(last)));
+            if !sampled.is_empty() {
+                let _ = VisitMut::visit(query, &mut Shorten(&sampled));
+            }
+        }
+        ControlFlow::Continue(())
+    }
 
     fn post_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
         match self.factor(factor) {
@@ -285,7 +416,11 @@ impl VisitorMut for Rewrite<'_> {
 /// # Errors
 /// `001003`, `001007`, `001817`, `002089` and `002325`, as Snowflake has them.
 pub(crate) fn rewrite(query: &mut Query, ctes: &BTreeSet<String>) -> SfResult<()> {
-    let mut rewrite = Rewrite { ctes, failed: None };
+    let mut rewrite = Rewrite {
+        ctes,
+        failed: None,
+        qualified: Vec::new(),
+    };
     let _ = VisitMut::visit(query, &mut rewrite);
     rewrite.failed.map_or(Ok(()), Err)
 }
