@@ -14,6 +14,7 @@ use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 
 use crate::Placeholder;
+use crate::block_body::block_body;
 use crate::dml_errors::Tokens;
 
 /// Where an `EXECUTE IMMEDIATE` has its statement from.
@@ -207,7 +208,13 @@ pub fn file_statements(script: &str) -> SfResult<Vec<FileStatement>> {
             .map_or(script.len(), |(at, _)| start + at)
     };
     let mut statements = Vec::new();
+    let tokens: Vec<&TokenWithSpan> = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, Token::Whitespace(_) | Token::EOF))
+        .collect();
     let mut first: Option<&TokenWithSpan> = None;
+    // Up to here a `;` is one of a body that is a block.
+    let mut body_end = 0;
     let mut end = |first: &TokenWithSpan, to: usize| {
         let text = script[offset(first)..to].trim_end().to_string();
         statements.push(FileStatement {
@@ -216,15 +223,18 @@ pub fn file_statements(script: &str) -> SfResult<Vec<FileStatement>> {
             text,
         });
     };
-    for token in &tokens {
+    for (at, token) in tokens.iter().copied().enumerate() {
         match &token.token {
-            Token::Whitespace(_) | Token::EOF => {}
-            Token::SemiColon => {
+            Token::SemiColon if at >= body_end => {
                 if let Some(first) = first.take() {
                     end(first, offset(token));
                 }
             }
-            _ => first = first.or(Some(token)),
+            _ if first.is_none() => {
+                first = Some(token);
+                body_end = block_body(&tokens[at..]).map_or(0, |(_, last)| at + last);
+            }
+            _ => {}
         }
     }
     if let Some(first) = first {
@@ -359,4 +369,27 @@ fn using(tokens: &[TokenWithSpan], from: usize) -> Result<(), usize> {
         return Err(at + 1);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::file_statements;
+
+    #[test]
+    fn a_script_file_keeps_an_unquoted_body_whole() {
+        let procedure = "create procedure p() returns int language sql as begin\n  return 1;\nend";
+        let task = "alter task t modify as declare x int; begin select 1; end";
+        let script = format!("{procedure};\n{task};\nbegin transaction;\nselect 1 as end;\n");
+        let texts: Vec<String> = file_statements(&script)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.text)
+            .collect();
+        assert_eq!(
+            texts,
+            [procedure, task, "begin transaction", "select 1 as end"]
+        );
+    }
 }
