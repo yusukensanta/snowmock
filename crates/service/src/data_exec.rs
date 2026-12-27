@@ -1088,6 +1088,7 @@ impl CatalogExec<'_> {
             self.define(&mut table.clone(), constraints.clone())?;
         }
         let (sql, tables) = self.prepared(&query)?;
+        let constants = query.string_constants();
         drop(query);
         let planning = self.planning(stack_for(&sql, &tables));
         let described =
@@ -1129,6 +1130,7 @@ impl CatalogExec<'_> {
         let positions = (0..table.columns.len()).collect();
         let target = Target {
             defines: has_types,
+            constants: if has_types { constants } else { Vec::new() },
             ..written_table(&target)
         };
         let planning = self.planning(stack_for(&sql, &tables));
@@ -1670,6 +1672,7 @@ fn written_table(input: &TableInput) -> Target {
             .join("."),
         columns: input.columns.clone(),
         defines: false,
+        constants: Vec::new(),
     }
 }
 
