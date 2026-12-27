@@ -268,7 +268,7 @@ def test_ownership_moves(cur):
 def test_what_snowmock_cannot_do_is_refused(cur):
     for sql in [
         "grant ownership on future tables in schema py_grants.public to role py_analyst",
-        "grant select on py_grants.public.e to user tester",
+        "grant select on py_grants.public.e to user tester with grant option",
         "show grants to role py_analyst include hierarchy",
     ]:
         with pytest.raises(ProgrammingError) as err:

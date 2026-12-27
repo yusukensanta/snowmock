@@ -966,18 +966,17 @@ impl CatalogExec<'_> {
         let to = Grantee::User(user.to_string());
         let mut rows = Vec::new();
         for g in grants.iter().filter(|g| g.grantee == to) {
-            let (privilege, granted_on, name, role) = match granted_role(g) {
-                Some(role) => (
+            let (privilege, granted_on, name, role) = if let Some(role) = granted_role(g) {
+                (
                     USAGE.to_string(),
                     ROLE.to_string(),
                     quoted(role),
                     Value::text(role),
-                ),
-                None => {
-                    let listed = self.listed_grant(g)?;
-                    let (granted_on, name) = on_columns(&listed.on, who);
-                    (g.privilege.clone(), granted_on, name, Value::Null)
-                }
+                )
+            } else {
+                let listed = self.listed_grant(g)?;
+                let (granted_on, name) = on_columns(&listed.on, who);
+                (g.privilege.clone(), granted_on, name, Value::Null)
             };
             rows.push(vec![
                 Value::timestamp_ltz(g.created_on),
