@@ -12,7 +12,7 @@ use sqlparser::ast::{
     UnaryOperator, WrappedCollection,
 };
 use sqlparser::dialect::SnowflakeDialect;
-use sqlparser::tokenizer::{Token, Tokenizer};
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 
 use crate::key_options::{Kind, Written};
 use crate::names::{ObjName, canon, obj_name};
@@ -57,6 +57,18 @@ pub(crate) fn keep_cluster_linear(compiled: &mut Compiled, sql: &str) {
                 key.linear_written = true;
             }
         }
+        _ => {}
+    }
+}
+
+/// Gives a `CREATE TABLE ... AS SELECT` the names of its list that have no
+/// type ([`CtasList::Untyped`]).
+pub(crate) fn keep_untyped(compiled: &mut Compiled, names: &[String]) {
+    match compiled {
+        Compiled::CopyGrants(inner) | Compiled::WithOptions(inner, _) => {
+            keep_untyped(inner, names);
+        }
+        Compiled::CreateTableAs { untyped, .. } => *untyped = names.to_vec(),
         _ => {}
     }
 }
@@ -422,15 +434,26 @@ fn after_comments(mut sql: &str) -> &str {
     }
 }
 
-/// A `CREATE TABLE name (a, b) ... AS <query>` without its list of names, and
-/// the names, canonical. The parser reads a column only with a type, so the
-/// list is cut out before it parses. Blanks take its place in the text as it
+/// What [`ctas_list`] makes of a statement.
+pub(crate) enum CtasList {
+    /// The text without its list, and the list's names, canonical.
+    Names(String, Vec<String>),
+    /// The text with a type for each name that has none in a list where others
+    /// have one, or that has a comment; and those names.
+    Untyped(String, Vec<String>),
+}
+
+/// Reads the column list of a `CREATE TABLE name (...) ... AS <query>` where
+/// the parser can't, since it reads a column only with a type. A list of names
+/// alone is cut out before it parses: blanks take its place in the text as it
 /// was written, so that every other part of the statement stays what and
-/// where it was. `None` for any other statement.
+/// where it was. In a list that also has types (recorded 2026-12-27), a name
+/// without one gets `VARCHAR` until the query has told its type. `None` for
+/// any other statement.
 ///
 /// The list is the parenthesis right after the table's name, and nothing
 /// else: one further on belongs to a clause or to the query.
-pub(crate) fn without_ctas_names(sql: &str) -> Option<(String, Vec<String>)> {
+pub(crate) fn ctas_list(sql: &str) -> Option<CtasList> {
     // Most statements are no CREATE, and can be long.
     let starts_with_create = after_comments(sql)
         .get(..6)
@@ -478,24 +501,64 @@ pub(crate) fn without_ctas_names(sql: &str) -> Option<(String, Vec<String>)> {
     if open.token != Token::LParen {
         return None;
     }
-    // Names and commas in turn, nothing else.
-    let mut names = Vec::new();
-    let mut expect_name = true;
+    // The items, split at the commas outside further parentheses.
+    let mut items: Vec<Vec<&TokenWithSpan>> = vec![Vec::new()];
+    let mut depth = 0usize;
     let close = loop {
         let token = rest.next()?;
-        match &token.token {
-            Token::Word(w) if expect_name => {
-                names.push(canon(&match w.quote_style {
-                    Some(quote) => Ident::with_quote(quote, w.value.clone()),
-                    None => Ident::new(w.value.clone()),
-                }));
-                expect_name = false;
+        match token.token {
+            Token::LParen => depth += 1,
+            Token::RParen if depth == 0 => break token,
+            Token::RParen => depth -= 1,
+            Token::Comma if depth == 0 => {
+                items.push(Vec::new());
+                continue;
             }
-            Token::Comma if !expect_name => expect_name = true,
-            Token::RParen if !expect_name => break token,
-            _ => return None,
+            _ => {}
         }
+        items.last_mut()?.push(token);
     };
+    // The name of an item that is a name, or a name and a comment.
+    let untyped: Vec<Option<(&TokenWithSpan, String, bool)>> = items
+        .iter()
+        .map(|item| {
+            let (first, commented) = match item.as_slice() {
+                [name] => (name, false),
+                [name, comment, text]
+                    if word(&comment.token, "COMMENT")
+                        && matches!(text.token, Token::SingleQuotedString(_)) =>
+                {
+                    (name, true)
+                }
+                _ => return None,
+            };
+            let Token::Word(w) = &first.token else {
+                return None;
+            };
+            let name = canon(&match w.quote_style {
+                Some(quote) => Ident::with_quote(quote, w.value.clone()),
+                None => Ident::new(w.value.clone()),
+            });
+            Some((*first, name, commented))
+        })
+        .collect();
+    if items.iter().any(Vec::is_empty) || untyped.iter().all(Option::is_none) {
+        return None;
+    }
+    // `a NOT NULL` has no type either, which is Snowflake's syntax error; with
+    // the others given one, the parser would take the word for a type.
+    let constraint = |token: &TokenWithSpan| {
+        ["NOT", "NULL", "DEFAULT", "UNIQUE", "REFERENCES"]
+            .iter()
+            .any(|expected| word(&token.token, expected))
+    };
+    if items.iter().any(|item| {
+        item.get(1)
+            .is_some_and(|second| constraint(second) || word(&second.token, "PRIMARY"))
+            && !item.first().is_some_and(|t| word(&t.token, "PRIMARY"))
+    }) {
+        return None;
+    }
     // A query must follow, after any clauses: without `AS` outside
     // parentheses this is no CTAS, and the parser says what is wrong with it.
     let mut depth = 0usize;
@@ -510,16 +573,33 @@ pub(crate) fn without_ctas_names(sql: &str) -> Option<(String, Vec<String>)> {
     if !has_query {
         return None;
     }
-    let from = crate::generic::offset(sql, open.span.start);
-    let to = crate::generic::offset(sql, close.span.end);
-    let list = sql.get(from..to)?;
-    // One blank for each character, and every line break kept: lines and
-    // columns after the list are those of the statement.
-    let blanks: String = list
-        .chars()
-        .map(|c| if c == '\n' { '\n' } else { ' ' })
-        .collect();
-    Some((format!("{}{blanks}{}", &sql[..from], &sql[to..]), names))
+    if untyped
+        .iter()
+        .all(|item| item.as_ref().is_some_and(|(_, _, commented)| !commented))
+    {
+        let from = crate::generic::offset(sql, open.span.start);
+        let to = crate::generic::offset(sql, close.span.end);
+        let list = sql.get(from..to)?;
+        // One blank for each character, and every line break kept: lines and
+        // columns after the list are those of the statement.
+        let blanks: String = list
+            .chars()
+            .map(|c| if c == '\n' { '\n' } else { ' ' })
+            .collect();
+        let names = untyped.into_iter().flatten().map(|(_, name, _)| name);
+        let text = format!("{}{blanks}{}", &sql[..from], &sql[to..]);
+        return Some(CtasList::Names(text, names.collect()));
+    }
+    let (mut text, mut names, mut done) = (String::new(), Vec::new(), 0);
+    for (token, name, _) in untyped.into_iter().flatten() {
+        let end = crate::generic::offset(sql, token.span.end);
+        text.push_str(sql.get(done..end)?);
+        text.push_str(" VARCHAR");
+        done = end;
+        names.push(name);
+    }
+    text.push_str(sql.get(done..)?);
+    Some(CtasList::Untyped(text, names))
 }
 
 /// The columns of a `CREATE TABLE` with their types, and its keys with the
@@ -576,7 +656,7 @@ fn drop_unique_of_primary(keys: &mut Vec<NewConstraint>) {
 }
 
 /// `CREATE TABLE name [(a, b)] AS <query>`. A column list without types gives
-/// names (`names`, see [`without_ctas_names`]); one with types defines the
+/// names (`names`, see [`ctas_list`]); one with types defines the
 /// columns, which the query's values are converted to.
 fn create_table_as(
     ct: &CreateTable,
@@ -612,6 +692,7 @@ fn create_table_as(
         kind: table_kind(ct),
         columns: names,
         definitions,
+        untyped: Vec::new(),
         constraints,
         comment: table_comment(ct),
         query: SqlQuery::new(query.clone(), sql),
@@ -1010,7 +1091,7 @@ fn alter_table(alter: &AlterTable, written: &Written) -> SfResult<Compiled> {
 
 /// Compiles the DDL statements snowmock supports, or returns `None` for others.
 /// `sql` is the statement's text, which names the computed columns of a query,
-/// and `ctas_names` the column names that [`without_ctas_names`] took from it.
+/// and `ctas_names` the column names that [`ctas_list`] took from it.
 pub(crate) fn compile(
     stmt: &Statement,
     sql: &str,

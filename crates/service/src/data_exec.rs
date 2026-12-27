@@ -1040,6 +1040,7 @@ impl CatalogExec<'_> {
             kind,
             columns: names,
             definitions,
+            untyped,
             constraints,
             comment,
             query,
@@ -1098,7 +1099,18 @@ impl CatalogExec<'_> {
                 "SQL compilation error:\nInvalid column definition list",
             ));
         }
-        if !has_types {
+        if has_types {
+            // A name of the list without a type has the query's (recorded).
+            for (column, described) in table.columns.iter_mut().zip(described) {
+                if untyped.contains(&column.name) {
+                    let comment = column.comment.take();
+                    *column = ColumnDef {
+                        comment,
+                        ..ColumnDef::new(column.name.clone(), stored_type(described.ty))
+                    };
+                }
+            }
+        } else {
             table.columns = named_columns(described, &names)?;
         }
         // Against the new columns, before the query runs.

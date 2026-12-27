@@ -686,6 +686,8 @@ pub enum Compiled {
         columns: Vec<String>,
         /// The columns with their types, when the list has types; else empty.
         definitions: Vec<ColumnDef>,
+        /// The names of such a list that have no type: theirs is the query's.
+        untyped: Vec<String>,
         /// The keys that such a list has.
         constraints: Vec<NewConstraint>,
         /// Comment.
@@ -1077,10 +1079,11 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     // Staged locations in a query are no SQL tokens: names stand for them.
     let marked = stage::source::mark(sql)?;
     // The list of names in `CREATE TABLE t (a, b) AS ...` is read here.
-    let without_names = ddl::without_ctas_names(&marked);
-    let (sql, ctas_names) = match &without_names {
-        Some((text, names)) => (text.as_str(), names.as_slice()),
-        None => (marked.as_ref(), &[][..]),
+    let list = ddl::ctas_list(&marked);
+    let (sql, ctas_names, ctas_untyped) = match &list {
+        Some(ddl::CtasList::Names(text, names)) => (text.as_str(), names.as_slice(), &[][..]),
+        Some(ddl::CtasList::Untyped(text, names)) => (text.as_str(), &[][..], names.as_slice()),
+        None => (marked.as_ref(), &[][..], &[][..]),
     };
     // As is the word `LINEAR` of a `CREATE TABLE ... CLUSTER BY`.
     let unlinear = ddl::without_cluster_linear(sql);
@@ -1148,6 +1151,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     let mut compiled = ddl::compile(&stmt, sql, ctas_names, &keys)
         .or_else(|| show::compile(&stmt))
         .unwrap_or_else(|| Err(not_supported(&stmt)))?;
+    ddl::keep_untyped(&mut compiled, ctas_untyped);
     if unlinear.is_some() {
         ddl::keep_cluster_linear(&mut compiled, &marked);
     }
@@ -2511,7 +2515,9 @@ mod tests {
     fn the_text_of_a_ctas_stays_as_written_around_the_list_of_names() {
         // Blanks take the place of the list: nothing else moves or changes.
         let sql = "create table t (a,\n \"b\u{e9}\") as select 'it''s', '\\\\d' -- (x) as\n from u";
-        let (text, names) = ddl::without_ctas_names(sql).unwrap();
+        let Some(ddl::CtasList::Names(text, names)) = ddl::ctas_list(sql) else {
+            panic!("no list of names: {sql}");
+        };
         assert_eq!(names, ["A", "b\u{e9}"]);
         assert_eq!(
             text,
