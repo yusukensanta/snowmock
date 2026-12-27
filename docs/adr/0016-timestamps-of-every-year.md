@@ -4,7 +4,7 @@ Status: proposed (2026-12-27), waiting for the maintainer's decision (#973)
 
 ## Context
 
-The engine holds a `TIMESTAMP_NTZ` and a `TIMESTAMP_LTZ` as an Arrow timestamp: nanoseconds in 64 bits, which reach from 1677-09-21 to 2262-04-11. A `TIMESTAMP_TZ` is a struct of such an instant and an offset, and a `VARIANT` writes the same 64-bit number. Snowflake takes the years 0 to 9999, so `9999-12-31`, a common "no end" value, is refused in casts, `INSERT`, conditionals and `COPY` (#973, #968, #228). Refused is the good part: nothing gives a wrong value today.
+The engine holds a `TIMESTAMP_NTZ` and a `TIMESTAMP_LTZ` as an Arrow timestamp: nanoseconds in 64 bits, which reach from 1677-09-21 to 2262-04-11. A `TIMESTAMP_TZ` is a struct of such an instant and an offset, and a `VARIANT` writes the same 64-bit number. Snowflake takes the years 0 to 9999, so `9999-12-31`, a common "no end" value, is refused in casts, `INSERT`, conditionals and `COPY` (#973, #968, #228). Refused is the good part: no statement gives a wrong value today. One thing did go wrong quietly: a `COPY` with `ON_ERROR = CONTINUE` or `SKIP_FILE` left such rows or files out, as if they were bad; step 1 (#988) makes it fail.
 
 The years 1 to 9999 in nanoseconds need 69 bits. Something has to give: the size, the digits or the range.
 
@@ -143,7 +143,7 @@ Each PR leaves main working. The first four change no behaviour, or only an erro
 
 | # | PR | Lines |
 |---|---|---|
-| 1 | The error for a far value in an `INSERT` names the range (option F) | 50–100 |
+| 1 | The error for a far value names the range, also in an `INSERT` and a `COPY` (option F; #988) | 200, with tests |
 | 2 | Guard 1: our own test for bytes in place of `is_binary()`, and the clippy rule | 100–200 |
 | 3 | One module reads and builds timestamp columns as 128-bit numbers, still held in 64 bits; the date functions use it. Two or three PRs | 800–1,200 |
 | 4 | The casts and comparisons that are left to the engine (text, dates, literals, `VALUES`) become snowmock's own. One or two PRs | 500–900 |
@@ -153,7 +153,7 @@ Each PR leaves main working. The first four change no behaviour, or only an erro
 | 8 | Parquet files in and out without nanoseconds in 64 bits (#968) | 200–400 |
 | 9 | What is left of the old range: `date_compare.rs`, #228, the notes, `docs/compatibility.md`, conformance cases for the ends of the range | 300–500 |
 
-About 3,100 to 5,350 lines in 10 to 12 PRs. Step 6 is the one that is hard to split: a comparison of an NTZ with an LTZ, or a `TIMESTAMP_TZ` and its instant, needs both sides in one form. If it gets too large, NTZ can go first, at the price of code between the two forms that is thrown away afterwards.
+About 3,250 to 5,450 lines in 10 to 12 PRs. Step 6 is the one that is hard to split: a comparison of an NTZ with an LTZ, or a `TIMESTAMP_TZ` and its instant, needs both sides in one form. If it gets too large, NTZ can go first, at the price of code between the two forms that is thrown away afterwards.
 
 Work can stop after step 5 with nothing lost. Until step 6 far values fail as they do today.
 
