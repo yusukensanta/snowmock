@@ -92,7 +92,7 @@ fn zoned(ty: &DataType) -> bool {
     is_ltz(ty)
 }
 
-fn is_text(ty: &DataType) -> bool {
+pub(crate) fn is_text(ty: &DataType) -> bool {
     matches!(
         ty,
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
@@ -371,6 +371,8 @@ enum Op {
     /// The same for one in which no zone has a part ([`stamp_cast`]), which
     /// [`read_texts`] replaced.
     Plain(DataType, bool),
+    /// What is text while the SQL is read, beside a timestamp of this type ([`hold_texts`]).
+    Beside(DataType),
 }
 
 /// The names of [`Op::Plain`].
@@ -416,7 +418,7 @@ pub(crate) fn cast_of(func: &ScalarUDF) -> Option<(DataType, bool)> {
         Op::TryToLtz => Some((ltz_type(), true)),
         Op::Cast(to, try_) | Op::Plain(to, try_) => Some((to.clone(), *try_)),
         Op::Cell(to) if is_text(to) => Some((to.clone(), false)),
-        Op::Cell(_) | Op::Readable(..) => None,
+        Op::Cell(_) | Op::Readable(..) | Op::Beside(_) => None,
     }
 }
 
@@ -431,7 +433,18 @@ impl ScalarUDFImpl for Ltz {
             Op::Cast(_, true) => "snowmock_try_ltz_cast",
             Op::Plain(_, false) => STAMP_CAST,
             Op::Plain(_, true) => TRY_STAMP_CAST,
+            Op::Beside(_) => "snowmock_beside",
         }
+    }
+
+    /// A held text has the name of the value itself, as a cast does: the columns above it
+    /// and `GROUPING` find it by that once [`settle_texts`] has taken the mark away.
+    fn schema_name(&self, args: &[Expr]) -> Result<String> {
+        if let (Op::Beside(_), [value]) = (&self.op, args) {
+            return Ok(value.schema_name().to_string());
+        }
+        let args: Vec<_> = args.iter().map(|a| a.schema_name().to_string()).collect();
+        Ok(format!("{}({})", self.name(), args.join(",")))
     }
 
     fn signature(&self) -> &Signature {
@@ -456,6 +469,7 @@ impl ScalarUDFImpl for Ltz {
             Op::TryToLtz => (ltz_type(), true),
             Op::Cell(_) => (DataType::Utf8, false),
             Op::Cast(to, try_) | Op::Plain(to, try_) => (to.clone(), *try_),
+            Op::Beside(to) => (to.clone(), false),
         };
         let field = Field::new(self.name(), ty, try_ || input.is_nullable());
         // As through the engine's cast, the field's metadata stays.
@@ -473,6 +487,7 @@ impl ScalarUDFImpl for Ltz {
             Op::Readable(to, try_) => detect::readable(&array, to, *try_)?,
             Op::Cell(to) => cells(&array, to, tz)?,
             Op::Cast(to, try_) => convert(&array, to, tz, *try_)?,
+            Op::Beside(to) => convert(&array, to, tz, false)?,
             Op::Plain(to, try_) => stamp_cast::cast(&array, to, *try_)?,
             op => {
                 let try_ = *op == Op::TryToLtz;
@@ -1013,7 +1028,7 @@ fn highest<'a>(types: impl IntoIterator<Item = &'a DataType>) -> Option<DataType
 }
 
 /// Casts each one of `values` that is below the [`highest`] of them to that.
-fn to_highest(values: &mut [&mut Expr], schema: &DFSchema) -> Result<bool> {
+pub(crate) fn to_highest(values: &mut [&mut Expr], schema: &DFSchema) -> Result<bool> {
     let types = values
         .iter()
         .map(|v| v.type_of(schema))
@@ -1029,6 +1044,134 @@ fn to_highest(values: &mut [&mut Expr], schema: &DFSchema) -> Result<bool> {
         }
     }
     Ok(changed)
+}
+
+/// [`to_highest`] for the arguments of a function that gives one of them back. The
+/// engine doesn't find the type of a timestamp and an untyped `NULL` there.
+pub(crate) fn to_one_type(values: &mut [&mut Expr], schema: &DFSchema) -> Result<bool> {
+    let mut changed = to_highest(values, schema)?;
+    let types = values
+        .iter()
+        .map(|v| v.type_of(schema))
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(to) = highest(&types) {
+        for (value, ty) in values.iter_mut().zip(&types) {
+            if ty.is_null() {
+                cast_to(value, to.clone());
+                changed = true;
+            }
+        }
+    }
+    Ok(changed)
+}
+
+/// Gives each text among `values`, compared while the SQL is read, the type of the
+/// [`highest`] of them, but for a literal without a cast: a column of a `UNION` that is
+/// text by now can still become a number ([`crate::set_numbers`]), which doesn't compare
+/// with a timestamp. [`settle_texts`] casts what stayed text.
+pub(crate) fn hold_texts(
+    values: &mut [&mut Expr],
+    schema: &DFSchema,
+    time_zone: &str,
+) -> Result<bool> {
+    let types = values
+        .iter()
+        .map(|v| v.type_of(schema))
+        .collect::<Result<Vec<_>>>()?;
+    let Some(to) = highest(&types) else {
+        return Ok(false);
+    };
+    let mut changed = false;
+    for (value, ty) in values.iter_mut().zip(&types) {
+        if is_text(ty) && !matches!(value, Expr::Literal(..)) {
+            let text = std::mem::take(*value);
+            **value = udf(Op::Beside(to.clone()), time_zone).call(vec![text]);
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+/// The type of the timestamp beside a text that [`hold_texts`] held.
+pub(crate) fn held(f: &ScalarFunction) -> Option<&DataType> {
+    match &f.func.inner().downcast_ref::<Ltz>()?.op {
+        Op::Beside(to) => Some(to),
+        _ => None,
+    }
+}
+
+/// `plan`, in which each column has its type now, with a cast of each text that
+/// [`hold_texts`] held. What is no text any more stands bare again, so that the comparison
+/// is refused as any other of its types.
+pub(crate) fn settle_texts(plan: LogicalPlan) -> Result<LogicalPlan> {
+    plan.transform_up_with_subqueries(|node| {
+        let schema = input_schema(&node)?;
+        map_named(node, |e| {
+            e.transform_up(|e| {
+                let Expr::ScalarFunction(f) = &e else {
+                    return Ok(Transformed::no(e));
+                };
+                let (Some(to), [value]) = (held(f), &f.args[..]) else {
+                    return Ok(Transformed::no(e));
+                };
+                let mut value = value.clone();
+                if is_text(&value.type_of(&schema)?) {
+                    cast_to(&mut value, to.clone());
+                }
+                Ok(Transformed::yes(value))
+            })
+        })
+    })
+    .map(|t| t.data)
+}
+
+/// `plan` with the type of each `UNION`'s columns the [`highest`] one where a branch has
+/// a timestamp, for the rewrites before [`rewrite`] that ask for it. The engine takes that
+/// of the first branch if it finds none for all.
+///
+/// The branches stay as they are: what is text here can still become a number
+/// ([`crate::set_numbers`]), which has no common type with a timestamp.
+pub(crate) fn typed_unions(plan: LogicalPlan) -> Result<LogicalPlan> {
+    let mut any = false;
+    plan.apply_with_subqueries(|node| {
+        any |= matches!(node, LogicalPlan::Union(union) if union_types(union).is_some());
+        Ok(if any {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })?;
+    if !any {
+        return Ok(plan);
+    }
+    let typed = outer_refs::transform_up(plan, |node| match node {
+        LogicalPlan::Union(union) => Ok(match union_types(&union) {
+            Some(schema) => Transformed::yes(LogicalPlan::Union(Union {
+                inputs: union.inputs,
+                schema: Arc::new(schema),
+            })),
+            None => Transformed::no(LogicalPlan::Union(union)),
+        }),
+        node => Transformed::no(node).map_data(LogicalPlan::recompute_schema),
+    })?;
+    Ok(typed.data)
+}
+
+/// The schema of `union` as [`typed_unions`] has it, if it has another one.
+fn union_types(union: &Union) -> Option<DFSchema> {
+    let mut changed = false;
+    let fields = union.schema.iter().enumerate().map(|(i, (qualifier, f))| {
+        let types = union.inputs.iter().map(|p| p.schema().field(i).data_type());
+        let mut field = Arc::clone(f);
+        if let Some(to) = highest(types).filter(|to| is_below(f.data_type(), to)) {
+            field = Arc::new(f.as_ref().clone().with_data_type(to));
+            changed = true;
+        }
+        (qualifier.cloned(), field)
+    });
+    let fields = fields.collect();
+    let schema = DFSchema::new_with_metadata(fields, union.schema.metadata().clone()).ok()?;
+    changed.then_some(schema)
 }
 
 fn cast_to(expr: &mut Expr, to: DataType) {
@@ -1121,7 +1264,7 @@ fn promote_expr(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> 
 }
 
 /// `NULLIF` compares the two as instants and has its first argument's type.
-fn nullif(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+pub(crate) fn nullif(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let Expr::ScalarFunction(f) = &mut expr else {
         return Ok(Transformed::no(expr));
     };
@@ -1169,11 +1312,11 @@ fn promote_union(union: Union) -> Result<Transformed<LogicalPlan>> {
         let mut below = fields.filter_map(|(f, to)| Some(is_below(f.data_type(), to.as_ref()?)));
         below.any(|below| below)
     };
-    // A branch may have become a `TIMESTAMP_LTZ` since the `UNION` was typed.
+    // A branch may have become a timestamp since the `UNION` was typed.
     let fields = union.schema.fields().iter().zip(&targets);
     let stale = fields
         .filter_map(|(f, to)| Some((f, to.as_ref()?)))
-        .any(|(f, to)| zoned(to) && !zoned(f.data_type()));
+        .any(|(f, to)| is_below(f.data_type(), to));
     if !stale && !union.inputs.iter().any(|input| lacks(input)) {
         return Ok(Transformed::no(LogicalPlan::Union(union)));
     }
@@ -1389,6 +1532,58 @@ mod tests {
             let plan = frame.unwrap().logical_plan().clone();
             let coerced = TypeCoercion::new().analyze(plan.clone(), &ConfigOptions::default());
             assert_eq!(casts(&coerced.unwrap()), casts(&plan), "{sql}");
+        }
+    }
+
+    /// The engine looks for the common type of two compared values as soon as it has read
+    /// the comparison, before any rewrite of the plan. So they have it by then.
+    #[tokio::test]
+    async fn compared_values_have_one_type_as_soon_as_they_are_read() {
+        let from = "(select '2024-01-01'::timestamp n, '2024-01-01'::date d, '2024-01-01' s, \
+                    snowmock_to_ltz('2024-01-01') l, 1 i)";
+        let ctx = crate::tests::empty_context();
+        for compared in [
+            "n = d",
+            "d < n",
+            "n = s",
+            "s >= l",
+            "l = n",
+            "d <> l",
+            "n <=> d",
+            "l <=> s",
+            "nullif(n, l) is null",
+            "nullif(l, d) is null",
+        ] {
+            let sql = format!("select {compared} from {from}");
+            let plan = ctx.state().create_logical_plan(&sql).await.unwrap();
+            plan.apply_with_subqueries(|node| {
+                let schema = input_schema(node)?;
+                node.apply_expressions(|e| {
+                    e.apply(|e| {
+                        let types = match e {
+                            Expr::BinaryExpr(b) => [&b.left, &b.right].map(|e| e.type_of(&schema)),
+                            Expr::ScalarFunction(f) if f.func.name() == "nullif" => {
+                                [0, 1].map(|i| f.args[i].type_of(&schema))
+                            }
+                            _ => return Ok(TreeNodeRecursion::Continue),
+                        };
+                        let [a, b] = types.map(Result::unwrap);
+                        assert_eq!(a, b, "{compared}: {e}");
+                        Ok(TreeNodeRecursion::Continue)
+                    })
+                })
+            })
+            .unwrap();
+        }
+        for (one, ty) in [
+            ("coalesce(n, l, d)", ltz_type()),
+            ("coalesce(d, n, null)", ntz_type()),
+            ("greatest(d, l)", ltz_type()),
+            ("nvl2(i, d, n)", ntz_type()),
+        ] {
+            let sql = format!("select {one} x from {from}");
+            let plan = ctx.state().create_logical_plan(&sql).await.unwrap();
+            assert_eq!(plan.schema().field(0).data_type(), &ty, "{one}");
         }
     }
 

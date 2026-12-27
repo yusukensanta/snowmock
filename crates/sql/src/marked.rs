@@ -53,19 +53,13 @@ impl VisitorMut for Mark<'_> {
                 mark(inner, self.text);
                 mark(r#in, self.text);
             }
-            Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => {
-                let equal = Box::new(Expr::Nested(Box::new(Expr::BinaryOp {
+            // `IS DISTINCT FROM` is written with this operator already.
+            Expr::IsNotDistinctFrom(left, right) => {
+                *expr = Expr::Nested(Box::new(Expr::BinaryOp {
                     left: nested(left),
                     op: BinaryOperator::Spaceship,
                     right: nested(right),
-                })));
-                *expr = match expr {
-                    Expr::IsDistinctFrom(..) => Expr::UnaryOp {
-                        op: UnaryOperator::Not,
-                        expr: equal,
-                    },
-                    _ => *equal,
-                };
+                }));
             }
             _ => {}
         }
@@ -75,7 +69,7 @@ impl VisitorMut for Mark<'_> {
 
 /// `sql`, which this crate wrote for the engine, with the operand of `NOT` in a
 /// call of `boolean`, those of `TRIM` and `POSITION` in calls of `text`, and
-/// `IS [NOT] DISTINCT FROM` as the operator `<=>`. `None` if it can't be read.
+/// `IS NOT DISTINCT FROM` as the operator `<=>`. `None` if it can't be read.
 #[must_use]
 pub fn mark_arguments(sql: &str, text: &str, boolean: &str) -> Option<String> {
     let mut statements = limits::parse(sql).ok()?;
@@ -97,8 +91,8 @@ mod tests {
             r"SELECT NOT b(v), 'a\\b''c' FROM x"
         );
         assert_eq!(
-            marked("SELECT TRIM(v), v IS DISTINCT FROM 1, v IS NOT DISTINCT FROM 1"),
-            "SELECT TRIM(t(v)), NOT ((v) <=> (1)), ((v) <=> (1))"
+            marked("SELECT TRIM(v), v IS NOT DISTINCT FROM 1"),
+            "SELECT TRIM(t(v)), ((v) <=> (1))"
         );
         assert_eq!(mark_arguments("SELECT (", "t", "b"), None);
     }

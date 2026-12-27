@@ -568,7 +568,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`GRANT <privileges> ... TO APPLICATION`](https://docs.snowflake.com/en/sql-reference/sql/grant-privilege-application) | Not supported |
 | [`GRANT <privileges> ... TO APPLICATION ROLE`](https://docs.snowflake.com/en/sql-reference/sql/grant-privilege-application-role) | Not supported |
 | [`GRANT <privileges> ... TO ROLE`](https://docs.snowflake.com/en/sql-reference/sql/grant-privilege) | Emulated |
-| [`GRANT <privileges> ... TO USER`](https://docs.snowflake.com/en/sql-reference/sql/grant-privilege-user) | Not supported |
+| [`GRANT <privileges> ... TO USER`](https://docs.snowflake.com/en/sql-reference/sql/grant-privilege-user) | Emulated |
 | [`GRANT APPLICATION ROLE`](https://docs.snowflake.com/en/sql-reference/sql/grant-application-role) | Not supported |
 | [`GRANT CALLER`](https://docs.snowflake.com/en/sql-reference/sql/grant-caller) | Not supported |
 | [`GRANT DATABASE ROLE`](https://docs.snowflake.com/en/sql-reference/sql/grant-database-role) | Not supported |
