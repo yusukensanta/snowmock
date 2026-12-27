@@ -25,6 +25,7 @@ use datafusion::functions::core::expr_fn::nullif;
 use datafusion::logical_expr::{Expr, ScalarUDF, cast, lit, when};
 
 use crate::arith::{Fixed, MAX_PRECISION, Operand, operand};
+use crate::instants::{is_ltz, is_ntz, is_ntz_or_ltz};
 use crate::typing::TypeOf as _;
 use crate::widths::{self, Rule, Width};
 use crate::{format_funcs, iff, per_row, sized};
@@ -49,7 +50,8 @@ fn kind(expr: &Expr, schema: &DFSchema) -> Result<Kind> {
     Ok(match ty {
         DataType::Null => Kind::Null,
         DataType::Boolean => Kind::Boolean,
-        DataType::Date32 | DataType::Time64(_) | DataType::Timestamp(..) => Kind::Temporal(ty),
+        DataType::Date32 | DataType::Time64(_) => Kind::Temporal(ty),
+        ty if is_ntz_or_ltz(&ty) => Kind::Temporal(ty),
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => match expr {
             Expr::Literal(ScalarValue::Utf8(None), _) => Kind::Null,
             Expr::Literal(..) => Kind::Literal,
@@ -90,8 +92,8 @@ fn target(kinds: &[Kind]) -> Option<DataType> {
             _ => None,
         })
         .max_by_key(|t| match t {
-            DataType::Timestamp(_, Some(_)) => 2,
-            DataType::Timestamp(..) => 1,
+            t if is_ltz(t) => 2,
+            t if is_ntz(t) => 1,
             _ => 0,
         });
     match (numbers, has(&Kind::Boolean), temporal) {

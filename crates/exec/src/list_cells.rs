@@ -39,7 +39,7 @@ use snowmock_core::{SfError, SfType};
 use snowmock_sql::{LIST_CELL, OWN_CELL};
 
 use crate::arith::Fixed;
-use crate::instants::{self, Stamp, ltz_type, ntz_type};
+use crate::instants::{self, Stamp, is_ltz, is_ntz, ltz_type, ntz_type};
 use crate::ltz::overflow;
 use crate::session_formats::SessionFormats;
 use crate::stamp_cast;
@@ -212,8 +212,8 @@ impl Seen {
             DataType::Boolean => typed(Type::Boolean),
             DataType::Date32 => typed(Type::Date),
             DataType::Time64(_) => typed(Type::Time(scale)),
-            DataType::Timestamp(_, None) => typed(Type::Ntz(scale)),
-            DataType::Timestamp(_, Some(_)) => typed(Type::Ltz(scale)),
+            ty if is_ntz(ty) => typed(Type::Ntz(scale)),
+            ty if is_ltz(ty) => typed(Type::Ltz(scale)),
             ty if timestamp_tz::is_timestamp_tz(ty) => typed(Type::Tz(scale)),
             DataType::Float64 | DataType::Float32 => typed(Type::Float),
             ty if ty.is_integer() || matches!(ty, DataType::Decimal128(..)) => {

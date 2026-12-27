@@ -37,7 +37,7 @@ use snowmock_core::{SfError, SfResult, SfType};
 use crate::cast::not_recognized;
 use crate::date_trunc::local;
 use crate::formats::{Format, Written};
-use crate::instants::{self, Stamp, at_offset, ltz_type, ntz_type};
+use crate::instants::{self, Stamp, at_offset, is_ntz_or_ltz, is_temporal, ltz_type, ntz_type};
 use crate::now;
 use crate::session_formats::{OWN_TEXT, SessionFormats};
 use crate::stamp_cast;
@@ -494,7 +494,7 @@ impl Planner {
             return Ok(sized::varchar_cast().call(vec![value, lit(length), lit(false)]));
         };
         let ty = value.type_of(schema)?;
-        let takes_format = ty.is_temporal()
+        let takes_format = is_temporal(&ty)
             || ty.is_numeric()
             || ty.is_null()
             || timestamp_tz::is_timestamp_tz(&ty);
@@ -540,9 +540,9 @@ impl Planner {
         }
         let fits = match target {
             _ if ty.is_string() || ty.is_null() || ty.is_nested() => true,
-            Target::Date => matches!(ty, DataType::Date32 | DataType::Timestamp(..)),
-            Target::Time => matches!(ty, DataType::Time64(_) | DataType::Timestamp(..)),
-            _ => whole || matches!(ty, DataType::Date32 | DataType::Timestamp(..)),
+            Target::Date => ty == DataType::Date32 || is_ntz_or_ltz(&ty),
+            Target::Time => matches!(ty, DataType::Time64(_)) || is_ntz_or_ltz(&ty),
+            _ => whole || ty == DataType::Date32 || is_ntz_or_ltz(&ty),
         };
         if !fits {
             let message = format!(

@@ -34,7 +34,7 @@ use crate::format_funcs::{self, Target};
 use crate::instants::{self, Stamp};
 use crate::session_formats::{OWN_TEXT, Storing};
 use crate::sized::{self, Encoding};
-use crate::timestamp_tz::{self, is_timestamp_tz};
+use crate::timestamp_tz;
 
 use super::arrays::invalid_types;
 use super::json::{self, Duplicates, Json, Number};
@@ -398,14 +398,9 @@ pub(super) fn is_binary(t: &DataType) -> bool {
 /// Whether [`values`] reads this type.
 pub(super) fn convertible(t: &DataType) -> bool {
     json_type(t)
-        || is_timestamp_tz(t)
+        || Stamp::of(t).is_some()
         || is_binary(t)
-        || matches!(
-            t,
-            DataType::Date32
-                | DataType::Time64(TimeUnit::Nanosecond)
-                | DataType::Timestamp(TimeUnit::Nanosecond, _)
-        )
+        || matches!(t, DataType::Date32 | DataType::Time64(TimeUnit::Nanosecond))
 }
 
 /// Whether [`values`] reads this type, and JSON has values of it.

@@ -55,7 +55,7 @@ use crate::as_text;
 use crate::cast::not_recognized;
 use crate::date_trunc::{civil_from_days, instant, local};
 use crate::detect;
-use crate::instants::{self, at_offset, ltz_type, ntz_type};
+use crate::instants::{self, Stamp, at_offset, is_ltz, is_ntz, is_ntz_or_ltz, ltz_type, ntz_type};
 use crate::lazy;
 use crate::number_text;
 use crate::plan_widths;
@@ -89,7 +89,7 @@ pub(crate) fn zone(name: &str) -> Result<Tz> {
 }
 
 fn zoned(ty: &DataType) -> bool {
-    matches!(ty, DataType::Timestamp(_, Some(_)))
+    is_ltz(ty)
 }
 
 fn is_text(ty: &DataType) -> bool {
@@ -103,20 +103,11 @@ fn is_text(ty: &DataType) -> bool {
 fn needs_zone(from: &DataType, to: &DataType) -> bool {
     if is_timestamp_tz(from) {
         // The engine has no casts from one, though its zone isn't the session's.
-        is_text(to)
-            || matches!(
-                to,
-                DataType::Date32 | DataType::Time64(_) | DataType::Timestamp(..)
-            )
+        is_text(to) || matches!(to, DataType::Date32 | DataType::Time64(_)) || is_ntz_or_ltz(to)
     } else if zoned(from) {
-        is_text(to)
-            || matches!(
-                to,
-                DataType::Date32 | DataType::Time64(_) | DataType::Timestamp(_, None)
-            )
+        is_text(to) || matches!(to, DataType::Date32 | DataType::Time64(_)) || is_ntz(to)
     } else {
-        zoned(to)
-            && (is_text(from) || matches!(from, DataType::Date32 | DataType::Timestamp(_, None)))
+        zoned(to) && (is_text(from) || *from == DataType::Date32 || is_ntz(from))
     }
 }
 
@@ -141,7 +132,7 @@ fn convert_plain(array: &ArrayRef, to: &DataType, tz: Tz, safe: bool) -> Result<
         safe,
         ..CastOptions::default()
     };
-    if is_text(array.data_type()) && matches!(to, DataType::Timestamp(..)) {
+    if is_text(array.data_type()) && is_ntz_or_ltz(to) {
         return if zoned(to) {
             instants_of(array, tz, safe)
         } else {
@@ -226,7 +217,7 @@ fn from_clocks(
                 .collect::<Result<Time64NanosecondArray>>()?;
             cast_with_options(&time, &DataType::Time64(*unit), options)?
         }
-        DataType::Timestamp(..) => {
+        to if is_ntz_or_ltz(to) => {
             let walls = clocks.map(|w| match w?.map(|(wall, _)| wall) {
                 Some(wall) if options.safe && !instants::fits(wall) => Ok(None),
                 wall => Ok(wall),
@@ -352,9 +343,9 @@ fn cell_text(at: i128, to: &DataType, tz: Tz) -> Result<String> {
     Ok(match to {
         DataType::Date32 => format!("{OWN_TEXT}{date}"),
         DataType::Time64(_) => format!("{OWN_TEXT}{time}"),
-        DataType::Timestamp(_, None) => format!("{OWN_TEXT}{date} {time}"),
+        to if is_ntz(to) => format!("{OWN_TEXT}{date} {time}"),
         // The instant itself, so a repeated hour keeps its pass.
-        DataType::Timestamp(_, Some(_)) => {
+        to if zoned(to) => {
             let (date, time) = date_and_time(at)?;
             format!("{OWN_TEXT}{date}T{time}Z")
         }
@@ -583,20 +574,25 @@ fn tz_cells(array: &ArrayRef) -> Result<ArrayRef> {
     ))
 }
 
-/// Whether any column or expression of `plan` is a timestamp with a zone.
-fn mentions_zoned(plan: &LogicalPlan) -> Result<bool> {
-    let zoned = |ty: &DataType| zoned(ty) || is_timestamp_tz(ty);
-    let mut found = false;
+/// Whether any column or expression of `plan` is a timestamp, and whether one has a
+/// zone.
+fn mentions(plan: &LogicalPlan) -> Result<(bool, bool)> {
+    let mut found = (false, false);
+    let mut look = |ty: &DataType| {
+        found.1 |= zoned(ty) || is_timestamp_tz(ty);
+        found.0 |= Stamp::of(ty).is_some();
+        found.1
+    };
     plan.apply_with_subqueries(|node| {
-        found |= node.schema().fields().iter().any(|f| zoned(f.data_type()));
+        let mut stop = node.schema().fields().iter().any(|f| look(f.data_type()));
         let schema = input_schema(node)?;
         node.apply_expressions(|expr| {
             expr.apply(|e| {
-                found |= e.type_of(&schema).is_ok_and(|t| zoned(&t));
+                stop |= e.type_of(&schema).is_ok_and(|t| look(&t));
                 Ok(TreeNodeRecursion::Continue)
             })
         })?;
-        Ok(if found {
+        Ok(if stop {
             TreeNodeRecursion::Stop
         } else {
             TreeNodeRecursion::Continue
@@ -667,8 +663,9 @@ pub(crate) fn rewrite(
     columns: &[DataType],
 ) -> Result<LogicalPlan> {
     let time_zone = session.time_zone();
-    // A statement without a timestamp with a zone is left as it is.
-    if !columns.iter().any(is_timestamp_tz) && !mentions_zoned(&plan)? {
+    let (any, zoned) = mentions(&plan)?;
+    let zoned = zoned || columns.iter().any(is_timestamp_tz);
+    if !any && !zoned {
         return Ok(plan);
     }
     let Some(marked) = keys_as_positions(plan.clone())? else {
@@ -677,6 +674,16 @@ pub(crate) fn rewrite(
     // One walk from the leaves up, so that each node sees the types the ones
     // below it have taken.
     let promoted = outer_refs::transform_up(marked, promote)?;
+    // Without a zone all other casts are left to the engine.
+    if !zoned {
+        if !promoted.transformed {
+            return Ok(plan);
+        }
+        let promoted = promoted
+            .data
+            .transform_up_with_subqueries(positions_as_keys)?;
+        return plan_widths::widest(promoted.data);
+    }
     // The engine adds its implied casts while it optimizes; add them now.
     let cast = plan_widths::branches_cast(promoted.data)?;
     let coerced = TypeCoercion::new().analyze(cast, &ConfigOptions::default())?;
@@ -965,43 +972,60 @@ pub(crate) fn map_named(
     })
 }
 
-/// `node`, over inputs already promoted, with each zoneless value that meets a
-/// `TIMESTAMP_LTZ` where the engine would settle on the zoneless type cast to it.
+/// `node`, over inputs already promoted, with each value that meets a timestamp cast to
+/// the timestamp's type, if that is the higher one ([`is_below`]). Beside a
+/// `TIMESTAMP_LTZ` the engine would settle on the zoneless type, and it doesn't know how
+/// a `TIMESTAMP_NTZ` is held (ADR 0016).
 fn promote(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     if let LogicalPlan::Union(union) = node {
-        return zoned_union(union);
+        return promote_union(union);
     }
     let schema = input_schema(&node)?;
     let mut node = map_named(node, |e| e.transform_up(|e| promote_expr(e, &schema)))?;
     // A join's keys are pairs of expressions, compared with each other.
     if let LogicalPlan::Join(join) = &mut node.data {
         for (left, right) in &mut join.on {
-            node.transformed |= zoneless_to_ltz(&mut [left, right], &schema)?;
+            node.transformed |= to_highest(&mut [left, right], &schema)?;
         }
     }
     node.map_data(LogicalPlan::recompute_schema)
 }
 
-/// Whether a value of this type beside a `TIMESTAMP_LTZ` is read as one. A
-/// string is cast before the engine can fold it as UTC.
-fn zoneless(ty: &DataType) -> bool {
-    is_text(ty) || matches!(ty, DataType::Date32 | DataType::Timestamp(_, None))
+/// Whether a value of type `ty` beside a timestamp of type `to` is read as one: a string
+/// or a `DATE`, and beside a `TIMESTAMP_LTZ` a `TIMESTAMP_NTZ` too. A string is cast
+/// before the engine can fold it as UTC.
+fn is_below(ty: &DataType, to: &DataType) -> bool {
+    is_text(ty) || *ty == DataType::Date32 || (zoned(to) && Stamp::of(ty) == Some(Stamp::Ntz))
 }
 
-/// Casts each zoneless one of `values` to `TIMESTAMP_LTZ` if one of them is
-/// that.
-fn zoneless_to_ltz(values: &mut [&mut Expr], schema: &DFSchema) -> Result<bool> {
+/// The type that values of `types` are compared as if one of them is a `TIMESTAMP_LTZ`
+/// or a `TIMESTAMP_NTZ`.
+fn highest<'a>(types: impl IntoIterator<Item = &'a DataType>) -> Option<DataType> {
+    let mut found = None;
+    for ty in types {
+        match Stamp::of(ty) {
+            Some(Stamp::Ltz) => return Some(ltz_type()),
+            Some(Stamp::Ntz) => found = Some(ntz_type()),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Casts each one of `values` that is below the [`highest`] of them to that.
+fn to_highest(values: &mut [&mut Expr], schema: &DFSchema) -> Result<bool> {
     let types = values
         .iter()
         .map(|v| v.type_of(schema))
         .collect::<Result<Vec<_>>>()?;
+    let Some(to) = highest(&types) else {
+        return Ok(false);
+    };
     let mut changed = false;
-    if types.iter().any(zoned) {
-        for (value, ty) in values.iter_mut().zip(&types) {
-            if zoneless(ty) {
-                cast_to(value, ltz_type());
-                changed = true;
-            }
+    for (value, ty) in values.iter_mut().zip(&types) {
+        if is_below(ty, &to) {
+            cast_to(value, to.clone());
+            changed = true;
         }
     }
     Ok(changed)
@@ -1013,24 +1037,31 @@ fn cast_to(expr: &mut Expr, to: DataType) {
 
 /// The same for the value of an `IN`, `ANY` or `ALL` and the column its subquery
 /// gives.
-fn subquery_to_ltz(value: &mut Expr, subquery: &mut Subquery, schema: &DFSchema) -> Result<bool> {
+fn subquery_to_highest(
+    value: &mut Expr,
+    subquery: &mut Subquery,
+    schema: &DFSchema,
+) -> Result<bool> {
     let plan = Arc::clone(&subquery.subquery);
     let mut columns = plan.schema().iter();
     let (Some((qualifier, field)), None) = (columns.next(), columns.next()) else {
         return Ok(false);
     };
     let ty = value.type_of(schema)?;
-    if zoned(&ty) && zoneless(field.data_type()) {
+    let Some(to) = highest([&ty, field.data_type()]) else {
+        return Ok(false);
+    };
+    if is_below(field.data_type(), &to) {
         let mut column = Expr::Column(Column::new(qualifier.cloned(), field.name()));
-        cast_to(&mut column, ltz_type());
+        cast_to(&mut column, to);
         let column = column.alias_qualified(qualifier.cloned(), field.name());
         subquery.subquery = Arc::new(LogicalPlan::Projection(Projection::try_new(
             vec![column],
             Arc::clone(&plan),
         )?));
         Ok(true)
-    } else if zoned(field.data_type()) && zoneless(&ty) {
-        cast_to(value, ltz_type());
+    } else if is_below(&ty, &to) {
+        cast_to(value, to);
         Ok(true)
     } else {
         Ok(false)
@@ -1041,9 +1072,9 @@ fn subquery_to_ltz(value: &mut Expr, subquery: &mut Subquery, schema: &DFSchema)
 fn promote_expr(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let changed = match &mut expr {
         Expr::BinaryExpr(b) if b.op.supports_propagation() => {
-            zoneless_to_ltz(&mut [b.left.as_mut(), b.right.as_mut()], schema)?
+            to_highest(&mut [b.left.as_mut(), b.right.as_mut()], schema)?
         }
-        Expr::Between(b) => zoneless_to_ltz(
+        Expr::Between(b) => to_highest(
             &mut [b.expr.as_mut(), b.low.as_mut(), b.high.as_mut()],
             schema,
         )?,
@@ -1051,10 +1082,10 @@ fn promote_expr(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> 
             let mut values: Vec<&mut Expr> = std::iter::once(list.expr.as_mut())
                 .chain(&mut list.list)
                 .collect();
-            zoneless_to_ltz(&mut values, schema)?
+            to_highest(&mut values, schema)?
         }
-        Expr::InSubquery(s) => subquery_to_ltz(&mut s.expr, &mut s.subquery, schema)?,
-        Expr::SetComparison(s) => subquery_to_ltz(&mut s.expr, &mut s.subquery, schema)?,
+        Expr::InSubquery(s) => subquery_to_highest(&mut s.expr, &mut s.subquery, schema)?,
+        Expr::SetComparison(s) => subquery_to_highest(&mut s.expr, &mut s.subquery, schema)?,
         Expr::Case(case) => {
             let mut compared: Vec<&mut Expr> = Vec::new();
             let mut results: Vec<&mut Expr> = Vec::new();
@@ -1069,15 +1100,15 @@ fn promote_expr(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> 
                 results.push(then);
             }
             results.extend(case.else_expr.as_deref_mut());
-            let compared = zoneless_to_ltz(&mut compared, schema)?;
-            zoneless_to_ltz(&mut results, schema)? || compared
+            let compared = to_highest(&mut compared, schema)?;
+            to_highest(&mut results, schema)? || compared
         }
         Expr::ScalarFunction(f) if f.func.name() == "nullif" => return nullif(expr, schema),
         Expr::ScalarFunction(f) => match f.func.name() {
             "coalesce" | "nvl" | "ifnull" | "greatest" | "least" => {
-                zoneless_to_ltz(&mut f.args.iter_mut().collect::<Vec<_>>(), schema)?
+                to_highest(&mut f.args.iter_mut().collect::<Vec<_>>(), schema)?
             }
-            "nvl2" => zoneless_to_ltz(&mut f.args.iter_mut().skip(1).collect::<Vec<_>>(), schema)?,
+            "nvl2" => to_highest(&mut f.args.iter_mut().skip(1).collect::<Vec<_>>(), schema)?,
             _ => false,
         },
         _ => false,
@@ -1098,15 +1129,18 @@ fn nullif(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         return Ok(Transformed::no(expr));
     };
     let (a, b) = (first.type_of(schema)?, second.type_of(schema)?);
-    if zoned(&a) && zoneless(&b) {
-        cast_to(second, ltz_type());
+    let Some(to) = highest([&a, &b]) else {
+        return Ok(Transformed::no(expr));
+    };
+    if is_below(&b, &to) {
+        cast_to(second, to);
         Ok(Transformed::yes(expr))
-    } else if zoneless(&a) && zoned(&b) {
+    } else if is_below(&a, &to) {
         // The first as written when the two differ.
         let value = std::mem::take(first);
-        let mut instant = value.clone();
-        cast_to(&mut instant, ltz_type());
-        let same = binary_expr(instant, Operator::Eq, std::mem::take(second));
+        let mut compared = value.clone();
+        cast_to(&mut compared, to);
+        let same = binary_expr(compared, Operator::Eq, std::mem::take(second));
         Ok(Transformed::yes(Expr::Case(Case::new(
             None,
             vec![(Box::new(same), Box::new(lit(ScalarValue::try_from(&a)?)))],
@@ -1117,32 +1151,29 @@ fn nullif(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     }
 }
 
-/// A `UNION` with a `TIMESTAMP_LTZ` column in any branch is `TIMESTAMP_LTZ`
-/// (the engine would settle on the zoneless type).
-fn zoned_union(union: Union) -> Result<Transformed<LogicalPlan>> {
-    let is_zoned: Vec<bool> = (0..union.schema.fields().len())
+/// A `UNION` with a timestamp column in any branch has the [`highest`] of them (the
+/// engine would settle on a zoneless type).
+fn promote_union(union: Union) -> Result<Transformed<LogicalPlan>> {
+    let targets: Vec<Option<DataType>> = (0..union.schema.fields().len())
         .map(|i| {
-            union
-                .inputs
-                .iter()
-                .any(|input| zoned(input.schema().field(i).data_type()))
+            highest(
+                union
+                    .inputs
+                    .iter()
+                    .map(|input| input.schema().field(i).data_type()),
+            )
         })
         .collect();
     let lacks = |input: &LogicalPlan| {
-        input
-            .schema()
-            .fields()
-            .iter()
-            .zip(&is_zoned)
-            .any(|(f, z)| *z && needs_zone(f.data_type(), &ltz_type()))
+        let fields = input.schema().fields().iter().zip(&targets);
+        let mut below = fields.filter_map(|(f, to)| Some(is_below(f.data_type(), to.as_ref()?)));
+        below.any(|below| below)
     };
-    // A branch may have become `TIMESTAMP_LTZ` since the `UNION` was typed.
-    let stale = union
-        .schema
-        .fields()
-        .iter()
-        .zip(&is_zoned)
-        .any(|(f, z)| *z && !zoned(f.data_type()));
+    // A branch may have become a `TIMESTAMP_LTZ` since the `UNION` was typed.
+    let fields = union.schema.fields().iter().zip(&targets);
+    let stale = fields
+        .filter_map(|(f, to)| Some((f, to.as_ref()?)))
+        .any(|(f, to)| zoned(to) && !zoned(f.data_type()));
     if !stale && !union.inputs.iter().any(|input| lacks(input)) {
         return Ok(Transformed::no(LogicalPlan::Union(union)));
     }
@@ -1158,18 +1189,22 @@ fn zoned_union(union: Union) -> Result<Transformed<LogicalPlan>> {
             let exprs = input
                 .schema()
                 .iter()
-                .zip(&is_zoned)
-                .map(|((qualifier, f), z)| {
+                .zip(&targets)
+                .map(|((qualifier, f), to)| {
                     let column = Expr::Column(Column::new(qualifier.cloned(), f.name()));
-                    if *z && needs_zone(f.data_type(), &ltz_type()) {
-                        let mut cast = Expr::Cast(Cast::new(Box::new(column), ltz_type()));
-                        if *f.data_type() == DataType::Date32 || is_text(f.data_type()) {
-                            cast = widths::tag(&tag, cast, Some(Width::Ltz(0)));
-                        }
-                        cast.alias_qualified(qualifier.cloned(), f.name())
-                    } else {
-                        column
+                    let Some(to) = to.as_ref().filter(|to| is_below(f.data_type(), to)) else {
+                        return column;
+                    };
+                    let mut cast = Expr::Cast(Cast::new(Box::new(column), to.clone()));
+                    if *f.data_type() == DataType::Date32 || is_text(f.data_type()) {
+                        let width = if zoned(to) {
+                            Width::Ltz(0)
+                        } else {
+                            Width::Ntz(0)
+                        };
+                        cast = widths::tag(&tag, cast, Some(width));
                     }
+                    cast.alias_qualified(qualifier.cloned(), f.name())
                 })
                 .collect();
             Projection::try_new(exprs, Arc::clone(input))
@@ -1205,13 +1240,13 @@ fn cells_to_text(
             }
             let from = cast.expr.type_of(schema)?;
             let is_tz = is_timestamp_tz(&from);
-            if is_tz && matches!(to, DataType::Timestamp(..)) {
+            if is_tz && is_ntz_or_ltz(to) {
                 return Err(DataFusionError::External(Box::new(SfError::not_supported(
                     "a TIMESTAMP_TZ in a column of another timestamp type",
                 ))));
             }
             let dated = is_tz || zoned(&from) || from == DataType::Date32;
-            let dated = dated || matches!(from, DataType::Timestamp(..));
+            let dated = dated || is_ntz_or_ltz(&from);
             if zoned(&from)
                 || (is_tz && matches!(to, DataType::Date32 | DataType::Time64(_)))
                 || (dated && is_timestamp_tz(to))
@@ -1314,6 +1349,49 @@ mod tests {
         }
     }
 
+    /// The engine implies no cast to a timestamp: it wouldn't know how one is held (ADR
+    /// 0016). An untyped NULL is one of any type to it.
+    #[tokio::test]
+    async fn the_engine_adds_no_cast_to_a_timestamp() {
+        let casts = |plan: &LogicalPlan| {
+            let mut found = Vec::new();
+            plan.apply_with_subqueries(|node| {
+                let schema = input_schema(node)?;
+                node.apply_expressions(|e| {
+                    e.apply(|e| {
+                        if let Expr::Cast(c) = e
+                            && Stamp::of(c.field.data_type()).is_some()
+                            && !c.expr.type_of(&schema)?.is_null()
+                        {
+                            found.push(e.to_string());
+                        }
+                        Ok(TreeNodeRecursion::Continue)
+                    })
+                })
+            })
+            .unwrap();
+            found.sort();
+            found
+        };
+        let t = "(select '2024-01-01'::timestamp n, '2024-01-01'::date d, '2024-01-01' s, 1 i) t";
+        for sql in [
+            "select n = s, s < n, d <= n, n is distinct from s, n between s and d from {t}",
+            "select n in (s, d), s in (n, d), nullif(n, s), nullif(d, n) from {t}",
+            "select coalesce(n, d), nvl(d, n), nvl2(i, n, d), greatest(n, d, s) from {t}",
+            "select case when i = 1 then d else n end, case n when d then 1 end from {t}",
+            "select 1 from {t} where n in (select s from {t}) or d = any (select n from {t})",
+            "select n from {t} union all select d from {t} union select s from {t}",
+            "select 1 from {t} join (select '2024-01-01' x) u on t.n = u.x where t.n > '2023-01-01'",
+        ] {
+            let sql = sql.replace("{t}", t);
+            let ctx = crate::tests::empty_context();
+            let frame = crate::plan(&ctx, &sql, &crate::tests::utc(), &[]).await;
+            let plan = frame.unwrap().logical_plan().clone();
+            let coerced = TypeCoercion::new().analyze(plan.clone(), &ConfigOptions::default());
+            assert_eq!(casts(&coerced.unwrap()), casts(&plan), "{sql}");
+        }
+    }
+
     #[test]
     fn a_string_names_its_offset_or_is_a_wall_clock() {
         let kolkata: Tz = zone("Asia/Kolkata").unwrap();
@@ -1353,10 +1431,7 @@ mod tests {
         for (to, want) in [
             (DataType::Date32, "1970-01-01"),
             (DataType::Utf8, "1970-01-01 09:00:00.000 +0900"),
-            (
-                DataType::Timestamp(TimeUnit::Nanosecond, None),
-                "1970-01-01 09:00:00.000000001",
-            ),
+            (ntz_type(), "1970-01-01 09:00:00.000000001"),
             (ltz_type(), "1970-01-01T00:00:00.000000001Z"),
         ] {
             let text = cell_text(1, &to, tz).unwrap();

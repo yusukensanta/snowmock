@@ -26,6 +26,7 @@
 //! A statement that names no semi-structured column and calls none of the
 //! functions is not looked at.
 
+use crate::instants::{is_ltz, is_ntz, is_ntz_or_ltz};
 use crate::typing::TypeOf as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -123,7 +124,7 @@ fn takes_values(name: &str) -> bool {
 fn instants(args: &mut [Expr], schema: &DFSchema, zone: &str) -> Result<bool> {
     let mut changed = false;
     for arg in args {
-        if matches!(arg.type_of(schema)?, DataType::Timestamp(..)) {
+        if is_ntz_or_ltz(&arg.type_of(schema)?) {
             *arg = ltz_call(std::mem::take(arg), zone);
             changed = true;
         }
@@ -220,8 +221,8 @@ pub(super) fn target(to: &DataType) -> Option<&'static str> {
         DataType::Boolean => "BOOLEAN",
         DataType::Date32 => "DATE",
         DataType::Time64(_) => "TIME",
-        DataType::Timestamp(_, None) => "TIMESTAMP_NTZ",
-        DataType::Timestamp(_, Some(_)) => "TIMESTAMP_LTZ",
+        to if is_ntz(to) => "TIMESTAMP_NTZ",
+        to if is_ltz(to) => "TIMESTAMP_LTZ",
         DataType::Binary | DataType::LargeBinary | DataType::BinaryView => "BINARY",
         _ => return None,
     })
@@ -798,11 +799,7 @@ fn mixed(types: &[DataType]) -> Mixed {
 }
 
 fn is_time(t: &DataType) -> bool {
-    is_timestamp_tz(t)
-        || matches!(
-            t,
-            DataType::Date32 | DataType::Time64(_) | DataType::Timestamp(..)
-        )
+    is_timestamp_tz(t) || matches!(t, DataType::Date32 | DataType::Time64(_)) || is_ntz_or_ltz(t)
 }
 
 /// The length of the texts in a column of a set operation, if every branch

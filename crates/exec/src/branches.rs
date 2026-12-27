@@ -15,6 +15,7 @@
 //! `snowmock_case(…)`, which [`Planner`] replaces in the same way. Planning
 //! goes from the inside out, so a nested call sees its arguments' widths.
 
+use crate::instants::is_ntz_or_ltz;
 use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
@@ -186,7 +187,7 @@ impl Planner {
         let mut temporal = false;
         for a in &expr.args {
             let ty = a.type_of(schema)?;
-            temporal |= matches!(ty, DataType::Time64(_) | DataType::Timestamp(..));
+            temporal |= matches!(ty, DataType::Time64(_)) || is_ntz_or_ltz(&ty);
         }
         if temporal {
             let counted = if expr.func.name() == "nullif" {

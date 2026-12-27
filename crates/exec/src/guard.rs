@@ -29,12 +29,13 @@
 //! products, rounding and parts of dates go below a join as they are
 //! ([`Class::Edge`]).
 
+use crate::instants::{Stamp, is_temporal};
 use crate::typing::{IsBytes as _, TypeOf as _};
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Schema, TimeUnit};
+use arrow::datatypes::{DataType, Schema};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, JoinSide, ScalarValue, internal_err};
@@ -1606,7 +1607,7 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         "snowmock_timestamp_tz" => match call.args().first().map(|a| a.data_type(schema)) {
             _ if literal(2) == Some(&ScalarValue::from(true)) => Class::Plain,
             // A date can be far outside the instants there are, as `9999-12-31` is.
-            Some(Ok(from)) if from.is_temporal() && !is_date(&from) => Class::Edge,
+            Some(Ok(from)) if is_temporal(&from) && !is_date(&from) => Class::Edge,
             _ => Class::Date,
         },
         "snowmock_to_ltz" | "snowmock_ltz_cast" if are(is_date) => Class::Date,
@@ -1667,14 +1668,14 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
             if call
                 .args()
                 .first()
-                .is_some_and(|a| a.data_type(schema).is_ok_and(|t| t.is_temporal()))
+                .is_some_and(|a| a.data_type(schema).is_ok_and(|t| is_temporal(&t)))
                 && call.args().get(1).is_none_or(|a| a.is::<Literal>()) =>
         {
             Class::Edge
         }
         // Between dates and times; from text these are conversions.
         "to_date" | "to_time" | "snowmock_to_ltz" | "snowmock_ltz_cast"
-            if are(DataType::is_temporal) =>
+            if are(is_temporal) =>
         {
             Class::Edge
         }
@@ -1736,12 +1737,12 @@ fn cast_class(from: &DataType, to: &DataType) -> Class {
         };
         if digits >= 19 {
             Class::Edge
-        } else if to.is_temporal() {
+        } else if is_temporal(to) {
             Class::Date
         } else {
             Class::Number
         }
-    } else if to.is_temporal() && !from.is_temporal() {
+    } else if is_temporal(to) && !is_temporal(from) {
         Class::Date
     } else {
         Class::Number
@@ -1750,11 +1751,8 @@ fn cast_class(from: &DataType, to: &DataType) -> Class {
 
 /// Whether a cast takes dates to nanoseconds, which end in 2262.
 fn narrows_dates(from: &DataType, to: &DataType) -> bool {
-    matches!(to, DataType::Timestamp(TimeUnit::Nanosecond, _))
-        && !matches!(
-            from,
-            DataType::Timestamp(TimeUnit::Nanosecond, _) | DataType::Time64(_)
-        )
+    let stamp = |ty| matches!(Stamp::of(ty), Some(Stamp::Ntz | Stamp::Ltz));
+    stamp(to) && !stamp(from) && !matches!(from, DataType::Time64(_))
 }
 
 /// Whether a cast has a result for each value.
@@ -1772,7 +1770,7 @@ fn cast_never_fails(from: &DataType, to: &DataType) -> bool {
     };
     from == to
         || from.is_null()
-        || (from.is_temporal() && to.is_temporal() && !narrows_dates(from, to))
+        || (is_temporal(from) && is_temporal(to) && !narrows_dates(from, to))
         || (from.is_numeric() && (to.is_floating() || *to == DataType::Boolean))
         || (to.is_string() && !from.is_nested() && !from.is_bytes())
         || CastExpr::check_bigger_cast(to, from)

@@ -39,7 +39,7 @@ use snowmock_core::SfError;
 
 use crate::StatementTime;
 use crate::date_trunc::{Part, civil_from_days, cut_day, days_from_civil, local};
-use crate::instants::{self, Stamp, at_offset, ltz_type, ntz_type};
+use crate::instants::{self, Stamp, at_offset, is_ntz_or_ltz, ltz_type, ntz_type};
 use crate::ltz;
 use crate::stamp_cast;
 
@@ -103,8 +103,7 @@ impl Measure {
             }
             DataType::Time64(TimeUnit::Nanosecond) => clock,
             // The engine has timestamps in other units too.
-            DataType::Timestamp(..) => true,
-            ty => Stamp::of(ty).is_some(),
+            ty => is_ntz_or_ltz(ty) || Stamp::of(ty).is_some(),
         }
     }
 }

@@ -1,5 +1,6 @@
 //! The arguments of snowmock's own scalar functions, row by row.
 
+use crate::instants::is_ntz;
 use arrow::array::{Array, ArrayRef, AsArray, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Int64Type};
 use datafusion::common::ScalarValue;
@@ -17,8 +18,8 @@ pub(crate) fn text_type(ty: &DataType) -> Option<DataType> {
         DataType::Null | DataType::Boolean | DataType::Decimal128(..) | DataType::Date32 => {
             Some(DataType::Utf8)
         }
-        DataType::Time64(_) | DataType::Timestamp(_, None) => Some(DataType::Utf8),
-        ty if ty.is_integer() || ty.is_floating() => Some(DataType::Utf8),
+        DataType::Time64(_) => Some(DataType::Utf8),
+        ty if ty.is_integer() || ty.is_floating() || is_ntz(ty) => Some(DataType::Utf8),
         _ => None,
     }
 }

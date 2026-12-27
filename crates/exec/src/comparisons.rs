@@ -9,6 +9,7 @@
 //! refuses before the engine has added its casts, while the types are still
 //! those of the statement.
 
+use crate::instants::is_ntz_or_ltz;
 use crate::typing::{IsBytes as _, TypeOf as _};
 use arrow::datatypes::DataType;
 use datafusion::common::DFSchema;
@@ -48,8 +49,7 @@ fn family(ty: &DataType) -> Option<Family> {
         DataType::Boolean => Family::Boolean,
         DataType::Date32 => Family::Date,
         DataType::Time64(_) => Family::Time,
-        DataType::Timestamp(..) => Family::Timestamp,
-        ty if is_timestamp_tz(ty) => Family::Timestamp,
+        ty if is_ntz_or_ltz(ty) || is_timestamp_tz(ty) => Family::Timestamp,
         ty => match Kind::of(ty)? {
             Kind::Variant => Family::Variant,
             Kind::Object => Family::Object,

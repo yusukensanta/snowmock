@@ -23,6 +23,7 @@ use datafusion::logical_expr::{
 };
 
 use crate::format_funcs::scale_of;
+use crate::instants::{is_ltz, is_ntz, is_ntz_or_ltz};
 use crate::timestamp_tz::{self, is_timestamp_tz};
 use crate::{mixed_bytes, plan_widths};
 use snowmock_sql::BranchColumn;
@@ -277,8 +278,8 @@ fn type_of(input: &LogicalPlan, at: usize) -> &DataType {
     let own = input.schema().field(at).data_type();
     let rank = |t: &DataType| match t {
         t if is_timestamp_tz(t) => 3,
-        DataType::Timestamp(_, Some(_)) => 2,
-        DataType::Timestamp(..) => 1,
+        t if is_ltz(t) => 2,
+        t if is_ntz(t) => 1,
         _ => 0,
     };
     let inputs: Vec<&LogicalPlan> = match input {
@@ -303,7 +304,8 @@ fn converts(ty: &DataType) -> bool {
     is_timestamp_tz(ty)
         || ty.is_string()
         || ty.is_null()
-        || matches!(ty, DataType::Date32 | DataType::Timestamp(..))
+        || *ty == DataType::Date32
+        || is_ntz_or_ltz(ty)
 }
 
 /// Converts the branches of the set operation `node`.
@@ -334,7 +336,7 @@ fn scales(all: &[&LogicalPlan]) -> Result<Option<Vec<Option<u8>>>> {
         };
         let timestamp = |i: &&&LogicalPlan| {
             let ty = type_of(i, at);
-            is_timestamp_tz(ty) || matches!(ty, DataType::Timestamp(..))
+            is_timestamp_tz(ty) || is_ntz_or_ltz(ty)
         };
         if let Some(first) = all.iter().find(timestamp)
             && !is_timestamp_tz(type_of(first, at))
