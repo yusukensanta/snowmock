@@ -1141,3 +1141,31 @@ fn a_value_from_the_data_is_one_column_that_takes_its_rows() {
         assert_eq!(pivot(instant, values).1, ["3"], "{values}");
     }
 }
+
+/// Recorded on 2026-12-27 (#766): the values come in the order of their first
+/// row, when the source is sorted so.
+#[test]
+fn any_is_ordered_by_another_column() {
+    let s = session(&[
+        "create table p (k varchar, o int, t int, v int)",
+        "insert into p values ('d', 1, 1, 1), ('b', null, 1, 1), ('c', 3, 1, 1), \
+         ('a', 2, 1, 1), ('e', 9, 1, 1), ('e', null, 1, 1)",
+    ]);
+    for (order, names) in [
+        ("o", "'d'|'a'|'c'|'e'|'b'"),
+        ("o desc", "'b'|'e'|'c'|'a'|'d'"),
+        ("o nulls first", "'b'|'e'|'d'|'a'|'c'"),
+        ("o desc nulls last", "'e'|'c'|'a'|'d'|'b'"),
+        ("t, o desc", "'b'|'e'|'c'|'a'|'d'"),
+        ("o, k", "'d'|'a'|'c'|'e'|'b'"),
+        ("v, k desc", "'e'|'d'|'c'|'b'|'a'"),
+    ] {
+        let sql = format!("select * from p pivot (sum(v) for k in (any order by {order}))");
+        assert_eq!(table(&s, &sql).0, format!("O|T|{names}"), "{order}");
+    }
+    let sql = "select * from p pivot (sum(v) for k in (any order by nope))".to_string();
+    errors(
+        &s,
+        &[(&sql, "000904", "42000", "invalid identifier 'NOPE'")],
+    );
+}
