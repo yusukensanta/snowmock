@@ -159,6 +159,7 @@ mod width_bucket;
 mod widths;
 mod zero_funcs;
 
+use crate::typing::IsBytes as _;
 use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -1000,6 +1001,7 @@ fn context(
     let builder = SessionStateBuilder::new()
         .with_config(parser_config().with_extension(arguments))
         .with_expr_planners(planners)
+        .with_type_planner(Arc::new(typing::Refused))
         .with_default_features();
     let state = analyzer_rules(builder, time)
         .with_optimizer_rules(optimizer_rules(&time.time_zone))
@@ -1065,6 +1067,24 @@ fn context(
     {
         ctx.register_udf(f);
     }
+    register_renamed(&ctx);
+    // The engine's own `DATE_TRUNC` (and `datetrunc`) goes: it ignores
+    // `WEEK_START` and gives other types than Snowflake's.
+    ctx.deregister_udf("date_trunc");
+    ctx.register_udf(date_trunc::date_trunc_function());
+    strict_nulls::wrap_all(&ctx);
+    byte_funcs::register(&ctx);
+    null_args::wrap_all(&ctx);
+    register_aliased(&ctx)?;
+    variant::register(&ctx);
+    for table in tables {
+        register(&ctx, table, storage, counter)?;
+    }
+    Ok(ctx)
+}
+
+/// The engine's functions that Snowflake has under another name too.
+fn register_renamed(ctx: &SessionContext) {
     // Snowflake's `TRUNCATE` is its `TRUNC`. An alias keeps the engine name
     // `trunc`, which the integer-argument planner looks for.
     ctx.register_udf(
@@ -1079,19 +1099,6 @@ fn context(
             .clone()
             .with_aliases(["char"]),
     );
-    // The engine's own `DATE_TRUNC` (and `datetrunc`) goes: it ignores
-    // `WEEK_START` and gives other types than Snowflake's.
-    ctx.deregister_udf("date_trunc");
-    ctx.register_udf(date_trunc::date_trunc_function());
-    strict_nulls::wrap_all(&ctx);
-    byte_funcs::register(&ctx);
-    null_args::wrap_all(&ctx);
-    register_aliased(&ctx)?;
-    variant::register(&ctx);
-    for table in tables {
-        register(&ctx, table, storage, counter)?;
-    }
-    Ok(ctx)
 }
 
 /// The functions of text, booleans, UUIDs and bits, which need nothing of the statement.
@@ -1682,7 +1689,7 @@ fn columns(schema: &Schema, tables: &[TableInput]) -> SfResult<Vec<ResultColumn>
 /// type is not that of a column that happens to have its name.
 fn has_width(ty: &DataType) -> bool {
     ty.is_string()
-        || ty.is_binary()
+        || ty.is_bytes()
         || timestamp_tz::is_timestamp_tz(ty)
         || matches!(
             ty,

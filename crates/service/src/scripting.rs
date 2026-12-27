@@ -2247,6 +2247,7 @@ impl<'a> Run<'a> {
             )));
         }
         self.no_elements_bound(&statement.names).map_err(&failed)?;
+        self.no_variable_for_a_table(statement).map_err(&failed)?;
         if script::takes_binds(&statement.text) {
             let binds = self.binds(&statement.names).map_err(&failed)?;
             self.run(&statement.text, &binds).map_err(&failed)

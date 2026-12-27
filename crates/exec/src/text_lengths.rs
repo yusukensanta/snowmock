@@ -32,7 +32,7 @@
 //! plan, as [`crate::literal`] does for literals, and one inside another
 //! aggregate's arguments, a filter or a sort stays as it is.
 
-use crate::typing::TypeOf as _;
+use crate::typing::{IsBytes as _, TypeOf as _};
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
@@ -249,7 +249,7 @@ fn encoding_length(name: &str, args: &[&Expr], schema: &DFSchema) -> Result<Opti
         return Ok(None);
     };
     // A character has up to 4 bytes.
-    let (bytes, characters) = if value.type_of(schema)?.is_binary() {
+    let (bytes, characters) = if value.type_of(schema)?.is_bytes() {
         (u64::from(binary_length(value, schema)?), 0)
     } else {
         let characters = u64::from(text_length(value, schema)?);
