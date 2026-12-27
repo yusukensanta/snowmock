@@ -94,5 +94,12 @@ lto = "thin"
 
 [profile.ci]               # used by nextest in CI
 inherits = "dev"
-debug = "line-tables-only"
+# No debug info at all: each file in `crates/*/tests/` is a binary that links
+# DataFusion, and with line tables they filled the runner's disk (#703). A
+# panic still names its file and line, and a backtrace its functions.
+debug = false
+strip = "debuginfo"
 incremental = false
+
+[profile.ci.package."*"]
+debug = false
