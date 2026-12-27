@@ -37,7 +37,7 @@ use crate::ltz::{input_schema, keys_as_positions, ltz_type, map_named, positions
 use crate::outer_refs;
 use crate::timestamp_tz::{self, is_timestamp_tz};
 use crate::variant;
-use crate::{branches, iff};
+use crate::{branches, concat, iff};
 
 fn is_tz(expr: &Expr, schema: &DFSchema) -> bool {
     expr.type_of(schema).is_ok_and(|t| is_timestamp_tz(&t))
@@ -503,7 +503,11 @@ impl ExprPlanner for Planner {
         schema: &DFSchema,
     ) -> Result<PlannerResult<RawBinaryExpr>> {
         if expr.op == ast::BinaryOperator::StringConcat {
-            text(&mut expr.left, schema);
+            // A chain is a string already, and asking for its type takes longer
+            // the longer it is (#342).
+            if !concat::is_chain(&expr.left) {
+                text(&mut expr.left, schema);
+            }
             text(&mut expr.right, schema);
             return Ok(PlannerResult::Original(expr));
         }
