@@ -44,14 +44,18 @@ fn main() -> anyhow::Result<ExitCode> {
     }
 
     // Its threads run ordinary statements themselves, without a thread for each.
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(stack::ORDINARY)
         .on_thread_start(stack::this_is_ordinary)
-        .build()?
-        .block_on(snowmock_server::serve(
-            config.addr(),
-            config.data_dir.as_deref(),
-        ))?;
+        .build()?;
+    let served = runtime.block_on(snowmock_server::serve(
+        config.addr(),
+        config.data_dir.as_deref(),
+        Duration::from_secs(config.shutdown_wait),
+    ));
+    // Dropping it would wait for the statements that are cut off.
+    runtime.shutdown_background();
+    served?;
     Ok(ExitCode::SUCCESS)
 }

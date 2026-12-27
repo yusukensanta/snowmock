@@ -16,18 +16,44 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
-use crate::walk::{VisitMut, visit_expressions, visit_relations_mut};
+use crate::walk::{Visit, VisitMut, visit_expressions, visit_relations_mut};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName, ObjectNamePart,
     Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableAlias,
-    TableAliasColumnDef, TableFactor, TableWithJoins, Value, VisitorMut,
+    TableAliasColumnDef, TableFactor, TableWithJoins, Value, Visitor, VisitorMut,
 };
 
 use crate::names::ObjName;
 use crate::query::{SqlQuery, column_ref, parts};
 use crate::stage::source::mark;
 use crate::{generic, limits, select};
+
+/// What [`SqlQuery::stars`] finds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stars {
+    /// No `*`: the number of columns is that of the text.
+    None,
+    /// The query is `SELECT *` (or `t.*`) from one relation, in no order.
+    Only,
+    /// A `*` anywhere else.
+    Some,
+}
+
+/// Stops at a `SELECT` with a `*` in its list.
+struct Found<F>(F);
+
+impl<F: Fn(&SelectItem) -> bool> Visitor for Found<F> {
+    type Break = ();
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+        if select.projection.iter().any(&self.0) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+}
 
 /// What `CREATE VIEW` defined: the view's query and the names it gives the
 /// query's columns.
@@ -577,6 +603,30 @@ impl SqlQuery {
             ControlFlow::<()>::Continue(())
         });
         out
+    }
+
+    /// The `*`s of the query's `SELECT` lists, by which a view can come to
+    /// give other columns than it had when it was made.
+    #[must_use]
+    pub fn stars(&self) -> Stars {
+        let wild = |item: &SelectItem| {
+            matches!(
+                item,
+                SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+            )
+        };
+        if let (None, SetExpr::Select(select)) = (&self.query.order_by, &*self.query.body)
+            && let ([item], [from]) = (select.projection.as_slice(), select.from.as_slice())
+            && wild(item)
+            && from.joins.is_empty()
+        {
+            return Stars::Only;
+        }
+        let mut found = Found(wild);
+        match Visit::visit(&self.query, &mut found) {
+            ControlFlow::Break(()) => Stars::Some,
+            ControlFlow::Continue(()) => Stars::None,
+        }
     }
 
     /// The query with every reference to a view replaced by the view's query

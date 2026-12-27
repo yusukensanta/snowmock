@@ -33,7 +33,8 @@ use datafusion::logical_expr::{
 };
 
 use crate::date_trunc::{instant, local};
-use crate::ltz::{input_schema, keys_as_positions, ltz_type, map_named, positions_as_keys, zone};
+use crate::instants::ltz_type;
+use crate::ltz::{input_schema, keys_as_positions, map_named, positions_as_keys, zone};
 use crate::outer_refs;
 
 const DAY: i128 = 86_400_000_000_000;
@@ -87,7 +88,7 @@ fn midnight(day: i64, tz: Option<&Tz>) -> i128 {
 /// The day that stands for the timestamp `ns`.
 fn day(ns: i64, to: To, tz: Option<&Tz>) -> i32 {
     let at = i128::from(ns);
-    let wall = local(ns, tz).unwrap_or(at);
+    let wall = local(at, tz).unwrap_or(at);
     // A clock set back past midnight shows the day before again.
     let mut last = i64::try_from(wall.div_euclid(DAY)).unwrap_or_default() + 1;
     while midnight(last, tz) > at {

@@ -639,15 +639,14 @@ fn pivot_reads_its_values_from_the_data() {
         "''|'a''b'|'c\\\\d'",
         &["3 1 2"],
     );
-    // The values are those of each run.
+    // The values are those of each run, so a view of them breaks when there
+    // are more (recorded 2026-12-27).
     s.0.execute(&s.1, &format!("create view pv as {}", pivot("any")))
         .unwrap();
     s.0.execute(&s.1, "insert into s values (4, 'd', 'APR', 9, 1)")
         .unwrap();
-    assert_eq!(
-        table(&s, "select * from pv").0,
-        "'APR'|'FEB'|'JAN'|'MAR'|NULL"
-    );
+    let error = s.0.execute(&s.1, "select * from pv").unwrap_err().error;
+    assert_eq!(error.code, "002057", "{}", error.message);
 }
 
 #[test]

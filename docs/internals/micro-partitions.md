@@ -58,6 +58,19 @@ Partitions are never edited, so these statements are copy-on-write: each writes 
 
 `UPDATE`, `DELETE`, `MERGE` and an `INSERT OVERWRITE` whose source reads a table wait for one another when they change the same table (`table_writes.rs`), as on Snowflake: five such statements at once all succeed there (recorded 2026-12-26). `INSERT` and `COPY` don't wait. A statement whose table got rows while it ran starts again and reads them; when that has happened 15 times, the next attempt replaces only what it has read, and the rows added meanwhile stay, as if it had run before them. An `INSERT OVERWRITE` of a table with a load history doesn't do that: it would forget the files of rows that stay.
 
+## A server that stops while a statement runs
+
+On Ctrl-C and SIGTERM the server takes no more requests and waits for the open statements, up to `--shutdown-wait` seconds (8, less than the 10 s after which `docker stop` kills a container). It counts them itself (`open.rs` in `snowmock-server`), since a statement runs on when its client has gone. Those that take longer are cut off, and the log has their number and the word that each starts with, not their text, which can hold credentials.
+
+An `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE` or `CREATE TABLE … AS` that is cut off has changed nothing in its table. It writes its partition files first, each under a new name, and then lists them in the metadata store in one SQLite transaction. Until that is committed no table has them. 198 of these statements but `MERGE`, cut off at random moments, left each table as it was before the statement or as it is after it (2026-12-27, #342); 66 of them had written files already. The data directory could be read each time.
+
+Statements that write in several steps can be half done, as after `kill -9` (#1070, #1071):
+
+- `COPY INTO <table>` commits the rows and then the load history. If it is cut off between the two, the same `COPY` loads the files again. An `INSERT OVERWRITE` commits its rows and then clears the history.
+- An `INSERT` into several tables commits each table by itself, and a `CLONE` of a database or schema each object.
+- `COPY INTO <location>` stores one file after the other, and a `PUT` over an existing file its bytes before their size and digest.
+- Each statement of a script or procedure is committed by itself. The same holds for an open transaction: it is lost when the server stops, and what it changed stays ([transactions](transactions.md)).
+
 ## A table that changes its name while a statement runs
 
 A statement reads its table once and writes to that table, not to its name. Before it writes, it looks for the table by name and creation time, and until it has written no other session can create, drop, rename or write to a table:
@@ -77,7 +90,7 @@ This holds for `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE`, `COPY`
 - **While it waits**, a large statement keeps what it compiled, beside the three whose turn it is ([statement limits](statement-limits.md)). Under a stream of inserts a statement computes 16 times, and takes identity values each time.
 - **Who waits.** Snowflake's statement waits for the lock and then runs once. Here a `TRUNCATE`, a `ROLLBACK` or a replaced partition list of another kind can still make a statement start again, 16 times at most; then it fails with an internal error. The wait has no `LOCK_TIMEOUT`.
 - Pruning uses min, max and NULL count only, and its numbers are in the server log rather than a query profile (see [pruning](pruning.md)). Metadata-only `COUNT(*)`/MIN/MAX and `GET_QUERY_OPERATOR_STATS` come next.
-- Partition files of dropped or replaced tables stay in the store; there's no garbage collection or Time Travel retention yet. [A clone](catalog.md#create-table--clone) lists the files of its source, so a garbage collection has to look at every table's list.
+- Partition files of dropped or replaced tables, and of statements that failed or were cut off, stay in the store; there's no garbage collection or Time Travel retention yet. [A clone](catalog.md#create-table--clone) lists the files of its source, so a garbage collection has to look at every table's list.
 - Each INSERT, UPDATE, DELETE, MERGE and TRUNCATE is its own version, written immediately, also inside a transaction, which only remembers how to undo it ([transactions](transactions.md)).
 - `UPDATE` and `DELETE` write every row that stays into new partitions, also the rows they don't change. Snowflake replaces only the partitions that hold changed rows. The whole table is held in memory while it is written. Their other differences are in [merge](merge.md#differences).
 - Outside a transaction `COMMIT` and `ROLLBACK` succeed and do nothing. Inside one, a `ROLLBACK` brings back what an `UPDATE`, a `DELETE` or an `INSERT OVERWRITE` changed, but not what a `TRUNCATE` removed.

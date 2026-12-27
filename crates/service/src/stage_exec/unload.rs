@@ -16,7 +16,8 @@ use snowmock_sql::stage::Unload;
 use super::{
     Bind, CatalogExec, CatalogObject, Column, Compiled, Mode, OptionValue, Options, Output,
     SfError, SfResult, SfType, Stage, StageStore, Transaction, Transfer, Value, bound, character,
-    column, csv_format, invalid, json_format, number, parquet_format, select, text, transaction,
+    column, csv_format, invalid, json_format, number, parquet_format, refuse_bound_format, select,
+    text, transaction,
 };
 
 /// `MAX_FILE_SIZE` when the statement has none.
@@ -749,6 +750,7 @@ pub(crate) fn run(
             .options
             .retain(|(_, value)| is_given(value, exec.binds));
     }
+    refuse_bound_format(&unload.options)?;
     unload.options = bound(std::mem::take(&mut unload.options), exec.binds)?;
     let output = exec.unload(*unload, (user, stages), mode, query_id)?;
     Ok((output, None))

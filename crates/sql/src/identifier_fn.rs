@@ -174,7 +174,7 @@ fn argument(sql: &str, arg: usize, position: usize, given: Given<'_>) -> SfResul
 
 /// Whether the `TABLE` at `start`, whose bracket holds what is at `arg`, names a table by
 /// a text or a variable where a table is read: `FROM TABLE('t')`.
-fn is_table_of_a_name(sql: &str, start: usize, arg: usize) -> bool {
+pub(crate) fn is_table_of_a_name(sql: &str, start: usize, arg: usize) -> bool {
     let bytes = sql.as_bytes();
     let is_value = matches!(bytes.get(arg), Some(b'?' | b'\'' | b'$'));
     let before = sql[..start].trim_end();
