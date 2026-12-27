@@ -940,11 +940,8 @@ impl CatalogExec<'_> {
         let row = match (rows.next(), rows.next()) {
             (_, Some(_)) => return Err(single_row_error()),
             (Some(row), None) => row,
-            // A scalar subquery with no rows is NULL.
-            (None, None) if count == 1 => vec![Value::Null],
-            (None, None) => {
-                return Err(SfError::not_supported("SET from a query with no rows"));
-            }
+            // No rows make every variable NULL (recorded 2026-12-27).
+            (None, None) => vec![Value::Null; count],
         };
         Ok(Some(
             row.into_iter()
