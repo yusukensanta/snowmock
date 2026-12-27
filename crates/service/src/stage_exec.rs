@@ -420,6 +420,11 @@ fn compression(key: &str, value: &OptionValue) -> SfResult<Compression> {
     match word(key, value)?.as_str() {
         "AUTO" => Ok(Compression::Auto),
         "GZIP" => Ok(Compression::Gzip),
+        "ZSTD" => Ok(Compression::Zstd),
+        "BZ2" => Ok(Compression::Bz2),
+        "BROTLI" => Ok(Compression::Brotli),
+        "DEFLATE" => Ok(Compression::Deflate),
+        "RAW_DEFLATE" => Ok(Compression::RawDeflate),
         "NONE" => Ok(Compression::None),
         other => Err(SfError::not_supported(format!("COMPRESSION = {other}"))),
     }
@@ -4805,7 +4810,7 @@ pub(crate) mod tests {
         for options in [
             "FILE_FORMAT = (TYPE = JSON TRIM_SPACE = TRUE)",
             "FILE_FORMAT = (TYPE = AVRO)",
-            "FILE_FORMAT = (COMPRESSION = BZ2)",
+            "FILE_FORMAT = (COMPRESSION = LZO)",
             "FILE_FORMAT = (RECORD_DELIMITER = ';')",
             "FILE_FORMAT = (ESCAPE = '\\\\')",
             "FILE_FORMAT = (ENCODING = 'SJIS')",

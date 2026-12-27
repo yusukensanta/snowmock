@@ -35,10 +35,21 @@ pub use crate::variant::json::{BrokenFile, Readable, Shape};
 /// How a staged file is compressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Compression {
-    /// Decide from the file: gzip if it starts with gzip's magic bytes.
+    /// Decide from the file's first bytes, not its name: gzip, Zstandard,
+    /// bzip2 or none. Brotli and the two deflates are not detected.
     Auto,
     /// Gzip.
     Gzip,
+    /// Zstandard.
+    Zstd,
+    /// bzip2.
+    Bz2,
+    /// Brotli.
+    Brotli,
+    /// Deflate with zlib's header.
+    Deflate,
+    /// Deflate without a header.
+    RawDeflate,
     /// Not compressed.
     None,
 }
@@ -176,45 +187,121 @@ pub struct Parsed {
 /// The first bytes of every gzip stream.
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 
-/// File name endings of the compressions Snowflake detects and snowmock can't read.
-const OTHER_COMPRESSIONS: [&str; 6] = [".bz2", ".zst", ".br", ".deflate", ".raw_deflate", ".lzo"];
+/// The first bytes of a Zstandard frame.
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+
+/// The first bytes of an lzop file, which snowmock can't read.
+const LZOP_MAGIC: [u8; 4] = [0x89, b'L', b'Z', b'O'];
+
+/// Whether `bytes` start as a bzip2 stream does: `BZh`, the block size, and
+/// the mark of a first block or of the end.
+fn is_bz2(bytes: &[u8]) -> bool {
+    matches!(bytes, [b'B', b'Z', b'h', b'1'..=b'9', rest @ ..]
+        if rest.starts_with(&[0x31, 0x41, 0x59, 0x26, 0x53, 0x59])
+            || rest.starts_with(&[0x17, 0x72, 0x45, 0x38, 0x50, 0x90]))
+}
+
+/// `bytes` without their compression; on failure the name of the compression
+/// and the cause, as Snowflake writes them.
+fn decompressed(
+    bytes: &[u8],
+    compression: Compression,
+) -> Result<Vec<u8>, (&'static str, &'static str)> {
+    let mut out = Vec::new();
+    let (name, cause, read) = match compression {
+        Compression::Gzip => (
+            "GZIP",
+            "data error",
+            flate2::read::MultiGzDecoder::new(bytes)
+                .read_to_end(&mut out)
+                .map(drop),
+        ),
+        Compression::Zstd => (
+            "ZSTD",
+            "Unknown frame descriptor",
+            zstd::stream::read::Decoder::new(bytes)
+                .and_then(|mut d| d.read_to_end(&mut out))
+                .map(drop),
+        ),
+        Compression::Bz2 => (
+            "BZ2",
+            "data error magic",
+            bzip2::read::MultiBzDecoder::new(bytes)
+                .read_to_end(&mut out)
+                .map(drop),
+        ),
+        Compression::Brotli => ("BROTLI", "_NO_ERROR", brotli_all(bytes, &mut out)),
+        Compression::Deflate => {
+            let mut decoder = flate2::read::ZlibDecoder::new(bytes);
+            let read = decoder.read_to_end(&mut out);
+            let read = read.and_then(|_| all_read(decoder.total_in(), bytes));
+            ("DEFLATE", "data error", read)
+        }
+        Compression::RawDeflate => {
+            let mut decoder = flate2::read::DeflateDecoder::new(bytes);
+            let read = decoder.read_to_end(&mut out);
+            let read = read.and_then(|_| all_read(decoder.total_in(), bytes));
+            ("RAW_DEFLATE", "data error", read)
+        }
+        Compression::Auto | Compression::None => return Ok(bytes.to_vec()),
+    };
+    read.map(|()| out).map_err(|_| (name, cause))
+}
+
+/// Fails unless a decoder that stops at the end of one stream `read` all of
+/// `bytes`: what comes after it would be lost without a word.
+fn all_read(read: u64, bytes: &[u8]) -> std::io::Result<()> {
+    if usize::try_from(read).is_ok_and(|read| read == bytes.len()) {
+        Ok(())
+    } else {
+        Err(std::io::ErrorKind::InvalidData.into())
+    }
+}
+
+/// Reads the one Brotli stream that `bytes` have to be.
+fn brotli_all(bytes: &[u8], out: &mut Vec<u8>) -> std::io::Result<()> {
+    let mut decoder = brotli::Decompressor::new(bytes, 4096);
+    decoder.read_to_end(out)?;
+    // Input that is left in the decoder's buffer is an error of the next
+    // read; what never reached the buffer is left in `bytes`.
+    if decoder.read(&mut [0])? == 0 && decoder.get_ref().is_empty() {
+        Ok(())
+    } else {
+        Err(std::io::ErrorKind::InvalidData.into())
+    }
+}
 
 /// The text of a staged file: decompressed, without a byte order mark.
 ///
 /// # Errors
-/// `SNOWMOCK-0001` for a compression other than gzip and for text that is not
-/// UTF-8; `100079` when the file is not the gzip it should be.
+/// `SNOWMOCK-0001` for an lzop file and for text that is not UTF-8; `100079`
+/// when the file is not compressed as it should be.
 pub fn text(file: &str, bytes: Vec<u8>, compression: Compression) -> SfResult<String> {
-    let lower = file.to_ascii_lowercase();
-    let gzip = match compression {
-        Compression::Gzip => true,
-        Compression::None => false,
-        Compression::Auto => {
-            if let Some(ending) = OTHER_COMPRESSIONS.iter().find(|e| lower.ends_with(*e)) {
-                return Err(SfError::not_supported(format!(
-                    "COPY from a file compressed as '{ending}' ('{file}')"
-                )));
-            }
-            bytes.starts_with(&GZIP_MAGIC)
+    let compression = match compression {
+        Compression::Auto if bytes.starts_with(&GZIP_MAGIC) => Compression::Gzip,
+        Compression::Auto if bytes.starts_with(&ZSTD_MAGIC) => Compression::Zstd,
+        Compression::Auto if is_bz2(&bytes) => Compression::Bz2,
+        Compression::Auto if bytes.starts_with(&LZOP_MAGIC) => {
+            return Err(SfError::not_supported(format!(
+                "COPY from a file compressed with LZO ('{file}')"
+            )));
         }
+        named => named,
     };
-    let plain = if gzip {
-        let mut out = Vec::new();
-        flate2::read::MultiGzDecoder::new(bytes.as_slice())
-            .read_to_end(&mut out)
-            .map_err(|_| {
-                SfError::new(
-                    "100079",
-                    "22000",
-                    format!(
-                        "Invalid data encountered during decompression for file: '{file}',\
-                         compression type used: 'GZIP', cause: 'data error'"
-                    ),
-                )
-            })?;
-        out
-    } else {
-        bytes
+    let plain = match compression {
+        Compression::Auto | Compression::None => bytes,
+        // A file of no bytes is an empty one, whatever it is said to be.
+        _ if bytes.is_empty() => bytes,
+        _ => decompressed(&bytes, compression).map_err(|(name, cause)| {
+            SfError::new(
+                "100079",
+                "22000",
+                format!(
+                    "Invalid data encountered during decompression for file: '{file}',\
+                     compression type used: '{name}', cause: '{cause}'"
+                ),
+            )
+        })?,
     };
     let text = String::from_utf8(plain).map_err(|_| {
         SfError::not_supported(format!("COPY from a file that is not UTF-8 ('{file}')"))
@@ -1533,6 +1620,97 @@ mod tests {
         enc.finish().unwrap()
     }
 
+    /// `1,2` and a line feed in each compression.
+    fn compressed() -> [(Compression, Vec<u8>, &'static str); 6] {
+        let plain: &[u8] = b"1,2\n";
+        let mut bz2 = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+        bz2.write_all(plain).unwrap();
+        let mut br = Vec::new();
+        brotli::BrotliCompress(&mut &plain[..], &mut br, &brotli::enc::BrotliEncoderParams::default()).unwrap();
+        let level = flate2::Compression::default();
+        let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), level);
+        zlib.write_all(plain).unwrap();
+        let mut raw = flate2::write::DeflateEncoder::new(Vec::new(), level);
+        raw.write_all(plain).unwrap();
+        [
+            (Compression::Gzip, gzip(plain), "GZIP"),
+            (
+                Compression::Zstd,
+                zstd::encode_all(plain, 0).unwrap(),
+                "ZSTD",
+            ),
+            (Compression::Bz2, bz2.finish().unwrap(), "BZ2"),
+            (Compression::Brotli, br, "BROTLI"),
+            (Compression::Deflate, zlib.finish().unwrap(), "DEFLATE"),
+            (
+                Compression::RawDeflate,
+                raw.finish().unwrap(),
+                "RAW_DEFLATE",
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_compression_is_read_when_it_is_named() {
+        for (compression, bytes, name) in compressed() {
+            assert_eq!(text("a", bytes.clone(), compression).unwrap(), "1,2\n");
+            let cut = text("a", bytes[..bytes.len() - 3].to_vec(), compression);
+            assert_eq!(cut.unwrap_err().code, "100079", "{name}");
+            let wrong = text("a.csv", b"1,plain\n".to_vec(), compression).unwrap_err();
+            assert_eq!(wrong.code, "100079", "{name}");
+            let told = format!("compression type used: '{name}', cause: ");
+            assert!(wrong.message.contains(&told), "{}", wrong.message);
+        }
+    }
+
+    #[test]
+    fn nothing_after_a_compressed_stream_is_dropped() {
+        for (compression, bytes, name) in compressed() {
+            // A second stream: read as a part of the file, or refused.
+            let twice = [bytes.clone(), bytes.clone()].concat();
+            match text("a", twice, compression) {
+                Ok(read) => assert_eq!(read, "1,2\n1,2\n", "{name}"),
+                Err(e) => assert_eq!(e.code, "100079", "{name}"),
+            }
+            for tail in [1, 10_000] {
+                let more = [bytes.clone(), vec![b'x'; tail]].concat();
+                let got = text("a", more, compression);
+                assert_eq!(got.map_err(|e| e.code), Err("100079".into()), "{name}");
+            }
+            // Text that isn't compressed, whatever its first byte: some are
+            // a whole empty Brotli stream.
+            for first in ['3', '5', '7', '9', ';', '=', '?'] {
+                let plain = format!("{first},plain\n").into_bytes();
+                let got = text("a", plain, compression);
+                assert_eq!(got.map_err(|e| e.code), Err("100079".into()), "{name} {first}");
+            }
+        }
+    }
+
+    #[test]
+    fn auto_detects_a_compression_by_the_bytes_and_not_the_name() {
+        for (compression, bytes, name) in compressed() {
+            let got = text("a", bytes.clone(), Compression::Auto);
+            match compression {
+                Compression::Gzip | Compression::Zstd | Compression::Bz2 => {
+                    assert_eq!(got.unwrap(), "1,2\n", "{name}");
+                }
+                // Not detected: the bytes are taken as they are.
+                _ => assert_ne!(got.ok().as_deref(), Some("1,2\n"), "{name}"),
+            }
+        }
+        for file in [
+            "a.csv.gz",
+            "a.csv.zst",
+            "a.csv.bz2",
+            "a.csv.br",
+            "a.csv.deflate",
+        ] {
+            let got = text(file, b"BZh1,2\n".to_vec(), Compression::Auto);
+            assert_eq!(got.unwrap(), "BZh1,2\n", "{file}");
+        }
+    }
+
     #[test]
     fn text_is_decompressed_and_loses_its_byte_order_mark() {
         assert_eq!(
@@ -1562,12 +1740,6 @@ mod tests {
                 "100079",
                 "Invalid data encountered during decompression for file: 'a.csv',compression type used: 'GZIP', cause: 'data error'"
             )
-        );
-        assert_eq!(
-            text("a.csv.bz2", b"BZh".to_vec(), Compression::Auto)
-                .unwrap_err()
-                .code,
-            "SNOWMOCK-0001"
         );
         assert_eq!(
             text("a.csv", vec![0xff, 0xfe, 0x00], Compression::None)
