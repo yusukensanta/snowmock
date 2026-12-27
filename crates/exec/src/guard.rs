@@ -630,10 +630,14 @@ impl<'a> EarlyCopy<'a> {
         }
         let mut failures = Vec::new();
         let mut inputs = Vec::new();
+        let mut at = 0;
         expr.apply_children(|input| {
             failures.extend(self.failed(input)?);
             let input = self.tried(input)?.data;
-            if input.as_literal().is_none() {
+            let needed = !matches!(expr, Expr::ScalarFunction(f)
+                if regexp::null_still_fails(f.func.name(), at));
+            at += 1;
+            if needed && input.as_literal().is_none() {
                 inputs.push(input.is_not_null());
             }
             Ok(TreeNodeRecursion::Continue)

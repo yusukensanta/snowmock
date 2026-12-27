@@ -93,6 +93,17 @@ pub(crate) fn functions() -> impl Iterator<Item = ScalarUDF> {
         .map(|(kind, ..)| ScalarUDF::from(Matcher::new(kind, false)))
 }
 
+/// Whether a call of `name` can fail although its argument `at` is NULL: an
+/// occurrence or `REGEXP_INSTR`'s return option, beside a bad position.
+pub(crate) fn null_still_fails(name: &str, at: usize) -> bool {
+    matches!(
+        (name, at),
+        ("regexp_instr", 3 | 4)
+            | ("regexp_substr" | "regexp_substr_all", 3)
+            | ("regexp_replace", 4)
+    )
+}
+
 /// Whether `name` is one of these functions.
 pub(crate) fn is_one(name: &str) -> bool {
     NAMES.iter().any(|(_, n, _)| *n == name)

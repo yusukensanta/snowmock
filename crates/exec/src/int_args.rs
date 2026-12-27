@@ -96,17 +96,21 @@ enum Range {
     /// `SPLIT_PART`'s index: as [`Range::Int32`], 0 is 1, and its result type is
     /// nullable.
     Part,
+    /// A regular expression's position or occurrence: as [`Range::Int64`]. It has
+    /// a function of its own, which [`crate::guard`] doesn't evaluate early.
+    Position,
     /// `CHR`'s code: `100062` unless it is a Unicode scalar value.
     Code,
 }
 
-const RANGES: [Range; 7] = [
+const RANGES: [Range; 8] = [
     Range::Any,
     Range::Length,
     Range::Int64,
     Range::Int32,
     Range::Scale,
     Range::Part,
+    Range::Position,
     Range::Code,
 ];
 
@@ -132,16 +136,17 @@ fn integer_args(name: &str) -> Option<&'static [(usize, Range)]> {
         // [`crate::regexp`] checks the positions and occurrences: that depends
         // on which of the other arguments are NULL.
         "regexp_instr" => &[
-            (2, Range::Int64),
-            (3, Range::Int64),
+            (2, Range::Position),
+            (3, Range::Position),
             (4, Range::Any),
             (6, Range::Any),
         ],
-        "regexp_replace" => &[(3, Range::Int64), (4, Range::Int64)],
+        "regexp_replace" => &[(3, Range::Position), (4, Range::Position)],
         "regexp_substr" | "regexp_substr_all" => {
-            &[(2, Range::Int64), (3, Range::Int64), (5, Range::Any)]
+            &[(2, Range::Position), (3, Range::Position), (5, Range::Any)]
         }
-        "regexp_count" | "editdistance" => &[(2, Range::Int64)],
+        "regexp_count" => &[(2, Range::Position)],
+        "editdistance" => &[(2, Range::Int64)],
         "position" => &[(2, Range::Any)],
         "lpad" | "rpad" => &[(1, Range::Int32)],
         "round" | "trunc" => &[(1, Range::Scale)],
@@ -508,6 +513,7 @@ impl ScalarUDFImpl for IntegerArg {
             Range::Int32 => "snowmock_int32_arg",
             Range::Scale => "snowmock_scale_arg",
             Range::Part => "snowmock_part_arg",
+            Range::Position => "snowmock_position_arg",
             Range::Code => "snowmock_code_arg",
         }
     }
@@ -606,7 +612,9 @@ impl IntegerArg {
                 Ok(i64::try_from(n.clamp(MIN_ANY.into(), i64::MAX.into())).unwrap_or(MIN_ANY))
             }
             Range::Length => Ok(i64::try_from(n.clamp(0, i64::MAX.into())).unwrap_or_default()),
-            Range::Int64 => i64::try_from(n).map_err(|_| not_recognized(&n.to_string())),
+            Range::Int64 | Range::Position => {
+                i64::try_from(n).map_err(|_| not_recognized(&n.to_string()))
+            }
             Range::Int32 | Range::Scale | Range::Part => {
                 if !fits(i64::MIN.into(), i64::MAX.into()) {
                     Err(not_recognized(&n.to_string()))
