@@ -90,20 +90,19 @@ fn is_text(ty: &DataType) -> bool {
     )
 }
 
-/// `side` of a `||` as a string: a number, a boolean, a date or a time is read as
-/// `::VARCHAR` writes it. `Err` with `side` for a type that `||` leaves to the engine.
-fn read(side: Expr, schema: &DFSchema) -> std::result::Result<Expr, Expr> {
+/// Whether `||` reads `side` as a string: a number, a boolean, a date or a time as
+/// `::VARCHAR` writes it. `Some(true)` if it takes a cast, `None` for a type that `||`
+/// leaves to the engine.
+fn needs_cast(side: &Expr, schema: &DFSchema) -> Option<bool> {
     // A chain gives a string. Asking for its type takes time for all of it.
-    if is_chain(&side) {
-        return Ok(side);
+    if is_chain(side) {
+        return Some(false);
     }
-    match side.type_of(schema) {
-        Ok(ty) if is_text(&ty) => Ok(side),
-        Ok(ty) if text_type(&ty).is_some() || matches!(ty, DataType::Timestamp(..)) => {
-            Ok(Expr::Cast(Cast::new(Box::new(side), DataType::Utf8)))
-        }
-        _ => Err(side),
+    let ty = side.type_of(schema).ok()?;
+    if is_text(&ty) {
+        return Some(false);
     }
+    (text_type(&ty).is_some() || matches!(ty, DataType::Timestamp(..))).then_some(true)
 }
 
 impl ExprPlanner for OperatorPlanner {
@@ -116,13 +115,19 @@ impl ExprPlanner for OperatorPlanner {
             return Ok(PlannerResult::Original(expr));
         }
         let RawBinaryExpr { op, left, right } = expr;
-        let (left, right) = match (read(left, schema), read(right, schema)) {
-            (Ok(left), Ok(right)) => (left, right),
-            (left, right) => {
-                let (Ok(left) | Err(left), Ok(right) | Err(right)) = (left, right);
-                return Ok(PlannerResult::Original(RawBinaryExpr { op, left, right }));
+        let (Some(cast_left), Some(cast_right)) =
+            (needs_cast(&left, schema), needs_cast(&right, schema))
+        else {
+            return Ok(PlannerResult::Original(RawBinaryExpr { op, left, right }));
+        };
+        let read = |side: Expr, cast: bool| {
+            if cast {
+                Expr::Cast(Cast::new(Box::new(side), DataType::Utf8))
+            } else {
+                side
             }
         };
+        let (left, right) = (read(left, cast_left), read(right, cast_right));
         Ok(PlannerResult::Planned(Expr::ScalarFunction(
             ScalarFunction::new_udf(self.operator.clone(), vec![left, right]),
         )))

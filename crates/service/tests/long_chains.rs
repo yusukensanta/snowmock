@@ -280,6 +280,9 @@ fn other_types_are_joined_as_their_text() {
         assert!(ty.contains("VARCHAR(134217728)"), "{expr}: {ty}");
     }
     assert_eq!(session.run("select 7 || null"), "[[Null]]");
+    let out = session.run("select 1 || to_binary('41', 'hex')");
+    assert!(out.starts_with("001044 "), "{out}");
+    assert!(out.contains("'||': (NUMBER(1,0), BINARY("), "{out}");
     let out = session.run("select length(repeat('a', 134217728) || 1::number(38,0))");
     assert!(out.starts_with("100078 "), "{out}");
 }
