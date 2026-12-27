@@ -14,6 +14,7 @@
 mod columns;
 
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
+use std::collections::BTreeMap;
 
 use crate::constraint::{Constraint, ConstraintKind, is_alive};
 use crate::{
@@ -733,11 +734,48 @@ fn tables(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
             .yes_no("IS_TEMPORARY", is_temporary_view(&v));
         rows.push(((schema, v.key.name), row));
     }
+    rows.extend(stored_tables(store, database)?);
     for view in VIEWS {
         let row = relation_row(database, SCHEMA, view.name);
         rows.push(((SCHEMA.into(), view.name.into()), row));
     }
     Ok(in_order(rows))
+}
+
+/// The relations that are only stored here, so they have no row count and no
+/// size (recorded 2026-12-27).
+fn stored_tables(store: &dyn MetadataStore, database: &str) -> SfResult<Named> {
+    let db = store.database(database)?;
+    let mut schemas = BTreeMap::new();
+    for schema in store.schemas(Some(database))? {
+        let days = retention::of_schema(db.as_ref(), &schema);
+        schemas.insert(schema.name, days);
+    }
+    let mut rows = Vec::new();
+    for (kind, table_type) in [
+        ("DYNAMIC TABLE", "BASE TABLE"),
+        ("EVENT TABLE", "EVENT TABLE"),
+        ("MATERIALIZED VIEW", "MATERIALIZED VIEW"),
+    ] {
+        for object in store.objects(kind, Some(database), None)? {
+            let schema = object.key.schema.clone().unwrap_or_default();
+            let days = schemas.get(&schema).copied();
+            let row = view_row(relation_row(database, &schema, &object.key.name), &object)
+                .text("TABLE_TYPE", table_type)
+                .yes_no("IS_INSERTABLE_INTO", kind == "EVENT TABLE")
+                .yes_no("IS_DYNAMIC", kind == "DYNAMIC TABLE")
+                .count("RETENTION_TIME", i128::from(days.unwrap_or_default()));
+            let row = if kind == "DYNAMIC TABLE" {
+                let words = object.properties.get("MODIFIERS");
+                let transient = words.is_some_and(|m| m.split(' ').any(|w| w == "TRANSIENT"));
+                row.yes_no("IS_TRANSIENT", transient)
+            } else {
+                row
+            };
+            rows.push(((schema, object.key.name), row));
+        }
+    }
+    Ok(rows)
 }
 
 /// The views of a database, also those that temporary ones hide.
