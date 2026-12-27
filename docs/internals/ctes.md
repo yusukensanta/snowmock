@@ -25,6 +25,8 @@ The engine and the other passes take the nearest `WITH` query and have one names
 
 `snowmock-sql` (`query.rs`) finds a recursive CTE by its reading its own name under `WITH RECURSIVE`. The engine registers the rows of the previous step under that name in lower case, so it didn't find `r.id` under `R`. `alias_itself` therefore gives each reference to itself the CTE's name as an alias, unless one is written. The replayed statements are in `crates/service/tests/recorded/ctes.txt`.
 
+A wildcard beside a column of the same name, `SELECT r.id, r.* FROM r`, is written out as its columns, which a list after the name of the `WITH` query gives (`cte_column_list_wildcard.txt`, recorded 2026-12-27, #749). A list after a table's alias or a subquery's doesn't yet (#1025).
+
 A `WITH` query is computed once: every place that reads it has the same values of `RANDOM()`, `UUID_STRING()`, `SEQ4()` and `seq.NEXTVAL`, also through other `WITH` queries (recorded 2026-12-26, #634). The engine plans the query in each place. `SEQn` counts the rows of its place and so gives the same there; for the others `computed_once.rs` refuses a statement that would compute such a query more than once. It runs when the statement is rendered, with sequences and SQL functions written out.
 
 ## CONNECT BY
@@ -50,7 +52,6 @@ A hierarchical query ([CONNECT BY](https://docs.snowflake.com/en/sql-reference/c
 - A recursion that reads itself from a subquery in its recursive part, `UNION ALL SELECT id + 1 FROM (SELECT * FROM a) q`, runs here; Snowflake fails with `001100` (recorded 2026-12-26).
 - A recursive CTE with a quoted name that isn't upper-case runs here; Snowflake fails with `001100`.
 - A recursive part that reads a table of the CTE's name by its full name, such as `db.s.r` beside `r`, fails on Snowflake as a second self-reference (recorded 2026-12-26). snowmock refuses it without an alias (`SNOWMOCK-0001`), where the engine would return other rows, and runs it with one.
-- A wildcard beside a column of the same name over a recursive CTE, `SELECT r.id, r.* FROM r`, fails with `SNOWMOCK-0001`.
 
 ## Try it
 
