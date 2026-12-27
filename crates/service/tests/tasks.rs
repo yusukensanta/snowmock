@@ -241,3 +241,74 @@ fn what_snowflake_refuses_changes_nothing() {
     }
     run(&svc, &token, "alter task if exists nope modify as select 1");
 }
+
+/// A block that isn't in `$$` is one statement, and `GET_DDL` writes it as it
+/// was written, with a `;` after it (recorded 2026-12-27).
+#[test]
+fn a_block_without_quotes_is_the_body() {
+    let (svc, token) = session();
+    for (sql, body) in [
+        (
+            "create or replace task c as begin select 1; end",
+            "begin select 1; end",
+        ),
+        (
+            "create or replace task c as\nbegin\n  select 'a;b';\nend ; -- tail",
+            "begin\n  select 'a;b';\nend",
+        ),
+        (
+            "create or replace task c as declare x int := 1; begin return x; end;",
+            "declare x int := 1; begin return x; end",
+        ),
+        (
+            "alter task c modify as\nbegin\n  select 3;\nend;",
+            "begin\n  select 3;\nend",
+        ),
+        (
+            "alter task c modify as declare y int; begin select 4; end",
+            "declare y int; begin select 4; end",
+        ),
+    ] {
+        run(&svc, &token, sql);
+        let then = format!("create or replace task C\n\tas {body};");
+        assert_eq!(ddl(&svc, &token), then, "{sql}");
+    }
+}
+
+#[test]
+fn a_block_that_does_not_end_is_refused() {
+    let (svc, token) = session();
+    let before = definition(&svc, &token);
+    for (sql, code) in [
+        ("create or replace task c as begin select 1 end", "001003"),
+        ("create or replace task c as begin end", "001003"),
+        (
+            "create or replace task c as begin select 1; end; select case when true then 1 end",
+            "000008",
+        ),
+        ("alter task c modify as begin select 1 end", "001003"),
+        ("alter task c modify as begin end", "001003"),
+    ] {
+        let error = match svc.execute(&token, sql) {
+            Ok(out) => panic!("{sql}: {:?}", out.rows),
+            Err(failed) => failed.error,
+        };
+        assert_eq!(error.code, code, "{sql}: {}", error.message);
+        assert_eq!(definition(&svc, &token), before, "{sql}");
+    }
+}
+
+/// `IDENTIFIER` in a task's block is left for when the task runs.
+#[test]
+fn a_block_is_kept_as_written() {
+    let (svc, token) = session();
+    let body = "begin let n string := 'x'; select * from identifier(:n); select * from identifier($v); end";
+    for sql in [
+        format!("create or replace task c as {body}"),
+        format!("alter task c modify as {body}"),
+    ] {
+        run(&svc, &token, &sql);
+        let then = format!("create or replace task C\n\tas {body};");
+        assert_eq!(ddl(&svc, &token), then, "{sql}");
+    }
+}
