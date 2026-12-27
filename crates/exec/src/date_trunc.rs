@@ -34,6 +34,7 @@
 
 use crate::typing::TypeOf as _;
 use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use arrow::array::timezone::Tz;
@@ -224,16 +225,17 @@ fn cut_days(days: i32, part: Part, week_start: u8) -> Option<i32> {
     i32::try_from(cut_day(i64::from(days), part, week_start)).ok()
 }
 
-/// The seconds from 1970 up to which a wall clock is asked for, in about the year
-/// 261800. The calendar that knows the zones panics a little later, in 262142.
-const FARTHEST: i64 = 8_200_000_000_000;
+/// The instants that have a wall clock in every zone, in seconds from 1970: a day
+/// less at each end than the calendar has, which knows the zones and panics for a
+/// wall clock past its own ends (the years -262143 and 262142).
+const HAS_WALL_CLOCK: RangeInclusive<i64> = -8_334_514_828_800..=8_210_180_476_799;
 
 /// How far the wall clock in `tz` is ahead of UTC at `instant`, in nanoseconds;
-/// `None` for an instant past [`FARTHEST`].
+/// `None` for an instant outside [`HAS_WALL_CLOCK`].
 fn offset(instant: i128, tz: Tz) -> Option<i128> {
     // Offsets are whole seconds and change on one.
     let secs = i64::try_from(instant.div_euclid(1_000_000_000)).ok()?;
-    if !(-FARTHEST..=FARTHEST).contains(&secs) {
+    if !HAS_WALL_CLOCK.contains(&secs) {
         return None;
     }
     let wall = as_datetime_with_timezone::<TimestampSecondType>(secs, tz)?.naive_local();
@@ -518,6 +520,32 @@ mod tests {
 
     const T0: snowmock_core::Timestamp =
         snowmock_core::Timestamp::from_micros(1_709_296_496_789_012);
+
+    #[test]
+    fn wall_clocks_end_a_day_before_the_calendar() {
+        use arrow::temporal_conversions::as_datetime;
+
+        const DAY: i64 = 86_400;
+        let shown = |secs| {
+            as_datetime::<TimestampSecondType>(secs)
+                .unwrap()
+                .to_string()
+        };
+        let (first, last) = HAS_WALL_CLOCK.into_inner();
+        assert_eq!(shown(first - DAY), "-262143-01-01 00:00:00");
+        assert_eq!(shown(last + DAY), "+262142-12-31 23:59:59");
+        for zone in ["Pacific/Kiritimati", "Pacific/Apia", "Asia/Tokyo", "UTC"] {
+            let tz: Tz = zone.parse().unwrap();
+            for secs in [first, last] {
+                let at = i128::from(secs) * 1_000_000_000;
+                assert!(local(at, Some(&tz)).is_some(), "{zone} {secs}");
+            }
+            for secs in [first - 1, last + 1] {
+                let at = i128::from(secs) * 1_000_000_000;
+                assert_eq!(local(at, Some(&tz)), None, "{zone} {secs}");
+            }
+        }
+    }
 
     fn engine() -> crate::Engine {
         crate::Engine::new(snowmock_storage::PartitionStore::in_memory())

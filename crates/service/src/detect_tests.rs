@@ -528,6 +528,13 @@ fn days_added_to_an_instant_near_the_ends() {
         let e = rows(&s, &sql).unwrap_err();
         assert_eq!(e.code, "SNOWMOCK-0001", "{sql}: {}", e.message);
     }
+    // A `DATE` in those years has its midnight in the zone.
+    rows(&s, "alter session set timezone = 'Asia/Tokyo'").unwrap();
+    for (years, days) in [(260_000, "-94954436"), (-263_000, "96067392")] {
+        let date = format!("dateadd(year, {years}, '2000-06-01'::date)");
+        let sql = format!("select datediff(day, {date}, '2024-01-01 12:00:00'::timestamp_ltz)");
+        assert_eq!(rows(&s, &sql).unwrap(), [days]);
+    }
     rows(&s, "alter session set timezone = 'Pacific/Apia'").unwrap();
     let sql = "select dateadd(day, 95795, '2000-01-01 12:00:00 +0000'::timestamp_ltz)::varchar";
     assert_eq!(rows(&s, sql).unwrap(), ["2262-04-12 01:00:00.000 +1300"]);
