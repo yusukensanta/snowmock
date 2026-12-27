@@ -102,6 +102,7 @@ fn what_looks_like_an_opener_or_an_end_is_read_as_it_is_meant() {
         "begin begin work := 1; end; return 1; end",
         "begin for i in 1 to case when true then 1 else 2 end loop null; end loop; return 1; end",
         "begin select v:case, v:end from t; return 1; end",
+        "begin with q as procedure() returns int language sql as begin return 1; end call q(); return 1; end",
     ] {
         let create = format!("create or replace procedure p() returns int language sql as {body}");
         run(&svc, &token, &create);

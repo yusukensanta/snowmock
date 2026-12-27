@@ -37,8 +37,8 @@ fn is_semicolon(tokens: &[impl AsToken], at: usize) -> bool {
     tokens.get(at).map(AsToken::token) == Some(&Token::SemiColon)
 }
 
-/// For a `CREATE PROCEDURE`, `FUNCTION` or `TASK` or an `ALTER TASK` whose body is
-/// a block: where the body starts and where the `END` that closes it is.
+/// For a `CREATE PROCEDURE`, `FUNCTION` or `TASK`, an `ALTER TASK` or an anonymous
+/// procedure whose body is a block: where the body starts and where the `END` that closes it is.
 /// `tokens` are those from the start of the statement on, without blanks and
 /// comments.
 pub(crate) fn block_body(tokens: &[impl AsToken]) -> Option<(usize, usize)> {
@@ -59,6 +59,13 @@ pub(crate) fn body_start(tokens: &[impl AsToken]) -> Option<usize> {
             word(tokens, at)
         }
         "ALTER" => Some(word(tokens, 1)).filter(|kind| kind == "TASK")?,
+        // `WITH q AS PROCEDURE … AS BEGIN … END CALL q()`
+        "WITH"
+            if (1..tokens.len())
+                .any(|at| word(tokens, at - 1) == "AS" && word(tokens, at) == "PROCEDURE") =>
+        {
+            "PROCEDURE".to_string()
+        }
         _ => return None,
     };
     if !["PROCEDURE", "FUNCTION", "TASK"].contains(&kind.as_str()) {
@@ -113,7 +120,7 @@ pub(crate) fn block_end(tokens: &[impl AsToken], start: usize) -> Option<usize> 
             || after_semicolon
             || ["BEGIN", "THEN", "ELSE", "DO", "LOOP", "REPEAT"].contains(&before);
         match word(tokens, at).as_str() {
-            "CREATE" | "ALTER" if starts_statement => {
+            "CREATE" | "ALTER" | "WITH" if starts_statement => {
                 if let Some(body) = body_start(&tokens[at..]) {
                     nested = at + body;
                 }
