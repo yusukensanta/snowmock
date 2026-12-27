@@ -161,6 +161,7 @@ mod widths;
 mod zero_funcs;
 
 use crate::typing::IsBytes as _;
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -490,7 +491,7 @@ impl Engine {
         let planned = std::panic::catch_unwind(AssertUnwindSafe(|| {
             on_statement_thread(stack / 2, stack, || runtime.block_on(plan))?
         }))
-        .map_err(|_| SfError::internal("engine job panicked"))??;
+        .map_err(|panic| panicked(panic.as_ref()))??;
         let job = async move { evaluate(planned).await };
         wait(&runtime, job, &begins, planning.if_long)
     }
@@ -836,7 +837,16 @@ fn wait<T: Send + 'static>(
     if_long: impl FnOnce(),
 ) -> SfResult<T> {
     let (result, evaluated) = mpsc::channel();
-    runtime.spawn(async move { result.send(job.await) });
+    runtime.spawn(async move {
+        // A task of its own, whose panic is an error here.
+        let ended = tokio::spawn(job).await;
+        result.send(ended.unwrap_or_else(|e| {
+            Err(e.try_into_panic().map_or_else(
+                |_| SfError::internal("engine job cancelled"),
+                |panic| panicked(panic.as_ref()),
+            ))
+        }))
+    });
     // Nothing is ever sent.
     let _ = begins.recv();
     match evaluated.recv_timeout(LONG_AFTER) {
@@ -847,6 +857,23 @@ fn wait<T: Send + 'static>(
     evaluated
         .recv()
         .map_err(|_| SfError::internal("engine job panicked"))?
+}
+
+/// What a message says when the values of an Arrow array have more bytes than its offsets
+/// can count. The array's builder panics with it, for example where the engine writes a
+/// constant out for each row (#497).
+const OFFSET_OVERFLOW: &str = "offset overflow";
+
+/// The error for a job of the engine that ended with this `panic`.
+fn panicked(panic: &(dyn Any + Send)) -> SfError {
+    let message = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied());
+    if message.is_some_and(|text| text.contains(OFFSET_OVERFLOW)) {
+        return byte_funcs::more_than_2_gb("text");
+    }
+    SfError::internal("engine job panicked")
 }
 
 /// The Arrow type a column is stored as.
@@ -1586,6 +1613,9 @@ fn engine_error(e: &DataFusionError) -> SfError {
     let text = snowmock_sql::without_hidden(&e.to_string());
     if let Some(sf) = cast::error(&text) {
         return sf;
+    }
+    if text.contains(OFFSET_OVERFLOW) {
+        return byte_funcs::more_than_2_gb("text");
     }
     if let Some(error) = correlated::unknown_qualifier(&text) {
         return error;
