@@ -764,10 +764,7 @@ fn appending_to_a_text_is_concatenating_it() {
             "declare s varchar(4) default 'é'; begin s := s || 'éé'; s := s || 'é'; return s; end",
             "éééé",
         ),
-        (
-            "begin let s := 'x'; s := s || 'y'; return s; end",
-            "xy",
-        ),
+        ("begin let s := 'x'; s := s || 'y'; return s; end", "xy"),
     ] {
         assert_eq!(value(body), Value::text(want), "{body}");
     }
@@ -799,4 +796,20 @@ fn a_table_of_more_rows_than_one_query_converts() {
     assert_eq!(rows[2499], [cents(249_901)]);
     // A value that doesn't fit, behind the first query's.
     assert_eq!(fails(&svc, &token, "call p(1500)").code, "100046");
+}
+
+/// Batched conversions fail as converting value by value does: for the first row (#828).
+#[test]
+fn the_error_of_a_returned_table_is_that_of_its_first_row() {
+    let (svc, token) = session();
+    run(
+        &svc,
+        &token,
+        "create procedure p() returns table (a number(3,0), b number(3,0)) language sql as \
+         'declare r resultset; begin r := (select column1::number(10,0), column2::number(10,0) \
+         from values (1, 20000, 1), (30000, 1, 2) order by column3); return table(r); end'",
+    );
+    let error = fails(&svc, &token, "call p()");
+    assert_eq!(error.code, "100046");
+    assert!(error.message.contains("value 20000"), "{error}");
 }

@@ -300,22 +300,50 @@ impl Run<'_> {
                 "Stored procedure execution error: data type of returned table does not match expected returned table type",
             ));
         }
-        let count = returned.rows.len();
-        let mut rows: Vec<Vec<Value>> = (0..count)
-            .map(|_| Vec::with_capacity(declared.len()))
-            .collect();
-        let mut left: Vec<_> = returned.rows.into_iter().map(Vec::into_iter).collect();
-        for (column, (_, to)) in returned.columns.iter().zip(declared) {
-            let values = left.iter_mut().map(|row| row.next().unwrap_or(Value::Null));
-            let values = self.converted_column(values.collect(), column.ty, *to)?;
-            for (row, value) in rows.iter_mut().zip(values) {
-                row.push(value);
+        let types = |columns: &[Column]| columns.iter().map(|c| c.ty).collect::<Vec<_>>();
+        let from = types(&returned.columns);
+        let rows = if let Ok(rows) = self.by_columns(&returned.rows, &from, declared) {
+            rows
+        } else {
+            // The error is that of the first value by rows, and in its own words.
+            let mut rows = Vec::with_capacity(returned.rows.len());
+            for row in returned.rows {
+                let mut converted = Vec::with_capacity(row.len());
+                for ((value, from), (_, to)) in row.into_iter().zip(&from).zip(declared) {
+                    converted.push(self.converted(value, *from, *to)?);
+                }
+                rows.push(converted);
             }
-        }
+            rows
+        };
         Ok(Returned {
             columns: declared_columns(declared),
             rows,
         })
+    }
+
+    /// `rows`, of the types `from`, as the `declared` columns have them, converted column
+    /// by column.
+    fn by_columns(
+        &mut self,
+        rows: &[Vec<Value>],
+        from: &[SfType],
+        declared: &[(String, SfType)],
+    ) -> SfResult<Vec<Vec<Value>>> {
+        let mut converted: Vec<Vec<Value>> = rows
+            .iter()
+            .map(|_| Vec::with_capacity(declared.len()))
+            .collect();
+        for (at, (from, (_, to))) in from.iter().zip(declared).enumerate() {
+            let values = rows
+                .iter()
+                .map(|row| row.get(at).cloned().unwrap_or(Value::Null));
+            let values = self.converted_column(values.collect(), *from, *to)?;
+            for (row, value) in converted.iter_mut().zip(values) {
+                row.push(value);
+            }
+        }
+        Ok(converted)
     }
 }
 
