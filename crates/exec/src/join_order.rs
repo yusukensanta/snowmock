@@ -1195,7 +1195,7 @@ mod tests {
             plan.into_optimized_plan()
                 .unwrap_or_else(|e| panic!("{query}: {e}"));
         }
-        let (same, lost, safe) = *compare.seen.lock().unwrap();
+        let (same, lost, reordered) = *compare.seen.lock().unwrap();
         assert!(
             same > 1000 && lost > 50 && safe > 50,
             "{same} {lost} {safe}"
