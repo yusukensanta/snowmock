@@ -48,21 +48,18 @@ pub(super) fn text_columns(
             FileFormat::Parquet(_) => return Err(SfError::internal("Parquet as text")),
         };
         for column in columns {
-            match places.get(&column.name).and_then(|at| found.get_mut(*at)) {
-                Some(known) => {
-                    known.column.kind = match (known.column.kind, column.kind) {
-                        (Some(a), Some(b)) => Some(a.of_two_files(b)?),
-                        (a, b) => a.or(b),
-                    };
-                    known.files.push(path);
-                }
-                None => {
-                    places.insert(column.name.clone(), found.len());
-                    found.push(Found {
-                        column,
-                        files: vec![path],
-                    });
-                }
+            if let Some(known) = places.get(&column.name).and_then(|at| found.get_mut(*at)) {
+                known.column.kind = match (known.column.kind, column.kind) {
+                    (Some(a), Some(b)) => Some(a.of_two_files(b)?),
+                    (a, b) => a.or(b),
+                };
+                known.files.push(path);
+            } else {
+                places.insert(column.name.clone(), found.len());
+                found.push(Found {
+                    column,
+                    files: vec![path],
+                });
             }
         }
     }
