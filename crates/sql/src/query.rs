@@ -375,6 +375,7 @@ impl VisitorMut for Normalize<'_> {
 
     fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
         select_one_rows(&mut query.body);
+        crate::distinct_order::rewrite(query);
         if let SetExpr::Values(values) = query.body.as_mut() {
             wrap_cells(values);
         }
