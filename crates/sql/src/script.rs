@@ -337,6 +337,19 @@ pub enum Step {
         /// Where the statement is.
         place: Place,
     },
+    /// `FOR v IN <array or object> DO … END FOR [<label>]`
+    ForEach {
+        /// The variable, which has each element in turn.
+        name: String,
+        /// The expression, computed once.
+        values: Fragment,
+        /// What runs for each element.
+        steps: Vec<Step>,
+        /// As in a `FOR`.
+        label: Option<String>,
+        /// Where the statement is.
+        place: Place,
+    },
     /// `<resultset> := (<statement>)`
     AssignRows {
         /// The `RESULTSET`.
@@ -722,6 +735,10 @@ impl Allowed {
             }),
             // It has no cursor, so this is over an array or object.
             Step::ForRows { steps, .. } => self.steps(steps),
+            Step::ForEach { values, steps, .. } => {
+                self.expression(values)?;
+                self.steps(steps)
+            }
             Step::AssignRows { .. }
             | Step::Open { .. }
             | Step::Fetch { .. }
@@ -1823,22 +1840,38 @@ impl<'a> Reader<'a> {
         }
         let to_at = self.find(self.at, &|at| self.is(at, "TO")).min(end);
         if to_at == end {
-            if self.is_token(self.at + 1, &Token::LParen)
-                || self.is_token(self.at, &Token::LBracket)
-            {
-                return Err(not_yet("FOR over an array or an object"));
+            // A cursor or `RESULTSET` by its name, or else any expression that gives an
+            // array or an object. `REVERSE` isn't a word of the latter (recorded).
+            let held = (end == self.at + 1)
+                .then(|| self.name(self.at).ok())
+                .flatten()
+                .and_then(|name| self.kind(&name))
+                .is_some_and(|kind| kind != Kind::Other);
+            if held {
+                let over = self.reference(self.at)?;
+                self.check_visible(&over)?;
+                if reverse {
+                    return Err(self.unexpected(self.at + 1));
+                }
+                self.at = end;
+                self.declare(&name, Kind::Other);
+                let (steps, label) = self.body(depth, "FOR")?;
+                return Ok(Step::ForRows {
+                    name,
+                    over,
+                    steps,
+                    label,
+                    place: self.place(start),
+                });
             }
-            let over = self.reference(self.at)?;
-            self.check_visible(&over)?;
-            if end != self.at + 1 || reverse {
-                return Err(self.unexpected(self.at + 1));
-            }
-            self.at = end;
+            // The expression reads the new variable, which is NULL (recorded).
             self.declare(&name, Kind::Other);
+            let values = self.expression(self.at - usize::from(reverse), end)?;
+            self.at = end;
             let (steps, label) = self.body(depth, "FOR")?;
-            return Ok(Step::ForRows {
+            return Ok(Step::ForEach {
                 name,
-                over,
+                values,
                 steps,
                 label,
                 place: self.place(start),

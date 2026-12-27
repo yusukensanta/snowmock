@@ -136,3 +136,27 @@ def test_a_procedure(cur):
     assert cur.execute("call total(%s, %s)", (1, "all")).fetchone() == ("all 6",)
     assert cur.callproc("total", (3, "last")) is not None
     assert cur.fetchone() == ("last 3",)
+
+
+def test_a_loop_over_an_array(cur):
+    cur.execute("""
+        declare
+            total int default 0;
+            names varchar default '';
+        begin
+            for v in [1, 2, 3] do
+                total := total + v;
+            end for;
+            for v in array_construct('"a"', '"b"') do
+                names := names || v;
+            end for;
+            return total || ' ' || names;
+        end;
+    """)
+    assert cur.fetchone() == ("6 ab",)
+
+
+def test_a_loop_over_strings_that_are_no_json_fails_as_on_snowflake(cur):
+    with pytest.raises(ProgrammingError) as error:
+        cur.execute("begin for v in split('a,b', ',') do return v; end for; end")
+    assert error.value.errno == 100069

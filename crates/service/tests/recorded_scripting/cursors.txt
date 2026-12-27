@@ -98,7 +98,6 @@ declare n int := 1; begin let c cursor for select a from rt where a > :n order b
 
 declare s varchar := ''; begin for x in (select a from rt order by a) do s := s || x.a; end for; return s; end
 => ERR 904 42000 SQL compilation error: error line 1 at position 83\ninvalid identifier 'X.A'
-snowmock: ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 40 unexpected '('.
 declare s varchar := ''; begin let r resultset := (select 'v' as "low", 2 as "UP"); for x in r do s := s || x."low" || x.up; end for; return s; end
 => [["v2"]] VARCHAR(134217728)
 declare s varchar := ''; begin let r resultset := (select 'v' as "low", 2 as "UP"); for x in r do s := s || x.low; end for; return s; end
@@ -153,7 +152,6 @@ begin for x in nosuch do null; end for; return 1; end
 => ERR 904 42000 SQL compilation error: error line 1 at position 15\ninvalid identifier 'NOSUCH'
 declare n int := 3; begin for x in n do null; end for; return 1; end
 => ERR 92234 P0000 Expression in variant for loop does not evaluate to an array or an object
-snowmock: ERR SNOWMOCK-0001 0A000 FOR over an array or an object is not supported by snowmock yet
 declare r resultset; begin for x in r do null; end for; return 1; end
 => ERR 92212 P0000 Uncaught exception of type 'STATEMENT_ERROR' on line 0 at position -1 : Stored procedure execution error: uninitialized resultSet 'R'
 snowmock: ERR 92212 P0000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 27 : Stored procedure execution error: uninitialized resultSet 'R'
@@ -209,7 +207,6 @@ declare s varchar := ''; r resultset; begin r := (select a from rt order by a); 
 => [[1],[2],[3]] NUMBER(38,0)
 declare s varchar := ''; a array := [1,'b',3]; begin for x in a do s := s || x || ','; end for; return s; end
 => ERR 100069 22P02 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 72 : Error parsing JSON: unknown keyword "b", pos 2
-snowmock: ERR SNOWMOCK-0001 0A000 FOR over an array or an object is not supported by snowmock yet
 declare s varchar := ''; r resultset; begin r := (select a from rt order by a); for x in r do if (x.a = 2) then s := s || 'two'; end if; case (x.a) when 3 then s := s || 'three'; else null; end; end for; return s; end
 => ERR 1003 42000 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 153 : SQL compilation error:\nsyntax error line 1 at position 22 unexpected 'NULL'.
 snowmock: [["twothree"]] VARCHAR(134217728)
@@ -270,7 +267,6 @@ declare r resultset; begin r := (select a from rt order by a); begin let r int :
 => ERR 904 42000 SQL compilation error: error line 1 at position 85\ninvalid identifier 'R'
 declare r resultset; s varchar := ''; begin r := (select a from rt order by a); begin let r int := 1; for x in r do s := s || 'x'; end for; end; return s; end
 => ERR 92234 P0000 Expression in variant for loop does not evaluate to an array or an object
-snowmock: ERR SNOWMOCK-0001 0A000 FOR over an array or an object is not supported by snowmock yet
 begin let r resultset := (select 1 a); select 1/0; exception when other then return table(r); end
 => ERR 603 XX000 SQL execution internal error:\nProcessing aborted due to error 300010:3443530546; incident 2878594.
 snowmock: ERR SNOWMOCK-0001 0A000 R, which a LET of the block made, in a handler of it in a block of Snowflake Scripting is not supported by snowmock yet

@@ -38,6 +38,11 @@ fn loops() {
 }
 
 #[test]
+fn for_each() {
+    replay("for_each", include_str!("recorded_scripting/for_each.txt"));
+}
+
+#[test]
 fn cursors() {
     replay("cursors", include_str!("recorded_scripting/cursors.txt"));
 }

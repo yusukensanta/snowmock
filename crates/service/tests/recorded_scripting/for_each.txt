@@ -1,0 +1,58 @@
+-- `FOR` over an array or an object. Snowflake's answers, recorded 2026-12-27; each block
+-- ran with `EXECUTE IMMEDIATE`. ⏎ is a line feed.
+declare r varchar default ''; begin for v in array_construct(1,2) do r := r || v; end for; return r; end
+=> [["12"]] VARCHAR(134217728)
+declare r varchar default ''; x int default 0; begin for v in [10,20,30] do r := r || v || ','; x := x + v; end for; return r || ' ' || x; end
+=> [["10,20,30, 60"]] VARCHAR(134217728)
+declare r varchar default ''; a array default [5,6]; begin for v in a loop r := r || typeof(v) || ' ' || v || ';'; end loop; return r; end
+=> [["INTEGER 5;INTEGER 6;"]] VARCHAR(134217728)
+declare r varchar default ''; a array default [5,6]; begin for v in :a do r := r || v; a := array_append(a, 7); v := 100; r := r || '(' || v || ')'; end for; return r || ' ' || a::varchar; end
+=> [["5(100)6(100) [5,6,7,7]"]] VARCHAR(134217728)
+declare r varchar default 'start '; e array default array_construct(); v int default 99; begin for v in e do r := r || 'e'; end for; for v in [1,2] do r := r || v; end for; return r || ' after=' || v; end
+=> [["start 12 after=99"]] VARCHAR(134217728)
+declare r varchar default ''; x int default 10; begin for x in [x, x + 1] do r := r || ' ' || coalesce(x::varchar, 'NULL'); end for; return r; end
+=> [[" NULL NULL"]] VARCHAR(134217728)
+declare r varchar default ''; begin for v in array_construct(1, null, parse_json('null'), array_construct(2), object_construct('k',1), 1.50, true) do r := r || '[' || coalesce(typeof(v::variant),'-') || ' ' || coalesce(v::varchar,'NULL') || ']'; end for; return r; end
+=> [["[INTEGER 1][- NULL][- NULL][ARRAY [2]][OBJECT {\"k\":1}][DECIMAL 1.5][BOOLEAN true]"]] VARCHAR(134217728)
+declare r varchar default ''; begin for v in array_construct('1', '"a"', 'true', '[1,2]', 'null') do r := r || '<' || coalesce(v::varchar,'NULL') || ' ' || coalesce(typeof(v::variant),'-') || '>'; end for; return r; end
+=> [["<1 INTEGER><a VARCHAR><true BOOLEAN><[1,2] ARRAY><NULL NULL_VALUE>"]] VARCHAR(134217728)
+declare r varchar default ''; begin for v in array_construct('  42 ', '{"a":1}', '', '1e3', 'abc') do r := r || '<' || coalesce(v::varchar,'NULL') || ' ' || coalesce(typeof(v),'-') || '>'; end for; return r; exception when other then return r || ' ' || sqlcode || ' ' || sqlerrm; end
+=> [["<42 INTEGER><{\"a\":1} OBJECT><NULL -><1000 DOUBLE> 100069 Error parsing JSON: unknown keyword \"abc\", pos 4"]] VARCHAR(134217728)
+declare r varchar default ''; begin for v in array_construct('a') do r := r || 'ran'; end for; return r; end
+=> [["ran"]] VARCHAR(134217728)
+declare r varchar default ''; begin for v in split('a,b,c', ',') do r := r || v; end for; return r; end
+=> ERR 100069 22P02 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 73 : Error parsing JSON: unknown keyword "a", pos 2
+declare r varchar default ''; c int default 0; begin for v in object_construct('a',1,'b',2) do c := c + 1; r := r || '[' || coalesce(v::varchar,'NULL') || ']'; end for; return r || ' n=' || c; end
+=> [["[NULL][NULL] n=2"]] VARCHAR(134217728)
+declare r varchar default ''; begin for v in {'a': 1, 'b': 2} do r := r || 'x'; end for; for v in object_construct() do r := r || 'e'; end for; return r; end
+=> [["xx"]] VARCHAR(134217728)
+declare r varchar default ''; x variant default parse_json('[{"a":1,"b":"s"},{"a":2},{"a":3}]'); begin for v in x loop r := r || v:a || coalesce(v:b::varchar, '-') || ';'; if (v:a = 2) then break l; end if; end loop l; return r; end
+=> [["1s;2-;"]] VARCHAR(134217728)
+declare r varchar default ''; begin for x in [[1,2],[3]] do for y in x do r := r || ' ' || y; end for; end for; for x in [{'a':[5,6]}] do for y in x:a do r := r || ' ' || y; end for; end for; return r; end
+=> [[" 1 2 3 5 6"]] VARCHAR(134217728)
+declare r varchar default ''; begin for v in (select array_construct(1,2)) do r := r || typeof(v); end for; return r; end
+=> [["INTEGERINTEGER"]] VARCHAR(134217728)
+declare r varchar default ''; begin for v in [1,2] do r := r || :v; let x int := :v; if (:v = x) then r := r || 'y'; end if; end for; return r; end
+=> [["1y2y"]] VARCHAR(134217728)
+declare r varchar default ''; t varchar; begin for v in [1] do let c cursor for select ? as x; open c using (v); for rr in c do r := r || rr.x; end for; select 7 into :v; r := r || v; end for; return r; end
+=> [["17"]] VARCHAR(134217728)
+declare r varchar default ''; t varchar; begin for v in [1] do select :v into :t; end for; return r; end
+=> ERR 2049 42601 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 63 : SQL compilation error: error line 1 at position 7\nBind variable :v not set.
+declare r varchar default ''; begin for v in [1] do execute immediate 'select ?' using (v); end for; return r; end
+=> ERR 2049 42601 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 52 : SQL compilation error: error line 1 at position 7\nBind variable ? not set.
+begin for v in [1] do let w := v; end for; return 1; end
+=> ERR 92228 P0000 SQL compilation error: error line 1 at position 26\n variable 'W' cannot have its type inferred from initializer
+declare r varchar default ''; x variant default 5; begin for v in x do r := r || 'in'; end for; return r; exception when other then return sqlcode || ' ' || sqlstate || ' ' || sqlerrm; end
+=> [["92234 P0000 Expression in variant for loop does not evaluate to an array or an object"]] VARCHAR(134217728)
+declare a array; begin for v in a do return 'in'; end for; return 'out'; end
+=> ERR 92234 P0000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 23 : Expression in variant for loop does not evaluate to an array or an object
+begin for v in 5 do null; end for; return 1; end
+=> ERR 92234 P0000 Expression in variant for loop does not evaluate to an array or an object
+declare s varchar default '[1]'; begin for v in s do null; end for; return 1; end
+=> ERR 92234 P0000 Expression in variant for loop does not evaluate to an array or an object
+begin for v in null do return 'in'; end for; return 'out'; end
+=> ERR 92234 P0000 Expression in variant for loop does not evaluate to an array or an object
+begin for v in reverse [1] do null; end for; return 1; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 15\ninvalid identifier 'REVERSE'
+declare r varchar default ''; begin for v in array_construct('2024-01-01'::date) do r := r || v; end for; return r; exception when other then return sqlcode || ' ' || sqlerrm; end
+=> [["100069 Error parsing JSON: garbage in the numeric literal: 2024-01-01 , pos 11"]] VARCHAR(134217728)

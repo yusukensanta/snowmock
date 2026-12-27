@@ -221,6 +221,7 @@ impl Service {
 impl Run<'_> {
     /// Runs a `CALL` of a block.
     pub(super) fn call(&mut self, call: &Call) -> SfResult<QueryOutcome> {
+        self.no_elements_bound(&call.names())?;
         let binds = self.binds(&call.names())?;
         if self.session.owners_rights
             && let Some(name) = script::reads_session_variables(&call.values())
@@ -273,6 +274,7 @@ impl Run<'_> {
                 ty,
                 value: self.converted(value, from, ty)?,
                 first: None,
+                element: None,
             };
             variables.insert(parameter.name.clone(), variable);
         }
