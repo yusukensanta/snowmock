@@ -11,7 +11,7 @@
 - A table has its columns (with `NOT NULL`, `DEFAULT` or `autoincrement`, `COMMENT`), then its unique keys, its primary key and its foreign keys. `CLUSTER BY` is as written, with its `LINEAR` when the statement had one (recorded 2026-12-27; a table of an earlier version is written without it), and a permanent table of a transient schema is `TRANSIENT`. The retention time, change tracking and the comments of keys are not written.
 - A name is quoted when it isn't upper-case letters, digits, `_` and `$`, or is one of the words that Snowflake quotes.
 - A sequence is written without its comment.
-- A schema is its sequences, tables, views, file formats, functions, procedures, streams, pipes and tasks, each by name (temporary tables first, overloads by their argument types), without stages. A database is its schemas. The order is by name also where a foreign key points to a later table, so such a text fails when run, as on Snowflake.
+- A schema is its sequences, tables, views, file formats, functions, procedures, streams, pipes and tasks, each by name (temporary tables first, overloads by their argument types), without stages. A database is its schemas. The order is by name also where a foreign key points to a later table, or a task comes after a later one, so such a text fails when run, as Snowflake's order makes it.
 - A file format has the options that differ from the default, in Snowflake's order.
 
 A function or procedure is named with its argument types, `'f(int, varchar)'`. A name without them, types that no overload has, and a type with a length or precision are `002001`. Its text is written from the facts taken out of the `CREATE` statement (recorded 2026-12-27):
