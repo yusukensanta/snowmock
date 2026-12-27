@@ -6,13 +6,13 @@ use snowmock_catalog::{ColumnDef, CreateMode, Identity, TableKind, sequence};
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use sqlparser::ast::{
     AlterTable, AlterTableOperation, ColumnOption, CommentDef, CreateTable, CreateTableLikeKind,
-    CreateTableOptions, Expr, ForeignKeyConstraint, Ident, IdentityPropertyFormatKind,
+    CreateTableOptions, Expr, ForeignKeyConstraint, IdentityPropertyFormatKind,
     IdentityPropertyKind, IdentityPropertyOrder, IndexColumn, ObjectName, ObjectType, Query,
     RenameTableNameKind, SchemaName, SelectItem, SetExpr, SqlOption, Statement, TableConstraint,
     UnaryOperator, WrappedCollection,
 };
 use sqlparser::dialect::SnowflakeDialect;
-use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
+use sqlparser::tokenizer::{Token, Tokenizer};
 
 use crate::key_options::{Kind, Written};
 use crate::names::{ObjName, canon, obj_name};
@@ -62,7 +62,7 @@ pub(crate) fn keep_cluster_linear(compiled: &mut Compiled, sql: &str) {
 }
 
 /// Gives a `CREATE TABLE ... AS SELECT` the names of its list that have no
-/// type ([`CtasList::Untyped`]).
+/// type ([`crate::ctas_list::CtasList::Untyped`]).
 pub(crate) fn keep_untyped(compiled: &mut Compiled, names: &[String]) {
     match compiled {
         Compiled::CopyGrants(inner) | Compiled::WithOptions(inner, _) => {
@@ -419,7 +419,7 @@ fn has_unnamed_item(body: &SetExpr) -> bool {
 }
 
 /// `sql` from its first word on, without the comments before it.
-fn after_comments(mut sql: &str) -> &str {
+pub(crate) fn after_comments(mut sql: &str) -> &str {
     loop {
         sql = sql.trim_start();
         let rest = if sql.starts_with("--") || sql.starts_with("//") {
@@ -432,199 +432,6 @@ fn after_comments(mut sql: &str) -> &str {
         let Some((_, rest)) = rest else { return "" };
         sql = rest;
     }
-}
-
-/// What [`ctas_list`] makes of a statement.
-pub(crate) enum CtasList {
-    /// The text without its list, and the list's names, canonical.
-    Names(String, Vec<String>),
-    /// The text with a type for each name that has none in a list where others
-    /// have one, or that has a comment; and those names.
-    Untyped(String, Vec<String>),
-}
-
-/// Reads the column list of a `CREATE TABLE name (...) ... AS <query>` where
-/// the parser can't, since it reads a column only with a type. A list of names
-/// alone is cut out before it parses: blanks take its place in the text as it
-/// was written, so that every other part of the statement stays what and
-/// where it was. In a list that also has types (recorded 2026-12-27), a name
-/// without one gets `VARCHAR` until the query has told its type. `None` for
-/// any other statement.
-///
-/// The list is the parenthesis right after the table's name, and nothing
-/// else: one further on belongs to a clause or to the query.
-pub(crate) fn ctas_list(sql: &str) -> Option<CtasList> {
-    // Most statements are no CREATE, and can be long.
-    let starts_with_create = after_comments(sql)
-        .get(..6)
-        .is_some_and(|word| word.eq_ignore_ascii_case("create"));
-    if !starts_with_create {
-        return None;
-    }
-    let tokens = Tokenizer::new(&SnowflakeDialect {}, sql)
-        .tokenize_with_location()
-        .ok()?;
-    let mut rest = tokens
-        .iter()
-        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
-        .peekable();
-    let word = |token: &Token, expected: &str| matches!(token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(expected));
-    // `CREATE [OR REPLACE] [<modifier> ...] TABLE`: words only.
-    loop {
-        let token = &rest.next()?.token;
-        if word(token, "TABLE") {
-            break;
-        }
-        if !matches!(token, Token::Word(w) if w.quote_style.is_none()) {
-            return None;
-        }
-    }
-    // `[IF NOT EXISTS] <name>`, the name with one to three parts.
-    if rest.peek().is_some_and(|t| word(&t.token, "IF")) {
-        for expected in ["IF", "NOT", "EXISTS"] {
-            if !word(&rest.next()?.token, expected) {
-                return None;
-            }
-        }
-    }
-    loop {
-        if !matches!(rest.next()?.token, Token::Word(_)) {
-            return None;
-        }
-        if rest.peek().is_some_and(|t| t.token == Token::Period) {
-            rest.next();
-        } else {
-            break;
-        }
-    }
-    let open = rest.next()?;
-    if open.token != Token::LParen {
-        return None;
-    }
-    // The items, split at the commas outside further parentheses.
-    let mut items: Vec<Vec<&TokenWithSpan>> = vec![Vec::new()];
-    let mut depth = 0usize;
-    let close = loop {
-        let token = rest.next()?;
-        match token.token {
-            Token::LParen => depth += 1,
-            Token::RParen if depth == 0 => break token,
-            Token::RParen => depth -= 1,
-            Token::Comma if depth == 0 => {
-                items.push(Vec::new());
-                continue;
-            }
-            _ => {}
-        }
-        items.last_mut()?.push(token);
-    };
-    // The name of an item that is a name, or a name and a comment.
-    let untyped: Vec<Option<(&TokenWithSpan, String, bool)>> = items
-        .iter()
-        .map(|item| {
-            let (first, commented) = match item.as_slice() {
-                [name] => (name, false),
-                [name, comment, text]
-                    if word(&comment.token, "COMMENT")
-                        && matches!(
-                            text.token,
-                            Token::SingleQuotedString(_) | Token::DollarQuotedString(_)
-                        ) =>
-                {
-                    (name, true)
-                }
-                _ => return None,
-            };
-            let Token::Word(w) = &first.token else {
-                return None;
-            };
-            let name = canon(&match w.quote_style {
-                Some(quote) => Ident::with_quote(quote, w.value.clone()),
-                None => Ident::new(w.value.clone()),
-            });
-            Some((*first, name, commented))
-        })
-        .collect();
-    if items.iter().any(Vec::is_empty) || untyped.iter().all(Option::is_none) {
-        return None;
-    }
-    let starts = |item: &[&TokenWithSpan], at: usize, words: &[&str]| {
-        item.get(at)
-            .is_some_and(|t| words.iter().any(|expected| word(&t.token, expected)))
-    };
-    let is_key =
-        |item: &[&TokenWithSpan]| starts(item, 0, &["PRIMARY", "UNIQUE", "FOREIGN", "CONSTRAINT"]);
-    // Keys beside names alone are not such a list: Snowflake finds no column
-    // for them (`000904`).
-    let mixed = items.iter().zip(&untyped).any(|(item, name)| match name {
-        Some((_, _, commented)) => *commented,
-        None => !is_key(item),
-    });
-    if !mixed && items.iter().any(|item| is_key(item)) {
-        return None;
-    }
-    // `a NOT NULL` has no type either, which is Snowflake's syntax error; with
-    // the others given one, the parser would take the word for a type.
-    const CONSTRAINTS: [&str; 9] = [
-        "NOT",
-        "NULL",
-        "DEFAULT",
-        "UNIQUE",
-        "PRIMARY",
-        "REFERENCES",
-        "IDENTITY",
-        "AUTOINCREMENT",
-        "CONSTRAINT",
-    ];
-    if items.iter().any(|item| {
-        !is_key(item)
-            && (starts(item, 1, &CONSTRAINTS)
-                || starts(item, 1, &["CHECK"])
-                || (starts(item, 1, &["COMMENT"]) && item.len() > 3))
-    }) {
-        return None;
-    }
-    // A query must follow, after any clauses: without `AS` outside
-    // parentheses this is no CTAS, and the parser says what is wrong with it.
-    let mut depth = 0usize;
-    let has_query = rest.any(|t| {
-        match &t.token {
-            Token::LParen => depth += 1,
-            Token::RParen => depth = depth.saturating_sub(1),
-            token => return depth == 0 && word(token, "AS"),
-        }
-        false
-    });
-    if !has_query {
-        return None;
-    }
-    if untyped
-        .iter()
-        .all(|item| item.as_ref().is_some_and(|(_, _, commented)| !commented))
-    {
-        let from = crate::generic::offset(sql, open.span.start);
-        let to = crate::generic::offset(sql, close.span.end);
-        let list = sql.get(from..to)?;
-        // One blank for each character, and every line break kept: lines and
-        // columns after the list are those of the statement.
-        let blanks: String = list
-            .chars()
-            .map(|c| if c == '\n' { '\n' } else { ' ' })
-            .collect();
-        let names = untyped.into_iter().flatten().map(|(_, name, _)| name);
-        let text = format!("{}{blanks}{}", &sql[..from], &sql[to..]);
-        return Some(CtasList::Names(text, names.collect()));
-    }
-    let (mut text, mut names, mut done) = (String::new(), Vec::new(), 0);
-    for (token, name, _) in untyped.into_iter().flatten() {
-        let end = crate::generic::offset(sql, token.span.end);
-        text.push_str(sql.get(done..end)?);
-        text.push_str(" VARCHAR");
-        done = end;
-        names.push(name);
-    }
-    text.push_str(sql.get(done..)?);
-    Some(CtasList::Untyped(text, names))
 }
 
 /// The columns of a `CREATE TABLE` with their types, and its keys with the
@@ -681,7 +488,7 @@ fn drop_unique_of_primary(keys: &mut Vec<NewConstraint>) {
 }
 
 /// `CREATE TABLE name [(a, b)] AS <query>`. A column list without types gives
-/// names (`names`, see [`ctas_list`]); one with types defines the
+/// names (`names`, see [`crate::ctas_list`]); one with types defines the
 /// columns, which the query's values are converted to.
 fn create_table_as(
     ct: &CreateTable,
@@ -1116,7 +923,7 @@ fn alter_table(alter: &AlterTable, written: &Written) -> SfResult<Compiled> {
 
 /// Compiles the DDL statements snowmock supports, or returns `None` for others.
 /// `sql` is the statement's text, which names the computed columns of a query,
-/// and `ctas_names` the column names that [`ctas_list`] took from it.
+/// and `ctas_names` the column names that [`crate::ctas_list`] took from it.
 pub(crate) fn compile(
     stmt: &Statement,
     sql: &str,

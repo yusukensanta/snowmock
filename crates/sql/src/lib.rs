@@ -32,6 +32,7 @@ mod cluster;
 mod comment;
 mod computed_once;
 mod connect_by;
+mod ctas_list;
 mod cte_names;
 mod ctes;
 mod ddl;
@@ -115,6 +116,7 @@ pub use calls::{
 pub use cluster::{ClusterKey, KeyColumn, TableOptions};
 pub use computed_once::ONCE;
 pub use connect_by::PATH_FUNCTION;
+use ctas_list::CtasList;
 pub use ddl::duplicate_column;
 pub use ddl_text::{ddl_default, quoted_comment, view_head_comment, view_tail};
 pub use default_value::EngineExpr;
@@ -1079,12 +1081,8 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     // Staged locations in a query are no SQL tokens: names stand for them.
     let marked = stage::source::mark(sql)?;
     // The list of names in `CREATE TABLE t (a, b) AS ...` is read here.
-    let list = ddl::ctas_list(&marked);
-    let (sql, ctas_names, ctas_untyped) = match &list {
-        Some(ddl::CtasList::Names(text, names)) => (text.as_str(), names.as_slice(), &[][..]),
-        Some(ddl::CtasList::Untyped(text, names)) => (text.as_str(), &[][..], names.as_slice()),
-        None => (marked.as_ref(), &[][..], &[][..]),
-    };
+    let list = ctas_list::ctas_list(&marked);
+    let (sql, ctas_names, ctas_untyped) = CtasList::parts(list.as_ref(), &marked);
     // As is the word `LINEAR` of a `CREATE TABLE ... CLUSTER BY`.
     let unlinear = ddl::without_cluster_linear(sql);
     let sql = unlinear.as_deref().unwrap_or(sql);
@@ -2515,7 +2513,7 @@ mod tests {
     fn the_text_of_a_ctas_stays_as_written_around_the_list_of_names() {
         // Blanks take the place of the list: nothing else moves or changes.
         let sql = "create table t (a,\n \"b\u{e9}\") as select 'it''s', '\\\\d' -- (x) as\n from u";
-        let Some(ddl::CtasList::Names(text, names)) = ddl::ctas_list(sql) else {
+        let Some(CtasList::Names(text, names)) = ctas_list::ctas_list(sql) else {
             panic!("no list of names: {sql}");
         };
         assert_eq!(names, ["A", "b\u{e9}"]);
