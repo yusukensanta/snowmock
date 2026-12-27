@@ -927,6 +927,8 @@ fn optimizer_rules(time_zone: &str) -> Vec<Arc<dyn OptimizerRule + Send + Sync>>
     )));
     // Last, since `guard` replaces `push_down_filter` and would drop this one's wrapper.
     let mut rules = unique_keys::optimizer_rules(grand_totals::optimizer_rules(rules));
+    // After the engine has dropped from its projections what nothing reads.
+    rules.push(Arc::new(variant::unread::LeaveOutUnread));
     // Before the engine takes a `BETWEEN` apart, or moves a condition before its guard.
     rules.insert(0, Arc::new(lazy::KeepBetween));
     rules.insert(1, Arc::new(chains::KeepChains));
