@@ -264,3 +264,8 @@ select gk1(array_construct('2024-02-01'::date)::variant)
 => [["ARRAY[\"2024-02-01\"]"]] VARCHAR(134217728)
 select gk1('2024-02-01 01:02:03.123456789 +0900'::timestamp_tz::variant)
 => [["VARCHAR2024-02-01 01:02:03.123 +0900"]] VARCHAR(134217728)
+-- A `TIMESTAMP_TZ` from a function, recorded 2026-12-27.
+create or replace function tzf(a timestamp_tz) returns timestamp_tz(3) as 'declare t timestamp_tz default a; begin return t; end'
+=> ok
+select to_varchar(tzf('2024-02-01 01:02:03.123456 -0100'::timestamp_tz), 'YYYY-MM-DD HH24:MI:SS.FF9 TZHTZM'), tzf(null) is null
+=> [["2024-02-01 01:02:03.123000000 -0100",true]] VARCHAR(134217728), BOOLEAN
