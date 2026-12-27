@@ -2387,7 +2387,10 @@ impl CatalogExec<'_> {
             FileFormat::Parquet(options) => {
                 infer_parquet(infer, options, &stage, read_listed(stages, listed)?)
             }
-            format => infer::text_columns(&format, &stage, read_listed(stages, listed)?),
+            format => {
+                let files = read_listed(stages, listed)?;
+                infer::text_columns(infer.ordered, &format, &stage, files)
+            }
         }
     }
 
@@ -5144,11 +5147,6 @@ pub(crate) mod tests {
                 row("c2", "TEXT", "$2::TEXT", one, "1"),
             ]
         );
-        f.put("PUT file:///d.csv @s/d", "d.csv", "other\n1\n");
-        f.put("PUT file:///e.csv @s/d", "e.csv", "names\n1\n");
-        let sql = "SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => '@s/d', FILE_FORMAT => 'head'))";
-        assert_eq!(f.error(sql).code, "SNOWMOCK-0001");
-
         f.put(
             "PUT file:///a.json @s/j",
             "a.json",
@@ -5168,6 +5166,82 @@ pub(crate) mod tests {
                 row("b", "BOOLEAN", "$1:b::BOOLEAN", b, "0"),
                 row("x", "NUMBER(3, 2)", "$1:x::NUMBER(3, 2)", both, "0"),
                 row("y z", "TEXT", "$1:y z::TEXT", a, "1"),
+            ]
+        );
+    }
+
+    /// CSV files whose columns differ, as recorded on 2026-12-27.
+    #[test]
+    fn infer_schema_unites_the_columns_of_csv_files_that_differ() {
+        let f = Fixture::new();
+        f.run("create file format head type = csv parse_header = true");
+        f.run("create file format bare type = csv");
+        let put = |to: &str, name: &str, content: &str| {
+            f.put(
+                &format!("PUT file:///{name} @s/{to} auto_compress = false"),
+                name,
+                content,
+            );
+        };
+        let query = |to: &str, format: &str, order: &str| {
+            format!(
+                "SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => '@s/{to}/', \
+                 FILE_FORMAT => '{format}')){order}"
+            )
+        };
+        // The name, the type, the place and the files.
+        let listed = |to: &str, format: &str, order: &str| {
+            let rows = f.texts(&query(to, format, order));
+            rows.iter()
+                .map(|row| [0, 1, 5, 4].map(|at| row[at].as_str()).join(" "))
+                .collect::<Vec<_>>()
+        };
+        let snowpark = " ORDER BY ORDER_ID, COLUMN_NAME";
+        // Another column at the end.
+        put("more", "a.csv", "A,B\n1,x\n");
+        put("more", "b.csv", "A,B,C\nz,y,1.25\n");
+        assert_eq!(
+            listed("more", "head", ""),
+            [
+                "A TEXT 0 more/a.csv, more/b.csv",
+                "B TEXT 1 more/a.csv, more/b.csv",
+                "C NUMBER(3, 2) 2 more/b.csv",
+            ]
+        );
+        // Another order: a column has the place of the first file that has it.
+        put("turned", "a.csv", "A,B\n1,x\n");
+        put("turned", "b.csv", "B,A\ny,2\n");
+        assert_eq!(
+            listed("turned", "head", ""),
+            [
+                "A NUMBER(1, 0) 0 turned/a.csv, turned/b.csv",
+                "B TEXT 1 turned/a.csv, turned/b.csv",
+            ]
+        );
+        // Snowpark's form is refused over files that differ.
+        for to in ["more", "turned"] {
+            let refused = f.error(&query(to, "head", snowpark));
+            assert_eq!(refused.code, "SNOWMOCK-0001", "{to}");
+        }
+        // A header alone and an empty file add nothing.
+        put("bare", "a.csv", "A,B\n1,x\n");
+        put("bare", "b.csv", "A,C\n");
+        put("bare", "c.csv", "");
+        for order in ["", snowpark] {
+            assert_eq!(
+                listed("bare", "head", order),
+                ["A NUMBER(1, 0) 0 bare/a.csv", "B TEXT 1 bare/a.csv"]
+            );
+        }
+        put("none", "a.csv", "A,B\n");
+        assert_eq!(listed("none", "head", ""), Vec::<String>::new());
+        // Without a header the columns are those of the places.
+        assert_eq!(
+            listed("more", "bare", ""),
+            [
+                "c1 TEXT 0 more/a.csv, more/b.csv",
+                "c2 TEXT 1 more/a.csv, more/b.csv",
+                "c3 TEXT 2 more/b.csv",
             ]
         );
     }

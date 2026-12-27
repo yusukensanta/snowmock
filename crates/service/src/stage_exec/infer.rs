@@ -16,7 +16,13 @@ struct Found<'a> {
     files: Vec<&'a str>,
 }
 
+/// The columns of the files at a location: those of every file, by name, which
+/// without a header is by place (recorded 2026-12-27). With `ordered`, the
+/// `ORDER BY` of Snowpark, files with different columns are refused, as for
+/// Parquet: with a `PATTERN` it asks again without it when it gets an error, so
+/// the files may be ones that the data frame doesn't read.
 pub(super) fn text_columns(
+    ordered: bool,
     format: &FileFormat,
     stage: &Stage,
     mut files: Vec<(Selected, Vec<u8>)>,
@@ -25,6 +31,7 @@ pub(super) fn text_columns(
     let mut found: Vec<Found<'_>> = Vec::new();
     // Where each name is in `found`.
     let mut places: HashMap<String, usize> = HashMap::new();
+    // The names of the first CSV file that has any.
     let mut first_names: Option<Vec<String>> = None;
     for (file, bytes) in &mut files {
         let path = stage.path(&file.file);
@@ -34,10 +41,13 @@ pub(super) fn text_columns(
                 let text = load::text(path, bytes, csv.compression)?;
                 let columns = infer::csv(&text, csv)?;
                 let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
-                // What files with different columns give isn't recorded.
-                if *first_names.get_or_insert_with(|| names.clone()) != names {
+                // A header alone or an empty file has no columns to differ.
+                if ordered
+                    && !names.is_empty()
+                    && *first_names.get_or_insert_with(|| names.clone()) != names
+                {
                     return Err(SfError::not_supported(format!(
-                        "INFER_SCHEMA over CSV files with different columns ('{path}')"
+                        "INFER_SCHEMA ... ORDER BY over CSV files with different columns ('{path}')"
                     )));
                 }
                 columns
