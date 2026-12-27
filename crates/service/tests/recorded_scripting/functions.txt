@@ -164,7 +164,7 @@ create or replace function fj4(a int) returns int as 'begin let e exception; ret
 => ok
 create or replace function fj5(a int) returns int as 'begin for x in (select 1) do null; end for; return 1; end'
 => ERR 602003 0A000 Unsupported expression for Snowscript UDF: (SELECT 1 AS "1" FROM (VALUES (null)) DUAL)
-snowmock: ERR 90203 42601 Compilation of SQL UDF failed: SQL compilation error:\nsyntax error line 1 at position 15 unexpected '('.
+snowmock: ERR 602003 0A000 Unsupported expression for Snowscript UDF: (select 1)
 create or replace function fj6(a int) returns geography as 'begin return null; end'
 => ERR 602001 0A000 Unsupported return type for Snowscript UDF: GEOGRAPHY
 create or replace function fj7(a int) returns int as 'begin if (exists (select 1)) then return 1; end if; return 1; end'
@@ -222,7 +222,6 @@ create or replace function gj1(a array) returns int as 'begin let s int := 0; fo
 => ok
 select gj1(array_construct(1,2))
 => [[2]] NUMBER(38,0)
-snowmock: ERR SNOWMOCK-0001 0A000 FOR over an array or an object is not supported by snowmock yet
 create or replace function gj2() returns varchar as 'begin return last_query_id(); end'
 => ERR 602003 0A000 Unsupported expression for Snowscript UDF: LAST_QUERY_ID()
 snowmock: ERR 602003 0A000 Unsupported expression for Snowscript UDF: last_query_id()
