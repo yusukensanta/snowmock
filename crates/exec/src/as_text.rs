@@ -34,8 +34,7 @@ use arrow::array::{Array, ArrayRef, AsArray, StringArray, StringBuilder};
 use arrow::compute::cast;
 use arrow::datatypes::{
     DataType, Date32Type, Field, FieldRef, Float64Type, Time64NanosecondType, TimeUnit,
-    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
-    TimestampSecondType,
+    TimestampMicrosecondType, TimestampMillisecondType, TimestampSecondType,
 };
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -52,6 +51,7 @@ use snowmock_core::{SfError, SfType};
 
 use crate::date_trunc::civil_from_days;
 use crate::format_funcs::{self, Target};
+use crate::instants;
 use crate::ltz::{self, input_schema, map_named};
 use crate::session_formats::{OWN_TEXT, SessionFormats};
 use crate::{
@@ -97,7 +97,7 @@ pub(crate) fn to_text(array: &ArrayRef) -> Result<ArrayRef> {
             TimeUnit::Second => timestamps!(TimestampSecondType, 1_000_000_000),
             TimeUnit::Millisecond => timestamps!(TimestampMillisecondType, 1_000_000),
             TimeUnit::Microsecond => timestamps!(TimestampMicrosecondType, 1_000),
-            TimeUnit::Nanosecond => timestamps!(TimestampNanosecondType, 1),
+            TimeUnit::Nanosecond => instants::values(array)?.map(|v| v.map(timestamp)).collect(),
         },
         DataType::Date32 => {
             let days = array.as_primitive::<Date32Type>();

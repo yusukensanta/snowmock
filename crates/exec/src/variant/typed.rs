@@ -7,7 +7,7 @@
 //! only [`super::json::read`] knows ([`Typed::stored`]).
 
 use arrow::array::timezone::Tz;
-use snowmock_core::civil;
+use snowmock_core::{SfResult, civil};
 
 use crate::date_trunc::{instant, local};
 use crate::{as_text, ltz};
@@ -76,6 +76,11 @@ fn zoned(wall: i128, offset: i16) -> String {
 }
 
 impl Typed {
+    /// The nanoseconds of a timestamp as a value here holds them.
+    pub(crate) fn nanos(at: i128) -> SfResult<i64> {
+        i64::try_from(at).map_err(|_| crate::engine_error(&ltz::overflow()))
+    }
+
     /// What `TYPEOF` answers.
     #[must_use]
     pub const fn name(&self) -> &'static str {

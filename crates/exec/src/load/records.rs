@@ -13,12 +13,12 @@
 
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
 use arrow::datatypes::{
-    DataType, Date32Type, Decimal128Type, Float64Type, Int64Type, Time64NanosecondType,
-    TimestampNanosecondType, UInt64Type,
+    DataType, Date32Type, Decimal128Type, Float64Type, Int64Type, Time64NanosecondType, UInt64Type,
 };
 use snowmock_core::{SfError, SfResult, civil};
 
 use super::one_type;
+use crate::instants::{self, Stamp};
 use crate::ltz;
 use crate::session_formats::SessionFormats;
 use crate::variant::json::{Json, Number};
@@ -284,20 +284,24 @@ impl Reader<'_> {
                 let nanos = column.as_primitive::<Time64NanosecondType>().value(i);
                 Ok(Json::Typed(Typed::Time(nanos, Scale::FULL)))
             }),
-            DataType::Timestamp(_, _) => {
+            ty if matches!(Stamp::of(ty), Some(Stamp::Ntz | Stamp::Ltz)) => {
                 // One in UTC is a TIMESTAMP_LTZ only with the logical types.
                 let zone = (in_utc && self.format.logical_types)
                     .then(|| ltz::zone(self.zone).map_err(|e| SfError::internal(e.to_string())))
                     .transpose()?;
-                each(&|i| {
-                    let nanos = column.as_primitive::<TimestampNanosecondType>().value(i);
+                let value = |at: i128| {
+                    let nanos = Typed::nanos(at)?;
                     let Some(zone) = zone else {
                         return Ok(Json::Typed(Typed::Ntz(nanos, Scale::FULL)));
                     };
                     let east = offset(nanos, zone)
                         .ok_or_else(|| SfError::internal("the offset of a timestamp"))?;
                     Ok(Json::Typed(Typed::Ltz(nanos, east, Scale::FULL)))
-                })
+                };
+                instants::values(&column)
+                    .map_err(|e| crate::engine_error(&e))?
+                    .map(|at| at.map_or(Ok(Json::Undefined), value))
+                    .collect()
             }
             other => Err(SfError::not_supported(format!(
                 "the Parquet column '{name}' of type {other} ('{}')",

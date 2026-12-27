@@ -14,15 +14,17 @@ use std::sync::Arc;
 
 use arrow::array::{
     ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float64Array, RecordBatch,
-    StringArray, Time64NanosecondArray, TimestampNanosecondArray,
+    StringArray, Time64NanosecondArray,
 };
 use arrow::datatypes::DataType;
 use snowmock_catalog::PartitionMeta;
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_storage::held::Held;
 
+use crate::instants::{self, Stamp};
+use crate::ltz::overflow;
 use crate::variant::{Kind, json};
-use crate::{ColumnSpec, Engine, TableInput, arrow_type, table_schema, timestamp_tz};
+use crate::{ColumnSpec, Engine, TableInput, arrow_type, table_schema};
 
 /// The values of one column of a held table.
 #[derive(Debug)]
@@ -120,27 +122,29 @@ pub(crate) fn array<'a>(
             Value::Binary(bytes) => Some(bytes.as_slice()),
             _ => None,
         })?),
-        DataType::Timestamp(_, zone) => Arc::new(
-            each::<_, TimestampNanosecondArray>(column, values, |v| match (v, &zone) {
-                (Value::TimestampNtz(nanos), None) | (Value::TimestampLtz(nanos), Some(_)) => {
-                    i64::try_from(*nanos).ok()
-                }
-                _ => None,
-            })?
-            .with_timezone_opt(zone),
-        ),
-        ty if timestamp_tz::is_timestamp_tz(&ty) => {
-            let values: Vec<_> = each(column, values, |v| match v {
-                Value::TimestampTz {
-                    nanos,
-                    offset_minutes,
-                } => Some((i64::try_from(*nanos).ok()?, *offset_minutes)),
-                _ => None,
-            })?;
-            let (instants, offsets) = values.into_iter().map(Option::unzip).unzip();
-            timestamp_tz::column(instants, offsets).map_err(|e| wrong(&e))?
-        }
-        other => return Err(wrong(&format!("no rows of type {other} yet"))),
+        ty => match Stamp::of(&ty) {
+            Some(Stamp::Tz) => {
+                let values: Vec<_> = each(column, values, |v| match v {
+                    Value::TimestampTz {
+                        nanos,
+                        offset_minutes,
+                    } => Some((*nanos, *offset_minutes)),
+                    _ => None,
+                })?;
+                instants::zoned_column(values.into_iter().map(Ok), overflow)
+                    .map_err(|e| wrong(&e))?
+            }
+            Some(stamp) => {
+                let values: Vec<_> = each(column, values, |v| match (v, stamp) {
+                    (Value::TimestampNtz(nanos), Stamp::Ntz)
+                    | (Value::TimestampLtz(nanos), Stamp::Ltz) => Some(*nanos),
+                    _ => None,
+                })?;
+                instants::column(stamp == Stamp::Ltz, values.into_iter().map(Ok), overflow)
+                    .map_err(|e| wrong(&e))?
+            }
+            None => return Err(wrong(&format!("no rows of type {ty} yet"))),
+        },
     })
 }
 

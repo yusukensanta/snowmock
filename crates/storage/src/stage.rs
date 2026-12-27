@@ -16,10 +16,11 @@
 //! which key a stage's files live under.
 //!
 //! The calls block, so they belong on threads that may block, where
-//! statements run. An upload first writes the bytes and then the metadata, and
-//! nothing serialises two uploads of one key.
+//! statements run. A file is its bytes and its metadata, and is listed while
+//! the latter is there. Within one server a lock keeps a listing, and another
+//! upload or removal, out while the two change.
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use arrow::array::{RecordBatch, RecordBatchOptions};
 use arrow::datatypes::{DataType, Schema, SchemaRef};
@@ -59,6 +60,13 @@ pub struct StagedFile {
 #[derive(Debug, Clone)]
 pub struct StageStore {
     store: Arc<dyn ObjectStore>,
+    /// Held to write while a file and what is known of it change one after the
+    /// other, and to read while the latter is looked at.
+    swapping: Arc<RwLock<()>>,
+    /// Fails the write of what is known of a file, as a server that stops
+    /// there would.
+    #[cfg(test)]
+    cut: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn stage_error(context: &str, e: impl std::fmt::Display) -> SfError {
@@ -170,15 +178,31 @@ fn from_sidecar(text: &str) -> Option<StagedFile> {
 
 impl StageStore {
     pub(crate) fn new(store: Arc<dyn ObjectStore>) -> Self {
-        Self { store }
+        Self {
+            store,
+            swapping: Arc::default(),
+            #[cfg(test)]
+            cut: Arc::default(),
+        }
     }
 
     /// Writes `bytes` elsewhere and then gives them their name. The object store
     /// would do that itself, but with a longer name beside the final one, and so
     /// not for every name that a file system can hold.
     async fn write(&self, to: &ObjectPath, bytes: Vec<u8>) -> object_store::Result<()> {
+        let new = self.set_aside(bytes).await?;
+        self.name(new, to).await
+    }
+
+    /// Writes `bytes` under a name of their own, for [`Self::name`].
+    async fn set_aside(&self, bytes: Vec<u8>) -> object_store::Result<ObjectPath> {
         let new = ObjectPath::from_iter([NEW, &uuid::Uuid::new_v4().to_string()]);
         self.store.put(&new, PutPayload::from(bytes)).await?;
+        Ok(new)
+    }
+
+    /// Gives what was set aside at `new` the name `to`.
+    async fn name(&self, new: ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
         let renamed = self.store.rename(&new, to).await;
         if renamed.is_err() {
             let _ = self.store.delete(&new).await;
@@ -205,16 +229,80 @@ impl StageStore {
             digest,
         };
         let (data, meta) = (path(DATA, key)?, path(META, key)?);
-        futures::executor::block_on(async {
-            // The file is listed once its metadata is there, so the bytes go first.
-            self.write(&data, bytes)
+        // Both are written before the lock is taken: under it there is then
+        // little left that can fail.
+        let (new_data, new_meta) = futures::executor::block_on(async {
+            let new_data = self
+                .set_aside(bytes)
                 .await
                 .map_err(|e| stage_error("put", e))?;
-            self.write(&meta, sidecar(&file).into_bytes())
+            match self.set_aside(sidecar(&file).into_bytes()).await {
+                Ok(new_meta) => Ok((new_data, new_meta)),
+                Err(e) => {
+                    let _ = self.store.delete(&new_data).await;
+                    Err(stage_error("put metadata", e))
+                }
+            }
+        })?;
+        let _swap = self
+            .swapping
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        futures::executor::block_on(async {
+            let done = self.swap((new_data.clone(), &data), (new_meta.clone(), &meta));
+            let done = done.await;
+            if done.is_err() {
+                for new in [new_data, new_meta] {
+                    let _ = self.store.delete(&new).await;
+                }
+            }
+            done.map(|()| file)
+        })
+    }
+
+    /// Gives the bytes and the metadata that were set aside their names.
+    ///
+    /// The metadata of a file that they replace goes first: a server that
+    /// stops in between leaves no file, not new bytes with the old size and
+    /// MD5. Call it with the lock held to write.
+    async fn swap(
+        &self,
+        (new_data, data): (ObjectPath, &ObjectPath),
+        (new_meta, meta): (ObjectPath, &ObjectPath),
+    ) -> SfResult<()> {
+        let old = match self.store.get(meta).await {
+            Ok(found) => Some(
+                found
+                    .bytes()
+                    .await
+                    .map_err(|e| stage_error("put metadata", e))?,
+            ),
+            Err(object_store::Error::NotFound { .. }) => None,
+            Err(e) => return Err(stage_error("put metadata", e)),
+        };
+        if old.is_some() {
+            self.store
+                .delete(meta)
                 .await
                 .map_err(|e| stage_error("put metadata", e))?;
-            Ok(file)
-        })
+        }
+        if let Err(e) = self.name(new_data, data).await {
+            // The old bytes are still there, and so is the old file.
+            if let Some(old) = old {
+                let _ = self.write(meta, old.to_vec()).await;
+            }
+            return Err(stage_error("put", e));
+        }
+        #[cfg(test)]
+        if self.cut.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(stage_error("put metadata", "cut"));
+        }
+        if let Err(e) = self.name(new_meta, meta).await {
+            // The old file is gone by now, and the new one isn't listed.
+            let _ = self.store.delete(data).await;
+            return Err(stage_error("put metadata", e));
+        }
+        Ok(())
     }
 
     /// The file `key`, if there is one.
@@ -222,6 +310,12 @@ impl StageStore {
     /// # Errors
     /// For an invalid key, or when the object store fails.
     pub fn head(&self, key: &str) -> SfResult<Option<StagedFile>> {
+        let _swap = self.swapping.read().unwrap_or_else(PoisonError::into_inner);
+        self.look(key)
+    }
+
+    /// [`Self::head`] for a caller that holds the lock.
+    fn look(&self, key: &str) -> SfResult<Option<StagedFile>> {
         let meta = path(META, key)?;
         futures::executor::block_on(async {
             let found = match self.store.get(&meta).await {
@@ -289,6 +383,7 @@ impl StageStore {
     /// For an invalid root, or when the object store fails.
     pub fn list(&self, root: &str) -> SfResult<Vec<StagedFile>> {
         let prefix = directory(META, root)?;
+        let _swap = self.swapping.read().unwrap_or_else(PoisonError::into_inner);
         futures::executor::block_on(async {
             let found: Vec<_> = self
                 .store
@@ -322,8 +417,16 @@ impl StageStore {
         if from == to {
             return Ok(());
         }
-        for mut file in self.list(from)? {
-            let old = file.key.clone();
+        for listed in self.list(from)? {
+            let old = listed.key;
+            let _swap = self
+                .swapping
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            // It can have been replaced or removed since it was listed.
+            let Some(mut file) = self.look(&old)? else {
+                continue;
+            };
             let rest = old.get(from.len()..).unwrap_or_default();
             file.key = format!("{to}{rest}");
             let (data, new_data) = (path(DATA, &old)?, path(DATA, &file.key)?);
@@ -337,7 +440,7 @@ impl StageStore {
                     .await
                     .map_err(|e| stage_error("rename metadata", e))
             })?;
-            self.remove(&old)?;
+            self.delete(&old)?;
         }
         Ok(())
     }
@@ -347,6 +450,15 @@ impl StageStore {
     /// # Errors
     /// For an invalid key, or when the object store fails.
     pub fn remove(&self, key: &str) -> SfResult<()> {
+        let _swap = self
+            .swapping
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.delete(key)
+    }
+
+    /// [`Self::remove`] for a caller that holds the lock.
+    fn delete(&self, key: &str) -> SfResult<()> {
         let (data, meta) = (path(DATA, key)?, path(META, key)?);
         futures::executor::block_on(async {
             for object in [meta, data] {
@@ -480,6 +592,26 @@ pub fn write_parquet(batch: &RecordBatch) -> SfResult<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::PartitionStore;
+
+    #[test]
+    fn a_put_that_is_cut_leaves_no_file_with_the_bytes_of_another() {
+        let store = StageStore::new(Arc::new(object_store::memory::InMemory::new()));
+        let at = Timestamp::from_micros(42);
+        store.put("s1/a.csv", b"1,2\n".to_vec(), None, at).unwrap();
+        store.cut.store(true, std::sync::atomic::Ordering::Relaxed);
+        store
+            .put("s1/a.csv", b"3,4,5\n".to_vec(), None, at)
+            .unwrap_err();
+        store.cut.store(false, std::sync::atomic::Ordering::Relaxed);
+        // Not there, and so it can be put again.
+        assert_eq!(store.head("s1/a.csv").unwrap(), None);
+        assert_eq!(store.list("s1").unwrap(), Vec::new());
+        let put = store
+            .put("s1/a.csv", b"3,4,5\n".to_vec(), None, at)
+            .unwrap();
+        assert_eq!(store.head("s1/a.csv").unwrap(), Some(put));
+        assert_eq!(store.read("s1/a.csv").unwrap(), b"3,4,5\n");
+    }
 
     fn check(store: &StageStore) {
         let at = Timestamp::from_micros(42);

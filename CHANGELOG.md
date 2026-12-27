@@ -1,5 +1,45 @@
 # Changelog
 
+## [0.17.0](https://github.com/yusukensanta/snowmock/compare/v0.16.0...v0.17.0) (2026-12-27)
+
+
+### Features
+
+* **catalog:** list materialized, dynamic and event tables in INFORMATION_SCHEMA.TABLES ([#1093](https://github.com/yusukensanta/snowmock/issues/1093)) ([4761272](https://github.com/yusukensanta/snowmock/commit/4761272f78ec42c928891958eca938afe3e079cc))
+* **exec:** compute a WITH query with new values once ([#1056](https://github.com/yusukensanta/snowmock/issues/1056)) ([aeca9a6](https://github.com/yusukensanta/snowmock/commit/aeca9a68378f38880b4322fcb6e940f4e7df65e2))
+* **exec:** load staged files compressed with zstd, bz2, brotli and deflate ([#1064](https://github.com/yusukensanta/snowmock/issues/1064)) ([2242f49](https://github.com/yusukensanta/snowmock/commit/2242f493f6a607e0fd3c5406529d357e45927aa2))
+* **server:** stop on SIGTERM without waiting for slow statements ([#1072](https://github.com/yusukensanta/snowmock/issues/1072)) ([48aebd0](https://github.com/yusukensanta/snowmock/commit/48aebd08645a007fc9bc891e34d93e0b36236b2d))
+* **service:** 002057 and 002334 for a view whose table changed ([#1073](https://github.com/yusukensanta/snowmock/issues/1073)) ([f59b41c](https://github.com/yusukensanta/snowmock/commit/f59b41c2379c6cb203fd6a00434fdd644e8cb23b))
+* **service:** clone tasks, streams and tags with their schema ([#1062](https://github.com/yusukensanta/snowmock/issues/1062)) ([da8a3ea](https://github.com/yusukensanta/snowmock/commit/da8a3ea6a4943df8b41fbde4485b810ecec79dfa))
+* **service:** COPY takes a file format by its name alone ([#1078](https://github.com/yusukensanta/snowmock/issues/1078)) ([877a6d2](https://github.com/yusukensanta/snowmock/commit/877a6d2970a0f5a0a737bc652d3f5add858c166c))
+* **service:** CURRENT_SCHEMAS with a schema name that needs quotes ([#1074](https://github.com/yusukensanta/snowmock/issues/1074)) ([f7c7cb3](https://github.com/yusukensanta/snowmock/commit/f7c7cb3ec38fe0903cad65b97bac44957d8bef89))
+* **service:** keep CHANGE_TRACKING and ENABLE_SCHEMA_EVOLUTION of a table ([#1085](https://github.com/yusukensanta/snowmock/issues/1085)) ([40eab65](https://github.com/yusukensanta/snowmock/commit/40eab65469ce950779d09710b973a48035f64d76))
+* **sql:** {*} as OBJECT_CONSTRUCT(*) ([#1059](https://github.com/yusukensanta/snowmock/issues/1059)) ([8f06603](https://github.com/yusukensanta/snowmock/commit/8f066034b752f76fabae89608481c579d9e8e16c))
+* **sql:** TABLE(GETNEXTVAL) as the source of a MERGE that only changes rows ([#1060](https://github.com/yusukensanta/snowmock/issues/1060)) ([431e791](https://github.com/yusukensanta/snowmock/commit/431e79121f1346dcf054591cc1427ea8db44f83f))
+
+
+### Bug Fixes
+
+* **exec:** || of numbers, dates and times is one call and has the limit ([#1067](https://github.com/yusukensanta/snowmock/issues/1067)) ([40b7358](https://github.com/yusukensanta/snowmock/commit/40b73585fd3c1d91a0dcc12d39859ab463d36da1))
+* **exec:** a LATERAL reads an outer column in a subquery of its FROM or in a CTE ([#1047](https://github.com/yusukensanta/snowmock/issues/1047)) ([7c5767a](https://github.com/yusukensanta/snowmock/commit/7c5767a18f83706eedb93531dd290d62f88be023))
+* **exec:** a short column list after an alias renames the first columns ([#1080](https://github.com/yusukensanta/snowmock/issues/1080)) ([b3a1a6d](https://github.com/yusukensanta/snowmock/commit/b3a1a6d8327be162a7cd213c0284668af8a75629))
+* **exec:** GREATEST and LEAST with a written NULL convert no text ([#1090](https://github.com/yusukensanta/snowmock/issues/1090)) ([3bfd902](https://github.com/yusukensanta/snowmock/commit/3bfd90226e69bbbd9380bc73791e788e372d63b9))
+* **exec:** refuse a computed ROUND or TRUNC place that is too far ([#1095](https://github.com/yusukensanta/snowmock/issues/1095)) ([1f8cf61](https://github.com/yusukensanta/snowmock/commit/1f8cf61b82f58a60b933c1ed95ea89e11393e50d))
+* **service:** a variable in FROM TABLE(:t) that holds no name fails as on Snowflake ([#1075](https://github.com/yusukensanta/snowmock/issues/1075)) ([9027627](https://github.com/yusukensanta/snowmock/commit/9027627e59417b57fae6489809de24941ba2a1d2))
+* **service:** a variable of a block is no argument of a procedure in a FROM ([#1057](https://github.com/yusukensanta/snowmock/issues/1057)) ([dfc4f41](https://github.com/yusukensanta/snowmock/commit/dfc4f41ae014c2c9eb1ad37b664ffe2a3a5c3f4d))
+* **service:** commit a table's rows and its load history together ([#1092](https://github.com/yusukensanta/snowmock/issues/1092)) ([160be33](https://github.com/yusukensanta/snowmock/commit/160be335c65e1ceec819f1a9780229c6834579a1))
+* **service:** leave temporary objects out of CREATE SCHEMA and DATABASE CLONE ([#1051](https://github.com/yusukensanta/snowmock/issues/1051)) ([acb0307](https://github.com/yusukensanta/snowmock/commit/acb0307c94a940c7ac8e8e43c887ceb7d7678ec9))
+* **sql:** a BEGIN … END body without $$ is not split at its semicolons ([#1054](https://github.com/yusukensanta/snowmock/issues/1054)) ([3e13916](https://github.com/yusukensanta/snowmock/commit/3e139162de8717e14d0ec9f076afe958c2a9d3ad))
+* **sql:** sort a SELECT DISTINCT by an expression of what it selects ([#1065](https://github.com/yusukensanta/snowmock/issues/1065)) ([94dc482](https://github.com/yusukensanta/snowmock/commit/94dc482f0df6e44ceb9319d05bbffa799cd7db4d))
+
+
+### Performance Improvements
+
+* **exec:** no join by a key of few values first where the engine has a better order ([#1077](https://github.com/yusukensanta/snowmock/issues/1077)) ([e6f2399](https://github.com/yusukensanta/snowmock/commit/e6f2399c87838d90e90b2904f6dfe0dbff17454a))
+* **exec:** plan a long chain of arithmetic as one call ([#1055](https://github.com/yusukensanta/snowmock/issues/1055)) ([a367311](https://github.com/yusukensanta/snowmock/commit/a367311c297c1b857e4a6bd4815b5e1080b09045))
+* **exec:** plan a long chain of FLOATs as one call ([#1061](https://github.com/yusukensanta/snowmock/issues/1061)) ([149627e](https://github.com/yusukensanta/snowmock/commit/149627e1f91fc517e130437d13618708fb1712ea))
+* **service:** remember that a view still gives its columns ([#1097](https://github.com/yusukensanta/snowmock/issues/1097)) ([ce22e49](https://github.com/yusukensanta/snowmock/commit/ce22e4956341e297cbc3fd298a0e044c3b54e7cf))
+
 ## [0.16.0](https://github.com/yusukensanta/snowmock/compare/v0.15.0...v0.16.0) (2026-12-27)
 
 

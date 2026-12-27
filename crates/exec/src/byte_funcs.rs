@@ -339,9 +339,11 @@ fn parts(rows: usize, part: usize, bytes: impl Fn(usize) -> usize) -> Vec<Range<
 }
 
 pub(crate) fn too_much(what: &str) -> DataFusionError {
-    DataFusionError::External(Box::new(SfError::not_supported(format!(
-        "a batch of rows with more than 2 GB of {what}"
-    ))))
+    DataFusionError::External(Box::new(more_than_2_gb(what)))
+}
+
+pub(crate) fn more_than_2_gb(what: &str) -> SfError {
+    SfError::not_supported(format!("a batch of rows with more than 2 GB of {what}"))
 }
 
 /// `n` as a number of bytes; none for a negative one.

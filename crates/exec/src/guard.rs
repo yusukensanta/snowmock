@@ -1403,12 +1403,13 @@ const TEXT: [&str; 32] = [
 ];
 
 /// Functions of numbers that fail only at the end of a type's range.
-const EDGE: [&str; 15] = [
+const EDGE: [&str; 16] = [
     "snowmock_add",
     "snowmock_subtract",
     "snowmock_multiply",
     "snowmock_ceil_step",
     "snowmock_floor_step",
+    "snowmock_places",
     "snowmock_int_arg",
     "snowmock_int32_arg",
     "snowmock_int64_arg",

@@ -50,7 +50,7 @@
 //!
 //! `REPEAT` with a count that isn't whole makes a result as long as the count
 //! times the string's length, rounded half up (recorded on Snowflake, #237):
-//! the engine repeats to the next whole count and [`cut_rows`] cuts the result.
+//! [`repeat_to`] builds it, as the engine repeats only whole counts.
 //! A `ROUND` or `TRUNC` scale of -38 or below fails with `100050`
 //! ([`Range::Scale`]).
 //!
@@ -63,10 +63,13 @@
 
 use crate::typing::TypeOf as _;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
+use crate::args::Texts;
+use crate::byte_funcs;
 use crate::cast::numeric_not_recognized;
-use arrow::array::{Array, ArrayRef, AsArray, Float64Array, Int64Array};
+use arrow::array::{Array, ArrayRef, AsArray, Float64Array, Int64Array, StringBuilder};
 use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Float64Type};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
@@ -869,8 +872,6 @@ impl ScalarUDFImpl for ReadOnce {
 
     fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let rows = args.number_rows;
-        // For `REPEAT`: the length each row's result is cut to.
-        let mut cut = None;
         match self.step {
             Step::SubstrStart => {
                 if let [string, position, ..] = args.args.as_mut_slice() {
@@ -879,21 +880,22 @@ impl ScalarUDFImpl for ReadOnce {
             }
             Step::ResultLength(grow) => check_result_length(grow, &args.args, rows)?,
             Step::Repeat => {
+                let ty = args.return_field.data_type().clone();
                 let nullable = args.arg_fields.iter().any(|f| f.is_nullable());
                 if let [string, count, ..] = args.args.as_mut_slice() {
                     let (counts, limits) = repeat_counts(string, count, nullable, rows)?;
                     *count = counts;
-                    cut = limits;
+                    if let Some(limits) = limits
+                        && let Some(result) = repeat_to(string, count, &limits, rows, &ty)?
+                    {
+                        return Ok(result);
+                    }
                 }
                 args.arg_fields = repeat_fields(&args.arg_fields);
                 check_result_length(Grow::Repeat, &args.args, rows)?;
             }
         }
-        let result = self.inner.invoke_with_args(args)?;
-        match cut {
-            Some(limits) => cut_rows(&result, &limits, rows),
-            None => Ok(result),
-        }
+        self.inner.invoke_with_args(args)
     }
 }
 
@@ -984,8 +986,8 @@ fn repeat_counts(
             }
         })
         .collect::<Result<Int64Array>>()?;
-    // A count that isn't whole makes the engine repeat to the next whole
-    // count, and the result is cut to the length asked for.
+    // A count that isn't whole becomes the next whole one, with the length that is
+    // asked for.
     let out: Int64Array = out
         .iter()
         .zip(&fractions)
@@ -1074,34 +1076,76 @@ fn fractional_counts(count: &ArrayRef, chars: &[Option<usize>]) -> Vec<Option<(i
     }
 }
 
-/// `result`'s rows cut to the lengths in `limits` (characters), where there
-/// is one. A result that isn't text is left as it is.
-fn cut_rows(
-    result: &ColumnarValue,
+/// `string` repeated `counts` times, each row cut to its length in `limits` (characters)
+/// if it has one. `None` if it isn't text. The engine would build the whole repeats first,
+/// which can be more than a batch holds, or than a string can have, although what is
+/// left of them isn't (#497). `ty` is the type of the result.
+fn repeat_to(
+    string: &ColumnarValue,
+    counts: &ColumnarValue,
     limits: &[Option<usize>],
     rows: usize,
-) -> Result<ColumnarValue> {
-    let array = result.to_array(rows)?;
-    let ty = array.data_type().clone();
-    if !is_text(&ty) {
-        return Ok(result.clone());
+    ty: &DataType,
+) -> Result<Option<ColumnarValue>> {
+    if !is_text(&string.data_type()) || !is_text(ty) || counts.data_type() != DataType::Int64 {
+        return Ok(None);
     }
-    let texts = arrow::compute::cast(&array, &DataType::Utf8)?;
-    let cut: arrow::array::StringArray = texts
-        .as_string::<i32>()
-        .iter()
-        .zip(limits)
-        .map(|(t, limit)| match (t, limit) {
-            (Some(t), Some(limit)) => Some(t.chars().take(*limit).collect::<String>()),
-            (t, _) => t.map(str::to_string),
-        })
-        .collect();
-    let out = arrow::compute::cast(&cut, &ty)?;
-    Ok(if matches!(result, ColumnarValue::Scalar(_)) {
+    let is_scalar = matches!(
+        (string, counts),
+        (ColumnarValue::Scalar(_), ColumnarValue::Scalar(_))
+    );
+    let texts = Texts::new(string)?;
+    // A constant is counted once.
+    let Some(lengths) = row_lengths(string, rows)? else {
+        return Ok(None);
+    };
+    let counts = counts.to_array(rows)?;
+    let counts = counts.as_primitive::<arrow::datatypes::Int64Type>();
+    // Each row's whole repeats, and the bytes of the one that is cut.
+    let mut parts = Vec::with_capacity(rows);
+    let mut bytes = 0_usize;
+    for (row, limit) in limits.iter().enumerate() {
+        let (Some(text), false) = (texts.get(row), counts.is_null(row)) else {
+            parts.push(None);
+            continue;
+        };
+        let (mut whole, mut rest) = (usize::try_from(counts.value(row)).unwrap_or(0), 0);
+        let chars = lengths[row].unwrap_or(0);
+        if let Some(limit) = limit.filter(|_| chars > 0) {
+            result_length(Grow::Repeat, limit, 1)?;
+            whole = limit / chars;
+            rest = limit % chars;
+            // Not all characters have one byte.
+            if chars < text.len() {
+                rest = text.char_indices().nth(rest).map_or(0, |(at, _)| at);
+            }
+        } else {
+            result_length(Grow::Repeat, chars, counts.value(row))?;
+        }
+        bytes = bytes.saturating_add(text.len().saturating_mul(whole).saturating_add(rest));
+        parts.push(Some((text, whole, rest)));
+    }
+    if i32::try_from(bytes).is_err() {
+        return Err(byte_funcs::too_much("text"));
+    }
+    let mut out = StringBuilder::with_capacity(rows, bytes);
+    for part in parts {
+        let Some((text, whole, rest)) = part else {
+            out.append_null();
+            continue;
+        };
+        for _ in 0..if text.is_empty() { 0 } else { whole } {
+            out.write_str(text)
+                .map_err(|e| DataFusionError::Internal(e.to_string()))?;
+        }
+        out.append_value(&text[..rest]);
+    }
+    let out = arrow::compute::cast(&out.finish(), ty)?;
+    Ok(Some(if is_scalar {
         ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?)
     } else {
         ColumnarValue::Array(out)
-    })
+    }))
 }
 
 /// The most digits of a `NUMBER`.

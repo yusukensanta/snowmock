@@ -171,6 +171,15 @@ pub(crate) fn plan(
             DataType::Decimal128(input.0, i8::try_from(input.1).unwrap_or(0)),
         ));
     }
+    // The check computes the place too, so one that changes each time, such as
+    // of a sequence, goes unchecked.
+    if scale == Scale::Variable
+        && let Some(k) = args.get(1).filter(|k| !k.is_volatile()).cloned()
+    {
+        let checked = vec![args[0].clone(), k, lit(i64::from(p))];
+        let places = crate::null_args::wrap(Arc::new(crate::decimal_step::places()));
+        args[0] = places.call(checked);
+    }
     Ok(Some(Expr::Cast(Cast::new(
         Box::new(Expr::ScalarFunction(ScalarFunction::new_udf(
             func.clone(),

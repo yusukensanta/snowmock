@@ -16,8 +16,10 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, Decimal128Array};
+use datafusion::arrow::compute;
 use datafusion::arrow::datatypes::DataType;
-use datafusion::common::cast::as_decimal128_array;
+use datafusion::common::cast::{as_decimal128_array, as_int64_array};
+use datafusion::common::internal_err;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
@@ -114,6 +116,64 @@ impl ScalarUDFImpl for DecimalStep {
         }
         let array = Decimal128Array::from(out).with_precision_and_scale(precision, scale)?;
         Ok(ColumnarValue::Array(Arc::new(array)))
+    }
+}
+
+/// `snowmock_places(x, k, p)`: the decimal `x`, or `100050` where `ROUND` or
+/// `TRUNC` can't cut it at `k` places. As with `CEIL`, a place that isn't a
+/// literal can't have a unit of more than `p` digits, `p` being those of the
+/// result (recorded 2026-12-27, #251).
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Places {
+    signature: Signature,
+}
+
+/// [`Places`], for the planner.
+pub(crate) fn places() -> ScalarUDF {
+    ScalarUDF::from(Places {
+        signature: Signature::any(3, Volatility::Immutable),
+    })
+}
+
+impl ScalarUDFImpl for Places {
+    fn name(&self) -> &'static str {
+        "snowmock_places"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        let Some(x) = types.first() else {
+            return internal_err!("snowmock_places takes three arguments");
+        };
+        Ok(x.clone())
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let [x, k, precision] = args.args.as_slice() else {
+            return internal_err!("snowmock_places takes three arguments");
+        };
+        let x = x.to_array(args.number_rows)?;
+        let DataType::Decimal128(_, scale) = *x.data_type() else {
+            return internal_err!("snowmock_places takes a decimal");
+        };
+        let k = compute::cast(&k.to_array(args.number_rows)?, &DataType::Int64)?;
+        let k = as_int64_array(&k)?;
+        let precision = precision.to_array(1)?;
+        let precision = i128::from(as_int64_array(&precision)?.value(0));
+        for row in 0..x.len() {
+            if x.is_null(row) || k.is_null(row) {
+                continue;
+            }
+            let places = i128::from(k.value(row));
+            if i128::from(scale) - places > precision {
+                let failure = Failure::ScaleTooLarge(places);
+                return Err(error(&failure, 0, scale));
+            }
+        }
+        Ok(ColumnarValue::Array(x))
     }
 }
 
