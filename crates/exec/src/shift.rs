@@ -38,6 +38,7 @@ use datafusion::logical_expr::{
 };
 use datafusion::physical_expr::PhysicalExpr;
 
+use crate::iff;
 use crate::widths::{self, Rule, Width};
 
 /// The start of the name that the shift without its default has.
@@ -118,6 +119,27 @@ impl WindowUDFImpl for Shift {
 /// The types that `LAG` and `LEAD` read their value and their default as.
 fn common_types(value: &DataType, default: &DataType) -> (DataType, DataType) {
     let as_they_are = (value.clone(), default.clone());
+    // What a conditional of the two is (recorded, #942), which
+    // [`crate::typed_texts`] then converts them to.
+    if value.is_string() {
+        match default {
+            // A text counts as a `NUMBER(18,5)`.
+            ty if ty.is_floating() => return (DataType::Float64, DataType::Float64),
+            DataType::Decimal128(precision, scale) => {
+                let scale = u8::try_from(*scale).unwrap_or(0);
+                let (precision, scale) = iff::common((18, 5), (*precision, scale));
+                let both = DataType::Decimal128(precision, i8::try_from(scale).unwrap_or(0));
+                return (both.clone(), both);
+            }
+            DataType::Date32 | DataType::Time64(_) | DataType::Timestamp(_, None) => {
+                return (default.clone(), default.clone());
+            }
+            _ => {}
+        }
+    }
+    if value.is_numeric() && *default == DataType::Boolean {
+        return (DataType::Boolean, DataType::Boolean);
+    }
     if value == default || !default.is_numeric() {
         return as_they_are;
     }
