@@ -1641,7 +1641,12 @@ mod tests {
         let mut bz2 = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
         bz2.write_all(plain).unwrap();
         let mut br = Vec::new();
-        brotli::BrotliCompress(&mut &plain[..], &mut br, &brotli::enc::BrotliEncoderParams::default()).unwrap();
+        brotli::BrotliCompress(
+            &mut &plain[..],
+            &mut br,
+            &brotli::enc::BrotliEncoderParams::default(),
+        )
+        .unwrap();
         let level = flate2::Compression::default();
         let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), level);
         zlib.write_all(plain).unwrap();
@@ -1679,6 +1684,37 @@ mod tests {
     }
 
     #[test]
+    fn a_truncated_or_damaged_file_is_an_error_and_no_panic() {
+        // Long enough that a compressor writes more than a header.
+        let plain: String = (0..500).map(|i| format!("{i},name {i}\n")).collect();
+        let mut bz2 = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+        bz2.write_all(plain.as_bytes()).unwrap();
+        let mut zstd = zstd::stream::write::Encoder::new(Vec::new(), 0).unwrap();
+        zstd.include_checksum(true).unwrap();
+        zstd.write_all(plain.as_bytes()).unwrap();
+        for (compression, bytes) in [
+            (Compression::Bz2, bz2.finish().unwrap()),
+            (Compression::Zstd, zstd.finish().unwrap()),
+        ] {
+            for named in [compression, Compression::Auto] {
+                // Cut anywhere behind the bytes that `AUTO` knows it by.
+                for length in 10..bytes.len() {
+                    let got = text("a", bytes[..length].to_vec(), named);
+                    assert_eq!(got.map_err(|e| e.code), Err("100079".into()), "{length}");
+                }
+            }
+            for at in 0..bytes.len() {
+                let mut damaged = bytes.clone();
+                damaged[at] ^= 0x55;
+                // A few bytes of a header say nothing about the content.
+                if let Ok(read) = text("a", damaged, compression) {
+                    assert_eq!(read, plain, "{compression:?}, byte {at}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn nothing_after_a_compressed_stream_is_dropped() {
         for (compression, bytes, name) in compressed() {
             // A second stream: read as a part of the file, or refused.
@@ -1697,7 +1733,11 @@ mod tests {
             for first in ['3', '5', '7', '9', ';', '=', '?'] {
                 let plain = format!("{first},plain\n").into_bytes();
                 let got = text("a", plain, compression);
-                assert_eq!(got.map_err(|e| e.code), Err("100079".into()), "{name} {first}");
+                assert_eq!(
+                    got.map_err(|e| e.code),
+                    Err("100079".into()),
+                    "{name} {first}"
+                );
             }
         }
     }
