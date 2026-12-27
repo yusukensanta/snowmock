@@ -180,6 +180,13 @@ fn a_correlated_exists_or_in_with_a_limit_is_refused() {
         assert_eq!(error.as_deref(), Some("002031"), "{sql}");
     }
     // `a` has the ids 1 and 2, `b` rows for 1 only.
+    for sql in [
+        "create view v as select id, y, sum(y) over () s from b",
+        "create view vr as select id, y, row_number() over (order by y) r from b",
+    ] {
+        assert!(svc.execute(&token, sql).is_ok(), "{sql}");
+    }
+    let windowed = "(select id, y, sum(y) over () s from b";
     for (sql, expected) in [
         (exists("select 1 from b limit 1"), "1, 2"),
         (exists(&format!("select 1 {eq}")), "1"),
@@ -191,6 +198,26 @@ fn a_correlated_exists_or_in_with_a_limit_is_refused() {
             "1",
         ),
         (exists(&format!("select sum(y) over () {eq}")), "1"),
+        (exists("select 1 from v where v.id = a.id"), "1"),
+        (exists("select 1 from v where v.id = a.id and v.s > 0"), "1"),
+        (
+            exists("select 1 from vr where vr.id = a.id and vr.r > 1"),
+            "1",
+        ),
+        (
+            exists(&format!("select 1 from {windowed}) t where t.id = a.id")),
+            "1",
+        ),
+        (
+            exists(&format!("select 1 from {windowed}) t where a.x > 0")),
+            "1, 2",
+        ),
+        (
+            exists(&format!(
+                "select 1 from {windowed} where b.id = a.id) t where t.y > 0"
+            )),
+            "1",
+        ),
         (
             exists("select 1 from (select id from b limit 5) t where t.id = a.id"),
             "1",

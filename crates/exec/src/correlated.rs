@@ -233,7 +233,10 @@ fn refuses(query: &Subquery, exists: bool) -> bool {
                 !matches!(limit.get_fetch_type(), Ok(FetchType::Literal(Some(0)))) && reads(node)
             }
             // `QUALIFY`, or the same over a derived table.
-            LogicalPlan::Filter(filter) => exists && is_window(&filter.input) && reads(node),
+            LogicalPlan::Filter(filter) => {
+                let columns = filter.predicate.column_refs().into_iter().cloned();
+                exists && filters_a_window(&filter.input, columns.collect())
+            }
             _ => false,
         })
     });
@@ -253,13 +256,31 @@ fn refuses(query: &Subquery, exists: bool) -> bool {
     }
 }
 
-/// Whether the rows of `plan` are those of a window function.
-fn is_window(plan: &LogicalPlan) -> bool {
+/// Whether one of the `columns` of `plan` is the result of a window function over rows
+/// that read the outer row. A filter on another column runs on Snowflake, and so does one
+/// where only a condition above the window reads the outer row.
+fn filters_a_window(plan: &LogicalPlan, columns: Vec<Column>) -> bool {
+    let index = |c: &Column| plan.schema().maybe_index_of_column(c);
     match plan {
-        LogicalPlan::Window(_) => true,
-        LogicalPlan::Projection(p) => is_window(&p.input),
-        LogicalPlan::Sort(s) => is_window(&s.input),
-        LogicalPlan::SubqueryAlias(a) => is_window(&a.input),
+        LogicalPlan::Window(window) => {
+            let input = window.input.schema();
+            let computed = columns.iter().any(|c| !input.has_column(c));
+            computed
+                && plan
+                    .exists(|node| Ok(node.contains_outer_reference()))
+                    .unwrap_or(false)
+        }
+        LogicalPlan::Projection(p) => {
+            let exprs = columns.iter().filter_map(|c| p.expr.get(index(c)?));
+            let read = exprs.flat_map(|e| e.column_refs().into_iter().cloned());
+            filters_a_window(&p.input, read.collect())
+        }
+        LogicalPlan::SubqueryAlias(a) => {
+            let inner = a.input.schema().columns();
+            let read = columns.iter().filter_map(|c| inner.get(index(c)?).cloned());
+            filters_a_window(&a.input, read.collect())
+        }
+        LogicalPlan::Sort(sort) => filters_a_window(&sort.input, columns),
         _ => false,
     }
 }
