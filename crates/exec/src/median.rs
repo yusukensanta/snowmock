@@ -142,7 +142,7 @@ impl AggregateUDFImpl for Median {
         }
         let types: Vec<_> = arg_fields.iter().map(|f| f.data_type().clone()).collect();
         let ty = self.return_type(&types)?;
-        Ok(Arc::new(Field::new(self.name(), ty, self.is_nullable())))
+        Ok(Arc::new(Field::new(self.name(), ty, true)))
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
