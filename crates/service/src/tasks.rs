@@ -61,6 +61,34 @@ impl CatalogExec<'_> {
         Ok(())
     }
 
+    /// Takes `gone`, a task that was dropped, from the predecessors of those
+    /// that came after it (recorded 2026-12-27). One whose definition isn't
+    /// read keeps its text.
+    pub(crate) fn cut_task(&self, gone: &ObjectKey) -> SfResult<()> {
+        let name = full_name(gone);
+        let tasks =
+            self.store
+                .objects(&gone.kind, gone.database.as_deref(), gone.schema.as_deref())?;
+        for mut task in tasks {
+            let Ok(mut after) = after_of(&task) else {
+                continue;
+            };
+            let definition = task.definition.as_deref().unwrap_or_default();
+            let Ok(mut clauses) = task_clauses(definition) else {
+                continue;
+            };
+            if !after.contains(&name) {
+                continue;
+            }
+            after.retain(|other| *other != name);
+            set_after(&mut task, &mut clauses, after);
+            task.definition = Some(clauses.text());
+            let key = task.key.clone();
+            self.store.update_object(&key, task)?;
+        }
+        Ok(())
+    }
+
     /// The tasks that `named` names. All of them have to exist, before anything
     /// else is checked.
     fn predecessors(&self, task: &ObjectKey, named: &[ObjName]) -> SfResult<Vec<ObjectKey>> {
@@ -83,6 +111,23 @@ impl CatalogExec<'_> {
                 Ok(key)
             })
             .collect()
+    }
+}
+
+/// Takes every predecessor from a task that moves from `old` to another schema,
+/// where they can't be. One whose definition isn't read keeps its text.
+pub(crate) fn leave_predecessors(old: &ObjectKey, task: &mut CatalogObject) {
+    let place = |k: &ObjectKey| (k.database.clone(), k.schema.clone());
+    if old.kind != "TASK" || place(&task.key) == place(old) {
+        return;
+    }
+    let definition = task.definition.as_deref().unwrap_or_default();
+    let (Ok(after), Ok(mut clauses)) = (after_of(task), task_clauses(definition)) else {
+        return;
+    };
+    if !after.is_empty() {
+        set_after(task, &mut clauses, Vec::new());
+        task.definition = Some(clauses.text());
     }
 }
 
