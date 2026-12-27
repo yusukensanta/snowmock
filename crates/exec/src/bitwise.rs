@@ -26,6 +26,7 @@ use datafusion::logical_expr::{
 use snowmock_core::SfError;
 
 use crate::args::{self, Texts};
+use crate::typing::IsBytes as _;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Op {
@@ -399,11 +400,11 @@ impl ScalarUDFImpl for Bits {
             return Err(failed(args::arity(&name, expected, got)));
         }
         let ty = |at: usize| args.arg_fields[at].data_type();
-        let binary = ty(0).is_binary() || (got > 1 && ty(1).is_binary());
-        let fits = |ty: &DataType| ty.is_binary() || *ty == DataType::Null;
+        let binary = ty(0).is_bytes() || (got > 1 && ty(1).is_bytes());
+        let fits = |ty: &DataType| ty.is_bytes() || *ty == DataType::Null;
         let takes = match self.op {
-            Op::Not => ty(0).is_binary() || is_number(ty(0)),
-            Op::Left | Op::Right => (ty(0).is_binary() || is_number(ty(0))) && is_number(ty(1)),
+            Op::Not => ty(0).is_bytes() || is_number(ty(0)),
+            Op::Left | Op::Right => (ty(0).is_bytes() || is_number(ty(0))) && is_number(ty(1)),
             _ if binary => {
                 fits(ty(0))
                     && fits(ty(1))
@@ -424,7 +425,7 @@ impl ScalarUDFImpl for Bits {
 
     fn invoke_with_args(&self, call: ScalarFunctionArgs) -> Result<ColumnarValue> {
         args::result(&call.args, call.number_rows, |rows| {
-            if call.return_field.data_type().is_binary() {
+            if call.return_field.data_type().is_bytes() {
                 self.binary(&call, rows)
             } else {
                 self.numbers(&call, rows)

@@ -286,6 +286,7 @@ These recorded behaviours are easy to get wrong, so each is listed here with the
   - A NULL condition takes the second branch; any other non-`BOOLEAN` condition fails with `001044`, even a typed `NULL`.
   - Only the branch taken is evaluated: `IFF(1 > 0, 1, 1/0)` doesn't fail.
 - **A cast to `VARCHAR` without a length** (`x::VARCHAR`, `x::STRING`) is `VARCHAR(134217728)`, and one to `BINARY` is `BINARY(67108864)`. Table columns declared without a length are `VARCHAR(16777216)` and `BINARY(8388608)` (#109).
+- **`UUID`** isn't supported: a column of the type is `002040`, a cast to it `SNOWMOCK-0001`, and there is no `TO_UUID`. `UUID_STRING()` gives text.
 - **Literal lengths** (#109): `'abc'` is `VARCHAR(3)`, `x'4142'` is `BINARY(2)`, an empty literal has length 1 and a bare `NULL` is `VARCHAR(0)`, in table queries too. Drivers see precision 0 for `TIME` and timestamp columns.
 - **String functions with very long results** (`LEFT`, `RIGHT`, `REVERSE`, `LPAD`, `RPAD`, `REPEAT`, `SUBSTR`) fail with `SNOWMOCK-0001` when one batch of rows has more than 2 GB of them (#489).
 - **Binary text formats** (#260): `TO_VARCHAR` and `TO_CHAR` of a binary value take no format, `HEX_ENCODE`, `BASE64_ENCODE` and `TO_BINARY` work, without a format by `BINARY_INPUT_FORMAT` ([casts](internals/casts.md)).
