@@ -1008,6 +1008,14 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
                 c.rest_text()
             }
         });
+        // A task's block has to begin and end, as a procedure's does.
+        if ty.name == "TASK"
+            && let Some(text) = &definition
+            && let Ok(clauses) = crate::stored::task_clauses(text)
+            && crate::calls::is_script(&clauses.body)
+        {
+            crate::script::check_body(&clauses.body)?;
+        }
         let create = Compiled::CreateObject {
             ty,
             name: obj,
@@ -2028,8 +2036,8 @@ fn with_text(mut compiled: Compiled, sql: &str) -> Compiled {
     compiled
 }
 
-/// Whether `tokens` are one `CREATE` of a function or procedure whose body is a block
-/// without quotes: `… AS BEGIN …; END`.
+/// Whether `tokens` are one `CREATE` of a function, procedure or task, or one
+/// `ALTER TASK`, whose body is a block without quotes: `… AS BEGIN …; END`.
 fn has_script(tokens: &[Token]) -> bool {
     let words = |tokens: &[Token]| -> Vec<String> {
         let first = tokens.iter().take_while(|t| **t != Token::SemiColon);
@@ -2041,10 +2049,14 @@ fn has_script(tokens: &[Token]) -> bool {
             .collect()
     };
     let head = words(tokens);
-    let creates = head.first().is_some_and(|word| word == "CREATE")
-        && (head.iter().take(6)).any(|word| word == "PROCEDURE" || word == "FUNCTION");
+    let takes_block = match head.first().map(String::as_str) {
+        Some("CREATE") => (head.iter().take(6))
+            .any(|word| matches!(word.as_str(), "PROCEDURE" | "FUNCTION" | "TASK")),
+        Some("ALTER") => head.get(1).is_some_and(|word| word == "TASK"),
+        _ => false,
+    };
     let ends = matches!(tokens.last(), Some(Token::Word(w)) if w.value.eq_ignore_ascii_case("END"));
-    creates
+    takes_block
         && ends
         && (head.windows(2))
             .any(|pair| pair[0] == "AS" && ["BEGIN", "DECLARE"].contains(&pair[1].as_str()))
