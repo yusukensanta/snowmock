@@ -231,6 +231,11 @@ const KINDS: &[Privileges] = &[
         more: &[],
     },
     Privileges {
+        kind: "FUNCTION",
+        all: &["APPLY COMMENT", "MONITOR", "USAGE"],
+        more: &[],
+    },
+    Privileges {
         kind: "ICEBERG TABLE",
         all: &[
             "APPLYBUDGET",
@@ -266,6 +271,11 @@ const KINDS: &[Privileges] = &[
     Privileges {
         kind: "PIPE",
         all: &["APPLY COMMENT", "APPLYBUDGET", "MONITOR", "OPERATE"],
+        more: &[],
+    },
+    Privileges {
+        kind: "PROCEDURE",
+        all: &["APPLY COMMENT", "MONITOR", "USAGE"],
         more: &[],
     },
     Privileges {

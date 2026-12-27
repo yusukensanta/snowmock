@@ -123,7 +123,7 @@ Tried with the prototype and a binary of main (its version is still 0.14.13; 0.1
 | Main reads the wide column of a file with a far value | an error for that query (`000013`, "Casting from FixedSizeBinary(16) to Timestamp(ns) not supported"), no wrong value |
 | Main reads other columns of that table, counts it, inserts into it or drops it | works |
 
-So no conversion is needed, and going back to an older version loses only the tables that have far values, until those rows are gone. The bounds in the catalog are text and stay the same. A bound that an older version can't read counts as unknown, which keeps the partition. A far timestamp in a `VARIANT` is, from reading the code, an error in an older version; that wasn't tried.
+So no conversion is needed, and going back to an older version loses only the columns that have far values, and `UPDATE`, `DELETE` and `MERGE` of their tables, until the values are gone. The older version itself can only truncate the table or drop it or the column. The bounds in the catalog are text and stay the same. A bound that an older version can't read counts as unknown, which keeps the partition. A far timestamp in a `VARIANT` is, from reading the code, an error in an older version; that wasn't tried.
 
 ### The main risk
 
