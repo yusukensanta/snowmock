@@ -399,6 +399,7 @@ fn early(condition: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
     let once = chains::as_written(condition.clone())?
         // Each step of a long chain fails by itself, whatever the operands after it are.
         .transform_data(arith_chains::as_nested)?
+        .transform_data(|e| arith_chains::without_casts(e, schema))?
         .data
         // A `DECODE` that evaluates its first argument once is copied as one
         // that repeats it, from the inside out, so that the comparisons with
