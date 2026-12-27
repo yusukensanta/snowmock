@@ -363,7 +363,9 @@ impl std::hash::Hash for Flatten {
 /// The function to register in every engine session.
 pub(super) fn function() -> ScalarUDF {
     ScalarUDF::from(Flatten {
-        signature: Signature::any(6, Volatility::Immutable),
+        // Not folded for a constant input: what nothing reads is left out first, by
+        // [`super::unread::LeaveOutUnread`].
+        signature: Signature::any(6, Volatility::Volatile),
         next: Arc::new(AtomicI64::new(1)),
     })
 }
