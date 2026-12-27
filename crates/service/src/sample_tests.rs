@@ -132,6 +132,22 @@ fn a_table_function_is_sampled() {
     ] {
         assert_eq!(count(&s, &from), want, "{from}");
     }
+    // Without a size, `sample` is a name, and `FLATTEN` still reads the table
+    // beside it.
+    table(&s, "create table w (w varchar, sample int)");
+    table(&s, "insert into w values ('a b', 1)");
+    for from in [
+        "w, table(flatten(split(w.w, ' '))) as sample",
+        "w, table(flatten(split(w.w, ' '))) where sample = 1",
+        "w, table(flatten(split(w.w, ' '))) as sample(a, b, c, d, e, g)",
+    ] {
+        assert_eq!(count(&s, from), 2, "{from}");
+    }
+    table(
+        &s,
+        &format!("delete from n using {split} f sample (100) where n.i = f.index"),
+    );
+    assert_eq!(count(&s, "n"), 997);
     check(
         &s,
         &format!("select f.value from {flat} f sample (100) where f.value < 3 order by 1"),

@@ -24,6 +24,7 @@ Recorded on Snowflake 2026-12-26 (#655) and 2026-12-27 (#767).
 - The rows, and the number of them for a percentage, aren't Snowflake's, also with a seed.
 - `SYSTEM` and `BLOCK` choose rows, not blocks: on a small table Snowflake often gives all rows or none.
 - `schema.table.column` of a sampled table is known only where it is the one table of the query: not with a join, a subquery or a set operation that reads another, or the same one again. Nor is a longer name than the table is written with.
+- A sample of `TABLE(...)` is read after `FROM`, `JOIN`, `USING` or a comma, not inside further parentheses or after `LATERAL`, and with a size that is a number or a variable.
 - A sampled `TABLE(...)` is a subquery here: `SYSTEM`, `BLOCK` or a seed fail with `002089`, `TABLE(GENERATOR(...))`, which has no columns, with `001080`, and a function that reads a column of another table is refused as it is in a subquery.
 - A `PIVOT` over `ANY` or a subquery of sampled rows is not supported.
 - A `MERGE` that inserts, with a subquery in `ON`, takes no sample in its source.

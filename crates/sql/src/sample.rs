@@ -398,6 +398,20 @@ pub(crate) fn wrap_table_functions(tokens: &mut Vec<TokenWithSpan>) {
         .collect();
     let token = |at: usize| shown.get(at).map(|at| &tokens[*at].token);
     let is_word = |at: usize, text: &str| token(at).is_some_and(|t| word(t, text));
+    // Whether a sample clause starts at `at`: `SAMPLE [method] (size`. Without
+    // the size, `sample` is a name, such as an alias or a column.
+    let clause = |at: usize| {
+        if !token(at).is_some_and(sampled) {
+            return false;
+        }
+        let methods = ["bernoulli", "row", "system", "block"];
+        let open = at + 1 + usize::from(methods.iter().any(|m| is_word(at + 1, m)));
+        token(open) == Some(&Token::LParen)
+            && matches!(
+                token(open + 1),
+                Some(Token::Number(..) | Token::Placeholder(_) | Token::Colon)
+            )
+    };
     // The `)` that closes the `(` at `open`.
     let closing = |open: usize| {
         let mut depth = 0_usize;
@@ -412,8 +426,7 @@ pub(crate) fn wrap_table_functions(tokens: &mut Vec<TokenWithSpan>) {
     };
     let mut places = Vec::new();
     for at in 1..shown.len() {
-        let listed = is_word(at - 1, "from")
-            || is_word(at - 1, "join")
+        let listed = ["from", "join", "using"].iter().any(|w| is_word(at - 1, w))
             || token(at - 1) == Some(&Token::Comma);
         if !(listed && is_word(at, "table") && token(at + 1) == Some(&Token::LParen)) {
             continue;
@@ -426,13 +439,13 @@ pub(crate) fn wrap_table_functions(tokens: &mut Vec<TokenWithSpan>) {
         if is_word(next, "as") {
             next += 1;
         }
-        if !token(next).is_some_and(sampled) && matches!(token(next), Some(Token::Word(_))) {
+        if !clause(next) && matches!(token(next), Some(Token::Word(_))) {
             next += 1;
             if token(next) == Some(&Token::LParen) {
                 next = closing(next).map_or(next, |end| end + 1);
             }
         }
-        if token(next).is_some_and(sampled) {
+        if clause(next) {
             places.push((shown[at], true));
             places.push((shown[end] + 1, false));
         }
