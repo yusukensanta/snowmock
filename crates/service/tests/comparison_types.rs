@@ -194,6 +194,16 @@ fn nvl_of_two_nulls_has_no_type() {
     ] {
         assert_eq!(run(sql).columns[0].ty, none, "{sql}");
     }
+    // The arguments still count.
+    let two = "(select * from values (1), (2))";
+    assert_eq!(
+        run(&format!("select nvl(max(null), null) from {two}"))
+            .rows
+            .len(),
+        1
+    );
+    let several = format!("select nvl((select null from {two}), null)");
+    assert!(service.execute(&token, &several).is_err());
     // As a boolean it took no other value.
     let out = run("select nvl(nvl(null, null), 'a'), ifnull(ifnull(null, null), 2)");
     assert_eq!(out.rows[0][0], snowmock_core::Value::text("a"));
