@@ -32,6 +32,7 @@ use snowmock_core::{Ident, SfError, SfResult, SfType};
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::tokenizer::{Location, Span, Token, Tokenizer};
 
+use crate::block_body::{block_end, body_start};
 use crate::names::ObjName;
 use crate::task::{self, TaskAlter};
 use crate::types::sf_type;
@@ -42,7 +43,7 @@ use crate::{
 use crate::{comment, grant, session, variable};
 
 /// Words that may sit between `CREATE [OR REPLACE]` and the object type.
-const MODIFIERS: &[&str] = &[
+pub(crate) const MODIFIERS: &[&str] = &[
     "SECURE",
     "TEMPORARY",
     "TEMP",
@@ -2042,30 +2043,34 @@ fn with_text(mut compiled: Compiled, sql: &str) -> Compiled {
     compiled
 }
 
-/// Whether `tokens` are one `CREATE` of a function, procedure or task, or one
-/// `ALTER TASK`, whose body is a block without quotes: `… AS BEGIN …; END`.
-fn has_script(tokens: &[Token]) -> bool {
-    let words = |tokens: &[Token]| -> Vec<String> {
-        let first = tokens.iter().take_while(|t| **t != Token::SemiColon);
-        first
-            .filter_map(|t| match t {
-                Token::Word(w) if w.quote_style.is_none() => Some(w.value.to_uppercase()),
-                _ => None,
-            })
-            .collect()
-    };
-    let head = words(tokens);
-    let takes_block = match head.first().map(String::as_str) {
-        Some("CREATE") => (head.iter().take(6))
-            .any(|word| matches!(word.as_str(), "PROCEDURE" | "FUNCTION" | "TASK")),
-        Some("ALTER") => head.get(1).is_some_and(|word| word == "TASK"),
-        _ => false,
-    };
+/// Whether the `;` in `tokens` are those of a body which is a block without quotes,
+/// in a `CREATE` of a function, procedure or task or in an `ALTER TASK`.
+///
+/// `Some(Err)` for a statement behind the block.
+fn has_script(tokens: &[Token]) -> Option<SfResult<()>> {
+    let tokens: Vec<&Token> = tokens
+        .iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_) | Token::EOF))
+        .collect();
+    let start = body_start(&tokens)?;
+    // A block that doesn't end, or has more behind it without a `;`, is read on if its
+    // last word is `END`: what checks the block says what is wrong with it.
     let ends = matches!(tokens.last(), Some(Token::Word(w)) if w.value.eq_ignore_ascii_case("END"));
-    takes_block
-        && ends
-        && (head.windows(2))
-            .any(|pair| pair[0] == "AS" && ["BEGIN", "DECLARE"].contains(&pair[1].as_str()))
+    let Some(end) = block_end(&tokens, start) else {
+        return ends.then_some(Ok(()));
+    };
+    match tokens.get(end + 1) {
+        None => Some(Ok(())),
+        Some(Token::SemiColon) => {
+            let behind = tokens[end + 1..].iter().any(|t| **t != Token::SemiColon);
+            Some(if behind {
+                Err(crate::script::two_statements())
+            } else {
+                Ok(())
+            })
+        }
+        Some(_) => ends.then_some(Ok(())),
+    }
 }
 
 pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
@@ -2082,8 +2087,10 @@ pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
         spans.pop();
     }
     // Several statements: let the main path report the count error.
-    if tokens.contains(&Token::SemiColon) && !has_script(&tokens) {
-        return None;
+    if tokens.contains(&Token::SemiColon)
+        && let Err(e) = has_script(&tokens)?
+    {
+        return Some(Err(e));
     }
     let mut c = Cursor::new(&tokens, &spans, sql);
     let verb = c.word_at(0)?;
