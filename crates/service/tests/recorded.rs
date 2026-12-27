@@ -279,6 +279,7 @@ macro_rules! recorded {
 
 recorded! {
     mixed_conditionals
+    lag_lead_mixed_defaults
     mixed_types_in_conditionals
     whole_types
     refused_forms

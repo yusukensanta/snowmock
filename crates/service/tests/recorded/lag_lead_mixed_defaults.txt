@@ -1,0 +1,58 @@
+> create or replace table ~m (k int, i int, n number(10,2), f float, b boolean, d date, t time(3), bin binary(4), s1 varchar(5), s varchar(20), st varchar(5))
+ok
+
+> insert into ~m select 1, 7, 5, 2.5, false, '2024-01-02', '01:02:03', x'41', '1', 'abc', 'true' union all select 2, 8, 6, 3.5, true, '2024-03-04', '04:05:06', x'42', '2', 'def', 'no'
+[{"#rows inserted":2}]
+
+> create table ~r as select k, lag(i,1,'5') over (order by k) x01, lag(i,1,'7.5') over (order by k) x02, lag(i,1,'1e2') over (order by k) x03, lag(i,1,s1) over (order by k) x04, lag(n,1,'7.125') over (order by k) x05, lag(f,1,'2') over (order by k) x06, lag(s1,1,5) over (order by k) x07, lead(s1,1,i) over (order by k) x08, lag(b,1,'yes') over (order by k) x09, lag(d,1,'2024-02-03') over (order by k) x10, lag(s1,1,b) over (order by k) x11, lag(st,1,b) over (order by k) x12, lead(i,1,'9') over (order by k) x13, lag(s1,1,2.25) over (order by k) x14, lag(i,2,'3.25') over (order by k) x15 from ~m
+ok
+
+> describe table ~r
+K NUMBER(38,0) null
+X01 NUMBER(38,0) null
+X02 NUMBER(38,1) null
+X03 NUMBER(38,0) null
+X04 NUMBER(38,5) null
+X05 NUMBER(11,3) null
+X06 FLOAT null
+X07 NUMBER(18,5) null
+X08 NUMBER(38,5) null
+X09 BOOLEAN null
+X10 DATE null
+X11 VARCHAR(16777216) null
+X12 VARCHAR(16777216) null
+X13 NUMBER(38,0) null
+X14 NUMBER(18,5) null
+X15 NUMBER(38,2) null
+
+> select * from ~r order by k
+[{"K":1,"X01":5,"X02":7.5,"X03":100,"X04":1,"X05":7.125,"X06":2.000000000000000e+00,"X07":5,"X08":2,"X09":true,"X10":"2024-02-03","X11":"false","X12":"false","X13":8,"X14":2.25,"X15":3.25},{"K":2,"X01":7,"X02":7,"X03":7,"X04":7,"X05":5,"X06":2.500000000000000e+00,"X07":1,"X08":8,"X09":false,"X10":"2024-01-02","X11":"1","X12":"true","X13":9,"X14":1,"X15":3.25}]
+
+> select lag(i,1,'x') over (order by k) a from ~m
+ERR 100038 22018 Numeric value 'x' is not recognized
+
+> select lag(s,1,5) over (order by k) a from ~m
+ERR 100038 22018 Numeric value 'abc' is not recognized
+
+> select lag(s,1,2.25) over (order by k) a from ~m
+ERR 100038 22018 Numeric value 'abc' is not recognized
+
+> select lag(b,1,'x') over (order by k) a from ~m
+ERR 100037 22018 Boolean value 'x' is not recognized
+
+> select lag(d,1,'x') over (order by k) a from ~m
+ERR 100040 22007 Date 'x' is not recognized
+
+> select lag(s,1,d) over (order by k) a from ~m
+ERR 100040 22007 Date 'abc' is not recognized
+
+> select lag(s,1,t) over (order by k) a from ~m
+ERR 100108 22007 Time 'abc' is not recognized
+
+> select lag(bin,1,'4142') over (order by k) a from ~m
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter ''4142'' of type [VARCHAR(4)] into expected type [BINARY(4)]
+
+> select lag(s,1,bin) over (order by k) a from ~m
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'M.BIN' of type [BINARY(4)] into expected type [VARCHAR(20)]
