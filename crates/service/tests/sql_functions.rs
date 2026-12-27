@@ -542,10 +542,18 @@ fn a_table_function_can_start_with_a_query_in_brackets() {
         "create function br(n int) returns table (x int) as '(select n) union all (select n + 1)'",
         "create function br2(n int) returns table (x int) \
          as '((select n)) union (select 1) order by 1 desc limit 1'",
+        "create function alone(n int) returns table (x int) as '(select b from u where a = n)'",
+        "create function nothing(n int) returns table (x int) as '(select null as x)'",
     ]);
     assert_eq!(
         session.rows("select x from table(br(1)) order by x"),
         ["1", "2"]
     );
     assert_eq!(session.rows("select x from table(br2(5))"), ["5"]);
+    // One query in brackets alone is read as before.
+    assert_eq!(
+        session.rows("select f.x from t, table(alone(t.a)) f order by f.x"),
+        ["100", "200", "201"]
+    );
+    assert_eq!(session.rows("select x from table(nothing(1))"), ["-"]);
 }

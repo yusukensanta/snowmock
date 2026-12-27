@@ -1169,10 +1169,9 @@ pub fn function_body(text: &str, parameters: &[String], is_table: bool) -> SfRes
     let sql = format!("SELECT ({text})");
     // A table function's query can start with a bracket and go on behind it, which is no
     // expression in brackets of its own.
-    let mut statements = if is_table && is_query_in_brackets(text) {
-        vec![in_brackets(text)?]
-    } else {
-        limits::parse(&sql)?
+    let mut statements = match limits::parse(&sql) {
+        Err(_) if is_table && is_query_in_brackets(text) => vec![in_brackets(text)?],
+        parsed => parsed?,
     };
     let (Some(Statement::Query(query)), true) = (statements.pop(), statements.is_empty()) else {
         return Err(wrong_body(
