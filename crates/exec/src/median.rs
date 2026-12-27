@@ -5,7 +5,8 @@
 //! computes in 256 bits, at the result's scale, so that no value is lost. A
 //! median that does not fit the result fails `100046`, and a result scale past
 //! 38 fails `001814`, as on Snowflake (recorded 2026-12-23). A string's median
-//! is that of [`crate::percentile`]. Other types go to the engine unchanged.
+//! is that of [`crate::percentile`], and that of a date or timestamp is `001010`
+//! (recorded 2026-12-27). Other types go to the engine unchanged.
 
 use std::cmp::min;
 use std::sync::Arc;
@@ -20,11 +21,14 @@ use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{
     Accumulator, AggregateUDF, AggregateUDFImpl, Signature, Volatility,
 };
-use snowmock_core::SfError;
+use snowmock_core::{SfError, SfType};
 
 use crate::aggregates::coerced;
 use crate::arith::MAX_PRECISION;
+use crate::format_funcs::scale_of;
+use crate::now;
 use crate::percentile::{self, Ordered};
+use crate::timestamp_tz::is_timestamp_tz;
 
 /// The engine's `median` with Snowflake's types for fixed-point numbers.
 pub(crate) fn function() -> AggregateUDF {
@@ -32,6 +36,28 @@ pub(crate) fn function() -> AggregateUDF {
         engine: median_udaf(),
         signature: Signature::user_defined(Volatility::Immutable),
     })
+}
+
+/// Whether `ty` is a date or a timestamp.
+fn timed(ty: &DataType) -> bool {
+    matches!(ty, DataType::Date32 | DataType::Timestamp(..)) || is_timestamp_tz(ty)
+}
+
+/// `001010` for a `MEDIAN` of a date or a timestamp (recorded 2026-12-27, #918).
+fn incompatible(field: &Field) -> Result<DataFusionError> {
+    let ty = if is_timestamp_tz(field.data_type()) {
+        SfType::TimestampTz {
+            scale: scale_of(field),
+        }
+    } else {
+        let ty = crate::sf_type_of(field.data_type()).map_err(crate::iff::sf)?;
+        now::with_scale(ty, field)
+    };
+    Ok(DataFusionError::External(Box::new(SfError::new(
+        "001010",
+        "42846",
+        format!("SQL compilation error:\nincompatible types: [{ty}] and [NUMBER(9,0)]"),
+    ))))
 }
 
 /// The result's precision and scale for a `NUMBER(p,s)`.
@@ -99,7 +125,24 @@ impl AggregateUDFImpl for Median {
         {
             return Ok(vec![DataType::Decimal128(MAX_PRECISION, 0)]);
         }
+        // Refused below, where the column's scale is known.
+        if let [ty] = types
+            && timed(ty)
+        {
+            return Ok(types.to_vec());
+        }
         coerced(&self.engine, types)
+    }
+
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        if let [field] = arg_fields
+            && timed(field.data_type())
+        {
+            return Err(incompatible(field)?);
+        }
+        let types: Vec<_> = arg_fields.iter().map(|f| f.data_type().clone()).collect();
+        let ty = self.return_type(&types)?;
+        Ok(Arc::new(Field::new(self.name(), ty, self.is_nullable())))
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {

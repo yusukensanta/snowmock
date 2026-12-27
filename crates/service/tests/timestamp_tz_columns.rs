@@ -398,3 +398,25 @@ fn conditionals_make_other_values_a_timestamp_tz() {
         assert!(s.svc.execute(&s.token, &sql).is_err(), "{expr}");
     }
 }
+
+/// `MEDIAN` of a date or a timestamp is `001010` (recorded 2026-12-27, #918).
+#[test]
+fn a_median_of_a_time_is_refused() {
+    let s = Session::new(&[
+        "create table m (tz timestamp_tz(3), ntz timestamp_ntz(6), ltz timestamp_ltz, d date)",
+    ]);
+    for (column, ty) in [
+        ("tz", "TIMESTAMP_TZ(3)"),
+        ("ntz", "TIMESTAMP_NTZ(6)"),
+        ("ltz", "TIMESTAMP_LTZ(9)"),
+        ("d", "DATE"),
+    ] {
+        for call in ["median({})", "median({}) over ()"] {
+            let sql = format!("select {} from m", call.replace("{}", column));
+            let error = s.svc.execute(&s.token, &sql).unwrap_err().error;
+            assert_eq!(error.code, "001010", "{sql}: {error}");
+            let expected = format!("incompatible types: [{ty}] and [NUMBER(9,0)]");
+            assert!(error.message.ends_with(&expected), "{sql}: {error}");
+        }
+    }
+}
