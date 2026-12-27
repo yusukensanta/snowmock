@@ -59,6 +59,8 @@ pub struct Reference {
     pub place: Place,
     /// The column behind it, if it is a row: `r.a`.
     pub field: Option<String>,
+    /// The name as written, without the `:`.
+    pub written: String,
     /// Whether it stands where only a plain number can: `LIMIT :n`.
     pub is_count: bool,
     /// The byte of the fragment's text where its `?` is.
@@ -83,6 +85,24 @@ pub struct Fragment {
     pub has_query: bool,
     /// An expression that needs no engine if its variables have the right types.
     pub simple: Option<Simple>,
+}
+
+impl Fragment {
+    /// The first variable that stands in these bytes of the text, and the line
+    /// and position in the text where it is written.
+    #[must_use]
+    pub fn variable_in(&self, bytes: &std::ops::Range<usize>) -> Option<(&Reference, Place)> {
+        let name = self.names.iter().find(|name| bytes.contains(&name.at))?;
+        let before = self.text.get(..name.at)?;
+        let line = before.matches('\n').count() + 1;
+        let start = before.rfind('\n').map_or(0, |at| at + 1);
+        let position = before.get(start..)?.chars().count();
+        let place = Place {
+            line: line as u64,
+            position: position as u64,
+        };
+        Some((name, place))
+    }
 }
 
 /// An expression of variables, constants and a few operators.
@@ -2302,6 +2322,7 @@ impl<'a> Reader<'a> {
             name: self.name(at)?,
             place: self.place(at),
             field: None,
+            written: String::new(),
             is_count: false,
             at: 0,
             length: 0,
@@ -2365,6 +2386,8 @@ impl<'a> Reader<'a> {
                 let mut name = self.reference(at + 1)?;
                 name.at = self.tokens[at].start - start;
                 name.length = self.tokens[at + 1].end - self.tokens[at].start;
+                let written = self.tokens[at + 1].start..self.tokens[at + 1].end;
+                name.written = self.sql.get(written).unwrap_or_default().to_string();
                 name.is_count = at > from && {
                     let arrow = usize::from(self.is_token(at - 1, &Token::RArrow));
                     let before = (at - 1).saturating_sub(arrow);
@@ -2431,6 +2454,7 @@ impl<'a> Reader<'a> {
                 name,
                 place,
                 field,
+                written: String::new(),
                 is_count: false,
                 at: token.start - start,
                 length: last.end - token.start,
