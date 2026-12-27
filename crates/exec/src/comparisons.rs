@@ -9,7 +9,7 @@
 //! refuses before the engine has added its casts, while the types are still
 //! those of the statement.
 
-use crate::typing::TypeOf as _;
+use crate::typing::{IsBytes as _, TypeOf as _};
 use arrow::datatypes::DataType;
 use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
@@ -44,7 +44,7 @@ fn family(ty: &DataType) -> Option<Family> {
         ty if ty.is_integer() || ty.is_floating() => Family::Number,
         DataType::Decimal128(..) => Family::Number,
         ty if ty.is_string() => Family::Text,
-        ty if ty.is_binary() => Family::Binary,
+        ty if ty.is_bytes() => Family::Binary,
         DataType::Boolean => Family::Boolean,
         DataType::Date32 => Family::Date,
         DataType::Time64(_) => Family::Time,

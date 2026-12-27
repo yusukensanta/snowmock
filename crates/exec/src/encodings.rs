@@ -18,7 +18,7 @@
 //!
 //! The lengths of the results are in [`crate::text_lengths`].
 
-use crate::typing::TypeOf as _;
+use crate::typing::{IsBytes as _, TypeOf as _};
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, BinaryBuilder, Decimal128Builder, StringBuilder};
@@ -188,7 +188,7 @@ impl ExprPlanner for Planner {
             return Err(invalid_arguments(&name, &kind.sf_type().to_string()));
         }
         match does {
-            Does::HexDecode(..) | Does::Base64Decode(..) if ty.is_binary() => {
+            Does::HexDecode(..) | Does::Base64Decode(..) if ty.is_bytes() => {
                 let types = type_names(&expr.args, schema)?;
                 return Err(invalid_arguments(&name, &types));
             }
@@ -239,10 +239,10 @@ impl ExprPlanner for Planner {
                     lit(false),
                 ])));
             }
-            Does::ToBinary(_) if (ty.is_binary() || Kind::of(&ty).is_some()) && given > 1 => {
+            Does::ToBinary(_) if (ty.is_bytes() || Kind::of(&ty).is_some()) && given > 1 => {
                 return Err(arity_error(&name, 1, given));
             }
-            Does::ToBinary(_) if !ty.is_binary() && !is_text(&ty) => {
+            Does::ToBinary(_) if !ty.is_bytes() && !is_text(&ty) => {
                 return Err(sf(SfError::new(
                     "001007",
                     "22023",
@@ -327,7 +327,7 @@ impl ScalarUDFImpl for Encoding {
             .iter()
             .enumerate()
             .map(|(i, ty)| match (i, self.does) {
-                (0, _) if ty.is_binary() => DataType::Binary,
+                (0, _) if ty.is_bytes() => DataType::Binary,
                 (1, Does::Sha2(_) | Does::HexEncode | Does::Base64Encode) => DataType::Int64,
                 _ => DataType::Utf8,
             })
