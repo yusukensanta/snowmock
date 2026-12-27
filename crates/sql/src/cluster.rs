@@ -20,8 +20,8 @@ pub struct TableOptions {
     pub cluster_by: Option<ClusterKey>,
     /// `DATA_RETENTION_TIME_IN_DAYS = <n>`.
     pub retention_days: Option<u64>,
-    /// `CHANGE_TRACKING = TRUE`.
-    pub change_tracking: bool,
+    /// `CHANGE_TRACKING`, when written.
+    pub change_tracking: Option<bool>,
     /// `ENABLE_SCHEMA_EVOLUTION = TRUE`.
     pub schema_evolution: bool,
 }

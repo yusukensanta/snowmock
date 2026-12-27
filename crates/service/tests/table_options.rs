@@ -33,6 +33,11 @@ fn show_tables_has_the_flags_of_a_table() {
         "create stream s3 on table t3",
         "create table t5 like t1",
         "create table t6 clone t1",
+        "create table t7 clone t1 change_tracking = false",
+        "create table u (a int)",
+        "create view w as select * from u",
+        "create view x as select * from w",
+        "create stream s on view x",
         "create schema c clone public",
     ] {
         run(sql);
@@ -55,7 +60,9 @@ fn show_tables_has_the_flags_of_a_table() {
     };
     assert_eq!(
         flags("show tables in schema d.public"),
-        ["T1 ON Y", "T2 OFF N", "T3 ON N", "T5 OFF N", "T6 ON N"]
+        [
+            "T1 ON Y", "T2 OFF N", "T3 ON N", "T5 OFF N", "T6 ON N", "T7 OFF N", "U ON N"
+        ]
     );
     assert_eq!(flags("show tables in schema d.c")[0], "T1 ON N");
 }

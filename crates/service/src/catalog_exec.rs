@@ -9,7 +9,7 @@
 mod alter_column;
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use snowmock_catalog::constraint::{self, Constraint, ConstraintKind, Renamed};
 use snowmock_catalog::object_types::{self, ObjectType, Scope};
@@ -849,7 +849,10 @@ impl CatalogExec<'_> {
             check_retention(table.kind, days)?;
             table.settings.retention_days = Some(days);
         }
-        table.settings.change_tracking |= self.table_options.change_tracking;
+        // Written, it also holds for a clone (recorded).
+        if let Some(on) = self.table_options.change_tracking {
+            table.settings.change_tracking = on;
+        }
         table.settings.schema_evolution |= self.table_options.schema_evolution;
         if let Some(key) = &self.table_options.cluster_by {
             cluster_by(table, key)?;
@@ -1302,12 +1305,33 @@ impl CatalogExec<'_> {
         let Some(stream) = self.store.object(stream)? else {
             return Ok(());
         };
-        for &[database, schema, name] in referred(&stream).iter().flatten() {
-            if let Some(mut table) = self.store.table(database, schema, name)?
-                && !table.settings.change_tracking
+        let mut names: Vec<[String; 3]> = referred(&stream)
+            .iter()
+            .flatten()
+            .map(|name| name.map(str::to_string))
+            .collect();
+        // A stream on a view tracks the tables under it.
+        let mut seen = BTreeSet::new();
+        while let Some(full) = names.pop() {
+            if !seen.insert(full.clone()) {
+                continue;
+            }
+            let [database, schema, name] = &full;
+            if let Some(mut table) = self.store.table(database, schema, name)? {
+                if !table.settings.change_tracking {
+                    table.settings.change_tracking = true;
+                    self.store.update_table((database, schema, name), table)?;
+                }
+            } else if let Some(view) = crate::views::object(self.store, &full)?
+                && let Some(definition) = &view.definition
+                && let Ok(view) = snowmock_sql::view_definition(definition)
             {
-                table.settings.change_tracking = true;
-                self.store.update_table((database, schema, name), table)?;
+                let tables = view.query.tables();
+                names.extend(
+                    tables
+                        .iter()
+                        .map(|t| crate::views::within([database, schema], t)),
+                );
             }
         }
         Ok(())
