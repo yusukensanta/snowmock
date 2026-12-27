@@ -10,6 +10,7 @@ Everything here was recorded on 2026-12-26, unless a point says otherwise. Docum
 - **`LAST_QUERY_ID(n)`** counts the session's statements, those that failed too: `-1`, the default, is the last one, `1` the first. There is NULL where there is none, and for 0 and NULL.
 - **The argument of `RESULT_SCAN`** is a constant: a string, a bind, a `$variable`, a call of `LAST_QUERY_ID`, or a number, which counts like that function's. Without one it is the last statement. A second one is ignored. Anything else, such as a cast or `GETVARIABLE`, is `001015`, whose message has its place in the statement for a function's number; a NULL is `001045`. An id in capitals or without its hyphens isn't found.
 - **As a table** it is called `RESULT_SCAN` if it has no alias, so two without one are a duplicate alias (`002027`). Column names in the alias don't work: more than one is `001087`, and one is ignored.
+- **In a column's `DEFAULT`** `LAST_QUERY_ID` is that of the session that writes the row, as in the statement that writes it (recorded 2026-12-27, `default_last_query_id.txt`). `ALTER TABLE … ADD COLUMN` refuses it (`002263`).
 - **In a view** both are worked out when the view is read, in the reader's session.
 
 ## How snowmock does it
@@ -30,7 +31,6 @@ A driver sends a statement with `asyncExec`, takes its id, asks `GET /monitoring
 - **`$1`, `$2`, …** name columns by their place here as over any table, view, subquery or `VALUES` list, not only over staged files (`staged.rs`, #702; recorded 2026-12-26, `positional_columns.txt`): the n-th column of the one source that has one, `002028` where several do, `000904` where none does. A column list after an alias or a CTE's name hides them without a qualifier; a view's doesn't. Over a join with `USING` or `NATURAL` an unqualified one is `SNOWMOCK-0001`, where Snowflake counts the columns that `*` shows, and so is one over a source whose columns snowmock can't list. A quoted `"$1"` in a query with no unquoted `$n` is only the column of that name (Snowflake takes the first column when none has it; snowmock gives `000904`). Snowflake also counts positions in a quoted `"$1"` when another source has a first column (`002028`), which snowmock does only next to an unquoted `$n`.
 - **`LAST_QUERY_ID`** can be NULL in a new session, so its column can be NULL. Snowflake says that it can't, and returns NULL.
 - **`RESULT_SCAN(LAST_QUERY_ID(1 - 3))`** is `001015`, as `LAST_QUERY_ID(1 - 3)` alone is on Snowflake too. Inside `RESULT_SCAN` Snowflake fails with an internal error. `LAST_QUERY_ID(TRUE)` is `001015` instead of `001044`.
-- **`DEFAULT LAST_QUERY_ID()`** of a column fails when a row is written.
 - **Describing** `RESULT_SCAN(?)` without the bind fails with `001045`. What Snowflake answers wasn't recorded.
 
 ## Try it

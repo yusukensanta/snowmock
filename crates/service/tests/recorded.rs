@@ -329,6 +329,7 @@ recorded! {
     recursive_types
     numbers
     object_construct_star
+    default_last_query_id
     positional_columns
     qualified_in_subquery
     rename_column
