@@ -16,6 +16,7 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 
 use crate::using::new_alias;
 
@@ -376,6 +377,80 @@ pub(crate) fn rewrite(query: &mut Query, ctes: &BTreeSet<String>) -> SfResult<()
         let _ = VisitMut::visit(query, &mut Shorten(table));
     }
     rewrite.failed.map_or(Ok(()), Err)
+}
+
+/// Writes every sampled `TABLE(...)` of a `FROM` as `(SELECT * FROM TABLE(...))`,
+/// which the parser can read a `SAMPLE` after. The text stays as typed, so a view
+/// keeps it: the added tokens stand where `TABLE` and its `)` do.
+pub(crate) fn wrap_table_functions(tokens: &mut Vec<TokenWithSpan>) {
+    let word = |token: &Token, text: &str| {
+        matches!(token, Token::Word(w)
+            if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(text))
+    };
+    let sampled = |token: &Token| word(token, "sample") || word(token, "tablesample");
+    // Most statements have none.
+    if !tokens.iter().any(|t| sampled(&t.token)) {
+        return;
+    }
+    // The tokens that are no space or comment.
+    let shown: Vec<usize> = (0..tokens.len())
+        .filter(|at| !matches!(tokens[*at].token, Token::Whitespace(_)))
+        .collect();
+    let token = |at: usize| shown.get(at).map(|at| &tokens[*at].token);
+    let is_word = |at: usize, text: &str| token(at).is_some_and(|t| word(t, text));
+    // The `)` that closes the `(` at `open`.
+    let closing = |open: usize| {
+        let mut depth = 0_usize;
+        (open..shown.len()).find(|at| {
+            match token(*at) {
+                Some(Token::LParen) => depth += 1,
+                Some(Token::RParen) => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth == 0
+        })
+    };
+    let mut places = Vec::new();
+    for at in 1..shown.len() {
+        let listed = is_word(at - 1, "from")
+            || is_word(at - 1, "join")
+            || token(at - 1) == Some(&Token::Comma);
+        if !(listed && is_word(at, "table") && token(at + 1) == Some(&Token::LParen)) {
+            continue;
+        }
+        let Some(end) = closing(at + 1) else {
+            continue;
+        };
+        // An alias, with or without `AS` and the names of its columns.
+        let mut next = end + 1;
+        if is_word(next, "as") {
+            next += 1;
+        }
+        if !token(next).is_some_and(sampled) && matches!(token(next), Some(Token::Word(_))) {
+            next += 1;
+            if token(next) == Some(&Token::LParen) {
+                next = closing(next).map_or(next, |end| end + 1);
+            }
+        }
+        if token(next).is_some_and(sampled) {
+            places.push((shown[at], true));
+            places.push((shown[end] + 1, false));
+        }
+    }
+    // From the back, so that the places before stay.
+    places.sort_unstable();
+    for (place, opens) in places.into_iter().rev() {
+        let (text, span) = if opens {
+            ("(SELECT * FROM ", tokens[place].span)
+        } else {
+            (")", tokens[place - 1].span)
+        };
+        let Ok(added) = Tokenizer::new(&SnowflakeDialect {}, text).tokenize() else {
+            continue;
+        };
+        let added = added.into_iter().map(|token| TokenWithSpan { token, span });
+        tokens.splice(place..place, added);
+    }
 }
 
 /// Whether `tree` samples rows, which gives others each time.
