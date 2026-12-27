@@ -112,7 +112,7 @@ Not verified against Snowflake: the statement type id of a clone (snowmock repor
 Recorded 2026-12-26 for a schema:
 
 - **Cloned:** tables (as for [a table](#create-table--clone); Snowflake gives them one time of creation, snowmock a microsecond apart, because it finds a table again by that time), views, sequences, file formats, functions and external stages. An internal stage is left out. A clone's table stages are empty.
-- **Temporary tables, stages and file formats are left out** (recorded 2026-12-27), as temporary views are; the permanent object that a temporary one hides is cloned. Up to v0.15.0 snowmock refused a schema with a temporary object.
+- **Temporary tables, stages and file formats are left out** (recorded 2026-12-27), as temporary views are; the permanent object that a temporary one hides is cloned. Up to v0.16.0 snowmock refused a schema with a temporary object.
 - **References into the schema point into the clone:** a default that reads a sequence, and a foreign key. Those to another schema stay. A view keeps its text, so a full name in it still reads the source, and a bare name reads the clone.
 - A sequence goes on where the source's stands.
 - The objects keep the grants on them; the schema does not get those on the source schema.

@@ -107,8 +107,7 @@ pub(crate) fn length(value: &ScalarValue) -> Option<usize> {
         | ScalarValue::Utf8View(Some(s)) => Some(s.chars().count().max(1)),
         ScalarValue::Binary(Some(b))
         | ScalarValue::LargeBinary(Some(b))
-        | ScalarValue::BinaryView(Some(b))
-        | ScalarValue::FixedSizeBinary(_, Some(b)) => Some(b.len().max(1)),
+        | ScalarValue::BinaryView(Some(b)) => Some(b.len().max(1)),
         _ => None,
     }
 }

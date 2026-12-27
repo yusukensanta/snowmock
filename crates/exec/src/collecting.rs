@@ -17,7 +17,7 @@
 //!   at least that share of the values.
 //! - `BOOLXOR_AGG` is true if exactly one value is.
 
-use crate::typing::TypeOf as _;
+use crate::typing::{IsBytes as _, TypeOf as _};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
@@ -229,7 +229,7 @@ fn arguments(which: Which, args: &mut Vec<Expr>, schema: &DFSchema) -> Result<bo
     let container = matches!(Kind::of(&ty), Some(Kind::Array | Kind::Object));
     match which {
         Which::Listagg => {
-            if container || ty.is_binary() {
+            if container || ty.is_bytes() {
                 let types = &args[..2];
                 return Err(mixed_bytes::no_such_arguments("LISTAGG", types, schema)?);
             }
