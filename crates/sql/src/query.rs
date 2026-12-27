@@ -260,6 +260,8 @@ impl VisitorMut for Normalize<'_> {
     }
 
     fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        // Before anything rewrites the values that it is named by.
+        crate::pivot_values::name(factor);
         flatten::factor(factor);
         getnextval::factor(factor);
         if let TableFactor::NestedJoin {

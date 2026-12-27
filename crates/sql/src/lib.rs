@@ -60,6 +60,7 @@ mod merge;
 pub mod names;
 mod one_key;
 mod pivot;
+mod pivot_values;
 mod placeholder;
 mod print;
 mod qualify;

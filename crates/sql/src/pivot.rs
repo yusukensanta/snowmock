@@ -23,6 +23,7 @@ use sqlparser::parser::Parser;
 
 use crate::functions::is_function;
 use crate::merge::is_volatile;
+use crate::pivot_values::{EXPRESSION, unbracketed};
 use crate::query::{canon_ident, column_name, repeat_name};
 use crate::using::quoted;
 
@@ -104,6 +105,8 @@ struct PivotValue {
     expr: Expr,
     /// The name of its column.
     name: String,
+    /// It is a column of the source and has no alias.
+    is_column: bool,
 }
 
 /// Replaces `factor`, a `PIVOT`, with the subquery that computes it. `columns`
@@ -157,7 +160,14 @@ pub(crate) fn rewrite(factor: &mut TableFactor, columns: &[String]) -> SfResult<
     }
     let mut output = group_names(&group)?;
     let values = read_values(list, aggregate.alias.as_ref())?;
-    output.extend(values.iter().map(|value| value.name.clone()));
+    let grouped = output.clone();
+    output.extend(values.iter().map(|value| {
+        if value.is_column && grouped.contains(&value.name) {
+            format!("{}_1", value.name)
+        } else {
+            value.name.clone()
+        }
+    }));
     let mut alias = alias.clone().or_else(|| source_alias(table));
     if let Some(alias) = &mut alias {
         canon_ident(&mut alias.name);
@@ -341,7 +351,7 @@ fn conditional(aggregate: &Aggregate, key: &Expr, value: Expr) -> Expr {
     // a string is its text, and a string column beside a boolean is read as one.
     // Any other value is read as the column's type.
     let decides = matches!(
-        &value,
+        unbracketed(&value),
         Expr::Value(v) if matches!(
             v.value,
             sqlparser::ast::Value::SingleQuotedString(_) | sqlparser::ast::Value::Boolean(_)
@@ -554,13 +564,15 @@ fn constant_default(expr: &Expr) -> SfResult<Expr> {
 /// as Snowflake writes it, followed by `_` and the alias of the aggregate.
 fn read_value(expr: &Expr, alias: Option<&Ident>, suffix: Option<&Ident>) -> SfResult<PivotValue> {
     let found = reads(expr);
-    if found.column.is_some() || found.query || is_volatile(expr) {
+    if found.query || is_volatile(expr) {
         return Err(SfError::not_supported(
             "a value of a PIVOT that isn't a constant",
         ));
     }
     // A value that was read from the data comes with how it is written.
-    let written_already = alias.filter(|alias| alias.quote_style == Some(crate::dynamic::WRITTEN));
+    let expression = alias.is_some_and(|alias| alias.quote_style == Some(EXPRESSION));
+    let written_already =
+        alias.filter(|alias| expression || alias.quote_style == Some(crate::dynamic::WRITTEN));
     let alias = alias.filter(|_| written_already.is_none());
     let name = if let Some(alias) = alias {
         let mut alias = alias.clone();
@@ -572,14 +584,14 @@ fn read_value(expr: &Expr, alias: Option<&Ident>, suffix: Option<&Ident>) -> SfR
         name
     } else {
         let written = written_already.map(|alias| alias.value.clone());
-        let Some(mut name) = written.or_else(|| self::written(expr)) else {
+        let Some(mut name) = written.or_else(|| self::written(unbracketed(expr))) else {
             return Err(SfError::not_supported(
-                "a PIVOT value without an alias that isn't a string, a number, TRUE, FALSE or NULL",
+                "this form of a PIVOT value without an alias",
             ));
         };
         if let Some(suffix) = suffix {
             // Inside the quotes of a string.
-            let quote = if name.ends_with('\'') {
+            let quote = if !expression && name.ends_with('\'') {
                 name.pop()
             } else {
                 None
@@ -589,14 +601,20 @@ fn read_value(expr: &Expr, alias: Option<&Ident>, suffix: Option<&Ident>) -> SfR
         }
         name
     };
+    // A column itself, whose name a grouped column can have.
+    let column = matches!(
+        unbracketed(expr),
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_)
+    );
     Ok(PivotValue {
         expr: expr.clone(),
         name,
+        is_column: column && written_already.is_some(),
     })
 }
 
 /// How Snowflake writes a literal in the name of a column.
-fn written(expr: &Expr) -> Option<String> {
+pub(crate) fn written(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Value(value) => match &value.value {
             Value::SingleQuotedString(s)

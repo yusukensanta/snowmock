@@ -16,6 +16,7 @@ Recorded on Snowflake 2026-12-26 (#654).
 - An alias after the clause can list new names for the first columns (`AS p (e, j)`); more names than columns is `001087`.
 - Besides the aggregates of one argument that are common (`SUM`, `MAX`, `ARRAY_AGG`, ...), it takes `APPROX_COUNT_DISTINCT`, `HLL`, `APPROX_TOP_K`, `VARIANCE_POP`, `VARIANCE_SAMP`, `ARRAY_UNIQUE_AGG`, `ARRAY_UNION_AGG`, `HASH_AGG` and the other names of the bit aggregates (recorded 2026-12-27, #766).
 - `LISTAGG(x)` takes no delimiter, `DISTINCT` or order, and gives an empty string, not `NULL`, where no row has the value. `COUNT_IF(c)` gives 0 there, and `NULL` without rows. `ANY_VALUE` is no aggregate here (`001086`).
+- A value of the list can be an expression, also one that reads a column of the source: it is compared row by row (`IN (v)` takes the rows where the key equals `v`). Without an alias the column is named as Snowflake writes the expression: an operator or a call that is an operand is in brackets (`2*3+1` is `(2 * 3) + 1`), other brackets go, names are in upper case, and a cast is `CAST(x AS <full type>)`. A value that is a column with the name of a grouped one is numbered (`V_1`).
 - A function that is no aggregate fails with `001086`, an unknown column with `000904`.
 - `IN (ANY [ORDER BY <column>])` takes the values that the source holds, `NULL` too; `IN (<subquery>)` those of the subquery's one column (`001145`), each once. An ordered subquery has to be `SELECT DISTINCT` (`001150`), and `ANY` can only be ordered by a column name (`001149`). Without values and without other columns the statement fails with `001146`; with other columns the result has only those.
 - The values are read when the statement runs, also through a view: a view over `ANY` has other columns after the data changes.
@@ -52,7 +53,7 @@ For `ANY` and subqueries the service first runs a query for the values (`dynamic
   - `IN (ANY …)` and `IN (<subquery>)` over floats, times, timestamps, binary and semi-structured values, `ANY` ordered by another column, and a subquery that is a `UNION` or another set operation (a syntax error on Snowflake for a `UNION`);
   - a source whose columns aren't known (a table function's);
   - `HASH_AGG`, which snowmock doesn't have;
-  - a value that reads a column, and a value without an alias that isn't a string, a number, `TRUE`, `FALSE` or `NULL` (Snowflake writes `1+3` as `1 + 3`);
+  - a value without an alias whose name isn't made here: a unary operator, `!=` and `<>`, `NOT`, `LIKE`, `IN`, `BETWEEN`, `IS`, `CASE`, `TRY_CAST`, a cast to a date, time or semi-structured type, `TRIM`, `SUBSTR` and functions other than those in `pivot_values.rs`. With an alias each runs;
   - several aggregates, `FOR (a, b)` and other forms that are syntax errors on Snowflake.
 - `ARRAY_UNION_AGG(DISTINCT x)`, a syntax error on Snowflake, runs as `ARRAY_UNION_AGG(x)`.
 - A `BOOLEAN` column can't be matched with strings (`IN ('true')`), which fails: the engine doesn't compare them, in a `WHERE` neither.
