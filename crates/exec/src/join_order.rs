@@ -14,10 +14,10 @@
 //!
 //! [`OrderJoins`] takes the rule's place. Each pair keeps its own treatment of NULLs.
 //! Apart from that, a tree that loses no pair in the engine's order gets the plan that
-//! the engine gives it. Any other tree gets the order with the fewest cross joins and
-//! then the fewest pairs left over, for which a filter above the tree is added. In it
-//! a key that can fail (`guard.rs`) comes after those that can't, since these may
-//! exclude the rows on which it fails.
+//! the engine gives it, unless it is small and has a key that can fail (see below). A tree
+//! that loses one gets the order with the fewest cross joins and then the fewest pairs left
+//! over, for which a filter above the tree is added. In it a key that can fail (`guard.rs`)
+//! comes after those that can't, since these may exclude the rows on which it fails.
 //!
 //! With as many cross joins in both, the engine's order stays if the catalog's row counts
 //! and ranges of whole numbers say that it has far fewer rows between the joins (#374). The
@@ -26,6 +26,13 @@
 //!
 //! Both orders are stable: joined one by one, the inputs come out in the same order
 //! when the rule sees the tree again.
+//!
+//! A small tree with a key that can fail, such as a text converted to a number, also gets
+//! another order if that computes each such key after all the joins that come before it in
+//! the engine's order, and one after more ([`fails_on_fewer_rows`], #366). The other side
+//! of such a key's join must be a table that surely has rows ([`filled`]): with an empty one
+//! the engine may compute no key at all. Small means that
+//! the tables are known and can't give many rows in any order ([`are_small`]).
 //!
 //! The engine's `extract_equijoin_predicate` has the second fault too: it makes a
 //! key of an `=` in a join whose other keys take NULLs as equal. [`ExtractKeys`]
@@ -42,10 +49,11 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::mem;
+use std::ptr;
 use std::sync::Arc;
 
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{Column, NullEquality};
+use datafusion::common::{Column, DFSchema, NullEquality};
 use datafusion::datasource::DefaultTableSource;
 use datafusion::error::Result;
 use datafusion::logical_expr::utils::{can_hash, conjunction, split_conjunction};
@@ -161,7 +169,7 @@ fn order_tree(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
     let mut pairs = Vec::with_capacity(keys.list.len());
     for key in &keys.list {
         if can_hash(&key.0.type_of(top.schema())?) {
-            pairs.push(Pair::new(key, &inputs));
+            pairs.push(Pair::new(key, &inputs, top.schema()));
         }
     }
     let mut filters: Vec<Expr> = joins
@@ -186,38 +194,44 @@ fn order_tree(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
             .map(|(l, r, nulls)| equal(l, r, *nulls))
             .collect()
     };
-    // The pairs again, with whether they can fail.
-    let mut ranked = Vec::new();
-    let mut steps = order_from(0, inputs.len(), &pairs);
+    let fails = |e: &Expr| !never_fails(e, top.schema());
+    let mut steps = order_from(0, inputs.len(), &pairs, false);
     let mut used = used_in(&steps);
     if !lost(&used, &filters).is_empty() {
-        ranked.clone_from(&pairs);
-        for pair in &mut ranked {
-            pair.can_fail = [&pair.key.0, &pair.key.1]
-                .iter()
-                .any(|key| !never_fails(key, top.schema()));
-        }
-        let orders = (0..inputs.len()).map(|start| order_from(start, inputs.len(), &ranked));
+        let orders = (0..inputs.len()).map(|start| order_from(start, inputs.len(), &pairs, true));
         // The first of the best.
         let best = orders.min_by_key(|steps| cost(steps)).unwrap_or_default();
         // The engine's order loses a condition, but a filter can test that. With as many
         // cross joins it can still be the one with far fewer rows between the joins. It
         // has no regard for conditions that can fail, so there must be none.
-        let fails = |e: &Expr| !never_fails(e, top.schema());
         let is_smaller = cost(&best).0 == cost(&steps).0
             && matches!(
                 (rows_between(&steps, &inputs, true), rows_between(&best, &inputs, false)),
                 (Some(engine), Some(best)) if engine * FEWER < best
             )
-            && !ranked.iter().any(|pair| pair.can_fail)
+            && !pairs.iter().any(Pair::can_fail)
             && !filters.iter().chain(condition).any(fails);
         if !is_smaller {
             steps = best;
         }
-        used = used_in(&steps);
-        let lost = lost(&used, &filters);
-        filters.extend(lost);
+    } else if pairs.iter().any(Pair::can_fail)
+        && are_small(&inputs)
+        // It could be a key when the rule sees the new order.
+        && !filters.iter().any(fails)
+    {
+        let conditions: Vec<&Expr> = filters.iter().chain(condition).collect();
+        let filled = filled(&inputs, &pairs, &conditions);
+        let orders = (0..inputs.len()).map(|start| order_from(start, inputs.len(), &pairs, true));
+        let better = orders.filter(|order| {
+            cost(order).0 <= cost(&steps).0 && fails_on_fewer_rows(order, &steps, &filled)
+        });
+        if let Some(best) = better.min_by_key(|order| cost(order)) {
+            steps = best;
+        }
     }
+    used = used_in(&steps);
+    let lost = lost(&used, &filters);
+    filters.extend(lost);
 
     let mut steps = steps.into_iter();
     let Some((first, _)) = steps.next() else {
@@ -349,26 +363,35 @@ fn equal(left: &Expr, right: &Expr, nulls: NullEquality) -> Expr {
 }
 
 /// A pair of keys and the inputs that each side reads.
-#[derive(Clone)]
 struct Pair<'a> {
     key: &'a Key,
     left: BTreeSet<usize>,
     right: BTreeSet<usize>,
-    can_fail: bool,
+    /// Whether the left and the right key can fail.
+    fails: [bool; 2],
 }
 
 impl<'a> Pair<'a> {
-    fn new(key: &'a Key, inputs: &[&LogicalPlan]) -> Self {
+    fn new(key: &'a Key, inputs: &[&LogicalPlan], schema: &DFSchema) -> Self {
         let reads = |expr: &Expr| {
             let input = |c| inputs.iter().position(|i| i.schema().has_column(c));
             expr.column_refs().into_iter().filter_map(input).collect()
         };
+        let (left, right): (BTreeSet<_>, BTreeSet<_>) = (reads(&key.0), reads(&key.1));
+        // Otherwise it is no key of a join.
+        let is_key = !left.is_empty() && !right.is_empty();
+        let fails =
+            |key: &Expr| is_key && !matches!(key, Expr::Column(_)) && !never_fails(key, schema);
         Self {
             key,
-            left: reads(&key.0),
-            right: reads(&key.1),
-            can_fail: false,
+            fails: [fails(&key.0), fails(&key.1)],
+            left,
+            right,
         }
+    }
+
+    fn can_fail(&self) -> bool {
+        self.fails.contains(&true)
     }
 
     /// The further input that this is a key for in a join with those in `joined`.
@@ -386,8 +409,13 @@ impl<'a> Pair<'a> {
 type Step<'a> = (usize, Vec<&'a Pair<'a>>);
 
 /// The inputs from `start` on: always the first one that has a key, or else the next one
-/// after `start`. One whose keys can fail comes after those whose keys can't.
-fn order_from<'a>(start: usize, count: usize, pairs: &'a [Pair]) -> Vec<Step<'a>> {
+/// after `start`. With `safe_first` one whose keys can fail comes after those whose keys can't.
+fn order_from<'a>(
+    start: usize,
+    count: usize,
+    pairs: &'a [Pair],
+    safe_first: bool,
+) -> Vec<Step<'a>> {
     let mut joined = BTreeSet::from([start]);
     let mut steps = vec![(start, Vec::new())];
     while let Some(first) = (start..count)
@@ -402,7 +430,7 @@ fn order_from<'a>(start: usize, count: usize, pairs: &'a [Pair]) -> Vec<Step<'a>
         }
         let next = keys
             .into_iter()
-            .min_by_key(|(_, keys)| keys.iter().any(|pair| pair.can_fail));
+            .min_by_key(|(_, keys)| safe_first && keys.iter().any(|pair| pair.can_fail()));
         let step = next.unwrap_or((first, Vec::new()));
         joined.insert(step.0);
         steps.push(step);
@@ -415,6 +443,117 @@ fn cost(steps: &[Step]) -> (usize, Reverse<usize>) {
     let keys = steps.iter().map(|(_, keys)| keys.len());
     let cross = keys.clone().filter(|&keys| keys == 0).count();
     (cross, Reverse(keys.sum()))
+}
+
+/// The most rows that the joins of a tree may give for it to get another order because of
+/// a key that can fail.
+const SMALL: u64 = 1_000_000;
+
+/// The most inputs of such a tree: the search for an order tries each one as the first.
+const FEW: usize = 20;
+
+/// Whether the inputs are few and known to have so few rows that they can be joined in any
+/// order, whatever values their keys have.
+fn are_small(inputs: &[&LogicalPlan]) -> bool {
+    let mut rows = 1_u64;
+    inputs.len() <= FEW
+        && inputs.iter().all(|input| {
+            let Some((table, _)) = table_of(input, None) else {
+                return false;
+            };
+            rows = rows.saturating_mul(table.rows().max(1));
+            rows <= SMALL
+        })
+}
+
+/// The inputs that surely have rows for a key that can fail: tables with rows, which no
+/// filter reads, neither below the joins nor in `conditions`, which hold above them. Any
+/// other kind of key could bring a filter from another input.
+fn filled(inputs: &[&LogicalPlan], pairs: &[Pair], conditions: &[&Expr]) -> BTreeSet<usize> {
+    let is_filtered = |at: usize, input: &LogicalPlan| {
+        let mut conditions = conditions.iter().copied().flat_map(split_conjunction);
+        let of_input = |c: &Column| input.schema().has_column(c);
+        let mut pairs = pairs.iter();
+        conditions.any(|condition| condition.column_refs().into_iter().all(of_input))
+            || pairs.any(|p| !p.can_fail() && (p.left.contains(&at) || p.right.contains(&at)))
+    };
+    let has_rows = |input: &LogicalPlan| {
+        let mut plan = input;
+        loop {
+            plan = match plan {
+                LogicalPlan::SubqueryAlias(alias) => &alias.input,
+                LogicalPlan::Projection(projection) => &projection.input,
+                LogicalPlan::TableScan(scan) => {
+                    break scan.filters.is_empty()
+                        && scan.fetch.is_none()
+                        && table_of(plan, None).is_some_and(|(table, _)| table.rows() > 0);
+                }
+                _ => break false,
+            }
+        }
+    };
+    let inputs = inputs.iter().enumerate();
+    inputs
+        .filter(|(at, input)| has_rows(input) && !is_filtered(*at, input))
+        .map(|(at, _)| at)
+        .collect()
+}
+
+/// Whether `order` computes each key that can fail after all the joins that come before it
+/// in `than`, and one after more of them: each join can exclude the rows on which it fails.
+/// A key may only move if its other side is one of the `filled` inputs, since the engine
+/// needn't compute it when that side is empty.
+fn fails_on_fewer_rows(order: &[Step], than: &[Step], filled: &BTreeSet<usize>) -> bool {
+    let than = computed(than);
+    let mut now = computed(order);
+    let mut is_better = false;
+    for (key, before) in &than {
+        // A pair that is no key any more is tested above the joins.
+        let Some(after) = now.remove(key) else {
+            is_better = true;
+            continue;
+        };
+        if after.joined == before.joined && after.other == before.other {
+            continue;
+        }
+        let is_filled = before.other.len() == 1 && before.other.is_subset(filled);
+        if !is_filled || !before.joined.is_subset(&after.joined) {
+            return false;
+        }
+        is_better |= after.joined.len() > before.joined.len();
+    }
+    // What is left was tested above the joins.
+    is_better && now.is_empty()
+}
+
+/// Where a key is computed.
+struct Computed {
+    /// The inputs that are joined by then: those before the join, or only the next one.
+    joined: BTreeSet<usize>,
+    /// The inputs on the other side of the join.
+    other: BTreeSet<usize>,
+}
+
+/// The keys that can fail, each as its pair and side.
+fn computed(steps: &[Step]) -> HashMap<(*const Key, usize), Computed> {
+    let mut joined = BTreeSet::new();
+    let mut computed = HashMap::new();
+    for (at, pairs) in steps {
+        for pair in pairs {
+            for (side, reads) in [&pair.left, &pair.right].into_iter().enumerate() {
+                if pair.fails[side] {
+                    let (mut joined, mut other) = (joined.clone(), BTreeSet::from([*at]));
+                    if reads.contains(at) {
+                        mem::swap(&mut joined, &mut other);
+                    }
+                    let place = (ptr::from_ref(pair.key), side);
+                    computed.insert(place, Computed { joined, other });
+                }
+            }
+        }
+        joined.insert(*at);
+    }
+    computed
 }
 
 /// How many times fewer rows the engine's order must have to stay. The estimates are
