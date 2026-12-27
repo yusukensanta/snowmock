@@ -20,8 +20,9 @@
 //! for a NULL argument by [`crate::strict_nulls`]) after the check. `||` has
 //! no engine function to wrap: it is planned as [`ConcatOperator`], which
 //! joins strings the way the engine's operator does (NULL if one is
-//! NULL) and only when they are strings or NULL, so other operand types keep
-//! the engine's behaviour.
+//! NULL). A number, a boolean, a date or a time is cast to a string first, so that
+//! it doesn't divide a chain (#398). Binary values, arrays and other types keep the
+//! engine's behaviour.
 //!
 //! A chain `a || b || c` is planned as a call in a call. To give one a type the
 //! engine writes out its arguments, at each level again, and the planners and the
@@ -33,7 +34,7 @@
 //!
 //! `REPLACE` has the same limit, and its error quotes no text (recorded, #384).
 
-use crate::typing::TypeOf as _;
+use crate::typing::{IsBytes as _, TypeOf as _};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -46,17 +47,17 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr, RawScalarExpr};
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
-    Volatility,
+    Cast, ColumnarValue, Expr, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+    Signature, Volatility,
 };
 use datafusion::prelude::lit;
 use datafusion::sql::sqlparser::ast::BinaryOperator;
 use snowmock_core::SfError;
 
-use crate::args::Texts;
+use crate::args::{Texts, text_type};
 use crate::int_args::{MAX_STRING, lengths, sf};
 use crate::ltz::map_named;
-use crate::null_args;
+use crate::{mixed_bytes, null_args};
 
 /// The engine name of `||` between two strings.
 const OPERATOR: &str = "snowmock_concat";
@@ -89,6 +90,21 @@ fn is_text(ty: &DataType) -> bool {
     )
 }
 
+/// Whether `||` reads `side` as a string: a number, a boolean, a date or a time as
+/// `::VARCHAR` writes it. `Some(true)` if it takes a cast, `None` for a type that `||`
+/// leaves to the engine.
+fn needs_cast(side: &Expr, schema: &DFSchema) -> Option<bool> {
+    // A chain gives a string. Asking for its type takes time for all of it.
+    if is_chain(side) {
+        return Some(false);
+    }
+    let ty = side.type_of(schema).ok()?;
+    if is_text(&ty) {
+        return Some(false);
+    }
+    (text_type(&ty).is_some() || matches!(ty, DataType::Timestamp(..))).then_some(true)
+}
+
 impl ExprPlanner for OperatorPlanner {
     fn plan_binary_op(
         &self,
@@ -98,13 +114,29 @@ impl ExprPlanner for OperatorPlanner {
         if expr.op != BinaryOperator::StringConcat {
             return Ok(PlannerResult::Original(expr));
         }
-        let text = |e: &Expr| e.type_of(schema).is_ok_and(|ty| is_text(&ty));
         let RawBinaryExpr { op, left, right } = expr;
-        // A chain before this one gives a string. Asking for its type takes time
-        // for all of it.
-        if !(is_chain(&left) || text(&left)) || !text(&right) {
+        let (Some(cast_left), Some(cast_right)) =
+            (needs_cast(&left, schema), needs_cast(&right, schema))
+        else {
+            let bytes = |e: &Expr| e.type_of(schema).is_ok_and(|ty| ty.is_bytes());
+            let other = |e: &Expr| needs_cast(e, schema) == Some(true);
+            if (bytes(&left) && other(&right)) || (other(&left) && bytes(&right)) {
+                return Err(mixed_bytes::no_such_arguments(
+                    "||",
+                    &[left, right],
+                    schema,
+                )?);
+            }
             return Ok(PlannerResult::Original(RawBinaryExpr { op, left, right }));
-        }
+        };
+        let read = |side: Expr, cast: bool| {
+            if cast {
+                Expr::Cast(Cast::new(Box::new(side), DataType::Utf8))
+            } else {
+                side
+            }
+        };
+        let (left, right) = (read(left, cast_left), read(right, cast_right));
         Ok(PlannerResult::Planned(Expr::ScalarFunction(
             ScalarFunction::new_udf(self.operator.clone(), vec![left, right]),
         )))
