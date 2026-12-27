@@ -1477,4 +1477,17 @@ mod tests {
             assert_eq!(got.len(), rows, "{sql}");
         }
     }
+
+    #[test]
+    fn zz_probe() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let pb = "(values (1, 1), (1, 1), (2, 3)) pb(x, y)";
+        for cond in ["y in (po.k)", "y between po.k and po.k", "y - po.k = 0", "po.k = y", "y in (po.k, po.k)", "y >= po.k and y <= po.k", "y is not distinct from po.k", "po.k in (y)"] {
+            let sql = format!("select po.k, s.x from (values (1), (3)) po(k), lateral (select distinct x from {pb} where {cond}) s");
+            match engine.query(&sql, vec![], T0) {
+                Ok(r) => println!("{cond} -> {} rows", r.rows.len()),
+                Err(e) => println!("{cond} -> {}", e.message.chars().take(100).collect::<String>()),
+            }
+        }
+    }
 }
