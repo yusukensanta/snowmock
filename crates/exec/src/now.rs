@@ -25,6 +25,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::instants::{self, ltz_type, ntz_type};
 use arrow::array::timezone::Tz;
 use arrow::datatypes::{DataType, Field, FieldRef, TimeUnit, TimestampNanosecondType};
 use arrow::temporal_conversions::{as_datetime_with_timezone, time_to_time64ns};
@@ -132,8 +133,8 @@ enum Returns {
 impl Returns {
     fn data_type(&self) -> DataType {
         match self {
-            Self::Instant => DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from("UTC"))),
-            Self::UtcWall => DataType::Timestamp(TimeUnit::Nanosecond, None),
+            Self::Instant => ltz_type(),
+            Self::UtcWall => ntz_type(),
             Self::LocalTime(_) => DataType::Time64(TimeUnit::Nanosecond),
             Self::LocalDate(_) => DataType::Date32,
         }
@@ -146,8 +147,11 @@ impl Returns {
     /// ([`Returns::zone`]).
     fn value(&self, start: Option<i64>) -> Result<ScalarValue, SfError> {
         Ok(match self {
-            Self::Instant => ScalarValue::TimestampNanosecond(start, Some("UTC".into())),
-            Self::UtcWall => ScalarValue::TimestampNanosecond(start, None),
+            Self::Instant | Self::UtcWall => {
+                let ltz = matches!(self, Self::Instant);
+                instants::scalar(ltz, start.map(i128::from))
+                    .map_err(|e| SfError::internal(format!("the current time: {e}")))?
+            }
             Self::LocalTime(zone) => {
                 let tz = time_zone(zone)?;
                 ScalarValue::Time64Nanosecond(

@@ -36,6 +36,7 @@ Recorded on a trial account (#150, 2026-12-15), with `cursor.describe` for table
   - A literal with an exponent counts by its value: `'1e2'` is a `NUMBER(3,0)`, `'1e-3'` a `NUMBER(3,3)`. With spaces around it, it is a `NUMBER(18,5)` like any string.
   - With a string, a number and a boolean, `COALESCE` and a searched `CASE` take the arguments two at a time from the right, as `NVL(a, NVL(b, c))`; `DECODE` and `CASE x WHEN …` from the left; `GREATEST` and `LEAST` are `BOOLEAN` (`GREATEST(s, b, n)` in that order failed with an internal error).
   - A `DATE` beside a number or a boolean is `001038`, also with a string among them.
+- **A subquery in a branch that is never taken** isn't run when constants decide the condition, as in `IFF(FALSE, (SELECT …), 1)` and `IFF(IFNULL(1, q) = 2, (SELECT …), 1)`. When it takes more to see that the branch is never taken, the subquery runs, and if it fails, so does the statement: `NVL2(CASE WHEN IFF(IFNULL(1, q) = 2, 0, r) > 1 THEN r ELSE 0 END, 7, (SELECT MAX(s::INT) FROM y))` is `100038`, although its first argument is never `NULL` for the rows there (recorded 2026-12-27, #380, `crates/service/tests/recorded/subquery_in_branch.txt`). snowmock does the same for these; up to v0.14.9 it returned rows for the last kind.
 
 ## How snowmock does it
 
@@ -75,7 +76,6 @@ That `CASE` writes `expr` once for each search value, so a `DECODE` nested in it
 - Error messages show `[IFF]` where Snowflake echoes the call as written.
 - `DECODE` is planned as a `CASE`, so a search value compares with the engine's rules: `DECODE(1, '1', …)` matches, but a boolean beside a number (`DECODE(TRUE, 1, …)`, a match on Snowflake) fails with `SNOWMOCK-0001`. A call with fewer than three arguments fails with `000938` but names `[DECODE]` where Snowflake echoes the call as written (#193).
 - Where `DECODE` evaluates a long first argument once, an argument that a later step retypes, such as a `TIMESTAMP_LTZ` in some conditionals, is refused with `SNOWMOCK-0001`.
-- A subquery in a branch that is never taken isn't run when the engine can tell so. In a `CASE … IS NULL` that is always false, it can't if a condition of that `CASE` has two nested conditionals and constants reduce it to fewer, as in `IFF(CASE WHEN CASE WHEN IFNULL(-3, r) > 1 THEN 2.5 ELSE r END > 1 THEN r ELSE -3 END IS NULL, (SELECT …), q)`. The same goes for an `NVL2` whose first argument is such a `CASE`. A subquery that fails then fails the statement (#380).
 - `UPPER`, `||`, `GREATEST`, `LEAST` and `NULLIF` over a conditional have Snowflake's lengths ([casts](casts.md), #192). A string function without a recorded rule reports the engine's `VARCHAR(16777216)`, never narrower than the values.
 
 ## Try it

@@ -1297,7 +1297,7 @@ fn guard_first(filter: Filter) -> Result<Transformed<LogicalPlan>> {
 
 /// Functions that have a result for all arguments and that Snowflake evaluates
 /// where they are written.
-const PLAIN: [&str; 53] = [
+const PLAIN: [&str; 52] = [
     LISTED,
     sign::NAME,
     BETWEEN,
@@ -1333,7 +1333,6 @@ const PLAIN: [&str; 53] = [
     "snowmock_width",
     "snowmock_try_to_ltz",
     "snowmock_time_scale",
-    "snowmock_timestamp_scale",
     "asinh",
     "atan",
     "atan2",
@@ -1570,6 +1569,11 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
             Some("VARCHAR") => Class::Plain,
             Some("REAL" | "FIXED" | "BOOLEAN") => Class::Number,
             _ => Class::Date,
+        },
+        // A cut digit can bring a value before the first that the engine has.
+        "snowmock_timestamp_scale" => match literal(1) {
+            Some(ScalarValue::Int64(Some(9))) => Class::Plain,
+            _ => Class::Edge,
         },
         "snowmock_timestamp_tz" => match call.args().first().map(|a| a.data_type(schema)) {
             _ if literal(2) == Some(&ScalarValue::from(true)) => Class::Plain,

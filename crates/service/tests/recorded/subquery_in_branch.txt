@@ -1,0 +1,20 @@
+> CREATE OR REPLACE TABLE ~sby (id INT, q INT, r NUMBER(5,1), s VARCHAR(5))
+ok
+
+> INSERT INTO ~sby VALUES (1, 1, 2.5, 'x'), (2, 3, NULL, '1'), (3, NULL, 1, '2')
+[{"#rows inserted":3}]
+
+> select max(iff(false, (select max(s::int) from ~sby), 1)) n from ~sby
+[{"N":1}]
+
+> select max(iff(ifnull(1, q) = 2, (select max(s::int) from ~sby), 1)) n from ~sby
+[{"N":1}]
+
+> select max(iff(iff(ifnull(1, q) = 2, true, false), (select max(s::int) from ~sby), 1)) n from ~sby
+[{"N":1}]
+
+> select max(nvl2(case when iff(ifnull(1, q) = 2, 0, r) > 1 then r else 0 end, 7, (select max(s::int) from ~sby))) n from ~sby
+ERR 100038 22018 Numeric value 'x' is not recognized
+
+> select max(iff(case when case when ifnull(-3, r) > 1 then 2.5 else r end > 1 then r else -3 end is null, (select max(s::int) from ~sby), 1)) n from ~sby
+ERR 100038 22018 Numeric value 'x' is not recognized

@@ -9,7 +9,7 @@
 mod alter_column;
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use snowmock_catalog::constraint::{self, Constraint, ConstraintKind, Renamed};
 use snowmock_catalog::object_types::{self, ObjectType, Scope};
@@ -29,6 +29,7 @@ use snowmock_sql::{
 
 use crate::data_exec::{Rows, no_such_table};
 use crate::gate::{Lane, Turn};
+use crate::get_ddl_objects::referred;
 use crate::info_schema::{missing, no_privileges};
 use crate::temporary::is_temporary;
 use crate::{Column, SessionContext};
@@ -848,6 +849,11 @@ impl CatalogExec<'_> {
             check_retention(table.kind, days)?;
             table.settings.retention_days = Some(days);
         }
+        // Written, it also holds for a clone (recorded).
+        if let Some(on) = self.table_options.change_tracking {
+            table.settings.change_tracking = on;
+        }
+        table.settings.schema_evolution |= self.table_options.schema_evolution;
         if let Some(key) = &self.table_options.cluster_by {
             cluster_by(table, key)?;
         }
@@ -893,6 +899,9 @@ impl CatalogExec<'_> {
                 .table(&d, &s, &t)?
                 .ok_or_else(|| missing(source))?;
             constraint::drop_dead(self.store, &mut like)?;
+            // Neither flag comes along (recorded 2026-12-27).
+            like.settings.change_tracking = false;
+            like.settings.schema_evolution = false;
             (like.columns, like.constraints, like.settings)
         };
         for column in &mut columns {
@@ -1008,6 +1017,8 @@ impl CatalogExec<'_> {
         table.schema = schema;
         table.name = name;
         table.kind = kind;
+        // Change tracking comes along, schema evolution doesn't (recorded).
+        table.settings.schema_evolution = false;
         table.created_on = self.now;
         table.owner.clone_from(&self.context.role);
         table.comment = comment.or(table.comment);
@@ -1281,8 +1292,49 @@ impl CatalogExec<'_> {
         if created == Created::Replaced {
             self.reassign_from_role(&key, &self.context.role)?;
         }
+        if ty.name == "STREAM" && created != Created::AlreadyExisted {
+            self.track_changes(&key)?;
+        }
         let shown = key.name;
         Ok(Self::created(created, &ty.display_name(), &shown))
+    }
+
+    /// Turns change tracking on for the table of a stream, as Snowflake does
+    /// (recorded 2026-12-27).
+    fn track_changes(&self, stream: &ObjectKey) -> SfResult<()> {
+        let Some(stream) = self.store.object(stream)? else {
+            return Ok(());
+        };
+        let mut names: Vec<[String; 3]> = referred(&stream)
+            .iter()
+            .flatten()
+            .map(|name| name.map(str::to_string))
+            .collect();
+        // A stream on a view tracks the tables under it.
+        let mut seen = BTreeSet::new();
+        while let Some(full) = names.pop() {
+            if !seen.insert(full.clone()) {
+                continue;
+            }
+            let [database, schema, name] = &full;
+            if let Some(mut table) = self.store.table(database, schema, name)? {
+                if !table.settings.change_tracking {
+                    table.settings.change_tracking = true;
+                    self.store.update_table((database, schema, name), table)?;
+                }
+            } else if let Some(view) = crate::views::object(self.store, &full)?
+                && let Some(definition) = &view.definition
+                && let Ok(view) = snowmock_sql::view_definition(definition)
+            {
+                let tables = view.query.tables();
+                names.extend(
+                    tables
+                        .iter()
+                        .map(|t| crate::views::within([database, schema], t)),
+                );
+            }
+        }
+        Ok(())
     }
 
     /// [`typed::REFERS`] of a stream or task; `None` when a name can't be
