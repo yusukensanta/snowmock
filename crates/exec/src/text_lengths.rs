@@ -37,10 +37,12 @@ use std::sync::Arc;
 
 use arrow::datatypes::DataType;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{DFSchema, ScalarValue};
+use datafusion::common::{Column, DFSchema, ScalarValue};
 use datafusion::error::Result;
 use datafusion::logical_expr::expr::Alias;
-use datafusion::logical_expr::{Aggregate, Expr, LogicalPlan, Operator, Projection, ScalarUDF};
+use datafusion::logical_expr::{
+    Aggregate, Expr, LogicalPlan, Operator, Projection, ScalarUDF, Values,
+};
 
 use crate::outer_refs;
 use crate::widths::{self, Rule, Width};
@@ -114,6 +116,7 @@ pub(crate) fn with_lengths(plan: LogicalPlan) -> Result<LogicalPlan> {
                     .collect();
                 LogicalPlan::Aggregate(Aggregate::try_new(a.input, groups, calls)?)
             }
+            LogicalPlan::Values(list) => list_lengths(&tag, list)?,
             // A parent's schema is built from its inputs', so it is rebuilt
             // to carry the lengths up.
             other => other.recompute_schema()?,
@@ -127,6 +130,50 @@ pub(crate) fn with_lengths(plan: LogicalPlan) -> Result<LogicalPlan> {
         outer_refs::transform_up(plan, rewrite)
     };
     rewritten.map(|t| t.data)
+}
+
+/// `list` under a projection that gives each column of string or binary
+/// constants, and `NULL`s, the longest length of its cells (recorded
+/// 2026-12-27). Other lists are typed cell by cell ([`crate::list_cells`]),
+/// which one whose cells are all alike isn't.
+fn list_lengths(tag: &Arc<ScalarUDF>, list: Values) -> Result<LogicalPlan> {
+    let no_columns = DFSchema::empty();
+    let widths = (0..list.schema.fields().len())
+        .map(|at| {
+            let cells = list.values.iter().filter_map(|row| row.get(at));
+            let widths = cells
+                .map(|cell| match cell {
+                    // A `NULL` of any type, once the list has one for its columns.
+                    Expr::Literal(value, _) if value.is_null() => Ok(Width::Null),
+                    Expr::Literal(..) => Width::of_expr(cell, &no_columns),
+                    _ => Ok(Width::Other),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(widths::widest(&widths, Rule::Union)
+                .filter(|width| matches!(width, Width::Text(_) | Width::Binary(_))))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let schema = Arc::clone(&list.schema);
+    let list = LogicalPlan::Values(list);
+    if widths.iter().all(Option::is_none) {
+        return Ok(list);
+    }
+    let columns = schema
+        .iter()
+        .zip(widths)
+        .map(|((qualifier, field), width)| {
+            let column = Expr::Column(Column::new(qualifier.cloned(), field.name()));
+            match width {
+                Some(width) => widths::tag(tag, column, Some(width))
+                    .alias_qualified(qualifier.cloned(), field.name()),
+                None => column,
+            }
+        });
+    let columns = columns.collect();
+    Ok(LogicalPlan::Projection(Projection::try_new(
+        columns,
+        Arc::new(list),
+    )?))
 }
 
 /// [`sized`], but for an expression with `LOWER`, which can be longer than its
