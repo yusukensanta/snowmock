@@ -127,7 +127,7 @@ impl SqlQuery {
 }
 
 /// A column's DEFAULT as an expression, `CURRENT_USER` made a call.
-fn default_expr(text: &str) -> snowmock_core::SfResult<Expr> {
+pub(crate) fn default_expr(text: &str) -> snowmock_core::SfResult<Expr> {
     let mut expr = crate::limits::parse_expr(text)?;
     let _ = crate::walk::visit_expressions_mut(&mut expr, |e| {
         call_current_user(e);

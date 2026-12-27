@@ -133,7 +133,7 @@ pub use query::{
     VariableRef, column_name, engine_expr, is_long_number, number_in_text, string_constant,
 };
 pub use recursion_types::retype_recursion;
-pub use results::Results;
+pub use results::{Results, default_with_results};
 pub use sequence::{
     NEXTVAL_FUNCTION, Relation, SequenceName, default_reference, engine_expr_with_sequences,
     expr_sequences, nextval_call,

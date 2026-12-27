@@ -386,6 +386,25 @@ impl VisitorMut for Replace<'_> {
     }
 }
 
+/// A column's DEFAULT, as the catalog keeps it, with the ids for its calls of
+/// `LAST_QUERY_ID`: those of the session that writes (recorded 2026-12-27).
+///
+/// # Errors
+/// Snowflake's for an argument of `LAST_QUERY_ID`; `001003` for a text that is
+/// no expression.
+pub fn default_with_results(text: &str, results: &dyn Results) -> SfResult<String> {
+    let mut expr = crate::session_functions::default_expr(text)?;
+    let replace = Replace(results);
+    let done = crate::walk::visit_expressions_mut(&mut expr, |e| match call(e, LAST_QUERY_ID) {
+        Some(_) => flow(replace.id(e)),
+        None => ControlFlow::Continue(()),
+    });
+    match done {
+        ControlFlow::Break(error) => Err(error),
+        ControlFlow::Continue(()) => Ok(crate::print::sql_text(expr)),
+    }
+}
+
 impl SqlQuery {
     /// The query with `LAST_QUERY_ID` replaced by the id, and each
     /// `TABLE(RESULT_SCAN(…))` by the table that `results` holds for it. Binds
