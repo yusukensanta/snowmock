@@ -185,7 +185,8 @@ fn what_would_share_a_value_is_refused() {
     let s = Session::new();
     for sql in [
         "merge into l using table(getnextval(q)) s on l.x = 1 \
-         when matched then update set x = s.nextval",
+         when matched then update set x = s.nextval \
+         when not matched then insert (x) values (1)",
         "with c as (select s.nextval n from l, table(getnextval(q)) s) \
          select * from c a join c b on a.n = b.n",
     ] {
@@ -272,4 +273,23 @@ fn a_source_of_update_and_delete() {
     assert_eq!(s.rows("select count(*), count(distinct x) from l"), ["3 1"]);
     s.rows("delete from l using table(getnextval(q)) s where s.nextval > 0");
     assert_eq!(s.rows("select count(*) from l"), ["0"]);
+}
+
+/// Every matched row has the one value, and one value is used (recorded 2026-12-27).
+#[test]
+fn it_is_a_source_of_a_merge_with_only_matched_clauses() {
+    for (source, column) in [
+        ("table(getnextval(q)) s", "s.nextval"),
+        ("table(getnextval(q))", "getnextval.nextval"),
+    ] {
+        let s = Session::new();
+        let sql = format!(
+            "merge into l using {source} on l.x < 3 \
+             when matched then update set x = {column} * 100"
+        );
+        s.run(&sql);
+        let rows = s.rows("select x from l order by x");
+        assert_eq!(rows, ["3", "100", "100"], "{sql}");
+        assert_eq!(s.rows("select q.nextval"), ["2"], "{sql}");
+    }
 }
