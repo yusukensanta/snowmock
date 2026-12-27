@@ -22,6 +22,7 @@ package = false
 # result by its id.
 [tool.pytest.ini_options]
 testpaths = [
+    "../tests/test_date_time_binds.py",
     "../tests/test_stage_binds.py",
     "../tests/test_stage_load.py",
     "../tests/test_stage_unload.py",
