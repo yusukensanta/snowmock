@@ -427,3 +427,37 @@ fn what_is_refused() {
     let err = ddl(&s, "'schema', 's'").unwrap_err();
     assert!(err.message.contains("TAG"), "{}", err.message);
 }
+
+/// Recorded on 2026-12-27 (#730): `LINEAR` stays where the statement wrote it.
+#[test]
+fn a_clustering_key_keeps_a_written_linear() {
+    let s = session();
+    for sql in [
+        "create table t1 (a int, b int) cluster by linear (a, b)",
+        "create table t2 (a int, b int)",
+        "alter table t2 cluster by LINEAR(b)",
+        "create table t3 like t1",
+        "create table t4 clone t1",
+        "create table t5 (a int, b int) cluster by (a, b)",
+    ] {
+        run(&s, sql);
+    }
+    let text = |name: &str, cluster: &str| {
+        format!(
+            "create or replace TABLE {name} cluster by {cluster}(\n\tA NUMBER(38,0),\n\tB NUMBER(38,0)\n);"
+        )
+    };
+    for (name, cluster) in [
+        ("T1", "linear (a, b)"),
+        ("T2", "LINEAR(b)"),
+        ("T3", "linear (a, b)"),
+        ("T4", "linear (a, b)"),
+        ("T5", "(a, b)"),
+    ] {
+        check(&s, &format!("'table', '{name}'"), &text(name, cluster));
+    }
+    // The key is replaced by one without the word.
+    run(&s, "alter table t2 cluster by (a)");
+    check(&s, "'table', 't2'", &text("T2", "(a)"));
+    round_trip(&s, "'table', 't1'", &[]);
+}

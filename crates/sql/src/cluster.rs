@@ -27,6 +27,8 @@ pub struct TableOptions {
 pub struct ClusterKey {
     /// As Snowflake shows it: `LINEAR` and the brackets as written.
     pub text: String,
+    /// Whether the `LINEAR` of the text was written.
+    pub linear_written: bool,
     /// The names it reads.
     pub columns: Vec<KeyColumn>,
     /// Those of its expressions that are a column and nothing else.
@@ -168,6 +170,7 @@ pub(crate) fn key(sql: &str, exprs: &[Expr]) -> Option<ClusterKey> {
     };
     let mut out = ClusterKey {
         text: written(sql)?,
+        linear_written: find(sql)?.linear.is_some(),
         columns: Vec::new(),
         plain: Vec::new(),
         invalid: None,
