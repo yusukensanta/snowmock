@@ -226,7 +226,6 @@ impl Service {
 }
 
 impl Run<'_> {
-    /// Runs a `CALL` of a block.
     /// The name that `IDENTIFIER(:x)` or `IDENTIFIER($x)` gives (errors recorded).
     fn name_from(&self, from: &NameFrom) -> SfResult<ObjName> {
         let (name, value) = match from {
@@ -278,6 +277,7 @@ impl Run<'_> {
         Ok(script::call(&format!("CALL {name}()"))?.name)
     }
 
+    /// Runs a `CALL` of a block.
     pub(super) fn call(&mut self, call: &Call) -> SfResult<QueryOutcome> {
         let mut call = Cow::Borrowed(call);
         if let Some(from) = &call.name_from {

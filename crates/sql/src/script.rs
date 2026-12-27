@@ -1487,7 +1487,6 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// `<name>(<arguments>)`, from the name on.
     /// The `IDENTIFIER(…)` of a `CALL`, from its bracket: a text, a variable or a
     /// session variable (recorded).
     fn identifier(&mut self) -> SfResult<(ObjName, Option<NameFrom>)> {
@@ -1545,6 +1544,7 @@ impl<'a> Reader<'a> {
         Ok((ObjName(name), None))
     }
 
+    /// `<name>(<arguments>)`, from the name on.
     fn called(&mut self) -> SfResult<Call> {
         let (name, name_from) = self.called_name()?;
         self.token(&Token::LParen)?;
