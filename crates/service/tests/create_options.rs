@@ -95,6 +95,9 @@ fn the_default_of_an_option_is_taken() {
         "create schema b data_retention_time_in_days = 1 comment = 'c'",
         "create table c (a int) change_tracking = false enable_schema_evolution = false",
         "create table e (a int, b int, primary key (a))",
+        "create table f like e change_tracking = false",
+        "create volatile table g as select 1 a",
+        "create volatile table h like e",
         "alter table e drop column b cascade",
         "alter table e drop primary key cascade",
     ] {
