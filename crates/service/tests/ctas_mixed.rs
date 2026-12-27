@@ -85,3 +85,43 @@ fn a_name_without_a_type_has_the_type_of_the_query() {
         .error;
     assert_eq!(error.code, "100072", "{}", error.message);
 }
+
+/// A constant string for a semi-structured column of a list is JSON, of any
+/// kind; one that a table holds is not taken.
+#[test]
+fn a_constant_string_for_a_semi_structured_column_is_json() {
+    let clock = VirtualClock::starting_at(Timestamp::from_micros(1_798_200_000_000_000));
+    let svc = Service::new(Arc::new(clock));
+    let credentials = Credentials {
+        account: None,
+        user: Some("tester".into()),
+    };
+    let token = svc
+        .login(&credentials, &RequestedContext::default())
+        .unwrap()
+        .session_token;
+    let run = |sql: &str| {
+        svc.execute(&token, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.error))
+    };
+    let code = |sql: &str| svc.execute(&token, sql).unwrap_err().error.code;
+    run("create database d");
+    run("use schema d.public");
+    run("create table c (v variant, o object, a array) as select '{\"k\": 1}', '[1]', '5'");
+    let out = run("select typeof(v), typeof(o::variant), typeof(a::variant) from c");
+    let kinds: Vec<String> = out.rows[0].iter().map(|v| format!("{v:?}")).collect();
+    assert!(
+        kinds[0].contains("OBJECT") && kinds[1].contains("ARRAY") && kinds[2].contains("INTEGER"),
+        "{kinds:?}"
+    );
+    run("create table u (v variant) as select '[1]' union all select '2' union all select null");
+    assert_eq!(code("create table e (v variant) as select 'abc'"), "100069");
+    run("create table s (s varchar)");
+    assert_eq!(
+        code("create table f (v variant) as select s from s"),
+        "001010"
+    );
+    let by_name = "create table g (a variant, b variant) as select '1' a, '2' b \
+                   union all by name select '3' b, s a from s";
+    assert_eq!(code(by_name), "001010");
+}

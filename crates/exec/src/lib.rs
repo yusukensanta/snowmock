@@ -721,7 +721,7 @@ impl Engine {
                 .filter_map(|&i| target.columns.get(i))
                 .zip(schema.fields().iter().map(AsRef::as_ref));
             if target.defines {
-                assign::check_defined(pairs)?;
+                assign::check_defined(pairs, &target.constants)?;
             } else {
                 assign::check_types(pairs)?;
             }
@@ -1904,7 +1904,8 @@ fn shape(
     for (src_idx, &dst_idx) in positions.iter().enumerate() {
         let to = schema.field(dst_idx).data_type();
         let from = (source.schema_ref().field(src_idx), source.column(src_idx));
-        columns[dst_idx] = target.stored(dst_idx, to, from, false, storing)?;
+        let constant = target.constants.contains(&src_idx);
+        columns[dst_idx] = target.stored(dst_idx, to, from, constant, storing)?;
     }
     target.check_not_null(&columns)?;
     RecordBatch::try_new(schema, columns).map_err(|e| SfError::internal(format!("batch: {e}")))

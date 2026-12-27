@@ -31,6 +31,10 @@ pub struct Target {
     /// It has another error for a type that a column doesn't take, and takes
     /// any expression that is NULL in every row (recorded 2026-12-26).
     pub defines: bool,
+    /// The columns of the query that are string constants in such a
+    /// statement, which a semi-structured column reads as JSON (recorded
+    /// 2026-12-27).
+    pub constants: Vec<usize>,
 }
 
 impl From<Vec<ColumnSpec>> for Target {
@@ -39,6 +43,7 @@ impl From<Vec<ColumnSpec>> for Target {
             table: String::new(),
             columns,
             defines: false,
+            constants: Vec::new(),
         }
     }
 }
@@ -146,8 +151,12 @@ pub(crate) fn check_types<'a>(
 /// [`check_types`] for a [`Target`] that a `CREATE TABLE` defines.
 pub(crate) fn check_defined<'a>(
     pairs: impl IntoIterator<Item = (&'a ColumnSpec, &'a Field)>,
+    constants: &[usize],
 ) -> SfResult<()> {
-    for (column, field) in pairs {
+    for (at, (column, field)) in pairs.into_iter().enumerate() {
+        if constants.contains(&at) && variant::Kind::of_sf(column.ty).is_some() {
+            continue;
+        }
         let Ok(ty) = sf_type_of(field.data_type()) else {
             continue;
         };
@@ -793,6 +802,7 @@ mod tests {
             table: "T".into(),
             columns: cells.iter().map(|(ty, _, _)| column(*ty)).collect(),
             defines: false,
+            constants: Vec::new(),
         };
         let values: Vec<ArrayRef> = cells.iter().map(|(_, v, _)| Arc::clone(v)).collect();
         let texts: Vec<&str> = cells.iter().map(|(_, _, text)| *text).collect();

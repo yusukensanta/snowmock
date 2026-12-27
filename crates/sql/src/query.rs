@@ -3274,6 +3274,13 @@ pub struct SqlQuery {
 }
 
 impl SqlQuery {
+    /// The columns that are a string constant, or `NULL`, in every `SELECT` of
+    /// the query, up to the first `*`.
+    #[must_use]
+    pub fn string_constants(&self) -> Vec<usize> {
+        constant_columns(&self.query.body)
+    }
+
     /// Normalises `query`, parsed from `sql` (see the module docs). Computed
     /// items are named from `sql`, the text the client sent.
     #[must_use]
@@ -3782,6 +3789,38 @@ fn untyped_null(expr: &Expr) -> bool {
                 && count > 0
         }
         _ => false,
+    }
+}
+
+/// [`SqlQuery::string_constants`].
+fn constant_columns(body: &SetExpr) -> Vec<usize> {
+    match body {
+        SetExpr::Select(select) => select
+            .projection
+            .iter()
+            .map_while(|item| match item {
+                SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                    Some(expr)
+                }
+                _ => None,
+            })
+            .enumerate()
+            .filter(|(_, expr)| {
+                constant_text(expr).is_some()
+                    || matches!(expr, Expr::Value(v) if v.value == sqlparser::ast::Value::Null)
+            })
+            .map(|(at, _)| at)
+            .collect(),
+        SetExpr::Query(query) => constant_columns(&query.body),
+        // `BY NAME` matches the columns by their names, not by their places.
+        SetExpr::SetOperation { set_quantifier, .. } if is_by_name(*set_quantifier) => Vec::new(),
+        SetExpr::SetOperation { left, right, .. } => {
+            let right = constant_columns(right);
+            let mut left = constant_columns(left);
+            left.retain(|at| right.contains(at));
+            left
+        }
+        _ => Vec::new(),
     }
 }
 

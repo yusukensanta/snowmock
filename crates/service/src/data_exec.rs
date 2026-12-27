@@ -1088,6 +1088,7 @@ impl CatalogExec<'_> {
             self.define(&mut table.clone(), constraints.clone())?;
         }
         let (sql, tables) = self.prepared(&query)?;
+        let constants = query.string_constants();
         drop(query);
         let planning = self.planning(stack_for(&sql, &tables));
         let described =
@@ -1101,18 +1102,7 @@ impl CatalogExec<'_> {
             ));
         }
         if has_types {
-            // A name of the list without a type has the query's (recorded).
-            for (column, described) in table.columns.iter_mut().zip(described) {
-                if untyped.contains(&column.name) {
-                    let comment = column.comment.take();
-                    *column = ColumnDef {
-                        comment,
-                        // A primary key of the table has set it already.
-                        nullable: column.nullable,
-                        ..ColumnDef::new(column.name.clone(), stored_type(described.ty))
-                    };
-                }
-            }
+            type_untyped(&mut table.columns, described, &untyped);
         } else {
             table.columns = named_columns(described, &names)?;
         }
@@ -1129,6 +1119,7 @@ impl CatalogExec<'_> {
         let positions = (0..table.columns.len()).collect();
         let target = Target {
             defines: has_types,
+            constants: if has_types { constants } else { Vec::new() },
             ..written_table(&target)
         };
         let planning = self.planning(stack_for(&sql, &tables));
@@ -1617,6 +1608,22 @@ impl Rows<'_> {
     }
 }
 
+/// Gives each name of a list without a type the type of the query's column
+/// (recorded 2026-12-27).
+fn type_untyped(columns: &mut [ColumnDef], described: Vec<ResultColumn>, untyped: &[String]) {
+    for (column, described) in columns.iter_mut().zip(described) {
+        if untyped.contains(&column.name) {
+            let comment = column.comment.take();
+            *column = ColumnDef {
+                comment,
+                // A primary key of the table has set it already.
+                nullable: column.nullable,
+                ..ColumnDef::new(column.name.clone(), stored_type(described.ty))
+            };
+        }
+    }
+}
+
 /// The columns of a `CREATE TABLE … AS SELECT` whose list has no types: those
 /// of the query, by `names` if there are any.
 fn named_columns(described: Vec<ResultColumn>, names: &[String]) -> SfResult<Vec<ColumnDef>> {
@@ -1670,6 +1677,7 @@ fn written_table(input: &TableInput) -> Target {
             .join("."),
         columns: input.columns.clone(),
         defines: false,
+        constants: Vec::new(),
     }
 }
 
