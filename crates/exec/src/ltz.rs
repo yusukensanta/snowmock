@@ -793,7 +793,8 @@ impl QueryPlanner for ReadZulu {
         session: &dyn Session,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let read = plan.clone().transform_up_with_subqueries(|node| {
-            crate::long::balance(node)?
+            crate::arith_chains::node_as_nested(node)?
+                .transform_data(crate::long::balance)?
                 .transform_data(|node| read_texts(node, &self.time_zone, false))
         })?;
         let counted = random::count_apart(read.data)?;
