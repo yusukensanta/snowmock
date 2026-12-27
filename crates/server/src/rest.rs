@@ -1,0 +1,618 @@
+//! The part of the REST API (`/api/v2`) that `snow object create` uses
+//! (`docs/internals/rest-api.md`): a `GET` to find where objects of a type are
+//! made, and a `POST` of the definition as JSON. Each `POST` is one `CREATE`
+//! statement in the session of the token, so it does what the SQL does.
+//!
+//! A field that snowmock doesn't turn into SQL is refused, not dropped.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde_json::{Map, Value, json};
+use snowmock_core::{SfError, SfResult, Value as Cell};
+use snowmock_service::{QueryError, QueryOutcome, Service};
+
+use crate::routes::{AppState, session_token};
+
+/// A type of object that can be made here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Database,
+    Warehouse,
+    Role,
+    Schema,
+    Table,
+    View,
+    Stage,
+}
+
+impl Kind {
+    /// The type whose collection is `plural`.
+    fn of(plural: &str) -> Option<Self> {
+        Some(match plural {
+            "databases" => Self::Database,
+            "warehouses" => Self::Warehouse,
+            "roles" => Self::Role,
+            "schemas" => Self::Schema,
+            "tables" => Self::Table,
+            "views" => Self::View,
+            "stages" => Self::Stage,
+            _ => return None,
+        })
+    }
+
+    /// How many names a collection of this type is below.
+    fn depth(self) -> usize {
+        match self {
+            Self::Database | Self::Warehouse | Self::Role => 0,
+            Self::Schema => 1,
+            Self::Table | Self::View | Self::Stage => 2,
+        }
+    }
+
+    fn keyword(self) -> &'static str {
+        match self {
+            Self::Database => "DATABASE",
+            Self::Warehouse => "WAREHOUSE",
+            Self::Role => "ROLE",
+            Self::Schema => "SCHEMA",
+            Self::Table => "TABLE",
+            Self::View => "VIEW",
+            Self::Stage => "STAGE",
+        }
+    }
+}
+
+/// What a path below `/api/v2/` names.
+#[derive(Debug, PartialEq, Eq)]
+enum Resource {
+    /// The objects of a type, below the names of a database and a schema.
+    Collection(Kind, Vec<String>),
+    /// One database.
+    Database(String),
+}
+
+/// Whether `name` is one identifier as SQL writes it, so it can go into a
+/// statement as it is.
+fn is_identifier(name: &str) -> bool {
+    if let Some(quoted) = name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+        return !quoted.is_empty() && !quoted.replace("\"\"", "").contains('"');
+    }
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+fn resource(path: &str) -> Option<Resource> {
+    let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+    let (plural, above): (&str, Vec<&str>) = match parts.as_slice() {
+        [plural] => (plural, vec![]),
+        ["databases", database] => {
+            return is_identifier(database).then(|| Resource::Database((*database).to_string()));
+        }
+        ["databases", database, plural] => (plural, vec![database]),
+        ["databases", database, "schemas", schema, plural] => (plural, vec![database, schema]),
+        _ => return None,
+    };
+    let kind = Kind::of(plural).filter(|kind| kind.depth() == above.len())?;
+    let above = above.into_iter();
+    above
+        .map(|name| is_identifier(name).then(|| name.to_string()))
+        .collect::<Option<_>>()
+        .map(|above| Resource::Collection(kind, above))
+}
+
+/// What is wrong with a definition.
+fn invalid(what: impl std::fmt::Display) -> SfError {
+    SfError::new("001003", "42000", format!("Invalid definition: {what}"))
+}
+
+/// A string literal.
+fn literal(text: &str) -> String {
+    format!("'{}'", text.replace('\\', "\\\\").replace('\'', "''"))
+}
+
+/// The fields of a definition, each taken once.
+struct Fields(Map<String, Value>);
+
+impl Fields {
+    fn new(value: Value) -> SfResult<Self> {
+        match value {
+            Value::Object(map) => Ok(Self(map)),
+            other => Err(invalid(format!("{other} is not an object"))),
+        }
+    }
+
+    /// The field `name`; `None` also for a `null`.
+    fn take(&mut self, name: &str) -> Option<Value> {
+        self.0.remove(name).filter(|v| !v.is_null())
+    }
+
+    fn text(&mut self, name: &str) -> SfResult<Option<String>> {
+        match self.take(name) {
+            None => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text)),
+            Some(_) => Err(invalid(format!("{name} is not a string"))),
+        }
+    }
+
+    fn flag(&mut self, name: &str) -> SfResult<Option<bool>> {
+        match self.take(name) {
+            None => Ok(None),
+            Some(Value::Bool(flag)) => Ok(Some(flag)),
+            // Some of the API's flags are strings.
+            Some(Value::String(text)) if text.eq_ignore_ascii_case("true") => Ok(Some(true)),
+            Some(Value::String(text)) if text.eq_ignore_ascii_case("false") => Ok(Some(false)),
+            Some(_) => Err(invalid(format!("{name} is not true or false"))),
+        }
+    }
+
+    fn number(&mut self, name: &str) -> SfResult<Option<i64>> {
+        self.take(name)
+            .map(|v| {
+                v.as_i64()
+                    .ok_or_else(|| invalid(format!("{name} is not a whole number")))
+            })
+            .transpose()
+    }
+
+    fn list(&mut self, name: &str) -> SfResult<Vec<Value>> {
+        match self.take(name) {
+            None => Ok(vec![]),
+            Some(Value::Array(list)) => Ok(list),
+            Some(_) => Err(invalid(format!("{name} is not a list"))),
+        }
+    }
+
+    fn name(&mut self) -> SfResult<String> {
+        let name = self
+            .text("name")?
+            .ok_or_else(|| invalid("name is missing"))?;
+        identifier(name)
+    }
+
+    /// Fails when a field is left that was not taken.
+    fn done(self) -> SfResult<()> {
+        match self.0.into_iter().find(|(_, value)| !value.is_null()) {
+            None => Ok(()),
+            Some((name, _)) => Err(SfError::not_supported(format!(
+                "the field {name} of an object's definition"
+            ))),
+        }
+    }
+}
+
+fn identifier(name: String) -> SfResult<String> {
+    if is_identifier(&name) {
+        Ok(name)
+    } else {
+        Err(invalid(format!("{name} is not an identifier")))
+    }
+}
+
+fn identifiers(list: Vec<Value>) -> SfResult<String> {
+    let names = list.into_iter().map(|value| match value {
+        Value::String(name) => identifier(name),
+        other => Err(invalid(format!("{other} is not a name"))),
+    });
+    Ok(names.collect::<SfResult<Vec<_>>>()?.join(", "))
+}
+
+/// A data type: words, then perhaps sizes in brackets.
+fn data_type(text: String) -> SfResult<String> {
+    let (words, sizes) = match text.split_once('(') {
+        Some((words, rest)) => (words, rest.strip_suffix(')')),
+        None => (text.as_str(), Some("")),
+    };
+    let plain = |part: &str, also: char| {
+        part.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ' ' || c == also)
+    };
+    if !words.trim().is_empty() && plain(words, '_') && sizes.is_some_and(|s| plain(s, ',')) {
+        Ok(text)
+    } else {
+        Err(invalid(format!("{text} is not a data type")))
+    }
+}
+
+/// A `PRIMARY KEY` or `UNIQUE` constraint, of a column or of `columns`.
+fn constraint(value: Value, of_a_column: bool) -> SfResult<String> {
+    let mut fields = Fields::new(value)?;
+    let kind = fields.text("constraint_type")?.unwrap_or_default();
+    let kind = kind.to_ascii_uppercase();
+    if kind != "PRIMARY KEY" && kind != "UNIQUE" {
+        return Err(SfError::not_supported(format!("the constraint {kind}")));
+    }
+    let name = fields.text("name")?.map(identifier).transpose()?;
+    let mut text = name.map_or_else(String::new, |name| format!("CONSTRAINT {name} "));
+    text.push_str(&kind);
+    let columns = fields.list("column_names")?;
+    if !of_a_column {
+        text.push_str(&format!(" ({})", identifiers(columns)?));
+    }
+    fields.done()?;
+    Ok(text)
+}
+
+fn column(value: Value) -> SfResult<String> {
+    let mut fields = Fields::new(value)?;
+    let name = fields.name()?;
+    let ty = fields
+        .text("datatype")?
+        .ok_or_else(|| invalid(format!("column {name} has no datatype")))?;
+    let mut text = format!("{name} {}", data_type(ty)?);
+    if fields.flag("nullable")? == Some(false) {
+        text.push_str(" NOT NULL");
+    }
+    if let Some(default) = fields.text("default")? {
+        text.push_str(&format!(" DEFAULT {default}"));
+    }
+    let start = fields.number("autoincrement_start")?;
+    let step = fields.number("autoincrement_increment")?;
+    if fields.flag("autoincrement")? == Some(true) || start.is_some() || step.is_some() {
+        let (start, step) = (start.unwrap_or(1), step.unwrap_or(1));
+        text.push_str(&format!(" AUTOINCREMENT START {start} INCREMENT {step}"));
+    }
+    for value in fields.list("constraints")? {
+        text.push(' ');
+        text.push_str(&constraint(value, true)?);
+    }
+    if let Some(comment) = fields.text("comment")? {
+        text.push_str(&format!(" COMMENT {}", literal(&comment)));
+    }
+    fields.done()?;
+    Ok(text)
+}
+
+/// The words before the type of object for its `kind`.
+fn transient(kind: Kind, value: Option<String>) -> SfResult<&'static str> {
+    let value = value.unwrap_or_default().to_ascii_uppercase();
+    match value.as_str() {
+        "" | "PERMANENT" => Ok(""),
+        "TRANSIENT" => Ok("TRANSIENT "),
+        "TEMPORARY" if kind == Kind::Table => Ok("TEMPORARY "),
+        _ => Err(SfError::not_supported(format!("the kind {value}"))),
+    }
+}
+
+/// How an existing object of the name is treated.
+#[derive(Debug, Clone, Copy, Default)]
+enum CreateMode {
+    #[default]
+    Error,
+    Replace,
+    Keep,
+}
+
+impl CreateMode {
+    fn of(text: Option<&str>) -> SfResult<Self> {
+        match text {
+            None | Some("errorIfExists") => Ok(Self::Error),
+            Some("orReplace") => Ok(Self::Replace),
+            Some("ifNotExists") => Ok(Self::Keep),
+            Some(other) => Err(invalid(format!("createMode {other}"))),
+        }
+    }
+}
+
+/// The `CREATE` statement for `definition`, an object of `kind` below `above`.
+/// `query_kind` is the `kind` of the URL.
+fn statement(
+    kind: Kind,
+    above: &[String],
+    definition: Value,
+    mode: CreateMode,
+    query_kind: Option<String>,
+) -> SfResult<String> {
+    let mut fields = Fields::new(definition)?;
+    let name = fields.name()?;
+    let full = above.iter().chain([&name]).cloned().collect::<Vec<_>>();
+    let mut before = "";
+    if matches!(kind, Kind::Database | Kind::Schema | Kind::Table) {
+        before = transient(kind, fields.text("kind")?.or(query_kind))?;
+    }
+    let mut after = String::new();
+    let number = |fields: &mut Fields, after: &mut String, name: &str| -> SfResult<()> {
+        if let Some(value) = fields.number(name)? {
+            after.push_str(&format!(" {} = {value}", name.to_ascii_uppercase()));
+        }
+        Ok(())
+    };
+    match kind {
+        Kind::Database | Kind::Schema => {
+            if kind == Kind::Schema && fields.flag("managed_access")? == Some(true) {
+                after.push_str(" WITH MANAGED ACCESS");
+            }
+            number(&mut fields, &mut after, "data_retention_time_in_days")?;
+        }
+        Kind::Table => {
+            let columns = fields.list("columns")?;
+            if columns.is_empty() {
+                return Err(invalid("a table needs columns"));
+            }
+            let columns = columns.into_iter().map(column);
+            let mut parts = columns.collect::<SfResult<Vec<_>>>()?;
+            for value in fields.list("constraints")? {
+                parts.push(constraint(value, false)?);
+            }
+            after.push_str(&format!(" ({})", parts.join(", ")));
+            let keys = fields.list("cluster_by")?;
+            if !keys.is_empty() {
+                after.push_str(&format!(" CLUSTER BY ({})", identifiers(keys)?));
+            }
+            number(&mut fields, &mut after, "data_retention_time_in_days")?;
+        }
+        Kind::View => {
+            if fields.flag("secure")? == Some(true) {
+                before = "SECURE ";
+            }
+            let mut columns = Vec::new();
+            for value in fields.list("columns")? {
+                let mut column = Fields::new(value)?;
+                let mut text = column.name()?;
+                if let Some(comment) = column.text("comment")? {
+                    text.push_str(&format!(" COMMENT {}", literal(&comment)));
+                }
+                column.done()?;
+                columns.push(text);
+            }
+            if !columns.is_empty() {
+                after.push_str(&format!(" ({})", columns.join(", ")));
+            }
+        }
+        Kind::Warehouse => {
+            for name in ["warehouse_size", "warehouse_type", "scaling_policy"] {
+                if let Some(value) = fields.text(name)? {
+                    let name = name.to_ascii_uppercase();
+                    after.push_str(&format!(" {name} = {}", literal(&value)));
+                }
+            }
+            for name in ["auto_suspend", "min_cluster_count", "max_cluster_count"] {
+                number(&mut fields, &mut after, name)?;
+            }
+            for name in ["auto_resume", "initially_suspended"] {
+                if let Some(value) = fields.flag(name)? {
+                    after.push_str(&format!(" {} = {value}", name.to_ascii_uppercase()));
+                }
+            }
+        }
+        Kind::Role | Kind::Stage => {}
+    }
+    if let Some(comment) = fields.text("comment")? {
+        after.push_str(&format!(" COMMENT = {}", literal(&comment)));
+    }
+    if kind == Kind::View {
+        let query = fields.text("query")?;
+        let query = query.ok_or_else(|| invalid("a view needs a query"))?;
+        after.push_str(&format!(" AS {query}"));
+    }
+    fields.done()?;
+    let (replace, keep) = match mode {
+        CreateMode::Error => ("", ""),
+        CreateMode::Replace => ("OR REPLACE ", ""),
+        CreateMode::Keep => ("", "IF NOT EXISTS "),
+    };
+    Ok(format!(
+        "CREATE {replace}{before}{} {keep}{}{after}",
+        kind.keyword(),
+        full.join(".")
+    ))
+}
+
+/// The `SHOW` that lists a collection.
+fn listing(kind: Kind, above: &[String]) -> String {
+    let what = kind.keyword();
+    match above {
+        [] => format!("SHOW {what}S"),
+        [database] => format!("SHOW {what}S IN DATABASE {database}"),
+        _ => format!("SHOW {what}S IN SCHEMA {}", above.join(".")),
+    }
+}
+
+/// An error as the REST API answers it.
+fn failure(error: &SfError, query_id: Option<&str>) -> Response {
+    let status = match error.code.as_str() {
+        "002002" => StatusCode::CONFLICT,
+        "002003" | "002043" => StatusCode::NOT_FOUND,
+        "390101" | "390104" | "390111" => StatusCode::UNAUTHORIZED,
+        _ if error.sqlstate == "42501" => StatusCode::FORBIDDEN,
+        _ if error.sqlstate == "XX000" => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    tracing::info!(code = %error.code, message = %error.message, "REST request failed");
+    let body = json!({
+        "message": error.message,
+        "code": error.code,
+        "error_code": error.code,
+        "request_id": query_id,
+    });
+    (status, Json(body)).into_response()
+}
+
+fn not_found(path: &str) -> Response {
+    let error = SfError::not_supported(format!("the REST resource /api/v2/{path}"));
+    let body = json!({"message": error.message, "code": error.code, "error_code": error.code});
+    (StatusCode::NOT_FOUND, Json(body)).into_response()
+}
+
+/// Runs one statement on a blocking thread.
+async fn run(
+    service: Arc<Service>,
+    token: String,
+    sql: String,
+) -> Result<QueryOutcome, QueryError> {
+    let done = tokio::task::spawn_blocking(move || {
+        service.execute_request(&token, &sql, &BTreeMap::new(), None, false, &[])
+    });
+    done.await
+        .unwrap_or_else(|e| Err(SfError::internal(format!("statement task failed: {e}")).into()))
+}
+
+fn text(cell: &Cell) -> Option<&str> {
+    match cell {
+        Cell::Text(text) => Some(text),
+        _ => None,
+    }
+}
+
+/// The names that a `SHOW` listed.
+fn names(out: &QueryOutcome) -> Vec<String> {
+    let at = out.columns.iter().position(|c| c.name == "name");
+    let cells = at.into_iter().flat_map(|at| {
+        out.rows
+            .iter()
+            .filter_map(move |row| row.get(at).and_then(text))
+    });
+    cells.map(str::to_string).collect()
+}
+
+/// `GET /api/v2/…`: the names in a collection, or one database. The CLI asks
+/// this to learn which URL makes an object of a type.
+pub(crate) async fn get(
+    State(state): State<AppState>,
+    Path(path): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let token = match session_token(&headers) {
+        Ok(token) => token.to_string(),
+        Err(e) => return failure(&e, None),
+    };
+    let Some(resource) = resource(&path) else {
+        return not_found(&path);
+    };
+    let (sql, database) = match &resource {
+        Resource::Collection(kind, above) => (listing(*kind, above), None),
+        Resource::Database(name) => (listing(Kind::Database, &[]), Some(name)),
+    };
+    let out = match run(state.service, token, sql).await {
+        Ok(out) => out,
+        Err(e) => return failure(&e.error, e.query_id.as_deref()),
+    };
+    let listed = names(&out);
+    let Some(database) = database else {
+        let objects: Vec<Value> = listed.iter().map(|name| json!({"name": name})).collect();
+        return Json(objects).into_response();
+    };
+    let wanted = match database.strip_prefix('"') {
+        Some(quoted) => quoted.trim_end_matches('"').replace("\"\"", "\""),
+        None => database.to_ascii_uppercase(),
+    };
+    if listed.contains(&wanted) {
+        Json(json!({"name": wanted})).into_response()
+    } else {
+        let message = format!("SQL compilation error:\nDatabase '{wanted}' does not exist.");
+        failure(&SfError::new("002003", "02000", message), None)
+    }
+}
+
+/// The query string of a `POST`.
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct CreateQuery {
+    #[serde(rename = "createMode")]
+    create_mode: Option<String>,
+    kind: Option<String>,
+}
+
+/// `POST /api/v2/…`: makes the object that the body defines.
+pub(crate) async fn post(
+    State(state): State<AppState>,
+    Path(path): Path<String>,
+    Query(query): Query<CreateQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let token = match session_token(&headers) {
+        Ok(token) => token.to_string(),
+        Err(e) => return failure(&e, None),
+    };
+    let Some(Resource::Collection(kind, above)) = resource(&path) else {
+        return not_found(&path);
+    };
+    let sql = serde_json::from_slice(&body)
+        .map_err(invalid)
+        .and_then(|definition| {
+            let mode = CreateMode::of(query.create_mode.as_deref())?;
+            statement(kind, &above, definition, mode, query.kind)
+        });
+    let sql = match sql {
+        Ok(sql) => sql,
+        Err(e) => return failure(&e, None),
+    };
+    match run(state.service, token, sql).await {
+        Ok(out) => {
+            let status = out.rows.first().and_then(|row| row.first()).and_then(text);
+            Json(json!({"status": status})).into_response()
+        }
+        Err(e) => failure(&e.error, e.query_id.as_deref()),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn sql(kind: Kind, above: &[&str], definition: Value) -> SfResult<String> {
+        let above: Vec<String> = above.iter().map(ToString::to_string).collect();
+        statement(kind, &above, definition, CreateMode::Error, None)
+    }
+
+    #[test]
+    fn paths_name_collections_at_their_depth() {
+        let tables = |names: &[&str]| {
+            let above = names.iter().map(ToString::to_string).collect();
+            Some(Resource::Collection(Kind::Table, above))
+        };
+        assert_eq!(
+            resource("databases/d/schemas/s/tables/"),
+            tables(&["d", "s"])
+        );
+        assert_eq!(resource("tables/"), None);
+        assert_eq!(resource("databases/d/tables/"), None);
+        assert_eq!(resource("databases/d;x/schemas"), None);
+        assert_eq!(resource("tasks"), None);
+    }
+
+    #[test]
+    fn a_definition_is_one_create_statement() {
+        let table = json!({"name": "t", "kind": "transient", "columns": [
+            {"name": "i", "datatype": "number(10, 0)", "autoincrement_start": 5},
+        ]});
+        assert_eq!(
+            sql(Kind::Table, &["d", "s"], table).unwrap(),
+            "CREATE TRANSIENT TABLE d.s.t (i number(10, 0) AUTOINCREMENT START 5 INCREMENT 1)"
+        );
+        let warehouse = json!({"name": "w", "warehouse_size": "XSMALL", "auto_resume": "true"});
+        assert_eq!(
+            sql(Kind::Warehouse, &[], warehouse).unwrap(),
+            "CREATE WAREHOUSE w WAREHOUSE_SIZE = 'XSMALL' AUTO_RESUME = true"
+        );
+        let role = json!({"name": "\"a \"\"b\"\"\"", "comment": "it's"});
+        assert_eq!(
+            sql(Kind::Role, &[], role).unwrap(),
+            "CREATE ROLE \"a \"\"b\"\"\" COMMENT = 'it''s'"
+        );
+    }
+
+    #[test]
+    fn names_and_types_cannot_hold_more_sql() {
+        for definition in [
+            json!({"name": "a b"}),
+            json!({"name": "\"a\" x \""}),
+            json!({"name": "a", "columns": [{"name": "i", "datatype": "int) select (1"}]}),
+            json!({"name": "a", "columns": [{"name": "i", "datatype": "int, j int"}]}),
+        ] {
+            assert!(
+                sql(Kind::Table, &["d", "s"], definition.clone()).is_err(),
+                "{definition}"
+            );
+        }
+    }
+}

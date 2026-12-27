@@ -39,7 +39,7 @@ fn parse_body<T: for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, SfError> 
 }
 
 /// Reads the session token from `Authorization: Snowflake Token="…"`.
-fn session_token(headers: &HeaderMap) -> Result<&str, SfError> {
+pub(crate) fn session_token(headers: &HeaderMap) -> Result<&str, SfError> {
     headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
