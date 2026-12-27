@@ -28,7 +28,11 @@
 //! The engine has functions of these names with other rules: they take any
 //! parameters that the `regex` crate knows and read its replacement syntax.
 //!
-//! A row with a NULL argument is NULL, whatever the pattern. The patterns can come
+//! A row with a NULL argument is NULL, whatever the pattern. A position below 1,
+//! or an occurrence below 1 (below 0 for `REGEXP_REPLACE`), fails with `100050`,
+//! unless the text, the pattern, the position, the replacement, the parameters or
+//! the group is NULL; a NULL occurrence or return option does not prevent it
+//! (recorded, #631). The patterns can come
 //! from a column, so a call can fail on some rows only; [`tried`] is for
 //! [`crate::guard`], as in [`crate::domains`].
 
@@ -87,6 +91,17 @@ pub(crate) fn functions() -> impl Iterator<Item = ScalarUDF> {
     NAMES
         .into_iter()
         .map(|(kind, ..)| ScalarUDF::from(Matcher::new(kind, false)))
+}
+
+/// Whether a call of `name` can fail although its argument `at` is NULL: an
+/// occurrence or `REGEXP_INSTR`'s return option, beside a bad position.
+pub(crate) fn null_still_fails(name: &str, at: usize) -> bool {
+    matches!(
+        (name, at),
+        ("regexp_instr", 3 | 4)
+            | ("regexp_substr" | "regexp_substr_all", 3)
+            | ("regexp_replace", 4)
+    )
 }
 
 /// Whether `name` is one of these functions.
@@ -397,6 +412,37 @@ impl Patterns {
         }
         Ok(Some(compiled))
     }
+}
+
+impl Patterns {
+    /// Whether the row has a pattern and parameters, neither of them NULL.
+    fn given(&self, row: usize) -> bool {
+        self.pattern.get(row).is_some()
+            && self
+                .parameters
+                .as_ref()
+                .is_none_or(|p| p.get(row).is_some())
+    }
+}
+
+/// `100050` for a position or an occurrence below 1.
+fn positive(n: i64, what: &str) -> Result<()> {
+    if n < 1 {
+        return Err(bad_count(n, &format!("{what} must be positive")));
+    }
+    Ok(())
+}
+
+/// `Some` if the position and the occurrence, unless it is NULL, count from 1.
+fn from_one(position: i64, occurrence: Option<i64>) -> Result<Option<()>> {
+    positive(position, "Position")?;
+    occurrence.map_or(Ok(()), |n| positive(n, "Occurrence"))?;
+    Ok(Some(()))
+}
+
+fn bad_count(n: i64, reason: &str) -> DataFusionError {
+    let message = format!("Invalid parameter value: {n}. Reason: {reason}");
+    sf(SfError::new("100050", "22023", message))
 }
 
 /// A part of a replacement.
@@ -751,20 +797,24 @@ impl Matcher {
         let option = integers(call, 4, 0)?;
         let group = call.args.get(6).map(Integers::new).transpose()?;
         let places = (0..rows).map(|row| {
-            let (Some(text), Some(position), Some(occurrence), Some(option)) = (
-                text.get(row),
-                position.get(row),
-                occurrence.get(row),
-                option.get(row),
-            ) else {
-                return Ok(None);
-            };
             let group = match &group {
                 None => None,
                 Some(group) => match group.get(row) {
                     Some(group) => Some(group),
                     None => return Ok(None),
                 },
+            };
+            let (Some(text), Some(position), true) =
+                (text.get(row), position.get(row), patterns.given(row))
+            else {
+                return Ok(None);
+            };
+            let occurrence = occurrence.get(row);
+            if self.or_null(from_one(position, occurrence))?.is_none() {
+                return Ok(None);
+            }
+            let (Some(occurrence), Some(option)) = (occurrence, option.get(row)) else {
+                return Ok(None);
             };
             let place = patterns.get(row).and_then(|compiled| {
                 let Some(compiled) = compiled else {
@@ -801,17 +851,24 @@ impl Matcher {
         let group = call.args.get(5).map(Integers::new).transpose()?;
         let all = self.kind == Kind::SubstrAll;
         let found = (0..rows).map(|row| {
-            let (Some(text), Some(position), Some(occurrence)) =
-                (text.get(row), position.get(row), occurrence.get(row))
-            else {
-                return Ok(None);
-            };
             let group = match &group {
                 None => None,
                 Some(group) => match group.get(row) {
                     Some(group) => Some(group),
                     None => return Ok(None),
                 },
+            };
+            let (Some(text), Some(position), true) =
+                (text.get(row), position.get(row), patterns.given(row))
+            else {
+                return Ok(None);
+            };
+            let occurrence = occurrence.get(row);
+            if self.or_null(from_one(position, occurrence))?.is_none() {
+                return Ok(None);
+            }
+            let Some(occurrence) = occurrence else {
+                return Ok(None);
             };
             let found = patterns.get(row).and_then(|compiled| {
                 let Some(compiled) = compiled else {
@@ -855,12 +912,21 @@ impl Matcher {
         let mut parsed: Option<(Rc<Compiled>, String, Vec<Part>)> = None;
         let mut results = StringBuilder::with_capacity(rows, 0);
         for row in 0..rows {
-            let (Some(text), Some(new), Some(position), Some(occurrence)) = (
+            let (Some(text), Some(new), Some(position), true) = (
                 text.get(row),
                 new.get(row),
                 position.get(row),
-                occurrence.get(row),
+                patterns.given(row),
             ) else {
+                results.append_null();
+                continue;
+            };
+            let occurrence = occurrence.get(row);
+            let valid = positive(position, "Position").and_then(|()| match occurrence {
+                Some(n) if n < 0 => Err(bad_count(n, "Occurrence must not be negative")),
+                _ => Ok(()),
+            });
+            let (Some(()), Some(occurrence)) = (self.or_null(valid.map(Some))?, occurrence) else {
                 results.append_null();
                 continue;
             };
@@ -1013,10 +1079,14 @@ impl ScalarUDFImpl for Matcher {
                 Kind::Count => {
                     let position = integers(&call, 2, 1)?;
                     let counts = (0..rows).map(|row| {
-                        let (Some(text), Some(position)) = (text.get(row), position.get(row))
+                        let (Some(text), Some(position), true) =
+                            (text.get(row), position.get(row), patterns.given(row))
                         else {
                             return Ok(None);
                         };
+                        if self.or_null(from_one(position, None))?.is_none() {
+                            return Ok(None);
+                        }
                         let compiled = self.or_null(patterns.get(row))?;
                         Ok(compiled.map(|compiled| {
                             let from = offset(text, position);

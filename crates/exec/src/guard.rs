@@ -630,10 +630,14 @@ impl<'a> EarlyCopy<'a> {
         }
         let mut failures = Vec::new();
         let mut inputs = Vec::new();
+        let mut at = 0;
         expr.apply_children(|input| {
             failures.extend(self.failed(input)?);
             let input = self.tried(input)?.data;
-            if input.as_literal().is_none() {
+            let needed = !matches!(expr, Expr::ScalarFunction(f)
+                if regexp::null_still_fails(f.func.name(), at));
+            at += 1;
+            if needed && input.as_literal().is_none() {
                 inputs.push(input.is_not_null());
             }
             Ok(TreeNodeRecursion::Continue)
@@ -1582,7 +1586,7 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         // The last three fail only on a result of over 128 MB.
         "snowmock_trunc_part" | "date_part" | "repeat" | "lpad" | "rpad" => Class::Edge,
         // The pattern, the parameters, the replacement or the position may not be
-        // valid. A constant one that isn't fails whatever the row.
+        // valid. A constant one that isn't fails on every row that has its values.
         _ if regexp::is_one(name) => {
             if (1..call.args().len()).all(|at| literal(at).is_some()) {
                 Class::Text
