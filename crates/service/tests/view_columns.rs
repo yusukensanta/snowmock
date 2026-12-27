@@ -5,8 +5,10 @@
 
 use std::sync::Arc;
 
+use snowmock_catalog::{MetadataStore, SqliteStore};
 use snowmock_core::{Timestamp, VirtualClock};
 use snowmock_service::{Credentials, RequestedContext, Service};
+use snowmock_storage::PartitionStore;
 
 struct Session {
     svc: Service,
@@ -16,7 +18,11 @@ struct Session {
 impl Session {
     fn new() -> Self {
         let clock = VirtualClock::starting_at(Timestamp::from_micros(1_798_200_000_000_000));
-        let svc = Service::new(Arc::new(clock));
+        Self::of(Service::new(Arc::new(clock)))
+    }
+
+    /// A session of `svc` in the schema `d.public`.
+    fn of(svc: Service) -> Self {
         let credentials = Credentials {
             account: None,
             user: Some("tester".into()),
@@ -126,6 +132,41 @@ fn a_view_of_a_view_names_the_broken_one() {
     ] {
         assert_eq!(s.outcome(sql), count(1, 2), "{sql}");
     }
+    // Neither can a view be made over it.
+    for sql in [
+        "create view x as select a from v",
+        "create view y (c) as select * from v",
+    ] {
+        assert_eq!(s.outcome(sql), count(1, 2), "{sql}");
+    }
     s.run("alter table t drop column b");
     s.run("select * from w");
+}
+
+/// A view that an earlier version made has no columns kept with it, and is read
+/// as before.
+#[test]
+fn a_view_without_kept_columns_is_not_refused() {
+    let dir = std::env::temp_dir().join(format!("snowmock-views-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let catalog = Arc::new(SqliteStore::open(&dir.join("metadata.sqlite3")).unwrap());
+    let clock = VirtualClock::starting_at(Timestamp::from_micros(1_798_200_000_000_000));
+    let files = PartitionStore::local(&dir).unwrap();
+    let s = Session::of(Service::with_storage(
+        Arc::new(clock),
+        catalog.clone(),
+        files,
+    ));
+    for sql in ["create table t (a int)", "create view v as select * from t"] {
+        s.run(sql);
+    }
+    let found = catalog.objects("VIEW", Some("D"), Some("PUBLIC")).unwrap();
+    let mut view = found.into_iter().next().unwrap();
+    assert!(view.properties.remove("snowmock.columns").is_some());
+    let key = view.key.clone();
+    catalog.update_object(&key, view).unwrap();
+    s.run("alter table t add column b int");
+    assert_eq!(s.outcome("select * from v"), "A,B");
+    let _ = std::fs::remove_dir_all(&dir);
 }

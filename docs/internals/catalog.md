@@ -196,7 +196,7 @@ A list of changes of columns (`ALTER` or `MODIFY`, in brackets or not) is made a
 - **Syntax errors of a list in `ALTER TABLE`.** Snowflake can report two places; snowmock reports the first. For a second `ADD`, `ADD (…)` behind `COLUMN` and `DROP (…)` the code is `001003`, but the message is the parser's and has no place.
 - `ALTER TABLE` of a view: the other changes have the recorded errors (`002203`, `001434`, `001450`).
 - `COMMENT ON ROLE ACCOUNTADMIN` and `COMMENT ON USER` of the session's user are `002003`, because neither is a stored object here; Snowflake's answer isn't recorded.
-- `ALTER TABLE … RENAME COLUMN`: a `SELECT *` view over the table shows the new name, where Snowflake fails with `002334` ([views](views-and-ctas.md#differences)). A new name that is reserved is refused only for the words that were tried on Snowflake.
+- `ALTER TABLE … RENAME COLUMN`: a `SELECT *` view over the table then fails with `002334`, as on Snowflake ([views](views-and-ctas.md#differences)). A new name that is reserved is refused only for the words that were tried on Snowflake.
 - An unqualified target of `ALTER TABLE ... RENAME TO` stays in the table's own schema.
 - `ADD COLUMN` follows the recorded rules (#153). See [micro-partitions](micro-partitions.md) for how existing rows read the new column.
   - Its DEFAULT must be a literal, possibly in parentheses or with a minus sign (`002263` otherwise).

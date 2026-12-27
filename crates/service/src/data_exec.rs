@@ -34,7 +34,7 @@ use crate::info_schema::{missing, no_privileges};
 use crate::stage_exec::Unseen;
 use crate::table_writes::TableWrites;
 use crate::txn::Writes;
-use crate::views::{self, Expanded, Full, Views};
+use crate::views::{self, Expanded, Full, Starred, Views};
 use crate::{Bind, Column};
 
 mod insert_multi;
@@ -349,10 +349,19 @@ impl CatalogExec<'_> {
         })?;
         self.hold_results(reader)?;
         let (expanded, starred) = expanded?;
-        for (name, view, stars) in starred {
-            self.check_columns(&view, name, stars)?;
-        }
+        self.check_starred(starred)?;
         Ok(expanded)
+    }
+
+    /// [`Self::check_columns`] of the views that [`Views`] found, each once.
+    pub(crate) fn check_starred(&self, starred: Starred) -> SfResult<()> {
+        let mut checked = BTreeSet::new();
+        for (name, view, stars) in starred {
+            if checked.insert(name.clone()) {
+                self.check_columns(&view, name, stars)?;
+            }
+        }
+        Ok(())
     }
 
     /// `002057` for a view whose query gives another number of columns than it
@@ -363,7 +372,7 @@ impl CatalogExec<'_> {
             return Ok(());
         };
         // A query that doesn't plan now fails with its own error.
-        let Ok(now) = self.plan_view(view, name.clone()) else {
+        let Ok((now, _)) = self.plan_view(view, name.clone()) else {
             return Ok(());
         };
         let error = |code: &str, message: String| {
@@ -812,12 +821,16 @@ impl CatalogExec<'_> {
         Ok(Output::show(show::describe_columns(&columns)))
     }
 
-    /// The names of the columns that the query of `view`, which isn't stored,
-    /// would give it.
+    /// The names of the columns that the query of `view` gives, and the views
+    /// with a `*` that it reads. `view` needs not be stored.
     ///
     /// # Errors
     /// What compiling and planning its query fails with.
-    pub(crate) fn plan_view(&self, view: &CatalogObject, name: Full) -> SfResult<Vec<String>> {
+    pub(crate) fn plan_view(
+        &self,
+        view: &CatalogObject,
+        name: Full,
+    ) -> SfResult<(Vec<String>, Starred)> {
         let (store, variables) = (self.store, self.variables);
         let expanded = on_stack(stack::STATEMENT, move || {
             let mut reader = Views {
@@ -829,8 +842,10 @@ impl CatalogExec<'_> {
                 starred: Vec::new(),
             };
             let definition = reader.definition(view, &mut vec![name])?;
-            Ok::<_, SfError>(Expanded::new(definition.query, stack::STATEMENT))
+            let starred = std::mem::take(&mut reader.starred);
+            Ok::<_, SfError>((Expanded::new(definition.query, stack::STATEMENT), starred))
         })??;
+        let (expanded, starred) = expanded;
         let Some(query) = expanded.query() else {
             return Err(SfError::internal("a view without a query"));
         };
@@ -839,7 +854,8 @@ impl CatalogExec<'_> {
         let described = self
             .engine
             .describe_view(&sql, tables, self.statement_time(), planning)?;
-        Ok(described.into_iter().map(|column| column.name).collect())
+        let names = described.into_iter().map(|column| column.name).collect();
+        Ok((names, starred))
     }
 
     /// The columns of a view as its query gives them now.

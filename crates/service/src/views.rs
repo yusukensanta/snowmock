@@ -102,6 +102,9 @@ impl Drop for Expanded {
     }
 }
 
+/// Views whose query has a `*`, by their names.
+pub(crate) type Starred = Vec<(Full, CatalogObject, Stars)>;
+
 /// Puts views into queries.
 pub(crate) struct Views<'a> {
     pub store: &'a dyn MetadataStore,
@@ -116,7 +119,7 @@ pub(crate) struct Views<'a> {
     /// How many functions' bodies the query is in.
     pub depth: usize,
     /// The views read whose query has a `*`, each after those that it reads.
-    pub starred: Vec<(Full, CatalogObject, Stars)>,
+    pub starred: Starred,
 }
 
 /// `query`, the text of an object in this schema, with the object's own answers to
