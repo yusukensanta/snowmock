@@ -1111,6 +1111,13 @@ impl Service {
             return self.block(session, sql, mode);
         }
         if snowmock_sql::first_word(sql).as_deref() == Some("CALL") {
+            // `IDENTIFIER(…)` is a name before anything else reads the statement.
+            let named = stage_exec::named(sql, binds, &session.variables)
+                .map_err(|error| self.failed_early(session, error, mode))?;
+            let (sql, binds) = match &named {
+                Some((sql, binds)) => (sql.as_str(), binds),
+                None => (sql, binds),
+            };
             return self.call(session, sql, binds, mode);
         }
         let called = self

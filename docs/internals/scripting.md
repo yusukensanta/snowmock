@@ -57,6 +57,7 @@ Missing, `SNOWMOCK-0001`: `USING` and `DRY_RUN` (Snowflake renders such a file a
 
 `CALL p(…)` runs the body, a block, with the arguments as its first variables, and gives what it returns in one column named after the procedure.
 
+- **The name** of a `CALL` can be `db..p`, which is `db.PUBLIC.p`, or `IDENTIFIER(…)` with a text, a `?`, a session variable or, in a block, `:x` (recorded 2026-12-27). A variable that is NULL is `002139` with the variable's name as the function's, one that holds a number `000002`, an empty one `000904`.
 - **Arguments are cast** to the declared types, unlike those of a [function in SQL](sql-functions.md): `1.6` is `2` for an `INT`. A text keeps its length, whatever is declared. In a block they are SQL, where a variable needs its colon. Overloads, defaults and names work as for functions; names and places together in one call are `000943`. With `STRICT`, a NULL argument is `100072`.
 - **What it returns** is converted to the declared type too. `RETURNS TABLE (…)` gives the declared names and types to columns of the same number and families (`092230` for others), `RETURNS TABLE ()` those of the statement. Returning a value instead of a table, or the other way round, is `092225`, and a table procedure without a `RETURN` `092222`. `CALL … INTO :x` takes the value; at the top level it is `001138`.
 - **`SELECT … FROM TABLE(p(…))`** works for one with declared columns.
@@ -96,7 +97,8 @@ References: [CALL](https://docs.snowflake.com/en/sql-reference/sql/call), [Store
 - **Missing, `SNOWMOCK-0001` before anything runs**: `FOR` over an array or object, a row as a value (`x || r`), `ASYNC`, `AWAIT`, and `EXECUTE IMMEDIATE FROM` inside a block.
 - **Procedures in Python, Java, JavaScript and Scala**, Snowflake's own (`CALL SYSTEM$…`), and `WITH … AS PROCEDURE … CALL` are `SNOWMOCK-0001` or a syntax error. So is `TABLE(p(…))` with a variable or bind as an argument.
 - **`CREATE PROCEDURE` checks only the shape of the body**: its blocks, branches and loops. Snowflake checks its statements and expressions too. Here a statement that snowmock can't read may be one that Snowflake can, so the call fails instead.
-- **What only the call refuses**, with `SNOWMOCK-0001`: `EXECUTE AS RESTRICTED CALLER`, a return type that snowmock doesn't have (`GEOGRAPHY`, `VECTOR`, `ARRAY(INT)`), a procedure declared in a block, `CALL db..p()` and `CALL IDENTIFIER(…)()`.
+- **What only the call refuses**, with `SNOWMOCK-0001`: `EXECUTE AS RESTRICTED CALLER`, a return type that snowmock doesn't have (`GEOGRAPHY`, `VECTOR`, `ARRAY(INT)`), a procedure declared in a block.
+- `CALL IDENTIFIER('a b')()` and `IDENTIFIER('')` are `001003` here and `000904` on Snowflake. A bare name in the brackets is a syntax error on both, at another place.
 - **A procedure that an earlier version stored** runs with the rights of its owner, whatever it was created with: that version didn't keep `EXECUTE AS`. Create it again.
 - `RETURNS TABLE (…)` converts each value whose type changes with a query of its own: thousands of rows take seconds.
 - A procedure that returns a `VARCHAR` gives a text; on Snowflake `RETURN SQLROWCOUNT` and `RETURN (SELECT COUNT(*) …)` keep the type of a number.

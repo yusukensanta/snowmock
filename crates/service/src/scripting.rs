@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use snowmock_core::{SfError, SfResult, SfType, Value, stack};
+use snowmock_sql::script::NameFrom;
 use snowmock_sql::script::{
     self, Block, Declaration, Declared, ExceptionDeclaration, Fragment, Handler, Place, Reference,
     RowsDeclaration, RowsSource, Step,
@@ -588,6 +589,19 @@ impl Run<'_> {
                     }
                 }
                 Step::Call { call, into, .. } => {
+                    match &call.name_from {
+                        Some(NameFrom::Variable(name)) => {
+                            type_of(name, types)?;
+                        }
+                        Some(NameFrom::Session(name, at)) => {
+                            if !self.session.owners_rights
+                                && !self.session.variables.contains_key(name)
+                            {
+                                return Err(at.missing_variable(name));
+                            }
+                        }
+                        None => {}
+                    }
                     for (_, arg) in &call.args {
                         self.check_names(arg, types)?;
                     }
