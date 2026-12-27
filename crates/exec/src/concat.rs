@@ -20,8 +20,9 @@
 //! for a NULL argument by [`crate::strict_nulls`]) after the check. `||` has
 //! no engine function to wrap: it is planned as [`ConcatOperator`], which
 //! joins strings the way the engine's operator does (NULL if one is
-//! NULL) and only when they are strings or NULL, so other operand types keep
-//! the engine's behaviour.
+//! NULL). A number, a boolean, a date or a time is cast to a string first, so that
+//! it doesn't divide a chain (#398). Binary values, arrays and other types keep the
+//! engine's behaviour.
 //!
 //! A chain `a || b || c` is planned as a call in a call. To give one a type the
 //! engine writes out its arguments, at each level again, and the planners and the
@@ -46,14 +47,14 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr, RawScalarExpr};
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
-    Volatility,
+    Cast, ColumnarValue, Expr, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+    Signature, Volatility,
 };
 use datafusion::prelude::lit;
 use datafusion::sql::sqlparser::ast::BinaryOperator;
 use snowmock_core::SfError;
 
-use crate::args::Texts;
+use crate::args::{Texts, text_type};
 use crate::int_args::{MAX_STRING, lengths, sf};
 use crate::ltz::map_named;
 use crate::null_args;
@@ -89,6 +90,22 @@ fn is_text(ty: &DataType) -> bool {
     )
 }
 
+/// `side` of a `||` as a string: a number, a boolean, a date or a time is read as
+/// `::VARCHAR` writes it. `Err` with `side` for a type that `||` leaves to the engine.
+fn read(side: Expr, schema: &DFSchema) -> std::result::Result<Expr, Expr> {
+    // A chain gives a string. Asking for its type takes time for all of it.
+    if is_chain(&side) {
+        return Ok(side);
+    }
+    match side.type_of(schema) {
+        Ok(ty) if is_text(&ty) => Ok(side),
+        Ok(ty) if text_type(&ty).is_some() || matches!(ty, DataType::Timestamp(..)) => {
+            Ok(Expr::Cast(Cast::new(Box::new(side), DataType::Utf8)))
+        }
+        _ => Err(side),
+    }
+}
+
 impl ExprPlanner for OperatorPlanner {
     fn plan_binary_op(
         &self,
@@ -98,13 +115,14 @@ impl ExprPlanner for OperatorPlanner {
         if expr.op != BinaryOperator::StringConcat {
             return Ok(PlannerResult::Original(expr));
         }
-        let text = |e: &Expr| e.type_of(schema).is_ok_and(|ty| is_text(&ty));
         let RawBinaryExpr { op, left, right } = expr;
-        // A chain before this one gives a string. Asking for its type takes time
-        // for all of it.
-        if !(is_chain(&left) || text(&left)) || !text(&right) {
-            return Ok(PlannerResult::Original(RawBinaryExpr { op, left, right }));
-        }
+        let (left, right) = match (read(left, schema), read(right, schema)) {
+            (Ok(left), Ok(right)) => (left, right),
+            (left, right) => {
+                let (Ok(left) | Err(left), Ok(right) | Err(right)) = (left, right);
+                return Ok(PlannerResult::Original(RawBinaryExpr { op, left, right }));
+            }
+        };
         Ok(PlannerResult::Planned(Expr::ScalarFunction(
             ScalarFunction::new_udf(self.operator.clone(), vec![left, right]),
         )))
@@ -721,5 +739,27 @@ mod tests {
         }
         let e = query(&format!("repeat('a', {n}) || 'b' || 'c'")).unwrap_err();
         assert_eq!(e.code, "100078");
+    }
+
+    #[test]
+    fn other_types_are_joined_as_their_text() {
+        // Recorded on Snowflake 2026-12-27.
+        for (expr, expected) in [
+            ("7::number(38,0) || 1.5::number(5,2)", "71.50"),
+            ("1 || 2", "12"),
+            ("'x' || 1.50", "x1.5"),
+            ("'x' || true || '2020-01-02'::date", "xtrue2020-01-02"),
+            ("'2020-01-02'::date || 7", "2020-01-027"),
+            (
+                "'x' || '2020-01-02 03:04:05.678'::timestamp_ntz(3)",
+                "x2020-01-02 03:04:05.678",
+            ),
+        ] {
+            assert_eq!(query(expr).unwrap(), text(expected), "{expr}");
+        }
+        assert_eq!(query("7 || NULL").unwrap(), Value::Null);
+        let n = MAX_STRING;
+        let e = query(&format!("length(repeat('a', {n}) || 1::number(38,0))")).unwrap_err();
+        assert_eq!((e.code.as_str(), e.sqlstate.as_str()), ("100078", "22000"));
     }
 }

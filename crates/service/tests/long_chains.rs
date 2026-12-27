@@ -77,6 +77,11 @@ fn hundreds_of_terms_are_planned_in_seconds() {
         format!("select {} from t", chain("a", " - ", 990)),
         format!("select a from t where {} > 0", chain("a", " + ", 990)),
         format!("select {} from t", chain("a::float", " + ", 800)),
+        format!("select {} from t", chain("s || a || n", " || ", 300)),
+        format!(
+            "select {0}, count(*) from t group by {0}",
+            chain("a || '-'", " || ", 300)
+        ),
         format!(
             "select a from t where {} > 0",
             chain("n::float", " * ", 800)
