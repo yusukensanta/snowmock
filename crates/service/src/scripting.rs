@@ -1679,13 +1679,14 @@ impl<'a> Run<'a> {
                 let code = variables::text(&self.variable(name)?.value);
                 (Value::opt_text(code), TEXT)
             }
-            Some(name) => match self.declared_variable(name)?.first {
-                Some(first) => first,
-                None => {
+            Some(name) => {
+                if let Some(first) = self.declared_variable(name)?.first {
+                    first
+                } else {
                     let variable = self.variable(name).map_err(in_expression(value.place))?;
                     (variable.value, variable.ty)
                 }
-            },
+            }
             None => self
                 .evaluated(&select(value), value)
                 .map_err(in_expression(value.place))?,
