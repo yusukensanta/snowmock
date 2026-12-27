@@ -264,11 +264,14 @@ fn filters_a_window(plan: &LogicalPlan, columns: Vec<Column>) -> bool {
     match plan {
         LogicalPlan::Window(window) => {
             let input = window.input.schema();
-            let computed = columns.iter().any(|c| !input.has_column(c));
-            computed
+            let (passed, computed): (Vec<_>, Vec<_>) =
+                columns.into_iter().partition(|c| input.has_column(c));
+            (!computed.is_empty()
                 && plan
                     .exists(|node| Ok(node.contains_outer_reference()))
-                    .unwrap_or(false)
+                    .unwrap_or(false))
+                // The column can be that of a window function further in.
+                || filters_a_window(&window.input, passed)
         }
         LogicalPlan::Projection(p) => {
             let exprs = columns.iter().filter_map(|c| p.expr.get(index(c)?));

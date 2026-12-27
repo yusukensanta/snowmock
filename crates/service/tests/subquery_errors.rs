@@ -161,6 +161,15 @@ fn a_correlated_exists_or_in_with_a_limit_is_refused() {
         exists(&format!(
             "select 1 from (select id, row_number() over (order by y) r {eq}) where r = 1"
         )),
+        // Whichever of two window functions is filtered.
+        exists(&format!(
+            "select y, row_number() over (order by y) r1, count(*) over (partition by id) r2 \
+             {eq} qualify r1 = 1"
+        )),
+        exists(&format!(
+            "select y, row_number() over (order by y) r1, count(*) over (partition by id) r2 \
+             {eq} qualify r2 = 1"
+        )),
         // The inner query reads a table of the outer one, not of `a`.
         exists(
             "select 1 from b, lateral (select c.y from b c where c.id = b.id limit 1) l \
