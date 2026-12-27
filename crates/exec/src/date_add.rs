@@ -24,10 +24,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::timezone::Tz;
-use arrow::array::{Array, ArrayRef, AsArray, Decimal128Builder, PrimitiveArray};
+use arrow::array::{
+    Array, ArrayRef, AsArray, Date32Array, Decimal128Builder, Time64NanosecondArray,
+};
 use arrow::datatypes::{
-    ArrowPrimitiveType, DataType, Date32Type, Field, FieldRef, Int16Type, Int64Type,
-    Time64NanosecondType, TimeUnit, TimestampNanosecondType,
+    DataType, Date32Type, Field, FieldRef, Int64Type, Time64NanosecondType, TimeUnit,
 };
 use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
@@ -43,11 +44,11 @@ use snowmock_core::SfError;
 use crate::StatementTime;
 use crate::date_trunc::{Part, civil_from_days, cut_day, days_from_civil, instant, local};
 use crate::detect;
+use crate::instants::{self, Stamp, at_offset, ltz_type, ntz_type};
 use crate::int_args;
-use crate::ltz::{ltz_type, zone};
+use crate::ltz::zone;
 use crate::mixed_bytes::{invalid_arguments, type_name, type_names};
 use crate::now::{NTZ_SCALE, SCALE};
-use crate::timestamp_tz::{self, is_timestamp_tz};
 use crate::variant;
 use crate::week::{arity_error, sf};
 
@@ -118,13 +119,14 @@ impl Kind {
         Some(match ty {
             DataType::Date32 => Self::Date,
             DataType::Time64(TimeUnit::Nanosecond) => Self::Time,
-            DataType::Timestamp(TimeUnit::Nanosecond, None) => Self::Ntz,
-            DataType::Timestamp(TimeUnit::Nanosecond, Some(_)) => Self::Ltz,
-            ty if is_timestamp_tz(ty) => Self::Tz,
             ty if ty.is_string() || variant::Kind::of(ty) == Some(variant::Kind::Variant) => {
                 Self::Text
             }
-            _ => return None,
+            ty => match Stamp::of(ty)? {
+                Stamp::Ntz => Self::Ntz,
+                Stamp::Ltz => Self::Ltz,
+                Stamp::Tz => Self::Tz,
+            },
         })
     }
 
@@ -136,7 +138,7 @@ impl Kind {
     fn read(self, value: Expr) -> Result<Expr> {
         let ty = match self {
             Self::Date => DataType::Date32,
-            Self::Ntz => DataType::Timestamp(TimeUnit::Nanosecond, None),
+            Self::Ntz => ntz_type(),
             Self::Ltz => ltz_type(),
             Self::Time | Self::Tz | Self::Text => {
                 return internal_err!("nothing is read as {self:?}");
@@ -328,11 +330,7 @@ pub(crate) fn sums(expr: &Expr) -> Result<usize> {
 /// The type of a value in the message for one that can't be added to.
 fn shown_type(value: &Expr, schema: &DFSchema) -> Result<String> {
     match value {
-        Expr::Cast(c)
-            if c.field.data_type() == &DataType::Timestamp(TimeUnit::Nanosecond, None) =>
-        {
-            Ok("TIMESTAMP_NTZ(9)".to_string())
-        }
+        Expr::Cast(c) if c.field.data_type() == &ntz_type() => Ok("TIMESTAMP_NTZ(9)".to_string()),
         value => type_name(value, schema),
     }
 }
@@ -489,27 +487,20 @@ fn out_of_range() -> DataFusionError {
     ))
 }
 
-/// Each value of `values` with the amount beside it, by `add`, which gives
-/// `None` for a result that can't be held.
-fn each<T: ArrowPrimitiveType>(
-    values: &ArrayRef,
+/// Each of `values` with the amount beside it, by `add`, which gives `None` for
+/// a result that can't be held.
+fn each<V, R>(
+    values: impl Iterator<Item = Option<V>>,
     amounts: &ArrayRef,
-    add: impl Fn(T::Native, i64) -> Option<T::Native>,
-) -> Result<PrimitiveArray<T>> {
-    let (values, amounts) = (
-        values.as_primitive::<T>(),
-        amounts.as_primitive::<Int64Type>(),
-    );
-    values
-        .iter()
-        .zip(amounts)
-        .map(|(value, amount)| {
-            let (Some(value), Some(amount)) = (value, amount) else {
-                return Ok(None);
-            };
-            add(value, amount).map(Some).ok_or_else(out_of_range)
-        })
-        .collect()
+    add: impl Fn(V, i64) -> Option<R>,
+) -> impl Iterator<Item = Result<Option<R>>> {
+    let amounts = amounts.as_primitive::<Int64Type>();
+    values.zip(amounts).map(move |(value, amount)| {
+        let (Some(value), Some(amount)) = (value, amount) else {
+            return Ok(None);
+        };
+        add(value, amount).map(Some).ok_or_else(out_of_range)
+    })
 }
 
 /// How many months, or else days, `amount` of `part` are. `None` for a part
@@ -553,19 +544,18 @@ fn add_wall(wall: i128, part: Part, amount: i64) -> Option<i128> {
 }
 
 /// An instant with `amount` of `part` added in `tz`.
-fn add_zoned(ns: i64, part: Part, amount: i64, tz: Tz) -> Option<i64> {
-    let offset = |at: i64| Some(local(at, Some(&tz))? - i128::from(at));
-    let out = match part {
+fn add_zoned(at: i128, part: Part, amount: i64, tz: Tz) -> Option<i128> {
+    let offset = |at: i128| Some(local(at, Some(&tz))? - at);
+    match part {
         Part::Year | Part::Quarter | Part::Month => {
-            instant(add_wall(local(ns, Some(&tz))?, part, amount)?, Some(&tz))?
+            instant(add_wall(local(at, Some(&tz))?, part, amount)?, Some(&tz))
         }
         Part::Week | Part::Day => {
-            let moved = add_wall(i128::from(ns), part, amount)?;
-            moved + offset(ns)? - offset(i64::try_from(moved).ok()?)?
+            let moved = add_wall(at, part, amount)?;
+            Some(moved + offset(at)? - offset(moved)?)
         }
-        _ => add_wall(i128::from(ns), part, amount)?,
-    };
-    i64::try_from(out).ok()
+        _ => add_wall(at, part, amount),
+    }
 }
 
 /// The place in time of a value: its wall clock and its instant, in nanoseconds
@@ -575,49 +565,45 @@ type Moment = (i128, i128);
 impl DateMath {
     fn add(&self, values: &ArrayRef, amounts: &ArrayRef, part: Part) -> Result<ArrayRef> {
         Ok(match values.data_type() {
-            DataType::Date32 => Arc::new(each::<Date32Type>(values, amounts, |day, n| {
-                let day = add_days(i64::from(day), calendar(part, n)?)?;
-                i32::try_from(day).ok()
-            })?),
+            DataType::Date32 => {
+                let days = values.as_primitive::<Date32Type>().iter();
+                let out = each(days, amounts, |day, n| {
+                    let day = add_days(i64::from(day), calendar(part, n)?)?;
+                    i32::try_from(day).ok()
+                });
+                Arc::new(out.collect::<Result<Date32Array>>()?)
+            }
             DataType::Time64(TimeUnit::Nanosecond) => {
-                Arc::new(each::<Time64NanosecondType>(values, amounts, |time, n| {
+                let times = values.as_primitive::<Time64NanosecondType>().iter();
+                let out = each(times, amounts, |time, n| {
                     let time = add_wall(i128::from(time), part, n)?;
                     i64::try_from(time.rem_euclid(DAY)).ok()
-                })?)
+                });
+                Arc::new(out.collect::<Result<Time64NanosecondArray>>()?)
             }
-            DataType::Timestamp(TimeUnit::Nanosecond, None) => {
-                Arc::new(each::<TimestampNanosecondType>(
-                    values,
-                    amounts,
-                    |ns, n| i64::try_from(add_wall(i128::from(ns), part, n)?).ok(),
-                )?)
-            }
-            DataType::Timestamp(TimeUnit::Nanosecond, name) => {
-                let tz = zone(&self.time_zone)?;
-                let out = each::<TimestampNanosecondType>(values, amounts, |ns, n| {
-                    add_zoned(ns, part, n, tz)
-                })?;
-                Arc::new(out.with_timezone_opt(name.clone()))
-            }
-            ty if is_timestamp_tz(ty) => {
-                let moments = self.moments(values, false)?;
-                let amounts = amounts.as_primitive::<Int64Type>();
-                let mut instants = Vec::with_capacity(moments.len());
-                let mut offsets = Vec::with_capacity(moments.len());
-                for (moment, amount) in moments.into_iter().zip(amounts) {
-                    let (Some((wall, at)), Some(amount)) = (moment, amount) else {
-                        instants.push(None);
-                        offsets.push(None);
-                        continue;
-                    };
-                    let out = add_wall(wall, part, amount).map(|w| w - (wall - at));
-                    let out = out.and_then(|ns| i64::try_from(ns).ok());
-                    instants.push(Some(out.ok_or_else(out_of_range)?));
-                    offsets.push(i16::try_from((wall - at) / 60_000_000_000).ok());
+            ty => match Stamp::of(ty) {
+                Some(Stamp::Ntz) => {
+                    let out = each(instants::values(values)?, amounts, |wall, n| {
+                        add_wall(wall, part, n)
+                    });
+                    instants::column(false, out, out_of_range)?
                 }
-                timestamp_tz::column(instants, offsets)?
-            }
-            other => return internal_err!("nothing is added to {other}"),
+                Some(Stamp::Ltz) => {
+                    let tz = zone(&self.time_zone)?;
+                    let out = each(instants::values(values)?, amounts, |at, n| {
+                        add_zoned(at, part, n, tz)
+                    });
+                    instants::column(true, out, out_of_range)?
+                }
+                Some(Stamp::Tz) => {
+                    let out = each(instants::zoned(values)?, amounts, |(at, minutes), n| {
+                        let wall = at_offset(at, minutes);
+                        Some((add_wall(wall, part, n)? - (wall - at), minutes))
+                    });
+                    instants::zoned_column(out, out_of_range)?
+                }
+                None => return internal_err!("nothing is added to {ty}"),
+            },
         })
     }
 
@@ -643,38 +629,6 @@ impl DateMath {
                 .iter()
                 .map(|v| v.map(|time| plain(time.into())))
                 .collect(),
-            DataType::Timestamp(TimeUnit::Nanosecond, None) => values
-                .as_primitive::<TimestampNanosecondType>()
-                .iter()
-                .map(|v| v.map(|ns| plain(ns.into())))
-                .collect(),
-            DataType::Timestamp(TimeUnit::Nanosecond, Some(_)) => {
-                let tz = zone(&self.time_zone)?;
-                values
-                    .as_primitive::<TimestampNanosecondType>()
-                    .iter()
-                    .map(|v| {
-                        v.map(|ns| match local(ns, Some(&tz)) {
-                            Some(wall) => Ok((wall, ns.into())),
-                            None => Err(out_of_range()),
-                        })
-                        .transpose()
-                    })
-                    .collect::<Result<_>>()?
-            }
-            ty if is_timestamp_tz(ty) => {
-                let values = values.as_struct();
-                let instants = values.column(0).as_primitive::<TimestampNanosecondType>();
-                let offsets = values.column(1).as_primitive::<Int16Type>();
-                (0..values.len())
-                    .map(|i| {
-                        (values.is_valid(i) && instants.is_valid(i)).then(|| {
-                            let at = i128::from(instants.value(i));
-                            (at + i128::from(offsets.value(i)) * 60_000_000_000, at)
-                        })
-                    })
-                    .collect()
-            }
             DataType::Utf8 => {
                 let tz = zone(&self.time_zone)?;
                 let moment = |text: &str| {
@@ -698,7 +652,23 @@ impl DateMath {
                     .map(|v| v.map(moment).transpose())
                     .collect::<Result<_>>()?
             }
-            other => return internal_err!("{other} is no date or time"),
+            ty => match Stamp::of(ty) {
+                Some(Stamp::Ntz) => instants::values(values)?.map(|v| v.map(plain)).collect(),
+                Some(Stamp::Ltz) => {
+                    let tz = zone(&self.time_zone)?;
+                    let moment = |at| match local(at, Some(&tz)) {
+                        Some(wall) => Ok((wall, at)),
+                        None => Err(out_of_range()),
+                    };
+                    instants::values(values)?
+                        .map(|v| v.map(moment).transpose())
+                        .collect::<Result<_>>()?
+                }
+                Some(Stamp::Tz) => instants::zoned(values)?
+                    .map(|v| v.map(|(at, minutes)| (at_offset(at, minutes), at)))
+                    .collect(),
+                None => return internal_err!("{ty} is no date or time"),
+            },
         })
     }
 

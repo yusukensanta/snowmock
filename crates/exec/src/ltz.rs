@@ -54,6 +54,7 @@ use snowmock_core::{SfError, SfResult};
 use crate::as_text;
 use crate::date_trunc::{civil_from_days, instant, local};
 use crate::detect;
+use crate::instants::ltz_type;
 use crate::lazy;
 use crate::number_text;
 use crate::plan_widths;
@@ -83,10 +84,6 @@ pub(crate) fn to_ltz(try_: bool, time_zone: &str) -> ScalarUDF {
 pub(crate) fn zone(name: &str) -> Result<Tz> {
     name.parse()
         .or_else(|e| internal_err!("time zone {name}: {e}"))
-}
-
-pub(crate) fn ltz_type() -> DataType {
-    DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()))
 }
 
 fn zoned(ty: &DataType) -> bool {
@@ -199,7 +196,7 @@ fn convert_plain(array: &ArrayRef, to: &DataType, tz: Tz, safe: bool) -> Result<
     // The wall clock of each instant, and how far it is ahead of UTC.
     let walls = ns.iter().map(|v| {
         v.map(|v| {
-            local(v, Some(&tz))
+            local(v.into(), Some(&tz))
                 .map(|wall| (wall, wall - i128::from(v)))
                 .ok_or_else(overflow)
         })
@@ -288,7 +285,7 @@ fn has_offset(text: &str, in_utc: i64) -> bool {
 /// The instant of a wall clock in `tz`; `None` outside the range of
 /// nanoseconds.
 pub(crate) fn from_wall(wall: i128, tz: Tz, string: bool) -> Option<i64> {
-    let at = |ns: i128| local(i64::try_from(ns).ok()?, Some(&tz)).map(|w| w - ns);
+    let at = |ns: i128| local(ns, Some(&tz)).map(|w| w - ns);
     let mut out = instant(wall, Some(&tz))?;
     // A string in a skipped time, west of UTC and past its first second.
     if string && at(out)? + out != wall {
@@ -304,10 +301,8 @@ pub(crate) fn from_wall(wall: i128, tz: Tz, string: bool) -> Option<i64> {
 /// The offset from UTC of the time zone `name` at an instant, in nanoseconds.
 pub(crate) fn offset_at(nanos: i128, name: &str) -> SfResult<i128> {
     let tz = zone(name).map_err(|e| SfError::internal(e.to_string()))?;
-    let wall = i64::try_from(nanos)
-        .ok()
-        .and_then(|ns| local(ns, Some(&tz)));
-    wall.map(|wall| wall - nanos)
+    local(nanos, Some(&tz))
+        .map(|wall| wall - nanos)
         .ok_or_else(|| SfError::internal(format!("no wall clock in {name} for {nanos}")))
 }
 
@@ -344,7 +339,7 @@ fn date_and_time(wall: i128) -> Result<(String, String)> {
 
 /// The instant `ns` as text a column of type `to` reads.
 fn cell_text(ns: i64, to: &DataType, tz: Tz) -> Result<String> {
-    let wall = local(ns, Some(&tz)).ok_or_else(overflow)?;
+    let wall = local(ns.into(), Some(&tz)).ok_or_else(overflow)?;
     let (date, time) = date_and_time(wall)?;
     Ok(match to {
         DataType::Date32 => format!("{OWN_TEXT}{date}"),

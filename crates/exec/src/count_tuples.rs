@@ -15,7 +15,8 @@ use datafusion::functions::math::expr_fn::isnan;
 use datafusion::logical_expr::expr::Cast;
 use datafusion::logical_expr::{Expr, LogicalPlan, lit, when};
 
-use crate::ltz::{ltz_type, map_named};
+use crate::instants::ltz_type;
+use crate::ltz::map_named;
 use crate::timestamp_tz::is_timestamp_tz;
 
 /// `plan` with each such count over one argument, and its floats as Snowflake

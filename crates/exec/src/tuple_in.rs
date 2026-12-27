@@ -27,7 +27,8 @@ use datafusion::logical_expr::expr::Cast;
 use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, Operator, lit};
 use snowmock_core::SfError;
 
-use crate::ltz::{input_schema, ltz_type, map_named};
+use crate::instants::ltz_type;
+use crate::ltz::{input_schema, map_named};
 use crate::timestamp_tz::is_timestamp_tz;
 use crate::typing::{IsBytes as _, TypeOf as _};
 

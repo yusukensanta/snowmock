@@ -639,10 +639,11 @@ fn a_whole_number_is_seconds_as_a_timestamp() {
     f.run("create stage p file_format = (type = parquet)");
     let n = Arc::new(Int64Array::from(vec![1])) as ArrayRef;
     let big = Arc::new(Int64Array::from(vec![1_766_642_828_123])) as ArrayRef;
+    let far = Arc::new(Int64Array::from(vec![10_000_000_000])) as ArrayRef;
     f.put_bytes(
         "PUT file:///t @p/types",
         "t.parquet",
-        file(vec![("n", n), ("big", big)]),
+        file(vec![("n", n), ("big", big), ("far", far)]),
     );
     assert_eq!(
         loaded(&f, "n", "timestamp_ntz(0)", ""),
@@ -652,6 +653,12 @@ fn a_whole_number_is_seconds_as_a_timestamp() {
     assert_eq!(ltz, "1969-12-31 16:00:01.000 -0800");
     let refused = loaded(&f, "big", "timestamp_ntz", "");
     assert!(refused.starts_with("SNOWMOCK-0001 "), "{refused}");
+    // In the year 2286, which the engine doesn't have.
+    for ty in ["timestamp_ntz", "timestamp_ltz", "timestamp_tz"] {
+        let far = loaded(&f, "far", ty, "");
+        assert!(far.starts_with("SNOWMOCK-0001 "), "{ty}: {far}");
+        assert!(far.contains("1677-09-21 to 2262-04-11"), "{ty}: {far}");
+    }
 }
 
 /// The session's formats change neither what is refused nor what snowmock
