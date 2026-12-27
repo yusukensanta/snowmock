@@ -16,7 +16,12 @@ struct Found<'a> {
     files: Vec<&'a str>,
 }
 
+/// The columns of the files at a location: those of every file, by name, which
+/// without a header is by place (recorded 2026-12-27). With `ordered`, the
+/// `ORDER BY` of Snowpark, which reads a CSV file by place, files whose names
+/// disagree on the places are refused.
 pub(super) fn text_columns(
+    ordered: bool,
     format: &FileFormat,
     stage: &Stage,
     mut files: Vec<(Selected, Vec<u8>)>,
@@ -25,7 +30,8 @@ pub(super) fn text_columns(
     let mut found: Vec<Found<'_>> = Vec::new();
     // Where each name is in `found`.
     let mut places: HashMap<String, usize> = HashMap::new();
-    let mut first_names: Option<Vec<String>> = None;
+    // The names of the CSV file with the most of them so far.
+    let mut longest: Vec<String> = Vec::new();
     for (file, bytes) in &mut files {
         let path = stage.path(&file.file);
         let bytes = std::mem::take(bytes);
@@ -34,11 +40,16 @@ pub(super) fn text_columns(
                 let text = load::text(path, bytes, csv.compression)?;
                 let columns = infer::csv(&text, csv)?;
                 let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
-                // What files with different columns give isn't recorded.
-                if *first_names.get_or_insert_with(|| names.clone()) != names {
+                // Which place Snowflake gives a column then isn't determined
+                // by anything recorded.
+                if ordered && !longest.starts_with(&names) && !names.starts_with(&longest) {
                     return Err(SfError::not_supported(format!(
-                        "INFER_SCHEMA over CSV files with different columns ('{path}')"
+                        "INFER_SCHEMA ... ORDER BY over CSV files with different columns at one \
+                         place ('{path}')"
                     )));
+                }
+                if names.len() > longest.len() {
+                    longest = names;
                 }
                 columns
             }
