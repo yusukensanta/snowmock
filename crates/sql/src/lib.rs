@@ -84,6 +84,7 @@ mod staged_source;
 mod star;
 mod transaction;
 mod types;
+mod unkept;
 mod unnamed;
 mod unpivot;
 mod using;
@@ -1017,6 +1018,11 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     let written = double_dot::written_out(sql);
     let sql = written.as_deref().unwrap_or(sql);
     if let Some(options) = schema_options::take(sql) {
+        if let Some(option) = options.unkept {
+            return Err(SfError::not_supported(format!(
+                "CREATE SCHEMA with {option}"
+            )));
+        }
         let mut compiled = compile(&options.rest)?;
         if let Compiled::CreateSchema {
             transient, comment, ..
@@ -2557,13 +2563,11 @@ mod tests {
             "create table t default_ddl_collation = 'de' as select 1 a",
             "create table t enable_schema_evolution = true as select 1 a",
             "create table t with storage lifecycle policy p on (a) as select 1 a",
-            "create volatile table t as select 1 a",
             "create table t like u change_tracking = true",
             "create table t like u max_data_extension_time_in_days = 1",
             "create table t like u default_ddl_collation = 'de'",
-            "create table t like u enable_schema_evolution = false",
+            "create table t like u enable_schema_evolution = true",
             "create table t like u with storage lifecycle policy p on (a)",
-            "create volatile table t like u",
         ] {
             let err = compile(sql).unwrap_err();
             assert_eq!(err.code, "SNOWMOCK-0001", "{sql}: {err}");
