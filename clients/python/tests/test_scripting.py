@@ -158,5 +158,5 @@ def test_a_loop_over_an_array(cur):
 
 def test_a_loop_over_strings_that_are_no_json_fails_as_on_snowflake(cur):
     with pytest.raises(ProgrammingError) as error:
-        cur.execute("begin for v in split('a,b', ',') do return v; end for; end")
+        cur.execute("begin for v in split('a,b', ',') do return v || 'x'; end for; end")
     assert error.value.errno == 100069
