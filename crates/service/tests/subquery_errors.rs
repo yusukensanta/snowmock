@@ -260,3 +260,92 @@ fn what_stays_out_of_the_outer_row_runs() {
         assert_eq!(rows(&svc, &token, &sql), expected, "{sql}");
     }
 }
+
+/// The engine makes no join of an `ORDER BY` or a `UNION` in these (#1021). The rows
+/// are what Snowflake gives for such statements (recorded 2026-12-27).
+#[test]
+fn an_exists_or_in_takes_an_order_by_and_a_union() {
+    let (svc, token) = session();
+    let eq = "from b where b.id = a.id";
+    let other = "from a t where t.id = a.id + 1";
+    for (condition, expected) in [
+        (format!("exists (select 1 {eq} order by 1)"), "1"),
+        (format!("not exists (select 1 {eq} order by y)"), "2"),
+        (format!("x * 5 in (select y {eq} order by y desc)"), "1"),
+        (
+            format!("exists (select 1 {eq} union all select 1 {other})"),
+            "1",
+        ),
+        (
+            format!("exists (select y {eq} union select id {other})"),
+            "1",
+        ),
+        (
+            format!("not exists (select 1 {eq} union all select 1 {other})"),
+            "2",
+        ),
+        (
+            format!("exists (select 1 {eq} union all select 1 {other} order by 1)"),
+            "1",
+        ),
+        (
+            format!("exists (select 1 {other} union all select 1 from b where id = 99)"),
+            "1",
+        ),
+        (
+            format!("x * 5 in (select y {eq} union all select id {other})"),
+            "1",
+        ),
+        (
+            format!("x * 5 not in (select y {eq} union all select id {other})"),
+            "2",
+        ),
+        (
+            format!("x in (select y {eq} union all select x {other})"),
+            "",
+        ),
+        (
+            format!("x + 10 in (select y {eq} union select x {other})"),
+            "1",
+        ),
+        // Three queries, nested either way, and queries with an order of their own.
+        (
+            format!("x * 5 in (select y {eq} union select id {other} union all select y {eq})"),
+            "1",
+        ),
+        (
+            format!("x * 5 in ((select y {eq} union select id {other}) union all select y {eq})"),
+            "1",
+        ),
+        (
+            format!("x * 5 in (select y {eq} union all (select id {other} union select y {eq}))"),
+            "1",
+        ),
+        (
+            format!("x + 30 in (select y {eq} union select x {other} union select y {eq})"),
+            "",
+        ),
+        (
+            format!("exists ((select 1 {eq} order by 1) union all (select 1 {other} order by 1))"),
+            "1",
+        ),
+    ] {
+        let sql = format!("select id from a where {condition} order by 1");
+        assert_eq!(rows(&svc, &token, &sql), expected, "{sql}");
+    }
+    for condition in [
+        format!("exists (select 1 {eq} union all select 1 from b)"),
+        format!("x in (select y {eq} union select y from b)"),
+        format!("exists (select count(*) {eq} union all select 1 {other})"),
+        format!("exists (select 1 {eq} union all select max(y) {eq})"),
+        format!("exists (select 1 {eq} intersect select 1 {other})"),
+        format!("exists (select 1 {eq} except select 1 {other})"),
+        // An order after a `UNION` changes nothing about that.
+        format!("exists (select 1 {eq} union all select 1 from b order by 1)"),
+        format!("exists (select count(*) {eq} union all select 1 {other} order by 1)"),
+    ] {
+        let sql = format!("select id from a where {condition}");
+        let error = svc.execute(&token, &sql).err().map(|e| e.error.code);
+        assert_eq!(error.as_deref(), Some("002031"), "{sql}");
+    }
+}

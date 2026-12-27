@@ -116,6 +116,7 @@ mod sequence;
 mod session_formats;
 mod set_cells;
 mod set_numbers;
+mod set_subqueries;
 mod set_types;
 mod shift;
 mod sign;

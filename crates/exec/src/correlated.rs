@@ -58,6 +58,7 @@ use crate::hidden_aliases::ProjectHiddenAliases;
 use crate::in_names::NameInOutputs;
 use crate::lateral_having::LiftConditions;
 use crate::scalar_subqueries::HavingInValue;
+use crate::set_subqueries::{SplitUnions, union_branches};
 
 /// The engine's rules, with [`ProjectHiddenAliases`], [`DropTrueFilters`],
 /// [`LiftConditions`], [`HavingInValue`], [`NameInOutputs`] and [`ComputeCorrelatedKeys`] before the first one that decorrelates.
@@ -68,6 +69,7 @@ pub(crate) fn optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
         .position(|rule| rule.name() == "decorrelate_predicate_subquery")
         .unwrap_or(rules.len());
     rules.insert(at, Arc::new(ComputeCorrelatedKeys));
+    rules.insert(at, Arc::new(SplitUnions));
     rules.insert(at, Arc::new(NameInOutputs));
     rules.insert(at, Arc::new(HavingInValue));
     rules.insert(at, Arc::new(LiftConditions));
@@ -243,16 +245,34 @@ fn refuses(query: &Subquery, exists: bool) -> bool {
     if limited.unwrap_or(false) {
         return true;
     }
-    // What gives the rows: an aggregate without groups gives one even for none.
-    let mut node = query.subquery.as_ref();
-    loop {
-        node = match node {
-            LogicalPlan::Projection(p) => &p.input,
-            LogicalPlan::Sort(s) => &s.input,
-            LogicalPlan::SubqueryAlias(a) => &a.input,
-            LogicalPlan::Aggregate(a) => return exists && a.group_expr.is_empty() && reads(node),
-            _ => return false,
-        };
+    let mut branches = Vec::new();
+    if !union_branches(&query.subquery, exists, &mut branches) {
+        return exists && is_bare_aggregate(&query.subquery);
+    }
+    // Each query of a `UNION` reads the outer row or at least filters its own rows.
+    let filtered = |plan: &LogicalPlan| {
+        plan.exists(|node| Ok(matches!(node, LogicalPlan::Filter(_))))
+            .unwrap_or(false)
+    };
+    branches
+        .iter()
+        .any(|b| (exists && is_bare_aggregate(b)) || (!reads(b) && !filtered(b)))
+}
+
+/// Whether an aggregate without `GROUP BY` and `HAVING` gives the rows of `plan`, which
+/// reads the outer row: it has one even for no rows.
+fn is_bare_aggregate(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Projection(p) => is_bare_aggregate(&p.input),
+        LogicalPlan::Sort(s) => is_bare_aggregate(&s.input),
+        LogicalPlan::SubqueryAlias(a) => is_bare_aggregate(&a.input),
+        LogicalPlan::Aggregate(a) => {
+            a.group_expr.is_empty()
+                && plan
+                    .exists(|node| Ok(node.contains_outer_reference()))
+                    .unwrap_or(false)
+        }
+        _ => false,
     }
 }
 
