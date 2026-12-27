@@ -121,4 +121,7 @@ fn a_constant_string_for_a_semi_structured_column_is_json() {
         code("create table f (v variant) as select s from s"),
         "001010"
     );
+    let by_name = "create table g (a variant, b variant) as select '1' a, '2' b \
+                   union all by name select '3' b, s a from s";
+    assert_eq!(code(by_name), "001010");
 }

@@ -3677,6 +3677,8 @@ fn constant_columns(body: &SetExpr) -> Vec<usize> {
             .map(|(at, _)| at)
             .collect(),
         SetExpr::Query(query) => constant_columns(&query.body),
+        // `BY NAME` matches the columns by their names, not by their places.
+        SetExpr::SetOperation { set_quantifier, .. } if is_by_name(*set_quantifier) => Vec::new(),
         SetExpr::SetOperation { left, right, .. } => {
             let right = constant_columns(right);
             let mut left = constant_columns(left);
