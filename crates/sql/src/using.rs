@@ -186,7 +186,7 @@ impl Visitor for FindMerge {
 }
 
 /// The constraint of a join that can have one.
-fn constraint(operator: &JoinOperator) -> Option<&JoinConstraint> {
+pub(crate) fn constraint(operator: &JoinOperator) -> Option<&JoinConstraint> {
     match operator {
         JoinOperator::Join(c)
         | JoinOperator::Inner(c)

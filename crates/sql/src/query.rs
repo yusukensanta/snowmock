@@ -2436,9 +2436,8 @@ fn widen_anchor(body: &mut SetExpr, cte: &TableAlias, source: Option<&Source>) {
     };
     let mut copied = vec![true; columns.len()];
     let mut steps = 0;
-    for branch in [&**left, &**right] {
-        copies(branch, &cte.name, &columns, &mut copied, &mut steps);
-    }
+    copies(left, false, &cte.name, &columns, &mut copied, &mut steps);
+    copies(right, true, &cte.name, &columns, &mut copied, &mut steps);
     if steps == 0 {
         copied.clear();
     }
@@ -2462,10 +2461,12 @@ fn output_names(body: &SetExpr) -> Vec<String> {
     }
 }
 
-/// Clears `copied` where a SELECT of `body` that reads the CTE `name` has
-/// something else than the column of that place, and counts those in `steps`.
+/// Clears `copied` where a step in `body` may give something else than the
+/// column of that place, and counts the steps that copy in `steps`. Every branch
+/// of the last part is a `step`; before it, one that reads the CTE `name`.
 fn copies(
     body: &SetExpr,
+    step: bool,
     name: &Ident,
     columns: &[String],
     copied: &mut [bool],
@@ -2496,23 +2497,54 @@ fn copies(
                 _ => None,
             });
             let Some(called) = called else {
+                // A step that reads the CTE another way, or not at all, can
+                // give anything.
+                let read = visit_relations(&**select, |rel| {
+                    let mut rel = rel.clone();
+                    canon_name(&mut rel);
+                    match rel.0.as_slice() {
+                        [ObjectNamePart::Identifier(id)] if id.value == name.value => {
+                            ControlFlow::Break(())
+                        }
+                        _ => ControlFlow::Continue(()),
+                    }
+                })
+                .is_break();
+                if step || read {
+                    copied.fill(false);
+                }
+                // An anchor's `*` puts the columns after it at places of their own.
+                let wildcard = |item: &SelectItem| {
+                    matches!(
+                        item,
+                        SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+                    )
+                };
+                if select.projection.iter().any(wildcard) {
+                    copied.fill(false);
+                }
                 return;
             };
             *steps += 1;
+            // The column of a `USING` or `NATURAL` join is of either side.
+            let merged = select.from.iter().flat_map(|f| &f.joins).any(|j| {
+                matches!(
+                    crate::using::constraint(&j.join_operator),
+                    Some(JoinConstraint::Using(_) | JoinConstraint::Natural)
+                )
+            });
             // A `*` puts the columns at places of its own.
             let plain = select.projection.len() == columns.len();
             for (i, (column, copy)) in columns.iter().zip(copied).enumerate() {
-                let item = match select.projection.get(i).filter(|_| plain) {
-                    Some(
-                        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. },
-                    ) => expr,
-                    _ => {
-                        *copy = false;
-                        continue;
-                    }
+                let Some(
+                    SelectItem::UnnamedExpr(item) | SelectItem::ExprWithAlias { expr: item, .. },
+                ) = select.projection.get(i).filter(|_| plain)
+                else {
+                    *copy = false;
+                    continue;
                 };
                 *copy &= match item {
-                    Expr::Identifier(id) => canon(id) == *column,
+                    Expr::Identifier(id) => !merged && canon(id) == *column,
                     Expr::CompoundIdentifier(parts) => matches!(
                         parts.as_slice(),
                         [table, id] if canon(table) == called && canon(id) == *column
@@ -2522,10 +2554,11 @@ fn copies(
             }
         }
         SetExpr::SetOperation { left, right, .. } => {
-            copies(left, name, columns, copied, steps);
-            copies(right, name, columns, copied, steps);
+            copies(left, step, name, columns, copied, steps);
+            copies(right, step, name, columns, copied, steps);
         }
-        SetExpr::Query(q) => copies(&q.body, name, columns, copied, steps),
+        SetExpr::Query(q) => copies(&q.body, step, name, columns, copied, steps),
+        _ if step => copied.fill(false),
         _ => {}
     }
 }
@@ -4111,7 +4144,7 @@ mod tests {
         );
         assert_eq!(
             q.render(&qualify),
-            r#"WITH RECURSIVE "R" ("N", "S") AS (SELECT snowmock_widen(1) AS "1", snowmock_widen('a') AS "'A'" UNION ALL SELECT "N" + 1 AS "N + 1", "S" AS "S" FROM "R" AS "R" WHERE "N" < 3) SELECT "N" AS "N" FROM "R""#
+            r#"WITH RECURSIVE "R" ("N", "S") AS (SELECT snowmock_widen(1) AS "1", 'a' AS "'A'" UNION ALL SELECT "N" + 1 AS "N + 1", "S" AS "S" FROM "R" AS "R" WHERE "N" < 3) SELECT "N" AS "N" FROM "R""#
         );
         for sql in [
             "with r as (select 1 n union all select 2) select n from r",

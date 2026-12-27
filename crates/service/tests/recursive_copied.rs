@@ -39,6 +39,18 @@ fn a_copied_column_keeps_its_type() {
              select n + 1, e, d + 1 from r where n < 3) select * from r",
             "NUMBER(38,0) NUMBER(38,1) NUMBER(38,1)",
         ),
+        // A step that may give another value widens: one that reads the CTE
+        // through a subquery, and after a `*` anchor.
+        (
+            "with recursive r (n, d) as (select 1, 1.5 union all \
+             select x.n + 1, x.d * 100 from (select * from r where n < 3) x) select * from r",
+            "NUMBER(38,0) NUMBER(38,1)",
+        ),
+        (
+            "with recursive r (n, d, e) as (select t.*, 1.5 from (select 1::number(38,0) n, 2.5::number(38,1) d) t \
+             union all select n + 1, d, e + 100.5 from r where n < 3) select * from r",
+            "NUMBER(38,0) NUMBER(38,1) NUMBER(38,1)",
+        ),
     ] {
         match svc.execute(&token, sql) {
             Ok(out) => {
