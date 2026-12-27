@@ -715,6 +715,17 @@ impl CatalogExec<'_> {
                 ..
             } => Ok(vec![self.securable(*ty, name, signature, "GRANT")?]),
             Target::Future { ty, within } => {
+                // Data metric and external functions are stored as functions,
+                // and a rule for them would reach every function.
+                if let GrantType::Other(t) = ty
+                    && t.signature
+                    && t.stored_as.is_some()
+                {
+                    return Err(SfError::not_supported(format!(
+                        "grants on future {}",
+                        t.plural.unwrap_or(t.name)
+                    )));
+                }
                 let kind = future_kind(*ty)?;
                 let (database, schema) = self.within(within, "GRANT")?;
                 if kind == SCHEMA && schema.is_some() {

@@ -103,6 +103,10 @@ fn a_function_and_a_procedure_take_grants() {
         names.contains("D.S.<FUNCTION>") && names.contains("D.S.<PROCEDURE>"),
         "{names}"
     );
+    for kind in ["data metric", "external"] {
+        let sql = format!("grant usage on future {kind} functions in schema d.s to role r");
+        assert_eq!(code(&sql), "SNOWMOCK-0001", "{kind}");
+    }
     // A function that is dropped takes its grants along.
     run("drop function \"low f\"()");
     assert!(!listed("show grants to role r").iter().any(|r| r == low));
