@@ -24,8 +24,8 @@ use snowmock_exec::{
     Target, is_far_timestamp, stack_for,
 };
 use snowmock_sql::{
-    BindLiteral, Compiled, ContextFunction, ObjName, SessionCalls, SqlQuery, VariableRef, is_large,
-    view_comments,
+    BindLiteral, Compiled, ContextFunction, ObjName, SessionCalls, SqlQuery, Stars, VariableRef,
+    is_large, view_comments,
 };
 use snowmock_storage::PartitionInfo;
 
@@ -339,14 +339,57 @@ impl CatalogExec<'_> {
                 count: 0,
                 variables,
                 depth: 0,
+                starred: Vec::new(),
             };
             let expanded = reader.expand(query, &full, &mut Vec::new())?;
             // Those of the views; the statement's own are in it already.
             let expanded = expanded.with_results(results)?;
-            Ok(Some(Expanded::new(expanded, stack::STATEMENT)))
+            let starred = std::mem::take(&mut reader.starred);
+            Ok::<_, SfError>((Some(Expanded::new(expanded, stack::STATEMENT)), starred))
         })?;
         self.hold_results(reader)?;
-        expanded
+        let (expanded, starred) = expanded?;
+        for (name, view, stars) in starred {
+            self.check_columns(&view, name, stars)?;
+        }
+        Ok(expanded)
+    }
+
+    /// `002057` for a view whose query gives another number of columns than it
+    /// had when the view was made, and `002334` for a `SELECT *` view whose
+    /// columns have other names now (recorded). Their types may change.
+    fn check_columns(&self, view: &CatalogObject, name: Full, stars: Stars) -> SfResult<()> {
+        let Some(declared) = typed::view_columns(view)? else {
+            return Ok(());
+        };
+        // A query that doesn't plan now fails with its own error.
+        let Ok(now) = self.plan_view(view, name.clone()) else {
+            return Ok(());
+        };
+        let error = |code: &str, message: String| {
+            SfError::new(code, "42601", format!("SQL compilation error:{message}"))
+        };
+        if now.len() != declared.len() {
+            return Err(error(
+                "002057",
+                format!(
+                    "\nView definition for '{}' declared {} column(s), but view query produces {} column(s).",
+                    name.join("."),
+                    declared.len(),
+                    now.len()
+                ),
+            ));
+        }
+        if stars == Stars::Only && declared.iter().zip(&now).any(|(was, is)| was.name != *is) {
+            return Err(error(
+                "002334",
+                format!(
+                    " View columns mismatch with view definition for view '{}', please re-create the view",
+                    name[2]
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// Resolves every table a query reads; returns them and the engine SQL.
@@ -783,6 +826,7 @@ impl CatalogExec<'_> {
                 count: 0,
                 variables,
                 depth: 0,
+                starred: Vec::new(),
             };
             let definition = reader.definition(view, &mut vec![name])?;
             Ok::<_, SfError>(Expanded::new(definition.query, stack::STATEMENT))

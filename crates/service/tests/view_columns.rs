@@ -1,169 +1,131 @@
-//! The columns of a view are kept when it is created and listed like a table's
-//! (issue #417), as recorded on Snowflake, 2026-12-26.
+//! A view whose table changed under it (issue #625), as recorded on Snowflake,
+//! 2026-12-27.
 
 #![allow(clippy::unwrap_used)]
 
 use std::sync::Arc;
 
-use snowmock_core::{Timestamp, Value, VirtualClock};
+use snowmock_core::{Timestamp, VirtualClock};
 use snowmock_service::{Credentials, RequestedContext, Service};
 
-fn session() -> (Service, String) {
-    let clock = VirtualClock::starting_at(Timestamp::from_micros(1_798_200_000_000_000));
-    let svc = Service::new(Arc::new(clock));
-    let credentials = Credentials {
-        account: None,
-        user: Some("tester".into()),
-    };
-    let token = svc
-        .login(&credentials, &RequestedContext::default())
-        .unwrap()
-        .session_token;
-    for sql in [
-        "create database d",
-        "use schema d.public",
-        "create table vt (id int not null autoincrement, name varchar(20) not null default 'x' \
-         comment 'of t', d date, constraint pk primary key (id))",
-        "create view vw as select id, name, d, 1 as one from vt",
-        "create view vv (a comment 'first', b) as select id, name from vw",
-        "create temporary view tv as select d from vt",
-    ] {
-        svc.execute(&token, sql).unwrap();
+struct Session {
+    svc: Service,
+    token: String,
+}
+
+impl Session {
+    fn new() -> Self {
+        let clock = VirtualClock::starting_at(Timestamp::from_micros(1_798_200_000_000_000));
+        let svc = Service::new(Arc::new(clock));
+        let credentials = Credentials {
+            account: None,
+            user: Some("tester".into()),
+        };
+        let token = svc
+            .login(&credentials, &RequestedContext::default())
+            .unwrap()
+            .session_token;
+        let this = Self { svc, token };
+        this.run("create database d");
+        this.run("use schema d.public");
+        this
     }
-    (svc, token)
-}
 
-fn rows(svc: &Service, token: &str, sql: &str, names: &[&str]) -> Vec<String> {
-    let out = svc
-        .execute(token, sql)
-        .unwrap_or_else(|e| panic!("{sql}: {}", e.error));
-    let at: Vec<usize> = names
-        .iter()
-        .map(|n| out.columns.iter().position(|c| c.name == *n).unwrap())
-        .collect();
-    out.rows
-        .iter()
-        .map(|row| {
-            let cell = |i: &usize| match &row[*i] {
-                Value::Null => "-".to_string(),
-                Value::Text(t) => t.clone(),
-                Value::Number { unscaled, .. } => unscaled.to_string(),
-                other => format!("{other:?}"),
-            };
-            at.iter().map(cell).collect::<Vec<_>>().join("|")
-        })
-        .collect()
-}
-
-const COLUMNS: [&str; 7] = [
-    "COLUMN_NAME",
-    "ORDINAL_POSITION",
-    "COLUMN_DEFAULT",
-    "IS_NULLABLE",
-    "DATA_TYPE",
-    "IS_IDENTITY",
-    "COMMENT",
-];
-
-fn of_view(svc: &Service, token: &str, view: &str) -> Vec<String> {
-    let sql = format!(
-        "select * from information_schema.columns where table_name = '{view}' \
-         order by ordinal_position"
-    );
-    rows(svc, token, &sql, &COLUMNS)
-}
-
-#[test]
-fn information_schema_lists_the_columns_of_views() {
-    let (svc, token) = session();
-    let recorded = [
-        "ID|1|-|NO|NUMBER|NO|-",
-        "NAME|2|-|NO|TEXT|NO|-",
-        "D|3|-|YES|DATE|NO|-",
-        "ONE|4|-|YES|NUMBER|NO|-",
-    ];
-    assert_eq!(of_view(&svc, &token, "VW"), recorded);
-    assert_eq!(
-        of_view(&svc, &token, "VV"),
-        ["A|1|-|NO|NUMBER|NO|first", "B|2|-|NO|TEXT|NO|-"]
-    );
-    assert_eq!(of_view(&svc, &token, "TV"), ["D|1|-|YES|DATE|NO|-"]);
-    // As dbt's catalog query joins them.
-    let joined = rows(
-        &svc,
-        &token,
-        "select t.table_name, c.column_name from information_schema.tables t \
-         join information_schema.columns c using (table_schema, table_name) \
-         where t.table_type = 'VIEW' and table_name = 'VV' order by 2",
-        &["TABLE_NAME", "COLUMN_NAME"],
-    );
-    assert_eq!(joined, ["VV|A", "VV|B"]);
-}
-
-#[test]
-fn show_columns_and_describe_keep_the_list_of_the_create() {
-    let (svc, token) = session();
-    let names = [
-        "table_name",
-        "column_name",
-        "null?",
-        "kind",
-        "comment",
-        "autoincrement",
-    ];
-    let listed = [
-        "VW|ID|NOT_NULL|COLUMN||",
-        "VW|NAME|NOT_NULL|COLUMN||",
-        "VW|D|true|COLUMN||",
-        "VW|ONE|true|COLUMN||",
-    ];
-    assert_eq!(
-        rows(&svc, &token, "show columns in view vw", &names),
-        listed
-    );
-    let in_schema = rows(&svc, &token, "show columns in schema d.public", &names);
-    assert!(
-        listed
-            .iter()
-            .all(|row| in_schema.contains(&(*row).to_string()))
-    );
-    let described = rows(&svc, &token, "describe view vw", &["name", "type", "null?"]);
-    svc.execute(&token, "alter table vt drop column d").unwrap();
-    assert_eq!(
-        rows(&svc, &token, "describe view vw", &["name", "type", "null?"]),
-        described
-    );
-    assert_eq!(of_view(&svc, &token, "VW").len(), 4);
-    // A replaced view has the new list, a dropped one none.
-    svc.execute(&token, "create or replace view vw as select id from vt")
-        .unwrap();
-    assert_eq!(of_view(&svc, &token, "VW"), ["ID|1|-|NO|NUMBER|NO|-"]);
-    svc.execute(&token, "alter view vw rename to vx").unwrap();
-    assert_eq!(of_view(&svc, &token, "VX").len(), 1);
-    svc.execute(&token, "drop view vx").unwrap();
-    assert_eq!(of_view(&svc, &token, "VX"), [] as [String; 0]);
-}
-
-/// A temporary table of a view's name is what the name means: the view adds no rows, and
-/// gets no columns from the table.
-#[test]
-fn a_table_of_the_name_of_a_view() {
-    let (svc, token) = session();
-    for sql in [
-        "create temporary table t (a int)",
-        "create view t as select 'x' b",
-    ] {
-        svc.execute(&token, sql).unwrap();
+    fn run(&self, sql: &str) {
+        self.svc
+            .execute(&self.token, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.error));
     }
-    assert_eq!(of_view(&svc, &token, "T"), ["A|1|-|YES|NUMBER|NO|-"]);
-    svc.execute(&token, "drop table t").unwrap();
-    assert_eq!(of_view(&svc, &token, "T"), [] as [String; 0]);
-    let described = rows(&svc, &token, "describe view t", &["name"]);
-    assert_eq!(described, ["B"]);
-    // Only a temporary table can have a view's name.
-    let error = svc
-        .execute(&token, "create table vw (z int)")
-        .unwrap_err()
-        .error;
-    assert_eq!(error.code, "001998");
+
+    fn outcome(&self, sql: &str) -> String {
+        match self.svc.execute(&self.token, sql) {
+            Ok(out) => out
+                .columns
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
+            Err(e) => format!("{} {} {}", e.error.code, e.error.sqlstate, e.error.message),
+        }
+    }
+
+    /// The outcome of reading each view after `change` to a table `t(a, b)`.
+    fn after(&self, change: &str, view: &str) -> String {
+        self.run("create or replace table t (a int, b varchar(5))");
+        self.run(&format!("create or replace view v {view}"));
+        self.run(change);
+        self.outcome("select * from v")
+    }
+}
+
+const STAR: &str = "as select * from t";
+const NAMED: &str = "(p, q) as select * from t";
+const MIXED: &str = "as select *, 1 one from t";
+
+fn mismatch(view: &str) -> String {
+    format!(
+        "002334 42601 SQL compilation error: View columns mismatch with view definition for view '{view}', please re-create the view"
+    )
+}
+
+fn count(declared: usize, now: usize) -> String {
+    format!(
+        "002057 42601 SQL compilation error:\nView definition for 'D.PUBLIC.V' declared {declared} column(s), but view query produces {now} column(s)."
+    )
+}
+
+#[test]
+fn another_number_of_columns_is_002057() {
+    let s = Session::new();
+    let add = "alter table t add column c int";
+    let drop = "alter table t drop column b";
+    for view in [STAR, NAMED] {
+        assert_eq!(s.after(add, view), count(2, 3), "{view}");
+        assert_eq!(s.after(drop, view), count(2, 1), "{view}");
+    }
+    assert_eq!(s.after(add, MIXED), count(3, 4));
+    assert_eq!(s.after(add, "as select a, b from t"), "A,B");
+    assert_eq!(s.outcome("describe view v").split(',').next(), Some("name"));
+}
+
+#[test]
+fn other_names_under_a_lone_star_are_002334() {
+    let s = Session::new();
+    let rename = "alter table t rename column b to z";
+    let swap = "create or replace table t (b varchar(5), a int)";
+    for view in [
+        STAR,
+        "as select t.* from t",
+        "as select distinct * from t",
+        "as with x as (select * from t) select * from x",
+        "as select * from (select * from t)",
+    ] {
+        assert_eq!(s.after(rename, view), mismatch("V"), "{view}");
+        assert_eq!(s.after(swap, view), mismatch("V"), "{view}");
+    }
+    assert_eq!(s.after(rename, NAMED), "P,Q");
+    assert_eq!(s.after(rename, MIXED), "A,Z,ONE");
+    assert_eq!(s.after(rename, "as select * from t order by 1"), "A,Z");
+    // Other types are followed.
+    let types = "create or replace table t (a date, b boolean)";
+    assert_eq!(s.after(types, STAR), "A,B");
+}
+
+#[test]
+fn a_view_of_a_view_names_the_broken_one() {
+    let s = Session::new();
+    s.run("create table t (a int)");
+    s.run("create view v as select * from t");
+    s.run("create view w as select * from v");
+    s.run("alter table t add column b int");
+    for sql in [
+        "select * from w",
+        "select a from v",
+        "select count(*) from v",
+        "create table copy as select * from v",
+    ] {
+        assert_eq!(s.outcome(sql), count(1, 2), "{sql}");
+    }
+    s.run("alter table t drop column b");
+    s.run("select * from w");
 }
