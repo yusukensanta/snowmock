@@ -237,9 +237,9 @@ pub fn resolve_identifiers(sql: &str, given: Given<'_>) -> SfResult<Option<Named
                     continue;
                 }
                 let arg = skip_whitespace(bytes, open + 1);
-                if !word.eq_ignore_ascii_case("IDENTIFIER")
-                    && !(word.eq_ignore_ascii_case("TABLE") && is_table_of_a_name(sql, start, arg))
-                {
+                let is_name = word.eq_ignore_ascii_case("IDENTIFIER")
+                    || (word.eq_ignore_ascii_case("TABLE") && is_table_of_a_name(sql, start, arg));
+                if !is_name {
                     continue;
                 }
                 if bytes.get(arg) == Some(&b'?') {
