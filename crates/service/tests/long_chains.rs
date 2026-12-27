@@ -139,6 +139,30 @@ fn a_long_chain_of_floats_answers_as_snowflake_does() {
     );
 }
 
+/// A column of numbers and texts is a number only after the chain is planned.
+#[test]
+fn a_long_chain_reads_a_mixed_set_operation() {
+    let session = Session::new();
+    for (chained, union) in [
+        (
+            chain("x", " + ", 20),
+            "select 1.5::float x union all select '1.5'",
+        ),
+        (
+            format!("1e0 + {}", chain("x", " + ", 20)),
+            "select 1 x union all select '1'",
+        ),
+    ] {
+        let few = format!("({0}) + ({0})", chain("x", " + ", 10));
+        let run = |expr: &str| session.run(&format!("select ({expr})::int from ({union})"));
+        let (long, short) = (run(&chained), run(&few));
+        assert!(long.starts_with('['), "{union}: {long}");
+        if union.contains("1.5") {
+            assert_eq!(long, short, "{union}");
+        }
+    }
+}
+
 /// Brackets around every ten terms on the right side keep the chains short.
 #[test]
 fn a_long_chain_is_a_short_one_everywhere() {

@@ -29,6 +29,7 @@ use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::Result;
+use datafusion::logical_expr::binary::BinaryTypeCoercer;
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::{
@@ -182,7 +183,9 @@ fn steps_in(expr: &Expr, schema: &DFSchema) -> Option<Vec<Step>> {
                 let double = [&left, &right].contains(&&DataType::Float64);
                 if !double || !is_number(&left) || !is_number(&right) {
                     // What is above starts a chain of its own.
-                    left = part.type_of(schema).ok()?;
+                    left = BinaryTypeCoercer::new(&left, &b.op, &right)
+                        .get_result_type()
+                        .ok()?;
                     steps.clear();
                     continue;
                 }
