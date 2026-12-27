@@ -169,6 +169,7 @@ fn a_conversion_reads_the_rows_that_other_joins_leave() {
     assert!(svc.execute(&token, "insert into d values (1, 6)").is_ok());
     for from in [
         "d e join a on a.id = e.k join b on a.id = b.s::int join d on d.bid = b.id",
+        "a join d on d.k = a.id join b on b.id = d.bid and a.id = b.s::int",
         "a join b on a.id = b.s::int join d on d.bid = b.id where a.id = 99",
         "(select * from a where id = 99) a join b on a.id = b.s::int join d on d.bid = b.id",
     ] {

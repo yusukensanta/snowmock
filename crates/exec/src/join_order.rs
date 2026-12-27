@@ -489,7 +489,8 @@ fn filled(inputs: &[&LogicalPlan], conditions: &[&Expr]) -> BTreeSet<usize> {
 /// Whether `order` computes each key that can fail after all the joins that come before it
 /// in `than`, and one after more of them: each join can exclude the rows on which it fails.
 /// The other side of the key's join counts too, unless it is one of the `filled` inputs:
-/// the engine needn't compute the key when that side is empty.
+/// the engine needn't compute the key when that side is empty. Its inputs stay together, as
+/// each can have rows when their join has none.
 fn fails_on_fewer_rows(order: &[Step], than: &[Step], filled: &BTreeSet<usize>) -> bool {
     let all: BTreeSet<usize> = order.iter().map(|(at, _)| *at).collect();
     let mut is_better = false;
@@ -503,10 +504,8 @@ fn fails_on_fewer_rows(order: &[Step], than: &[Step], filled: &BTreeSet<usize>) 
             |now| (now.after, now.other),
         );
         let is_filled = key.other.len() == 1 && key.other.is_subset(filled);
-        let mut excluded = key.other.iter();
-        if !key.after.is_subset(&after)
-            || !(is_filled || excluded.all(|at| after.contains(at) || other.contains(at)))
-        {
+        let keeps_other = is_filled || key.other.is_subset(&after) || key.other.is_subset(&other);
+        if !key.after.is_subset(&after) || !keeps_other {
             return false;
         }
         is_better |= after.len() > key.after.len();
