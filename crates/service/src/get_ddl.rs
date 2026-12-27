@@ -392,7 +392,11 @@ impl CatalogExec<'_> {
             ident(&table.name)
         };
         let cluster = table.settings.cluster_by.as_deref().map(|key| {
-            let listed = key.get(..6).filter(|w| w.eq_ignore_ascii_case("LINEAR"));
+            // The word that snowmock added itself isn't written.
+            let added = !table.settings.linear_written;
+            let listed = key
+                .get(..6)
+                .filter(|w| added && w.eq_ignore_ascii_case("LINEAR"));
             format!(" cluster by {}", &key[listed.map_or(0, str::len)..])
         });
         let mut lines: Vec<String> = table.columns.iter().map(column_ddl).collect();

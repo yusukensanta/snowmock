@@ -108,6 +108,7 @@ mod conformance {
             }),
             settings: TableSettings {
                 cluster_by: Some("LINEAR(ID)".into()),
+                linear_written: true,
                 cluster_columns: vec!["ID".into()],
                 recluster_suspended: true,
                 retention_days: Some(0),

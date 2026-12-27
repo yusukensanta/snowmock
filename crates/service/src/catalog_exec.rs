@@ -305,6 +305,7 @@ fn change_setting(table: &mut Table, change: TableChange) -> SfResult<()> {
         TableChange::ClusterBy(key) => cluster_by(table, &key)?,
         TableChange::DropClusteringKey => {
             table.settings.cluster_by = None;
+            table.settings.linear_written = false;
             table.settings.cluster_columns.clear();
             table.settings.recluster_suspended = false;
         }
@@ -365,6 +366,7 @@ fn cluster_by(table: &mut Table, key: &ClusterKey) -> SfResult<()> {
         }
     }
     table.settings.cluster_by = Some(key.text.clone());
+    table.settings.linear_written = key.linear_written;
     let read: Vec<String> = key
         .columns
         .iter()
@@ -907,6 +909,7 @@ impl CatalogExec<'_> {
             // (recorded 2026-12-26).
             settings: TableSettings {
                 cluster_by: settings.cluster_by,
+                linear_written: settings.linear_written,
                 cluster_columns: settings.cluster_columns,
                 ..TableSettings::default()
             },

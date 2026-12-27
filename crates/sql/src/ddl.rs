@@ -53,6 +53,8 @@ pub(crate) fn keep_cluster_linear(compiled: &mut Compiled, sql: &str) {
                 && let Some(text) = crate::cluster::written(sql)
             {
                 key.text = text;
+                // This is called for a statement that wrote it.
+                key.linear_written = true;
             }
         }
         _ => {}
