@@ -279,6 +279,7 @@ macro_rules! recorded {
 
 recorded! {
     aggregate_names
+    alias_column_list_wildcard
     cte_column_list_wildcard
     default_kinds
     mixed_conditionals
