@@ -352,3 +352,5 @@ declare c cursor for select 5 a; begin for r in c do let y := case when true the
 => ERR 92228 P0000 SQL compilation error: error line 1 at position 56\n variable 'Y' cannot have its type inferred from initializer
 declare c cursor for select '2024-01-05'::date d; begin for r in c do let y := coalesce(r.d, null); end for; return 1; end
 => ERR 92228 P0000 SQL compilation error: error line 1 at position 67\n variable 'Y' cannot have its type inferred from initializer
+declare c cursor for select 5 a; begin for r in c do let y := nvl /* c */ (r.a, r.a); end for; return 1; end
+=> ERR 92228 P0000 SQL compilation error: error line 1 at position 56\n variable 'Y' cannot have its type inferred from initializer

@@ -890,6 +890,21 @@ fn not_the_owners(name: &str) -> SfError {
     )
 }
 
+/// `text` behind the white space and comments that it starts with.
+fn past_comments(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start();
+        let end = if let Some(rest) = text.strip_prefix("/*") {
+            rest.find("*/").map(|at| at + 4)
+        } else if text.starts_with("--") || text.starts_with("//") {
+            text.find('\n')
+        } else {
+            return text;
+        };
+        text = end.map_or("", |end| &text[end..]);
+    }
+}
+
 /// `text` with `COALESCE` for `NVL` and `IFNULL`, which the engine types as a boolean
 /// where both values are NULL.
 fn as_coalesce(text: &str) -> String {
@@ -905,7 +920,7 @@ fn as_coalesce(text: &str) -> String {
         }
         let (name, after) = rest.split_at(word);
         let is_nvl = name.eq_ignore_ascii_case("NVL") || name.eq_ignore_ascii_case("IFNULL");
-        if is_nvl && after.trim_start().starts_with('(') {
+        if is_nvl && past_comments(after).starts_with('(') {
             out.push_str("COALESCE");
         } else {
             out.push_str(name);
