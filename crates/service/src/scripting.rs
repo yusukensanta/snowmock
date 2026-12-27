@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use snowmock_core::{SfError, SfResult, SfType, Value, stack};
+use snowmock_exec::variant::json::{self, Duplicates, Json};
 use snowmock_sql::script::{
     self, Block, Declaration, Declared, ExceptionDeclaration, Fragment, Handler, Place, Reference,
     RowsDeclaration, RowsSource, Step,
@@ -135,6 +136,51 @@ struct Variable {
     /// Set if it is the variable of a `FOR` over an array or an object, which no
     /// statement can take as a bind (recorded).
     element: Option<Element>,
+}
+
+/// What a `FOR` has in one round over an array or an object.
+struct Item {
+    /// What an expression reads.
+    value: Value,
+    /// The element itself, if it is a text.
+    text: Option<String>,
+    /// Why an expression can't read it, if the text is no JSON.
+    unread: Option<SfError>,
+}
+
+impl Item {
+    fn null() -> Self {
+        Self {
+            value: Value::Null,
+            text: None,
+            unread: None,
+        }
+    }
+
+    /// The round of one element of an array. A string, and a date or a time, is read as
+    /// JSON.
+    fn of(element: Json) -> Self {
+        let text = match element {
+            Json::Null | Json::Undefined => return Self::null(),
+            Json::String(text) => text,
+            Json::Typed(typed) => typed.text(),
+            other => {
+                return Self {
+                    value: Value::Text(other.stored()),
+                    ..Self::null()
+                };
+            }
+        };
+        let (value, unread) = match json::parse(&text, Duplicates::KeepLast) {
+            Ok(read) => (Value::opt_text(read.map(|read| read.stored())), None),
+            Err(error) => (Value::Null, Some(error)),
+        };
+        Self {
+            value,
+            text: Some(text),
+            unread,
+        }
+    }
 }
 
 /// The variable of a `FOR` over an array or an object.
@@ -912,13 +958,16 @@ fn not_the_owners(name: &str) -> SfError {
 }
 
 /// The scope of one round of a `FOR` over an array or an object.
-fn element_scope(name: &str, value: Value, unread: Option<SfError>) -> Scope {
+fn element_scope(name: &str, item: Item) -> Scope {
     let mut scope = Scope::default();
     let variable = Variable {
         ty: SfType::Variant,
-        value,
-        first: None,
-        element: Some(Element { unread }),
+        value: item.value,
+        // `RETURN v` and `USING (v)` pass a text on as it is (recorded).
+        first: item.text.map(|text| (Value::Text(text), TEXT)),
+        element: Some(Element {
+            unread: item.unread,
+        }),
     };
     scope.variables.insert(name.to_string(), variable);
     scope
@@ -1405,11 +1454,11 @@ impl<'a> Run<'a> {
         place: Place,
     ) -> Ran<End> {
         // The expression reads the new variable, which is NULL (recorded).
-        self.scopes.push(element_scope(name, Value::Null, None));
-        let elements = self.elements(values, place);
+        self.scopes.push(element_scope(name, Item::null()));
+        let items = self.elements(values, place);
         self.scopes.pop();
-        for (value, unread) in elements? {
-            self.scopes.push(element_scope(name, value, unread));
+        for item in items? {
+            self.scopes.push(element_scope(name, item));
             let end = self.round(steps, label);
             self.scopes.pop();
             if let Some(end) = end? {
@@ -1419,62 +1468,23 @@ impl<'a> Run<'a> {
         Ok(End::Next)
     }
 
-    /// What a `FOR` over the array or object `values` has in each round, with why it
-    /// can't be read where it can't (all recorded).
-    fn elements(&mut self, values: &Fragment, place: Place) -> Ran<Vec<(Value, Option<SfError>)>> {
-        let failed = in_statement(place);
-        let (value, ty) = self
+    /// What a `FOR` over the array or object `values` has in each round (all recorded).
+    fn elements(&mut self, values: &Fragment, place: Place) -> Ran<Vec<Item>> {
+        let (value, _) = self
             .evaluated(&select(values), values)
             .map_err(in_expression(values.place))?;
-        let binds = BTreeMap::from([(1, Bind::typed(ty, value))]);
-        let shape = self.value("SELECT TYPEOF(TO_VARIANT(?))", &binds);
-        let shape = match shape.map_err(&failed)?.0 {
-            Value::Text(shape) => shape,
-            _ => String::new(),
+        // An array or object is its JSON here, which is taken apart without the
+        // engine: that would copy all of it for each element.
+        let read = match &value {
+            Value::Text(text) => json::parse(text, Duplicates::KeepLast)?,
+            _ => None,
         };
-        if shape == "OBJECT" {
+        match read {
+            Some(Json::Array(items)) => Ok(items.into_iter().map(Item::of).collect()),
             // One round for each key, without a value.
-            let keys = self.value("SELECT ARRAY_SIZE(OBJECT_KEYS(?))", &binds);
-            let count = match keys.map_err(&failed)?.0 {
-                Value::Number { unscaled, .. } => usize::try_from(unscaled).unwrap_or_default(),
-                _ => 0,
-            };
-            return Ok(vec![(Value::Null, None); count]);
+            Some(Json::Object(pairs)) => Ok(pairs.iter().map(|_| Item::null()).collect()),
+            _ => Err(in_statement(place)(no_elements())),
         }
-        if shape != "ARRAY" {
-            return Err(failed(no_elements()));
-        }
-        // A string is read as JSON.
-        // By position, as `FLATTEN` leaves out the elements that are SQL NULL. A date
-        // or a time is a text to the loop, like a string.
-        let query = "SELECT IS_NULL_VALUE(e), IFF(t, e::VARCHAR, NULL), \
-                     IFF(t, TRY_PARSE_JSON(e::VARCHAR), e) \
-                     FROM (SELECT GET(?, i.value::INT) AS e, i.index AS at, TYPEOF(e) IN \
-                     ('VARCHAR', 'DATE', 'TIME', 'TIMESTAMP_NTZ', 'TIMESTAMP_LTZ', \
-                     'TIMESTAMP_TZ', 'BINARY') AS t FROM TABLE(FLATTEN(INPUT => \
-                     ARRAY_GENERATE_RANGE(0, ARRAY_SIZE(?)))) i) ORDER BY at";
-        let twice = BTreeMap::from([(1, binds[&1].clone()), (2, binds[&1].clone())]);
-        let out = self
-            .statement(query, &twice, Mode::Execute)
-            .map_err(&failed)?;
-        let mut elements = Vec::with_capacity(out.rows.len());
-        for row in out.rows {
-            let mut row = row.into_iter();
-            let (Some(is_null), Some(text), Some(value)) = (row.next(), row.next(), row.next())
-            else {
-                return Err(SfError::internal("the columns of an element").into());
-            };
-            elements.push(match (text, value) {
-                _ if is_true(&is_null) => (Value::Null, None),
-                (Value::Text(text), Value::Null) if !text.trim().is_empty() => {
-                    let bind = BTreeMap::from([(1, Bind::typed(TEXT, Value::Text(text)))]);
-                    let unread = self.value("SELECT PARSE_JSON(?)", &bind).err();
-                    (Value::Null, unread)
-                }
-                (_, value) => (value, None),
-            });
-        }
-        Ok(elements)
     }
 
     fn return_table(&mut self, name: &Reference, from_cursor: bool) -> Ran<End> {
@@ -1669,10 +1679,13 @@ impl<'a> Run<'a> {
                 let code = variables::text(&self.variable(name)?.value);
                 (Value::opt_text(code), TEXT)
             }
-            Some(name) => {
-                let variable = self.variable(name)?;
-                variable.first.unwrap_or((variable.value, variable.ty))
-            }
+            Some(name) => match self.declared_variable(name)?.first {
+                Some(first) => first,
+                None => {
+                    let variable = self.variable(name).map_err(in_expression(value.place))?;
+                    (variable.value, variable.ty)
+                }
+            },
             None => self
                 .evaluated(&select(value), value)
                 .map_err(in_expression(value.place))?,
@@ -2004,7 +2017,17 @@ impl<'a> Run<'a> {
         let mut binds = BTreeMap::new();
         for (n, name) in (1..).zip(using) {
             // The values are texts in the statement (recorded).
-            let text = match self.variable(name)?.value {
+            let found = self.declared_variable(name)?;
+            let value = match found.first {
+                // A loop's text is passed on as it is (recorded).
+                Some((text, _)) if found.element.is_some() => text,
+                _ => {
+                    self.variable(name)
+                        .map_err(in_expression(name.place))?
+                        .value
+                }
+            };
+            let text = match value {
                 Value::Boolean(yes) => Some(yes.to_string()),
                 Value::TimestampNtz(nanos) => Some(snowmock_core::civil::timestamp_text(nanos)),
                 Value::TimestampLtz(_) | Value::TimestampTz { .. } => {

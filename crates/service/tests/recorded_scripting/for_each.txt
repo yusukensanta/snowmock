@@ -56,3 +56,13 @@ begin for v in reverse [1] do null; end for; return 1; end
 => ERR 904 42000 SQL compilation error: error line 1 at position 15\ninvalid identifier 'REVERSE'
 declare r varchar default ''; begin for v in array_construct('2024-01-01'::date) do r := r || v; end for; return r; exception when other then return sqlcode || ' ' || sqlerrm; end
 => [["100069 Error parsing JSON: garbage in the numeric literal: 2024-01-01 , pos 11"]] VARCHAR(134217728)
+begin for v in ['abc'] do return v; end for; end
+=> [["abc"]] VARCHAR(134217728)
+begin for v in ['"q"'] do return v; end for; end
+=> [["\"q\""]] VARCHAR(134217728)
+begin for v in [' { "a" : 1.50 } '] do return v; end for; end
+=> [[" { \"a\" : 1.50 } "]] VARCHAR(134217728)
+declare out varchar default ''; c cursor for select ?; begin for v in ['abc', '"q"', '1.50'] do open c using (v); for rr in c do out := out || '<' || rr."?" || '>'; end for; close c; end for; return out; end
+=> [["<abc><\"q\"><1.50>"]] VARCHAR(134217728)
+declare t varchar; x variant; out varchar default ''; begin for v in ['abc'] do begin x := v; out := out || 'x=' || x; exception when other then out := out || 'x ' || sqlcode || ' '; end; begin t := v; out := out || 't=' || t; exception when other then out := out || 't ' || sqlcode || ' '; end; begin if (v is null) then out := out || 'isnull'; else out := out || 'notnull'; end if; exception when other then out := out || 'if ' || sqlcode; end; end for; return out; end
+=> [["x 100069 t 100069 if 100069"]] VARCHAR(134217728)
