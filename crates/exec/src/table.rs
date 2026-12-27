@@ -50,6 +50,7 @@ use snowmock_storage::PartitionStore;
 
 use crate::ltz;
 use crate::timestamp_tz::is_timestamp_tz;
+use crate::wide_files;
 
 /// How many partitions the scans of one statement considered and read.
 ///
@@ -232,6 +233,9 @@ impl SnowTable {
                     // `ALTER COLUMN` raised the precision of a number, or
                     // lowered one that all values fit.
                     if stored.data_type() != field.data_type() {
+                        if let Some(read) = wide_files::read(stored, field.data_type())? {
+                            return Ok(read);
+                        }
                         let exact = CastOptions {
                             safe: false,
                             ..CastOptions::default()
