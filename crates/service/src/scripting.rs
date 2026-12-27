@@ -908,12 +908,32 @@ impl Run<'_> {
         // `NUMBER(38,0)` whatever `r.a` is (recorded).
         let whole = self.type_with(value, SfType::INTEGER, types);
         match (text, whole) {
-            (Ok(Some(TEXT)), Ok(Some(SfType::INTEGER))) => Err(SfError::not_supported(
-                "a variable without a type whose first value has the type of a row's column",
-            )),
+            // The value of the row decides nothing here, so the rest of the expression
+            // does, as if it were a NULL: `COALESCE(r.a, 0)` is a number, and
+            // `COALESCE(r.a, r.b)` has no type (recorded).
+            (Ok(Some(TEXT)), Ok(Some(SfType::INTEGER))) => self.type_without_rows(value, types),
             (Ok(Some(SfType::Float)) | Err(_), Ok(Some(ty))) => Ok(Some(ty)),
             (text, _) => text,
         }
+    }
+
+    /// The type that a variable with this first value gets if each value of a row in it
+    /// is a NULL.
+    fn type_without_rows(&mut self, value: &Fragment, types: &Types) -> SfResult<Option<SfType>> {
+        let mut binds = BTreeMap::new();
+        let mut written = Vec::with_capacity(value.names.len());
+        for name in &value.names {
+            written.push(if name.field.is_some() {
+                "NULL".to_string()
+            } else {
+                let ty = type_of(name, types)?;
+                binds.insert(binds.len() + 1, Bind::typed(ty, Value::Null));
+                "?".to_string()
+            });
+        }
+        let sql = format!("SELECT ({}\n)", as_coalesce(&value.with(&written)));
+        let out = self.statement(&sql, &binds, Mode::Describe)?;
+        Ok(out.columns.first().and_then(|column| inferred(column.ty)))
     }
 
     /// The type that a variable with this first value gets if the values of rows in it
@@ -1010,6 +1030,46 @@ fn not_set(name: &str) -> SfError {
             }
         ),
     )
+}
+
+/// `text` behind the white space and comments that it starts with.
+fn past_comments(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start();
+        let end = if let Some(rest) = text.strip_prefix("/*") {
+            rest.find("*/").map(|at| at + 4)
+        } else if text.starts_with("--") || text.starts_with("//") {
+            text.find('\n')
+        } else {
+            return text;
+        };
+        text = end.map_or("", |end| &text[end..]);
+    }
+}
+
+/// `text` with `COALESCE` for `NVL` and `IFNULL`, which the engine types as a boolean
+/// where both values are NULL.
+fn as_coalesce(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let word = rest.find(|c| !is_name(c)).unwrap_or(rest.len());
+        if word == 0 {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+            continue;
+        }
+        let (name, after) = rest.split_at(word);
+        let is_nvl = name.eq_ignore_ascii_case("NVL") || name.eq_ignore_ascii_case("IFNULL");
+        if is_nvl && past_comments(after).starts_with('(') {
+            out.push_str("COALESCE");
+        } else {
+            out.push_str(name);
+        }
+        rest = after;
+    }
+    out
 }
 
 fn declared_twice(name: &str, place: Place) -> SfError {
