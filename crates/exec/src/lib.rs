@@ -186,6 +186,7 @@ use session_formats::Storing;
 use snowmock_catalog::PartitionMeta;
 use snowmock_core::stack::{self, on_statement_thread};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
+use snowmock_sql::{set_operation_queries, wrap_first_branches};
 use snowmock_storage::{PartitionInfo, PartitionStore};
 use tokio::runtime::Handle;
 
@@ -1331,7 +1332,8 @@ async fn plan(
         .read()
         .execution_props()
         .query_execution_start_time;
-    let parse = async || {
+    let parse = async |sql: String| {
+        let sql = sql.as_str();
         let mut planned = match order_by_all::sql(ctx, sql).await {
             Err(e) => variant::plan_again(ctx, sql, e).await,
             planned => planned,
@@ -1349,11 +1351,40 @@ async fn plan(
     // The types of the columns of `VALUES` lists are only known once they have
     // been planned ([`list_cells`]).
     let mut first = true;
+    let mut text = sql.to_string();
+    // The first branches that are converted in `text` ([`tz_sets`]).
+    let mut converted: Option<BTreeMap<usize, Vec<Option<u8>>>> = None;
     let (mut state, plan) = loop {
-        let parsed = parse().await;
+        let parsed = parse(text.clone()).await;
         // Each time there are more of them, until all are known: a list is
         // planned before what reads it.
         if list_cells::learn(ctx).map_err(|e| engine_error(&e))? {
+            continue;
+        }
+        // What reads a set operation can fail for the type of its first branch
+        // before there is a plan to see that in: each is then planned alone.
+        if let Err(error) = &parsed
+            && converted.is_none()
+        {
+            let mut mistyped = Vec::new();
+            let marked = wrap_first_branches(sql, timestamp_tz::NAME, &BTreeMap::new());
+            for query in marked.iter().flat_map(|sql| set_operation_queries(sql)) {
+                if let Ok((_, plan)) = parse(query).await {
+                    mistyped.extend(tz_sets::mistyped(&plan).map_err(|e| engine_error(&e))?);
+                }
+            }
+            let scales: BTreeMap<_, _> = mistyped
+                .into_iter()
+                .filter_map(|(number, columns)| Some((number?, columns)))
+                .collect();
+            let again = (!scales.is_empty())
+                .then(|| wrap_first_branches(sql, timestamp_tz::NAME, &scales))
+                .flatten();
+            let Some(again) = again else {
+                return Err(engine_error(error));
+            };
+            text = again;
+            converted = Some(scales);
             continue;
         }
         let (state, plan) = parsed.map_err(|e| engine_error(&e))?;
@@ -1362,6 +1393,31 @@ async fn plan(
         // Some widths are only seen in the plan.
         if first && list_cells::set(ctx, columns).map_err(|e| engine_error(&e))? {
             first = false;
+            continue;
+        }
+        // A set operation that is a `TIMESTAMP_TZ` has to be one while what
+        // reads it is planned.
+        let mistyped = tz_sets::mistyped(&plan).map_err(|e| engine_error(&e))?;
+        if !mistyped.is_empty() {
+            // The first time the text only marks the branches.
+            let marked = converted.is_some();
+            let scales = converted.get_or_insert_default();
+            let known = scales.len();
+            for (number, columns) in mistyped {
+                if let Some(number) = number {
+                    scales.insert(number, columns);
+                }
+            }
+            let again = (!marked || scales.len() > known)
+                .then(|| wrap_first_branches(sql, timestamp_tz::NAME, scales))
+                .flatten();
+            let Some(again) = again else {
+                return Err(SfError::not_supported(
+                    "a set operation whose first branch is not the TIMESTAMP_TZ that it is, and \
+                     doesn't name its columns",
+                ));
+            };
+            text = again;
             continue;
         }
         break (state, plan);

@@ -569,15 +569,90 @@ fn only_a_chain_of_one_set_operator_is_converted_as_one() {
     assert_eq!(rows.rows.len(), 2);
 }
 
-/// What differs from Snowflake: it computes a parenthesized `d UNION ALL s` on the left
-/// first, which gives midnight for `s`. The plan doesn't keep the parentheses.
+/// A parenthesized `d UNION ALL s` on the left is computed first, which gives midnight
+/// for `s`, when the statement is planned with its first branches converted.
 #[test]
-fn parentheses_on_the_left_are_not_seen() {
+fn parentheses_on_the_left_are_seen() {
     let s = Session::new(&[
         "create table u (tz timestamp_tz(3), d date, s varchar(30))",
         "insert into u select '2024-01-02 03:04:05.123 +0530', '2024-01-03', '2024-01-04 05:06:07.5'",
     ]);
     let sql = "(select d c from u union all select s from u) union all select tz from u";
     let rows = s.rows(&format!("select c::varchar from ({sql}) order by 1"));
-    assert!(rows.ends_with("2024-01-04 05:06:07.500 -0800"), "{rows}");
+    assert!(rows.ends_with("2024-01-04 00:00:00.000 -0800"), "{rows}");
+}
+
+/// What reads a set operation is planned for a `TIMESTAMP_TZ`, also when the first branch
+/// is a `DATE` or a string (recorded 2026-12-27, #918).
+#[test]
+fn what_reads_a_set_operation_is_planned_for_its_type() {
+    let s = Session::new(&[
+        "create table v (tz timestamp_tz(3), d date, s varchar(30))",
+        "insert into v select '2024-01-02 03:04:05.123 +0530', '2024-01-03', '2024-01-04 05:06:07.5'",
+        "create view w as select d c from v union all select tz from v",
+    ]);
+    let tz = "2024-01-02 03:04:05.123 +0530";
+    let date = "2024-01-03 00:00:00.000 -0800";
+    let string = "2024-01-04 05:06:07.500 -0800";
+    let later = "2024-01-03 01:00:00.000 -0800";
+    let plus = "2024-01-02 04:04:05.123 +0530";
+    for (first, value, plus_one, hours, greatest, least) in [
+        ("d", date, later, ["0", "3"], [later, later], [tz, date]),
+        (
+            "s",
+            string,
+            "2024-01-04 06:06:07.500 -0800",
+            ["3", "5"],
+            [later, string],
+            [tz, later],
+        ),
+    ] {
+        let union = format!("(select {first} c from v union all select tz from v)");
+        let same = [tz, value];
+        for (expr, expected) in [
+            ("dateadd(hour, 1, c)", [plus, plus_one]),
+            ("timestampadd(hour, 1, c)", [plus, plus_one]),
+            ("c + interval '1 hour'", [plus, plus_one]),
+            ("last_day(c)", ["2024-01-31", "2024-01-31"]),
+            ("next_day(c, 'mon')", ["2024-01-08", "2024-01-08"]),
+            ("hour(c)", hours),
+            ("extract(hour from c)", hours),
+            ("coalesce(c, '2024-01-03'::date)", same),
+            ("nvl(c, '2024-01-03'::date)", same),
+            ("ifnull(c, '2024-01-03'::date)", same),
+            ("nvl2(c, c, null)", same),
+            ("greatest(c, '2024-01-03 01:00:00')", greatest),
+            ("least(c, '2024-01-03 01:00:00')", least),
+            ("decode(1, 1, c, '2024-01-03'::date)", same),
+            ("case when true then c else '2024-01-03'::date end", same),
+            ("cast(c as varchar)", same),
+        ] {
+            let sql = format!("select ({expr})::varchar from {union} order by 1");
+            let mut expected = expected.to_vec();
+            expected.sort_unstable();
+            assert_eq!(s.rows(&sql), expected.join("; "), "{first}: {expr}");
+        }
+        let sql = format!("select c from {union}");
+        let ty = s.run(&sql).columns[0].ty;
+        assert_eq!(ty, SfType::TimestampTz { scale: 3 }, "{first}");
+        let sql = format!(
+            "with a as {union} select c::varchar from (select c from a union all select c from a) order by 1"
+        );
+        let twice = [tz, tz, value, value].join("; ");
+        // Two set operations: each is told from the other.
+        assert_eq!(s.rows(&sql), twice, "{first}");
+        let sql = format!(
+            "select c::varchar from (select c from {union} union all select {first} from v) order by 1"
+        );
+        assert_eq!(s.rows(&sql), [tz, value, value].join("; "), "{first}");
+    }
+    let sql = "select dateadd(hour, 1, c)::varchar from w order by 1";
+    assert_eq!(s.rows(sql), [plus, later].join("; "));
+    s.run("create table made as select d c from v union all select tz from v");
+    let sql = "select c::varchar from made order by 1";
+    assert_eq!(s.rows(sql), [tz, date].join("; "));
+    // `nullif` compares a `TIMESTAMP_TZ` in #970, which this doesn't have.
+    let sql = "select *, 1 from (select * from (select d from v) union all select tz from v)";
+    let error = s.svc.execute(&s.token, sql).unwrap_err().error;
+    assert_eq!(error.code, "SNOWMOCK-0001", "{error}");
 }
