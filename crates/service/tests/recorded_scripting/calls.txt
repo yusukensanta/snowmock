@@ -496,3 +496,27 @@ call h2x()
 snowmock: ERR SNOWMOCK-0001 0A000 a name without its schema (db..name) in a block of Snowflake Scripting is not supported by snowmock yet
 call h5x(true, true)
 => ERR 2139 02000 SQL compilation error:\nUnknown function H5X.
+
+-- A table by a text or a variable: `FROM TABLE(…)`, recorded 2026-12-27.
+create or replace table d.public.nt (a int)
+=> ok
+insert into d.public.nt values (1)
+=> [[1]] NUMBER(19,0)
+select count(*) from table('d.public.nt')
+=> [[1]] NUMBER(18,0)
+select count(*) from table($$d.public.nt$$)
+=> [[1]] NUMBER(18,0)
+select count(*) from table('nosuch')
+=> ERR 2003 42S02 SQL compilation error:\nObject 'NOSUCH' does not exist or not authorized.
+declare t int; n varchar default 'd.public.nt'; begin select count(*) into :t from table(:n), table(:n) b; return t; end
+=> [[1]] NUMBER(38,0)
+declare n varchar default 'd.public.nt'; begin let i int default (select count(*) from table(:n)); return i; end
+=> [[1]] NUMBER(38,0)
+declare n varchar default 'd.public.nt'; r resultset; begin r := (select * from table(:n) x where x.a > 0); return table(r); end
+=> [[1]] NUMBER(38,0)
+declare n varchar default '"D".public."NT"'; t int; begin select count(*) into :t from table(:n); return t; end
+=> [[1]] NUMBER(38,0)
+declare n varchar default 'd.public.nt'; c cursor for select count(*) as c from table(?); begin open c using (n); for r in c do return r.c; end for; end
+=> [[1]] NUMBER(18,0)
+declare n varchar default 'd.public.nt'; t int; begin delete from d.public.nt using table(:n) s where false; return 'ok'; end
+=> [["ok"]] VARCHAR(134217728)

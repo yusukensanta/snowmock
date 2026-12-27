@@ -15,6 +15,7 @@ use snowmock_sql::script::{
     RowsDeclaration, RowsSource, Step,
 };
 
+use crate::stage_exec;
 use crate::variables::{self, sql_literal};
 use crate::{Bind, Column, Mode, QueryError, QueryOutcome, Service, Session, StatementKind};
 use crate::{new_query_id, output_formats};
@@ -1696,6 +1697,16 @@ impl<'a> Run<'a> {
         let (service, session) = (self.service, &mut *self.session);
         let called = service.with_called_tables(session, sql, mode)?;
         let sql = called.as_deref().unwrap_or(sql);
+        // A query in an expression can name a table by a variable. A description has no
+        // values to take a name from.
+        let named = match mode {
+            Mode::Execute => stage_exec::named(sql, binds, &session.variables)?,
+            Mode::Describe => None,
+        };
+        let (sql, binds) = match &named {
+            Some((sql, binds)) => (sql.as_str(), binds),
+            None => (sql, binds),
+        };
         stack::on_stack(snowmock_sql::stack_size(sql), || {
             service.statement(session, sql, binds, mode, None)
         })?

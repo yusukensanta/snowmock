@@ -3013,7 +3013,7 @@ pub(crate) fn named(
         windows.any(|w| w.eq_ignore_ascii_case(word))
     };
     let mut named = None;
-    if has(b"IDENTIFIER") {
+    if has(b"IDENTIFIER") || has(b"TABLE") {
         named = replaced(sql, binds, variables, &resolve_identifiers)?;
     }
     if has(b"@") && has(b"=>") {
@@ -3042,7 +3042,7 @@ fn replaced(
             ..
         }) if bind_type == "TEXT" => Ok(Some(text.clone())),
         Some(_) => Err(SfError::not_supported(
-            "IDENTIFIER(?) with a bind that is not one string",
+            "IDENTIFIER(?) or TABLE(?) with a bind that is not one string",
         )),
         None => Ok(None),
     };

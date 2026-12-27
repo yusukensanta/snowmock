@@ -120,7 +120,13 @@ fn argument(sql: &str, arg: usize, position: usize, given: Given<'_>) -> SfResul
             let inner = sql.get(arg + 1..end.saturating_sub(1)).unwrap_or_default();
             Ok((quoted(&inner.replace("''", "'"))?, end))
         }
-        Some(b'$') if bytes.get(arg + 1) != Some(&b'$') => {
+        // Only `TABLE` takes one.
+        Some(b'$') if bytes.get(arg + 1) == Some(&b'$') && sql[arg + 2..].contains("$$") => {
+            let end = sql[arg + 2..].find("$$").unwrap_or_default();
+            let inner = sql.get(arg + 2..arg + 2 + end).unwrap_or_default();
+            Ok((quoted(inner)?, arg + end + 4))
+        }
+        Some(b'$') => {
             let (name, end) = variable_name(sql, arg);
             let value = (given.variable)(&name)
                 .ok_or_else(|| placeholder(sql, arg, "$").missing_variable(&name))?;
@@ -152,8 +158,26 @@ fn argument(sql: &str, arg: usize, position: usize, given: Given<'_>) -> SfResul
     }
 }
 
+/// Whether the `TABLE` at `start`, whose bracket holds what is at `arg`, names a table by
+/// a text or a variable where a table is read: `FROM TABLE('t')`.
+fn is_table_of_a_name(sql: &str, start: usize, arg: usize) -> bool {
+    let bytes = sql.as_bytes();
+    let is_value = matches!(bytes.get(arg), Some(b'?' | b'\'' | b'$'));
+    let before = sql[..start].trim_end();
+    let after_word = |word: &str| {
+        let head = before.len().checked_sub(word.len());
+        head.is_some_and(|at| {
+            before.as_bytes()[at..].eq_ignore_ascii_case(word.as_bytes())
+                && !(before.as_bytes()[..at].last())
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        })
+    };
+    is_value && (before.ends_with(',') || ["FROM", "JOIN", "USING"].iter().any(|w| after_word(w)))
+}
+
 /// Replaces every `IDENTIFIER('<name>')`, `IDENTIFIER(?)` and
-/// `IDENTIFIER($variable)` in `sql` by the name. Returns `None` when the
+/// `IDENTIFIER($variable)` in `sql` by the name, and in a `FROM` the same forms of
+/// `TABLE(…)`. Returns `None` when the
 /// statement has no such call.
 ///
 /// # Errors
@@ -208,12 +232,16 @@ pub fn resolve_identifiers(sql: &str, given: Given<'_>) -> SfResult<Option<Named
                     i += 1;
                 }
                 let open = skip_whitespace(bytes, i);
-                if !sql[start..i].eq_ignore_ascii_case("IDENTIFIER")
-                    || bytes.get(open) != Some(&b'(')
-                {
+                let word = &sql[start..i];
+                if bytes.get(open) != Some(&b'(') {
                     continue;
                 }
                 let arg = skip_whitespace(bytes, open + 1);
+                if !word.eq_ignore_ascii_case("IDENTIFIER")
+                    && !(word.eq_ignore_ascii_case("TABLE") && is_table_of_a_name(sql, start, arg))
+                {
+                    continue;
+                }
                 if bytes.get(arg) == Some(&b'?') {
                     placeholders += 1;
                     consumed.push(placeholders);
