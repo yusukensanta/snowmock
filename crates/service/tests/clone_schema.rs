@@ -325,7 +325,10 @@ fn tasks_streams_and_tags_are_cloned() {
         s.run(sql);
     }
     assert_eq!(
-        s.cells("show tasks in schema d.b", &["name", "state", "predecessors"]),
+        s.cells(
+            "show tasks in schema d.b",
+            &["name", "state", "predecessors"]
+        ),
         ["HEAD|suspended|[]", "TAIL|suspended|[\n  \"D.B.HEAD\"\n]"]
     );
     let ddl = |name: &str| s.rows(&format!("select get_ddl('stream', 'd.b.{name}')"));
