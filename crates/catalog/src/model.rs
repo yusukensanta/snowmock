@@ -292,6 +292,42 @@ pub(crate) fn parse_kind(s: &str) -> Result<TableKind, SfError> {
 mod tests {
     use super::*;
 
+    /// The settings that 0.16.0 stored.
+    const BEFORE_THE_FLAGS: &str = r#"{"cluster_by":null,"linear_written":false,"cluster_columns":[],"recluster_suspended":false,"retention_days":3}"#;
+
+    #[test]
+    fn settings_of_an_older_catalog_have_the_flags_off() {
+        let read: TableSettings = serde_json::from_str(BEFORE_THE_FLAGS).unwrap();
+        assert!(!read.change_tracking && !read.schema_evolution);
+        assert_eq!(read.retention_days, Some(3));
+    }
+
+    /// 0.16.0 reads what is written now: this is its struct, which takes
+    /// fields that it doesn't know.
+    #[test]
+    fn settings_written_now_are_read_by_0_16_0() {
+        #[derive(serde::Deserialize)]
+        struct AsOf0160 {
+            cluster_by: Option<String>,
+            #[serde(default)]
+            linear_written: bool,
+            cluster_columns: Vec<String>,
+            recluster_suspended: bool,
+            retention_days: Option<u64>,
+        }
+        let written = serde_json::to_string(&TableSettings {
+            retention_days: Some(3),
+            change_tracking: true,
+            schema_evolution: true,
+            ..TableSettings::default()
+        })
+        .unwrap();
+        let old: AsOf0160 = serde_json::from_str(&written).unwrap();
+        assert_eq!(old.retention_days, Some(3));
+        assert_eq!(old.cluster_by, None);
+        assert!(!old.linear_written && !old.recluster_suspended && old.cluster_columns.is_empty());
+    }
+
     #[test]
     fn column_ids_are_assigned_after_the_largest_in_use() {
         let mut t = Table {
