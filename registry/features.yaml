@@ -1470,7 +1470,7 @@
 - { id: 'fn.system_task_dependents_enable', kind: function, name: 'SYSTEM$TASK_DEPENDENTS_ENABLE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_task_dependents_enable', level: L0, crate: null }
 - { id: 'fn.system_task_runtime_info', kind: function, name: 'SYSTEM$TASK_RUNTIME_INFO', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_task_runtime_info', level: L0, crate: null }
 - { id: 'fn.system_trigger_listing_refresh', kind: function, name: 'SYSTEM$TRIGGER_LISTING_REFRESH', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_trigger_listing_refresh', level: L0, crate: null }
-- { id: 'fn.system_typeof', kind: function, name: 'SYSTEM$TYPEOF', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_typeof', level: L0, crate: null }
+- { id: 'fn.system_typeof', kind: function, name: 'SYSTEM$TYPEOF', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_typeof', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.system_unblock_internal_stages_public_access', kind: function, name: 'SYSTEM$UNBLOCK_INTERNAL_STAGES_PUBLIC_ACCESS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_unblock_internal_stages_public_access', level: L0, crate: null }
 - { id: 'fn.system_unblock_snowflake_managed_storage_volume_public_access', kind: function, name: 'SYSTEM$UNBLOCK_SNOWFLAKE_MANAGED_STORAGE_VOLUME_PUBLIC_ACCESS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_unblock_snowflake_managed_storage_volume_public_access', level: L0, crate: null }
 - { id: 'fn.system_unlink_organization_user', kind: function, name: 'SYSTEM$UNLINK_ORGANIZATION_USER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_unlink_organization_user', level: L0, crate: null }
@@ -1636,7 +1636,7 @@
 - { id: 'sql.alter_cortex_search', kind: command, name: 'ALTER CORTEX SEARCH SERVICE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-cortex-search', level: L1, crate: snowmock-catalog }
 - { id: 'sql.alter_data_movement_policy', kind: command, name: 'ALTER DATA MOVEMENT POLICY', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-data-movement-policy', level: L1, crate: snowmock-catalog }
 - { id: 'sql.alter_data_movement_rule', kind: command, name: 'ALTER DATA MOVEMENT RULE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-data-movement-rule', level: L1, crate: snowmock-catalog }
-- { id: 'sql.alter_database', kind: command, name: 'ALTER DATABASE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-database', level: L0, crate: null }
+- { id: 'sql.alter_database', kind: command, name: 'ALTER DATABASE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-database', level: L1, crate: snowmock-service }
 - { id: 'sql.alter_database_catalog_linked', kind: command, name: 'ALTER DATABASE (catalog-linked)', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-database-catalog-linked', level: L0, crate: null }
 - { id: 'sql.alter_database_role', kind: command, name: 'ALTER DATABASE ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-database-role', level: L1, crate: snowmock-catalog }
 - { id: 'sql.alter_database_zerocopy_linked', kind: command, name: 'ALTER DATABASE (zero-copy connector-linked)', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-database-zerocopy-linked', level: L0, crate: null }
@@ -1723,7 +1723,7 @@
 - { id: 'sql.alter_restricted_session_scope', kind: command, name: 'ALTER RESTRICTED SESSION SCOPE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-restricted-session-scope', level: L1, crate: snowmock-catalog }
 - { id: 'sql.alter_role', kind: command, name: 'ALTER ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-role', level: L2, crate: snowmock-catalog, internals_note: docs/internals/warehouses-roles-users.md }
 - { id: 'sql.alter_row_access_policy', kind: command, name: 'ALTER ROW ACCESS POLICY', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-row-access-policy', level: L1, crate: snowmock-catalog }
-- { id: 'sql.alter_schema', kind: command, name: 'ALTER SCHEMA', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-schema', level: L0, crate: null }
+- { id: 'sql.alter_schema', kind: command, name: 'ALTER SCHEMA', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-schema', level: L1, crate: snowmock-service }
 - { id: 'sql.alter_secret', kind: command, name: 'ALTER SECRET', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-secret', level: L1, crate: snowmock-catalog }
 - { id: 'sql.alter_security_integration', kind: command, name: 'ALTER SECURITY INTEGRATION', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-security-integration', level: L1, crate: snowmock-catalog }
 - { id: 'sql.alter_security_integration_api_auth', kind: command, name: 'ALTER SECURITY INTEGRATION (External API Authentication)', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-security-integration-api-auth', level: L0, crate: null }
@@ -1773,7 +1773,7 @@
 - { id: 'sql.alter_zerocopy_connector', kind: command, name: 'ALTER ZEROCOPY CONNECTOR', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-zerocopy-connector', level: L1, crate: snowmock-catalog }
 - { id: 'sql.begin', kind: command, name: 'BEGIN', docs: 'https://docs.snowflake.com/en/sql-reference/sql/begin', level: L2, crate: snowmock-service, internals_note: docs/internals/transactions.md }
 - { id: 'sql.call', kind: command, name: 'CALL', docs: 'https://docs.snowflake.com/en/sql-reference/sql/call', level: L2, crate: snowmock-service, internals_note: docs/internals/scripting.md }
-- { id: 'sql.call_with', kind: command, name: 'CALL (with anonymous procedure)', docs: 'https://docs.snowflake.com/en/sql-reference/sql/call-with', level: L0, crate: null }
+- { id: 'sql.call_with', kind: command, name: 'CALL (with anonymous procedure)', docs: 'https://docs.snowflake.com/en/sql-reference/sql/call-with', level: L2, crate: snowmock-service, internals_note: docs/internals/scripting.md }
 - { id: 'sql.comment', kind: command, name: 'COMMENT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/comment', level: L2, crate: snowmock-service, internals_note: docs/internals/catalog.md }
 - { id: 'sql.commit', kind: command, name: 'COMMIT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/commit', level: L2, crate: snowmock-service, internals_note: docs/internals/transactions.md }
 - { id: 'sql.copy_files', kind: command, name: 'COPY FILES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/copy-files', level: L0, crate: null }

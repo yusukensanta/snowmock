@@ -65,6 +65,15 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     /// there is none.
     fn set_comment(&self, database: &str, schema: Option<&str>, comment: &str) -> SfResult<bool>;
 
+    /// Sets `DATA_RETENTION_TIME_IN_DAYS` of a database, or of its schema
+    /// `schema`; `None` unsets it. False when there is none.
+    fn set_retention(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+        days: Option<u64>,
+    ) -> SfResult<bool>;
+
     /// Creates a table. Errors with 002003 if the schema does not exist.
     fn create_table(&self, table: Table, mode: CreateMode) -> SfResult<Created>;
     /// Creates a table that has `parts` from the start, unless it exists and
@@ -113,7 +122,18 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     fn hidden_tables(&self, _database: &str) -> SfResult<Vec<(Table, Vec<PartitionMeta>)>> {
         Ok(Vec::new())
     }
-    /// The permanent table that a temporary one of this name hides, if any.
+    /// The permanent objects of a type in `database` that temporary ones of
+    /// this store hide.
+    fn hidden_objects(&self, _kind: &str, _database: &str) -> SfResult<Vec<CatalogObject>> {
+        Ok(Vec::new())
+    }
+    /// The object of `key` that isn't a session's own: the one that a
+    /// temporary object hides, or the object itself.
+    fn permanent_object(&self, key: &ObjectKey) -> SfResult<Option<CatalogObject>> {
+        self.object(key)
+    }
+    /// The permanent table that a temporary table or view of this name hides,
+    /// if any.
     fn hidden_table(&self, _database: &str, _schema: &str, _name: &str) -> SfResult<Option<Table>> {
         Ok(None)
     }

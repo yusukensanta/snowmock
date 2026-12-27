@@ -11,6 +11,7 @@
 mod binds;
 mod format_name;
 mod header;
+mod infer;
 mod on_error;
 mod parquet;
 mod query;
@@ -23,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use snowmock_catalog::object_types::{self, ObjectType};
-use snowmock_catalog::{CatalogObject, CreateMode, LoadedFile, MetadataStore, ObjectKey, Table};
+use snowmock_catalog::{CatalogObject, LoadedFile, MetadataStore, ObjectKey, Table};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value, civil};
 use snowmock_exec::load::{self, Compression, CsvFormat, JsonFormat, ParquetFormat, ParquetRows};
 use snowmock_exec::{ColumnSpec, HeldColumn, HeldTable, SessionFormats, Texts};
@@ -166,6 +167,16 @@ impl Stage {
         (name, version)
     }
 
+    /// The key of the file at `path` in this stage, the path as it is.
+    fn key(&self, path: &str) -> SfResult<String> {
+        if path.contains(['\n', '\r']) {
+            return Err(SfError::not_supported(format!(
+                "a staged file with a line break in its path ('{path}')"
+            )));
+        }
+        Ok(format!("{}/{path}", self.root))
+    }
+
     /// The path in the stage of a file of it.
     fn path<'a>(&self, file: &'a StagedFile) -> &'a str {
         file.key.get(self.root.len() + 1..).unwrap_or_default()
@@ -228,19 +239,24 @@ fn segment(name: &str) -> String {
     out
 }
 
-/// The path of a location as a key prefix: without a `/` at either end.
-fn clean_path(path: &str) -> SfResult<&str> {
-    let trimmed = path.trim_matches('/');
-    if !trimmed.is_empty()
-        && trimmed
-            .split('/')
-            .any(|s| s.is_empty() || s == "." || s == ".." || s.contains(['\n', '\r']))
+/// The directory that a `PUT` writes to for the path of a location; `None`
+/// for the stage's root. One slash at its end is dropped. What Snowflake does
+/// with a `PUT` to a path that has a slash at its start, or an empty, `.` or
+/// `..` part, isn't recorded, so it is refused.
+fn put_directory(path: &str) -> SfResult<Option<&str>> {
+    if path.is_empty() {
+        return Ok(None);
+    }
+    let directory = path.strip_suffix('/').unwrap_or(path);
+    if directory
+        .split('/')
+        .any(|s| s.is_empty() || s == "." || s == ".." || s.contains(['\n', '\r']))
     {
         return Err(SfError::not_supported(format!(
-            "a stage path with an empty, '.' or '..' part ('{path}')"
+            "PUT to a stage path with a slash at its start, or an empty, '.' or '..' part ('{path}')"
         )));
     }
-    Ok(trimmed)
+    Ok(Some(directory))
 }
 
 fn text(v: impl Into<String>) -> Value {
@@ -1157,6 +1173,105 @@ fn csv_format(options: &Options) -> SfResult<CsvFormat> {
     Ok(format)
 }
 
+/// `INFER_SCHEMA` of Parquet files.
+fn infer_parquet(
+    infer: &InferSchema,
+    options: ParquetOptions,
+    stage: &Stage,
+    mut files: Vec<(Selected, Vec<u8>)>,
+) -> SfResult<Output> {
+    let mut found: Vec<Inferred> = Vec::new();
+    let count = files.len();
+    let mut names_of_first: Option<Vec<String>> = None;
+    for (file, bytes) in &mut files {
+        let name = stage.path(&file.file);
+        let logical = options.logical();
+        let schema = parquet_schema(std::mem::take(bytes), logical).ok_or_else(|| {
+            SfError::not_supported(format!(
+                "INFER_SCHEMA from a file that can't be read as Parquet ('{name}')"
+            ))
+        })?;
+        // With files that differ, Snowpark's order is not the order found,
+        // and it asks again without its `PATTERN` when it gets an error.
+        // Refused, it reads each record as one `VARIANT`.
+        if infer.ordered {
+            let names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
+            if *names_of_first.get_or_insert_with(|| names.clone()) != names {
+                return Err(SfError::not_supported(format!(
+                    "INFER_SCHEMA ... ORDER BY over files with different columns ('{name}')"
+                )));
+            }
+        }
+        for (order, field) in schema.fields().iter().enumerate() {
+            let ty = load::parquet_type(field.data_type()).ok_or_else(|| {
+                SfError::not_supported(format!(
+                    "INFER_SCHEMA of the Parquet column '{}' of type {} ('{name}')",
+                    field.name(),
+                    field.data_type(),
+                ))
+            })?;
+            match found.iter_mut().find(|c| c.name == *field.name()) {
+                Some(column) if column.ty != ty => {
+                    return Err(SfError::not_supported(format!(
+                        "INFER_SCHEMA over files whose column '{}' has the types {} and {ty}",
+                        column.name, column.ty
+                    )));
+                }
+                Some(column) => {
+                    column.nullable |= field.is_nullable();
+                    column.files.push(name);
+                }
+                None => found.push(Inferred {
+                    name: field.name().clone(),
+                    ty,
+                    nullable: field.is_nullable(),
+                    files: vec![name],
+                    order,
+                }),
+            }
+        }
+    }
+    Ok(inferred(found, count, |c| {
+        // As recorded, the name is not quoted, whatever is in it.
+        format!("$1:{}::{}", c.name, c.ty)
+    }))
+}
+
+/// The result of an `INFER_SCHEMA` over `count` files.
+fn inferred(
+    found: Vec<Inferred<'_>>,
+    count: usize,
+    expression: impl Fn(&Inferred<'_>) -> String,
+) -> Output {
+    let rows = found
+        .into_iter()
+        .map(|c| {
+            let expression = expression(&c);
+            vec![
+                text(c.name),
+                text(c.ty),
+                // A column that some file lacks can be NULL (recorded).
+                Value::Boolean(c.nullable || c.files.len() < count),
+                text(expression),
+                text(c.files.join(", ")),
+                number(u64::try_from(c.order).unwrap_or(u64::MAX)),
+            ]
+        })
+        .collect();
+    Output {
+        columns: vec![
+            column("COLUMN_NAME", SfType::TEXT),
+            column("TYPE", SfType::TEXT),
+            column("NULLABLE", SfType::Boolean),
+            column("EXPRESSION", SfType::TEXT),
+            column("FILENAMES", SfType::TEXT),
+            column("ORDER_ID", SfType::INTEGER),
+        ],
+        rows,
+        scan: None,
+    }
+}
+
 /// The files of `stage` whose path in it starts with `prefix`, the path of a
 /// location as it was written. With a `PATTERN`, only those whose whole path
 /// the pattern matches, the part that the location gives included.
@@ -1166,7 +1281,6 @@ fn select(
     prefix: &str,
     pattern: Option<&str>,
 ) -> SfResult<Vec<Selected>> {
-    let prefix = prefix.trim_start_matches('/');
     let pattern = pattern
         .map(|p| {
             regex::Regex::new(&format!("^(?:{p})$")).map_err(|_| {
@@ -1389,7 +1503,8 @@ fn converts_to(code: &str, ty: SfType) -> bool {
         "100040" => ty == SfType::Date,
         "100108" => matches!(ty, SfType::Time { .. }),
         "100115" | "100145" => matches!(ty, SfType::Binary { .. }),
-        "100035" => matches!(
+        // One that the engine can't hold.
+        code if code == "100035" || code.starts_with("SNOWMOCK") => matches!(
             ty,
             SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. }
         ),
@@ -2033,8 +2148,8 @@ impl CatalogExec<'_> {
         user: &str,
     ) -> SfResult<(String, Vec<u8>)> {
         let stage = self.stage(location, user, "EXECUTE IMMEDIATE")?;
-        let path = clean_path(&location.path)?;
-        let key = format!("{}/{path}", stage.root);
+        let path = &location.path;
+        let key = stage.key(path)?;
         let stage_name = match &location.stage {
             StageRef::Named(name) => name.last().to_string(),
             StageRef::User | StageRef::Table(_) => {
@@ -2085,17 +2200,16 @@ impl CatalogExec<'_> {
             }
         };
         let stage = self.stage(&location, user, "PUT")?;
-        let path = clean_path(&location.path)?;
+        let directory = put_directory(&location.path)?;
         let mut upload = Upload {
             source: put
                 .source
                 .strip_prefix("file://")
                 .unwrap_or(&put.source)
                 .to_string(),
-            location: if path.is_empty() {
-                stage.root
-            } else {
-                format!("{}/{path}", stage.root)
+            location: match directory {
+                Some(directory) => format!("{}/{directory}", stage.root),
+                None => stage.root,
             },
             parallel: 4,
             auto_compress: true,
@@ -2177,6 +2291,16 @@ impl CatalogExec<'_> {
             .into_iter()
             .filter_map(|s| s.file.key.get(skip..).map(str::to_string))
             .collect();
+        // A driver fetches a file by a URL, and takes `.` and `..` out of it: it
+        // would ask for another file.
+        if let Some(path) = files
+            .iter()
+            .find(|path| path.split('/').any(|s| s == "." || s == ".."))
+        {
+            return Err(SfError::not_supported(format!(
+                "GET of a staged file with a '.' or '..' part in its path ('{path}')"
+            )));
+        }
         // Without files the result is empty, not made by the driver.
         let output = if files.is_empty() {
             let columns = vec![
@@ -2239,8 +2363,8 @@ impl CatalogExec<'_> {
         })
     }
 
-    /// `INFER_SCHEMA`: the columns of the Parquet files at a location, with
-    /// the type each is read as.
+    /// `INFER_SCHEMA`: the columns of the files at a location, with the type
+    /// each is read as.
     fn infer_schema(
         &self,
         infer: &InferSchema,
@@ -2258,96 +2382,22 @@ impl CatalogExec<'_> {
         )];
         let stage = self.stage(&location, user, "INFER_SCHEMA")?;
         let format = self.format_of(Some(&OptionValue::Options(format)), &stage)?;
-        let FileFormat::Parquet(options) = file_format(&format)? else {
-            return Err(SfError::not_supported(
-                "INFER_SCHEMA for files that are not Parquet",
-            ));
-        };
-        let mut found: Vec<Inferred> = Vec::new();
         let listed = select(stages, &stage, &location.path, None)?;
-        let mut files = read_listed(stages, listed)?;
-        let count = files.len();
-        let mut names_of_first: Option<Vec<String>> = None;
-        for (file, bytes) in &mut files {
-            let name = stage.path(&file.file);
-            let logical = options.logical();
-            let schema = parquet_schema(std::mem::take(bytes), logical).ok_or_else(|| {
-                SfError::not_supported(format!(
-                    "INFER_SCHEMA from a file that can't be read as Parquet ('{name}')"
-                ))
-            })?;
-            // With files that differ, Snowpark's order is not the order found,
-            // and it asks again without its `PATTERN` when it gets an error.
-            // Refused, it reads each record as one `VARIANT`.
-            if infer.ordered {
-                let names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
-                if *names_of_first.get_or_insert_with(|| names.clone()) != names {
-                    return Err(SfError::not_supported(format!(
-                        "INFER_SCHEMA ... ORDER BY over files with different columns ('{name}')"
-                    )));
-                }
+        match file_format(&format)? {
+            FileFormat::Parquet(options) => {
+                infer_parquet(infer, options, &stage, read_listed(stages, listed)?)
             }
-            for (order, field) in schema.fields().iter().enumerate() {
-                let ty = load::parquet_type(field.data_type()).ok_or_else(|| {
-                    SfError::not_supported(format!(
-                        "INFER_SCHEMA of the Parquet column '{}' of type {} ('{name}')",
-                        field.name(),
-                        field.data_type(),
-                    ))
-                })?;
-                match found.iter_mut().find(|c| c.name == *field.name()) {
-                    Some(column) if column.ty != ty => {
-                        return Err(SfError::not_supported(format!(
-                            "INFER_SCHEMA over files whose column '{}' has the types {} and {ty}",
-                            column.name, column.ty
-                        )));
-                    }
-                    Some(column) => {
-                        column.nullable |= field.is_nullable();
-                        column.files.push(name);
-                    }
-                    None => found.push(Inferred {
-                        name: field.name().clone(),
-                        ty,
-                        nullable: field.is_nullable(),
-                        files: vec![name],
-                        order,
-                    }),
-                }
+            format => {
+                let files = read_listed(stages, listed)?;
+                infer::text_columns(infer.ordered, &format, &stage, files)
             }
         }
-        let rows = found
-            .into_iter()
-            .map(|c| {
-                vec![
-                    text(c.name.clone()),
-                    text(c.ty.clone()),
-                    // A column that some file lacks can be NULL (recorded).
-                    Value::Boolean(c.nullable || c.files.len() < count),
-                    // As recorded, the name is not quoted, whatever is in it.
-                    text(format!("$1:{}::{}", c.name, c.ty)),
-                    text(c.files.join(", ")),
-                    number(u64::try_from(c.order).unwrap_or(u64::MAX)),
-                ]
-            })
-            .collect();
-        Ok(Output {
-            columns: vec![
-                column("COLUMN_NAME", SfType::TEXT),
-                column("TYPE", SfType::TEXT),
-                column("NULLABLE", SfType::Boolean),
-                column("EXPRESSION", SfType::TEXT),
-                column("FILENAMES", SfType::TEXT),
-                column("ORDER_ID", SfType::INTEGER),
-            ],
-            rows,
-            scan: None,
-        })
     }
 
-    /// Turns a stage's `FILE_FORMAT` that names a file format without
-    /// parentheses into `(FORMAT_NAME = '...')`. The format has to exist, as
-    /// recorded.
+    /// Looks for the file format that a stage's `FILE_FORMAT` names, and turns
+    /// a name without parentheses into `(FORMAT_NAME = '...')`. Snowflake
+    /// looks for it before anything else, also in a statement that would write
+    /// nothing (recorded).
     pub(crate) fn name_stage_format(
         &self,
         properties: &mut BTreeMap<String, String>,
@@ -2355,29 +2405,43 @@ impl CatalogExec<'_> {
         let Some(text) = properties.get_mut("FILE_FORMAT") else {
             return Ok(());
         };
-        if text.starts_with('(') {
+        let bare = !text.starts_with('(');
+        let name = if bare {
+            Some(text.clone())
+        } else {
+            format_options(text)?
+                .into_iter()
+                .find_map(|option| match option {
+                    (key, OptionValue::Word(name) | OptionValue::Text(name))
+                        if key == "FORMAT_NAME" =>
+                    {
+                        Some(name)
+                    }
+                    _ => None,
+                })
+        };
+        let Some(name) = name else {
             return Ok(());
-        }
-        let name = object_name(text)?;
+        };
+        let name = object_name(&name)?;
         let ty = Self::object_type(&["FILE", "FORMAT"])?;
         let key = self.object_key(ty, &name, String::new(), "CREATE")?;
         if self.store.object(&key)?.is_none() {
             return Err(not_found("File format", &name.to_string()));
         }
-        *text = named_format(text);
+        if bare {
+            *text = named_format(text);
+        }
         Ok(())
     }
 
-    /// [`Self::name_stage_format`] for a `CREATE` of any object. IF NOT EXISTS
-    /// over a stage leaves it alone, whatever it names.
-    pub(crate) fn name_new_stage_format(
+    /// [`Self::name_stage_format`] for a statement about an object of any type.
+    pub(crate) fn name_format_of_stage(
         &self,
         key: &ObjectKey,
-        mode: CreateMode,
         properties: &mut BTreeMap<String, String>,
     ) -> SfResult<()> {
-        let stage = key.kind == Self::object_type(&["STAGE"])?.storage_name();
-        if !stage || (mode == CreateMode::IfNotExists && self.store.object(key)?.is_some()) {
+        if key.kind != Self::object_type(&["STAGE"])?.storage_name() {
             return Ok(());
         }
         self.name_stage_format(properties)
@@ -2448,9 +2512,8 @@ impl CatalogExec<'_> {
                     // The name is put right behind the location, which gives
                     // no `/` of its own (recorded).
                     let path = format!("{}{name}", copy.location.path);
-                    let path = clean_path(&path)?;
                     let shown = format!("{}{path}", stage.shown);
-                    let file = stages.head(&format!("{}/{path}", stage.root))?;
+                    let file = stages.head(&stage.key(&path)?)?;
                     match file {
                         Some(file) => found.push(Selected { file, shown }),
                         None if options.on_error == OnError::Abort
@@ -3013,7 +3076,7 @@ pub(crate) fn named(
         windows.any(|w| w.eq_ignore_ascii_case(word))
     };
     let mut named = None;
-    if has(b"IDENTIFIER") {
+    if has(b"IDENTIFIER") || has(b"TABLE") {
         named = replaced(sql, binds, variables, &resolve_identifiers)?;
     }
     if has(b"@") && has(b"=>") {
@@ -3042,7 +3105,7 @@ fn replaced(
             ..
         }) if bind_type == "TEXT" => Ok(Some(text.clone())),
         Some(_) => Err(SfError::not_supported(
-            "IDENTIFIER(?) with a bind that is not one string",
+            "IDENTIFIER(?) or TABLE(?) with a bind that is not one string",
         )),
         None => Ok(None),
     };
@@ -3152,7 +3215,8 @@ pub(crate) fn transaction(
         | Compiled::UndropSchema(_)
         | Compiled::UndropDatabase(_)
         | Compiled::Truncate { .. }
-        | Compiled::CommentContainer { .. } => {
+        | Compiled::CommentContainer { .. }
+        | Compiled::SetRetention { .. } => {
             // With `AUTOCOMMIT` off it isn't recorded, so there it commits.
             let kept = txn.is_open()
                 && crate::autocommit(exec.session_parameters)
@@ -3307,6 +3371,15 @@ impl Service {
         digest: Option<String>,
         only_new: bool,
     ) -> SfResult<Stored> {
+        // No `PUT` asks for such a key, whoever sends it.
+        if key
+            .split('/')
+            .any(|s| s.is_empty() || s == "." || s == "..")
+        {
+            return Err(SfError::not_supported(format!(
+                "an upload to an invalid file key, with an empty, '.' or '..' part ('{key}')"
+            )));
+        }
         if only_new && self.stages.head(key)?.is_some() {
             return Ok(Stored::Exists);
         }
@@ -4160,10 +4233,20 @@ pub(crate) mod tests {
         f.put("PUT file:///a.csv @s", "a.csv", "1|a\n");
         f.run("COPY INTO t FROM @s");
 
+        // The format is looked for first, also by a statement that would
+        // write nothing, in both forms (recorded).
         for sql in [
             "create stage bad file_format = no_such_format",
             "create stage bad file_format = 'no_such_format'",
+            "create stage bad file_format = (format_name = no_such_format)",
+            "create stage bad file_format = (format_name = 'no_such_format' skip_header = 1)",
             "alter stage s set file_format = no_such_format",
+            "alter stage s set file_format = (format_name = 'no_such_format')",
+            "create stage if not exists s file_format = no_such_format",
+            "create stage if not exists s file_format = (format_name = no_such_format)",
+            "create stage s file_format = (format_name = no_such_format)",
+            "alter stage nope set file_format = no_such_format",
+            "alter stage if exists nope set file_format = (format_name = no_such_format)",
         ] {
             let e = f.error(sql);
             assert_eq!(
@@ -4177,9 +4260,6 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(f.error("list @bad").code, "002003");
-        // A statement that writes nothing doesn't look for the format.
-        f.run("create stage if not exists s file_format = no_such_format");
-        f.run("alter stage if exists nope set file_format = no_such_format");
 
         // Quotes and backslashes in a name are not escaped.
         for name in ["o'neil", "a\\b"] {
@@ -4971,6 +5051,267 @@ pub(crate) mod tests {
         assert_eq!(f.error(&infer("@nope", "pq")).code, "002003");
         f.put("PUT file:///a.csv @s/csv", "a.csv", "1,a\n");
         assert_eq!(f.error(&infer("@s/csv", "pq")).code, "SNOWMOCK-0001");
+    }
+
+    /// Snowflake takes a path as it is written: nothing is dropped or
+    /// resolved (recorded 2026-12-27, #969).
+    #[test]
+    fn a_stage_path_is_taken_as_it_is_written() {
+        let f = Fixture::new();
+        f.run("create or replace stage s");
+        for (n, path) in ["a/b", "a//b", "/a/b", "f/./g/../h"].iter().enumerate() {
+            f.run(&format!(
+                "copy into @s/{path} from (select '{n}') single = true \
+                 file_format = (type = csv compression = none)"
+            ));
+        }
+        let listed = |location: &str| -> Vec<String> {
+            let rows = f.texts(&format!("list {location}"));
+            rows.into_iter().map(|mut row| row.swap_remove(0)).collect()
+        };
+        assert_eq!(listed("@s"), ["s//a/b", "s/a//b", "s/a/b", "s/f/./g/../h"]);
+        assert_eq!(listed("@s/a/"), ["s/a//b", "s/a/b"]);
+        assert_eq!(listed("@s//"), ["s//a/b"]);
+        assert_eq!(listed("@s pattern = '.*/a/b'"), ["s//a/b", "s/a/b"]);
+        assert_eq!(
+            f.texts("select metadata$filename, $1 from @s//a"),
+            [["/a/b", "2"]]
+        );
+        // The name in `FILES` is put right behind the path.
+        f.run("create or replace table v (v varchar)");
+        f.run("copy into v from @s files = ('a//b', '/a/b', 'a/b')");
+        f.run("copy into v from @s/a/ files = ('/b') force = true");
+        assert_eq!(
+            f.texts("select v from v order by v"),
+            [["0"], ["1"], ["1"], ["2"]]
+        );
+        assert_eq!(
+            f.error("copy into v from @s/a files = ('b')").code,
+            "091016"
+        );
+        let out = f.run("get @s/a// file:///tmp/out");
+        assert!(out.transfer.is_some());
+        let dots = f.error("get @s/f file:///tmp/out");
+        assert_eq!(dots.code, "SNOWMOCK-0001");
+        assert_eq!(f.texts("remove @s/a//"), [["s/a//b", "removed"]]);
+        assert_eq!(listed("@s"), ["s//a/b", "s/a/b", "s/f/./g/../h"]);
+    }
+
+    /// What Snowflake does with a `PUT` to such a path isn't recorded; a slash
+    /// at the end is the usual way to name a directory.
+    #[test]
+    fn put_refuses_a_path_that_would_need_a_guess() {
+        let f = Fixture::new();
+        for path in ["/", "/x", "a//b", "a//", "./a", "a/.."] {
+            let sql = format!("PUT file:///a.csv @s/{path}");
+            assert_eq!(f.error(&sql).code, "SNOWMOCK-0001", "{sql}");
+        }
+        f.put("PUT file:///a.csv @s/d/", "a.csv", "1,a\n");
+        assert_eq!(f.texts("list @s/d/a.csv").len(), 1);
+    }
+
+    #[test]
+    fn infer_schema_lists_the_columns_of_csv_and_json_files() {
+        let f = Fixture::new();
+        f.run("create file format head type = csv parse_header = true");
+        f.run("create file format bare type = csv");
+        f.run("create file format js type = json");
+        let infer = |location: &str, format: &str| {
+            f.texts(&format!(
+                "SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => '{location}', FILE_FORMAT => '{format}')) \
+                 ORDER BY ORDER_ID, COLUMN_NAME"
+            ))
+        };
+        let row = |name: &str, ty: &str, expression: &str, files: &str, order: &str| {
+            [name, ty, "Boolean(true)", expression, files, order].map(str::to_string)
+        };
+        f.put("PUT file:///a.csv @s/c", "a.csv", "id,day\n1,2026-01-02\n");
+        f.put(
+            "PUT file:///b.csv @s/c",
+            "b.csv",
+            "id,day\n2.5,2026-01-02 00:00:00\n",
+        );
+        // Numbers of two files widen; other types that differ make text.
+        let files = "c/a.csv, c/b.csv";
+        assert_eq!(
+            infer("@s/c/", "head"),
+            [
+                row("id", "NUMBER(2, 1)", "$1::NUMBER(2, 1)", files, "0"),
+                row("day", "TEXT", "$2::TEXT", files, "1"),
+            ]
+        );
+        let one = "c/a.csv";
+        assert_eq!(
+            infer("@s/c/a", "bare"),
+            [
+                row("c1", "TEXT", "$1::TEXT", one, "0"),
+                row("c2", "TEXT", "$2::TEXT", one, "1"),
+            ]
+        );
+        f.put(
+            "PUT file:///a.json @s/j",
+            "a.json",
+            "{\"x\":1,\"y z\":\"a\"}\n",
+        );
+        f.put(
+            "PUT file:///b.json @s/j",
+            "b.json",
+            "{\"x\":2.50,\"b\":true}\n",
+        );
+        let (a, b) = ("j/a.json", "j/b.json");
+        let both = "j/a.json, j/b.json";
+        // A name that a file lacks can be NULL, as every column can.
+        assert_eq!(
+            infer("@s/j/", "js"),
+            [
+                row("b", "BOOLEAN", "$1:b::BOOLEAN", b, "0"),
+                row("x", "NUMBER(3, 2)", "$1:x::NUMBER(3, 2)", both, "0"),
+                row("y z", "TEXT", "$1:y z::TEXT", a, "1"),
+            ]
+        );
+    }
+
+    /// CSV files whose columns differ, as recorded on 2026-12-27.
+    #[test]
+    fn infer_schema_unites_the_columns_of_csv_files_that_differ() {
+        let f = Fixture::new();
+        f.run("create file format head type = csv parse_header = true");
+        f.run("create file format bare type = csv");
+        let put = |to: &str, name: &str, content: &str| {
+            f.put(
+                &format!("PUT file:///{name} @s/{to} auto_compress = false"),
+                name,
+                content,
+            );
+        };
+        let query = |to: &str, format: &str, order: &str| {
+            format!(
+                "SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => '@s/{to}/', \
+                 FILE_FORMAT => '{format}')){order}"
+            )
+        };
+        // The name, the type, the place and the files.
+        let listed = |to: &str, format: &str, order: &str| {
+            let rows = f.texts(&query(to, format, order));
+            rows.iter()
+                .map(|row| [0, 1, 5, 4].map(|at| row[at].as_str()).join(" "))
+                .collect::<Vec<_>>()
+        };
+        let snowpark = " ORDER BY ORDER_ID, COLUMN_NAME";
+        // Another column at the end.
+        put("more", "a.csv", "A,B\n1,x\n");
+        put("more", "b.csv", "A,B,C\nz,y,1.25\n");
+        assert_eq!(
+            listed("more", "head", ""),
+            [
+                "A TEXT 0 more/a.csv, more/b.csv",
+                "B TEXT 1 more/a.csv, more/b.csv",
+                "C NUMBER(3, 2) 2 more/b.csv",
+            ]
+        );
+        // Another order: a column has the place of the first file that has it.
+        put("turned", "a.csv", "A,B\n1,x\n");
+        put("turned", "b.csv", "B,A\ny,2\n");
+        assert_eq!(
+            listed("turned", "head", ""),
+            [
+                "A NUMBER(1, 0) 0 turned/a.csv, turned/b.csv",
+                "B TEXT 1 turned/a.csv, turned/b.csv",
+            ]
+        );
+        // Snowpark's form is refused over files that differ.
+        for to in ["more", "turned"] {
+            let refused = f.error(&query(to, "head", snowpark));
+            assert_eq!(refused.code, "SNOWMOCK-0001", "{to}");
+        }
+        // A header alone and an empty file add nothing.
+        put("bare", "a.csv", "A,B\n1,x\n");
+        put("bare", "b.csv", "A,C\n");
+        put("bare", "c.csv", "");
+        for order in ["", snowpark] {
+            assert_eq!(
+                listed("bare", "head", order),
+                ["A NUMBER(1, 0) 0 bare/a.csv", "B TEXT 1 bare/a.csv"]
+            );
+        }
+        put("none", "a.csv", "A,B\n");
+        assert_eq!(listed("none", "head", ""), Vec::<String>::new());
+        // Without a header the columns are those of the places.
+        assert_eq!(
+            listed("more", "bare", ""),
+            [
+                "c1 TEXT 0 more/a.csv, more/b.csv",
+                "c2 TEXT 1 more/a.csv, more/b.csv",
+                "c3 TEXT 2 more/b.csv",
+            ]
+        );
+    }
+
+    /// Each form that `INFER_SCHEMA` gives a type has to be read by a cast to
+    /// that type: the reader casts to what it was told.
+    #[test]
+    fn values_that_infer_schema_types_are_read_by_the_cast() {
+        let f = Fixture::new();
+        f.run("create file format bare type = csv");
+        let values = [
+            "1.50",
+            "+5",
+            ".5",
+            "5.",
+            "007",
+            "1e3",
+            "-1E+2",
+            "NaN",
+            "-inf",
+            "infinity",
+            "TRUE",
+            "yes",
+            "n",
+            "off",
+            "2026-01-02",
+            "2026-1-2",
+            "1/2/2026",
+            "01/02/26",
+            "2-JAN-2026",
+            "2-Jan-26",
+            "12:34",
+            "1:2:3",
+            "12:34:56.123456789",
+            "1:02:03 PM",
+            "12:00 PM",
+            "12:00:00.123+09:00",
+            "2026-01-02 12",
+            "2026-01-02 12:34",
+            "2026-01-02T12:34",
+            "2026-01-02 12:34:56.1234567891",
+            "2026-01-02 12:34:56Z",
+            "2026-01-02T12:34:56 Z",
+            "2026-01-02T12:34:56+09:00",
+            "2026-01-02 12:34:56 +09:00",
+            "2026-01-02 12:34:56 +0900",
+            "01/02/2026 12:34:56",
+        ];
+        let mut failed = Vec::new();
+        for (n, value) in values.iter().enumerate() {
+            f.put(
+                &format!("PUT file:///v.csv @s/v{n}"),
+                "v.csv",
+                &format!("{value}\n"),
+            );
+            let location = format!("@s/v{n}/");
+            let found = f.texts(&format!(
+                "SELECT COLUMN_NAME, TYPE FROM TABLE(INFER_SCHEMA(LOCATION => '{location}', \
+                 FILE_FORMAT => 'bare'))"
+            ));
+            let ty = &found[0][1];
+            assert_ne!(ty, "TEXT", "{value}");
+            let read = format!("select $1::{ty} from {location} (file_format => 'bare')");
+            match f.svc.execute(&f.token, &read) {
+                Ok(out) => println!("{value} | {ty} | {:?}", out.rows),
+                Err(e) => failed.push(format!("{value} as {ty}: {}", e.error)),
+            }
+        }
+        assert_eq!(failed, Vec::<String>::new());
     }
 
     #[test]

@@ -119,7 +119,8 @@ tables that an earlier case made, so a whole file is the safe unit.
 
 `record.py` sends SQL only. `driver.py` records what that can't reach (#407):
 the answers to `PUT` and `GET`, for which a driver has to move files, values
-bound as `VARIANT`, `OBJECT` or `ARRAY`, whose type is in the driver's request,
+bound as `VARIANT`, `OBJECT`, `ARRAY`, `DATE`, `TIME`, `BINARY`, a timestamp or
+an untyped NULL, whose type is in the driver's request,
 the session parameters in the server's answers, and grants that need roles of
 their own.
 
@@ -127,14 +128,14 @@ their own.
 uv run scripts/record/driver.py --connection trial
 ```
 
-It takes about 200 statements and writes
+It takes about 270 statements and writes
 `recordings/<UTC date>-driver.jsonl`. It creates one database and two roles
 with a random `SNOWMOCK_RECORD_…` name and drops them at the end, also after
 Ctrl-C, SIGTERM or a lost connection. The statements that do so are printed
 first, and again if they fail. The role of the connection must be allowed to
 create roles and databases (`ACCOUNTADMIN`), and the warehouse is checked as
 `record.py` does. `--part stages`, `--part session`,
-`--part binds`, `--part staged-binds` and `--part grants` record one part alone; only the last creates
+`--part binds`, `--part typed-binds`, `--part staged-binds` and `--part grants` record one part alone; only the last creates
 roles. The part `session` connects a second time, so a login in the browser is
 asked for twice.
 

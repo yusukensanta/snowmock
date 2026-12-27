@@ -1,0 +1,114 @@
+> create or replace table ~m (c boolean, n number(10,2), i int, f float, b boolean, s1 varchar(5), st varchar(5), tm time(3), stm varchar(8), bin binary(4), shx varchar(2))
+ok
+
+> insert into ~m select true, 5, 7, 2.5, false, '1', 'true', '01:02:03', '12:00:00', x'41', '41'
+[{"#rows inserted":1}]
+
+> create table ~booleans as select iff(c,n,b) x01, iff(not c,n,b) x02, iff(c,i,b) x03, iff(c,f,b) x04, coalesce(n,b) x05, coalesce(b,n) x06, nvl(i,b) x07, nvl2(i,b,n) x08, case when c then n else b end x09, decode(1,1,b,n) x10, greatest(n,b) x11, least(i,b) x12, nullif(i,b) x13, nullif(b,i) x14, nullif(n,b) x15, iff(c,1,true) x16, nullif(0,b) x17, nullif(1,c) x18, coalesce(null::int,b) x19, greatest(null::int,b) x20 from ~m
+ok
+
+> describe table ~booleans
+X01 BOOLEAN null
+X02 BOOLEAN null
+X03 BOOLEAN null
+X04 BOOLEAN null
+X05 BOOLEAN null
+X06 BOOLEAN null
+X07 BOOLEAN null
+X08 BOOLEAN null
+X09 BOOLEAN null
+X10 BOOLEAN null
+X11 BOOLEAN null
+X12 BOOLEAN null
+X13 NUMBER(38,0) null
+X14 BOOLEAN null
+X15 NUMBER(10,2) null
+X16 BOOLEAN null
+X17 NUMBER(1,0) null
+X18 NUMBER(1,0) null
+X19 BOOLEAN null
+X20 BOOLEAN null
+
+> select * from ~booleans
+[{"X01":true,"X02":false,"X03":true,"X04":true,"X05":true,"X06":false,"X07":true,"X08":false,"X09":true,"X10":false,"X11":true,"X12":false,"X13":7,"X14":false,"X15":5,"X16":true,"X17":null,"X18":null,"X19":false,"X20":null}]
+
+> create table ~three as select greatest(s1,n,b) x01, coalesce(s1,n,b) x03, coalesce(n,s1,b) x04, coalesce(b,s1,n) x05, coalesce(n,b,s1) x06, coalesce(st,b,n) x07, coalesce(n,st,b) x08, coalesce(st,n,b,i) x09 from ~m
+ok
+
+> describe table ~three
+X01 BOOLEAN null
+X03 VARCHAR(16777216) null
+X04 NUMBER(18,5) null
+X05 BOOLEAN null
+X06 BOOLEAN null
+X07 VARCHAR(16777216) null
+X08 NUMBER(18,5) null
+X09 VARCHAR(16777216) null
+
+> select * from ~three
+[{"X01":true,"X03":"1","X04":5,"X05":false,"X06":true,"X07":"true","X08":5,"X09":"true"}]
+
+> select case when c then s1 when b then n else b end a from ~m
+[{"A":"1"}]
+snowmock: ERR SNOWMOCK-0001
+
+> select decode(1,1,s1,2,n,b) a from ~m
+[{"A":true}]
+snowmock: ERR SNOWMOCK-0001
+
+> select zeroifnull(b) a from ~m
+ERR 1044 42P13 SQL compilation error: error line 1 at position 7
+Invalid argument types for function 'ZEROIFNULL': (BOOLEAN)
+snowmock: ERR 1044 42P13 SQL compilation error: error line 0 at position 0
+Invalid argument types for function 'ZEROIFNULL': (BOOLEAN)
+
+> create table ~times as select iff(c,stm,tm)::varchar x01, coalesce(tm,stm)::varchar x02, nvl(stm,tm)::varchar x03, greatest(stm,tm)::varchar x04, nullif(stm,tm) x05, nullif(tm,stm)::varchar x06, iff(c,'1:2',tm)::varchar x07 from ~m
+ok
+
+> select * from ~times
+[{"X01":"12:00:00","X02":"01:02:03","X03":"12:00:00","X04":"12:00:00","X05":"12:00:00","X06":"01:02:03","X07":"01:02:00"}]
+
+> create table ~times2 as select iff(c,stm,tm) x01, coalesce(tm,stm) x02, greatest(stm,tm) x03, nullif(stm,tm) x04, iff(c,'1:2',tm) x05 from ~m
+ok
+
+> describe table ~times2
+X01 TIME(3) null
+X02 TIME(3) null
+X03 TIME(3) null
+X04 VARCHAR(16777216) null
+X05 TIME(3) null
+
+> select coalesce(bin,shx) a from ~m
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'M.SHX' of type [VARCHAR(2)] into expected type [BINARY(4)]
+
+> select nvl(shx,bin) a from ~m
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'M.BIN' of type [BINARY(4)] into expected type [VARCHAR(2)]
+
+> select nvl2(c,bin,shx) a from ~m
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'M.SHX' of type [VARCHAR(2)] into expected type [BINARY(4)]
+
+> select coalesce(null,shx,bin) a from ~m
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'M.BIN' of type [BINARY(4)] into expected type [VARCHAR(2)]
+
+> create table ~exponents as select iff(c,i,'1e2') x01, iff(c,i,'1.5e1') x02, iff(c,i,'1e-3') x03, iff(c,n,'1E20') x04, iff(c,i,'-1.234e-2') x05, coalesce('1e2',i) x06, greatest(i,'1e2') x07, iff(c,i,' 1e2 ') x08, iff(c,f,'1e2') x09, nullif(i,'7e0') x10, iff(not c,n,'2.5e1') x11 from ~m
+ok
+
+> describe table ~exponents
+X01 NUMBER(38,0) null
+X02 NUMBER(38,0) null
+X03 NUMBER(38,3) null
+X04 NUMBER(23,2) null
+X05 NUMBER(38,5) null
+X06 NUMBER(38,0) null
+X07 NUMBER(38,0) null
+X08 NUMBER(38,5) null
+X09 FLOAT null
+X10 NUMBER(38,0) null
+X11 NUMBER(10,2) null
+
+> select * from ~exponents
+[{"X01":7,"X02":7,"X03":7,"X04":5,"X05":7,"X06":100,"X07":100,"X08":7,"X09":2.500000000000000e+00,"X10":null,"X11":25}]

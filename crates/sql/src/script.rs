@@ -337,6 +337,19 @@ pub enum Step {
         /// Where the statement is.
         place: Place,
     },
+    /// `FOR v IN <array or object> DO … END FOR [<label>]`
+    ForEach {
+        /// The variable, which has each element in turn.
+        name: String,
+        /// The expression, computed once.
+        values: Fragment,
+        /// What runs for each element.
+        steps: Vec<Step>,
+        /// As in a `FOR`.
+        label: Option<String>,
+        /// Where the statement is.
+        place: Place,
+    },
     /// `<resultset> := (<statement>)`
     AssignRows {
         /// The `RESULTSET`.
@@ -454,13 +467,44 @@ pub enum Step {
     },
 }
 
+/// A variable that holds the name of what a `CALL` calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NameFrom {
+    /// `IDENTIFIER(:x)`, a variable of the block.
+    Variable(Reference),
+    /// `IDENTIFIER($x)`, one of the session, and where it is read.
+    Session(String, Placeholder),
+}
+
 /// `p(1, b => 2)`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Call {
-    /// The name of the procedure.
+    /// The name of the procedure; empty until a [`Self::name_from`] is read.
     pub name: ObjName,
+    /// Where a block takes the name from: `IDENTIFIER(:x)` or `IDENTIFIER($x)`.
+    pub name_from: Option<NameFrom>,
     /// The arguments, each with the name that it was given.
     pub args: Vec<(Option<String>, Fragment)>,
+    /// The `WITH` before it, whose procedures are all that it can call (recorded).
+    pub with: Option<Box<With>>,
+}
+
+/// `WITH <name> AS PROCEDURE …, <name> AS (<query>), … CALL`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct With {
+    /// Each procedure, as the `CREATE PROCEDURE` of the same text.
+    pub procedures: Vec<Anonymous>,
+    /// The queries, which only the arguments can read (recorded).
+    pub queries: Vec<Fragment>,
+}
+
+/// A procedure of a [`With`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Anonymous {
+    /// Canonical name.
+    pub name: String,
+    /// `CREATE PROCEDURE <name> (…) … AS <body>`
+    pub create: String,
 }
 
 impl Call {
@@ -468,14 +512,26 @@ impl Call {
     #[must_use]
     pub fn values(&self) -> String {
         let args = self.args.iter().map(|(_, arg)| format!("({}\n)", arg.text));
-        format!("SELECT {}", args.collect::<Vec<_>>().join(", "))
+        let select = format!("SELECT {}", args.collect::<Vec<_>>().join(", "));
+        let queries = self.queries().map(|query| query.text.as_str());
+        let queries = queries.collect::<Vec<_>>().join("\n, ");
+        if queries.is_empty() {
+            select
+        } else {
+            format!("WITH {queries}\n{select}")
+        }
+    }
+
+    fn queries(&self) -> impl Iterator<Item = &Fragment> {
+        self.with.iter().flat_map(|with| &with.queries)
     }
 
     /// The variables in the arguments, in the order of their `?` in [`Self::values`].
     #[must_use]
     pub fn names(&self) -> Vec<Reference> {
-        let names = self.args.iter().flat_map(|(_, arg)| &arg.names);
-        names.cloned().collect()
+        let args = self.args.iter().map(|(_, arg)| arg);
+        let fragments = self.queries().chain(args);
+        fragments.flat_map(|f| &f.names).cloned().collect()
     }
 }
 
@@ -525,13 +581,24 @@ pub fn block(sql: &str) -> SfResult<Block> {
         reader.at += 1;
     }
     if reader.at < reader.tokens.len() {
-        return Err(SfError::new(
-            "000008",
-            "0A000",
-            "Actual statement count 2 did not match the desired statement count 1.",
-        ));
+        return Err(two_statements());
     }
     Ok(block)
+}
+
+/// Whether `sql` is a `CALL` with a `WITH` before it.
+#[must_use]
+pub fn is_with_call(sql: &str) -> bool {
+    let is_with = crate::first_word(sql).as_deref() == Some("WITH");
+    is_with && Reader::new(sql).is_ok_and(|reader| reader.with_items().is_some())
+}
+
+fn two_statements() -> SfError {
+    SfError::new(
+        "000008",
+        "0A000",
+        "Actual statement count 2 did not match the desired statement count 1.",
+    )
 }
 
 /// Reads a `CALL` that is a statement of its own.
@@ -549,8 +616,7 @@ pub fn call(sql: &str) -> SfResult<Call> {
     {
         reader.tokens.pop();
     }
-    reader.word("CALL")?;
-    let call = reader.called()?;
+    let call = reader.called_statement()?;
     if reader.is(reader.at, "INTO") {
         let place = reader.place(reader.at);
         return Err(SfError::new(
@@ -586,6 +652,33 @@ pub fn check_body(text: &str) -> SfResult<()> {
         // What comes behind something that snowmock lacks isn't checked.
         _ => Ok(()),
     }
+}
+
+/// [`check_body`] for a task's block, which stands in the statement itself, so
+/// nothing may follow it.
+///
+/// # Errors
+/// Those of [`check_body`]; `000008` for a statement behind the block.
+pub(crate) fn check_task_body(text: &str) -> SfResult<()> {
+    crate::lexical::check(text)?;
+    let mut reader = Reader::new(text)?;
+    if !reader.is(0, "BEGIN") && !reader.is(0, "DECLARE") {
+        return Err(reader.unexpected(0));
+    }
+    reader.is_outline = true;
+    match reader.block(0) {
+        Err(e) if e.code == "001003" => return Err(e),
+        // What comes behind something that snowmock lacks isn't checked.
+        Err(_) => return Ok(()),
+        Ok(_) => {}
+    }
+    while reader.is_token(reader.at, &Token::SemiColon) {
+        reader.at += 1;
+    }
+    if reader.at < reader.tokens.len() {
+        return Err(two_statements());
+    }
+    Ok(())
 }
 
 /// Reads the block that is the body of a function. Snowflake has less of the language
@@ -722,6 +815,10 @@ impl Allowed {
             }),
             // It has no cursor, so this is over an array or object.
             Step::ForRows { steps, .. } => self.steps(steps),
+            Step::ForEach { values, steps, .. } => {
+                self.expression(values)?;
+                self.steps(steps)
+            }
             Step::AssignRows { .. }
             | Step::Open { .. }
             | Step::Fetch { .. }
@@ -940,6 +1037,15 @@ enum Kind {
     Other,
     /// A cursor or `RESULTSET` that a `LET` made, in a handler of its block.
     Hidden,
+}
+
+/// An item of a `WITH` in front of a `CALL`, by its tokens.
+struct WithItem {
+    /// Its name, where it starts.
+    name: usize,
+    is_procedure: bool,
+    /// The token after it.
+    end: usize,
 }
 
 struct Reader<'a> {
@@ -1430,7 +1536,7 @@ impl<'a> Reader<'a> {
         self.closing = Some(close);
         let step = if self.is(self.at, "EXECUTE") && self.is(self.at + 1, "IMMEDIATE") {
             self.execute()
-        } else if self.is(self.at, "CALL") {
+        } else if self.is(self.at, "CALL") || self.with_items().is_some() {
             self.call()
         } else if ["BEGIN", "DECLARE"]
             .iter()
@@ -1476,20 +1582,66 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// `<name>(<arguments>)`, from the name on.
-    fn called(&mut self) -> SfResult<Call> {
+    /// The `IDENTIFIER(…)` of a `CALL`, from its bracket: a text, a variable or a
+    /// session variable (recorded).
+    fn identifier(&mut self) -> SfResult<(ObjName, Option<NameFrom>)> {
+        let at = self.at + 1;
+        let (from, end) = match self.tokens.get(at).map(|t| &t.token) {
+            Some(Token::SingleQuotedString(_)) => {
+                let text = format!("IDENTIFIER({})", self.slice(at, at + 1));
+                let nothing = crate::Given {
+                    bind: &|_| Ok(None),
+                    variable: &|_| None,
+                };
+                let named = crate::resolve_identifiers(&text, nothing)?;
+                let name = named.map(|named| named.sql).unwrap_or_default();
+                let called = call(&format!("CALL {name}()"))?;
+                self.at = at + 1;
+                self.token(&Token::RParen)?;
+                return Ok((called.name, None));
+            }
+            Some(Token::Placeholder(text)) if text.starts_with('$') => {
+                let name = snowmock_core::Ident::normalize(&text[1..]);
+                let read = Placeholder {
+                    text: text.clone(),
+                    line: self.tokens[at].place.line,
+                    position: self.tokens[at].place.position,
+                };
+                (NameFrom::Session(name.as_str().to_string(), read), at + 1)
+            }
+            Some(Token::Colon) if self.is_bind(at) => {
+                (NameFrom::Variable(self.reference(at + 1)?), at + 2)
+            }
+            _ => return Err(self.unexpected(at)),
+        };
+        self.at = end;
+        self.token(&Token::RParen)?;
+        Ok((ObjName(Vec::new()), Some(from)))
+    }
+
+    /// The name of a `CALL`: `p`, `s.p`, `d.s.p` or `d..p`.
+    fn called_name(&mut self) -> SfResult<(ObjName, Option<NameFrom>)> {
         let mut name = vec![self.name(self.at)?];
         self.at += 1;
         if self.is(self.at - 1, "IDENTIFIER") && self.is_token(self.at, &Token::LParen) {
-            return Err(not_yet("CALL IDENTIFIER(…)"));
+            return self.identifier();
+        }
+        // `db..p` is `db.PUBLIC.p`.
+        if self.is_token(self.at, &Token::Period) && self.is_token(self.at + 1, &Token::Period) {
+            name.push("PUBLIC".to_string());
+            name.push(self.name(self.at + 2)?);
+            self.at += 3;
         }
         while self.is_token(self.at, &Token::Period) && name.len() < 3 {
-            if self.is_token(self.at + 1, &Token::Period) {
-                return Err(not_yet("a name without its schema (db..name)"));
-            }
             name.push(self.name(self.at + 1)?);
             self.at += 2;
         }
+        Ok((ObjName(name), None))
+    }
+
+    /// `<name>(<arguments>)`, from the name on.
+    fn called(&mut self) -> SfResult<Call> {
+        let (name, name_from) = self.called_name()?;
         self.token(&Token::LParen)?;
         let mut args = Vec::new();
         while !self.is_token(self.at, &Token::RParen) {
@@ -1515,9 +1667,115 @@ impl<'a> Reader<'a> {
         }
         self.token(&Token::RParen)?;
         Ok(Call {
-            name: ObjName(name),
+            name,
+            name_from,
+            with: None,
             args,
         })
+    }
+
+    /// Where the `CALL` of a `WITH … CALL` that starts here is, and the items before
+    /// it: the name, whether it is a procedure, and the tokens of each.
+    fn with_items(&self) -> Option<(usize, Vec<WithItem>)> {
+        let mut at = self.at;
+        if !self.is(at, "WITH") {
+            return None;
+        }
+        let mut items = Vec::new();
+        let is_text = |at: usize| {
+            matches!(
+                self.tokens.get(at).map(|t| &t.token),
+                Some(Token::SingleQuotedString(_) | Token::DollarQuotedString(_))
+            )
+        };
+        let closing = |open: usize| {
+            let end = self.find(open + 1, &|at| self.is_token(at, &Token::RParen));
+            self.is_token(end, &Token::RParen).then_some(end + 1)
+        };
+        loop {
+            let name = at + 1;
+            at += 2;
+            if self.is_token(at, &Token::LParen) {
+                at = closing(at)?;
+            }
+            if !self.is(at, "AS") {
+                return None;
+            }
+            at += 1;
+            let is_procedure = self.is(at, "PROCEDURE");
+            if is_procedure {
+                // The body is the first text behind an `AS`.
+                let body =
+                    (at..self.tokens.len()).find(|at| self.is(*at, "AS") && is_text(at + 1))?;
+                at = body + 2;
+            } else if self.is_token(at, &Token::LParen) {
+                at = closing(at)?;
+            } else {
+                return None;
+            }
+            items.push(WithItem {
+                name,
+                is_procedure,
+                end: at,
+            });
+            if !self.is_token(at, &Token::Comma) {
+                return self.is(at, "CALL").then_some((at, items));
+            }
+        }
+    }
+
+    /// `[WITH …] CALL p(…)`
+    fn called_statement(&mut self) -> SfResult<Call> {
+        let Some((call_at, items)) = self.with_items() else {
+            self.word("CALL")?;
+            return self.called();
+        };
+        let mut with = With {
+            procedures: Vec::new(),
+            queries: Vec::new(),
+        };
+        for WithItem {
+            name: at,
+            is_procedure,
+            end,
+        } in items
+        {
+            if !is_procedure {
+                with.queries.push(self.replaced(at, end)?);
+                continue;
+            }
+            // The column names of a query's kind.
+            if self.is_token(at + 1, &Token::LParen) {
+                return Err(SfError::new(
+                    "090275",
+                    "42601",
+                    "Column aliases are not allowed for anonymous function/procedure blocks.",
+                ));
+            }
+            let definition = at + 3..end;
+            let as_owner = definition.clone().any(|at| {
+                self.is(at, "EXECUTE") && self.is(at + 1, "AS") && self.is(at + 2, "OWNER")
+            });
+            if as_owner {
+                return Err(SfError::new(
+                    "090274",
+                    "42601",
+                    "Anonymous procedures are callers rights only. Explicitly setting this property is not needed.",
+                ));
+            }
+            with.procedures.push(Anonymous {
+                name: self.name(at)?,
+                create: format!(
+                    "CREATE PROCEDURE {} {}",
+                    self.slice(at, at + 1),
+                    self.slice(definition.start, definition.end)
+                ),
+            });
+        }
+        self.at = call_at + 1;
+        let mut call = self.called()?;
+        call.with = Some(Box::new(with));
+        Ok(call)
     }
 
     /// `CALL p(…) [INTO …]`
@@ -1530,8 +1788,7 @@ impl<'a> Reader<'a> {
         if let Some(at) = unnamed_at {
             return Err(unnamed(self.place(at)));
         }
-        self.at += 1;
-        let call = self.called()?;
+        let call = self.called_statement()?;
         let mut into = Vec::new();
         if self.is(self.at, "INTO") {
             self.at += 1;
@@ -1764,7 +2021,7 @@ impl<'a> Reader<'a> {
                 place: self.place(start),
             });
         }
-        if self.is(start, "CALL") {
+        if self.is(start, "CALL") || self.with_items().is_some() {
             return self.call();
         }
         if let Some(word) = MISSING.iter().find(|word| self.is(start, word)) {
@@ -1823,22 +2080,38 @@ impl<'a> Reader<'a> {
         }
         let to_at = self.find(self.at, &|at| self.is(at, "TO")).min(end);
         if to_at == end {
-            if self.is_token(self.at + 1, &Token::LParen)
-                || self.is_token(self.at, &Token::LBracket)
-            {
-                return Err(not_yet("FOR over an array or an object"));
+            // A cursor or `RESULTSET` by its name, or else any expression that gives an
+            // array or an object. `REVERSE` isn't a word of the latter (recorded).
+            let held = (end == self.at + 1)
+                .then(|| self.name(self.at).ok())
+                .flatten()
+                .and_then(|name| self.kind(&name))
+                .is_some_and(|kind| kind != Kind::Other);
+            if held {
+                let over = self.reference(self.at)?;
+                self.check_visible(&over)?;
+                if reverse {
+                    return Err(self.unexpected(self.at + 1));
+                }
+                self.at = end;
+                self.declare(&name, Kind::Other);
+                let (steps, label) = self.body(depth, "FOR")?;
+                return Ok(Step::ForRows {
+                    name,
+                    over,
+                    steps,
+                    label,
+                    place: self.place(start),
+                });
             }
-            let over = self.reference(self.at)?;
-            self.check_visible(&over)?;
-            if end != self.at + 1 || reverse {
-                return Err(self.unexpected(self.at + 1));
-            }
-            self.at = end;
+            // The expression reads the new variable, which is NULL (recorded).
             self.declare(&name, Kind::Other);
+            let values = self.expression(self.at - usize::from(reverse), end)?;
+            self.at = end;
             let (steps, label) = self.body(depth, "FOR")?;
-            return Ok(Step::ForRows {
+            return Ok(Step::ForEach {
                 name,
-                over,
+                values,
                 steps,
                 label,
                 place: self.place(start),

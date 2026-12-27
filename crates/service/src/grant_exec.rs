@@ -5,7 +5,7 @@
 //! that the object and the grantee exist and that the privilege is one of the
 //! object's type, and builds the rows of `SHOW GRANTS`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use snowmock_catalog::grant::{
     self, DATABASE, ROLE, SCHEMA, SHOW_FUTURE_GRANTS, SHOW_GRANTS_OF_ROLE, SHOW_GRANTS_ON,
@@ -27,6 +27,7 @@ use snowmock_storage::stage::StageStore;
 use crate::Mode;
 use crate::catalog_exec::{CatalogExec, Output, SUCCESS};
 use crate::stage_exec::{self, Transfer};
+use crate::temporary::is_temporary;
 use crate::txn::Transaction;
 
 /// The session's user and account.
@@ -339,11 +340,6 @@ impl CatalogExec<'_> {
     /// permanent object would share it, that could be the wrong one's grants,
     /// so the statement is refused.
     fn one_object_of_that_name(&self, create: &Compiled, key: &ObjectKey) -> SfResult<()> {
-        let is_temporary = |properties: &BTreeMap<String, String>| {
-            properties
-                .get("MODIFIERS")
-                .is_some_and(|words| words.split(' ').any(|w| w == "TEMPORARY" || w == "TEMP"))
-        };
         let shared = match create {
             Compiled::CreateTable { kind, .. }
             | Compiled::CreateTableAs { kind, .. }
@@ -363,10 +359,11 @@ impl CatalogExec<'_> {
                     temporary
                 }
             }
-            Compiled::CreateObject { properties, .. } => self
-                .store
-                .object(key)?
-                .is_some_and(|old| is_temporary(&old.properties) != is_temporary(properties)),
+            Compiled::CreateObject { properties, .. } => {
+                self.store.object(key)?.is_some_and(|old| {
+                    is_temporary(&key.kind, &old.properties) != is_temporary(&key.kind, properties)
+                })
+            }
             _ => false,
         };
         if shared {
@@ -944,10 +941,12 @@ impl CatalogExec<'_> {
                 .store
                 .schema(database, &key.name)?
                 .map(|s| (s.owner, s.created_on)),
-            TABLE => self
-                .store
-                .table(database, schema, &key.name)?
-                .map(|t| (t.owner, t.created_on)),
+            // Also a table that a temporary view hides, which the lists have.
+            TABLE => match self.store.table(database, schema, &key.name)? {
+                Some(table) => Some(table),
+                None => self.store.hidden_table(database, schema, &key.name)?,
+            }
+            .map(|t| (t.owner, t.created_on)),
             _ => self.store.object(key)?.map(|o| (o.owner, o.created_on)),
         })
     }

@@ -16,7 +16,10 @@ mod columns;
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 
 use crate::constraint::{Constraint, ConstraintKind, is_alive};
-use crate::{CatalogObject, ColumnDef, MetadataStore, PartitionMeta, Table, TableKind, routine};
+use crate::{
+    CatalogObject, ColumnDef, MetadataStore, PartitionMeta, Schema, Table, TableKind, retention,
+    routine,
+};
 
 /// The schema's name in every database.
 pub const SCHEMA: &str = "INFORMATION_SCHEMA";
@@ -303,9 +306,9 @@ fn databases(store: &dyn MetadataStore) -> SfResult<Vec<Row>> {
                 .yes_no("IS_TRANSIENT", d.transient)
                 .comment(d.comment.as_deref())
                 .at("CREATED", d.created_on)
-                // No statement changes a database here.
+                // When it was made: a change of it is not kept.
                 .at("LAST_ALTERED", d.created_on)
-                .count("RETENTION_TIME", RETENTION)
+                .count("RETENTION_TIME", i128::from(retention::of_database(d)))
                 // The only kind of database here, owned by a role.
                 .text("TYPE", "STANDARD")
                 .not_replicated()
@@ -313,9 +316,6 @@ fn databases(store: &dyn MetadataStore) -> SfResult<Vec<Row>> {
         })
         .collect())
 }
-
-/// Days of Time Travel, as `SHOW` says.
-const RETENTION: i128 = 1;
 
 /// A row for the schema-level object `o` with its database, schema, name,
 /// owner, times and comment in the columns that start with `prefix`.
@@ -595,9 +595,18 @@ fn referential_constraints(store: &dyn MetadataStore, database: &str) -> SfResul
 
 fn schemata(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
     let mut schemas = store.schemas(Some(database))?;
-    if let Some(db) = store.database(database)? {
-        schemas.push(crate::show::schema_of_views(&db));
+    let db = store.database(database)?;
+    if let Some(db) = &db {
+        schemas.push(crate::show::schema_of_views(db));
     }
+    // The schema of the views has the default, whatever its database says.
+    let retention_of = |s: &Schema| {
+        if s.name == SCHEMA {
+            retention::DEFAULT_DAYS
+        } else {
+            retention::of_schema(db.as_ref(), s)
+        }
+    };
     schemas.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(schemas
         .iter()
@@ -607,7 +616,7 @@ fn schemata(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
                 .text("SCHEMA_NAME", &s.name)
                 .yes_no("IS_TRANSIENT", s.transient)
                 .yes_no("IS_MANAGED_ACCESS", false)
-                .count("RETENTION_TIME", RETENTION)
+                .count("RETENTION_TIME", i128::from(retention_of(s)))
                 .comment(s.comment.as_deref())
                 .not_replicated();
             if s.name == SCHEMA {
@@ -646,7 +655,7 @@ fn relation_row(database: &str, schema: &str, name: &str) -> Row {
         ])
 }
 
-fn table_row(t: &Table, parts: &[PartitionMeta]) -> Row {
+fn table_row(t: &Table, days: u64, parts: &[PartitionMeta]) -> Row {
     let sum = |of: fn(&PartitionMeta) -> u64| parts.iter().map(|p| i128::from(of(p))).sum::<i128>();
     let temporary = t.kind == TableKind::Temporary;
     let changed = t.changed.as_ref();
@@ -662,12 +671,10 @@ fn table_row(t: &Table, parts: &[PartitionMeta]) -> Row {
         )
         .count("ROW_COUNT", sum(|p| p.row_count))
         .count("BYTES", sum(|p| p.bytes))
-        // Recorded: 0 for a temporary table, where SHOW TABLES says 1.
+        // Recorded: 0 for a temporary table, whatever SHOW TABLES says.
         .count(
             "RETENTION_TIME",
-            t.settings
-                .retention_days
-                .map_or(if temporary { 0 } else { RETENTION }, i128::from),
+            if temporary { 0 } else { i128::from(days) },
         )
         .optional("CLUSTERING_KEY", t.settings.cluster_by.as_deref())
         .yes_no(
@@ -712,16 +719,18 @@ fn in_order(mut rows: Named) -> Vec<Row> {
 fn tables(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
     let mut rows: Named = Vec::new();
     for t in store.tables(Some(database), None)? {
-        let row = table_row(&t, &store.partitions((&t.database, &t.schema, &t.name))?);
+        let parts = store.partitions((&t.database, &t.schema, &t.name))?;
+        let row = table_row(&t, retention::of_table(store, &t)?, &parts);
         rows.push(((t.schema, t.name), row));
     }
     for (t, parts) in store.hidden_tables(database)? {
-        let row = table_row(&t, &parts);
+        let row = table_row(&t, retention::of_table(store, &t)?, &parts);
         rows.push(((t.schema, t.name), row));
     }
-    for v in store.objects("VIEW", Some(database), None)? {
+    for v in all_views(store, database)? {
         let schema = v.key.schema.clone().unwrap_or_default();
-        let row = view_row(relation_row(database, &schema, &v.key.name), &v);
+        let row = view_row(relation_row(database, &schema, &v.key.name), &v)
+            .yes_no("IS_TEMPORARY", is_temporary_view(&v));
         rows.push(((schema, v.key.name), row));
     }
     for view in VIEWS {
@@ -729,6 +738,20 @@ fn tables(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
         rows.push(((SCHEMA.into(), view.name.into()), row));
     }
     Ok(in_order(rows))
+}
+
+/// The views of a database, also those that temporary ones hide.
+fn all_views(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<CatalogObject>> {
+    let mut views = store.objects("VIEW", Some(database), None)?;
+    views.extend(store.hidden_objects("VIEW", database)?);
+    Ok(views)
+}
+
+/// Whether a view belongs to a session.
+pub(crate) fn is_temporary_view(view: &CatalogObject) -> bool {
+    let words = view.properties.get("MODIFIERS");
+    let mut words = words.into_iter().flat_map(|words| words.split(' '));
+    words.any(|word| ["TEMPORARY", "TEMP", "VOLATILE"].contains(&word))
 }
 
 /// Whether a view or a function is `SECURE`.
@@ -749,7 +772,7 @@ fn views(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
             .no(&["IS_UPDATABLE", "INSERTABLE_INTO", "IS_SECURE"])
     };
     let mut rows: Named = Vec::new();
-    for v in store.objects("VIEW", Some(database), None)? {
+    for v in all_views(store, database)? {
         let schema = v.key.schema.clone().unwrap_or_default();
         let text = crate::typed::view_text(&v, true);
         let row = view_row(row(&schema, &v.key.name), &v)
@@ -849,7 +872,7 @@ fn columns(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
     // Tables come ordered by schema and name; the schema's own views are put
     // where they belong.
     let mut tables = all_tables(store, database)?;
-    let views = store.objects("VIEW", Some(database), None)?;
+    let views = all_views(store, database)?;
     let views = crate::typed::views_as_tables(views, &tables)?;
     tables.extend(views);
     tables.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));

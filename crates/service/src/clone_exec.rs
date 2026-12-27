@@ -17,6 +17,7 @@ use snowmock_sql::{Compiled, ContainerClone, ObjectClone};
 
 use crate::catalog_exec::{CatalogExec, Output};
 use crate::info_schema::no_privileges;
+use crate::temporary::is_temporary;
 
 const INFORMATION_SCHEMA: &str = "INFORMATION_SCHEMA";
 const PUBLIC: &str = "PUBLIC";
@@ -71,11 +72,10 @@ fn transient_source() -> SfError {
     )
 }
 
-fn is_temporary(object: &CatalogObject) -> bool {
-    object
-        .properties
-        .get("MODIFIERS")
-        .is_some_and(|words| words.split(' ').any(|w| w == "TEMPORARY" || w == "TEMP"))
+/// The retention time that a clone takes over: a transient one keeps one day
+/// at most, as a table does.
+fn kept_days(days: Option<u64>, transient: bool) -> Option<u64> {
+    days.map(|days| if transient { days.min(1) } else { days })
 }
 
 impl CatalogExec<'_> {
@@ -169,6 +169,7 @@ impl CatalogExec<'_> {
             owner: self.context.role.clone(),
             comment: clone.comment.or_else(|| contents[0].schema.comment.clone()),
             transient,
+            retention_days: kept_days(contents[0].schema.retention_days, transient),
         };
         let created = self.store.create_schema(schema, clone.mode)?;
         self.fill(contents, &moved, transient, &grants)?;
@@ -216,6 +217,7 @@ impl CatalogExec<'_> {
             owner: self.context.role.clone(),
             comment: clone.comment.or(source.comment),
             transient: clone.transient,
+            retention_days: kept_days(source.retention_days, clone.transient),
         };
         let created = self.store.create_database(database, clone.mode)?;
         for schema in contents.iter().map(|c| &c.schema) {
@@ -224,6 +226,10 @@ impl CatalogExec<'_> {
                 created_on: self.now,
                 owner: self.context.role.clone(),
                 transient: clone.transient || schema.transient,
+                retention_days: kept_days(
+                    schema.retention_days,
+                    clone.transient || schema.transient,
+                ),
                 ..schema.clone()
             };
             self.store.create_schema(new, CreateMode::Fail)?;
@@ -262,11 +268,19 @@ impl CatalogExec<'_> {
             let found = self
                 .store
                 .objects(ty.storage_name(), Some(&database), Some(&name))?;
-            for object in found {
+            for mut object in found {
+                // A temporary view stays behind; what it hides is cloned
+                // (recorded).
+                if ty.storage_name() == "VIEW" && is_temporary("VIEW", &object.properties) {
+                    match self.store.permanent_object(&object.key)? {
+                        Some(permanent) => object = permanent,
+                        None => continue,
+                    }
+                }
                 if !CLONED.contains(&ty.storage_name()) {
                     return Err(refused(&format!("a schema with a {}", ty.name)));
                 }
-                if is_temporary(&object) {
+                if is_temporary(ty.storage_name(), &object.properties) {
                     return Err(refused("a schema with a temporary object"));
                 }
                 // An internal stage is left out, as by Snowflake.

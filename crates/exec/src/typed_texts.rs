@@ -5,6 +5,11 @@
 //!
 //! - a string of a tuple in `(a, b) IN ((…), …)`;
 //! - the default of `LAG` and `LEAD`.
+//!
+//! Any other mix of the value and the default of `LAG` and `LEAD` is converted
+//! as in a conditional ([`crate::mixed_texts`]), to the type that
+//! [`crate::shift`] declared while the query was planned. A number with a text
+//! default keeps the value's type, which the text has to fit.
 
 use crate::typing::TypeOf as _;
 use arrow::datatypes::DataType;
@@ -12,13 +17,36 @@ use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::Cast;
-use datafusion::logical_expr::{Expr, LogicalPlan};
+use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, ScalarUDF, lit};
+use std::sync::Arc;
 
 use snowmock_core::SfError;
 
+use crate::format_funcs::scale_of;
 use crate::ltz::{input_schema, map_named};
+use crate::timestamp_tz::{self, is_timestamp_tz};
+use crate::{mixed_texts, widths};
 
-/// Casts `text` to the type of `beside`, if it is a string and that a date or
+/// Makes the default of a `TIMESTAMP_TZ` in `LAG` or `LEAD` one too, if it is a
+/// text, date or timestamp (recorded 2026-12-27, #918). Whether it did. The other
+/// way round the column would change its type after the query was planned.
+fn zoned(value: &Expr, default: &mut Expr, schema: &DFSchema, cast: &ScalarUDF) -> Result<bool> {
+    let (_, value) = value.to_field(schema)?;
+    let ty = default.type_of(schema)?;
+    let takes = ty.is_string() || matches!(ty, DataType::Date32 | DataType::Timestamp(..));
+    if !is_timestamp_tz(value.data_type()) || !takes {
+        return Ok(false);
+    }
+    // The scale of the value, or of a finer default.
+    let (_, field) = default.to_field(schema)?;
+    let of_default = matches!(ty, DataType::Timestamp(..)).then(|| scale_of(&field));
+    let scale = scale_of(&value).max(of_default.unwrap_or(0));
+    let args = vec![std::mem::take(default), lit(i64::from(scale)), lit(false)];
+    *default = cast.call(args);
+    Ok(true)
+}
+
+/// Reads the value of `LAG` of `beside`, if it is a string and that a date or
 /// time. Whether it did.
 fn typed(text: &mut Expr, beside: &Expr, schema: &DFSchema) -> Result<bool> {
     let to = beside.type_of(schema)?;
@@ -71,6 +99,30 @@ fn checked_number(default: &Expr, value: &Expr, schema: &DFSchema) -> Result<()>
     Err(DataFusionError::External(Box::new(error)))
 }
 
+/// Reads the value of `LAG` or `LEAD` and its default as one type, as a
+/// conditional of the two is (recorded 2026-12-27, #942). Whether that changed
+/// either.
+fn shifted(value: &mut Expr, default: &mut Expr, schema: &DFSchema) -> Result<bool> {
+    // The type of a text default depends on what it says, which the planner
+    // didn't know.
+    if value.type_of(schema)?.is_numeric() && default.type_of(schema)?.is_string() {
+        return Ok(false);
+    }
+    let before = (value.clone(), default.clone());
+    let tag = Arc::new(widths::tag_function());
+    mixed_texts::convert(&mut [&mut *value, &mut *default], schema, &tag)?;
+    if (&*value, &*default) == (&before.0, &before.1) {
+        return Ok(false);
+    }
+    // A number beside a text that is read as one takes its type.
+    let to = value.type_of(schema)?;
+    let from = default.type_of(schema)?;
+    if matches!(to, DataType::Decimal128(..)) && from.is_numeric() && to != from {
+        *default = Expr::Cast(Cast::new(Box::new(std::mem::take(default)), to));
+    }
+    Ok(true)
+}
+
 /// The values of a tuple.
 fn tuple(expr: &mut Expr) -> Option<&mut Vec<Expr>> {
     match expr {
@@ -79,7 +131,7 @@ fn tuple(expr: &mut Expr) -> Option<&mut Vec<Expr>> {
     }
 }
 
-fn expr(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+fn expr(mut expr: Expr, schema: &DFSchema, cast: &ScalarUDF) -> Result<Transformed<Expr>> {
     let mut changed = false;
     match &mut expr {
         Expr::InList(list) => {
@@ -109,7 +161,9 @@ fn expr(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         Expr::WindowFunction(w) if matches!(w.fun.name(), "lag" | "lead") => {
             if let [value, _, default, ..] = w.params.args.as_mut_slice() {
                 checked_number(default, value, schema)?;
-                changed = typed(default, value, schema)?;
+                changed = zoned(value, default, schema, cast)?
+                    || typed(default, value, schema)?
+                    || shifted(value, default, schema)?;
             }
         }
         _ => {}
@@ -119,10 +173,11 @@ fn expr(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
 
 /// `plan` with those strings cast. It comes before [`crate::shift`], which
 /// plans a default that is no literal.
-pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
+pub(crate) fn rewrite(plan: LogicalPlan, time_zone: &str) -> Result<LogicalPlan> {
+    let cast = timestamp_tz::function(time_zone);
     plan.transform_up_with_subqueries(|node| {
         let schema = input_schema(&node)?;
-        map_named(node, |e| e.transform_up(|e| expr(e, &schema)))
+        map_named(node, |e| e.transform_up(|e| expr(e, &schema, &cast)))
     })
     .map(|t| t.data)
 }

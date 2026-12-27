@@ -5,12 +5,60 @@
 //! This runs before every other reader of a statement, so that none of them
 //! acts on a statement Snowflake would not run (issue #563).
 
+use std::borrow::Cow;
+
 use snowmock_core::{SfError, SfResult};
 
 /// # Errors
 /// `001003` / `42000` for the first `/*` without `*/`, or `#` outside a
 /// string, a quoted name, a comment and a stage location.
 pub(crate) fn check(sql: &str) -> SfResult<()> {
+    walk(sql, &mut |_, _| {})
+}
+
+/// The statement with `_` for each character of the path of every unquoted
+/// stage location, for a reader of SQL tokens: there `//`, `--` and `/*` start
+/// a comment and `'` a string, which would hide the rest of the statement. All
+/// of them are part of the path (recorded 2026-12-27). Lines and columns stay.
+pub(crate) fn blank_paths(sql: &str) -> Cow<'_, str> {
+    if !sql.contains('@') {
+        return Cow::Borrowed(sql);
+    }
+    let mut paths = Vec::new();
+    // What is refused here is refused by `check` first.
+    let _ = walk(sql, &mut |start, location| {
+        if let Some(slash) = path_start(location) {
+            paths.push(start + slash + 1..start + location.len());
+        }
+    });
+    let mut out = String::with_capacity(sql.len());
+    let mut from = 0;
+    for path in paths {
+        out.push_str(&sql[from..path.start]);
+        out.extend(sql[path.clone()].chars().map(|_| '_'));
+        from = path.end;
+    }
+    out.push_str(&sql[from..]);
+    Cow::Owned(out)
+}
+
+/// Where the `/` is that starts the path of a location: the first one that is
+/// in no quoted name (`@"a/b"/path`).
+fn path_start(location: &str) -> Option<usize> {
+    let mut at = 0;
+    while let Some(c) = location[at..].chars().next() {
+        at += match c {
+            '/' => return Some(at),
+            '"' => quoted(&location[at..], '"', false),
+            c => c.len_utf8(),
+        };
+    }
+    None
+}
+
+/// Reads `sql` as [`check`] does, and reports each unquoted stage location with
+/// where it starts.
+fn walk(sql: &str, location_found: &mut dyn FnMut(usize, &str)) -> SfResult<()> {
     let mut at = 0;
     // In the statements about stages a path keeps `(` and `,`.
     let mut staged = None;
@@ -36,7 +84,11 @@ pub(crate) fn check(sql: &str) -> SfResult<()> {
                 let found = format!("unexpected '{found}'");
                 return Err(refusal(sql, at, "syntax", &found));
             }
-            '@' => location(rest, staged == Some(true)),
+            '@' => {
+                let length = location(rest, staged == Some(true));
+                location_found(at, &rest[..length]);
+                length
+            }
             // A word, so that `$$` inside a name opens no string.
             c if c.is_alphabetic() || c == '_' => {
                 let word = rest
@@ -64,10 +116,9 @@ pub(crate) fn check(sql: &str) -> SfResult<()> {
 }
 
 /// The statement without the word `SCOPED` of `CREATE [OR REPLACE] SCOPED
-/// {TEMPORARY | TEMP} {TABLE | STAGE | FILE FORMAT}`, which Snowpark writes for
-/// its own temporary objects; `None` when there is none. The word is blanked, so
-/// positions stay (recorded 2026-12-26). Not before a view: a temporary one is
-/// not the session's own here, so it would replace one that others read.
+/// {TEMPORARY | TEMP} {TABLE | VIEW | STAGE | FILE FORMAT}`, which Snowpark writes
+/// for its own temporary objects; `None` when there is none. The word is blanked,
+/// so positions stay (recorded 2026-12-26).
 pub(crate) fn without_scoped(sql: &str) -> Option<String> {
     let mut at = 0;
     if !next_word(sql, &mut at)?.1.eq_ignore_ascii_case("create") {
@@ -85,7 +136,7 @@ pub(crate) fn without_scoped(sql: &str) -> Option<String> {
     let is = |word: &str, words: &[&str]| words.iter().any(|w| word.eq_ignore_ascii_case(w));
     let temporary = is(kind, &["temporary", "temp"]);
     let object = next_word(sql, &mut at)?.1;
-    let of_session = is(object, &["table", "stage", "file"]);
+    let of_session = is(object, &["table", "view", "stage", "file"]);
     (scoped.eq_ignore_ascii_case("scoped") && temporary && of_session).then(|| {
         let end = start + scoped.len();
         format!(

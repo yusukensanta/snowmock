@@ -175,7 +175,7 @@ fn touched(node: &LogicalPlan) -> bool {
 /// Whether `join` is an `INTERSECT` or `EXCEPT`: the SQL planner makes them
 /// semi and anti joins of every column, with NULLs equal. Subqueries become
 /// such joins only later, when the plan is optimised.
-fn set_operation(join: &Join) -> bool {
+pub(crate) fn set_operation(join: &Join) -> bool {
     matches!(join.join_type, JoinType::LeftSemi | JoinType::LeftAnti)
         && join.null_equality == NullEquality::NullEqualsNull
         && join.filter.is_none()

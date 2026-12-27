@@ -38,6 +38,11 @@ fn loops() {
 }
 
 #[test]
+fn for_each() {
+    replay("for_each", include_str!("recorded_scripting/for_each.txt"));
+}
+
+#[test]
 fn cursors() {
     replay("cursors", include_str!("recorded_scripting/cursors.txt"));
 }
@@ -106,4 +111,34 @@ fn a_description_is_that_of_the_text() {
     svc.describe(&token, "execute immediate 'create table t (a int)'", &none)
         .unwrap();
     assert!(svc.execute(&token, "select * from t").is_err());
+}
+
+/// Forms of `IDENTIFIER` that the recordings don't have.
+#[test]
+fn identifier_names_what_a_statement_calls() {
+    let (svc, token) = replay::session();
+    let run = |sql: &str| {
+        svc.execute(&token, sql)
+            .map(|out| out.rows)
+            .map_err(|e| e.error.code)
+    };
+    run("create schema if not exists d.public").unwrap();
+    run(
+        "create procedure d.public.p() returns table (x int) language sql as \
+         'declare r resultset; begin r := (select 1); return table(r); end'",
+    )
+    .unwrap();
+    run("set t = 'd.public.p'").unwrap();
+    let one = Ok(vec![vec![Value::Number {
+        unscaled: 1,
+        scale: 0,
+    }]]);
+    for sql in [
+        "call identifier /* c */ ($t)()",
+        "call identifier -- c\n ( /* c */ 'd.public.p' // c\n )()",
+        "select * from table(identifier($t)())",
+        "select * from table(identifier('d.public.p')())",
+    ] {
+        assert_eq!(run(sql), one, "{sql}");
+    }
 }

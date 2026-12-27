@@ -1531,3 +1531,66 @@ fn flatten_takes_values_that_can_be_repeated() {
     assert_eq!(cells(&bound.rows[0]), some(&["2"]));
     assert_eq!(bound.rows.len(), 1);
 }
+
+/// A column of a `FLATTEN` that nothing reads isn't built, and one that is read, in
+/// whatever place, still is (#1010).
+#[test]
+fn flatten_builds_the_columns_that_are_read() {
+    let (svc, token) = session();
+    let one = |sql: &str| row(&svc, &token, sql);
+    run(
+        &svc,
+        &token,
+        "create table arr as select array_generate_range(0, 30000) v",
+    );
+    // Each element had a copy of the whole array beside it, which was too much.
+    for sql in [
+        "select count(f.value) from arr, lateral flatten(input => arr.v) f",
+        "select count(*) from arr, lateral flatten(input => arr.v) f",
+        "select count(value) from table(flatten(input => array_generate_range(0, 30000)))",
+        "select count(f.path) from arr, lateral flatten(input => arr.v, outer => true) f",
+        "select count(f.index) from arr, lateral flatten(input => arr.v, recursive => true) f",
+    ] {
+        assert_eq!(one(sql), some(&["30000e-0"]), "{sql}");
+    }
+    run(
+        &svc,
+        &token,
+        "create table small as select parse_json('{\"a\":[1,2]}') v",
+    );
+    run(
+        &svc,
+        &token,
+        "create view flat as select f.key, f.this from small, lateral flatten(input => small.v) f",
+    );
+    for (sql, want) in [
+        ("select to_json(this) from flat", "{\"a\":[1,2]}"),
+        ("select key from flat", "a"),
+        (
+            "select f.key from small, lateral flatten(input => small.v) f where f.this is not null",
+            "a",
+        ),
+        (
+            "select count(*) from small, lateral flatten(input => small.v) f \
+             group by to_json(f.this), f.path",
+            "1e-0",
+        ),
+        (
+            "select f.seq from small, lateral flatten(input => small.v) f \
+             order by to_json(f.value)",
+            "1e-0",
+        ),
+        (
+            "select 'y' from small where '7' in \
+             (select to_json(this[0]) from table(flatten(input => parse_json('[7]'))))",
+            "y",
+        ),
+        (
+            "select to_json(x.t) from (select * from table(flatten(input => parse_json('[7]')))) \
+             as x(a, b, c, d, e, t)",
+            "[7]",
+        ),
+    ] {
+        assert_eq!(one(sql), some(&[want]), "{sql}");
+    }
+}

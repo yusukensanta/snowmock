@@ -200,6 +200,27 @@ pub(crate) fn reads(to: &DataType) -> bool {
     )
 }
 
+/// The timestamps that the engine has: it counts nanoseconds in 64 bits.
+const RANGE: &str = "outside 1677-09-21 to 2262-04-11";
+
+/// A timestamp that Snowflake has and the engine doesn't. `text` is how it was
+/// written, where that is known.
+pub(crate) fn far_timestamp(text: Option<&str>) -> SfError {
+    SfError::not_supported(match text {
+        Some(text) => {
+            let text = text.strip_prefix(OWN_TEXT).unwrap_or(text);
+            format!("the timestamp '{text}', {RANGE},")
+        }
+        None => format!("a timestamp {RANGE}"),
+    })
+}
+
+/// Whether `error` is [`far_timestamp`].
+#[must_use]
+pub fn is_far_timestamp(error: &SfError) -> bool {
+    error.code.starts_with("SNOWMOCK") && error.message.contains(RANGE)
+}
+
 /// `texts` in the form in which the engine's casts to `to` read them: a
 /// timestamp without a zone keeps its wall clock, and one with a zone is an
 /// instant in UTC if the text names an offset. A text that is no such value is
@@ -255,9 +276,8 @@ fn engine_text(text: &str, to: &DataType) -> Result<String, SfError> {
                 Some(minutes) if zoned => (wall - i128::from(minutes) * 60 * SECOND, "Z"),
                 _ => (wall, ""),
             };
-            // The engine counts nanoseconds in 64 bits.
             if i64::try_from(nanos).is_err() {
-                return Err(SfError::not_supported("a timestamp this far from 1970"));
+                return Err(far_timestamp(Some(text)));
             }
             let days = i64::try_from(nanos.div_euclid(DAY)).unwrap_or(0);
             Ok(format!(

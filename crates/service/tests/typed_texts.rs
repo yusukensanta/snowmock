@@ -120,7 +120,8 @@ fn a_number_default_widens_the_column() {
     // A whole number beside another type is what it was.
     for (column, expected) in [
         ("lag(true, 1, 0) over (order by g)", "false"),
-        ("lag(g::varchar, 1, 1000) over (order by g)", "1000"),
+        // A text beside a number is a NUMBER(18,5) (recorded, #942).
+        ("lag(g::varchar, 1, 1000) over (order by g)", "1000.00000"),
         (
             "lag('2024-01-02'::date, 1, 0) over (order by g)",
             "1970-01-01",
@@ -208,4 +209,23 @@ fn expressions_in_a_tuple() {
     let sql = "select (1+0, '0') in (select count(*), count(*)::varchar \
                from (select 1) where false group by all)";
     assert_eq!(run(&svc, &token, sql), "SNOWMOCK-0001");
+}
+
+/// What is around a `LAG` of a string with a number default is planned for the number
+/// that it is (#942).
+#[test]
+fn a_string_with_a_number_default_is_a_number_to_what_is_around_it() {
+    let (svc, token) = session();
+    let from = "from (select '1'::varchar(5) s, 1 k)";
+    let shifted = "lag(s, 1, 5) over (order by k)";
+    for (column, expected) in [
+        (format!("{shifted} + 1"), "6.00000"),
+        (format!("{shifted} || 'x'"), "5.00000x"),
+        (format!("length({shifted})"), "7"),
+        (format!("iff({shifted} = 5, 'y', 'n')"), "y"),
+        (format!("coalesce({shifted}, 0)"), "5.00000"),
+    ] {
+        let sql = format!("select x::varchar from (select {column} x {from})");
+        assert_eq!(run(&svc, &token, &sql), expected, "{column}");
+    }
 }

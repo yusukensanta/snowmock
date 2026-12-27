@@ -102,7 +102,7 @@ fn of_column(plan: &LogicalPlan, at: usize) -> Option<u8> {
 }
 
 /// The precision of `expr`, which reads the columns of `input`.
-fn of(expr: &Expr, input: &LogicalPlan) -> Option<u8> {
+pub(crate) fn of(expr: &Expr, input: &LogicalPlan) -> Option<u8> {
     let counted = |name: &str| {
         matches!(
             name,

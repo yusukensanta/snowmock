@@ -19,6 +19,7 @@ use tower_http::trace::TraceLayer;
 mod client;
 pub mod config;
 mod go_names;
+mod rest;
 mod routes;
 mod storage;
 mod wire;
@@ -41,6 +42,11 @@ async fn healthz() -> Json<Health> {
     })
 }
 
+/// The most bytes that the body of a statement may have, once decompressed. The
+/// text of a large `INSERT` has megabytes, but as nobody is logged in yet while
+/// the body is read, there has to be an end (#958).
+pub(crate) const MAX_STATEMENT_BODY: usize = 64 * 1024 * 1024;
+
 /// Builds the HTTP router around `service`. Kept separate from [`serve`] so
 /// tests can call it without binding a port.
 pub fn router(service: Arc<Service>) -> Router {
@@ -55,14 +61,19 @@ pub fn router(service: Arc<Service>) -> Router {
         )
         .layer(DefaultBodyLimit::disable())
         .with_state(state.clone());
+    let query = post(routes::query).layer(DefaultBodyLimit::max(MAX_STATEMENT_BODY));
     Router::new()
         .route("/healthz", get(healthz))
         .route("/session/v1/login-request", post(routes::login))
-        .route("/queries/v1/query-request", post(routes::query))
+        .route("/queries/v1/query-request", query)
+        .route("/queries/{id}/result", get(routes::query_result))
         .route("/monitoring/queries/{id}", get(routes::query_status))
+        // The Python connector 5 asks with two slashes.
+        .route("/monitoring/queries//{id}", get(routes::query_status))
         .route("/session/heartbeat", post(routes::heartbeat))
         .route("/session", post(routes::session))
         .route("/telemetry/send", post(routes::telemetry))
+        .route("/api/v2/{*path}", get(rest::get).post(rest::post))
         .with_state(state)
         // Drivers gzip every request body.
         .layer(RequestDecompressionLayer::new())
@@ -197,6 +208,25 @@ mod tests {
         res["data"]["token"].as_str().unwrap().to_string()
     }
 
+    /// The body of a request may have more than the 2 MB that axum allows, and
+    /// past the server's own limit the client is told (#958).
+    #[tokio::test]
+    async fn a_statement_of_several_megabytes_runs() {
+        let app = app();
+        let token = login(&app).await;
+        let run = async |characters: usize| {
+            let sql = format!("select length('{}') as n", "x".repeat(characters));
+            let body = Some(json!({ "sqlText": sql }));
+            call(&app, "/queries/v1/query-request", Some(&token), body).await
+        };
+        let res = run(3_000_000).await;
+        assert_eq!(res["data"]["rowset"], json!([["3000000"]]), "{res}");
+        let res = run(MAX_STATEMENT_BODY).await;
+        assert_eq!(res["success"], false);
+        assert_eq!(res["code"], "SNOWMOCK-0001", "{res}");
+        assert!(res["message"].as_str().unwrap().contains("64 MB"), "{res}");
+    }
+
     #[tokio::test]
     async fn healthz_reports_ok_and_version() {
         let response = app()
@@ -296,6 +326,53 @@ mod tests {
         let response = app.clone().oneshot(request).await.unwrap();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_result_of_an_old_statement() {
+        let app = app();
+        let token = login(&app).await;
+        let other = login(&app).await;
+        let mut ids = Vec::new();
+        for text in ["select 7 as n", "select 1/0"] {
+            let body = Some(json!({"sqlText": text}));
+            let res = call(&app, "/queries/v1/query-request", Some(&token), body).await;
+            ids.push(res["data"]["queryId"].as_str().unwrap().to_string());
+        }
+        let res = get_json(&app, &format!("/queries/{}/result", ids[0]), &other).await;
+        assert_eq!(res["success"], true, "{res}");
+        assert_eq!(res["data"]["queryId"], ids[0].as_str(), "{res}");
+        assert_eq!(res["data"]["rowtype"][0]["name"], "N", "{res}");
+        assert_eq!(res["data"]["rowset"], json!([["7"]]), "{res}");
+        for token in [&token, &other] {
+            let res = get_json(&app, &format!("/queries/{}/result", ids[1]), token).await;
+            assert_eq!(res["success"], false, "{res}");
+        }
+        let failed = get_json(&app, &format!("/queries/{}/result", ids[1]), &token).await;
+        assert_eq!(failed["code"], "100051", "{failed}");
+        let unknown = "01234567-89ab-cdef-0123-456789abcdef";
+        let res = get_json(&app, &format!("/queries/{unknown}/result"), &token).await;
+        assert_eq!(res["code"], "000709", "{res}");
+        // Also from another session, a result that wasn't kept isn't "not found".
+        for text in ["create database d", "create stage d.public.s"] {
+            sql(&app, &token, text).await;
+        }
+        let request = Request::post("/queries/v1/query-request")
+            .header("Authorization", format!("Snowflake Token=\"{token}\""))
+            .header("Host", "localhost")
+            .body(Body::from(
+                json!({"sqlText": "put file:///tmp/a.csv @d.public.s"}).to_string(),
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let put: Value = serde_json::from_slice(&bytes).unwrap();
+        let id = put["data"]["queryId"].as_str().unwrap().to_string();
+        let res = get_json(&app, &format!("/queries/{id}/result"), &other).await;
+        assert_eq!(res["code"], "SNOWMOCK-0001", "{res}");
+        // The connector 5 asks for a status with two slashes.
+        let res = get_json(&app, &format!("/monitoring/queries//{}", ids[0]), &token).await;
+        assert_eq!(res["data"]["queries"][0]["status"], "SUCCESS", "{res}");
     }
 
     #[tokio::test]

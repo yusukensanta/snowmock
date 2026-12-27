@@ -148,7 +148,10 @@ impl Failure {
     /// about `ON_ERROR`, which a `VALIDATION_MODE` doesn't give.
     pub(super) fn into_error(self, hint: bool) -> SfError {
         // What is wrong with a header comes without it (recorded).
-        let hint = hint && self.error.code != super::header::HEADER_CODE;
+        // Nor does what snowmock can't do, which no `ON_ERROR` goes past.
+        let hint = hint
+            && self.error.code != super::header::HEADER_CODE
+            && !self.error.code.starts_with("SNOWMOCK");
         let (row, line) = (self.row, self.line);
         let starts = if self.row_line == line {
             String::new()
@@ -669,7 +672,11 @@ impl CatalogExec<'_> {
         let values = &read.cells[index];
         let mut time = self.statement_time();
         time.formats = time.formats.for_texts(read.texts());
-        let mut found: Vec<(usize, SfError)> = refused(&spec, values, &time)?
+        let mut found: Vec<(usize, SfError)> = refused(&spec, values, &time)
+            .map_err(|e| {
+                let cells: Vec<_> = read.cells.iter().map(Vec::as_slice).collect();
+                read.located(&cells, e)
+            })?
             .into_iter()
             .map(|r| (r.row, r.error))
             .collect();
@@ -1566,6 +1573,74 @@ mod tests {
         let sql =
             format!("COPY INTO lt (a) FROM (SELECT MAX($1) FROM @s/f/) {CSV} ON_ERROR = CONTINUE");
         assert_eq!(f.error(&sql).code, "SNOWMOCK-0001");
+    }
+
+    /// The error has the column that can't hold the value, its place, and no advice
+    /// about `ON_ERROR`, which wouldn't help.
+    #[test]
+    fn a_timestamp_that_snowmock_cannot_hold_has_its_place() {
+        let f = Fixture::new();
+        f.run("create table two (d date, a timestamp_ntz)");
+        for (name, content) in [
+            ("two", "2024-01-01,2024-01-01\n9999-12-31,9999-12-31\n"),
+            ("format", "2024-01-01,01.01.2024\n9999-12-31,31.12.9999\n"),
+        ] {
+            f.put(&format!("PUT file:///x @s/{name}"), "x.csv", content);
+        }
+        for (name, format) in [
+            ("two", "TYPE = CSV"),
+            ("format", "TYPE = CSV TIMESTAMP_FORMAT = 'DD.MM.YYYY'"),
+        ] {
+            for options in ["", "ON_ERROR = CONTINUE", "ON_ERROR = SKIP_FILE"] {
+                let error = f.error(&format!(
+                    "COPY INTO two FROM @s/{name}/ FILE_FORMAT = ({format}) {options}"
+                ));
+                let message = &error.message;
+                assert_eq!(error.code, "SNOWMOCK-0001", "{message}");
+                assert!(message.contains("line 2, character 12"), "{message}");
+                assert!(message.contains("column \"TWO\"[\"A\":2]"), "{message}");
+                assert!(!message.contains("ON_ERROR"), "{message}");
+            }
+        }
+    }
+
+    /// Snowflake takes the value, so leaving the row out would lose it (#973).
+    #[test]
+    fn a_timestamp_that_snowmock_cannot_hold_ends_the_statement() {
+        let f = Fixture::new();
+        let content = "2024-01-01\n9999-12-31\nnope\n";
+        f.put("PUT file:///x @s/far", "far.csv", content);
+        f.put(
+            "PUT file:///x @s/farj",
+            "far.json",
+            "{\"a\":\"2024-01-01\"}\n{\"a\":\"9999-12-31\"}\n",
+        );
+        for ty in ["timestamp_ntz", "timestamp_ltz", "timestamp_tz"] {
+            f.run(&format!("create or replace table far (a {ty})"));
+            for options in [
+                "",
+                "ON_ERROR = CONTINUE",
+                "ON_ERROR = SKIP_FILE",
+                "VALIDATION_MODE = RETURN_ERRORS",
+            ] {
+                let mut copies = vec![format!("COPY INTO far FROM @s/far/ {CSV} {options}")];
+                if !options.starts_with("VALIDATION") {
+                    copies.push(format!(
+                        "COPY INTO far FROM (SELECT $1::{ty} FROM @s/far/) {CSV} {options}"
+                    ));
+                    copies.push(format!(
+                        "COPY INTO far FROM @s/farj/ FILE_FORMAT = (TYPE = JSON) \
+                         MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE {options}"
+                    ));
+                }
+                for sql in copies {
+                    let error = f.error(&sql);
+                    assert_eq!(error.code, "SNOWMOCK-0001", "{sql}: {}", error.message);
+                    assert!(error.message.contains("1677-09-21"), "{}", error.message);
+                }
+                assert_eq!(f.texts("select count(*) from far"), [["0"]]);
+            }
+        }
     }
 
     #[test]

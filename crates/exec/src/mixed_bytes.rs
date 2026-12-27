@@ -173,7 +173,10 @@ pub(crate) fn written(expr: &Expr) -> String {
 
 /// `001038` when one of `values` is bytes and the first that is either is text,
 /// or the other way round. Values of other types are the engine's matter.
-fn same_kind<'a>(values: impl IntoIterator<Item = &'a Expr>, schema: &DFSchema) -> Result<()> {
+pub(crate) fn same_kind<'a>(
+    values: impl IntoIterator<Item = &'a Expr>,
+    schema: &DFSchema,
+) -> Result<()> {
     let mut first: Option<(&Expr, DataType)> = None;
     for value in values {
         let ty = value.type_of(schema)?;

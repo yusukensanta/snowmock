@@ -10,11 +10,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use snowmock_core::{SfError, SfResult, SfType, Value, stack};
+use snowmock_exec::variant::json::{self, Duplicates, Json};
+use snowmock_sql::script::NameFrom;
 use snowmock_sql::script::{
     self, Block, Declaration, Declared, ExceptionDeclaration, Fragment, Handler, Place, Reference,
     RowsDeclaration, RowsSource, Step,
 };
+use snowmock_sql::script::{Operator, Simple};
 
+use crate::stage_exec;
 use crate::variables::{self, sql_literal};
 use crate::{Bind, Column, Mode, QueryError, QueryOutcome, Service, Session, StatementKind};
 use crate::{new_query_id, output_formats};
@@ -53,6 +57,9 @@ const DEEPEST: usize = 17;
 /// How many steps a block can make. Snowflake stops one after a time instead, which is
 /// two days if nothing else is set.
 const MOST_STEPS: u32 = 1_000_000;
+
+/// How many values one query converts.
+const VALUES_IN_A_QUERY: usize = 1000;
 
 /// The type of the variable of a `FOR`.
 const COUNTER: SfType = SfType::Number {
@@ -132,6 +139,62 @@ struct Variable {
     /// its own (recorded: `LET x := 1.55` returns a `NUMBER(3,2)`, and is a `FLOAT`
     /// elsewhere).
     first: Option<(Value, SfType)>,
+    /// Set if it is the variable of a `FOR` over an array or an object, which no
+    /// statement can take as a bind (recorded).
+    element: Option<Element>,
+}
+
+/// What a `FOR` has in one round over an array or an object.
+struct Item {
+    /// What an expression reads.
+    value: Value,
+    /// The element itself, if it is a text.
+    text: Option<String>,
+    /// Why an expression can't read it, if the text is no JSON.
+    unread: Option<SfError>,
+}
+
+impl Item {
+    fn null() -> Self {
+        Self {
+            value: Value::Null,
+            text: None,
+            unread: None,
+        }
+    }
+
+    /// The round of one element of an array. A string, and a date or a time, is read as
+    /// JSON.
+    fn of(element: Json) -> Self {
+        let text = match element {
+            Json::Null | Json::Undefined => return Self::null(),
+            Json::String(text) => text,
+            Json::Typed(typed) => typed.text(),
+            other => {
+                return Self {
+                    value: Value::Text(other.stored()),
+                    ..Self::null()
+                };
+            }
+        };
+        let (value, unread) = match json::parse(&text, Duplicates::KeepLast) {
+            Ok(read) => (Value::opt_text(read.map(|read| read.stored())), None),
+            Err(error) => (Value::Null, Some(error)),
+        };
+        Self {
+            value,
+            text: Some(text),
+            unread,
+        }
+    }
+}
+
+/// The variable of a `FOR` over an array or an object.
+#[derive(Debug, Clone)]
+struct Element {
+    /// Why it can't be read, until something is assigned to it: the element is a text
+    /// that is no JSON.
+    unread: Option<SfError>,
 }
 
 /// What the last statement did to rows.
@@ -546,6 +609,29 @@ impl Run<'_> {
                     self.check_loop(steps, label.as_ref(), types)?;
                     types.pop();
                 }
+                Step::ForEach {
+                    name,
+                    values,
+                    steps,
+                    label,
+                    ..
+                } => {
+                    types.push(Names {
+                        variables: BTreeMap::from([(name.clone(), SfType::Variant)]),
+                        ..Names::default()
+                    });
+                    self.check_names(values, types)?;
+                    // The names in the body come first (recorded).
+                    self.check_loop(steps, label.as_ref(), types)?;
+                    let ty = self.raw_type(values, SfType::Variant, types)?;
+                    if !matches!(
+                        ty,
+                        None | Some(SfType::Variant | SfType::Array | SfType::Object)
+                    ) {
+                        return Err(no_elements());
+                    }
+                    types.pop();
+                }
                 Step::ForRows {
                     name,
                     over,
@@ -553,10 +639,7 @@ impl Run<'_> {
                     label,
                     ..
                 } => {
-                    if find_rows(over, types).is_err() {
-                        type_of(over, types)?;
-                        return Err(SfError::not_supported("FOR over an array or an object"));
-                    }
+                    find_rows(over, types)?;
                     types.push(Names {
                         row: Some(name.clone()),
                         ..Names::default()
@@ -588,6 +671,18 @@ impl Run<'_> {
                     }
                 }
                 Step::Call { call, into, .. } => {
+                    match &call.name_from {
+                        Some(NameFrom::Variable(name)) => {
+                            type_of(name, types)?;
+                        }
+                        Some(NameFrom::Session(name, at))
+                            if !self.session.owners_rights
+                                && !self.session.variables.contains_key(name) =>
+                        {
+                            return Err(at.missing_variable(name));
+                        }
+                        _ => {}
+                    }
                     for (_, arg) in &call.args {
                         self.check_names(arg, types)?;
                     }
@@ -817,17 +912,47 @@ impl Run<'_> {
         // `NUMBER(38,0)` whatever `r.a` is (recorded).
         let whole = self.type_with(value, SfType::INTEGER, types);
         match (text, whole) {
-            (Ok(Some(TEXT)), Ok(Some(SfType::INTEGER))) => Err(SfError::not_supported(
-                "a variable without a type whose first value has the type of a row's column",
-            )),
+            // The value of the row decides nothing here, so the rest of the expression
+            // does, as if it were a NULL: `COALESCE(r.a, 0)` is a number, and
+            // `COALESCE(r.a, r.b)` has no type (recorded).
+            (Ok(Some(TEXT)), Ok(Some(SfType::INTEGER))) => self.type_without_rows(value, types),
             (Ok(Some(SfType::Float)) | Err(_), Ok(Some(ty))) => Ok(Some(ty)),
             (text, _) => text,
         }
     }
 
+    /// The type that a variable with this first value gets if each value of a row in it
+    /// is a NULL.
+    fn type_without_rows(&mut self, value: &Fragment, types: &Types) -> SfResult<Option<SfType>> {
+        let mut binds = BTreeMap::new();
+        let mut written = Vec::with_capacity(value.names.len());
+        for name in &value.names {
+            written.push(if name.field.is_some() {
+                "NULL".to_string()
+            } else {
+                let ty = type_of(name, types)?;
+                binds.insert(binds.len() + 1, Bind::typed(ty, Value::Null));
+                "?".to_string()
+            });
+        }
+        let sql = format!("SELECT ({}\n)", as_coalesce(&value.with(&written)));
+        let out = self.statement(&sql, &binds, Mode::Describe)?;
+        Ok(out.columns.first().and_then(|column| inferred(column.ty)))
+    }
+
     /// The type that a variable with this first value gets if the values of rows in it
     /// have type `of_rows`.
     fn type_with(
+        &mut self,
+        value: &Fragment,
+        of_rows: SfType,
+        types: &Types,
+    ) -> SfResult<Option<SfType>> {
+        Ok(self.raw_type(value, of_rows, types)?.and_then(inferred))
+    }
+
+    /// The type of the expression `value`, with `of_rows` for the values of rows.
+    fn raw_type(
         &mut self,
         value: &Fragment,
         of_rows: SfType,
@@ -842,7 +967,7 @@ impl Run<'_> {
             binds.insert(n, Bind::typed(ty, Value::Null));
         }
         let out = self.statement(&select(value), &binds, Mode::Describe)?;
-        Ok(out.columns.first().and_then(|column| inferred(column.ty)))
+        Ok(out.columns.first().map(|column| column.ty))
     }
 }
 
@@ -868,6 +993,87 @@ fn not_the_owners(name: &str) -> SfError {
             "Use of session variable '${name}' is not allowed in owners rights stored procedure"
         ),
     )
+}
+
+/// The scope of one round of a `FOR` over an array or an object.
+fn element_scope(name: &str, item: Item) -> Scope {
+    let mut scope = Scope::default();
+    let variable = Variable {
+        ty: SfType::Variant,
+        value: item.value,
+        // `RETURN v` and `USING (v)` pass a text on as it is (recorded).
+        first: item.text.map(|text| (Value::Text(text), TEXT)),
+        element: Some(Element {
+            unread: item.unread,
+        }),
+    };
+    scope.variables.insert(name.to_string(), variable);
+    scope
+}
+
+/// Snowflake's error for a `FOR` over what is neither an array nor an object.
+fn no_elements() -> SfError {
+    SfError::new(
+        "092234",
+        "P0000",
+        "Expression in variant for loop does not evaluate to an array or an object",
+    )
+}
+
+/// Snowflake's error for a variable that a statement can't take.
+fn not_set(name: &str) -> SfError {
+    SfError::new(
+        "002049",
+        "42601",
+        format!(
+            "SQL compilation error: error line 1 at position 0\nBind variable {} not set.",
+            if name == "?" {
+                name.to_string()
+            } else {
+                format!(":{}", name.to_lowercase())
+            }
+        ),
+    )
+}
+
+/// `text` behind the white space and comments that it starts with.
+fn past_comments(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start();
+        let end = if let Some(rest) = text.strip_prefix("/*") {
+            rest.find("*/").map(|at| at + 4)
+        } else if text.starts_with("--") || text.starts_with("//") {
+            text.find('\n')
+        } else {
+            return text;
+        };
+        text = end.map_or("", |end| &text[end..]);
+    }
+}
+
+/// `text` with `COALESCE` for `NVL` and `IFNULL`, which the engine types as a boolean
+/// where both values are NULL.
+fn as_coalesce(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let word = rest.find(|c| !is_name(c)).unwrap_or(rest.len());
+        if word == 0 {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+            continue;
+        }
+        let (name, after) = rest.split_at(word);
+        let is_nvl = name.eq_ignore_ascii_case("NVL") || name.eq_ignore_ascii_case("IFNULL");
+        if is_nvl && past_comments(after).starts_with('(') {
+            out.push_str("COALESCE");
+        } else {
+            out.push_str(name);
+        }
+        rest = after;
+    }
+    out
 }
 
 fn declared_twice(name: &str, place: Place) -> SfError {
@@ -1136,6 +1342,7 @@ impl<'a> Run<'a> {
                 value: whole(at),
                 // Recorded: `RETURN i` gives a text.
                 first: Some((Value::text(at.to_string()), TEXT)),
+                element: None,
             };
             scope.variables.insert(name.to_string(), counter);
             self.scopes.push(scope);
@@ -1223,14 +1430,7 @@ impl<'a> Run<'a> {
         }
         if let RowsSource::Query { text, variable } = &held.source {
             if let Some(variable) = variable {
-                return Err(failed(SfError::new(
-                    "002049",
-                    "42601",
-                    format!(
-                        "SQL compilation error: error line 1 at position 0\nBind variable :{} not set.",
-                        variable.to_lowercase()
-                    ),
-                )));
+                return Err(failed(not_set(variable)));
             }
             let binds = self.texts(using)?;
             let out = self.run(text, &binds).map_err(&failed)?;
@@ -1282,13 +1482,70 @@ impl<'a> Run<'a> {
         };
         // Those that have no column stay as they are (recorded).
         for ((to, value), column) in into.iter().zip(row).zip(columns.iter()) {
-            let ty = self.variable(to)?.ty;
+            let ty = self.declared_variable(to)?.ty;
             let value = self
                 .converted(value, column.ty, ty)
                 .map_err(in_expression(name.place))?;
             self.assign(to, value, None)?;
         }
         Ok(())
+    }
+
+    /// Runs `x := x || …` by adding to the text that `x` has, where computing it anew
+    /// would copy the whole text in each round of a loop. `false` if it has to be
+    /// computed like any other value.
+    fn appended(&mut self, to: &Reference, value: &Fragment) -> bool {
+        let Some(mut at) = value.simple.as_ref() else {
+            return false;
+        };
+        // What is behind the variable, from the right.
+        let mut parts = Vec::new();
+        while let Simple::Two(left, Operator::Concat, right) = at {
+            parts.push(&**right);
+            at = left;
+        }
+        let is_target = |n: &usize| {
+            let name = value.names.get(*n);
+            name.is_some_and(|name| name.name == to.name && name.field.is_none())
+        };
+        if parts.is_empty() || !matches!(at, Simple::Name(n) if is_target(n)) {
+            return false;
+        }
+        let mut added = String::new();
+        for part in parts.into_iter().rev() {
+            let plain = match part {
+                Simple::Name(n) => !is_target(n),
+                Simple::Text(_) | Simple::Number(_) => true,
+                _ => false,
+            };
+            let found = plain.then(|| {
+                simple::value(part, &|n| {
+                    let variable = self.variable(value.names.get(n)?).ok()?;
+                    Some((variable.value, variable.ty))
+                })
+            });
+            let Some(text) = found.flatten().and_then(simple::appendable) else {
+                return false;
+            };
+            added.push_str(&text);
+        }
+        let mut scopes = self.scopes.iter_mut().rev();
+        let Some(variable) = scopes.find_map(|scope| scope.variables.get_mut(&to.name)) else {
+            return false;
+        };
+        // A text of as many bytes as the type has characters fits; the usual way counts
+        // them where it may not.
+        match (&mut variable.value, variable.ty) {
+            (Value::Text(text), SfType::Varchar { length })
+                if text.len() + added.len()
+                    <= simple::LONGEST.min(usize::try_from(length).unwrap_or(0)) =>
+            {
+                text.push_str(&added);
+                variable.first = None;
+                true
+            }
+            _ => false,
+        }
     }
 
     fn for_rows(
@@ -1322,6 +1579,47 @@ impl<'a> Run<'a> {
             }
         }
         Ok(End::Next)
+    }
+
+    fn for_each(
+        &mut self,
+        (name, label): (&str, Option<&String>),
+        values: &Fragment,
+        steps: &'a [Step],
+        place: Place,
+    ) -> Ran<End> {
+        // The expression reads the new variable, which is NULL (recorded).
+        self.scopes.push(element_scope(name, Item::null()));
+        let items = self.elements(values, place);
+        self.scopes.pop();
+        for item in items? {
+            self.scopes.push(element_scope(name, item));
+            let end = self.round(steps, label);
+            self.scopes.pop();
+            if let Some(end) = end? {
+                return Ok(end);
+            }
+        }
+        Ok(End::Next)
+    }
+
+    /// What a `FOR` over the array or object `values` has in each round (all recorded).
+    fn elements(&mut self, values: &Fragment, place: Place) -> Ran<Vec<Item>> {
+        let (value, _) = self
+            .evaluated(&select(values), values)
+            .map_err(in_expression(values.place))?;
+        // An array or object is its JSON here, which is taken apart without the
+        // engine: that would copy all of it for each element.
+        let read = match &value {
+            Value::Text(text) => json::parse(text, Duplicates::KeepLast)?,
+            _ => None,
+        };
+        match read {
+            Some(Json::Array(items)) => Ok(items.into_iter().map(Item::of).collect()),
+            // One round for each key, without a value.
+            Some(Json::Object(pairs)) => Ok(pairs.iter().map(|_| Item::null()).collect()),
+            _ => Err(in_statement(place)(no_elements())),
+        }
     }
 
     fn return_table(&mut self, name: &Reference, from_cursor: bool) -> Ran<End> {
@@ -1412,6 +1710,13 @@ impl<'a> Run<'a> {
                     goes_on: *goes_on,
                 });
             }
+            Step::ForEach {
+                name,
+                values,
+                steps,
+                label,
+                place,
+            } => return self.for_each((name, label.as_ref()), values, steps, *place),
             Step::ForRows {
                 name,
                 over,
@@ -1436,7 +1741,10 @@ impl<'a> Run<'a> {
             }
             Step::Raise { name, place } => return Err(self.raise(name.as_ref(), *place)),
             Step::Assign { to, value, .. } => {
-                let ty = self.variable(to)?.ty;
+                if self.appended(to, value) {
+                    return Ok(End::Next);
+                }
+                let ty = self.declared_variable(to)?.ty;
                 let failed = in_expression(value.place);
                 let (new, own) = self.evaluated(&select(value), value).map_err(&failed)?;
                 let new = self.converted(new, own, ty).map_err(&failed)?;
@@ -1510,8 +1818,12 @@ impl<'a> Run<'a> {
                 (Value::opt_text(code), TEXT)
             }
             Some(name) => {
-                let variable = self.variable(name)?;
-                variable.first.unwrap_or((variable.value, variable.ty))
+                if let Some(first) = self.declared_variable(name)?.first {
+                    first
+                } else {
+                    let variable = self.variable(name).map_err(in_expression(value.place))?;
+                    (variable.value, variable.ty)
+                }
             }
             None => self
                 .evaluated(&select(value), value)
@@ -1542,6 +1854,7 @@ impl<'a> Run<'a> {
             ty,
             value: Value::Null,
             first: None,
+            element: None,
         };
         let done = match &declared.value {
             Some(value) => self.first_value(value, declared.is_inferred, &mut variable),
@@ -1588,16 +1901,45 @@ impl<'a> Run<'a> {
             .rev()
             .find_map(|scope| scope.variables.get_mut(&to.name))
             .ok_or_else(|| unknown(to))?;
+        if let Some(element) = &mut variable.element {
+            element.unread = None;
+        }
         variable.first = first.map(|ty| (value.clone(), ty));
         variable.value = value;
         Ok(())
     }
 
+    /// The variable that `name` reads.
     fn variable(&self, name: &Reference) -> SfResult<Variable> {
+        let found = self.declared_variable(name)?;
+        match found
+            .element
+            .as_ref()
+            .and_then(|element| element.unread.as_ref())
+        {
+            Some(error) => Err(error.clone()),
+            None => Ok(found),
+        }
+    }
+
+    /// Fails for a variable of a `FOR` over an array or an object among the binds of a
+    /// statement: it isn't set there (recorded).
+    fn no_elements_bound(&self, names: &[Reference]) -> SfResult<()> {
+        for name in names.iter().filter(|name| name.field.is_none()) {
+            if self.declared_variable(name)?.element.is_some() {
+                return Err(not_set(&name.name));
+            }
+        }
+        Ok(())
+    }
+
+    /// The variable of `name`, also if it can't be read.
+    fn declared_variable(&self, name: &Reference) -> SfResult<Variable> {
         let text = |value: Option<String>| Variable {
             ty: TEXT,
             value: Value::opt_text(value),
             first: None,
+            element: None,
         };
         let found = |yes: bool| Some(yes.to_string());
         if let Some(field) = &name.field {
@@ -1622,6 +1964,7 @@ impl<'a> Run<'a> {
                 ty,
                 value,
                 first: None,
+                element: None,
             });
         }
         // These are texts, whatever they look like (recorded).
@@ -1632,6 +1975,7 @@ impl<'a> Run<'a> {
                     .and_then(|raised| raised.code.parse().ok())
                     .map_or(Value::Null, whole),
                 first: None,
+                element: None,
             },
             MESSAGE => text(self.taken.last().and_then(|raised| raised.message.clone())),
             STATE => text(self.taken.last().map(|raised| raised.sqlstate.clone())),
@@ -1696,6 +2040,16 @@ impl<'a> Run<'a> {
         let (service, session) = (self.service, &mut *self.session);
         let called = service.with_called_tables(session, sql, mode)?;
         let sql = called.as_deref().unwrap_or(sql);
+        // A query in an expression can name a table by a variable. A description has no
+        // values to take a name from.
+        let named = match mode {
+            Mode::Execute => stage_exec::named(sql, binds, &session.variables)?,
+            Mode::Describe => None,
+        };
+        let (sql, binds) = match &named {
+            Some((sql, binds)) => (sql.as_str(), binds),
+            None => (sql, binds),
+        };
         stack::on_stack(snowmock_sql::stack_size(sql), || {
             service.statement(session, sql, binds, mode, None)
         })?
@@ -1792,6 +2146,52 @@ impl<'a> Run<'a> {
         Ok(self.value(&format!("SELECT CAST(? AS {to})"), &binds)?.0)
     }
 
+    /// The values of one column, of type `from`, as [`Self::converted`] makes each. Those
+    /// that need the engine share queries, which would else take seconds for thousands.
+    fn converted_column(
+        &mut self,
+        mut values: Vec<Value>,
+        from: SfType,
+        to: SfType,
+    ) -> SfResult<Vec<Value>> {
+        // What the engine casts as it is; the others go one by one.
+        let shares = |value: &Value| {
+            from != to
+                && *value != Value::Null
+                && rescaled(value, to).is_none()
+                && !matches!(value, Value::Boolean(_) | Value::Binary(_))
+                && !matches!(to, SfType::Varchar { .. } | SfType::Binary { .. })
+                && !(from == SfType::Date || to == SfType::Date)
+        };
+        let places: Vec<usize> = (0..values.len())
+            .filter(|at| shares(&values[*at]))
+            .collect();
+        for chunk in places.chunks(VALUES_IN_A_QUERY) {
+            let rows = (0..chunk.len()).map(|n| format!("({n}, ?)"));
+            let sql = format!(
+                "SELECT CAST(column2 AS {to}) FROM VALUES {} ORDER BY column1",
+                rows.collect::<Vec<_>>().join(", ")
+            );
+            let binds = (1..)
+                .zip(chunk)
+                .map(|(n, at)| (n, Bind::typed(from, values[*at].clone())))
+                .collect();
+            let out = self.statement(&sql, &binds, Mode::Execute)?;
+            if out.rows.len() != chunk.len() {
+                return Err(SfError::internal("the values of a converted column"));
+            }
+            for (at, row) in chunk.iter().zip(out.rows) {
+                values[*at] = row.into_iter().next().unwrap_or(Value::Null);
+            }
+        }
+        for (at, value) in values.iter_mut().enumerate() {
+            if places.binary_search(&at).is_err() {
+                *value = self.converted(std::mem::replace(value, Value::Null), from, to)?;
+            }
+        }
+        Ok(values)
+    }
+
     fn execute(&mut self, text: &Fragment, using: &[Reference], place: Place) -> Ran<QueryOutcome> {
         let (value, _) = self
             .evaluated(&select(text), text)
@@ -1800,6 +2200,9 @@ impl<'a> Run<'a> {
             Some(sql) if !sql.is_empty() => sql,
             _ => return Err(in_statement(place)(crate::immediate::empty())),
         };
+        // Snowflake names the `?` of the text and not the variable (recorded).
+        self.no_elements_bound(using)
+            .map_err(|_| in_statement(place)(not_set("?")))?;
         let binds = self.texts(using)?;
         self.run(&sql, &binds).map_err(in_statement(place))
     }
@@ -1809,7 +2212,17 @@ impl<'a> Run<'a> {
         let mut binds = BTreeMap::new();
         for (n, name) in (1..).zip(using) {
             // The values are texts in the statement (recorded).
-            let text = match self.variable(name)?.value {
+            let found = self.declared_variable(name)?;
+            let value = match found.first {
+                // A loop's text is passed on as it is (recorded).
+                Some((text, _)) if found.element.is_some() => text,
+                _ => {
+                    self.variable(name)
+                        .map_err(in_expression(name.place))?
+                        .value
+                }
+            };
+            let text = match value {
                 Value::Boolean(yes) => Some(yes.to_string()),
                 Value::TimestampNtz(nanos) => Some(snowmock_core::civil::timestamp_text(nanos)),
                 Value::TimestampLtz(_) | Value::TimestampTz { .. } => {
@@ -1833,6 +2246,7 @@ impl<'a> Run<'a> {
                 "SQL compilation error: error line 1 at position 0\nBind variables not allowed in view and UDF definitions.",
             )));
         }
+        self.no_elements_bound(&statement.names).map_err(&failed)?;
         if script::takes_binds(&statement.text) {
             let binds = self.binds(&statement.names).map_err(&failed)?;
             self.run(&statement.text, &binds).map_err(&failed)
@@ -1884,7 +2298,7 @@ impl<'a> Run<'a> {
             return Ok(());
         };
         for ((to, value), column) in into.iter().zip(row).zip(out.columns) {
-            let ty = self.variable(to)?.ty;
+            let ty = self.declared_variable(to)?.ty;
             let value = self
                 .converted(value, column.ty, ty)
                 .map_err(in_expression(place))?;

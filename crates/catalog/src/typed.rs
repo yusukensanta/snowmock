@@ -36,6 +36,14 @@ pub const TEXT: &str = "snowmock.text";
 pub const TEXT_NAME: &str = "snowmock.text_name";
 /// Where the `COMMENT = '...'` clause is in [`TEXT`], with one blank behind it.
 pub const TEXT_COMMENT: &str = "snowmock.text_comment";
+/// `TRUE` for a stream, task or pipe whose definition is its text as written; an
+/// older version wrote it out from the tokens, which lose a string's escapes.
+pub const AS_WRITTEN: &str = "snowmock.as_written";
+/// The full names of what the statement of a stream (its source) or a task (its
+/// predecessors) names, as they were resolved when it ran: the session's
+/// database and schema complete them, which nothing keeps. The parts of a name
+/// are separated by U+001F, names by U+001E.
+pub const REFERS: &str = "snowmock.refers";
 
 /// The columns a view had when it was created, as JSON.
 const COLUMNS: &str = "snowmock.columns";
@@ -180,7 +188,8 @@ pub fn views_as_tables(objects: Vec<CatalogObject>, hidden: &[Table]) -> SfResul
         let Some(columns) = view_columns(&object)? else {
             continue;
         };
-        if taken(&object.key) {
+        // A temporary view is listed beside the table it hides.
+        if taken(&object.key) && !crate::information_schema::is_temporary_view(&object) {
             continue;
         }
         tables.push(Table {

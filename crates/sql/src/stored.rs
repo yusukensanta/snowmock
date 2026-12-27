@@ -1,0 +1,180 @@
+//! What `GET_DDL` reads again out of the stored text of a stream, a task or a
+//! pipe: everything after the leading `KEY = value` pairs of its `CREATE`
+//! statement. A clause that isn't understood is named, so that the caller can
+//! refuse the object and not leave it out.
+
+use sqlparser::dialect::SnowflakeDialect;
+use sqlparser::tokenizer::{Span, Token, Tokenizer};
+
+use crate::ObjName;
+use crate::generic::{Cursor, name, quoted_part};
+
+/// The clause that can't be written.
+type Clause = String;
+
+/// What a stream reads: `ON { TABLE | VIEW } <name> [APPEND_ONLY = ...]`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct StreamSource {
+    /// `table` or `view`.
+    pub kind: &'static str,
+    /// The table or view, as named.
+    pub name: ObjName,
+    /// `APPEND_ONLY = TRUE`.
+    pub append_only: bool,
+}
+
+/// The clauses of a task after its parameters.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TaskClauses {
+    /// The tasks named by `AFTER`.
+    pub after: Vec<ObjName>,
+    /// The condition of `WHEN`, as written.
+    pub when: Option<String>,
+    /// The statement after `AS`, as written.
+    pub body: String,
+}
+
+impl TaskClauses {
+    /// The clauses as the text that [`task_clauses`] reads.
+    #[must_use]
+    pub fn text(&self) -> String {
+        let mut text = String::new();
+        if !self.after.is_empty() {
+            let after: Vec<String> = self.after.iter().map(quoted_name).collect();
+            text = format!("AFTER {} ", after.join(", "));
+        }
+        if let Some(when) = &self.when {
+            text = format!("{text}WHEN {when} ");
+        }
+        format!("{text}AS {}", self.body)
+    }
+}
+
+/// A name that reads back as the same one: in quotes where a part needs them.
+fn quoted_name(name: &ObjName) -> String {
+    let parts: Vec<String> = name.0.iter().map(|part| quoted_part(part)).collect();
+    parts.join(".")
+}
+
+fn with_cursor<T>(
+    text: &str,
+    read: impl FnOnce(Cursor<'_>) -> Result<T, Clause>,
+) -> Result<T, Clause> {
+    let tokens = Tokenizer::new(&SnowflakeDialect {}, text).tokenize_with_location();
+    let (tokens, spans): (Vec<Token>, Vec<Span>) = tokens
+        .map_err(|_| "text".to_string())?
+        .into_iter()
+        .map(|t| (t.token, t.span))
+        .unzip();
+    read(Cursor::new(&tokens, &spans, text))
+}
+
+/// The word here, to name what is refused.
+fn here(c: &Cursor<'_>) -> Clause {
+    c.word_at(0).unwrap_or_else(|| "text".to_string())
+}
+
+/// The source of a stream.
+///
+/// # Errors
+/// The first clause that can't be written: another kind of source, `AT`,
+/// `BEFORE`, `INSERT_ONLY`, a tag.
+pub fn stream_source(definition: &str) -> Result<StreamSource, Clause> {
+    with_cursor(definition, |mut c| {
+        // Not written (recorded 2026-12-27).
+        let _ = c.eat(&["COPY", "GRANTS"]);
+        if !c.eat(&["ON"]) {
+            return Err(here(&c));
+        }
+        let kind = if c.eat(&["TABLE"]) {
+            "table"
+        } else if c.eat(&["VIEW"]) {
+            "view"
+        } else {
+            return Err(here(&c));
+        };
+        let name = name(&mut c, 3).map_err(|_| "ON".to_string())?;
+        let mut append_only = false;
+        while !c.done() {
+            let key = here(&c);
+            let value = match (c.peek_at(1), c.peek_at(2)) {
+                (Some(Token::Eq), Some(Token::Word(w))) => w.value.to_ascii_uppercase(),
+                (Some(Token::Eq), Some(Token::SingleQuotedString(_))) if key == "COMMENT" => {
+                    String::new()
+                }
+                _ => return Err(key),
+            };
+            match (key.as_str(), value.as_str()) {
+                ("APPEND_ONLY", "TRUE" | "FALSE") => append_only = value == "TRUE",
+                // None of these is written.
+                ("SHOW_INITIAL_ROWS", "TRUE" | "FALSE")
+                | ("INSERT_ONLY", "FALSE")
+                | ("COMMENT", _) => {}
+                _ => return Err(key),
+            }
+            c.pos += 3;
+        }
+        Ok(StreamSource {
+            kind,
+            name,
+            append_only,
+        })
+    })
+}
+
+/// The clauses of a task: `[AFTER <task>, ...] [WHEN <condition>] AS <body>`.
+///
+/// # Errors
+/// The first clause that can't be written.
+pub fn task_clauses(definition: &str) -> Result<TaskClauses, Clause> {
+    with_cursor(definition, |mut c| {
+        let _ = c.eat(&["COPY", "GRANTS"]);
+        let mut after = Vec::new();
+        if c.eat(&["AFTER"]) {
+            loop {
+                after.push(name(&mut c, 3).map_err(|_| "AFTER".to_string())?);
+                if c.peek() != Some(&Token::Comma) {
+                    break;
+                }
+                c.next();
+            }
+        }
+        let when = if c.eat(&["WHEN"]) {
+            let from = c.pos;
+            let mut depth = 0_usize;
+            // The `AS` of a `CAST` is within its brackets.
+            while !(depth == 0 && c.word_at(0).as_deref() == Some("AS")) {
+                match c.next() {
+                    Some(Token::LParen) => depth += 1,
+                    Some(Token::RParen) => depth = depth.saturating_sub(1),
+                    Some(_) => {}
+                    None => return Err("WHEN".to_string()),
+                }
+            }
+            Some(c.written_between(from, c.pos))
+        } else {
+            None
+        };
+        let body = body_after_as(&mut c)?;
+        Ok(TaskClauses { after, when, body })
+    })
+}
+
+fn body_after_as(c: &mut Cursor<'_>) -> Result<String, Clause> {
+    if c.eat(&["AS"]) && !c.done() {
+        Ok(c.written_text())
+    } else {
+        Err(here(c))
+    }
+}
+
+/// The statement of a pipe: `AS <copy>`.
+///
+/// # Errors
+/// The first clause that can't be written.
+pub fn pipe_body(definition: &str) -> Result<String, Clause> {
+    with_cursor(definition, |mut c| {
+        let _ = c.eat(&["COPY", "GRANTS"]);
+        body_after_as(&mut c)
+    })
+}

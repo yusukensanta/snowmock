@@ -1,0 +1,14 @@
+> WITH RECURSIVE r(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM r WHERE id < 3) SELECT r.id, r.* FROM r ORDER BY 1
+[{"ID":1,"ID":1},{"ID":2,"ID":2},{"ID":3,"ID":3}]
+
+> WITH RECURSIVE r(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM r WHERE id < 3) SELECT *, id FROM r ORDER BY 1
+[{"ID":1,"ID":1},{"ID":2,"ID":2},{"ID":3,"ID":3}]
+
+> WITH r(id) AS (SELECT 1 AS other) SELECT r.id, r.* FROM r
+[{"ID":1,"ID":1}]
+
+> WITH RECURSIVE r(id, n) AS (SELECT 1, 'a' UNION ALL SELECT id + 1, n FROM r WHERE id < 3) SELECT n, x.*, id FROM r x ORDER BY 3
+[{"ID":1,"ID":1,"N":"a","N":"a"},{"ID":2,"ID":2,"N":"a","N":"a"},{"ID":3,"ID":3,"N":"a","N":"a"}]
+
+> WITH r("id") AS (SELECT 1) SELECT r."id", r.* FROM r
+[{"id":1,"id":1}]

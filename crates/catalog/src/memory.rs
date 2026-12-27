@@ -38,14 +38,26 @@ struct DroppedTable {
 
 impl SchemaEntry {
     /// Takes the table `name` out, and keeps it for `UNDROP` with `grants`
-    /// unless its retention time is 0.
-    fn set_aside(&mut self, name: &str, grants: Vec<Grant>, at: Timestamp) -> bool {
+    /// unless its retention time is 0. `of_database` is that of the database.
+    fn set_aside(
+        &mut self,
+        name: &str,
+        grants: Vec<Grant>,
+        at: Timestamp,
+        of_database: Option<u64>,
+    ) -> bool {
+        // What a table without a value of its own has.
+        let inherited = self
+            .info
+            .as_ref()
+            .and_then(|schema| schema.retention_days)
+            .or(of_database);
         let partitions = self.partitions.remove(name).unwrap_or_default();
         let loads = self.loads.remove(name).unwrap_or_default();
         let Some(table) = self.tables.remove(name) else {
             return false;
         };
-        if table.settings.retention_days != Some(0) {
+        if table.settings.retention_days.or(inherited) != Some(0) {
             self.dropped.push(DroppedTable {
                 table,
                 partitions,
@@ -481,6 +493,28 @@ impl MetadataStore for MemoryStore {
         Ok(true)
     }
 
+    fn set_retention(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+        days: Option<u64>,
+    ) -> SfResult<bool> {
+        let mut dbs = self.lock()?;
+        let Some(db) = dbs.get_mut(database) else {
+            return Ok(false);
+        };
+        let own = match schema {
+            Some(schema) => {
+                let info = db.schemas.get_mut(schema).and_then(|s| s.info.as_mut());
+                let Some(info) = info else { return Ok(false) };
+                &mut info.retention_days
+            }
+            None => &mut db.info.retention_days,
+        };
+        *own = days;
+        Ok(true)
+    }
+
     fn drop_schema(&self, database: &str, name: &str) -> SfResult<bool> {
         let mut dbs = self.lock()?;
         let Some(db) = dbs.get_mut(database) else {
@@ -515,6 +549,9 @@ impl MetadataStore for MemoryStore {
         table.assign_column_ids();
         let mut dbs = self.lock()?;
         let qualified = format!("{}.{}", table.database, table.schema);
+        let of_database = dbs
+            .get(&table.database)
+            .and_then(|db| db.info.retention_days);
         let schema = dbs
             .get_mut(&table.database)
             .and_then(|db| db.schemas.get_mut(&table.schema))
@@ -528,7 +565,7 @@ impl MetadataStore for MemoryStore {
         let mut grants = self.lock_grants()?;
         if outcome == Some(Created::Replaced) {
             let kept = grant::set_aside(&mut grants, &key);
-            schema.set_aside(&table.name, kept, table.created_on);
+            schema.set_aside(&table.name, kept, table.created_on, of_database);
         }
         grant::created(&mut grants, &key, table.created_on);
         drop(grants);
@@ -550,10 +587,12 @@ impl MetadataStore for MemoryStore {
             &mut *self.lock_grants()?,
             &grant::table_key(database, schema, name),
         );
-        Ok(dbs
-            .get_mut(database)
-            .and_then(|db| db.schemas.get_mut(schema))
-            .is_some_and(|s| s.set_aside(name, kept, at)))
+        Ok(dbs.get_mut(database).is_some_and(|db| {
+            let of_database = db.info.retention_days;
+            db.schemas
+                .get_mut(schema)
+                .is_some_and(|s| s.set_aside(name, kept, at, of_database))
+        }))
     }
 
     fn dropped_on(&self, database: &str, schema: &str, name: &str) -> SfResult<Option<Timestamp>> {

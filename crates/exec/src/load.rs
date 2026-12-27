@@ -16,6 +16,7 @@
 use std::io::Read;
 
 mod cells;
+pub mod infer;
 mod records;
 
 pub use cells::{CellFormat, is_refused, refused_cell};

@@ -26,7 +26,7 @@ use datafusion::logical_expr::{
 use snowmock_core::SfError;
 
 use crate::date_trunc::{instant, local};
-use crate::ltz::ltz_type;
+use crate::ltz::{ltz_type, overflow};
 use crate::mixed_bytes::{invalid_arguments, type_name, type_names};
 use crate::now::SCALE;
 use crate::timestamp_tz::{self, is_timestamp_tz};
@@ -184,10 +184,6 @@ impl<'a> Zones<'a> {
         self.last = Some((name, zone));
         Ok(Some(zone))
     }
-}
-
-fn overflow() -> DataFusionError {
-    sf(SfError::not_supported("a timestamp this far from 1970"))
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]

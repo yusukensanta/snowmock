@@ -80,12 +80,10 @@ Invalid argument types for function 'LIKE': (BINARY(8388608), VARCHAR(2))
 > SELECT COALESCE(x, '41') r FROM ~m
 ERR 1038 22023 SQL compilation error:
 Can not convert parameter ''41'' of type [VARCHAR(2)] into expected type [BINARY(8388608)]
-snowmock: ERR SNOWMOCK-0001
 
 > SELECT COALESCE('41', x) r FROM ~m
 ERR 1038 22023 SQL compilation error:
 Can not convert parameter 'M.X' of type [BINARY(8388608)] into expected type [VARCHAR(2)]
-snowmock: ERR SNOWMOCK-0001
 
 > SELECT NVL(x, v) r FROM ~m
 ERR 1038 22023 SQL compilation error:

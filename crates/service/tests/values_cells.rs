@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use snowmock_core::{Timestamp, Value, VirtualClock};
-use snowmock_service::{Credentials, RequestedContext, Service};
+use snowmock_service::{Bind, Credentials, RequestedContext, Service};
 
 fn session() -> (Service, String) {
     let clock = Arc::new(VirtualClock::starting_at(Timestamp::from_micros(0)));
@@ -95,43 +95,97 @@ fn a_subquery_as_a_cell() {
     let (svc, token) = session();
     let sql = "select column1 from values ((select max(column1) from values (1), (2))), (5)";
     assert_eq!(run(&svc, &token, sql), "002014");
-    assert_eq!(
-        run(&svc, &token, "select column1 from values ((select 1))"),
-        "SNOWMOCK-0001"
-    );
+    let one = "select column1 from values ((select max(column1) from values (1), (2)))";
+    assert_eq!(run(&svc, &token, one), "Number { unscaled: 2, scale: 0 }");
+    for sql in [
+        "select column1 from values ((select 1)) union all select 2 order by 1",
+        "select 2 union all select column1 from values ((select 1)) order by 1",
+    ] {
+        assert!(!run(&svc, &token, sql).starts_with("SNOWMOCK"), "{sql}");
+    }
+    // What a list doesn't take, a `SELECT` of the row must not either.
+    for cells in [
+        "(count(*), (select 1))",
+        "(sum(1), (select 2))",
+        "(row_number() over (order by 1), (select 2))",
+        "((select 1), column1)",
+    ] {
+        let sql = format!("select * from values {cells}");
+        let failed = run(&svc, &token, &sql);
+        assert!(
+            failed.starts_with("SNOWMOCK") || failed.starts_with('0'),
+            "{sql}: {failed}"
+        );
+    }
 }
 
-/// A `FLOAT` beside a decimal becomes a `NUMBER` here, so a value that it can't
-/// hold is refused instead of rounded away (#934). Snowflake makes a `FLOAT`.
+/// A decimal beside a `FLOAT` in a set operation or a `VALUES` list makes a
+/// `FLOAT` column, as on Snowflake, and everything above it is typed for that
+/// (#934).
 #[test]
 fn a_float_beside_a_decimal() {
     let (svc, token) = session();
     let tiny = "(select 1.5 a union all select 1e-20::float)";
     for sql in [
         "create database d".to_string(),
-        "create table t (a number(10,2))".to_string(),
+        "create table t (f float)".to_string(),
         format!("create view v as select * from {tiny}"),
     ] {
         run(&svc, &token, &sql);
     }
-    for sql in [
-        format!("select a from {tiny}"),
-        format!("select a from {tiny} where a > 0.5"),
-        format!("select x.a from {tiny} x join (select 0 b) y on x.a = y.b"),
-        format!("with u as {tiny} select coalesce(a, 0) from u"),
-        "select a from v".to_string(),
-        format!("insert into t select a from {tiny}"),
-        "select column1 from values (1.5), (1e-20::float)".to_string(),
-        "select 1.5 a union select 'nan'::float".to_string(),
-        "select 1.5 a union select 1e300::float".to_string(),
+    let floats = |sql: &str| {
+        let out = svc.execute(&token, sql).ok().unwrap();
+        let mut values: Vec<String> = out.rows.iter().map(|row| format!("{:?}", row[0])).collect();
+        values.sort();
+        values.join(" ; ")
+    };
+    let both = "Float(1.5) ; Float(1e-20)";
+    let more = "Float(1.0) ; Float(2.5)";
+    for (sql, expected) in [
+        (format!("select a from {tiny}"), both),
+        (format!("select a + 1 from {tiny}"), more),
+        (format!("select coalesce(a, 0) from {tiny}"), both),
+        (format!("with u as {tiny} select a + 1 from u"), more),
+        ("select a + 1 from v".to_string(), more),
+        (format!("select max(a) - 1 from {tiny}"), "Float(0.5)"),
+        (
+            "select column1 + 1 from values (1.5), (1e-20::float)".to_string(),
+            more,
+        ),
+        (
+            "select a + 1 from (select 1 a union all select 1.5 union all select 1e-20::float)"
+                .to_string(),
+            "Float(1.0) ; Float(2.0) ; Float(2.5)",
+        ),
+        (
+            "select a + 1 from (select 1.5 a intersect select 1.5::float)".to_string(),
+            "Float(2.5)",
+        ),
+        (
+            "select a + 1 from (select 1.5 a except select 1.25::float)".to_string(),
+            "Float(2.5)",
+        ),
     ] {
-        assert_eq!(run(&svc, &token, &sql), "SNOWMOCK-0001", "{sql}");
+        assert_eq!(floats(&sql), expected, "{sql}");
     }
-    // A value that the NUMBER holds passes, a standard deviation too.
-    let sql = "select a::varchar from (select 1.5 a union all \
-               select stddev(x) from (select column1 x from values (1), (2))) order by a";
-    let out = run(&svc, &token, sql);
-    assert!(out.starts_with("0.707106781186548"), "{out}");
+    // A grouped branch is a `FLOAT` too.
+    let sql = "select k + 1 from (select n k, count(*) c from (select 1.5 n) group by k \
+               union all select 1e-20::float, 1)";
+    assert_eq!(floats(sql), more);
+    // The other columns of such a statement are as they were.
+    let sql = "select v, s, a from (select to_variant(1) v, 'ab' s, 1.5 a \
+               union all select to_variant(2), 'abc', 1e-20::float)";
+    let out = svc.execute(&token, sql).ok().unwrap();
+    assert_eq!(out.columns[1].ty.to_string(), "VARCHAR(3)");
+    let sql = "select a + 1 from (select {'k': 1.5} o, 1.5 a \
+               union all select {'k': 2}, 1e-20::float)";
+    assert_eq!(floats(sql), more);
+    run(&svc, &token, &format!("insert into t select a from {tiny}"));
+    assert_eq!(floats("select f from t"), both);
+    // A branch with a `*` isn't marked: the column stays a `NUMBER`, and a
+    // value that it can't hold is refused.
+    let sql = "select * from (select * from (select 1.5 a) union all select 1e-20::float)";
+    assert_eq!(run(&svc, &token, sql), "SNOWMOCK-0001");
     // A cast that the statement writes rounds as it says.
     for (cells, expected) in [
         ("(1.23456::float::number(10,2))", "1.23"),
@@ -144,10 +198,6 @@ fn a_float_beside_a_decimal() {
         let sql = format!("select column1::varchar from values {cells}");
         assert_eq!(run(&svc, &token, &sql), expected, "{cells}");
     }
-    // And the way out.
-    let sql = "select a::varchar from (select 1.5::float a union all select 1e-20::float) \
-               order by a";
-    assert!(run(&svc, &token, sql).starts_with("1e-20"));
 }
 
 #[test]
@@ -251,4 +301,113 @@ fn a_date_past_2262_under_a_format_of_the_session() {
     let sql = "insert into f.public.t values \
                ('2024-01-01 10:00:00'::timestamp_ntz), ('9999-12-31')";
     assert_eq!(run(&svc, &token, sql), "SNOWMOCK-0001");
+}
+
+/// What a branch may have beside its columns, where the columns are marked and
+/// the statement is planned again (#934).
+#[test]
+fn a_float_beside_a_decimal_in_other_statements() {
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create table t (a number(10,2), f float)",
+        "insert into t values (1.5, 1e-20), (2.5, 3), (2.5, 3)",
+        "create stage s",
+    ] {
+        run(&svc, &token, sql);
+    }
+    let sorted = |out: snowmock_service::QueryOutcome| {
+        let mut values: Vec<String> = out.rows.iter().map(|row| format!("{:?}", row[0])).collect();
+        values.sort();
+        values.join(" ")
+    };
+    let floats = |sql: &str| sorted(svc.execute(&token, sql).ok().unwrap());
+    let all = "Float(1.0) Float(2.5) Float(3.5) Float(4.0) Float(4.0)";
+    for (sql, expected) in [
+        (
+            "select a + 1 from (select a from t group by a union all select f from t)",
+            all,
+        ),
+        (
+            "select a + 1 from (select a, count(*) c from t group by 1 union all select f, 1 from t)",
+            all,
+        ),
+        (
+            "select a + 1 from ((select a from t order by a limit 1) union all \
+             (select f from t order by f desc limit 1))",
+            "Float(2.5) Float(4.0)",
+        ),
+        (
+            "select a + 1 from (select a from t qualify row_number() over (order by a) = 1 \
+             union all select f from t qualify row_number() over (order by f) = 1)",
+            "Float(1.0) Float(2.5)",
+        ),
+    ] {
+        assert_eq!(floats(sql), expected, "{sql}");
+    }
+    // Set operations beside the one that mixes are as they were.
+    let mix = "(select 1.5 m union all select 1e0::float)";
+    let sql = format!(
+        "select v from {mix}, (select to_variant(1) v union all select to_variant(2)) limit 1"
+    );
+    assert!(svc.execute(&token, &sql).is_ok(), "{sql}");
+    let sql = format!("select s from {mix}, (select 'ab' s union all select 'abc') limit 1");
+    let out = svc.execute(&token, &sql).ok().unwrap();
+    assert_eq!(out.columns[0].ty.to_string(), "VARCHAR(3)");
+    // A `FLOAT` column takes what a `NUMBER` couldn't.
+    for value in ["'nan'", "1e300"] {
+        let sql = format!("select a from (select 1.5 a union all select {value}::float)");
+        assert!(svc.execute(&token, &sql).is_ok(), "{sql}");
+    }
+    // A branch groups its numbers as they are: as `FLOAT`s, these two would
+    // be one.
+    run(&svc, &token, "create table big (n number(38,0))");
+    let two = "insert into big values (12345678901234567), (12345678901234568)";
+    run(&svc, &token, two);
+    for branch in [
+        "select n, count(*) from big group by n",
+        "select n, count(*) from big group by 1",
+        "select n, count(*) from big group by all",
+        "select n x, count(*) from big group by x",
+        "select distinct n, count(*) over () from big",
+    ] {
+        let sql = format!("select * from ({branch} union all select 1e0::float, 9)");
+        assert_eq!(
+            svc.execute(&token, &sql).ok().unwrap().rows.len(),
+            3,
+            "{sql}"
+        );
+    }
+    // Binds in a branch.
+    let binds = [(1, Bind::new("FIXED", Some("1.5")))].into();
+    let sql = "select a + 1 from (select ? a union all select 1e-20::float)";
+    let out = svc.execute_with_binds(&token, sql, &binds).ok().unwrap();
+    assert_eq!(sorted(out), "Float(1.0) Float(2.5)");
+    // The type of a table made of it, and what is unloaded.
+    run(
+        &svc,
+        &token,
+        "create table c as select a from t union all select f from t",
+    );
+    let sql = "select data_type from d.information_schema.columns where table_name = 'C'";
+    assert_eq!(run(&svc, &token, sql), "FLOAT");
+    let unload = "copy into @s from (select a from t union all select f from t)";
+    assert!(svc.execute(&token, unload).is_ok());
+    let sql = "select $1 from @s order by 1 limit 2";
+    assert_eq!(run(&svc, &token, sql), "1.5 ; 1e-20");
+    // No error names the function that marks a column.
+    for sql in [
+        "select a + 'x' from (select a from t union all select f from t)",
+        "select to_date(a) from (select a from t union all select f from t)",
+        "select a, sum(a) from (select a from t union all select f from t)",
+        "select nope from (select a from t union all select f from t)",
+        "select a from t union all select f from t order by nope",
+    ] {
+        let error = svc.execute(&token, sql).err().unwrap().error;
+        assert!(
+            !error.message.to_lowercase().contains("set_cell"),
+            "{sql}: {}",
+            error.message
+        );
+    }
 }

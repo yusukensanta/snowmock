@@ -122,9 +122,7 @@ fn needs_zone(from: &DataType, to: &DataType) -> bool {
 }
 
 pub(crate) fn overflow() -> DataFusionError {
-    DataFusionError::External(Box::new(SfError::not_supported(
-        "a timestamp this far from 1970",
-    )))
+    DataFusionError::External(Box::new(detect::far_timestamp(None)))
 }
 
 /// `array` as `to`, reading and writing wall clocks in `tz`. `safe` makes a
@@ -548,6 +546,25 @@ fn cells(array: &ArrayRef, to: &DataType, tz: Tz) -> Result<ArrayRef> {
 /// makes of it in the zone `tz`.
 pub(crate) fn tz_texts(array: &ArrayRef, tz: Tz) -> Result<ArrayRef> {
     tz_cells(&timestamp_tz::from_array(array, tz, false)?)
+}
+
+/// Each timestamp of `array` as the text of the instant that a cast to `TIMESTAMP_LTZ`
+/// in the zone `tz` makes of it, which such a column reads as that instant.
+pub(crate) fn ltz_texts(array: &ArrayRef, tz: Tz) -> Result<ArrayRef> {
+    let instants = convert(array, &ltz_type(), tz, false)?;
+    Ok(Arc::new(
+        instants
+            .as_primitive::<TimestampNanosecondType>()
+            .iter()
+            .map(|at| {
+                let Some(at) = at else {
+                    return Ok(None);
+                };
+                let (date, time) = date_and_time(i128::from(at))?;
+                Ok(Some(format!("{OWN_TEXT}{date} {time} +00:00")))
+            })
+            .collect::<Result<StringArray>>()?,
+    ))
 }
 
 /// Each value of a `TIMESTAMP_TZ` column as text that such a column reads.

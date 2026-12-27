@@ -7,7 +7,8 @@
 //! CREATE [OR REPLACE] [<modifier> ...] <type> [IF NOT EXISTS] <name> [(<args>)]
 //!        [<KEY> = <value> ...] [<anything else: kept as the definition>]
 //! ALTER <type> [IF EXISTS] <name> [(<types>)] { RENAME TO <name> | SET <KEY> = <value> ...
-//!        | UNSET <KEY> [, ...] | <other action: accepted, no effect> }
+//!        | UNSET <KEY> [, ...] | <a task's clauses, `task.rs`>
+//!        | <other action: accepted, no effect> }
 //! DROP <type> [IF EXISTS] <name> [(<types>)] [CASCADE | RESTRICT]
 //! UNDROP <type> <name>
 //! COMMENT [IF EXISTS] ON <type> <name> IS '<text>'   (`comment.rs`)
@@ -32,6 +33,7 @@ use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::tokenizer::{Location, Span, Token, Tokenizer};
 
 use crate::names::ObjName;
+use crate::task::{self, TaskAlter};
 use crate::types::sf_type;
 use crate::{
     AlteredKey, Compiled, ObjectClone, ParamScope, ShowColumnsIn as ColumnsOf, ShowScope,
@@ -83,6 +85,8 @@ pub enum ObjectAlter {
     Secure(bool),
     /// `UNSET <KEY> [, ...]`
     Unset(Vec<String>),
+    /// A change of a task's definition.
+    Task(TaskAlter),
     /// Any other action (`SUSPEND`, `RESUME`, `ADD ...`): accepted with no
     /// effect at L1. Holds the action text.
     Other(String),
@@ -115,7 +119,7 @@ fn token_text(token: &Token) -> String {
 }
 
 impl<'a> Cursor<'a> {
-    fn new(all: &'a [Token], spans: &'a [Span], text: &'a str) -> Self {
+    pub(crate) fn new(all: &'a [Token], spans: &'a [Span], text: &'a str) -> Self {
         let idx = all
             .iter()
             .enumerate()
@@ -228,6 +232,17 @@ impl<'a> Cursor<'a> {
             [first, .., last] => self.all[*first..=*last].iter().map(token_text).collect(),
             [only] => token_text(&self.all[*only]),
         }
+    }
+
+    /// The text of the tokens from `from` up to `to`, exactly as written.
+    pub(crate) fn written_between(&self, from: usize, to: usize) -> String {
+        let span = |at: usize| self.idx.get(at).and_then(|&i| self.spans.get(i));
+        let (Some(first), Some(last)) = (span(from), to.checked_sub(1).and_then(span)) else {
+            return String::new();
+        };
+        let from = offset(self.text, first.start);
+        let to = offset(self.text, last.end);
+        self.text.get(from..to).unwrap_or_default().to_string()
     }
 
     /// The text from the current token to the last one, exactly as written:
@@ -351,19 +366,19 @@ fn named_argument(arg: &str) -> (&str, &str) {
 
 /// The arguments of a function or procedure in the three ways they are shown.
 #[derive(Default)]
-struct Arguments {
+pub(crate) struct Arguments {
     /// [`signature`]: `(NUMBER, VARCHAR)`.
-    types: String,
+    pub(crate) types: String,
     /// With the names in front, `(X NUMBER, Y VARCHAR)`, when they have names.
     named: String,
     /// [`routine::TYPES`]: `(NUMBER, DEFAULT VARCHAR)`.
-    marked: String,
+    pub(crate) marked: String,
     /// [`routine::PARAMETERS`].
     parameters: String,
 }
 
 /// The arguments here, each with a name when they are `named`.
-fn arguments(c: &mut Cursor<'_>, named: bool) -> SfResult<Arguments> {
+pub(crate) fn arguments(c: &mut Cursor<'_>, named: bool) -> SfResult<Arguments> {
     if c.peek() != Some(&Token::LParen) {
         return Ok(Arguments::default());
     }
@@ -468,13 +483,33 @@ fn rights(c: &mut Cursor<'_>) -> Option<&'static str> {
     })
 }
 
+/// The words that go on a type: `DOUBLE PRECISION`, `TIMESTAMP WITH TIME ZONE`.
+fn type_words(c: &mut Cursor<'_>, ty: &mut String) {
+    let words = [
+        "PRECISION",
+        "VARYING",
+        "WITH",
+        "WITHOUT",
+        "LOCAL",
+        "TIME",
+        "ZONE",
+    ];
+    while let Some(more) = c.word_at(0).filter(|w| words.contains(&w.as_str())) {
+        ty.push(' ');
+        ty.push_str(&more);
+        c.pos += 1;
+    }
+}
+
 /// What the text of a function or procedure after its arguments says about
 /// it, for `INFORMATION_SCHEMA`: the properties that
 /// [`snowmock_catalog::routine`] names, and the comment. Nothing is checked:
 /// the text is stored as written too.
-fn routine_details(mut c: Cursor<'_>) -> (BTreeMap<String, String>, Option<String>) {
+fn routine_details(mut c: Cursor<'_>) -> RoutineDetails {
     let mut details = BTreeMap::new();
     let mut comment = None;
+    let mut unwritten = None;
+    let mut repositories = Vec::new();
     let mut put = |key: &str, value: String| {
         details.insert(key.to_string(), value);
     };
@@ -493,24 +528,11 @@ fn routine_details(mut c: Cursor<'_>) -> (BTreeMap<String, String>, Option<Strin
             "RETURNS" => {
                 let mut ty = c.word_at(0).unwrap_or_default();
                 c.pos += 1;
-                // `DOUBLE PRECISION`, `TIMESTAMP WITH TIME ZONE`, ...
-                while let Some(more) = c.word_at(0).filter(|w| {
-                    [
-                        "PRECISION",
-                        "VARYING",
-                        "WITH",
-                        "WITHOUT",
-                        "LOCAL",
-                        "TIME",
-                        "ZONE",
-                    ]
-                    .contains(&w.as_str())
-                }) {
-                    ty = format!("{ty} {more}");
-                    c.pos += 1;
-                }
+                type_words(&mut c, &mut ty);
                 if c.peek() == Some(&Token::LParen) {
                     ty += &c.group_text().unwrap_or_default();
+                    // `TIMESTAMP(3) WITH TIME ZONE`.
+                    type_words(&mut c, &mut ty);
                 }
                 put(routine::RETURNS, returned_type(&ty));
             }
@@ -538,19 +560,106 @@ fn routine_details(mut c: Cursor<'_>) -> (BTreeMap<String, String>, Option<Strin
                     "HANDLER" => put(routine::HANDLER, value),
                     "RUNTIME_VERSION" => put(routine::RUNTIME_VERSION, value),
                     "PACKAGES" => put(routine::PACKAGES, value),
-                    _ => {}
+                    "ARTIFACT_REPOSITORY" => repositories.push(value),
+                    _ => {
+                        unwritten.get_or_insert(word);
+                    }
                 }
             }
-            // `NOT NULL`, `CALLED ON NULL INPUT`, `EXECUTE AS CALLER`, ...
+            // Those that change nothing that is written.
+            "NOT" | "NULL" | "CALLED" | "ON" | "INPUT" | "COPY" | "GRANTS" => {}
+            // `EXECUTE AS CALLER`, ...
             "EXECUTE" => {
                 if let Some(rights) = rights(&mut c) {
                     put(routine::EXECUTE_AS, rights.into());
                 }
             }
+            _ => {
+                unwritten.get_or_insert(word);
+            }
+        }
+    }
+    // Snowflake's own is written with `PACKAGES`, and no other can be.
+    let written = |name: &String| {
+        details.contains_key(routine::PACKAGES)
+            && name.eq_ignore_ascii_case("SNOWFLAKE.SNOWPARK.PYPI_SHARED_REPOSITORY")
+    };
+    if !repositories.iter().all(written) {
+        unwritten.get_or_insert("ARTIFACT_REPOSITORY".to_string());
+    }
+    RoutineDetails {
+        details,
+        comment,
+        unwritten,
+    }
+}
+
+/// What [`routine_details`] finds.
+struct RoutineDetails {
+    details: BTreeMap<String, String>,
+    comment: Option<String>,
+    /// The first clause that none of the facts is kept of.
+    unwritten: Option<String>,
+}
+
+/// The facts to store of a routine, with whether there is a clause that none is
+/// kept of, and its comment.
+pub(crate) fn facts(c: Cursor<'_>) -> (BTreeMap<String, String>, Option<String>) {
+    let found = routine_details(c);
+    let mut details = found.details;
+    let unwritten = found.unwritten.unwrap_or_default();
+    details.insert(routine::UNWRITTEN.to_string(), unwritten);
+    (details, found.comment)
+}
+
+/// The tokens of `text` with their places in it.
+fn spanned(text: &str) -> Option<(Vec<Token>, Vec<Span>)> {
+    let tokens = Tokenizer::new(&SnowflakeDialect {}, text).tokenize_with_location();
+    Some(tokens.ok()?.into_iter().map(|t| (t.token, t.span)).unzip())
+}
+
+/// The first clause of a function's or procedure's stored text that snowmock
+/// keeps no facts of, for one that [`routine::UNWRITTEN`] doesn't answer for.
+/// A text with a string can fail to be read again, which counts as one.
+#[must_use]
+pub fn unwritten_routine_clause(definition: &str) -> Option<String> {
+    let Some((tokens, spans)) = spanned(definition) else {
+        return Some("text".to_string());
+    };
+    routine_details(Cursor::new(&tokens, &spans, definition)).unwritten
+}
+
+/// `[<database>.][<schema>.]<name>(<type>, ...)`, as `GET_DDL` takes a function
+/// or procedure: the name and its signature. `None` for anything else, also a
+/// type with a precision or length, which matches none (recorded 2026-12-27).
+#[must_use]
+pub fn routine_reference(text: &str) -> Option<(ObjName, String)> {
+    let (tokens, spans) = spanned(text)?;
+    let mut c = Cursor::new(&tokens, &spans, text);
+    let name = name(&mut c, 3).ok()?;
+    if c.peek() != Some(&Token::LParen) {
+        return None;
+    }
+    // A `VECTOR`, and a structured type, have their brackets in the signature.
+    let mut after = c.clone();
+    after.next();
+    let mut bracketed = false;
+    let mut depth = 0_usize;
+    while let Some(token) = after.next() {
+        match token {
+            Token::LParen if !bracketed => return None,
+            Token::LParen => depth += 1,
+            Token::RParen if depth == 0 => break,
+            Token::RParen => depth -= 1,
+            Token::Word(w) if depth == 0 => {
+                let word = w.value.to_ascii_uppercase();
+                bracketed = matches!(word.as_str(), "VECTOR" | "ARRAY" | "MAP" | "OBJECT");
+            }
             _ => {}
         }
     }
-    (details, comment)
+    let signature = signature(&mut c, false).ok()?;
+    c.done().then_some((name, signature))
 }
 
 /// The arguments between the parentheses of a function, without comments and
@@ -645,18 +754,22 @@ fn value(c: &mut Cursor<'_>) -> SfResult<String> {
 /// A name with quotes around the parts that need them, so that reading the
 /// text again gives the same name.
 fn quoted_name(c: &mut Cursor<'_>) -> SfResult<String> {
-    let parts = name(c, 3)?.0.into_iter().map(|part| {
-        let plain = part.starts_with(|c: char| c.is_ascii_uppercase() || c == '_')
-            && part
-                .chars()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, '_' | '$'));
-        if plain {
-            part
-        } else {
-            format!("\"{}\"", part.replace('"', "\"\""))
-        }
-    });
-    Ok(parts.collect::<Vec<_>>().join("."))
+    let parts = name(c, 3)?.0;
+    let parts: Vec<String> = parts.iter().map(|part| quoted_part(part)).collect();
+    Ok(parts.join("."))
+}
+
+/// A part of a name as it is written: in quotes where it needs them.
+pub(crate) fn quoted_part(part: &str) -> String {
+    let plain = part.starts_with(|c: char| c.is_ascii_uppercase() || c == '_')
+        && part
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, '_' | '$'));
+    if plain {
+        part.to_string()
+    } else {
+        format!("\"{}\"", part.replace('"', "\"\""))
+    }
 }
 
 /// `KEY = value` pairs while they continue. Keys are upper-cased.
@@ -807,6 +920,17 @@ fn create_or_alter_sequence(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     })())
 }
 
+/// A task's block has to begin and end, as a procedure's does.
+fn check_block(definition: Option<&str>) -> SfResult<()> {
+    let Some(Ok(clauses)) = definition.map(crate::stored::task_clauses) else {
+        return Ok(());
+    };
+    if crate::calls::is_script(&clauses.body) {
+        crate::script::check_task_body(&clauses.body)?;
+    }
+    Ok(())
+}
+
 fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     if c.eat(&["OR", "ALTER", "SEQUENCE"]) {
         return create_or_alter_sequence(c);
@@ -859,7 +983,7 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         }
         let mut comment = properties.remove("COMMENT");
         if ty.signature {
-            let (details, written) = routine_details(c.clone());
+            let (details, written) = facts(c.clone());
             let is_sql = (details.get(routine::LANGUAGE)).is_none_or(|language| language == "SQL");
             // What Snowpark's `udf.register` and `sproc.register` make for the
             // session: it could only be called, which snowmock can't do.
@@ -882,14 +1006,22 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             properties.insert(routine::PARAMETERS.to_string(), arguments.parameters);
             comment = comment.or(written);
         }
-        // A view's text is compiled again when it is read.
+        // A view's text is compiled again when it is read, and `GET_DDL` reads
+        // those of the others again.
+        let as_written = matches!(ty.name, "STREAM" | "TASK" | "PIPE");
+        if as_written {
+            properties.insert(typed::AS_WRITTEN.to_string(), "TRUE".to_string());
+        }
         let definition = (!c.done()).then(|| {
-            if ty.name == "VIEW" {
+            if ty.name == "VIEW" || as_written {
                 c.written_text()
             } else {
                 c.rest_text()
             }
         });
+        if ty.name == "TASK" {
+            check_block(definition.as_deref())?;
+        }
         let create = Compiled::CreateObject {
             ty,
             name: obj,
@@ -1390,6 +1522,10 @@ fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
                 return Err(syntax("only COMMENT can be unset for a sequence"));
             }
             ObjectAlter::Unset(keys)
+        } else if ty.name == "TASK"
+            && let Some(change) = task::alter(c)
+        {
+            ObjectAlter::Task(change?)
         } else {
             ObjectAlter::Other(c.rest_text())
         };
@@ -1906,8 +2042,8 @@ fn with_text(mut compiled: Compiled, sql: &str) -> Compiled {
     compiled
 }
 
-/// Whether `tokens` are one `CREATE` of a function or procedure whose body is a block
-/// without quotes: `… AS BEGIN …; END`.
+/// Whether `tokens` are one `CREATE` of a function, procedure or task, or one
+/// `ALTER TASK`, whose body is a block without quotes: `… AS BEGIN …; END`.
 fn has_script(tokens: &[Token]) -> bool {
     let words = |tokens: &[Token]| -> Vec<String> {
         let first = tokens.iter().take_while(|t| **t != Token::SemiColon);
@@ -1919,10 +2055,14 @@ fn has_script(tokens: &[Token]) -> bool {
             .collect()
     };
     let head = words(tokens);
-    let creates = head.first().is_some_and(|word| word == "CREATE")
-        && (head.iter().take(6)).any(|word| word == "PROCEDURE" || word == "FUNCTION");
+    let takes_block = match head.first().map(String::as_str) {
+        Some("CREATE") => (head.iter().take(6))
+            .any(|word| matches!(word.as_str(), "PROCEDURE" | "FUNCTION" | "TASK")),
+        Some("ALTER") => head.get(1).is_some_and(|word| word == "TASK"),
+        _ => false,
+    };
     let ends = matches!(tokens.last(), Some(Token::Word(w)) if w.value.eq_ignore_ascii_case("END"));
-    creates
+    takes_block
         && ends
         && (head.windows(2))
             .any(|pair| pair[0] == "AS" && ["BEGIN", "DECLARE"].contains(&pair[1].as_str()))

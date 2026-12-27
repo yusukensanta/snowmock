@@ -18,6 +18,8 @@ pub struct Database {
     pub comment: Option<String>,
     /// `CREATE TRANSIENT DATABASE`: no Fail-safe.
     pub transient: bool,
+    /// `DATA_RETENTION_TIME_IN_DAYS`, when it was set.
+    pub retention_days: Option<u64>,
 }
 
 /// A schema inside a database.
@@ -35,6 +37,8 @@ pub struct Schema {
     pub comment: Option<String>,
     /// `CREATE TRANSIENT SCHEMA`.
     pub transient: bool,
+    /// `DATA_RETENTION_TIME_IN_DAYS`, when it was set.
+    pub retention_days: Option<u64>,
 }
 
 /// The kind of a table, as shown in `SHOW TABLES`.
@@ -195,6 +199,11 @@ pub struct Table {
 pub struct TableSettings {
     /// The clustering key as `SHOW TABLES` has it.
     pub cluster_by: Option<String>,
+    /// The statement wrote the `LINEAR` of [`Self::cluster_by`], which is added
+    /// to a key without it. `GET_DDL` writes it only then. An older version
+    /// kept no answer.
+    #[serde(default)]
+    pub linear_written: bool,
     /// The columns it reads, which can't be dropped.
     pub cluster_columns: Vec<String>,
     /// `SUSPEND RECLUSTER`.

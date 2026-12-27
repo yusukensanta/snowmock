@@ -9,7 +9,7 @@ use snowmock_core::{SfError, Timestamp, Value, VirtualClock};
 
 use crate::{Credentials, RequestedContext, Service};
 
-fn session() -> (Service, String) {
+pub(crate) fn session() -> (Service, String) {
     let clock = VirtualClock::starting_at(Timestamp::from_micros(0));
     let service = Service::new(Arc::new(clock));
     let user = Credentials {
@@ -25,13 +25,13 @@ fn session() -> (Service, String) {
     s
 }
 
-fn run((service, token): &(Service, String), sql: &str) {
+pub(crate) fn run((service, token): &(Service, String), sql: &str) {
     service
         .execute(token, sql)
         .unwrap_or_else(|e| panic!("{sql}: {}", e.error));
 }
 
-fn ddl((service, token): &(Service, String), args: &str) -> Result<String, SfError> {
+pub(crate) fn ddl((service, token): &(Service, String), args: &str) -> Result<String, SfError> {
     let sql = format!("select get_ddl({args})");
     let result = service.execute(token, &sql).map_err(|e| e.error)?;
     match &result.rows[0][0] {
@@ -42,7 +42,7 @@ fn ddl((service, token): &(Service, String), args: &str) -> Result<String, SfErr
 }
 
 #[track_caller]
-fn check(s: &(Service, String), args: &str, want: &str) {
+pub(crate) fn check(s: &(Service, String), args: &str, want: &str) {
     match ddl(s, args) {
         Ok(got) => assert_eq!(got, want, "{args}:\n{got}"),
         Err(e) => panic!("{args}: {e}"),
@@ -145,7 +145,7 @@ fn keys() {
          FOREIGN KEY (C) REFERENCES G1(ID) ON DELETE CASCADE, \
          CONSTRAINT \"fk d\" FOREIGN KEY (D) REFERENCES G1 RELY, \
          UNIQUE (A) RELY COMMENT 'u', CONSTRAINT P PRIMARY KEY (C) NOT ENFORCED RELY, \
-         CONSTRAINT FB FOREIGN KEY (D) REFERENCES G1(ID) DEFERRABLE) CHANGE_TRACKING = TRUE",
+         CONSTRAINT FB FOREIGN KEY (D) REFERENCES G1(ID) DEFERRABLE)",
     );
     check(
         &s,
@@ -414,9 +414,8 @@ fn what_is_refused() {
         ("'sequence', 'nope'", "Sequence 'D.S.NOPE' does not exist"),
         ("'schema', 'd.nope'", "Schema 'D.NOPE' does not exist"),
         ("'database', 'nope'", "Database 'NOPE' does not exist"),
-        ("'stage', 'x'", "Invalid object type: 'STAGE'"),
+        ("'stage', 'x'", "Stage 'D.S.X' does not exist"),
         ("'tables', 'x'", "Invalid object type: 'TABLES'"),
-        ("'function', 'f(int)'", "GET_DDL of a FUNCTION"),
         ("'table', 'a.b.c.d'", "does not exist"),
     ] {
         let err = ddl(&s, args).unwrap_err();
@@ -424,7 +423,82 @@ fn what_is_refused() {
     }
     check(&s, "'table', null", "NULL");
     // What a schema holds and can't be written makes the whole of it refused.
-    run(&s, "create task k as select 1");
+    run(&s, "create tag k");
     let err = ddl(&s, "'schema', 's'").unwrap_err();
-    assert!(err.message.contains("TASK"), "{}", err.message);
+    assert!(err.message.contains("TAG"), "{}", err.message);
+}
+
+/// Recorded on 2026-12-27 (#730): `LINEAR` stays where the statement wrote it.
+#[test]
+fn a_clustering_key_keeps_a_written_linear() {
+    let s = session();
+    for sql in [
+        "create table t1 (a int, b int) cluster by linear (a, b)",
+        "create table t2 (a int, b int)",
+        "alter table t2 cluster by LINEAR(b)",
+        "create table t3 like t1",
+        "create table t4 clone t1",
+        "create table t5 (a int, b int) cluster by (a, b)",
+    ] {
+        run(&s, sql);
+    }
+    let text = |name: &str, cluster: &str| {
+        format!(
+            "create or replace TABLE {name} cluster by {cluster}(\n\tA NUMBER(38,0),\n\tB NUMBER(38,0)\n);"
+        )
+    };
+    for (name, cluster) in [
+        ("T1", "linear (a, b)"),
+        ("T2", "LINEAR(b)"),
+        ("T3", "linear (a, b)"),
+        ("T4", "linear (a, b)"),
+        ("T5", "(a, b)"),
+    ] {
+        check(&s, &format!("'table', '{name}'"), &text(name, cluster));
+    }
+    // The key is replaced by one without the word.
+    run(&s, "alter table t2 cluster by (a)");
+    check(&s, "'table', 't2'", &text("T2", "(a)"));
+    round_trip(&s, "'table', 't1'", &[]);
+}
+
+/// Recorded on 2026-12-27 (#730): there is no text of a stage. One that isn't
+/// there is missing, and one that is there is no type that `GET_DDL` has.
+#[test]
+fn a_stage_has_no_text() {
+    let s = session();
+    run(&s, "create stage sg");
+    for (args, code, state, message) in [
+        (
+            "'stage', 'sg'",
+            "002030",
+            "42601",
+            "Invalid object type: 'STAGE'",
+        ),
+        (
+            "'STAGE', 'd.s.nope'",
+            "002003",
+            "02000",
+            "Stage 'D.S.NOPE' does not exist or not authorized.",
+        ),
+        (
+            "'external table', 'x'",
+            "002030",
+            "42601",
+            "Invalid object type: 'EXTERNAL TABLE'",
+        ),
+    ] {
+        let err = ddl(&s, args).unwrap_err();
+        assert_eq!(
+            (err.code.as_str(), err.sqlstate.as_str()),
+            (code, state),
+            "{args}"
+        );
+        assert!(err.message.ends_with(message), "{args}: {}", err.message);
+    }
+    // A name that is none is missing, not an internal error.
+    for name in ["", "a.b.c.d", "\"x", "d..sg"] {
+        let err = ddl(&s, &format!("'stage', '{name}'")).unwrap_err();
+        assert_eq!(err.code, "002003", "{name}: {err}");
+    }
 }

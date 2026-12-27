@@ -19,8 +19,9 @@ use snowmock_exec::variant::json::{self, Duplicates, Json};
 use snowmock_exec::{Sequences, TableInput};
 use snowmock_sql::{
     EngineExpr, ObjName, Relation, SequenceName, SqlQuery, default_reference,
-    default_session_calls, default_with_session, engine_expr, engine_expr_with_sequences,
-    expr_sequences, is_large, nextval_call, stack_size, string_constant,
+    default_session_calls, default_with_results, default_with_session, engine_expr,
+    engine_expr_with_sequences, expr_sequences, is_large, is_untyped_null, nextval_call,
+    stack_size, string_constant,
 };
 
 use crate::catalog_exec::CatalogExec;
@@ -53,6 +54,62 @@ fn default_type_error(column: &str) -> SfError {
             "SQL compilation error:\nDefault value data type does not match data type for column {column}"
         ),
     )
+}
+
+/// Which of the three timestamp types `ty` is, and its scale.
+fn timestamp(ty: SfType) -> Option<(u8, u8)> {
+    match ty {
+        SfType::TimestampNtz { scale } => Some((0, scale)),
+        SfType::TimestampLtz { scale } => Some((1, scale)),
+        SfType::TimestampTz { scale } => Some((2, scale)),
+        _ => None,
+    }
+}
+
+/// Whether a column of type `column` refuses a DEFAULT of type `default`, also
+/// of a `NULL` of that type (recorded 2026-12-27).
+fn refuses_type(column: SfType, default: SfType) -> bool {
+    let number = matches!(default, SfType::Number { .. } | SfType::Float);
+    match column {
+        SfType::Variant | SfType::Boolean => number,
+        SfType::Number { .. } | SfType::Float => matches!(default, SfType::Varchar { .. }),
+        SfType::Varchar { .. } => number || temporal(default),
+        _ => temporal(column) && !takes_type(column, default),
+    }
+}
+
+/// Whether `column` is of a date, a time or a timestamp type.
+fn temporal(column: SfType) -> bool {
+    matches!(column, SfType::Date | SfType::Time { .. }) || timestamp(column).is_some()
+}
+
+/// Whether a [`temporal`] column of the type `column` takes a DEFAULT of the
+/// type `default` (recorded 2026-12-27, #918 and #971). A string is taken by
+/// none; an untyped `NULL` is described as one of length 0. A date is taken by
+/// all. A time is taken by a date, by a time that is no coarser and by a
+/// timestamp of its scale. A timestamp is taken by a timestamp only: of the
+/// column's own type one that is no finer, a `TIMESTAMP_TZ` in a column without
+/// a zone at any scale, and another timestamp type at the column's scale only.
+fn takes_type(column: SfType, default: SfType) -> bool {
+    match (default, column) {
+        (SfType::Varchar { length }, _) => length == 0,
+        (SfType::Time { scale }, SfType::Time { scale: of_column }) => scale <= of_column,
+        (SfType::Time { scale }, _) => timestamp(column).is_none_or(|(_, of)| scale == of),
+        _ => {
+            let Some((default, of_default)) = timestamp(default) else {
+                return true;
+            };
+            let Some((column, scale)) = timestamp(column) else {
+                return false;
+            };
+            if column == default {
+                of_default <= scale
+            } else {
+                // `TIMESTAMP_TZ` is 2.
+                default == 2 || of_default == scale
+            }
+        }
+    }
 }
 
 impl Sequences for CatalogSequences {
@@ -308,16 +365,23 @@ impl CatalogExec<'_> {
         })
     }
 
-    /// `002262` for a number as the DEFAULT of a `VARIANT` column of `table`, and
-    /// for a string as that of a `TIMESTAMP_TZ` (recorded 2026-12-26). One that the engine can't type here is left to
-    /// fail where it is used.
+    /// `002262` for a DEFAULT of a type that `column` doesn't take
+    /// ([`refuses_type`]). One that the engine can't type here is left to fail
+    /// where it is used.
     pub(crate) fn check_default_type(&self, table: &Table, column: &ColumnDef) -> SfResult<()> {
-        let zoned = matches!(column.ty, SfType::TimestampTz { .. });
         let Some(default) = &column.default else {
             return Ok(());
         };
-        // An untyped NULL is described as a string.
-        if !zoned && column.ty != SfType::Variant || default.eq_ignore_ascii_case("NULL") {
+        let checked = temporal(column.ty)
+            || matches!(
+                column.ty,
+                SfType::Variant
+                    | SfType::Number { .. }
+                    | SfType::Float
+                    | SfType::Boolean
+                    | SfType::Varchar { .. }
+            );
+        if !checked || on_stack(stack_size(default), || is_untyped_null(default))? {
             return Ok(());
         }
         let value = self.value_as(table, column, EngineExpr::sql)?;
@@ -325,14 +389,11 @@ impl CatalogExec<'_> {
         let described = self
             .engine
             .describe(&sql, Vec::new(), self.statement_time());
-        let refused = |ty: SfType| {
-            if zoned {
-                matches!(ty, SfType::Varchar { length } if length > 0)
-            } else {
-                matches!(ty, SfType::Number { .. } | SfType::Float)
-            }
-        };
-        if described.is_ok_and(|columns| columns.first().is_some_and(|c| refused(c.ty))) {
+        if described.is_ok_and(|columns| {
+            columns
+                .first()
+                .is_some_and(|c| refuses_type(column.ty, c.ty))
+        }) {
             return Err(default_type_error(&column.name));
         }
         Ok(())
@@ -509,6 +570,16 @@ impl CatalogExec<'_> {
             None => None,
         };
         let default = answered.as_deref().unwrap_or(default);
+        // `LAST_QUERY_ID` is the writing session's too.
+        let identified = if default.to_ascii_uppercase().contains("LAST_QUERY_ID") {
+            let results = self.results_reader();
+            Some(on_stack(stack, || {
+                default_with_results(default, &results)
+            })??)
+        } else {
+            None
+        };
+        let default = identified.as_deref().unwrap_or(default);
         if !default.to_ascii_uppercase().contains("NEXTVAL") {
             return on_stack(stack, || engine_expr(default).map(form))?;
         }

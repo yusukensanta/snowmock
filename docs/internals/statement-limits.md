@@ -7,6 +7,7 @@ Snowflake [recommends at most 1 MB of text for a statement](https://docs.snowfla
 - `OR` chains (`a = 1 OR a = 2 …`, and pairs `(a = 1 AND b = 1) OR …`) of 1,000 and 10,000 terms work. 50,000 fail with `001796` / `42601`, `SQL compilation error: error line 1 at position 0` and `statement is too large` on the next line. Where the limit is between them, and whether it counts terms or text, isn't recorded.
 - `AND` chains and sums of 1,000 and 5,000 terms work.
 - 5,000 nested brackets, 5,000 `NOT`s and 5,000 levels of `a = 0 OR (a = 1 OR (…))` work.
+- A string literal of 20,000,000 characters in a statement run with `EXECUTE IMMEDIATE` works (#958, 2026-12-27). What happens to a request of that size from a driver isn't recorded.
 
 ## How snowmock does it
 
@@ -40,8 +41,9 @@ A parsed statement is a tree, and the parser, snowmock's own passes and the engi
 | Columns that wildcards read to find these repeats | 1,000,000 | `SNOWMOCK-0001` |
 | Copies of expressions that reading `WITH` queries more than once makes | 1,000,000 | `SNOWMOCK-0001` |
 | Brackets, calls, `CASE`s, `NOT`s and subqueries inside each other | about 50 | `SNOWMOCK-0001` |
+| Size of the request that carries the statement, decompressed (`snowmock-server`) | 64 MB | `SNOWMOCK-0001` |
 
-The last one is the parser's own limit. The process stays alive because of the scan, which has coarser limits:
+The last but one is the parser's own limit. The process stays alive because of the scan, which has coarser limits:
 
 | Counted in the tokens | Value |
 |---|---|
@@ -96,6 +98,7 @@ An `IN` list of 1,000 values or more tests its column through a call that gives 
 - Long sums and casts on casts take time that grows with the cube of their length, so a few hundred terms already take seconds (#342, #893). The limits don't prevent that. A chain of `||` between strings runs as one call (`concat.rs`): `COALESCE(a::VARCHAR, '') || '-' || …` over 200 columns takes under a second in a debug build, also as a `GROUP BY` key. A number, date or other value without a cast to `VARCHAR` divides the chain: 150 parts, every second one a number, still take 12 s.
 - The limits bound the stack, not memory. These can still take a gigabyte or more below them: `WITH` queries that double, `GROUP BY CUBE` over many columns, 62 cross joins of a table of two rows, many `EXISTS` joined by `OR` (950 of them, 45 kB of text: over 3 GB), and `SELECT *` over hundreds of joins (900 joins of a table of three columns: 18 s and 1.5 GB with `USING`, 6 s and 1.1 GB with `ON`).
 - Where the address space is limited (`ulimit -v`), stacks and the allocator's reservations for each thread add up, and the server can end when an allocation finds no room. A statement whose stack finds no room waits up to 10 s for it, a large one in its turn, and then fails with `SNOWMOCK-0500`. A release build with 20 clients at once ran `SELECT 1` and small joins in 2 GB, 300 conditions in 3 GB, and up to 900 casts and `INSERT`s of 5,000 rows in 4 GB. `INSERT`s of 1,000 rows ran in 3.4 GB and failed with `SNOWMOCK-0500` in 3 GB; v0.14.9 ran them in 2.8 GB.
+- A long `INSERT … VALUES` takes time and memory in proportion to its text. With three strings of 100 characters per row, a debug build on 4 cores took 4 s and 0.3 GB for 10,000 rows (3 MB), 11 s and 0.6 GB for 30,000 (9 MB), and 45 s and 1.7 GB for 100,000 (31 MB). Load large data with `PUT` and `COPY INTO`. Up to v0.15.0 a request of more than 2 MB failed with HTTP status 413 (#958). Far past the limit of 64 MB the server answers while the client is still sending: the JDBC driver (4.4.2) shows the error at 70 MB, but a broken connection at 100 MB. The Python, Node.js and Go drivers show the error there too.
 - Where the used memory is limited, as a container's is, the turns keep it in bounds, but nothing stops a statement that needs more than there is. Peaks in containers with a release build, in MB, on a server that had inserted 30,000 rows into another table before. The third column is without the allocator's setting (see 5):
 
   | Clients at once | Container | v0.14.10 | Now | Without the setting |

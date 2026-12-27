@@ -38,6 +38,7 @@ mod printed;
 mod rewrite;
 mod split_to_table;
 pub(crate) mod typed;
+pub(crate) mod unread;
 mod url;
 
 use crate::typing::TypeOf as _;

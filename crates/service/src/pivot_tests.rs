@@ -383,12 +383,6 @@ fn pivot_fails_as_on_snowflake() {
             "42000",
             "invalid identifier 'AMOUNT'",
         ),
-        (
-            sql("(sum(amount) for month in (month))"),
-            "SNOWMOCK-0001",
-            "0A000",
-            "is not supported by snowmock yet",
-        ),
     ];
     let cases: Vec<_> = cases
         .iter()
@@ -698,11 +692,7 @@ fn pivot_over_data_fails_as_on_snowflake() {
         .collect();
     cases[0].3 = "'";
     errors(&s, &cases);
-    for values in [
-        "select parse_json('1')",
-        "select 1.5::float",
-        "select current_timestamp",
-    ] {
+    for values in ["select parse_json('1')", "select array_construct(1)"] {
         let pivot = sql(values);
         errors(
             &s,
@@ -829,4 +819,421 @@ fn pivot_refuses_the_aggregates_that_snowflake_refuses() {
             )],
         );
     }
+}
+
+/// Recorded on 2026-12-27 (#766). Each gives what it gives over no rows where no
+/// row has the value.
+#[test]
+fn pivot_takes_the_other_aggregates_of_one_argument() {
+    let s = session(&[
+        "create table p (id int, m varchar, v number(10,2))",
+        "insert into p values (1,'A',1),(1,'A',3),(1,'A',3),(1,'B',2),(2,'B',null)",
+    ]);
+    let pivot = |source: &str, aggregate: &str| {
+        format!("select * from ({source}) pivot ({aggregate} for m in ('A','B','C')) order by id")
+    };
+    let numbers = "select id, m, v from p";
+    for (aggregate, rows) in [
+        ("approx_count_distinct(v)", ["1 2 1 0", "2 0 0 0"]),
+        ("hll(v)", ["1 2 1 0", "2 0 0 0"]),
+        (
+            "variance_pop(v)",
+            ["1 0.8888888889 0.0000000000 -", "2 - - -"],
+        ),
+        ("variance_samp(v)", ["1 1.3333333333 - -", "2 - - -"]),
+        ("bit_and_agg(v)", ["1 1 2 -", "2 - - -"]),
+        ("bit_or_agg(v)", ["1 3 2 -", "2 - - -"]),
+        ("bit_xor_agg(v)", ["1 1 2 -", "2 - - -"]),
+    ] {
+        check(&s, &pivot(numbers, aggregate), "ID|'A'|'B'|'C'", &rows);
+    }
+    let number = |precision, scale| SfType::Number { precision, scale };
+    for (aggregate, ty) in [
+        ("approx_count_distinct(v)", number(18, 0)),
+        ("hll(v)", number(18, 0)),
+        ("variance_pop(v)", number(38, 10)),
+        ("approx_top_k(v)", SfType::Array),
+    ] {
+        let got = types(&s, &pivot(numbers, aggregate));
+        assert!(got[1..].iter().all(|c| c.0 == ty), "{aggregate}: {got:?}");
+    }
+    // The semi-structured results, as text.
+    let arrays = "select id, m, array_construct(v::int) w from p where v is not null \
+                  union all select id, m, null from p where v is null";
+    for (source, aggregate, rows) in [
+        (
+            numbers,
+            "approx_top_k(v)",
+            ["1|[[3,2]]|[[2,1]]|[]", "2|[]|[]|[]"],
+        ),
+        (
+            numbers,
+            "array_unique_agg(v)",
+            ["1|[1,3]|[2]|[]", "2|[]|[]|[]"],
+        ),
+        (
+            arrays,
+            "array_union_agg(w)",
+            ["1|[1,3]|[2]|[]", "2|[]|[]|[]"],
+        ),
+    ] {
+        let sql = format!(
+            "select id, to_json(\"'A'\"), to_json(\"'B'\"), to_json(\"'C'\") from ({})",
+            pivot(source, aggregate).trim_end_matches(" order by id")
+        ) + " order by id";
+        let result = run(&s, &sql);
+        let got: Vec<String> = result
+            .rows
+            .iter()
+            .map(|row| {
+                let cells: Vec<String> = row.iter().map(shown).collect();
+                cells.join("|").replace(".00", "")
+            })
+            .collect();
+        assert_eq!(got, rows, "{aggregate}");
+    }
+    // `DISTINCT` of the statement's own stays refused: a syntax error there.
+    errors(
+        &s,
+        &[
+            (
+                &pivot(numbers, "array_agg(distinct v)"),
+                "SNOWMOCK-0001",
+                "0A000",
+                "is not supported by snowmock yet",
+            ),
+            (
+                &pivot(numbers, "hash_agg(v)"),
+                "SNOWMOCK-0001",
+                "0A000",
+                "is not supported by snowmock yet",
+            ),
+        ],
+    );
+}
+
+/// The name that `ARRAY_UNIQUE_AGG` is written under for the engine is still
+/// read as an `ARRAY_AGG` by what follows.
+#[test]
+fn array_unique_agg_takes_within_group() {
+    let s = session(&["create table p (v int)", "insert into p values (2),(1),(2)"]);
+    check(
+        &s,
+        "select to_json(array_unique_agg(v) within group (order by v desc)) as a from p",
+        "A",
+        &["[2,1]"],
+    );
+}
+
+/// Recorded on 2026-12-27 (#766): the columns of values that aren't one literal,
+/// and which rows they take.
+#[test]
+fn a_value_is_named_as_snowflake_writes_it() {
+    let s = session(&[
+        "create table p (k int, v int, w int)",
+        "insert into p values (4,100,4),(1,1,2),(100,100,100)",
+    ]);
+    let pivot = |values: &str| {
+        format!("select * from (select k, v, w from p) pivot (sum(w) for k in ({values}))")
+    };
+    for (value, name) in [
+        ("1+3", "1 + 3"),
+        ("2*(1+1)", "2 * (1 + 1)"),
+        ("(1+2)*3", "(1 + 2) * 3"),
+        ("2*3+1", "(2 * 3) + 1"),
+        ("1+2+3", "(1 + 2) + 3"),
+        ("1.50+1", "1.5 + 1"),
+        ("1+-2", "1 + -2"),
+        ("10 - (2 - 1)", "10 - (2 - 1)"),
+        ("5%3", "5 % 3"),
+        ("((2))", "2"),
+        ("(abs(-1))", "ABS(-1)"),
+        ("abs((1+2))", "ABS(1 + 2)"),
+        ("coalesce(null,5)", "COALESCE(null, 5)"),
+        ("coalesce(v, 0) + 1", "(COALESCE(V, 0)) + 1"),
+        ("iff(true,1,2)", "IFF(TRUE, 1, 2)"),
+        ("Mod(5,3)", "MOD(5, 3)"),
+        ("floor(2.5)", "FLOOR(2.5)"),
+        ("'1'::int", "CAST('1' AS NUMBER(38,0))"),
+        ("cast(2 as number(10,2))", "CAST(2 AS NUMBER(10,2))"),
+        ("v*1.50", "V * 1.5"),
+        ("v - -1", "V - -1"),
+    ] {
+        assert_eq!(table(&s, &pivot(value)).0, format!("V|{name}"), "{value}");
+    }
+    // A column is read row by row, and the value's column is numbered where a
+    // grouped one has its name.
+    for (values, names, rows) in [
+        ("w", "V|W", ["1 -", "100 104"]),
+        ("v", "V|V_1", ["1 2", "100 100"]),
+        ("(v)", "V|V_1", ["1 2", "100 100"]),
+        ("k", "V|K", ["1 2", "100 104"]),
+        ("1+3", "V|1 + 3", ["1 -", "100 4"]),
+    ] {
+        check(&s, &(pivot(values) + " order by v"), names, &rows);
+    }
+    let strings = "select * from (select 'a' as m, 1 as x) pivot (sum(x) for m in ('a'||''))";
+    check(&s, strings, "'a' || ''", &["1"]);
+    let strings =
+        "select * from (select 'A' as m, 1 as x) pivot (sum(x) as t for m in (upper('a')))";
+    check(&s, strings, "UPPER('a')_T", &["1"]);
+    errors(
+        &s,
+        &[(&pivot("id"), "000904", "42000", "invalid identifier 'ID'")],
+    );
+    // A form whose name isn't recorded.
+    for value in [
+        "-(1+2) * 2",
+        "1 != 2",
+        "case when true then 1 end",
+        "length(random())",
+    ] {
+        let sql = pivot(value);
+        errors(
+            &s,
+            &[(
+                &sql,
+                "SNOWMOCK-0001",
+                "0A000",
+                "is not supported by snowmock yet",
+            )],
+        );
+    }
+}
+
+/// Brackets around a literal change neither its name nor its rows, and the
+/// alias of the aggregate goes behind an expression, not into its last string.
+#[test]
+fn a_bracketed_literal_is_the_literal() {
+    let s = session(&[
+        "create table p (m varchar, x int)",
+        "insert into p values ('yes', 1)",
+    ]);
+    let pivot = |aggregate: &str, values: &str| {
+        format!("select * from p pivot ({aggregate} for m in ({values}))")
+    };
+    check(&s, &pivot("sum(x)", "((true))"), "TRUE", &["1"]);
+    check(&s, &pivot("sum(x)", "((null))"), "NULL", &["-"]);
+    check(&s, &pivot("sum(x)", "('yes')"), "'yes'", &["1"]);
+    check(&s, &pivot("sum(x) as t", "('yes')"), "'yes_T'", &["1"]);
+    check(
+        &s,
+        &pivot("sum(x) as t", "'ye'||'s'"),
+        "'ye' || 's'_T",
+        &["1"],
+    );
+}
+
+/// Recorded on 2026-12-27 (#766): the columns of `ANY` and of a subquery over
+/// floats, times, timestamps and binary values.
+#[test]
+fn values_of_other_types_from_the_data_are_named_as_recorded() {
+    let s = session(&["alter session set timezone = 'America/Los_Angeles'"]);
+    let pivot = |value: &str, values: &str, aggregate: &str| {
+        run(
+            &s,
+            &format!("create or replace table p as select {value} as k, 1 as v"),
+        );
+        format!("select * from p pivot ({aggregate} for k in ({values}))")
+    };
+    for (value, name) in [
+        ("1.5::float", "1.5"),
+        ("100::float", "100.0"),
+        ("-0.1::float", "-0.1"),
+        ("1e7::float", "1.0E7"),
+        ("9999999::float", "9999999.0"),
+        ("0.001::float", "0.001"),
+        ("0.0009::float", "9.0E-4"),
+        ("1.23456789012345e-7::float", "1.23456789012345E-7"),
+        ("1e20::float", "1.0E20"),
+        ("0::float", "0.0"),
+        ("'nan'::float", "NaN"),
+        ("'inf'::float", "Infinity"),
+        ("'-inf'::float", "-Infinity"),
+        ("'01:02:03'::time", "'01:02:03.000000000'"),
+        ("'23:59:59.123456789'::time", "'23:59:59.123456789'"),
+        ("'01:02:03.1'::time(3)", "'01:02:03.100000000'"),
+        (
+            "'2024-01-02 03:04:05.123456789'::timestamp_ntz",
+            "'2024-01-02 03:04:05.123456789Z'",
+        ),
+        (
+            "'1969-12-31 23:59:59.5'::timestamp_ntz",
+            "'1969-12-31 23:59:59.500000000Z'",
+        ),
+        (
+            "'2024-07-02 03:04:05.5'::timestamp_ltz",
+            "'2024-07-02 10:04:05.500000000Z'",
+        ),
+        (
+            "'2024-01-02 03:04:05 -02:30'::timestamp_tz",
+            "'2024-01-02 05:34:05.000000000Ztz=1290'",
+        ),
+        ("to_binary('00ff', 'hex')", "X'00FF'"),
+        ("to_binary('', 'hex')", "X''"),
+    ] {
+        // The value takes its own row again.
+        for values in ["any", "select k from p"] {
+            let sql = pivot(value, values, "sum(v)");
+            check(&s, &sql, name, &["1"]);
+        }
+    }
+    for (value, name) in [
+        ("'01:02:03'::time", "'01:02:03.000000000_T'"),
+        ("to_binary('41', 'hex')", "X'41'_T"),
+        ("1.5::float", "1.5_T"),
+    ] {
+        check(&s, &pivot(value, "any", "sum(v) as t"), name, &["1"]);
+    }
+    // In their order, `NaN` last.
+    run(
+        &s,
+        "create or replace table p as select column1::float as k, 1 as v \
+         from values ('nan'), ('inf'), ('1.5'), ('-inf'), ('-0.1')",
+    );
+    check(
+        &s,
+        "select * from p pivot (sum(v) for k in (any order by k))",
+        "-Infinity|-0.1|1.5|Infinity|NaN",
+        &["1 1 1 1 1"],
+    );
+}
+
+/// What is put back for a value takes its own rows again, whatever the session
+/// reads texts as, and values that are one in a comparison are one column.
+#[test]
+fn a_value_from_the_data_is_one_column_that_takes_its_rows() {
+    let s = session(&[
+        "alter session set time_input_format = 'HH24:MI'",
+        "alter session set timestamp_input_format = 'DD/MM/YYYY HH24:MI'",
+        "alter session set date_input_format = 'DD/MM/YYYY'",
+    ]);
+    let pivot = |rows: &str, values: &str| {
+        run(&s, &format!("create or replace table p as {rows}"));
+        table(
+            &s,
+            &format!("select * from p pivot (count(v) for k in ({values}))"),
+        )
+    };
+    for value in [
+        "time_from_parts(1, 2, 3)",
+        "timestamp_ntz_from_parts(2024, 1, 2, 3, 4, 5)",
+        "timestamp_ltz_from_parts(2024, 1, 2, 3, 4, 5)",
+        "timestamp_tz_from_parts(2024, 1, 2, 3, 4, 5, 0, 'Asia/Tokyo')",
+        "date_from_parts(2024, 1, 2)",
+    ] {
+        let got = pivot(&format!("select {value} as k, 1 as v"), "any");
+        assert_eq!(got.1, ["1"], "{value}");
+    }
+    // The texts below are read as ISO again.
+    run(&s, "alter session unset timestamp_input_format");
+    for values in ["any", "select k from p"] {
+        let nan = "select column1::float as k, 1 as v from values ('nan'), ('nan')";
+        assert_eq!(pivot(nan, values), ("NaN".into(), vec!["2".into()]));
+        // A subquery that isn't DISTINCT names the column by the first zero, as
+        // recorded. `ANY` sees 0.0 in the engine (pivot.md).
+        let first = if values == "any" { "0.0" } else { "-0.0" };
+        for (rows, name, count) in [
+            ("('-0')", first, "1"),
+            ("('-0'), ('0'), ('0')", first, "3"),
+            ("('0'), ('-0'), ('0')", "0.0", "3"),
+        ] {
+            let zeros = format!("select column1::float as k, 1 as v from values {rows}");
+            let got = pivot(&zeros, values);
+            assert_eq!(got, (name.into(), vec![count.into()]), "{values} {rows}");
+        }
+        let instant = "select column1::timestamp_tz as k, 1 as v from values \
+             ('2024-01-01 00:00:00 +0000'), ('2024-01-01 01:00:00 +0100'), \
+             ('2024-01-01 00:00:00 +0000')";
+        assert_eq!(pivot(instant, values).1, ["3"], "{values}");
+    }
+}
+
+/// `-0.0` and `0.0` are one value however they are compared, as recorded for
+/// `CASE`, `DECODE` and `IN`; the column of a `PIVOT` takes the rows of both.
+/// Snowflake's `ANY ORDER BY k` can give `NULL` there instead (pivot.md).
+#[test]
+fn both_zeros_of_a_float_are_one_value() {
+    let s = session(&[
+        "create table p (k float, v int)",
+        "insert into p select column1::float, column2 from values ('0', 1), ('-0', 2)",
+        "create table negative (k float, v int)",
+        "insert into negative select '-0'::float, 4",
+    ]);
+    for values in [
+        "0",
+        "0::float",
+        "'-0'::float",
+        "any",
+        "select k from p",
+        "select '-0'::float",
+    ] {
+        for (source, sum) in [("p", "3"), ("negative", "4")] {
+            let sql = format!("select * from {source} pivot (sum(v) for k in ({values}))");
+            // A subquery over `p` gives nothing for the row of `negative` but its zero.
+            assert_eq!(table(&s, &sql).1, [sum], "{sql}");
+        }
+    }
+    // A value that is a column, `-0.0` in one row.
+    run(&s, "create table c (k float, z float, v int)");
+    run(
+        &s,
+        "insert into c select column1::float, column2::float, column3 \
+         from values ('0', '-0', 1), ('-0', '0', 2)",
+    );
+    check(
+        &s,
+        "select * from (select k, z, v from c) pivot (sum(v) for k in (z))",
+        "Z|Z_1",
+        &["Float(0.0) 3"],
+    );
+    // A simple `CASE` compares so too.
+    for (condition, sum) in [
+        ("case k when 0 then v end", "3"),
+        ("case k when 0::float then v end", "3"),
+        ("case k when '-0'::float then v end", "3"),
+        ("case 0::float when k then v end", "3"),
+        ("case k when z then v end", "3"),
+        ("decode(k, 0::float, v)", "3"),
+        // A string beside a `FLOAT` is one.
+        ("case k when '-0' then v end", "3"),
+        ("case '-0' when k then v end", "3"),
+    ] {
+        let sql = format!("select sum({condition})::int from c");
+        assert_eq!(table(&s, &sql).1, [sum], "{condition}");
+    }
+    // What can't be compared is refused as before.
+    let sql = "select case k when current_date then 1 end from c".to_string();
+    let refused = s.0.execute(&s.1, &sql).map(|_| ()).unwrap_err().error;
+    let same = "select case when k = current_date then 1 end from c";
+    let compared = s.0.execute(&s.1, same).map(|_| ()).unwrap_err().error;
+    assert_eq!(refused.code, compared.code, "{refused}");
+}
+
+/// Recorded on 2026-12-27 (#766): the values come in the order of their first
+/// row, when the source is sorted so.
+#[test]
+fn any_is_ordered_by_another_column() {
+    let s = session(&[
+        "create table p (k varchar, o int, t int, v int)",
+        "insert into p values ('d', 1, 1, 1), ('b', null, 1, 1), ('c', 3, 1, 1), \
+         ('a', 2, 1, 1), ('e', 9, 1, 1), ('e', null, 1, 1)",
+    ]);
+    for (order, names) in [
+        ("o", "'d'|'a'|'c'|'e'|'b'"),
+        ("o desc", "'b'|'e'|'c'|'a'|'d'"),
+        ("o nulls first", "'b'|'e'|'d'|'a'|'c'"),
+        ("o desc nulls last", "'e'|'c'|'a'|'d'|'b'"),
+        ("t, o desc", "'b'|'e'|'c'|'a'|'d'"),
+        ("o, k", "'d'|'a'|'c'|'e'|'b'"),
+        ("v, k desc", "'e'|'d'|'c'|'b'|'a'"),
+    ] {
+        let sql = format!("select * from p pivot (sum(v) for k in (any order by {order}))");
+        assert_eq!(table(&s, &sql).0, format!("O|T|{names}"), "{order}");
+    }
+    let sql = "select * from p pivot (sum(v) for k in (any order by nope))".to_string();
+    errors(
+        &s,
+        &[(&sql, "000904", "42000", "invalid identifier 'NOPE'")],
+    );
 }

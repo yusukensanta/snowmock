@@ -165,6 +165,7 @@ impl Function {
                     ty: *ty,
                     value,
                     first: None,
+                    element: None,
                 };
                 (name.clone(), variable)
             });

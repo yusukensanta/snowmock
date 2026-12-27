@@ -109,9 +109,7 @@ null::timestamp_tz::varchar => - VARCHAR[LOB]
 null::timestamp_tz::date => - DATE[SB4]
 coalesce(null::timestamp_tz, '2024-01-02 03:04:05.123456789 +0530'::timestamp_tz) => 2024-01-02 03:04:05.123 +0530 TIMESTAMP_TZ(9)[SB16]
 '2024-01-02 03:04:05.123456789 +0530'::timestamp_tz || 'x' => 2024-01-02 03:04:05.123 +0530x VARCHAR(134217728)[LOB]
-snowmock: ERR SNOWMOCK-0001
 convert_timezone('UTC', '2024-01-01 14:00:00'::timestamp_ltz) || '' => 2024-01-01 22:00:00.000 Z VARCHAR(134217728)[LOB]
-snowmock: ERR SNOWMOCK-0001
 '2024-07-02 03:04:05'::timestamp_ntz::timestamp_tz => 2024-07-02 03:04:05.000 -0700 TIMESTAMP_TZ(9)[SB16]
 '2024-07-02 03:04:05'::timestamp_tz => 2024-07-02 03:04:05.000 -0700 TIMESTAMP_TZ(9)[SB16]
 '2024-07-02'::date::timestamp_tz => 2024-07-02 00:00:00.000 -0700 TIMESTAMP_TZ(9)[SB16]
@@ -141,7 +139,6 @@ try_to_timestamp_tz('2024-07-02 03:04:05', 'YYYY-MM-DD HH24:MI:SS') => 2024-07-0
 '2020-01-01'::date between '2020-01-01 07:59:59 +0000'::timestamp_tz and '2020-01-01 08:00:01 +0000'::timestamp_tz => true BOOLEAN[SB1]
 '2020-01-01'::date in ('2020-01-01 08:00:00 +0000'::timestamp_tz, null) => true BOOLEAN[SB1]
 nullif('2020-01-01'::date, '2020-01-01 08:00:00 +0000'::timestamp_tz) => - DATE[SB4]
-snowmock: ERR SNOWMOCK-0001
 '2020-01-01 10:00:00'::timestamp_ntz = '2020-01-01 18:00:00 +0000'::timestamp_tz => true BOOLEAN[SB1]
 '2020-01-01 10:00:00'::timestamp_ltz = '2020-01-01 18:00:00 +0000'::timestamp_tz => true BOOLEAN[SB1]
 '2020-01-01 10:00:00' = '2020-01-01 18:00:00 +0000'::timestamp_tz => true BOOLEAN[SB1]

@@ -279,7 +279,14 @@ macro_rules! recorded {
 
 recorded! {
     lateral_correlated_from
+    aggregate_names
+    alias_column_list_wildcard
+    cte_column_list_wildcard
+    default_kinds
     mixed_conditionals
+    lag_lead_mixed_defaults
+    mixed_types_in_conditionals
+    timestamp_tz_nullif
     whole_types
     refused_forms
     counting_types trim_syntax variant_path_lengths window_sums
@@ -330,6 +337,7 @@ recorded! {
     recursive_types
     numbers
     object_construct_star
+    default_last_query_id
     positional_columns
     qualified_in_subquery
     rename_column
@@ -340,6 +348,7 @@ recorded! {
     set_operation_names
     sums
     syntax_refused
+    system_typeof
     timestamp_tz_columns
     scalar_subqueries
     star_arguments
@@ -350,6 +359,7 @@ recorded! {
     using_key_types
     using_shared_columns
     using_shadowed_names
+    values_one_row_subquery
     values_types
     view_forms
     unique_keys
@@ -357,6 +367,7 @@ recorded! {
     update_casts
     update_from
     view_aliases
+    temporary_views
     view_sequences
     views
     windows_subqueries_and_joins
@@ -437,4 +448,49 @@ fn a_top_in_a_recursive_term_is_refused() {
                select * from r";
     let error = svc.execute(&token, sql).unwrap_err().error;
     assert_eq!(error.code, "SNOWMOCK-0001", "{error}");
+}
+
+/// A branch that no row takes doesn't fail, and `NULLIF` evaluates a number once
+/// (#942).
+#[test]
+fn conditionals_of_numbers_and_booleans_evaluate_only_what_they_need() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        1_798_200_000_000_000,
+    ))));
+    let token = svc
+        .login(
+            &Credentials {
+                account: None,
+                user: Some("recorded".into()),
+            },
+            &RequestedContext::default(),
+        )
+        .unwrap()
+        .session_token;
+    let run = |sql: &str| match svc.execute(&token, sql) {
+        Ok(out) => answer(sql, &out),
+        Err(e) => format!("ERR {} {}", e.error.code, e.error.message),
+    };
+    run("create database d");
+    run("create table d.public.t (b boolean, tm time)");
+    run("insert into d.public.t select true, '01:02:03'");
+    for sql in [
+        "select coalesce(b, 'abc', false) a from d.public.t",
+        "select coalesce(b, null, 'abc') a from d.public.t",
+    ] {
+        assert_eq!(run(sql), r#"[{"A":true}]"#, "{sql}");
+    }
+    for sql in [
+        "select iff(false, 'abc', tm)::varchar a from d.public.t",
+        "select coalesce(tm, 'abc')::varchar a from d.public.t",
+    ] {
+        assert_eq!(run(sql), r#"[{"A":"01:02:03"}]"#, "{sql}");
+    }
+    // 1 is TRUE, so the only results are 0 and NULL.
+    let sql = "select count_if(x = 1) a from (select nullif(uniform(0, 1, random()), true) x \
+               from table(generator(rowcount => 200)))";
+    assert_eq!(run(sql), r#"[{"A":0}]"#);
+    let sql = "select nullif(nullif(nullif(5::number(10,2), false), false), false)::varchar a, \
+               nullif(0, false) b, nullif(1, null::boolean) c";
+    assert_eq!(run(sql), r#"[{"A":"5.00","B":null,"C":1}]"#);
 }

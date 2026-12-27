@@ -162,6 +162,25 @@ impl Tables {
             .ok_or_else(|| does_not_exist("Schema", &format!("{database}.{name}")))?;
         self.store.create_database(found, CreateMode::IfNotExists)?;
         self.store.create_schema(schema, CreateMode::IfNotExists)?;
+        self.refresh_retention(inner, database, name)
+    }
+
+    /// The copies of a schema and its database here have the retention time
+    /// that those have now: a table without its own goes by it.
+    fn refresh_retention(
+        &self,
+        inner: &dyn MetadataStore,
+        database: &str,
+        schema: &str,
+    ) -> SfResult<()> {
+        if let Some(found) = inner.database(database)? {
+            self.store
+                .set_retention(database, None, found.retention_days)?;
+        }
+        if let Some(found) = inner.schema(database, schema)? {
+            self.store
+                .set_retention(database, Some(schema), found.retention_days)?;
+        }
         Ok(())
     }
 
@@ -228,6 +247,7 @@ impl Tables {
         if let Some(table) = self.store.table(name.0, name.1, name.2)? {
             self.leave(&table)?;
         }
+        self.refresh_retention(inner, name.0, name.1)?;
         self.store.drop_table(name.0, name.1, name.2, at)
     }
 

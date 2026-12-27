@@ -1,0 +1,30 @@
+> CREATE TABLE ~d (n INT, q VARCHAR DEFAULT LAST_QUERY_ID())
+ok
+
+> INSERT INTO ~d (n) VALUES (1), (2)
+[{"#rows inserted":2}]
+
+> INSERT INTO ~d (n, q) VALUES (3, DEFAULT)
+[{"#rows inserted":1}]
+
+> SELECT n, q = LAST_QUERY_ID(-3) AS of_the_create, q = LAST_QUERY_ID(-2) AS of_the_insert FROM ~d ORDER BY n
+[{"N":1,"OF_THE_CREATE":true,"OF_THE_INSERT":false},{"N":2,"OF_THE_CREATE":true,"OF_THE_INSERT":false},{"N":3,"OF_THE_CREATE":false,"OF_THE_INSERT":true}]
+
+> CREATE TABLE ~e (n INT, q VARCHAR DEFAULT LAST_QUERY_ID(-2), f INT DEFAULT LENGTH(LAST_QUERY_ID()))
+ok
+
+> SELECT 1
+[{"1":1}]
+
+> SELECT 2
+[{"2":2}]
+
+> INSERT INTO ~e (n) VALUES (1)
+[{"#rows inserted":1}]
+
+> SELECT n, q = LAST_QUERY_ID(-3) AS two_back, f FROM ~e
+[{"F":36,"N":1,"TWO_BACK":true}]
+
+> ALTER TABLE ~e ADD COLUMN z VARCHAR DEFAULT LAST_QUERY_ID()
+ERR 2263 22000 SQL compilation error:
+Invalid column default expression [LAST_QUERY_ID()]

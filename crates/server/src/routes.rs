@@ -9,8 +9,9 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
 use axum::extract::{Path, Query, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
@@ -38,8 +39,23 @@ fn parse_body<T: for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, SfError> 
         .map_err(|e| SfError::new("390201", "08001", format!("Malformed request body: {e}")))
 }
 
+/// Why the body of a statement couldn't be read.
+fn unread(rejection: &BytesRejection) -> SfError {
+    if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return SfError::not_supported(format!(
+            "a statement whose request has more than {} MB (load large data with PUT and COPY INTO)",
+            crate::MAX_STATEMENT_BODY / (1024 * 1024)
+        ));
+    }
+    SfError::new(
+        "390201",
+        "08001",
+        format!("Malformed request body: {rejection}"),
+    )
+}
+
 /// Reads the session token from `Authorization: Snowflake Token="…"`.
-fn session_token(headers: &HeaderMap) -> Result<&str, SfError> {
+pub(crate) fn session_token(headers: &HeaderMap) -> Result<&str, SfError> {
     headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -127,10 +143,14 @@ pub(crate) async fn query(
     Query(_query): Query<QueryQuery>,
     client: Client,
     headers: HeaderMap,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let token = match session_token(&headers) {
         Ok(t) => t,
+        Err(e) => return error_response(client, &e, None),
+    };
+    let body = match body.map_err(|e| unread(&e)) {
+        Ok(b) => b,
         Err(e) => return error_response(client, &e, None),
     };
     let req: QueryRequest = match parse_body(&body) {
@@ -260,6 +280,30 @@ pub(crate) async fn query_status(
         json!({ "queries": queries, "sqlState": sql_state }),
     ))
     .into_response()
+}
+
+/// `GET /queries/{id}/result`: the result of an earlier statement, which a
+/// driver fetches by its id. It is answered like the statement was.
+pub(crate) async fn query_result(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    client: Client,
+    headers: HeaderMap,
+) -> Response {
+    let token = match session_token(&headers) {
+        Ok(token) => token.to_string(),
+        Err(e) => return error_response(client, &e, None),
+    };
+    // It waits while a statement of the session runs.
+    let service = state.service.clone();
+    match tokio::task::spawn_blocking(move || service.result(&token, &id)).await {
+        Ok(Ok(out)) => Json(Envelope::ok(wire::query_response(&out, client))).into_response(),
+        Ok(Err(e)) => error_response(client, &e.error, e.query_id),
+        Err(e) => {
+            let error = SfError::internal(format!("result task failed: {e}"));
+            error_response(client, &error, None)
+        }
+    }
 }
 
 /// `POST /session/heartbeat`

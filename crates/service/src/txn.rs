@@ -457,6 +457,14 @@ impl MetadataStore for Recording<'_> {
     fn set_comment(&self, database: &str, schema: Option<&str>, comment: &str) -> SfResult<bool> {
         self.inner.set_comment(database, schema, comment)
     }
+    fn set_retention(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+        days: Option<u64>,
+    ) -> SfResult<bool> {
+        self.inner.set_retention(database, schema, days)
+    }
 
     fn drop_schema(&self, database: &str, name: &str) -> SfResult<bool> {
         let _writes = Writes::hold()?;
@@ -504,6 +512,10 @@ impl MetadataStore for Recording<'_> {
     ) -> SfResult<bool> {
         let _writes = Writes::hold()?;
         let table = (database, schema, name);
+        // The name is the temporary view's.
+        if self.temporary.has_view(self.inner, table)? {
+            return Ok(false);
+        }
         Ok(self.temporary.tables.drop(self.inner, table, at)?
             || self.inner.drop_table(database, schema, name, at)?)
     }
@@ -534,6 +546,14 @@ impl MetadataStore for Recording<'_> {
         }
     }
     fn table(&self, database: &str, schema: &str, name: &str) -> SfResult<Option<Table>> {
+        // A temporary view hides a table of its name from every statement
+        // (recorded). The lists of tables still have it.
+        if self
+            .temporary
+            .has_view(self.inner, (database, schema, name))?
+        {
+            return Ok(None);
+        }
         self.at((database, schema, name))?
             .table(database, schema, name)
     }
@@ -547,7 +567,16 @@ impl MetadataStore for Recording<'_> {
     }
     fn hidden_table(&self, database: &str, schema: &str, name: &str) -> SfResult<Option<Table>> {
         let table = (database, schema, name);
+        if self.temporary.has_view(self.inner, table)? {
+            return self.inner.table(database, schema, name);
+        }
         self.temporary.tables.hidden_table(self.inner, table)
+    }
+    fn hidden_objects(&self, kind: &str, database: &str) -> SfResult<Vec<CatalogObject>> {
+        self.temporary.hidden(self.inner, kind, database)
+    }
+    fn permanent_object(&self, key: &ObjectKey) -> SfResult<Option<CatalogObject>> {
+        self.inner.object(key)
     }
     fn update_table(&self, old_name: (&str, &str, &str), table: Table) -> SfResult<()> {
         let _writes = Writes::hold()?;

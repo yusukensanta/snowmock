@@ -1,0 +1,25 @@
+> create table ~n as select '2024-01-02 00:00:00 -0800'::timestamp_tz(3) midnight, '2024-01-02 08:00:00 +0000'::timestamp_tz(3) utc, '2024-01-02 00:00:00 +0530'::timestamp_tz(3) east, '2024-01-02'::date d, '2024-01-02 00:00:00'::timestamp_ntz(6) ntz, '2024-01-02 00:00:00'::timestamp_ltz(9) ltz, '2024-01-02 00:00:00'::varchar(20) s
+ok
+
+> select (nullif(midnight,d))::varchar x01, (nullif(d,midnight))::varchar x02, (nullif(midnight,ntz))::varchar x03, (nullif(ntz,midnight))::varchar x04, (nullif(midnight,ltz))::varchar x05, (nullif(ltz,midnight))::varchar x06, (nullif(midnight,s))::varchar x07, (nullif(s,midnight))::varchar x08, (nullif(utc,d))::varchar x09, (nullif(d,utc))::varchar x10, (nullif(utc,ntz))::varchar x11, (nullif(ntz,utc))::varchar x12, (nullif(utc,ltz))::varchar x13, (nullif(ltz,utc))::varchar x14, (nullif(utc,s))::varchar x15, (nullif(s,utc))::varchar x16 from ~n
+[{"X01":null,"X02":null,"X03":null,"X04":null,"X05":null,"X06":null,"X07":null,"X08":null,"X09":null,"X10":null,"X11":null,"X12":null,"X13":null,"X14":null,"X15":null,"X16":null}]
+
+> select (nullif(east,d))::varchar x01, (nullif(d,east))::varchar x02, (nullif(east,ntz))::varchar x03, (nullif(ntz,east))::varchar x04, (nullif(east,ltz))::varchar x05, (nullif(ltz,east))::varchar x06, (nullif(east,s))::varchar x07, (nullif(s,east))::varchar x08 from ~n
+[{"X01":"2024-01-02 00:00:00.000 +0530","X02":"2024-01-02","X03":"2024-01-02 00:00:00.000 +0530","X04":"2024-01-02 00:00:00.000","X05":"2024-01-02 00:00:00.000 +0530","X06":"2024-01-02 00:00:00.000 -0800","X07":"2024-01-02 00:00:00.000 +0530","X08":"2024-01-02 00:00:00"}]
+
+> select (nullif(midnight,utc))::varchar x01, (nullif(midnight,east))::varchar x02, (nullif(midnight,null))::varchar x03, (nullif(midnight,'2024-01-02'))::varchar x04, (nullif('2024-01-02',midnight))::varchar x05 from ~n
+[{"X01":null,"X02":"2024-01-02 00:00:00.000 -0800","X03":"2024-01-02 00:00:00.000 -0800","X04":null,"X05":null}]
+
+> create table ~r as select nullif(east,d) a, nullif(d,east) b, nullif(ntz,east) c, nullif(ltz,east) e, nullif(east,ltz) f from ~n
+ok
+
+> describe table ~r
+A TIMESTAMP_TZ(3) null
+B DATE null
+C TIMESTAMP_NTZ(6) null
+E TIMESTAMP_LTZ(9) null
+F TIMESTAMP_TZ(3) null
+
+> select nullif(midnight,1) a from ~n
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter '1' of type [NUMBER(1,0)] into expected type [TIMESTAMP_TZ(3)]
