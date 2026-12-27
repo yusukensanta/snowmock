@@ -61,8 +61,7 @@ pub fn view_comments(definition: &str) -> SfResult<Vec<Option<String>>> {
 ///
 /// # Errors
 /// `001003` / `42000` when the query does not parse, `SNOWMOCK-0001` for a
-/// clause or a type snowmock doesn't model and for a query that is too deep;
-/// `001810` and `001816` for a cast to a length that there isn't.
+/// clause snowmock doesn't model and for a query that is too deep.
 pub fn view_definition(definition: &str) -> SfResult<ViewDefinition> {
     let (columns, text) = generic::view_parts(definition)?;
     let columns = columns.into_iter().map(|(name, _)| name).collect();
@@ -79,7 +78,6 @@ pub fn view_definition(definition: &str) -> SfResult<ViewDefinition> {
     };
     // A clause that the engine would drop is refused in a view's query too (#354).
     crate::ignored::check(&query)?;
-    crate::types::check_casts(&query)?;
     crate::qualify::check(&query, &text)?;
     crate::check_functions(&query)?;
     select::reject_sign_stacks(&query)?;

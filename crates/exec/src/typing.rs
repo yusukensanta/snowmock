@@ -6,12 +6,16 @@
 //! time with the cube of its length (#868). A call of fixed-point arithmetic
 //! says its type itself, so it is read from there.
 //!
-//! And whether a type is one of a `BINARY` ([`IsBytes`]).
+//! And whether a type is one of a `BINARY` ([`IsBytes`]), and which types a
+//! statement can't name ([`Refused`]).
 
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, FieldRef};
 use datafusion::common::ExprSchema;
-use datafusion::error::Result;
+use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::planner::TypePlanner;
+use datafusion::logical_expr::sqlparser::ast;
 use datafusion::logical_expr::{Expr, ExprSchemable};
+use snowmock_core::SfError;
 
 use crate::arith;
 
@@ -39,6 +43,23 @@ pub(crate) trait IsBytes {
 impl IsBytes for DataType {
     fn is_bytes(&self) -> bool {
         matches!(self, Self::Binary | Self::LargeBinary | Self::BinaryView)
+    }
+}
+
+/// Refuses the type `UUID`, wherever the engine reads its name. It would hold one
+/// as 16 bytes, which are to be a timestamp (ADR 0016), and make one of a
+/// `BINARY`, which Snowflake doesn't (recorded 2026-12-27).
+#[derive(Debug)]
+pub(crate) struct Refused;
+
+impl TypePlanner for Refused {
+    fn plan_type_field(&self, sql_type: &ast::DataType) -> Result<Option<FieldRef>> {
+        match sql_type {
+            ast::DataType::Uuid => Err(DataFusionError::External(Box::new(
+                SfError::not_supported("the type UUID"),
+            ))),
+            _ => Ok(None),
+        }
     }
 }
 

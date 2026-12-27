@@ -1000,6 +1000,7 @@ fn context(
     let builder = SessionStateBuilder::new()
         .with_config(parser_config().with_extension(arguments))
         .with_expr_planners(planners)
+        .with_type_planner(Arc::new(typing::Refused))
         .with_default_features();
     let state = analyzer_rules(builder, time)
         .with_optimizer_rules(optimizer_rules(&time.time_zone))

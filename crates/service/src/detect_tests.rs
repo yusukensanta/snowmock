@@ -481,14 +481,22 @@ fn a_cast_to_uuid_is_refused() {
         assert_eq!(e.code, "SNOWMOCK-0001", "{sql}: {}", e.message);
         assert!(e.message.contains("the type UUID"), "{sql}: {}", e.message);
     }
-    // Also in what a view or a function has stored.
+    // Also in what is stored, and where a cast is written for the statement.
     for sql in [
-        format!("create view w as select hex_encode({bytes}::uuid) h"),
-        format!("create function f() returns varchar as $$hex_encode({bytes}::uuid)$$"),
+        &format!("create view w as select hex_encode({bytes}::uuid) h"),
+        &format!("create function f() returns varchar as $$hex_encode({bytes}::uuid)$$"),
+        "create function t(a binary) returns table (z uuid) as $$select a$$",
+        &format!("create table df (i int, n int default octet_length({bytes}::uuid))"),
     ] {
-        rows(&s, &sql).unwrap();
+        rows(&s, sql).unwrap();
     }
-    for sql in ["select * from w", "select f()"] {
+    for sql in [
+        "select * from w",
+        "select f()",
+        &format!("select octet_length(z) from table(t({bytes}))"),
+        "insert into df (i) values (1)",
+        &format!("select transform([{bytes}], a uuid -> md5(a))"),
+    ] {
         let e = rows(&s, sql).unwrap_err();
         assert!(e.message.contains("the type UUID"), "{sql}: {}", e.message);
     }
