@@ -17,6 +17,15 @@ Everything here was recorded on 2026-12-26, unless a point says otherwise. Docum
 - `snowmock-service` (`results.rs`) notes the id of each statement in its session, and keeps a copy of its result in memory, with the user and the time. When all are over 256 MiB, the oldest go.
 - Once a query's binds and variables are filled in, `snowmock-sql` (`results.rs`) replaces a call of `LAST_QUERY_ID` by the id and a `TABLE(RESULT_SCAN(…))` by the name of a table. The service makes that table from the copy, as it does for a view of the [information schema](information-schema.md), and it lives until the statement ends.
 
+## A driver's way to a result
+
+The connectors can fetch a result by its id without running a statement. What they ask was read in the Python connector 4.8.1, and seen on the wire with 5.4.0, whose HTTP client is compiled. **Snowflake's own answers to these requests are not recorded**; snowmock answers what the connectors read.
+
+- `GET /queries/{id}/result` has the columns, the rows and the id of the statement, with the session's settings as they are now, such as its `TIMEZONE`. Both connectors use it for `cursor.query_result(id)`, and 5.x also for `get_results_from_sfqid(id)`. A statement that failed gives its own error while its session is open, and `000711` afterwards; an unknown id is `000709`. `LAST_QUERY_ID` stays as it was.
+- `GET /monitoring/queries/{id}` gives the status; 5.x writes two slashes before the id. It serves `get_query_status`, and 4.x asks it before it reads a result with `RESULT_SCAN` for `get_results_from_sfqid`.
+
+`execute_async` sends the statement with `asyncExec` and needs nothing else.
+
 ## Asynchronous statements
 
 A driver sends a statement with `asyncExec`, takes its id, asks `GET /monitoring/queries/{id}` until it has ended, and reads the result with `RESULT_SCAN`. `collect_nowait`, `block=False`, `to_pandas_batches` and `to_local_iterator` of Snowpark do that. snowmock runs the statement before it answers the request, so the status is `SUCCESS` or `FAILED_WITH_ERROR` from the first time it is asked, for the statements of the same user; an unknown id has none.
@@ -24,8 +33,10 @@ A driver sends a statement with `asyncExec`, takes its id, asks `GET /monitoring
 ## Differences
 
 - **A statement sent asynchronously** has run when the request is answered: it is never `RUNNING`, can't be cancelled, and one that fails raises its error when it is sent, where on Snowflake it raises when the result is read. The status of a statement of a session that was closed is known only while its result is kept, and its error is then `000711`, not the statement's own.
-- **Results over 64 MiB**, and older ones when all are over 256 MiB, can't be read (`SNOWMOCK-0001`). They are lost when the server stops.
+- **Results over 64 MiB**, and older ones when all are over 256 MiB, can't be read (`SNOWMOCK-0001`; `RESULT_SCAN` of another session's is `000709`). They are lost when the server stops.
 - **The result of a `PUT` or a `GET`** can't be read: the driver makes it, and doesn't send it.
+- **Fetching a result by its id** waits while a statement of the same session runs.
+- **Multi-statement requests** aren't supported, so neither is the list of their results at `/queries/{id}/result`.
 - **Another user's query** is `000709` here. What Snowflake answers wasn't recorded.
 - **`$1`, `$2`, …** name columns by their place here as over any table, view, subquery or `VALUES` list, not only over staged files (`staged.rs`, #702; recorded 2026-12-26 and 2026-12-27, over `RESULT_SCAN` and beside `*` too, `positional_columns.txt`): the n-th column of the one source that has one, `002028` where several do, `000904` where none does. A column list after an alias or a CTE's name hides them without a qualifier; a view's doesn't. Over a join with `USING` or `NATURAL` an unqualified one is `SNOWMOCK-0001`, where Snowflake counts the columns that `*` shows, and so is one over a source whose columns snowmock can't list. A quoted `"$1"` in a query with no unquoted `$n` is only the column of that name (Snowflake takes the first column when none has it; snowmock gives `000904`). Snowflake also counts positions in a quoted `"$1"` when another source has a first column (`002028`), which snowmock does only next to an unquoted `$n`.
 - **`LAST_QUERY_ID`** can be NULL in a new session, so its column can be NULL. Snowflake says that it can't, and returns NULL.
