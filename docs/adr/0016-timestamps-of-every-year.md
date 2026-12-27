@@ -1,6 +1,6 @@
 # ADR 0016: Timestamps are 16 bytes of nanoseconds, so that every year fits
 
-Status: proposed (2026-12-27), waiting for the maintainer's decision (#973)
+Status: accepted (2026-12-27); the steps start after the release of 0.15.0 (#973)
 
 ## Context
 
@@ -100,7 +100,7 @@ Counted on `main` at 42521bd, lines that match and files that have them:
 
 Less has to change than the counts suggest. The arithmetic on dates, zones and formats uses 128 bits already (`date_trunc::local`, `ltz::from_wall`, `detect::timestamp`), and so do `Value`, `civil::timestamp_text` and `snowmock-protocol`. What is narrow is the way in and out of the columns, and the casts that are left to the engine.
 
-## Recommendation
+## Decision
 
 **Option B**, with files that keep today's format wherever they can.
 
