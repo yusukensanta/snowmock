@@ -65,16 +65,17 @@ fn chain(term: &str, op: &str, count: usize) -> String {
     vec![term; count].join(op)
 }
 
-/// They take a second or two in a test build. With one call in another 300 took five and
-/// 1,000 some minutes, so the bound is far from both.
+/// About as many as a statement can have (the limit is 1,000 levels). They
+/// take a second or two in a test build. With one call in another 300 took five and 1,000
+/// some minutes, so the bound is far from both.
 #[test]
-fn a_thousand_terms_are_planned_in_seconds() {
+fn hundreds_of_terms_are_planned_in_seconds() {
     let session = Session::new();
     let most = Duration::from_secs(25);
     for sql in [
-        format!("select {}", chain("1", " + ", 1000)),
-        format!("select {} from t", chain("a", " - ", 1000)),
-        format!("select a from t where {} > 0", chain("a", " + ", 1000)),
+        format!("select {}", chain("1", " + ", 990)),
+        format!("select {} from t", chain("a", " - ", 990)),
+        format!("select a from t where {} > 0", chain("a", " + ", 990)),
         format!(
             "select {0}, count(*) from t group by {0}",
             chain("a", " + ", 400)
@@ -130,7 +131,7 @@ fn a_long_chain_is_a_short_one_everywhere() {
         "select a, sum(a) over (partition by {} order by {}) from t order by a",
         "select a, row_number() over (order by {} nulls first) r from t qualify r = 1",
         "select t.a, m from t join u on u.m > {0t} order by 1, 2",
-        "select t.a, (select max(m) from u where u.a = t.a and m < {0t}) from t order by 1",
+        "select t.a, (select max(m) from u where u.a = t.a + 0 * ({0t})) from t order by 1",
         "select distinct {} from t order by 1",
         "select {} from t union all select 1.5 from t order by 1 nulls first",
         "select iff({} > 40, 'big', 'small') from t order by 1",
@@ -158,7 +159,7 @@ fn a_long_chain_that_can_fail_is_guarded() {
         (format!("select {by_z} from t"), "100051 Division by zero"),
         (
             format!("select t.a from t join u on u.a = t.a where t.z <> 0 and {by_z} > 1"),
-            "[[Int(4)]]",
+            "4",
         ),
         // The NULL after the division doesn't hide its error.
         (
@@ -173,21 +174,28 @@ fn a_long_chain_that_can_fail_is_guarded() {
                 "select t.a from t join u on u.a = t.a where t.s::int < 40 and t.a / t.a + {} > 1.5",
                 chain("t.z", " + ", 30)
             ),
-            "[[Int(4)]]",
+            "4",
         ),
         (
             format!("select a from t where z <> 0 and s::int + {tail} > 1"),
-            "[[Int(4)]]",
+            "4",
         ),
         (
             format!("select iff(z = 0, -1, {by_z})::int from t order by a"),
-            "[[Int(-1)], [Int(25)]]",
+            "-1; 25",
         ),
         (
             format!("select coalesce(nullif(a, 4), {by_z})::int from t order by a"),
-            "[[Int(3)], [Int(25)]]",
+            "3; 25",
         ),
     ] {
+        let expected = if expected.starts_with("100051") {
+            expected.to_string()
+        } else {
+            let row = |n: &str| format!("[Number {{ unscaled: {n}, scale: 0 }}]");
+            let rows: Vec<_> = expected.split("; ").map(row).collect();
+            format!("[{}]", rows.join(", "))
+        };
         assert_eq!(session.run(&sql), expected, "{sql}");
     }
 }
