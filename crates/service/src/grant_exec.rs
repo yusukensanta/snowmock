@@ -126,22 +126,13 @@ fn grant_type_name(ty: GrantType) -> &'static str {
     }
 }
 
-/// The catalog kind of the objects that `ALL` of a type are: functions and
-/// procedures too, which future grants don't have yet.
-fn all_kind(ty: GrantType) -> SfResult<&'static str> {
-    match ty {
-        GrantType::Other(t) if t.signature => Ok(t.storage_name()),
-        _ => future_kind(ty),
-    }
-}
-
 /// The catalog kind future objects of a type will have.
 fn future_kind(ty: GrantType) -> SfResult<&'static str> {
     match ty {
         GrantType::Database => Err(syntax("DATABASES can't be in a database or schema")),
         GrantType::Schema => Ok(SCHEMA),
         GrantType::Table => Ok(TABLE),
-        GrantType::Other(t) if t.scope == Scope::Schema && !t.signature => Ok(t.storage_name()),
+        GrantType::Other(t) if t.scope == Scope::Schema => Ok(t.storage_name()),
         GrantType::Other(t) => Err(SfError::not_supported(format!(
             "grants on all or future {}",
             t.plural.unwrap_or(t.name)
@@ -588,7 +579,7 @@ impl CatalogExec<'_> {
         let grantee = self.grantee(&statement.who, who)?;
         let bulk = matches!(on, Target::All { .. });
         if let Target::All { ty, .. } = on {
-            check_privileges(all_kind(*ty)?, privileges)?;
+            check_privileges(future_kind(*ty)?, privileges)?;
         }
         let grants = self.store.grants()?;
         // Per target, the privileges to grant or revoke on it.
@@ -724,6 +715,17 @@ impl CatalogExec<'_> {
                 ..
             } => Ok(vec![self.securable(*ty, name, signature, "GRANT")?]),
             Target::Future { ty, within } => {
+                // Data metric and external functions are stored as functions,
+                // and a rule for them would reach every function.
+                if let GrantType::Other(t) = ty
+                    && t.signature
+                    && t.stored_as.is_some()
+                {
+                    return Err(SfError::not_supported(format!(
+                        "grants on future {}",
+                        t.plural.unwrap_or(t.name)
+                    )));
+                }
                 let kind = future_kind(*ty)?;
                 let (database, schema) = self.within(within, "GRANT")?;
                 if kind == SCHEMA && schema.is_some() {
@@ -745,7 +747,7 @@ impl CatalogExec<'_> {
 
     /// Every object of a type that a database or schema holds now.
     fn all_in(&self, ty: GrantType, within: &Within) -> SfResult<Vec<Resolved>> {
-        let kind = all_kind(ty)?;
+        let kind = future_kind(ty)?;
         let (database, schema) = self.within(within, "GRANT")?;
         let (db, sc) = (Some(database.as_str()), schema.as_deref());
         match ty {
@@ -2736,7 +2738,6 @@ mod tests {
             "grant ownership on role sysadmin to role r",
             "grant ownership on future tables in schema public to role r",
             "grant monitor on role r2 to role r",
-            "grant select on future functions in schema db.public to role r",
             "grant select on t to user tester",
         ] {
             assert_eq!(f.fails(sql).code, "SNOWMOCK-0001", "{sql}");
