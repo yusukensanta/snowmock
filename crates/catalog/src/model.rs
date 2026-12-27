@@ -18,6 +18,8 @@ pub struct Database {
     pub comment: Option<String>,
     /// `CREATE TRANSIENT DATABASE`: no Fail-safe.
     pub transient: bool,
+    /// `DATA_RETENTION_TIME_IN_DAYS`, when it was set.
+    pub retention_days: Option<u64>,
 }
 
 /// A schema inside a database.
@@ -35,6 +37,8 @@ pub struct Schema {
     pub comment: Option<String>,
     /// `CREATE TRANSIENT SCHEMA`.
     pub transient: bool,
+    /// `DATA_RETENTION_TIME_IN_DAYS`, when it was set.
+    pub retention_days: Option<u64>,
 }
 
 /// The kind of a table, as shown in `SHOW TABLES`.

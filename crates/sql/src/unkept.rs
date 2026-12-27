@@ -204,7 +204,8 @@ pub(crate) fn database(stmt: &Statement) -> SfResult<()> {
         // Refused where the statement is compiled.
         clone: _,
         comment: _,
-        data_retention_time_in_days,
+        // Kept.
+        data_retention_time_in_days: _,
         location,
         managed_location,
         max_data_extension_time_in_days,
@@ -227,11 +228,6 @@ pub(crate) fn database(stmt: &Statement) -> SfResult<()> {
     refuse(
         "CREATE DATABASE",
         &[
-            // One day is what every database has here.
-            (
-                "DATA_RETENTION_TIME_IN_DAYS",
-                data_retention_time_in_days.is_some_and(|days| days != 1),
-            ),
             ("LOCATION", location.is_some() || managed_location.is_some()),
             (
                 "MAX_DATA_EXTENSION_TIME_IN_DAYS",

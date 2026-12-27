@@ -554,6 +554,7 @@ mod tests {
             owner: "R".into(),
             comment: None,
             transient: false,
+            retention_days: None,
         };
         store.create_database(db, CreateMode::Fail).unwrap();
         let schema = Schema {
@@ -563,6 +564,7 @@ mod tests {
             owner: "R".into(),
             comment: None,
             transient: false,
+            retention_days: None,
         };
         store.create_schema(schema, CreateMode::Fail).unwrap();
         let mut properties: BTreeMap<String, String> = props

@@ -467,7 +467,8 @@ impl StatementKind {
             }
             Compiled::AlterTable { .. }
             | Compiled::AlterObject { .. }
-            | Compiled::CommentContainer { .. } => Self::AlterOther,
+            | Compiled::CommentContainer { .. }
+            | Compiled::SetRetention { .. } => Self::AlterOther,
             Compiled::Drop { .. } | Compiled::DropObject { .. } => Self::Drop,
             Compiled::UndropObject { .. }
             | Compiled::UndropTable(_)

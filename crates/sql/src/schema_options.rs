@@ -1,8 +1,8 @@
 //! The options of a `CREATE SCHEMA` which the parser does not read: they are
 //! taken off the text here, and the rest compiles as usual. `TRANSIENT` and
-//! `COMMENT = '…'` are kept, and `GET_DDL` writes both.
-//! `DATA_RETENTION_TIME_IN_DAYS = 1` says what is so anyway; another number and
-//! `WITH MANAGED ACCESS` are not kept, so they are refused.
+//! `COMMENT = '…'` are kept, and `GET_DDL` writes both, and so is
+//! `DATA_RETENTION_TIME_IN_DAYS = n`. `WITH MANAGED ACCESS` is not kept, so it
+//! is refused.
 
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
@@ -12,6 +12,7 @@ pub(crate) struct SchemaOptions {
     pub(crate) rest: String,
     pub(crate) transient: bool,
     pub(crate) comment: Option<String>,
+    pub(crate) retention_days: Option<u64>,
     /// The first option that snowmock can't keep.
     pub(crate) unkept: Option<&'static str>,
 }
@@ -48,6 +49,7 @@ pub(crate) fn take(sql: &str) -> Option<SchemaOptions> {
     }
     let mut comment = None;
     let mut unkept = None;
+    let mut retention_days = None;
     let mut depth = 0_usize;
     while place < at.len() {
         match &tokens[at[place]] {
@@ -73,13 +75,13 @@ pub(crate) fn take(sql: &str) -> Option<SchemaOptions> {
             continue;
         }
         if depth == 0
+            && retention_days.is_none()
             && is(place, "DATA_RETENTION_TIME_IN_DAYS")
             && at.get(place + 1).map(|i| &tokens[*i]) == Some(&Token::Eq)
             && let Some(Token::Number(days, _)) = at.get(place + 2).map(|i| &tokens[*i])
+            && let Ok(days) = days.parse()
         {
-            if days != "1" {
-                unkept = unkept.or(Some("DATA_RETENTION_TIME_IN_DAYS"));
-            }
+            retention_days = Some(days);
             taken.extend_from_slice(&at[place..place + 3]);
             place += 3;
             continue;
@@ -103,6 +105,7 @@ pub(crate) fn take(sql: &str) -> Option<SchemaOptions> {
         rest: rest.collect(),
         transient,
         comment,
+        retention_days,
         unkept,
     })
 }

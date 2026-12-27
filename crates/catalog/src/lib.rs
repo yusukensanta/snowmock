@@ -16,6 +16,7 @@ pub mod object;
 pub mod object_types;
 pub mod parameters;
 pub mod partition;
+pub mod retention;
 pub mod routine;
 pub mod sequence;
 pub mod show;
@@ -43,6 +44,7 @@ mod conformance {
     use snowmock_core::{SfType, Timestamp};
 
     use super::*;
+    use crate::retention;
 
     fn db(name: &str) -> Database {
         Database {
@@ -51,6 +53,7 @@ mod conformance {
             owner: "SYSADMIN".into(),
             comment: None,
             transient: false,
+            retention_days: None,
         }
     }
 
@@ -62,6 +65,7 @@ mod conformance {
             owner: "SYSADMIN".into(),
             comment: Some("raw data".into()),
             transient: true,
+            retention_days: None,
         }
     }
 
@@ -126,6 +130,42 @@ mod conformance {
         partitions(store);
         loads(store);
         grants(store);
+        retention_times(store);
+    }
+
+    /// A database and a schema keep their retention time, also while they are
+    /// dropped, and a table without one of its own has theirs.
+    fn retention_times(store: &dyn MetadataStore) {
+        store.create_database(db("RT"), CreateMode::Fail).unwrap();
+        store
+            .create_schema(schema("RT", "S"), CreateMode::Fail)
+            .unwrap();
+        assert!(store.set_retention("RT", None, Some(5)).unwrap());
+        assert!(!store.set_retention("RT", Some("NONE"), Some(5)).unwrap());
+        let days = || {
+            let database = store.database("RT").unwrap().unwrap().retention_days;
+            let schema = store.schema("RT", "S").unwrap().unwrap().retention_days;
+            (database, schema)
+        };
+        assert_eq!(days(), (Some(5), None));
+        let mut t = table("RT", "S", "T");
+        t.settings.retention_days = None;
+        store.create_table(t.clone(), CreateMode::Fail).unwrap();
+        let of_t = || retention::of_table(store, &t).unwrap();
+        // The schema of these tests is transient: one day at most.
+        assert_eq!(of_t(), 1);
+        assert!(store.set_retention("RT", Some("S"), Some(0)).unwrap());
+        assert_eq!(of_t(), 0);
+        store.drop_database("RT").unwrap();
+        store.undrop_database("RT").unwrap();
+        assert_eq!(days(), (Some(5), Some(0)));
+        // With no days it is not kept.
+        store
+            .drop_table("RT", "S", "T", Timestamp::from_micros(2))
+            .unwrap();
+        assert_eq!(store.dropped_on("RT", "S", "T").unwrap(), None);
+        assert!(store.set_retention("RT", Some("S"), None).unwrap());
+        assert_eq!(days(), (Some(5), None));
     }
 
     fn databases(store: &dyn MetadataStore) {
@@ -1300,9 +1340,11 @@ mod conformance {
         )
         .unwrap();
         drop(old);
-        for _ in 0..2 {
+        for days in [None, Some(3)] {
             let store = SqliteStore::open(&path).unwrap();
             assert_eq!(store.table("D", "S", "T").unwrap().unwrap().changed, None);
+            assert_eq!(store.database("D").unwrap().unwrap().retention_days, days);
+            store.set_retention("D", None, Some(3)).unwrap();
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

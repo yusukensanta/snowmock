@@ -13,6 +13,7 @@ use crate::constraint::{ConstraintKind, TableName, is_alive};
 use crate::model::{ColumnDef, Database, Schema, Table};
 use crate::object::CatalogObject;
 use crate::object_types::{ObjectType, Scope};
+use crate::retention;
 use crate::store::MetadataStore;
 use crate::{information_schema, routine, typed};
 
@@ -284,9 +285,9 @@ pub fn show_databases(
                 yn(current.database == Some(d.name.as_str())),
                 Value::text(""),
                 Value::text(&d.owner),
-                Value::text(d.comment.unwrap_or_default()),
+                Value::text(d.comment.as_deref().unwrap_or_default()),
                 Value::text(if d.transient { "TRANSIENT" } else { "" }),
-                Value::text(RETENTION),
+                Value::text(retention::of_database(&d).to_string()),
                 Value::text("STANDARD"),
                 Value::text("ROLE"),
                 Value::Null,
@@ -312,6 +313,7 @@ pub fn schema_of_views(db: &Database) -> Schema {
         owner: String::new(),
         comment: Some("Views describing the contents of schemas in this database".to_string()),
         transient: false,
+        retention_days: None,
     }
 }
 
@@ -330,15 +332,19 @@ pub fn show_schemas(
         if database.is_some_and(|d| d != db.name) {
             continue;
         }
-        let mut in_db = store.schemas(Some(&db.name))?;
-        in_db.push(schema_of_views(&db));
-        in_db.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut in_db: Vec<(String, Schema)> = store
+            .schemas(Some(&db.name))?
+            .into_iter()
+            .map(|s| (retention::of_schema(Some(&db), &s).to_string(), s))
+            .collect();
+        in_db.push((RETENTION.to_string(), schema_of_views(&db)));
+        in_db.sort_by(|a, b| a.1.name.cmp(&b.1.name));
         schemas.extend(in_db);
     }
     let rows = filter
-        .apply(schemas, |s: &Schema| &s.name)
+        .apply(schemas, |(_, s): &(String, Schema)| &s.name)
         .into_iter()
-        .map(|s| {
+        .map(|(days, s)| {
             let is_current = current.database == Some(s.database.as_str())
                 && current.schema == Some(s.name.as_str());
             vec![
@@ -350,7 +356,7 @@ pub fn show_schemas(
                 Value::text(&s.owner),
                 Value::text(s.comment.unwrap_or_default()),
                 Value::text(if s.transient { "TRANSIENT" } else { "" }),
-                Value::text(RETENTION),
+                Value::text(days),
                 Value::text(if s.owner.is_empty() { "" } else { "ROLE" }),
                 // The three classification_profile columns (no classification),
                 // then object_visibility.
@@ -396,16 +402,12 @@ pub fn show_tables(
                 Value::text(&t.database),
                 Value::text(&t.schema),
                 Value::text(t.kind.as_show_kind()),
-                Value::text(t.comment.unwrap_or_default()),
+                Value::text(t.comment.as_deref().unwrap_or_default()),
                 Value::text(t.settings.cluster_by.as_deref().unwrap_or_default()),
                 total(|p| p.row_count),
                 total(|p| p.bytes),
                 Value::text(&t.owner),
-                Value::text(
-                    t.settings
-                        .retention_days
-                        .map_or_else(|| RETENTION.to_string(), |days| days.to_string()),
-                ),
+                Value::text(retention::of_table(store, &t)?.to_string()),
                 Value::text(
                     if t.settings.cluster_by.is_some() && !t.settings.recluster_suspended {
                         "ON"

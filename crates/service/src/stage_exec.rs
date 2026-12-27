@@ -3215,7 +3215,8 @@ pub(crate) fn transaction(
         | Compiled::UndropSchema(_)
         | Compiled::UndropDatabase(_)
         | Compiled::Truncate { .. }
-        | Compiled::CommentContainer { .. } => {
+        | Compiled::CommentContainer { .. }
+        | Compiled::SetRetention { .. } => {
             // With `AUTOCOMMIT` off it isn't recorded, so there it commits.
             let kept = txn.is_open()
                 && crate::autocommit(exec.session_parameters)

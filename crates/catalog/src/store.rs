@@ -65,6 +65,15 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     /// there is none.
     fn set_comment(&self, database: &str, schema: Option<&str>, comment: &str) -> SfResult<bool>;
 
+    /// Sets `DATA_RETENTION_TIME_IN_DAYS` of a database, or of its schema
+    /// `schema`; `None` unsets it. False when there is none.
+    fn set_retention(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+        days: Option<u64>,
+    ) -> SfResult<bool>;
+
     /// Creates a table. Errors with 002003 if the schema does not exist.
     fn create_table(&self, table: Table, mode: CreateMode) -> SfResult<Created>;
     /// Creates a table that has `parts` from the start, unless it exists and
