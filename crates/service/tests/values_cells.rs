@@ -341,7 +341,7 @@ fn a_float_beside_a_decimal_in_other_statements() {
         let sql = format!("select a from (select 1.5 a union all select {value}::float)");
         assert!(svc.execute(&token, &sql).is_ok(), "{sql}");
     }
-    // A branch groups its NUMBERs as they are: as `FLOAT`s, these two would
+    // A branch groups its numbers as they are: as `FLOAT`s, these two would
     // be one.
     run(&svc, &token, "create table big (n number(38,0))");
     let two = "insert into big values (12345678901234567), (12345678901234568)";
