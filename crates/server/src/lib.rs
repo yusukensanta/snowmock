@@ -308,7 +308,8 @@ mod tests {
         let other = login(&app).await;
         let mut ids = Vec::new();
         for text in ["select 7 as n", "select 1/0"] {
-            let res = sql(&app, &token, text).await;
+            let body = Some(json!({"sqlText": text}));
+            let res = call(&app, "/queries/v1/query-request", Some(&token), body).await;
             ids.push(res["data"]["queryId"].as_str().unwrap().to_string());
         }
         let res = get_json(&app, &format!("/queries/{}/result", ids[0]), &other).await;
