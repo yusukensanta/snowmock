@@ -62,7 +62,14 @@ Partitions are never edited, so these statements are copy-on-write: each writes 
 
 On Ctrl-C and SIGTERM the server takes no more requests and waits for the open statements, up to `--shutdown-wait` seconds (8, less than the 10 s after which `docker stop` kills a container). It counts them itself (`open.rs` in `snowmock-server`), since a statement runs on when its client has gone. Those that take longer are cut off, and the log has their number and the word that each starts with, not their text, which can hold credentials.
 
-A statement that is cut off has changed nothing. It writes its partition files first, each under a new name, and then lists them in the metadata store in one SQLite transaction. Until that is committed no table has them. 198 `INSERT`s, `INSERT OVERWRITE`s, `UPDATE`s, `DELETE`s and `CREATE TABLE … AS`, cut off at random moments, left each table as it was before the statement or as it is after it (2026-12-27, #342); 66 of them had written files already. Statements that already ended stay, as each one is committed by itself outside a transaction.
+An `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE` or `CREATE TABLE … AS` that is cut off has changed nothing in its table. It writes its partition files first, each under a new name, and then lists them in the metadata store in one SQLite transaction. Until that is committed no table has them. 198 of these statements but `MERGE`, cut off at random moments, left each table as it was before the statement or as it is after it (2026-12-27, #342); 66 of them had written files already. The data directory could be read each time.
+
+Statements that write in several steps can be half done, as after `kill -9` (#1070, #1071):
+
+- `COPY INTO <table>` commits the rows and then the load history. If it is cut off between the two, the same `COPY` loads the files again. An `INSERT OVERWRITE` commits its rows and then clears the history.
+- An `INSERT` into several tables commits each table by itself, and a `CLONE` of a database or schema each object.
+- `COPY INTO <location>` stores one file after the other, and a `PUT` over an existing file its bytes before their size and digest.
+- Each statement of a script or procedure is committed by itself. The same holds for an open transaction: it is lost when the server stops, and what it changed stays ([transactions](transactions.md)).
 
 ## A table that changes its name while a statement runs
 

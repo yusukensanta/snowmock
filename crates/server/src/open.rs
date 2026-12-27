@@ -43,12 +43,7 @@ impl Open {
     /// Counts the statement `sql` as open for as long as the result is kept. Move it to
     /// the thread that runs the statement.
     pub(crate) fn statement(&self, sql: &str) -> Statement {
-        let word = sql
-            .trim_start()
-            .split(|c: char| !c.is_ascii_alphabetic())
-            .next()
-            .filter(|word| !word.is_empty())
-            .map_or_else(|| "?".to_string(), str::to_ascii_uppercase);
+        let word = first_word(sql).to_ascii_uppercase();
         let mut statements = self.lock();
         statements.last += 1;
         let number = statements.last;
@@ -73,6 +68,26 @@ impl Open {
     }
 }
 
+/// The first word of `sql` after comments and brackets, `?` if there is none.
+fn first_word(mut sql: &str) -> &str {
+    loop {
+        sql = sql.trim_start_matches(|c: char| c.is_whitespace() || c == '(');
+        let after = if sql.starts_with("--") || sql.starts_with("//") {
+            sql.split_once('\n')
+        } else if sql.starts_with("/*") {
+            sql.split_once("*/")
+        } else {
+            let end = sql.find(|c: char| !c.is_ascii_alphabetic());
+            let word = &sql[..end.unwrap_or(sql.len())];
+            return if word.is_empty() { "?" } else { word };
+        };
+        let Some((_, after)) = after else {
+            return "?";
+        };
+        sql = after;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,9 +101,21 @@ mod tests {
         drop(insert);
         assert_eq!(open.words(), ["SELECT"]);
         drop(select);
-        assert!(open.words().is_empty());
-        let other = open.statement("(select 1)");
-        assert_eq!(open.words(), ["?"]);
-        drop(other);
+        assert_eq!(open.words(), [""; 0]);
+    }
+
+    #[test]
+    fn a_word_comes_after_comments_and_brackets() {
+        for (sql, word) in [
+            ("/* {\"app\": \"dbt\"} */ select 1", "select"),
+            ("-- insert\n// update\n merge into t", "merge"),
+            ("((select 1) union all select 2)", "select"),
+            ("/* never closed", "?"),
+            ("-- only a comment", "?"),
+            ("$1", "?"),
+            ("", "?"),
+        ] {
+            assert_eq!(first_word(sql), word, "{sql}");
+        }
     }
 }

@@ -38,7 +38,9 @@ pub struct Config {
     pub log_format: LogFormat,
 
     /// Seconds to wait for open statements on Ctrl-C or SIGTERM. Those that run longer
-    /// are cut off: their changes are lost, as if they had not run.
+    /// are cut off. An `INSERT`, `UPDATE`, `DELETE` or `MERGE` on one table then changed
+    /// nothing; one that writes in several steps, such as a script, `COPY INTO` or a
+    /// `CLONE` of a database, can be half done.
     #[arg(long, env = "SNOWMOCK_SHUTDOWN_WAIT", default_value_t = 8)]
     pub shutdown_wait: u64,
 

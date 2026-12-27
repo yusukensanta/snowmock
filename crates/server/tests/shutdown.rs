@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -46,6 +46,11 @@ impl Drop for Server {
 }
 
 fn post(port: u16, path: &str, token: &str, body: &Value) -> std::io::Result<Value> {
+    read(sent(port, path, token, body)?)
+}
+
+/// Sends the request, and doesn't wait for the answer.
+fn sent(port: u16, path: &str, token: &str, body: &Value) -> std::io::Result<TcpStream> {
     let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))?;
     stream.set_read_timeout(Some(Duration::from_secs(120)))?;
     let body = body.to_string();
@@ -55,6 +60,10 @@ fn post(port: u16, path: &str, token: &str, body: &Value) -> std::io::Result<Val
          Authorization: Snowflake Token=\"{token}\"\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     )?;
+    Ok(stream)
+}
+
+fn read(mut stream: TcpStream) -> std::io::Result<Value> {
     let mut answer = String::new();
     stream.read_to_string(&mut answer)?;
     let (_, body) = answer.split_once("\r\n\r\n").ok_or_else(cut_off)?;
@@ -65,10 +74,7 @@ fn cut_off() -> std::io::Error {
     std::io::ErrorKind::UnexpectedEof.into()
 }
 
-fn query(port: u16, token: &str, sql: &str) -> std::io::Result<Value> {
-    let path = "/queries/v1/query-request?requestId=1";
-    post(port, path, token, &json!({ "sqlText": sql }))
-}
+const QUERY: &str = "/queries/v1/query-request?requestId=1";
 
 impl Server {
     fn start(directory: Option<&Path>, wait: u64) -> Self {
@@ -106,15 +112,14 @@ impl Server {
 
     /// The rows of `sql`, which has to succeed.
     fn run(&self, sql: &str) -> Value {
-        let mut answer = query(self.port, &self.token, sql).unwrap();
+        let mut answer = read(self.send(sql)).unwrap();
         assert_eq!(answer["success"], json!(true), "{sql}: {answer}");
         answer["data"]["rowset"].take()
     }
 
-    /// Sends `sql` from a thread of its own.
-    fn send(&self, sql: &str) -> JoinHandle<std::io::Result<Value>> {
-        let (port, token, sql) = (self.port, self.token.clone(), sql.to_string());
-        thread::spawn(move || query(port, &token, &sql))
+    /// Sends `sql`, and doesn't wait for the answer.
+    fn send(&self, sql: &str) -> TcpStream {
+        sent(self.port, QUERY, &self.token, &json!({ "sqlText": sql })).unwrap()
     }
 
     /// Sends SIGTERM and waits for the end. The time that took, and the log.
@@ -146,12 +151,13 @@ fn an_idle_server_stops_at_once() {
 fn a_statement_that_ends_in_time_is_answered() {
     let server = Server::start(None, 60);
     let answer = server.send(
-        "select count(*) from (select seq4() n from table(generator(rowcount => 3000))) a, \
-         (select seq4() n from table(generator(rowcount => 3000))) b where a.n + b.n > 10",
+        "select count(*) from (select seq4() n from table(generator(rowcount => 4000))) a, \
+         (select seq4() n from table(generator(rowcount => 4000))) b where a.n + b.n > 10",
     );
-    thread::sleep(Duration::from_millis(100));
+    // The server has taken the connection by then. The statement takes seconds.
+    thread::sleep(Duration::from_millis(500));
     let (_, log) = server.stop();
-    let answer = answer.join().unwrap().unwrap();
+    let answer = read(answer).unwrap();
     assert_eq!(answer["success"], json!(true), "{answer}");
     assert_eq!(log, "");
 }
@@ -161,32 +167,44 @@ fn a_statement_that_ends_in_time_is_answered() {
 fn a_statement_that_takes_longer_is_cut_off() {
     for client_waits in [true, false] {
         let server = Server::start(None, 1);
-        let answer = if client_waits {
-            Some(server.send(SLOW))
-        } else {
-            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, server.port)).unwrap();
-            let body = json!({ "sqlText": SLOW }).to_string();
-            write!(
-                stream,
-                "POST /queries/v1/query-request?requestId=1 HTTP/1.1\r\nHost: localhost\r\n\
-                 Content-Type: application/json\r\nAuthorization: Snowflake Token=\"{}\"\r\n\
-                 Content-Length: {}\r\n\r\n{body}",
-                server.token,
-                body.len()
-            )
-            .unwrap();
-            thread::sleep(Duration::from_millis(500));
-            None
-        };
-        thread::sleep(Duration::from_millis(500));
+        let answer = server.send(SLOW);
+        thread::sleep(Duration::from_secs(1));
+        let answer = client_waits.then_some(answer);
         let (took, log) = server.stop();
         assert!(took >= Duration::from_secs(1), "{took:?}");
         assert!(took < Duration::from_secs(10), "{took:?}");
         assert!(log.contains("statements cut off"), "{log}");
         assert!(log.contains("SELECT"), "{log}");
         if let Some(answer) = answer {
-            assert!(answer.join().unwrap().is_err());
+            assert!(read(answer).is_err());
         }
+    }
+}
+
+/// A session's transaction is undone when it is closed, also if the client doesn't wait.
+#[test]
+fn the_rollback_of_a_closed_session_ends() {
+    const TABLES: usize = 60;
+    let directory = Directory::new("rollback");
+    let server = Server::start(Some(&directory.0), 60);
+    server.run("create database d");
+    for table in 0..TABLES {
+        server.run(&format!("create table d.public.t{table} (n int)"));
+    }
+    server.run("begin");
+    for table in 0..TABLES {
+        server.run(&format!("insert into d.public.t{table} values (1)"));
+    }
+    let path = "/session?delete=true";
+    let closing = sent(server.port, path, &server.token, &json!({})).unwrap();
+    // The server has taken the request by then, and the client goes away.
+    thread::sleep(Duration::from_millis(50));
+    drop(closing);
+    server.stop();
+    let server = Server::start(Some(&directory.0), 60);
+    for table in 0..TABLES {
+        let rows = server.run(&format!("select count(*) from d.public.t{table}"));
+        assert_eq!(rows[0][0], json!("0"), "t{table}");
     }
 }
 
@@ -223,8 +241,13 @@ fn a_write_that_is_cut_off_is_there_wholly_or_not_at_all() {
         assert_eq!(of(4), 50 * of(0));
         [of(0), of(1), of(2)]
     };
+    let files = || {
+        let files = std::fs::read_dir(directory.0.join("partitions")).unwrap();
+        files.count()
+    };
     let mut before = state(&start());
-    let (mut undone, mut done) = (0, 0);
+    // The rounds that were undone after the statement had written files.
+    let mut in_the_middle = 0;
     let rounds = 12;
     for round in 0..rounds {
         let is_insert = round % 2 == 0;
@@ -234,10 +257,11 @@ fn a_write_that_is_cut_off_is_there_wholly_or_not_at_all() {
             (update, update_takes)
         };
         let server = start();
+        let files_before = files();
         let answer = server.send(sql);
         thread::sleep(takes * (round + 1) / rounds);
         server.stop();
-        let answered = answer.join().unwrap().is_ok();
+        let answered = read(answer).is_ok();
         let now = state(&start());
         let after = if is_insert {
             [before[0] + ROWS, before[1].min(0), before[2]]
@@ -246,14 +270,16 @@ fn a_write_that_is_cut_off_is_there_wholly_or_not_at_all() {
         };
         if now == before {
             assert!(!answered, "round {round}: it was answered and is gone");
-            undone += 1;
+            in_the_middle += usize::from(files() > files_before);
         } else {
             assert_eq!(now, after, "round {round}, before {before:?}");
-            done += 1;
         }
         before = now;
     }
-    assert!(undone > 0, "{undone} undone, {done} done: none was cut off");
+    assert!(
+        in_the_middle > 0,
+        "none was cut off in the middle of a write"
+    );
     // It can be written to as before.
     let server = start();
     server.run(update);

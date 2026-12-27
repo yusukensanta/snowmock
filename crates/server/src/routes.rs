@@ -349,7 +349,13 @@ pub(crate) async fn session(
     };
     // It waits for a running statement, and removes files.
     let service = state.service.clone();
-    let closed = tokio::task::spawn_blocking(move || service.close(&token)).await;
+    // Its open transaction is undone.
+    let open = state.open.statement("ROLLBACK");
+    let closed = tokio::task::spawn_blocking(move || {
+        let _open = open;
+        service.close(&token)
+    })
+    .await;
     match closed.unwrap_or_else(|e| Err(SfError::internal(format!("closing a session: {e}")))) {
         Ok(()) => Json(Envelope::empty_ok()).into_response(),
         Err(e) => error_response(client, &e, None),

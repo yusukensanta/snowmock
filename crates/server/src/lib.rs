@@ -121,7 +121,8 @@ pub fn open_catalog(
 ///
 /// Statements that are open then have the time `wait` to end. The others go on in their
 /// threads when this returns, so the caller has to end the process without waiting for
-/// those. A statement's changes are in the metadata store all at once or not at all.
+/// those. What a statement changed until then stays: all of it or nothing for one that
+/// writes one table once, and some of it for others (`docs/internals/micro-partitions.md`).
 pub async fn serve(
     addr: SocketAddr,
     data_dir: Option<&std::path::Path>,
