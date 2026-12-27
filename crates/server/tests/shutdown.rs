@@ -249,7 +249,13 @@ fn a_write_that_is_cut_off_is_there_wholly_or_not_at_all() {
     // The rounds that were undone after the statement had written files.
     let mut in_the_middle = 0;
     let rounds = 12;
-    for round in 0..rounds {
+    for round in 0..rounds + 30 {
+        // How long a statement takes varies too much on a busy machine, so the times may all
+        // miss the writes. Then the server ends as soon as there is a new file.
+        let is_timed = round < rounds;
+        if !is_timed && in_the_middle > 0 {
+            break;
+        }
         let is_insert = round % 2 == 0;
         let (sql, takes) = if is_insert {
             (insert.as_str(), insert_takes)
@@ -259,7 +265,14 @@ fn a_write_that_is_cut_off_is_there_wholly_or_not_at_all() {
         let server = start();
         let files_before = files();
         let answer = server.send(sql);
-        thread::sleep(takes * (round + 1) / rounds);
+        if is_timed {
+            thread::sleep(takes * (round + 1) / rounds);
+        } else {
+            let sent = Instant::now();
+            while files() == files_before && sent.elapsed() < Duration::from_secs(60) {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
         server.stop();
         let answered = read(answer).is_ok();
         let now = state(&start());
