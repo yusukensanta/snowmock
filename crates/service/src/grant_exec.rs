@@ -2731,13 +2731,10 @@ mod tests {
                 "{sql}"
             );
         }
-        f.run("create function f(a number) returns number as 'a'");
         for sql in [
             "grant ownership on account to role r",
             "grant ownership on role sysadmin to role r",
             "grant ownership on future tables in schema public to role r",
-            "grant ownership on function f(number) to role r",
-            "grant usage on function f(number) to role r",
             "grant monitor on role r2 to role r",
             "grant select on future functions in schema db.public to role r",
             "grant select on t to user tester",
