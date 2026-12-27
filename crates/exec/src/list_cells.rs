@@ -40,6 +40,7 @@ use snowmock_core::{SfError, SfType};
 use snowmock_sql::{LIST_CELL, OWN_CELL};
 
 use crate::arith::Fixed;
+use crate::instants::{ltz_type, ntz_type};
 use crate::session_formats::SessionFormats;
 use crate::typing::IsBytes as _;
 use crate::widths::{self, Rule, Width};
@@ -83,8 +84,8 @@ impl Type {
             Self::Boolean => DataType::Boolean,
             Self::Date => DataType::Date32,
             Self::Time(_) => DataType::Time64(TimeUnit::Nanosecond),
-            Self::Ntz(_) => DataType::Timestamp(TimeUnit::Nanosecond, None),
-            Self::Ltz(_) => ltz::ltz_type(),
+            Self::Ntz(_) => ntz_type(),
+            Self::Ltz(_) => ltz_type(),
             Self::Tz(_) => timestamp_tz::struct_type(),
         }
     }

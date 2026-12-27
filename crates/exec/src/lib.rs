@@ -70,6 +70,7 @@ mod in_names;
 mod in_order;
 mod insert_multi;
 mod inside;
+mod instants;
 mod int_args;
 mod interval;
 mod is_null;

@@ -26,7 +26,8 @@ use datafusion::logical_expr::{
 use snowmock_core::SfError;
 
 use crate::date_trunc::{instant, local};
-use crate::ltz::{ltz_type, overflow};
+use crate::instants::ltz_type;
+use crate::ltz::overflow;
 use crate::mixed_bytes::{invalid_arguments, type_name, type_names};
 use crate::now::SCALE;
 use crate::timestamp_tz::{self, is_timestamp_tz};
@@ -259,7 +260,7 @@ fn between(from: &ArrayRef, to: &ArrayRef, values: &ArrayRef) -> Result<ArrayRef
                 return Ok(None);
             };
             let at = instant(wall.into(), Some(&from)).and_then(|at| i64::try_from(at).ok());
-            let wall = at.and_then(|at| i64::try_from(local(at, Some(&to))?).ok());
+            let wall = at.and_then(|at| i64::try_from(local(at.into(), Some(&to))?).ok());
             wall.ok_or_else(overflow).map(Some)
         })
         .collect::<Result<TimestampNanosecondArray>>()?;
@@ -290,7 +291,7 @@ fn into(to: &ArrayRef, values: &ArrayRef) -> Result<ArrayRef> {
             continue;
         };
         let at = instants.value(row);
-        let wall = local(at, Some(&zone)).ok_or_else(overflow)?;
+        let wall = local(at.into(), Some(&zone)).ok_or_else(overflow)?;
         out.push(Some(at));
         offsets.push(i16::try_from((wall - i128::from(at)) / MINUTE).ok());
     }

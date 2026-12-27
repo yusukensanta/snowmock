@@ -59,7 +59,7 @@ fn at(instant: i64, offset: i16) -> i128 {
 
 /// The seconds east of UTC of `zone` at an instant.
 pub(crate) fn offset(instant: i64, zone: Tz) -> Option<i32> {
-    let east = local(instant, Some(&zone))? - i128::from(instant);
+    let east = local(instant.into(), Some(&zone))? - i128::from(instant);
     i32::try_from(east / SECOND).ok()
 }
 
@@ -176,7 +176,7 @@ impl Typed {
                 civil::timestamp_text(at(*instant, *offset))
             }
             ("TIMESTAMP_NTZ", Self::Ltz(instant, ..)) => {
-                civil::timestamp_text(local(*instant, Some(&zone))?)
+                civil::timestamp_text(local(i128::from(*instant), Some(&zone))?)
             }
             ("TIMESTAMP_LTZ" | "TIMESTAMP_TZ", Self::Ntz(wall, _)) => {
                 let instant = i64::try_from(instant(i128::from(*wall), Some(&zone))?).ok()?;

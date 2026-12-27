@@ -39,8 +39,9 @@ use snowmock_core::SfError;
 
 use crate::StatementTime;
 use crate::date_trunc::{Part, civil_from_days, cut_day, days_from_civil, local};
+use crate::instants::ltz_type;
 use crate::int_args;
-use crate::ltz::{from_wall, ltz_type, zone};
+use crate::ltz::{from_wall, zone};
 use crate::mixed_bytes::{invalid_arguments, type_name, type_names, written};
 use crate::now::{NTZ_SCALE, SCALE};
 use crate::sized;
@@ -651,7 +652,7 @@ fn walls(values: &ArrayRef, tz: Tz) -> Result<Vec<Option<i128>>> {
                 .as_primitive::<TimestampNanosecondType>()
                 .iter()
                 .map(|v| {
-                    v.map(|ns| local(ns, tz.as_ref()).ok_or_else(out_of_range))
+                    v.map(|ns| local(ns.into(), tz.as_ref()).ok_or_else(out_of_range))
                         .transpose()
                 })
                 .collect::<Result<_>>()?

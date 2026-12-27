@@ -26,13 +26,9 @@
 use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
-use arrow::array::timezone::Tz;
 use arrow::array::{Array, ArrayRef, AsArray, Decimal128Array};
 use arrow::compute::{CastOptions, cast_with_options};
-use arrow::datatypes::{
-    DataType, Date32Type, Field, FieldRef, Int16Type, Time64NanosecondType, TimeUnit,
-    TimestampNanosecondType,
-};
+use arrow::datatypes::{DataType, Date32Type, Field, FieldRef, Time64NanosecondType, TimeUnit};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
@@ -44,7 +40,8 @@ use snowmock_core::SfError;
 
 use crate::StatementTime;
 use crate::date_trunc::{Part, civil_from_days, cut_day, days_from_civil, local};
-use crate::timestamp_tz::is_timestamp_tz;
+use crate::instants::{self, Stamp, at_offset};
+use crate::ltz;
 
 const DAY: i128 = 86_400_000_000_000;
 const SECOND: i128 = 1_000_000_000;
@@ -105,8 +102,9 @@ impl Measure {
                         ))
             }
             DataType::Time64(TimeUnit::Nanosecond) => clock,
+            // The engine has timestamps in other units too.
             DataType::Timestamp(..) => true,
-            ty => is_timestamp_tz(ty),
+            ty => Stamp::of(ty).is_some(),
         }
     }
 }
@@ -240,41 +238,28 @@ impl Calendar {
             DataType::Time64(TimeUnit::Nanosecond) => array
                 .as_primitive::<Time64NanosecondType>()
                 .try_unary(|v| read(i128::from(v), i128::from(v)))?,
-            DataType::Timestamp(TimeUnit::Nanosecond, zone) => {
-                let tz: Option<Tz> = zone
-                    .as_ref()
-                    .map(|_| {
-                        time_zone
-                            .parse()
-                            .map_err(|e| DataFusionError::Internal(format!("{e}")))
-                    })
-                    .transpose()?;
-                array
-                    .as_primitive::<TimestampNanosecondType>()
-                    .try_unary(|v| {
-                        let wall = local(v, tz.as_ref()).ok_or_else(|| {
-                            DataFusionError::Internal(format!("no local time for {v}"))
-                        })?;
-                        read(wall, i128::from(v))
-                    })?
-            }
-            ty if is_timestamp_tz(ty) => {
-                let parts = array.as_struct();
-                let instants = parts.column(0).as_primitive::<TimestampNanosecondType>();
-                let offsets = parts.column(1).as_primitive::<Int16Type>();
-                (0..array.len())
-                    .map(|i| {
-                        (array.is_valid(i) && instants.is_valid(i))
-                            .then(|| {
-                                let instant = i128::from(instants.value(i));
-                                let offset = i128::from(offsets.value(i)) * 60 * SECOND;
-                                read(instant + offset, instant)
-                            })
+            ty => match Stamp::of(ty) {
+                Some(Stamp::Tz) => instants::zoned(array)?
+                    .map(|v| {
+                        v.map(|(at, minutes)| read(at_offset(at, minutes), at))
                             .transpose()
                     })
-                    .collect::<Result<_>>()?
-            }
-            other => return internal_err!("{measure:?} of a {other}"),
+                    .collect::<Result<_>>()?,
+                Some(stamp) => {
+                    let ltz = stamp == Stamp::Ltz;
+                    let tz = ltz.then(|| ltz::zone(time_zone)).transpose()?;
+                    let field = |at: i128| {
+                        let wall = local(at, tz.as_ref()).ok_or_else(|| {
+                            DataFusionError::Internal(format!("no local time for {at}"))
+                        })?;
+                        read(wall, at)
+                    };
+                    instants::values(array)?
+                        .map(|v| v.map(field).transpose())
+                        .collect::<Result<_>>()?
+                }
+                None => return internal_err!("{measure:?} of a {ty}"),
+            },
         };
         Ok(Arc::new(
             out.with_precision_and_scale(measure.precision(), 0)?,
