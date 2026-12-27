@@ -1594,3 +1594,48 @@ fn flatten_builds_the_columns_that_are_read() {
         assert_eq!(one(sql), some(&[want]), "{sql}");
     }
 }
+
+/// `{*}` is `OBJECT_CONSTRUCT(*)` (recorded 2026-12-27).
+#[test]
+fn braces_around_a_star_make_an_object() {
+    let (svc, token) = session();
+    let from = "from (select 1 a, null b, 2 c) t";
+    for (braced, written) in [
+        ("{*}", "object_construct(*)"),
+        ("{ t.* }", "object_construct(t.*)"),
+        ("{* exclude (a)}", "object_construct(* exclude (a))"),
+        ("{* ilike 'c%'}", "object_construct(* ilike 'c%')"),
+        ("{'n': {*}}", "{'n': object_construct(*)}"),
+    ] {
+        let value = |of: &str| row(&svc, &token, &format!("select to_json({of}) {from}"));
+        assert_eq!(value(braced), value(written), "{braced}");
+    }
+    assert_eq!(
+        row(
+            &svc,
+            &token,
+            "select to_json({*}), to_json({'*': 1}), to_json({})"
+        ),
+        ["{}", r#"{"*":1}"#, "{}"].map(|s| Some(s.to_string()))
+    );
+    // As on Snowflake, keys don't stand beside the star.
+    let both = svc.execute(&token, &format!("select {{t.*, 'k': 1}} {from}"));
+    assert_eq!(both.unwrap_err().error.code, "001003");
+}
+
+/// Columns are named as written, also beside `{*}` or a sampled `TABLE(...)`.
+#[test]
+fn braces_keep_the_names_of_the_columns() {
+    let (svc, token) = session();
+    let names = |sql: &str| -> Vec<String> {
+        let columns = run(&svc, &token, sql).columns;
+        columns.into_iter().map(|c| c.name).collect()
+    };
+    let from = "from (select 1 a) t";
+    assert_eq!(
+        names(&format!("select a+1, {{*}}, {{t.*}}, {{'k':a}} {from}")),
+        ["A+1", "{*}", "{T.*}", "{'K':A}"]
+    );
+    let sampled = "(select count(*) from table(split_to_table('a', ' ')) sample (100))";
+    assert_eq!(names(&format!("select a+1, {sampled} {from}"))[0], "A+1");
+}
