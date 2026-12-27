@@ -196,6 +196,7 @@ use snowmock_core::stack::{self, on_statement_thread};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_storage::{PartitionInfo, PartitionStore};
 use tokio::runtime::Handle;
+use tokio::task::JoinError;
 
 pub use assign::{Refused, Target, refused};
 pub use block_function::BlockFunctions;
@@ -871,9 +872,32 @@ fn panicked(panic: &(dyn Any + Send)) -> SfError {
         .map(String::as_str)
         .or_else(|| panic.downcast_ref::<&str>().copied());
     if message.is_some_and(|text| text.contains(OFFSET_OVERFLOW)) {
-        return byte_funcs::more_than_2_gb("text");
+        return byte_funcs::more_than_2_gb("values");
     }
     SfError::internal("engine job panicked")
+}
+
+/// Whether an array of the engine got more bytes than its offsets can count: Arrow says so
+/// with an error of its own, or panics in a task of the engine. The names in a statement can
+/// have the same words, so the text of the error doesn't tell.
+fn is_offset_overflow(e: &DataFusionError) -> bool {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(error) = cause {
+        if matches!(
+            error.downcast_ref(),
+            Some(arrow::error::ArrowError::OffsetOverflowError(_))
+        ) {
+            return true;
+        }
+        let task = error
+            .downcast_ref::<JoinError>()
+            .or_else(|| error.downcast_ref::<Arc<JoinError>>().map(Arc::as_ref));
+        if let Some(task) = task {
+            return task.is_panic() && task.to_string().contains(OFFSET_OVERFLOW);
+        }
+        cause = error.source();
+    }
+    false
 }
 
 /// The Arrow type a column is stored as.
@@ -1614,8 +1638,8 @@ fn engine_error(e: &DataFusionError) -> SfError {
     if let Some(sf) = cast::error(&text) {
         return sf;
     }
-    if text.contains(OFFSET_OVERFLOW) {
-        return byte_funcs::more_than_2_gb("text");
+    if is_offset_overflow(e) {
+        return byte_funcs::more_than_2_gb("values");
     }
     if let Some(error) = correlated::unknown_qualifier(&text) {
         return error;

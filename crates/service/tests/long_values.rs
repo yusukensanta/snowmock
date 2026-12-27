@@ -7,7 +7,7 @@ use std::sync::Arc;
 use snowmock_core::{Timestamp, VirtualClock};
 use snowmock_service::{Credentials, RequestedContext, Service};
 
-const TOO_MUCH: &str = "SNOWMOCK-0001 a batch of rows with more than 2 GB of text";
+const TOO_MUCH: &str = "SNOWMOCK-0001 a batch of rows with more than 2 GB of ";
 
 #[test]
 fn more_than_a_batch_holds_is_an_error_and_no_panic() {
@@ -28,6 +28,7 @@ fn more_than_a_batch_holds_is_an_error_and_no_panic() {
         "create database d",
         "use schema d.public",
         "create table big as select seq4() i from table(generator(rowcount => 300))",
+        "create table one as select 1 k, repeat('a', 8000000) x",
         "create table few as select seq4() i from table(generator(rowcount => 3))",
     ] {
         run(sql);
@@ -36,10 +37,13 @@ fn more_than_a_batch_holds_is_an_error_and_no_panic() {
     for sql in [
         "select max(repeat('a', 8000000)) = 'a' from big",
         "select max(length(x)) from (select distinct i, repeat('a', 8000000) x from big)",
+        "select max(length(x)) from big join one on i >= 0 * k",
     ] {
         let out = run(sql);
         assert!(out.starts_with(TOO_MUCH), "{sql}: {out}");
     }
+    let out = run("select \"offset overflow\" from few");
+    assert!(out.starts_with("000904 "), "{out}");
     // What is cut off doesn't count, neither for the batch nor for the longest string.
     let number = |n: u64| format!("[[Number {{ unscaled: {n}, scale: 0 }}]]");
     for (sql, length) in [
@@ -58,7 +62,7 @@ fn more_than_a_batch_holds_is_an_error_and_no_panic() {
     ] {
         assert_eq!(run(sql), number(length), "{sql}");
     }
-    let out = run("select length(repeat(repeat('a', 100000000), 1.4))");
+    let out = run("select length(repeat(repeat('a', 1000000), 134.3))");
     assert!(out.starts_with("100078 "), "{out}");
     let out = run("select max(repeat(repeat('a', 10000000), 1.5 + i - i)) from big");
     assert!(out.starts_with(TOO_MUCH), "{out}");
