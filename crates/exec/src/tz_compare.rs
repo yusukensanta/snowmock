@@ -432,7 +432,13 @@ impl Planner {
             return Ok(None);
         }
         let (first_type, second_type) = (first.type_of(schema)?, second.type_of(schema)?);
-        if first_type.is_null() || second_type.is_null() {
+        // A `VARIANT` is read as the other type ([`crate::variant`]).
+        let structured = |t: &DataType| matches!(t, DataType::Struct(_)) && !is_timestamp_tz(t);
+        if first_type.is_null()
+            || second_type.is_null()
+            || structured(&first_type)
+            || structured(&second_type)
+        {
             return Ok(None);
         }
         if !compares(first, schema) || !compares(second, schema) {
@@ -442,12 +448,10 @@ impl Planner {
                 Ok(None)
             };
         }
-        let as_instant = |value: &Expr| {
-            let mut value = value.clone();
-            instant(&mut value);
-            value
-        };
-        let equal = binary_expr(as_instant(first), Operator::Eq, as_instant(second));
+        // Compared as `=` compares them, which reads a `DATE` of any year.
+        let (mut left, mut right) = (first.clone(), second.clone());
+        instants(&mut [&mut left, &mut right], schema);
+        let equal = binary_expr(left, Operator::Eq, right);
         let null = lit(ScalarValue::try_from(&first_type)?);
         let case = Expr::Case(Case::new(
             None,
