@@ -17,14 +17,13 @@ Recorded on Snowflake 2026-12-26 (#655) and 2026-12-27 (#767).
 
 ## How snowmock does it
 
-`crates/sql/src/sample.rs` writes the clause as a subquery before the engine's SQL is made: `WHERE uniform(0, 999999999, random()) < p * 10^7`, or `ORDER BY random() LIMIT n`. A seed is the argument of `random`. A sample of a view becomes one of the view's query. `schema.table.column` of a sampled table is written as `table.column` (with `schema.table.*`). The `SAMPLE` of the table that a `DELETE`, `UPDATE` or `MERGE` changes is refused.
+`crates/sql/src/sample.rs` writes the clause as a subquery before the engine's SQL is made: `WHERE uniform(0, 999999999, random()) < p * 10^7`, or `ORDER BY random() LIMIT n`. A seed is the argument of `random`. A sample of a view becomes one of the view's query. Where the sampled table is the only one of the query, `schema.table.column` is written as `table.column` (with `schema.table.*`). The `SAMPLE` of the table that a `DELETE`, `UPDATE` or `MERGE` changes is refused.
 
 ## Differences
 
 - The rows, and the number of them for a percentage, aren't Snowflake's, also with a seed.
 - `SYSTEM` and `BLOCK` choose rows, not blocks: on a small table Snowflake often gives all rows or none.
-- A sampled table that is written without its schema, or without its database, is not known by the longer name.
-- Two sampled tables of the same name in one `FROM` need aliases. Where a subquery reads another table of that name, the longer name of the sampled one is not known either.
+- `schema.table.column` of a sampled table is known only where it is the one table of the query: not with a join, a subquery or a set operation that reads another, or the same one again. Nor is a longer name than the table is written with.
 - A sample of a table function (`TABLE(...)`) is a syntax error here.
 - A `PIVOT` over `ANY` or a subquery of sampled rows is not supported.
 - A `MERGE` that inserts, with a subquery in `ON`, takes no sample in its source.
