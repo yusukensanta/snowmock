@@ -847,3 +847,36 @@ fn a_variable_is_no_argument_of_a_procedure_in_a_from() {
     let block = "declare x int := 7; r resultset; begin r := (select * from table(f(:x))); return table(r); end";
     assert_eq!(run(&svc, &token, block), [[number(7)]]);
 }
+
+/// A variable that names a table has to hold a name (recorded 2026-12-27).
+#[test]
+fn a_table_is_not_named_by_a_variable_without_a_name() {
+    let (svc, token) = session();
+    for (declared, code, message) in [
+        ("MyVar text", "002003", "Object '\"MyVar\"' does not exist"),
+        ("MyVar int", "002003", "Object '\"MyVar\"' does not exist"),
+        (
+            "MyVar boolean := true",
+            "002003",
+            "Object '\"MyVar\"' does not exist",
+        ),
+        (
+            "MyVar float := 1.5",
+            "002003",
+            "Object '\"MyVar\"' does not exist",
+        ),
+        (
+            "MyVar int := 5",
+            "000002",
+            "Unsupported feature 'Bind by Object ID'.",
+        ),
+        ("MyVar text := ''", "000904", "invalid identifier ''"),
+    ] {
+        let block = format!(
+            "declare {declared}; r resultset; begin r := (select * from table(:MyVar)); return table(r); end"
+        );
+        let error = fails(&svc, &token, &block);
+        assert_eq!(error.code, code, "{declared}: {}", error.message);
+        assert!(error.message.contains(message), "{}", error.message);
+    }
+}
