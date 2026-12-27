@@ -18,7 +18,7 @@ Recorded on Snowflake 2026-12-26 (#654).
 - `LISTAGG(x)` takes no delimiter, `DISTINCT` or order, and gives an empty string, not `NULL`, where no row has the value. `COUNT_IF(c)` gives 0 there, and `NULL` without rows. `ANY_VALUE` is no aggregate here (`001086`).
 - A value of the list can be an expression, also one that reads a column of the source: it is compared row by row (`IN (v)` takes the rows where the key equals `v`). Without an alias the column is named as Snowflake writes the expression: an operator or a call that is an operand is in brackets (`2*3+1` is `(2 * 3) + 1`), other brackets go, names are in upper case, and a cast is `CAST(x AS <full type>)`. A value that is a column with the name of a grouped one is numbered (`V_1`).
 - A function that is no aggregate fails with `001086`, an unknown column with `000904`.
-- `IN (ANY [ORDER BY <column>])` takes the values that the source holds, `NULL` too; `IN (<subquery>)` those of the subquery's one column (`001145`), each once. An ordered subquery has to be `SELECT DISTINCT` (`001150`), and `ANY` can only be ordered by a column name (`001149`). Without values and without other columns the statement fails with `001146`; with other columns the result has only those.
+- `IN (ANY [ORDER BY <column>])` takes the values that the source holds, `NULL` too; `IN (<subquery>)` those of the subquery's one column (`001145`), each once. An ordered subquery has to be `SELECT DISTINCT` (`001150`), and `ANY` can only be ordered by column names (`001149`). Ordered by another column than the pivoted one, the values come in the order of their first rows in the source sorted so (recorded 2026-12-27, #766). Without values and without other columns the statement fails with `001146`; with other columns the result has only those.
 - The values are read when the statement runs, also through a view: a view over `ANY` has other columns after the data changes.
 - Values from the data are named like literals: strings in quotes, with `'` and `\` doubled, numbers in their shortest form, `TRUE`, `NULL`, and dates as `'2024-01-01'`. Recorded 2026-12-27 (#766):
   - a float as Java writes a double, without quotes (`1.5`, `100.0`, `1.0E7`, `9.0E-4`, `NaN`, `-Infinity`);
@@ -50,12 +50,12 @@ For `ANY` and subqueries the service first runs a query for the values (`dynamic
 - Without `ORDER BY`, the values of `ANY` and of a subquery come in ascending order with `NULL` last. Snowflake's order then isn't guaranteed.
 - Random values and sequences in the source or a `WITH` query it reads are refused with `ANY` and subqueries, whose values are read apart from the rows.
 - Describing a statement whose values depend on a bind that isn't given reads them with `NULL`: it can report fewer columns, or fail with `001146`.
-- A subquery of the `IN` list can't have a `WITH` of a name that a `WITH` around the `PIVOT` has.
+- A subquery of the `IN` list can have a `WITH` here, a syntax error on Snowflake (recorded 2026-12-27), but not of a name that a `WITH` around the `PIVOT` has.
 - A view over `ANY` or a subquery describes the columns that its data gave when it was described.
 - Number literals in a subquery that `UNPIVOT` reads are of one type here (`SELECT 1 a, 100 b`), where Snowflake gives each the precision of its digits and fails.
 - The rows of `UNPIVOT` can come in another order without an `ORDER BY`.
 - Not supported (`SNOWMOCK-0001`):
-  - `IN (ANY …)` and `IN (<subquery>)` over semi-structured values, `ANY` ordered by another column, and a subquery that is a `UNION` or another set operation (a syntax error on Snowflake for a `UNION`);
+  - `IN (ANY …)` and `IN (<subquery>)` over semi-structured values, and a subquery that is a `UNION` or another set operation (a syntax error on Snowflake for a `UNION`);
   - a source whose columns aren't known (a table function's);
   - `HASH_AGG`, which snowmock doesn't have;
   - a value without an alias whose name isn't made here: a unary operator, `!=` and `<>`, `NOT`, `LIKE`, `IN`, `BETWEEN`, `IS`, `CASE`, `TRY_CAST`, a cast to a date, time or semi-structured type, `TRIM`, `SUBSTR` and functions other than those in `pivot_values.rs`. With an alias each runs;

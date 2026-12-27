@@ -12,7 +12,7 @@ use snowmock_core::civil::{OWN_TEXT, date_text, hex_text, time_text, timestamp_t
 use snowmock_core::{SfError, SfResult, Value};
 use sqlparser::ast::{
     Cte, Distinct, Expr, ExprWithAlias, Ident, OrderByExpr, OrderByKind, PivotValueSource, Query,
-    SetExpr, TableFactor, TableWithJoins, Visitor, VisitorMut, With,
+    SelectItem, SetExpr, TableFactor, TableWithJoins, Visitor, VisitorMut, WindowType, With,
 };
 
 use crate::calls::PROBE;
@@ -118,7 +118,8 @@ impl Visitor for Has {
     }
 }
 
-/// `SELECT DISTINCT <key> FROM <source> ORDER BY …`.
+/// `SELECT DISTINCT <key> FROM <source> ORDER BY …`, or by another column
+/// [`first_rows`].
 fn any(table: &TableFactor, key: &[Expr], order_by: &[OrderByExpr]) -> SfResult<(Query, bool)> {
     let [key] = key else {
         return Err(SfError::not_supported("PIVOT over several columns"));
@@ -144,6 +145,7 @@ fn any(table: &TableFactor, key: &[Expr], order_by: &[OrderByExpr]) -> SfResult<
         return Err(SfError::internal("a PIVOT template without ORDER BY"));
     };
     let mut keys = Vec::new();
+    let mut other = false;
     for item in order_by {
         let Some(name) = column(&item.expr) else {
             return Err(SfError::new(
@@ -156,15 +158,19 @@ fn any(table: &TableFactor, key: &[Expr], order_by: &[OrderByExpr]) -> SfResult<
                 ),
             ));
         };
-        if Some(name) != column(key) {
-            return Err(SfError::not_supported(
-                "PIVOT over ANY ordered by another column",
-            ));
-        }
-        keys.push(OrderByExpr {
-            expr: key.clone(),
-            ..item.clone()
+        let of_key = Some(name) == column(key);
+        other |= !of_key;
+        keys.push(if of_key {
+            OrderByExpr {
+                expr: key.clone(),
+                ..item.clone()
+            }
+        } else {
+            item.clone()
         });
+    }
+    if other {
+        return Ok((first_rows(table, key, keys)?, true));
     }
     if keys.is_empty() {
         keys.push(OrderByExpr {
@@ -174,6 +180,49 @@ fn any(table: &TableFactor, key: &[Expr], order_by: &[OrderByExpr]) -> SfResult<
     }
     *by = keys;
     Ok((query, true))
+}
+
+/// The values in the order of their first rows, when the source is sorted by
+/// `order_by` (recorded 2026-12-27).
+fn first_rows(table: &TableFactor, key: &Expr, order_by: Vec<OrderByExpr>) -> SfResult<Query> {
+    let mut query = template(
+        "SELECT snowmock_value FROM (SELECT a AS snowmock_value, \
+         ROW_NUMBER() OVER (ORDER BY a) AS snowmock_place FROM t) AS snowmock_rows \
+         GROUP BY snowmock_value ORDER BY MIN(snowmock_place)",
+    )?;
+    let internal = || SfError::internal("a PIVOT template of another shape");
+    let SetExpr::Select(select) = query.body.as_mut() else {
+        return Err(internal());
+    };
+    let [from] = select.from.as_mut_slice() else {
+        return Err(internal());
+    };
+    let TableFactor::Derived { subquery, .. } = &mut from.relation else {
+        return Err(internal());
+    };
+    let SetExpr::Select(rows) = subquery.body.as_mut() else {
+        return Err(internal());
+    };
+    let [
+        SelectItem::ExprWithAlias { expr, .. },
+        SelectItem::ExprWithAlias {
+            expr: Expr::Function(number),
+            ..
+        },
+    ] = rows.projection.as_mut_slice()
+    else {
+        return Err(internal());
+    };
+    *expr = key.clone();
+    let Some(WindowType::WindowSpec(window)) = &mut number.over else {
+        return Err(internal());
+    };
+    window.order_by = order_by;
+    rows.from = vec![TableWithJoins {
+        relation: table.clone(),
+        joins: Vec::new(),
+    }];
+    Ok(query)
 }
 
 /// The subquery of `IN (<query>)`.
