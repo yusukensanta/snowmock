@@ -1047,7 +1047,6 @@ fn values_of_other_types_from_the_data_are_named_as_recorded() {
         ("1.23456789012345e-7::float", "1.23456789012345E-7"),
         ("1e20::float", "1.0E20"),
         ("0::float", "0.0"),
-        ("-0.0::float", "0.0"),
         ("'nan'::float", "NaN"),
         ("'inf'::float", "Infinity"),
         ("'-inf'::float", "-Infinity"),
@@ -1131,14 +1130,18 @@ fn a_value_from_the_data_is_one_column_that_takes_its_rows() {
     for values in ["any", "select k from p"] {
         let nan = "select column1::float as k, 1 as v from values ('nan'), ('nan')";
         assert_eq!(pivot(nan, values), ("NaN".into(), vec!["2".into()]));
-        let zero = "select column1::float as k, 1 as v from values ('-0')";
-        assert_eq!(pivot(zero, values), ("0.0".into(), vec!["1".into()]));
-        let zeros = "select column1::float as k, 1 as v from values ('0'), ('-0'), ('0')";
-        assert_eq!(
-            pivot(zeros, values),
-            ("0.0".into(), vec!["3".into()]),
-            "{values}"
-        );
+        // A subquery that isn't DISTINCT names the column by the first zero, as
+        // recorded. `ANY` sees 0.0 in the engine (pivot.md).
+        let first = if values == "any" { "0.0" } else { "-0.0" };
+        for (rows, name, count) in [
+            ("('-0')", first, "1"),
+            ("('-0'), ('0'), ('0')", first, "3"),
+            ("('0'), ('-0'), ('0')", "0.0", "3"),
+        ] {
+            let zeros = format!("select column1::float as k, 1 as v from values {rows}");
+            let got = pivot(&zeros, values);
+            assert_eq!(got, (name.into(), vec![count.into()]), "{values} {rows}");
+        }
         let instant = "select column1::timestamp_tz as k, 1 as v from values \
              ('2024-01-01 00:00:00 +0000'), ('2024-01-01 01:00:00 +0100'), \
              ('2024-01-01 00:00:00 +0000')";
@@ -1146,8 +1149,9 @@ fn a_value_from_the_data_is_one_column_that_takes_its_rows() {
     }
 }
 
-/// `-0.0` and `0.0` are one value, however they are compared: the column takes
-/// the rows of both (checked on Snowflake, 2026-12-27).
+/// `-0.0` and `0.0` are one value however they are compared, as recorded for
+/// `CASE`, `DECODE` and `IN`; the column of a `PIVOT` takes the rows of both.
+/// Snowflake's `ANY ORDER BY k` can give `NULL` there instead (pivot.md).
 #[test]
 fn both_zeros_of_a_float_are_one_value() {
     let s = session(&[
