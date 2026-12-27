@@ -2,7 +2,7 @@
 //! once, and writes each table's rows from them. The catalog gets all tables'
 //! new partitions while no other statement can change a table.
 
-use snowmock_catalog::{PartitionMeta, Table};
+use snowmock_catalog::{History, PartitionMeta, Table};
 use snowmock_core::{SfError, SfResult, Value};
 use snowmock_exec::{ColumnSpec, IntoTarget, ResultColumn, TableInput, stack_for};
 use snowmock_sql::{MultiInsert, MultiRows, SqlQuery};
@@ -356,8 +356,8 @@ impl CatalogExec<'_> {
             let Some([d, s, t]) = name else { continue };
             let name = (d.as_str(), s.as_str(), t.as_str());
             if overwrite {
-                self.replace_read(name, read.as_deref(), parts, keep)?;
-                self.store.clear_loads(name)?;
+                let empty = History::Replace(Vec::new());
+                self.replace_read(name, read.as_deref(), parts, keep, empty)?;
             } else {
                 self.store.add_partitions(name, parts)?;
             }

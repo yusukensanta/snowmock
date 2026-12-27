@@ -15,8 +15,8 @@ use std::collections::BTreeSet;
 
 use snowmock_catalog::show;
 use snowmock_catalog::{
-    CatalogObject, ColumnDef, ColumnStats, CreateMode, Created, LoadedFile, PartitionMeta, Table,
-    already_exists, model::does_not_exist, sequence, typed,
+    CatalogObject, ColumnDef, ColumnStats, CreateMode, Created, History, LoadedFile, PartitionMeta,
+    Partitions, Table, already_exists, model::does_not_exist, sequence, typed,
 };
 use snowmock_core::stack::{self, on_own_stack, on_stack};
 use snowmock_core::types::{MAX_BINARY_LENGTH, MAX_VARCHAR_LENGTH};
@@ -1220,7 +1220,8 @@ impl CatalogExec<'_> {
         Ok((now.unwrap_or(found), held))
     }
 
-    /// Writes `parts` in place of the partitions with the paths `read`; false
+    /// Writes `parts` in place of the partitions with the paths `read`, and
+    /// with `history` what that does to the load history, in one step; false
     /// when the table has others by now, and nothing is written. On the `last`
     /// attempt rows that were added meanwhile don't count: they stay, behind
     /// `parts`, as if the statement had run before they were added. Call it
@@ -1231,9 +1232,14 @@ impl CatalogExec<'_> {
         read: Option<&[String]>,
         mut parts: Vec<PartitionMeta>,
         last: bool,
+        history: History,
     ) -> SfResult<bool> {
+        let write = |expected, parts| {
+            let partitions = Partitions::Replace { expected, parts };
+            self.store.write_table(name, partitions, history)
+        };
         let Some(read) = read.filter(|_| last) else {
-            return self.store.replace_partitions(name, read, parts);
+            return write(read, parts);
         };
         let current = self.store.partitions(name)?;
         let paths: Vec<String> = current.iter().map(|p| p.path.clone()).collect();
@@ -1241,7 +1247,7 @@ impl CatalogExec<'_> {
             return Ok(false);
         }
         parts.extend(current.into_iter().filter(|p| !read.contains(&p.path)));
-        self.store.replace_partitions(name, Some(&paths), parts)
+        write(Some(&paths), parts)
     }
 
     /// Runs `write` for `table`, which the statement has read, by the name that
@@ -1397,10 +1403,10 @@ impl CatalogExec<'_> {
                     // Rows that are kept can be a COPY's, and the history that
                     // names its files is emptied below.
                     let last = last && self.store.loads(name)?.is_empty();
-                    if !self.replace_read(name, read, parts, last)? {
+                    let empty = History::Replace(Vec::new());
+                    if !self.replace_read(name, read, parts, last, empty)? {
                         return Ok(false);
                     }
-                    self.store.clear_loads(name)?;
                 }
                 Rows::Add(loads, unseen) => {
                     // The COPY sees this and starts again.
@@ -1409,10 +1415,9 @@ impl CatalogExec<'_> {
                     {
                         return Ok(true);
                     }
-                    self.store.add_partitions(name, parts)?;
-                    if !loads.is_empty() {
-                        self.store.record_loads(name, loads.clone())?;
-                    }
+                    let history = History::Add(loads.clone());
+                    self.store
+                        .write_table(name, Partitions::Append(parts), history)?;
                 }
             }
             self.store.touch_table(name, self.now)?;
@@ -1556,8 +1561,12 @@ impl CatalogExec<'_> {
             };
         };
         self.if_still_there(&found, |name| {
-            self.store.replace_partitions(name, None, Vec::new())?;
-            self.store.clear_loads(name)?;
+            let none = Partitions::Replace {
+                expected: None,
+                parts: Vec::new(),
+            };
+            self.store
+                .write_table(name, none, History::Replace(Vec::new()))?;
             self.store.touch_table(name, self.now)
         })?;
         Ok(Output::status(crate::catalog_exec::SUCCESS))

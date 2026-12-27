@@ -24,3 +24,4 @@ workspace = true
 
 [dev-dependencies]
 arrow.workspace = true
+snowmock-catalog = { workspace = true, features = ["test-util"] }

@@ -20,8 +20,8 @@ use snowmock_catalog::constraint::Renamed;
 use snowmock_catalog::grant::{self, Securable};
 use snowmock_catalog::sequence;
 use snowmock_catalog::{
-    CatalogObject, CreateMode, Created, Database, DroppedVersion, LoadedFile, MetadataStore,
-    ObjectKey, PartitionMeta, Schema, Table,
+    CatalogObject, CreateMode, Created, Database, DroppedVersion, History, LoadedFile,
+    MetadataStore, ObjectKey, PartitionMeta, Partitions, Schema, Table,
 };
 use snowmock_core::{SfError, SfResult, Timestamp};
 
@@ -289,13 +289,18 @@ impl Transaction {
                 continue;
             };
             let paths: Vec<String> = current.iter().map(|p| p.path.clone()).collect();
-            if !store.replace_partitions(table, Some(&paths), partitions)? {
+            let partitions = Partitions::Replace {
+                expected: Some(&paths),
+                parts: partitions,
+            };
+            let history = if left == loads {
+                History::Add(Vec::new())
+            } else {
+                History::Replace(left)
+            };
+            if !store.write_table(table, partitions, history)? {
                 kept.push(format!("{d}.{s}.{t}"));
                 continue;
-            }
-            if left != loads {
-                store.clear_loads(table)?;
-                store.record_loads(table, left)?;
             }
         }
         if kept.is_empty() {
@@ -690,13 +695,31 @@ impl MetadataStore for Recording<'_> {
         self.at(table)?.loads(table)
     }
     fn clear_loads(&self, table: (&str, &str, &str)) -> SfResult<()> {
+        let none = Partitions::Append(Vec::new());
+        self.write_table(table, none, History::Replace(Vec::new()))
+            .map(drop)
+    }
+    fn write_table(
+        &self,
+        table: (&str, &str, &str),
+        partitions: Partitions<'_>,
+        history: History,
+    ) -> SfResult<bool> {
         let _writes = Writes::hold()?;
+        let (added, emptied) = match &history {
+            History::Add(files) => (files.clone(), None),
+            History::Replace(files) => (Vec::new(), Some(files.clone())),
+        };
+        let write = |store: &dyn MetadataStore| store.write_table(table, partitions, history);
+        let Some(files) = emptied else {
+            return self.changing(table, &added, write);
+        };
         let store = self.at(table)?;
         let before = store.loads(table)?;
         let found = store.table(table.0, table.1, table.2)?;
-        self.changing(table, &[], |store| store.clear_loads(table))?;
-        let Some(found) = found else {
-            return Ok(());
+        let done = self.changing(table, &[], write)?;
+        let Some(found) = found.filter(|_| done) else {
+            return Ok(done);
         };
         let mut changes = self.txn.changes.lock().map_err(|_| poisoned())?;
         let key = table_key(table, found.created_on);
@@ -706,8 +729,9 @@ impl MetadataStore for Recording<'_> {
             change
                 .emptied
                 .get_or_insert_with(|| before.into_iter().filter(|f| !own.contains(f)).collect());
+            change.loaded = files;
         }
-        Ok(())
+        Ok(done)
     }
     fn set_grants_on(&self, key: &ObjectKey, grants: Vec<snowmock_catalog::Grant>) -> SfResult<()> {
         let _writes = Writes::hold()?;

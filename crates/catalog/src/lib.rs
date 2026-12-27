@@ -25,7 +25,7 @@ pub mod store;
 pub mod typed;
 
 pub use grant::{CurrentGrants, Grant, Grantee, NewOwner, Revoke, Securable};
-pub use load::LoadedFile;
+pub use load::{History, LoadedFile, Partitions};
 pub use memory::MemoryStore;
 pub use model::{
     Changed, ColumnDef, CreateMode, Created, Database, Identity, Schema, Table, TableKind,

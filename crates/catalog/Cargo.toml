@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# For tests of other crates: a way to make a write fail.
+test-util = []
+
 [dependencies]
 snowmock-core.workspace = true
 rusqlite.workspace = true
