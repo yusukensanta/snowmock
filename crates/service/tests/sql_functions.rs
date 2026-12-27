@@ -567,4 +567,19 @@ fn a_column_in_the_select_list_of_a_body_over_a_table() {
         ),
         "2:4 2:4 3:5 3:5"
     );
+    // A column of the table inside goes by its own name.
+    assert_eq!(
+        rows(
+            "select f.z || ':' || f.a from s, lateral (select s.n + 1 z, w.a from w) f \
+             where s.n = 1 order by 1"
+        ),
+        "2:1 2:2 2:2"
+    );
+    // What isn't supported is refused as before.
+    for sql in [
+        "select 1 from s, w, lateral (select s.n + w.a c from w) f",
+        "select 1 from s, lateral (select s.n + count(*) c from w) f",
+    ] {
+        assert_eq!(session.fails(sql).code, "SNOWMOCK-0001", "{sql}");
+    }
 }

@@ -106,12 +106,30 @@ fn is_over_tables(plan: &LogicalPlan) -> Result<bool> {
             }
             LogicalPlan::Filter(filter) => &filter.input,
             // What is below reads nothing from beside it, and gives rows of its own.
-            tables => {
+            // A grouping or a window function is left to the engine.
+            tables @ (LogicalPlan::SubqueryAlias(_)
+            | LogicalPlan::TableScan(_)
+            | LogicalPlan::Join(_)) => {
                 let reads = tables.exists(|node| Ok(node.contains_outer_reference()))?;
-                return Ok(computed && !reads && !is_row(tables));
+                return Ok(computed && !reads);
             }
+            _ => return Ok(false),
         };
     }
+}
+
+/// Whether a column of the tables that `chain` reads is called like one of `left`,
+/// table and all, so that the two couldn't be told apart in one row.
+fn shares_a_name(chain: &LogicalPlan, left: &LogicalPlan) -> bool {
+    let mut tables = chain;
+    while let LogicalPlan::Projection(_) | LogicalPlan::Filter(_) = tables {
+        let Some(input) = tables.inputs().first().copied() else {
+            break;
+        };
+        tables = input;
+    }
+    let left = left.schema();
+    (tables.schema().columns().iter()).any(|column| left.has_column(column))
 }
 
 /// The subquery of a `FLATTEN` that is the right side of a join, and the name
@@ -158,7 +176,8 @@ fn over(
                 let expr = inner_columns(expr.clone())?;
                 exprs.push(match name {
                     Some(name) => {
-                        let column = expr.schema_name().to_string();
+                        // A column goes by its own name, without its table's.
+                        let column = expr.qualified_name().1;
                         expr.unalias().alias_qualified(Some(name.clone()), column)
                     }
                     None => expr,
@@ -288,7 +307,11 @@ fn rewrite(join: Join) -> Result<Transformed<LogicalPlan>> {
     }
     if is_over_tables(chain)? {
         let beside = subquery_of(&join.right).is_some_and(|(_, s)| reads_only(s, &join.left));
-        if join.join_type != JoinType::Inner || !join.on.is_empty() || !beside {
+        if join.join_type != JoinType::Inner
+            || !join.on.is_empty()
+            || !beside
+            || shares_a_name(chain, &join.left)
+        {
             // The engine refuses it.
             return Ok(Transformed::no(LogicalPlan::Join(join)));
         }
