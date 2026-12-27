@@ -229,20 +229,26 @@ impl StageStore {
             digest,
         };
         let (data, meta) = (path(DATA, key)?, path(META, key)?);
-        futures::executor::block_on(async {
-            // Both are written before the lock is taken: under it there is
-            // then little left that can fail.
+        // Both are written before the lock is taken: under it there is then
+        // little left that can fail.
+        let (new_data, new_meta) = futures::executor::block_on(async {
             let new_data = self
                 .set_aside(bytes)
                 .await
                 .map_err(|e| stage_error("put", e))?;
-            let new_meta = match self.set_aside(sidecar(&file).into_bytes()).await {
-                Ok(new_meta) => new_meta,
+            match self.set_aside(sidecar(&file).into_bytes()).await {
+                Ok(new_meta) => Ok((new_data, new_meta)),
                 Err(e) => {
                     let _ = self.store.delete(&new_data).await;
-                    return Err(stage_error("put metadata", e));
+                    Err(stage_error("put metadata", e))
                 }
-            };
+            }
+        })?;
+        let _swap = self
+            .swapping
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        futures::executor::block_on(async {
             let done = self.swap((new_data.clone(), &data), (new_meta.clone(), &meta));
             let done = done.await;
             if done.is_err() {
@@ -258,16 +264,12 @@ impl StageStore {
     ///
     /// The metadata of a file that they replace goes first: a server that
     /// stops in between leaves no file, not new bytes with the old size and
-    /// MD5.
+    /// MD5. Call it with the lock held to write.
     async fn swap(
         &self,
         (new_data, data): (ObjectPath, &ObjectPath),
         (new_meta, meta): (ObjectPath, &ObjectPath),
     ) -> SfResult<()> {
-        let _swap = self
-            .swapping
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
         let old = match self.store.get(meta).await {
             Ok(found) => Some(
                 found
@@ -295,9 +297,12 @@ impl StageStore {
         if self.cut.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(stage_error("put metadata", "cut"));
         }
-        self.name(new_meta, meta)
-            .await
-            .map_err(|e| stage_error("put metadata", e))
+        if let Err(e) = self.name(new_meta, meta).await {
+            // The old file is gone by now, and the new one isn't listed.
+            let _ = self.store.delete(data).await;
+            return Err(stage_error("put metadata", e));
+        }
+        Ok(())
     }
 
     /// The file `key`, if there is one.
