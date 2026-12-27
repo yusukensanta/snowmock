@@ -1,4 +1,4 @@
-# The REST API for `snow object create` (fidelity L2)
+# The REST API for `snow object create`
 
 ## How Snowflake does it
 
@@ -12,9 +12,8 @@ The command takes the session token of the connector. To find where objects of a
 
 | Type | Fields |
 |---|---|
-| `database` | `name`, `kind`, `comment`, `data_retention_time_in_days` |
-| `schema` | those of a database, `managed_access` |
-| `table` | `name`, `kind`, `columns`, `constraints` (`PRIMARY KEY`, `UNIQUE`), `cluster_by` (column names), `comment`, `data_retention_time_in_days` |
+| `database`, `schema` | `name`, `kind`, `comment` |
+| `table` | `name`, `kind`, `columns`, `constraints` (`PRIMARY KEY`, `UNIQUE`), `cluster_by` (column names), `comment` |
 | a column | `name`, `datatype`, `nullable`, `default`, `autoincrement`, `autoincrement_start`, `autoincrement_increment`, `constraints`, `comment` |
 | `view` | `name`, `columns` (`name`, `comment`), `query`, `secure`, `comment` |
 | `warehouse` | `name`, `warehouse_size`, `warehouse_type`, `scaling_policy`, `auto_suspend`, `auto_resume`, `initially_suspended`, `min_cluster_count`, `max_cluster_count`, `comment` |
@@ -28,7 +27,7 @@ A `GET` of a collection runs `SHOW` and answers with the names.
 
 - **Only what `snow object create` needs.** A `GET` of a collection gives only the `name` of each object and takes no filters. There is no `GET` of one object but a database, and no `PUT` or `DELETE`.
 - **Other types** of the CLI (`task`, `stream`, `user`, `procedure`, …) are `404`, which the CLI reports as not supported; use `snow sql`.
-- **Other fields** are refused with `400` and `SNOWMOCK-0001`, which the server's log names. A view's column can't have a `datatype`, and there are no foreign keys or checks.
+- **Other fields** are refused with `400` and `SNOWMOCK-0001`, which the server's log names. Among them are data retention and managed access, which the SQL doesn't keep. A view's column can't have a `datatype`, and there are no foreign keys or checks.
 - **A request is a statement of the session.** It shows in `LAST_QUERY_ID`, and creating a database or schema makes it the current one, as `CREATE` does.
 - **A missing schema** makes the CLI say that the type isn't supported: its probe for the collection is `404`.
 - **Messages and status codes** are not recorded from Snowflake.

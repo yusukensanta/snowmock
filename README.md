@@ -135,7 +135,7 @@ snow stage copy -c snowmock people.csv @d.s.files
 snow object list table -c snowmock --database d --schema s
 ```
 
-`snow stage execute` runs files of plain SQL statements (no `-D` variables, which need templates). Not working yet: `snow object create` (the REST API under `/api/v2`, #889), and `snow sql --format json` or `json_ext` of a `BINARY` value, on which `snow` fails because snowmock answers in the JSON result format (#880).
+`snow stage execute` runs files of plain SQL statements (no `-D` variables, which need templates). `snow object create` uses the REST API under `/api/v2`, of which snowmock serves what that command needs, for databases, schemas, tables, views, warehouses, roles and internal stages ([REST API](docs/internals/rest-api.md)). Not working yet: `snow sql --format json` or `json_ext` of a `BINARY` value, on which `snow` fails because snowmock answers in the JSON result format (#880).
 
 ## What works
 
@@ -146,7 +146,7 @@ snow object list table -c snowmock --database d --schema s
 | Terraform provider | Tested in CI with warehouses, account roles, users and grants |
 | Go driver (2.4.1) | Tested in CI with queries, errors and file transfers |
 | dbt (dbt-core 1.12.8, dbt-snowflake 1.12.6) | Tested in CI with seeds, views, tables, incremental models (microbatch too), snapshots, data and unit tests, `docs generate` and `clone` |
-| Snowflake CLI (`snow` 3.36.0) | Tested in CI with `connection`, `sql`, `stage` and `object list`, `describe` and `drop`; `object create` doesn't work ([below](#snowflake-cli)) |
+| Snowflake CLI (`snow` 3.36.0) | Tested in CI with `connection`, `sql`, `stage` and `object list`, `describe`, `drop` and `create` ([below](#snowflake-cli)) |
 | SQLAlchemy (snowflake-sqlalchemy 2.1.0, with pandas and Alembic) | Tested in CI with Core and ORM statements, reflection, `MergeInto`, `CopyIntoStorage`, `read_sql`/`to_sql` and a migration |
 | Snowpark for Python (1.60.0) | Tested in CI with DataFrame operations, `save_as_table`, `merge`, `update`, `delete`, `cache_result`, asynchronous queries, reading a stage with a schema, or a Parquet file without one, and closing a session. Python UDFs and stored procedures are refused; `to_pandas` differs without Arrow results (#880); `read.csv` and `read.json` without a schema give one column, with only a warning in the log (#938); other gaps are in #870 |
 | Other clients | Not tested |

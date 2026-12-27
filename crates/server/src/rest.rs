@@ -6,6 +6,7 @@
 //! A field that snowmock doesn't turn into SQL is refused, not dropped.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use axum::Json;
@@ -205,7 +206,18 @@ fn identifiers(list: Vec<Value>) -> SfResult<String> {
     Ok(names.collect::<SfResult<Vec<_>>>()?.join(", "))
 }
 
-/// A data type: words, then perhaps sizes in brackets.
+/// The data types that are more than one word.
+const LONG_TYPES: [&str; 6] = [
+    "DOUBLE PRECISION",
+    "CHARACTER VARYING",
+    "CHAR VARYING",
+    "NCHAR VARYING",
+    "TIMESTAMP WITH TIME ZONE",
+    "TIMESTAMP WITHOUT TIME ZONE",
+];
+
+/// A data type: its name, then perhaps sizes in brackets. No other words, which
+/// would be clauses of the column.
 fn data_type(text: String) -> SfResult<String> {
     let (words, sizes) = match text.split_once('(') {
         Some((words, rest)) => (words, rest.strip_suffix(')')),
@@ -215,7 +227,10 @@ fn data_type(text: String) -> SfResult<String> {
         part.chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ' ' || c == also)
     };
-    if !words.trim().is_empty() && plain(words, '_') && sizes.is_some_and(|s| plain(s, ',')) {
+    let name = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    let one = !name.is_empty() && !name.contains(' ');
+    let known = one || LONG_TYPES.iter().any(|t| t.eq_ignore_ascii_case(&name));
+    if known && plain(words, '_') && sizes.is_some_and(|s| plain(s, ',')) {
         Ok(text)
     } else {
         Err(invalid(format!("{text} is not a data type")))
@@ -234,8 +249,10 @@ fn constraint(value: Value, of_a_column: bool) -> SfResult<String> {
     let mut text = name.map_or_else(String::new, |name| format!("CONSTRAINT {name} "));
     text.push_str(&kind);
     let columns = fields.list("column_names")?;
-    if !of_a_column {
-        text.push_str(&format!(" ({})", identifiers(columns)?));
+    if of_a_column && !columns.is_empty() {
+        return Err(invalid("a column's constraint names no columns"));
+    } else if !of_a_column {
+        let _ = write!(text, " ({})", identifiers(columns)?);
     }
     fields.done()?;
     Ok(text)
@@ -252,20 +269,24 @@ fn column(value: Value) -> SfResult<String> {
         text.push_str(" NOT NULL");
     }
     if let Some(default) = fields.text("default")? {
-        text.push_str(&format!(" DEFAULT {default}"));
+        let _ = write!(text, " DEFAULT {default}");
     }
     let start = fields.number("autoincrement_start")?;
     let step = fields.number("autoincrement_increment")?;
-    if fields.flag("autoincrement")? == Some(true) || start.is_some() || step.is_some() {
+    let autoincrement = fields.flag("autoincrement")?;
+    if autoincrement == Some(false) && (start.is_some() || step.is_some()) {
+        return Err(invalid("a start or increment without autoincrement"));
+    }
+    if autoincrement == Some(true) || start.is_some() || step.is_some() {
         let (start, step) = (start.unwrap_or(1), step.unwrap_or(1));
-        text.push_str(&format!(" AUTOINCREMENT START {start} INCREMENT {step}"));
+        let _ = write!(text, " AUTOINCREMENT START {start} INCREMENT {step}");
     }
     for value in fields.list("constraints")? {
         text.push(' ');
         text.push_str(&constraint(value, true)?);
     }
     if let Some(comment) = fields.text("comment")? {
-        text.push_str(&format!(" COMMENT {}", literal(&comment)));
+        let _ = write!(text, " COMMENT {}", literal(&comment));
     }
     fields.done()?;
     Ok(text)
@@ -317,21 +338,11 @@ fn statement(
     let mut before = "";
     if matches!(kind, Kind::Database | Kind::Schema | Kind::Table) {
         before = transient(kind, fields.text("kind")?.or(query_kind))?;
+    } else if query_kind.is_some() {
+        return Err(SfError::not_supported("the kind of this type of object"));
     }
     let mut after = String::new();
-    let number = |fields: &mut Fields, after: &mut String, name: &str| -> SfResult<()> {
-        if let Some(value) = fields.number(name)? {
-            after.push_str(&format!(" {} = {value}", name.to_ascii_uppercase()));
-        }
-        Ok(())
-    };
     match kind {
-        Kind::Database | Kind::Schema => {
-            if kind == Kind::Schema && fields.flag("managed_access")? == Some(true) {
-                after.push_str(" WITH MANAGED ACCESS");
-            }
-            number(&mut fields, &mut after, "data_retention_time_in_days")?;
-        }
         Kind::Table => {
             let columns = fields.list("columns")?;
             if columns.is_empty() {
@@ -342,12 +353,11 @@ fn statement(
             for value in fields.list("constraints")? {
                 parts.push(constraint(value, false)?);
             }
-            after.push_str(&format!(" ({})", parts.join(", ")));
+            let _ = write!(after, " ({})", parts.join(", "));
             let keys = fields.list("cluster_by")?;
             if !keys.is_empty() {
-                after.push_str(&format!(" CLUSTER BY ({})", identifiers(keys)?));
+                let _ = write!(after, " CLUSTER BY ({})", identifiers(keys)?);
             }
-            number(&mut fields, &mut after, "data_retention_time_in_days")?;
         }
         Kind::View => {
             if fields.flag("secure")? == Some(true) {
@@ -358,40 +368,44 @@ fn statement(
                 let mut column = Fields::new(value)?;
                 let mut text = column.name()?;
                 if let Some(comment) = column.text("comment")? {
-                    text.push_str(&format!(" COMMENT {}", literal(&comment)));
+                    let _ = write!(text, " COMMENT {}", literal(&comment));
                 }
                 column.done()?;
                 columns.push(text);
             }
             if !columns.is_empty() {
-                after.push_str(&format!(" ({})", columns.join(", ")));
+                let _ = write!(after, " ({})", columns.join(", "));
             }
         }
         Kind::Warehouse => {
             for name in ["warehouse_size", "warehouse_type", "scaling_policy"] {
                 if let Some(value) = fields.text(name)? {
                     let name = name.to_ascii_uppercase();
-                    after.push_str(&format!(" {name} = {}", literal(&value)));
+                    let _ = write!(after, " {name} = {}", literal(&value));
                 }
             }
             for name in ["auto_suspend", "min_cluster_count", "max_cluster_count"] {
-                number(&mut fields, &mut after, name)?;
+                if let Some(value) = fields.number(name)? {
+                    let _ = write!(after, " {} = {value}", name.to_ascii_uppercase());
+                }
             }
             for name in ["auto_resume", "initially_suspended"] {
                 if let Some(value) = fields.flag(name)? {
-                    after.push_str(&format!(" {} = {value}", name.to_ascii_uppercase()));
+                    let _ = write!(after, " {} = {value}", name.to_ascii_uppercase());
                 }
             }
         }
-        Kind::Role | Kind::Stage => {}
+        // The data retention and managed access of a database or a schema are
+        // refused: the SQL doesn't keep them.
+        Kind::Database | Kind::Schema | Kind::Role | Kind::Stage => {}
     }
     if let Some(comment) = fields.text("comment")? {
-        after.push_str(&format!(" COMMENT = {}", literal(&comment)));
+        let _ = write!(after, " COMMENT = {}", literal(&comment));
     }
     if kind == Kind::View {
         let query = fields.text("query")?;
         let query = query.ok_or_else(|| invalid("a view needs a query"))?;
-        after.push_str(&format!(" AS {query}"));
+        let _ = write!(after, " AS {query}");
     }
     fields.done()?;
     let (replace, keep) = match mode {
@@ -501,7 +515,10 @@ pub(crate) async fn get(
         return Json(objects).into_response();
     };
     let wanted = match database.strip_prefix('"') {
-        Some(quoted) => quoted.trim_end_matches('"').replace("\"\"", "\""),
+        Some(quoted) => quoted
+            .strip_suffix('"')
+            .unwrap_or(quoted)
+            .replace("\"\"", "\""),
         None => database.to_ascii_uppercase(),
     };
     if listed.contains(&wanted) {
@@ -514,6 +531,7 @@ pub(crate) async fn get(
 
 /// The query string of a `POST`.
 #[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct CreateQuery {
     #[serde(rename = "createMode")]
     create_mode: Option<String>,
@@ -608,6 +626,14 @@ mod tests {
             json!({"name": "\"a\" x \""}),
             json!({"name": "a", "columns": [{"name": "i", "datatype": "int) select (1"}]}),
             json!({"name": "a", "columns": [{"name": "i", "datatype": "int, j int"}]}),
+            json!({"name": "a", "columns": [{"name": "i", "datatype": "int primary key"}]}),
+            json!({"name": "a", "columns": [{"name": "i", "datatype": "varchar collate x"}]}),
+            json!({"name": "a", "columns": [{"name": "i", "datatype": "int", "autoincrement": false,
+                "autoincrement_start": 5}]}),
+            json!({"name": "a", "columns": [{"name": "i", "datatype": "int", "constraints":
+                [{"constraint_type": "UNIQUE", "column_names": ["j"]}]}]}),
+            json!({"name": "a", "data_retention_time_in_days": 7,
+                "columns": [{"name": "i", "datatype": "int"}]}),
         ] {
             assert!(
                 sql(Kind::Table, &["d", "s"], definition.clone()).is_err(),
