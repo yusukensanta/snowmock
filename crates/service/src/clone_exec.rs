@@ -10,7 +10,7 @@ use snowmock_catalog::grant::{self, Grant, Securable};
 use snowmock_catalog::object_types::{OBJECT_TYPES, Scope};
 use snowmock_catalog::{
     CatalogObject, CreateMode, Created, Database, ObjectKey, PartitionMeta, Schema, Table,
-    TableKind, already_exists, does_not_exist, sequence,
+    TableKind, already_exists, does_not_exist, sequence, typed,
 };
 use snowmock_core::{SfError, SfResult, Timestamp};
 use snowmock_sql::{Compiled, ContainerClone, ObjectClone};
@@ -24,12 +24,15 @@ const PUBLIC: &str = "PUBLIC";
 
 /// The schema-level objects that a clone has. A clone of a schema with
 /// anything else is refused, since what Snowflake does with it isn't modelled.
-const CLONED: [&str; 6] = [
+const CLONED: [&str; 9] = [
     "FILE FORMAT",
     "FUNCTION",
     "PROCEDURE",
     "SEQUENCE",
     "STAGE",
+    "STREAM",
+    "TAG",
+    "TASK",
     "VIEW",
 ];
 
@@ -57,6 +60,25 @@ impl Moved<'_> {
             )
         })
     }
+}
+
+/// A stream's source and a task's predecessors inside what is cloned are the
+/// clone's (recorded).
+fn move_references(object: &mut CatalogObject, moved: &Moved<'_>) {
+    let Some(refers) = object.properties.get_mut(typed::REFERS) else {
+        return;
+    };
+    let names = refers.split('\u{1e}').map(|name| {
+        let mut parts = name.splitn(3, '\u{1f}');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(d), Some(s), Some(n)) => match moved.to(d, s) {
+                Some((d, s)) => [d.as_str(), s.as_str(), n].join("\u{1f}"),
+                None => name.to_string(),
+            },
+            _ => name.to_string(),
+        }
+    });
+    *refers = names.collect::<Vec<_>>().join("\u{1e}");
 }
 
 fn refused(what: &str) -> SfError {
@@ -334,6 +356,7 @@ impl CatalogExec<'_> {
                 new.key.schema = Some(to_s);
                 new.created_on = self.now;
                 new.owner.clone_from(&self.context.role);
+                move_references(&mut new, moved);
                 let key = new.key.clone();
                 self.store.create_object(new, CreateMode::Fail)?;
                 self.regrant(grants, &object.owner, &object.key, &key)?;

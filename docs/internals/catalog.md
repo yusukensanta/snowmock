@@ -114,13 +114,15 @@ Recorded 2026-12-26 for a schema:
 - **Cloned:** tables (as for [a table](#create-table--clone); Snowflake gives them one time of creation, snowmock a microsecond apart, because it finds a table again by that time), views, sequences, file formats, functions and external stages. An internal stage is left out. A clone's table stages are empty.
 - **References into the schema point into the clone:** a default that reads a sequence, and a foreign key. Those to another schema stay. A view keeps its text, so a full name in it still reads the source, and a bare name reads the clone.
 - A sequence goes on where the source's stands.
+- **Tasks, streams and tags** are cloned (recorded 2026-12-27). A cloned task is suspended, and its predecessors are the clone's. A stream on a table or view inside the schema is on the clone's, one on an outside object stays on it; the clone has none of the unread records, and snowmock's streams hold none. Up to v0.15.0 a schema with one of these was refused.
+- A pipe that reads an internal stage is left out on Snowflake (recorded 2026-12-27). snowmock still refuses a schema with a pipe: what it does with one on an external stage is not recorded.
 - The objects keep the grants on them; the schema does not get those on the source schema.
 - A transient clone, also one in a transient database, makes every table transient. A permanent clone of a transient schema is `002120`.
 - `002002` for a name that is taken, `002003` for a missing source, also with `IF NOT EXISTS`, `003001` for `INFORMATION_SCHEMA`. `CREATE OR REPLACE SCHEMA s CLONE s` succeeds. The clone becomes the current schema.
 
 A database clone does the same for every schema, with references between them; the schemas keep their grants, the database does not. **This is not verified against Snowflake**: no database was made on the account. It follows the schema recordings and [Cloning considerations](https://docs.snowflake.com/en/user-guide/object-clone).
 
-`SNOWMOCK-0001`: `AT` and `BEFORE`, `INCLUDING INTERNAL STAGES`, `IGNORE …`, and a source with a temporary table or object, with an object of another type (a task, stream, pipe, dynamic table and so on), or with an object of the database itself, such as a database role. Snowflake clones many of these, each with rules of its own.
+`SNOWMOCK-0001`: `AT` and `BEFORE`, `INCLUDING INTERNAL STAGES`, `IGNORE …`, and a source with a temporary table or object, with an object of another type (a pipe, dynamic table, alert and so on), or with an object of the database itself, such as a database role. Snowflake clones many of these, each with rules of its own.
 
 Not verified against Snowflake either: who owns the cloned objects (snowmock: the role that clones, as for a table), procedures, future grants of the source schema (not copied), and whether future grants of the database reach the cloned objects (here they do, besides the copied ones).
 

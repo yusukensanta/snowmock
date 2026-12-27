@@ -298,12 +298,46 @@ fn what_snowmock_cannot_clone_in_a_schema_is_refused() {
     s.run("create temporary table d.a.tmp (a int)");
     assert_eq!(s.code("create schema d.b clone d.a"), "SNOWMOCK-0001");
     s.run("drop table d.a.tmp");
-    s.run("create task d.a.job as select 1");
+    s.run("create pipe d.a.feed as copy into d.a.p from @d.a.internal");
     assert_eq!(s.code("create schema d.b clone d.a"), "SNOWMOCK-0001");
     assert_eq!(s.code("create database e clone d"), "SNOWMOCK-0001");
     assert_eq!(s.cells("show schemas in database d", &["name"]).len(), 3);
     s.run("create schema clone");
     assert_eq!(s.rows("select current_schema()"), ["CLONE"]);
+}
+
+/// Recorded: tasks, streams and tags are cloned, and what they name inside the
+/// schema is the clone's.
+#[test]
+fn tasks_streams_and_tags_are_cloned() {
+    let s = source();
+    for sql in [
+        "create schema d.other",
+        "create table d.other.far (a int)",
+        "create task d.a.head schedule = '60 minute' as select 1",
+        "create task d.a.tail after d.a.head as select 2",
+        "create stream d.a.near on table d.a.p",
+        "create stream d.a.away on table d.other.far append_only = true",
+        "create tag d.a.label comment = 'mine'",
+        "create schema d.b clone d.a",
+        "drop schema d.a",
+    ] {
+        s.run(sql);
+    }
+    assert_eq!(
+        s.cells("show tasks in schema d.b", &["name", "state", "predecessors"]),
+        ["HEAD|suspended|[]", "TAIL|suspended|[\n  \"D.B.HEAD\"\n]"]
+    );
+    let ddl = |name: &str| s.rows(&format!("select get_ddl('stream', 'd.b.{name}')"));
+    assert_eq!(ddl("near"), ["create or replace stream NEAR on table P;"]);
+    assert_eq!(
+        ddl("away"),
+        ["create or replace stream AWAY on table OTHER.FAR append_only = true;"]
+    );
+    assert_eq!(
+        s.cells("show tags in schema d.b", &["name", "comment"]),
+        ["LABEL|mine"]
+    );
 }
 
 /// A table is found again by the time it was made, so the tables of one clone
