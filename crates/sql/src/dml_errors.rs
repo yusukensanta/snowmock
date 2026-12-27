@@ -10,6 +10,7 @@ use sqlparser::ast::{Expr, Function, Ident, OrderBySort, WindowType};
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer};
 
+use crate::lexical;
 use crate::names::canon;
 
 /// A statement's tokens, without spaces and comments.
@@ -26,8 +27,9 @@ fn place(at: Location) -> String {
 
 impl Tokens {
     pub(crate) fn of(sql: &str) -> Self {
+        let sql = lexical::blank_paths(sql);
         Self(
-            Tokenizer::new(&SnowflakeDialect {}, sql)
+            Tokenizer::new(&SnowflakeDialect {}, &sql)
                 .tokenize_with_location()
                 .unwrap_or_default()
                 .into_iter()
@@ -519,6 +521,33 @@ mod tests {
                 "IGNORE",
                 "line 1 at position 34",
                 "line 1 at position 46",
+            ),
+            // What would start a comment or a string elsewhere is part of a
+            // stage's path (recorded, #952).
+            (
+                "COPY INTO @s//a FROM (SELECT LAG(x IGNORE NULLS) OVER (ORDER BY x) FROM t)",
+                "IGNORE",
+                "line 1 at position 35",
+                "line 1 at position 47",
+            ),
+            (
+                "COPY INTO @s/é/*'-- FROM (SELECT LAG(x IGNORE NULLS) OVER (ORDER BY x) FROM t)",
+                "IGNORE",
+                "line 1 at position 39",
+                "line 1 at position 51",
+            ),
+            // A slash in a quoted name doesn't start the path.
+            (
+                "COPY INTO @\"a/b\" FROM (SELECT LAG(x IGNORE NULLS) OVER (ORDER BY x) FROM t)",
+                "IGNORE",
+                "line 1 at position 36",
+                "line 1 at position 48",
+            ),
+            (
+                "SELECT LAG($1 IGNORE NULLS) OVER (ORDER BY $1) FROM @s/a//b",
+                "IGNORE",
+                "line 1 at position 14",
+                "line 1 at position 26",
             ),
             (
                 "SELECT\n  lag(x   ignore nulls) OVER (ORDER BY x)\nFROM t",

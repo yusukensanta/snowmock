@@ -22,6 +22,7 @@ use snowmock_sql::{
 };
 
 use crate::info_schema::missing;
+use crate::temporary::is_temporary;
 use crate::variables::Variables;
 
 /// The most views one statement reads. Each query that [`Views::expand`]
@@ -33,16 +34,20 @@ const MOST: usize = 1000;
 /// A full name: database, schema, object.
 pub(crate) type Full = [String; 3];
 
-/// The stored view of a name, if there is one.
-pub(crate) fn object(store: &dyn MetadataStore, name: &Full) -> SfResult<Option<CatalogObject>> {
-    let [database, schema, view] = name;
-    store.object(&ObjectKey {
+/// The key of the view of a name.
+pub(crate) fn key([database, schema, view]: &Full) -> ObjectKey {
+    ObjectKey {
         kind: "VIEW".to_string(),
         database: Some(database.clone()),
         schema: Some(schema.clone()),
         name: view.clone(),
         signature: String::new(),
-    })
+    }
+}
+
+/// The stored view of a name, if there is one.
+pub(crate) fn object(store: &dyn MetadataStore, name: &Full) -> SfResult<Option<CatalogObject>> {
+    store.object(&key(name))
 }
 
 /// Snowflake's error for a view whose query can't be compiled: the view's
@@ -196,6 +201,18 @@ impl Views<'_> {
             let Some(view) = object(self.store, &name)? else {
                 return Err(missing(&ObjName(name.to_vec())));
             };
+            // A temporary view that was made over a view of its name can
+            // read that name, and reads itself then (recorded).
+            if open.last() == Some(&name) && is_temporary("VIEW", &view.properties) {
+                let itself = SfError::new(
+                    "002094",
+                    "42601",
+                    format!(
+                        "SQL compilation error: \nView definition refers to view being defined: {table}"
+                    ),
+                );
+                return Err(in_view(&name, itself));
+            }
             if open.contains(&name) {
                 return Err(SfError::not_supported(format!(
                     "view '{}' that reads itself",

@@ -58,6 +58,7 @@ mod limits;
 mod marked;
 mod merge;
 pub mod names;
+mod old_routine;
 mod one_key;
 mod pivot;
 mod placeholder;
@@ -73,6 +74,7 @@ mod select;
 mod sequence;
 mod session;
 mod session_functions;
+mod set_cells;
 mod show;
 mod source;
 mod source_names;
@@ -123,6 +125,7 @@ pub use limits::{is_large, stack_size};
 pub use marked::mark_arguments;
 pub use merge::{ByName, Merge, MergeClause, MergeStatement, ROW_NUMBER, TARGET};
 pub use names::ObjName;
+pub use old_routine::{UpgradedRoutine, upgraded_routine};
 pub use one_key::written_names;
 pub use placeholder::Placeholder;
 pub use query::{
@@ -137,6 +140,7 @@ pub use sequence::{
 };
 pub use session::{SessionChange, SessionValue};
 pub use session_functions::{SessionCalls, default_session_calls, default_with_session};
+pub use set_cells::{SET_CELL, mark_set_branches};
 pub use stage::first_word;
 pub use staged::{Keys, METADATA as STAGED_METADATA, StagedRead, keys_read};
 pub use star::is_own_column;
@@ -1246,6 +1250,10 @@ mod tests {
                 "create scoped temporary file format if not exists f type = csv",
                 "create temporary file format if not exists f type = csv",
             ),
+            (
+                "create scoped temporary view v as select 1",
+                "create        temporary view v as select 1",
+            ),
         ] {
             assert_eq!(
                 format!("{:?}", compile(scoped).unwrap()),
@@ -1257,7 +1265,6 @@ mod tests {
             "create scoped table t (a int)",
             "create scoped transient table t (a int)",
             "create temporary scoped table t (a int)",
-            "create scoped temporary view v as select 1",
         ] {
             assert!(compile(sql).is_err(), "{sql}");
         }

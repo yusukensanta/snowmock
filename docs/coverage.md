@@ -2036,7 +2036,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SYSTEM$TASK_DEPENDENTS_ENABLE`](https://docs.snowflake.com/en/sql-reference/functions/system_task_dependents_enable) | Not supported |
 | [`SYSTEM$TASK_RUNTIME_INFO`](https://docs.snowflake.com/en/sql-reference/functions/system_task_runtime_info) | Not supported |
 | [`SYSTEM$TRIGGER_LISTING_REFRESH`](https://docs.snowflake.com/en/sql-reference/functions/system_trigger_listing_refresh) | Not supported |
-| [`SYSTEM$TYPEOF`](https://docs.snowflake.com/en/sql-reference/functions/system_typeof) | Not supported |
+| [`SYSTEM$TYPEOF`](https://docs.snowflake.com/en/sql-reference/functions/system_typeof) | Emulated |
 | [`SYSTEM$UNBLOCK_INTERNAL_STAGES_PUBLIC_ACCESS`](https://docs.snowflake.com/en/sql-reference/functions/system_unblock_internal_stages_public_access) | Not supported |
 | [`SYSTEM$UNBLOCK_SNOWFLAKE_MANAGED_STORAGE_VOLUME_PUBLIC_ACCESS`](https://docs.snowflake.com/en/sql-reference/functions/system_unblock_snowflake_managed_storage_volume_public_access) | Not supported |
 | [`SYSTEM$UNLINK_ORGANIZATION_USER`](https://docs.snowflake.com/en/sql-reference/functions/system_unlink_organization_user) | Not supported |

@@ -91,7 +91,7 @@ fn widened_literal(f: ScalarFunction) -> ScalarFunction {
 }
 
 /// The literal `value`, with its length in its metadata if it has one.
-fn tagged(value: ScalarValue) -> Expr {
+pub(crate) fn tagged(value: ScalarValue) -> Expr {
     let metadata = length(&value)
         .map(|n| FieldMetadata::from(BTreeMap::from([(sized::LENGTH.to_string(), n.to_string())])));
     Expr::Literal(value, metadata)

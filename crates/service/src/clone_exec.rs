@@ -17,6 +17,7 @@ use snowmock_sql::{Compiled, ContainerClone, ObjectClone};
 
 use crate::catalog_exec::{CatalogExec, Output};
 use crate::info_schema::no_privileges;
+use crate::temporary::is_temporary;
 
 const INFORMATION_SCHEMA: &str = "INFORMATION_SCHEMA";
 const PUBLIC: &str = "PUBLIC";
@@ -69,13 +70,6 @@ fn transient_source() -> SfError {
         "0A000",
         "SQL compilation error: Transient object cannot be cloned to a permanent object.",
     )
-}
-
-fn is_temporary(object: &CatalogObject) -> bool {
-    object
-        .properties
-        .get("MODIFIERS")
-        .is_some_and(|words| words.split(' ').any(|w| w == "TEMPORARY" || w == "TEMP"))
 }
 
 impl CatalogExec<'_> {
@@ -262,11 +256,19 @@ impl CatalogExec<'_> {
             let found = self
                 .store
                 .objects(ty.storage_name(), Some(&database), Some(&name))?;
-            for object in found {
+            for mut object in found {
+                // A temporary view stays behind; what it hides is cloned
+                // (recorded).
+                if ty.storage_name() == "VIEW" && is_temporary("VIEW", &object.properties) {
+                    match self.store.permanent_object(&object.key)? {
+                        Some(permanent) => object = permanent,
+                        None => continue,
+                    }
+                }
                 if !CLONED.contains(&ty.storage_name()) {
                     return Err(refused(&format!("a schema with a {}", ty.name)));
                 }
-                if is_temporary(&object) {
+                if is_temporary(ty.storage_name(), &object.properties) {
                     return Err(refused("a schema with a temporary object"));
                 }
                 // An internal stage is left out, as by Snowflake.

@@ -24,7 +24,7 @@
 - `GET_DDL` works as an item of a `SELECT` without a table, with constant arguments. It is not available in `SET`, a view or a query over a table.
 - Functions, procedures, streams, tasks, pipes, warehouses and the other types are refused (`SNOWMOCK-0001`), and so is a schema or database that holds one (stages aside). So are file formats other than `CSV` and `JSON`, temporary file formats, options that are not recorded, a quote inside an item of `NULL_IF`, and views other than plain and `SECURE` ones.
 - A default is written in Snowflake's form for literals, calls of functions, operators, casts, `NOT`, the current date and time and `<sequence>.NEXTVAL`. Others stay as written: Snowflake rewrites some (`CASE`, `IFF`, `TO_*`) into forms of its own.
-- Not recorded: the text of a transient database or a database with a comment, the error code of an unknown type, and whether a temporary view is part of a schema.
+- Not recorded: the text of a transient database or a database with a comment, the error code of an unknown type. A temporary view is written like any view; the text of a schema has it and then the permanent view that it hides, as on Snowflake (recorded 2026-12-27).
 
 ## Try it
 

@@ -550,6 +550,25 @@ pub(crate) fn tz_texts(array: &ArrayRef, tz: Tz) -> Result<ArrayRef> {
     tz_cells(&timestamp_tz::from_array(array, tz, false)?)
 }
 
+/// Each timestamp of `array` as the text of the instant that a cast to `TIMESTAMP_LTZ`
+/// in the zone `tz` makes of it, which such a column reads as that instant.
+pub(crate) fn ltz_texts(array: &ArrayRef, tz: Tz) -> Result<ArrayRef> {
+    let instants = convert(array, &ltz_type(), tz, false)?;
+    Ok(Arc::new(
+        instants
+            .as_primitive::<TimestampNanosecondType>()
+            .iter()
+            .map(|at| {
+                let Some(at) = at else {
+                    return Ok(None);
+                };
+                let (date, time) = date_and_time(i128::from(at))?;
+                Ok(Some(format!("{OWN_TEXT}{date} {time} +00:00")))
+            })
+            .collect::<Result<StringArray>>()?,
+    ))
+}
+
 /// Each value of a `TIMESTAMP_TZ` column as text that such a column reads.
 fn tz_cells(array: &ArrayRef) -> Result<ArrayRef> {
     let (instants, offsets) = timestamp_tz::parts(array.as_struct());

@@ -113,7 +113,18 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     fn hidden_tables(&self, _database: &str) -> SfResult<Vec<(Table, Vec<PartitionMeta>)>> {
         Ok(Vec::new())
     }
-    /// The permanent table that a temporary one of this name hides, if any.
+    /// The permanent objects of a type in `database` that temporary ones of
+    /// this store hide.
+    fn hidden_objects(&self, _kind: &str, _database: &str) -> SfResult<Vec<CatalogObject>> {
+        Ok(Vec::new())
+    }
+    /// The object of `key` that isn't a session's own: the one that a
+    /// temporary object hides, or the object itself.
+    fn permanent_object(&self, key: &ObjectKey) -> SfResult<Option<CatalogObject>> {
+        self.object(key)
+    }
+    /// The permanent table that a temporary table or view of this name hides,
+    /// if any.
     fn hidden_table(&self, _database: &str, _schema: &str, _name: &str) -> SfResult<Option<Table>> {
         Ok(None)
     }

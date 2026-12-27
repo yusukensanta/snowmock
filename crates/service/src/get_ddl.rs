@@ -12,6 +12,7 @@ use snowmock_core::{SfError, SfResult};
 use snowmock_sql::{ddl_default, quoted_comment, view_tail};
 
 use crate::catalog_exec::CatalogExec;
+use crate::temporary::makes_temporary;
 
 /// The words that are quoted as names, as recorded.
 const RESERVED: &[&str] = &[
@@ -307,6 +308,10 @@ impl CatalogExec<'_> {
             out.push_str(&self.table_ddl(table, full)?);
         }
         let mut views = self.store.objects("VIEW", Some(database), Some(name))?;
+        // What temporary views hide comes after them, as on Snowflake: run
+        // again, the text leaves the permanent view.
+        let hidden = self.store.hidden_objects("VIEW", database)?.into_iter();
+        views.extend(hidden.filter(|view| view.key.schema.as_deref() == Some(name)));
         views.sort_by(|a, b| a.key.name.cmp(&b.key.name));
         for view in &views {
             out.push('\n');
@@ -371,8 +376,13 @@ impl CatalogExec<'_> {
         let (Some(database), Some(schema)) = (&view.key.database, &view.key.schema) else {
             return Err(SfError::internal("view without a schema"));
         };
+        // Recorded: that a view is temporary isn't written.
         let modifiers = view.properties.get("MODIFIERS").map_or("", String::as_str);
-        let secure = match modifiers {
+        let modifiers: Vec<&str> = modifiers
+            .split(' ')
+            .filter(|word| !makes_temporary("VIEW", word) && !["LOCAL", "GLOBAL"].contains(word))
+            .collect();
+        let secure = match modifiers.join(" ").as_str() {
             "" => "",
             "SECURE" => "secure ",
             other => {

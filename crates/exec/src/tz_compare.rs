@@ -32,12 +32,13 @@ use datafusion::logical_expr::{
     ScalarUDF, Subquery, binary_expr, lit,
 };
 
-use crate::format_funcs::scale_of;
+use crate::format_funcs::{self, scale_of};
 use crate::ltz::{input_schema, keys_as_positions, ltz_type, map_named, positions_as_keys};
 use crate::outer_refs;
 use crate::timestamp_tz::{self, is_timestamp_tz};
 use crate::variant;
-use crate::{branches, iff};
+use crate::widths::{self, Width};
+use crate::{branches, iff, mixed_bytes};
 
 fn is_tz(expr: &Expr, schema: &DFSchema) -> bool {
     expr.type_of(schema).is_ok_and(|t| is_timestamp_tz(&t))
@@ -408,13 +409,61 @@ fn node(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
 #[derive(Debug)]
 pub(crate) struct Planner {
     cast: Arc<ScalarUDF>,
+    width: Arc<ScalarUDF>,
 }
 
 impl Planner {
     pub(crate) fn new(time_zone: &str) -> Self {
         Self {
             cast: Arc::new(timestamp_tz::function(time_zone)),
+            width: Arc::new(widths::tag_function()),
         }
+    }
+
+    /// `NULLIF` of a `TIMESTAMP_TZ` and another type compares instants and gives
+    /// the first argument with its own type (recorded 2026-12-27, #918). `None`
+    /// for other arguments; the engine compares two of one type itself.
+    fn nullif(&self, args: &[Expr], schema: &DFSchema) -> Result<Option<Expr>> {
+        let [first, second] = args else {
+            return Ok(None);
+        };
+        let tz = (is_tz(first, schema), is_tz(second, schema));
+        if tz.0 == tz.1 {
+            return Ok(None);
+        }
+        let (first_type, second_type) = (first.type_of(schema)?, second.type_of(schema)?);
+        // A `VARIANT` is read as the other type ([`crate::variant`]).
+        let structured = |t: &DataType| matches!(t, DataType::Struct(_)) && !is_timestamp_tz(t);
+        if first_type.is_null()
+            || second_type.is_null()
+            || structured(&first_type)
+            || structured(&second_type)
+        {
+            return Ok(None);
+        }
+        if !compares(first, schema) || !compares(second, schema) {
+            return if tz.0 {
+                Err(mixed_bytes::unlike(first, second, schema)?)
+            } else {
+                Ok(None)
+            };
+        }
+        // Compared as `=` compares them, which reads a `DATE` of any year.
+        let (mut left, mut right) = (first.clone(), second.clone());
+        instants(&mut [&mut left, &mut right], schema);
+        let equal = binary_expr(left, Operator::Eq, right);
+        let null = lit(ScalarValue::try_from(&first_type)?);
+        let case = Expr::Case(Case::new(
+            None,
+            vec![(Box::new(equal), Box::new(null))],
+            Some(Box::new(first.clone())),
+        ));
+        Ok(Some(match Width::of_expr(first, schema)? {
+            width @ (Width::Time(_) | Width::Ltz(_) | Width::Ntz(_) | Width::Mixed(_)) => {
+                format_funcs::tag(&self.width, case, Some(width))
+            }
+            _ => case,
+        }))
     }
 
     /// Casts `values`, of which a call returns one, to `TIMESTAMP_TZ` if one of them is
@@ -450,6 +499,11 @@ impl ExprPlanner for Planner {
         mut expr: RawScalarExpr,
         schema: &DFSchema,
     ) -> Result<PlannerResult<RawScalarExpr>> {
+        if expr.func.name() == "nullif"
+            && let Some(planned) = self.nullif(&expr.args, schema)?
+        {
+            return Ok(PlannerResult::Planned(planned));
+        }
         let mut values: Vec<&mut Expr> = match (expr.func.name(), expr.args.as_mut_slice()) {
             (branches::CASE, [Expr::Case(case)]) => {
                 let thens = case

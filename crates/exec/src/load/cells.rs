@@ -2,6 +2,7 @@
 //! `VARIANT` value of it is (recorded 2026-12-26). `COPY` gives the column a
 //! text, so this makes the text that the column's cast reads as that.
 
+use arrow::array::timezone::Tz;
 use arrow::array::{Array, ArrayRef, AsArray};
 use arrow::datatypes::{DataType, Field, TimeUnit, TimestampNanosecondType};
 use snowmock_core::{SfError, SfResult, SfType, civil};
@@ -141,8 +142,14 @@ impl Columns {
             let texts = self.seconds(at, values, to, zone)?;
             return Ok(own_texts(texts, formats.reads()));
         }
-        if matches!(to, SfType::TimestampTz { .. }) && matches!(from, DataType::Timestamp(_, _)) {
-            return self.zoned(at, zone);
+        // Not as text: in an hour that the clocks skip, a string is another instant than
+        // the timestamp that it shows.
+        if matches!(from, DataType::Timestamp(_, _)) {
+            match to {
+                SfType::TimestampTz { .. } => return self.zoned(at, zone, ltz::tz_texts),
+                SfType::TimestampLtz { .. } => return self.zoned(at, zone, ltz::ltz_texts),
+                _ => {}
+            }
         }
         if self.bytes[at] && matches!(to, SfType::Binary { .. }) && formats.reads_binary() {
             return Ok(values.iter().map(|v| v.as_ref().map(own)).collect());
@@ -184,19 +191,25 @@ impl Columns {
         self.written(at, &typed, local.then_some(zone), (in_utc, values, formats))
     }
 
-    /// The timestamps at `at` for a `TIMESTAMP_TZ` column (recorded 2026-12-26). One that
-    /// is an instant keeps it and another its wall clock, both with the offset of the
-    /// session's zone.
-    fn zoned(&self, at: usize, zone: &str) -> SfResult<Vec<Option<String>>> {
+    /// The timestamps at `at` for a `TIMESTAMP_TZ` or `TIMESTAMP_LTZ` column, as `texts`
+    /// writes them in `zone` (recorded 2026-12-26 and 2026-12-27). One that is an instant
+    /// keeps it, and another is the wall clock that a cast reads. A `TIMESTAMP_TZ` has
+    /// the offset of the session's zone.
+    fn zoned(
+        &self,
+        at: usize,
+        zone: &str,
+        texts: fn(&ArrayRef, Tz) -> datafusion::error::Result<ArrayRef>,
+    ) -> SfResult<Vec<Option<String>>> {
         let zone = ltz::zone(zone).map_err(|e| crate::engine_error(&e))?;
-        let mut texts = Vec::with_capacity(self.values[at].len());
+        let mut all = Vec::with_capacity(self.values[at].len());
         for array in &self.moments[at] {
             let (typed, _) = one_type("", &self.names[at], array)?;
-            let written = ltz::tz_texts(&typed, zone).map_err(|e| crate::engine_error(&e))?;
+            let written = texts(&typed, zone).map_err(|e| crate::engine_error(&e))?;
             let written = written.as_string::<i32>().iter();
-            texts.extend(written.map(|text| text.map(str::to_string)));
+            all.extend(written.map(|text| text.map(str::to_string)));
         }
-        Ok(texts)
+        Ok(all)
     }
 
     /// The values of the dates, times or timestamps at `at` as text for a

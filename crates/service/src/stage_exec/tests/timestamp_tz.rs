@@ -289,3 +289,56 @@ fn unloaded_values_load_again() {
         );
     }
 }
+
+/// A wall clock of Parquet is for a `TIMESTAMP_LTZ` what a cast of a `TIMESTAMP_NTZ` is, so
+/// one that the clocks skip takes the offset from before the change (recorded 2026-12-27,
+/// #928). A string takes the one after it.
+#[test]
+fn a_parquet_wall_clock_in_a_skipped_hour_is_read_as_a_cast_reads_it() {
+    let f = Fixture::new();
+    f.run("create table z (id int, at timestamp_ltz)");
+    // 2024-03-10 02:00:00.5, 02:30:00 and 2024-11-03 01:30:00, which is repeated.
+    let wall = TimestampMicrosecondArray::from(vec![
+        1_710_036_000_500_000,
+        1_710_037_800_000_000,
+        1_730_597_400_000_000,
+    ]);
+    let utc = wall.clone().with_timezone("UTC");
+    for (name, array) in [("w.parquet", wall), ("u.parquet", utc)] {
+        let ids: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
+        let batch =
+            RecordBatch::try_from_iter([("id", ids), ("at", Arc::new(array) as ArrayRef)]).unwrap();
+        let bytes = snowmock_storage::stage::write_parquet(&batch).unwrap();
+        f.put_bytes(&format!("put file:///{name} @s"), name, bytes);
+    }
+    let text = "to_varchar(at, 'YYYY-MM-DD HH24:MI:SS.FF1 TZHTZM')";
+    let expected = [
+        ["2024-03-10 03:00:00.5 -0700"],
+        ["2024-03-10 03:30:00.0 -0700"],
+        ["2024-11-03 01:30:00.0 -0700"],
+    ];
+    let by_name = "match_by_column_name = case_insensitive";
+    let logical = "file_format = (type = parquet use_logical_type = true)";
+    for source in [
+        format!("@s/w.parquet {logical} {by_name}"),
+        format!("(select $1:id, $1:at from @s/w.parquet) {logical}"),
+        format!("(select $1:id, $1:at::timestamp_ltz from @s/w.parquet) {logical}"),
+        format!("@s/u.parquet file_format = (type = parquet) {by_name}"),
+        "(select $1:id, $1:at from @s/u.parquet) file_format = (type = parquet)".to_string(),
+    ] {
+        f.run(&format!("copy into z from {source} force = true"));
+        assert_eq!(
+            f.texts(&format!("select {text} from z order by id")),
+            expected,
+            "{source}"
+        );
+        f.run("truncate table z");
+    }
+
+    f.put("put file:///s.csv @s", "s.csv", "1,2024-03-10 02:30:00");
+    f.run("copy into z from @s/s.csv file_format = (type = csv)");
+    assert_eq!(
+        f.texts(&format!("select {text} from z")),
+        [["2024-03-10 01:30:00.0 -0800"]]
+    );
+}
