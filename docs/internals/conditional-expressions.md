@@ -67,7 +67,7 @@ That `CASE` writes `expr` once for each search value, so a `DECODE` nested in it
 
 - A `CASE` or `DECODE` with a string, a number and a boolean among its results fails with `SNOWMOCK-0001`.
 - A `DATE` or timestamp beside a number or a boolean fails with `SNOWMOCK-0001` (Snowflake: `001038`).
-- A `LAG`/`LEAD` default of another kind than the value follows the engine (#942).
+- A `LAG`/`LEAD` whose value or default is semi-structured and the other a string fails with `SNOWMOCK-0001` (Snowflake: a `VARCHAR` beside a `VARIANT`, `001038` beside an `OBJECT` or `ARRAY`), and so does a date or timestamp beside a number or a boolean.
 - A literal with an exponent whose value has more than 38 digits counts as `NUMBER(18,5)` (Snowflake: `NUMBER(38,0)`).
 - A branch cast that overflows the result type at planning time, such as `IFF(c, 99999999999999999999999999999999999999, 0.5)` (`NUMBER(38,1)`), fails with `100046` as Snowflake does, but whichever branch is taken: Snowflake fails only when that branch is taken (#176). A plain overflowing cast (`99999999999999999999999999999999999999::NUMBER(38,1)`) fails the same way.
 - Error messages show `[IFF]` where Snowflake echoes the call as written.
