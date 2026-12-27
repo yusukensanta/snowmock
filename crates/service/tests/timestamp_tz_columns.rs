@@ -663,13 +663,28 @@ fn a_set_operation_that_cannot_be_planned_again_is_not_answered_wrong() {
     ]);
     let tz = "2024-01-02 03:04:05.123 +0530";
     let date = "2024-01-03 00:00:00.000 -0800";
-    // What only passes a `*` branch on needs no other type.
-    let sql = "select * from (select d from v) x union all select tz from v";
-    let text = format!("select c::varchar from ({sql}) y(c) order by 1");
+    // A `*` branch is converted whole, with the names that its plan tells.
+    let plus = "2024-01-02 04:04:05.123 +0530";
+    let later = "2024-01-03 01:00:00.000 -0800";
+    for first in [
+        "select * from (select d from v) x",
+        "select * from (select d as c from v order by c limit 5) x",
+        "(select * from (select d from v) x order by 1)",
+    ] {
+        let sql = format!(
+            "select dateadd(hour, 1, c)::varchar from ({first} union all select tz from v) y(c) order by 1"
+        );
+        assert_eq!(s.rows(&sql), [plus, later].join("; "), "{first}");
+    }
+    let sql = "select * from (select d as a, d as b from v) x union all select tz, tz from v";
+    let names: Vec<_> = s.run(sql).columns.iter().map(|c| c.name.clone()).collect();
+    assert_eq!(names, ["A", "B"]);
+    // Also where both are named alike.
+    let sql = "select * from (select d, d from v) x union all select tz, tz from v";
+    let names: Vec<_> = s.run(sql).columns.iter().map(|c| c.name.clone()).collect();
+    assert_eq!(names, ["D", "D"]);
+    let sql = "values ('2024-01-03') union all select tz::varchar from v";
     assert_eq!(s.run(sql).rows.len(), 2);
-    // What computes with it would read a `DATE`.
-    let error = s.svc.execute(&s.token, &text).unwrap_err().error;
-    assert_eq!(error.code, "SNOWMOCK-0001", "{error}");
     // Two columns that become a `TIMESTAMP_TZ` at different times.
     let sql = "select a::varchar, b::varchar from (select d as a, d as b from v union all select tz, c from v, (select d as c from v union all select tz from v) x) order by 1, 2";
     assert_eq!(
@@ -684,4 +699,46 @@ fn a_set_operation_that_cannot_be_planned_again_is_not_answered_wrong() {
     // The branch of a chain further in is not taken for the one around it.
     let sql = "select t from (select * from (select c::varchar as t, c from (select d as k, d as c from v union all select d, d from v) i) o union all select 'zz', tz from v) order by 1";
     assert_eq!(s.rows(sql), "2024-01-03; 2024-01-03; zz");
+}
+
+/// `select * from a union all select * from b` over tables, where the columns that
+/// aren't a `TIMESTAMP_TZ` are read, filtered, counted and joined (#918).
+#[test]
+fn a_union_of_whole_tables_is_computed_with() {
+    let s = Session::new(&[
+        "create table a (id int, c date)",
+        "insert into a values (1, '2024-01-03')",
+        "create table b (id int, c timestamp_tz)",
+        "insert into b select 2, '2024-01-02 03:04:05.123 +0530'",
+        "create view w as select * from a union all select * from b",
+    ]);
+    let union = "select * from a union all select * from b";
+    for (sql, expected) in [
+        (format!("select count(*)::varchar from ({union})"), "2"),
+        (
+            format!("select id::varchar from ({union}) where id = 1"),
+            "1",
+        ),
+        (
+            format!("select (id + 1)::varchar from ({union}) order by 1"),
+            "2; 3",
+        ),
+        (
+            format!(
+                "with u as ({union}) select u.id::varchar from u join a on a.id = u.id order by 1"
+            ),
+            "1",
+        ),
+        ("select count(*)::varchar from w".to_string(), "2"),
+        (
+            "select hour(c)::varchar from w order by 1".to_string(),
+            "0; 3",
+        ),
+        (
+            format!("select hour(c)::varchar from ({union}) order by 1"),
+            "0; 3",
+        ),
+    ] {
+        assert_eq!(s.rows(&sql), expected, "{sql}");
+    }
 }

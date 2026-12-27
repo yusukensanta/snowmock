@@ -73,22 +73,31 @@ fn parsed(sql: &str) -> Option<Statement> {
         .flatten()
 }
 
+/// A column of a first branch.
+#[derive(Debug, Clone)]
+pub struct BranchColumn {
+    /// Its name in the engine's plan.
+    pub name: String,
+    /// The scale of the `TIMESTAMP_TZ` that it becomes, if it becomes one.
+    pub scale: Option<u8>,
+}
+
 /// `sql`, as the engine gets it, with the first branch of each chain of set
 /// operations read through a table named [`FIRST_BRANCH`] and the chain's number.
-/// The columns that `scales` has for that number are converted by `function`, a
-/// cast to `TIMESTAMP_TZ` of that scale. A branch whose columns aren't all named,
-/// as with `*`, stays as it is. `None` when `sql` isn't one query or statement
-/// that can be read again.
+/// The columns that `columns` has for that number are converted by `function`, a
+/// cast to `TIMESTAMP_TZ` of their scale. A branch whose text doesn't name all its
+/// columns, as with `*`, is read whole until `columns` has them. `None` when `sql`
+/// isn't one query or statement that can be read again.
 #[must_use]
 pub fn wrap_first_branches(
     sql: &str,
     function: &str,
-    scales: &BTreeMap<usize, Vec<Option<u8>>>,
+    columns: &BTreeMap<usize, Vec<BranchColumn>>,
 ) -> Option<String> {
     let mut statement = parsed(sql)?;
     let mut wrap = Wrap {
         function,
-        scales,
+        columns,
         chains: 0,
     };
     let _ = VisitMut::visit(&mut statement, &mut wrap);
@@ -102,7 +111,7 @@ const MOST_CHAINS: usize = 64;
 
 struct Wrap<'a> {
     function: &'a str,
-    scales: &'a BTreeMap<usize, Vec<Option<u8>>>,
+    columns: &'a BTreeMap<usize, Vec<BranchColumn>>,
     chains: usize,
 }
 
@@ -170,27 +179,36 @@ impl Wrap<'_> {
     }
 
     fn wrapped(&self, branch: &SetExpr, number: usize) -> Option<SetExpr> {
-        let names = names(branch)?;
-        let scales = self.scales.get(&number);
-        let columns: Vec<_> = (0..names.len()).map(|i| format!("c{i}")).collect();
-        let values: Vec<_> = names
-            .iter()
-            .enumerate()
-            .map(|(i, name)| {
-                let value = format!("c{i}");
-                let value = match scales.and_then(|s| s.get(i).copied().flatten()) {
-                    Some(scale) => format!("{}({value}, {scale}, false)", self.function),
-                    None => value,
-                };
-                format!("{value} AS {name}")
-            })
-            .collect();
-        let template = format!(
-            "SELECT {} FROM (SELECT 1) AS {} ({})",
-            values.join(", "),
-            quoted_name(&format!("{FIRST_BRANCH}{number}")),
-            columns.join(", ")
-        );
+        let known = self.columns.get(&number);
+        let written = names(branch);
+        let names =
+            written.or_else(|| known.map(|c| c.iter().map(|c| quoted_name(&c.name)).collect()));
+        let table = quoted_name(&format!("{FIRST_BRANCH}{number}"));
+        let template = match names {
+            Some(names) => {
+                let values: Vec<_> = names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| {
+                        let value = format!("c{i}");
+                        let column = known.and_then(|c| c.get(i));
+                        let value = match column.and_then(|c| c.scale) {
+                            Some(scale) => format!("{}({value}, {scale}, false)", self.function),
+                            None => value,
+                        };
+                        format!("{value} AS {name}")
+                    })
+                    .collect();
+                let columns: Vec<_> = (0..names.len()).map(|i| format!("c{i}")).collect();
+                format!(
+                    "SELECT {} FROM (SELECT 1) AS {table} ({})",
+                    values.join(", "),
+                    columns.join(", ")
+                )
+            }
+            // Until a plan has told the columns.
+            None => format!("SELECT * FROM (SELECT 1) AS {table}"),
+        };
         let mut query = Parser::new(&SnowflakeDialect {})
             .try_with_sql(&template)
             .ok()?

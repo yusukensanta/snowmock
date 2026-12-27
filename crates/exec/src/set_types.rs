@@ -10,7 +10,7 @@ use datafusion::execution::session_state::SessionState;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::{DataFrame, SessionContext};
 use snowmock_core::SfError;
-use snowmock_sql::{set_operation_queries, wrap_first_branches};
+use snowmock_sql::{BranchColumn, set_operation_queries, wrap_first_branches};
 
 use crate::tz_sets::{self, Mistyped};
 use crate::{order_by_all, recursive_retry, timestamp_tz, variant};
@@ -42,7 +42,7 @@ pub(crate) struct SetTypes<'a> {
     pub(crate) text: String,
     /// The columns that are converted, by the number of the chain; `None` while
     /// the text is the statement's own.
-    scales: Option<BTreeMap<usize, Vec<Option<u8>>>>,
+    columns: Option<BTreeMap<usize, Vec<BranchColumn>>>,
 }
 
 impl<'a> SetTypes<'a> {
@@ -50,35 +50,39 @@ impl<'a> SetTypes<'a> {
         Self {
             sql,
             text: sql.to_string(),
-            scales: None,
+            columns: None,
         }
     }
 
     /// Whether the text is still the statement's own.
     pub(crate) fn untouched(&self) -> bool {
-        self.scales.is_none()
+        self.columns.is_none()
     }
 
     /// Changes the text for the chains of `found`: the first time it only marks
     /// the first branches, so that their numbers can be told. `false` when that
     /// gives nothing new to plan.
     fn convert(&mut self, found: Vec<Mistyped>) -> bool {
-        let mut changed = self.scales.is_none();
-        let scales = self.scales.get_or_insert_default();
+        let mut changed = self.columns.is_none();
+        let all = self.columns.get_or_insert_default();
         for (number, columns) in found {
             let Some(number) = number else { continue };
-            let known = scales
-                .entry(number)
-                .or_insert_with(|| vec![None; columns.len()]);
+            let known = all.entry(number).or_insert_with(|| {
+                let unconverted = |c: &BranchColumn| BranchColumn {
+                    name: c.name.clone(),
+                    scale: None,
+                };
+                columns.iter().map(unconverted).collect()
+            });
             for (known, column) in known.iter_mut().zip(columns) {
-                if known.is_none() && column.is_some() {
-                    *known = column;
+                if known.scale.is_none() && column.scale.is_some() {
+                    known.scale = column.scale;
                     changed = true;
                 }
             }
         }
         let again = changed
-            .then(|| wrap_first_branches(self.sql, timestamp_tz::NAME, scales))
+            .then(|| wrap_first_branches(self.sql, timestamp_tz::NAME, all))
             .flatten();
         let Some(again) = again else { return false };
         self.text = again;

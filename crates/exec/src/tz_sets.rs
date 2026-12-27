@@ -6,7 +6,8 @@
 //! the other values are converted as `::TIMESTAMP_TZ` converts them. Only the
 //! branches of a chain of one `UNION` operator are converted together; a set
 //! operation further in gets its own types first. The plan has lost the
-//! parentheses, so `(a UNION ALL b) UNION ALL c` counts as the chain. Reading the
+//! parentheses, so `(a UNION ALL b) UNION ALL c` counts as the chain unless the
+//! statement is planned again ([`crate::set_types`]). Reading the
 //! branches from the left, the first timestamp has to be the `TIMESTAMP_TZ`:
 //! after a `TIMESTAMP_LTZ` or `TIMESTAMP_NTZ` it fails with `001790`.
 
@@ -24,6 +25,7 @@ use datafusion::logical_expr::{
 use crate::format_funcs::scale_of;
 use crate::timestamp_tz::{self, is_timestamp_tz};
 use crate::{mixed_bytes, plan_widths};
+use snowmock_sql::BranchColumn;
 
 /// The set operations of `plan` whose first branch isn't the `TIMESTAMP_TZ` that
 /// they are: the number of its chain, if the statement's text marks it
@@ -37,13 +39,16 @@ pub(crate) fn mistyped(plan: &LogicalPlan) -> Result<Vec<Mistyped>> {
         if let Some(scales) = scales(&all)?
             && let Some(first) = all.first()
         {
-            let scales: Vec<_> = scales
+            let columns: Vec<_> = scales
                 .iter()
                 .zip(first.schema().fields())
-                .map(|(scale, field)| scale.filter(|_| !is_timestamp_tz(field.data_type())))
+                .map(|(scale, field)| BranchColumn {
+                    name: field.name().clone(),
+                    scale: scale.filter(|_| !is_timestamp_tz(field.data_type())),
+                })
                 .collect();
-            if scales.iter().any(Option::is_some) {
-                found.push((marked(first), scales));
+            if columns.iter().any(|c| c.scale.is_some()) {
+                found.push((marked(first), columns));
             }
         }
         Ok(Transformed::no(node))
@@ -51,8 +56,8 @@ pub(crate) fn mistyped(plan: &LogicalPlan) -> Result<Vec<Mistyped>> {
     Ok(found)
 }
 
-/// The number of a mistyped chain, and the scales of the columns to convert.
-pub(crate) type Mistyped = (Option<usize>, Vec<Option<u8>>);
+/// The number of a mistyped chain, and the columns of its first branch.
+pub(crate) type Mistyped = (Option<usize>, Vec<BranchColumn>);
 
 /// The number of the chain whose first branch `plan` is, as the text marks it:
 /// the branch is the wrapper's `SELECT` itself. A mark further in is another
@@ -67,8 +72,14 @@ fn marked(plan: &LogicalPlan) -> Option<usize> {
                 .and_then(|number| number.parse().ok()),
             _ => None,
         },
-        // The planner tells the two sides of a join apart so.
-        LogicalPlan::SubqueryAlias(alias) => marked(&alias.input),
+        LogicalPlan::SubqueryAlias(alias) => {
+            match alias.alias.table().strip_prefix(snowmock_sql::FIRST_BRANCH) {
+                // A wrapper's `SELECT *` can leave no node of its own.
+                Some(number) => number.parse().ok(),
+                // The planner tells the two sides of a join apart so.
+                None => marked(&alias.input),
+            }
+        }
         LogicalPlan::Distinct(Distinct::All(input)) => marked(input),
         _ => None,
     }

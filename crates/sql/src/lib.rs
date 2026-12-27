@@ -110,7 +110,7 @@ pub use ddl_text::{ddl_default, quoted_comment, view_head_comment, view_tail};
 pub use default_value::EngineExpr;
 pub use dynamic::{PivotValues, pivot_columns_error};
 pub use execute_immediate::{FileStatement, StatementText, execute_immediate, file_statements};
-pub use first_branch::{FIRST_BRANCH, set_operation_queries, wrap_first_branches};
+pub use first_branch::{BranchColumn, FIRST_BRANCH, set_operation_queries, wrap_first_branches};
 pub use functions::{
     CALL, ITEM, LIKE_ESCAPE, LIKE_PATTERN, NO_WINDOW, UNKNOWN, UNPIVOT, WINDOW, WINDOW_ONLY,
     is_function, unknown_function,
