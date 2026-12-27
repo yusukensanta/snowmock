@@ -21,11 +21,9 @@ use std::sync::Arc;
 use arrow::array::timezone::Tz;
 use arrow::array::{
     Array, ArrayRef, AsArray, Date32Array, Decimal128Array, StringArray, Time64NanosecondArray,
-    TimestampNanosecondArray,
 };
 use arrow::datatypes::{
-    DataType, Date32Type, Field, FieldRef, Int16Type, Int64Type, Time64NanosecondType, TimeUnit,
-    TimestampNanosecondType,
+    DataType, Date32Type, Field, FieldRef, Int64Type, Time64NanosecondType, TimeUnit,
 };
 use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
@@ -39,7 +37,7 @@ use snowmock_core::SfError;
 
 use crate::StatementTime;
 use crate::date_trunc::{Part, civil_from_days, cut_day, days_from_civil, local};
-use crate::instants::ltz_type;
+use crate::instants::{self, Stamp, at_offset, ltz_type, ntz_type};
 use crate::int_args;
 use crate::ltz::{from_wall, zone};
 use crate::mixed_bytes::{invalid_arguments, type_name, type_names, written};
@@ -185,10 +183,6 @@ fn kind(expr: &Expr, schema: &DFSchema) -> Result<Kind> {
 
 fn cast(value: &Expr, to: DataType) -> Expr {
     Expr::Cast(Cast::new(Box::new(value.clone()), to))
-}
-
-fn ntz_type() -> DataType {
-    DataType::Timestamp(TimeUnit::Nanosecond, None)
 }
 
 fn compile_error(code: &str, state: &str, message: &str) -> DataFusionError {
@@ -646,30 +640,19 @@ fn walls(values: &ArrayRef, tz: Tz) -> Result<Vec<Option<i128>>> {
             .iter()
             .map(|v| v.map(|day| i128::from(day) * DAY))
             .collect(),
-        DataType::Timestamp(TimeUnit::Nanosecond, name) => {
-            let tz = name.is_some().then_some(tz);
-            values
-                .as_primitive::<TimestampNanosecondType>()
-                .iter()
-                .map(|v| {
-                    v.map(|ns| local(ns.into(), tz.as_ref()).ok_or_else(out_of_range))
-                        .transpose()
-                })
-                .collect::<Result<_>>()?
-        }
-        ty if is_timestamp_tz(ty) => {
-            let parts = values.as_struct();
-            let instants = parts.column(0).as_primitive::<TimestampNanosecondType>();
-            let offsets = parts.column(1).as_primitive::<Int16Type>();
-            (0..values.len())
-                .map(|i| {
-                    (values.is_valid(i) && instants.is_valid(i)).then(|| {
-                        i128::from(instants.value(i)) + i128::from(offsets.value(i)) * 60 * SECOND
-                    })
-                })
-                .collect()
-        }
-        other => return internal_err!("{other} is no date or timestamp"),
+        ty => match Stamp::of(ty) {
+            Some(Stamp::Tz) => instants::zoned(values)?
+                .map(|v| v.map(|(at, minutes)| at_offset(at, minutes)))
+                .collect(),
+            Some(stamp) => {
+                let tz = (stamp == Stamp::Ltz).then_some(tz);
+                let wall = |at| local(at, tz.as_ref()).ok_or_else(out_of_range);
+                instants::values(values)?
+                    .map(|v| v.map(wall).transpose())
+                    .collect::<Result<_>>()?
+            }
+            None => return internal_err!("{ty} is no date or timestamp"),
+        },
     })
 }
 
@@ -912,35 +895,24 @@ fn added(values: &ArrayRef, months: &ArrayRef, tz: Tz) -> Result<ArrayRef> {
                 .map(|wall| date32(wall.map(split).transpose()?.map(|(day, _)| day)))
                 .collect::<Result<Date32Array>>()?,
         ),
-        DataType::Timestamp(_, name) => {
-            let out = added
-                .into_iter()
-                .map(|wall| match (wall, name) {
-                    (Some(wall), Some(_)) => from_wall(wall, tz, false)
-                        .map(Some)
-                        .ok_or_else(out_of_range),
-                    (wall, _) => nanos(wall),
-                })
-                .collect::<Result<TimestampNanosecondArray>>()?;
-            Arc::new(out.with_timezone_opt(name.clone()))
-        }
-        ty if is_timestamp_tz(ty) => {
-            // The offset stays, so the instant moves as the wall clock.
-            let parts = values.as_struct();
-            let instants = parts.column(0).as_primitive::<TimestampNanosecondType>();
-            let offsets = parts.column(1).as_primitive::<Int16Type>();
-            let mut out = Vec::with_capacity(added.len());
-            let mut kept = Vec::with_capacity(added.len());
-            for (i, wall) in added.into_iter().enumerate() {
-                let moved = wall
-                    .zip(walls_in[i])
-                    .map(|(to, from)| i128::from(instants.value(i)) + (to - from));
-                out.push(nanos(moved)?);
-                kept.push(moved.map(|_| offsets.value(i)));
+        ty => match Stamp::of(ty) {
+            Some(Stamp::Ntz) => instants::column(false, added.into_iter().map(Ok), out_of_range)?,
+            Some(Stamp::Ltz) => {
+                let at = |wall| from_wall(wall, tz, false).ok_or_else(out_of_range);
+                let out = added.into_iter().map(|wall| wall.map(at).transpose());
+                instants::column(true, out, out_of_range)?
             }
-            timestamp_tz::column(out, kept)?
-        }
-        other => return internal_err!("ADD_MONTHS of {other}"),
+            Some(Stamp::Tz) => {
+                // The offset stays, so the instant moves as the wall clock.
+                let out = instants::zoned(values)?.zip(added).map(|(value, wall)| {
+                    Ok(value
+                        .zip(wall)
+                        .map(|((at, minutes), wall)| (at + wall - at_offset(at, minutes), minutes)))
+                });
+                instants::zoned_column(out, out_of_range)?
+            }
+            None => return internal_err!("ADD_MONTHS of {ty}"),
+        },
     })
 }
 
@@ -971,9 +943,8 @@ fn named_zone(
 /// `TIMESTAMP_…_FROM_PARTS` of each row.
 fn timestamps(args: &[ArrayRef], rows: usize, kind: Zone, session: Tz) -> Result<ArrayRef> {
     let mut zones: HashMap<String, Tz> = HashMap::new();
-    let mut instants = Vec::with_capacity(rows);
-    let mut offsets = Vec::with_capacity(rows);
-    for i in 0..rows {
+    // The wall clock of a row, and the zone that it is in.
+    let mut wall_of = |i: usize| -> Result<Option<(i128, Tz)>> {
         let wall = if args.len() == 2 {
             let (date, time) = (
                 args[0].as_primitive::<Date32Type>(),
@@ -996,29 +967,31 @@ fn timestamps(args: &[ArrayRef], rows: usize, kind: Zone, session: Tz) -> Result
             None => Some(session),
             Some(names) => named_zone(names.as_string::<i32>(), i, &mut zones)?,
         };
-        let (Some(wall), Some(tz)) = (wall, tz) else {
-            instants.push(None);
-            offsets.push(None);
-            continue;
-        };
-        match kind {
-            Zone::Ntz => instants.push(nanos(Some(wall))?),
-            Zone::Ltz => {
-                instants.push(Some(from_wall(wall, tz, false).ok_or_else(out_of_range)?));
-            }
-            Zone::Tz => {
-                let (instant, offset) =
-                    timestamp_tz::zoned_wall(wall, tz, false).ok_or_else(out_of_range)?;
-                instants.push(Some(instant));
-                offsets.push(Some(offset));
-            }
-        }
+        Ok(wall.zip(tz))
+    };
+    if kind == Zone::Tz {
+        let out = (0..rows).map(|i| {
+            wall_of(i)?
+                .map(|(wall, tz)| {
+                    timestamp_tz::zoned_wall(wall, tz, false).ok_or_else(out_of_range)
+                })
+                .transpose()
+        });
+        return instants::zoned_column(out, out_of_range);
     }
-    Ok(match kind {
-        Zone::Ntz => Arc::new(TimestampNanosecondArray::from(instants)),
-        Zone::Ltz => Arc::new(TimestampNanosecondArray::from(instants).with_timezone("UTC")),
-        Zone::Tz => timestamp_tz::column(instants, offsets)?,
-    })
+    let ltz = kind == Zone::Ltz;
+    let out = (0..rows).map(|i| {
+        wall_of(i)?
+            .map(|(wall, tz)| {
+                if ltz {
+                    from_wall(wall, tz, false).ok_or_else(out_of_range)
+                } else {
+                    Ok(wall)
+                }
+            })
+            .transpose()
+    });
+    instants::column(ltz, out, out_of_range)
 }
 
 /// What `TIME_SLICE` cuts values into.
@@ -1077,11 +1050,7 @@ impl Slice {
                     .map(|wall| date32(wall.map(split).transpose()?.map(|(day, _)| day)))
                     .collect::<Result<Date32Array>>()?,
             ),
-            _ => Arc::new(
-                cut.into_iter()
-                    .map(nanos)
-                    .collect::<Result<TimestampNanosecondArray>>()?,
-            ),
+            _ => instants::column(false, cut.into_iter().map(Ok), out_of_range)?,
         })
     }
 }

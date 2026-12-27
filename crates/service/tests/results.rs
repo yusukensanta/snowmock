@@ -182,8 +182,15 @@ fn results_of_other_statements() {
             "create view w as select last_query_id() is null x, r.* from table(result_scan()) r",
             "View W successfully created.",
         ),
+        ("select 5 a, 6 b, 7 c", "5|6|7"),
+        ("select * from w", "F|5|6|7"),
+        // Another number of columns is refused, as for any view (recorded
+        // 2026-12-27).
         ("select 5 a", "5"),
-        ("select * from w", "F|5"),
+        (
+            "select * from w",
+            "002057 SQL compilation error:\nView definition for 'DB.PUBLIC.W' declared 4 column(s), but view query produces 2 column(s).",
+        ),
         ("select 1 x where false", ""),
         (LAST, ""),
     ]);

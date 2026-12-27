@@ -17,6 +17,7 @@
 //! runtimes. Callers in async code should call it from a blocking task.
 
 mod aggregates;
+mod alias_columns;
 mod args;
 mod arith;
 mod arith_chains;
@@ -1194,6 +1195,9 @@ fn register_relations(ctx: &SessionContext) -> SfResult<()> {
     ctx.register_relation_planner(Arc::new(generator::Planner))
         .map_err(failed)?;
     ctx.register_relation_planner(Arc::new(unique_keys::Planner))
+        .map_err(failed)?;
+    // Registered last to be asked first: it plans what it takes with the others.
+    ctx.register_relation_planner(Arc::new(alias_columns::Planner))
         .map_err(failed)
 }
 
@@ -1566,6 +1570,16 @@ fn predicate_error(text: &str) -> Option<SfError> {
     ))
 }
 
+/// `002024` for a `SELECT DISTINCT` sorted by a column that it doesn't select.
+fn unlisted_sort_key(text: &str) -> Option<SfError> {
+    let rest = text
+        .split("For SELECT DISTINCT, ORDER BY expressions ")
+        .nth(1)?;
+    let key = rest.split(" must appear in select list").next()?;
+    let message = format!("SQL compilation error:\n[{key}] is not a valid order by expression");
+    Some(SfError::new("002024", "42601", message))
+}
+
 /// Maps engine errors to Snowflake's where there is a clear equivalent.
 fn engine_error(e: &DataFusionError) -> SfError {
     if let Some(sf) = now::sf_cause(e) {
@@ -1598,6 +1612,9 @@ fn engine_error(e: &DataFusionError) -> SfError {
         );
     }
     if let Some(error) = predicate_error(&text) {
+        return error;
+    }
+    if let Some(error) = unlisted_sort_key(&text) {
         return error;
     }
     if let Some(error) = ungrouped::error(&text) {

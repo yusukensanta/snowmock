@@ -15,8 +15,9 @@ use arrow::datatypes::{
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use snowmock_core::{SfError, SfResult, SfType};
 
+use crate::instants::{self, Stamp};
 use crate::session_formats::{OWN_TEXT, Storing};
-use crate::timestamp_tz::{cut_column, is_timestamp_tz};
+use crate::timestamp_tz::is_timestamp_tz;
 use crate::{
     ColumnSpec, StatementTime, cast, detect, engine_error, now, sf_type_of, sized, variant,
 };
@@ -178,21 +179,14 @@ fn cut(ty: SfType, values: &ArrayRef) -> SfResult<ArrayRef> {
         _ => return Ok(Arc::clone(values)),
     };
     let step = 10_i64.pow(9 - u32::from(scale));
-    let cut = |v: i64| v.div_euclid(step) * step;
     Ok(match values.data_type() {
         DataType::Time64(TimeUnit::Nanosecond) => Arc::new(
             values
                 .as_primitive::<Time64NanosecondType>()
-                .unary::<_, Time64NanosecondType>(cut),
+                .unary::<_, Time64NanosecondType>(|v| v.div_euclid(step) * step),
         ),
-        DataType::Timestamp(TimeUnit::Nanosecond, zone) => Arc::new(
-            values
-                .as_primitive::<TimestampNanosecondType>()
-                .unary::<_, TimestampNanosecondType>(cut)
-                .with_timezone_opt(zone.clone()),
-        ),
-        stored if is_timestamp_tz(stored) => {
-            cut_column(values, step).map_err(|e| engine_error(&e))?
+        stored if Stamp::of(stored).is_some() => {
+            instants::cut_column(values, scale.into()).map_err(|e| engine_error(&e))?
         }
         other => return Err(SfError::internal(format!("a {ty} column of {other}"))),
     })

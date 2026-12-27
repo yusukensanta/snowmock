@@ -45,7 +45,6 @@ ok
 > SELECT * FROM v3
 ERR 2057 42601 SQL compilation error:
 View definition for '~V3' declared 2 column(s), but view query produces 3 column(s).
-snowmock: [{"EXTRA":null,"ID":1,"V":"a"}]
 
 > ALTER TABLE v3_base DROP COLUMN extra
 [{"status":"Statement executed successfully."}]

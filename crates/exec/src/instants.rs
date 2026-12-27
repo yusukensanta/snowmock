@@ -11,9 +11,10 @@ use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, Int16Array, StructArray, TimestampNanosecondArray};
 use arrow::datatypes::{DataType, Int16Type, TimeUnit, TimestampNanosecondType};
-use datafusion::common::internal_err;
+use datafusion::common::{ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 
+use crate::ltz::overflow;
 use crate::timestamp_tz::{fields, is_timestamp_tz};
 
 /// Nanoseconds in a minute, which an offset counts.
@@ -77,8 +78,20 @@ pub(crate) fn at_offset(instant: i128, minutes: i16) -> i128 {
     instant + i128::from(minutes) * MINUTE
 }
 
-/// A value as the engine holds it, or the error `far` for one that it can't. This
-/// is the only check of the range, so a wider type needs one here as well.
+// In this module the checks of the range are `held`, `fits` and `clamped` only, so a wider type
+// needs them here as well.
+
+/// Whether the engine can hold a value.
+pub(crate) fn fits(value: i128) -> bool {
+    i64::try_from(value).is_ok()
+}
+
+/// A value, or the nearest one that the engine can hold.
+pub(crate) fn clamped(value: i128) -> i128 {
+    value.clamp(i64::MIN.into(), i64::MAX.into())
+}
+
+/// A value as the engine holds it, or the error `far` for one that it can't.
 fn held(value: i128, far: &impl Fn() -> DataFusionError) -> Result<i64> {
     i64::try_from(value).map_err(|_| far())
 }
@@ -112,6 +125,32 @@ pub(crate) fn zoned_column(
     let nulls = instants.nulls().cloned();
     let columns: Vec<ArrayRef> = vec![Arc::new(instants), Arc::new(Int16Array::from(offsets))];
     Ok(Arc::new(StructArray::try_new(fields(), columns, nulls)?))
+}
+
+/// One `TIMESTAMP_NTZ`, or a `TIMESTAMP_LTZ` with `ltz`.
+pub(crate) fn scalar(ltz: bool, value: Option<i128>) -> Result<ScalarValue> {
+    ScalarValue::try_from_array(&column(ltz, std::iter::once(Ok(value)), overflow)?, 0)
+}
+
+/// A value without the digits after `scale` ones, cut toward the past.
+pub(crate) fn cut(value: i128, scale: u32) -> i128 {
+    let step = 10_i128.pow(9_u32.saturating_sub(scale));
+    value.div_euclid(step) * step
+}
+
+/// [`cut`] for each value of a column of any of the three types.
+pub(crate) fn cut_column(array: &dyn Array, scale: u32) -> Result<ArrayRef> {
+    match Stamp::of(array.data_type()) {
+        Some(Stamp::Tz) => {
+            let cut = |(at, minutes)| (cut(at, scale), minutes);
+            zoned_column(zoned(array)?.map(|v| Ok(v.map(cut))), overflow)
+        }
+        Some(stamp) => {
+            let out = values(array)?.map(|v| Ok(v.map(|v| cut(v, scale))));
+            column(stamp == Stamp::Ltz, out, overflow)
+        }
+        None => internal_err!("{} is no timestamp", array.data_type()),
+    }
 }
 
 #[cfg(test)]
@@ -155,5 +194,27 @@ mod tests {
             }
         }
         assert_eq!(at_offset(0, -1), -60_000_000_000);
+    }
+
+    #[test]
+    fn values_are_cut_toward_the_past() {
+        let v = 1_704_164_645_987_654_321;
+        assert_eq!(cut(v, 3), 1_704_164_645_987_000_000);
+        assert_eq!(cut(v, 0), 1_704_164_645_000_000_000);
+        assert_eq!(cut(v, 9), v);
+        // Before 1970 the cut still goes to the earlier instant.
+        assert_eq!(cut(-1, 0), -1_000_000_000);
+        // At the first instant there is no earlier one to go to.
+        let first = [Some(i64::MIN.into())];
+        for made in [
+            column(false, first.into_iter().map(Ok), far).unwrap(),
+            column(true, first.into_iter().map(Ok), far).unwrap(),
+            zoned_column(first.into_iter().map(|v| Ok(v.map(|v| (v, 0)))), far).unwrap(),
+        ] {
+            let same = cut_column(&made, 9).unwrap();
+            assert_eq!(&same, &made);
+            let error = cut_column(&made, 3).unwrap_err().to_string();
+            assert!(error.contains("1677-09-21"), "{error}");
+        }
     }
 }

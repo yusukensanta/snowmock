@@ -38,6 +38,7 @@ mod ddl;
 mod ddl_text;
 mod default_value;
 mod describe_type;
+mod distinct_order;
 mod dml;
 mod dml_errors;
 mod double_dot;
@@ -159,7 +160,7 @@ pub use task::TaskAlter;
 pub use types::sf_type as type_of;
 pub use unnamed::{is_hidden_alias, without_hidden};
 pub use variable::count_mismatch as variable_count_mismatch;
-pub use views::{ViewDefinition, view_comments, view_definition};
+pub use views::{Stars, ViewDefinition, view_comments, view_definition};
 
 /// A context function: its value comes from the session, not the data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,15 +1,20 @@
-# snowmock
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
+    <img src="docs/assets/logo.svg" alt="snowmock" height="52">
+  </picture>
+</h1>
 
 [![CI](https://github.com/yusukensanta/snowmock/actions/workflows/ci.yml/badge.svg)](https://github.com/yusukensanta/snowmock/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/yusukensanta/snowmock)](https://github.com/yusukensanta/snowmock/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
+> snowmock is an independent, unofficial project. It is not a Snowflake product, and it is not affiliated with, sponsored by or endorsed by Snowflake Inc.
+
 snowmock is a local emulator of [Snowflake](https://www.snowflake.com), written in Rust. It speaks the Snowflake driver protocol, so the official drivers connect to it without changes. You need no account and spend no credits.
 
 > [!WARNING]
 > **snowmock is an early release (0.x) and covers a small part of Snowflake.** Tables, views, DML, stages and loading, semi-structured data, scripting and many `SELECT` queries work. Time Travel doesn't work yet, and transactions are not isolated from other sessions. Check [what works](#what-works) before you build on it.
-
-snowmock is an independent project. It is not affiliated with or endorsed by Snowflake Inc.
 
 ## Quick start
 

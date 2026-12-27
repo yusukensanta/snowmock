@@ -88,6 +88,21 @@ pub struct Fragment {
 }
 
 impl Fragment {
+    /// The variables that name a table that is read: `FROM TABLE(:t)`.
+    #[must_use]
+    pub fn table_names(&self) -> Vec<&Reference> {
+        let is_table = |name: &&Reference| {
+            let before = self.text.get(..name.at).unwrap_or_default().trim_end();
+            let before = before.strip_suffix('(').unwrap_or_default().trim_end();
+            let start = before.len().checked_sub("TABLE".len());
+            start.is_some_and(|start| {
+                before.as_bytes()[start..].eq_ignore_ascii_case(b"TABLE")
+                    && crate::identifier_fn::is_table_of_a_name(&self.text, start, name.at)
+            })
+        };
+        self.names.iter().filter(is_table).collect()
+    }
+
     /// The first variable that stands in these bytes of the text, and the line
     /// and position in the text where it is written.
     #[must_use]
