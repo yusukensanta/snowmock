@@ -1446,6 +1446,33 @@ mod tests {
             let error = engine.query(&sql, vec![], T0).unwrap_err();
             assert_eq!(error.code, "SNOWMOCK-0001", "{sql}: {error}");
         }
+        // The same in a query inside another (#827).
+        let lateral = format!("(select distinct x from {pb} where y > po.k) s");
+        for sql in [
+            format!("select * from (select po.k, s.x {from} {lateral}) q"),
+            format!("select (select count(*) {from} {lateral})"),
+            format!("select 1 where exists (select 1 {from} {lateral} having count(*) = 3)"),
+            format!(
+                "select po.k, s.x {from} \
+                 (select * from (select distinct x from {pb} where y > po.k) d) s"
+            ),
+            format!(
+                "select po.k, s.x {from} \
+                 (select distinct x from (select x from {pb} where y > po.k) d) s"
+            ),
+            format!(
+                "select po.k, s.x {from} (select v.x from (values (1)) z(z), lateral \
+                 (select distinct x from {pb} where y > po.k) v) s"
+            ),
+        ] {
+            let error = engine.query(&sql, vec![], T0).unwrap_err();
+            assert_eq!(error.code, "SNOWMOCK-0001", "{sql}: {error}");
+            // Not a failure of the engine, which has the same code.
+            assert!(
+                error.message.contains("a LATERAL with DISTINCT"),
+                "{sql}: {error}"
+            );
+        }
         // Rows that repeat change nothing for `EXISTS` and `IN`.
         let sql = format!(
             "select po.k from (values (0), (5)) po(k) where exists \
