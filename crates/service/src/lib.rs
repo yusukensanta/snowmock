@@ -1110,7 +1110,9 @@ impl Service {
         if snowmock_sql::script::is_block(sql) {
             return self.block(session, sql, mode);
         }
-        if snowmock_sql::first_word(sql).as_deref() == Some("CALL") {
+        if snowmock_sql::first_word(sql).as_deref() == Some("CALL")
+            || snowmock_sql::script::is_with_call(sql)
+        {
             return self.call(session, sql, binds, mode);
         }
         let called = self

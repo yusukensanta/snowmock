@@ -461,6 +461,26 @@ pub struct Call {
     pub name: ObjName,
     /// The arguments, each with the name that it was given.
     pub args: Vec<(Option<String>, Fragment)>,
+    /// The `WITH` before it, whose procedures are all that it can call (recorded).
+    pub with: Option<Box<With>>,
+}
+
+/// `WITH <name> AS PROCEDURE …, <name> AS (<query>), … CALL`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct With {
+    /// Each procedure, as the `CREATE PROCEDURE` of the same text.
+    pub procedures: Vec<Anonymous>,
+    /// The queries, which only the arguments can read (recorded).
+    pub queries: Vec<Fragment>,
+}
+
+/// A procedure of a [`With`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Anonymous {
+    /// Canonical name.
+    pub name: String,
+    /// `CREATE PROCEDURE <name> (…) … AS <body>`
+    pub create: String,
 }
 
 impl Call {
@@ -468,14 +488,26 @@ impl Call {
     #[must_use]
     pub fn values(&self) -> String {
         let args = self.args.iter().map(|(_, arg)| format!("({}\n)", arg.text));
-        format!("SELECT {}", args.collect::<Vec<_>>().join(", "))
+        let select = format!("SELECT {}", args.collect::<Vec<_>>().join(", "));
+        let queries = self.queries().map(|query| query.text.as_str());
+        let queries = queries.collect::<Vec<_>>().join("\n, ");
+        if queries.is_empty() {
+            select
+        } else {
+            format!("WITH {queries}\n{select}")
+        }
+    }
+
+    fn queries(&self) -> impl Iterator<Item = &Fragment> {
+        self.with.iter().flat_map(|with| &with.queries)
     }
 
     /// The variables in the arguments, in the order of their `?` in [`Self::values`].
     #[must_use]
     pub fn names(&self) -> Vec<Reference> {
-        let names = self.args.iter().flat_map(|(_, arg)| &arg.names);
-        names.cloned().collect()
+        let args = self.args.iter().map(|(_, arg)| arg);
+        let fragments = self.queries().chain(args);
+        fragments.flat_map(|f| &f.names).cloned().collect()
     }
 }
 
@@ -534,6 +566,13 @@ pub fn block(sql: &str) -> SfResult<Block> {
     Ok(block)
 }
 
+/// Whether `sql` is a `CALL` with a `WITH` before it.
+#[must_use]
+pub fn is_with_call(sql: &str) -> bool {
+    let is_with = crate::first_word(sql).as_deref() == Some("WITH");
+    is_with && Reader::new(sql).is_ok_and(|reader| reader.with_items().is_some())
+}
+
 /// Reads a `CALL` that is a statement of its own.
 ///
 /// # Errors
@@ -549,8 +588,7 @@ pub fn call(sql: &str) -> SfResult<Call> {
     {
         reader.tokens.pop();
     }
-    reader.word("CALL")?;
-    let call = reader.called()?;
+    let call = reader.called_statement()?;
     if reader.is(reader.at, "INTO") {
         let place = reader.place(reader.at);
         return Err(SfError::new(
@@ -1516,8 +1554,104 @@ impl<'a> Reader<'a> {
         self.token(&Token::RParen)?;
         Ok(Call {
             name: ObjName(name),
+            with: None,
             args,
         })
+    }
+
+    /// Where the `CALL` of a `WITH … CALL` that starts here is, and the items before
+    /// it: the name, whether it is a procedure, and the tokens of each.
+    fn with_items(&self) -> Option<(usize, Vec<(usize, bool, usize)>)> {
+        let mut at = self.at;
+        if !self.is(at, "WITH") {
+            return None;
+        }
+        let mut items = Vec::new();
+        let is_text = |at: usize| {
+            matches!(
+                self.tokens.get(at).map(|t| &t.token),
+                Some(Token::SingleQuotedString(_) | Token::DollarQuotedString(_))
+            )
+        };
+        let closing = |open: usize| {
+            let end = self.find(open + 1, &|at| self.is_token(at, &Token::RParen));
+            self.is_token(end, &Token::RParen).then_some(end + 1)
+        };
+        loop {
+            let name = at + 1;
+            at += 2;
+            if self.is_token(at, &Token::LParen) {
+                at = closing(at)?;
+            }
+            if !self.is(at, "AS") {
+                return None;
+            }
+            at += 1;
+            let is_procedure = self.is(at, "PROCEDURE");
+            if is_procedure {
+                // The body is the first text behind an `AS`.
+                let body =
+                    (at..self.tokens.len()).find(|at| self.is(*at, "AS") && is_text(at + 1))?;
+                at = body + 2;
+            } else if self.is_token(at, &Token::LParen) {
+                at = closing(at)?;
+            } else {
+                return None;
+            }
+            items.push((name, is_procedure, at));
+            if !self.is_token(at, &Token::Comma) {
+                return self.is(at, "CALL").then_some((at, items));
+            }
+        }
+    }
+
+    /// `[WITH …] CALL p(…)`
+    fn called_statement(&mut self) -> SfResult<Call> {
+        let Some((call_at, items)) = self.with_items() else {
+            self.word("CALL")?;
+            return self.called();
+        };
+        let mut with = With {
+            procedures: Vec::new(),
+            queries: Vec::new(),
+        };
+        for (at, is_procedure, end) in items {
+            if !is_procedure {
+                with.queries.push(self.replaced(at, end)?);
+                continue;
+            }
+            // The column names of a query's kind.
+            if self.is_token(at + 1, &Token::LParen) {
+                return Err(SfError::new(
+                    "090275",
+                    "42601",
+                    "Column aliases are not allowed for anonymous function/procedure blocks.",
+                ));
+            }
+            let definition = at + 3..end;
+            let as_owner = definition.clone().any(|at| {
+                self.is(at, "EXECUTE") && self.is(at + 1, "AS") && self.is(at + 2, "OWNER")
+            });
+            if as_owner {
+                return Err(SfError::new(
+                    "090274",
+                    "42601",
+                    "Anonymous procedures are callers rights only. Explicitly setting this property is not needed.",
+                ));
+            }
+            with.procedures.push(Anonymous {
+                name: self.name(at)?,
+                create: format!(
+                    "CREATE PROCEDURE {} {}",
+                    self.slice(at, at + 1),
+                    self.slice(definition.start, definition.end)
+                ),
+            });
+        }
+        self.at = call_at + 1;
+        let mut call = self.called()?;
+        call.with = Some(Box::new(with));
+        Ok(call)
     }
 
     /// `CALL p(…) [INTO …]`
@@ -1530,8 +1664,7 @@ impl<'a> Reader<'a> {
         if let Some(at) = unnamed_at {
             return Err(unnamed(self.place(at)));
         }
-        self.at += 1;
-        let call = self.called()?;
+        let call = self.called_statement()?;
         let mut into = Vec::new();
         if self.is(self.at, "INTO") {
             self.at += 1;
@@ -1764,7 +1897,7 @@ impl<'a> Reader<'a> {
                 place: self.place(start),
             });
         }
-        if self.is(start, "CALL") {
+        if self.is(start, "CALL") || self.with_items().is_some() {
             return self.call();
         }
         if let Some(word) = MISSING.iter().find(|word| self.is(start, word)) {

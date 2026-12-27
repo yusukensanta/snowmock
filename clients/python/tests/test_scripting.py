@@ -136,3 +136,15 @@ def test_a_procedure(cur):
     assert cur.execute("call total(%s, %s)", (1, "all")).fetchone() == ("all 6",)
     assert cur.callproc("total", (3, "last")) is not None
     assert cur.fetchone() == ("last 3",)
+
+
+def test_a_procedure_of_one_statement(cur):
+    cur.execute("""
+        with twice as procedure (n int) returns int language sql as $$
+            begin
+                return n * 2;
+            end
+        $$
+        call twice(%s)
+    """, (21,))
+    assert cur.fetchone() == (42,)

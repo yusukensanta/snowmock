@@ -587,19 +587,18 @@ pub(crate) fn procedures(store: &dyn MetadataStore, full: &Full) -> SfResult<Vec
     Ok(all)
 }
 
-/// The procedure `written`, in full `full`, that takes arguments of these names and
-/// types. A type is `None` for a NULL without one.
+/// The procedure among `objects`, which all have its name, `written` or `full`, that takes
+/// arguments of these names and types. A type is `None` for a NULL without one.
 ///
 /// # Errors
 /// `002139` when there is none; those of [`fitting`] and [`pick`]; `000943` for
 /// arguments with and without names; `SNOWMOCK-0001` for one that isn't in SQL.
-pub(crate) fn procedure(
-    store: &dyn MetadataStore,
+pub(crate) fn procedure_among(
+    (objects, takes_defaults): (&[CatalogObject], bool),
     (written, full): (&ObjName, &Full),
     names: &[Option<String>],
     types: &[Option<SfType>],
 ) -> SfResult<Procedure> {
-    let objects = procedures(store, full)?;
     if objects.is_empty() {
         return Err(SfError::new(
             "002139",
@@ -607,7 +606,11 @@ pub(crate) fn procedure(
             format!("SQL compilation error:\nUnknown function {written}."),
         ));
     }
-    let overloads: Vec<Overload> = objects.iter().map(|o| Overload::of(o, false)).collect();
+    let mut overloads: Vec<Overload> = objects.iter().map(|o| Overload::of(o, false)).collect();
+    if !takes_defaults {
+        let parameters = overloads.iter_mut().flat_map(|o| &mut o.parameters);
+        parameters.for_each(|parameter| parameter.default = None);
+    }
     let call = FunctionCall::of_procedure(written, names)?;
     if names.iter().any(Option::is_some) && names.iter().any(Option::is_none) {
         let name = written.last();
