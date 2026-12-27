@@ -45,7 +45,7 @@ use datafusion::error::Result;
 use datafusion::logical_expr::expr::{GroupingSet, ScalarFunction};
 use datafusion::logical_expr::utils::{conjunction, split_conjunction, split_conjunction_owned};
 use datafusion::logical_expr::{
-    Aggregate, BinaryExpr, ColumnarValue, Distinct, Expr, Filter, LogicalPlan, Operator,
+    Aggregate, BinaryExpr, ColumnarValue, Distinct, Expr, FetchType, Filter, LogicalPlan, Operator,
     Projection, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery,
     Volatility, Window, check_subquery_expr,
 };
@@ -194,6 +194,65 @@ pub(crate) fn unsupported() -> SfError {
         "42601",
         "SQL compilation error:\nUnsupported subquery type cannot be evaluated",
     )
+}
+
+/// Whether `plan` has an `EXISTS` or `IN` that reads the outer row in a form that
+/// Snowflake refuses with [`unsupported`], whatever the rows are (recorded 2026-12-27,
+/// #846): with a `LIMIT` over those rows, and in an `EXISTS` also with a `QUALIFY` or an
+/// aggregate without `GROUP BY` and `HAVING`.
+pub(crate) fn refused_in_the_outer_row(plan: &LogicalPlan) -> bool {
+    let mut found = false;
+    // The closure never fails.
+    let _ = plan.apply_with_subqueries(|node| {
+        node.apply_expressions(|expr| {
+            expr.apply(|e| {
+                found |= match e {
+                    Expr::Exists(e) => refuses(&e.subquery, true),
+                    Expr::InSubquery(e) => refuses(&e.subquery, false),
+                    _ => false,
+                };
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })
+    });
+    found
+}
+
+/// [`refused_in_the_outer_row`] for one query, of an `EXISTS` or of an `IN`.
+fn refuses(query: &Subquery, exists: bool) -> bool {
+    if query.outer_ref_columns.is_empty() {
+        return false;
+    }
+    let reads = |plan: &LogicalPlan| {
+        plan.exists(|node| Ok(node.contains_outer_reference()))
+            .unwrap_or(false)
+    };
+    let limited = query.subquery.exists(|node| {
+        Ok(match node {
+            LogicalPlan::Limit(limit) => {
+                !matches!(limit.get_fetch_type(), Ok(FetchType::Literal(Some(0)))) && reads(node)
+            }
+            // `QUALIFY`.
+            LogicalPlan::Filter(filter) => {
+                exists && matches!(*filter.input, LogicalPlan::Window(_)) && reads(node)
+            }
+            _ => false,
+        })
+    });
+    if limited.unwrap_or(false) {
+        return true;
+    }
+    // What gives the rows: an aggregate without groups gives one even for none.
+    let mut node = query.subquery.as_ref();
+    loop {
+        node = match node {
+            LogicalPlan::Projection(p) => &p.input,
+            LogicalPlan::Sort(s) => &s.input,
+            LogicalPlan::SubqueryAlias(a) => &a.input,
+            LogicalPlan::Aggregate(a) => return exists && a.group_expr.is_empty() && reads(node),
+            _ => return false,
+        };
+    }
 }
 
 /// `002001` for a `*` with a name that no table has, which the engine refuses in its own
