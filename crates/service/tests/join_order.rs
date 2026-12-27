@@ -126,3 +126,41 @@ fn a_condition_that_can_fail_keeps_its_place() {
         assert_eq!(rows, "[[Number { unscaled: 500, scale: 0 }]]", "{sql}");
     }
 }
+
+/// A text that is no number, in a row that another join of the same `FROM` excludes (#366).
+/// Snowflake returns the row in each of these orders (recorded 2026-12-27).
+#[test]
+fn a_conversion_reads_the_rows_that_other_joins_leave() {
+    let clock = VirtualClock::starting_at(Timestamp::from_micros(1_798_200_000_000_000));
+    let svc = Service::new(Arc::new(clock));
+    let credentials = Credentials {
+        account: None,
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    for sql in [
+        "create database d",
+        "use schema d.public",
+        "create table a (id int, x int)",
+        "create table b (id int, s varchar(5))",
+        "create table d (bid int, k int)",
+        "insert into a values (1, 1)",
+        "insert into b values (1, 'x'), (2, '1')",
+        "insert into d values (2, 5)",
+    ] {
+        assert!(svc.execute(&token, sql).is_ok(), "{sql}");
+    }
+    for from in [
+        "a join (b join d on d.bid = b.id) on a.id = b.s::int",
+        "b join d on d.bid = b.id join a on a.id = b.s::int",
+        "b join a on a.id = b.s::int join d on d.bid = b.id",
+        "a join b on a.id = b.s::int join d on d.bid = b.id",
+        "a, b, d where a.id = b.s::int and d.bid = b.id",
+    ] {
+        let out = svc.execute(&token, &format!("select b.id from {from}"));
+        let out = out.unwrap_or_else(|e| panic!("{from}: {}", e.error));
+        let rows = format!("{:?}", out.rows);
+        assert_eq!(rows, "[[Number { unscaled: 2, scale: 0 }]]", "{from}");
+    }
+}
