@@ -189,6 +189,20 @@ fn is_table_of_a_name(sql: &str, start: usize, arg: usize) -> bool {
     is_value && (before.ends_with(',') || ["FROM", "JOIN", "USING"].iter().any(|w| after_word(w)))
 }
 
+/// Whether a statement that starts with these words is about a task.
+fn is_task(head: &[&str]) -> bool {
+    let is = |word: &str, of: &str| word.eq_ignore_ascii_case(of);
+    head.first()
+        .is_some_and(|w| is(w, "CREATE") || is(w, "ALTER"))
+        && head.iter().any(|w| is(w, "TASK"))
+}
+
+/// Whether `text` starts a block that isn't in quotes.
+fn starts_block(text: &str) -> bool {
+    let word: String = text.chars().take_while(char::is_ascii_alphabetic).collect();
+    word.eq_ignore_ascii_case("BEGIN") || word.eq_ignore_ascii_case("DECLARE")
+}
+
 /// Replaces every `IDENTIFIER('<name>')`, `IDENTIFIER(?)` and
 /// `IDENTIFIER($variable)` in `sql` by the name, and in a `FROM` the same forms of
 /// `TABLE(…)`. Returns `None` when the
@@ -203,6 +217,8 @@ pub fn resolve_identifiers(sql: &str, given: Given<'_>) -> SfResult<Option<Named
     let (mut out, mut copied, mut i) = (String::new(), 0, 0);
     let (mut placeholders, mut consumed) = (0, Vec::new());
     let mut numbered = false;
+    // The first words, which say what the statement is.
+    let mut head: Vec<&str> = Vec::new();
     while i < bytes.len() {
         match bytes[i] {
             b'\'' => i = skip_quoted(bytes, i, b'\'', true),
@@ -247,6 +263,13 @@ pub fn resolve_identifiers(sql: &str, given: Given<'_>) -> SfResult<Option<Named
                 }
                 let open = skip_blank(bytes, i);
                 let word = &sql[start..i];
+                if head.len() < 6 {
+                    head.push(word);
+                }
+                // A task's block is kept as written: it runs, if ever, later.
+                if word.eq_ignore_ascii_case("AS") && is_task(&head) && starts_block(&sql[open..]) {
+                    break;
+                }
                 if bytes.get(open) != Some(&b'(') {
                     continue;
                 }

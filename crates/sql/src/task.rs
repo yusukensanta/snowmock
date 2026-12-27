@@ -48,6 +48,15 @@ fn text(c: &Cursor<'_>) -> SfResult<String> {
     Ok(text.to_string())
 }
 
+/// The body of `MODIFY AS`. A block has to begin and end.
+fn body(c: &Cursor<'_>) -> SfResult<String> {
+    let body = text(c)?;
+    if crate::calls::is_script(&body) {
+        crate::script::check_task_body(&body)?;
+    }
+    Ok(body)
+}
+
 /// The condition of `MODIFY WHEN`, which has to end where the statement does:
 /// an `AS` outside brackets would be read as the one before the body.
 fn condition(c: &mut Cursor<'_>) -> SfResult<String> {
@@ -106,7 +115,7 @@ pub(crate) fn alter(c: &mut Cursor<'_>) -> Option<SfResult<TaskAlter>> {
         return None;
     }
     Some(if c.eat(&["AS"]) {
-        text(c).map(TaskAlter::ModifyBody)
+        body(c).map(TaskAlter::ModifyBody)
     } else if c.eat(&["WHEN"]) {
         condition(c).map(TaskAlter::ModifyWhen)
     } else {
