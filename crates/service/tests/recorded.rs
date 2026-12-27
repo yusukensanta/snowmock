@@ -278,6 +278,7 @@ macro_rules! recorded {
 }
 
 recorded! {
+    lateral_correlated_from
     mixed_conditionals
     whole_types
     refused_forms

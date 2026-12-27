@@ -107,7 +107,7 @@ Under an alias the engine calls the second `id` of a wildcard `id:1`. A wildcard
 
 The `002028` check is in `ambiguous.rs`. It runs last, on the query as the engine gets it, and walks that query once, from the inside out. Each query gives the names of its columns, and which of them repeat, to the query that reads it, so a repeat is found at any depth and each subquery is resolved only once. A name is looked up in the scopes around it, innermost first, and a CTE by the `WITH` that is nearest. The rewriting before the check keeps CTEs by scope in the same way (`ctes.rs`). All of this runs on the statement's thread, and what is written out has a [limit](statement-limits.md).
 
-The engine can't move a correlated condition out through an alias that hides the column it needs, as in `LATERAL (SELECT k FROM (SELECT MAX(y) k FROM b WHERE b.id = a.id))`. `hidden_aliases.rs` in `snowmock-exec` therefore turns a hidden alias above such a condition into a projection with the same column names, to which the engine can add the column.
+The engine can't move a correlated condition out through an alias that hides the column it needs, as in `LATERAL (SELECT k FROM (SELECT MAX(y) k FROM b WHERE b.id = a.id))`. `hidden_aliases.rs` in `snowmock-exec` therefore turns a hidden alias above such a condition into a projection with the same column names, to which the engine can add the column. In a `LATERAL` it does so for a written alias and the name of a `WITH` query too (#616, `lateral_correlated_from.txt`); elsewhere those stay, because the engine runs some queries with them that it refuses without.
 
 ### LATERAL over an aggregate with a HAVING
 
@@ -158,7 +158,7 @@ The engine runs `EXISTS`, and a correlated `IN` or scalar subquery over both sid
 - **`HAVING` over an alias named like the key.** `SELECT MAX(x) AS id FROM a JOIN b USING (id) HAVING id > 1` fails with `000979` as on Snowflake, but names the key `A.ID`, where Snowflake has `SYS_VW.ID` (recorded 2026-12-26). In `WHERE`, `GROUP BY`, `HAVING` and `QUALIFY` snowmock takes the key before such an alias, and in `ORDER BY` the alias; other statements of this kind aren't recorded.
 
 - **A right key in a subquery** that has a table which could take the left one's name gives that table an alias of its own. Which table a column is of is worked out as Snowflake scopes names (`one_key.rs`). `f(b.*)` over a `b` whose columns aren't known fails with `SNOWMOCK-0001`.
-- **A `LATERAL` that reads a column from outside in a subquery of its `FROM` or in a CTE** often fails with `000904`, also for the right key of an inner `USING` join: the engine moves the comparison out of that subquery with the column names it has inside. So that no table outside takes such a name, each table in there gets one of its own (`one_key.rs`, #615). Snowflake runs these (recorded 2026-12-26).
+- **A `LATERAL` that compares with the outer row by another operator than `=` in a subquery of its `FROM`** (`c.z > a.x`), or a `LEFT JOIN LATERAL` without `ON` over one, is `SNOWMOCK-0001`; Snowflake runs these (recorded 2026-12-27).
 
 ## Try it
 
