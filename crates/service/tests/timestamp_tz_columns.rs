@@ -429,6 +429,29 @@ fn a_default_of_a_timestamp_type_has_a_scale_that_the_column_takes() {
         ("getdate()", "+-+-+-"),
         ("current_date()", "++++++"),
         ("null", "++++++"),
+        // Functions that give scale 9 whatever they read.
+        ("convert_timezone('UTC', current_timestamp(3))", "+++++-"),
+        (
+            "convert_timezone('UTC', 'Asia/Tokyo', '2024-01-02'::timestamp_ntz(3))",
+            "+-+-+-",
+        ),
+        ("current_timestamp(3) + interval '1 day'", "+-+-+-"),
+        ("current_timestamp(3) + interval '1' day", "+-+-+-"),
+        ("current_timestamp(3) - interval '1 hour'", "+-+-+-"),
+        ("dateadd(day, 1, current_timestamp(3))", "+-+-+-"),
+        ("to_timestamp_ltz(current_timestamp(3))", "+-+-+-"),
+        ("to_timestamp_ntz(current_timestamp(3))", "+-+-+-"),
+        ("to_timestamp_ntz('2024-01-02')", "+-+-+-"),
+        ("date_trunc('day', current_timestamp(3))", "+-+-+-"),
+        // These keep the scale.
+        (
+            "coalesce(current_timestamp(3), current_timestamp(3))",
+            "-+++-+",
+        ),
+        (
+            "convert_timezone('UTC', current_timestamp())::timestamp_ntz(3)",
+            "++-+-+",
+        ),
     ] {
         let got: String = COLUMNS
             .iter()
