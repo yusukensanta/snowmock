@@ -21,7 +21,7 @@
 //! DEFAULT it was added with, or NULL. Matching by id means a dropped column's
 //! data never shows through a later column of the same name.
 
-use crate::typing::TypeOf as _;
+use crate::typing::{IsBytes as _, TypeOf as _};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -471,7 +471,7 @@ impl PartitionStatistics<'_> {
             .iter()
             .map(|p| self.stats(p, column).and_then(&pick).map(String::as_str))
             .collect();
-        if field.data_type().is_binary() {
+        if field.data_type().is_bytes() {
             // Bytes are kept as hexadecimal; the cast would take the digits
             // themselves for the bytes.
             let bytes: BinaryArray = text

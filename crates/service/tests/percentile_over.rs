@@ -68,3 +68,62 @@ fn over_a_partition() {
     }
     assert!(wrong.is_empty(), "{wrong}");
 }
+
+/// The percentile is a constant (#621): an expression is `001015`, as recorded on
+/// Snowflake 2026-12-27.
+#[test]
+fn a_percentile_is_a_constant() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: Some("acme".into()),
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    let t = "from values (1),(2) t(x)";
+    let mut wrong = String::new();
+    for function in ["percentile_cont", "percentile_disc"] {
+        for (percentile, refused) in [
+            ("0.5", false),
+            ("(0.5)", false),
+            ("5e-1", false),
+            ("0.5::number(2,1)", true),
+            ("(0.5::float)", true),
+            ("'0.5'", true),
+            ("+0.5", true),
+            ("0.1 + 0.4", true),
+            ("abs(0.5)", true),
+            ("to_number('0.5', 2, 1)", true),
+            ("null", true),
+            ("try_cast('0.5' as float)", true),
+            ("case when true then 0.5 end", true),
+            ("floor(0.5)", true),
+            ("ceil(0.5)", true),
+            ("(select 0.5)", true),
+            ("getvariable('P')", true),
+        ] {
+            let sql = format!("select {function}({percentile}) within group (order by x) {t}");
+            let code = svc.execute(&token, &sql).err().map(|e| e.error.code);
+            let expected = refused.then_some("001015");
+            if code.as_deref() != expected {
+                wrong = format!("{wrong}\n{sql}\n  expected {expected:?}, got {code:?}");
+            }
+        }
+    }
+    // A block writes the value of a variable into a statement that takes no binds.
+    for sql in [
+        "create database d",
+        "execute immediate $$ declare p number(2,1) default 0.5; begin \
+         create table d.public.t as select percentile_cont(:p) within group (order by x) v \
+         from values (1),(2) t(x); return 1; end $$",
+        "set p = 0.5",
+        "select percentile_cont($p) within group (order by x) from values (1),(2) t(x)",
+    ] {
+        if let Err(e) = svc.execute(&token, sql) {
+            wrong = format!("{wrong}\n{sql}\n  {} {}", e.error.code, e.error.message);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}

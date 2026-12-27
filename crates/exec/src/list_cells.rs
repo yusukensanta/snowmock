@@ -41,6 +41,7 @@ use snowmock_sql::{LIST_CELL, OWN_CELL};
 
 use crate::arith::Fixed;
 use crate::session_formats::SessionFormats;
+use crate::typing::IsBytes as _;
 use crate::widths::{self, Rule, Width};
 use crate::{
     ColumnSpec, assign, cast, iff, literal, ltz, sized, timestamp_scale, timestamp_tz, variant,
@@ -183,7 +184,7 @@ impl Seen {
         // A constant's length is not in its field.
         let width = match constant.and_then(literal::length) {
             Some(n) if ty.is_string() => Width::Text(u32::try_from(n).unwrap_or(u32::MAX)),
-            Some(n) if ty.is_binary() => Width::Binary(u32::try_from(n).unwrap_or(u32::MAX)),
+            Some(n) if ty.is_bytes() => Width::Binary(u32::try_from(n).unwrap_or(u32::MAX)),
             _ => width,
         };
         let scale = match width {
@@ -205,7 +206,7 @@ impl Seen {
                 },
                 _ => Text::Other,
             }),
-            ty if ty.is_binary() => Kind::Bytes,
+            ty if ty.is_bytes() => Kind::Bytes,
             DataType::Boolean => typed(Type::Boolean),
             DataType::Date32 => typed(Type::Date),
             DataType::Time64(_) => typed(Type::Time(scale)),
