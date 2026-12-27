@@ -397,6 +397,8 @@ fn early(condition: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
     let copy = EarlyCopy::new(schema);
     // The copy can't fail, so the order of its sides doesn't matter.
     let once = chains::as_written(condition.clone())?
+        // Each step of a long chain fails by itself, whatever the operands after it are.
+        .transform_data(arith_chains::as_nested)?
         .data
         // A `DECODE` that evaluates its first argument once is copied as one
         // that repeats it, from the inside out, so that the comparisons with
@@ -778,10 +780,6 @@ fn tried_call(mut call: ScalarFunction, schema: &DFSchema) -> Result<Transformed
         *try_ = datafusion::logical_expr::lit(true);
         return Ok(Transformed::yes(Expr::ScalarFunction(call)));
     }
-    let divisors = arith_chains::divisors(&call);
-    if !divisors.is_empty() {
-        return tried_divisors(call, &divisors, schema);
-    }
     // The engine takes long to find the types in nested calls.
     if !matches!(
         call.func.name(),
@@ -843,29 +841,6 @@ fn tried_call(mut call: ScalarFunction, schema: &DFSchema) -> Result<Transformed
     })
 }
 
-/// [`tried_call`] for a chain of arithmetic, which divides by the arguments `at` these
-/// places: those that can be 0 become NULL then.
-fn tried_divisors(
-    mut call: ScalarFunction,
-    at: &[usize],
-    schema: &DFSchema,
-) -> Result<Transformed<Expr>> {
-    let mut changed = false;
-    for at in at {
-        let by = &mut call.args[*at];
-        let ty = by.type_of(schema)?;
-        if ty.is_numeric() && by.as_literal().is_none() {
-            let zero = Expr::Literal(ScalarValue::new_zero(&ty)?, None);
-            *by = nullif().call(vec![std::mem::take(by), zero]);
-            changed = true;
-        }
-    }
-    Ok(Transformed::new_transformed(
-        Expr::ScalarFunction(call),
-        changed,
-    ))
-}
-
 /// [`tried_call`] for a function that has a form of its own for this.
 fn tried_function(mut call: ScalarFunction) -> Transformed<Expr> {
     let name = call.func.name();
@@ -890,8 +865,7 @@ fn is_strict(name: &str) -> bool {
         || FUNCTIONS.iter().any(|f| f.0 == name)
 }
 
-const STRICT: [&str; 39] = [
-    arith_chains::NAME,
+const STRICT: [&str; 38] = [
     sign::NAME,
     crate::number_format::NAME,
     crate::number_text::FLOAT,

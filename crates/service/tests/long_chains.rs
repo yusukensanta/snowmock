@@ -160,6 +160,21 @@ fn a_long_chain_that_can_fail_is_guarded() {
             format!("select t.a from t join u on u.a = t.a where t.z <> 0 and {by_z} > 1"),
             "[[Int(4)]]",
         ),
+        // The NULL after the division doesn't hide its error.
+        (
+            format!(
+                "select t.a from t join u on u.a = t.a where t.a / (t.z - 2) + {tail} + t.n > 1"
+            ),
+            "100051 Division by zero",
+        ),
+        // The division keeps its copy below the join, so the text of the other row isn't read.
+        (
+            format!(
+                "select t.a from t join u on u.a = t.a where t.s::int < 40 and t.a / t.a + {} > 1.5",
+                chain("t.z", " + ", 30)
+            ),
+            "[[Int(4)]]",
+        ),
         (
             format!("select a from t where z <> 0 and s::int + {tail} > 1"),
             "[[Int(4)]]",

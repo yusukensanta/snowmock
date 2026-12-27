@@ -33,7 +33,7 @@ use crate::arith::{self, Fixed};
 use crate::ltz::map_named;
 
 /// The call that stands for a chain, with its operands as arguments.
-pub(crate) const NAME: &str = "snowmock_arithmetic";
+const NAME: &str = "snowmock_arithmetic";
 
 /// The fewest operators of a chain that becomes one call. Shorter ones take
 /// some milliseconds, and the engine computes the constants they begin with.
@@ -69,15 +69,6 @@ fn steps_of(call: &ScalarFunction) -> Option<&[Step]> {
 /// The type of `call`, if it is a chain.
 pub(crate) fn fixed_type(call: &ScalarFunction) -> Option<Fixed> {
     Some(steps_of(call)?.last()?.fixed)
-}
-
-/// The operands of `call` by which a step divides, if it is a chain.
-pub(crate) fn divisors(call: &ScalarFunction) -> Vec<usize> {
-    let steps = steps_of(call).unwrap_or_default().iter().enumerate();
-    steps
-        .filter(|(_, step)| arith::fails_for_zero(step.func.name()))
-        .map(|(at, _)| at + 1)
-        .collect()
 }
 
 /// `plan` with each long chain as one call. The names stay, by which the nodes

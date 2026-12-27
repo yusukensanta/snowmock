@@ -798,13 +798,6 @@ pub(crate) fn decimal((precision, scale): Fixed) -> Result<DataType> {
     Ok(DataType::Decimal128(precision, scale))
 }
 
-/// Whether the function of this name fails for a second operand of 0.
-pub(crate) fn fails_for_zero(name: &str) -> bool {
-    [Op::Divide, Op::DivideCut, Op::Modulo]
-        .iter()
-        .any(|op| op.name() == name)
-}
-
 /// Appends `name(a,b,…)`, with arithmetic among the arguments appended in
 /// place. A cast has its value's name.
 fn write_call(out: &mut String, name: &str, args: &[Expr]) -> Result<()> {
