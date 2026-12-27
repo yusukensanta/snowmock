@@ -2237,7 +2237,6 @@ fn values_columns(body: &SetExpr) -> Option<Vec<String>> {
             let width = values.rows.first()?.len();
             Some((1..=width).map(|i| format!("COLUMN{i}")).collect())
         }
-        SetExpr::Query(q) => values_columns(&q.body),
         _ => None,
     }
 }
