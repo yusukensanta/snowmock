@@ -511,6 +511,37 @@ fn a_number_has_no_common_type_with_a_timestamp() {
     }
 }
 
+/// A column is a string while the statement is read and a number once the types of its
+/// `UNION` are known. It must not be read as a timestamp in between.
+#[test]
+fn a_number_column_with_a_string_is_not_compared_as_a_timestamp() {
+    let s = session();
+    let number = "(select 7 x union all select '7')";
+    let float = "(select 7::float x union all select '7')";
+    for zone in ["ntz", "ltz", "tz"] {
+        let t = format!("'1970-01-01 00:00:00.000000007'::timestamp_{zone}");
+        for sql in [
+            format!("select x = {t} from {number}"),
+            format!("select {t} = x from {float}"),
+            format!("select count(*) from {number} where x < {t}"),
+            format!("select equal_null(x, {t}) from {number}"),
+            format!("select x is distinct from {t} from {number}"),
+            format!("select case when x > {t} then 1 end from {number}"),
+            format!("select (select max(x) from {number}) = {t}"),
+        ] {
+            assert!(rows(&s, &sql).is_err(), "{sql}");
+        }
+        // One that stays a string is.
+        let texts = "(select '2024-01-02' x union all select '1969-01-01')";
+        let sql = format!("select count(*) from {texts} where x > {t}");
+        assert_eq!(rows(&s, &sql).unwrap(), ["1"], "{sql}");
+        let sql = format!("select count_if(x is distinct from {t}) from {texts}");
+        assert_eq!(rows(&s, &sql).unwrap(), ["2"], "{sql}");
+        let sql = format!("select x > {t}, grouping(x > {t}) from {texts} group by cube(x > {t})");
+        assert_eq!(rows(&s, &sql).unwrap(), ["NULL|1", "false|0", "true|0"]);
+    }
+}
+
 /// Recorded 2026-12-27. A `UNION` of several branches has the timestamp's type before
 /// anything else asks for it: a `NULL` or a `VARIANT` after them doesn't change it.
 #[test]

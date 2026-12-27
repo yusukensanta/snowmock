@@ -92,7 +92,7 @@ fn zoned(ty: &DataType) -> bool {
     is_ltz(ty)
 }
 
-fn is_text(ty: &DataType) -> bool {
+pub(crate) fn is_text(ty: &DataType) -> bool {
     matches!(
         ty,
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
@@ -371,6 +371,8 @@ enum Op {
     /// The same for one in which no zone has a part ([`stamp_cast`]), which
     /// [`read_texts`] replaced.
     Plain(DataType, bool),
+    /// What is text while the SQL is read, beside a timestamp of this type ([`hold_texts`]).
+    Beside(DataType),
 }
 
 /// The names of [`Op::Plain`].
@@ -416,7 +418,7 @@ pub(crate) fn cast_of(func: &ScalarUDF) -> Option<(DataType, bool)> {
         Op::TryToLtz => Some((ltz_type(), true)),
         Op::Cast(to, try_) | Op::Plain(to, try_) => Some((to.clone(), *try_)),
         Op::Cell(to) if is_text(to) => Some((to.clone(), false)),
-        Op::Cell(_) | Op::Readable(..) => None,
+        Op::Cell(_) | Op::Readable(..) | Op::Beside(_) => None,
     }
 }
 
@@ -431,7 +433,18 @@ impl ScalarUDFImpl for Ltz {
             Op::Cast(_, true) => "snowmock_try_ltz_cast",
             Op::Plain(_, false) => STAMP_CAST,
             Op::Plain(_, true) => TRY_STAMP_CAST,
+            Op::Beside(_) => "snowmock_beside",
         }
+    }
+
+    /// A held text has the name of the value itself, as a cast does: the columns above it
+    /// and `GROUPING` find it by that once [`settle_texts`] has taken the mark away.
+    fn schema_name(&self, args: &[Expr]) -> Result<String> {
+        if let (Op::Beside(_), [value]) = (&self.op, args) {
+            return Ok(value.schema_name().to_string());
+        }
+        let args: Vec<_> = args.iter().map(|a| a.schema_name().to_string()).collect();
+        Ok(format!("{}({})", self.name(), args.join(",")))
     }
 
     fn signature(&self) -> &Signature {
@@ -456,6 +469,7 @@ impl ScalarUDFImpl for Ltz {
             Op::TryToLtz => (ltz_type(), true),
             Op::Cell(_) => (DataType::Utf8, false),
             Op::Cast(to, try_) | Op::Plain(to, try_) => (to.clone(), *try_),
+            Op::Beside(to) => (to.clone(), false),
         };
         let field = Field::new(self.name(), ty, try_ || input.is_nullable());
         // As through the engine's cast, the field's metadata stays.
@@ -473,6 +487,7 @@ impl ScalarUDFImpl for Ltz {
             Op::Readable(to, try_) => detect::readable(&array, to, *try_)?,
             Op::Cell(to) => cells(&array, to, tz)?,
             Op::Cast(to, try_) => convert(&array, to, tz, *try_)?,
+            Op::Beside(to) => convert(&array, to, tz, false)?,
             Op::Plain(to, try_) => stamp_cast::cast(&array, to, *try_)?,
             op => {
                 let try_ = *op == Op::TryToLtz;
@@ -1048,6 +1063,66 @@ pub(crate) fn to_one_type(values: &mut [&mut Expr], schema: &DFSchema) -> Result
         }
     }
     Ok(changed)
+}
+
+/// Gives each text among `values`, compared while the SQL is read, the type of the
+/// [`highest`] of them, but for a literal without a cast: a column of a `UNION` that is
+/// text by now can still become a number ([`crate::set_numbers`]), which doesn't compare
+/// with a timestamp. [`settle_texts`] casts what stayed text.
+pub(crate) fn hold_texts(
+    values: &mut [&mut Expr],
+    schema: &DFSchema,
+    time_zone: &str,
+) -> Result<bool> {
+    let types = values
+        .iter()
+        .map(|v| v.type_of(schema))
+        .collect::<Result<Vec<_>>>()?;
+    let Some(to) = highest(&types) else {
+        return Ok(false);
+    };
+    let mut changed = false;
+    for (value, ty) in values.iter_mut().zip(&types) {
+        if is_text(ty) && !matches!(value, Expr::Literal(..)) {
+            let text = std::mem::take(*value);
+            **value = udf(Op::Beside(to.clone()), time_zone).call(vec![text]);
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+/// The type of the timestamp beside a text that [`hold_texts`] held.
+pub(crate) fn held(f: &ScalarFunction) -> Option<&DataType> {
+    match &f.func.inner().downcast_ref::<Ltz>()?.op {
+        Op::Beside(to) => Some(to),
+        _ => None,
+    }
+}
+
+/// `plan`, in which each column has its type now, with a cast of each text that
+/// [`hold_texts`] held. What is no text any more stands bare again, so that the comparison
+/// is refused as any other of its types.
+pub(crate) fn settle_texts(plan: LogicalPlan) -> Result<LogicalPlan> {
+    plan.transform_up_with_subqueries(|node| {
+        let schema = input_schema(&node)?;
+        map_named(node, |e| {
+            e.transform_up(|e| {
+                let Expr::ScalarFunction(f) = &e else {
+                    return Ok(Transformed::no(e));
+                };
+                let (Some(to), [value]) = (held(f), &f.args[..]) else {
+                    return Ok(Transformed::no(e));
+                };
+                let mut value = value.clone();
+                if is_text(&value.type_of(&schema)?) {
+                    cast_to(&mut value, to.clone());
+                }
+                Ok(Transformed::yes(value))
+            })
+        })
+    })
+    .map(|t| t.data)
 }
 
 /// `plan` with the type of each `UNION`'s columns the [`highest`] one where a branch has

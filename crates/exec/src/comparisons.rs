@@ -294,10 +294,11 @@ pub(crate) fn meet(
     schema: &DFSchema,
     time_zone: &str,
 ) -> Result<bool> {
-    Ok(
-        date_compare::pair((&mut *left, op, &mut *right), schema, time_zone)?
-            || ltz::to_highest(&mut [left, right], schema)?,
-    )
+    if date_compare::pair((&mut *left, op, &mut *right), schema, time_zone)? {
+        return Ok(true);
+    }
+    let held = ltz::hold_texts(&mut [&mut *left, &mut *right], schema, time_zone)?;
+    Ok(ltz::to_highest(&mut [left, right], schema)? || held)
 }
 
 impl ExprPlanner for Planner {

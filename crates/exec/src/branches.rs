@@ -241,6 +241,10 @@ impl Planner {
         let RawScalarExpr { func, mut args } = expr;
         if let [first, second] = args.as_mut_slice() {
             date_compare::nullif(first, second, schema, &self.time_zone)?;
+            // A text first is compared, and given back, by `mixed_texts::nullif_text`.
+            if !ltz::is_text(&first.type_of(schema)?) {
+                ltz::hold_texts(&mut [first, second], schema, &self.time_zone)?;
+            }
         }
         let call = Expr::ScalarFunction(ScalarFunction::new_udf(func, args));
         Ok(ltz::nullif(call, schema)?.data)

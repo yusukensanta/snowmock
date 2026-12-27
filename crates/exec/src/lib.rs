@@ -1474,7 +1474,7 @@ async fn plan(
         .and_then(literal::with_lengths)
         .and_then(text_lengths::with_lengths)
         .and_then(aggregates::retype)
-        .and_then(plan_widths::widest)
+        .and_then(|p| ltz::settle_texts(plan_widths::widest(p)?))
         .and_then(coerce::rewrite)
         .and_then(as_text::byte_lengths)
         .and_then(boolean_casts::rewrite)
