@@ -455,12 +455,47 @@ fn set_operations_give_a_timestamp_tz() {
             "TIMESTAMP_LTZ(9)",
         ),
     ] {
-        let error = s.svc.execute(&s.token, &query).expect_err(&query).error;
+        let error = s.svc.execute(&s.token, &query).unwrap_err().error;
         assert_eq!(error.code, "001790", "{query}: {error}");
         let expected = format!("expected TIMESTAMP_TZ(3), got {got}");
         assert!(error.message.ends_with(&expected), "{query}: {error}");
     }
     let query = union(&["tz", "bad"]);
-    let error = s.svc.execute(&s.token, &query).expect_err(&query).error;
+    let error = s.svc.execute(&s.token, &query).unwrap_err().error;
     assert_eq!(error.code, "100035", "{error}");
+}
+
+/// The branches further in are converted too, before duplicates are removed (#918).
+#[test]
+fn set_operations_convert_the_branches_further_in() {
+    let s = Session::new(&[
+        "create table u (tz timestamp_tz(3), d date, s varchar(30), t varchar(30))",
+        "insert into u select '2024-01-02 03:04:05.123 +0530', '2024-01-03', '2024-01-04 05:06:07.5', '2024-01-04 05:06:07.500'",
+    ]);
+    let tz = "2024-01-02 03:04:05.123 +0530";
+    let date = "2024-01-03 00:00:00.000 -0800";
+    let string = "2024-01-04 05:06:07.500 -0800";
+    let all = [tz, date, string].join("; ");
+    for (query, expected) in [
+        (
+            "select d c from u union select s from u union select tz from u",
+            all.clone(),
+        ),
+        (
+            "select s c from u union select d from u union all select tz from u",
+            all.clone(),
+        ),
+        (
+            "with a as (select d c from u union all select tz from u), b as (select c from a union select c from a) select c from b union all select d from u",
+            [tz, date, date].join("; "),
+        ),
+        // Two strings of one time are one row.
+        (
+            "select c from (select s c from u union all select t from u) except select tz from u",
+            string.to_string(),
+        ),
+    ] {
+        let text = format!("select c::varchar from ({query}) order by 1");
+        assert_eq!(s.rows(&text), expected, "{query}");
+    }
 }
