@@ -300,7 +300,6 @@ impl Transaction {
             };
             if !store.write_table(table, partitions, history)? {
                 kept.push(format!("{d}.{s}.{t}"));
-                continue;
             }
         }
         if kept.is_empty() {
