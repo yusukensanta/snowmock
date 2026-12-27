@@ -33,9 +33,11 @@ use datafusion::logical_expr::{
 };
 
 use crate::arith::Fixed;
+use crate::date_compare;
 use crate::format_funcs;
 use crate::iff::{self, Branch};
 use crate::lazy;
+use crate::ltz;
 use crate::widths::{self, Rule, Width};
 
 /// The name of the function the query rewrite wraps each `CASE` in.
@@ -74,11 +76,13 @@ pub(crate) struct Planner {
     width: Arc<ScalarUDF>,
     nullable: Arc<ScalarUDF>,
     nullif_boolean: Arc<ScalarUDF>,
+    time_zone: String,
 }
 
 impl Planner {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(time_zone: &str) -> Self {
         Self {
+            time_zone: time_zone.to_string(),
             width: Arc::new(widths::tag_function()),
             nullif_boolean: Arc::new(nullif_boolean()),
             nullable: Arc::new(ScalarUDF::from(Nullable {
@@ -196,13 +200,19 @@ impl Planner {
                 expr.args.len()
             };
             let width = width_of(&expr.args[..counted.min(expr.args.len())], schema)?;
+            let is_nullif = expr.func.name() == "nullif";
+            let call = if is_nullif {
+                self.null_if(expr, schema)?
+            } else {
+                ltz::to_one_type(&mut expr.args.iter_mut().collect::<Vec<_>>(), schema)?;
+                Expr::ScalarFunction(ScalarFunction::new_udf(expr.func, expr.args))
+            };
             // The first argument of `NULLIF` can be a string or a
             // `NULL`, whose length is no scale.
             if matches!(
                 width,
                 Some(Width::Time(_) | Width::Ltz(_) | Width::Ntz(_) | Width::Mixed(_))
             ) {
-                let call = Expr::ScalarFunction(ScalarFunction::new_udf(expr.func, expr.args));
                 let call = if unread { never(call) } else { call };
                 return Ok(PlannerResult::Planned(format_funcs::tag(
                     &self.width,
@@ -210,12 +220,30 @@ impl Planner {
                     width,
                 )));
             }
+            return Ok(PlannerResult::Planned(if unread {
+                never(call)
+            } else {
+                call
+            }));
         }
         if unread {
             let call = ScalarFunction::new_udf(expr.func, expr.args);
             return Ok(PlannerResult::Planned(never(Expr::ScalarFunction(call))));
         }
         Ok(PlannerResult::Original(expr))
+    }
+}
+
+impl Planner {
+    /// `NULLIF` of which one argument is a time or a timestamp, with what it compares
+    /// of one type.
+    fn null_if(&self, expr: RawScalarExpr, schema: &DFSchema) -> Result<Expr> {
+        let RawScalarExpr { func, mut args } = expr;
+        if let [first, second] = args.as_mut_slice() {
+            date_compare::nullif(first, second, schema, &self.time_zone)?;
+        }
+        let call = Expr::ScalarFunction(ScalarFunction::new_udf(func, args));
+        Ok(ltz::nullif(call, schema)?.data)
     }
 }
 
@@ -257,6 +285,16 @@ impl ExprPlanner for Planner {
                 };
                 let case = match (ty, case) {
                     (Some(ty), Expr::Case(c)) => Expr::Case(cast_branches(c, &ty)),
+                    // The scale is known, so each branch can have the type of the result.
+                    (None, Expr::Case(mut case)) => {
+                        let thens = case.when_then_expr.iter_mut();
+                        let mut thens: Vec<&mut Expr> = thens
+                            .map(|(_, then)| then.as_mut())
+                            .chain(case.else_expr.as_deref_mut())
+                            .collect();
+                        ltz::to_highest(&mut thens, schema)?;
+                        Expr::Case(case)
+                    }
                     (_, case) => case,
                 };
                 let case = match case {
@@ -309,6 +347,7 @@ impl ExprPlanner for Planner {
                 *a = cast(a.clone(), ty.clone());
             }
         }
+        ltz::to_one_type(&mut args[skip..].iter_mut().collect::<Vec<_>>(), schema)?;
         let call = Expr::ScalarFunction(ScalarFunction::new_udf(expr.func, args));
         let call = self.nullable.call(vec![call, lit(nullable)]);
         // Tagged even without a width, which drops any one branch's. The tag

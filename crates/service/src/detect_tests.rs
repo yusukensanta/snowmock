@@ -487,6 +487,98 @@ fn a_string_beside_a_timestamp_is_one() {
     assert_eq!(e.code, "100035", "{}", e.message);
 }
 
+/// Recorded 2026-12-27, all refused: a number has no common type with a timestamp,
+/// whatever a string or a `DATE` beside them is, and in whichever order they come.
+#[test]
+fn a_number_has_no_common_type_with_a_timestamp() {
+    let s = session();
+    let m = "(select '2024-01-02'::timestamp_ntz n, '2024-01-02'::date d, 5 i, 1.5::float f, \
+             '2024-01-02' s, '7'::varchar w) m";
+    for sql in [
+        "select case i when 5 then d when 6 then n else 0 end from {m}",
+        "select case i when 5 then 0 when 6 then n else d end from {m}",
+        "select greatest(0, d, n) from {m}",
+        "select case i when 5 then s when 6 then n else f end from {m}",
+        "select case i when 5 then 0 when 6 then n else s end from {m}",
+        "select case i when 5 then f when 6 then n else '2024-01-02' end from {m}",
+        "select 0 from {m} union all select s from {m} union all select n from {m}",
+        "select '2024-01-02' from {m} union all select f from {m} union all select n from {m}",
+        // The string could be read as the number.
+        "select i from {m} union all select w from {m} union all select n from {m}",
+    ] {
+        let sql = sql.replace("{m}", m);
+        assert!(rows(&s, &sql).is_err(), "{sql}");
+    }
+}
+
+/// Recorded 2026-12-27. A `UNION` of several branches has the timestamp's type before
+/// anything else asks for it: a `NULL` or a `VARIANT` after them doesn't change it.
+#[test]
+fn a_union_with_a_timestamp_is_one() {
+    let s = session();
+    let zone = "alter session set timezone = 'America/Los_Angeles'";
+    rows(&s, zone).unwrap();
+    for (sql, want) in [
+        (
+            "select '2024-01-02'::date n union all select '2024-01-02 03:04:05'::timestamp_ntz \
+             union all select null",
+            &[
+                "2024-01-02 00:00:00.000|TIMESTAMP_NTZ",
+                "2024-01-02 03:04:05.000|TIMESTAMP_NTZ",
+                "NULL|NULL",
+            ][..],
+        ),
+        (
+            "select '2024-01-02' n union all select '2024-01-03 03:04:05'::timestamp_ntz \
+             union all select parse_json('3')",
+            &[
+                "1969-12-31 16:00:03.000|TIMESTAMP_NTZ",
+                "2024-01-02 00:00:00.000|TIMESTAMP_NTZ",
+                "2024-01-03 03:04:05.000|TIMESTAMP_NTZ",
+            ],
+        ),
+    ] {
+        let sql = format!("select n::varchar, typeof(n::variant) from ({sql})");
+        assert_eq!(rows(&s, &sql).unwrap(), want, "{sql}");
+    }
+}
+
+/// Recorded 2026-12-27. The operator compares as `=` does.
+#[test]
+fn is_distinct_from_compares_dates_and_timestamps() {
+    let s = session();
+    let zone = "alter session set timezone = 'America/Los_Angeles'";
+    rows(&s, zone).unwrap();
+    let sql = "select z is distinct from n, n is distinct from z, \
+               z is distinct from '2024-01-02', z is distinct from z2, z is distinct from d, \
+               z is distinct from null, null is distinct from z \
+               from (select '2024-01-02 00:00:00 +0530'::timestamp_tz z, \
+               '2024-01-01 18:30:00 +0000'::timestamp_tz z2, '2024-01-02'::timestamp_ntz n, \
+               '2024-01-02'::date d)";
+    let want = "true|true|true|false|true|true|true";
+    assert_eq!(rows(&s, sql).unwrap(), [want]);
+    let not = sql.replace("is distinct", "is not distinct");
+    let want = "false|false|false|true|false|false|false";
+    assert_eq!(rows(&s, &not).unwrap(), [want]);
+    for (sql, code) in [
+        (
+            "select i is distinct from d from (select 5 i, '2024-01-02'::date d)",
+            "001038",
+        ),
+        (
+            "select t is distinct from n \
+             from (select '01:02:03'::time t, '2024-01-02'::timestamp_ntz n)",
+            "001010",
+        ),
+    ] {
+        assert_eq!(rows(&s, sql).unwrap_err().code, code, "{sql}");
+    }
+    let sql = "select n between d and v, n between s and v from (select \
+               '2024-01-02'::timestamp_ntz n, '2024-01-01'::date d, '2024-01-01' s, \
+               to_variant('2024-01-03'::timestamp_ntz) v)";
+    assert_eq!(rows(&s, sql).unwrap(), ["true|true"]);
+}
+
 /// Snowflake has the type, but takes no `BINARY` for it. The engine did, and gave
 /// the bytes to functions.
 #[test]

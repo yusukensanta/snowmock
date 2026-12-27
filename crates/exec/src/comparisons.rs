@@ -20,7 +20,8 @@ use datafusion::logical_expr::{Expr, LogicalPlan, Operator, binary_expr};
 use datafusion::sql::sqlparser::ast::BinaryOperator;
 use snowmock_core::SfError;
 
-use crate::ltz::input_schema;
+use crate::date_compare;
+use crate::ltz::{self, input_schema};
 use crate::mixed_bytes::{type_name, unlike};
 use crate::timestamp_tz::is_timestamp_tz;
 use crate::variant::Kind;
@@ -267,8 +268,37 @@ fn has_narrow(plan: &LogicalPlan) -> Result<bool> {
 
 /// [`check`] for a binary operator while it is planned: the engine gives up on
 /// some pairs there with an error of its own.
+///
+/// It also gives two values of different date and timestamp types one type, which the
+/// engine looks for as soon as it has the comparison. It doesn't know how a timestamp is
+/// held (ADR 0016).
 #[derive(Debug)]
-pub(crate) struct Planner;
+pub(crate) struct Planner {
+    time_zone: String,
+}
+
+impl Planner {
+    pub(crate) fn new(time_zone: &str) -> Self {
+        Self {
+            time_zone: time_zone.to_string(),
+        }
+    }
+}
+
+/// Makes what `left <op> right` compares one type if one of them is a `TIMESTAMP_NTZ` or
+/// `TIMESTAMP_LTZ` and the other a `DATE`, a string or the other of the two.
+pub(crate) fn meet(
+    left: &mut Expr,
+    op: Operator,
+    right: &mut Expr,
+    schema: &DFSchema,
+    time_zone: &str,
+) -> Result<bool> {
+    Ok(
+        date_compare::pair((&mut *left, op, &mut *right), schema, time_zone)?
+            || ltz::to_highest(&mut [left, right], schema)?,
+    )
+}
 
 impl ExprPlanner for Planner {
     fn plan_binary_op(
@@ -290,6 +320,11 @@ impl ExprPlanner for Planner {
         pair(&expr.left, &expr.right, schema)?;
         let mut expr = expr;
         if crate::boolean_text::pair(&expr.left, &mut expr.right, schema)? {
+            let planned = binary_expr(expr.left, op, expr.right);
+            return Ok(PlannerResult::Planned(planned));
+        }
+        let (left, right) = (&mut expr.left, &mut expr.right);
+        if meet(left, op, right, schema, &self.time_zone)? {
             let planned = binary_expr(expr.left, op, expr.right);
             return Ok(PlannerResult::Planned(planned));
         }
