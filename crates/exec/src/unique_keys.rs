@@ -90,7 +90,7 @@ impl OptimizerRule for WithoutKeys {
 }
 
 /// `plan` without functional dependencies between its columns.
-fn forget_output(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+pub(crate) fn forget_output(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     plan.transform_down(|mut plan| {
         let last = own_schema(&mut plan).is_some();
         let plan = forget(plan);

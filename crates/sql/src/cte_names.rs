@@ -335,7 +335,15 @@ impl VisitorMut for Walk {
             return ControlFlow::Continue(());
         };
         let read = canonical(id);
-        match self.visible.iter().find(|(seen, _)| *seen == read) {
+        let found = self.visible.iter().find(|(seen, _)| *seen == read);
+        // Snowflake ignores a column list after a reference to a `WITH` query
+        // (recorded 2026-12-27), so no pass after this one reads it.
+        if found.is_some()
+            && let Some(alias) = alias
+        {
+            alias.columns.clear();
+        }
+        match found {
             None => self.unbound.push(read),
             Some((_, Some(new))) => {
                 if alias.is_none() {
