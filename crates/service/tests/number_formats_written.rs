@@ -90,7 +90,6 @@ fn what_fails() {
         ("to_char(12, NULL)", "001026"),
         ("to_char('12', '999')", "000939"),
         // Not recorded well enough, or not supported.
-        ("to_char(12::float, '999')", "SNOWMOCK-0001"),
         ("to_char(12, 'XXX')", "SNOWMOCK-0001"),
         ("to_char(12, '9.99EEEE')", "SNOWMOCK-0001"),
         ("to_char(12, '99-99')", "SNOWMOCK-0001"),
@@ -118,4 +117,76 @@ fn what_fails() {
         "select to_varchar(column1, column2) from values (7, 'FM000'), (8, '999')",
     );
     assert_eq!(column, ["[007]", "[   8]"]);
+}
+
+/// A `FLOAT` is written from 16 significant digits, then as a `NUMBER`, but
+/// keeps the sign of a zero (recorded on Snowflake 2026-12-27, #762).
+#[test]
+fn floats() {
+    let (svc, token) = session();
+    let mut wrong = Vec::new();
+    for (value, format, expected) in [
+        ("1.5", "999.99", "   1.5 "),
+        ("-1234.5678", "9,999.00", "-1,234.57"),
+        ("0.125", "0.00", " 0.13"),
+        ("2.675", "9.99", " 2.68"),
+        ("1.005", "9.99", " 1.01"),
+        (
+            "100::float / 7",
+            "000.00000000000000000000",
+            " 014.28571428571429000000",
+        ),
+        (
+            "123456789.12345678",
+            "999999999.999999999999",
+            " 123456789.1234568     ",
+        ),
+        (
+            "12345678901234567890",
+            "99999999999999999999999",
+            "    12345678901234570000",
+        ),
+        ("2", "999.99", "   2.  "),
+        ("-2.5", "999", "  -3"),
+        ("-0.001", "999.99", "  -0.  "),
+        ("'-0'", "999", "  -0"),
+        ("'-0'", "0.00", "-0.00"),
+        ("'-0'", "999MI", "  0-"),
+        ("1234", "999", " ###"),
+        ("1e20", "999", " ###"),
+        ("1e300", "FM999", "###"),
+        ("'nan'", "999", " ###"),
+        ("'inf'", "9,999.00", " #,###.##"),
+        ("'-inf'", "$999", "-$###"),
+        ("'nan'", "B999", " ###"),
+        ("1.5e-7", "0.000000000", " 0.000000150"),
+        ("1e-300", "990.00", "   0.00"),
+        ("1234.5", "TM9", "1234.5"),
+        ("1e20", "TM9", "100000000000000000000"),
+        ("1e-10", "TM9", "0.0000000001"),
+        ("'-0'", "TM9", "-0"),
+        ("'nan'", "TM9", "NAN"),
+        ("'-inf'", "TM9", "-INF"),
+        ("1.5", "", ""),
+        ("-1e-300", "999.99", "  -0.  "),
+        ("1e37", "999%", " ###%"),
+    ] {
+        let sql = format!("select to_char(({value})::float, '{format}')");
+        let got = texts(&svc, &token, &sql).join(" ");
+        if got != format!("[{expected}]") {
+            wrong.push(format!("{sql}\n  wanted [{expected}]\n  got    {got}"));
+        }
+    }
+    // What isn't recorded, rather than cut digits.
+    let got = texts(&svc, &token, "select to_char(1e-300::float, 'TM9')").join(" ");
+    if got != "SNOWMOCK-0001" {
+        wrong.push(format!("TM9 of 1e-300: {got}"));
+    }
+    // The same over a column, and no value.
+    let sql = "select to_char(column1::float, '990.0') from values (1.25), (null), (-3)";
+    let got = texts(&svc, &token, sql).join(" ");
+    if got != "[   1.3] NULL [  -3.0]" {
+        wrong.push(format!("{sql}\n  got {got}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

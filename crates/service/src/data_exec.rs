@@ -1040,6 +1040,7 @@ impl CatalogExec<'_> {
             kind,
             columns: names,
             definitions,
+            untyped,
             constraints,
             comment,
             query,
@@ -1081,7 +1082,8 @@ impl CatalogExec<'_> {
         // A wrong default or key is found before the query is even read
         // (recorded 2026-12-26). What they refer to can change meanwhile, so
         // they are resolved again below.
-        if has_types {
+        // Not while a name still waits for its type from the query.
+        if has_types && untyped.is_empty() {
             let _alone = sequence::hold();
             self.define(&mut table.clone(), constraints.clone())?;
         }
@@ -1098,7 +1100,20 @@ impl CatalogExec<'_> {
                 "SQL compilation error:\nInvalid column definition list",
             ));
         }
-        if !has_types {
+        if has_types {
+            // A name of the list without a type has the query's (recorded).
+            for (column, described) in table.columns.iter_mut().zip(described) {
+                if untyped.contains(&column.name) {
+                    let comment = column.comment.take();
+                    *column = ColumnDef {
+                        comment,
+                        // A primary key of the table has set it already.
+                        nullable: column.nullable,
+                        ..ColumnDef::new(column.name.clone(), stored_type(described.ty))
+                    };
+                }
+            }
+        } else {
             table.columns = named_columns(described, &names)?;
         }
         // Against the new columns, before the query runs.

@@ -357,6 +357,11 @@ fn file_type(options: &Options) -> SfResult<(FileType, String)> {
         }
         _ => {
             let read = csv_format(&shared)?;
+            if read.record_delimiter != "\n" {
+                return Err(SfError::not_supported(
+                    "COPY INTO <location> with a RECORD_DELIMITER other than a line feed",
+                ));
+            }
             let mut delimiter = read.field_delimiter.chars();
             let (Some(field_delimiter), None) = (delimiter.next(), delimiter.next()) else {
                 return Err(SfError::not_supported(

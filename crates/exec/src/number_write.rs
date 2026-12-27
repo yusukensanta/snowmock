@@ -1,14 +1,15 @@
-//! `TO_CHAR` of a `NUMBER` with a format, such as `$999,999.00`.
+//! `TO_CHAR` of a `NUMBER` or `FLOAT` with a format, such as `$999,999.00`.
 //!
 //! The digits are right-aligned in the format's positions, the sign and the
 //! `$` stand before the first digit that shows, and a number with too many
 //! digits is `#`s (recorded on Snowflake 2026-12-26,
-//! `crates/service/tests/number_formats_written.rs`). Forms that aren't
-//! recorded are refused, `FLOAT` values among them.
+//! `crates/service/tests/number_formats_written.rs`). A `FLOAT` is written
+//! from its 16 significant digits, and a zero keeps its sign (2026-12-27).
+//! Forms that aren't recorded are refused.
 
 use std::sync::Arc;
 
-use arrow::array::{Array, Decimal128Array, StringArray};
+use arrow::array::{Array, Decimal128Array, Float64Array, StringArray};
 use arrow::datatypes::DataType;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::{
@@ -39,7 +40,7 @@ fn unknown(text: &str) -> DataFusionError {
 }
 
 /// The format `text`; `None` is the empty one, which writes nothing.
-fn parse(text: &str) -> Result<Option<Written>> {
+fn parse(text: &str, kind: &str) -> Result<Option<Written>> {
     if text.is_empty() {
         return Ok(None);
     }
@@ -47,7 +48,7 @@ fn parse(text: &str) -> Result<Option<Written>> {
         Refused::Model(reason) => external(SfError::new(
             "100138",
             "22007",
-            format!("Bad output format model '{text}' for FIXED: {reason}"),
+            format!("Bad output format model '{text}' for {kind}: {reason}"),
         )),
         Refused::Unknown => unknown(text),
     })?;
@@ -117,8 +118,9 @@ impl Written {
         }
     }
 
-    /// The number `unscaled` × 10^-`scale` in this format.
-    fn write(&self, unscaled: i128, scale: u32) -> Option<String> {
+    /// The number `unscaled` × 10^-`scale` in this format. `minus` is the sign
+    /// of a `FLOAT`, which a zero has too.
+    fn write(&self, unscaled: i128, scale: u32, minus: bool) -> Option<String> {
         let Digits::Decimal {
             most,
             least,
@@ -127,7 +129,8 @@ impl Written {
             ..
         } = &self.format.digits
         else {
-            return Some(plain(unscaled, scale));
+            let sign = if minus && unscaled == 0 { "-" } else { "" };
+            return Some(format!("{sign}{}", plain(unscaled, scale)));
         };
         let (most, mut least) = (*most, *least);
         // `B`: a whole part of zero doesn't show.
@@ -141,7 +144,7 @@ impl Written {
             unscaled = unscaled.checked_mul(10i128.pow(shift))?;
             scale = scale.saturating_sub(2);
         }
-        let negative = unscaled < 0;
+        let negative = minus || unscaled < 0;
         let places = fraction.map_or(0, |(places, _)| places);
         let places32 = u32::try_from(places).ok()?;
         let mut rounded = unscaled.unsigned_abs();
@@ -210,6 +213,61 @@ impl Written {
         }
         Some(out)
     }
+}
+
+impl Written {
+    /// `x` in this format: its 16 significant digits, written as a number's. A
+    /// value too large for the format, or none at all, fills it with `#`s.
+    fn write_float(&self, x: f64) -> Option<String> {
+        let minus = x.is_sign_negative() && !x.is_nan();
+        let layout = matches!(self.format.digits, Digits::Decimal { .. });
+        let sign = |n: i128| if minus { -n } else { n };
+        let exact = x.is_finite().then(|| digits(x)).flatten();
+        // No layout has 37 places, so a smaller value shows as nothing there;
+        // without a layout, its digits would be cut.
+        let exact = exact.and_then(|(unscaled, scale)| match scale.checked_sub(37) {
+            None | Some(0) => Some((unscaled, scale)),
+            Some(cut) if layout => {
+                let unit = 10_i128.checked_pow(cut);
+                let half_up = |unit: i128| (unscaled + unit / 2) / unit;
+                Some((unit.map_or(0, half_up), 37))
+            }
+            Some(_) => None,
+        });
+        let written = exact.and_then(|(unscaled, scale)| self.write(sign(unscaled), scale, minus));
+        if written.is_some() {
+            return written;
+        }
+        let Digits::Decimal { most, .. } = &self.format.digits else {
+            // Of such a value without a layout, nothing is recorded.
+            return (!x.is_finite()).then(|| match () {
+                () if x.is_nan() => "NAN".to_string(),
+                () if minus => "-INF".to_string(),
+                () => "INF".to_string(),
+            });
+        };
+        // One digit more than the format has.
+        let over = 10_i128.checked_pow(u32::try_from(*most).ok()?)?;
+        self.write(sign(over), 0, minus)
+    }
+}
+
+/// The 16 significant digits of the finite `x`, without its sign, as
+/// `unscaled` × 10^-`scale`; `None` if it has more digits than an `i128` holds.
+fn digits(x: f64) -> Option<(i128, u32)> {
+    let text = format!("{:.15e}", x.abs());
+    let (mantissa, exponent) = text.split_once('e')?;
+    let mut unscaled: i128 = mantissa.replace('.', "").parse().ok()?;
+    let mut scale = 15 - exponent.parse::<i64>().ok()?;
+    while unscaled % 10 == 0 && scale > 0 {
+        unscaled /= 10;
+        scale -= 1;
+    }
+    if scale < 0 {
+        let unit = 10_i128.checked_pow(u32::try_from(-scale).ok()?)?;
+        return Some((unscaled.checked_mul(unit)?, 0));
+    }
+    Some((unscaled, u32::try_from(scale).ok()?))
 }
 
 /// The digits of a number as they stand, and the places around them that
@@ -297,15 +355,17 @@ fn internal(what: &str) -> DataFusionError {
 
 /// The call that writes `value`, of the type `ty`, by `format`.
 pub(crate) fn call(value: Expr, ty: &DataType, format: Expr) -> Result<Expr> {
+    let kind = if ty.is_floating() { "REAL" } else { "FIXED" };
     if let Some(format) = crate::arith::string_literal(&format) {
-        parse(format)?;
+        parse(format, kind)?;
     }
     let value = match ty {
         DataType::Decimal128(_, scale) if *scale >= 0 => value,
         ty if ty.is_integer() => datafusion::logical_expr::cast(value, DataType::Decimal128(38, 0)),
+        ty if ty.is_floating() => datafusion::logical_expr::cast(value, DataType::Float64),
         _ => {
             return Err(external(SfError::not_supported(
-                "TO_CHAR of a FLOAT with a format",
+                "TO_CHAR with a format of this type",
             )));
         }
     };
@@ -343,11 +403,15 @@ impl ScalarUDFImpl for Write {
         let [value, format] =
             <[ColumnarValue; 2]>::try_from(args.args).map_err(|_| internal("two arguments"))?;
         let value = value.to_array(rows)?;
-        let numbers = value
-            .as_any()
-            .downcast_ref::<Decimal128Array>()
-            .ok_or_else(|| internal("a decimal"))?;
-        let scale = u32::try_from(numbers.scale()).map_err(|_| internal("a scale"))?;
+        let floats = value.as_any().downcast_ref::<Float64Array>();
+        let numbers = value.as_any().downcast_ref::<Decimal128Array>();
+        let (kind, scale) = match numbers {
+            Some(n) => (
+                "FIXED",
+                u32::try_from(n.scale()).map_err(|_| internal("a scale"))?,
+            ),
+            None => ("REAL", 0),
+        };
         let formats = Texts::new(&format)?;
         let mut parsed: Option<(&str, Option<Written>)> = None;
         let mut out = Vec::with_capacity(rows);
@@ -356,17 +420,20 @@ impl ScalarUDFImpl for Write {
                 out.push(None);
                 continue;
             };
-            if numbers.is_null(row) {
+            if value.is_null(row) {
                 out.push(None);
                 continue;
             }
             if parsed.as_ref().is_none_or(|(of, _)| *of != text) {
-                parsed = Some((text, parse(text)?));
+                parsed = Some((text, parse(text, kind)?));
             }
             let written = match parsed.as_ref() {
-                Some((_, Some(format))) => format
-                    .write(numbers.value(row), scale)
-                    .ok_or_else(|| unknown(text))?,
+                Some((_, Some(format))) => match (numbers, floats) {
+                    (Some(n), _) => format.write(n.value(row), scale, false),
+                    (_, Some(f)) => format.write_float(f.value(row)),
+                    _ => return Err(internal("a number")),
+                }
+                .ok_or_else(|| unknown(text))?,
                 _ => String::new(),
             };
             out.push(Some(written));

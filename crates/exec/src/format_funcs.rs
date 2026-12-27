@@ -1140,13 +1140,25 @@ impl Target {
     }
 }
 
+/// The names of [`Read`], of one that fails for a text it can't read and of one that gives
+/// NULL for it.
+pub(crate) const READ: &str = "snowmock_read_format";
+pub(crate) const TRY_READ: &str = "snowmock_try_read_format";
+
+/// `func` with NULL in place of an error, if it is a [`Read`] that fails. The formats and
+/// the time zone are the same.
+pub(crate) fn tried(func: &ScalarUDF) -> Option<ScalarUDF> {
+    let read = func.inner().downcast_ref::<Read>()?;
+    if read.try_ {
+        return None;
+    }
+    let (time_zone, source) = (read.time_zone.clone(), read.source.clone());
+    Some(Read::function(read.target, true, time_zone, source))
+}
+
 impl ScalarUDFImpl for Read {
     fn name(&self) -> &'static str {
-        if self.try_ {
-            "snowmock_try_read_format"
-        } else {
-            "snowmock_read_format"
-        }
+        if self.try_ { TRY_READ } else { READ }
     }
 
     fn signature(&self) -> &Signature {

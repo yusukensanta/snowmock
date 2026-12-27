@@ -67,6 +67,10 @@ pub struct CsvFormat {
     pub compression: Compression,
     /// `FIELD_DELIMITER`: one character or several, never a line end.
     pub field_delimiter: String,
+    /// `RECORD_DELIMITER`: what ends a record. The default, a line feed, also
+    /// stands for a carriage return and a line feed; any other is taken as it
+    /// is, and a line feed is then a character like any other.
+    pub record_delimiter: String,
     /// `SKIP_HEADER`: lines to skip at the start of the file.
     pub skip_header: u64,
     /// `FIELD_OPTIONALLY_ENCLOSED_BY`: the quote character, if any.
@@ -94,6 +98,7 @@ impl Default for CsvFormat {
         Self {
             compression: Compression::Auto,
             field_delimiter: ",".into(),
+            record_delimiter: "\n".into(),
             skip_header: 0,
             enclosed_by: None,
             null_if: vec!["\\N".to_string()],
@@ -365,28 +370,48 @@ impl Reader<'_> {
 
     /// Whether a space or a tab that is no delimiter is at the cursor.
     fn at_space(&mut self) -> bool {
-        matches!(self.chars.peek(), Some(' ' | '\t')) && !self.at_delimiter()
+        matches!(self.chars.peek(), Some(' ' | '\t'))
+            && !self.at_delimiter()
+            && !self.at_record_end()
     }
 
     /// Whether a record end (`\n` or `\r\n`) is at the cursor.
     fn at_record_end(&mut self) -> bool {
-        match self.chars.peek() {
-            Some('\n') => true,
-            Some('\r') => {
-                let mut ahead = self.chars.clone();
-                ahead.next();
-                ahead.next() == Some('\n')
+        self.record_end(self.chars.clone())
+    }
+
+    /// Whether a record ends where `ahead` is.
+    fn record_end(&self, mut ahead: std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+        if self.default_record_end() {
+            match ahead.next() {
+                Some('\n') => true,
+                Some('\r') => ahead.next() == Some('\n'),
+                _ => false,
             }
-            _ => false,
+        } else {
+            let mut delimiter = self.format.record_delimiter.chars();
+            delimiter.all(|c| ahead.next() == Some(c))
         }
     }
 
     /// Consumes the record end at the cursor.
     fn take_record_end(&mut self) {
+        if !self.default_record_end() {
+            if self.at_record_end() {
+                for _ in self.format.record_delimiter.chars() {
+                    self.next();
+                }
+            }
+            return;
+        }
         if self.chars.peek() == Some(&'\r') {
             self.next();
         }
         self.next();
+    }
+
+    fn default_record_end(&self) -> bool {
+        self.format.record_delimiter == "\n"
     }
 
     fn problem(
@@ -445,8 +470,9 @@ impl Reader<'_> {
             // In the last column only a record can end.
             Some(found) if field + 1 == self.columns => {
                 let message = format!(
-                    "Found character '{}' instead of record delimiter '\\n'",
-                    written(found)
+                    "Found character '{}' instead of record delimiter '{}'",
+                    written(found),
+                    written_delimiter(&self.format.record_delimiter)
                 );
                 return Err(self.problem("100066", message, (self.line, self.character), field));
             }
@@ -477,10 +503,11 @@ impl Reader<'_> {
             }
             self.next();
             // A carriage return that ends the file is a line end of its own.
-            if c == '\r' && self.chars.peek().is_none() {
+            if c == '\r' && self.chars.peek().is_none() && self.default_record_end() {
                 break;
             }
             if Some(c) == self.format.escape_unenclosed
+                && self.default_record_end()
                 && self.chars.peek() == Some(&'\r')
                 && self.at_record_end()
             {
@@ -493,6 +520,14 @@ impl Reader<'_> {
                 // The escape takes the whole delimiter (recorded).
                 self.take_delimiter();
                 text.push_str(&self.format.field_delimiter);
+                kept = text.len();
+            } else if Some(c) == self.format.escape_unenclosed
+                && !self.default_record_end()
+                && self.at_record_end()
+            {
+                // As it takes a field delimiter (recorded).
+                self.take_record_end();
+                text.push_str(&self.format.record_delimiter);
                 kept = text.len();
             } else if Some(c) == self.format.escape_unenclosed
                 && let Some(&escaped) = self.chars.peek()
@@ -530,15 +565,14 @@ impl Reader<'_> {
     fn at_blank_line(&mut self) -> bool {
         let mut chars = self.chars.clone();
         if self.format.trim_space {
-            while matches!(chars.peek(), Some(' ' | '\t')) && !self.delimiter_at(chars.clone()) {
+            while matches!(chars.peek(), Some(' ' | '\t'))
+                && !self.delimiter_at(chars.clone())
+                && !self.record_end(chars.clone())
+            {
                 chars.next();
             }
         }
-        let blank = match chars.next() {
-            None | Some('\n') => true,
-            Some('\r') => chars.next() == Some('\n'),
-            Some(_) => false,
-        };
+        let blank = chars.peek().is_none() || self.record_end(chars);
         if blank {
             self.skip_space();
         }
@@ -552,6 +586,18 @@ impl Reader<'_> {
                 break;
             }
         }
+    }
+
+    /// Goes behind the next end of a record, after one that can't be read.
+    fn skip_record(&mut self) {
+        if self.default_record_end() {
+            self.skip_line();
+            return;
+        }
+        while self.chars.peek().is_some() && !self.at_record_end() {
+            self.next();
+        }
+        self.take_record_end();
     }
 
     fn record(&mut self) -> Result<Record, CsvError> {
@@ -664,7 +710,8 @@ fn records(
     };
     // A file that is one line feed has no record and no header. One that is
     // `\r\n`, or that has more, has (recorded 2026-12-26).
-    let text = if text == "\n" { "" } else { text };
+    let empty = text == "\n" && format.record_delimiter == "\n";
+    let text = if empty { "" } else { text };
     let mut reader = Reader {
         format,
         columns,
@@ -698,7 +745,7 @@ fn records(
         match reader.record() {
             Ok(record) => records.push(record),
             Err(CsvError::Problem(problem)) => {
-                reader.skip_line();
+                reader.skip_record();
                 let next = (reader.line, reader.character);
                 failed(Unread { problem, next })?;
             }
@@ -1774,6 +1821,85 @@ mod tests {
         ] {
             let got = text(file, b"BZh1,2\n".to_vec(), Compression::Auto);
             assert_eq!(got.unwrap(), "BZh1,2\n", "{file}");
+        }
+    }
+
+    fn delimited(record_delimiter: &str) -> CsvFormat {
+        CsvFormat {
+            record_delimiter: record_delimiter.into(),
+            enclosed_by: Some('"'),
+            ..CsvFormat::default()
+        }
+    }
+
+    fn values(text: &str, format: &CsvFormat) -> Vec<Vec<String>> {
+        let parsed = csv(text, format, 2).unwrap();
+        let records = parsed.records.into_iter();
+        records
+            .map(|r| {
+                r.fields
+                    .into_iter()
+                    .map(Option::unwrap_or_default)
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_record_delimiter_of_its_own_leaves_line_ends_in_the_values() {
+        // Recorded 2026-12-27.
+        assert_eq!(
+            values("h,0#$a,1#$\nb,2#$\"c#$d\",3#$\r\ne,4", &delimited("#$")),
+            [
+                ["h", "0"],
+                ["a", "1"],
+                ["\nb", "2"],
+                ["c#$d", "3"],
+                ["\r\ne", "4"]
+            ]
+        );
+        assert_eq!(
+            values("a\\;b,1;c,2;", &delimited(";")),
+            [["a;b", "1"], ["c", "2"]]
+        );
+        // The header is lines still.
+        let skipping = CsvFormat {
+            skip_header: 1,
+            ..delimited("#$")
+        };
+        assert_eq!(values("h,0#$a,1#$\nb,2", &skipping), [["b", "2"]]);
+        // A record that can't be read is left out up to the next delimiter.
+        let (parsed, unread) = csv_all("\"a\"x,1;c,2;", &delimited(";"), 2).unwrap();
+        assert_eq!(unread.len(), 1);
+        assert_eq!(parsed.records.len(), 1);
+        let wrong = csv("a,\"1\"x;", &delimited(";"), 2).unwrap_err();
+        let CsvError::Problem(problem) = wrong else {
+            panic!("{wrong:?}");
+        };
+        assert_eq!(
+            problem.message,
+            "Found character 'x' instead of record delimiter ';'"
+        );
+    }
+
+    #[test]
+    fn a_record_delimiter_of_white_space_is_no_padding() {
+        let rows = [["a", "b"], ["c", "d"]];
+        for delimiter in ["\t", " |"] {
+            let format = delimited(delimiter);
+            let text = format!("\"a\",\"b\"{delimiter}\"c\",\"d\"");
+            assert_eq!(values(&text, &format), rows, "{delimiter:?}");
+            let trimmed = CsvFormat {
+                trim_space: true,
+                skip_blank_lines: true,
+                ..format
+            };
+            let text = format!("a,{delimiter}c,d");
+            assert_eq!(
+                values(&text, &trimmed),
+                [["a", ""], ["c", "d"]],
+                "{delimiter:?}"
+            );
         }
     }
 

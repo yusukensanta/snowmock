@@ -187,14 +187,12 @@ fn read(array: &ArrayRef, try_: bool, tz: Tz) -> Result<Vec<Option<(i128, i16)>>
                 } else {
                     zoned_wall(at, tz, false)
                 };
-                // A `DATE` past the range is a timestamp on Snowflake, so it isn't NULL
-                // under `TRY_CAST` either.
                 match found.filter(|(at, _)| instants::fits(*at)) {
-                    None if !try_ || !instants::fits(at) => Err(ltz::overflow()),
+                    None if !try_ => Err(ltz::overflow()),
                     value => Ok(value),
                 }
             };
-            stamp_cast::nanos(array, false)?
+            stamp_cast::nanos(array, try_)?
                 .into_iter()
                 .map(|at| at.map_or(Ok(None), read))
                 .collect()
