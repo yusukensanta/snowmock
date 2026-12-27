@@ -398,3 +398,69 @@ fn conditionals_make_other_values_a_timestamp_tz() {
         assert!(s.svc.execute(&s.token, &sql).is_err(), "{expr}");
     }
 }
+
+/// A set operation over a `TIMESTAMP_TZ` and a `TIMESTAMP_LTZ`, `TIMESTAMP_NTZ`, `DATE`
+/// or string, as recorded on 2026-12-27 (#918). The result is a `TIMESTAMP_TZ` of the
+/// largest scale, unless the first timestamp of the branches is one without an offset.
+#[test]
+fn set_operations_give_a_timestamp_tz() {
+    let s = Session::new(&[
+        "create table u (tz timestamp_tz(3), ltz timestamp_ltz(9), ntz timestamp_ntz(6), d date, s varchar(30), bad varchar(5))",
+        "insert into u select '2024-01-02 03:04:05.123 +0530', '2024-01-02 03:04:05', '2024-01-02 03:04:05', '2024-01-03', '2024-01-04 05:06:07.5', 'x'",
+    ]);
+    let tz = "2024-01-02 03:04:05.123 +0530";
+    let clock = "2024-01-02 03:04:05.000 -0800";
+    let date = "2024-01-03 00:00:00.000 -0800";
+    let string = "2024-01-04 05:06:07.500 -0800";
+    let of = |column: &str| format!("select {column} c from u");
+    let union = |columns: &[&str]| {
+        let all: Vec<_> = columns.iter().map(|c| of(c)).collect();
+        all.join(" union all ")
+    };
+    for (query, scale, expected) in [
+        (union(&["tz", "ltz"]), 9, vec![clock, tz]),
+        (union(&["tz", "ntz"]), 6, vec![clock, tz]),
+        (union(&["tz", "d"]), 3, vec![tz, date]),
+        (union(&["tz", "s"]), 3, vec![tz, string]),
+        (union(&["d", "tz"]), 3, vec![tz, date]),
+        (union(&["s", "tz"]), 3, vec![tz, string]),
+        (union(&["tz", "d", "ltz"]), 9, vec![clock, tz, date]),
+        (union(&["d", "tz", "ltz"]), 9, vec![clock, tz, date]),
+        (union(&["s", "d", "tz"]), 3, vec![tz, date, string]),
+        (union(&["null", "tz"]), 3, vec![tz, "-"]),
+        (union(&["null", "null", "tz"]), 3, vec![tz, "-", "-"]),
+        (format!("{} union {}", of("d"), of("tz")), 3, vec![tz, date]),
+        (format!("{} intersect {}", of("tz"), of("ltz")), 9, vec![]),
+        (format!("{} except {}", of("tz"), of("d")), 3, vec![tz]),
+        (format!("{} except {}", of("d"), of("tz")), 3, vec![date]),
+        (format!("{} minus {}", of("s"), of("tz")), 3, vec![string]),
+        (format!("{} except {}", of("tz"), of("ltz")), 9, vec![tz]),
+    ] {
+        let sql = format!("select c from ({query})");
+        let ty = s.run(&sql).columns[0].ty;
+        assert_eq!(ty, SfType::TimestampTz { scale }, "{query}");
+        let text = format!("select c::varchar from ({query}) order by 1");
+        assert_eq!(s.rows(&text), expected.join("; "), "{query}");
+    }
+    for (query, got) in [
+        (union(&["ltz", "tz"]), "TIMESTAMP_LTZ(9)"),
+        (union(&["ntz", "tz"]), "TIMESTAMP_NTZ(6)"),
+        (union(&["d", "ltz", "tz"]), "TIMESTAMP_LTZ(9)"),
+        (
+            format!("{} intersect {}", of("ltz"), of("tz")),
+            "TIMESTAMP_LTZ(9)",
+        ),
+        (
+            format!("{} except {}", of("ltz"), of("tz")),
+            "TIMESTAMP_LTZ(9)",
+        ),
+    ] {
+        let error = s.svc.execute(&s.token, &query).expect_err(&query).error;
+        assert_eq!(error.code, "001790", "{query}: {error}");
+        let expected = format!("expected TIMESTAMP_TZ(3), got {got}");
+        assert!(error.message.ends_with(&expected), "{query}: {error}");
+    }
+    let query = union(&["tz", "bad"]);
+    let error = s.svc.execute(&s.token, &query).expect_err(&query).error;
+    assert_eq!(error.code, "100035", "{error}");
+}
