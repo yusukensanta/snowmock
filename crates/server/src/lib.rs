@@ -59,7 +59,10 @@ pub fn router(service: Arc<Service>) -> Router {
         .route("/healthz", get(healthz))
         .route("/session/v1/login-request", post(routes::login))
         .route("/queries/v1/query-request", post(routes::query))
+        .route("/queries/{id}/result", get(routes::query_result))
         .route("/monitoring/queries/{id}", get(routes::query_status))
+        // The Python connector 5 asks with two slashes.
+        .route("/monitoring/queries//{id}", get(routes::query_status))
         .route("/session/heartbeat", post(routes::heartbeat))
         .route("/session", post(routes::session))
         .route("/telemetry/send", post(routes::telemetry))
@@ -296,6 +299,35 @@ mod tests {
         let response = app.clone().oneshot(request).await.unwrap();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_result_of_an_old_statement() {
+        let app = app();
+        let token = login(&app).await;
+        let other = login(&app).await;
+        let mut ids = Vec::new();
+        for text in ["select 7 as n", "select 1/0"] {
+            let res = sql(&app, &token, text).await;
+            ids.push(res["data"]["queryId"].as_str().unwrap().to_string());
+        }
+        let res = get_json(&app, &format!("/queries/{}/result", ids[0]), &other).await;
+        assert_eq!(res["success"], true, "{res}");
+        assert_eq!(res["data"]["queryId"], ids[0].as_str(), "{res}");
+        assert_eq!(res["data"]["rowtype"][0]["name"], "N", "{res}");
+        assert_eq!(res["data"]["rowset"], json!([["7"]]), "{res}");
+        for token in [&token, &other] {
+            let res = get_json(&app, &format!("/queries/{}/result", ids[1]), token).await;
+            assert_eq!(res["success"], false, "{res}");
+        }
+        let failed = get_json(&app, &format!("/queries/{}/result", ids[1]), &token).await;
+        assert_eq!(failed["code"], "100051", "{failed}");
+        let unknown = "01234567-89ab-cdef-0123-456789abcdef";
+        let res = get_json(&app, &format!("/queries/{unknown}/result"), &token).await;
+        assert_eq!(res["code"], "000709", "{res}");
+        // The connector 5 asks for a status with two slashes.
+        let res = get_json(&app, &format!("/monitoring/queries//{}", ids[0]), &token).await;
+        assert_eq!(res["data"]["queries"][0]["status"], "SUCCESS", "{res}");
     }
 
     #[tokio::test]

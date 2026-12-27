@@ -15,7 +15,7 @@ use snowmock_sql::{ObjName, Results, SqlQuery};
 use uuid::Uuid;
 
 use crate::catalog_exec::CatalogExec;
-use crate::{Column, QueryError, QueryOutcome, QueryStatus, Session};
+use crate::{Column, QueryError, QueryOutcome, QueryStatus, Session, StatementKind};
 
 /// The database and schema of the tables that hold a result, for the query
 /// that reads them. No statement can name them: a name has no such characters
@@ -50,9 +50,10 @@ struct Entry {
 }
 
 #[derive(Debug)]
-struct Rows {
-    columns: Vec<Column>,
-    rows: Vec<Vec<Value>>,
+pub(crate) struct Rows {
+    pub kind: StatementKind,
+    pub columns: Vec<Column>,
+    pub rows: Vec<Vec<Value>>,
 }
 
 #[derive(Debug, Default)]
@@ -134,12 +135,23 @@ impl Kept {
         let (size, result) = match done {
             // The driver makes the result of a PUT or a GET.
             Ok(outcome) if outcome.transfer.is_some() => return,
-            Ok(QueryOutcome { columns, rows, .. }) => {
+            Ok(QueryOutcome {
+                kind,
+                columns,
+                rows,
+                ..
+            }) => {
                 let Some(size) = weight(columns, rows, LIMITS.one) else {
                     return;
                 };
                 let (columns, rows) = (columns.clone(), rows.clone());
-                (size, Some(Arc::new(Rows { columns, rows })))
+                let kind = *kind;
+                let kept = Rows {
+                    kind,
+                    columns,
+                    rows,
+                };
+                (size, Some(Arc::new(kept)))
             }
             Err(_) => (size_of::<Entry>(), None),
         };
@@ -206,7 +218,7 @@ impl History<'_> {
     /// # Errors
     /// `000709` for an unknown query and another user's, `000711` for one that
     /// failed; `SNOWMOCK-0001` for a result that isn't kept.
-    fn rows(&self, id: Option<&str>, now: Timestamp) -> SfResult<Arc<Rows>> {
+    pub(crate) fn rows(&self, id: Option<&str>, now: Timestamp) -> SfResult<Arc<Rows>> {
         let unknown = || {
             let id = id.unwrap_or("NULL");
             SfError::new("000709", "02000", format!("Statement {id} not found"))

@@ -1,5 +1,8 @@
 """LAST_QUERY_ID and RESULT_SCAN with the ids that the driver has."""
 
+import pytest
+from snowflake.connector.errors import ProgrammingError
+
 
 def test_a_result_is_read_again_by_its_id(conn):
     cur = conn.cursor()
@@ -21,3 +24,40 @@ def test_show_is_filtered_by_a_query(conn):
         " where \"key\" = 'TIMEZONE'"
     )
     assert cur.fetchall() == [("TIMEZONE", "America/Los_Angeles")]
+
+
+def test_a_driver_fetches_an_old_result(conn):
+    cur = conn.cursor()
+    cur.execute("select column1 as n, column2 as s from values (1, 'a'), (2, 'b')")
+    query_id = cur.sfqid
+    cur.execute("select 3")
+
+    old = conn.cursor().query_result(query_id)
+    assert old.sfqid == query_id
+    assert [c.name for c in old.description] == ["N", "S"]
+    assert old.fetchall() == [(1, "a"), (2, "b")]
+
+    later = conn.cursor()
+    later.get_results_from_sfqid(query_id)
+    assert later.fetchall() == [(1, "a"), (2, "b")]
+
+
+def test_an_unknown_result_is_not_found(conn):
+    with pytest.raises(ProgrammingError) as failed:
+        conn.cursor().query_result("01234567-89ab-cdef-0123-456789abcdef")
+    assert failed.value.errno == 709
+
+
+def test_an_asynchronous_query(conn):
+    cur = conn.cursor()
+    query_id = cur.execute_async("select 2 as two")["queryId"]
+    assert not conn.is_still_running(conn.get_query_status(query_id))
+    cur.get_results_from_sfqid(query_id)
+    assert cur.fetchall() == [(2,)]
+
+
+def test_an_asynchronous_query_that_failed(conn):
+    cur = conn.cursor()
+    with pytest.raises(ProgrammingError):
+        query_id = cur.execute_async("select 1/0")["queryId"]
+        conn.get_query_status_throw_if_error(query_id)

@@ -18,12 +18,14 @@ dev = [
 package = false
 
 # Not the whole suite: the tests of what this version does in another way
-# than 5.x, which is file transfers, large array binds and errors.
+# than 5.x, which is file transfers, large array binds, errors and fetching a
+# result by its id.
 [tool.pytest.ini_options]
 testpaths = [
     "../tests/test_stage_binds.py",
     "../tests/test_stage_load.py",
     "../tests/test_stage_unload.py",
+    "../tests/test_query_results.py",
     "../tests/test_timestamp_tz_columns.py",
     "../tests/test_write_pandas.py",
 ]

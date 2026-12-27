@@ -929,6 +929,49 @@ impl Service {
         Ok(self.results.status(id, &open.user, self.clock.now()))
     }
 
+    /// The result of the earlier statement `id`, for a client that fetches it
+    /// by its id. No statement runs, so `LAST_QUERY_ID` stays as it was.
+    ///
+    /// # Errors
+    /// `390111` for an unknown session; the statement's own error for one that
+    /// failed; otherwise those of `RESULT_SCAN`. Each has `id` as its query id.
+    pub fn result(&self, token: &str, id: &str) -> Result<QueryOutcome, QueryError> {
+        let failed = |error| QueryError {
+            error,
+            query_id: Some(id.to_string()),
+        };
+        if let Some(QueryStatus::Failed(error)) = self.query_status(token, id)? {
+            return Err(failed(error));
+        }
+        let open = self.session(token)?;
+        let session = open
+            .session
+            .lock()
+            .map_err(|_| SfError::internal("session poisoned"))?;
+        if session.closed {
+            return Err(gone_session().into());
+        }
+        let now = self.clock.now();
+        let kept = history(&self.results, &session.queries, &session.user)
+            .rows(Some(id), now)
+            .map_err(failed)?;
+        Ok(QueryOutcome {
+            query_id: id.to_string(),
+            kind: kept.kind,
+            columns: kept.columns.clone(),
+            rows: kept.rows.clone(),
+            context: session.context.clone(),
+            finished_at: now,
+            scan: None,
+            bind_count: 0,
+            array_bind_supported: false,
+            time_zone: session.time_zone(),
+            output_formats: output_formats(&session.parameters),
+            autocommit: session.autocommit(),
+            transfer: None,
+        })
+    }
+
     /// Keeps a session alive. Doesn't wait for a statement that runs in it.
     ///
     /// # Errors
