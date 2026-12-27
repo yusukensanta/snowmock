@@ -326,12 +326,13 @@ fn computed(share: &Expr) -> Option<String> {
         | Expr::Case { .. }
         | Expr::Ceil { .. }
         | Expr::Floor { .. }
-        | Expr::Subquery(_) => Some(share.to_string().to_uppercase()),
+        | Expr::Subquery(_)
+        | Expr::BinaryOp { .. }
+        | Expr::Function(_) => Some(share.to_string().to_uppercase()),
         Expr::UnaryOp {
             op: UnaryOperator::Plus,
             expr,
         } => Some(format!("UNARY PLUS({expr})")),
-        Expr::BinaryOp { .. } | Expr::Function(_) => Some(share.to_string().to_uppercase()),
         Expr::Value(value) => match &value.value {
             Value::SingleQuotedString(_) | Value::Null => Some(share.to_string()),
             _ => None,
