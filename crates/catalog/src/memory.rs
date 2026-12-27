@@ -335,10 +335,7 @@ fn grantee_changed<'a>(
     key: &ObjectKey,
     new: Option<&ObjectKey>,
 ) {
-    if !matches!(
-        key.kind.as_str(),
-        grant::ROLE | grant::USER | grant::DATABASE_ROLE
-    ) {
+    if !grant::is_grantee_kind(&key.kind) {
         return;
     }
     for grants in kept {

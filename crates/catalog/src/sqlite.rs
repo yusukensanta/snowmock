@@ -941,10 +941,7 @@ fn write_grants(tx: &Transaction<'_>, grants: &[Grant], dropped: Option<Kept>) -
 /// The role, database role or user `key` is gone, or has the name `new` now: it can hold grants on
 /// dropped objects.
 fn grantee_changed(tx: &Transaction<'_>, key: &ObjectKey, new: Option<&ObjectKey>) -> SfResult<()> {
-    if !matches!(
-        key.kind.as_str(),
-        grant::ROLE | grant::USER | grant::DATABASE_ROLE
-    ) {
+    if !grant::is_grantee_kind(&key.kind) {
         return Ok(());
     }
     let versions = |table: &str| -> SfResult<Vec<i64>> {

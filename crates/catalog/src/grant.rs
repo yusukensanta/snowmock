@@ -255,6 +255,9 @@ pub fn remove_all(grants: &mut Vec<Grant>, revokes: &[Revoke]) -> Vec<usize> {
 /// the same role is one grant: granting it again keeps the first, and adds the
 /// grant option when the new one has it.
 fn add(grants: &mut Vec<Grant>, grant: Grant) {
+    if outside_its_database(&grant) {
+        return;
+    }
     let same = grants.iter_mut().find(|g| {
         g.privilege == grant.privilege
             && g.on == grant.on
@@ -264,6 +267,16 @@ fn add(grants: &mut Vec<Grant>, grant: Grant) {
     match same {
         Some(existing) => existing.grant_option |= grant.grant_option,
         None => grants.push(grant),
+    }
+}
+
+/// Whether it would give a database role something outside its database, which
+/// it can't hold: what a `CLONE` into another database would copy, or what a
+/// table takes along when it moves there.
+fn outside_its_database(grant: &Grant) -> bool {
+    match &grant.grantee {
+        Grantee::DatabaseRole { database, .. } => !inside(&grant.on, database, None),
+        Grantee::Role(_) | Grantee::User(_) => false,
     }
 }
 
@@ -374,12 +387,19 @@ pub fn renamed(grants: &mut Vec<Grant>, old: &ObjectKey, new: &ObjectKey) {
             g.granted_by.clone_from(&new.name);
         }
     }
+    grants.retain(|g| !outside_its_database(g));
     if from.is_some() {
         // The new name can have the same grant already: a dropped role may have
         // made it, and the session's user holds roles without being stored.
         let all = std::mem::take(grants);
         add_all(grants, all);
     }
+}
+
+/// Whether objects of `kind` can hold grants.
+#[must_use]
+pub fn is_grantee_kind(kind: &str) -> bool {
+    matches!(kind, ROLE | USER | DATABASE_ROLE)
 }
 
 /// The grantee an object is, if it is a role, a database role or a user.

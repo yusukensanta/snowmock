@@ -819,6 +819,42 @@ mod conformance {
         store.undrop_database("RDB").unwrap();
         assert_eq!(of_it(), [holds.clone(), granted_to.clone()]);
 
+        // A database role holds nothing outside its database: not what a copy
+        // would give it, and not what it held on a table that moved away.
+        let elsewhere = Grant {
+            grantee: Grantee::database_role("RDB", "DR"),
+            ..granted("SELECT", Securable::table("OTHER", "S", "T"), "")
+        };
+        store.grant(vec![elsewhere]).unwrap();
+        assert_eq!(of_it(), [holds.clone(), granted_to.clone()]);
+        let moving = Grant {
+            grantee: Grantee::database_role("RDB", "DR"),
+            ..granted(
+                "SELECT",
+                Securable::Object(object("STAGE", Some("RDB"), Some("S"), "M", 1).key),
+                "",
+            )
+        };
+        let stage = object("STAGE", Some("RDB"), Some("S"), "M", 1);
+        store
+            .create_schema(schema("RDB", "S"), CreateMode::Fail)
+            .unwrap();
+        store
+            .create_database(db("OTHER"), CreateMode::Fail)
+            .unwrap();
+        store
+            .create_schema(schema("OTHER", "S"), CreateMode::Fail)
+            .unwrap();
+        store
+            .create_object(stage.clone(), CreateMode::Fail)
+            .unwrap();
+        store.grant(vec![moving]).unwrap();
+        assert_eq!(of_it().len(), 3);
+        let mut moved = stage.clone();
+        moved.key.database = Some("OTHER".into());
+        store.update_object(&stage.key, moved).unwrap();
+        assert_eq!(of_it(), [holds.clone(), granted_to.clone()]);
+
         // A rename takes them along.
         let mut renamed = role.clone();
         renamed.key.name = "DR2".into();
