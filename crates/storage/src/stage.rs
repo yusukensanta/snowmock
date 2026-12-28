@@ -542,12 +542,16 @@ pub enum Unread {
 
 /// The rows that are decoded at once: few, since the limit is checked after
 /// each of them.
-const BATCH_ROWS: usize = 32;
+const CHECKED_ROWS: usize = 32;
+
+/// The rows of a batch that goes on: the reader's own size, since the load is
+/// slower with many small ones.
+const BATCH_ROWS: usize = 1024;
 
 /// The rows of a file, of at most `limit` bytes. The sizes that the file says
 /// its columns have are checked first; they can be wrong, or far below what an
 /// encoded value gives, so what is decoded is counted too. Before that count,
-/// memory can hold [`BATCH_ROWS`] rows more, however large they are (one large
+/// memory can hold [`CHECKED_ROWS`] rows more, however large they are (one large
 /// value that they all repeat, or long lists), and a page at the size that its
 /// header gives.
 fn decoded(
@@ -562,9 +566,10 @@ fn decoded(
     if said > limit {
         return Err(Unread::TooLarge);
     }
-    let reader = builder.with_batch_size(BATCH_ROWS).build();
+    let reader = builder.with_batch_size(CHECKED_ROWS).build();
     let mut total = 0_u64;
     let mut batches = Vec::new();
+    let mut small = Vec::new();
     for batch in reader.map_err(|_| Unread::NotParquet)? {
         let batch = batch.map_err(|_| Unread::NotParquet)?;
         for column in batch.columns() {
@@ -575,9 +580,23 @@ fn decoded(
         if total > limit {
             return Err(Unread::TooLarge);
         }
-        batches.push(batch);
+        small.push(batch);
+        if small.len() == BATCH_ROWS / CHECKED_ROWS {
+            batches.push(glued(&mut small)?);
+        }
+    }
+    if !small.is_empty() {
+        batches.push(glued(&mut small)?);
     }
     Ok(batches)
+}
+
+/// The batches of `small` as one, which leaves it empty.
+fn glued(small: &mut Vec<RecordBatch>) -> Result<RecordBatch, Unread> {
+    let schema = small[0].schema();
+    let batch = arrow::compute::concat_batches(&schema, small.iter());
+    small.clear();
+    batch.map_err(|_| Unread::NotParquet)
 }
 
 /// A reader of a file as the file itself describes its columns, without the
