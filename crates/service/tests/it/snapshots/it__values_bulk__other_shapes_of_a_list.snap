@@ -1,0 +1,68 @@
+---
+source: crates/service/tests/it/values_bulk.rs
+expression: seen
+---
+> create or replace table t (a int, b varchar(5), z int default 7)
+"Table T successfully created."
+> insert into t values (1, 'a', 2)
+Number { unscaled: 1, scale: 0 }
+> insert into t (b, a) values ('a', 1), ('b', 2)
+Number { unscaled: 2, scale: 0 }
+> insert into t (a, b) values (1, 'a'), (2, 'toolongvalue')
+ERR 100078 22000 DML operation to table D.PUBLIC.T failed on column B with error: String 'toolongvalue' is too long and would be truncated
+> insert into t (a, b) values (1, 'a'), ('x', 'b'), ('y', 'c')
+ERR 100038 22018 DML operation to table D.PUBLIC.T failed on column A with error: Numeric value 'x' is not recognized
+> insert into t (a) values (NULL), (NULL)
+Number { unscaled: 2, scale: 0 }
+> insert into t values (1, 'a')
+ERR 002020 21S01 SQL compilation error:\nInsert value list does not match column list expecting 3 but got 2
+> insert into t values (1, 'a', 2), (1, 'a')
+ERR SNOWMOCK-0001 0A000 this query in the engine (Error during planning: Inconsistent data length across values list: got 2 values in row 1 but expected 3) is not supported by snowmock yet
+> insert into t values (1, 'a'), (1, 'a', 2)
+ERR SNOWMOCK-0001 0A000 this query in the engine (Error during planning: Inconsistent data length across values list: got 3 values in row 1 but expected 2) is not supported by snowmock yet
+> insert into t (a) values (1, 2), (3, 4)
+ERR 002020 21S01 SQL compilation error:\nInsert value list does not match column list expecting 2 but got 3
+> insert into t (nope) values (1), (2)
+ERR 000904 42000 SQL compilation error: error line 0 at position 0\ninvalid identifier 'NOPE'
+> insert into t (a, a) values (1, 2)
+ERR 002025 42S21 SQL compilation error:\nduplicate column name 'A'
+> insert into t (a, b) values (1, 'it''s'), (2, 'é🎉'), (3, '\n')
+Number { unscaled: 3, scale: 0 }
+> insert into t (a, b) values (+5, $$x$$), (-5, N'y')
+ERR SNOWMOCK-0001 0A000 this query in the engine (Error during planning: Unsupported Value 'NationalStringLiteral("y")') is not supported by snowmock yet
+> insert into t (a, z) values (1, DEFAULT), (2, 3)
+Number { unscaled: 2, scale: 0 }
+> insert into t (a, b) values (1 + 1, 'a'), (2, upper('b'))
+Number { unscaled: 2, scale: 0 }
+> insert into t (a, b) values (seq.nextval, 'a'), (seq.nextval, 'b')
+Number { unscaled: 2, scale: 0 }
+> insert into t values (1, 'a', 2), (2, 'b', 3) order by 1
+ERR 001003 42000 SQL compilation error:\nsyntax error line 1 at position 46 unexpected 'order'.
+> insert overwrite into t (a) values (1), (2)
+Number { unscaled: 2, scale: 0 }
+> select * from t order by a, b, z
+Number { unscaled: 1, scale: 0 }, NULL, Number { unscaled: 7, scale: 0 } | Number { unscaled: 2, scale: 0 }, NULL, Number { unscaled: 7, scale: 0 }
+> begin
+"Statement executed successfully."
+> insert into t (a) values (1), (2), (3)
+Number { unscaled: 3, scale: 0 }
+> rollback
+"Statement executed successfully."
+> select count(*) from t
+Number { unscaled: 2, scale: 0 }
+> insert into t (a) values ('x'), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11), (12), (13), (14), (15), (16), (17), 
+ERR 100038 22018 DML operation to table D.PUBLIC.T failed on column A with error: Numeric value 'x' is not recognized
+> insert into t (a) values (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11), (12), (13), (14), (15), (16), (17), (1
+ERR 100038 22018 DML operation to table D.PUBLIC.T failed on column A with error: Numeric value 'x' is not recognized
+> insert into t (a) values (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11), (12), (13), (14), (15), (16), (17), (1
+Number { unscaled: 5000, scale: 0 }
+> select count(*), count(distinct a), sum(a) from t
+Number { unscaled: 5002, scale: 0 }, Number { unscaled: 5000, scale: 0 }, Number { unscaled: 12502503, scale: 0 }
+> create or replace table t (id int autoincrement, n int default seq.nextval, a int, b varchar(5) default 'd', c int not n
+"Table T successfully created."
+> insert into t (a, c) values (1, NULL), (2, NULL)
+ERR 100072 22000 DML operation to table D.PUBLIC.T failed on column C with error: NULL result in a non-nullable column
+> insert into t (a, c) values (1, 1), (2, 2), (3, 3)
+Number { unscaled: 3, scale: 0 }
+> select count(*), count(distinct id), count(distinct n), min(id) from t
+Number { unscaled: 3, scale: 0 }, Number { unscaled: 3, scale: 0 }, Number { unscaled: 3, scale: 0 }, Number { unscaled: 3, scale: 0 }

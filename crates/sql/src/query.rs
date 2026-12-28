@@ -3310,6 +3310,90 @@ fn substitute<T: VisitMut>(
     failure.map_or(Ok(()), Err)
 }
 
+/// A constant of a `VALUES` list, as [`SqlQuery::constant_rows`] gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Constant<'a> {
+    /// `NULL`.
+    Null,
+    /// A string, without its quotes.
+    Text(&'a str),
+    /// A number as written, after `-` if `negative`.
+    Number {
+        /// Its digits, with a point or without.
+        digits: &'a str,
+        /// Whether a `-` stands before it.
+        negative: bool,
+    },
+    /// `TRUE` or `FALSE`.
+    Boolean(bool),
+}
+
+/// The constant that `e` is, if it is one.
+fn constant(e: &Expr) -> Option<Constant<'_>> {
+    use sqlparser::ast::{UnaryOperator, Value as V};
+    let signed = match e {
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => Some((expr.as_ref(), true)),
+        Expr::UnaryOp {
+            op: UnaryOperator::Plus,
+            expr,
+        } => Some((expr.as_ref(), false)),
+        _ => None,
+    };
+    if let Some((inner, negative)) = signed {
+        let digits = plain_number(inner)?;
+        return Some(Constant::Number { digits, negative });
+    }
+    let number = |digits| Constant::Number {
+        digits,
+        negative: false,
+    };
+    let Expr::Value(v) = e else {
+        return plain_number(e).map(number);
+    };
+    match &v.value {
+        V::Null => Some(Constant::Null),
+        V::Boolean(b) => Some(Constant::Boolean(*b)),
+        V::SingleQuotedString(text) => Some(Constant::Text(text)),
+        V::DollarQuotedString(text) => Some(Constant::Text(&text.value)),
+        V::Number(..) => plain_number(e).map(number),
+        _ => None,
+    }
+}
+
+/// The digits of `e`, if it is a number without an exponent.
+fn plain_number(e: &Expr) -> Option<&str> {
+    // The compiler casts a number below 1 to the decimal type of its digits,
+    // which changes nothing in its value. No other cast is a constant.
+    if let Expr::Cast {
+        kind: CastKind::Cast,
+        expr,
+        data_type: DataType::Decimal(ExactNumberInfo::PrecisionAndScale(p, s)),
+        format: None,
+        ..
+    } = e
+    {
+        let digits = plain_number(expr)?;
+        let places = digits.strip_prefix("0.")?.len();
+        let own = u64::try_from(places).is_ok_and(|places| *p == places + 1)
+            && i64::try_from(places).is_ok_and(|places| *s == places);
+        return own.then_some(digits);
+    }
+    let Expr::Value(v) = e else {
+        return None;
+    };
+    match &v.value {
+        sqlparser::ast::Value::Number(digits, false)
+            if digits.bytes().all(|b| b.is_ascii_digit() || b == b'.') =>
+        {
+            Some(digits)
+        }
+        _ => None,
+    }
+}
+
 /// A reference to a session variable inside a query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VariableRef<'a> {
@@ -3878,6 +3962,28 @@ impl SqlQuery {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The rows of a `VALUES` list that holds nothing but constants: `NULL`,
+    /// strings, numbers without an exponent and booleans. `None` for any other
+    /// query, such as one with `ORDER BY`, a cast or `DEFAULT`.
+    #[must_use]
+    pub fn constant_rows(&self) -> Option<Vec<Vec<Constant<'_>>>> {
+        let query = &self.query;
+        let around = query.with.is_some()
+            || query.order_by.is_some()
+            || query.limit_clause.is_some()
+            || query.fetch.is_some();
+        let SetExpr::Values(values) = query.body.as_ref() else {
+            return None;
+        };
+        if around {
+            return None;
+        }
+        let rows = values.rows.iter();
+        // The constant may be in the function of [`wrap_cells`].
+        let constant = |cell| constant(cell_value(cell));
+        rows.map(|row| row.iter().map(constant).collect()).collect()
     }
 
     /// Whether the query is a bare `VALUES (...)` list.
