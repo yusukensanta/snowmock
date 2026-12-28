@@ -1758,6 +1758,46 @@ fn show_scope(c: &mut Cursor<'_>) -> SfResult<ShowScope> {
     })
 }
 
+/// What follows `IN` for objects of type `ty`.
+fn scope_of(c: &mut Cursor<'_>, ty: &ObjectType) -> SfResult<ShowScope> {
+    if ty.name == "DATABASE ROLE" {
+        database_role_scope(c)
+    } else {
+        show_scope(c)
+    }
+}
+
+/// What follows `IN` for database roles, which only a database holds: a name
+/// alone is one (recorded 2026-12-28, as are the errors).
+fn database_role_scope(c: &mut Cursor<'_>) -> SfResult<ShowScope> {
+    match c.word_at(0).as_deref() {
+        Some("DATABASE") => show_scope(c),
+        Some("SCHEMA") => Err(SfError::new(
+            "002041",
+            "42601",
+            "SQL compilation error:\nUnsupported statement type 'Cannot show objects of type \
+             DATABASE ROLE in SCHEMA'.",
+        )),
+        Some("ACCOUNT") => Err(SfError::new(
+            "391839",
+            "42601",
+            "SQL compilation error: Cannot show objects of type DATABASE_ROLE on ACCOUNT.",
+        )),
+        _ => {
+            let name = name(c, 2)?;
+            if name.0.len() > 1 {
+                return Err(SfError::new(
+                    "002043",
+                    "02000",
+                    "SQL compilation error:\nObject does not exist, or operation cannot be \
+                     performed.",
+                ));
+            }
+            Ok(ShowScope::Database(name))
+        }
+    }
+}
+
 /// `[STARTS WITH '<p>'] [LIMIT <n> [FROM '<name>']]`.
 fn starts_and_limit(c: &mut Cursor<'_>, filter: &mut ShowFilter) -> SfResult<()> {
     if c.eat(&["STARTS", "WITH"]) {
@@ -1897,7 +1937,7 @@ fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             ));
         }
         if c.eat(&["IN"]) {
-            scope = show_scope(c)?;
+            scope = scope_of(c, ty)?;
         }
         if !ty.show_filters {
             if c.eat(&["STARTS", "WITH"]) {

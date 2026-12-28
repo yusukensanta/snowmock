@@ -1368,7 +1368,7 @@ impl CatalogExec<'_> {
         filter: &ShowFilter,
     ) -> SfResult<Output> {
         // Snowflake lists them one database at a time.
-        if ty.name == "DATABASE ROLE" && matches!(scope, ShowScope::Default | ShowScope::Account) {
+        if ty.name == "DATABASE ROLE" && scope == ShowScope::Default {
             return Err(SfError::new(
                 "000004",
                 "0A000",

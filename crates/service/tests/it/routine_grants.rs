@@ -466,6 +466,21 @@ fn show_database_roles_counts_the_grants() {
         (refused.code.as_str(), refused.sqlstate.as_str()),
         ("000004", "0A000")
     );
+    // A name alone is a database; the schema and account forms are errors.
+    run("use database d");
+    run("create database e");
+    assert_eq!(run("show database roles in e").rows.len(), 0);
+    assert_eq!(run("show database roles in d").rows.len(), 3);
+    for (sql, code) in [
+        ("show database roles in d.public", "002043"),
+        ("show database roles in schema d.public", "002041"),
+        ("show database roles in schema", "002041"),
+        ("show database roles in account", "391839"),
+        ("show database roles in none", "002003"),
+    ] {
+        let refused = svc.execute(&token, sql).unwrap_err().error;
+        assert_eq!(refused.code, code, "{sql}");
+    }
     let missing = svc
         .execute(&token, "show database roles in database none")
         .unwrap_err();
