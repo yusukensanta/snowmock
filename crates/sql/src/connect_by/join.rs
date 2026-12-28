@@ -24,6 +24,7 @@ use sqlparser::ast::{
     SelectItem, SetExpr, Statement, TableFactor, TableWithJoins, VisitorMut,
 };
 
+use super::join_names::{self, Output, Read};
 use super::{LEVEL, and, canonical, conjuncts, functions, quoted, unsupported};
 use crate::limits;
 use crate::source::computed_name;
@@ -39,7 +40,7 @@ pub(super) fn is_join(select: &Select) -> bool {
 
 /// A table of the join: its name in the query, and whether a `LEFT JOIN` can
 /// fill its columns with `NULL`.
-struct Joined {
+pub(super) struct Joined {
     name: String,
     nullable: bool,
 }
@@ -94,6 +95,29 @@ fn tables(from: &[TableWithJoins]) -> SfResult<Vec<Joined>> {
         return Err(unsupported("over a join with a name twice"));
     }
     Ok(tables)
+}
+
+/// The table, by its place, and the column that `expr` names, in brackets or
+/// not.
+pub(super) fn column_of(mut expr: &Expr, tables: &[Joined]) -> Option<(usize, Ident)> {
+    while let Expr::Nested(inner) = expr {
+        expr = inner;
+    }
+    let Expr::CompoundIdentifier(parts) = expr else {
+        return None;
+    };
+    let [table, column] = parts.as_slice() else {
+        return None;
+    };
+    let table = canonical(table);
+    let at = tables.iter().position(|t| t.name == table)?;
+    Some((at, column.clone()))
+}
+
+impl Joined {
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
 }
 
 /// Gives each column of an expression the name it has in the subquery.
@@ -266,6 +290,7 @@ fn source(
     before: Option<Expr>,
     tables: &[Joined],
     columns: BTreeMap<(usize, String), (Ident, Ident)>,
+    bare: Vec<Ident>,
 ) -> SfResult<TableWithJoins> {
     let mut statements = limits::parse("SELECT * FROM (SELECT 1) AS j")?;
     let Some(Statement::Query(query)) = statements.pop() else {
@@ -297,10 +322,60 @@ fn source(
                 alias: quoted(&name_in_subquery(&tables[at].name, &column)),
             },
         )
+        // Without its table's name, which the engine fails when several tables
+        // have the column. Nothing reads these.
+        .chain(
+            bare.into_iter()
+                .enumerate()
+                .map(|(n, column)| SelectItem::ExprWithAlias {
+                    expr: Expr::Identifier(column),
+                    alias: quoted(&format!("\u{1d}BARE{n}")),
+                }),
+        )
         .collect();
     source.from = joins;
     source.selection = before;
     Ok(from)
+}
+
+/// Renames the columns of `START WITH` and `CONNECT BY`, once it is known what
+/// their names read beside the result's, what `WHERE` reads after the walk and
+/// what the paths read. Returns the names that several tables mustn't have.
+fn hierarchy_clauses(
+    clauses: &mut [ConnectByKind],
+    tables: &[Joined],
+    columns: &mut BTreeMap<(usize, String), (Ident, Ident)>,
+    (outputs, after, paths): (&[Output], &[Read], &[Read]),
+) -> SfResult<Vec<Ident>> {
+    let mut start = Vec::new();
+    let mut linked = Vec::new();
+    for clause in clauses.iter() {
+        match clause {
+            ConnectByKind::StartWith { condition, .. } => {
+                start.extend(join_names::reads(condition, tables));
+            }
+            ConnectByKind::ConnectBy { relationships, .. } => {
+                for expr in relationships {
+                    linked.extend(join_names::reads(expr, tables));
+                }
+            }
+        }
+    }
+    let names = join_names::check(outputs, &start, &linked, after, paths)?;
+    for clause in clauses {
+        match clause {
+            ConnectByKind::StartWith { condition, .. } => {
+                rename(&mut **condition, tables, columns)?;
+            }
+            ConnectByKind::ConnectBy { relationships, .. } => {
+                for expr in relationships {
+                    names.read_priors(expr, tables);
+                    rename(expr, tables, columns)?;
+                }
+            }
+        }
+    }
+    Ok(names.bare)
 }
 
 /// Makes the join of `select` a subquery, and its clauses read that. `texts`
@@ -308,6 +383,8 @@ fn source(
 pub(super) fn flatten(select: &mut Select, texts: Option<&[&str]>) -> SfResult<()> {
     let tables = tables(&select.from)?;
     let mut columns = BTreeMap::new();
+    let mut outputs: Vec<Output> = Vec::new();
+    let mut paths = Vec::new();
 
     for (i, item) in select.projection.iter_mut().enumerate() {
         // Snowflake fails an aggregate here with `002025` where the tables
@@ -325,7 +402,13 @@ pub(super) fn flatten(select: &mut Select, texts: Option<&[&str]>) -> SfResult<(
         }
         match item {
             SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                paths.extend(join_names::path_reads(expr, &tables));
+                let of = column_of(expr, &tables);
+                let of = of.map(|(at, column)| (at, canonical(&column)));
                 rename(expr, &tables, &mut columns)?;
+                if let SelectItem::ExprWithAlias { alias, .. } = item {
+                    outputs.push((canonical(alias), of));
+                }
             }
             _ => return Err(unsupported("over a join with a wildcard")),
         }
@@ -340,6 +423,7 @@ pub(super) fn flatten(select: &mut Select, texts: Option<&[&str]>) -> SfResult<(
     // The tables whose rows with `NULL` a join can drop again.
     let mut matched = read_by_inner_joins(&select.from, &tables);
     let mut single_nullable = BTreeSet::new();
+    let mut read_after = Vec::new();
     for mut expr in all {
         if crate::walk::Visit::visit(&expr, &mut super::Subqueries).is_break() {
             return Err(unsupported("over a join with a subquery in WHERE"));
@@ -359,6 +443,7 @@ pub(super) fn flatten(select: &mut Select, texts: Option<&[&str]>) -> SfResult<(
             }
             before.push(written);
         } else {
+            read_after.extend(join_names::reads(&written, &tables));
             after.push(expr);
         }
     }
@@ -371,24 +456,18 @@ pub(super) fn flatten(select: &mut Select, texts: Option<&[&str]>) -> SfResult<(
     }
     select.selection = and(after);
 
-    for clause in &mut select.connect_by {
-        match clause {
-            ConnectByKind::StartWith { condition, .. } => {
-                rename(&mut **condition, &tables, &mut columns)?;
-            }
-            ConnectByKind::ConnectBy { relationships, .. } => {
-                for expr in relationships {
-                    rename(expr, &tables, &mut columns)?;
-                }
-            }
-        }
-    }
-
+    let bare = hierarchy_clauses(
+        &mut select.connect_by,
+        &tables,
+        &mut columns,
+        (&outputs, &read_after, &paths),
+    )?;
     let from = source(
         std::mem::take(&mut select.from),
         and(before),
         &tables,
         columns,
+        bare,
     )?;
     select.from = vec![from];
     Ok(())

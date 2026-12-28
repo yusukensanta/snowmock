@@ -83,9 +83,9 @@ fn binds_keep_the_order_of_the_text() {
     );
     assert_eq!(ids(&sql, &["10", "2", "3", "1"]), [1, 2, 12, 14]);
     // Over a join, a condition over both tables goes before the walk.
-    let sql = "select a.id + ? from h a, h b where a.id > ? and b.id = a.id and a.id > ? \
+    let sql = "select a.id, a.parent, ? from h a, h b where a.id > ? and b.id = a.id and a.id > ? \
                start with a.id = ? connect by a.parent = prior a.id order by 1";
-    assert_eq!(ids(sql, &["10", "1", "0", "1"]), [12, 13, 14]);
+    assert_eq!(ids(sql, &["10", "1", "0", "1"]), [2, 3, 4]);
 }
 
 /// Snowflake has an internal error here (seen 2026-12-28), and where the
