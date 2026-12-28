@@ -123,7 +123,6 @@ fn defaults_identities_and_sequences_give_each_row_its_own_value() {
     );
 }
 
-/// Recorded on Snowflake 2026-12-28 (#701).
 /// The rows of a source that is computed come in several batches, which
 /// threads can finish in any order (#1252).
 #[test]
@@ -147,6 +146,7 @@ fn numbers_follow_the_order_of_the_source() {
     }
 }
 
+/// Recorded on Snowflake 2026-12-28 (#701).
 #[test]
 fn tables_of_one_name_in_two_schemas_have_a_count_each() {
     let s = session();
