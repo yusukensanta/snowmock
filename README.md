@@ -9,6 +9,8 @@
 [![Release](https://img.shields.io/github/v/release/yusukensanta/snowmock)](https://github.com/yusukensanta/snowmock/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
+English | [日本語](README.ja.md)
+
 > snowmock is an independent, unofficial project. It is not a Snowflake product, and it is not affiliated with, sponsored by or endorsed by Snowflake Inc.
 
 snowmock is a local emulator of [Snowflake](https://www.snowflake.com), written in Rust. It speaks the Snowflake driver protocol, so the official drivers connect to it without changes. You need no account and spend no credits.
@@ -151,7 +153,7 @@ snow object list table -c snowmock --database d --schema s
 | Terraform provider | Tested in CI with warehouses, account roles, users and grants |
 | Go driver (2.4.1) | Tested in CI with queries, errors and file transfers |
 | dbt (dbt-core 1.12.8, dbt-snowflake 1.12.6) | Tested in CI with seeds, views, tables, incremental models (microbatch too), snapshots, data and unit tests, `docs generate`, `clone`, `--empty` and `--sample`. `dynamic_table` and Python models are not supported |
-| Snowflake CLI (`snow` 3.36.0) | Tested in CI with `connection`, `sql`, `stage` and `object list`, `describe`, `drop` and `create` ([below](#snowflake-cli)) |
+| Snowflake CLI (`snow` 3.36.0) | Tested in CI with `connection`, `sql`, `stage` and `object list`, `describe`, `drop` and `create` ([above](#snowflake-cli)) |
 | SQLAlchemy (snowflake-sqlalchemy 2.1.0, with pandas and Alembic) | Tested in CI with Core and ORM statements, reflection, `MergeInto`, `CopyIntoStorage`, `read_sql`/`to_sql` and a migration |
 | Snowpark for Python (1.60.0) | Tested in CI with DataFrame operations, `save_as_table`, `merge`, `update`, `delete`, `cache_result`, asynchronous queries, reading a stage with a schema, or Parquet, CSV and JSON files with an inferred one, and closing a session. Python UDFs and stored procedures are refused; `to_pandas` differs without Arrow results (#880); the schema of files whose columns differ isn't inferred, so they give one column, with only a warning in the log (#979); other gaps are in #870 |
 | Other clients | Not tested |
