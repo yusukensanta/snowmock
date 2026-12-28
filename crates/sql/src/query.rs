@@ -3326,6 +3326,8 @@ pub enum Constant<'a> {
     },
     /// `TRUE` or `FALSE`.
     Boolean(bool),
+    /// The digits of `X'..'`, as written.
+    Hex(&'a str),
 }
 
 /// The constant that `e` is, if it is one.
@@ -3359,6 +3361,7 @@ fn constant(e: &Expr) -> Option<Constant<'_>> {
         V::SingleQuotedString(text) => Some(Constant::Text(text)),
         V::DollarQuotedString(text) => Some(Constant::Text(&text.value)),
         V::Number(..) => plain_number(e).map(number),
+        V::HexStringLiteral(digits) => Some(Constant::Hex(digits)),
         _ => None,
     }
 }
