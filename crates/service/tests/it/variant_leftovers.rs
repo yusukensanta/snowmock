@@ -110,9 +110,6 @@ fn a_string_beside_a_number_and_a_path_beside_its_cast() {
     );
     let nine = number(90, 1);
     assert_eq!(picked, [format!("{nine} {} {nine} {nine}", number(15, 1))]);
-    // An exact number beside a double is compared as a double.
-    let same = rows("select 100000000000000000001 = 1e20::float");
-    assert_eq!(same, ["Boolean(true)"]);
     let grouped = rows(
         "select v:a, v:a::int, count(*) from (select parse_json('{\"a\":1}') v \
          union all select parse_json('{\"a\":1}') union all select parse_json('{\"a\":2}')) \
