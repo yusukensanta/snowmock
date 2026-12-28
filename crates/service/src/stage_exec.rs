@@ -347,6 +347,24 @@ fn only(key: &str, value: &OptionValue, supported: &[&str]) -> SfResult<()> {
     }
 }
 
+/// `NULL_IF` of a format that has none by default, which `GET_DDL` writes as
+/// `()`: nothing is replaced.
+fn no_null_if(value: &OptionValue) -> SfResult<()> {
+    let empty = match value {
+        OptionValue::List(items) => items.is_empty(),
+        // A named file format keeps its list as text.
+        OptionValue::Word(w) | OptionValue::Text(w) => {
+            w.starts_with('(') && list_items(w)?.is_empty()
+        }
+        OptionValue::Options(_) | OptionValue::Bind(_) => false,
+    };
+    if empty {
+        Ok(())
+    } else {
+        Err(SfError::not_supported("NULL_IF with strings to replace"))
+    }
+}
+
 /// `SIZE_LIMIT`: a number of bytes written as a number, or `NULL` for none.
 fn size_limit(key: &str, value: &OptionValue) -> SfResult<Option<u64>> {
     match value {
@@ -574,6 +592,7 @@ fn json_format(options: &Options) -> SfResult<JsonFormat> {
         match key {
             // The extension is for a file that COPY INTO <location> writes.
             "TYPE" | "FILE_EXTENSION" => {}
+            "NULL_IF" => no_null_if(value)?,
             "COMPRESSION" => format.compression = compression(key, value)?,
             "STRIP_OUTER_ARRAY" => format.strip_outer_array = boolean(key, value)?,
             "STRIP_NULL_VALUES" => format.strip_null_values = boolean(key, value)?,
@@ -606,6 +625,7 @@ fn parquet_format(options: &Options) -> SfResult<FileFormat> {
         let key = key.as_str();
         match key {
             "TYPE" => {}
+            "NULL_IF" => no_null_if(value)?,
             "USE_VECTORIZED_SCANNER" => read.vectorized = boolean(key, value)?,
             "COMPRESSION" => only(key, value, &["AUTO", "SNAPPY", "NONE"])?,
             "BINARY_AS_TEXT" => read.binary_as_text = boolean(key, value)?,

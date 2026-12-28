@@ -1003,3 +1003,22 @@ fn far_timestamps_into_a_file() {
         ]]
     );
 }
+
+/// `GET_DDL` writes `NULL_IF = ()` for Parquet and JSON, so their text has to
+/// load too.
+#[test]
+fn a_format_made_from_its_ddl_loads() {
+    let f = staged();
+    f.run("create file format pq type = parquet null_if = ()");
+    f.run("create file format js type = json null_if = ()");
+    f.run("create stage j");
+    f.put_bytes("PUT file:///j @j", "j.json", b"{\"a\":1}".to_vec());
+    for (table, from, format) in [("p1", "@p/types", "pq"), ("j1", "@j", "js")] {
+        f.run(&format!("create table {table} (v variant)"));
+        f.run(&format!(
+            "copy into {table} from {from} file_format = (format_name = {format})"
+        ));
+    }
+    let error = f.error("copy into j1 from @j file_format = (type = json null_if = ('a'))");
+    assert_eq!(error.code, "SNOWMOCK-0001", "{error}");
+}
