@@ -31,8 +31,8 @@ A call with constants is computed while the statement is planned, so a filter wi
 
 ## Differences
 
-- The zones are those of the tz database 2025b, and later changes are missing (#527): `America/Vancouver` in January 2027 is an hour off.
-- After 2099 summer time is missing, as in the date functions ([weeks](weeks.md)).
+- The zones are those of the tz database 2025b, and later changes are missing (#527): `America/Vancouver` in January 2027 is an hour off, and so is `Africa/Casablanca` in July 2030 and later (recorded 2026-12-28).
+- After 2099, where the tz database's changes end, summer time goes on by the rule of 2099, as on Snowflake (recorded 2026-12-28). `offset` in `date_trunc.rs` looks an instant up in a year from 2088 to 2099 that has the same days on the same weekdays. Up to v0.18.0 there was none after 2099.
 - A `TIMESTAMP_TZ` holds its offset in whole minutes. For the offsets with seconds of before about 1970, its text is off by these seconds.
 - A timestamp outside 1677 to 2262 fails with `SNOWMOCK-0001` (#228).
 - Arguments with names (`source_timezone => …`) are another syntax error than Snowflake's `000945`. A cast of a `TIMESTAMP_TZ` to a number, a boolean or a `BINARY` is `SNOWMOCK-0001`, not `001007`.
