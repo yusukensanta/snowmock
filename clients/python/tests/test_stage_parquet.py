@@ -121,3 +121,21 @@ def test_write_pandas_into_a_variant_beside_a_timestamp(cur):
         assert (success, nrows) == (True, 1)
     cur.execute("select id, v::varchar, t from wp")
     assert cur.fetchall() == [(1, "x", at.to_pydatetime())] * 2
+
+
+def test_int96_counts_nanoseconds_in_64_bits(cur, tmp_path):
+    # Recorded 2026-12-28: Snowflake too turns a far INT96, as Hive and Spark wrote them, into
+    # another year. The file has the right one.
+    at = [datetime.datetime(2024, 1, 2, 3, 4, 5, 123456), datetime.datetime(9999, 12, 31, 23, 59, 59, 999999)]
+    path = tmp_path / "int96.parquet"
+    pq.write_table(pa.table({"w": pa.array(at, pa.timestamp("us"))}), path, use_deprecated_int96_timestamps=True)
+    assert pq.read_table(path, coerce_int96_timestamp_unit="us")["w"].to_pylist() == at
+    cur.execute(f"PUT file://{path} @p/int96 AUTO_COMPRESS = FALSE")
+    cur.execute(
+        "select typeof($1:w), to_varchar($1:w::timestamp_ntz, 'YYYY-MM-DD HH24:MI:SS.FF9') "
+        "from @p/int96 order by metadata$file_row_number"
+    )
+    assert cur.fetchall() == [
+        ("TIMESTAMP_NTZ", "2024-01-02 03:04:05.123456000"),
+        ("TIMESTAMP_NTZ", "1816-03-30 05:56:08.066276376"),
+    ]
