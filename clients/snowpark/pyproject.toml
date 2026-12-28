@@ -2,7 +2,7 @@
 name = "snowmock-snowpark-e2e"
 version = "0"
 description = "Snowpark for Python, unmodified, against snowmock"
-requires-python = ">=3.12,<3.14"
+requires-python = ">=3.15,<3.16"
 # Pinned exactly: a Snowpark bump is a compatibility event. Snowpark needs a
 # 4.x connector, so it can't share clients/python's environment.
 dependencies = ["snowflake-snowpark-python[pandas]==1.60.0"]
