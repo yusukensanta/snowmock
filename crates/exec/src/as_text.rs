@@ -135,6 +135,22 @@ pub(crate) fn timestamp(nanos: i128) -> String {
     text
 }
 
+/// [`timestamp`] with each digit of the second that isn't 0, in threes, as the engine
+/// writes its own timestamps.
+pub(crate) fn exact_timestamp(nanos: i128) -> String {
+    let in_day = nanos.rem_euclid(DAY);
+    let mut text = String::new();
+    let _ = write_date(&mut text, i64::try_from(nanos.div_euclid(DAY)).unwrap_or(0));
+    let _ = write!(text, "T{}", time(in_day));
+    match in_day % 1_000_000_000 {
+        0 => {}
+        rest if rest % 1_000_000 == 0 => _ = write!(text, ".{:03}", rest / 1_000_000),
+        rest if rest % 1_000 == 0 => _ = write!(text, ".{:06}", rest / 1_000),
+        rest => _ = write!(text, ".{rest:09}"),
+    }
+    text
+}
+
 /// `value` as C's `%g` writes it with 9 digits after the point, but 10 to 15 in
 /// all.
 pub(crate) fn float(value: f64) -> String {
@@ -222,9 +238,10 @@ impl ScalarUDFImpl for Text {
             let text = if array.data_type() == &DataType::Date32 {
                 to_text(&array)?
             } else if let Some(Stamp::Ntz | Stamp::Ltz) = Stamp::of(array.data_type()) {
-                // The engine's text has every digit.
-                let own = instants::to_engine(instants::values(&array)?.map(Ok), ltz::overflow)?;
-                cast(&own, &DataType::Utf8)?
+                // Each digit after the point that isn't 0, in threes, as the engine
+                // writes its own.
+                let texts = instants::values(&array)?.map(|at| at.map(exact_timestamp));
+                Arc::new(texts.collect::<StringArray>())
             } else {
                 cast(&array, &DataType::Utf8)?
             };

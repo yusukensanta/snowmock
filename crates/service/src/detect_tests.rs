@@ -386,83 +386,132 @@ fn a_number_is_no_date_in_a_values_list() {
     }
 }
 
-/// Snowflake takes the years 0 to 9999. "Not recognized" would send the user to
-/// look for a wrong format (#973).
+/// Strings of the years 0 to 9999, and results beyond them (recorded 2026-12-27 and
+/// 2026-12-28, #973).
 #[test]
-fn a_timestamp_too_far_for_the_engine_names_the_range() {
+fn a_timestamp_can_be_of_every_year() {
     let s = session();
+    rows(&s, "alter session set timezone = 'America/Los_Angeles'").unwrap();
+    for (sql, want) in [
+        (
+            "'9999-12-31 23:59:59.999999999'::timestamp_ntz",
+            "9999-12-31 23:59:59.999",
+        ),
+        (
+            "'9999-12-31'::timestamp_ltz",
+            "9999-12-31 00:00:00.000 -0800",
+        ),
+        ("'0000-01-01'::timestamp_ntz", "0000-01-01 00:00:00.000"),
+        (
+            "'0001-01-01'::timestamp_ltz",
+            "0001-01-01 00:00:00.000 -0752",
+        ),
+        (
+            "'9999-12-31 23:59:59 -1200'::timestamp_ltz",
+            "10000-01-01 03:59:59.000 -0800",
+        ),
+        (
+            "'0000-01-01 00:00:00 +1200'::timestamp_ltz",
+            "-1-12-31 04:07:02.000 -0752",
+        ),
+        ("'12/31/9999'::timestamp_ntz", "9999-12-31 00:00:00.000"),
+        ("try_to_timestamp_ntz('10000-01-01')", "NULL"),
+        (
+            "'9999-12-31'::date::timestamp_ntz",
+            "9999-12-31 00:00:00.000",
+        ),
+        (
+            "dateadd(day, 1, '9999-12-31'::date)::timestamp_ntz",
+            "10000-01-01 00:00:00.000",
+        ),
+        (
+            "dateadd(year, 90000, '9999-12-31'::timestamp_ntz)",
+            "99999-12-31 00:00:00.000",
+        ),
+        (
+            "dateadd(day, -1, '0000-01-01'::timestamp_ntz)",
+            "-1-12-31 00:00:00.000",
+        ),
+        ("to_timestamp_ntz(253402300800)", "10000-01-01 00:00:00.000"),
+        (
+            "datediff(second, '0001-01-01'::timestamp_ntz, '9999-12-31'::timestamp_ntz)",
+            "315537811200",
+        ),
+        (
+            "date_part(epoch_nanosecond, '9999-12-31'::timestamp_ntz)",
+            "253402214400000000000",
+        ),
+        ("year('9999-12-31'::timestamp_ltz)", "9999"),
+    ] {
+        let sql = format!("select ({sql})::varchar");
+        assert_eq!(rows(&s, &sql).unwrap(), [want], "{sql}");
+    }
+}
+
+/// Each way into a table and out again, with each digit.
+#[test]
+fn a_table_has_timestamps_of_every_year() {
+    let s = session();
+    rows(&s, "alter session set timezone = 'UTC'").unwrap();
     for sql in [
         "create table far (x varchar, d date, v variant)",
         "insert into far select '9999-12-31', '9999-12-31', parse_json('\"9999-12-31\"')",
-        "create table ntz (a timestamp_ntz)",
-        "create table ltz (a timestamp_ltz)",
-        "create table tz (a timestamp_tz)",
     ] {
         rows(&s, sql).unwrap();
     }
-    let fails = |sql: &str| {
-        let e = rows(&s, sql).unwrap_err();
-        assert_eq!(e.code, "SNOWMOCK-0001", "{sql}: {}", e.message);
-        assert!(
-            e.message.contains("outside 1677-09-21 to 2262-04-11"),
-            "{sql}: {}",
-            e.message
-        );
-        e.message
-    };
     for ty in ["ntz", "ltz", "tz"] {
         for source in [
-            "values ('9999-12-31')",
-            "values ('2024-01-01'), ('9999-12-31')",
-            "select '9999-12-31'",
-            "select x from far",
-            "values ('9999-12-31'::date)",
-            "select d from far",
-            "select v from far",
+            "insert into t values ('9999-12-31')",
+            "insert into t values ('2024-01-01'), ('9999-12-31')",
+            "insert into t select '9999-12-31'",
+            "insert into t select x from far",
+            "insert into t values ('9999-12-31'::date)",
+            "insert into t select d from far",
+            "insert into t select v from far",
+            "insert into t values ('2024-01-01'), ('2024-01-02')",
+            "update t set a = '9999-12-31' where a = '2024-01-02'",
+            "merge into t using far on false when not matched then insert values (far.x)",
         ] {
-            let message = fails(&format!("insert into {ty} {source}"));
-            // A cast before the column has it doesn't know the text.
-            let named = message.contains("the timestamp '9999-12-31', ");
-            assert!(
-                named || source.contains("::date") || source.contains(" d "),
-                "{message}"
-            );
+            let source =
+                source.replace("values (far.x)", &format!("values (far.x::timestamp_{ty})"));
+            if source.starts_with("insert") {
+                rows(&s, &format!("create or replace table t (a timestamp_{ty})")).unwrap();
+            }
+            rows(&s, &source).unwrap_or_else(|e| panic!("{ty} {source}: {}", e.message));
+            let sql = "select max(to_char(a, 'YYYY-MM-DD HH24:MI:SS.FF9')) from t";
+            let want = if source.contains("'2024-01-02')") {
+                "2024-01-02 00:00:00.000000000"
+            } else {
+                "9999-12-31 00:00:00.000000000"
+            };
+            assert_eq!(rows(&s, sql).unwrap(), [want], "{ty} {source}");
         }
-        fails(&format!("insert into {ty} values ('0001-01-01')"));
-        fails(&format!(
-            "merge into {ty} using far on false when not matched then insert values (far.x)"
-        ));
-        fails(&format!("select '9999-12-31'::timestamp_{ty}"));
-        fails(&format!("select x::timestamp_{ty} from far"));
-        fails(&format!("select v::timestamp_{ty} from far"));
-        fails(&format!("select d::timestamp_{ty} from far"));
-        fails(&format!(
-            "select greatest('2024-01-01'::timestamp_{ty}, d) from far"
-        ));
-        fails(&format!("select to_timestamp_{ty}('9999-12-31')"));
-        fails(&format!("select to_timestamp_{ty}('9999', 'YYYY')"));
-        let sql = format!("select try_cast('9999-12-31' as timestamp_{ty})");
-        assert_eq!(rows(&s, &sql).unwrap(), ["NULL"]);
-        // The first value that fails says why.
-        let sql = format!("insert into {ty} values ('nope'), ('9999-12-31')");
-        assert_eq!(rows(&s, &sql).unwrap_err().code, "100035");
+        let sql = "insert into t values ('9999-12-31 23:59:59.999999998'), \
+                   ('9999-12-31 23:59:59.999999999'), ('0001-01-01 00:00:00.000000001')";
+        rows(&s, sql).unwrap();
+        let sql =
+            "select count(distinct a) from t where year(a) in (1, 9999) and second(a) in (0, 59)";
+        assert_eq!(rows(&s, sql).unwrap(), ["4"], "{ty}");
+        // A value that is no timestamp is one still.
+        let sql = "insert into t values ('nope'), ('9999-12-31')";
+        assert_eq!(rows(&s, sql).unwrap_err().code, "100035");
     }
-    // A `TIMESTAMP_TZ` column says that of the far value.
-    for ty in ["ntz", "ltz"] {
-        // Snowflake's error for a list of dates comes first.
-        let sql = format!("insert into {ty} values ('2024-01-01'::date), ('9999-12-31'), ('nope')");
-        assert_eq!(rows(&s, &sql).unwrap_err().code, "100040");
-    }
-    rows(
-        &s,
-        "alter session set timestamp_input_format = 'DD.MM.YYYY'",
-    )
-    .unwrap();
-    for ty in ["ntz", "ltz", "tz"] {
-        let message = fails(&format!("insert into {ty} values ('31.12.9999')"));
-        assert!(message.contains("'31.12.9999'"), "{message}");
-        let sql = format!("insert into {ty} values ('9999-12-31')");
-        assert_eq!(rows(&s, &sql).unwrap_err().code, "100035");
+}
+
+/// What still counts nanoseconds in 64 bits says so.
+#[test]
+fn a_far_timestamp_without_room_is_refused() {
+    let s = session();
+    let far = "'9999-12-31'::timestamp_ntz";
+    for sql in [
+        format!("select {far}::variant"),
+        format!("select array_construct({far})"),
+        format!("select {far} - '2024-01-01'::timestamp_ntz"),
+    ] {
+        let e = rows(&s, &sql).unwrap_err();
+        assert_eq!(e.code, "SNOWMOCK-0001", "{sql}: {}", e.message);
+        let range = "a timestamp outside 1677-09-21 to 2262-04-11";
+        assert!(e.message.contains(range), "{sql}: {}", e.message);
     }
 }
 
@@ -1260,8 +1309,7 @@ fn a_cast_to_uuid_is_refused() {
     }
 }
 
-/// The calendar of the zones ends in the year 262142, and at the ends of the
-/// engine's range the offset of the zone can bring a result back into it.
+/// The calendar of the zones ends in the year 262142.
 #[test]
 fn days_added_to_an_instant_near_the_ends() {
     let s = session();
@@ -1279,7 +1327,7 @@ fn days_added_to_an_instant_near_the_ends() {
             3_122_075,
             "1970-01-30 23:30:00 -1100",
         ),
-        ("UTC", "week", 20_000, "1970-01-01 00:00:00 +0000"),
+        ("UTC", "week", 12_900_000, "1970-01-01 00:00:00 +0000"),
     ] {
         rows(&s, &format!("alter session set timezone = '{zone}'")).unwrap();
         let sql = format!("select dateadd({part}, {amount}, '{from}'::timestamp_ltz)");
@@ -1298,58 +1346,33 @@ fn days_added_to_an_instant_near_the_ends() {
     assert_eq!(rows(&s, sql).unwrap(), ["2262-04-12 01:00:00.000 +1300"]);
 }
 
-/// Less than a second after the first instant that the engine has, the start of
-/// the second is before it. Snowflake has it.
+/// The start of the second of the first instant that 64 bits have is before it.
 #[test]
-fn a_scale_cuts_the_first_instants_of_the_range() {
+fn a_scale_cuts_the_first_instants_of_64_bits() {
     let s = session();
     rows(&s, "alter session set timezone = 'UTC'").unwrap();
     let first = "1677-09-21 00:12:43.2";
     for ty in ["timestamp_ntz", "timestamp_ltz", "timestamp_tz"] {
         rows(&s, &format!("create or replace table t (a {ty}(0))")).unwrap();
         for sql in [
-            format!("select '{first}'::{ty}(0)"),
-            format!("select '{first}'::{ty}::{ty}(0)"),
             format!("insert into t values ('{first}')"),
             format!("insert into t select '{first}'::{ty}"),
+            format!("insert into t select '{first}'::{ty}::{ty}(0)"),
         ] {
-            let e = rows(&s, &sql).unwrap_err();
-            assert_eq!(e.code, "SNOWMOCK-0001", "{sql}: {}", e.message);
-            assert!(e.message.contains("1677-09-21"), "{sql}: {}", e.message);
+            rows(&s, &sql).unwrap();
         }
-        for kept in [
-            format!("select '{first}'::{ty}(9)::varchar"),
-            format!("select '{first}'::{ty}(1)::varchar"),
-        ] {
-            let got = rows(&s, &kept).unwrap();
-            assert!(got[0].starts_with("1677-09-21 00:12:43.200"), "{got:?}");
-        }
+        let cut = rows(
+            &s,
+            "select distinct to_char(a, 'YYYY-MM-DD HH24:MI:SS.FF9') from t",
+        );
+        assert_eq!(cut.unwrap(), ["1677-09-21 00:12:43.000000000"], "{ty}");
+        let kept = rows(&s, &format!("select '{first}'::{ty}(1)::varchar")).unwrap();
+        assert!(kept[0].starts_with("1677-09-21 00:12:43.200"), "{kept:?}");
     }
-    let sql = format!("select try_cast('{first}' as timestamp_tz(0))");
-    assert_eq!(rows(&s, &sql).unwrap(), ["NULL"]);
-    // A row that another condition leaves out doesn't fail.
-    rows(&s, "create table w (i int, a timestamp_ntz)").unwrap();
-    let sql = format!("insert into w values (1, '{first}'), (2, '2020-01-01')");
-    rows(&s, &sql).unwrap();
-    let cut = "a::timestamp_ntz(0) = '2020-01-01'";
-    for sql in [
-        format!("select i from w where i = 2 and {cut}"),
-        format!("select i from w where {cut} and i = 2"),
-        format!("select i from w where a > '1800-01-01' and {cut}"),
-        format!("select i from (select * from w where i = 2) where {cut}"),
-        format!(
-            "select i from w where i = 2 and {}",
-            cut.replace("ntz", "ltz")
-        ),
-    ] {
-        let got = rows(&s, &sql);
-        assert!(matches!(&got, Ok(rows) if *rows == ["2"]), "{sql}: {got:?}");
-    }
-    rows(&s, &format!("delete from w where i = 2 and {cut}")).unwrap();
-    assert_eq!(rows(&s, "select i from w").unwrap(), ["1"]);
 }
 
-/// The instant of the wall clock is past the range, the wall clock there is not.
+/// The instant of the wall clock is past the end of 64 bits, and the wall clock there
+/// can be too.
 #[test]
 fn a_time_zone_is_converted_near_the_end_of_the_range() {
     let s = session();
@@ -1357,6 +1380,7 @@ fn a_time_zone_is_converted_near_the_end_of_the_range() {
     let sql =
         format!("select convert_timezone({zones}, '2262-04-11 23:00:00'::timestamp_ntz)::varchar");
     assert_eq!(rows(&s, &sql).unwrap(), ["2262-04-11 22:00:00.000"]);
-    let sql = "select convert_timezone('UTC', 'Asia/Tokyo', '2262-04-11 23:00:00'::timestamp_ntz)";
-    assert_eq!(rows(&s, sql).unwrap_err().code, "SNOWMOCK-0001");
+    let sql = "select convert_timezone('UTC', 'Asia/Tokyo', \
+               '2262-04-11 23:00:00'::timestamp_ntz)::varchar";
+    assert_eq!(rows(&s, sql).unwrap(), ["2262-04-12 08:00:00.000"]);
 }

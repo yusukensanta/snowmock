@@ -238,8 +238,40 @@ fn offset(instant: i128, tz: Tz) -> Option<i128> {
     if !HAS_WALL_CLOCK.contains(&secs) {
         return None;
     }
-    let wall = as_datetime_with_timezone::<TimestampSecondType>(secs, tz)?.naive_local();
-    Some(i128::from(wall.and_utc().timestamp() - secs) * 1_000_000_000)
+    let ahead = |secs: i64| {
+        let wall = as_datetime_with_timezone::<TimestampSecondType>(secs, tz)?.naive_local();
+        Some(wall.and_utc().timestamp() - secs)
+    };
+    let found = match secs {
+        AFTER_ZONES.. if ahead(IN_JANUARY)? == ahead(IN_JULY)? => ahead(IN_JULY)?,
+        AFTER_ZONES.. => ahead(same_time_of_year(secs))?,
+        _ => ahead(secs)?,
+    };
+    Some(i128::from(found) * 1_000_000_000)
+}
+
+/// 2100 begins, in seconds from 1970. The changes to summer time and back are only known
+/// until then.
+const AFTER_ZONES: i64 = 4_102_444_800;
+
+/// Days in January and in July 2099: a zone has the same offset on both unless it has
+/// summer time in the end. `Africa/Casablanca` has none after 2087.
+const IN_JANUARY: i64 = AFTER_ZONES - 350 * 86_400;
+const IN_JULY: i64 = AFTER_ZONES - 170 * 86_400;
+
+/// `secs`, a time after 2099, in the last year before 2100 that has the same days on
+/// the same weekdays. Summer time goes by these, and Snowflake has it in every year
+/// (recorded 2026-12-28).
+fn same_time_of_year(secs: i64) -> i64 {
+    let first_day = |year| days_from_civil(year, 1, 1);
+    let year = civil_from_days(secs.div_euclid(86_400)).0;
+    let kind = |year| {
+        let first = first_day(year);
+        (first.rem_euclid(7), first_day(year + 1) - first)
+    };
+    // These 28 years have each kind of year.
+    let like = (2072..2100).rev().find(|&like| kind(like) == kind(year));
+    secs - (first_day(year) - first_day(like.unwrap_or(2099))) * 86_400
 }
 
 /// The wall-clock time of an instant, as nanoseconds since the epoch in `tz`
@@ -755,9 +787,45 @@ mod tests {
         format!("snowmock_timestamp_scale(CAST('{utc}' AS TIMESTAMP), 9, true)")
     }
 
+    /// The zones' changes are known until 2099 (recorded 2026-12-28).
     #[test]
-    fn a_result_past_the_range_fails_instead_of_being_null() {
-        // Snowflake gives 1677-01-01, which nanoseconds can't hold.
+    fn summer_time_goes_on_after_2099() {
+        let hours = |zone: &str, at: &str| {
+            let zone: Tz = zone.parse().unwrap();
+            offset(nanos(at), zone).unwrap() / 3_600_000_000_000
+        };
+        for (zone, at, want) in [
+            ("America/Los_Angeles", "2099-07-01 12:00:00", -7),
+            ("America/Los_Angeles", "2101-07-01 12:00:00", -7),
+            ("America/Los_Angeles", "2300-12-01 12:00:00", -8),
+            ("America/Los_Angeles", "9999-07-01 12:00:00", -7),
+            ("Europe/Berlin", "5000-07-01 12:00:00", 2),
+            ("Europe/Berlin", "5000-01-01 12:00:00", 1),
+            ("Australia/Sydney", "5000-01-01 12:00:00", 11),
+            ("Asia/Tokyo", "5000-07-01 12:00:00", 9),
+            // The second Sunday in March and the first in November, 2100 and 2104.
+            ("America/Los_Angeles", "2100-03-14 09:59:59", -8),
+            ("America/Los_Angeles", "2100-03-14 10:00:00", -7),
+            ("America/Los_Angeles", "2100-11-07 08:59:59", -7),
+            ("America/Los_Angeles", "2100-11-07 09:00:00", -8),
+            ("America/Los_Angeles", "2104-03-09 10:00:00", -7),
+            ("Africa/Casablanca", "2130-07-01 12:00:00", 1),
+        ] {
+            assert_eq!(hours(zone, at), want, "{zone} {at}");
+        }
+        // The calendar repeats after 400 years.
+        for zone in ["America/New_York", "Pacific/Chatham", "Asia/Kolkata"] {
+            let zone: Tz = zone.parse().unwrap();
+            for day in 0..800 {
+                let at = nanos("2058-01-01 00:00:00") + i128::from(DAY) * day;
+                let later = at + i128::from(DAY) * 146_097;
+                assert_eq!(offset(at, zone), offset(later, zone), "{zone:?} {day}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_result_can_need_more_than_64_bits() {
         let ntz = "CAST('1677-10-01 00:00:00' AS TIMESTAMP)";
         for expr in [
             format!("date_trunc('year', {ntz})"),
@@ -766,9 +834,10 @@ mod tests {
             format!("coalesce(date_trunc('year', {ntz}), {ntz})"),
             format!("trunc({}, 'year')", ltz_at("1677-10-01 00:00:00")),
         ] {
-            let err = run("UTC", &expr).unwrap_err();
-            assert_eq!(err.0, "SNOWMOCK-0001", "{expr}: {err:?}");
-            assert!(err.1.contains("out of range after truncating"), "{err:?}");
+            let first = nanos("1677-01-01 00:00:00");
+            let got = run("UTC", &expr).unwrap().0;
+            let want = [Value::TimestampNtz(first), Value::TimestampLtz(first)];
+            assert!(want.contains(&got), "{expr}: {got:?}");
         }
         for expr in [
             "date_trunc('year', CAST(NULL AS TIMESTAMP))",

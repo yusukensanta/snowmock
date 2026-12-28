@@ -1,6 +1,6 @@
 # ADR 0016: Timestamps are 16 bytes of nanoseconds, so that every year fits
 
-Status: accepted (2026-12-27); steps 1 to 5 are done, and of step 6 the types in the engine, still with the old range (#973)
+Status: accepted (2026-12-27); steps 1 to 6 are done (#973)
 
 ## Context
 
@@ -108,7 +108,7 @@ Less has to change than the counts suggest. The arithmetic on dates, zones and f
 - **In a file** a column whose values all fit 64 bits is written as it is today, and a scan widens it. Only a partition with a far value has the wide column. Widening takes about 13 ms for a million rows, and checking and narrowing 14 to 22.
 - **In a `VARIANT`** the words stay as they are (`@n<nanoseconds>`), and the number may be longer.
 - **To the drivers** nothing changes: the protocol already writes seconds and nine digits from 128 bits.
-- **The range** is Snowflake's: strings of the years 0 to 9999, and results beyond that. The type itself has no limit that matters.
+- **The range** is Snowflake's: strings of the years 0 to 9999, and results beyond that. The type itself has no limit that matters; the calendar of the zones ends in the year 262142, so results end about 246,000 years from 1970.
 
 Speed is not a goal of snowmock, and the losses are small in absolute terms: the worst is `MIN` and `MAX` by group, five times slower at 0.2 seconds for a million rows.
 
@@ -124,6 +124,16 @@ Tried with the prototype and a binary of main (its version is still 0.14.13; 0.1
 | Main reads other columns of that table, counts it, inserts into it or drops it | works |
 
 So no conversion is needed, and going back to an older version loses only the columns that have far values, and `UPDATE`, `DELETE` and `MERGE` of their tables, until the values are gone. The older version itself can only truncate the table or drop it or the column. The bounds in the catalog are text and stay the same. A bound that an older version can't read counts as unknown, which keeps the partition. A far timestamp in a `VARIANT` is, from reading the code, an error in an older version; that wasn't tried.
+
+**With releases** (step 6, 2026-12-28): `scripts/stored-format/try_old_versions.py` makes tables with the new version, runs 13 queries and 12 statements that write on a copy with an older one, and has the new version check what is left. It should run again for every change of the stored format:
+
+```sh
+cargo build -p snowmock-server
+cd clients/python && uv sync --locked
+uv run python ../../scripts/stored-format/try_old_versions.py ../../target/debug/snowmock <old snowmock> …
+```
+
+v0.17.0 and v0.18.0 gave no wrong value and damaged no table. Where a partition has a far value, a query of that column, `UPDATE`, `DELETE` and `MERGE` fail; `INSERT`, `TRUNCATE`, `DROP`, `CLONE`, adding and dropping a column, `COUNT(*)` and the other columns work. After the new version deleted the far values, everything works.
 
 ### The main risk
 
@@ -170,7 +180,5 @@ Work can stop after step 5 with nothing lost. Until step 6 far values fail as th
 ## Not tried
 
 - `TIMESTAMP_LTZ` and `TIMESTAMP_TZ` in the prototype: only the engine's speed with 17 bytes was measured.
-- That a filter skips partitions by the bounds of a wide column. The prototype gave the right rows, but how many partitions it read wasn't looked at.
 - The Go, Java, JavaScript and .NET drivers with far values. The format is the one that Snowflake sends, and Python reads it.
-- `UPDATE` and `DELETE` by an older version on a table with a wide column.
 - The existing test suite against the prototype, which would fail wherever a function isn't adapted.

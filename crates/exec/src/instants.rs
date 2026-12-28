@@ -12,7 +12,7 @@
 //! more byte, always 0, which makes it another type. Only this module knows that: all
 //! others ask here for a type and read and build their columns here.
 //!
-//! The range is still the one of 64 bits.
+//! The range is that of the calendar ([`LAST_DAY`]).
 
 use std::sync::Arc;
 
@@ -185,14 +185,21 @@ pub(crate) fn at_offset(instant: i128, minutes: i16) -> i128 {
 
 // The checks of the range are `held`, `fits` and `clamped` only.
 
+/// How many days a timestamp can be before or after 1970: about 246,000 years. The
+/// calendar that the zones are computed with ends a little later, in the year 262142.
+pub(crate) const LAST_DAY: i64 = 90_000_000;
+
+/// The end of the range, in nanoseconds.
+const LAST: i128 = LAST_DAY as i128 * 1440 * MINUTE;
+
 /// Whether a timestamp can have this value.
 pub(crate) fn fits(value: i128) -> bool {
-    i64::try_from(value).is_ok()
+    (-LAST..=LAST).contains(&value)
 }
 
 /// A value, or the nearest one that a timestamp can have.
 pub(crate) fn clamped(value: i128) -> i128 {
-    value.clamp(i64::MIN.into(), i64::MAX.into())
+    value.clamp(-LAST, LAST)
 }
 
 /// The value, or the error `far` for one that no timestamp can have.
@@ -305,7 +312,9 @@ mod tests {
 
     #[test]
     fn a_value_past_the_ends_is_the_error_of_the_caller() {
-        for value in [i128::from(i64::MAX) + 1, i128::from(i64::MIN) - 1] {
+        assert!(fits(LAST) && fits(-LAST));
+        assert_eq!([clamped(LAST + 1), clamped(-LAST - 1)], [LAST, -LAST]);
+        for value in [LAST + 1, -LAST - 1] {
             let one = |v| std::iter::once(Ok(Some(v)));
             for made in [
                 column(false, one(value), far),
@@ -333,7 +342,7 @@ mod tests {
         assert_eq!(cut(v, 9), v);
         // Before 1970 the cut still goes to the earlier instant.
         assert_eq!(cut(-1, 0), -1_000_000_000);
-        // At the first instant there is no earlier one to go to.
+        // Also from the first instant that 64 bits have.
         let first = [Some(i64::MIN.into())];
         for made in [
             column(false, first.into_iter().map(Ok), far).unwrap(),
@@ -342,8 +351,12 @@ mod tests {
         ] {
             let same = cut_column(&made, 9).unwrap();
             assert_eq!(&same, &made);
-            let error = cut_column(&made, 3).unwrap_err().to_string();
-            assert!(error.contains("1677-09-21"), "{error}");
+            let earlier = cut_column(&made, 3).unwrap();
+            let earlier = match Stamp::of(earlier.data_type()) {
+                Some(Stamp::Tz) => zoned_value(&earlier, 0).unwrap().map(|(at, _)| at),
+                _ => value(&earlier, 0).unwrap(),
+            };
+            assert_eq!(earlier, Some(-9_223_372_036_855_000_000));
         }
     }
 }

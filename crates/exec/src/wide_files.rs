@@ -1,14 +1,11 @@
 //! The timestamp columns of a partition's file.
 //!
 //! A file counts a timestamp in nanoseconds of 64 bits, which end in 2262, as every
-//! version has written it. One with a value beyond them is to have the whole column as
-//! the engine holds it instead, in bytes ([`crate::instants`], ADR 0016). A version that
-//! does may be tried and left again, so this one reads its files, as far as its
-//! timestamps can have their values. The last byte of a `TIMESTAMP_LTZ`, and of the
-//! instant of a `TIMESTAMP_TZ`, is 0. Another one would be of a format that this version
-//! doesn't know, and is refused.
-//!
-//! Nothing writes such a file yet: [`stored`] gives a file what it always had.
+//! version has written it. A column with a value beyond them is in the file as the
+//! engine holds it instead, in bytes ([`crate::instants`], ADR 0016), and only that
+//! column of only that partition ([`Form`]): an older version reads all the others. The
+//! last byte of a `TIMESTAMP_LTZ`, and of the instant of a `TIMESTAMP_TZ`, is 0. Another
+//! one would be of a format that this version doesn't know, and is refused.
 
 use std::sync::Arc;
 
@@ -20,9 +17,11 @@ use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result};
 use snowmock_core::{SfError, SfResult};
 
-use crate::engine_error;
+use snowmock_storage::FileForm;
+
 use crate::instants::{self, Stamp, ltz_type, ntz_type};
-use crate::ltz::overflow;
+use crate::ltz::{overflow, wide};
+use crate::{as_text, engine_error};
 
 /// `stored`, a column of a file, as the type `to` of the table's column, if both are the
 /// same type of timestamp. A value out of range is an error.
@@ -91,12 +90,29 @@ fn nanos(stored: &ArrayRef, ltz: bool) -> Result<Option<Nanos<'_>>> {
     }
 }
 
-/// `batch` as a partition's file has it.
-pub(crate) fn stored(batch: &RecordBatch) -> SfResult<RecordBatch> {
-    narrow(batch).map_err(|e| engine_error(&e))
+/// How a partition's file has its timestamps.
+pub(crate) struct Form;
+
+impl FileForm for Form {
+    fn stored(&self, rows: &RecordBatch) -> SfResult<RecordBatch> {
+        narrow(rows).map_err(|e| engine_error(&e))
+    }
+
+    /// The text that Arrow gives a timestamp of 64 bits. An older version, and the
+    /// pruner here, can't read one beyond them, and keep the partition.
+    fn bound(&self, column: &ArrayRef, at: usize) -> Option<String> {
+        let zone = match Stamp::of(column.data_type())? {
+            Stamp::Ntz => "",
+            Stamp::Ltz => "Z",
+            Stamp::Tz => return None,
+        };
+        let value = instants::value(column, at).ok()??;
+        Some(format!("{}{zone}", as_text::exact_timestamp(value)))
+    }
 }
 
-/// `batch` with its timestamps in 64 bits.
+/// `batch`, the rows of one partition, with each of its timestamp columns in 64 bits if
+/// all of its values fit there.
 fn narrow(batch: &RecordBatch) -> Result<RecordBatch> {
     let schema = batch.schema();
     let mut fields = Vec::with_capacity(schema.fields().len());
@@ -104,6 +120,7 @@ fn narrow(batch: &RecordBatch) -> Result<RecordBatch> {
     for (field, column) in schema.fields().iter().zip(batch.columns()) {
         let column = match Stamp::of(column.data_type()) {
             None => Arc::clone(column),
+            Some(stamp) if !in_64_bits(column, stamp)? => whole(column, stamp)?,
             Some(Stamp::Ntz) => counted(instants::values(column)?, false)?,
             Some(Stamp::Ltz) => counted(instants::values(column)?, true)?,
             Some(Stamp::Tz) => {
@@ -133,6 +150,27 @@ fn narrow(batch: &RecordBatch) -> Result<RecordBatch> {
     )?)
 }
 
+/// Whether each value of `column` is one of 64 bits.
+fn in_64_bits(column: &ArrayRef, stamp: Stamp) -> Result<bool> {
+    let fits = |at: Option<i128>| at.is_none_or(|at| i64::try_from(at).is_ok());
+    Ok(match stamp {
+        Stamp::Tz => instants::zoned(column)?.all(|value| fits(value.map(|(at, _)| at))),
+        _ => instants::values(column)?.all(fits),
+    })
+}
+
+/// `column` as the engine holds it, without what a NULL has in its bytes.
+fn whole(column: &ArrayRef, stamp: Stamp) -> Result<ArrayRef> {
+    match stamp {
+        Stamp::Tz => instants::zoned_column(instants::zoned(column)?.map(Ok), overflow),
+        _ => instants::column(
+            stamp == Stamp::Ltz,
+            instants::values(column)?.map(Ok),
+            overflow,
+        ),
+    }
+}
+
 /// `value`, a `TIMESTAMP_NTZ` or `TIMESTAMP_LTZ`, as the engine's own timestamp.
 pub(crate) fn counted_value(value: &ScalarValue) -> Result<ScalarValue> {
     let array = value.to_array()?;
@@ -142,7 +180,7 @@ pub(crate) fn counted_value(value: &ScalarValue) -> Result<ScalarValue> {
 
 /// `values` as the engine's own timestamps, of the zone UTC if `ltz`.
 fn counted(values: impl Iterator<Item = Option<i128>>, ltz: bool) -> Result<ArrayRef> {
-    let out = instants::to_engine(values.map(Ok), overflow)?;
+    let out = instants::to_engine(values.map(Ok), || wide("where 64 bits are needed"))?;
     if !ltz {
         return Ok(out);
     }
@@ -235,78 +273,148 @@ mod tests {
         RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap()
     }
 
+    fn wide(ty: &DataType) -> bool {
+        match ty {
+            DataType::Struct(parts) => wide(parts[0].data_type()),
+            ty => matches!(ty, DataType::FixedSizeBinary(_)),
+        }
+    }
+
+    /// Only the partitions, and there only the columns, that have a far value.
     #[test]
-    fn a_wide_column_is_read_until_a_value_does_not_fit() {
-        let store = PartitionStore::in_memory();
-        let near = [Some(-1), None, Some(1_704_164_645_987_654_321)];
-        let far = [Some(5), Some(FAR)];
+    fn a_column_is_wide_where_a_value_needs_it() {
+        let store = PartitionStore::in_memory().with_rows_per_partition(2);
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let mut written = runtime.block_on(store.write(&partition(1, &near))).unwrap();
-        let near_only = written.clone();
-        written.extend(runtime.block_on(store.write(&partition(4, &far))).unwrap());
-        let engine = Engine::new(store);
-        let query = |sql: &str, partitions: &[_]| {
-            let mut input = table(partitions);
-            input.columns = columns();
-            engine.query(&sql.replace("{t}", r#""DB"."S"."T""#), vec![input], T0)
+        let near = [Some(1), Some(2)];
+        let far = [Some(5), Some(FAR)];
+        // Two partitions of one write.
+        let both = partition(1, &[near, far].concat());
+        let mut columns = both.columns().to_vec();
+        columns[2] = bytes(&[Some(1), None, Some(2), Some(i64::MAX.into())], LTZ);
+        let both = RecordBatch::try_new(both.schema(), columns).unwrap();
+        let written = runtime.block_on(store.write_as(&both, &Form)).unwrap();
+        let types = |at: usize| -> Vec<bool> {
+            let file = runtime.block_on(store.read(&written[at].path)).unwrap();
+            let fields = file[0].schema();
+            fields
+                .fields()
+                .iter()
+                .map(|f| wide(f.data_type()))
+                .collect()
         };
-
-        let all = r#"select "N", "L", "Z" from {t} order by "ID""#;
-        let rows = query(all, &near_only).unwrap().rows;
-        let want = near.map(|value| match value {
-            Some(nanos) => vec![
-                Value::TimestampNtz(nanos),
-                Value::TimestampLtz(nanos),
-                Value::TimestampTz {
-                    nanos,
-                    offset_minutes: 60,
-                },
-            ],
-            None => vec![Value::Null; 3],
-        });
-        assert_eq!(rows, want);
-
-        // Whatever bounds are kept of such a column, they skip no partition with a far
-        // value: those of today are its bytes, and later ones may be its text.
-        let mut as_text = written.clone();
-        for column in as_text
-            .iter_mut()
-            .skip(near_only.len())
-            .flat_map(|p| &mut p.columns)
-        {
-            if column.name != "ID" {
-                column.min = Some("1970-01-01T00:00:00.000000005".into());
-                column.max = Some("9999-12-31T00:00:00".into());
-            }
-        }
-        for (column, written) in ["N", "L", "Z"]
-            .into_iter()
-            .flat_map(|column| [(column, &written), (column, &as_text)])
-        {
-            for sql in [
-                format!(r#"select "{column}" from {{t}}"#),
-                format!(r#"select 1 from {{t}} where "{column}" > '2100-01-01'::timestamp"#),
-            ] {
-                let error = query(&sql, written).unwrap_err();
-                assert_eq!(error.code, "SNOWMOCK-0001", "{sql}: {}", error.message);
-                assert!(
-                    error.message.contains("outside 1677-09-21 to 2262-04-11"),
-                    "{sql}: {}",
-                    error.message
-                );
-            }
-        }
-        // The other columns of its rows are read, and it is counted.
-        let rows = query(r#"select "ID" from {t} where "ID" >= 4"#, &written);
-        assert_eq!(rows.unwrap().rows.len(), 2);
-        let count = query("select count(*) from {t}", &written).unwrap();
+        assert_eq!(types(0), [false; 4]);
+        assert_eq!(types(1), [false, true, false, true]);
+        // The bounds are the timestamps' text in both forms.
+        let bounds = |at: usize, column: usize| {
+            let column = &written[at].columns[column];
+            (column.min.clone().unwrap(), column.max.clone().unwrap())
+        };
+        let nanos = |n: i32| format!("1970-01-01T00:00:00.00000000{n}");
+        assert_eq!(bounds(0, 1), (nanos(1), nanos(2)));
+        assert_eq!(bounds(1, 1), (nanos(5), "9999-12-31T00:00:00".into()));
+        let ltz = (nanos(2) + "Z", "2262-04-11T23:47:16.854775807Z".into());
+        assert_eq!(bounds(1, 2), ltz);
         assert_eq!(
-            count.rows,
-            [[Value::Number {
-                unscaled: 5,
-                scale: 0
-            }]]
+            bounds(1, 3),
+            (nanos(5) + "Z", "9999-12-31T00:00:00Z".into())
         );
+    }
+
+    /// A comparison with a constant.
+    type Test = fn(&i128, &i128) -> bool;
+
+    /// A filter skips no partition that has a row for it, whatever the partitions have:
+    /// each filter gives the rows that it gives where nothing can be skipped.
+    #[test]
+    fn no_partition_with_a_far_value_is_skipped_wrongly() {
+        const PAST: i128 = -62_135_596_800_000_000_000;
+        const DAY: i128 = 86_400_000_000_000;
+        let near = 19_800 * DAY;
+        let store = PartitionStore::in_memory();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let parts: [&[Option<i128>]; 8] = [
+            &[Some(near), Some(near + DAY)],
+            &[Some(near), Some(FAR)],
+            &[Some(PAST), Some(near)],
+            &[Some(PAST), None, Some(FAR)],
+            &[Some(FAR), Some(FAR - DAY)],
+            &[Some(PAST), Some(PAST + DAY)],
+            &[None, None],
+            &[Some(i64::MAX.into()), Some(i64::MIN.into())],
+        ];
+        let (mut written, mut all) = (Vec::new(), Vec::<Option<i128>>::new());
+        for values in parts {
+            let rows = partition(i64::try_from(all.len()).unwrap(), values);
+            written.extend(runtime.block_on(store.write_as(&rows, &Form)).unwrap());
+            all.extend(values);
+        }
+        let engine = Engine::new(store);
+        let ids = |sql: &str| -> (Vec<Vec<Value>>, u64) {
+            let mut input = table(&written);
+            input.columns = columns();
+            let sql = sql.replace("{t}", r#""DB"."S"."T""#);
+            let result = engine.query(&sql, vec![input], T0);
+            let result = result.unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+            (result.rows, result.scan.partitions_scanned)
+        };
+        let mut fewest = u64::MAX;
+        for column in ["N", "L", "Z"] {
+            let ty = match column {
+                "N" => "timestamp",
+                "L" => "timestamp_ltz",
+                _ => "timestamp_tz",
+            };
+            let constants = [
+                ("0001-01-01", PAST),
+                ("1500-01-01", -14_831_769_600_000_000_000),
+                ("2024-03-18", near),
+                ("2100-01-01", 4_102_444_800_000_000_000),
+                ("9999-12-30", FAR - DAY),
+                ("9999-12-31", FAR),
+            ];
+            for (text, at) in constants {
+                let text = match ty {
+                    "timestamp" => format!("cast('{text}' as timestamp)"),
+                    "timestamp_ltz" => format!("snowmock_to_ltz('{text}')"),
+                    _ => format!("snowmock_timestamp_tz('{text}', 9, false)"),
+                };
+                let tests: [(&str, Test); 6] = [
+                    ("=", i128::eq),
+                    ("<", i128::lt),
+                    ("<=", i128::le),
+                    (">", i128::gt),
+                    (">=", i128::ge),
+                    ("<>", i128::ne),
+                ];
+                for (op, holds) in tests {
+                    let sql = format!(
+                        r#"select "ID" from {{t}} where "{column}" {op} {text} order by "ID""#
+                    );
+                    let (rows, scanned) = ids(&sql);
+                    let want = all.iter().enumerate();
+                    let want: Vec<_> = want
+                        .filter(|(_, value)| value.is_some_and(|value| holds(&value, &at)))
+                        .map(|(id, _)| {
+                            vec![Value::Number {
+                                unscaled: i128::try_from(id).unwrap(),
+                                scale: 0,
+                            }]
+                        })
+                        .collect();
+                    assert_eq!(rows, want, "{sql}");
+                    fewest = fewest.min(scanned);
+                }
+            }
+            let sql = format!(r#"select count(*) from {{t}} where "{column}" is null"#);
+            let (rows, _) = ids(&sql);
+            let three = Value::Number {
+                unscaled: 3,
+                scale: 0,
+            };
+            assert_eq!(rows, [[three]], "{sql}");
+        }
+        // It does skip some.
+        assert!(fewest < 8, "{fewest}");
     }
 
     /// What a file has is what every version before wrote.
@@ -314,7 +422,7 @@ mod tests {
     fn a_partition_has_its_timestamps_in_64_bits() {
         let values = [Some(-1), None, Some(i64::MAX.into())];
         let batch = partition(1, &values);
-        let file = stored(&batch).unwrap();
+        let file = Form.stored(&batch).unwrap();
         let numbers = vec![Some(-1), None, Some(i64::MAX)];
         let ntz = TimestampNanosecondArray::from(numbers);
         let ltz = ntz.clone().with_timezone("UTC");
@@ -338,7 +446,10 @@ mod tests {
             assert_eq!(read.to_data().nulls(), column.to_data().nulls());
         }
         // One without rows keeps its columns.
-        assert_eq!(stored(&batch.slice(0, 0)).unwrap().schema(), file.schema());
+        assert_eq!(
+            Form.stored(&batch.slice(0, 0)).unwrap().schema(),
+            file.schema()
+        );
     }
 
     #[test]
