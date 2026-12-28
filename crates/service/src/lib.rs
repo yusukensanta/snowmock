@@ -10,6 +10,8 @@
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod as_text_tests;
+#[cfg(test)]
+mod cancel_tests;
 mod catalog_exec;
 mod clone_exec;
 mod constraints;
@@ -58,6 +60,7 @@ mod info_schema;
 mod pivot_tests;
 mod queue;
 mod results;
+mod running;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod sample_tests;
@@ -93,6 +96,7 @@ use snowmock_sql::{
 
 use gate::{Lane, Turn};
 pub use queue::Queued;
+pub use running::Admitted;
 
 pub use snowmock_exec::ScanStats;
 pub use snowmock_sql::redact_for_log;
@@ -190,6 +194,12 @@ struct Session {
     txn: txn::Transaction,
     /// Whether it can still run statements.
     life: Life,
+    /// The token of the request that runs.
+    running: snowmock_core::Cancel,
+    /// Whether this is the session of a function, which runs inside a statement.
+    part_of_a_statement: bool,
+    /// The query id of that request, until a statement takes it.
+    next_id: Option<String>,
     /// The session's own tables, stages and file formats.
     temporary: temporary::Temporary,
 }
@@ -224,6 +234,7 @@ pub enum QueryStatus {
 /// A session and what is known of it without waiting for its statement.
 #[derive(Debug)]
 struct OpenSession {
+    id: u64,
     /// Its user, who may ask how the statements of another session ended.
     user: String,
     /// How its statements ended, to be read while one runs.
@@ -235,6 +246,16 @@ struct OpenSession {
 }
 
 impl Session {
+    /// Fails when the request was cancelled. What the statements before this one have
+    /// changed stays, so from here on it can be cancelled again. A function runs inside a
+    /// statement, so it leaves that as it was.
+    fn between_statements(&self) -> SfResult<()> {
+        if !self.part_of_a_statement {
+            self.running.next_statement();
+        }
+        self.running.check()
+    }
+
     /// The effective `TIMEZONE`: the value set for the session, or the default.
     /// User and account levels are not consulted: the logged-in user is not a
     /// catalog object, and `ALTER ACCOUNT SET` is not supported.
@@ -837,6 +858,7 @@ pub struct Service {
     results: results::Kept,
     large: Lane,
     queue: queue::Queue,
+    running: running::Running,
 }
 
 impl Service {
@@ -902,6 +924,7 @@ impl Service {
             results: results::Kept::default(),
             large: Lane::default(),
             queue: queue::Queue::default(),
+            running: running::Running::default(),
         }
     }
 
@@ -956,6 +979,9 @@ impl Service {
             schema,
         };
         let session = Session {
+            running: snowmock_core::Cancel::default(),
+            part_of_a_statement: false,
+            next_id: None,
             id: self.next_session_id.fetch_add(1, Ordering::Relaxed),
             account: Ident::normalize(creds.account.as_deref().unwrap_or("SNOWMOCK"))
                 .as_str()
@@ -999,6 +1025,7 @@ impl Service {
             .insert(
                 outcome.session_token.clone(),
                 Arc::new(OpenSession {
+                    id: session.id,
                     user: session.user.clone(),
                     statuses: Arc::clone(&session.statuses),
                     last_seen: Mutex::new(self.clock.now()),
@@ -1240,12 +1267,39 @@ impl Service {
         describe_only: bool,
         parameters: &[(String, String)],
     ) -> Result<QueryOutcome, QueryError> {
+        let admitted = self.admit(token, None)?;
+        self.execute_admitted(
+            &admitted,
+            token,
+            sql,
+            binds,
+            staged_at,
+            describe_only,
+            parameters,
+        )
+    }
+
+    /// [`Self::execute_request`] for a request that [`Self::admit`] has made known.
+    ///
+    /// # Errors
+    /// As that, and `000604` when the request was cancelled before it changed anything.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_admitted(
+        &self,
+        admitted: &Admitted,
+        token: &str,
+        sql: &str,
+        binds: &BTreeMap<usize, Bind>,
+        staged_at: Option<&str>,
+        describe_only: bool,
+        parameters: &[(String, String)],
+    ) -> Result<QueryOutcome, QueryError> {
         let mode = if describe_only {
             Mode::Describe
         } else {
             Mode::Execute
         };
-        self.run_with(token, sql, binds, staged_at, mode, parameters)
+        self.run_with(admitted, token, sql, binds, staged_at, mode, parameters)
     }
 
     fn run(
@@ -1256,11 +1310,14 @@ impl Service {
         staged_at: Option<&str>,
         mode: Mode,
     ) -> Result<QueryOutcome, QueryError> {
-        self.run_with(token, sql, binds, staged_at, mode, &[])
+        let admitted = self.admit(token, None)?;
+        self.run_with(&admitted, token, sql, binds, staged_at, mode, &[])
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_with(
         &self,
+        admitted: &Admitted,
         token: &str,
         sql: &str,
         binds: &BTreeMap<usize, Bind>,
@@ -1269,8 +1326,12 @@ impl Service {
         parameters: &[(String, String)],
     ) -> Result<QueryOutcome, QueryError> {
         let open = self.session(token)?;
-        let session = futures::executor::block_on(tokio::task::unconstrained(queue::lock(&open)))?;
-        self.run_locked(session, None, sql, binds, staged_at, mode, parameters)
+        let session = queue::unless_cancelled(&admitted.cancel, queue::lock(&open))
+            .and_then(|locked| locked)
+            .map_err(|error| admitted.failed(error))?;
+        self.run_locked(
+            admitted, session, None, sql, binds, staged_at, mode, parameters,
+        )
     }
 
     /// [`Self::execute_request`] for a request that has waited ([`Self::queue`]). Nothing
@@ -1293,16 +1354,17 @@ impl Service {
         } else {
             Mode::Execute
         };
-        let mut queued = queued;
-        let turn = queued.turn.take();
         // Its thread is given back when the statement has ended.
-        let (session, _thread) = queued.into_session();
-        self.run_locked(session, turn, sql, binds, staged_at, mode, parameters)
+        let (admitted, session, turn, _thread) = queued.into_parts();
+        self.run_locked(
+            &admitted, session, turn, sql, binds, staged_at, mode, parameters,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn run_locked(
         &self,
+        admitted: &Admitted,
         mut session: tokio::sync::OwnedMutexGuard<Session>,
         turn: Option<Turn<'static>>,
         sql: &str,
@@ -1312,18 +1374,29 @@ impl Service {
         parameters: &[(String, String)],
     ) -> Result<QueryOutcome, QueryError> {
         let session = &mut *session;
+        session.running = admitted.cancel.clone();
+        session.next_id = Some(admitted.query_id.clone());
         // Until the end, so that a panic leaves it so.
         session.life = Life::Broken;
-        let done = session
-            .override_parameters(parameters)
+        let done = admitted
+            .cancel
+            .check()
+            .and_then(|()| session.override_parameters(parameters))
             .map_err(|error| self.failed_early(session, error, mode))
             .and_then(|()| {
                 let done = self.run_in(session, turn, sql, binds, staged_at, mode);
                 session.restore_parameters();
                 done
             });
+        session.next_id = None;
         session.life = Life::Open;
-        done
+        done.map_err(|mut failed| {
+            // However a block or a wait worded it.
+            if admitted.cancel.stopped() {
+                failed.error = snowmock_core::cancel::cancelled();
+            }
+            failed
+        })
     }
 
     /// Whether a request is large before it starts, so that it waits for its turn without
@@ -1365,6 +1438,10 @@ impl Service {
         staged_at: Option<&str>,
         mode: Mode,
     ) -> Result<QueryOutcome, QueryError> {
+        let _current = session.running.enter();
+        session
+            .between_statements()
+            .map_err(|error| self.failed_early(session, error, mode))?;
         // The secrets of a stage go before anything reads the text, so that nothing
         // can keep or repeat them (ADR 0017).
         let clean = self.redacted(sql);
@@ -1373,7 +1450,11 @@ impl Service {
         // The session first: a statement that waits for the one before it in its session
         // must not take a turn that others could use.
         let turn = match turn {
-            None if staged_at.is_some() => Some(self.large.enter()),
+            None if staged_at.is_some() => Some(
+                self.large
+                    .enter()
+                    .map_err(|error| self.failed_early(session, error, mode))?,
+            ),
             turn => turn,
         };
         let staged = staged_at
@@ -1428,11 +1509,18 @@ impl Service {
         };
         let is_large = turn.is_some() || is_large_bound(binds) || is_large(sql);
         let turn = match turn {
-            None if is_large => Some(self.large.enter()),
+            None if is_large => Some(
+                self.large
+                    .enter()
+                    .map_err(|error| self.failed_early(session, error, mode))?,
+            ),
             turn => turn,
         };
         session.statement = context::statement_text(sql).to_string();
+        let cancel = session.running.clone();
         let run = || {
+            // A large statement has a thread of its own.
+            let _current = cancel.enter();
             let done = self
                 .statement(session, sql, binds, mode, turn)
                 .map_err(|mut failed| {
@@ -1456,7 +1544,7 @@ impl Service {
     fn failed_early(&self, session: &mut Session, error: SfError, mode: Mode) -> QueryError {
         let failed = QueryError {
             error,
-            query_id: Some(new_query_id()),
+            query_id: Some(session.next_id.take().unwrap_or_else(new_query_id)),
         };
         if mode == Mode::Execute {
             let failed = Err(failed.clone());
@@ -1571,12 +1659,21 @@ impl Service {
         mode: Mode,
         turn: Option<Turn<'_>>,
     ) -> Result<QueryOutcome, QueryError> {
-        let query_id = new_query_id();
+        let query_id = s.next_id.take().unwrap_or_else(new_query_id);
         let with_id = |error: SfError| QueryError {
             error,
             query_id: Some(query_id.clone()),
         };
         let compiled = snowmock_sql::compile(sql).map_err(with_id)?;
+        // A transaction is begun or ended as a whole, so decide that before it starts.
+        if mode == Mode::Execute
+            && matches!(
+                snowmock_sql::first_word(sql).as_deref(),
+                Some("BEGIN" | "START" | "COMMIT" | "ROLLBACK")
+            )
+        {
+            snowmock_core::cancel::commit().map_err(with_id)?;
+        }
         let (compiled, copy_grants) = match compiled {
             Compiled::CopyGrants(create) => (*create, true),
             other => (other, false),

@@ -8,7 +8,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use snowmock_core::{SfError, stack};
-use snowmock_service::{Bind, QueryError, QueryOutcome, Queued, Service};
+use snowmock_service::{Admitted, Bind, QueryError, QueryOutcome, Queued, Service};
 use tokio::sync::oneshot;
 
 use crate::open::Statement;
@@ -37,11 +37,12 @@ pub(crate) struct Request {
 pub(crate) async fn statement(
     service: Arc<Service>,
     open: Statement,
+    admitted: Admitted,
     request: Request,
 ) -> Result<QueryOutcome, QueryError> {
     let large =
         service.is_large_request(&request.sql, &request.binds, request.staged_at.as_deref());
-    let queue = Arc::clone(&service).queue(request.token.clone(), request.bytes, large);
+    let queue = Arc::clone(&service).queue(admitted, request.token.clone(), request.bytes, large);
     let mut queue = Box::pin(tokio::task::unconstrained(queue));
     // Here, not in the task, which may start later than that of a request that came later:
     // the statements of a session run in the order in which they came.

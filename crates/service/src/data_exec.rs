@@ -422,7 +422,7 @@ impl CatalogExec<'_> {
                     Some(view) => {
                         any = true;
                         if view.definition.as_deref().is_some_and(is_large) {
-                            self.take_turn();
+                            self.take_turn()?;
                         }
                     }
                     None => gone = gone.or_else(|| Some(name.clone())),
@@ -661,7 +661,7 @@ impl CatalogExec<'_> {
         } else {
             // A short text becomes a large one, whose trees need a turn and a stack that the
             // text didn't tell. Nothing large is held while this waits.
-            self.take_turn();
+            self.take_turn()?;
             on_own_stack(stack::STATEMENT, || {
                 query.render_checked(&resolve, &columns)
             })??
@@ -994,9 +994,13 @@ impl CatalogExec<'_> {
 
     /// Waits for a turn if the statement has none. For one whose text didn't tell that it is
     /// large, for example because it reads a long DEFAULT.
-    pub(crate) fn take_turn(&self) {
-        let turn = self.turn.take().unwrap_or_else(|| self.large.enter());
+    pub(crate) fn take_turn(&self) -> SfResult<()> {
+        let turn = match self.turn.take() {
+            Some(turn) => turn,
+            None => self.large.enter()?,
+        };
         self.turn.set(Some(turn));
+        Ok(())
     }
 
     /// How the engine is to run its SQL, which is all that is left of the statement by now:
@@ -1004,7 +1008,8 @@ impl CatalogExec<'_> {
     /// it can need.
     pub(crate) fn planning(&self, stack: usize) -> Planning<impl FnOnce()> {
         if stack > stack::WORKER {
-            self.take_turn();
+            // It fails only for a cancelled statement, which the engine stops too.
+            let _ = self.take_turn();
         }
         let turn = self.turn.take();
         let apart = turn.is_some();
@@ -1468,9 +1473,9 @@ impl CatalogExec<'_> {
         let turn = self.turn.take();
         let had_turn = turn.is_some();
         drop(turn);
-        let (held, waited) = TableWrites::hold(self.large, found.0.created_on);
+        let (held, waited) = TableWrites::hold(self.large, found.0.created_on)?;
         if had_turn {
-            self.take_turn();
+            self.take_turn()?;
         }
         // It can also have changed between the read and now.
         let name = &found.0;

@@ -10,14 +10,16 @@
 //! thread too, so a statement that waits for a turn on its thread, because it was found to
 //! be large only while it ran, gets one.
 
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use snowmock_core::{SfError, SfResult};
+use futures::future::{Either, select};
+use snowmock_core::{Cancel, SfError, SfResult};
 use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
 use crate::gate::Turn;
-use crate::{Life, OpenSession, Service, Session, gone_session};
+use crate::{Admitted, Life, OpenSession, QueryError, Service, Session, gone_session};
 
 /// The statements that are known to be large and run at once, each on a thread of its own.
 const LARGE_THREADS: usize = 256;
@@ -92,8 +94,9 @@ impl Drop for Waiting {
 /// A request that has its session, and if it is large its thread and its turn.
 #[derive(Debug)]
 pub struct Queued {
-    pub(crate) session: OwnedMutexGuard<Session>,
-    pub(crate) turn: Option<Turn<'static>>,
+    admitted: Admitted,
+    session: OwnedMutexGuard<Session>,
+    turn: Option<Turn<'static>>,
     thread: Option<OwnedSemaphorePermit>,
 }
 
@@ -105,9 +108,34 @@ impl Queued {
         self.turn.is_some()
     }
 
-    /// The session, and the thread's place, which the caller keeps while it uses a thread.
-    pub(crate) fn into_session(self) -> (OwnedMutexGuard<Session>, Option<OwnedSemaphorePermit>) {
-        (self.session, self.thread)
+    /// The request, its session, its turn and the thread's place, which the caller keeps
+    /// while it uses a thread.
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        Admitted,
+        OwnedMutexGuard<Session>,
+        Option<Turn<'static>>,
+        Option<OwnedSemaphorePermit>,
+    ) {
+        (self.admitted, self.session, self.turn, self.thread)
+    }
+}
+
+/// What `wait` gives, unless the request is cancelled first.
+///
+/// # Errors
+/// `000604` when it is.
+pub(crate) fn unless_cancelled<T>(cancel: &Cancel, wait: impl Future<Output = T>) -> SfResult<T> {
+    futures::executor::block_on(tokio::task::unconstrained(or_cancelled(cancel, wait)))
+}
+
+/// [`unless_cancelled`] without a thread. `wait` is polled first, so that it takes its
+/// place at once.
+async fn or_cancelled<T>(cancel: &Cancel, wait: impl Future<Output = T>) -> SfResult<T> {
+    match select(pin!(wait), pin!(cancel.asked())).await {
+        Either::Left((done, _)) => Ok(done),
+        Either::Right(_) => Err(snowmock_core::cancel::cancelled()),
     }
 }
 
@@ -120,14 +148,30 @@ impl Service {
     /// first polled.
     ///
     /// # Errors
-    /// `390111` for an unknown session, `SNOWMOCK-0003` when too much waits.
+    /// `390111` for an unknown session, `SNOWMOCK-0003` when too much waits, `000604` when
+    /// it is cancelled while it waits.
     pub async fn queue(
         self: Arc<Self>,
+        admitted: Admitted,
         token: String,
         bytes: usize,
         large: bool,
-    ) -> SfResult<Queued> {
-        let open = self.session(&token)?;
+    ) -> Result<Queued, QueryError> {
+        let cancel = admitted.cancel.clone();
+        let got = or_cancelled(&cancel, self.places(&token, bytes, large)).await;
+        let (session, turn, thread) = got
+            .and_then(|got| got)
+            .map_err(|error| admitted.failed(error))?;
+        Ok(Queued {
+            admitted,
+            session,
+            turn,
+            thread,
+        })
+    }
+
+    async fn places(&self, token: &str, bytes: usize, large: bool) -> SfResult<Places> {
+        let open = self.session(token)?;
         let count = &self.queue.count;
         // Counted from the first thing that isn't free.
         let mut waiting = None;
@@ -151,11 +195,7 @@ impl Service {
             (None, None)
         };
         drop(waiting);
-        Ok(Queued {
-            session,
-            turn,
-            thread,
-        })
+        Ok((session, turn, thread))
     }
 
     /// How many requests wait.
@@ -164,6 +204,13 @@ impl Service {
         self.queue.count.requests.load(Ordering::SeqCst)
     }
 }
+
+/// The session, a large request's turn and its thread's place.
+type Places = (
+    OwnedMutexGuard<Session>,
+    Option<Turn<'static>>,
+    Option<OwnedSemaphorePermit>,
+);
 
 /// The session, once the statements before have ended.
 pub(crate) async fn lock(open: &OpenSession) -> SfResult<OwnedMutexGuard<Session>> {

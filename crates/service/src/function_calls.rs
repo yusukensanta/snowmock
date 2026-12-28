@@ -1154,7 +1154,7 @@ impl CatalogExec<'_> {
             text = &call_of_block;
         }
         if is_large(text) {
-            self.take_turn();
+            self.take_turn()?;
         }
         let (store, variables) = (self.store, self.variables);
         let depth = call.depth() + 1;

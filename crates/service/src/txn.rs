@@ -24,6 +24,7 @@ use snowmock_catalog::{
     CatalogObject, CreateMode, Created, Database, DroppedVersion, History, LoadedFile,
     MetadataStore, ObjectKey, PartitionMeta, Partitions, Schema, Table,
 };
+use snowmock_core::cancel::commit;
 use snowmock_core::{SfError, SfResult, Timestamp};
 
 use crate::temporary::Temporary;
@@ -434,18 +435,22 @@ impl<'a> Recording<'a> {
 
 impl MetadataStore for Recording<'_> {
     fn create_database(&self, db: Database, mode: CreateMode) -> SfResult<Created> {
+        commit()?;
         let _writes = Writes::hold()?;
         self.inner.create_database(db, mode)
     }
     fn drop_database(&self, name: &str) -> SfResult<bool> {
+        commit()?;
         let _writes = Writes::hold()?;
         self.inner.drop_database(name)
     }
     fn undrop_database(&self, name: &str) -> SfResult<()> {
+        commit()?;
         let _writes = Writes::hold()?;
         self.inner.undrop_database(name)
     }
     fn undrop_schema(&self, database: &str, name: &str) -> SfResult<()> {
+        commit()?;
         let _writes = Writes::hold()?;
         self.inner.undrop_schema(database, name)
     }
@@ -456,10 +461,12 @@ impl MetadataStore for Recording<'_> {
         self.inner.databases()
     }
     fn create_schema(&self, schema: Schema, mode: CreateMode) -> SfResult<Created> {
+        commit()?;
         let _writes = Writes::hold()?;
         self.inner.create_schema(schema, mode)
     }
     fn set_comment(&self, database: &str, schema: Option<&str>, comment: &str) -> SfResult<bool> {
+        commit()?;
         self.inner.set_comment(database, schema, comment)
     }
     fn set_retention(
@@ -468,10 +475,12 @@ impl MetadataStore for Recording<'_> {
         schema: Option<&str>,
         days: Option<u64>,
     ) -> SfResult<bool> {
+        commit()?;
         self.inner.set_retention(database, schema, days)
     }
 
     fn drop_schema(&self, database: &str, name: &str) -> SfResult<bool> {
+        commit()?;
         let _writes = Writes::hold()?;
         self.inner.drop_schema(database, name)
     }
@@ -482,6 +491,7 @@ impl MetadataStore for Recording<'_> {
         self.inner.schemas(database)
     }
     fn create_table(&self, table: Table, mode: CreateMode) -> SfResult<Created> {
+        commit()?;
         let _writes = Writes::hold()?;
         match self.temporary.tables.create(self.inner, table, mode)? {
             Ok(created) => Ok(created),
@@ -494,6 +504,7 @@ impl MetadataStore for Recording<'_> {
         mode: CreateMode,
         parts: Vec<PartitionMeta>,
     ) -> SfResult<Created> {
+        commit()?;
         // The rows go where the table went, also when a temporary table hides
         // a permanent one of its name; and nobody changes it in between.
         let _writes = Writes::hold()?;
@@ -515,6 +526,7 @@ impl MetadataStore for Recording<'_> {
         name: &str,
         at: Timestamp,
     ) -> SfResult<bool> {
+        commit()?;
         let _writes = Writes::hold()?;
         let table = (database, schema, name);
         // The name is the temporary view's.
@@ -530,6 +542,7 @@ impl MetadataStore for Recording<'_> {
         created_on: Timestamp,
         amend: &mut dyn FnMut(&mut DroppedVersion),
     ) -> SfResult<bool> {
+        commit()?;
         let _writes = Writes::hold()?;
         // Another session can't drop a temporary table of this one.
         self.inner.amend_dropped(table, created_on, amend)
@@ -546,6 +559,7 @@ impl MetadataStore for Recording<'_> {
         Ok(own > self.inner.dropped_on(database, schema, name)?)
     }
     fn undrop_table(&self, database: &str, schema: &str, name: &str) -> SfResult<()> {
+        commit()?;
         let _writes = Writes::hold()?;
         let table = (database, schema, name);
         if self.undrops_temporary(database, schema, name)? {
@@ -591,6 +605,7 @@ impl MetadataStore for Recording<'_> {
         self.inner.object(key)
     }
     fn update_table(&self, old_name: (&str, &str, &str), table: Table) -> SfResult<()> {
+        commit()?;
         let _writes = Writes::hold()?;
         let tables = &self.temporary.tables;
         match tables.update(self.inner, old_name, table)? {
@@ -599,20 +614,24 @@ impl MetadataStore for Recording<'_> {
         }
     }
     fn replace_defaults(&self, old: &str, new: &str) -> SfResult<()> {
+        commit()?;
         let _writes = Writes::hold()?;
         self.inner.replace_defaults(old, new)?;
         self.temporary.tables.replace_defaults(old, new)
     }
     fn follow_renamed(&self, renamed: &Renamed) -> SfResult<()> {
+        commit()?;
         let _writes = Writes::hold()?;
         self.temporary.tables.follow_renamed(renamed)?;
         self.inner.follow_renamed(renamed)
     }
     fn touch_table(&self, table: (&str, &str, &str), at: Timestamp) -> SfResult<()> {
+        commit()?;
         let _writes = Writes::hold()?;
         self.at(table)?.touch_table(table, at)
     }
     fn create_object(&self, object: CatalogObject, mode: CreateMode) -> SfResult<Created> {
+        commit()?;
         match self.temporary.create(self.inner, object, mode)? {
             Ok(created) => Ok(created),
             Err(permanent) => {
@@ -642,6 +661,7 @@ impl MetadataStore for Recording<'_> {
             .among(self.inner, (kind, database, schema), found)
     }
     fn drop_object(&self, key: &ObjectKey, at: Timestamp) -> SfResult<bool> {
+        commit()?;
         if self.hides_view(key)? {
             return Err(SfError::new(
                 "002203",
@@ -659,6 +679,7 @@ impl MetadataStore for Recording<'_> {
         Ok(dropped)
     }
     fn undrop_object(&self, key: &ObjectKey) -> SfResult<()> {
+        commit()?;
         if self.temporary.undrop(self.inner, key)? {
             return Ok(());
         }
@@ -669,6 +690,7 @@ impl MetadataStore for Recording<'_> {
         self.inner.undrop_object(key)
     }
     fn update_object(&self, old: &ObjectKey, object: CatalogObject) -> SfResult<()> {
+        commit()?;
         if self.temporary.update(self.inner, old, &object)? {
             return Ok(());
         }
@@ -680,6 +702,7 @@ impl MetadataStore for Recording<'_> {
         Ok(())
     }
     fn add_partitions(&self, table: (&str, &str, &str), parts: Vec<PartitionMeta>) -> SfResult<()> {
+        commit()?;
         self.changing(table, &[], |store| store.add_partitions(table, parts))
     }
     fn replace_partitions(
@@ -688,6 +711,7 @@ impl MetadataStore for Recording<'_> {
         expected: Option<&[String]>,
         parts: Vec<PartitionMeta>,
     ) -> SfResult<bool> {
+        commit()?;
         self.changing(table, &[], |store| {
             store.replace_partitions(table, expected, parts)
         })
@@ -696,6 +720,7 @@ impl MetadataStore for Recording<'_> {
         self.at(table)?.partitions(table)
     }
     fn record_loads(&self, table: (&str, &str, &str), files: Vec<LoadedFile>) -> SfResult<()> {
+        commit()?;
         let loaded = files.clone();
         self.changing(table, &loaded, |store| store.record_loads(table, files))
     }
@@ -703,6 +728,7 @@ impl MetadataStore for Recording<'_> {
         self.at(table)?.loads(table)
     }
     fn clear_loads(&self, table: (&str, &str, &str)) -> SfResult<()> {
+        commit()?;
         let none = Partitions::Append(Vec::new());
         self.write_table(table, none, History::Replace(Vec::new()))
             .map(drop)
@@ -713,6 +739,7 @@ impl MetadataStore for Recording<'_> {
         partitions: Partitions<'_>,
         history: History,
     ) -> SfResult<bool> {
+        commit()?;
         let _writes = Writes::hold()?;
         let (added, emptied) = match &history {
             History::Add(files) => (files.clone(), None),
@@ -742,6 +769,7 @@ impl MetadataStore for Recording<'_> {
         Ok(done)
     }
     fn set_grants_on(&self, key: &ObjectKey, grants: Vec<snowmock_catalog::Grant>) -> SfResult<()> {
+        commit()?;
         let _writes = Writes::hold()?;
         let on = Securable::Object(key.clone());
         if let Some(own) = self.temporary.tables.of_grant(self.inner, &on)? {
@@ -756,6 +784,7 @@ impl MetadataStore for Recording<'_> {
     }
 
     fn grant(&self, grants: Vec<snowmock_catalog::Grant>) -> SfResult<()> {
+        commit()?;
         let _writes = Writes::hold()?;
         let mut kept = Vec::with_capacity(grants.len());
         for grant in grants {
@@ -776,6 +805,7 @@ impl MetadataStore for Recording<'_> {
         self.inner.grant(kept)
     }
     fn revoke(&self, revokes: &[snowmock_catalog::Revoke]) -> SfResult<Vec<usize>> {
+        commit()?;
         let _writes = Writes::hold()?;
         let (mut kept, mut places) = (Vec::new(), Vec::new());
         let mut changed = vec![0; revokes.len()];
@@ -805,6 +835,7 @@ impl MetadataStore for Recording<'_> {
         Ok(changed)
     }
     fn transfer(&self, transfers: &[snowmock_catalog::NewOwner]) -> SfResult<()> {
+        commit()?;
         let _writes = Writes::hold()?;
         let (mut own, mut kept) = (Vec::new(), Vec::new());
         for transfer in transfers {
@@ -831,6 +862,7 @@ impl MetadataStore for Recording<'_> {
         Ok(())
     }
     fn reassign(&self, from: &str, to: &str) -> SfResult<()> {
+        commit()?;
         let _writes = Writes::hold()?;
         self.inner.reassign(from, to)?;
         self.temporary.reassign(from, to)

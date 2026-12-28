@@ -759,6 +759,8 @@ impl CatalogExec<'_> {
         )?;
         let rows = result_rows(&named, options.detailed);
         let mut stored: Vec<String> = Vec::with_capacity(named.len());
+        // Files of a stage are not undone, so from here on it is too late to cancel.
+        snowmock_core::cancel::commit()?;
         for file in named {
             // The key that fails is left alone: a file that it was to replace
             // can still be there.

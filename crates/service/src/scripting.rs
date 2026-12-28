@@ -435,7 +435,7 @@ impl Service {
         mode: Mode,
         script: impl FnOnce(&mut Session) -> SfResult<Returned> + Send,
     ) -> Result<QueryOutcome, QueryError> {
-        let query_id = new_query_id();
+        let query_id = session.next_id.take().unwrap_or_else(new_query_id);
         session.blocks += 1;
         let done = if session.blocks > DEEPEST {
             Err(SfError::new(
@@ -1670,6 +1670,9 @@ impl<'a> Run<'a> {
 
     #[allow(clippy::too_many_lines)] // one arm for each kind of step
     fn step(&mut self, step: &'a Step) -> Ran<End> {
+        // Between two steps a block can be cancelled, also one that only goes around in a
+        // loop.
+        self.session.between_statements()?;
         match step {
             Step::Let(declared) => self.declare_now(declared)?,
             Step::For {

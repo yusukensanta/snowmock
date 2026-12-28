@@ -1,0 +1,55 @@
+# Cancelling a statement
+
+## How Snowflake does it
+
+A client can give up a statement that runs: through its driver, which asks the server to
+abort it, or with
+[`SYSTEM$CANCEL_QUERY`](https://docs.snowflake.com/en/sql-reference/functions/system_cancel_query).
+The statement then fails with `000604` (`57014`), `SQL execution canceled`, and changes
+nothing. A transaction that was open stays open, with what it held before (recorded
+2026-12-28). A connection that is lost cancels nothing, unless
+[`ABORT_DETACHED_QUERY`](https://docs.snowflake.com/en/sql-reference/parameters#abort-detached-query)
+is set.
+
+## How snowmock does it
+
+A driver sends `POST /queries/v1/abort-request` with the `requestId` of its statement while
+it has no query id, and `POST /queries/{queryId}/abort-request` once it has one. The first
+reaches the statements of the caller's session, the second those of the caller's user.
+
+The service knows each request from before it waits for anything until it is answered
+(`service/src/running.rs`), with a token (`core/src/cancel.rs`) that the thread which runs
+it can ask. A statement is cancelled or it commits, never both:
+
+- Before its first change, a statement can be cancelled. The metadata store that all
+  statements write through asks the token first, as does a statement that removes or writes
+  files of a stage.
+- From its first change on it can't, and ends as if nobody had asked: a statement that
+  changes several tables is not left half done by a cancel.
+
+It stops where it next looks: before it begins, while it waits for its session, its turn or
+for a table that another statement changes, and while the engine evaluates it. The engine drops its plan
+where the plan next yields; a step above each join and each unnesting makes sure that it
+does. In a block of Snowflake Scripting, what ran before the cancel stays, and the block
+fails with `000604`.
+
+## Differences
+
+- A statement that is being planned runs on until it is planned.
+- Reading the files of a `COPY INTO <table>` is not interrupted; the load is then not
+  committed.
+- `STATEMENT_TIMEOUT_IN_SECONDS` cancels nothing, and `SYSTEM$CANCEL_QUERY` is missing
+  ([#1068](https://github.com/yusukensanta/snowmock/issues/1068)).
+- A lost connection never cancels, also with `ABORT_DETACHED_QUERY = TRUE`
+  ([#1200](https://github.com/yusukensanta/snowmock/issues/1200)).
+- An `asyncExec` request is answered when its statement has ended, so its driver learns the
+  query id too late to abort it
+  ([#1201](https://github.com/yusukensanta/snowmock/issues/1201)).
+- Not recorded on Snowflake: what the abort requests answer (snowmock answers success, or
+  `000605` with `Identified SQL statement is not currently executing.` when nothing runs), a
+  cancel inside a block, and a cancel of DDL that has already committed the open transaction.
+
+## Try it
+
+With the Node.js driver, `statement.cancel()` on a running statement ends it with `000604`
+(`clients/node/test/cancel.test.mjs`).

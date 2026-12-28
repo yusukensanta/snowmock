@@ -12,7 +12,7 @@ use axum::http::Request;
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
 use snowmock_core::{Timestamp, VirtualClock};
-use snowmock_service::Service;
+use snowmock_service::{QueryError, Queued, Service};
 use tokio::task::JoinHandle;
 use tower::ServiceExt as _;
 
@@ -53,6 +53,17 @@ impl Server {
         let answer = self.post("/queries/v1/query-request", token, body).await;
         assert_eq!(answer["success"], true, "{sql}: {answer}");
         answer["data"]["rowset"].clone()
+    }
+
+    /// What a request of the session `token` waits for, which the test then holds.
+    fn queue(
+        &self,
+        token: &str,
+        bytes: usize,
+        large: bool,
+    ) -> impl Future<Output = Result<Queued, QueryError>> + use<> {
+        let admitted = self.service.admit(token, None).unwrap();
+        Arc::clone(&self.service).queue(admitted, token.to_string(), bytes, large)
     }
 
     /// Sends `sql` and doesn't wait for the answer.
@@ -98,7 +109,7 @@ fn the_statements_of_a_session_run_in_the_order_in_which_they_came() {
         ] {
             server.sql(&token, sql).await;
         }
-        let held = Arc::clone(&server.service).queue(token.clone(), 0, false);
+        let held = server.queue(&token, 0, false);
         let held = held.await.unwrap();
         let mut sent = Vec::new();
         for i in 0..200 {
@@ -120,13 +131,13 @@ fn another_session_is_answered_while_many_statements_wait() {
     run(async {
         let server = Server::new();
         let busy = server.login().await;
-        let held = Arc::clone(&server.service).queue(busy.clone(), 0, false);
+        let held = server.queue(&busy, 0, false);
         let held = held.await.unwrap();
         // All three turns.
         let mut turns = Vec::new();
         for _ in 0..3 {
             let token = server.login().await;
-            let turn = Arc::clone(&server.service).queue(token, 0, true);
+            let turn = server.queue(&token, 0, true);
             turns.push(turn.await.unwrap());
         }
         let mut sent = Vec::new();
@@ -156,7 +167,7 @@ fn a_statement_whose_client_gives_it_up_still_runs() {
         let token = server.login().await;
         server.sql(&token, "create database d").await;
         server.sql(&token, "create table t (a int)").await;
-        let held = Arc::clone(&server.service).queue(token.clone(), 0, false);
+        let held = server.queue(&token, 0, false);
         let held = held.await.unwrap();
         let given_up = server.send(&token, "insert into t values (1)");
         server.waiting(1).await;
@@ -202,12 +213,12 @@ fn too_much_that_waits_is_refused() {
     run(async {
         let server = Server::new();
         let token = server.login().await;
-        let queue = |bytes| Arc::clone(&server.service).queue(token.clone(), bytes, false);
+        let queue = |bytes| server.queue(&token, bytes, false);
         let held = queue(0).await.unwrap();
         let other = server.login().await;
         let big = tokio::spawn(queue(1 << 30));
         server.waiting(1).await;
-        assert_eq!(queue(1).await.unwrap_err().code, "SNOWMOCK-0003");
+        assert_eq!(queue(1).await.unwrap_err().error.code, "SNOWMOCK-0003");
         assert_eq!(server.service.waiting_requests(), 1);
         // What needn't wait isn't refused.
         assert_eq!(server.sql(&other, "select 1").await, json!([["1"]]));
@@ -224,12 +235,40 @@ fn a_block_takes_no_turn_before_it_runs() {
         let mut turns = Vec::new();
         for _ in 0..3 {
             let token = server.login().await;
-            let turn = Arc::clone(&server.service).queue(token, 0, true);
+            let turn = server.queue(&token, 0, true);
             turns.push(turn.await.unwrap());
         }
         let token = server.login().await;
         let long = "x".repeat(2000);
         let block = format!("begin return '{long}'; end");
         assert_eq!(server.sql(&token, &block).await, json!([[long]]));
+    });
+}
+
+/// A request that is cancelled while it waits is answered at once, without running.
+#[test]
+fn a_statement_that_waits_can_be_cancelled() {
+    run(async {
+        let server = Server::new();
+        let token = server.login().await;
+        server.sql(&token, "create database d").await;
+        server.sql(&token, "create table t (a int)").await;
+        let held = server.queue(&token, 0, false).await.unwrap();
+        let (app, sender) = (server.clone(), token.clone());
+        let waiting = tokio::spawn(async move {
+            let body = json!({"sqlText": "insert into t values (1)"});
+            let uri = "/queries/v1/query-request?requestId=r1";
+            app.post(uri, &sender, body).await
+        });
+        server.waiting(1).await;
+        let abort = json!({"requestId": "r1"});
+        let aborted = server.post("/queries/v1/abort-request", &token, abort);
+        assert_eq!(aborted.await["success"], true);
+        let answer = waiting.await.unwrap();
+        assert_eq!(answer["code"], "000604", "{answer}");
+        assert_eq!(server.service.waiting_requests(), 0);
+        drop(held);
+        let rows = server.sql(&token, "select count(*) from t").await;
+        assert_eq!(rows, json!([["0"]]));
     });
 }

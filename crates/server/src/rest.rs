@@ -458,6 +458,7 @@ fn not_found(path: &str) -> Response {
 
 /// Runs one statement.
 async fn run(state: AppState, token: String, sql: String) -> Result<QueryOutcome, QueryError> {
+    let admitted = state.service.admit(&token, None)?;
     let open = state.open.statement(&sql);
     let request = run::Request {
         token,
@@ -468,7 +469,7 @@ async fn run(state: AppState, token: String, sql: String) -> Result<QueryOutcome
         describe_only: false,
         parameters: Vec::new(),
     };
-    run::statement(state.service, open, request).await
+    run::statement(state.service, open, admitted, request).await
 }
 
 fn text(cell: &Cell) -> Option<&str> {
