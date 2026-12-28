@@ -79,6 +79,8 @@ pub(crate) fn takes_values(name: &str) -> bool {
         "approx_count_distinct",
         "approx_top_k",
         "approx_percentile_combine",
+        // It hashes what it is given.
+        "hash_agg",
     ]
     .contains(&name)
 }

@@ -300,13 +300,15 @@ fn check(expr: &Expr, schema: &DFSchema) -> Result<()> {
 /// a name of snowmock's own. The engine compares, groups and gives back the bytes, and the
 /// others are snowmock's functions of Snowflake's names, which know the type. A new one
 /// belongs here after a test that it does.
-const TAKES: [&str; 41] = [
+const TAKES: [&str; 43] = [
     "any_value",
     "approx_count_distinct",
     "coalesce",
     "conditional_change_event",
     "convert_timezone",
     "count",
+    "hash",
+    "hash_agg",
     "date_part",
     "day",
     "dayofweek",

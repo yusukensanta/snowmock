@@ -272,10 +272,17 @@ pub(crate) enum Star<'a> {
     Of(&'a mut ObjectName),
 }
 
-/// The `*` that is the only argument of an `OBJECT_CONSTRUCT`.
+/// The `*` that is the only argument of an `OBJECT_CONSTRUCT`, a `HASH` or a
+/// `HASH_AGG`.
 pub(crate) fn of_object(function: &mut Function) -> Option<Star<'_>> {
     let name = function.name.to_string().to_ascii_uppercase();
-    if !["OBJECT_CONSTRUCT", "OBJECT_CONSTRUCT_KEEP_NULL"].contains(&name.as_str()) {
+    let takes = [
+        "OBJECT_CONSTRUCT",
+        "OBJECT_CONSTRUCT_KEEP_NULL",
+        "HASH",
+        "HASH_AGG",
+    ];
+    if !takes.contains(&name.as_str()) {
         return None;
     }
     let FunctionArguments::List(list) = &mut function.args else {

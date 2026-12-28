@@ -58,7 +58,8 @@ const fn without_distinct(name: &'static str, over: Over) -> Rules {
     }
 }
 
-const ALL: [Rules; 24] = [
+const ALL: [Rules; 25] = [
+    rules("HASH_AGG", 1, usize::MAX, Over::Whole),
     rules("BITMAP_CONSTRUCT_AGG", 1, 1, Over::Whole),
     rules("BITMAP_OR_AGG", 1, 1, Over::Whole),
     rules("LISTAGG", 1, 2, Over::Whole),

@@ -1229,8 +1229,8 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`H3_UNCOMPACT_CELLS`](https://docs.snowflake.com/en/sql-reference/functions/h3_uncompact_cells) | Not supported |
 | [`H3_UNCOMPACT_CELLS_STRINGS`](https://docs.snowflake.com/en/sql-reference/functions/h3_uncompact_cells_strings) | Not supported |
 | [`HARMONIC_MEAN (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_harmonic_mean) | Not supported |
-| [`HASH`](https://docs.snowflake.com/en/sql-reference/functions/hash) | Not supported |
-| [`HASH_AGG`](https://docs.snowflake.com/en/sql-reference/functions/hash_agg) | Not supported |
+| [`HASH`](https://docs.snowflake.com/en/sql-reference/functions/hash) | Emulated |
+| [`HASH_AGG`](https://docs.snowflake.com/en/sql-reference/functions/hash_agg) | Emulated |
 | [`HAVERSINE`](https://docs.snowflake.com/en/sql-reference/functions/haversine) | Emulated |
 | [`HEX_DECODE_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/hex_decode_binary) | Emulated |
 | [`HEX_DECODE_STRING`](https://docs.snowflake.com/en/sql-reference/functions/hex_decode_string) | Emulated |
