@@ -158,6 +158,9 @@ impl VisitorMut for Hide<'_> {
 
     // The subqueries inside it have their aliases by now.
     fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<SfError> {
+        if let Some(name) = self.repeat_over_hierarchy(&query.body) {
+            return ControlFlow::Break(crate::ddl::duplicate_column(&name));
+        }
         let id = std::ptr::from_ref(query);
         if self.targets.remove(&id) {
             let given = Given {
@@ -283,6 +286,32 @@ impl Hide<'_> {
             }
             _ => {}
         }
+    }
+
+    /// The name that two columns of a query with `CONNECT BY` have, which
+    /// Snowflake refuses there (recorded 2026-12-28). `connect_by.rs` has made
+    /// it a query over the recursion, which has another name when the list has
+    /// an aggregate, as names may repeat then.
+    fn repeat_over_hierarchy(&self, body: &SetExpr) -> Option<String> {
+        let SetExpr::Select(select) = body else {
+            return None;
+        };
+        let [TableWithJoins { relation, joins }] = select.from.as_slice() else {
+            return None;
+        };
+        let TableFactor::Table { name, .. } = relation else {
+            return None;
+        };
+        if !joins.is_empty() || parts(name) != [crate::connect_by::RECURSION] {
+            return None;
+        }
+        let mut seen = BTreeSet::new();
+        self.lists(select)?
+            .items
+            .iter()
+            .flatten()
+            .map(|column| column_name(&column.name).to_string())
+            .find(|name| !seen.insert(name.clone()))
     }
 
     fn is_written_out(&self, query: &Query) -> bool {

@@ -598,15 +598,15 @@ impl Visitor for Size {
 
 /// What the functions of an expression are, without those of queries in it.
 #[derive(Default)]
-struct Kind {
+pub(crate) struct Kind {
     /// How many queries deep the visitor is.
     queries: usize,
     /// Whether it takes a value of a sequence.
     next: bool,
     /// How many queries are in it.
     found: usize,
-    aggregate: bool,
-    window: bool,
+    pub(crate) aggregate: bool,
+    pub(crate) window: bool,
     /// The names without a qualifier that it reads.
     names: BTreeSet<String>,
 }

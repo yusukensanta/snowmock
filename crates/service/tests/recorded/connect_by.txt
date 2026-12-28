@@ -76,9 +76,6 @@ ERR SNOWMOCK-0001
 > select id from ~cyc start with id = 3 connect by parent = prior id
 ERR SNOWMOCK-0001
 
-> select id from ~h connect by parent = id
-ERR SNOWMOCK-0001
-
 
 > CREATE TABLE ~ht AS SELECT *, level AS l FROM ~h START WITH id = 1 CONNECT BY parent = PRIOR id
 ok
@@ -230,4 +227,426 @@ ok
 [{"#rows inserted":300}]
 
 > select max(level) as m from ~deep start with id = 0 connect by parent = prior id
+ERR 904 42000 SQL compilation error: error line 1 at position 11
+invalid identifier 'LEVEL'
+
+> select max(level) as m from (select level from ~deep start with id = 0 connect by parent = prior id)
 [{"M":300}]
+
+> with w as (select id, level from ~deep start with id = 0 connect by parent = prior id) select max(level) as m from w
+[{"M":300}]
+
+> CREATE TABLE ~t (id INT, parent INT, name VARCHAR(10))
+ok
+
+> INSERT INTO ~t VALUES (4,2,'c'),(1,NULL,'root'),(3,1,'b'),(2,1,'a'),(5,3,'d'),(6,2,'e')
+[{"#rows inserted":6}]
+
+> select id, level from ~t as t start with id = 1 connect by parent = prior id
+[{"ID":1,"LEVEL":1},{"ID":3,"LEVEL":2},{"ID":2,"LEVEL":2},{"ID":5,"LEVEL":3},{"ID":4,"LEVEL":3},{"ID":6,"LEVEL":3}]
+
+> select count(level) c from ~t as t start with id = 1 connect by parent = prior id
+ERR 904 42000 SQL compilation error: error line 1 at position 11
+invalid identifier 'LEVEL'
+
+> select count(distinct level) c from ~t as t start with id = 1 connect by parent = prior id
+ERR 904 42000 SQL compilation error: error line 1 at position 11
+invalid identifier 'LEVEL'
+
+> select max(iff(level = 1, 1, 0)) c from ~t as t start with id = 1 connect by parent = prior id
+ERR 904 42000 SQL compilation error: error line 1 at position 11
+invalid identifier 'LEVEL'
+
+> select max(sys_connect_by_path(name, '/')) c from ~t as t start with id = 1 connect by parent = prior id
+ERR 2139 02000 SQL compilation error:
+Unknown function SYS_CONNECT_BY_PATH.
+
+> select max(length(sys_connect_by_path(name, '/'))) c from ~t as t start with id = 1 connect by parent = prior id
+ERR 2139 02000 SQL compilation error:
+Unknown function SYS_CONNECT_BY_PATH.
+
+> select max(id) a, min(id) b from ~t as t start with id = 1 connect by parent = prior id
+[{"A":6,"B":1}]
+
+> select max(id + 1) c from ~t as t start with id = 1 connect by parent = prior id
+[{"C":7}]
+
+> select (max(id)) c from ~t as t start with id = 1 connect by parent = prior id
+[{"C":6}]
+
+> select count(distinct parent) c from ~t as t start with id = 1 connect by parent = prior id
+[{"C":3}]
+
+> select max(id) + 1 c from ~t as h start with id = 1 connect by parent = prior id
+ERR 979 42601 SQL compilation error:
+[H.PARENT] is not a valid group by expression
+
+> select -max(id) c from ~t as h start with id = 1 connect by parent = prior id
+ERR 979 42601 SQL compilation error:
+[H.PARENT] is not a valid group by expression
+
+> select max(id)::varchar c from ~t as h start with id = 1 connect by parent = prior id
+ERR 979 42601 SQL compilation error:
+[H.PARENT] is not a valid group by expression
+
+> select level + max(id) c from ~t as h start with id = 1 connect by parent = prior id
+ERR 979 42601 SQL compilation error:
+[H.PARENT] is not a valid group by expression
+
+> select max(id) + 1 c from ~t as x start with id = 1 connect by prior id = parent
+ERR 979 42601 SQL compilation error:
+[X.PARENT] is not a valid group by expression
+
+> select max(id) + 1 c from (select id, parent from ~t) start with id = 1 connect by parent = prior id
+ERR 979 42601 SQL compilation error:
+["values".PARENT] is not a valid group by expression
+
+> select id, row_number() over (order by id) rn from ~t as t start with id = 1 connect by parent = prior id
+ERR 1123 42601 SQL compilation error:
+Window functions are not allowed in a CTEs recursive term.
+
+> select sum(id) over () s from ~t as t start with id = 1 connect by parent = prior id
+ERR 1123 42601 SQL compilation error:
+Window functions are not allowed in a CTEs recursive term.
+
+> select id, max(id) over () + 1 c from ~t as t start with id = 1 connect by parent = prior id
+ERR 1123 42601 SQL compilation error:
+Window functions are not allowed in a CTEs recursive term.
+
+> select max(id), row_number() over (order by 1) r from ~t as t start with id = 1 connect by parent = prior id
+ERR 1123 42601 SQL compilation error:
+Window functions are not allowed in a CTEs recursive term.
+
+> select id, id from ~t as t start with id = 1 connect by parent = prior id
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> select id, parent as id from ~t as t start with id = 1 connect by parent = prior id
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> select id, level, level from ~t as t start with id = 1 connect by parent = prior id
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'LEVEL'
+
+> select id, connect_by_root id from ~t as t start with id = 1 connect by parent = prior id
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> select 1, 1 from ~t as t start with id = 1 connect by parent = prior id
+ERR 2025 42S21 SQL compilation error:
+duplicate column name '1'
+
+> select *, id from ~t as t start with id = 1 connect by parent = prior id
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> select *, level as id from ~t as t start with id = 1 connect by parent = prior id
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> select id, id as "id" from ~t as t where id < 3 start with id = 1 connect by parent = prior id order by id
+[{"ID":1,"id":1},{"ID":2,"id":2}]
+
+> select top 2 id from ~t as t start with id = 1 connect by parent = prior id
+[{"ID":1},{"ID":3},{"ID":2},{"ID":5},{"ID":4},{"ID":6}]
+
+> select top 0 id from ~t as t start with id = 1 connect by parent = prior id
+[{"ID":1},{"ID":3},{"ID":2},{"ID":5},{"ID":4},{"ID":6}]
+
+> select top 1 id from ~t as t start with id = 1 connect by parent = prior id order by id desc
+[{"ID":6},{"ID":5},{"ID":4},{"ID":3},{"ID":2},{"ID":1}]
+
+> select id from (select top 2 id, level l from ~t as t start with id = 1 connect by parent = prior id) order by id
+[{"ID":1},{"ID":2},{"ID":3},{"ID":4},{"ID":5},{"ID":6}]
+
+> select top 2 id from (select id, level l from ~t as t start with id = 1 connect by parent = prior id) order by id
+[{"ID":1},{"ID":2}]
+
+> select top 2 id from ~t as t start with id = 1 connect by parent = prior id limit 3
+[{"ID":1},{"ID":3},{"ID":2}]
+
+> select id, level from ~t as t start with id = 1 connect by parent = prior id limit 2
+[{"ID":1,"LEVEL":1},{"ID":3,"LEVEL":2}]
+
+> CREATE TABLE ~lw (id INT, parent INT, level INT)
+ok
+
+> INSERT INTO ~lw VALUES (1,NULL,99),(2,1,98)
+[{"#rows inserted":2}]
+
+> select max(level) as m from ~lw as lv start with id = 1 connect by parent = prior id
+[{"M":99}]
+
+> select max(lv.level) as m from ~lw as lv start with id = 1 connect by parent = prior id
+ERR 904 42000 SQL compilation error: error line 1 at position 11
+invalid identifier 'LV.LEVEL'
+
+> select id, lv.level from ~lw as lv start with id = 1 connect by parent = prior id
+[{"ID":1,"LV.LEVEL":1},{"ID":2,"LV.LEVEL":2}]
+
+> select *, level from ~lw as lv start with id = 1 connect by parent = prior id
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'LEVEL'
+
+> select id from ~t as t connect by level <= 3
+ERR 1109 42601 SQL compilation error: error line 1 at position 22
+PRIOR keyword is missing in Connect By statement.
+
+> select id from ~t as t connect by parent = id
+ERR 1109 42601 SQL compilation error: error line 1 at position 22
+PRIOR keyword is missing in Connect By statement.
+
+> select id from ~t as t connect by 1 = 1
+ERR 1109 42601 SQL compilation error: error line 1 at position 22
+PRIOR keyword is missing in Connect By statement.
+
+> select id from ~t as t start with id = 1 connect by nocycle parent = prior id
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 59 unexpected 'parent'.
+
+> select id from ~t as t start with id = 1 connect by parent = prior id having true
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 69 unexpected 'having'.
+
+> select id from ~t as t start with id = 1 connect by parent = prior id qualify true
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 69 unexpected 'qualify'.
+
+> select level, count(*) c from ~t as t start with id = 1 connect by parent = prior id group by level
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 84 unexpected 'group'.
+
+> select id from ~t as t start with id = 1
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 39 unexpected '<EOF>'.
+
+> select id, connect_by_root lv.level as r from ~lw as lv start with id = 1 connect by parent = prior id
+[{"ID":1,"R":1},{"ID":2,"R":2}]
+
+> select id, connect_by_root level from ~t as t start with id = 2 connect by parent = prior id
+[{"CONNECT_BY_ROOT LEVEL":1,"ID":2},{"CONNECT_BY_ROOT LEVEL":2,"ID":4},{"CONNECT_BY_ROOT LEVEL":2,"ID":6}]
+
+> select id, connect_by_root t.level from ~t as t start with id = 2 connect by parent = prior id
+[{"CONNECT_BY_ROOT T.LEVEL":1,"ID":2},{"CONNECT_BY_ROOT T.LEVEL":2,"ID":4},{"CONNECT_BY_ROOT T.LEVEL":2,"ID":6}]
+
+> select id, sys_connect_by_path(lv.level, '/') p from ~lw as lv start with id = 1 connect by parent = prior id
+[{"ID":1,"P":"/99"},{"ID":2,"P":"/99/98"}]
+
+> select id, sys_connect_by_path(level, '/') p from ~lw as lv start with id = 1 connect by parent = prior id
+[{"ID":1,"P":"/99"},{"ID":2,"P":"/99/98"}]
+
+> select id, sys_connect_by_path(level, '/') p from ~t as t start with id = 1 connect by parent = prior id
+ERR 904 42000 SQL compilation error: error line 1 at position 31
+invalid identifier 'LEVEL'
+
+> select id, sys_connect_by_path(t.level, '/') p from ~t as t start with id = 1 connect by parent = prior id
+ERR 904 42000 SQL compilation error: error line 1 at position 31
+invalid identifier 'T.LEVEL'
+
+> select max(connect_by_root id) m from ~t as t start with id = 1 connect by parent = prior id
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 27 unexpected 'id'.
+syntax error line 1 at position 27 unexpected 'id'.
+
+> select max(id) a, min(id) a from ~t as t start with id = 1 connect by parent = prior id
+[{"A":1,"A":6}]
+
+> select listagg(name, ',') within group (order by id) a, listagg(name, '-') within group (order by id) a from ~t as t start with id = 1 connect by parent = prior id
+[{"A":"root,a,b,c,d,e","A":"root-a-b-c-d-e"}]
+
+> select distinct top 1 level from ~t as t start with id = 1 connect by parent = prior id order by level
+[{"LEVEL":1},{"LEVEL":2},{"LEVEL":3}]
+
+> select id from ~lw as lv where lv.level = 98 start with id = 1 connect by parent = prior id
+[{"ID":2}]
+
+> select id from ~lw as lv where level = 98 start with id = 1 connect by parent = prior id
+[{"ID":2}]
+snowmock: ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'LEVEL'
+
+> select id from ~t as t where t.level = 2 start with id = 1 connect by parent = prior id
+ERR 904 42000 SQL compilation error: error line 1 at position 28
+invalid identifier 'T.LEVEL'
+
+> select id from ~t as t start with id = 1 connect by parent = prior id order siblings by name
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 75 unexpected 'siblings'.
+
+> select id, connect_by_isleaf from ~t as t start with id = 1 connect by parent = prior id
+ERR 904 42000 SQL compilation error: error line 1 at position 11
+invalid identifier 'CONNECT_BY_ISLEAF'
+
+> select id, connect_by_iscycle from ~t as t start with id = 1 connect by parent = prior id
+ERR 904 42000 SQL compilation error: error line 1 at position 11
+invalid identifier 'CONNECT_BY_ISCYCLE'
+
+> select id, count(*) c from ~t as t start with id = 1 connect by parent = prior id
+[{"C":6}]
+snowmock: ERR 979 42601 SQL compilation error:
+[T.ID] is not a valid group by expression
+
+> select id from ~t as t start with id = 1 connect by nocycle parent = prior id union all select 1
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 59 unexpected 'parent'.
+snowmock: ERR SNOWMOCK-0001
+
+> select * replace (max(id) as id) from ~t as t start with id = 1 connect by parent = prior id
+ERR 979 42601 SQL compilation error:
+[T.PARENT] is not a valid group by expression
+
+> create or replace view ~v1 as select id, id from ~t as t start with id = 1 connect by parent = prior id
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> create or replace view ~v2 (a, b) as select id, id from ~t as t start with id = 1 connect by parent = prior id
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> create or replace view ~v3 as select *, id from ~t as t start with id = 1 connect by parent = prior id
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> create or replace view ~v4 as select * from (select id, id from ~t as t start with id = 1 connect by parent = prior id)
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> create or replace view ~v5 (a, b) as select max(id) a, min(id) a from ~t as t start with id = 1 connect by parent = prior id
+ok
+
+> select * from ~v5
+[{"A":6,"B":1}]
+
+> create or replace view ~v6 as select max(level) m from ~t as t start with id = 1 connect by parent = prior id
+ERR 904 42000 SQL compilation error: error line 1 at position 40
+invalid identifier 'LEVEL'
+
+> create or replace view ~v7 as select id, row_number() over (order by id) r from ~t as t start with id = 1 connect by parent = prior id
+ERR 1123 42601 SQL compilation error:
+Window functions are not allowed in a CTEs recursive term.
+
+> create or replace view ~v8 (a, b) as select id, level from ~t as t start with id = 1 connect by parent = prior id
+ok
+
+> select * from ~v8
+[{"A":1,"B":1},{"A":3,"B":2},{"A":2,"B":2},{"A":5,"B":3},{"A":4,"B":3},{"A":6,"B":3}]
+
+> select id, level, connect_by_root (t.level) from ~t as t start with id = 1 connect by parent = prior id
+[{"CONNECT_BY_ROOT (T.LEVEL)":1,"ID":1,"LEVEL":1},{"CONNECT_BY_ROOT (T.LEVEL)":2,"ID":3,"LEVEL":2},{"CONNECT_BY_ROOT (T.LEVEL)":2,"ID":2,"LEVEL":2},{"CONNECT_BY_ROOT (T.LEVEL)":3,"ID":5,"LEVEL":3},{"CONNECT_BY_ROOT (T.LEVEL)":3,"ID":4,"LEVEL":3},{"CONNECT_BY_ROOT (T.LEVEL)":3,"ID":6,"LEVEL":3}]
+
+> create or replace view ~v9 as select max(id) + 1 c from ~t as t start with id = 1 connect by parent = prior id
+ERR 979 42601 SQL compilation error:
+[T.PARENT] is not a valid group by expression
+
+> create or replace view ~v10 as select id from ~t as t connect by parent = id
+ERR 1109 42601 SQL compilation error: error line 1 at position 52
+PRIOR keyword is missing in Connect By statement.
+
+> create or replace view ~v11 as select max(sys_connect_by_path(name, '/')) c from ~t as t start with id = 1 connect by parent = prior id
+ERR 2139 02000 SQL compilation error:
+Unknown function SYS_CONNECT_BY_PATH.
+snowmock: ok
+
+> create or replace view ~v12 as select id from ~t as t start with id = 1 connect by nocycle parent = prior id
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 89 unexpected 'parent'.
+snowmock: ok
+
+> CREATE TABLE ~g (id INT, tag VARCHAR(10))
+ok
+
+> INSERT INTO ~g VALUES (1,'x'),(2,'y'),(3,'z'),(4,'w'),(4,'v')
+[{"#rows inserted":5}]
+
+> select id, level from ~t start with id = 1 connect by parent = prior id and upper(name) <> 'A'
+[{"ID":1,"LEVEL":1},{"ID":3,"LEVEL":2},{"ID":5,"LEVEL":3}]
+snowmock: ERR SNOWMOCK-0001
+
+> select id, level from ~t start with id = 1 connect by coalesce(parent, -1) = prior id
+[{"ID":1,"LEVEL":1},{"ID":3,"LEVEL":2},{"ID":2,"LEVEL":2},{"ID":5,"LEVEL":3},{"ID":4,"LEVEL":3},{"ID":6,"LEVEL":3}]
+snowmock: ERR SNOWMOCK-0001
+
+> select id, level from ~t start with id = 1 connect by parent = prior id and parent in (select id from ~g where id < 3)
+[{"ID":1,"LEVEL":1},{"ID":3,"LEVEL":2},{"ID":2,"LEVEL":2},{"ID":4,"LEVEL":3},{"ID":6,"LEVEL":3}]
+snowmock: ERR SNOWMOCK-0001
+
+> select id, level from ~t start with id = (select min(id) from ~t) connect by parent = prior id
+[{"ID":1,"LEVEL":1},{"ID":3,"LEVEL":2},{"ID":2,"LEVEL":2},{"ID":5,"LEVEL":3},{"ID":4,"LEVEL":3},{"ID":6,"LEVEL":3}]
+
+> select id, level from ~t start with id = 1 connect by prior id = prior parent
+[{"ID":1,"LEVEL":1}]
+
+> select id, level from ~t start with id = 1 connect by (parent > prior id and id > prior id) or parent = prior id
+[{"ID":1,"LEVEL":1},{"ID":4,"LEVEL":2},{"ID":3,"LEVEL":2},{"ID":2,"LEVEL":2},{"ID":5,"LEVEL":2},{"ID":6,"LEVEL":2},{"ID":5,"LEVEL":3},{"ID":4,"LEVEL":3},{"ID":5,"LEVEL":3},{"ID":6,"LEVEL":3}]
+snowmock: ERR 1003 42000 SQL compilation error:
+syntax error: Expected: ), found: id
+
+> select id, level from ~t start with id = 1 connect by parent = prior (id + 0)
+ERR 1109 42601 SQL compilation error: error line 1 at position 76
+PRIOR keyword is missing in Connect By statement.
+snowmock: ERR SNOWMOCK-0001
+
+> select id from ~t connect by parent = prior id start with id = 1
+[{"ID":1},{"ID":3},{"ID":2},{"ID":5},{"ID":4},{"ID":6}]
+
+> select h.*, level from ~t h start with id = 1 connect by parent = prior id
+[{"ID":1,"LEVEL":1,"NAME":"root","PARENT":null},{"ID":3,"LEVEL":2,"NAME":"b","PARENT":1},{"ID":2,"LEVEL":2,"NAME":"a","PARENT":1},{"ID":5,"LEVEL":3,"NAME":"d","PARENT":3},{"ID":4,"LEVEL":3,"NAME":"c","PARENT":2},{"ID":6,"LEVEL":3,"NAME":"e","PARENT":2}]
+snowmock: ERR SNOWMOCK-0001
+
+> select id, sys_connect_by_path(name, name) p, sys_connect_by_path(name, 1) q from ~t start with id = 1 connect by parent = prior id
+[{"ID":1,"P":"rootroot","Q":"1root"},{"ID":3,"P":"rootrootbb","Q":"1root1b"},{"ID":2,"P":"rootrootaa","Q":"1root1a"},{"ID":5,"P":"rootrootbbdd","Q":"1root1b1d"},{"ID":4,"P":"rootrootaacc","Q":"1root1a1c"},{"ID":6,"P":"rootrootaaee","Q":"1root1a1e"}]
+snowmock: ERR SNOWMOCK-0001
+
+> select id from ~t start with id = 1 connect by parent = prior id order by id + 1 desc
+[{"ID":6},{"ID":5},{"ID":4},{"ID":3},{"ID":2},{"ID":1}]
+snowmock: ERR SNOWMOCK-0001
+
+> select id, connect_by_root name r from ~t
+[{"ID":4,"R":"c"},{"ID":1,"R":"root"},{"ID":3,"R":"b"},{"ID":2,"R":"a"},{"ID":5,"R":"d"},{"ID":6,"R":"e"}]
+snowmock: ERR SNOWMOCK-0001
+
+> select id, level from ~t start with id = 1 connect by parent = prior id union all select id, level * 10 from ~t start with id = 2 connect by parent = prior id
+[{"ID":1,"LEVEL":1},{"ID":3,"LEVEL":2},{"ID":2,"LEVEL":2},{"ID":5,"LEVEL":3},{"ID":4,"LEVEL":3},{"ID":6,"LEVEL":3},{"ID":2,"LEVEL":10},{"ID":4,"LEVEL":20},{"ID":6,"LEVEL":20}]
+snowmock: ERR SNOWMOCK-0001
+
+> select a.id, a.level l, b.l m from (select id, level from ~t start with id = 1 connect by parent = prior id) a join (select id, level l from ~t start with id = 2 connect by parent = prior id) b on a.id = b.id
+[{"ID":2,"L":2,"M":1},{"ID":4,"L":3,"M":2},{"ID":6,"L":3,"M":2}]
+snowmock: ERR SNOWMOCK-0001
+
+> select h.id, g.tag, level from ~t h join ~g g on g.id = h.id start with h.id = 1 connect by h.parent = prior h.id
+[{"ID":1,"LEVEL":1,"TAG":"x"},{"ID":3,"LEVEL":2,"TAG":"z"},{"ID":2,"LEVEL":2,"TAG":"y"},{"ID":4,"LEVEL":3,"TAG":"w"},{"ID":4,"LEVEL":3,"TAG":"v"}]
+snowmock: ERR SNOWMOCK-0001
+
+> select h.id, g.tag, level from ~t h, ~g g where g.id = h.id start with h.id = 1 connect by h.parent = prior h.id
+[{"ID":1,"LEVEL":1,"TAG":"x"},{"ID":3,"LEVEL":2,"TAG":"z"},{"ID":2,"LEVEL":2,"TAG":"y"},{"ID":4,"LEVEL":3,"TAG":"w"},{"ID":4,"LEVEL":3,"TAG":"v"}]
+snowmock: ERR SNOWMOCK-0001
+
+> select h.id, g.id gid, level from ~t h, ~g g where g.id = h.id and h.id <> 2 start with h.id = 1 connect by h.parent = prior h.id
+[{"GID":1,"ID":1,"LEVEL":1},{"GID":3,"ID":3,"LEVEL":2},{"GID":4,"ID":4,"LEVEL":3},{"GID":4,"ID":4,"LEVEL":3}]
+snowmock: ERR SNOWMOCK-0001
+
+> select h.id, g.id gid, level from ~t h join ~g g on g.id = h.id where h.id <> 2 start with h.id = 1 connect by h.parent = prior h.id
+[{"GID":1,"ID":1,"LEVEL":1},{"GID":3,"ID":3,"LEVEL":2},{"GID":4,"ID":4,"LEVEL":3},{"GID":4,"ID":4,"LEVEL":3}]
+snowmock: ERR SNOWMOCK-0001
+
+> select h.id, g.id gid, level from ~t h, ~g g where g.id < h.id start with h.id = 1 connect by h.parent = prior h.id order by 1, 2, 3
+[]
+snowmock: ERR SNOWMOCK-0001
+
+> select h.id, g.tag, level, sys_connect_by_path(g.tag, '/') p, connect_by_root g.tag as r from ~t h left join ~g g on g.id = h.id start with h.id = 1 connect by h.parent = prior h.id
+[{"ID":1,"LEVEL":1,"P":"/x","R":"x","TAG":"x"},{"ID":3,"LEVEL":2,"P":"/x/z","R":"x","TAG":"z"},{"ID":2,"LEVEL":2,"P":"/x/y","R":"x","TAG":"y"},{"ID":5,"LEVEL":3,"P":null,"R":"x","TAG":null},{"ID":4,"LEVEL":3,"P":"/x/y/w","R":"x","TAG":"w"},{"ID":4,"LEVEL":3,"P":"/x/y/v","R":"x","TAG":"v"},{"ID":6,"LEVEL":3,"P":null,"R":"x","TAG":null}]
+snowmock: ERR SNOWMOCK-0001
+
+> select * from ~t h join ~g g on g.id = h.id start with h.id = 1 connect by h.parent = prior h.id
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+snowmock: ERR SNOWMOCK-0001
+
+> select id from ~t h join ~g g on g.id = h.id start with h.id = 1 connect by h.parent = prior h.id
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'ID'
+snowmock: ERR SNOWMOCK-0001
+
+> select id, parent, level from (select * from values (1, null), (2, 1), (null, 1), (5, null), (6, null) v(id, parent)) start with id = 1 connect by parent = prior id
+[{"ID":1,"LEVEL":1,"PARENT":null},{"ID":2,"LEVEL":2,"PARENT":1},{"ID":null,"LEVEL":2,"PARENT":1}]

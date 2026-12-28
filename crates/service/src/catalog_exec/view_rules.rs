@@ -212,6 +212,10 @@ impl CatalogExec<'_> {
             Err(error) if ["000992", "001087", "001100"].contains(&error.code.as_str()) => {
                 return Err(error);
             }
+            // What a query with `CONNECT BY` can't have (recorded 2026-12-28).
+            Err(error) if ["000979", "001109", "001123"].contains(&error.code.as_str()) => {
+                return Err(error);
+            }
             Err(_) => return Ok(()),
         };
         if parsed.has_binds {
@@ -260,7 +264,9 @@ impl CatalogExec<'_> {
             // A view can read a sequence of the schema that reads it, which
             // isn't found here.
             Err(e) if e.code == "000904" && sequences => Ok(()),
-            Err(e) if ["002003", "000904", "002211"].contains(&e.code.as_str()) => Err(e),
+            // `002025` is that of two columns of one name beside `CONNECT BY`, in a
+            // `USING`, a `REPLACE` or an `UNPIVOT`: no read of the view gets past it.
+            Err(e) if ["002003", "000904", "002211", "002025"].contains(&e.code.as_str()) => Err(e),
             Err(_) => Ok(()),
         }
     }
