@@ -9,8 +9,8 @@ use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use super::Fixture;
 
 /// A Parquet file of `rows` rows in the columns of `t`.
-fn parquet(rows: usize, name: impl Fn(usize) -> String) -> Vec<u8> {
-    let ids: ArrayRef = Arc::new((0..rows).map(|i| i as i64).collect::<Int64Array>());
+fn parquet(rows: u32, name: impl Fn(u32) -> String) -> Vec<u8> {
+    let ids: ArrayRef = Arc::new((0..rows).map(i64::from).collect::<Int64Array>());
     let names: ArrayRef = Arc::new(StringArray::from_iter_values((0..rows).map(name)));
     let batch = RecordBatch::try_from_iter([("ID", ids), ("NAME", names)]).unwrap();
     snowmock_storage::stage::write_parquet(&batch).unwrap()
