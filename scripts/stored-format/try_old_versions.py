@@ -161,6 +161,10 @@ def session(binary: Path, data: Path) -> Iterator[snowflake.connector.SnowflakeC
             connection.cursor().execute(sql)
         yield connection
         connection.close()
+        # One that crashed at a statement answered the later ones with errors, which
+        # would pass for refusals.
+        if server.poll() is not None:
+            raise SystemExit(f"{binary} ended by itself, with status {server.returncode}")
     finally:
         server.terminate()
         server.wait()

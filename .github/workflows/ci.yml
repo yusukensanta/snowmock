@@ -287,15 +287,22 @@ jobs:
         with: { name: snowmock-bin, path: bin }
       - run: chmod +x bin/snowmock  # artifacts don't keep the executable bit
       # The version of the manifest, so that a commit is always tried against the
-      # same release, never against whatever is newest.
+      # same release, never against whatever is newest. For some minutes after a
+      # release its binary isn't uploaded yet: then the release before it.
       - name: Download the last release
         run: |
-          version=$(jq -er '."."' .github/.release-please-manifest.json)
-          name="snowmock-v$version-x86_64-unknown-linux-gnu"
-          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/v$version/$name.tar.gz"
+          current=$(jq -er '."."' .github/.release-please-manifest.json)
+          before=$(grep -oE '^## \[[0-9]+\.[0-9]+\.[0-9]+\]' CHANGELOG.md | sed -n '2s/[^0-9.]//gp')
           mkdir released
           cd released
-          curl -sSfL --retry 3 -O "$url" -O "$url.sha256"
+          for version in "$current" "$before"; do
+            name="snowmock-v$version-x86_64-unknown-linux-gnu"
+            url="https://github.com/yusukensanta/snowmock/releases/download/v$version/$name.tar.gz"
+            if curl -sSfL --retry 3 -O "$url" -O "$url.sha256"; then
+              break
+            fi
+            echo "::warning::v$version has no binary to download"
+          done
           sha256sum -c "$name.tar.gz.sha256"
           tar -xzf "$name.tar.gz"
           echo "RELEASED=$PWD/$name/snowmock" >> "$GITHUB_ENV"
