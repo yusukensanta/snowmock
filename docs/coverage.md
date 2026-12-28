@@ -635,7 +635,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SHOW DATA METRIC FUNCTIONS`](https://docs.snowflake.com/en/sql-reference/sql/show-data-metric-functions) | Stored only |
 | [`SHOW DATA MOVEMENT POLICIES`](https://docs.snowflake.com/en/sql-reference/sql/show-data-movement-policies) | Stored only |
 | [`SHOW DATA MOVEMENT RULES`](https://docs.snowflake.com/en/sql-reference/sql/show-data-movement-rules) | Stored only |
-| [`SHOW DATABASE ROLES`](https://docs.snowflake.com/en/sql-reference/sql/show-database-roles) | Stored only |
+| [`SHOW DATABASE ROLES`](https://docs.snowflake.com/en/sql-reference/sql/show-database-roles) | Emulated |
 | [`SHOW DATABASES`](https://docs.snowflake.com/en/sql-reference/sql/show-databases) | Emulated |
 | [`SHOW DATABASES IN FAILOVER GROUP`](https://docs.snowflake.com/en/sql-reference/sql/show-databases-in-failover-group) | Not supported |
 | [`SHOW DATABASES IN REPLICATION GROUP`](https://docs.snowflake.com/en/sql-reference/sql/show-databases-in-replication-group) | Not supported |

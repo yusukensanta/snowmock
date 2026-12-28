@@ -1460,6 +1460,49 @@ pub(crate) fn role_grants(grants: &[Grant]) -> Vec<(&str, &str)> {
     edges.collect()
 }
 
+/// The database roles of `database` that `role` has: those granted to it, to
+/// a role below it or to `PUBLIC`, and those granted to one of these.
+pub(crate) fn held_database_roles<'a>(
+    grants: &'a [Grant],
+    role: &str,
+    database: &str,
+) -> BTreeSet<&'a str> {
+    let edges = role_grants(grants);
+    let mut enabled = BTreeSet::from([role, "PUBLIC"]);
+    let below = roles::reached(&edges, &enabled);
+    let below: Vec<&str> = below.into_iter().map(|(role, _)| role).collect();
+    enabled.extend(below);
+    // The database role and who has it, within the database.
+    let of_database: Vec<(&str, &Grantee)> = grants
+        .iter()
+        .filter_map(|g| match &g.on {
+            Securable::Object(key)
+                if key.kind == DATABASE_ROLE && key.database.as_deref() == Some(database) =>
+            {
+                Some((key.name.as_str(), &g.grantee))
+            }
+            _ => None,
+        })
+        .collect();
+    let mut held: BTreeSet<&str> = BTreeSet::new();
+    loop {
+        let before = held.len();
+        for (name, grantee) in &of_database {
+            let has = match grantee {
+                Grantee::Role(role) => enabled.contains(role.as_str()),
+                Grantee::DatabaseRole { name, .. } => held.contains(name.as_str()),
+                Grantee::User(_) => false,
+            };
+            if has {
+                held.insert(name);
+            }
+        }
+        if held.len() == before {
+            return held;
+        }
+    }
+}
+
 /// The roles granted to a user, by name.
 pub(crate) fn roles_of(store: &dyn MetadataStore, user: &str) -> SfResult<Vec<String>> {
     let to = Grantee::User(user.to_string());
