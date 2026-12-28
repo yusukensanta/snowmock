@@ -82,7 +82,7 @@ Options of `COPY INTO <location>`: `FILE_FORMAT`, `HEADER`, `SINGLE`, `OVERWRITE
 
 ## Differences
 
-- **A failed `COPY` takes sequence and `AUTOINCREMENT` numbers**, one a row; Snowflake takes none (recorded 2026-12-28, #1186).
+- **A `COPY` that fails while its rows are inserted** (a `NOT NULL` violation, for one) takes sequence and `AUTOINCREMENT` numbers, one a row; Snowflake takes none (recorded 2026-12-28, #1186).
 - **The `PUT` and `GET` answers are snowmock's own.** It always says GCS, whatever cloud a real account is on, with a fixed token and no encryption key, and it has only the fields that the Python connector reads. Only that connector (5.4.0 and 4.8.1), the JDBC driver (4.4.2 in CI, 3.28.0 by hand), the Go driver (2.4.1) and the Node.js driver (3.5.0) are tested.
 - **`PUT` of a file that is already staged, with JDBC, Go or a Python connector before 5.** Without `OVERWRITE = TRUE` the staged file stays, but the driver reports `UPLOADED`, not `SKIPPED`: with a `presignedUrl` it doesn't ask whether the file is there. The Python cursor's own `_force_put_overwrite` argument has no effect, because the statement doesn't show it.
 - **Uploads by the 4.x connector's own `_upload`**, which `write_pandas` uses. It doesn't send the `PUT` again for each file, so every file goes to the URL of the first answer. `write_pandas` works, because it makes one `PUT` for each chunk, but not with `bulk_upload_chunks=True`, whose `PUT` has a pattern: it fails with a 404 that names the reason, where one URL would keep one chunk of many. A file that `_upload` compresses itself is staged without `.gz` at the end of its name. Both work with 5.4.0.

@@ -385,7 +385,11 @@ fn far_timestamps_into_the_three_kinds() {
     let rows = "0000-01-01 00:00:00\n0001-01-01 00:00:00.000000001\n\
                 9999-12-31 23:59:59.999999999\n10000-01-01 00:00:00\n\
                 1500-06-15 12:00:00 +0530\n2262-04-12 00:00:00\n";
-    f.put("put file:///tmp/far.csv @s/far auto_compress = false", "far.csv", rows);
+    f.put(
+        "put file:///tmp/far.csv @s/far auto_compress = false",
+        "far.csv",
+        rows,
+    );
     // The year 20,000 and the year -1, and one that fits.
     let far = [Some(568_971_820_800_i64), Some(-62_198_755_200), Some(1)];
     let units: [(&str, ArrayRef); 4] = [
@@ -424,7 +428,9 @@ fn far_timestamps_into_the_three_kinds() {
         f.run(&format!("create or replace table t (c {ty})"));
         for on_error in ["abort_statement", "continue"] {
             f.run("truncate table t");
-            let copy = format!("copy into t from @s/far/ file_format = (type = csv) on_error = {on_error}");
+            let copy = format!(
+                "copy into t from @s/far/ file_format = (type = csv) on_error = {on_error}"
+            );
             let copied = answer(&f, &copy);
             let stored = answer(&f, "select c::varchar from t");
             writeln!(seen, "{ty} <- csv {on_error}: {copied} => {stored}").unwrap();
