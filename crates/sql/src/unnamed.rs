@@ -293,8 +293,15 @@ impl Hide<'_> {
     /// it a query over the recursion, which has another name when the list has
     /// an aggregate, as names may repeat then.
     fn repeat_over_hierarchy(&self, body: &SetExpr) -> Option<String> {
-        let SetExpr::Select(select) = body else {
-            return None;
+        let select = match body {
+            SetExpr::Select(select) => select,
+            // A branch in parentheses is a query, which is checked on its own.
+            SetExpr::SetOperation { left, right, .. } => {
+                return self
+                    .repeat_over_hierarchy(left)
+                    .or_else(|| self.repeat_over_hierarchy(right));
+            }
+            _ => return None,
         };
         let [TableWithJoins { relation, joins }] = select.from.as_slice() else {
             return None;
@@ -302,7 +309,9 @@ impl Hide<'_> {
         let TableFactor::Table { name, .. } = relation else {
             return None;
         };
-        if !joins.is_empty() || parts(name) != [crate::connect_by::RECURSION] {
+        let recursion = matches!(parts(name).as_slice(), [name]
+            if crate::connect_by::is_recursion(name));
+        if !joins.is_empty() || !recursion {
             return None;
         }
         let mut seen = BTreeSet::new();

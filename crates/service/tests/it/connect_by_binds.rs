@@ -65,4 +65,10 @@ fn binds_keep_the_order_of_the_text() {
     // An `ORDER BY` of an expression sorts a query around the hierarchy.
     let sql = format!("select id from h start with id = ? {by} order by id * ?");
     assert_eq!(ids(&sql, &["2", "-1"]), [4, 2]);
+    // Each branch of a set operation has a hierarchy of its own.
+    let sql = format!(
+        "select id + ? from h start with id = ? {by} union all \
+         select id from h where id < ? start with id = ? {by} order by 1"
+    );
+    assert_eq!(ids(&sql, &["10", "2", "3", "1"]), [1, 2, 12, 14]);
 }
