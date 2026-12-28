@@ -395,7 +395,8 @@ enum Recode {
     Hex,
 }
 
-/// The engine function behind [`read_call`], [`write_call`] and [`own_call`].
+/// The engine function behind [`read_call`], [`write_call`], [`own_call`] and
+/// [`hex_call`].
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Recoded {
     what: Recode,
