@@ -52,6 +52,8 @@ def check(row, column, expected):
     got = row[column]
     if isinstance(expected, dt.datetime) and expected.tzinfo:
         assert got.tzinfo is not None, column
+        if column == "tz":  # keeps the offset it was given; LTZ takes the session's
+            assert got.utcoffset() == expected.utcoffset(), column
     assert got == expected, column
 
 
@@ -191,24 +193,35 @@ def test_write_pandas_of_datetimes_needs_logical_types(engine):
     """Without `use_logical_type` Snowflake stores dates millions of years on;
     snowmock refuses instead."""
     frame = pd.DataFrame({"AT": pd.to_datetime(["2024-01-01 10:00:00"])})
-    with pytest.raises(Exception, match="not supported by snowmock yet"):
+    with pytest.raises(Exception, match="Parquet column 'AT'.*seconds since 1970"):
         frame.to_sql("loaded", engine, index=False, method=pd_writer)
 
 
+def gap(statement, issue, message, name):
+    """A statement snowmock does not have yet. `name` names the test's database."""
+    mark = pytest.mark.xfail(reason=issue, raises=AssertionError, strict=True)
+    return pytest.param(statement, message, id=name, marks=mark)
+
+
 @pytest.mark.parametrize(
-    "statement",
+    "statement, message",
     [
-        pytest.param(
-            "describe table t type = stage",
-            marks=pytest.mark.xfail(reason="#1194", strict=True),
-        ),
-        pytest.param(
+        gap("describe table t type = stage", "#1194", "TYPE = STAGE is not supported", "describe_stage"),
+        gap(
             "alter table t alter column a set not null, column a comment 'x'",
-            marks=pytest.mark.xfail(reason="#1195", strict=True),
+            "#1195",
+            "two changes of one column is not supported",
+            "alter_twice",
         ),
     ],
 )
-def test_statements_snowmock_does_not_have_yet(engine, statement):
+def test_gap(engine, statement, message):
     with engine.begin() as c:
         c.exec_driver_sql("create table t (a int)")
-        c.exec_driver_sql(statement)
+        try:
+            c.exec_driver_sql(statement)
+        except sa.exc.ProgrammingError as error:
+            # Only the known refusal is expected: another error fails the test.
+            if message not in str(error):
+                raise
+            raise AssertionError(str(error)) from error
