@@ -1528,6 +1528,8 @@ impl Service {
         // Also when `EXECUTE IMMEDIATE` found the text in a variable.
         let text = text.as_deref().map(|text| self.redacted(text));
         let sql = text.as_deref().unwrap_or(sql);
+        snowmock_sql::check_binary_literals(sql)
+            .map_err(|error| self.failed_early(session, error, mode))?;
         if let Some(snowmock_sql::StatementText::File(location)) =
             snowmock_sql::execute_immediate(sql)
                 .map_err(|error| self.failed_early(session, error, mode))?
