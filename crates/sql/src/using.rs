@@ -1009,6 +1009,7 @@ impl<'a> Rewriter<'a> {
                 let Expr::Function(function) = expr else {
                     return ControlFlow::Continue(());
                 };
+                let hashes = crate::star::hashes(function);
                 let Some(options) = crate::star::of_all(function).filter(|_| self.queries == 0)
                 else {
                     return ControlFlow::Continue(());
@@ -1034,7 +1035,9 @@ impl<'a> Rewriter<'a> {
                         continue;
                     }
                     let name = Expr::value(Value::SingleQuotedString(name));
-                    for arg in [name, *value] {
+                    // A hash takes the values alone.
+                    let name = (!hashes).then_some(name);
+                    for arg in name.into_iter().chain([*value]) {
                         args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(arg)));
                     }
                 }
