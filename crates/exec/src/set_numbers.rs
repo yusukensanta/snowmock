@@ -178,6 +178,9 @@ const TEXT_TYPE: Fixed = (18, 5);
 fn target(branches: &[&LogicalPlan], i: usize) -> Result<Option<Target>> {
     let mut number: Option<Fixed> = None;
     let mut texts: Option<Fixed> = None;
+    // Their digits count only beside a number: two texts are two texts,
+    // however long a number one of them writes.
+    let mut literals = Vec::new();
     let mut float = false;
     let add = |to: &mut Option<Fixed>, f: Fixed| {
         *to = Some(to.map_or(f, |t| iff::common(t, f)));
@@ -188,14 +191,15 @@ fn target(branches: &[&LogicalPlan], i: usize) -> Result<Option<Target>> {
             Branch::Null => {}
             Branch::Number(f) => add(&mut number, f),
             Branch::Float => float = true,
-            Branch::Literal(text) => add(&mut texts, literal_type(text)?),
+            Branch::Literal(text) => literals.push(text.to_string()),
             Branch::Text => add(&mut texts, TEXT_TYPE),
             Branch::Other => return Ok(None),
         }
     }
     if float {
         // Numbers beside a `FLOAT` are left to the engine and [`union`].
-        return Ok(texts.map(|_| Target {
+        let any = texts.is_some() || !literals.is_empty();
+        return Ok(any.then_some(Target {
             to: DataType::Float64,
             texts: true,
         }));
@@ -203,6 +207,9 @@ fn target(branches: &[&LogicalPlan], i: usize) -> Result<Option<Target>> {
     let Some(mut found) = number else {
         return Ok(None);
     };
+    for text in &literals {
+        add(&mut texts, literal_type(text)?);
+    }
     let has_texts = texts.is_some();
     if let Some(texts) = texts {
         found = iff::common(found, texts);
@@ -308,11 +315,52 @@ fn original(plan: &LogicalPlan, i: usize) -> (Expr, &DFSchema) {
         while let Some((value, _)) = set_cells::marked(expr) {
             expr = value;
         }
+        // A literal keeps its digits through the subqueries and CTEs around it.
+        if let Expr::Column(column) = expr
+            && let Some(literal) = literal_below(&p.input, column)
+        {
+            return (literal, p.input.schema());
+        }
         return (expr.clone(), p.input.schema());
     }
     let (qualifier, field) = plan.schema().qualified_field(i);
     let column = Expr::Column(Column::new(qualifier.cloned(), field.name()));
     (column, plan.schema())
+}
+
+/// The literal that `column` of `plan` is, if `SELECT` lists of subqueries and
+/// CTEs hand one up unchanged (#231). Not through a join or an aggregate.
+fn literal_below(plan: &LogicalPlan, column: &Column) -> Option<Expr> {
+    let at = plan.schema().maybe_index_of_column(column)?;
+    let mut plan = plan;
+    loop {
+        plan = match plan {
+            LogicalPlan::SubqueryAlias(alias) => &alias.input,
+            LogicalPlan::Filter(filter) => &filter.input,
+            LogicalPlan::Sort(sort) => &sort.input,
+            LogicalPlan::Limit(limit) => &limit.input,
+            LogicalPlan::Distinct(Distinct::All(input)) => input,
+            _ => break,
+        };
+    }
+    let LogicalPlan::Projection(p) = plan else {
+        return None;
+    };
+    let mut expr = p.expr.get(at)?;
+    loop {
+        expr = match expr {
+            Expr::Alias(alias) => &alias.expr,
+            expr => match set_cells::marked(expr) {
+                Some((value, _)) => value,
+                None => break,
+            },
+        };
+    }
+    match expr {
+        Expr::Literal(..) => Some(expr.clone()),
+        Expr::Column(column) => literal_below(&p.input, column),
+        _ => None,
+    }
 }
 
 /// `plan` with each chain of unions that mixes strings with numbers in a column
