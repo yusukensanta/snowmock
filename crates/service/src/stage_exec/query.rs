@@ -209,6 +209,7 @@ impl CatalogExec<'_> {
             unseen: None,
             zone: &zone,
             truncate: false,
+            limit: staging.stages.max_decompressed(),
         };
         let mut digests: BTreeMap<std::rc::Rc<str>, String> = BTreeMap::new();
         let listed = Self::staged_files(read, &stage, &staging)?;

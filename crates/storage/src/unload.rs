@@ -112,7 +112,7 @@ mod tests {
             let files = write_parquet_files(&batch, snappy, 1).unwrap();
             let rows: Vec<_> = files.iter().map(|(_, rows)| *rows).collect();
             assert_eq!(rows, [4096, 4096, 1808]);
-            let read = read_parquet(files[1].0.clone(), false).unwrap();
+            let read = read_parquet(files[1].0.clone(), false, u64::MAX).unwrap();
             assert_eq!(read[0], batch.slice(4096, read[0].num_rows()));
             assert_eq!(
                 write_parquet_files(&batch, snappy, u64::MAX).unwrap().len(),
