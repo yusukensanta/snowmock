@@ -1692,7 +1692,9 @@ impl Service {
                     .sessions
                     .read()
                     .map_err(|_| SfError::internal("session store poisoned"))?;
-                Some(if !sessions.values().any(|s| s.id == *id) {
+                // One that logs out has left the sessions while its statement ends.
+                let known = sessions.values().any(|s| s.id == *id) || self.running.has(*id);
+                Some(if !known {
                     "invalid session id".to_string()
                 } else if execute {
                     let cancelled = self.running.cancel_session(*id, &session.running);
@@ -1752,14 +1754,8 @@ impl Service {
             Compiled::SetVariables(mut assignments) => {
                 self.cancel_now(s, assignments.iter_mut().map(|(_, expr)| expr), mode)
                     .map_err(with_id)?;
-                let out = set_variables(
-                    (s, self.catalog.as_ref()),
-                    assignments,
-                    binds,
-                    mode,
-                    self.clock.now(),
-                )
-                .map_err(with_id)?;
+                let from = (&mut *s, self.catalog.as_ref());
+                let out = set_variables(from, assignments, binds, mode, now).map_err(with_id)?;
                 (out.0, out.1, None)
             }
             Compiled::SetVariablesFromQuery { names, query } => self

@@ -55,7 +55,13 @@ fails with `000604`.
   Snowflake cancels it too (recorded).
 - Both functions take only literals, in a `SELECT` without `FROM` or in `SET`.
 - A statement that has already changed something is counted and answered as cancelled, and
-  runs to its end.
+  runs to its end; a block, a procedure or a script file then stops at its next statement.
+- A statement sent on the session that it is to cancel waits for that session like any
+  other, so it can't cancel what runs there; on Snowflake statements of one session run at
+  once. Use another session, or the driver's abort.
+- A statement that fails after such a function has run doesn't undo the cancel (not
+  recorded).
+- A function whose body is a block can't call either function (`SNOWMOCK-0001`).
 - A lost connection never cancels, also with `ABORT_DETACHED_QUERY = TRUE`
   ([#1200](https://github.com/yusukensanta/snowmock/issues/1200)).
 - An `asyncExec` request is answered when its statement has ended, so its driver learns the

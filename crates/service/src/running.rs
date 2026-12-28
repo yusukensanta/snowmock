@@ -32,6 +32,11 @@ impl Running {
         request.is_some()
     }
 
+    /// Whether a request of this session runs or waits.
+    pub(crate) fn has(&self, session: u64) -> bool {
+        self.requests().values().any(|r| r.session == session)
+    }
+
     /// Cancels the requests of a session, also those that wait, but not the one that asks,
     /// and says how many they were.
     pub(crate) fn cancel_session(&self, session: u64, asking: &Cancel) -> usize {

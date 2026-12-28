@@ -280,3 +280,33 @@ fn a_statement_does_not_cancel_itself() {
     let sql = "begin select system$cancel_all_queries(1); return 'ran on'; end";
     assert_eq!(value(&service, &token, sql), text("ran on"));
 }
+
+#[test]
+fn a_session_that_logs_out_can_still_be_cancelled() {
+    let service = service();
+    let token = login(&service);
+    let other = login(&service);
+    let Value::Text(session) = value(&service, &token, "select current_session()") else {
+        panic!("no session id");
+    };
+    let running = service.admit(&token, None).unwrap();
+    service.close(&token).unwrap();
+    let sql = format!("select system$cancel_all_queries({session})");
+    assert_eq!(value(&service, &other, &sql), text("1 cancelled."));
+    assert!(running.cancel.stopped());
+}
+
+#[test]
+fn a_function_with_a_block_cannot_cancel() {
+    let service = service();
+    let token = login(&service);
+    for sql in [
+        "create database d",
+        "create function f() returns varchar language sql as \
+         'begin return system$cancel_query(\\'x\\'); end'",
+    ] {
+        run(&service, &token, sql);
+    }
+    let failed = service.execute(&token, "select f()").unwrap_err();
+    assert_eq!(failed.error.code, "SNOWMOCK-0001", "{}", failed.error);
+}

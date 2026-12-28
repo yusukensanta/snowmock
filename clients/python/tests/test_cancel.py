@@ -24,8 +24,9 @@ def test_cancel_all_queries_of_another_session(connect):
     statement.start()
     cancel = f"select system$cancel_all_queries({busy.session_id})"
     # The server may not have the statement yet when the first one arrives.
-    while other.cursor().execute(cancel).fetchone()[0] == "0 cancelled.":
-        pass
+    while statement.is_alive():
+        if other.cursor().execute(cancel).fetchone()[0] != "0 cancelled.":
+            break
     statement.join(60)
     assert not statement.is_alive()
     assert [(error.errno, error.sqlstate) for error in failed] == [(604, "57014")]
