@@ -141,17 +141,25 @@ fn tables_of_one_name_in_two_schemas_have_a_count_each() {
     assert_eq!(cells(&out), ["1|1"]);
 }
 
-/// A column that a clause leaves out takes a value of its sequence for each row
-/// of the query, taken by the clause or not (recorded 2026-12-28, #701).
+/// A column that a clause leaves out takes a value of its sequence or identity
+/// for each row of the query, taken by the clause or not (recorded 2026-12-28,
+/// #701).
 #[test]
 fn a_left_out_default_uses_a_value_for_every_row() {
     let s = session();
     s.run("create sequence seq");
     s.run("create table q (a int, id int default seq.nextval)");
-    for _ in 0..2 {
-        s.run("insert all when k = 2 then into q (a) values (k) select column1 k from values (1), (2), (3)");
+    s.run("create table r (a int, id int autoincrement)");
+    for table in ["q", "r"] {
+        for _ in 0..2 {
+            s.run(&format!(
+                "insert all when k = 2 then into {table} (a) values (k) \
+                 select column1 k from values (1), (2), (3)"
+            ));
+        }
+        let ids = s.rows(&format!("select a, id from {table} order by id"));
+        assert_eq!(ids, ["2|2", "2|5"], "{table}");
     }
-    assert_eq!(s.rows("select a, id from q order by id"), ["2|2", "2|5"]);
 }
 
 #[test]
