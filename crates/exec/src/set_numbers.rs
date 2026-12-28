@@ -308,11 +308,52 @@ fn original(plan: &LogicalPlan, i: usize) -> (Expr, &DFSchema) {
         while let Some((value, _)) = set_cells::marked(expr) {
             expr = value;
         }
+        // A literal keeps its digits through the subqueries and CTEs around it.
+        if let Expr::Column(column) = expr
+            && let Some(literal) = literal_below(&p.input, column)
+        {
+            return (literal, p.input.schema());
+        }
         return (expr.clone(), p.input.schema());
     }
     let (qualifier, field) = plan.schema().qualified_field(i);
     let column = Expr::Column(Column::new(qualifier.cloned(), field.name()));
     (column, plan.schema())
+}
+
+/// The literal that `column` of `plan` is, if `SELECT` lists of subqueries and
+/// CTEs hand one up unchanged (#231). Not through a join or an aggregate.
+fn literal_below(plan: &LogicalPlan, column: &Column) -> Option<Expr> {
+    let at = plan.schema().maybe_index_of_column(column)?;
+    let mut plan = plan;
+    loop {
+        plan = match plan {
+            LogicalPlan::SubqueryAlias(alias) => &alias.input,
+            LogicalPlan::Filter(filter) => &filter.input,
+            LogicalPlan::Sort(sort) => &sort.input,
+            LogicalPlan::Limit(limit) => &limit.input,
+            LogicalPlan::Distinct(Distinct::All(input)) => input,
+            _ => break,
+        };
+    }
+    let LogicalPlan::Projection(p) = plan else {
+        return None;
+    };
+    let mut expr = p.expr.get(at)?;
+    loop {
+        expr = match expr {
+            Expr::Alias(alias) => &alias.expr,
+            expr => match set_cells::marked(expr) {
+                Some((value, _)) => value,
+                None => break,
+            },
+        };
+    }
+    match expr {
+        Expr::Literal(..) => Some(expr.clone()),
+        Expr::Column(column) => literal_below(&p.input, column),
+        _ => None,
+    }
 }
 
 /// `plan` with each chain of unions that mixes strings with numbers in a column
