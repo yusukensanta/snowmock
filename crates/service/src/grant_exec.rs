@@ -600,9 +600,12 @@ impl CatalogExec<'_> {
         let bulk = matches!(on, Target::All { .. });
         if let Grantee::DatabaseRole { database, .. } = &grantee {
             // Neither is recorded.
-            if matches!(on, Target::Future { .. })
-                || !targets.iter().all(|t| inside_database(&t.on, database))
-            {
+            let elsewhere = match on {
+                // It may match nothing.
+                Target::All { within, .. } => self.within(within, "GRANT")?.0 != *database,
+                _ => !targets.iter().all(|t| inside_database(&t.on, database)),
+            };
+            if matches!(on, Target::Future { .. }) || elsewhere {
                 return Err(SfError::not_supported(
                     "privileges for a database role on the account, on objects outside its \
                      database or on future objects",
@@ -693,11 +696,10 @@ impl CatalogExec<'_> {
             && let Some(first) = dependents.first()
         {
             return Err(SfError::not_supported(format!(
-                "REVOKE without CASCADE of {}, which the grantee granted on to {} {} (Snowflake \
+                "REVOKE without CASCADE of {}, which the grantee granted on to {} (Snowflake \
                  refuses this with an error that snowmock does not know),",
                 first.privilege,
-                first.grantee.kind(),
-                first.grantee.name()
+                grantee_in_errors(&first.grantee)
             )));
         }
         revokes.extend(dependents.into_iter().map(|g| Revoke {
@@ -1168,15 +1170,14 @@ fn no_dependent_grant(grants: &[Grant], key: &ObjectKey) -> SfResult<()> {
         "003036",
         "23001",
         format!(
-            "SQL execution error: Dependent grant of privilege '{}' on securable '{}' to {} '{}' \
+            "SQL execution error: Dependent grant of privilege '{}' on securable '{}' to {} \
              exists.  It must be revoked first.  More than one dependent grant may exist: use \
              'SHOW GRANTS' command to view them.  To revoke all dependent grants while \
              transferring object ownership, use convenience command 'GRANT OWNERSHIP ON \
              <target_objects> TO <target_role> REVOKE CURRENT GRANTS'.",
             g.privilege,
             key_name(key),
-            g.grantee.kind().to_lowercase(),
-            g.grantee.name()
+            grantee_in_errors(&g.grantee)
         ),
     ))
 }
@@ -1214,6 +1215,18 @@ fn dependents_of<'a>(
         lost.push(next);
     }
     lost.split_off(of_the_grantee)
+}
+
+/// A grantee as an error message names it. A database role is a role there,
+/// with its database (recorded 2026-12-27 for `003036`).
+fn grantee_in_errors(grantee: &Grantee) -> String {
+    match grantee {
+        Grantee::Role(name) => format!("role '{name}'"),
+        Grantee::User(name) => format!("user '{name}'"),
+        Grantee::DatabaseRole { database, name } => {
+            format!("role '{}'", qualified(&[database, name]))
+        }
+    }
 }
 
 /// Whether a securable is in `database`, or is that database.

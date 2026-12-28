@@ -255,7 +255,16 @@ fn a_database_role_takes_privileges() {
         "grant create database on account to database role d.r",
         "grant select on future tables in database d to database role d.r",
         "grant ownership on table d.public.t to database role d.r",
+        // Also when there is nothing there.
+        "grant select on all views in database other to database role d.r",
     ] {
         assert_eq!(code(sql), "SNOWMOCK-0001", "{sql}");
     }
+    // Snowflake calls it a role here, with its database (recorded).
+    let refused = svc
+        .execute(&token, "grant ownership on table d.public.t to role a")
+        .unwrap_err()
+        .error
+        .message;
+    assert!(refused.contains("to role 'D.R' exists"), "{refused}");
 }
