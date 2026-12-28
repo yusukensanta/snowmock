@@ -540,21 +540,23 @@ pub enum Unread {
     TooLarge,
 }
 
-/// The rows that are decoded at once, so that a file over the limit is found
-/// soon after it.
-const BATCH_ROWS: usize = 128;
+/// The rows that are decoded at once: few, since the limit is checked after
+/// each of them.
+const BATCH_ROWS: usize = 32;
 
 /// The rows of a file, of at most `limit` bytes. The sizes that the file says
 /// its columns have are checked first; they can be wrong, or far below what an
-/// encoded value gives, so what is decoded is counted too. A page is still
-/// taken at the size that its header gives, which the format bounds to 2 GiB.
+/// encoded value gives, so what is decoded is counted too. Before that count,
+/// memory can hold [`BATCH_ROWS`] rows more, however large they are (one large
+/// value that they all repeat, or long lists), and a page at the size that its
+/// header gives.
 fn decoded(
     builder: ParquetRecordBatchReaderBuilder<bytes::Bytes>,
     limit: u64,
 ) -> Result<Vec<RecordBatch>, Unread> {
     let groups = builder.metadata().row_groups().iter();
     let said = groups
-        .flat_map(|group| group.columns())
+        .flat_map(parquet::file::metadata::RowGroupMetaData::columns)
         .map(|column| u64::try_from(column.uncompressed_size()).unwrap_or(0))
         .fold(0, u64::saturating_add);
     if said > limit {
