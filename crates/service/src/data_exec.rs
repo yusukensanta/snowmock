@@ -22,8 +22,8 @@ use snowmock_core::stack::{self, on_own_stack, on_stack};
 use snowmock_core::types::{MAX_BINARY_LENGTH, MAX_VARCHAR_LENGTH};
 use snowmock_core::{Ident, SfError, SfResult, SfType, Value};
 use snowmock_exec::{
-    ColumnSpec, Inserted, Planning, Refused, ResultColumn, ScanStats, StatementTime, TableInput,
-    Target, is_far_timestamp, stack_for,
+    ColumnSpec, HeldColumn, HeldTable, Inserted, Planning, Refused, ResultColumn, ScanStats,
+    StatementTime, TableInput, Target, is_far_timestamp, stack_for,
 };
 use snowmock_sql::{
     BindLiteral, Compiled, ContextFunction, ObjName, SessionCalls, SqlQuery, Stars, VariableRef,
@@ -33,7 +33,7 @@ use snowmock_storage::PartitionInfo;
 
 use crate::catalog_exec::{CatalogExec, Output};
 use crate::info_schema::{missing, no_privileges};
-use crate::stage_exec::Unseen;
+use crate::stage_exec::{RECORDS, Unseen, records_from};
 use crate::table_writes::TableWrites;
 use crate::txn::Writes;
 use crate::view_memo;
@@ -134,6 +134,22 @@ fn pivot_order(a: &Value, b: &Value) -> std::cmp::Ordering {
         ) => (a, first).cmp(&(b, second)),
         (Value::Binary(a), Value::Binary(b)) => a.cmp(b),
         _ => Ordering::Equal,
+    }
+}
+
+/// A table of the statement's own that is listed while this lives: the
+/// context can run another statement, which must not read it.
+struct Listed<'a> {
+    held: &'a std::cell::RefCell<Vec<HeldTable>>,
+    name: [String; 3],
+}
+
+impl Drop for Listed<'_> {
+    fn drop(&mut self) {
+        let mut held = self.held.borrow_mut();
+        if let Some(at) = held.iter().rposition(|h| h.input.name == self.name) {
+            held.remove(at);
+        }
     }
 }
 
@@ -707,6 +723,71 @@ impl CatalogExec<'_> {
             bind_literal(bind, None)
         })?;
         self.with_results(bound)
+    }
+
+    /// A bulk `INSERT` of text arrays (#1184) as a query over them: the
+    /// arrays are a table that lives as long as the returned guard. `None`
+    /// where the list is anything else than one row of placeholders, each
+    /// bound to an array of `TEXT`, for columns that aren't semi-structured:
+    /// then a literal is written for every cell, as in [`Self::bound_rows`].
+    fn held_arrays(
+        &self,
+        table: &Table,
+        positions: &[usize],
+        source: &SqlQuery,
+    ) -> SfResult<Option<(SqlQuery, Listed<'_>)>> {
+        let Some(binds) = source.placeholder_row() else {
+            return Ok(None);
+        };
+        let semi_structured = positions.iter().any(|&p| {
+            matches!(
+                table.columns[p].ty,
+                SfType::Variant | SfType::Object | SfType::Array
+            )
+        });
+        let lengths: Vec<usize> = self
+            .binds
+            .values()
+            .filter_map(|b| b.array.as_ref().map(Vec::len))
+            .collect();
+        let Some(&rows) = lengths.first() else {
+            return Ok(None);
+        };
+        // What fails for these is left to the path that says how.
+        if semi_structured || rows == 0 || lengths.iter().any(|&n| n != rows) {
+            return Ok(None);
+        }
+        let mut held = Vec::with_capacity(binds.len());
+        for (i, position) in binds.iter().enumerate() {
+            let values = self.binds.get(position).filter(|b| b.is_text());
+            let Some(values) = values.and_then(|b| b.array.as_deref()) else {
+                return Ok(None);
+            };
+            let column = ColumnSpec {
+                id: 0,
+                name: format!("$c{i}"),
+                ty: SfType::TEXT,
+                nullable: true,
+                fill: None,
+            };
+            held.push((column, HeldColumn::Texts(values)));
+        }
+        let items: Vec<String> = (0..held.len()).map(|i| format!("\"$c{i}\"")).collect();
+        let sql = format!("SELECT {} FROM {}", items.join(", "), records_from(None));
+        let Compiled::Query(query) = snowmock_sql::compile(&sql)? else {
+            return Err(SfError::internal("bound arrays are no query"));
+        };
+        let name = RECORDS.map(str::to_string);
+        let held = self.engine.hold_columns(name, held, rows, self.now)?;
+        let name = held.input.name.clone();
+        self.held.borrow_mut().push(held);
+        Ok(Some((
+            query,
+            Listed {
+                held: &self.held,
+                name,
+            },
+        )))
     }
 
     /// Fills in an INSERT's placeholders: one row per element when the binds
@@ -1300,8 +1381,11 @@ impl CatalogExec<'_> {
         source: SqlQuery,
         how: &Rows,
     ) -> SfResult<Output> {
-        column_positions(&found.0, columns)?;
-        let bound = self.bound_rows(&source)?;
+        let positions = column_positions(&found.0, columns)?;
+        let (bound, _arrays) = match self.held_arrays(&found.0, &positions, &source)? {
+            Some((query, held)) => (query, Some(held)),
+            None => (self.bound_rows(&source)?, None),
+        };
         drop(source);
         // Here, and not only in `prepare`: a VALUES list is written out again below.
         let bound = self.with_sequences(&bound, None).unwrap_or(bound);

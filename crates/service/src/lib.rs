@@ -606,6 +606,11 @@ impl Bind {
         }
     }
 
+    /// Whether its values are strings as a client sent them.
+    pub(crate) fn is_text(&self) -> bool {
+        self.bind_type == "TEXT" && self.typed.is_none()
+    }
+
     /// The variable of a block with this type and value.
     pub(crate) fn typed(ty: SfType, value: Value) -> Self {
         let text = match (&value, ty) {
