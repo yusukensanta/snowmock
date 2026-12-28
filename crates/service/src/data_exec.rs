@@ -810,6 +810,11 @@ impl CatalogExec<'_> {
             };
             columns.into_iter().map(Cow::Borrowed).collect()
         } else {
+            // Arrays that no placeholder uses still decide what the list
+            // inserts, or that it is refused.
+            if self.binds.values().any(|b| b.array.is_some()) {
+                return Ok(None);
+            }
             let Some(rows) = source.constant_rows() else {
                 return Ok(None);
             };
@@ -1471,15 +1476,17 @@ impl CatalogExec<'_> {
         how: &Rows,
     ) -> SfResult<Output> {
         let positions = column_positions(&found.0, columns)?;
-        let (bound, _arrays) = match self.held_values(&found.0, &positions, &source)? {
+        let (bound, held_rows) = match self.held_values(&found.0, &positions, &source)? {
             Some((query, held)) => (query, Some(held)),
             None => (self.bound_rows(&source)?, None),
         };
         drop(source);
         // Here, and not only in `prepare`: a VALUES list is written out again below.
         let bound = self.with_sequences(&bound, None).unwrap_or(bound);
-        // Only a source that reads a table can have to be read again.
-        let again = (how.replace() && !bound.tables().is_empty()).then(|| bound.clone());
+        // Only a source that reads a table can have to be read again, and the
+        // table that holds the values is not one.
+        let reads = held_rows.is_none() && !bound.tables().is_empty();
+        let again = (how.replace() && reads).then(|| bound.clone());
         let mut next = Some(bound);
         let mut found = found;
         let mut _held = None;
@@ -1490,7 +1497,12 @@ impl CatalogExec<'_> {
         for attempt in 1..=CHANGE_ATTEMPTS {
             let Some(bound) = next.take() else { break };
             let last = attempt == CHANGE_ATTEMPTS;
-            let (written, done) = self.write_rows(&found, columns, bound, how, last)?;
+            let (written, mut done) = self.write_rows(&found, columns, bound, how, last)?;
+            // The partition of the table that holds the values is not scanned
+            // data.
+            if held_rows.is_some() {
+                done.scan = None;
+            }
             if written {
                 return Ok(done);
             }

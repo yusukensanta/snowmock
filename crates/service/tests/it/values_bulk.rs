@@ -1,13 +1,15 @@
 //! What an `INSERT` of a `VALUES` list of constants answers. The snapshots were
 //! taken when every such list went through the engine as a `VALUES` list
 //! (#1192), so they hold whatever way is taken today to the same answers and
-//! error texts.
+//! error texts. One answer differs since: a failed insert takes one sequence
+//! number a row, where it took two.
 
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::Arc;
 
 use snowmock_core::{Timestamp, Value, VirtualClock};
-use snowmock_service::{Credentials, RequestedContext, Service};
+use snowmock_service::{Bind, Credentials, RequestedContext, Service};
 
 const TYPES: [&str; 9] = [
     "number(10,2)",
@@ -182,4 +184,39 @@ fn other_shapes_of_a_list() {
     step("insert into t (a, c) values (1, 1), (2, 2), (3, 3)");
     step("select count(*), count(distinct id), count(distinct n), min(id) from t");
     insta::assert_snapshot!(seen);
+}
+
+/// Array bindings that no placeholder uses decide what a list inserts, as they
+/// did: a list of one row is repeated for each element, a longer one is
+/// refused.
+#[test]
+fn a_list_sent_with_array_bindings() {
+    let session = Session::new();
+    session.answer("create table t (c int)");
+    let values = vec![Some("7".to_string()); 3];
+    let binds = BTreeMap::from([(1, Bind::array("TEXT", values))]);
+    let run = |sql| {
+        session
+            .svc
+            .execute_with_binds(&session.token, sql, &binds)
+            .map_err(|e| e.error.code)
+    };
+    run("insert into t values (1)").unwrap();
+    assert_eq!(session.answer("select count(*)::varchar from t"), "\"3\"");
+    let refused = run("insert into t values (1), (2)").unwrap_err();
+    assert_eq!(refused.to_string(), "SNOWMOCK-0001");
+}
+
+/// The table that holds the values is not one that the statement reads.
+#[test]
+fn an_insert_of_literal_rows_scans_nothing() {
+    let session = Session::new();
+    session.answer("create table t (c int)");
+    for sql in [
+        "insert into t values (1), (2)",
+        "insert overwrite into t values (3)",
+    ] {
+        let out = session.svc.execute(&session.token, sql).unwrap();
+        assert_eq!(out.scan, None, "{sql}");
+    }
 }
