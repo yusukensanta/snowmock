@@ -216,6 +216,9 @@ fn const_expr(expr: &Expr, positions: &mut Positions) -> SfResult<Option<ConstEx
             if name.value.eq_ignore_ascii_case("SYSTEM$CANCEL_ALL_QUERIES") {
                 return Ok(session_id(&f.args).map(ConstExpr::CancelAllQueries));
             }
+            if name.value.eq_ignore_ascii_case("SYSTEM$CANCEL_QUERY") {
+                return Ok(query_id(&f.args).map(ConstExpr::CancelQuery));
+            }
             if !takes_no_args {
                 return Ok(None);
             }
@@ -240,8 +243,8 @@ pub(crate) fn variable_name(placeholder: &str) -> Option<String> {
         .then(|| Ident::normalize(name).as_str().to_string())
 }
 
-/// The one argument, a whole number written out; `None` for anything else.
-fn session_id(args: &FunctionArguments) -> Option<u64> {
+/// The one argument of a function, if it is a literal.
+fn literal_argument(args: &FunctionArguments) -> Option<&sqlparser::ast::Value> {
     let FunctionArguments::List(list) = args else {
         return None;
     };
@@ -249,8 +252,27 @@ fn session_id(args: &FunctionArguments) -> Option<u64> {
     else {
         return None;
     };
-    match &value.value {
-        sqlparser::ast::Value::Number(text, _) => text.parse().ok(),
+    Some(&value.value)
+}
+
+/// The argument of `SYSTEM$CANCEL_ALL_QUERIES`: a number, or `NULL` as `None`.
+// `None`: not an argument that is taken. `Some(None)`: `NULL`.
+#[allow(clippy::option_option)]
+fn session_id(args: &FunctionArguments) -> Option<Option<u64>> {
+    match literal_argument(args)? {
+        sqlparser::ast::Value::Number(text, _) => text.parse().ok().map(Some),
+        sqlparser::ast::Value::Null => Some(None),
+        _ => None,
+    }
+}
+
+/// The argument of `SYSTEM$CANCEL_QUERY`: a text, or `NULL` as `None`.
+// `None`: not an argument that is taken. `Some(None)`: `NULL`.
+#[allow(clippy::option_option)]
+fn query_id(args: &FunctionArguments) -> Option<Option<String>> {
+    match literal_argument(args)? {
+        sqlparser::ast::Value::SingleQuotedString(text) => Some(Some(text.clone())),
+        sqlparser::ast::Value::Null => Some(None),
         _ => None,
     }
 }

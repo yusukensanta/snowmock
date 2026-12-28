@@ -49,12 +49,15 @@ pub(crate) fn text(
 
 /// Functions that read what the block's own service doesn't have: the roles in the
 /// catalog, and the transaction.
-const OF_THE_SESSION: [&str; 5] = [
+const OF_THE_SESSION: [&str; 7] = [
     "CURRENT_AVAILABLE_ROLES",
     "CURRENT_SECONDARY_ROLES",
     "CURRENT_TRANSACTION",
     "LAST_TRANSACTION",
     "IS_ROLE_IN_SESSION",
+    // A function has its own service, in which no statement runs.
+    "SYSTEM$CANCEL_ALL_QUERIES",
+    "SYSTEM$CANCEL_QUERY",
 ];
 
 /// The function of a call, from its [`text`].

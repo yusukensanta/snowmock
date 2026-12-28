@@ -294,8 +294,10 @@ pub enum ConstExpr {
     },
     /// `IS_ROLE_IN_SESSION('name')`.
     RoleInSession(String),
-    /// `SYSTEM$CANCEL_ALL_QUERIES(<session id>)`.
-    CancelAllQueries(u64),
+    /// `SYSTEM$CANCEL_ALL_QUERIES(<session id>)`; `None` for `NULL`.
+    CancelAllQueries(Option<u64>),
+    /// `SYSTEM$CANCEL_QUERY('<query id>')`; `None` for `NULL`.
+    CancelQuery(Option<String>),
     /// A bind variable, supplied with the request.
     Bind {
         /// 1-based position in the request's bindings.
