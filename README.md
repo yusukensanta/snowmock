@@ -183,14 +183,14 @@ Most of what snowmock lacks fails with an error instead of answering wrongly. A 
 | `record` | Also Node.js and mitmproxy, for recording driver traffic |
 | `ci` | Also Node.js and Python |
 
-**Binary.** Download one for your platform from the [releases page](https://github.com/yusukensanta/snowmock/releases) and run it with `./snowmock --host 127.0.0.1`. Without `--host` it accepts connections from other machines.
+**Binary.** Download one for your platform from the [releases page](https://github.com/yusukensanta/snowmock/releases) and run it with `./snowmock`. It accepts connections from this machine only; `--host 0.0.0.0` opens it to other machines (versions up to v0.18.0 did that by default).
 
 **From source.** With [Rust](https://rustup.rs) installed:
 
 ```sh
 git clone https://github.com/yusukensanta/snowmock
 cd snowmock
-cargo run --release -- --host 127.0.0.1 --log-format pretty
+cargo run --release -- --log-format pretty
 ```
 
 ## Configuration
@@ -199,7 +199,7 @@ Each option can be a flag or an environment variable.
 
 | Flag | Variable | Default | Meaning |
 | --- | --- | --- | --- |
-| `--host` | `SNOWMOCK_HOST` | `0.0.0.0` | Address to listen on |
+| `--host` | `SNOWMOCK_HOST` | `127.0.0.1` (`0.0.0.0` in the container images) | Address to listen on |
 | `--port` | `SNOWMOCK_PORT` | `8080` | Port to listen on |
 | `--data-dir` | `SNOWMOCK_DATA_DIR` | none | Where to keep data; without it, everything is in memory and lost on exit |
 | `--log` | `SNOWMOCK_LOG` | `info` | Log filter, such as `info,snowmock_sql=debug` |
@@ -227,7 +227,7 @@ docker run --rm -p 127.0.0.1:8080:8080 --user "$(id -u):$(id -g)" \
 
 ## Security
 
-snowmock is for testing and learning. It accepts any password and doesn't check permissions, so anyone who can reach the port can read and change all data. It listens on all network interfaces by default, so start it with `--host 127.0.0.1`, or publish the container's port on `127.0.0.1` as shown above. Don't load sensitive data. To report a vulnerability, see [SECURITY.md](SECURITY.md).
+snowmock is for testing and learning. It accepts any password and doesn't check permissions, so anyone who can reach the port can read and change all data. The binary listens on `127.0.0.1` unless `--host` says otherwise (versions up to v0.18.0 listened on all network interfaces). The container images listen on all interfaces inside the container, so publish the port on `127.0.0.1` as shown above. Don't load sensitive data. To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## How it works
 
