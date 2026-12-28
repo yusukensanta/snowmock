@@ -364,6 +364,12 @@ pub(crate) fn write_call(bytes: Expr) -> Expr {
     recode(Recode::Base64, bytes)
 }
 
+/// `bytes` as the hexadecimal text that a `BINARY` column reads, which the
+/// session's output format leaves alone.
+pub(crate) fn hex_call(bytes: Expr) -> Expr {
+    recode(Recode::Hex, bytes)
+}
+
 /// `bytes` as hexadecimal text that no format of the session is for.
 pub(crate) fn own_call(bytes: Expr) -> Expr {
     recode(Recode::Own, bytes)
@@ -385,6 +391,8 @@ enum Recode {
     Base64,
     /// Bytes to snowmock's own hexadecimal text.
     Own,
+    /// Bytes to hexadecimal text, whatever the session's output format is.
+    Hex,
 }
 
 /// The engine function behind [`read_call`], [`write_call`] and [`own_call`].
@@ -400,6 +408,7 @@ impl ScalarUDFImpl for Recoded {
             Recode::Read(..) => "snowmock_read_bytes",
             Recode::Base64 => "snowmock_base64",
             Recode::Own => "snowmock_own_hex",
+            Recode::Hex => "snowmock_hex",
         }
     }
 
@@ -410,7 +419,7 @@ impl ScalarUDFImpl for Recoded {
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
         Ok(match self.what {
             Recode::Read(..) => DataType::Binary,
-            Recode::Base64 | Recode::Own => DataType::Utf8,
+            Recode::Base64 | Recode::Own | Recode::Hex => DataType::Utf8,
         })
     }
 
@@ -425,6 +434,7 @@ impl ScalarUDFImpl for Recoded {
             Recode::Read(encoding, try_) => encoding.column(&array, false, try_)?,
             Recode::Base64 => written(&to_base64)?,
             Recode::Own => written(&|b| format!("{OWN_TEXT}{}", to_hex(b)))?,
+            Recode::Hex => written(&to_hex)?,
         };
         Ok(ColumnarValue::Array(out))
     }
