@@ -10,7 +10,9 @@ publish.workspace = true
 
 [dependencies]
 snowmock-core.workspace = true
-arrow.workspace = true
+# `chrono-tz`: the statistics write an instant in a named zone ("UTC") with Arrow's
+# formatter, which can't without it. Named here so that the crate alone has it too.
+arrow = { workspace = true, features = ["chrono-tz"] }
 parquet.workspace = true
 object_store.workspace = true
 bytes = "1"
