@@ -1,5 +1,6 @@
 """One dbt project through the commands a team runs: build, build again (the
-incremental paths), full refresh, a changed source row, docs generate, and clone.
+incremental paths), full refresh, a changed source row, docs generate, clone,
+`--sample` and `--empty`.
 The tests run in order and share the server."""
 
 import datetime
@@ -152,11 +153,19 @@ def test_sample_reads_only_the_rows_of_its_time_window(dbt, cursor):
     # The source has rows of three days ago and of yesterday, by `happened_on`.
     dbt("run", "--select", "micro", "--full-refresh", "--sample", "2 days")
     assert micro(cursor) == [(3, day(1)), (5, day(1))]
+    # A model that isn't microbatch is filtered by another path of dbt. It is
+    # written here, so that the commands above don't have it.
+    (dbt.project / "models" / "sampled.sql").write_text(
+        "{{ config(materialized='table') }}\nselect id from {{ source('raw', 'events') }}\n"
+    )
+    dbt("run", "--select", "sampled", "--sample", "2 days")
+    assert rows(cursor, "select id from DBT.DEV.SAMPLED order by id") == [(3,), (5,)]
 
 
-def test_empty_builds_every_model_with_no_rows(dbt, cursor):
+def test_empty_leaves_no_rows_in_models_that_read_a_ref_or_source(dbt, cursor):
     dbt("build", "--full-refresh", "--empty")
-    for model in ["STG_ORDERS", "TOTALS", "CUSTOMERS", "EVENTS", "EVENTS_APPEND", "MICRO"]:
+    models = ["STG_ORDERS", "TOTALS", "CUSTOMERS", "EVENTS", "EVENTS_DELETE", "EVENTS_APPEND", "INSOV", "MICRO"]
+    for model in models + ["SAMPLED"]:
         assert rows(cursor, f"select count(*) from DBT.DEV.{model}") == [(0,)], model
-    # The columns are those of a build with rows.
+    # A table with no rows still has its columns.
     assert [c[0] for c in rows(cursor, "describe table DBT.DEV.TOTALS")] == ["CUSTOMER", "ORDERS", "TOTAL"]
