@@ -30,7 +30,7 @@ const SUBQUERIES: [&str; 10] = [
 ];
 
 /// Statements with the subquery `{s}`, and the same with its value as `c`.
-const SHAPES: [(&str, &str); 16] = [
+const SHAPES: [(&str, &str); 18] = [
     ("select max({s}) from y", "select max(c) from {t}"),
     (
         "select min({s}), count({s}) from y",
@@ -39,6 +39,14 @@ const SHAPES: [(&str, &str); 16] = [
     (
         "select count(distinct {s}), count(*) from y",
         "select count(distinct c), count(*) from {t}",
+    ),
+    (
+        "select avg({s}), sum({s}), count(*) from y",
+        "select avg(c), sum(c), count(*) from {t}",
+    ),
+    (
+        "select {s} k, grouping({s}), count(*) from y group by rollup(k) order by 1, 2, 3",
+        "select c k, grouping(c), count(*) from {t} group by rollup(c) order by 1, 2, 3",
     ),
     (
         "select max(coalesce({s}, y.r, y.q)) from y",
@@ -94,9 +102,8 @@ const SHAPES: [(&str, &str); 16] = [
     ),
 ];
 
-#[test]
-fn a_subquery_in_an_aggregate_is_computed_for_each_row() {
-    let every = std::env::var("SNOWMOCK_SUBQUERIES").map_or(7, |n| n.parse().unwrap());
+/// A session with the tables `y` and `a`.
+fn tables() -> (Service, String) {
     let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
         0,
     ))));
@@ -118,18 +125,12 @@ fn a_subquery_in_an_aggregate_is_computed_for_each_row() {
     ] {
         svc.execute(&token, setup).unwrap();
     }
-    let answer = |sql: &str| match svc.execute(&token, sql) {
-        Ok(out) => {
-            let types: Vec<String> = out
-                .columns
-                .iter()
-                .map(|c| format!("{} {}", c.ty, c.nullable))
-                .collect();
-            let rows: Vec<String> = out.rows.iter().map(|r| format!("{r:?}")).collect();
-            format!("{types:?} {rows:?}")
-        }
-        Err(e) => format!("ERR {}", e.error),
-    };
+    (svc, token)
+}
+
+#[test]
+fn recorded_answers_over_a_subquery_in_an_aggregate() {
+    let (svc, token) = tables();
     // Recorded on Snowflake over these rows.
     let rows = |sql: &str| {
         let out = svc.execute(&token, sql).unwrap();
@@ -137,12 +138,11 @@ fn a_subquery_in_an_aggregate_is_computed_for_each_row() {
             Value::Null => "NULL".to_string(),
             Value::Text(text) => text.clone(),
             Value::Number { unscaled, scale: 0 } => unscaled.to_string(),
+            // None of them is negative.
             Value::Number { unscaled, scale } => {
-                format!(
-                    "{:.*}",
-                    usize::from(*scale),
-                    *unscaled as f64 / 10f64.powi(i32::from(*scale))
-                )
+                let one = 10_i128.pow(u32::from(*scale));
+                let places = usize::from(*scale);
+                format!("{}.{:0places$}", unscaled / one, unscaled % one)
             }
             other => format!("{other:?}"),
         };
@@ -196,6 +196,25 @@ fn a_subquery_in_an_aggregate_is_computed_for_each_row() {
     let ordered = "select listagg(y.id, ',') within group \
                    (order by (select sum(a.v) from a where a.id = y.id)) from y";
     assert!(svc.execute(&token, ordered).is_err());
+}
+
+#[test]
+fn a_subquery_in_an_aggregate_is_computed_for_each_row() {
+    let every = std::env::var("SNOWMOCK_SUBQUERIES").map_or(7, |n| n.parse().unwrap());
+    let (svc, token) = tables();
+    let answer = |sql: &str| match svc.execute(&token, sql) {
+        Ok(out) => {
+            let types: Vec<String> = out
+                .columns
+                .iter()
+                .map(|c| format!("{} {}", c.ty, c.nullable))
+                .collect();
+            let rows: Vec<String> = out.rows.iter().map(|r| format!("{r:?}")).collect();
+            format!("{types:?} {rows:?}")
+        }
+        // Which value an error names depends on the order of the rows.
+        Err(e) => format!("ERR {}", e.error.code),
+    };
     let all: Vec<(&str, &str, &str)> = SUBQUERIES
         .iter()
         .flat_map(|s| SHAPES.iter().map(move |(got, want)| (*s, *got, *want)))
