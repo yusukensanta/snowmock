@@ -392,3 +392,27 @@ ERR 100038 22018 DML operation to table ~D failed on column S with error: Numeri
 
 > SELECT id, s, n, nn, f, b, ts, IFF(tn > '2025-01-01', 'now', tn::STRING) tn, IFF(d > '2025-01-01', 'today', d::STRING) d, nodef, IFF(l > '2025-01-01', 'now', l::STRING) l FROM ~D ORDER BY id
 [{"B":true,"D":"today","F":1.000000000000000e+00,"ID":1,"L":"now","N":1.5,"NN":5,"NODEF":null,"S":"x","TN":"now","TS":"2024-01-01 00:00:00.000"},{"B":true,"D":"today","F":1.000000000000000e+00,"ID":2,"L":"now","N":1.5,"NN":5,"NODEF":null,"S":"abc","TN":"now","TS":"2024-01-01 00:00:00.000"},{"B":true,"D":"today","F":1.000000000000000e+00,"ID":3,"L":"now","N":1.5,"NN":5,"NODEF":null,"S":null,"TN":"now","TS":"2024-01-01 00:00:00.000"},{"B":true,"D":"today","F":1.000000000000000e+00,"ID":6,"L":"now","N":1.5,"NN":5,"NODEF":null,"S":"x","TN":"now","TS":"2024-01-01 00:00:00.000"},{"B":false,"D":"today","F":2.500000000000000e+00,"ID":7,"L":"now","N":2.26,"NN":1.2346,"NODEF":null,"S":"x","TN":"now","TS":"2024-01-01 00:00:00.000"},{"B":null,"D":"today","F":7.000000000000000e+00,"ID":8,"L":"now","N":3,"NN":1.5,"NODEF":null,"S":"x","TN":"now","TS":"2024-01-01 00:00:00.000"},{"B":true,"D":"today","F":1.000000000000000e+00,"ID":9,"L":"now","N":1.5,"NN":5,"NODEF":null,"S":"x","TN":"now","TS":"2024-01-01 00:00:00.000"},{"B":true,"D":"2024-03-12","F":1.000000000000000e+00,"ID":10,"L":"2024-03-12 02:00:00.000 -0700","N":1.5,"NN":5,"NODEF":null,"S":"x","TN":"2024-03-12 10:00:00.000","TS":"2024-03-12 00:00:00.000"},{"B":true,"D":"today","F":1.000000000000000e+00,"ID":11,"L":"2024-03-12 00:00:00.000 -0700","N":1.5,"NN":5,"NODEF":null,"S":"x","TN":"2024-03-12 00:00:00.000","TS":"2024-03-12 10:00:00.000"},{"B":true,"D":"today","F":1.000000000000000e+00,"ID":12,"L":"now","N":1.5,"NN":5,"NODEF":null,"S":"x","TN":"now","TS":"2024-01-01 00:00:00.000"},{"B":true,"D":"today","F":1.000000000000000e+00,"ID":13,"L":"2024-03-12 10:00:00.000 -0700","N":1.5,"NN":5,"NODEF":null,"S":"x","TN":"2024-03-12 10:00:00.000","TS":"2024-03-12 10:00:00.000"},{"B":true,"D":"today","F":1.000000000000000e+00,"ID":14,"L":"now","N":1.5,"NN":5,"NODEF":null,"S":"x","TN":"now","TS":"2024-01-01 00:00:00.000"},{"B":true,"D":"today","F":1.000000000000000e+00,"ID":15,"L":"now","N":1.5,"NN":5,"NODEF":"abc","S":"x","TN":"now","TS":"2024-01-01 00:00:00.000"},{"B":true,"D":"today","F":1.000000000000000e+00,"ID":16,"L":"now","N":1.5,"NN":5,"NODEF":"de","S":"x","TN":"now","TS":"2024-01-01 00:00:00.000"}]
+
+> CREATE OR REPLACE TABLE ~Z (id INT, ntz TIMESTAMP_NTZ, ltz TIMESTAMP_LTZ, tz TIMESTAMP_TZ, d DATE)
+ok
+
+> INSERT INTO ~Z (id, ntz) VALUES (1, '2024-05-06 01:00:00 +0300'), (2, '2024-05-07 01:02:03 +0900'::TIMESTAMP_TZ)
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting TIMESTAMP_NTZ(9) but got TIMESTAMP_TZ(9) for column NTZ
+
+> INSERT INTO ~Z (id, ntz) VALUES (4, '2024-05-07 01:02:03 +0900'::TIMESTAMP_TZ), (3, '2024-05-06 01:00:00 +0300')
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting TIMESTAMP_NTZ(9) but got TIMESTAMP_TZ(9) for column NTZ
+
+> INSERT INTO ~Z (id, ltz) VALUES (5, '2024-05-06 01:00:00 +0300'), (6, '2024-05-07 01:02:03 +0900'::TIMESTAMP_TZ)
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting TIMESTAMP_LTZ(9) but got TIMESTAMP_TZ(9) for column LTZ
+
+> INSERT INTO ~Z (id, d) VALUES (7, '2024-05-06 23:00:00 +0300'), (8, '2024-05-07 01:02:03 +0900'::TIMESTAMP_TZ)
+[{"#rows inserted":2}]
+
+> INSERT INTO ~Z (id, tz) VALUES (11, '2024-05-06 01:00:00'), (12, '2024-05-07 01:02:03 +0900'::TIMESTAMP_TZ)
+[{"#rows inserted":2}]
+
+> SELECT id, TO_VARCHAR(tz, 'YYYY-MM-DD HH24:MI:SS TZHTZM') tz, d::VARCHAR d FROM ~Z ORDER BY id
+[{"D":"2024-05-06","ID":7,"TZ":null},{"D":"2024-05-07","ID":8,"TZ":null},{"D":null,"ID":11,"TZ":"2024-05-06 01:00:00 -0700"},{"D":null,"ID":12,"TZ":"2024-05-07 01:02:03 +0900"}]

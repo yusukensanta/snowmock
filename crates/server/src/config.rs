@@ -47,7 +47,7 @@ pub struct Config {
     #[arg(long, env = "SNOWMOCK_SHUTDOWN_WAIT", default_value_t = 8)]
     pub shutdown_wait: u64,
 
-    /// The most bytes one compressed staged file may have when decompressed.
+    /// The most bytes one compressed staged file, or one Parquet file, may give when read.
     #[arg(
         long,
         env = "SNOWMOCK_MAX_STAGED_FILE_SIZE",

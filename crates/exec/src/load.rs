@@ -311,6 +311,21 @@ fn brotli_all(bytes: &[u8], limit: u64, out: &mut Vec<u8>) -> std::io::Result<()
     }
 }
 
+/// The error of a staged file that gives more than `limit` bytes. snowmock's
+/// own: Snowflake has no such limit.
+#[must_use]
+pub fn too_large(file: &str, limit: u64) -> SfError {
+    SfError::new(
+        "SNOWMOCK-0002",
+        "54000",
+        format!(
+            "Staged file '{file}' has more than {limit} bytes when decompressed, \
+             which is snowmock's limit; raise it with --max-staged-file-size or \
+             SNOWMOCK_MAX_STAGED_FILE_SIZE"
+        ),
+    )
+}
+
 /// The text of a staged file: decompressed, without a byte order mark.
 ///
 /// # Errors
@@ -341,16 +356,7 @@ pub fn text(file: &str, bytes: Vec<u8>, compression: Compression, limit: u64) ->
                      compression type used: '{name}', cause: '{cause}'"
                 ),
             ),
-            // snowmock's own: Snowflake has no such limit.
-            Undone::TooLarge => SfError::new(
-                "SNOWMOCK-0002",
-                "54000",
-                format!(
-                    "Staged file '{file}' has more than {limit} bytes when decompressed, \
-                     which is snowmock's limit; raise it with --max-staged-file-size or \
-                     SNOWMOCK_MAX_STAGED_FILE_SIZE"
-                ),
-            ),
+            Undone::TooLarge => too_large(file, limit),
         })?,
     };
     let text = String::from_utf8(plain).map_err(|_| {

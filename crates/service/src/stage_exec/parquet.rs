@@ -5,12 +5,20 @@ use snowmock_core::{SfError, SfResult, SfType, Timestamp};
 use snowmock_exec::SessionFormats;
 use snowmock_exec::load::{ParquetFormat, ParquetRows};
 use snowmock_sql::{Keys, keys_read};
-use snowmock_storage::stage::read_parquet_values;
+use snowmock_storage::stage::{Unread, read_parquet_values};
 
 use super::{Loading, Origin, Plan, Source, parquet_rows, semi_structured};
 
+/// The error for the Parquet file `file` that is not read.
+pub(super) fn unread(file: &str, limit: u64, why: Unread) -> SfError {
+    match why {
+        Unread::NotParquet => not_parquet(),
+        Unread::TooLarge => snowmock_exec::load::too_large(file, limit),
+    }
+}
+
 /// The error for a file that isn't Parquet (recorded 2026-12-25).
-pub(super) fn not_parquet() -> SfError {
+fn not_parquet() -> SfError {
     SfError::new(
         "100152",
         "22000",
@@ -132,7 +140,8 @@ pub(super) fn value_rows(
     (plan, columns, keys): (&Plan, &[(&str, SfType)], &Keys),
     into: &mut Loading<'_>,
 ) -> SfResult<u64> {
-    let (batches, numbers) = read_parquet_values(bytes).ok_or_else(not_parquet)?;
+    let (batches, numbers) =
+        read_parquet_values(bytes, into.limit).map_err(|why| unread(file, into.limit, why))?;
     let rows = ParquetRows {
         file,
         batches: &batches,

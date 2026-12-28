@@ -44,7 +44,7 @@ use snowmock_storage::stage::{parquet_schema, read_parquet, read_parquet_values}
 pub(crate) use self::external::check_stage_change;
 use self::header::Header;
 use self::on_error::{Failure, Job, OnError, Validation};
-use self::parquet::{ParquetOptions, not_parquet};
+use self::parquet::{ParquetOptions, unread};
 pub(crate) use self::query::Staging;
 use crate::catalog_exec::{CatalogExec, Output};
 use crate::data_exec::CHANGE_ATTEMPTS;
@@ -1177,7 +1177,8 @@ fn parquet_rows(
     texts: &dyn Fn(usize) -> bool,
 ) -> SfResult<u64> {
     let names = into.columns;
-    let batches = read_parquet(bytes.clone(), logical_types).ok_or_else(not_parquet)?;
+    let batches = read_parquet(bytes.clone(), logical_types, into.limit)
+        .map_err(|why| unread(file, into.limit, why))?;
     // Whether the target column at `index` takes the file's column `n`.
     let takes = |index: usize, n: &str| match plan {
         Plan::Items(sources) => matches!(&sources[index], Source::Element(e) if e == n),
@@ -1206,7 +1207,8 @@ fn parquet_rows(
     };
     let columns = load::parquet(file, &batches, binary_as_text, &wanted)?;
     let json = if columns.names.iter().any(|n| as_json(n)) {
-        let (batches, numbers) = read_parquet_values(bytes).ok_or_else(not_parquet)?;
+        let (batches, numbers) =
+            read_parquet_values(bytes, into.limit).map_err(|why| unread(file, into.limit, why))?;
         let rows = ParquetRows {
             file,
             batches: &batches,
@@ -1770,6 +1772,8 @@ struct Loading<'a> {
     zone: &'a str,
     /// Whether strings that are too long are cut to their column's length.
     truncate: bool,
+    /// The bytes that one file may give when it is read.
+    limit: u64,
 }
 
 /// How an error names a target column: by the table, the column's name, unless
@@ -1845,6 +1849,7 @@ impl Loading<'_> {
             unseen: self.unseen,
             zone: self.zone,
             truncate: self.truncate,
+            limit: self.limit,
         }
     }
 
@@ -2989,6 +2994,7 @@ impl CatalogExec<'_> {
             unseen: Some(unseen),
             zone: &zone,
             truncate: options.truncate,
+            limit: stages.max_decompressed(),
         };
         if let Some(validation) = options.validation {
             let rows = self.validate(job, validation, &picked, stages, into)?;

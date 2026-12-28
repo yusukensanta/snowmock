@@ -17,6 +17,8 @@ use snowmock_service::Service;
 use tokio::sync::Notify;
 use tower_http::decompression::RequestDecompressionLayer;
 use tower_http::trace::TraceLayer;
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::{LevelFilter, ParseError};
 
 use open::Open;
 
@@ -45,6 +47,36 @@ async fn healthz() -> Json<Health> {
         status: "ok",
         version: VERSION,
     })
+}
+
+/// Libraries whose debug lines repeat statements, secrets and literals
+/// included: the parser its whole text, the engine its plans.
+const QUOTING_TARGETS: [&str; 2] = ["sqlparser", "datafusion"];
+
+/// The log filter of `spec` (`--log`). The `QUOTING_TARGETS` are at `warn` at
+/// most, unless `spec` names them.
+///
+/// # Errors
+/// When `spec` is not in the syntax of [`EnvFilter`].
+pub fn log_filter(spec: &str) -> Result<EnvFilter, ParseError> {
+    let mut filter = EnvFilter::try_new(spec)?;
+    // One that lets nothing below `warn` through needs no cap, and a cap would
+    // make those targets louder than asked.
+    if filter
+        .max_level_hint()
+        .is_some_and(|l| l <= LevelFilter::WARN)
+    {
+        return Ok(filter);
+    }
+    for target in QUOTING_TARGETS {
+        let named = spec
+            .split(',')
+            .any(|d| d.split('=').next().map(str::trim) == Some(target));
+        if !named {
+            filter = filter.add_directive(format!("{target}=warn").parse()?);
+        }
+    }
+    Ok(filter)
 }
 
 /// The most bytes that the body of a statement may have, once decompressed. The

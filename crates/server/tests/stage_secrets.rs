@@ -14,7 +14,7 @@ use axum::http::Request;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use snowmock_core::{Timestamp, VirtualClock};
-use snowmock_server::{open_catalog, router};
+use snowmock_server::{log_filter, open_catalog, router};
 use snowmock_service::Service;
 use tower::ServiceExt;
 
@@ -63,7 +63,7 @@ async fn a_stages_secrets_are_neither_kept_nor_logged() {
     let log = Log::default();
     let writer = log.clone();
     tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
+        .with_env_filter(log_filter("trace").unwrap())
         .with_writer(move || writer.clone())
         .init();
     let dir = std::env::temp_dir().join(format!("snowmock-secrets-{}", std::process::id()));
@@ -100,6 +100,15 @@ async fn a_stages_secrets_are_neither_kept_nor_logged() {
         ),
         format!("set q = $$create stage f {stage} credentials=(aws_key_id='{s}')$$"),
         "execute immediate $q".to_string(),
+        format!("create user u password = '{s}'"),
+        format!("alter user u set password = '{s}'"),
+        "describe user u".to_string(),
+        format!(
+            "create api integration i api_provider=aws_api_gateway api_key='{s}' \
+             api_allowed_prefixes=('https://made-up.example/') enabled=true"
+        ),
+        format!("alter api integration i set api_key = '{s}'"),
+        "describe integration i".to_string(),
         "describe stage a".to_string(),
         "describe stage f".to_string(),
         "show stages".to_string(),
@@ -109,11 +118,26 @@ async fn a_stages_secrets_are_neither_kept_nor_logged() {
         let res = call(&app, "/queries/v1/query-request", Some(&token), body).await;
         answers.push_str(&res.to_string());
     }
+    // An ordinary statement, for what the engine logs of its own.
+    let literal = format!("literal{:08x}", std::process::id());
+    for sql in [
+        "create table d.public.t (c string)".to_string(),
+        format!("insert into d.public.t values ('{literal}')"),
+        format!("select c from d.public.t where c = '{literal}'"),
+    ] {
+        let body = json!({ "sqlText": sql });
+        let res = call(&app, "/queries/v1/query-request", Some(&token), body).await;
+        assert_eq!(res["success"], true, "{res}");
+    }
     assert!(answers.contains("********"), "{answers}");
     assert!(!answers.contains(s), "{answers}");
     let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
     assert!(log.contains("create stage a"), "{log}");
     assert!(!log.contains(s), "{log}");
+    // A literal of an ordinary statement is in snowmock's own line alone.
+    for line in log.lines().filter(|l| l.contains(&literal)) {
+        assert!(line.contains("snowmock_server::routes"), "{line}");
+    }
     // The variable of `SET` lives in memory only.
     assert!(!holds(&dir, s));
     std::fs::remove_dir_all(&dir).unwrap();

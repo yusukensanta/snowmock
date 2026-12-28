@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.19.0](https://github.com/yusukensanta/snowmock/compare/v0.18.0...v0.19.0) (2026-12-28)
+
+
+### ⚠ BREAKING CHANGES
+
+* **server:** the binary no longer accepts connections from other machines by default. Start it with --host 0.0.0.0 (or SNOWMOCK_HOST=0.0.0.0) to get the behaviour of v0.18.0 and earlier. The container images are unchanged.
+
+### Features
+
+* **catalog:** Snowflake's columns for SHOW DATABASE ROLES, and database roles in the Terraform suite ([#1158](https://github.com/yusukensanta/snowmock/issues/1158)) ([cad5d43](https://github.com/yusukensanta/snowmock/commit/cad5d43845dbb227339f758a32f637adf9eb427c))
+* **exec:** timestamps are 128-bit bytes in the engine ([#1162](https://github.com/yusukensanta/snowmock/issues/1162)) ([6b584a4](https://github.com/yusukensanta/snowmock/commit/6b584a4365f6a09385dd8e19778380ff47c7c76e))
+* **server:** listen on 127.0.0.1 unless --host says otherwise ([#1166](https://github.com/yusukensanta/snowmock/issues/1166)) ([b701761](https://github.com/yusukensanta/snowmock/commit/b701761849b9d26477625374eca3336d72ae9660))
+* **service:** grant database roles, and show who has them ([#1154](https://github.com/yusukensanta/snowmock/issues/1154)) ([f666e82](https://github.com/yusukensanta/snowmock/commit/f666e82f40628923af732919ea63a1a8d290f575))
+* **service:** privileges for database roles ([#1153](https://github.com/yusukensanta/snowmock/issues/1153)) ([fee9bc6](https://github.com/yusukensanta/snowmock/commit/fee9bc6d07cd5303a2398dcb41a3cfd26436d7b2))
+* **sql:** external stages are definitions, and their secrets are not kept ([#1150](https://github.com/yusukensanta/snowmock/issues/1150)) ([aacdc74](https://github.com/yusukensanta/snowmock/commit/aacdc74a3f386cebc8380e9ca8b219c20958a9ea))
+* **sql:** read recursive views ([#1164](https://github.com/yusukensanta/snowmock/issues/1164)) ([a108c5c](https://github.com/yusukensanta/snowmock/commit/a108c5c62f8a8ccc9cbfefe540b410b18e14638f))
+
+
+### Bug Fixes
+
+* **exec:** a compressed staged file has a limit on what it gives ([#1167](https://github.com/yusukensanta/snowmock/issues/1167)) ([a3ec590](https://github.com/yusukensanta/snowmock/commit/a3ec59020243b855c6c656770b4c8161abeab3e7)), closes [#1165](https://github.com/yusukensanta/snowmock/issues/1165)
+* **exec:** a UNION BY NAME in another one keeps its columns and values ([#1163](https://github.com/yusukensanta/snowmock/issues/1163)) ([d751e50](https://github.com/yusukensanta/snowmock/commit/d751e50c2b779949e8d745d10050b65f17cb90f6))
+* **exec:** mixed columns beside a timestamp, as on Snowflake ([#1151](https://github.com/yusukensanta/snowmock/issues/1151)) ([b25180d](https://github.com/yusukensanta/snowmock/commit/b25180d8d6bb9298f5ce70b6c166b49fa0be4e5e))
+* **exec:** no other bytes are taken for a timestamp ([#1169](https://github.com/yusukensanta/snowmock/issues/1169)) ([c44d23c](https://github.com/yusukensanta/snowmock/commit/c44d23ca56be6ac1e0deeb44f89127d86bb85428))
+* **exec:** summer time goes on after 2099 ([#1172](https://github.com/yusukensanta/snowmock/issues/1172)) ([1097177](https://github.com/yusukensanta/snowmock/commit/10971770a2cbd0cebf3c39c13896bbdb7c78da28))
+* **server:** the debug log hides passwords and other secrets ([#1175](https://github.com/yusukensanta/snowmock/issues/1175)) ([8402afa](https://github.com/yusukensanta/snowmock/commit/8402afa8aa25f6fdaa63c896061188f7c583fd9e))
+* **sql:** an aggregate in a multi-table INSERT is Snowflake's error ([#1143](https://github.com/yusukensanta/snowmock/issues/1143)) ([cba19c8](https://github.com/yusukensanta/snowmock/commit/cba19c86a3cb0b92fb3afd36214da19175142745))
+* **sql:** SHOW DATABASE ROLES IN &lt;name&gt; lists that database ([#1160](https://github.com/yusukensanta/snowmock/issues/1160)) ([1f64862](https://github.com/yusukensanta/snowmock/commit/1f64862e50a730d1e8428fe075dcb480363d1eef))
+
 ## [0.18.0](https://github.com/yusukensanta/snowmock/compare/v0.17.0...v0.18.0) (2026-12-27)
 
 

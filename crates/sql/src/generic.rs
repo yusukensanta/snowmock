@@ -57,7 +57,7 @@ pub(crate) const MODIFIERS: &[&str] = &[
 /// Whether a property holds a secret that snowmock must never store
 /// (DESCRIBE shows a mask instead). Matching is by whole key or suffix, not
 /// substring: `MUST_CHANGE_PASSWORD` is a flag, not a password.
-fn is_secret(key: &str) -> bool {
+pub(crate) fn is_secret(key: &str) -> bool {
     const SUFFIXES: &[&str] = &[
         "SECRET",
         "_TOKEN",
@@ -66,7 +66,7 @@ fn is_secret(key: &str) -> bool {
         "SECRET_KEY",
         "CREDENTIALS",
     ];
-    matches!(key, "PASSWORD" | "TOKEN" | "SECRET_STRING")
+    matches!(key, "PASSWORD" | "TOKEN" | "SECRET_STRING" | "API_KEY")
         || SUFFIXES.iter().any(|s| key.ends_with(s))
 }
 

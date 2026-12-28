@@ -85,3 +85,36 @@ fn a_number_is_no_default_of_a_variant() {
     let error = svc.execute(&token, add).unwrap_err().error;
     assert_eq!(error.code, "002262", "{error}");
 }
+
+/// Also recorded on 2026-12-28: a numeric string beside a number keeps its own
+/// places, and a path and a cast of it are two keys.
+#[test]
+fn a_string_beside_a_number_and_a_path_beside_its_cast() {
+    let (svc, token) = session();
+    let rows = |sql: &str| {
+        let out = svc.execute(&token, sql).unwrap();
+        out.rows
+            .iter()
+            .map(|row| {
+                let cells = row.iter().map(|value| match value {
+                    snowmock_core::Value::Text(text) => text.clone(),
+                    value => format!("{value:?}"),
+                });
+                cells.collect::<Vec<_>>().join(" ")
+            })
+            .collect::<Vec<_>>()
+    };
+    let number = |unscaled, scale| format!("Number {{ unscaled: {unscaled}, scale: {scale} }}");
+    let picked = rows(
+        "select greatest('1.5', 9), least('1.5', 9), greatest(9, '1.5'), greatest('1.5', 9, 2)",
+    );
+    let nine = number(90, 1);
+    assert_eq!(picked, [format!("{nine} {} {nine} {nine}", number(15, 1))]);
+    let grouped = rows(
+        "select v:a, v:a::int, count(*) from (select parse_json('{\"a\":1}') v \
+         union all select parse_json('{\"a\":1}') union all select parse_json('{\"a\":2}')) \
+         group by v:a, v:a::int order by 2",
+    );
+    let group = |key: u8, count| format!("{key} {} {}", number(key.into(), 0), number(count, 0));
+    assert_eq!(grouped, [group(1, 2), group(2, 1)]);
+}
