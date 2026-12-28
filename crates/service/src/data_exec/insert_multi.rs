@@ -249,6 +249,8 @@ impl CatalogExec<'_> {
                 extra.join(", ")
             );
         }
+        // A clause that takes a sequence's values numbers the rows as they come.
+        let numbered = sql.contains(snowmock_sql::NEXTVAL_FUNCTION);
         let planning = self.planning(stack_for(&source_sql, &source_tables));
         let held = self.engine.held_rows(
             &source_sql,
@@ -256,6 +258,7 @@ impl CatalogExec<'_> {
             source_tables.clone(),
             self.statement_time(),
             planning,
+            numbered,
         )?;
         let scan = held.scan;
         // The versions of the tables that the statement read, also of those

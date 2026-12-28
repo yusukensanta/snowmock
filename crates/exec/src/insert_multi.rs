@@ -56,7 +56,10 @@ fn internal(detail: impl std::fmt::Display) -> SfError {
 }
 
 impl Engine {
-    /// Runs `sql` and keeps its rows. Its columns get the names `names`.
+    /// Runs `sql` and keeps its rows. Its columns get the names `names`. With
+    /// `numbered`, the rows are to take values of a sequence in the order of
+    /// the query, so it runs on one partition: with more, batches that are
+    /// computed side by side come in any order (#1252).
     ///
     /// # Errors
     /// As [`Self::query`].
@@ -67,6 +70,7 @@ impl Engine {
         tables: Vec<TableInput>,
         time: impl Into<StatementTime>,
         planning: Planning<impl FnOnce()>,
+        numbered: bool,
     ) -> SfResult<HeldRows> {
         let (sql, time) = (sql.to_string(), time.into());
         let read = self.storage.clone();
@@ -75,6 +79,11 @@ impl Engine {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&read, &tables, &counter, &time)?;
             sequence::register(&ctx, sequences, None);
+            if numbered {
+                let state = ctx.state_ref();
+                let mut state = state.write();
+                state.config_mut().options_mut().execution.target_partitions = 1;
+            }
             let plan = Plan::new(&ctx, &sql, &time, &[]).await?;
             Ok((plan, counter))
         };
