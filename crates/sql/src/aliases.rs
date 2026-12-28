@@ -39,10 +39,12 @@ use crate::sequence::NEXTVAL_FUNCTION;
 const MOST: usize = 100_000;
 
 /// The functions that make a query one of groups.
-const AGGREGATES: [&str; 55] = [
+const AGGREGATES: [&str; 57] = [
     "ANY_VALUE",
     "APPROX_COUNT_DISTINCT",
     "APPROX_PERCENTILE",
+    "APPROX_PERCENTILE_ACCUMULATE",
+    "APPROX_PERCENTILE_COMBINE",
     "APPROX_TOP_K",
     "ARRAY_AGG",
     "ARRAY_UNION_AGG",

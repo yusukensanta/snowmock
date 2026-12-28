@@ -106,6 +106,7 @@ mod order_by_all;
 mod outer_refs;
 mod per_row;
 mod percentile;
+mod percentile_state;
 mod plan_widths;
 mod probe;
 mod random;
@@ -1271,6 +1272,7 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     SessionContext::register_udaf(ctx, count::function());
     SessionContext::register_udaf(ctx, median::function());
     SessionContext::register_udaf(ctx, percentile::function());
+    SessionContext::register_udf(ctx, percentile_state::function());
     for function in summaries::functions() {
         SessionContext::register_udaf(ctx, function);
     }

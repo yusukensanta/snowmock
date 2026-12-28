@@ -314,9 +314,21 @@ impl ScalarUDFImpl for Ordered {
 fn aggregate_reads(name: &str) -> Option<As> {
     match name {
         "median" | "percentile_cont" => Some(As::Ordered),
-        "sum" | "avg" | "stddev" | "stddev_pop" | "stddev_samp" | "var" | "var_pop"
-        | "var_samp" | "corr" | "covar_pop" | "covar_samp" | "skew" | "kurtosis"
-        | "approx_percentile" => Some(As::Float),
+        "sum"
+        | "avg"
+        | "stddev"
+        | "stddev_pop"
+        | "stddev_samp"
+        | "var"
+        | "var_pop"
+        | "var_samp"
+        | "corr"
+        | "covar_pop"
+        | "covar_samp"
+        | "skew"
+        | "kurtosis"
+        | "approx_percentile"
+        | "approx_percentile_accumulate" => Some(As::Float),
         "string_agg" | "listagg" | "bitand_agg" | "bitor_agg" | "bitxor_agg" => Some(As::Text),
         _ => None,
     }
