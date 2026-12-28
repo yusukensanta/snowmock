@@ -271,6 +271,7 @@ fn a_database_role_takes_privileges() {
 
 /// `GRANT DATABASE ROLE` (issue #433), as recorded on Snowflake, 2026-12-27.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn a_database_role_is_granted_to_roles() {
     let clock = VirtualClock::starting_at(Timestamp::from_micros(1_798_400_000_000_000));
     let svc = Service::new(Arc::new(clock));
@@ -372,6 +373,13 @@ fn a_database_role_is_granted_to_roles() {
     ] {
         assert_eq!(code(sql), "SNOWMOCK-0001", "{sql}");
     }
+    // The grant option is given and taken back (recorded).
+    let option = ["grantee_name", "grant_option"];
+    run("grant database role d.r to role a with grant option");
+    let to_a = "show grants to role a";
+    assert_eq!(listed(to_a, &option), ["A true"]);
+    run("revoke grant option for database role d.r from role a");
+    assert_eq!(listed(to_a, &option), ["A false"]);
     // Revoking one that was not granted succeeds.
     run("revoke database role d.r from role a");
     run("revoke database role d.r from role a");
