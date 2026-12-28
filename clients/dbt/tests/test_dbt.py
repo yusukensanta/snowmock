@@ -146,3 +146,17 @@ def test_clone_makes_the_models_of_another_target(dbt, cursor):
     assert rows(cursor, "select count(*) from DBT.CI.TOTALS") == [(0,)]
     dbt(*arguments, "--full-refresh")
     assert rows(cursor, "select count(*) from DBT.CI.TOTALS") == [(2,)]
+
+
+def test_sample_reads_only_the_rows_of_its_time_window(dbt, cursor):
+    # The source has rows of three days ago and of yesterday, by `happened_on`.
+    dbt("run", "--select", "micro", "--full-refresh", "--sample", "2 days")
+    assert micro(cursor) == [(3, day(1)), (5, day(1))]
+
+
+def test_empty_builds_every_model_with_no_rows(dbt, cursor):
+    dbt("build", "--full-refresh", "--empty")
+    for model in ["STG_ORDERS", "TOTALS", "CUSTOMERS", "EVENTS", "EVENTS_APPEND", "MICRO"]:
+        assert rows(cursor, f"select count(*) from DBT.DEV.{model}") == [(0,)], model
+    # The columns are those of a build with rows.
+    assert [c[0] for c in rows(cursor, "describe table DBT.DEV.TOTALS")] == ["CUSTOMER", "ORDERS", "TOTAL"]
