@@ -1,6 +1,7 @@
-//! `APPROX_COUNT_DISTINCT` (also `HLL`), `APPROX_PERCENTILE` (with `_ACCUMULATE`
-//! and `_COMBINE`, see `percentile_state`), `APPROX_TOP_K`, `BITAND_AGG`, `BITOR_AGG`, `BITXOR_AGG` (also with `BIT_…` names), `SKEW` and
-//! `KURTOSIS`, as recorded on Snowflake 2026-12-26 (#652).
+//! `APPROX_COUNT_DISTINCT` (also `HLL`), `APPROX_PERCENTILE`, `APPROX_TOP_K`,
+//! `BITAND_AGG`, `BITOR_AGG`, `BITXOR_AGG` (also with `BIT_…` names), `SKEW` and
+//! `KURTOSIS`, as recorded on Snowflake 2026-12-26 (#652). Also
+//! `APPROX_PERCENTILE_ACCUMULATE` and `_COMBINE` (`percentile_state`).
 //!
 //! Each keeps the values of its group and reads them at the end. The approximate
 //! ones give the exact answer, which Snowflake gives too for few values: its
@@ -127,7 +128,9 @@ impl Function {
         let fits = match self.summary {
             Summary::Distinct | Summary::Top => true,
             Summary::Combine => {
-                if matches!(Semi::of(&types[0]), Some(Semi::Object | Semi::Variant)) {
+                if types[0] == DataType::Null
+                    || matches!(Semi::of(&types[0]), Some(Semi::Object | Semi::Variant))
+                {
                     return Ok(());
                 }
                 false

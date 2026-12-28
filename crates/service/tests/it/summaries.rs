@@ -311,6 +311,20 @@ fn percentile_states() {
             "ERR 100050",
         ),
         ("select approx_percentile_estimate(1, 0.5)", "ERR 001044"),
+        ("select to_json(approx_percentile_combine(null))", &empty),
+        (
+            "select approx_percentile_estimate(parse_json('null'), 0.5)",
+            "NULL",
+        ),
+        (
+            "select to_json(approx_percentile_combine(parse_json('null')))",
+            &empty,
+        ),
+        (
+            "select count(*) from (select * from (select g, i from a) pivot \
+             (approx_percentile_accumulate(i) for g in (1, 2)))",
+            "1",
+        ),
         (
             "select approx_percentile_estimate(approx_percentile_accumulate(i), 1.5) from a",
             "ERR 001046",

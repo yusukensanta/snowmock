@@ -61,8 +61,11 @@ fn number(value: &Json) -> Result<f64> {
 
 /// The values of the state that is written as `text`.
 pub(crate) fn values(text: &str) -> Result<Vec<f64>> {
-    let Json::Object(entries) = json::read(text).map_err(crate::int_args::sf)? else {
-        return Err(no_state());
+    let entries = match json::read(text).map_err(crate::int_args::sf)? {
+        // As SQL NULL: a state of no values.
+        Json::Null => return Ok(Vec::new()),
+        Json::Object(entries) => entries,
+        _ => return Err(no_state()),
     };
     let Some((_, Json::Array(pairs))) = entries.iter().find(|(key, _)| key == "state") else {
         return Err(no_state());
