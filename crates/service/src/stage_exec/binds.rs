@@ -75,7 +75,12 @@ impl Service {
         for file in files {
             let path = stage.path(&file.file);
             let bytes = self.stages.read(&file.file.key)?;
-            let content = load::text(path, bytes, format.compression)?;
+            let content = load::text(
+                path,
+                bytes,
+                format.compression,
+                self.stages.max_decompressed(),
+            )?;
             // A `COPY` finds no record in a file that is one line feed. Here
             // it is the last row of an upload, whose one value is NULL.
             let records = if content == "\n" {

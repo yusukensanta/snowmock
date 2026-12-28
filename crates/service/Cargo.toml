@@ -23,5 +23,6 @@ regex = "1.13.2"
 workspace = true
 
 [dev-dependencies]
+flate2 = "1.1.11"
 arrow.workspace = true
 snowmock-catalog = { workspace = true, features = ["test-util"] }

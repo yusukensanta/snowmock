@@ -53,6 +53,7 @@ fn main() -> anyhow::Result<ExitCode> {
         config.addr(),
         config.data_dir.as_deref(),
         Duration::from_secs(config.shutdown_wait),
+        config.max_staged_file_size,
     ));
     // Dropping it would wait for the statements that are cut off.
     runtime.shutdown_background();

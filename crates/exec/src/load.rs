@@ -214,51 +214,75 @@ fn is_bz2(bytes: &[u8]) -> bool {
             || rest.starts_with(&[0x17, 0x72, 0x45, 0x38, 0x50, 0x90]))
 }
 
-/// `bytes` without their compression; on failure the name of the compression
-/// and the cause, as Snowflake writes them.
-fn decompressed(
-    bytes: &[u8],
-    compression: Compression,
-) -> Result<Vec<u8>, (&'static str, &'static str)> {
+/// Why a staged file can't be decompressed.
+enum Undone {
+    /// The name of the compression and the cause, as Snowflake writes them.
+    Broken(&'static str, &'static str),
+    /// It gives more bytes than the limit.
+    TooLarge,
+}
+
+/// Adds what `decoder` gives to `out`, but never more than one byte over
+/// `limit`, which says that there is more.
+fn read_within(decoder: impl Read, limit: u64, out: &mut Vec<u8>) -> std::io::Result<()> {
+    decoder.take(limit.saturating_add(1)).read_to_end(out)?;
+    Ok(())
+}
+
+/// `bytes` without their compression.
+fn decompressed(bytes: &[u8], compression: Compression, limit: u64) -> Result<Vec<u8>, Undone> {
     let mut out = Vec::new();
+    let within = |out: &Vec<u8>| u64::try_from(out.len()).is_ok_and(|n| n <= limit);
     let (name, cause, read) = match compression {
         Compression::Gzip => (
             "GZIP",
             "data error",
-            flate2::read::MultiGzDecoder::new(bytes)
-                .read_to_end(&mut out)
-                .map(drop),
+            read_within(flate2::read::MultiGzDecoder::new(bytes), limit, &mut out),
         ),
         Compression::Zstd => (
             "ZSTD",
             "Unknown frame descriptor",
-            zstd::stream::read::Decoder::new(bytes)
-                .and_then(|mut d| d.read_to_end(&mut out))
-                .map(drop),
+            zstd::stream::read::Decoder::new(bytes).and_then(|d| read_within(d, limit, &mut out)),
         ),
         Compression::Bz2 => (
             "BZ2",
             "data error magic",
-            bzip2::read::MultiBzDecoder::new(bytes)
-                .read_to_end(&mut out)
-                .map(drop),
+            read_within(bzip2::read::MultiBzDecoder::new(bytes), limit, &mut out),
         ),
-        Compression::Brotli => ("BROTLI", "_NO_ERROR", brotli_all(bytes, &mut out)),
+        Compression::Brotli => ("BROTLI", "_NO_ERROR", brotli_all(bytes, limit, &mut out)),
         Compression::Deflate => {
             let mut decoder = flate2::read::ZlibDecoder::new(bytes);
-            let read = decoder.read_to_end(&mut out);
-            let read = read.and_then(|_| all_read(decoder.total_in(), bytes));
+            let read = read_within(&mut decoder, limit, &mut out);
+            // One that is stopped at the limit has not read everything.
+            let read = read.and_then(|()| {
+                if within(&out) {
+                    all_read(decoder.total_in(), bytes)
+                } else {
+                    Ok(())
+                }
+            });
             ("DEFLATE", "data error", read)
         }
         Compression::RawDeflate => {
             let mut decoder = flate2::read::DeflateDecoder::new(bytes);
-            let read = decoder.read_to_end(&mut out);
-            let read = read.and_then(|_| all_read(decoder.total_in(), bytes));
+            let read = read_within(&mut decoder, limit, &mut out);
+            let read = read.and_then(|()| {
+                if within(&out) {
+                    all_read(decoder.total_in(), bytes)
+                } else {
+                    Ok(())
+                }
+            });
             ("RAW_DEFLATE", "data error", read)
         }
         Compression::Auto | Compression::None => return Ok(bytes.to_vec()),
     };
-    read.map(|()| out).map_err(|_| (name, cause))
+    read.map_err(|_| Undone::Broken(name, cause))?;
+    if within(&out) {
+        Ok(out)
+    } else {
+        Err(Undone::TooLarge)
+    }
 }
 
 /// Fails unless a decoder that stops at the end of one stream `read` all of
@@ -272,9 +296,12 @@ fn all_read(read: u64, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Reads the one Brotli stream that `bytes` have to be.
-fn brotli_all(bytes: &[u8], out: &mut Vec<u8>) -> std::io::Result<()> {
+fn brotli_all(bytes: &[u8], limit: u64, out: &mut Vec<u8>) -> std::io::Result<()> {
     let mut decoder = brotli::Decompressor::new(bytes, 4096);
-    decoder.read_to_end(out)?;
+    read_within(&mut decoder, limit, out)?;
+    if u64::try_from(out.len()).is_ok_and(|n| n > limit) {
+        return Ok(());
+    }
     // Input that is left in the decoder's buffer is an error of the next
     // read; what never reached the buffer is left in `bytes`.
     if decoder.read(&mut [0])? == 0 && decoder.get_ref().is_empty() {
@@ -289,7 +316,7 @@ fn brotli_all(bytes: &[u8], out: &mut Vec<u8>) -> std::io::Result<()> {
 /// # Errors
 /// `SNOWMOCK-0001` for an lzop file and for text that is not UTF-8; `100079`
 /// when the file is not compressed as it should be.
-pub fn text(file: &str, bytes: Vec<u8>, compression: Compression) -> SfResult<String> {
+pub fn text(file: &str, bytes: Vec<u8>, compression: Compression, limit: u64) -> SfResult<String> {
     let compression = match compression {
         Compression::Auto if bytes.starts_with(&GZIP_MAGIC) => Compression::Gzip,
         Compression::Auto if bytes.starts_with(&ZSTD_MAGIC) => Compression::Zstd,
@@ -305,15 +332,25 @@ pub fn text(file: &str, bytes: Vec<u8>, compression: Compression) -> SfResult<St
         Compression::Auto | Compression::None => bytes,
         // A file of no bytes is an empty one, whatever it is said to be.
         _ if bytes.is_empty() => bytes,
-        _ => decompressed(&bytes, compression).map_err(|(name, cause)| {
-            SfError::new(
+        _ => decompressed(&bytes, compression, limit).map_err(|undone| match undone {
+            Undone::Broken(name, cause) => SfError::new(
                 "100079",
                 "22000",
                 format!(
                     "Invalid data encountered during decompression for file: '{file}',\
                      compression type used: '{name}', cause: '{cause}'"
                 ),
-            )
+            ),
+            // snowmock's own: Snowflake has no such limit.
+            Undone::TooLarge => SfError::new(
+                "SNOWMOCK-0002",
+                "54000",
+                format!(
+                    "Staged file '{file}' has more than {limit} bytes when decompressed, \
+                     which is snowmock's limit; raise it with --max-staged-file-size or \
+                     SNOWMOCK_MAX_STAGED_FILE_SIZE"
+                ),
+            ),
         })?,
     };
     let text = String::from_utf8(plain).map_err(|_| {
@@ -1740,10 +1777,18 @@ mod tests {
     #[test]
     fn every_compression_is_read_when_it_is_named() {
         for (compression, bytes, name) in compressed() {
-            assert_eq!(text("a", bytes.clone(), compression).unwrap(), "1,2\n");
-            let cut = text("a", bytes[..bytes.len() - 3].to_vec(), compression);
+            assert_eq!(
+                text("a", bytes.clone(), compression, u64::MAX).unwrap(),
+                "1,2\n"
+            );
+            let cut = text(
+                "a",
+                bytes[..bytes.len() - 3].to_vec(),
+                compression,
+                u64::MAX,
+            );
             assert_eq!(cut.unwrap_err().code, "100079", "{name}");
-            let wrong = text("a.csv", b"1,plain\n".to_vec(), compression).unwrap_err();
+            let wrong = text("a.csv", b"1,plain\n".to_vec(), compression, u64::MAX).unwrap_err();
             assert_eq!(wrong.code, "100079", "{name}");
             let told = format!("compression type used: '{name}', cause: ");
             assert!(wrong.message.contains(&told), "{}", wrong.message);
@@ -1767,7 +1812,7 @@ mod tests {
             for named in [compression, Compression::Auto] {
                 // Cut anywhere behind the bytes that `AUTO` knows it by.
                 for length in 10..bytes.len() {
-                    let got = text("a", bytes[..length].to_vec(), named);
+                    let got = text("a", bytes[..length].to_vec(), named, u64::MAX);
                     assert_eq!(got.map_err(|e| e.code), Err("100079".into()), "{length}");
                 }
             }
@@ -1775,7 +1820,7 @@ mod tests {
                 let mut damaged = bytes.clone();
                 damaged[at] ^= 0x55;
                 // A few bytes of a header say nothing about the content.
-                if let Ok(read) = text("a", damaged, compression) {
+                if let Ok(read) = text("a", damaged, compression, u64::MAX) {
                     assert_eq!(read, plain, "{compression:?}, byte {at}");
                 }
             }
@@ -1787,20 +1832,20 @@ mod tests {
         for (compression, bytes, name) in compressed() {
             // A second stream: read as a part of the file, or refused.
             let twice = [bytes.clone(), bytes.clone()].concat();
-            match text("a", twice, compression) {
+            match text("a", twice, compression, u64::MAX) {
                 Ok(read) => assert_eq!(read, "1,2\n1,2\n", "{name}"),
                 Err(e) => assert_eq!(e.code, "100079", "{name}"),
             }
             for tail in [1, 10_000] {
                 let more = [bytes.clone(), vec![b'x'; tail]].concat();
-                let got = text("a", more, compression);
+                let got = text("a", more, compression, u64::MAX);
                 assert_eq!(got.map_err(|e| e.code), Err("100079".into()), "{name}");
             }
             // Text that isn't compressed, whatever its first byte: some are
             // a whole empty Brotli stream.
             for first in ['3', '5', '7', '9', ';', '=', '?'] {
                 let plain = format!("{first},plain\n").into_bytes();
-                let got = text("a", plain, compression);
+                let got = text("a", plain, compression, u64::MAX);
                 assert_eq!(
                     got.map_err(|e| e.code),
                     Err("100079".into()),
@@ -1813,7 +1858,7 @@ mod tests {
     #[test]
     fn auto_detects_a_compression_by_the_bytes_and_not_the_name() {
         for (compression, bytes, name) in compressed() {
-            let got = text("a", bytes.clone(), Compression::Auto);
+            let got = text("a", bytes.clone(), Compression::Auto, u64::MAX);
             match compression {
                 Compression::Gzip | Compression::Zstd | Compression::Bz2 => {
                     assert_eq!(got.unwrap(), "1,2\n", "{name}");
@@ -1829,7 +1874,7 @@ mod tests {
             "a.csv.br",
             "a.csv.deflate",
         ] {
-            let got = text(file, b"BZh1,2\n".to_vec(), Compression::Auto);
+            let got = text(file, b"BZh1,2\n".to_vec(), Compression::Auto, u64::MAX);
             assert_eq!(got.unwrap(), "BZh1,2\n", "{file}");
         }
     }
@@ -1945,26 +1990,32 @@ mod tests {
     #[test]
     fn text_is_decompressed_and_loses_its_byte_order_mark() {
         assert_eq!(
-            text("a.csv.gz", gzip(b"1,2\n"), Compression::Auto).unwrap(),
+            text("a.csv.gz", gzip(b"1,2\n"), Compression::Auto, u64::MAX).unwrap(),
             "1,2\n"
         );
         assert_eq!(
-            text("a.csv", gzip(b"1,2\n"), Compression::Auto).unwrap(),
+            text("a.csv", gzip(b"1,2\n"), Compression::Auto, u64::MAX).unwrap(),
             "1,2\n"
         );
         assert_eq!(
-            text("a.csv", gzip(b"1,2\n"), Compression::Gzip).unwrap(),
+            text("a.csv", gzip(b"1,2\n"), Compression::Gzip, u64::MAX).unwrap(),
             "1,2\n"
         );
         assert_eq!(
-            text("a.csv", b"1,2\n".to_vec(), Compression::Auto).unwrap(),
+            text("a.csv", b"1,2\n".to_vec(), Compression::Auto, u64::MAX).unwrap(),
             "1,2\n"
         );
         assert_eq!(
-            text("a.csv", b"\xef\xbb\xbf1,2\n".to_vec(), Compression::None).unwrap(),
+            text(
+                "a.csv",
+                b"\xef\xbb\xbf1,2\n".to_vec(),
+                Compression::None,
+                u64::MAX
+            )
+            .unwrap(),
             "1,2\n"
         );
-        let not_gzip = text("a.csv", b"1,2\n".to_vec(), Compression::Gzip).unwrap_err();
+        let not_gzip = text("a.csv", b"1,2\n".to_vec(), Compression::Gzip, u64::MAX).unwrap_err();
         assert_eq!(
             (not_gzip.code.as_str(), not_gzip.message.as_str()),
             (
@@ -1973,10 +2024,69 @@ mod tests {
             )
         );
         assert_eq!(
-            text("a.csv", vec![0xff, 0xfe, 0x00], Compression::None)
+            text("a.csv", vec![0xff, 0xfe, 0x00], Compression::None, u64::MAX)
                 .unwrap_err()
                 .code,
             "SNOWMOCK-0001"
         );
+    }
+
+    type Make<'a> = &'a dyn Fn(&[u8]) -> Vec<u8>;
+
+    #[test]
+    fn a_file_stops_at_the_limit_whatever_compresses_it() {
+        use std::io::Write as _;
+        let limit = 10_000u64;
+        // Made here: zeros, which are a few bytes when compressed.
+        let zeros = |n: usize| vec![b'0'; n];
+        let gzip = |data: &[u8]| {
+            let mut w = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+            w.write_all(data).unwrap();
+            w.finish().unwrap()
+        };
+        let zlib = |data: &[u8]| {
+            let mut w = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+            w.write_all(data).unwrap();
+            w.finish().unwrap()
+        };
+        let raw = |data: &[u8]| {
+            let mut w = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+            w.write_all(data).unwrap();
+            w.finish().unwrap()
+        };
+        let zstd = |data: &[u8]| zstd::stream::encode_all(data, 3).unwrap();
+        let bz2 = |data: &[u8]| {
+            let mut w = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::best());
+            w.write_all(data).unwrap();
+            w.finish().unwrap()
+        };
+        let brotli = |data: &[u8]| {
+            let mut out = Vec::new();
+            brotli::CompressorWriter::new(&mut out, 4096, 5, 22)
+                .write_all(data)
+                .unwrap();
+            out
+        };
+        let made: [(Compression, Make<'_>, bool); 6] = [
+            (Compression::Gzip, &gzip, true),
+            (Compression::Zstd, &zstd, true),
+            (Compression::Bz2, &bz2, true),
+            (Compression::Brotli, &brotli, false),
+            (Compression::Deflate, &zlib, false),
+            (Compression::RawDeflate, &raw, false),
+        ];
+        for (compression, make, several) in made {
+            let at = text("f", make(&zeros(10_000)), compression, limit).unwrap();
+            assert_eq!(at.len(), 10_000, "{compression:?}");
+            let mut too_large = vec![make(&zeros(10_001)), make(&zeros(2_000_000))];
+            // Streams one after the other count as the one file they are.
+            if several {
+                too_large.push([make(&zeros(6_000)), make(&zeros(6_000))].concat());
+            }
+            for bytes in too_large {
+                let error = text("f", bytes, compression, limit).unwrap_err();
+                assert_eq!(error.code, "SNOWMOCK-0002", "{compression:?}: {error:?}");
+            }
+        }
     }
 }

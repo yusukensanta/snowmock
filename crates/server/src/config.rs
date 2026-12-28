@@ -47,6 +47,15 @@ pub struct Config {
     #[arg(long, env = "SNOWMOCK_SHUTDOWN_WAIT", default_value_t = 8)]
     pub shutdown_wait: u64,
 
+    /// The most bytes one compressed staged file may have when decompressed.
+    #[arg(
+        long,
+        env = "SNOWMOCK_MAX_STAGED_FILE_SIZE",
+        default_value_t = 1 << 30,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub max_staged_file_size: u64,
+
     /// Probe `/healthz` on `--port` and exit 0 if healthy (for container health checks).
     #[arg(long)]
     pub healthcheck: bool,
