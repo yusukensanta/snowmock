@@ -84,6 +84,7 @@ mod timestamp_tz_columns;
 mod typed_texts;
 mod undrop;
 mod undrop_containers;
+mod union_by_name;
 mod unquoted_blocks;
 mod values_cells;
 mod variant;

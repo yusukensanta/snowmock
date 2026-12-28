@@ -126,14 +126,10 @@ pub(crate) fn rank(call: &str) -> u8 {
     }
 }
 
-/// Whether what is above each set operation that [`mistyped`] finds to be a
-/// `TIMESTAMP_TZ` only passes its columns on.
+/// Whether what is above each set operation that [`mistyped`] finds only passes
+/// its columns on.
 pub(crate) fn passed_on(plan: &LogicalPlan) -> Result<bool> {
-    let found = mistyped(plan)?;
-    let mut calls = found
-        .iter()
-        .flat_map(|(_, columns)| columns.iter().filter_map(|c| c.call.as_deref()));
-    if !calls.any(|call| rank(call) == 2) {
+    if mistyped(plan)?.is_empty() {
         return Ok(true);
     }
     let passes = match plan {

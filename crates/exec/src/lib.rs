@@ -737,7 +737,7 @@ impl Engine {
             let storing = Storing::new(&time).map_err(|e| engine_error(&e))?;
             let batch = shape(&target, &positions, &source, &storing)?;
             let rows = u64::try_from(batch.num_rows()).unwrap_or(u64::MAX);
-            let partitions = storage.write(&batch).await?;
+            let partitions = storage.write(&wide_files::stored(&batch)?).await?;
             Ok(Inserted {
                 rows,
                 partitions,
@@ -981,6 +981,7 @@ fn analyzer_rules(builder: SessionStateBuilder, time: &StatementTime) -> Session
         .with_analyzer_rule(Arc::new(as_text::Rule::new(time)))
         .with_analyzer_rule(Arc::new(on_subqueries::Rule))
         .with_analyzer_rule(Arc::new(nan::Rule::new()))
+        .with_analyzer_rule(Arc::new(stamp_guard::Rule))
 }
 
 /// The engine's logical rules, with snowmock's.
@@ -1053,6 +1054,7 @@ fn context(
     planners.insert(0, variant_planner);
     planners.insert(0, Arc::new(interval::Planner::new(time)));
     planners.insert(0, Arc::new(tz_compare::Planner::new(&time.time_zone)));
+    planners.insert(0, Arc::new(stamp_guard::Planner));
     let builder = SessionStateBuilder::new()
         .with_config(parser_config().with_extension(arguments))
         .with_expr_planners(planners)
@@ -1467,14 +1469,13 @@ async fn plan(
         .and_then(|p| variant::rewrite(p, &time.time_zone))
         .and_then(count_tuples::rewrite)
         .and_then(|p| typed_texts::rewrite(p, &time.time_zone))
-        .and_then(tuple_in::rewrite)
+        .and_then(|p| tuple_in::rewrite(p, &time.time_zone))
         .and_then(shift::rewrite)
         .and_then(|p| tz_sets::rewrite(p, &time.time_zone))
         .and_then(format_funcs::from_numbers)
         .and_then(format_funcs::with_scales)
         .and_then(literal::with_lengths)
-        // Not in the own list of an `INSERT`, whose errors name the unsized
-        // types (recorded 2026-12-27).
+        // Not an `INSERT`'s own list: its errors name unsized types (recorded 2026-12-27).
         .and_then(|p| text_lengths::with_lengths(p, columns.is_empty()))
         .and_then(aggregates::retype)
         .and_then(|p| ltz::settle_texts(plan_widths::widest(p)?))
@@ -1491,7 +1492,7 @@ async fn plan(
             }
             stamp_guard::check_casts(p)
         })
-        .and_then(tz_compare::rewrite)
+        .and_then(|p| stamp_guard::range_keys(tz_compare::rewrite(p)?))
         .and_then(|p| date_compare::rewrite(p, &time.time_zone))
         .and_then(|p| ltz::rewrite(p, &as_text::Rule::new(time), &types))
         .and_then(format_funcs::with_fractions)
@@ -1687,6 +1688,7 @@ fn engine_error(e: &DataFusionError) -> SfError {
             snowmock_sql::unknown_function(name)
         };
     }
+    let text = instants::with_names(&text);
     SfError::not_supported(format!("this query in the engine ({text})"))
 }
 

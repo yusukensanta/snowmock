@@ -166,12 +166,12 @@ impl<'a> SetTypes<'a> {
             return Ok(true);
         }
         // The branch is then converted in the plan, which is right as long as
-        // nothing computes with it. The engine finds the other timestamps' types itself.
+        // nothing computes with it.
         if tz_sets::passed_on(plan)? {
             return Ok(false);
         }
         Err(DataFusionError::External(Box::new(SfError::not_supported(
-            "computing with a set operation whose first branch is not the TIMESTAMP_TZ that \
+            "computing with a set operation whose first branch is not the timestamp that \
              it is and doesn't name its columns",
         ))))
     }

@@ -1,18 +1,101 @@
-//! That a timestamp has no cast to a `NUMBER`, a `FLOAT`, a `BOOLEAN` or a `BINARY`, which
-//! is `001007` (recorded 2026-12-27). The engine casts one to its nanoseconds since 1970.
+//! What a statement may do with a timestamp, now that the engine holds one as bytes of a
+//! fixed size ([`crate::instants`], ADR 0016).
+//!
+//! The engine doesn't know them as timestamps. So this says for it:
+//!
+//! - which functions read a `TIMESTAMP_NTZ` or `TIMESTAMP_LTZ` as text ([`Planner`]): those
+//!   that the engine would cast one of its own timestamps to text for, as `MD5` and
+//!   `REGEXP_COUNT`. Snowflake reads them so too (recorded 2026-12-27). A `TIMESTAMP_TZ`
+//!   has a list of its own ([`crate::tz_compare`]);
+//! - that there is no cast to a `NUMBER`, a `FLOAT`, a `BOOLEAN` or a `BINARY`
+//!   ([`check_casts`]), which is `001007` (recorded 2026-12-27);
+//! - that nothing takes one for a `BINARY` ([`Rule`]). The engine casts bytes of a fixed
+//!   size to one by itself, and a function for bytes would answer for them.
 
-use arrow::datatypes::DataType;
+use std::sync::Arc;
+
+use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::DFSchema;
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::config::ConfigOptions;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::error::{DataFusionError, Result};
-use datafusion::logical_expr::{Expr, LogicalPlan};
+use datafusion::logical_expr::expr::{
+    AggregateFunction, Cast, ScalarFunction, TryCast, WindowFunction,
+};
+use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
+use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
+use datafusion::logical_expr::{
+    Expr, LogicalPlan, ScalarUDF, WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition,
+};
+use datafusion::optimizer::AnalyzerRule;
 use snowmock_core::{SfError, SfType};
 use snowmock_sql::CAST_BINARY_LENGTH;
 
-use crate::instants::Stamp;
-use crate::ltz::{STAMP_CAST, input_schema};
+use crate::instants::{Stamp, engines_type};
+use crate::ltz::{self, STAMP_CAST, input_schema, map_named};
 use crate::typing::{IsBytes as _, TypeOf as _};
 use crate::{mixed_bytes, sf_type_of, sized, timestamp_scale, timestamp_tz};
+
+/// Casts the timestamps that a function reads as text.
+#[derive(Debug)]
+pub(crate) struct Planner;
+
+/// Whether argument `at` of `function` is text, for those that the engine only knows once the
+/// numbers beside it are whole ([`crate::int_args`]). What any other one doesn't take, it
+/// says when it gets it.
+fn reads_text(function: &str, at: usize) -> bool {
+    match function {
+        "left" | "right" | "repeat" => at == 0,
+        "lpad" | "rpad" => at == 0 || at == 2,
+        "position" => at < 2,
+        "replace" => true,
+        _ => false,
+    }
+}
+
+/// Casts each timestamp among `args` to text where the engine would for `func`.
+fn as_texts(func: &ScalarUDF, args: &mut [Expr], schema: &DFSchema) {
+    let mut any = false;
+    let mut fields: Vec<FieldRef> = Vec::with_capacity(args.len());
+    for arg in args.iter() {
+        // The part of a date is written as a column that there isn't.
+        let Ok(ty) = arg.type_of(schema) else {
+            return;
+        };
+        let own = engines_type(&ty);
+        any |= own.is_some();
+        fields.push(Arc::new(Field::new("", own.unwrap_or(ty), true)));
+    }
+    if !any {
+        return;
+    }
+    let read = fields_with_udf(&fields, func).ok();
+    for (at, (arg, given)) in args.iter_mut().zip(&fields).enumerate() {
+        let timestamp = matches!(given.data_type(), DataType::Timestamp(..));
+        let as_text = match &read {
+            Some(read) => read.get(at).is_some_and(|f| f.data_type().is_string()),
+            None => reads_text(func.name(), at),
+        };
+        if timestamp && as_text {
+            let value = Box::new(std::mem::take(arg));
+            *arg = Expr::Cast(Cast::new(value, DataType::Utf8));
+        }
+    }
+}
+
+impl ExprPlanner for Planner {
+    fn plan_scalar(
+        &self,
+        mut expr: RawScalarExpr,
+        schema: &DFSchema,
+    ) -> Result<PlannerResult<RawScalarExpr>> {
+        // One that gives its arguments back has their type.
+        if !TAKES.contains(&expr.func.name()) {
+            as_texts(expr.func.as_ref(), &mut expr.args, schema);
+        }
+        Ok(PlannerResult::Original(expr))
+    }
+}
 
 /// The functions that conversions to a timestamp are in a plan.
 const CONVERSIONS: [&str; 6] = [
@@ -105,3 +188,151 @@ pub(crate) fn check_casts(plan: LogicalPlan) -> Result<LogicalPlan> {
     })?;
     Ok(plan)
 }
+
+/// `plan` with the key of each `RANGE` window whose frame is an interval as the engine's
+/// own timestamp, from which it can subtract one. It comes after a `TIMESTAMP_TZ` key is
+/// made its instant.
+pub(crate) fn range_keys(plan: LogicalPlan) -> Result<LogicalPlan> {
+    let offset = |bound: &WindowFrameBound| match bound {
+        WindowFrameBound::Preceding(v) | WindowFrameBound::Following(v) => !v.is_null(),
+        WindowFrameBound::CurrentRow => false,
+    };
+    plan.transform_up_with_subqueries(|node| {
+        let LogicalPlan::Window(_) = &node else {
+            return Ok(Transformed::no(node));
+        };
+        let schema = input_schema(&node)?;
+        map_named(node, |e| {
+            e.transform_up(|mut e| {
+                let mut changed = false;
+                if let Expr::WindowFunction(call) = &mut e
+                    && let frame = &call.params.window_frame
+                    && frame.units == WindowFrameUnits::Range
+                    && (offset(&frame.start_bound) || offset(&frame.end_bound))
+                {
+                    for key in &mut call.params.order_by {
+                        if let Some(own) = engines_type(&key.expr.type_of(&schema)?) {
+                            key.expr = ltz::plain(std::mem::take(&mut key.expr), own);
+                            changed = true;
+                        }
+                    }
+                }
+                Ok(Transformed::new_transformed(e, changed))
+            })
+        })
+    })
+    .map(|t| t.data)
+}
+
+/// Refuses what would take a timestamp for a `BINARY`.
+#[derive(Debug)]
+pub(crate) struct Rule;
+
+impl AnalyzerRule for Rule {
+    /// After the engine has added its casts, and before it computes constants.
+    fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> Result<LogicalPlan> {
+        plan.apply_with_subqueries(|node| {
+            let schema = input_schema(node)?;
+            node.apply_expressions(|expr| {
+                expr.apply(|e| {
+                    check(e, &schema)?;
+                    Ok(TreeNodeRecursion::Continue)
+                })
+            })
+        })?;
+        Ok(plan)
+    }
+
+    fn name(&self) -> &'static str {
+        "snowmock_stamp_guard"
+    }
+}
+
+fn check(expr: &Expr, schema: &DFSchema) -> Result<()> {
+    let refused = |what: String| {
+        Err(DataFusionError::External(Box::new(SfError::not_supported(
+            &what,
+        ))))
+    };
+    let (name, args) = match expr {
+        Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) => {
+            let to = field.data_type();
+            let bytes = to.is_bytes() || matches!(to, DataType::FixedSizeBinary(_));
+            let from = expr.type_of(schema)?;
+            if bytes && from != *to && Stamp::of(&from).is_some() && Stamp::of(to).is_none() {
+                return refused("a timestamp in place of a BINARY".into());
+            }
+            return Ok(());
+        }
+        Expr::ScalarFunction(ScalarFunction { func, args }) => (func.name(), args),
+        Expr::AggregateFunction(AggregateFunction { func, params }) => (func.name(), &params.args),
+        Expr::WindowFunction(call) => {
+            let WindowFunction { fun, params } = call.as_ref();
+            match fun {
+                WindowFunctionDefinition::AggregateUDF(f) => (f.name(), &params.args),
+                WindowFunctionDefinition::WindowUDF(f) => (f.name(), &params.args),
+            }
+        }
+        _ => return Ok(()),
+    };
+    if name.starts_with("snowmock_") || TAKES.contains(&name) {
+        return Ok(());
+    }
+    for arg in args {
+        if matches!(
+            Stamp::of(&arg.type_of(schema)?),
+            Some(Stamp::Ntz | Stamp::Ltz)
+        ) {
+            return refused(format!("{} of a timestamp", name.to_uppercase()));
+        }
+    }
+    Ok(())
+}
+
+/// The functions that take a `TIMESTAMP_NTZ` or `TIMESTAMP_LTZ` as it is, beside those with
+/// a name of snowmock's own. The engine compares, groups and gives back the bytes, and the
+/// others are snowmock's functions of Snowflake's names, which know the type. A new one
+/// belongs here after a test that it does.
+const TAKES: [&str; 41] = [
+    "any_value",
+    "approx_count_distinct",
+    "coalesce",
+    "conditional_change_event",
+    "convert_timezone",
+    "count",
+    "date_part",
+    "day",
+    "dayofweek",
+    "dayofweekiso",
+    "dayofyear",
+    "first_value",
+    "greatest",
+    "hour",
+    "lag",
+    "last_value",
+    "lead",
+    "least",
+    "max",
+    "max_by",
+    "min",
+    "min_by",
+    "minute",
+    "mode",
+    "month",
+    "named_struct",
+    "nth_value",
+    "nullif",
+    "nvl",
+    "nvl2",
+    "quarter",
+    "second",
+    "struct",
+    "to_binary",
+    "to_char",
+    "try_to_binary",
+    "week",
+    "weekiso",
+    "year",
+    "yearofweek",
+    "yearofweekiso",
+];

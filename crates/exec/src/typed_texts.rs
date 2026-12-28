@@ -12,7 +12,7 @@
 //! default keeps the value's type, which the text has to fit.
 
 use crate::instants::is_ntz_or_ltz;
-use crate::typing::TypeOf as _;
+use crate::typing::{IsBytes as _, TypeOf as _};
 use arrow::datatypes::DataType;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, ScalarValue};
@@ -26,7 +26,7 @@ use snowmock_core::SfError;
 use crate::format_funcs::scale_of;
 use crate::ltz::{input_schema, map_named};
 use crate::timestamp_tz::{self, is_timestamp_tz};
-use crate::{mixed_texts, widths};
+use crate::{mixed_bytes, mixed_texts, widths};
 
 /// Makes the default of a `TIMESTAMP_TZ` in `LAG` or `LEAD` one too, if it is a
 /// text, date or timestamp (recorded 2026-12-27, #918). Whether it did. The other
@@ -169,6 +169,13 @@ fn expr(
         Expr::WindowFunction(w) if matches!(w.fun.name(), "lag" | "lead") => {
             if let [value, _, default, ..] = w.params.args.as_mut_slice() {
                 checked_number(default, value, schema)?;
+                if is_ntz_or_ltz(&value.type_of(schema)?) {
+                    let ty = default.type_of(schema)?;
+                    let time = matches!(ty, DataType::Time64(_) | DataType::Boolean);
+                    if time || ty.is_numeric() || ty.is_bytes() {
+                        return Err(mixed_bytes::unlike(value, default, schema)?);
+                    }
+                }
                 changed = zoned(value, default, schema, cast)?
                     || typed(default, value, schema)?
                     || shifted(value, default, schema, time_zone)?;

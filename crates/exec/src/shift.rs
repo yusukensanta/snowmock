@@ -18,11 +18,10 @@
 //! widest length or scale of the value and the default, as it does for a
 //! literal default ([`crate::plan_widths`]).
 
-use crate::instants::is_ntz;
 use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
-use arrow::datatypes::{DECIMAL128_MAX_PRECISION, DataType, FieldRef};
+use arrow::datatypes::{DECIMAL128_MAX_PRECISION, DataType, Field, FieldRef};
 use datafusion::common::plan_err;
 use datafusion::common::tree_node::Transformed;
 use datafusion::error::Result;
@@ -101,6 +100,14 @@ impl WindowUDFImpl for Shift {
         if args.input_fields().is_empty() {
             return plan_err!("{} takes at least 1 argument", self.name());
         }
+        // What a string or a lower type is beside a timestamp ([`crate::typed_texts`],
+        // [`rewrite`]). The engine doesn't know that one becomes the other.
+        if let [value, _, default] = args.input_fields()
+            && ltz::becomes(value.data_type(), default.data_type())
+        {
+            let field = Field::clone(default).with_name(args.name());
+            return Ok(Arc::new(field.with_nullable(true)));
+        }
         self.inner.inner().field(args)
     }
 
@@ -136,7 +143,6 @@ fn common_types(value: &DataType, default: &DataType) -> (DataType, DataType) {
             DataType::Date32 | DataType::Time64(_) => {
                 return (default.clone(), default.clone());
             }
-            ty if is_ntz(ty) => return (default.clone(), default.clone()),
             _ => {}
         }
     }
@@ -250,8 +256,21 @@ fn window_rewritten(
             }
             Expr::Cast(Cast::new(Box::new(expr.clone()), to.clone()))
         };
-        let value = &cast_to(value, &of_value, &to_value);
-        let default = &cast_to(default, &of_default, &to_default);
+        let mut value = cast_to(value, &of_value, &to_value);
+        let mut default = cast_to(default, &of_default, &to_default);
+        // A string read as a date or time ([`crate::typed_texts`]) takes the
+        // value's scale (recorded, #579).
+        let text = match &default {
+            Expr::Cast(c) => c.expr.type_of(&input)?.is_string(),
+            Expr::ScalarFunction(f) => ltz::held(f).is_some(),
+            _ => false,
+        };
+        let widths = [
+            Width::of_expr(&value, &input)?,
+            Width::of_expr(if text { &value } else { &default }, &input)?,
+        ];
+        ltz::to_highest(&mut [&mut value, &mut default], &input)?;
+        let (value, default) = (&value, &default);
         let with = |args: Vec<Expr>| {
             Expr::WindowFunction(Box::new(WindowFunction {
                 fun: call.fun.clone(),
@@ -280,17 +299,6 @@ fn window_rewritten(
         let marker_name = format!("__snowmock_shift_marker_{j}");
         exprs.push(with(vec![value.clone(), count.clone()]).alias(&value_name));
         exprs.push(with(vec![marker_value, count.clone()]).alias(&marker_name));
-        // A string read as a date or time ([`crate::typed_texts`]) takes the
-        // value's scale (recorded, #579).
-        let text = match default {
-            Expr::Cast(c) => c.expr.type_of(&input)?.is_string(),
-            Expr::ScalarFunction(f) => ltz::held(f).is_some(),
-            _ => false,
-        };
-        let widths = [
-            Width::of_expr(value, &input)?,
-            Width::of_expr(if text { value } else { default }, &input)?,
-        ];
         let case = Expr::Case(Case {
             expr: None,
             when_then_expr: vec![(

@@ -1,79 +1,153 @@
-//! Timestamp columns that a partition's file has in 128 bits.
+//! The timestamp columns of a partition's file.
 //!
-//! A file counts a timestamp in nanoseconds of 64 bits, which end in 2262. One with a
-//! value beyond them is to have the whole column in bytes instead (ADR 0016): the
-//! 128-bit number of nanoseconds, the most significant byte first, with the sign bit
-//! flipped, so that the bytes have the order of the values. That is
-//! `FixedSizeBinary(16)` for a `TIMESTAMP_NTZ`. A `TIMESTAMP_LTZ`, and the instant of a
-//! `TIMESTAMP_TZ`, has one more byte, which is 0. Another one would be of a format that
-//! this version doesn't know, and is refused.
+//! A file counts a timestamp in nanoseconds of 64 bits, which end in 2262, as every
+//! version has written it. One with a value beyond them is to have the whole column as
+//! the engine holds it instead, in bytes ([`crate::instants`], ADR 0016). A version that
+//! does may be tried and left again, so this one reads its files, as far as its
+//! timestamps can have their values. The last byte of a `TIMESTAMP_LTZ`, and of the
+//! instant of a `TIMESTAMP_TZ`, is 0. Another one would be of a format that this version
+//! doesn't know, and is refused.
 //!
-//! Nothing writes such a file yet. A version that does may be tried and left again, so
-//! this one reads its files, as far as the engine can hold their values.
+//! Nothing writes such a file yet: [`stored`] gives a file what it always had.
 
-use arrow::array::{Array, ArrayRef, AsArray};
-use arrow::datatypes::{DataType, Int16Type};
+use std::sync::Arc;
+
+use arrow::array::{
+    Array, ArrayRef, AsArray, Int16Array, RecordBatch, RecordBatchOptions, StructArray,
+};
+use arrow::datatypes::{DataType, Field, Int16Type, Schema, TimeUnit, TimestampNanosecondType};
+use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result};
-use snowmock_core::SfError;
+use snowmock_core::{SfError, SfResult};
 
-use crate::instants::{self, Stamp};
+use crate::engine_error;
+use crate::instants::{self, Stamp, ltz_type, ntz_type};
 use crate::ltz::overflow;
 
-/// How many bytes a `TIMESTAMP_NTZ` has.
-const NTZ: i32 = 16;
-/// How many a `TIMESTAMP_LTZ` has.
-const LTZ: i32 = 17;
-
-/// `stored`, a column of a file, as the type `to` of the table's column, if it is a
-/// timestamp in bytes. A value that the engine can't hold is an error.
+/// `stored`, a column of a file, as the type `to` of the table's column, if both are the
+/// same type of timestamp. A value out of range is an error.
 pub(crate) fn read(stored: &ArrayRef, to: &DataType) -> Result<Option<ArrayRef>> {
-    let is_wide = |ty: &DataType, bytes| *ty == DataType::FixedSizeBinary(bytes);
-    match Stamp::of(to) {
-        Some(Stamp::Ntz) if is_wide(stored.data_type(), NTZ) => {
-            instants::column(false, nanos(stored), overflow).map(Some)
+    let Some(stamp) = Stamp::of(to) else {
+        return Ok(None);
+    };
+    if stamp != Stamp::Tz {
+        let ltz = stamp == Stamp::Ltz;
+        let values = nanos(stored, ltz)?;
+        return values
+            .map(|values| instants::column(ltz, values, overflow))
+            .transpose();
+    }
+    let Some(parts) = stored.as_struct_opt() else {
+        return Ok(None);
+    };
+    let [at, offsets] = parts.columns() else {
+        return Ok(None);
+    };
+    let (Some(at), Some(offsets)) = (nanos(at, true)?, offsets.as_primitive_opt::<Int16Type>())
+    else {
+        return Ok(None);
+    };
+    // What a NULL struct has in its fields is arbitrary.
+    let values = at.zip(offsets).enumerate().map(|(i, (at, offset))| {
+        if parts.is_valid(i) {
+            Ok(at?.zip(offset))
+        } else {
+            Ok(None)
         }
-        Some(Stamp::Ltz) if is_wide(stored.data_type(), LTZ) => {
-            instants::column(true, nanos(stored), overflow).map(Some)
+    });
+    instants::zoned_column(values, overflow).map(Some)
+}
+
+type Nanos<'a> = Box<dyn Iterator<Item = Result<Option<i128>>> + 'a>;
+
+/// The values of a file's column of timestamps, with a zone if `ltz`. `None` for a
+/// column of another type.
+fn nanos(stored: &ArrayRef, ltz: bool) -> Result<Option<Nanos<'_>>> {
+    let wide = if ltz { ltz_type() } else { ntz_type() };
+    match stored.data_type() {
+        DataType::Timestamp(TimeUnit::Nanosecond, zone) if zone.is_some() == ltz => {
+            Ok(Some(Box::new(instants::of_engine(stored)?.map(Ok))))
         }
-        Some(Stamp::Tz) => {
-            let Some(parts) = stored.as_struct_opt() else {
-                return Ok(None);
-            };
-            let [at, offsets] = parts.columns() else {
-                return Ok(None);
-            };
-            let Some(offsets) = offsets.as_primitive_opt::<Int16Type>() else {
-                return Ok(None);
-            };
-            if !is_wide(at.data_type(), LTZ) {
-                return Ok(None);
-            }
-            // What a NULL struct has in its fields is arbitrary.
-            let values = nanos(at).zip(offsets).enumerate();
-            let values = values.map(|(i, (at, offset))| {
-                if parts.is_valid(i) {
-                    Ok(at?.zip(offset))
-                } else {
-                    Ok(None)
-                }
-            });
-            instants::zoned_column(values, overflow).map(Some)
+        ty if *ty == wide => {
+            let known = stored
+                .as_fixed_size_binary()
+                .iter()
+                .map(|bytes| match bytes {
+                    Some(bytes) if !matches!(bytes.get(16..), Some([] | [0])) => {
+                        Err(DataFusionError::External(Box::new(SfError::not_supported(
+                            "a timestamp in the format of a later version",
+                        ))))
+                    }
+                    _ => Ok(()),
+                });
+            let values = instants::values(stored)?;
+            Ok(Some(Box::new(
+                known
+                    .zip(values)
+                    .map(|(known, value)| known.map(|()| value)),
+            )))
         }
         _ => Ok(None),
     }
 }
 
-/// The values of a column of bytes, which are 16 or 17 each.
-fn nanos(stored: &ArrayRef) -> impl Iterator<Item = Result<Option<i128>>> {
-    stored.as_fixed_size_binary().iter().map(|bytes| {
-        let Some(bytes) = bytes else { return Ok(None) };
-        match bytes.split_first_chunk::<16>() {
-            Some((number, [] | [0])) => Ok(Some(i128::from_be_bytes(*number) ^ i128::MIN)),
-            _ => Err(DataFusionError::External(Box::new(SfError::not_supported(
-                "a timestamp in the format of a later version",
-            )))),
-        }
-    })
+/// `batch` as a partition's file has it.
+pub(crate) fn stored(batch: &RecordBatch) -> SfResult<RecordBatch> {
+    narrow(batch).map_err(|e| engine_error(&e))
+}
+
+/// `batch` with its timestamps in 64 bits.
+fn narrow(batch: &RecordBatch) -> Result<RecordBatch> {
+    let schema = batch.schema();
+    let mut fields = Vec::with_capacity(schema.fields().len());
+    let mut columns = Vec::with_capacity(schema.fields().len());
+    for (field, column) in schema.fields().iter().zip(batch.columns()) {
+        let column = match Stamp::of(column.data_type()) {
+            None => Arc::clone(column),
+            Some(Stamp::Ntz) => counted(instants::values(column)?, false)?,
+            Some(Stamp::Ltz) => counted(instants::values(column)?, true)?,
+            Some(Stamp::Tz) => {
+                let (at, offsets): (Vec<_>, Vec<_>) =
+                    instants::zoned(column)?.map(Option::unzip).unzip();
+                let at = counted(at.into_iter(), true)?;
+                let nulls = at.nulls().cloned();
+                let DataType::Struct(parts) = column.data_type() else {
+                    return Ok(batch.clone());
+                };
+                let types = [at.data_type().clone(), DataType::Int16];
+                let parts = parts.iter().zip(types);
+                let parts = parts.map(|(part, ty)| part.as_ref().clone().with_data_type(ty));
+                let columns: Vec<ArrayRef> = vec![at, Arc::new(Int16Array::from(offsets))];
+                Arc::new(StructArray::try_new(parts.collect(), columns, nulls)?)
+            }
+        };
+        fields.push(Field::clone(field).with_data_type(column.data_type().clone()));
+        columns.push(column);
+    }
+    let schema = Schema::new_with_metadata(fields, schema.metadata().clone());
+    let rows = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    Ok(RecordBatch::try_new_with_options(
+        Arc::new(schema),
+        columns,
+        &rows,
+    )?)
+}
+
+/// `value`, a `TIMESTAMP_NTZ` or `TIMESTAMP_LTZ`, as the engine's own timestamp.
+pub(crate) fn counted_value(value: &ScalarValue) -> Result<ScalarValue> {
+    let array = value.to_array()?;
+    let ltz = Stamp::of(array.data_type()) == Some(Stamp::Ltz);
+    ScalarValue::try_from_array(&counted(instants::values(&array)?, ltz)?, 0)
+}
+
+/// `values` as the engine's own timestamps, of the zone UTC if `ltz`.
+fn counted(values: impl Iterator<Item = Option<i128>>, ltz: bool) -> Result<ArrayRef> {
+    let out = instants::to_engine(values.map(Ok), overflow)?;
+    if !ltz {
+        return Ok(out);
+    }
+    let out = out.as_primitive::<TimestampNanosecondType>().clone();
+    Ok(Arc::new(out.with_timezone("UTC")))
 }
 
 #[cfg(test)]
@@ -82,9 +156,9 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use arrow::array::{FixedSizeBinaryArray, Int16Array, Int64Array, RecordBatch, StructArray};
+    use arrow::array::{FixedSizeBinaryArray, Int64Array, TimestampNanosecondArray};
     use arrow::buffer::NullBuffer;
-    use arrow::datatypes::{Field, Fields, Schema};
+    use arrow::datatypes::Fields;
     use snowmock_core::{SfType, Timestamp, Value};
     use snowmock_storage::{FIELD_ID_KEY, PartitionStore};
 
@@ -93,6 +167,9 @@ mod tests {
     use crate::{ColumnSpec, Engine};
 
     const T0: Timestamp = Timestamp::from_micros(0);
+
+    const NTZ: i32 = 16;
+    const LTZ: i32 = 17;
 
     /// 9999-12-31.
     const FAR: i128 = 253_402_214_400_000_000_000;
@@ -232,6 +309,38 @@ mod tests {
         );
     }
 
+    /// What a file has is what every version before wrote.
+    #[test]
+    fn a_partition_has_its_timestamps_in_64_bits() {
+        let values = [Some(-1), None, Some(i64::MAX.into())];
+        let batch = partition(1, &values);
+        let file = stored(&batch).unwrap();
+        let numbers = vec![Some(-1), None, Some(i64::MAX)];
+        let ntz = TimestampNanosecondArray::from(numbers);
+        let ltz = ntz.clone().with_timezone("UTC");
+        let fields = Fields::from(vec![
+            Field::new("instant", ltz.data_type().clone(), true),
+            Field::new("offset_minutes", DataType::Int16, true),
+        ]);
+        let offsets = Int16Array::from(vec![Some(60), None, Some(60)]);
+        let nulls = NullBuffer::from(vec![true, false, true]);
+        let parts: Vec<ArrayRef> = vec![Arc::new(ltz.clone()), Arc::new(offsets)];
+        let tz = StructArray::new(fields, parts, Some(nulls));
+        let want: [ArrayRef; 3] = [Arc::new(ntz), Arc::new(ltz), Arc::new(tz)];
+        assert_eq!(file.columns()[1..], want);
+        for (field, own) in file.schema().fields().iter().zip(batch.schema().fields()) {
+            assert_eq!(field.metadata(), own.metadata());
+            assert_eq!(field.is_nullable(), own.is_nullable());
+        }
+        for (at, column) in batch.columns().iter().enumerate().skip(1) {
+            let read = read(&file.columns()[at], column.data_type()).unwrap();
+            let read = read.unwrap();
+            assert_eq!(read.to_data().nulls(), column.to_data().nulls());
+        }
+        // One without rows keeps its columns.
+        assert_eq!(stored(&batch.slice(0, 0)).unwrap().schema(), file.schema());
+    }
+
     #[test]
     fn another_last_byte_is_of_a_later_format() {
         let mut one = [0x80; 17];
@@ -251,10 +360,7 @@ mod tests {
             (bytes(&[Some(1)], LTZ), &ntz),
             (bytes(&[Some(1)], NTZ), &instants::ltz_type()),
             (bytes(&[Some(1)], NTZ), &DataType::Binary),
-            (
-                instants::column(false, [Ok(Some(1))].into_iter(), overflow).unwrap(),
-                &ntz,
-            ),
+            (counted([Some(1)].into_iter(), true).unwrap(), &ntz),
         ] {
             assert!(read(&array, to).unwrap().is_none(), "{to}");
         }

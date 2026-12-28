@@ -38,6 +38,7 @@ use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, Tr
 use datafusion::common::{Column, DFSchema, ScalarValue};
 use datafusion::datasource::MemTable;
 use datafusion::error::{DataFusionError, Result as DfResult};
+use datafusion::logical_expr::expr::{Cast, TryCast};
 use datafusion::logical_expr::{Expr, Operator, TableProviderFilterPushDown, TableType};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, InListExpr, LikeExpr, lit};
@@ -48,6 +49,7 @@ use snowmock_catalog::{ColumnStats, PartitionMeta};
 use snowmock_core::SfError;
 use snowmock_storage::PartitionStore;
 
+use crate::instants::{engines_type, ltz_type};
 use crate::ltz;
 use crate::timestamp_tz::is_timestamp_tz;
 use crate::wide_files;
@@ -230,12 +232,12 @@ impl SnowTable {
                 };
                 if let Some(i) = found {
                     let stored = batch.column(i);
+                    if let Some(read) = wide_files::read(stored, field.data_type())? {
+                        return Ok(read);
+                    }
                     // `ALTER COLUMN` raised the precision of a number, or
                     // lowered one that all values fit.
                     if stored.data_type() != field.data_type() {
-                        if let Some(read) = wide_files::read(stored, field.data_type())? {
-                            return Ok(read);
-                        }
                         let exact = CastOptions {
                             safe: false,
                             ..CastOptions::default()
@@ -259,28 +261,45 @@ impl SnowTable {
     }
 }
 
-/// `schema` as the pruner sees it: a `TIMESTAMP_TZ` column is its instant, of which
-/// the partitions have the smallest and the largest.
+/// `schema` as the pruner sees it. A timestamp column has the engine's own type, whose
+/// casts from dates it knows to keep the order; a `TIMESTAMP_TZ` column is its instant, of
+/// which the partitions have the smallest and the largest.
 fn instants(schema: &SchemaRef) -> SchemaRef {
-    if !schema
-        .fields()
-        .iter()
-        .any(|f| is_timestamp_tz(f.data_type()))
-    {
-        return Arc::clone(schema);
-    }
     let fields = schema.fields().iter().map(|f| {
-        if is_timestamp_tz(f.data_type()) {
-            Arc::new(
-                f.as_ref()
-                    .clone()
-                    .with_data_type(crate::instants::ltz_type()),
-            )
-        } else {
-            Arc::clone(f)
+        let ty = match f.data_type() {
+            ty if is_timestamp_tz(ty) => engines_type(&ltz_type()),
+            ty => engines_type(ty),
+        };
+        match ty {
+            Some(ty) => Arc::new(f.as_ref().clone().with_data_type(ty)),
+            None => Arc::clone(f),
         }
     });
     Arc::new(Schema::new(fields.collect::<Vec<_>>()))
+}
+
+/// `filter` over the columns of [`instants`], with its constants and casts of the same
+/// types. A constant that the engine's type can't hold is an error.
+fn with_engines_types(filter: Expr) -> DfResult<Expr> {
+    filter
+        .transform_up(|e| {
+            Ok(match e {
+                Expr::Literal(value, metadata) if engines_type(&value.data_type()).is_some() => {
+                    let value = wide_files::counted_value(&value)?;
+                    Transformed::yes(Expr::Literal(value, metadata))
+                }
+                Expr::Cast(Cast { expr, field }) => match engines_type(field.data_type()) {
+                    Some(to) => Transformed::yes(Expr::Cast(Cast::new(expr, to))),
+                    None => Transformed::no(Expr::Cast(Cast::new_from_field(expr, field))),
+                },
+                Expr::TryCast(TryCast { expr, field }) => match engines_type(field.data_type()) {
+                    Some(to) => Transformed::yes(Expr::TryCast(TryCast::new(expr, to))),
+                    None => Transformed::no(Expr::TryCast(TryCast::new_from_field(expr, field))),
+                },
+                e => Transformed::no(e),
+            })
+        })
+        .data()
 }
 
 /// `filters`, all of which hold, over the columns of [`instants`]: the instant of a
@@ -316,7 +335,8 @@ fn of_instants(filters: &[Expr], schema: &SchemaRef) -> DfResult<Vec<Expr>> {
             })
         })?;
         if !other {
-            kept.push(filter.data);
+            // One that can't be written so prunes nothing.
+            kept.extend(with_engines_types(filter.data).ok());
         }
     }
     Ok(kept)
