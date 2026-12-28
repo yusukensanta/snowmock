@@ -345,7 +345,7 @@ duplicate column name 'ID'
 ERR 2025 42S21 SQL compilation error:
 duplicate column name 'ID'
 
-> select id, id as "id" from ~t as t where id < 3 start with id = 1 connect by parent = prior id
+> select id, id as "id" from ~t as t where id < 3 start with id = 1 connect by parent = prior id order by id
 [{"ID":1,"id":1},{"ID":2,"id":2}]
 
 > select top 2 id from ~t as t start with id = 1 connect by parent = prior id
@@ -552,3 +552,101 @@ snowmock: ok
 ERR 1003 42000 SQL compilation error:
 syntax error line 1 at position 89 unexpected 'parent'.
 snowmock: ok
+
+> CREATE TABLE ~g (id INT, tag VARCHAR(10))
+ok
+
+> INSERT INTO ~g VALUES (1,'x'),(2,'y'),(3,'z'),(4,'w'),(4,'v')
+[{"#rows inserted":5}]
+
+> select id, level from ~t start with id = 1 connect by parent = prior id and upper(name) <> 'A'
+[{"ID":1,"LEVEL":1},{"ID":3,"LEVEL":2},{"ID":5,"LEVEL":3}]
+snowmock: ERR SNOWMOCK-0001
+
+> select id, level from ~t start with id = 1 connect by coalesce(parent, -1) = prior id
+[{"ID":1,"LEVEL":1},{"ID":3,"LEVEL":2},{"ID":2,"LEVEL":2},{"ID":5,"LEVEL":3},{"ID":4,"LEVEL":3},{"ID":6,"LEVEL":3}]
+snowmock: ERR SNOWMOCK-0001
+
+> select id, level from ~t start with id = 1 connect by parent = prior id and parent in (select id from ~g where id < 3)
+[{"ID":1,"LEVEL":1},{"ID":3,"LEVEL":2},{"ID":2,"LEVEL":2},{"ID":4,"LEVEL":3},{"ID":6,"LEVEL":3}]
+snowmock: ERR SNOWMOCK-0001
+
+> select id, level from ~t start with id = (select min(id) from ~t) connect by parent = prior id
+[{"ID":1,"LEVEL":1},{"ID":3,"LEVEL":2},{"ID":2,"LEVEL":2},{"ID":5,"LEVEL":3},{"ID":4,"LEVEL":3},{"ID":6,"LEVEL":3}]
+
+> select id, level from ~t start with id = 1 connect by prior id = prior parent
+[{"ID":1,"LEVEL":1}]
+
+> select id, level from ~t start with id = 1 connect by (parent > prior id and id > prior id) or parent = prior id
+[{"ID":1,"LEVEL":1},{"ID":4,"LEVEL":2},{"ID":3,"LEVEL":2},{"ID":2,"LEVEL":2},{"ID":5,"LEVEL":2},{"ID":6,"LEVEL":2},{"ID":5,"LEVEL":3},{"ID":4,"LEVEL":3},{"ID":5,"LEVEL":3},{"ID":6,"LEVEL":3}]
+snowmock: ERR 1003 42000 SQL compilation error:
+syntax error: Expected: ), found: id
+
+> select id, level from ~t start with id = 1 connect by parent = prior (id + 0)
+ERR 1109 42601 SQL compilation error: error line 1 at position 76
+PRIOR keyword is missing in Connect By statement.
+snowmock: ERR SNOWMOCK-0001
+
+> select id from ~t connect by parent = prior id start with id = 1
+[{"ID":1},{"ID":3},{"ID":2},{"ID":5},{"ID":4},{"ID":6}]
+
+> select h.*, level from ~t h start with id = 1 connect by parent = prior id
+[{"ID":1,"LEVEL":1,"NAME":"root","PARENT":null},{"ID":3,"LEVEL":2,"NAME":"b","PARENT":1},{"ID":2,"LEVEL":2,"NAME":"a","PARENT":1},{"ID":5,"LEVEL":3,"NAME":"d","PARENT":3},{"ID":4,"LEVEL":3,"NAME":"c","PARENT":2},{"ID":6,"LEVEL":3,"NAME":"e","PARENT":2}]
+snowmock: ERR SNOWMOCK-0001
+
+> select id, sys_connect_by_path(name, name) p, sys_connect_by_path(name, 1) q from ~t start with id = 1 connect by parent = prior id
+[{"ID":1,"P":"rootroot","Q":"1root"},{"ID":3,"P":"rootrootbb","Q":"1root1b"},{"ID":2,"P":"rootrootaa","Q":"1root1a"},{"ID":5,"P":"rootrootbbdd","Q":"1root1b1d"},{"ID":4,"P":"rootrootaacc","Q":"1root1a1c"},{"ID":6,"P":"rootrootaaee","Q":"1root1a1e"}]
+snowmock: ERR SNOWMOCK-0001
+
+> select id from ~t start with id = 1 connect by parent = prior id order by id + 1 desc
+[{"ID":6},{"ID":5},{"ID":4},{"ID":3},{"ID":2},{"ID":1}]
+snowmock: ERR SNOWMOCK-0001
+
+> select id, connect_by_root name r from ~t
+[{"ID":4,"R":"c"},{"ID":1,"R":"root"},{"ID":3,"R":"b"},{"ID":2,"R":"a"},{"ID":5,"R":"d"},{"ID":6,"R":"e"}]
+snowmock: ERR SNOWMOCK-0001
+
+> select id, level from ~t start with id = 1 connect by parent = prior id union all select id, level * 10 from ~t start with id = 2 connect by parent = prior id
+[{"ID":1,"LEVEL":1},{"ID":3,"LEVEL":2},{"ID":2,"LEVEL":2},{"ID":5,"LEVEL":3},{"ID":4,"LEVEL":3},{"ID":6,"LEVEL":3},{"ID":2,"LEVEL":10},{"ID":4,"LEVEL":20},{"ID":6,"LEVEL":20}]
+snowmock: ERR SNOWMOCK-0001
+
+> select a.id, a.level l, b.l m from (select id, level from ~t start with id = 1 connect by parent = prior id) a join (select id, level l from ~t start with id = 2 connect by parent = prior id) b on a.id = b.id
+[{"ID":2,"L":2,"M":1},{"ID":4,"L":3,"M":2},{"ID":6,"L":3,"M":2}]
+snowmock: ERR SNOWMOCK-0001
+
+> select h.id, g.tag, level from ~t h join ~g g on g.id = h.id start with h.id = 1 connect by h.parent = prior h.id
+[{"ID":1,"LEVEL":1,"TAG":"x"},{"ID":3,"LEVEL":2,"TAG":"z"},{"ID":2,"LEVEL":2,"TAG":"y"},{"ID":4,"LEVEL":3,"TAG":"w"},{"ID":4,"LEVEL":3,"TAG":"v"}]
+snowmock: ERR SNOWMOCK-0001
+
+> select h.id, g.tag, level from ~t h, ~g g where g.id = h.id start with h.id = 1 connect by h.parent = prior h.id
+[{"ID":1,"LEVEL":1,"TAG":"x"},{"ID":3,"LEVEL":2,"TAG":"z"},{"ID":2,"LEVEL":2,"TAG":"y"},{"ID":4,"LEVEL":3,"TAG":"w"},{"ID":4,"LEVEL":3,"TAG":"v"}]
+snowmock: ERR SNOWMOCK-0001
+
+> select h.id, g.id gid, level from ~t h, ~g g where g.id = h.id and h.id <> 2 start with h.id = 1 connect by h.parent = prior h.id
+[{"GID":1,"ID":1,"LEVEL":1},{"GID":3,"ID":3,"LEVEL":2},{"GID":4,"ID":4,"LEVEL":3},{"GID":4,"ID":4,"LEVEL":3}]
+snowmock: ERR SNOWMOCK-0001
+
+> select h.id, g.id gid, level from ~t h join ~g g on g.id = h.id where h.id <> 2 start with h.id = 1 connect by h.parent = prior h.id
+[{"GID":1,"ID":1,"LEVEL":1},{"GID":3,"ID":3,"LEVEL":2},{"GID":4,"ID":4,"LEVEL":3},{"GID":4,"ID":4,"LEVEL":3}]
+snowmock: ERR SNOWMOCK-0001
+
+> select h.id, g.id gid, level from ~t h, ~g g where g.id < h.id start with h.id = 1 connect by h.parent = prior h.id order by 1, 2, 3
+[]
+snowmock: ERR SNOWMOCK-0001
+
+> select h.id, g.tag, level, sys_connect_by_path(g.tag, '/') p, connect_by_root g.tag as r from ~t h left join ~g g on g.id = h.id start with h.id = 1 connect by h.parent = prior h.id
+[{"ID":1,"LEVEL":1,"P":"/x","R":"x","TAG":"x"},{"ID":3,"LEVEL":2,"P":"/x/z","R":"x","TAG":"z"},{"ID":2,"LEVEL":2,"P":"/x/y","R":"x","TAG":"y"},{"ID":5,"LEVEL":3,"P":null,"R":"x","TAG":null},{"ID":4,"LEVEL":3,"P":"/x/y/w","R":"x","TAG":"w"},{"ID":4,"LEVEL":3,"P":"/x/y/v","R":"x","TAG":"v"},{"ID":6,"LEVEL":3,"P":null,"R":"x","TAG":null}]
+snowmock: ERR SNOWMOCK-0001
+
+> select * from ~t h join ~g g on g.id = h.id start with h.id = 1 connect by h.parent = prior h.id
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+snowmock: ERR SNOWMOCK-0001
+
+> select id from ~t h join ~g g on g.id = h.id start with h.id = 1 connect by h.parent = prior h.id
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'ID'
+snowmock: ERR SNOWMOCK-0001
+
+> select id, parent, level from (select * from values (1, null), (2, 1), (null, 1), (5, null), (6, null) v(id, parent)) start with id = 1 connect by parent = prior id
+[{"ID":1,"LEVEL":1,"PARENT":null},{"ID":2,"LEVEL":2,"PARENT":1},{"ID":null,"LEVEL":2,"PARENT":1}]
