@@ -24,6 +24,7 @@
 
 use crate::instants::is_temporal;
 use crate::typing::{IsBytes as _, TypeOf as _};
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -481,16 +482,41 @@ fn normal(args: &[ArrayRef]) -> Result<ArrayRef> {
 }
 
 /// The most values that `ZIPF` chooses among.
-const MOST_RANKS: f64 = 16_777_215.0;
+const MOST_RANKS: u32 = 16_777_215;
 
-/// The sums of the weights `k^-alpha` for `k` from 1 to `n`.
-fn weights(alpha: f64, n: u32) -> Vec<f64> {
-    let mut sum = 0.0;
-    let weight = |k: u32| {
-        sum += f64::from(k).powf(-alpha);
-        sum
-    };
-    (1..=n).map(weight).collect()
+/// The sums of the weights `k^-alpha` for `k` from 1 to each rank, for each
+/// `alpha` of a batch of rows. The sums up to one `n` serve every smaller one.
+#[derive(Default)]
+struct Weights {
+    of: HashMap<u64, Vec<f64>>,
+}
+
+impl Weights {
+    fn up_to(&mut self, alpha: f64, n: u32) -> &[f64] {
+        let n = n as usize;
+        // No more of them are held than the longest one can have.
+        let held: usize = self.of.values().map(Vec::len).sum();
+        let longer = self.of.get(&alpha.to_bits()).is_none_or(|s| s.len() < n);
+        if longer && held.saturating_add(n) > 2 * MOST_RANKS as usize {
+            self.of.clear();
+        }
+        let sums = self.of.entry(alpha.to_bits()).or_default();
+        let mut sum = sums.last().copied().unwrap_or(0.0);
+        for rank in sums.len() + 1..=n {
+            #[allow(clippy::cast_precision_loss)] // At most 16777215.
+            let rank = rank as f64;
+            sum += rank.powf(-alpha);
+            sums.push(sum);
+        }
+        &sums[..n]
+    }
+}
+
+/// The rank, from 1, that the share `fraction` of the weights falls on.
+fn rank(sums: &[f64], fraction: f64) -> usize {
+    let share = fraction * sums.last().copied().unwrap_or(0.0);
+    let below = sums.partition_point(|sum| *sum < share);
+    below.min(sums.len().saturating_sub(1)) + 1
 }
 
 fn zipf(args: &[ArrayRef], ty: &DataType) -> Result<ArrayRef> {
@@ -501,8 +527,7 @@ fn zipf(args: &[ArrayRef], ty: &DataType) -> Result<ArrayRef> {
     let (alpha, n) = (float(alpha)?, float(n)?);
     let alpha = alpha.as_primitive::<arrow::datatypes::Float64Type>();
     let n = n.as_primitive::<arrow::datatypes::Float64Type>();
-    // Most calls have one `alpha` and `n` for all rows.
-    let mut table: Option<((u64, u32), Vec<f64>)> = None;
+    let mut weights = Weights::default();
     let mut out = Vec::with_capacity(seed.len());
     for (row, seed) in longs(seed)?.into_iter().enumerate() {
         let null = |name: &str| invalid("NULL", &format!("{name} must not be NULL"));
@@ -510,7 +535,7 @@ fn zipf(args: &[ArrayRef], ty: &DataType) -> Result<ArrayRef> {
             return Err(null("alpha"));
         }
         let alpha = alpha.value(row);
-        if alpha < 0.0 {
+        if alpha.is_nan() || alpha < 0.0 {
             return Err(invalid(&alpha.to_string(), "alpha must be >= 0.0"));
         }
         if n.is_null(row) {
@@ -520,7 +545,7 @@ fn zipf(args: &[ArrayRef], ty: &DataType) -> Result<ArrayRef> {
         if n < 1.0 {
             return Err(invalid(&n.to_string(), "n must be >= 1"));
         }
-        if n > MOST_RANKS {
+        if n > f64::from(MOST_RANKS) {
             return Err(invalid(&n.to_string(), "n must be <= 16777215"));
         }
         if n.fract() != 0.0 {
@@ -534,16 +559,9 @@ fn zipf(args: &[ArrayRef], ty: &DataType) -> Result<ArrayRef> {
         };
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         // A whole number from 1 to 16777215.
-        let key = (alpha.to_bits(), n as u32);
-        if table.as_ref().is_none_or(|(of, _)| *of != key) {
-            table = Some((key, weights(alpha, key.1)));
-        }
-        let Some((_, sums)) = &table else {
-            return internal_err!("ZIPF without its weights");
-        };
-        let share = Numbers::seeded(seed).fraction() * sums.last().copied().unwrap_or(0.0);
-        let below = sums.partition_point(|sum| *sum < share);
-        out.push(i128::try_from(below.min(sums.len() - 1) + 1).ok());
+        let sums = weights.up_to(alpha, n as u32);
+        let drawn = rank(sums, Numbers::seeded(seed).fraction());
+        out.push(i128::try_from(drawn).ok());
     }
     let out: Decimal128Array = out.into_iter().collect();
     Ok(Arc::new(out.with_data_type(ty.clone())))
@@ -849,12 +867,15 @@ mod tests {
                  824,3,24624,59035,1,6869,42668",
             ),
         ] {
-            let sums = super::weights(alpha, n);
+            // Sums that were longer before give the same.
+            let mut weights = super::Weights::default();
+            weights.up_to(alpha, n / 2);
+            weights.up_to(alpha, n);
             let got: Vec<String> = seeds
                 .iter()
                 .map(|seed| {
-                    let share = Numbers::seeded(*seed).fraction() * sums[sums.len() - 1];
-                    (sums.partition_point(|sum| *sum < share) + 1).to_string()
+                    let fraction = Numbers::seeded(*seed).fraction();
+                    super::rank(weights.up_to(alpha, n), fraction).to_string()
                 })
                 .collect();
             assert_eq!(got.join(","), recorded, "{alpha} {n}");
