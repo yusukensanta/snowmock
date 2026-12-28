@@ -171,6 +171,13 @@ fn date_add() {
     replay("date_add", include_str!("../recorded_dates/date_add.txt"));
 }
 
+/// Recorded on 2026-12-28: the first and last years (#973), and the starts of a day or hour
+/// that a clock skips (#228).
+#[test]
+fn far_years() {
+    replay("far_years", include_str!("../recorded_dates/far_years.txt"));
+}
+
 #[test]
 fn calendar() {
     replay("calendar", include_str!("../recorded_dates/calendar.txt"));
