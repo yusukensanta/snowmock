@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::DataType;
 use datafusion::common::tree_node::Transformed;
-use datafusion::common::{Column, DFSchema};
+use datafusion::common::{Column, DFSchema, ScalarValue};
 use datafusion::error::Result;
 use datafusion::logical_expr::{
     Distinct, Expr, Join, LogicalPlan, Projection, ScalarUDF, Union, lit,
@@ -39,6 +39,8 @@ pub(crate) fn mistyped(plan: &LogicalPlan) -> Result<Vec<Mistyped>> {
         branches(&node, operator, &mut all);
         let scales = scales(&all)?;
         if let Some(first) = all.first() {
+            let mark = marked(first);
+            let written = mark.map(|(_, columns)| columns);
             let columns = first.schema().fields().iter().enumerate();
             let columns = columns.map(|(at, field)| {
                 let scale = scales.as_ref().and_then(|scales| *scales.get(at)?);
@@ -52,6 +54,12 @@ pub(crate) fn mistyped(plan: &LogicalPlan) -> Result<Vec<Mistyped>> {
                         let types: Vec<_> = all.iter().map(|i| type_within(i, at)).collect();
                         // One further in that is to be a `TIMESTAMP_TZ` comes first.
                         let settled = !types.iter().any(|t| is_timestamp_tz(t));
+                        // Beside an untyped `NULL` the engine takes the type of the next.
+                        let own = if own.is_null() {
+                            node.schema().field(at).data_type()
+                        } else {
+                            own
+                        };
                         let function = settled.then(|| ltz::branch_function(own, types)).flatten();
                         function.map(|function| format!("{function}({{}})"))
                     }
@@ -59,11 +67,12 @@ pub(crate) fn mistyped(plan: &LogicalPlan) -> Result<Vec<Mistyped>> {
                 BranchColumn {
                     name: field.name().clone(),
                     call,
+                    missing: written.is_some_and(|written| at >= written),
                 }
             });
             let columns: Vec<_> = columns.collect();
             if columns.iter().any(|c| c.call.is_some()) {
-                found.push((marked(first), columns));
+                found.push((mark.map(|(number, _)| number), columns));
             }
         }
         Ok(Transformed::no(node))
@@ -76,26 +85,33 @@ pub(crate) type Mistyped = (Option<usize>, Vec<BranchColumn>);
 
 /// The number of the chain whose first branch `plan` is, as the text marks it:
 /// the branch is the wrapper's `SELECT` itself. A mark further in is another
-/// chain's.
-fn marked(plan: &LogicalPlan) -> Option<usize> {
+/// chain's. With it, how many columns the branch has in the text.
+fn marked(plan: &LogicalPlan) -> Option<(usize, usize)> {
+    let columns = plan.schema().fields().len();
     match plan {
         LogicalPlan::Projection(projection) => match projection.input.as_ref() {
             LogicalPlan::SubqueryAlias(alias) => alias
                 .alias
                 .table()
                 .strip_prefix(snowmock_sql::FIRST_BRANCH)
-                .and_then(|number| number.parse().ok()),
+                .and_then(|number| Some((number.parse().ok()?, columns))),
+            // The planner names the columns of a `WITH RECURSIVE` table so, and puts those
+            // of a `UNION BY NAME` in order, also over the same chain before a branch.
+            LogicalPlan::Projection(_) | LogicalPlan::Union(_) | LogicalPlan::Distinct(_) => {
+                marked(&projection.input)
+            }
             _ => None,
         },
         LogicalPlan::SubqueryAlias(alias) => {
             match alias.alias.table().strip_prefix(snowmock_sql::FIRST_BRANCH) {
                 // A wrapper's `SELECT *` can leave no node of its own.
-                Some(number) => number.parse().ok(),
+                Some(number) => Some((number.parse().ok()?, columns)),
                 // The planner tells the two sides of a join apart so.
                 None => marked(&alias.input),
             }
         }
         LogicalPlan::Distinct(Distinct::All(input)) => marked(input),
+        LogicalPlan::Union(union) => marked(union.inputs.first()?),
         _ => None,
     }
 }
@@ -299,6 +315,16 @@ fn column(input: &LogicalPlan, at: usize) -> Expr {
     Expr::Column(Column::new(qualifier.cloned(), field.name()))
 }
 
+/// [`column`] to name its type in an error: of a set operation that says another type than
+/// it has ([`type_within`]), a value of that.
+fn typed_column(input: &LogicalPlan, at: usize) -> Result<Expr> {
+    let ty = type_within(input, at);
+    if ty == input.schema().field(at).data_type() {
+        return Ok(column(input, at));
+    }
+    Ok(Expr::Literal(ScalarValue::try_new_null(ty)?, None))
+}
+
 /// The order of the types in which a set operation settles on one.
 fn height(ty: &DataType) -> u8 {
     match ty {
@@ -412,12 +438,17 @@ fn scales(all: &[&LogicalPlan]) -> Result<Option<Vec<Option<u8>>>> {
             let ty = type_of(i, at);
             is_timestamp_tz(ty) || is_ntz_or_ltz(ty)
         };
-        if let Some(first) = all.iter().find(timestamp)
-            && !is_timestamp_tz(type_of(first, at))
+        // One further in can still have the type of its first branch.
+        let within = |i: &&&LogicalPlan| {
+            let ty = type_within(i, at);
+            is_timestamp_tz(ty) || is_ntz_or_ltz(ty)
+        };
+        if let Some(first) = all.iter().find(within)
+            && !is_timestamp_tz(type_within(first, at))
         {
             return Err(mixed_bytes::unlike_columns(
-                (&column(first, at), first.schema()),
-                (&column(tz, at), tz.schema()),
+                (&typed_column(first, at)?, first.schema()),
+                (&typed_column(tz, at)?, tz.schema()),
             )?);
         }
         needed |= all.iter().any(|i| {
