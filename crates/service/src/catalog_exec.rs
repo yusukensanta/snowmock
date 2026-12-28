@@ -30,6 +30,7 @@ use snowmock_sql::{
 use crate::data_exec::{Rows, no_such_table};
 use crate::gate::{Lane, Turn};
 use crate::get_ddl_objects::referred;
+use crate::grant_exec::held_database_roles;
 use crate::info_schema::{missing, no_privileges};
 use crate::temporary::is_temporary;
 use crate::{Column, SessionContext};
@@ -1366,6 +1367,15 @@ impl CatalogExec<'_> {
         scope: ShowScope,
         filter: &ShowFilter,
     ) -> SfResult<Output> {
+        // Snowflake lists them one database at a time.
+        if ty.name == "DATABASE ROLE" && matches!(scope, ShowScope::Default | ShowScope::Account) {
+            return Err(SfError::new(
+                "000004",
+                "0A000",
+                "Unsupported feature 'SHOW DATABASE ROLES'; use 'SHOW DATABASE ROLES IN DATABASE \
+                 <database_name>' instead.",
+            ));
+        }
         let (database, schema) = match ty.scope {
             Scope::Account => (None, None),
             Scope::Database => match scope {
@@ -1378,6 +1388,9 @@ impl CatalogExec<'_> {
             },
             Scope::Schema => self.show_location(scope, "SHOW")?,
         };
+        if ty.name == "DATABASE ROLE" {
+            return self.show_database_roles(database.as_deref(), filter);
+        }
         let session = typed::Session {
             role: Some(self.context.role.as_str()),
             warehouse: self.context.warehouse.as_deref(),
@@ -1397,6 +1410,18 @@ impl CatalogExec<'_> {
             filter,
             session,
         )?))
+    }
+
+    fn show_database_roles(&self, database: Option<&str>, filter: &ShowFilter) -> SfResult<Output> {
+        let database = database.ok_or_else(|| SfError::internal("no database to list"))?;
+        self.require_database(database)?;
+        let objects = self.store.objects("DATABASE ROLE", Some(database), None)?;
+        let kept = filter.apply(objects, |o| &o.key.name);
+        let grants = self.store.grants()?;
+        let held = held_database_roles(&grants, &self.context.role, database);
+        Ok(Output::show(typed::show_database_roles(
+            &kept, database, &grants, &held,
+        )))
     }
 
     fn undrop_object(

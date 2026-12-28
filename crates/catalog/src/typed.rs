@@ -688,6 +688,73 @@ fn role_row(o: &CatalogObject, s: Session<'_>) -> Vec<Value> {
     ]
 }
 
+/// `SHOW DATABASE ROLES` columns (recorded 2026-12-27).
+pub const SHOW_DATABASE_ROLES: &[ShowColumn] = &[
+    ltz("created_on"),
+    text("name"),
+    text("is_default"),
+    text("is_current"),
+    text("is_inherited"),
+    number("granted_to_roles"),
+    number("granted_to_database_roles"),
+    number("granted_database_roles"),
+    text("owner"),
+    text("comment"),
+    text("owner_role_type"),
+];
+
+/// The rows of `SHOW DATABASE ROLES IN DATABASE <database>`. `held` are the
+/// database roles of it that the session's role has by grants. None is a
+/// default or the current role: a session can't use one as its role.
+#[must_use]
+pub fn show_database_roles(
+    objects: &[CatalogObject],
+    database: &str,
+    grants: &[crate::Grant],
+    held: &std::collections::BTreeSet<&str>,
+) -> ShowResult {
+    use crate::grant::{DATABASE_ROLE, Grantee, Securable};
+    let rows = objects.iter().map(|o| {
+        let name = o.key.name.as_str();
+        let (mut to_roles, mut to_database_roles, mut granted) = (0, 0, 0);
+        for g in grants {
+            let Securable::Object(key) = &g.on else {
+                continue;
+            };
+            if key.kind != DATABASE_ROLE {
+                continue;
+            }
+            let it = key.database.as_deref() == Some(database) && key.name == name;
+            match &g.grantee {
+                Grantee::Role(_) if it => to_roles += 1,
+                Grantee::DatabaseRole { .. } if it => to_database_roles += 1,
+                Grantee::DatabaseRole {
+                    database: d,
+                    name: parent,
+                } if d == database && parent == name => granted += 1,
+                _ => {}
+            }
+        }
+        vec![
+            Value::timestamp_ltz(o.created_on),
+            Value::text(name),
+            yn(false),
+            yn(false),
+            yn(held.contains(name)),
+            int(to_roles),
+            int(to_database_roles),
+            int(granted),
+            Value::text(&o.owner),
+            Value::text(o.comment.clone().unwrap_or_default()),
+            Value::text("ROLE"),
+        ]
+    });
+    ShowResult {
+        columns: SHOW_DATABASE_ROLES,
+        rows: rows.collect(),
+    }
+}
+
 /// Fills the three counters of `SHOW ROLES` rows from the grants: the users a
 /// role is granted to, the roles it is granted to, and the roles granted to it.
 pub(crate) fn count_role_grants(rows: &mut [Vec<Value>], grants: &[crate::Grant]) {
