@@ -305,10 +305,32 @@ fn type_of(input: &LogicalPlan, at: usize) -> &DataType {
         t if is_ntz(t) => 1,
         _ => 0,
     };
+    let mut at = at;
     let inputs: Vec<&LogicalPlan> = match input {
         LogicalPlan::Union(union) => union.inputs.iter().map(AsRef::as_ref).collect(),
         LogicalPlan::Distinct(Distinct::All(input)) => vec![input],
         LogicalPlan::SubqueryAlias(alias) => vec![&alias.input],
+        LogicalPlan::Filter(filter) => vec![&filter.input],
+        LogicalPlan::Sort(sort) => vec![&sort.input],
+        LogicalPlan::Limit(limit) => vec![&limit.input],
+        LogicalPlan::Projection(projection) => {
+            // A column that is only passed on.
+            let from = projection.expr.get(at).and_then(|expr| {
+                let mut expr = expr;
+                while let Expr::Alias(alias) = expr {
+                    expr = &alias.expr;
+                }
+                let column = expr.try_as_col()?;
+                projection.input.schema().maybe_index_of_column(column)
+            });
+            match from {
+                Some(from) => {
+                    at = from;
+                    vec![&projection.input]
+                }
+                None => Vec::new(),
+            }
+        }
         _ => Vec::new(),
     };
     inputs.iter().fold(own, |found, input| {

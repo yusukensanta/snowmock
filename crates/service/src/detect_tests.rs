@@ -649,6 +649,53 @@ fn unions_in_unions_get_the_highest_timestamp() {
     ] {
         assert_eq!(rows(&s, &sql).unwrap(), want, "{sql}");
     }
+    // Recorded 2026-12-28.
+    let (text, five) = ("'2024-01-02 05:00:00 +0000'", "2024-01-02 05:00:00.000");
+    let (first, second, third) = (
+        "2024-01-01 00:00:00.000",
+        "2024-01-02 00:00:00.000",
+        "2024-01-03 00:00:00.000",
+    );
+    for (inner, outer, want) in [
+        (
+            format!("null y union all select {text}"),
+            ["'2024-01-01'::date", "'2024-01-03'::timestamp_ntz"],
+            [first, five, third, "NULL"].map(String::from),
+        ),
+        (
+            format!("null y union all select {text}"),
+            ["'2024-01-01'::timestamp_ntz", "'2024-01-03'::timestamp_ltz"],
+            [
+                format!("{first} -0800"),
+                "2024-01-01 21:00:00.000 -0800".to_string(),
+                format!("{third} -0800"),
+                "NULL".to_string(),
+            ],
+        ),
+        // The inner one is a `DATE` by itself.
+        (
+            format!("'2024-01-01'::date y union all select {text}"),
+            [text, "'2024-01-03'::timestamp_ntz"],
+            [first, second, five, third].map(String::from),
+        ),
+        (
+            "'2024-01-03'::timestamp_ltz y union all select '2024-01-02'::date".to_string(),
+            [text, "'2024-01-01'::date"],
+            [
+                format!("{first} -0800"),
+                "2024-01-01 21:00:00.000 -0800".to_string(),
+                format!("{second} -0800"),
+                format!("{third} -0800"),
+            ],
+        ),
+    ] {
+        let [a, b] = outer;
+        let sql = format!(
+            "with i as (select {inner}) select x::varchar \
+             from (select {a} x union all select y from i union all select {b})"
+        );
+        assert_eq!(rows(&s, &sql).unwrap(), want, "{sql}");
+    }
     // The second one can't be converted in the text, but nothing computes with it.
     let sql = "with recursive a(x) as (select '2024-07-02'::date d union all select n from t), \
                b(y) as (select '2024-07-02'::date d union all select z from t) \
