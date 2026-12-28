@@ -377,7 +377,7 @@
 - { id: 'fn.complete_snowflake_cortex', kind: function, name: 'COMPLETE (SNOWFLAKE.CORTEX)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/complete-snowflake-cortex', level: L0, crate: null }
 - { id: 'fn.complete_snowflake_cortex_multimodal', kind: function, name: 'COMPLETE (SNOWFLAKE.CORTEX) (multimodal)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/complete-snowflake-cortex-multimodal', level: L0, crate: null }
 - { id: 'fn.complete_task_graphs', kind: function, name: 'COMPLETE_TASK_GRAPHS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/complete_task_graphs', level: L0, crate: null }
-- { id: 'fn.compress', kind: function, name: 'COMPRESS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/compress', level: L0, crate: null }
+- { id: 'fn.compress', kind: function, name: 'COMPRESS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/compress', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.concat', kind: function, name: 'CONCAT , `||`', docs: 'https://docs.snowflake.com/en/sql-reference/functions/concat', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.concat_ws', kind: function, name: 'CONCAT_WS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/concat_ws', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.conditional_change_event', kind: function, name: 'CONDITIONAL_CHANGE_EVENT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/conditional_change_event', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
@@ -437,8 +437,8 @@
 - { id: 'fn.dayname', kind: function, name: 'DAYNAME', docs: 'https://docs.snowflake.com/en/sql-reference/functions/dayname', level: L2, crate: snowmock-exec, internals_note: docs/internals/date-arithmetic.md }
 - { id: 'fn.dbt_project_execution_history', kind: function, name: 'DBT_PROJECT_EXECUTION_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/dbt_project_execution_history', level: L0, crate: null }
 - { id: 'fn.decode', kind: function, name: 'DECODE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/decode', level: L2, crate: snowmock-exec, internals_note: docs/internals/conditional-expressions.md }
-- { id: 'fn.decompress_binary', kind: function, name: 'DECOMPRESS_BINARY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/decompress_binary', level: L0, crate: null }
-- { id: 'fn.decompress_string', kind: function, name: 'DECOMPRESS_STRING', docs: 'https://docs.snowflake.com/en/sql-reference/functions/decompress_string', level: L0, crate: null }
+- { id: 'fn.decompress_binary', kind: function, name: 'DECOMPRESS_BINARY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/decompress_binary', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
+- { id: 'fn.decompress_string', kind: function, name: 'DECOMPRESS_STRING', docs: 'https://docs.snowflake.com/en/sql-reference/functions/decompress_string', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.decrypt', kind: function, name: 'DECRYPT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/decrypt', level: L0, crate: null }
 - { id: 'fn.decrypt_raw', kind: function, name: 'DECRYPT_RAW', docs: 'https://docs.snowflake.com/en/sql-reference/functions/decrypt_raw', level: L0, crate: null }
 - { id: 'fn.degrees', kind: function, name: 'DEGREES', docs: 'https://docs.snowflake.com/en/sql-reference/functions/degrees', level: L0, measured: same, crate: null }

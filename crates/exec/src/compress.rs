@@ -1,0 +1,379 @@
+//! `COMPRESS`, `DECOMPRESS_STRING` and `DECOMPRESS_BINARY` (#1204).
+//!
+//! What Snowflake does (recorded 2026-12-28): the methods are `zlib`, `snappy`
+//! (its raw form), `bz2` and `zstd`, in any case, each with a level in
+//! parentheses that may be left out. A level of 0 is the default one, and one
+//! past the method's highest is the highest.
+
+use std::fmt::Write as _;
+use std::io::{Read, Write};
+use std::sync::Arc;
+
+use arrow::array::{Array, ArrayRef, AsArray, BinaryArray, StringArray};
+use arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::{
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    Volatility,
+};
+use snowmock_core::SfError;
+
+use crate::args::{self, Texts};
+use crate::typing::IsBytes as _;
+
+/// The most bytes that a value can have once it is decompressed.
+const MOST: u64 = 134_217_728;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Op {
+    Compress,
+    Text,
+    Bytes,
+}
+
+const NAMES: [(Op, &str); 3] = [
+    (Op::Compress, "compress"),
+    (Op::Text, "decompress_string"),
+    (Op::Bytes, "decompress_binary"),
+];
+
+/// The functions, to register.
+pub(crate) fn functions() -> impl Iterator<Item = ScalarUDF> {
+    NAMES.into_iter().map(|(op, name)| {
+        ScalarUDF::from(Function {
+            op,
+            name,
+            signature: Signature::user_defined(Volatility::Immutable),
+        })
+    })
+}
+
+fn failed(code: &str, state: &str, message: String) -> DataFusionError {
+    DataFusionError::External(Box::new(SfError::new(code, state, message)))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Method {
+    Zlib,
+    Snappy,
+    Bz2,
+    Zstd,
+}
+
+impl Method {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Zlib => "zlib",
+            Self::Snappy => "snappy",
+            Self::Bz2 => "bz2",
+            Self::Zstd => "zstd",
+        }
+    }
+
+    /// The method and the level that `written` names; level 0 where it names none.
+    fn parse(written: &str) -> Result<(Self, u32)> {
+        let unknown = || {
+            let message = format!("Unknown compression method '{written}'");
+            failed("100194", "42P19", message)
+        };
+        let (name, level) = match written.strip_suffix(')').and_then(|w| w.split_once('(')) {
+            Some((name, level)) => (name, level.parse().map_err(|_| unknown())?),
+            None => (written, 0),
+        };
+        let method = [Self::Zlib, Self::Snappy, Self::Bz2, Self::Zstd]
+            .into_iter()
+            .find(|m| m.name().eq_ignore_ascii_case(name))
+            .ok_or_else(unknown)?;
+        Ok((method, level))
+    }
+
+    /// `100195`: what can't be compressed or read.
+    fn broken(self) -> DataFusionError {
+        let message = format!(
+            "Can't compress data (too large output or invalid), method: '{}'",
+            self.name()
+        );
+        failed("100195", "22000", message)
+    }
+
+    fn compress(self, level: u32, data: &[u8]) -> std::io::Result<Vec<u8>> {
+        Ok(match self {
+            Self::Zlib => {
+                let level = if level == 0 { 6 } else { level.min(9) };
+                let level = flate2::Compression::new(level);
+                let mut out = flate2::write::ZlibEncoder::new(Vec::new(), level);
+                out.write_all(data)?;
+                out.finish()?
+            }
+            Self::Snappy => snap::raw::Encoder::new()
+                .compress_vec(data)
+                .map_err(std::io::Error::other)?,
+            Self::Bz2 => {
+                let level = if level == 0 { 5 } else { level.min(9) };
+                let level = bzip2::Compression::new(level);
+                let mut out = bzip2::write::BzEncoder::new(Vec::new(), level);
+                out.write_all(data)?;
+                out.finish()?
+            }
+            Self::Zstd => {
+                let level = i32::try_from(level.min(22)).unwrap_or(0);
+                zstd::bulk::compress(data, level)?
+            }
+        })
+    }
+
+    /// `data` decompressed, if it is what this method wrote and not too long.
+    fn decompress(self, data: &[u8]) -> Result<Vec<u8>> {
+        let read = |from: &mut dyn Read| {
+            let mut out = Vec::new();
+            let got = from.take(MOST + 1).read_to_end(&mut out);
+            match got {
+                Ok(_) if out.len() as u64 <= MOST => Ok(out),
+                _ => Err(self.broken()),
+            }
+        };
+        match self {
+            Self::Zlib => read(&mut flate2::read::ZlibDecoder::new(data)),
+            Self::Snappy => {
+                let length = snap::raw::decompress_len(data).map_err(|_| self.broken())?;
+                if length as u64 > MOST {
+                    return Err(self.broken());
+                }
+                let mut decoder = snap::raw::Decoder::new();
+                decoder.decompress_vec(data).map_err(|_| self.broken())
+            }
+            Self::Bz2 => read(&mut bzip2::read::BzDecoder::new(data)),
+            Self::Zstd => {
+                let mut decoder =
+                    zstd::stream::read::Decoder::new(data).map_err(|_| self.broken())?;
+                read(&mut decoder)
+            }
+        }
+    }
+}
+
+/// The bytes of each row: a binary value's own, or those of the text of a
+/// string, a whole or exact number or a boolean.
+fn bytes(array: &ArrayRef) -> Result<Vec<Option<Vec<u8>>>> {
+    let to = if array.data_type().is_bytes() {
+        DataType::Binary
+    } else {
+        DataType::Utf8
+    };
+    let array = arrow::compute::cast(array, &to)?;
+    let array = if to == DataType::Utf8 {
+        arrow::compute::cast(&array, &DataType::Binary)?
+    } else {
+        array
+    };
+    let values = array.as_binary::<i32>().iter();
+    Ok(values.map(|v| v.map(<[u8]>::to_vec)).collect())
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Function {
+    op: Op,
+    name: &'static str,
+    signature: Signature,
+}
+
+impl Function {
+    fn apply(&self, method: &str, data: &[u8]) -> Result<Vec<u8>> {
+        let (method, level) = Method::parse(method)?;
+        if self.op == Op::Compress {
+            method.compress(level, data).map_err(|_| method.broken())
+        } else {
+            method.decompress(data)
+        }
+    }
+}
+
+impl ScalarUDFImpl for Function {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        Ok(types.to_vec())
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        datafusion::common::internal_err!("return_field_from_args is used instead")
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let name = self.name.to_ascii_uppercase();
+        let got = args.arg_fields.len();
+        if got != 2 {
+            return Err(crate::int_args::sf(args::arity(&name, 2, got)));
+        }
+        let data = args.arg_fields[0].data_type();
+        let method = args.arg_fields[1].data_type();
+        let takes = if self.op == Op::Compress {
+            data.is_bytes()
+                || data.is_string()
+                || data.is_integer()
+                || matches!(
+                    data,
+                    DataType::Decimal128(..) | DataType::Boolean | DataType::Null
+                )
+        } else {
+            data.is_bytes() || *data == DataType::Null
+        };
+        if !takes || !(method.is_string() || *method == DataType::Null) {
+            return Err(crate::int_args::sf(SfError::new(
+                "001044",
+                "42P13",
+                format!(
+                    "SQL compilation error: error line 0 at position 0\nInvalid argument types \
+                     for function '{name}': ({}, {})",
+                    shown(data),
+                    shown(method)
+                ),
+            )));
+        }
+        let ty = if self.op == Op::Text {
+            DataType::Utf8
+        } else {
+            DataType::Binary
+        };
+        let nullable = args.arg_fields.iter().any(|f| f.is_nullable());
+        Ok(Arc::new(Field::new(self.name, ty, nullable)))
+    }
+
+    fn invoke_with_args(&self, call: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        args::result(&call.args, call.number_rows, |rows| {
+            let data = bytes(&call.args[0].to_array(rows)?)?;
+            let method = Texts::new(&call.args[1])?;
+            let out = data
+                .into_iter()
+                .enumerate()
+                .map(|(row, data)| match (data, method.get(row)) {
+                    (Some(data), Some(method)) => self.apply(method, &data).map(Some),
+                    _ => Ok(None),
+                })
+                .collect::<Result<Vec<Option<Vec<u8>>>>>()?;
+            if self.op != Op::Text {
+                let out: BinaryArray = out.iter().map(Option::as_deref).collect();
+                return Ok(Arc::new(out) as ArrayRef);
+            }
+            let texts = out
+                .into_iter()
+                .map(|bytes| bytes.map(text).transpose())
+                .collect::<Result<Vec<Option<String>>>>()?;
+            Ok(Arc::new(StringArray::from(texts)))
+        })
+    }
+}
+
+fn shown(ty: &DataType) -> String {
+    crate::sf_type_of(ty).map_or_else(|_| ty.to_string(), |t| t.to_string())
+}
+
+/// `bytes` as a string, or `100144`.
+fn text(bytes: Vec<u8>) -> Result<String> {
+    String::from_utf8(bytes).map_err(|e| {
+        let hex = e.as_bytes().iter().fold(String::new(), |mut hex, b| {
+            let _ = write!(hex, "{b:02X}");
+            hex
+        });
+        let message = format!("Invalid UTF8 detected in string '0x{hex}'");
+        failed("100144", "22000", message)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn hex(method: &str, data: &str) -> String {
+        let (method, level) = Method::parse(method).unwrap();
+        let out = method.compress(level, data.as_bytes()).unwrap();
+        out.iter().fold(String::new(), |mut hex, b| {
+            let _ = write!(hex, "{b:02X}");
+            hex
+        })
+    }
+
+    /// Recorded on Snowflake 2026-12-28.
+    #[test]
+    fn the_bytes_are_snowflakes() {
+        let long = "abcdefgh ".repeat(20);
+        for (method, data, recorded) in [
+            (
+                "ZLIB",
+                "hello hello hello",
+                "789CCB48CDC9C957C84090003A2E067D",
+            ),
+            ("zlib(99)", "abc", "78DA4B4C4A0600024D0127"),
+            ("zlib(0)", "abc", "789C4B4C4A0600024D0127"),
+            ("snappy(3)", "abc", "0308616263"),
+            (
+                "snappy",
+                long.as_str(),
+                "B40120616263646566676820FE0900FE0900AA0900",
+            ),
+            (
+                "bz2",
+                "hello hello hello",
+                "425A68353141592653599E625BFE000002910040000244A000211460668291EF23470BB9229C28484F312DFF00",
+            ),
+            (
+                "zstd",
+                "hello hello hello",
+                "28B52FFD20116500003068656C6C6F200100314A11",
+            ),
+            (
+                "zstd(1)",
+                "hello hello hello",
+                "28B52FFD201189000068656C6C6F2068656C6C6F2068656C6C6F",
+            ),
+            (
+                "zlib",
+                long.as_str(),
+                "789C4B4C4A4E494D4BCF50481C3A0C002AF54151",
+            ),
+            (
+                "zstd",
+                long.as_str(),
+                "28B52FFD20B48500004861626364656667682001002852E508",
+            ),
+        ] {
+            assert_eq!(hex(method, data), recorded, "{method} {data}");
+        }
+        // Snowflake finds the repeat (`111468656C6C6F201D06`), the `snap` crate
+        // leaves a text this short as it is. Both read back.
+        assert_eq!(
+            hex("snappy", "hello hello hello"),
+            "114068656C6C6F2068656C6C6F2068656C6C6F"
+        );
+        assert_eq!(hex("zlib", ""), "789C030000000001");
+        assert!(hex("bz2(1)", "abc").starts_with("425A6831"));
+    }
+
+    #[test]
+    fn what_a_method_writes_it_reads() {
+        let data = "some text, some text, some text".repeat(100).into_bytes();
+        for method in [Method::Zlib, Method::Snappy, Method::Bz2, Method::Zstd] {
+            let written = method.compress(0, &data).unwrap();
+            assert_eq!(method.decompress(&written).unwrap(), data, "{method:?}");
+            let error = method.decompress(&[0xff; 8]).unwrap_err().to_string();
+            assert!(error.contains("100195"), "{method:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_method_is_named_as_written() {
+        for written in ["gzip", "zlib(x)", ""] {
+            let error = Method::parse(written).unwrap_err().to_string();
+            let named = format!("Unknown compression method '{written}'");
+            assert!(error.contains(&named), "{error}");
+        }
+    }
+}

@@ -3181,6 +3181,7 @@ dependencies = [
  "regex",
  "sha1",
  "sha2",
+ "snap",
  "snowmock-catalog",
  "snowmock-core",
  "snowmock-sql",
