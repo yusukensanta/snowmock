@@ -11,7 +11,7 @@ use super::{Columns, one_type};
 use crate::instants::{self, is_ntz_or_ltz, is_temporal, ntz_type};
 use crate::session_formats::{OWN_TEXT, SessionFormats};
 use crate::sized::Encoding;
-use crate::{as_text, format_funcs, ltz};
+use crate::{as_text, detect, format_funcs, ltz};
 
 /// How `COPY` converts the values of a Parquet file.
 #[derive(Debug, Clone, Copy)]
@@ -329,10 +329,11 @@ impl Columns {
 }
 
 /// Texts that snowmock wrote itself, which an input format of the session
-/// doesn't read, so they are marked when there is one (`formats`).
+/// doesn't read, so they are marked when there is one (`formats`). So is a timestamp of a
+/// year that no text of a file has.
 fn own_texts(texts: Vec<Option<String>>, formats: bool) -> Vec<Option<String>> {
     let mark = |text: String| {
-        if formats {
+        if formats || detect::has_far_year(&text) {
             format!("{OWN_TEXT}{text}")
         } else {
             text

@@ -154,14 +154,20 @@ pub(crate) fn timestamp(text: &str) -> Option<(i128, Option<i32>)> {
     Some((nanos, moment.offset))
 }
 
+/// Whether a text of a timestamp has a year that only [`any_year`] reads.
+pub(crate) fn has_far_year(text: &str) -> bool {
+    text.starts_with('-') || text.find('-').is_some_and(|at| at > 4)
+}
+
 /// [`timestamp`] of a text that snowmock wrote with a year that isn't one of 0 to 9999, as a
-/// result can have. No text of a user is read so. The calendar repeats after 400 years, so
-/// it is read in one of 2000 to 2399.
+/// result can have. The calendar repeats after 400 years, so it is read in one of 2000 to
+/// 2399.
 fn any_year(text: &str) -> Option<(i128, Option<i32>)> {
     let digits = text.strip_prefix('-').unwrap_or(text);
     let (year, rest) = text.split_at(text.len() - digits.len() + digits.find('-')?);
     let year: i64 = year.parse().ok()?;
-    if (0..=9999).contains(&year) {
+    // Far more than a timestamp has, and few enough to compute with.
+    if (0..=9999).contains(&year) || year.abs() > 1_000_000 {
         return None;
     }
     let moment = moment(&format!("{:04}{rest}", 2000 + year.rem_euclid(400)))?;

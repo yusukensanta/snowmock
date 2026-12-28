@@ -1576,6 +1576,38 @@ mod tests {
         assert_eq!(f.error(&sql).code, "SNOWMOCK-0001");
     }
 
+    /// A Parquet file can have what no text has: a year after 9999.
+    #[test]
+    fn a_year_after_9999_is_loaded_from_parquet() {
+        let f = Fixture::new();
+        f.run("create table a (n timestamp_ntz)");
+        f.run(
+            "insert into a select dateadd(year, 1, '9999-12-31'::timestamp_ntz) \
+             union all select '2024-01-01' union all select dateadd(day, -1, '0000-01-01'::timestamp_ntz)",
+        );
+        f.run("COPY INTO @s/a FROM a FILE_FORMAT = (TYPE = PARQUET) HEADER = TRUE");
+        for format in [
+            "",
+            "alter session set timestamp_input_format = 'DD.MM.YYYY'",
+        ] {
+            if !format.is_empty() {
+                f.run(format);
+            }
+            f.run("create or replace table b (n timestamp_ntz)");
+            f.run(
+                "COPY INTO b FROM @s/a FILE_FORMAT = (TYPE = PARQUET) \
+                 MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE ON_ERROR = CONTINUE",
+            );
+            let texts = f.texts("select n::varchar from b order by n");
+            let want = [
+                ["-1-12-31 00:00:00.000"],
+                ["2024-01-01 00:00:00.000"],
+                ["10000-12-31 00:00:00.000"],
+            ];
+            assert_eq!(texts, want, "{format}");
+        }
+    }
+
     /// Of a year that 64 bits have no nanoseconds for (#973).
     #[test]
     fn a_far_timestamp_is_loaded() {

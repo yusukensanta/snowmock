@@ -536,9 +536,14 @@ fn a_far_timestamp_can_be_a_variable_and_a_cell() {
         }
         assert_eq!(rows(&s, &format!("select $x = {value}")).unwrap(), ["true"]);
     }
-    // Not so in a text of the user.
-    let error = rows(&s, "select '10000-01-01 00:00:00'::timestamp_ntz").unwrap_err();
-    assert_eq!(error.code, "100035");
+    // Not so in a text of the user. Snowflake takes the constant and not the column.
+    for sql in [
+        "select '10000-01-01 00:00:00'::timestamp_ntz",
+        "select column1::timestamp_ntz from values ('10000-01-01 00:00:00')",
+        "select (chr(1) || '99999999999999999-01-01 00:00:00')::timestamp_ntz",
+    ] {
+        assert_eq!(rows(&s, sql).unwrap_err().code, "100035", "{sql}");
+    }
 }
 
 /// What still counts nanoseconds in 64 bits says so.
