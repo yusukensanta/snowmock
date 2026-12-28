@@ -1,6 +1,8 @@
 //! What a bulk `INSERT` with array binds of text answers, as a driver sends a
 //! large one through the bind stage. The snapshots were taken when such a list
-//! still went through the engine as a `VALUES` list (#1184).
+//! still went through the engine as a `VALUES` list (#1184). One number has
+//! changed since: the `AUTOINCREMENT` value after a failed insert, which now
+//! takes one number a row, before two.
 
 use std::collections::BTreeMap;
 use std::fmt::Write;

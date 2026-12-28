@@ -54,6 +54,7 @@ References: [Context functions](https://docs.snowflake.com/en/sql-reference/func
 
 ## Differences
 
+- **A failed `INSERT` with array binds** takes sequence and `AUTOINCREMENT` numbers; what Snowflake takes isn't recorded.
 - `DATE`, `TIME`, `BINARY` and `ANY` binds (#1013). Their forms were read from the requests of the Python connector (5.4.0 and 4.8.1), the Go driver (2.4.1) and the JDBC driver (4.4.2) against snowmock; the Node.js driver (3.5.0) sends every bind as `TEXT`, and a `Buffer` as its JSON, which no `BINARY` column takes. No answer of Snowflake to them is recorded. Not verified:
   - the type of a column that is such a bind (`SELECT ?`). An `ANY` is a `VARCHAR` here, so `CALL` refuses one for a `BINARY` or `VARIANT` parameter (`001044`), though it takes a `NULL` that is written. A `BINARY` has a length of 8388608 bytes without a `FROM` and 67108864 with one;
   - the errors. snowmock refuses a value of another form, a date outside the years 1 to 9999 and an `ANY` with a value (`SNOWMOCK-0001`);
