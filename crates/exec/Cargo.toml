@@ -21,6 +21,7 @@ regex.workspace = true
 uuid.workspace = true
 parking_lot = "0.13" # the version of the engine, whose traits name its lock
 flate2 = "1.1.11"
+snap = "1.1.2"
 # The other compressions of staged files. The default backend of `bzip2` is Rust.
 bzip2 = "0.6"
 brotli = "9"

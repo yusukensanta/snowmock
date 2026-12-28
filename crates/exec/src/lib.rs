@@ -43,6 +43,7 @@ mod chains;
 mod coerce;
 mod collecting;
 mod comparisons;
+mod compress;
 mod concat;
 mod connect_path;
 mod convert_timezone;
@@ -1209,6 +1210,7 @@ fn own_scalars() -> impl Iterator<Item = ScalarUDF> {
         .chain(bitwise::functions())
         .chain(bit_funcs::functions())
         .chain([bitmap::count(), hash::function()])
+        .chain(compress::functions())
         .chain([width_bucket::function(), unpivot::function()])
         .chain([set_cells::function()])
         .chain(measures::functions())
@@ -1737,6 +1739,14 @@ fn engine_error(e: &DataFusionError) -> SfError {
     }
     if let Some(error) = correlated::unknown_qualifier(&text) {
         return error;
+    }
+    // Unary minus of -2^127, the one `NUMBER` without an opposite (#631).
+    if text.contains("Overflow happened on: - -170141183460469231731687303715884105728") {
+        return SfError::new(
+            "100046",
+            "22003",
+            "Number out of representable range: type FIXED[SB16](38,0), value 1.70141e+38",
+        );
     }
     if let Some(rest) = text.split("No field named ").nth(1) {
         return names::invalid_identifier(&written_name(rest));
@@ -2731,6 +2741,10 @@ mod tests {
                 "{sql}: {error}"
             );
         }
+        // Unary minus of a column, which the engine negates itself.
+        let sql = format!("select snowmock_neg(x) from (select {min} as x)");
+        let error = engine.query(&sql, vec![], T0).unwrap_err().to_string();
+        assert!(error.contains("100046"), "{error}");
         let sql = "select abs(bitshiftleft(1, 126))";
         let row = &engine.query(sql, vec![], T0).unwrap().rows[0];
         let unscaled = 1 << 126;
