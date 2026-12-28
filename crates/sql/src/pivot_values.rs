@@ -8,10 +8,10 @@
 use sqlparser::ast::{
     BinaryOperator, CastKind, CeilFloorKind, DataType, DateTimeField, DuplicateTreatment, Expr,
     Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, PivotValueSource,
-    TableFactor, UnaryOperator, Value,
+    TableFactor, TimezoneInfo, UnaryOperator, Value,
 };
 
-use crate::pivot::written;
+use crate::pivot::{string_name, written};
 use crate::query::canon_ident;
 use crate::types::sf_type;
 
@@ -20,24 +20,61 @@ use crate::types::sf_type;
 pub(crate) const EXPRESSION: char = '[';
 
 /// The functions whose calls Snowflake writes as they are, in upper case.
-const FUNCTIONS: [&str; 17] = [
+const FUNCTIONS: [&str; 54] = [
     "ABS",
+    "ADD_MONTHS",
     "COALESCE",
     "CONCAT",
+    "CONCAT_WS",
+    "CURRENT_DATE",
+    "CURRENT_TIMESTAMP",
+    "DATE",
+    "DATEADD",
+    "DATEDIFF",
+    "DATE_FROM_PARTS",
+    "DATE_TRUNC",
     "DECODE",
     "DIV0",
     "GREATEST",
     "IFF",
+    "IFNULL",
+    "INITCAP",
+    "LAST_DAY",
     "LEAST",
+    "LEFT",
     "LENGTH",
+    "LOWER",
+    "LPAD",
+    "LTRIM",
+    "MD5",
     "MOD",
+    "NULLIF",
     "NVL",
+    "NVL2",
     "POWER",
+    "REPEAT",
+    "REPLACE",
+    "REVERSE",
+    "RIGHT",
     "ROUND",
+    "RPAD",
+    "RTRIM",
+    "SIGN",
+    "SPLIT_PART",
     "SQRT",
     "TO_BOOLEAN",
+    "TO_CHAR",
+    "TO_DATE",
+    "TO_DECIMAL",
+    "TO_DOUBLE",
     "TO_NUMBER",
+    "TO_TIMESTAMP",
+    "TO_TIMESTAMP_NTZ",
+    "TO_VARCHAR",
+    "TRUNC",
+    "TRY_TO_DATE",
     "UPPER",
+    "ZEROIFNULL",
 ];
 
 /// Gives each value of a `PIVOT`'s list that isn't one literal its name.
@@ -132,13 +169,79 @@ fn expression(expr: &Expr) -> Option<String> {
         Expr::Ceil { expr, field } => rounded("CEIL", expr, field)?,
         Expr::Floor { expr, field } => rounded("FLOOR", expr, field)?,
         Expr::Cast {
-            kind: CastKind::Cast | CastKind::DoubleColon,
+            kind,
             expr,
             data_type,
             format: None,
-        } => format!("CAST({} AS {})", expression(expr)?, type_name(data_type)?),
+        } => {
+            let value = expression(expr)?;
+            let ty = type_name(data_type)?;
+            match kind {
+                CastKind::Cast | CastKind::DoubleColon => format!("CAST({value} AS {ty})"),
+                // Snowflake leaves the type out.
+                CastKind::TryCast => format!("TRY_CAST({value})"),
+                CastKind::SafeCast => return None,
+            }
+        }
+        // `DATE '…'` and `TIMESTAMP '…'` are calls.
+        Expr::TypedString(typed) => {
+            let function = match typed.data_type {
+                DataType::Date => "TO_DATE",
+                DataType::Timestamp(None, TimezoneInfo::None) => "TO_TIMESTAMP",
+                _ => return None,
+            };
+            let text = typed.value.value.clone().into_string()?;
+            format!("{function}({})", string_name(&text))
+        }
+        // `FROM … FOR` is a syntax error on Snowflake.
+        Expr::Substring {
+            expr,
+            substring_from: Some(from),
+            substring_for,
+            special: true,
+            shorthand,
+        } => {
+            let name = if *shorthand { "SUBSTR" } else { "SUBSTRING" };
+            let arguments = [Some(expr), Some(from), substring_for.as_ref()];
+            listed(name, arguments.into_iter().flatten().map(AsRef::as_ref))?
+        }
+        Expr::Trim {
+            trim_where: None,
+            trim_what: None,
+            expr,
+            trim_characters,
+        } => {
+            let characters = trim_characters.iter().flatten();
+            listed("TRIM", std::iter::once(expr.as_ref()).chain(characters))?
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            let mut arguments: Vec<String> = Vec::new();
+            if let Some(operand) = operand {
+                arguments.push(expression(operand)?);
+            }
+            for when in conditions {
+                arguments.push(expression(&when.condition)?);
+                arguments.push(expression(&when.result)?);
+            }
+            arguments.push(match else_result {
+                Some(result) => expression(result)?,
+                None => "null".to_string(),
+            });
+            format!("CASE({})", arguments.join(", "))
+        }
         other => written(other)?,
     })
+}
+
+/// A call written from its arguments.
+fn listed<'a>(name: &str, arguments: impl Iterator<Item = &'a Expr>) -> Option<String> {
+    let arguments: Option<Vec<String>> = arguments.map(expression).collect();
+    Some(format!("{name}({})", arguments?.join(", ")))
 }
 
 fn rounded(name: &str, expr: &Expr, field: &CeilFloorKind) -> Option<String> {
@@ -152,11 +255,18 @@ fn type_name(data_type: &DataType) -> Option<String> {
     let text = data_type.to_string();
     let ty = sf_type(&text).ok()?;
     let ty = ty.to_string();
+    // `CHAR` without a length holds one character.
+    if matches!(
+        text.to_ascii_uppercase().as_str(),
+        "CHAR" | "CHARACTER" | "NCHAR"
+    ) {
+        return Some("VARCHAR(1)".to_string());
+    }
     // A string without a length can have the longest one.
     if ty.starts_with("VARCHAR") && !text.contains('(') {
         return Some("VARCHAR(134217728)".to_string());
     }
-    let known = ["NUMBER", "VARCHAR", "FLOAT", "BOOLEAN"];
+    let known = ["NUMBER", "VARCHAR", "FLOAT", "BOOLEAN", "DATE", "TIME"];
     known.iter().any(|k| ty.starts_with(k)).then_some(ty)
 }
 
@@ -166,8 +276,13 @@ fn call(function: &Function) -> Option<String> {
         && function.filter.is_none()
         && function.within_group.is_empty()
         && function.null_treatment.is_none();
-    let FunctionArguments::List(list) = &function.args else {
-        return None;
+    let list = match &function.args {
+        FunctionArguments::List(list) => list,
+        // `CURRENT_DATE` without brackets.
+        FunctionArguments::None if plain && FUNCTIONS.contains(&name.as_str()) => {
+            return Some(format!("{name}()"));
+        }
+        _ => return None,
     };
     if !FUNCTIONS.contains(&name.as_str())
         || !plain
