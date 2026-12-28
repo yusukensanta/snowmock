@@ -74,7 +74,7 @@ impl Engine {
         let plan = async move {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&read, &tables, &counter, &time)?;
-            sequence::register(&ctx, sequences);
+            sequence::register(&ctx, sequences, None);
             let plan = Plan::new(&ctx, &sql, &time, &[]).await?;
             Ok((plan, counter))
         };
@@ -126,7 +126,7 @@ impl Engine {
         let plan = async move {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&read, &tables, &counter, &time)?;
-            sequence::register(&ctx, sequences);
+            sequence::register(&ctx, sequences, None);
             let source = MemTable::try_new(rows.batch.schema(), vec![vec![rows.batch]])
                 .map_err(|e| engine_error(&e))?;
             let name = datafusion::common::TableReference::bare(snowmock_sql::SOURCE_ROWS);

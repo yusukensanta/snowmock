@@ -258,6 +258,16 @@ pub struct Block {
     pub increment: i64,
 }
 
+/// How a sequence stood before a block was handed out: its stored [`NEXT`] and
+/// [`RESERVED`]. Both are empty for an identity column.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Before {
+    /// [`NEXT`], if one was stored.
+    pub next: Option<i64>,
+    /// [`RESERVED`], if one was stored.
+    pub reserved: Option<i64>,
+}
+
 /// `090151`: the value after the ones asked for doesn't fit 64 bits. For the
 /// last value of the range too, as on Snowflake (recorded 2026-12-25). An
 /// identity column's sequence is called `AUTOINCREMENT` there.
@@ -286,6 +296,18 @@ pub fn next_values(
     key: &ObjectKey,
     count: u64,
 ) -> SfResult<Option<Block>> {
+    Ok(hand_out(store, key, count)?.map(|(block, _)| block))
+}
+
+/// [`next_values`], with how the sequence stood before, for [`give_back`].
+///
+/// # Errors
+/// As [`next_values`].
+pub fn hand_out(
+    store: &dyn MetadataStore,
+    key: &ObjectKey,
+    count: u64,
+) -> SfResult<Option<(Block, Before)>> {
     let _one_at_a_time = hold();
     let Some(mut sequence) = store.object(key)? else {
         return Ok(None);
@@ -294,8 +316,16 @@ pub fn next_values(
         first: next(&sequence)?,
         increment: increment(&sequence)?,
     };
+    let stored = |name| match sequence.properties.contains_key(name) {
+        true => integer(&sequence.properties, name),
+        false => Ok(None),
+    };
+    let before = Before {
+        next: stored(NEXT)?,
+        reserved: stored(RESERVED)?,
+    };
     if count == 0 {
-        return Ok(Some(block));
+        return Ok(Some((block, before)));
     }
     let after =
         after(block.first, block.increment, count).ok_or_else(|| out_of_range(&key.name))?;
@@ -310,7 +340,69 @@ pub fn next_values(
     }
     sequence.properties.insert(NEXT.into(), after.to_string());
     store.update_object(key, sequence)?;
-    Ok(Some(block))
+    Ok(Some((block, before)))
+}
+
+/// Puts the sequence `key` back to `before`, if it still stands where the
+/// `count` values of `block` left it. Otherwise others took values after them,
+/// and these stay taken: none is handed out twice.
+///
+/// # Errors
+/// When the store fails.
+pub fn give_back(
+    store: &dyn MetadataStore,
+    key: &ObjectKey,
+    block: Block,
+    count: u64,
+    before: Before,
+) -> SfResult<()> {
+    let _one_at_a_time = hold();
+    let Some(mut sequence) = store.object(key)? else {
+        return Ok(());
+    };
+    if after(block.first, block.increment, count) != Some(next(&sequence)?) {
+        return Ok(());
+    }
+    for (name, value) in [(NEXT, before.next), (RESERVED, before.reserved)] {
+        match value {
+            Some(value) => sequence.properties.insert(name.into(), value.to_string()),
+            None => sequence.properties.remove(name),
+        };
+    }
+    store.update_object(key, sequence)
+}
+
+/// [`give_back`] for the identity column of [`next_identity_values`].
+///
+/// # Errors
+/// When the store fails.
+pub fn give_back_identity_values(
+    store: &dyn MetadataStore,
+    table: (&str, &str, &str),
+    created_on: Timestamp,
+    column: &str,
+    block: Block,
+    count: u64,
+) -> SfResult<()> {
+    let _one_at_a_time = hold();
+    let Some(mut stored) = table_now(store, table, created_on)? else {
+        return Ok(());
+    };
+    let identity = stored
+        .columns
+        .iter_mut()
+        .find(|c| c.name == column)
+        .and_then(|c| c.identity.as_mut());
+    let Some(identity) = identity else {
+        return Ok(());
+    };
+    if after(block.first, block.increment, count) != Some(identity.next) {
+        return Ok(());
+    }
+    identity.next = block.first;
+    let [database, schema, name] =
+        [&stored.database, &stored.schema, &stored.name].map(Clone::clone);
+    store.update_table((&database, &schema, &name), stored)
 }
 
 /// Hands out `count` values of the `AUTOINCREMENT` / `IDENTITY` column

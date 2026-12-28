@@ -29,7 +29,7 @@ use snowmock_catalog::object_types::{self, ObjectType};
 use snowmock_catalog::{CatalogObject, CreateMode, LoadedFile, MetadataStore, ObjectKey, Table};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value, civil};
 use snowmock_exec::load::{self, Compression, CsvFormat, JsonFormat, ParquetFormat, ParquetRows};
-use snowmock_exec::{ColumnSpec, HeldColumn, HeldTable, SessionFormats, Texts};
+use snowmock_exec::{ColumnSpec, HeldColumn, HeldTable, Numbers, SessionFormats, Texts};
 use snowmock_sql::stage::resolve_staged_arguments;
 use snowmock_sql::stage::{
     CopyField, CopyInto, CopyItem, Get, InferSchema, List, OptionValue, Options, Put, PutLocation,
@@ -3279,6 +3279,7 @@ impl CatalogExec<'_> {
             store: self.store,
             temporary: self.temporary,
             engine: self.engine,
+            numbers: self.numbers.clone(),
             binds,
             context: &mut *self.context,
             facts: self.facts,
@@ -3589,7 +3590,15 @@ pub(crate) fn run(
         (Compiled::CopyInto(mut copy), Mode::Execute) => {
             refuse_bound_format(&copy.options)?;
             copy.options = bound(std::mem::take(&mut copy.options), exec.binds)?;
-            exec.copy(&copy, user, stages, false)?
+            // A COPY that fails takes no numbers of sequences.
+            let numbers = Numbers::default();
+            exec.numbers = Some(numbers.clone());
+            let copied = exec.copy(&copy, user, stages, false);
+            exec.numbers = None;
+            if copied.is_err() {
+                exec.give_back(&numbers)?;
+            }
+            copied?
         }
         // Describing a COPY must not load anything, and its columns depend
         // on whether it finds files.

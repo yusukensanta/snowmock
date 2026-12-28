@@ -215,7 +215,7 @@ pub use insert_multi::{HeldRows, IntoTarget, IntoWritten};
 pub use instants::fits as is_timestamp;
 pub use merge::{Merge, MergeAction, Merged};
 pub use probe::ArgumentTypes;
-pub use sequence::Sequences;
+pub use sequence::{Handed, Numbers, Sequences, Taken};
 pub use session_formats::{FileOutput, OWN_TEXT, SessionFormats, Texts};
 pub use table::ScanStats;
 use table::{ScanCounter, SnowTable};
@@ -328,6 +328,9 @@ pub struct StatementTime {
     pub week_of_year_policy: u8,
     /// The session's `*_INPUT_FORMAT` and `*_OUTPUT_FORMAT`.
     pub formats: SessionFormats,
+    /// Where the values that are taken from sequences are listed, if the
+    /// statement gives them back when it fails.
+    pub numbers: Option<Numbers>,
 }
 
 impl From<Timestamp> for StatementTime {
@@ -339,6 +342,7 @@ impl From<Timestamp> for StatementTime {
             week_start: 0,
             week_of_year_policy: 0,
             formats: SessionFormats::default(),
+            numbers: None,
         }
     }
 }
@@ -351,7 +355,7 @@ struct Sources {
 
 impl Sources {
     fn register(self, ctx: &SessionContext, time: &StatementTime) -> SfResult<()> {
-        sequence::register(ctx, self.sequences);
+        sequence::register(ctx, self.sequences, time.numbers.clone());
         match self.blocks {
             Some(blocks) => block_function::register(ctx, &blocks, time),
             None => Ok(()),
@@ -3719,6 +3723,7 @@ mod tests {
             week_start: 0,
             week_of_year_policy: 0,
             formats: crate::SessionFormats::default(),
+            numbers: None,
         }
     }
 

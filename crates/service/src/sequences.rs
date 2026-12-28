@@ -12,11 +12,12 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use snowmock_catalog::{ColumnDef, MetadataStore, ObjectKey, Table, sequence};
+use snowmock_catalog::sequence::{self, Before};
+use snowmock_catalog::{ColumnDef, MetadataStore, ObjectKey, Table};
 use snowmock_core::stack::{ORDINARY, on_stack};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp};
 use snowmock_exec::variant::json::{self, Duplicates, Json};
-use snowmock_exec::{Sequences, TableInput};
+use snowmock_exec::{Handed, Numbers, Sequences, TableInput, Taken};
 use snowmock_sql::{
     EngineExpr, ObjName, Relation, SequenceName, SqlQuery, default_reference,
     default_session_calls, default_with_results, default_with_session, engine_expr,
@@ -113,7 +114,7 @@ fn takes_type(column: SfType, default: SfType) -> bool {
 }
 
 impl Sequences for CatalogSequences {
-    fn take(&self, name: &[String], count: u64) -> SfResult<(i64, i64)> {
+    fn take(&self, name: &[String], count: u64) -> SfResult<Handed> {
         // The sequence or column was there when the statement was compiled.
         // One that is gone by now was dropped in between.
         let gone = |kind: &str, name: String| {
@@ -126,10 +127,10 @@ impl Sequences for CatalogSequences {
             )
         };
         let store = self.catalog.as_ref();
-        let block = match name {
+        let (block, before) = match name {
             [database, schema, sequence] => {
                 let key = key(&[database.clone(), schema.clone(), sequence.clone()]);
-                sequence::next_values(store, &key, count)?
+                sequence::hand_out(store, &key, count)?
                     .ok_or_else(|| gone("Sequence", key.qualified()))?
             }
             // A column of a table, and its session when that is temporary.
@@ -152,12 +153,17 @@ impl Sequences for CatalogSequences {
                 let store = own
                     .as_deref()
                     .map_or(store, |own| own as &dyn MetadataStore);
-                sequence::next_identity_values(store, at, created_on, column, count)?
-                    .ok_or_else(|| gone("Column", name[..4].join(".")))?
+                let block = sequence::next_identity_values(store, at, created_on, column, count)?
+                    .ok_or_else(|| gone("Column", name[..4].join(".")))?;
+                (block, Before::default())
             }
             _ => return Err(SfError::internal("a sequence name of the wrong length")),
         };
-        Ok((block.first, block.increment))
+        Ok(Handed {
+            first: block.first,
+            increment: block.increment,
+            before: (before.next, before.reserved),
+        })
     }
 }
 
@@ -187,6 +193,46 @@ fn check_json(ty: SfType, text: &str) -> SfResult<()> {
 }
 
 impl CatalogExec<'_> {
+    /// Gives back what the statement took into `numbers`, as far as nobody
+    /// else took values since: Snowflake takes none for a `COPY` that fails
+    /// (recorded 2026-12-28, #1186).
+    pub(crate) fn give_back(&self, numbers: &Numbers) -> SfResult<()> {
+        for Taken {
+            name,
+            count,
+            handed,
+        } in numbers.newest_first()
+        {
+            let block = sequence::Block {
+                first: handed.first,
+                increment: handed.increment,
+            };
+            // `self.store` has the session's temporary tables too.
+            match name.as_slice() {
+                [database, schema, name] => {
+                    let key = key(&[database.clone(), schema.clone(), name.clone()]);
+                    let before = Before {
+                        next: handed.before.0,
+                        reserved: handed.before.1,
+                    };
+                    sequence::give_back(self.store, &key, block, count, before)?;
+                }
+                [database, schema, table, column, created_on, ..] => {
+                    let created_on = created_on
+                        .parse()
+                        .map(Timestamp::from_micros)
+                        .map_err(|_| SfError::internal("a table without a creation time"))?;
+                    let table = (database.as_str(), schema.as_str(), table.as_str());
+                    sequence::give_back_identity_values(
+                        self.store, table, created_on, column, block, count,
+                    )?;
+                }
+                _ => return Err(SfError::internal("a sequence name of the wrong length")),
+            }
+        }
+        Ok(())
+    }
+
     /// The engine's SQL for the next value of the `AUTOINCREMENT` / `IDENTITY`
     /// column `column` of `table`: what a row gets that doesn't name the column.
     fn identity_expr(&self, table: &Table, column: &str) -> SfResult<EngineExpr> {

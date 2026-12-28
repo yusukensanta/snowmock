@@ -989,6 +989,7 @@ impl CatalogExec<'_> {
             week_start: crate::week_start(self.session_parameters),
             week_of_year_policy: crate::week_of_year_policy(self.session_parameters),
             formats: crate::formats(self.session_parameters).for_texts(self.texts),
+            numbers: self.numbers.clone(),
         }
     }
 

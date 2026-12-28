@@ -113,6 +113,8 @@ pub(crate) struct CatalogExec<'a> {
     /// The session's temporary tables, which [`Self::store`] has too.
     pub temporary: &'a crate::temporary::Tables,
     pub engine: &'a snowmock_exec::Engine,
+    /// Where the values that are taken from sequences are listed, for a `COPY`.
+    pub numbers: Option<snowmock_exec::Numbers>,
     /// Bind variables sent with the statement, by position.
     pub binds: &'a std::collections::BTreeMap<usize, crate::Bind>,
     pub context: &'a mut SessionContext,
