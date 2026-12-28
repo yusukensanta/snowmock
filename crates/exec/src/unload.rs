@@ -179,7 +179,7 @@ fn formatted(
     };
     let format = formats.output_typed(&typed);
     if far && format.is_some() {
-        return Err(detect::wide_timestamp("in an output format of the session"));
+        return Err(detect::wide_timestamp("in this format"));
     }
     format
         .map(|format| format_funcs::write_typed(&typed, format, scale))

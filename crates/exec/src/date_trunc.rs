@@ -259,19 +259,21 @@ const AFTER_ZONES: i64 = 4_102_444_800;
 const IN_JANUARY: i64 = AFTER_ZONES - 350 * 86_400;
 const IN_JULY: i64 = AFTER_ZONES - 170 * 86_400;
 
-/// `secs`, a time after 2099, in the last year before 2100 that has the same days on
-/// the same weekdays. Summer time goes by these, and Snowflake has it in every year
-/// (recorded 2026-12-28).
+/// `secs`, a time after 2099, in a year before 2100 that has the same days on the same
+/// weekdays. Summer time goes by these, and Snowflake has it in every year (recorded
+/// 2026-12-28).
+///
+/// From March on a leap year has the days of another one, so 12 years are enough for
+/// both parts of a year. Before them `Asia/Gaza` has breaks for Ramadan.
 fn same_time_of_year(secs: i64) -> i64 {
-    let first_day = |year| days_from_civil(year, 1, 1);
-    let year = civil_from_days(secs.div_euclid(86_400)).0;
-    let kind = |year| {
-        let first = first_day(year);
-        (first.rem_euclid(7), first_day(year + 1) - first)
-    };
-    // These 28 years have each kind of year.
-    let like = (2072..2100).rev().find(|&like| kind(like) == kind(year));
-    secs - (first_day(year) - first_day(like.unwrap_or(2099))) * 86_400
+    let day = secs.div_euclid(86_400);
+    let (year, month, _) = civil_from_days(day);
+    let start = |year| days_from_civil(year, if month < 3 { 1 } else { 3 }, 1);
+    let weekday = |year| start(year).rem_euclid(7);
+    let like = (2088..2100)
+        .rev()
+        .find(|&like| weekday(like) == weekday(year));
+    secs - (start(year) - start(like.unwrap_or(2099))) * 86_400
 }
 
 /// The wall-clock time of an instant, as nanoseconds since the epoch in `tz`
@@ -810,6 +812,9 @@ mod tests {
             ("America/Los_Angeles", "2100-11-07 09:00:00", -8),
             ("America/Los_Angeles", "2104-03-09 10:00:00", -7),
             ("Africa/Casablanca", "2130-07-01 12:00:00", 1),
+            // No break, as in 2084.
+            ("Asia/Gaza", "2112-09-10 12:00:00", 3),
+            ("America/Los_Angeles", "2104-02-29 23:59:59", -8),
         ] {
             assert_eq!(hours(zone, at), want, "{zone} {at}");
         }

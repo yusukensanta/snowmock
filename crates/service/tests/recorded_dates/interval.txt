@@ -149,7 +149,6 @@ snowmock: ERR SNOWMOCK-0001
 INTERVAL '1' day => +1 INTERVAL DAY(9)[SB16]
 snowmock: ERR SNOWMOCK-0001
 '9999-12-31'::date - INTERVAL '1' day => 9999-12-30 00:00:00.000 TIMESTAMP_NTZ(9)[SB16]
-snowmock: ERR SNOWMOCK-0001
 '2024-02-28'::date + NULL::int => - DATE[SB4]
 '2024-02-28'::date - NULL::int => - DATE[SB4]
 '2024-02-28'::date - NULL::date => - NUMBER(9,0)[SB4]

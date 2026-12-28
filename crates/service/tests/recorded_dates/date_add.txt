@@ -356,7 +356,6 @@ DATE_ADD('2024-02-28'::date, 1) => ERR 2139 02000 SQL compilation error:\nUnknow
 snowmock: ERR 2139 02000 SQL compilation error:\nUnknown function DATE_ADD.
 DATE_DIFF(day, '2024-02-28'::date, '2024-03-01'::date) => ERR 904 42000 SQL compilation error: error line 1 at position 25\ninvalid identifier 'DAY'
 DATEADD(ns, 1, '1500-01-01'::timestamp_ntz) => 1500-01-01 00:00:00.000 TIMESTAMP_NTZ(9)[SB16]
-snowmock: ERR SNOWMOCK-0001
 DATEADD(year, 10000, '2024-02-28'::date) => 12024-02-28 DATE[SB4]
 DATEADD(year, 200000, '2024-02-28'::date) => 202024-02-28 DATE[SB4]
 DATEADD(day, 10000000000, '2024-02-28'::date) => ERR 100039 22003 Numeric value '10000000000' is out of range
@@ -364,9 +363,7 @@ DATEADD(day, 2147483648, '2024-02-28'::date) => ERR 100039 22003 Numeric value '
 DATEADD(second, 9223372036854775807, '2024-02-28'::timestamp_ntz) => -219246475-03-25 08:29:51.000 TIMESTAMP_NTZ(9)[SB16]
 snowmock: ERR SNOWMOCK-0001
 DATEDIFF(ns, '0001-01-01'::timestamp_ntz, '9999-12-31'::timestamp_ntz) => 315537811200000000000 NUMBER(38,0)[SB16]
-snowmock: ERR SNOWMOCK-0001
 DATEDIFF(us, '0001-01-01'::timestamp_ntz, '9999-12-31'::timestamp_ntz) => 315537811200000000 NUMBER(38,0)[SB16]
-snowmock: ERR SNOWMOCK-0001
 !alter session unset timezone
 !alter session unset week_start
 !alter session unset week_of_year_policy
@@ -427,7 +424,6 @@ DATEADD(hour, 2147483648, '2024-02-28'::date) => ERR 100039 22003 Numeric value 
 DATEADD(hour, 2147483648, '2024-02-28'::timestamp_ntz) => ERR 100039 22003 Numeric value '2147483648' is out of range
 DATEADD(hour, 99999999999999999999, '2024-02-28'::timestamp_ntz) => ERR 100038 22018 Numeric value '99999999999999999999' is not recognized
 DATEADD(minute, 2147483648, '2024-02-28'::timestamp_ntz) => 6107-03-23 02:08:00.000 TIMESTAMP_NTZ(9)[SB16]
-snowmock: ERR SNOWMOCK-0001
 DATEADD(hour, 2147483648, '10:00:00'::time) => ERR 100039 22003 Numeric value '2147483648' is out of range
 DATEADD(month, 2147483648, '2024-02-28'::date) => ERR 100039 22003 Numeric value '2147483648' is out of range
 DATEADD(year, 2147483648, '2024-02-28'::date) => ERR 100039 22003 Numeric value '2147483648' is out of range
@@ -500,7 +496,6 @@ DATEADD(day, PARSE_JSON('null'), '1970-01-01'::timestamp_ntz) => - TIMESTAMP_NTZ
 DATEADD(day, TO_VARIANT(1000000000), '1970-01-01'::timestamp_ntz) => ERR 100046 22003 Number out of representable range: type FIXED, value 1000000000
 DATEADD(hour, TO_VARIANT(1000000000), '1970-01-01'::timestamp_ntz) => ERR 100046 22003 Number out of representable range: type FIXED, value 1000000000
 DATEADD(minute, TO_VARIANT(1000000000), '1970-01-01'::timestamp_ntz) => 3871-04-29 10:40:00.000 TIMESTAMP_NTZ(9)[SB16]
-snowmock: ERR SNOWMOCK-0001 0A000 a date or timestamp out of range after adding to it is not supported by snowmock yet
 DATEADD(day, TO_VARIANT(99999999999), '1970-01-01'::timestamp_ntz) => ERR 100046 22003 Number out of representable range: type FIXED, value 99999999999
 !alter session set timezone='America/Sao_Paulo'
 DATEDIFF(hour, '2018-11-04'::date, '2018-11-04 02:00:00'::timestamp_ltz) => 1 NUMBER(9,0)[SB4]

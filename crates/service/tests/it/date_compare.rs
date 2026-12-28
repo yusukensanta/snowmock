@@ -346,7 +346,6 @@ fn partitions_are_skipped() {
         ("'2021-01-01 12:00:00'::timestamp_ltz between l and d", ""),
         ("'2020-01-01'::timestamp_ntz in (d, null)", "b"),
         ("'2020-01-01'::timestamp_ltz in (d)", "b"),
-        ("n < '9999-12-31'::date", "bc"),
         ("n > '2021-01-01'::date", "c"),
         ("l > '2021-01-01'::date", "c"),
         ("l between '1500-01-01'::date and '2020-06-01'::date", "b"),
@@ -356,6 +355,14 @@ fn partitions_are_skipped() {
         assert_eq!(found.concat(), ids, "{filter}");
         assert_eq!(scanned, Some(ids.len() as u64), "{filter}");
     }
+    // No partition is skipped by a constant past 2262, also those without a value.
+    let (mut found, scanned) = rows(
+        &svc,
+        &token,
+        "select id from t where n < '9999-12-31'::date",
+    );
+    found.sort();
+    assert_eq!((found.concat().as_str(), scanned), ("bc", Some(4)));
     let update = "update t set id = 'x' where d > current_timestamp()";
     rows(&svc, &token, update);
     let merge = "merge into t using (select '9999-12-31'::date d) s on t.d = s.d and s.d > \

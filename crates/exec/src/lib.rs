@@ -208,6 +208,7 @@ pub use block_function::BlockFunctions;
 pub use detect::is_far_timestamp;
 pub use held::{HeldColumn, HeldTable};
 pub use insert_multi::{HeldRows, IntoTarget, IntoWritten};
+pub use instants::fits as is_timestamp;
 pub use merge::{Merge, MergeAction, Merged};
 pub use probe::ArgumentTypes;
 pub use sequence::Sequences;

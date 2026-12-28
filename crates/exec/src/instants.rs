@@ -192,8 +192,9 @@ pub(crate) const LAST_DAY: i64 = 90_000_000;
 /// The end of the range, in nanoseconds.
 const LAST: i128 = LAST_DAY as i128 * 1440 * MINUTE;
 
-/// Whether a timestamp can have this value.
-pub(crate) fn fits(value: i128) -> bool {
+/// Whether a timestamp can have this value, in nanoseconds since 1970.
+#[must_use]
+pub fn fits(value: i128) -> bool {
     (-LAST..=LAST).contains(&value)
 }
 

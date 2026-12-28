@@ -1612,10 +1612,9 @@ mod tests {
             ));
             let same = "select count(*) from far join again using (a)";
             assert_eq!(f.texts(same), [["2"]], "{ty}");
-            f.run("alter session set timestamp_output_format = 'YYYY'");
-            let error = f.error("COPY INTO @s/other FROM far FILE_FORMAT = (TYPE = CSV)");
+            let format = "FILE_FORMAT = (TYPE = CSV TIMESTAMP_FORMAT = 'YYYY')";
+            let error = f.error(&format!("COPY INTO @s/other FROM far {format}"));
             assert_eq!(error.code, "SNOWMOCK-0001", "{}", error.message);
-            f.run("alter session unset timestamp_output_format");
         }
     }
 
