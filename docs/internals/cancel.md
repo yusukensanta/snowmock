@@ -58,7 +58,11 @@ fails with `000604`.
 - Reading the files of a `COPY INTO <table>` is not interrupted; the load is then not
   committed.
 - The time of `STATEMENT_TIMEOUT_IN_SECONDS` begins when the statement gets its session,
-  so the wait for an earlier statement of it, and for the turn of a large one, don't count.
+  so the wait for an earlier statement of it doesn't count, and neither does a large
+  statement's wait for its turn before that. A turn that is waited for later counts: in a
+  block or `EXECUTE IMMEDIATE`, and after a procedure in a `FROM`.
+- A user's own value (`ALTER USER … SET STATEMENT_TIMEOUT_IN_SECONDS`) is kept and not
+  applied, like other user parameters.
   A statement is stopped within about a tenth of a second after its time.
 - One that has already changed something runs to its end, however long it takes.
 - In a block, the timeout is that of the whole request; `ALTER SESSION` inside it doesn't
