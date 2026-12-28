@@ -7,7 +7,8 @@
 # ///
 """Records what record.py can't: PUT and GET, which only a driver can run,
 values bound with a type of their own, the parameters that the server sends to a
-driver, and grants between roles, which need roles (#407).
+driver, grants between roles, which need roles (#407), and results as they are
+on the wire, in Arrow (#880, arrow_results.py).
 
 Prints one JSON line per statement. Everything it creates has a random name and
 is dropped at the end. See README.md in this directory.
@@ -28,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 import snowflake.connector
+from arrow_results import Lost, arrow
 from record import Interrupted, check_warehouse, connect, scalar
 from snowflake.connector.network import SnowflakeRestful
 
@@ -88,10 +90,6 @@ SYSTEM_ROLES = {"ACCOUNTADMIN", "ORGADMIN", "PUBLIC", "SECURITYADMIN", "SYSADMIN
 
 # The type and the text of a value for a `?`.
 Bind = tuple[str, str | None]
-
-
-class Lost(Exception):
-    """The server no longer answers."""
 
 
 class Recorder:
@@ -516,7 +514,8 @@ def grants(rec: Recorder, db: str, first: str) -> None:
     )
 
 
-PARTS = ("stages", "session", "binds", "typed-binds", "staged-binds", "grants")
+# `arrow` first: a part that loses the server ends the run.
+PARTS = ("arrow", "stages", "session", "binds", "typed-binds", "staged-binds", "grants")
 
 
 def main() -> int:
@@ -586,6 +585,7 @@ def main() -> int:
     print("If this is cut off, these statements clean up:", *(f"  {s};" for s in undo), sep="\n")
     with tempfile.TemporaryDirectory() as tmp, path.open("x", encoding="utf-8") as out:
         parts: dict[str, Callable[[Recorder], None]] = {
+            "arrow": arrow,
             "stages": lambda rec: stages(rec, Path(tmp).resolve()),
             "session": lambda rec: session(rec, db, login, lambda: connect(args, **limits)),
             "binds": binds,
@@ -603,7 +603,7 @@ def main() -> int:
             )
             scalar(conn, f"CREATE DATABASE {db}")
             scalar(conn, f"USE SCHEMA {db}.PUBLIC")
-            for name in chosen:
+            for name in sorted(chosen, key=PARTS.index):
                 print(f"recording {name} ...")
                 parts[name](rec)
             complete = True

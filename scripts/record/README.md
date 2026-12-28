@@ -128,13 +128,13 @@ their own.
 uv run scripts/record/driver.py --connection trial
 ```
 
-It takes about 270 statements and writes
+It takes a few hundred statements and writes
 `recordings/<UTC date>-driver.jsonl`. It creates one database and two roles
 with a random `SNOWMOCK_RECORD_…` name and drops them at the end, also after
 Ctrl-C, SIGTERM or a lost connection. The statements that do so are printed
 first, and again if they fail. The role of the connection must be allowed to
 create roles and databases (`ACCOUNTADMIN`), and the warehouse is checked as
-`record.py` does. `--part stages`, `--part session`,
+`record.py` does. `--part arrow`, `--part stages`, `--part session`,
 `--part binds`, `--part typed-binds`, `--part staged-binds` and `--part grants` record one part alone; only the last creates
 roles. The part `session` connects a second time, so a login in the browser is
 asked for twice.
@@ -150,6 +150,39 @@ roles. Look through the file before you commit it all the same.
 It uses the Python connector 4.x: from 5.0 on, a native core reads the answers
 and a script can't see them. That version can't upload to snowmock, so with
 `--host` the part `stages` is of no use.
+
+### Arrow results
+
+The `arrow` part (`--part arrow` runs it alone) writes each answer with its
+`queryResultFormat`, the Arrow stream of `rowsetBase64` and the chunks as they
+were downloaded, in base64: a column of each type, an empty and a large result,
+and one statement of each kind (#880). It takes the Python connector's login
+only. A JDBC or Go login can't be recorded by these scripts.
+
+Before committing the output, check it. The payloads can't be read by eye:
+
+- When the part ends, the script prints how many payloads were withheld for
+  holding an account, organization, user, warehouse or role name, and how many
+  chunk downloads failed. Both should be 0. A withheld payload is in
+  `~/snowmock-withheld-<time>.jsonl`: look at it, and do not commit it.
+- Decode the payloads and search them again for your names, also for any that
+  the script doesn't know (a full name, an e-mail address):
+
+  ```sh
+  python3 - recordings/<file>.jsonl <<'EOF'
+  import base64, gzip, json, sys
+  for line in open(sys.argv[1], encoding="utf-8"):
+      entry = json.loads(line)
+      for p in [entry.get("rowsetBase64"), *[c.get("payload") for c in entry.get("chunks", [])]]:
+          if p and not p.startswith("<"):
+              raw = base64.b64decode(p)
+              raw = gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw
+              if b"yourname" in raw.lower():
+                  print("found in", entry["sql"])
+  EOF
+  ```
+
+- No line holds a URL, a `qrmk` or the value of a chunk header.
 
 ### What is in the output
 
