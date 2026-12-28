@@ -4,7 +4,7 @@
 
 use std::fmt::Write as _;
 
-use snowmock_catalog::constraint::{Constraint, ConstraintKind, SYSTEM_NAME};
+use snowmock_catalog::constraint::{Constraint, ConstraintKind, SYSTEM_NAME, is_alive};
 use snowmock_catalog::model::does_not_exist;
 use snowmock_catalog::object_types::{OBJECT_TYPES, Scope};
 use snowmock_catalog::{CatalogObject, ColumnDef, ObjectKey, Table, TableKind, typed};
@@ -421,9 +421,16 @@ impl CatalogExec<'_> {
             format!(" cluster by {}", &key[listed.map_or(0, str::len)..])
         });
         let mut lines: Vec<String> = table.columns.iter().map(column_ddl).collect();
-        let keys = &table.constraints;
+        // A foreign key goes with what it referred to (recorded). The catalog
+        // keeps it, so that `UNDROP` can bring it back.
+        let mut keys = Vec::with_capacity(table.constraints.len());
+        for key in &table.constraints {
+            if is_alive(self.store, key)? {
+                keys.push(key);
+            }
+        }
         for kind in [0, 1, 2] {
-            for key in keys {
+            for &key in &keys {
                 if rank(key) == kind {
                     lines.push(key_ddl(key));
                 }
@@ -620,44 +627,104 @@ fn sequence_ddl(sequence: &CatalogObject, full: bool) -> String {
     )
 }
 
-/// How the value of an option of a file format is written.
+/// How the value of an option of a file format is written, and when it is
+/// left out.
 #[derive(Clone, Copy)]
 enum Written {
-    Text,
-    Word,
-    List,
+    /// A string, left out when it is exactly the default: `'auto'` is written
+    /// where `AUTO` is the default, as recorded.
+    Text(&'static str),
+    /// A string that is always written.
+    Given,
+    /// A string whose `NONE` is a keyword, in any case.
+    Keyword,
+    /// A word or a number, left out when it is the default.
+    Word(&'static str),
+    /// `TRUE` or `FALSE`, left out when it is the default.
+    Bool(&'static str),
+    /// A list of strings, left out when it is the default.
+    List(&'static str),
+    /// A list of strings that is written also when there is none, `()`.
+    NullIf,
 }
 
-/// The options of a `CSV` file format in the order Snowflake writes them,
-/// each with the value that is left out.
-const CSV: &[(&str, Written, &str)] = &[
-    ("RECORD_DELIMITER", Written::Text, "\n"),
-    ("FIELD_DELIMITER", Written::Text, ","),
-    ("FILE_EXTENSION", Written::Text, ""),
-    ("SKIP_HEADER", Written::Word, "0"),
-    ("PARSE_HEADER", Written::Word, "FALSE"),
-    ("DATE_FORMAT", Written::Text, "AUTO"),
-    ("TIME_FORMAT", Written::Text, "AUTO"),
-    ("TIMESTAMP_FORMAT", Written::Text, "AUTO"),
-    ("BINARY_FORMAT", Written::Text, "HEX"),
-    ("ESCAPE", Written::Text, "NONE"),
-    ("ESCAPE_UNENCLOSED_FIELD", Written::Text, "\\"),
-    ("TRIM_SPACE", Written::Word, "FALSE"),
-    ("FIELD_OPTIONALLY_ENCLOSED_BY", Written::Text, "NONE"),
-    ("NULL_IF", Written::List, "('\\\\N')"),
-    ("COMPRESSION", Written::Word, "AUTO"),
-    ("ERROR_ON_COLUMN_COUNT_MISMATCH", Written::Word, "TRUE"),
-    ("SKIP_BLANK_LINES", Written::Word, "FALSE"),
-    ("REPLACE_INVALID_CHARACTERS", Written::Word, "FALSE"),
-    ("EMPTY_FIELD_AS_NULL", Written::Word, "TRUE"),
-    ("SKIP_BYTE_ORDER_MARK", Written::Word, "TRUE"),
-    ("ENCODING", Written::Text, "UTF8"),
+/// The options of a `CSV` file format in the order Snowflake writes them.
+const CSV: &[(&str, Written)] = &[
+    ("RECORD_DELIMITER", Written::Text("\n")),
+    ("FIELD_DELIMITER", Written::Text(",")),
+    ("FILE_EXTENSION", Written::Given),
+    ("SKIP_HEADER", Written::Word("0")),
+    ("PARSE_HEADER", Written::Bool("FALSE")),
+    ("DATE_FORMAT", Written::Text("AUTO")),
+    ("TIME_FORMAT", Written::Text("AUTO")),
+    ("TIMESTAMP_FORMAT", Written::Text("AUTO")),
+    ("BINARY_FORMAT", Written::Text("HEX")),
+    ("ESCAPE", Written::Keyword),
+    ("ESCAPE_UNENCLOSED_FIELD", Written::Text("\\")),
+    ("TRIM_SPACE", Written::Bool("FALSE")),
+    ("FIELD_OPTIONALLY_ENCLOSED_BY", Written::Keyword),
+    ("NULL_IF", Written::List("('\\\\N')")),
+    ("COMPRESSION", Written::Word("AUTO")),
+    ("ERROR_ON_COLUMN_COUNT_MISMATCH", Written::Bool("TRUE")),
+    ("SKIP_BLANK_LINES", Written::Bool("FALSE")),
+    ("REPLACE_INVALID_CHARACTERS", Written::Bool("FALSE")),
+    ("EMPTY_FIELD_AS_NULL", Written::Bool("TRUE")),
+    ("SKIP_BYTE_ORDER_MARK", Written::Bool("TRUE")),
+    ("ENCODING", Written::Text("UTF8")),
+    ("MULTI_LINE", Written::Bool("TRUE")),
 ];
 
-/// Those of `JSON` that are recorded.
-const JSON: &[(&str, Written, &str)] = &[
-    ("COMPRESSION", Written::Word, "AUTO"),
-    ("STRIP_OUTER_ARRAY", Written::Word, "FALSE"),
+const JSON: &[(&str, Written)] = &[
+    ("FILE_EXTENSION", Written::Given),
+    ("DATE_FORMAT", Written::Text("AUTO")),
+    ("TIME_FORMAT", Written::Text("AUTO")),
+    ("TIMESTAMP_FORMAT", Written::Text("AUTO")),
+    ("BINARY_FORMAT", Written::Text("HEX")),
+    ("TRIM_SPACE", Written::Bool("FALSE")),
+    ("NULL_IF", Written::NullIf),
+    ("COMPRESSION", Written::Word("AUTO")),
+    ("ENABLE_OCTAL", Written::Bool("FALSE")),
+    ("ALLOW_DUPLICATE", Written::Bool("FALSE")),
+    ("STRIP_OUTER_ARRAY", Written::Bool("FALSE")),
+    ("STRIP_NULL_VALUES", Written::Bool("FALSE")),
+    ("REPLACE_INVALID_CHARACTERS", Written::Bool("FALSE")),
+    ("IGNORE_UTF8_ERRORS", Written::Bool("FALSE")),
+    ("SKIP_BYTE_ORDER_MARK", Written::Bool("TRUE")),
+    ("MULTI_LINE", Written::Bool("TRUE")),
+];
+
+const AVRO: &[(&str, Written)] = &[
+    ("TRIM_SPACE", Written::Bool("FALSE")),
+    ("NULL_IF", Written::NullIf),
+    ("COMPRESSION", Written::Word("AUTO")),
+    ("REPLACE_INVALID_CHARACTERS", Written::Bool("FALSE")),
+];
+
+const ORC: &[(&str, Written)] = &[
+    ("TRIM_SPACE", Written::Bool("FALSE")),
+    ("NULL_IF", Written::NullIf),
+    ("REPLACE_INVALID_CHARACTERS", Written::Bool("FALSE")),
+];
+
+const PARQUET: &[(&str, Written)] = &[
+    ("TRIM_SPACE", Written::Bool("FALSE")),
+    ("NULL_IF", Written::NullIf),
+    ("COMPRESSION", Written::Word("AUTO")),
+    ("BINARY_AS_TEXT", Written::Bool("TRUE")),
+    ("REPLACE_INVALID_CHARACTERS", Written::Bool("FALSE")),
+    ("USE_LOGICAL_TYPE", Written::Bool("FALSE")),
+    ("USE_VECTORIZED_SCANNER", Written::Bool("FALSE")),
+];
+
+const XML: &[(&str, Written)] = &[
+    ("COMPRESSION", Written::Word("AUTO")),
+    ("IGNORE_UTF8_ERRORS", Written::Bool("FALSE")),
+    ("PRESERVE_SPACE", Written::Bool("FALSE")),
+    ("STRIP_OUTER_ELEMENT", Written::Bool("FALSE")),
+    ("DISABLE_SNOWFLAKE_DATA", Written::Bool("FALSE")),
+    ("DISABLE_AUTO_CONVERT", Written::Bool("FALSE")),
+    ("REPLACE_INVALID_CHARACTERS", Written::Bool("FALSE")),
+    ("SKIP_BYTE_ORDER_MARK", Written::Bool("TRUE")),
 ];
 
 /// A list of strings as the catalog keeps it, `('a', 'b')`, with the strings
@@ -692,48 +759,49 @@ fn file_format_ddl(format: &CatalogObject, full: bool) -> SfResult<String> {
     if format.properties.contains_key("MODIFIERS") {
         return refused("TEMPORARY");
     }
-    let kind = format
-        .properties
-        .get("TYPE")
-        .map_or_else(|| "CSV".to_string(), |t| t.to_ascii_uppercase());
+    let stored = format.properties.get("TYPE");
+    let kind = stored.map_or_else(|| "CSV".to_string(), |t| t.to_ascii_uppercase());
     let mut out = format!("CREATE OR REPLACE FILE FORMAT {name}\n");
     let options = match kind.as_str() {
         "CSV" => CSV,
-        "JSON" => {
-            out.push_str("\tTYPE = JSON\n\tNULL_IF = ()\n");
-            JSON
-        }
+        "JSON" => JSON,
+        "AVRO" => AVRO,
+        "ORC" => ORC,
+        "PARQUET" => PARQUET,
+        "XML" => XML,
         other => return refused(&format!("TYPE = {other}")),
     };
+    // `CSV` is the default, left out when it is written so.
+    if let Some(stored) = stored.filter(|t| *t != "CSV") {
+        let _ = writeln!(out, "\tTYPE = {stored}");
+    }
     let unknown = format.properties.keys().find(|k| {
-        // The empty list is what is written for `JSON`, whatever it is made with.
-        let empty = kind == "JSON" && *k == "NULL_IF" && format.properties[*k] == "()";
-        *k != "TYPE"
-            && !empty
-            && !k.starts_with("snowmock.")
-            && !options.iter().any(|(n, ..)| n == k)
+        *k != "TYPE" && !k.starts_with("snowmock.") && !options.iter().any(|(n, _)| n == k)
     });
     if let Some(unknown) = unknown {
         return refused(unknown);
     }
-    for (option, written, unset) in options {
-        let Some(value) = format.properties.get(*option) else {
-            continue;
+    for (option, written) in options {
+        let value = match (format.properties.get(*option), written) {
+            (Some(value), _) => value.as_str(),
+            (None, Written::NullIf) => "()",
+            (None, _) => continue,
         };
-        let value = match written {
-            Written::Text => value.clone(),
-            Written::Word => value.to_ascii_uppercase(),
-            Written::List => list(value).unwrap_or_else(|| value.clone()),
-        };
-        if value.eq_ignore_ascii_case(unset) {
-            continue;
-        }
-        let value = match written {
-            Written::Text => quoted_comment(&value).replace('"', "\\\""),
-            Written::List if list(&value).is_none() => {
-                return refused(&format!("a quote in {option}"));
+        let value = match *written {
+            Written::Text(unset) if value == unset => continue,
+            Written::Keyword if value.eq_ignore_ascii_case("NONE") => continue,
+            Written::Text(_) | Written::Given | Written::Keyword => {
+                quoted_comment(value).replace('"', "\\\"")
             }
-            Written::Word | Written::List => value,
+            Written::Word(unset) if value == unset => continue,
+            Written::Word(_) => value.to_string(),
+            Written::Bool(unset) if value.eq_ignore_ascii_case(unset) => continue,
+            Written::Bool(_) => value.to_ascii_uppercase(),
+            Written::List(unset) if list(value).as_deref() == Some(unset) => continue,
+            Written::List(_) | Written::NullIf => match list(value) {
+                Some(items) => items,
+                None => return refused(&format!("a quote in {option}")),
+            },
         };
         let _ = writeln!(out, "\t{option} = {value}");
     }

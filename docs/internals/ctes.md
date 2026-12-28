@@ -25,11 +25,13 @@ The engine and the other passes take the nearest `WITH` query and have one names
 
 `snowmock-sql` (`query.rs`) finds a recursive CTE by its reading its own name under `WITH RECURSIVE`. The engine registers the rows of the previous step under that name in lower case, so it didn't find `r.id` under `R`. `alias_itself` therefore gives each reference to itself the CTE's name as an alias, unless one is written. The replayed statements are in `crates/service/tests/recorded/ctes.txt`.
 
+The engine plans every `UNION` under `WITH RECURSIVE` from its two sides alone, also in a `WITH` query that reads nothing of itself, and would drop its `ORDER BY`, `LIMIT` and own `WITH`. `keep_clauses` puts such a body in parentheses, which the engine plans whole (#1159). A recursion's own `ORDER BY` and `LIMIT` are ignored, as on Snowflake (recorded 2026-12-28).
+
 A wildcard beside a column of the same name, `SELECT r.id, r.* FROM r`, is written out as its columns, under the names of a list after the name of the `WITH` query if it has one (`cte_column_list_wildcard.txt`, recorded 2026-12-27, #749). So are the names of a list after the alias of a table or a subquery, and `COLUMN1`… of a `VALUES` list (`alias_column_list_wildcard.txt`, #1025).
 
 ### A column list after an alias
 
-As recorded on Snowflake 2026-12-27 (#1042): a list that names fewer columns than the source has renames the first ones; one that names more is `001087` under the alias; after a reference to a `WITH` query it is ignored, however long, so `cte_names.rs` drops it there. The engine takes only a list that names every column, so `alias_columns.rs` in `snowmock-exec` plans the source without the alias, counts its columns and completes the list or refuses it.
+As recorded on Snowflake 2026-12-27 (#1042): a list that names fewer columns than the source has renames the first ones; one that names more is `001087` under the alias; after a reference to a `WITH` query it is ignored, however long, so `cte_names.rs` drops it there. That holds for a recursion's reference to itself too (recorded 2026-12-28, #1084), where its names name nothing. The engine takes only a list that names every column, so `alias_columns.rs` in `snowmock-exec` plans the source without the alias, counts its columns and completes the list or refuses it.
 
 A `WITH` query is computed once: every place that reads it has the same values of `RANDOM()`, `UUID_STRING()`, `SEQ4()` and `seq.NEXTVAL`, also through other `WITH` queries (recorded 2026-12-26, #634). The engine plans the query in each place. `SEQn` counts the rows of its place and so gives the same there; for the others `computed_once.rs` refuses a statement that would compute such a query more than once. It runs when the statement is rendered, with sequences and SQL functions written out.
 
