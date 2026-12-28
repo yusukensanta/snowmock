@@ -68,6 +68,7 @@ mod grand_totals;
 mod group_keys;
 mod guard;
 mod guarded_filter;
+mod hash;
 mod held;
 mod hidden_aliases;
 mod higher_order;
@@ -1016,6 +1017,7 @@ fn parser_config() -> SessionConfig {
 /// The engine's analyzer rules and, after them, snowmock's.
 fn analyzer_rules(builder: SessionStateBuilder, time: &StatementTime) -> SessionStateBuilder {
     builder
+        .with_analyzer_rule(Arc::new(hash::Stars))
         .with_analyzer_rule(Arc::new(as_text::Rule::new(time)))
         .with_analyzer_rule(Arc::new(on_subqueries::Rule))
         .with_analyzer_rule(Arc::new(nan::Rule::new()))
@@ -1206,7 +1208,7 @@ fn own_scalars() -> impl Iterator<Item = ScalarUDF> {
         .chain([uuid_string::function(), type_of::function()])
         .chain(bitwise::functions())
         .chain(bit_funcs::functions())
-        .chain([bitmap::count()])
+        .chain([bitmap::count(), hash::function()])
         .chain([width_bucket::function(), unpivot::function()])
         .chain([set_cells::function()])
         .chain(measures::functions())
@@ -1310,6 +1312,7 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     SessionContext::register_udaf(ctx, median::function());
     SessionContext::register_udaf(ctx, percentile::function());
     SessionContext::register_udf(ctx, percentile_state::function());
+    SessionContext::register_udaf(ctx, hash::aggregate());
     for function in summaries::functions().chain(bitmap::aggregates()) {
         SessionContext::register_udaf(ctx, function);
     }

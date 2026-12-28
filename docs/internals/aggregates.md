@@ -29,6 +29,7 @@ Everything here was recorded on 2026-12-26. Documentation: [aggregate functions]
 
 All of these, but for the percentile states, were recorded on 2026-12-26 (#652).
 - **`BITMAP_CONSTRUCT_AGG(p)`** sets the bit of each position 0 to 32767 in a `BINARY`; a number is rounded half away from zero and NULLs are left out, so no rows give an empty bitmap. A position of 32768 or more fails with `100039`, a negative one with `100356`. **`BITMAP_OR_AGG`** joins bitmaps and is NULL for none, and **`BITMAP_COUNT`** counts the positions, 0 for NULL. A `BINARY` that isn't a bitmap fails with `100355`. The bytes follow Snowflake's layout, which changes at 5 and at 481 positions (recorded 2026-12-28, #1204).
+- **`HASH(x, …)`** and **`HASH_AGG`** give a `NUMBER(19,0)` that is never NULL, also of `*` (with `EXCLUDE` or `ILIKE`) and `t.*`; the key of a `USING` or `NATURAL` join is hashed once. Numbers, booleans, dates, times and timestamps hash as one number (a date its days, a time or a timestamp its seconds), strings and binary values as their bytes; a `VARIANT`'s number or string as outside, its boolean, `null` or date as values of their own; NULL is a value, and the order of the arguments counts. `HASH_AGG` doesn't depend on the order of the rows but counts equal rows each time (once with `DISTINCT`), is 0 over no rows, and takes a window only over a whole partition (`002303`). No argument is `000938` (recorded 2026-12-28, #1204). In a `PIVOT`, `HASH_AGG` is `SNOWMOCK-0001` (Snowflake takes it): the engine reads a column's rows as the value or NULL, and `HASH_AGG` counts NULLs.
 
 ## How snowmock does it
 
@@ -65,7 +66,7 @@ A bare `NULL` is summed and averaged as a `NUMBER(18,0)`: `SUM(NULL)` is `NUMBER
 - **`PERCENTILE_DISC`** with more than one argument is `SNOWMOCK-0001` (Snowflake: `001044`), and over a boolean `001010` (Snowflake: an internal error).
 
 - **`RATIO_TO_REPORT` of a string** fails, as `SUM` of a string does in snowmock. Snowflake reads both as a `FLOAT`.
-- **`HASH` and `HASH_AGG`** don't exist in snowmock. Their values come from an algorithm that Snowflake doesn't publish, and other values would be wrong without a sign of it. `HASH(1)` is `-4730168494964875235` on Snowflake.
+- **`HASH` and `HASH_AGG`** give other values than Snowflake, which doesn't publish its algorithm (ADR 0018): `HASH(1)` is `-5806783875256254102` here and `-4730168494964875235` there. Which values are equal hashes matches what was recorded, apart from a `FLOAT` beside a decimal number of 16 or more digits (`HASH(1e0/3) = HASH(0.3333333333333333)` is true here, false on Snowflake) and values with a collation, which snowmock doesn't have.
 
 ## Try it
 

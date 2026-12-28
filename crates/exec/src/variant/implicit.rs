@@ -695,6 +695,19 @@ fn every_column(args: &[Expr], schema: &DFSchema) -> Option<Vec<Expr>> {
     )
 }
 
+/// `args` with each `*` or `t.*` as the columns that it stands for.
+pub(crate) fn columns_for_stars(args: Vec<Expr>, schema: &DFSchema) -> Vec<Expr> {
+    args.into_iter()
+        .flat_map(
+            |arg| match every_column(std::slice::from_ref(&arg), schema) {
+                // Without the keys that `OBJECT_CONSTRUCT` has before each.
+                Some(pairs) => pairs.into_iter().skip(1).step_by(2).collect(),
+                None => vec![arg],
+            },
+        )
+        .collect()
+}
+
 /// Whether the arguments of aggregates are wrapped: a statement's second try.
 #[derive(Debug, Default)]
 pub(crate) struct Arguments(AtomicBool);
@@ -794,6 +807,9 @@ impl ExprPlanner for Planner {
                 if let Some(all) = every_column(args, schema) {
                     expr.args = all;
                 }
+            }
+            ("hash", _) => {
+                expr.args = columns_for_stars(std::mem::take(&mut expr.args), schema);
             }
             (crate::branches::CASE, [arg]) => {
                 if let Expr::Case(c) = arg {

@@ -1183,6 +1183,7 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
                     "a COALESCE, NVL or NVL2",
                 )?;
             }
+            Expr::ScalarFunction(f) if f.func.name() == "hash" => {}
             Expr::AggregateFunction(f) if collects(f.func.name()) => {}
             Expr::AggregateFunction(f) if crate::summaries::takes_values(f.func.name()) => {}
             Expr::WindowFunction(w) if crate::summaries::takes_values(w.fun.name()) => {}

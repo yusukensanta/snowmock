@@ -888,8 +888,8 @@
 - { id: 'fn.h3_try_polygon_to_cells_strings', kind: function, name: 'H3_TRY_POLYGON_TO_CELLS_STRINGS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/h3_try_polygon_to_cells_strings', level: L0, crate: null }
 - { id: 'fn.h3_uncompact_cells', kind: function, name: 'H3_UNCOMPACT_CELLS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/h3_uncompact_cells', level: L0, crate: null }
 - { id: 'fn.h3_uncompact_cells_strings', kind: function, name: 'H3_UNCOMPACT_CELLS_STRINGS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/h3_uncompact_cells_strings', level: L0, crate: null }
-- { id: 'fn.hash', kind: function, name: 'HASH', docs: 'https://docs.snowflake.com/en/sql-reference/functions/hash', level: L0, crate: null }
-- { id: 'fn.hash_agg', kind: function, name: 'HASH_AGG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/hash_agg', level: L0, crate: null }
+- { id: 'fn.hash', kind: function, name: 'HASH', docs: 'https://docs.snowflake.com/en/sql-reference/functions/hash', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
+- { id: 'fn.hash_agg', kind: function, name: 'HASH_AGG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/hash_agg', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
 - { id: 'fn.haversine', kind: function, name: 'HAVERSINE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/haversine', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.hex_decode_binary', kind: function, name: 'HEX_DECODE_BINARY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/hex_decode_binary', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.hex_decode_string', kind: function, name: 'HEX_DECODE_STRING', docs: 'https://docs.snowflake.com/en/sql-reference/functions/hex_decode_string', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
