@@ -81,6 +81,7 @@ pub(crate) fn takes_values(name: &str) -> bool {
         "approx_percentile_combine",
         // It hashes what it is given.
         "hash_agg",
+        crate::hash::DISTINCT,
     ]
     .contains(&name)
 }

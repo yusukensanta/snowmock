@@ -26,7 +26,7 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{
     Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, Expr, LogicalPlan, ReturnFieldArgs,
-    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility, WindowFunctionDefinition,
 };
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use sha2::{Digest, Sha256};
@@ -239,7 +239,8 @@ fn hashed(domain: &[u8], arrays: &[ArrayRef], row: usize) -> Result<i64> {
 }
 
 /// Writes out the `*` and `t.*` of a `HASH_AGG`, whose planner is told no
-/// columns (`HASH` gets its own from the planner).
+/// columns (`HASH` gets its own from the planner), and makes
+/// `HASH_AGG(DISTINCT …)` [`DISTINCT`].
 #[derive(Debug)]
 pub(crate) struct Stars;
 
@@ -253,19 +254,31 @@ impl AnalyzerRule for Stars {
             let schema = input_schema(&node)?;
             map_named(node, |e| {
                 e.transform_up(|mut e| {
+                    let star = |a: &Expr| matches!(a, Expr::Wildcard { .. });
+                    let mut changed = false;
                     let args = match &mut e {
                         Expr::AggregateFunction(f) if f.func.name() == "hash_agg" => {
+                            if std::mem::take(&mut f.params.distinct) {
+                                f.func = Arc::new(gathering(true));
+                                changed = true;
+                            }
                             &mut f.params.args
                         }
-                        Expr::WindowFunction(w) if w.fun.name() == "hash_agg" => &mut w.params.args,
+                        Expr::WindowFunction(w) if w.fun.name() == "hash_agg" => {
+                            if std::mem::take(&mut w.params.distinct) {
+                                let distinct = Arc::new(gathering(true));
+                                w.fun = WindowFunctionDefinition::AggregateUDF(distinct);
+                                changed = true;
+                            }
+                            &mut w.params.args
+                        }
                         _ => return Ok(Transformed::no(e)),
                     };
-                    let star = |a: &Expr| matches!(a, Expr::Wildcard { .. });
-                    if !args.iter().any(star) {
-                        return Ok(Transformed::no(e));
+                    if args.iter().any(star) {
+                        *args = columns_for_stars(std::mem::take(args), &schema);
+                        changed = true;
                     }
-                    *args = columns_for_stars(std::mem::take(args), &schema);
-                    Ok(Transformed::yes(e))
+                    Ok(Transformed::new_transformed(e, changed))
                 })
             })
         })
@@ -332,21 +345,33 @@ impl ScalarUDFImpl for Hash {
     }
 }
 
+/// The engine name of `HASH_AGG(DISTINCT …)`. It isn't the engine's `DISTINCT`:
+/// that would group by the values first, which tells apart some that hash
+/// alike (a `TIMESTAMP_TZ` at two offsets).
+pub(crate) const DISTINCT: &str = "snowmock_hash_agg_distinct";
+
 /// `HASH_AGG`, to register.
 pub(crate) fn aggregate() -> AggregateUDF {
+    gathering(false)
+}
+
+fn gathering(distinct: bool) -> AggregateUDF {
     AggregateUDF::from(HashAgg {
+        distinct,
         signature: Signature::user_defined(Volatility::Immutable),
     })
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct HashAgg {
+    /// Whether rows that hash alike count once.
+    distinct: bool,
     signature: Signature,
 }
 
 impl AggregateUDFImpl for HashAgg {
     fn name(&self) -> &'static str {
-        "hash_agg"
+        if self.distinct { DISTINCT } else { "hash_agg" }
     }
 
     fn signature(&self) -> &Signature {
@@ -378,10 +403,10 @@ impl AggregateUDFImpl for HashAgg {
         Ok(vec![Arc::new(Field::new(name, DataType::Binary, true))])
     }
 
-    fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+    fn accumulator(&self, _: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         Ok(Box::new(Sum {
             sum: 0,
-            distinct: args.is_distinct.then(BTreeSet::new),
+            distinct: self.distinct.then(BTreeSet::new),
         }))
     }
 }
@@ -565,6 +590,17 @@ mod tests {
     }
 
     /// Recorded on Snowflake 2026-12-28.
+    #[test]
+    fn distinct_counts_what_hashes_alike_once() {
+        // A double and a fixed number, which the engine would group apart.
+        let values = "(select parse_json('1e0') v union all select parse_json('1'))";
+        let alone = one(&format!("select hash_agg(distinct v) from {values}"));
+        let beside = format!("select hash_agg(distinct v), count(*) from {values}");
+        let both = one(&format!("select hash_agg(v) from {values}"));
+        assert_eq!(alone, one(&beside));
+        assert_ne!(alone, both);
+    }
+
     #[test]
     fn a_star_is_the_columns() {
         let from = "from (select column1 a, column2 b from values (1, 'x')) t";

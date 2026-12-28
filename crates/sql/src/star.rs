@@ -295,11 +295,19 @@ pub(crate) fn of_object(function: &mut Function) -> Option<Star<'_>> {
     }
 }
 
+/// Whether `function` hashes its arguments, so that a `*` in it is the values
+/// of the columns without their names.
+pub(crate) fn hashes(function: &Function) -> bool {
+    let name = function.name.to_string().to_ascii_uppercase();
+    ["HASH", "HASH_AGG"].contains(&name.as_str())
+}
+
 /// The options of the `*` or `* EXCLUDE …` that is the only argument of an
-/// `OBJECT_CONSTRUCT`.
+/// `OBJECT_CONSTRUCT`, a `HASH` or a `HASH_AGG`.
 pub(crate) fn of_all(function: &Function) -> Option<WildcardAdditionalOptions> {
     let name = function.name.to_string().to_ascii_uppercase();
-    if !["OBJECT_CONSTRUCT", "OBJECT_CONSTRUCT_KEEP_NULL"].contains(&name.as_str()) {
+    let object = ["OBJECT_CONSTRUCT", "OBJECT_CONSTRUCT_KEEP_NULL"].contains(&name.as_str());
+    if !object && !hashes(function) {
         return None;
     }
     match arguments(function) {
