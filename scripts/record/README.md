@@ -134,7 +134,7 @@ with a random `SNOWMOCK_RECORD_…` name and drops them at the end, also after
 Ctrl-C, SIGTERM or a lost connection. The statements that do so are printed
 first, and again if they fail. The role of the connection must be allowed to
 create roles and databases (`ACCOUNTADMIN`), and the warehouse is checked as
-`record.py` does. `--part arrow`, `--part stages`, `--part session`,
+`record.py` does. `--part arrow`, `--part slow`, `--part stages`, `--part session`,
 `--part binds`, `--part typed-binds`, `--part staged-binds` and `--part grants` record one part alone; only the last creates
 roles. The part `session` connects a second time, so a login in the browser is
 asked for twice.
@@ -150,6 +150,15 @@ roles. Look through the file before you commit it all the same.
 It uses the Python connector 4.x: from 5.0 on, a native core reads the answers
 and a script can't see them. That version can't upload to snowmock, so with
 `--host` the part `stages` is of no use.
+
+### Slow statements and resent requests
+
+The `slow` part (`--part slow` runs it alone, in about four minutes, with no
+role) records every HTTP answer to a statement that runs for longer than
+Snowflake holds a request, run at once and asynchronously, and to a request
+that is sent again with the same `requestId`, while it runs and after (#1257).
+Of an answer only the fields in `KEPT` of `slow_requests.py` are written, with
+query ids replaced, and of a URL only its path and the names of its parameters.
 
 ### Arrow results
 
