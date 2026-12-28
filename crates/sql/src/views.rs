@@ -20,8 +20,8 @@ use crate::walk::{Visit, VisitMut, visit_expressions, visit_relations_mut};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName, ObjectNamePart,
-    Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableAlias,
-    TableAliasColumnDef, TableFactor, TableWithJoins, Value, Visitor, VisitorMut,
+    Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetQuantifier, Statement,
+    TableAlias, TableAliasColumnDef, TableFactor, TableWithJoins, Value, Visitor, VisitorMut,
 };
 
 use crate::names::ObjName;
@@ -691,7 +691,13 @@ impl SqlQuery {
                         })
                         .then_some(items.len());
                 }
-                SetExpr::SetOperation { left, .. } => body = left,
+                // `BY NAME` adds up the columns of both sides.
+                SetExpr::SetOperation {
+                    left,
+                    set_quantifier:
+                        SetQuantifier::All | SetQuantifier::Distinct | SetQuantifier::None,
+                    ..
+                } => body = left,
                 SetExpr::Query(query) => body = &query.body,
                 _ => return None,
             }
