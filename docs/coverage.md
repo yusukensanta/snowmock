@@ -874,9 +874,9 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`APPROXIMATE_SIMILARITY`](https://docs.snowflake.com/en/sql-reference/functions/approximate_similarity) | Not supported |
 | [`APPROX_COUNT_DISTINCT`](https://docs.snowflake.com/en/sql-reference/functions/approx_count_distinct) | Emulated |
 | [`APPROX_PERCENTILE`](https://docs.snowflake.com/en/sql-reference/functions/approx_percentile) | Emulated |
-| [`APPROX_PERCENTILE_ACCUMULATE`](https://docs.snowflake.com/en/sql-reference/functions/approx_percentile_accumulate) | Not supported |
-| [`APPROX_PERCENTILE_COMBINE`](https://docs.snowflake.com/en/sql-reference/functions/approx_percentile_combine) | Not supported |
-| [`APPROX_PERCENTILE_ESTIMATE`](https://docs.snowflake.com/en/sql-reference/functions/approx_percentile_estimate) | Not supported |
+| [`APPROX_PERCENTILE_ACCUMULATE`](https://docs.snowflake.com/en/sql-reference/functions/approx_percentile_accumulate) | Emulated |
+| [`APPROX_PERCENTILE_COMBINE`](https://docs.snowflake.com/en/sql-reference/functions/approx_percentile_combine) | Emulated |
+| [`APPROX_PERCENTILE_ESTIMATE`](https://docs.snowflake.com/en/sql-reference/functions/approx_percentile_estimate) | Emulated |
 | [`APPROX_QUANTILE_20 (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_approx_quantile_20) | Not supported |
 | [`APPROX_QUANTILE_25 (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_approx_quantile_25) | Not supported |
 | [`APPROX_QUANTILE_40 (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_approx_quantile_40) | Not supported |

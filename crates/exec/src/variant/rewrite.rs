@@ -95,12 +95,20 @@ fn ours(name: &str) -> bool {
         || matches!(name, extreme::GREATEST | extreme::LEAST)
         || implicit::is_marker(name)
         || name == implicit::ORDERED
+        || name == crate::percentile_state::ESTIMATE
 }
 
 /// Whether `name` is an aggregate that makes an array or an object.
 fn collects(name: &str) -> bool {
-    let top = name == "approx_top_k";
-    name == ARRAY_AGG || name == OBJECT_AGG || name == array_union::NAME || top
+    let summaries = [
+        "approx_top_k",
+        "approx_percentile_accumulate",
+        "approx_percentile_combine",
+    ];
+    name == ARRAY_AGG
+        || name == OBJECT_AGG
+        || name == array_union::NAME
+        || summaries.contains(&name)
 }
 
 /// Whether `name` is a function that puts its arguments in a value.

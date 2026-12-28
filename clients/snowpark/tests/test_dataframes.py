@@ -214,3 +214,8 @@ def test_read_json_with_an_inferred_schema(session, tmp_path):
     assert rows[1]["at"] == datetime.datetime(2026, 1, 2, 3, 4, 5)
     assert rows[1]["ok"] is None and rows[2]["ok"] is True
     assert json.loads(rows[1]["tags"]) == ["x"]
+
+
+def test_approx_quantile(emp):
+    """`stat.approx_quantile` sends `APPROX_PERCENTILE_ACCUMULATE` and `_ESTIMATE`."""
+    assert emp.stat.approx_quantile("sal", [0.0, 0.5, 1.0]) == [100.0, 200.0, 300.0]

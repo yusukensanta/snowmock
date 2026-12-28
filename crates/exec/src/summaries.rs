@@ -1,5 +1,5 @@
-//! `APPROX_COUNT_DISTINCT` (also `HLL`), `APPROX_PERCENTILE`, `APPROX_TOP_K`,
-//! `BITAND_AGG`, `BITOR_AGG`, `BITXOR_AGG` (also with `BIT_…` names), `SKEW` and
+//! `APPROX_COUNT_DISTINCT` (also `HLL`), `APPROX_PERCENTILE` (with `_ACCUMULATE`
+//! and `_COMBINE`, see `percentile_state`), `APPROX_TOP_K`, `BITAND_AGG`, `BITOR_AGG`, `BITXOR_AGG` (also with `BIT_…` names), `SKEW` and
 //! `KURTOSIS`, as recorded on Snowflake 2026-12-26 (#652).
 //!
 //! Each keeps the values of its group and reads them at the end. The approximate
@@ -25,6 +25,7 @@ use snowmock_core::SfError;
 
 use crate::bitwise;
 use crate::percentile::state_field;
+use crate::percentile_state;
 use crate::variant::Kind as Semi;
 use crate::variant::json::{self, Json, Number};
 
@@ -35,6 +36,10 @@ const MOST_TOP: i128 = 100_000;
 enum Summary {
     Distinct,
     Percentile,
+    /// `APPROX_PERCENTILE_ACCUMULATE`.
+    Accumulate,
+    /// `APPROX_PERCENTILE_COMBINE`.
+    Combine,
     Top,
     And,
     Or,
@@ -43,9 +48,11 @@ enum Summary {
     Kurtosis,
 }
 
-const NAMES: [(Summary, &str, &[&str]); 8] = [
+const NAMES: [(Summary, &str, &[&str]); 10] = [
     (Summary::Distinct, "approx_count_distinct", &["hll"]),
     (Summary::Percentile, "approx_percentile", &[]),
+    (Summary::Accumulate, "approx_percentile_accumulate", &[]),
+    (Summary::Combine, "approx_percentile_combine", &[]),
     (Summary::Top, "approx_top_k", &[]),
     (Summary::And, "bitand_agg", &["bit_and_agg"]),
     (Summary::Or, "bitor_agg", &["bit_or_agg"]),
@@ -67,7 +74,12 @@ pub(crate) fn functions() -> impl Iterator<Item = AggregateUDF> {
 
 /// Whether the aggregate `name` takes a `VARIANT` as it is.
 pub(crate) fn takes_values(name: &str) -> bool {
-    ["approx_count_distinct", "approx_top_k"].contains(&name)
+    [
+        "approx_count_distinct",
+        "approx_top_k",
+        "approx_percentile_combine",
+    ]
+    .contains(&name)
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -114,6 +126,12 @@ impl Function {
         }
         let fits = match self.summary {
             Summary::Distinct | Summary::Top => true,
+            Summary::Combine => {
+                if matches!(Semi::of(&types[0]), Some(Semi::Object | Semi::Variant)) {
+                    return Ok(());
+                }
+                false
+            }
             _ => bitwise::is_number(&types[0]),
         };
         if fits {
@@ -121,7 +139,7 @@ impl Function {
         }
         // This error has the statement planned again, with the `VARIANT` read
         // as what the function takes (`variant::plan_again`).
-        if Semi::of(&types[0]) == Some(Semi::Variant) {
+        if self.summary != Summary::Combine && Semi::of(&types[0]) == Some(Semi::Variant) {
             return plan_err!("{name} reads {:?}", types[0]);
         }
         let types: Vec<_> = types
@@ -157,7 +175,7 @@ impl AggregateUDFImpl for Function {
             return Ok(types);
         };
         match self.summary {
-            Summary::Percentile => {
+            Summary::Percentile | Summary::Accumulate => {
                 if bitwise::is_number(first) {
                     *first = DataType::Float64;
                 }
@@ -180,6 +198,7 @@ impl AggregateUDFImpl for Function {
             Summary::Distinct => DataType::Decimal128(18, 0),
             Summary::Percentile | Summary::Skew => DataType::Float64,
             Summary::Top => Semi::Array.data_type(),
+            Summary::Accumulate | Summary::Combine => Semi::Object.data_type(),
             Summary::And | Summary::Or | Summary::Xor => {
                 DataType::Decimal128(bitwise::counted(&types[0], None, false).clamp(2, 38), 0)
             }
@@ -212,11 +231,17 @@ impl AggregateUDFImpl for Function {
                     number = most as f64;
                 }
             }
+            // Two states that are alike would count once.
+            Summary::Combine if args.is_distinct => {
+                let what = "APPROX_PERCENTILE_COMBINE(DISTINCT …)";
+                return Err(crate::int_args::sf(SfError::not_supported(what)));
+            }
             _ => {}
         }
         // One argument is read, or all of them as one text.
         let ty = match self.summary {
             Summary::Distinct => DataType::Utf8,
+            Summary::Combine => DataType::Float64,
             _ => types[0].clone(),
         };
         Ok(Box::new(Group {
@@ -232,18 +257,23 @@ impl AggregateUDFImpl for Function {
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
         let ty = match self.summary {
             Summary::Distinct => DataType::Utf8,
+            Summary::Combine => DataType::Float64,
             _ => args.input_fields[0].data_type().clone(),
         };
         Ok(vec![state_field(args.name, &ty)])
     }
 
     fn is_nullable(&self) -> bool {
-        !matches!(self.summary, Summary::Distinct | Summary::Top)
+        !matches!(
+            self.summary,
+            Summary::Distinct | Summary::Accumulate | Summary::Combine | Summary::Top
+        )
     }
 
     fn default_value(&self, ty: &DataType) -> Result<ScalarValue> {
         Ok(match self.summary {
             Summary::Distinct => ScalarValue::Decimal128(Some(0), 18, 0),
+            Summary::Accumulate | Summary::Combine => percentile_state::state(&[])?,
             _ => ScalarValue::try_from(ty)?,
         })
     }
@@ -266,12 +296,17 @@ fn percentile_of(expr: Option<&Arc<dyn PhysicalExpr>>) -> Result<f64> {
         let reason = "Percentile must be a constant numberic value between 0 and 1 inclusive.";
         return Err(invalid(&written, name, 2, reason));
     };
+    fraction(&value, name)
+}
+
+/// `value` as the percentile that `function` is asked for: from 0 to 1.
+pub(crate) fn fraction(value: &ScalarValue, function: &str) -> Result<f64> {
     let number = !matches!(value, ScalarValue::Boolean(_));
     let cast = value.cast_to(&DataType::Float64).ok().filter(|_| number);
     let Some(ScalarValue::Float64(Some(value))) = cast else {
         return Err(invalid(
             "null",
-            name,
+            function,
             2,
             "Percentile must be a numeric value.",
         ));
@@ -280,8 +315,30 @@ fn percentile_of(expr: Option<&Arc<dyn PhysicalExpr>>) -> Result<f64> {
         Ok(value)
     } else {
         let reason = "Percentile must be between 0 and 1 inclusive.";
-        Err(invalid(&value.to_string(), name, 2, reason))
+        Err(invalid(&value.to_string(), function, 2, reason))
     }
+}
+
+/// The value at the percentile `at` of `values`, between two of them as
+/// `PERCENTILE_CONT`.
+pub(crate) fn between(values: &[f64], at: f64) -> Option<f64> {
+    let mut values = values.to_vec();
+    values.sort_by(f64::total_cmp);
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    #[allow(clippy::cast_sign_loss)]
+    values.len().checked_sub(1).map(|last| {
+        let position = at * last as f64;
+        let below = (position.floor() as usize).min(last);
+        let (low, high) = (values[below], values[(below + 1).min(last)]);
+        let part = position - position.floor();
+        // Two infinities have no difference.
+        #[allow(clippy::float_cmp)]
+        if part == 0.0 || low == high {
+            low
+        } else {
+            low + (high - low) * part
+        }
+    })
 }
 
 /// How many values `APPROX_TOP_K` is asked for.
@@ -376,6 +433,17 @@ impl Group {
             }
             return Ok(values);
         }
+        if self.summary == Summary::Combine {
+            let Some(states) = first.as_struct_opt() else {
+                return Ok(values);
+            };
+            let texts = states.column(0).as_string::<i32>();
+            for row in (0..first.len()).filter(|row| first.is_valid(*row)) {
+                let found = percentile_state::values(texts.value(row))?;
+                values.extend(found.into_iter().map(|v| ScalarValue::Float64(Some(v))));
+            }
+            return Ok(values);
+        }
         for row in 0..first.len() {
             if first.is_valid(row) {
                 values.push(one_zero(ScalarValue::try_from_array(first, row)?));
@@ -428,7 +496,8 @@ impl Group {
         Ok(ScalarValue::Decimal128(joined, precision, 0))
     }
 
-    fn percentile(&self) -> Result<ScalarValue> {
+    /// The values as floats in order, for a percentile of them.
+    fn ranked(&self) -> Result<Vec<f64>> {
         let values = self.floats()?;
         // Snowflake fails on a NaN written as text and answers oddly for one that
         // is a number: refuse it rather than guess.
@@ -436,22 +505,7 @@ impl Group {
             let what = "APPROX_PERCENTILE of NaN";
             return Err(crate::int_args::sf(SfError::not_supported(what)));
         }
-        #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-        #[allow(clippy::cast_sign_loss)]
-        let found = values.len().checked_sub(1).map(|last| {
-            let position = self.number * last as f64;
-            let below = (position.floor() as usize).min(last);
-            let (low, high) = (values[below], values[(below + 1).min(last)]);
-            let part = position - position.floor();
-            // Two infinities have no difference.
-            #[allow(clippy::float_cmp)]
-            if part == 0.0 || low == high {
-                low
-            } else {
-                low + (high - low) * part
-            }
-        });
-        Ok(ScalarValue::Float64(found))
+        Ok(values)
     }
 
     /// Each value's distance from the mean, all in one unit, and for numbers of
@@ -666,7 +720,8 @@ impl Accumulator for Group {
                 let count = i128::try_from(keys.len()).unwrap_or(i128::MAX);
                 Ok(ScalarValue::Decimal128(Some(count), 18, 0))
             }
-            Summary::Percentile => self.percentile(),
+            Summary::Percentile => Ok(ScalarValue::Float64(between(&self.ranked()?, self.number))),
+            Summary::Accumulate | Summary::Combine => percentile_state::state(&self.ranked()?),
             Summary::Top => self.top(),
             Summary::And | Summary::Or | Summary::Xor => self.bits(),
             Summary::Skew | Summary::Kurtosis => self.shape(),
