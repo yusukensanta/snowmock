@@ -12,6 +12,9 @@
 //! SELECT … FROM h t WHERE … ORDER BY …
 //! ```
 //!
+//! Each hierarchy of a statement has its own names. Those of the branches of a
+//! set operation have their `WITH` queries in the query of that operation.
+//!
 //! An `ORDER BY` of more than the result's names sorts a query around the last
 //! one, which so reads the result only.
 //!
@@ -46,7 +49,7 @@ const LEVEL: &str = "LEVEL";
 const LEVEL_COLUMN: &str = "\u{1d}LEVEL";
 const PATH_COLUMN: &str = "\u{1d}PATH";
 /// The names of the recursion and of the rows before, in its step.
-pub(crate) const RECURSION: &str = "__SNOWMOCK_HIERARCHY";
+const RECURSION: &str = "__SNOWMOCK_HIERARCHY";
 const PARENT: &str = "__SNOWMOCK_PRIOR";
 /// The recursion's name when the SELECT list has an aggregate: the names of the
 /// result may repeat then, which `unnamed.rs` refuses for the other name.
@@ -78,16 +81,17 @@ pub(crate) fn rewrite(statement: &mut Statement, sql: &str) -> SfResult<()> {
     rewrite.error.map_or(Ok(()), Err)
 }
 
-/// Finds a query with `CONNECT BY`.
+/// Finds a SELECT with `CONNECT BY`.
 struct Hierarchies;
 
 impl sqlparser::ast::Visitor for Hierarchies {
     type Break = ();
 
-    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-        match &*query.body {
-            SetExpr::Select(select) if !select.connect_by.is_empty() => ControlFlow::Break(()),
-            _ => ControlFlow::Continue(()),
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+        if select.connect_by.is_empty() {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
         }
     }
 }
@@ -102,19 +106,132 @@ impl VisitorMut for Rewrite<'_> {
     type Break = ();
 
     fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
-        let SetExpr::Select(select) = &*query.body else {
-            return ControlFlow::Continue(());
+        let done = match &*query.body {
+            SetExpr::Select(select) if !select.connect_by.is_empty() => self.hierarchy(query),
+            SetExpr::SetOperation { .. } => self.branches(query),
+            _ => Ok(()),
         };
-        if select.connect_by.is_empty() {
-            return ControlFlow::Continue(());
-        }
-        self.count += 1;
-        match hierarchy(query, self.count, self.source.as_ref()) {
+        match done {
             Ok(()) => ControlFlow::Continue(()),
             Err(error) => {
                 self.error = Some(error);
                 ControlFlow::Break(())
             }
+        }
+    }
+}
+
+impl Rewrite<'_> {
+    fn hierarchy(&mut self, query: &mut Query) -> SfResult<()> {
+        self.count += 1;
+        hierarchy(query, self.count, self.source.as_ref())
+    }
+
+    /// The hierarchies of the branches of a set operation. A branch in
+    /// parentheses is a query, which has been seen.
+    fn branches(&mut self, query: &mut Query) -> SfResult<()> {
+        if !has_branch(&query.body) {
+            return Ok(());
+        }
+        // The body is taken out, so that a branch's copy of the query is
+        // without the other branches.
+        let empty = Box::new(SetExpr::Select(Box::new(part_of_nothing()?)));
+        let mut body = std::mem::replace(&mut query.body, empty);
+        let mut ctes = Vec::new();
+        let done = self.branch(&mut body, query, &mut ctes);
+        query.body = body;
+        done?;
+        add_ctes(query, ctes);
+        Ok(())
+    }
+
+    fn branch(&mut self, body: &mut SetExpr, of: &Query, ctes: &mut Vec<Cte>) -> SfResult<()> {
+        match body {
+            SetExpr::SetOperation { left, right, .. } => {
+                self.branch(left, of, ctes)?;
+                self.branch(right, of, ctes)
+            }
+            SetExpr::Select(select) if !select.connect_by.is_empty() => {
+                let mut alone = of.clone();
+                alone.with = None;
+                alone.order_by = None;
+                alone.limit_clause = None;
+                alone.fetch = None;
+                *alone.body = SetExpr::Select(select.clone());
+                self.hierarchy(&mut alone)?;
+                ctes.extend(alone.with.into_iter().flat_map(|with| with.cte_tables));
+                *body = *alone.body;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Whether a branch of `body`, not one in parentheses, has `CONNECT BY`.
+fn has_branch(body: &SetExpr) -> bool {
+    match body {
+        SetExpr::Select(select) => !select.connect_by.is_empty(),
+        SetExpr::SetOperation { left, right, .. } => has_branch(left) || has_branch(right),
+        _ => false,
+    }
+}
+
+/// A SELECT that stands where one is taken out.
+fn part_of_nothing() -> SfResult<Select> {
+    let mut statements = limits::parse("SELECT 1")?;
+    let Some(Statement::Query(query)) = statements.pop() else {
+        return Err(SfError::internal("no SELECT"));
+    };
+    match *query.body {
+        SetExpr::Select(select) => Ok(*select),
+        _ => Err(SfError::internal("no SELECT")),
+    }
+}
+
+/// Adds `ctes`, recursions among them, to the `WITH` of `query`.
+fn add_ctes(query: &mut Query, ctes: Vec<Cte>) {
+    match &mut query.with {
+        Some(with) => {
+            with.recursive = true;
+            with.cte_tables.extend(ctes);
+        }
+        None => {
+            query.with = Some(With {
+                with_token: sqlparser::ast::helpers::attached_token::AttachedToken::empty(),
+                recursive: true,
+                cte_tables: ctes,
+            });
+        }
+    }
+}
+
+/// Whether `name` is that of a recursion whose result's names mustn't repeat.
+pub(crate) fn is_recursion(name: &str) -> bool {
+    name.strip_prefix(RECURSION).is_some_and(|rest| {
+        rest.is_empty()
+            || rest
+                .strip_prefix('_')
+                .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+/// Finds a query that was rewritten as a hierarchy.
+struct Rewritten;
+
+impl sqlparser::ast::Visitor for Rewritten {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        let recursion = query.with.iter().any(|with| {
+            with.cte_tables
+                .iter()
+                .any(|cte| cte.alias.name.value.starts_with(RECURSION))
+        });
+        if recursion {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
         }
     }
 }
@@ -257,7 +374,7 @@ impl sqlparser::ast::Visitor for Cuts {
 /// The `WITH` query that reads `factor`. The recursion reads it twice, so what
 /// has other values each time is refused as in any `WITH` query
 /// ([`crate::computed_once`]), also inside a view.
-fn read_once(factor: TableFactor) -> SfResult<Cte> {
+fn read_once(name: &str, factor: TableFactor) -> SfResult<Cte> {
     let mut statements = limits::parse("SELECT * FROM t")?;
     let Some(Statement::Query(mut query)) = statements.pop() else {
         return Err(SfError::internal("no SELECT"));
@@ -269,7 +386,7 @@ fn read_once(factor: TableFactor) -> SfResult<Cte> {
         relation: factor,
         joins: Vec::new(),
     }];
-    Ok(cte(SOURCE, *query))
+    Ok(cte(name, *query))
 }
 
 /// The `WITH` query `name AS (query)`.
@@ -319,6 +436,8 @@ struct Condition {
 /// the same ones give the same result.
 const FUNCTIONS: &[&str] = &[
     "ABS",
+    "ASCII",
+    "CHR",
     "CEIL",
     "CHARINDEX",
     "COALESCE",
@@ -410,14 +529,18 @@ fn arguments(function: &mut Function) -> Option<Vec<&mut Expr>> {
 /// value each time.
 struct Qualify<'a> {
     table: &'a str,
+    /// The name of the `WITH` query of the rows of the `FROM`, which those of
+    /// the subqueries begin with.
+    source: &'a str,
     keys: Vec<Ident>,
     subqueries: Vec<Cte>,
 }
 
 impl<'a> Qualify<'a> {
-    fn new(table: &'a str) -> Self {
+    fn new(table: &'a str, source: &'a str) -> Self {
         Self {
             table,
+            source,
             keys: Vec::new(),
             subqueries: Vec::new(),
         }
@@ -518,7 +641,7 @@ impl<'a> Qualify<'a> {
                 "with LIMIT, TOP, FETCH or SAMPLE in a subquery of its condition",
             ));
         }
-        let name = format!("{SOURCE}{}", self.subqueries.len());
+        let name = format!("{}.{}", self.source, self.subqueries.len());
         let mut statements = limits::parse("SELECT * FROM t")?;
         let Some(Statement::Query(mut read)) = statements.pop() else {
             return Err(SfError::internal("no SELECT"));
@@ -593,12 +716,12 @@ fn and(exprs: impl IntoIterator<Item = Expr>) -> Option<Expr> {
         })
 }
 
-fn condition(exprs: &[Expr], table: &str) -> SfResult<Condition> {
+fn condition(exprs: &[Expr], table: &str, source: &str) -> SfResult<Condition> {
     if !exprs.iter().any(has_prior) {
         return Err(no_prior());
     }
     let child = exprs.iter().find_map(|expr| child_column(expr, table));
-    let mut qualify = Qualify::new(table);
+    let mut qualify = Qualify::new(table, source);
     let mut all = Vec::new();
     for expr in exprs {
         if reads_level(expr) {
@@ -724,7 +847,8 @@ fn is_path(function: &Function) -> bool {
 
 /// Whether `expr`, a separator, has the same value each time for a row.
 fn steady(expr: &Expr, table: &str) -> bool {
-    let mut qualify = Qualify::new(table);
+    // A separator has no subquery, so no name is taken.
+    let mut qualify = Qualify::new(table, SOURCE);
     let mut expr = expr.clone();
     // `LEVEL` here is a column of the table, as in the value.
     let _ = crate::walk::visit_expressions_mut(&mut expr, |e| {
@@ -1197,17 +1321,11 @@ fn part(
     from: TableWithJoins,
     selection: Option<Expr>,
 ) -> SfResult<Select> {
-    let mut statements = limits::parse("SELECT 1")?;
-    let Some(Statement::Query(query)) = statements.pop() else {
-        return Err(SfError::internal("no SELECT"));
-    };
-    let SetExpr::Select(mut select) = *query.body else {
-        return Err(SfError::internal("no SELECT"));
-    };
+    let mut select = part_of_nothing()?;
     select.projection = projection;
     select.from = vec![from];
     select.selection = selection;
-    Ok(*select)
+    Ok(select)
 }
 
 /// `join` of the step: the rows before with the table's.
@@ -1359,7 +1477,7 @@ fn source(table: &Table, carried: &Carried) -> SfResult<TableFactor> {
 }
 
 /// The conditions of `START WITH` and `CONNECT BY`.
-fn clauses(select: &Select, table: &Table) -> SfResult<(Option<Expr>, Condition)> {
+fn clauses(select: &Select, table: &Table, source: &str) -> SfResult<(Option<Expr>, Condition)> {
     let mut start = None;
     let mut found = None;
     for clause in &select.connect_by {
@@ -1371,7 +1489,7 @@ fn clauses(select: &Select, table: &Table) -> SfResult<(Option<Expr>, Condition)
                 nocycle: false,
                 relationships: exprs,
                 ..
-            } if found.is_none() => found = Some(condition(exprs, &table.alias)?),
+            } if found.is_none() => found = Some(condition(exprs, &table.alias, source)?),
             ConnectByKind::ConnectBy { nocycle: true, .. } => {
                 return Err(syntax("CONNECT BY has no NOCYCLE"));
             }
@@ -1425,15 +1543,27 @@ fn hierarchy(query: &mut Query, number: usize, source: Option<&Source>) -> SfRes
         return Ok(());
     };
     let select = select.clone();
-    if number > 1 {
-        return Err(unsupported("more than once in a statement"));
+    // Snowflake fails a hierarchy in a condition of another (recorded
+    // 2026-12-28).
+    let mut rest = select.clone();
+    rest.from.clear();
+    if crate::walk::Visit::visit(&*rest, &mut Rewritten).is_break() {
+        return Err(unsupported(
+            "with another one in its SELECT list or conditions",
+        ));
     }
+    // Each hierarchy of a statement has its own names.
+    let suffix = match number {
+        1 => String::new(),
+        n => format!("_{n}"),
+    };
+    let source_name = format!("{SOURCE}{suffix}");
     let (factor, alias) = source_of(&select)?;
     let table = Table {
-        factor: named(SOURCE, &alias)?,
+        factor: named(&source_name, &alias)?,
         alias,
     };
-    let (start, condition) = clauses(&select, &table)?;
+    let (start, condition) = clauses(&select, &table, &source_name)?;
     if !matches!(&select.group_by, GroupByExpr::Expressions(e, m) if e.is_empty() && m.is_empty())
         || select.having.is_some()
         || select.qualify.is_some()
@@ -1450,10 +1580,11 @@ fn hierarchy(query: &mut Query, number: usize, source: Option<&Source>) -> SfRes
         return Err(unsupported("with a hierarchy function in a condition"));
     }
     let name = if check_calls(&select.projection, &table, condition.child.as_ref())? {
-        AGGREGATED
+        format!("{AGGREGATED}{suffix}")
     } else {
-        RECURSION
+        format!("{RECURSION}{suffix}")
     };
+    let name = name.as_str();
     // The names of items without one are their texts as written.
     let texts = source.and_then(|source| source.items(&select));
     let mut carried = Carried::default();
@@ -1488,25 +1619,13 @@ fn hierarchy(query: &mut Query, number: usize, source: Option<&Source>) -> SfRes
         relation: named(name, &table.alias)?,
         joins: Vec::new(),
     }];
-    let mut ctes = vec![read_once(factor)?];
+    let mut ctes = vec![read_once(&source_name, factor)?];
     ctes.extend(subqueries);
     ctes.push(cte(name, recursion));
     if sorted_around {
         body = Box::new(around(*body)?);
     }
     *query.body = SetExpr::Select(body);
-    match &mut query.with {
-        Some(with) => {
-            with.recursive = true;
-            with.cte_tables.extend(ctes);
-        }
-        None => {
-            query.with = Some(With {
-                with_token: sqlparser::ast::helpers::attached_token::AttachedToken::empty(),
-                recursive: true,
-                cte_tables: ctes,
-            });
-        }
-    }
+    add_ctes(query, ctes);
     Ok(())
 }

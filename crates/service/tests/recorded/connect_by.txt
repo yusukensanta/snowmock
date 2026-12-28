@@ -489,7 +489,6 @@ snowmock: ERR 979 42601 SQL compilation error:
 > select id from ~t as t start with id = 1 connect by nocycle parent = prior id union all select 1
 ERR 1003 42000 SQL compilation error:
 syntax error line 1 at position 59 unexpected 'parent'.
-snowmock: ERR SNOWMOCK-0001
 
 > select * replace (max(id) as id) from ~t as t start with id = 1 connect by parent = prior id
 ERR 979 42601 SQL compilation error:
@@ -599,13 +598,11 @@ snowmock: ERR SNOWMOCK-0001
 [{"ID":4,"R":"c"},{"ID":1,"R":"root"},{"ID":3,"R":"b"},{"ID":2,"R":"a"},{"ID":5,"R":"d"},{"ID":6,"R":"e"}]
 snowmock: ERR SNOWMOCK-0001
 
-> select id, level from ~t start with id = 1 connect by parent = prior id union all select id, level * 10 from ~t start with id = 2 connect by parent = prior id
-[{"ID":1,"LEVEL":1},{"ID":3,"LEVEL":2},{"ID":2,"LEVEL":2},{"ID":5,"LEVEL":3},{"ID":4,"LEVEL":3},{"ID":6,"LEVEL":3},{"ID":2,"LEVEL":10},{"ID":4,"LEVEL":20},{"ID":6,"LEVEL":20}]
-snowmock: ERR SNOWMOCK-0001
+> select id, level from ~t start with id = 1 connect by parent = prior id union all select id, level * 10 from ~t start with id = 2 connect by parent = prior id order by 2, 1
+[{"ID":1,"LEVEL":1},{"ID":2,"LEVEL":2},{"ID":3,"LEVEL":2},{"ID":4,"LEVEL":3},{"ID":5,"LEVEL":3},{"ID":6,"LEVEL":3},{"ID":2,"LEVEL":10},{"ID":4,"LEVEL":20},{"ID":6,"LEVEL":20}]
 
-> select a.id, a.level l, b.l m from (select id, level from ~t start with id = 1 connect by parent = prior id) a join (select id, level l from ~t start with id = 2 connect by parent = prior id) b on a.id = b.id
+> select a.id, a.level l, b.l m from (select id, level from ~t start with id = 1 connect by parent = prior id) a join (select id, level l from ~t start with id = 2 connect by parent = prior id) b on a.id = b.id order by 1
 [{"ID":2,"L":2,"M":1},{"ID":4,"L":3,"M":2},{"ID":6,"L":3,"M":2}]
-snowmock: ERR SNOWMOCK-0001
 
 > select h.id, g.tag, level from ~t h join ~g g on g.id = h.id start with h.id = 1 connect by h.parent = prior h.id
 [{"ID":1,"LEVEL":1,"TAG":"x"},{"ID":3,"LEVEL":2,"TAG":"z"},{"ID":2,"LEVEL":2,"TAG":"y"},{"ID":4,"LEVEL":3,"TAG":"w"},{"ID":4,"LEVEL":3,"TAG":"v"}]
@@ -819,3 +816,72 @@ invalid identifier 'LEVEL'
 > select * from ~t start with id = 1 connect by parent = prior id order by level
 ERR 904 42000 SQL compilation error: error line 1 at position 0
 invalid identifier 'LEVEL'
+
+> select id, level l from ~t start with id = 2 connect by parent = prior id union select id, level from ~t start with id = 2 connect by parent = prior id order by id
+[{"ID":2,"L":1},{"ID":4,"L":2},{"ID":6,"L":2}]
+
+> select * from ~t start with id = 2 connect by parent = prior id union all select * from ~t start with id = 3 connect by parent = prior id order by id
+[{"ID":2,"NAME":"a","PARENT":1},{"ID":3,"NAME":"b","PARENT":1},{"ID":4,"NAME":"c","PARENT":2},{"ID":5,"NAME":"d","PARENT":3},{"ID":6,"NAME":"e","PARENT":2}]
+
+> select id, id from ~t start with id = 3 connect by parent = prior id union all select 1, 2
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> select 1 a, 2 b union all select id, id from ~t start with id = 3 connect by parent = prior id order by 1, 2
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> select id, level l from ~t start with id = 3 connect by parent = prior id union all select id, name from ~t where id = 1 order by level
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'LEVEL'
+
+> (select id from ~t start with id = 2 connect by parent = prior id) except (select id from ~t start with id = 4 connect by parent = prior id) order by 1
+[{"ID":2},{"ID":6}]
+
+> select id, level from (select id, parent from ~t start with id = 2 connect by parent = prior id) start with id = 2 connect by parent = prior id order by 1
+[{"ID":2,"LEVEL":1},{"ID":4,"LEVEL":2},{"ID":6,"LEVEL":2}]
+
+> select id, (select max(level) from (select level from ~t start with id = 1 connect by parent = prior id)) m from ~g where id in (select id from ~t start with id = 2 connect by parent = prior id) order by 1
+[{"ID":2,"M":3},{"ID":4,"M":3},{"ID":4,"M":3}]
+
+> with a as (select id, level l from ~t start with id = 1 connect by parent = prior id), b as (select id, level l from ~t start with id = 2 connect by parent = prior id) select a.id, a.l, b.l m from a join b on a.id = b.id order by 1
+[{"ID":2,"L":2,"M":1},{"ID":4,"L":3,"M":2},{"ID":6,"L":3,"M":2}]
+
+> with w as (select id, level l from ~t start with id = 3 connect by parent = prior id union all select id, level from ~t start with id = 2 connect by parent = prior id order by 1 limit 3) select * from w order by 1
+[{"ID":2,"L":1},{"ID":3,"L":1},{"ID":4,"L":2}]
+
+> select id, count(*) over () c from ~t where id = 1 union all select max(id), min(id) from ~t start with id = 3 connect by parent = prior id order by 1
+[{"C":1,"ID":1},{"C":3,"ID":5}]
+
+> with s as (select id from ~t start with id = 3 connect by parent = prior id) select id, level from ~t start with id in (select id from s) connect by parent = prior id order by 1, 2
+[{"ID":3,"LEVEL":1},{"ID":5,"LEVEL":1},{"ID":5,"LEVEL":2}]
+
+> with s as (select id, parent from ~t start with id = 2 connect by parent = prior id) select id, level from s start with id = 2 connect by parent = prior id order by 1, 2
+[{"ID":2,"LEVEL":1},{"ID":4,"LEVEL":2},{"ID":6,"LEVEL":2}]
+
+> select id, level from ~t start with id in (select id from ~t start with id = 3 connect by parent = prior id) connect by parent = prior id order by 1, 2
+ERR 1109 42601 PRIOR keyword is missing in Connect By statement.
+snowmock: ERR SNOWMOCK-0001
+
+> select id, level from ~t where id in (select id from ~t start with id = 2 connect by parent = prior id) start with id = 1 connect by parent = prior id order by 1
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+snowmock: ERR SNOWMOCK-0001
+
+> select id, sys_connect_by_path(name, chr(47)) p, connect_by_root name r from ~t start with id = 3 connect by parent = prior id union all select id, sys_connect_by_path(name, chr(45)), connect_by_root name from ~t start with id = 2 connect by parent = prior id order by 1
+[{"ID":2,"P":"-a","R":"a"},{"ID":3,"P":"/b","R":"b"},{"ID":4,"P":"-a-c","R":"a"},{"ID":5,"P":"/b/d","R":"b"},{"ID":6,"P":"-a-e","R":"a"}]
+
+> select max(id) a, min(id) a from ~t start with id = 3 connect by parent = prior id union all select id, id + 1 from ~t start with id = 5 connect by parent = prior id order by 1
+[{"A":3,"A":5},{"A":5,"A":6}]
+
+> select *, level from ~t start with id = 3 connect by parent = prior id union all select *, level from ~t start with id = 5 connect by parent = prior id order by 1, 4
+[{"ID":3,"LEVEL":1,"NAME":"b","PARENT":1},{"ID":5,"LEVEL":1,"NAME":"d","PARENT":3},{"ID":5,"LEVEL":2,"NAME":"d","PARENT":3}]
+
+> (select id from ~t start with id = 3 connect by parent = prior id order by id desc limit 1) union all (select id from ~t start with id = 6 connect by parent = prior id) order by 1
+[{"ID":5},{"ID":6}]
+
+> create or replace view ~uv as select id, level l from ~t start with id = 3 connect by parent = prior id union all select id, level from ~t start with id = 2 connect by parent = prior id
+ok
+
+> select * from ~uv order by 1, 2
+[{"ID":2,"L":1},{"ID":3,"L":1},{"ID":4,"L":2},{"ID":5,"L":2},{"ID":6,"L":2}]
