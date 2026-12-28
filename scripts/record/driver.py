@@ -418,6 +418,29 @@ def staged_binds(rec: Recorder) -> None:
         ],
     )
     run("SELECT id, TO_VARCHAR(t, 'HH24:MI:SS.FF9'), b::VARCHAR FROM sb_more ORDER BY id")
+    staged_epoch(run)
+
+
+def staged_epoch(run: Callable[..., None]) -> None:
+    """Dates and the three timestamp types near 1970 from a bind stage, where
+    the driver writes a number that could be read as seconds (#1015)."""
+    days = [dt.date(1969, 12, 31), dt.date(1970, 1, 1), dt.date(1970, 1, 2), dt.date(1970, 6, 1), dt.date(2001, 9, 9)]
+    rows: list[tuple[Any, ...]] = []
+    for i, day in enumerate(days):
+        # The last second of the first day, midnight of the others.
+        clock = dt.time(23, 59, 59) if day.year == 1969 else dt.time(0, 0)
+        wall = dt.datetime.combine(day, clock)
+        instant = wall.replace(tzinfo=dt.UTC)
+        rows.append((i, day, ("TIMESTAMP_NTZ", wall), ("TIMESTAMP_LTZ", instant), ("TIMESTAMP_TZ", instant)))
+    # A None in each column.
+    rows.append((len(days), None, ("TIMESTAMP_NTZ", None), ("TIMESTAMP_LTZ", None), ("TIMESTAMP_TZ", None)))
+    run("CREATE TABLE sb_epoch (id INT, d DATE, ntz TIMESTAMP_NTZ, ltz TIMESTAMP_LTZ, tz TIMESTAMP_TZ)")
+    run("INSERT INTO sb_epoch VALUES (?, ?, ?, ?, ?)", many=rows)
+    run(
+        "SELECT id, TO_VARCHAR(d, 'YYYY-MM-DD'), TO_VARCHAR(ntz, 'YYYY-MM-DD HH24:MI:SS.FF9'), "
+        "TO_VARCHAR(ltz, 'YYYY-MM-DD HH24:MI:SS.FF9 TZHTZM'), "
+        "TO_VARCHAR(tz, 'YYYY-MM-DD HH24:MI:SS.FF9 TZHTZM') FROM sb_epoch ORDER BY id"
+    )
 
 
 def grants(rec: Recorder, db: str, first: str) -> None:
