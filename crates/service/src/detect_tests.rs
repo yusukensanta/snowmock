@@ -696,6 +696,15 @@ fn unions_in_unions_get_the_highest_timestamp() {
         );
         assert_eq!(rows(&s, &sql).unwrap(), want, "{sql}");
     }
+    // The outer one has the digits of the timestamp in the inner one.
+    let sql = "select x::varchar, date_part(nanosecond, x) from (select * from \
+               (select '2024-07-02'::date x union all (select dateadd(ns, 5, z) from t \
+               union select '2024-07-02'::date)) union select '2024-07-02'::date)";
+    let want = [
+        "2024-07-02 00:00:00.000 -0700|0",
+        "2024-07-03 05:00:00.000 Z|5",
+    ];
+    assert_eq!(rows(&s, sql).unwrap(), want);
     // The second one can't be converted in the text, but nothing computes with it.
     let sql = "with recursive a(x) as (select '2024-07-02'::date d union all select n from t), \
                b(y) as (select '2024-07-02'::date d union all select z from t) \
