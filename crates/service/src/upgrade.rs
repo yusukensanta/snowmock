@@ -57,8 +57,10 @@ pub(crate) fn routines(store: &dyn MetadataStore, now: Timestamp) -> SfResult<()
     Ok(())
 }
 
-/// Secrets of stages that v0.18.0 and earlier kept (ADR 0017): `ENCRYPTION` of
-/// a stage, and the clauses in any text of any object. A procedure or a function
+/// Secrets that older versions kept: v0.18.0 and earlier those of stages (ADR
+/// 0017), that is `ENCRYPTION` of a stage and the clauses in any text of any
+/// object, and v0.19.0 and earlier the `API_KEY` of an API integration (#1174).
+/// A procedure or a function
 /// keeps its body in a property, a task or a pipe its statement in the
 /// definition.
 pub(crate) fn secrets(store: &dyn MetadataStore) -> SfResult<()> {
@@ -73,7 +75,9 @@ pub(crate) fn secrets(store: &dyn MetadataStore) -> SfResult<()> {
         };
         let mut changed = false;
         for (key, value) in properties.iter_mut() {
-            let kept = if key == "ENCRYPTION" {
+            let kept = if key == "API_KEY" {
+                Some("********".to_string()).filter(|kept| kept != value)
+            } else if key == "ENCRYPTION" {
                 redact_encryption(value)
             } else {
                 Some(masked(value)).filter(|kept| kept != value)

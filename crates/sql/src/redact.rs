@@ -132,7 +132,14 @@ fn apply(sql: &str, everywhere: bool) -> Cow<'_, str> {
             .any(|w| w.eq_ignore_ascii_case(word.as_bytes()))
     };
     // Each key of `is_secret` holds one of the words that only a log looks for.
-    let for_log = ["password", "secret", "token", "private_key", "passphrase"];
+    let for_log = [
+        "password",
+        "secret",
+        "token",
+        "private_key",
+        "passphrase",
+        "api_key",
+    ];
     if !(has("credentials") || has("encryption") || everywhere && for_log.into_iter().any(has)) {
         return Cow::Borrowed(sql);
     }
