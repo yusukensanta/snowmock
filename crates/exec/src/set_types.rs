@@ -83,6 +83,7 @@ impl<'a> SetTypes<'a> {
                 let unconverted = |c: &BranchColumn| BranchColumn {
                     name: c.name.clone(),
                     call: None,
+                    missing: c.missing,
                 };
                 columns.iter().map(unconverted).collect()
             });

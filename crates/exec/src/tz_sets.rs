@@ -39,6 +39,8 @@ pub(crate) fn mistyped(plan: &LogicalPlan) -> Result<Vec<Mistyped>> {
         branches(&node, operator, &mut all);
         let scales = scales(&all)?;
         if let Some(first) = all.first() {
+            let mark = marked(first);
+            let written = mark.map(|(_, columns)| columns);
             let columns = first.schema().fields().iter().enumerate();
             let columns = columns.map(|(at, field)| {
                 let scale = scales.as_ref().and_then(|scales| *scales.get(at)?);
@@ -65,11 +67,12 @@ pub(crate) fn mistyped(plan: &LogicalPlan) -> Result<Vec<Mistyped>> {
                 BranchColumn {
                     name: field.name().clone(),
                     call,
+                    missing: written.is_some_and(|written| at >= written),
                 }
             });
             let columns: Vec<_> = columns.collect();
             if columns.iter().any(|c| c.call.is_some()) {
-                found.push((marked(first), columns));
+                found.push((mark.map(|(number, _)| number), columns));
             }
         }
         Ok(Transformed::no(node))
@@ -82,28 +85,33 @@ pub(crate) type Mistyped = (Option<usize>, Vec<BranchColumn>);
 
 /// The number of the chain whose first branch `plan` is, as the text marks it:
 /// the branch is the wrapper's `SELECT` itself. A mark further in is another
-/// chain's.
-fn marked(plan: &LogicalPlan) -> Option<usize> {
+/// chain's. With it, how many columns the branch has in the text.
+fn marked(plan: &LogicalPlan) -> Option<(usize, usize)> {
+    let columns = plan.schema().fields().len();
     match plan {
         LogicalPlan::Projection(projection) => match projection.input.as_ref() {
             LogicalPlan::SubqueryAlias(alias) => alias
                 .alias
                 .table()
                 .strip_prefix(snowmock_sql::FIRST_BRANCH)
-                .and_then(|number| number.parse().ok()),
-            // The planner names the columns of a `WITH RECURSIVE` table so.
-            LogicalPlan::Projection(_) => marked(&projection.input),
+                .and_then(|number| Some((number.parse().ok()?, columns))),
+            // The planner names the columns of a `WITH RECURSIVE` table so, and puts those
+            // of a `UNION BY NAME` in order, also over the same chain before a branch.
+            LogicalPlan::Projection(_) | LogicalPlan::Union(_) | LogicalPlan::Distinct(_) => {
+                marked(&projection.input)
+            }
             _ => None,
         },
         LogicalPlan::SubqueryAlias(alias) => {
             match alias.alias.table().strip_prefix(snowmock_sql::FIRST_BRANCH) {
                 // A wrapper's `SELECT *` can leave no node of its own.
-                Some(number) => number.parse().ok(),
+                Some(number) => Some((number.parse().ok()?, columns)),
                 // The planner tells the two sides of a join apart so.
                 None => marked(&alias.input),
             }
         }
         LogicalPlan::Distinct(Distinct::All(input)) => marked(input),
+        LogicalPlan::Union(union) => marked(union.inputs.first()?),
         _ => None,
     }
 }

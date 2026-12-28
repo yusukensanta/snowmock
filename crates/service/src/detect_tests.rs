@@ -812,6 +812,23 @@ fn what_computes_with_a_set_operation_can_be_around_it() {
             assert_eq!(hours(&sql), ["0", "5"], "{sql}");
         }
     }
+    // By name, with a branch that hasn't the column, and one that doesn't write it.
+    for (second, third) in [("d", "n"), ("s", "n"), ("d", "l"), ("s", "l")] {
+        for first in ["select 1 y from m", "select * from (select 1 y from m)"] {
+            let sql = format!(
+                "o as ({first} union all by name select {second} x from m \
+                 union all by name select {third} x from m) \
+                 select hour(x), y from o order by 1 nulls last"
+            );
+            assert_eq!(hours(&sql), ["0|NULL", "5|NULL", "NULL|1"], "{sql}");
+        }
+        let sql = format!(
+            "o as (select * from (select {second} x from m) union by name \
+             select {second} x, 1 y from m union by name select {third} x from m) \
+             select hour(x), y from o order by 1, 2"
+        );
+        assert_eq!(hours(&sql), ["0|1", "0|NULL", "5|NULL"], "{sql}");
+    }
     // After an untyped `NULL`.
     for (second, third) in [("d", "n"), ("s", "n"), ("d", "l"), ("s", "l"), ("n", "l")] {
         let sql = format!(

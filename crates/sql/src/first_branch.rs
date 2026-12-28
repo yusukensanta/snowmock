@@ -156,6 +156,8 @@ pub struct BranchColumn {
     pub name: String,
     /// The call that converts it, with `{}` for the column, if it has to be.
     pub call: Option<String>,
+    /// The branch hasn't it: another branch of a `UNION BY NAME` has.
+    pub missing: bool,
 }
 
 /// `sql`, as the engine gets it, with the first branch of each chain of set
@@ -263,8 +265,13 @@ impl Wrap<'_> {
     fn wrapped(&self, branch: &SetExpr, number: usize) -> Option<SetExpr> {
         let known = self.columns.get(&number);
         let written = names(branch);
-        let names =
-            written.or_else(|| known.map(|c| c.iter().map(|c| quoted_name(&c.name)).collect()));
+        let names = written.or_else(|| {
+            let own = |c: &&Vec<BranchColumn>| {
+                let own = c.iter().filter(|c| !c.missing);
+                own.map(|c| quoted_name(&c.name)).collect()
+            };
+            known.as_ref().map(own)
+        });
         let table = quoted_name(&format!("{FIRST_BRANCH}{number}"));
         let template = match names {
             Some(names) => {
@@ -280,6 +287,12 @@ impl Wrap<'_> {
                         };
                         format!("{value} AS {name}")
                     })
+                    .chain(known.into_iter().flatten().filter_map(|column| {
+                        // It is NULL there, of the type that the others give it.
+                        let call = column.call.as_ref().filter(|_| column.missing)?;
+                        let name = quoted_name(&column.name);
+                        Some(format!("{} AS {name}", call.replace("{}", "NULL")))
+                    }))
                     .collect();
                 let columns: Vec<_> = (0..names.len()).map(|i| format!("c{i}")).collect();
                 format!(
