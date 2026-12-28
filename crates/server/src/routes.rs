@@ -162,8 +162,9 @@ pub(crate) async fn query(
     // A statement can wait for its turn, with one copy of its text.
     drop(body);
     // Debug level only: statement text can hold (test) credentials. The e2e
-    // harnesses turn it on to record what a client really sends.
-    tracing::debug!(sql = %req.sql_text, "query");
+    // harnesses turn it on to record what a client really sends. The secrets
+    // of a stage are masked (ADR 0017).
+    tracing::debug!(sql = %snowmock_service::redact_for_log(&req.sql_text), "query");
     let binds = match wire::binds(req.bindings.as_ref()) {
         Ok(b) => b,
         Err(e) => return error_response(client, &e, None),

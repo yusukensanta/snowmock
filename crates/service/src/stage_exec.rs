@@ -9,6 +9,7 @@
 //! HTTP through [`Service::stage_put`] and [`Service::stage_read`].
 
 mod binds;
+mod external;
 mod format_name;
 mod header;
 mod infer;
@@ -40,6 +41,7 @@ use snowmock_sql::{
 use snowmock_storage::stage::{StageStore, StagedFile};
 use snowmock_storage::stage::{parquet_schema, read_parquet, read_parquet_values};
 
+pub(crate) use self::external::check_stage_change;
 use self::header::Header;
 use self::on_error::{Failure, Job, OnError, Validation};
 use self::parquet::{ParquetOptions, not_parquet};
@@ -2384,7 +2386,8 @@ impl CatalogExec<'_> {
                     .ok_or_else(|| not_found("Stage", &key.qualified()))?;
                 if object.properties.contains_key("URL") {
                     return Err(SfError::not_supported(format!(
-                        "{action} with an external stage ('{}' has a URL)",
+                        "{action} with the external stage {} (snowmock doesn't reach cloud \
+                         storage)",
                         key.qualified()
                     )));
                 }
@@ -2694,8 +2697,9 @@ impl CatalogExec<'_> {
         Ok(())
     }
 
-    /// [`Self::name_stage_format`] for a statement about an object of any type.
-    pub(crate) fn name_format_of_stage(
+    /// What a statement gives a stage: its location is checked, and a file format
+    /// given by name is kept in full.
+    pub(crate) fn check_and_name_stage(
         &self,
         key: &ObjectKey,
         properties: &mut BTreeMap<String, String>,
@@ -2703,6 +2707,7 @@ impl CatalogExec<'_> {
         if key.kind != Self::object_type(&["STAGE"])?.storage_name() {
             return Ok(());
         }
+        self.check_stage_location(properties)?;
         self.name_stage_format(properties)
     }
 
@@ -3720,6 +3725,7 @@ impl Service {
 pub(crate) mod tests {
     mod binds;
     mod copy_options;
+    mod external;
     mod format_by_name;
     mod hard_stop;
     mod parquet;

@@ -35,7 +35,7 @@ pub use object::{CatalogObject, ObjectKey};
 pub use object_types::{ObjectType, Scope, Verb};
 pub use partition::{ColumnStats, PartitionMeta};
 pub use sqlite::SqliteStore;
-pub use store::{DroppedVersion, MetadataStore};
+pub use store::{DroppedVersion, MetadataStore, TextChange};
 
 /// Conformance tests every [`MetadataStore`] must pass, run against each implementation.
 #[cfg(test)]
