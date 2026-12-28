@@ -1025,7 +1025,7 @@ fn one_type(file: &str, name: &str, column: &ArrayRef) -> SfResult<(ArrayRef, bo
     // No other thing fails a timestamp.
     let stamp = |to: &DataType| {
         stamp_cast::cast(column, to, false)
-            .map_err(|_| failed(&format!("a timestamp {},", detect::RANGE)))
+            .map_err(|_| failed(&format!("a timestamp {},", detect::YEARS)))
     };
     // One text form for each family of types.
     Ok(match column.data_type() {

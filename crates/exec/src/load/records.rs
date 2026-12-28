@@ -290,13 +290,12 @@ impl Reader<'_> {
                     .then(|| ltz::zone(self.zone).map_err(|e| SfError::internal(e.to_string())))
                     .transpose()?;
                 let value = |at: i128| {
-                    let nanos = Typed::nanos(at)?;
                     let Some(zone) = zone else {
-                        return Ok(Json::Typed(Typed::Ntz(nanos, Scale::FULL)));
+                        return Ok(Json::Typed(Typed::Ntz(at, Scale::FULL)));
                     };
-                    let east = offset(nanos, zone)
+                    let east = offset(at, zone)
                         .ok_or_else(|| SfError::internal("the offset of a timestamp"))?;
-                    Ok(Json::Typed(Typed::Ltz(nanos, east, Scale::FULL)))
+                    Ok(Json::Typed(Typed::Ltz(at, east, Scale::FULL)))
                 };
                 instants::values(&column)
                     .map_err(|e| crate::engine_error(&e))?

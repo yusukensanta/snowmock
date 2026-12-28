@@ -363,13 +363,12 @@ pub(crate) fn values_of_scale(array: &ArrayRef, scale: u8) -> SfResult<Vec<Optio
 fn timestamps(array: &ArrayRef, scale: Scale) -> SfResult<Vec<Option<Json>>> {
     let bad = |e: DataFusionError| crate::engine_error(&e);
     if Stamp::of(array.data_type()) == Some(Stamp::Tz) {
-        let value = |(at, minutes)| Ok(Json::Typed(Typed::Tz(Typed::nanos(at)?, minutes, scale)));
+        let value = |(at, minutes)| Ok(Json::Typed(Typed::Tz(at, minutes, scale)));
         let rows = instants::zoned(array).map_err(bad)?;
         return rows.map(|v| v.map(value).transpose()).collect();
     }
     let ltz = Stamp::of(array.data_type()) == Some(Stamp::Ltz);
     let value = |at| {
-        let at = Typed::nanos(at)?;
         Ok(Json::Typed(if ltz {
             // [`LTZ`] says what the offset is.
             Typed::Ltz(at, 0, scale)
@@ -532,8 +531,25 @@ fn converts(text: &str, target: &str) -> bool {
     }
 }
 
+/// `text`, marked as one that snowmock wrote for itself.
+fn marked(text: String) -> String {
+    if text.starts_with(OWN_TEXT) {
+        return text;
+    }
+    format!("{OWN_TEXT}{text}")
+}
+
+/// The text of a date or timestamp for the engine to read: marked if its year isn't one
+/// of 0 to 9999, which a text of the user can't have.
+fn readable(text: String) -> String {
+    if detect::has_far_year(&text) {
+        return marked(text);
+    }
+    text
+}
+
 /// The instant `number` seconds after 1970 began, in nanoseconds.
-fn nanos(number: Number) -> Option<i64> {
+fn nanos(number: Number) -> Option<i128> {
     let nanos = match number {
         Number::Fixed { unscaled, scale } => {
             let digits = u32::from(scale);
@@ -546,7 +562,7 @@ fn nanos(number: Number) -> Option<i64> {
         #[allow(clippy::cast_possible_truncation)] // out of range fails below
         Number::Double(v) => (v * 1e9).round() as i128,
     };
-    i64::try_from(nanos).ok()
+    instants::fits(nanos).then_some(nanos)
 }
 
 /// `100046`: whether `text`, rounded to `NUMBER(precision, scale)`, has too
@@ -696,7 +712,7 @@ fn scalar(
     if format.is_some() && target != "BINARY" && matches!(value, Json::Typed(_) | Json::Number(_)) {
         // The format is for strings.
         let text = scalar(value, target, zone, None)?;
-        return Ok(text.map(|text| format!("{OWN_TEXT}{text}")));
+        return Ok(text.map(marked));
     }
     let fits = |n: Number| match n {
         Number::Fixed { unscaled, .. } => unscaled.unsigned_abs() < 10u128.pow(38),
@@ -715,11 +731,12 @@ fn scalar(
         ("BOOLEAN", Json::Bool(b)) => b.to_string(),
         ("TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" | "TIMESTAMP_TZ", Json::Number(n)) => nanos(n)
             .and_then(|at| Typed::Ltz(at, 0, Scale::FULL).cast(target, zone))
+            .map(readable)
             .ok_or_else(|| {
                 SfError::not_supported(format!("a timestamp of {} seconds", n.text()))
             })?,
         (_, Json::Typed(v)) => match v.cast(target, zone) {
-            Some(text) => text,
+            Some(text) => readable(text),
             None => return Err(failed_cast(&Json::Typed(v), target)),
         },
         (_, v) => return Err(failed_cast(&v, target)),

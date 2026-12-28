@@ -226,11 +226,11 @@ pub(crate) fn reads(to: &DataType) -> bool {
     ) || is_ntz_or_ltz(to)
 }
 
-/// The timestamps in 64 bits: those of the engine, of a file and of a `VARIANT`.
-pub(crate) const RANGE: &str = "outside 1677-09-21 to 2262-04-11";
+/// The timestamps in 64 bits, those of the engine.
+const RANGE: &str = "outside 1677-09-21 to 2262-04-11";
 
 /// The timestamps that there are ([`crate::instants::LAST_DAY`]).
-const YEARS: &str = "more than 246,000 years from 1970";
+pub(crate) const YEARS: &str = "more than 246,000 years from 1970";
 
 /// A timestamp that Snowflake has and the engine doesn't. `text` is how it was
 /// written, where that is known.

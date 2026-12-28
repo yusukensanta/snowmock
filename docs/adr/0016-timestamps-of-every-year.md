@@ -1,6 +1,6 @@
 # ADR 0016: Timestamps are 16 bytes of nanoseconds, so that every year fits
 
-Status: accepted (2026-12-27); steps 1 to 6 are done (#973)
+Status: accepted (2026-12-27); steps 1 to 8 are done (#973)
 
 ## Context
 
@@ -123,9 +123,9 @@ Tried with the prototype and a binary of main (its version is still 0.14.13; 0.1
 | Main reads the wide column of a file with a far value | an error for that query (`000013`, "Casting from FixedSizeBinary(16) to Timestamp(ns) not supported"), no wrong value |
 | Main reads other columns of that table, counts it, inserts into it or drops it | works |
 
-So no conversion is needed, and going back to an older version loses only the columns that have far values, and `UPDATE`, `DELETE` and `MERGE` of their tables, until the values are gone. The older version itself can only truncate the table or drop it or the column. The bounds in the catalog are text and stay the same. A bound that an older version can't read counts as unknown, which keeps the partition. A far timestamp in a `VARIANT` is, from reading the code, an error in an older version; that wasn't tried.
+So no conversion is needed, and going back to an older version loses only the columns that have far values, and `UPDATE`, `DELETE` and `MERGE` of their tables, until the values are gone. The older version itself can only truncate the table or drop it or the column. The bounds in the catalog are text and stay the same. A bound that an older version can't read counts as unknown, which keeps the partition. A `VARIANT` is text in a file, so there only what reads the column fails (`stored VARIANT is not canonical`); `UPDATE`, `DELETE` and `MERGE` work (tried with v0.17.0, v0.18.0 and v0.19.0, step 7).
 
-**With releases** (step 6, 2026-12-28): `scripts/stored-format/try_old_versions.py` makes tables with the new version, runs 13 queries and 12 statements that write on a copy with an older one, and has the new version check what is left. It should run again for every change of the stored format:
+**With releases** (step 6, 2026-12-28): `scripts/stored-format/try_old_versions.py` makes tables with the new version, runs up to 20 queries and 12 statements that write on a copy with an older one, and has the new version check what is left. It should run again for every change of the stored format:
 
 ```sh
 cargo build -p snowmock-server
