@@ -547,9 +547,8 @@ fn a_far_timestamp_can_be_a_variable_and_a_cell() {
     }
 }
 
-/// Recorded 2026-12-28: a `VARIANT` holds each timestamp, like one of today.
-#[test]
-fn a_far_timestamp_fits_a_variant() {
+/// A session with far timestamps in a table of a `VARIANT`.
+fn far_variants() -> (Service, String) {
     let s = session();
     for sql in [
         "create table t (i int, v variant)",
@@ -562,6 +561,13 @@ fn a_far_timestamp_fits_a_variant() {
     ] {
         rows(&s, sql).unwrap();
     }
+    s
+}
+
+/// Recorded 2026-12-28: a `VARIANT` holds each timestamp, like one of today.
+#[test]
+fn a_far_timestamp_fits_a_variant() {
+    let s = far_variants();
     for (sql, want) in [
         (
             "select v::varchar from t where i = 1",
@@ -648,6 +654,16 @@ fn a_far_timestamp_fits_a_variant() {
             "select count(distinct v) from (select v from t union all select v from t)",
             "6",
         ),
+    ] {
+        assert_eq!(rows(&s, sql).unwrap(), [want], "{sql}");
+    }
+}
+
+/// Recorded 2026-12-28.
+#[test]
+fn a_far_timestamp_comes_from_a_variant() {
+    let s = far_variants();
+    for (sql, want) in [
         // A number is seconds since 1970 in UTC.
         (
             "select 253402300799::variant::timestamp_ntz::varchar",
@@ -664,6 +680,15 @@ fn a_far_timestamp_fits_a_variant() {
         (
             "select parse_json('{\"t\":\"9999-12-31 01:00:00\"}'):t::timestamp_ntz::varchar",
             "9999-12-31 01:00:00.000",
+        ),
+        // The offset has whole minutes, and the clock follows it: not so without a VARIANT.
+        (
+            "select '0001-01-01'::timestamp_ntz::variant::timestamp_tz::timestamp_ntz::varchar",
+            "0001-01-01 00:00:58.000",
+        ),
+        (
+            "select '0001-01-01'::timestamp_ntz::timestamp_tz::timestamp_ntz::varchar",
+            "0001-01-01 00:00:00.000",
         ),
     ] {
         assert_eq!(rows(&s, sql).unwrap(), [want], "{sql}");
@@ -694,14 +719,11 @@ fn a_far_timestamp_fits_a_variant() {
 /// What still counts nanoseconds in 64 bits says so.
 #[test]
 fn a_far_timestamp_without_room_is_refused() {
-    let s = session();
-    let far = "'9999-12-31'::timestamp_ntz";
-    for sql in [format!("select {far} - '2024-01-01'::timestamp_ntz")] {
-        let e = rows(&s, &sql).unwrap_err();
-        assert_eq!(e.code, "SNOWMOCK-0001", "{sql}: {}", e.message);
-        let range = "a timestamp outside 1677-09-21 to 2262-04-11";
-        assert!(e.message.contains(range), "{sql}: {}", e.message);
-    }
+    let sql = "select '9999-12-31'::timestamp_ntz - '2024-01-01'::timestamp_ntz";
+    let e = rows(&session(), sql).unwrap_err();
+    assert_eq!(e.code, "SNOWMOCK-0001", "{}", e.message);
+    let range = "a timestamp outside 1677-09-21 to 2262-04-11";
+    assert!(e.message.contains(range), "{}", e.message);
 }
 
 /// A string beside a `TIMESTAMP_NTZ` is one, so a number has no common type with the
