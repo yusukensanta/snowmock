@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use snowmock_core::{Cancel, SfError, SfResult};
+use snowmock_core::{Cancel, SfError, SfResult, Timestamp};
 
 use crate::{QueryError, Service, new_query_id};
 
@@ -24,6 +24,11 @@ struct Request {
 pub(crate) struct Running(Arc<Mutex<HashMap<String, Request>>>);
 
 impl Running {
+    /// Stops the statements that are past their deadline at `now`.
+    fn expire(&self, now: Timestamp) {
+        self.requests().values().for_each(|r| r.cancel.expire(now));
+    }
+
     /// Cancels the statement with this query id. `false` when none runs.
     pub(crate) fn cancel_query(&self, query_id: &str) -> bool {
         let requests = self.requests();
@@ -131,6 +136,13 @@ impl Service {
         let request = requests.get(query_id).filter(|r| r.user == user);
         request.inspect(|r| r.cancel.cancel());
         Ok(request.is_some())
+    }
+
+    /// Stops the statements that have run longer than their
+    /// `STATEMENT_TIMEOUT_IN_SECONDS`. The server calls this often; nothing else does it,
+    /// as the service only reads its clock when it is called.
+    pub fn expire_statements(&self) {
+        self.running.expire(self.clock.now());
     }
 
     /// How many requests run or wait to.

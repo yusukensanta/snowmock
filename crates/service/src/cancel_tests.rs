@@ -10,8 +10,11 @@ use snowmock_core::{Timestamp, Value, VirtualClock};
 use crate::{Credentials, QueryError, QueryOutcome, RequestedContext, Service};
 
 fn service() -> Service {
-    let clock = VirtualClock::starting_at(Timestamp::from_micros(1_000_000));
-    Service::new(Arc::new(clock))
+    Service::new(Arc::new(clock()))
+}
+
+fn clock() -> VirtualClock {
+    VirtualClock::starting_at(Timestamp::from_micros(1_000_000))
 }
 
 fn login(service: &Service) -> String {
@@ -309,4 +312,98 @@ fn a_function_with_a_block_cannot_cancel() {
     }
     let failed = service.execute(&token, "select f()").unwrap_err();
     assert_eq!(failed.error.code, "SNOWMOCK-0001", "{}", failed.error);
+}
+
+/// Runs `sql` and lets the clock go on by `seconds` while it runs.
+fn after(
+    service: &Service,
+    clock: &VirtualClock,
+    token: &str,
+    sql: &str,
+    seconds: i64,
+) -> Result<QueryOutcome, QueryError> {
+    std::thread::scope(|scope| {
+        let statement = scope.spawn(|| service.execute(token, sql));
+        while service.running_requests() == 0 && !statement.is_finished() {
+            std::thread::yield_now();
+        }
+        while !statement.is_finished() {
+            clock.advance_micros(seconds * 1_000_000);
+            service.expire_statements();
+            std::thread::yield_now();
+        }
+        statement.join().unwrap()
+    })
+}
+
+const ENDLESS: &str = "insert into t select x.s + y.s \
+    from (select seq8() s from table(generator(rowcount => 1000000))) x \
+    cross join (select seq8() s from table(generator(rowcount => 1000000))) y";
+
+#[test]
+fn a_statement_past_its_timeout_changes_nothing() {
+    let clock = clock();
+    let service = Service::new(Arc::new(clock.clone()));
+    let token = login(&service);
+    for sql in [
+        "create database d",
+        "create table t (a int)",
+        "create warehouse w",
+    ] {
+        run(&service, &token, sql);
+    }
+    // The shorter of the session's and the warehouse's, where 0 is the longest.
+    for (session, warehouse, seconds) in [(3, 0, 3), (0, 5, 5), (9, 4, 4), (2, 8, 2)] {
+        for sql in [
+            format!("alter session set statement_timeout_in_seconds = {session}"),
+            format!("alter warehouse w set statement_timeout_in_seconds = {warehouse}"),
+            "use warehouse w".to_string(),
+        ] {
+            run(&service, &token, &sql);
+        }
+        let failed = after(&service, &clock, &token, ENDLESS, 1)
+            .unwrap_err()
+            .error;
+        assert_eq!(
+            (failed.code.as_str(), failed.sqlstate.as_str()),
+            ("000630", "57014")
+        );
+        let message = format!(
+            "Statement reached its statement or warehouse timeout of {seconds} second(s) \
+             and was canceled."
+        );
+        assert_eq!(failed.message, message);
+    }
+    let count = run(&service, &token, "select count(*) from t").rows;
+    assert_eq!(count, run(&service, &token, "select 0::number(18,0)").rows);
+    assert_eq!(service.running_requests(), 0);
+}
+
+/// The value that a request sends for its statement, which drivers use for a timeout.
+#[test]
+fn the_timeout_of_one_request_ends_with_it() {
+    let clock = clock();
+    let service = Service::new(Arc::new(clock.clone()));
+    let token = login(&service);
+    run(&service, &token, "create database d");
+    run(&service, &token, "create table t (a int)");
+    let parameters = [("STATEMENT_TIMEOUT_IN_SECONDS".to_string(), "2".to_string())];
+    let failed = std::thread::scope(|scope| {
+        let statement = scope.spawn(|| {
+            service.execute_request(&token, ENDLESS, &BTreeMap::new(), None, false, &parameters)
+        });
+        while !statement.is_finished() {
+            clock.advance_micros(1_000_000);
+            service.expire_statements();
+            std::thread::yield_now();
+        }
+        statement.join().unwrap()
+    });
+    assert_eq!(failed.unwrap_err().error.code, "000630");
+    let timeout = run(
+        &service,
+        &token,
+        "show parameters like 'statement_timeout_in_seconds'",
+    );
+    assert_eq!(timeout.rows[0][1], Value::Text("172800".into()));
 }

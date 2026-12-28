@@ -28,6 +28,14 @@ statement that asks is not among them (all recorded 2026-12-28, but a count abov
 reach the statements of every user, as snowmock checks no privileges; the abort requests of
 a driver reach only those of the caller.
 
+A statement that runs longer than
+[`STATEMENT_TIMEOUT_IN_SECONDS`](https://docs.snowflake.com/en/sql-reference/parameters#statement-timeout-in-seconds)
+fails with `000630` (`57014`), `Statement reached its statement or warehouse timeout of 3
+second(s) and was canceled.` (recorded). The value is the session's, or the request's, or
+the current warehouse's if that is shorter; `0` is the longest, 7 days. The server looks
+every 100 ms. The Python connector 5.x sends `execute(timeout=…)` as the value of its
+request; 4.x waits itself and sends an abort request, so it gets `000604`.
+
 The service knows each request from before it waits for anything until it is answered
 (`service/src/running.rs`), with a token (`core/src/cancel.rs`) that the thread which runs
 it can ask. A statement is cancelled or it commits, never both:
@@ -49,8 +57,15 @@ fails with `000604`.
 - A statement that is being planned runs on until it is planned.
 - Reading the files of a `COPY INTO <table>` is not interrupted; the load is then not
   committed.
-- `STATEMENT_TIMEOUT_IN_SECONDS` cancels nothing
-  ([#1068](https://github.com/yusukensanta/snowmock/issues/1068)).
+- The time of `STATEMENT_TIMEOUT_IN_SECONDS` begins when the statement gets its session,
+  so the wait for an earlier statement of it, and for the turn of a large one, don't count.
+  A statement is stopped within about a tenth of a second after its time.
+- One that has already changed something runs to its end, however long it takes.
+- In a block, the timeout is that of the whole request; `ALTER SESSION` inside it doesn't
+  set one for the statements that follow, as it does on Snowflake.
+- A driver that sends a request again with its `requestId` runs the statement again
+  ([#1257](https://github.com/yusukensanta/snowmock/issues/1257)).
+- The value of a warehouse counts, as Snowflake documents; not recorded.
 - `SYSTEM$CANCEL_ALL_QUERIES` in a block of the session it names doesn't cancel the block;
   Snowflake cancels it too (recorded).
 - Both functions take only literals, in a `SELECT` without `FROM` or in `SET`.
