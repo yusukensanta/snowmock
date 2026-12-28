@@ -604,29 +604,23 @@ snowmock: ERR SNOWMOCK-0001
 > select a.id, a.level l, b.l m from (select id, level from ~t start with id = 1 connect by parent = prior id) a join (select id, level l from ~t start with id = 2 connect by parent = prior id) b on a.id = b.id order by 1
 [{"ID":2,"L":2,"M":1},{"ID":4,"L":3,"M":2},{"ID":6,"L":3,"M":2}]
 
-> select h.id, g.tag, level from ~t h join ~g g on g.id = h.id start with h.id = 1 connect by h.parent = prior h.id
-[{"ID":1,"LEVEL":1,"TAG":"x"},{"ID":3,"LEVEL":2,"TAG":"z"},{"ID":2,"LEVEL":2,"TAG":"y"},{"ID":4,"LEVEL":3,"TAG":"w"},{"ID":4,"LEVEL":3,"TAG":"v"}]
-snowmock: ERR SNOWMOCK-0001
+> select h.id, g.tag, level from ~t h join ~g g on g.id = h.id start with h.id = 1 connect by h.parent = prior h.id order by 1, 2
+[{"ID":1,"LEVEL":1,"TAG":"x"},{"ID":2,"LEVEL":2,"TAG":"y"},{"ID":3,"LEVEL":2,"TAG":"z"},{"ID":4,"LEVEL":3,"TAG":"v"},{"ID":4,"LEVEL":3,"TAG":"w"}]
 
-> select h.id, g.tag, level from ~t h, ~g g where g.id = h.id start with h.id = 1 connect by h.parent = prior h.id
-[{"ID":1,"LEVEL":1,"TAG":"x"},{"ID":3,"LEVEL":2,"TAG":"z"},{"ID":2,"LEVEL":2,"TAG":"y"},{"ID":4,"LEVEL":3,"TAG":"w"},{"ID":4,"LEVEL":3,"TAG":"v"}]
-snowmock: ERR SNOWMOCK-0001
+> select h.id, g.tag, level from ~t h, ~g g where g.id = h.id start with h.id = 1 connect by h.parent = prior h.id order by 1, 2
+[{"ID":1,"LEVEL":1,"TAG":"x"},{"ID":2,"LEVEL":2,"TAG":"y"},{"ID":3,"LEVEL":2,"TAG":"z"},{"ID":4,"LEVEL":3,"TAG":"v"},{"ID":4,"LEVEL":3,"TAG":"w"}]
 
-> select h.id, g.id gid, level from ~t h, ~g g where g.id = h.id and h.id <> 2 start with h.id = 1 connect by h.parent = prior h.id
+> select h.id, g.id gid, level from ~t h, ~g g where g.id = h.id and h.id <> 2 start with h.id = 1 connect by h.parent = prior h.id order by 1, 2
 [{"GID":1,"ID":1,"LEVEL":1},{"GID":3,"ID":3,"LEVEL":2},{"GID":4,"ID":4,"LEVEL":3},{"GID":4,"ID":4,"LEVEL":3}]
-snowmock: ERR SNOWMOCK-0001
 
-> select h.id, g.id gid, level from ~t h join ~g g on g.id = h.id where h.id <> 2 start with h.id = 1 connect by h.parent = prior h.id
+> select h.id, g.id gid, level from ~t h join ~g g on g.id = h.id where h.id <> 2 start with h.id = 1 connect by h.parent = prior h.id order by 1, 2
 [{"GID":1,"ID":1,"LEVEL":1},{"GID":3,"ID":3,"LEVEL":2},{"GID":4,"ID":4,"LEVEL":3},{"GID":4,"ID":4,"LEVEL":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > select h.id, g.id gid, level from ~t h, ~g g where g.id < h.id start with h.id = 1 connect by h.parent = prior h.id order by 1, 2, 3
 []
-snowmock: ERR SNOWMOCK-0001
 
-> select h.id, g.tag, level, sys_connect_by_path(g.tag, '/') p, connect_by_root g.tag as r from ~t h left join ~g g on g.id = h.id start with h.id = 1 connect by h.parent = prior h.id
-[{"ID":1,"LEVEL":1,"P":"/x","R":"x","TAG":"x"},{"ID":3,"LEVEL":2,"P":"/x/z","R":"x","TAG":"z"},{"ID":2,"LEVEL":2,"P":"/x/y","R":"x","TAG":"y"},{"ID":5,"LEVEL":3,"P":null,"R":"x","TAG":null},{"ID":4,"LEVEL":3,"P":"/x/y/w","R":"x","TAG":"w"},{"ID":4,"LEVEL":3,"P":"/x/y/v","R":"x","TAG":"v"},{"ID":6,"LEVEL":3,"P":null,"R":"x","TAG":null}]
-snowmock: ERR SNOWMOCK-0001
+> select h.id, g.tag, level, sys_connect_by_path(g.tag, '/') p, connect_by_root g.tag as r from ~t h left join ~g g on g.id = h.id start with h.id = 1 connect by h.parent = prior h.id order by 1, 2
+[{"ID":1,"LEVEL":1,"P":"/x","R":"x","TAG":"x"},{"ID":2,"LEVEL":2,"P":"/x/y","R":"x","TAG":"y"},{"ID":3,"LEVEL":2,"P":"/x/z","R":"x","TAG":"z"},{"ID":4,"LEVEL":3,"P":"/x/y/v","R":"x","TAG":"v"},{"ID":4,"LEVEL":3,"P":"/x/y/w","R":"x","TAG":"w"},{"ID":5,"LEVEL":3,"P":null,"R":"x","TAG":null},{"ID":6,"LEVEL":3,"P":null,"R":"x","TAG":null}]
 
 > select * from ~t h join ~g g on g.id = h.id start with h.id = 1 connect by h.parent = prior h.id
 ERR 2025 42S21 SQL compilation error:
@@ -885,3 +879,76 @@ ok
 
 > select * from ~uv order by 1, 2
 [{"ID":2,"L":1},{"ID":3,"L":1},{"ID":4,"L":2},{"ID":5,"L":2},{"ID":6,"L":2}]
+
+> select h.id, g.id gid, level from ~t h, ~g g where (g.id = h.id or h.id = 5) and h.id <> 3 start with h.id = 1 connect by h.parent = prior h.id order by 1, 2, 3
+[{"GID":1,"ID":1,"LEVEL":1},{"GID":2,"ID":2,"LEVEL":2},{"GID":4,"ID":4,"LEVEL":3},{"GID":4,"ID":4,"LEVEL":3},{"GID":1,"ID":5,"LEVEL":3},{"GID":2,"ID":5,"LEVEL":3},{"GID":3,"ID":5,"LEVEL":3},{"GID":4,"ID":5,"LEVEL":3},{"GID":4,"ID":5,"LEVEL":3}]
+
+> select h.id, g.id gid, level from ~t h join ~g g on g.id = h.id and h.id <> 3 start with h.id = 1 connect by h.parent = prior h.id order by 1, 2, 3
+[{"GID":1,"ID":1,"LEVEL":1},{"GID":2,"ID":2,"LEVEL":2},{"GID":4,"ID":4,"LEVEL":3},{"GID":4,"ID":4,"LEVEL":3}]
+
+> select h.id, g.tag, level from ~t h left join ~g g on g.id = h.id where g.tag is null start with h.id = 1 connect by h.parent = prior h.id order by 1, 2
+[]
+
+> select h.id, g.tag, level from ~t h left join ~g g on g.id = h.id where g.tag <> 'x' start with h.id = 1 connect by h.parent = prior h.id order by 1, 2
+[]
+
+> select h.id, g.tag, level from ~t h left join ~g g on g.id = h.id where h.id <> 3 and g.tag is null start with h.id = 1 connect by h.parent = prior h.id order by 1, 2
+[]
+
+> select h.id, g.tag, level from ~t h left join ~g g on g.id = h.id where h.id <> 3 start with h.id = 1 connect by h.parent = prior h.id order by 1, 2
+[{"ID":1,"LEVEL":1,"TAG":"x"},{"ID":2,"LEVEL":2,"TAG":"y"},{"ID":4,"LEVEL":3,"TAG":"v"},{"ID":4,"LEVEL":3,"TAG":"w"},{"ID":5,"LEVEL":3,"TAG":null},{"ID":6,"LEVEL":3,"TAG":null}]
+
+> select h.id, g.tag, level from ~t h left join ~g g on g.id = h.id where coalesce(g.id, h.id) <> 3 start with h.id = 1 connect by h.parent = prior h.id order by 1, 2
+[{"ID":1,"LEVEL":1,"TAG":"x"},{"ID":2,"LEVEL":2,"TAG":"y"},{"ID":4,"LEVEL":3,"TAG":"v"},{"ID":4,"LEVEL":3,"TAG":"w"},{"ID":6,"LEVEL":3,"TAG":null}]
+
+> select h.id, a.tag, b.tag t2, level from ~t h left join ~g a on a.id = h.id left join ~g b on b.id = h.id + 1 where h.id <> 3 start with h.id = 1 connect by h.parent = prior h.id order by 1, 2, 3
+[{"ID":1,"LEVEL":1,"T2":"y","TAG":"x"},{"ID":2,"LEVEL":2,"T2":"z","TAG":"y"},{"ID":4,"LEVEL":3,"T2":null,"TAG":"v"},{"ID":4,"LEVEL":3,"T2":null,"TAG":"w"},{"ID":5,"LEVEL":3,"T2":null,"TAG":null},{"ID":5,"LEVEL":3,"T2":null,"TAG":null},{"ID":6,"LEVEL":3,"T2":null,"TAG":null}]
+
+> select h.id, g.tag, level from ~t h join ~g g on g.id = h.id where g.tag <> 'x' start with h.id = 1 connect by h.parent = prior h.id order by 1, 2
+[{"ID":2,"LEVEL":2,"TAG":"y"},{"ID":3,"LEVEL":2,"TAG":"z"},{"ID":4,"LEVEL":3,"TAG":"v"},{"ID":4,"LEVEL":3,"TAG":"w"}]
+
+> select h.id, g.tag, level from ~t h, ~g g where g.id = h.id and g.tag <> 'x' and h.name <> 'a' start with h.id = 1 connect by h.parent = prior h.id order by 1, 2
+[{"ID":3,"LEVEL":2,"TAG":"z"},{"ID":4,"LEVEL":3,"TAG":"v"},{"ID":4,"LEVEL":3,"TAG":"w"}]
+
+> select h.id, g.tag, level from ~t h join ~g g on g.id = h.id where level > 1 and h.id <> g.id + 1 start with h.id = 1 connect by h.parent = prior h.id order by 1, 2
+[{"ID":2,"LEVEL":2,"TAG":"y"},{"ID":3,"LEVEL":2,"TAG":"z"},{"ID":4,"LEVEL":3,"TAG":"v"},{"ID":4,"LEVEL":3,"TAG":"w"}]
+snowmock: ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'LEVEL'
+
+> select h.id, g.tag, level from ~t h join ~g g on g.id = h.id where level = 2 start with h.id = 1 connect by h.parent = prior h.id order by 1, 2
+[{"ID":2,"LEVEL":2,"TAG":"y"},{"ID":3,"LEVEL":2,"TAG":"z"}]
+snowmock: ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'LEVEL'
+
+> select h.id, a.tag, b.tag t2, level from ~t h, ~g a, ~g b where a.id = h.id and b.id = h.id and h.id <> 2 start with h.id = 1 connect by h.parent = prior h.id order by 1, 2, 3
+[{"ID":1,"LEVEL":1,"T2":"x","TAG":"x"},{"ID":3,"LEVEL":2,"T2":"z","TAG":"z"},{"ID":4,"LEVEL":3,"T2":"v","TAG":"v"},{"ID":4,"LEVEL":3,"T2":"w","TAG":"v"},{"ID":4,"LEVEL":3,"T2":"v","TAG":"w"},{"ID":4,"LEVEL":3,"T2":"w","TAG":"w"}]
+
+> select h.id, g.tag from (select id, parent from ~t) h join (select id, tag from ~g) g on g.id = h.id start with h.id = 1 connect by h.parent = prior h.id order by tag desc, id
+[{"ID":3,"TAG":"z"},{"ID":2,"TAG":"y"},{"ID":1,"TAG":"x"},{"ID":4,"TAG":"w"},{"ID":4,"TAG":"v"}]
+
+> select h.id, g.tag from ~t h join ~g g on g.id = h.id start with g.tag = 'x' connect by h.parent = prior h.id and g.tag <> 'z' order by 1, 2
+[{"ID":1,"TAG":"x"},{"ID":2,"TAG":"y"},{"ID":4,"TAG":"v"},{"ID":4,"TAG":"w"}]
+
+> select h.id, g.tag, connect_by_root g.tag, sys_connect_by_path(h.name, '/') from ~t h join ~g g on g.id = h.id start with g.tag = 'x' connect by h.parent = prior g.id order by 1, 2
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'TAG'
+
+> select h.id, g.id, level from ~t h join ~g g on g.id = h.id start with h.id = 1 connect by h.parent = prior h.id
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> select count(*) c from ~t h join ~g g on g.id = h.id start with h.id = 1 connect by h.parent = prior h.id
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+snowmock: ERR SNOWMOCK-0001
+
+> select max(h.id) c from ~t h, ~g g where g.id = h.id start with h.id = 1 connect by h.parent = prior h.id
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+snowmock: ERR SNOWMOCK-0001
+
+> select (h.id), ((h.name)), level from ~t h, ~g g where g.id = h.id start with h.id = 1 connect by h.parent = prior h.id order by id, name
+[{"ID":1,"LEVEL":1,"NAME":"root"},{"ID":2,"LEVEL":2,"NAME":"a"},{"ID":3,"LEVEL":2,"NAME":"b"},{"ID":4,"LEVEL":3,"NAME":"c"},{"ID":4,"LEVEL":3,"NAME":"c"}]
+
+> select connect_by_root (h.name), h.id from ~t h, ~g g where g.id = h.id start with h.id = 1 connect by h.parent = prior h.id order by 2
+[{"ID":1,"NAME":"root"},{"ID":2,"NAME":"root"},{"ID":3,"NAME":"root"},{"ID":4,"NAME":"root"},{"ID":4,"NAME":"root"}]
