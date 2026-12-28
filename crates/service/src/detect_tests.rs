@@ -1414,6 +1414,39 @@ fn a_scale_cuts_the_first_instants_of_64_bits() {
     }
 }
 
+/// Recorded 2026-12-28. The tz database has no changes after 2099.
+#[test]
+fn summer_time_goes_on_after_2099() {
+    let s = session();
+    rows(&s, "alter session set timezone = 'America/Los_Angeles'").unwrap();
+    for (value, want) in [
+        (
+            "'2099-07-01'::timestamp_ltz",
+            "2099-07-01 00:00:00.000 -0700",
+        ),
+        (
+            "'2101-07-01'::timestamp_ltz",
+            "2101-07-01 00:00:00.000 -0700",
+        ),
+        (
+            "'2150-07-01'::timestamp_ltz",
+            "2150-07-01 00:00:00.000 -0700",
+        ),
+        (
+            "'2150-12-01'::timestamp_ltz",
+            "2150-12-01 00:00:00.000 -0800",
+        ),
+        (
+            "convert_timezone('America/New_York', 'UTC', '2100-07-01 12:00:00'::timestamp_ntz)",
+            "2100-07-01 16:00:00.000",
+        ),
+        ("hour(dateadd(month, 6, '2150-01-01'::timestamp_ltz))", "0"),
+    ] {
+        let sql = format!("select ({value})::varchar");
+        assert_eq!(rows(&s, &sql).unwrap(), [want], "{sql}");
+    }
+}
+
 /// The instant of the wall clock is past the end of 64 bits, and the wall clock there
 /// can be too.
 #[test]
