@@ -1004,6 +1004,50 @@ fn far_timestamps_into_a_file() {
     );
 }
 
+/// A timestamp without a zone, as pandas writes one, is its number unless the
+/// file format asks for the logical types, and the refusal says so (#1197).
+#[test]
+fn a_timestamp_read_as_its_number_names_the_option() {
+    let f = Fixture::new();
+    let column: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![Some(MICROS)]));
+    f.put_bytes(
+        "put file:///tmp/pd.parquet @s/pd",
+        "pd.parquet",
+        file(vec![("TS", column)]),
+    );
+    f.run("create table u (ts timestamp_ntz)");
+    let copy = |options: &str| {
+        format!(
+            "copy into u from @s/pd/ file_format = (type = parquet{options}) \
+             match_by_column_name = case_insensitive"
+        )
+    };
+    let error = f.error(&copy(""));
+    assert_eq!(error.code, "SNOWMOCK-0001", "{error:?}");
+    assert!(
+        error.message.contains("USE_LOGICAL_TYPE = TRUE"),
+        "{}",
+        error.message
+    );
+    // With the option the number is no timestamp's: the hint would not help.
+    let whole: ArrayRef = Arc::new(Int64Array::from(vec![Some(MICROS)]));
+    f.put_bytes(
+        "put file:///tmp/n.parquet @s/n",
+        "n.parquet",
+        file(vec![("TS", whole)]),
+    );
+    let error = f.error(
+        "copy into u from @s/n/ file_format = (type = parquet use_logical_type = true) \
+         match_by_column_name = case_insensitive",
+    );
+    assert!(
+        !error.message.contains("USE_LOGICAL_TYPE"),
+        "{}",
+        error.message
+    );
+    f.run(&copy(" use_logical_type = true"));
+}
+
 /// `GET_DDL` writes `NULL_IF = ()` for Parquet and JSON, so their text has to
 /// load too.
 #[test]
