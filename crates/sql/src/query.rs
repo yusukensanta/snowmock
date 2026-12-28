@@ -3851,6 +3851,32 @@ impl SqlQuery {
         Some(format!("VALUES {}", rows.join(", ")))
     }
 
+    /// The bind positions of a `VALUES` list of one row that holds nothing
+    /// but placeholders, in the row's order. `None` for any other query.
+    #[must_use]
+    pub fn placeholder_row(&self) -> Option<Vec<usize>> {
+        let SetExpr::Values(values) = self.query.body.as_ref() else {
+            return None;
+        };
+        let [row] = values.rows.as_slice() else {
+            return None;
+        };
+        // Nothing around the list, such as `ORDER BY` or `LIMIT`.
+        if self.query.to_string() != self.query.body.to_string() {
+            return None;
+        }
+        let mut positions = Positions::new();
+        row.iter()
+            .map(|e| match e {
+                Expr::Value(v) => match &v.value {
+                    sqlparser::ast::Value::Placeholder(p) => positions.position(p),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Whether the query is a bare `VALUES (...)` list.
     #[must_use]
     pub fn is_values(&self) -> bool {

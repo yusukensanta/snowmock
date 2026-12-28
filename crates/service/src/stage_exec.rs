@@ -1973,13 +1973,13 @@ impl Loading<'_> {
 }
 
 /// The name under which the `INSERT` of a `COPY` reads the staged records.
-const RECORDS: [&str; 3] = ["SNOWMOCK", "STAGED", "RECORDS"];
+pub(crate) const RECORDS: [&str; 3] = ["SNOWMOCK", "STAGED", "RECORDS"];
 
 /// The column of these records with their numbers.
 const ROW: &str = "$row";
 
 /// How a query over these records names them.
-fn records_from(alias: Option<&str>) -> String {
+pub(crate) fn records_from(alias: Option<&str>) -> String {
     format!(
         "{}{}",
         RECORDS.map(quoted).join("."),
