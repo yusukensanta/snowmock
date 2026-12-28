@@ -17,7 +17,7 @@ static HEAP: PeakAlloc = PeakAlloc;
 const ROWS: usize = 100_000;
 
 /// The most that the insert may hold at once, for each byte of the values.
-const MULTIPLE: usize = 60;
+const MULTIPLE: usize = 30;
 
 #[test]
 fn a_bulk_insert_holds_a_set_multiple_of_its_values() {
