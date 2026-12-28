@@ -116,19 +116,17 @@ impl CatalogExec<'_> {
             || self.store.schema(database, schema)?.is_none()
             || self.has_table_of(beside(temporary), (database, schema, &key.name))?
             || (exists && *mode != CreateMode::Replace)
-            // A recursive view reads itself, and isn't read here.
-            || properties
-                .get("MODIFIERS")
-                .is_some_and(|m| m.split(' ').any(|word| word == "RECURSIVE"))
         {
             return Ok(());
         }
-        let parsed = match snowmock_sql::view_definition(definition) {
+        let parsed = match crate::views::parse(&key.name, properties, definition) {
             Ok(parsed) => parsed,
             // Two sources of one name, which no later read gets past.
             Err(e) if e.code == "002027" => return Err(e),
             // Snowflake fails the CREATE, as for a query (#761).
-            Err(error) if error.code == "000992" => return Err(error),
+            Err(error) if ["000992", "001087", "001100"].contains(&error.code.as_str()) => {
+                return Err(error);
+            }
             Err(_) => return Ok(()),
         };
         if parsed.has_binds {

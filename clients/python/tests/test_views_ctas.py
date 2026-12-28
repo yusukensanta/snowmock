@@ -290,10 +290,11 @@ def test_forms_that_are_not_supported_say_so(cur):
         with pytest.raises(DatabaseError) as err:
             cur.execute(sql)
         assert "not supported by snowmock" in err.value.msg, sql
-    cur.execute("create recursive view counted (n) as select 1 union all select n + 1 from counted where n < 3")
-    with pytest.raises(DatabaseError) as err:
-        cur.execute("select * from counted")
-    assert "not supported by snowmock" in err.value.msg
+
+
+def test_a_recursive_view(cur):
+    cur.execute("create recursive view counted (n) as (select 1 union all select n + 1 from counted where n < 3)")
+    assert cur.execute("select n from counted order by n").fetchall() == [(1,), (2,), (3,)]
 
 
 @pytest.fixture(scope="module")
