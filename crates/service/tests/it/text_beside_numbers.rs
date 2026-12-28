@@ -151,3 +151,24 @@ fn a_column_of_numbers_and_texts_is_a_number() {
     wrong.truncate(5);
     assert!(wrong.is_empty(), "{count}:\n{}", wrong.join("\n"));
 }
+
+/// The mark on the planner's casts stays out of a column's metadata, which the
+/// sides of a recursive CTE must share.
+#[test]
+fn minus_a_text_recurses() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("tester".into()),
+    };
+    let token = svc
+        .login(&credentials, &RequestedContext::default())
+        .unwrap()
+        .session_token;
+    let sql = "with recursive r(n, i) as (select -t, 1 from (select column1::varchar t \
+               from values ('5'), ('6')) union all select n - 1, i + 1 from r where i < 2) \
+               select n from r";
+    assert_eq!(svc.execute(&token, sql).unwrap().rows.len(), 4);
+}
