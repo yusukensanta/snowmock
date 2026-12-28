@@ -541,6 +541,7 @@ fn a_far_timestamp_can_be_a_variable_and_a_cell() {
         "select '10000-01-01 00:00:00'::timestamp_ntz",
         "select column1::timestamp_ntz from values ('10000-01-01 00:00:00')",
         "select (chr(1) || '99999999999999999-01-01 00:00:00')::timestamp_ntz",
+        "select (chr(1) || '-9223372036854775808-01-01 00:00:00')::timestamp_ntz",
     ] {
         assert_eq!(rows(&s, sql).unwrap_err().code, "100035", "{sql}");
     }

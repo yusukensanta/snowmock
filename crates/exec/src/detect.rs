@@ -167,7 +167,7 @@ fn any_year(text: &str) -> Option<(i128, Option<i32>)> {
     let (year, rest) = text.split_at(text.len() - digits.len() + digits.find('-')?);
     let year: i64 = year.parse().ok()?;
     // Far more than a timestamp has, and few enough to compute with.
-    if (0..=9999).contains(&year) || year.abs() > 1_000_000 {
+    if (0..=9999).contains(&year) || year.unsigned_abs() > 1_000_000 {
         return None;
     }
     let moment = moment(&format!("{:04}{rest}", 2000 + year.rem_euclid(400)))?;
