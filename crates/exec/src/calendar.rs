@@ -423,7 +423,7 @@ impl Planner {
             Some(bound) => slice_end(bound)?,
         };
         let part = lit(part.canonical());
-        let args = vec![value.clone(), lit(length), part, lit(end)];
+        let args = vec![value.clone(), length, part, lit(end)];
         Ok(Some(self.call(Which::TimeSlice, args)))
     }
 
@@ -482,9 +482,9 @@ impl Planner {
     }
 }
 
-/// The length of `TIME_SLICE`'s slices, a constant whole number above 0;
-/// `None` for NULL.
-fn slice_length(length: &Expr, schema: &DFSchema) -> Result<Option<i64>> {
+/// The length of `TIME_SLICE`'s slices: a whole number, which each row can
+/// have its own; `None` for a written NULL.
+fn slice_length(length: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
     let constant = match length {
         Expr::Literal(value, _) if value.is_null() => return Ok(None),
         Expr::Literal(value, _) => Some((value.clone(), false)),
@@ -494,38 +494,62 @@ fn slice_length(length: &Expr, schema: &DFSchema) -> Result<Option<i64>> {
         },
         _ => None,
     };
-    let Some((value, negative)) = constant else {
-        return Err(sf(SfError::not_supported(
-            "TIME_SLICE with a length that isn't a constant",
-        )));
-    };
-    let ty = value.data_type();
-    let whole = ty.is_integer() || matches!(ty, DataType::Decimal128(_, 0));
-    if !whole {
+    let refused = || -> Result<DataFusionError> {
         let ty = type_name(length, schema)?;
-        let message = format!("\ninvalid type [{ty}] for parameter 'slice-length'");
-        return Err(compile_error("001007", "22023", &message));
+        Ok(not_a_length(&ty))
+    };
+    let Some((value, negative)) = constant else {
+        // Its value is checked in each row.
+        let ty = length.type_of(schema)?;
+        if !is_length(&ty) {
+            return Err(refused()?);
+        }
+        return Ok(Some(length.clone()));
+    };
+    if !is_length(&value.data_type()) {
+        return Err(refused()?);
     }
-    let number = value.cast_to(&DataType::Int64)?;
-    let ScalarValue::Int64(Some(number)) = number else {
+    let number = value.cast_to(&DataType::Decimal128(38, 0))?;
+    let ScalarValue::Decimal128(Some(number), ..) = number else {
         return Ok(None);
     };
     let number = if negative { -number } else { number };
-    // Longer slices than any that the calendar has.
-    if (1..=i64::from(i32::MAX)).contains(&number) {
-        return Ok(Some(number));
+    checked_length(number).map(|n| Some(lit(n)))
+}
+
+/// Whether a value of `ty` can be the length of a slice.
+fn is_length(ty: &DataType) -> bool {
+    ty.is_integer() || matches!(ty, DataType::Decimal128(_, 0) | DataType::Null)
+}
+
+fn not_a_length(ty: &str) -> DataFusionError {
+    let message = format!("\ninvalid type [{ty}] for parameter 'slice-length'");
+    compile_error("001007", "22023", &message)
+}
+
+/// `length`, if it is above 0.
+fn checked_length(length: i128) -> Result<i64> {
+    // Longer slices than any that the calendar has are refused too.
+    if let Ok(length @ 1..=2_147_483_647) = i64::try_from(length) {
+        return Ok(length);
     }
-    let message = format!("\ninvalid value [{number}] for parameter 'slice-length'");
+    let message = format!("\ninvalid value [{length}] for parameter 'slice-length'");
     Err(compile_error("001008", "22023", &message))
 }
 
+/// `002150`: a part that is an expression.
+fn not_a_name(part: &Expr, function: &str) -> DataFusionError {
+    let message = format!(
+        "\nDate/time component [{} ]for function {function} needs to be an identifier or a \
+         string literal.",
+        written(part)
+    );
+    compile_error("002150", "42601", &message)
+}
 /// The part of `TIME_SLICE`, a string or a word.
 fn slice_part(part: &Expr, schema: &DFSchema) -> Result<Part> {
     let Some(name) = part_name(part, schema) else {
-        return Err(sf(SfError::not_supported(format!(
-            "TIME_SLICE with the part {}",
-            written(part)
-        ))));
+        return Err(not_a_name(part, "TIME_SLICE"));
     };
     match Part::parse(name) {
         Some(part)
@@ -548,7 +572,7 @@ fn slice_part(part: &Expr, schema: &DFSchema) -> Result<Part> {
 fn slice_end(bound: &Expr) -> Result<bool> {
     let name = match bound {
         Expr::Literal(value, _) => value.try_as_str().flatten(),
-        _ => None,
+        _ => return Err(not_a_name(bound, "TIME_SLICE")),
     };
     match name.map(str::to_ascii_uppercase).as_deref() {
         Some("START") => Ok(false),
@@ -584,12 +608,13 @@ fn part_name<'a>(part: &'a Expr, schema: &DFSchema) -> Option<&'a str> {
 
 /// The part of `LAST_DAY`, a string or a word.
 fn last_day_part(part: &Expr, schema: &DFSchema) -> Result<Part> {
-    let name = part_name(part, schema);
-    let Some(name) = name else {
-        return Err(sf(SfError::not_supported(format!(
-            "LAST_DAY with the part {}",
-            written(part)
-        ))));
+    // A column is read as the name of a part.
+    let name = match part_name(part, schema) {
+        Some(name) => name,
+        None => match part {
+            Expr::Column(column) | Expr::OuterReferenceColumn(_, column) => column.name.as_str(),
+            _ => return Err(not_a_name(part, "LAST_DAY")),
+        },
     };
     match Part::parse(name) {
         Some(part @ (Part::Year | Part::Quarter | Part::Month | Part::Week)) => Ok(part),
@@ -797,11 +822,10 @@ impl Calendar {
                 };
                 let slice = Slice {
                     part,
-                    length: length.as_primitive::<Int64Type>().value(0),
                     end: end.as_boolean().value(0),
                     week_start: self.week_start,
                 };
-                slice.of(value)?
+                slice.of(value, length)?
             }
         })
     }
@@ -998,18 +1022,17 @@ fn timestamps(args: &[ArrayRef], rows: usize, kind: Zone, session: Tz) -> Result
 #[derive(Debug, Clone, Copy)]
 struct Slice {
     part: Part,
-    length: i64,
     end: bool,
     week_start: u8,
 }
 
 impl Slice {
     /// Where the slice of a wall clock starts, or ends.
-    fn cut(self, wall: i128) -> Result<i128> {
+    fn cut(self, wall: i128, length: i64) -> Result<i128> {
         // `end` moves on by one slice.
         let next = i64::from(self.end);
         if let Some(step) = self.part.step() {
-            let step = i128::from(step) * i128::from(self.length);
+            let step = i128::from(step) * i128::from(length);
             return Ok((wall.div_euclid(step) + i128::from(next)) * step);
         }
         let (day, _) = split(wall)?;
@@ -1019,7 +1042,7 @@ impl Slice {
                     Part::Week => (cut_day(0, Part::Week, self.week_start), 7),
                     _ => (0, 1),
                 };
-                let size = self.length.checked_mul(days).ok_or_else(out_of_range)?;
+                let size = length.checked_mul(days).ok_or_else(out_of_range)?;
                 let count = (day - anchor).div_euclid(size) + next;
                 count.checked_mul(size).and_then(|d| d.checked_add(anchor))
             }
@@ -1029,7 +1052,7 @@ impl Slice {
                     Part::Quarter => 3,
                     _ => 1,
                 };
-                let size = self.length.checked_mul(months).ok_or_else(out_of_range)?;
+                let size = length.checked_mul(months).ok_or_else(out_of_range)?;
                 let (year, month, _) = civil_from_days(day);
                 let since = (year - 1970) * 12 + month - 1;
                 let count = since.div_euclid(size) + next;
@@ -1039,10 +1062,20 @@ impl Slice {
         Ok(i128::from(day.ok_or_else(out_of_range)?) * DAY)
     }
 
-    fn of(self, values: &ArrayRef) -> Result<ArrayRef> {
+    fn of(self, values: &ArrayRef, lengths: &ArrayRef) -> Result<ArrayRef> {
+        let lengths = arrow::compute::cast(lengths, &DataType::Decimal128(38, 0))?;
+        let lengths = lengths.as_primitive::<arrow::datatypes::Decimal128Type>();
         let cut = walls(values, zone("UTC")?)?
             .into_iter()
-            .map(|wall| wall.map(|wall| self.cut(wall)).transpose())
+            .zip(lengths)
+            .map(|(wall, length)| {
+                // A NULL length gives NULL, whatever the value is.
+                let Some(length) = length else {
+                    return Ok(None);
+                };
+                let length = checked_length(length)?;
+                wall.map(|wall| self.cut(wall, length)).transpose()
+            })
             .collect::<Result<Vec<_>>>()?;
         Ok(match values.data_type() {
             DataType::Date32 => Arc::new(
@@ -1114,6 +1147,15 @@ impl ScalarUDFImpl for Calendar {
         let mut scaled = || {
             entries.insert(SCALE.to_string(), "9".to_string());
         };
+        // The planner saw the type of a `CASE` before its branches had one.
+        if self.which == Which::TimeSlice
+            && let Some(length) = args.arg_fields.get(1)
+            && !is_length(length.data_type())
+        {
+            let ty = length.data_type();
+            let ty = crate::sf_type_of(ty).map_or_else(|_| ty.to_string(), |t| t.to_string());
+            return Err(not_a_length(&ty));
+        }
         let ty = match self.which {
             Which::LastDay | Which::NextDay | Which::PreviousDay | Which::DateFromParts => {
                 DataType::Date32
@@ -1193,5 +1235,53 @@ mod tests {
         assert_eq!(weekday(" saturdayxyz").unwrap(), 5);
         assert_eq!(weekday("MO").unwrap(), 0);
         assert!(weekday("f").is_err());
+    }
+
+    fn query(sql: &str) -> std::result::Result<Vec<Vec<snowmock_core::Value>>, String> {
+        let engine = crate::Engine::new(snowmock_storage::PartitionStore::in_memory());
+        let at = snowmock_core::Timestamp::from_micros(0);
+        let result = engine.query(sql, vec![], at);
+        result.map(|r| r.rows).map_err(|e| e.to_string())
+    }
+
+    /// Recorded on Snowflake 2026-12-28 (#735).
+    #[test]
+    fn a_slice_length_can_differ_by_row() {
+        // 2026-05-17 is day 20590.
+        let sql = "select time_slice(date '2026-05-17', n, 'month') \
+                   from (values (1), (2), (null)) t(n)";
+        let date = |days| vec![snowmock_core::Value::Date(days)];
+        let mut expected = vec![date(20_574), date(20_574)];
+        expected.push(vec![snowmock_core::Value::Null]);
+        assert_eq!(query(sql), Ok(expected));
+    }
+
+    /// Recorded on Snowflake 2026-12-28 (#735).
+    #[test]
+    fn what_is_no_length_or_part_is_refused() {
+        let from = "from (values (0, 'month', 1.5)) t(z, p, k)";
+        for (call, code) in [
+            ("time_slice(date '2026-05-17', z, 'month')", "001008"),
+            ("time_slice(date '2026-05-17', k, 'month')", "001007"),
+            (
+                "time_slice(date '2026-05-17', case when z = 0 then 1 else 1.5 end, 'month')",
+                "001007",
+            ),
+            (
+                "time_slice(date '2026-05-17', -99999999999999999999, 'month')",
+                "001008",
+            ),
+            (
+                "time_slice(date '2026-05-17', z - 99999999999999999999, 'month')",
+                "001008",
+            ),
+            ("time_slice(date '2026-05-17', 2, p)", "002150"),
+            ("time_slice(date '2026-05-17', 2, 'month', p)", "002150"),
+            ("last_day(date '2026-05-17', p)", "002151"),
+            ("last_day(date '2026-05-17', upper(p))", "002150"),
+        ] {
+            let error = query(&format!("select {call} {from}")).unwrap_err();
+            assert!(error.contains(code), "{call}: {error}");
+        }
     }
 }
