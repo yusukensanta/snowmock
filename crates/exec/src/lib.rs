@@ -1442,7 +1442,7 @@ async fn plan(
         let (state, plan) =
             parsed.map_err(|e| failed.take().unwrap_or_else(|| engine_error(&e)))?;
         let (plan, columns) =
-            list_cells::typed(ctx, plan, columns, &time.formats).map_err(|e| engine_error(&e))?;
+            list_cells::typed(ctx, plan, columns).map_err(|e| engine_error(&e))?;
         // Some widths are only seen in the plan.
         if first && list_cells::set(ctx, columns).map_err(|e| engine_error(&e))? {
             first = false;
