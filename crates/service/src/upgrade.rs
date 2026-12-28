@@ -380,16 +380,13 @@ mod tests {
                 old.execute(&token, &sql).unwrap();
             }
         }
-        let db = rusqlite::Connection::open(&file).unwrap();
-        db.execute_batch(
-            "CREATE TRIGGER no BEFORE UPDATE ON objects BEGIN SELECT RAISE(ABORT, 'no'); END",
-        )
-        .unwrap();
+        let store = SqliteStore::open(&file).unwrap();
+        store.refuse_object_changes(true).unwrap();
         let error = open(&file).check_data().unwrap_err();
         assert_eq!(error.code, "SNOWMOCK-0004");
-        db.execute_batch("DROP TRIGGER no; UPDATE objects SET properties = 'not json'")
-            .unwrap();
-        drop(db);
+        store.refuse_object_changes(false).unwrap();
+        store.damage_object_properties().unwrap();
+        drop(store);
         open(&file).check_data().unwrap();
         assert!(!holds(&file, &secret));
         std::fs::remove_file(&file).unwrap();
