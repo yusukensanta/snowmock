@@ -154,11 +154,15 @@ fn sql_body(tokens: &[TokenWithSpan]) -> Option<&str> {
     let word = |t: &Token, word: &str| matches!(t, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word));
     let mut before: Option<&Token> = None;
     for token in code {
-        if before.is_some_and(|b| word(b, "LANGUAGE")) && !word(token, "SQL") {
-            // `language string` is a parameter.
+        if before.is_some_and(|b| word(b, "LANGUAGE")) {
+            // Also written as a string. `language string` is a parameter.
+            let named = |name: &str| match token {
+                Token::SingleQuotedString(written) => written.eq_ignore_ascii_case(name),
+                _ => word(token, name),
+            };
             if ["JAVASCRIPT", "PYTHON", "JAVA", "SCALA"]
-                .iter()
-                .any(|l| word(token, l))
+                .into_iter()
+                .any(named)
             {
                 return None;
             }
@@ -251,6 +255,7 @@ mod tests {
             "create or replace pipe p as copy into t from (select x'a' from @s)",
             "alter task k modify as select X'ABC'",
             "create function f() returns string language javascript as $$ return x'a'; $$",
+            "create function f() returns string language 'javascript' as $$ return x'a'; $$",
         ] {
             assert!(check_binary_literals(sql).is_ok(), "{sql}");
         }
