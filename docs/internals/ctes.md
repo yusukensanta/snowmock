@@ -31,7 +31,7 @@ A wildcard beside a column of the same name, `SELECT r.id, r.* FROM r`, is writt
 
 ### A column list after an alias
 
-As recorded on Snowflake 2026-12-27 (#1042): a list that names fewer columns than the source has renames the first ones; one that names more is `001087` under the alias; after a reference to a `WITH` query it is ignored, however long, so `cte_names.rs` drops it there. The engine takes only a list that names every column, so `alias_columns.rs` in `snowmock-exec` plans the source without the alias, counts its columns and completes the list or refuses it.
+As recorded on Snowflake 2026-12-27 (#1042): a list that names fewer columns than the source has renames the first ones; one that names more is `001087` under the alias; after a reference to a `WITH` query it is ignored, however long, so `cte_names.rs` drops it there. That holds for a recursion's reference to itself too (recorded 2026-12-28, #1084), where its names name nothing. The engine takes only a list that names every column, so `alias_columns.rs` in `snowmock-exec` plans the source without the alias, counts its columns and completes the list or refuses it.
 
 A `WITH` query is computed once: every place that reads it has the same values of `RANDOM()`, `UUID_STRING()`, `SEQ4()` and `seq.NEXTVAL`, also through other `WITH` queries (recorded 2026-12-26, #634). The engine plans the query in each place. `SEQn` counts the rows of its place and so gives the same there; for the others `computed_once.rs` refuses a statement that would compute such a query more than once. It runs when the statement is rendered, with sequences and SQL functions written out.
 

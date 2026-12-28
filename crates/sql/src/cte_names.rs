@@ -237,7 +237,10 @@ impl Walk {
             format!("{name}{MARK}{}", self.renamed)
         });
         let outer = self.visible.len();
-        if recursion && !shadowed {
+        // To drop the list after a recursion's reference to itself (#1084), its
+        // name is seen inside it.
+        let own = recursion || (self.drop_lists && anchor(&cte.query.body).is_some());
+        if own && !shadowed {
             self.visible.push((name.clone(), new.clone()));
         }
         if !self.rename {
