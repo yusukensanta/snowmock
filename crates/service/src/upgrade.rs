@@ -57,7 +57,7 @@ pub(crate) fn routines(store: &dyn MetadataStore, now: Timestamp) -> SfResult<()
     Ok(())
 }
 
-/// Secrets of stages that v0.17.0 and earlier kept: `ENCRYPTION` of a stage, and
+/// Secrets of stages that v0.18.0 and earlier kept: `ENCRYPTION` of a stage, and
 /// the clauses in the text of a task, a pipe or a procedure (ADR 0017).
 pub(crate) fn secrets(store: &dyn MetadataStore) -> SfResult<()> {
     store.rewrite_object_texts(&mut |kind, properties, definition| {
