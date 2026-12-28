@@ -206,6 +206,20 @@ pub(crate) fn range_keys(plan: LogicalPlan) -> Result<LogicalPlan> {
             return Ok(Transformed::no(node));
         };
         let schema = input_schema(&node)?;
+        // The windows of a node share their sort key, so they count alike.
+        let mut all_counted = true;
+        node.apply_expressions(|e| {
+            e.apply(|e| {
+                if let Expr::WindowFunction(call) = e
+                    && let frame = &call.params.window_frame
+                    && frame.units == WindowFrameUnits::Range
+                {
+                    all_counted &= counted(&frame.start_bound).is_some()
+                        && counted(&frame.end_bound).is_some();
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })?;
         map_named(node, |e| {
             e.transform_up(|mut e| {
                 let mut changed = false;
@@ -214,7 +228,9 @@ pub(crate) fn range_keys(plan: LogicalPlan) -> Result<LogicalPlan> {
                     && frame.units == WindowFrameUnits::Range
                     && (offset(&frame.start_bound) || offset(&frame.end_bound))
                 {
-                    let counted = counted(&frame.start_bound).zip(counted(&frame.end_bound));
+                    let counted = counted(&frame.start_bound)
+                        .zip(counted(&frame.end_bound))
+                        .filter(|_| all_counted);
                     for key in &mut call.params.order_by {
                         let Some(own) = engines_type(&key.expr.type_of(&schema)?) else {
                             continue;

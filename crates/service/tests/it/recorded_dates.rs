@@ -710,6 +710,17 @@ fn a_range_of_days_over_far_timestamps() {
             "{ty}"
         );
     }
+    // Beside a window of months over the same key, both count as that one must.
+    column(&svc, &token, "create table near (ts timestamp_ntz)");
+    column(
+        &svc,
+        &token,
+        "insert into near values ('2024-01-01'), ('2024-01-02'), ('2024-02-01')",
+    );
+    let both = "select (count(*) over (order by ts range between interval '1 day' preceding and \
+                current row) * 10 + count(*) over (order by ts range between interval '1 month' \
+                preceding and current row))::varchar from near order by ts";
+    assert_eq!(column(&svc, &token, both), ["11", "22", "13"]);
     let months = svc.execute(
         &token,
         "select count(*) over (order by ts range between interval '1 month' preceding and \
