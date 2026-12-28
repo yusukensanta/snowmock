@@ -18,7 +18,7 @@ VALUES = {
     "int": (T.LongType(), 10**17, 10**17),
     "exact": (T.DecimalType(38, 10), Decimal("-12345678.0123456789"), Decimal("-12345678.0123456789")),
     "real": (T.DoubleType(), 0.1, 0.1),
-    "nan": (T.DoubleType(), float("inf"), float("inf")),
+    "infinite": (T.DoubleType(), float("inf"), float("inf")),
     "text": (T.StringType(), "it's 100% \\ 日本語 🎉\n:x", "it's 100% \\ 日本語 🎉\n:x"),
     "flag": (T.BooleanType(), False, False),
     "day": (T.DateType(), dt.date(1969, 12, 31), dt.date(1969, 12, 31)),
@@ -33,24 +33,30 @@ VALUES = {
 }
 
 
+def check(rows, name, expected):
+    got = [r.C for r in rows]
+    assert got == expected
+    if name == "tz":  # keeps the offset it was given; aware values compare by instant
+        assert {v.utcoffset() for v in got if v} == {PLUS_9.utcoffset(None)}
+
+
 @pytest.mark.parametrize("name", VALUES)
 def test_create_dataframe_and_save_a_type(session, name):
     kind, value, expected = VALUES[name]
     schema = T.StructType([T.StructField("N", T.LongType()), T.StructField("C", kind)])
     frame = session.create_dataframe([[1, value], [2, None]], schema=schema)
-    assert [r.C for r in frame.sort("N").collect()] == [expected, None]
+    check(frame.sort("N").collect(), name, [expected, None])
     frame.write.save_as_table("kept", mode="overwrite")
-    assert [r.C for r in session.table("kept").sort("N").collect()] == [expected, None]
+    check(session.table("kept").sort("N").collect(), name, [expected, None])
 
 
 @pytest.mark.parametrize("name", ["ntz", "ltz", "tz", "day", "raw", "variant"])
 def test_a_large_dataframe_of_a_type(session, name):
-    """Beyond 512 rows Snowpark binds arrays into a temporary table."""
+    """From 512 values (rows times columns) Snowpark binds arrays into a temporary table."""
     kind, value, expected = VALUES[name]
     schema = T.StructType([T.StructField("N", T.LongType()), T.StructField("C", kind)])
     frame = session.create_dataframe([[n, value if n else None] for n in range(600)], schema=schema)
-    got = [r.C for r in frame.sort("N").collect()]
-    assert got == [None] + [expected] * 599
+    check(frame.sort("N").collect(), name, [None] + [expected] * 599)
 
 
 def test_schema_of_a_table(session):
@@ -62,6 +68,15 @@ def test_schema_of_a_table(session):
     assert got["I"] == ("LongType()", False)
     assert got["D"] == ("DecimalType(10, 2)", True)
     assert got["S"] == ("StringType(5)", True)
+    assert [got[n][0] for n in ("F", "B", "DAY", "T", "RAW")] == [
+        "DoubleType()",
+        "BooleanType()",
+        "DateType()",
+        "TimeType()",
+        "BinaryType()",
+    ]
+    assert got["NTZ"][0] == "TimestampType(timezone=TimestampTimeZone('ntz'))"
+    assert got["LTZ"][0] == "TimestampType(timezone=TimestampTimeZone('ltz'))"
     assert got["TZ"] == ("TimestampType(timezone=TimestampTimeZone('tz'))", True)
     assert [got[n][0] for n in ("V", "A", "O")] == ["VariantType()", "ArrayType(StringType())", "MapType(StringType(), StringType())"]
 
@@ -69,6 +84,7 @@ def test_schema_of_a_table(session):
 def test_columns_and_rows(session, emp):
     frame = emp.with_column("twice", F.col("sal") * 2).with_column_renamed("name", "who").drop("dept")
     assert frame.columns == ["ID", "WHO", "SAL", "TWICE"]
+    assert [r.TWICE for r in frame.sort("id").collect()] == [200, 400, 600, None]
     assert emp.select("dept").distinct().sort("dept").collect() == [Row(DEPT="x"), Row(DEPT="y")]
     assert emp.sort(F.col("id").desc()).limit(2, offset=1).select("id").collect() == [Row(ID=3), Row(ID=2)]
     assert emp.drop_duplicates("dept").count() == 2
@@ -92,19 +108,24 @@ def test_sets_joins_and_aggregates(session, emp):
     other = session.create_dataframe([["x", 1]], schema=["dept", "floor"])
     assert emp.union(emp).count() == 4
     assert emp.union_all(emp).count() == 8
-    assert emp.intersect(emp.filter(F.col("id") < 3)).count() == 2
-    assert emp.except_(emp.filter(F.col("id") < 3)).count() == 2
+    def ids(frame):
+        return sorted(r.ID for r in frame.collect())
+
+    first_three = emp.filter(F.col("id") < 4)
+    assert ids(emp.intersect(first_three)) == [1, 2, 3]
+    assert ids(emp.except_(first_three)) == [4]
     assert emp.union_by_name(emp.select("name", "id", "dept", "sal")).count() == 4
-    assert emp.join(other, emp["dept"] == other["dept"], "left").count() == 4
-    assert emp.join(other, "dept", "leftanti").count() == 2
-    assert emp.join(other, "dept", "leftsemi").count() == 2
+    left = emp.join(other, emp["dept"] == other["dept"], "left").sort("id").collect()
+    assert [r.FLOOR for r in left] == [1, 1, None, None]
+    assert ids(emp.join(other, "dept", "leftanti")) == [3, 4]
+    assert ids(emp.join(other, "dept", "leftsemi")) == [1, 2]
     assert emp.cross_join(other).count() == 4
     totals = emp.agg(F.avg("sal"), F.min("name"), F.max("sal"), F.count_distinct("dept")).collect()[0]
     assert tuple(totals) == (Decimal("200.00000"), "a", Decimal("300.00"), 2)
     assert len(emp.rollup("dept").count().collect()) == 3
     assert len(emp.cube("dept").count().collect()) == 3
     pivot = emp.select("dept", "sal", F.lit("s").alias("k")).pivot("k", ["s"]).sum("sal")
-    assert pivot.count() == 2
+    assert sorted((r[0], r[1]) for r in pivot.collect()) == [("x", 300), ("y", 300)]
     assert emp.select("id", "name", "dept").unpivot("val", "col", ["name", "dept"]).count() == 7
     assert emp.stat.corr("id", "sal") == pytest.approx(1.0)
 
@@ -128,6 +149,10 @@ def test_views_and_temporary_tables(session, emp):
     emp.select("dept", "id", "sal", "name").write.save_as_table("by_name", mode="append", column_order="name")
     assert session.table("by_name").filter(F.col("name") == "a").count() == 2
     emp.write.save_as_table("remarked", comment="from snowpark")
+    shown = {r["name"]: (r["kind"], r["comment"]) for r in session.sql("show tables").collect()}
+    assert shown["SHORT_LIVED"][0] == "TEMPORARY"
+    assert shown["PASSING"][0] == "TRANSIENT"
+    assert shown["REMARKED"][1] == "from snowpark"
 
 
 def test_write_pandas_and_to_pandas(session):
@@ -145,19 +170,21 @@ def test_write_pandas_and_to_pandas(session):
 def test_session_state(session, emp):
     session.query_tag = "day one"
     emp.collect()
-    assert session.query_tag == "day one"
+    [tag] = session.sql("show parameters like 'QUERY_TAG'").collect()
+    assert tag["value"] == "day one"
     assert session.get_current_schema() == '"S"'
     assert session.get_current_warehouse() == '"WH"'
-    assert session.get_current_role()
-    assert session.get_current_user()
+    assert session.get_current_role() == '"PUBLIC"'
+    assert session.get_current_user() == '"tester"'
     with session.query_history() as history:
         emp.count()
-    assert history.queries
+    assert "count" in history.queries[0].sql_text.lower()
     job = emp.collect_nowait()
     job.result()
     assert session.sql(f"select count(*) from table(result_scan('{job.query_id}'))").collect()[0][0] == 4
     session.sql("begin").collect()
     session.sql("delete from emp").collect()
+    assert emp.count() == 0
     session.sql("rollback").collect()
     assert emp.count() == 4
 
@@ -165,8 +192,11 @@ def test_session_state(session, emp):
 def test_reading_and_writing_a_stage(session, emp):
     session.sql("create stage out").collect()
     emp.write.csv("@out/csv", header=True)
+    written = session.read.option("PARSE_HEADER", True).csv("@out/csv")
+    assert sorted(r.NAME or "" for r in written.collect()) == ["", "a", "b", "c"]
     emp.write.parquet("@out/parquet")
-    assert session.read.parquet("@out/parquet").count() == 4
+    parquet = session.read.parquet("@out/parquet").collect()
+    assert sorted(r.ID for r in parquet) == [1, 2, 3, 4]
     assert len(session.sql("list @out").collect()) == 2
 
 
