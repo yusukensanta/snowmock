@@ -658,3 +658,62 @@ fn differences_that_are_not_compared() {
         assert_eq!(error.code, "SNOWMOCK-0001", "{sql}: {error}");
     }
 }
+
+/// A `RANGE` window of days and times over timestamps that the engine's own
+/// can't hold (recorded 2026-12-28, #1193).
+#[test]
+fn a_range_of_days_over_far_timestamps() {
+    let (svc, token) = session();
+    column(&svc, &token, "create database d");
+    column(&svc, &token, "use schema d.public");
+    column(&svc, &token, "create table far (ts timestamp_ntz)");
+    column(
+        &svc,
+        &token,
+        "insert into far values ('2500-01-01 00:00:00'), ('2500-01-01 12:00:00'), \
+         ('2500-01-02 00:00:00'), ('2500-01-04 00:00:00'), ('1500-01-01'), (null), \
+         ('9999-12-31 23:00:00')",
+    );
+    for (frame, order, expected) in [
+        (
+            "interval '1 day' preceding and current row",
+            "",
+            ["1", "1", "2", "3", "1", "1", "1"],
+        ),
+        (
+            "current row and interval '1 day' following",
+            "",
+            ["1", "3", "2", "1", "1", "1", "1"],
+        ),
+        (
+            "interval '2 days' preceding and current row",
+            "desc",
+            ["1", "3", "2", "2", "1", "1", "1"],
+        ),
+    ] {
+        let sql = format!(
+            "select c from (select ts, count(*) over (order by ts {order} range between \
+             {frame})::varchar as c from far) order by ts nulls last"
+        );
+        assert_eq!(column(&svc, &token, &sql), expected, "{frame}");
+    }
+    // Also with an open end, and for `TIMESTAMP_LTZ`.
+    for ty in ["ts", "ts::timestamp_ltz"] {
+        let sql = format!(
+            "select c from (select ts, count(*) over (order by {ty} range between unbounded \
+             preceding and interval '12 hours' following)::varchar as c from far) \
+             order by ts nulls last"
+        );
+        assert_eq!(
+            column(&svc, &token, &sql),
+            ["1", "3", "4", "4", "5", "6", "7"],
+            "{ty}"
+        );
+    }
+    let months = svc.execute(
+        &token,
+        "select count(*) over (order by ts range between interval '1 month' preceding and \
+         current row) from far",
+    );
+    assert_eq!(months.err().unwrap().error.code, "SNOWMOCK-0001");
+}

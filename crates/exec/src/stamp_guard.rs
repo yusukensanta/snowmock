@@ -14,10 +14,11 @@
 
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field, FieldRef};
-use datafusion::common::DFSchema;
+use arrow::array::Decimal128Array;
+use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::{
     AggregateFunction, Cast, ScalarFunction, TryCast, WindowFunction,
@@ -25,13 +26,14 @@ use datafusion::logical_expr::expr::{
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::{
-    Expr, LogicalPlan, ScalarUDF, WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition,
+    ColumnarValue, Expr, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    Volatility, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition,
 };
 use datafusion::optimizer::AnalyzerRule;
 use snowmock_core::{SfError, SfType};
 use snowmock_sql::CAST_BINARY_LENGTH;
 
-use crate::instants::{Stamp, engines_type};
+use crate::instants::{self, Stamp, engines_type};
 use crate::ltz::{self, STAMP_CAST, input_schema, map_named};
 use crate::typing::{IsBytes as _, TypeOf as _};
 use crate::{mixed_bytes, sf_type_of, sized, timestamp_scale, timestamp_tz};
@@ -189,9 +191,11 @@ pub(crate) fn check_casts(plan: LogicalPlan) -> Result<LogicalPlan> {
     Ok(plan)
 }
 
-/// `plan` with the key of each `RANGE` window whose frame is an interval as the engine's
-/// own timestamp, from which it can subtract one. It comes after a `TIMESTAMP_TZ` key is
-/// made its instant.
+/// `plan` with the key of each `RANGE` window whose frame is an interval as something the
+/// engine can subtract one from. For a frame of days and times that is the nanoseconds of
+/// each timestamp, which hold every year (#1193). A frame with months or years needs the
+/// engine's own timestamp, which ends in 2262. It comes after a `TIMESTAMP_TZ` key is made
+/// its instant.
 pub(crate) fn range_keys(plan: LogicalPlan) -> Result<LogicalPlan> {
     let offset = |bound: &WindowFrameBound| match bound {
         WindowFrameBound::Preceding(v) | WindowFrameBound::Following(v) => !v.is_null(),
@@ -210,11 +214,21 @@ pub(crate) fn range_keys(plan: LogicalPlan) -> Result<LogicalPlan> {
                     && frame.units == WindowFrameUnits::Range
                     && (offset(&frame.start_bound) || offset(&frame.end_bound))
                 {
+                    let counted = counted(&frame.start_bound).zip(counted(&frame.end_bound));
                     for key in &mut call.params.order_by {
-                        if let Some(own) = engines_type(&key.expr.type_of(&schema)?) {
-                            key.expr = ltz::plain(std::mem::take(&mut key.expr), own);
-                            changed = true;
-                        }
+                        let Some(own) = engines_type(&key.expr.type_of(&schema)?) else {
+                            continue;
+                        };
+                        let value = std::mem::take(&mut key.expr);
+                        key.expr = if let Some((start, end)) = &counted {
+                            let frame = &call.params.window_frame;
+                            call.params.window_frame =
+                                WindowFrame::new_bounds(frame.units, start.clone(), end.clone());
+                            ScalarUDF::new_from_impl(Nanoseconds::new()).call(vec![value])
+                        } else {
+                            ltz::plain(value, own)
+                        };
+                        changed = true;
                     }
                 }
                 Ok(Transformed::new_transformed(e, changed))
@@ -222,6 +236,71 @@ pub(crate) fn range_keys(plan: LogicalPlan) -> Result<LogicalPlan> {
         })
     })
     .map(|t| t.data)
+}
+
+/// The type of a count of nanoseconds: whole, and wide enough for every timestamp.
+const NANOSECONDS: DataType = DataType::Decimal128(38, 0);
+
+/// `bound` in nanoseconds, if its interval has no months: those aren't of one length.
+fn counted(bound: &WindowFrameBound) -> Option<WindowFrameBound> {
+    let count = |value: &ScalarValue| {
+        if value.is_null() {
+            return Some(ScalarValue::Decimal128(None, 38, 0));
+        }
+        let interval = value
+            .cast_to(&DataType::Interval(IntervalUnit::MonthDayNano))
+            .ok()?;
+        let ScalarValue::IntervalMonthDayNano(Some(interval)) = interval else {
+            return None;
+        };
+        let nanos =
+            i128::from(interval.days) * 86_400_000_000_000 + i128::from(interval.nanoseconds);
+        (interval.months == 0).then_some(ScalarValue::Decimal128(Some(nanos), 38, 0))
+    };
+    Some(match bound {
+        WindowFrameBound::Preceding(v) => WindowFrameBound::Preceding(count(v)?),
+        WindowFrameBound::Following(v) => WindowFrameBound::Following(count(v)?),
+        WindowFrameBound::CurrentRow => WindowFrameBound::CurrentRow,
+    })
+}
+
+/// The nanoseconds since 1970 of a `TIMESTAMP_NTZ` or `TIMESTAMP_LTZ`.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Nanoseconds {
+    signature: Signature,
+}
+
+impl Nanoseconds {
+    fn new() -> Self {
+        Self {
+            signature: Signature::any(1, Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for Nanoseconds {
+    fn name(&self) -> &'static str {
+        "snowmock_nanoseconds"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _args: &[DataType]) -> Result<DataType> {
+        Ok(NANOSECONDS)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let [value] = args.args.as_slice() else {
+            return internal_err!("{} takes one value", self.name());
+        };
+        let array = value.to_array(args.number_rows)?;
+        let out: Decimal128Array = instants::values(&array)?.collect();
+        Ok(ColumnarValue::Array(Arc::new(
+            out.with_data_type(NANOSECONDS),
+        )))
+    }
 }
 
 /// Refuses what would take a timestamp for a `BINARY`.
