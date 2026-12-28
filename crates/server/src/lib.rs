@@ -205,13 +205,15 @@ pub async fn serve(
     let open = Open::default();
     // Ends with the runtime.
     tokio::spawn(expire_statements(Arc::clone(&service)));
-    let app = router_with(service, open.clone(), Held::new(answer_within))
+    let held = Held::new(answer_within);
+    let app = router_with(service, open.clone(), held.clone())
         .into_make_service_with_connect_info::<std::net::SocketAddr>();
     let stopping = Arc::new(Notify::new());
     let signal = {
         let stopping = Arc::clone(&stopping);
         async move {
             shutdown_signal().await;
+            held.stop();
             stopping.notify_one();
         }
     };

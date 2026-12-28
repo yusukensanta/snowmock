@@ -5,6 +5,7 @@
 //! request again after a while, and the statement would run once more.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -91,6 +92,8 @@ struct Entries {
 pub(crate) struct Held {
     within: Duration,
     entries: Arc<Mutex<Entries>>,
+    /// Whether the server is stopping.
+    stopping: Arc<AtomicBool>,
 }
 
 impl Held {
@@ -98,7 +101,18 @@ impl Held {
         Self {
             within,
             entries: Arc::default(),
+            stopping: Arc::default(),
         }
+    }
+
+    /// From now on no request is answered before its statement has ended: the server
+    /// takes no new connection, on which the driver might ask for the result.
+    pub(crate) fn stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
     }
 
     /// How long a request waits for its statement.

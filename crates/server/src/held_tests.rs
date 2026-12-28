@@ -274,3 +274,25 @@ fn the_result_of_a_session_that_is_closed_is_not_given() {
         assert_eq!(answer["code"], "390111", "{answer}");
     });
 }
+
+/// Its driver wouldn't ask for the result (#1201).
+#[test]
+fn a_request_that_asked_not_to_wait_is_not_answered_as_in_progress() {
+    run(async {
+        let server = Server::new();
+        let token = server.login("alice").await;
+        let held = server.held(&token).await;
+        let (app, sender) = (server.app.clone(), token.clone());
+        let sent = tokio::spawn(async move {
+            let request = Request::post("/queries/v1/query-request");
+            let body = json!({"sqlText": "select 1", "asyncExec": true}).to_string();
+            Server::send(&app, request, &sender, &body).await
+        });
+        while server.service.running_requests() < 2 {
+            tokio::task::yield_now().await;
+        }
+        drop(held);
+        let answer = parsed(&sent.await.unwrap());
+        assert_eq!(answer["data"]["rowset"], json!([["1"]]), "{answer}");
+    });
+}

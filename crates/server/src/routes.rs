@@ -180,6 +180,7 @@ pub(crate) async fn query(
     // describeOnly: drivers preparing a statement (executemany, prepared
     // statements) want its result shape and arrayBindSupported, not a run.
     let describe_only = req.describe_only;
+    let async_exec = req.async_exec;
     let sent: Vec<_> = req.parameters.into_iter().collect();
     // A describe-only request has no use for staged binds.
     let staged_at = req.bind_stage.filter(|_| !describe_only);
@@ -215,6 +216,11 @@ pub(crate) async fn query(
     // Its first poll, where it takes its place in its session, is here.
     if let Ok(outcome) = tokio::time::timeout(state.held.within(), &mut statement).await {
         return render(outcome);
+    }
+    // A request that asked not to wait is answered when its statement has ended, as
+    // before: its driver doesn't ask for the result of one that is in progress.
+    if async_exec || state.held.is_stopping() {
+        return render(statement.await);
     }
     let running = state.held.add(query_id.clone(), user);
     tokio::spawn(async move {
