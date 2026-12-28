@@ -23,6 +23,7 @@
 //! without an end, so [`PATH_FUNCTION`] fails for it.
 
 mod join;
+mod join_names;
 
 use std::ops::ControlFlow;
 

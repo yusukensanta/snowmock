@@ -952,3 +952,156 @@ snowmock: ERR SNOWMOCK-0001
 
 > select connect_by_root (h.name), h.id from ~t h, ~g g where g.id = h.id start with h.id = 1 connect by h.parent = prior h.id order by 2
 [{"ID":1,"NAME":"root"},{"ID":2,"NAME":"root"},{"ID":3,"NAME":"root"},{"ID":4,"NAME":"root"},{"ID":4,"NAME":"root"}]
+
+> CREATE TABLE ~emp (id INT, mgr INT, name VARCHAR(10), dept INT)
+ok
+
+> INSERT INTO ~emp VALUES (1,NULL,'a',10),(2,1,'b',10),(3,2,'c',20),(4,2,'d',20),(5,3,'e',10)
+[{"#rows inserted":5}]
+
+> CREATE TABLE ~dept (dept INT, title VARCHAR(10))
+ok
+
+> INSERT INTO ~dept VALUES (10,'x'),(20,'y')
+[{"#rows inserted":2}]
+
+> select e.id, m.name boss from ~emp e join ~emp m on e.mgr = m.id start with e.id = 2 connect by prior e.id = e.mgr order by 1
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'MGR'
+
+> select e.id, m.name boss from ~emp e join ~emp m on e.mgr = m.id start with e.id = 2 connect by e.mgr = prior m.id order by 1
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'MGR'
+
+> select e.id, e.mgr, m.name boss from ~emp e join ~emp m on e.mgr = m.id start with e.id = 2 connect by prior e.id = e.mgr order by 1
+[{"BOSS":"a","ID":2,"MGR":1},{"BOSS":"b","ID":3,"MGR":2},{"BOSS":"b","ID":4,"MGR":2},{"BOSS":"c","ID":5,"MGR":3}]
+
+> select e.id, e.mgr, m.id mid from ~emp e join ~emp m on e.mgr = m.id start with e.id = 2 connect by prior m.id = e.mgr order by 1
+[{"ID":2,"MGR":1,"MID":1},{"ID":3,"MGR":2,"MID":2},{"ID":4,"MGR":2,"MID":2},{"ID":5,"MGR":3,"MID":3}]
+
+> select e.id x, m.mgr from ~emp e join ~emp m on e.mgr = m.id start with e.id = 2 connect by prior e.id = e.mgr order by 1
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'ID'
+snowmock: ERR 2025 42S21 SQL compilation error:
+duplicate column name 'MGR'
+
+> select e.id as a, e.mgr as b from ~emp e join ~emp m on e.mgr = m.id start with e.id = 2 connect by prior e.id = e.mgr order by 1
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'MGR'
+
+> select m.id from ~emp e join ~emp m on e.mgr = m.id start with e.id = 2 connect by prior e.id = e.mgr order by 1
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'MGR'
+snowmock: ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> select e.id from ~emp e, ~emp m where e.mgr = m.id start with e.id = 2 connect by prior e.name = e.name order by 1
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'NAME'
+
+> select e.id, d.title from ~emp e join ~dept d on e.dept = d.dept start with e.id = 1 connect by prior e.id = e.mgr order by 1
+[{"ID":1,"TITLE":"x"},{"ID":2,"TITLE":"x"},{"ID":3,"TITLE":"y"},{"ID":4,"TITLE":"y"},{"ID":5,"TITLE":"x"}]
+
+> select e.id, e.dept from ~emp e join ~dept d on e.dept = d.dept start with e.id = 1 connect by prior e.id = e.mgr and e.dept > 0 order by 1
+[{"DEPT":10,"ID":1},{"DEPT":10,"ID":2},{"DEPT":20,"ID":3},{"DEPT":20,"ID":4},{"DEPT":10,"ID":5}]
+
+> select e.id from ~emp e join ~dept d on e.dept = d.dept start with e.id = 1 connect by prior e.id = e.mgr and e.dept > 0 order by 1
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'DEPT'
+
+> select e.id from ~emp e join ~dept d on e.dept = d.dept start with e.id = 1 connect by prior e.id = e.mgr and prior e.dept > 0 order by 1
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'DEPT'
+
+> select e.id from ~emp e join ~dept d on e.dept = d.dept start with e.id = 1 connect by prior e.dept = e.mgr * 10 order by 1
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'DEPT'
+
+> select e.id, d.title from ~emp e, ~dept d start with e.id = 1 and d.dept = 10 connect by prior e.id = e.mgr and prior d.dept = d.dept order by 1
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'DEPT'
+
+> select e.id from ~emp e join ~dept d on e.dept = d.dept where e.dept = 10 start with e.id = 1 connect by prior e.id = e.mgr order by 1
+[{"ID":1},{"ID":2},{"ID":5}]
+
+> select e.id from ~emp e join ~dept d on e.dept = d.dept start with e.dept = 10 connect by prior e.id = e.mgr order by 1
+[{"ID":1},{"ID":2},{"ID":2},{"ID":3},{"ID":3},{"ID":4},{"ID":4},{"ID":5},{"ID":5},{"ID":5}]
+
+> select e.id from ~emp e join ~dept d on e.dept = d.dept start with e.dept = 10 and d.dept = 10 connect by prior e.id = e.mgr order by 1
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'DEPT'
+
+> select d.dept from ~emp e join ~dept d on e.dept = d.dept start with e.dept = 10 connect by prior e.id = e.mgr order by 1
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'DEPT'
+
+> select g.tag from ~t h join ~g g on g.id = h.id start with h.id = 1 connect by h.parent = prior h.id order by 1
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'ID'
+
+> select g.id, g.tag from ~t h join ~g g on g.id = h.id start with h.id = 1 connect by h.parent = prior h.id order by 1, 2
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> select g.id from ~g g join ~t h on g.id = h.id start with h.id = 1 connect by h.parent = prior h.id order by 1
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> select h.name as id from ~t h join ~g g on g.id = h.id start with h.id = 1 connect by h.parent = prior h.id order by 1
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> select h.id from ~t h join ~g g on g.id = h.id start with g.id = 1 connect by h.parent = prior h.id order by 1
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> select h.id from ~t h join ~g g on g.id = h.id where g.id <> 3 start with h.id = 1 connect by h.parent = prior h.id order by 1
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> select h.id, sys_connect_by_path(g.id, '/') p from ~t h join ~g g on g.id = h.id start with h.id = 1 connect by h.parent = prior h.id order by 1
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> select h.id from ~t h, ~g g start with h.id = 1 and g.id = 1 connect by h.parent = prior h.id and g.id = prior g.id + 1 order by 1
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> select h.id, connect_by_root g.id r from ~t h join ~g g on g.id = h.id start with h.id = 1 connect by h.parent = prior h.id order by 1
+[{"ID":1,"R":1},{"ID":2,"R":1},{"ID":3,"R":1},{"ID":4,"R":1},{"ID":4,"R":1}]
+
+> select h.id from ~t h join ~g g on g.id = h.id start with h.id = 1 connect by h.parent = prior g.id order by 1
+[{"ID":1},{"ID":2},{"ID":3},{"ID":4},{"ID":4}]
+
+> select h.id from ~t h join ~g g on g.id = h.id start with h.id = 1 connect by h.parent = prior h.id and h.id > 0 order by 1
+[{"ID":1},{"ID":2},{"ID":3},{"ID":4},{"ID":4}]
+
+> select h.id from ~t h join ~g g on g.id = h.id start with h.id = 1 connect by h.parent = prior h.id and prior g.id > 0 order by 1
+[{"ID":1},{"ID":2},{"ID":3},{"ID":4},{"ID":4}]
+
+> select m.id, e.mgr from ~emp e left join ~emp m on e.mgr = m.id and m.id > 1 start with e.mgr = 1 connect by prior e.id = e.mgr order by 1
+[{"ID":null,"MGR":1}]
+
+> select h.id, connect_by_root h.name, sys_connect_by_path(h.name, '/') p from ~t h join ~g g on g.id = h.id start with h.id = 1 connect by h.parent = prior h.id order by 1
+[{"ID":1,"NAME":"root","P":"/root"},{"ID":2,"NAME":"root","P":"/root/a"},{"ID":3,"NAME":"root","P":"/root/b"},{"ID":4,"NAME":"root","P":"/root/a/c"},{"ID":4,"NAME":"root","P":"/root/a/c"}]
+
+> select h.id, connect_by_root h.name from ~t h join ~g g on g.id = h.id start with h.name = 'root' connect by h.parent = prior h.id order by 1
+[{"ID":1,"NAME":"root"},{"ID":2,"NAME":"root"},{"ID":3,"NAME":"root"},{"ID":4,"NAME":"root"},{"ID":4,"NAME":"root"}]
+
+> select h.id, sys_connect_by_path(h.name, '/') as name from ~t h join ~g g on g.id = h.id start with h.id = 1 connect by h.parent = prior h.id order by 1
+[{"ID":1,"NAME":"/root"},{"ID":2,"NAME":"/root/a"},{"ID":3,"NAME":"/root/b"},{"ID":4,"NAME":"/root/a/c"},{"ID":4,"NAME":"/root/a/c"}]
+
+> select h.id, upper(h.name) as name from ~t h join ~g g on g.id = h.id start with h.name = 'root' connect by h.parent = prior h.id order by 1
+[{"ID":1,"NAME":"ROOT"},{"ID":2,"NAME":"A"},{"ID":3,"NAME":"B"},{"ID":4,"NAME":"C"},{"ID":4,"NAME":"C"}]
+
+> select h.id + 0 as id from ~t h join ~g g on g.id = h.id start with h.id = 1 connect by h.parent = prior h.id order by 1
+[{"ID":1},{"ID":2},{"ID":3},{"ID":4},{"ID":4}]
+snowmock: ERR SNOWMOCK-0001
+
+> select h.id, upper(h.name) as name from ~t h join ~g g on g.id = h.id start with h.id = 1 connect by h.parent = prior h.id and prior h.name <> 'A' order by 1
+[{"ID":1,"NAME":"ROOT"},{"ID":2,"NAME":"A"},{"ID":3,"NAME":"B"}]
+snowmock: ERR SNOWMOCK-0001
+
+> select id, upper(name) as name from ~t start with id = 1 connect by parent = prior id and prior name <> 'A' order by 1
+[{"ID":1,"NAME":"ROOT"},{"ID":2,"NAME":"A"},{"ID":3,"NAME":"B"},{"ID":5,"NAME":"D"}]
+snowmock: [{"ID":1,"NAME":"ROOT"},{"ID":2,"NAME":"A"},{"ID":3,"NAME":"B"},{"ID":4,"NAME":"C"},{"ID":5,"NAME":"D"},{"ID":6,"NAME":"E"}]
