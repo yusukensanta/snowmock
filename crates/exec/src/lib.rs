@@ -125,6 +125,7 @@ mod shift;
 mod sign;
 mod sized;
 mod stamp_cast;
+mod stamp_guard;
 mod stored;
 mod stored_paths;
 mod strict_nulls;
@@ -1077,7 +1078,7 @@ fn context(
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(decode::Planner::new(&time.time_zone)))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
-    ctx.register_expr_planner(Arc::new(iff::Planner::new()))
+    ctx.register_expr_planner(Arc::new(iff::Planner::new(&time.time_zone)))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(branches::Planner::new(&time.time_zone)))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
@@ -1488,7 +1489,7 @@ async fn plan(
                 mixed_bytes::check(&p)?;
                 as_text::no_characters_as_bytes(&p)?;
             }
-            Ok(p)
+            stamp_guard::check_casts(p)
         })
         .and_then(tz_compare::rewrite)
         .and_then(|p| date_compare::rewrite(p, &time.time_zone))

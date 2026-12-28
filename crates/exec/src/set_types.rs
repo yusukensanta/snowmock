@@ -13,7 +13,7 @@ use snowmock_core::SfError;
 use snowmock_sql::{BranchColumn, set_operation_queries, wrap_first_branches};
 
 use crate::tz_sets::{self, Mistyped};
-use crate::{order_by_all, recursive_retry, timestamp_tz, variant};
+use crate::{order_by_all, recursive_retry, variant};
 
 /// The engine's own plan of `sql`.
 pub(crate) async fn parsed(
@@ -62,7 +62,15 @@ impl<'a> SetTypes<'a> {
     /// Changes the text for the chains of `found`: the first time it only marks
     /// the first branches, so that their numbers can be told. `false` when that
     /// gives nothing new to plan.
+    ///
+    /// Each time it converts to one type only: a chain that has another for a branch may
+    /// get a higher one once that is converted. One that the text doesn't mark never is, so
+    /// it leaves the lower types to the plan.
     fn convert(&mut self, found: Vec<Mistyped>) -> bool {
+        let calls = found
+            .iter()
+            .flat_map(|(_, columns)| columns.iter().filter_map(|c| c.call.as_deref()));
+        let highest = calls.map(tz_sets::rank).max();
         let mut changed = self.columns.is_none();
         let all = self.columns.get_or_insert_default();
         for (number, columns) in found {
@@ -70,19 +78,20 @@ impl<'a> SetTypes<'a> {
             let known = all.entry(number).or_insert_with(|| {
                 let unconverted = |c: &BranchColumn| BranchColumn {
                     name: c.name.clone(),
-                    scale: None,
+                    call: None,
                 };
                 columns.iter().map(unconverted).collect()
             });
             for (known, column) in known.iter_mut().zip(columns) {
-                if known.scale.is_none() && column.scale.is_some() {
-                    known.scale = column.scale;
+                let rank = column.call.as_deref().map(tz_sets::rank);
+                if known.call.is_none() && rank.is_some() && rank == highest {
+                    known.call = column.call;
                     changed = true;
                 }
             }
         }
         let again = changed
-            .then(|| wrap_first_branches(self.sql, timestamp_tz::NAME, all))
+            .then(|| wrap_first_branches(self.sql, all))
             .flatten();
         let Some(again) = again else { return false };
         self.text = again;
@@ -93,7 +102,7 @@ impl<'a> SetTypes<'a> {
     /// before there is a plan to see that in, so each is planned alone. Whether
     /// there is a new text to plan.
     pub(crate) async fn after_error(&mut self, ctx: &SessionContext) -> bool {
-        let queries = wrap_first_branches(self.sql, timestamp_tz::NAME, &BTreeMap::new())
+        let queries = wrap_first_branches(self.sql, &BTreeMap::new())
             .map(|marked| set_operation_queries(&marked))
             .unwrap_or_default();
         let mut found = Vec::new();
@@ -121,7 +130,7 @@ impl<'a> SetTypes<'a> {
             return Ok(true);
         }
         // The branch is then converted in the plan, which is right as long as
-        // nothing computes with it.
+        // nothing computes with it. The engine finds the other timestamps' types itself.
         if tz_sets::passed_on(plan)? {
             return Ok(false);
         }

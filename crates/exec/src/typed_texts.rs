@@ -100,7 +100,12 @@ fn checked_number(default: &Expr, value: &Expr, schema: &DFSchema) -> Result<()>
 /// Reads the value of `LAG` or `LEAD` and its default as one type, as a
 /// conditional of the two is (recorded 2026-12-27, #942). Whether that changed
 /// either.
-fn shifted(value: &mut Expr, default: &mut Expr, schema: &DFSchema) -> Result<bool> {
+fn shifted(
+    value: &mut Expr,
+    default: &mut Expr,
+    schema: &DFSchema,
+    time_zone: &str,
+) -> Result<bool> {
     // The type of a text default depends on what it says, which the planner
     // didn't know.
     if value.type_of(schema)?.is_numeric() && default.type_of(schema)?.is_string() {
@@ -108,7 +113,7 @@ fn shifted(value: &mut Expr, default: &mut Expr, schema: &DFSchema) -> Result<bo
     }
     let before = (value.clone(), default.clone());
     let tag = Arc::new(widths::tag_function());
-    mixed_texts::convert(&mut [&mut *value, &mut *default], schema, &tag)?;
+    mixed_texts::convert(&mut [&mut *value, &mut *default], schema, &tag, time_zone)?;
     if (&*value, &*default) == (&before.0, &before.1) {
         return Ok(false);
     }
@@ -129,7 +134,12 @@ fn tuple(expr: &mut Expr) -> Option<&mut Vec<Expr>> {
     }
 }
 
-fn expr(mut expr: Expr, schema: &DFSchema, cast: &ScalarUDF) -> Result<Transformed<Expr>> {
+fn expr(
+    mut expr: Expr,
+    schema: &DFSchema,
+    cast: &ScalarUDF,
+    time_zone: &str,
+) -> Result<Transformed<Expr>> {
     let mut changed = false;
     match &mut expr {
         Expr::InList(list) => {
@@ -161,7 +171,7 @@ fn expr(mut expr: Expr, schema: &DFSchema, cast: &ScalarUDF) -> Result<Transform
                 checked_number(default, value, schema)?;
                 changed = zoned(value, default, schema, cast)?
                     || typed(default, value, schema)?
-                    || shifted(value, default, schema)?;
+                    || shifted(value, default, schema, time_zone)?;
             }
         }
         _ => {}
@@ -175,7 +185,9 @@ pub(crate) fn rewrite(plan: LogicalPlan, time_zone: &str) -> Result<LogicalPlan>
     let cast = timestamp_tz::function(time_zone);
     plan.transform_up_with_subqueries(|node| {
         let schema = input_schema(&node)?;
-        map_named(node, |e| e.transform_up(|e| expr(e, &schema, &cast)))
+        map_named(node, |e| {
+            e.transform_up(|e| expr(e, &schema, &cast, time_zone))
+        })
     })
     .map(|t| t.data)
 }

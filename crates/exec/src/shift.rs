@@ -40,6 +40,7 @@ use datafusion::logical_expr::{
 use datafusion::physical_expr::PhysicalExpr;
 
 use crate::iff;
+use crate::ltz;
 use crate::widths::{self, Rule, Width};
 
 /// The start of the name that the shift without its default has.
@@ -281,7 +282,11 @@ fn window_rewritten(
         exprs.push(with(vec![marker_value, count.clone()]).alias(&marker_name));
         // A string read as a date or time ([`crate::typed_texts`]) takes the
         // value's scale (recorded, #579).
-        let text = matches!(default, Expr::Cast(c) if c.expr.type_of(&input)?.is_string());
+        let text = match default {
+            Expr::Cast(c) => c.expr.type_of(&input)?.is_string(),
+            Expr::ScalarFunction(f) => ltz::held(f).is_some(),
+            _ => false,
+        };
         let widths = [
             Width::of_expr(value, &input)?,
             Width::of_expr(if text { value } else { default }, &input)?,

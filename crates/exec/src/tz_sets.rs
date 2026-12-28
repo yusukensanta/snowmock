@@ -25,30 +25,44 @@ use datafusion::logical_expr::{
 use crate::format_funcs::scale_of;
 use crate::instants::{is_ltz, is_ntz, is_ntz_or_ltz};
 use crate::timestamp_tz::{self, is_timestamp_tz};
-use crate::{mixed_bytes, plan_widths};
+use crate::{ltz, mixed_bytes, plan_widths};
 use snowmock_sql::BranchColumn;
 
-/// The set operations of `plan` whose first branch isn't the `TIMESTAMP_TZ` that
-/// they are: the number of its chain, if the statement's text marks it
-/// ([`snowmock_sql::wrap_first_branches`]), and the scales of its columns. What
+/// The set operations of `plan` whose first branch isn't the timestamp that they are:
+/// the number of its chain, if the statement's text marks it
+/// ([`snowmock_sql::wrap_first_branches`]), and how its columns are converted. What
 /// reads such a set operation was planned for the branch's type.
 pub(crate) fn mistyped(plan: &LogicalPlan) -> Result<Vec<Mistyped>> {
     let mut found = Vec::new();
     roots(plan.clone(), |node, operator| {
         let mut all = Vec::new();
         branches(&node, operator, &mut all);
-        if let Some(scales) = scales(&all)?
-            && let Some(first) = all.first()
-        {
-            let columns: Vec<_> = scales
-                .iter()
-                .zip(first.schema().fields())
-                .map(|(scale, field)| BranchColumn {
+        let scales = scales(&all)?;
+        if let Some(first) = all.first() {
+            let columns = first.schema().fields().iter().enumerate();
+            let columns = columns.map(|(at, field)| {
+                let scale = scales.as_ref().and_then(|scales| *scales.get(at)?);
+                let own = field.data_type();
+                let call = match scale {
+                    Some(_) if is_timestamp_tz(own) => None,
+                    Some(scale) => Some(format!("{}({{}}, {scale}, false)", timestamp_tz::NAME)),
+                    // `INTERSECT` and `EXCEPT` keep the type of the first.
+                    None if operator == Operator::Join => None,
+                    None => {
+                        let types: Vec<_> = all.iter().map(|i| type_within(i, at)).collect();
+                        // One further in that is to be a `TIMESTAMP_TZ` comes first.
+                        let settled = !types.iter().any(|t| is_timestamp_tz(t));
+                        let function = settled.then(|| ltz::branch_function(own, types)).flatten();
+                        function.map(|function| format!("{function}({{}})"))
+                    }
+                };
+                BranchColumn {
                     name: field.name().clone(),
-                    scale: scale.filter(|_| !is_timestamp_tz(field.data_type())),
-                })
-                .collect();
-            if columns.iter().any(|c| c.scale.is_some()) {
+                    call,
+                }
+            });
+            let columns: Vec<_> = columns.collect();
+            if columns.iter().any(|c| c.call.is_some()) {
                 found.push((marked(first), columns));
             }
         }
@@ -86,10 +100,24 @@ fn marked(plan: &LogicalPlan) -> Option<usize> {
     }
 }
 
-/// Whether what is above each set operation that [`mistyped`] finds only passes
-/// its columns on.
+/// The order of the types that a [`BranchColumn::call`] makes: each is what a chain gets
+/// that has it and a lower one.
+pub(crate) fn rank(call: &str) -> u8 {
+    match call {
+        call if call.starts_with(timestamp_tz::NAME) => 2,
+        call if call.starts_with(ltz::LTZ_BRANCH) => 1,
+        _ => 0,
+    }
+}
+
+/// Whether what is above each set operation that [`mistyped`] finds to be a
+/// `TIMESTAMP_TZ` only passes its columns on.
 pub(crate) fn passed_on(plan: &LogicalPlan) -> Result<bool> {
-    if mistyped(plan)?.is_empty() {
+    let found = mistyped(plan)?;
+    let mut calls = found
+        .iter()
+        .flat_map(|(_, columns)| columns.iter().filter_map(|c| c.call.as_deref()));
+    if !calls.any(|call| rank(call) == 2) {
         return Ok(true);
     }
     let passes = match plan {
@@ -271,17 +299,21 @@ fn column(input: &LogicalPlan, at: usize) -> Expr {
     Expr::Column(Column::new(qualifier.cloned(), field.name()))
 }
 
+/// The order of the types in which a set operation settles on one.
+fn height(ty: &DataType) -> u8 {
+    match ty {
+        ty if is_timestamp_tz(ty) => 3,
+        ty if is_ltz(ty) => 2,
+        ty if is_ntz(ty) => 1,
+        _ => 0,
+    }
+}
+
 /// The type of column `at` of `input`. A set operation says that of its first
 /// branch until the engine has coerced them, so of one that mixes types this is
 /// the timestamp among them.
 fn type_of(input: &LogicalPlan, at: usize) -> &DataType {
     let own = input.schema().field(at).data_type();
-    let rank = |t: &DataType| match t {
-        t if is_timestamp_tz(t) => 3,
-        t if is_ltz(t) => 2,
-        t if is_ntz(t) => 1,
-        _ => 0,
-    };
     let inputs: Vec<&LogicalPlan> = match input {
         LogicalPlan::Union(union) => union.inputs.iter().map(AsRef::as_ref).collect(),
         LogicalPlan::Distinct(Distinct::All(input)) => vec![input],
@@ -290,7 +322,49 @@ fn type_of(input: &LogicalPlan, at: usize) -> &DataType {
     };
     inputs.iter().fold(own, |found, input| {
         let other = type_of(input, at);
-        if rank(other) > rank(found) {
+        if height(other) > height(found) {
+            other
+        } else {
+            found
+        }
+    })
+}
+
+/// [`type_of`], also of a column that comes from a set operation further in through nodes
+/// that only pass it on.
+fn type_within(input: &LogicalPlan, at: usize) -> &DataType {
+    let own = input.schema().field(at).data_type();
+    let mut at = at;
+    let inputs: Vec<&LogicalPlan> = match input {
+        LogicalPlan::Union(union) => union.inputs.iter().map(AsRef::as_ref).collect(),
+        LogicalPlan::Distinct(Distinct::All(input)) => vec![input],
+        LogicalPlan::SubqueryAlias(alias) => vec![&alias.input],
+        LogicalPlan::Filter(filter) => vec![&filter.input],
+        LogicalPlan::Sort(sort) => vec![&sort.input],
+        LogicalPlan::Limit(limit) => vec![&limit.input],
+        LogicalPlan::Projection(projection) => {
+            // A column that is only passed on.
+            let from = projection.expr.get(at).and_then(|expr| {
+                let mut expr = expr;
+                while let Expr::Alias(alias) = expr {
+                    expr = &alias.expr;
+                }
+                let column = expr.try_as_col()?;
+                projection.input.schema().maybe_index_of_column(column)
+            });
+            match from {
+                Some(from) => {
+                    at = from;
+                    vec![&projection.input]
+                }
+                None => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    };
+    inputs.iter().fold(own, |found, input| {
+        let other = type_within(input, at);
+        if height(other) > height(found) {
             other
         } else {
             found
