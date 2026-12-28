@@ -71,4 +71,8 @@ fn binds_keep_the_order_of_the_text() {
          select id from h where id < ? start with id = ? {by} order by 1"
     );
     assert_eq!(ids(&sql, &["10", "2", "3", "1"]), [1, 2, 12, 14]);
+    // Over a join, a condition over both tables goes before the walk.
+    let sql = "select a.id + ? from h a, h b where a.id > ? and b.id = a.id and a.id > ? \
+               start with a.id = ? connect by a.parent = prior a.id order by 1";
+    assert_eq!(ids(sql, &["10", "1", "0", "1"]), [12, 13, 14]);
 }

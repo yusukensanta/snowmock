@@ -1,7 +1,7 @@
 //! `START WITH … CONNECT BY`, as a recursive `WITH` query (#661).
 //!
 //! [`rewrite`] turns a hierarchy over one table into a recursion that the
-//! engine runs:
+//! engine runs, after [`join`] has made a join such a table:
 //!
 //! ```sql
 //! WITH RECURSIVE h AS (
@@ -21,6 +21,8 @@
 //! The path of a row has the values that `PRIOR` reads of it and of its
 //! ancestors. A value that comes again would give the same children again,
 //! without an end, so [`PATH_FUNCTION`] fails for it.
+
+mod join;
 
 use std::ops::ControlFlow;
 
@@ -1542,7 +1544,7 @@ fn hierarchy(query: &mut Query, number: usize, source: Option<&Source>) -> SfRes
     let SetExpr::Select(select) = &*query.body else {
         return Ok(());
     };
-    let select = select.clone();
+    let mut select = select.clone();
     // Snowflake fails a hierarchy in a condition of another (recorded
     // 2026-12-28).
     let mut rest = select.clone();
@@ -1551,6 +1553,11 @@ fn hierarchy(query: &mut Query, number: usize, source: Option<&Source>) -> SfRes
         return Err(unsupported(
             "with another one in its SELECT list or conditions",
         ));
+    }
+    // The names of items without one are their texts as written.
+    let texts = source.and_then(|source| source.items(&select));
+    if join::is_join(&select) {
+        join::flatten(&mut select, texts.as_deref())?;
     }
     // Each hierarchy of a statement has its own names.
     let suffix = match number {
@@ -1585,8 +1592,6 @@ fn hierarchy(query: &mut Query, number: usize, source: Option<&Source>) -> SfRes
         format!("{RECURSION}{suffix}")
     };
     let name = name.as_str();
-    // The names of items without one are their texts as written.
-    let texts = source.and_then(|source| source.items(&select));
     let mut carried = Carried::default();
     let mut items = select
         .projection
