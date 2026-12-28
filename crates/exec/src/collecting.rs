@@ -31,7 +31,7 @@ use arrow::row::{RowConverter, SortField};
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
-use datafusion::logical_expr::expr::Cast;
+use datafusion::logical_expr::expr::{AggregateFunction, Cast};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{
     Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, Expr, LogicalPlan, Signature,
@@ -52,6 +52,15 @@ const PERCENTILE_DISC: &str = "snowmock_percentile_disc";
 const LONGEST: usize = 134_217_728;
 /// The most values of a `MAX_BY(v, k, n)`.
 const MOST: i64 = 1000;
+
+/// The keys of the `WITHIN GROUP` of `call`, if it is a `LISTAGG`: the
+/// arguments after the value, the separator and the text of how they order.
+pub(crate) fn listagg_keys(call: &AggregateFunction) -> &[Expr] {
+    match call.params.args.get(3..) {
+        Some(keys) if call.func.name() == LISTAGG => keys,
+        _ => &[],
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Which {

@@ -565,8 +565,10 @@ fn calendar_null_and_columns() {
         let sql = format!("select coalesce({call}, '2024-01-01'::date)::varchar");
         assert_eq!(column(&svc, &token, &sql), ["2024-01-01"], "{call}");
     }
-    let error = svc.execute(&token, "select last_day(d, t.week) from t");
-    assert_eq!(error.err().unwrap().error.code, "SNOWMOCK-0001");
+    // A column is read as the name of a part, not for its value (recorded
+    // 2026-12-28, #735).
+    let sql = "select last_day(d, t.week)::varchar from t";
+    assert_eq!(column(&svc, &token, sql), ["2024-02-11"]);
 }
 
 /// The weeks of `TIME_SLICE` start as `WEEK_START` says (recorded).

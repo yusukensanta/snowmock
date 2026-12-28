@@ -7,8 +7,8 @@ use snowmock_catalog::{ColumnDef, PartitionMeta, Table};
 use snowmock_core::{SfError, SfResult, SfType};
 use snowmock_sql::{ColumnAction, ColumnAlter};
 
-/// Makes the changes, and returns the status for a statement that had nothing
-/// to change.
+/// Makes the changes, and returns the status for a statement in which one had
+/// nothing to do: that of the last such change (recorded 2026-12-28).
 pub(super) fn alter_columns(
     table: &mut Table,
     partitions: &[PartitionMeta],
@@ -16,7 +16,6 @@ pub(super) fn alter_columns(
 ) -> SfResult<Option<String>> {
     let mut named = BTreeSet::new();
     let mut idle = Vec::new();
-    let count = changes.len();
     for change in changes {
         let ColumnAlter { column, at, action } = change;
         let Some(found) = table.columns.iter_mut().find(|c| c.name == column) else {
@@ -29,11 +28,18 @@ pub(super) fn alter_columns(
                 ),
             ));
         };
-        // Snowflake's answers to two changes of one column follow no rule
-        // that was recorded.
-        if !named.insert(column.clone()) {
+        // Comments replace each other. Two changes of the nullability, the
+        // default or the type of a column give answers on Snowflake that
+        // follow no rule that was recorded (#1195).
+        let property = match action {
+            ColumnAction::Comment(_) => None,
+            ColumnAction::SetNotNull | ColumnAction::DropNotNull => Some(0),
+            ColumnAction::DropDefault | ColumnAction::SetDefault { .. } => Some(1),
+            ColumnAction::SetType { .. } => Some(2),
+        };
+        if property.is_some_and(|p| !named.insert((column.clone(), p))) {
             return Err(SfError::not_supported(
-                "ALTER TABLE with two changes of one column",
+                "ALTER TABLE with two changes of one property of a column",
             ));
         }
         match action {
@@ -103,8 +109,7 @@ pub(super) fn alter_columns(
             }
         }
     }
-    // Each change had nothing to do.
-    Ok((idle.len() == count).then(|| idle.swap_remove(0)))
+    Ok(idle.pop())
 }
 
 fn reads_sequence(default: &str) -> bool {

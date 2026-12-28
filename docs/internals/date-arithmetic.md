@@ -42,12 +42,13 @@ References: [DATEADD](https://docs.snowflake.com/en/sql-reference/functions/date
 
 **Calendar functions** (#576, `recorded_dates/calendar.txt`). A value counts by its wall clock: a `TIMESTAMP_LTZ`'s in the session's zone, a `TIMESTAMP_TZ`'s by its own offset.
 
-- **`LAST_DAY(x [, part])`** is a `DATE`, for a year, quarter, month (the default) or week, which ends the day before `WEEK_START`. It takes a date or timestamp alone (`002016`), and any other part is `002151`.
+- **`LAST_DAY(x [, part])`** is a `DATE`, for a year, quarter, month (the default) or week, which ends the day before `WEEK_START`. It takes a date or timestamp alone (`002016`), and any other part is `002151`. A column is read as the name of a part (`002151`), and any other expression is `002150`.
 - **`ADD_MONTHS(x, n)`** keeps the type of a date or timestamp, and reads a string or `VARIANT` as a `TIMESTAMP_NTZ`. `n` is rounded. From the last day of a month it goes to a last day (`2024-02-29` and one month are `2024-03-31`), where `DATEADD` keeps the day (`2024-03-29`).
 - **`MONTHS_BETWEEN(a, b)`** is a `NUMBER(27,6)`: whole for the same day of two months or two last days, else with 31sts of a month for the days and the time of day between.
 - **`NEXT_DAY` and `PREVIOUS_DAY(x, day)`** are the `DATE` strictly after or before. The day is read by its first two letters, after blanks (`100059`).
 - **`DAYNAME` and `MONTHNAME`** are three letters, `VARCHAR(3)`.
 - **`TIME_SLICE(x, n, part [, 'START' | 'END'])`** is the start of the slice of `x`, or of the next one: `n` years, quarters, months, weeks, days, hours, minutes or seconds, counted from 1970-01-01, weeks from the first day of its week. It takes a `DATE` (without the parts of a time, `002152`) or a `TIMESTAMP_NTZ` alone, and `n` is a whole number above 0.
+  `n` can be any whole-number expression, checked in each row (`001008` below 1, NULL gives NULL); the part and `'START'` / `'END'` have to be written out (`002150`). Recorded 2026-12-28, #735.
 - **`DATE_FROM_PARTS`, `TIME_FROM_PARTS`, `TIMESTAMP_…_FROM_PARTS`** round each part, which may be past its range: month 13 is the next January, a day 0 the last of the month before. A time wraps at midnight. `TIMESTAMP_FROM_PARTS` is `_NTZ_`, which also takes a date and a time. `_TZ_` takes a time zone as its eighth argument (`100094` for an unknown one).
 
 ## How snowmock does it
@@ -62,7 +63,7 @@ A call with constants is computed while the statement is planned, `CURRENT_DATE(
 
 ## Differences
 
-- `LAST_DAY` with a part that isn't a constant fails with `SNOWMOCK-0001`. So does `TIME_SLICE` with a length, part or bound that isn't, a typed `NULL` included. `TIMESTAMP_FROM_PARTS` is `TIMESTAMP_NTZ`: a session can't set another `TIMESTAMP_TYPE_MAPPING` (#814).
+- `TIMESTAMP_FROM_PARTS` is `TIMESTAMP_NTZ`: a session can't set another `TIMESTAMP_TYPE_MAPPING` (#814).
 - A timestamp more than about 246,000 years from 1970 fails with `SNOWMOCK-0001`, where Snowflake goes on to at least the year 2009999, and so does a `DATE` more than 5.8 million years away. The time between two timestamps fails so if one is outside 1677 to 2262 (#973); `DATEDIFF` takes them.
 - **A date before year 1 that is computed from constants alone.** `DATEADD(DAY, -1, '0001-01-01'::DATE)::VARCHAR` is `0001-12-31` on Snowflake, which counts the years before Christ there, and `0000-12-31` here. Of a column both write `0000-12-31`, and `YEAR` is 0 in either case (recorded 2026-12-28).
 - In `002150` the expression is shown as the engine names it. Messages about the number of arguments name the function alone, and the place in `001044` is line 0.

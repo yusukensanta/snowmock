@@ -16,6 +16,7 @@
 //! that reads the outer query stays: the engine makes a condition of the join of it,
 //! which gives the same.
 
+use crate::collecting;
 use crate::typing::TypeOf as _;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -37,11 +38,19 @@ use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 use snowmock_core::SfError;
 
+/// [`check`], and then [`below_aggregates`].
+///
+/// # Errors
+/// Those of the two.
+pub(crate) fn planned(plan: LogicalPlan) -> Result<LogicalPlan> {
+    below_aggregates(check(plan)?)
+}
+
 /// Fails on a correlated scalar subquery that Snowflake refuses.
 ///
 /// # Errors
 /// The engine's error for a subquery that isn't an aggregate, which becomes `002031`.
-pub(crate) fn check(plan: LogicalPlan) -> Result<LogicalPlan> {
+fn check(plan: LogicalPlan) -> Result<LogicalPlan> {
     plan.apply_with_subqueries(|plan| {
         if let LogicalPlan::Values(list) = plan {
             values_without_subqueries(list)?;
@@ -60,6 +69,104 @@ pub(crate) fn check(plan: LogicalPlan) -> Result<LogicalPlan> {
         })
     })?;
     Ok(plan)
+}
+
+/// The start of the name that [`below_aggregates`] gives a subquery's value.
+const VALUE: &str = "\u{1f}subquery";
+
+/// Computes each correlated scalar subquery of an aggregate or a `GROUP BY` key
+/// in a `SELECT` list below the aggregate, as the engine makes a join of one
+/// only there and in a filter (#1076).
+///
+/// # Errors
+/// The engine's, for an aggregate that can't be built again.
+fn below_aggregates(plan: LogicalPlan) -> Result<LogicalPlan> {
+    plan.transform_up_with_subqueries(|node| match node {
+        LogicalPlan::Aggregate(aggregate) => below_aggregate(aggregate),
+        node => Ok(Transformed::no(node)),
+    })
+    .map(|plan| plan.data)
+}
+
+fn has_subquery(expr: &Expr) -> bool {
+    expr.exists(|expr| Ok(matches!(expr, Expr::ScalarSubquery(_))))
+        .unwrap_or(true)
+}
+
+fn below_aggregate(aggregate: Aggregate) -> Result<Transformed<LogicalPlan>> {
+    let mut subqueries: Vec<Expr> = Vec::new();
+    for expr in aggregate.group_expr.iter().chain(&aggregate.aggr_expr) {
+        expr.apply(|expr| {
+            if let Expr::ScalarSubquery(subquery) = expr
+                && !subquery.outer_ref_columns.is_empty()
+                && !subqueries.contains(expr)
+            {
+                subqueries.push(expr.clone());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+    }
+    // Snowflake refuses one in `WITHIN GROUP (ORDER BY …)` (recorded 2026-12-28),
+    // so that stays as it is and fails.
+    let orders = aggregate.aggr_expr.iter().any(|expr| {
+        expr.exists(|expr| {
+            Ok(matches!(expr, Expr::AggregateFunction(f)
+                if f.params.order_by.iter().any(|sort| has_subquery(&sort.expr))
+                    || collecting::listagg_keys(f).iter().any(has_subquery)))
+        })
+        // The closures never fail.
+        .unwrap_or(true)
+    });
+    if subqueries.is_empty() || orders {
+        return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
+    }
+    let replaced = |expr: Expr| {
+        let replaced = expr.transform_down(|expr| {
+            Ok(match subqueries.iter().position(|s| *s == expr) {
+                Some(at) => {
+                    Transformed::yes(Expr::Column(Column::from_name(format!("{VALUE}{at}"))))
+                }
+                None => Transformed::no(expr),
+            })
+        })?;
+        Ok::<_, DataFusionError>(replaced.data)
+    };
+    let names = aggregate.schema.columns();
+    let group_expr = aggregate
+        .group_expr
+        .into_iter()
+        .map(replaced)
+        .collect::<Result<Vec<_>>>()?;
+    let aggr_expr = aggregate
+        .aggr_expr
+        .into_iter()
+        .map(replaced)
+        .collect::<Result<Vec<_>>>()?;
+    let columns = aggregate.input.schema().columns().into_iter();
+    let values = (subqueries.iter().enumerate())
+        .map(|(at, subquery)| subquery.clone().alias(format!("{VALUE}{at}")));
+    let below = Projection::try_new(
+        columns.map(Expr::Column).chain(values).collect(),
+        aggregate.input,
+    )?;
+    let below = Arc::new(LogicalPlan::Projection(below));
+    let aggregate = Aggregate::try_new(below, group_expr, aggr_expr)?;
+    // What is above reads the aggregate's columns by their names. The calls stay
+    // bare, as the passes that type an `AVG` or a `MAX` look for them so.
+    // Without the engine's number of a grouping set, which its own pass for
+    // `GROUPING` takes away.
+    let renamed = (aggregate.schema.columns().into_iter().zip(names))
+        .filter(|(column, _)| column.name != Aggregate::INTERNAL_GROUPING_ID)
+        .map(|(column, name)| {
+            if column == name {
+                Expr::Column(column)
+            } else {
+                Expr::Column(column).alias_qualified(name.relation, name.name)
+            }
+        })
+        .collect::<Vec<_>>();
+    let above = Projection::try_new(renamed, Arc::new(LogicalPlan::Aggregate(aggregate)))?;
+    Ok(Transformed::yes(LogicalPlan::Projection(above)))
 }
 
 /// `002014` for a scalar subquery in a `VALUES` list of several rows (recorded,

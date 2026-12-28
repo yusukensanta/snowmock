@@ -175,7 +175,7 @@ A schema or database with a retention time of 0 can still be restored, as record
 
 A list of changes of columns (`ALTER` or `MODIFY`, in brackets or not) is made as a whole or not at all, as recorded 2026-12-26 (#871):
 
-- `SET NOT NULL` (also `NOT NULL`) is `001471` over a column with a NULL, `DROP NOT NULL` takes it away, also from a primary key. A change that has nothing to do says so in the status.
+- `SET NOT NULL` (also `NOT NULL`) is `001471` over a column with a NULL, `DROP NOT NULL` takes it away, also from a primary key. A change that has nothing to do says so in the status, that of the last such one if there are several, also when others changed something (recorded 2026-12-28). One column can have several changes in one statement: `SET NOT NULL`, a type and `DROP DEFAULT` with each other and with comments, and several comments, of which the last stays (recorded 2026-12-28, #1195). snowmock takes any changes of different properties (nullability, default, type, comment).
 - A type changes in the length of a text (`040050` when it would shrink) and the precision of a number (`040051` when a value doesn't fit, `040052` for another scale). Another type is `002108`.
 - `DROP DEFAULT` takes the default, or the identity, away. A column that `ADD COLUMN` added to a table with rows keeps both: `001484`, also without a default and after the rows are deleted.
 - `SET DEFAULT` is `000002`.
@@ -184,7 +184,7 @@ A list of changes of columns (`ALTER` or `MODIFY`, in brackets or not) is made a
 
 - `DESCRIBE TABLE | VIEW … TYPE = COLUMNS` lists the columns, as without the clause, and another word is `001008`. `TYPE = STAGE` lists the 32 properties of a table's stage with their defaults, and for a view its location alone (recorded 2026-12-28, #1194). A table's stage has no options here (`CREATE TABLE … STAGE_FILE_FORMAT` is a syntax error).
 - A `ROLLBACK`, or a write that began before `SET NOT NULL` or a lower precision, is not kept apart from the `ALTER` ([transactions](transactions.md#differences)). A NULL that comes back is found by queries, though the column says `NOT NULL`; a number too wide for the new precision fails the queries that read it.
-- `ALTER COLUMN`: two changes of one column in a statement, another scale of a time or length of a binary, a lower precision of a column added with a default, and `SET DEFAULT` of a sequence over a default that reads one are `SNOWMOCK-0001`.
+- `ALTER COLUMN`: two changes of the nullability, the default or the type of one column in a statement, another scale of a time or length of a binary, a lower precision of a column added with a default, and `SET DEFAULT` of a sequence over a default that reads one are `SNOWMOCK-0001`.
 - A statement with `database..name` is read with `PUBLIC` written into it. So the text of a view made that way has `PUBLIC`, an unaliased column that is computed from such a name shows it, and the position in an error on the same line is 6 further for each. A name in the argument of `IDENTIFIER(…)` is not read that way.
 - There is no RBAC yet. Owners are the current role, and `USE ROLE` and `USE WAREHOUSE` accept any name. Grants are stored and shown, and nothing checks them ([grants](grants.md)).
 - `CREATE TABLE ... AS SELECT` and `CREATE TABLE ... LIKE` work, with the differences listed in [views and CTAS](views-and-ctas.md#differences).
