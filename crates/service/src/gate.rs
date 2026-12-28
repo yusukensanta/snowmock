@@ -15,7 +15,9 @@
 //! work. So a turn ends early when the engine has evaluated the plan for a while: a few slow
 //! queries must not stop all other large ones.
 
+use std::future::{Future as _, poll_fn};
 use std::marker::PhantomData;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -54,11 +56,21 @@ impl Lane {
     /// nothing else: one that waits while it holds what a running one needs stops both.
     pub(crate) fn wait<'a>(&self) -> impl Future<Output = Turn<'a>> + use<'a> {
         let turns = Arc::clone(&self.turns);
-        let present = Present::new(Arc::clone(&self.present));
+        let count = Arc::clone(&self.present);
         async move {
+            let mut turn = pin!(turns.acquire_owned());
+            let mut present = None;
+            let permit = poll_fn(|context| {
+                let turn = turn.as_mut().poll(context);
+                // Counted only once it has its place in line, so that whoever sees the
+                // count knows that a later one comes after it.
+                present.get_or_insert_with(|| Present::new(Arc::clone(&count)));
+                turn
+            })
+            .await;
             Turn {
                 // It fails only for a semaphore that is closed, which this one never is.
-                _permit: turns.acquire_owned().await.ok(),
+                _permit: permit.ok(),
                 _present: present,
                 lane: PhantomData,
             }
@@ -103,7 +115,7 @@ impl Drop for Present {
 #[derive(Debug)]
 pub(crate) struct Turn<'a> {
     _permit: Option<OwnedSemaphorePermit>,
-    _present: Present,
+    _present: Option<Present>,
     lane: PhantomData<&'a ()>,
 }
 
