@@ -268,6 +268,9 @@ fn cancelling_the_queries_of_the_own_session_finds_none() {
         &format!("select system$cancel_all_queries({id})"),
         "0 cancelled.",
     );
-    let other = row(&s, "select system$cancel_all_queries(0)").unwrap_err();
-    assert_eq!(other.code, "SNOWMOCK-0001", "{other}");
+    check(
+        &s,
+        "select system$cancel_all_queries(0)",
+        "invalid session id",
+    );
 }

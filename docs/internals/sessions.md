@@ -98,7 +98,6 @@ References: [Context functions](https://docs.snowflake.com/en/sql-reference/func
 - `CURRENT_SCHEMAS` quotes a schema name unless it has only upper-case letters, digits, `_` and `$`, and doesn't double a quote in it (`["DB.\"with\"quote\"", "DB.PUBLIC"]`; recorded 2026-12-27). Refused (`SNOWMOCK-0001`): a database name that needs quotes, which isn't recorded, and a backslash (which Snowflake writes as no JSON) or a control character in a schema name. Not recorded: a name that begins with a digit or `$` and has nothing else that needs quotes, which is written without them. `SEARCH_PATH` is not supported.
 - Not recorded: `CURRENT_CLIENT` and `CURRENT_STATEMENT` of a driver (recorded through the SQL API), and the transactions of a session with `AUTOCOMMIT` off. There, any statement but `USE` and the like opens one here, `SHOW` and `PUT` too, and `TRUNCATE` ends it.
 - `CURRENT_TRANSACTION` still has an id after a `GRANT` or `REVOKE` in an open transaction, which they don't commit here.
-- `SYSTEM$CANCEL_ALL_QUERIES(<session id>)`, which Snowpark calls in `Session.close()`, only takes the caller's own session, and answers `0 cancelled.`: the statements of a session run one at a time, so there is none to cancel while the call runs. A statement that waits for its turn still runs. Another session's id is `SNOWMOCK-0001`. The text is the one Snowflake's documentation shows; it is not recorded.
 
 ## Try it
 

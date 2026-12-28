@@ -4,7 +4,10 @@
 
 A client can give up a statement that runs: through its driver, which asks the server to
 abort it, or with
-[`SYSTEM$CANCEL_QUERY`](https://docs.snowflake.com/en/sql-reference/functions/system_cancel_query).
+[`SYSTEM$CANCEL_QUERY`](https://docs.snowflake.com/en/sql-reference/functions/system_cancel_query)
+and
+[`SYSTEM$CANCEL_ALL_QUERIES`](https://docs.snowflake.com/en/sql-reference/functions/system_cancel_all_queries),
+for one statement and for those of a session.
 The statement then fails with `000604` (`57014`), `SQL execution canceled`, and changes
 nothing. A transaction that was open stays open, with what it held before (recorded
 2026-12-28). A connection that is lost cancels nothing, unless
@@ -16,6 +19,14 @@ is set.
 A driver sends `POST /queries/v1/abort-request` with the `requestId` of its statement while
 it has no query id, and `POST /queries/{queryId}/abort-request` once it has one. The first
 reaches the statements of the caller's session, the second those of the caller's user.
+
+`SYSTEM$CANCEL_QUERY` answers `query [<id>] terminated.`, or
+`Identified SQL statement is not currently executing.`, or `invalid UUID`.
+`SYSTEM$CANCEL_ALL_QUERIES` cancels the requests of the session, also those that wait, and
+answers how many: `2 cancelled.`; for a session that isn't there, `invalid session id`. The
+statement that asks is not among them (all recorded 2026-12-28, but a count above 0). Both
+reach the statements of every user, as snowmock checks no privileges; the abort requests of
+a driver reach only those of the caller.
 
 The service knows each request from before it waits for anything until it is answered
 (`service/src/running.rs`), with a token (`core/src/cancel.rs`) that the thread which runs
@@ -38,8 +49,13 @@ fails with `000604`.
 - A statement that is being planned runs on until it is planned.
 - Reading the files of a `COPY INTO <table>` is not interrupted; the load is then not
   committed.
-- `STATEMENT_TIMEOUT_IN_SECONDS` cancels nothing, and `SYSTEM$CANCEL_QUERY` is missing
+- `STATEMENT_TIMEOUT_IN_SECONDS` cancels nothing
   ([#1068](https://github.com/yusukensanta/snowmock/issues/1068)).
+- `SYSTEM$CANCEL_ALL_QUERIES` in a block of the session it names doesn't cancel the block;
+  Snowflake cancels it too (recorded).
+- Both functions take only literals, in a `SELECT` without `FROM` or in `SET`.
+- A statement that has already changed something is counted and answered as cancelled, and
+  runs to its end.
 - A lost connection never cancels, also with `ABORT_DETACHED_QUERY = TRUE`
   ([#1200](https://github.com/yusukensanta/snowmock/issues/1200)).
 - An `asyncExec` request is answered when its statement has ended, so its driver learns the

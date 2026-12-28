@@ -1648,6 +1648,68 @@ impl Service {
         Ok(())
     }
 
+    /// Puts the answers of `GET_DDL` and of the functions that cancel in their places.
+    fn calls_of(
+        &self,
+        session: &mut Session,
+        items: &mut [ConstItem],
+        binds: &BTreeMap<usize, Bind>,
+        mode: Mode,
+    ) -> SfResult<()> {
+        self.get_ddls(session, items, binds, mode)?;
+        self.cancel_now(session, items.iter_mut().map(|item| &mut item.expr), mode)
+    }
+
+    /// Puts in place of a `SYSTEM$CANCEL_QUERY` or `SYSTEM$CANCEL_ALL_QUERIES` its
+    /// answer, after cancelling when executing. snowmock checks no privileges, so the
+    /// statements of every session can be cancelled.
+    fn cancel_now<'a>(
+        &self,
+        session: &Session,
+        exprs: impl Iterator<Item = &'a mut ConstExpr>,
+        mode: Mode,
+    ) -> SfResult<()> {
+        for expr in exprs {
+            self.cancel_one(session, expr, mode)?;
+        }
+        Ok(())
+    }
+
+    fn cancel_one(&self, session: &Session, expr: &mut ConstExpr, mode: Mode) -> SfResult<()> {
+        let execute = mode == Mode::Execute;
+        let answer = match expr {
+            ConstExpr::CancelQuery(None) => None,
+            ConstExpr::CancelQuery(Some(id)) => Some(match uuid::Uuid::parse_str(id) {
+                Err(_) => "invalid UUID".to_string(),
+                Ok(id) if execute && self.running.cancel_query(&id.to_string()) => {
+                    format!("query [{id}] terminated.")
+                }
+                Ok(_) => "Identified SQL statement is not currently executing.".to_string(),
+            }),
+            ConstExpr::CancelAllQueries(None) => Some("invalid session identifier".to_string()),
+            ConstExpr::CancelAllQueries(Some(id)) => {
+                let sessions = self
+                    .sessions
+                    .read()
+                    .map_err(|_| SfError::internal("session store poisoned"))?;
+                Some(if !sessions.values().any(|s| s.id == *id) {
+                    "invalid session id".to_string()
+                } else if execute {
+                    let cancelled = self.running.cancel_session(*id, &session.running);
+                    format!("{cancelled} cancelled.")
+                } else {
+                    String::new()
+                })
+            }
+            _ => return Ok(()),
+        };
+        *expr = ConstExpr::Computed {
+            value: Value::opt_text(answer.filter(|_| execute)),
+            nullable: true,
+        };
+        Ok(())
+    }
+
     /// Runs a statement, a large one in its `turn`, which ends with the statement, or when
     /// the engine has evaluated its plan for a while.
     fn statement(
@@ -1684,10 +1746,12 @@ impl Service {
         let now = self.clock.now();
         let (columns, rows, scan) = match compiled {
             Compiled::ConstSelect(mut items) => {
-                self.get_ddls(s, &mut items, binds, mode).map_err(with_id)?;
+                self.calls_of(s, &mut items, binds, mode).map_err(with_id)?;
                 const_select((s, self.catalog.as_ref()), items, binds, mode).map_err(with_id)?
             }
-            Compiled::SetVariables(assignments) => {
+            Compiled::SetVariables(mut assignments) => {
+                self.cancel_now(s, assignments.iter_mut().map(|(_, expr)| expr), mode)
+                    .map_err(with_id)?;
                 let out = set_variables(
                     (s, self.catalog.as_ref()),
                     assignments,
@@ -1859,21 +1923,9 @@ fn const_item(
             let held = context::role_in_session(&s.context, catalog, &name)?;
             return Ok((Value::Boolean(held), SfType::Boolean, false));
         }
-        // The statements of a session run one at a time, so while this one
-        // runs, none of the caller's is there to cancel. Those of another
-        // session can't be cancelled here.
-        ConstExpr::CancelAllQueries(id) => {
-            if id != s.id {
-                return Err(SfError::not_supported(
-                    "SYSTEM$CANCEL_ALL_QUERIES of another session",
-                ));
-            }
-            let text = match mode {
-                Mode::Execute => Value::Text("0 cancelled.".into()),
-                Mode::Describe => Value::Null,
-            };
-            let length = 134_217_728;
-            return Ok((text, SfType::Varchar { length }, true));
+        // `Service::cancel_now` has put their answers in their place.
+        ConstExpr::CancelAllQueries(_) | ConstExpr::CancelQuery(_) => {
+            return Err(SfError::not_supported("SYSTEM$CANCEL here"));
         }
         ConstExpr::Context(f) if context::has_long_type(f) => {
             let value = context::of_session(s, catalog, f)?;

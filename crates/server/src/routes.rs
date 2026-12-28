@@ -279,7 +279,7 @@ pub(crate) async fn abort_query(
 fn abort_response(client: Client, aborted: snowmock_core::SfResult<bool>) -> Response {
     match aborted {
         Ok(true) => Json(Envelope::empty_ok()).into_response(),
-        // What `SYSTEM$CANCEL_QUERY` answers; the code of this response isn't recorded.
+        // The text of `SYSTEM$CANCEL_QUERY`; the code of this response isn't recorded.
         Ok(false) => error_response(
             client,
             &SfError::new(

@@ -43,6 +43,12 @@ struct State {
 }
 
 impl Cancel {
+    /// Whether this is the token of the same request.
+    #[must_use]
+    pub fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// Asks the statement to stop.
     pub fn cancel(&self) {
         self.0.flags.fetch_or(ASKED, Ordering::SeqCst);

@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use snowmock_core::{Timestamp, VirtualClock};
+use snowmock_core::{Timestamp, Value, VirtualClock};
 
 use crate::{Credentials, QueryError, QueryOutcome, RequestedContext, Service};
 
@@ -212,4 +212,71 @@ fn stops(block: &str) {
         assert!(service.abort_request(&token, "r1").unwrap());
         assert_eq!(statement.join().unwrap().unwrap_err().error.code, "000604");
     });
+}
+
+/// The one value of `sql`.
+fn value(service: &Service, token: &str, sql: &str) -> Value {
+    run(service, token, sql).rows.remove(0).remove(0)
+}
+
+fn text(value: &str) -> Value {
+    Value::Text(value.to_string())
+}
+
+#[test]
+fn the_cancel_functions_answer_as_recorded() {
+    let service = service();
+    let token = login(&service);
+    let not_running = "Identified SQL statement is not currently executing.";
+    for (argument, answer) in [
+        ("'00000000-0000-0000-0000-000000000000'", text(not_running)),
+        ("'abc'", text("invalid UUID")),
+        ("''", text("invalid UUID")),
+        ("null", Value::Null),
+    ] {
+        let sql = format!("select system$cancel_query({argument})");
+        assert_eq!(value(&service, &token, &sql), answer, "{sql}");
+    }
+    for (argument, answer) in [
+        ("1", "0 cancelled."),
+        ("999", "invalid session id"),
+        ("null", "invalid session identifier"),
+    ] {
+        let sql = format!("select system$cancel_all_queries({argument})");
+        assert_eq!(value(&service, &token, &sql), text(answer), "{sql}");
+    }
+}
+
+#[test]
+fn another_session_cancels_a_statement_and_those_that_wait() {
+    let service = service();
+    let token = login(&service);
+    let other = login(&service);
+    // As another client of the same session: one that runs, and one behind it.
+    let running = service.admit(&token, None).unwrap();
+    let waiting = service.admit(&token, None).unwrap();
+    let sql = format!("select system$cancel_query('{}')", running.query_id);
+    let answer = format!("query [{}] terminated.", running.query_id);
+    assert_eq!(value(&service, &other, &sql), text(&answer));
+    assert!(running.cancel.stopped());
+    assert!(!waiting.cancel.stopped());
+    let session = value(&service, &token, "select current_session()");
+    let Value::Text(session) = session else {
+        panic!("{session:?}");
+    };
+    let sql = format!("set answer = system$cancel_all_queries({session})");
+    run(&service, &other, &sql);
+    assert_eq!(
+        value(&service, &other, "select $answer"),
+        text("2 cancelled.")
+    );
+    assert!(waiting.cancel.stopped());
+}
+
+#[test]
+fn a_statement_does_not_cancel_itself() {
+    let service = service();
+    let token = login(&service);
+    let sql = "begin select system$cancel_all_queries(1); return 'ran on'; end";
+    assert_eq!(value(&service, &token, sql), text("ran on"));
 }
