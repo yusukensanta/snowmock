@@ -946,3 +946,9 @@ snowmock: ERR SNOWMOCK-0001
 ERR 2025 42S21 SQL compilation error:
 duplicate column name 'ID'
 snowmock: ERR SNOWMOCK-0001
+
+> select (h.id), ((h.name)), level from ~t h, ~g g where g.id = h.id start with h.id = 1 connect by h.parent = prior h.id order by id, name
+[{"ID":1,"LEVEL":1,"NAME":"root"},{"ID":2,"LEVEL":2,"NAME":"a"},{"ID":3,"LEVEL":2,"NAME":"b"},{"ID":4,"LEVEL":3,"NAME":"c"},{"ID":4,"LEVEL":3,"NAME":"c"}]
+
+> select connect_by_root (h.name), h.id from ~t h, ~g g where g.id = h.id start with h.id = 1 connect by h.parent = prior h.id order by 2
+[{"ID":1,"NAME":"root"},{"ID":2,"NAME":"root"},{"ID":3,"NAME":"root"},{"ID":4,"NAME":"root"},{"ID":4,"NAME":"root"}]

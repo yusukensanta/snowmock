@@ -197,10 +197,16 @@ fn rename(
 
 /// The name of an unaliased item, which the renaming would change.
 fn item_name(expr: &Expr, text: Option<&str>) -> Option<String> {
-    let column = |expr: &Expr| match expr {
-        Expr::CompoundIdentifier(parts) => parts.last().map(canonical),
-        _ => None,
-    };
+    // Brackets don't change a column's name (recorded 2026-12-28).
+    fn column(mut expr: &Expr) -> Option<String> {
+        while let Expr::Nested(inner) = expr {
+            expr = inner;
+        }
+        match expr {
+            Expr::CompoundIdentifier(parts) => parts.last().map(canonical),
+            _ => None,
+        }
+    }
     let root = match expr {
         Expr::Prefixed { prefix, value }
             if prefix.value.eq_ignore_ascii_case("CONNECT_BY_ROOT") =>
@@ -218,6 +224,83 @@ fn item_name(expr: &Expr, text: Option<&str>) -> Option<String> {
     column(expr).or(root).or_else(|| {
         qualified.then(|| computed_name(&text.map_or_else(|| expr.to_string(), str::to_string)))
     })
+}
+
+/// The tables that `expr`, of an `ON`, can read: all of them where it has a
+/// column without its table's name.
+fn reads(expr: &Expr, tables: &[Joined]) -> BTreeSet<usize> {
+    let mut read = BTreeSet::new();
+    let mut expr = expr.clone();
+    let _ = crate::walk::visit_expressions_mut(&mut expr, |e| {
+        match e {
+            Expr::Identifier(_) => read.extend(0..tables.len()),
+            Expr::CompoundIdentifier(parts) if parts.len() > 1 => {
+                let name = canonical(&parts[parts.len() - 2]);
+                read.extend(tables.iter().position(|t| t.name == name));
+            }
+            _ => {}
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    read
+}
+
+/// The tables that a join other than a `LEFT JOIN` reads in its `ON`.
+fn read_by_inner_joins(from: &[TableWithJoins], tables: &[Joined]) -> BTreeSet<usize> {
+    let mut read = BTreeSet::new();
+    for join in from.iter().flat_map(|from| &from.joins) {
+        if let JoinOperator::Join(JoinConstraint::On(on))
+        | JoinOperator::Inner(JoinConstraint::On(on))
+        | JoinOperator::CrossJoin(JoinConstraint::On(on)) = &join.join_operator
+        {
+            read.extend(reads(on, tables));
+        }
+    }
+    read
+}
+
+/// The subquery that the hierarchy reads: the columns in `columns` of the
+/// `joins`, with the conditions that go `before` the walk.
+fn source(
+    joins: Vec<TableWithJoins>,
+    before: Option<Expr>,
+    tables: &[Joined],
+    columns: BTreeMap<(usize, String), (Ident, Ident)>,
+) -> SfResult<TableWithJoins> {
+    let mut statements = limits::parse("SELECT * FROM (SELECT 1) AS j")?;
+    let Some(Statement::Query(query)) = statements.pop() else {
+        return Err(SfError::internal("no SELECT"));
+    };
+    let SetExpr::Select(mut outer) = *query.body else {
+        return Err(SfError::internal("no SELECT"));
+    };
+    let Some(mut from) = outer.from.pop() else {
+        return Err(SfError::internal("no FROM"));
+    };
+    let TableFactor::Derived {
+        subquery,
+        alias: Some(alias),
+        ..
+    } = &mut from.relation
+    else {
+        return Err(SfError::internal("no subquery"));
+    };
+    alias.name = quoted(JOINED);
+    let SetExpr::Select(source) = &mut *subquery.body else {
+        return Err(SfError::internal("no SELECT"));
+    };
+    source.projection = columns
+        .into_iter()
+        .map(
+            |((at, column), (table, written))| SelectItem::ExprWithAlias {
+                expr: Expr::CompoundIdentifier(vec![table, written]),
+                alias: quoted(&name_in_subquery(&tables[at].name, &column)),
+            },
+        )
+        .collect();
+    source.from = joins;
+    source.selection = before;
+    Ok(from)
 }
 
 /// Makes the join of `select` a subquery, and its clauses read that. `texts`
@@ -254,12 +337,20 @@ pub(super) fn flatten(select: &mut Select, texts: Option<&[&str]>) -> SfResult<(
     if let Some(selection) = select.selection.take() {
         conjuncts(selection, &mut all);
     }
+    // The tables whose rows with `NULL` a join can drop again.
+    let mut matched = read_by_inner_joins(&select.from, &tables);
+    let mut single_nullable = BTreeSet::new();
     for mut expr in all {
         if crate::walk::Visit::visit(&expr, &mut super::Subqueries).is_break() {
             return Err(unsupported("over a join with a subquery in WHERE"));
         }
         let written = expr.clone();
         let read = rename(&mut expr, &tables, &mut columns)?;
+        if read.len() > 1 {
+            matched.extend(&read);
+        } else {
+            single_nullable.extend(read.iter().filter(|&&t| tables[t].nullable));
+        }
         if read.len() > 1 || read.iter().any(|&t| tables[t].nullable) {
             if super::reads_level(&written) {
                 return Err(unsupported(
@@ -270,6 +361,13 @@ pub(super) fn flatten(select: &mut Select, texts: Option<&[&str]>) -> SfResult<(
         } else {
             after.push(expr);
         }
+    }
+    // Snowflake has an internal error for such a condition (seen 2026-12-28),
+    // so where it would apply isn't known.
+    if single_nullable.iter().any(|t| matched.contains(t)) {
+        return Err(unsupported(
+            "over a LEFT JOIN that another join makes an inner one, with a condition in WHERE on its table",
+        ));
     }
     select.selection = and(after);
 
@@ -286,39 +384,12 @@ pub(super) fn flatten(select: &mut Select, texts: Option<&[&str]>) -> SfResult<(
         }
     }
 
-    let mut statements = limits::parse("SELECT * FROM (SELECT 1) AS j")?;
-    let Some(Statement::Query(query)) = statements.pop() else {
-        return Err(SfError::internal("no SELECT"));
-    };
-    let SetExpr::Select(mut outer) = *query.body else {
-        return Err(SfError::internal("no SELECT"));
-    };
-    let Some(mut from) = outer.from.pop() else {
-        return Err(SfError::internal("no FROM"));
-    };
-    let TableFactor::Derived {
-        subquery,
-        alias: Some(alias),
-        ..
-    } = &mut from.relation
-    else {
-        return Err(SfError::internal("no subquery"));
-    };
-    alias.name = quoted(JOINED);
-    let SetExpr::Select(source) = &mut *subquery.body else {
-        return Err(SfError::internal("no SELECT"));
-    };
-    source.projection = columns
-        .into_iter()
-        .map(
-            |((at, column), (table, written))| SelectItem::ExprWithAlias {
-                expr: Expr::CompoundIdentifier(vec![table, written]),
-                alias: quoted(&name_in_subquery(&tables[at].name, &column)),
-            },
-        )
-        .collect();
-    source.from = std::mem::take(&mut select.from);
-    source.selection = and(before);
+    let from = source(
+        std::mem::take(&mut select.from),
+        and(before),
+        &tables,
+        columns,
+    )?;
     select.from = vec![from];
     Ok(())
 }
