@@ -94,6 +94,18 @@ fn calls_and_case() {
 }
 
 #[test]
+fn char_without_a_length_holds_one_character() {
+    assert_eq!(
+        names("'a'", "'a'::char, 'b'::string, 'c'::varchar(3)"),
+        [
+            "CAST('a' AS VARCHAR(1))",
+            "CAST('b' AS VARCHAR(134217728))",
+            "CAST('c' AS VARCHAR(3))",
+        ]
+    );
+}
+
+#[test]
 fn a_form_not_recorded_is_refused() {
     let (svc, token) = session();
     let sql = "select * from (select 'a' as k, 5 as a) pivot (sum(a) for k in (ascii('a')))";

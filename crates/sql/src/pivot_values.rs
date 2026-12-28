@@ -255,6 +255,13 @@ fn type_name(data_type: &DataType) -> Option<String> {
     let text = data_type.to_string();
     let ty = sf_type(&text).ok()?;
     let ty = ty.to_string();
+    // `CHAR` without a length holds one character.
+    if matches!(
+        text.to_ascii_uppercase().as_str(),
+        "CHAR" | "CHARACTER" | "NCHAR"
+    ) {
+        return Some("VARCHAR(1)".to_string());
+    }
     // A string without a length can have the longest one.
     if ty.starts_with("VARCHAR") && !text.contains('(') {
         return Some("VARCHAR(134217728)".to_string());
