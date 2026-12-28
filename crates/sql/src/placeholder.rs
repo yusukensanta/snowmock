@@ -11,7 +11,8 @@ use std::ops::ControlFlow;
 use crate::walk::visit_expressions;
 use snowmock_core::SfError;
 use sqlparser::ast::{Expr, Statement, Value as AstValue};
-use sqlparser::tokenizer::Location;
+use sqlparser::dialect::SnowflakeDialect;
+use sqlparser::tokenizer::{Location, Token, Tokenizer};
 
 /// A bind placeholder as written, and where it is in the statement text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +63,25 @@ impl Placeholder {
             ),
         )
     }
+}
+
+/// Whether `sql` can have a placeholder: if not, parsing it to count them,
+/// which takes many times the memory of its text, is for nothing (#1227). The
+/// tokens tell a mark in a string or a comment from one of the statement.
+pub(crate) fn may_hold(sql: &str) -> bool {
+    if !sql.contains(['?', ':']) {
+        return false;
+    }
+    let Ok(tokens) = Tokenizer::new(&SnowflakeDialect {}, sql).tokenize() else {
+        return true;
+    };
+    let mut tokens = tokens.iter().filter(|t| !matches!(t, Token::Whitespace(_)));
+    let mut colon = false;
+    tokens.any(|token| {
+        let numbered = colon && matches!(token, Token::Number(..));
+        colon = matches!(token, Token::Colon);
+        numbered || matches!(token, Token::Placeholder(_))
+    })
 }
 
 /// Assigns positions to placeholders in the order they are met.
