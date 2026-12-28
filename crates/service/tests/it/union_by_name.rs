@@ -137,9 +137,12 @@ fn query(random: &mut Random, levels: usize) -> Query {
     }
     let parts: Vec<_> = branches
         .iter()
-        .map(|b| match b.is_union {
-            true => format!("({})", b.sql),
-            false => b.sql.clone(),
+        .map(|b| {
+            if b.is_union {
+                format!("({})", b.sql)
+            } else {
+                b.sql.clone()
+            }
         })
         .collect();
     let operator = if all {
@@ -180,23 +183,50 @@ fn sorted(rows: impl Iterator<Item = Vec<String>>) -> Vec<Vec<String>> {
     rows
 }
 
+/// A cell as the leaves write their values, with the time for a timestamp.
+fn shown(value: &Value) -> String {
+    const HOUR: i128 = 3_600_000_000_000;
+    // The values are days of one month.
+    let day = |days: i128| format!("2024-01-{:02}", days - 19_722);
+    let time = |nanos: i128| {
+        let hours = nanos / HOUR;
+        assert_eq!(nanos % HOUR, 0, "{nanos}");
+        format!("{} {:02}:00:00", day(hours / 24), hours % 24)
+    };
+    match value {
+        Value::Null => "NULL".into(),
+        Value::Text(text) => text.clone(),
+        Value::Number { unscaled, .. } => unscaled.to_string(),
+        Value::Date(days) => day(i128::from(*days)),
+        Value::TimestampNtz(nanos) => time(*nanos),
+        Value::TimestampLtz(nanos) => time(nanos - 8 * HOUR),
+        other => format!("{other:?}"),
+    }
+}
+
+/// What [`shown`] gives for a cell of type `kind` with `value`.
+fn cell(kind: Kind, value: Option<&&str>) -> String {
+    let Some(value) = value else {
+        return "NULL".into();
+    };
+    let is_time = [Kind::Ntz, Kind::Ltz].contains(&kind);
+    let time = if is_time && value.len() == 10 {
+        " 00:00:00"
+    } else {
+        ""
+    };
+    format!("{value}{time}")
+}
+
+fn cells(rows: &[Vec<Value>]) -> Vec<Vec<String>> {
+    sorted(rows.iter().map(|row| row.iter().map(shown).collect()))
+}
+
 /// What is wrong with the answers for `query`.
 fn check(svc: &Service, token: &str, query: &Query) -> Result<(), String> {
     let run = |sql: &str| {
         let out = svc.execute(token, sql);
         out.map_err(|e| format!("{sql}: {}", e.error))
-    };
-    let cells = |sql: &str| -> Result<_, String> {
-        let shown = |value: &Value| match value {
-            Value::Null => "NULL".into(),
-            Value::Text(text) => text.clone(),
-            Value::Number { unscaled, .. } => unscaled.to_string(),
-            other => format!("{other:?}"),
-        };
-        let rows = run(sql)?.rows;
-        Ok(sorted(
-            rows.iter().map(|row| row.iter().map(shown).collect()),
-        ))
     };
     let Query { sql, columns, .. } = query;
     let want: Vec<_> = columns.iter().map(|(n, _)| (*n).to_string()).collect();
@@ -206,13 +236,17 @@ fn check(svc: &Service, token: &str, query: &Query) -> Result<(), String> {
             .then_some(())
             .ok_or(format!("{what}\n  got  {got}\n  want {want}"))
     };
+    let row = |row: &Row| columns.iter().map(|(n, k)| cell(*k, row.get(n))).collect();
+    let values = sorted(query.rows.iter().map(row));
     for whole in [
+        sql.clone(),
         format!("select * from ({sql})"),
         format!("with o as ({sql}) select * from o"),
     ] {
         let out = run(&whole)?;
         let names: Vec<_> = out.columns.iter().map(|c| c.name.clone()).collect();
         same(whole.clone(), &names, &want)?;
+        same(whole.clone(), &cells(&out.rows), &values)?;
         for (column, (_, kind)) in out.columns.iter().zip(columns) {
             let ty = match kind {
                 Kind::Date => "DATE",
@@ -231,7 +265,7 @@ fn check(svc: &Service, token: &str, query: &Query) -> Result<(), String> {
     let row = |row: &Row| columns.iter().map(|(n, k)| text(*k, row.get(n))).collect();
     same(
         texts.clone(),
-        &cells(&texts)?,
+        &cells(&run(&texts)?.rows),
         &sorted(query.rows.iter().map(row)),
     )?;
     let times = columns
@@ -246,7 +280,7 @@ fn check(svc: &Service, token: &str, query: &Query) -> Result<(), String> {
     let row = |row: &Row| times.iter().map(|n| hour(row.get(n))).collect();
     same(
         hours.clone(),
-        &cells(&hours)?,
+        &cells(&run(&hours)?.rows),
         &sorted(query.rows.iter().map(row)),
     )
 }
