@@ -270,8 +270,8 @@ fn binary_literals() {
 }
 
 /// The bytes are stored as written whatever the output format is, as Snowflake
-/// does (recorded 2026-12-28). The engine's way for a `VALUES` list did not
-/// (#1230).
+/// does (recorded 2026-12-28), by the engine's way for a `VALUES` list too,
+/// which computed cells go (#1230).
 #[test]
 fn binary_literals_with_base64_output() {
     let session = Session::new();
@@ -287,5 +287,24 @@ fn binary_literals_with_base64_output() {
             "\"000000\""
         };
         assert_eq!(stored, expected, "{cells}");
+    }
+    let hex = |cells: &str| {
+        session.answer("truncate table t");
+        let done = session.answer(&format!("insert into t values {cells}"));
+        let stored = session.answer("select hex_encode(c) from t order by 1");
+        (done, stored)
+    };
+    for (cells, expected) in [
+        ("(coalesce(X'41', X'42'))", "\"41\""),
+        (
+            "(X'000000'), (to_binary('41', 'HEX'))",
+            "\"000000\" | \"41\"",
+        ),
+        ("(iff(true, X'41', X'42')), (X'4142')", "\"41\" | \"4142\""),
+        // An odd number of digits, which goes the engine's way too.
+        ("(X'ABC')", "\"0ABC\""),
+    ] {
+        let (done, stored) = hex(cells);
+        assert_eq!(stored, expected, "{cells}: {done}");
     }
 }

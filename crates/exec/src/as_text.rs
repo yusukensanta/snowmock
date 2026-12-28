@@ -674,13 +674,13 @@ pub(crate) fn cell_type(cell: &Expr, from: &DataType) -> SfType {
 
 /// Checks the cells that a `VALUES` list has for a `column` of bytes or of text,
 /// and writes bytes as hexadecimal, which is how a `BINARY` column reads text.
-/// With `marked` they say that it is snowmock's own text, so that the session's
-/// `BINARY_INPUT_FORMAT` doesn't read it. Whether there were any bytes.
+/// Where the session reads text as bytes, they say that it is snowmock's own
+/// text, so that its `BINARY_INPUT_FORMAT` doesn't read it. Whether there were any bytes.
 fn hex_cells(
     rows: &mut [Vec<Expr>],
     index: usize,
     column: &ColumnSpec,
-    marked: bool,
+    formats: &SessionFormats,
     schema: &DFSchema,
 ) -> Result<bool> {
     // Whether the cells so far are bytes; `None` while all are NULL.
@@ -718,8 +718,12 @@ fn hex_cells(
         assign::check_type(column, ty).map_err(|e| DataFusionError::External(Box::new(e)))?;
         if from.is_bytes() {
             let bytes = std::mem::take(value);
-            *value = if marked {
+            *value = if formats.reads_binary() {
                 sized::own_call(bytes)
+            } else if formats.base64() {
+                // The cast below is written in the output format, and the
+                // column reads hexadecimal (#1230).
+                sized::hex_call(bytes)
             } else {
                 let hex = vec![bytes, lit(i64::from(i32::MAX)), lit(false)];
                 Arc::new(sized::varchar_cast()).call(hex)
@@ -742,7 +746,6 @@ pub(crate) fn exact_cells(
     types: &[DataType],
     formats: &SessionFormats,
 ) -> Result<LogicalPlan> {
-    let marked = formats.reads_binary();
     let reads = |to: &DataType| detect::reads(to) || timestamp_tz::is_timestamp_tz(to);
     if columns.is_empty() {
         return Ok(plan);
@@ -755,7 +758,7 @@ pub(crate) fn exact_cells(
         let mut changed = false;
         for (index, (column, to)) in columns.iter().zip(types).enumerate() {
             if to.is_bytes() || to.is_string() {
-                changed |= hex_cells(&mut values.values, index, column, marked, &schema)?;
+                changed |= hex_cells(&mut values.values, index, column, formats, &schema)?;
             }
         }
         for row in &mut values.values {
