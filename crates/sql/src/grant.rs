@@ -17,7 +17,7 @@
 //! SHOW FUTURE GRANTS { IN SCHEMA <name> | IN DATABASE <name> | TO ROLE <role> } [LIMIT <n>]
 //! ```
 //!
-//! Everything else Snowflake's grammar has here (grants of a database role, shares,
+//! Everything else Snowflake's grammar has here (shares,
 //! applications, privileges for users, timed grants of a
 //! role, `INCLUDE HIERARCHY`) is refused as not supported. What a privilege
 //! or a type means is not decided here: the service does that.
@@ -110,6 +110,8 @@ pub enum Who {
 pub enum What {
     /// `ROLE <name>`
     Role(String),
+    /// `DATABASE ROLE [<db>.]<name>`
+    DatabaseRole(ObjName),
     /// `OWNERSHIP`, which is not granted like other privileges: it moves.
     Ownership {
         /// Of what.
@@ -159,6 +161,8 @@ pub enum ShowGrantsOf {
     ToDatabaseRole(ObjName),
     /// `OF ROLE <role>`
     OfRole(String),
+    /// `OF DATABASE ROLE [<db>.]<name>`
+    OfDatabaseRole(ObjName),
     /// `SHOW FUTURE GRANTS IN ...`
     FutureIn(Within),
     /// `SHOW FUTURE GRANTS TO ROLE <role>`
@@ -326,7 +330,8 @@ fn privileges(c: &mut Cursor<'_>) -> SfResult<Privileges> {
     }
 }
 
-/// The grantee after `TO` or `FROM`. A role (`of_role`) goes to a role or a user.
+/// The grantee after `TO` or `FROM`. A role (`of_role`) goes to a role or a
+/// user; privileges and a database role (not `of_role`) to what takes them.
 fn who(c: &mut Cursor<'_>, revoke: bool, of_role: bool) -> SfResult<Who> {
     let word = if revoke { "FROM" } else { "TO" };
     if !c.eat(&[word]) {
@@ -431,8 +436,7 @@ pub(crate) fn compile(c: &mut Cursor<'_>, revoke: bool) -> SfResult<Compiled> {
         return ownership(c, revoke);
     }
     for unsupported in [
-        &["DATABASE", "ROLE"][..],
-        &["APPLICATION", "ROLE"],
+        &["APPLICATION", "ROLE"][..],
         &["SERVICE", "ROLE"],
         &["CALLER"],
         &["INHERITED", "CALLER"],
@@ -444,8 +448,10 @@ pub(crate) fn compile(c: &mut Cursor<'_>, revoke: bool) -> SfResult<Compiled> {
             )));
         }
     }
-    // `GRANT ROLE r TO ...`; a privilege never starts with ROLE.
-    let what = if c.eat(&["ROLE"]) {
+    // `GRANT ROLE r TO ...`; a privilege never starts with ROLE or DATABASE ROLE.
+    let what = if c.eat(&["DATABASE", "ROLE"]) {
+        What::DatabaseRole(name(c, 2)?)
+    } else if c.eat(&["ROLE"]) {
         What::Role(simple_name(c)?)
     } else {
         let privileges = privileges(c)?;
@@ -543,6 +549,8 @@ pub(crate) fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             ShowGrantsOf::ToUser(simple_name(c)?)
         } else if c.eat(&["TO"]) {
             ShowGrantsOf::ToRole(role_after(c, "TO")?)
+        } else if c.eat(&["OF", "DATABASE", "ROLE"]) {
+            ShowGrantsOf::OfDatabaseRole(name(c, 2)?)
         } else if c.eat(&["OF"]) {
             ShowGrantsOf::OfRole(role_after(c, "OF")?)
         } else if c.eat(&["IN"]) {
@@ -584,6 +592,21 @@ fn target_of_show(c: &mut Cursor<'_>) -> SfResult<Target> {
     {
         c.pos += 1;
         return Ok(Target::Account);
+    }
+    // Before `object`, which would read a database named ROLE.
+    if c.clone().eat(&["DATABASE", "ROLE"])
+        && c.peek_at(2).is_some()
+        && c.word_at(2).as_deref() != Some("LIMIT")
+    {
+        c.pos += 2;
+        let ty = object_types::by_name(&["DATABASE", "ROLE"]).map(|(ty, _)| ty);
+        let ty = ty.ok_or_else(|| SfError::internal("no type DATABASE ROLE"))?;
+        return Ok(Target::Object {
+            ty: grant_type(ty),
+            typed: true,
+            name: name(c, 2)?,
+            signature: String::new(),
+        });
     }
     object(c)
 }
@@ -965,15 +988,12 @@ mod tests {
     #[test]
     fn what_is_not_supported_says_so() {
         for sql in [
-            "grant database role d.dr to role r",
             "grant select on t to share s",
             "grant select on t to user u with grant option",
             "grant select on future tables in schema s to user u",
             "grant role r to user u for interval '1 day'",
-            "revoke database role d.dr from role r",
             "show grants to share s",
             "show grants to role r include hierarchy",
-            "show grants on database role d.r",
             "grant usage on database role d.r to role r",
         ] {
             let err = compile(sql).unwrap_err();

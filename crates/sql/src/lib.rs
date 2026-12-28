@@ -2269,7 +2269,7 @@ mod tests {
     fn unsupported_variants_say_so() {
         for sql in [
             "show databases history",
-            "grant database role d.r to role r",
+            "grant database role d.r to share s",
         ] {
             assert_eq!(compile(sql).unwrap_err().code, "SNOWMOCK-0001", "{sql}");
         }

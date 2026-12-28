@@ -268,3 +268,128 @@ fn a_database_role_takes_privileges() {
         .message;
     assert!(refused.contains("to role 'D.R' exists"), "{refused}");
 }
+
+/// `GRANT DATABASE ROLE` (issue #433), as recorded on Snowflake, 2026-12-27.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_database_role_is_granted_to_roles() {
+    let clock = VirtualClock::starting_at(Timestamp::from_micros(1_798_400_000_000_000));
+    let svc = Service::new(Arc::new(clock));
+    let credentials = Credentials {
+        account: None,
+        user: Some("tester".into()),
+    };
+    let token = svc
+        .login(&credentials, &RequestedContext::default())
+        .unwrap()
+        .session_token;
+    let run = |sql: &str| {
+        svc.execute(&token, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.error))
+    };
+    let code = |sql: &str| svc.execute(&token, sql).unwrap_err().error.code;
+    let listed = |sql: &str, columns: &[&str]| {
+        let out = run(sql);
+        let at = |name: &str| out.columns.iter().position(|c| c.name == name).unwrap();
+        out.rows
+            .iter()
+            .map(|row| {
+                let cells = columns.iter().map(|column| match &row[at(column)] {
+                    Value::Text(text) => text.clone(),
+                    other => format!("{other:?}"),
+                });
+                cells.collect::<Vec<_>>().join(" ")
+            })
+            .collect::<Vec<_>>()
+    };
+    for sql in [
+        "create database d",
+        "create database other",
+        "create role a",
+        "create database role d.r",
+        "create database role d.s",
+        "create database role other.o",
+        "grant database role d.r to database role d.s",
+        "grant database role d.r to role a",
+        "grant database role d.r to role a",
+    ] {
+        run(sql);
+    }
+    let of = ["role", "granted_to", "grantee_name"];
+    assert_eq!(
+        listed("show grants of database role d.r", &of),
+        ["D.R ROLE A", "D.R DATABASE_ROLE S"]
+    );
+    let held = [
+        "privilege",
+        "granted_on",
+        "name",
+        "granted_to",
+        "grantee_name",
+    ];
+    assert_eq!(
+        listed("show grants to role a", &held),
+        ["USAGE DATABASE_ROLE D.R ROLE A"]
+    );
+    assert_eq!(
+        listed("show grants to database role d.s", &held),
+        [
+            "USAGE DATABASE D DATABASE_ROLE S",
+            "USAGE DATABASE_ROLE D.R DATABASE_ROLE S",
+        ]
+    );
+    let mut on = listed("show grants on database role d.r", &held);
+    on.sort();
+    assert_eq!(
+        on[1..],
+        [
+            "USAGE DATABASE_ROLE D.R DATABASE_ROLE S",
+            "USAGE DATABASE_ROLE D.R ROLE A",
+        ]
+    );
+    assert!(
+        on[0].starts_with("OWNERSHIP DATABASE_ROLE D.R ROLE "),
+        "{on:?}"
+    );
+
+    for sql in [
+        "grant database role d.s to database role d.r",
+        "grant database role d.r to database role d.r",
+    ] {
+        assert_eq!(code(sql), "003010", "{sql}");
+    }
+    for sql in [
+        "grant database role d.none to role a",
+        "grant database role d.r to database role d.none",
+        "show grants of database role d.none",
+        "show grants on database role d.none",
+    ] {
+        assert_eq!(code(sql), "002003", "{sql}");
+    }
+    // Neither is recorded; Snowflake has no such grant.
+    for sql in [
+        "grant database role d.r to database role other.o",
+        "grant database role d.r to user tester",
+    ] {
+        assert_eq!(code(sql), "SNOWMOCK-0001", "{sql}");
+    }
+    // The grant option is given and taken back (recorded).
+    let option = ["grantee_name", "grant_option"];
+    run("grant database role d.r to role a with grant option");
+    let to_a = "show grants to role a";
+    assert_eq!(listed(to_a, &option), ["A true"]);
+    run("revoke grant option for database role d.r from role a");
+    assert_eq!(listed(to_a, &option), ["A false"]);
+    // Revoking one that was not granted succeeds.
+    run("revoke database role d.r from role a");
+    run("revoke database role d.r from role a");
+    assert_eq!(
+        listed("show grants of database role d.r", &of),
+        ["D.R DATABASE_ROLE S"]
+    );
+    run("drop database role d.r");
+    assert_eq!(
+        listed("show grants to database role d.s", &held),
+        ["USAGE DATABASE D DATABASE_ROLE S"]
+    );
+}

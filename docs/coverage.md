@@ -571,7 +571,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`GRANT <privileges> ... TO USER`](https://docs.snowflake.com/en/sql-reference/sql/grant-privilege-user) | Emulated |
 | [`GRANT APPLICATION ROLE`](https://docs.snowflake.com/en/sql-reference/sql/grant-application-role) | Not supported |
 | [`GRANT CALLER`](https://docs.snowflake.com/en/sql-reference/sql/grant-caller) | Not supported |
-| [`GRANT DATABASE ROLE`](https://docs.snowflake.com/en/sql-reference/sql/grant-database-role) | Not supported |
+| [`GRANT DATABASE ROLE`](https://docs.snowflake.com/en/sql-reference/sql/grant-database-role) | Emulated |
 | [`GRANT DATABASE ROLE ... TO SHARE`](https://docs.snowflake.com/en/sql-reference/sql/grant-database-role-share) | Not supported |
 | [`GRANT OWNERSHIP`](https://docs.snowflake.com/en/sql-reference/sql/grant-ownership) | Emulated |
 | [`GRANT OWNERSHIP ON ARTIFACT`](https://docs.snowflake.com/en/sql-reference/sql/grant-ownership-artifact) | Not supported |
@@ -592,7 +592,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`REVOKE <privileges> ... FROM USER`](https://docs.snowflake.com/en/sql-reference/sql/revoke-privilege-user) | Not supported |
 | [`REVOKE APPLICATION ROLE`](https://docs.snowflake.com/en/sql-reference/sql/revoke-application-role) | Not supported |
 | [`REVOKE CALLER`](https://docs.snowflake.com/en/sql-reference/sql/revoke-caller) | Not supported |
-| [`REVOKE DATABASE ROLE`](https://docs.snowflake.com/en/sql-reference/sql/revoke-database-role) | Not supported |
+| [`REVOKE DATABASE ROLE`](https://docs.snowflake.com/en/sql-reference/sql/revoke-database-role) | Emulated |
 | [`REVOKE DATABASE ROLE ... FROM SHARE`](https://docs.snowflake.com/en/sql-reference/sql/revoke-database-role-share) | Not supported |
 | [`REVOKE ROLE`](https://docs.snowflake.com/en/sql-reference/sql/revoke-role) | Emulated |
 | [`REVOKE SERVICE ROLE`](https://docs.snowflake.com/en/sql-reference/sql/revoke-service-role) | Not supported |
