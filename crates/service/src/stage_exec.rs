@@ -3738,6 +3738,7 @@ pub(crate) mod tests {
     mod query;
     mod size_limit;
     mod timestamp_tz;
+    mod typed_load;
 
     use std::sync::Arc;
 

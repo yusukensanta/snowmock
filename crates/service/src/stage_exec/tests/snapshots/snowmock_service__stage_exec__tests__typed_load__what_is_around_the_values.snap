@@ -1,0 +1,152 @@
+---
+source: crates/service/src/stage_exec/tests/typed_load.rs
+expression: seen
+---
+> create or replace table t (a int, b varchar(5), c date)
+"Table T successfully created."
+> truncate table t
+"Statement executed successfully."
+> copy into t from @s/m/ file_format = (type = csv) 
+ERR 100038 22018 Numeric value 'x' is not recognized\n  File 'm/m.csv', line 3, character 1\n  Row 3, column "T"["A":1]\n  If you would like to continue loading when an error is encountered, use other values such as 'SKIP_FILE' or 'CONTINUE' for the ON_ERROR option. For more information on loading options, please run 'info loading_data' in a SQL client.
+> select * from t order by a
+
+> truncate table t
+"Statement executed successfully."
+> copy into t from @s/m/ file_format = (type = csv) on_error = continue
+"s/m/m.csv", "PARTIALLY_LOADED", Number { unscaled: 5, scale: 0 }, Number { unscaled: 2, scale: 0 }, Number { unscaled: 5, scale: 0 }, Number { unscaled: 3, scale: 0 }, "User character length limit (5) exceeded by string 'toolongvalue'", Number { unscaled: 2, scale: 0 }, Number { unscaled: 3, scale: 0 }, "\"T\"[\"B\":2]"
+> select * from t order by a
+Number { unscaled: 1, scale: 0 }, "aa", Date(19723) | Number { unscaled: 5, scale: 0 }, NULL, NULL
+> truncate table t
+"Statement executed successfully."
+> copy into t from @s/m/ file_format = (type = csv) on_error = skip_file
+"s/m/m.csv", "LOAD_FAILED", Number { unscaled: 5, scale: 0 }, Number { unscaled: 0, scale: 0 }, Number { unscaled: 1, scale: 0 }, Number { unscaled: 3, scale: 0 }, "User character length limit (5) exceeded by string 'toolongvalue'", Number { unscaled: 2, scale: 0 }, Number { unscaled: 3, scale: 0 }, "\"T\"[\"B\":2]"
+> select * from t order by a
+
+> truncate table t
+"Statement executed successfully."
+> copy into t from @s/m/ file_format = (type = csv) on_error = skip_file_2
+"s/m/m.csv", "LOAD_FAILED", Number { unscaled: 5, scale: 0 }, Number { unscaled: 0, scale: 0 }, Number { unscaled: 2, scale: 0 }, Number { unscaled: 3, scale: 0 }, "User character length limit (5) exceeded by string 'toolongvalue'", Number { unscaled: 2, scale: 0 }, Number { unscaled: 3, scale: 0 }, "\"T\"[\"B\":2]"
+> select * from t order by a
+
+> truncate table t
+"Statement executed successfully."
+> copy into t from @s/m/ file_format = (type = csv) on_error = 'skip_file_90%'
+"s/m/m.csv", "PARTIALLY_LOADED", Number { unscaled: 5, scale: 0 }, Number { unscaled: 2, scale: 0 }, Number { unscaled: 4, scale: 0 }, Number { unscaled: 3, scale: 0 }, "User character length limit (5) exceeded by string 'toolongvalue'", Number { unscaled: 2, scale: 0 }, Number { unscaled: 3, scale: 0 }, "\"T\"[\"B\":2]"
+> select * from t order by a
+Number { unscaled: 1, scale: 0 }, "aa", Date(19723) | Number { unscaled: 5, scale: 0 }, NULL, NULL
+> truncate table t
+"Statement executed successfully."
+> copy into t from @s/m/ file_format = (type = csv) on_error = continue truncatecolumns = true
+"s/m/m.csv", "PARTIALLY_LOADED", Number { unscaled: 5, scale: 0 }, Number { unscaled: 3, scale: 0 }, Number { unscaled: 5, scale: 0 }, Number { unscaled: 2, scale: 0 }, "Numeric value 'x' is not recognized", Number { unscaled: 3, scale: 0 }, Number { unscaled: 1, scale: 0 }, "\"T\"[\"A\":1]"
+> select * from t order by a
+Number { unscaled: 1, scale: 0 }, "aa", Date(19723) | Number { unscaled: 2, scale: 0 }, "toolo", Date(19724) | Number { unscaled: 5, scale: 0 }, NULL, NULL
+> truncate table t
+"Statement executed successfully."
+> copy into t from @s/m/ file_format = (type = csv) enforce_length = false on_error = continue
+"s/m/m.csv", "PARTIALLY_LOADED", Number { unscaled: 5, scale: 0 }, Number { unscaled: 3, scale: 0 }, Number { unscaled: 5, scale: 0 }, Number { unscaled: 2, scale: 0 }, "Numeric value 'x' is not recognized", Number { unscaled: 3, scale: 0 }, Number { unscaled: 1, scale: 0 }, "\"T\"[\"A\":1]"
+> select * from t order by a
+Number { unscaled: 1, scale: 0 }, "aa", Date(19723) | Number { unscaled: 2, scale: 0 }, "toolo", Date(19724) | Number { unscaled: 5, scale: 0 }, NULL, NULL
+> truncate table t
+"Statement executed successfully."
+> copy into t from @s/m/ file_format = (type = csv) validation_mode = return_errors
+"Numeric value 'x' is not recognized", "m/m.csv", Number { unscaled: 3, scale: 0 }, Number { unscaled: 1, scale: 0 }, Number { unscaled: 42, scale: 0 }, "conversion", Number { unscaled: 100038, scale: 0 }, "22018", "\"T\"[\"A\":1]", Number { unscaled: 3, scale: 0 }, Number { unscaled: 3, scale: 0 }, "x,cc,2024-01-03\n" | "User character length limit (5) exceeded by string 'toolongvalue'", "m/m.csv", Number { unscaled: 2, scale: 0 }, Number { unscaled: 3, scale: 0 }, Number { unscaled: 18, scale: 0 }, "conversion", Number { unscaled: 100074, scale: 0 }, "54000", "\"T\"[\"B\":2]", Number { unscaled: 2, scale: 0 }, Number { unscaled: 2, scale: 0 }, "2,toolongvalue,2024-01-02\n" | "Date 'nodate' is not recognized", "m/m.csv", Number { unscaled: 4, scale: 0 }, Number { unscaled: 6, scale: 0 }, Number { unscaled: 63, scale: 0 }, "conversion", Number { unscaled: 100040, scale: 0 }, "22007", "\"T\"[\"C\":3]", Number { unscaled: 4, scale: 0 }, Number { unscaled: 4, scale: 0 }, "4,dd,nodate\n"
+> select * from t order by a
+
+> truncate table t
+"Statement executed successfully."
+> copy into t from @s/m/ file_format = (type = csv) validation_mode = return_all_errors
+"Numeric value 'x' is not recognized", "m/m.csv", Number { unscaled: 3, scale: 0 }, Number { unscaled: 1, scale: 0 }, Number { unscaled: 42, scale: 0 }, "conversion", Number { unscaled: 100038, scale: 0 }, "22018", "\"T\"[\"A\":1]", Number { unscaled: 3, scale: 0 }, Number { unscaled: 3, scale: 0 }, "x,cc,2024-01-03\n" | "User character length limit (5) exceeded by string 'toolongvalue'", "m/m.csv", Number { unscaled: 2, scale: 0 }, Number { unscaled: 3, scale: 0 }, Number { unscaled: 18, scale: 0 }, "conversion", Number { unscaled: 100074, scale: 0 }, "54000", "\"T\"[\"B\":2]", Number { unscaled: 2, scale: 0 }, Number { unscaled: 2, scale: 0 }, "2,toolongvalue,2024-01-02\n" | "Date 'nodate' is not recognized", "m/m.csv", Number { unscaled: 4, scale: 0 }, Number { unscaled: 6, scale: 0 }, Number { unscaled: 63, scale: 0 }, "conversion", Number { unscaled: 100040, scale: 0 }, "22007", "\"T\"[\"C\":3]", Number { unscaled: 4, scale: 0 }, Number { unscaled: 4, scale: 0 }, "4,dd,nodate\n"
+> select * from t order by a
+
+> truncate table t
+"Statement executed successfully."
+> copy into t from @s/m/ file_format = (type = csv) validation_mode = return_1_rows
+Number { unscaled: 1, scale: 0 }, "aa", Date(19723)
+> select * from t order by a
+
+> truncate table t
+"Statement executed successfully."
+> copy into t from @s/m/ file_format = (type = csv) truncatecolumns = true
+ERR 100038 22018 Numeric value 'x' is not recognized\n  File 'm/m.csv', line 3, character 1\n  Row 3, column "T"["A":1]\n  If you would like to continue loading when an error is encountered, use other values such as 'SKIP_FILE' or 'CONTINUE' for the ON_ERROR option. For more information on loading options, please run 'info loading_data' in a SQL client.
+> select * from t order by a
+
+> copy into t from @s/g/ file_format = (type = csv null_if = ('a') trim_space = true)
+"s/g/good.csv", "LOADED", Number { unscaled: 2, scale: 0 }, Number { unscaled: 2, scale: 0 }, Number { unscaled: 1, scale: 0 }, Number { unscaled: 0, scale: 0 }, NULL, NULL, NULL, NULL
+> copy into t from @s/g/ file_format = (type = csv null_if = ('a')) force = true
+"s/g/good.csv", "LOADED", Number { unscaled: 2, scale: 0 }, Number { unscaled: 2, scale: 0 }, Number { unscaled: 1, scale: 0 }, Number { unscaled: 0, scale: 0 }, NULL, NULL, NULL, NULL
+> select * from t order by a
+Number { unscaled: 1, scale: 0 }, NULL, Date(19723) | Number { unscaled: 1, scale: 0 }, NULL, Date(19723) | Number { unscaled: 2, scale: 0 }, NULL, NULL | Number { unscaled: 2, scale: 0 }, NULL, NULL
+> truncate table t
+"Statement executed successfully."
+> copy into t from @s/g/ file_format = (type = csv empty_field_as_null = false)
+ERR 100040 22007 Date '' is not recognized\n  File 'g/good.csv', line 2, character 4\n  Row 2, column "T"["C":3]\n  If you would like to continue loading when an error is encountered, use other values such as 'SKIP_FILE' or 'CONTINUE' for the ON_ERROR option. For more information on loading options, please run 'info loading_data' in a SQL client.
+> create or replace table t (id int autoincrement, n int default seq.nextval, a int, b varchar(5) default 'd', c date not null default '2000-01-01'::date)
+"Table T successfully created."
+> copy into t (a, b, c) from @s/g/ file_format = (type = csv)
+ERR 100072 22000 NULL result in a non-nullable column\n  File 'g/good.csv', line 2, character 1\n  Row 2, column "T"["C":5]\n  If you would like to continue loading when an error is encountered, use other values such as 'SKIP_FILE' or 'CONTINUE' for the ON_ERROR option. For more information on loading options, please run 'info loading_data' in a SQL client.
+> copy into t (c, a) from (select $3, $1 from @s/g/) file_format = (type = csv) force = true
+ERR 100072 22000 NULL result in a non-nullable column\n  File 'g/good.csv', line 2, character 1\n  Row 2, column "T"["C":5]\n  If you would like to continue loading when an error is encountered, use other values such as 'SKIP_FILE' or 'CONTINUE' for the ON_ERROR option. For more information on loading options, please run 'info loading_data' in a SQL client.
+> copy into t (a) from (select $1 from @s/g/) file_format = (type = csv) force = true
+"s/g/good.csv", "LOADED", Number { unscaled: 2, scale: 0 }, Number { unscaled: 2, scale: 0 }, Number { unscaled: 1, scale: 0 }, Number { unscaled: 0, scale: 0 }, NULL, NULL, NULL, NULL
+> insert into t (a) values (9)
+Number { unscaled: 1, scale: 0 }
+> select * from t order by id
+Number { unscaled: 9, scale: 0 }, Number { unscaled: 108, scale: 0 }, Number { unscaled: 1, scale: 0 }, "d", Date(10957) | Number { unscaled: 10, scale: 0 }, Number { unscaled: 109, scale: 0 }, Number { unscaled: 2, scale: 0 }, "d", Date(10957) | Number { unscaled: 11, scale: 0 }, Number { unscaled: 110, scale: 0 }, Number { unscaled: 9, scale: 0 }, "d", Date(10957)
+> create or replace table t (a int, b varchar(5), z int default 7)
+"Table T successfully created."
+> truncate table t
+"Statement executed successfully."
+> copy into t from @s/pm/ file_format = (type = parquet) match_by_column_name = case_insensitive 
+ERR 100038 22018 Numeric value 'x' is not recognized
+> select * from t order by a
+
+> truncate table t
+"Statement executed successfully."
+> copy into t from @s/pm/ file_format = (type = parquet) match_by_column_name = case_insensitive on_error = continue
+"s/pm/m.parquet", "PARTIALLY_LOADED", Number { unscaled: 4, scale: 0 }, Number { unscaled: 2, scale: 0 }, Number { unscaled: 4, scale: 0 }, Number { unscaled: 2, scale: 0 }, "User character length limit (5) exceeded by string 'toolongvalue'", Number { unscaled: 2, scale: 0 }, NULL, NULL
+> select * from t order by a
+Number { unscaled: 1, scale: 0 }, "aa", NULL | NULL, "", NULL
+> truncate table t
+"Statement executed successfully."
+> copy into t from @s/pm/ file_format = (type = parquet) match_by_column_name = case_insensitive on_error = skip_file
+"s/pm/m.parquet", "LOAD_FAILED", Number { unscaled: 4, scale: 0 }, Number { unscaled: 0, scale: 0 }, Number { unscaled: 1, scale: 0 }, Number { unscaled: 2, scale: 0 }, "User character length limit (5) exceeded by string 'toolongvalue'", Number { unscaled: 2, scale: 0 }, NULL, NULL
+> select * from t order by a
+
+> truncate table t
+"Statement executed successfully."
+> copy into t from @s/pm/ file_format = (type = parquet) match_by_column_name = case_insensitive truncatecolumns = true
+ERR SNOWMOCK-0001 0A000 TRUNCATECOLUMNS for files other than CSV, or with expressions in the transformation is not supported by snowmock yet
+> select * from t order by a
+
+> create or replace table t (a int not null, b varchar(20))
+"Table T successfully created."
+> copy into t from @s/pm/ file_format = (type = parquet) match_by_column_name = case_insensitive
+ERR 100038 22018 Numeric value 'x' is not recognized
+> copy into t from @s/pm/ file_format = (type = parquet) match_by_column_name = case_insensitive on_error = continue
+"s/pm/m.parquet", "PARTIALLY_LOADED", Number { unscaled: 4, scale: 0 }, Number { unscaled: 2, scale: 0 }, Number { unscaled: 4, scale: 0 }, Number { unscaled: 2, scale: 0 }, "Failed to cast variant value \"x\" to FIXED", Number { unscaled: 3, scale: 0 }, NULL, NULL
+> create or replace table t (a int, b varchar(5), c date)
+"Table T successfully created."
+> begin
+"Statement executed successfully."
+> copy into t from @s/g/ file_format = (type = csv)
+"s/g/good.csv", "LOADED", Number { unscaled: 2, scale: 0 }, Number { unscaled: 2, scale: 0 }, Number { unscaled: 1, scale: 0 }, Number { unscaled: 0, scale: 0 }, NULL, NULL, NULL, NULL
+> copy into t from @s/g/ file_format = (type = csv)
+"Copy executed with 0 files processed."
+> select count(*) from t
+Number { unscaled: 2, scale: 0 }
+> rollback
+"Statement executed successfully."
+> select count(*) from t
+Number { unscaled: 0, scale: 0 }
+> copy into t from @s/g/ file_format = (type = csv)
+"s/g/good.csv", "LOADED", Number { unscaled: 2, scale: 0 }, Number { unscaled: 2, scale: 0 }, Number { unscaled: 1, scale: 0 }, Number { unscaled: 0, scale: 0 }, NULL, NULL, NULL, NULL
+> copy into t from @s/g/ file_format = (type = csv)
+"Copy executed with 0 files processed."
+> create or replace table t (d date, ts timestamp_ntz, tz timestamp_tz)
+"Table T successfully created."
+> alter session set date_input_format = 'DD/MM/YYYY' timestamp_input_format = 'DD/MM/YYYY HH24:MI'
+"Statement executed successfully."
+> copy into t from @s/f/ file_format = (type = csv)
+"s/f/f.csv", "LOADED", Number { unscaled: 1, scale: 0 }, Number { unscaled: 1, scale: 0 }, Number { unscaled: 1, scale: 0 }, Number { unscaled: 0, scale: 0 }, NULL, NULL, NULL, NULL
+> select d::varchar, ts::varchar, tz::varchar from t
+"2024-01-31", "2024-01-31 12:34:00.000", "2024-01-31 12:34:00.000 -0800"

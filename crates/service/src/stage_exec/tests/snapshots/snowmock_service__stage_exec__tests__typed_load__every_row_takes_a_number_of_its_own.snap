@@ -1,0 +1,5 @@
+---
+source: crates/service/src/stage_exec/tests/typed_load.rs
+expression: "answer(&f, numbers)"
+---
+Number { unscaled: 30000, scale: 0 }, Number { unscaled: 30000, scale: 0 }, Number { unscaled: 1, scale: 0 }, Number { unscaled: 30000, scale: 0 }, Number { unscaled: 30000, scale: 0 }, Number { unscaled: 1, scale: 0 }, Number { unscaled: 30000, scale: 0 }, Number { unscaled: 30000, scale: 0 }
