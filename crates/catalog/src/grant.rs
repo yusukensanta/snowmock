@@ -505,6 +505,16 @@ pub const SHOW_GRANTS_OF_ROLE: &[ShowColumn] = &[
     ltz("expires_on"),
 ];
 
+/// Columns of `SHOW GRANTS OF DATABASE ROLE`, which has no `expires_on`
+/// (recorded 2026-12-27).
+pub const SHOW_GRANTS_OF_DATABASE_ROLE: &[ShowColumn] = &[
+    ltz("created_on"),
+    text("role"),
+    text("granted_to"),
+    text("grantee_name"),
+    text("granted_by"),
+];
+
 /// Columns of `SHOW GRANTS TO USER ...` and of `SHOW GRANTS` without a clause.
 pub const SHOW_GRANTS_TO_USER: &[ShowColumn] = &[
     ltz("created_on"),
