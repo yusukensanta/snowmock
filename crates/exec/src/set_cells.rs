@@ -182,7 +182,11 @@ pub(crate) fn again(
         return Ok(true);
     }
     let mut columns = mixes(plan)?;
-    columns.extend(text_targets(plan)?.into_iter().map(|(column, ..)| column));
+    columns.extend(
+        number_targets(plan, true)?
+            .into_iter()
+            .map(|(column, ..)| column),
+    );
     columns.sort_unstable();
     columns.dedup();
     if !columns.is_empty() {
@@ -244,15 +248,18 @@ fn mixed_columns(branches: &[&LogicalPlan]) -> Vec<usize> {
         .collect()
 }
 
-/// The columns of `plan`'s set operations that have numbers and texts: the
-/// place, the numbers of the marks it comes from, and the number type it has.
-fn text_targets(plan: &LogicalPlan) -> Result<Vec<(usize, Vec<i64>, DataType)>> {
+/// The number columns of `plan`'s set operations, those with `texts` only if
+/// asked so: the place, the numbers of the marks it comes from, and the type.
+fn number_targets(plan: &LogicalPlan, texts: bool) -> Result<Vec<(usize, Vec<i64>, DataType)>> {
     // A chain gives its type together.
     let plan = set_numbers::flatten(plan.clone())?;
     let mut found = Vec::new();
     plan.apply_with_subqueries(|node| {
         let branches = branches(node);
-        for (i, ty) in set_numbers::with_texts(&branches)? {
+        for (i, ty, has_texts) in set_numbers::number_columns(&branches)? {
+            if texts && !has_texts {
+                continue;
+            }
             let mut numbers = Vec::new();
             for branch in &branches {
                 numbers_of(branch, i, &mut numbers);
@@ -282,7 +289,9 @@ fn learn(ctx: &SessionContext, plan: &LogicalPlan) -> Result<bool> {
     })?;
     // The inner ones first: a set operation around one of them is typed from
     // its result, the next time.
-    let mut texts = text_targets(plan)?;
+    // Only the cells of columns that needed marks have numbers: one of them that
+    // has no text any more, around a column just typed, is typed too.
+    let mut texts = number_targets(plan, false)?;
     texts.reverse();
     let function = ctx.udf(SET_CELL)?;
     let Some(cell) = function.inner().downcast_ref::<SetCell>() else {

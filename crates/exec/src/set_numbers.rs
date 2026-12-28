@@ -1,5 +1,9 @@
 //! The number columns of set operations, typed as Snowflake does.
 //!
+//! A column of numbers and texts is typed by planning the statement again
+//! ([`crate::set_cells`]). Where that can't be done, the casts and the
+//! rewrites of this module type it after planning.
+//!
 //! The engine gives a `UNION` column the type that holds every branch's
 //! type, working from the engine's types: an integer is a 64-bit integer, so
 //! `select 1 union all select 1.5` is `DECIMAL(21,1)`. Snowflake works from
@@ -24,7 +28,8 @@
 //!
 //! The query around such a column was planned for a string. [`as_texts`] gives
 //! that string back, now the number's text (`'1.00000'`), to everything but the
-//! uses that work on a number as well.
+//! uses that work on a number as well. Arithmetic was planned for the number
+//! that a string reads as, so it is planned again for the column's own (#1058).
 //!
 //! That is the type the statement was planned with. The engine works it out
 //! again from the branches when it runs the plan, and a branch that is a set
@@ -49,7 +54,7 @@ use datafusion::logical_expr::{
 };
 use snowmock_core::SfError;
 
-use crate::arith::{Fixed, MAX_PRECISION, Operand, operand, string_literal};
+use crate::arith::{self, Fixed, MAX_PRECISION, Operand, operand, string_literal};
 use crate::arith_chains;
 use crate::iff;
 use crate::iff::sf;
@@ -125,6 +130,10 @@ pub(crate) fn join(join: Join) -> Result<Join> {
 /// The mark of a column that was planned as a string and is now a number.
 const WAS_TEXT: &str = "snowmock.was_text";
 
+/// The mark of arithmetic that was planned again, as is what it is computed
+/// with.
+const RETYPED: &str = "snowmock.retyped";
+
 /// What a column of the branches is cast to.
 #[derive(Clone)]
 struct Target {
@@ -133,11 +142,12 @@ struct Target {
     texts: bool,
 }
 
-/// The columns of `branches` that have numbers and texts, with their types.
-pub(crate) fn with_texts(branches: &[&LogicalPlan]) -> Result<Vec<(usize, DataType)>> {
+/// The number columns of `branches`: the place, the type, and whether a branch
+/// has a text there.
+pub(crate) fn number_columns(branches: &[&LogicalPlan]) -> Result<Vec<(usize, DataType, bool)>> {
     let targets = targets(branches)?.into_iter().enumerate();
     Ok(targets
-        .filter_map(|(i, target)| target.filter(|t| t.texts).map(|t| (i, t.to)))
+        .filter_map(|(i, target)| target.map(|t| (i, t.to, t.texts)))
         .collect())
 }
 
@@ -413,11 +423,50 @@ fn takes_numbers(function: &str) -> bool {
         || function.starts_with("var")
 }
 
+/// Whether `expr` has a number that was planned as something else.
+fn replanned(expr: &Expr, schema: &DFSchema) -> bool {
+    match expr {
+        Expr::Negative(inner) => replanned(inner, schema),
+        _ => {
+            retyped(expr, schema)
+                || expr
+                    .to_field(schema)
+                    .is_ok_and(|(_, f)| f.metadata().contains_key(RETYPED))
+        }
+    }
+}
+
+/// What the planner made of a string that a retyped column now has a number for:
+/// the cast that read it as one goes, and arithmetic is planned again, as it was
+/// typed for that cast.
+fn renumbered(expr: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
+    if let Some(column) = arith::read_text(expr)
+        && retyped(column, schema)
+    {
+        return Ok(Some(column.clone()));
+    }
+    let Some((op, left, right)) = arith::operation(expr) else {
+        return Ok(None);
+    };
+    if !replanned(left, schema) && !replanned(right, schema) {
+        return Ok(None);
+    }
+    let name = expr.schema_name().to_string();
+    let planned = arith::Planner::new().calculate(op, left.clone(), right.clone(), schema)?;
+    let mark = FieldMetadata::from(BTreeMap::from([(RETYPED.to_string(), String::new())]));
+    Ok(Some(planned.alias_with_metadata(name, Some(mark))))
+}
+
 /// `expr` with each retyped column that it reads as a string cast back to one.
 /// Comparisons, arithmetic, sorting, grouping and the functions that work on a
 /// number as well take the number.
-fn text_uses(mut expr: Expr, schema: &DFSchema) -> Transformed<Expr> {
+fn text_uses(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    if let Some(planned) = renumbered(&expr, schema)? {
+        return Ok(Transformed::yes(planned));
+    }
     let changed = match &mut expr {
+        // Arithmetic takes the number.
+        Expr::ScalarFunction(f) if arith::call_type(f).is_some() => false,
         // It stands for operators, and has the number in a cast.
         Expr::ScalarFunction(f) if arith_chains::type_of(f).is_some() => false,
         // Nor is this one a function: it stands for the operand of a comparison.
@@ -430,11 +479,21 @@ fn text_uses(mut expr: Expr, schema: &DFSchema) -> Transformed<Expr> {
         Expr::AggregateFunction(f) if !takes_numbers(f.func.name()) => {
             read_as_text(&mut f.params.args, schema)
         }
-        // The result is the number too, so it carries the mark on.
-        Expr::AggregateFunction(f) if matches!(f.func.name(), "min" | "max") => {
-            if f.params.args.iter().any(|a| retyped(a, schema)) {
+        // Arithmetic over the sum, the smallest or the largest of them is
+        // planned again too. `MIN` and `MAX` give one of the numbers, so they
+        // carry the mark of a string on as well.
+        Expr::AggregateFunction(f) if matches!(f.func.name(), "sum" | "min" | "max") => {
+            if f.params.args.iter().any(|a| replanned(a, schema)) {
+                let mut marks = BTreeMap::from([(RETYPED.to_string(), String::new())]);
+                if matches!(f.func.name(), "min" | "max")
+                    && f.params.args.iter().any(|a| retyped(a, schema))
+                {
+                    marks.insert(WAS_TEXT.to_string(), String::new());
+                }
                 let name = expr.schema_name().to_string();
-                return Transformed::yes(expr.alias_with_metadata(name, Some(was_text())));
+                return Ok(Transformed::yes(
+                    expr.alias_with_metadata(name, Some(FieldMetadata::from(marks))),
+                ));
             }
             false
         }
@@ -450,7 +509,7 @@ fn text_uses(mut expr: Expr, schema: &DFSchema) -> Transformed<Expr> {
         }
         _ => false,
     };
-    Transformed::new_transformed(expr, changed)
+    Ok(Transformed::new_transformed(expr, changed))
 }
 
 /// `node`, over inputs already typed, with the uses of its [`WAS_TEXT`] columns
@@ -458,10 +517,13 @@ fn text_uses(mut expr: Expr, schema: &DFSchema) -> Transformed<Expr> {
 /// again, which fails for a string function over a number.
 pub(crate) fn as_texts(node: LogicalPlan) -> Result<LogicalPlan> {
     let schema = input_schema(&node)?;
-    if !(schema.fields().iter()).any(|f| f.metadata().contains_key(WAS_TEXT)) {
+    let marked = |f: &arrow::datatypes::FieldRef| {
+        f.metadata().contains_key(WAS_TEXT) || f.metadata().contains_key(RETYPED)
+    };
+    if !schema.fields().iter().any(marked) {
         return Ok(node);
     }
-    map_named(node, |e| e.transform_up(|e| Ok(text_uses(e, &schema)))).map(|t| t.data)
+    map_named(node, |e| e.transform_up(|e| text_uses(e, &schema))).map(|t| t.data)
 }
 
 /// Whether a column has a string in one branch and a number in another.

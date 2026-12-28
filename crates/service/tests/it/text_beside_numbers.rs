@@ -249,3 +249,74 @@ fn minus_a_text_recurses() {
                select n from r";
     assert_eq!(svc.execute(&token, sql).unwrap().rows.len(), 4);
 }
+
+/// Where a cell can't be marked, or what reads the column can't be planned for a
+/// number, the column is typed after planning. These answered so before cells
+/// were marked, and still do.
+#[test]
+fn what_marks_cannot_type_still_answers() {
+    let (svc, token) = session();
+    for setup in [
+        "create table n(x number(38,0))",
+        "insert into n values (1), (3)",
+        "create table s(x varchar)",
+        "insert into s values ('2'), ('2.50')",
+    ] {
+        svc.execute(&token, setup).unwrap();
+    }
+    let answer = |sql: &str| {
+        let out = svc.execute(&token, sql);
+        let out = out.unwrap_or_else(|e| panic!("{sql}: {}", e.error));
+        let types: Vec<String> = out.columns.iter().map(|c| c.ty.to_string()).collect();
+        (types.join(" "), out.rows.len())
+    };
+    for (sql, types, rows) in [
+        // A `*`, `VALUES` and `BY NAME`.
+        (
+            "select x + x from (select * from s union all select * from n)",
+            "NUMBER(38,5)",
+            4,
+        ),
+        (
+            "select x + 1 from (select 1 x, 'a' y union all by name select 'b' y, '2.5' x)",
+            "NUMBER(38,5)",
+            2,
+        ),
+        (
+            "select x + 1 from (select x from n union all values ('2.5'))",
+            "NUMBER(38,5)",
+            3,
+        ),
+        // A text function, and a `LIKE`.
+        (
+            "select x * x, x like '2%' from (select 1 x union all select '2.5')",
+            "NUMBER(4,2) BOOLEAN",
+            2,
+        ),
+        // A text that no row needs.
+        (
+            "select count(*) from (select 1 x union all select 'abc')",
+            "NUMBER(18,0)",
+            1,
+        ),
+        (
+            "select x * 2 from (select 1 x union all select 'abc') where 1 = 0",
+            "NUMBER(19,5)",
+            0,
+        ),
+        // The outer union is typed after the inner one.
+        (
+            "select x * 3 from (select 1 x union all (select '2' union select 2))",
+            "NUMBER(2,0)",
+            2,
+        ),
+        // A table's text column read as a number is as a statement casts it.
+        (
+            "select x::number(18,5) + 1 from s group by x + 1",
+            "NUMBER(19,5)",
+            2,
+        ),
+    ] {
+        assert_eq!(answer(sql), (types.to_string(), rows), "{sql}");
+    }
+}

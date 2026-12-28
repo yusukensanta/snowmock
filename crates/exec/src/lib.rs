@@ -1406,6 +1406,28 @@ async fn plan(
     time: &StatementTime,
     columns: &[ColumnSpec],
 ) -> SfResult<DataFrame> {
+    let mut used = false;
+    let marked = plan_marking(ctx, sql, time, columns, Some(&mut used)).await;
+    // What reads a marked column was planned for its number. Where that can't
+    // be planned to the end, such as a `LIKE` over it, the plan without marks
+    // is the one to take (#1218).
+    match marked {
+        Ok(df) if used && df.clone().into_optimized_plan().is_err() => {}
+        Err(_) if used => {}
+        planned => return planned,
+    }
+    plan_marking(ctx, sql, time, columns, None).await
+}
+
+/// [`plan`], which marks the branches of set operations if it is given where to
+/// say that it did.
+async fn plan_marking(
+    ctx: &SessionContext,
+    sql: &str,
+    time: &StatementTime,
+    columns: &[ColumnSpec],
+    used: Option<&mut bool>,
+) -> SfResult<DataFrame> {
     let types = columns
         .iter()
         .map(|column| arrow_type(column.ty))
@@ -1425,7 +1447,7 @@ async fn plan(
     // to need that ([`set_cells`]).
     let mut marked: Option<String> = None;
     // Whether the plan without marks is the one to take.
-    let mut given_up = false;
+    let mut given_up = used.is_none();
     let (mut state, plan) = loop {
         let parsed = set_types::parsed(ctx, marked.as_deref().unwrap_or(&retyped.text)).await;
         // Each time there are more of them, until all are known: a list is
@@ -1466,8 +1488,28 @@ async fn plan(
         }
         break (state, plan);
     };
+    if let Some(used) = used {
+        *used = marked.is_some();
+    }
     state.execution_props_mut().query_execution_start_time = start;
-    let plan = set_cells::strip(plan)
+    let plan = passes(plan, time, columns, &types).map_err(|e| engine_error(&e))?;
+    if seeded::counts_in(sql)
+        || (sql.contains("random(") && random::is_seeded(&plan).map_err(|e| engine_error(&e))?)
+    {
+        let options = state.config_mut().options_mut();
+        options.execution.target_partitions = 1;
+    }
+    Ok(DataFrame::new(state, plan))
+}
+
+/// What is done to a plan before it is optimised.
+fn passes(
+    plan: datafusion::logical_expr::LogicalPlan,
+    time: &StatementTime,
+    columns: &[ColumnSpec],
+    types: &[DataType],
+) -> datafusion::error::Result<datafusion::logical_expr::LogicalPlan> {
+    set_cells::strip(plan)
         .and_then(scalar_subqueries::planned)
         .and_then(concat::joined)
         .and_then(arith_chains::joined)
@@ -1502,21 +1544,13 @@ async fn plan(
         })
         .and_then(|p| stamp_guard::range_keys(tz_compare::rewrite(p)?))
         .and_then(|p| date_compare::rewrite(p, &time.time_zone))
-        .and_then(|p| ltz::rewrite(p, &as_text::Rule::new(time), &types))
+        .and_then(|p| ltz::rewrite(p, &as_text::Rule::new(time), types))
         .and_then(format_funcs::with_fractions)
-        .and_then(|p| as_text::exact_cells(p, columns, &types, &time.formats))
+        .and_then(|p| as_text::exact_cells(p, columns, types, &time.formats))
         .and_then(|p| as_text::Rule::new(time).write_texts(p))
         .and_then(is_null::rewrite)
         .and_then(whole_counts::declare)
         .and_then(type_of::mark)
-        .map_err(|e| engine_error(&e))?;
-    if seeded::counts_in(sql)
-        || (sql.contains("random(") && random::is_seeded(&plan).map_err(|e| engine_error(&e))?)
-    {
-        let options = state.config_mut().options_mut();
-        options.execution.target_partitions = 1;
-    }
-    Ok(DataFrame::new(state, plan))
 }
 
 /// A statement ready to be evaluated.
