@@ -1,4 +1,4 @@
-//! `UNIFORM`, `RANDSTR` and `NORMAL`, whose values depend on a seed, and `SEQ1`,
+//! `UNIFORM`, `RANDSTR`, `NORMAL` and `ZIPF`, whose values depend on a seed, and `SEQ1`,
 //! `SEQ2`, `SEQ4` and `SEQ8`, which count rows.
 //!
 //! One seed gives the same value each time, and here the value that Snowflake
@@ -15,12 +15,16 @@
 //!   places are whole numbers of the last place. Over a `FLOAT` it is a number
 //!   divided by 2^64, stretched.
 //! - `NORMAL`: the polar method, of whose two values the second counts.
+//! - `ZIPF(alpha, n, seed)`: the first of 1 to `n` up to which the weights
+//!   `k^-alpha` make at least the share of their sum that a number divided by
+//!   2^64 is (2026-12-28, #1204).
 //!
 //! A `SEQn` counts from 0 the rows that its place in the statement sees, and starts
 //! again when its bytes are full: `SEQ1` after 127, with a sign (`SEQ1(1)`) at -128.
 
 use crate::instants::is_temporal;
 use crate::typing::{IsBytes as _, TypeOf as _};
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -237,6 +241,15 @@ fn prepare(f: &mut ScalarFunction, schema: &DFSchema) -> Result<bool> {
     whole(seed, schema)?;
     match which {
         Which::RandStr => whole(&mut parameters[0], schema)?,
+        Which::Zipf => {
+            // A string or a FLOAT `n` is read as a FLOAT, to tell a whole one.
+            for (i, parameter) in parameters.iter_mut().enumerate() {
+                let ty = parameter.type_of(schema)?;
+                if i == 0 || !(ty.is_integer() || ty.is_decimal() || ty.is_null()) {
+                    read_as(parameter, DataType::Float64);
+                }
+            }
+        }
         Which::Uniform | Which::Normal => {
             for (i, parameter) in parameters.iter().enumerate() {
                 if !parameter.column_refs().is_empty() || parameter.is_volatile() {
@@ -283,16 +296,18 @@ enum Which {
     Uniform,
     RandStr,
     Normal,
+    Zipf,
 }
 
 impl Which {
-    const ALL: [Self; 3] = [Self::Uniform, Self::RandStr, Self::Normal];
+    const ALL: [Self; 4] = [Self::Uniform, Self::RandStr, Self::Normal, Self::Zipf];
 
     const fn name(self) -> &'static str {
         match self {
             Self::Uniform => "uniform",
             Self::RandStr => "randstr",
             Self::Normal => "normal",
+            Self::Zipf => "zipf",
         }
     }
 
@@ -466,6 +481,92 @@ fn normal(args: &[ArrayRef]) -> Result<ArrayRef> {
     Ok(Arc::new(values))
 }
 
+/// The most values that `ZIPF` chooses among.
+const MOST_RANKS: u32 = 16_777_215;
+
+/// The sums of the weights `k^-alpha` for `k` from 1 to each rank, for each
+/// `alpha` of a batch of rows. The sums up to one `n` serve every smaller one.
+#[derive(Default)]
+struct Weights {
+    of: HashMap<u64, Vec<f64>>,
+}
+
+impl Weights {
+    fn up_to(&mut self, alpha: f64, n: u32) -> &[f64] {
+        let n = n as usize;
+        // No more of them are held than the longest one can have.
+        let held: usize = self.of.values().map(Vec::len).sum();
+        let longer = self.of.get(&alpha.to_bits()).is_none_or(|s| s.len() < n);
+        if longer && held.saturating_add(n) > 2 * MOST_RANKS as usize {
+            self.of.clear();
+        }
+        let sums = self.of.entry(alpha.to_bits()).or_default();
+        let mut sum = sums.last().copied().unwrap_or(0.0);
+        for rank in sums.len() + 1..=n {
+            #[allow(clippy::cast_precision_loss)] // At most 16777215.
+            let rank = rank as f64;
+            sum += rank.powf(-alpha);
+            sums.push(sum);
+        }
+        &sums[..n]
+    }
+}
+
+/// The rank, from 1, that the share `fraction` of the weights falls on.
+fn rank(sums: &[f64], fraction: f64) -> usize {
+    let share = fraction * sums.last().copied().unwrap_or(0.0);
+    let below = sums.partition_point(|sum| *sum < share);
+    below.min(sums.len().saturating_sub(1)) + 1
+}
+
+fn zipf(args: &[ArrayRef], ty: &DataType) -> Result<ArrayRef> {
+    let [alpha, n, seed] = args else {
+        return internal_err!("ZIPF takes three arguments");
+    };
+    let float = |a: &ArrayRef| arrow::compute::cast(a, &DataType::Float64);
+    let (alpha, n) = (float(alpha)?, float(n)?);
+    let alpha = alpha.as_primitive::<arrow::datatypes::Float64Type>();
+    let n = n.as_primitive::<arrow::datatypes::Float64Type>();
+    let mut weights = Weights::default();
+    let mut out = Vec::with_capacity(seed.len());
+    for (row, seed) in longs(seed)?.into_iter().enumerate() {
+        let null = |name: &str| invalid("NULL", &format!("{name} must not be NULL"));
+        if alpha.is_null(row) {
+            return Err(null("alpha"));
+        }
+        let alpha = alpha.value(row);
+        if alpha.is_nan() || alpha < 0.0 {
+            return Err(invalid(&alpha.to_string(), "alpha must be >= 0.0"));
+        }
+        if n.is_null(row) {
+            return Err(null("n"));
+        }
+        let n = n.value(row);
+        if n < 1.0 {
+            return Err(invalid(&n.to_string(), "n must be >= 1"));
+        }
+        if n > f64::from(MOST_RANKS) {
+            return Err(invalid(&n.to_string(), "n must be <= 16777215"));
+        }
+        if n.fract() != 0.0 {
+            return Err(DataFusionError::External(Box::new(SfError::not_supported(
+                "ZIPF with an n that isn't a whole number",
+            ))));
+        }
+        let Some(seed) = seed else {
+            out.push(None);
+            continue;
+        };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        // A whole number from 1 to 16777215.
+        let sums = weights.up_to(alpha, n as u32);
+        let drawn = rank(sums, Numbers::seeded(seed).fraction());
+        out.push(i128::try_from(drawn).ok());
+    }
+    let out: Decimal128Array = out.into_iter().collect();
+    Ok(Arc::new(out.with_data_type(ty.clone())))
+}
+
 impl ScalarUDFImpl for Seeded {
     fn name(&self) -> &'static str {
         self.which.name()
@@ -484,6 +585,17 @@ impl ScalarUDFImpl for Seeded {
         let ty = match self.which {
             Which::RandStr => DataType::Utf8,
             Which::Normal => DataType::Float64,
+            // The digits of `n`, which is 8 at most.
+            Which::Zipf => {
+                let n = args.arg_fields.get(1).map(|f| f.data_type());
+                let constant = args.scalar_arguments.get(1).copied().flatten();
+                let whole = n.filter(|t| t.is_integer() || t.is_decimal());
+                let precision = match (whole, constant) {
+                    (Some(ty), Some(value)) => digits(ty, Some(value)).0,
+                    _ => 8,
+                };
+                DataType::Decimal128(precision.clamp(1, 8), 0)
+            }
             Which::Uniform => {
                 let bounds = args.arg_fields.iter().take(2);
                 let types: Vec<&DataType> = bounds.map(|f| f.data_type()).collect();
@@ -523,6 +635,7 @@ impl ScalarUDFImpl for Seeded {
             Which::Uniform => uniform(&arrays, args.return_field.data_type())?,
             Which::RandStr => randstr(&arrays)?,
             Which::Normal => normal(&arrays)?,
+            Which::Zipf => zipf(&arrays, args.return_field.data_type())?,
         };
         Ok(if constant {
             ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?)
@@ -733,5 +846,39 @@ mod tests {
         );
         assert_eq!(Width::Two.number(32_768, true), -32_768);
         assert_eq!(Width::Eight.number(5, true), 5);
+    }
+
+    /// Recorded on Snowflake 2026-12-28: `ZIPF(alpha, n, seed)` for the seeds
+    /// -1 to 19, 100, 1000, 1234 and 99999.
+    #[test]
+    fn zipf_takes_the_rank_that_snowflake_takes() {
+        let seeds: Vec<i64> = (-1..20).chain([100, 1000, 1234, 99999]).collect();
+        for (alpha, n, recorded) in [
+            (1.0, 10, "2,1,3,1,7,2,1,4,1,9,3,1,6,2,1,4,1,8,2,1,5,6,1,4,6"),
+            (
+                2.0,
+                100,
+                "1,1,2,1,4,1,1,2,1,10,1,1,3,1,1,2,1,5,1,1,2,3,1,2,3",
+            ),
+            (
+                1.0,
+                1_000_000,
+                "137,1,4097,17,122472,502,2,14999,61,448396,1837,8,54916,225,1,6726,28,201059,\
+                 824,3,24624,59035,1,6869,42668",
+            ),
+        ] {
+            // Sums that were longer before give the same.
+            let mut weights = super::Weights::default();
+            weights.up_to(alpha, n / 2);
+            weights.up_to(alpha, n);
+            let got: Vec<String> = seeds
+                .iter()
+                .map(|seed| {
+                    let fraction = Numbers::seeded(*seed).fraction();
+                    super::rank(weights.up_to(alpha, n), fraction).to_string()
+                })
+                .collect();
+            assert_eq!(got.join(","), recorded, "{alpha} {n}");
+        }
     }
 }

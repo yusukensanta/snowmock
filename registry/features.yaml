@@ -1602,7 +1602,7 @@
 - { id: 'fn.xmlget', kind: function, name: 'XMLGET', docs: 'https://docs.snowflake.com/en/sql-reference/functions/xmlget', level: L0, crate: null }
 - { id: 'fn.year', kind: function, name: 'YEAR / DAY / WEEK / MONTH / QUARTER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/year', level: L2, crate: snowmock-exec, internals_note: docs/internals/weeks.md }
 - { id: 'fn.zeroifnull', kind: function, name: 'ZEROIFNULL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/zeroifnull', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
-- { id: 'fn.zipf', kind: function, name: 'ZIPF', docs: 'https://docs.snowflake.com/en/sql-reference/functions/zipf', level: L0, crate: null }
+- { id: 'fn.zipf', kind: function, name: 'ZIPF', docs: 'https://docs.snowflake.com/en/sql-reference/functions/zipf', level: L2, crate: snowmock-exec, internals_note: docs/internals/generated-data.md }
 - { id: 'sql.alter', kind: command, name: 'ALTER <object>', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter', level: L0, crate: null }
 - { id: 'sql.alter_account', kind: command, name: 'ALTER ACCOUNT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-account', level: L1, crate: snowmock-catalog }
 - { id: 'sql.alter_account_set_ingress_policy', kind: command, name: 'ALTER ACCOUNT SET INGRESS POLICY', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-account-set-ingress-policy', level: L0, crate: null }
