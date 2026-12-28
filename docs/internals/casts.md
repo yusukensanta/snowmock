@@ -250,8 +250,11 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 - `snowmock-exec` (`cast.rs`) reads a failed cast's Arrow error text back into Snowflake's code, SQLSTATE and message.
 - **`TO_CHAR` of a `FLOAT` with a format** (recorded 2026-12-27, #762) writes its 16 significant digits as those of a `NUMBER`: `TO_CHAR(100::FLOAT/7, '00.00000000000000000000')` is `' 14.28571428571429000000'`. A zero keeps its sign (`'  -0'`), `NaN`, the infinities and a value too large for the format are `#`s, and `TM9` writes `NAN`, `INF` and `-INF`. With `TM9`, snowmock refuses a value of 39 digits or more, or with more than 37 places (`SNOWMOCK-0001`).
 
+- A text compared with a `NUMBER` is compared exactly (#1237, recorded 2026-12-28; up to v0.20.0 it was rounded to the number's scale, so `'1.6' = 1 + 1` was true). A literal is read by its own digits. Any other text is read with five decimal places, or those of the number if it has more: as `NUMBER(18,s)` beside a number literal, so a text of 14 digits fails there, and as `NUMBER(38,s)` beside a column or expression (`coerce.rs`). It holds in `=`, `<`, `IN`, `BETWEEN`, `CASE x WHEN`, `DECODE`, `NULLIF`, joins and subqueries.
+
 ## Differences
 
+- A string literal in a subquery or `VALUES` is compared with a number as a column is (`1 IN (SELECT '1.000001')` is true); Snowflake reads it by its digits.
 - `COALESCE`, `NVL`, `NVL2`, `CASE`, `IFF`, `GREATEST` and `LEAST` over a `VALUES` column of constants are still `VARCHAR(16777216)`: they are typed before the list has its length (#291). `LOWER` of such a column has the column's length, so a `CREATE TABLE … AS SELECT LOWER(…)` of a value that grows (`'İ'`) is `100078`; what Snowflake does there isn't recorded.
 - **A path into a stored column** (above): where Snowflake's exemption from the length check ends was recorded for the shapes named there only.
 - Some pairs that Snowflake compares are `SNOWMOCK-0001`, such as a boolean and a number, or a boolean and a string in a `FULL JOIN … USING`. Where arithmetic or a `CASE` is one side, or what a scalar subquery gives, of a comparison that Snowflake refuses, snowmock can give a result; `IN` and `BETWEEN` over `OBJECT` or `ARRAY` fail with `SNOWMOCK-0001`.

@@ -19,6 +19,7 @@ can't read, never with a wrong value or a table that it damages. This shows whic
 It exits with 1 if anything is wrong or damaged. For another change of the format, put
 its values in `TABLES`. Only releases are of interest as old versions:
 https://github.com/yusukensanta/snowmock/releases
+CI runs it against the last one (the `e2e-stored-format` job).
 """
 
 from __future__ import annotations
@@ -160,6 +161,10 @@ def session(binary: Path, data: Path) -> Iterator[snowflake.connector.SnowflakeC
             connection.cursor().execute(sql)
         yield connection
         connection.close()
+        # One that crashed at a statement answered the later ones with errors, which
+        # would pass for refusals.
+        if server.poll() is not None:
+            raise SystemExit(f"{binary} ended by itself, with status {server.returncode}")
     finally:
         server.terminate()
         server.wait()

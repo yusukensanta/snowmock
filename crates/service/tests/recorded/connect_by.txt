@@ -99,7 +99,8 @@ ok
 ERR SNOWMOCK-0001
 
 > select id from ~h start with id = 1 connect by parent = prior id order by h.id
-ERR SNOWMOCK-0001
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'H.ID'
 
 > select level+1, (level), iff(level = 1, 'r', 'c') from ~h start with id = 1 connect by parent = prior id order by 1, 3
 [{"(LEVEL)":1,"IFF(LEVEL = 1, 'R', 'C')":"r","LEVEL+1":2},{"(LEVEL)":2,"IFF(LEVEL = 1, 'R', 'C')":"c","LEVEL+1":3},{"(LEVEL)":2,"IFF(LEVEL = 1, 'R', 'C')":"c","LEVEL+1":3},{"(LEVEL)":3,"IFF(LEVEL = 1, 'R', 'C')":"c","LEVEL+1":4}]
@@ -463,8 +464,6 @@ syntax error line 1 at position 27 unexpected 'id'.
 
 > select id from ~lw as lv where level = 98 start with id = 1 connect by parent = prior id
 [{"ID":2}]
-snowmock: ERR 904 42000 SQL compilation error: error line 1 at position 0
-invalid identifier 'LEVEL'
 
 > select id from ~t as t where t.level = 2 start with id = 1 connect by parent = prior id
 ERR 904 42000 SQL compilation error: error line 1 at position 28
@@ -561,15 +560,12 @@ ok
 
 > select id, level from ~t start with id = 1 connect by parent = prior id and upper(name) <> 'A'
 [{"ID":1,"LEVEL":1},{"ID":3,"LEVEL":2},{"ID":5,"LEVEL":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > select id, level from ~t start with id = 1 connect by coalesce(parent, -1) = prior id
 [{"ID":1,"LEVEL":1},{"ID":3,"LEVEL":2},{"ID":2,"LEVEL":2},{"ID":5,"LEVEL":3},{"ID":4,"LEVEL":3},{"ID":6,"LEVEL":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > select id, level from ~t start with id = 1 connect by parent = prior id and parent in (select id from ~g where id < 3)
 [{"ID":1,"LEVEL":1},{"ID":3,"LEVEL":2},{"ID":2,"LEVEL":2},{"ID":4,"LEVEL":3},{"ID":6,"LEVEL":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > select id, level from ~t start with id = (select min(id) from ~t) connect by parent = prior id
 [{"ID":1,"LEVEL":1},{"ID":3,"LEVEL":2},{"ID":2,"LEVEL":2},{"ID":5,"LEVEL":3},{"ID":4,"LEVEL":3},{"ID":6,"LEVEL":3}]
@@ -592,15 +588,12 @@ snowmock: ERR SNOWMOCK-0001
 
 > select h.*, level from ~t h start with id = 1 connect by parent = prior id
 [{"ID":1,"LEVEL":1,"NAME":"root","PARENT":null},{"ID":3,"LEVEL":2,"NAME":"b","PARENT":1},{"ID":2,"LEVEL":2,"NAME":"a","PARENT":1},{"ID":5,"LEVEL":3,"NAME":"d","PARENT":3},{"ID":4,"LEVEL":3,"NAME":"c","PARENT":2},{"ID":6,"LEVEL":3,"NAME":"e","PARENT":2}]
-snowmock: ERR SNOWMOCK-0001
 
 > select id, sys_connect_by_path(name, name) p, sys_connect_by_path(name, 1) q from ~t start with id = 1 connect by parent = prior id
 [{"ID":1,"P":"rootroot","Q":"1root"},{"ID":3,"P":"rootrootbb","Q":"1root1b"},{"ID":2,"P":"rootrootaa","Q":"1root1a"},{"ID":5,"P":"rootrootbbdd","Q":"1root1b1d"},{"ID":4,"P":"rootrootaacc","Q":"1root1a1c"},{"ID":6,"P":"rootrootaaee","Q":"1root1a1e"}]
-snowmock: ERR SNOWMOCK-0001
 
 > select id from ~t start with id = 1 connect by parent = prior id order by id + 1 desc
 [{"ID":6},{"ID":5},{"ID":4},{"ID":3},{"ID":2},{"ID":1}]
-snowmock: ERR SNOWMOCK-0001
 
 > select id, connect_by_root name r from ~t
 [{"ID":4,"R":"c"},{"ID":1,"R":"root"},{"ID":3,"R":"b"},{"ID":2,"R":"a"},{"ID":5,"R":"d"},{"ID":6,"R":"e"}]
@@ -650,3 +643,179 @@ snowmock: ERR SNOWMOCK-0001
 
 > select id, parent, level from (select * from values (1, null), (2, 1), (null, 1), (5, null), (6, null) v(id, parent)) start with id = 1 connect by parent = prior id
 [{"ID":1,"LEVEL":1,"PARENT":null},{"ID":2,"LEVEL":2,"PARENT":1},{"ID":null,"LEVEL":2,"PARENT":1}]
+
+> select * exclude name, level from ~t start with id = 1 connect by parent = prior id order by id
+[{"ID":1,"LEVEL":1,"PARENT":null},{"ID":2,"LEVEL":2,"PARENT":1},{"ID":3,"LEVEL":2,"PARENT":1},{"ID":4,"LEVEL":3,"PARENT":2},{"ID":5,"LEVEL":3,"PARENT":3},{"ID":6,"LEVEL":3,"PARENT":2}]
+
+> select h.* exclude (parent, name), level from ~t h start with id = 1 connect by parent = prior id order by id
+[{"ID":1,"LEVEL":1},{"ID":2,"LEVEL":2},{"ID":3,"LEVEL":2},{"ID":4,"LEVEL":3},{"ID":5,"LEVEL":3},{"ID":6,"LEVEL":3}]
+
+> select * exclude (name, nothing) from ~t start with id = 1 connect by parent = prior id
+ERR 1431 42601 SQL compilation error:
+column 'NOTHING' does not exist
+
+> select * exclude name from ~t start with id = 1 connect by parent = prior id order by name
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'NAME'
+
+> select a, x.b, c, level from ~t as x(a, b) start with x.a = 1 connect by x.b = prior x.a order by a
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'C'
+
+> select id from ~t as x(a) start with id = 1 connect by parent = prior id
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'ID'
+
+> select a from ~t as x(a, b, c, d) start with a = 1 connect by b = prior a
+ERR 1087 42601 SQL compilation error:
+Mismatch between number of columns produced by 'X' and the number of aliases specified.
+
+> select a, b, name, level from ~t as x(a, b) start with a = 1 connect by b = prior a order by a
+[{"A":1,"B":null,"LEVEL":1,"NAME":"root"},{"A":2,"B":1,"LEVEL":2,"NAME":"a"},{"A":3,"B":1,"LEVEL":2,"NAME":"b"},{"A":4,"B":2,"LEVEL":3,"NAME":"c"},{"A":5,"B":3,"LEVEL":3,"NAME":"d"},{"A":6,"B":2,"LEVEL":3,"NAME":"e"}]
+
+> select a, b, level from (select id, parent from ~t) as s(a, b) start with a = 1 connect by b = prior a order by a
+[{"A":1,"B":null,"LEVEL":1},{"A":2,"B":1,"LEVEL":2},{"A":3,"B":1,"LEVEL":2},{"A":4,"B":2,"LEVEL":3},{"A":5,"B":3,"LEVEL":3},{"A":6,"B":2,"LEVEL":3}]
+
+> with w as (select * from ~t) select *, level from w as s(a, b) start with id = 1 connect by parent = prior id order by id
+[{"ID":1,"LEVEL":1,"NAME":"root","PARENT":null},{"ID":2,"LEVEL":2,"NAME":"a","PARENT":1},{"ID":3,"LEVEL":2,"NAME":"b","PARENT":1},{"ID":4,"LEVEL":3,"NAME":"c","PARENT":2},{"ID":5,"LEVEL":3,"NAME":"d","PARENT":3},{"ID":6,"LEVEL":3,"NAME":"e","PARENT":2}]
+
+> select t.*, t.level from ~t start with id = 1 connect by parent = prior id order by id
+[{"ID":1,"NAME":"root","PARENT":null,"T.LEVEL":1},{"ID":2,"NAME":"a","PARENT":1,"T.LEVEL":2},{"ID":3,"NAME":"b","PARENT":1,"T.LEVEL":2},{"ID":4,"NAME":"c","PARENT":2,"T.LEVEL":3},{"ID":5,"NAME":"d","PARENT":3,"T.LEVEL":3},{"ID":6,"NAME":"e","PARENT":2,"T.LEVEL":3}]
+
+> select id from ~t h start with id = 1 connect by parent = prior id order by h.id desc
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'H.ID'
+
+> select *, level from ~t h start with id = 1 connect by parent = prior id order by h.name
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'H.NAME'
+
+> select id from ~t start with id = 1 connect by parent = prior id order by upper(name)
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'NAME'
+
+> select id from ~t start with id = 1 connect by parent = prior id order by level + 0
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'LEVEL'
+
+> select id, parent as name from ~t start with id = 1 connect by parent = prior id order by coalesce(name, 0) desc, id + 0
+[{"ID":5,"NAME":3},{"ID":4,"NAME":2},{"ID":6,"NAME":2},{"ID":2,"NAME":1},{"ID":3,"NAME":1},{"ID":1,"NAME":null}]
+
+> select *, level as l from ~t start with id = 1 connect by parent = prior id order by l * 10 + id desc
+[{"ID":6,"L":3,"NAME":"e","PARENT":2},{"ID":5,"L":3,"NAME":"d","PARENT":3},{"ID":4,"L":3,"NAME":"c","PARENT":2},{"ID":3,"L":2,"NAME":"b","PARENT":1},{"ID":2,"L":2,"NAME":"a","PARENT":1},{"ID":1,"L":1,"NAME":"root","PARENT":null}]
+
+> select h.*, level as l from ~t h start with id = 1 connect by parent = prior id order by l desc, upper(name) || 'x'
+[{"ID":4,"L":3,"NAME":"c","PARENT":2},{"ID":5,"L":3,"NAME":"d","PARENT":3},{"ID":6,"L":3,"NAME":"e","PARENT":2},{"ID":2,"L":2,"NAME":"a","PARENT":1},{"ID":3,"L":2,"NAME":"b","PARENT":1},{"ID":1,"L":1,"NAME":"root","PARENT":null}]
+
+> select id, level from ~t start with id = 1 connect by parent = prior id order by level, upper(id::varchar) desc
+[{"ID":1,"LEVEL":1},{"ID":3,"LEVEL":2},{"ID":2,"LEVEL":2},{"ID":6,"LEVEL":3},{"ID":5,"LEVEL":3},{"ID":4,"LEVEL":3}]
+
+> select id, name from ~t start with id = 1 connect by parent = prior id order by 2, id * -1 limit 3
+[{"ID":2,"NAME":"a"},{"ID":3,"NAME":"b"},{"ID":4,"NAME":"c"}]
+
+> select distinct level as l from ~t start with id = 1 connect by parent = prior id order by -l
+[{"L":3},{"L":2},{"L":1}]
+
+> select id, sys_connect_by_path(name, id) p, sys_connect_by_path(name, '-' || id || '-') q from ~t start with id = 1 connect by parent = prior id order by id
+[{"ID":1,"P":"1root","Q":"-1-root"},{"ID":2,"P":"1root2a","Q":"-1-root-2-a"},{"ID":3,"P":"1root3b","Q":"-1-root-3-b"},{"ID":4,"P":"1root2a4c","Q":"-1-root-2-a-4-c"},{"ID":5,"P":"1root3b5d","Q":"-1-root-3-b-5-d"},{"ID":6,"P":"1root2a6e","Q":"-1-root-2-a-6-e"}]
+
+> select id, sys_connect_by_path(name, parent) p from ~t start with id = 1 connect by parent = prior id order by id
+[{"ID":1,"P":null},{"ID":2,"P":null},{"ID":3,"P":null},{"ID":4,"P":null},{"ID":5,"P":null},{"ID":6,"P":null}]
+
+> select id, sys_connect_by_path(name, upper(name)) p, sys_connect_by_path(name, null) n from ~t start with id = 1 connect by parent = prior id order by 2 || 'x', id
+[{"ID":1,"N":null,"P":"ROOTroot"},{"ID":2,"N":null,"P":"ROOTrootAa"},{"ID":3,"N":null,"P":"ROOTrootBb"},{"ID":4,"N":null,"P":"ROOTrootAaCc"},{"ID":5,"N":null,"P":"ROOTrootBbDd"},{"ID":6,"N":null,"P":"ROOTrootAaEe"}]
+
+> select id, sys_connect_by_path(name, level) p from ~t start with id = 1 connect by parent = prior id order by id
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'LEVEL'
+
+> select id, level from ~t start with id = 1 connect by parent = prior id and upper(name) <> 'A' order by id
+[{"ID":1,"LEVEL":1},{"ID":3,"LEVEL":2},{"ID":5,"LEVEL":3}]
+
+> select id, level from ~t start with id = 1 connect by upper(parent) = upper(prior id) and length(prior name) > 0 order by id
+[{"ID":1,"LEVEL":1},{"ID":2,"LEVEL":2},{"ID":3,"LEVEL":2},{"ID":4,"LEVEL":3},{"ID":5,"LEVEL":3},{"ID":6,"LEVEL":3}]
+snowmock: ERR SNOWMOCK-0001
+
+> select id, level from ~t start with id = 1 connect by parent = case when prior id > 0 then prior id end and id::varchar <> '3' and iff(id = 4, false, true) order by id
+[{"ID":1,"LEVEL":1},{"ID":2,"LEVEL":2},{"ID":6,"LEVEL":3}]
+
+> select id, level from ~t start with id = 1 connect by parent = prior id and concat(prior name, name) like 'r%' or parent = prior id + 100 order by id
+[{"ID":1,"LEVEL":1},{"ID":2,"LEVEL":2},{"ID":3,"LEVEL":2}]
+
+> select id, level from ~t start with id = 1 connect by parent = prior id and name not in (select 'a' from ~g where g.id = 1) order by id
+[{"ID":1,"LEVEL":1},{"ID":3,"LEVEL":2},{"ID":5,"LEVEL":3}]
+
+> select id, level from ~t start with id = 1 connect by parent = prior id and prior id in (select id from ~g where id < 3) order by id
+[{"ID":1,"LEVEL":1},{"ID":2,"LEVEL":2},{"ID":3,"LEVEL":2},{"ID":4,"LEVEL":3},{"ID":6,"LEVEL":3}]
+
+> select id, level from ~t start with id = 1 connect by parent = prior id and (id in (select id from ~g where id < 3) or name = 'c') order by id
+[{"ID":1,"LEVEL":1},{"ID":2,"LEVEL":2},{"ID":4,"LEVEL":3}]
+
+> select id, level from ~t start with id = 1 connect by parent = prior id and id not in (select id from ~g where id = 2) order by id
+[{"ID":1,"LEVEL":1},{"ID":3,"LEVEL":2},{"ID":5,"LEVEL":3}]
+
+> select id, level from ~t start with id = 1 connect by parent = prior id and id not in (select iff(g.id = 2, g.id, null) from ~g) order by id
+[{"ID":1,"LEVEL":1}]
+
+> select id, level from ~t start with id = 1 connect by parent = prior id and name in (select name from ~g where g.id = parent) order by id
+ERR 2031 42601 SQL compilation error: Unsupported subquery type cannot be evaluated
+snowmock: ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'PARENT'
+
+> select id, level from ~lw start with level = 99 connect by parent = prior id
+[{"ID":1,"LEVEL":1},{"ID":2,"LEVEL":2}]
+
+> select id from ~lw as lv where level > 0 and id > 0 start with id = 1 connect by parent = prior id order by id
+[{"ID":1},{"ID":2}]
+
+> select h.id from ~t h where exists (select 1 from ~g where g.id = level) start with id = 1 connect by parent = prior id
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'LEVEL'
+
+> select id, level from ~t where exists (select 1 from ~g where g.id = level) start with id = 1 connect by parent = prior id
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'LEVEL'
+
+> select h.id from ~t h where exists (select level from (select 2 as level) where level = 2) start with id = 1 connect by parent = prior id
+[{"ID":1},{"ID":3},{"ID":2},{"ID":5},{"ID":4},{"ID":6}]
+
+> select id, level as l from ~t where level = 2 start with id = 1 connect by parent = prior id
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'LEVEL'
+
+> select id, level as l from ~t where l = 2 start with id = 1 connect by parent = prior id
+[{"ID":3,"L":2},{"ID":2,"L":2}]
+
+> select id, level from ~t where level = 2 start with id = 1 connect by parent = prior id
+[{"ID":3,"LEVEL":2},{"ID":2,"LEVEL":2}]
+snowmock: ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'LEVEL'
+
+> select id, level from ~lw where level = 98 start with id = 1 connect by parent = prior id
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'LEVEL'
+snowmock: ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'LEVEL'
+
+> select id, level from ~t start with id = 1 connect by upper(parent::varchar) = lower(prior id::varchar) and length(prior name) > 0 order by id
+[{"ID":1,"LEVEL":1},{"ID":2,"LEVEL":2},{"ID":3,"LEVEL":2},{"ID":4,"LEVEL":3},{"ID":5,"LEVEL":3},{"ID":6,"LEVEL":3}]
+
+> select id from ~t start with level = 1 connect by parent = prior id
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'LEVEL'
+
+> select id, sys_connect_by_path(id, level) p from ~lw start with id = 1 connect by parent = prior id order by id
+[{"ID":1,"P":"991"},{"ID":2,"P":"991982"}]
+
+> select id, id as level from ~t where level = 2 start with id = 1 connect by parent = prior id
+[{"ID":2,"LEVEL":2}]
+
+> select * from ~lw start with id = 1 connect by parent = prior id order by level + 0 desc
+[{"ID":1,"LEVEL":99,"PARENT":null},{"ID":2,"LEVEL":98,"PARENT":1}]
+
+> select * from ~lw start with id = 1 connect by parent = prior id order by level desc
+[{"ID":1,"LEVEL":99,"PARENT":null},{"ID":2,"LEVEL":98,"PARENT":1}]
+
+> select * from ~t start with id = 1 connect by parent = prior id order by level
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'LEVEL'

@@ -25,6 +25,7 @@ use datafusion::functions::core::expr_fn::nullif;
 use datafusion::logical_expr::{Expr, ScalarUDF, cast, lit, when};
 
 use crate::arith::{Fixed, MAX_PRECISION, Operand, operand};
+use crate::coerce;
 use crate::instants::{is_ltz, is_ntz, is_ntz_or_ltz};
 use crate::typing::TypeOf as _;
 use crate::widths::{self, Rule, Width};
@@ -111,7 +112,7 @@ fn target(kinds: &[Kind]) -> Option<DataType> {
 /// `NUMBER(p,s)` of a string literal that writes a number, without the zeros
 /// that say nothing. One with an exponent counts by its value, but not with
 /// spaces around it (recorded 2026-12-27, #942).
-fn digits(literal: &Expr) -> Option<Fixed> {
+pub(crate) fn digits(literal: &Expr) -> Option<Fixed> {
     let Expr::Literal(ScalarValue::Utf8(Some(written)), _) = literal else {
         return None;
     };
@@ -187,7 +188,14 @@ pub(crate) fn nullif_text(
         return Ok(None);
     }
     let read = match kind(other, schema)? {
-        Kind::Fixed => DataType::Decimal128(18, 5),
+        // As in a comparison (#1237).
+        Kind::Fixed => {
+            let scale = match operand(other, schema) {
+                Some(Operand::Number((_, scale))) => scale.max(5),
+                _ => 5,
+            };
+            coerce::number_for_text(text, scale, matches!(other, Expr::Literal(..)))?
+        }
         Kind::Float => DataType::Float64,
         Kind::Boolean => DataType::Boolean,
         Kind::Temporal(t) => t,
