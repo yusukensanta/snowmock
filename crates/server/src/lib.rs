@@ -93,6 +93,15 @@ pub fn router(service: Arc<Service>) -> Router {
     router_with(service, Open::default())
 }
 
+/// Ends the statements that have run past their timeout.
+async fn expire_statements(service: Arc<Service>) {
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        tick.tick().await;
+        service.expire_statements();
+    }
+}
+
 /// [`router`], which counts the statements it runs in `open`.
 fn router_with(service: Arc<Service>, open: Open) -> Router {
     let state = routes::AppState { service, open };
@@ -179,6 +188,8 @@ pub async fn serve(
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(address = %listener.local_addr()?, version = VERSION, "snowmock listening");
     let open = Open::default();
+    // Ends with the runtime.
+    tokio::spawn(expire_statements(Arc::clone(&service)));
     let app = router_with(service, open.clone())
         .into_make_service_with_connect_info::<std::net::SocketAddr>();
     let stopping = Arc::new(Notify::new());

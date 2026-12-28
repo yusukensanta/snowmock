@@ -13,13 +13,15 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Poll, Waker};
 
-use crate::{SfError, SfResult};
+use crate::{SfError, SfResult, Timestamp};
 
 const ASKED: u8 = 1;
 const COMMITTED: u8 = 2;
 /// For tests: the cancel arrives at the first commit, just before or just after it.
 const AT_COMMIT: u8 = 4;
 const AFTER_COMMIT: u8 = 8;
+/// It was asked to stop because it ran longer than its timeout.
+const TIMED_OUT: u8 = 16;
 
 thread_local! {
     static CURRENT: RefCell<Option<Cancel>> = const { RefCell::new(None) };
@@ -40,6 +42,8 @@ struct State {
     flags: AtomicU8,
     /// Who waits to hear that it was asked to stop.
     waiting: Mutex<Vec<Waker>>,
+    /// When the statement has run too long, and the seconds it was given.
+    deadline: Mutex<Option<(Timestamp, u64)>>,
 }
 
 impl Cancel {
@@ -49,9 +53,65 @@ impl Cancel {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
+    /// Gives the statement until `at`, which is `seconds` after it began. [`Self::expire`]
+    /// stops it then.
+    pub fn set_deadline(&self, at: Timestamp, seconds: u64) {
+        *self.deadline() = Some((at, seconds));
+    }
+
+    fn deadline(&self) -> MutexGuard<'_, Option<(Timestamp, u64)>> {
+        self.0
+            .deadline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Asks the statement to stop if it is past its deadline at `now`.
+    pub fn expire(&self, now: Timestamp) {
+        if self.deadline().is_none_or(|(at, _)| now < at) {
+            return;
+        }
+        let mut state = self.0.flags.load(Ordering::SeqCst);
+        // One that was cancelled before stays cancelled.
+        while state & ASKED == 0 {
+            let timed_out = state | ASKED | TIMED_OUT;
+            match self.0.flags.compare_exchange(
+                state,
+                timed_out,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return self.wake(),
+                Err(now) => state = now,
+            }
+        }
+    }
+
+    /// What a statement that was stopped fails with, as recorded.
+    #[must_use]
+    pub fn error(&self) -> SfError {
+        match *self.deadline() {
+            Some((_, seconds)) if self.0.flags.load(Ordering::SeqCst) & TIMED_OUT != 0 => {
+                SfError::new(
+                    "000630",
+                    "57014",
+                    format!(
+                        "Statement reached its statement or warehouse timeout of {seconds} \
+                         second(s) and was canceled."
+                    ),
+                )
+            }
+            _ => cancelled(),
+        }
+    }
+
     /// Asks the statement to stop.
     pub fn cancel(&self) {
         self.0.flags.fetch_or(ASKED, Ordering::SeqCst);
+        self.wake();
+    }
+
+    fn wake(&self) {
         let waiting = std::mem::take(&mut *self.waiting());
         waiting.into_iter().for_each(Waker::wake);
     }
@@ -91,7 +151,7 @@ impl Cancel {
     /// `000604` when the statement is [`Self::stopped`].
     pub fn check(&self) -> SfResult<()> {
         if self.stopped() {
-            return Err(cancelled());
+            return Err(self.error());
         }
         Ok(())
     }
@@ -106,7 +166,7 @@ impl Cancel {
             let asked = state & (ASKED | AT_COMMIT) != 0;
             if asked && state & COMMITTED == 0 {
                 self.cancel();
-                return Err(cancelled());
+                return Err(self.error());
             }
             let mut committed = state | COMMITTED;
             if state & AFTER_COMMIT != 0 {
@@ -197,6 +257,31 @@ mod tests {
         late.commit().unwrap();
         late.next_statement();
         assert_eq!(late.check().unwrap_err().sqlstate, "57014");
+    }
+
+    #[test]
+    fn a_statement_past_its_deadline_times_out() {
+        let token = Cancel::default();
+        token.set_deadline(Timestamp::from_micros(2), 7);
+        token.expire(Timestamp::from_micros(1));
+        token.check().unwrap();
+        token.expire(Timestamp::from_micros(2));
+        let failed = token.check().unwrap_err();
+        assert_eq!(
+            (failed.code.as_str(), failed.sqlstate.as_str()),
+            ("000630", "57014")
+        );
+        assert!(
+            failed.message.contains("of 7 second(s)"),
+            "{}",
+            failed.message
+        );
+
+        let cancelled = Cancel::default();
+        cancelled.set_deadline(Timestamp::from_micros(0), 7);
+        cancelled.cancel();
+        cancelled.expire(Timestamp::from_micros(1));
+        assert_eq!(cancelled.check().unwrap_err().code, "000604");
     }
 
     #[test]

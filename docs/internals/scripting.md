@@ -130,7 +130,7 @@ References: [CALL](https://docs.snowflake.com/en/sql-reference/sql/call), [Store
 - `RESULTSET`s and cursors that a `LET` made can't be read in a handler of their block either.
 - **`BREAK` or `CONTINUE` in a handler with `CONTINUE`** that leaves a loop around the handler is an internal error on Snowflake (`000603`) and `SNOWMOCK-0001` here, before the block runs.
 - `FOR … IN REVERSE` with a bound that isn't whole is `SNOWMOCK-0001`; it isn't recorded.
-- **Limits**: a block stops after 1,000,000 steps with `SNOWMOCK-0001`, where Snowflake has a time (`STATEMENT_TIMEOUT_IN_SECONDS`, two days if nothing is set); texts inside each other end after 100 with Snowflake's `001796`; blocks and branches written in each other after 100, with `SNOWMOCK-0001`. Snowflake's limits aren't recorded.
+- **Limits**: a block stops after 1,000,000 steps with `SNOWMOCK-0001`, where Snowflake has only a time (`STATEMENT_TIMEOUT_IN_SECONDS`, two days if nothing is set, which snowmock [applies too](cancel.md)); texts inside each other end after 100 with Snowflake's `001796`; blocks and branches written in each other after 100, with `SNOWMOCK-0001`. Snowflake's limits aren't recorded.
 - Syntax errors name one place, where Snowflake can name several, and those of a statement in a block are snowmock's own, as everywhere.
 - **Not recorded**, because the SQL API doesn't show it: the `statementTypeId` (snowmock sends the inner statement's for a text and a `SELECT`'s for a block), `describe` (the inner statement's columns; one `VARCHAR` for a block), a driver's bind that is NULL as a text (snowmock: `092238`), and a driver's binds for a block (`092240` here, as for a `?` that has none).
 

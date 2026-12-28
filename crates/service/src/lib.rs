@@ -85,6 +85,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
+use snowmock_catalog::ObjectKey;
 use snowmock_catalog::parameters::{self, Literal, LiteralKind};
 use snowmock_catalog::{MemoryStore, MetadataStore};
 use snowmock_core::stack::{on_own_stack, on_stack};
@@ -1384,6 +1385,7 @@ impl Service {
             .and_then(|()| session.override_parameters(parameters))
             .map_err(|error| self.failed_early(session, error, mode))
             .and_then(|()| {
+                self.start_timeout(session, &admitted.cancel);
                 let done = self.run_in(session, turn, sql, binds, staged_at, mode);
                 session.restore_parameters();
                 done
@@ -1393,10 +1395,42 @@ impl Service {
         done.map_err(|mut failed| {
             // However a block or a wait worded it.
             if admitted.cancel.stopped() {
-                failed.error = snowmock_core::cancel::cancelled();
+                failed.error = admitted.cancel.error();
             }
             failed
         })
+    }
+
+    /// Gives the statement that begins the time that `STATEMENT_TIMEOUT_IN_SECONDS`
+    /// leaves it: the session's value, with that of the request, or the warehouse's if
+    /// that is shorter.
+    fn start_timeout(&self, session: &Session, cancel: &snowmock_core::Cancel) {
+        const NAME: &str = "STATEMENT_TIMEOUT_IN_SECONDS";
+        // Zero stands for the longest time there is.
+        let seconds = |value: Option<&String>| {
+            let value = value.and_then(|v| v.parse::<u64>().ok())?;
+            Some(if value == 0 { 604_800 } else { value })
+        };
+        let of_session = snowmock_catalog::parameters::effective(&session.parameters, NAME);
+        let of_warehouse = session.context.warehouse.as_ref().and_then(|name| {
+            let key = ObjectKey {
+                kind: "WAREHOUSE".to_string(),
+                database: None,
+                schema: None,
+                name: name.clone(),
+                signature: String::new(),
+            };
+            let warehouse = self.catalog.object(&key).ok().flatten()?;
+            seconds(warehouse.properties.get(NAME))
+        });
+        let of_session = seconds(of_session.as_ref());
+        let Some(timeout) = of_session.into_iter().chain(of_warehouse).min() else {
+            return;
+        };
+        let micros = i64::try_from(timeout)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(1_000_000);
+        cancel.set_deadline(self.clock.now().add_micros(micros), timeout);
     }
 
     /// Whether a request is large before it starts, so that it waits for its turn without

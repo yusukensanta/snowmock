@@ -135,7 +135,7 @@ pub(crate) fn unless_cancelled<T>(cancel: &Cancel, wait: impl Future<Output = T>
 async fn or_cancelled<T>(cancel: &Cancel, wait: impl Future<Output = T>) -> SfResult<T> {
     match select(pin!(wait), pin!(cancel.asked())).await {
         Either::Left((done, _)) => Ok(done),
-        Either::Right(_) => Err(snowmock_core::cancel::cancelled()),
+        Either::Right(_) => Err(cancel.error()),
     }
 }
 
