@@ -1,0 +1,118 @@
+//! The requests that run, so that one can be cancelled from another request.
+//!
+//! A request is here from [`Service::admit`] until its [`Admitted`] is dropped, however
+//! it ends. None of this waits for a session, which the running statement holds.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use snowmock_core::{Cancel, SfError, SfResult};
+
+use crate::{QueryError, Service, new_query_id};
+
+#[derive(Debug)]
+struct Request {
+    user: String,
+    session: u64,
+    /// The client's own name for it.
+    client_name: Option<String>,
+    cancel: Cancel,
+}
+
+/// The requests that run, by query id.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Running(Arc<Mutex<HashMap<String, Request>>>);
+
+impl Running {
+    fn requests(&self) -> MutexGuard<'_, HashMap<String, Request>> {
+        // One insert or removal at a time, so never half changed.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A request that may run, and can be cancelled until this is dropped.
+#[derive(Debug)]
+pub struct Admitted {
+    pub(crate) query_id: String,
+    pub(crate) cancel: Cancel,
+    running: Running,
+}
+
+impl Admitted {
+    /// The failure of this request before its statement started.
+    pub(crate) fn failed(&self, error: SfError) -> QueryError {
+        QueryError {
+            error,
+            query_id: Some(self.query_id.clone()),
+        }
+    }
+}
+
+impl Drop for Admitted {
+    fn drop(&mut self) {
+        self.running.requests().remove(&self.query_id);
+    }
+}
+
+impl Service {
+    /// Makes a request of the session `token` known, so that it can be cancelled, also
+    /// while it waits to run. `request_id` is the client's own name for it.
+    ///
+    /// # Errors
+    /// `390111` when the token belongs to no open session.
+    pub fn admit(&self, token: &str, request_id: Option<&str>) -> SfResult<Admitted> {
+        let session = self.session(token)?;
+        let query_id = new_query_id();
+        let cancel = Cancel::default();
+        self.running.requests().insert(
+            query_id.clone(),
+            Request {
+                user: session.user.clone(),
+                session: session.id,
+                client_name: request_id.map(str::to_string),
+                cancel: cancel.clone(),
+            },
+        );
+        Ok(Admitted {
+            query_id,
+            cancel,
+            running: self.running.clone(),
+        })
+    }
+
+    /// Cancels what the session sent with this request id. `false` when none of it runs.
+    ///
+    /// # Errors
+    /// `390111` when the token belongs to no open session.
+    pub fn abort_request(&self, token: &str, request_id: &str) -> SfResult<bool> {
+        let session = self.session(token)?.id;
+        let requests = self.running.requests();
+        let mut found = false;
+        for request in requests.values() {
+            if request.session == session && request.client_name.as_deref() == Some(request_id) {
+                request.cancel.cancel();
+                found = true;
+            }
+        }
+        Ok(found)
+    }
+
+    /// Cancels a statement of the session's user by its query id. `false` when it
+    /// doesn't run.
+    ///
+    /// # Errors
+    /// `390111` when the token belongs to no open session.
+    pub fn abort_query(&self, token: &str, query_id: &str) -> SfResult<bool> {
+        let user = self.session(token)?.user.clone();
+        let requests = self.running.requests();
+        let request = requests.get(query_id).filter(|r| r.user == user);
+        request.inspect(|r| r.cancel.cancel());
+        Ok(request.is_some())
+    }
+
+    /// How many requests run or wait to.
+    #[must_use]
+    pub fn running_requests(&self) -> usize {
+        self.running.requests().len()
+    }
+}

@@ -112,6 +112,8 @@ fn router_with(service: Arc<Service>, open: Open) -> Router {
         .route("/session/v1/login-request", post(routes::login))
         .route("/queries/v1/query-request", query)
         .route("/queries/{id}/result", get(routes::query_result))
+        .route("/queries/v1/abort-request", post(routes::abort_request))
+        .route("/queries/{id}/abort-request", post(routes::abort_query))
         .route("/monitoring/queries/{id}", get(routes::query_status))
         // The Python connector 5 asks with two slashes.
         .route("/monitoring/queries//{id}", get(routes::query_status))
@@ -1014,5 +1016,25 @@ mod tests {
         .await;
         assert_eq!(res["success"], false);
         assert_eq!(res["code"], "390101");
+    }
+
+    #[tokio::test]
+    async fn an_abort_of_what_does_not_run_says_so() {
+        let app = app();
+        let token = login(&app).await;
+        for (uri, body) in [
+            (
+                "/queries/v1/abort-request?requestId=a",
+                json!({"requestId": "b", "sqlText": "x"}),
+            ),
+            ("/queries/0/abort-request", json!({})),
+        ] {
+            let answer = call(&app, uri, Some(&token), Some(body)).await;
+            assert_eq!(
+                (answer["success"].as_bool(), answer["code"].as_str()),
+                (Some(false), Some("000605")),
+                "{uri}"
+            );
+        }
     }
 }

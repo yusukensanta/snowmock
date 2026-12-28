@@ -21,6 +21,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use snowmock_core::{SfResult, cancel};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// The large statements that are planned at once, beside the two of the engine's threads.
@@ -78,8 +79,11 @@ impl Lane {
     }
 
     /// [`Self::wait`] on the thread of a statement that already runs.
-    pub(crate) fn enter<'a>(&self) -> Turn<'a> {
-        futures::executor::block_on(tokio::task::unconstrained(self.wait()))
+    ///
+    /// # Errors
+    /// `000604` when the statement is cancelled while it waits.
+    pub(crate) fn enter<'a>(&self) -> SfResult<Turn<'a>> {
+        crate::queue::unless_cancelled(&cancel::current(), self.wait())
     }
 
     /// Whether a statement would have to wait for its turn now.
@@ -137,7 +141,7 @@ mod tests {
                 for _ in 0..20 {
                     scope.spawn(|| {
                         for _ in 0..50 {
-                            let _turn = lane.enter();
+                            let _turn = lane.enter().unwrap();
                             let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
                             most.fetch_max(now, Ordering::SeqCst);
                             std::thread::sleep(Duration::from_micros(20));
@@ -156,11 +160,11 @@ mod tests {
         let lane = Lane::new(1);
         let order = Mutex::new(Vec::new());
         std::thread::scope(|scope| {
-            let first = lane.enter();
+            let first = lane.enter().unwrap();
             for i in 0..10 {
                 let (lane, order) = (&lane, &order);
                 scope.spawn(move || {
-                    let _turn = lane.enter();
+                    let _turn = lane.enter().unwrap();
                     order.lock().unwrap().push(i);
                 });
                 while lane.present() < i + 2 {
@@ -177,12 +181,38 @@ mod tests {
         let lane = Lane::new(1);
         for _ in 0..3 {
             let run = std::panic::AssertUnwindSafe(|| {
-                let _turn = lane.enter();
+                let _turn = lane.enter().unwrap();
                 panic!("a statement");
             });
             std::panic::catch_unwind(run).unwrap_err();
         }
-        let _turn = lane.enter();
+        let _turn = lane.enter().unwrap();
         assert_eq!(lane.present(), 1);
+    }
+
+    #[test]
+    fn one_that_is_cancelled_leaves_the_queue() {
+        let lane = Lane::new(1);
+        let first = lane.enter().unwrap();
+        let token = snowmock_core::Cancel::default();
+        std::thread::scope(|scope| {
+            let cancelled = scope.spawn(|| {
+                let _current = token.enter();
+                lane.enter().map(drop)
+            });
+            while lane.present() < 2 {
+                std::thread::yield_now();
+            }
+            let next = scope.spawn(|| lane.enter().map(drop));
+            while lane.present() < 3 {
+                std::thread::yield_now();
+            }
+            token.cancel();
+            assert_eq!(cancelled.join().unwrap().unwrap_err().code, "000604");
+            assert_eq!(lane.present(), 2);
+            drop(first);
+            next.join().unwrap().unwrap();
+        });
+        assert_eq!(lane.present(), 0);
     }
 }

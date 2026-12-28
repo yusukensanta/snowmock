@@ -116,6 +116,9 @@ impl Function {
     fn values(&self, rows: Vec<Vec<Value>>) -> SfResult<Vec<Value>> {
         let service = Service::new(Arc::new(VirtualClock::starting_at(self.now)));
         let mut session = Session {
+            running: snowmock_core::cancel::current(),
+            next_id: None,
+            part_of_a_statement: true,
             id: 0,
             account: self.account.clone(),
             client: self.client.clone(),
