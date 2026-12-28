@@ -21,8 +21,9 @@ const ROWS: usize = 100_000;
 const MULTIPLE: usize = 30;
 
 /// The same for each byte of a statement that holds its values: more, since the
-/// parser's tokens and tree are of the whole text.
-const MULTIPLE_OF_TEXT: usize = 200;
+/// parser's tokens and tree are of the whole text. One tree of it, not two
+/// (#1227).
+const MULTIPLE_OF_TEXT: usize = 100;
 
 #[test]
 fn a_bulk_insert_holds_a_set_multiple_of_its_values() {

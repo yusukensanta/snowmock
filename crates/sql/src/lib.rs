@@ -982,6 +982,9 @@ pub fn bind_count(sql: &str) -> usize {
     let Ok(sql) = stage::source::mark(unscoped.as_deref().unwrap_or(sql)) else {
         return 0;
     };
+    if !placeholder::may_hold(&sql) {
+        return 0;
+    }
     limits::parse(&sql).map_or(0, |statements| {
         statements.iter().map(placeholder::count).max().unwrap_or(0)
     })
@@ -1776,6 +1779,37 @@ mod tests {
         assert_eq!(bind_count("select * from t where a = ? and b in (?, ?)"), 3);
         assert_eq!(bind_count("create table t (a int)"), 0);
         assert_eq!(bind_count("not sql at all ?"), 0);
+        // A mark that is no placeholder, and ones that are written apart.
+        assert_eq!(bind_count("select 'a?', '12:30', x::int from t"), 0);
+        assert_eq!(bind_count("select 1 /* ? :2 */ -- ?"), 0);
+        assert_eq!(bind_count("select v:a.b from t"), 0);
+    }
+
+    /// Leaving the statement unparsed answers as parsing it does.
+    #[test]
+    fn bind_count_is_as_the_parsed_statement_has_it() {
+        for sql in [
+            "select ?",
+            "select :3",
+            "select : 3",
+            "select :/* c */2",
+            "select : -- c\n 2",
+            "select ':1', '?' from t",
+            "select \"?\", $$:2$$ from t",
+            "select x::int, v:a from t",
+            "select v:1 from t",
+            "select :a",
+            "select ??",
+            "select * from t where a = ? limit ?",
+            "execute immediate 'select ?' using (a)",
+            "insert into t values ('12:30', 'why?')",
+            "insert into t values ('12:30', ?)",
+        ] {
+            let parsed = limits::parse(sql).map_or(0, |statements| {
+                statements.iter().map(placeholder::count).max().unwrap_or(0)
+            });
+            assert_eq!(bind_count(sql), parsed, "{sql}");
+        }
     }
 
     #[test]
