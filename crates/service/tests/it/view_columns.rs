@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use snowmock_catalog::{MetadataStore, SqliteStore};
-use snowmock_core::{Timestamp, VirtualClock};
+use snowmock_core::{Timestamp, Value, VirtualClock};
 use snowmock_service::{Credentials, RequestedContext, Service};
 use snowmock_storage::PartitionStore;
 
@@ -217,4 +217,75 @@ fn many_ways_to_one_view_are_walked_once() {
         }
     }
     s.run("select * from a8");
+}
+
+/// Recorded 2026-12-28: a recursive view is read as `WITH RECURSIVE` of its
+/// name, with or without a column list, and whether or not its query reads it.
+#[test]
+fn a_recursive_view_is_read() {
+    let s = Session::new();
+    for (name, view) in [
+        (
+            "r1",
+            "r1 (n) as (select 1 union all select n + 1 from r1 where n < 3)",
+        ),
+        (
+            "r2",
+            "r2 as (select 1 as n union all select n + 1 from r2 where n < 3)",
+        ),
+        (
+            "r3",
+            "r3 (n) as select 1 union all select n + 1 from r3 where n < 3",
+        ),
+        (
+            r#""r""4""#,
+            r#""r""4" (n) as select 1 union all select n + 1 from "r""4" where n < 3"#,
+        ),
+        ("r5", "r5 (n) as select 3 -- not recursive"),
+    ] {
+        s.run(&format!("create or replace recursive view {view}"));
+        let out = s
+            .svc
+            .execute(&s.token, &format!("select max(n), count(*) from {name}"))
+            .unwrap_or_else(|e| panic!("{name}: {}", e.error));
+        let rows = if name == "r5" { 1 } else { 3 };
+        let number = |unscaled| Value::Number { unscaled, scale: 0 };
+        assert_eq!(out.rows[0], [number(3), number(rows)], "{name}");
+    }
+    // The columns are known from its creation, as for another view.
+    assert_eq!(s.outcome("select * from r1"), "N");
+    let shown = s
+        .svc
+        .execute(
+            &s.token,
+            "select column_name from information_schema.columns where table_name = 'R1'",
+        )
+        .unwrap();
+    assert_eq!(shown.rows, [[Value::Text("N".into())]]);
+    // Another view over it, and an unknown column in one.
+    s.run("create view over_it as select n * 2 m from r1");
+    assert_eq!(s.outcome("select * from over_it"), "M");
+    let unknown = s.outcome("create recursive view bad (n) as select nope");
+    assert!(unknown.starts_with("000904 42000"), "{unknown}");
+}
+
+#[test]
+fn what_a_recursive_view_refuses() {
+    let s = Session::new();
+    // A clause after the parentheses isn't lost with them.
+    s.run("create recursive view f (n) as (select 1 union all select n + 1 from f where n < 9) fetch first 2 rows only");
+    let fetch = s.outcome("select * from f");
+    assert!(fetch.starts_with("SNOWMOCK-0001"), "{fetch}");
+    // Recorded 2026-12-28.
+    assert_eq!(
+        s.outcome(
+            "create recursive view c (a, b) as select 1 union all select a + 1 from c where a < 3"
+        ),
+        "001087 42601 SQL compilation error:\nMismatch between number of columns produced by 'C_RECURSIVE_CTE' and the number of aliases specified."
+    );
+    // Refused at CREATE, as the same `WITH RECURSIVE` is.
+    let first = s.outcome(
+        "create recursive view o (n) as select n + 1 from o where n < 3 union all select 1",
+    );
+    assert!(first.starts_with("001100 42601"), "{first}");
 }
