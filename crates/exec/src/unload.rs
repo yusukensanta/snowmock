@@ -522,6 +522,15 @@ impl Unloading<'_> {
         for (i, column) in self.columns.iter().enumerate() {
             let values = rows.iter().map(|row| row.get(i).unwrap_or(&Value::Null));
             let array = parquet_column(values, column.ty, self.time_zone)?;
+            // Snowflake fails for JSON `null` in a column that is `NOT NULL`
+            // (recorded 2026-12-28).
+            if column.ty == SfType::Variant && !column.nullable && array.null_count() > 0 {
+                return Err(SfError::new(
+                    "100071",
+                    "22000",
+                    "Failed to cast variant value null to TEXT",
+                ));
+            }
             let name = if self.header {
                 column.name.to_string()
             } else {

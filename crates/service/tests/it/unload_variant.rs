@@ -83,6 +83,14 @@ fn a_variant_in_a_parquet_file_is_its_text() {
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
+    // JSON `null` in a column that is `NOT NULL` fails.
+    rows("create table nn(v variant not null)");
+    rows("insert into nn select parse_json('null')");
+    for source in ["nn", "(select v from nn)"] {
+        let sql = format!("copy into @s/nn/ from {source} file_format = (type = parquet)");
+        let error = svc.execute(&token, &sql).unwrap_err().error;
+        assert_eq!(error.code, "100071", "{sql}: {error}");
+    }
     // CSV keeps the quotes and `null`; `OBJECT` and `ARRAY` columns are as before.
     rows(
         "copy into @s/c/ from (select 'abc'::variant, parse_json('null'), x'ab'::variant) \
