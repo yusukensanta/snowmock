@@ -1770,6 +1770,15 @@ fn ceil_floor(expr: &mut Expr) {
     let (name, field) = match expr {
         Expr::Ceil { field, .. } => ("snowmock_ceil", field),
         Expr::Floor { field, .. } => ("snowmock_floor", field),
+        // The engine asks no planner with the types of the two (`POSITION(a IN b)`).
+        Expr::Position { expr: a, r#in: b } => {
+            let taken = |e: &mut Box<Expr>| {
+                std::mem::replace(e.as_mut(), Expr::Value(sqlparser::ast::Value::Null.into()))
+            };
+            let args = vec![taken(a), taken(b)];
+            *expr = call("position", args);
+            return;
+        }
         _ => return,
     };
     let scale = match field {

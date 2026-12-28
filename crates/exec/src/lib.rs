@@ -1688,6 +1688,7 @@ fn engine_error(e: &DataFusionError) -> SfError {
             snowmock_sql::unknown_function(name)
         };
     }
+    let text = instants::with_names(&text);
     SfError::not_supported(format!("this query in the engine ({text})"))
 }
 

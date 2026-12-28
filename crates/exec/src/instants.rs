@@ -68,6 +68,16 @@ pub(crate) fn ltz_type() -> DataType {
 // The engine has timestamps of its own too: of a file, and between two casts. These count
 // as well.
 
+/// `error`, a text of the engine, with the names of the timestamps in place of the types
+/// that it knows them as.
+pub(crate) fn with_names(error: &str) -> String {
+    let shown = |ty: DataType| ty.to_string();
+    error
+        .replace(&shown(DataType::Struct(fields())), "TIMESTAMP_TZ")
+        .replace(&shown(ltz_type()), "TIMESTAMP_LTZ")
+        .replace(&shown(ntz_type()), "TIMESTAMP_NTZ")
+}
+
 /// Whether `ty` is a `TIMESTAMP_NTZ`.
 pub(crate) fn is_ntz(ty: &DataType) -> bool {
     matches!(ty, DataType::Timestamp(_, None)) || Stamp::of(ty) == Some(Stamp::Ntz)
@@ -305,6 +315,14 @@ mod tests {
             }
         }
         assert_eq!(at_offset(0, -1), -60_000_000_000);
+    }
+
+    #[test]
+    fn an_error_names_the_types_as_snowflake_does() {
+        let tz = DataType::Struct(fields());
+        let error = format!("no {} or {} with {tz}", ntz_type(), ltz_type());
+        let named = "no TIMESTAMP_NTZ or TIMESTAMP_LTZ with TIMESTAMP_TZ";
+        assert_eq!(with_names(&error), named);
     }
 
     #[test]

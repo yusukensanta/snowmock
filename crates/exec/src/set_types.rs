@@ -13,7 +13,7 @@ use snowmock_core::SfError;
 use snowmock_sql::{BranchColumn, set_operation_queries, wrap_first_branches};
 
 use crate::tz_sets::{self, Mistyped};
-use crate::{order_by_all, recursive_retry, variant};
+use crate::{engine_error, order_by_all, recursive_retry, variant};
 
 /// The engine's own plan of `sql`.
 pub(crate) async fn parsed(
@@ -43,12 +43,7 @@ pub(crate) struct SetTypes<'a> {
     /// The columns that are converted, by the number of the chain; `None` while
     /// the text is the statement's own.
     columns: Option<BTreeMap<usize, Vec<BranchColumn>>>,
-    /// How often it couldn't be planned.
-    errors: usize,
 }
-
-/// How many errors of one statement are looked into.
-const MOST_ERRORS: usize = 6;
 
 impl<'a> SetTypes<'a> {
     pub(crate) fn new(sql: &'a str) -> Self {
@@ -56,17 +51,13 @@ impl<'a> SetTypes<'a> {
             sql,
             text: sql.to_string(),
             columns: None,
-            errors: 0,
         }
     }
 
-    /// Whether `error` may come from the type of a set operation, and it is worth to look
-    /// for one again: each look plans all of them.
-    fn may_retry(&mut self, error: &SfError) -> bool {
-        // An unknown column, table or function.
-        let unknown = ["000904", "002003", "002139"].contains(&error.code.as_str());
-        self.errors += 1;
-        !unknown && self.errors <= MOST_ERRORS
+    /// Whether a column of the text is converted.
+    fn converts(&self) -> bool {
+        let mut columns = self.columns.iter().flat_map(BTreeMap::values).flatten();
+        columns.any(|column| column.call.is_some())
     }
 
     /// Changes the text for the chains of `found`: the first time it only marks
@@ -110,17 +101,21 @@ impl<'a> SetTypes<'a> {
 
     /// What reads a set operation can fail for the type of its first branch
     /// before there is a plan to see that in, so each is planned alone, as far as it
-    /// is converted. Whether there is a new text to plan. `first` is the error of the
-    /// statement as it was written.
+    /// is converted. Whether there is a new text to plan, which each time converts one
+    /// more. `reported` is the error to give if there is none in the end: that of the
+    /// statement as it was written, or the last one with a branch converted.
     pub(crate) async fn after_error(
         &mut self,
         ctx: &SessionContext,
         error: SfError,
-        first: &mut Option<SfError>,
+        reported: &mut Option<SfError>,
     ) -> bool {
-        let retry = self.may_retry(&error);
-        first.get_or_insert(error);
-        if !retry {
+        // An unknown column, table or function.
+        let unknown = ["000904", "002003", "002139"].contains(&error.code.as_str());
+        if reported.is_none() || self.converts() {
+            *reported = Some(error);
+        }
+        if unknown {
             return false;
         }
         let known = self.columns.clone().unwrap_or_default();
@@ -131,7 +126,14 @@ impl<'a> SetTypes<'a> {
         for query in queries {
             // One that can't be planned alone says nothing.
             if let Ok((_, plan)) = parsed(ctx, &query).await {
-                found.extend(tz_sets::mistyped(&plan).unwrap_or_default());
+                match tz_sets::mistyped(&plan) {
+                    Ok(columns) => found.extend(columns),
+                    // Snowflake refuses the set operation itself.
+                    Err(error) => {
+                        *reported = Some(engine_error(&error));
+                        return false;
+                    }
+                }
             }
         }
         !found.is_empty() && self.convert(found)

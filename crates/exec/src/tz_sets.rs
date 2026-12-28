@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::DataType;
 use datafusion::common::tree_node::Transformed;
-use datafusion::common::{Column, DFSchema};
+use datafusion::common::{Column, DFSchema, ScalarValue};
 use datafusion::error::Result;
 use datafusion::logical_expr::{
     Distinct, Expr, Join, LogicalPlan, Projection, ScalarUDF, Union, lit,
@@ -297,6 +297,16 @@ fn column(input: &LogicalPlan, at: usize) -> Expr {
     Expr::Column(Column::new(qualifier.cloned(), field.name()))
 }
 
+/// [`column`] to name its type in an error: of a set operation that says another type than
+/// it has ([`type_within`]), a value of that.
+fn typed_column(input: &LogicalPlan, at: usize) -> Result<Expr> {
+    let ty = type_within(input, at);
+    if ty == input.schema().field(at).data_type() {
+        return Ok(column(input, at));
+    }
+    Ok(Expr::Literal(ScalarValue::try_new_null(ty)?, None))
+}
+
 /// The order of the types in which a set operation settles on one.
 fn height(ty: &DataType) -> u8 {
     match ty {
@@ -419,8 +429,8 @@ fn scales(all: &[&LogicalPlan]) -> Result<Option<Vec<Option<u8>>>> {
             && !is_timestamp_tz(type_within(first, at))
         {
             return Err(mixed_bytes::unlike_columns(
-                (&column(first, at), first.schema()),
-                (&column(tz, at), tz.schema()),
+                (&typed_column(first, at)?, first.schema()),
+                (&typed_column(tz, at)?, tz.schema()),
             )?);
         }
         needed |= all.iter().any(|i| {

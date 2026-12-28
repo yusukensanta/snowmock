@@ -707,6 +707,80 @@ fn lag_and_lead_take_a_string_beside_a_timestamp_and_no_number_or_bytes() {
     }
 }
 
+/// Recorded 2026-12-28.
+#[test]
+fn lag_and_lead_have_the_higher_type_of_the_value_and_the_default() {
+    let s = session();
+    let zone = "alter session set timezone = 'America/Los_Angeles'";
+    rows(&s, zone).unwrap();
+    let sql = "with m as (select 1 i, '2024-01-02'::date d, \
+               '2024-01-02 03:00:00'::timestamp_ntz n, '2024-01-02 03:00:00'::timestamp_ltz l) \
+               select lag(d, 1, n) over (order by i) = n, lag(d, 1, l) over (order by i) = l, \
+               datediff(hour, lag(n, 1, l) over (order by i), n), \
+               md5(lag(d, 1, n) over (order by i)) = md5(n), \
+               lag(d, 1, n) over (order by i) > d, lead(l, 1, n) over (order by i) = l from m";
+    assert_eq!(rows(&s, sql).unwrap(), ["true|true|0|true|true|true"]);
+}
+
+/// Recorded 2026-12-28.
+#[test]
+fn position_in_reads_the_text_of_a_timestamp() {
+    let s = session();
+    let sql = "with m as (select '2024-01-02 03:00:00'::timestamp_ntz n, \
+               '2024-01-02 03:00:00'::timestamp_ltz l, '2024-01-02'::date d) \
+               select position('2024' in n), position('01' in l), position('02' in d), \
+               position(d in n), position(d, n) from m";
+    assert_eq!(rows(&s, sql).unwrap(), ["1|6|2|1|1"]);
+}
+
+/// A CTE that computes with the set operation of one before it can't be planned until that
+/// is converted.
+#[test]
+fn a_cte_computes_with_the_set_operation_of_another() {
+    let s = session();
+    let m = "m as (select '2024-01-01'::date d, '2024-01-01' s, \
+             '2024-01-02 05:00:00'::timestamp_ntz n, '2024-01-02 05:00:00'::timestamp_ltz l)";
+    for (first, second) in [("d", "n"), ("s", "n"), ("d", "l"), ("s", "l")] {
+        let a = format!("a as (select {first} x from m union all select {second} from m)");
+        for sql in [
+            format!("with {m}, {a}, b as (select hour(x) h from a) select h from b order by h"),
+            format!(
+                "with {m}, b as (select hour(x) h from (with {a} select * from a)) \
+                 select h from b order by h"
+            ),
+            // The inner `a` is not the outer one.
+            format!(
+                "with {m}, a as (with {a} select hour(x) h from a) \
+                 select h from a union select h from a order by h"
+            ),
+        ] {
+            assert_eq!(rows(&s, &sql).unwrap(), ["0", "5"], "{sql}");
+        }
+    }
+    // Each level only computes once the one in it is converted.
+    let mut query = "select d x from m union all select n from m".to_string();
+    for _ in 0..8 {
+        query = format!(
+            "select dateadd(hour, 1, x) x from ({query}) where hour(x) >= 0 \
+             union all select l from m"
+        );
+    }
+    let sql = format!("with {m} select count(hour(x)) from ({query})");
+    assert_eq!(rows(&s, &sql).unwrap(), ["10"]);
+}
+
+/// The error is that of the statement as far as it could be converted.
+#[test]
+fn a_set_operation_that_is_converted_reports_what_is_left() {
+    let s = session();
+    let from = "from (select '2024-01-01'::date x union all select '2024-01-02'::timestamp_ntz)";
+    let error = rows(&s, &format!("select hour(x), date_part(foo, x) {from}")).unwrap_err();
+    assert!(!error.message.contains("hour"), "{}", error.message);
+    let sql = "with a as (select '2024-01-01'::timestamp_ntz x \
+               union all select '2024-01-02'::timestamp_tz) select hour(x) from a";
+    assert_eq!(rows(&s, sql).unwrap_err().code, "001790");
+}
+
 /// Recorded 2026-12-27: the time between two instants. In this zone the
 /// `TIMESTAMP_LTZ` is no other time than the `TIMESTAMP_NTZ` that is written the same.
 #[test]

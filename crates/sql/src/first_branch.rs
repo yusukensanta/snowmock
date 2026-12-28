@@ -8,10 +8,11 @@
 
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
+use std::rc::Rc;
 
 use sqlparser::ast::{
     Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement, TableFactor,
-    VisitorMut,
+    VisitorMut, With,
 };
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;
@@ -24,38 +25,86 @@ use crate::walk::VisitMut;
 pub const FIRST_BRANCH: &str = "\u{1e}first";
 
 /// The queries of `sql` whose body is a set operation, each as a statement of
-/// its own with the CTEs of `sql`, to be planned where `sql` can't be.
+/// its own, to be planned where `sql` can't be. Each has the CTEs that it can read, and
+/// not the ones after it: those can be what fails.
 #[must_use]
 pub fn set_operation_queries(sql: &str) -> Vec<String> {
     let Some(mut statement) = parsed(sql) else {
         return Vec::new();
     };
-    let with = match &statement {
-        Statement::Query(query) => query.with.clone(),
-        _ => None,
-    };
-    let mut found = Found(Vec::new());
+    let mut found = Found::default();
     let _ = VisitMut::visit(&mut statement, &mut found);
-    found
-        .0
-        .into_iter()
-        .map(|mut query| {
-            if query.with.is_none() {
-                query.with.clone_from(&with);
-            }
-            sql_text(Statement::Query(Box::new(query)))
-        })
-        .collect()
+    let text = |query| sql_text(Statement::Query(Box::new(query)));
+    found.queries.into_iter().map(text).collect()
 }
 
-struct Found(Vec<Query>);
+/// The first CTEs of a `WITH`, and how many of them.
+type Ctes = (Rc<With>, usize);
+
+/// A query that is visited.
+struct Around {
+    /// What it can read of the queries around it, from the outside in.
+    outer: Vec<Ctes>,
+    with: Option<Rc<With>>,
+    /// How many of the queries directly in it were visited. The first are its CTEs.
+    seen: usize,
+}
+
+#[derive(Default)]
+struct Found {
+    queries: Vec<Query>,
+    around: Vec<Around>,
+}
 
 impl VisitorMut for Found {
     type Break = ();
 
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        let outer = self.around.last_mut().map(|around| {
+            let at = around.seen;
+            around.seen += 1;
+            let mut outer = around.outer.clone();
+            if let Some(with) = &around.with {
+                // A recursive one reads itself.
+                let before = at + usize::from(with.recursive);
+                let count = before.min(with.cte_tables.len());
+                if count > 0 {
+                    outer.push((Rc::clone(with), count));
+                }
+            }
+            outer
+        });
+        self.around.push(Around {
+            outer: outer.unwrap_or_default(),
+            with: query.with.clone().map(Rc::new),
+            seen: 0,
+        });
+        ControlFlow::Continue(())
+    }
+
     fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        let around = self.around.pop();
         if matches!(query.body.as_ref(), SetExpr::SetOperation { .. }) {
-            self.0.push(query.clone());
+            let outer = around.map(|around| around.outer).unwrap_or_default();
+            // One `WITH` around the other, as they were: a name can be in both.
+            let within = |query: Query, (with, count): &Ctes| {
+                let mut with = With::clone(with);
+                with.cte_tables.truncate(*count);
+                Query {
+                    with: Some(with),
+                    body: Box::new(SetExpr::Query(Box::new(query))),
+                    order_by: None,
+                    limit_clause: None,
+                    fetch: None,
+                    locks: Vec::new(),
+                    for_clause: None,
+                    settings: None,
+                    format_clause: None,
+                    pipe_operators: Vec::new(),
+                }
+            };
+            self.queries
+                .push(outer.iter().rev().fold(query.clone(), within));
         }
         ControlFlow::Continue(())
     }
@@ -234,5 +283,29 @@ fn names(branch: &SetExpr) -> Option<Vec<String>> {
         SetExpr::Query(query) => names(&query.body),
         SetExpr::SetOperation { left, .. } => names(left),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_set_operation_has_the_ctes_that_it_can_read() {
+        let queries = set_operation_queries(
+            "WITH a AS (SELECT 1 x), b AS (SELECT x FROM a UNION SELECT 2), c AS (SELECT 3 y) \
+             SELECT y FROM c",
+        );
+        let [query] = queries.as_slice() else {
+            panic!("{queries:?}");
+        };
+        assert!(query.contains(" UNION "), "{query}");
+        assert!(query.starts_with("WITH a AS"), "{query}");
+        assert!(!query.contains("c AS"), "{query}");
+        // A recursive one reads itself.
+        let queries = set_operation_queries(
+            "WITH RECURSIVE r AS (SELECT 1 x UNION ALL SELECT x + 1 FROM r) SELECT x FROM r",
+        );
+        assert!(queries[0].starts_with("WITH RECURSIVE r AS"), "{queries:?}");
     }
 }

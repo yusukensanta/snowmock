@@ -1054,6 +1054,12 @@ fn is_below(ty: &DataType, to: &DataType) -> bool {
     is_text(ty) || *ty == DataType::Date32 || (zoned(to) && Stamp::of(ty) == Some(Stamp::Ntz))
 }
 
+/// Whether a value of type `ty` becomes `beside`, a `TIMESTAMP_NTZ` or `TIMESTAMP_LTZ`, beside a value
+/// of that type.
+pub(crate) fn becomes(ty: &DataType, beside: &DataType) -> bool {
+    matches!(Stamp::of(beside), Some(Stamp::Ntz | Stamp::Ltz)) && is_below(ty, beside)
+}
+
 /// The function that makes the first branch of a `UNION` the timestamp that a branch of
 /// `types` is, if it has another type now: `None` for `own`, that of the first.
 pub(crate) fn branch_function<'a>(
