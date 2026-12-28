@@ -30,7 +30,7 @@ use snowmock_core::{SfError, SfResult, Timestamp};
 use crate::temporary::Temporary;
 
 /// What a transaction did to one table.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Change {
     /// The table's partitions before the transaction's first change.
     before: Vec<PartitionMeta>,
@@ -434,6 +434,18 @@ impl<'a> Recording<'a> {
 }
 
 impl MetadataStore for Recording<'_> {
+    /// As the store's, and when `work` fails the open transaction remembers
+    /// what it did before the call, and nothing of `work`. Changes of the
+    /// session's temporary objects are in memory and are not taken back, so
+    /// `work` makes none that another change can follow.
+    fn atomically(&self, work: &mut dyn FnMut() -> SfResult<()>) -> SfResult<()> {
+        let before = self.txn.changes.lock().map_err(|_| poisoned())?.clone();
+        let done = self.inner.atomically(work);
+        if done.is_err() {
+            *self.txn.changes.lock().map_err(|_| poisoned())? = before;
+        }
+        done
+    }
     fn create_database(&self, db: Database, mode: CreateMode) -> SfResult<Created> {
         commit()?;
         let _writes = Writes::hold()?;

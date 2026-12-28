@@ -2,7 +2,7 @@
 //! once, and writes each table's rows from them. The catalog gets all tables'
 //! new partitions while no other statement can change a table.
 
-use snowmock_catalog::{History, PartitionMeta, Table};
+use snowmock_catalog::{History, PartitionMeta, Table, TableKind};
 use snowmock_core::{SfError, SfResult, Value};
 use snowmock_exec::{ColumnSpec, IntoTarget, ResultColumn, TableInput, stack_for};
 use snowmock_sql::{MultiInsert, MultiRows, SqlQuery};
@@ -355,17 +355,55 @@ impl CatalogExec<'_> {
             }
             keeps.push(keep);
         }
-        for (((name, parts), read), keep) in names.iter().zip(parts).zip(read).zip(keeps) {
-            let Some([d, s, t]) = name else { continue };
-            let name = (d.as_str(), s.as_str(), t.as_str());
-            if overwrite {
-                let empty = History::Replace(Vec::new());
-                self.replace_read(name, read.as_deref(), parts, keep, empty)?;
+        // Every table or, when one fails, none. Temporary tables are in
+        // memory and can't be taken back, so they are written last.
+        let (mut temporary, mut kept) = (Vec::new(), Vec::new());
+        let versions = names.into_iter().zip(parts).zip(read).zip(keeps);
+        for ((((name, parts), read), keep), w) in versions.zip(&targets.tables) {
+            let Some(name) = name else { continue };
+            let version = Version {
+                name,
+                parts,
+                read: read.as_deref(),
+                keep,
+            };
+            if w.table.kind == TableKind::Temporary {
+                temporary.push(version);
             } else {
-                self.store.add_partitions(name, parts)?;
+                kept.push(version);
             }
-            self.store.touch_table(name, self.now)?;
+        }
+        let mut kept = Some(kept);
+        self.store.atomically(&mut || {
+            let mut versions = kept.take().into_iter().flatten();
+            versions.try_for_each(|version| self.commit_version(overwrite, version))
+        })?;
+        for version in temporary {
+            self.commit_version(overwrite, version)?;
         }
         Ok(true)
     }
+
+    /// Gives one table of a multi-table `INSERT` its new partitions.
+    fn commit_version(&self, overwrite: bool, version: Version<'_>) -> SfResult<()> {
+        let [d, s, t] = &version.name;
+        let name = (d.as_str(), s.as_str(), t.as_str());
+        if overwrite {
+            let empty = History::Replace(Vec::new());
+            self.replace_read(name, version.read, version.parts, version.keep, empty)?;
+        } else {
+            self.store.add_partitions(name, version.parts)?;
+        }
+        self.store.touch_table(name, self.now)
+    }
+}
+
+/// What a multi-table `INSERT` gives one table.
+struct Version<'a> {
+    name: [String; 3],
+    parts: Vec<PartitionMeta>,
+    /// What the statement read of the table.
+    read: Option<&'a [String]>,
+    /// Rows that others added since are kept.
+    keep: bool,
 }
