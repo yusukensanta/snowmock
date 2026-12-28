@@ -4,6 +4,8 @@
 //! error texts. One answer differs since: a failed insert takes one sequence
 //! number a row, where it took two.
 
+#![allow(clippy::unwrap_used)]
+
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::Arc;
@@ -204,7 +206,7 @@ fn a_list_sent_with_array_bindings() {
     run("insert into t values (1)").unwrap();
     assert_eq!(session.answer("select count(*)::varchar from t"), "\"3\"");
     let refused = run("insert into t values (1), (2)").unwrap_err();
-    assert_eq!(refused.to_string(), "SNOWMOCK-0001");
+    assert_eq!(refused, "SNOWMOCK-0001");
 }
 
 /// The table that holds the values is not one that the statement reads.
