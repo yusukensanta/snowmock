@@ -860,6 +860,8 @@ pub struct Service {
     large: Lane,
     queue: queue::Queue,
     running: running::Running,
+    /// Why objects still hold what an older version may have kept.
+    kept_secrets: Option<SfError>,
 }
 
 impl Service {
@@ -898,7 +900,20 @@ impl Service {
         // routines stay as they were, which is how they are read without it.
         let _ = upgrade::routines(catalog.as_ref(), clock.now());
         // Keys that an older version kept are gone before anything can show them.
-        if let Err(error) = upgrade::secrets(catalog.as_ref()) {
+        let mut kept_secrets = None;
+        let done = upgrade::secrets(catalog.as_ref()).unwrap_or_else(|error| {
+            kept_secrets = Some(SfError::new(
+                "SNOWMOCK-0004",
+                "HY000",
+                format!(
+                    "can't remove the passwords and keys that an older version may have kept \
+                     in the data directory (ADR 0017): {}",
+                    error.message
+                ),
+            ));
+            None
+        });
+        if let Some(error) = done.as_ref().or(kept_secrets.as_ref()) {
             tracing::warn!(
                 code = %error.code,
                 message = %error.message,
@@ -927,7 +942,18 @@ impl Service {
             large: Lane::default(),
             queue: queue::Queue::default(),
             running: running::Running::default(),
+            kept_secrets,
         }
+    }
+
+    /// Fails when the objects of the data directory still hold the passwords
+    /// and keys that an older version kept in them, so that a server doesn't
+    /// show them.
+    ///
+    /// # Errors
+    /// `SNOWMOCK-0004`.
+    pub fn check_data(&self) -> SfResult<()> {
+        self.kept_secrets.clone().map_or(Ok(()), Err)
     }
 
     /// Opens a session.

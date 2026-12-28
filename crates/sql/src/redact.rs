@@ -14,6 +14,8 @@ use crate::generic::{MODIFIERS, is_secret};
 
 /// What a value in quotes becomes.
 const HIDDEN: &str = "********";
+/// What a literal with a letter in front, such as `x'…'`, becomes.
+const HIDDEN_LITERAL: &str = "'********'";
 /// What a value without quotes becomes: one word, so that it still reads.
 const HIDDEN_WORD: &str = "MASKED";
 
@@ -54,8 +56,19 @@ fn makes_a_program(sql: &str) -> bool {
     // The words before the kind are few, and the text can be long.
     match words.next().as_deref() {
         Some("CREATE") => words
-            .take(6)
-            .any(|w| matches!(&*w, "PROCEDURE" | "FUNCTION" | "TASK" | "ALERT" | "PIPE")),
+            .find(|w| {
+                let before = [
+                    "OR",
+                    "REPLACE",
+                    "ALTER",
+                    "AGGREGATE",
+                    "EXTERNAL",
+                    "DATA",
+                    "METRIC",
+                ];
+                !before.contains(&w.as_str()) && !MODIFIERS.contains(&w.as_str())
+            })
+            .is_some_and(|w| matches!(&*w, "PROCEDURE" | "FUNCTION" | "TASK" | "ALERT" | "PIPE")),
         Some("ALTER") => words.next().is_some_and(|w| w == "TASK" || w == "ALERT"),
         _ => false,
     }
@@ -114,10 +127,14 @@ pub fn redact_stored_program(text: &str, body: bool, sql: bool, old: bool) -> St
     if let Some(clauses) = redact_clauses(&kept) {
         kept = clauses;
     }
-    if !sql || old {
-        let found = written(&kept, true);
-        kept = replaced(&kept, found);
-    }
+    let found = if !sql {
+        written_in_strings(&kept)
+    } else if old {
+        read_values(&kept, true, lost_value)
+    } else {
+        Vec::new()
+    };
+    kept = replaced(&kept, found);
     kept
 }
 
@@ -165,10 +182,98 @@ impl Head {
     }
 }
 
+/// [`written`] in each string of a text in another language, on its own: the
+/// statement ends where its string does, so that code after it is not read as
+/// part of it. Strings that only blanks, `+` and brackets part are one.
+fn written_in_strings(code: &str) -> Vec<(Range<usize>, &'static str)> {
+    let mut found = Vec::new();
+    // The strings that are one, and where each stands in the code.
+    let mut joined = String::new();
+    let mut parts: Vec<(usize, usize)> = Vec::new();
+    let mut read = |joined: &mut String, parts: &mut Vec<(usize, usize)>| {
+        for (value, with) in written(joined, true) {
+            // A value stands in one part.
+            if let Some(&(at, from)) = parts.iter().rev().find(|(at, _)| *at <= value.start)
+                && value.end - at <= code.len() - from
+            {
+                found.push((from + value.start - at..from + value.end - at, with));
+            }
+        }
+        joined.clear();
+        parts.clear();
+    };
+    let mut at = 0;
+    // Where the last string ended.
+    let mut last = 0;
+    while let Some(c) = code[at..].chars().next() {
+        let Some(quote) = ["\"\"\"", "'''", "\"", "'", "`"]
+            .into_iter()
+            .find(|q| code[at..].starts_with(q))
+        else {
+            at += c.len_utf8();
+            continue;
+        };
+        let from = at + quote.len();
+        // A quote alone ends with its line.
+        let single = quote == "\"" || quote == "'";
+        let bytes = code.as_bytes();
+        let mut end = from;
+        while end < bytes.len()
+            && !bytes[end..].starts_with(quote.as_bytes())
+            && !(single && bytes[end] == b'\n')
+        {
+            end += if bytes[end] == b'\\' { 2 } else { 1 };
+        }
+        let end = end.min(bytes.len());
+        let between = &code[last..at];
+        if !between
+            .chars()
+            .all(|c| c.is_whitespace() || "+()\\".contains(c))
+        {
+            read(&mut joined, &mut parts);
+        }
+        parts.push((joined.len(), from));
+        joined.push_str(&code[from..end]);
+        at = if bytes[end..].starts_with(quote.as_bytes()) {
+            end + quote.len()
+        } else {
+            end
+        };
+        // An escape can end behind a character of several bytes.
+        while !code.is_char_boundary(at) {
+            at += 1;
+        }
+        last = at;
+    }
+    read(&mut joined, &mut parts);
+    found
+}
+
 /// The values written as `KEY = …` in a text that isn't read as SQL, for a key
 /// that [`is_secret`] names. With `of_statement`, only where the words since
 /// the last `;` make or change an object that masks it.
 fn written(text: &str, of_statement: bool) -> Vec<(Range<usize>, &'static str)> {
+    read_values(text, of_statement, value_after)
+}
+
+/// The value of `= '…'` at `from` in a text whose quotes are no longer doubled:
+/// it ends at the next quote. Two quotes there are data inside a string.
+fn lost_value(text: &str, from: usize) -> Option<(Range<usize>, bool)> {
+    let rest = text[from..].trim_start().strip_prefix('=')?.trim_start();
+    let inside = rest.strip_prefix('\'').filter(|r| !r.starts_with('\''))?;
+    let start = text.len() - inside.len();
+    Some((start..start + inside.find('\'')?, true))
+}
+
+/// Reads the value behind a key at a place, and whether it stands in quotes.
+type ValueAt = fn(&str, usize) -> Option<(Range<usize>, bool)>;
+
+/// [`written`], with values read by `value_at`.
+fn read_values(
+    text: &str,
+    of_statement: bool,
+    value_at: ValueAt,
+) -> Vec<(Range<usize>, &'static str)> {
     let bytes = text.as_bytes();
     let is_word = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_';
     let mut found = Vec::new();
@@ -212,13 +317,19 @@ fn written(text: &str, of_statement: bool) -> Vec<(Range<usize>, &'static str)> 
         }
         if is_secret(&word)
             && (!of_statement || head.found)
-            && let Some((value, quoted)) = value_after(text, at)
+            && let Some((value, quoted)) = value_at(text, at)
         {
-            if !kept_as_it_is(&text[value.clone()]) && (quoted || is_plain(text, &value)) {
+            let whole = prefixed_end(text, &value).filter(|_| !quoted);
+            if let Some(end) = whole {
+                found.push((value.start..end, HIDDEN_LITERAL));
+            } else if !kept_as_it_is(&text[value.clone()])
+                && (quoted
+                    || is_plain(text, &value) && !names_no_secret(&word, &text[value.clone()]))
+            {
                 found.push((value.clone(), if quoted { HIDDEN } else { HIDDEN_WORD }));
             }
             // A secret, or a long word, is read once.
-            at = value.end;
+            at = whole.unwrap_or(value.end);
             last = at;
         }
     }
@@ -249,6 +360,16 @@ fn value_after(text: &str, from: usize) -> Option<(Range<usize>, bool)> {
     (end > 0).then_some((start..start + end, false))
 }
 
+/// Whether a value without quotes is none: a word of SQL, or a name of
+/// another object.
+fn names_no_secret(key: &str, value: &str) -> bool {
+    key == "WEBHOOK_SECRET"
+        || value.contains('.')
+        || ["NULL", "TRUE", "FALSE"]
+            .iter()
+            .any(|word| value.eq_ignore_ascii_case(word))
+}
+
 /// Whether a value without quotes is one: anything else says where the value
 /// comes from.
 fn is_plain(text: &str, value: &Range<usize>) -> bool {
@@ -256,6 +377,13 @@ fn is_plain(text: &str, value: &Range<usize>) -> bool {
     !text[value.start..].starts_with([':', '?', '$', '{', '=', '>'])
         && !rest.starts_with('(')
         && !rest.trim_start().starts_with(['+', '|'])
+}
+
+/// Where `x'…'` ends, when the word of `value` is the letter in front of a
+/// literal.
+fn prefixed_end(text: &str, value: &Range<usize>) -> Option<usize> {
+    let rest = text[value.end..].strip_prefix('\'')?;
+    (value.len() == 1).then(|| value.end + 2 + rest.find('\'').unwrap_or(rest.len() - 1))
 }
 
 /// The inside of the quotes of `= '…'` at `from`, however they are written.
@@ -621,20 +749,36 @@ fn text_of(
     };
     nested(text, t, kept, found);
     if program && foreign {
-        read_nested(text, t, found, |read| written(read, true));
+        read_nested(text, t, found, written_in_strings);
     }
 }
 
-/// Whether `text` has an `EXECUTE IMMEDIATE` of something else than a text
-/// written there, so that a string kept in a variable can be run.
+/// Whether `text`, or a body in it, has an `EXECUTE IMMEDIATE` of something
+/// else than a text written there, so that a string kept in a variable can be
+/// run.
 fn runs_variables(text: &str) -> bool {
-    let upper = text.to_ascii_uppercase();
-    upper.match_indices("IMMEDIATE").any(|(at, word)| {
-        let after = &upper[at + word.len()..];
-        // The statement, not a word such as `IMMEDIATELY`.
-        let stated = upper[..at].trim_end().ends_with("EXECUTE") && !after.starts_with(is_word);
-        let after = after.trim_start();
-        stated && !after.starts_with(['\'', '\\']) && !after.starts_with("$$")
+    let all = tokens(text);
+    let code: Vec<&Token> = all.iter().filter(|t| t.kind != Kind::Comment).collect();
+    let is = |i: usize, word: &str| {
+        code.get(i)
+            .is_some_and(|t| text[t.range.clone()].eq_ignore_ascii_case(word))
+    };
+    let runs = (0..code.len()).any(|i| {
+        if !(is(i, "EXECUTE") && is(i + 1, "IMMEDIATE")) {
+            return false;
+        }
+        // A text alone, not one that something is added to.
+        let written = code.get(i + 2).is_some_and(|t| t.kind == Kind::Text);
+        let alone = code.get(i + 3).is_none() || [";", ")", "USING"].iter().any(|w| is(i + 3, w));
+        !(written && alone)
+    });
+    runs || code.iter().filter(|t| t.kind == Kind::Text).any(|t| {
+        let inner = &text[t.range.clone()];
+        if t.quoted {
+            runs_variables(&unquote(inner).0)
+        } else {
+            runs_variables(inner)
+        }
     })
 }
 
@@ -674,11 +818,25 @@ fn value_of(
         }
         return Some(at + 1);
     }
+    // `x'…'` is one value.
+    if (key.secret || key.of_statement)
+        && value.kind == Kind::Word
+        && value.range.len() == 1
+        && let Some(next) = code.get(at + 1)
+        && next.quoted
+        && next.range.start == value.range.end + 1
+    {
+        let end = (next.range.end + 1).min(text.len());
+        found.push((value.range.start..end, HIDDEN_LITERAL));
+        return Some(at + 2);
+    }
     // In a program only a plain word: `:v`, `?` and an expression say where the
     // value comes from.
     let plain = key.of_statement
         && value.kind == Kind::Word
         && !text[value.range.clone()].starts_with('$')
+        && !names_no_secret("", &text[value.range.clone()])
+        && !is(at + 1, ".")
         && !is(at + 1, "(")
         && !is(at + 1, "|");
     if plain || key.secret && ![")", ",", ";"].iter().any(|m| is(at, m)) {
@@ -727,6 +885,7 @@ fn scan(text: &str, around: Around, found: &mut Vec<(Range<usize>, &'static str)
                     && around.secrets != Secrets::Left
                     && around.of != Part::Comment
                     && is_secret(&now)
+                    && now != "WEBHOOK_SECRET"
                     && head.found;
                 let secret = around.everywhere && is_secret(&now);
                 // In a log also `:=`, `==` and `=>`.
@@ -1269,6 +1428,75 @@ mod tests {
                 "create procedure p() language python as $$ {sql} $$"
             ));
         }
+    }
+
+    /// What a second review of the parent session found.
+    #[test]
+    fn b_a_variable_that_is_run_however_it_is_written() {
+        let s = dummy(14);
+        for run in [
+            "execute immediate '' || :q",
+            "execute /**/ immediate :q",
+            "execute -- now\n immediate q",
+            "execute immediate 'x' || q using (a)",
+        ] {
+            let sql = format!(
+                "create procedure p() as $$ begin let q := 'alter user u set password=''{s}'''; {run}; end $$"
+            );
+            assert!(!redact(&sql).contains(&s), "{sql}");
+        }
+    }
+
+    #[test]
+    fn c_a_statement_ends_with_the_string_of_another_language() {
+        let py = "create procedure p() language python as";
+        for text in [
+            format!("{py} $$\n# then create user\npassword = pw\ntoken = 'abc'\n$$"),
+            format!("{py} $$\n\"\"\"Calls alter user.\"\"\"\npassword = pw\ntoken = 'abc'\n$$"),
+            format!("{py} $$\nlog(\"create user\")\ntoken = 'abc'\n$$"),
+        ] {
+            assert_eq!(redact(&text), text);
+            assert_eq!(redact_stored_program(&text, false, true, false), text);
+        }
+        let s = dummy(15);
+        for sql in [
+            format!("{py} $$\nq = (\"alter user u \"\n     \"set password='{s}'\")\n$$"),
+            format!("{py} $$\n# it's\nrun(\"alter user u set password='{s}'\")\n$$"),
+        ] {
+            assert!(!redact(&sql).contains(&s), "{sql}");
+        }
+    }
+
+    #[test]
+    fn d_what_is_no_secret_keeps_its_text() {
+        for text in [
+            "create task t as alter user u set password = null",
+            "create task t as create notification integration i webhook_secret = db.s.name",
+            "create task t as create notification integration i webhook_secret = my_secret",
+            "create procedure p() language javascript as $$ run(\"alter user u set password = NULL\") $$",
+        ] {
+            assert_eq!(redact(text), text);
+        }
+        let s = dummy(16);
+        for sql in [
+            format!("create task t as alter user u set password = x'{s}'"),
+            format!(
+                "create procedure p() language javascript as $$ run(\"alter user u set password = x'{s}'\") $$"
+            ),
+        ] {
+            let kept = redact(&sql);
+            assert!(!kept.contains(&s) && !kept.contains("MASKED'"), "{kept}");
+            assert!(kept.contains("password = '********'"), "{kept}");
+        }
+    }
+
+    #[test]
+    fn f_many_modifiers_do_not_hide_a_program() {
+        let s = dummy(17);
+        let sql = format!(
+            "create or replace local temporary volatile secure recursive task t as alter user u set password='{s}'"
+        );
+        assert!(!redact(&sql).contains(&s), "{sql}");
     }
 
     /// The words of a long statement are read once.

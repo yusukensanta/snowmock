@@ -3251,6 +3251,7 @@ dependencies = [
  "insta",
  "peak_alloc",
  "regex",
+ "rusqlite",
  "serde_json",
  "snowmock-catalog",
  "snowmock-core",

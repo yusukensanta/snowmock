@@ -2,7 +2,7 @@
 //! when the service opens it.
 
 use snowmock_catalog::{MetadataStore, routine};
-use snowmock_core::{SfResult, Timestamp};
+use snowmock_core::{SfError, SfResult, Timestamp};
 use snowmock_sql::{
     redact, redact_encryption, redact_stored, redact_stored_program, upgraded_routine,
 };
@@ -59,6 +59,9 @@ pub(crate) fn routines(store: &dyn MetadataStore, now: Timestamp) -> SfResult<()
     Ok(())
 }
 
+/// Gives why the data directory's files can still hold what no object holds
+/// any more.
+///
 /// Secrets that older versions kept: v0.18.0 and earlier those of stages (ADR
 /// 0017), that is `ENCRYPTION` of a stage and the clauses in any text of any
 /// object, and v0.19.0 and earlier the `API_KEY` of an API integration (#1174).
@@ -66,7 +69,7 @@ pub(crate) fn routines(store: &dyn MetadataStore, now: Timestamp) -> SfResult<()
 /// keeps its body in a property, a task or a pipe its statement in the
 /// definition. v0.20.0 and earlier also kept there the passwords and keys of
 /// the statements in such a text (#1180).
-pub(crate) fn secrets(store: &dyn MetadataStore) -> SfResult<()> {
+pub(crate) fn secrets(store: &dyn MetadataStore) -> SfResult<Option<SfError>> {
     store.rewrite_object_texts(&mut |kind, properties, definition| {
         // The text of a view is one query, which holds no clause in another way.
         let masked = |text: &str| {
@@ -76,12 +79,15 @@ pub(crate) fn secrets(store: &dyn MetadataStore) -> SfResult<()> {
                 redact_stored(text)
             }
         };
-        let program = ROUTINES.contains(&kind) || ["ALERT", "PIPE", "TASK"].contains(&kind);
+        let routine = ROUTINES.contains(&kind);
+        let program = routine || ["ALERT", "PIPE", "TASK"].contains(&kind);
         // One of v0.14.13 and earlier: the names of its arguments were not kept.
-        let old = ROUTINES.contains(&kind) && !properties.contains_key(routine::PARAMETERS);
+        let old = routine && !properties.contains_key(routine::PARAMETERS);
         let is_sql = properties
             .get(routine::LANGUAGE)
             .is_none_or(|language| language == "SQL");
+        // The body of a routine as it was, and as it is masked.
+        let mut body = None;
         let mut changed = false;
         for (key, value) in properties.iter_mut() {
             let kept = if key == "API_KEY" {
@@ -89,7 +95,11 @@ pub(crate) fn secrets(store: &dyn MetadataStore) -> SfResult<()> {
             } else if key == "ENCRYPTION" {
                 redact_encryption(value)
             } else if program && key == routine::BODY {
-                Some(redact_stored_program(value, true, is_sql, old)).filter(|kept| kept != value)
+                let kept = redact_stored_program(value, true, is_sql, old);
+                (kept != *value).then(|| {
+                    body = Some((value.clone(), kept.clone()));
+                    kept
+                })
             } else {
                 Some(masked(value)).filter(|kept| kept != value)
             };
@@ -99,11 +109,21 @@ pub(crate) fn secrets(store: &dyn MetadataStore) -> SfResult<()> {
             }
         }
         if let Some(text) = definition {
-            // The whole text of a routine says its language itself.
-            let kept = if program {
-                redact_stored_program(text, false, true, old)
-            } else {
-                masked(text)
+            // A routine's definition holds its body as it is read, so a string
+            // in quotes there has lost the doubling of its own, and the text
+            // can't be read as SQL. So the body is replaced as a whole.
+            let kept = match &body {
+                Some((was, now)) if text.contains(was.as_str()) => {
+                    masked(&text.replace(was.as_str(), now))
+                }
+                _ if routine && properties.contains_key(routine::BODY) => masked(text),
+                // An alert's action can have lost them too, and so can a
+                // routine whose text could not be read.
+                _ if program => {
+                    let lost = old || kind == "ALERT";
+                    redact_stored_program(text, false, true, lost)
+                }
+                _ => masked(text),
             };
             if kept != *text {
                 *text = kept;
@@ -261,6 +281,98 @@ mod tests {
         let stored = texts();
         drop(open(&file));
         assert_eq!(texts(), stored);
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    /// v0.20.0 wrote the definition of a routine and of an alert with the body's
+    /// quotes no longer doubled.
+    #[test]
+    fn a_definition_whose_quotes_were_lost_loses_the_secret() {
+        let file =
+            std::env::temp_dir().join(format!("snowmock-lost-{}.sqlite3", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let secret = format!("dummy{:08x}", std::process::id().wrapping_add(2));
+        let s = &secret;
+        let quoted = format!("alter user u set password = ''{s}''");
+        {
+            let mut old = open(&file);
+            old.keeps_secrets = true;
+            let user = Credentials {
+                account: None,
+                user: Some("tester".into()),
+            };
+            let token = old
+                .login(&user, &RequestedContext::default())
+                .unwrap()
+                .session_token;
+            for sql in [
+                "create database d".to_string(),
+                "use schema d.public".to_string(),
+                format!(
+                    "create procedure a() returns string language sql as 'begin {quoted}; return ''ok''; end'"
+                ),
+                format!(
+                    "create procedure b(x string) returns string language sql comment='c''d' execute as caller as 'begin {quoted}; return ''ok''; end'"
+                ),
+                format!(
+                    "create procedure c() returns string language javascript as 'q(\"{quoted}\");'"
+                ),
+                format!(
+                    "create function e() returns string language javascript as 'return \"{quoted}\";'"
+                ),
+                format!(
+                    "create alert f comment='a''b' if (exists (select 1)) then execute immediate '{quoted}'"
+                ),
+            ] {
+                old.execute(&token, &sql)
+                    .unwrap_or_else(|e| panic!("{sql}: {:?}", e.error));
+            }
+        }
+        assert!(holds(&file, &secret));
+        drop(open(&file));
+        assert!(!holds(&file, &secret));
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    /// A row whose properties can't be read still loses what its definition
+    /// holds, and a directory that can't be rewritten is not served.
+    #[test]
+    fn what_can_not_be_read_or_rewritten() {
+        let file =
+            std::env::temp_dir().join(format!("snowmock-locked-{}.sqlite3", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let secret = format!("dummy{:08x}", std::process::id().wrapping_add(3));
+        {
+            let mut old = open(&file);
+            old.keeps_secrets = true;
+            let user = Credentials {
+                account: None,
+                user: Some("tester".into()),
+            };
+            let token = old
+                .login(&user, &RequestedContext::default())
+                .unwrap()
+                .session_token;
+            for sql in [
+                "create database d".to_string(),
+                "use schema d.public".to_string(),
+                format!("create task k as alter user u set password = '{secret}'"),
+            ] {
+                old.execute(&token, &sql).unwrap();
+            }
+        }
+        let db = rusqlite::Connection::open(&file).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER no BEFORE UPDATE ON objects BEGIN SELECT RAISE(ABORT, 'no'); END",
+        )
+        .unwrap();
+        let error = open(&file).check_data().unwrap_err();
+        assert_eq!(error.code, "SNOWMOCK-0004");
+        db.execute_batch("DROP TRIGGER no; UPDATE objects SET properties = 'not json'")
+            .unwrap();
+        drop(db);
+        open(&file).check_data().unwrap();
+        assert!(!holds(&file, &secret));
         std::fs::remove_file(&file).unwrap();
     }
 

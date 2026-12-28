@@ -185,6 +185,7 @@ pub async fn serve(
         Service::with_storage(Arc::new(SystemClock), open_catalog(data_dir)?, storage)
             .with_max_staged_file_size(max_staged_file_size),
     );
+    service.check_data().map_err(|e| anyhow::anyhow!("{e}"))?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(address = %listener.local_addr()?, version = VERSION, "snowmock listening");
     let open = Open::default();

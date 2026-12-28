@@ -1418,7 +1418,7 @@ fn reassign_all(tx: &Transaction<'_>, from: &str, to: &str) -> SfResult<()> {
 }
 
 impl MetadataStore for SqliteStore {
-    fn rewrite_object_texts(&self, change: &mut TextChange<'_>) -> SfResult<()> {
+    fn rewrite_object_texts(&self, change: &mut TextChange<'_>) -> SfResult<Option<SfError>> {
         let mut conn = self.conn()?;
         let tx = conn.transaction().map_err(|e| sql_err(&e))?;
         let mut changed = Vec::new();
@@ -1430,15 +1430,19 @@ impl MetadataStore for SqliteStore {
             while let Some(row) = rows.next().map_err(|e| sql_err(&e))? {
                 let id: i64 = row.get(0).map_err(|e| sql_err(&e))?;
                 let kind: String = row.get(1).map_err(|e| sql_err(&e))?;
-                let properties: String = row.get(2).map_err(|e| sql_err(&e))?;
+                let written: String = row.get(2).map_err(|e| sql_err(&e))?;
                 let mut definition: Option<String> = row.get(3).map_err(|e| sql_err(&e))?;
-                // A row that can't be read stays as it is.
-                let Ok(mut properties) = serde_json::from_str(&properties) else {
-                    continue;
-                };
+                let read = serde_json::from_str(&written).ok();
+                let readable = read.is_some();
+                let mut properties = read.unwrap_or_default();
                 if change(&kind, &mut properties, &mut definition) {
-                    let properties = serde_json::to_string(&properties)
-                        .map_err(|e| SfError::internal(e.to_string()))?;
+                    // What can't be read stays as it is.
+                    let properties = if readable {
+                        serde_json::to_string(&properties)
+                            .map_err(|e| SfError::internal(e.to_string()))?
+                    } else {
+                        written
+                    };
                     changed.push((id, properties, definition));
                 }
             }
@@ -1454,8 +1458,7 @@ impl MetadataStore for SqliteStore {
         // SQLite leaves old values in the pages it frees, also those of objects
         // that were replaced or removed before, or by an older version that used
         // the file in between; `VACUUM` writes the file anew, each time.
-        conn.execute_batch("VACUUM").map_err(|e| sql_err(&e))?;
-        Ok(())
+        Ok(conn.execute_batch("VACUUM").err().map(|e| sql_err(&e)))
     }
 
     fn create_database(&self, db: Database, mode: CreateMode) -> SfResult<Created> {
