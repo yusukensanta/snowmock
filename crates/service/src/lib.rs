@@ -886,6 +886,7 @@ impl Service {
         let sequences = sequences::CatalogSequences {
             catalog: Arc::clone(&catalog),
             temporary: Arc::clone(&temporary),
+            turns: sequences::Turns::default(),
         };
         Self {
             clock,

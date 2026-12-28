@@ -422,6 +422,11 @@ impl Engine {
         self
     }
 
+    /// The source of sequence values, if there is one.
+    pub(crate) fn sequences(&self) -> Option<&dyn Sequences> {
+        self.sequences.as_deref()
+    }
+
     /// What the functions need that ask the service for their values.
     fn sources(&self) -> Sources {
         Sources {

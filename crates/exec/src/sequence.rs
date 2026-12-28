@@ -19,6 +19,7 @@
 //!   contiguous, depend on the plan. Snowflake promises neither.
 
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use arrow::array::Decimal128Array;
@@ -48,6 +49,15 @@ pub trait Sequences: Send + Sync + std::fmt::Debug {
     /// When the sequence or column doesn't exist (any more) or has run out
     /// of values.
     fn take(&self, name: &[String], count: u64) -> SfResult<Handed>;
+
+    /// Puts back what `taken` took, unless others took from the same name
+    /// since. A source that can't keeps the values taken.
+    ///
+    /// # Errors
+    /// When the sequence or column can't be written.
+    fn give_back(&self, _taken: &Taken) -> SfResult<()> {
+        Ok(())
+    }
 }
 
 /// The values that one [`Sequences::take`] handed out.
@@ -60,6 +70,9 @@ pub struct Handed {
     /// The stored next value and end of the set-aside block before, which only
     /// the service reads, to give the values back.
     pub before: (Option<i64>, Option<i64>),
+    /// The source's number for this take, and for the one from the same name
+    /// before it.
+    pub turns: (u64, Option<u64>),
 }
 
 /// One [`Sequences::take`] of a statement.
@@ -76,20 +89,49 @@ pub struct Taken {
 /// The values that a statement takes, in the order in which it takes them, for
 /// one that gives them back when it fails.
 #[derive(Debug, Clone, Default)]
-pub struct Numbers(Arc<Mutex<Vec<Taken>>>);
+pub struct Numbers {
+    taken: Arc<Mutex<Vec<Taken>>>,
+    kept: Arc<AtomicBool>,
+}
 
 impl Numbers {
-    /// What was taken, the newest first.
-    #[must_use]
-    pub fn newest_first(&self) -> Vec<Taken> {
-        let taken = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+    /// Says that rows with the values are written: they stay taken, whatever
+    /// the statement does next.
+    pub fn keep(&self) {
+        self.kept.store(true, Ordering::SeqCst);
+    }
+
+    /// What can be given back, the newest take first: nothing once rows are
+    /// written.
+    fn to_give_back(&self) -> Vec<Taken> {
+        if self.kept.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
+        let taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
         taken.iter().rev().cloned().collect()
+    }
+}
+
+impl crate::Engine {
+    /// Gives back what a statement that failed took into `numbers`.
+    ///
+    /// # Errors
+    /// The first error of the source, after all takes were tried.
+    pub fn give_back(&self, numbers: &Numbers) -> SfResult<()> {
+        let Some(source) = self.sequences() else {
+            return Ok(());
+        };
+        let mut failed = Ok(());
+        for taken in numbers.to_give_back() {
+            failed = failed.and(source.give_back(&taken));
+        }
+        failed
     }
 }
 
 impl PartialEq for Numbers {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.taken, &other.taken)
     }
 }
 
@@ -172,7 +214,7 @@ impl ScalarUDFImpl for NextVal {
         let mut log = self
             .numbers
             .as_ref()
-            .map(|n| n.0.lock().unwrap_or_else(PoisonError::into_inner));
+            .map(|n| n.taken.lock().unwrap_or_else(PoisonError::into_inner));
         let handed = self
             .source
             .take(&name, rows)
@@ -215,6 +257,8 @@ mod tests {
     #[derive(Debug, Default)]
     struct OneSequence(Mutex<i64>);
 
+    use super::Handed;
+
     impl Sequences for OneSequence {
         fn take(&self, name: &[String], count: u64) -> SfResult<Handed> {
             if name[2] != "SEQ" {
@@ -227,6 +271,7 @@ mod tests {
                 first,
                 increment: 5,
                 before: (None, None),
+                turns: (0, None),
             })
         }
     }

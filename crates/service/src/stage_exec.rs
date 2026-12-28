@@ -2853,6 +2853,26 @@ impl CatalogExec<'_> {
         Ok(picked)
     }
 
+    /// [`Self::copy`], which takes no numbers of sequences if it fails.
+    fn copy_taking_nothing_if_it_fails(
+        &mut self,
+        copy: &CopyInto,
+        user: &str,
+        stages: &StageStore,
+    ) -> SfResult<Output> {
+        let numbers = Numbers::default();
+        self.numbers = Some(numbers.clone());
+        let copied = self.copy(copy, user, stages, false);
+        self.numbers = None;
+        if copied.is_err()
+            && let Err(error) = self.engine.give_back(&numbers)
+        {
+            // The COPY's own error is what the client gets.
+            tracing::warn!(%error, "sequence values of a failed COPY stay taken");
+        }
+        copied
+    }
+
     /// `COPY INTO <table>`. `in_formats`: the session's formats are already
     /// those of the file format.
     fn copy(
@@ -3590,15 +3610,7 @@ pub(crate) fn run(
         (Compiled::CopyInto(mut copy), Mode::Execute) => {
             refuse_bound_format(&copy.options)?;
             copy.options = bound(std::mem::take(&mut copy.options), exec.binds)?;
-            // A COPY that fails takes no numbers of sequences.
-            let numbers = Numbers::default();
-            exec.numbers = Some(numbers.clone());
-            let copied = exec.copy(&copy, user, stages, false);
-            exec.numbers = None;
-            if copied.is_err() {
-                exec.give_back(&numbers)?;
-            }
-            copied?
+            exec.copy_taking_nothing_if_it_fails(&copy, user, stages)?
         }
         // Describing a COPY must not load anything, and its columns depend
         // on whether it finds files.

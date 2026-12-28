@@ -316,9 +316,12 @@ pub fn hand_out(
         first: next(&sequence)?,
         increment: increment(&sequence)?,
     };
-    let stored = |name| match sequence.properties.contains_key(name) {
-        true => integer(&sequence.properties, name),
-        false => Ok(None),
+    let stored = |name| {
+        if sequence.properties.contains_key(name) {
+            integer(&sequence.properties, name)
+        } else {
+            Ok(None)
+        }
     };
     let before = Before {
         next: stored(NEXT)?,
@@ -675,6 +678,21 @@ mod tests {
         };
         store.create_object(sequence, CreateMode::Fail).unwrap();
         store
+    }
+
+    #[test]
+    fn a_block_goes_back_only_where_it_left_the_sequence() {
+        let store = store_with("SEQ", &[]);
+        let take = || hand_out(&store, &key("SEQ"), 10).unwrap().unwrap();
+        let back = |(block, before)| give_back(&store, &key("SEQ"), block, 10, before).unwrap();
+        let next = || next_values(&store, &key("SEQ"), 0).unwrap().unwrap().first;
+        let first = take();
+        let second = take();
+        back(first);
+        assert_eq!(next(), 21);
+        back(second);
+        back(first);
+        assert_eq!(next(), 1);
     }
 
     #[test]
