@@ -268,3 +268,24 @@ fn binary_literals() {
     }
     insta::assert_snapshot!(seen);
 }
+
+/// The bytes are stored as written whatever the output format is, as Snowflake
+/// does (recorded 2026-12-28). The engine's way for a `VALUES` list did not
+/// (#1230).
+#[test]
+fn binary_literals_with_base64_output() {
+    let session = Session::new();
+    session.answer("create table t (c binary)");
+    session.answer("alter session set binary_output_format = 'BASE64'");
+    for cells in ["(X'41')", "(X'000000'), (NULL)"] {
+        session.answer("truncate table t");
+        session.answer(&format!("insert into t values {cells}"));
+        let stored = session.answer("select hex_encode(c) from t where c is not null");
+        let expected = if cells.contains("41") {
+            "\"41\""
+        } else {
+            "\"000000\""
+        };
+        assert_eq!(stored, expected, "{cells}");
+    }
+}
