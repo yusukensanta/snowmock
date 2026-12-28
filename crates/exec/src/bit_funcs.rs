@@ -13,7 +13,7 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, Decimal128Array, Float64Array};
+use arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, Float64Array};
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, Field, FieldRef, Float64Type};
 use datafusion::common::cast::as_primitive_array;
@@ -69,6 +69,25 @@ fn failed(error: SfError) -> DataFusionError {
     DataFusionError::External(Box::new(error))
 }
 
+/// The first number that a `NUMBER(18,0)` does not hold.
+const LIMIT: u128 = 1_000_000_000_000_000_000;
+
+#[allow(clippy::cast_precision_loss)] // Snowflake prints six digits.
+fn too_large(value: i128) -> DataFusionError {
+    let message = format!(
+        "Number out of representable range: type FIXED[SB8](18,0){{not null}}, value {}",
+        crate::arith::general(value as f64)
+    );
+    failed(SfError::new("100046", "22003", message))
+}
+
+/// A string as a `FLOAT`.
+fn float(text: &str) -> Result<f64> {
+    text.trim()
+        .parse()
+        .map_err(|_| failed(crate::cast::numeric_not_recognized(text)))
+}
+
 /// The bit of `value` at `index`, the lowest being 0.
 fn bit(value: i128, index: i128) -> Result<i128> {
     if !(0..128).contains(&index) {
@@ -104,14 +123,21 @@ impl Function {
         let (value, other) = if self.op == Op::ValX { (1, 0) } else { (0, 1) };
         let other = call.args[other].to_array(rows)?;
         let other = other.logical_nulls();
+        let valid = |row| other.as_ref().is_none_or(|n| n.is_valid(row));
         let value = call.args[value].to_array(rows)?;
-        let value = cast(&value, &DataType::Float64)?;
-        let value = as_primitive_array::<Float64Type>(&value)?;
-        let out: Float64Array = value
-            .iter()
-            .enumerate()
-            .map(|(row, v)| v.filter(|_| other.as_ref().is_none_or(|n| n.is_valid(row))))
-            .collect();
+        let out: Float64Array = if value.data_type().is_string() {
+            // Only a value that is kept is read.
+            let texts = cast(&value, &DataType::Utf8)?;
+            let texts = texts.as_string::<i32>().iter().enumerate();
+            texts
+                .map(|(row, text)| text.filter(|_| valid(row)).map(float).transpose())
+                .collect::<Result<_>>()?
+        } else {
+            let value = cast(&value, &DataType::Float64)?;
+            let value = as_primitive_array::<Float64Type>(&value)?.iter();
+            let kept = value.enumerate().map(|(row, v)| v.filter(|_| valid(row)));
+            kept.collect()
+        };
         Ok(Arc::new(out))
     }
 
@@ -120,7 +146,15 @@ impl Function {
             return datafusion::common::internal_err!("{} gives a number", self.name);
         };
         let read = |at: usize| wholes(&call.args[at].to_array(rows)?);
-        let first = read(0)?.into_iter();
+        let first = read(0)?;
+        // A FLOAT, a VARIANT or a string from a column is a NUMBER(18,0).
+        let inexact = call.args[0].data_type().is_floating()
+            || matches!(&call.args[0], ColumnarValue::Array(a) if a.data_type().is_string());
+        let mut values = first.iter().flatten();
+        if let Some(value) = values.find(|v| inexact && v.unsigned_abs() >= LIMIT) {
+            return Err(too_large(*value));
+        }
+        let first = first.into_iter();
         let out: Vec<Option<i128>> = match self.op {
             Op::GetBit => first
                 .zip(read(1)?)
@@ -171,7 +205,14 @@ impl ScalarUDFImpl for Function {
             let ty = value.data_type();
             if !(is_number(ty) || ty.is_integer()) {
                 // Snowflake's message holds its own rewrite of the call.
-                let ty = crate::sf_type_of(ty).map_or_else(|_| ty.to_string(), |t| t.to_string());
+                let ty = match ty {
+                    // A semi-structured value, whose field names its type.
+                    DataType::Struct(fields) => {
+                        fields.first().map(|f| f.name().to_ascii_uppercase())
+                    }
+                    ty => crate::sf_type_of(ty).ok().map(|t| t.to_string()),
+                };
+                let ty = ty.unwrap_or_default();
                 let message = format!(
                     "SQL compilation error:\ninvalid type [{ty}] for parameter 'TO_DOUBLE'"
                 );
@@ -190,8 +231,13 @@ impl ScalarUDFImpl for Function {
                 .map(|(field, constant)| counted(field.data_type(), *constant, false))
                 .max()
                 .unwrap_or(0);
+            let first = args.arg_fields[0].data_type();
+            let constant = args.scalar_arguments.first().copied().flatten();
+            // What is read as a NUMBER(18,0) can have as many digits.
+            let inexact = first.is_floating() || (first.is_string() && constant.is_none());
             let precision = match self.op {
                 Op::Position => 5,
+                Op::Bucket if inexact => 18,
                 _ => longest.clamp(2, 38),
             };
             DataType::Decimal128(precision, 0)
@@ -268,6 +314,39 @@ mod tests {
         ] {
             let error = query(sql).unwrap_err();
             assert!(error.contains(code), "{sql}: {error}");
+        }
+    }
+
+    /// Recorded on Snowflake 2026-12-28.
+    #[test]
+    fn a_string_that_is_kept_has_to_be_a_number() {
+        for sql in [
+            "select regr_valx(1, 'abc')",
+            "select regr_valy('abc', 1)",
+            "select regr_valx(1, '')",
+        ] {
+            let error = query(sql).unwrap_err();
+            assert!(error.contains("100038"), "{sql}: {error}");
+        }
+        let sql = "select regr_valx(null, 'abc'), regr_valx(1, ' 7 ')";
+        let expected = vec![vec![Value::Null, Value::Float(7.0)]];
+        assert_eq!(query(sql), Ok(expected));
+    }
+
+    /// Recorded on Snowflake 2026-12-28.
+    #[test]
+    fn a_float_is_read_as_eighteen_digits() {
+        let sql = "select bitmap_bucket_number(f) from (values (1e17::double)) t(f)";
+        assert_eq!(query(sql), Ok(vec![vec![number(3_051_757_812_500)]]));
+        for sql in [
+            "select bitmap_bucket_number(1e20::double)",
+            "select getbit(1e20::double, 1)",
+        ] {
+            let error = query(sql).unwrap_err();
+            assert!(
+                error.contains("100046") && error.contains("value 1e+20"),
+                "{sql}: {error}"
+            );
         }
     }
 
