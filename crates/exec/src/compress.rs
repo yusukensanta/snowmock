@@ -24,6 +24,14 @@ use crate::typing::IsBytes as _;
 /// The most bytes that a value can have once it is decompressed.
 const MOST: u64 = 134_217_728;
 
+/// The most bytes that the values of one batch of rows can have together.
+const MOST_IN_BATCH: usize = i32::MAX as usize;
+
+fn too_much() -> DataFusionError {
+    let what = "a batch of rows with more than 2 GiB of values";
+    DataFusionError::External(Box::new(SfError::not_supported(what)))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Op {
     Compress,
@@ -249,14 +257,18 @@ impl ScalarUDFImpl for Function {
         args::result(&call.args, call.number_rows, |rows| {
             let data = bytes(&call.args[0].to_array(rows)?)?;
             let method = Texts::new(&call.args[1])?;
-            let out = data
-                .into_iter()
-                .enumerate()
-                .map(|(row, data)| match (data, method.get(row)) {
-                    (Some(data), Some(method)) => self.apply(method, &data).map(Some),
-                    _ => Ok(None),
-                })
-                .collect::<Result<Vec<Option<Vec<u8>>>>>()?;
+            // What a column can hold, which each row adds to.
+            let mut left = MOST_IN_BATCH;
+            let mut out = Vec::with_capacity(rows);
+            for (row, data) in data.into_iter().enumerate() {
+                let value = match (data, method.get(row)) {
+                    (Some(data), Some(method)) => Some(self.apply(method, &data)?),
+                    _ => None,
+                };
+                let length = value.as_ref().map_or(0, Vec::len);
+                left = left.checked_sub(length).ok_or_else(too_much)?;
+                out.push(value);
+            }
             if self.op != Op::Text {
                 let out: BinaryArray = out.iter().map(Option::as_deref).collect();
                 return Ok(Arc::new(out) as ArrayRef);
@@ -355,6 +367,17 @@ mod tests {
         );
         assert_eq!(hex("zlib", ""), "789C030000000001");
         assert!(hex("bz2(1)", "abc").starts_with("425A6831"));
+    }
+
+    /// Recorded on Snowflake 2026-12-28.
+    #[test]
+    fn a_variant_is_read_as_its_string() {
+        let engine = crate::Engine::new(snowmock_storage::PartitionStore::in_memory());
+        let at = snowmock_core::Timestamp::from_micros(0);
+        let sql = "select decompress_string(compress(parse_json('\"abc\"'), \
+                   to_variant('zlib')), 'zlib')";
+        let rows = engine.query(sql, vec![], at).unwrap().rows;
+        assert_eq!(rows[0][0], snowmock_core::Value::Text("abc".into()));
     }
 
     #[test]
