@@ -420,3 +420,78 @@ syntax error line 1 at position 84 unexpected 'group'.
 > select id from ~t as t start with id = 1
 ERR 1003 42000 SQL compilation error:
 syntax error line 1 at position 39 unexpected '<EOF>'.
+
+> select id, connect_by_root lv.level as r from ~lw as lv start with id = 1 connect by parent = prior id
+[{"ID":1,"R":1},{"ID":2,"R":2}]
+
+> select id, connect_by_root level from ~t as t start with id = 2 connect by parent = prior id
+[{"CONNECT_BY_ROOT LEVEL":1,"ID":2},{"CONNECT_BY_ROOT LEVEL":2,"ID":4},{"CONNECT_BY_ROOT LEVEL":2,"ID":6}]
+
+> select id, connect_by_root t.level from ~t as t start with id = 2 connect by parent = prior id
+[{"CONNECT_BY_ROOT T.LEVEL":1,"ID":2},{"CONNECT_BY_ROOT T.LEVEL":2,"ID":4},{"CONNECT_BY_ROOT T.LEVEL":2,"ID":6}]
+
+> select id, sys_connect_by_path(lv.level, '/') p from ~lw as lv start with id = 1 connect by parent = prior id
+[{"ID":1,"P":"/99"},{"ID":2,"P":"/99/98"}]
+
+> select id, sys_connect_by_path(level, '/') p from ~lw as lv start with id = 1 connect by parent = prior id
+[{"ID":1,"P":"/99"},{"ID":2,"P":"/99/98"}]
+
+> select id, sys_connect_by_path(level, '/') p from ~t as t start with id = 1 connect by parent = prior id
+ERR 904 42000 SQL compilation error: error line 1 at position 31
+invalid identifier 'LEVEL'
+
+> select id, sys_connect_by_path(t.level, '/') p from ~t as t start with id = 1 connect by parent = prior id
+ERR 904 42000 SQL compilation error: error line 1 at position 31
+invalid identifier 'T.LEVEL'
+
+> select max(connect_by_root id) m from ~t as t start with id = 1 connect by parent = prior id
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 27 unexpected 'id'.
+syntax error line 1 at position 27 unexpected 'id'.
+
+> select max(id) a, min(id) a from ~t as t start with id = 1 connect by parent = prior id
+[{"A":1,"A":6}]
+
+> select listagg(name, ',') within group (order by id) a, listagg(name, '-') within group (order by id) a from ~t as t start with id = 1 connect by parent = prior id
+[{"A":"root,a,b,c,d,e","A":"root-a-b-c-d-e"}]
+
+> select distinct top 1 level from ~t as t start with id = 1 connect by parent = prior id order by level
+[{"LEVEL":1},{"LEVEL":2},{"LEVEL":3}]
+
+> select id from ~lw as lv where lv.level = 98 start with id = 1 connect by parent = prior id
+[{"ID":2}]
+
+> select id from ~lw as lv where level = 98 start with id = 1 connect by parent = prior id
+[{"ID":2}]
+snowmock: ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'LEVEL'
+
+> select id from ~t as t where t.level = 2 start with id = 1 connect by parent = prior id
+ERR 904 42000 SQL compilation error: error line 1 at position 28
+invalid identifier 'T.LEVEL'
+
+> select id from ~t as t start with id = 1 connect by parent = prior id order siblings by name
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 75 unexpected 'siblings'.
+
+> select id, connect_by_isleaf from ~t as t start with id = 1 connect by parent = prior id
+ERR 904 42000 SQL compilation error: error line 1 at position 11
+invalid identifier 'CONNECT_BY_ISLEAF'
+
+> select id, connect_by_iscycle from ~t as t start with id = 1 connect by parent = prior id
+ERR 904 42000 SQL compilation error: error line 1 at position 11
+invalid identifier 'CONNECT_BY_ISCYCLE'
+
+> select id, count(*) c from ~t as t start with id = 1 connect by parent = prior id
+[{"C":6}]
+snowmock: ERR 979 42601 SQL compilation error:
+[T.ID] is not a valid group by expression
+
+> select id from ~t as t start with id = 1 connect by nocycle parent = prior id union all select 1
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 59 unexpected 'parent'.
+snowmock: ERR SNOWMOCK-0001
+
+> select * replace (max(id) as id) from ~t as t start with id = 1 connect by parent = prior id
+ERR 979 42601 SQL compilation error:
+[T.PARENT] is not a valid group by expression

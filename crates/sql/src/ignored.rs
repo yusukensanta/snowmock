@@ -468,6 +468,10 @@ mod tests {
                 "select count(*) from t changes(information => default) at(offset => -1)",
                 "CHANGES",
             ),
+            (
+                "select id from t start with id = 1 connect by id = prior id union all select 1",
+                "CONNECT BY",
+            ),
             ("select id from t for share", "FOR SHARE"),
             (
                 "select count(*) from t x global join u on x.id = u.id",

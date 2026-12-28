@@ -28,7 +28,7 @@ use sqlparser::ast::{
     WildcardAdditionalOptions, With,
 };
 
-use crate::aliases::is_aggregate;
+use crate::aliases::{Kind, is_aggregate};
 use crate::limits;
 use crate::query::{call, canon_ident};
 use crate::source::{Source, computed_name};
@@ -42,6 +42,9 @@ const LEVEL: &str = "LEVEL";
 /// column has in its name, keeps them apart from the table's.
 const LEVEL_COLUMN: &str = "\u{1d}LEVEL";
 const PATH_COLUMN: &str = "\u{1d}PATH";
+/// Its name when the SELECT list has an aggregate: the names of its columns may
+/// repeat then, which `unnamed.rs` checks once the columns are known.
+const AGGREGATED: &str = "__SNOWMOCK_HIERARCHY_AGGREGATED";
 /// The names of the recursion and of the rows before, in its step.
 pub(crate) const RECURSION: &str = "__SNOWMOCK_HIERARCHY";
 const PARENT: &str = "__SNOWMOCK_PRIOR";
@@ -387,10 +390,8 @@ fn condition(exprs: &[Expr], table: &str) -> SfResult<Condition> {
             None => expr,
         });
     }
-    match join {
-        Some(join) if !keys.is_empty() => Ok(Condition { join, keys, child }),
-        _ => Err(no_prior()),
-    }
+    let join = join.ok_or_else(no_prior)?;
+    Ok(Condition { join, keys, child })
 }
 
 /// What the SELECT list reads of a row's ancestors.
@@ -427,9 +428,20 @@ impl Carried {
     /// Puts the recursion's columns in the place of `LEVEL`, `CONNECT_BY_ROOT`
     /// and `SYS_CONNECT_BY_PATH` in `expr`.
     fn replace(&mut self, expr: &mut Expr, table: &str) -> SfResult<()> {
+        // The value of a path reads the table's columns only, so it is taken
+        // out before a `LEVEL` in it is replaced (recorded 2026-12-28).
+        self.replace_with(expr, Self::path)?;
+        self.replace_with(expr, |carried, e| carried.replacement(e, table))
+    }
+
+    fn replace_with(
+        &mut self,
+        expr: &mut Expr,
+        replacement: impl Fn(&mut Self, &Expr) -> SfResult<Option<String>>,
+    ) -> SfResult<()> {
         let mut failed = None;
         let _ = crate::walk::visit_expressions_mut(expr, |e| {
-            match self.replacement(e, table) {
+            match replacement(self, e) {
                 Ok(Some(column)) => *e = Expr::Identifier(quoted(&column)),
                 Ok(None) => {}
                 Err(error) => {
@@ -442,6 +454,19 @@ impl Carried {
         failed.map_or(Ok(()), Err)
     }
 
+    fn path(&mut self, expr: &Expr) -> SfResult<Option<String>> {
+        let Expr::Function(function) = expr else {
+            return Ok(None);
+        };
+        if !is_path(function) {
+            return Ok(None);
+        }
+        let (value, separator) = path_arguments(function)
+            .ok_or_else(|| unsupported("with these arguments of SYS_CONNECT_BY_PATH"))?;
+        self.paths.push((value, separator));
+        Ok(Some(path_column(self.paths.len() - 1)))
+    }
+
     fn replacement(&mut self, expr: &Expr, table: &str) -> SfResult<Option<String>> {
         match expr {
             Expr::Identifier(id) if canonical(id) == LEVEL => Ok(Some(LEVEL_COLUMN.to_string())),
@@ -449,16 +474,15 @@ impl Carried {
             Expr::Prefixed { prefix, value }
                 if prefix.value.eq_ignore_ascii_case("CONNECT_BY_ROOT") =>
             {
+                // The row's own level, not the root's (recorded 2026-12-28).
+                // The value inside has been replaced by now.
+                if is_level_column(value) {
+                    return Ok(Some(LEVEL_COLUMN.to_string()));
+                }
                 let column = own_column(value, table)
                     .ok_or_else(|| unsupported("with CONNECT_BY_ROOT of no column"))?;
                 self.roots.push(column);
                 Ok(Some(root_column(self.roots.len() - 1)))
-            }
-            Expr::Function(function) if is_path(function) => {
-                let (value, separator) = path_arguments(function)
-                    .ok_or_else(|| unsupported("with these arguments of SYS_CONNECT_BY_PATH"))?;
-                self.paths.push((value, separator));
-                Ok(Some(path_column(self.paths.len() - 1)))
             }
             _ => Ok(None),
         }
@@ -488,6 +512,14 @@ fn path_arguments(function: &Function) -> Option<(Expr, Expr)> {
     let constant = matches!(separator, Expr::Value(v)
         if matches!(v.value, Value::SingleQuotedString(_)));
     constant.then(|| (value.clone(), separator.clone()))
+}
+
+fn is_level_column(expr: &Expr) -> bool {
+    match expr {
+        Expr::Identifier(id) => id.value == LEVEL_COLUMN,
+        Expr::Nested(inner) => is_level_column(inner),
+        _ => false,
+    }
 }
 
 /// Whether `expr` is `t.LEVEL` of the hierarchy's table: the row's level, also
@@ -587,71 +619,47 @@ fn has_prior<T: VisitMut + Clone>(tree: &T) -> bool {
     .is_break()
 }
 
-/// The calls in one tree that have a meaning of their own here, without those
-/// of the queries inside it.
-#[derive(Default)]
-struct Calls {
-    queries: usize,
-    aggregate: bool,
-    window: bool,
-    path: bool,
+/// The aggregate and window functions of `item`, outside the queries in it.
+fn functions(item: &SelectItem) -> Kind {
+    let mut kind = Kind::default();
+    let _ = crate::walk::Visit::visit(item, &mut kind);
+    kind
 }
 
-impl sqlparser::ast::Visitor for Calls {
-    type Break = ();
-
-    fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
-        self.queries += 1;
-        ControlFlow::Continue(())
-    }
-
-    fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
-        self.queries -= 1;
-        ControlFlow::Continue(())
-    }
-
-    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
-        if let Expr::Function(function) = expr
-            && self.queries == 0
-        {
-            self.window |= function.over.is_some();
-            self.aggregate |= function.over.is_none() && is_aggregate(function);
-            self.path |= is_path(function);
-        }
-        ControlFlow::Continue(())
-    }
-}
-
-fn calls(item: &SelectItem) -> Calls {
-    let mut calls = Calls::default();
-    let _ = crate::walk::Visit::visit(item, &mut calls);
-    calls
-}
-
-/// Whether an aggregate function is in the SELECT list, outside the queries in it.
-pub(crate) fn aggregates(items: &[SelectItem]) -> bool {
-    items.iter().any(|item| calls(item).aggregate)
+/// Whether `expr` calls `SYS_CONNECT_BY_PATH` anywhere.
+fn has_path(expr: &Expr) -> bool {
+    let mut expr = expr.clone();
+    crate::walk::visit_expressions_mut(&mut expr, |e| match e {
+        Expr::Function(function) if is_path(function) => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    })
+    .is_break()
 }
 
 /// Refuses what Snowflake refuses of window and aggregate functions in the
-/// SELECT list (recorded 2026-12-28). An aggregate stands alone in its item.
-fn check_calls(items: &[SelectItem], table: &Table, child: Option<&Ident>) -> SfResult<()> {
-    let found: Vec<Calls> = items.iter().map(calls).collect();
-    if found.iter().any(|calls| calls.window) {
+/// SELECT list (recorded 2026-12-28), where an aggregate stands alone in its
+/// item. Returns whether there is an aggregate.
+fn check_calls(items: &[SelectItem], table: &Table, child: Option<&Ident>) -> SfResult<bool> {
+    let found: Vec<Kind> = items.iter().map(functions).collect();
+    if found.iter().any(|kind| kind.window) {
         return Err(SfError::new(
             "001123",
             "42601",
             "SQL compilation error:\nWindow functions are not allowed in a CTEs recursive term.",
         ));
     }
-    for (item, calls) in items.iter().zip(&found) {
-        if !calls.aggregate {
+    for (item, kind) in items.iter().zip(&found) {
+        if !kind.aggregate {
             continue;
         }
-        let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) = item else {
-            continue;
+        let call = match item {
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                Some(expr).filter(|expr| is_aggregate_call(expr))
+            }
+            // In a `REPLACE`.
+            _ => None,
         };
-        if !is_aggregate_call(expr) {
+        let Some(call) = call else {
             let of = if table.alias == SUBQUERY {
                 "\"values\""
             } else {
@@ -665,15 +673,15 @@ fn check_calls(items: &[SelectItem], table: &Table, child: Option<&Ident>) -> Sf
                     "SQL compilation error:\n[{of}.{column}] is not a valid group by expression"
                 ),
             ));
-        }
-        if calls.path {
+        };
+        if has_path(call) {
             return Err(crate::functions::unknown_function("SYS_CONNECT_BY_PATH"));
         }
-        if reads_qualified_level(expr, &table.alias) {
+        if reads_qualified_level(call, &table.alias) {
             return Err(invalid(&format!("{}.{LEVEL}", table.alias)));
         }
     }
-    Ok(())
+    Ok(found.iter().any(|kind| kind.aggregate))
 }
 
 fn is_aggregate_call(expr: &Expr) -> bool {
@@ -716,7 +724,7 @@ fn item(
     }
     // An aggregate reads the table's columns only, so `LEVEL` in it is one of
     // them, or unknown (recorded 2026-12-28).
-    if calls(&item).aggregate {
+    if functions(&item).aggregate {
         return Ok(item);
     }
     let hierarchy = reads_hierarchy(&item) || reads_qualified_level(&item, table);
@@ -728,7 +736,9 @@ fn item(
         SelectItem::UnnamedExpr(expr) if hierarchy => {
             // `CONNECT_BY_ROOT c` is named `C`, anything else by its text.
             let name = match &*expr {
-                Expr::Prefixed { value, .. } => own_column(value, table).map(|c| canonical(&c)),
+                Expr::Prefixed { value, .. } if !is_qualified_level(value, table) => {
+                    own_column(value, table).map(|c| canonical(&c))
+                }
                 Expr::Identifier(_) => Some(LEVEL.to_string()),
                 _ => None,
             };
@@ -831,7 +841,7 @@ fn part(
 }
 
 /// `join` of the step: the rows before with the table's.
-fn joined(source: TableFactor, condition: Expr) -> SfResult<TableWithJoins> {
+fn joined(name: &str, source: TableFactor, condition: Expr) -> SfResult<TableWithJoins> {
     let mut statements = limits::parse("SELECT 1 FROM a JOIN b ON true")?;
     let Some(Statement::Query(query)) = statements.pop() else {
         return Err(SfError::internal("no SELECT"));
@@ -843,7 +853,7 @@ fn joined(source: TableFactor, condition: Expr) -> SfResult<TableWithJoins> {
         .from
         .pop()
         .ok_or_else(|| SfError::internal("no FROM"))?;
-    from.relation = named(RECURSION, PARENT)?;
+    from.relation = named(name, PARENT)?;
     let join = from
         .joins
         .first_mut()
@@ -1004,6 +1014,7 @@ fn clauses(select: &Select, table: &Table) -> SfResult<(Option<Expr>, Condition)
 
 /// The query of the recursion, made like `query`, which has its own clauses.
 fn recursion(
+    name: &str,
     query: &Query,
     table: &Table,
     start: Option<Expr>,
@@ -1021,7 +1032,7 @@ fn recursion(
     )?;
     let step = part(
         columns(table, &condition.keys, carried, false),
-        joined(source, condition.join)?,
+        joined(name, source, condition.join)?,
         None,
     )?;
     let mut recursion = query.clone();
@@ -1067,7 +1078,11 @@ fn hierarchy(query: &mut Query, number: usize, source: Option<&Source>) -> SfRes
     if start.iter().chain(&select.selection).any(reads_hierarchy) {
         return Err(unsupported("with a hierarchy function in a condition"));
     }
-    check_calls(&select.projection, &table, condition.child.as_ref())?;
+    let name = if check_calls(&select.projection, &table, condition.child.as_ref())? {
+        AGGREGATED
+    } else {
+        RECURSION
+    };
     // The names of items without one are their texts as written.
     let texts = source.and_then(|source| source.items(&select));
     let mut carried = Carried::default();
@@ -1083,7 +1098,7 @@ fn hierarchy(query: &mut Query, number: usize, source: Option<&Source>) -> SfRes
     check_order(query, &items)?;
     exclude(&mut items, &carried);
 
-    let recursion = recursion(query, &table, start, condition, &carried)?;
+    let recursion = recursion(name, query, &table, start, condition, &carried)?;
     let mut body = select;
     body.projection = items;
     body.connect_by = Vec::new();
@@ -1091,10 +1106,10 @@ fn hierarchy(query: &mut Query, number: usize, source: Option<&Source>) -> SfRes
     body.top = None;
     body.top_before_distinct = false;
     body.from = vec![TableWithJoins {
-        relation: named(RECURSION, &table.alias)?,
+        relation: named(name, &table.alias)?,
         joins: Vec::new(),
     }];
-    let ctes = [read_once(factor)?, cte(RECURSION, recursion)];
+    let ctes = [read_once(factor)?, cte(name, recursion)];
     *query.body = SetExpr::Select(body);
     match &mut query.with {
         Some(with) => {

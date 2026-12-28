@@ -290,7 +290,7 @@ impl Hide<'_> {
 
     /// The name that two columns of a query with `CONNECT BY` have, which
     /// Snowflake refuses there unless the list has an aggregate (recorded
-    /// 2026-12-28). `connect_by.rs` has made it a query over the recursion.
+    /// 2026-12-28), when the recursion has another name. `connect_by.rs` has made it a query over the recursion.
     fn repeat_over_hierarchy(&self, body: &SetExpr) -> Option<String> {
         let SetExpr::Select(select) = body else {
             return None;
@@ -301,10 +301,7 @@ impl Hide<'_> {
         let TableFactor::Table { name, .. } = relation else {
             return None;
         };
-        if !joins.is_empty()
-            || parts(name) != [crate::connect_by::RECURSION]
-            || crate::connect_by::aggregates(&select.projection)
-        {
+        if !joins.is_empty() || parts(name) != [crate::connect_by::RECURSION] {
             return None;
         }
         let mut seen = BTreeSet::new();
