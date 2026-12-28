@@ -2365,7 +2365,7 @@ impl<'a> Run<'a> {
         }
         let out = self
             .service
-            .run_in(self.session, inner, binds, None, Mode::Execute)
+            .run_in(self.session, None, inner, binds, None, Mode::Execute)
             .map_err(|failed| failed.error);
         // DDL ends one too, also if it fails, and without autocommit the next statement
         // opens another.

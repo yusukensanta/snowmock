@@ -1328,6 +1328,8 @@ impl CatalogExec<'_> {
         // Not while the query runs, which can take values of a sequence. No
         // other DDL may write back what it has read of the replaced table.
         let _alone = sequence::hold();
+        // Something else can have taken the name in between.
+        self.check_no_view(kind, [&full[0], &full[1], &full[2]])?;
         self.define(&mut table, constraints)?;
         // When another session made the table in between, nothing changes.
         let created = self.store.create_filled_table(table, mode, parts)?;
