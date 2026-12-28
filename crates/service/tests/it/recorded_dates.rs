@@ -786,7 +786,7 @@ fn a_negative_interval_offset() {
         "SELECT COUNT(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '-1 day' PRECEDING AND \
          CURRENT ROW) FROM t",
     )
-    .expect("refused");
+    .unwrap();
     assert_eq!(
         (error.code.as_str(), error.sqlstate.as_str()),
         ("010055", "42601")
@@ -810,7 +810,7 @@ fn a_negative_interval_offset() {
         ] {
             for order in ["", "desc"] {
                 let sql = format!("select count(*) over (order by {key} {order} {frame}) from t");
-                assert_eq!(failed(&sql).expect("refused").code, "010055", "{sql}");
+                assert_eq!(failed(&sql).unwrap().code, "010055", "{sql}");
             }
         }
     }
@@ -822,7 +822,7 @@ fn a_negative_interval_offset() {
         "create view v as select count(*) over (order by ts range between interval '-1 day' \
          preceding and current row) c from t",
     );
-    let read = failed("select * from v").expect("refused");
+    let read = failed("select * from v").unwrap();
     assert_eq!(read.code, "002037");
     assert!(
         read.message.contains("Invalid interval frame"),
