@@ -76,6 +76,33 @@ pub struct PartitionInfo {
     pub columns: Vec<ColumnStats>,
 }
 
+/// How the rows of a table are in a partition's file, where they are not as the engine
+/// holds them. It is asked for each partition alone.
+pub trait FileForm: Sync {
+    /// `rows`, those of one partition, as its file has them.
+    ///
+    /// # Errors
+    /// When the file can't hold them.
+    fn stored(&self, rows: &RecordBatch) -> SfResult<RecordBatch>;
+
+    /// Row `at` of a column of the file as the text of a bound, if it has another text
+    /// than Arrow's.
+    fn bound(&self, column: &ArrayRef, at: usize) -> Option<String>;
+}
+
+/// Rows that a file has as they are.
+struct AsTheyAre;
+
+impl FileForm for AsTheyAre {
+    fn stored(&self, rows: &RecordBatch) -> SfResult<RecordBatch> {
+        Ok(rows.clone())
+    }
+
+    fn bound(&self, _column: &ArrayRef, _at: usize) -> Option<String> {
+        None
+    }
+}
+
 /// Micro-partitions in an object store.
 #[derive(Debug, Clone)]
 pub struct PartitionStore {
@@ -141,17 +168,30 @@ impl PartitionStore {
     /// # Errors
     /// When encoding or the object store fails.
     pub async fn write(&self, batch: &RecordBatch) -> SfResult<Vec<PartitionInfo>> {
+        self.write_as(batch, &AsTheyAre).await
+    }
+
+    /// [`Self::write`] with the rows of each partition as `form` has them.
+    ///
+    /// # Errors
+    /// When `form`, encoding or the object store fails.
+    pub async fn write_as(
+        &self,
+        batch: &RecordBatch,
+        form: &dyn FileForm,
+    ) -> SfResult<Vec<PartitionInfo>> {
         let mut out = Vec::new();
         let mut offset = 0;
         while offset < batch.num_rows() {
             let len = self.rows_per_partition.min(batch.num_rows() - offset);
-            out.push(self.write_one(&batch.slice(offset, len)).await?);
+            let rows = form.stored(&batch.slice(offset, len))?;
+            out.push(self.write_one(&rows, form).await?);
             offset += len;
         }
         Ok(out)
     }
 
-    async fn write_one(&self, batch: &RecordBatch) -> SfResult<PartitionInfo> {
+    async fn write_one(&self, batch: &RecordBatch, form: &dyn FileForm) -> SfResult<PartitionInfo> {
         let mut buf = Vec::new();
         let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), None)
             .map_err(|e| storage_error("parquet writer", e))?;
@@ -182,7 +222,7 @@ impl PartitionStore {
                         .get(FIELD_ID_KEY)
                         .and_then(|v| v.parse().ok())
                         .unwrap_or(0),
-                    ..column_stats(f.name(), col)
+                    ..column_stats(f.name(), col, form)
                 })
                 .collect(),
         })
@@ -220,13 +260,20 @@ impl PartitionStore {
 /// of its text is not the order of its values. A struct that begins with a
 /// timestamp is a `TIMESTAMP_TZ`: its order is that of this instant, whatever
 /// the offset, so it has the smallest and the largest instant.
-fn column_stats(name: &str, col: &ArrayRef) -> ColumnStats {
+fn column_stats(name: &str, col: &ArrayRef, form: &dyn FileForm) -> ColumnStats {
     use arrow::datatypes::DataType;
 
     let null_count = u64::try_from(col.null_count()).unwrap_or(u64::MAX);
     let whole = col;
     let col = match whole.as_struct_opt().and_then(|s| s.columns().first()) {
-        Some(first) if matches!(first.data_type(), DataType::Timestamp(..)) => first,
+        Some(first)
+            if matches!(
+                first.data_type(),
+                DataType::Timestamp(..) | DataType::FixedSizeBinary(_)
+            ) =>
+        {
+            first
+        }
         _ => whole,
     };
     let ordered = !matches!(col.data_type(), DataType::Struct(_));
@@ -249,6 +296,9 @@ fn column_stats(name: &str, col: &ArrayRef) -> ColumnStats {
             Some((lo, hi))
         });
     let render = |i: usize| {
+        if let Some(text) = form.bound(col, i) {
+            return Some(text);
+        }
         ArrayFormatter::try_new(col.as_ref(), &FormatOptions::default())
             .ok()
             .map(|f| f.value(i).to_string())

@@ -68,7 +68,6 @@ snowmock: 1900-01-01 13:21:00.000 +0521 TIMESTAMP_TZ(9)
 CONVERT_TIMEZONE('UTC', 'Asia/Tokyo', '2024-01-01 14:00:00'::timestamp_ntz(3)) => 2024-01-01 23:00:00.000 TIMESTAMP_NTZ(9)[SB16]
 CONVERT_TIMEZONE('Asia/Tokyo', '2024-01-01 14:00:00'::timestamp_ltz(3)) => 2024-01-02 07:00:00.000 +0900 TIMESTAMP_TZ(9)[SB16]
 CONVERT_TIMEZONE('UTC', 'Asia/Tokyo', '9999-12-31 23:00:00'::timestamp_ntz) => 10000-01-01 08:00:00.000 TIMESTAMP_NTZ(9)[SB16]
-snowmock: ERR SNOWMOCK-0001
 CONVERT_TIMEZONE(source_timezone => 'UTC', target_timezone => 'Asia/Tokyo', source_timestamp_ntz => '2024-01-01 14:00:00'::timestamp_ntz) => ERR 945 42601 SQL compilation error: error line 1 at position 17\nfunction CONVERT_TIMEZONE does not support named arguments
 snowmock: ERR 1003 42000 SQL compilation error:\nsyntax error: sql parser error: Expected: ), found: r at Line: 1, Column: 41
 '2024-01-02 03:04:05.123456789 +0530'::timestamp_tz::timestamp_ntz => 2024-01-02 03:04:05.123 TIMESTAMP_NTZ(9)[SB16]
@@ -119,7 +118,6 @@ CONVERT_TIMEZONE('America/New_York', 'UTC', '2100-07-01 12:00:00'::timestamp_ntz
 '2024-11-03 01:30:00'::timestamp_ntz::timestamp_tz => 2024-11-03 01:30:00.000 -0700 TIMESTAMP_TZ(9)[SB16]
 '1800-01-01 00:00:00'::timestamp_tz => 1800-01-01 00:00:00.000 -0752 TIMESTAMP_TZ(9)[SB16]
 '9999-12-31'::date::timestamp_tz => 9999-12-31 00:00:00.000 -0800 TIMESTAMP_TZ(9)[SB16]
-snowmock: ERR SNOWMOCK-0001
 to_timestamp_tz('2024-07-02 03:04:05') => 2024-07-02 03:04:05.000 -0700 TIMESTAMP_TZ(9)[SB16]
 parse_json('"2024-07-02 03:04:05"')::timestamp_tz => 2024-07-02 03:04:05.000 -0700 TIMESTAMP_TZ(9)[SB16]
 try_to_timestamp_tz('2024-07-02 03:04:05', 'YYYY-MM-DD HH24:MI:SS') => 2024-07-02 03:04:05.000 -0700 TIMESTAMP_TZ(9)[SB16]

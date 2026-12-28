@@ -17,7 +17,7 @@ use datafusion::error::{DataFusionError, Result};
 use snowmock_core::SfError;
 
 use crate::instants::{self, Stamp};
-use crate::ltz::overflow;
+use crate::ltz::{overflow, wide};
 use crate::{as_text, detect};
 
 const DAY: i128 = 86_400_000_000_000;
@@ -68,7 +68,7 @@ pub(crate) fn cast(array: &ArrayRef, to: &DataType, safe: bool) -> Result<ArrayR
         to if to.is_string() => cast_with_options(&as_text::to_text(array)?, to, &options)?,
         // What else the engine makes of a timestamp, it makes of its own.
         to => {
-            let own = instants::to_engine(values.map(Ok), overflow)?;
+            let own = instants::to_engine(values.map(Ok), || wide("in this cast"))?;
             cast_with_options(&own, to, &options)?
         }
     })
@@ -190,11 +190,10 @@ mod tests {
 
     #[test]
     fn what_does_not_convert_fails_or_is_null() {
-        let far: ArrayRef = Arc::new(Date32Array::from(vec![2_932_896]));
+        let far: ArrayRef = Arc::new(Date32Array::from(vec![90_000_001]));
         for (from, error) in [
             (texts(&[Some("x")]), "Timestamp 'x' is not recognized"),
-            (texts(&[Some("9999-12-31")]), "'9999-12-31', outside"),
-            (far, "a timestamp outside"),
+            (far, "a timestamp more than 246,000 years from 1970"),
         ] {
             let found = cast(&from, &ntz_type(), false).unwrap_err().to_string();
             assert!(found.contains(error), "{found}");

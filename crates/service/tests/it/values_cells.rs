@@ -289,7 +289,6 @@ fn an_error_names_the_column_it_is_about() {
 
 #[test]
 fn a_date_past_2262_under_a_format_of_the_session() {
-    // Never the date in another format than the other rows.
     let (svc, token) = session();
     for sql in [
         "create database f",
@@ -300,7 +299,13 @@ fn a_date_past_2262_under_a_format_of_the_session() {
     }
     let sql = "insert into f.public.t values \
                ('2024-01-01 10:00:00'::timestamp_ntz), ('9999-12-31')";
-    assert_eq!(run(&svc, &token, sql), "SNOWMOCK-0001");
+    svc.execute(&token, sql).ok().unwrap();
+    let out = svc
+        .execute(&token, "select s from f.public.t order by s")
+        .ok()
+        .unwrap();
+    let want = ["01.01.2024", "31.12.9999"].map(|day| vec![Value::Text(day.into())]);
+    assert_eq!(out.rows, want);
 }
 
 /// What a branch may have beside its columns, where the columns are marked and

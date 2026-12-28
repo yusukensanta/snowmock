@@ -726,7 +726,14 @@ impl Bind {
 ///   for a `TIMESTAMP_TZ` after a space the minutes east of UTC and 1440.
 fn bound_value(ty: SfType, text: &str) -> SfResult<Value> {
     let refused = || SfError::not_supported(format!("the bind '{text}' of type {ty}"));
-    let nanos = |text: &str| text.parse::<i64>().map(i128::from).map_err(|_| refused());
+    let nanos = |text: &str| {
+        let at = text.parse().map_err(|_| refused())?;
+        if snowmock_exec::is_timestamp(at) {
+            Ok(at)
+        } else {
+            Err(refused())
+        }
+    };
     Ok(match ty {
         SfType::Date => {
             let millis: i64 = text.parse().map_err(|_| refused())?;
@@ -10504,11 +10511,52 @@ mod tests {
             ("TIMESTAMP_TZ", "1714959489123456000"),
             ("TIMESTAMP_TZ", "1 9999"),
             ("TIMESTAMP_NTZ", "2024-01-01"),
+            // No year that there is.
+            ("TIMESTAMP_NTZ", "99999999999999999999999999"),
         ] {
             let bind = [(1, Bind::new(ty, Some(value)))].into();
             let error = svc.execute_with_binds(&token, "select ?", &bind);
             assert_eq!(error.unwrap_err().error.code, "SNOWMOCK-0001", "{value}");
         }
+    }
+
+    /// Nanoseconds of the year 9999 need more than 64 bits.
+    #[test]
+    fn a_far_timestamp_can_be_bound() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "create database d");
+        let table = "create table d.public.t (n timestamp_ntz, l timestamp_ltz, z timestamp_tz)";
+        run(&svc, &token, table);
+        run(&svc, &token, "use schema d.public");
+        let (far, first) = (253_402_214_400_000_000_000, -62_135_596_800_000_000_000);
+        let bind = |ty: &str, zone: &str| {
+            let values = [far, first].map(|at: i128| Some(format!("{at}{zone}")));
+            Bind::array(ty, values.to_vec())
+        };
+        let binds: BTreeMap<usize, Bind> = [
+            (1, bind("TIMESTAMP_NTZ", "")),
+            (2, bind("TIMESTAMP_LTZ", "")),
+            (3, bind("TIMESTAMP_TZ", " 1500")),
+        ]
+        .into();
+        svc.execute_with_binds(&token, "insert into t values (?, ?, ?)", &binds)
+            .unwrap();
+        let rows = run(&svc, &token, "select * from t order by n desc").rows;
+        let want = [far, first].map(|nanos| {
+            vec![
+                Value::TimestampNtz(nanos),
+                Value::TimestampLtz(nanos),
+                Value::TimestampTz {
+                    nanos,
+                    offset_minutes: 60,
+                },
+            ]
+        });
+        assert_eq!(rows, want);
+        let one = [(1, Bind::new("TIMESTAMP_NTZ", Some("253402214400000000000")))].into();
+        let found = svc.execute_with_binds(&token, "select n from t where n = ?", &one);
+        assert_eq!(found.unwrap().rows, [[Value::TimestampNtz(far)]]);
     }
 
     /// What the drivers send: milliseconds since 1970 for a `DATE` (the Go driver keeps

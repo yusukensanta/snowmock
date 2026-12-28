@@ -37,7 +37,6 @@ The service fills `StatementTime` with the session's `TIMEZONE`, `WEEK_START` an
 - The arity errors of the named functions don't list the arguments inside the brackets as Snowflake's message does.
 - A part is a `NUMBER`, where the engine's was an integer, so some statements that ran before fail now. Snowflake rejects each of them too, mostly with another code: a part compared or combined with a `DATE` (`=`, `IN`, `BETWEEN`, `CASE`, `IFF`, `GREATEST`, `NULLIF`, set operations), cast or inserted to `DATE` or `BINARY`, used as a condition (`CASE WHEN` a part), and `BIT_AND` or `BIT_OR` of one part.
 - For the same reason a part no longer works where the engine wants one of its own integers in a function Snowflake doesn't have: `TO_UNIXTIME`, `FROM_UNIXTIME`, `SUBSTR_INDEX` and `OVERLAY … FROM`.
-- A `TRUNC` or `DATE_TRUNC` result outside the range of nanoseconds (about 1677-09-21 to 2262-04-11) fails with `SNOWMOCK-0001`; Snowflake holds it (#228).
 
 ## Try it
 
