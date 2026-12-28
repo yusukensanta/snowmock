@@ -25,6 +25,7 @@ mod alter_actions;
 mod alter_columns;
 mod alter_retention;
 mod ambiguous;
+mod binary_literals;
 mod block_body;
 mod calls;
 mod clone;
@@ -109,6 +110,7 @@ use snowmock_catalog::{ColumnDef, CreateMode, TableKind};
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use sqlparser::ast::{SetExpr, Statement};
 
+pub use binary_literals::check_binary_literals;
 pub use calls::{
     BLOCK_FUNCTION, CHANGING_BLOCK_FUNCTION, CallValue, Filling, FunctionBody, FunctionCall, PROBE,
     TABLE_FUNCTION, constant_type_of, default_calls, function_body, function_of_block,
