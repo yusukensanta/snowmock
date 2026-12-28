@@ -409,7 +409,7 @@ fn negate(expr: RawScalarExpr, schema: &DFSchema) -> Result<PlannerResult<RawSca
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
     );
     let arg = if text {
-        Expr::Cast(Cast::new(Box::new(arg.clone()), DataType::Float64))
+        crate::arith::text_read(arg.clone(), DataType::Float64)
     } else {
         arg.clone()
     };
