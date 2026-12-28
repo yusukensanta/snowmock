@@ -649,7 +649,38 @@ fn unions_in_unions_get_the_highest_timestamp() {
     ] {
         assert_eq!(rows(&s, &sql).unwrap(), want, "{sql}");
     }
-    // Recorded 2026-12-28.
+    // The outer one has the digits of the timestamp in the inner one.
+    let sql = "select x::varchar, date_part(nanosecond, x) from (select * from \
+               (select '2024-07-02'::date x union all (select dateadd(ns, 5, z) from t \
+               union select '2024-07-02'::date)) union select '2024-07-02'::date)";
+    let want = [
+        "2024-07-02 00:00:00.000 -0700|0",
+        "2024-07-03 05:00:00.000 Z|5",
+    ];
+    assert_eq!(rows(&s, sql).unwrap(), want);
+    // The second one can't be converted in the text, but nothing computes with it.
+    let sql = "with recursive a(x) as (select '2024-07-02'::date d union all select n from t), \
+               b(y) as (select '2024-07-02'::date d union all select z from t) \
+               select x::timestamp_tz r from a union all select y from b";
+    assert_eq!(rows(&s, sql).unwrap().len(), 4);
+    // Nor can the second one here, which the outer one gets its type from.
+    let sql = "with recursive a(x) as (select null union all select '2024-07-02 05:00:00 +0000'), \
+               b(y) as (select '2024-07-02'::date d union all select l from t) \
+               select r::varchar from (select x r from a union all select max(y) from b)";
+    let want = [
+        "2024-07-01 22:00:00.000 -0700",
+        "2024-07-03 05:00:00.000 -0700",
+        "NULL",
+    ];
+    assert_eq!(rows(&s, sql).unwrap(), want);
+}
+
+/// Recorded 2026-12-28.
+#[test]
+fn a_string_in_a_union_takes_its_offset_to_the_type_of_the_outer_one() {
+    let s = session();
+    let zone = "alter session set timezone = 'America/Los_Angeles'";
+    rows(&s, zone).unwrap();
     let (text, five) = ("'2024-01-02 05:00:00 +0000'", "2024-01-02 05:00:00.000");
     let (first, second, third) = (
         "2024-01-01 00:00:00.000",
@@ -696,30 +727,6 @@ fn unions_in_unions_get_the_highest_timestamp() {
         );
         assert_eq!(rows(&s, &sql).unwrap(), want, "{sql}");
     }
-    // The outer one has the digits of the timestamp in the inner one.
-    let sql = "select x::varchar, date_part(nanosecond, x) from (select * from \
-               (select '2024-07-02'::date x union all (select dateadd(ns, 5, z) from t \
-               union select '2024-07-02'::date)) union select '2024-07-02'::date)";
-    let want = [
-        "2024-07-02 00:00:00.000 -0700|0",
-        "2024-07-03 05:00:00.000 Z|5",
-    ];
-    assert_eq!(rows(&s, sql).unwrap(), want);
-    // The second one can't be converted in the text, but nothing computes with it.
-    let sql = "with recursive a(x) as (select '2024-07-02'::date d union all select n from t), \
-               b(y) as (select '2024-07-02'::date d union all select z from t) \
-               select x::timestamp_tz r from a union all select y from b";
-    assert_eq!(rows(&s, sql).unwrap().len(), 4);
-    // Nor can the second one here, which the outer one gets its type from.
-    let sql = "with recursive a(x) as (select null union all select '2024-07-02 05:00:00 +0000'), \
-               b(y) as (select '2024-07-02'::date d union all select l from t) \
-               select r::varchar from (select x r from a union all select max(y) from b)";
-    let want = [
-        "2024-07-01 22:00:00.000 -0700",
-        "2024-07-03 05:00:00.000 -0700",
-        "NULL",
-    ];
-    assert_eq!(rows(&s, sql).unwrap(), want);
 }
 
 /// Recorded 2026-12-27. What reads a `UNION` whose first branch is a `DATE` sees the
