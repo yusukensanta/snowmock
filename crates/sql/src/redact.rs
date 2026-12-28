@@ -15,9 +15,31 @@ const HIDDEN_WORD: &str = "MASKED";
 /// The statement as snowmock runs and keeps it: in `CREATE STAGE`, `ALTER STAGE`
 /// and `COPY INTO`, also inside the text of a procedure or a task, every value of
 /// `CREDENTIALS` and `ENCRYPTION` is masked, but for the encryption `TYPE`.
+/// In a statement that makes a procedure, a function, a task or a pipe, whose
+/// text is kept in whatever language it is, every such clause is masked.
 #[must_use]
 pub fn redact(sql: &str) -> Cow<'_, str> {
-    apply(sql, false)
+    let masked = apply(sql, false);
+    if !makes_a_program(sql) {
+        return masked;
+    }
+    match redact_clauses(&masked) {
+        Some(kept) => Cow::Owned(kept),
+        None => masked,
+    }
+}
+
+/// Whether `sql` begins as `CREATE … PROCEDURE`, `FUNCTION`, `TASK` or `PIPE`.
+fn makes_a_program(sql: &str) -> bool {
+    let mut words = tokens(sql)
+        .into_iter()
+        .filter(|t| t.kind == Kind::Word)
+        .map(|t| sql[t.range].to_ascii_uppercase());
+    // The words before the kind are few, and the text can be long.
+    words.next().is_some_and(|w| w == "CREATE")
+        && words
+            .take(6)
+            .any(|w| matches!(&*w, "PROCEDURE" | "FUNCTION" | "TASK" | "PIPE"))
 }
 
 /// The statement as a log may show it: every `CREDENTIALS = (…)` and
@@ -40,15 +62,24 @@ pub fn redact_encryption(value: &str) -> Option<String> {
     (kept != value).then_some(kept)
 }
 
-/// The text an earlier version stored for a task, a pipe or a procedure, masked.
-/// Such a version could write a string back with its quotes no longer doubled,
-/// so each clause is also read on its own, whatever stands around it.
+/// The text an earlier version stored for a task, a pipe, a procedure or a
+/// function, masked. Such a version could write a string back with its quotes no
+/// longer doubled, so each clause is also read on its own, whatever stands
+/// around it.
 #[must_use]
 pub fn redact_stored(text: &str) -> String {
-    let mut kept = redact(text).into_owned();
-    let upper = kept.to_ascii_uppercase();
+    let kept = apply(text, false);
+    redact_clauses(&kept).unwrap_or_else(|| kept.into_owned())
+}
+
+/// Masks each `CREDENTIALS = (key = …)` and `ENCRYPTION = (key = …)` of a text
+/// that speaks of a stage or a `COPY`, in whatever it stands: a string of SQL or
+/// of another language. A value that is put together from parts stays. `None`
+/// when nothing is to be masked.
+fn redact_clauses(text: &str) -> Option<String> {
+    let upper = text.to_ascii_uppercase();
     if !upper.contains("STAGE") && !upper.contains("COPY") {
-        return kept;
+        return None;
     }
     // From the last one, so that the places before it stay as they are.
     let mut clauses: Vec<usize> = ["CREDENTIALS", "ENCRYPTION"]
@@ -56,6 +87,7 @@ pub fn redact_stored(text: &str) -> String {
         .flat_map(|word| upper.match_indices(word).map(|(at, _)| at + word.len()))
         .collect();
     clauses.sort_unstable_by(|a, b| b.cmp(a));
+    let mut kept = text.to_string();
     for after in clauses {
         let rest = &kept[after..];
         let Some(list) = rest
@@ -74,11 +106,18 @@ pub fn redact_stored(text: &str) -> String {
         }
         let mut found = Vec::new();
         values(list, &code, 0, &mut found);
+        let found: Vec<(Range<usize>, &str)> = found
+            .into_iter()
+            .filter(|(range, _)| {
+                let value = &list[range.clone()];
+                !value.contains("||") && !value.contains(" + ")
+            })
+            .collect();
         for (range, with) in found.into_iter().rev() {
             kept.replace_range(from + range.start..from + range.end, with);
         }
     }
-    kept
+    (kept != text).then_some(kept)
 }
 
 fn apply(sql: &str, everywhere: bool) -> Cow<'_, str> {
@@ -541,6 +580,28 @@ mod tests {
         ] {
             assert_eq!(redact_stored(text), text);
         }
+    }
+
+    #[test]
+    fn a_program_in_any_language_loses_it() {
+        let s = dummy(7);
+        for sql in [
+            format!(
+                "create procedure p() returns string language javascript as $$ \
+                 snowflake.execute({{sqlText: \"create stage x credentials=(k='{s}')\"}}); $$"
+            ),
+            format!(
+                "create or replace secure function f() returns string language python as \
+                 $$ q = \"create stage x encryption=(master_key='{s}')\" $$"
+            ),
+        ] {
+            let kept = redact(&sql);
+            assert!(!kept.contains(&s), "{sql} -> {kept}");
+        }
+        // A value that is put together when it runs is no secret of the text.
+        let sql = "create procedure p(k string) returns string language sql as $$ begin \
+                   execute immediate 'create stage x credentials=(k=''' || k || ''')'; end $$";
+        assert_eq!(redact(sql), sql);
     }
 
     #[test]

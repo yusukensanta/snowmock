@@ -3,7 +3,7 @@
 
 use snowmock_catalog::{MetadataStore, routine};
 use snowmock_core::{SfResult, Timestamp};
-use snowmock_sql::{redact_encryption, redact_stored, upgraded_routine};
+use snowmock_sql::{redact, redact_encryption, redact_stored, upgraded_routine};
 
 /// The types of objects that are functions or procedures.
 const ROUTINES: &[&str] = &[
@@ -57,20 +57,34 @@ pub(crate) fn routines(store: &dyn MetadataStore, now: Timestamp) -> SfResult<()
     Ok(())
 }
 
-/// Secrets of stages that v0.18.0 and earlier kept: `ENCRYPTION` of a stage, and
-/// the clauses in the text of a task, a pipe or a procedure (ADR 0017).
+/// Secrets of stages that v0.18.0 and earlier kept (ADR 0017): `ENCRYPTION` of
+/// a stage, and the clauses in any text of any object. A procedure or a function
+/// keeps its body in a property, a task or a pipe its statement in the
+/// definition.
 pub(crate) fn secrets(store: &dyn MetadataStore) -> SfResult<()> {
     store.rewrite_object_texts(&mut |kind, properties, definition| {
+        // The text of a view is one query, which holds no clause in another way.
+        let masked = |text: &str| {
+            if kind.ends_with("VIEW") {
+                redact(text).into_owned()
+            } else {
+                redact_stored(text)
+            }
+        };
         let mut changed = false;
-        if kind == "STAGE"
-            && let Some(value) = properties.get_mut("ENCRYPTION")
-            && let Some(kept) = redact_encryption(value)
-        {
-            *value = kept;
-            changed = true;
+        for (key, value) in properties.iter_mut() {
+            let kept = if key == "ENCRYPTION" {
+                redact_encryption(value)
+            } else {
+                Some(masked(value)).filter(|kept| kept != value)
+            };
+            if let Some(kept) = kept {
+                *value = kept;
+                changed = true;
+            }
         }
         if let Some(text) = definition {
-            let kept = redact_stored(text);
+            let kept = masked(text);
             if kept != *text {
                 *text = kept;
                 changed = true;
@@ -90,7 +104,7 @@ mod tests {
     use snowmock_core::VirtualClock;
 
     use super::*;
-    use crate::Service;
+    use crate::{Credentials, RequestedContext, Service};
 
     fn holds(file: &Path, text: &str) -> bool {
         let bytes = std::fs::read(file).unwrap();
@@ -176,6 +190,60 @@ mod tests {
             stage.properties["ENCRYPTION"],
             "(MASTER_KEY='********' TYPE='AWS_CSE')"
         );
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    /// The directory is made by running statements as v0.18.0 stored them:
+    /// compiled as written.
+    #[test]
+    fn what_statements_stored_as_written_is_masked_on_open() {
+        let file =
+            std::env::temp_dir().join(format!("snowmock-old-keys-{}.sqlite3", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let secret = format!("dummy{:08x}", std::process::id().wrapping_add(1));
+        let s = &secret;
+        let creds = format!("credentials=(aws_key_id='{s}')");
+        let encryption = format!("encryption=(type='AWS_CSE' master_key='{s}')");
+        let stage = "create or replace stage y url='s3://made-up/'";
+        {
+            let mut old = open(&file);
+            old.keeps_secrets = true;
+            let user = Credentials {
+                account: None,
+                user: Some("tester".into()),
+            };
+            let token = old
+                .login(&user, &RequestedContext::default())
+                .unwrap()
+                .session_token;
+            for sql in [
+                "create database d".to_string(),
+                format!("create stage a url='s3://made-up/' {encryption}"),
+                format!("create stage gone url='s3://made-up/' {encryption}"),
+                "drop stage gone".to_string(),
+                "create table t (a int)".to_string(),
+                format!("create task k as copy into t from 's3://made-up/' {creds}"),
+                format!("create pipe q as copy into t from 's3://made-up/' {creds}"),
+                format!(
+                    "create procedure p() returns string language sql as $$ begin {stage} \
+                     {encryption}; return 'ok'; end $$"
+                ),
+                format!(
+                    "create procedure j() returns string language javascript as $$ \
+                     snowflake.execute({{sqlText: \"{stage} {creds}\"}}); $$"
+                ),
+                format!(
+                    "create function f() returns string language javascript as $$ \
+                     return \"{stage} {creds}\"; $$"
+                ),
+            ] {
+                old.execute(&token, &sql)
+                    .unwrap_or_else(|e| panic!("{sql}: {:?}", e.error));
+            }
+        }
+        assert!(holds(&file, &secret));
+        drop(open(&file));
+        assert!(!holds(&file, &secret));
         std::fs::remove_file(&file).unwrap();
     }
 }

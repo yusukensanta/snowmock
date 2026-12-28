@@ -791,6 +791,9 @@ pub struct Service {
     engine: snowmock_exec::Engine,
     /// The temporary tables of the sessions.
     temporary: Arc<temporary::Sessions>,
+    /// Keeps the secrets of stages as v0.18.0 did, to make its data directory.
+    #[cfg(test)]
+    keeps_secrets: bool,
     /// The files of internal stages, in the same storage as the partitions.
     stages: snowmock_storage::stage::StageStore,
     sessions: RwLock<HashMap<String, Arc<OpenSession>>>,
@@ -844,6 +847,8 @@ impl Service {
         Self {
             clock,
             stages: storage.stages(),
+            #[cfg(test)]
+            keeps_secrets: false,
             engine: snowmock_exec::Engine::new(storage)
                 .with_sequences(Arc::new(sequences))
                 .with_blocks(Arc::new(scripting::BlockFunctions)),
@@ -1208,6 +1213,16 @@ impl Service {
         done
     }
 
+    /// `sql` without the secrets of stages (ADR 0017).
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    fn redacted<'a>(&self, sql: &'a str) -> std::borrow::Cow<'a, str> {
+        #[cfg(test)]
+        if self.keeps_secrets {
+            return sql.into();
+        }
+        snowmock_sql::redact(sql)
+    }
+
     /// Runs one statement, of a client or of a block, in a session that is locked.
     fn run_in(
         &self,
@@ -1219,7 +1234,7 @@ impl Service {
     ) -> Result<QueryOutcome, QueryError> {
         // The secrets of a stage go before anything reads the text, so that nothing
         // can keep or repeat them (ADR 0017).
-        let clean = snowmock_sql::redact(sql);
+        let clean = self.redacted(sql);
         let sql = clean.as_ref();
         // Staged binds are many, so reading them is part of a large statement.
         // The session first: a statement that waits for the one before it in its session
@@ -1233,7 +1248,7 @@ impl Service {
         let text = immediate::text(sql, binds, &session.variables)
             .map_err(|error| self.failed_early(session, error, mode))?;
         // Also when `EXECUTE IMMEDIATE` found the text in a variable.
-        let text = text.as_deref().map(snowmock_sql::redact);
+        let text = text.as_deref().map(|text| self.redacted(text));
         let sql = text.as_deref().unwrap_or(sql);
         if let Some(snowmock_sql::StatementText::File(location)) =
             snowmock_sql::execute_immediate(sql)
