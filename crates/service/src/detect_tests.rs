@@ -908,6 +908,50 @@ fn like_reads_the_text_of_a_timestamp() {
     }
 }
 
+/// Recorded 2026-12-28: a `UNION BY NAME` in parentheses keeps the columns that only its
+/// later branches have, at any level.
+#[test]
+fn a_union_by_name_in_another_keeps_its_columns() {
+    let s = session();
+    rows(&s, "alter session set timezone = 'America/Los_Angeles'").unwrap();
+    let m = "with m as (select '2024-01-01'::date d, '5' s, \
+             '2024-01-02 05:00:00'::timestamp_ntz n, '2024-01-02 05:00:00'::timestamp_ltz l)";
+    let two = "(select 1 y union all by name select s p, d a from m) \
+               union all by name select n b, s p, l a from m";
+    let three = "((select 1 y union by name select s p, d a from m) \
+                 union all by name select d b from m) union by name select n b, s q, n a from m";
+    for (names, union, want) in [
+        (
+            "y, p, a::varchar, b::varchar",
+            two,
+            vec![
+                "1|NULL|NULL|NULL",
+                "NULL|5|2024-01-01 00:00:00.000 -0800|NULL",
+                "NULL|5|2024-01-02 05:00:00.000 -0800|2024-01-02 05:00:00.000",
+            ],
+        ),
+        (
+            "y, p, a::varchar, b::varchar, q",
+            three,
+            vec![
+                "1|NULL|NULL|NULL|NULL",
+                "NULL|5|2024-01-01 00:00:00.000|NULL|NULL",
+                "NULL|NULL|2024-01-02 05:00:00.000|2024-01-02 05:00:00.000|5",
+                "NULL|NULL|NULL|2024-01-01 00:00:00.000|NULL",
+            ],
+        ),
+    ] {
+        let sql = format!("{m} select {names} from ({union}) order by 1, 2, 3, 4");
+        assert_eq!(rows(&s, &sql).unwrap(), want, "{sql}");
+        // In this order, with each of them.
+        let count = names.split(", ").count();
+        let sql = format!("{m} select * from ({union})");
+        for row in rows(&s, &sql).unwrap() {
+            assert_eq!(row.split('|').count(), count, "{sql}: {row}");
+        }
+    }
+}
+
 /// The error is that of the statement as far as it could be converted.
 #[test]
 fn a_set_operation_that_is_converted_reports_what_is_left() {

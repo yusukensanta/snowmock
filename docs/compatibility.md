@@ -193,6 +193,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 - **Newly refused** (recorded 2026-12-27 and 2026-12-28, #973). Versions up to v0.18.0 answered:
   - `NVL` and `IFNULL` of a `TIMESTAMP_NTZ` or `TIMESTAMP_LTZ` and a number fail (`SNOWMOCK-0001`). They gave text.
   - `LAG` and `LEAD` of one with a number, `BOOLEAN`, `TIME` or `BINARY` as the default are `001038`. A number was read as nanoseconds.
+  - Some `UNION BY NAME` of three or more branches with a `TIMESTAMP_TZ` after a `DATE`, a string or another timestamp, where something computes with its columns or the union is in parentheses. They answered with a `TIMESTAMP_NTZ` or without the offset; Snowflake has a `TIMESTAMP_TZ`.
 - `MD5`, `UPPER`, `LOWER`, `REPLACE`, `POSITION`, `LIKE` and other functions of text read a `TIMESTAMP_NTZ` as its text, and most of them a `TIMESTAMP_LTZ` (recorded 2026-12-27). Any function that isn't known to take a timestamp fails with `SNOWMOCK-0001` ([casts](internals/casts.md), [ADR 0016](adr/0016-timestamps-of-every-year.md)).
 - A `TIMESTAMP_LTZ` minus a `TIMESTAMP_NTZ`, and rows that are compared value by value (`(ltz, 1) = ('2024-01-02', 1)`), use the session's zone (recorded 2026-12-27). Up to v0.18.0 they used UTC.
 - A `UNION BY NAME` in parentheses before another one keeps all its columns, also where the statement is planned again for a timestamp (recorded 2026-12-28). `UNION BY NAME` with a `TIMESTAMP_TZ` after a `DATE` or string isn't supported: computing with it fails, and otherwise it can lose its offset.
