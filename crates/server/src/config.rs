@@ -17,8 +17,10 @@ pub enum LogFormat {
 #[derive(Debug, Clone, Parser)]
 #[command(name = "snowmock", version, about = "A local Snowflake emulator")]
 pub struct Config {
-    /// Address to listen on.
-    #[arg(long, env = "SNOWMOCK_HOST", default_value_t = IpAddr::V4(Ipv4Addr::UNSPECIFIED))]
+    /// Address to listen on. Only this machine by default: the server checks
+    /// no password, so `0.0.0.0` lets anyone who reaches the port read and
+    /// change all data.
+    #[arg(long, env = "SNOWMOCK_HOST", default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST))]
     pub host: IpAddr,
 
     /// Port to listen on.
@@ -67,6 +69,11 @@ mod tests {
     fn defaults_and_flags() {
         let cfg = Config::try_parse_from(["snowmock"]).unwrap();
         assert_eq!(cfg.port, 8080);
+        // Not reachable from other machines unless asked for.
+        assert_eq!(cfg.host, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let cfg = Config::try_parse_from(["snowmock", "--host", "0.0.0.0"]).unwrap();
+        assert!(cfg.addr().ip().is_unspecified());
+        let cfg = Config::try_parse_from(["snowmock"]).unwrap();
         // Less than the 10 seconds after which `docker stop` kills a container.
         assert_eq!(cfg.shutdown_wait, 8);
         let cfg = Config::try_parse_from(["snowmock", "--port", "9999"]).unwrap();

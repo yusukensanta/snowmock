@@ -2143,7 +2143,7 @@
 - { id: 'sql.grant_application_role', kind: command, name: 'GRANT APPLICATION ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-application-role', level: L0, crate: null }
 - { id: 'sql.grant_artifact', kind: command, name: 'GRANT and REVOKE privileges on an artifact', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-artifact', level: L0, crate: null }
 - { id: 'sql.grant_caller', kind: command, name: 'GRANT CALLER', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-caller', level: L0, crate: null }
-- { id: 'sql.grant_database_role', kind: command, name: 'GRANT DATABASE ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-database-role', level: L0, crate: null }
+- { id: 'sql.grant_database_role', kind: command, name: 'GRANT DATABASE ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-database-role', level: L2, crate: snowmock-service, internals_note: docs/internals/grants.md }
 - { id: 'sql.grant_database_role_share', kind: command, name: 'GRANT DATABASE ROLE ... TO SHARE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-database-role-share', level: L0, crate: null }
 - { id: 'sql.grant_ownership', kind: command, name: 'GRANT OWNERSHIP', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-ownership', level: L2, crate: snowmock-service, internals_note: docs/internals/grants.md }
 - { id: 'sql.grant_ownership_artifact', kind: command, name: 'GRANT OWNERSHIP ON ARTIFACT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-ownership-artifact', level: L0, crate: null }
@@ -2162,7 +2162,7 @@
 - { id: 'sql.remove', kind: command, name: 'REMOVE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/remove', level: L2, crate: snowmock-service, internals_note: docs/internals/stages.md }
 - { id: 'sql.revoke_application_role', kind: command, name: 'REVOKE APPLICATION ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/revoke-application-role', level: L0, crate: null }
 - { id: 'sql.revoke_caller', kind: command, name: 'REVOKE CALLER', docs: 'https://docs.snowflake.com/en/sql-reference/sql/revoke-caller', level: L0, crate: null }
-- { id: 'sql.revoke_database_role', kind: command, name: 'REVOKE DATABASE ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/revoke-database-role', level: L0, crate: null }
+- { id: 'sql.revoke_database_role', kind: command, name: 'REVOKE DATABASE ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/revoke-database-role', level: L2, crate: snowmock-service, internals_note: docs/internals/grants.md }
 - { id: 'sql.revoke_database_role_share', kind: command, name: 'REVOKE DATABASE ROLE ... FROM SHARE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/revoke-database-role-share', level: L0, crate: null }
 - { id: 'sql.revoke_privilege', kind: command, name: 'REVOKE <privileges> ... FROM ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/revoke-privilege', level: L2, crate: snowmock-service, internals_note: docs/internals/grants.md }
 - { id: 'sql.revoke_privilege_application', kind: command, name: 'REVOKE <privileges> ... FROM APPLICATION', docs: 'https://docs.snowflake.com/en/sql-reference/sql/revoke-privilege-application', level: L0, crate: null }
@@ -2208,7 +2208,7 @@
 - { id: 'sql.show_data_metric_functions', kind: command, name: 'SHOW DATA METRIC FUNCTIONS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-data-metric-functions', level: L1, crate: snowmock-catalog }
 - { id: 'sql.show_data_movement_policies', kind: command, name: 'SHOW DATA MOVEMENT POLICIES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-data-movement-policies', level: L1, crate: snowmock-catalog }
 - { id: 'sql.show_data_movement_rules', kind: command, name: 'SHOW DATA MOVEMENT RULES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-data-movement-rules', level: L1, crate: snowmock-catalog }
-- { id: 'sql.show_database_roles', kind: command, name: 'SHOW DATABASE ROLES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-database-roles', level: L1, crate: snowmock-catalog }
+- { id: 'sql.show_database_roles', kind: command, name: 'SHOW DATABASE ROLES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-database-roles', level: L2, crate: snowmock-catalog, internals_note: docs/internals/grants.md }
 - { id: 'sql.show_databases_in_failover_group', kind: command, name: 'SHOW DATABASES IN FAILOVER GROUP', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-databases-in-failover-group', level: L0, crate: null }
 - { id: 'sql.show_databases_in_replication_group', kind: command, name: 'SHOW DATABASES IN REPLICATION GROUP', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-databases-in-replication-group', level: L0, crate: null }
 - { id: 'sql.show_datasets', kind: command, name: 'SHOW DATASETS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-datasets', level: L1, crate: snowmock-catalog }

@@ -542,6 +542,616 @@ fn a_number_column_with_a_string_is_not_compared_as_a_timestamp() {
     }
 }
 
+/// Recorded 2026-12-27, all refused: nor does a function that gives one of its arguments
+/// back take such a column beside a timestamp.
+#[test]
+fn a_number_column_with_a_string_is_no_timestamp_in_a_conditional() {
+    let s = session();
+    let t = "'1970-01-01 00:00:00.000000007'::timestamp_ntz";
+    for call in [
+        "greatest(x, {t})",
+        "iff(true, x, {t})",
+        "case when true then x else {t} end",
+        "nvl2(1, x, {t})",
+        "decode(1, 1, x, {t})",
+        "nullif({t}, x)",
+        "nullif(x, {t})",
+        "coalesce(x, {t})",
+    ] {
+        let call = call.replace("{t}", t);
+        let sql = format!("select {call} from (select 7 x union all select '7')");
+        assert!(rows(&s, &sql).is_err(), "{sql}");
+        // One that stays a string is read as a timestamp.
+        let sql = format!("select {call} from (select '2024-01-02' x union all select '7')");
+        assert!(rows(&s, &sql).is_ok(), "{sql}");
+    }
+}
+
+/// Recorded 2026-12-27: `001007`, for a `TRY_CAST` too.
+#[test]
+fn a_timestamp_has_no_cast_to_a_number_or_bytes() {
+    let s = session();
+    for (cast, message) in [
+        (
+            "'2024-01-02 03:04:05'::timestamp_ntz::number",
+            "[CAST(TO_TIMESTAMP_NTZ('2024-01-02 03:04:05') AS NUMBER(38,0))] for parameter \
+             'TO_NUMBER'",
+        ),
+        (
+            "'2024-01-02 03:04:05'::timestamp_ltz::float",
+            "[CAST(TO_TIMESTAMP_LTZ('2024-01-02 03:04:05') AS FLOAT)] for parameter 'TO_DOUBLE'",
+        ),
+        (
+            "'2024-01-02 03:04:05'::timestamp_ntz::boolean",
+            "[CAST(TO_TIMESTAMP_NTZ('2024-01-02 03:04:05') AS BOOLEAN)] for parameter \
+             'TO_BOOLEAN'",
+        ),
+        (
+            "'2024-01-02 03:04:05'::timestamp_ntz::binary",
+            "[CAST(TO_TIMESTAMP_NTZ('2024-01-02 03:04:05') AS BINARY(67108864))] for parameter \
+             'TO_BINARY'",
+        ),
+        (
+            "try_cast('2024-01-02 03:04:05'::timestamp_ntz as number)",
+            "[TRY_CAST(TO_TIMESTAMP_NTZ('2024-01-02 03:04:05'))] for parameter 'TO_NUMBER'",
+        ),
+    ] {
+        let error = rows(&s, &format!("select {cast}")).unwrap_err();
+        assert_eq!((&*error.code, &*error.sqlstate), ("001007", "22023"));
+        let want = format!("SQL compilation error:\ninvalid type {message}");
+        assert_eq!(error.message, want, "{cast}");
+    }
+}
+
+/// The engine holds a timestamp as bytes (ADR 0016), and nothing may answer with them. What
+/// Snowflake reads as text is its text, and the rest is refused (recorded 2026-12-27).
+#[test]
+fn a_timestamp_is_never_taken_for_its_bytes() {
+    let s = session();
+    let zone = "alter session set timezone = 'America/Los_Angeles'";
+    rows(&s, zone).unwrap();
+    let from = "from (select '2024-01-02 03:04:05'::timestamp_ntz n, \
+                '2024-01-02 03:04:05'::timestamp_ltz l, '2024-01-02 03:04:05'::timestamp_tz z)";
+    let text = "2024-01-02 03:04:05.000";
+    for t in ["n", "l", "z"] {
+        let text = if t == "n" {
+            text.to_string()
+        } else {
+            format!("{text} -0800")
+        };
+        let any = [
+            "length(?)",
+            "left(?, 4)",
+            "upper(?)",
+            "? || 'a'",
+            "concat(?, 'a')",
+            "? like '2024-01-02 %'",
+        ];
+        // snowmock has these for a `TIMESTAMP_NTZ` only.
+        let zoneless = [
+            "md5(?)",
+            "sha2(?)",
+            "hex_encode(?)",
+            "base64_encode(?)",
+            "regexp_count(?, '0')",
+            "replace(?, '-', '')",
+            "lpad(?, 30, 'x')",
+        ];
+        let zoneless = zoneless.iter().filter(|_| t == "n");
+        for call in any.iter().chain(zoneless) {
+            let of = |x: &str| rows(&s, &format!("select {} {from}", call.replace('?', x)));
+            assert_eq!(
+                of(t).unwrap(),
+                of(&format!("'{text}'")).unwrap(),
+                "{call} of {t}"
+            );
+        }
+        for refused in [
+            "? = x'00'",
+            "x'00' < ?",
+            "? in (x'00')",
+            "?::binary",
+            "to_binary(?)",
+            "try_to_binary(?)",
+            "? || x'00'",
+            "case when true then ? else x'00' end",
+            "iff(true, x'00', ?)",
+            "nvl(?, x'00')",
+            "coalesce(x'00', ?)",
+            "greatest(?, x'00')",
+            "nullif(x'00', ?)",
+            "bitand(?, 1)",
+            "sum(?)",
+            "octet_length(?)",
+            "left('abc', ?)",
+            "repeat('x', ?)",
+            "space(?)",
+        ] {
+            let sql = format!("select {} {from}", refused.replace('?', t));
+            assert!(rows(&s, &sql).is_err(), "{sql}");
+        }
+        for sql in [
+            format!("select {t} {from} union all select x'00'"),
+            format!("select x'00' union all select {t} {from}"),
+            format!("select x'00' intersect select {t} {from}"),
+            format!("select 1 {from} where {t} in (select x'00')"),
+        ] {
+            assert!(rows(&s, &sql).is_err(), "{sql}");
+        }
+    }
+}
+
+/// Recorded 2026-12-28.
+#[test]
+fn lag_and_lead_take_a_string_beside_a_timestamp_and_no_number_or_bytes() {
+    let s = session();
+    let from = "from (select 1 i, '2024-01-02 03:00:00'::timestamp_ntz n, '2020-02-02' s \
+                union all select 2, '2024-01-03'::timestamp_ntz, '2020-02-03')";
+    let sql = format!(
+        "select lag(s, 1, '2024-01-01'::timestamp_ntz) over (order by i)::varchar, \
+         year(lead(s, 1, '2024-01-01'::timestamp_ltz) over (order by i)) {from}"
+    );
+    let want = [
+        "2020-02-02 00:00:00.000|2024",
+        "2024-01-01 00:00:00.000|2020",
+    ];
+    assert_eq!(rows(&s, &sql).unwrap(), want);
+    for default in [
+        "0",
+        "1.5::float",
+        "x'800000000000000017a6680918f2f115'",
+        "true",
+    ] {
+        let sql = format!("select lag(n, 1, {default}) over (order by i) {from}");
+        assert_eq!(rows(&s, &sql).unwrap_err().code, "001038", "{sql}");
+    }
+}
+
+/// Recorded 2026-12-28.
+#[test]
+fn lag_and_lead_have_the_higher_type_of_the_value_and_the_default() {
+    let s = session();
+    let zone = "alter session set timezone = 'America/Los_Angeles'";
+    rows(&s, zone).unwrap();
+    let sql = "with m as (select 1 i, '2024-01-02'::date d, \
+               '2024-01-02 03:00:00'::timestamp_ntz n, '2024-01-02 03:00:00'::timestamp_ltz l) \
+               select lag(d, 1, n) over (order by i) = n, lag(d, 1, l) over (order by i) = l, \
+               datediff(hour, lag(n, 1, l) over (order by i), n), \
+               md5(lag(d, 1, n) over (order by i)) = md5(n), \
+               lag(d, 1, n) over (order by i) > d, lead(l, 1, n) over (order by i) = l from m";
+    assert_eq!(rows(&s, sql).unwrap(), ["true|true|0|true|true|true"]);
+}
+
+/// Recorded 2026-12-28.
+#[test]
+fn position_in_reads_the_text_of_a_timestamp() {
+    let s = session();
+    let sql = "with m as (select '2024-01-02 03:00:00'::timestamp_ntz n, \
+               '2024-01-02 03:00:00'::timestamp_ltz l, '2024-01-02'::date d) \
+               select position('2024' in n), position('01' in l), position('02' in d), \
+               position(d in n), position(d, n) from m";
+    assert_eq!(rows(&s, sql).unwrap(), ["1|6|2|1|1"]);
+}
+
+/// A CTE that computes with the set operation of one before it can't be planned until that
+/// is converted.
+#[test]
+fn a_cte_computes_with_the_set_operation_of_another() {
+    let s = session();
+    let m = "m as (select '2024-01-01'::date d, '2024-01-01' s, \
+             '2024-01-02 05:00:00'::timestamp_ntz n, '2024-01-02 05:00:00'::timestamp_ltz l)";
+    for (first, second) in [("d", "n"), ("s", "n"), ("d", "l"), ("s", "l")] {
+        let a = format!("a as (select {first} x from m union all select {second} from m)");
+        for sql in [
+            format!("with {m}, {a}, b as (select hour(x) h from a) select h from b order by h"),
+            format!(
+                "with {m}, b as (select hour(x) h from (with {a} select * from a)) \
+                 select h from b order by h"
+            ),
+            // The inner `a` is not the outer one.
+            format!(
+                "with {m}, a as (with {a} select hour(x) h from a) \
+                 select h from a union select h from a order by h"
+            ),
+        ] {
+            assert_eq!(rows(&s, &sql).unwrap(), ["0", "5"], "{sql}");
+        }
+    }
+    // Each level only computes once the one in it is converted.
+    let mut query = "select d x from m union all select n from m".to_string();
+    for _ in 0..8 {
+        query = format!(
+            "select dateadd(hour, 1, x) x from ({query}) where hour(x) >= 0 \
+             union all select l from m"
+        );
+    }
+    let sql = format!("with {m} select count(hour(x)) from ({query})");
+    assert_eq!(rows(&s, &sql).unwrap(), ["10"]);
+}
+
+/// Also where the part that computes with it is its own `ORDER BY`, or a recursive CTE that
+/// it is a part of.
+#[test]
+fn what_computes_with_a_set_operation_can_be_around_it() {
+    let s = session();
+    let m = "m as (select '2024-01-01'::date d, '2024-01-01' s, \
+             '2024-01-02 05:00:00'::timestamp_ntz n, '2024-01-02 05:00:00'::timestamp_ltz l)";
+    let hours = |sql: &str| {
+        let sql = format!("with recursive {m}, {sql}");
+        rows(&s, &sql).unwrap_or_else(|e| panic!("{sql}: {}", e.message))
+    };
+    for (first, second) in [("d", "n"), ("s", "n"), ("d", "l"), ("s", "l")] {
+        let u = format!("select {first} x from m union all select {second} from m");
+        let sql = format!(
+            "o as (select * from ({u} order by hour(x) desc limit 1)) select hour(x) from o"
+        );
+        assert_eq!(hours(&sql), ["5"]);
+        let anchor = format!("select {first} x, 0 i from m union all select {second}, 1 from m");
+        for sql in [
+            format!(
+                "r as ({anchor} union all select dateadd(hour, 1, x), i + 1 from r where i < 2) \
+                 select hour(x) from r order by x"
+            ),
+            format!(
+                "r as (({anchor}) union all select dateadd(hour, 1, x), i + 1 from r \
+                 where i < 2 and hour(x) < 9) select hour(x) from r order by x"
+            ),
+        ] {
+            assert_eq!(hours(&sql), ["0", "1", "2", "5", "6"], "{sql}");
+        }
+        for sql in [
+            format!(
+                "r as (select 0 i, hour(x) h from ({u}) union all select i + 1, h from r \
+                 where i < 1) select h from r where i = 1 order by h"
+            ),
+            format!(
+                "r as (select 0 i, 0 h union all select i + 1, hour(x) from r, ({u}) q \
+                 where i < 1) select h from r where i = 1 order by h"
+            ),
+        ] {
+            assert_eq!(hours(&sql), ["0", "5"], "{sql}");
+        }
+    }
+    // By name, with a branch that hasn't the column, and one that doesn't write it.
+    for (second, third) in [("d", "n"), ("s", "n"), ("d", "l"), ("s", "l")] {
+        for first in ["select 1 y from m", "select * from (select 1 y from m)"] {
+            let sql = format!(
+                "o as ({first} union all by name select {second} x from m \
+                 union all by name select {third} x from m) \
+                 select hour(x), y from o order by 1 nulls last"
+            );
+            assert_eq!(hours(&sql), ["0|NULL", "5|NULL", "NULL|1"], "{sql}");
+        }
+        let sql = format!(
+            "o as (select * from (select {second} x from m) union by name \
+             select {second} x, 1 y from m union by name select {third} x from m) \
+             select hour(x), y from o order by 1, 2"
+        );
+        assert_eq!(hours(&sql), ["0|1", "0|NULL", "5|NULL"], "{sql}");
+    }
+    // After an untyped `NULL`.
+    for (second, third) in [("d", "n"), ("s", "n"), ("d", "l"), ("s", "l"), ("n", "l")] {
+        let sql = format!(
+            "o as (select null x union all select {second} from m union all select {third} from m) \
+             select count(hour(x)), max(hour(x)) from o"
+        );
+        assert_eq!(hours(&sql), ["2|5"], "{sql}");
+    }
+    // More than 64 set operations.
+    let many: Vec<_> = (0..70)
+        .map(|k| format!("a{k} as (select d x from m union all select n from m)"))
+        .collect();
+    let sql = format!("{} select max(hour(x)) from a69", many.join(", "));
+    assert_eq!(hours(&sql), ["5"]);
+}
+
+/// The columns that only later branches of a `UNION BY NAME` have stay in their order, and
+/// each is converted for itself.
+#[test]
+fn a_union_by_name_keeps_the_order_of_its_columns() {
+    let s = session();
+    let m = "with m as (select '2024-01-01'::date d, '5' s, \
+             '2024-01-02 05:00:00'::timestamp_ntz n, '2024-01-02 05:00:00'::timestamp_ltz l)";
+    let by_name = "union all by name";
+    for (sql, want) in [
+        (
+            format!(
+                "{m} select * from (select 1 y {by_name} select s p, d a from m \
+                 {by_name} select s p, n a from m) order by a nulls first"
+            ),
+            vec![
+                "1|NULL|NULL",
+                "NULL|5|TimestampNtz(1704067200000000000)",
+                "NULL|5|TimestampNtz(1704171600000000000)",
+            ],
+        ),
+        (
+            format!(
+                "{m} select y, p, hour(a), hour(b), hour(c) from (select 1 y \
+                 {by_name} select d b, s p, d a from m {by_name} select n b, s p, l a from m \
+                 {by_name} select d c from m {by_name} select n c from m) order by 1, 2, 3, 5"
+            ),
+            vec![
+                "1|NULL|NULL|NULL|NULL",
+                "NULL|5|0|0|NULL",
+                "NULL|5|5|5|NULL",
+                "NULL|NULL|NULL|NULL|0",
+                "NULL|NULL|NULL|NULL|5",
+            ],
+        ),
+        (
+            format!(
+                "{m} select hour(x) from ((select 1 y {by_name} select d x from m) \
+                 {by_name} select n x from m) order by 1"
+            ),
+            vec!["0", "5", "NULL"],
+        ),
+    ] {
+        assert_eq!(rows(&s, &sql).unwrap(), want, "{sql}");
+    }
+}
+
+/// Recorded 2026-12-27. No `TIMESTAMP_TZ` is in the statement.
+#[test]
+fn like_reads_the_text_of_a_timestamp() {
+    let s = session();
+    let sql = "with m as (select '2024-01-02 03:00:00'::timestamp_ntz n, \
+               '2024-01-02 03:00:00'::timestamp_ltz l) select n like '2024-01-02 %', \
+               l ilike '2024-01-02 %', n not like '2023%', n like any ('2023%', '%03:00%') from m";
+    assert_eq!(rows(&s, sql).unwrap(), ["true|true|true|true"]);
+    for like in ["? like x'3230323425'", "x'3230323425' like ?"] {
+        let sql = format!(
+            "select {}",
+            like.replace('?', "'2024-01-02'::timestamp_ntz")
+        );
+        assert_eq!(rows(&s, &sql).unwrap_err().code, "001044", "{sql}");
+    }
+}
+
+/// Recorded 2026-12-28: a `UNION BY NAME` in parentheses keeps the columns that only its
+/// later branches have, at any level.
+#[test]
+fn a_union_by_name_in_another_keeps_its_columns() {
+    let s = session();
+    rows(&s, "alter session set timezone = 'America/Los_Angeles'").unwrap();
+    let m = "with m as (select '2024-01-01'::date d, '5' s, \
+             '2024-01-02 05:00:00'::timestamp_ntz n, '2024-01-02 05:00:00'::timestamp_ltz l)";
+    let two = "(select 1 y union all by name select s p, d a from m) \
+               union all by name select n b, s p, l a from m";
+    let three = "((select 1 y union by name select s p, d a from m) \
+                 union all by name select d b from m) union by name select n b, s q, n a from m";
+    for (names, union, want) in [
+        (
+            "y, p, a::varchar, b::varchar",
+            two,
+            vec![
+                "1|NULL|NULL|NULL",
+                "NULL|5|2024-01-01 00:00:00.000 -0800|NULL",
+                "NULL|5|2024-01-02 05:00:00.000 -0800|2024-01-02 05:00:00.000",
+            ],
+        ),
+        (
+            "y, p, a::varchar, b::varchar, q",
+            three,
+            vec![
+                "1|NULL|NULL|NULL|NULL",
+                "NULL|5|2024-01-01 00:00:00.000|NULL|NULL",
+                "NULL|NULL|2024-01-02 05:00:00.000|2024-01-02 05:00:00.000|5",
+                "NULL|NULL|NULL|2024-01-01 00:00:00.000|NULL",
+            ],
+        ),
+    ] {
+        let sql = format!("{m} select {names} from ({union}) order by 1, 2, 3, 4");
+        assert_eq!(rows(&s, &sql).unwrap(), want, "{sql}");
+        // In this order, with each of them.
+        let count = names.split(", ").count();
+        let sql = format!("{m} select * from ({union})");
+        for row in rows(&s, &sql).unwrap() {
+            assert_eq!(row.split('|').count(), count, "{sql}: {row}");
+        }
+    }
+}
+
+/// The error is that of the statement as far as it could be converted.
+#[test]
+fn a_set_operation_that_is_converted_reports_what_is_left() {
+    let s = session();
+    let from = "from (select '2024-01-01'::date x union all select '2024-01-02'::timestamp_ntz)";
+    let error = rows(&s, &format!("select hour(x), date_part(foo, x) {from}")).unwrap_err();
+    assert!(!error.message.contains("hour"), "{}", error.message);
+    let sql = "with a as (select '2024-01-01'::timestamp_ntz x \
+               union all select '2024-01-02'::timestamp_tz) select hour(x) from a";
+    assert_eq!(rows(&s, sql).unwrap_err().code, "001790");
+}
+
+/// Recorded 2026-12-27: the time between two instants. In this zone the
+/// `TIMESTAMP_LTZ` is no other time than the `TIMESTAMP_NTZ` that is written the same.
+#[test]
+fn the_time_between_timestamps_is_in_the_zone_of_the_session() {
+    let s = session();
+    let zone = "alter session set timezone = 'America/Los_Angeles'";
+    rows(&s, zone).unwrap();
+    for (left, right) in [("ltz", "ntz"), ("ltz", "ltz"), ("ntz", "ntz")] {
+        let sql = format!(
+            "select ('2024-01-02'::timestamp_{left} - '2024-01-01'::timestamp_{right}) \
+             = interval '1' day"
+        );
+        assert_eq!(rows(&s, &sql).unwrap(), ["true"], "{sql}");
+    }
+}
+
+/// The type of one `UNION` can depend on that of another in it, which is a `DATE` until
+/// its first branch is converted.
+#[test]
+fn unions_in_unions_get_the_highest_timestamp() {
+    let s = session();
+    for sql in [
+        "alter session set timezone = 'America/Los_Angeles'",
+        "create table t (n timestamp_ntz, l timestamp_ltz, z timestamp_tz)",
+        "insert into t select '2024-07-03 05:00:00', '2024-07-03 05:00:00', \
+         '2024-07-03 05:00:00 +0000'",
+    ] {
+        rows(&s, sql).unwrap();
+    }
+    let inner = |column: &str| {
+        format!("with i as (select '2024-07-02'::date y union all select {column} from t)")
+    };
+    for (sql, want) in [
+        (
+            format!(
+                "{} select x::varchar from (select '2024-07-01'::date x \
+                 union all select y from i union all select n from t)",
+                inner("z")
+            ),
+            [
+                "2024-07-01 00:00:00.000 -0700",
+                "2024-07-02 00:00:00.000 -0700",
+                "2024-07-03 05:00:00.000 -0700",
+                "2024-07-03 05:00:00.000 Z",
+            ],
+        ),
+        (
+            format!(
+                "{} select x::varchar from (select '2024-07-02 05:00:00 +0000' x \
+                 union all select y from i union all select n from t)",
+                inner("l")
+            ),
+            [
+                "2024-07-01 22:00:00.000 -0700",
+                "2024-07-02 00:00:00.000 -0700",
+                "2024-07-03 05:00:00.000 -0700",
+                "2024-07-03 05:00:00.000 -0700",
+            ],
+        ),
+    ] {
+        assert_eq!(rows(&s, &sql).unwrap(), want, "{sql}");
+    }
+    // The first timestamp has to be the `TIMESTAMP_TZ`.
+    let sql = "with i as (select '2024-07-02' y union all select n from t) \
+               select '2024-07-02'::date x union all select y from i union all select z from t";
+    assert_eq!(rows(&s, sql).unwrap_err().code, "001790");
+    // The outer one has the digits of the timestamp in the inner one.
+    let sql = "select x::varchar, date_part(nanosecond, x) from (select * from \
+               (select '2024-07-02'::date x union all (select dateadd(ns, 5, z) from t \
+               union select '2024-07-02'::date)) union select '2024-07-02'::date)";
+    let want = [
+        "2024-07-02 00:00:00.000 -0700|0",
+        "2024-07-03 05:00:00.000 Z|5",
+    ];
+    assert_eq!(rows(&s, sql).unwrap(), want);
+    // The second one can't be converted in the text, but nothing computes with it.
+    let sql = "with recursive a(x) as (select '2024-07-02'::date d union all select n from t), \
+               b(y) as (select '2024-07-02'::date d union all select z from t) \
+               select x::timestamp_tz r from a union all select y from b";
+    assert_eq!(rows(&s, sql).unwrap().len(), 4);
+    // Nor can the second one here, which the outer one gets its type from.
+    let sql = "with recursive a(x) as (select null union all select '2024-07-02 05:00:00 +0000'), \
+               b(y) as (select '2024-07-02'::date d union all select l from t) \
+               select r::varchar from (select x r from a union all select max(y) from b)";
+    let want = [
+        "2024-07-01 22:00:00.000 -0700",
+        "2024-07-03 05:00:00.000 -0700",
+        "NULL",
+    ];
+    assert_eq!(rows(&s, sql).unwrap(), want);
+}
+
+/// Recorded 2026-12-28.
+#[test]
+fn a_string_in_a_union_takes_its_offset_to_the_type_of_the_outer_one() {
+    let s = session();
+    let zone = "alter session set timezone = 'America/Los_Angeles'";
+    rows(&s, zone).unwrap();
+    let (text, five) = ("'2024-01-02 05:00:00 +0000'", "2024-01-02 05:00:00.000");
+    let (first, second, third) = (
+        "2024-01-01 00:00:00.000",
+        "2024-01-02 00:00:00.000",
+        "2024-01-03 00:00:00.000",
+    );
+    for (inner, outer, want) in [
+        (
+            format!("null y union all select {text}"),
+            ["'2024-01-01'::date", "'2024-01-03'::timestamp_ntz"],
+            [first, five, third, "NULL"].map(String::from),
+        ),
+        (
+            format!("null y union all select {text}"),
+            ["'2024-01-01'::timestamp_ntz", "'2024-01-03'::timestamp_ltz"],
+            [
+                format!("{first} -0800"),
+                "2024-01-01 21:00:00.000 -0800".to_string(),
+                format!("{third} -0800"),
+                "NULL".to_string(),
+            ],
+        ),
+        // The inner one is a `DATE` by itself.
+        (
+            format!("'2024-01-01'::date y union all select {text}"),
+            [text, "'2024-01-03'::timestamp_ntz"],
+            [first, second, five, third].map(String::from),
+        ),
+        (
+            "'2024-01-03'::timestamp_ltz y union all select '2024-01-02'::date".to_string(),
+            [text, "'2024-01-01'::date"],
+            [
+                format!("{first} -0800"),
+                "2024-01-01 21:00:00.000 -0800".to_string(),
+                format!("{second} -0800"),
+                format!("{third} -0800"),
+            ],
+        ),
+    ] {
+        let [a, b] = outer;
+        let sql = format!(
+            "with i as (select {inner}) select x::varchar \
+             from (select {a} x union all select y from i union all select {b})"
+        );
+        assert_eq!(rows(&s, &sql).unwrap(), want, "{sql}");
+    }
+}
+
+/// Recorded 2026-12-27. What reads a `UNION` whose first branch is a `DATE` sees the
+/// timestamp that a later one makes of it: midnight in the session's zone.
+#[test]
+fn a_union_that_starts_with_a_date_is_read_as_a_timestamp() {
+    let s = session();
+    let zone = "alter session set timezone = 'America/Los_Angeles'";
+    rows(&s, zone).unwrap();
+    let sql = "select x = d, x between d and d, decode(x, d, 1, 2), \
+               datediff(hour, x, '2024-01-02 06:00:00'::timestamp_ntz), nullif(d, x) \
+               from (select '2024-01-02'::date x, '2024-01-02'::date d \
+               union all select '2024-01-02'::timestamp_ltz, '2024-01-02'::date)";
+    assert_eq!(rows(&s, sql).unwrap(), ["true|true|1|6|NULL"; 2]);
+    // The branches of a chain are converted together, and one in brackets by itself.
+    let text = "select '2024-07-02 05:00:00 +0000' x";
+    let ntz = "select '2024-07-02 05:00:00'::timestamp_ntz x";
+    let ltz = "select '2024-07-02 05:00:00'::timestamp_ltz x";
+    let five = "2024-07-02 05:00:00.000 -0700";
+    for (sql, first) in [
+        (
+            format!("{text} union all {ntz} union all {ltz}"),
+            "2024-07-01 22:00:00.000 -0700",
+        ),
+        (
+            format!("{ntz} union all {text} union all {ltz}"),
+            "2024-07-01 22:00:00.000 -0700",
+        ),
+        (format!("({text} union all {ntz}) union all {ltz}"), five),
+    ] {
+        let sql = format!("select x::varchar from ({sql})");
+        assert_eq!(rows(&s, &sql).unwrap(), [first, five, five], "{sql}");
+    }
+    // The text of this one doesn't say which branch is the first.
+    let sql = "with recursive t(z) as (select '2024-01-02'::date d \
+               union all select '2024-01-03 05:00:00'::timestamp_ntz) \
+               select z = '2024-01-02', year(z), z::varchar from t";
+    let want = [
+        "false|2024|2024-01-03 05:00:00.000",
+        "true|2024|2024-01-02 00:00:00.000",
+    ];
+    assert_eq!(rows(&s, sql).unwrap(), want);
+}
+
 /// Recorded 2026-12-27. A `UNION` of several branches has the timestamp's type before
 /// anything else asks for it: a `NULL` or a `VARIANT` after them doesn't change it.
 #[test]

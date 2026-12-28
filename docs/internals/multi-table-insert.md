@@ -21,7 +21,6 @@ The query runs once, so a random value or a sequence in it is the same for all t
 ## Differences
 
 - A session that reads while the statement commits can see one table's new rows before another's ([transactions](transactions.md): there is no isolation). If the catalog's store itself fails between two tables, those written before stay.
-- An aggregate in a condition or a value is `SNOWMOCK-0001`; Snowflake fails with `000979`.
 - A condition that is no boolean is `001044` as on Snowflake, but at position 0 instead of -1, and a number literal of the query is `NUMBER(38,0)` in it.
 - A sequence or `AUTOINCREMENT` value for a column that a clause leaves out is taken for every row of the query, also one that the clause doesn't take, so more values are used up. What Snowflake does isn't recorded.
 - A subquery in a `WHEN` condition works as far as the engine can plan it. Snowflake fails on some with an internal error (`IN (SELECT …)`, recorded).
@@ -38,6 +37,7 @@ Run on 2026-12-26. `crates/service/tests/recorded/insert_multi.txt` holds the st
 - A string constant is read as JSON by a `VARIANT` column, a string column of the query is `002023`.
 - `INSERT FIRST` without `WHEN` is `001034`, `ELSE` without `WHEN` `001036`, an `INTO` before the first `WHEN` `001033`, a view as a target `001759`.
 - A `VALUES` list is not a query here.
+- An aggregate in a condition or a value is `000979`, which names the query's first column as `"values"` has it, whatever the aggregate reads (2026-12-27). Window functions and aggregates in a subquery are taken. An unknown name in any condition or value is reported before it.
 
 ## Not verified against Snowflake
 

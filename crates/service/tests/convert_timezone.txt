@@ -83,14 +83,10 @@ snowmock: ERR 1003 42000 SQL compilation error:\nsyntax error: sql parser error:
 '2024-01-02 03:04:05.123456789 +0530'::timestamp_tz::varchar(40) => 2024-01-02 03:04:05.123 +0530 VARCHAR(40)[LOB]
 '2024-01-02 03:04:05.123456789 +0530'::timestamp_tz::time(0) => 03:04:05 TIME(0)[SB4]
 '2024-01-02 03:04:05.123456789 +0530'::timestamp_tz::number => ERR 1007 22023 SQL compilation error:\ninvalid type [CAST(TO_TIMESTAMP_TZ('2024-01-02 03:04:05.123456789 +0530') AS NUMBER(38,0))] for parameter 'TO_NUMBER'
-snowmock: ERR SNOWMOCK-0001
 '2024-01-02 03:04:05.123456789 +0530'::timestamp_tz::boolean => ERR 1007 22023 SQL compilation error:\ninvalid type [CAST(TO_TIMESTAMP_TZ('2024-01-02 03:04:05.123456789 +0530') AS BOOLEAN)] for parameter 'TO_BOOLEAN'
-snowmock: ERR SNOWMOCK-0001
 '2024-01-02 03:04:05.123456789 +0530'::timestamp_tz::variant => 2024-01-02 03:04:05.123 +0530 VARIANT[LOB]
 '2024-01-02 03:04:05.123456789 +0530'::timestamp_tz::binary => ERR 1007 22023 SQL compilation error:\ninvalid type [CAST(TO_TIMESTAMP_TZ('2024-01-02 03:04:05.123456789 +0530') AS BINARY(67108864))] for parameter 'TO_BINARY'
-snowmock: ERR SNOWMOCK-0001
 '2024-01-02 03:04:05.123456789 +0530'::timestamp_tz::float => ERR 1007 22023 SQL compilation error:\ninvalid type [CAST(TO_TIMESTAMP_TZ('2024-01-02 03:04:05.123456789 +0530') AS FLOAT)] for parameter 'TO_DOUBLE'
-snowmock: ERR SNOWMOCK-0001
 to_timestamp_ntz('2024-01-02 03:04:05.123456789 +0530'::timestamp_tz) => 2024-01-02 03:04:05.123 TIMESTAMP_NTZ(9)[SB16]
 to_timestamp_ltz('2024-01-02 03:04:05.123456789 +0530'::timestamp_tz) => 2024-01-01 13:34:05.123 -0800 TIMESTAMP_LTZ(9)[SB16]
 to_timestamp_tz('2024-01-02 03:04:05.123456789 +0530'::timestamp_tz) => 2024-01-02 03:04:05.123 +0530 TIMESTAMP_TZ(9)[SB16]

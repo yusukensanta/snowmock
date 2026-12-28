@@ -20,8 +20,8 @@ use crate::walk::{Visit, VisitMut, visit_expressions, visit_relations_mut};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName, ObjectNamePart,
-    Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableAlias,
-    TableAliasColumnDef, TableFactor, TableWithJoins, Value, Visitor, VisitorMut,
+    Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetQuantifier, Statement,
+    TableAlias, TableAliasColumnDef, TableFactor, TableWithJoins, Value, Visitor, VisitorMut,
 };
 
 use crate::names::ObjName;
@@ -107,27 +107,97 @@ pub fn view_comments(definition: &str) -> SfResult<Vec<Option<String>>> {
 pub fn view_definition(definition: &str) -> SfResult<ViewDefinition> {
     let (columns, text) = generic::view_parts(definition)?;
     let columns = columns.into_iter().map(|(name, _)| name).collect();
-    if matches!(mark(&text)?, Cow::Owned(_)) {
+    compile(columns, &text, |_| Ok(()))
+}
+
+/// Takes the parentheses off `AS ((query))`: the engine doesn't find the name
+/// of a recursive query inside them.
+fn unwrap_cte_body(statement: &mut Statement) {
+    let Statement::Query(query) = statement else {
+        return;
+    };
+    for cte in query.with.iter_mut().flat_map(|with| &mut with.cte_tables) {
+        while let SetExpr::Query(inner) = cte.query.body.as_ref()
+            && cte.query.with.is_none()
+            && cte.query.order_by.is_none()
+            && cte.query.limit_clause.is_none()
+            && cte.query.fetch.is_none()
+        {
+            let inner = inner.clone();
+            cte.query = inner;
+        }
+    }
+}
+
+/// [`view_definition`] for `CREATE RECURSIVE VIEW name`, whose query is read
+/// as `WITH RECURSIVE name (columns) AS (query) SELECT * FROM name` (recorded
+/// 2026-12-28).
+///
+/// # Errors
+/// As [`view_definition`].
+pub fn recursive_view_definition(name: &str, definition: &str) -> SfResult<ViewDefinition> {
+    let (columns, text) = generic::view_parts(definition)?;
+    let columns: Vec<String> = columns.into_iter().map(|(name, _)| name).collect();
+    // What the query itself is checked for, such as an item without a name.
+    let written = compile(columns.clone(), &text, |_| Ok(()))?;
+    if !columns.is_empty() && written.query.width().is_some_and(|n| n != columns.len()) {
+        return Err(SfError::new(
+            "001087",
+            "42601",
+            format!(
+                "SQL compilation error:\nMismatch between number of columns produced by \
+                 '{name}_RECURSIVE_CTE' and the number of aliases specified."
+            ),
+        ));
+    }
+    let quoted = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
+    let name = quoted(name);
+    let mut list = columns
+        .iter()
+        .map(|c| quoted(c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if !list.is_empty() {
+        list = format!("({list})");
+    }
+    // On its own line, as the query can end in a comment.
+    let whole = format!("WITH RECURSIVE {name} {list} AS (\n{text}\n) SELECT * FROM {name}");
+    Ok(ViewDefinition {
+        has_unnamed: written.has_unnamed && columns.is_empty(),
+        ..compile(columns, &whole, |statement| {
+            unwrap_cte_body(statement);
+            crate::cte_names::check(statement)
+        })?
+    })
+}
+
+fn compile(
+    columns: Vec<String>,
+    text: &str,
+    prepare: impl FnOnce(&mut Statement) -> SfResult<()>,
+) -> SfResult<ViewDefinition> {
+    if matches!(mark(text)?, Cow::Owned(_)) {
         return Err(SfError::not_supported("a view that reads staged files"));
     }
-    let mut statements = limits::parse(&text)?;
+    let mut statements = limits::parse(text)?;
     let (Some(mut statement), true) = (statements.pop(), statements.is_empty()) else {
         return Err(one_query());
     };
-    crate::connect_by::rewrite(&mut statement, &text)?;
+    crate::connect_by::rewrite(&mut statement, text)?;
+    prepare(&mut statement)?;
     let Statement::Query(query) = statement else {
         return Err(one_query());
     };
     // A clause that the engine would drop is refused in a view's query too (#354).
     crate::ignored::check(&query)?;
-    crate::qualify::check(&query, &text)?;
+    crate::qualify::check(&query, text)?;
     crate::check_functions(&query)?;
     select::reject_sign_stacks(&query)?;
     Ok(ViewDefinition {
         columns,
         has_binds: has_binds(&query),
         has_unnamed: has_unnamed(&query),
-        query: SqlQuery::new(*query, &text),
+        query: SqlQuery::new(*query, text),
     })
 }
 
@@ -604,6 +674,36 @@ impl VisitorMut for Expand<'_, '_> {
 }
 
 impl SqlQuery {
+    /// The number of columns, where the text says it: the items of the first
+    /// `SELECT`, none of them a `*`.
+    fn width(&self) -> Option<usize> {
+        let mut body = self.query.body.as_ref();
+        loop {
+            match body {
+                SetExpr::Select(select) => {
+                    let items = &select.projection;
+                    return (items.iter())
+                        .all(|item| {
+                            matches!(
+                                item,
+                                SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
+                            )
+                        })
+                        .then_some(items.len());
+                }
+                // `BY NAME` adds up the columns of both sides.
+                SetExpr::SetOperation {
+                    left,
+                    set_quantifier:
+                        SetQuantifier::All | SetQuantifier::Distinct | SetQuantifier::None,
+                    ..
+                } => body = left,
+                SetExpr::Query(query) => body = &query.body,
+                _ => return None,
+            }
+        }
+    }
+
     /// The query with every table reference written as the full name
     /// `resolve` returns for it. No name in it then depends on where the
     /// query is read from, and none can be taken for a CTE.

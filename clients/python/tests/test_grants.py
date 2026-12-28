@@ -274,3 +274,36 @@ def test_what_snowmock_cannot_do_is_refused(cur):
         with pytest.raises(ProgrammingError) as err:
             cur.execute(sql)
         assert "SNOWMOCK-0001" in str(err.value) or "not supported" in err.value.msg, sql
+
+
+def test_a_database_role_takes_privileges(connect):
+    cur = connect().cursor()
+    cur.execute("create database py_dbrole")
+    cur.execute("create table py_dbrole.public.t (a int)")
+    cur.execute("create database role py_dbrole.reader")
+    cur.execute("grant select on table py_dbrole.public.t to database role py_dbrole.reader")
+    cur.execute("show grants to database role py_dbrole.reader")
+    at = {d[0]: i for i, d in enumerate(cur.description)}
+    rows = [(r[at["privilege"]], r[at["granted_on"]], r[at["granted_to"]]) for r in cur]
+    assert rows == [
+        ("USAGE", "DATABASE", "DATABASE_ROLE"),
+        ("SELECT", "TABLE", "DATABASE_ROLE"),
+    ]
+    cur.execute("drop database py_dbrole")
+
+
+def test_a_database_role_is_granted_to_a_role(connect):
+    cur = connect().cursor()
+    cur.execute("create database py_dbrole_of")
+    cur.execute("create role py_dbrole_holder")
+    cur.execute("create database role py_dbrole_of.reader")
+    cur.execute("grant database role py_dbrole_of.reader to role py_dbrole_holder")
+    cur.execute("show grants of database role py_dbrole_of.reader")
+    at = {d[0]: i for i, d in enumerate(cur.description)}
+    rows = [(r[at["role"]], r[at["granted_to"]], r[at["grantee_name"]]) for r in cur]
+    assert rows == [("PY_DBROLE_OF.READER", "ROLE", "PY_DBROLE_HOLDER")]
+    cur.execute("show database roles in database py_dbrole_of")
+    at = {d[0]: i for i, d in enumerate(cur.description)}
+    assert [(r[at["name"]], r[at["granted_to_roles"]]) for r in cur] == [("READER", 1)]
+    cur.execute("drop database py_dbrole_of")
+    cur.execute("drop role py_dbrole_holder")

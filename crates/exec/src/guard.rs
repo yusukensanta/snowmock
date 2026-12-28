@@ -1246,8 +1246,9 @@ fn class_of(condition: &Expr, schema: &DFSchema) -> Option<(Class, bool)> {
     } else {
         None
     };
+    let condition = nested.unwrap_or_else(|| condition.clone());
     let planned = create_physical_expr(
-        nested.as_ref().unwrap_or(condition),
+        &crate::ltz::with_own_casts(condition, schema).ok()?,
         schema,
         &ExecutionProps::new(),
         &PhysicalPlanningContext::default(),

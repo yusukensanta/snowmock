@@ -1,5 +1,44 @@
 # Changelog
 
+## [0.18.0](https://github.com/yusukensanta/snowmock/compare/v0.17.0...v0.18.0) (2026-12-27)
+
+
+### Features
+
+* **catalog:** store grants to and of database roles apart ([#1152](https://github.com/yusukensanta/snowmock/issues/1152)) ([7d9aeef](https://github.com/yusukensanta/snowmock/commit/7d9aeefda40adb180e8795abe5b3172a8fe7969f))
+* **exec:** an unload writes columns in the file format's date and binary formats ([#1130](https://github.com/yusukensanta/snowmock/issues/1130)) ([caffe45](https://github.com/yusukensanta/snowmock/commit/caffe45ad9cdcb4376f4e581664cbd454de4380c))
+* **exec:** COPY takes a RECORD_DELIMITER other than a line feed ([#1112](https://github.com/yusukensanta/snowmock/issues/1112)) ([5063a7e](https://github.com/yusukensanta/snowmock/commit/5063a7e41824526487cf4357cc59237b476b5d68))
+* **exec:** COPY takes ESCAPE, and any ESCAPE_UNENCLOSED_FIELD ([#1119](https://github.com/yusukensanta/snowmock/issues/1119)) ([16a6d35](https://github.com/yusukensanta/snowmock/commit/16a6d356a6332a1736d79bc975554cb7add32272))
+* **exec:** read timestamp columns that a file has in 128 bits ([#1131](https://github.com/yusukensanta/snowmock/issues/1131)) ([c2eab08](https://github.com/yusukensanta/snowmock/commit/c2eab08cd5bc6b82f0549b5ed1c825e0cf1b2969))
+* **exec:** TO_CHAR of a FLOAT with a number format ([#1105](https://github.com/yusukensanta/snowmock/issues/1105)) ([5e88602](https://github.com/yusukensanta/snowmock/commit/5e8860203dea69b0f7b2e88dbf20b7af39fcb0b8))
+* **exec:** unload CSV and JSON with zstd, bz2, brotli and deflate ([#1125](https://github.com/yusukensanta/snowmock/issues/1125)) ([4802385](https://github.com/yusukensanta/snowmock/commit/480238547879cb375b51f7891196c638681699f7))
+* **service:** future grants on functions and procedures ([#1138](https://github.com/yusukensanta/snowmock/issues/1138)) ([c083996](https://github.com/yusukensanta/snowmock/commit/c083996d1e9d5fcfd901ad8afa194d76486b4dc9))
+* **service:** grants on functions and procedures ([#1132](https://github.com/yusukensanta/snowmock/issues/1132)) ([e24b25a](https://github.com/yusukensanta/snowmock/commit/e24b25a9849d92e6225d72f7dc962e374f71faa7))
+* **service:** privileges granted to users ([#1144](https://github.com/yusukensanta/snowmock/issues/1144)) ([b49e311](https://github.com/yusukensanta/snowmock/commit/b49e31163157cc674c96ab892fddecfe039adb7a))
+
+
+### Bug Fixes
+
+* **catalog:** leave a grant of an unknown kind of grantee alone ([#1147](https://github.com/yusukensanta/snowmock/issues/1147)) ([1b1ce50](https://github.com/yusukensanta/snowmock/commit/1b1ce50d09e3ca43efe9d614aacb138e07f894e3))
+* **exec:** a string function has its length in a recursive step too ([#1142](https://github.com/yusukensanta/snowmock/issues/1142)) ([7b5e1fb](https://github.com/yusukensanta/snowmock/commit/7b5e1fbea4a938b04b7f9a3f402c827b6bdcbb51))
+* **exec:** an error instead of a panic for more than 2 GB of values in a batch ([#1100](https://github.com/yusukensanta/snowmock/issues/1100)) ([a99d523](https://github.com/yusukensanta/snowmock/commit/a99d5230d209159d97ca2b36784b8a3de6fadfa7))
+* **exec:** in a small join tree a key that can fail comes after the other joins ([#1104](https://github.com/yusukensanta/snowmock/issues/1104)) ([0830e01](https://github.com/yusukensanta/snowmock/commit/0830e01e39e8fb1e5cf75ab705ac2d26fcf6914b))
+* **exec:** lengths of a VALUES column of constants ([#1134](https://github.com/yusukensanta/snowmock/issues/1134)) ([fbd8109](https://github.com/yusukensanta/snowmock/commit/fbd81090fecfe10a44aa7c6a7017906b38d46cda))
+* **exec:** main compiles again ([#1145](https://github.com/yusukensanta/snowmock/issues/1145)) ([cc3ef64](https://github.com/yusukensanta/snowmock/commit/cc3ef64863e75210c382630d977ed8cb55fa27d7))
+* **exec:** read a constant string of a CTAS list as JSON ([#1120](https://github.com/yusukensanta/snowmock/issues/1120)) ([808c606](https://github.com/yusukensanta/snowmock/commit/808c60676ae296908b03facf84050df876a813d6))
+* **exec:** STDDEV of a NUMBER is the root of its rounded variance ([#1129](https://github.com/yusukensanta/snowmock/issues/1129)) ([4b3c4a1](https://github.com/yusukensanta/snowmock/commit/4b3c4a19990292d1895cbcf577b9b9ca78bbc957))
+* **service:** a dropped stage loses its files and can't be undropped ([#1133](https://github.com/yusukensanta/snowmock/issues/1133)) ([cebf7a2](https://github.com/yusukensanta/snowmock/commit/cebf7a2fd15247c9a30a34e27d3aa685662ff0c3))
+* **service:** SET from a query with no rows makes every variable NULL ([#1123](https://github.com/yusukensanta/snowmock/issues/1123)) ([31aaef0](https://github.com/yusukensanta/snowmock/commit/31aaef03aad20ee40d9db80c0d982f7f6413d0be))
+* **sql:** a * beside a column it gives, over several subqueries or a nested * ([#1124](https://github.com/yusukensanta/snowmock/issues/1124)) ([1e8460d](https://github.com/yusukensanta/snowmock/commit/1e8460d8909bc6c8114295094ed0d860c2e7f183))
+* **sql:** a column a recursive step only copies keeps the anchor type ([#1117](https://github.com/yusukensanta/snowmock/issues/1117)) ([184a6f7](https://github.com/yusukensanta/snowmock/commit/184a6f7f5bb0729c9a3c738fea253871b01df73a))
+* **sql:** a CTAS column list can mix names with and without types ([#1108](https://github.com/yusukensanta/snowmock/issues/1108)) ([8d1b6cc](https://github.com/yusukensanta/snowmock/commit/8d1b6cc7a53d8108b8fe0ae2e2fe5e600a968092))
+* **storage:** a PUT that is cut leaves no file with another file's size and MD5 ([#1102](https://github.com/yusukensanta/snowmock/issues/1102)) ([3514ced](https://github.com/yusukensanta/snowmock/commit/3514cedd4815402eee3a5fdf01d947f973ab4a54))
+
+
+### Performance Improvements
+
+* **exec:** conditions with a format or a time zone drop rows below a join ([#1103](https://github.com/yusukensanta/snowmock/issues/1103)) ([107e989](https://github.com/yusukensanta/snowmock/commit/107e98936ecc1db3a02c58012c2f4a4150dd06c9))
+
 ## [0.17.0](https://github.com/yusukensanta/snowmock/compare/v0.16.0...v0.17.0) (2026-12-27)
 
 

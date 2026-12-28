@@ -12,7 +12,7 @@
 //! default keeps the value's type, which the text has to fit.
 
 use crate::instants::is_ntz_or_ltz;
-use crate::typing::TypeOf as _;
+use crate::typing::{IsBytes as _, TypeOf as _};
 use arrow::datatypes::DataType;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, ScalarValue};
@@ -26,7 +26,7 @@ use snowmock_core::SfError;
 use crate::format_funcs::scale_of;
 use crate::ltz::{input_schema, map_named};
 use crate::timestamp_tz::{self, is_timestamp_tz};
-use crate::{mixed_texts, widths};
+use crate::{mixed_bytes, mixed_texts, widths};
 
 /// Makes the default of a `TIMESTAMP_TZ` in `LAG` or `LEAD` one too, if it is a
 /// text, date or timestamp (recorded 2026-12-27, #918). Whether it did. The other
@@ -100,7 +100,12 @@ fn checked_number(default: &Expr, value: &Expr, schema: &DFSchema) -> Result<()>
 /// Reads the value of `LAG` or `LEAD` and its default as one type, as a
 /// conditional of the two is (recorded 2026-12-27, #942). Whether that changed
 /// either.
-fn shifted(value: &mut Expr, default: &mut Expr, schema: &DFSchema) -> Result<bool> {
+fn shifted(
+    value: &mut Expr,
+    default: &mut Expr,
+    schema: &DFSchema,
+    time_zone: &str,
+) -> Result<bool> {
     // The type of a text default depends on what it says, which the planner
     // didn't know.
     if value.type_of(schema)?.is_numeric() && default.type_of(schema)?.is_string() {
@@ -108,7 +113,7 @@ fn shifted(value: &mut Expr, default: &mut Expr, schema: &DFSchema) -> Result<bo
     }
     let before = (value.clone(), default.clone());
     let tag = Arc::new(widths::tag_function());
-    mixed_texts::convert(&mut [&mut *value, &mut *default], schema, &tag)?;
+    mixed_texts::convert(&mut [&mut *value, &mut *default], schema, &tag, time_zone)?;
     if (&*value, &*default) == (&before.0, &before.1) {
         return Ok(false);
     }
@@ -129,7 +134,12 @@ fn tuple(expr: &mut Expr) -> Option<&mut Vec<Expr>> {
     }
 }
 
-fn expr(mut expr: Expr, schema: &DFSchema, cast: &ScalarUDF) -> Result<Transformed<Expr>> {
+fn expr(
+    mut expr: Expr,
+    schema: &DFSchema,
+    cast: &ScalarUDF,
+    time_zone: &str,
+) -> Result<Transformed<Expr>> {
     let mut changed = false;
     match &mut expr {
         Expr::InList(list) => {
@@ -159,9 +169,16 @@ fn expr(mut expr: Expr, schema: &DFSchema, cast: &ScalarUDF) -> Result<Transform
         Expr::WindowFunction(w) if matches!(w.fun.name(), "lag" | "lead") => {
             if let [value, _, default, ..] = w.params.args.as_mut_slice() {
                 checked_number(default, value, schema)?;
+                if is_ntz_or_ltz(&value.type_of(schema)?) {
+                    let ty = default.type_of(schema)?;
+                    let time = matches!(ty, DataType::Time64(_) | DataType::Boolean);
+                    if time || ty.is_numeric() || ty.is_bytes() {
+                        return Err(mixed_bytes::unlike(value, default, schema)?);
+                    }
+                }
                 changed = zoned(value, default, schema, cast)?
                     || typed(default, value, schema)?
-                    || shifted(value, default, schema)?;
+                    || shifted(value, default, schema, time_zone)?;
             }
         }
         _ => {}
@@ -175,7 +192,9 @@ pub(crate) fn rewrite(plan: LogicalPlan, time_zone: &str) -> Result<LogicalPlan>
     let cast = timestamp_tz::function(time_zone);
     plan.transform_up_with_subqueries(|node| {
         let schema = input_schema(&node)?;
-        map_named(node, |e| e.transform_up(|e| expr(e, &schema, &cast)))
+        map_named(node, |e| {
+            e.transform_up(|e| expr(e, &schema, &cast, time_zone))
+        })
     })
     .map(|t| t.data)
 }

@@ -57,6 +57,7 @@ use crate::date_trunc::{civil_from_days, instant, local};
 use crate::detect;
 use crate::instants::{self, Stamp, at_offset, is_ltz, is_ntz, is_ntz_or_ltz, ltz_type, ntz_type};
 use crate::lazy;
+use crate::mixed_bytes;
 use crate::number_text;
 use crate::plan_widths;
 use crate::session_formats::OWN_TEXT;
@@ -70,8 +71,10 @@ const SECOND: i128 = 1_000_000_000;
 
 /// The functions to register in every engine session.
 pub(crate) fn functions(time_zone: &str) -> Vec<ScalarUDF> {
+    let branches = [ntz_type(), ltz_type()].map(Op::Branch);
     [Op::ToLtz, Op::TryToLtz]
         .into_iter()
+        .chain(branches)
         .map(|op| udf(op, time_zone))
         .collect()
 }
@@ -373,11 +376,17 @@ enum Op {
     Plain(DataType, bool),
     /// What is text while the SQL is read, beside a timestamp of this type ([`hold_texts`]).
     Beside(DataType),
+    /// The first branch of a `UNION` of this type, which is another one, see
+    /// [`crate::set_types`].
+    Branch(DataType),
 }
 
 /// The names of [`Op::Plain`].
 pub(crate) const STAMP_CAST: &str = "snowmock_stamp_cast";
 pub(crate) const TRY_STAMP_CAST: &str = "snowmock_try_stamp_cast";
+/// Those of [`Op::Branch`].
+const NTZ_BRANCH: &str = "snowmock_ntz_branch";
+pub(crate) const LTZ_BRANCH: &str = "snowmock_ltz_branch";
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Ltz {
@@ -418,7 +427,7 @@ pub(crate) fn cast_of(func: &ScalarUDF) -> Option<(DataType, bool)> {
         Op::TryToLtz => Some((ltz_type(), true)),
         Op::Cast(to, try_) | Op::Plain(to, try_) => Some((to.clone(), *try_)),
         Op::Cell(to) if is_text(to) => Some((to.clone(), false)),
-        Op::Cell(_) | Op::Readable(..) | Op::Beside(_) => None,
+        Op::Cell(_) | Op::Readable(..) | Op::Beside(_) | Op::Branch(_) => None,
     }
 }
 
@@ -434,6 +443,8 @@ impl ScalarUDFImpl for Ltz {
             Op::Plain(_, false) => STAMP_CAST,
             Op::Plain(_, true) => TRY_STAMP_CAST,
             Op::Beside(_) => "snowmock_beside",
+            Op::Branch(ref to) if zoned(to) => LTZ_BRANCH,
+            Op::Branch(_) => NTZ_BRANCH,
         }
     }
 
@@ -469,9 +480,15 @@ impl ScalarUDFImpl for Ltz {
             Op::TryToLtz => (ltz_type(), true),
             Op::Cell(_) => (DataType::Utf8, false),
             Op::Cast(to, try_) | Op::Plain(to, try_) => (to.clone(), *try_),
-            Op::Beside(to) => (to.clone(), false),
+            Op::Beside(to) | Op::Branch(to) => (to.clone(), false),
         };
         let field = Field::new(self.name(), ty, try_ || input.is_nullable());
+        if let Op::Branch(to) = &self.op
+            && Stamp::of(input.data_type()).is_none()
+        {
+            let width = Some(without_digits(to));
+            return Ok(Arc::new(widths::field_with(&field, width)));
+        }
         // As through the engine's cast, the field's metadata stays.
         Ok(Arc::new(field.with_metadata(input.metadata().clone())))
     }
@@ -487,7 +504,7 @@ impl ScalarUDFImpl for Ltz {
             Op::Readable(to, try_) => detect::readable(&array, to, *try_)?,
             Op::Cell(to) => cells(&array, to, tz)?,
             Op::Cast(to, try_) => convert(&array, to, tz, *try_)?,
-            Op::Beside(to) => convert(&array, to, tz, false)?,
+            Op::Beside(to) | Op::Branch(to) => convert(&array, to, tz, false)?,
             Op::Plain(to, try_) => stamp_cast::cast(&array, to, *try_)?,
             op => {
                 let try_ = *op == Op::TryToLtz;
@@ -632,6 +649,30 @@ pub(crate) fn instant_of(expr: &Expr) -> Option<&Column> {
         Expr::Column(column) => Some(column),
         _ => None,
     }
+}
+
+/// `value` cast between a `TIMESTAMP_NTZ` or `TIMESTAMP_LTZ` and a type for which no zone
+/// has a part, such as the engine's own timestamps.
+pub(crate) fn plain(value: Expr, to: DataType) -> Expr {
+    udf(Op::Plain(to, false), "UTC").call(vec![value])
+}
+
+/// `expr` with [`Op::Plain`] in place of the engine's casts from and to timestamps, which
+/// it has none of.
+pub(crate) fn with_own_casts(expr: Expr, schema: &DFSchema) -> Result<Expr> {
+    let own = |value: &mut Expr, to: &DataType, try_: bool| -> Result<Option<Expr>> {
+        Ok(stamp_cast::is_one(&value.type_of(schema)?, to)
+            .then(|| udf(Op::Plain(to.clone(), try_), "UTC").call(vec![std::mem::take(value)])))
+    };
+    expr.transform_up(|mut e| {
+        let call = match &mut e {
+            Expr::Cast(c) => own(&mut c.expr, c.field.data_type(), false)?,
+            Expr::TryCast(c) => own(&mut c.expr, c.field.data_type(), true)?,
+            _ => None,
+        };
+        Ok(call.map_or_else(|| Transformed::no(e), Transformed::yes))
+    })
+    .map(|t| t.data)
 }
 
 /// `filter` with the engine's casts again in place of [`Op::Plain`]: the engine's
@@ -1013,6 +1054,22 @@ fn is_below(ty: &DataType, to: &DataType) -> bool {
     is_text(ty) || *ty == DataType::Date32 || (zoned(to) && Stamp::of(ty) == Some(Stamp::Ntz))
 }
 
+/// Whether a value of type `ty` becomes `beside`, a `TIMESTAMP_NTZ` or `TIMESTAMP_LTZ`, beside a value
+/// of that type.
+pub(crate) fn becomes(ty: &DataType, beside: &DataType) -> bool {
+    matches!(Stamp::of(beside), Some(Stamp::Ntz | Stamp::Ltz)) && is_below(ty, beside)
+}
+
+/// The function that makes the first branch of a `UNION` the timestamp that a branch of
+/// `types` is, if it has another type now: `None` for `own`, that of the first.
+pub(crate) fn branch_function<'a>(
+    own: &DataType,
+    types: impl IntoIterator<Item = &'a DataType>,
+) -> Option<&'static str> {
+    let to = highest(types)?;
+    is_below(own, &to).then_some(if zoned(&to) { LTZ_BRANCH } else { NTZ_BRANCH })
+}
+
 /// The type that values of `types` are compared as if one of them is a `TIMESTAMP_LTZ`
 /// or a `TIMESTAMP_NTZ`.
 fn highest<'a>(types: impl IntoIterator<Item = &'a DataType>) -> Option<DataType> {
@@ -1048,8 +1105,12 @@ pub(crate) fn to_highest(values: &mut [&mut Expr], schema: &DFSchema) -> Result<
 
 /// [`to_highest`] for the arguments of a function that gives one of them back. The
 /// engine doesn't find the type of a timestamp and an untyped `NULL` there.
-pub(crate) fn to_one_type(values: &mut [&mut Expr], schema: &DFSchema) -> Result<bool> {
-    let mut changed = to_highest(values, schema)?;
+pub(crate) fn to_one_type(
+    values: &mut [&mut Expr],
+    schema: &DFSchema,
+    time_zone: &str,
+) -> Result<bool> {
+    let mut changed = meet(values, schema, time_zone)?;
     let types = values
         .iter()
         .map(|v| v.type_of(schema))
@@ -1063,6 +1124,18 @@ pub(crate) fn to_one_type(values: &mut [&mut Expr], schema: &DFSchema) -> Result
         }
     }
     Ok(changed)
+}
+
+/// `text`, which is to be a value of the type `to` if it is still text once the types are
+/// settled, see [`hold_texts`].
+pub(crate) fn hold(text: Expr, to: DataType, time_zone: &str) -> Expr {
+    udf(Op::Beside(to), time_zone).call(vec![text])
+}
+
+/// [`to_highest`] before the types are settled: with [`hold_texts`].
+pub(crate) fn meet(values: &mut [&mut Expr], schema: &DFSchema, time_zone: &str) -> Result<bool> {
+    let held = hold_texts(values, schema, time_zone)?;
+    Ok(to_highest(values, schema)? || held)
 }
 
 /// Gives each text among `values`, compared while the SQL is read, the type of the
@@ -1084,26 +1157,41 @@ pub(crate) fn hold_texts(
     let mut changed = false;
     for (value, ty) in values.iter_mut().zip(&types) {
         if is_text(ty) && !matches!(value, Expr::Literal(..)) {
-            let text = std::mem::take(*value);
-            **value = udf(Op::Beside(to.clone()), time_zone).call(vec![text]);
+            **value = hold(std::mem::take(*value), to.clone(), time_zone);
             changed = true;
         }
     }
     Ok(changed)
 }
 
-/// The type of the timestamp beside a text that [`hold_texts`] held.
+/// The type of the timestamp that a text or the branch of a `UNION` is held for, see
+/// [`settle_texts`].
 pub(crate) fn held(f: &ScalarFunction) -> Option<&DataType> {
     match &f.func.inner().downcast_ref::<Ltz>()?.op {
-        Op::Beside(to) => Some(to),
+        Op::Beside(to) | Op::Branch(to) => Some(to),
         _ => None,
     }
 }
 
+fn is_branch(f: &ScalarFunction) -> bool {
+    [NTZ_BRANCH, LTZ_BRANCH].contains(&f.func.name())
+}
+
+/// The width of a `DATE` or a string as the timestamp type `to` in a `UNION`. Neither has a
+/// scale, so the other branches' stands.
+fn without_digits(to: &DataType) -> Width {
+    if zoned(to) {
+        Width::Ltz(0)
+    } else {
+        Width::Ntz(0)
+    }
+}
+
 /// `plan`, in which each column has its type now, with a cast of each text that
-/// [`hold_texts`] held. What is no text any more stands bare again, so that the comparison
-/// is refused as any other of its types.
+/// [`hold_texts`] held, and of the first branch of a `UNION` ([`crate::set_types`]). A
+/// column that is a number by now is refused beside a timestamp (recorded 2026-12-27).
 pub(crate) fn settle_texts(plan: LogicalPlan) -> Result<LogicalPlan> {
+    let tag = Arc::new(widths::tag_function());
     plan.transform_up_with_subqueries(|node| {
         let schema = input_schema(&node)?;
         map_named(node, |e| {
@@ -1115,8 +1203,15 @@ pub(crate) fn settle_texts(plan: LogicalPlan) -> Result<LogicalPlan> {
                     return Ok(Transformed::no(e));
                 };
                 let mut value = value.clone();
-                if is_text(&value.type_of(&schema)?) {
+                let ty = value.type_of(&schema)?;
+                if is_below(&ty, to) || is_branch(f) && ty.is_null() {
                     cast_to(&mut value, to.clone());
+                    if is_branch(f) && Stamp::of(&ty).is_none() {
+                        value = widths::tag(&tag, value, Some(without_digits(to)));
+                    }
+                } else if !is_branch(f) {
+                    let to = lit(ScalarValue::try_from(to)?);
+                    return Err(mixed_bytes::unlike(&to, &value, &schema)?);
                 }
                 Ok(Transformed::yes(value))
             })
@@ -1178,37 +1273,44 @@ fn cast_to(expr: &mut Expr, to: DataType) {
     *expr = Expr::Cast(Cast::new(Box::new(std::mem::take(expr)), to));
 }
 
-/// The same for the value of an `IN`, `ANY` or `ALL` and the column its subquery
-/// gives.
+/// [`to_highest`] for the value of an `IN`, `ANY` or `ALL` and the column its subquery
+/// gives, or for each value of a row and its column.
 fn subquery_to_highest(
     value: &mut Expr,
     subquery: &mut Subquery,
     schema: &DFSchema,
 ) -> Result<bool> {
     let plan = Arc::clone(&subquery.subquery);
-    let mut columns = plan.schema().iter();
-    let (Some((qualifier, field)), None) = (columns.next(), columns.next()) else {
-        return Ok(false);
+    let of = plan.schema().as_ref();
+    let mut values = match value {
+        Expr::ScalarFunction(row) if row.func.name() == "struct" => row.args.iter_mut().collect(),
+        value => vec![value],
     };
-    let ty = value.type_of(schema)?;
-    let Some(to) = highest([&ty, field.data_type()]) else {
+    if values.len() != of.fields().len() {
         return Ok(false);
-    };
-    if is_below(field.data_type(), &to) {
-        let mut column = Expr::Column(Column::new(qualifier.cloned(), field.name()));
-        cast_to(&mut column, to);
-        let column = column.alias_qualified(qualifier.cloned(), field.name());
-        subquery.subquery = Arc::new(LogicalPlan::Projection(Projection::try_new(
-            vec![column],
-            Arc::clone(&plan),
-        )?));
-        Ok(true)
-    } else if is_below(&ty, &to) {
-        cast_to(value, to);
-        Ok(true)
-    } else {
-        Ok(false)
     }
+    let (mut in_values, mut in_columns) = (false, false);
+    let mut columns = Vec::with_capacity(values.len());
+    for (value, (qualifier, field)) in values.iter_mut().zip(of.iter()) {
+        let mut column = Expr::Column(Column::new(qualifier.cloned(), field.name()));
+        let ty = value.type_of(schema)?;
+        if let Some(to) = highest([&ty, field.data_type()]) {
+            if is_below(field.data_type(), &to) {
+                cast_to(&mut column, to);
+                column = column.alias_qualified(qualifier.cloned(), field.name());
+                in_columns = true;
+            } else if is_below(&ty, &to) {
+                cast_to(value, to);
+                in_values = true;
+            }
+        }
+        columns.push(column);
+    }
+    if in_columns {
+        let projection = Projection::try_new(columns, Arc::clone(&plan))?;
+        subquery.subquery = Arc::new(LogicalPlan::Projection(projection));
+    }
+    Ok(in_values || in_columns)
 }
 
 /// Casts what `expr` compares, or picks its result from.
@@ -1320,7 +1422,6 @@ fn promote_union(union: Union) -> Result<Transformed<LogicalPlan>> {
     if !stale && !union.inputs.iter().any(|input| lacks(input)) {
         return Ok(Transformed::no(LogicalPlan::Union(union)));
     }
-    // A `DATE` or a string has no scale, so the other branches' stands.
     let tag = Arc::new(widths::tag_function());
     let inputs = union
         .inputs
@@ -1340,12 +1441,7 @@ fn promote_union(union: Union) -> Result<Transformed<LogicalPlan>> {
                     };
                     let mut cast = Expr::Cast(Cast::new(Box::new(column), to.clone()));
                     if *f.data_type() == DataType::Date32 || is_text(f.data_type()) {
-                        let width = if zoned(to) {
-                            Width::Ltz(0)
-                        } else {
-                            Width::Ntz(0)
-                        };
-                        cast = widths::tag(&tag, cast, Some(width));
+                        cast = widths::tag(&tag, cast, Some(without_digits(to)));
                     }
                     cast.alias_qualified(qualifier.cloned(), f.name())
                 })
@@ -1518,7 +1614,7 @@ mod tests {
         };
         let t = "(select '2024-01-01'::timestamp n, '2024-01-01'::date d, '2024-01-01' s, 1 i) t";
         for sql in [
-            "select n = s, s < n, d <= n, n is distinct from s, n between s and d from {t}",
+            "select n = s, s < n, d <= n, n <=> s, n between s and d from {t}",
             "select n in (s, d), s in (n, d), nullif(n, s), nullif(d, n) from {t}",
             "select coalesce(n, d), nvl(d, n), nvl2(i, n, d), greatest(n, d, s) from {t}",
             "select case when i = 1 then d else n end, case n when d then 1 end from {t}",

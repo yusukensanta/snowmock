@@ -15,7 +15,7 @@
 //! `GREATEST`, `LEAST`, `MIN` and `MAX` compare the instant and then the offset,
 //! which differs only in which of two equal instants comes back.
 
-use crate::typing::TypeOf as _;
+use crate::typing::{IsBytes as _, TypeOf as _};
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
@@ -23,7 +23,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, DFSchema, ScalarValue};
 use datafusion::error::Result;
 use datafusion::functions_aggregate::expr_fn::min;
-use datafusion::logical_expr::expr::{Case, Cast, Sort};
+use datafusion::logical_expr::expr::{Case, Cast, Like, Sort};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr, RawScalarExpr};
 use datafusion::logical_expr::sqlparser::ast;
 use datafusion::logical_expr::utils::grouping_set_to_exprlist;
@@ -33,7 +33,7 @@ use datafusion::logical_expr::{
 };
 
 use crate::format_funcs::{self, scale_of};
-use crate::instants::{is_ntz_or_ltz, is_temporal, ltz_type};
+use crate::instants::{Stamp, is_ntz_or_ltz, is_temporal, ltz_type};
 use crate::ltz::{input_schema, keys_as_positions, map_named, positions_as_keys};
 use crate::outer_refs;
 use crate::timestamp_tz::{self, is_timestamp_tz};
@@ -223,6 +223,11 @@ fn compare(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
             None => false,
         },
         Expr::Like(like) => {
+            if is_like_of_bytes(like, schema)? {
+                let both = [&*like.expr, &*like.pattern];
+                let types = mixed_bytes::type_names(both, schema)?;
+                return Err(mixed_bytes::invalid_arguments("LIKE", &types));
+            }
             let value = text(&mut like.expr, schema);
             text(&mut like.pattern, schema) || value
         }
@@ -503,8 +508,8 @@ impl Planner {
     }
 }
 
-/// The functions of text that read a `TIMESTAMP_TZ` as its text (recorded 2026-12-27,
-/// #918).
+/// The functions of text that read a timestamp as its text (recorded 2026-12-27, #918).
+/// For a `TIMESTAMP_NTZ` and `TIMESTAMP_LTZ` there are others ([`crate::stamp_guard`]).
 const TEXT_FUNCTIONS: [&str; 6] = [
     "upper",
     "lower",
@@ -514,14 +519,15 @@ const TEXT_FUNCTIONS: [&str; 6] = [
     "character_length",
 ];
 
-/// `expr` as the text that a cast to `VARCHAR` makes of it, if it is a
-/// `TIMESTAMP_TZ`. Whether it is one.
+/// `expr` as the text that a cast to `VARCHAR` makes of it, if it is a timestamp.
+/// Whether it is one.
 fn text(expr: &mut Expr, schema: &DFSchema) -> bool {
-    let tz = is_tz(expr, schema);
-    if tz {
+    let stamp = |ty: DataType| Stamp::of(&ty).is_some();
+    let is_one = expr.type_of(schema).is_ok_and(stamp);
+    if is_one {
         *expr = Expr::Cast(Cast::new(Box::new(std::mem::take(expr)), DataType::Utf8));
     }
-    tz
+    is_one
 }
 
 impl ExprPlanner for Planner {
@@ -565,7 +571,14 @@ impl ExprPlanner for Planner {
         if expr.op == ast::BinaryOperator::StringConcat {
             // A chain is a string already, and asking for its type takes longer
             // the longer it is (#342).
+            let bytes = |e: &Expr| e.type_of(schema).is_ok_and(|t| t.is_bytes());
+            if bytes(&expr.right) {
+                return Ok(PlannerResult::Original(expr));
+            }
             if !concat::is_chain(&expr.left) {
+                if bytes(&expr.left) {
+                    return Ok(PlannerResult::Original(expr));
+                }
                 text(&mut expr.left, schema);
             }
             text(&mut expr.right, schema);
@@ -593,8 +606,26 @@ impl ExprPlanner for Planner {
     }
 }
 
-/// Whether any column or expression of `plan` is a `TIMESTAMP_TZ`.
-fn mentions_tz(plan: &LogicalPlan) -> Result<bool> {
+/// Whether a timestamp and a `BINARY` are beside a `LIKE`.
+fn is_like_of_bytes(like: &Like, schema: &DFSchema) -> Result<bool> {
+    let types = [like.expr.type_of(schema)?, like.pattern.type_of(schema)?];
+    let stamp = types.iter().any(|ty| Stamp::of(ty).is_some());
+    Ok(stamp && types.iter().any(DataType::is_bytes))
+}
+
+fn is_like(expr: &Expr, schema: &DFSchema) -> bool {
+    let Expr::Like(like) = expr else {
+        return false;
+    };
+    [&like.expr, &like.pattern].iter().any(|value| {
+        let ty = value.type_of(schema);
+        ty.is_ok_and(|ty| is_ntz_or_ltz(&ty))
+    })
+}
+
+/// Whether any column or expression of `plan` is a `TIMESTAMP_TZ`, or there is a `LIKE` of
+/// another timestamp, which is of its text too.
+fn applies(plan: &LogicalPlan) -> Result<bool> {
     let mut found = false;
     plan.apply_with_subqueries(|node| {
         found |= node
@@ -605,7 +636,7 @@ fn mentions_tz(plan: &LogicalPlan) -> Result<bool> {
         let schema = input_schema(node)?;
         node.apply_expressions(|expr| {
             expr.apply(|e| {
-                found |= is_tz(e, &schema);
+                found |= is_tz(e, &schema) || is_like(e, &schema);
                 Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
             })
         })?;
@@ -620,7 +651,7 @@ fn mentions_tz(plan: &LogicalPlan) -> Result<bool> {
 
 /// `plan` with each `TIMESTAMP_TZ` compared by its instant.
 pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
-    if !mentions_tz(&plan)? {
+    if !applies(&plan)? {
         return Ok(plan);
     }
     // `GROUPING` has to find its key again after both are rewritten.

@@ -155,11 +155,16 @@ mod tests {
         let seconds: ArrayRef = Arc::new(TimestampSecondArray::from(vec![Some(-1), None]));
         let whole: ArrayRef = Arc::new(arrow::array::Int64Array::from(vec![Some(-5), None]));
         let ends = [Some(i64::MIN.into()), None, Some(-1), Some(i64::MAX.into())];
+        // The engine's own timestamps, which it casts.
+        let own = |array: &ArrayRef| {
+            let values = instants::values(array).unwrap().map(Ok);
+            instants::to_engine(values, overflow).unwrap()
+        };
         for ltz in [false, true] {
             let to = if ltz { ltz_type() } else { ntz_type() };
             for from in [&dates, &seconds, &whole] {
-                let engine = cast_with_options(from, &to, &options).unwrap();
-                assert_eq!(&cast(from, &to, false).unwrap(), &engine);
+                let engine = cast_with_options(from, &ENGINE, &options).unwrap();
+                assert_eq!(&own(&cast(from, &to, false).unwrap()), &engine);
             }
             let stamps = instants::column(ltz, ends.into_iter().map(Ok), overflow).unwrap();
             for to in [
@@ -168,7 +173,7 @@ mod tests {
                 DataType::Timestamp(TimeUnit::Second, None),
                 DataType::Int64,
             ] {
-                let engine = cast_with_options(&stamps, &to, &options).unwrap();
+                let engine = cast_with_options(&own(&stamps), &to, &options).unwrap();
                 assert_eq!(&cast(&stamps, &to, false).unwrap(), &engine, "{to}");
             }
         }

@@ -202,7 +202,6 @@ Invalid argument types for function 'IFF': (NUMBER(38,0), NUMBER(1,0), NUMBER(1,
 > INSERT ALL INTO ~k1 VALUES (MAX(id), 'agg') SELECT id FROM ~src
 ERR 979 42601 SQL compilation error:
 ["values".ID] is not a valid group by expression
-snowmock: ERR SNOWMOCK-0001
 
 > INSERT ALL INTO ~k1 VALUES ("X+1", "'LIT'") SELECT 1 AS "X+1", 'lit'
 [{"#rows inserted":1}]
@@ -266,3 +265,29 @@ Expression type does not match column data type, expecting VARIANT but got VARCH
 > INSERT ALL INTO ~j SELECT '{"c":1}'
 ERR 2023 22000 SQL compilation error:
 Expression type does not match column data type, expecting VARIANT but got VARCHAR(7) for column V
+
+> INSERT ALL WHEN sum(id) > 0 THEN INTO ~t1 (id) VALUES (id) SELECT id, name FROM ~src
+ERR 979 42601 SQL compilation error:
+["values".ID] is not a valid group by expression
+
+> INSERT ALL INTO ~t1 (id) VALUES (max(amt)) SELECT id, name, amt FROM ~src
+ERR 979 42601 SQL compilation error:
+["values".ID] is not a valid group by expression
+
+> INSERT ALL INTO ~t1 (id) VALUES (count(*)) SELECT 1 AS k
+ERR 979 42601 SQL compilation error:
+["values".K] is not a valid group by expression
+
+> INSERT ALL INTO ~t1 (id) VALUES (count(amt) OVER ()) SELECT * FROM ~src
+[{"#rows inserted":3}]
+
+> INSERT ALL INTO ~t1 (id) VALUES ((SELECT max(1))) SELECT * FROM ~src
+[{"#rows inserted":3}]
+
+> INSERT ALL INTO ~t1 (id) VALUES (count(*)) SELECT 1 AS "x y"
+ERR 979 42601 SQL compilation error:
+["values"."x y"] is not a valid group by expression
+
+> INSERT ALL INTO ~t1 (id) VALUES (count(*)) SELECT 1
+ERR 979 42601 SQL compilation error:
+["values"."1"] is not a valid group by expression

@@ -50,7 +50,7 @@ use snowmock_core::{SfError, SfType};
 
 use crate::date_trunc::civil_from_days;
 use crate::format_funcs::{self, Target};
-use crate::instants::{is_ntz, is_temporal};
+use crate::instants::{self, Stamp, is_ntz, is_temporal};
 use crate::ltz::{self, input_schema, map_named};
 use crate::session_formats::{OWN_TEXT, SessionFormats};
 use crate::stamp_cast;
@@ -221,6 +221,10 @@ impl ScalarUDFImpl for Text {
             // A date has one text, which the engine writes otherwise.
             let text = if array.data_type() == &DataType::Date32 {
                 to_text(&array)?
+            } else if let Some(Stamp::Ntz | Stamp::Ltz) = Stamp::of(array.data_type()) {
+                // The engine's text has every digit.
+                let own = instants::to_engine(instants::values(&array)?.map(Ok), ltz::overflow)?;
+                cast(&own, &DataType::Utf8)?
             } else {
                 cast(&array, &DataType::Utf8)?
             };

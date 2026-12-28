@@ -142,3 +142,32 @@ resource "snowflake_grant_ownership" "table" {
     object_name = "\"TF_E2E_DB\".\"OWNED\".\"T\""
   }
 }
+
+# A database role, its privileges inside its database, and who holds it (#433).
+resource "snowflake_database_role" "reader" {
+  database = "TF_E2E_DB"
+  name     = "TF_E2E_DB_ROLE"
+  comment  = "managed by the snowmock e2e test"
+}
+
+resource "snowflake_grant_privileges_to_database_role" "table" {
+  database_role_name = snowflake_database_role.reader.fully_qualified_name
+  privileges         = ["SELECT"]
+  on_schema_object {
+    object_type = "TABLE"
+    object_name = "${local.schema}.\"T\""
+  }
+}
+
+resource "snowflake_grant_privileges_to_database_role" "schema" {
+  database_role_name = snowflake_database_role.reader.fully_qualified_name
+  privileges         = ["USAGE"]
+  on_schema {
+    schema_name = local.schema
+  }
+}
+
+resource "snowflake_grant_database_role" "to_role" {
+  database_role_name = snowflake_database_role.reader.fully_qualified_name
+  parent_role_name   = snowflake_account_role.parent.name
+}

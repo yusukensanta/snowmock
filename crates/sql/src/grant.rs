@@ -17,7 +17,7 @@
 //! SHOW FUTURE GRANTS { IN SCHEMA <name> | IN DATABASE <name> | TO ROLE <role> } [LIMIT <n>]
 //! ```
 //!
-//! Everything else Snowflake's grammar has here (database roles, shares,
+//! Everything else Snowflake's grammar has here (shares,
 //! applications, privileges for users, timed grants of a
 //! role, `INCLUDE HIERARCHY`) is refused as not supported. What a privilege
 //! or a type means is not decided here: the service does that.
@@ -101,6 +101,8 @@ pub enum Who {
     Role(String),
     /// `USER <name>`
     User(String),
+    /// `DATABASE ROLE [<db>.]<name>`
+    DatabaseRole(ObjName),
 }
 
 /// What a `GRANT` or `REVOKE` is about.
@@ -108,6 +110,8 @@ pub enum Who {
 pub enum What {
     /// `ROLE <name>`
     Role(String),
+    /// `DATABASE ROLE [<db>.]<name>`
+    DatabaseRole(ObjName),
     /// `OWNERSHIP`, which is not granted like other privileges: it moves.
     Ownership {
         /// Of what.
@@ -153,8 +157,12 @@ pub enum ShowGrantsOf {
     ToRole(String),
     /// `TO USER <user>`
     ToUser(String),
+    /// `TO DATABASE ROLE [<db>.]<name>`
+    ToDatabaseRole(ObjName),
     /// `OF ROLE <role>`
     OfRole(String),
+    /// `OF DATABASE ROLE [<db>.]<name>`
+    OfDatabaseRole(ObjName),
     /// `SHOW FUTURE GRANTS IN ...`
     FutureIn(Within),
     /// `SHOW FUTURE GRANTS TO ROLE <role>`
@@ -322,7 +330,8 @@ fn privileges(c: &mut Cursor<'_>) -> SfResult<Privileges> {
     }
 }
 
-/// The grantee after `TO` or `FROM`. A role (`of_role`) goes to a role or a user.
+/// The grantee after `TO` or `FROM`. A role (`of_role`) goes to a role or a
+/// user; privileges and a database role (not `of_role`) to what takes them.
 fn who(c: &mut Cursor<'_>, revoke: bool, of_role: bool) -> SfResult<Who> {
     let word = if revoke { "FROM" } else { "TO" };
     if !c.eat(&[word]) {
@@ -331,9 +340,14 @@ fn who(c: &mut Cursor<'_>, revoke: bool, of_role: bool) -> SfResult<Who> {
     if of_role && !matches!(c.word_at(0).as_deref(), Some("ROLE" | "USER")) {
         return Err(syntax("expected ROLE or USER"));
     }
+    // A database role takes privileges; it is no grantee of an account role,
+    // and `TO database` is a role of that name.
+    if !of_role && c.clone().eat(&["DATABASE", "ROLE"]) && !end_of_grantee(c, 2) {
+        c.pos += 2;
+        return Ok(Who::DatabaseRole(name(c, 2)?));
+    }
     for unsupported in [
-        &["DATABASE", "ROLE"][..],
-        &["APPLICATION", "ROLE"],
+        &["APPLICATION", "ROLE"][..],
         &["APPLICATION"],
         &["SHARE"],
         &["SERVICE", "ROLE"],
@@ -387,6 +401,9 @@ fn ownership(c: &mut Cursor<'_>, revoke: bool) -> SfResult<Compiled> {
         ));
     }
     let who = who(c, revoke, false)?;
+    if matches!(who, Who::DatabaseRole(_)) {
+        return Err(SfError::not_supported("GRANT OWNERSHIP to a DATABASE ROLE"));
+    }
     let current = if revoke {
         let _ = c.eat(&["CASCADE"]) || c.eat(&["RESTRICT"]);
         None
@@ -419,8 +436,7 @@ pub(crate) fn compile(c: &mut Cursor<'_>, revoke: bool) -> SfResult<Compiled> {
         return ownership(c, revoke);
     }
     for unsupported in [
-        &["DATABASE", "ROLE"][..],
-        &["APPLICATION", "ROLE"],
+        &["APPLICATION", "ROLE"][..],
         &["SERVICE", "ROLE"],
         &["CALLER"],
         &["INHERITED", "CALLER"],
@@ -432,8 +448,10 @@ pub(crate) fn compile(c: &mut Cursor<'_>, revoke: bool) -> SfResult<Compiled> {
             )));
         }
     }
-    // `GRANT ROLE r TO ...`; a privilege never starts with ROLE.
-    let what = if c.eat(&["ROLE"]) {
+    // `GRANT ROLE r TO ...`; a privilege never starts with ROLE or DATABASE ROLE.
+    let what = if c.eat(&["DATABASE", "ROLE"]) {
+        What::DatabaseRole(name(c, 2)?)
+    } else if c.eat(&["ROLE"]) {
         What::Role(simple_name(c)?)
     } else {
         let privileges = privileges(c)?;
@@ -525,10 +543,14 @@ pub(crate) fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
                 Target::Account => ShowGrantsOf::OnAccount,
                 on => ShowGrantsOf::On(on),
             }
+        } else if c.eat(&["TO", "DATABASE", "ROLE"]) {
+            ShowGrantsOf::ToDatabaseRole(name(c, 2)?)
         } else if c.eat(&["TO", "USER"]) {
             ShowGrantsOf::ToUser(simple_name(c)?)
         } else if c.eat(&["TO"]) {
             ShowGrantsOf::ToRole(role_after(c, "TO")?)
+        } else if c.eat(&["OF", "DATABASE", "ROLE"]) {
+            ShowGrantsOf::OfDatabaseRole(name(c, 2)?)
         } else if c.eat(&["OF"]) {
             ShowGrantsOf::OfRole(role_after(c, "OF")?)
         } else if c.eat(&["IN"]) {
@@ -570,6 +592,21 @@ fn target_of_show(c: &mut Cursor<'_>) -> SfResult<Target> {
     {
         c.pos += 1;
         return Ok(Target::Account);
+    }
+    // Before `object`, which would read a database named ROLE.
+    if c.clone().eat(&["DATABASE", "ROLE"])
+        && c.peek_at(2).is_some()
+        && c.word_at(2).as_deref() != Some("LIMIT")
+    {
+        c.pos += 2;
+        let ty = object_types::by_name(&["DATABASE", "ROLE"]).map(|(ty, _)| ty);
+        let ty = ty.ok_or_else(|| SfError::internal("no type DATABASE ROLE"))?;
+        return Ok(Target::Object {
+            ty: grant_type(ty),
+            typed: true,
+            name: name(c, 2)?,
+            signature: String::new(),
+        });
     }
     object(c)
 }
@@ -921,19 +958,42 @@ mod tests {
     }
 
     #[test]
+    fn a_database_role_is_a_grantee_of_privileges() {
+        let who = |sql: &str| grant(sql).who;
+        assert_eq!(
+            who("grant select on t to database role d.dr"),
+            Who::DatabaseRole(name(&["D", "DR"]))
+        );
+        assert_eq!(
+            who("revoke select on t from database role dr cascade"),
+            Who::DatabaseRole(name(&["DR"]))
+        );
+        // A role of that name.
+        assert_eq!(
+            who("grant select on t to database"),
+            Who::Role("DATABASE".into())
+        );
+        assert_eq!(
+            shown("show grants to database role d.dr").of,
+            ShowGrantsOf::ToDatabaseRole(name(&["D", "DR"]))
+        );
+        assert_eq!(
+            compile("grant role r to database role d.dr")
+                .unwrap_err()
+                .code,
+            "001003"
+        );
+    }
+
+    #[test]
     fn what_is_not_supported_says_so() {
         for sql in [
-            "grant database role d.dr to role r",
-            "grant select on t to database role d.dr",
             "grant select on t to share s",
             "grant select on t to user u with grant option",
             "grant select on future tables in schema s to user u",
             "grant role r to user u for interval '1 day'",
-            "revoke database role d.dr from role r",
             "show grants to share s",
             "show grants to role r include hierarchy",
-            "show grants to database role d.r",
-            "show grants on database role d.r",
             "grant usage on database role d.r to role r",
         ] {
             let err = compile(sql).unwrap_err();
