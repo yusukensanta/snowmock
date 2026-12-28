@@ -1576,38 +1576,41 @@ mod tests {
         assert_eq!(f.error(&sql).code, "SNOWMOCK-0001");
     }
 
-    /// The error has the column that can't hold the value, its place, and no advice
-    /// about `ON_ERROR`, which wouldn't help.
+    /// A Parquet file can have what no text has: a year after 9999.
     #[test]
-    fn a_timestamp_that_snowmock_cannot_hold_has_its_place() {
+    fn a_year_after_9999_is_loaded_from_parquet() {
         let f = Fixture::new();
-        f.run("create table two (d date, a timestamp_ntz)");
-        for (name, content) in [
-            ("two", "2024-01-01,2024-01-01\n9999-12-31,9999-12-31\n"),
-            ("format", "2024-01-01,01.01.2024\n9999-12-31,31.12.9999\n"),
+        f.run("create table a (n timestamp_ntz)");
+        f.run(
+            "insert into a select dateadd(year, 1, '9999-12-31'::timestamp_ntz) \
+             union all select '2024-01-01' union all select dateadd(day, -1, '0000-01-01'::timestamp_ntz)",
+        );
+        f.run("COPY INTO @s/a FROM a FILE_FORMAT = (TYPE = PARQUET) HEADER = TRUE");
+        for format in [
+            "",
+            "alter session set timestamp_input_format = 'DD.MM.YYYY'",
         ] {
-            f.put(&format!("PUT file:///x @s/{name}"), "x.csv", content);
-        }
-        for (name, format) in [
-            ("two", "TYPE = CSV"),
-            ("format", "TYPE = CSV TIMESTAMP_FORMAT = 'DD.MM.YYYY'"),
-        ] {
-            for options in ["", "ON_ERROR = CONTINUE", "ON_ERROR = SKIP_FILE"] {
-                let error = f.error(&format!(
-                    "COPY INTO two FROM @s/{name}/ FILE_FORMAT = ({format}) {options}"
-                ));
-                let message = &error.message;
-                assert_eq!(error.code, "SNOWMOCK-0001", "{message}");
-                assert!(message.contains("line 2, character 12"), "{message}");
-                assert!(message.contains("column \"TWO\"[\"A\":2]"), "{message}");
-                assert!(!message.contains("ON_ERROR"), "{message}");
+            if !format.is_empty() {
+                f.run(format);
             }
+            f.run("create or replace table b (n timestamp_ntz)");
+            f.run(
+                "COPY INTO b FROM @s/a FILE_FORMAT = (TYPE = PARQUET) \
+                 MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE ON_ERROR = CONTINUE",
+            );
+            let texts = f.texts("select n::varchar from b order by n");
+            let want = [
+                ["-1-12-31 00:00:00.000"],
+                ["2024-01-01 00:00:00.000"],
+                ["10000-12-31 00:00:00.000"],
+            ];
+            assert_eq!(texts, want, "{format}");
         }
     }
 
-    /// Snowflake takes the value, so leaving the row out would lose it (#973).
+    /// Of a year that 64 bits have no nanoseconds for (#973).
     #[test]
-    fn a_timestamp_that_snowmock_cannot_hold_ends_the_statement() {
+    fn a_far_timestamp_is_loaded() {
         let f = Fixture::new();
         let content = "2024-01-01\n9999-12-31\nnope\n";
         f.put("PUT file:///x @s/far", "far.csv", content);
@@ -1617,30 +1620,33 @@ mod tests {
             "{\"a\":\"2024-01-01\"}\n{\"a\":\"9999-12-31\"}\n",
         );
         for ty in ["timestamp_ntz", "timestamp_ltz", "timestamp_tz"] {
-            f.run(&format!("create or replace table far (a {ty})"));
-            for options in [
-                "",
-                "ON_ERROR = CONTINUE",
-                "ON_ERROR = SKIP_FILE",
-                "VALIDATION_MODE = RETURN_ERRORS",
+            for sql in [
+                format!("COPY INTO far FROM @s/far/ {CSV} ON_ERROR = CONTINUE"),
+                format!(
+                    "COPY INTO far FROM (SELECT $1::{ty} FROM @s/far/) {CSV} ON_ERROR = CONTINUE"
+                ),
+                "COPY INTO far FROM @s/farj/ FILE_FORMAT = (TYPE = JSON) \
+                 MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE"
+                    .into(),
             ] {
-                let mut copies = vec![format!("COPY INTO far FROM @s/far/ {CSV} {options}")];
-                if !options.starts_with("VALIDATION") {
-                    copies.push(format!(
-                        "COPY INTO far FROM (SELECT $1::{ty} FROM @s/far/) {CSV} {options}"
-                    ));
-                    copies.push(format!(
-                        "COPY INTO far FROM @s/farj/ FILE_FORMAT = (TYPE = JSON) \
-                         MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE {options}"
-                    ));
-                }
-                for sql in copies {
-                    let error = f.error(&sql);
-                    assert_eq!(error.code, "SNOWMOCK-0001", "{sql}: {}", error.message);
-                    assert!(error.message.contains("1677-09-21"), "{}", error.message);
-                }
-                assert_eq!(f.texts("select count(*) from far"), [["0"]]);
+                f.run(&format!("create or replace table far (a {ty})"));
+                f.run(&sql);
+                let days = f.texts("select to_char(a, 'YYYY-MM-DD') from far order by a");
+                assert_eq!(days, [["2024-01-01"], ["9999-12-31"]], "{sql}");
             }
+            // Out again, and in.
+            f.run(&format!(
+                "COPY INTO @s/out/{ty} FROM far FILE_FORMAT = (TYPE = CSV)"
+            ));
+            f.run(&format!("create or replace table again (a {ty})"));
+            f.run(&format!(
+                "COPY INTO again FROM @s/out/{ty} FILE_FORMAT = (TYPE = CSV)"
+            ));
+            let same = "select count(*) from far join again using (a)";
+            assert_eq!(f.texts(same), [["2"]], "{ty}");
+            let format = "FILE_FORMAT = (TYPE = CSV TIMESTAMP_FORMAT = 'YYYY')";
+            let error = f.error(&format!("COPY INTO @s/other FROM far {format}"));
+            assert_eq!(error.code, "SNOWMOCK-0001", "{}", error.message);
         }
     }
 

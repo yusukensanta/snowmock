@@ -160,7 +160,7 @@ impl Engine {
             let mut written = Vec::with_capacity(batches.len());
             for batch in batches {
                 let rows = u64::try_from(batch.num_rows()).unwrap_or(u64::MAX);
-                let partitions = storage.write(&crate::wide_files::stored(&batch)?).await?;
+                let partitions = storage.write_as(&batch, &crate::wide_files::Form).await?;
                 written.push(IntoWritten { rows, partitions });
             }
             Ok(written)

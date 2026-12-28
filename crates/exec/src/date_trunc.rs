@@ -830,8 +830,7 @@ mod tests {
     }
 
     #[test]
-    fn a_result_past_the_range_fails_instead_of_being_null() {
-        // Snowflake gives 1677-01-01, which nanoseconds can't hold.
+    fn a_result_can_need_more_than_64_bits() {
         let ntz = "CAST('1677-10-01 00:00:00' AS TIMESTAMP)";
         for expr in [
             format!("date_trunc('year', {ntz})"),
@@ -840,9 +839,10 @@ mod tests {
             format!("coalesce(date_trunc('year', {ntz}), {ntz})"),
             format!("trunc({}, 'year')", ltz_at("1677-10-01 00:00:00")),
         ] {
-            let err = run("UTC", &expr).unwrap_err();
-            assert_eq!(err.0, "SNOWMOCK-0001", "{expr}: {err:?}");
-            assert!(err.1.contains("out of range after truncating"), "{err:?}");
+            let first = nanos("1677-01-01 00:00:00");
+            let got = run("UTC", &expr).unwrap().0;
+            let want = [Value::TimestampNtz(first), Value::TimestampLtz(first)];
+            assert!(want.contains(&got), "{expr}: {got:?}");
         }
         for expr in [
             "date_trunc('year', CAST(NULL AS TIMESTAMP))",

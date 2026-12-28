@@ -78,7 +78,7 @@ fn zoned(wall: i128, offset: i16) -> String {
 impl Typed {
     /// The nanoseconds of a timestamp as a value here holds them.
     pub(crate) fn nanos(at: i128) -> SfResult<i64> {
-        i64::try_from(at).map_err(|_| crate::engine_error(&ltz::overflow()))
+        i64::try_from(at).map_err(|_| crate::detect::wide_timestamp("in a VARIANT"))
     }
 
     /// What `TYPEOF` answers.

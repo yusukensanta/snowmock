@@ -21,7 +21,7 @@ use snowmock_core::SfError;
 use crate::cast::not_recognized;
 use crate::date_trunc::{civil_from_days, days_from_civil};
 use crate::formats::{Format, Moment};
-use crate::instants::{is_ltz, is_ntz_or_ltz};
+use crate::instants::{LAST_DAY, fits, is_ltz, is_ntz_or_ltz};
 use crate::session_formats::OWN_TEXT;
 
 const DAY: i128 = 86_400_000_000_000;
@@ -142,12 +142,37 @@ fn number(text: &str) -> Option<i128> {
 /// The wall clock of a timestamp in nanoseconds since 1970, and the minutes
 /// east of UTC if the text names an offset. A number is an instant in UTC.
 pub(crate) fn timestamp(text: &str) -> Option<(i128, Option<i32>)> {
+    if let Some(read) = text.strip_prefix(OWN_TEXT).and_then(any_year) {
+        return Some(read);
+    }
     let text = own(text);
     if let Some(nanos) = number(text) {
         return Some((nanos, Some(0)));
     }
     let moment = moment(text)?;
     let nanos = i128::from(moment.days) * DAY + i128::from(moment.nanos);
+    Some((nanos, moment.offset))
+}
+
+/// Whether a text of a timestamp has a year that only [`any_year`] reads.
+pub(crate) fn has_far_year(text: &str) -> bool {
+    text.starts_with('-') || text.find('-').is_some_and(|at| at > 4)
+}
+
+/// [`timestamp`] of a text that snowmock wrote with a year that isn't one of 0 to 9999, as a
+/// result can have. The calendar repeats after 400 years, so it is read in one of 2000 to
+/// 2399.
+fn any_year(text: &str) -> Option<(i128, Option<i32>)> {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let (year, rest) = text.split_at(text.len() - digits.len() + digits.find('-')?);
+    let year: i64 = year.parse().ok()?;
+    // Far more than a timestamp has, and few enough to compute with.
+    if (0..=9999).contains(&year) || year.unsigned_abs() > 1_000_000 {
+        return None;
+    }
+    let moment = moment(&format!("{:04}{rest}", 2000 + year.rem_euclid(400)))?;
+    let days = moment.days + (year.div_euclid(400) - 5) * 146_097;
+    let nanos = i128::from(days) * DAY + i128::from(moment.nanos);
     Some((nanos, moment.offset))
 }
 
@@ -201,8 +226,11 @@ pub(crate) fn reads(to: &DataType) -> bool {
     ) || is_ntz_or_ltz(to)
 }
 
-/// The timestamps that the engine has: it counts nanoseconds in 64 bits.
+/// The timestamps in 64 bits: those of the engine, of a file and of a `VARIANT`.
 pub(crate) const RANGE: &str = "outside 1677-09-21 to 2262-04-11";
+
+/// The timestamps that there are ([`crate::instants::LAST_DAY`]).
+const YEARS: &str = "more than 246,000 years from 1970";
 
 /// A timestamp that Snowflake has and the engine doesn't. `text` is how it was
 /// written, where that is known.
@@ -210,16 +238,24 @@ pub(crate) fn far_timestamp(text: Option<&str>) -> SfError {
     SfError::not_supported(match text {
         Some(text) => {
             let text = text.strip_prefix(OWN_TEXT).unwrap_or(text);
-            format!("the timestamp '{text}', {RANGE},")
+            format!("the timestamp '{text}', {YEARS},")
         }
-        None => format!("a timestamp {RANGE}"),
+        None => format!("a timestamp {YEARS}"),
     })
 }
 
-/// Whether `error` is [`far_timestamp`].
+/// A timestamp that needs more than 64 bits where there are no more.
+pub(crate) fn wide_timestamp(place: &str) -> SfError {
+    SfError::not_supported(format!("a timestamp {RANGE} {place}"))
+}
+
+/// Whether `error` is [`far_timestamp`] or [`wide_timestamp`].
 #[must_use]
 pub fn is_far_timestamp(error: &SfError) -> bool {
-    error.code.starts_with("SNOWMOCK") && error.message.contains(RANGE)
+    error.code.starts_with("SNOWMOCK")
+        && [YEARS, RANGE]
+            .iter()
+            .any(|range| error.message.contains(range))
 }
 
 /// `texts` in the form in which the engine's casts to `to` read them: a
@@ -260,8 +296,7 @@ fn engine_text(text: &str, to: &DataType) -> Result<String, SfError> {
     match to {
         DataType::Date32 => {
             let days = date(text).ok_or_else(|| not_recognized("100040", "Date", text))?;
-            // The engine's calendar ends in the year 262142.
-            if !(-90_000_000..=90_000_000).contains(&days) {
+            if !(-LAST_DAY..=LAST_DAY).contains(&days) {
                 return Err(SfError::not_supported("a date this far from 1970"));
             }
             Ok(day(days))
@@ -277,7 +312,7 @@ fn engine_text(text: &str, to: &DataType) -> Result<String, SfError> {
                 Some(minutes) if zoned => (wall - i128::from(minutes) * 60 * SECOND, "Z"),
                 _ => (wall, ""),
             };
-            if i64::try_from(nanos).is_err() {
+            if !fits(nanos) {
                 return Err(far_timestamp(Some(text)));
             }
             let days = i64::try_from(nanos.div_euclid(DAY)).unwrap_or(0);

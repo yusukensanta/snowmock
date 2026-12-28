@@ -118,6 +118,11 @@ pub(crate) fn overflow() -> DataFusionError {
     DataFusionError::External(Box::new(detect::far_timestamp(None)))
 }
 
+/// A timestamp that needs more than 64 bits `place`, where there are no more.
+pub(crate) fn wide(place: &str) -> DataFusionError {
+    DataFusionError::External(Box::new(detect::wide_timestamp(place)))
+}
+
 /// `array` as `to`, reading and writing wall clocks in `tz`. `safe` makes a
 /// value that doesn't convert NULL, as `TRY_CAST` does. Casts that don't
 /// depend on the zone are the engine's.
@@ -1566,8 +1571,8 @@ mod tests {
     #[test]
     fn the_wall_clock_of_a_timestamp_tz_may_be_past_the_last_instant() {
         let utc: Tz = zone("+00:00").unwrap();
-        let last = i128::from(i64::MAX);
-        // 23:47 on 2262-04-11 in UTC, which is the next day at +14:00.
+        // Midnight in UTC, and 14:00 there.
+        let last = i128::from(instants::LAST_DAY) * DAY;
         let one = std::iter::once(Ok(Some((last, 840))));
         let array = instants::zoned_column(one, overflow).unwrap();
         let wall = last + 14 * 3_600 * SECOND;
@@ -1584,7 +1589,7 @@ mod tests {
         );
         for safe in [false, true] {
             let error = convert(&array, &ntz_type(), utc, safe).unwrap_err();
-            assert!(error.to_string().contains("2262-04-11"), "{error}");
+            assert!(error.to_string().contains("246,000 years"), "{error}");
         }
     }
 

@@ -1687,16 +1687,15 @@ mod tests {
             assert_eq!(read.bytes, [!as_text]);
         }
 
-        // A timestamp that nanoseconds can't hold is an error, not NULL.
+        // A timestamp of microseconds can be one that nanoseconds of 64 bits can't hold.
         let far: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![
             253_402_214_400_000_000,
         ]));
         let far = RecordBatch::try_from_iter(vec![("t", far)]).unwrap();
+        let far = parquet("f.parquet", &[far], false, &|_| true).unwrap();
         assert_eq!(
-            parquet("f.parquet", &[far], false, &|_| true)
-                .unwrap_err()
-                .code,
-            "SNOWMOCK-0001"
+            far.values[0][0].as_deref(),
+            Some("9999-12-31 00:00:00.000000000")
         );
 
         // A nested value has no text form; it is read as a value (`records.rs`).
