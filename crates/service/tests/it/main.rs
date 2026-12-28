@@ -60,6 +60,7 @@ mod recorded_dates;
 mod recorded_functions;
 mod recorded_scripting;
 mod recursive_copied;
+mod recursive_lists;
 mod refused_clauses;
 mod regexp_positions;
 mod replay;
