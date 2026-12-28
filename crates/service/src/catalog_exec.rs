@@ -2085,10 +2085,7 @@ impl CatalogExec<'_> {
             signature: String::new(),
         };
         // A temporary table that comes back shares its name with the others.
-        let own = self
-            .temporary
-            .dropped_on(self.store, (database, schema, name))?;
-        let temporary = own.is_some() && own == self.store.dropped_on(database, schema, name)?;
+        let temporary = self.store.undrops_temporary(database, schema, name)?;
         if self.store.table(database, schema, name)?.is_some()
             || crate::views::object(self.store, &full)?.is_some()
             || (!temporary && self.name_holder(&taken)?.is_some())

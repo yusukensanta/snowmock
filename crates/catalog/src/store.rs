@@ -80,6 +80,12 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
         days: Option<u64>,
     ) -> SfResult<bool>;
 
+    /// Whether `UNDROP TABLE` of this name restores a temporary table, which
+    /// only a session's own store has.
+    fn undrops_temporary(&self, _database: &str, _schema: &str, _name: &str) -> SfResult<bool> {
+        Ok(false)
+    }
+
     /// Creates a table. Errors with 002003 if the schema does not exist.
     fn create_table(&self, table: Table, mode: CreateMode) -> SfResult<Created>;
     /// Creates a table that has `parts` from the start, unless it exists and
