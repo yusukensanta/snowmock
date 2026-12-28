@@ -1,0 +1,6 @@
+---
+source: crates/service/src/stage_exec/tests/bound_arrays.rs
+expression: "format!(\"{done}\\n{held}\")"
+---
+Number { unscaled: 30000, scale: 0 }
+Number { unscaled: 30000, scale: 0 }, Number { unscaled: 30000, scale: 0 }, Number { unscaled: 450015000, scale: 0 }, "9999"

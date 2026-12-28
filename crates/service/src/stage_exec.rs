@@ -3730,6 +3730,7 @@ impl Service {
 #[allow(clippy::unwrap_used)]
 pub(crate) mod tests {
     mod binds;
+    mod bound_arrays;
     mod copy_options;
     mod external;
     mod format_by_name;
