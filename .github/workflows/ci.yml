@@ -43,6 +43,8 @@ jobs:
       snowcli: ${{ steps.filter.outputs.snowcli }}
       docker-tools: ${{ steps.filter.outputs.docker-tools }}
       release-watch: ${{ steps.filter.outputs.release-watch }}
+      stored-format: ${{ steps.filter.outputs.stored-format }}
+      released: ${{ steps.filter.outputs.released }}
       # A release-please PR only bumps versions and the changelog: its code is
       # main's, which passed everything. It gets the quick checks only.
       release: ${{ startsWith(github.head_ref, 'release-please--') }}
@@ -108,6 +110,11 @@ jobs:
               - '.github/workflows/ci.yml'
               - '.github/workflows/release-watch.yml'
               - 'scripts/release-watch/**'
+            stored-format:
+              - '.github/workflows/ci.yml'
+              - 'scripts/stored-format/**'
+            released:
+              - '.github/.release-please-manifest.json'
 
   fmt:
     runs-on: ubuntu-24.04
@@ -220,7 +227,8 @@ jobs:
       || needs.changes.outputs.terraform == 'true' || needs.changes.outputs.python == 'true'
       || needs.changes.outputs.jdbc == 'true' || needs.changes.outputs.go == 'true'
       || needs.changes.outputs.dbt == 'true' || needs.changes.outputs.snowcli == 'true'
-      || needs.changes.outputs.snowpark == 'true' || needs.changes.outputs.sqlalchemy == 'true'))
+      || needs.changes.outputs.snowpark == 'true' || needs.changes.outputs.sqlalchemy == 'true'
+      || needs.changes.outputs.stored-format == 'true'))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -261,6 +269,55 @@ jobs:
         working-directory: clients/node
         env:
           SNOWMOCK_BIN: ${{ github.workspace }}/bin/snowmock
+
+  # What the last release does with a data directory that this build wrote (#1168):
+  # it may refuse what it can't read, but never answer it wrongly or damage it.
+  # Not on the release commit itself, whose release has no binary yet.
+  e2e-stored-format:
+    needs: [changes, build]
+    if: >-
+      github.event_name == 'workflow_dispatch' || (needs.changes.outputs.release != 'true'
+      && needs.changes.outputs.released != 'true'
+      && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.stored-format == 'true'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: snowmock-bin, path: bin }
+      - run: chmod +x bin/snowmock  # artifacts don't keep the executable bit
+      # The version of the manifest, so that a commit is always tried against the
+      # same release, never against whatever is newest.
+      - name: Download the last release
+        run: |
+          version=$(jq -er '."."' .github/.release-please-manifest.json)
+          name="snowmock-v$version-x86_64-unknown-linux-gnu"
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/v$version/$name.tar.gz"
+          mkdir released
+          cd released
+          curl -sSfL --retry 3 -O "$url" -O "$url.sha256"
+          sha256sum -c "$name.tar.gz.sha256"
+          tar -xzf "$name.tar.gz"
+          echo "RELEASED=$PWD/$name/snowmock" >> "$GITHUB_ENV"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          working-directory: clients/python
+      - run: uv sync --locked
+        working-directory: clients/python
+      # The job's summary shows what the release refuses, which is no failure.
+      - run: |
+          set -o pipefail
+          uv run python ../../scripts/stored-format/try_old_versions.py \
+            "$GITHUB_WORKSPACE/bin/snowmock" "$RELEASED" | tee "$RUNNER_TEMP/stored-format.txt"
+        shell: bash
+        working-directory: clients/python
+      - if: ${{ !cancelled() }}
+        run: |
+          {
+            echo '```'
+            cat "$RUNNER_TEMP/stored-format.txt" 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # The Snowflake Terraform provider (Go driver) against snowmock (#54):
   # apply, no-drift plan, external-change drift, destroy.
