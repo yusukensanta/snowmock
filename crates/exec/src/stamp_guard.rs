@@ -9,7 +9,7 @@
 //!   has a list of its own ([`crate::tz_compare`]);
 //! - that there is no cast to a `NUMBER`, a `FLOAT`, a `BOOLEAN` or a `BINARY`
 //!   ([`check_casts`]), which is `001007` (recorded 2026-12-27);
-//! - that nothing takes one for a `BINARY` ([`Rule`]). The engine casts bytes of a fixed
+//! - that nothing takes one for a `BINARY`, or a `BINARY` for one ([`Rule`]). The engine casts bytes of a fixed
 //!   size to one by itself, and a function for bytes would answer for them.
 
 use std::sync::Arc;
@@ -262,6 +262,13 @@ fn check(expr: &Expr, schema: &DFSchema) -> Result<()> {
             if bytes && from != *to && Stamp::of(&from).is_some() && Stamp::of(to).is_none() {
                 return refused("a timestamp in place of a BINARY".into());
             }
+            // Arrow has this cast too.
+            let stamped = matches!(Stamp::of(to), Some(Stamp::Ntz | Stamp::Ltz));
+            let from_bytes = from.is_bytes()
+                || matches!(from, DataType::FixedSizeBinary(_)) && Stamp::of(&from).is_none();
+            if stamped && from_bytes && from != *to {
+                return refused("a BINARY in place of a timestamp".into());
+            }
             return Ok(());
         }
         Expr::ScalarFunction(ScalarFunction { func, args }) => (func.name(), args),
@@ -336,3 +343,116 @@ const TAKES: [&str; 41] = [
     "yearofweek",
     "yearofweekiso",
 ];
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::collections::HashMap;
+
+    use datafusion::common::ScalarValue;
+    use datafusion::logical_expr::lit;
+    use snowmock_core::Timestamp;
+    use snowmock_storage::PartitionStore;
+
+    use super::*;
+    use crate::instants::{self, ltz_type, ntz_type};
+    use crate::{StatementTime, context};
+
+    /// Arrow has a cast in each direction.
+    #[test]
+    fn no_cast_makes_a_timestamp_of_bytes_or_bytes_of_one() {
+        let schema = DFSchema::empty();
+        let cast = |value: ScalarValue, to: DataType| {
+            let cast = Cast::new(Box::new(lit(value)), to);
+            check(&Expr::Cast(cast), &schema)
+        };
+        for (size, stamp) in [(16, ntz_type()), (17, ltz_type())] {
+            let ltz = size == 17;
+            let one = instants::scalar(ltz, Some(1)).unwrap();
+            let bytes = ScalarValue::Binary(Some(vec![0x80; size]));
+            assert!(cast(bytes, stamp.clone()).is_err(), "{stamp}");
+            assert!(cast(one.clone(), DataType::Binary).is_err(), "{stamp}");
+            let other = if ltz { ntz_type() } else { ltz_type() };
+            assert!(cast(one.clone(), stamp).is_ok() && cast(one, other).is_ok());
+            assert!(cast(ScalarValue::Null, ntz_type()).is_ok());
+        }
+    }
+
+    /// snowmock's own functions are not in [`TAKES`], so none of them may give the bytes:
+    /// each is called with a timestamp at each place, alone and beside usual arguments.
+    /// About half refuse one or only stand for something while a statement is planned; the
+    /// tests of whole statements see these.
+    #[tokio::test]
+    async fn no_function_of_snowmock_gives_the_bytes_of_a_timestamp() {
+        let store = PartitionStore::in_memory();
+        let time = StatementTime::from(Timestamp::from_micros(0));
+        let ctx = context(&store, &[], &Arc::default(), &time).unwrap();
+        let functions: HashMap<_, _> = ctx.state().scalar_functions().clone();
+        let own = functions
+            .iter()
+            .filter(|(name, _)| name.starts_with("snowmock_"));
+        let mut own: Vec<_> = own.collect();
+        own.sort_by_key(|(name, _)| *name);
+        let stamps = [false, true].map(|ltz| {
+            let value = instants::scalar(ltz, Some(1_704_164_645_987_654_321)).unwrap();
+            let bytes = match &value {
+                ScalarValue::FixedSizeBinary(_, Some(bytes)) => bytes[..16].to_vec(),
+                other => panic!("{other}"),
+            };
+            (value, bytes)
+        });
+        let text = |s: &str| ScalarValue::from(s);
+        let others = [
+            text("day"),
+            text("UTC"),
+            text("YYYY"),
+            ScalarValue::Int64(Some(3)),
+            ScalarValue::Boolean(Some(false)),
+        ];
+        let (mut answers, mut takers) = (0, 0);
+        for (name, function) in own {
+            let mut answered = false;
+            for (stamp, bytes) in &stamps {
+                let mut calls = vec![vec![stamp.clone()]];
+                for a in others.iter().chain([stamp]) {
+                    calls.push(vec![stamp.clone(), a.clone()]);
+                    calls.push(vec![a.clone(), stamp.clone()]);
+                    for b in others.iter().chain([stamp]) {
+                        calls.push(vec![stamp.clone(), a.clone(), b.clone()]);
+                        calls.push(vec![a.clone(), stamp.clone(), b.clone()]);
+                        calls.push(vec![a.clone(), b.clone(), stamp.clone()]);
+                    }
+                }
+                for call in calls {
+                    let args = call.iter().cloned().map(lit).collect();
+                    let result = ctx.read_empty().unwrap();
+                    let Ok(result) = result.select([function.call(args).alias("x")]) else {
+                        continue;
+                    };
+                    // Without its planner one can get a type that it panics for.
+                    let Ok(Ok(batches)) = tokio::spawn(result.collect()).await else {
+                        continue;
+                    };
+                    answers += 1;
+                    answered = true;
+                    let column = batches[0].column(0);
+                    // One that gives a timestamp gives its type with it.
+                    if matches!(Stamp::of(column.data_type()), Some(Stamp::Ntz | Stamp::Ltz)) {
+                        continue;
+                    }
+                    let shown = format!("{:?}", ScalarValue::try_from_array(column, 0).unwrap());
+                    let hex = snowmock_core::civil::hex_text(bytes).to_lowercase();
+                    let list: Vec<_> = bytes.iter().map(ToString::to_string).collect();
+                    // As text, and as Rust writes a list of bytes.
+                    for raw in [hex, list.join(","), list.join(", ")] {
+                        let shown = shown.to_lowercase();
+                        assert!(!shown.contains(&raw), "{name}{call:?}: {shown}");
+                    }
+                }
+            }
+            takers += usize::from(answered);
+        }
+        // It did call them.
+        assert!(takers > 10 && answers > 200, "{takers} {answers}");
+    }
+}

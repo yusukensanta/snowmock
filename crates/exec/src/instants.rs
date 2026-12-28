@@ -17,8 +17,8 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, FixedSizeBinaryBuilder, Int16Array, StructArray,
-    TimestampNanosecondArray,
+    Array, ArrayRef, AsArray, FixedSizeBinaryArray, FixedSizeBinaryBuilder, Int16Array,
+    StructArray, TimestampNanosecondArray,
 };
 use arrow::datatypes::{DataType, Int16Type, TimeUnit, TimestampNanosecondType};
 use datafusion::common::{ScalarValue, internal_err};
@@ -99,18 +99,29 @@ pub(crate) fn is_temporal(ty: &DataType) -> bool {
     ty.is_temporal() || is_ntz_or_ltz(ty)
 }
 
-/// The number that a timestamp's bytes stand for.
-fn number(bytes: &[u8]) -> i128 {
-    let first = bytes.first_chunk::<16>();
-    first.map_or(0, |number| i128::from_be_bytes(*number) ^ i128::MIN)
+/// The number that a timestamp's bytes stand for. `None` for other bytes: too few, too
+/// many, or with another last byte than a `TIMESTAMP_LTZ` has.
+fn number(bytes: &[u8]) -> Option<i128> {
+    let (number, rest) = bytes.split_first_chunk::<16>()?;
+    matches!(rest, [] | [0]).then(|| i128::from_be_bytes(*number) ^ i128::MIN)
+}
+
+/// The bytes of a `TIMESTAMP_NTZ` or `TIMESTAMP_LTZ` column, each of which is a
+/// [`number`].
+fn stamps(array: &dyn Array) -> Result<&FixedSizeBinaryArray> {
+    if !matches!(Stamp::of(array.data_type()), Some(Stamp::Ntz | Stamp::Ltz)) {
+        return internal_err!("{} is no timestamp", array.data_type());
+    }
+    let stamps = array.as_fixed_size_binary();
+    if stamps.iter().flatten().any(|bytes| number(bytes).is_none()) {
+        return internal_err!("bytes that are no timestamp");
+    }
+    Ok(stamps)
 }
 
 /// The values of a `TIMESTAMP_NTZ` or `TIMESTAMP_LTZ` column.
 pub(crate) fn values(array: &dyn Array) -> Result<impl Iterator<Item = Option<i128>>> {
-    let Some(values) = array.as_fixed_size_binary_opt() else {
-        return internal_err!("{} is no timestamp", array.data_type());
-    };
-    Ok(values.iter().map(|v| v.map(number)))
+    Ok(stamps(array)?.iter().map(|v| v.and_then(number)))
 }
 
 /// The instants of a `TIMESTAMP_TZ` column and their minutes east of UTC.
@@ -119,6 +130,7 @@ pub(crate) fn zoned(array: &dyn Array) -> Result<impl Iterator<Item = Option<(i1
         return internal_err!("{} is no TIMESTAMP_TZ", array.data_type());
     }
     let parts = array.as_struct();
+    stamps(parts.column(0))?;
     Ok((0..parts.len()).map(|i| zoned_row(parts, i)))
 }
 
@@ -127,16 +139,15 @@ fn zoned_row(parts: &StructArray, i: usize) -> Option<(i128, i16)> {
     let instants = parts.column(0).as_fixed_size_binary();
     let offsets = parts.column(1).as_primitive::<Int16Type>();
     // What a NULL struct has in its fields is arbitrary.
-    (parts.is_valid(i) && instants.is_valid(i) && offsets.is_valid(i))
-        .then(|| (number(instants.value(i)), offsets.value(i)))
+    let is_valid = parts.is_valid(i) && instants.is_valid(i) && offsets.is_valid(i);
+    let instant = is_valid.then(|| number(instants.value(i)))??;
+    Some((instant, offsets.value(i)))
 }
 
 /// The value of row `i` of a `TIMESTAMP_NTZ` or `TIMESTAMP_LTZ` column.
 pub(crate) fn value(array: &dyn Array, i: usize) -> Result<Option<i128>> {
-    let Some(values) = array.as_fixed_size_binary_opt() else {
-        return internal_err!("{} is no timestamp", array.data_type());
-    };
-    Ok(values.is_valid(i).then(|| number(values.value(i))))
+    let row = array.slice(i, 1);
+    Ok(stamps(&row)?.iter().next().flatten().and_then(number))
 }
 
 /// The instant and the offset of row `i` of a `TIMESTAMP_TZ` column.
@@ -144,7 +155,8 @@ pub(crate) fn zoned_value(array: &dyn Array, i: usize) -> Result<Option<(i128, i
     if !is_timestamp_tz(array.data_type()) {
         return internal_err!("{} is no TIMESTAMP_TZ", array.data_type());
     }
-    Ok(zoned_row(array.as_struct(), i))
+    let row = array.slice(i, 1);
+    Ok(zoned(&row)?.next().flatten())
 }
 
 /// The engine's own type for a `TIMESTAMP_NTZ` or `TIMESTAMP_LTZ`.
@@ -323,6 +335,26 @@ mod tests {
         let error = format!("no {} or {} with {tz}", ntz_type(), ltz_type());
         let named = "no TIMESTAMP_NTZ or TIMESTAMP_LTZ with TIMESTAMP_TZ";
         assert_eq!(with_names(&error), named);
+    }
+
+    /// Not 1970, which the engine would show for a value.
+    #[test]
+    fn other_bytes_are_an_error_and_no_timestamp() {
+        let bytes = |one: &[u8]| -> ArrayRef {
+            let one = std::iter::once(one.to_vec());
+            Arc::new(FixedSizeBinaryArray::try_from_iter(one).unwrap())
+        };
+        let mut last = [0x80; 17];
+        assert!(values(&bytes(&last)).is_err() && value(&bytes(&last), 0).is_err());
+        last[16] = 0;
+        assert!(value(&bytes(&last), 0).unwrap().is_some());
+        for size in [1, 8, 15, 18] {
+            let array = bytes(&vec![0x80; size]);
+            assert!(
+                values(&array).is_err() && value(&array, 0).is_err(),
+                "{size}"
+            );
+        }
     }
 
     #[test]
