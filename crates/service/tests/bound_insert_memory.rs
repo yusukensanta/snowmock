@@ -84,13 +84,15 @@ fn a_bulk_insert_holds_a_set_multiple_of_its_values() {
     let rows: Vec<String> = (0..ROWS)
         .map(|i| {
             format!(
-                "({i}, 'name-{i}', {}.5, '2024-01-{:02}')",
+                "({i}, 'name-{i}', {}.5, '2024-01-{:02}', X'{i:08x}')",
                 i / 2,
                 i % 28 + 1
             )
         })
         .collect();
-    let sql = format!("insert into t values {}", rows.join(", "));
+    // With bytes too, as a driver writes them.
+    run("create table u (id number, name varchar, amount float, d date, b binary)");
+    let sql = format!("insert into u values {}", rows.join(", "));
     drop(rows);
     let before = HEAP.current_usage();
     HEAP.reset_peak_usage();
