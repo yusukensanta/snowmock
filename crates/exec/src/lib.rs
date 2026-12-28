@@ -1526,7 +1526,10 @@ async fn plan_marking(
     }
     state.execution_props_mut().query_execution_start_time = start;
     let plan = passes(plan, time, columns, &types).map_err(|e| engine_error(&e))?;
+    // Rows take the values of a sequence in their order only one partition at
+    // a time.
     if seeded::counts_in(sql)
+        || sql.contains(snowmock_sql::NEXTVAL_FUNCTION)
         || (sql.contains("random(") && random::is_seeded(&plan).map_err(|e| engine_error(&e))?)
     {
         let options = state.config_mut().options_mut();

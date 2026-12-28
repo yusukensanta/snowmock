@@ -36,6 +36,8 @@ In a `MERGE` every joined row of the source takes a value for a column that the 
 
 What a statement gets: the block starts at the sequence's next value, so one statement's values are contiguous and a second run continues where the first stopped (1, 6, 11, 16 and then 21, where Snowflake's documentation shows 36). That is within what Snowflake promises and is not a promise of snowmock's: tests of an application should check that values are distinct, not what they are. Rows that a later step of the plan drops (a `WHERE` above the subquery that made them) have used their values, as on Snowflake.
 
+**Order.** A statement that takes values runs on one partition of the engine, so the rows of an `INSERT` or a `COPY` take them in their order, and a `COPY` with several bad rows names the first one, as Snowflake does with a large file (recorded 2026-12-28, #1190).
+
 ## Differences
 
 - **A failed `INSERT … VALUES` can take values twice**, because the list runs again to find Snowflake's error ([micro-partitions](micro-partitions.md)). Only a gap remains.

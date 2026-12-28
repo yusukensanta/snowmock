@@ -18,6 +18,7 @@ mod comment_containers;
 mod comments;
 mod comparison_types;
 mod convert_timezone;
+mod copy_order;
 mod create_options;
 mod ctas_mixed;
 mod date_compare;
