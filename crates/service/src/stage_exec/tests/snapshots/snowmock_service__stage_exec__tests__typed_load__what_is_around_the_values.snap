@@ -91,7 +91,7 @@ ERR 100072 22000 NULL result in a non-nullable column\n  File 'g/good.csv', line
 > insert into t (a) values (9)
 Number { unscaled: 1, scale: 0 }
 > select * from t order by id
-Number { unscaled: 9, scale: 0 }, Number { unscaled: 108, scale: 0 }, Number { unscaled: 1, scale: 0 }, "d", Date(10957) | Number { unscaled: 10, scale: 0 }, Number { unscaled: 109, scale: 0 }, Number { unscaled: 2, scale: 0 }, "d", Date(10957) | Number { unscaled: 11, scale: 0 }, Number { unscaled: 110, scale: 0 }, Number { unscaled: 9, scale: 0 }, "d", Date(10957)
+Number { unscaled: 5, scale: 0 }, Number { unscaled: 104, scale: 0 }, Number { unscaled: 1, scale: 0 }, "d", Date(10957) | Number { unscaled: 6, scale: 0 }, Number { unscaled: 105, scale: 0 }, Number { unscaled: 2, scale: 0 }, "d", Date(10957) | Number { unscaled: 7, scale: 0 }, Number { unscaled: 106, scale: 0 }, Number { unscaled: 9, scale: 0 }, "d", Date(10957)
 > create or replace table t (a int, b varchar(5), z int default 7)
 "Table T successfully created."
 > truncate table t

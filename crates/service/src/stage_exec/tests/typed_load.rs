@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use arrow::array::{
     ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float64Array, Int64Array,
-    RecordBatch, StringArray, TimestampMicrosecondArray,
+    RecordBatch, StringArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampSecondArray,
 };
 use snowmock_core::Value;
 
@@ -373,4 +374,101 @@ fn native_parquet_columns_into_every_type() {
         }
     }
     insta::assert_snapshot!(seen);
+}
+
+/// Years at the ends of what a timestamp has, and past them, as text and as
+/// numbers of each unit of a Parquet file.
+#[test]
+fn far_timestamps_into_the_three_kinds() {
+    let f = Fixture::new();
+    f.run("alter session set timezone = 'America/Los_Angeles'");
+    let rows = "0000-01-01 00:00:00\n0001-01-01 00:00:00.000000001\n\
+                9999-12-31 23:59:59.999999999\n10000-01-01 00:00:00\n\
+                1500-06-15 12:00:00 +0530\n2262-04-12 00:00:00\n";
+    f.put("put file:///tmp/far.csv @s/far auto_compress = false", "far.csv", rows);
+    // The year 20,000 and the year -1, and one that fits.
+    let far = [Some(568_971_820_800_i64), Some(-62_198_755_200), Some(1)];
+    let units: [(&str, ArrayRef); 4] = [
+        ("s", Arc::new(TimestampSecondArray::from(far.to_vec()))),
+        (
+            "ms",
+            Arc::new(TimestampMillisecondArray::from(
+                far.map(|v| v.map(|v| v * 1000)).to_vec(),
+            )),
+        ),
+        (
+            "us",
+            Arc::new(TimestampMicrosecondArray::from(
+                far.map(|v| v.map(|v| v * 1_000_000)).to_vec(),
+            )),
+        ),
+        (
+            "utc",
+            Arc::new(
+                TimestampMicrosecondArray::from(far.map(|v| v.map(|v| v * 1_000_000)).to_vec())
+                    .with_timezone("UTC"),
+            ),
+        ),
+    ];
+    for (name, values) in &units {
+        let batch = RecordBatch::try_from_iter([("C", values.clone())]).unwrap();
+        let bytes = snowmock_storage::stage::write_parquet(&batch).unwrap();
+        f.put_bytes(
+            &format!("put file:///tmp/far.parquet @s/{name}"),
+            "far.parquet",
+            bytes,
+        );
+    }
+    let mut seen = String::new();
+    for ty in ["timestamp_ntz", "timestamp_ltz", "timestamp_tz", "date"] {
+        f.run(&format!("create or replace table t (c {ty})"));
+        for on_error in ["abort_statement", "continue"] {
+            f.run("truncate table t");
+            let copy = format!("copy into t from @s/far/ file_format = (type = csv) on_error = {on_error}");
+            let copied = answer(&f, &copy);
+            let stored = answer(&f, "select c::varchar from t");
+            writeln!(seen, "{ty} <- csv {on_error}: {copied} => {stored}").unwrap();
+        }
+        for (name, _) in &units {
+            f.run("truncate table t");
+            let copy = format!(
+                "copy into t from @s/{name}/ file_format = (type = parquet use_logical_type = true) \
+                 match_by_column_name = case_insensitive"
+            );
+            let copied = answer(&f, &copy);
+            let stored = answer(&f, "select c::varchar from t");
+            writeln!(seen, "{ty} <- parquet {name}: {copied} => {stored}").unwrap();
+        }
+    }
+    insta::assert_snapshot!(seen);
+}
+
+/// A typed load of a Parquet file has as many rows as the file, by name and by
+/// a choice of columns.
+#[test]
+fn a_typed_parquet_load_has_every_row_of_the_file() {
+    let f = Fixture::new();
+    let values: Vec<String> = (0..3000).map(|i| i.to_string()).collect();
+    let values: Vec<Option<&str>> = values.iter().map(|v| Some(v.as_str())).collect();
+    f.put_bytes(
+        "put file:///tmp/c.parquet @s/c",
+        "c.parquet",
+        parquet(&[("A", values)]),
+    );
+    for copy in [
+        "copy into t from @s/c/ file_format = (type = parquet) \
+         match_by_column_name = case_insensitive",
+        "copy into t from (select $1:A from @s/c/) file_format = (type = parquet)",
+    ] {
+        f.run("create or replace table t (a int)");
+        let out = f.run(copy);
+        // Rows parsed and rows loaded.
+        let three_thousand = Value::Number {
+            unscaled: 3000,
+            scale: 0,
+        };
+        assert_eq!(out.rows[0][2], three_thousand, "{copy}");
+        assert_eq!(out.rows[0][3], three_thousand, "{copy}");
+        assert_eq!(f.texts("select count(*) from t"), [["3000"]], "{copy}");
+    }
 }
