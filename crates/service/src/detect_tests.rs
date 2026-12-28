@@ -547,16 +547,156 @@ fn a_far_timestamp_can_be_a_variable_and_a_cell() {
     }
 }
 
+/// Recorded 2026-12-28: a `VARIANT` holds each timestamp, like one of today.
+#[test]
+fn a_far_timestamp_fits_a_variant() {
+    let s = session();
+    for sql in [
+        "create table t (i int, v variant)",
+        "insert into t select 1, '9999-12-31 01:02:03.123456789'::timestamp_ntz::variant",
+        "insert into t select 2, '9999-12-31 01:02:03'::timestamp_ltz::variant",
+        "insert into t select 3, '9999-12-31 23:00:00 -0800'::timestamp_tz::variant",
+        "insert into t select 4, dateadd(day, 1, '9999-12-31'::timestamp_ntz)::variant",
+        "insert into t select 5, '0001-01-01'::timestamp_ntz::variant",
+        "insert into t select 6, dateadd(day, 1, '9999-12-31'::date)::variant",
+    ] {
+        rows(&s, sql).unwrap();
+    }
+    for (sql, want) in [
+        (
+            "select v::varchar from t where i = 1",
+            "9999-12-31 01:02:03.123",
+        ),
+        (
+            "select v::timestamp_ntz = '9999-12-31 01:02:03.123456789' from t where i = 1",
+            "true",
+        ),
+        (
+            "select v::timestamp_ltz::varchar from t where i = 1",
+            "9999-12-31 01:02:03.123 -0800",
+        ),
+        (
+            "select as_timestamp_ntz(v)::varchar from t where i = 1",
+            "9999-12-31 01:02:03.123",
+        ),
+        (
+            "select v = '9999-12-31 01:02:03.123456789'::timestamp_ntz from t where i = 1",
+            "true",
+        ),
+        (
+            "select v::varchar from t where i = 2",
+            "9999-12-31 01:02:03.000 -0800",
+        ),
+        (
+            "select v::timestamp_ntz::varchar from t where i = 2",
+            "9999-12-31 01:02:03.000",
+        ),
+        (
+            "select v::timestamp_ltz::varchar from t where i = 2",
+            "9999-12-31 01:02:03.000 -0800",
+        ),
+        (
+            "select to_json(object_construct('a', v)) from t where i = 2",
+            "{\"a\":\"9999-12-31 01:02:03.000 -0800\"}",
+        ),
+        (
+            "select v::timestamp_ntz::varchar from t where i = 3",
+            "9999-12-31 23:00:00.000",
+        ),
+        (
+            "select v::timestamp_ltz::varchar from t where i = 3",
+            "9999-12-31 23:00:00.000 -0800",
+        ),
+        (
+            "select v::timestamp_tz = '9999-12-31 23:00:00 -0800'::timestamp_tz from t where i = 3",
+            "true",
+        ),
+        (
+            "select v::varchar from t where i = 4",
+            "10000-01-01 00:00:00.000",
+        ),
+        (
+            "select v::timestamp_ntz::varchar from t where i = 4",
+            "10000-01-01 00:00:00.000",
+        ),
+        (
+            "select v::timestamp_tz::timestamp_ntz::varchar from t where i = 4",
+            "10000-01-01 00:00:00.000",
+        ),
+        (
+            "select as_timestamp_ntz(v)::varchar from t where i = 4",
+            "10000-01-01 00:00:00.000",
+        ),
+        (
+            "select v::varchar from t where i = 5",
+            "0001-01-01 00:00:00.000",
+        ),
+        ("select v::date::varchar from t where i = 6", "10000-01-01"),
+        (
+            "select listagg(typeof(v), ' ') within group (order by i) from t where i < 4",
+            "TIMESTAMP_NTZ TIMESTAMP_LTZ TIMESTAMP_TZ",
+        ),
+        (
+            "select listagg(i, ' ') within group (order by v) from t",
+            "2 5 1 4 3 6",
+        ),
+        (
+            "select max(v)::varchar from t where i in (1, 5)",
+            "9999-12-31 01:02:03.123",
+        ),
+        (
+            "select count(distinct v) from (select v from t union all select v from t)",
+            "6",
+        ),
+        // A number is seconds since 1970 in UTC.
+        (
+            "select 253402300799::variant::timestamp_ntz::varchar",
+            "9999-12-31 15:59:59.000",
+        ),
+        (
+            "select to_variant(253402300800)::timestamp_ntz::varchar",
+            "9999-12-31 16:00:00.000",
+        ),
+        (
+            "select parse_json('-62135596800')::timestamp_ntz::varchar",
+            "0000-12-31 16:07:02.000",
+        ),
+        (
+            "select parse_json('{\"t\":\"9999-12-31 01:00:00\"}'):t::timestamp_ntz::varchar",
+            "9999-12-31 01:00:00.000",
+        ),
+    ] {
+        assert_eq!(rows(&s, sql).unwrap(), [want], "{sql}");
+    }
+    // A text of the user stays one that has no such year, also in a VARIANT.
+    let own = "select to_variant('10000-01-01 00:00:00')::timestamp_ntz";
+    assert!(rows(&s, own).is_err());
+    // The session's formats are for texts, going in, and are used going out.
+    for format in ["input", "ntz_output"] {
+        let set = format!("alter session set timestamp_{format}_format = 'DD/MM/YYYY HH24'");
+        rows(&s, &set).unwrap();
+    }
+    for (sql, want) in [
+        (
+            "select v::timestamp_ntz = dateadd(day, 1, '31/12/9999 00'::timestamp_ntz) from t where i = 4",
+            "true",
+        ),
+        (
+            "select v::timestamp_ntz = '31/12/9999 01' from t where i = 1",
+            "false",
+        ),
+        ("select v::varchar from t where i = 1", "31/12/9999 01"),
+    ] {
+        assert_eq!(rows(&s, sql).unwrap(), [want], "{sql}");
+    }
+}
+
 /// What still counts nanoseconds in 64 bits says so.
 #[test]
 fn a_far_timestamp_without_room_is_refused() {
     let s = session();
     let far = "'9999-12-31'::timestamp_ntz";
-    for sql in [
-        format!("select {far}::variant"),
-        format!("select array_construct({far})"),
-        format!("select {far} - '2024-01-01'::timestamp_ntz"),
-    ] {
+    for sql in [format!("select {far} - '2024-01-01'::timestamp_ntz")] {
         let e = rows(&s, &sql).unwrap_err();
         assert_eq!(e.code, "SNOWMOCK-0001", "{sql}: {}", e.message);
         let range = "a timestamp outside 1677-09-21 to 2262-04-11";

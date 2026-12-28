@@ -812,7 +812,7 @@ fn own(name: &str, rows: Vec<Option<Json>>) -> SfResult<ArrayRef> {
         _ => None,
     });
     let nanos = |v: Option<Typed>| match v {
-        Some(Typed::Time(at, _) | Typed::Ntz(at, _) | Typed::Ltz(at, ..)) => Some(at),
+        Some(Typed::Ntz(at, _) | Typed::Ltz(at, ..)) => Some(at),
         _ => None,
     };
     Ok(match name {
@@ -820,15 +820,18 @@ fn own(name: &str, rows: Vec<Option<Json>>) -> SfResult<ArrayRef> {
             Some(Typed::Date(days)) => Some(days),
             _ => None,
         }))),
-        "TIME" => Arc::new(Time64NanosecondArray::from_iter(rows.map(nanos))),
+        "TIME" => Arc::new(Time64NanosecondArray::from_iter(rows.map(|v| match v {
+            Some(Typed::Time(at, _)) => Some(at),
+            _ => None,
+        }))),
         "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" => {
-            let values = rows.map(|v| Ok(nanos(v).map(i128::from)));
+            let values = rows.map(|v| Ok(nanos(v)));
             instants::column(name == "TIMESTAMP_LTZ", values, overflow)
                 .map_err(|e| SfError::internal(format!("AS_{name}: {e}")))?
         }
         "TIMESTAMP_TZ" => {
             let values = rows.map(|v| match v {
-                Some(Typed::Tz(at, offset, _)) => Ok(Some((at.into(), offset))),
+                Some(Typed::Tz(at, offset, _)) => Ok(Some((at, offset))),
                 _ => Ok(None),
             });
             instants::zoned_column(values, overflow)

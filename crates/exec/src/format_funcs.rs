@@ -904,14 +904,13 @@ pub(crate) fn write_typed(value: &Typed, format: &str, scale: u8) -> SfResult<St
     let minutes = |n: i16| i128::from(n) * MINUTE;
     let (wall, offset) = match value {
         Typed::Date(days) => (i128::from(*days) * DAY, 0),
-        Typed::Time(nanos, _) | Typed::Ntz(nanos, _) => (i128::from(*nanos), 0),
+        Typed::Time(nanos, _) => (i128::from(*nanos), 0),
+        Typed::Ntz(nanos, _) => (*nanos, 0),
         Typed::Ltz(instant, seconds, _) => (
-            i128::from(*instant) + i128::from(*seconds) * 1_000_000_000,
+            *instant + i128::from(*seconds) * 1_000_000_000,
             seconds / 60,
         ),
-        Typed::Tz(instant, offset, _) => {
-            (i128::from(*instant) + minutes(*offset), i32::from(*offset))
-        }
+        Typed::Tz(instant, offset, _) => (*instant + minutes(*offset), i32::from(*offset)),
         Typed::Binary(_) => return Ok(value.text()),
     };
     Ok(Format::new(format).write(&on_clock(wall, offset, scale)))

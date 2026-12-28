@@ -28,7 +28,7 @@ use crate::load::{Compression, decimal_text};
 use crate::session_formats::SessionFormats;
 use crate::variant::json::{self, Json};
 use crate::variant::typed::{Scale, Typed};
-use crate::{detect, format_funcs, ltz};
+use crate::{format_funcs, ltz};
 
 /// How a CSV file is written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,14 +144,6 @@ fn formatted(
     time_zone: &str,
     formats: &SessionFormats,
 ) -> SfResult<Option<String>> {
-    // One of a format has 64 bits, as in a `VARIANT`. 0 only asks if there is a format.
-    let far = match value {
-        Value::TimestampNtz(at)
-        | Value::TimestampLtz(at)
-        | Value::TimestampTz { nanos: at, .. } => i64::try_from(*at).is_err(),
-        _ => false,
-    };
-    let nanos = |n: i128| i64::try_from(n).unwrap_or(0);
     let scale = match ty {
         SfType::Time { scale }
         | SfType::TimestampNtz { scale }
@@ -162,26 +154,19 @@ fn formatted(
     let typed = match value {
         Value::Date(days) => Typed::Date(*days),
         Value::Time(at) => Typed::Time(*at, Scale(scale)),
-        Value::TimestampNtz(at) => Typed::Ntz(nanos(*at), Scale(scale)),
+        Value::TimestampNtz(at) => Typed::Ntz(*at, Scale(scale)),
         Value::TimestampLtz(at) => {
             let seconds = ltz::offset_at(*at, time_zone)? / 1_000_000_000;
-            Typed::Ltz(
-                nanos(*at),
-                i32::try_from(seconds).unwrap_or(0),
-                Scale(scale),
-            )
+            Typed::Ltz(*at, i32::try_from(seconds).unwrap_or(0), Scale(scale))
         }
         Value::TimestampTz {
             nanos: at,
             offset_minutes,
-        } => Typed::Tz(nanos(*at), *offset_minutes, Scale(scale)),
+        } => Typed::Tz(*at, *offset_minutes, Scale(scale)),
         _ => return Ok(None),
     };
-    let format = formats.output_typed(&typed);
-    if far && format.is_some() {
-        return Err(detect::wide_timestamp("in this format"));
-    }
-    format
+    formats
+        .output_typed(&typed)
         .map(|format| format_funcs::write_typed(&typed, format, scale))
         .transpose()
 }

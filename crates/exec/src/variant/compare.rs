@@ -116,8 +116,8 @@ fn write(out: &mut Vec<u8>, value: &Json) {
                 Typed::Ltz(instant, ..) => (3, *instant),
                 Typed::Ntz(wall, _) => (4, *wall),
                 Typed::Tz(instant, ..) => (5, *instant),
-                Typed::Time(nanos, _) => (6, *nanos),
-                Typed::Date(days) => (7, i64::from(*days)),
+                Typed::Time(nanos, _) => (6, i128::from(*nanos)),
+                Typed::Date(days) => (7, i128::from(*days)),
                 Typed::Binary(bytes) => {
                     out.push(9);
                     return string_key(out, bytes);
@@ -125,7 +125,7 @@ fn write(out: &mut Vec<u8>, value: &Json) {
             };
             out.push(kind);
             // The sign bit turned over orders the bytes like the numbers.
-            out.extend((at ^ i64::MIN).to_be_bytes());
+            out.extend((at ^ i128::MIN).to_be_bytes());
         }
         Json::Object(pairs) => {
             out.push(10);
