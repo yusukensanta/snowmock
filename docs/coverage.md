@@ -1015,7 +1015,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`COMPLETE (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/complete-snowflake-cortex) | Not supported |
 | [`COMPLETE (SNOWFLAKE.CORTEX) (multimodal)`](https://docs.snowflake.com/en/sql-reference/functions/complete-snowflake-cortex-multimodal) | Not supported |
 | [`COMPLETE_TASK_GRAPHS`](https://docs.snowflake.com/en/sql-reference/functions/complete_task_graphs) | Not supported |
-| [`COMPRESS`](https://docs.snowflake.com/en/sql-reference/functions/compress) | Not supported |
+| [`COMPRESS`](https://docs.snowflake.com/en/sql-reference/functions/compress) | Emulated |
 | [`CONCAT , \|\|`](https://docs.snowflake.com/en/sql-reference/functions/concat) | Emulated |
 | [`CONCAT_WS`](https://docs.snowflake.com/en/sql-reference/functions/concat_ws) | Emulated |
 | [`CONDITIONAL_CHANGE_EVENT`](https://docs.snowflake.com/en/sql-reference/functions/conditional_change_event) | Emulated |
@@ -1086,8 +1086,8 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`DAYNAME`](https://docs.snowflake.com/en/sql-reference/functions/dayname) | Emulated |
 | [`DBT_PROJECT_EXECUTION_HISTORY`](https://docs.snowflake.com/en/sql-reference/functions/dbt_project_execution_history) | Not supported |
 | [`DECODE`](https://docs.snowflake.com/en/sql-reference/functions/decode) | Emulated |
-| [`DECOMPRESS_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/decompress_binary) | Not supported |
-| [`DECOMPRESS_STRING`](https://docs.snowflake.com/en/sql-reference/functions/decompress_string) | Not supported |
+| [`DECOMPRESS_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/decompress_binary) | Emulated |
+| [`DECOMPRESS_STRING`](https://docs.snowflake.com/en/sql-reference/functions/decompress_string) | Emulated |
 | [`DECRYPT`](https://docs.snowflake.com/en/sql-reference/functions/decrypt) | Not supported |
 | [`DECRYPT_RAW`](https://docs.snowflake.com/en/sql-reference/functions/decrypt_raw) | Not supported |
 | [`DEGREES`](https://docs.snowflake.com/en/sql-reference/functions/degrees) | Works |

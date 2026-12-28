@@ -43,6 +43,7 @@ mod chains;
 mod coerce;
 mod collecting;
 mod comparisons;
+mod compress;
 mod concat;
 mod connect_path;
 mod convert_timezone;
@@ -1209,6 +1210,7 @@ fn own_scalars() -> impl Iterator<Item = ScalarUDF> {
         .chain(bitwise::functions())
         .chain(bit_funcs::functions())
         .chain([bitmap::count(), hash::function()])
+        .chain(compress::functions())
         .chain([width_bucket::function(), unpivot::function()])
         .chain([set_cells::function()])
         .chain(measures::functions())
