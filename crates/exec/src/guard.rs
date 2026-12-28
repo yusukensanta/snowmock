@@ -66,6 +66,7 @@ use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr, create_physica
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::utils::JoinFilter;
@@ -134,6 +135,32 @@ pub(crate) fn physical_optimizer_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + 
     rules.push(Arc::new(AddMissingSorts));
     rules
 }
+
+/// Lets a statement be stopped while it joins, for the plan that is about to run. A join
+/// can make batch after batch from rows that it holds, without asking a source that would
+/// give the engine's thread up, so a cancelled statement would keep the thread to its end.
+/// This puts a step that does above each join, and above each unnesting, which does the
+/// same.
+///
+/// Above [`MOST_STEPS`] of them at most: each takes a part of what a task may do before it
+/// gives its thread up, so a plan with more than 128 of them inside each other never gets
+/// to its rows.
+pub(crate) fn stoppable(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    let mut left = MOST_STEPS;
+    plan.transform_up(|node| {
+        let makes_rows = node.name().ends_with("JoinExec") || node.name() == "UnnestExec";
+        Ok(if makes_rows && left > 0 {
+            left -= 1;
+            Transformed::yes(Arc::new(CooperativeExec::new(node)))
+        } else {
+            Transformed::no(node)
+        })
+    })
+    .map(|rewritten| rewritten.data)
+}
+
+/// The steps that [`stoppable`] adds at most.
+const MOST_STEPS: usize = 32;
 
 /// The engine's filter pushdown, which keeps the order of conditions and leaves
 /// one that can fail above a join.

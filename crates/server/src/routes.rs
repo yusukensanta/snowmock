@@ -142,7 +142,7 @@ pub(crate) async fn login(
 /// `POST /queries/v1/query-request`
 pub(crate) async fn query(
     State(state): State<AppState>,
-    Query(_query): Query<QueryQuery>,
+    Query(query): Query<QueryQuery>,
     client: Client,
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
@@ -180,6 +180,11 @@ pub(crate) async fn query(
     let describe_only = req.describe_only;
     let sent: Vec<_> = req.parameters.into_iter().collect();
     let parameters = wire::parameter_texts(&sent);
+    // Before the statement waits for a thread, so that it can be cancelled meanwhile.
+    let admitted = match service.admit(&token, query.request_id.as_deref()) {
+        Ok(admitted) => admitted,
+        Err(e) => return error_response(client, &e, None),
+    };
     let open = state.open.statement(&sql);
     let outcome = tokio::task::spawn_blocking(move || {
         let _open = open;
@@ -190,7 +195,8 @@ pub(crate) async fn query(
         } else {
             binds
         };
-        service.execute_request(
+        service.execute_admitted(
+            &admitted,
             &token,
             &sql,
             &binds,
@@ -249,6 +255,57 @@ pub(crate) async fn query(
             tracing::info!(code = %e.error.code, query_id = ?e.query_id, "query failed");
             error_response(client, &e.error, e.query_id)
         }
+    }
+}
+
+/// The body of an abort by request id. Drivers also send the statement's text.
+#[derive(Debug, Deserialize)]
+struct AbortRequest {
+    #[serde(rename = "requestId")]
+    request_id: String,
+}
+
+/// `POST /queries/v1/abort-request`: cancels what the session sent with a request id.
+/// A driver sends this while it waits for that request, and has no query id yet.
+pub(crate) async fn abort_request(
+    State(state): State<AppState>,
+    client: Client,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let aborted = session_token(&headers).and_then(|token| {
+        let body = body.map_err(|e| unread(&e))?;
+        let request: AbortRequest = parse_body(&body)?;
+        state.service.abort_request(token, &request.request_id)
+    });
+    abort_response(client, aborted)
+}
+
+/// `POST /queries/{id}/abort-request`: cancels a statement by its query id.
+pub(crate) async fn abort_query(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    client: Client,
+    headers: HeaderMap,
+) -> Response {
+    let aborted = session_token(&headers).and_then(|t| state.service.abort_query(t, &id));
+    abort_response(client, aborted)
+}
+
+fn abort_response(client: Client, aborted: snowmock_core::SfResult<bool>) -> Response {
+    match aborted {
+        Ok(true) => Json(Envelope::empty_ok()).into_response(),
+        // What `SYSTEM$CANCEL_QUERY` answers; the code of this response isn't recorded.
+        Ok(false) => error_response(
+            client,
+            &SfError::new(
+                "000605",
+                "01000",
+                "Identified SQL statement is not currently executing.",
+            ),
+            None,
+        ),
+        Err(e) => error_response(client, &e, None),
     }
 }
 

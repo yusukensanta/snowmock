@@ -2617,6 +2617,7 @@ impl CatalogExec<'_> {
         }
         let mut rows = Vec::new();
         if mode == Mode::Execute {
+            snowmock_core::cancel::commit()?;
             for s in select(stages, &stage, &remove.location.path, pattern.as_deref())? {
                 stages.remove(&s.file.key)?;
                 rows.push(vec![text(s.shown), text("removed")]);
@@ -3775,7 +3776,9 @@ pub(crate) mod tests {
         pub(crate) fn busy(&self, name: &str) -> crate::table_writes::TableWrites {
             let table = self.svc.catalog.table("DB", "PUBLIC", name);
             let created_on = table.unwrap().unwrap().created_on;
-            crate::table_writes::TableWrites::hold(&self.svc.large, created_on).0
+            crate::table_writes::TableWrites::hold(&self.svc.large, created_on)
+                .unwrap()
+                .0
         }
 
         /// Another session, in `DB.PUBLIC`.

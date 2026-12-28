@@ -457,7 +457,7 @@ impl CatalogExec<'_> {
     /// As for [`Self::default_as`].
     pub(crate) fn value_without_one(&self, table: &Table, column: &ColumnDef) -> SfResult<String> {
         if column.default.as_deref().is_some_and(is_large) {
-            self.take_turn();
+            self.take_turn()?;
         }
         let value = self.value_as(table, column, EngineExpr::sql)?;
         let semi = matches!(column.ty, SfType::Variant | SfType::Object | SfType::Array);

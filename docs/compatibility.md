@@ -45,6 +45,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 
 ### Clients and protocol
 
+- A statement can be cancelled through the drivers' abort requests, not while it is being planned, and not yet by its timeout or `SYSTEM$CANCEL_QUERY`. An `asyncExec` request is answered only when its statement has ended ([cancel](internals/cancel.md)).
 - Of the REST API (`/api/v2`) only what `snow object create` needs is served; a definition can't set data retention or managed access, and messages and status codes aren't recorded from Snowflake ([REST API](internals/rest-api.md)).
 - No credential is checked: password, OAuth, programmatic access token and key-pair logins are all accepted. Browser SSO and Okta don't work.
 - Session and master tokens never expire, and token renewal (`/session/token-request`) isn't implemented.

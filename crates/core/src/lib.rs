@@ -8,6 +8,7 @@
 //! - [`ident`]: Snowflake identifier rules (unquoted names are upper-cased).
 //! - [`types`] and [`value`]: Snowflake data types and single values.
 
+pub mod cancel;
 pub mod civil;
 pub mod clock;
 pub mod error;
@@ -16,6 +17,7 @@ pub mod stack;
 pub mod types;
 pub mod value;
 
+pub use cancel::Cancel;
 pub use clock::{Clock, SystemClock, Timestamp, VirtualClock};
 pub use error::{SfError, SfResult};
 pub use ident::Ident;

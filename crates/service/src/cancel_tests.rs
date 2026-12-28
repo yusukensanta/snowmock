@@ -1,0 +1,205 @@
+//! A cancelled statement has changed nothing, and one that had changed something ends as
+//! if nobody had asked (#1068).
+#![allow(clippy::unwrap_used)]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use snowmock_core::{Timestamp, VirtualClock};
+
+use crate::{Credentials, QueryError, QueryOutcome, RequestedContext, Service};
+
+fn service() -> Service {
+    let clock = VirtualClock::starting_at(Timestamp::from_micros(1_000_000));
+    Service::new(Arc::new(clock))
+}
+
+fn login(service: &Service) -> String {
+    let user = Credentials {
+        account: Some("acme".into()),
+        user: Some("alice".into()),
+    };
+    let login = service.login(&user, &RequestedContext::default());
+    login.unwrap().session_token
+}
+
+fn run(service: &Service, token: &str, sql: &str) -> QueryOutcome {
+    service
+        .execute(token, sql)
+        .unwrap_or_else(|e| panic!("{sql}: {}", e.error))
+}
+
+/// Everything that the statements of these tests can change.
+fn state(service: &Service, token: &str) -> Vec<String> {
+    let rows = |sql: &str| format!("{:?}", run(service, token, sql).rows);
+    vec![
+        rows("select a from t order by a"),
+        rows("select table_name from information_schema.tables order by 1"),
+    ]
+}
+
+/// Runs `sql` as a request that is cancelled just before its first change, or just after.
+fn cancelled(
+    service: &Service,
+    token: &str,
+    sql: &str,
+    after: bool,
+) -> Result<QueryOutcome, QueryError> {
+    let admitted = service.admit(token, None).unwrap();
+    admitted.cancel.cancel_at_commit(after);
+    service.execute_admitted(&admitted, token, sql, &BTreeMap::new(), None, false, &[])
+}
+
+const WRITES: &[&str] = &[
+    "insert into t values (2)",
+    "insert overwrite into t values (2)",
+    "update t set a = a + 10",
+    "delete from t",
+    "truncate table t",
+    "merge into t using (select 1 as a) s on t.a = s.a \
+     when matched then update set a = 5 when not matched then insert values (6)",
+    "create table u as select a from t",
+    "create or replace table t as select 9 as a",
+    "create or replace table t (a int)",
+    "copy into t from @s",
+    "insert all into t into t select a from t",
+];
+
+fn prepared() -> (Service, String) {
+    let service = service();
+    let token = login(&service);
+    for sql in [
+        "create database d",
+        "create table t (a int)",
+        "insert into t values (1)",
+        "create stage s",
+        "copy into @s from (select 7)",
+    ] {
+        run(&service, &token, sql);
+    }
+    (service, token)
+}
+
+#[test]
+fn a_statement_that_is_cancelled_before_its_first_change_leaves_nothing() {
+    for &sql in WRITES {
+        for transaction in [false, true] {
+            let (service, token) = prepared();
+            if transaction {
+                run(&service, &token, "begin");
+                run(&service, &token, "insert into t values (3)");
+            }
+            let before = state(&service, &token);
+            let id = run(&service, &token, "select current_transaction()").rows;
+            let failed = cancelled(&service, &token, sql, false).expect_err(sql);
+            assert_eq!(
+                (failed.error.code.as_str(), failed.error.sqlstate.as_str()),
+                ("000604", "57014"),
+                "{sql}"
+            );
+            assert_eq!(state(&service, &token), before, "{sql}");
+            // DDL and TRUNCATE end a transaction before they run, as on Snowflake.
+            if !sql.starts_with("create") && !sql.starts_with("truncate") {
+                let now = run(&service, &token, "select current_transaction()").rows;
+                assert_eq!(now, id, "{sql}");
+            }
+            assert_eq!(service.running_requests(), 0);
+        }
+    }
+}
+
+#[test]
+fn a_cancel_after_the_first_change_comes_too_late() {
+    for &sql in WRITES {
+        let (service, token) = prepared();
+        let (other, other_token) = prepared();
+        run(&other, &other_token, sql);
+        cancelled(&service, &token, sql, true).unwrap_or_else(|e| panic!("{sql}: {}", e.error));
+        assert_eq!(
+            state(&service, &token),
+            state(&other, &other_token),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn an_evaluation_that_would_not_end_stops() {
+    let service = service();
+    let token = login(&service);
+    let endless = "select sum(x.s + y.s) \
+                   from (select seq8() s from table(generator(rowcount => 1000000))) x \
+                   cross join (select seq8() s from table(generator(rowcount => 1000000))) y";
+    let admitted = service.admit(&token, Some("r1")).unwrap();
+    std::thread::scope(|scope| {
+        let statement = scope.spawn(|| {
+            service.execute_admitted(
+                &admitted,
+                &token,
+                endless,
+                &BTreeMap::new(),
+                None,
+                false,
+                &[],
+            )
+        });
+        assert!(service.abort_request(&token, "r1").unwrap());
+        let failed = statement.join().unwrap().unwrap_err();
+        assert_eq!(failed.error.code, "000604");
+    });
+    run(&service, &token, "select 1");
+}
+
+#[test]
+fn only_what_runs_can_be_cancelled_and_nothing_is_kept() {
+    let service = service();
+    let token = login(&service);
+    for _ in 0..100 {
+        run(&service, &token, "select 1");
+        service.execute(&token, "nonsense").unwrap_err();
+    }
+    assert_eq!(service.running_requests(), 0);
+    assert!(!service.abort_request(&token, "r1").unwrap());
+    assert!(!service.abort_query(&token, "unknown").unwrap());
+    let admitted = service.admit(&token, Some("r1")).unwrap();
+    let id = admitted.query_id.clone();
+    assert!(service.abort_query(&token, &id).unwrap());
+    let ran = service.execute_admitted(
+        &admitted,
+        &token,
+        "select 1",
+        &BTreeMap::new(),
+        None,
+        false,
+        &[],
+    );
+    assert_eq!(ran.unwrap_err().query_id, Some(id));
+    drop(admitted);
+    assert!(!service.abort_request(&token, "r1").unwrap());
+    assert_eq!(service.running_requests(), 0);
+}
+
+#[test]
+fn a_block_keeps_what_ran_before_the_cancel() {
+    let (service, token) = prepared();
+    let block = "begin insert into t values (2); insert into t values (3); return 'done'; end";
+    let failed = cancelled(&service, &token, block, true).unwrap_err();
+    assert_eq!(failed.error.code, "000604");
+    let rows = run(&service, &token, "select count(*) from t").rows;
+    assert_eq!(rows, run(&service, &token, "select 2::number(18,0)").rows);
+}
+
+#[test]
+fn a_block_that_loops_stops() {
+    let service = service();
+    let token = login(&service);
+    let block = "declare i int default 0; begin loop i := 0; end loop; end";
+    let admitted = service.admit(&token, Some("r1")).unwrap();
+    std::thread::scope(|scope| {
+        let statement = scope.spawn(|| {
+            service.execute_admitted(&admitted, &token, block, &BTreeMap::new(), None, false, &[])
+        });
+        assert!(service.abort_request(&token, "r1").unwrap());
+        assert_eq!(statement.join().unwrap().unwrap_err().error.code, "000604");
+    });
+}

@@ -33,6 +33,8 @@ mod branches;
 mod by_row;
 mod byte_funcs;
 mod calendar;
+#[cfg(test)]
+mod cancel_tests;
 mod cast;
 mod cast_names;
 mod chains;
@@ -238,6 +240,9 @@ impl Planning<fn()> {
         }
     }
 }
+
+/// How often a statement that is evaluated looks whether it was cancelled.
+const LOOK: Duration = Duration::from_millis(20);
 
 /// When the engine's threads have had a statement for long.
 const LONG_AFTER: Duration = Duration::from_millis(100);
@@ -843,11 +848,14 @@ fn wait<T: Send + 'static>(
     begins: &mpsc::Receiver<()>,
     if_long: impl FnOnce(),
 ) -> SfResult<T> {
+    let cancel = snowmock_core::cancel::current();
+    cancel.check()?;
     let (result, evaluated) = mpsc::channel();
+    // A task of its own, whose panic is an error here.
+    let job = runtime.spawn(job);
+    let abort = job.abort_handle();
     runtime.spawn(async move {
-        // A task of its own, whose panic is an error here.
-        let ended = tokio::spawn(job).await;
-        result.send(ended.unwrap_or_else(|e| {
+        result.send(job.await.unwrap_or_else(|e| {
             Err(e.try_into_panic().map_or_else(
                 |_| SfError::internal("engine job cancelled"),
                 |panic| panicked(panic.as_ref()),
@@ -856,14 +864,30 @@ fn wait<T: Send + 'static>(
     });
     // Nothing is ever sent.
     let _ = begins.recv();
-    match evaluated.recv_timeout(LONG_AFTER) {
-        Err(RecvTimeoutError::Timeout) => if_long(),
-        Err(RecvTimeoutError::Disconnected) => {}
-        Ok(result) => return result,
+    // An evaluated statement is taken in the slices after which it looks whether it was
+    // cancelled; a result ends the wait at once.
+    let mut long = Some(if_long);
+    let mut slices = 0;
+    loop {
+        match evaluated.recv_timeout(LOOK) {
+            Ok(result) => return result,
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(SfError::internal("engine job panicked"));
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if let Err(cancelled) = cancel.check() {
+            // The engine drops the plan where it next yields.
+            abort.abort();
+            return Err(cancelled);
+        }
+        slices += 1;
+        if LOOK * slices >= LONG_AFTER
+            && let Some(if_long) = long.take()
+        {
+            if_long();
+        }
     }
-    evaluated
-        .recv()
-        .map_err(|_| SfError::internal("engine job panicked"))?
 }
 
 /// What a message says when the values of an Arrow array have more bytes than its offsets
@@ -1556,7 +1580,8 @@ impl Plan {
     }
 
     async fn collect(self) -> SfResult<(SchemaRef, Vec<RecordBatch>)> {
-        let batches = datafusion::physical_plan::collect(self.root, self.context).await;
+        let root = guard::stoppable(self.root).map_err(|e| engine_error(&e))?;
+        let batches = datafusion::physical_plan::collect(root, self.context).await;
         Ok((self.schema, batches.map_err(|e| engine_error(&e))?))
     }
 }
