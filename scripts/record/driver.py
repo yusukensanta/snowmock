@@ -7,8 +7,9 @@
 # ///
 """Records what record.py can't: PUT and GET, which only a driver can run,
 values bound with a type of their own, the parameters that the server sends to a
-driver, grants between roles, which need roles (#407), and results as they are
-on the wire, in Arrow (#880, arrow_results.py).
+driver, grants between roles, which need roles (#407), results as they are on
+the wire, in Arrow (#880, arrow_results.py), and what a driver is told about a
+slow statement and a request that is sent again (#1257, slow_requests.py).
 
 Prints one JSON line per statement. Everything it creates has a random name and
 is dropped at the end. See README.md in this directory.
@@ -31,6 +32,7 @@ from typing import Any
 import snowflake.connector
 from arrow_results import Lost, arrow
 from record import Interrupted, check_warehouse, connect, scalar
+from slow_requests import slow
 from snowflake.connector.network import SnowflakeRestful
 
 # The strings of a PUT or GET answer that say how Snowflake works and nothing
@@ -515,7 +517,7 @@ def grants(rec: Recorder, db: str, first: str) -> None:
 
 
 # `arrow` first: a part that loses the server ends the run.
-PARTS = ("arrow", "stages", "session", "binds", "typed-binds", "staged-binds", "grants")
+PARTS = ("arrow", "slow", "stages", "session", "binds", "typed-binds", "staged-binds", "grants")
 
 
 def main() -> int:
@@ -586,6 +588,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp, path.open("x", encoding="utf-8") as out:
         parts: dict[str, Callable[[Recorder], None]] = {
             "arrow": arrow,
+            "slow": slow,
             "stages": lambda rec: stages(rec, Path(tmp).resolve()),
             "session": lambda rec: session(rec, db, login, lambda: connect(args, **limits)),
             "binds": binds,
