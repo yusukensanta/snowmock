@@ -301,10 +301,11 @@ fn binary_literals_with_base64_output() {
             "\"000000\" | \"41\"",
         ),
         ("(iff(true, X'41', X'42')), (X'4142')", "\"41\" | \"4142\""),
-        // An odd number of digits, which goes the engine's way too.
-        ("(X'ABC')", "\"0ABC\""),
     ] {
         let (done, stored) = hex(cells);
         assert_eq!(stored, expected, "{cells}: {done}");
     }
+    // An odd number of digits is no literal (#1231).
+    let (done, _) = hex("(X'ABC')");
+    assert!(done.starts_with("ERR 001832"), "{done}");
 }
