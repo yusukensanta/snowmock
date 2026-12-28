@@ -157,11 +157,6 @@ pub(crate) fn compile(mut insert: Insert, sql: &str) -> SfResult<Compiled> {
         .flat_map(|i| i.values.iter().flatten().flatten());
     for expr in conditions.iter().chain(values) {
         crate::check_functions(expr)?;
-        if aggregates(expr) {
-            return Err(SfError::not_supported(
-                "an aggregate in a condition or a value of a multi-table INSERT",
-            ));
-        }
     }
     Ok(Compiled::MultiInsert(Box::new(MultiInsert {
         overwrite: insert.overwrite,
@@ -236,6 +231,8 @@ fn aggregates(expr: &Expr) -> bool {
 /// The names under which the columns of the statement's query are read: a
 /// name that two columns have stands for neither.
 struct Names {
+    /// The query's first column, which an aggregate's error names.
+    first: String,
     all: Vec<String>,
     twice: BTreeSet<String>,
 }
@@ -259,7 +256,41 @@ impl Names {
                 }
             })
             .collect();
-        Self { all, twice }
+        let first = source.first().cloned().unwrap_or_default();
+        Self { first, all, twice }
+    }
+
+    /// Fails for an aggregate in one of `exprs`, the conditions and values:
+    /// Snowflake takes the query for one that isn't grouped. An unknown name
+    /// in any of them is reported first, which the engine does (both
+    /// recorded).
+    fn check_aggregates(&self, exprs: &[&Expr]) -> SfResult<()> {
+        let unknown = |expr: &Expr| match expr {
+            Expr::Identifier(id) => !self.all.contains(&canon(id)),
+            Expr::CompoundIdentifier(_) => true,
+            Expr::Value(value) => matches!(value.value, AstValue::Placeholder(_)),
+            _ => false,
+        };
+        if !exprs.iter().any(|e| aggregates(e)) || exprs.iter().any(|e| outside(e, unknown)) {
+            return Ok(());
+        }
+        let plain = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || "_$".contains(c);
+        let quoted = self
+            .first
+            .starts_with(|c: char| c.is_ascii_digit() || c == '$')
+            || !self.first.chars().all(plain);
+        let first = if quoted {
+            format!("\"{}\"", self.first.replace('"', "\"\""))
+        } else {
+            self.first.clone()
+        };
+        Err(SfError::new(
+            "000979",
+            "42601",
+            format!(
+                "SQL compilation error:\n[\"values\".{first}] is not a valid group by expression"
+            ),
+        ))
     }
 
     /// A condition or a value as the engine is to read it, with `$1` for the
@@ -392,6 +423,16 @@ impl MultiInsert {
             texts: vec!["1 AS \"__SNOWMOCK_ONE\"".to_string()],
             constants: Vec::new(),
         };
+        let values = self
+            .intos
+            .iter()
+            .flat_map(|i| i.values.iter().flatten().flatten());
+        let exprs: Vec<&Expr> = self.conditions.iter().chain(values).collect();
+        let mut resolved = Vec::with_capacity(exprs.len());
+        for expr in &exprs {
+            resolved.push(names.resolve(expr)?);
+        }
+        names.check_aggregates(&resolved.iter().collect::<Vec<_>>())?;
         let flags = self.flags(&names, &mut columns)?;
         let mut intos = Vec::with_capacity(self.intos.len());
         for into in &self.intos {

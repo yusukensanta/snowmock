@@ -25,7 +25,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 | Session parameters | Set at login or by `ALTER SESSION`; only `TIMEZONE`, `WEEK_START`, `WEEK_OF_YEAR_POLICY`, `ERROR_ON_NONDETERMINISTIC_MERGE` and `ERROR_ON_NONDETERMINISTIC_UPDATE` have an effect | [parameters](internals/parameters.md) |
 | `UPDATE`, `DELETE`, `TRUNCATE TABLE` | Results, conversions and most errors match recordings; each statement writes the whole table again | [micro-partitions](internals/micro-partitions.md) |
 | `MERGE`, `UPDATE … FROM`, `DELETE … USING` | Results, clauses, `ALL BY NAME`, several sources and most errors match recordings; a window function in a `MERGE`'s values is refused | [merge](internals/merge.md) |
-| `INSERT ALL`, `INSERT FIRST` | Clauses, result columns and most errors match recordings; an aggregate in a condition or a value is refused | [multi-table-insert](internals/multi-table-insert.md) |
+| `INSERT ALL`, `INSERT FIRST` | Clauses, result columns and most errors match recordings | [multi-table-insert](internals/multi-table-insert.md) |
 | `LISTAGG`, `COUNT_IF`, `MAX_BY`, `MIN_BY`, `MODE`, `PERCENTILE_DISC`, `ARRAY_UNION_AGG` and the boolean aggregates; `RATIO_TO_REPORT`, `CONDITIONAL_TRUE_EVENT`, `CONDITIONAL_CHANGE_EVENT` | Work, the aggregates also over whole partitions in a window; results, types and errors match recordings; `HASH` doesn't exist | [aggregates](internals/aggregates.md) |
 | `TABLE(GENERATOR(ROWCOUNT => n))`, `SEQ1` to `SEQ8`, `UNIFORM`, `RANDSTR`, `NORMAL` | Work; with a constant seed they give Snowflake's values | [generated data](internals/generated-data.md) |
 | `LAST_QUERY_ID`, `TABLE(RESULT_SCAN(…))` | Work after every kind of statement except a file transfer, `SHOW` included, and a driver can fetch a result by its id (`query_result`, `get_results_from_sfqid`); the last 256 MiB of results are kept, each up to 64 MiB | [query results](internals/query-results.md) |
@@ -132,7 +132,6 @@ How far each Snowflake command and function is supported is tracked in `registry
   - An exact number of more than about 17 digits is compared with a double digit by digit, where Snowflake compares doubles. JSON can nest 1,000 levels deep. The expression inside some messages (`001007`, `002014`) isn't always Snowflake's text.
 - Not supported yet (`SNOWMOCK-0001`):
   - in a `MERGE`: a window function in a value, an aggregate in the values of an `INSERT`, a random value or a sequence in a clause's condition, and with a `WHEN NOT MATCHED` clause a subquery in `ON` that depends on the source ([merge](internals/merge.md));
-  - an aggregate in a condition or a value of `INSERT ALL` or `INSERT FIRST` ([multi-table insert](internals/multi-table-insert.md));
   - `CLONE … AT | BEFORE`, `CLONE` of a schema with anything but tables, views, sequences, file formats, functions, procedures, stages, tasks, streams and tags, and reading a recursive view (a materialized view is only stored: reading it is `002003`);
   - most `ALTER TABLE` actions ([catalog](internals/catalog.md));
   - clauses after a table that the engine doesn't apply: Time Travel (`AT`, `BEFORE`), `CHANGES`. Until v0.14.13 they were ignored and the query read the whole current table (#354).
