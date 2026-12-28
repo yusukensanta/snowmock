@@ -170,7 +170,7 @@ snow object list table -c snowmock --database d --schema s
 
 ### 対応していないものに当たったとき
 
-snowmockにない機能のほとんどは、誤った答えを返さずに、エラーで失敗します。ドライバーには、snowmock自身のSQLエラーが表示されます。エラー番号は `000013`（SQLSTATE `0A000`）で、メッセージは `is not supported by snowmock yet` で終わります。ノートとサーバーのソースでは、これを `SNOWMOCK-0001` と呼んでいます。snowmockにない関数は、`Unknown function`（`002139`）になることもあります。保存だけされる種類のオブジェクトは、`does not exist`（`002003`）になることがあります。必要だったものを、文と一緒に、[報告](https://github.com/yusukensanta/snowmock/issues/new/choose)してください。
+snowmockにない機能のほとんどは、誤った答えを返さずに、エラーで失敗します。ドライバーは、これを、自身のSQLエラーとして表示します。エラー番号は `000013`（SQLSTATE `0A000`）で、メッセージは `is not supported by snowmock yet` で終わります。ノートとサーバーのソースでは、これを `SNOWMOCK-0001` と呼んでいます。snowmockにない関数は、`Unknown function`（`002139`）になることもあります。保存だけされる種類のオブジェクトは、`does not exist`（`002003`）になることがあります。必要だったものを、文と一緒に、[報告](https://github.com/yusukensanta/snowmock/issues/new/choose)してください。
 
 [docs/coverage.md](docs/coverage.md) に、すべてのコマンドと関数の状態があります。[docs/compatibility.md](docs/compatibility.md) に、既知の違いが、より詳しくあります。一覧にない違いを見つけたら、[Issueを開いて](https://github.com/yusukensanta/snowmock/issues/new/choose)ください。
 
@@ -240,7 +240,7 @@ snowmockは、Snowflakeの内部のしくみを学ぶための手段でも、あ
 - **コンピュート**は、[Apache DataFusion](https://datafusion.apache.org) で、問い合わせを実行します。
 - **ストレージ**は、テーブルを、不変のParquetファイルとして書きます。Snowflakeのマイクロパーティションを、手本にしています。列の統計によって、問い合わせは、不要なファイルを読み飛ばせます。
 
-[設計文書](docs/design.md)に、目標、クレート、各マイルストーンの状態があります。[内部のノート](docs/internals)は、領域ごとに、しくみを説明し、Snowflakeと比べています。[決定の記録](docs/adr)は、なぜ、この作りにしたかを、説明しています。これらの文書は、英語です。
+[設計文書](docs/design.md)に、目標、クレート、各マイルストーンの状態があります。[内部のノート](docs/internals)は、領域ごとに、しくみを説明し、Snowflakeと比べています。[決定の記録](docs/adr)は、なぜ、この作りにしたかを、説明しています。
 
 ## ロードマップ
 
@@ -250,7 +250,7 @@ snowmockは、Snowflakeの内部のしくみを学ぶための手段でも、あ
 
 ## コントリビュート
 
-snowmockとSnowflakeを比べたバグ報告は、とくに助かります。準備と進め方は、[CONTRIBUTING.md](CONTRIBUTING.md)（英語）を見てください。
+snowmockとSnowflakeを比べたバグ報告は、とくに助かります。準備と進め方は、[CONTRIBUTING.md](CONTRIBUTING.md) を見てください。
 
 ## ライセンス
 
