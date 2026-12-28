@@ -101,6 +101,7 @@ mod number_funcs;
 mod number_text;
 mod number_write;
 mod on_subqueries;
+mod opposite;
 mod order_by_all;
 mod outer_refs;
 mod per_row;
@@ -2630,6 +2631,28 @@ mod tests {
             )
             .unwrap();
         assert_eq!(res.rows[0], vec![Value::Null, Value::Null]);
+    }
+
+    /// Recorded on Snowflake 2026-12-28 (#631): a shift can give -2^127, whose
+    /// absolute value no `NUMBER` holds.
+    #[test]
+    fn abs_of_the_smallest_number_is_out_of_range() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let min = "bitshiftleft(1, 127)";
+        for sql in [
+            format!("select abs({min})"),
+            format!("select abs(x) from (select {min} as x)"),
+        ] {
+            let error = engine.query(&sql, vec![], T0).unwrap_err().to_string();
+            assert!(
+                error.contains("100046") && error.contains("value 1.70141e+38"),
+                "{sql}: {error}"
+            );
+        }
+        let sql = "select abs(bitshiftleft(1, 126))";
+        let row = &engine.query(sql, vec![], T0).unwrap().rows[0];
+        let unscaled = 1 << 126;
+        assert_eq!(row, &vec![Value::Number { unscaled, scale: 0 }]);
     }
 
     #[test]
