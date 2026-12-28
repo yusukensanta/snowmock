@@ -22,6 +22,7 @@
 //! ancestors. A value that comes again would give the same children again,
 //! without an end, so [`PATH_FUNCTION`] fails for it.
 
+mod items;
 mod join;
 mod join_names;
 
@@ -208,6 +209,13 @@ fn add_ctes(query: &mut Query, ctes: Vec<Cte>) {
         }
     }
 }
+
+/// Whether `name` is that of a recursion, whose names may repeat or not.
+pub(crate) fn is_any_recursion(name: &str) -> bool {
+    name.starts_with(RECURSION)
+}
+
+pub(crate) use items::HIDDEN_COLUMN;
 
 /// Whether `name` is that of a recursion whose result's names mustn't repeat.
 pub(crate) fn is_recursion(name: &str) -> bool {
@@ -560,6 +568,10 @@ impl<'a> Qualify<'a> {
                 let column = own_column(expr, self.table).ok_or_else(other)?;
                 *expr = Expr::CompoundIdentifier(vec![quoted(self.table), column]);
             }
+            Expr::Prior(inner) if matches!(&**inner, Expr::Identifier(id) if id.value == items::PRIOR_LEVEL) =>
+            {
+                *expr = column(PARENT, LEVEL_COLUMN);
+            }
             Expr::Prior(inner) => {
                 // `PRIOR id::VARCHAR` is the cast of the parent's `id`.
                 let mut read = inner.as_mut();
@@ -719,7 +731,12 @@ fn and(exprs: impl IntoIterator<Item = Expr>) -> Option<Expr> {
         })
 }
 
-fn condition(exprs: &[Expr], table: &str, source: &str) -> SfResult<Condition> {
+fn condition(
+    exprs: &[Expr],
+    table: &str,
+    source: &str,
+    renaming: &[items::Item],
+) -> SfResult<Condition> {
     if !exprs.iter().any(has_prior) {
         return Err(no_prior());
     }
@@ -731,6 +748,7 @@ fn condition(exprs: &[Expr], table: &str, source: &str) -> SfResult<Condition> {
             return Err(invalid(LEVEL));
         }
         let mut expr = expr.clone();
+        items::read_priors(&mut expr, renaming, table)?;
         qualify.expr(&mut expr)?;
         conjuncts(expr, &mut all);
     }
@@ -1480,7 +1498,12 @@ fn source(table: &Table, carried: &Carried) -> SfResult<TableFactor> {
 }
 
 /// The conditions of `START WITH` and `CONNECT BY`.
-fn clauses(select: &Select, table: &Table, source: &str) -> SfResult<(Option<Expr>, Condition)> {
+fn clauses(
+    select: &Select,
+    table: &Table,
+    source: &str,
+    renaming: &[items::Item],
+) -> SfResult<(Option<Expr>, Condition)> {
     let mut start = None;
     let mut found = None;
     for clause in &select.connect_by {
@@ -1492,7 +1515,7 @@ fn clauses(select: &Select, table: &Table, source: &str) -> SfResult<(Option<Exp
                 nocycle: false,
                 relationships: exprs,
                 ..
-            } if found.is_none() => found = Some(condition(exprs, &table.alias, source)?),
+            } if found.is_none() => found = Some(condition(exprs, &table.alias, source, renaming)?),
             ConnectByKind::ConnectBy { nocycle: true, .. } => {
                 return Err(syntax("CONNECT BY has no NOCYCLE"));
             }
@@ -1557,7 +1580,8 @@ fn hierarchy(query: &mut Query, number: usize, source: Option<&Source>) -> SfRes
     }
     // The names of items without one are their texts as written.
     let texts = source.and_then(|source| source.items(&select));
-    if join::is_join(&select) {
+    let joined = join::is_join(&select);
+    if joined {
         join::flatten(&mut select, texts.as_deref())?;
     }
     // Each hierarchy of a statement has its own names.
@@ -1571,7 +1595,14 @@ fn hierarchy(query: &mut Query, number: usize, source: Option<&Source>) -> SfRes
         factor: named(&source_name, &alias)?,
         alias,
     };
-    let (start, condition) = clauses(&select, &table, &source_name)?;
+    // Over a join, `join.rs` has done this by the tables' names.
+    let renaming = if joined {
+        Vec::new()
+    } else {
+        let aggregated = select.projection.iter().any(|i| functions(i).aggregate);
+        items::renaming(&select, &table.alias, aggregated)
+    };
+    let (start, condition) = clauses(&select, &table, &source_name, &renaming)?;
     if !matches!(&select.group_by, GroupByExpr::Expressions(e, m) if e.is_empty() && m.is_empty())
         || select.having.is_some()
         || select.qualify.is_some()
@@ -1616,6 +1647,9 @@ fn hierarchy(query: &mut Query, number: usize, source: Option<&Source>) -> SfRes
     let subqueries = std::mem::take(&mut condition.subqueries);
     let recursion = recursion(name, query, &table, start, condition, &carried)?;
     let mut body = select;
+    if let Some(selection) = &mut body.selection {
+        items::mark_where(selection, &renaming, &table.alias)?;
+    }
     body.projection = items;
     body.connect_by = Vec::new();
     // Snowflake reads `TOP` here and returns every row (recorded 2026-12-28).
