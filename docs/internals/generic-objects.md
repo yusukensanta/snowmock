@@ -22,7 +22,7 @@ References: [SQL command reference](https://docs.snowflake.com/en/sql-reference/
   - The longest type name wins, so `MATERIALIZED VIEW` beats `VIEW`.
   - Databases, schemas and tables fall through to the typed sqlparser path.
   - Leading `KEY = value` pairs become properties. Anything after them (a view's query, a function's body) is kept verbatim as the *definition*.
-  - Values of secret-like keys (`PASSWORD`, `SECRET`, `TOKEN`, `PRIVATE_KEY`, `CREDENTIALS`) are replaced with `********` before they reach the store. Real credentials typed into a test never end up in `metadata.sqlite3`.
+  - Values of secret-like keys (`PASSWORD`, `SECRET`, `TOKEN`, `PRIVATE_KEY`, `CREDENTIALS`) are replaced with `********` before they reach the store. Real credentials typed into a test never end up in `metadata.sqlite3`. The server's debug log masks the value after such a key too, wherever it stands in a statement ([ADR 0017](../adr/0017-external-stages-are-definitions.md)).
   - Argument types are normalised to base type names, e.g. `(NUMBER, VARCHAR)`.
 - **Execution** (`snowmock-service`): names are resolved by scope, like tables, including the `090105`/`090106` errors.
   - A function named without argument types resolves to its only overload, if there is exactly one.
