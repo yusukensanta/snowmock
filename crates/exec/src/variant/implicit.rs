@@ -180,6 +180,7 @@ const TEXT: &[(&str, &[usize])] = &[
     ("try_base64_decode_string", &[]),
     ("try_base64_decode_binary", &[]),
     ("soundex", &[]),
+    ("soundex_p123", &[]),
     ("insert", &[1, 2]),
     ("octet_length", &[]),
     ("position", &[2]),

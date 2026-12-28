@@ -11,7 +11,7 @@
 //! | `\|\|`, `CONCAT` | the sum of the arguments' |
 //! | `CONCAT_WS` | the values' sum, plus the separator's between each two |
 //! | `CHR` | 1 |
-//! | `SOUNDEX` | 7 |
+//! | `SOUNDEX`, `SOUNDEX_P123` | 7 |
 //! | `INSERT` | 2 times `n`, plus the new string's |
 //! | hashes and encodings | [`crate::encodings::length`] |
 //! | `TO_CHAR` | 134217728 |
@@ -342,7 +342,7 @@ fn length_of(expr: &Expr, schema: &DFSchema) -> Result<Option<u32>> {
         })?,
         "concat_ws" => concat_ws_length(&args, |a| text_length(a, schema))?,
         "chr" => 1,
-        "soundex" => 7,
+        "soundex" | "soundex_p123" => 7,
         "uuid_string" => 36,
         // Snowflake counts the string for each of its two parts.
         "insert" => {

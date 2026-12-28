@@ -1,4 +1,4 @@
-//! `SPACE`, `INSERT`, `SOUNDEX` and `INITCAP`, and the number of `CHR`'s arguments. Recorded on Snowflake 2026-12-26 (#260):
+//! `SPACE`, `INSERT`, `SOUNDEX`, `SOUNDEX_P123` and `INITCAP`, and the number of `CHR`'s arguments. Recorded on Snowflake 2026-12-26 (#260):
 //!
 //! - `SPACE(n)` is `LPAD('', n, ' ')`, whose errors it has.
 //! - `INSERT(s, position, length, new)` is `LEFT(s, position - 1) || new ||
@@ -8,6 +8,8 @@
 //! - `SOUNDEX` keeps the first character as it is, whatever it is, and adds the
 //!   digits of the three next consonants. Two of one digit count once unless a
 //!   vowel or `y` is between them; every other character is passed over.
+//! - `SOUNDEX_P123` differs in one way: it forgets the digit of the first
+//!   character, so the next consonant of that digit stays (2026-12-28, #1204).
 //! - `INITCAP` starts a word after one of [`DELIMITERS`] only, or after one of
 //!   the characters of its second argument, which has to be a constant.
 
@@ -34,6 +36,7 @@ use crate::week::{arity_error, sf};
 const SPACE: &str = "space";
 const INSERT: &str = "insert";
 const SOUNDEX: &str = "soundex";
+const SOUNDEX_P123: &str = "soundex_p123";
 const INITCAP: &str = "initcap";
 
 /// What ends a word for `INITCAP` without delimiters of its own. An apostrophe,
@@ -41,8 +44,8 @@ const INITCAP: &str = "initcap";
 const DELIMITERS: &str = " \t\n\r!?@\"^#$&~_,.:;+-*%/|\\[](){}<>";
 
 /// The functions to register in every engine session.
-pub(crate) fn functions() -> [ScalarUDF; 4] {
-    [SPACE, INSERT, SOUNDEX, INITCAP].map(|name| {
+pub(crate) fn functions() -> [ScalarUDF; 5] {
+    [SPACE, INSERT, SOUNDEX, SOUNDEX_P123, INITCAP].map(|name| {
         ScalarUDF::from(TextFunction {
             name,
             signature: Signature::user_defined(Volatility::Immutable),
@@ -93,7 +96,7 @@ impl ExprPlanner for Planner {
     ) -> Result<PlannerResult<RawScalarExpr>> {
         let (name, expected) = match expr.func.name() {
             // `CHAR` too. The engine has that function itself.
-            name @ (SPACE | SOUNDEX | "chr") => (name.to_ascii_uppercase(), 1),
+            name @ (SPACE | SOUNDEX | SOUNDEX_P123 | "chr") => (name.to_ascii_uppercase(), 1),
             name @ INSERT => (name.to_ascii_uppercase(), 4),
             INITCAP => {
                 check_initcap(&expr.args, schema)?;
@@ -106,10 +109,10 @@ impl ExprPlanner for Planner {
         }
         match name.as_str() {
             "SPACE" => return self.space(expr.args.remove(0), schema),
-            "SOUNDEX" if is_nested(&expr.args[0], schema)? => {
+            "SOUNDEX" | "SOUNDEX_P123" if is_nested(&expr.args[0], schema)? => {
                 return Err(invalid_arguments(&name, &type_names(&expr.args, schema)?));
             }
-            "SOUNDEX" if expr.args[0].type_of(schema)?.is_bytes() => {
+            "SOUNDEX" | "SOUNDEX_P123" if expr.args[0].type_of(schema)?.is_bytes() => {
                 return Err(invalid_arguments(&name, &type_names(&expr.args, schema)?));
             }
             "INSERT" => {
@@ -254,7 +257,8 @@ impl ScalarUDFImpl for TextFunction {
                     let delimiters = args.text(1, row).unwrap_or(DELIMITERS);
                     Value::Text(initcap(text, delimiters))
                 }
-                (SOUNDEX, Some(text), ..) => Value::Text(soundex(text)),
+                (SOUNDEX, Some(text), ..) => Value::Text(soundex(text, true)),
+                (SOUNDEX_P123, Some(text), ..) => Value::Text(soundex(text, false)),
                 (INSERT, Some(text), Some(before), Some(after)) => {
                     let length = if text.is_ascii() {
                         text.len()
@@ -337,11 +341,13 @@ fn sound(c: char) -> Sound {
     })
 }
 
-fn soundex(text: &str) -> String {
+/// `SOUNDEX`, or without `first_counts` `SOUNDEX_P123`, which forgets the
+/// digit of the first character: `Pfister` is `P236` and `P123`.
+fn soundex(text: &str, first_counts: bool) -> String {
     let mut characters = text.chars();
     let first = characters.next();
     let mut last = match first.map(sound) {
-        Some(Sound::Digit(digit)) => Some(digit),
+        Some(Sound::Digit(digit)) if first_counts => Some(digit),
         _ => None,
     };
     let mut out: String = first.into_iter().collect();
@@ -364,4 +370,28 @@ fn soundex(text: &str) -> String {
     }
     out.extend(std::iter::repeat_n('0', 4 - length));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::soundex;
+
+    /// Recorded on Snowflake 2026-12-28.
+    #[test]
+    fn the_second_letter_stays_in_p123() {
+        for (text, plain, p123) in [
+            ("Pfister", "P236", "P123"),
+            ("Lloyd", "L300", "L430"),
+            ("BFPV", "B000", "B100"),
+            ("Bhb", "B000", "B100"),
+            ("Ashcraft", "A261", "A261"),
+            ("a-b b", "a100", "a100"),
+        ] {
+            assert_eq!(soundex(text, true), plain, "{text}");
+            assert_eq!(soundex(text, false), p123, "{text}");
+        }
+        for (text, p123) in [("Scott", "S230"), ("123abc", "1120"), ("", "0000")] {
+            assert_eq!(soundex(text, false), p123, "{text}");
+        }
+    }
 }
