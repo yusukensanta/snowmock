@@ -279,7 +279,9 @@ fn what_marks_cannot_type_still_answers() {
         ),
         (
             "select x + 1 from (select 1 x, 'a' y union all by name select 'b' y, '2.5' x)",
-            "NUMBER(38,5)",
+            // Snowflake's type (recorded 2026-12-28), now that the literals are
+            // read through the projections of `BY NAME`.
+            "NUMBER(4,1)",
             2,
         ),
         (

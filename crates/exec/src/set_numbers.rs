@@ -178,6 +178,9 @@ const TEXT_TYPE: Fixed = (18, 5);
 fn target(branches: &[&LogicalPlan], i: usize) -> Result<Option<Target>> {
     let mut number: Option<Fixed> = None;
     let mut texts: Option<Fixed> = None;
+    // Their digits count only beside a number: two texts are two texts,
+    // however long a number one of them writes.
+    let mut literals = Vec::new();
     let mut float = false;
     let add = |to: &mut Option<Fixed>, f: Fixed| {
         *to = Some(to.map_or(f, |t| iff::common(t, f)));
@@ -188,14 +191,15 @@ fn target(branches: &[&LogicalPlan], i: usize) -> Result<Option<Target>> {
             Branch::Null => {}
             Branch::Number(f) => add(&mut number, f),
             Branch::Float => float = true,
-            Branch::Literal(text) => add(&mut texts, literal_type(text)?),
+            Branch::Literal(text) => literals.push(text.to_string()),
             Branch::Text => add(&mut texts, TEXT_TYPE),
             Branch::Other => return Ok(None),
         }
     }
     if float {
         // Numbers beside a `FLOAT` are left to the engine and [`union`].
-        return Ok(texts.map(|_| Target {
+        let any = texts.is_some() || !literals.is_empty();
+        return Ok(any.then_some(Target {
             to: DataType::Float64,
             texts: true,
         }));
@@ -203,6 +207,9 @@ fn target(branches: &[&LogicalPlan], i: usize) -> Result<Option<Target>> {
     let Some(mut found) = number else {
         return Ok(None);
     };
+    for text in &literals {
+        add(&mut texts, literal_type(text)?);
+    }
     let has_texts = texts.is_some();
     if let Some(texts) = texts {
         found = iff::common(found, texts);

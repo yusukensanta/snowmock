@@ -71,3 +71,30 @@ fn a_literal_keeps_its_digits_through_subqueries() {
     wrong.truncate(6);
     assert!(wrong.is_empty(), "{count}:\n{}", wrong.join("\n"));
 }
+
+/// Texts that write a number too long for a `NUMBER` stay texts beside texts.
+#[test]
+fn long_texts_beside_texts_are_texts() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("tester".into()),
+    };
+    let token = svc
+        .login(&credentials, &RequestedContext::default())
+        .unwrap()
+        .session_token;
+    for text in ["1234567890123456789012345678901234567890", "1e50", "12e45"] {
+        for sql in [
+            format!("select '{text}' x union all select 'abc'"),
+            format!("select x from (select '{text}' x) union all select 'abc'"),
+            format!("with a as (select '{text}' x) select x from a union select 'abc'"),
+        ] {
+            let out = svc.execute(&token, &sql);
+            let out = out.unwrap_or_else(|e| panic!("{sql}: {}", e.error));
+            assert_eq!(out.rows.len(), 2, "{sql}");
+        }
+    }
+}
