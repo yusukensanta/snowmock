@@ -24,6 +24,7 @@ mod arith_chains;
 mod as_text;
 mod assign;
 mod average;
+mod bit_funcs;
 mod bitwise;
 mod block_function;
 mod bool_funcs;
@@ -1169,6 +1170,7 @@ fn own_scalars() -> impl Iterator<Item = ScalarUDF> {
         .chain([number_text::function()])
         .chain([uuid_string::function(), type_of::function()])
         .chain(bitwise::functions())
+        .chain(bit_funcs::functions())
         .chain([width_bucket::function(), unpivot::function()])
         .chain([set_cells::function()])
         .chain(measures::functions())
