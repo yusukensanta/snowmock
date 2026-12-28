@@ -82,6 +82,7 @@ Options of `COPY INTO <location>`: `FILE_FORMAT`, `HEADER`, `SINGLE`, `OVERWRITE
 
 ## Differences
 
+- **A `FLOAT` in a `VARIANT` unloaded to Parquet** is written with fewer digits: `COPY INTO @s FROM (SELECT 191.2::FLOAT::VARIANT) FILE_FORMAT = (TYPE = PARQUET)` holds `191.2` here and `191.19999999999999` on Snowflake (recorded 2026-12-28 in a session of the SQL API, which writes a `FLOAT` with 17 digits; a driver's session isn't recorded, #1176).
 - **The column that a `NOT NULL` error names, for a NULL in a column that a `COPY`'s list names,** can differ: snowmock names the column that fails, Snowflake often another one, by no rule that we found (recorded 2026-12-28, the cases are on #1187). The code (`100072`) and SQLSTATE are the same.
 - **The `PUT` and `GET` answers are snowmock's own.** It always says GCS, whatever cloud a real account is on, with a fixed token and no encryption key, and it has only the fields that the Python connector reads. Only that connector (5.4.0 and 4.8.1), the JDBC driver (4.4.2 in CI, 3.28.0 by hand), the Go driver (2.4.1) and the Node.js driver (3.5.0) are tested.
 - **`PUT` of a file that is already staged, with JDBC, Go or a Python connector before 5.** Without `OVERWRITE = TRUE` the staged file stays, but the driver reports `UPLOADED`, not `SKIPPED`: with a `presignedUrl` it doesn't ask whether the file is there. The Python cursor's own `_force_put_overwrite` argument has no effect, because the statement doesn't show it.
