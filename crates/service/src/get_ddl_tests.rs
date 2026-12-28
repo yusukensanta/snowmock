@@ -620,12 +620,9 @@ fn defaults_that_a_rewrite_would_change_stay() {
         assert!(!text.contains("IFNULL"), "{text}");
         run(&session(), &text);
     }
-    // Still a number, not text.
-    let (service, token) = session();
-    let sql = "create table d2 (a varchar default to_char('5' + 1))";
-    let _ = service.execute(&token, sql);
-    let s = (service, token);
-    if let Ok(text) = ddl(&s, "'table', 'd2'") {
-        assert!(text.contains("AS VARCHAR"), "{text}");
-    }
+    // Still a number made into text.
+    let s = session();
+    run(&s, "create table d2 (a varchar default to_char('5' + 1))");
+    let text = ddl(&s, "'table', 'd2'").unwrap();
+    assert!(text.contains("DEFAULT CAST('5' + 1 AS VARCHAR)"), "{text}");
 }
