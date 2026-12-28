@@ -539,12 +539,16 @@ impl MetadataStore for Recording<'_> {
         let own = self.temporary.tables.dropped_on(self.inner, table)?;
         Ok(own.max(self.inner.dropped_on(database, schema, name)?))
     }
-    fn undrop_table(&self, database: &str, schema: &str, name: &str) -> SfResult<()> {
-        let _writes = Writes::hold()?;
+    fn undrops_temporary(&self, database: &str, schema: &str, name: &str) -> SfResult<bool> {
         let table = (database, schema, name);
         let own = self.temporary.tables.dropped_on(self.inner, table)?;
         // The one dropped last: a permanent one when both went at once.
-        if own > self.inner.dropped_on(database, schema, name)? {
+        Ok(own > self.inner.dropped_on(database, schema, name)?)
+    }
+    fn undrop_table(&self, database: &str, schema: &str, name: &str) -> SfResult<()> {
+        let _writes = Writes::hold()?;
+        let table = (database, schema, name);
+        if self.undrops_temporary(database, schema, name)? {
             self.temporary.tables.undrop(table)
         } else {
             self.inner.undrop_table(database, schema, name)

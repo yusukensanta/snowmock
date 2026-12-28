@@ -50,6 +50,7 @@ mod number_conversions;
 mod number_formats;
 mod number_formats_written;
 mod old_routines;
+mod one_name;
 mod order_by_alias;
 mod parse_ip;
 mod percentile_over;
