@@ -29,6 +29,7 @@ mod distinct_order;
 mod dml_full_names;
 mod double_dot;
 mod early_formats;
+mod function_lambdas;
 mod generated;
 mod getnextval;
 mod greatest_null;
