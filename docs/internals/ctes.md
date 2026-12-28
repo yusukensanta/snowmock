@@ -25,6 +25,8 @@ The engine and the other passes take the nearest `WITH` query and have one names
 
 `snowmock-sql` (`query.rs`) finds a recursive CTE by its reading its own name under `WITH RECURSIVE`. The engine registers the rows of the previous step under that name in lower case, so it didn't find `r.id` under `R`. `alias_itself` therefore gives each reference to itself the CTE's name as an alias, unless one is written. The replayed statements are in `crates/service/tests/recorded/ctes.txt`.
 
+The engine plans every `UNION` under `WITH RECURSIVE` from its two sides alone, also in a `WITH` query that reads nothing of itself, and would drop its `ORDER BY`, `LIMIT` and own `WITH`. `keep_clauses` puts such a body in parentheses, which the engine plans whole (#1159). A recursion's own `ORDER BY` and `LIMIT` are ignored, as on Snowflake (recorded 2026-12-28).
+
 A wildcard beside a column of the same name, `SELECT r.id, r.* FROM r`, is written out as its columns, under the names of a list after the name of the `WITH` query if it has one (`cte_column_list_wildcard.txt`, recorded 2026-12-27, #749). So are the names of a list after the alias of a table or a subquery, and `COLUMN1`… of a `VALUES` list (`alias_column_list_wildcard.txt`, #1025).
 
 ### A column list after an alias

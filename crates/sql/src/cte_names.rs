@@ -19,7 +19,7 @@ use sqlparser::ast::{
     TableAlias, TableFactor, VisitorMut, With,
 };
 
-use crate::query::{canon_ident, is_by_name};
+use crate::query::{canon_ident, is_by_name, refers_to};
 
 /// Fails for a `WITH` query that reads its own name, when that isn't the table of
 /// a recursion: `WITH a AS (SELECT * FROM a)`.
@@ -116,6 +116,40 @@ pub(crate) fn drop_lists(query: &mut Query) {
             ..Walk::default()
         };
         let _ = VisitMut::visit(query, &mut walk);
+    }
+}
+
+/// Puts in parentheses the body of a `WITH` query beside a recursive one that is
+/// a `UNION` with clauses of its own and doesn't read itself. The engine plans
+/// each `UNION` under `WITH RECURSIVE` from its two sides alone, and so loses its
+/// `ORDER BY`, `LIMIT` and `WITH` (#1159).
+pub(crate) fn keep_clauses(with: &mut With) {
+    if !with.recursive {
+        return;
+    }
+    for cte in &mut with.cte_tables {
+        let query = &mut cte.query;
+        let loses = query.with.is_some()
+            || query.order_by.is_some()
+            || query.limit_clause.is_some()
+            || query.fetch.is_some();
+        let union = matches!(
+            *query.body,
+            SetExpr::SetOperation {
+                op: SetOperator::Union,
+                ..
+            }
+        );
+        // A recursion keeps them off: Snowflake ignores its `ORDER BY` and
+        // `LIMIT` too (recorded 2026-12-28).
+        if loses && union && !refers_to(query, &cte.alias.name) {
+            let inner = query.clone();
+            query.with = None;
+            query.order_by = None;
+            query.limit_clause = None;
+            query.fetch = None;
+            *query.body = SetExpr::Query(inner);
+        }
     }
 }
 

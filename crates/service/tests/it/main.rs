@@ -59,6 +59,7 @@ mod recorded_calls;
 mod recorded_dates;
 mod recorded_functions;
 mod recorded_scripting;
+mod recursive_clauses;
 mod recursive_copied;
 mod refused_clauses;
 mod regexp_positions;
