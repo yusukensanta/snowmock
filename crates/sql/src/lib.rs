@@ -101,6 +101,7 @@ mod using;
 mod variable;
 mod views;
 mod walk;
+mod window_frames;
 
 use snowmock_catalog::show::ShowFilter;
 use std::collections::BTreeMap;
@@ -1128,6 +1129,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     star::check(&stmt)?;
     qualify::check(&stmt, typed)?;
     check_functions(&stmt)?;
+    window_frames::check(&stmt, sql)?;
     cte_names::check(&stmt)?;
     match stmt {
         // Engine-free SELECT statements (constants, context functions, binds) first;

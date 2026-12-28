@@ -728,3 +728,116 @@ fn a_range_of_days_over_far_timestamps() {
     );
     assert_eq!(months.err().unwrap().error.code, "SNOWMOCK-0001");
 }
+
+/// Windows over one timestamp with and without a `RANGE` of intervals, side by side
+/// (recorded 2026-12-28, #1283).
+#[test]
+fn windows_over_one_timestamp_with_and_without_intervals() {
+    let (svc, token) = session();
+    column(&svc, &token, "create database d");
+    column(&svc, &token, "use schema d.public");
+    for year in ["2024", "2500"] {
+        column(&svc, &token, "create or replace table t (ts timestamp_ntz)");
+        column(
+            &svc,
+            &token,
+            &format!(
+                "insert into t values ('{year}-01-01'), ('{year}-01-01 12:00'), ('{year}-01-02'), \
+                 ('{year}-01-04'), ('{year}-01-04'), (null)"
+            ),
+        );
+        let day = "range between interval '1 day' preceding and current row";
+        let sql = format!(
+            "select a || b || c || d || e || f || g || h || r || k from (select ts, \
+             count(*) over (order by ts {day}) a, count(*) over (order by ts) b, \
+             count(*) over (order by ts::timestamp_ltz {day}) c, \
+             count(*) over (order by ts::timestamp_ltz) d, \
+             count(*) over (order by ts::timestamp_tz {day}) e, \
+             count(*) over (order by ts::timestamp_tz) f, \
+             count(*) over (order by ts::date {day}) g, count(*) over (order by ts::date) h, \
+             count(*) over (order by ts rows between 1 preceding and current row) r, \
+             rank() over (order by ts) k from t) order by ts nulls last"
+        );
+        assert_eq!(
+            column(&svc, &token, &sql),
+            [
+                "1111112211",
+                "2222222222",
+                "3333333323",
+                "2525252524",
+                "2525252524",
+                "1616161626"
+            ],
+            "{year}"
+        );
+    }
+}
+
+/// An offset below zero is refused when the statement is compiled (recorded 2026-12-28,
+/// #1283), also over no rows.
+#[test]
+fn a_negative_interval_offset() {
+    let (svc, token) = session();
+    column(&svc, &token, "create database d");
+    column(&svc, &token, "use schema d.public");
+    column(&svc, &token, "create table t (ts timestamp_ntz)");
+    let failed = |sql: &str| svc.execute(&token, sql).err().map(|e| e.error);
+    let error = failed(
+        "SELECT COUNT(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '-1 day' PRECEDING AND \
+         CURRENT ROW) FROM t",
+    )
+    .expect("refused");
+    assert_eq!(
+        (error.code.as_str(), error.sqlstate.as_str()),
+        ("010055", "42601")
+    );
+    assert_eq!(
+        error.message,
+        "SQL compilation error: error line 1 at position 48\nInvalid interval frame: \
+         'INTERVAL '-1 day' PRECEDING' has an invalid interval frame range."
+    );
+    column(
+        &svc,
+        &token,
+        "insert into t values ('2024-01-01'), ('2500-01-01')",
+    );
+    for key in ["ts", "ts::timestamp_ltz", "ts::timestamp_tz", "ts::date"] {
+        for frame in [
+            "range between interval '-1 day' preceding and current row",
+            "range between current row and interval '-1 day' following",
+            "range between unbounded preceding and interval '-1 hour' preceding",
+            "range between interval '-1 month' preceding and current row",
+        ] {
+            for order in ["", "desc"] {
+                let sql = format!("select count(*) over (order by {key} {order} {frame}) from t");
+                assert_eq!(failed(&sql).expect("refused").code, "010055", "{sql}");
+            }
+        }
+    }
+    // A view's query is compiled when it is read, so it fails then (Snowflake
+    // refuses `CREATE VIEW`).
+    column(
+        &svc,
+        &token,
+        "create view v as select count(*) over (order by ts range between interval '-1 day' \
+         preceding and current row) c from t",
+    );
+    let read = failed("select * from v").expect("refused");
+    assert_eq!(read.code, "002037");
+    assert!(
+        read.message.contains("Invalid interval frame"),
+        "{}",
+        read.message
+    );
+    // A sum that isn't below zero is taken.
+    for offset in ["0 day", "-0 day", "-1 day, 48 hours", "1 month, -1 day"] {
+        let sql = format!(
+            "select count(*) over (order by ts range between interval '{offset}' preceding and \
+             current row) from t"
+        );
+        assert!(
+            failed(&sql).is_none_or(|e| e.code == "SNOWMOCK-0001"),
+            "{sql}"
+        );
+    }
+}
