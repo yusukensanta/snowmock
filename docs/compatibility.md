@@ -316,7 +316,7 @@ These recorded behaviours are easy to get wrong, so each is listed here with the
 
 ## Upgrading from v0.14.13
 
-**Keys given to `CREATE STAGE`.** v0.5.0 to v0.18.0 kept a stage's `ENCRYPTION = (MASTER_KEY = …)`, and the text of tasks, pipes, procedures and functions with any credentials in it, in clear in the data directory, and logged statements in full at the debug level. A newer version masks what the data directory holds when it opens it. If you gave a real key to v0.18.0 or an older version, rotate it, and delete old logs and copies of the directory ([ADR 0017](adr/0017-external-stages-are-definitions.md)).
+**Keys given to `CREATE STAGE`.** v0.5.0 to v0.18.0 kept a stage's `ENCRYPTION = (MASTER_KEY = …)`, and the text of tasks, pipes, procedures and functions with any credentials in it, in clear in the data directory, and logged statements in full at the debug level. A newer version masks what the data directory holds when it opens it. Only what was given as `CREDENTIALS` or `ENCRYPTION` of a stage statement is masked: a key written as plain data (a string in a function's body, a task's `WHEN`, a stage's `COMMENT`) stays. If you gave a real key to v0.18.0 or an older version, rotate it, and delete old logs and copies of the directory ([ADR 0017](adr/0017-external-stages-are-definitions.md)).
 
 A newer server starts on a `--data-dir` of v0.14.13 without a migration step. Tried on 2026-12-26 with the released v0.14.13 binary and `main`:
 
