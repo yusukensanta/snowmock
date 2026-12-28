@@ -1607,7 +1607,7 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         },
         "snowmock_timestamp_tz" => match call.args().first().map(|a| a.data_type(schema)) {
             _ if literal(2) == Some(&ScalarValue::from(true)) => Class::Plain,
-            // A date can be far outside the instants there are, as `9999-12-31` is.
+            // A date can be further away than the instants there are.
             Some(Ok(from)) if is_temporal(&from) && !is_date(&from) => Class::Edge,
             _ => Class::Date,
         },
