@@ -37,11 +37,17 @@ Snowflake holds a request for about 45 seconds. If the statement still runs then
 
 snowmock does the same (`server/src/held.rs`): the statement runs on, and the answer that the request would have had is what `GET /queries/{id}/result` gives when it has ended, for the user who sent it. Without this a driver gets no answer and sends the request again, the Python connector 5 after a minute, and the statement ran once more each time (#1257). `--answer-within` (`SNOWMOCK_ANSWER_WITHIN`) sets the seconds. Aborting and timing out work while the driver asks. A request with `asyncExec` is held until its statement has ended, as before, and so is every request once the server is stopping. The answers of the last 100 such statements are kept, up to 256 MiB; an older one is read as any result by its id.
 
+## A request that is sent again
+
+A driver that got no answer sends its request again, with the same `requestId` and `retryCount` (the SQL API: `retry=true`); Snowflake doesn't run a statement that has run already ([SQL API](https://docs.snowflake.com/en/developer-guide/sql-api/submitting-requests); what it answers to a driver is not recorded).
+
+snowmock remembers the `requestId` of the latest 10,000 requests, per session, until the session is closed. A request with the mark of a retry whose `requestId` it remembers runs nothing: it is told that the first one still runs, or gets its answer or error. Where only the result is left, it is the one `GET /queries/{id}/result` has; where that wasn't kept either (over 64 MiB, or old), the request fails with `SNOWMOCK-0005`. A request that only described, moved files (`PUT`, `GET`), or never ran (`SNOWMOCK-0003`) runs as usual, and so does one without the mark.
+
 ## Differences
 
 - **The result of a statement that was answered as in progress**, fetched by its id while its answer is kept, is that answer: with the session's settings as they were then, and for a `PUT` or a `GET` the transfer again. A driver that fetches it by id while it still runs is told that it does.
 - **The 45 seconds** and the text of the `333333` answer are snowmock's: neither is recorded.
-- **A request that is sent again**, for example because an answer was lost, still runs its statement again (#1257).
+- **A request that is sent again** after 10,000 later requests, or after its session was closed, runs again.
 - **A statement sent asynchronously** has run when the request is answered: it is never `RUNNING`, can't be cancelled, and one that fails raises its error when it is sent, where on Snowflake it raises when the result is read. The status of a statement of a session that was closed is known only while its result is kept, and its error is then `000711`, not the statement's own.
 - **Results over 64 MiB**, and older ones when all are over 256 MiB, can't be read (`SNOWMOCK-0001`; `RESULT_SCAN` of another session's is `000709`). They are lost when the server stops.
 - **The result of a `PUT` or a `GET`** can't be read: the driver makes it, and doesn't send it.

@@ -122,12 +122,13 @@ impl Service {
         })
     }
 
-    /// The user of the session `token`.
+    /// The number and the user of the session `token`.
     ///
     /// # Errors
     /// `390111` when the token belongs to no open session.
-    pub fn user_of(&self, token: &str) -> SfResult<String> {
-        Ok(self.session(token)?.user.clone())
+    pub fn identify(&self, token: &str) -> SfResult<(u64, String)> {
+        let session = self.session(token)?;
+        Ok((session.id, session.user.clone()))
     }
 
     /// Cancels what the session sent with this request id. `false` when none of it runs.

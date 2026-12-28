@@ -7,6 +7,9 @@
 
 use std::sync::Arc;
 
+use std::future::{Future as _, poll_fn};
+use std::task::Poll;
+
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
@@ -24,7 +27,7 @@ use snowmock_service::{
 };
 
 use crate::client::{Client, PeerAddress};
-use crate::held::{self, Answer, Held};
+use crate::held::{self, Answer, Elapsed, Held};
 use crate::open::Open;
 use crate::run;
 use crate::wire;
@@ -189,6 +192,17 @@ pub(crate) async fn query(
     } else {
         binds
     };
+    let session = match state.service.identify(token) {
+        Ok((session, _)) => session,
+        Err(e) => return error_response(client, &e, None),
+    };
+    let sent_as = query.request_id.clone().map(|id| (session, id));
+    if query.is_resent()
+        && let Some(sent_as) = &sent_as
+        && let Some(query_id) = state.held.seen(sent_as)
+    {
+        return resent(&state, client, token, &query_id, async_exec).await;
+    }
     // Before the statement waits, so that it can be cancelled meanwhile.
     let admitted = match state.service.admit(token, query.request_id.as_deref()) {
         Ok(admitted) => admitted,
@@ -211,23 +225,85 @@ pub(crate) async fn query(
         admitted,
         request,
     ));
-    let render =
-        move |outcome| response_of(client, &headers, describe_only, always_transfers, outcome);
+    let (running, waiter) = state.held.add(&query_id, user, sent_as.clone());
     // Its first poll, where it takes its place in its session, is here.
-    if let Ok(outcome) = tokio::time::timeout(state.held.within(), &mut statement).await {
-        return render(outcome);
-    }
-    // A request that asked not to wait is answered when its statement has ended, as
-    // before: its driver doesn't ask for the result of one that is in progress.
-    if async_exec || state.held.is_stopping() {
-        return render(statement.await);
-    }
-    let running = state.held.add(query_id.clone(), user);
+    let first = poll_fn(|context| Poll::Ready(statement.as_mut().poll(context))).await;
+    // A task of its own: a client that goes away can send the request again.
+    let held = state.held.clone();
     tokio::spawn(async move {
-        let response = render(statement.await);
-        running.ended(Answer::of(response).await);
+        let outcome = match first {
+            Poll::Ready(outcome) => outcome,
+            Poll::Pending => statement.await,
+        };
+        if let Some(sent_as) = sent_as
+            && can_run_again(describe_only, &outcome)
+        {
+            held.forget(&sent_as);
+        }
+        let failed = outcome.is_err();
+        let response = response_of(client, &headers, describe_only, always_transfers, outcome);
+        running.ended(Answer::of(response).await, failed);
     });
-    held::in_progress(&query_id)
+    let gone = || error_response(client, &SfError::internal("statement task failed"), None);
+    match waiter.answer(Some(state.held.within())).await {
+        Ok(answer) => {
+            waiter.delivered();
+            answer.unwrap_or_else(gone)
+        }
+        // A request that asked not to wait is answered when its statement has ended, as
+        // before: its driver doesn't ask for the result of one that is in progress.
+        Err(Elapsed) if async_exec || state.held.is_stopping() => {
+            let answer = waiter.answer(None).await.ok().flatten();
+            waiter.delivered();
+            answer.unwrap_or_else(gone)
+        }
+        Err(Elapsed) => held::in_progress(&query_id),
+    }
+}
+
+/// Whether a request whose statement ended with `outcome` changed nothing that running it
+/// again would change twice: it only described, it moves files, or it never ran.
+fn can_run_again(describe_only: bool, outcome: &Result<QueryOutcome, QueryError>) -> bool {
+    match outcome {
+        Ok(out) => describe_only || out.transfer.is_some(),
+        Err(e) => ["SNOWMOCK-0003", "390111"].contains(&e.error.code.as_str()),
+    }
+}
+
+/// The answer to a request that was sent before and ran `query_id`: nothing runs.
+async fn resent(
+    state: &AppState,
+    client: Client,
+    token: &str,
+    query_id: &str,
+    async_exec: bool,
+) -> Response {
+    let limit = (!async_exec && !state.held.is_stopping()).then(|| state.held.within());
+    if let Ok((_, user)) = state.service.identify(token)
+        && let Some(answer) = state.held.answer(query_id, &user, limit).await
+    {
+        return answer;
+    }
+    match state.service.result_when_free(token, query_id).await {
+        Ok(out) => Json(Envelope::ok(wire::query_response(&out, client))).into_response(),
+        Err(e) => {
+            let failed = matches!(
+                state.service.query_status(token, query_id),
+                Ok(Some(QueryStatus::Failed(_)))
+            );
+            // The statement's own error, or that of the session.
+            if failed || e.error.code == "390111" {
+                return error_response(client, &e.error, e.query_id);
+            }
+            let error = SfError::new(
+                "SNOWMOCK-0005",
+                "55000",
+                "this request has run its statement before, whose result isn't kept: it \
+                 isn't run again",
+            );
+            error_response(client, &error, Some(query_id.to_string()))
+        }
+    }
 }
 
 /// The answer to a query request whose statement ended with `outcome`.
@@ -379,8 +455,11 @@ pub(crate) async fn query_result(
         Err(e) => return error_response(client, &e, None),
     };
     // One that was answered as still running.
-    if let Ok(user) = state.service.user_of(&token)
-        && let Some(answer) = state.held.answer(&id, &user).await
+    if let Ok(user) = state.service.identify(&token).map(|(_, user)| user)
+        && let Some(answer) = state
+            .held
+            .answer(&id, &user, Some(state.held.within()))
+            .await
     {
         return answer;
     }
@@ -428,6 +507,9 @@ pub(crate) async fn session(
         Ok(token) => token.to_string(),
         Err(e) => return error_response(client, &e, None),
     };
+    if let Ok((session, _)) = state.service.identify(&token) {
+        state.held.forget_session(session);
+    }
     // It waits for a running statement, and removes files.
     let service = state.service.clone();
     // Its open transaction is undone.
