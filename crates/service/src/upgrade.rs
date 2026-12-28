@@ -149,6 +149,8 @@ mod tests {
                 ("STAGE", "KEPT", false),
                 ("STAGE", "GONE", true),
                 ("TASK", "T", false),
+                ("INTEGRATION", "I", false),
+                ("INTEGRATION", "OLD", true),
             ] {
                 let mut object = snowmock_catalog::CatalogObject {
                     key: snowmock_catalog::ObjectKey {
@@ -168,6 +170,8 @@ mod tests {
                 if kind == "STAGE" {
                     let value = format!("(MASTER_KEY='{secret}' TYPE='AWS_CSE')");
                     object.properties.insert("ENCRYPTION".into(), value);
+                } else if kind == "INTEGRATION" {
+                    object.properties.insert("API_KEY".into(), secret.clone());
                 } else {
                     object.definition = Some(format!(
                         "create stage s url='s3://b/' credentials=(aws_key_id='{secret}')"
@@ -190,6 +194,8 @@ mod tests {
             stage.properties["ENCRYPTION"],
             "(MASTER_KEY='********' TYPE='AWS_CSE')"
         );
+        let integration = &store.objects("INTEGRATION", None, None).unwrap()[0];
+        assert_eq!(integration.properties["API_KEY"], "********");
         std::fs::remove_file(&file).unwrap();
     }
 

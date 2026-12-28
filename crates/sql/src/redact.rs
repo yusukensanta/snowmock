@@ -655,6 +655,8 @@ mod tests {
             format!("create secret c type=generic_string secret_string='{s}'"),
             format!("create secret c type=oauth2 oauth_refresh_token='{s}'"),
             format!("alter secret c set token='{s}'"),
+            format!("create api integration i api_provider=aws_api_gateway api_key='{s}'"),
+            format!("alter api integration i set API_KEY = '{s}'"),
             format!("create security integration i oauth_client_secret = '{s}'"),
             format!("alter user u set private_key='{s}' private_key_passphrase='{s}'"),
             format!("alter user u set x_secret_key='{s}'"),

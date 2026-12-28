@@ -103,6 +103,12 @@ async fn a_stages_secrets_are_neither_kept_nor_logged() {
         format!("create user u password = '{s}'"),
         format!("alter user u set password = '{s}'"),
         "describe user u".to_string(),
+        format!(
+            "create api integration i api_provider=aws_api_gateway api_key='{s}' \
+             api_allowed_prefixes=('https://made-up.example/') enabled=true"
+        ),
+        format!("alter api integration i set api_key = '{s}'"),
+        "describe integration i".to_string(),
         "describe stage a".to_string(),
         "describe stage f".to_string(),
         "show stages".to_string(),
