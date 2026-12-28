@@ -81,3 +81,47 @@ fn lambdas_nest_and_stand_in_a_table_function() {
         ["[2.000000000000000e+00]", "100"]
     );
 }
+
+#[test]
+fn a_call_inside_a_lambda_of_a_function_keeps_its_variables_apart() {
+    let (svc, token) = session();
+    svc.execute(
+        &token,
+        "create function outer_of(x array, y array) returns array \
+         as 'transform(x, v -> above(y, v))'",
+    )
+    .unwrap();
+    let out = svc
+        .execute(
+            &token,
+            "select outer_of(array_construct(0, 2), array_construct(1, 2, 3))",
+        )
+        .unwrap();
+    let Value::Text(text) = &out.rows[0][0] else {
+        panic!("{:?}", out.rows);
+    };
+    let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    assert_eq!(text, "[[1,2,3],[3]]");
+}
+
+#[test]
+fn a_date_part_is_no_variable_and_a_new_value_each_time_is_refused() {
+    let (svc, token) = session();
+    for sql in [
+        "create function days(x array) returns array as \
+         'filter(x, day -> datediff(day, ''2024-01-01''::date, ''2024-01-05''::date) > day)'",
+        "create function each_of(x array, k varchar) returns array as 'transform(x, v -> k)'",
+    ] {
+        svc.execute(&token, sql).unwrap();
+    }
+    assert_eq!(row("select above(a, 2) from t"), ["[3]"]);
+    let out = svc.execute(&token, "select days(array_construct(1, 9))");
+    assert!(out.is_ok(), "{:?}", out.err().map(|e| e.error.message));
+    let error = svc
+        .execute(
+            &token,
+            "select each_of(array_construct(1, 2), uuid_string())",
+        )
+        .unwrap_err();
+    assert!(error.error.message.contains("new value each time"));
+}

@@ -57,7 +57,7 @@ References: [Tabular SQL UDFs](https://docs.snowflake.com/en/developer-guide/udf
 5. **Table functions** become a subquery in the `FROM`, with the casts in its SELECT list, or around the body where that has a grouping, an order or the like. It is `LATERAL` if an argument has a column. The engine plans such a one only if the outer columns are in its `WHERE`; for a body without a table, `variant/lateral.rs` computes it on the row beside it.
 6. **Defaults of columns** are replaced in the text of the default (`expand_default`), when the table is created.
 
-A lambda (`FILTER`, `TRANSFORM`, `REDUCE`) can be in a body. An argument is never read as the lambda's variable, also where both have one name; a variable named like a *parameter* is read as the parameter (`filter(x, v -> v > 1)` in `f(x array, v int)` compares the argument), as Snowflake does (recorded 2026-12-28, #827).
+A lambda (`FILTER`, `TRANSFORM`, `REDUCE`) can be in a body. An argument is never read as the lambda's variable, also where both have one name; a variable named like a *parameter* is read as the parameter (`filter(x, v -> v > 1)` in `f(x array, v int)` compares the argument), as Snowflake does (recorded 2026-12-28, #827). An argument with a new value each time (`UUID_STRING()`) that a lambda reads is `SNOWMOCK-0001`; Snowflake refuses it too.
 
 ## Differences
 
