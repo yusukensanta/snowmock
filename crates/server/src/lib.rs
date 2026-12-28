@@ -17,6 +17,8 @@ use snowmock_service::Service;
 use tokio::sync::Notify;
 use tower_http::decompression::RequestDecompressionLayer;
 use tower_http::trace::TraceLayer;
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::ParseError;
 
 use open::Open;
 
@@ -45,6 +47,19 @@ async fn healthz() -> Json<Health> {
         status: "ok",
         version: VERSION,
     })
+}
+
+/// The log filter of `spec` (`--log`). `sqlparser` logs the text of what it
+/// parses, secrets included, so it is at `warn` unless `spec` names it.
+///
+/// # Errors
+/// When `spec` is not in the syntax of [`EnvFilter`].
+pub fn log_filter(spec: &str) -> Result<EnvFilter, ParseError> {
+    let filter = EnvFilter::try_new(spec)?;
+    if spec.contains("sqlparser") {
+        return Ok(filter);
+    }
+    Ok(filter.add_directive("sqlparser=warn".parse()?))
 }
 
 /// The most bytes that the body of a statement may have, once decompressed. The

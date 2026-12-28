@@ -1,11 +1,15 @@
-//! Takes the secrets of a stage out of a statement's text: the values in
-//! `CREDENTIALS = (…)` and `ENCRYPTION = (…)` (ADR 0017).
+//! Takes secrets out of a statement's text. What is compiled and kept loses the
+//! values in a stage's `CREDENTIALS = (…)` and `ENCRYPTION = (…)` (ADR 0017); a
+//! log loses those wherever they stand, and every value that is masked before
+//! storage (`is_secret`).
 //!
 //! This reads the text on its own, not through the parser: a text that doesn't
 //! parse has to lose its secrets too, since errors and logs repeat it.
 
 use std::borrow::Cow;
 use std::ops::Range;
+
+use crate::generic::is_secret;
 
 /// What a value in quotes becomes.
 const HIDDEN: &str = "********";
@@ -43,7 +47,8 @@ fn makes_a_program(sql: &str) -> bool {
 }
 
 /// The statement as a log may show it: every `CREDENTIALS = (…)` and
-/// `ENCRYPTION = (…)` in it is masked, whatever it stands in.
+/// `ENCRYPTION = (…)` in it is masked, whatever it stands in, and so is the
+/// value after a key that [`is_secret`] names, such as `PASSWORD = '…'`.
 #[must_use]
 pub fn redact_for_log(sql: &str) -> Cow<'_, str> {
     apply(sql, true)
@@ -126,7 +131,9 @@ fn apply(sql: &str, everywhere: bool) -> Cow<'_, str> {
             .windows(word.len())
             .any(|w| w.eq_ignore_ascii_case(word.as_bytes()))
     };
-    if !has("credentials") && !has("encryption") {
+    // Each key of `is_secret` holds one of the words that only a log looks for.
+    let for_log = ["password", "secret", "token", "private_key", "passphrase"];
+    if !(has("credentials") || has("encryption") || everywhere && for_log.into_iter().any(has)) {
         return Cow::Borrowed(sql);
     }
     let mut found = Vec::new();
@@ -334,14 +341,34 @@ fn scan(text: &str, around: Around, found: &mut Vec<(Range<usize>, &'static str)
                 {
                     in_stage = true;
                 }
-                if in_stage && (now == "CREDENTIALS" || now == "ENCRYPTION") && is(i + 1, "=") {
-                    if is(i + 2, "(") {
-                        i = values(text, &code, i + 3, found);
+                let clause = in_stage && (now == "CREDENTIALS" || now == "ENCRYPTION");
+                let secret = around.everywhere && is_secret(&now);
+                // In a log also `:=`, `==` and `=>`.
+                let mut at = i + 1;
+                if secret && is(at, ":") {
+                    at += 1;
+                }
+                if (clause || secret) && is(at, "=") {
+                    at += 1;
+                    while secret && (is(at, "=") || is(at, ">")) {
+                        at += 1;
+                    }
+                    if is(at, "(") {
+                        i = values(text, &code, at + 1, found);
                         continue;
                     }
-                    if let Some(v) = code.get(i + 2).filter(|v| v.kind == Kind::Text) {
+                    if let Some(v) = code.get(at).filter(|v| v.kind == Kind::Text) {
                         found.push((v.range.clone(), HIDDEN));
-                        i += 3;
+                        i = at + 1;
+                        continue;
+                    }
+                    if secret
+                        && code.get(at).is_some()
+                        && ![")", ",", ";"].iter().any(|m| is(at, m))
+                    {
+                        let (value, last) = bare(text, &code, at);
+                        found.push((value, HIDDEN_WORD));
+                        i = last + 1;
                         continue;
                     }
                 }
@@ -458,22 +485,31 @@ fn values(
             }
             Some(_) if !value => {}
             _ => {
-                // Without quotes, a value goes on to a space, a comma or a `)`.
-                let mut end = t.range.end;
-                while let Some(next) = code.get(i + 1) {
-                    if next.range.start != end || matches!(mark(next), Some(")" | "," | ";")) {
-                        break;
-                    }
-                    end = next.range.end;
-                    i += 1;
-                }
-                found.push((t.range.start..end, HIDDEN_WORD));
+                let (bare, last) = bare(text, code, i);
+                found.push((bare, HIDDEN_WORD));
+                i = last;
                 value = false;
             }
         }
         i += 1;
     }
     i
+}
+
+/// A value without quotes, which starts at `from` and goes on to a space, a
+/// comma or a `)`: its range and the index of its last token.
+fn bare(text: &str, code: &[&Token], from: usize) -> (Range<usize>, usize) {
+    let mut end = code[from].range.end;
+    let mut last = from;
+    while let Some(next) = code.get(last + 1) {
+        let ends = next.kind == Kind::Mark && matches!(&text[next.range.clone()], ")" | "," | ";");
+        if next.range.start != end || ends {
+            break;
+        }
+        end = next.range.end;
+        last += 1;
+    }
+    (code[from].range.start..end, last)
 }
 
 #[cfg(test)]
@@ -602,6 +638,57 @@ mod tests {
         let sql = "create procedure p(k string) returns string language sql as $$ begin \
                    execute immediate 'create stage x credentials=(k=''' || k || ''')'; end $$";
         assert_eq!(redact(sql), sql);
+    }
+
+    #[test]
+    fn a_log_hides_what_is_masked_before_storage() {
+        let s = dummy(8);
+        for sql in [
+            format!("create user u password = '{s}' must_change_password = true"),
+            format!("alter user u set password=$${s}$$"),
+            format!("alter user u set password={s}"),
+            format!("alter user u set password=\"{s}\""),
+            format!("alter user u set password=a!{s}"),
+            format!("alter user u set PassWord /* a */ = -- b\n '{s}'"),
+            format!("alter user u set password='{s}"),
+            format!("create secret c type=generic_string secret_string='{s}'"),
+            format!("create secret c type=oauth2 oauth_refresh_token='{s}'"),
+            format!("alter secret c set token='{s}'"),
+            format!("create security integration i oauth_client_secret = '{s}'"),
+            format!("alter user u set private_key='{s}' private_key_passphrase='{s}'"),
+            format!("alter user u set x_secret_key='{s}'"),
+            format!("create storage integration i azure_credentials=(k='{s}')"),
+            format!("alter user u set credentials={s}"),
+            format!("execute immediate 'alter user u set password=''{s}'''"),
+            format!("create task t as alter user u set password = '{s}'"),
+            format!("select 1 -- password='{s}'"),
+            format!("call p(password => '{s}')"),
+            format!("begin let password := '{s}'; end"),
+            format!("create procedure p() language python as $$ password == '{s}' $$"),
+        ] {
+            let shown = redact_for_log(&sql);
+            assert!(!shown.contains(&s), "{sql} -> {shown}");
+            // What is compiled and stored is not changed by this.
+            assert_eq!(redact(&sql), sql);
+        }
+        assert_eq!(
+            redact_for_log("create user u password = 'p' default_role = r"),
+            "create user u password = '********' default_role = r"
+        );
+    }
+
+    #[test]
+    fn a_log_keeps_what_is_no_secret() {
+        for sql in [
+            "alter user u set must_change_password = true password_policy = p",
+            "create password policy p password_min_length = 10",
+            "create secret my_secret type = password username = 'u'",
+            "select password, token from t where password is null",
+            "select 1 from t where password != 'a'",
+            "alter user u set password=",
+        ] {
+            assert_eq!(redact_for_log(sql), sql);
+        }
     }
 
     #[test]

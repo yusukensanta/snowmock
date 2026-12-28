@@ -14,7 +14,7 @@ use axum::http::Request;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use snowmock_core::{Timestamp, VirtualClock};
-use snowmock_server::{open_catalog, router};
+use snowmock_server::{log_filter, open_catalog, router};
 use snowmock_service::Service;
 use tower::ServiceExt;
 
@@ -63,7 +63,7 @@ async fn a_stages_secrets_are_neither_kept_nor_logged() {
     let log = Log::default();
     let writer = log.clone();
     tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
+        .with_env_filter(log_filter("trace").unwrap())
         .with_writer(move || writer.clone())
         .init();
     let dir = std::env::temp_dir().join(format!("snowmock-secrets-{}", std::process::id()));
@@ -100,6 +100,9 @@ async fn a_stages_secrets_are_neither_kept_nor_logged() {
         ),
         format!("set q = $$create stage f {stage} credentials=(aws_key_id='{s}')$$"),
         "execute immediate $q".to_string(),
+        format!("create user u password = '{s}'"),
+        format!("alter user u set password = '{s}'"),
+        "describe user u".to_string(),
         "describe stage a".to_string(),
         "describe stage f".to_string(),
         "show stages".to_string(),
