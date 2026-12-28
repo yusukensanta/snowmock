@@ -53,6 +53,19 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
         work()
     }
 
+    /// Whether [`Self::atomically`] takes back what a failed `work` changed.
+    fn keeps_all_or_nothing(&self) -> bool {
+        false
+    }
+
+    /// Stores grants on objects that are not temporary, as [`Self::grant`],
+    /// without a look at a session's temporary objects. A clone uses it
+    /// inside [`Self::atomically`]: what has become of those can't be told
+    /// before the changes are kept.
+    fn grant_permanent(&self, grants: Vec<Grant>) -> SfResult<()> {
+        self.grant(grants)
+    }
+
     /// Creates a database. Errors with 002002 if it exists and `mode` is [`CreateMode::Fail`].
     fn create_database(&self, db: Database, mode: CreateMode) -> SfResult<Created>;
     /// Drops a database and everything in it. Returns whether it existed. It

@@ -441,7 +441,7 @@ impl MetadataStore for Recording<'_> {
     fn atomically(&self, work: &mut dyn FnMut() -> SfResult<()>) -> SfResult<()> {
         let before = self.txn.changes.lock().map_err(|_| poisoned())?.clone();
         let done = self.inner.atomically(work);
-        if done.is_err() {
+        if done.is_err() && self.inner.keeps_all_or_nothing() {
             *self.txn.changes.lock().map_err(|_| poisoned())? = before;
         }
         done
@@ -795,6 +795,11 @@ impl MetadataStore for Recording<'_> {
         self.inner.set_grants_on(key, grants)
     }
 
+    fn grant_permanent(&self, grants: Vec<snowmock_catalog::Grant>) -> SfResult<()> {
+        commit()?;
+        let _writes = Writes::hold()?;
+        self.inner.grant(grants)
+    }
     fn grant(&self, grants: Vec<snowmock_catalog::Grant>) -> SfResult<()> {
         commit()?;
         let _writes = Writes::hold()?;

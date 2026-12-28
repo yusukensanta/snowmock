@@ -391,13 +391,20 @@ impl std::fmt::Debug for Hooks {
 /// Outside one, a savepoint is a transaction of its own.
 struct Transaction<'c> {
     conn: &'c Connection,
+    /// Whether it is a transaction of its own, so that `RELEASE` commits.
+    outermost: bool,
     open: bool,
 }
 
 impl<'c> Transaction<'c> {
     fn begin(conn: &'c Connection) -> rusqlite::Result<Self> {
+        let outermost = conn.is_autocommit();
         conn.execute_batch("SAVEPOINT step")?;
-        Ok(Self { conn, open: true })
+        Ok(Self {
+            conn,
+            outermost,
+            open: true,
+        })
     }
 
     fn commit(mut self) -> rusqlite::Result<()> {
@@ -417,9 +424,18 @@ impl std::ops::Deref for Transaction<'_> {
 
 impl Drop for Transaction<'_> {
     fn drop(&mut self) {
+        // `ROLLBACK TO` leaves the savepoint open, and releasing the
+        // outermost one commits, which fails again when the commit did: only
+        // `ROLLBACK` ends the transaction then.
+        let undo = if self.outermost {
+            "ROLLBACK"
+        } else {
+            "ROLLBACK TO step; RELEASE step"
+        };
         // It fails when SQLite has rolled everything back by itself.
         if self.open
-            && let Err(e) = self.conn.execute_batch("ROLLBACK TO step; RELEASE step")
+            && !self.conn.is_autocommit()
+            && let Err(e) = self.conn.execute_batch(undo)
         {
             tracing::warn!("metadata store: {e}");
         }
@@ -1599,6 +1615,10 @@ fn reassign_all(tx: &Transaction<'_>, from: &str, to: &str) -> SfResult<()> {
 }
 
 impl MetadataStore for SqliteStore {
+    fn keeps_all_or_nothing(&self) -> bool {
+        true
+    }
+
     fn atomically(&self, work: &mut dyn FnMut() -> SfResult<()>) -> SfResult<()> {
         let mut owner = self.free()?;
         if owner.is_some() {
@@ -2557,6 +2577,41 @@ mod tests {
             transient: false,
             retention_days: None,
         }
+    }
+
+    /// A reader of the file keeps a commit from happening. The store is as
+    /// before then, and writes again once the reader has gone.
+    #[test]
+    fn a_failed_commit_ends_its_transaction() {
+        let dir = std::env::temp_dir().join(format!("snowmock-busy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("metadata.sqlite3");
+        let store = SqliteStore::open(&file).unwrap();
+        store
+            .conn()
+            .unwrap()
+            .busy_timeout(std::time::Duration::ZERO)
+            .unwrap();
+        let reader = Connection::open(&file).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT * FROM databases")
+            .unwrap();
+        store
+            .create_database(database("A"), CreateMode::Fail)
+            .unwrap_err();
+        store
+            .atomically(&mut || {
+                store.create_database(database("B"), CreateMode::Fail)?;
+                Ok(())
+            })
+            .unwrap_err();
+        reader.execute_batch("COMMIT").unwrap();
+        store
+            .create_database(database("C"), CreateMode::Fail)
+            .unwrap();
+        store.atomically(&mut || Ok(())).unwrap();
+        assert_eq!(databases(&SqliteStore::open(&file).unwrap()), ["C"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

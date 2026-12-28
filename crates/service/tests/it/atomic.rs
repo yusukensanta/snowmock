@@ -57,9 +57,18 @@ impl Session {
 /// A service over SQLite with a schema `D.A` of two tables and a role that
 /// may read one, and the empty tables `D.PUBLIC.X`, `Y` and `Z`.
 fn source() -> (Session, Arc<SqliteStore>) {
+    let (s, store, _) = source_at();
+    (s, store)
+}
+
+/// [`source`], with its clock.
+fn source_at() -> (Session, Arc<SqliteStore>, VirtualClock) {
     let store = Arc::new(SqliteStore::in_memory().unwrap());
     let clock = VirtualClock::starting_at(Timestamp::from_micros(1_798_200_000_000_000));
-    let svc = Arc::new(Service::with_catalog(Arc::new(clock), store.clone()));
+    let svc = Arc::new(Service::with_catalog(
+        Arc::new(clock.clone()),
+        store.clone(),
+    ));
     let s = Session::login(&svc);
     for sql in [
         "create database d",
@@ -75,7 +84,7 @@ fn source() -> (Session, Arc<SqliteStore>) {
     ] {
         s.rows(sql);
     }
-    (s, store)
+    (s, store, clock)
 }
 
 /// What a session sees of everything the statements under test can change.
@@ -140,6 +149,27 @@ fn a_cut_clone_that_replaces_keeps_the_old_schema() {
     s.rows("create table d.b.kept (id int)");
     let cuts = cut_everywhere(&s, &store, "create or replace schema d.b clone d.a");
     assert!(cuts >= 3, "{cuts}");
+}
+
+#[test]
+fn a_cut_clone_that_replaces_keeps_temporary_objects() {
+    let (s, store, clock) = source_at();
+    s.rows("create schema d.b");
+    s.rows("create temporary view d.b.tv as select 1 as a");
+    s.rows("create temporary table d.b.p (id int)");
+    s.rows("insert into d.b.p values (9)");
+    // The new schema is made later than the old one, as by a server's clock.
+    clock.advance_micros(1_000_000);
+    for nth in 1.. {
+        store
+            .at_change(nth, || Err(SfError::internal("cut")))
+            .unwrap();
+        if s.try_rows("create or replace schema d.b clone d.a").is_ok() {
+            break;
+        }
+        assert_eq!(s.rows("select a from d.b.tv"), ["1"], "cut at change {nth}");
+        assert_eq!(s.rows("select id from d.b.p"), ["9"], "cut at change {nth}");
+    }
 }
 
 #[test]

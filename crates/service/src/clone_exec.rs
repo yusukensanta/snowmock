@@ -485,6 +485,6 @@ impl CatalogExec<'_> {
         if copied.is_empty() {
             return Ok(());
         }
-        self.store.grant(copied)
+        self.store.grant_permanent(copied)
     }
 }

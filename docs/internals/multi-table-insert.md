@@ -20,7 +20,7 @@ The query runs once, so a random value or a sequence in it is the same for all t
 
 ## Differences
 
-- The tables get their rows in one transaction of the metadata store: all of them or none, also when the server is killed ([micro-partitions](micro-partitions.md#a-server-that-stops-while-a-statement-runs)). But a statement that reads two of them reads each at its own moment, so it can see one table's new rows and not another's ([transactions](transactions.md): there is no isolation).
+- With a data directory, the tables get their rows in one transaction of the metadata store: all of them or none, also when the server is killed ([micro-partitions](micro-partitions.md#a-server-that-stops-while-a-statement-runs)). But a statement that reads two of them reads each at its own moment, so it can see one table's new rows and not another's ([transactions](transactions.md): there is no isolation).
 - A condition that is no boolean is `001044` as on Snowflake, but at position 0 instead of -1, and a number literal of the query is `NUMBER(38,0)` in it.
 - A subquery in a `WHEN` condition works as far as the engine can plan it. Snowflake fails on some with an internal error (`IN (SELECT …)`, recorded).
 - `$1` in a condition or a value is the query's first column, as on Snowflake; in the statement's query it keeps its usual meaning.
