@@ -260,7 +260,8 @@ impl CatalogExec<'_> {
             // A view can read a sequence of the schema that reads it, which
             // isn't found here.
             Err(e) if e.code == "000904" && sequences => Ok(()),
-            Err(e) if ["002003", "000904", "002211"].contains(&e.code.as_str()) => Err(e),
+            // `002025` is that of two columns of one name beside `CONNECT BY`.
+            Err(e) if ["002003", "000904", "002211", "002025"].contains(&e.code.as_str()) => Err(e),
             Err(_) => Ok(()),
         }
     }

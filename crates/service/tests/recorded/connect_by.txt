@@ -495,3 +495,42 @@ snowmock: ERR SNOWMOCK-0001
 > select * replace (max(id) as id) from ~t as t start with id = 1 connect by parent = prior id
 ERR 979 42601 SQL compilation error:
 [T.PARENT] is not a valid group by expression
+
+> create or replace view ~v1 as select id, id from ~t as t start with id = 1 connect by parent = prior id
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> create or replace view ~v2 (a, b) as select id, id from ~t as t start with id = 1 connect by parent = prior id
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> create or replace view ~v3 as select *, id from ~t as t start with id = 1 connect by parent = prior id
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> create or replace view ~v4 as select * from (select id, id from ~t as t start with id = 1 connect by parent = prior id)
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> create or replace view ~v5 (a, b) as select max(id) a, min(id) a from ~t as t start with id = 1 connect by parent = prior id
+ok
+
+> select * from ~v5
+[{"A":6,"B":1}]
+
+> create or replace view ~v6 as select max(level) m from ~t as t start with id = 1 connect by parent = prior id
+ERR 904 42000 SQL compilation error: error line 1 at position 40
+invalid identifier 'LEVEL'
+
+> create or replace view ~v7 as select id, row_number() over (order by id) r from ~t as t start with id = 1 connect by parent = prior id
+ERR 1123 42601 SQL compilation error:
+Window functions are not allowed in a CTEs recursive term.
+
+> create or replace view ~v8 (a, b) as select id, level from ~t as t start with id = 1 connect by parent = prior id
+ok
+
+> select * from ~v8
+[{"A":1,"B":1},{"A":3,"B":2},{"A":2,"B":2},{"A":5,"B":3},{"A":4,"B":3},{"A":6,"B":3}]
+
+> select id, level, connect_by_root (t.level) from ~t as t start with id = 1 connect by parent = prior id
+[{"CONNECT_BY_ROOT (T.LEVEL)":1,"ID":1,"LEVEL":1},{"CONNECT_BY_ROOT (T.LEVEL)":2,"ID":3,"LEVEL":2},{"CONNECT_BY_ROOT (T.LEVEL)":2,"ID":2,"LEVEL":2},{"CONNECT_BY_ROOT (T.LEVEL)":3,"ID":5,"LEVEL":3},{"CONNECT_BY_ROOT (T.LEVEL)":3,"ID":4,"LEVEL":3},{"CONNECT_BY_ROOT (T.LEVEL)":3,"ID":6,"LEVEL":3}]

@@ -42,12 +42,12 @@ const LEVEL: &str = "LEVEL";
 /// column has in its name, keeps them apart from the table's.
 const LEVEL_COLUMN: &str = "\u{1d}LEVEL";
 const PATH_COLUMN: &str = "\u{1d}PATH";
-/// Its name when the SELECT list has an aggregate: the names of its columns may
-/// repeat then, which `unnamed.rs` checks once the columns are known.
-const AGGREGATED: &str = "__SNOWMOCK_HIERARCHY_AGGREGATED";
 /// The names of the recursion and of the rows before, in its step.
 pub(crate) const RECURSION: &str = "__SNOWMOCK_HIERARCHY";
 const PARENT: &str = "__SNOWMOCK_PRIOR";
+/// The recursion's name when the SELECT list has an aggregate: the names of the
+/// result may repeat then, which `unnamed.rs` refuses for the other name.
+const AGGREGATED: &str = "__SNOWMOCK_HIERARCHY_AGGREGATED";
 /// The `WITH` query of the rows of the `FROM`.
 pub(crate) const SOURCE: &str = "\u{1d}SOURCE";
 /// The alias of a subquery without one.
@@ -525,9 +525,12 @@ fn is_level_column(expr: &Expr) -> bool {
 /// Whether `expr` is `t.LEVEL` of the hierarchy's table: the row's level, also
 /// where the table has a column of that name.
 fn is_qualified_level(expr: &Expr, table: &str) -> bool {
-    matches!(expr, Expr::CompoundIdentifier(parts)
-        if matches!(parts.as_slice(), [of, id]
-            if canonical(of) == table && canonical(id) == LEVEL))
+    match expr {
+        Expr::CompoundIdentifier(parts) => matches!(parts.as_slice(), [of, id]
+            if canonical(of) == table && canonical(id) == LEVEL),
+        Expr::Nested(inner) => is_qualified_level(inner, table),
+        _ => false,
+    }
 }
 
 /// Whether `expr` names `LEVEL` anywhere.

@@ -289,8 +289,9 @@ impl Hide<'_> {
     }
 
     /// The name that two columns of a query with `CONNECT BY` have, which
-    /// Snowflake refuses there unless the list has an aggregate (recorded
-    /// 2026-12-28), when the recursion has another name. `connect_by.rs` has made it a query over the recursion.
+    /// Snowflake refuses there (recorded 2026-12-28). `connect_by.rs` has made
+    /// it a query over the recursion, which has another name when the list has
+    /// an aggregate, as names may repeat then.
     fn repeat_over_hierarchy(&self, body: &SetExpr) -> Option<String> {
         let SetExpr::Select(select) = body else {
             return None;
