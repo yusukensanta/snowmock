@@ -604,7 +604,19 @@ fn parquet_column<'a>(
                 .collect::<SfResult<_>>()?;
             Arc::new(BinaryArray::from(bytes))
         }
-        SfType::Varchar { .. } | SfType::Variant | SfType::Object | SfType::Array => Arc::new(
+        // What a cast to `VARCHAR` gives: a string without its quotes, and JSON
+        // `null` is NULL (recorded 2026-12-28, #1176). CSV and JSON files have
+        // the JSON text.
+        SfType::Variant => Arc::new(
+            values
+                .map(|v| match v {
+                    Value::Null => Ok(None),
+                    Value::Text(t) => Ok(semi_structured(t)?.varchar()),
+                    other => Err(wrong(other)),
+                })
+                .collect::<SfResult<StringArray>>()?,
+        ),
+        SfType::Varchar { .. } | SfType::Object | SfType::Array => Arc::new(
             values
                 .map(|v| match v {
                     Value::Null | Value::Text(_) => {
