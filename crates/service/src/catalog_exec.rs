@@ -32,6 +32,7 @@ use crate::gate::{Lane, Turn};
 use crate::get_ddl_objects::referred;
 use crate::grant_exec::held_database_roles;
 use crate::info_schema::{missing, no_privileges};
+use crate::stage_exec::check_stage_change;
 use crate::temporary::is_temporary;
 use crate::{Column, SessionContext};
 
@@ -1263,7 +1264,7 @@ impl CatalogExec<'_> {
             return Err(view_rules::exists_as(&key.name, "TABLE"));
         }
         let mut properties = properties;
-        self.name_format_of_stage(&key, &mut properties)?;
+        self.check_and_name_stage(&key, &mut properties)?;
         if key.kind == "VIEW" {
             properties.insert(typed::CHANGED_BY.into(), self.context.user.clone());
         }
@@ -1602,7 +1603,7 @@ impl CatalogExec<'_> {
         let key = self.find_object(ty, name, signature, "ALTER")?;
         // Before the stage is looked for, so `IF EXISTS` doesn't skip it.
         if let ObjectAlter::Set(properties) = &mut action {
-            self.name_format_of_stage(&key, properties)?;
+            self.check_and_name_stage(&key, properties)?;
         }
         // An ALTER reads the object and writes it back. In between, a statement
         // that takes values of a sequence, replaces the object or gives it another
@@ -1623,6 +1624,9 @@ impl CatalogExec<'_> {
             }
             return self.nothing_to_alter(ty, &key, &action, if_exists);
         };
+        if ty.name == "STAGE" {
+            check_stage_change(&object, &action)?;
+        }
         match action {
             ObjectAlter::RenameTo(new) => {
                 // An unqualified new name stays where the object is.
@@ -1649,21 +1653,7 @@ impl CatalogExec<'_> {
                 sequence::create_or_alter(&mut object, props)?;
             }
             ObjectAlter::Set(props) => self.set_properties(&mut object, props)?,
-            ObjectAlter::Secure(secure) => {
-                let words = object.properties.remove("MODIFIERS").unwrap_or_default();
-                let mut words: Vec<&str> = words
-                    .split(' ')
-                    .filter(|word| !word.is_empty() && *word != "SECURE")
-                    .collect();
-                if secure {
-                    words.push("SECURE");
-                }
-                if !words.is_empty() {
-                    object
-                        .properties
-                        .insert("MODIFIERS".into(), words.join(" "));
-                }
-            }
+            ObjectAlter::Secure(secure) => set_secure(&mut object, secure),
             ObjectAlter::Unset(keys) => {
                 for k in keys {
                     if k == "COMMENT" {
@@ -2387,5 +2377,22 @@ impl CatalogExec<'_> {
             }
         }
         Ok(Output::status(SUCCESS))
+    }
+}
+
+/// `SET SECURE` or `UNSET SECURE`.
+fn set_secure(object: &mut CatalogObject, secure: bool) {
+    let words = object.properties.remove("MODIFIERS").unwrap_or_default();
+    let mut words: Vec<&str> = words
+        .split(' ')
+        .filter(|word| !word.is_empty() && *word != "SECURE")
+        .collect();
+    if secure {
+        words.push("SECURE");
+    }
+    if !words.is_empty() {
+        object
+            .properties
+            .insert("MODIFIERS".into(), words.join(" "));
     }
 }

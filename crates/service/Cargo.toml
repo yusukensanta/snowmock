@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+tracing.workspace = true
 snowmock-core.workspace = true
 snowmock-catalog.workspace = true
 snowmock-governance.workspace = true

@@ -9,6 +9,7 @@
 //! this crate), so the two never drift apart.
 
 use snowmock_core::SfResult;
+use std::collections::BTreeMap;
 
 use snowmock_core::Timestamp;
 
@@ -18,6 +19,11 @@ use crate::load::{History, LoadedFile, Partitions};
 use crate::model::{CreateMode, Created, Database, Schema, Table};
 use crate::object::{CatalogObject, ObjectKey};
 use crate::partition::PartitionMeta;
+
+/// What [`MetadataStore::rewrite_object_texts`] does with the kind, the
+/// properties and the definition of an object.
+pub type TextChange<'a> =
+    dyn FnMut(&str, &mut BTreeMap<String, String>, &mut Option<String>) -> bool + 'a;
 
 /// A table as it is kept for `UNDROP`.
 #[derive(Debug)]
@@ -180,6 +186,18 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     /// Replaces a live object (for `ALTER`), possibly under a new key.
     /// Errors with 002003 if it is missing and 002002 if the new key is taken.
     fn update_object(&self, old: &ObjectKey, object: CatalogObject) -> SfResult<()>;
+
+    /// Gives the properties and the definition of every generic object, the
+    /// dropped ones too, to `change`, which says whether it changed them. A
+    /// store that keeps files then leaves nothing of the old texts in them.
+    ///
+    /// # Errors
+    /// When the store can't be read or written.
+    fn rewrite_object_texts(&self, change: &mut TextChange<'_>) -> SfResult<()> {
+        // What is in memory only was made by this version.
+        let _ = change;
+        Ok(())
+    }
 
     /// Appends partitions to a table (a new table version). Errors with 002003
     /// if the table does not exist. Dropping, replacing or renaming the table
