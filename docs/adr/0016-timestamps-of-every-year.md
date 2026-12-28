@@ -1,6 +1,6 @@
 # ADR 0016: Timestamps are 16 bytes of nanoseconds, so that every year fits
 
-Status: accepted (2026-12-27); steps 1 to 7 are done (#973)
+Status: accepted (2026-12-27); steps 1 to 8 are done (#973)
 
 ## Context
 

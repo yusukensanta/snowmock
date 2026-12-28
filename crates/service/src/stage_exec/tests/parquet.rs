@@ -881,3 +881,125 @@ fn a_nested_column_is_compact_json_in_a_varchar_column() {
     f.run("copy into one from (select $1:id, $1:l from @p/nested)");
     assert_eq!(f.texts("select l from one where id = 4"), [["[1,null,3]"]]);
 }
+
+/// 0001-01-01, 1600-05-06 07:08:09.123456 and 9999-12-31 23:59:59.999999 in microseconds.
+const FAR: [i64; 3] = [
+    -62_135_596_800_000_000,
+    -11_665_183_910_876_544,
+    253_402_300_799_999_999,
+];
+
+/// Recorded 2026-12-28, with files of these values that pyarrow wrote (#968).
+#[test]
+fn far_timestamps_of_a_file() {
+    let f = Fixture::new();
+    f.run("alter session set timezone = 'America/Los_Angeles'");
+    let us = TimestampMicrosecondArray::from(FAR.to_vec());
+    f.put_bytes(
+        "put file:///f @s/f",
+        "f",
+        file(vec![
+            ("wall", Arc::new(us.clone())),
+            ("utc", Arc::new(us.with_timezone("UTC"))),
+        ]),
+    );
+    let format = "'YYYY-MM-DD HH24:MI:SS.FF9";
+    let wall = [
+        "0001-01-01 00:00:00.000000000",
+        "1600-05-06 07:08:09.123456000",
+        "9999-12-31 23:59:59.999999000",
+    ];
+    let instant = [
+        "0000-12-31 16:07:02.000000000 -0752",
+        "1600-05-05 23:15:11.123456000 -0752",
+        "9999-12-31 15:59:59.999999000 -0800",
+    ];
+    // The offset has whole minutes, and the clock follows it.
+    let zoned = [
+        "0000-12-31 16:08:00.000000000 -0752",
+        "1600-05-05 23:16:09.123456000 -0752",
+        "9999-12-31 15:59:59.999999000 -0800",
+    ];
+    for (logical, column, ty, zone, want) in [
+        (true, "wall", "timestamp_ntz", "", wall),
+        (false, "utc", "timestamp_ntz", "", wall),
+        (true, "utc", "timestamp_ltz", " TZHTZM", instant),
+        (true, "utc", "timestamp_tz", " TZHTZM", zoned),
+    ] {
+        f.run(&format!(
+            "create or replace file format l type = parquet use_logical_type = {logical}"
+        ));
+        let from = "from @s/f (file_format => l) order by metadata$file_row_number";
+        let read = format!("select to_varchar($1:{column}::{ty}, {format}{zone}') {from}");
+        assert_eq!(f.texts(&read), want.map(|text| [text]), "{read}");
+        // Loaded into a column, and kept there in a VARIANT.
+        for ty in [ty, "variant"] {
+            f.run(&format!("create or replace table t ({column} {ty})"));
+            f.run(
+                "copy into t from @s/f file_format = (format_name = l) \
+                 match_by_column_name = case_insensitive",
+            );
+            let cast = if ty == "variant" {
+                "::timestamp_ntz"
+            } else {
+                ""
+            };
+            let clock = format!("{format}'");
+            let read = format!("select to_varchar({column}{cast}, {clock}) from t order by 1");
+            let mut clocks = want.map(|text| [&text[..29]]);
+            if ty == "variant" && column == "utc" && logical {
+                clocks = instant.map(|text| [&text[..29]]);
+            }
+            assert_eq!(f.texts(&read), clocks, "{column} {ty}");
+        }
+    }
+}
+
+/// A file can count further than snowmock (#973). Snowflake takes these.
+#[test]
+fn a_timestamp_past_the_calendar_is_refused() {
+    let f = Fixture::new();
+    f.run("create table t (w timestamp_ntz)");
+    for (name, at) in [("max", i64::MAX), ("min", -i64::MAX)] {
+        let array = TimestampMicrosecondArray::from(vec![at]).with_timezone("UTC");
+        let put = format!("put file:///{name} @s/{name}");
+        f.put_bytes(&put, name, file(vec![("w", Arc::new(array))]));
+        for sql in [
+            format!("select $1:w from @s/{name} (file_format => p)"),
+            format!(
+                "copy into t from @s/{name} file_format = (type = parquet) \
+                 match_by_column_name = case_insensitive on_error = continue"
+            ),
+        ] {
+            f.run("create or replace file format p type = parquet");
+            let error = f.error(&sql);
+            assert_eq!(error.code, "SNOWMOCK-0001", "{sql}: {}", error.message);
+            let why = "a timestamp more than 246,000 years from 1970";
+            assert!(error.message.contains(why), "{sql}: {}", error.message);
+        }
+    }
+}
+
+/// Recorded 2026-12-28: also a year that 64 bits have no nanoseconds for is unloaded with
+/// milliseconds, cut towards 1970.
+#[test]
+fn far_timestamps_into_a_file() {
+    let f = Fixture::new();
+    f.run(
+        "copy into @s/out from (select '9999-12-31 23:59:59.999999999'::timestamp_ntz a, \
+         '0001-01-01 00:00:00.0019'::timestamp_ntz b, \
+         dateadd(day, 1, '9999-12-31'::timestamp_ntz) c) \
+         file_format = (type = parquet) header = true",
+    );
+    f.run("create file format p type = parquet");
+    assert_eq!(
+        f.texts(
+            "select $1:A::varchar, $1:B::varchar, $1:C::varchar from @s/out (file_format => p)"
+        ),
+        [[
+            "9999-12-31 23:59:59.999",
+            "0001-01-01 00:00:00.002",
+            "10000-01-01 00:00:00.000"
+        ]]
+    );
+}
