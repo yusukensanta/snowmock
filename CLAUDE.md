@@ -45,6 +45,7 @@ A local Snowflake emulator in Rust with two purposes: let unmodified Snowflake c
 
 ## Where things are
 
+- `README.md` and `README.ja.md`: the same text in English and in Japanese. Change both in the same PR, section for section; the English one leads.
 - `docs/design.md`: goals, architecture, state of each milestone, order of work. Update it when one of them changes. Crate responsibilities are in each crate's `lib.rs` doc comment.
 - `docs/coverage.md`: state of every command and function, generated from the registry. After a registry change, run `cargo xtask registry coverage`.
 - `docs/compatibility.md`: known differences from Snowflake and recorded findings, summarising the internals notes.
