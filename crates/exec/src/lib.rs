@@ -1467,6 +1467,7 @@ async fn plan(
     state.execution_props_mut().query_execution_start_time = start;
     let plan = set_cells::strip(plan)
         .and_then(scalar_subqueries::check)
+        .and_then(scalar_subqueries::below_aggregates)
         .and_then(concat::joined)
         .and_then(arith_chains::joined)
         .and_then(collecting::prepare)

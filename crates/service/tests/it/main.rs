@@ -76,6 +76,7 @@ mod show_functions;
 mod sql_functions;
 mod stddev_numbers;
 mod subquery_errors;
+mod subquery_in_aggregate;
 mod summaries;
 mod system_typeof;
 mod table_options;
