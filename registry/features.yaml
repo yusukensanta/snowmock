@@ -340,10 +340,10 @@
 - { id: 'fn.bitmap_and_agg', kind: function, name: 'BITMAP_AND_AGG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitmap_and_agg', level: L0, crate: null }
 - { id: 'fn.bitmap_bit_position', kind: function, name: 'BITMAP_BIT_POSITION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitmap_bit_position', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.bitmap_bucket_number', kind: function, name: 'BITMAP_BUCKET_NUMBER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitmap_bucket_number', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
-- { id: 'fn.bitmap_construct_agg', kind: function, name: 'BITMAP_CONSTRUCT_AGG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitmap_construct_agg', level: L0, crate: null }
-- { id: 'fn.bitmap_count', kind: function, name: 'BITMAP_COUNT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitmap_count', level: L0, crate: null }
+- { id: 'fn.bitmap_construct_agg', kind: function, name: 'BITMAP_CONSTRUCT_AGG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitmap_construct_agg', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
+- { id: 'fn.bitmap_count', kind: function, name: 'BITMAP_COUNT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitmap_count', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
 - { id: 'fn.bitmap_or', kind: function, name: 'BITMAP_OR', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitmap_or', level: L0, crate: null }
-- { id: 'fn.bitmap_or_agg', kind: function, name: 'BITMAP_OR_AGG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitmap_or_agg', level: L0, crate: null }
+- { id: 'fn.bitmap_or_agg', kind: function, name: 'BITMAP_OR_AGG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitmap_or_agg', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
 - { id: 'fn.bitmap_to_array', kind: function, name: 'BITMAP_TO_ARRAY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitmap_to_array', level: L0, crate: null }
 - { id: 'fn.bitnot', kind: function, name: 'BITNOT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitnot', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.bitor', kind: function, name: 'BITOR', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitor', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }

@@ -28,6 +28,7 @@ Everything here was recorded on 2026-12-26. Documentation: [aggregate functions]
 - **Other names** (recorded 2026-12-27, `aggregate_names.txt`): `ARRAYAGG`, `OBJECTAGG`, `APPROXIMATE_COUNT_DISTINCT`, and for the bit aggregates `BITANDAGG`, `BIT_ANDAGG` and `BIT_AND_AGG` beside `BITAND_AGG` (`OR` and `XOR` alike). They work in a window and a `PIVOT` too, and a result column and a message for a window have the name as written. There is no `BOOL_AND_AGG`, `STDEV`, `COUNTIF`, `MINBY` or `ANYVALUE` (`002139`).
 
 All of these, but for the percentile states, were recorded on 2026-12-26 (#652).
+- **`BITMAP_CONSTRUCT_AGG(p)`** sets the bit of each position 0 to 32767 in a `BINARY`; a number is rounded half away from zero and NULLs are left out, so no rows give an empty bitmap. A position of 32768 or more fails with `100039`, a negative one with `100356`. **`BITMAP_OR_AGG`** joins bitmaps and is NULL for none, and **`BITMAP_COUNT`** counts the positions, 0 for NULL. A `BINARY` that isn't a bitmap fails with `100355`. The bytes follow Snowflake's layout, which changes at 5 and at 481 positions; a `VARIANT` that isn't a number fails with `100038`, on Snowflake `100071` (recorded 2026-12-28, #1204).
 
 ## How snowmock does it
 
