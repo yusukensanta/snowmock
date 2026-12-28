@@ -24,7 +24,7 @@ fn as_recorded() {
     let login = svc.login(&credentials, &RequestedContext::default());
     let token = login.unwrap().session_token;
     let mut wrong = String::new();
-    let mut lines = include_str!("recorded/number_formats.lst")
+    let mut lines = include_str!("../recorded/number_formats.lst")
         .lines()
         .peekable();
     while let Some(line) = lines.next() {

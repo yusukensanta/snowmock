@@ -1,6 +1,6 @@
 # Snowflake Scripting (fidelity L2)
 
-The design is [ADR 0015](../adr/0015-snowflake-scripting.md), which lands in steps (#660). So far: `EXECUTE IMMEDIATE`, blocks, and procedures written in SQL. The answers behind every rule here were recorded on Snowflake on 2026-12-26; most run again in `crates/service/tests/recorded_scripting.rs`.
+The design is [ADR 0015](../adr/0015-snowflake-scripting.md), which lands in steps (#660). So far: `EXECUTE IMMEDIATE`, blocks, and procedures written in SQL. The answers behind every rule here were recorded on Snowflake on 2026-12-26; most run again in `crates/service/tests/it/recorded_scripting.rs`.
 
 ## How Snowflake does it
 

@@ -354,10 +354,10 @@ impl Temporary {
         Ok(grants)
     }
 
-    /// The permanent object `key` is gone, or has the name `new` now: a role
-    /// or a user can hold grants on the temporary objects.
+    /// The permanent object `key` is gone, or has the name `new` now: a role,
+    /// a database role or a user can hold grants on the temporary objects.
     pub(crate) fn follow(&self, key: &ObjectKey, new: Option<&ObjectKey>) -> SfResult<()> {
-        if !matches!(&*key.kind, grant::ROLE | grant::USER) {
+        if !grant::is_grantee_kind(&key.kind) {
             return Ok(());
         }
         self.tables.follow(key, new)?;

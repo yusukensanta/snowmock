@@ -1,6 +1,6 @@
 # Functions written in SQL (fidelity L2)
 
-Calls of the scalar and table functions that `CREATE FUNCTION … AS '<expression or query>'` made. The statements behind every rule here were recorded on Snowflake on 2026-12-26 (#659); most of them run again in `crates/service/tests/recorded_functions.rs`.
+Calls of the scalar and table functions that `CREATE FUNCTION … AS '<expression or query>'` made. The statements behind every rule here were recorded on Snowflake on 2026-12-26 (#659); most of them run again in `crates/service/tests/it/recorded_functions.rs`.
 
 ## How Snowflake does it
 

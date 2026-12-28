@@ -11,6 +11,8 @@
 //! these are the known differences.
 //! `SNOWMOCK_RECORDED=print` prints every difference instead of failing.
 
+#![allow(clippy::unwrap_used)]
+
 use std::fmt::Write as _;
 use std::sync::Arc;
 

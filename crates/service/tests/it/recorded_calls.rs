@@ -165,12 +165,12 @@ fn replay(name: &str, script: &str) {
 /// `FACTORIAL` (#384).
 #[test]
 fn strings() {
-    replay("strings", include_str!("recorded_calls/strings.txt"));
+    replay("strings", include_str!("../recorded_calls/strings.txt"));
 }
 
 #[test]
 fn encodings() {
-    replay("encodings", include_str!("recorded_calls/encodings.txt"));
+    replay("encodings", include_str!("../recorded_calls/encodings.txt"));
 }
 
 /// `TO_NUMBER`, `TO_DOUBLE`, their `TRY_` forms and the casts of texts.
@@ -178,14 +178,14 @@ fn encodings() {
 fn conversions() {
     replay(
         "conversions",
-        include_str!("recorded_calls/conversions.txt"),
+        include_str!("../recorded_calls/conversions.txt"),
     );
 }
 
 /// `EQUAL_NULL`, `BOOLAND`, `BOOLOR`, `BOOLXOR` and `BOOLNOT`.
 #[test]
 fn booleans() {
-    replay("booleans", include_str!("recorded_calls/booleans.txt"));
+    replay("booleans", include_str!("../recorded_calls/booleans.txt"));
 }
 
 /// `EQUAL_NULL` compares a `TIMESTAMP_TZ` by its instant, as `=` does.
@@ -208,13 +208,13 @@ fn equal_null_of_a_timestamp_with_a_zone() {
 /// `UNICODE`, `RTRIMMED_LENGTH`, `JAROWINKLER_SIMILARITY` and `HAVERSINE`.
 #[test]
 fn measures() {
-    replay("measures", include_str!("recorded_calls/measures.txt"));
+    replay("measures", include_str!("../recorded_calls/measures.txt"));
 }
 
 /// `PARSE_URL`.
 #[test]
 fn urls() {
-    replay("urls", include_str!("recorded_calls/urls.txt"));
+    replay("urls", include_str!("../recorded_calls/urls.txt"));
 }
 
 /// `GREATEST_IGNORE_NULLS` and `LEAST_IGNORE_NULLS`.
@@ -222,14 +222,14 @@ fn urls() {
 fn ignoring_nulls() {
     replay(
         "ignore_nulls",
-        include_str!("recorded_calls/ignore_nulls.txt"),
+        include_str!("../recorded_calls/ignore_nulls.txt"),
     );
 }
 
 /// `DIV0`, `DIV0NULL`, `ZEROIFNULL`, `NULLIFZERO`, `SQUARE` and `MOD`.
 #[test]
 fn zero() {
-    replay("zero", include_str!("recorded_calls/zero.txt"));
+    replay("zero", include_str!("../recorded_calls/zero.txt"));
 }
 
 /// Of aggregates, recorded over the same table.
@@ -303,7 +303,7 @@ fn results_that_are_too_long() {
 fn text_matching() {
     replay(
         "text_matching",
-        include_str!("recorded_calls/text_matching.txt"),
+        include_str!("../recorded_calls/text_matching.txt"),
     );
 }
 
@@ -312,7 +312,7 @@ fn text_matching() {
 fn booleans_and_uuids() {
     replay(
         "booleans_and_uuids",
-        include_str!("recorded_calls/booleans_and_uuids.txt"),
+        include_str!("../recorded_calls/booleans_and_uuids.txt"),
     );
 }
 
@@ -343,7 +343,7 @@ fn a_random_uuid_is_new_each_time() {
 /// The `BIT…` functions and `WIDTH_BUCKET` (#569).
 #[test]
 fn bits() {
-    replay("bits", include_str!("recorded_calls/bits.txt"));
+    replay("bits", include_str!("../recorded_calls/bits.txt"));
 }
 
 /// `WIDTH_BUCKET` and the `BIT…` functions fail where they can't answer.

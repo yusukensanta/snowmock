@@ -21,6 +21,8 @@ pub const SCHEMA: &str = "SCHEMA";
 pub const TABLE: &str = "TABLE";
 /// [`ObjectKey::kind`] of a role, and the kind of a role granted to a grantee.
 pub const ROLE: &str = "ROLE";
+/// [`ObjectKey::kind`] of a database role.
+pub const DATABASE_ROLE: &str = "DATABASE ROLE";
 /// [`ObjectKey::kind`] of a user.
 pub const USER: &str = "USER";
 /// The privilege a role granted to a role or user is shown as.
@@ -33,23 +35,40 @@ pub enum Grantee {
     Role(String),
     /// A user.
     User(String),
+    /// A database role.
+    DatabaseRole {
+        /// The database it is in.
+        database: String,
+        /// Its name.
+        name: String,
+    },
 }
 
 impl Grantee {
-    /// The grantee's name.
+    /// A database role.
     #[must_use]
-    pub fn name(&self) -> &str {
-        match self {
-            Self::Role(name) | Self::User(name) => name,
+    pub fn database_role(database: &str, name: &str) -> Self {
+        Self::DatabaseRole {
+            database: database.to_string(),
+            name: name.to_string(),
         }
     }
 
-    /// `ROLE` or `USER`, as `SHOW GRANTS` prints it in `granted_to`.
+    /// The grantee's name, without the database of a database role.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Role(name) | Self::User(name) | Self::DatabaseRole { name, .. } => name,
+        }
+    }
+
+    /// `ROLE`, `USER` or `DATABASE_ROLE`, as `SHOW GRANTS` prints it in `granted_to`.
     #[must_use]
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Role(_) => ROLE,
             Self::User(_) => USER,
+            Self::DatabaseRole { .. } => "DATABASE_ROLE",
         }
     }
 }
@@ -98,6 +117,24 @@ impl Securable {
     #[must_use]
     pub fn role(name: &str) -> Self {
         Self::Object(account_key(ROLE, name))
+    }
+
+    /// A database role, as what `GRANT DATABASE ROLE` grants.
+    #[must_use]
+    pub fn database_role(database: &str, name: &str) -> Self {
+        Self::Object(ObjectKey {
+            database: Some(database.to_string()),
+            ..account_key(DATABASE_ROLE, name)
+        })
+    }
+}
+
+impl Grant {
+    /// Whether it is to or of a database role. `SqliteStore` keeps these in
+    /// tables of their own, which versions up to v0.17.0 don't read.
+    pub(crate) fn of_a_database_role(&self) -> bool {
+        matches!(self.grantee, Grantee::DatabaseRole { .. })
+            || matches!(&self.on, Securable::Object(key) if key.kind == DATABASE_ROLE)
     }
 }
 
@@ -218,6 +255,9 @@ pub fn remove_all(grants: &mut Vec<Grant>, revokes: &[Revoke]) -> Vec<usize> {
 /// the same role is one grant: granting it again keeps the first, and adds the
 /// grant option when the new one has it.
 fn add(grants: &mut Vec<Grant>, grant: Grant) {
+    if outside_its_database(&grant) {
+        return;
+    }
     let same = grants.iter_mut().find(|g| {
         g.privilege == grant.privilege
             && g.on == grant.on
@@ -227,6 +267,16 @@ fn add(grants: &mut Vec<Grant>, grant: Grant) {
     match same {
         Some(existing) => existing.grant_option |= grant.grant_option,
         None => grants.push(grant),
+    }
+}
+
+/// Whether it would give a database role something outside its database, which
+/// it can't hold: what a `CLONE` into another database would copy, or what a
+/// table takes along when it moves there.
+fn outside_its_database(grant: &Grant) -> bool {
+    match &grant.grantee {
+        Grantee::DatabaseRole { database, .. } => !inside(&grant.on, database, None),
+        Grantee::Role(_) | Grantee::User(_) => false,
     }
 }
 
@@ -311,8 +361,8 @@ pub(crate) fn restored(grants: &mut Vec<Grant>, key: &ObjectKey, kept: Vec<Grant
     add_all(grants, kept);
 }
 
-/// An object is gone: so are the grants on it. With a role go the grants to
-/// it, and with a user the roles granted to the user.
+/// An object is gone: so are the grants on it. With a role or database role go
+/// the grants to it, and with a user the roles granted to the user.
 pub fn dropped(grants: &mut Vec<Grant>, key: &ObjectKey) {
     let grantee = grantee_of(key);
     grants.retain(|g| {
@@ -321,7 +371,7 @@ pub fn dropped(grants: &mut Vec<Grant>, key: &ObjectKey) {
 }
 
 /// An object has a new key: its grants follow it, and so do the grants to a
-/// renamed role or user, and what a renamed role granted.
+/// renamed role, database role or user, and what a renamed role granted.
 pub fn renamed(grants: &mut Vec<Grant>, old: &ObjectKey, new: &ObjectKey) {
     let (from, to) = (grantee_of(old), grantee_of(new));
     for g in grants.iter_mut() {
@@ -337,6 +387,7 @@ pub fn renamed(grants: &mut Vec<Grant>, old: &ObjectKey, new: &ObjectKey) {
             g.granted_by.clone_from(&new.name);
         }
     }
+    grants.retain(|g| !outside_its_database(g));
     if from.is_some() {
         // The new name can have the same grant already: a dropped role may have
         // made it, and the session's user holds roles without being stored.
@@ -345,11 +396,21 @@ pub fn renamed(grants: &mut Vec<Grant>, old: &ObjectKey, new: &ObjectKey) {
     }
 }
 
-/// The grantee an object is, if it is a role or a user.
+/// Whether objects of `kind` can hold grants.
+#[must_use]
+pub fn is_grantee_kind(kind: &str) -> bool {
+    matches!(kind, ROLE | USER | DATABASE_ROLE)
+}
+
+/// The grantee an object is, if it is a role, a database role or a user.
 fn grantee_of(key: &ObjectKey) -> Option<Grantee> {
     match key.kind.as_str() {
         ROLE => Some(Grantee::Role(key.name.clone())),
         USER => Some(Grantee::User(key.name.clone())),
+        DATABASE_ROLE => {
+            let database = key.database.as_deref()?;
+            Some(Grantee::database_role(database, &key.name))
+        }
         _ => None,
     }
 }
@@ -370,6 +431,12 @@ pub fn created(grants: &mut Vec<Grant>, key: &ObjectKey, at: Timestamp) {
     // to the store can have grants already.
     if key.kind != ROLE {
         grants.retain(|g| !matches!(&g.on, Securable::Object(k) if k == key));
+    }
+    // A version up to v0.17.0 can have dropped a database role of this name and
+    // left the grants to it.
+    if key.kind == DATABASE_ROLE {
+        let grantee = grantee_of(key);
+        grants.retain(|g| Some(&g.grantee) != grantee.as_ref());
     }
     let Some(database) = key.database.as_deref() else {
         return;

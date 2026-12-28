@@ -1,6 +1,6 @@
 //! `PARSE_IP(address, type[, permissive])`: the parts of an IPv4 or IPv6
 //! address as an `OBJECT` (recorded on Snowflake 2026-12-26,
-//! `crates/service/tests/parse_ip.rs`).
+//! `crates/service/tests/it/parse_ip.rs`).
 //!
 //! The type is `INET`, or `CIDR`, which takes no address bits behind the
 //! prefix. A text that doesn't parse fails with `100188`, or with a third

@@ -22,3 +22,11 @@ Grants also depend on almost every other object. They must go when a table, sche
 - Rewriting the list is linear in the number of grants for every change that touches one. An emulator holds hundreds of grants, not millions; if that changes, the SQLite store can move to targeted statements behind the same functions' tests.
 - Privilege checks, when they come, read grants through the store and the role graph from `governance`; the split made here stays.
 - An owner is a name on the object. When a role is renamed, dropped or replaced, the service has the store change it on every object the role owned (`reassign`). That is the one rule the store doesn't follow by itself: it would need to know the system roles, which own objects without being stored.
+
+## Amendment, 2026-12-27: database roles
+
+A database role is a third kind of grantee, and something that can be granted.
+
+- In `SqliteStore` the grants to and of database roles are in tables of their own, `database_role_grants` and one `database_role_…` table for each table of grants on dropped versions. They are created when a data directory opens. The store joins them with the others when it reads, so the functions of `grant.rs` see one list.
+- The reason is v0.17.0 and earlier. They read any grantee that isn't a user as an account role, and write it back as one: a row for database role `A` in `grants` would be a grant to the account role `A` there. They never read the new tables, so they don't show, use or change these grants. A database role granted to an account role goes there too, or they would list it.
+- The price: what such a version drops or renames doesn't take these grants along. A database role that is created removes what is left under its name; an account role that is created again can find the database roles of the one before it.
