@@ -69,14 +69,12 @@ enum Method {
 }
 
 impl Method {
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Zlib => "zlib",
-            Self::Snappy => "snappy",
-            Self::Bz2 => "bz2",
-            Self::Zstd => "zstd",
-        }
-    }
+    const NAMES: [(Self, &str); 4] = [
+        (Self::Zlib, "zlib"),
+        (Self::Snappy, "snappy"),
+        (Self::Bz2, "bz2"),
+        (Self::Zstd, "zstd"),
+    ];
 
     /// The method and the level that `written` names; level 0 where it names none.
     fn parse(written: &str) -> Result<(Self, u32)> {
@@ -84,24 +82,18 @@ impl Method {
             let message = format!("Unknown compression method '{written}'");
             failed("100194", "42P19", message)
         };
-        let (name, level) = match written.strip_suffix(')').and_then(|w| w.split_once('(')) {
-            Some((name, level)) => (name, level.parse().map_err(|_| unknown())?),
-            None => (written, 0),
+        // Blanks around the name and the level don't count.
+        let trimmed = written.trim();
+        let (name, level) = match trimmed.strip_suffix(')').and_then(|w| w.split_once('(')) {
+            Some((name, level)) => (name, level.trim().parse().map_err(|_| unknown())?),
+            None => (trimmed, 0),
         };
-        let method = [Self::Zlib, Self::Snappy, Self::Bz2, Self::Zstd]
+        let name = name.trim_end();
+        let (method, _) = Self::NAMES
             .into_iter()
-            .find(|m| m.name().eq_ignore_ascii_case(name))
+            .find(|(_, of)| of.eq_ignore_ascii_case(name))
             .ok_or_else(unknown)?;
         Ok((method, level))
-    }
-
-    /// `100195`: what can't be compressed or read.
-    fn broken(self) -> DataFusionError {
-        let message = format!(
-            "Can't compress data (too large output or invalid), method: '{}'",
-            self.name()
-        );
-        failed("100195", "22000", message)
     }
 
     fn compress(self, level: u32, data: &[u8]) -> std::io::Result<Vec<u8>> {
@@ -131,31 +123,23 @@ impl Method {
     }
 
     /// `data` decompressed, if it is what this method wrote and not too long.
-    fn decompress(self, data: &[u8]) -> Result<Vec<u8>> {
+    fn decompress(self, data: &[u8]) -> Option<Vec<u8>> {
         let read = |from: &mut dyn Read| {
             let mut out = Vec::new();
-            let got = from.take(MOST + 1).read_to_end(&mut out);
-            match got {
-                Ok(_) if out.len() as u64 <= MOST => Ok(out),
-                _ => Err(self.broken()),
-            }
+            from.take(MOST + 1).read_to_end(&mut out).ok()?;
+            (out.len() as u64 <= MOST).then_some(out)
         };
         match self {
             Self::Zlib => read(&mut flate2::read::ZlibDecoder::new(data)),
             Self::Snappy => {
-                let length = snap::raw::decompress_len(data).map_err(|_| self.broken())?;
+                let length = snap::raw::decompress_len(data).ok()?;
                 if length as u64 > MOST {
-                    return Err(self.broken());
+                    return None;
                 }
-                let mut decoder = snap::raw::Decoder::new();
-                decoder.decompress_vec(data).map_err(|_| self.broken())
+                snap::raw::Decoder::new().decompress_vec(data).ok()
             }
             Self::Bz2 => read(&mut bzip2::read::BzDecoder::new(data)),
-            Self::Zstd => {
-                let mut decoder =
-                    zstd::stream::read::Decoder::new(data).map_err(|_| self.broken())?;
-                read(&mut decoder)
-            }
+            Self::Zstd => read(&mut zstd::stream::read::Decoder::new(data).ok()?),
         }
     }
 }
@@ -186,13 +170,19 @@ struct Function {
 }
 
 impl Function {
-    fn apply(&self, method: &str, data: &[u8]) -> Result<Vec<u8>> {
-        let (method, level) = Method::parse(method)?;
-        if self.op == Op::Compress {
-            method.compress(level, data).map_err(|_| method.broken())
+    fn apply(&self, written: &str, data: &[u8]) -> Result<Vec<u8>> {
+        let (method, level) = Method::parse(written)?;
+        let done = if self.op == Op::Compress {
+            method.compress(level, data).ok()
         } else {
             method.decompress(data)
-        }
+        };
+        // `100195` names the method as the call wrote it.
+        done.ok_or_else(|| {
+            let message =
+                format!("Can't compress data (too large output or invalid), method: '{written}'");
+            failed("100195", "22000", message)
+        })
     }
 }
 
@@ -313,9 +303,10 @@ mod tests {
         })
     }
 
-    /// Recorded on Snowflake 2026-12-28.
+    /// Recorded on Snowflake 2026-12-28. Not `snappy` of a short value with a
+    /// repeat: see [`each_side_reads_the_others_snappy`].
     #[test]
-    fn the_bytes_are_snowflakes() {
+    fn the_bytes_of_these_values_are_snowflakes() {
         let long = "abcdefgh ".repeat(20);
         for (method, data, recorded) in [
             (
@@ -359,12 +350,6 @@ mod tests {
         ] {
             assert_eq!(hex(method, data), recorded, "{method} {data}");
         }
-        // Snowflake finds the repeat (`111468656C6C6F201D06`), the `snap` crate
-        // leaves a text this short as it is. Both read back.
-        assert_eq!(
-            hex("snappy", "hello hello hello"),
-            "114068656C6C6F2068656C6C6F2068656C6C6F"
-        );
         assert_eq!(hex("zlib", ""), "789C030000000001");
         assert!(hex("bz2(1)", "abc").starts_with("425A6831"));
     }
@@ -380,14 +365,62 @@ mod tests {
         assert_eq!(rows[0][0], snowmock_core::Value::Text("abc".into()));
     }
 
+    /// Snowflake's encoder finds repeats in values that the `snap` crate leaves
+    /// as they are. It reads ours (recorded), and its bytes are read here.
+    #[test]
+    fn each_side_reads_the_others_snappy() {
+        assert_eq!(
+            hex("snappy", "hello hello hello"),
+            "114068656C6C6F2068656C6C6F2068656C6C6F"
+        );
+        let long = "hello ".repeat(10);
+        for (snowflakes, data) in [
+            ("111468656C6C6F201D06", "hello hello hello"),
+            ("1508616263460300", "abcabcabcabcabcabcabc"),
+            ("3B1468656C6C6F20D20600", long.trim_end()),
+            ("0A146162636465660106", "abcdefabcd"),
+            ("10146162636465661906", "abcdefabcdefabcd"),
+        ] {
+            let bytes: Vec<u8> = (0..snowflakes.len() / 2)
+                .map(|i| u8::from_str_radix(&snowflakes[2 * i..2 * i + 2], 16).unwrap())
+                .collect();
+            let read = Method::Snappy.decompress(&bytes).unwrap();
+            assert_eq!(read, data.as_bytes(), "{snowflakes}");
+        }
+    }
+
+    fn error(sql: &str) -> String {
+        let engine = crate::Engine::new(snowmock_storage::PartitionStore::in_memory());
+        let at = snowmock_core::Timestamp::from_micros(0);
+        engine.query(sql, vec![], at).unwrap_err().to_string()
+    }
+
+    /// Recorded on Snowflake 2026-12-28.
+    #[test]
+    fn an_error_names_the_method_as_written() {
+        for method in ["ZLIB", "zlib", "Zlib(9)", "ZSTD(3)", "BZ2"] {
+            let sql = format!("select decompress_binary(x'00', '{method}')");
+            let error = error(&sql);
+            let named = format!("method: '{method}'");
+            assert!(error.contains(&named), "{method}: {error}");
+        }
+    }
+
+    /// Recorded on Snowflake 2026-12-28.
+    #[test]
+    fn blanks_around_a_method_and_its_level_are_taken() {
+        for written in [" zlib", "zlib (9)", "zlib( 9 )"] {
+            assert!(Method::parse(written).is_ok(), "{written}");
+        }
+    }
+
     #[test]
     fn what_a_method_writes_it_reads() {
         let data = "some text, some text, some text".repeat(100).into_bytes();
         for method in [Method::Zlib, Method::Snappy, Method::Bz2, Method::Zstd] {
             let written = method.compress(0, &data).unwrap();
             assert_eq!(method.decompress(&written).unwrap(), data, "{method:?}");
-            let error = method.decompress(&[0xff; 8]).unwrap_err().to_string();
-            assert!(error.contains("100195"), "{method:?}: {error}");
+            assert_eq!(method.decompress(&[0xff; 8]), None, "{method:?}");
         }
     }
 
