@@ -320,3 +320,57 @@ fn what_marks_cannot_type_still_answers() {
         assert_eq!(answer(sql), (types.to_string(), rows), "{sql}");
     }
 }
+
+/// Where the column is typed after planning, here for `upper(x)`, a conditional
+/// read it as `NUMBER(18,5)` and would give another text than Snowflake's: it
+/// fails (#1246).
+#[test]
+fn a_conditional_that_would_have_another_scale_fails() {
+    let (svc, token) = session();
+    svc.execute(&token, "create table m(b varchar)").unwrap();
+    let of = |e: &str| {
+        format!("select {e} from (select 1 x union all select '2') where upper(x) <> 'z'")
+    };
+    for e in [
+        "iff(true, x, 0)",
+        "iff(true, x + 1, 0)",
+        "case x when 1 then x else 0 end",
+        "decode(1, 1, x, 0)",
+        "coalesce(x, 0)",
+        "nvl2(x, x, 0)",
+        "greatest(x, 0)",
+        "coalesce(max(x), 0)",
+        "lag(x, 1, 0) over (order by x)",
+    ] {
+        for sql in [of(e), format!("insert into m {}", of(e))] {
+            let error = svc.execute(&token, &sql).unwrap_err().error;
+            assert_eq!(error.code, "SNOWMOCK-0001", "{sql}: {error}");
+        }
+    }
+    // Nothing was stored.
+    let stored = svc.execute(&token, "select * from m").unwrap();
+    assert!(stored.rows.is_empty());
+    for e in [
+        "x + 1",
+        "x || 'a'",
+        "case when true then x end",
+        "iff(x > 1, 1, 0)",
+        "iff(true, x, 'b')",
+        "x::number(18,5) + 1",
+    ] {
+        let sql = of(e);
+        assert!(svc.execute(&token, &sql).is_ok(), "{sql}");
+    }
+    // The column of a table's text is a `NUMBER(38,5)`, so nothing is rescaled.
+    for setup in [
+        "create table n(x int)",
+        "insert into n values (1)",
+        "create table s(x varchar)",
+        "insert into s values ('2')",
+    ] {
+        svc.execute(&token, setup).unwrap();
+    }
+    let star =
+        "select iff(true, x, 0), greatest(x, 0) from (select * from n union all select * from s)";
+    assert_eq!(svc.execute(&token, star).unwrap().rows.len(), 2);
+}

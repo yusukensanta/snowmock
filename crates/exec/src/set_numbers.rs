@@ -174,6 +174,8 @@ enum Branch<'a> {
 
 /// The number type of a string that isn't a literal.
 const TEXT_TYPE: Fixed = (18, 5);
+/// Its scale, as the engine has it.
+const TEXT_SCALE: i8 = 5;
 
 fn target(branches: &[&LogicalPlan], i: usize) -> Result<Option<Target>> {
     let mut number: Option<Fixed> = None;
@@ -457,10 +459,54 @@ fn renumbered(expr: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
     Ok(Some(planned.alias_with_metadata(name, Some(mark))))
 }
 
+/// Whether `expr` casts a retyped number to another scale of 5 or more, as a
+/// conditional does that was planned for a string.
+fn rescaled(expr: &Expr, schema: &DFSchema) -> bool {
+    let scale = |e: &Expr| match e.type_of(schema) {
+        Ok(DataType::Decimal128(_, scale)) => Some(scale),
+        _ => None,
+    };
+    let Expr::Cast(cast) = expr else {
+        return false;
+    };
+    let mut inner = cast.expr.as_ref();
+    while let Expr::Cast(cast) = inner {
+        inner = cast.expr.as_ref();
+    }
+    replanned(inner, schema)
+        && scale(expr).is_some_and(|to| to >= TEXT_SCALE && scale(inner) != Some(to))
+}
+
+/// Fails for a conditional of a number that was planned as a string. It reads
+/// the string as `NUMBER(18,5)`, so it would give the number at that scale: a
+/// text column would get `1.00000` for Snowflake's `1` (#1246).
+fn conditional(expr: &Expr, schema: &DFSchema) -> Result<()> {
+    let wrong = |e: &Expr| rescaled(e, schema);
+    let is_wrong = match expr {
+        Expr::Case(case) => {
+            let thens = case.when_then_expr.iter().map(|(_, then)| then);
+            thens.chain(&case.else_expr).any(|e| wrong(e))
+        }
+        Expr::ScalarFunction(f) if gives_an_argument(f.name()) => f.args.iter().any(wrong),
+        Expr::WindowFunction(w) if matches!(w.fun.name(), "lag" | "lead") => {
+            w.params.args.iter().any(wrong)
+        }
+        _ => false,
+    };
+    if !is_wrong {
+        return Ok(());
+    }
+    Err(sf(SfError::not_supported(
+        "a conditional of a column of numbers and texts in a statement that also reads the \
+         column as a text (#1246; cast the texts of the set operation, as in '2'::NUMBER)",
+    )))
+}
+
 /// `expr` with each retyped column that it reads as a string cast back to one.
 /// Comparisons, arithmetic, sorting, grouping and the functions that work on a
 /// number as well take the number.
 fn text_uses(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    conditional(&expr, schema)?;
     if let Some(planned) = renumbered(&expr, schema)? {
         return Ok(Transformed::yes(planned));
     }
