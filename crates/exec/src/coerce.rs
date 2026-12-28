@@ -14,9 +14,10 @@
 //!   number's scale, so `'1.6' = 1 + 1` was true.
 
 use crate::typing::TypeOf as _;
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, Field};
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, DFSchema};
 use datafusion::error::Result;
@@ -51,6 +52,9 @@ pub(crate) fn to_floats(values: &mut [&mut Expr], schema: &DFSchema) -> Result<b
     }
     Ok(true)
 }
+
+/// The name the column of a subquery has beside the outer row.
+const SUBQUERY_COLUMN: &str = "\u{1f}subquery";
 
 /// The places a text that isn't a literal is read with, at least.
 const TEXT_SCALE: u8 = 5;
@@ -135,13 +139,32 @@ fn subquery_compared(value: &mut Expr, subquery: &mut Subquery, schema: &DFSchem
     let (Some((qualifier, field)), None) = (columns.next(), columns.next()) else {
         return Ok(false);
     };
+    // The column is read beside the outer row under a name of its own: one of
+    // the outer row may have its name, and would be taken for it.
+    let stand_in = Column::from_name(SUBQUERY_COLUMN);
+    let named = Field::new(
+        SUBQUERY_COLUMN,
+        field.data_type().clone(),
+        field.is_nullable(),
+    );
     let mut joined = schema.clone();
-    joined.merge(plan.schema());
-    let column = Expr::Column(Column::new(qualifier.cloned(), field.name()));
-    let mut cast = column.clone();
+    joined.merge(&DFSchema::from_unqualified_fields(
+        vec![named].into(),
+        HashMap::new(),
+    )?);
+    let mut cast = Expr::Column(stand_in.clone());
     let changed = compared(&mut [value, &mut cast], &joined)?;
-    if cast != column {
-        let cast = cast.alias_qualified(qualifier.cloned(), field.name());
+    if cast != Expr::Column(stand_in.clone()) {
+        let column = Expr::Column(Column::new(qualifier.cloned(), field.name()));
+        let cast = cast
+            .transform_up(|e| {
+                Ok(match e {
+                    Expr::Column(c) if c == stand_in => Transformed::yes(column.clone()),
+                    e => Transformed::no(e),
+                })
+            })?
+            .data
+            .alias_qualified(qualifier.cloned(), field.name());
         subquery.subquery = Arc::new(LogicalPlan::Projection(Projection::try_new(
             vec![cast],
             Arc::clone(&plan),

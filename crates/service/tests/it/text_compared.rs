@@ -101,6 +101,19 @@ fn a_text_is_compared_with_a_number_exactly() {
         answer("select i in (select k from t) from t order by k"),
         "T T T T T F"
     );
+    // A subquery's column with the name of an outer one is still its own.
+    for sql in [
+        "select count(*) from t where '1.0' in (select '1' as i)",
+        "select count(*) from t where k = any (select '7' as i)",
+        "select count(*) from t where '1.6' in (select 1 + 1 as k)",
+        "select count(*) from t where k in (select concat('abc', '') as s7)",
+    ] {
+        assert_eq!(answer(sql), answer("select 0"), "{sql}");
+    }
+    assert_eq!(
+        answer("select count(*) from t where 'abc' in (select 'abc' as i from t)"),
+        answer("select count(*) from t")
+    );
     assert_eq!(
         answer("select count(*) from t where k = abs(2)"),
         answer("select 0")
@@ -117,7 +130,7 @@ fn a_text_is_compared_with_a_number_exactly() {
         "TT"
     );
     let error = svc.execute(&token, "select k = 1 from t where length(k) = 15");
-    assert_eq!(error.unwrap_err().error.code, "100046");
+    assert_eq!(error.unwrap_err().error.code, "100039");
     let error = svc.execute(&token, "select 'abc' = 1 + 1").unwrap_err();
     assert_eq!(error.error.code, "100038");
 }
