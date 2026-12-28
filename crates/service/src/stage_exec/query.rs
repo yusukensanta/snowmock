@@ -219,14 +219,20 @@ impl CatalogExec<'_> {
             match &format {
                 FileFormat::Csv(csv) => {
                     let failed = &mut |f: Failure| Err(f.into_error(true));
-                    load::text(path, bytes, csv.compression)
-                        .and_then(|text| {
-                            csv_rows(origin, &text, csv, (&plan, &formats), &mut into, failed)
-                        })
-                        .map(drop)
+                    load::text(
+                        path,
+                        bytes,
+                        csv.compression,
+                        staging.stages.max_decompressed(),
+                    )
+                    .and_then(|text| {
+                        csv_rows(origin, &text, csv, (&plan, &formats), &mut into, failed)
+                    })
+                    .map(drop)
                 }
                 FileFormat::Json(json) => {
-                    json_rows(origin, origin.0, bytes, *json, &plan, &mut into).map(drop)
+                    let limit = staging.stages.max_decompressed();
+                    json_rows(origin, origin.0, bytes, *json, &plan, &mut into, limit).map(drop)
                 }
                 FileFormat::Parquet(options) => {
                     value_rows(origin, bytes, *options, (&plan, &[], &read.keys), &mut into)

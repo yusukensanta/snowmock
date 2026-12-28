@@ -816,6 +816,13 @@ impl Service {
         )
     }
 
+    /// Lets one compressed staged file give `bytes` when it is read.
+    #[must_use]
+    pub fn with_max_staged_file_size(mut self, bytes: u64) -> Self {
+        self.stages = self.stages.with_max_decompressed(bytes);
+        self
+    }
+
     /// Creates a service with the given metadata store and partition storage
     /// (table data).
     #[must_use]

@@ -1032,8 +1032,9 @@ fn json_rows(
     format: JsonFormat,
     plan: &Plan,
     into: &mut Loading<'_>,
+    limit: u64,
 ) -> SfResult<FileLoad> {
-    let content = load::text(file, bytes, format.compression)?;
+    let content = load::text(file, bytes, format.compression, limit)?;
     let records = load::json(&content, format);
     // The first record that is wrong, whichever way, as the file has them. The
     // records before a broken one are those that its number counts.
@@ -2127,7 +2128,8 @@ fn read_files(
         let origin = (job.stage.path(&file.file), file.file.last_modified);
         let load = match job.format {
             FileFormat::Csv(csv) => {
-                let content = load::text(origin.0, bytes, csv.compression)?;
+                let content =
+                    load::text(origin.0, bytes, csv.compression, stages.max_decompressed())?;
                 let before = into.origins.len();
                 let parsed = csv_rows(
                     origin,
@@ -2142,7 +2144,15 @@ fn read_files(
             }
             FileFormat::Json(json) => {
                 let in_errors = job.stage.in_bucket(origin.0);
-                json_rows(origin, &in_errors, bytes, *json, job.plan, into)?
+                json_rows(
+                    origin,
+                    &in_errors,
+                    bytes,
+                    *json,
+                    job.plan,
+                    into,
+                    stages.max_decompressed(),
+                )?
             }
             FileFormat::Parquet(options) => {
                 let rows = parquet::copy_rows(
@@ -2637,7 +2647,8 @@ impl CatalogExec<'_> {
             }
             format => {
                 let files = read_listed(stages, listed)?;
-                infer::text_columns(infer.ordered, &format, &stage, files)
+                let limit = stages.max_decompressed();
+                infer::text_columns(infer.ordered, &format, &stage, files, limit)
             }
         }
     }
@@ -3713,6 +3724,7 @@ pub(crate) mod tests {
     mod hard_stop;
     mod parquet;
     mod query;
+    mod size_limit;
     mod timestamp_tz;
 
     use std::sync::Arc;
@@ -3736,6 +3748,14 @@ pub(crate) mod tests {
         /// and the stage `S`.
         pub(crate) fn new() -> Self {
             Self::over(Arc::new(snowmock_catalog::MemoryStore::new()))
+        }
+
+        /// As [`Self::new`], where a compressed file may give `bytes`.
+        pub(crate) fn limited(bytes: u64) -> Self {
+            let mut f = Self::new();
+            let svc = Arc::get_mut(&mut f.svc).unwrap();
+            svc.stages = svc.stages.clone().with_max_decompressed(bytes);
+            f
         }
 
         /// As [`Self::new`], with the metadata in `catalog`.

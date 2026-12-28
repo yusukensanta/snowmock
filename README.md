@@ -205,6 +205,7 @@ Each option can be a flag or an environment variable.
 | `--log` | `SNOWMOCK_LOG` | `info` | Log filter, such as `info,snowmock_sql=debug` |
 | `--log-format` | `SNOWMOCK_LOG_FORMAT` | `json` | `json` or `pretty` |
 | `--shutdown-wait` | `SNOWMOCK_SHUTDOWN_WAIT` | `8` | Seconds that open statements have to end on Ctrl-C or SIGTERM. Then the server stops without them. An `INSERT`, `UPDATE`, `DELETE`, `MERGE` or `COPY INTO` on one table that is cut off changed nothing, but a script, an `INSERT` into several tables, `COPY INTO` a stage, the removal of files by `REMOVE` or `PURGE = TRUE`, or a `CLONE` of a database can be half done. Stay below the time after which your container runtime kills the server (10 s for `docker stop`) |
+| `--max-staged-file-size` | `SNOWMOCK_MAX_STAGED_FILE_SIZE` | `1073741824` | Bytes that one compressed CSV or JSON file in a stage may give when it is decompressed; a larger one fails the statement that reads it |
 | `--healthcheck` | | | Asks a running server's `/healthz` on `--port` and exits, for container health checks |
 
 To keep data between container runs, mount a volume on `/data`:
