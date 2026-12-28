@@ -67,7 +67,8 @@ pub struct StageStore {
     /// Held to write while a file and what is known of it change one after the
     /// other, and to read while the latter is looked at.
     swapping: Arc<RwLock<()>>,
-    /// The bytes that one compressed file may give when it is read.
+    /// The bytes that one compressed file or Parquet file may give when it is
+    /// read.
     max_decompressed: u64,
     /// Fails the write of what is known of a file, as a server that stops
     /// there would.
@@ -183,14 +184,15 @@ fn from_sidecar(text: &str) -> Option<StagedFile> {
 }
 
 impl StageStore {
-    /// The same files, of which a compressed one may give `bytes` when read.
+    /// The same files, of which a compressed one, or a Parquet file, may give
+    /// `bytes` when read.
     #[must_use]
     pub fn with_max_decompressed(mut self, bytes: u64) -> Self {
         self.max_decompressed = bytes;
         self
     }
 
-    /// The bytes that one compressed file may give when it is read.
+    /// The bytes that one compressed file or Parquet file may give when read.
     #[must_use]
     pub fn max_decompressed(&self) -> u64 {
         self.max_decompressed
@@ -497,13 +499,17 @@ impl StageStore {
 /// Snowflake knows only the older annotations (recorded 2026-12-26): a time or
 /// timestamp that has only the newer logical type is the number in the file,
 /// and a timestamp in UTC is the wall clock that it holds, not an instant.
-/// `None` when the bytes are not a Parquet file.
-#[must_use]
-pub fn read_parquet(bytes: Vec<u8>, logical_types: bool) -> Option<Vec<RecordBatch>> {
-    let builder = as_written(bytes)?;
+///
+/// # Errors
+/// [`Unread`]: the bytes are not a Parquet file, or give more than `limit`.
+pub fn read_parquet(
+    bytes: Vec<u8>,
+    logical_types: bool,
+    limit: u64,
+) -> Result<Vec<RecordBatch>, Unread> {
+    let builder = as_written(bytes).ok_or(Unread::NotParquet)?;
     let schema = typed_schema(&builder, logical_types);
-    let batches = builder.build().ok()?.collect::<Result<Vec<_>, _>>().ok()?;
-    batches
+    decoded(builder, limit)?
         .into_iter()
         .map(|batch| {
             let columns = batch.columns().iter().zip(schema.fields());
@@ -522,7 +528,75 @@ pub fn read_parquet(bytes: Vec<u8>, logical_types: bool) -> Option<Vec<RecordBat
             RecordBatch::try_new_with_options(schema.clone(), columns, &rows)
         })
         .collect::<Result<Vec<_>, _>>()
-        .ok()
+        .map_err(|_| Unread::NotParquet)
+}
+
+/// Why a staged Parquet file is not read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unread {
+    /// The bytes are not a Parquet file.
+    NotParquet,
+    /// It gives more bytes than the limit.
+    TooLarge,
+}
+
+/// The rows that are decoded at once: few, since the limit is checked after
+/// each of them.
+const CHECKED_ROWS: usize = 32;
+
+/// The rows of a batch that goes on: the reader's own size, since the load is
+/// slower with many small ones.
+const BATCH_ROWS: usize = 1024;
+
+/// The rows of a file, of at most `limit` bytes. The sizes that the file says
+/// its columns have are checked first; they can be wrong, or far below what an
+/// encoded value gives, so what is decoded is counted too. Before that count,
+/// memory can hold [`CHECKED_ROWS`] rows more, however large they are (one large
+/// value that they all repeat, or long lists), and a page at the size that its
+/// header gives.
+fn decoded(
+    builder: ParquetRecordBatchReaderBuilder<bytes::Bytes>,
+    limit: u64,
+) -> Result<Vec<RecordBatch>, Unread> {
+    let groups = builder.metadata().row_groups().iter();
+    let said = groups
+        .flat_map(parquet::file::metadata::RowGroupMetaData::columns)
+        .map(|column| u64::try_from(column.uncompressed_size()).unwrap_or(0))
+        .fold(0, u64::saturating_add);
+    if said > limit {
+        return Err(Unread::TooLarge);
+    }
+    let reader = builder.with_batch_size(CHECKED_ROWS).build();
+    let mut total = 0_u64;
+    let mut batches = Vec::new();
+    let mut small = Vec::new();
+    for batch in reader.map_err(|_| Unread::NotParquet)? {
+        let batch = batch.map_err(|_| Unread::NotParquet)?;
+        for column in batch.columns() {
+            let size = column.to_data().get_slice_memory_size();
+            let size = size.map_err(|_| Unread::NotParquet)?;
+            total = total.saturating_add(size as u64);
+        }
+        if total > limit {
+            return Err(Unread::TooLarge);
+        }
+        small.push(batch);
+        if small.len() == BATCH_ROWS / CHECKED_ROWS {
+            batches.push(glued(&mut small)?);
+        }
+    }
+    if !small.is_empty() {
+        batches.push(glued(&mut small)?);
+    }
+    Ok(batches)
+}
+
+/// The batches of `small` as one, which leaves it empty.
+fn glued(small: &mut Vec<RecordBatch>) -> Result<RecordBatch, Unread> {
+    let schema = small[0].schema();
+    let batch = arrow::compute::concat_batches(&schema, small.iter());
+    small.clear();
+    batch.map_err(|_| Unread::NotParquet)
 }
 
 /// A reader of a file as the file itself describes its columns, without the
@@ -570,16 +644,19 @@ fn typed_schema(
 /// noted beside that. The second part says for each column that holds values,
 /// nested ones included, whether it is a time or timestamp that only readers
 /// of the newer logical types know: one that isn't in UTC, or in nanoseconds.
-/// `None` when the bytes are not a Parquet file.
-#[must_use]
-pub fn read_parquet_values(bytes: Vec<u8>) -> Option<(Vec<RecordBatch>, Vec<bool>)> {
-    let reader = as_written(bytes)?;
+///
+/// # Errors
+/// [`Unread`], as [`read_parquet`].
+pub fn read_parquet_values(
+    bytes: Vec<u8>,
+    limit: u64,
+) -> Result<(Vec<RecordBatch>, Vec<bool>), Unread> {
+    let reader = as_written(bytes).ok_or(Unread::NotParquet)?;
     let columns = reader.parquet_schema().columns().iter();
     let numbers = columns
         .map(|c| only_logical(c.logical_type_ref()))
         .collect();
-    let rows = reader.build().ok()?.collect::<Result<Vec<_>, _>>().ok()?;
-    Some((rows, numbers))
+    Ok((decoded(reader, limit)?, numbers))
 }
 
 /// The columns of a staged Parquet file, as an Arrow schema, with the types
@@ -631,6 +708,18 @@ mod tests {
             .unwrap();
         assert_eq!(store.head("s1/a.csv").unwrap(), Some(put));
         assert_eq!(store.read("s1/a.csv").unwrap(), b"3,4,5\n");
+    }
+
+    #[test]
+    fn a_parquet_file_of_many_rows_is_read_in_whole_batches() {
+        let ids = arrow::array::Int64Array::from_iter_values(0..2500);
+        let rows = RecordBatch::try_from_iter([("ID", Arc::new(ids) as _)]).unwrap();
+        let bytes = write_parquet(&rows).unwrap();
+        let read = read_parquet(bytes, false, u64::MAX).unwrap();
+        let sizes: Vec<usize> = read.iter().map(RecordBatch::num_rows).collect();
+        assert_eq!(sizes, [1024, 1024, 452]);
+        let whole = arrow::compute::concat_batches(&read[0].schema(), &read).unwrap();
+        assert_eq!(whole.column(0), rows.column(0));
     }
 
     fn check(store: &StageStore) {
@@ -879,14 +968,18 @@ mod tests {
         ];
         let batch = RecordBatch::try_from_iter(columns).unwrap();
         let bytes = write_parquet(&batch).unwrap();
-        assert_eq!(read_parquet(bytes, false).unwrap(), vec![batch.clone()]);
+        assert_eq!(
+            read_parquet(bytes, false, u64::MAX).unwrap(),
+            vec![batch.clone()]
+        );
         assert_eq!(
             parquet_schema(write_parquet(&batch).unwrap(), false),
             Some(batch.schema())
         );
         assert_eq!(parquet_schema(b"1,2\n".to_vec(), false), None);
-        assert_eq!(read_parquet(b"1,2\n".to_vec(), false), None);
-        assert_eq!(read_parquet(Vec::new(), false), None);
+        let not = Err(Unread::NotParquet);
+        assert_eq!(read_parquet(b"1,2\n".to_vec(), false, u64::MAX), not);
+        assert_eq!(read_parquet(Vec::new(), false, u64::MAX), not);
     }
 
     #[test]

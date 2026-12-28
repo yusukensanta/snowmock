@@ -957,7 +957,8 @@ mod tests {
         ];
         let written = files(&columns, &rows, &parquet, true, u64::MAX).unwrap();
         let batches =
-            snowmock_storage::stage::read_parquet(written[0].bytes.clone(), false).unwrap();
+            snowmock_storage::stage::read_parquet(written[0].bytes.clone(), false, u64::MAX)
+                .unwrap();
         let floats = |at: usize| batches[0].column(at).as_primitive::<Float32Type>().values();
         assert_eq!(floats(0), &[0.1_f32, 123_456_792.0]);
         assert_eq!(floats(1), &[f32::INFINITY, f32::NEG_INFINITY]);
