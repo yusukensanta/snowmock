@@ -710,6 +710,18 @@ mod tests {
         assert_eq!(store.read("s1/a.csv").unwrap(), b"3,4,5\n");
     }
 
+    #[test]
+    fn a_parquet_file_of_many_rows_is_read_in_whole_batches() {
+        let ids = arrow::array::Int64Array::from_iter_values(0..2500);
+        let rows = RecordBatch::try_from_iter([("ID", Arc::new(ids) as _)]).unwrap();
+        let bytes = write_parquet(&rows).unwrap();
+        let read = read_parquet(bytes, false, u64::MAX).unwrap();
+        let sizes: Vec<usize> = read.iter().map(RecordBatch::num_rows).collect();
+        assert_eq!(sizes, [1024, 1024, 452]);
+        let whole = arrow::compute::concat_batches(&read[0].schema(), &read).unwrap();
+        assert_eq!(whole.column(0), rows.column(0));
+    }
+
     fn check(store: &StageStore) {
         let at = Timestamp::from_micros(42);
         assert_eq!(store.list("s1").unwrap(), Vec::new());
