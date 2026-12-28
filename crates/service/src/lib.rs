@@ -56,6 +56,7 @@ mod info_schema;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod pivot_tests;
+mod queue;
 mod results;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -91,6 +92,7 @@ use snowmock_sql::{
 };
 
 use gate::{Lane, Turn};
+pub use queue::Queued;
 
 pub use snowmock_exec::ScanStats;
 pub use snowmock_sql::redact_for_log;
@@ -100,6 +102,12 @@ use stage_exec::{Staging, unload};
 
 /// The most values that a short statement binds as arrays.
 const SHORT_BINDS: usize = 500;
+
+/// Whether the arrays of `binds` alone make their statement large.
+fn is_large_bound(binds: &BTreeMap<usize, Bind>) -> bool {
+    let arrays = binds.values().filter_map(|b| b.array.as_ref());
+    arrays.map(Vec::len).sum::<usize>() > SHORT_BINDS
+}
 
 /// Who is logging in. snowmock accepts any password: it is a test tool, not a
 /// security boundary (see SECURITY.md).
@@ -180,15 +188,29 @@ struct Session {
     owners_rights: bool,
     /// The session's transaction, open or not.
     txn: txn::Transaction,
-    /// Whether it was closed. A statement that waited for the session then
-    /// would find the tables that its temporary ones hid.
-    closed: bool,
+    /// Whether it can still run statements.
+    life: Life,
     /// The session's own tables, stages and file formats.
     temporary: temporary::Temporary,
 }
 
+/// Whether a session can run statements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Life {
+    Open,
+    /// A statement that waited for the session would find the tables that its temporary
+    /// ones hid.
+    Closed,
+    /// A statement left it half way.
+    Broken,
+}
+
 /// The statements of a session that ended, with the error of one that failed.
 type Statuses = Arc<Mutex<HashMap<uuid::Uuid, Option<SfError>>>>;
+
+/// A session that is being closed, which no statement uses any more.
+#[derive(Debug)]
+pub struct Closing(tokio::sync::OwnedMutexGuard<Session>);
 
 /// How a statement ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,7 +231,7 @@ struct OpenSession {
     /// When the client was last heard of. Not with the session, which a running statement
     /// locks: a heartbeat must not wait for that.
     last_seen: Mutex<Timestamp>,
-    session: Mutex<Session>,
+    session: Arc<tokio::sync::Mutex<Session>>,
 }
 
 impl Session {
@@ -814,6 +836,7 @@ pub struct Service {
     /// The results of the last statements, for `RESULT_SCAN`.
     results: results::Kept,
     large: Lane,
+    queue: queue::Queue,
 }
 
 impl Service {
@@ -878,6 +901,7 @@ impl Service {
             next_session_id: AtomicU64::new(1),
             results: results::Kept::default(),
             large: Lane::default(),
+            queue: queue::Queue::default(),
         }
     }
 
@@ -956,7 +980,7 @@ impl Service {
             blocks: 0,
             owners_rights: false,
             txn: txn::Transaction::default(),
-            closed: false,
+            life: Life::Open,
             temporary: temporary::Temporary::new(&self.temporary),
         };
         let outcome = LoginOutcome {
@@ -978,7 +1002,7 @@ impl Service {
                     user: session.user.clone(),
                     statuses: Arc::clone(&session.statuses),
                     last_seen: Mutex::new(self.clock.now()),
-                    session: Mutex::new(session),
+                    session: Arc::new(tokio::sync::Mutex::new(session)),
                 }),
             );
         Ok(outcome)
@@ -1039,6 +1063,18 @@ impl Service {
     /// failed, `SNOWMOCK-0001` for one whose result wasn't kept, otherwise those
     /// of `RESULT_SCAN`.
     pub fn result(&self, token: &str, id: &str) -> Result<QueryOutcome, QueryError> {
+        futures::executor::block_on(tokio::task::unconstrained(self.result_when_free(token, id)))
+    }
+
+    /// [`Self::result`], waiting without a thread for the statement that runs.
+    ///
+    /// # Errors
+    /// As that.
+    pub async fn result_when_free(
+        &self,
+        token: &str,
+        id: &str,
+    ) -> Result<QueryOutcome, QueryError> {
         let failed = |error| QueryError {
             error,
             query_id: Some(id.to_string()),
@@ -1048,13 +1084,7 @@ impl Service {
             return Err(failed(error));
         }
         let open = self.session(token)?;
-        let session = open
-            .session
-            .lock()
-            .map_err(|_| SfError::internal("session poisoned"))?;
-        if session.closed {
-            return Err(gone_session().into());
-        }
+        let session = queue::lock(&open).await?;
         let now = self.clock.now();
         let kept = history(&self.results, &session.queries, &session.user)
             .rows(Some(id), now)
@@ -1095,24 +1125,46 @@ impl Service {
     /// # Errors
     /// Only on internal failures.
     pub fn close(&self, token: &str) -> SfResult<()> {
+        let closing = self.closing(token);
+        let Some(closing) = futures::executor::block_on(tokio::task::unconstrained(closing))?
+        else {
+            return Ok(());
+        };
+        self.end(closing)
+    }
+
+    /// Takes the session out, so that no request finds it any more, and waits without a
+    /// thread for the statements it has. [`Self::end`] then ends it.
+    ///
+    /// # Errors
+    /// Only on internal failures.
+    pub async fn closing(&self, token: &str) -> SfResult<Option<Closing>> {
         let closed = self
             .sessions
             .write()
             .map_err(|_| SfError::internal("session store poisoned"))?
             .remove(token);
-        // A transaction that is still open ends without its changes.
-        if let Some(closed) = closed {
-            let mut session = closed
-                .session
-                .lock()
-                .map_err(|_| SfError::internal("session poisoned"))?;
-            session.closed = true;
-            // The session is gone either way. Changes that can't be undone
-            // exactly stay, and there is nobody left to tell.
-            let _ = session.txn.rollback(self.catalog.as_ref());
-            session.temporary.end(&self.stages)?;
+        let Some(closed) = closed else {
+            return Ok(None);
+        };
+        let session = Arc::clone(&closed.session).lock_owned().await;
+        if session.life == Life::Broken {
+            return Err(SfError::internal("session poisoned"));
         }
-        Ok(())
+        Ok(Some(Closing(session)))
+    }
+
+    /// Ends a session that [`Self::closing`] took out.
+    ///
+    /// # Errors
+    /// Only on internal failures.
+    pub fn end(&self, Closing(mut session): Closing) -> SfResult<()> {
+        session.life = Life::Closed;
+        // A transaction that is still open ends without its changes. The session is gone
+        // either way: changes that can't be undone exactly stay, and there is nobody left
+        // to tell.
+        let _ = session.txn.rollback(self.catalog.as_ref());
+        session.temporary.end(&self.stages)
     }
 
     /// Number of open sessions.
@@ -1216,21 +1268,81 @@ impl Service {
         mode: Mode,
         parameters: &[(String, String)],
     ) -> Result<QueryOutcome, QueryError> {
-        let session = self.session(token)?;
-        let mut session = session
-            .session
-            .lock()
-            .map_err(|_| SfError::internal("session poisoned"))?;
+        let open = self.session(token)?;
+        let session = futures::executor::block_on(tokio::task::unconstrained(queue::lock(&open)))?;
+        self.run_locked(session, None, sql, binds, staged_at, mode, parameters)
+    }
+
+    /// [`Self::execute_request`] for a request that has waited ([`Self::queue`]). Nothing
+    /// of it waits for its session any more.
+    ///
+    /// # Errors
+    /// As that.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_queued(
+        &self,
+        queued: Queued,
+        sql: &str,
+        binds: &BTreeMap<usize, Bind>,
+        staged_at: Option<&str>,
+        describe_only: bool,
+        parameters: &[(String, String)],
+    ) -> Result<QueryOutcome, QueryError> {
+        let mode = if describe_only {
+            Mode::Describe
+        } else {
+            Mode::Execute
+        };
+        let mut queued = queued;
+        let turn = queued.turn.take();
+        // Its thread is given back when the statement has ended.
+        let (session, _thread) = queued.into_session();
+        self.run_locked(session, turn, sql, binds, staged_at, mode, parameters)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_locked(
+        &self,
+        mut session: tokio::sync::OwnedMutexGuard<Session>,
+        turn: Option<Turn<'static>>,
+        sql: &str,
+        binds: &BTreeMap<usize, Bind>,
+        staged_at: Option<&str>,
+        mode: Mode,
+        parameters: &[(String, String)],
+    ) -> Result<QueryOutcome, QueryError> {
         let session = &mut *session;
-        if session.closed {
-            return Err(gone_session().into());
-        }
-        session
+        // Until the end, so that a panic leaves it so.
+        session.life = Life::Broken;
+        let done = session
             .override_parameters(parameters)
-            .map_err(|error| self.failed_early(session, error, mode))?;
-        let done = self.run_in(session, sql, binds, staged_at, mode);
-        session.restore_parameters();
+            .map_err(|error| self.failed_early(session, error, mode))
+            .and_then(|()| {
+                let done = self.run_in(session, turn, sql, binds, staged_at, mode);
+                session.restore_parameters();
+                done
+            });
+        session.life = Life::Open;
         done
+    }
+
+    /// Whether a request is large before it starts, so that it waits for its turn without
+    /// a thread ([`Self::queue`]).
+    #[must_use]
+    pub fn is_large_request(
+        &self,
+        sql: &str,
+        binds: &BTreeMap<usize, Bind>,
+        staged_at: Option<&str>,
+    ) -> bool {
+        // A block, a procedure and `EXECUTE IMMEDIATE` take no turn of their own: what
+        // they run does.
+        let takes_none = matches!(
+            snowmock_sql::first_word(sql).as_deref(),
+            Some("CALL" | "EXECUTE")
+        ) || snowmock_sql::script::is_block(sql)
+            || snowmock_sql::script::is_with_call(sql);
+        staged_at.is_some() || !takes_none && (is_large_bound(binds) || is_large(sql))
     }
 
     /// `sql` without the secrets of stages (ADR 0017).
@@ -1247,6 +1359,7 @@ impl Service {
     fn run_in(
         &self,
         session: &mut Session,
+        turn: Option<Turn<'static>>,
         sql: &str,
         binds: &BTreeMap<usize, Bind>,
         staged_at: Option<&str>,
@@ -1259,12 +1372,16 @@ impl Service {
         // Staged binds are many, so reading them is part of a large statement.
         // The session first: a statement that waits for the one before it in its session
         // must not take a turn that others could use.
-        let turn = staged_at.map(|_| self.large.enter());
+        let turn = match turn {
+            None if staged_at.is_some() => Some(self.large.enter()),
+            turn => turn,
+        };
         let staged = staged_at
             .map(|location| self.staged_binds(session, location))
             .transpose()
             .map_err(|error| self.failed_early(session, error, mode))?;
         let binds = staged.as_ref().unwrap_or(binds);
+        let held = turn;
         let text = immediate::text(sql, binds, &session.variables)
             .map_err(|error| self.failed_early(session, error, mode))?;
         // Also when `EXECUTE IMMEDIATE` found the text in a variable.
@@ -1274,9 +1391,13 @@ impl Service {
             snowmock_sql::execute_immediate(sql)
                 .map_err(|error| self.failed_early(session, error, mode))?
         {
+            // Its statements wait for turns of their own, so this one gives its turn up.
+            // So do a block and a procedure.
+            drop(held);
             return self.run_file(session, &location, mode);
         }
         if snowmock_sql::script::is_block(sql) {
+            drop(held);
             return self.block(session, sql, mode);
         }
         if snowmock_sql::first_word(sql).as_deref() == Some("CALL")
@@ -1289,8 +1410,11 @@ impl Service {
                 Some((sql, binds)) => (sql.as_str(), binds),
                 None => (sql, binds),
             };
+            drop(held);
             return self.call(session, sql, binds, mode);
         }
+        // Also a statement that calls procedures, which run before it.
+        let turn = held.filter(|_| snowmock_sql::script::table_calls(sql).is_empty());
         let called = self
             .with_called_tables(session, sql, mode)
             .map_err(|error| self.failed_early(session, error, mode))?;
@@ -1302,10 +1426,11 @@ impl Service {
             Some((sql, binds)) => (sql.as_str(), binds),
             None => (sql, binds),
         };
-        let bound = binds.values().filter_map(|b| b.array.as_ref());
-        let is_large =
-            turn.is_some() || bound.map(Vec::len).sum::<usize>() > SHORT_BINDS || is_large(sql);
-        let turn = turn.or_else(|| is_large.then(|| self.large.enter()));
+        let is_large = turn.is_some() || is_large_bound(binds) || is_large(sql);
+        let turn = match turn {
+            None if is_large => Some(self.large.enter()),
+            turn => turn,
+        };
         session.statement = context::statement_text(sql).to_string();
         let run = || {
             let done = self

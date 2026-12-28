@@ -85,7 +85,7 @@ impl Service {
         let mut last = Err(QueryError::from(SfError::internal("no statement")));
         for statement in statements {
             last = self
-                .run_in(session, &statement.text, &BTreeMap::new(), None, mode)
+                .run_in(session, None, &statement.text, &BTreeMap::new(), None, mode)
                 .map_err(|mut failed| {
                     let at = format!(
                         " on line {} at position {}",

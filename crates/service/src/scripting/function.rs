@@ -14,7 +14,7 @@ use snowmock_sql::script;
 
 use super::{Returns, Run, Scope, Variable};
 use crate::catalog_exec::CatalogExec;
-use crate::{Service, Session, SessionContext, temporary, txn, variables};
+use crate::{Life, Service, Session, SessionContext, temporary, txn, variables};
 
 /// What the call of a function has for the block: all but the arguments.
 pub(crate) fn text(
@@ -133,7 +133,7 @@ impl Function {
             blocks: 0,
             owners_rights: false,
             txn: txn::Transaction::default(),
-            closed: false,
+            life: Life::Open,
             temporary: temporary::Temporary::new(&service.temporary),
         };
         if let Some(name) = script::reads_session_variables(&self.body) {
