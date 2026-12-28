@@ -794,6 +794,13 @@ pub enum Compiled {
     ShowTerse(Box<Compiled>),
     /// `DESCRIBE TABLE name`
     DescribeTable(ObjName),
+    /// `DESCRIBE TABLE | VIEW name TYPE = STAGE`
+    DescribeTableStage {
+        /// The table or view.
+        name: ObjName,
+        /// `Table` or `View`, as the statement has it.
+        named: &'static str,
+    },
     /// `CREATE <type> ...` for a generic object type.
     CreateObject {
         /// The object type.
@@ -1069,8 +1076,8 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
         }
         return Ok(compiled);
     }
-    if let Some(rest) = describe_type::take(sql) {
-        return compile(&rest?);
+    if let Some(compiled) = describe_type::compile(sql) {
+        return compiled;
     }
     if let Some(compiled) = alter_retention::compile(sql).or_else(|| without_parser(sql)) {
         // The query of an unload is read apart from the others (#790).

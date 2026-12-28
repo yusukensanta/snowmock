@@ -1,12 +1,12 @@
-//! `TYPE = COLUMNS` of `DESCRIBE TABLE | VIEW` (#871). Snowflake's answers
+//! `TYPE = COLUMNS | STAGE` of `DESCRIBE TABLE | VIEW` (#871, #1194). Snowflake's answers
 //! are recorded (2026-12-26).
 
 #![allow(clippy::unwrap_used)]
 
 use std::sync::Arc;
 
-use snowmock_core::{Timestamp, VirtualClock};
-use snowmock_service::{Credentials, RequestedContext, Service};
+use snowmock_core::{SfError, Timestamp, Value, VirtualClock};
+use snowmock_service::{Credentials, QueryOutcome, RequestedContext, Service};
 
 #[test]
 fn type_columns_describes_the_columns() {
@@ -62,8 +62,7 @@ fn type_columns_describes_the_columns() {
         error.message,
         "SQL compilation error:\ninvalid value [nonsense] for parameter 'TYPE'"
     );
-    let error = run("desc table d.public.r type = stage").err().unwrap();
-    assert_eq!(error.code, "SNOWMOCK-0001");
+    stage_of_tables_and_views(&run);
     let twice = "desc table d.public.r type = columns type = columns";
     match run(twice) {
         Ok(o) => panic!("{:?}", o.rows),
@@ -73,4 +72,62 @@ fn type_columns_describes_the_columns() {
     run("create table d.public.type (x int)").unwrap();
     run("use schema d.public").unwrap();
     assert_eq!(run("desc table type").unwrap().rows.len(), 1);
+}
+
+/// The stage of a table, and of a view (recorded 2026-12-28, #1194).
+fn stage_of_tables_and_views(run: &dyn Fn(&str) -> Result<QueryOutcome, SfError>) {
+    let stage = run("desc table d.public.r type = stage").unwrap();
+    let names: Vec<_> = stage.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "parent_property",
+            "property",
+            "property_type",
+            "property_value",
+            "property_default"
+        ]
+    );
+    assert_eq!(stage.rows.len(), 32);
+    let row = |parent: &str, property: &str, ty: &str, value: &str| {
+        [parent, property, ty, value, value]
+            .map(Value::text)
+            .to_vec()
+    };
+    assert_eq!(
+        stage.rows[11],
+        row(
+            "STAGE_FILE_FORMAT",
+            "ESCAPE_UNENCLOSED_FIELD",
+            "String",
+            r"\\"
+        )
+    );
+    assert_eq!(
+        stage.rows[24],
+        row(
+            "STAGE_COPY_OPTIONS",
+            "ON_ERROR",
+            "String",
+            "ABORT_STATEMENT"
+        )
+    );
+    let location = row("STAGE_LOCATION", "URL", "String", "");
+    assert_eq!(stage.rows[31], location);
+    assert_eq!(
+        run("DESC VIEW d.public.r TYPE = STAGE").unwrap().rows,
+        stage.rows
+    );
+    for view in [
+        "desc view d.public.vr type = stage",
+        "desc table d.public.vr type = stage",
+    ] {
+        assert_eq!(
+            run(view).unwrap().rows,
+            std::slice::from_ref(&location),
+            "{view}"
+        );
+    }
+    let error = run("desc table d.public.nope type = stage").err().unwrap();
+    assert_eq!(error.code, "002003");
 }

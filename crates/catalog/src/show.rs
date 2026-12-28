@@ -151,6 +151,77 @@ pub const DESCRIBE_TABLE: &[ShowColumn] = &[
     text("write default"),
 ];
 
+/// Columns of `DESCRIBE TABLE … TYPE = STAGE` (recorded 2026-12-28, #1194).
+pub const DESCRIBE_TABLE_STAGE: &[ShowColumn] = &[
+    text("parent_property"),
+    text("property"),
+    text("property_type"),
+    text("property_value"),
+    text("property_default"),
+];
+
+/// The stage of a table without options of its own, which is every table of
+/// snowmock: the property, its type and its value, which is the default.
+const TABLE_STAGE_FORMAT: [(&str, &str, &str); 24] = [
+    ("TYPE", "String", "CSV"),
+    ("RECORD_DELIMITER", "String", r"\n"),
+    ("FIELD_DELIMITER", "String", ","),
+    ("FILE_EXTENSION", "String", ""),
+    ("SKIP_HEADER", "Integer", "0"),
+    ("PARSE_HEADER", "Boolean", "false"),
+    ("DATE_FORMAT", "String", "AUTO"),
+    ("TIME_FORMAT", "String", "AUTO"),
+    ("TIMESTAMP_FORMAT", "String", "AUTO"),
+    ("BINARY_FORMAT", "String", "HEX"),
+    ("ESCAPE", "String", "NONE"),
+    ("ESCAPE_UNENCLOSED_FIELD", "String", r"\\"),
+    ("TRIM_SPACE", "Boolean", "false"),
+    ("FIELD_OPTIONALLY_ENCLOSED_BY", "String", "NONE"),
+    ("NULL_IF", "List", r"[\\N]"),
+    ("COMPRESSION", "String", "AUTO"),
+    ("ERROR_ON_COLUMN_COUNT_MISMATCH", "Boolean", "true"),
+    ("VALIDATE_UTF8", "Boolean", "true"),
+    ("SKIP_BLANK_LINES", "Boolean", "false"),
+    ("REPLACE_INVALID_CHARACTERS", "Boolean", "false"),
+    ("EMPTY_FIELD_AS_NULL", "Boolean", "true"),
+    ("SKIP_BYTE_ORDER_MARK", "Boolean", "true"),
+    ("ENCODING", "String", "UTF8"),
+    ("MULTI_LINE", "Boolean", "true"),
+];
+
+const TABLE_STAGE_COPY: [(&str, &str, &str); 7] = [
+    ("ON_ERROR", "String", "ABORT_STATEMENT"),
+    ("SIZE_LIMIT", "Long", ""),
+    ("PURGE", "Boolean", "false"),
+    ("RETURN_FAILED_ONLY", "Boolean", "false"),
+    ("ENFORCE_LENGTH", "Boolean", "true"),
+    ("TRUNCATECOLUMNS", "Boolean", "false"),
+    ("FORCE", "Boolean", "false"),
+];
+
+/// `DESCRIBE TABLE … TYPE = STAGE` of a table, or else of a view, which has
+/// the location alone.
+#[must_use]
+pub fn describe_table_stage(table: bool) -> ShowResult {
+    let row = |parent: &str, (property, ty, value): (&str, &str, &str)| {
+        [parent, property, ty, value, value]
+            .map(Value::text)
+            .to_vec()
+    };
+    let format = TABLE_STAGE_FORMAT.map(|p| row("STAGE_FILE_FORMAT", p));
+    let copy = TABLE_STAGE_COPY.map(|p| row("STAGE_COPY_OPTIONS", p));
+    let mut rows: Vec<_> = if table {
+        format.into_iter().chain(copy).collect()
+    } else {
+        Vec::new()
+    };
+    rows.push(row("STAGE_LOCATION", ("URL", "String", "")));
+    ShowResult {
+        columns: DESCRIBE_TABLE_STAGE,
+        rows,
+    }
+}
+
 /// Rows produced by a SHOW or DESCRIBE command.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShowResult {

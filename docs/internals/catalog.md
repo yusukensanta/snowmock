@@ -182,7 +182,7 @@ A list of changes of columns (`ALTER` or `MODIFY`, in brackets or not) is made a
 
 ## Differences
 
-- `DESCRIBE TABLE | VIEW … TYPE = COLUMNS` lists the columns, as without the clause, and another word is `001008`. `TYPE = STAGE`, which lists a table stage's properties on Snowflake, is `SNOWMOCK-0001`.
+- `DESCRIBE TABLE | VIEW … TYPE = COLUMNS` lists the columns, as without the clause, and another word is `001008`. `TYPE = STAGE` lists the 32 properties of a table's stage with their defaults, and for a view its location alone (recorded 2026-12-28, #1194). A table's stage has no options here (`CREATE TABLE … STAGE_FILE_FORMAT` is a syntax error), and another statement with the clause, such as one with a name the parser does not read, is `SNOWMOCK-0001`.
 - A `ROLLBACK`, or a write that began before `SET NOT NULL` or a lower precision, is not kept apart from the `ALTER` ([transactions](transactions.md#differences)). A NULL that comes back is found by queries, though the column says `NOT NULL`; a number too wide for the new precision fails the queries that read it.
 - `ALTER COLUMN`: two changes of one column in a statement, another scale of a time or length of a binary, a lower precision of a column added with a default, and `SET DEFAULT` of a sequence over a default that reads one are `SNOWMOCK-0001`.
 - A statement with `database..name` is read with `PUBLIC` written into it. So the text of a view made that way has `PUBLIC`, an unaliased column that is computed from such a name shows it, and the position in an error on the same line is 6 further for each. A name in the argument of `IDENTIFIER(…)` is not read that way.

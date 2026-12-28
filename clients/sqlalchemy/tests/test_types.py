@@ -206,7 +206,6 @@ def gap(statement, issue, message, name):
 @pytest.mark.parametrize(
     "statement, message",
     [
-        gap("describe table t type = stage", "#1194", "TYPE = STAGE is not supported", "describe_stage"),
         gap(
             "alter table t alter column a set not null, column a comment 'x'",
             "#1195",
@@ -225,3 +224,11 @@ def test_gap(engine, statement, message):
             if message not in str(error):
                 raise
             raise AssertionError(str(error)) from error
+
+
+def test_describe_the_table_stage(engine):
+    with engine.begin() as c:
+        c.exec_driver_sql("create table t (a int)")
+        rows = c.exec_driver_sql("describe table t type = stage").fetchall()
+    assert len(rows) == 32
+    assert tuple(rows[0]) == ("STAGE_FILE_FORMAT", "TYPE", "String", "CSV", "CSV")

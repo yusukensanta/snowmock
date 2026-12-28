@@ -917,6 +917,29 @@ impl CatalogExec<'_> {
         Ok(Output::show(show::describe_columns(&columns)))
     }
 
+    /// `DESCRIBE TABLE | VIEW … TYPE = STAGE`: the properties of a table's
+    /// stage, which only a table has beside its location.
+    pub(crate) fn describe_table_stage(&self, name: &ObjName, named: &str) -> SfResult<Output> {
+        let action = format!("DESCRIBE {}", named.to_ascii_uppercase());
+        if self.own_view(name, &action)?.is_some() {
+            return Ok(Output::show(show::describe_table_stage(false)));
+        }
+        let (d, s, t) = self.resolve_table(name, &action)?;
+        if self.store.table(&d, &s, &t)?.is_some() {
+            return Ok(Output::show(show::describe_table_stage(true)));
+        }
+        let full = [d, s, t];
+        if views::object(self.store, &full)?.is_some() {
+            return Ok(Output::show(show::describe_table_stage(false)));
+        }
+        self.require_schema(&full[0], &full[1])?;
+        Err(SfError::new(
+            "002003",
+            "42S02",
+            format!("SQL compilation error:\n{named} '{name}' does not exist or not authorized."),
+        ))
+    }
+
     /// The names of the columns that the query of `view` gives, and the views
     /// with a `*` that it reads. `view` needs not be stored.
     ///
