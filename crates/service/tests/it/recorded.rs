@@ -182,7 +182,7 @@ fn answer(sql: &str, out: &QueryOutcome) -> String {
 }
 
 /// An answer without the parts of a message that snowmock has nowhere yet:
-/// the position of an unknown name or of a subquery, the hint about the role's privileges, and
+/// the position of an unknown name, of a `CONNECT BY` or of a subquery, the hint about the role's privileges, and
 /// what the parser says about a statement it can't read.
 fn comparable(answer: &str) -> String {
     let answer = answer
@@ -205,6 +205,11 @@ fn comparable(answer: &str) -> String {
         && let Some((_, column)) = rest.split_once('\n')
     {
         return format!("ERR 1104 42601 {column}");
+    }
+    if let Some(rest) = answer.strip_prefix("ERR 1109 42601 ")
+        && let Some((_, text)) = rest.split_once('\n')
+    {
+        return format!("ERR 1109 42601 {text}");
     }
     // Where a parser stops, and what it says: sqlparser, or one of our own.
     if answer.starts_with("ERR 1003 ") && answer.contains("\nsyntax error: ") {

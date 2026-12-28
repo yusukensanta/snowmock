@@ -28,6 +28,7 @@ use sqlparser::ast::{
     WildcardAdditionalOptions, With,
 };
 
+use crate::aliases::is_aggregate;
 use crate::limits;
 use crate::query::{call, canon_ident};
 use crate::source::{Source, computed_name};
@@ -42,7 +43,7 @@ const LEVEL: &str = "LEVEL";
 const LEVEL_COLUMN: &str = "\u{1d}LEVEL";
 const PATH_COLUMN: &str = "\u{1d}PATH";
 /// The names of the recursion and of the rows before, in its step.
-const RECURSION: &str = "__SNOWMOCK_HIERARCHY";
+pub(crate) const RECURSION: &str = "__SNOWMOCK_HIERARCHY";
 const PARENT: &str = "__SNOWMOCK_PRIOR";
 /// The `WITH` query of the rows of the `FROM`.
 pub(crate) const SOURCE: &str = "\u{1d}SOURCE";
@@ -100,6 +101,25 @@ fn invalid(name: &str) -> SfError {
         "000904",
         "42000",
         format!("SQL compilation error:\ninvalid identifier '{name}'"),
+    )
+}
+
+/// `001003` for a clause that Snowflake's grammar has no place for in a
+/// hierarchical query.
+fn syntax(what: &str) -> SfError {
+    SfError::new(
+        "001003",
+        "42000",
+        format!("SQL compilation error:\nsyntax error: {what}."),
+    )
+}
+
+/// `001109` for a condition that never reads the row before.
+fn no_prior() -> SfError {
+    SfError::new(
+        "001109",
+        "42601",
+        "SQL compilation error:\nPRIOR keyword is missing in Connect By statement.",
     )
 }
 
@@ -260,6 +280,8 @@ fn own_column(expr: &Expr, table: &str) -> Option<Ident> {
 struct Condition {
     join: Expr,
     keys: Vec<Ident>,
+    /// The first column of the child, which Snowflake names in `000979`.
+    child: Option<Ident>,
 }
 
 /// Qualifies the columns of `expr`: those of `PRIOR` with the rows before, the
@@ -314,8 +336,41 @@ fn qualify(expr: &mut Expr, table: &str, keys: &mut Vec<Ident>) -> SfResult<()> 
     Ok(())
 }
 
+/// The first column in `expr` that `PRIOR` doesn't read.
+fn child_column(expr: &Expr, table: &str) -> Option<Ident> {
+    struct Child<'a>(&'a str);
+
+    impl sqlparser::ast::Visitor for Child<'_> {
+        type Break = Option<Ident>;
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Option<Ident>> {
+            match own_column(expr, self.0) {
+                Some(column) => ControlFlow::Break(Some(column)),
+                None => ControlFlow::Continue(()),
+            }
+        }
+    }
+
+    // `PRIOR id` has its column inside, which would be found as well.
+    let mut expr = expr.clone();
+    let _ = crate::walk::visit_expressions_mut(&mut expr, |e| {
+        if matches!(e, Expr::Prior(_)) {
+            *e = Expr::value(Value::Null);
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    match crate::walk::Visit::visit(&expr, &mut Child(table)) {
+        ControlFlow::Break(column) => column,
+        ControlFlow::Continue(()) => None,
+    }
+}
+
 fn condition(exprs: &[Expr], table: &str) -> SfResult<Condition> {
+    if !exprs.iter().any(has_prior) {
+        return Err(no_prior());
+    }
     let mut keys = Vec::new();
+    let child = exprs.iter().find_map(|expr| child_column(expr, table));
     let mut join: Option<Expr> = None;
     for expr in exprs {
         if has_level(expr) {
@@ -333,8 +388,8 @@ fn condition(exprs: &[Expr], table: &str) -> SfResult<Condition> {
         });
     }
     match join {
-        Some(join) if !keys.is_empty() => Ok(Condition { join, keys }),
-        _ => Err(unsupported("without PRIOR")),
+        Some(join) if !keys.is_empty() => Ok(Condition { join, keys, child }),
+        _ => Err(no_prior()),
     }
 }
 
@@ -390,6 +445,7 @@ impl Carried {
     fn replacement(&mut self, expr: &Expr, table: &str) -> SfResult<Option<String>> {
         match expr {
             Expr::Identifier(id) if canonical(id) == LEVEL => Ok(Some(LEVEL_COLUMN.to_string())),
+            _ if is_qualified_level(expr, table) => Ok(Some(LEVEL_COLUMN.to_string())),
             Expr::Prefixed { prefix, value }
                 if prefix.value.eq_ignore_ascii_case("CONNECT_BY_ROOT") =>
             {
@@ -432,6 +488,14 @@ fn path_arguments(function: &Function) -> Option<(Expr, Expr)> {
     let constant = matches!(separator, Expr::Value(v)
         if matches!(v.value, Value::SingleQuotedString(_)));
     constant.then(|| (value.clone(), separator.clone()))
+}
+
+/// Whether `expr` is `t.LEVEL` of the hierarchy's table: the row's level, also
+/// where the table has a column of that name.
+fn is_qualified_level(expr: &Expr, table: &str) -> bool {
+    matches!(expr, Expr::CompoundIdentifier(parts)
+        if matches!(parts.as_slice(), [of, id]
+            if canonical(of) == table && canonical(id) == LEVEL))
 }
 
 /// Whether `expr` names `LEVEL` anywhere.
@@ -513,12 +577,122 @@ fn reads_hierarchy<T: VisitMut + Clone>(tree: &T) -> bool {
     .is_break()
 }
 
-/// Whether `item` has `PRIOR`, which Snowflake has in no SELECT list.
-fn has_prior(item: &SelectItem) -> bool {
-    let mut item = item.clone();
-    crate::walk::visit_expressions_mut(&mut item, |expr| match expr {
+/// Whether `tree` has `PRIOR`, which Snowflake has in no SELECT list.
+fn has_prior<T: VisitMut + Clone>(tree: &T) -> bool {
+    let mut tree = tree.clone();
+    crate::walk::visit_expressions_mut(&mut tree, |expr| match expr {
         Expr::Prior(_) => ControlFlow::Break(()),
         _ => ControlFlow::Continue(()),
+    })
+    .is_break()
+}
+
+/// The calls in one tree that have a meaning of their own here, without those
+/// of the queries inside it.
+#[derive(Default)]
+struct Calls {
+    queries: usize,
+    aggregate: bool,
+    window: bool,
+    path: bool,
+}
+
+impl sqlparser::ast::Visitor for Calls {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        self.queries += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        self.queries -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if let Expr::Function(function) = expr
+            && self.queries == 0
+        {
+            self.window |= function.over.is_some();
+            self.aggregate |= function.over.is_none() && is_aggregate(function);
+            self.path |= is_path(function);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn calls(item: &SelectItem) -> Calls {
+    let mut calls = Calls::default();
+    let _ = crate::walk::Visit::visit(item, &mut calls);
+    calls
+}
+
+/// Whether an aggregate function is in the SELECT list, outside the queries in it.
+pub(crate) fn aggregates(items: &[SelectItem]) -> bool {
+    items.iter().any(|item| calls(item).aggregate)
+}
+
+/// Refuses what Snowflake refuses of window and aggregate functions in the
+/// SELECT list (recorded 2026-12-28). An aggregate stands alone in its item.
+fn check_calls(items: &[SelectItem], table: &Table, child: Option<&Ident>) -> SfResult<()> {
+    let found: Vec<Calls> = items.iter().map(calls).collect();
+    if found.iter().any(|calls| calls.window) {
+        return Err(SfError::new(
+            "001123",
+            "42601",
+            "SQL compilation error:\nWindow functions are not allowed in a CTEs recursive term.",
+        ));
+    }
+    for (item, calls) in items.iter().zip(&found) {
+        if !calls.aggregate {
+            continue;
+        }
+        let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) = item else {
+            continue;
+        };
+        if !is_aggregate_call(expr) {
+            let of = if table.alias == SUBQUERY {
+                "\"values\""
+            } else {
+                &table.alias
+            };
+            let column = child.map_or_else(|| LEVEL.to_string(), canonical);
+            return Err(SfError::new(
+                "000979",
+                "42601",
+                format!(
+                    "SQL compilation error:\n[{of}.{column}] is not a valid group by expression"
+                ),
+            ));
+        }
+        if calls.path {
+            return Err(crate::functions::unknown_function("SYS_CONNECT_BY_PATH"));
+        }
+        if reads_qualified_level(expr, &table.alias) {
+            return Err(invalid(&format!("{}.{LEVEL}", table.alias)));
+        }
+    }
+    Ok(())
+}
+
+fn is_aggregate_call(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(inner) => is_aggregate_call(inner),
+        Expr::Function(function) => function.over.is_none() && is_aggregate(function),
+        _ => false,
+    }
+}
+
+/// Whether `tree` has `t.LEVEL` of the hierarchy's table.
+fn reads_qualified_level<T: VisitMut + Clone>(tree: &T, table: &str) -> bool {
+    let mut tree = tree.clone();
+    crate::walk::visit_expressions_mut(&mut tree, |expr| {
+        if is_qualified_level(expr, table) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
     })
     .is_break()
 }
@@ -540,12 +714,18 @@ fn item(
             "with a wildcard in a function other than COUNT(*)",
         ));
     }
+    // An aggregate reads the table's columns only, so `LEVEL` in it is one of
+    // them, or unknown (recorded 2026-12-28).
+    if calls(&item).aggregate {
+        return Ok(item);
+    }
+    let hierarchy = reads_hierarchy(&item) || reads_qualified_level(&item, table);
     // A subquery's `LEVEL` is its own, which the replacement below would take.
-    if reads_hierarchy(&item) && has_subquery(&item) {
+    if hierarchy && has_subquery(&item) {
         return Err(unsupported("with LEVEL beside a subquery"));
     }
     match &mut item {
-        SelectItem::UnnamedExpr(expr) if reads_hierarchy(expr) => {
+        SelectItem::UnnamedExpr(expr) if hierarchy => {
             // `CONNECT_BY_ROOT c` is named `C`, anything else by its text.
             let name = match &*expr {
                 Expr::Prefixed { value, .. } => own_column(value, table).map(|c| canonical(&c)),
@@ -812,10 +992,13 @@ fn clauses(select: &Select, table: &Table) -> SfResult<(Option<Expr>, Condition)
                 relationships: exprs,
                 ..
             } if found.is_none() => found = Some(condition(exprs, &table.alias)?),
-            _ => return Err(unsupported("with NOCYCLE or a clause given twice")),
+            ConnectByKind::ConnectBy { nocycle: true, .. } => {
+                return Err(syntax("CONNECT BY has no NOCYCLE"));
+            }
+            _ => return Err(syntax("START WITH or CONNECT BY is given twice")),
         }
     }
-    let found = found.ok_or_else(|| unsupported("without CONNECT BY"))?;
+    let found = found.ok_or_else(|| syntax("START WITH needs a CONNECT BY"))?;
     Ok((start, found))
 }
 
@@ -874,7 +1057,9 @@ fn hierarchy(query: &mut Query, number: usize, source: Option<&Source>) -> SfRes
         || select.having.is_some()
         || select.qualify.is_some()
     {
-        return Err(unsupported("with GROUP BY, HAVING or QUALIFY"));
+        return Err(syntax(
+            "a query with CONNECT BY has no GROUP BY, HAVING or QUALIFY",
+        ));
     }
     if start.iter().chain(&select.selection).any(has_level) {
         return Err(invalid(LEVEL));
@@ -882,6 +1067,7 @@ fn hierarchy(query: &mut Query, number: usize, source: Option<&Source>) -> SfRes
     if start.iter().chain(&select.selection).any(reads_hierarchy) {
         return Err(unsupported("with a hierarchy function in a condition"));
     }
+    check_calls(&select.projection, &table, condition.child.as_ref())?;
     // The names of items without one are their texts as written.
     let texts = source.and_then(|source| source.items(&select));
     let mut carried = Carried::default();
@@ -901,6 +1087,9 @@ fn hierarchy(query: &mut Query, number: usize, source: Option<&Source>) -> SfRes
     let mut body = select;
     body.projection = items;
     body.connect_by = Vec::new();
+    // Snowflake reads `TOP` here and returns every row (recorded 2026-12-28).
+    body.top = None;
+    body.top_before_distinct = false;
     body.from = vec![TableWithJoins {
         relation: named(RECURSION, &table.alias)?,
         joins: Vec::new(),
