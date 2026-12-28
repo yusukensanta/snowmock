@@ -1758,6 +1758,15 @@ fn show_scope(c: &mut Cursor<'_>) -> SfResult<ShowScope> {
     })
 }
 
+/// What follows `IN` for objects of type `ty`.
+fn scope_of(c: &mut Cursor<'_>, ty: &ObjectType) -> SfResult<ShowScope> {
+    if ty.name == "DATABASE ROLE" {
+        database_role_scope(c)
+    } else {
+        show_scope(c)
+    }
+}
+
 /// What follows `IN` for database roles, which only a database holds: a name
 /// alone is one (recorded 2026-12-28, as are the errors).
 fn database_role_scope(c: &mut Cursor<'_>) -> SfResult<ShowScope> {
@@ -1928,11 +1937,7 @@ fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             ));
         }
         if c.eat(&["IN"]) {
-            scope = if ty.name == "DATABASE ROLE" {
-                database_role_scope(c)?
-            } else {
-                show_scope(c)?
-            };
+            scope = scope_of(c, ty)?;
         }
         if !ty.show_filters {
             if c.eat(&["STARTS", "WITH"]) {

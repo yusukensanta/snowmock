@@ -469,7 +469,7 @@ fn show_database_roles_counts_the_grants() {
     // A name alone is a database; the schema and account forms are errors.
     run("use database d");
     run("create database e");
-    assert!(run("show database roles in e").rows.is_empty());
+    assert_eq!(run("show database roles in e").rows.len(), 0);
     assert_eq!(run("show database roles in d").rows.len(), 3);
     for (sql, code) in [
         ("show database roles in d.public", "002043"),
