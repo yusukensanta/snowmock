@@ -600,3 +600,32 @@ fn defaults_that_snowflake_rewrites() {
         assert_eq!(value(&again), value(&s), "{default}");
     }
 }
+
+/// Where the rewritten form would mean something else, or couldn't be read,
+/// the default stays as written.
+#[test]
+fn defaults_that_a_rewrite_would_change_stay() {
+    let many = vec!["1"; 60].join(",");
+    for (ty, default) in [
+        ("timestamp_ntz", "to_timestamp(to_double('5'))".to_string()),
+        ("int", format!("coalesce({many})")),
+    ] {
+        let s = session();
+        run(&s, &format!("create table d1 (a {ty} default {default})"));
+        let text = ddl(&s, "'table', 'd1'").unwrap();
+        assert!(
+            !text.contains("CAST(CAST") || default.contains("cast"),
+            "{text}"
+        );
+        assert!(!text.contains("IFNULL"), "{text}");
+        run(&session(), &text);
+    }
+    // Still a number, not text.
+    let (service, token) = session();
+    let sql = "create table d2 (a varchar default to_char('5' + 1))";
+    let _ = service.execute(&token, sql);
+    let s = (service, token);
+    if let Ok(text) = ddl(&s, "'table', 'd2'") {
+        assert!(text.contains("AS VARCHAR"), "{text}");
+    }
+}

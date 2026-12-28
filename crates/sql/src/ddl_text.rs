@@ -92,6 +92,8 @@ pub fn ddl_default(stored: &str) -> String {
     parsed
         .ok()
         .and_then(|e| written(&e))
+        // A form that nests too deep to be read again isn't used.
+        .filter(|text| crate::limits::parse_expr(text).is_ok())
         .unwrap_or_else(|| stored.to_string())
 }
 
@@ -165,7 +167,7 @@ fn written(expr: &Expr) -> Option<String> {
                 ty = "VARCHAR".into();
             }
             let inner = written(expr)?;
-            if ty == "VARCHAR" && inner.starts_with('\'') {
+            if ty == "VARCHAR" && is_string(expr) {
                 inner
             } else {
                 format!("CAST({inner} AS {ty})")
@@ -173,6 +175,16 @@ fn written(expr: &Expr) -> Option<String> {
         }
         _ => return None,
     })
+}
+
+/// Whether an expression is a string by its form.
+fn is_string(expr: &Expr) -> bool {
+    match expr {
+        Expr::Value(v) => matches!(v.value, Value::SingleQuotedString(_)),
+        Expr::Nested(inner) => is_string(inner),
+        Expr::BinaryOp { op, .. } => *op == BinaryOperator::StringConcat,
+        _ => false,
+    }
 }
 
 /// An operand of `parent`: a call gets brackets, so does another operation but
@@ -197,28 +209,35 @@ fn call(f: &Function) -> Option<String> {
     if f.over.is_some() || f.filter.is_some() || name.contains('"') {
         return None;
     }
-    let args = match &f.args {
+    let exprs = match &f.args {
         FunctionArguments::None => Vec::new(),
         FunctionArguments::List(list) if list.clauses.is_empty() => list
             .args
             .iter()
             .map(|arg| match arg {
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => written(e),
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
                 _ => None,
             })
             .collect::<Option<Vec<_>>>()?,
         _ => return None,
     };
+    let args = exprs
+        .iter()
+        .map(|e| written(e))
+        .collect::<Option<Vec<_>>>()?;
     let plain = |name: &str| Some(format!("{name}({})", args.join(", ")));
+    let of_string = exprs.first().is_some_and(|e| is_string(e));
     // A conversion with only a value is a cast.
     let cast = |ty: &str| match args.as_slice() {
         // Of a string to a string there is nothing left.
-        [value] if ty == "VARCHAR" && value.starts_with('\'') => Some(value.clone()),
+        [value] if ty == "VARCHAR" && of_string => Some(value.clone()),
         [value] => Some(format!("CAST({value} AS {ty})")),
         _ => None,
     };
+    // A number is read by these functions as a cast doesn't read it.
+    let cast_string = |ty: &str| if of_string { cast(ty) } else { None };
     match (name.as_str(), args.as_slice()) {
-        ("COALESCE", [first @ .., last]) if !first.is_empty() => Some(
+        ("COALESCE", [first @ .., last]) if (1..32).contains(&first.len()) => Some(
             first
                 .iter()
                 .rev()
@@ -230,10 +249,10 @@ fn call(f: &Function) -> Option<String> {
         }
         ("TO_NUMBER" | "TO_DECIMAL", _) => plain("TO_NUMBER"),
         ("TO_DATE" | "TO_CHAR", [_, _]) => plain(&name),
-        ("TO_DATE", _) => cast("DATE"),
+        ("TO_DATE", _) => cast_string("DATE"),
         ("TO_CHAR" | "TO_VARCHAR", _) => cast("VARCHAR"),
-        ("TO_TIME", _) => cast("TIME(9)"),
-        ("TO_TIMESTAMP" | "TO_TIMESTAMP_NTZ", _) => cast("TIMESTAMP_NTZ(9)"),
+        ("TO_TIME", _) => cast_string("TIME(9)"),
+        ("TO_TIMESTAMP" | "TO_TIMESTAMP_NTZ", _) => cast_string("TIMESTAMP_NTZ(9)"),
         ("TO_DOUBLE", _) => cast("FLOAT"),
         ("TO_BOOLEAN", _) => cast("BOOLEAN"),
         ("TO_VARIANT", _) => cast("VARIANT"),
