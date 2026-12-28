@@ -34,7 +34,6 @@
 use crate::instants::{engines_type, is_ntz_or_ltz};
 use crate::typing::TypeOf as _;
 use std::cmp::{max, min};
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -86,18 +85,6 @@ impl Op {
             BinaryOperator::Multiply => Op::Multiply,
             BinaryOperator::Divide => Op::Divide,
             BinaryOperator::Modulo => Op::Modulo,
-            _ => return None,
-        })
-    }
-
-    /// As [`Op::of`], of the engine's operator.
-    fn of_engine(op: Operator) -> Option<Self> {
-        Some(match op {
-            Operator::Plus => Op::Add,
-            Operator::Minus => Op::Subtract,
-            Operator::Multiply => Op::Multiply,
-            Operator::Divide => Op::Divide,
-            Operator::Modulo => Op::Modulo,
             _ => return None,
         })
     }
@@ -511,43 +498,13 @@ fn read_string_columns(left: Expr, right: Expr, schema: &DFSchema) -> (Expr, Exp
         return (left, right);
     };
     let read = |e: Expr, is_text: bool| {
-        if is_text { text_read(e, ty.clone()) } else { e }
+        if is_text {
+            Expr::Cast(Cast::new(Box::new(e), ty.clone()))
+        } else {
+            e
+        }
     };
     (read(left, lt), read(right, rt))
-}
-
-/// The mark of a cast that the planner writes to read a string as a number.
-const READ_TEXT: &str = "snowmock.read_text";
-
-/// `text` read as a number of the type `ty`, marked so that [`read_text`] finds
-/// it.
-pub(crate) fn text_read(text: Expr, ty: DataType) -> Expr {
-    let mark = HashMap::from([(READ_TEXT.to_string(), String::new())]);
-    let field = Field::new("", ty, true).with_metadata(mark);
-    Expr::Cast(Cast::new_from_field(Box::new(text), Arc::new(field)))
-}
-
-/// The operator and operands of `expr`, if it is arithmetic of two.
-pub(crate) fn operation(expr: &Expr) -> Option<(Op, &Expr, &Expr)> {
-    match expr {
-        Expr::ScalarFunction(call) => {
-            let op = call.func.inner().downcast_ref::<Arith>()?.op;
-            let [left, right, _, _] = call.args.as_slice() else {
-                return None;
-            };
-            Some((op, left, right))
-        }
-        Expr::BinaryExpr(b) => Some((Op::of_engine(b.op)?, &b.left, &b.right)),
-        _ => None,
-    }
-}
-
-/// The string that `expr` reads as a number, if it is a cast of [`text_read`].
-pub(crate) fn read_text(expr: &Expr) -> Option<&Expr> {
-    match expr {
-        Expr::Cast(c) if c.field.metadata().contains_key(READ_TEXT) => Some(&c.expr),
-        _ => None,
-    }
 }
 
 /// What [`convert_strings`] made of the operands.

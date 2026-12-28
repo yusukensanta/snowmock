@@ -1,15 +1,18 @@
-//! A `FLOAT` column of a set operation that has decimals too, as Snowflake
-//! types it (#934).
+//! A column of a set operation that has a `FLOAT` and decimals, or numbers and
+//! texts, typed as Snowflake does (#934, #1218).
 //!
 //! The engine gives such a column a decimal, and the query around it is planned
 //! for that while the statement is read, so a later cast of the branches is too
 //! late. Such a statement is planned again with each column of each branch in a
 //! function, [`SetCell`] (`snowmock_sql::mark_set_branches`). It is its
 //! argument until [`learn`] has found that the column mixes the two, and from
-//! then on a `FLOAT`. What can't be marked keeps the checked cast of
+//! then on of the column's type: a `FLOAT`, or the number that
+//! [`crate::set_numbers`] gives a column with texts. So what reads the column is
+//! planned for a number. What can't be marked keeps the casts of
 //! [`crate::set_numbers`].
 
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use arrow::datatypes::{DataType, Field, FieldRef};
@@ -26,26 +29,28 @@ use datafusion::prelude::SessionContext;
 use snowmock_sql::SET_CELL;
 
 use crate::ltz::{input_schema, map_named};
+use crate::set_numbers;
 use crate::typing::TypeOf as _;
 
 /// The function to register in every engine session.
 pub(crate) fn function() -> ScalarUDF {
     ScalarUDF::from(SetCell {
-        floats: Arc::default(),
+        types: Arc::default(),
         signature: Signature::any(2, Volatility::Immutable),
     })
 }
 
 #[derive(Debug)]
 struct SetCell {
-    /// The numbers of the columns that are `FLOAT`s.
-    floats: Arc<Mutex<HashSet<i64>>>,
+    /// The types of the marked columns that have another one than their value,
+    /// by their numbers.
+    types: Arc<Mutex<HashMap<i64, DataType>>>,
     signature: Signature,
 }
 
 impl PartialEq for SetCell {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.floats, &other.floats)
+        Arc::ptr_eq(&self.types, &other.types)
     }
 }
 
@@ -58,11 +63,11 @@ impl std::hash::Hash for SetCell {
 }
 
 impl SetCell {
-    fn floats(&self) -> Result<std::sync::MutexGuard<'_, HashSet<i64>>> {
-        let Ok(floats) = self.floats.lock() else {
+    fn types(&self) -> Result<std::sync::MutexGuard<'_, HashMap<i64, DataType>>> {
+        let Ok(types) = self.types.lock() else {
             return internal_err!("the columns of a set operation are poisoned");
         };
-        Ok(floats)
+        Ok(types)
     }
 }
 
@@ -86,8 +91,8 @@ impl ScalarUDFImpl for SetCell {
         else {
             return internal_err!("{SET_CELL} takes a column and a number");
         };
-        Ok(if self.floats()?.contains(number) {
-            Arc::new(Field::new(SET_CELL, DataType::Float64, input.is_nullable()))
+        Ok(if let Some(ty) = self.types()?.get(number) {
+            Arc::new(Field::new(SET_CELL, ty.clone(), input.is_nullable()))
         } else {
             Arc::new(input.as_ref().clone().with_name(SET_CELL))
         })
@@ -105,7 +110,7 @@ impl ScalarUDFImpl for SetCell {
 }
 
 /// `plan`, as planned with marks, without them: what comes after works on the
-/// columns themselves. A marked column that became a `FLOAT` is cast to one.
+/// columns themselves. A marked column that has another type is cast to it.
 pub(crate) fn strip(plan: LogicalPlan) -> Result<LogicalPlan> {
     plan.transform_up_with_subqueries(|node| {
         let schema = input_schema(&node)?;
@@ -176,7 +181,10 @@ pub(crate) fn again(
         *given_up = true;
         return Ok(true);
     }
-    let columns = mixes(plan)?;
+    let mut columns = mixes(plan)?;
+    columns.extend(text_targets(plan)?.into_iter().map(|(column, ..)| column));
+    columns.sort_unstable();
+    columns.dedup();
     if !columns.is_empty() {
         *marked = snowmock_sql::mark_set_branches(sql, &columns);
     }
@@ -236,30 +244,70 @@ fn mixed_columns(branches: &[&LogicalPlan]) -> Vec<usize> {
         .collect()
 }
 
-/// Makes a `FLOAT` of each marked column of `plan` that stands in a column with
-/// a `FLOAT` and a decimal. Whether there is a new one, so that the statement is
-/// to be planned once more.
-fn learn(ctx: &SessionContext, plan: &LogicalPlan) -> Result<bool> {
-    let mut numbers = Vec::new();
+/// The columns of `plan`'s set operations that have numbers and texts: the
+/// place, the numbers of the marks it comes from, and the number type it has.
+fn text_targets(plan: &LogicalPlan) -> Result<Vec<(usize, Vec<i64>, DataType)>> {
+    // A chain gives its type together.
+    let plan = set_numbers::flatten(plan.clone())?;
+    let mut found = Vec::new();
     plan.apply_with_subqueries(|node| {
         let branches = branches(node);
-        for i in mixed_columns(&branches) {
+        for (i, ty) in set_numbers::with_texts(&branches)? {
+            let mut numbers = Vec::new();
             for branch in &branches {
                 numbers_of(branch, i, &mut numbers);
             }
+            found.push((i, numbers, ty));
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
+    Ok(found)
+}
+
+/// Gives each marked column of `plan` that stands in a column of a set operation
+/// with a `FLOAT` and a decimal, or with numbers and texts, its type. Whether
+/// there is a new one, so that the statement is to be planned once more.
+fn learn(ctx: &SessionContext, plan: &LogicalPlan) -> Result<bool> {
+    let mut found = Vec::new();
+    plan.apply_with_subqueries(|node| {
+        let branches = branches(node);
+        for i in mixed_columns(&branches) {
+            let mut numbers = Vec::new();
+            for branch in &branches {
+                numbers_of(branch, i, &mut numbers);
+            }
+            found.push((i, numbers, DataType::Float64));
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    // The inner ones first: a set operation around one of them is typed from
+    // its result, the next time.
+    let mut texts = text_targets(plan)?;
+    texts.reverse();
     let function = ctx.udf(SET_CELL)?;
     let Some(cell) = function.inner().downcast_ref::<SetCell>() else {
         return internal_err!("{SET_CELL} is another function");
     };
-    let mut floats = cell.floats()?;
-    let mut new = false;
-    for number in numbers {
-        new |= floats.insert(number);
+    let mut types = cell.types()?;
+    let mut new = HashSet::new();
+    // The first type of a mark stays: each turn has to add something.
+    let mut add = |numbers: Vec<i64>, ty: &DataType, new: &mut HashSet<i64>| {
+        for number in numbers {
+            if let Entry::Vacant(entry) = types.entry(number) {
+                entry.insert(ty.clone());
+                new.insert(number);
+            }
+        }
+    };
+    for (_, numbers, ty) in found {
+        add(numbers, &ty, &mut new);
     }
-    Ok(new)
+    for (_, numbers, ty) in texts {
+        if !numbers.iter().any(|number| new.contains(number)) {
+            add(numbers, &ty, &mut new);
+        }
+    }
+    Ok(!new.is_empty())
 }
 
 /// The numbers of the marked columns that column `i` of `plan` comes from.
