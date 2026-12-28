@@ -13,13 +13,15 @@
 //! stack of its own, because a definition can be deeper than the statement
 //! that reads it.
 
+use std::collections::BTreeMap;
+
 use snowmock_catalog::information_schema::SCHEMA;
 use snowmock_catalog::{CatalogObject, MetadataStore, ObjectKey};
 use snowmock_core::stack::on_stack;
 use snowmock_core::{SfError, SfResult};
 use snowmock_sql::{
     BindLiteral, ContextFunction, ObjName, SqlQuery, Stars, VariableRef, ViewDefinition,
-    view_definition,
+    recursive_view_definition, view_definition,
 };
 
 use crate::info_schema::missing;
@@ -269,19 +271,16 @@ impl Views<'_> {
         view: &CatalogObject,
         open: &mut Vec<Full>,
     ) -> SfResult<ViewDefinition> {
-        let recursive = view
-            .properties
-            .get("MODIFIERS")
-            .is_some_and(|m| m.split(' ').any(|word| word == "RECURSIVE"));
-        if recursive {
-            return Err(SfError::not_supported("a recursive view"));
-        }
         let (database, schema) = match (&view.key.database, &view.key.schema) {
             (Some(database), Some(schema)) => (database.clone(), schema.clone()),
             _ => return Err(SfError::internal("view without a schema")),
         };
         let full = |written: &ObjName| Some(within([&database, &schema], written));
-        let mut definition = view_definition(view.definition.as_deref().unwrap_or_default())?;
+        let mut definition = parse(
+            &view.key.name,
+            &view.properties,
+            view.definition.as_deref().unwrap_or_default(),
+        )?;
         let variables = self.variables;
         definition.query = definition
             .query
@@ -299,6 +298,22 @@ impl Views<'_> {
             query,
             ..definition
         })
+    }
+}
+
+/// The stored definition of the view `name`, as its statement is read.
+pub(crate) fn parse(
+    name: &str,
+    properties: &BTreeMap<String, String>,
+    definition: &str,
+) -> SfResult<ViewDefinition> {
+    let recursive = properties
+        .get("MODIFIERS")
+        .is_some_and(|m| m.split(' ').any(|word| word == "RECURSIVE"));
+    if recursive {
+        recursive_view_definition(name, definition)
+    } else {
+        view_definition(definition)
     }
 }
 
@@ -584,7 +599,7 @@ mod tests {
             &token,
             "create recursive view r (n) as select 1 union all select n + 1 from r where n < 3",
         );
-        assert_eq!(fails(&svc, &token, "select * from r").code, "SNOWMOCK-0001");
+        assert_eq!(rows(&svc, &token, "select count(*) from r"), ["3"]);
         run(
             &svc,
             &token,
