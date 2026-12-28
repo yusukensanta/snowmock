@@ -204,12 +204,32 @@ fn too_much_that_waits_is_refused() {
         let token = server.login().await;
         let queue = |bytes| Arc::clone(&server.service).queue(token.clone(), bytes, false);
         let held = queue(0).await.unwrap();
+        let other = server.login().await;
         let big = tokio::spawn(queue(1 << 30));
         server.waiting(1).await;
         assert_eq!(queue(1).await.unwrap_err().code, "SNOWMOCK-0003");
         assert_eq!(server.service.waiting_requests(), 1);
+        // What needn't wait isn't refused.
+        assert_eq!(server.sql(&other, "select 1").await, json!([["1"]]));
         drop(held);
         drop(big.await.unwrap().unwrap());
         assert_eq!(server.service.waiting_requests(), 0);
+    });
+}
+
+#[test]
+fn a_block_takes_no_turn_before_it_runs() {
+    run(async {
+        let server = Server::new();
+        let mut turns = Vec::new();
+        for _ in 0..3 {
+            let token = server.login().await;
+            let turn = Arc::clone(&server.service).queue(token, 0, true);
+            turns.push(turn.await.unwrap());
+        }
+        let token = server.login().await;
+        let long = "x".repeat(2000);
+        let block = format!("begin return '{long}'; end");
+        assert_eq!(server.sql(&token, &block).await, json!([[long]]));
     });
 }

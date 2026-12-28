@@ -23,7 +23,7 @@ use crate::{Life, OpenSession, Service, Session, gone_session};
 const LARGE_THREADS: usize = 256;
 
 /// The most requests that wait at once, and the most bytes that their texts and binds may
-/// have together. A client that gives a request up doesn't take it out of the queue, since
+/// have together. Only one that has to wait is counted, so nothing else is refused. A client that gives a request up doesn't take it out of the queue, since
 /// its statement still runs, so this is what bounds the queue.
 const MOST_WAITING: usize = 10_000;
 const MOST_WAITING_BYTES: usize = 1 << 30;
@@ -128,9 +128,22 @@ impl Service {
         large: bool,
     ) -> SfResult<Queued> {
         let open = self.session(&token)?;
-        let waiting = Waiting::new(&self.queue.count, bytes)?;
-        let session = lock(&open).await?;
+        let count = &self.queue.count;
+        // Counted from the first thing that isn't free.
+        let mut waiting = None;
+        // Neither takes a place that another one waits for.
+        let session = if let Ok(session) = Arc::clone(&open.session).try_lock_owned() {
+            usable(session)?
+        } else {
+            waiting = Some(Waiting::new(count, bytes)?);
+            lock(&open).await?
+        };
         let (thread, turn) = if large {
+            if waiting.is_none()
+                && (self.queue.threads.available_permits() == 0 || self.large.is_full())
+            {
+                waiting = Some(Waiting::new(count, bytes)?);
+            }
             let thread = Arc::clone(&self.queue.threads).acquire_owned().await;
             let thread = thread.map_err(|_| SfError::internal("no more threads"))?;
             (Some(thread), Some(self.large.wait().await))

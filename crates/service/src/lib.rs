@@ -1268,7 +1268,7 @@ impl Service {
         parameters: &[(String, String)],
     ) -> Result<QueryOutcome, QueryError> {
         let open = self.session(token)?;
-        let session = queue::usable(Arc::clone(&open.session).blocking_lock_owned())?;
+        let session = futures::executor::block_on(tokio::task::unconstrained(queue::lock(&open)))?;
         self.run_locked(session, None, sql, binds, staged_at, mode, parameters)
     }
 
@@ -1334,7 +1334,14 @@ impl Service {
         binds: &BTreeMap<usize, Bind>,
         staged_at: Option<&str>,
     ) -> bool {
-        staged_at.is_some() || is_large_bound(binds) || is_large(sql)
+        // A block, a procedure and `EXECUTE IMMEDIATE` take no turn of their own: what
+        // they run does.
+        let takes_none = matches!(
+            snowmock_sql::first_word(sql).as_deref(),
+            Some("CALL" | "EXECUTE")
+        ) || snowmock_sql::script::is_block(sql)
+            || snowmock_sql::script::is_with_call(sql);
+        staged_at.is_some() || !takes_none && (is_large_bound(binds) || is_large(sql))
     }
 
     /// `sql` without the secrets of stages (ADR 0017).

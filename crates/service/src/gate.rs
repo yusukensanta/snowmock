@@ -70,6 +70,11 @@ impl Lane {
         futures::executor::block_on(tokio::task::unconstrained(self.wait()))
     }
 
+    /// Whether a statement would have to wait for its turn now.
+    pub(crate) fn is_full(&self) -> bool {
+        self.turns.available_permits() == 0
+    }
+
     /// The statements that wait or have their turn.
     #[cfg(test)]
     pub(crate) fn present(&self) -> u64 {
