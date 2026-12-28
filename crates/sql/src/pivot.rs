@@ -30,7 +30,7 @@ use crate::using::quoted;
 /// The aggregates of one argument that skip NULL, so that the rows of another
 /// value can be given to them as NULL. With the other names that snowmock has
 /// them under.
-const AGGREGATES: [&str; 34] = [
+const AGGREGATES: [&str; 36] = [
     "APPROX_COUNT_DISTINCT",
     "APPROX_PERCENTILE_ACCUMULATE",
     "APPROX_PERCENTILE_COMBINE",
@@ -40,6 +40,8 @@ const AGGREGATES: [&str; 34] = [
     "ARRAY_UNIQUE_AGG",
     "AVG",
     "BITAND_AGG",
+    "BITMAP_CONSTRUCT_AGG",
+    "BITMAP_OR_AGG",
     "BITOR_AGG",
     "BITXOR_AGG",
     "BIT_AND_AGG",

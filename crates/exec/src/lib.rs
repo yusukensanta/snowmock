@@ -25,6 +25,7 @@ mod as_text;
 mod assign;
 mod average;
 mod bit_funcs;
+mod bitmap;
 mod bitwise;
 mod block_function;
 mod bool_funcs;
@@ -1172,6 +1173,7 @@ fn own_scalars() -> impl Iterator<Item = ScalarUDF> {
         .chain([uuid_string::function(), type_of::function()])
         .chain(bitwise::functions())
         .chain(bit_funcs::functions())
+        .chain([bitmap::count()])
         .chain([width_bucket::function(), unpivot::function()])
         .chain([set_cells::function()])
         .chain(measures::functions())
@@ -1275,7 +1277,7 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     SessionContext::register_udaf(ctx, median::function());
     SessionContext::register_udaf(ctx, percentile::function());
     SessionContext::register_udf(ctx, percentile_state::function());
-    for function in summaries::functions() {
+    for function in summaries::functions().chain(bitmap::aggregates()) {
         SessionContext::register_udaf(ctx, function);
     }
     for function in variance::functions()

@@ -336,7 +336,12 @@ fn aggregate_reads(name: &str) -> Option<As> {
         | "kurtosis"
         | "approx_percentile"
         | "approx_percentile_accumulate" => Some(As::Float),
-        "string_agg" | "listagg" | "bitand_agg" | "bitor_agg" | "bitxor_agg" => Some(As::Text),
+        "string_agg"
+        | "listagg"
+        | "bitand_agg"
+        | "bitor_agg"
+        | "bitxor_agg"
+        | "bitmap_construct_agg" => Some(As::Text),
         _ => None,
     }
 }
