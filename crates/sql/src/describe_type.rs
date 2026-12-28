@@ -6,12 +6,30 @@ use sqlparser::tokenizer::{Token, Tokenizer};
 
 use snowmock_core::{SfError, SfResult};
 
-/// The statement without the clause, or `None` for a statement without it.
+use crate::Compiled;
+
+/// Compiles a `DESCRIBE` with the clause, or `None` for another statement.
+pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
+    Some(take(sql)?.and_then(|(rest, stage)| {
+        let compiled = crate::compile(&rest)?;
+        if !stage {
+            return Ok(compiled);
+        }
+        let (name, named) = match compiled {
+            Compiled::DescribeTable(name) => (name, "Table"),
+            Compiled::DescribeObject { ty, name, .. } if ty.name == "VIEW" => (name, "View"),
+            _ => return Err(SfError::not_supported("DESCRIBE … TYPE = STAGE")),
+        };
+        Ok(Compiled::DescribeTableStage { name, named })
+    }))
+}
+
+/// The statement without the clause, and whether the type is `STAGE`; `None`
+/// for a statement without the clause.
 ///
 /// # Errors
-/// `001008` for a type that Snowflake doesn't have, and `SNOWMOCK-0001` for
-/// `STAGE`, whose properties snowmock doesn't list.
-pub(crate) fn take(sql: &str) -> Option<SfResult<String>> {
+/// `001008` for a type that Snowflake doesn't have.
+fn take(sql: &str) -> Option<SfResult<(String, bool)>> {
     let tokens = Tokenizer::new(&SnowflakeDialect {}, sql).tokenize().ok()?;
     let at: Vec<usize> = (0..tokens.len())
         .filter(|i| !matches!(tokens[*i], Token::Whitespace(_)))
@@ -40,10 +58,8 @@ pub(crate) fn take(sql: &str) -> Option<SfResult<String>> {
         Token::SingleQuotedString(text) => text.clone(),
         _ => return None,
     };
-    if value.eq_ignore_ascii_case("STAGE") {
-        return Some(Err(SfError::not_supported("DESCRIBE … TYPE = STAGE")));
-    }
-    if !value.eq_ignore_ascii_case("COLUMNS") {
+    let stage = value.eq_ignore_ascii_case("STAGE");
+    if !stage && !value.eq_ignore_ascii_case("COLUMNS") {
         return Some(Err(SfError::new(
             "001008",
             "22023",
@@ -56,5 +72,5 @@ pub(crate) fn take(sql: &str) -> Option<SfResult<String>> {
         }
         other => other.to_string(),
     });
-    Some(Ok(kept.collect()))
+    Some(Ok((kept.collect(), stage)))
 }
