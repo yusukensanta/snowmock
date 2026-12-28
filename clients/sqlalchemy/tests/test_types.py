@@ -197,38 +197,17 @@ def test_write_pandas_of_datetimes_needs_logical_types(engine):
         frame.to_sql("loaded", engine, index=False, method=pd_writer)
 
 
-def gap(statement, issue, message, name):
-    """A statement snowmock does not have yet. `name` names the test's database."""
-    mark = pytest.mark.xfail(reason=issue, raises=AssertionError, strict=True)
-    return pytest.param(statement, message, id=name, marks=mark)
-
-
-@pytest.mark.parametrize(
-    "statement, message",
-    [
-        gap(
-            "alter table t alter column a set not null, column a comment 'x'",
-            "#1195",
-            "two changes of one column is not supported",
-            "alter_twice",
-        ),
-    ],
-)
-def test_gap(engine, statement, message):
-    with engine.begin() as c:
-        c.exec_driver_sql("create table t (a int)")
-        try:
-            c.exec_driver_sql(statement)
-        except sa.exc.ProgrammingError as error:
-            # Only the known refusal is expected: another error fails the test.
-            if message not in str(error):
-                raise
-            raise AssertionError(str(error)) from error
-
-
 def test_describe_the_table_stage(engine):
     with engine.begin() as c:
         c.exec_driver_sql("create table t (a int)")
         rows = c.exec_driver_sql("describe table t type = stage").fetchall()
     assert len(rows) == 32
     assert tuple(rows[0]) == ("STAGE_FILE_FORMAT", "TYPE", "String", "CSV", "CSV")
+
+
+def test_two_changes_of_a_column(engine):
+    with engine.begin() as c:
+        c.exec_driver_sql("create table t (a int)")
+        c.exec_driver_sql("alter table t alter column a set not null, column a comment 'x'")
+    [column] = sa.inspect(engine).get_columns("t")
+    assert (column["nullable"], column["comment"]) == (False, "x")

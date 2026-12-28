@@ -110,6 +110,58 @@ fn not_null_is_set_and_dropped() {
     assert_eq!(s.rows("select count(*) from b"), ["2e-0"]);
 }
 
+/// Recorded 2026-12-28 (#1195).
+#[test]
+fn changes_of_one_column_in_one_statement() {
+    let s = Session::new();
+    assert_eq!(
+        s.status("alter column m set not null, column m comment 'a'"),
+        DONE
+    );
+    assert_eq!(s.columns()[1], "M NUMBER(10;2) N");
+    assert_eq!(
+        s.status("alter s comment 'a', s comment 'b', s varchar(20), s not null"),
+        DONE
+    );
+    assert_eq!(s.columns()[2], "S VARCHAR(20) N");
+    let comment = "select comment from information_schema.columns \
+                   where table_name = 'B' and column_name = 'S'";
+    assert_eq!(s.rows(comment), ["b"]);
+    s.status("alter s comment 'c', s unset comment");
+    assert_eq!(s.rows(comment), ["-"]);
+    // The status is that of the last change with nothing to do.
+    assert_eq!(
+        s.status("alter column f drop not null, column f comment 'a'"),
+        "Not null constraint does not exist for column 'F'"
+    );
+    assert_eq!(
+        s.status("alter column f drop not null, column d drop default"),
+        "Default constraint does not exist for column 'D'"
+    );
+    // Also when a later change does something (`S` is NOT NULL).
+    assert_eq!(
+        s.status("alter column f drop not null, column s drop not null"),
+        "Not null constraint does not exist for column 'F'"
+    );
+    // Nothing of a statement that fails is kept.
+    s.rows("insert into b (id, m, c) values (9, 1, null)");
+    let failed = "alter table b alter c comment 'x', c set not null";
+    assert_eq!(s.error(failed).0, "001471");
+    let of_c = comment.replace("'S'", "'C'");
+    assert_eq!(s.rows(&of_c), ["-"]);
+    for twice in [
+        "alter column m set not null, column m drop not null",
+        "alter column d drop default, column d drop default",
+        "alter column s varchar(30), column s varchar(25)",
+    ] {
+        assert_eq!(
+            s.error(&format!("alter table b {twice}")).0,
+            "SNOWMOCK-0001",
+            "{twice}"
+        );
+    }
+}
+
 #[test]
 fn types_grow() {
     let s = Session::new();
