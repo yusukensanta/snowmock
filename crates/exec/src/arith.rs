@@ -42,7 +42,7 @@ use crate::cast::numeric_not_recognized;
 use crate::{arith_chains, domains, iff, int_args, ltz, timestamp_tz};
 use arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, Decimal128Builder};
 use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, i256};
-use datafusion::common::{DFSchema, ScalarValue, internal_err};
+use datafusion::common::{DFSchema, ScalarValue, TableReference, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
@@ -510,8 +510,14 @@ fn read_string_columns(left: Expr, right: Expr, schema: &DFSchema) -> (Expr, Exp
     } else {
         return (left, right);
     };
-    let read = |e: Expr, is_text: bool| {
-        if is_text { text_read(e, ty.clone()) } else { e }
+    // A column of a table is never one that a set operation gives a number: its
+    // cast stays as a statement writes it, so `t::NUMBER(18,5) + 1` is `t + 1`
+    // to `GROUP BY`.
+    let table = |e: &Expr| matches!(e, Expr::Column(c) if matches!(c.relation, Some(TableReference::Full { .. })));
+    let read = |e: Expr, is_text: bool| match is_text {
+        true if table(&e) => Expr::Cast(Cast::new(Box::new(e), ty.clone())),
+        true => text_read(e, ty.clone()),
+        false => e,
     };
     (read(left, lt), read(right, rt))
 }

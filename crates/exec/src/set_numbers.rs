@@ -1,5 +1,9 @@
 //! The number columns of set operations, typed as Snowflake does.
 //!
+//! A column of numbers and texts is typed by planning the statement again
+//! ([`crate::set_cells`]). Where that can't be done, the casts and the
+//! rewrites of this module type it after planning.
+//!
 //! The engine gives a `UNION` column the type that holds every branch's
 //! type, working from the engine's types: an integer is a 64-bit integer, so
 //! `select 1 union all select 1.5` is `DECIMAL(21,1)`. Snowflake works from
@@ -55,6 +59,7 @@ use crate::arith_chains;
 use crate::iff;
 use crate::iff::sf;
 use crate::ltz::{self, input_schema, map_named};
+use crate::set_cells;
 
 /// `union` with each number column cast to the type Snowflake gives it, and
 /// its other columns' types settled.
@@ -135,6 +140,15 @@ struct Target {
     to: DataType,
     /// Whether a branch has a string there.
     texts: bool,
+}
+
+/// The number columns of `branches`: the place, the type, and whether a branch
+/// has a text there.
+pub(crate) fn number_columns(branches: &[&LogicalPlan]) -> Result<Vec<(usize, DataType, bool)>> {
+    let targets = targets(branches)?.into_iter().enumerate();
+    Ok(targets
+        .filter_map(|(i, target)| target.map(|t| (i, t.to, t.texts)))
+        .collect())
 }
 
 /// The type each column of the branches is cast to, `None` for a column that
@@ -288,6 +302,12 @@ fn original(plan: &LogicalPlan, i: usize) -> (Expr, &DFSchema) {
             Expr::Alias(alias) => alias.expr.as_ref(),
             other => other,
         };
+        // What the marks are around says what type the column has: one in
+        // parentheses has a mark for each set operation around it.
+        let mut expr = expr;
+        while let Some((value, _)) = set_cells::marked(expr) {
+            expr = value;
+        }
         return (expr.clone(), p.input.schema());
     }
     let (qualifier, field) = plan.schema().qualified_field(i);
