@@ -66,7 +66,7 @@ pub(crate) fn is_secret(key: &str) -> bool {
         "SECRET_KEY",
         "CREDENTIALS",
     ];
-    matches!(key, "PASSWORD" | "TOKEN" | "SECRET_STRING")
+    matches!(key, "PASSWORD" | "TOKEN" | "SECRET_STRING" | "API_KEY")
         || SUFFIXES.iter().any(|s| key.ends_with(s))
 }
 

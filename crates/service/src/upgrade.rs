@@ -57,8 +57,10 @@ pub(crate) fn routines(store: &dyn MetadataStore, now: Timestamp) -> SfResult<()
     Ok(())
 }
 
-/// Secrets of stages that v0.18.0 and earlier kept (ADR 0017): `ENCRYPTION` of
-/// a stage, and the clauses in any text of any object. A procedure or a function
+/// Secrets that older versions kept: v0.18.0 and earlier those of stages (ADR
+/// 0017), that is `ENCRYPTION` of a stage and the clauses in any text of any
+/// object, and v0.19.0 and earlier the `API_KEY` of an API integration (#1174).
+/// A procedure or a function
 /// keeps its body in a property, a task or a pipe its statement in the
 /// definition.
 pub(crate) fn secrets(store: &dyn MetadataStore) -> SfResult<()> {
@@ -73,7 +75,9 @@ pub(crate) fn secrets(store: &dyn MetadataStore) -> SfResult<()> {
         };
         let mut changed = false;
         for (key, value) in properties.iter_mut() {
-            let kept = if key == "ENCRYPTION" {
+            let kept = if key == "API_KEY" {
+                Some("********".to_string()).filter(|kept| kept != value)
+            } else if key == "ENCRYPTION" {
                 redact_encryption(value)
             } else {
                 Some(masked(value)).filter(|kept| kept != value)
@@ -149,6 +153,8 @@ mod tests {
                 ("STAGE", "KEPT", false),
                 ("STAGE", "GONE", true),
                 ("TASK", "T", false),
+                ("INTEGRATION", "I", false),
+                ("INTEGRATION", "OLD", true),
             ] {
                 let mut object = snowmock_catalog::CatalogObject {
                     key: snowmock_catalog::ObjectKey {
@@ -168,6 +174,8 @@ mod tests {
                 if kind == "STAGE" {
                     let value = format!("(MASTER_KEY='{secret}' TYPE='AWS_CSE')");
                     object.properties.insert("ENCRYPTION".into(), value);
+                } else if kind == "INTEGRATION" {
+                    object.properties.insert("API_KEY".into(), secret.clone());
                 } else {
                     object.definition = Some(format!(
                         "create stage s url='s3://b/' credentials=(aws_key_id='{secret}')"
@@ -190,6 +198,8 @@ mod tests {
             stage.properties["ENCRYPTION"],
             "(MASTER_KEY='********' TYPE='AWS_CSE')"
         );
+        let integration = &store.objects("INTEGRATION", None, None).unwrap()[0];
+        assert_eq!(integration.properties["API_KEY"], "********");
         std::fs::remove_file(&file).unwrap();
     }
 

@@ -132,7 +132,14 @@ fn apply(sql: &str, everywhere: bool) -> Cow<'_, str> {
             .any(|w| w.eq_ignore_ascii_case(word.as_bytes()))
     };
     // Each key of `is_secret` holds one of the words that only a log looks for.
-    let for_log = ["password", "secret", "token", "private_key", "passphrase"];
+    let for_log = [
+        "password",
+        "secret",
+        "token",
+        "private_key",
+        "passphrase",
+        "api_key",
+    ];
     if !(has("credentials") || has("encryption") || everywhere && for_log.into_iter().any(has)) {
         return Cow::Borrowed(sql);
     }
@@ -655,6 +662,8 @@ mod tests {
             format!("create secret c type=generic_string secret_string='{s}'"),
             format!("create secret c type=oauth2 oauth_refresh_token='{s}'"),
             format!("alter secret c set token='{s}'"),
+            format!("create api integration i api_provider=aws_api_gateway api_key='{s}'"),
+            format!("alter api integration i set API_KEY = '{s}'"),
             format!("create security integration i oauth_client_secret = '{s}'"),
             format!("alter user u set private_key='{s}' private_key_passphrase='{s}'"),
             format!("alter user u set x_secret_key='{s}'"),
