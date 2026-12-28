@@ -206,6 +206,7 @@ Each option can be a flag or an environment variable.
 | `--data-dir` | `SNOWMOCK_DATA_DIR` | none | Where to keep data; without it, everything is in memory and lost on exit |
 | `--log` | `SNOWMOCK_LOG` | `info` | Log filter, such as `info,snowmock_sql=debug`. `sqlparser` and `datafusion`, whose debug lines repeat statements with their secrets, stay at `warn` or below unless named |
 | `--log-format` | `SNOWMOCK_LOG_FORMAT` | `json` | `json` or `pretty` |
+| `--answer-within` | `SNOWMOCK_ANSWER_WITHIN` | `45` | Seconds after which a statement that still runs is answered as in progress, as Snowflake does; the driver then asks for its result |
 | `--shutdown-wait` | `SNOWMOCK_SHUTDOWN_WAIT` | `8` | Seconds that open statements have to end on Ctrl-C or SIGTERM. Then the server stops without them. An `INSERT`, `UPDATE`, `DELETE`, `MERGE` or `COPY INTO` on one table that is cut off changed nothing, but a script, an `INSERT` into several tables, `COPY INTO` a stage, the removal of files by `REMOVE` or `PURGE = TRUE`, or a `CLONE` of a database can be half done. Stay below the time after which your container runtime kills the server (10 s for `docker stop`) |
 | `--max-staged-file-size` | `SNOWMOCK_MAX_STAGED_FILE_SIZE` | `1073741824` | Bytes that one compressed CSV or JSON file, or one Parquet file, in a stage may give when it is read; a larger one fails the statement that reads it |
 | `--healthcheck` | | | Asks a running server's `/healthz` on `--port` and exits, for container health checks |

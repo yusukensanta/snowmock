@@ -56,6 +56,11 @@ pub struct Config {
     )]
     pub max_staged_file_size: u64,
 
+    /// Seconds after which a statement that still runs is answered as in progress, as
+    /// Snowflake answers one after 45: its driver then asks for the result.
+    #[arg(long, env = "SNOWMOCK_ANSWER_WITHIN", default_value_t = 45)]
+    pub answer_within: u64,
+
     /// Probe `/healthz` on `--port` and exit 0 if healthy (for container health checks).
     #[arg(long)]
     pub healthcheck: bool,

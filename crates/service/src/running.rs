@@ -62,11 +62,24 @@ impl Running {
 #[derive(Debug)]
 pub struct Admitted {
     pub(crate) query_id: String,
+    user: String,
     pub(crate) cancel: Cancel,
     running: Running,
 }
 
 impl Admitted {
+    /// The query id that the request's statement gets.
+    #[must_use]
+    pub fn query_id(&self) -> &str {
+        &self.query_id
+    }
+
+    /// The user whose session sent it.
+    #[must_use]
+    pub fn user(&self) -> &str {
+        &self.user
+    }
+
     /// The failure of this request before its statement started.
     pub(crate) fn failed(&self, error: SfError) -> QueryError {
         QueryError {
@@ -103,9 +116,18 @@ impl Service {
         );
         Ok(Admitted {
             query_id,
+            user: session.user.clone(),
             cancel,
             running: self.running.clone(),
         })
+    }
+
+    /// The user of the session `token`.
+    ///
+    /// # Errors
+    /// `390111` when the token belongs to no open session.
+    pub fn user_of(&self, token: &str) -> SfResult<String> {
+        Ok(self.session(token)?.user.clone())
     }
 
     /// Cancels what the session sent with this request id. `false` when none of it runs.
