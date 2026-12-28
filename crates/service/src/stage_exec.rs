@@ -3055,54 +3055,23 @@ impl CatalogExec<'_> {
             return Ok(new());
         }
         let cells = std::mem::take(&mut into.cells);
-        if as_text(plan, format, typed) {
-            let binds: BTreeMap<usize, Bind> = cells
-                .into_iter()
-                .enumerate()
-                .map(|(i, values)| (i + 1, Bind::array("TEXT", values)))
-                .collect();
-            let loads = std::mem::take(&mut into.loads);
-            self.insert_text(&into, &binds, loads).map_err(|e| {
-                let cells: Vec<_> = binds.values().filter_map(|b| b.array.as_deref()).collect();
-                load::refused_cell(too_long(typed, into.located(&cells, e)))
+        // An error in the value of a record that is an object has no place
+        // (recorded), unless its columns are loaded as text.
+        let placed = as_text(plan, format, typed) || matches!(format, FileFormat::Csv(_));
+        self.insert_records(table, copy.alias.as_deref(), plan, typed, &cells, &into)
+            .map_err(|e| {
+                if !placed {
+                    return load::refused_cell(too_long(typed, e));
+                }
+                let cells: Vec<_> = cells.iter().map(Vec::as_slice).collect();
+                let e = too_long(typed, into.located(&cells, e));
+                if as_text(plan, format, typed) {
+                    load::refused_cell(e)
+                } else {
+                    e
+                }
             })?;
-        } else {
-            self.insert_records(table, copy.alias.as_deref(), plan, typed, &cells, &into)
-                .map_err(|e| {
-                    // An error in the value of a record that is an object has no
-                    // place (recorded).
-                    if !matches!(format, FileFormat::Csv(_)) {
-                        return load::refused_cell(too_long(typed, e));
-                    }
-                    let cells: Vec<_> = cells.iter().map(Vec::as_slice).collect();
-                    too_long(typed, into.located(&cells, e))
-                })?;
-        }
         Ok(new())
-    }
-
-    /// Inserts rows of text, given by column as array binds, into `columns` of a table: the
-    /// bulk `INSERT` a driver sends with array binds of type `TEXT`. So a
-    /// field becomes a value by the cast that an inserted string gets, and a
-    /// column that is not named gets its default.
-    fn insert_text(
-        &mut self,
-        into: &Loading<'_>,
-        binds: &BTreeMap<usize, Bind>,
-        loads: Vec<LoadedFile>,
-    ) -> SfResult<()> {
-        let sql = format!(
-            "INSERT INTO {} ({}) VALUES ({})",
-            full_name(into.table),
-            into.columns
-                .iter()
-                .map(|c| quoted(c))
-                .collect::<Vec<_>>()
-                .join(", "),
-            vec!["?"; into.columns.len()].join(", ")
-        );
-        self.with_held(binds, Vec::new(), into.texts())
-            .run_insert_text(into.table, &sql, (loads, into.unseen))
     }
 
     /// Inserts the records that a `COPY` has read by a query over them, as an
@@ -3215,7 +3184,13 @@ impl CatalogExec<'_> {
                 ),
             ]);
         }
-        let nothing = vec![None; origins.len()];
+        // Columns of a Parquet file that are read as text have no origins.
+        let rows = cells
+            .iter()
+            .chain(read.fields.iter().map(|(_, values)| values))
+            .map(Vec::len)
+            .fold(origins.len(), usize::max);
+        let nothing = vec![None; rows];
         if held.is_empty() {
             // Only constants: the rows still count.
             held.push((spec("$".into(), SfType::TEXT), HeldColumn::Texts(&nothing)));
@@ -3225,15 +3200,14 @@ impl CatalogExec<'_> {
                 precision: 18,
                 scale: 0,
             };
-            let rows = (0..origins.len()).map(|at| number(u64::try_from(at).unwrap_or(0)));
+            let numbered = (0..rows).map(|at| number(u64::try_from(at).unwrap_or(0)));
             held.push((
                 spec(ROW.into(), numbers),
-                HeldColumn::Values(rows.collect()),
+                HeldColumn::Values(numbered.collect()),
             ));
         }
         let name = RECORDS.map(str::to_string);
-        self.engine
-            .hold_columns(name, held, origins.len(), self.now)
+        self.engine.hold_columns(name, held, rows, self.now)
     }
 
     /// Which items of a transformation are text for a semi-structured column.
@@ -3739,6 +3713,7 @@ pub(crate) mod tests {
     mod query;
     mod size_limit;
     mod timestamp_tz;
+    mod typed_load;
 
     use std::sync::Arc;
 

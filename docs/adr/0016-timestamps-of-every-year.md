@@ -1,6 +1,6 @@
 # ADR 0016: Timestamps are 16 bytes of nanoseconds, so that every year fits
 
-Status: accepted (2026-12-27); steps 1 to 8 are done (#973)
+Status: accepted (2026-12-27); all steps are done (#973)
 
 ## Context
 
@@ -166,6 +166,8 @@ Each PR leaves main working. The first four change no behaviour, or only an erro
 | 9 | What is left of the old range: `date_compare.rs`, #228, the notes, `docs/compatibility.md`, conformance cases for the ends of the range | 300–500 |
 
 About 3,250 to 5,450 lines in 10 to 12 PRs. Step 6 is the one that is hard to split: a comparison of an NTZ with an LTZ, or a `TIMESTAMP_TZ` and its instant, needs both sides in one form. If it gets too large, NTZ can go first, at the price of code between the two forms that is thrown away afterwards.
+
+Step 9 kept `date_compare.rs`: it leaves a `DATE` column bare, for skipping partitions and for the keys of a join, whatever the range is. #228 needed no more code. The ends of the range are in `crates/service/tests/recorded_dates/far_years.txt`, as there are no conformance cases yet. What still needs 64 bits is the time between two timestamps and `RANGE BETWEEN INTERVAL`, and the test which partitions a filter can skip, which reads the partition where they don't do ([casts](../internals/casts.md)).
 
 Work can stop after step 5 with nothing lost. Until step 6 far values fail as they do today.
 

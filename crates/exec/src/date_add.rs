@@ -288,8 +288,7 @@ impl Planner {
                 }
                 (Kind::Text, other) => other.read(value.clone())?,
                 (Kind::Ntz, other) if other.is_zoned() => Kind::Ltz.read(value.clone())?,
-                // A `DATE` stays one: a day such as 9999-12-31 is no timestamp of
-                // nanoseconds.
+                // A `DATE` stays one: it can be further away than a timestamp.
                 _ => value.clone(),
             })
         };

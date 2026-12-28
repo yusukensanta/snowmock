@@ -1,5 +1,4 @@
-//! A `DATE` compared with a timestamp (#528), also where the engine has no such
-//! timestamp, as for `9999-12-31`.
+//! A `DATE` compared with a timestamp (#528), also one such as `9999-12-31`.
 
 #![allow(clippy::unwrap_used)]
 

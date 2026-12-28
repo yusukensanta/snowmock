@@ -1,21 +1,16 @@
 //! Compares a `DATE` with a timestamp by day. A `DATE` is its midnight, in the
-//! session's zone beside a `TIMESTAMP_LTZ` (recorded, #528), but the engine's
-//! timestamps end in 2262, and `9999-12-31` for "still valid" is common.
+//! session's zone beside a `TIMESTAMP_LTZ` (recorded, #528).
 //!
-//! So [`rewrite`] doesn't cast the `DATE`. The timestamp becomes the `DATE` that
+//! [`rewrite`] doesn't cast the `DATE`, so that its column stays bare. The timestamp becomes the `DATE` that
 //! gives the same answer: `d > t` is `d > ` the last day that begins by `t`. A
 //! timestamp that is no midnight equals no `DATE`, so for `=` it becomes one that
-//! doesn't occur. The `DATE` column stays bare, so partitions are skipped with
-//! it and a join has its keys.
+//! doesn't occur. With a bare column partitions are skipped, and a join has its keys.
 //!
 //! A constant `DATE` is cast instead, to the nearest end of the range when it lies
 //! outside, so that the timestamp column stays bare. So is any `DATE` in a
 //! `BETWEEN` of a timestamp that isn't constant, or in a list with other
 //! timestamps. Only a timestamp at the very first or last nanosecond of the range
 //! would compare wrongly with one of these.
-//!
-//! A function that gives the `DATE` back as a timestamp (`GREATEST`,
-//! `COALESCE`) still can't take such a day (#228).
 
 use crate::typing::TypeOf as _;
 use std::sync::Arc;

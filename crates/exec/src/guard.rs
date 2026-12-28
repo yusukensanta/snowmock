@@ -1607,7 +1607,7 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         },
         "snowmock_timestamp_tz" => match call.args().first().map(|a| a.data_type(schema)) {
             _ if literal(2) == Some(&ScalarValue::from(true)) => Class::Plain,
-            // A date can be far outside the instants there are, as `9999-12-31` is.
+            // A date can be further away than the instants there are.
             Some(Ok(from)) if is_temporal(&from) && !is_date(&from) => Class::Edge,
             _ => Class::Date,
         },
@@ -1750,7 +1750,8 @@ fn cast_class(from: &DataType, to: &DataType) -> Class {
     }
 }
 
-/// Whether a cast takes dates to nanoseconds, which end in 2262.
+/// Whether a cast makes timestamps of dates or numbers, which can be more than 246,000
+/// years away.
 fn narrows_dates(from: &DataType, to: &DataType) -> bool {
     let stamp = |ty| matches!(Stamp::of(ty), Some(Stamp::Ntz | Stamp::Ltz));
     stamp(to) && !stamp(from) && !matches!(from, DataType::Time64(_))
@@ -3424,12 +3425,12 @@ mod tests {
         }
     }
 
-    /// The engine's timestamps end in 2262, and rounding can add a digit.
+    /// A `DATE` can be further away than a timestamp, and rounding can add a digit.
     #[test]
     fn casts_that_can_fail_are_guarded() {
         let t = "t as (select column1 id, column2 k, column3 d, column4 n from (values \
             (1, 'd', date '2024-05-17', 1.25::decimal(4,2)), \
-            (2, 'x', date '9999-12-31', 99.99::decimal(4,2)), \
+            (2, 'x', cast(2000000000::int as date), 99.99::decimal(4,2)), \
             (3, 'd', date '2024-04-01', 2.50::decimal(4,2))))";
         for (guarded, want) in [
             ("d::timestamp >= '2024-05-01'", 1),

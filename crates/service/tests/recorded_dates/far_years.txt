@@ -1,0 +1,66 @@
+!alter session set timezone = 'America/Los_Angeles'
+trunc('1677-10-01'::timestamp_ntz, 'year')::varchar => 1677-01-01 00:00:00.000
+date_trunc('quarter', '1677-10-01'::timestamp_ltz)::varchar => 1677-10-01 00:00:00.000 -0752
+date_trunc('month', '9999-12-31 23:00:00'::timestamp_ntz)::varchar => 9999-12-01 00:00:00.000
+last_day('9999-12-31 05:00:00'::timestamp_ntz)::varchar => 9999-12-31
+greatest('9999-12-31'::date, '2024-01-01 01:00:00'::timestamp_ntz)::varchar => 9999-12-31 00:00:00.000
+least('9999-12-31'::date, '9999-12-31 00:00:01'::timestamp_ntz)::varchar => 9999-12-31 00:00:00.000
+coalesce(null::timestamp_ntz, '9999-12-31'::date)::varchar => 9999-12-31 00:00:00.000
+nvl('9999-12-31'::date, '2024-01-01'::timestamp_ntz)::varchar => 9999-12-31 00:00:00.000
+iff(true, '9999-12-31'::date, '2024-01-01'::timestamp_ltz)::varchar => 9999-12-31 00:00:00.000 -0800
+timestamp_ntz_from_parts(9999, 12, 31, 23, 59, 60)::varchar => 10000-01-01 00:00:00.000
+add_months('9999-12-31'::timestamp_ntz, 1)::varchar => 10000-01-31 00:00:00.000
+time_slice('9999-12-31 23:00:00'::timestamp_ntz, 1, 'month', 'end')::varchar => 10000-01-01 00:00:00.000
+date_trunc('week', '0001-01-01'::timestamp_ntz)::varchar => 0001-01-01 00:00:00.000
+next_day('9999-12-31'::timestamp_ntz, 'mo')::varchar => 10000-01-03
+monthname('9999-12-31'::timestamp_ntz) => Dec
+dayofweekiso('9999-12-31'::timestamp_ntz) => 5
+weekiso('0001-01-01'::timestamp_ntz) => 1
+yearofweekiso('0001-01-01'::timestamp_ntz) => 1
+date_part(epoch_nanosecond, '9999-12-31'::timestamp_ntz) => 253402214400000000000
+date_part(epoch_second, '0001-01-01'::timestamp_ltz) => -62135568422
+datediff(day, '0001-01-01'::timestamp_ntz, '9999-12-31'::date) => 3652058
+datediff(ns, '9999-12-30'::timestamp_ntz, '9999-12-31'::date) => 86400000000000
+datediff(year, '9999-12-31'::timestamp_ltz, '2024-01-01'::timestamp_ntz) => -7975
+'9999-12-31'::date = '9999-12-31'::timestamp_ntz => true
+'9999-12-31'::date < '9999-12-31 00:00:00.000000001'::timestamp_ltz => true
+'9999-12-31 00:00:01'::timestamp_ntz between '9999-12-31'::date and dateadd(day, 1, '9999-12-31'::date) => true
+(select listagg(column1::varchar, '/') within group (order by column1) from values ('9999-12-31'::date), ('2024-01-01 01:00:00'::timestamp_ntz)) => 2024-01-01 01:00:00.000/9999-12-31 00:00:00.000
+(select listagg(column1::varchar, '/') within group (order by column1) from values ('2024-01-01 01:00:00'::timestamp_ltz), ('9999-12-31'::date), (null)) => 2024-01-01 01:00:00.000 -0800/9999-12-31 00:00:00.000 -0800
+(select listagg(to_varchar(column1, 'YYYY-MM-DD HH24:MI:SS TZHTZM'), '/') within group (order by column1) from values ('2024-01-01 01:00:00 +0100'::timestamp_tz), ('9999-12-31'::date)) => 2024-01-01 01:00:00 +0100/9999-12-31 00:00:00 -0800
+dateadd(day, 1, '9999-12-31'::date)::varchar => 10000-01-01
+dateadd(day, 1, '9999-12-31'::date)::timestamp_ntz::varchar => 10000-01-01 00:00:00.000
+'0000-12-31'::date::varchar => 0000-12-31
+dateadd(day, 0, '-0001-01-01'::date)::varchar => -1-01-01
+dateadd(year, 300000, '2024-01-01'::date)::varchar => 302024-01-01
+year(dateadd(day, -1, '0001-01-01'::date)) => 0
+dateadd(day, -1, '0001-01-01'::date) = '0000-12-31'::date => true
+(select max(dateadd(day, n, '0001-01-01'::date)::varchar) from (select seq4() - 401 n from table(generator(rowcount=>1)))) => -1-11-27
+dateadd(day, -1, '0001-01-01'::date)::varchar => 0001-12-31
+snowmock: 0000-12-31
+dateadd(day, -1, '0001-01-01'::timestamp_ntz)::varchar => 0001-12-31 00:00:00.000
+snowmock: 0000-12-31 00:00:00.000
+!alter session set timezone = 'America/Sao_Paulo'
+to_varchar(date_trunc('day', '2018-11-04 12:00:00'::timestamp_ltz), 'YYYY-MM-DD HH24:MI:SS TZHTZM') => 2018-11-04 01:00:00 -0200
+!alter session set timezone = 'America/Santiago'
+to_varchar(date_trunc('day', '2023-09-03 12:00:00'::timestamp_ltz), 'YYYY-MM-DD HH24:MI:SS TZHTZM') => 2023-09-03 01:00:00 -0300
+!alter session set timezone = 'Asia/Beirut'
+to_varchar(date_trunc('day', '2023-03-26 12:00:00'::timestamp_ltz), 'YYYY-MM-DD HH24:MI:SS TZHTZM') => 2023-03-26 01:00:00 +0300
+!alter session set timezone = 'Pacific/Apia'
+to_varchar(date_trunc('day', '2011-12-31 12:00:00'::timestamp_ltz), 'YYYY-MM-DD HH24:MI:SS TZHTZM') => 2011-12-31 00:00:00 +1400
+!alter session set timezone = 'Pacific/Apia'
+to_varchar(date_trunc('month', '2011-12-31 12:00:00'::timestamp_ltz), 'YYYY-MM-DD HH24:MI:SS TZHTZM') => 2011-12-01 00:00:00 -1000
+!alter session set timezone = 'Africa/Cairo'
+to_varchar(date_trunc('day', '2023-04-28 12:00:00'::timestamp_ltz), 'YYYY-MM-DD HH24:MI:SS TZHTZM') => 2023-04-28 01:00:00 +0300
+!alter session set timezone = 'America/Los_Angeles'
+to_varchar(date_trunc('hour', '2024-03-10 03:30:00'::timestamp_ltz), 'YYYY-MM-DD HH24:MI:SS TZHTZM') => 2024-03-10 03:00:00 -0700
+!alter session set timezone = 'America/Sao_Paulo'
+to_varchar(date_trunc('week', '2018-11-07 12:00:00'::timestamp_ltz), 'YYYY-MM-DD HH24:MI:SS TZHTZM') => 2018-11-05 00:00:00 -0200
+!alter session set timezone = 'Australia/Lord_Howe'
+to_varchar(date_trunc('hour', '2024-10-06 02:45:00'::timestamp_ltz), 'YYYY-MM-DD HH24:MI:SS TZHTZM') => 2024-10-06 02:30:00 +1100
+!alter session set timezone = 'America/Havana'
+to_varchar(date_trunc('day', '2024-11-03 00:30:00'::timestamp_ltz), 'YYYY-MM-DD HH24:MI:SS TZHTZM') => 2024-11-03 00:00:00 -0400
+!alter session set timezone = 'America/Havana'
+to_varchar(date_trunc('day', '2024-03-10 12:00:00'::timestamp_ltz), 'YYYY-MM-DD HH24:MI:SS TZHTZM') => 2024-03-10 01:00:00 -0400
+!alter session set timezone = 'America/Asuncion'
+to_varchar(date_trunc('month', '2023-10-01 12:00:00'::timestamp_ltz), 'YYYY-MM-DD HH24:MI:SS TZHTZM') => 2023-10-01 01:00:00 -0300

@@ -54,7 +54,7 @@ References: [DATEADD](https://docs.snowflake.com/en/sql-reference/functions/date
 
 `date_add.rs` in `snowmock-exec`. The planner checks a call, gives its values the types above with casts, rounds the amount as other integer arguments are (`int_args.rs`), and plans a call of `snowmock_date_add` or `snowmock_date_diff`. These know the session's `TIMEZONE` and `WEEK_START` from the statement's `StatementTime`.
 
-`DATEDIFF` keeps a `DATE` as it is and computes in 128 bits, because a day like `9999-12-31` is no timestamp of nanoseconds.
+`DATEDIFF` keeps a `DATE` as it is and computes in 128 bits, because a `DATE` can be further away than a timestamp.
 
 `snowmock-sql` writes an `INTERVAL` as `snowmock_interval(text, unit)`, except in a window's frame. A planner in `interval.rs` reads the text and plans the additions as `DATEADD` does.
 
@@ -62,8 +62,9 @@ A call with constants is computed while the statement is planned, `CURRENT_DATE(
 
 ## Differences
 
-- `LAST_DAY` with a part that isn't a constant fails with `SNOWMOCK-0001`. So does `TIME_SLICE` with a length, part or bound that isn't, a typed `NULL` included. `TIMESTAMP_FROM_PARTS` is `TIMESTAMP_NTZ`: a session can't set another `TIMESTAMP_TYPE_MAPPING` (#814). A `DATE` outside the years 0 to 9999 is written as Snowflake writes it, and a timestamp outside 1677 to 2262 from these functions fails with `SNOWMOCK-0001` (#228).
-- A timestamp more than about 246,000 years from 1970 fails with `SNOWMOCK-0001`, where Snowflake goes on to at least the year 2009999, and so does a `DATE` more than 5.8 million years away. The time between two timestamps fails so if one is outside 1677 to 2262 (#973). `DATEDIFF` takes any `DATE`, such as `9999-12-31`, also beside a timestamp.
+- `LAST_DAY` with a part that isn't a constant fails with `SNOWMOCK-0001`. So does `TIME_SLICE` with a length, part or bound that isn't, a typed `NULL` included. `TIMESTAMP_FROM_PARTS` is `TIMESTAMP_NTZ`: a session can't set another `TIMESTAMP_TYPE_MAPPING` (#814).
+- A timestamp more than about 246,000 years from 1970 fails with `SNOWMOCK-0001`, where Snowflake goes on to at least the year 2009999, and so does a `DATE` more than 5.8 million years away. The time between two timestamps fails so if one is outside 1677 to 2262 (#973); `DATEDIFF` takes them.
+- **A date before year 1 that is computed from constants alone.** `DATEADD(DAY, -1, '0001-01-01'::DATE)::VARCHAR` is `0001-12-31` on Snowflake, which counts the years before Christ there, and `0000-12-31` here. Of a column both write `0000-12-31`, and `YEAR` is 0 in either case (recorded 2026-12-28).
 - In `002150` the expression is shown as the engine names it. Messages about the number of arguments name the function alone, and the place in `001044` is line 0.
 - An `INTERVAL` that isn't added to or subtracted from a date, time or timestamp fails with `SNOWMOCK-0001`, except in a comparison with the difference of two timestamps (#577): in another comparison, `CASE`, `COALESCE` or product, beside another one, in a cast (`'1 hour'::INTERVAL`), and on its own. So does one with two units (`'1-2' YEAR TO MONTH`), and adding more than 100 parts to one value, in one text or in several intervals. A table column can't have the type. The messages of `001003` and `260018` are shorter.
 - A recursive CTE that adds `INTERVAL '1' DAY` to a `DATE` fails too, as the types of its two parts differ; what Snowflake does there isn't recorded.

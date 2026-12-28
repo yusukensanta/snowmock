@@ -41,12 +41,10 @@ use snowmock_sql::{LIST_CELL, OWN_CELL};
 use crate::arith::Fixed;
 use crate::instants::{self, Stamp, is_ltz, is_ntz, ltz_type, ntz_type};
 use crate::ltz::overflow;
-use crate::session_formats::SessionFormats;
-use crate::stamp_cast;
 use crate::typing::IsBytes as _;
 use crate::widths::{self, Rule, Width};
 use crate::{
-    ColumnSpec, assign, cast, iff, literal, ltz, sized, timestamp_scale, timestamp_tz, variant,
+    ColumnSpec, assign, cast, iff, literal, sized, timestamp_scale, timestamp_tz, variant,
 };
 
 /// The name of an `INSERT`'s source beside the columns that it leaves out.
@@ -307,28 +305,6 @@ fn is_null(own: &Expr) -> bool {
     }
 }
 
-/// The constant date that `own` is, written alone or cast to a `DATE`, if the
-/// engine has no timestamp for it.
-fn far_date(own: &Expr) -> Option<String> {
-    let text = match own {
-        Expr::Alias(a) => return far_date(&a.expr),
-        Expr::Cast(c) if *c.field.data_type() == DataType::Date32 => return far_date(&c.expr),
-        Expr::Literal(value, _) => value.try_as_str().flatten()?,
-        _ => return None,
-    };
-    let shape = |(at, b): (usize, u8)| match at {
-        4 | 7 => b == b'-',
-        _ => b.is_ascii_digit(),
-    };
-    if text.len() != 10 || !text.bytes().enumerate().all(shape) {
-        return None;
-    }
-    let day = ScalarValue::from(text).cast_to(&DataType::Date32).ok()?;
-    let day = stamp_cast::nanos(&day.to_array().ok()?, true).ok()?;
-    let fails = matches!(day[..], [Some(at)] if !instants::fits(at));
-    fails.then(|| text.to_string())
-}
-
 /// The type of a string beside a number, unless it is a constant number.
 const TEXT_AS_NUMBER: Fixed = (18, 5);
 
@@ -518,10 +494,7 @@ impl Convert {
     }
 
     /// The cell `own` as a value of `to`.
-    ///
-    /// # Errors
-    /// `SNOWMOCK-0001` for a constant date that is no timestamp in the engine.
-    fn cell(&self, own: Expr, seen: &Seen, to: Type) -> Result<Expr> {
+    fn cell(&self, own: Expr, seen: &Seen, to: Type) -> Expr {
         let plain = |own| Expr::Cast(Cast::new(Box::new(own), to.arrow()));
         let places = |s: u8| lit(i64::from(s));
         let from = match &seen.kind {
@@ -529,11 +502,7 @@ impl Convert {
             // A string.
             _ => None,
         };
-        let stamp = matches!(to, Type::Ntz(_) | Type::Ltz(_) | Type::Tz(_));
-        if stamp && matches!(from, None | Some(Type::Date)) && far_date(&own).is_some() {
-            return Err(ltz::overflow());
-        }
-        Ok(match (from, to) {
+        match (from, to) {
             (Some(Type::Number(_)), Type::Boolean) => match &seen.kind {
                 Kind::Typed(_, Some(digits)) => lit(digits == "1"),
                 _ => plain(own),
@@ -559,7 +528,7 @@ impl Convert {
                 in_utc(to.arrow()).call(vec![own])
             }
             _ => own,
-        })
+        }
     }
 }
 
@@ -790,7 +759,6 @@ pub(crate) fn typed(
     ctx: &SessionContext,
     plan: LogicalPlan,
     inserted: &[ColumnSpec],
-    formats: &SessionFormats,
 ) -> Result<(LogicalPlan, Columns)> {
     let mut columns = Columns::new();
     let mut converted = Vec::new();
@@ -801,7 +769,7 @@ pub(crate) fn typed(
             wrapped(&mut values, &convert, &mut columns)?;
             if own_list {
                 converted.clear();
-                as_text(&mut values, inserted, &convert, formats, &mut converted)?;
+                as_text(&mut values, inserted, &convert, &mut converted)?;
             }
             Ok(Transformed::yes(LogicalPlan::Values(values)))
         }
@@ -853,7 +821,7 @@ fn wrapped(list: &mut Values, convert: &Convert, columns: &mut Columns) -> Resul
                 let own = arguments(cell)?.0.clone();
                 *cell = match (column.to, cells.next()) {
                     (Some(to), Some(seen)) if seen.kind != Kind::Null => {
-                        convert.cell(own, &seen, to)?
+                        convert.cell(own, &seen, to)
                     }
                     _ => own,
                 };
@@ -896,7 +864,6 @@ fn as_text(
     list: &mut Values,
     columns: &[ColumnSpec],
     convert: &Convert,
-    formats: &SessionFormats,
     converted: &mut Vec<Converted>,
 ) -> Result<()> {
     /// The value of a cell that is cast to text, or that a VARIANT takes.
@@ -980,22 +947,13 @@ fn as_text(
                 continue;
             }
             let mut own = std::mem::take(*cell);
-            // The engine's timestamps end in 2262, and a DATE column doesn't
-            // need them, nor does the text of one without a zone.
-            let day = matches!(seen.kind, Kind::Typed(Type::Date, _));
-            // A format of the session could read or write another date.
-            let formatted = formats.reads() || formats.writes();
-            let far = far_date(&own).filter(|_| !formatted);
-            if column.ty == SfType::Date && (day || far.is_some()) {
+            // A DATE for a DATE column needn't be a timestamp in between.
+            if column.ty == SfType::Date && matches!(seen.kind, Kind::Typed(Type::Date, _)) {
                 **cell = Expr::Cast(Cast::new(Box::new(own), DataType::Date32));
                 continue;
             }
-            if let (Some(date), Type::Ntz(_), SfType::Varchar { .. }) = (far, to, column.ty) {
-                **cell = lit(format!("{date} 00:00:00.000"));
-                continue;
-            }
             if same {
-                own = convert.cell(own, seen, to)?;
+                own = convert.cell(own, seen, to);
             }
             **cell = match &through {
                 Some(ty @ DataType::Decimal128(..)) => rounded(own, ty),
