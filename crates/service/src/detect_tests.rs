@@ -603,6 +603,220 @@ fn a_timestamp_has_no_cast_to_a_number_or_bytes() {
     }
 }
 
+/// A CTE that computes with the set operation of one before it can't be planned until that
+/// is converted.
+#[test]
+fn a_cte_computes_with_the_set_operation_of_another() {
+    let s = session();
+    let m = "m as (select '2024-01-01'::date d, '2024-01-01' s, \
+             '2024-01-02 05:00:00'::timestamp_ntz n, '2024-01-02 05:00:00'::timestamp_ltz l)";
+    for (first, second) in [("d", "n"), ("s", "n"), ("d", "l"), ("s", "l")] {
+        let a = format!("a as (select {first} x from m union all select {second} from m)");
+        for sql in [
+            format!("with {m}, {a}, b as (select hour(x) h from a) select h from b order by h"),
+            format!(
+                "with {m}, b as (select hour(x) h from (with {a} select * from a)) \
+                 select h from b order by h"
+            ),
+            // The inner `a` is not the outer one.
+            format!(
+                "with {m}, a as (with {a} select hour(x) h from a) \
+                 select h from a union select h from a order by h"
+            ),
+        ] {
+            assert_eq!(rows(&s, &sql).unwrap(), ["0", "5"], "{sql}");
+        }
+    }
+    // Each level only computes once the one in it is converted.
+    let mut query = "select d x from m union all select n from m".to_string();
+    for _ in 0..8 {
+        query = format!(
+            "select dateadd(hour, 1, x) x from ({query}) where hour(x) >= 0 \
+             union all select l from m"
+        );
+    }
+    let sql = format!("with {m} select count(hour(x)) from ({query})");
+    assert_eq!(rows(&s, &sql).unwrap(), ["10"]);
+}
+
+/// Also where the part that computes with it is its own `ORDER BY`, or a recursive CTE that
+/// it is a part of.
+#[test]
+fn what_computes_with_a_set_operation_can_be_around_it() {
+    let s = session();
+    let m = "m as (select '2024-01-01'::date d, '2024-01-01' s, \
+             '2024-01-02 05:00:00'::timestamp_ntz n, '2024-01-02 05:00:00'::timestamp_ltz l)";
+    let hours = |sql: &str| {
+        let sql = format!("with recursive {m}, {sql}");
+        rows(&s, &sql).unwrap_or_else(|e| panic!("{sql}: {}", e.message))
+    };
+    for (first, second) in [("d", "n"), ("s", "n"), ("d", "l"), ("s", "l")] {
+        let u = format!("select {first} x from m union all select {second} from m");
+        let sql = format!(
+            "o as (select * from ({u} order by hour(x) desc limit 1)) select hour(x) from o"
+        );
+        assert_eq!(hours(&sql), ["5"]);
+        let anchor = format!("select {first} x, 0 i from m union all select {second}, 1 from m");
+        for sql in [
+            format!(
+                "r as ({anchor} union all select dateadd(hour, 1, x), i + 1 from r where i < 2) \
+                 select hour(x) from r order by x"
+            ),
+            format!(
+                "r as (({anchor}) union all select dateadd(hour, 1, x), i + 1 from r \
+                 where i < 2 and hour(x) < 9) select hour(x) from r order by x"
+            ),
+        ] {
+            assert_eq!(hours(&sql), ["0", "1", "2", "5", "6"], "{sql}");
+        }
+        for sql in [
+            format!(
+                "r as (select 0 i, hour(x) h from ({u}) union all select i + 1, h from r \
+                 where i < 1) select h from r where i = 1 order by h"
+            ),
+            format!(
+                "r as (select 0 i, 0 h union all select i + 1, hour(x) from r, ({u}) q \
+                 where i < 1) select h from r where i = 1 order by h"
+            ),
+        ] {
+            assert_eq!(hours(&sql), ["0", "5"], "{sql}");
+        }
+    }
+    // By name, with a branch that hasn't the column, and one that doesn't write it.
+    for (second, third) in [("d", "n"), ("s", "n"), ("d", "l"), ("s", "l")] {
+        for first in ["select 1 y from m", "select * from (select 1 y from m)"] {
+            let sql = format!(
+                "o as ({first} union all by name select {second} x from m \
+                 union all by name select {third} x from m) \
+                 select hour(x), y from o order by 1 nulls last"
+            );
+            assert_eq!(hours(&sql), ["0|NULL", "5|NULL", "NULL|1"], "{sql}");
+        }
+        let sql = format!(
+            "o as (select * from (select {second} x from m) union by name \
+             select {second} x, 1 y from m union by name select {third} x from m) \
+             select hour(x), y from o order by 1, 2"
+        );
+        assert_eq!(hours(&sql), ["0|1", "0|NULL", "5|NULL"], "{sql}");
+    }
+    // After an untyped `NULL`.
+    for (second, third) in [("d", "n"), ("s", "n"), ("d", "l"), ("s", "l"), ("n", "l")] {
+        let sql = format!(
+            "o as (select null x union all select {second} from m union all select {third} from m) \
+             select count(hour(x)), max(hour(x)) from o"
+        );
+        assert_eq!(hours(&sql), ["2|5"], "{sql}");
+    }
+    // More than 64 set operations.
+    let many: Vec<_> = (0..70)
+        .map(|k| format!("a{k} as (select d x from m union all select n from m)"))
+        .collect();
+    let sql = format!("{} select max(hour(x)) from a69", many.join(", "));
+    assert_eq!(hours(&sql), ["5"]);
+}
+
+/// The columns that only later branches of a `UNION BY NAME` have stay in their order, and
+/// each is converted for itself.
+#[test]
+fn a_union_by_name_keeps_the_order_of_its_columns() {
+    let s = session();
+    let m = "with m as (select '2024-01-01'::date d, '5' s, \
+             '2024-01-02 05:00:00'::timestamp_ntz n, '2024-01-02 05:00:00'::timestamp_ltz l)";
+    let by_name = "union all by name";
+    for (sql, want) in [
+        (
+            format!(
+                "{m} select * from (select 1 y {by_name} select s p, d a from m \
+                 {by_name} select s p, n a from m) order by a nulls first"
+            ),
+            vec![
+                "1|NULL|NULL",
+                "NULL|5|TimestampNtz(1704067200000000000)",
+                "NULL|5|TimestampNtz(1704171600000000000)",
+            ],
+        ),
+        (
+            format!(
+                "{m} select y, p, hour(a), hour(b), hour(c) from (select 1 y \
+                 {by_name} select d b, s p, d a from m {by_name} select n b, s p, l a from m \
+                 {by_name} select d c from m {by_name} select n c from m) order by 1, 2, 3, 5"
+            ),
+            vec![
+                "1|NULL|NULL|NULL|NULL",
+                "NULL|5|0|0|NULL",
+                "NULL|5|5|5|NULL",
+                "NULL|NULL|NULL|NULL|0",
+                "NULL|NULL|NULL|NULL|5",
+            ],
+        ),
+        (
+            format!(
+                "{m} select hour(x) from ((select 1 y {by_name} select d x from m) \
+                 {by_name} select n x from m) order by 1"
+            ),
+            vec!["0", "5", "NULL"],
+        ),
+    ] {
+        assert_eq!(rows(&s, &sql).unwrap(), want, "{sql}");
+    }
+}
+
+/// Recorded 2026-12-28: a `UNION BY NAME` in parentheses keeps the columns that only its
+/// later branches have, at any level.
+#[test]
+fn a_union_by_name_in_another_keeps_its_columns() {
+    let s = session();
+    rows(&s, "alter session set timezone = 'America/Los_Angeles'").unwrap();
+    let m = "with m as (select '2024-01-01'::date d, '5' s, \
+             '2024-01-02 05:00:00'::timestamp_ntz n, '2024-01-02 05:00:00'::timestamp_ltz l)";
+    let two = "(select 1 y union all by name select s p, d a from m) \
+               union all by name select n b, s p, l a from m";
+    let three = "((select 1 y union by name select s p, d a from m) \
+                 union all by name select d b from m) union by name select n b, s q, n a from m";
+    for (names, union, want) in [
+        (
+            "y, p, a::varchar, b::varchar",
+            two,
+            vec![
+                "1|NULL|NULL|NULL",
+                "NULL|5|2024-01-01 00:00:00.000 -0800|NULL",
+                "NULL|5|2024-01-02 05:00:00.000 -0800|2024-01-02 05:00:00.000",
+            ],
+        ),
+        (
+            "y, p, a::varchar, b::varchar, q",
+            three,
+            vec![
+                "1|NULL|NULL|NULL|NULL",
+                "NULL|5|2024-01-01 00:00:00.000|NULL|NULL",
+                "NULL|NULL|2024-01-02 05:00:00.000|2024-01-02 05:00:00.000|5",
+                "NULL|NULL|NULL|2024-01-01 00:00:00.000|NULL",
+            ],
+        ),
+    ] {
+        let sql = format!("{m} select {names} from ({union}) order by 1, 2, 3, 4");
+        assert_eq!(rows(&s, &sql).unwrap(), want, "{sql}");
+        // In this order, with each of them.
+        let count = names.split(", ").count();
+        let sql = format!("{m} select * from ({union})");
+        for row in rows(&s, &sql).unwrap() {
+            assert_eq!(row.split('|').count(), count, "{sql}: {row}");
+        }
+    }
+}
+
+/// The error is that of the statement as far as it could be converted.
+#[test]
+fn a_set_operation_that_is_converted_reports_what_is_left() {
+    let s = session();
+    let from = "from (select '2024-01-01'::date x union all select '2024-01-02'::timestamp_ntz)";
+    let error = rows(&s, &format!("select hour(x), date_part(foo, x) {from}")).unwrap_err();
+    assert!(!error.message.contains("hour"), "{}", error.message);
+    let sql = "with a as (select '2024-01-01'::timestamp_ntz x \
+               union all select '2024-01-02'::timestamp_tz) select hour(x) from a";
+    assert_eq!(rows(&s, sql).unwrap_err().code, "001790");
+}
+
 /// The type of one `UNION` can depend on that of another in it, which is a `DATE` until
 /// its first branch is converted.
 #[test]

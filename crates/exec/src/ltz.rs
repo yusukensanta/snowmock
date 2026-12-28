@@ -1174,7 +1174,7 @@ pub(crate) fn settle_texts(plan: LogicalPlan) -> Result<LogicalPlan> {
                 };
                 let mut value = value.clone();
                 let ty = value.type_of(&schema)?;
-                if is_below(&ty, to) {
+                if is_below(&ty, to) || is_branch(f) && ty.is_null() {
                     cast_to(&mut value, to.clone());
                     if is_branch(f) && Stamp::of(&ty).is_none() {
                         value = widths::tag(&tag, value, Some(without_digits(to)));

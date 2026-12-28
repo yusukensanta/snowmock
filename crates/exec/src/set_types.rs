@@ -3,7 +3,7 @@
 //! branch's type, so the branch is converted in the statement's text
 //! ([`snowmock_sql::wrap_first_branches`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::session_state::SessionState;
@@ -13,7 +13,7 @@ use snowmock_core::SfError;
 use snowmock_sql::{BranchColumn, set_operation_queries, wrap_first_branches};
 
 use crate::tz_sets::{self, Mistyped};
-use crate::{order_by_all, recursive_retry, variant};
+use crate::{engine_error, order_by_all, recursive_retry, variant};
 
 /// The engine's own plan of `sql`.
 pub(crate) async fn parsed(
@@ -43,6 +43,8 @@ pub(crate) struct SetTypes<'a> {
     /// The columns that are converted, by the number of the chain; `None` while
     /// the text is the statement's own.
     columns: Option<BTreeMap<usize, Vec<BranchColumn>>>,
+    /// The set operations that say nothing when they are planned alone.
+    settled: HashSet<String>,
 }
 
 impl<'a> SetTypes<'a> {
@@ -51,12 +53,14 @@ impl<'a> SetTypes<'a> {
             sql,
             text: sql.to_string(),
             columns: None,
+            settled: HashSet::new(),
         }
     }
 
-    /// Whether the text is still the statement's own.
-    pub(crate) fn untouched(&self) -> bool {
-        self.columns.is_none()
+    /// Whether a column of the text is converted.
+    fn converts(&self) -> bool {
+        let mut columns = self.columns.iter().flat_map(BTreeMap::values).flatten();
+        columns.any(|column| column.call.is_some())
     }
 
     /// Changes the text for the chains of `found`: the first time it only marks
@@ -75,13 +79,14 @@ impl<'a> SetTypes<'a> {
         let all = self.columns.get_or_insert_default();
         for (number, columns) in found {
             let Some(number) = number else { continue };
-            let known = all.entry(number).or_insert_with(|| {
-                let unconverted = |c: &BranchColumn| BranchColumn {
-                    name: c.name.clone(),
-                    call: None,
-                };
-                columns.iter().map(unconverted).collect()
+            let known = all.entry(number).or_default();
+            // More branches of a `UNION BY NAME` can have more columns, which come last.
+            let more = columns.iter().skip(known.len()).map(|c| BranchColumn {
+                name: c.name.clone(),
+                call: None,
+                missing: c.missing,
             });
+            known.extend(more.collect::<Vec<_>>());
             for (known, column) in known.iter_mut().zip(columns) {
                 let rank = column.call.as_deref().map(tz_sets::rank);
                 if known.call.is_none() && rank.is_some() && rank == highest {
@@ -99,17 +104,48 @@ impl<'a> SetTypes<'a> {
     }
 
     /// What reads a set operation can fail for the type of its first branch
-    /// before there is a plan to see that in, so each is planned alone. Whether
-    /// there is a new text to plan.
-    pub(crate) async fn after_error(&mut self, ctx: &SessionContext) -> bool {
-        let queries = wrap_first_branches(self.sql, &BTreeMap::new())
+    /// before there is a plan to see that in, so each is planned alone, as far as it
+    /// is converted. Whether there is a new text to plan, which each time converts one
+    /// more. `reported` is the error to give if there is none in the end: that of the
+    /// statement as it was written, or the last one with a branch converted.
+    pub(crate) async fn after_error(
+        &mut self,
+        ctx: &SessionContext,
+        error: SfError,
+        reported: &mut Option<SfError>,
+    ) -> bool {
+        // An unknown column, table or function.
+        let unknown = ["000904", "002003", "002139"].contains(&error.code.as_str());
+        if reported.is_none() || self.converts() {
+            *reported = Some(error);
+        }
+        if unknown {
+            return false;
+        }
+        let known = self.columns.clone().unwrap_or_default();
+        let queries = wrap_first_branches(self.sql, &known)
             .map(|marked| set_operation_queries(&marked))
             .unwrap_or_default();
         let mut found = Vec::new();
         for query in queries {
+            if self.settled.contains(&query) {
+                continue;
+            }
             // One that can't be planned alone says nothing.
-            if let Ok((_, plan)) = parsed(ctx, &query).await {
-                found.extend(tz_sets::mistyped(&plan).unwrap_or_default());
+            let columns = match parsed(ctx, &query).await {
+                Ok((_, plan)) => tz_sets::mistyped(&plan),
+                Err(_) => Ok(Vec::new()),
+            };
+            match columns {
+                Ok(columns) if columns.is_empty() => {
+                    self.settled.insert(query);
+                }
+                Ok(columns) => found.extend(columns),
+                // Snowflake refuses the set operation itself.
+                Err(error) => {
+                    *reported = Some(engine_error(&error));
+                    return false;
+                }
             }
         }
         !found.is_empty() && self.convert(found)

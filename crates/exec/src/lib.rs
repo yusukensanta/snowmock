@@ -1429,12 +1429,12 @@ async fn plan(
             continue;
         }
         if let Err(error) = &parsed
-            && retyped.untouched()
+            && marked.is_none()
+            && retyped
+                .after_error(ctx, engine_error(error), &mut failed)
+                .await
         {
-            failed = Some(engine_error(error));
-            if retyped.after_error(ctx).await {
-                continue;
-            }
+            continue;
         }
         let (state, plan) =
             parsed.map_err(|e| failed.take().unwrap_or_else(|| engine_error(&e)))?;
