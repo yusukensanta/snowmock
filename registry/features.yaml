@@ -254,9 +254,9 @@
 - { id: 'fn.application_specification_status_history', kind: function, name: 'APPLICATION_SPECIFICATION_STATUS_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/application_specification_status_history', level: L0, crate: null }
 - { id: 'fn.approx_count_distinct', kind: function, name: 'APPROX_COUNT_DISTINCT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/approx_count_distinct', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
 - { id: 'fn.approx_percentile', kind: function, name: 'APPROX_PERCENTILE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/approx_percentile', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
-- { id: 'fn.approx_percentile_accumulate', kind: function, name: 'APPROX_PERCENTILE_ACCUMULATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/approx_percentile_accumulate', level: L0, crate: null }
-- { id: 'fn.approx_percentile_combine', kind: function, name: 'APPROX_PERCENTILE_COMBINE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/approx_percentile_combine', level: L0, crate: null }
-- { id: 'fn.approx_percentile_estimate', kind: function, name: 'APPROX_PERCENTILE_ESTIMATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/approx_percentile_estimate', level: L0, crate: null }
+- { id: 'fn.approx_percentile_accumulate', kind: function, name: 'APPROX_PERCENTILE_ACCUMULATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/approx_percentile_accumulate', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
+- { id: 'fn.approx_percentile_combine', kind: function, name: 'APPROX_PERCENTILE_COMBINE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/approx_percentile_combine', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
+- { id: 'fn.approx_percentile_estimate', kind: function, name: 'APPROX_PERCENTILE_ESTIMATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/approx_percentile_estimate', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
 - { id: 'fn.approx_top_k', kind: function, name: 'APPROX_TOP_K', docs: 'https://docs.snowflake.com/en/sql-reference/functions/approx_top_k', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
 - { id: 'fn.approx_top_k_accumulate', kind: function, name: 'APPROX_TOP_K_ACCUMULATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/approx_top_k_accumulate', level: L0, crate: null }
 - { id: 'fn.approx_top_k_combine', kind: function, name: 'APPROX_TOP_K_COMBINE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/approx_top_k_combine', level: L0, crate: null }
@@ -338,8 +338,8 @@
 - { id: 'fn.bitmap_absolute_position', kind: function, name: 'BITMAP_ABSOLUTE_POSITION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitmap_absolute_position', level: L0, crate: null }
 - { id: 'fn.bitmap_and', kind: function, name: 'BITMAP_AND', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitmap_and', level: L0, crate: null }
 - { id: 'fn.bitmap_and_agg', kind: function, name: 'BITMAP_AND_AGG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitmap_and_agg', level: L0, crate: null }
-- { id: 'fn.bitmap_bit_position', kind: function, name: 'BITMAP_BIT_POSITION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitmap_bit_position', level: L0, crate: null }
-- { id: 'fn.bitmap_bucket_number', kind: function, name: 'BITMAP_BUCKET_NUMBER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitmap_bucket_number', level: L0, crate: null }
+- { id: 'fn.bitmap_bit_position', kind: function, name: 'BITMAP_BIT_POSITION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitmap_bit_position', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
+- { id: 'fn.bitmap_bucket_number', kind: function, name: 'BITMAP_BUCKET_NUMBER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitmap_bucket_number', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.bitmap_construct_agg', kind: function, name: 'BITMAP_CONSTRUCT_AGG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitmap_construct_agg', level: L0, crate: null }
 - { id: 'fn.bitmap_count', kind: function, name: 'BITMAP_COUNT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitmap_count', level: L0, crate: null }
 - { id: 'fn.bitmap_or', kind: function, name: 'BITMAP_OR', docs: 'https://docs.snowflake.com/en/sql-reference/functions/bitmap_or', level: L0, crate: null }
@@ -850,7 +850,7 @@
 - { id: 'fn.get_stage_location', kind: function, name: 'GET_STAGE_LOCATION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/get_stage_location', level: L0, crate: null }
 - { id: 'fn.get_table_version_refs', kind: function, name: 'GET_TABLE_VERSION_REFS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/get_table_version_refs', level: L0, crate: null }
 - { id: 'fn.get_table_versions', kind: function, name: 'GET_TABLE_VERSIONS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/get_table_versions', level: L0, crate: null }
-- { id: 'fn.getbit', kind: function, name: 'GETBIT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/getbit', level: L0, crate: null }
+- { id: 'fn.getbit', kind: function, name: 'GETBIT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/getbit', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.getdate', kind: function, name: 'GETDATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/getdate', level: L2, crate: snowmock-exec, internals_note: docs/internals/parameters.md }
 - { id: 'fn.getvariable', kind: function, name: 'GETVARIABLE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/getvariable', level: L2, crate: snowmock-service, internals_note: docs/internals/sessions.md }
 - { id: 'fn.greatest', kind: function, name: 'GREATEST', docs: 'https://docs.snowflake.com/en/sql-reference/functions/greatest', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
@@ -1080,8 +1080,8 @@
 - { id: 'fn.regr_sxx', kind: function, name: 'REGR_SXX', docs: 'https://docs.snowflake.com/en/sql-reference/functions/regr_sxx', level: L0, measured: same, crate: null }
 - { id: 'fn.regr_sxy', kind: function, name: 'REGR_SXY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/regr_sxy', level: L0, measured: same, crate: null }
 - { id: 'fn.regr_syy', kind: function, name: 'REGR_SYY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/regr_syy', level: L0, measured: same, crate: null }
-- { id: 'fn.regr_valx', kind: function, name: 'REGR_VALX', docs: 'https://docs.snowflake.com/en/sql-reference/functions/regr_valx', level: L0, crate: null }
-- { id: 'fn.regr_valy', kind: function, name: 'REGR_VALY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/regr_valy', level: L0, crate: null }
+- { id: 'fn.regr_valx', kind: function, name: 'REGR_VALX', docs: 'https://docs.snowflake.com/en/sql-reference/functions/regr_valx', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
+- { id: 'fn.regr_valy', kind: function, name: 'REGR_VALY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/regr_valy', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.repeat', kind: function, name: 'REPEAT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/repeat', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.replace', kind: function, name: 'REPLACE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/replace', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.replication_group_dangling_references', kind: function, name: 'REPLICATION_GROUP_DANGLING_REFERENCES', docs: 'https://docs.snowflake.com/en/sql-reference/functions/replication_group_dangling_references', level: L0, crate: null }

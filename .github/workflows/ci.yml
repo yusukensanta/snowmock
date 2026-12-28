@@ -141,7 +141,7 @@ jobs:
           df -h /
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2
         with: { cache-save-if: "${{ github.ref == 'refs/heads/main' }}" }
-      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2
         with: { tool: cargo-nextest }
       # --profile picks nextest's ci profile; --cargo-profile Cargo's (no
       # debug info: much less to compile, link and cache).
@@ -182,7 +182,7 @@ jobs:
       # on demand, so it broke whenever rust-toolchain.toml moved.
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2
         with: { cache: false }
-      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2
         with: { tool: cargo-deny }
       - run: cargo deny check
 

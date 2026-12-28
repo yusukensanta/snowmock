@@ -253,3 +253,85 @@ fn variant_arguments_are_read_as_numbers() {
         ),
     ]);
 }
+
+/// Recorded on Snowflake 2026-12-28 (#1199).
+#[test]
+fn percentile_states() {
+    let dups = "(select column1 c from values (3), (1), (3), (2.5))";
+    let state = |pairs: &str| format!("{{\"state\":[{pairs}],\"type\":\"tdigest\",\"version\":1}}");
+    let ordered = state(
+        "1.000000000000000e+00,1.000000000000000e+00,2.500000000000000e+00,1.000000000000000e+00,\
+         3.000000000000000e+00,1.000000000000000e+00,3.000000000000000e+00,1.000000000000000e+00",
+    );
+    let empty = state("");
+    check(&[
+        (
+            &format!("select to_json(approx_percentile_accumulate(c)) from {dups}"),
+            &ordered,
+        ),
+        (
+            "select to_json(approx_percentile_accumulate(i)) from a where false",
+            &empty,
+        ),
+        (
+            "select approx_percentile_estimate(approx_percentile_accumulate(column1), 0.5) \
+             from values (100.00), (200.00), (300.00), (null)",
+            "200",
+        ),
+        (
+            "select approx_percentile_estimate(approx_percentile_accumulate(i), 0.5), \
+             approx_percentile_estimate(null, 0.5) from a where false",
+            "NULL, NULL",
+        ),
+        (
+            "select approx_percentile_estimate(approx_percentile_accumulate(column1), 0.5) \
+             from values (null::int)",
+            "NULL",
+        ),
+        (
+            "select approx_percentile_estimate(approx_percentile_combine(s), 0.25) from \
+             (select column1 g, approx_percentile_accumulate(column2) s from \
+             values (1, 30), (1, 10), (2, 20), (2, 10) group by column1)",
+            "10",
+        ),
+        (
+            "select approx_percentile_estimate(parse_json('{\"state\":[20,1,10,1]}'), 0.5)",
+            "15",
+        ),
+        (
+            "select approx_percentile_estimate(parse_json('{\"state\":[10,3,20,1]}'), 0.5)",
+            "ERR SNOWMOCK-0001",
+        ),
+        (
+            "select approx_percentile_estimate(object_construct('a', 1), 0.5)",
+            "ERR 100050",
+        ),
+        (
+            "select approx_percentile_combine(object_construct('a', 1))",
+            "ERR 100050",
+        ),
+        ("select approx_percentile_estimate(1, 0.5)", "ERR 001044"),
+        ("select to_json(approx_percentile_combine(null))", &empty),
+        (
+            "select approx_percentile_estimate(parse_json('null'), 0.5)",
+            "NULL",
+        ),
+        (
+            "select to_json(approx_percentile_combine(parse_json('null')))",
+            &empty,
+        ),
+        (
+            "select count(*) from (select * from (select g, i from a) pivot \
+             (approx_percentile_accumulate(i) for g in (1, 2)))",
+            "1",
+        ),
+        (
+            "select approx_percentile_estimate(approx_percentile_accumulate(i), 1.5) from a",
+            "ERR 001046",
+        ),
+        (
+            "select approx_percentile_estimate(approx_percentile_accumulate(i), i) from a group by i",
+            "ERR 001015",
+        ),
+    ]);
+}

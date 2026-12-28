@@ -874,9 +874,9 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`APPROXIMATE_SIMILARITY`](https://docs.snowflake.com/en/sql-reference/functions/approximate_similarity) | Not supported |
 | [`APPROX_COUNT_DISTINCT`](https://docs.snowflake.com/en/sql-reference/functions/approx_count_distinct) | Emulated |
 | [`APPROX_PERCENTILE`](https://docs.snowflake.com/en/sql-reference/functions/approx_percentile) | Emulated |
-| [`APPROX_PERCENTILE_ACCUMULATE`](https://docs.snowflake.com/en/sql-reference/functions/approx_percentile_accumulate) | Not supported |
-| [`APPROX_PERCENTILE_COMBINE`](https://docs.snowflake.com/en/sql-reference/functions/approx_percentile_combine) | Not supported |
-| [`APPROX_PERCENTILE_ESTIMATE`](https://docs.snowflake.com/en/sql-reference/functions/approx_percentile_estimate) | Not supported |
+| [`APPROX_PERCENTILE_ACCUMULATE`](https://docs.snowflake.com/en/sql-reference/functions/approx_percentile_accumulate) | Emulated |
+| [`APPROX_PERCENTILE_COMBINE`](https://docs.snowflake.com/en/sql-reference/functions/approx_percentile_combine) | Emulated |
+| [`APPROX_PERCENTILE_ESTIMATE`](https://docs.snowflake.com/en/sql-reference/functions/approx_percentile_estimate) | Emulated |
 | [`APPROX_QUANTILE_20 (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_approx_quantile_20) | Not supported |
 | [`APPROX_QUANTILE_25 (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_approx_quantile_25) | Not supported |
 | [`APPROX_QUANTILE_40 (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_approx_quantile_40) | Not supported |
@@ -962,8 +962,8 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`BITMAP_ABSOLUTE_POSITION`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_absolute_position) | Not supported |
 | [`BITMAP_AND`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_and) | Not supported |
 | [`BITMAP_AND_AGG`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_and_agg) | Not supported |
-| [`BITMAP_BIT_POSITION`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_bit_position) | Not supported |
-| [`BITMAP_BUCKET_NUMBER`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_bucket_number) | Not supported |
+| [`BITMAP_BIT_POSITION`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_bit_position) | Emulated |
+| [`BITMAP_BUCKET_NUMBER`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_bucket_number) | Emulated |
 | [`BITMAP_CONSTRUCT_AGG`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_construct_agg) | Not supported |
 | [`BITMAP_COUNT`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_count) | Not supported |
 | [`BITMAP_OR`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_or) | Not supported |
@@ -1167,7 +1167,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`GENERATOR`](https://docs.snowflake.com/en/sql-reference/functions/generator) | Emulated |
 | [`GEOMETRIC_MEAN (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_geometric_mean) | Not supported |
 | [`GET`](https://docs.snowflake.com/en/sql-reference/functions/get) | Emulated |
-| [`GETBIT`](https://docs.snowflake.com/en/sql-reference/functions/getbit) | Not supported |
+| [`GETBIT`](https://docs.snowflake.com/en/sql-reference/functions/getbit) | Emulated |
 | [`GETDATE`](https://docs.snowflake.com/en/sql-reference/functions/getdate) | Emulated |
 | [`GETVARIABLE`](https://docs.snowflake.com/en/sql-reference/functions/getvariable) | Emulated |
 | [`GET_ABSOLUTE_PATH`](https://docs.snowflake.com/en/sql-reference/functions/get_absolute_path) | Not supported |
@@ -1608,8 +1608,8 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`REGR_SXX`](https://docs.snowflake.com/en/sql-reference/functions/regr_sxx) | Works |
 | [`REGR_SXY`](https://docs.snowflake.com/en/sql-reference/functions/regr_sxy) | Works |
 | [`REGR_SYY`](https://docs.snowflake.com/en/sql-reference/functions/regr_syy) | Works |
-| [`REGR_VALX`](https://docs.snowflake.com/en/sql-reference/functions/regr_valx) | Not supported |
-| [`REGR_VALY`](https://docs.snowflake.com/en/sql-reference/functions/regr_valy) | Not supported |
+| [`REGR_VALX`](https://docs.snowflake.com/en/sql-reference/functions/regr_valx) | Emulated |
+| [`REGR_VALY`](https://docs.snowflake.com/en/sql-reference/functions/regr_valy) | Emulated |
 | [`REPEAT`](https://docs.snowflake.com/en/sql-reference/functions/repeat) | Emulated |
 | [`REPLACE`](https://docs.snowflake.com/en/sql-reference/functions/replace) | Emulated |
 | [`REPLICATION_GROUP_DANGLING_REFERENCES`](https://docs.snowflake.com/en/sql-reference/functions/replication_group_dangling_references) | Not supported |

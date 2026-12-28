@@ -135,6 +135,9 @@ const TEXT: &[(&str, &[usize])] = &[
     ("bitnot", &[]),
     ("bitshiftleft", &[]),
     ("bitshiftright", &[]),
+    ("getbit", &[]),
+    ("bitmap_bucket_number", &[]),
+    ("bitmap_bit_position", &[]),
     ("width_bucket", &[]),
     ("btrim", &[]),
     ("character_length", &[]),
@@ -251,6 +254,10 @@ const FLOAT: &[&str] = &[
 
 /// How the function `name` reads its argument at `place`.
 fn reads(name: &str, place: usize) -> Option<As> {
+    // One argument is a number; of the other only whether it is NULL counts.
+    if let "regr_valx" | "regr_valy" = name {
+        return (place == usize::from(name == "regr_valx")).then_some(As::Float);
+    }
     if FLOAT.contains(&name) {
         return Some(As::Float);
     }
@@ -314,9 +321,21 @@ impl ScalarUDFImpl for Ordered {
 fn aggregate_reads(name: &str) -> Option<As> {
     match name {
         "median" | "percentile_cont" => Some(As::Ordered),
-        "sum" | "avg" | "stddev" | "stddev_pop" | "stddev_samp" | "var" | "var_pop"
-        | "var_samp" | "corr" | "covar_pop" | "covar_samp" | "skew" | "kurtosis"
-        | "approx_percentile" => Some(As::Float),
+        "sum"
+        | "avg"
+        | "stddev"
+        | "stddev_pop"
+        | "stddev_samp"
+        | "var"
+        | "var_pop"
+        | "var_samp"
+        | "corr"
+        | "covar_pop"
+        | "covar_samp"
+        | "skew"
+        | "kurtosis"
+        | "approx_percentile"
+        | "approx_percentile_accumulate" => Some(As::Float),
         "string_agg" | "listagg" | "bitand_agg" | "bitor_agg" | "bitxor_agg" => Some(As::Text),
         _ => None,
     }

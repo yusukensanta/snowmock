@@ -1007,7 +1007,7 @@ fn approximate(op: Op, l: (i128, u8), r: (i128, u8)) -> f64 {
 }
 
 /// `v` as C's `%g` writes it (`1e+39`), as Snowflake's messages show values.
-fn general(v: f64) -> String {
+pub(crate) fn general(v: f64) -> String {
     let text = format!("{v:.5e}");
     let Some((mantissa, exponent)) = text.split_once('e') else {
         return text;
