@@ -21,7 +21,7 @@ const TYPES: [&str; 9] = [
     "variant",
 ];
 
-const LITERALS: [&str; 22] = [
+const LITERALS: [&str; 26] = [
     "NULL",
     "''",
     "'abc'",
@@ -46,6 +46,11 @@ const LITERALS: [&str; 22] = [
     "9999999.999",
     "99999999999999999999999999999999999999",
     "123456789012345678901234567890123456789",
+    // Below 1, which the compiler casts, and such casts as a user writes them.
+    "0.5",
+    "-.05",
+    "0.5::decimal(2,1)",
+    "0.55::decimal(2,1)",
 ];
 
 struct Session {

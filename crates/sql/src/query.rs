@@ -3343,24 +3343,41 @@ fn constant(e: &Expr) -> Option<Constant<'_>> {
         let digits = plain_number(inner)?;
         return Some(Constant::Number { digits, negative });
     }
+    let number = |digits| Constant::Number {
+        digits,
+        negative: false,
+    };
     let Expr::Value(v) = e else {
-        return None;
+        return plain_number(e).map(number);
     };
     match &v.value {
         V::Null => Some(Constant::Null),
         V::Boolean(b) => Some(Constant::Boolean(*b)),
         V::SingleQuotedString(text) => Some(Constant::Text(text)),
         V::DollarQuotedString(text) => Some(Constant::Text(&text.value)),
-        V::Number(..) => plain_number(e).map(|digits| Constant::Number {
-            digits,
-            negative: false,
-        }),
+        V::Number(..) => plain_number(e).map(number),
         _ => None,
     }
 }
 
 /// The digits of `e`, if it is a number without an exponent.
 fn plain_number(e: &Expr) -> Option<&str> {
+    // The compiler casts a number below 1 to the decimal type of its digits,
+    // which changes nothing in its value. No other cast is a constant.
+    if let Expr::Cast {
+        kind: CastKind::Cast,
+        expr,
+        data_type: DataType::Decimal(ExactNumberInfo::PrecisionAndScale(p, s)),
+        format: None,
+        ..
+    } = e
+    {
+        let digits = plain_number(expr)?;
+        let places = digits.strip_prefix("0.")?.len();
+        let own = u64::try_from(places).is_ok_and(|places| *p == places + 1)
+            && i64::try_from(places).is_ok_and(|places| *s == places);
+        return own.then_some(digits);
+    }
     let Expr::Value(v) = e else {
         return None;
     };
@@ -3961,6 +3978,8 @@ impl SqlQuery {
             return None;
         }
         let rows = values.rows.iter();
+        // The constant may be in the function of [`wrap_cells`].
+        let constant = |cell| constant(cell_value(cell));
         rows.map(|row| row.iter().map(constant).collect()).collect()
     }
 
