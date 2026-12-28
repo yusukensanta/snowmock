@@ -127,6 +127,7 @@ pub async fn serve(
     addr: SocketAddr,
     data_dir: Option<&std::path::Path>,
     wait: Duration,
+    max_staged_file_size: u64,
 ) -> anyhow::Result<()> {
     let storage = match data_dir {
         Some(dir) => {
@@ -134,11 +135,10 @@ pub async fn serve(
         }
         None => snowmock_storage::PartitionStore::in_memory(),
     };
-    let service = Arc::new(Service::with_storage(
-        Arc::new(SystemClock),
-        open_catalog(data_dir)?,
-        storage,
-    ));
+    let service = Arc::new(
+        Service::with_storage(Arc::new(SystemClock), open_catalog(data_dir)?, storage)
+            .with_max_staged_file_size(max_staged_file_size),
+    );
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(address = %listener.local_addr()?, version = VERSION, "snowmock listening");
     let open = Open::default();

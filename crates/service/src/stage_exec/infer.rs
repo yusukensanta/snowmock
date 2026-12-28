@@ -26,6 +26,7 @@ pub(super) fn text_columns(
     format: &FileFormat,
     stage: &Stage,
     mut files: Vec<(Selected, Vec<u8>)>,
+    limit: u64,
 ) -> SfResult<Output> {
     let count = files.len();
     let mut found: Vec<Found<'_>> = Vec::new();
@@ -38,7 +39,7 @@ pub(super) fn text_columns(
         let bytes = std::mem::take(bytes);
         let columns = match format {
             FileFormat::Csv(csv) => {
-                let text = load::text(path, bytes, csv.compression)?;
+                let text = load::text(path, bytes, csv.compression, limit)?;
                 let columns = infer::csv(&text, csv)?;
                 let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
                 // A header alone or an empty file has no columns to differ.
@@ -53,7 +54,7 @@ pub(super) fn text_columns(
                 columns
             }
             FileFormat::Json(json) => {
-                infer::json(&load::text(path, bytes, json.compression)?, *json)?
+                infer::json(&load::text(path, bytes, json.compression, limit)?, *json)?
             }
             FileFormat::Parquet(_) => return Err(SfError::internal("Parquet as text")),
         };

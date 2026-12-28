@@ -68,23 +68,14 @@ fn nanos(stored: &ArrayRef, ltz: bool) -> Result<Option<Nanos<'_>>> {
             Ok(Some(Box::new(instants::of_engine(stored)?.map(Ok))))
         }
         ty if *ty == wide => {
-            let known = stored
-                .as_fixed_size_binary()
-                .iter()
-                .map(|bytes| match bytes {
-                    Some(bytes) if !matches!(bytes.get(16..), Some([] | [0])) => {
-                        Err(DataFusionError::External(Box::new(SfError::not_supported(
-                            "a timestamp in the format of a later version",
-                        ))))
-                    }
-                    _ => Ok(()),
-                });
-            let values = instants::values(stored)?;
-            Ok(Some(Box::new(
-                known
-                    .zip(values)
-                    .map(|(known, value)| known.map(|()| value)),
-            )))
+            let known = |bytes: &[u8]| matches!(bytes.get(16..), Some([] | [0]));
+            let mut bytes = stored.as_fixed_size_binary().iter().flatten();
+            if !bytes.all(known) {
+                return Err(DataFusionError::External(Box::new(SfError::not_supported(
+                    "a timestamp in the format of a later version",
+                ))));
+            }
+            Ok(Some(Box::new(instants::values(stored)?.map(Ok))))
         }
         _ => Ok(None),
     }

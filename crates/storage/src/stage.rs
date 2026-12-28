@@ -56,6 +56,10 @@ pub struct StagedFile {
     pub digest: Option<String>,
 }
 
+/// How many bytes a compressed staged file may have when decompressed, unless
+/// the server is told otherwise: far above what a test loads.
+pub const MAX_DECOMPRESSED: u64 = 1 << 30;
+
 /// Staged files in an object store.
 #[derive(Debug, Clone)]
 pub struct StageStore {
@@ -63,6 +67,8 @@ pub struct StageStore {
     /// Held to write while a file and what is known of it change one after the
     /// other, and to read while the latter is looked at.
     swapping: Arc<RwLock<()>>,
+    /// The bytes that one compressed file may give when it is read.
+    max_decompressed: u64,
     /// Fails the write of what is known of a file, as a server that stops
     /// there would.
     #[cfg(test)]
@@ -177,10 +183,24 @@ fn from_sidecar(text: &str) -> Option<StagedFile> {
 }
 
 impl StageStore {
+    /// The same files, of which a compressed one may give `bytes` when read.
+    #[must_use]
+    pub fn with_max_decompressed(mut self, bytes: u64) -> Self {
+        self.max_decompressed = bytes;
+        self
+    }
+
+    /// The bytes that one compressed file may give when it is read.
+    #[must_use]
+    pub fn max_decompressed(&self) -> u64 {
+        self.max_decompressed
+    }
+
     pub(crate) fn new(store: Arc<dyn ObjectStore>) -> Self {
         Self {
             store,
             swapping: Arc::default(),
+            max_decompressed: MAX_DECOMPRESSED,
             #[cfg(test)]
             cut: Arc::default(),
         }

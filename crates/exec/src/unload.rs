@@ -729,7 +729,7 @@ mod tests {
             out.write("1,a\n").unwrap();
             out.write("2,b\n").unwrap();
             let bytes = out.finish().unwrap();
-            let read = crate::load::text("a", bytes, compression).unwrap();
+            let read = crate::load::text("a", bytes, compression, u64::MAX).unwrap();
             assert_eq!(read, "1,a\n2,b\n", "{compression:?}");
         }
     }

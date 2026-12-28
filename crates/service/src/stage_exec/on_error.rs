@@ -500,7 +500,7 @@ impl CatalogExec<'_> {
         let mut by_row: BTreeMap<usize, Vec<Failure>> = BTreeMap::new();
         let parsed = match job.format {
             FileFormat::Csv(csv) => {
-                content = load::text(path, bytes, csv.compression)?;
+                content = load::text(path, bytes, csv.compression, stages.max_decompressed())?;
                 csv_rows(
                     origin,
                     &content,
@@ -514,7 +514,7 @@ impl CatalogExec<'_> {
                 )?
             }
             FileFormat::Json(json) => {
-                let text = load::text(path, bytes, json.compression)?;
+                let text = load::text(path, bytes, json.compression, stages.max_decompressed())?;
                 let read = load::json_all(&text, *json);
                 let records = read.values.iter().map(|(row, record)| (*row, record));
                 push_objects(origin, records, job.plan, into);

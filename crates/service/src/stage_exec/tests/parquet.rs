@@ -3,9 +3,9 @@
 
 use arrow::array::{
     Array, ArrayRef, BinaryArray, BinaryBuilder, BooleanArray, Date32Array, Decimal128Array,
-    Float32Array, Float64Array, Int64Array, Int64Builder, ListBuilder, MapBuilder, RecordBatch,
-    StringArray, StringBuilder, StructArray, Time64MicrosecondArray, TimestampMicrosecondArray,
-    TimestampNanosecondArray, UInt64Array,
+    FixedSizeBinaryArray, Float32Array, Float64Array, Int64Array, Int64Builder, ListBuilder,
+    MapBuilder, RecordBatch, StringArray, StringBuilder, StructArray, Time64MicrosecondArray,
+    TimestampMicrosecondArray, TimestampNanosecondArray, UInt64Array,
 };
 use arrow::datatypes::{DataType, Field};
 
@@ -567,6 +567,38 @@ fn loaded(f: &Fixture, column: &str, ty: &str, options: &str) -> String {
             f.texts(&text).concat().concat()
         }
         Err(e) => format!("{} {}", e.code, e.message),
+    }
+}
+
+/// Bytes of the size that the engine holds a timestamp in, such as a UUID, are bytes.
+#[test]
+fn a_uuid_in_a_file_is_no_timestamp() {
+    let f = Fixture::new();
+    f.run("create stage p file_format = (type = parquet)");
+    for size in [16, 17] {
+        let bytes = vec![0x80_u8; size];
+        let one = std::iter::once(bytes.clone());
+        let column = Arc::new(FixedSizeBinaryArray::try_from_iter(one).unwrap()) as ArrayRef;
+        f.put_bytes(
+            "PUT file:///u @p/types OVERWRITE = TRUE",
+            "t.parquet",
+            file(vec![("u", column)]),
+        );
+        let hex = "80".repeat(size);
+        for ty in ["binary", "varchar"] {
+            assert_eq!(loaded(&f, "u", ty, "binary_as_text = false"), hex, "{ty}");
+        }
+        for ty in [
+            "date",
+            "timestamp_ntz",
+            "timestamp_ltz",
+            "timestamp_tz",
+            "time",
+        ] {
+            let refused = loaded(&f, "u", ty, "binary_as_text = false");
+            assert!(refused.contains(&hex), "{ty}: {refused}");
+            assert!(!refused.contains(&format!("{hex}.")), "{ty}: {refused}");
+        }
     }
 }
 
