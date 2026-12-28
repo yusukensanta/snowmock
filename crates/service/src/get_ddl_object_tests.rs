@@ -212,3 +212,85 @@ fn a_stream_task_or_pipe_that_is_not_there_or_cant_be_written() {
         assert!(err.message.contains(what), "{create}: {err}");
     }
 }
+
+/// Recorded on 2026-12-28: each type of file format has its own options, in
+/// Snowflake's order.
+#[test]
+fn file_formats_of_every_type() {
+    for (name, options, want) in [
+        (
+            "p",
+            "comment = 'c ''q''' replace_invalid_characters = true null_if = ('n', '') \
+             trim_space = true use_vectorized_scanner = true use_logical_type = true \
+             binary_as_text = false compression = 'snappy' type = parquet",
+            "\tTYPE = PARQUET\n\tTRIM_SPACE = TRUE\n\tNULL_IF = ('n', '')\n\tCOMPRESSION = snappy\n\
+             \tBINARY_AS_TEXT = FALSE\n\tREPLACE_INVALID_CHARACTERS = TRUE\n\tUSE_LOGICAL_TYPE = TRUE\n\
+             \tUSE_VECTORIZED_SCANNER = TRUE\nCOMMENT='c ''q'''\n",
+        ),
+        (
+            "pd",
+            "type = parquet compression = auto binary_as_text = true use_logical_type = false \
+             use_vectorized_scanner = false trim_space = false null_if = ()",
+            "\tTYPE = PARQUET\n\tNULL_IF = ()\n",
+        ),
+        (
+            "a",
+            "type = avro replace_invalid_characters = true null_if = ('n') trim_space = true \
+             compression = 'gzip'",
+            "\tTYPE = AVRO\n\tTRIM_SPACE = TRUE\n\tNULL_IF = ('n')\n\tCOMPRESSION = gzip\n\
+             \tREPLACE_INVALID_CHARACTERS = TRUE\n",
+        ),
+        (
+            "o",
+            "type = orc replace_invalid_characters = true null_if = ('n') trim_space = true",
+            "\tTYPE = ORC\n\tTRIM_SPACE = TRUE\n\tNULL_IF = ('n')\n\tREPLACE_INVALID_CHARACTERS = TRUE\n",
+        ),
+        (
+            "x",
+            "type = xml skip_byte_order_mark = false disable_auto_convert = true \
+             disable_snowflake_data = true strip_outer_element = true preserve_space = true \
+             ignore_utf8_errors = true compression = 'gzip'",
+            "\tTYPE = XML\n\tCOMPRESSION = gzip\n\tIGNORE_UTF8_ERRORS = TRUE\n\tPRESERVE_SPACE = TRUE\n\
+             \tSTRIP_OUTER_ELEMENT = TRUE\n\tDISABLE_SNOWFLAKE_DATA = TRUE\n\tDISABLE_AUTO_CONVERT = TRUE\n\
+             \tSKIP_BYTE_ORDER_MARK = FALSE\n",
+        ),
+        (
+            "j",
+            "type = json skip_byte_order_mark = false ignore_utf8_errors = true strip_null_values = true \
+             strip_outer_array = true allow_duplicate = true enable_octal = true file_extension = 'js' \
+             null_if = ('n') multi_line = false trim_space = true binary_format = base64 \
+             timestamp_format = 'YYYY' time_format = 'HH24' date_format = 'DD' compression = 'gzip'",
+            "\tTYPE = JSON\n\tFILE_EXTENSION = 'js'\n\tDATE_FORMAT = 'DD'\n\tTIME_FORMAT = 'HH24'\n\
+             \tTIMESTAMP_FORMAT = 'YYYY'\n\tBINARY_FORMAT = 'BASE64'\n\tTRIM_SPACE = TRUE\n\
+             \tNULL_IF = ('n')\n\tCOMPRESSION = gzip\n\tENABLE_OCTAL = TRUE\n\tALLOW_DUPLICATE = TRUE\n\
+             \tSTRIP_OUTER_ARRAY = TRUE\n\tSTRIP_NULL_VALUES = TRUE\n\tIGNORE_UTF8_ERRORS = TRUE\n\
+             \tSKIP_BYTE_ORDER_MARK = FALSE\n\tMULTI_LINE = FALSE\n",
+        ),
+        (
+            "jr",
+            "type = json replace_invalid_characters = true date_format = 'auto' binary_format = 'hex' \
+             file_extension = '' compression = 'auto'",
+            "\tTYPE = JSON\n\tFILE_EXTENSION = ''\n\tDATE_FORMAT = 'auto'\n\tBINARY_FORMAT = 'hex'\n\
+             \tNULL_IF = ()\n\tCOMPRESSION = auto\n\tREPLACE_INVALID_CHARACTERS = TRUE\n",
+        ),
+        (
+            "c",
+            "type = 'csv' compression = auto binary_format = 'Hex' date_format = 'auto' \
+             timestamp_format = 'Auto' escape = 'none' field_optionally_enclosed_by = 'none' \
+             encoding = 'utf-8' file_extension = '' multi_line = false",
+            "\tTYPE = csv\n\tFILE_EXTENSION = ''\n\tDATE_FORMAT = 'auto'\n\tTIMESTAMP_FORMAT = 'Auto'\n\
+             \tBINARY_FORMAT = 'Hex'\n\tENCODING = 'utf-8'\n\tMULTI_LINE = FALSE\n",
+        ),
+    ] {
+        let s = session();
+        run(&s, &format!("create file format {name} {options}"));
+        let want = format!(
+            "CREATE OR REPLACE FILE FORMAT {}\n{want};",
+            name.to_uppercase()
+        );
+        check(&s, &format!("'file_format', '{name}'"), &want);
+        // The text runs. A word without quotes comes back in upper case
+        // here (a difference), so its text isn't compared again.
+        run(&session(), &want);
+    }
+}
