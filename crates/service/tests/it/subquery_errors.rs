@@ -349,3 +349,24 @@ fn an_exists_or_in_takes_an_order_by_and_a_union() {
         assert_eq!(error.as_deref(), Some("002031"), "{sql}");
     }
 }
+
+/// A `TRY_CAST` of a text never fails, also when the statement has a cast that
+/// the session's zone changes, which reads the text first (#1118; recorded
+/// 2026-12-28).
+#[test]
+fn a_try_cast_of_a_text_is_taken_beside_a_zoned_cast() {
+    let (svc, token) = session();
+    for sql in [
+        "create table t (id int, d date, s varchar, tl timestamp_ltz)",
+        "insert into t values (1, '2026-01-01', '2026-01-01', '2026-01-01'), \
+         (2, '2026-02-01', 'x', '2026-01-02')",
+    ] {
+        assert!(svc.execute(&token, sql).is_ok(), "{sql}");
+    }
+    let sql = "select t.tl::date, z.i from t, lateral (select distinct u.id i from t u \
+               where try_cast(u.s as date) is not distinct from t.d and u.id = t.id) z";
+    let out = svc
+        .execute(&token, sql)
+        .unwrap_or_else(|e| panic!("{sql}: {}", e.error));
+    assert_eq!(out.rows.len(), 1);
+}

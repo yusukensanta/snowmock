@@ -423,6 +423,19 @@ pub(crate) fn tried(func: &ScalarUDF, from: &DataType) -> Option<ScalarUDF> {
     Some(udf(op, &ltz.time_zone))
 }
 
+/// The text of `expr` where it is a zoned text read for a `TRY_CAST`, which
+/// never fails.
+pub(crate) fn tried_text(expr: &Expr) -> Option<&Expr> {
+    let Expr::ScalarFunction(call) = expr else {
+        return None;
+    };
+    let ltz = call.func.inner().downcast_ref::<Ltz>()?;
+    match (&ltz.op, call.args.as_slice()) {
+        (Op::Readable(_, true), [text]) => Some(text),
+        _ => None,
+    }
+}
+
 /// The type and `TRY_CAST` flag of the cast that `func` is, if it is one of the
 /// casts here.
 pub(crate) fn cast_of(func: &ScalarUDF) -> Option<(DataType, bool)> {
