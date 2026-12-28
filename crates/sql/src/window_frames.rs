@@ -108,7 +108,10 @@ impl Check<'_> {
 }
 
 /// The text of an `INTERVAL` as written and the unit behind it, if there is one.
-fn interval(offset: &Expr) -> Option<(&str, String)> {
+fn interval(mut offset: &Expr) -> Option<(&str, String)> {
+    while let Expr::Nested(inside) = offset {
+        offset = inside;
+    }
     let Expr::Interval(interval) = offset else {
         return None;
     };
@@ -126,35 +129,28 @@ fn interval(offset: &Expr) -> Option<(&str, String)> {
 }
 
 /// How long an interval is in seconds, a month as 30 days: enough for its sign.
-/// `None` for what isn't read here.
+/// `None` for what isn't read here, which the engine's plan is checked for: only
+/// a number and a unit to each comma, in the units of this list.
 fn length(written: &str, unit: &str) -> Option<f64> {
     written.split(',').try_fold(0.0, |sum, part| {
-        let part = part.trim();
-        let at = part
-            .find(|c: char| c.is_ascii_alphabetic())
-            .unwrap_or(part.len());
-        let number: f64 = part[..at].trim().parse().ok()?;
-        let name = match part[at..].trim() {
-            "" => unit,
-            name => name,
-        };
-        let name = name.to_ascii_lowercase();
-        let seconds = match name.as_str() {
-            "ms" => 1e-3,
-            "us" => 1e-6,
-            "ns" => 1e-9,
-            n if n.starts_with('y') => 31_536_000.0,
-            n if n.starts_with("mon") || n == "mm" => 2_592_000.0,
-            n if n.starts_with('q') => 7_776_000.0,
-            n if n.starts_with('w') => 604_800.0,
-            n if n.starts_with('d') => 86_400.0,
-            n if n.starts_with('h') => 3_600.0,
-            n if n.starts_with("mil") => 1e-3,
-            n if n.starts_with("mic") => 1e-6,
-            n if n.starts_with('m') => 60.0,
-            n if n.starts_with('n') => 1e-9,
-            "" => 1.0,
-            n if n.starts_with('s') => 1.0,
+        let mut words = part.split_whitespace();
+        let number: f64 = words.next()?.parse().ok()?;
+        let name = words.next().unwrap_or(unit).to_ascii_lowercase();
+        if words.next().is_some() {
+            return None;
+        }
+        let seconds = match name.trim_end_matches('s') {
+            "year" => 31_536_000.0,
+            "quarter" => 7_776_000.0,
+            "month" => 2_592_000.0,
+            "week" => 604_800.0,
+            "day" => 86_400.0,
+            "hour" => 3_600.0,
+            "minute" => 60.0,
+            "second" | "" => 1.0,
+            "millisecond" => 1e-3,
+            "microsecond" => 1e-6,
+            "nanosecond" => 1e-9,
             _ => return None,
         };
         Some(sum + number * seconds)

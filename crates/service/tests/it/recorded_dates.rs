@@ -841,3 +841,67 @@ fn a_negative_interval_offset() {
         );
     }
 }
+
+/// Spellings and frames that a review found the engine panics on, or that were
+/// refused though they are not below zero (#1283).
+#[test]
+fn frames_that_the_engine_can_not_compute() {
+    let (svc, token) = session();
+    column(&svc, &token, "create database d");
+    column(&svc, &token, "use schema d.public");
+    column(&svc, &token, "create table t (d date, n timestamp_ntz)");
+    column(
+        &svc,
+        &token,
+        "insert into t select dateadd(day, seq4(), '2024-01-01'::date), \
+         dateadd(day, seq4(), '2024-01-01'::timestamp) from table(generator(rowcount => 800))",
+    );
+    let count = |key: &str, frame: &str| {
+        let sql = format!(
+            "select max(c)::varchar from (select count(*) over (order by {key} range between \
+             {frame}) c from t)"
+        );
+        svc.execute(&token, &sql)
+            .map(|out| format!("{:?}", out.rows[0][0]))
+            .map_err(|e| e.error.code)
+    };
+    for key in ["d", "n", "n::timestamp_ltz", "n::timestamp_tz"] {
+        for offset in [
+            "interval '1 hour -2 days'",
+            "interval '1 month -1 year'",
+            "interval '1 month -30 days'",
+            "interval '-1 century'",
+            "interval '-1 c'",
+            "(interval '-1 day')",
+        ] {
+            let done = count(key, &format!("{offset} preceding and current row"));
+            assert!(
+                matches!(&done, Err(code) if code == "010055" || code == "SNOWMOCK-0001"),
+                "{key} {offset}: {done:?}"
+            );
+        }
+        for frame in [
+            "interval '1 month' preceding and interval '30 days' preceding",
+            "interval '30 days' following and interval '1 month' following",
+        ] {
+            assert_eq!(
+                count(key, frame),
+                Err("SNOWMOCK-0001".into()),
+                "{key} {frame}"
+            );
+        }
+        // A sum above zero, however it is spelled.
+        for offset in ["interval '-1 hour 2 days'", "interval '-1 day 48 hours'"] {
+            let done = count(key, &format!("{offset} preceding and current row"));
+            assert!(done.is_ok(), "{key} {offset}: {done:?}");
+        }
+    }
+    column(
+        &svc,
+        &token,
+        "create function f() returns int as $$ select max(c) from (select count(*) over (order by \
+         n range between interval '-1 day' preceding and current row) c from d.public.t) $$",
+    );
+    let error = svc.execute(&token, "select f()").err().unwrap().error;
+    assert_ne!(error.code, "000013", "{}", error.message);
+}
