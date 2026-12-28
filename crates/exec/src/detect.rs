@@ -142,12 +142,31 @@ fn number(text: &str) -> Option<i128> {
 /// The wall clock of a timestamp in nanoseconds since 1970, and the minutes
 /// east of UTC if the text names an offset. A number is an instant in UTC.
 pub(crate) fn timestamp(text: &str) -> Option<(i128, Option<i32>)> {
+    if let Some(read) = text.strip_prefix(OWN_TEXT).and_then(any_year) {
+        return Some(read);
+    }
     let text = own(text);
     if let Some(nanos) = number(text) {
         return Some((nanos, Some(0)));
     }
     let moment = moment(text)?;
     let nanos = i128::from(moment.days) * DAY + i128::from(moment.nanos);
+    Some((nanos, moment.offset))
+}
+
+/// [`timestamp`] of a text that snowmock wrote with a year that isn't one of 0 to 9999, as a
+/// result can have. No text of a user is read so. The calendar repeats after 400 years, so
+/// it is read in one of 2000 to 2399.
+fn any_year(text: &str) -> Option<(i128, Option<i32>)> {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let (year, rest) = text.split_at(text.len() - digits.len() + digits.find('-')?);
+    let year: i64 = year.parse().ok()?;
+    if (0..=9999).contains(&year) {
+        return None;
+    }
+    let moment = moment(&format!("{:04}{rest}", 2000 + year.rem_euclid(400)))?;
+    let days = moment.days + (year.div_euclid(400) - 5) * 146_097;
+    let nanos = i128::from(days) * DAY + i128::from(moment.nanos);
     Some((nanos, moment.offset))
 }
 

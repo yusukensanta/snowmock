@@ -498,6 +498,49 @@ fn a_table_has_timestamps_of_every_year() {
     }
 }
 
+/// Results of other years than 0 to 9999, and instants that are of year 10000 in UTC, keep
+/// their value where snowmock writes them down for itself.
+#[test]
+fn a_far_timestamp_can_be_a_variable_and_a_cell() {
+    let s = session();
+    rows(&s, "alter session set timezone = 'America/Los_Angeles'").unwrap();
+    for (value, want) in [
+        (
+            "'9999-12-31 23:59:59.123'::timestamp_ltz",
+            "9999-12-31 23:59:59.123 -0800",
+        ),
+        (
+            "dateadd(year, 90001, '9999-12-31'::timestamp_ntz)",
+            "100000-12-31 00:00:00.000",
+        ),
+        (
+            "dateadd(day, -1, '0000-01-01'::timestamp_ntz)",
+            "-1-12-31 00:00:00.000",
+        ),
+        (
+            "dateadd(year, 1, '9999-02-28 01:00:00 +0530'::timestamp_tz)",
+            "10000-02-28 01:00:00.000 +0530",
+        ),
+    ] {
+        rows(&s, &format!("set x = {value}")).unwrap();
+        for sql in [
+            "select $x::varchar".to_string(),
+            "select max($x)::varchar from values (1), (2)".to_string(),
+            format!("select column1::varchar from values ({value})"),
+            format!("select to_varchar(column1) from values ({value}), (null) limit 1"),
+            format!(
+                "begin let y := {value}; let r resultset := (select :y::varchar); return table(r); end"
+            ),
+        ] {
+            assert_eq!(rows(&s, &sql).unwrap(), [want], "{sql}");
+        }
+        assert_eq!(rows(&s, &format!("select $x = {value}")).unwrap(), ["true"]);
+    }
+    // Not so in a text of the user.
+    let error = rows(&s, "select '10000-01-01 00:00:00'::timestamp_ntz").unwrap_err();
+    assert_eq!(error.code, "100035");
+}
+
 /// What still counts nanoseconds in 64 bits says so.
 #[test]
 fn a_far_timestamp_without_room_is_refused() {
