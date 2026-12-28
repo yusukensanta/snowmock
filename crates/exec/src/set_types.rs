@@ -79,14 +79,14 @@ impl<'a> SetTypes<'a> {
         let all = self.columns.get_or_insert_default();
         for (number, columns) in found {
             let Some(number) = number else { continue };
-            let known = all.entry(number).or_insert_with(|| {
-                let unconverted = |c: &BranchColumn| BranchColumn {
-                    name: c.name.clone(),
-                    call: None,
-                    missing: c.missing,
-                };
-                columns.iter().map(unconverted).collect()
+            let known = all.entry(number).or_default();
+            // More branches of a `UNION BY NAME` can have more columns, which come last.
+            let more = columns.iter().skip(known.len()).map(|c| BranchColumn {
+                name: c.name.clone(),
+                call: None,
+                missing: c.missing,
             });
+            known.extend(more.collect::<Vec<_>>());
             for (known, column) in known.iter_mut().zip(columns) {
                 let rank = column.call.as_deref().map(tz_sets::rank);
                 if known.call.is_none() && rank.is_some() && rank == highest {

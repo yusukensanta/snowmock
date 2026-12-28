@@ -845,6 +845,52 @@ fn what_computes_with_a_set_operation_can_be_around_it() {
     assert_eq!(hours(&sql), ["5"]);
 }
 
+/// The columns that only later branches of a `UNION BY NAME` have stay in their order, and
+/// each is converted for itself.
+#[test]
+fn a_union_by_name_keeps_the_order_of_its_columns() {
+    let s = session();
+    let m = "with m as (select '2024-01-01'::date d, '5' s, \
+             '2024-01-02 05:00:00'::timestamp_ntz n, '2024-01-02 05:00:00'::timestamp_ltz l)";
+    let by_name = "union all by name";
+    for (sql, want) in [
+        (
+            format!(
+                "{m} select * from (select 1 y {by_name} select s p, d a from m \
+                 {by_name} select s p, n a from m) order by a nulls first"
+            ),
+            vec![
+                "1|NULL|NULL",
+                "NULL|5|TimestampNtz(1704067200000000000)",
+                "NULL|5|TimestampNtz(1704171600000000000)",
+            ],
+        ),
+        (
+            format!(
+                "{m} select y, p, hour(a), hour(b), hour(c) from (select 1 y \
+                 {by_name} select d b, s p, d a from m {by_name} select n b, s p, l a from m \
+                 {by_name} select d c from m {by_name} select n c from m) order by 1, 2, 3, 5"
+            ),
+            vec![
+                "1|NULL|NULL|NULL|NULL",
+                "NULL|5|0|0|NULL",
+                "NULL|5|5|5|NULL",
+                "NULL|NULL|NULL|NULL|0",
+                "NULL|NULL|NULL|NULL|5",
+            ],
+        ),
+        (
+            format!(
+                "{m} select hour(x) from ((select 1 y {by_name} select d x from m) \
+                 {by_name} select n x from m) order by 1"
+            ),
+            vec!["0", "5", "NULL"],
+        ),
+    ] {
+        assert_eq!(rows(&s, &sql).unwrap(), want, "{sql}");
+    }
+}
+
 /// Recorded 2026-12-27. No `TIMESTAMP_TZ` is in the statement.
 #[test]
 fn like_reads_the_text_of_a_timestamp() {

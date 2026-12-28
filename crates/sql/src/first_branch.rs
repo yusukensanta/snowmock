@@ -287,12 +287,7 @@ impl Wrap<'_> {
                         };
                         format!("{value} AS {name}")
                     })
-                    .chain(known.into_iter().flatten().filter_map(|column| {
-                        // It is NULL there, of the type that the others give it.
-                        let call = column.call.as_ref().filter(|_| column.missing)?;
-                        let name = quoted_name(&column.name);
-                        Some(format!("{} AS {name}", call.replace("{}", "NULL")))
-                    }))
+                    .chain(missing(known))
                     .collect();
                 let columns: Vec<_> = (0..names.len()).map(|i| format!("c{i}")).collect();
                 format!(
@@ -320,6 +315,21 @@ impl Wrap<'_> {
     }
 }
 
+/// The columns that a first branch hasn't, as it has to have them if one of them is
+/// converted: NULL, all of them, or their order would change.
+fn missing(known: Option<&Vec<BranchColumn>>) -> Vec<String> {
+    let missing: Vec<_> = known.into_iter().flatten().filter(|c| c.missing).collect();
+    if missing.iter().all(|column| column.call.is_none()) {
+        return Vec::new();
+    }
+    let value = |column: &&BranchColumn| {
+        let call = column.call.as_deref().unwrap_or("{}");
+        let name = quoted_name(&column.name);
+        format!("{} AS {name}", call.replace("{}", "NULL"))
+    };
+    missing.iter().map(value).collect()
+}
+
 /// The names of the columns of a branch, as SQL text, if each has one.
 fn names(branch: &SetExpr) -> Option<Vec<String>> {
     match branch {
@@ -334,6 +344,12 @@ fn names(branch: &SetExpr) -> Option<Vec<String>> {
                 .collect()
         }
         SetExpr::Query(query) => names(&query.body),
+        // By name it has those of the other branches too.
+        SetExpr::SetOperation {
+            set_quantifier:
+                SetQuantifier::ByName | SetQuantifier::AllByName | SetQuantifier::DistinctByName,
+            ..
+        } => None,
         SetExpr::SetOperation { left, .. } => names(left),
         _ => None,
     }
