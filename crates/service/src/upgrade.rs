@@ -3,7 +3,9 @@
 
 use snowmock_catalog::{MetadataStore, routine};
 use snowmock_core::{SfResult, Timestamp};
-use snowmock_sql::{redact, redact_encryption, redact_stored, upgraded_routine};
+use snowmock_sql::{
+    redact, redact_encryption, redact_stored, redact_stored_program, upgraded_routine,
+};
 
 /// The types of objects that are functions or procedures.
 const ROUTINES: &[&str] = &[
@@ -62,7 +64,8 @@ pub(crate) fn routines(store: &dyn MetadataStore, now: Timestamp) -> SfResult<()
 /// object, and v0.19.0 and earlier the `API_KEY` of an API integration (#1174).
 /// A procedure or a function
 /// keeps its body in a property, a task or a pipe its statement in the
-/// definition.
+/// definition. v0.20.0 and earlier also kept there the passwords and keys of
+/// the statements in such a text (#1180).
 pub(crate) fn secrets(store: &dyn MetadataStore) -> SfResult<()> {
     store.rewrite_object_texts(&mut |kind, properties, definition| {
         // The text of a view is one query, which holds no clause in another way.
@@ -73,12 +76,20 @@ pub(crate) fn secrets(store: &dyn MetadataStore) -> SfResult<()> {
                 redact_stored(text)
             }
         };
+        let program = ROUTINES.contains(&kind) || ["ALERT", "PIPE", "TASK"].contains(&kind);
+        // One of v0.14.13 and earlier: the names of its arguments were not kept.
+        let old = ROUTINES.contains(&kind) && !properties.contains_key(routine::PARAMETERS);
+        let is_sql = properties
+            .get(routine::LANGUAGE)
+            .is_none_or(|language| language == "SQL");
         let mut changed = false;
         for (key, value) in properties.iter_mut() {
             let kept = if key == "API_KEY" {
                 Some("********".to_string()).filter(|kept| kept != value)
             } else if key == "ENCRYPTION" {
                 redact_encryption(value)
+            } else if program && key == routine::BODY {
+                Some(redact_stored_program(value, true, is_sql, old)).filter(|kept| kept != value)
             } else {
                 Some(masked(value)).filter(|kept| kept != value)
             };
@@ -88,7 +99,12 @@ pub(crate) fn secrets(store: &dyn MetadataStore) -> SfResult<()> {
             }
         }
         if let Some(text) = definition {
-            let kept = masked(text);
+            // The whole text of a routine says its language itself.
+            let kept = if program {
+                redact_stored_program(text, false, true, old)
+            } else {
+                masked(text)
+            };
             if kept != *text {
                 *text = kept;
                 changed = true;
@@ -203,6 +219,51 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
     }
 
+    /// What this version stored is not masked again when it is opened.
+    #[test]
+    fn a_text_that_was_masked_as_it_was_stored_stays_over_a_restart() {
+        let file =
+            std::env::temp_dir().join(format!("snowmock-kept-{}.sqlite3", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let texts = || {
+            let store = SqliteStore::open(&file).unwrap();
+            ["TASK", "PROCEDURE", "FUNCTION"].map(|kind| store.objects(kind, None, None).unwrap())
+        };
+        {
+            let service = open(&file);
+            let user = Credentials {
+                account: None,
+                user: Some("tester".into()),
+            };
+            let token = service
+                .login(&user, &RequestedContext::default())
+                .unwrap()
+                .session_token;
+            for sql in [
+                "create database d",
+                "use schema d.public",
+                "create task k as alter user u set password = 'x'",
+                "create procedure p() returns string language sql as $$ begin \
+                 if ('a'='a'and true) then return 'alter user u set password=''x'''; end if; \
+                 return 'n'; end $$",
+                "create procedure v(language string) returns string language sql as $$ begin \
+                 let q := 'alter user u set password=''x'''; return q; end $$",
+                "create procedure j() returns string language python \
+                 runtime_version = '3.11' packages = ('snowflake-snowpark-python') handler = 'h' \
+                 as $$\ndef h(s):\n    s.create(user, token=\"abc\")\n    password = pw\n$$",
+                "create function f() returns string as $$ 'alter user u set password = ''x''' $$",
+            ] {
+                service
+                    .execute(&token, sql)
+                    .unwrap_or_else(|e| panic!("{sql}: {:?}", e.error));
+            }
+        }
+        let stored = texts();
+        drop(open(&file));
+        assert_eq!(texts(), stored);
+        std::fs::remove_file(&file).unwrap();
+    }
+
     /// The directory is made by running statements as v0.18.0 stored them:
     /// compiled as written.
     #[test]
@@ -246,14 +307,39 @@ mod tests {
                     "create function f() returns string language javascript as $$ \
                      return \"{stage} {creds}\"; $$"
                 ),
+                format!("create task u as alter user u set password = '{s}'"),
+                format!("create task dropped as alter user u set password = '{s}'"),
+                "drop task dropped".to_string(),
+                format!("create pipe r as create secret c secret_string='{s}'"),
+                format!(
+                    "create alert l if (exists (select 1)) then \
+                     alter api integration i set api_key='{s}'"
+                ),
+                format!(
+                    "create procedure a() returns string language sql as $$ begin \
+                     alter user u set password = '{s}'; return 'ok'; end $$"
+                ),
+                format!(
+                    "create procedure b() returns string language javascript as $$ \
+                     q(\"alter user u set password = '{s}'\"); $$"
+                ),
             ] {
                 old.execute(&token, &sql)
                     .unwrap_or_else(|e| panic!("{sql}: {:?}", e.error));
             }
         }
         assert!(holds(&file, &secret));
+        let texts = || {
+            let store = SqliteStore::open(&file).unwrap();
+            ["TASK", "PIPE", "ALERT", "PROCEDURE", "FUNCTION"]
+                .map(|kind| store.objects(kind, None, None).unwrap())
+        };
         drop(open(&file));
         assert!(!holds(&file, &secret));
+        // A second open finds nothing left to mask.
+        let masked = texts();
+        drop(open(&file));
+        assert_eq!(texts(), masked);
         std::fs::remove_file(&file).unwrap();
     }
 }

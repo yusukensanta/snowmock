@@ -147,7 +147,7 @@ pub use query::{
     number_in_text, string_constant,
 };
 pub use recursion_types::retype_recursion;
-pub use redact::{redact, redact_encryption, redact_for_log, redact_stored};
+pub use redact::{redact, redact_encryption, redact_for_log, redact_stored, redact_stored_program};
 pub use results::{Results, default_with_results};
 pub use sequence::{
     NEXTVAL_FUNCTION, Relation, SequenceName, default_reference, engine_expr_with_sequences,

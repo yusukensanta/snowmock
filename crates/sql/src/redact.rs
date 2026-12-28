@@ -1,7 +1,8 @@
 //! Takes secrets out of a statement's text. What is compiled and kept loses the
-//! values in a stage's `CREDENTIALS = (…)` and `ENCRYPTION = (…)` (ADR 0017); a
-//! log loses those wherever they stand, and every value that is masked before
-//! storage (`is_secret`).
+//! values in a stage's `CREDENTIALS = (…)` and `ENCRYPTION = (…)`, and, in the
+//! text of a program, the values that a `CREATE` or `ALTER` of a user, a secret
+//! or an integration masks before storage (`is_secret`) (ADR 0017). Anything
+//! else in such a text is data and stays. A log loses them wherever they stand.
 //!
 //! This reads the text on its own, not through the parser: a text that doesn't
 //! parse has to lose its secrets too, since errors and logs repeat it.
@@ -9,7 +10,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use crate::generic::is_secret;
+use crate::generic::{MODIFIERS, is_secret};
 
 /// What a value in quotes becomes.
 const HIDDEN: &str = "********";
@@ -19,12 +20,22 @@ const HIDDEN_WORD: &str = "MASKED";
 /// The statement as snowmock runs and keeps it: in `CREATE STAGE`, `ALTER STAGE`
 /// and `COPY INTO`, also inside the text of a procedure or a task, every value of
 /// `CREDENTIALS` and `ENCRYPTION` is masked, but for the encryption `TYPE`.
-/// In a statement that makes a procedure, a function, a task or a pipe, whose
-/// text is kept in whatever language it is, every such clause is masked.
+/// In a statement that makes a procedure, a function, a task, an alert or a
+/// pipe, whose text is kept in whatever language it is, every such clause is
+/// masked, and so is the secret of each statement in it that would mask it
+/// when it runs.
 #[must_use]
 pub fn redact(sql: &str) -> Cow<'_, str> {
-    let masked = apply(sql, false);
-    if !makes_a_program(sql) {
+    let program = makes_a_program(sql);
+    let masked = apply(
+        sql,
+        if program {
+            Over::Program
+        } else {
+            Over::Statement
+        },
+    );
+    if !program {
         return masked;
     }
     match redact_clauses(&masked) {
@@ -33,17 +44,21 @@ pub fn redact(sql: &str) -> Cow<'_, str> {
     }
 }
 
-/// Whether `sql` begins as `CREATE … PROCEDURE`, `FUNCTION`, `TASK` or `PIPE`.
+/// Whether `sql` begins as `CREATE … PROCEDURE`, `FUNCTION`, `TASK`, `ALERT` or
+/// `PIPE`, or changes what a task or an alert runs.
 fn makes_a_program(sql: &str) -> bool {
     let mut words = tokens(sql)
         .into_iter()
         .filter(|t| t.kind == Kind::Word)
         .map(|t| sql[t.range].to_ascii_uppercase());
     // The words before the kind are few, and the text can be long.
-    words.next().is_some_and(|w| w == "CREATE")
-        && words
+    match words.next().as_deref() {
+        Some("CREATE") => words
             .take(6)
-            .any(|w| matches!(&*w, "PROCEDURE" | "FUNCTION" | "TASK" | "PIPE"))
+            .any(|w| matches!(&*w, "PROCEDURE" | "FUNCTION" | "TASK" | "ALERT" | "PIPE")),
+        Some("ALTER") => words.next().is_some_and(|w| w == "TASK" || w == "ALERT"),
+        _ => false,
+    }
 }
 
 /// The statement as a log may show it: every `CREDENTIALS = (…)` and
@@ -51,7 +66,12 @@ fn makes_a_program(sql: &str) -> bool {
 /// value after a key that [`is_secret`] names, such as `PASSWORD = '…'`.
 #[must_use]
 pub fn redact_for_log(sql: &str) -> Cow<'_, str> {
-    apply(sql, true)
+    let masked = apply(sql, Over::Log);
+    // Also what stands in a string of another language.
+    match written(&masked, false) {
+        found if found.is_empty() => masked,
+        found => Cow::Owned(replaced(&masked, found)),
+    }
 }
 
 /// What a stage keeps as `ENCRYPTION`, as [`redact`] would have left it: for
@@ -73,8 +93,200 @@ pub fn redact_encryption(value: &str) -> Option<String> {
 /// around it.
 #[must_use]
 pub fn redact_stored(text: &str) -> String {
-    let kept = apply(text, false);
+    let kept = apply(text, Over::Statement);
     redact_clauses(&kept).unwrap_or_else(|| kept.into_owned())
+}
+
+/// [`redact_stored`] for the text that a task, a pipe, an alert, a procedure or
+/// a function keeps, masked as [`redact`] would have left it. `body` is for the
+/// body of a routine, which stands for itself, `sql` is false for one in
+/// another language, and `old` is for a routine that a version up to v0.14.13
+/// stored: it could write a string back with its quotes no longer doubled, so
+/// that the text can't be read as SQL.
+#[must_use]
+pub fn redact_stored_program(text: &str, body: bool, sql: bool, old: bool) -> String {
+    let over = match (sql, body) {
+        (false, _) => Over::Statement,
+        (true, false) => Over::Program,
+        (true, true) => Over::Body,
+    };
+    let mut kept = apply(text, over).into_owned();
+    if let Some(clauses) = redact_clauses(&kept) {
+        kept = clauses;
+    }
+    if !sql || old {
+        let found = written(&kept, true);
+        kept = replaced(&kept, found);
+    }
+    kept
+}
+
+/// Follows the words of a statement, to tell whether they have made or changed
+/// an object whose secrets are masked before storage.
+#[derive(Clone, Copy, Default)]
+struct Head {
+    /// The words end in `CREATE` or `ALTER`, with what may stand before the
+    /// kind of the object.
+    making: bool,
+    /// How many more words may come before `INTEGRATION`.
+    integration: u8,
+    found: bool,
+}
+
+impl Head {
+    /// Takes the next word, in upper case.
+    fn push(&mut self, word: &str) {
+        match word {
+            "CREATE" | "ALTER" => {
+                self.making = true;
+                self.integration = 0;
+            }
+            "OR" | "REPLACE" if self.making => {}
+            _ if self.making && MODIFIERS.contains(&word) => {}
+            _ => {
+                if self.making {
+                    self.found |= matches!(word, "USER" | "SECRET" | "INTEGRATION");
+                    let kinds = [
+                        "API",
+                        "SECURITY",
+                        "STORAGE",
+                        "NOTIFICATION",
+                        "CATALOG",
+                        "EXTERNAL",
+                    ];
+                    self.integration = if kinds.contains(&word) { 2 } else { 0 };
+                    self.making = false;
+                } else if self.integration > 0 {
+                    self.integration -= 1;
+                    self.found |= word == "INTEGRATION";
+                }
+            }
+        }
+    }
+}
+
+/// The values written as `KEY = …` in a text that isn't read as SQL, for a key
+/// that [`is_secret`] names. With `of_statement`, only where the words since
+/// the last `;` make or change an object that masks it.
+fn written(text: &str, of_statement: bool) -> Vec<(Range<usize>, &'static str)> {
+    let bytes = text.as_bytes();
+    let is_word = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_';
+    let mut found = Vec::new();
+    let mut head = Head::default();
+    let mut at = 0;
+    // Where the last word ended.
+    let mut last = 0;
+    // Where the last value in quotes ends: a `;` before that ends no statement.
+    let mut quoted_to = 0;
+    while at < bytes.len() {
+        if bytes[at] == b';' && at >= quoted_to {
+            head = Head::default();
+        }
+        if !is_word(&bytes[at]) {
+            at += 1;
+            continue;
+        }
+        let from = at;
+        at = bytes[from..]
+            .iter()
+            .position(|c| !is_word(c))
+            .map_or(bytes.len(), |i| from + i);
+        let mut word = text[from..at].to_ascii_uppercase();
+        // `\n` and the like stand between the words of a string.
+        if word.len() > 1 && from > 0 && bytes[from - 1] == b'\\' {
+            word.remove(0);
+        }
+        // The kind stands behind `CREATE` with blanks only, not as in
+        // `create(user)`.
+        if !bytes[last..from]
+            .iter()
+            .all(|c| c.is_ascii_whitespace() || *c == b'\\')
+        {
+            head.making = false;
+        }
+        head.push(&word);
+        last = at;
+        // What is in quotes is read all the same: it can be a statement.
+        if let Some(value) = quoted_after(text, at) {
+            quoted_to = quoted_to.max(value.end);
+        }
+        if is_secret(&word)
+            && (!of_statement || head.found)
+            && let Some((value, quoted)) = value_after(text, at)
+        {
+            if !kept_as_it_is(&text[value.clone()]) && (quoted || is_plain(text, &value)) {
+                found.push((value.clone(), if quoted { HIDDEN } else { HIDDEN_WORD }));
+            }
+            // A secret, or a long word, is read once.
+            at = value.end;
+            last = at;
+        }
+    }
+    found
+}
+
+/// Whether a value is no secret as written: empty, masked, or put together when
+/// it runs.
+fn kept_as_it_is(value: &str) -> bool {
+    let joined = |mark: &str| mark.starts_with('+') || mark.starts_with("||");
+    value.is_empty()
+        || value == HIDDEN
+        || value == HIDDEN_WORD
+        || value.starts_with(['"', '`']) && joined(value[1..].trim_start())
+        || value.starts_with("${") && value.ends_with('}')
+}
+
+/// The value of `= …` at `from`, and whether it stands in quotes: without
+/// them, or between them.
+fn value_after(text: &str, from: usize) -> Option<(Range<usize>, bool)> {
+    if let Some(value) = quoted_after(text, from) {
+        return Some((value, true));
+    }
+    let rest = text[from..].trim_start().strip_prefix('=')?.trim_start();
+    let start = text.len() - rest.len();
+    let ends = |c: char| c.is_whitespace() || "'\"`,;()+\\".contains(c);
+    let end = rest.find(ends).unwrap_or(rest.len());
+    (end > 0).then_some((start..start + end, false))
+}
+
+/// Whether a value without quotes is one: anything else says where the value
+/// comes from.
+fn is_plain(text: &str, value: &Range<usize>) -> bool {
+    let rest = &text[value.end..];
+    !text[value.start..].starts_with([':', '?', '$', '{', '=', '>'])
+        && !rest.starts_with('(')
+        && !rest.trim_start().starts_with(['+', '|'])
+}
+
+/// The inside of the quotes of `= '…'` at `from`, however they are written.
+fn quoted_after(text: &str, from: usize) -> Option<Range<usize>> {
+    let rest = text[from..].trim_start().strip_prefix('=')?.trim_start();
+    let start = text.len() - rest.len();
+    // Also with the quotes doubled, as inside a string of SQL; `''` alone is
+    // an empty value.
+    let empty = |c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | '\'');
+    if let Some(inside) = rest.strip_prefix("''")
+        && !inside.is_empty()
+        && !inside.starts_with(empty)
+    {
+        let end = inside.find("''")?;
+        return Some(start + 2..start + 2 + end);
+    }
+    if let Some(inside) = rest.strip_prefix("\\'") {
+        let mut end = inside.find("\\'")?;
+        // Twice stands for the quote itself.
+        while inside[end + 2..].starts_with("\\'") {
+            end += 4 + inside[end + 4..].find("\\'")?;
+        }
+        return Some(start + 2..start + 2 + end);
+    }
+    if rest.starts_with('\'') {
+        let end = closing(text, start, b'\'', true);
+        return (end < text.len()).then_some(start + 1..end);
+    }
+    let inside = rest.strip_prefix("$$")?;
+    let end = inside.find("$$")?;
+    Some(start + 2..start + 2 + end)
 }
 
 /// Masks each `CREDENTIALS = (key = …)` and `ENCRYPTION = (key = …)` of a text
@@ -125,7 +337,22 @@ fn redact_clauses(text: &str) -> Option<String> {
     (kept != text).then_some(kept)
 }
 
-fn apply(sql: &str, everywhere: bool) -> Cow<'_, str> {
+/// Which text is read, and so which secrets are masked in it.
+#[derive(Clone, Copy, PartialEq)]
+enum Over {
+    /// A statement to run: the clauses of stages.
+    Statement,
+    /// The text of a program: also the secrets of the statements in it that
+    /// mask them.
+    Program,
+    /// As that, for the body of one.
+    Body,
+    /// A log: every secret, wherever it stands.
+    Log,
+}
+
+fn apply(sql: &str, over: Over) -> Cow<'_, str> {
+    let everywhere = over == Over::Log;
     let has = |word: &str| {
         sql.as_bytes()
             .windows(word.len())
@@ -140,19 +367,36 @@ fn apply(sql: &str, everywhere: bool) -> Cow<'_, str> {
         "passphrase",
         "api_key",
     ];
-    if !(has("credentials") || has("encryption") || everywhere && for_log.into_iter().any(has)) {
+    if !(has("credentials")
+        || has("encryption")
+        || over != Over::Statement && for_log.into_iter().any(has))
+    {
         return Cow::Borrowed(sql);
     }
     let mut found = Vec::new();
     let around = Around {
         stage: everywhere,
         everywhere,
-        of: Part::Statement,
+        secrets: match over {
+            Over::Program | Over::Body if runs_variables(sql) => Secrets::MaskedAlsoInVariables,
+            Over::Program | Over::Body => Secrets::Masked,
+            Over::Statement | Over::Log => Secrets::Left,
+        },
+        in_body: false,
+        of: if over == Over::Body {
+            Part::Body
+        } else {
+            Part::Statement
+        },
     };
     scan(sql, around, &mut found);
     if found.is_empty() {
         return Cow::Borrowed(sql);
     }
+    Cow::Owned(replaced(sql, found))
+}
+
+fn replaced(sql: &str, mut found: Vec<(Range<usize>, &'static str)>) -> String {
     found.sort_by_key(|(range, _)| range.start);
     let mut out = String::with_capacity(sql.len());
     let mut done = 0;
@@ -164,7 +408,7 @@ fn apply(sql: &str, everywhere: bool) -> Cow<'_, str> {
         }
     }
     out.push_str(&sql[done..]);
-    Cow::Owned(out)
+    out
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -292,7 +536,20 @@ struct Around {
     stage: bool,
     /// Mask wherever a clause stands, as for a log.
     everywhere: bool,
+    secrets: Secrets,
+    /// The text stands in a body or a comment of the statement.
+    in_body: bool,
     of: Part,
+}
+
+/// Whether to mask the secrets of the statements that would mask them when
+/// they run.
+#[derive(Clone, Copy, PartialEq)]
+enum Secrets {
+    Left,
+    Masked,
+    /// Also in a string that a variable keeps, which the text runs.
+    MaskedAlsoInVariables,
 }
 
 /// Which part of the statement a text is.
@@ -318,6 +575,120 @@ const BEFORE_STAGE: [&str; 7] = [
     "VOLATILE",
 ];
 
+/// What stands before a text in its statement.
+struct Before<'a> {
+    words: &'a [String],
+    /// `:=` is right before it.
+    assigned: bool,
+    /// The statement names a language that isn't SQL.
+    foreign: bool,
+}
+
+/// Adds what to replace in the text `t`, which `inside` would surround.
+fn text_of(
+    text: &str,
+    t: &Token,
+    before: &Before,
+    inside: Around,
+    found: &mut Vec<(Range<usize>, &'static str)>,
+) {
+    let words = before.words;
+    let last = |w: &str| words.last().is_some_and(|l| l == w);
+    // A body of a procedure or a task, or a statement to run: also one that a
+    // variable keeps to be run later.
+    let runs = inside.everywhere
+        || last("AS")
+        || last("IMMEDIATE")
+        || (inside.in_body && last("DEFAULT"))
+        || words.first().is_some_and(|w| w == "SET" || w == "LET")
+        || before.assigned;
+    if !runs {
+        return;
+    }
+    // A body in another language is not read as SQL.
+    let foreign = before.foreign && last("AS");
+    // A string that a variable keeps is data, unless the text runs one.
+    let stated =
+        last("AS") || last("IMMEDIATE") || inside.secrets == Secrets::MaskedAlsoInVariables;
+    let program = inside.secrets != Secrets::Left;
+    let kept = Around {
+        secrets: if foreign || !stated {
+            Secrets::Left
+        } else {
+            inside.secrets
+        },
+        ..inside
+    };
+    nested(text, t, kept, found);
+    if program && foreign {
+        read_nested(text, t, found, |read| written(read, true));
+    }
+}
+
+/// Whether `text` has an `EXECUTE IMMEDIATE` of something else than a text
+/// written there, so that a string kept in a variable can be run.
+fn runs_variables(text: &str) -> bool {
+    let upper = text.to_ascii_uppercase();
+    upper.match_indices("IMMEDIATE").any(|(at, word)| {
+        let after = &upper[at + word.len()..];
+        // The statement, not a word such as `IMMEDIATELY`.
+        let stated = upper[..at].trim_end().ends_with("EXECUTE") && !after.starts_with(is_word);
+        let after = after.trim_start();
+        stated && !after.starts_with(['\'', '\\']) && !after.starts_with("$$")
+    })
+}
+
+/// What kind of key a value follows.
+#[derive(Clone, Copy)]
+struct Key {
+    /// A secret, in a log.
+    secret: bool,
+    /// A secret of a statement in the text of a program.
+    of_statement: bool,
+}
+
+/// Adds what to replace of the value at `at`, after the `=` of a key, and gives
+/// the index behind it; `None` when there is nothing to read past.
+fn value_of(
+    text: &str,
+    code: &[&Token],
+    mut at: usize,
+    key: Key,
+    found: &mut Vec<(Range<usize>, &'static str)>,
+) -> Option<usize> {
+    let is = |i: usize, mark: &str| {
+        code.get(i)
+            .is_some_and(|t| t.kind == Kind::Mark && &text[t.range.clone()] == mark)
+    };
+    while key.secret && (is(at, "=") || is(at, ">")) {
+        at += 1;
+    }
+    if is(at, "(") {
+        return Some(values(text, code, at + 1, found));
+    }
+    let value = code.get(at)?;
+    if value.kind == Kind::Text {
+        // An empty one is where a value is put in when it runs.
+        if !(key.of_statement && value.range.is_empty()) {
+            found.push((value.range.clone(), HIDDEN));
+        }
+        return Some(at + 1);
+    }
+    // In a program only a plain word: `:v`, `?` and an expression say where the
+    // value comes from.
+    let plain = key.of_statement
+        && value.kind == Kind::Word
+        && !text[value.range.clone()].starts_with('$')
+        && !is(at + 1, "(")
+        && !is(at + 1, "|");
+    if plain || key.secret && ![")", ",", ";"].iter().any(|m| is(at, m)) {
+        let (value, last) = bare(text, code, at);
+        found.push((value, HIDDEN_WORD));
+        return Some(last + 1);
+    }
+    None
+}
+
 /// Adds what to replace in `text`.
 fn scan(text: &str, around: Around, found: &mut Vec<(Range<usize>, &'static str)>) {
     let all = tokens(text);
@@ -330,6 +701,9 @@ fn scan(text: &str, around: Around, found: &mut Vec<(Range<usize>, &'static str)
     let mut in_stage = around.stage;
     // The words of the statement so far.
     let mut words: Vec<String> = Vec::new();
+    let mut head = Head::default();
+    // Whether the statement names a language that isn't SQL.
+    let mut foreign = false;
     let mut i = 0;
     while i < code.len() {
         let t = code[i];
@@ -349,64 +723,55 @@ fn scan(text: &str, around: Around, found: &mut Vec<(Range<usize>, &'static str)
                     in_stage = true;
                 }
                 let clause = in_stage && (now == "CREDENTIALS" || now == "ENCRYPTION");
+                let of_statement = !around.everywhere
+                    && around.secrets != Secrets::Left
+                    && around.of != Part::Comment
+                    && is_secret(&now)
+                    && head.found;
                 let secret = around.everywhere && is_secret(&now);
                 // In a log also `:=`, `==` and `=>`.
                 let mut at = i + 1;
                 if secret && is(at, ":") {
                     at += 1;
                 }
-                if (clause || secret) && is(at, "=") {
-                    at += 1;
-                    while secret && (is(at, "=") || is(at, ">")) {
-                        at += 1;
-                    }
-                    if is(at, "(") {
-                        i = values(text, &code, at + 1, found);
-                        continue;
-                    }
-                    if let Some(v) = code.get(at).filter(|v| v.kind == Kind::Text) {
-                        found.push((v.range.clone(), HIDDEN));
-                        i = at + 1;
-                        continue;
-                    }
-                    if secret
-                        && code.get(at).is_some()
-                        && ![")", ",", ";"].iter().any(|m| is(at, m))
-                    {
-                        let (value, last) = bare(text, &code, at);
-                        found.push((value, HIDDEN_WORD));
-                        i = last + 1;
+                if (clause || secret || of_statement) && is(at, "=") {
+                    let key = Key {
+                        secret,
+                        of_statement,
+                    };
+                    if let Some(next) = value_of(text, &code, at + 1, key, found) {
+                        i = next;
                         continue;
                     }
                 }
+                head.push(&now);
+                foreign |= words.last().is_some_and(|w| w == "LANGUAGE")
+                    && matches!(&*now, "JAVASCRIPT" | "PYTHON" | "JAVA" | "SCALA");
                 words.push(now);
             }
             Kind::Mark if is(i, ";") => {
                 in_stage = around.stage;
                 words.clear();
+                head = Head::default();
+                foreign = false;
             }
             Kind::Text => {
-                // A body of a procedure or a task, or a statement to run: also
-                // one that a variable keeps to be run later.
-                let last = |w: &str| words.last().is_some_and(|l| l == w);
-                let runs = around.everywhere
-                    || last("AS")
-                    || last("IMMEDIATE")
-                    || (around.of != Part::Statement && last("DEFAULT"))
-                    || words.first().is_some_and(|w| w == "SET" || w == "LET")
-                    || (i >= 2 && is(i - 2, ":") && is(i - 1, "="));
-                if runs {
-                    let inside = Around {
-                        stage: in_stage,
-                        of: if around.of == Part::Comment {
-                            Part::Comment
-                        } else {
-                            Part::Body
-                        },
-                        ..around
-                    };
-                    nested(text, t, inside, found);
-                }
+                let before = Before {
+                    words: &words,
+                    assigned: i >= 2 && is(i - 2, ":") && is(i - 1, "="),
+                    foreign,
+                };
+                let inside = Around {
+                    stage: in_stage,
+                    in_body: around.of != Part::Statement,
+                    of: if around.of == Part::Comment {
+                        Part::Comment
+                    } else {
+                        Part::Body
+                    },
+                    ..around
+                };
+                text_of(text, t, &before, inside, found);
             }
             _ => {}
         }
@@ -427,22 +792,33 @@ fn scan(text: &str, around: Around, found: &mut Vec<(Range<usize>, &'static str)
 }
 
 fn nested(text: &str, t: &Token, around: Around, found: &mut Vec<(Range<usize>, &'static str)>) {
-    let written = &text[t.range.clone()];
+    read_nested(text, t, found, |read| {
+        let mut inside = Vec::new();
+        scan(read, around, &mut inside);
+        inside
+    });
+}
+
+/// Adds what `look` finds in the text of `t` as it is read.
+fn read_nested(
+    text: &str,
+    t: &Token,
+    found: &mut Vec<(Range<usize>, &'static str)>,
+    look: impl FnOnce(&str) -> Vec<(Range<usize>, &'static str)>,
+) {
+    let inner = &text[t.range.clone()];
     let start = t.range.start;
-    let mut inside = Vec::new();
     if t.quoted {
-        let (read, places) = unquote(written);
-        scan(&read, around, &mut inside);
-        let place = |i: usize| places.get(i).map_or(written.len(), |&p| p);
+        let (read, places) = unquote(inner);
+        let place = |i: usize| places.get(i).map_or(inner.len(), |&p| p);
         found.extend(
-            inside
+            look(&read)
                 .into_iter()
                 .map(|(r, with)| (start + place(r.start)..start + place(r.end), with)),
         );
     } else {
-        scan(written, around, &mut inside);
         found.extend(
-            inside
+            look(inner)
                 .into_iter()
                 .map(|(r, with)| (start + r.start..start + r.end, with)),
         );
@@ -670,7 +1046,6 @@ mod tests {
             format!("create storage integration i azure_credentials=(k='{s}')"),
             format!("alter user u set credentials={s}"),
             format!("execute immediate 'alter user u set password=''{s}'''"),
-            format!("create task t as alter user u set password = '{s}'"),
             format!("select 1 -- password='{s}'"),
             format!("call p(password => '{s}')"),
             format!("begin let password := '{s}'; end"),
@@ -685,6 +1060,244 @@ mod tests {
             redact_for_log("create user u password = 'p' default_role = r"),
             "create user u password = '********' default_role = r"
         );
+    }
+
+    #[test]
+    fn a_program_loses_what_a_statement_in_it_would_mask() {
+        let s = dummy(9);
+        for sql in [
+            format!("create task t as alter user u set password = '{s}'"),
+            format!(
+                "create or replace task t schedule='60 minute' as create or replace user u password=$${s}$$"
+            ),
+            format!("create task t as alter user if exists u set password = {s}"),
+            format!("alter task t modify as alter user u set password = '{s}'"),
+            format!("create pipe p as create secret c type=password username='u' password='{s}'"),
+            format!(
+                "create alert a if (exists (select 1)) then alter secret c set secret_string='{s}'"
+            ),
+            format!("alter alert a modify action alter api integration i set api_key='{s}'"),
+            format!("create task t as create security integration i oauth_client_secret = '{s}'"),
+            format!("create task t as create storage integration i azure_credentials=(k='{s}')"),
+            format!("create task t as execute immediate 'alter user u set password=''{s}'''"),
+            format!("create task t as execute immediate $$alter user u set password='{s}'$$"),
+            format!("create procedure p() as $$ begin alter user u set password='{s}'; end $$"),
+            format!("create procedure p() as 'begin alter user u set password=''{s}''; end'"),
+            format!(
+                "create procedure p() as $$ begin if (true) then create user u password='{s}'; end if; end $$"
+            ),
+            format!(
+                "create procedure p() as $$ begin let q := 'alter user u set password=''{s}'''; execute immediate :q; end $$"
+            ),
+            format!(
+                "create procedure p(x string) as $$ begin execute immediate 'alter user u set password=''{s}' || x || ''''; end $$"
+            ),
+            format!(
+                "create procedure p() language javascript as $$ snowflake.execute({{sqlText: \"alter user u set password = '{s}'\"}}); $$"
+            ),
+            format!(
+                "create procedure p() language javascript as $$ run('alter user u set password = \\'{s}\\'') $$"
+            ),
+            format!(
+                "create function f() returns string language python as $$\nq = \"create secret c type=generic_string secret_string='{s}'\"\n$$"
+            ),
+            format!(
+                "create function f() returns string language javascript as 'return \"alter user u set password = ''{s}''\";'"
+            ),
+        ] {
+            let kept = redact(&sql);
+            assert!(!kept.contains(&s), "{sql} -> {kept}");
+            assert!(!redact_for_log(&sql).contains(&s), "{sql}");
+            assert_eq!(redact(&kept), kept, "{sql}");
+        }
+        let sql = format!(
+            "create task t as alter user u set password = '{s}' comment = 'password = ''a'''"
+        );
+        assert_eq!(
+            redact(&sql),
+            "create task t as alter user u set password = '********' comment = 'password = ''a'''"
+        );
+    }
+
+    /// What only looks like such a secret is data, and stays byte for byte.
+    #[test]
+    fn a_program_keeps_its_data() {
+        for text in [
+            "create task t as update u set password = 'x'",
+            "create task t as select * from u where api_key = 'x'",
+            "create task t when password = 'x' as select 1",
+            "create procedure p() as $$ begin update u set password='x'; delete from u where token='x'; end $$",
+            "create function f() returns string as $$ 'alter user u set password = ''x''' $$",
+            "create function f() returns string as 'select ''create secret c secret_string=''''x'''''''",
+            "create procedure p() as $$ begin return 'alter user u set password=''x'''; end $$",
+            "create procedure p() as $$ begin -- alter user u set password='x'\n return 1; end $$",
+            "create task t as /* alter user u set password='x' */ select 1",
+            "create task t as alter user u set comment = 'password=''x'''",
+            "create procedure p(pw string) as $$ begin execute immediate 'alter user u set password=''' || pw || ''''; end $$",
+            "create procedure p(pw string) as $$ begin alter user u set password = :pw; end $$",
+            "create task t as alter user u set password = $pw",
+            "create table user (password string default 'x')",
+            "create view v as select 'x' as password from u where password = 'x'",
+            "create task t as insert into u (user, password) values ('a', 'x')",
+            "create procedure p() as $$ begin let password := 'x'; return password; end $$",
+            "create task t as alter table user set comment = 'x'",
+            "create function f() returns string as $$ $q$ '' \"password\" = 'x' $q$ $$",
+            "create procedure p() language javascript as $$ var password = 'x'; return password; $$",
+            "create procedure p() language python as $$\ndef run(s):\n    return {'password': 'x', 'api_key': 'y'}\n$$",
+            "create procedure p() language javascript as $$ \"update u set password = 'x'\" $$",
+            "create procedure p() language javascript as $$ \"alter user u set password = '\" + pw + \"'\" $$",
+            "create procedure p() language javascript as $$ `alter user u set password = '${pw}'` $$",
+            "update u set password = 'x'",
+        ] {
+            assert_eq!(redact(text), text);
+            let sql = !text.contains("language ");
+            assert_eq!(redact_stored_program(text, false, sql, false), text);
+        }
+    }
+
+    /// Run on its own it is masked as it is stored, so its text stays.
+    #[test]
+    fn a_statement_that_is_no_program_keeps_its_text() {
+        let text = "alter user u set password = 'x'";
+        assert_eq!(redact(text), text);
+    }
+
+    #[test]
+    fn a_stored_body_is_masked_as_its_language_is_read() {
+        let s = dummy(10);
+        for (body, sql, old) in [
+            (
+                format!(" begin alter user u set password='{s}'; end "),
+                true,
+                false,
+            ),
+            (
+                format!(
+                    "declare q string default 'alter user u set password=''{s}'''; begin execute immediate :q; end"
+                ),
+                true,
+                false,
+            ),
+            (
+                format!("s.execute({{sqlText: \"alter user u set password='{s}'\"}})"),
+                false,
+                false,
+            ),
+            // As a version up to v0.14.13 wrote it back.
+            (
+                format!("as 'begin alter user u set password='{s}'; end'"),
+                true,
+                true,
+            ),
+        ] {
+            let kept = redact_stored_program(&body, true, sql, old);
+            assert!(!kept.contains(&s), "{body} -> {kept}");
+            assert_eq!(redact_stored_program(&kept, true, sql, old), kept);
+        }
+    }
+
+    /// Forms that a review found kept or changed.
+    #[test]
+    fn the_forms_a_review_found() {
+        let s = dummy(12);
+        let js = "create procedure p() language javascript as";
+        for sql in [
+            format!(
+                "create task t as create or replace temporary secret c type=generic_string secret_string='{s}'"
+            ),
+            format!("{js} $$ run(\"alter user u set comment='a;b' password='{s}'\") $$"),
+            format!("{js} $$ run(\"create secret c comment='x;' secret_string='{s}'\") $$"),
+            format!("{js} 'run(\"alter user u set password = $${s}$$\")'"),
+            format!("{js} $$ run(\"alter user u set password = {s}\") $$"),
+            format!("{js} $$ run(\"alter user u set password = '{{{s}}}'\") $$"),
+            format!("{js} $$ run('alter user u set password = \\'ab\\'\\'{s}\\'') $$"),
+        ] {
+            let kept = redact(&sql);
+            assert!(!kept.contains(&s), "{sql} -> {kept}");
+        }
+        for text in [
+            "create procedure p() as $$ begin if ('a'='a'and true) then return 'alter user u set password=''x'''; end if; end $$",
+            "create procedure p(language string) returns string as $$ begin return 'alter user u set password = ''x'''; end $$",
+            "create procedure p() returns table(language string) language sql as $$ begin return 'alter user u set password=''x'''; end $$",
+            "create procedure p() as $$ begin let q := 'alter user u set password=''x'''; return q; end $$",
+            "create procedure p() as $$ declare q string default 'alter user u set password=''x'''; begin return q; end $$",
+            "create procedure p() as $$ begin create table t (c string default 'alter user u set password=''x'''); end $$",
+            "create procedure p() language python as $$\nc.create(user, token=\"abc\")\npassword = pw\n$$",
+        ] {
+            assert_eq!(redact(text), text);
+        }
+        let python = "c.create(user, token=\"abc\")\npassword = pw";
+        assert_eq!(redact_stored_program(python, true, false, false), python);
+    }
+
+    /// A statement that a variable of another language keeps, and what a second
+    /// look of a review found.
+    #[test]
+    fn a_statement_in_a_variable_of_another_language_loses_it() {
+        let s = dummy(13);
+        let js = "create procedure p() language javascript as";
+        let py = "create procedure p() language python as";
+        for sql in [
+            format!("{js} $$ var q = 'alter user u set password = {s}'; run(q); $$"),
+            format!("{js} $$ var q = 'alter user u set password=\\'{s}\\''; $$"),
+            format!(
+                "{js} $$ const sqlText = 'create secret c type=generic_string secret_string=\\'{s}\\''; $$"
+            ),
+            format!("{py} $$\nsql = 'alter user u set password = {s}'\n$$"),
+            format!("{py} $$\nsql = '''alter user u set password='{s}' '''\n$$"),
+            format!(
+                "{py} $$\nq1 = 'alter user a set password = :p'\nq2 = 'alter user b set password=\\'{s}\\''\n$$"
+            ),
+        ] {
+            let kept = redact(&sql);
+            assert!(!kept.contains(&s), "{sql} -> {kept}");
+            assert!(!redact_for_log(&sql).contains(&s), "{sql}");
+        }
+        let text = "create procedure p() as $$ begin -- runs immediately\n let q := \
+                    'alter user u set password=''x'''; return q; end $$";
+        assert_eq!(redact(text), text);
+    }
+
+    /// The words of a long body of another language are read once.
+    #[test]
+    fn many_values_are_read_in_one_pass() {
+        for word in ["a=", "password=", "password=:", "x='", "password=x("] {
+            let body = word.repeat(20_000);
+            let sql = format!("create user u; {body}");
+            let _ = redact_for_log(&sql);
+            let _ = redact(&format!(
+                "create procedure p() language python as $$ {sql} $$"
+            ));
+        }
+    }
+
+    /// The words of a long statement are read once.
+    #[test]
+    fn many_keys_are_read_in_one_pass() {
+        for (head, word) in [
+            ("create task t as select ", "token, "),
+            ("create task t as ", "alter token "),
+        ] {
+            let sql = format!("{head}{}", word.repeat(100_000));
+            assert_eq!(redact(&sql), sql);
+        }
+    }
+
+    /// The log reads a string of another language too.
+    #[test]
+    fn a_log_hides_it_in_a_string_of_another_language() {
+        let s = dummy(11);
+        for sql in [
+            format!(
+                "create function f() returns string language javascript as $$ return \"alter user u set password = '{s}'\"; $$"
+            ),
+            format!(
+                "create procedure p() language javascript as $$ q(\"set api_key = \\'{s}\\'\") $$"
+            ),
+        ] {
+            let shown = redact_for_log(&sql);
+            assert!(!shown.contains(&s), "{sql} -> {shown}");
+        }
     }
 
     #[test]
