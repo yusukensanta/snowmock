@@ -957,6 +957,7 @@ fn a_value_is_named_as_snowflake_writes_it() {
         ("cast(2 as number(10,2))", "CAST(2 AS NUMBER(10,2))"),
         ("v*1.50", "V * 1.5"),
         ("v - -1", "V - -1"),
+        ("case when true then 1 end", "CASE(TRUE, 1, null)"),
     ] {
         assert_eq!(table(&s, &pivot(value)).0, format!("V|{name}"), "{value}");
     }
@@ -981,12 +982,7 @@ fn a_value_is_named_as_snowflake_writes_it() {
         &[(&pivot("id"), "000904", "42000", "invalid identifier 'ID'")],
     );
     // A form whose name isn't recorded.
-    for value in [
-        "-(1+2) * 2",
-        "1 != 2",
-        "case when true then 1 end",
-        "length(random())",
-    ] {
+    for value in ["-(1+2) * 2", "1 != 2", "not true", "length(random())"] {
         let sql = pivot(value);
         errors(
             &s,
