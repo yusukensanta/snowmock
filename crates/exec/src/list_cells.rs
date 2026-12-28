@@ -494,7 +494,7 @@ impl Convert {
     }
 
     /// The cell `own` as a value of `to`.
-    fn cell(&self, own: Expr, seen: &Seen, to: Type) -> Result<Expr> {
+    fn cell(&self, own: Expr, seen: &Seen, to: Type) -> Expr {
         let plain = |own| Expr::Cast(Cast::new(Box::new(own), to.arrow()));
         let places = |s: u8| lit(i64::from(s));
         let from = match &seen.kind {
@@ -502,7 +502,7 @@ impl Convert {
             // A string.
             _ => None,
         };
-        Ok(match (from, to) {
+        match (from, to) {
             (Some(Type::Number(_)), Type::Boolean) => match &seen.kind {
                 Kind::Typed(_, Some(digits)) => lit(digits == "1"),
                 _ => plain(own),
@@ -528,7 +528,7 @@ impl Convert {
                 in_utc(to.arrow()).call(vec![own])
             }
             _ => own,
-        })
+        }
     }
 }
 
@@ -821,7 +821,7 @@ fn wrapped(list: &mut Values, convert: &Convert, columns: &mut Columns) -> Resul
                 let own = arguments(cell)?.0.clone();
                 *cell = match (column.to, cells.next()) {
                     (Some(to), Some(seen)) if seen.kind != Kind::Null => {
-                        convert.cell(own, &seen, to)?
+                        convert.cell(own, &seen, to)
                     }
                     _ => own,
                 };
@@ -953,7 +953,7 @@ fn as_text(
                 continue;
             }
             if same {
-                own = convert.cell(own, seen, to)?;
+                own = convert.cell(own, seen, to);
             }
             **cell = match &through {
                 Some(ty @ DataType::Decimal128(..)) => rounded(own, ty),
