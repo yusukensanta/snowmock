@@ -8,11 +8,11 @@
 use std::collections::BTreeSet;
 
 use snowmock_catalog::grant::{
-    self, DATABASE, ROLE, SCHEMA, SHOW_FUTURE_GRANTS, SHOW_GRANTS_OF_ROLE, SHOW_GRANTS_ON,
-    SHOW_GRANTS_TO_ROLE, SHOW_GRANTS_TO_USER, TABLE, USAGE, USER,
+    self, DATABASE, DATABASE_ROLE, ROLE, SCHEMA, SHOW_FUTURE_GRANTS, SHOW_GRANTS_OF_ROLE,
+    SHOW_GRANTS_ON, SHOW_GRANTS_TO_ROLE, SHOW_GRANTS_TO_USER, TABLE, USAGE, USER,
 };
 use snowmock_catalog::model::does_not_exist;
-use snowmock_catalog::object_types::{OBJECT_TYPES, ObjectType, Scope};
+use snowmock_catalog::object_types::{self, OBJECT_TYPES, ObjectType, Scope};
 use snowmock_catalog::show::ShowResult;
 use snowmock_catalog::{
     CurrentGrants, Grant, Grantee, MetadataStore, NewOwner, ObjectKey, Revoke, Securable, routine,
@@ -421,7 +421,8 @@ impl CatalogExec<'_> {
         }
     }
 
-    fn grantee(&self, to: &sql::Who, who: Who<'_>) -> SfResult<Grantee> {
+    fn grantee(&self, statement: &sql::Grant, who: Who<'_>) -> SfResult<Grantee> {
+        let (to, revoke) = (&statement.who, statement.revoke);
         match to {
             sql::Who::Role(name) => {
                 self.require_role(name)?;
@@ -431,7 +432,26 @@ impl CatalogExec<'_> {
                 self.require_user(name, who)?;
                 Ok(Grantee::User(name.clone()))
             }
+            sql::Who::DatabaseRole(name) => {
+                let verb = if revoke { "REVOKE" } else { "GRANT" };
+                let (database, name) = self.database_role(name, verb)?;
+                Ok(Grantee::DatabaseRole { database, name })
+            }
         }
+    }
+
+    /// The database and name of a database role, which must exist. A name of
+    /// one part is in the current database.
+    fn database_role(&self, name: &ObjName, verb: &str) -> SfResult<(String, String)> {
+        let ty = object_types::by_name(&["DATABASE", "ROLE"])
+            .ok_or_else(|| SfError::internal("no type DATABASE ROLE"))?
+            .0;
+        let key = self.object_key(ty, name, String::new(), verb)?;
+        if self.store.object(&key)?.is_none() {
+            return Err(does_not_exist("Database role", &key.qualified()));
+        }
+        let database = key.database.unwrap_or_default();
+        Ok((database, key.name))
     }
 
     /// `GRANT` and `REVOKE`.
@@ -454,7 +474,7 @@ impl CatalogExec<'_> {
     /// here: no other grant depends on a role's.
     fn grant_role(&self, statement: &sql::Grant, role: &str, who: Who<'_>) -> SfResult<Output> {
         self.require_role(role)?;
-        let grantee = self.grantee(&statement.who, who)?;
+        let grantee = self.grantee(statement, who)?;
         let (privilege, on) = (USAGE.to_string(), Securable::role(role));
         if statement.revoke {
             self.store.revoke(&[Revoke {
@@ -495,7 +515,7 @@ impl CatalogExec<'_> {
             Target::Object { .. } => false,
         };
         let targets = self.securables(on)?;
-        self.grantee(&statement.who, who)?;
+        self.grantee(statement, who)?;
         if statement.revoke {
             return Err(SfError::new(
                 "003937",
@@ -576,8 +596,19 @@ impl CatalogExec<'_> {
         who: Who<'_>,
     ) -> SfResult<Output> {
         let targets = self.securables(on)?;
-        let grantee = self.grantee(&statement.who, who)?;
+        let grantee = self.grantee(statement, who)?;
         let bulk = matches!(on, Target::All { .. });
+        if let Grantee::DatabaseRole { database, .. } = &grantee {
+            // Neither is recorded.
+            if matches!(on, Target::Future { .. })
+                || !targets.iter().all(|t| inside_database(&t.on, database))
+            {
+                return Err(SfError::not_supported(
+                    "privileges for a database role on the account, on objects outside its \
+                     database or on future objects",
+                ));
+            }
+        }
         if let Target::All { ty, .. } = on {
             check_privileges(future_kind(*ty)?, privileges)?;
         }
@@ -870,6 +901,48 @@ impl CatalogExec<'_> {
         }
     }
 
+    /// `SHOW GRANTS TO DATABASE ROLE`: its privileges, and `USAGE` on its
+    /// database, which it has from the start and which no role granted
+    /// (recorded 2026-12-27).
+    fn to_database_role(
+        &self,
+        grants: &[Grant],
+        name: &ObjName,
+        who: Who<'_>,
+    ) -> SfResult<ShowResult> {
+        let (database, name) = self.database_role(name, "SHOW GRANTS")?;
+        let to = Grantee::database_role(&database, &name);
+        let on_database = Securable::database(&database);
+        let mut rows = Vec::new();
+        let mut usage_granted = false;
+        for g in grants.iter().filter(|g| g.grantee == to) {
+            usage_granted |= g.privilege == USAGE && g.on == on_database;
+            rows.push(privilege_row(&self.listed_grant(g)?, who, false));
+        }
+        if !usage_granted {
+            let key = grant::account_key(DATABASE_ROLE, &name);
+            let created_on = self.owner(&ObjectKey {
+                database: Some(database.clone()),
+                ..key
+            })?;
+            if let Some((_, created_on)) = created_on {
+                let usage = Grant {
+                    privilege: USAGE.to_string(),
+                    on: on_database,
+                    grantee: to,
+                    grant_option: false,
+                    granted_by: String::new(),
+                    created_on,
+                };
+                rows.push(privilege_row(&usage, who, false));
+            }
+        }
+        Ok(ShowResult {
+            columns: SHOW_GRANTS_TO_ROLE,
+            rows: sorted(rows, BY_OBJECT),
+        })
+    }
+
     /// `SHOW GRANTS` and `SHOW FUTURE GRANTS`.
     fn show_grants(&self, show: &sql::ShowGrants, who: Who<'_>) -> SfResult<Output> {
         let grants = self.store.grants()?;
@@ -908,6 +981,7 @@ impl CatalogExec<'_> {
                     rows: sorted(rows, BY_OBJECT),
                 }
             }
+            ShowGrantsOf::ToDatabaseRole(name) => self.to_database_role(&grants, name, who)?,
             ShowGrantsOf::FutureIn(within) => {
                 let (database, schema) = self.within(within, "SHOW FUTURE GRANTS")?;
                 future_rows(&grants, |d, s, _| d == database && s == schema.as_deref())
@@ -952,7 +1026,7 @@ impl CatalogExec<'_> {
         let users = key.kind != ROLE;
         let on_it = grants
             .iter()
-            .filter(|g| g.on == resolved.on && (users || matches!(g.grantee, Grantee::Role(_))));
+            .filter(|g| g.on == resolved.on && (users || !matches!(g.grantee, Grantee::User(_))));
         for g in on_it {
             rows.push(privilege_row(&self.listed_grant(g)?, who, true));
         }
@@ -1140,6 +1214,16 @@ fn dependents_of<'a>(
         lost.push(next);
     }
     lost.split_off(of_the_grantee)
+}
+
+/// Whether a securable is in `database`, or is that database.
+fn inside_database(on: &Securable, database: &str) -> bool {
+    match on {
+        Securable::Account => false,
+        Securable::Object(key) if key.kind == DATABASE => key.name == database,
+        Securable::Object(key) => key.database.as_deref() == Some(database),
+        Securable::Future { database: d, .. } => d == database,
+    }
 }
 
 /// The privileges a statement means on one target, which has them
