@@ -23,7 +23,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, DFSchema, ScalarValue};
 use datafusion::error::Result;
 use datafusion::functions_aggregate::expr_fn::min;
-use datafusion::logical_expr::expr::{Case, Cast, Sort};
+use datafusion::logical_expr::expr::{Case, Cast, Like, Sort};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr, RawScalarExpr};
 use datafusion::logical_expr::sqlparser::ast;
 use datafusion::logical_expr::utils::grouping_set_to_exprlist;
@@ -223,6 +223,11 @@ fn compare(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
             None => false,
         },
         Expr::Like(like) => {
+            if is_like_of_bytes(like, schema)? {
+                let both = [&*like.expr, &*like.pattern];
+                let types = mixed_bytes::type_names(both, schema)?;
+                return Err(mixed_bytes::invalid_arguments("LIKE", &types));
+            }
             let value = text(&mut like.expr, schema);
             text(&mut like.pattern, schema) || value
         }
@@ -599,6 +604,13 @@ impl ExprPlanner for Planner {
             expr.left, op, expr.right,
         )))
     }
+}
+
+/// Whether a timestamp and a `BINARY` are beside a `LIKE`.
+fn is_like_of_bytes(like: &Like, schema: &DFSchema) -> Result<bool> {
+    let types = [like.expr.type_of(schema)?, like.pattern.type_of(schema)?];
+    let stamp = types.iter().any(|ty| Stamp::of(ty).is_some());
+    Ok(stamp && types.iter().any(DataType::is_bytes))
 }
 
 fn is_like(expr: &Expr, schema: &DFSchema) -> bool {

@@ -52,6 +52,12 @@ pub(crate) fn mistyped(plan: &LogicalPlan) -> Result<Vec<Mistyped>> {
                         let types: Vec<_> = all.iter().map(|i| type_within(i, at)).collect();
                         // One further in that is to be a `TIMESTAMP_TZ` comes first.
                         let settled = !types.iter().any(|t| is_timestamp_tz(t));
+                        // Beside an untyped `NULL` the engine takes the type of the next.
+                        let own = if own.is_null() {
+                            node.schema().field(at).data_type()
+                        } else {
+                            own
+                        };
                         let function = settled.then(|| ltz::branch_function(own, types)).flatten();
                         function.map(|function| format!("{function}({{}})"))
                     }

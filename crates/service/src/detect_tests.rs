@@ -812,6 +812,14 @@ fn what_computes_with_a_set_operation_can_be_around_it() {
             assert_eq!(hours(&sql), ["0", "5"], "{sql}");
         }
     }
+    // After an untyped `NULL`.
+    for (second, third) in [("d", "n"), ("s", "n"), ("d", "l"), ("s", "l"), ("n", "l")] {
+        let sql = format!(
+            "o as (select null x union all select {second} from m union all select {third} from m) \
+             select count(hour(x)), max(hour(x)) from o"
+        );
+        assert_eq!(hours(&sql), ["2|5"], "{sql}");
+    }
     // More than 64 set operations.
     let many: Vec<_> = (0..70)
         .map(|k| format!("a{k} as (select d x from m union all select n from m)"))
@@ -828,6 +836,13 @@ fn like_reads_the_text_of_a_timestamp() {
                '2024-01-02 03:00:00'::timestamp_ltz l) select n like '2024-01-02 %', \
                l ilike '2024-01-02 %', n not like '2023%', n like any ('2023%', '%03:00%') from m";
     assert_eq!(rows(&s, sql).unwrap(), ["true|true|true|true"]);
+    for like in ["? like x'3230323425'", "x'3230323425' like ?"] {
+        let sql = format!(
+            "select {}",
+            like.replace('?', "'2024-01-02'::timestamp_ntz")
+        );
+        assert_eq!(rows(&s, &sql).unwrap_err().code, "001044", "{sql}");
+    }
 }
 
 /// The error is that of the statement as far as it could be converted.
