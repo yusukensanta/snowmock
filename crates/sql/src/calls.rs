@@ -23,9 +23,10 @@ use crate::walk::{Visit, VisitMut, visit_expressions, visit_expressions_mut};
 use snowmock_core::{SfError, SfResult, SfType};
 use sqlparser::ast::{
     Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident,
-    JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, OrderBy, OrderByKind, Query, Select,
-    SelectItem, SetExpr, Statement, TableAlias, TableAliasColumnDef, TableFactor, TableWithJoins,
-    UnaryOperator, Value, Visitor, VisitorMut, WildcardAdditionalOptions, With,
+    JoinConstraint, JoinOperator, LambdaFunction, ObjectName, ObjectNamePart, OneOrManyWithParens,
+    OrderBy, OrderByKind, Query, Select, SelectItem, SetExpr, Statement, TableAlias,
+    TableAliasColumnDef, TableFactor, TableWithJoins, UnaryOperator, Value, Visitor, VisitorMut,
+    WildcardAdditionalOptions, With,
 };
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
@@ -1458,9 +1459,8 @@ impl VisitorMut for Parameters<'_> {
             self.failure = Some(e);
             return ControlFlow::Break(());
         }
-        if matches!(e, Expr::Lambda(_)) {
-            self.failure = Some(SfError::not_supported("a function with a lambda in it"));
-            return ControlFlow::Break(());
+        if let Expr::Lambda(lambda) = e {
+            variables_apart(lambda, self.names);
         }
         if let Expr::Identifier(id) = e
             && let Some(at) = self.names.iter().position(|name| *name == id.value)
@@ -1468,6 +1468,40 @@ impl VisitorMut for Parameters<'_> {
             *id = Ident::with_quote('"', format!("{ARGUMENT}{at}"));
         }
         ControlFlow::Continue(())
+    }
+}
+
+/// What the variables of a body's lambdas are renamed with.
+const VARIABLE: &str = "__SNOWMOCK_LAMBDA_";
+
+/// Gives the variables of a lambda in a body names of their own, so that no
+/// argument put in the lambda, and no column of the body's tables, is one of
+/// them. A variable named like a parameter keeps what reads it: Snowflake reads
+/// the argument there (recorded 2026-12-28, #827).
+fn variables_apart(lambda: &mut LambdaFunction, parameters: &[String]) {
+    let variables = match &mut lambda.params {
+        OneOrManyWithParens::One(variable) => std::slice::from_mut(variable),
+        OneOrManyWithParens::Many(variables) => variables.as_mut_slice(),
+    };
+    for variable in variables {
+        // A lambda around this one renamed it, to the same name.
+        if variable.name.value.starts_with(VARIABLE) {
+            continue;
+        }
+        let old = variable.name.value.clone();
+        let new = Ident::with_quote('"', format!("{VARIABLE}{old}"));
+        variable.name = new.clone();
+        if parameters.contains(&old) {
+            continue;
+        }
+        let _ = visit_expressions_mut(&mut *lambda.body, |expr| {
+            if let Expr::Identifier(id) = expr
+                && id.value == old
+            {
+                *id = new.clone();
+            }
+            ControlFlow::<()>::Continue(())
+        });
     }
 }
 
@@ -1742,6 +1776,8 @@ impl VisitorMut for Apart<'_> {
         let _ = quote_date_part(e, &[], &|name| self.known.contains(name));
         match e {
             Expr::Identifier(_) if argument(e).is_some() => {}
+            // A lambda's variable is no column.
+            Expr::Identifier(id) if id.value.starts_with(VARIABLE) => {}
             Expr::Identifier(id) => {
                 if self.queries == 0 {
                     self.failure = Some(invalid_identifier(&id.value));

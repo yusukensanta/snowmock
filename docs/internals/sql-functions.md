@@ -57,6 +57,8 @@ References: [Tabular SQL UDFs](https://docs.snowflake.com/en/developer-guide/udf
 5. **Table functions** become a subquery in the `FROM`, with the casts in its SELECT list, or around the body where that has a grouping, an order or the like. It is `LATERAL` if an argument has a column. The engine plans such a one only if the outer columns are in its `WHERE`; for a body without a table, `variant/lateral.rs` computes it on the row beside it.
 6. **Defaults of columns** are replaced in the text of the default (`expand_default`), when the table is created.
 
+A lambda (`FILTER`, `TRANSFORM`, `REDUCE`) can be in a body. An argument is never read as the lambda's variable, also where both have one name; a variable named like a *parameter* is read as the parameter (`filter(x, v -> v > 1)` in `f(x array, v int)` compares the argument), as Snowflake does (recorded 2026-12-28, #827).
+
 ## Differences
 
 - `CREATE TEMPORARY FUNCTION | PROCEDURE … LANGUAGE PYTHON`, which Snowpark's `udf.register` and `sproc.register` send, is `SNOWMOCK-0001`: it could only be called, which snowmock can't do. Permanent ones are stored as before.
@@ -66,7 +68,7 @@ References: [Tabular SQL UDFs](https://docs.snowflake.com/en/developer-guide/udf
 - **Several arguments and several overloads.** Where one overload takes one argument better and another overload another argument, Snowflake adds up costs that aren't known. Such a call is `SNOWMOCK-0001`; a cast of the arguments helps.
 - **An argument with a new value each time that the body reads twice** (`f(UUID_STRING())` with `a || a`) is `SNOWMOCK-0001`: the engine would compute two values.
 - **A body that is a block of Snowflake Scripting** (`BEGIN RETURN a + 1; END`) has [rules of its own](scripting.md).
-- **A query in a body** can't have one of Snowflake's table functions other than `FLATTEN` and `SPLIT_TO_TABLE`, `SAMPLE`, `DUAL`, `DIRECTORY(@stage)`, a wildcard with options or as an argument, or a view of `INFORMATION_SCHEMA` (`SNOWMOCK-0001` when it is called). Sequences, staged files and lambdas aren't supported in any body, nor is a constant argument as the place of an item in an `ORDER BY`.
+- **A query in a body** can't have one of Snowflake's table functions other than `FLATTEN` and `SPLIT_TO_TABLE`, `SAMPLE`, `DUAL`, `DIRECTORY(@stage)`, a wildcard with options or as an argument, or a view of `INFORMATION_SCHEMA` (`SNOWMOCK-0001` when it is called). Sequences and staged files aren't supported in any body, nor is a constant argument as the place of an item in an `ORDER BY`.
 - **A `SELECT DISTINCT` in a subquery of a body** is `SNOWMOCK-0001` when an argument is a column: the engine would give rows twice.
 - **A correlated query** that Snowflake refuses (`002031`) can work here, and one that the engine can't plan fails with `SNOWMOCK-0001`.
 - **A column's `DEFAULT`** takes functions with constants as arguments and an expression without calls of other functions as their body. The default is shown as the body is written, where Snowflake adds brackets (`1 + (10 * 2)`).
