@@ -603,6 +603,69 @@ fn a_timestamp_has_no_cast_to_a_number_or_bytes() {
     }
 }
 
+/// The type of one `UNION` can depend on that of another in it, which is a `DATE` until
+/// its first branch is converted.
+#[test]
+fn unions_in_unions_get_the_highest_timestamp() {
+    let s = session();
+    for sql in [
+        "alter session set timezone = 'America/Los_Angeles'",
+        "create table t (n timestamp_ntz, l timestamp_ltz, z timestamp_tz)",
+        "insert into t select '2024-07-03 05:00:00', '2024-07-03 05:00:00', \
+         '2024-07-03 05:00:00 +0000'",
+    ] {
+        rows(&s, sql).unwrap();
+    }
+    let inner = |column: &str| {
+        format!("with i as (select '2024-07-02'::date y union all select {column} from t)")
+    };
+    for (sql, want) in [
+        (
+            format!(
+                "{} select x::varchar from (select '2024-07-01'::date x \
+                 union all select y from i union all select n from t)",
+                inner("z")
+            ),
+            [
+                "2024-07-01 00:00:00.000 -0700",
+                "2024-07-02 00:00:00.000 -0700",
+                "2024-07-03 05:00:00.000 -0700",
+                "2024-07-03 05:00:00.000 Z",
+            ],
+        ),
+        (
+            format!(
+                "{} select x::varchar from (select '2024-07-02 05:00:00 +0000' x \
+                 union all select y from i union all select n from t)",
+                inner("l")
+            ),
+            [
+                "2024-07-01 22:00:00.000 -0700",
+                "2024-07-02 00:00:00.000 -0700",
+                "2024-07-03 05:00:00.000 -0700",
+                "2024-07-03 05:00:00.000 -0700",
+            ],
+        ),
+    ] {
+        assert_eq!(rows(&s, &sql).unwrap(), want, "{sql}");
+    }
+    // The second one can't be converted in the text, but nothing computes with it.
+    let sql = "with recursive a(x) as (select '2024-07-02'::date d union all select n from t), \
+               b(y) as (select '2024-07-02'::date d union all select z from t) \
+               select x::timestamp_tz r from a union all select y from b";
+    assert_eq!(rows(&s, sql).unwrap().len(), 4);
+    // Nor can the second one here, which the outer one gets its type from.
+    let sql = "with recursive a(x) as (select null union all select '2024-07-02 05:00:00 +0000'), \
+               b(y) as (select '2024-07-02'::date d union all select l from t) \
+               select r::varchar from (select x r from a union all select max(y) from b)";
+    let want = [
+        "2024-07-01 22:00:00.000 -0700",
+        "2024-07-03 05:00:00.000 -0700",
+        "NULL",
+    ];
+    assert_eq!(rows(&s, sql).unwrap(), want);
+}
+
 /// Recorded 2026-12-27. What reads a `UNION` whose first branch is a `DATE` sees the
 /// timestamp that a later one makes of it: midnight in the session's zone.
 #[test]

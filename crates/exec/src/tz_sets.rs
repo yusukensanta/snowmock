@@ -95,10 +95,24 @@ fn marked(plan: &LogicalPlan) -> Option<usize> {
     }
 }
 
-/// Whether what is above each set operation that [`mistyped`] finds only passes
-/// its columns on.
+/// The order of the types that a [`BranchColumn::call`] makes: each is what a chain gets
+/// that has it and a lower one.
+pub(crate) fn rank(call: &str) -> u8 {
+    match call {
+        call if call.starts_with(timestamp_tz::NAME) => 2,
+        call if call.starts_with(ltz::LTZ_BRANCH) => 1,
+        _ => 0,
+    }
+}
+
+/// Whether what is above each set operation that [`mistyped`] finds to be a
+/// `TIMESTAMP_TZ` only passes its columns on.
 pub(crate) fn passed_on(plan: &LogicalPlan) -> Result<bool> {
-    if mistyped(plan)?.is_empty() {
+    let found = mistyped(plan)?;
+    let mut calls = found
+        .iter()
+        .flat_map(|(_, columns)| columns.iter().filter_map(|c| c.call.as_deref()));
+    if !calls.any(|call| rank(call) == 2) {
         return Ok(true);
     }
     let passes = match plan {

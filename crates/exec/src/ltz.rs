@@ -386,7 +386,7 @@ pub(crate) const STAMP_CAST: &str = "snowmock_stamp_cast";
 pub(crate) const TRY_STAMP_CAST: &str = "snowmock_try_stamp_cast";
 /// Those of [`Op::Branch`].
 const NTZ_BRANCH: &str = "snowmock_ntz_branch";
-const LTZ_BRANCH: &str = "snowmock_ltz_branch";
+pub(crate) const LTZ_BRANCH: &str = "snowmock_ltz_branch";
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Ltz {

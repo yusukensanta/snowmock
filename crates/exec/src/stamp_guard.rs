@@ -10,17 +10,26 @@ use snowmock_core::{SfError, SfType};
 use snowmock_sql::CAST_BINARY_LENGTH;
 
 use crate::instants::Stamp;
-use crate::ltz::input_schema;
+use crate::ltz::{STAMP_CAST, input_schema};
 use crate::typing::{IsBytes as _, TypeOf as _};
-use crate::{mixed_bytes, sf_type_of, sized};
+use crate::{mixed_bytes, sf_type_of, sized, timestamp_scale, timestamp_tz};
 
-/// `value`, a timestamp, as an error writes it: one made of another value is a call of
-/// `TO_TIMESTAMP_…`.
+/// The functions that conversions to a timestamp are in a plan.
+const CONVERSIONS: [&str; 6] = [
+    timestamp_scale::NAME,
+    timestamp_tz::NAME,
+    "snowmock_to_ltz",
+    "snowmock_ltz_cast",
+    "snowmock_width",
+    STAMP_CAST,
+];
+
+/// `value`, a timestamp, as an error writes it: a conversion is a call of `TO_TIMESTAMP_…`.
 fn written(value: &Expr, schema: &DFSchema) -> Result<String> {
     let mut read = value;
     loop {
         read = match read {
-            Expr::ScalarFunction(f) if f.func.name().starts_with("snowmock_") => {
+            Expr::ScalarFunction(f) if CONVERSIONS.contains(&f.func.name()) => {
                 match f.args.first() {
                     Some(first) => first,
                     None => break,
@@ -30,9 +39,12 @@ fn written(value: &Expr, schema: &DFSchema) -> Result<String> {
             _ => break,
         };
     }
-    let inner = mixed_bytes::written(read);
+    let mut inner = mixed_bytes::written(read);
+    if !matches!(read, Expr::Column(_) | Expr::Literal(..)) {
+        inner = inner.to_ascii_uppercase();
+    }
     if std::ptr::eq(read, value) {
-        return Ok(inner.to_ascii_uppercase());
+        return Ok(inner);
     }
     let function = match Stamp::of(&value.type_of(schema)?) {
         Some(Stamp::Ntz) => "TO_TIMESTAMP_NTZ",
