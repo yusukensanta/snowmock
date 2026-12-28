@@ -194,9 +194,9 @@ def test_reading_and_writing_a_stage(session, emp):
     emp.write.csv("@out/csv", header=True)
     written = session.read.option("PARSE_HEADER", True).csv("@out/csv")
     assert sorted(r.NAME or "" for r in written.collect()) == ["", "a", "b", "c"]
-    emp.write.parquet("@out/parquet")
+    emp.write.parquet("@out/parquet", header=True)  # else the columns are `_COL_0`, …
     parquet = session.read.parquet("@out/parquet").collect()
-    assert sorted(r.ID for r in parquet) == [1, 2, 3, 4]
+    assert sorted(r["ID"] for r in parquet) == [1, 2, 3, 4]
     assert len(session.sql("list @out").collect()) == 2
 
 
